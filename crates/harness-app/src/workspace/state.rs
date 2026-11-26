@@ -45,10 +45,18 @@ fn main_resolved(r: &crate::data::RepoView) -> Resolved {
 }
 
 impl HarnessWorkspace {
+    /// What the current selection points at: its pane key, cwd and agent.
     pub(crate) fn resolve(&self) -> Option<Resolved> {
+        self.resolve_selection(&self.selection)
+    }
+
+    /// What `sel` would point at if it were selected. Lets a caller target a
+    /// pane the user is not looking at (a factory stage in another task)
+    /// without moving the selection.
+    pub(crate) fn resolve_selection(&self, sel: &Selection) -> Option<Resolved> {
         let primary = self.data.repos.first()?;
         let main_of = main_resolved;
-        match &self.selection {
+        match sel {
             Selection::Main(repo) => {
                 let r = self
                     .data
@@ -238,6 +246,23 @@ impl HarnessWorkspace {
 
     pub(crate) fn ensure_pane(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let Some(r) = self.resolve() else { return };
+        if self.make_pane_live(&r, window, cx) {
+            self.evict_stale_panes(&r.key, cx);
+        }
+    }
+
+    /// Build `r.key`'s pane set if it is not live: its saved tabs restored,
+    /// or its first tab opened. Returns whether it built one.
+    ///
+    /// The restore path reads the selection (`open_tab`, `restore_tabs`), so
+    /// `r` must be what [`Self::resolve`] returns while this runs. Eviction
+    /// is the caller's: it decides which pane is the one on screen.
+    fn make_pane_live(
+        &mut self,
+        r: &Resolved,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> bool {
         // Every path that can spawn a task pane (select, startup restore,
         // notification click) goes through here, so start the broker first:
         // a coordinator spawned before it would bake a tmux env with no
@@ -249,7 +274,7 @@ impl HarnessWorkspace {
         self.pane_clock = self.pane_clock.wrapping_add(1);
         if let Some(existing) = self.panes.get_mut(&r.key) {
             existing.last_used = self.pane_clock;
-            return;
+            return false;
         }
 
         // The coordinator's cwd is the task folder, which nothing else
@@ -272,7 +297,17 @@ impl HarnessWorkspace {
                 None => self.open_tab(TabKind::Shell, window, cx),
             }
         }
-        self.evict_stale_panes(&r.key, cx);
+        true
+    }
+
+    /// The user replaced `kind`'s launch command with a line of their own
+    /// (Settings → Agents). Such a launch cannot take a first message.
+    #[expect(dead_code, reason = "the factory stage runner is its caller")]
+    pub(crate) fn has_command_override(&self, kind: &AgentKind) -> bool {
+        self.prefs
+            .agents
+            .get(kind.as_str())
+            .is_some_and(|p| p.command.is_some())
     }
 
     /// Fidelity for notifications: prefs signal profile for custom agents,
@@ -351,6 +386,25 @@ impl HarnessWorkspace {
     }
 }
 
+/// The first user turn an agent tab opens with, passed to the CLI as its
+/// positional prompt.
+pub(crate) enum FirstTurn {
+    /// Review Overview's follow-up chat: the report, on the review's model.
+    Review(ReviewFollowup),
+    /// A message the app sends for the user, such as a factory stage's
+    /// instructions.
+    Prompt(String),
+}
+
+impl FirstTurn {
+    pub(crate) fn apply(self, command: &mut agent_runtime::AgentCommand) {
+        match self {
+            FirstTurn::Review(review) => review.apply(command),
+            FirstTurn::Prompt(prompt) => command.args.extend(["--".to_string(), prompt]),
+        }
+    }
+}
+
 /// Captured UI-thread inputs for preparing an agent command on a worker thread.
 pub(crate) struct AgentLaunchPrep {
     tab_id: u64,
@@ -370,7 +424,11 @@ impl AgentLaunchPrep {
     /// A missing CLI still falls back to a shell for an ordinary agent tab. A
     /// review follow-up does not: the report would never be applied, and the
     /// caller reports that the CLI is unavailable instead.
-    pub(crate) fn resolve(self, review: Option<ReviewFollowup>) -> ResolvedLaunch {
+    ///
+    /// A tab with a first turn starts a new conversation: it never continues
+    /// the last one, and a user command override (which cannot take the
+    /// prompt) is not used.
+    pub(crate) fn resolve(self, first: Option<FirstTurn>) -> ResolvedLaunch {
         let kind_label = super::agents::agent_display(&self.kind);
         if let Err(e) = self.runtime.on_spawn(&self.path) {
             log::warn!(
@@ -425,9 +483,10 @@ impl AgentLaunchPrep {
         });
 
         // Review follow-ups use the same installed CLI and model as the
-        // report. Free-form interactive overrides may select another model
-        // or consume the initial prompt themselves.
-        if let Some(cmd) = self.override_cmd.filter(|_| review.is_none()) {
+        // report, and any first turn needs the structured command to carry
+        // it. Free-form interactive overrides may select another model or
+        // consume the initial prompt themselves.
+        if let Some(cmd) = self.override_cmd.filter(|_| first.is_none()) {
             // Login + interactive: an override is a line the user typed, so it
             // has to resolve the way it would in their terminal — including
             // aliases and shell functions, which only exist once `.zshrc` runs.
@@ -455,7 +514,8 @@ impl AgentLaunchPrep {
                 kind_label,
             };
         }
-        let review_cli_missing = review.is_some() && runtime_cmd.is_none();
+        let review_cli_missing =
+            matches!(first, Some(FirstTurn::Review(_))) && runtime_cmd.is_none();
         if review_cli_missing {
             log::info!(
                 "{} not on PATH — the review follow-up was not opened",
@@ -470,8 +530,8 @@ impl AgentLaunchPrep {
         // A restart of a missing agent continues its last conversation in this
         // folder, where the CLI can scope that to the folder (see
         // `continue_args`). User overrides above are free-form lines and start
-        // fresh.
-        if review.is_none()
+        // fresh, and so does a tab that opens with a first turn of its own.
+        if first.is_none()
             && self.continue_next_agent
             && let Some(cmd) = runtime_cmd.as_mut()
             && let Some(args) = agent_runtime::continue_args(&self.kind, &cmd.args)
@@ -480,8 +540,8 @@ impl AgentLaunchPrep {
         }
         let command = runtime_cmd.map(|cmd| {
             let mut cmd = self.runtime.prepare_launch(cmd);
-            if let Some(review) = review {
-                review.apply(&mut cmd);
+            if let Some(first) = first {
+                first.apply(&mut cmd);
             }
             cmd
         });
@@ -580,7 +640,7 @@ mod launch_prep_tests {
     #[test]
     fn a_missing_review_cli_is_not_a_shell() {
         let review = ReviewFollowup::new(&ReviewPreferences::default(), "report", &[], &[]);
-        let resolved = prep().resolve(Some(review));
+        let resolved = prep().resolve(Some(FirstTurn::Review(review)));
         assert!(resolved.review_cli_missing);
         assert!(resolved.command.is_none());
         assert_eq!(resolved.kind_label, "Codex");
@@ -591,5 +651,87 @@ mod launch_prep_tests {
         let resolved = prep().resolve(None);
         assert!(!resolved.review_cli_missing);
         assert!(resolved.command.is_none());
+    }
+
+    /// An installed Claude Code launched as `claude --permission-mode auto`.
+    struct InstalledClaude;
+
+    impl agent_runtime::AgentRuntime for InstalledClaude {
+        fn kind(&self) -> AgentKind {
+            AgentKind::ClaudeCode
+        }
+        fn fidelity(&self) -> agent_runtime::WaitFidelity {
+            agent_runtime::WaitFidelity::Exact
+        }
+        fn signal_kind(&self) -> agent_runtime::SignalKind {
+            agent_runtime::SignalKind::None
+        }
+        fn on_spawn(&self, _: &Path) -> std::io::Result<()> {
+            Ok(())
+        }
+        fn command(&self, _: &Path) -> Option<agent_runtime::AgentCommand> {
+            Some(permission_mode_command())
+        }
+    }
+
+    fn permission_mode_command() -> agent_runtime::AgentCommand {
+        agent_runtime::AgentCommand {
+            program: PathBuf::from("/usr/local/bin/claude"),
+            args: vec!["--permission-mode".into(), "auto".into()],
+            env: Vec::new(),
+            label: "claude".into(),
+        }
+    }
+
+    fn continuing_claude() -> AgentLaunchPrep {
+        AgentLaunchPrep {
+            tab_id: 4,
+            kind: AgentKind::ClaudeCode,
+            path: PathBuf::from("/tmp/openorchestra-installed-claude"),
+            runtime: Box::new(InstalledClaude),
+            task: None,
+            tasks_root: PathBuf::from("/tmp"),
+            override_cmd: None,
+            continue_next_agent: true,
+        }
+    }
+
+    #[test]
+    fn first_turn_prompt_is_appended_after_a_double_dash() {
+        let mut command = permission_mode_command();
+        FirstTurn::Prompt("Read and follow X.".into()).apply(&mut command);
+        assert_eq!(
+            command.args,
+            ["--permission-mode", "auto", "--", "Read and follow X."]
+        );
+    }
+
+    #[test]
+    fn a_first_turn_never_continues_the_last_conversation() {
+        // Control: without a first turn, a restart continues.
+        let plain = continuing_claude()
+            .resolve(None)
+            .command
+            .expect("installed");
+        assert!(plain.args.iter().any(|a| a == "--continue"));
+
+        let first = FirstTurn::Prompt("Read and follow X.".into());
+        let command = continuing_claude()
+            .resolve(Some(first))
+            .command
+            .expect("installed");
+        assert!(
+            !command
+                .args
+                .iter()
+                .any(|a| a == "--continue" || a == "resume"),
+            "{:?}",
+            command.args
+        );
+        assert!(
+            command
+                .args
+                .ends_with(&["--".into(), "Read and follow X.".into()])
+        );
     }
 }
