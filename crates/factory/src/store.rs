@@ -81,7 +81,9 @@ impl ResultProbe {
     }
 
     pub fn poll(&mut self, result_path: &Path) -> Option<Result<StageResult, String>> {
-        let Ok(meta) = fs::metadata(result_path) else {
+        // An empty file is no result yet: an agent creates the file before it
+        // writes it, and reading it would spend the attempt's one correction.
+        let Some(meta) = fs::metadata(result_path).ok().filter(|m| m.len() > 0) else {
             self.last = None;
             return None;
         };
@@ -187,6 +189,23 @@ mod tests {
         ));
         // Reset after Some: the same file needs two fresh sightings again.
         assert!(probe.poll(&path).is_none());
+    }
+
+    #[test]
+    fn probe_ignores_an_empty_file() {
+        let tmp = tempfile::tempdir().unwrap();
+        let path = tmp.path().join("result.json");
+        fs::write(&path, "").unwrap();
+        let mut probe = ResultProbe::new();
+        for _ in 0..3 {
+            assert!(probe.poll(&path).is_none());
+        }
+        fs::write(&path, r#"{"status": "fail", "reason": "r"}"#).unwrap();
+        assert!(probe.poll(&path).is_none());
+        assert!(matches!(
+            probe.poll(&path),
+            Some(Ok(StageResult::Fail { .. }))
+        ));
     }
 
     #[test]

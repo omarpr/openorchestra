@@ -20,6 +20,10 @@ const STALL_AFTER: Duration = Duration::from_secs(45);
 /// parked.
 const STARTUP_TIMEOUT: Duration = Duration::from_secs(90);
 
+/// How long a run reloaded at startup waits for its stage agent's record
+/// (status files are read when watching starts) before taking it as exited.
+const RELOAD_GRACE: Duration = Duration::from_secs(30);
+
 /// Live factory runs and the blueprint they follow.
 pub(crate) struct FactoryState {
     pub(crate) blueprint: Blueprint,
@@ -38,9 +42,16 @@ struct LiveRun {
     probe: ResultProbe,
     /// When the stage's agent was first seen idle with no result.
     idle_since: Option<Instant>,
-    /// When the current attempt's tab opened, until its agent reports any
-    /// state; `None` once it has (or for a run reloaded at startup).
+    /// When the current attempt's tab opened (or the run was reloaded at
+    /// startup), until its agent reports any state; `None` once it has.
     launched_at: Option<Instant>,
+    /// The current attempt's tab has had an agent record of its own. Its
+    /// record going away after that means the agent exited.
+    seen_record: bool,
+    /// The run was reloaded at startup and the current attempt's agent has
+    /// not been seen since: no record within [`RELOAD_GRACE`] means it is
+    /// gone, not that it never started.
+    reloaded: bool,
 }
 
 impl FactoryState {
@@ -76,6 +87,9 @@ impl FactoryState {
                 }
             }
             let member_key = a2a_broker::task_member_pane_key(&run.task_id, &member.worktree_id);
+            // A stage still running: its agent has [`RELOAD_GRACE`] to show
+            // up again, or the run parks as exited (after a reboot, say).
+            let reloaded = matches!(run.state, RunState::Running { .. });
             runs.insert(
                 run.id.clone(),
                 LiveRun {
@@ -85,7 +99,9 @@ impl FactoryState {
                     member_key,
                     probe: ResultProbe::new(),
                     idle_since: None,
-                    launched_at: None,
+                    launched_at: reloaded.then(Instant::now),
+                    seen_record: false,
+                    reloaded,
                 },
             );
         }
@@ -192,6 +208,75 @@ pub(crate) fn stall_action(idle_for: Duration, nudges: u32) -> StallAction {
 /// after its tab opened should be given up on.
 pub(crate) fn startup_action(since_launch: Duration, reported_any_state: bool) -> bool {
     !reported_any_state && since_launch >= STARTUP_TIMEOUT
+}
+
+/// What one tick saw of a running stage, for [`tick_decision`].
+#[derive(Debug, Clone, Copy, Default)]
+pub(crate) struct TickView {
+    /// The probe read the result file this tick (valid or not).
+    pub probed: bool,
+    pub tab_open: bool,
+    /// A result file with something in it exists, not yet read: it may
+    /// still be being written.
+    pub result_pending: bool,
+    /// The stage's tab has an agent record of its own now.
+    pub reported: bool,
+    /// It had one earlier in this attempt.
+    pub reported_before: bool,
+    /// Since the tab opened (or the run reloaded), while nothing reported.
+    pub launched_for: Option<Duration>,
+    /// The run was reloaded at startup; see [`LiveRun::reloaded`].
+    pub reloaded: bool,
+    /// How long the agent has sat idle with no result; `None` when not idle.
+    pub idle_for: Option<Duration>,
+    pub nudges: u32,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum TickDecision {
+    /// Apply what the probe read.
+    Apply,
+    Park(StallCause),
+    Nudge,
+    Wait,
+}
+
+/// What a running stage's tick does, in order: a result read wins; a
+/// result still being written is waited for; then a closed tab, an agent
+/// whose record went away, an agent that never reported, and an idle agent
+/// (wait, nudge once, park).
+pub(crate) fn tick_decision(v: &TickView) -> TickDecision {
+    if v.probed {
+        return TickDecision::Apply;
+    }
+    if v.result_pending {
+        return TickDecision::Wait;
+    }
+    if !v.tab_open {
+        return TickDecision::Park(StallCause::TabClosed);
+    }
+    if v.reported_before && !v.reported {
+        return TickDecision::Park(StallCause::Exited);
+    }
+    if let Some(since) = v.launched_for {
+        if v.reloaded && !v.reported && since >= RELOAD_GRACE {
+            return TickDecision::Park(StallCause::Exited);
+        }
+        if !v.reloaded && startup_action(since, v.reported) {
+            return TickDecision::Park(StallCause::NotStarted);
+        }
+    }
+    match v.idle_for.map(|idle| stall_action(idle, v.nudges)) {
+        Some(StallAction::Nudge) => TickDecision::Nudge,
+        Some(StallAction::Park) => TickDecision::Park(StallCause::NoResult),
+        Some(StallAction::Wait) | None => TickDecision::Wait,
+    }
+}
+
+/// Whether `path` is a file with something in it. An empty result file is
+/// no result: the probe skips it too.
+fn has_content(path: &Path) -> bool {
+    std::fs::metadata(path).is_ok_and(|m| m.len() > 0)
 }
 
 /// Text typed into an agent's terminal: one line, so Enter submits it whole.
@@ -409,6 +494,8 @@ impl HarnessWorkspace {
                 probe: ResultProbe::new(),
                 idle_since: None,
                 launched_at: None,
+                seen_record: false,
+                reloaded: false,
             },
         );
         self.save_factory_run(&id);
@@ -579,6 +666,8 @@ impl HarnessWorkspace {
             live.probe = ResultProbe::new();
             live.idle_since = None;
             live.launched_at = Some(Instant::now());
+            live.seen_record = false;
+            live.reloaded = false;
         }
         self.save_factory_run(run_id);
     }
@@ -873,7 +962,7 @@ impl HarnessWorkspace {
     }
 
     /// Once a second: read each running stage's result, or watch its agent
-    /// for a stall.
+    /// for a stall; and read a stalled stage's late result.
     pub(crate) fn factory_tick(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if self.factory.runs.is_empty() {
             return;
@@ -882,7 +971,7 @@ impl HarnessWorkspace {
             .factory
             .runs
             .values()
-            .filter(|l| matches!(l.run.state, RunState::Running { .. }))
+            .filter(|l| matches!(l.run.state, RunState::Running { .. }) || l.run.is_stalled())
             .map(|l| l.run.id.clone())
             .collect();
         for id in ids {
@@ -895,7 +984,8 @@ impl HarnessWorkspace {
         let Some(live) = self.factory.runs.get(run_id) else {
             return;
         };
-        if !matches!(live.run.state, RunState::Running { .. }) {
+        let stalled = live.run.is_stalled();
+        if !stalled && !matches!(live.run.state, RunState::Running { .. }) {
             return;
         }
         let Some(cur) = live.run.current() else {
@@ -924,57 +1014,68 @@ impl HarnessWorkspace {
         let Some(live) = self.factory.runs.get_mut(run_id) else {
             return;
         };
+        let polled = live.probe.poll(&result_path);
+        if stalled {
+            // Parked with no result: only a late result moves it on, once
+            // the user has unblocked the agent (a folder-trust prompt, a
+            // "continue" typed into its tab).
+            let Some(polled) = polled else {
+                return;
+            };
+            live.run.resume_stalled();
+            live.launched_at = None;
+            live.idle_since = None;
+            let step = match polled {
+                Ok(result) => live.run.apply_result(bp, result, &now),
+                Err(e) => live.run.apply_unreadable(&e, &now),
+            };
+            self.save_factory_run(run_id);
+            return self.apply_factory_step(run_id, step, window, cx);
+        }
+        let reported_before = live.seen_record;
         if reported {
             live.launched_at = None;
+            live.seen_record = true;
         }
-        let mut nudge = None;
-        let step = match live.probe.poll(&result_path) {
-            Some(Ok(result)) => Some(live.run.apply_result(bp, result, &now)),
-            Some(Err(e)) => Some(live.run.apply_unreadable(&e, &now)),
-            // The stage's tab was closed before it wrote a result. A result
-            // written just before is read on the next tick instead.
-            None if !tab_open && !result_path.exists() => {
-                Some(live.run.stalled(StallCause::TabClosed, &now))
+        if state == Some(AgentState::Idle) {
+            live.idle_since.get_or_insert_with(Instant::now);
+        } else {
+            live.idle_since = None;
+        }
+        let view = TickView {
+            probed: polled.is_some(),
+            tab_open,
+            result_pending: has_content(&result_path),
+            reported,
+            reported_before,
+            launched_for: live.launched_at.map(|at| at.elapsed()),
+            reloaded: live.reloaded,
+            idle_for: live.idle_since.map(|at| at.elapsed()),
+            nudges,
+        };
+        let step = match (tick_decision(&view), polled) {
+            (TickDecision::Apply, Some(Ok(result))) => {
+                Some(live.run.apply_result(bp, result, &now))
             }
-            // The agent never reported anything: it is stuck before its first
-            // turn, on a folder-trust prompt or a CLI that did not start.
-            None if !result_path.exists()
-                && live
-                    .launched_at
-                    .is_some_and(|at| startup_action(at.elapsed(), reported)) =>
-            {
-                Some(live.run.stalled(StallCause::NotStarted, &now))
-            }
-            None if state == Some(AgentState::Idle) => {
-                let idle_since = *live.idle_since.get_or_insert_with(Instant::now);
-                match stall_action(idle_since.elapsed(), nudges) {
-                    StallAction::Wait => None,
-                    StallAction::Nudge => {
-                        let text = format!(
-                            "You have not written your openOrchestra factory result yet. When this stage is done, write it to {} as described in {}.",
-                            result_path.display(),
-                            prompt_path.display()
-                        );
-                        nudge = Some(text);
-                        if let Some(cur) = live.run.current_mut() {
-                            cur.nudges += 1;
-                        }
-                        // The next wait starts after the nudge.
-                        live.idle_since = None;
-                        self.save_factory_run(run_id);
-                        None
-                    }
-                    StallAction::Park => Some(live.run.stalled(StallCause::NoResult, &now)),
+            (TickDecision::Apply, Some(Err(e))) => Some(live.run.apply_unreadable(&e, &now)),
+            (TickDecision::Park(cause), _) => Some(live.run.stalled(cause, &now)),
+            (TickDecision::Nudge, _) => {
+                if let Some(cur) = live.run.current_mut() {
+                    cur.nudges += 1;
                 }
-            }
-            None => {
+                // The next wait starts after the nudge.
                 live.idle_since = None;
+                self.save_factory_run(run_id);
+                let text = format!(
+                    "You have not written your openOrchestra factory result yet. When this stage is done, write it to {} as described in {}.",
+                    result_path.display(),
+                    prompt_path.display()
+                );
+                self.type_into_stage(run_id, text, cx);
                 None
             }
+            (TickDecision::Apply | TickDecision::Wait, _) => None,
         };
-        if let Some(text) = nudge {
-            self.type_into_stage(run_id, text, cx);
-        }
         if let Some(step) = step {
             self.save_factory_run(run_id);
             self.apply_factory_step(run_id, step, window, cx);
@@ -1096,6 +1197,109 @@ mod tests {
         assert!(!startup_action(Duration::from_secs(89), false));
         assert!(!startup_action(Duration::from_secs(90), true));
         assert!(startup_action(Duration::from_secs(90), false));
+    }
+
+    /// A live tab, with its agent reported and busy.
+    fn busy() -> TickView {
+        TickView {
+            tab_open: true,
+            reported: true,
+            reported_before: true,
+            ..TickView::default()
+        }
+    }
+
+    #[test]
+    fn tick_reads_a_result_before_anything_else() {
+        let v = TickView {
+            probed: true,
+            tab_open: false,
+            reported_before: true,
+            launched_for: Some(Duration::from_secs(600)),
+            idle_for: Some(Duration::from_secs(600)),
+            nudges: 1,
+            ..TickView::default()
+        };
+        assert_eq!(tick_decision(&v), TickDecision::Apply);
+        // A result still being written holds off every park.
+        let v = TickView {
+            probed: false,
+            result_pending: true,
+            ..v
+        };
+        assert_eq!(tick_decision(&v), TickDecision::Wait);
+    }
+
+    #[test]
+    fn tick_parks_a_closed_tab_then_an_exited_agent() {
+        let closed = TickView {
+            tab_open: false,
+            reported: false,
+            ..busy()
+        };
+        assert_eq!(
+            tick_decision(&closed),
+            TickDecision::Park(StallCause::TabClosed)
+        );
+        // The record was there and is gone: the agent exited mid-turn.
+        let gone = TickView {
+            reported: false,
+            ..busy()
+        };
+        assert_eq!(tick_decision(&gone), TickDecision::Park(StallCause::Exited));
+        assert_eq!(tick_decision(&busy()), TickDecision::Wait);
+    }
+
+    #[test]
+    fn tick_watchdog_says_not_started_or_after_a_reload_exited() {
+        let fresh = |secs, reloaded| TickView {
+            tab_open: true,
+            launched_for: Some(Duration::from_secs(secs)),
+            reloaded,
+            ..TickView::default()
+        };
+        assert_eq!(tick_decision(&fresh(89, false)), TickDecision::Wait);
+        assert_eq!(
+            tick_decision(&fresh(90, false)),
+            TickDecision::Park(StallCause::NotStarted)
+        );
+        assert_eq!(tick_decision(&fresh(29, true)), TickDecision::Wait);
+        assert_eq!(
+            tick_decision(&fresh(30, true)),
+            TickDecision::Park(StallCause::Exited)
+        );
+        // A reloaded run whose agent shows up is not parked.
+        let back = TickView {
+            reported: true,
+            ..fresh(600, true)
+        };
+        assert_eq!(tick_decision(&back), TickDecision::Wait);
+    }
+
+    #[test]
+    fn tick_waits_then_nudges_once_then_parks_an_idle_agent() {
+        let idle = |secs, nudges| TickView {
+            idle_for: Some(Duration::from_secs(secs)),
+            nudges,
+            ..busy()
+        };
+        assert_eq!(tick_decision(&idle(44, 0)), TickDecision::Wait);
+        assert_eq!(tick_decision(&idle(45, 0)), TickDecision::Nudge);
+        assert_eq!(
+            tick_decision(&idle(45, 1)),
+            TickDecision::Park(StallCause::NoResult)
+        );
+    }
+
+    #[test]
+    fn an_empty_result_file_is_no_result() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("result.json");
+        assert!(!has_content(&path));
+        std::fs::write(&path, "").unwrap();
+        assert!(!has_content(&path), "a 0-byte file must not hold off a park");
+        std::fs::write(&path, "{").unwrap();
+        assert!(has_content(&path));
     }
 
     #[test]
@@ -1221,6 +1425,8 @@ mod tests {
                 probe: ::factory::ResultProbe::new(),
                 idle_since: None,
                 launched_at: None,
+                seen_record: false,
+                reloaded: false,
             }
         };
         let runs = [live("/wt/a", &[3, 7]), live("/wt/b", &[9])];
