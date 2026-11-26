@@ -1484,6 +1484,43 @@ mod tests {
     }
 
     #[test]
+    fn tick_parks_before_it_nudges() {
+        // Idle can show with no record of the tab's own (a legacy record),
+        // so every park arm must win over a due nudge.
+        let due = TickView {
+            idle_for: Some(Duration::from_secs(45)),
+            nudges: 0,
+            ..busy()
+        };
+        let closed = TickView {
+            tab_open: false,
+            reported: false,
+            launched_for: Some(Duration::from_secs(90)),
+            ..due
+        };
+        assert_eq!(
+            tick_decision(&closed),
+            TickDecision::Park(StallCause::TabClosed)
+        );
+        let gone = TickView {
+            reported: false,
+            ..due
+        };
+        assert_eq!(tick_decision(&gone), TickDecision::Park(StallCause::Exited));
+        let never = TickView {
+            reported: false,
+            reported_before: false,
+            launched_for: Some(Duration::from_secs(90)),
+            ..due
+        };
+        assert_eq!(
+            tick_decision(&never),
+            TickDecision::Park(StallCause::NotStarted)
+        );
+        assert_eq!(tick_decision(&due), TickDecision::Nudge);
+    }
+
+    #[test]
     fn an_empty_result_file_is_no_result() {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("result.json");
