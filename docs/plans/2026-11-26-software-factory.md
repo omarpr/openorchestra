@@ -306,6 +306,15 @@ WAITING (1)
   Dark mode pass          waiting on usage limit, retry 06:10
 ```
 
+- Opening a run shows its graph: the blueprint's stages as nodes and its
+  routes as edges, with the path this run took drawn over it. The current
+  stage is lit. Each node lists its attempts with their corrections, nudges
+  and outcome, and opens that attempt's tab, prompt and result. The graph is
+  drawn from the blueprint and `run.json`, so it works for any blueprint, not
+  just the default one.
+- An answer-only run shows its answer here. Today it appears only in the
+  finish notification and is lost when that closes.
+
 ### Verification and merge risk
 
 - **Verification skill.** The app scaffolds a per-repo UI verification skill
@@ -357,9 +366,9 @@ Each one is its own design, plan and PR.
    helper has to get through. Answering a permission prompt by hand is
    allowed here; removing those is milestone 4.
 2. **Approvals and the Factory view.** Approval marks, feedback reruns, the
-   start dialog, stage chips, and the run list.
+   start dialog, stage chips, the run list, and the per-run graph.
    *Done when* a request that needs a spec parks, you approve it from the
-   list, and it finishes.
+   list, and it finishes, with the graph showing the path it took.
 3. **Planner and queue.** The `plan` stage, `split`, child runs in a chain,
    stacked PRs, and the cap on active runs.
    *Done when* a big idea produces a stack of draft PRs and a failed item
