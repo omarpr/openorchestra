@@ -632,6 +632,12 @@ pub(crate) fn agent_pill(hx: &HarnessTheme, state: AgentState, t: f32) -> AnyEle
         .into_any_element()
 }
 
+/// [`agent_pill`] as an optional child: `None` at rest, so a row with a flex
+/// gap doesn't spend one on an empty pill at its end.
+pub(crate) fn agent_pill_opt(hx: &HarnessTheme, state: AgentState, t: f32) -> Option<AnyElement> {
+    matches!(state, AgentState::Running | AgentState::Waiting).then(|| agent_pill(hx, state, t))
+}
+
 /// A task agent that should be running but is not. Same shape as
 /// [`agent_pill`], muted (it is a state to act on, not an alarm); the caller
 /// makes it clickable to restart.

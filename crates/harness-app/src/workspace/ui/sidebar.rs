@@ -628,7 +628,7 @@ impl HarnessWorkspace {
                     // themselves against the pair.
                     .items_start()
                     .gap_2()
-                    .px_2()
+                    .px(ui_px(links::ROW_PAD_X))
                     .py_1()
                     .cursor_pointer()
                     .when(coord_focused, |d| d.bg(selected_row_bg(hx)))
@@ -657,7 +657,7 @@ impl HarnessWorkspace {
                     }))
                     .child(
                         div()
-                            .size(px(22.0))
+                            .size(ui_px(links::AVATAR))
                             // Without flex_none the 22px box is a shrinkable
                             // flex item: a long task name squeezed it narrower
                             // than its height, so the initials sat left of
@@ -673,7 +673,7 @@ impl HarnessWorkspace {
                             // baseline (ascent > cap height, descent unused by
                             // all-caps initials), which reads as the text
                             // riding high inside the swatch.
-                            .line_height(px(22.0))
+                            .line_height(ui_px(links::AVATAR))
                             .text_xs()
                             .font_weight(gpui::FontWeight::SEMIBOLD)
                             .text_color(rgb(0xffffff))
@@ -721,11 +721,12 @@ impl HarnessWorkspace {
                     // centre on the name line (the row is top-aligned for the
                     // two-line name/branch). Same 10px mono and the same order
                     // as a repo row — counts, then the pill — so `~N` here
-                    // lines up over the repos' `~N` below.
-                    .child(
+                    // lines up over the repos' `~N` below. Only a coordinator
+                    // has any: an empty strip still cost the name a gap.
+                    .when(multi, |d| d.child(
                         div()
                             .flex_none()
-                            .h(px(22.0))
+                            .h(ui_px(links::AVATAR))
                             .flex()
                             .items_center()
                             .gap_1()
@@ -753,24 +754,16 @@ impl HarnessWorkspace {
                                         cx,
                                     ))
                                 } else {
-                                    d.child(agent_pill(hx, coord_state, now))
+                                    d.children(agent_pill_opt(hx, coord_state, now))
                                 }
                             }),
-                    ),
+                    )),
             );
         // Multi-project tasks draw live connectors in the gutter (see
-        // `links`); a single-member task keeps the plain rule.
-        let mut members = if multi {
-            div().relative().flex().flex_col()
-        } else {
-            div()
-                .flex()
-                .flex_col()
-                .ml(px(12.0))
-                .pl_1()
-                .border_l_1()
-                .border_color(hx.border)
-        };
+        // `links`); a single-member task keeps the plain rule. Either way the
+        // line runs down the avatar's centre, and the rows span the tile so a
+        // highlight meets both of its edges, as the task row's own does.
+        let mut members = div().relative().flex().flex_col();
         let mut visuals: Vec<links::LinkVisual> = Vec::new();
         for m in task.members.iter() {
             let tid = task.id.clone();
@@ -816,11 +809,14 @@ impl HarnessWorkspace {
                     .flex()
                     .items_center()
                     .gap_2()
-                    .px_2()
-                    .py_0p5()
-                    // Fixed height and offset with connectors, so their
-                    // geometry is known without measuring the layout.
-                    .when(multi, |d| d.h(ui_px(links::ROW_H)).ml(ui_px(ROW_INSET)))
+                    .px(ui_px(links::ROW_PAD_X))
+                    // Fixed height with connectors, so their geometry is known
+                    // without measuring the layout. Otherwise the task row's
+                    // own `py_1`: the tile's text then has the same air above
+                    // the avatar as below the last row, and the branch line
+                    // isn't crowded onto the row under it.
+                    .when(multi, |d| d.py_0p5().h(ui_px(links::ROW_H)))
+                    .when(!multi, |d| d.py_1())
                     .rounded_md()
                     // The whole block is already `surface` while its task is
                     // selected, so a `surface` fill here was invisible. The
@@ -856,6 +852,9 @@ impl HarnessWorkspace {
                             cx.notify();
                         }),
                     )
+                    // The avatar's column, where the guide line runs: the label
+                    // after it starts where the task title does.
+                    .child(div().flex_none().w(ui_px(links::AVATAR)))
                     .child(
                         div()
                             .flex_1()
@@ -891,22 +890,40 @@ impl HarnessWorkspace {
                     ))
                     .children(pr.map(|pr| pr_badge(hx, pr)))
                     .children(git_counts(hx, m.ahead, m.behind, m.dirty))
-                    .child(match task_ending {
-                        Some(kind) => busy_pill(hx, kind.doing_label(), now).into_any_element(),
-                        None if self.agent_missing(&task.id, Some(&m.worktree_id)) => restart_pill(
-                            hx,
-                            self.restart_is_fresh(&task.id, Some(&m.worktree_id)),
-                            task.id.clone(),
-                            Some(m.worktree_id.clone()),
-                            cx,
-                        )
-                        .into_any_element(),
-                        None => agent_pill(hx, agent, now).into_any_element(),
+                    // No pill at rest adds no child: an empty one still took a
+                    // gap, which left the badges a gap short of the tile's
+                    // right padding.
+                    .children(match task_ending {
+                        Some(kind) => {
+                            Some(busy_pill(hx, kind.doing_label(), now).into_any_element())
+                        }
+                        None if self.agent_missing(&task.id, Some(&m.worktree_id)) => Some(
+                            restart_pill(
+                                hx,
+                                self.restart_is_fresh(&task.id, Some(&m.worktree_id)),
+                                task.id.clone(),
+                                Some(m.worktree_id.clone()),
+                                cx,
+                            )
+                            .into_any_element(),
+                        ),
+                        None => agent_pill_opt(hx, agent, now),
                     }),
             );
         }
+        // After the rows, so a row's highlight doesn't paint over its line.
         if multi {
             members = members.children(link_connectors(hx, &visuals));
+        } else {
+            members = members.child(
+                div()
+                    .absolute()
+                    .left(ui_px(links::SPINE_X))
+                    .top(px(0.0))
+                    .bottom(px(0.0))
+                    .w(px(1.0))
+                    .bg(hx.border),
+            );
         }
         block = block.child(members);
         block
@@ -1191,10 +1208,6 @@ const ID_NEW_WT: &str = "repo-new-worktree";
 /// same set `render_repo_group` and `render_main_entry` actually render.
 #[cfg(test)]
 const REPO_ID_PREFIXES: [&str; 4] = [ID_TOGGLE, ID_MORE, ID_MAIN, ID_NEW_WT];
-
-/// How far a connected repo row sits in from the task block's edge: past
-/// the spine, where the old rule plus its padding put it.
-const ROW_INSET: f32 = links::SPINE_X + 5.0;
 
 /// A length given in px at the default 16px rem, scaled with the UI font
 /// size (Settings ⌘± changes the rem), so the fixed-height rows and the
