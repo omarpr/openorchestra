@@ -6,8 +6,10 @@ pub mod blueprint;
 pub mod prompt;
 pub mod result;
 pub mod run;
+pub mod store;
 
 pub use blueprint::{Blueprint, BlueprintError, Field, Route, Stage, END};
 pub use prompt::{launch_line, render_stage_prompt};
 pub use result::{parse_result, value_text, StageResult};
 pub use run::{Run, RunState, StageAttempt, Step, MAX_ATTEMPTS};
+pub use store::{load_runs, prepare_stage_dir, runs_dir, save_run, stage_dir, ResultProbe};
