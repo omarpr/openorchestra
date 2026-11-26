@@ -246,6 +246,28 @@ pub(crate) fn pr_request(run: &Run, branch: &str) -> Option<forge::CreatePrReque
     })
 }
 
+/// The task member whose pane key is `member_key` (the one the run started on).
+fn member_for_key<'a>(
+    members: &'a [worktrees::TaskMember],
+    member_key: &str,
+) -> Option<&'a worktrees::TaskMember> {
+    let (_, worktree_id) = a2a_broker::parse_task_member_pane_key(member_key)?;
+    members.iter().find(|m| m.worktree_id == worktree_id)
+}
+
+/// The handoff's PR request: `Ok(None)` for a run with nothing to open, and
+/// an error when there is a PR to open but the member to push from is gone.
+fn handoff_request(
+    run: &Run,
+    member: Option<&worktrees::TaskMember>,
+) -> Result<Option<forge::CreatePrRequest>, String> {
+    match member {
+        Some(m) => Ok(pr_request(run, &m.branch)),
+        None if pr_request(run, "").is_some() => Err("the task's worktree is gone".to_string()),
+        None => Ok(None),
+    }
+}
+
 /// The triage stage's `answer`, when it gave one worth showing.
 fn triage_answer(run: &Run) -> Option<String> {
     let outputs = run
@@ -628,19 +650,24 @@ impl HarnessWorkspace {
         let Some(live) = self.factory.runs.get(run_id) else {
             return;
         };
-        let task = self.task_store.get(&live.run.task_id);
-        let branch = task
-            .and_then(|t| t.members.first())
-            .map(|m| m.branch.clone());
-        let Some(req) = branch.and_then(|b| pr_request(&live.run, &b)) else {
-            if let Some(answer) = triage_answer(&live.run) {
-                self.set_note(answer);
+        let member = self
+            .task_store
+            .get(&live.run.task_id)
+            .and_then(|t| member_for_key(&t.members, &live.member_key));
+        let req = match handoff_request(&live.run, member) {
+            Ok(Some(req)) => req,
+            Ok(None) => {
+                if let Some(answer) = triage_answer(&live.run) {
+                    self.set_note(answer);
+                }
+                return self.finish_factory_handoff(run_id, Ok(None), window, cx);
             }
-            return self.finish_factory_handoff(run_id, Ok(None), window, cx);
+            Err(reason) => {
+                return self.finish_factory_handoff(run_id, Err(reason), window, cx);
+            }
         };
         let cwd = live.cwd.clone();
-        let repo_root = task
-            .and_then(|t| t.members.first())
+        let repo_root = member
             .and_then(|m| self.data.repos.iter().find(|r| r.name == m.repo))
             .map(|r| r.repo_root.clone());
         let run_id = run_id.to_string();
@@ -1073,5 +1100,53 @@ mod tests {
         assert!(pr_request(&run, "b").is_none());
         let run = run_at_handoff(&[("implement", &[("pr_title", "T"), ("pr_body", "")])]);
         assert!(pr_request(&run, "b").is_none());
+    }
+
+    #[test]
+    fn handoff_with_a_pr_but_no_member_fails_and_without_one_ends() {
+        let pr = run_at_handoff(&[("implement", &[("pr_title", "T"), ("pr_body", "B")])]);
+        assert_eq!(
+            handoff_request(&pr, None).unwrap_err(),
+            "the task's worktree is gone"
+        );
+        let answer = run_at_handoff(&[("triage", &[("answer", "Yes.")])]);
+        assert_eq!(handoff_request(&answer, None), Ok(None));
+    }
+
+    #[test]
+    fn the_branch_comes_from_the_member_the_run_started_on() {
+        let mut t = task("t1", 2, false);
+        t.members[0].branch = "first".into();
+        t.members[1].branch = "second".into();
+        let key = a2a_broker::task_member_pane_key("t1", &t.members[1].worktree_id);
+        let m = member_for_key(&t.members, &key).unwrap();
+        assert_eq!(m.branch, "second");
+        assert!(member_for_key(&t.members, "task:t1:member:gone").is_none());
+        let run = run_at_handoff(&[("implement", &[("pr_title", "T"), ("pr_body", "B")])]);
+        let req = handoff_request(&run, Some(m)).unwrap().unwrap();
+        assert_eq!(req.branch, "second");
+    }
+
+    #[test]
+    fn a_retried_handoff_still_sees_the_implement_outputs() {
+        use ::factory::StageResult;
+        let mut run = run_at_handoff(&[("implement", &[("pr_title", "T"), ("pr_body", "B")])]);
+        run.current_mut().unwrap().result = Some(StageResult::Fail {
+            reason: "push failed".into(),
+        });
+        let mut retry = run.current().unwrap().clone();
+        retry.result = None;
+        run.attempts.push(retry);
+        assert_eq!(pr_request(&run, "b").unwrap().title, "T");
+    }
+
+    #[test]
+    fn a_none_or_blank_triage_answer_is_not_shown() {
+        for answer in ["none", "None", "  ", ""] {
+            let run = run_at_handoff(&[("triage", &[("answer", answer)])]);
+            assert_eq!(triage_answer(&run), None, "{answer:?}");
+        }
+        let run = run_at_handoff(&[("triage", &[("answer", "Yes.\nIt is.")])]);
+        assert_eq!(triage_answer(&run).as_deref(), Some("Yes. It is."));
     }
 }
