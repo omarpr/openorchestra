@@ -2896,6 +2896,16 @@ dependencies = [
 ]
 
 [[package]]
+name = "factory"
+version = "0.1.0"
+dependencies = [
+ "serde",
+ "serde_json",
+ "serde_yaml_ng",
+ "tempfile",
+]
+
+[[package]]
 name = "fancy-regex"
 version = "0.19.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -4198,6 +4208,7 @@ dependencies = [
  "dispatch2",
  "editor",
  "env_logger 0.11.8",
+ "factory",
  "file_finder",
  "forge",
  "fs",

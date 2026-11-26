@@ -161,7 +161,6 @@ impl HarnessWorkspace {
     /// where a new visible tab would leave the keyboard on a hidden one. Only
     /// a pane with no active tab shows it. A pane set that is not live yet is
     /// built first, as selecting it would build it.
-    #[expect(dead_code, reason = "the factory stage runner is its caller")]
     pub(crate) fn open_agent_tab_at(
         &mut self,
         target: Resolved,

@@ -1010,6 +1010,8 @@ pub struct HarnessWorkspace {
     /// A removal waiting on the confirm dialog — so a stray click can't drop
     /// a whole project.
     confirm_removal: Option<Removal>,
+    /// Software factory runs and their blueprint (`factory.rs`).
+    factory: factory::FactoryState,
 }
 
 /// Repos whose committed hooks need approval before setup runs:
@@ -1047,6 +1049,7 @@ pub(crate) use diff_rows::*;
 pub(crate) use prefs::*;
 pub(crate) use render::*;
 mod a2a;
+mod factory;
 mod agent_restart;
 mod coordinator;
 pub(crate) mod lifecycle;

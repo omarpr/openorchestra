@@ -302,7 +302,6 @@ impl HarnessWorkspace {
 
     /// The user replaced `kind`'s launch command with a line of their own
     /// (Settings → Agents). Such a launch cannot take a first message.
-    #[expect(dead_code, reason = "the factory stage runner is its caller")]
     pub(crate) fn has_command_override(&self, kind: &AgentKind) -> bool {
         self.prefs
             .agents

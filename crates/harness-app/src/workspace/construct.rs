@@ -160,6 +160,9 @@ impl HarnessWorkspace {
         let (a2a_inbox_tx, a2a_inbox_rx) =
             crossbeam_channel::unbounded::<a2a_broker::InboxDelivery>();
 
+        let (factory, factory_warning) =
+            super::factory::FactoryState::load(&data_dir, task_store.tasks());
+
         let mut this = Self {
             manager,
             task_store,
@@ -329,7 +332,11 @@ impl HarnessWorkspace {
             archived_repos,
             archived_path,
             confirm_removal: None,
+            factory,
         };
+        if let Some(warning) = factory_warning {
+            this.set_error_note(warning);
+        }
         // Appearance before panes: restore_tabs may open an Editor, which
         // constructs a hosted Workspace that observes window appearance and
         // reloads GlobalTheme from ThemeSettings. Sync ThemeSettings first so
@@ -564,6 +571,23 @@ impl HarnessWorkspace {
                             .await;
                     }
                     Err(crossbeam_channel::TryRecvError::Disconnected) => break,
+                }
+            }
+        })
+        .detach();
+
+        // Factory runs: poll each running stage's result file and watch its
+        // agent for a stall. Opening a stage's tab needs the window.
+        cx.spawn_in(window, async move |view, cx| {
+            loop {
+                cx.background_executor()
+                    .timer(Duration::from_secs(1))
+                    .await;
+                if view
+                    .update_in(cx, |ws, window, cx| ws.factory_tick(window, cx))
+                    .is_err()
+                {
+                    break;
                 }
             }
         })
