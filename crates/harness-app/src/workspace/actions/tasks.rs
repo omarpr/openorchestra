@@ -109,8 +109,14 @@ impl HarnessWorkspace {
             e
         });
         let [brief_sub, branch_sub] = [&brief, &branch].map(|field| {
-            cx.subscribe(field, |_, _, event, cx| {
+            cx.subscribe(field, |ws, editor, event, cx| {
                 if matches!(event, editor::EditorEvent::BufferEdited) {
+                    if let Some(dialog) = ws.new_task.as_mut()
+                        && dialog.brief == editor
+                        && !editor.read(cx).text(cx).trim().is_empty()
+                    {
+                        dialog.factory_brief_required = false;
+                    }
                     cx.notify();
                 }
             })
@@ -125,6 +131,8 @@ impl HarnessWorkspace {
             auto_branch_shown: auto,
             _field_subs: [name_sub, brief_sub, branch_sub],
             worktree_for: None,
+            factory: false,
+            factory_brief_required: false,
         });
         self.edit = None;
         self.menu = None;
@@ -137,7 +145,35 @@ impl HarnessWorkspace {
         cx.notify();
     }
 
+    /// Whether the open New Task dialog offers "Run as factory": exactly one
+    /// project (the worktree form's, or one ticked in the picker) and a
+    /// default agent the factory can drive — the kind `create_named` uses.
+    pub(crate) fn new_task_factory_offered(&self) -> bool {
+        let Some(dialog) = self.new_task.as_ref() else {
+            return false;
+        };
+        let projects = if dialog.worktree_for.is_some() {
+            1
+        } else {
+            self.new_task_repos.len()
+        };
+        let kind = default_enabled_agent(&self.prefs);
+        let overridden = kind.as_ref().is_some_and(|k| self.has_command_override(k));
+        crate::workspace::factory::factory_offered(projects, kind.as_ref(), overridden)
+    }
+
+    /// Tick or untick "Run as factory".
+    pub(crate) fn toggle_new_task_factory(&mut self, cx: &mut Context<Self>) {
+        if let Some(dialog) = self.new_task.as_mut() {
+            dialog.factory = !dialog.factory;
+            dialog.factory_brief_required = false;
+            cx.notify();
+        }
+    }
+
     pub(crate) fn submit_new_task(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        // A box ticked and then hidden (a second project added) does not count.
+        let offered = self.new_task_factory_offered();
         let Some(dialog) = self.new_task.as_mut() else {
             return;
         };
@@ -152,6 +188,13 @@ impl HarnessWorkspace {
         }
         let brief = dialog.brief.read(cx).text(cx);
         let brief = brief.trim().to_string();
+        let factory = dialog.factory && offered;
+        if factory && brief.is_empty() {
+            dialog.factory_brief_required = true;
+            window.focus(&dialog.brief.focus_handle(cx), cx);
+            cx.notify();
+            return;
+        }
         let branch_raw = dialog.branch.read(cx).text(cx);
         let branch = {
             let t = branch_raw.trim();
@@ -162,7 +205,7 @@ impl HarnessWorkspace {
             }
         };
         self.new_task = None;
-        match worktree_for {
+        let task_id = match worktree_for {
             // A project's worktree is exactly that one project. Swapped in for
             // the create only, so the TASKS dialog's own project selection is
             // still there the next time it opens.
@@ -172,19 +215,24 @@ impl HarnessWorkspace {
                     std::mem::replace(&mut self.new_task_home, repo.clone()),
                     std::mem::replace(&mut self.new_target_repo, repo),
                 );
-                self.create_named(&name, &brief, branch.as_deref(), window, cx);
+                let task_id = self.create_named(&name, &brief, branch.as_deref(), window, cx);
                 (
                     self.new_task_repos,
                     self.new_task_home,
                     self.new_target_repo,
                 ) = saved;
+                task_id
             }
             None => self.create_named(&name, &brief, branch.as_deref(), window, cx),
+        };
+        if factory && let Some(task_id) = task_id {
+            self.start_factory_run(&task_id, &brief, window, cx);
         }
     }
 
     /// Create a task from a name, optional brief, and optional branch override.
-    /// An empty branch uses `feat/{name_slug}`.
+    /// An empty branch uses `feat/{name_slug}`. Returns the new task's id, or
+    /// `None` when nothing was created.
     pub(crate) fn create_named(
         &mut self,
         name: &str,
@@ -192,11 +240,11 @@ impl HarnessWorkspace {
         branch: Option<&str>,
         window: &mut Window,
         cx: &mut Context<Self>,
-    ) {
+    ) -> Option<String> {
         if self.data.repos.is_empty() {
             self.set_note("add a project first".to_string());
             cx.notify();
-            return;
+            return None;
         }
         // Members: prefer explicit multi-select; fall back to new_target_repo.
         let mut member_names = self.new_task_repos.clone();
@@ -278,12 +326,14 @@ impl HarnessWorkspace {
                 );
                 self.run_visible_setup_hooks(window, cx);
                 if multi {
-                    self.open_start_specialists(task_id, cx);
+                    self.open_start_specialists(task_id.clone(), cx);
                 }
+                Some(task_id)
             }
             Err(e) => {
                 self.set_error_note(format!("create failed: {e}"));
                 cx.notify();
+                None
             }
         }
     }

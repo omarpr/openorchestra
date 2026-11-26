@@ -12,6 +12,10 @@ Unreleased is empty.
 
 ## Unreleased
 
+### Added
+
+- Factory runs (preview): tick "Run as factory" in New Task to triage, implement and open a draft PR on their own.
+
 ### Security
 
 - Phone remote pairing and quick-reply requests use size-bounded, strict JSON deserialization.

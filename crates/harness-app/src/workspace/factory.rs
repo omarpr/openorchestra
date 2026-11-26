@@ -121,6 +121,12 @@ pub(crate) fn factory_supported(kind: &AgentKind) -> bool {
     )
 }
 
+/// Whether New Task offers "Run as factory": one project, and a default
+/// agent the factory can drive with its own launch command.
+pub(crate) fn factory_offered(projects: usize, kind: Option<&AgentKind>, overridden: bool) -> bool {
+    projects == 1 && kind.is_some_and(factory_supported) && !overridden
+}
+
 /// `run-` and the stamp's digits (the `T` of an ISO-8601 stamp kept).
 pub(crate) fn new_run_id(stamp: &str) -> String {
     let digits: String = stamp
@@ -212,6 +218,37 @@ fn run_stage(run: &Run) -> String {
     }
 }
 
+/// The button on a task's factory run bar.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum FactoryBarAction {
+    None,
+    Approve,
+    Retry,
+}
+
+/// The run bar's one line and its button; `None` for a completed run,
+/// which gets no bar.
+pub(crate) fn factory_bar_text(run: &Run) -> Option<(String, FactoryBarAction)> {
+    Some(match &run.state {
+        RunState::Running { stage } => {
+            (format!("Factory: {stage} running"), FactoryBarAction::None)
+        }
+        RunState::AwaitingApproval { stage } => (
+            format!("Factory: {stage} is ready for approval"),
+            FactoryBarAction::Approve,
+        ),
+        RunState::NeedsYou { stage, question } => (
+            format!("Factory: {stage} needs you: {}", one_line(question)),
+            FactoryBarAction::Retry,
+        ),
+        RunState::Failed { stage, reason } => (
+            format!("Factory: {stage} failed: {}", one_line(reason)),
+            FactoryBarAction::Retry,
+        ),
+        RunState::Completed => return None,
+    })
+}
+
 /// The outputs of the last `Done` attempt before the current (handoff) one.
 fn handoff_outputs(run: &Run) -> Option<&BTreeMap<String, serde_json::Value>> {
     let earlier = run.attempts.len().checked_sub(1)?;
@@ -288,7 +325,6 @@ impl HarnessWorkspace {
     /// Start a factory run of the built-in (or the user's) blueprint on
     /// `task_id`, for `request`. Refused, with a note, for a task the
     /// factory cannot run.
-    #[expect(dead_code, reason = "the New Task dialog (Task 8) is its caller")]
     pub(crate) fn start_factory_run(
         &mut self,
         task_id: &str,
@@ -360,7 +396,6 @@ impl HarnessWorkspace {
     }
 
     /// The newest run of `task_id` this session knows about.
-    #[expect(dead_code, reason = "the run bar (Task 8) is its caller")]
     pub(crate) fn factory_run_for_task(&self, task_id: &str) -> Option<&Run> {
         self.factory
             .runs
@@ -381,7 +416,6 @@ impl HarnessWorkspace {
     }
 
     /// Approve the stage `task_id`'s run is waiting on.
-    #[expect(dead_code, reason = "the run bar (Task 8) is its caller")]
     pub(crate) fn factory_approve(
         &mut self,
         task_id: &str,
@@ -401,7 +435,6 @@ impl HarnessWorkspace {
     }
 
     /// Run the stage `task_id`'s run stopped at again, in a new attempt.
-    #[expect(dead_code, reason = "the run bar (Task 8) is its caller")]
     pub(crate) fn factory_retry(
         &mut self,
         task_id: &str,
@@ -866,6 +899,71 @@ mod tests {
         assert!(!factory_supported(&AgentKind::Kimi));
         assert!(!factory_supported(&AgentKind::Grok));
         assert!(!factory_supported(&AgentKind::Other("aider".into())));
+    }
+
+    #[test]
+    fn factory_is_offered_for_one_project_and_a_plain_supported_agent() {
+        let claude = AgentKind::ClaudeCode;
+        assert!(factory_offered(1, Some(&claude), false));
+        assert!(!factory_offered(2, Some(&claude), false));
+        assert!(!factory_offered(1, Some(&claude), true));
+        assert!(!factory_offered(1, Some(&AgentKind::OpenCode), false));
+        assert!(!factory_offered(1, None, false));
+    }
+
+    #[test]
+    fn bar_text_for_each_state() {
+        let bp = ::factory::Blueprint::builtin();
+        let (mut run, _) = ::factory::Run::start("r1", "t1", "Add CSV export", &bp, "1");
+        let mut bar = |state: RunState| {
+            run.state = state;
+            factory_bar_text(&run)
+        };
+        assert_eq!(
+            bar(RunState::Running {
+                stage: "triage".into()
+            }),
+            Some(("Factory: triage running".to_string(), FactoryBarAction::None))
+        );
+        assert_eq!(
+            bar(RunState::AwaitingApproval {
+                stage: "implement".into()
+            }),
+            Some((
+                "Factory: implement is ready for approval".to_string(),
+                FactoryBarAction::Approve
+            ))
+        );
+        assert_eq!(
+            bar(RunState::NeedsYou {
+                stage: "triage".into(),
+                question: "Which CSV dialect?".into()
+            }),
+            Some((
+                "Factory: triage needs you: Which CSV dialect?".to_string(),
+                FactoryBarAction::Retry
+            ))
+        );
+        assert_eq!(
+            bar(RunState::Failed {
+                stage: "handoff".into(),
+                reason: "the repository has no remote to push to".into()
+            }),
+            Some((
+                "Factory: handoff failed: the repository has no remote to push to".to_string(),
+                FactoryBarAction::Retry
+            ))
+        );
+        assert_eq!(bar(RunState::Completed), None);
+        // Free text stays on the bar's one line.
+        assert_eq!(
+            bar(RunState::NeedsYou {
+                stage: "triage".into(),
+                question: "Which one?\nA or B".into()
+            })
+            .map(|(text, _)| text),
+            Some("Factory: triage needs you: Which one? A or B".to_string())
+        );
     }
 
     #[test]

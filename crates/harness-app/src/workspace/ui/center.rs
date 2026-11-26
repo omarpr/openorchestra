@@ -4,6 +4,9 @@
 use super::super::*;
 use crate::workspace::remote::{mark_note, remote_menu_item};
 
+/// The factory run bar's height, above the tab strip.
+const FACTORY_BAR_H: f32 = 28.0;
+
 /// The label that follows the cursor while a tab (or project) is being dragged.
 pub(crate) struct DragGhost {
     pub(crate) label: String,
@@ -168,9 +171,101 @@ impl HarnessWorkspace {
             .h_full()
             .min_w_0()
             .bg(hx.bg0)
+            .children(r.task_id.as_deref().and_then(|t| self.render_factory_bar(t, hx, cx)))
             .child(strip)
             .child(div().flex_1().h_full().min_h_0().child(content))
             .into_any_element()
+    }
+
+    /// Whether the run bar ([`FACTORY_BAR_H`] tall) is above the tab strip.
+    fn factory_bar_shown(&self) -> bool {
+        self.resolve()
+            .and_then(|r| r.task_id)
+            .and_then(|t| self.factory_run_for_task(&t))
+            .and_then(crate::workspace::factory::factory_bar_text)
+            .is_some()
+    }
+
+    /// Where the tab strip's menus drop down from: below the top bar, the
+    /// factory run bar when it shows, and the strip.
+    fn tab_menu_top(&self) -> Pixels {
+        px(72.0 + if self.factory_bar_shown() { FACTORY_BAR_H } else { 0.0 })
+    }
+
+    /// One line above the tab strip while the task's newest factory run is
+    /// not completed: where it is, and the button that moves it on.
+    fn render_factory_bar(
+        &self,
+        task_id: &str,
+        hx: &HarnessTheme,
+        cx: &mut Context<Self>,
+    ) -> Option<AnyElement> {
+        use crate::workspace::factory::{FactoryBarAction, factory_bar_text};
+        let run = self.factory_run_for_task(task_id)?;
+        let (text, action) = factory_bar_text(run)?;
+        let color = match &run.state {
+            ::factory::RunState::Failed { .. } => hx.red,
+            ::factory::RunState::AwaitingApproval { .. } | ::factory::RunState::NeedsYou { .. } => {
+                hx.amber
+            }
+            _ => hx.tx1,
+        };
+        let button = |id: &'static str, label: &'static str, primary: bool| {
+            div()
+                .id(id)
+                .role(gpui::Role::Button)
+                .aria_label(label)
+                .flex_none()
+                .px_1p5()
+                .py_0p5()
+                .rounded_md()
+                .text_xs()
+                .border_1()
+                .border_color(if primary { hx.accent } else { hx.border })
+                .when(primary, |d| d.bg(tint(hx.accent, 0.16)))
+                .text_color(if primary { hx.accent } else { hx.tx1 })
+                .cursor_pointer()
+                .hover(|h| h.bg(hx.surface_hover))
+                .child(label)
+        };
+        let task = task_id.to_string();
+        let button = match action {
+            FactoryBarAction::None => None,
+            FactoryBarAction::Approve => Some(button("factory-approve", "Approve", true).on_click(
+                cx.listener(move |ws, _, window, cx| ws.factory_approve(&task, window, cx)),
+            )),
+            FactoryBarAction::Retry => Some(button("factory-retry", "Retry", false).on_click(
+                cx.listener(move |ws, _, window, cx| ws.factory_retry(&task, window, cx)),
+            )),
+        };
+        Some(
+            div()
+                .id("factory-bar")
+                .flex()
+                .flex_none()
+                .w_full()
+                .min_w_0()
+                .items_center()
+                .gap_2()
+                .h(px(FACTORY_BAR_H))
+                .px_3()
+                .bg(hx.bg1)
+                .border_b_1()
+                .border_color(hx.border)
+                .child(
+                    div()
+                        .id("factory-bar-text")
+                        .flex_1()
+                        .min_w_0()
+                        .truncate()
+                        .text_xs()
+                        .text_color(color)
+                        .tooltip(tip(text.clone()))
+                        .child(text),
+                )
+                .children(button)
+                .into_any_element(),
+        )
     }
 
     /// Chrome above the editor when editing a project hook script: pick
@@ -724,7 +819,7 @@ impl HarnessWorkspace {
         let mut menu = div()
             .absolute()
             .left(x)
-            .top(px(72.0))
+            .top(self.tab_menu_top())
             .w(px(220.0))
             .p(px(4.0))
             .rounded_md()
@@ -783,7 +878,7 @@ impl HarnessWorkspace {
             .absolute()
             .left(x)
             // Just below the top bar + tab strip.
-            .top(px(72.0))
+            .top(self.tab_menu_top())
             .w(px(190.0))
             .p(px(4.0))
             .rounded_md()

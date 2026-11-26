@@ -444,6 +444,12 @@ struct NewTaskDialog {
     /// worktree wording. Under the hood it is still a one-member task, so the
     /// agent, branch and setup hooks behave exactly as for any task.
     worktree_for: Option<String>,
+    /// "Run as factory" is ticked: the new task starts a factory run on its
+    /// brief. Only acted on while the dialog offers it (one project, a
+    /// supported default agent).
+    factory: bool,
+    /// Submitted as a factory run with an empty brief.
+    factory_brief_required: bool,
 }
 
 /// Steps in the post-create "start agents" guide for multi-member tasks.

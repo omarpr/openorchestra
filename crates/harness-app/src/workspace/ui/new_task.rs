@@ -48,6 +48,10 @@ impl HarnessWorkspace {
             "New task"
         };
         let name_error = dialog.name_required.then_some("Enter a name.");
+        let factory_offered = self.new_task_factory_offered();
+        let factory_on = dialog.factory;
+        let brief_error = (factory_offered && dialog.factory_brief_required)
+            .then_some("A factory run needs a request in the brief.");
 
         let field_label = |label: &str| {
             div()
@@ -139,7 +143,18 @@ impl HarnessWorkspace {
                         } else {
                             "Brief"
                         }))
-                        .child(task_input("Brief", &dialog.brief, true, None, hx, cx))
+                        .child(task_input("Brief", &dialog.brief, true, brief_error, hx, cx))
+                        .when_some(brief_error, |d, error| {
+                            d.child(
+                                div()
+                                    .id("new-task-brief-error")
+                                    .role(gpui::Role::Alert)
+                                    .aria_label(error)
+                                    .text_xs()
+                                    .text_color(hx.red)
+                                    .child(error),
+                            )
+                        })
                         .child(div().text_size(px(10.0)).text_color(hx.tx2).child(
                             if is_worktree {
                                 "Given to the agent as its starting prompt."
@@ -148,6 +163,9 @@ impl HarnessWorkspace {
                             },
                         )),
                 )
+                .when(factory_offered, |d| {
+                    d.child(render_factory_checkbox(factory_on, hx, cx))
+                })
                 .child(
                     div()
                         .flex()
@@ -408,6 +426,61 @@ impl HarnessWorkspace {
         }
         col
     }
+}
+
+/// "Run as factory": the quit prompt's checkbox look, in the modal's tab
+/// order like the project checkboxes, with what a run does underneath.
+fn render_factory_checkbox(
+    on: bool,
+    hx: &HarnessTheme,
+    cx: &mut Context<HarnessWorkspace>,
+) -> impl IntoElement {
+    modal_control(
+        "new-task-factory",
+        "Run as factory",
+        gpui::Role::CheckBox,
+        hx,
+    )
+    .aria_toggled(toggled(on))
+    .flex()
+    .items_start()
+    .gap_2()
+    .px_1()
+    .py_0p5()
+    .cursor_pointer()
+    .on_click(cx.listener(|ws, _, _, cx| {
+        cx.stop_propagation();
+        ws.toggle_new_task_factory(cx);
+    }))
+    .child(
+        div()
+            .mt(px(1.0))
+            .size(px(16.0))
+            .flex_none()
+            .flex()
+            .items_center()
+            .justify_center()
+            .rounded_sm()
+            .border_1()
+            .border_color(if on { hx.accent } else { hx.border2 })
+            .when(on, |d| d.bg(hx.accent))
+            .when(on, |d| {
+                d.child(div().text_xs().text_color(rgb(0xffffff)).child("✓"))
+            }),
+    )
+    .child(
+        div()
+            .flex()
+            .flex_col()
+            .min_w_0()
+            .child(div().text_sm().text_color(hx.tx1).child("Run as factory"))
+            .child(
+                div()
+                    .text_size(px(10.0))
+                    .text_color(hx.tx2)
+                    .child("Triage, implement and open a draft PR on its own, in fresh agent tabs."),
+            ),
+    )
 }
 
 fn task_input(
