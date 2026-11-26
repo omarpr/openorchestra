@@ -155,9 +155,14 @@ impl Run {
             } else if name == "feedback" {
                 self.pending_note.take().unwrap_or_else(none)
             } else {
+                // Any other name: the outputs of the latest attempt of a
+                // different stage that is Done, so a retry of this stage
+                // still sees what the earlier stage produced.
                 self.attempts
-                    .last()
-                    .and_then(done_lines)
+                    .iter()
+                    .rev()
+                    .filter(|a| a.stage != stage_name)
+                    .find_map(done_lines)
                     .unwrap_or_else(none)
             };
             inputs.insert(name.to_string(), value);
@@ -728,6 +733,38 @@ mod tests {
                 reason: "gh missing".into()
             }
         );
+    }
+
+    #[test]
+    fn retry_after_foreman_failed_keeps_the_implement_outputs() {
+        let bp = Blueprint::builtin();
+        let (mut run, _) = Run::start("r1", "t1", "x", &bp, T);
+        run.apply_result(&bp, triage("implement"), T);
+        let r = done(
+            "",
+            &[
+                ("summary", "s"),
+                ("checks", "c"),
+                ("pr_title", "Add CSV export"),
+                ("pr_body", "b"),
+            ],
+        );
+        let step = run.apply_result(&bp, r, T);
+        assert_eq!(
+            step,
+            Step::Foreman {
+                stage: "handoff".into()
+            }
+        );
+        assert_eq!(run.foreman_failed("push rejected", T), Step::Fail);
+        let step = run.retry(&bp, None, T);
+        assert_eq!(
+            step,
+            Step::Foreman {
+                stage: "handoff".into()
+            }
+        );
+        assert!(run.current().unwrap().inputs["report"].contains("Add CSV export"));
     }
 
     #[test]
