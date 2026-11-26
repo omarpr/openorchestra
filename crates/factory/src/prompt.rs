@@ -12,7 +12,7 @@ pub fn render_stage_prompt(
 ) -> String {
     let stage = bp.stage(&attempt.stage);
     let mut out = format!(
-        "# openOrchestra factory: {} stage\n\nRun {}, attempt {}. Work only on this stage; later stages run in fresh sessions.\n\n",
+        "# openOrchestra factory: {} stage\n\nRun {}, attempt {}. Work only on this stage; later stages run in fresh sessions.\n\nDo not push, and do not open or edit pull requests; openOrchestra does that.\n\n",
         attempt.stage, run.id, attempt.attempt
     );
     if let Some(stage) = stage {
@@ -156,6 +156,32 @@ mod tests {
         );
         assert!(p.contains("### note"), "{p}");
         assert!(p.contains("Please keep it small"));
+    }
+
+    #[test]
+    fn header_is_verbatim_and_forbids_pushing() {
+        // Every stage, a user blueprint's too: the app pushes and opens the PR.
+        for stage in ["triage", "spec", "implement"] {
+            let (bp, run) = start(stage);
+            let p = render_stage_prompt(
+                &bp,
+                &run,
+                run.current().unwrap(),
+                Path::new("/x/result.json"),
+            );
+            let expected = [
+                format!("# openOrchestra factory: {stage} stage"),
+                String::new(),
+                "Run r1, attempt 1. Work only on this stage; later stages run in fresh sessions."
+                    .to_string(),
+                String::new(),
+                "Do not push, and do not open or edit pull requests; openOrchestra does that."
+                    .to_string(),
+                String::new(),
+            ]
+            .join("\n");
+            assert!(p.starts_with(&expected), "{p}");
+        }
     }
 
     #[test]

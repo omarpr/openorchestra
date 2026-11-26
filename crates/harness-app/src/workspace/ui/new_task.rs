@@ -138,7 +138,8 @@ impl HarnessWorkspace {
                         .flex()
                         .flex_col()
                         .gap_1()
-                        .child(field_label(if is_worktree {
+                        // A factory run needs its request in the brief.
+                        .child(field_label(if is_worktree && !(factory_offered && factory_on) {
                             "Brief (optional)"
                         } else {
                             "Brief"
