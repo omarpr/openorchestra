@@ -159,6 +159,32 @@ mod tests {
     }
 
     #[test]
+    fn finish_contract_is_verbatim() {
+        let (bp, run) = start("triage");
+        let p = render_stage_prompt(
+            &bp,
+            &run,
+            run.current().unwrap(),
+            Path::new("/wt/r1/result.json"),
+        );
+        let expected = [
+            "When this stage is done, write your result as JSON to:",
+            "",
+            "    /wt/r1/result.json",
+            "",
+            "Write the file once, when you are finished. openOrchestra reads it to start the next stage. Use one of these shapes:",
+            "",
+            r#"    {"status": "done", "next": "<stage>", "outputs": {<one key per output below>}}"#,
+            r#"    {"status": "ask", "question": "<what you need from the requester>"}"#,
+            r#"    {"status": "fail", "reason": "<why this stage cannot be done>"}"#,
+            "",
+            r#"Use "ask" only when you cannot go on without the requester's decision."#,
+        ]
+        .join("\n");
+        assert!(p.contains(&expected), "{p}");
+    }
+
+    #[test]
     fn launch_line_is_exact() {
         assert_eq!(
             launch_line(Path::new("/a/prompt.md")),
