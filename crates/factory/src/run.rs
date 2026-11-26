@@ -1,0 +1,769 @@
+//! The run state machine: a pure description of where a run is and what
+//! the app should do next. It never touches the clock, disk or tmux.
+
+use std::collections::BTreeMap;
+
+use serde::{Deserialize, Serialize};
+
+use crate::blueprint::{Blueprint, Stage, END};
+use crate::result::{value_text, StageResult};
+
+/// A run that would need more stage attempts than this is stopped.
+pub const MAX_ATTEMPTS: usize = 20;
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(tag = "state", rename_all = "snake_case")]
+pub enum RunState {
+    Running { stage: String },
+    AwaitingApproval { stage: String },
+    NeedsYou { stage: String, question: String },
+    Failed { stage: String, reason: String },
+    Completed,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct StageAttempt {
+    pub stage: String,
+    pub attempt: u32,
+    pub started_at: String,
+    pub finished_at: Option<String>,
+    pub inputs: BTreeMap<String, String>,
+    pub result: Option<StageResult>,
+    pub corrections: u32,
+    pub nudges: u32,
+    /// Set by the app to the agent tab running the attempt; never read here.
+    #[serde(default)]
+    pub tab_id: Option<u64>,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct Run {
+    pub id: String,
+    pub task_id: String,
+    pub request: String,
+    pub blueprint: String,
+    pub created_at: String,
+    pub state: RunState,
+    pub attempts: Vec<StageAttempt>,
+    pub pending_note: Option<String>,
+}
+
+/// What the app should do after a state change.
+#[derive(Debug, Clone, PartialEq)]
+pub enum Step {
+    /// Open an agent for this stage attempt.
+    Start { stage: String, attempt: u32 },
+    /// The app runs this (foreman) stage itself.
+    Foreman { stage: String },
+    /// Send this message to the stage's agent so it rewrites its result.
+    Correct { message: String },
+    /// Nothing to do until the user acts.
+    Park,
+    /// The run failed.
+    Fail,
+    /// The run completed.
+    Finish,
+}
+
+fn outputs_lines(outputs: &BTreeMap<String, serde_json::Value>) -> String {
+    outputs
+        .iter()
+        .map(|(k, v)| format!("{k}: {}", value_text(v)))
+        .collect::<Vec<_>>()
+        .join("\n")
+}
+
+fn done_lines(attempt: &StageAttempt) -> Option<String> {
+    match &attempt.result {
+        Some(StageResult::Done { outputs, .. }) => Some(outputs_lines(outputs)),
+        _ => None,
+    }
+}
+
+impl Run {
+    pub fn start(id: &str, task_id: &str, request: &str, bp: &Blueprint, now: &str) -> (Run, Step) {
+        let mut run = Run {
+            id: id.to_string(),
+            task_id: task_id.to_string(),
+            request: request.to_string(),
+            blueprint: bp.name.clone(),
+            created_at: now.to_string(),
+            state: RunState::Completed,
+            attempts: Vec::new(),
+            pending_note: None,
+        };
+        let step = run.begin(bp, &bp.start.clone(), now);
+        (run, step)
+    }
+
+    pub fn current(&self) -> Option<&StageAttempt> {
+        self.attempts.last()
+    }
+
+    pub fn current_mut(&mut self) -> Option<&mut StageAttempt> {
+        self.attempts.last_mut()
+    }
+
+    pub fn is_active(&self) -> bool {
+        matches!(
+            self.state,
+            RunState::Running { .. }
+                | RunState::AwaitingApproval { .. }
+                | RunState::NeedsYou { .. }
+        )
+    }
+
+    fn fail(&mut self, stage: &str, reason: String) -> Step {
+        self.state = RunState::Failed {
+            stage: stage.to_string(),
+            reason,
+        };
+        Step::Fail
+    }
+
+    fn latest_done_lines(&self, stage: &str) -> Option<String> {
+        self.attempts
+            .iter()
+            .rev()
+            .filter(|a| a.stage == stage)
+            .find_map(done_lines)
+    }
+
+    fn begin(&mut self, bp: &Blueprint, stage_name: &str, now: &str) -> Step {
+        let Some(stage) = bp.stage(stage_name) else {
+            return self.fail(stage_name, format!("unknown stage {stage_name:?}"));
+        };
+        if self.attempts.len() >= MAX_ATTEMPTS {
+            return self.fail(
+                stage_name,
+                format!("stopped after {MAX_ATTEMPTS} stage attempts"),
+            );
+        }
+        let attempt = 1 + self
+            .attempts
+            .iter()
+            .filter(|a| a.stage == stage_name)
+            .count() as u32;
+        let none = || "(none)".to_string();
+        let mut inputs = BTreeMap::new();
+        for field in &stage.inputs {
+            let name = field.name.as_str();
+            let value = if name == "request" {
+                self.request.clone()
+            } else if bp.stages.contains_key(name) {
+                self.latest_done_lines(name).unwrap_or_else(none)
+            } else if name == "feedback" {
+                self.pending_note.take().unwrap_or_else(none)
+            } else {
+                self.attempts
+                    .last()
+                    .and_then(done_lines)
+                    .unwrap_or_else(none)
+            };
+            inputs.insert(name.to_string(), value);
+        }
+        if let Some(note) = self.pending_note.take() {
+            inputs.insert("note".to_string(), note);
+        }
+        self.attempts.push(StageAttempt {
+            stage: stage_name.to_string(),
+            attempt,
+            started_at: now.to_string(),
+            finished_at: None,
+            inputs,
+            result: None,
+            corrections: 0,
+            nudges: 0,
+            tab_id: None,
+        });
+        self.state = RunState::Running {
+            stage: stage_name.to_string(),
+        };
+        if bp.is_foreman(stage) {
+            Step::Foreman {
+                stage: stage_name.to_string(),
+            }
+        } else {
+            Step::Start {
+                stage: stage_name.to_string(),
+                attempt,
+            }
+        }
+    }
+
+    fn route(&mut self, bp: &Blueprint, next: &str, now: &str) -> Step {
+        if next == END {
+            self.state = RunState::Completed;
+            Step::Finish
+        } else {
+            self.begin(bp, next, now)
+        }
+    }
+
+    /// Check a `Done` result against the stage; returns the resolved `next`.
+    fn validate(
+        stage: &Stage,
+        next: &Option<String>,
+        outputs: &BTreeMap<String, serde_json::Value>,
+    ) -> Result<String, String> {
+        let allowed: Vec<&str> = stage.to.iter().map(|r| r.stage.as_str()).collect();
+        let resolved = match next {
+            Some(n) => n.clone(),
+            None if allowed.len() == 1 => allowed[0].to_string(),
+            None => {
+                return Err(format!(
+                    "\"next\" is missing; set it to one of: {}",
+                    allowed.join(", ")
+                ))
+            }
+        };
+        if !allowed.contains(&resolved.as_str()) {
+            return Err(format!(
+                "\"next\" is {resolved:?}; set it to one of: {}",
+                allowed.join(", ")
+            ));
+        }
+        let missing: Vec<&str> = stage
+            .outputs
+            .iter()
+            .map(|f| f.name.as_str())
+            .filter(|n| !outputs.contains_key(*n))
+            .collect();
+        if !missing.is_empty() {
+            return Err(format!("missing outputs: {}", missing.join(", ")));
+        }
+        Ok(resolved)
+    }
+
+    /// One correction is allowed per attempt; the second invalid result fails.
+    fn invalid(&mut self, problem: String) -> Step {
+        let stage = self.current().map(|a| a.stage.clone()).unwrap_or_default();
+        let Some(cur) = self.current_mut() else {
+            return Step::Park;
+        };
+        if cur.corrections == 0 {
+            cur.corrections += 1;
+            Step::Correct {
+                message: format!(
+                    "Your result was not accepted: {problem}. Write the result file again, corrected."
+                ),
+            }
+        } else {
+            self.fail(
+                &stage,
+                format!("the agent's result was still invalid after a correction: {problem}"),
+            )
+        }
+    }
+
+    fn running_stage(&self) -> Option<String> {
+        match &self.state {
+            RunState::Running { stage } => Some(stage.clone()),
+            _ => None,
+        }
+    }
+
+    fn finish_current(&mut self, result: StageResult, now: &str) {
+        if let Some(cur) = self.current_mut() {
+            cur.result = Some(result);
+            cur.finished_at = Some(now.to_string());
+        }
+    }
+
+    pub fn apply_result(&mut self, bp: &Blueprint, result: StageResult, now: &str) -> Step {
+        let Some(stage_name) = self.running_stage() else {
+            return Step::Park;
+        };
+        let Some(stage) = bp.stage(&stage_name) else {
+            return self.fail(&stage_name, format!("unknown stage {stage_name:?}"));
+        };
+        match result {
+            StageResult::Done { next, outputs } => {
+                let resolved = match Self::validate(stage, &next, &outputs) {
+                    Ok(n) => n,
+                    Err(problem) => return self.invalid(problem),
+                };
+                self.finish_current(
+                    StageResult::Done {
+                        next: Some(resolved.clone()),
+                        outputs,
+                    },
+                    now,
+                );
+                if stage.approval {
+                    self.state = RunState::AwaitingApproval { stage: stage_name };
+                    Step::Park
+                } else {
+                    self.route(bp, &resolved, now)
+                }
+            }
+            StageResult::Ask { question } => {
+                self.finish_current(
+                    StageResult::Ask {
+                        question: question.clone(),
+                    },
+                    now,
+                );
+                self.state = RunState::NeedsYou {
+                    stage: stage_name,
+                    question,
+                };
+                Step::Park
+            }
+            StageResult::Fail { reason } => {
+                self.finish_current(
+                    StageResult::Fail {
+                        reason: reason.clone(),
+                    },
+                    now,
+                );
+                self.fail(&stage_name, reason)
+            }
+        }
+    }
+
+    /// The result file was not valid JSON or not one of the three shapes.
+    pub fn apply_unreadable(&mut self, error: &str, _now: &str) -> Step {
+        if self.running_stage().is_none() {
+            return Step::Park;
+        }
+        self.invalid(format!("the result file could not be read ({error})"))
+    }
+
+    /// The stage's agent stopped without writing a result after a nudge.
+    pub fn stalled(&mut self, _now: &str) -> Step {
+        let Some(stage) = self.running_stage() else {
+            return Step::Park;
+        };
+        self.state = RunState::NeedsYou {
+            question: format!("The {stage} agent stopped without writing its result."),
+            stage,
+        };
+        Step::Park
+    }
+
+    pub fn approve(&mut self, bp: &Blueprint, now: &str) -> Step {
+        if !matches!(self.state, RunState::AwaitingApproval { .. }) {
+            return Step::Park;
+        }
+        let next = match self.current().and_then(|a| a.result.as_ref()) {
+            Some(StageResult::Done { next: Some(n), .. }) => n.clone(),
+            _ => return Step::Park,
+        };
+        self.route(bp, &next, now)
+    }
+
+    pub fn send_feedback(&mut self, bp: &Blueprint, text: &str, now: &str) -> Step {
+        let RunState::AwaitingApproval { stage } = self.state.clone() else {
+            return Step::Park;
+        };
+        self.pending_note = Some(text.to_string());
+        self.begin(bp, &stage, now)
+    }
+
+    pub fn retry(&mut self, bp: &Blueprint, note: Option<&str>, now: &str) -> Step {
+        let stage = match &self.state {
+            RunState::NeedsYou { stage, .. } | RunState::Failed { stage, .. } => stage.clone(),
+            _ => return Step::Park,
+        };
+        self.pending_note = note.map(str::to_string);
+        self.begin(bp, &stage, now)
+    }
+
+    pub fn foreman_done(
+        &mut self,
+        bp: &Blueprint,
+        outputs: BTreeMap<String, serde_json::Value>,
+        now: &str,
+    ) -> Step {
+        let Some(stage_name) = self.running_stage() else {
+            return Step::Park;
+        };
+        let Some(next) = bp
+            .stage(&stage_name)
+            .and_then(|s| s.to.first())
+            .map(|r| r.stage.clone())
+        else {
+            return self.fail(&stage_name, format!("unknown stage {stage_name:?}"));
+        };
+        self.finish_current(
+            StageResult::Done {
+                next: Some(next.clone()),
+                outputs,
+            },
+            now,
+        );
+        self.route(bp, &next, now)
+    }
+
+    pub fn foreman_failed(&mut self, reason: &str, now: &str) -> Step {
+        let Some(stage_name) = self.running_stage() else {
+            return Step::Park;
+        };
+        self.finish_current(
+            StageResult::Fail {
+                reason: reason.to_string(),
+            },
+            now,
+        );
+        self.fail(&stage_name, reason.to_string())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::blueprint::Blueprint;
+    use crate::result::StageResult;
+    use std::collections::BTreeMap;
+
+    const T: &str = "2026-11-26T10:00:00Z";
+
+    fn done(next: &str, outputs: &[(&str, &str)]) -> StageResult {
+        StageResult::Done {
+            next: (!next.is_empty()).then(|| next.to_string()),
+            outputs: outputs
+                .iter()
+                .map(|(k, v)| (k.to_string(), serde_json::json!(v)))
+                .collect(),
+        }
+    }
+
+    fn triage(next: &str) -> StageResult {
+        done(
+            next,
+            &[
+                ("goal", "change"),
+                ("complexity", "small"),
+                ("spec", "no"),
+                ("answer", "none"),
+            ],
+        )
+    }
+
+    fn implement_done() -> StageResult {
+        done(
+            "",
+            &[
+                ("summary", "s"),
+                ("checks", "c"),
+                ("pr_title", "t"),
+                ("pr_body", "b"),
+            ],
+        )
+    }
+
+    fn spec_done() -> StageResult {
+        done("", &[("spec_path", "docs/spec.md"), ("decisions", "d")])
+    }
+
+    #[test]
+    fn start_begins_triage_with_the_request_as_input() {
+        let bp = Blueprint::builtin();
+        let (run, step) = Run::start("r1", "t1", "Add CSV export", &bp, T);
+        assert_eq!(
+            step,
+            Step::Start {
+                stage: "triage".into(),
+                attempt: 1
+            }
+        );
+        assert_eq!(run.current().unwrap().inputs["request"], "Add CSV export");
+        assert!(run.is_active());
+    }
+
+    #[test]
+    fn small_change_goes_triage_implement_handoff_end() {
+        let bp = Blueprint::builtin();
+        let (mut run, _) = Run::start("r1", "t1", "Fix typo", &bp, T);
+        let step = run.apply_result(&bp, triage("implement"), T);
+        assert_eq!(
+            step,
+            Step::Start {
+                stage: "implement".into(),
+                attempt: 1
+            }
+        );
+        assert!(run.current().unwrap().inputs["triage"].contains("goal: change"));
+        let step = run.apply_result(&bp, implement_done(), T);
+        assert_eq!(
+            step,
+            Step::Foreman {
+                stage: "handoff".into()
+            }
+        );
+        assert!(run.current().unwrap().inputs["report"].contains("pr_title: t"));
+        let step = run.foreman_done(
+            &bp,
+            BTreeMap::from([("pr_url".into(), serde_json::json!("u"))]),
+            T,
+        );
+        assert_eq!(step, Step::Finish);
+        assert_eq!(run.state, RunState::Completed);
+        assert!(!run.is_active());
+        assert!(run.current().is_some());
+    }
+
+    #[test]
+    fn spec_stage_parks_for_approval_then_approve_starts_implement() {
+        let bp = Blueprint::builtin();
+        let (mut run, _) = Run::start("r1", "t1", "Add export", &bp, T);
+        run.apply_result(&bp, triage("spec"), T);
+        let step = run.apply_result(&bp, spec_done(), T);
+        assert_eq!(step, Step::Park);
+        assert_eq!(
+            run.state,
+            RunState::AwaitingApproval {
+                stage: "spec".into()
+            }
+        );
+        let step = run.approve(&bp, T);
+        assert_eq!(
+            step,
+            Step::Start {
+                stage: "implement".into(),
+                attempt: 1
+            }
+        );
+        assert!(run.current().unwrap().inputs["spec"].contains("spec_path: docs/spec.md"));
+        // approving again from Running changes nothing
+        let before = run.clone();
+        assert_eq!(run.approve(&bp, T), Step::Park);
+        assert_eq!(run, before);
+    }
+
+    #[test]
+    fn feedback_reruns_spec_with_the_feedback_input() {
+        let bp = Blueprint::builtin();
+        let (mut run, _) = Run::start("r1", "t1", "Add export", &bp, T);
+        run.apply_result(&bp, triage("spec"), T);
+        run.apply_result(&bp, spec_done(), T);
+        let step = run.send_feedback(&bp, "Put it in the View menu", T);
+        assert_eq!(
+            step,
+            Step::Start {
+                stage: "spec".into(),
+                attempt: 2
+            }
+        );
+        let cur = run.current().unwrap();
+        assert_eq!(cur.attempt, 2);
+        assert_eq!(cur.inputs["feedback"], "Put it in the View menu");
+        assert!(!cur.inputs.contains_key("note"));
+        assert_eq!(run.pending_note, None);
+    }
+
+    #[test]
+    fn next_outside_the_routes_gets_one_correction_naming_the_allowed_stages() {
+        let bp = Blueprint::builtin();
+        let (mut run, _) = Run::start("r1", "t1", "x", &bp, T);
+        let step = run.apply_result(&bp, triage("nowhere"), T);
+        match step {
+            Step::Correct { message } => {
+                assert!(message.contains("spec"));
+                assert!(message.contains("implement"));
+                assert!(message.contains("handoff"));
+            }
+            other => panic!("expected Correct, got {other:?}"),
+        }
+        assert_eq!(run.current().unwrap().corrections, 1);
+        assert_eq!(
+            run.state,
+            RunState::Running {
+                stage: "triage".into()
+            }
+        );
+        // missing next with several routes is invalid too
+        let (mut run, _) = Run::start("r2", "t1", "x", &bp, T);
+        assert!(matches!(
+            run.apply_result(&bp, triage(""), T),
+            Step::Correct { .. }
+        ));
+    }
+
+    #[test]
+    fn missing_output_gets_a_correction_naming_it() {
+        let bp = Blueprint::builtin();
+        let (mut run, _) = Run::start("r1", "t1", "x", &bp, T);
+        let r = done("implement", &[("goal", "change")]);
+        match run.apply_result(&bp, r, T) {
+            Step::Correct { message } => assert!(message.contains("complexity")),
+            other => panic!("expected Correct, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn second_bad_result_fails_the_run() {
+        let bp = Blueprint::builtin();
+        let (mut run, _) = Run::start("r1", "t1", "x", &bp, T);
+        run.apply_result(&bp, triage("nowhere"), T);
+        let step = run.apply_result(&bp, triage("nowhere"), T);
+        assert_eq!(step, Step::Fail);
+        match &run.state {
+            RunState::Failed { stage, reason } => {
+                assert_eq!(stage, "triage");
+                assert!(
+                    reason.starts_with("the agent's result was still invalid after a correction: ")
+                );
+            }
+            other => panic!("expected Failed, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn single_route_stage_defaults_next() {
+        let bp = Blueprint::builtin();
+        let (mut run, _) = Run::start("r1", "t1", "x", &bp, T);
+        run.apply_result(&bp, triage("implement"), T);
+        // implement has one route, so no `next` needed (covered) and a stored next is filled in
+        run.apply_result(&bp, implement_done(), T);
+        let prev = &run.attempts[1];
+        assert!(
+            matches!(&prev.result, Some(StageResult::Done { next: Some(n), .. }) if n == "handoff")
+        );
+        assert_eq!(prev.finished_at.as_deref(), Some(T));
+    }
+
+    #[test]
+    fn ask_parks_and_retry_carries_the_answer_as_a_note() {
+        let bp = Blueprint::builtin();
+        let (mut run, _) = Run::start("r1", "t1", "x", &bp, T);
+        let step = run.apply_result(
+            &bp,
+            StageResult::Ask {
+                question: "Which menu?".into(),
+            },
+            T,
+        );
+        assert_eq!(step, Step::Park);
+        assert_eq!(
+            run.state,
+            RunState::NeedsYou {
+                stage: "triage".into(),
+                question: "Which menu?".into()
+            }
+        );
+        assert!(run.is_active());
+        let step = run.retry(&bp, Some("Use the View menu"), T);
+        assert_eq!(
+            step,
+            Step::Start {
+                stage: "triage".into(),
+                attempt: 2
+            }
+        );
+        assert_eq!(run.current().unwrap().inputs["note"], "Use the View menu");
+    }
+
+    #[test]
+    fn fail_result_fails_the_run_and_retry_restarts_the_stage() {
+        let bp = Blueprint::builtin();
+        let (mut run, _) = Run::start("r1", "t1", "x", &bp, T);
+        let step = run.apply_result(
+            &bp,
+            StageResult::Fail {
+                reason: "no repo".into(),
+            },
+            T,
+        );
+        assert_eq!(step, Step::Fail);
+        assert_eq!(
+            run.state,
+            RunState::Failed {
+                stage: "triage".into(),
+                reason: "no repo".into()
+            }
+        );
+        assert!(!run.is_active());
+        let step = run.retry(&bp, None, T);
+        assert_eq!(
+            step,
+            Step::Start {
+                stage: "triage".into(),
+                attempt: 2
+            }
+        );
+    }
+
+    #[test]
+    fn unreadable_result_gets_one_correction_then_fails() {
+        let bp = Blueprint::builtin();
+        let (mut run, _) = Run::start("r1", "t1", "x", &bp, T);
+        match run.apply_unreadable("expected value at line 1", T) {
+            Step::Correct { message } => assert!(message.contains("expected value at line 1")),
+            other => panic!("expected Correct, got {other:?}"),
+        }
+        assert_eq!(
+            run.apply_unreadable("expected value at line 1", T),
+            Step::Fail
+        );
+        assert!(matches!(run.state, RunState::Failed { .. }));
+    }
+
+    #[test]
+    fn stalled_parks_with_a_question_naming_the_stage() {
+        let bp = Blueprint::builtin();
+        let (mut run, _) = Run::start("r1", "t1", "x", &bp, T);
+        assert_eq!(run.stalled(T), Step::Park);
+        assert_eq!(
+            run.state,
+            RunState::NeedsYou {
+                stage: "triage".into(),
+                question: "The triage agent stopped without writing its result.".into()
+            }
+        );
+    }
+
+    #[test]
+    fn foreman_failed_fails_the_run() {
+        let bp = Blueprint::builtin();
+        let (mut run, _) = Run::start("r1", "t1", "x", &bp, T);
+        run.apply_result(&bp, triage("handoff"), T);
+        assert_eq!(run.current().unwrap().stage, "handoff");
+        assert_eq!(run.foreman_failed("gh missing", T), Step::Fail);
+        assert_eq!(
+            run.state,
+            RunState::Failed {
+                stage: "handoff".into(),
+                reason: "gh missing".into()
+            }
+        );
+    }
+
+    #[test]
+    fn runaway_run_fails_after_attempt_cap() {
+        let bp = Blueprint::builtin();
+        let (mut run, _) = Run::start("r1", "t1", "x", &bp, T);
+        run.apply_result(&bp, triage("spec"), T);
+        run.apply_result(&bp, spec_done(), T);
+        let mut step = Step::Park;
+        for _ in 0..MAX_ATTEMPTS {
+            step = run.send_feedback(&bp, "again", T);
+            if step == Step::Fail {
+                break;
+            }
+            run.apply_result(&bp, spec_done(), T);
+        }
+        assert_eq!(step, Step::Fail);
+        assert_eq!(run.attempts.len(), MAX_ATTEMPTS);
+        assert_eq!(
+            run.state,
+            RunState::Failed {
+                stage: "spec".into(),
+                reason: "stopped after 20 stage attempts".into()
+            }
+        );
+    }
+
+    #[test]
+    fn run_round_trips_through_json() {
+        let bp = Blueprint::builtin();
+        let (mut run, _) = Run::start("r1", "t1", "x", &bp, T);
+        run.apply_result(&bp, triage("spec"), T);
+        run.current_mut().unwrap().tab_id = Some(7);
+        run.pending_note = Some("n".into());
+        let text = serde_json::to_string(&run).unwrap();
+        let back: Run = serde_json::from_str(&text).unwrap();
+        assert_eq!(back, run);
+    }
+}
