@@ -48,6 +48,46 @@ pub struct Run {
     pub pending_note: Option<String>,
 }
 
+/// Why a running stage stopped with no result, which names what to check.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum StallCause {
+    /// The agent went idle again after a nudge.
+    NoResult,
+    /// The agent never reported any state after its tab opened.
+    NotStarted,
+    /// The agent's process is gone.
+    Exited,
+    /// openOrchestra could not tell whether the agent is still running.
+    Unreachable,
+    /// The stage's tab was closed.
+    TabClosed,
+    /// openOrchestra quit before the stage got its tab, or in the middle of
+    /// a stage it runs itself.
+    Interrupted,
+}
+
+impl StallCause {
+    /// The question the parked run shows for `stage`.
+    pub fn question(self, stage: &str) -> String {
+        match self {
+            StallCause::NoResult => format!("The {stage} agent stopped without writing its result."),
+            StallCause::NotStarted => format!(
+                "The {stage} agent has not started. Check its tab; it may be waiting on a folder-trust prompt."
+            ),
+            StallCause::Exited => format!("The {stage} agent exited."),
+            StallCause::Unreachable => {
+                format!("openOrchestra could not tell whether the {stage} agent is still running.")
+            }
+            StallCause::TabClosed => {
+                format!("The {stage} tab was closed before its agent wrote a result.")
+            }
+            StallCause::Interrupted => {
+                format!("The {stage} stage was cut short when openOrchestra quit.")
+            }
+        }
+    }
+}
+
 /// What the app should do after a state change.
 #[derive(Debug, Clone, PartialEq)]
 pub enum Step {
@@ -335,16 +375,40 @@ impl Run {
         self.invalid(format!("the result file could not be read ({error})"))
     }
 
-    /// The stage's agent stopped without writing a result after a nudge.
-    pub fn stalled(&mut self, _now: &str) -> Step {
+    /// The running stage stopped with no result, for `cause`.
+    pub fn stalled(&mut self, cause: StallCause, _now: &str) -> Step {
         let Some(stage) = self.running_stage() else {
             return Step::Park;
         };
         self.state = RunState::NeedsYou {
-            question: format!("The {stage} agent stopped without writing its result."),
+            question: cause.question(&stage),
             stage,
         };
         Step::Park
+    }
+
+    /// Whether the run is parked by [`Run::stalled`]: waiting on the user
+    /// with no result on its current attempt. An `ask` stores its result,
+    /// so it is never a stall.
+    pub fn is_stalled(&self) -> bool {
+        matches!(self.state, RunState::NeedsYou { .. })
+            && self.current().is_some_and(|a| a.result.is_none())
+    }
+
+    /// A stalled attempt's result arrived late (the user unblocked its
+    /// agent): the stage is running again, so the caller can apply the
+    /// result. `false`, changing nothing, for a run that is not stalled.
+    pub fn resume_stalled(&mut self) -> bool {
+        if !self.is_stalled() {
+            return false;
+        }
+        let RunState::NeedsYou { stage, .. } = &self.state else {
+            return false;
+        };
+        self.state = RunState::Running {
+            stage: stage.clone(),
+        };
+        true
     }
 
     pub fn approve(&mut self, bp: &Blueprint, now: &str) -> Step {
@@ -709,7 +773,7 @@ mod tests {
     fn stalled_parks_with_a_question_naming_the_stage() {
         let bp = Blueprint::builtin();
         let (mut run, _) = Run::start("r1", "t1", "x", &bp, T);
-        assert_eq!(run.stalled(T), Step::Park);
+        assert_eq!(run.stalled(StallCause::NoResult, T), Step::Park);
         assert_eq!(
             run.state,
             RunState::NeedsYou {
@@ -717,6 +781,77 @@ mod tests {
                 question: "The triage agent stopped without writing its result.".into()
             }
         );
+        assert!(run.is_stalled());
+    }
+
+    #[test]
+    fn each_stall_cause_says_what_to_check() {
+        let q = |cause: StallCause| cause.question("triage");
+        assert_eq!(
+            q(StallCause::NotStarted),
+            "The triage agent has not started. Check its tab; it may be waiting on a folder-trust prompt."
+        );
+        assert_eq!(q(StallCause::Exited), "The triage agent exited.");
+        assert_eq!(
+            q(StallCause::Unreachable),
+            "openOrchestra could not tell whether the triage agent is still running."
+        );
+        assert_eq!(
+            q(StallCause::TabClosed),
+            "The triage tab was closed before its agent wrote a result."
+        );
+        assert_eq!(
+            q(StallCause::Interrupted),
+            "The triage stage was cut short when openOrchestra quit."
+        );
+    }
+
+    #[test]
+    fn a_stalled_attempt_resumes_and_takes_its_late_result() {
+        let bp = Blueprint::builtin();
+        let (mut run, _) = Run::start("r1", "t1", "x", &bp, T);
+        // Not stalled while running: nothing to resume.
+        assert!(!run.resume_stalled());
+        run.stalled(StallCause::NotStarted, T);
+        assert!(run.resume_stalled());
+        assert_eq!(
+            run.state,
+            RunState::Running {
+                stage: "triage".into()
+            }
+        );
+        assert!(!run.is_stalled());
+        assert_eq!(run.attempts.len(), 1, "the same attempt, not a new one");
+        let step = run.apply_result(&bp, triage("implement"), T);
+        assert_eq!(
+            step,
+            Step::Start {
+                stage: "implement".into(),
+                attempt: 1
+            }
+        );
+    }
+
+    #[test]
+    fn an_ask_or_a_failure_is_never_resumed() {
+        let bp = Blueprint::builtin();
+        let (mut run, _) = Run::start("r1", "t1", "x", &bp, T);
+        run.apply_result(
+            &bp,
+            StageResult::Ask {
+                question: "Which?".into(),
+            },
+            T,
+        );
+        assert!(!run.is_stalled());
+        let before = run.clone();
+        assert!(!run.resume_stalled());
+        assert_eq!(run, before);
+
+        let (mut run, _) = Run::start("r2", "t1", "x", &bp, T);
+        run.foreman_failed("no", T);
+        assert!(!run.resume_stalled());
+        assert!(matches!(run.state, RunState::Failed { .. }));
     }
 
     #[test]

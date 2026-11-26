@@ -139,6 +139,14 @@ impl HarnessWorkspace {
             .find(|tab| tab.id == tab_id && tab.agent.is_some())
     }
 
+    /// Without tmux: whether agent tab `tab_id` under `root` still runs its
+    /// agent.
+    pub(crate) fn direct_agent_alive(&self, root: &Path, tab_id: u64, cx: &App) -> bool {
+        self.agent_tab(root, tab_id).is_some_and(|tab| {
+            matches!(&tab.content, TabContent::Terminal(pane) if !pane.read(cx).direct_agent_exited())
+        })
+    }
+
     /// The agent of tab `tab_id` under `root`, if it is an agent tab. An
     /// evicted pane may still have live tmux tabs in its persisted record.
     fn agent_tab_kind(&self, root: &Path, tab_id: u64) -> Option<AgentKind> {
@@ -597,37 +605,58 @@ fn dead_agents(candidates: Vec<(AgentTarget, String)>, has_tmux: bool) -> Vec<Ag
     } else {
         Some(Vec::new())
     };
-    let mut dead = Vec::new();
-    for (target, key) in candidates {
-        // Strongest signal: a stamped pid. Live is authoritative; gone is dead.
-        if let Some(pid) = status_pid(&target) {
-            if !pid_alive(pid) {
-                dead.push(target);
-            }
-            continue;
-        }
-        if procs.is_empty() || panes.is_none() {
-            continue;
-        }
-        let panes = panes.as_deref().unwrap_or(&[]);
-        let prefix = crate::tmux::session_prefix(&key);
-        let session_name = target.tab_id.map(|id| crate::tmux::session_name(&key, id));
-        let pane_pids: Vec<u32> = panes
-            .iter()
-            .filter(|(session, _)| match &session_name {
-                Some(name) => session == name,
-                None => session
-                    .strip_prefix(&prefix)
-                    .is_some_and(|suffix| suffix.parse::<u64>().is_ok()),
-            })
-            .map(|(_, pid)| *pid)
-            .collect();
-        // Either no live session, or the session is now just a shell.
-        if !crate::resource_monitor::agent_running_in(&procs, &pane_pids) {
-            dead.push(target);
-        }
+    candidates
+        .into_iter()
+        .filter(|(target, key)| agent_gone(target, key, &procs, panes.as_deref()) == Some(true))
+        .map(|(target, _)| target)
+        .collect()
+}
+
+/// Whether `target`'s agent (pane key `key`) is gone: `Some(true)` gone,
+/// `Some(false)` alive, `None` no evidence either way. `procs` empty or
+/// `panes` `None` means that listing failed.
+fn agent_gone(
+    target: &AgentTarget,
+    key: &str,
+    procs: &[crate::resource_monitor::ProcInfo],
+    panes: Option<&[(String, u32)]>,
+) -> Option<bool> {
+    // Strongest signal: a stamped pid. Live is authoritative; gone is dead.
+    if let Some(pid) = status_pid(target) {
+        return Some(!pid_alive(pid));
     }
-    dead
+    if procs.is_empty() {
+        return None;
+    }
+    let panes = panes?;
+    let prefix = crate::tmux::session_prefix(key);
+    let session_name = target.tab_id.map(|id| crate::tmux::session_name(key, id));
+    let pane_pids: Vec<u32> = panes
+        .iter()
+        .filter(|(session, _)| match &session_name {
+            Some(name) => session == name,
+            None => session
+                .strip_prefix(&prefix)
+                .is_some_and(|suffix| suffix.parse::<u64>().is_ok()),
+        })
+        .map(|(_, pid)| *pid)
+        .collect();
+    // Either no live session, or the session is now just a shell.
+    Some(!crate::resource_monitor::agent_running_in(procs, &pane_pids))
+}
+
+/// Whether the agent in tmux tab `target` (pane key `key`) is still
+/// running, for the factory before it types into the tab: `Some(true)`
+/// alive, `Some(false)` gone (the tab may be a bare shell now), `None` no
+/// evidence. The same evidence as [`dead_agents`]. Blocking: run off-thread.
+pub(crate) fn tmux_agent_alive(target: &AgentTarget, key: &str) -> Option<bool> {
+    let procs = process_snapshot();
+    let panes = if procs.is_empty() {
+        None
+    } else {
+        crate::tmux::list_session_panes().ok()
+    };
+    agent_gone(target, key, &procs, panes.as_deref()).map(|gone| !gone)
 }
 
 /// Every process's pid, parent and command, for agent-liveness checks.

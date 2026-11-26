@@ -6,7 +6,7 @@
 
 use super::*;
 
-use ::factory::{Blueprint, ResultProbe, Run, RunState, Step};
+use ::factory::{Blueprint, ResultProbe, Run, RunState, StallCause, Step};
 use forge::Forge;
 use std::collections::BTreeMap;
 use std::time::Instant;
@@ -69,7 +69,7 @@ impl FactoryState {
             if matches!(run.state, RunState::Running { .. })
                 && run.current().is_none_or(|a| a.tab_id.is_none())
             {
-                run.stalled(&now);
+                run.stalled(StallCause::Interrupted, &now);
                 if let Err(e) = ::factory::save_run(&::factory::runs_dir(&tasks_root, &slug), &run)
                 {
                     log::warn!("could not save factory run {}: {e}", run.id);
@@ -199,6 +199,16 @@ fn one_line(text: &str) -> String {
     text.chars()
         .map(|c| if c == '\n' || c == '\r' { ' ' } else { c })
         .collect()
+}
+
+/// The one line typed after a rejected result. Only paths the app built,
+/// never the agent's own text: the tab may be a shell by the time it lands.
+fn correction_line(correction_path: &Path, result_path: &Path) -> String {
+    format!(
+        "Your openOrchestra factory result was not accepted. Read {} for why, then write the corrected result to {}.",
+        correction_path.display(),
+        result_path.display()
+    )
 }
 
 /// The running attempt's stage folder files: `(prompt_path, result_path)`.
@@ -488,7 +498,7 @@ impl HarnessWorkspace {
                 self.start_factory_stage(run_id, &stage, attempt, window, cx)
             }
             Step::Foreman { .. } => self.run_factory_handoff(run_id, window, cx),
-            Step::Correct { message } => self.correct_factory_stage(run_id, &message),
+            Step::Correct { message } => self.correct_factory_stage(run_id, &message, cx),
             Step::Park => self.factory_parked(run_id),
             Step::Fail => self.factory_failed(run_id),
             Step::Finish => {
@@ -591,31 +601,106 @@ impl HarnessWorkspace {
     }
 
     /// Tell the stage's agent its result was rejected, after removing it so
-    /// the rewrite is the next file the probe sees.
-    fn correct_factory_stage(&mut self, run_id: &str, message: &str) {
+    /// the rewrite is the next file the probe sees. The reason quotes the
+    /// agent's own result, so it goes into `correction.md` next to the
+    /// result file and only a fixed line naming that file is typed.
+    fn correct_factory_stage(&mut self, run_id: &str, message: &str, cx: &mut Context<Self>) {
+        let now = super::now_stamp();
         let Some(live) = self.factory.runs.get_mut(run_id) else {
             return;
         };
-        let tab_id = live.run.current().and_then(|a| a.tab_id);
-        if let (Some(tab_id), Some((_, result_path))) = (tab_id, attempt_paths(live)) {
-            match std::fs::remove_file(&result_path) {
-                Ok(()) => {}
-                Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
-                Err(e) => log::warn!("could not remove {}: {e}", result_path.display()),
-            }
-            let text = format!(
-                "{} Write the corrected result to {}.",
-                one_line(message),
-                result_path.display()
-            );
-            crate::tmux::send_keys_async(
-                &crate::tmux::session_name(&live.member_key, tab_id),
-                &text,
-            );
+        let Some((_, result_path)) = attempt_paths(live) else {
+            return;
+        };
+        match std::fs::remove_file(&result_path) {
+            Ok(()) => {}
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+            Err(e) => log::warn!("could not remove {}: {e}", result_path.display()),
         }
         live.probe = ResultProbe::new();
         live.idle_since = None;
+        let correction_path = result_path.with_file_name("correction.md");
+        if let Err(e) = std::fs::write(&correction_path, format!("{message}\n")) {
+            live.run
+                .foreman_failed(&format!("could not write the correction ({e})"), &now);
+            return self.factory_failed(run_id);
+        }
         self.save_factory_run(run_id);
+        let text = correction_line(&correction_path, &result_path);
+        self.type_into_stage(run_id, text, cx);
+    }
+
+    /// Type `text` into the current attempt's tab, but only once its agent
+    /// is known to be running there. After an agent exits its tab falls
+    /// back to a shell, which would run the line as a command; then, or
+    /// with no evidence either way, the run parks instead.
+    fn type_into_stage(&mut self, run_id: &str, text: String, cx: &mut Context<Self>) {
+        let Some(live) = self.factory.runs.get(run_id) else {
+            return;
+        };
+        let Some(tab_id) = live.run.current().and_then(|a| a.tab_id) else {
+            return;
+        };
+        let attempt = live.run.attempts.len();
+        let key = live.member_key.clone();
+        let cwd = live.cwd.clone();
+        let session = crate::tmux::session_name(&key, tab_id);
+        if !self.has_tmux {
+            if self.direct_agent_alive(&cwd, tab_id, cx) {
+                crate::tmux::send_keys_async(&session, &text);
+            } else {
+                self.factory_agent_gone(run_id, attempt, tab_id, Some(false), cx);
+            }
+            return;
+        }
+        let run_id = run_id.to_string();
+        let target = crate::conductor::AgentTarget::new(&cwd, Some(tab_id));
+        cx.spawn(async move |view, cx| {
+            let alive = cx
+                .background_spawn(async move {
+                    let alive = super::state::tmux_agent_alive(&target, &key);
+                    if alive == Some(true) {
+                        crate::tmux::send_keys(&session, &text);
+                    }
+                    alive
+                })
+                .await;
+            if alive != Some(true) {
+                let _ = view.update(cx, |ws, cx| {
+                    ws.factory_agent_gone(&run_id, attempt, tab_id, alive, cx)
+                });
+            }
+        })
+        .detach();
+    }
+
+    /// The agent `type_into_stage` was about to type to is gone (`alive`
+    /// `Some(false)`) or could not be checked (`None`): park the run, if it
+    /// is still on that attempt and tab.
+    fn factory_agent_gone(
+        &mut self,
+        run_id: &str,
+        attempt: usize,
+        tab_id: u64,
+        alive: Option<bool>,
+        cx: &mut Context<Self>,
+    ) {
+        let now = super::now_stamp();
+        let Some(live) = self.factory.runs.get_mut(run_id) else {
+            return;
+        };
+        let same_attempt = live.run.attempts.len() == attempt
+            && live.run.current().and_then(|a| a.tab_id) == Some(tab_id);
+        if !same_attempt || !matches!(live.run.state, RunState::Running { .. }) {
+            return;
+        }
+        let cause = match alive {
+            Some(false) => StallCause::Exited,
+            _ => StallCause::Unreachable,
+        };
+        live.run.stalled(cause, &now);
+        self.factory_parked(run_id);
+        cx.notify();
     }
 
     /// The run waits on the user: approval, an answer, or a stalled agent.
@@ -842,12 +927,15 @@ impl HarnessWorkspace {
         if reported {
             live.launched_at = None;
         }
+        let mut nudge = None;
         let step = match live.probe.poll(&result_path) {
             Some(Ok(result)) => Some(live.run.apply_result(bp, result, &now)),
             Some(Err(e)) => Some(live.run.apply_unreadable(&e, &now)),
             // The stage's tab was closed before it wrote a result. A result
             // written just before is read on the next tick instead.
-            None if !tab_open && !result_path.exists() => Some(live.run.stalled(&now)),
+            None if !tab_open && !result_path.exists() => {
+                Some(live.run.stalled(StallCause::TabClosed, &now))
+            }
             // The agent never reported anything: it is stuck before its first
             // turn, on a folder-trust prompt or a CLI that did not start.
             None if !result_path.exists()
@@ -855,7 +943,7 @@ impl HarnessWorkspace {
                     .launched_at
                     .is_some_and(|at| startup_action(at.elapsed(), reported)) =>
             {
-                Some(live.run.stalled(&now))
+                Some(live.run.stalled(StallCause::NotStarted, &now))
             }
             None if state == Some(AgentState::Idle) => {
                 let idle_since = *live.idle_since.get_or_insert_with(Instant::now);
@@ -867,10 +955,7 @@ impl HarnessWorkspace {
                             result_path.display(),
                             prompt_path.display()
                         );
-                        crate::tmux::send_keys_async(
-                            &crate::tmux::session_name(&live.member_key, tab_id),
-                            &text,
-                        );
+                        nudge = Some(text);
                         if let Some(cur) = live.run.current_mut() {
                             cur.nudges += 1;
                         }
@@ -879,7 +964,7 @@ impl HarnessWorkspace {
                         self.save_factory_run(run_id);
                         None
                     }
-                    StallAction::Park => Some(live.run.stalled(&now)),
+                    StallAction::Park => Some(live.run.stalled(StallCause::NoResult, &now)),
                 }
             }
             None => {
@@ -887,6 +972,9 @@ impl HarnessWorkspace {
                 None
             }
         };
+        if let Some(text) = nudge {
+            self.type_into_stage(run_id, text, cx);
+        }
         if let Some(step) = step {
             self.save_factory_run(run_id);
             self.apply_factory_step(run_id, step, window, cx);
@@ -1246,6 +1334,25 @@ mod tests {
         retry.result = None;
         run.attempts.push(retry);
         assert_eq!(pr_request(&run, "b").unwrap().title, "T");
+    }
+
+    #[test]
+    fn a_correction_types_only_app_built_paths() {
+        let dir = Path::new("/wt/.harness/factory/r1/triage-1");
+        let (correction, result) = (dir.join("correction.md"), dir.join("result.json"));
+        let line = correction_line(&correction, &result);
+        assert_eq!(
+            line,
+            format!(
+                "Your openOrchestra factory result was not accepted. Read {} for why, then write the corrected result to {}.",
+                correction.display(),
+                result.display()
+            )
+        );
+        // Nothing a shell would expand if the tab is a shell by then.
+        for c in ['`', '$', '"', '\''] {
+            assert!(!line.contains(c), "{c:?} in {line}");
+        }
     }
 
     #[test]
