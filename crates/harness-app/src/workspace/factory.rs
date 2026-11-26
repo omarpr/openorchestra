@@ -362,7 +362,9 @@ fn handoff_outputs(run: &Run) -> Option<&BTreeMap<String, serde_json::Value>> {
 pub(crate) fn pr_request(run: &Run, branch: &str) -> Option<forge::CreatePrRequest> {
     let outputs = handoff_outputs(run)?;
     let text = |key: &str| {
-        let t = ::factory::value_text(outputs.get(key)?).trim().to_string();
+        // `"pr_title": null` is a missing title, not one that reads "null".
+        let value = outputs.get(key).filter(|v| !v.is_null())?;
+        let t = ::factory::value_text(value).trim().to_string();
         (!t.is_empty()).then_some(t)
     };
     let (title, body) = (text("pr_title")?, text("pr_body")?);
@@ -388,6 +390,86 @@ fn forge_error_text(e: &forge::ForgeError) -> String {
     }
 }
 
+/// The link a note shows for `pr`: its URL, else its number.
+fn pr_link(pr: &forge::PrInfo) -> String {
+    pr.url.clone().unwrap_or_else(|| format!("#{}", pr.number))
+}
+
+/// The branch's pull request when it is still open (a draft counts).
+fn live_pr(found: Result<Option<forge::PrInfo>, forge::ForgeError>) -> Option<String> {
+    found
+        .ok()
+        .flatten()
+        .filter(|pr| matches!(pr.state, forge::PrState::Open | forge::PrState::Draft))
+        .map(|pr| pr_link(&pr))
+}
+
+/// Open the handoff's draft PR, or take the one already open for the
+/// branch: an earlier handoff may have opened it before failing (or before
+/// the app quit), or the user opened it by hand. A failed create is checked
+/// once more, since gh may have opened the PR and failed after.
+fn open_or_find_pr(
+    forge: &impl Forge,
+    cwd: &Path,
+    req: &forge::CreatePrRequest,
+) -> Result<String, String> {
+    if let Some(url) = live_pr(forge.pr_for_branch(cwd, &req.branch)) {
+        return Ok(url);
+    }
+    match forge.create_pr(cwd, req) {
+        Ok(pr) => Ok(pr_link(&pr)),
+        Err(e) => live_pr(forge.pr_for_branch(cwd, &req.branch)).ok_or_else(|| forge_error_text(&e)),
+    }
+}
+
+/// Runs the handoff's git and gh with git's terminal prompts off, so a push
+/// that needs credentials fails instead of waiting on a prompt in no window.
+#[derive(Debug, Clone, Copy)]
+struct NoPromptRunner;
+
+impl NoPromptRunner {
+    fn output(cwd: Option<&Path>, program: &str, args: &[&str]) -> std::io::Result<std::process::Output> {
+        let mut cmd = os_compat::process::command(program);
+        cmd.args(args).env("GIT_TERMINAL_PROMPT", "0");
+        if let Some(dir) = cwd {
+            cmd.current_dir(dir);
+        }
+        cmd.output()
+    }
+}
+
+impl worktrees::CommandRunner for NoPromptRunner {
+    fn run(
+        &self,
+        cwd: Option<&Path>,
+        program: &str,
+        args: &[&str],
+    ) -> std::io::Result<worktrees::CommandOutput> {
+        let out = Self::output(cwd, program, args)?;
+        Ok(worktrees::CommandOutput {
+            status: out.status.code(),
+            stdout: String::from_utf8_lossy(&out.stdout).into_owned(),
+            stderr: String::from_utf8_lossy(&out.stderr).into_owned(),
+        })
+    }
+}
+
+impl forge::CommandRunner for NoPromptRunner {
+    fn run(
+        &self,
+        cwd: Option<&Path>,
+        program: &str,
+        args: &[&str],
+    ) -> std::io::Result<forge::CommandOutput> {
+        let out = Self::output(cwd, program, args)?;
+        Ok(forge::CommandOutput {
+            status: out.status.code(),
+            stdout: String::from_utf8_lossy(&out.stdout).into_owned(),
+            stderr: String::from_utf8_lossy(&out.stderr).into_owned(),
+        })
+    }
+}
+
 /// The task member whose pane key is `member_key` (the one the run started on).
 fn member_for_key<'a>(
     members: &'a [worktrees::TaskMember],
@@ -410,20 +492,41 @@ fn handoff_request(
     }
 }
 
-/// The triage stage's `answer`, when it gave one worth showing.
-fn triage_answer(run: &Run) -> Option<String> {
-    let outputs = run
-        .attempts
+/// The latest Done triage attempt's outputs.
+fn triage_outputs(run: &Run) -> Option<&BTreeMap<String, serde_json::Value>> {
+    run.attempts
         .iter()
         .rev()
         .filter(|a| a.stage == "triage")
         .find_map(|a| match &a.result {
             Some(::factory::StageResult::Done { outputs, .. }) => Some(outputs),
             _ => None,
-        })?;
-    let answer = one_line(&::factory::value_text(outputs.get("answer")?));
-    let answer = answer.trim();
-    (!answer.is_empty() && !answer.eq_ignore_ascii_case("none")).then(|| answer.to_string())
+        })
+}
+
+/// Triage's output `key` on one line, trimmed; `None` when blank.
+fn triage_text(run: &Run, key: &str) -> Option<String> {
+    let text = one_line(&::factory::value_text(triage_outputs(run)?.get(key)?));
+    let text = text.trim();
+    (!text.is_empty()).then(|| text.to_string())
+}
+
+/// The triage stage's `answer`, when it gave one worth showing.
+fn triage_answer(run: &Run) -> Option<String> {
+    triage_text(run, "answer").filter(|a| !a.eq_ignore_ascii_case("none"))
+}
+
+/// The note a run that opened no PR ends with, for task `task`: what is
+/// missing when triage found the request unclear, else triage's answer.
+fn no_pr_note(run: &Run, task: &str) -> Option<String> {
+    let unclear = triage_text(run, "goal").is_some_and(|g| g.eq_ignore_ascii_case("unclear"));
+    if !unclear {
+        return triage_answer(run);
+    }
+    Some(match triage_text(run, "complexity") {
+        Some(missing) => format!("‘{task}’: the request is unclear: {missing}"),
+        None => format!("‘{task}’: the request is unclear."),
+    })
 }
 
 impl HarnessWorkspace {
@@ -500,6 +603,21 @@ impl HarnessWorkspace {
         );
         self.save_factory_run(&id);
         self.apply_factory_step(&id, step, window, cx);
+        // Without gh the run can still do its work, but not open its PR:
+        // say so now rather than at the handoff. `gh --version` blocks.
+        let name = task.name.clone();
+        cx.spawn(async move |view, cx| {
+            let gh = cx.background_spawn(async { GhCli::new().available() }).await;
+            if !gh {
+                let _ = view.update(cx, |ws, cx| {
+                    ws.set_note(format!(
+                        "‘{name}’: the GitHub CLI (gh) is not installed or not signed in, so the factory run cannot open its draft PR at the end."
+                    ));
+                    cx.notify();
+                });
+            }
+        })
+        .detach();
     }
 
     /// The newest run of `task_id` this session knows about.
@@ -874,8 +992,9 @@ impl HarnessWorkspace {
         let req = match handoff_request(&live.run, member) {
             Ok(Some(req)) => req,
             Ok(None) => {
-                if let Some(answer) = triage_answer(&live.run) {
-                    self.set_note(answer);
+                let task = self.factory_task(run_id).map(|(name, _)| name).unwrap_or_default();
+                if let Some(note) = no_pr_note(&live.run, &task) {
+                    self.set_note(note);
                 }
                 return self.finish_factory_handoff(run_id, Ok(None), window, cx);
             }
@@ -891,16 +1010,13 @@ impl HarnessWorkspace {
         cx.spawn_in(window, async move |view, cx| {
             let result = cx
                 .background_spawn(async move {
-                    let git = GitWorktrees::new(SystemRunner);
+                    let git = GitWorktrees::new(NoPromptRunner);
                     let remote = git
                         .default_remote(&cwd)
                         .ok_or_else(|| "the repository has no remote to push to".to_string())?;
                     git.push(&cwd, Some((remote.as_str(), req.branch.as_str())))
                         .map_err(|e| e.to_string())?;
-                    let pr = GhCli::new()
-                        .create_pr(&cwd, &req)
-                        .map_err(|e| forge_error_text(&e))?;
-                    Ok(pr.url.unwrap_or_else(|| format!("#{}", pr.number)))
+                    open_or_find_pr(&GhCli::with_runner(NoPromptRunner), &cwd, &req)
                 })
                 .await;
             view.update_in(cx, |ws, window, cx| {
@@ -924,6 +1040,9 @@ impl HarnessWorkspace {
         cx: &mut Context<Self>,
     ) {
         let now = super::now_stamp();
+        if let (Ok(Some(url)), Some((task, _))) = (&outcome, self.factory_task(run_id)) {
+            self.set_note(format!("‘{task}’: draft PR opened: {url}"));
+        }
         let Some(live) = self.factory.runs.get_mut(run_id) else {
             return;
         };
@@ -1574,6 +1693,187 @@ mod tests {
             forge_error_text(&failed),
             "gh pr create failed (exit code 1): no commits"
         );
+    }
+
+    #[test]
+    fn a_null_pr_title_is_missing() {
+        let mut run = run_at_handoff(&[("implement", &[("pr_title", "T"), ("pr_body", "B")])]);
+        if let Some(::factory::StageResult::Done { outputs, .. }) = &mut run.attempts[0].result {
+            outputs.insert("pr_title".into(), serde_json::Value::Null);
+        }
+        assert!(pr_request(&run, "b").is_none());
+    }
+
+    #[test]
+    fn an_unclear_request_says_what_is_missing() {
+        let run = run_at_handoff(&[(
+            "triage",
+            &[
+                ("goal", "unclear"),
+                ("complexity", "Which export format?\nCSV or JSON."),
+                ("answer", "none"),
+            ],
+        )]);
+        assert_eq!(
+            no_pr_note(&run, "Export").as_deref(),
+            Some("‘Export’: the request is unclear: Which export format? CSV or JSON.")
+        );
+        let run = run_at_handoff(&[("triage", &[("goal", "Unclear"), ("complexity", " ")])]);
+        assert_eq!(
+            no_pr_note(&run, "Export").as_deref(),
+            Some("‘Export’: the request is unclear.")
+        );
+        // An answer-only run shows its answer.
+        let run = run_at_handoff(&[("triage", &[("goal", "answer"), ("answer", "Yes.")])]);
+        assert_eq!(no_pr_note(&run, "Export").as_deref(), Some("Yes."));
+    }
+
+    /// A forge whose `pr_for_branch` answers in turn and whose `create_pr`
+    /// answers once, counting the creates.
+    struct StubForge {
+        found: std::sync::Mutex<Vec<Result<Option<forge::PrInfo>, forge::ForgeError>>>,
+        create: std::sync::Mutex<Option<Result<forge::PrInfo, forge::ForgeError>>>,
+        creates: std::sync::atomic::AtomicUsize,
+    }
+
+    impl StubForge {
+        fn new(
+            found: Vec<Result<Option<forge::PrInfo>, forge::ForgeError>>,
+            create: Result<forge::PrInfo, forge::ForgeError>,
+        ) -> Self {
+            StubForge {
+                found: std::sync::Mutex::new(found.into_iter().rev().collect()),
+                create: std::sync::Mutex::new(Some(create)),
+                creates: Default::default(),
+            }
+        }
+
+        fn creates(&self) -> usize {
+            self.creates.load(std::sync::atomic::Ordering::SeqCst)
+        }
+    }
+
+    impl Forge for StubForge {
+        fn available(&self) -> bool {
+            true
+        }
+
+        fn pr_for_branch(
+            &self,
+            _: &Path,
+            _: &str,
+        ) -> Result<Option<forge::PrInfo>, forge::ForgeError> {
+            self.found.lock().unwrap().pop().expect("an unexpected pr_for_branch")
+        }
+
+        fn checks_for_branch(
+            &self,
+            _: &Path,
+            _: &str,
+        ) -> Result<Vec<forge::CheckRun>, forge::ForgeError> {
+            Ok(Vec::new())
+        }
+
+        fn create_pr(
+            &self,
+            _: &Path,
+            _: &forge::CreatePrRequest,
+        ) -> Result<forge::PrInfo, forge::ForgeError> {
+            self.creates.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            self.create.lock().unwrap().take().expect("a second create_pr")
+        }
+    }
+
+    fn pr(number: u64, state: forge::PrState) -> forge::PrInfo {
+        forge::PrInfo {
+            number,
+            state,
+            title: "T".into(),
+            url: Some(format!("https://github.com/o/r/pull/{number}")),
+        }
+    }
+
+    fn handoff_req() -> forge::CreatePrRequest {
+        forge::CreatePrRequest {
+            branch: "add-csv".into(),
+            title: "T".into(),
+            body: "B".into(),
+            base: None,
+            draft: true,
+        }
+    }
+
+    #[test]
+    fn handoff_takes_the_open_pr_a_retry_finds() {
+        use forge::PrState;
+        let failed = || {
+            Err(forge::ForgeError::CommandFailed {
+                message: "a pull request for branch add-csv already exists".into(),
+            })
+        };
+        let wt = Path::new("/wt");
+        // Opened by an earlier handoff (or the user), draft or not: no create.
+        for state in [PrState::Draft, PrState::Open] {
+            let forge = StubForge::new(vec![Ok(Some(pr(7, state)))], failed());
+            assert_eq!(
+                open_or_find_pr(&forge, wt, &handoff_req()).as_deref(),
+                Ok("https://github.com/o/r/pull/7")
+            );
+            assert_eq!(forge.creates(), 0);
+        }
+        // A merged or closed PR, none, or a failing look: open a new one.
+        for found in [
+            Ok(Some(pr(3, PrState::Merged))),
+            Ok(Some(pr(3, PrState::Closed))),
+            Ok(None),
+            Err(forge::ForgeError::Unavailable),
+        ] {
+            let forge = StubForge::new(vec![found], Ok(pr(8, PrState::Draft)));
+            assert_eq!(
+                open_or_find_pr(&forge, wt, &handoff_req()).as_deref(),
+                Ok("https://github.com/o/r/pull/8")
+            );
+            assert_eq!(forge.creates(), 1);
+        }
+        // The create failed, but the PR is open after all.
+        let forge = StubForge::new(vec![Ok(None), Ok(Some(pr(9, PrState::Draft)))], failed());
+        assert_eq!(
+            open_or_find_pr(&forge, wt, &handoff_req()).as_deref(),
+            Ok("https://github.com/o/r/pull/9")
+        );
+        // The create failed and there is still no open PR: its error.
+        let forge = StubForge::new(vec![Ok(None), Ok(Some(pr(3, PrState::Closed)))], failed());
+        assert_eq!(
+            open_or_find_pr(&forge, wt, &handoff_req()),
+            Err("a pull request for branch add-csv already exists".to_string())
+        );
+        let forge = StubForge::new(
+            vec![Err(forge::ForgeError::Unavailable), Err(forge::ForgeError::Unavailable)],
+            Err(forge::ForgeError::Unavailable),
+        );
+        assert_eq!(
+            open_or_find_pr(&forge, wt, &handoff_req()),
+            Err("the GitHub CLI (gh) is not installed or not signed in".to_string())
+        );
+        // A PR with no URL is named by its number.
+        let forge = StubForge::new(
+            vec![Ok(Some(forge::PrInfo {
+                url: None,
+                ..pr(4, PrState::Open)
+            }))],
+            failed(),
+        );
+        assert_eq!(open_or_find_pr(&forge, wt, &handoff_req()).as_deref(), Ok("#4"));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn the_handoff_runner_turns_git_prompts_off() {
+        use worktrees::CommandRunner as _;
+        let out = NoPromptRunner
+            .run(None, "sh", &["-c", "printf %s \"$GIT_TERMINAL_PROMPT\""])
+            .unwrap();
+        assert_eq!(out.stdout, "0");
     }
 
     #[test]
