@@ -13,6 +13,11 @@ use std::time::Instant;
 /// (and, after one nudge, before the run is parked).
 const STALL_AFTER: Duration = Duration::from_secs(45);
 
+/// How long a stage's agent may go without reporting any state after its tab
+/// opened (a folder-trust prompt, a CLI that never started) before the run is
+/// parked.
+const STARTUP_TIMEOUT: Duration = Duration::from_secs(90);
+
 /// Live factory runs and the blueprint they follow.
 pub(crate) struct FactoryState {
     pub(crate) blueprint: Blueprint,
@@ -31,6 +36,9 @@ struct LiveRun {
     probe: ResultProbe,
     /// When the stage's agent was first seen idle with no result.
     idle_since: Option<Instant>,
+    /// When the current attempt's tab opened, until its agent reports any
+    /// state; `None` once it has (or for a run reloaded at startup).
+    launched_at: Option<Instant>,
 }
 
 impl FactoryState {
@@ -75,6 +83,7 @@ impl FactoryState {
                     member_key,
                     probe: ResultProbe::new(),
                     idle_since: None,
+                    launched_at: None,
                 },
             );
         }
@@ -171,6 +180,12 @@ pub(crate) fn stall_action(idle_for: Duration, nudges: u32) -> StallAction {
     }
 }
 
+/// Whether a stage agent that has not reported any state `since_launch`
+/// after its tab opened should be given up on.
+pub(crate) fn startup_action(since_launch: Duration, reported_any_state: bool) -> bool {
+    !reported_any_state && since_launch >= STARTUP_TIMEOUT
+}
+
 /// Text typed into an agent's terminal: one line, so Enter submits it whole.
 fn one_line(text: &str) -> String {
     text.chars()
@@ -263,6 +278,7 @@ impl HarnessWorkspace {
                 member_key: a2a_broker::task_member_pane_key(&task.id, &member.worktree_id),
                 probe: ResultProbe::new(),
                 idle_since: None,
+                launched_at: None,
             },
         );
         self.save_factory_run(&id);
@@ -435,6 +451,7 @@ impl HarnessWorkspace {
             }
             live.probe = ResultProbe::new();
             live.idle_since = None;
+            live.launched_at = Some(Instant::now());
         }
         self.save_factory_run(run_id);
     }
@@ -626,17 +643,35 @@ impl HarnessWorkspace {
         let state = kind
             .as_ref()
             .and_then(|kind| self.agent_tab_state(&cwd, tab_id, kind));
+        // This tab's own record only: `agent_tab_state` may fall back to a
+        // legacy untagged record left by an earlier agent in the worktree.
+        let reported = self
+            .conductor
+            .state(&crate::conductor::AgentTarget::new(&cwd, Some(tab_id)))
+            .is_some();
         let now = super::now_stamp();
         let bp = &self.factory.blueprint;
         let Some(live) = self.factory.runs.get_mut(run_id) else {
             return;
         };
+        if reported {
+            live.launched_at = None;
+        }
         let step = match live.probe.poll(&result_path) {
             Some(Ok(result)) => Some(live.run.apply_result(bp, result, &now)),
             Some(Err(e)) => Some(live.run.apply_unreadable(&e, &now)),
             // The stage's tab was closed before it wrote a result. A result
             // written just before is read on the next tick instead.
             None if !tab_open && !result_path.exists() => Some(live.run.stalled(&now)),
+            // The agent never reported anything: it is stuck before its first
+            // turn, on a folder-trust prompt or a CLI that did not start.
+            None if !result_path.exists()
+                && live
+                    .launched_at
+                    .is_some_and(|at| startup_action(at.elapsed(), reported)) =>
+            {
+                Some(live.run.stalled(&now))
+            }
             None if state == Some(AgentState::Idle) => {
                 let idle_since = *live.idle_since.get_or_insert_with(Instant::now);
                 match stall_action(idle_since.elapsed(), nudges) {
@@ -716,6 +751,13 @@ mod tests {
             stall_action(Duration::from_secs(44), 1),
             StallAction::Wait
         ));
+    }
+
+    #[test]
+    fn a_stage_agent_that_never_reports_is_stalled_after_90_seconds() {
+        assert!(!startup_action(Duration::from_secs(89), false));
+        assert!(!startup_action(Duration::from_secs(90), true));
+        assert!(startup_action(Duration::from_secs(90), false));
     }
 
     #[test]
@@ -840,6 +882,7 @@ mod tests {
                 member_key: "task:t1:member:w1".into(),
                 probe: ::factory::ResultProbe::new(),
                 idle_since: None,
+                launched_at: None,
             }
         };
         let runs = [live("/wt/a", &[3, 7]), live("/wt/b", &[9])];
