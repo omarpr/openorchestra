@@ -19,6 +19,7 @@ Unreleased is empty.
 ### Fixed
 
 - Sidebar task rows line up: a task's repo rows sit under its title, the guide line runs under the avatar, the selected row's highlight spans the tile evenly and badges end at the tile's right padding.
+- The task list uses the sidebar's free space when Projects is collapsed, instead of stopping at 30% of its height.
 
 ### Security
 

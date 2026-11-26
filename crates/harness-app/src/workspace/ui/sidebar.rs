@@ -49,6 +49,13 @@ impl SidebarSection {
 /// itself, leaving PROJECTS room however many tasks there are.
 const TASKS_MAX_SHARE: f32 = 0.3;
 
+/// The share of the sidebar TASKS is capped at, or `None` for no cap. With
+/// PROJECTS collapsed there is nothing to leave room for, so TASKS may use
+/// the free space (it still shrinks and scrolls to what is actually left).
+fn tasks_max_share(projects_collapsed: bool) -> Option<f32> {
+    (!projects_collapsed).then_some(TASKS_MAX_SHARE)
+}
+
 /// Archived rows shown before the section scrolls inside itself.
 const ARCHIVED_VISIBLE_ROWS: f32 = 5.0;
 const ARCHIVED_ROW_H: f32 = 30.0;
@@ -420,11 +427,16 @@ impl HarnessWorkspace {
         // the rest, and being `flex_1` even when short keeps ARCHIVED at the
         // bottom.
         let tasks_action = self.tasks_add_button(hx, cx);
+        let projects_collapsed = self.section_collapsed(SidebarSection::Projects);
+        let tasks_share = tasks_max_share(projects_collapsed);
         let mut tasks_col = div()
             .flex()
             .flex_col()
-            .flex_none()
-            .max_h(gpui::relative(TASKS_MAX_SHARE))
+            // Uncapped, TASKS must be able to shrink below its content so the
+            // PROJECTS header below it is never pushed out of view.
+            .when(tasks_share.is_some(), |d| d.flex_none())
+            .when(tasks_share.is_none(), |d| d.flex_initial().min_h_0())
+            .when_some(tasks_share, |d, share| d.max_h(gpui::relative(share)))
             .child(self.section_header(hx, SidebarSection::Tasks, Some(tasks_action), cx));
         if !self.section_collapsed(SidebarSection::Tasks) {
             // Body gets its own top padding now that the header owns the rule.
@@ -463,8 +475,11 @@ impl HarnessWorkspace {
             .flex_col()
             .flex_1()
             .min_h_0()
+            // Collapsed, PROJECTS is just its header: keep that much even
+            // when a tall TASKS list wants the whole column.
+            .when(projects_collapsed, |d| d.min_h(px(SECTION_HEADER_H)))
             .child(self.section_header(hx, SidebarSection::Projects, Some(projects_action), cx));
-        if !self.section_collapsed(SidebarSection::Projects) {
+        if !projects_collapsed {
             let mut body = div()
                 .id("projects-scroll")
                 .flex()
@@ -1463,6 +1478,12 @@ impl Render for ResourceTooltip {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn tasks_cap_only_applies_while_projects_is_open() {
+        assert_eq!(tasks_max_share(false), Some(TASKS_MAX_SHARE));
+        assert_eq!(tasks_max_share(true), None);
+    }
     use crate::data::{TaskMemberView, TaskView};
     use std::path::PathBuf;
 
