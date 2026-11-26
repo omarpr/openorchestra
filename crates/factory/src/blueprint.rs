@@ -186,6 +186,14 @@ fn split_field(line: &str) -> Option<(&str, &str)> {
     ok.then_some((name, desc))
 }
 
+/// The folder holding a blueprint file; a bare filename means the current
+/// directory (`Path::parent` yields an empty path for it).
+fn blueprint_dir(path: &Path) -> &Path {
+    path.parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .unwrap_or(Path::new("."))
+}
+
 impl Blueprint {
     /// Parse and validate a blueprint. `load_prompt` resolves a `file:`
     /// prompt path to its contents.
@@ -268,7 +276,7 @@ impl Blueprint {
     pub fn load(path: &Path) -> Result<Blueprint, BlueprintError> {
         let yaml = std::fs::read_to_string(path)
             .map_err(|e| BlueprintError::Yaml(format!("{}: {e}", path.display())))?;
-        let dir = path.parent().unwrap_or_else(|| Path::new("."));
+        let dir = blueprint_dir(path);
         let root = dir
             .canonicalize()
             .map_err(|e| BlueprintError::Yaml(format!("{}: {e}", dir.display())))?;
@@ -469,6 +477,13 @@ mod tests {
             Blueprint::load(&bp_dir.join("blueprint.yaml")),
             Err(BlueprintError::Prompt { .. })
         ));
+    }
+
+    #[test]
+    fn bare_filename_resolves_to_current_dir() {
+        assert_eq!(blueprint_dir(Path::new("blueprint.yaml")), Path::new("."));
+        assert_eq!(blueprint_dir(Path::new("a/blueprint.yaml")), Path::new("a"));
+        assert!(Path::new(".").canonicalize().is_ok());
     }
 
     #[test]
