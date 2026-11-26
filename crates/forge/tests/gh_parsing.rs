@@ -375,6 +375,11 @@ fn create_pr_surfaces_gh_failures() {
         matches!(&err, ForgeError::CommandFailed { message } if message.contains("No commits")),
         "{err:?}"
     );
+    // A plain exit code, and the command named once.
+    assert_eq!(
+        err.to_string(),
+        "gh pr create failed (exit code 1): pull request create failed: GraphQL: No commits between main and feat/nav"
+    );
 }
 
 #[test]

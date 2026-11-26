@@ -283,6 +283,16 @@ pub(crate) fn pr_request(run: &Run, branch: &str) -> Option<forge::CreatePrReque
     })
 }
 
+/// A forge error as the run bar and its note show it.
+fn forge_error_text(e: &forge::ForgeError) -> String {
+    match e {
+        forge::ForgeError::Unavailable => {
+            "the GitHub CLI (gh) is not installed or not signed in".to_string()
+        }
+        other => other.to_string(),
+    }
+}
+
 /// The task member whose pane key is `member_key` (the one the run started on).
 fn member_for_key<'a>(
     members: &'a [worktrees::TaskMember],
@@ -715,7 +725,7 @@ impl HarnessWorkspace {
                         .map_err(|e| e.to_string())?;
                     let pr = GhCli::new()
                         .create_pr(&cwd, &req)
-                        .map_err(|e| e.to_string())?;
+                        .map_err(|e| forge_error_text(&e))?;
                     Ok(pr.url.unwrap_or_else(|| format!("#{}", pr.number)))
                 })
                 .await;
@@ -1236,6 +1246,21 @@ mod tests {
         retry.result = None;
         run.attempts.push(retry);
         assert_eq!(pr_request(&run, "b").unwrap().title, "T");
+    }
+
+    #[test]
+    fn a_missing_gh_reads_as_something_to_fix() {
+        assert_eq!(
+            forge_error_text(&forge::ForgeError::Unavailable),
+            "the GitHub CLI (gh) is not installed or not signed in"
+        );
+        let failed = forge::ForgeError::CommandFailed {
+            message: "gh pr create failed (exit code 1): no commits".into(),
+        };
+        assert_eq!(
+            forge_error_text(&failed),
+            "gh pr create failed (exit code 1): no commits"
+        );
     }
 
     #[test]

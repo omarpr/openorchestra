@@ -20,6 +20,7 @@ Unreleased is empty.
 
 - Sidebar task rows line up: a task's repo rows sit under its title, the guide line runs under the avatar, the selected row's highlight spans the tile evenly and badges end at the tile's right padding.
 - The task list uses the sidebar's free space when Projects is collapsed, instead of stopping at 30% of its height.
+- Git and GitHub CLI errors name the exit code in words ("exit code 128", "stopped by a signal") instead of showing "exit Some(128)", and no longer repeat "forge command failed:" before the gh message.
 
 ### Security
 

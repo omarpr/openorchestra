@@ -80,7 +80,8 @@ impl std::fmt::Display for ForgeError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
             ForgeError::Unavailable => write!(f, "forge backend unavailable"),
-            ForgeError::CommandFailed { message } => write!(f, "forge command failed: {message}"),
+            // The message already names the command ("gh pr create failed …").
+            ForgeError::CommandFailed { message } => write!(f, "{message}"),
             ForgeError::Parse { message } => write!(f, "forge output unparsable: {message}"),
         }
     }

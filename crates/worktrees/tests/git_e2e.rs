@@ -836,3 +836,20 @@ fn refs_that_look_like_options_are_rejected() {
     assert!(!worktrees::is_safe_ref("--output=/tmp/x"));
     assert!(!worktrees::is_safe_ref(""));
 }
+
+#[test]
+fn git_errors_name_the_exit_code_in_words() {
+    let failed = |code| worktrees::GitError::Failed {
+        command: "push".into(),
+        code,
+        stderr: "rejected\n".into(),
+    };
+    assert_eq!(
+        failed(Some(128)).to_string(),
+        "git push failed (exit code 128): rejected"
+    );
+    assert_eq!(
+        failed(None).to_string(),
+        "git push failed (stopped by a signal): rejected"
+    );
+}

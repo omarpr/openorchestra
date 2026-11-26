@@ -106,6 +106,12 @@ mod os_tests {
     use std::path::Path;
 
     #[test]
+    fn exit_text_names_the_code_or_the_signal() {
+        assert_eq!(super::process::exit_text(Some(128)), "exit code 128");
+        assert_eq!(super::process::exit_text(None), "stopped by a signal");
+    }
+
+    #[test]
     fn shell_path_uses_forward_slashes_only_on_windows() {
         let p = Path::new(r"C:\Users\me\a2a\complete.sh");
         assert_eq!(Os::Windows.shell_path(p), "C:/Users/me/a2a/complete.sh");
@@ -363,6 +369,15 @@ pub mod ffi {
 }
 
 pub mod process {
+    /// A finished command's exit status for an error message: "exit code 1",
+    /// or "stopped by a signal" when it has no code.
+    pub fn exit_text(code: Option<i32>) -> String {
+        match code {
+            Some(code) => format!("exit code {code}"),
+            None => "stopped by a signal".to_string(),
+        }
+    }
+
     /// Whether a process with this pid exists (`kill(pid, 0)` on Unix).
     pub fn is_alive(pid: u32) -> bool {
         if pid == 0 {

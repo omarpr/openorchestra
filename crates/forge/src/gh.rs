@@ -173,8 +173,8 @@ impl<R: CommandRunner> Forge for GhCli<R> {
             }
             return Err(ForgeError::CommandFailed {
                 message: format!(
-                    "gh pr list exited with {:?}: {}",
-                    out.status,
+                    "gh pr list failed ({}): {}",
+                    os_compat::process::exit_text(out.status),
                     out.stderr.trim()
                 ),
             });
@@ -235,8 +235,8 @@ impl<R: CommandRunner> Forge for GhCli<R> {
         if !out.success() {
             return Err(ForgeError::CommandFailed {
                 message: format!(
-                    "gh pr create exited with {:?}: {}",
-                    out.status,
+                    "gh pr create failed ({}): {}",
+                    os_compat::process::exit_text(out.status),
                     out.stderr.trim()
                 ),
             });
@@ -287,8 +287,8 @@ impl<R: CommandRunner> Forge for GhCli<R> {
         if !out.success() {
             return Err(ForgeError::CommandFailed {
                 message: format!(
-                    "gh pr checks exited with {:?}: {}",
-                    out.status,
+                    "gh pr checks failed ({}): {}",
+                    os_compat::process::exit_text(out.status),
                     out.stderr.trim()
                 ),
             });

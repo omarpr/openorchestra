@@ -168,7 +168,12 @@ impl std::fmt::Display for GitError {
                 command,
                 code,
                 stderr,
-            } => write!(f, "git {command} failed (exit {code:?}): {}", stderr.trim()),
+            } => write!(
+                f,
+                "git {command} failed ({}): {}",
+                os_compat::process::exit_text(*code),
+                stderr.trim()
+            ),
         }
     }
 }
@@ -576,11 +581,10 @@ impl<R: CommandRunner> GitWorktrees<R> {
                 // option (`--receive-pack=<cmd>`) can be hand-written into
                 // `.git/config`, and would otherwise reach git as a flag.
                 if !is_safe_ref(remote) {
-                    return Err(GitError::Failed {
-                        command: "push".into(),
-                        code: None,
-                        stderr: format!("refusing to push to a remote named {remote:?}"),
-                    });
+                    // Git never ran, so there is no exit status to report.
+                    return Err(GitError::Spawn(format!(
+                        "refusing to push to a remote named {remote:?}"
+                    )));
                 }
                 self.git_ok(worktree, &["push", "-u", "--", remote, &refspec])?
             }
