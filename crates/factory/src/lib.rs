@@ -3,9 +3,11 @@
 //! Headless (no UI dependency), no clock and no randomness.
 
 pub mod blueprint;
+pub mod prompt;
 pub mod result;
 pub mod run;
 
 pub use blueprint::{Blueprint, BlueprintError, Field, Route, Stage, END};
+pub use prompt::{launch_line, render_stage_prompt};
 pub use result::{parse_result, value_text, StageResult};
 pub use run::{Run, RunState, StageAttempt, Step, MAX_ATTEMPTS};

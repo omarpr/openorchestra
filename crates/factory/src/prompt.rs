@@ -1,0 +1,168 @@
+//! Renders the Markdown prompt an agent receives for one stage attempt.
+
+use crate::blueprint::Blueprint;
+use crate::run::{Run, StageAttempt};
+use std::path::Path;
+
+pub fn render_stage_prompt(
+    bp: &Blueprint,
+    run: &Run,
+    attempt: &StageAttempt,
+    result_path: &Path,
+) -> String {
+    let stage = bp.stage(&attempt.stage);
+    let mut out = format!(
+        "# openOrchestra factory: {} stage\n\nRun {}, attempt {}. Work only on this stage; later stages run in fresh sessions.\n\n",
+        attempt.stage, run.id, attempt.attempt
+    );
+    if let Some(stage) = stage {
+        out.push_str(stage.prompt.trim_end());
+        out.push_str("\n\n");
+    }
+
+    out.push_str("## Inputs\n");
+    for f in stage.map(|s| s.inputs.as_slice()).unwrap_or_default() {
+        let value = attempt
+            .inputs
+            .get(&f.name)
+            .map(String::as_str)
+            .unwrap_or("");
+        out.push_str(&format!(
+            "\n### {}\n\n*{}*\n\n{}\n",
+            f.name, f.description, value
+        ));
+    }
+    if let Some(note) = attempt.inputs.get("note") {
+        out.push_str(&format!("\n### note\n\n{note}\n"));
+    }
+
+    out.push_str(&format!(
+        r#"
+## When you finish
+
+When this stage is done, write your result as JSON to:
+
+    {}
+
+Write the file once, when you are finished. openOrchestra reads it to start the next stage. Use one of these shapes:
+
+    {{"status": "done", "next": "<stage>", "outputs": {{<one key per output below>}}}}
+    {{"status": "ask", "question": "<what you need from the requester>"}}
+    {{"status": "fail", "reason": "<why this stage cannot be done>"}}
+
+Use "ask" only when you cannot go on without the requester's decision.
+"#,
+        result_path.display()
+    ));
+
+    let outputs = stage.map(|s| s.outputs.as_slice()).unwrap_or_default();
+    out.push_str("\nOutputs:\n");
+    for f in outputs {
+        out.push_str(&format!("- {}: {}\n", f.name, f.description));
+    }
+
+    let routes = stage.map(|s| s.to.as_slice()).unwrap_or_default();
+    if routes.len() > 1 {
+        out.push_str("\nChoose \"next\" from:\n");
+        for r in routes {
+            let name = &r.stage;
+            match &r.when {
+                Some(w) => out.push_str(&format!("- {name}: {w}\n")),
+                None => out.push_str(&format!("- {name}\n")),
+            }
+        }
+    } else {
+        out.push_str("\n\"next\" may be left out.\n");
+    }
+    out
+}
+
+pub fn launch_line(prompt_path: &Path) -> String {
+    format!(
+        "Read and follow the openOrchestra factory instructions in {}.",
+        prompt_path.display()
+    )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::path::PathBuf;
+
+    const T: &str = "2026-11-26T10:00:00Z";
+
+    fn start(stage_name: &str) -> (Blueprint, Run) {
+        let bp = Blueprint::builtin();
+        let (mut run, _) = Run::start("r1", "t1", "Add CSV export", &bp, T);
+        if stage_name != "triage" {
+            run.attempts.last_mut().unwrap().stage = stage_name.to_string();
+        }
+        (bp, run)
+    }
+
+    #[test]
+    fn triage_prompt_lists_inputs_outputs_routes_and_the_result_path() {
+        let (bp, run) = start("triage");
+        let path = PathBuf::from("/wt/.harness/factory/r1/triage-1/result.json");
+        let p = render_stage_prompt(&bp, &run, run.current().unwrap(), &path);
+        let first = bp.stage("triage").unwrap().prompt.lines().next().unwrap();
+        for want in [
+            "# openOrchestra factory: triage stage",
+            "Run r1, attempt 1. Work only on this stage; later stages run in fresh sessions.",
+            first,
+            "## Inputs",
+            "### request",
+            "Add CSV export",
+            "## When you finish",
+            "    /wt/.harness/factory/r1/triage-1/result.json",
+            "Outputs:",
+            "- goal: answer, change, or unclear.",
+            "Choose \"next\" from:",
+            "- spec: A spec is needed",
+            "Use \"ask\" only when you cannot go on without the requester's decision.",
+        ] {
+            assert!(p.contains(want), "missing {want:?} in:\n{p}");
+        }
+        assert!(!p.contains("may be left out"));
+        assert!(!p.contains("### note"));
+    }
+
+    #[test]
+    fn single_route_stage_says_next_may_be_left_out() {
+        let (bp, run) = start("implement");
+        let p = render_stage_prompt(
+            &bp,
+            &run,
+            run.current().unwrap(),
+            Path::new("/x/result.json"),
+        );
+        assert!(p.contains("\"next\" may be left out."), "{p}");
+        assert!(!p.contains("Choose \"next\" from:"));
+    }
+
+    #[test]
+    fn note_input_is_rendered_when_present() {
+        let (bp, mut run) = start("triage");
+        run.attempts
+            .last_mut()
+            .unwrap()
+            .inputs
+            .insert("note".into(), "Please keep it small".into());
+        let p = render_stage_prompt(
+            &bp,
+            &run,
+            run.current().unwrap(),
+            Path::new("/x/result.json"),
+        );
+        assert!(p.contains("### note"), "{p}");
+        assert!(p.contains("Please keep it small"));
+    }
+
+    #[test]
+    fn launch_line_is_exact() {
+        assert_eq!(
+            launch_line(Path::new("/a/prompt.md")),
+            "Read and follow the openOrchestra factory instructions in /a/prompt.md."
+        );
+    }
+}
