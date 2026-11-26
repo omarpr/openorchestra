@@ -35,7 +35,8 @@ struct LiveRun {
 
 impl FactoryState {
     /// The blueprint (and a warning when the user's is broken), and the
-    /// active runs of `tasks` from disk, so a restart resumes polling.
+    /// resumable runs of `tasks` from disk, so a restart resumes polling
+    /// and a failed run can still be retried.
     pub(crate) fn load(
         data_dir: &Path,
         tasks: &[worktrees::Task],
@@ -44,7 +45,7 @@ impl FactoryState {
         let tasks_root = data_dir.join("tasks");
         let now = super::now_stamp();
         let mut runs = HashMap::new();
-        for (slug, mut run) in active_runs(&tasks_root, tasks) {
+        for (slug, mut run) in resumable_runs(&tasks_root, tasks) {
             let Some(member) = tasks
                 .iter()
                 .find(|t| t.id == run.task_id)
@@ -118,19 +119,37 @@ pub(crate) fn new_run_id(stamp: &str) -> String {
     format!("run-{digits}")
 }
 
-/// Every non-archived single-member task's runs that are still active, with
-/// the task's slug.
-pub(crate) fn active_runs(tasks_root: &Path, tasks: &[worktrees::Task]) -> Vec<(String, Run)> {
+/// For every non-archived single-member task, its newest run by
+/// `(created_at, id)` unless that run completed, with the task's slug. A
+/// failed or waiting run comes back too, so Retry survives a restart.
+pub(crate) fn resumable_runs(tasks_root: &Path, tasks: &[worktrees::Task]) -> Vec<(String, Run)> {
     tasks
         .iter()
         .filter(|t| !t.archived && t.members.len() == 1)
-        .flat_map(|t| {
+        .filter_map(|t| {
             ::factory::load_runs(&::factory::runs_dir(tasks_root, &t.slug))
                 .into_iter()
-                .filter(Run::is_active)
+                .max_by(|a, b| a.created_at.cmp(&b.created_at).then(a.id.cmp(&b.id)))
+                .filter(|run| run.state != RunState::Completed)
                 .map(|run| (t.slug.clone(), run))
         })
         .collect()
+}
+
+/// Whether any attempt of a run in `root` ran in tab `tab_id`. Every
+/// attempt, not only the current one: an agent's end of turn can arrive
+/// after its run has moved on.
+fn owns_tab<'a>(
+    runs: impl IntoIterator<Item = &'a LiveRun>,
+    root: &Path,
+    tab_id: Option<u64>,
+) -> bool {
+    let Some(tab_id) = tab_id else {
+        return false;
+    };
+    runs.into_iter()
+        .filter(|l| l.cwd == root)
+        .any(|l| l.run.attempts.iter().any(|a| a.tab_id == Some(tab_id)))
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -546,6 +565,12 @@ impl HarnessWorkspace {
         self.apply_factory_step(run_id, step, window, cx);
     }
 
+    /// Whether tab `tab_id` under `root` is a factory stage's: its end of
+    /// turn is the run's business, not a "your turn" alert.
+    pub(crate) fn factory_owns_tab(&self, root: &Path, tab_id: Option<u64>) -> bool {
+        owns_tab(self.factory.runs.values(), root, tab_id)
+    }
+
     /// Whether tab `tab_id` is still open in pane `key`: in the live pane
     /// set, or, for a set that is not built (after a restart, or evicted
     /// while its sessions run on), in the saved tab records.
@@ -745,33 +770,86 @@ mod tests {
     }
 
     #[test]
-    fn active_runs_reload_from_disk() {
+    fn resumable_runs_reload_from_disk() {
+        use ::factory::RunState;
         let root = tempfile::tempdir().unwrap();
         let bp = ::factory::Blueprint::builtin();
-        let save = |slug: &str, id: &str, done: bool| {
-            let (mut run, _) =
-                ::factory::Run::start(id, slug, "Add CSV export", &bp, "2026-11-26T10:00:00Z");
-            if done {
-                run.state = ::factory::RunState::Completed;
-            }
+        let save = |slug: &str, id: &str, created: &str, state: RunState| {
+            let (mut run, _) = ::factory::Run::start(id, slug, "Add CSV export", &bp, created);
+            run.state = state;
             ::factory::save_run(&::factory::runs_dir(root.path(), slug), &run).unwrap();
         };
-        save("one", "run-1", false);
-        save("one", "run-2", true);
+        let running = || RunState::Running {
+            stage: "triage".into(),
+        };
+        let failed = || RunState::Failed {
+            stage: "triage".into(),
+            reason: "no".into(),
+        };
+        // The newest run of each task, unless it completed.
+        save("one", "run-1", "1764150000", RunState::Completed);
+        save("one", "run-2", "1764150001", running());
+        save("fail", "run-3", "1764150000", failed());
+        save(
+            "ask",
+            "run-4",
+            "1764150000",
+            RunState::NeedsYou {
+                stage: "triage".into(),
+                question: "Which?".into(),
+            },
+        );
+        save("done", "run-5", "1764150000", failed());
+        save("done", "run-6", "1764150001", RunState::Completed);
         // Never resumed: an archived task, and a multi-project task.
-        save("old", "run-3", false);
-        save("multi", "run-4", false);
+        save("old", "run-7", "1764150000", running());
+        save("multi", "run-8", "1764150000", running());
         let tasks = [
             task("one", 1, false),
+            task("fail", 1, false),
+            task("ask", 1, false),
+            task("done", 1, false),
             task("old", 1, true),
             task("multi", 2, false),
         ];
 
-        let runs = active_runs(root.path(), &tasks);
+        let runs = resumable_runs(root.path(), &tasks);
         let ids: Vec<(&str, &str)> = runs
             .iter()
             .map(|(slug, run)| (slug.as_str(), run.id.as_str()))
             .collect();
-        assert_eq!(ids, [("one", "run-1")]);
+        assert_eq!(ids, [("one", "run-2"), ("fail", "run-3"), ("ask", "run-4")]);
+    }
+
+    #[test]
+    fn a_factory_run_owns_every_tab_its_attempts_opened() {
+        let bp = ::factory::Blueprint::builtin();
+        let live = |cwd: &str, tabs: &[u64]| {
+            let (mut run, _) = ::factory::Run::start("r1", "t1", "Add CSV export", &bp, "1");
+            run.attempts[0].tab_id = tabs.first().copied();
+            for (i, tab) in tabs.iter().enumerate().skip(1) {
+                let mut attempt = run.attempts[0].clone();
+                attempt.attempt = i as u32 + 1;
+                attempt.tab_id = Some(*tab);
+                run.attempts.push(attempt);
+            }
+            LiveRun {
+                run,
+                task_slug: "t1".into(),
+                cwd: PathBuf::from(cwd),
+                member_key: "task:t1:member:w1".into(),
+                probe: ::factory::ResultProbe::new(),
+                idle_since: None,
+            }
+        };
+        let runs = [live("/wt/a", &[3, 7]), live("/wt/b", &[9])];
+        let wt_a = Path::new("/wt/a");
+        // An earlier attempt's tab too: its end of turn can arrive late.
+        assert!(owns_tab(&runs, wt_a, Some(3)));
+        assert!(owns_tab(&runs, wt_a, Some(7)));
+        assert!(!owns_tab(&runs, wt_a, Some(9)), "another worktree's tab");
+        assert!(!owns_tab(&runs, wt_a, Some(4)));
+        assert!(!owns_tab(&runs, wt_a, None));
+        assert!(owns_tab(&runs, Path::new("/wt/b"), Some(9)));
     }
 }

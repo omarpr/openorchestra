@@ -367,7 +367,9 @@ impl HarnessWorkspace {
 
         let alert = if previous != Some(signal.state) && signal.should_notify(fidelity) {
             Some(crate::notifier::AgentAlert::NeedsAttention)
-        } else if signal.should_notify_finished(previous, fidelity) {
+        } else if signal.should_notify_finished(previous, fidelity)
+            && !self.factory_owns_tab(&target.root, target.tab_id)
+        {
             Some(crate::notifier::AgentAlert::Finished)
         } else {
             None
