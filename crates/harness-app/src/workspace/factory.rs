@@ -7,6 +7,8 @@
 use super::*;
 
 use ::factory::{Blueprint, ResultProbe, Run, RunState, Step};
+use forge::Forge;
+use std::collections::BTreeMap;
 use std::time::Instant;
 
 /// How long a stage's agent may sit idle with no result before it is nudged
@@ -208,6 +210,56 @@ fn run_stage(run: &Run) -> String {
         | RunState::Failed { stage, .. } => stage.clone(),
         RunState::Completed => run.current().map(|a| a.stage.clone()).unwrap_or_default(),
     }
+}
+
+/// The outputs of the last `Done` attempt before the current (handoff) one.
+fn handoff_outputs(run: &Run) -> Option<&BTreeMap<String, serde_json::Value>> {
+    let earlier = run.attempts.len().checked_sub(1)?;
+    run.attempts[..earlier]
+        .iter()
+        .rev()
+        .find_map(|a| match &a.result {
+            Some(::factory::StageResult::Done { outputs, .. }) => Some(outputs),
+            _ => None,
+        })
+}
+
+/// The draft PR a run's handoff opens, from the implement stage's `pr_title`
+/// and `pr_body`; `None` when either is missing or blank (an answer-only or
+/// unclear run has nothing to open).
+pub(crate) fn pr_request(run: &Run, branch: &str) -> Option<forge::CreatePrRequest> {
+    let outputs = handoff_outputs(run)?;
+    let text = |key: &str| {
+        let t = ::factory::value_text(outputs.get(key)?).trim().to_string();
+        (!t.is_empty()).then_some(t)
+    };
+    let (title, body) = (text("pr_title")?, text("pr_body")?);
+    Some(forge::CreatePrRequest {
+        branch: branch.to_string(),
+        title,
+        body: format!(
+            "{body}\n\n---\nOpened as a draft by the openOrchestra factory (run {}).",
+            run.id
+        ),
+        base: None,
+        draft: true,
+    })
+}
+
+/// The triage stage's `answer`, when it gave one worth showing.
+fn triage_answer(run: &Run) -> Option<String> {
+    let outputs = run
+        .attempts
+        .iter()
+        .rev()
+        .filter(|a| a.stage == "triage")
+        .find_map(|a| match &a.result {
+            Some(::factory::StageResult::Done { outputs, .. }) => Some(outputs),
+            _ => None,
+        })?;
+    let answer = one_line(&::factory::value_text(outputs.get("answer")?));
+    let answer = answer.trim();
+    (!answer.is_empty() && !answer.eq_ignore_ascii_case("none")).then(|| answer.to_string())
 }
 
 impl HarnessWorkspace {
@@ -569,15 +621,78 @@ impl HarnessWorkspace {
         );
     }
 
-    /// The foreman's `handoff` stage. For now it completes with no outputs.
+    /// The foreman's `handoff` stage: push the task's branch and open a draft
+    /// PR from the implement stage's title and body. A run with nothing to
+    /// open (an answer or an unclear request) just ends, its answer shown.
     fn run_factory_handoff(&mut self, run_id: &str, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(live) = self.factory.runs.get(run_id) else {
+            return;
+        };
+        let task = self.task_store.get(&live.run.task_id);
+        let branch = task
+            .and_then(|t| t.members.first())
+            .map(|m| m.branch.clone());
+        let Some(req) = branch.and_then(|b| pr_request(&live.run, &b)) else {
+            if let Some(answer) = triage_answer(&live.run) {
+                self.set_note(answer);
+            }
+            return self.finish_factory_handoff(run_id, Ok(None), window, cx);
+        };
+        let cwd = live.cwd.clone();
+        let repo_root = task
+            .and_then(|t| t.members.first())
+            .and_then(|m| self.data.repos.iter().find(|r| r.name == m.repo))
+            .map(|r| r.repo_root.clone());
+        let run_id = run_id.to_string();
+        cx.spawn_in(window, async move |view, cx| {
+            let result = cx
+                .background_spawn(async move {
+                    let git = GitWorktrees::new(SystemRunner);
+                    let remote = git
+                        .default_remote(&cwd)
+                        .ok_or_else(|| "the repository has no remote to push to".to_string())?;
+                    git.push(&cwd, Some((remote.as_str(), req.branch.as_str())))
+                        .map_err(|e| e.to_string())?;
+                    let pr = GhCli::new()
+                        .create_pr(&cwd, &req)
+                        .map_err(|e| e.to_string())?;
+                    Ok(pr.url.unwrap_or_else(|| format!("#{}", pr.number)))
+                })
+                .await;
+            view.update_in(cx, |ws, window, cx| {
+                if let (true, Some(root)) = (result.is_ok(), &repo_root) {
+                    ws.refresh_forge_repo(root);
+                }
+                ws.finish_factory_handoff(&run_id, result.map(Some), window, cx);
+            })
+            .ok();
+        })
+        .detach();
+    }
+
+    /// Record the handoff's outcome: the PR's url, no outputs for a run with
+    /// no PR, or the error text.
+    fn finish_factory_handoff(
+        &mut self,
+        run_id: &str,
+        outcome: Result<Option<String>, String>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         let now = super::now_stamp();
         let Some(live) = self.factory.runs.get_mut(run_id) else {
             return;
         };
-        let step = live
-            .run
-            .foreman_done(&self.factory.blueprint, Default::default(), &now);
+        let step = match outcome {
+            Ok(url) => {
+                let outputs = url
+                    .map(|u| BTreeMap::from([("pr_url".to_string(), serde_json::json!(u))]))
+                    .unwrap_or_default();
+                live.run
+                    .foreman_done(&self.factory.blueprint, outputs, &now)
+            }
+            Err(reason) => live.run.foreman_failed(&reason, &now),
+        };
         self.save_factory_run(run_id);
         self.apply_factory_step(run_id, step, window, cx);
     }
@@ -894,5 +1009,69 @@ mod tests {
         assert!(!owns_tab(&runs, wt_a, Some(4)));
         assert!(!owns_tab(&runs, wt_a, None));
         assert!(owns_tab(&runs, Path::new("/wt/b"), Some(9)));
+    }
+
+    /// A run that has reached the foreman's handoff, its earlier stages Done
+    /// with `outputs` (the last of them the stage before the handoff).
+    fn run_at_handoff(stages: &[(&str, &[(&str, &str)])]) -> ::factory::Run {
+        use ::factory::StageResult;
+        let bp = ::factory::Blueprint::builtin();
+        let (mut run, _) = ::factory::Run::start("r1", "t1", "Add CSV export", &bp, "1");
+        for (stage, outputs) in stages {
+            run.current_mut().unwrap().stage = stage.to_string();
+            let outputs = outputs
+                .iter()
+                .map(|(k, v)| (k.to_string(), serde_json::json!(v)))
+                .collect();
+            run.current_mut().unwrap().result = Some(StageResult::Done {
+                next: None,
+                outputs,
+            });
+            let mut next = run.current().unwrap().clone();
+            next.result = None;
+            run.attempts.push(next);
+        }
+        run.current_mut().unwrap().stage = "handoff".into();
+        run
+    }
+
+    #[test]
+    fn pr_request_uses_the_implement_outputs_as_a_draft() {
+        let run = run_at_handoff(&[
+            ("triage", &[("goal", "change"), ("answer", "none")]),
+            (
+                "implement",
+                &[("pr_title", "Add CSV export"), ("pr_body", "Adds an export.")],
+            ),
+        ]);
+        let req = pr_request(&run, "add-csv").expect("a PR request");
+        assert!(req.draft);
+        assert_eq!(req.base, None);
+        assert_eq!(req.branch, "add-csv");
+        assert_eq!(req.title, "Add CSV export");
+        assert!(req.body.starts_with("Adds an export."), "{}", req.body);
+        assert!(
+            req.body
+                .ends_with("\n\n---\nOpened as a draft by the openOrchestra factory (run r1)."),
+            "{}",
+            req.body
+        );
+    }
+
+    #[test]
+    fn answer_only_run_has_no_pr_request() {
+        let run = run_at_handoff(&[("triage", &[("goal", "question"), ("answer", "Yes.")])]);
+        assert!(pr_request(&run, "b").is_none());
+    }
+
+    #[test]
+    fn empty_pr_title_has_no_pr_request() {
+        let run = run_at_handoff(&[(
+            "implement",
+            &[("pr_title", "  "), ("pr_body", "Adds an export.")],
+        )]);
+        assert!(pr_request(&run, "b").is_none());
+        let run = run_at_handoff(&[("implement", &[("pr_title", "T"), ("pr_body", "")])]);
+        assert!(pr_request(&run, "b").is_none());
     }
 }
