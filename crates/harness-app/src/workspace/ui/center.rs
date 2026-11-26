@@ -182,7 +182,7 @@ impl HarnessWorkspace {
         self.resolve()
             .and_then(|r| r.task_id)
             .and_then(|t| self.factory_run_for_task(&t))
-            .and_then(crate::workspace::factory::factory_bar_text)
+            .and_then(|run| crate::workspace::factory::factory_bar_text(run, true))
             .is_some()
     }
 
@@ -202,7 +202,7 @@ impl HarnessWorkspace {
     ) -> Option<AnyElement> {
         use crate::workspace::factory::{FactoryBarAction, factory_bar_text};
         let run = self.factory_run_for_task(task_id)?;
-        let (text, action) = factory_bar_text(run)?;
+        let (text, action) = factory_bar_text(run, self.factory_run_held(&run.id))?;
         let color = match &run.state {
             ::factory::RunState::Failed { .. } => hx.red,
             ::factory::RunState::AwaitingApproval { .. } | ::factory::RunState::NeedsYou { .. } => {

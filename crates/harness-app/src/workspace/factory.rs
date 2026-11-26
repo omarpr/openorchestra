@@ -52,6 +52,16 @@ struct LiveRun {
     /// not been seen since: no record within [`RELOAD_GRACE`] means it is
     /// gone, not that it never started.
     reloaded: bool,
+    /// This instance's lock on the run's `run.lock`, held for as long as
+    /// the run is loaded. `None`: another instance drives the run, and this
+    /// one shows it without ticking, saving or offering its buttons.
+    lease: Option<std::fs::File>,
+}
+
+impl LiveRun {
+    fn held(&self) -> bool {
+        self.lease.is_some()
+    }
 }
 
 impl FactoryState {
@@ -74,22 +84,29 @@ impl FactoryState {
             else {
                 continue;
             };
+            let runs_dir = ::factory::runs_dir(&tasks_root, &slug);
+            // Another instance (the Dev and release builds share this data)
+            // may be driving the run: then this one only shows it.
+            let lease = ::factory::lease_run(&runs_dir, &run.id).unwrap_or_else(|e| {
+                log::warn!("could not take the lease on factory run {}: {e}", run.id);
+                None
+            });
             // A stage that never got its tab (the app quit in between), or a
             // foreman stage cut short: nothing would ever finish it, so it
             // waits for the user's Retry.
-            if matches!(run.state, RunState::Running { .. })
+            if lease.is_some()
+                && matches!(run.state, RunState::Running { .. })
                 && run.current().is_none_or(|a| a.tab_id.is_none())
             {
                 run.stalled(StallCause::Interrupted, &now);
-                if let Err(e) = ::factory::save_run(&::factory::runs_dir(&tasks_root, &slug), &run)
-                {
+                if let Err(e) = ::factory::save_run(&runs_dir, &run) {
                     log::warn!("could not save factory run {}: {e}", run.id);
                 }
             }
             let member_key = a2a_broker::task_member_pane_key(&run.task_id, &member.worktree_id);
             // A stage still running: its agent has [`RELOAD_GRACE`] to show
             // up again, or the run parks as exited (after a reboot, say).
-            let reloaded = matches!(run.state, RunState::Running { .. });
+            let reloaded = lease.is_some() && matches!(run.state, RunState::Running { .. });
             runs.insert(
                 run.id.clone(),
                 LiveRun {
@@ -102,6 +119,7 @@ impl FactoryState {
                     launched_at: reloaded.then(Instant::now),
                     seen_record: false,
                     reloaded,
+                    lease,
                 },
             );
         }
@@ -322,8 +340,21 @@ pub(crate) enum FactoryBarAction {
 }
 
 /// The run bar's one line and its button; `None` for a completed run,
-/// which gets no bar.
-pub(crate) fn factory_bar_text(run: &Run) -> Option<(String, FactoryBarAction)> {
+/// which gets no bar. A run another instance drives (`held` false) is shown
+/// with no button.
+pub(crate) fn factory_bar_text(run: &Run, held: bool) -> Option<(String, FactoryBarAction)> {
+    let (text, action) = factory_bar_state(run)?;
+    Some(if held {
+        (text, action)
+    } else {
+        (
+            format!("{text} (another openOrchestra instance is running it)"),
+            FactoryBarAction::None,
+        )
+    })
+}
+
+fn factory_bar_state(run: &Run) -> Option<(String, FactoryBarAction)> {
     Some(match &run.state {
         RunState::Running { stage } => {
             (format!("Factory: {stage} running"), FactoryBarAction::None)
@@ -586,6 +617,26 @@ impl HarnessWorkspace {
             id = format!("{}-{n}", new_run_id(&now));
             n += 1;
         }
+        let runs_dir = ::factory::runs_dir(&self.data_dir.join("tasks"), &task.slug);
+        let lease = match ::factory::lease_run(&runs_dir, &id) {
+            Ok(Some(lease)) => lease,
+            Ok(None) => {
+                self.set_error_note(format!(
+                    "‘{}’: another openOrchestra instance holds factory run {id}.",
+                    task.name
+                ));
+                cx.notify();
+                return;
+            }
+            Err(e) => {
+                self.set_error_note(format!(
+                    "‘{}’: could not start a factory run ({e}).",
+                    task.name
+                ));
+                cx.notify();
+                return;
+            }
+        };
         let (run, step) = Run::start(&id, &task.id, request, &self.factory.blueprint, &now);
         self.factory.runs.insert(
             id.clone(),
@@ -599,6 +650,7 @@ impl HarnessWorkspace {
                 launched_at: None,
                 seen_record: false,
                 reloaded: false,
+                lease: Some(lease),
             },
         );
         self.save_factory_run(&id);
@@ -618,6 +670,11 @@ impl HarnessWorkspace {
             }
         })
         .detach();
+    }
+
+    /// Whether this instance drives run `run_id` (holds its lease).
+    pub(crate) fn factory_run_held(&self, run_id: &str) -> bool {
+        self.factory.runs.get(run_id).is_some_and(LiveRun::held)
     }
 
     /// The newest run of `task_id` this session knows about.
@@ -651,7 +708,7 @@ impl HarnessWorkspace {
             return;
         };
         let now = super::now_stamp();
-        let Some(live) = self.factory.runs.get_mut(&id) else {
+        let Some(live) = self.factory.runs.get_mut(&id).filter(|l| l.held()) else {
             return;
         };
         let step = live.run.approve(&self.factory.blueprint, &now);
@@ -670,7 +727,7 @@ impl HarnessWorkspace {
             return;
         };
         let now = super::now_stamp();
-        let Some(live) = self.factory.runs.get_mut(&id) else {
+        let Some(live) = self.factory.runs.get_mut(&id).filter(|l| l.held()) else {
             return;
         };
         let step = live.run.retry(&self.factory.blueprint, None, &now);
@@ -681,7 +738,7 @@ impl HarnessWorkspace {
     /// Write `run_id`'s `run.json`. Called after every change to a run,
     /// before the UI hears of it.
     fn save_factory_run(&self, run_id: &str) {
-        let Some(live) = self.factory.runs.get(run_id) else {
+        let Some(live) = self.factory.runs.get(run_id).filter(|l| l.held()) else {
             return;
         };
         let dir = ::factory::runs_dir(&self.data_dir.join("tasks"), &live.task_slug);
@@ -1090,6 +1147,7 @@ impl HarnessWorkspace {
             .factory
             .runs
             .values()
+            .filter(|l| l.held())
             .filter(|l| matches!(l.run.state, RunState::Running { .. }) || l.run.is_stalled())
             .map(|l| l.run.id.clone())
             .collect();
@@ -1235,7 +1293,7 @@ mod tests {
         let (mut run, _) = ::factory::Run::start("r1", "t1", "Add CSV export", &bp, "1");
         let mut bar = |state: RunState| {
             run.state = state;
-            factory_bar_text(&run)
+            factory_bar_text(&run, true)
         };
         assert_eq!(
             bar(RunState::Running {
@@ -1282,6 +1340,21 @@ mod tests {
             .map(|(text, _)| text),
             Some("Factory: triage needs you: Which one? A or B".to_string())
         );
+        // Driven by another instance: shown, with no button.
+        run.state = RunState::Failed {
+            stage: "triage".into(),
+            reason: "no".into(),
+        };
+        assert_eq!(
+            factory_bar_text(&run, false),
+            Some((
+                "Factory: triage failed: no (another openOrchestra instance is running it)"
+                    .to_string(),
+                FactoryBarAction::None
+            ))
+        );
+        run.state = RunState::Completed;
+        assert_eq!(factory_bar_text(&run, false), None);
     }
 
     #[test]
@@ -1546,6 +1619,7 @@ mod tests {
                 launched_at: None,
                 seen_record: false,
                 reloaded: false,
+                lease: None,
             }
         };
         let runs = [live("/wt/a", &[3, 7]), live("/wt/b", &[9])];

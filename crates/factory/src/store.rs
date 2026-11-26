@@ -29,6 +29,25 @@ pub fn save_run(runs_dir: &Path, run: &Run) -> io::Result<()> {
     Ok(())
 }
 
+/// This process's lease on run `run_id`: an exclusive lock on
+/// `<runs_dir>/<run_id>/run.lock`, held while the returned file stays
+/// open. `Ok(None)` when another holder (another app instance) has it.
+/// `run.json` itself is replaced on every save, so it cannot carry a lock.
+pub fn lease_run(runs_dir: &Path, run_id: &str) -> io::Result<Option<fs::File>> {
+    let dir = runs_dir.join(run_id);
+    fs::create_dir_all(&dir)?;
+    let file = fs::OpenOptions::new()
+        .create(true)
+        .truncate(false)
+        .write(true)
+        .open(dir.join("run.lock"))?;
+    match file.try_lock() {
+        Ok(()) => Ok(Some(file)),
+        Err(fs::TryLockError::WouldBlock) => Ok(None),
+        Err(fs::TryLockError::Error(e)) => Err(e),
+    }
+}
+
 /// Every readable run under `runs_dir`, oldest first. Unreadable or
 /// unparsable entries are skipped.
 pub fn load_runs(runs_dir: &Path) -> Vec<Run> {
@@ -146,6 +165,22 @@ mod tests {
         assert!(load_runs(&dir.join("missing")).is_empty());
         let leftovers = fs::read_dir(dir.join("a")).unwrap().count();
         assert_eq!(leftovers, 1);
+    }
+
+    #[test]
+    fn a_run_has_one_lease_holder_at_a_time() {
+        let tmp = tempfile::tempdir().unwrap();
+        let first = lease_run(tmp.path(), "r1").unwrap();
+        assert!(first.is_some());
+        // A second handle, as another app instance would open it.
+        assert!(lease_run(tmp.path(), "r1").unwrap().is_none());
+        // Another run's lease is separate.
+        assert!(lease_run(tmp.path(), "r2").unwrap().is_some());
+        drop(first);
+        assert!(lease_run(tmp.path(), "r1").unwrap().is_some());
+        // The lock file sits next to run.json and is not a run.
+        save_run(tmp.path(), &run("r1", "2026-01-01")).unwrap();
+        assert_eq!(load_runs(tmp.path()).len(), 1);
     }
 
     #[test]
