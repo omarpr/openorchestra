@@ -1,0 +1,65 @@
+# openOrchestra's default factory blueprint.
+#
+# Format follows Warp's "blueprint" (stages, worker, inputs, outputs, prompt,
+# to/when), plus `approval: true`, which pauses the run after that stage
+# until you approve. Copy this file to ~/.openorchestra/factory/blueprint.yaml
+# (with a stages/ folder next to it) to change it.
+blueprint:
+  name: default
+  worker: foreman
+  start:
+    to: triage
+  stages:
+    triage:
+      worker: builder
+      inputs: |-
+        request: the requester's ask in its exact words, with links and attachments.
+      outputs: |-
+        goal: answer, change, or unclear.
+        complexity: small, medium, or large, and any behavior choices left open.
+        spec: whether a spec is needed, and why.
+        answer: for an answer-only request, the answer; otherwise "none".
+      prompt:
+        file: stages/triage.md
+      to:
+        - stage: spec
+          when: A spec is needed, or the requester asked for one.
+        - stage: implement
+          when: The goal is a change, and no spec is needed.
+        - stage: handoff
+          when: Otherwise. The request was answer-only, or is unclear and waiting on the requester.
+    spec:
+      worker: builder
+      approval: true
+      inputs: |-
+        request: the requester's ask in its exact words, with links and attachments.
+        triage: the triage outputs.
+        feedback: the requester's feedback on an earlier draft of this spec, if any.
+      outputs: |-
+        spec_path: the path of the committed spec file, relative to the repository root.
+        decisions: the choices the requester made, and the assumptions recorded.
+      prompt:
+        file: stages/spec.md
+      to:
+        - stage: implement
+          when: The spec is written and committed.
+    implement:
+      worker: builder
+      inputs: |-
+        request: the requester's ask in its exact words, with links and attachments.
+        triage: the triage outputs.
+        spec: the approved spec outputs, when there is one.
+      outputs: |-
+        summary: what changed and why, in a few sentences.
+        checks: the static checks and tests you ran, and their results.
+        pr_title: a pull request title.
+        pr_body: the pull request description, in Markdown.
+      prompt:
+        file: stages/implement.md
+      to: handoff
+    handoff:
+      worker: foreman
+      inputs: |-
+        report: the previous stage's outputs.
+      prompt: Deliver the result to the requester, including the PR link when there is one.
+      to: end
