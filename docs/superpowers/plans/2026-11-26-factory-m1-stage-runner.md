@@ -342,7 +342,7 @@ Rulings for milestone 1 (from the controller, recorded in the ledger):
   - `pub(crate) enum FirstTurn { Review(ReviewFollowup), Prompt(String) }` with `pub(crate) fn apply(self, command: &mut AgentCommand)`; `Prompt(p)` appends `["--", p]`.
   - `AgentLaunchPrep::resolve(self, first: Option<FirstTurn>) -> ResolvedLaunch` (replaces the `review` parameter). With any `FirstTurn`, `continue_args` is never applied.
   - `pub(crate) fn resolve_selection(&self, sel: &Selection) -> Option<Resolved>` in `state.rs`; `resolve()` becomes `self.resolve_selection(&self.selection)`.
-  - `pub(crate) fn open_agent_tab_at(&mut self, target: Resolved, kind: AgentKind, first_prompt: Option<String>, window: &mut Window, cx: &mut Context<Self>) -> Option<u64>` in `tabs.rs`: opens an agent tab in `target.key`'s pane set, returns its tab id, and does not change `self.selection` or focus. If the pane set does not exist yet, it is created the way `ensure_pane` creates that key's set. The tab is not made the pane's active tab unless the pane is currently selected.
+  - `pub(crate) fn open_agent_tab_at(&mut self, target: Resolved, kind: AgentKind, first_prompt: Option<String>, window: &mut Window, cx: &mut Context<Self>) -> Option<u64>` in `tabs.rs`: opens an agent tab in `target.key`'s pane set, returns its tab id, and does not change `self.selection` or focus. If the pane set does not exist yet, it is created the way `ensure_pane` creates that key's set. The tab is never made the pane's active tab (even in the selected pane), unless the pane has no active tab, and focus never moves.
   - `pub(crate) fn has_command_override(&self, kind: &AgentKind) -> bool`.
 
 - [ ] **Step 1: Write the failing tests**
@@ -389,6 +389,10 @@ Rulings for milestone 1 (from the controller, recorded in the ledger):
 
 Behavior:
 - `start_factory_run` refuses (with `set_error_note`) when the task has more than one member, its agent kind is not supported, or the kind has a command override. Otherwise it calls `Run::start`, inserts the `LiveRun`, saves, and applies the step.
+- `start_factory_run` also refuses when the agent kind's CLI is not on `PATH` (`agent_runtime::resolve_on_path` of the kind's program). Without this check the tab would fall back to a plain shell after its id is returned, the first prompt would be lost, and the run would wait forever.
+- Before every `open_agent_tab_at`, resolve the target with `resolve_selection(&Selection::Task { task_id, member_id: Some(worktree_id) })` and check `target.key == a2a_broker::task_member_pane_key(task_id, worktree_id)`; on a mismatch (a stale member resolves to the home member or coordinator) fail the run with `foreman_failed("the task's worktree is gone")` instead of opening a tab elsewhere.
+- In `factory_tick`, a running stage whose tab id no longer exists in its pane set (the tab was closed) parks the run with `Run::stalled`.
+- Remove the two `#[expect(dead_code)]` attributes Task 5 left on `open_agent_tab_at` and `has_command_override`.
 - `Step::Start`: `GitWorktrees::exclude_locally(cwd, &[".harness/"])`; `stage_dir` + `render_stage_prompt` + `prepare_stage_dir`; `open_agent_tab_at(member target, kind, Some(launch_line(prompt_path)))`; store the tab id in `current_mut().tab_id`; reset `probe` and `idle_since`; save.
 - `Step::Correct { message }`: delete the stage's `result.json`, then `send_keys_async` to `session_name(member_key, tab_id)` with the message (newlines flattened) followed by ` Write the corrected result to <result_path>.`; save.
 - `Step::Park` / `Step::Fail`: save; `set_note` (Park) or `set_error_note` (Fail) naming the task and stage; `notify_agent(.., AgentAlert::NeedsAttention, ..)`.
