@@ -477,6 +477,7 @@ Behavior:
   - `NeedsYou { stage, question }` → `Factory: <stage> needs you: <question>` + **Retry**
   - `Failed { stage, reason }` → `Factory: <stage> failed: <reason>` + **Retry**
 - `CHANGELOG.md` `## Unreleased`: `- Factory runs (preview): tick "Run as factory" in New Task to triage, implement and open a draft PR on their own.`
+- Remove the `#[expect(dead_code)]` attributes Task 6 left on `start_factory_run`, `factory_run_for_task`, `factory_approve` and `factory_retry` (they are now called).
 
 - [ ] **Step 1: Write the failing tests**
 
@@ -485,7 +486,7 @@ Behavior:
 ```
 
 - [ ] **Step 2–4:** fail, implement, pass (`cd crates/harness-app && cargo test && cargo clippy --all-targets -- -D warnings`).
-- [ ] **Step 5: Visual check** in an isolated scratch app bundle (own `HOME`, short `TMUX_TMPDIR`, `TMUX` unset): the checkbox appears for one project and hides for two; the bar renders for a hand-written `run.json` in each state.
+- [ ] **Step 5: Visual check** — done by the controller in Task 9's isolated scratch app (the implementer does not launch the app): the checkbox appears for one project and hides for two; the bar renders in each state.
 - [ ] **Step 6: Commit** — `git commit -m "feat(app): start factory runs from New Task"`
 
 ---
