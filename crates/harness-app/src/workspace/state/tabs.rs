@@ -10,7 +10,7 @@ impl HarnessWorkspace {
         // One launch path for agents, wherever the tab goes.
         if let TabKind::Agent(agent) = kind {
             if self
-                .open_agent_tab_with(r, agent, None, window, cx)
+                .open_agent_tab_with(r, agent, None, true, window, cx)
                 .is_some()
             {
                 self.focus_active_pane(window, cx);
@@ -145,7 +145,7 @@ impl HarnessWorkspace {
         };
         let Some(r) = self.resolve() else { return };
         if self
-            .open_agent_tab_with(r, kind, Some(FirstTurn::Review(review)), window, cx)
+            .open_agent_tab_with(r, kind, Some(FirstTurn::Review(review)), true, window, cx)
             .is_some()
         {
             self.focus_active_pane(window, cx);
@@ -156,10 +156,11 @@ impl HarnessWorkspace {
     /// `first_prompt` as the first user message, and return the tab's id.
     ///
     /// `target` need not be selected: a factory stage opens its tab from a
-    /// background tick while the user is elsewhere. The selection and focus
-    /// stay where they are, and the new tab becomes the pane's active tab
-    /// only when the pane is the one selected. A pane set that is not live
-    /// yet is built first, as selecting it would build it.
+    /// background tick while the user is elsewhere. The selection, focus and
+    /// the pane's active tab stay where they are, even in the selected pane,
+    /// where a new visible tab would leave the keyboard on a hidden one. Only
+    /// a pane with no active tab shows it. A pane set that is not live yet is
+    /// built first, as selecting it would build it.
     #[expect(dead_code, reason = "the factory stage runner is its caller")]
     pub(crate) fn open_agent_tab_at(
         &mut self,
@@ -173,19 +174,22 @@ impl HarnessWorkspace {
             target,
             kind,
             first_prompt.map(FirstTurn::Prompt),
+            false,
             window,
             cx,
         )
     }
 
     /// [`Self::open_agent_tab_at`] with any first turn: every agent tab is
-    /// launched here. Focus is the caller's: a tab the user asked for takes
-    /// it, a background one does not.
+    /// launched here. `activate` makes the new tab the pane's active tab, for
+    /// a tab the user asked for. Focus is the caller's too: a tab the user
+    /// asked for takes it, a background one does not.
     fn open_agent_tab_with(
         &mut self,
         r: Resolved,
         agent: AgentKind,
         first: Option<FirstTurn>,
+        activate: bool,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Option<u64> {
@@ -218,13 +222,7 @@ impl HarnessWorkspace {
                 cx,
             )
         });
-        // An unselected pane keeps showing what it showed. One with no tab
-        // to show (a set made only for file tabs) shows this one.
-        let activate = selected
-            || self
-                .panes
-                .get(&r.key)
-                .is_none_or(|p| p.active_tab().is_none());
+        let activate = shows_new_tab(activate, self.panes.get(&r.key));
         self.attach_tab_with(
             &r.key,
             Tab {
@@ -1398,6 +1396,13 @@ impl HarnessWorkspace {
     }
 }
 
+/// Whether a tab opened into `pane` becomes its active tab: when the opener
+/// asked for that, or when the pane has no tab to show (none yet, or a set
+/// made only for file tabs). Otherwise the pane keeps showing what it showed.
+fn shows_new_tab(asked: bool, pane: Option<&PaneSet>) -> bool {
+    asked || pane.is_none_or(|p| p.active_tab().is_none())
+}
+
 /// The selection whose pane key is `key`: the inverse of `resolve`'s keys,
 /// for building a pane that is not selected. A caller checks the round trip
 /// (a legacy `task:<id>` key, say, has no selection).
@@ -1558,6 +1563,27 @@ mod tests {
             pane_owner("omar-harness/fix-login"),
             PaneOwner::Worktree("omar-harness/fix-login")
         );
+    }
+
+    #[test]
+    fn a_background_tab_leaves_the_active_tab_alone_unless_there_is_none() {
+        let pane = |active| PaneSet {
+            tabs: vec![Tab {
+                id: 1,
+                title: String::new(),
+                content: TabContent::Diff,
+                agent: None,
+            }],
+            active,
+            last_used: 0,
+        };
+        // A tab the user asked for always shows.
+        assert!(shows_new_tab(true, Some(&pane(1))));
+        // A background tab does not replace the tab on screen.
+        assert!(!shows_new_tab(false, Some(&pane(1))));
+        // With nothing to show (no set yet, or no valid active tab), it shows.
+        assert!(shows_new_tab(false, None));
+        assert!(shows_new_tab(false, Some(&pane(0))));
     }
 
     #[test]
