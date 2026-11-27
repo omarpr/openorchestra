@@ -1012,8 +1012,9 @@ pub(crate) fn result_markdown(run: &Run, index: usize) -> String {
     let field = |name: &str, text: &str| field_markdown(name, &serde_json::json!(text));
     match &attempt.result {
         Some(StageResult::Done { next, outputs }) => {
-            let mut fields: Vec<String> =
-                outputs.iter().map(|(name, v)| field_markdown(name, v)).collect();
+            let mut fields: Vec<String> = result_order(outputs)
+                .map(|(name, v)| output_markdown(name, v))
+                .collect();
             if let Some(next) = next {
                 fields.push(field("next", next));
             }
@@ -1027,6 +1028,137 @@ pub(crate) fn result_markdown(run: &Run, index: usize) -> String {
         Some(StageResult::Fail { reason }) => field("failed", reason),
         None => format!("no result ({})", attempt_outcome(run, index)),
     }
+}
+
+/// The outputs a Result leads with (a watch's outcome, a review's verdict,
+/// then a watch's note and commit), in this order; the rest follow by name,
+/// and a watch's `failures`, hundreds of log lines, come last.
+const RESULT_LEAD: [&str; 4] = ["outcome", "verdict", "note", "commit"];
+const RESULT_LAST: &str = "failures";
+
+/// `outputs` in the order the Result shows them: [`RESULT_LEAD`], the
+/// others by name, then [`RESULT_LAST`].
+fn result_order(
+    outputs: &BTreeMap<String, serde_json::Value>,
+) -> impl Iterator<Item = (&String, &serde_json::Value)> {
+    let rank = |name: &str| match RESULT_LEAD.iter().position(|lead| *lead == name) {
+        Some(i) => i,
+        None if name == RESULT_LAST => RESULT_LEAD.len() + 1,
+        None => RESULT_LEAD.len(),
+    };
+    let mut ordered: Vec<(&String, &serde_json::Value)> = outputs.iter().collect();
+    // Stable: names of one rank keep the map's order.
+    ordered.sort_by_key(|(name, _)| rank(name));
+    ordered.into_iter()
+}
+
+/// One output of a Result as markdown: a review's `findings` as a bullet
+/// per finding ([`finding_rows`]) and a watch's `checks` as a line per
+/// check ([`check_line`]), when they read as such; anything else, and
+/// either one when it does not, as its [`field_markdown`].
+fn output_markdown(name: &str, v: &serde_json::Value) -> String {
+    let rows = match name {
+        "findings" => ::factory::review::parse_findings(v).map(|findings| {
+            findings
+                .iter()
+                .map(|f| {
+                    let (head, detail) = finding_rows(f);
+                    format!("- **{}**\n  {detail}", markdown_escape(&head))
+                })
+                .collect::<Vec<_>>()
+        }),
+        "checks" => v
+            .as_array()
+            .and_then(|checks| checks.iter().map(check_line).collect::<Option<Vec<_>>>()),
+        _ => None,
+    };
+    match rows {
+        Some(rows) if rows.is_empty() => format!("**{name}**: none"),
+        Some(rows) => format!("**{name}**:\n{}", rows.join("\n")),
+        None => field_markdown(name, v),
+    }
+}
+
+/// A review finding's two rows for the record: its severity and where
+/// (`file:line`, or the file alone), then the problem and its fix, each
+/// kept to one line so it stays in its bullet.
+pub(crate) fn finding_rows(f: &::factory::review::Finding) -> (String, String) {
+    let text = |s: &str| one_line(s.trim());
+    let mut head = text(&f.severity);
+    match (f.file.as_deref().map(str::trim).filter(|s| !s.is_empty()), f.line) {
+        (Some(file), Some(line)) => head.push_str(&format!(" · {}:{line}", text(file))),
+        (Some(file), None) => head.push_str(&format!(" · {}", text(file))),
+        (None, _) => {}
+    }
+    let mut detail = text(&f.problem);
+    if let Some(fix) = f.fix.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+        detail.push_str(&format!(" Fix: {}", text(fix)));
+    }
+    (head, detail)
+}
+
+/// A watch check's line for the record, `- name · status`, its name a link
+/// when its `url` is a web page ([`check_link`]); `None` when the check is
+/// not an object with a `name`.
+fn check_line(check: &serde_json::Value) -> Option<String> {
+    let name = markdown_escape(&one_line(check.get("name")?.as_str()?.trim()));
+    let status = check
+        .get("status")
+        .map(::factory::value_text)
+        .map(|s| one_line(s.trim()))
+        .unwrap_or_default();
+    let name = match check.get("url").and_then(check_link) {
+        Some(url) => format!("[{name}](<{url}>)"),
+        None => name,
+    };
+    Some(if status.is_empty() {
+        format!("- {name}")
+    } else {
+        format!("- {name} · {}", markdown_escape(&status))
+    })
+}
+
+/// A check's link, when `url` is a web page, as the PR link is
+/// ([`is_web_url`]), with nothing in it that would end a markdown link
+/// early (a space or an angle bracket); the system opens it as it is.
+pub(crate) fn check_link(url: &serde_json::Value) -> Option<String> {
+    let url = url.as_str()?.trim();
+    let plain = !url.chars().any(|c| c.is_whitespace() || c == '<' || c == '>');
+    (plain && is_web_url(url)).then(|| url.to_string())
+}
+
+/// `text` with the characters markdown would read as formatting escaped.
+fn markdown_escape(text: &str) -> String {
+    let mut out = String::with_capacity(text.len());
+    for c in text.chars() {
+        if matches!(c, '\\' | '`' | '*' | '_' | '[' | ']' | '<' | '>' | '#' | '|') {
+            out.push('\\');
+        }
+        out.push(c);
+    }
+    out
+}
+
+/// The label on route `e` of `bp`'s graph: a rerun loop's `feedback` or
+/// `retry`, and on a route back up the graph out of a stage with a cap, the
+/// cap the run stops at (`max_rounds`, plus any rounds a Retry granted
+/// `run`): `fixes · max 2`. `None` for any other route.
+pub(crate) fn edge_label(bp: &Blueprint, run: Option<&Run>, e: &::factory::Edge) -> Option<String> {
+    if let Some(rerun) = e.rerun {
+        return Some(
+            match rerun {
+                ::factory::Rerun::Feedback => "feedback",
+                ::factory::Rerun::Retry => "retry",
+            }
+            .to_string(),
+        );
+    }
+    if e.kind != ::factory::EdgeKind::Back {
+        return None;
+    }
+    let cap = bp.stage(&e.from)?.max_rounds?;
+    let granted = run.and_then(|r| r.extra_rounds.get(&e.from)).copied().unwrap_or(0);
+    Some(format!("fixes · max {}", cap + granted))
 }
 
 /// A factory stage tab's title: `<label> · <stage>`, where `label` is the
@@ -2266,5 +2398,191 @@ mod tests {
         assert_eq!(review_brief(&bp, &r, None), None);
         r.state = RunState::Completed;
         assert_eq!(review_brief(&bp, &r, None), None);
+    }
+
+    fn ready_pr() -> Blueprint {
+        Blueprint::builtin_named("Request to Ready PR").expect("built-in Request to Ready PR")
+    }
+
+    fn back_edge<'a>(l: &'a ::factory::Layout, from: &str, to: &str) -> &'a ::factory::Edge {
+        l.edges
+            .iter()
+            .find(|e| e.from == from && e.to == to)
+            .unwrap_or_else(|| panic!("no edge {from} → {to}"))
+    }
+
+    #[test]
+    fn ready_pr_layout_has_two_back_edges() {
+        let bp = ready_pr();
+        let l = ::factory::layout(&bp, &[]);
+        let back: Vec<(&str, &str)> = l
+            .edges
+            .iter()
+            .filter(|e| e.kind == ::factory::EdgeKind::Back)
+            .map(|e| (e.from.as_str(), e.to.as_str()))
+            .collect();
+        assert_eq!(back, [("code_review_fixes", "self_review"), ("ci_fixes", "monitor_ci")]);
+        assert_eq!(l.nodes.len(), 9, "every stage has a box");
+        // The app's own stages, which wear the app glyph.
+        let foreman: Vec<&str> = bp
+            .stage_order()
+            .into_iter()
+            .filter(|s| bp.is_foreman(bp.stage(s).unwrap()))
+            .collect();
+        assert_eq!(foreman, ["handoff", "create_pr", "monitor_ci"]);
+    }
+
+    #[test]
+    fn loop_labels_carry_the_cap() {
+        let bp = ready_pr();
+        let l = ::factory::layout(&bp, &::factory::reruns_for(&bp, None));
+        let review = back_edge(&l, "code_review_fixes", "self_review");
+        let ci = back_edge(&l, "ci_fixes", "monitor_ci");
+        assert_eq!(edge_label(&bp, None, review).as_deref(), Some("fixes · max 2"));
+        assert_eq!(edge_label(&bp, None, ci).as_deref(), Some("fixes · max 3"));
+        // A Retry past the cap granted a round: the label shows the cap the
+        // run now stops at.
+        let mut r = run("r", "1", running("ci_fixes"));
+        r.extra_rounds.insert("ci_fixes".into(), 1);
+        assert_eq!(edge_label(&bp, Some(&r), ci).as_deref(), Some("fixes · max 4"));
+        assert_eq!(edge_label(&bp, Some(&r), review).as_deref(), Some("fixes · max 2"));
+        // Rerun loops keep their words; forward routes have none.
+        let spec = back_edge(&l, "spec", "spec");
+        assert_eq!(edge_label(&bp, None, spec).as_deref(), Some("feedback"));
+        let retry = ::factory::Edge {
+            rerun: Some(::factory::Rerun::Retry),
+            ..spec.clone()
+        };
+        assert_eq!(edge_label(&bp, None, &retry).as_deref(), Some("retry"));
+        assert_eq!(edge_label(&bp, None, back_edge(&l, "triage", "spec")), None);
+        // A back route out of a stage with no cap has no label.
+        let uncapped = ::factory::Edge {
+            from: "implement".into(),
+            to: "triage".into(),
+            kind: ::factory::EdgeKind::Back,
+            when: None,
+            rerun: None,
+        };
+        assert_eq!(edge_label(&bp, None, &uncapped), None);
+    }
+
+    #[test]
+    fn check_links_are_http_only() {
+        let link = |v: serde_json::Value| check_link(&v);
+        assert_eq!(link(serde_json::json!("https://github.com/o/r/runs/1")).as_deref(), Some("https://github.com/o/r/runs/1"));
+        assert_eq!(link(serde_json::json!(" http://ci.example/x ")).as_deref(), Some("http://ci.example/x"));
+        for bad in [
+            serde_json::json!("file:///etc/passwd"),
+            serde_json::json!("javascript:alert(1)"),
+            serde_json::json!("vscode://open"),
+            serde_json::json!("https://"),
+            serde_json::json!(""),
+            serde_json::json!("https://a b"),
+            serde_json::json!("https://a>b"),
+            serde_json::Value::Null,
+            serde_json::json!(7),
+        ] {
+            assert_eq!(link(bad.clone()), None, "{bad}");
+        }
+
+        // A watch's Result: outcome first, each check a line (a link only
+        // for a web URL), the failures last.
+        let checks = serde_json::json!([
+            {"name": "build", "status": "fail", "url": "https://github.com/o/r/actions/runs/9/job/1"},
+            {"name": "lint [fast]", "status": "pass", "url": "file:///x"},
+            {"name": "docs", "status": "skipped", "url": null},
+        ]);
+        let mut r = run("r", "1", running("ci_fixes"));
+        r.attempts.push(attempt(
+            "monitor_ci",
+            "1",
+            Some(StageResult::Done {
+                next: Some("ci_fixes".into()),
+                outputs: BTreeMap::from([
+                    ("outcome".to_string(), serde_json::json!("red")),
+                    ("commit".to_string(), serde_json::json!("abc123")),
+                    ("checks".to_string(), checks),
+                    ("failures".to_string(), serde_json::json!("# CI failures\n\n## build\n\nlog")),
+                ]),
+            }),
+        ));
+        assert_eq!(
+            result_markdown(&r, 0),
+            "**outcome**: red\n\n\
+             **commit**: abc123\n\n\
+             **checks**:\n\
+             - [build](<https://github.com/o/r/actions/runs/9/job/1>) · fail\n\
+             - lint \\[fast\\] · pass\n\
+             - docs · skipped\n\n\
+             **failures**\n\n# CI failures\n\n## build\n\nlog\n\n\
+             **next**: ci_fixes"
+        );
+        // implement's `checks` is prose, and stays as it was.
+        r.attempts.push(attempt("implement", "2", done("self_review", &[("checks", "cargo test: ok")])));
+        assert_eq!(result_markdown(&r, 1), "**checks**: cargo test: ok\n\n**next**: self_review");
+    }
+
+    #[test]
+    fn findings_render_as_rows() {
+        use ::factory::review::Finding;
+        let finding = |file: Option<&str>, line: Option<u64>, fix: Option<&str>| Finding {
+            severity: "blocking".into(),
+            file: file.map(String::from),
+            line,
+            problem: "Panics on\nan empty list.".into(),
+            fix: fix.map(String::from),
+        };
+        assert_eq!(
+            finding_rows(&finding(Some("src/a.rs"), Some(12), Some("Return early."))),
+            ("blocking · src/a.rs:12".to_string(), "Panics on an empty list. Fix: Return early.".to_string())
+        );
+        assert_eq!(
+            finding_rows(&finding(Some("src/a.rs"), None, None)),
+            ("blocking · src/a.rs".to_string(), "Panics on an empty list.".to_string())
+        );
+        assert_eq!(finding_rows(&finding(None, Some(3), None)).0, "blocking");
+
+        // A review's Result: the verdict first, a bullet per finding; a
+        // findings value that does not parse stays as JSON.
+        let mut r = run("r", "1", running("code_review_fixes"));
+        r.attempts.push(attempt(
+            "self_review",
+            "1",
+            Some(StageResult::Done {
+                next: None,
+                outputs: BTreeMap::from([
+                    ("verdict".to_string(), serde_json::json!("fixes")),
+                    (
+                        "findings".to_string(),
+                        serde_json::json!(
+                            r#"[{"severity":"nit","file":"my_mod.rs","line":"4","problem":"Typo.","fix":null}]"#
+                        ),
+                    ),
+                    ("notes".to_string(), serde_json::json!("none")),
+                ]),
+            }),
+        ));
+        assert_eq!(
+            result_markdown(&r, 0),
+            "**verdict**: fixes\n\n**findings**:\n- **nit · my\\_mod.rs:4**\n  Typo.\n\n**notes**: none"
+        );
+        r.attempts.push(attempt(
+            "self_review",
+            "2",
+            Some(StageResult::Done {
+                next: None,
+                outputs: BTreeMap::from([("findings".to_string(), serde_json::json!([]))]),
+            }),
+        ));
+        assert_eq!(result_markdown(&r, 1), "**findings**: none");
+        r.attempts.push(attempt(
+            "self_review",
+            "3",
+            Some(StageResult::Done {
+                next: None,
+                outputs: BTreeMap::from([("findings".to_string(), serde_json::json!([{"file": "a"}]))]),
+            }),
+        ));
+        assert!(result_markdown(&r, 2).starts_with("**findings**:\n```json"));
     }
 }

@@ -30,6 +30,7 @@ use crate::workspace::agents::agent_icon;
 use crate::workspace::factory::{run_stage, stage_agent_named, workflow_named};
 use crate::workspace::factory_board::{
     BoardEntry, CurrentTone, EntryWorkflow, Group, ReviewBrief, RowAction, StageMark, answers_match, display_stamp,
+    edge_label,
     factory_summary, group_of, grouped, keep_chosen, load_board, local_offset_secs, progress_label,
     review_brief, row_action, row_line, run_duration, stage_about, stage_mark, stage_status, workflow_display_name,
 };
@@ -1408,7 +1409,9 @@ impl HarnessWorkspace {
         if !view.show_skip_routes {
             hide_untaken_skips(&mut l, &path);
         }
-        let geom = graph_geometry(&l, &path, px(self.factory_graph_width(window)));
+        let geom = graph_geometry(&l, &path, px(self.factory_graph_width(window)), |edge| {
+            edge_label(bp, Some(&e.run), edge)
+        });
         let header = self.render_factory_header(view, e, note, hx, cx);
         div()
             .flex()
@@ -1866,7 +1869,7 @@ impl HarnessWorkspace {
             )
         });
         let labels = geom.edges.iter().filter_map(|edge| {
-            let label = edge.label?;
+            let label = edge.label.clone()?;
             let at = edge.label_origin(s);
             Some(
                 div()

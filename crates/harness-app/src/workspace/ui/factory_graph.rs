@@ -6,7 +6,7 @@
 
 use gpui::{Bounds, PathBuilder, Pixels, Point, Rgba, Size, Window, point, px, size};
 
-use ::factory::{Layout, NodePos, Rerun};
+use ::factory::{Edge, Layout, NodePos};
 
 #[derive(Debug, Clone, PartialEq)]
 pub(crate) struct GraphGeometry {
@@ -27,8 +27,9 @@ pub(crate) struct EdgePath {
     /// The run went this way, but the workflow has no such route.
     pub dashed: bool,
     pub when: Option<String>,
-    /// A rerun loop's label: `feedback` or `retry`.
-    pub label: Option<&'static str>,
+    /// The route's label: a rerun loop's `feedback` or `retry`, a fix
+    /// loop's cap.
+    pub label: Option<String>,
 }
 
 /// A stage box, a fixed readable size that never scales up: room for its
@@ -61,9 +62,11 @@ const SAMPLES: usize = 16;
 enum Shape {
     /// To the next column: a curve from side to side.
     Adjacent,
-    /// Skipping columns: under every box, in lane `n`.
+    /// Under every box, in lane `n`: a route skipping columns, or one back
+    /// up the graph whose way over the boxes is blocked.
     Below(usize),
-    /// Back up the graph: over every box, in lane `n`.
+    /// Over every box, in lane `n`: a route back up the graph, or one
+    /// skipping columns whose way under the boxes is blocked.
     Above(usize),
     /// A stage to itself: an arc on top of its box.
     Loop,
@@ -76,7 +79,7 @@ struct Planned {
     taken: bool,
     dashed: bool,
     when: Option<String>,
-    label: Option<&'static str>,
+    label: Option<String>,
 }
 
 /// The graph of `l` with `taken` (the run's path, as `Run::path` pairs)
@@ -84,8 +87,14 @@ struct Planned {
 /// but not below [`MIN_SCALE`] (it scrolls instead); wider, its column gaps
 /// stretch to fill it, up to [`MAX_GAP_STRETCH`]. A taken
 /// pair the layout has no route for is drawn dashed; one naming a stage
-/// with no box is left out.
-pub(crate) fn graph_geometry(l: &Layout, taken: &[(String, String)], width: Pixels) -> GraphGeometry {
+/// with no box is left out. `label` names each of the layout's routes
+/// (the Factory view's is `edge_label`).
+pub(crate) fn graph_geometry(
+    l: &Layout,
+    taken: &[(String, String)],
+    width: Pixels,
+    label: impl Fn(&Edge) -> Option<String>,
+) -> GraphGeometry {
     let cell = |stage: &str| {
         l.nodes
             .iter()
@@ -105,10 +114,7 @@ pub(crate) fn graph_geometry(l: &Layout, taken: &[(String, String)], width: Pixe
             taken: is_taken(&e.from, &e.to),
             dashed: false,
             when: e.when.clone(),
-            label: e.rerun.map(|r| match r {
-                Rerun::Feedback => "feedback",
-                Rerun::Retry => "retry",
-            }),
+            label: label(e),
         });
     }
     for (from, to) in taken {
@@ -126,7 +132,20 @@ pub(crate) fn graph_geometry(l: &Layout, taken: &[(String, String)], width: Pixe
         });
     }
 
-    // Shapes, with a lane each for the routes that go round the boxes.
+    // Whether a route leaving or reaching `stage` upwards (`up`) or
+    // downwards would cross another box of its column on the way to its
+    // lane.
+    let blocked = |stage: &str, up: bool| {
+        let (col, row) = cell(stage).expect("planned routes have boxes");
+        l.nodes
+            .iter()
+            .any(|n| n.column == col && if up { n.row < row } else { n.row > row })
+    };
+    let clear = |p: &Planned, up: bool| !blocked(&p.from, up) && !blocked(&p.to, up);
+
+    // Shapes, with a lane each for the routes that go round the boxes: a
+    // skip under them and a route back over them, unless that way crosses a
+    // box and the other way does not.
     let (mut below, mut above) = (0, 0);
     let shapes: Vec<Shape> = planned
         .iter()
@@ -134,15 +153,22 @@ pub(crate) fn graph_geometry(l: &Layout, taken: &[(String, String)], width: Pixe
             let (from_col, _) = cell(&p.from).expect("planned routes have boxes");
             let (to_col, _) = cell(&p.to).expect("planned routes have boxes");
             if p.from == p.to {
-                Shape::Loop
-            } else if to_col == from_col + 1 {
-                Shape::Adjacent
-            } else if to_col > from_col {
-                below += 1;
-                Shape::Below(below - 1)
+                return Shape::Loop;
+            }
+            if to_col == from_col + 1 {
+                return Shape::Adjacent;
+            }
+            let over = if to_col > from_col {
+                !clear(p, false) && clear(p, true)
             } else {
+                clear(p, true) || !clear(p, false)
+            };
+            if over {
                 above += 1;
                 Shape::Above(above - 1)
+            } else {
+                below += 1;
+                Shape::Below(below - 1)
             }
         })
         .collect();
@@ -294,10 +320,23 @@ impl EdgePath {
             .unwrap_or_default()
     }
 
-    /// Where a loop's label goes: just right of the top of its arc.
+    /// Where a route's label goes: just right of the top of its arc, or,
+    /// for a route under the boxes, inside its bend, right of its left leg
+    /// and just above its bottom.
     pub(crate) fn label_origin(&self, scale: f32) -> Point<Pixels> {
-        let right = self.points.iter().map(|p| p.x).fold(px(0.0), Pixels::max);
-        let top = self.points.iter().map(|p| p.y).fold(px(f32::MAX), Pixels::min);
+        let ys = || self.points.iter().map(|p| p.y);
+        let xs = || self.points.iter().map(|p| p.x);
+        let top = ys().fold(px(f32::MAX), Pixels::min);
+        let bottom = ys().fold(px(f32::MIN), Pixels::max);
+        let ends_bottom = match (self.points.first(), self.points.last()) {
+            (Some(a), Some(d)) => a.y.max(d.y),
+            _ => bottom,
+        };
+        if bottom > ends_bottom + px(1.0) {
+            let left = xs().fold(px(f32::MAX), Pixels::min);
+            return point(left + px(3.0 * scale), bottom - px(16.0 * scale));
+        }
+        let right = xs().fold(px(0.0), Pixels::max);
         point(right + px(3.0 * scale), top - px(6.0 * scale))
     }
 }
@@ -403,7 +442,8 @@ fn arrowhead(from: Point<Pixels>, tip: Point<Pixels>, len: f32) -> PathBuilder {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use ::factory::{Blueprint, layout, reruns_for};
+    use ::factory::{Blueprint, Rerun, layout, reruns_for};
+    use crate::workspace::factory_board::edge_label;
 
     fn pair(a: &str, b: &str) -> (String, String) {
         (a.to_string(), b.to_string())
@@ -412,6 +452,77 @@ mod tests {
     fn builtin_layout() -> Layout {
         let bp = Blueprint::builtin();
         layout(&bp, &reruns_for(&bp, None))
+    }
+
+    fn ready_pr() -> Blueprint {
+        Blueprint::builtin_named("Request to Ready PR").unwrap()
+    }
+
+    /// `l`'s geometry, its routes labelled as the Factory view labels
+    /// `bp`'s.
+    fn labelled(bp: &Blueprint, l: &Layout, taken: &[(String, String)], width: Pixels) -> GraphGeometry {
+        graph_geometry(l, taken, width, |e| edge_label(bp, None, e))
+    }
+
+    fn geometry(l: &Layout, taken: &[(String, String)], width: Pixels) -> GraphGeometry {
+        labelled(&Blueprint::builtin(), l, taken, width)
+    }
+
+    /// Whether `p` lies inside `b`, off its edges.
+    fn strictly_inside(b: &Bounds<Pixels>, p: Point<Pixels>) -> bool {
+        p.x > b.left() + px(0.5) && p.x < b.right() - px(0.5) && p.y > b.top() + px(0.5) && p.y < b.bottom() - px(0.5)
+    }
+
+    #[test]
+    fn ready_pr_routes_go_round_every_other_box() {
+        // Every route shown, skips included, and a retry on both fix stages.
+        let bp = ready_pr();
+        let mut reruns = reruns_for(&bp, None);
+        reruns.push(("code_review_fixes".into(), Rerun::Retry));
+        reruns.push(("ci_fixes".into(), Rerun::Retry));
+        let l = layout(&bp, &reruns);
+        for width in [px(700.0), px(1400.0), px(2400.0)] {
+            let g = labelled(&bp, &l, &[], width);
+            assert_eq!(g.boxes.len(), 9);
+            assert!(g.boxes.iter().all(|(_, b)| b.size.width >= px(120.0)), "boxes stay readable");
+            for e in &g.edges {
+                for (stage, b) in &g.boxes {
+                    if *stage == e.from || *stage == e.to {
+                        continue;
+                    }
+                    assert!(
+                        !e.points.iter().any(|p| strictly_inside(b, *p)),
+                        "{} → {} runs through {stage}'s box at {width:?}",
+                        e.from,
+                        e.to
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn ready_pr_loops_carry_their_caps_clear_of_the_boxes() {
+        let bp = ready_pr();
+        let l = layout(&bp, &reruns_for(&bp, None));
+        let g = labelled(&bp, &l, &[pair("ci_fixes", "monitor_ci")], px(1400.0));
+        let s = g.scale();
+        for (from, to, label) in [
+            ("code_review_fixes", "self_review", "fixes · max 2"),
+            ("ci_fixes", "monitor_ci", "fixes · max 3"),
+        ] {
+            let e = edge(&g, from, to);
+            assert_eq!(e.label.as_deref(), Some(label));
+            // The label's room: its origin, about 70 × 14 at 11 px.
+            let at = e.label_origin(s);
+            let room = Bounds::new(at, size(px(70.0 * s), px(14.0 * s)));
+            for (stage, b) in &g.boxes {
+                assert!(!room.intersects(b), "{from}'s loop label covers {stage}");
+            }
+            let size = g.size();
+            assert!(room.right() <= size.width && room.bottom() <= size.height + px(1.0));
+        }
+        assert!(edge(&g, "ci_fixes", "monitor_ci").taken);
     }
 
     fn edge<'a>(g: &'a GraphGeometry, from: &str, to: &str) -> &'a EdgePath {
@@ -428,7 +539,7 @@ mod tests {
             pair("spec", "implement"),
             pair("implement", "handoff"),
         ];
-        let g = graph_geometry(&builtin_layout(), &taken, px(700.0));
+        let g = geometry(&builtin_layout(), &taken, px(700.0));
         assert!(g.scale() < 1.0, "a pane narrower than the graph shrinks it");
         let names: Vec<&str> = g.boxes.iter().map(|(n, _)| n.as_str()).collect();
         assert_eq!(names, ["triage", "spec", "implement", "handoff"]);
@@ -458,11 +569,11 @@ mod tests {
 
     #[test]
     fn a_wide_pane_stretches_the_gaps_not_the_boxes() {
-        let natural = graph_geometry(&builtin_layout(), &[], px(770.0));
+        let natural = geometry(&builtin_layout(), &[], px(770.0));
         assert_eq!(natural.boxes[0].1.size.width, px(150.0));
         assert_eq!(first_gap(&natural), px(50.0));
 
-        let g = graph_geometry(&builtin_layout(), &[], px(1000.0));
+        let g = geometry(&builtin_layout(), &[], px(1000.0));
         assert!((g.scale() - 1.0).abs() < 1e-6, "boxes never scale up");
         assert_eq!(g.boxes[0].1.size.width, px(150.0));
         assert_eq!(g.boxes[0].1.size.height, natural.boxes[0].1.size.height);
@@ -476,7 +587,7 @@ mod tests {
 
     #[test]
     fn the_gaps_stop_growing_at_three_times_their_natural_width() {
-        let g = graph_geometry(&builtin_layout(), &[], px(3000.0));
+        let g = geometry(&builtin_layout(), &[], px(3000.0));
         assert_eq!(g.boxes[0].1.size.width, px(150.0));
         assert_eq!(first_gap(&g), px(150.0));
         assert!(g.size().width < px(3000.0));
@@ -484,7 +595,7 @@ mod tests {
 
     #[test]
     fn a_narrow_graph_stops_shrinking_at_0_8() {
-        let g = graph_geometry(&builtin_layout(), &[], px(200.0));
+        let g = geometry(&builtin_layout(), &[], px(200.0));
         assert_eq!(g.boxes[0].1.size.width, px(120.0));
         assert_eq!(first_gap(&g), px(40.0));
         assert!(g.size().width > px(200.0), "it scrolls instead");
@@ -497,7 +608,7 @@ mod tests {
             pair("triage", "implement"),
             pair("implement", "triage"),
         ];
-        let g = graph_geometry(&builtin_layout(), &taken, px(700.0));
+        let g = geometry(&builtin_layout(), &taken, px(700.0));
         let dashed: Vec<&EdgePath> = g.edges.iter().filter(|e| e.dashed).collect();
         assert_eq!(dashed.len(), 1);
         assert_eq!((dashed[0].from.as_str(), dashed[0].to.as_str()), ("implement", "triage"));
@@ -512,9 +623,9 @@ mod tests {
 
     #[test]
     fn feedback_loop_is_labelled() {
-        let g = graph_geometry(&builtin_layout(), &[pair("spec", "spec")], px(700.0));
+        let g = geometry(&builtin_layout(), &[pair("spec", "spec")], px(700.0));
         let lp = edge(&g, "spec", "spec");
-        assert_eq!(lp.label, Some("feedback"));
+        assert_eq!(lp.label.as_deref(), Some("feedback"));
         assert!(lp.taken && !lp.dashed);
         let spec = g.boxes.iter().find(|(n, _)| n == "spec").unwrap().1;
         assert!(lp.points.iter().all(|p| p.y <= spec.top()), "an arc on top of the box");
@@ -523,7 +634,7 @@ mod tests {
 
     #[test]
     fn a_step_to_a_stage_with_no_box_is_left_out() {
-        let g = graph_geometry(&builtin_layout(), &[pair("triage", "review")], px(700.0));
+        let g = geometry(&builtin_layout(), &[pair("triage", "review")], px(700.0));
         assert!(g.edges.iter().all(|e| e.to != "review"));
         assert!(g.edges.iter().all(|e| !e.dashed));
     }
@@ -535,7 +646,7 @@ mod tests {
         assert_eq!(review.column, 4);
         assert_eq!(l.columns, 5);
         assert_eq!(l.nodes.iter().filter(|n| n.stage == "triage").count(), 1);
-        let g = graph_geometry(&l, &[pair("triage", "review")], px(900.0));
+        let g = geometry(&l, &[pair("triage", "review")], px(900.0));
         assert!(edge(&g, "triage", "review").dashed);
     }
 
@@ -576,7 +687,7 @@ mod tests {
 
     #[test]
     fn edges_with_a_when_get_a_hover_point_on_their_path() {
-        let g = graph_geometry(&builtin_layout(), &[], px(700.0));
+        let g = geometry(&builtin_layout(), &[], px(700.0));
         let e = edge(&g, "triage", "spec");
         assert!(e.when.is_some());
         let m = e.midpoint();
