@@ -1,6 +1,9 @@
 //! The Factory view's model: every factory run grouped by state, the one
 //! line and one action of each row, and each stage's mark and outcome. Pure:
-//! nothing here touches gpui, the clock or the disk beyond `load_board`.
+//! nothing here touches gpui, the clock or the disk beyond `load_board` and
+//! `brief_files` (both run with the board's background read). The one state
+//! kept is `chip_order`'s thread-local memo of each workflow's chip order,
+//! keyed by the whole workflow, so it never changes a result.
 
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::cell::RefCell;
@@ -33,6 +36,11 @@ pub(crate) struct BoardEntry {
     /// The run's attempts (by index) whose prompt was kept, looked for when
     /// the board is read.
     pub kept_prompts: HashSet<usize>,
+    /// While the run awaits approval, the values of its current attempt's
+    /// outputs (trimmed) that name a file in its worktree, with that file's
+    /// worktree-relative path ([`brief_files`]), looked for when the board
+    /// is read: the files its review brief offers to open.
+    pub brief_files: HashMap<String, String>,
 }
 
 /// A board run's own workflow: its saved snapshot, if it has one that reads.
@@ -147,6 +155,7 @@ fn task_entries(
             archived: task.archived,
             workflow,
             kept_prompts,
+            brief_files: HashMap::new(),
         });
     }
     entries
@@ -414,12 +423,13 @@ pub(crate) fn answers_match(questions: &[OpenQuestion], chosen: &[Option<String>
         })
 }
 
-/// The review brief of `run` while it awaits approval, else `None`. With a
-/// `worktree`, an output naming a file inside it carries that path.
+/// The review brief of `run` while it awaits approval, else `None`. An
+/// output whose value is in `files` (its run's [`brief_files`]) carries
+/// that file's path.
 pub(crate) fn review_brief(
     bp: &Blueprint,
     run: &Run,
-    worktree: Option<&Path>,
+    files: &HashMap<String, String>,
 ) -> Option<ReviewBrief> {
     let RunState::AwaitingApproval { stage: name } = &run.state else {
         return None;
@@ -444,9 +454,7 @@ pub(crate) fn review_brief(
                 .map(::factory::value_text)
                 .filter(|v| !v.trim().is_empty());
             let markdown = raw.filter(|_| value.is_some()).map(value_markdown);
-            let path = value
-                .as_deref()
-                .and_then(|v| worktree.and_then(|w| file_in_worktree(w, v.trim())));
+            let path = value.as_deref().and_then(|v| files.get(v.trim()).cloned());
             ReviewItem {
                 name: field.name.clone(),
                 description: field.description.clone(),
@@ -472,6 +480,29 @@ pub(crate) fn review_brief(
         questions,
         moves_on_when,
     })
+}
+
+/// While `run` awaits approval, each value of its current attempt's outputs
+/// (trimmed) that names a file in `worktree` ([`file_in_worktree`]), with
+/// that file's worktree-relative path; else none. Reads the disk: done with
+/// the board's read, never in render.
+pub(crate) fn brief_files(run: &Run, worktree: &Path) -> HashMap<String, String> {
+    if !matches!(run.state, RunState::AwaitingApproval { .. }) {
+        return HashMap::new();
+    }
+    let Some(StageResult::Done { outputs, .. }) = run.current().and_then(|a| a.result.as_ref())
+    else {
+        return HashMap::new();
+    };
+    outputs
+        .values()
+        .filter(|v| !v.is_null())
+        .filter_map(|v| {
+            let text = ::factory::value_text(v).trim().to_string();
+            let path = file_in_worktree(worktree, &text)?;
+            Some((text, path))
+        })
+        .collect()
 }
 
 /// `value` when it is a relative path, without `..`, to an existing regular
@@ -1299,7 +1330,7 @@ pub(crate) mod tests {
         }
     }
 
-    fn done(next: &str, outputs: &[(&str, &str)]) -> Option<StageResult> {
+    pub(crate) fn done(next: &str, outputs: &[(&str, &str)]) -> Option<StageResult> {
         Some(StageResult::Done {
             next: Some(next.into()),
             outputs: outputs
@@ -1324,6 +1355,7 @@ pub(crate) mod tests {
             archived: false,
             workflow: EntryWorkflow::Missing,
             kept_prompts: HashSet::new(),
+            brief_files: HashMap::new(),
         }
     }
 
@@ -2254,7 +2286,7 @@ pub(crate) mod tests {
         let bp = Blueprint::builtin();
         assert!(!has_open_questions(Some(&bp), &r));
         assert_eq!(row_action(Some(&bp), &r, true, true, false), RowAction::Approve);
-        assert_eq!(review_brief(&bp, &r, None).unwrap().questions, None);
+        assert_eq!(review_brief(&bp, &r, &HashMap::new()).unwrap().questions, None);
         // spec does; without a workflow nothing can say so.
         let r = waiting_spec(&[("open_questions", ONE_QUESTION)]);
         assert!(has_open_questions(Some(&bp), &r));
@@ -2332,7 +2364,7 @@ pub(crate) mod tests {
         std::fs::write(dir.path().join("docs/x.md"), "spec").unwrap();
         let r = waiting_spec(&[("spec_path", "docs/x.md"), ("decisions", "Chose A")]);
         let bp = Blueprint::builtin();
-        let b = review_brief(&bp, &r, Some(dir.path())).unwrap();
+        let b = review_brief(&bp, &r, &brief_files(&r, dir.path())).unwrap();
         assert_eq!(b.heading, "spec is waiting for your approval");
         assert_eq!(
             b.actions,
@@ -2364,14 +2396,14 @@ pub(crate) mod tests {
         std::fs::write(dir.path().join("outside.md"), "x").unwrap();
         let bp = Blueprint::builtin();
         let r = waiting_spec(&[("spec_path", "../outside.md")]);
-        let b = review_brief(&bp, &r, Some(&wt)).unwrap();
+        let b = review_brief(&bp, &r, &brief_files(&r, &wt)).unwrap();
         assert_eq!(b.items[1].value, None);
         assert_eq!(b.items[0].path, None);
         let abs = dir.path().join("outside.md").display().to_string();
         let r = waiting_spec(&[("spec_path", abs.as_str())]);
-        assert_eq!(review_brief(&bp, &r, Some(&wt)).unwrap().items[0].path, None);
+        assert_eq!(review_brief(&bp, &r, &brief_files(&r, &wt)).unwrap().items[0].path, None);
         // No worktree: nothing can be opened.
-        assert_eq!(review_brief(&bp, &r, None).unwrap().items[0].path, None);
+        assert_eq!(review_brief(&bp, &r, &HashMap::new()).unwrap().items[0].path, None);
     }
 
     #[cfg(unix)]
@@ -2383,7 +2415,7 @@ pub(crate) mod tests {
         std::fs::write(dir.path().join("outside.md"), "x").unwrap();
         std::os::unix::fs::symlink(dir.path().join("outside.md"), wt.join("link.md")).unwrap();
         let r = waiting_spec(&[("spec_path", "link.md")]);
-        let b = review_brief(&Blueprint::builtin(), &r, Some(&wt)).unwrap();
+        let b = review_brief(&Blueprint::builtin(), &r, &brief_files(&r, &wt)).unwrap();
         assert_eq!(b.items[0].path, None);
     }
 
@@ -2392,7 +2424,7 @@ pub(crate) mod tests {
         let dir = tempfile::tempdir().unwrap();
         std::fs::write(dir.path().join("x.md"), "s").unwrap();
         let r = waiting_spec(&[("spec_path", "./x.md"), ("decisions", "  ")]);
-        let b = review_brief(&Blueprint::builtin(), &r, Some(dir.path())).unwrap();
+        let b = review_brief(&Blueprint::builtin(), &r, &brief_files(&r, dir.path())).unwrap();
         assert_eq!(b.items[0].path.as_deref(), Some("x.md"));
         assert_eq!(b.items[1].value, None);
     }
@@ -2404,7 +2436,7 @@ pub(crate) mod tests {
             next: None,
             outputs: BTreeMap::new(),
         });
-        let b = review_brief(&Blueprint::builtin(), &r, None).unwrap();
+        let b = review_brief(&Blueprint::builtin(), &r, &HashMap::new()).unwrap();
         assert!(b.actions.contains("Approve finishes the run;"));
         assert_eq!(b.moves_on_when, None);
     }
@@ -2413,7 +2445,7 @@ pub(crate) mod tests {
     fn review_brief_turns_open_questions_into_cards() {
         let qs = r#"[{"question":"Which menu?","options":["View","File"],"recommended":"View","why":"It holds toggles"}]"#;
         let r = waiting_spec(&[("spec_path", "a"), ("decisions", "d"), ("open_questions", qs)]);
-        let b = review_brief(&Blueprint::builtin(), &r, None).unwrap();
+        let b = review_brief(&Blueprint::builtin(), &r, &HashMap::new()).unwrap();
         let questions = b.questions.unwrap();
         assert_eq!(questions.len(), 1);
         assert_eq!(questions[0].question, "Which menu?");
@@ -2422,7 +2454,7 @@ pub(crate) mod tests {
         assert_eq!(names, ["spec_path", "decisions"]);
         // An empty list parses too, and is left out.
         let r = waiting_spec(&[("spec_path", "a"), ("open_questions", "[]")]);
-        let b = review_brief(&Blueprint::builtin(), &r, None).unwrap();
+        let b = review_brief(&Blueprint::builtin(), &r, &HashMap::new()).unwrap();
         assert_eq!(b.questions, Some(vec![]));
         assert!(b.items.iter().all(|i| i.name != "open_questions"));
     }
@@ -2437,7 +2469,7 @@ pub(crate) mod tests {
                 ("decisions".to_string(), serde_json::json!(["Requested: A", "Assumption: B"])),
             ]),
         });
-        let b = review_brief(&Blueprint::builtin(), &r, None).unwrap();
+        let b = review_brief(&Blueprint::builtin(), &r, &HashMap::new()).unwrap();
         let item = |name: &str| b.items.iter().find(|i| i.name == name).unwrap();
         assert_eq!(item("spec_path").markdown.as_deref(), Some("docs/x.md"));
         let decisions = item("decisions");
@@ -2449,7 +2481,7 @@ pub(crate) mod tests {
     #[test]
     fn a_malformed_open_questions_stays_a_raw_item() {
         let r = waiting_spec(&[("spec_path", "a"), ("open_questions", "Which menu?")]);
-        let b = review_brief(&Blueprint::builtin(), &r, None).unwrap();
+        let b = review_brief(&Blueprint::builtin(), &r, &HashMap::new()).unwrap();
         assert_eq!(b.questions, None);
         let item = b.items.iter().find(|i| i.name == "open_questions").unwrap();
         assert_eq!(item.value.as_deref(), Some("Which menu?"));
@@ -2480,9 +2512,9 @@ pub(crate) mod tests {
         let bp = Blueprint::builtin();
         let mut r = waiting_spec(&[("spec_path", "a")]);
         r.state = running("spec");
-        assert_eq!(review_brief(&bp, &r, None), None);
+        assert_eq!(review_brief(&bp, &r, &HashMap::new()), None);
         r.state = RunState::Completed;
-        assert_eq!(review_brief(&bp, &r, None), None);
+        assert_eq!(review_brief(&bp, &r, &HashMap::new()), None);
     }
 
     fn ready_pr() -> Blueprint {

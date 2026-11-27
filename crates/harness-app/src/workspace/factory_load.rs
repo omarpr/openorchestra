@@ -3,13 +3,15 @@
 //! but for [`read_board`], which runs on a background thread, and
 //! [`lease_gate`].
 
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
 use std::sync::{Mutex, MutexGuard};
 
 use ::factory::{Blueprint, Layout, Rerun, Run, RunState};
 
-use super::factory_board::{ArchivedCache, BoardEntry, SnapshotCache, factory_summary, load_board};
+use super::factory_board::{
+    ArchivedCache, BoardEntry, SnapshotCache, brief_files, factory_summary, load_board,
+};
 
 /// What [`LoadGate::request`] says to do.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -106,6 +108,9 @@ pub(crate) struct BoardRequest {
     /// While the view is open, the leases are probed, but for these runs,
     /// which this instance has loaded (its own lease reads as taken).
     pub probe: Option<HashSet<String>>,
+    /// The worktree each run this instance has loaded works in; any other
+    /// run's is its task's member's.
+    pub run_cwds: HashMap<String, PathBuf>,
 }
 
 /// A background board load's result, with the caches it took.
@@ -117,7 +122,8 @@ pub(crate) struct BoardRead {
     pub archived: ArchivedCache,
 }
 
-/// The board, read from disk, and, when asked, which of its runs another
+/// The board, read from disk, with the files each waiting run's review
+/// brief offers to open, and, when asked, which of its runs another
 /// instance holds. Only a task's newest unfinished run offers an action
 /// (none of an archived task's does), so only those are probed.
 pub(crate) fn read_board(req: BoardRequest) -> BoardRead {
@@ -127,8 +133,19 @@ pub(crate) fn read_board(req: BoardRequest) -> BoardRead {
         mut snapshots,
         mut archived,
         probe,
+        run_cwds,
     } = req;
-    let entries = load_board(&tasks_root, &tasks, &mut snapshots, &mut archived);
+    let mut entries = load_board(&tasks_root, &tasks, &mut snapshots, &mut archived);
+    // An archived task's run is never reviewed: it offers no action.
+    for e in entries.iter_mut().filter(|e| !e.archived) {
+        let worktree = run_cwds.get(&e.run.id).cloned().or_else(|| {
+            let task = tasks.iter().find(|t| t.id == e.task_id)?;
+            Some(task.members.first()?.path.clone())
+        });
+        if let Some(worktree) = worktree {
+            e.brief_files = brief_files(&e.run, &worktree);
+        }
+    }
     let locked_elsewhere = probe.map(|loaded| {
         entries
             .iter()
@@ -282,12 +299,13 @@ fn local_day(now_secs: u64, offset_secs: i32) -> Option<chrono::NaiveDate> {
 
 #[cfg(test)]
 mod tests {
+    use std::collections::HashMap;
     use std::path::Path;
 
     use ::factory::StageResult;
 
     use super::*;
-    use crate::workspace::factory_board::tests::{attempt, run, task, write_run};
+    use crate::workspace::factory_board::tests::{attempt, done, run, task, write_run};
 
     fn archived_with(slugs: &[&str]) -> ArchivedCache {
         slugs.iter().map(|s| (s.to_string(), Vec::new())).collect()
@@ -478,6 +496,7 @@ mod tests {
             archived: false,
             workflow: super::super::factory_board::EntryWorkflow::Missing,
             kept_prompts: HashSet::new(),
+            brief_files: HashMap::new(),
         }
     }
 
@@ -545,6 +564,7 @@ mod tests {
             snapshots: SnapshotCache::new(),
             archived: ArchivedCache::new(),
             probe,
+            run_cwds: HashMap::new(),
         };
         let read = read_board(request(Some(HashSet::from(["b-new".to_string()]))));
         let mut ids: Vec<&str> = read.entries.iter().map(|e| e.run.id.as_str()).collect();
@@ -559,5 +579,55 @@ mod tests {
         // Not probed while the view is closed.
         assert_eq!(read_board(request(None)).locked_elsewhere, None);
         drop(held);
+    }
+    #[test]
+    fn read_board_finds_the_files_a_waiting_runs_brief_offers_to_open() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().join("tasks");
+        let (wt, cwd) = (dir.path().join("wt"), dir.path().join("cwd"));
+        for d in [&wt, &cwd] {
+            std::fs::create_dir_all(d.join("docs")).unwrap();
+        }
+        std::fs::write(wt.join("docs/x.md"), "spec").unwrap();
+        std::fs::write(cwd.join("docs/y.md"), "spec").unwrap();
+        let waiting = |id: &str, outputs: &[(&str, &str)]| {
+            let mut r = run(id, "1", RunState::AwaitingApproval { stage: "spec".into() });
+            r.attempts = vec![attempt("spec", "1", done("implement", outputs))];
+            r
+        };
+        let with_path = |slug: &str, archived: bool| {
+            let mut t = task(slug, 1, archived);
+            t.members[0].path = wt.clone();
+            t
+        };
+        // In the task's worktree: a file, a blank, and one that is not there.
+        write_run(&root, "a", &waiting("a1", &[("spec_path", " docs/x.md "), ("decisions", "docs/none.md")]));
+        // Loaded here: looked for in its own cwd.
+        write_run(&root, "b", &waiting("b1", &[("spec_path", "docs/y.md")]));
+        // Not waiting, or archived: nothing is looked for.
+        let mut running = waiting("c1", &[("spec_path", "docs/x.md")]);
+        running.state = RunState::Running { stage: "spec".into() };
+        write_run(&root, "c", &running);
+        write_run(&root, "d", &waiting("d1", &[("spec_path", "docs/x.md")]));
+        let read = read_board(BoardRequest {
+            tasks_root: root.clone(),
+            tasks: vec![with_path("a", false), with_path("b", false), with_path("c", false), with_path("d", true)],
+            snapshots: SnapshotCache::new(),
+            archived: ArchivedCache::new(),
+            probe: None,
+            run_cwds: HashMap::from([("b1".to_string(), cwd.clone())]),
+        });
+        let files = |id: &str| {
+            read.entries.iter().find(|e| e.run.id == id).unwrap().brief_files.clone()
+        };
+        assert_eq!(files("a1"), HashMap::from([("docs/x.md".to_string(), "docs/x.md".to_string())]));
+        assert_eq!(files("b1"), HashMap::from([("docs/y.md".to_string(), "docs/y.md".to_string())]));
+        assert!(files("c1").is_empty());
+        assert!(files("d1").is_empty());
+        // The brief reads them.
+        let a1 = read.entries.iter().find(|e| e.run.id == "a1").unwrap();
+        let brief = super::super::factory_board::review_brief(&Blueprint::builtin(), &a1.run, &a1.brief_files).unwrap();
+        assert_eq!(brief.items[0].path.as_deref(), Some("docs/x.md"));
+        assert_eq!(brief.items[1].path, None);
     }
 }

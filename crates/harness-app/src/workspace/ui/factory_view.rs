@@ -887,6 +887,7 @@ impl HarnessWorkspace {
             snapshots: std::mem::take(&mut self.factory_snapshots),
             archived: std::mem::take(&mut self.factory_archived),
             probe: self.factory_view.is_some().then(|| self.factory_loaded_run_ids()),
+            run_cwds: self.factory_loaded_run_cwds(),
         };
         let ws = self.factory_handle.clone();
         cx.spawn(async move |cx| {
@@ -1024,19 +1025,13 @@ impl HarnessWorkspace {
                 blueprint,
             }
         });
-        // The files the brief offers to open are looked for here, never in
-        // render.
-        let worktree = self.factory_run_cwd(&e.run.id).map(Path::to_path_buf).or_else(|| {
-            let member = self.task_store.get(&e.task_id)?.members.first()?;
-            Some(member.path.clone())
-        });
         // An archived task's run is never reviewed: it offers no action.
         let brief = drawn
             .as_ref()
             .map(|d| &d.blueprint)
             .or(view.drawn.as_ref().map(|d| &d.blueprint))
             .filter(|_| !e.archived)
-            .and_then(|bp| review_brief(bp, &e.run, worktree.as_deref()));
+            .and_then(|bp| review_brief(bp, &e.run, &e.brief_files));
         let run_id = e.run.id.clone();
         let attempt = e.run.attempts.len().saturating_sub(1);
         if let Some(view) = self.factory_view.as_mut() {

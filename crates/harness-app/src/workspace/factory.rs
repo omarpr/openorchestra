@@ -189,15 +189,13 @@ fn run_blueprint(
     Ok((bp, run.snapshot_late.then(|| LATE.to_string())))
 }
 
-/// What an action on a run with an unreadable saved workflow says.
-/// [`::factory::lease_run`], never at the same moment as a background
-/// board load's probe of the same lock (see
-/// [`super::factory_load::lease_gate`]).
+/// [`::factory::lease_run`], serialized with the board load's lease probes.
 fn lease_run(runs_dir: &Path, run_id: &str) -> std::io::Result<Option<std::fs::File>> {
     let _gate = super::factory_load::lease_gate();
     ::factory::lease_run(runs_dir, run_id)
 }
 
+/// What an action on a run with an unreadable saved workflow says.
 fn broken_workflow_note(task: &str) -> String {
     format!(
         "‘{task}’: this run's saved workflow could not be read, so it cannot go on. Start a new run."
@@ -1474,6 +1472,15 @@ impl HarnessWorkspace {
         self.factory.runs.keys().cloned().collect()
     }
 
+    /// The worktree each run this instance has loaded works in, by run id.
+    pub(crate) fn factory_loaded_run_cwds(&self) -> HashMap<String, PathBuf> {
+        self.factory
+            .runs
+            .iter()
+            .map(|(id, l)| (id.clone(), l.cwd.clone()))
+            .collect()
+    }
+
     /// The workflow loaded run `run_id` follows; `None` when it is not
     /// loaded or its saved workflow could not be read.
     pub(crate) fn factory_run_blueprint(&self, run_id: &str) -> Option<&Blueprint> {
@@ -1482,11 +1489,6 @@ impl HarnessWorkspace {
             .get(run_id)
             .filter(|l| !l.blueprint_broken)
             .map(|l| &l.blueprint)
-    }
-
-    /// The worktree loaded run `run_id`'s agents work in.
-    pub(crate) fn factory_run_cwd(&self, run_id: &str) -> Option<&Path> {
-        self.factory.runs.get(run_id).map(|l| l.cwd.as_path())
     }
 
     /// The newest run of `task_id` this session knows about.
