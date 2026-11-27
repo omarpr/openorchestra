@@ -200,7 +200,10 @@ included.
 grants exactly **one** more attempt of that stage: the run records, per
 stage, the extra rounds granted (`extra_rounds` in `run.json`, absent = 0),
 and the cap is `max_rounds + extra_rounds`. Retries for any other failure
-(stall, launch error, question) leave caps alone.
+(stall, launch error, question) leave caps alone while the stage is below
+its cap; a Retry when the stage is already at its cap (its last allowed
+round stalled or failed) also grants the one round, or the Retry could do
+nothing.
 
 **The run-wide cap (my call):** `MAX_ATTEMPTS` (20) stays, but counts only the
 attempts since the run's last Retry, so a Retry after any stop always has
