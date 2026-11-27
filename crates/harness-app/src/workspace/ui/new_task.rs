@@ -650,7 +650,7 @@ pub(super) fn task_input(
     label: &'static str,
     editor: &Entity<Editor>,
     multiline: bool,
-    error: Option<&'static str>,
+    error: Option<&str>,
     hx: &HarnessTheme,
     cx: &App,
 ) -> gpui::Stateful<gpui::Div> {
@@ -665,7 +665,7 @@ pub(super) fn task_input(
         })
         .aria_label(label)
         .aria_value(editor.read(cx).text(cx))
-        .when_some(error, |d, error| d.aria_description(error))
+        .when_some(error, |d, error| d.aria_description(error.to_string()))
         .track_focus(&focus)
         .key_context("HarnessInput")
         .flex()

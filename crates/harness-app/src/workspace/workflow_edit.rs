@@ -114,6 +114,124 @@ pub(crate) enum EditOp {
     RouteWhen { stage: String, index: usize, text: String },
 }
 
+/// A text box of the header or the side panel: what it edits.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum TextField {
+    /// The workflow's name in the header (where Rename puts the keyboard).
+    HeaderName,
+    /// The workflow's name in its panel.
+    Name,
+    StageName,
+    About,
+    Model,
+    MaxRounds,
+    Prompt,
+    FieldName(Side, usize),
+    FieldDescription(Side, usize),
+    RouteWhen(usize),
+}
+
+/// The text boxes shown for `stage` (`None`: the workflow itself) of `bp`,
+/// each with the text it is filled with: the header's name, then the
+/// panel's. An app stage has no model, max rounds or prompt; Watch CI's
+/// conditions are fixed, so they get no box.
+pub(crate) fn boxes(bp: &Blueprint, stage: Option<&str>) -> Vec<(TextField, String)> {
+    let mut out = vec![(TextField::HeaderName, bp.name.clone())];
+    let Some(st) = stage.and_then(|s| bp.stage(s)) else {
+        out.push((TextField::Name, bp.name.clone()));
+        return out;
+    };
+    let foreman = bp.is_foreman(st);
+    out.push((TextField::StageName, st.name.clone()));
+    out.push((TextField::About, st.about.clone().unwrap_or_default()));
+    if !foreman {
+        out.push((TextField::Model, st.model.clone().unwrap_or_default()));
+        out.push((
+            TextField::MaxRounds,
+            st.max_rounds.map(|n| n.to_string()).unwrap_or_default(),
+        ));
+        out.push((TextField::Prompt, st.prompt.clone()));
+    }
+    for (side, list) in [(Side::Inputs, &st.inputs), (Side::Outputs, &st.outputs)] {
+        for (i, f) in list.iter().enumerate() {
+            out.push((TextField::FieldName(side, i), f.name.clone()));
+            out.push((TextField::FieldDescription(side, i), f.description.clone()));
+        }
+    }
+    if !(foreman && st.does == Some(ForemanJob::WatchCi)) {
+        for (i, r) in st.to.iter().enumerate() {
+            out.push((TextField::RouteWhen(i), r.when.clone().unwrap_or_default()));
+        }
+    }
+    out
+}
+
+/// What a box's new text comes to.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum Typed {
+    /// The text the box already held (it was filled, not typed in).
+    Unchanged,
+    Change(EditOp),
+    /// Not a value the workflow can hold; nothing changes, and this says why.
+    Refused(String),
+}
+
+/// The text of box `field` (of `stage`, `None` for the workflow) going
+/// from `before` to `text`. Only text that differs from what the box held
+/// is a change, so filling a box with a hand-written value (say a padded
+/// model) never rewrites it.
+pub(crate) fn typed(
+    bp: &Blueprint,
+    field: TextField,
+    stage: Option<&str>,
+    before: &str,
+    text: &str,
+) -> Typed {
+    if text == before {
+        return Typed::Unchanged;
+    }
+    let text = text.to_string();
+    let op = match (field, stage.map(str::to_string)) {
+        (TextField::HeaderName | TextField::Name, _) => EditOp::Name(text),
+        (TextField::StageName, Some(from)) => {
+            if text != from
+                && let Err(e) = rename_stage(&mut bp.clone(), &from, &text)
+            {
+                return Typed::Refused(e);
+            }
+            EditOp::RenameStage { from, to: text }
+        }
+        (TextField::MaxRounds, Some(stage)) => {
+            let rounds = match text.trim() {
+                "" => None,
+                t => match t.parse::<u32>() {
+                    Ok(n) => Some(n),
+                    Err(_) => return Typed::Refused("a whole number, or empty for no cap".into()),
+                },
+            };
+            EditOp::MaxRounds { stage, rounds }
+        }
+        (TextField::About, Some(stage)) => EditOp::About { stage, text },
+        (TextField::Model, Some(stage)) => EditOp::Model { stage, text },
+        (TextField::Prompt, Some(stage)) => EditOp::Prompt { stage, text },
+        (TextField::FieldName(side, index), Some(stage)) => EditOp::FieldName {
+            stage,
+            side,
+            index,
+            text,
+        },
+        (TextField::FieldDescription(side, index), Some(stage)) => EditOp::FieldDescription {
+            stage,
+            side,
+            index,
+            text,
+        },
+        (TextField::RouteWhen(index), Some(stage)) => EditOp::RouteWhen { stage, index, text },
+        _ => return Typed::Unchanged,
+    };
+    Typed::Change(op)
+}
+
 /// `text` trimmed, `None` when nothing is left.
 fn optional(text: &str) -> Option<String> {
     let t = text.trim();
@@ -472,7 +590,7 @@ mod tests {
             EditOp::Name(s("Mine ")),
             EditOp::RenameStage { from: s("implement"), to: s("implement") },
             EditOp::About { stage: s("implement"), text: about },
-            EditOp::About { stage: s("handoff"), text: s("Done by openOrchestra itself: marks the pull request ready for review once the checks are green, or reports the answer.") },
+            EditOp::About { stage: s("handoff"), text: stage(&e, "handoff").about.clone().unwrap() },
             EditOp::Model { stage: s("implement"), text: s("  ") },
             EditOp::Effort { stage: s("self_review"), effort: Some(s("high")) },
             EditOp::MaxRounds { stage: s("ci_fixes"), rounds: Some(3) },
@@ -583,6 +701,59 @@ mod tests {
         assert_ne!(e.bp.start, "triage", "the start moved on");
         assert!(apply_edit(&mut e, EditOp::Start(s("implement"))));
         assert_eq!(e.bp.start, "implement");
+    }
+
+    #[test]
+    fn filling_the_boxes_never_edits() {
+        // Hand-written values that the file form would tidy: padded, or
+        // a max rounds of 0. Filling a box with one must not count.
+        let mut e = open_edit("mine".into(), &named("Mine"), None, None);
+        let st = e.bp.stages.get_mut("self_review").unwrap();
+        st.model = Some(" opus ".into());
+        st.about = Some("  padded  ".into());
+        st.max_rounds = Some(0);
+        st.outputs[0].description = " padded ".into();
+        st.to[0].when = Some(" blocking ".into());
+        e.bp.name = " Mine ".into();
+        let mut selections: Vec<Option<String>> = vec![None];
+        selections.extend(e.bp.stages.keys().cloned().map(Some));
+        for stage in &selections {
+            let filled = boxes(&e.bp, stage.as_deref());
+            assert!(!filled.is_empty());
+            for (field, text) in filled {
+                assert_eq!(
+                    typed(&e.bp, field, stage.as_deref(), &text, &text),
+                    Typed::Unchanged,
+                    "{stage:?} {field:?}"
+                );
+            }
+        }
+        assert!(!e.dirty);
+        // Applied as typed, the padded model would have changed the file:
+        // only a box's own edits may.
+        let st = Some("self_review");
+        let Typed::Change(op) = typed(&e.bp, TextField::Model, st, " opus ", " opus 2") else {
+            panic!("a change");
+        };
+        assert!(apply_edit(&mut e, op));
+        assert_eq!(e.bp.stage("self_review").unwrap().model.as_deref(), Some("opus 2"));
+        // What a box refuses, and why.
+        assert!(matches!(
+            typed(&e.bp, TextField::StageName, st, "self_review", "end"),
+            Typed::Refused(_)
+        ));
+        assert!(matches!(
+            typed(&e.bp, TextField::MaxRounds, st, "0", "two"),
+            Typed::Refused(_)
+        ));
+        assert_eq!(
+            typed(&e.bp, TextField::MaxRounds, st, "0", " 2 "),
+            Typed::Change(EditOp::MaxRounds { stage: "self_review".into(), rounds: Some(2) })
+        );
+        assert_eq!(
+            typed(&e.bp, TextField::HeaderName, None, " Mine ", "Ours"),
+            Typed::Change(EditOp::Name("Ours".into()))
+        );
     }
 
     #[test]

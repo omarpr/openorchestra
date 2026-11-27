@@ -15,12 +15,12 @@ use super::factory_graph::{
 };
 use super::factory_view::fv_button;
 use super::new_task::task_input;
-use super::workflows_panel::{Panel, TextField};
+use super::workflows_panel::Panel;
 use crate::workspace::factory::{Origin, WorkflowSource, load_workflows, loaded_workflows};
 use crate::workspace::factory_board::edge_label;
 use crate::workspace::workflow_edit::{
     Edit, EditOp, OVERWRITE_QUESTION, SaveOutcome, apply_edit, delete_question,
-    discard_draft, keep_draft, open_source, save_edit,
+    TextField, discard_draft, keep_draft, open_source, save_edit,
 };
 use crate::workspace::workflow_store::{clear_draft, delete, draft_key, duplicate};
 

@@ -2,7 +2,7 @@
 //! workflow's own, editable on your workflow (text boxes and dropdowns
 //! that change it through `workflow_edit`) and values only elsewhere.
 
-use ::factory::edit::{Worker, rename_stage};
+use ::factory::edit::Worker;
 use ::factory::{Blueprint, ForemanJob};
 
 use super::super::*;
@@ -10,25 +10,9 @@ use super::factory_view::{fv_button, set_editor_text};
 use super::new_task::{checkbox_box, task_input};
 use super::workflows_view::{EntryKind, Selection, WorkflowsView};
 use crate::workspace::workflow_edit::{
-    AGENT_CHOICES, EditOp, JOB_CHOICES, Side, agent_label, effort_choices, effort_label, job_label,
+    AGENT_CHOICES, EditOp, JOB_CHOICES, Side, TextField, Typed, agent_label, boxes, effort_choices,
+    effort_label, job_label, typed,
 };
-
-/// A text box of the header or the side panel: what it edits.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(super) enum TextField {
-    /// The workflow's name in the header (where Rename puts the keyboard).
-    HeaderName,
-    /// The workflow's name in its panel.
-    Name,
-    StageName,
-    About,
-    Model,
-    MaxRounds,
-    Prompt,
-    FieldName(Side, usize),
-    FieldDescription(Side, usize),
-    RouteWhen(usize),
-}
 
 /// The header's and side panel's text boxes for one of your workflows,
 /// made afresh from the workflow whenever the selection changes or a click
@@ -37,7 +21,10 @@ pub(super) enum TextField {
 pub(super) struct Panel {
     /// The stage the boxes are for; `None` for the workflow itself.
     pub(super) stage: Option<String>,
-    pub(super) editors: Vec<(TextField, Entity<Editor>)>,
+    /// Each box, with the text it holds as far as the workflow knows: as
+    /// it was filled, then as last typed. An edit event whose text equals
+    /// it (the filling itself) changes nothing.
+    pub(super) editors: Vec<(TextField, Entity<Editor>, String)>,
     /// Why the stage name typed was not taken (the stage keeps its name).
     pub(super) stage_name_error: Option<String>,
     /// Why the max rounds typed was not taken.
@@ -47,7 +34,12 @@ pub(super) struct Panel {
 
 impl Panel {
     pub(super) fn editor(&self, field: TextField) -> Option<&Entity<Editor>> {
-        self.editors.iter().find(|(f, _)| *f == field).map(|(_, e)| e)
+        self.editors.iter().find(|(f, ..)| *f == field).map(|(_, e, _)| e)
+    }
+
+    /// The text box `field` holds, as far as the workflow knows.
+    fn held(&mut self, field: TextField) -> Option<&mut String> {
+        self.editors.iter_mut().find(|(f, ..)| *f == field).map(|(.., t)| t)
     }
 }
 
@@ -71,47 +63,15 @@ impl HarnessWorkspace {
         let Some(edit) = view.editing.as_ref() else {
             return;
         };
-        let bp = &edit.bp;
         let stage = match &view.selected {
-            Selection::Stage(s) => bp.stage(s),
-            Selection::Workflow => None,
+            Selection::Stage(s) if edit.bp.stage(s).is_some() => Some(s.clone()),
+            _ => None,
         };
-        // (what, text, multi-line, placeholder)
-        let mut boxes: Vec<(TextField, String, bool, &str)> =
-            vec![(TextField::HeaderName, bp.name.clone(), false, "Workflow name")];
-        match stage {
-            None => boxes.push((TextField::Name, bp.name.clone(), false, "Workflow name")),
-            Some(st) => {
-                let foreman = bp.is_foreman(st);
-                boxes.push((TextField::StageName, st.name.clone(), false, "stage_name"));
-                boxes.push((TextField::About, st.about.clone().unwrap_or_default(), true, "What the stage does, for people"));
-                if !foreman {
-                    boxes.push((TextField::Model, st.model.clone().unwrap_or_default(), false, "The agent's default"));
-                    boxes.push((
-                        TextField::MaxRounds,
-                        st.max_rounds.map(|n| n.to_string()).unwrap_or_default(),
-                        false,
-                        "No cap",
-                    ));
-                    boxes.push((TextField::Prompt, st.prompt.clone(), true, "What the agent is asked to do"));
-                }
-                for (side, list) in [(Side::Inputs, &st.inputs), (Side::Outputs, &st.outputs)] {
-                    for (i, f) in list.iter().enumerate() {
-                        boxes.push((TextField::FieldName(side, i), f.name.clone(), false, "name"));
-                        boxes.push((TextField::FieldDescription(side, i), f.description.clone(), false, "What it holds"));
-                    }
-                }
-                if !(foreman && st.does == Some(ForemanJob::WatchCi)) {
-                    for (i, r) in st.to.iter().enumerate() {
-                        boxes.push((TextField::RouteWhen(i), r.when.clone().unwrap_or_default(), false, "Always"));
-                    }
-                }
-            }
-        }
-        let stage = stage.map(|st| st.name.clone());
+        let boxes = boxes(&edit.bp, stage.as_deref());
         let mut editors = Vec::with_capacity(boxes.len());
         let mut subs = Vec::with_capacity(boxes.len());
-        for (field, text, multiline, placeholder) in boxes {
+        for (field, text) in boxes {
+            let (multiline, placeholder) = box_look(field);
             let editor = cx.new(|cx| {
                 let mut e = if multiline {
                     Editor::auto_height(3, 8, window, cx)
@@ -129,7 +89,10 @@ impl HarnessWorkspace {
                     ws.workflows_typed(field, &editor, cx);
                 }
             }));
-            editors.push((field, editor));
+            // As the editor holds it (it may tidy line endings), so its own
+            // filling reads as no change.
+            let held = editor.read(cx).text(cx);
+            editors.push((field, editor, held));
         }
         if let Some(view) = self.workflows_view.as_mut() {
             view.panel = Some(Panel {
@@ -156,65 +119,63 @@ impl HarnessWorkspace {
         if panel.editor(field) != Some(editor) {
             return;
         }
+        let Some(bp) = view.editing.as_ref().map(|e| &e.bp) else {
+            return;
+        };
         let stage = panel.stage.clone();
-        let op = match (field, stage) {
-            (TextField::HeaderName | TextField::Name, _) => {
-                // The other name box shows the same name.
+        let before = panel.held(field).map(|t| t.clone()).unwrap_or_default();
+        let result = typed(bp, field, stage.as_deref(), &before, &text);
+        if result == Typed::Unchanged {
+            return;
+        }
+        if let Some(held) = panel.held(field) {
+            *held = text.clone();
+        }
+        let error = match field {
+            TextField::StageName => Some(&mut panel.stage_name_error),
+            TextField::MaxRounds => Some(&mut panel.rounds_error),
+            _ => None,
+        };
+        let op = match result {
+            Typed::Unchanged => return,
+            Typed::Refused(why) => {
+                if let Some(error) = error {
+                    *error = Some(why);
+                }
+                cx.notify();
+                return;
+            }
+            Typed::Change(op) => {
+                if let Some(error) = error {
+                    *error = None;
+                }
+                op
+            }
+        };
+        match &op {
+            EditOp::Name(name) => {
+                // The other name box shows the same name, and knows it.
                 let other = if field == TextField::Name {
                     TextField::HeaderName
                 } else {
                     TextField::Name
                 };
-                if let Some(other) = panel.editor(other).cloned()
-                    && other.read(cx).text(cx) != text
+                if let Some(other_editor) = panel.editor(other).cloned()
+                    && other_editor.read(cx).text(cx) != *name
                 {
-                    set_editor_text(&other, &text, cx);
+                    if let Some(held) = panel.held(other) {
+                        *held = name.clone();
+                    }
+                    set_editor_text(&other_editor, name, cx);
                 }
-                EditOp::Name(text)
             }
-            (TextField::StageName, Some(from)) => {
-                let Some(bp) = view.editing.as_ref().map(|e| &e.bp) else {
-                    return;
-                };
-                if text != from
-                    && let Err(e) = rename_stage(&mut bp.clone(), &from, &text)
-                {
-                    panel.stage_name_error = Some(e);
-                    cx.notify();
-                    return;
-                }
-                panel.stage_name_error = None;
-                panel.stage = Some(text.clone());
-                view.selected = Selection::Stage(text.clone());
-                cx.notify();
-                EditOp::RenameStage { from, to: text }
+            EditOp::RenameStage { to, .. } => {
+                panel.stage = Some(to.clone());
+                view.selected = Selection::Stage(to.clone());
             }
-            (TextField::MaxRounds, Some(stage)) => {
-                let rounds = match text.trim() {
-                    "" => None,
-                    t => match t.parse::<u32>() {
-                        Ok(n) => Some(n),
-                        Err(_) => {
-                            panel.rounds_error = Some("a whole number, or empty for no cap".into());
-                            cx.notify();
-                            return;
-                        }
-                    },
-                };
-                panel.rounds_error = None;
-                cx.notify();
-                EditOp::MaxRounds { stage, rounds }
-            }
-            (TextField::About, Some(stage)) => EditOp::About { stage, text },
-            (TextField::Model, Some(stage)) => EditOp::Model { stage, text },
-            (TextField::Prompt, Some(stage)) => EditOp::Prompt { stage, text },
-            (TextField::FieldName(side, index), Some(stage)) => EditOp::FieldName { stage, side, index, text },
-            (TextField::FieldDescription(side, index), Some(stage)) => {
-                EditOp::FieldDescription { stage, side, index, text }
-            }
-            (TextField::RouteWhen(index), Some(stage)) => EditOp::RouteWhen { stage, index, text },
-            _ => return,
-        };
+            _ => {}
+        }
+        cx.notify();
         self.workflows_edit(op, cx);
     }
 
@@ -423,8 +384,7 @@ impl HarnessWorkspace {
     ) -> AnyElement {
         let control = match panel.and_then(|p| p.editor(field)) {
             Some(editor) => {
-                let multiline = matches!(field, TextField::About | TextField::Prompt);
-                task_input(label, editor, multiline, None, hx, cx).into_any_element()
+                task_input(label, editor, box_look(field).0, error.as_deref(), hx, cx).into_any_element()
             }
             None => panel_value(value, hx),
         };
@@ -742,4 +702,19 @@ fn panel_value(value: String, hx: &HarnessTheme) -> AnyElement {
         .text_color(if empty { hx.tx2 } else { hx.tx0 })
         .child(if empty { "—".to_string() } else { value })
         .into_any_element()
+}
+
+/// Whether box `field` takes several lines, and what it says when empty.
+fn box_look(field: TextField) -> (bool, &'static str) {
+    match field {
+        TextField::HeaderName | TextField::Name => (false, "Workflow name"),
+        TextField::StageName => (false, "stage_name"),
+        TextField::About => (true, "What the stage does, for people"),
+        TextField::Model => (false, "The agent's default"),
+        TextField::MaxRounds => (false, "No cap"),
+        TextField::Prompt => (true, "What the agent is asked to do"),
+        TextField::FieldName(..) => (false, "name"),
+        TextField::FieldDescription(..) => (false, "What it holds"),
+        TextField::RouteWhen(_) => (false, "Always"),
+    }
 }
