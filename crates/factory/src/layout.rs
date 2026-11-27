@@ -192,8 +192,10 @@ pub fn layout(bp: &Blueprint, reruns: &[(String, Rerun)]) -> Layout {
 
 /// The reruns to draw for `bp`: `Feedback` on every stage whose approval is on
 /// (the run's mark when `run` is given), and with a run, `Retry` on every other
-/// stage it attempted more than once. One entry per stage, in the blueprint's
-/// stage order, then any stage outside that order by name.
+/// stage it ran again straight after itself (an attempt whose previous attempt
+/// was of the same stage: a Retry, feedback or a fresh answer). An attempt
+/// reached by routing round a loop is not a rerun. One entry per stage, in the
+/// blueprint's stage order, then any stage outside that order by name.
 pub fn reruns_for(bp: &Blueprint, run: Option<&Run>) -> Vec<(String, Rerun)> {
     let mut names: Vec<&str> = bp.stage_order();
     let known: BTreeSet<&str> = names.iter().copied().collect();
@@ -214,8 +216,12 @@ pub fn reruns_for(bp: &Blueprint, run: Option<&Run>) -> Vec<(String, Rerun)> {
             if approval {
                 return Some((name.to_string(), Rerun::Feedback));
             }
-            let attempts = run.map_or(0, |r| r.attempts.iter().filter(|a| a.stage == name).count());
-            (attempts > 1).then(|| (name.to_string(), Rerun::Retry))
+            let rerun = run.is_some_and(|r| {
+                r.attempts
+                    .windows(2)
+                    .any(|w| w[0].stage == name && w[1].stage == name)
+            });
+            rerun.then(|| (name.to_string(), Rerun::Retry))
         })
         .collect()
 }
@@ -398,6 +404,49 @@ mod tests {
     }
 
     use std::collections::BTreeMap;
+
+    #[test]
+    fn a_loop_round_draws_no_rerun() {
+        let bp = Blueprint::builtin_named("Request to Ready PR").unwrap();
+        let mut run = run_of(&[], &[("spec", false)]);
+        run.attempts = [
+            "triage",
+            "implement",
+            "self_review",
+            "code_review_fixes",
+            "self_review",
+            "create_pr",
+            "monitor_ci",
+            "ci_fixes",
+            "monitor_ci",
+        ]
+        .iter()
+        .map(|s| attempt(s, 1))
+        .collect();
+        assert_eq!(reruns_for(&bp, Some(&run)), vec![]);
+        // A Retry straight after a stalled attempt is still drawn.
+        run.attempts.push(attempt("monitor_ci", 3));
+        assert_eq!(
+            reruns_for(&bp, Some(&run)),
+            vec![("monitor_ci".to_string(), Rerun::Retry)]
+        );
+    }
+
+    #[test]
+    fn a_spec_feedback_rerun_is_still_drawn() {
+        let bp = Blueprint::builtin();
+        let run = run_of(&["triage", "spec", "spec", "implement"], &[]);
+        assert_eq!(
+            reruns_for(&bp, Some(&run)),
+            vec![("spec".to_string(), Rerun::Feedback)]
+        );
+        // With approval off, the same repeat is drawn as a rerun.
+        let off = run_of(&["triage", "spec", "spec"], &[("spec", false)]);
+        assert_eq!(
+            reruns_for(&bp, Some(&off)),
+            vec![("spec".to_string(), Rerun::Retry)]
+        );
+    }
 
     #[test]
     fn path_pairs_consecutive_attempts() {
