@@ -1411,7 +1411,15 @@ impl HarnessWorkspace {
                     .overflow_y_scroll()
                     .border_t_1()
                     .border_color(hx.border)
-                    .child(self.render_factory_record(view, e, bp, &agent, hx, cx)),
+                    .child(self.render_factory_record(view, e, bp, &agent, hx, cx))
+                    // The record ends with Approve / Send answers, at the
+                    // bottom right where the conductor stands by default:
+                    // leave room to scroll them up above him.
+                    .child(
+                        div()
+                            .flex_shrink_0()
+                            .h(px(self.conductor_scroll_clearance(window))),
+                    ),
             )
             .into_any_element()
     }

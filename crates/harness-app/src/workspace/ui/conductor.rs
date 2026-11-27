@@ -16,6 +16,23 @@ const DEFAULT_OFFSET: [f32; 2] = [16.0, 36.0];
 /// Pointer travel that turns a press into a drag rather than a click.
 const DRAG_SLOP: f32 = 3.0;
 
+/// Room to leave at the end of a scrolling pane so its last controls can
+/// scroll up above the conductor: his top edge from the window's bottom plus
+/// a small gap, while he is shown and sits in the lower part of the window.
+/// Higher up, padding the end of a list would not uncover what he covers,
+/// so it is 0 there (he can be dragged off anything).
+fn scroll_clearance(shown: bool, bottom: f32, window_height: f32) -> f32 {
+    if !shown {
+        return 0.0;
+    }
+    let top = bottom.clamp(0.0, (window_height - FIGURE).max(0.0)) + FIGURE;
+    if top > window_height * 0.4 {
+        0.0
+    } else {
+        top + 8.0
+    }
+}
+
 /// A press on the conductor, which becomes a drag once it moves.
 pub(crate) struct ConductorDrag {
     mouse: gpui::Point<Pixels>,
@@ -239,6 +256,13 @@ impl HarnessWorkspace {
     /// the bubble or badge whole, him along his outline, so the page still
     /// shows around him. He takes the pointer there. No conductor, no
     /// holes.
+    /// [`scroll_clearance`] for where he is now in this window.
+    pub(crate) fn conductor_scroll_clearance(&self, window: &Window) -> f32 {
+        let shown = self.prefs.conductor_always_on && self.conductor_view.is_some();
+        let [_, bottom] = self.prefs.conductor_offset.unwrap_or(DEFAULT_OFFSET);
+        scroll_clearance(shown, bottom, f32::from(window.viewport_size().height))
+    }
+
     pub(crate) fn render_conductor(
         &self,
         hx: &HarnessTheme,
@@ -517,8 +541,24 @@ impl HarnessWorkspace {
 mod tests {
     use gpui::{Bounds, point, px, size};
 
-    use super::{conductor_holes, conductor_label};
+    use super::{FIGURE, conductor_holes, conductor_label, scroll_clearance};
     use crate::browser_pane::Hole;
+
+    #[test]
+    fn content_scrolls_clear_of_him_only_while_he_sits_low() {
+        // Off: nothing to clear.
+        assert_eq!(scroll_clearance(false, 36.0, 800.0), 0.0);
+        // At the default spot: his top edge plus a small gap.
+        assert_eq!(scroll_clearance(true, 36.0, 800.0), 36.0 + FIGURE + 8.0);
+        // Dragged up the window: padding the end of a list can't uncover
+        // what he covers there, so none is added.
+        assert_eq!(scroll_clearance(true, 500.0, 800.0), 0.0);
+        // His offset is clamped to the window, as when he is drawn.
+        assert_eq!(
+            scroll_clearance(true, -20.0, 800.0),
+            scroll_clearance(true, 0.0, 800.0)
+        );
+    }
 
     #[test]
     fn the_shield_cuts_nothing_the_bubble_keeps_its_corners_and_he_his_outline() {
