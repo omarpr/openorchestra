@@ -406,7 +406,7 @@ fn a_lost_answer_goes_to_a_fresh_attempt() {
   - `pub(crate) fn display_stamp(stamp: &str, now_secs: u64, offset_secs: i32) -> String`: local `"HH:MM"` when the same local day as now, else `"Mon DD HH:MM"` (e.g. `"Nov 25 21:06"`); an unparsable stamp is returned unchanged. The caller gets `offset_secs` once at startup (`time::UtcOffset::current_local_offset()` is unreliable in a multithreaded process on macOS; use what the app already uses for local time if anything, else `libc::localtime_r` once, falling back to 0).
   - `pub(crate) enum StageMark { NotReached, Visited, Current(CurrentTone) }`, `pub(crate) enum CurrentTone { Running, Waiting, Failed }`, `pub(crate) fn stage_mark(run: &Run, stage: &str) -> StageMark` (a completed run's stages are all `Visited` or `NotReached`).
   - `pub(crate) fn attempt_outcome(run: &Run, index: usize) -> String`: `"done → <next>"`, `"asked a question"`, `"failed: <reason>"`, `"stalled: <stall question>"` (the current attempt of a stalled run), `"running"`; one line.
-  - `pub(crate) fn stage_tab_title(stage: &str, agent: &str, finished: bool) -> String`: `"triage · Codex"`, finished `"✓ triage · Codex"`.
+  - `pub(crate) fn stage_tab_title(label: &str, stage: &str, finished: bool) -> String`, `label` the short name an ordinary tab of the agent shows: `"Claude · triage"`, finished `"✓ Claude · triage"` (owner ruling).
 
 - [ ] **Step 1: Write the failing tests**
 
@@ -433,7 +433,7 @@ fn a_lost_answer_goes_to_a_fresh_attempt() {
 }
 #[test] fn stage_marks_follow_the_run() {}
 #[test] fn attempt_outcomes() {}
-#[test] fn stage_tab_titles() { assert_eq!(stage_tab_title("triage", "Codex", true), "✓ triage · Codex"); }
+#[test] fn stage_tab_titles() { assert_eq!(stage_tab_title("Claude", "triage", true), "✓ Claude · triage"); }
 ```
 
 - [ ] **Step 2: Run to see them fail** — `cd crates/harness-app && cargo test factory_board` → FAIL.
@@ -685,12 +685,12 @@ Added 2026-11-26 at the owner's request. Design: "Polish pass". Visual only; beh
 - Test: inline tests for the geometry change
 
 **Interfaces:**
-- `graph_geometry` scale: `width / natural_width` clamped to `[0.8, 1.6]` (was `[0.8, 1.0]`). Box text: stage name 13 px, worker and status lines 11 px, multiplied by the scale.
+- `graph_geometry` (as built, after the owner's ruling): boxes a fixed 150 × 46 px that never scale up; scale `width / natural_width` clamped to `[0.8, 1.0]`, so a narrow pane shrinks the graph to 0.8× and then scrolls; a wide one stretches the column gaps from 50 px up to 3× instead. Box text: stage name 13 px, status line 11 px, multiplied by the scale; an agent stage's box shows its agent's icon.
 - Run header: the run's `request` (first three lines; a **Show all** / **Show less** toggle when longer), then `task <name> · <workflow> · started <display_stamp>`, a state pill (the group colour) and **Open task**.
 - List rows: an 8 px state dot in the group's colour (Needs you amber, Running accent, Failed red, Done green), task name, `row_line`, and right-aligned time (`elapsed_text` while running, else `display_stamp` of the last attempt's finish); 10 px vertical padding; hover `surface_hover`; selected keeps its fill plus a 2 px accent left border.
 - Stage record: three cards (rounded, `bg1`, 1 px border, 12 px padding, 12 px gap): **Review** (the brief and questions, only while awaiting approval), **Attempts** (line 1: `#N  start → finish  ·  N corrections · N nudges  ·  outcome`; line 2: Tab / Prompt / Inputs / Result as small quiet buttons; expanded parts below), **Actions** (the feedback or answer box and buttons). The area below the graph scrolls as one.
 
-- [ ] **Step 1: Write the failing test** `graph_scales_up_to_fill_a_wide_pane` (default layout, width 1400 px → scale 1.6, box width 160 px) and update `default_graph_fits_and_marks_the_taken_path` if its width now scales up.
+- [ ] **Step 1: Write the failing test** for a wide pane (default layout, width 1400 px → scale 1.0, boxes still 150 px wide, the column gaps stretched to fill it, at most 3× their natural 50 px) and update `default_graph_fits_and_marks_the_taken_path` to match.
 - [ ] **Step 2: Run to see it fail.** **Step 3: Implement.** **Step 4: Run** `cd crates/harness-app && cargo test && cargo clippy --all-targets -- -D warnings` → PASS.
 - [ ] **Step 5: Commit** with CHANGELOG Changed "The Factory view's graph fills its pane, runs show their request, and the stage record is laid out in cards." (`feat(app): polish the Factory view`)
 

@@ -14,26 +14,16 @@ Unreleased is empty.
 
 ### Added
 
-- Factory runs (preview): tick "Run as factory" in New Task to triage, implement and open a draft PR on their own.
+- Factory runs (preview): tick "Run as factory" in New Task to triage, implement and open a draft PR on their own, following the built-in Request to PR workflow.
+- Each factory run keeps the workflow it started with, even if you edit your blueprint while it runs.
 - Answer a factory agent's question and it carries on in the same session.
-- A Factory entry in the sidebar opens a view of every factory run.
-- The Factory view draws each run's workflow, the path it took, and every stage's attempts, prompt, inputs and result.
-- Choose which factory stages wait for your approval when you start a run.
-- Each factory stage says what it does, in the Factory view; a running stage's box breathes.
-- A factory stage waiting for approval now says what to review: what it produced and what each button does.
-- A spec waiting for approval lists its open questions with options and a recommendation; changing an answer sends it back so the spec takes it in.
-
-### Changed
-
-- A factory run now keeps the workflow it started with, even if you edit your blueprint while it runs.
-- Factory stage tabs are named for their stage, finished ones are ticked, and task rows show a run's stages.
-- The Factory view's graph fills its pane, runs show their request, and the stage record is laid out in cards.
+- The Factory view, from the sidebar's Factory entry: every run with its request, repo, task and how long it has run, its workflow drawn with the path it took and what each stage does, and every attempt's prompt, inputs and result.
+- Choose which factory stages wait for your approval when you start a run; a stage waiting for it says what to review, and a spec lists its open questions with options and a recommendation.
+- Factory stage tabs are named for their agent and stage, finished ones are ticked, and task rows show a run's stages.
 
 ### Fixed
 
 - After a restart, a worktree whose editor, chat or diff tab was the one shown opens on that tab again, instead of on another tab.
-- Retrying a factory stage no longer leaves the old agent running beside the new one.
-- The Factory view shows a run another openOrchestra instance is running as such, without buttons that did nothing; a feedback or answer that is refused keeps its text, and a draft never carries over to another run.
 - Sidebar task rows line up: a task's repo rows sit under its title, the guide line runs under the avatar, the selected row's highlight spans the tile evenly and badges end at the tile's right padding.
 - The task list uses the sidebar's free space when Projects is collapsed, instead of stopping at 30% of its height.
 - Git and GitHub CLI errors name the exit code in words ("exit code 128", "stopped by a signal") instead of showing "exit Some(128)", and no longer repeat "forge command failed:" before the gh message.

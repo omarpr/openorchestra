@@ -256,8 +256,11 @@ took.
   stage lit (blue while running, amber while it waits on you, red when it
   failed). A stage with more than one attempt says "2 attempts". A stage not
   reached says "not reached".
-- The graph scales down to fit its width. If it would become unreadable
-  (boxes under about 80 px wide), it scrolls sideways instead **(my call)**.
+- Stage boxes are a fixed size, 150 px wide (owner ruling): in a wide pane
+  the column gaps stretch (up to 3×) to fill it, and the boxes never grow.
+  In a narrow one the graph shrinks to 0.8× at most, then scrolls sideways
+  instead **(my call)**. An agent stage's box wears its agent's icon, with
+  the agent's name in its tooltip; the app's own stages have none.
 - Clicking a stage box opens that stage's record below. The current stage's
   record is open when a run is chosen.
 
@@ -366,8 +369,11 @@ questions in a structured form, so answering is easy.
 ### Polish pass (owner request, 2026-11-26)
 
 The owner asked to polish the view further. From their screenshot:
-- **Graph:** scale up to fill the pane's width (up to 1.6×), with readable
-  text: stage names about 13 px and the lines under them about 11 px at 1×.
+- **Graph:** fill the pane's width by stretching the gaps between columns
+  (up to 3×), the boxes kept at a fixed 150 px (owner ruling, superseding a
+  first pass that scaled the whole graph up to 1.6×), with readable text:
+  stage names 13 px and the status line under them 11 px. Each agent
+  stage's box shows its agent's icon.
 - **Run header:** shows the run's request (first three lines, then "Show
   all"), the task, the workflow name, when it started, and a state pill.
 - **Run list rows:** a coloured state dot, the task name, the row line, and
