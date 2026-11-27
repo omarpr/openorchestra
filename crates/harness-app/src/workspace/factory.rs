@@ -1159,6 +1159,8 @@ pub(crate) enum DeliverPlan {
 
 /// The note (and output) of a `deliver` that left the PR a draft.
 const LEFT_A_DRAFT: &str = "left the PR as a draft: CI did not pass";
+/// The same, when the latest review's verdict was not `pass`.
+const LEFT_REVIEW_FAILED: &str = "left the PR as a draft: the review did not pass";
 /// The same, when CI passed on an older commit than the branch's.
 const LEFT_NEW_COMMITS: &str = "left the PR as a draft: new commits since CI passed";
 /// The same, when the branch's commit could not be read.
@@ -1215,9 +1217,23 @@ fn last_green_commit(run: &Run, bp: &Blueprint) -> Option<Option<String>> {
     })
 }
 
+/// Whether `run`'s latest review passed: the `verdict` of the latest Done
+/// attempt (of any stage) that gave one is `pass`. A run with no review at
+/// all is not held back by it.
+fn review_passed(run: &Run) -> bool {
+    latest_outputs_with(run, &["verdict"])
+        .and_then(|o| o.get("verdict"))
+        .is_none_or(|v| {
+            ::factory::value_text(v)
+                .trim()
+                .eq_ignore_ascii_case("pass")
+        })
+}
+
 /// What `run`'s `deliver` stage does: nothing to open, mark the open PR
-/// ready (only after a green watch on `head`, the worktree's commit now:
-/// `None` when it could not be read), leave it a draft, or open a draft.
+/// ready (only after a passed review, if there was one, and a green watch
+/// on `head`, the worktree's commit now: `None` when it could not be
+/// read), leave it a draft, or open a draft.
 pub(crate) fn deliver_plan(run: &Run, bp: &Blueprint, head: Option<&str>) -> DeliverPlan {
     if pr_request(run, "").is_none() {
         return DeliverPlan::NoPr;
@@ -1225,6 +1241,12 @@ pub(crate) fn deliver_plan(run: &Run, bp: &Blueprint, head: Option<&str>) -> Del
     let Some(url) = open_pr_url(run, bp) else {
         return DeliverPlan::OpenDraft;
     };
+    if !review_passed(run) {
+        return DeliverPlan::LeaveDraft {
+            url,
+            note: LEFT_REVIEW_FAILED,
+        };
+    }
     let note = match (last_green_commit(run, bp), head) {
         (None, _) => LEFT_A_DRAFT,
         (Some(_), None) => LEFT_UNREAD_HEAD,
@@ -4335,6 +4357,48 @@ mod tests {
             DeliverPlan::LeaveDraft {
                 url: PR_URL.into(),
                 note: LEFT_A_DRAFT,
+            }
+        );
+    }
+
+    #[test]
+    fn deliver_leaves_a_draft_when_the_review_did_not_pass() {
+        let bp = ready_pr();
+        let run_with = |verdict| {
+            run_at_handoff(&[
+                IMPLEMENTED,
+                ("self_review", &[("verdict", "fixes")]),
+                ("code_review_fixes", &[("summary", "fixed")]),
+                ("self_review", &[("verdict", verdict)]),
+                ("create_pr", &[("pr_url", PR_URL)]),
+                ("monitor_ci", &[("outcome", "green"), ("commit", "abc")]),
+            ])
+        };
+        // An agent that routed on past a failed review: CI green, still a draft.
+        assert_eq!(
+            deliver_plan(&run_with("fixes"), &bp, Some("abc")),
+            DeliverPlan::LeaveDraft {
+                url: PR_URL.into(),
+                note: "left the PR as a draft: the review did not pass",
+            }
+        );
+        // The latest review is the one that counts, read loosely.
+        assert_eq!(
+            deliver_plan(&run_with(" Pass\n"), &bp, Some("abc")),
+            DeliverPlan::MarkReady(PR_URL.into())
+        );
+        // Any stage that gave a verdict is a review.
+        let run = run_at_handoff(&[
+            IMPLEMENTED,
+            ("code_review", &[("verdict", "fixes")]),
+            ("create_pr", &[("pr_url", PR_URL)]),
+            ("monitor_ci", &[("outcome", "green"), ("commit", "abc")]),
+        ]);
+        assert_eq!(
+            deliver_plan(&run, &bp, Some("abc")),
+            DeliverPlan::LeaveDraft {
+                url: PR_URL.into(),
+                note: LEFT_REVIEW_FAILED,
             }
         );
     }
