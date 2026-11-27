@@ -7,7 +7,7 @@
 use super::*;
 
 use ::factory::{Blueprint, ResultProbe, Run, RunState, StallCause, Step};
-use super::factory_board::stage_tab_title;
+use super::factory_board::{attempt_tab_finished, stage_tab_title};
 use forge::Forge;
 use std::collections::BTreeMap;
 use std::time::Instant;
@@ -24,6 +24,10 @@ const STARTUP_TIMEOUT: Duration = Duration::from_secs(90);
 /// How long a run reloaded at startup waits for its stage agent's record
 /// (status files are read when watching starts) before taking it as exited.
 const RELOAD_GRACE: Duration = Duration::from_secs(30);
+
+/// How long after a run ends its stage tabs' "agent finished" alerts stay
+/// muted: an answer-only run completes mid-turn, and the turn ends after.
+const FINISHED_ALERT_GRACE: Duration = Duration::from_secs(120);
 
 /// Live factory runs and the blueprint they follow.
 pub(crate) struct FactoryState {
@@ -73,6 +77,10 @@ struct LiveRun {
     /// sent. Should the agent turn out gone, the answer goes to a fresh
     /// attempt instead of being lost.
     typing_answer: Option<String>,
+    /// When this instance saw the run complete or fail; `None` while it is
+    /// active, and for a run that had ended before it was loaded. Not
+    /// persisted.
+    ended_at: Option<Instant>,
 }
 
 impl LiveRun {
@@ -240,6 +248,7 @@ fn adopt_run(
         reloaded,
         lease,
         typing_answer: None,
+        ended_at: None,
     };
     (live, interrupted)
 }
@@ -329,10 +338,11 @@ pub(crate) fn resumable_runs(tasks_root: &Path, tasks: &[worktrees::Task]) -> Ve
         .collect()
 }
 
-/// Whether any attempt of an active run in `root` ran in tab `tab_id`.
-/// Every attempt, not only the current one: an agent's end of turn can
-/// arrive after its run has moved on. Once the run is completed or failed,
-/// its tabs are ordinary agent tabs again.
+/// Whether any attempt of a run in `root` whose stage tabs' "agent
+/// finished" alerts are muted ([`finished_alert_muted`]) ran in tab
+/// `tab_id`. Every attempt, not only the current one: an agent's end of
+/// turn can arrive after its run has moved on. Once the run has been over
+/// for [`FINISHED_ALERT_GRACE`], its tabs are ordinary agent tabs again.
 fn owns_tab<'a>(
     runs: impl IntoIterator<Item = &'a LiveRun>,
     root: &Path,
@@ -341,17 +351,18 @@ fn owns_tab<'a>(
     let Some(tab_id) = tab_id else {
         return false;
     };
+    let now = Instant::now();
     runs.into_iter()
-        .filter(|l| l.cwd == root && l.run.is_active())
+        .filter(|l| l.cwd == root && finished_alert_muted(l.run.is_active(), l.ended_at, now))
         .any(|l| l.run.attempts.iter().any(|a| a.tab_id == Some(tab_id)))
 }
 
-/// Whether `run`'s attempt `index` is finished: its result is in, or a
-/// later attempt began.
-fn attempt_finished(run: &Run, index: usize) -> bool {
-    run.attempts
-        .get(index)
-        .is_some_and(|a| a.finished_at.is_some() || index + 1 < run.attempts.len())
+/// Whether a stage tab's "agent finished" alert is muted: while its run is
+/// active, and for [`FINISHED_ALERT_GRACE`] after this instance saw it end
+/// (`ended_at`), since the agent's turn often ends just after the result
+/// that ended the run.
+fn finished_alert_muted(active: bool, ended_at: Option<Instant>, now: Instant) -> bool {
+    active || ended_at.is_some_and(|at| now.saturating_duration_since(at) < FINISHED_ALERT_GRACE)
 }
 
 /// Whether tab `tab_id` under `root` ran an attempt of one of `runs` that is
@@ -366,7 +377,7 @@ fn finished_tab<'a>(
     };
     runs.into_iter().filter(|l| l.cwd == root).any(|l| {
         (0..l.run.attempts.len())
-            .any(|i| l.run.attempts[i].tab_id == Some(tab_id) && attempt_finished(&l.run, i))
+            .any(|i| l.run.attempts[i].tab_id == Some(tab_id) && attempt_tab_finished(&l.run, i))
     })
 }
 
@@ -378,7 +389,7 @@ fn stage_tab_titles(run: &Run, agent: &str) -> Vec<(u64, String)> {
         .enumerate()
         .filter_map(|(i, a)| {
             let tab = a.tab_id?;
-            Some((tab, stage_tab_title(&a.stage, agent, attempt_finished(run, i))))
+            Some((tab, stage_tab_title(&a.stage, agent, attempt_tab_finished(run, i))))
         })
         .collect()
 }
@@ -892,6 +903,7 @@ impl HarnessWorkspace {
                 reloaded: false,
                 lease: Some(lease),
                 typing_answer: None,
+                ended_at: None,
             },
         );
         self.save_factory_run(&id, cx);
@@ -1213,8 +1225,12 @@ impl HarnessWorkspace {
     /// the sidebar entry and an open view show the change; the caller's own
     /// notify repaints them.
     fn save_factory_run(&mut self, run_id: &str, cx: &mut App) {
-        let Some(live) = self.factory.runs.get(run_id).filter(|l| l.held()) else {
+        let Some(live) = self.factory.runs.get_mut(run_id).filter(|l| l.held()) else {
             return;
+        };
+        live.ended_at = match (live.run.is_active(), live.ended_at) {
+            (true, _) => None,
+            (false, at) => at.or_else(|| Some(Instant::now())),
         };
         let dir = ::factory::runs_dir(&self.data_dir.join("tasks"), &live.task_slug);
         if let Err(e) = ::factory::save_run(&dir, &live.run) {
@@ -1701,9 +1717,9 @@ impl HarnessWorkspace {
         self.apply_factory_step(run_id, step, window, cx);
     }
 
-    /// Whether tab `tab_id` under `root` is a stage tab of an active
-    /// factory run: its end of turn is the run's business, not a "your
-    /// turn" alert.
+    /// Whether tab `tab_id` under `root` is a stage tab of a factory run
+    /// that is active or ended moments ago: its end of turn is the run's
+    /// business, not a "your turn" alert.
     pub(crate) fn factory_active_owns_tab(&self, root: &Path, tab_id: Option<u64>) -> bool {
         owns_tab(self.factory.runs.values(), root, tab_id)
     }
@@ -2472,6 +2488,7 @@ mod tests {
             reloaded: false,
             lease: None,
             typing_answer: None,
+            ended_at: None,
         }
     }
 
@@ -2500,6 +2517,9 @@ mod tests {
         assert!(owns_tab([&live], root, Some(3)), "parked is still active");
         live.run.state = RunState::Completed;
         assert!(!owns_tab([&live], root, Some(3)), "completed: an ordinary tab");
+        live.ended_at = Some(Instant::now());
+        assert!(owns_tab([&live], root, Some(3)), "just ended: still the run's");
+        live.ended_at = None;
         live.run.state = RunState::Failed {
             stage: "triage".into(),
             reason: "x".into(),
@@ -2514,14 +2534,23 @@ mod tests {
         let mut live = live_run("/wt/a", &[3, 7]);
         assert!(finished_tab([&live], root, Some(3)), "a later attempt began");
         assert!(!finished_tab([&live], root, Some(7)));
-        live.run.attempts[1].finished_at = Some("2".into());
+        live.run.attempts[1].result = Some(::factory::StageResult::Ask { question: "q".into() });
+        assert!(!finished_tab([&live], root, Some(7)), "asking: waits on you");
+        live.run.attempts[1].result = Some(::factory::StageResult::Fail { reason: "x".into() });
         assert!(finished_tab([&live], root, Some(7)), "its result is in");
         assert!(!finished_tab([&live], Path::new("/wt/b"), Some(7)));
         assert!(!finished_tab([&live], root, Some(9)), "not a stage tab");
         assert!(!finished_tab([&live], root, None));
-        // An answer resumes the attempt: no longer finished.
-        live.run.attempts[1].finished_at = None;
-        assert!(!finished_tab([&live], root, Some(7)));
+    }
+
+    #[test]
+    fn a_stage_tabs_finished_alert_waits_out_a_grace_after_its_run_ends() {
+        let now = Instant::now();
+        let ago = |secs| now.checked_sub(Duration::from_secs(secs));
+        assert!(finished_alert_muted(true, None, now), "active");
+        assert!(finished_alert_muted(false, ago(30), now), "ended 30 s ago");
+        assert!(!finished_alert_muted(false, ago(200), now), "ended 200 s ago");
+        assert!(!finished_alert_muted(false, None, now), "ended before this instance saw it");
     }
 
     #[test]

@@ -367,6 +367,22 @@ pub(crate) fn stage_mark(run: &Run, stage: &str) -> StageMark {
     }
 }
 
+/// Whether `run`'s attempt `index` is finished as far as its tab goes: the
+/// tab is ticked and no longer holds the task's waiting pill. It is once the
+/// attempt has a result other than an `Ask` (an asking agent waits on you),
+/// a later attempt began, or the run is no longer active.
+pub(crate) fn attempt_tab_finished(run: &Run, index: usize) -> bool {
+    let Some(attempt) = run.attempts.get(index) else {
+        return false;
+    };
+    index + 1 < run.attempts.len()
+        || !run.is_active()
+        || matches!(
+            attempt.result,
+            Some(StageResult::Done { .. } | StageResult::Fail { .. })
+        )
+}
+
 /// The chips a task row shows for `run`: every stage of `bp`, agent and
 /// foreman alike, in the layout's column order (then row), each with its
 /// mark.
@@ -733,6 +749,42 @@ mod tests {
             "Nov 25 22:00"
         );
         assert_eq!(display_stamp("garbage", now, 0), "garbage");
+    }
+
+    #[test]
+    fn an_asking_attempt_is_not_finished_for_its_tab() {
+        let ask = || Some(StageResult::Ask { question: "q".into() });
+        let asking = RunState::NeedsYou {
+            stage: "triage".into(),
+            question: "q".into(),
+        };
+        let mut r = run("r", "1", asking);
+        r.attempts.push(attempt("triage", "1", ask()));
+        assert!(!attempt_tab_finished(&r, 0), "the agent waits on you");
+        // Answered in place: running again, no result.
+        r.attempts[0].result = None;
+        r.state = running("triage");
+        assert!(!attempt_tab_finished(&r, 0));
+        // Answered in a fresh attempt (or retried): the old one is done.
+        r.attempts[0].result = ask();
+        r.attempts.push(attempt("triage", "2", None));
+        assert!(attempt_tab_finished(&r, 0), "a later attempt began");
+        assert!(!attempt_tab_finished(&r, 1));
+        r.attempts[1].result = done("spec", &[]);
+        assert!(attempt_tab_finished(&r, 1), "a Done result");
+        // A stall: no result, waiting on you; finished once the run fails.
+        r.attempts.push(attempt("spec", "3", None));
+        r.state = RunState::NeedsYou {
+            stage: "spec".into(),
+            question: "stalled".into(),
+        };
+        assert!(!attempt_tab_finished(&r, 2));
+        r.state = RunState::Failed {
+            stage: "spec".into(),
+            reason: "x".into(),
+        };
+        assert!(attempt_tab_finished(&r, 2), "the run is no longer active");
+        assert!(!attempt_tab_finished(&r, 9), "no such attempt");
     }
 
     #[test]
