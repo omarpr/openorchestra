@@ -51,7 +51,9 @@ took.
 - The workflow editor (its own milestone, after this one). The graph here is
   read-only, but its layout code is written so the editor can reuse it.
 - A live copy of a stage's terminal inside the view. The owner chose "just
-  the record"; the stage's tab is one click away.
+  the record"; the stage's tab is one click away. (Kept by the owner on
+  2026-11-27: the redesign shows whether the agent is working, quiet or
+  paused instead.)
 - The `plan` stage, `split`, child runs and the active-run cap (milestone 3).
   The view must not assume a run has one linear path, but nothing here draws
   child runs.
@@ -367,6 +369,10 @@ questions in a structured form, so answering is easy.
   accepted.
 
 ### Polish pass (owner request, 2026-11-26)
+
+*Superseded in part by the 2026-11-27 redesign (run controls, header,
+graph, record, list, sidebar): see "Design (owner rulings, 2026-11-27)" in
+`docs/superpowers/plans/2026-11-27-factory-view-redesign.md`.*
 
 The owner asked to polish the view further. From their screenshot:
 - **Graph:** fill the pane's width by stretching the gaps between columns

@@ -249,3 +249,11 @@ Trace at 4ae579f: `open_factory_view` calls `reload_factory_board`, whose `facto
 - [ ] **Step 3: Implement**: skip `view.choose` when `!changing`.
 - [ ] **Step 4: Run tests and clippy** in `crates/harness-app`.
 - [ ] **Step 5: Commit** `fix(app): answer drafts survive reopening the Factory view` (no CHANGELOG line: the factory hasn't shipped and drafts are part of the existing Added set).
+
+### Task 9: Factories icon (owner request mid-run, 2026-11-27) — done
+
+The sidebar entry reads **Factories** with a small saw-tooth factory icon (`crates/harness-app/icons/factory.svg`, served as `icons/oo/factory.svg`) before it. Commit 5ec397b.
+
+### Task 10: Lines typed into Codex are submitted (found in the live check) — done
+
+`tmux::send_keys` waits 300 ms (`ENTER_AFTER_TEXT`) between the text and Enter: Codex took an Enter that came at once as part of a paste and left the line unsent. Checked live with a Codex spec stage. Commit c6f94be.
