@@ -17,7 +17,7 @@ Unreleased is empty.
 - Factory runs (preview): tick "Run as factory" in New Task to triage, implement and open a draft PR on their own, following the built-in Request to PR workflow.
 - Each factory run keeps the workflow it started with, even if you edit your blueprint while it runs.
 - Answer a factory agent's question and it carries on in the same session.
-- The Factory view, from the sidebar's Factories entry: every run with its request, repo, task and how long it has run, with its controls in the header, each run's progress, its workflow drawn with the path it took and what each stage does, every attempt (older ones collapsed, each opened or collapsed from its header) with its prompt, inputs and result shown as formatted text (as are the values a stage gives for review), and whether a stage's agent is starting, working, quiet or paused.
+- The Factory view, from the sidebar's Factories entry: every run, including archived tasks' runs, with its request, repo, task and how long it has run, with its controls in the header, each run's progress, its workflow drawn with the path it took and what each stage does, every attempt (older ones collapsed, each opened or collapsed from its header) with its prompt, inputs and result shown as formatted text (as are the values a stage gives for review), and whether a stage's agent is starting, working, quiet or paused.
 - Choose which factory stages wait for your approval when you start a run; a stage waiting for it says what to review, and a spec lists its open questions with options and a recommendation.
 - Factory stage tabs are named for their agent and stage, finished ones are ticked, and task rows show a run's stages.
 - Stop, pause, resume or nudge a factory run from the Factory view: Stop ends it (Retry restarts the stage), Pause interrupts the agent, Resume and Nudge tell it to carry on; a stalled run offers Nudge only while its agent is still there to hear it.
@@ -27,6 +27,7 @@ Unreleased is empty.
 - The sidebar's CPU and memory stats sit at its bottom, with CPU in cores.
 - The conductor's badge says which factory run needs you and opens it.
 - The New Task dialog's project list is easier to read, with full-size checkboxes.
+- Deleting a task that has factory runs warns that their history goes with it and offers Archive instead.
 
 ### Fixed
 

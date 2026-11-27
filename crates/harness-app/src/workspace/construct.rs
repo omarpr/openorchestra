@@ -234,6 +234,7 @@ impl HarnessWorkspace {
             factory_drafts: Default::default(),
             factory_board: Vec::new(),
             factory_snapshots: Default::default(),
+            factory_archived: Default::default(),
             start_specialists: None,
             task_brokers: HashMap::new(),
             a2a_change_tx,

@@ -334,6 +334,18 @@ impl HarnessWorkspace {
                             .child(div().min_w_0().truncate().child(e.repo.clone()))
                             .child(div().flex_none().child("·")),
                     )
+                    // An archived task's run is history: it says so after
+                    // its repo, and offers no action.
+                    .children(e.archived.then(|| {
+                        div()
+                            .flex()
+                            .flex_none()
+                            .gap_1()
+                            .text_xs()
+                            .text_color(hx.tx2)
+                            .child("archived")
+                            .child("·")
+                    }))
                     // The line is as wide as its text, so a click beside a
                     // PR link chooses the row instead of opening the PR.
                     .child(line)

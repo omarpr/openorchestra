@@ -93,6 +93,13 @@ pub(crate) struct EndConfirm {
     pub plan: EndPlan,
     /// `None` while the check is still running; the dialog waits for it.
     pub losses: Option<Vec<Loss>>,
+    /// For a delete, how many factory runs the task has on disk (counted
+    /// with the losses); their history leaves Factories with it. 0 for an
+    /// archive, or a worktree outside any task.
+    pub factory_runs: usize,
+    /// The task is archived already, so archiving instead would keep
+    /// nothing more.
+    pub archived: bool,
 }
 
 /// Whether `losses` means the user must be asked before `kind` proceeds.
@@ -103,6 +110,25 @@ pub(crate) fn needs_confirmation(kind: EndKind, losses: &[Loss]) -> bool {
         // Archive keeps the branch, so only uncommitted work is at stake.
         EndKind::Archive => losses.iter().any(|l| l.dirty > 0),
     }
+}
+
+/// The delete confirmation's line about the task's factory history, for
+/// `runs` runs on disk; `None` when it has none.
+pub(crate) fn factory_history_line(runs: usize) -> Option<String> {
+    match runs {
+        0 => None,
+        1 => Some("Its 1 factory run and its history will be removed from Factories.".into()),
+        n => Some(format!(
+            "Its {n} factory runs and their history will be removed from Factories."
+        )),
+    }
+}
+
+/// Whether the confirmation for `kind` offers **Archive instead**: a delete
+/// of a task that is not archived yet and has factory runs, whose history
+/// archiving keeps in Factories.
+pub(crate) fn offers_archive_instead(kind: EndKind, runs: usize, archived: bool) -> bool {
+    kind == EndKind::Delete && runs > 0 && !archived
 }
 
 /// Measure what ending each member would lose. Blocking: run off-thread.
@@ -326,11 +352,27 @@ impl HarnessWorkspace {
             return;
         };
         let members = plan.members.clone();
-        self.end_confirm = Some(EndConfirm { plan, losses: None });
+        // A delete takes the task's factory history out of Factories, which
+        // lists the runs of single-member tasks only: those are counted with
+        // the losses, off the UI thread.
+        let task = plan.task_id.as_deref().and_then(|tid| self.task_store.get(tid));
+        let archived = task.is_some_and(|t| t.archived);
+        let runs_dir = task
+            .filter(|t| kind == EndKind::Delete && factory_board::on_board(t))
+            .map(|t| ::factory::runs_dir(&self.data_dir.join("tasks"), &t.slug));
+        self.end_confirm = Some(EndConfirm {
+            plan,
+            losses: None,
+            factory_runs: 0,
+            archived,
+        });
         cx.notify();
         cx.spawn_in(window, async move |view, cx| {
-            let losses = cx
-                .background_spawn(async move { measure_losses(&members) })
+            let (losses, factory_runs) = cx
+                .background_spawn(async move {
+                    let runs = runs_dir.map_or(0, |dir| ::factory::load_runs(&dir).len());
+                    (measure_losses(&members), runs)
+                })
                 .await;
             let _ = view.update_in(cx, |ws, window, cx| {
                 // Cancelled, or replaced by another request, meanwhile.
@@ -343,6 +385,7 @@ impl HarnessWorkspace {
                 };
                 if needs_confirmation(kind, &losses) {
                     pending.losses = Some(losses);
+                    pending.factory_runs = factory_runs;
                     cx.notify();
                 } else {
                     let plan = pending.plan.clone();
@@ -469,7 +512,8 @@ impl HarnessWorkspace {
             if let Err(e) = r.and_then(|_| self.task_store.save().map_err(|e| e.to_string())) {
                 errors.push(e);
             }
-            // Its runs leave the Factory board (and the sidebar's counts).
+            // Deleted, its runs leave the Factory board (and the sidebar's
+            // counts); archived, they stay there as history.
             self.reload_factory_board(cx);
         }
         let past = match plan.kind {
@@ -645,6 +689,31 @@ mod tests {
             EndKind::Archive,
             &[loss(0, 0), loss(2, 0)]
         ));
+    }
+
+    #[test]
+    fn the_delete_confirmation_names_the_factory_history_it_removes() {
+        assert_eq!(factory_history_line(0), None);
+        assert_eq!(
+            factory_history_line(1).as_deref(),
+            Some("Its 1 factory run and its history will be removed from Factories.")
+        );
+        assert_eq!(
+            factory_history_line(3).as_deref(),
+            Some("Its 3 factory runs and their history will be removed from Factories.")
+        );
+    }
+
+    #[test]
+    fn archive_instead_is_offered_only_for_deleting_a_live_task_with_runs() {
+        assert!(offers_archive_instead(EndKind::Delete, 1, false));
+        assert!(offers_archive_instead(EndKind::Delete, 3, false));
+        // No history to keep.
+        assert!(!offers_archive_instead(EndKind::Delete, 0, false));
+        // Already archived: archiving again would change nothing.
+        assert!(!offers_archive_instead(EndKind::Delete, 3, true));
+        // Archiving already keeps it.
+        assert!(!offers_archive_instead(EndKind::Archive, 3, false));
     }
 
     /// A repo whose committed hooks list `setup` and `teardown` scripts, with

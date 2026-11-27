@@ -1405,6 +1405,10 @@ impl HarnessWorkspace {
         if let Err(e) = ::factory::save_run(&dir, &live.run) {
             log::warn!("could not save factory run {run_id}: {e}");
         }
+        // A run still saved after its task was archived: its task's cached
+        // entries are read again.
+        let slug = live.task_slug.clone();
+        self.factory_archived.remove(&slug);
         self.retitle_factory_tabs(run_id, cx);
         self.reload_factory_board(cx);
     }

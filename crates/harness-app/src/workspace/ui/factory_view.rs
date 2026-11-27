@@ -846,9 +846,10 @@ impl HarnessWorkspace {
     /// [`Self::refresh_factory_board`] without the repaint, for callers that
     /// notify themselves: once the workspace is built, after every save of a
     /// run, and on opening the view. In an open view, with no run chosen
-    /// (the board was empty) or the chosen one gone with its task (archived,
-    /// say), the first listed run is chosen; a chosen run merely missing
-    /// from this read keeps its last known entry (see [`keep_chosen`]).
+    /// (the board was empty) or the chosen one gone with its task (deleted),
+    /// the first listed run is chosen; a chosen run merely missing from this
+    /// read keeps its last known entry (see [`keep_chosen`]), archived if
+    /// its task now is.
     pub(crate) fn reload_factory_board(&mut self, cx: &mut App) {
         let chosen = self.factory_view.as_ref().and_then(|v| v.chosen.clone());
         let last = chosen
@@ -859,6 +860,7 @@ impl HarnessWorkspace {
             &self.data_dir.join("tasks"),
             self.task_store.tasks(),
             &mut self.factory_snapshots,
+            &mut self.factory_archived,
         );
         if self.factory_view.is_some() {
             let keep = match (chosen.as_deref(), last) {
@@ -884,13 +886,15 @@ impl HarnessWorkspace {
             return;
         }
         let tasks_root = self.data_dir.join("tasks");
-        // Only a task's newest unfinished run offers an action; one this
-        // instance has loaded answers from its own lease instead.
+        // Only a task's newest unfinished run offers an action (none of an
+        // archived task's does); one this instance has loaded answers from
+        // its own lease instead.
         let locked: HashSet<String> = self
             .factory_board
             .iter()
             .filter(|e| {
                 e.newest
+                    && !e.archived
                     && !matches!(e.run.state, RunState::Completed)
                     && !self.factory_run_loaded(&e.run.id)
             })
@@ -926,7 +930,10 @@ impl HarnessWorkspace {
         // The run header's ⋯ menu closes once it has nothing to offer (the
         // run moved on, or another instance took it), so it never comes back
         // open with the button.
-        let menu_shown = menu_offered(&e.run, e.newest && self.factory_acts_here(&e.run.id));
+        let menu_shown = menu_offered(
+            &e.run,
+            e.newest && !e.archived && self.factory_acts_here(&e.run.id),
+        );
         let runs_dir = ::factory::runs_dir(&self.data_dir.join("tasks"), &e.task_slug);
         let stale = view
             .drawn
@@ -964,10 +971,12 @@ impl HarnessWorkspace {
             let member = self.task_store.get(&e.task_id)?.members.first()?;
             Some(member.path.clone())
         });
+        // An archived task's run is never reviewed: it offers no action.
         let brief = drawn
             .as_ref()
             .map(|d| &d.blueprint)
             .or(view.drawn.as_ref().map(|d| &d.blueprint))
+            .filter(|_| !e.archived)
             .and_then(|bp| review_brief(bp, &e.run, worktree.as_deref()));
         let run_id = e.run.id.clone();
         let attempt = e.run.attempts.len().saturating_sub(1);
@@ -1139,10 +1148,11 @@ impl HarnessWorkspace {
         if self.factory_view.is_some() {
             return None;
         }
+        // An archived task's run left waiting is history, not work.
         let e = grouped(&self.factory_board)
             .into_iter()
             .find(|(group, _)| *group == Group::NeedsYou)
-            .and_then(|(_, rows)| rows.first().copied())?;
+            .and_then(|(_, rows)| rows.into_iter().find(|e| !e.archived))?;
         let line = row_line(self.factory_entry_blueprint(e), &e.run, now_secs());
         Some((e.run.id.clone(), waiting_text(&e.task_name, &line)))
     }
@@ -1191,6 +1201,7 @@ impl HarnessWorkspace {
             &e.run,
             self.factory_acts_here(&e.run.id),
             e.newest,
+            e.archived,
         )
     }
 
@@ -1537,18 +1548,21 @@ impl HarnessWorkspace {
             }
             meta_row = meta_row.child(text(part));
         }
-        let open_task = fv_button("factory-open-task", "Open task", false, true, hx).on_click(
-            cx.listener(move |ws, _, window, cx| {
-                ws.select(
-                    Selection::Task {
-                        task_id: task_id.clone(),
-                        member_id: None,
-                    },
-                    window,
-                    cx,
-                )
-            }),
-        );
+        // An archived task has nothing left to open.
+        let open_task = (!e.archived).then(|| {
+            fv_button("factory-open-task", "Open task", false, true, hx).on_click(cx.listener(
+                move |ws, _, window, cx| {
+                    ws.select(
+                        Selection::Task {
+                            task_id: task_id.clone(),
+                            member_id: None,
+                        },
+                        window,
+                        cx,
+                    )
+                },
+            ))
+        });
         div()
             .flex()
             .flex_col()
@@ -1571,7 +1585,7 @@ impl HarnessWorkspace {
                             .flex_none()
                             .items_center()
                             .gap_1p5()
-                            .child(open_task)
+                            .children(open_task)
                             .children(self.render_factory_run_controls(view, e, hx, cx)),
                     ),
             )
@@ -1580,7 +1594,8 @@ impl HarnessWorkspace {
             .children(note.map(|note| div().text_xs().text_color(hx.tx2).child(note)))
     }
 
-    /// The run header's controls, when this instance may act on run `e`:
+    /// The run header's controls, when this instance may act on run `e` and
+    /// its task is not archived:
     /// **Open terminal** (the current attempt's tab), **Nudge**, **Pause**
     /// or **Resume**, and **⋯** with **Retry stage** and **Stop run**, each
     /// while the run's state takes it. Only a task's newest run is moved on,
@@ -1593,7 +1608,7 @@ impl HarnessWorkspace {
         cx: &mut Context<Self>,
     ) -> Vec<AnyElement> {
         let run_id = e.run.id.clone();
-        if !self.factory_acts_here(&run_id) {
+        if e.archived || !self.factory_acts_here(&run_id) {
             return Vec::new();
         }
         let mut out = Vec::new();

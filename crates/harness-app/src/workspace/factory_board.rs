@@ -22,6 +22,9 @@ pub(crate) struct BoardEntry {
     pub repo: String,
     /// The task's newest run: the only one that offers an action.
     pub newest: bool,
+    /// The task is archived: its runs are history, and none offers an
+    /// action.
+    pub archived: bool,
     /// The workflow the run follows, as far as the board could read it.
     pub workflow: EntryWorkflow,
 }
@@ -40,61 +43,110 @@ pub(crate) enum EntryWorkflow {
 /// snapshot never changes once written, so each is parsed once.
 pub(crate) type SnapshotCache = HashMap<(String, String), Arc<Blueprint>>;
 
-/// Every run of every non-archived single-member task, each with its saved
-/// workflow (read once into `snapshots`). Sorts nothing.
+/// Archived tasks' board entries, by task slug, read once. The app never
+/// loads or moves on an archived task's runs, so they do not change while
+/// it stays archived; [`load_board`] drops a task's entries once it is
+/// unarchived or gone, and a save of one of its runs drops them too.
+pub(crate) type ArchivedCache = HashMap<String, Vec<BoardEntry>>;
+
+/// Every run of every single-member task, archived ones included (their
+/// runs are kept as history), each with its saved workflow (read once into
+/// `snapshots`). An archived task's runs are read once into `archived`, so
+/// a reload reads only live tasks' runs. Sorts nothing.
 pub(crate) fn load_board(
     tasks_root: &Path,
     tasks: &[worktrees::Task],
     snapshots: &mut SnapshotCache,
+    archived: &mut ArchivedCache,
 ) -> Vec<BoardEntry> {
+    load_board_with(tasks_root, tasks, snapshots, archived, ::factory::load_runs)
+}
+
+/// [`load_board`], reading a task's runs from its runs folder with
+/// `load_runs`.
+fn load_board_with(
+    tasks_root: &Path,
+    tasks: &[worktrees::Task],
+    snapshots: &mut SnapshotCache,
+    archived: &mut ArchivedCache,
+    mut load_runs: impl FnMut(&Path) -> Vec<Run>,
+) -> Vec<BoardEntry> {
+    // A task unarchived or gone no longer keeps its read.
+    archived.retain(|slug, _| tasks.iter().any(|t| t.archived && on_board(t) && t.slug == *slug));
     let mut entries = Vec::new();
     for task in tasks.iter().filter(|t| on_board(t)) {
-        let runs_dir = ::factory::runs_dir(tasks_root, &task.slug);
-        let runs = ::factory::load_runs(&runs_dir);
-        let newest_id = runs
-            .iter()
-            .max_by(|a, b| age_key(a).cmp(&age_key(b)))
-            .map(|r| r.id.clone());
-        for run in runs {
-            let newest = newest_id.as_deref() == Some(run.id.as_str());
-            let key = (task.slug.clone(), run.id.clone());
-            let workflow = match snapshots.get(&key) {
-                Some(bp) => EntryWorkflow::Own(bp.clone()),
-                None => match ::factory::load_blueprint_snapshot(&runs_dir, &run.id) {
-                    Ok(Some(bp)) => {
-                        let bp = Arc::new(bp);
-                        snapshots.insert(key, bp.clone());
-                        EntryWorkflow::Own(bp)
-                    }
-                    Ok(None) => EntryWorkflow::Missing,
-                    Err(_) => EntryWorkflow::Unreadable,
-                },
-            };
-            entries.push(BoardEntry {
-                run,
-                task_id: task.id.clone(),
-                task_name: task.name.clone(),
-                task_slug: task.slug.clone(),
-                repo: task.members[0].repo.clone(),
-                newest,
-                workflow,
-            });
+        if !task.archived {
+            entries.extend(task_entries(tasks_root, task, snapshots, &mut load_runs));
+            continue;
         }
+        let kept = archived
+            .entry(task.slug.clone())
+            .or_insert_with(|| task_entries(tasks_root, task, snapshots, &mut load_runs));
+        // Named as the task is now (a rename reloads the board).
+        entries.extend(kept.iter().cloned().map(|e| BoardEntry {
+            task_id: task.id.clone(),
+            task_name: task.name.clone(),
+            ..e
+        }));
     }
     entries
 }
 
-/// Whether `task`'s runs are on the board: it is not archived and has one
-/// member.
-fn on_board(task: &worktrees::Task) -> bool {
-    !task.archived && task.members.len() == 1
+/// Board task `task`'s runs, read with `load_runs`, each with its saved
+/// workflow (read once into `snapshots`).
+fn task_entries(
+    tasks_root: &Path,
+    task: &worktrees::Task,
+    snapshots: &mut SnapshotCache,
+    load_runs: &mut impl FnMut(&Path) -> Vec<Run>,
+) -> Vec<BoardEntry> {
+    let runs_dir = ::factory::runs_dir(tasks_root, &task.slug);
+    let runs = load_runs(&runs_dir);
+    let newest_id = runs
+        .iter()
+        .max_by(|a, b| age_key(a).cmp(&age_key(b)))
+        .map(|r| r.id.clone());
+    let mut entries = Vec::with_capacity(runs.len());
+    for run in runs {
+        let newest = newest_id.as_deref() == Some(run.id.as_str());
+        let key = (task.slug.clone(), run.id.clone());
+        let workflow = match snapshots.get(&key) {
+            Some(bp) => EntryWorkflow::Own(bp.clone()),
+            None => match ::factory::load_blueprint_snapshot(&runs_dir, &run.id) {
+                Ok(Some(bp)) => {
+                    let bp = Arc::new(bp);
+                    snapshots.insert(key, bp.clone());
+                    EntryWorkflow::Own(bp)
+                }
+                Ok(None) => EntryWorkflow::Missing,
+                Err(_) => EntryWorkflow::Unreadable,
+            },
+        };
+        entries.push(BoardEntry {
+            run,
+            task_id: task.id.clone(),
+            task_name: task.name.clone(),
+            task_slug: task.slug.clone(),
+            repo: task.members[0].repo.clone(),
+            newest,
+            archived: task.archived,
+            workflow,
+        });
+    }
+    entries
+}
+
+/// Whether `task`'s runs are on the board: it has one member. An archived
+/// task's stay, as history that offers no action.
+pub(crate) fn on_board(task: &worktrees::Task) -> bool {
+    task.members.len() == 1
 }
 
 /// After a reload of `board`, whether the chosen run, last seen as `last`,
 /// stays chosen. A run missing from the board while its task is still on
 /// it (its `run.json` briefly unreadable mid-replace, say) keeps its last
-/// known entry, put back on the board (`true`); one whose task is gone or
-/// archived is not (`false`: choose another).
+/// known entry, put back on the board (`true`), marked archived when its
+/// task is now; one whose task is gone is not (`false`: choose another).
 pub(crate) fn keep_chosen(
     board: &mut Vec<BoardEntry>,
     last: BoardEntry,
@@ -103,10 +155,11 @@ pub(crate) fn keep_chosen(
     if board.iter().any(|e| e.run.id == last.run.id) {
         return true;
     }
-    if !tasks.iter().any(|t| t.id == last.task_id && on_board(t)) {
+    let Some(task) = tasks.iter().find(|t| t.id == last.task_id && on_board(t)) else {
         return false;
-    }
-    board.push(last);
+    };
+    let archived = task.archived;
+    board.push(BoardEntry { archived, ..last });
     // The task's newest run is worked out again with this one back.
     let task_id = board.last().map(|e| e.task_id.clone()).unwrap_or_default();
     let newest = board
@@ -433,12 +486,19 @@ pub(crate) fn has_open_questions(bp: Option<&Blueprint>, run: &Run) -> bool {
     declared_open_questions(stage, Some(outputs)).is_some_and(|q| !q.is_empty())
 }
 
-/// The row's one action; `bp` is the run's workflow. `held`: this instance
-/// holds the run's lease, or the run is not loaded here (acting on it then
-/// goes through `factory_load_run`, which refuses when another instance
-/// holds it).
-pub(crate) fn row_action(bp: Option<&Blueprint>, run: &Run, held: bool, newest: bool) -> RowAction {
-    if !(held && newest) {
+/// The row's one action; `bp` is the run's workflow; none for a run of an
+/// `archived` task, which is history. `held`: this instance holds the
+/// run's lease, or the run is not loaded here (acting on it then goes
+/// through `factory_load_run`, which refuses when another instance holds
+/// it).
+pub(crate) fn row_action(
+    bp: Option<&Blueprint>,
+    run: &Run,
+    held: bool,
+    newest: bool,
+    archived: bool,
+) -> RowAction {
+    if archived || !(held && newest) {
         return RowAction::None;
     }
     match &run.state {
@@ -484,7 +544,7 @@ fn local_time(stamp: &str, offset_secs: i32) -> Option<chrono::NaiveDateTime> {
 /// second line, such as `1 running · 4 done today` (a part that is 0 is
 /// left out; `""` when both are). "Today" is the local day of `now_secs`,
 /// as [`display_stamp`] reckons it, against the finish of a completed
-/// run's last attempt.
+/// run's last attempt. An archived task's runs count only as done.
 pub(crate) fn factory_summary(
     entries: &[BoardEntry],
     now_secs: u64,
@@ -492,8 +552,12 @@ pub(crate) fn factory_summary(
 ) -> (usize, String) {
     let today = local_time(&now_secs.to_string(), offset_secs).map(|t| t.date());
     let (mut need_you, mut running, mut done_today) = (0, 0, 0);
-    for run in entries.iter().map(|e| &e.run) {
+    for e in entries {
+        let run = &e.run;
         match group_of(run) {
+            // An archived task's runs are never moved on again: one left
+            // waiting or running when it was archived is history, not work.
+            Group::NeedsYou | Group::Running if e.archived => {}
             Group::NeedsYou => need_you += 1,
             Group::Running => running += 1,
             Group::Failed => {}
@@ -1066,6 +1130,7 @@ mod tests {
             task_slug: "t".into(),
             repo: "r".into(),
             newest,
+            archived: false,
             workflow: EntryWorkflow::Missing,
         }
     }
@@ -1126,6 +1191,7 @@ mod tests {
             root,
             &[task("a", 1, false), task("b", 1, false)],
             &mut SnapshotCache::new(),
+            &mut ArchivedCache::new(),
         );
         assert_eq!(board.len(), 3);
         let newest: Vec<&str> = board
@@ -1138,20 +1204,68 @@ mod tests {
     }
 
     #[test]
-    fn board_marks_each_tasks_newest_run_and_leaves_out_archived_tasks() {
+    fn board_marks_each_tasks_newest_run_keeps_archived_tasks_and_leaves_out_multi_project_ones() {
         let dir = tempfile::tempdir().unwrap();
         let root = dir.path();
         write_run(root, "a", &run("old", "100", RunState::Completed));
         write_run(root, "a", &run("new", "200", RunState::Completed));
-        write_run(root, "gone", &run("x", "1", RunState::Completed));
+        write_run(root, "kept", &run("x", "1", RunState::Completed));
         write_run(root, "multi", &run("y", "1", RunState::Completed));
-        let tasks = [task("a", 1, false), task("gone", 1, true), task("multi", 2, false)];
-        let board = load_board(root, &tasks, &mut SnapshotCache::new());
-        assert_eq!(board.len(), 2);
+        let tasks = [task("a", 1, false), task("kept", 1, true), task("multi", 2, false)];
+        let board = load_board(root, &tasks, &mut SnapshotCache::new(), &mut ArchivedCache::new());
+        assert_eq!(board.len(), 3);
         let old = board.iter().find(|e| e.run.id == "old").unwrap();
         let new = board.iter().find(|e| e.run.id == "new").unwrap();
         assert!(!old.newest && new.newest);
+        assert!(!old.archived && !new.archived);
         assert_eq!(new.task_name, "Task a");
+        // An archived task's runs stay, as its history, marked archived.
+        let x = board.iter().find(|e| e.run.id == "x").unwrap();
+        assert!(x.archived && x.newest);
+        assert!(board.iter().all(|e| e.run.id != "y"));
+    }
+
+    #[test]
+    fn an_archived_tasks_runs_are_read_once_until_it_is_unarchived_or_gone() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        write_run(root, "live", &run("l", "1", RunState::Completed));
+        write_run(root, "old", &run("o", "1", RunState::Completed));
+        let reads = std::cell::RefCell::new(Vec::<String>::new());
+        let load = |dir: &Path| {
+            let slug = dir.parent().and_then(|p| p.file_name()).unwrap();
+            reads.borrow_mut().push(slug.to_string_lossy().into_owned());
+            ::factory::load_runs(dir)
+        };
+        let (mut snapshots, mut archived) = (SnapshotCache::new(), ArchivedCache::new());
+        let mut board = |tasks: &[worktrees::Task]| {
+            let b = load_board_with(root, tasks, &mut snapshots, &mut archived, load);
+            let mut ids: Vec<(String, bool)> =
+                b.iter().map(|e| (e.run.id.clone(), e.archived)).collect();
+            ids.sort();
+            ids
+        };
+        let both = [task("live", 1, false), task("old", 1, true)];
+        let listed = vec![("l".to_string(), false), ("o".to_string(), true)];
+        assert_eq!(board(&both), listed);
+        assert_eq!(board(&both), listed);
+        assert_eq!(board(&both), listed);
+        // The live task is read on every reload, the archived one once.
+        assert_eq!(*reads.borrow(), ["live", "old", "live", "live"]);
+        // Unarchived, it is read again on every reload.
+        reads.borrow_mut().clear();
+        let unarchived = [task("live", 1, false), task("old", 1, false)];
+        board(&unarchived);
+        board(&unarchived);
+        assert_eq!(*reads.borrow(), ["live", "old", "live", "old"]);
+        // Archived again, read once more; gone, then back archived (a new
+        // task of the same slug, say), read afresh.
+        reads.borrow_mut().clear();
+        board(&both);
+        board(&both);
+        board(&[task("live", 1, false)]);
+        board(&both);
+        assert_eq!(*reads.borrow(), ["live", "old", "live", "live", "live", "old"]);
     }
 
     #[test]
@@ -1200,9 +1314,9 @@ mod tests {
     #[test]
     fn row_action_needs_the_lease_and_the_newest_run() {
         let approve = run("r", "1", RunState::AwaitingApproval { stage: "spec".into() });
-        assert_eq!(row_action(Some(&Blueprint::builtin()), &approve, true, true), RowAction::Approve);
-        assert_eq!(row_action(Some(&Blueprint::builtin()), &approve, false, true), RowAction::None);
-        assert_eq!(row_action(Some(&Blueprint::builtin()), &approve, true, false), RowAction::None);
+        assert_eq!(row_action(Some(&Blueprint::builtin()), &approve, true, true, false), RowAction::Approve);
+        assert_eq!(row_action(Some(&Blueprint::builtin()), &approve, false, true, false), RowAction::None);
+        assert_eq!(row_action(Some(&Blueprint::builtin()), &approve, true, false, false), RowAction::None);
 
         let needs = RunState::NeedsYou {
             stage: "spec".into(),
@@ -1214,11 +1328,11 @@ mod tests {
             "1",
             Some(StageResult::Ask { question: "q".into() }),
         ));
-        assert_eq!(row_action(Some(&Blueprint::builtin()), &ask, true, true), RowAction::Answer);
+        assert_eq!(row_action(Some(&Blueprint::builtin()), &ask, true, true, false), RowAction::Answer);
         let mut stall = run("r", "1", needs);
         stall.attempts.push(attempt("spec", "1", None));
         assert!(stall.is_stalled());
-        assert_eq!(row_action(Some(&Blueprint::builtin()), &stall, true, true), RowAction::Retry);
+        assert_eq!(row_action(Some(&Blueprint::builtin()), &stall, true, true, false), RowAction::Retry);
         let failed = run(
             "r",
             "1",
@@ -1227,8 +1341,34 @@ mod tests {
                 reason: "x".into(),
             },
         );
-        assert_eq!(row_action(Some(&Blueprint::builtin()), &failed, true, true), RowAction::Retry);
-        assert_eq!(row_action(Some(&Blueprint::builtin()), &run("r", "1", running("spec")), true, true), RowAction::None);
+        assert_eq!(row_action(Some(&Blueprint::builtin()), &failed, true, true, false), RowAction::Retry);
+        assert_eq!(row_action(Some(&Blueprint::builtin()), &run("r", "1", running("spec")), true, true, false), RowAction::None);
+    }
+
+    #[test]
+    fn an_archived_tasks_run_offers_no_action() {
+        let bp = Blueprint::builtin();
+        let approve = run("r", "1", RunState::AwaitingApproval { stage: "spec".into() });
+        assert_eq!(row_action(Some(&bp), &approve, true, true, true), RowAction::None);
+        let failed = run(
+            "r",
+            "1",
+            RunState::Failed {
+                stage: "spec".into(),
+                reason: "x".into(),
+            },
+        );
+        assert_eq!(row_action(Some(&bp), &failed, true, true, true), RowAction::None);
+        let mut stall = run(
+            "r",
+            "1",
+            RunState::NeedsYou {
+                stage: "spec".into(),
+                question: "q".into(),
+            },
+        );
+        stall.attempts.push(attempt("spec", "1", None));
+        assert_eq!(row_action(Some(&bp), &stall, true, true, true), RowAction::None);
     }
 
     const ONE_QUESTION: &str = r#"[{"question":"Which menu?","options":["View","File"],"recommended":"View"}]"#;
@@ -1249,11 +1389,11 @@ mod tests {
     #[test]
     fn a_waiting_stage_with_open_questions_offers_review_not_approve() {
         let r = waiting_spec(&[("open_questions", ONE_QUESTION)]);
-        assert_eq!(row_action(Some(&Blueprint::builtin()), &r, true, true), RowAction::Review);
-        assert_eq!(row_action(Some(&Blueprint::builtin()), &r, false, true), RowAction::None);
-        assert_eq!(row_action(Some(&Blueprint::builtin()), &r, true, false), RowAction::None);
+        assert_eq!(row_action(Some(&Blueprint::builtin()), &r, true, true, false), RowAction::Review);
+        assert_eq!(row_action(Some(&Blueprint::builtin()), &r, false, true, false), RowAction::None);
+        assert_eq!(row_action(Some(&Blueprint::builtin()), &r, true, false, false), RowAction::None);
         let r = waiting_spec(&[("open_questions", "[]")]);
-        assert_eq!(row_action(Some(&Blueprint::builtin()), &r, true, true), RowAction::Approve);
+        assert_eq!(row_action(Some(&Blueprint::builtin()), &r, true, true, false), RowAction::Approve);
     }
 
     fn epoch(y: i32, m: u32, d: u32, h: u32, min: u32) -> i64 {
@@ -1529,6 +1669,30 @@ mod tests {
         assert_eq!(
             factory_summary(&[entry(r, true)], now, 0),
             (0, "1 done today".to_string())
+        );
+    }
+
+    #[test]
+    fn summary_counts_an_archived_tasks_runs_only_as_done() {
+        let now = epoch(2026, 11, 26, 15, 0) as u64;
+        // An archived task's runs are history: one left waiting or running
+        // when it was archived is never picked up again and is not counted;
+        // one that finished today still is.
+        let archived = |r: Run| BoardEntry {
+            archived: true,
+            ..entry(r, true)
+        };
+        let mut done = run("d", "1", RunState::Completed);
+        done.attempts.push(finished("handoff", Some(epoch(2026, 11, 26, 9, 0))));
+        let entries = [
+            archived(run("a", "1", RunState::AwaitingApproval { stage: "spec".into() })),
+            archived(run("r", "1", running("spec"))),
+            archived(done),
+            entry(run("live", "1", running("spec")), true),
+        ];
+        assert_eq!(
+            factory_summary(&entries, now, 0),
+            (0, "1 running · 1 done today".to_string())
         );
     }
 
@@ -1870,13 +2034,13 @@ mod tests {
         r.attempts = vec![attempt("triage", "1", done("spec", &[("open_questions", ONE_QUESTION)]))];
         let bp = Blueprint::builtin();
         assert!(!has_open_questions(Some(&bp), &r));
-        assert_eq!(row_action(Some(&bp), &r, true, true), RowAction::Approve);
+        assert_eq!(row_action(Some(&bp), &r, true, true, false), RowAction::Approve);
         assert_eq!(review_brief(&bp, &r, None).unwrap().questions, None);
         // spec does; without a workflow nothing can say so.
         let r = waiting_spec(&[("open_questions", ONE_QUESTION)]);
         assert!(has_open_questions(Some(&bp), &r));
         assert!(!has_open_questions(None, &r));
-        assert_eq!(row_action(None, &r, true, true), RowAction::Approve);
+        assert_eq!(row_action(None, &r, true, true, false), RowAction::Approve);
     }
 
     #[test]
@@ -1893,9 +2057,12 @@ mod tests {
         let mut board = vec![older.clone(), chosen.clone()];
         assert!(keep_chosen(&mut board, chosen.clone(), &tasks));
         assert_eq!(board.len(), 2);
-        // The task archived or gone: choose another.
+        // The task archived meanwhile: kept, as history now.
         let mut board = vec![older.clone()];
-        assert!(!keep_chosen(&mut board, chosen.clone(), &[task("t", 1, true)]));
+        assert!(keep_chosen(&mut board, chosen.clone(), &[task("t", 1, true)]));
+        assert!(board.iter().find(|e| e.run.id == "new").unwrap().archived);
+        // The task gone: choose another.
+        let mut board = vec![older.clone()];
         assert!(!keep_chosen(&mut board, chosen, &[]));
         assert_eq!(board.len(), 1);
     }
@@ -1911,7 +2078,7 @@ mod tests {
         ::factory::save_blueprint_snapshot(&runs_dir, "own", &Blueprint::builtin()).unwrap();
         std::fs::write(runs_dir.join("bad").join("blueprint.yaml"), "blueprint: [").unwrap();
         let mut cache = SnapshotCache::new();
-        let board = load_board(root, &[task("a", 1, false)], &mut cache);
+        let board = load_board(root, &[task("a", 1, false)], &mut cache, &mut ArchivedCache::new());
         let kind = |id: &str| match &board.iter().find(|e| e.run.id == id).unwrap().workflow {
             EntryWorkflow::Own(_) => "own",
             EntryWorkflow::Missing => "missing",
@@ -1922,7 +2089,7 @@ mod tests {
         assert_eq!(cache.len(), 1);
         // A cached snapshot is not read again.
         std::fs::remove_file(runs_dir.join("own").join("blueprint.yaml")).unwrap();
-        let board = load_board(root, &[task("a", 1, false)], &mut cache);
+        let board = load_board(root, &[task("a", 1, false)], &mut cache, &mut ArchivedCache::new());
         let own = board.iter().find(|e| e.run.id == "own").unwrap();
         assert!(matches!(own.workflow, EntryWorkflow::Own(_)));
     }

@@ -3,7 +3,9 @@
 //! share one card, one backdrop and one button style, so each dialog only
 //! states what it asks.
 
-use super::super::lifecycle::{EndConfirm, EndKind, Loss};
+use super::super::lifecycle::{
+    EndConfirm, EndKind, Loss, factory_history_line, offers_archive_instead,
+};
 use super::super::*;
 use gpui::{Div, SharedString, relative};
 
@@ -14,6 +16,9 @@ enum Tone {
     Primary,
     /// A plain alternative.
     Plain,
+    /// A plain, safe choice beside a highlighted one (Cancel next to
+    /// Archive instead): it never hovers red.
+    Neutral,
     /// Destroys something: red, never the highlighted choice.
     Danger,
 }
@@ -27,6 +32,7 @@ fn dialog_button(
     let (border, bg, fg, hover) = match tone {
         Tone::Primary => (hx.accent, tint(hx.accent, 0.16), hx.accent, hx.accent),
         Tone::Plain => (hx.border2, hx.surface, hx.tx0, hx.red),
+        Tone::Neutral => (hx.border2, hx.surface, hx.tx0, hx.accent),
         Tone::Danger => (tint(hx.red, 0.6), tint(hx.red, 0.12), hx.red, hx.red),
     };
     div()
@@ -287,13 +293,20 @@ impl HarnessWorkspace {
     }
 
     /// Archive / delete confirmation, naming exactly what would be lost.
-    /// Rendered only once the loss check has answered.
+    /// Rendered only once the loss check has answered. A delete of a task
+    /// with factory runs names their history too, and offers **Archive
+    /// instead**, which keeps it in Factories.
     pub(crate) fn render_end_confirm(
         &self,
         hx: &HarnessTheme,
         cx: &mut Context<Self>,
     ) -> Option<AnyElement> {
-        let EndConfirm { plan, losses } = self.end_confirm.clone()?;
+        let EndConfirm {
+            plan,
+            losses,
+            factory_runs,
+            archived,
+        } = self.end_confirm.clone()?;
         let losses = losses?;
         let kind = plan.kind;
         let branches: Vec<&str> = plan.members.iter().map(|m| m.branch.as_str()).collect();
@@ -363,17 +376,39 @@ impl HarnessWorkspace {
             }
         }
 
+        let history = (kind == EndKind::Delete)
+            .then(|| factory_history_line(factory_runs))
+            .flatten()
+            .map(|line| div().text_sm().text_color(hx.tx1).child(line));
+        // Archiving keeps the task's factory history: offered first, and
+        // highlighted in Cancel's place.
+        let archive_instead = offers_archive_instead(kind, factory_runs, archived);
+        let id = plan.id.clone();
+        let archive_button = archive_instead.then(|| {
+            dialog_button(hx, "end-archive-instead", "Archive instead", Tone::Primary).on_click(
+                cx.listener(move |ws, _, window, cx| {
+                    ws.request_end(id.clone(), EndKind::Archive, window, cx)
+                }),
+            )
+        });
+        let cancel_tone = if archive_instead {
+            Tone::Neutral
+        } else {
+            Tone::Primary
+        };
         let card = self
             .dialog_card(hx, format!("{} ‘{}’?", kind.verb(), plan.title), cx)
             .child(div().text_sm().text_color(hx.tx1).child(summary))
             .child(details)
+            .children(history)
             .child(
                 div()
                     .flex()
                     .gap_2()
                     .mt_1()
+                    .children(archive_button)
                     .child(
-                        dialog_button(hx, "end-cancel", "Cancel", Tone::Primary)
+                        dialog_button(hx, "end-cancel", "Cancel", cancel_tone)
                             .on_click(cx.listener(|ws, _, _, cx| ws.cancel_end(cx))),
                     )
                     .child(
