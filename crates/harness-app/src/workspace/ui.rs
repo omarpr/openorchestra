@@ -31,6 +31,7 @@ pub(crate) mod sidebar;
 mod start_specialists;
 mod tool_panel;
 pub(crate) mod workflows_view;
+mod workflows_panel;
 
 use super::*;
 use gpui::{Div, ElementId, ScrollHandle, SharedString, Stateful};

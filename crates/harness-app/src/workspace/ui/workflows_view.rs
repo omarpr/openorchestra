@@ -6,26 +6,23 @@
 //! closes the other. Not persisted; unsaved edits live in a draft file per
 //! workflow (`workflow_store`).
 
-use std::path::Path;
-
-use ::factory::edit::{
-    Problems, Worker, add_stage, delete_stage, effort_levels, problems, rename_stage, set_job,
-    set_worker,
-};
-use ::factory::{Blueprint, ForemanJob, Layout, WorkflowFolder, layout, reruns_for};
+use ::factory::edit::{Problems, problems};
+use ::factory::{Blueprint, ForemanJob, Layout, layout, reruns_for};
 
 use super::super::*;
 use super::factory_graph::{
     BoxLook, GraphGeometry, graph_geometry, paint_edges, stage_box, stage_icon, with_loose_stages,
 };
-use super::factory_view::{fv_button, set_editor_text};
-use super::new_task::{checkbox_box, task_input};
+use super::factory_view::fv_button;
+use super::new_task::task_input;
+use super::workflows_panel::{Panel, TextField};
 use crate::workspace::factory::{Origin, WorkflowSource, load_workflows, loaded_workflows};
 use crate::workspace::factory_board::edge_label;
-use crate::workspace::workflow_store::{
-    Draft, SaveError, clear_draft, content_hash, delete, draft_key, duplicate, load_draft,
-    read_folder, save_draft, save_folder,
+use crate::workspace::workflow_edit::{
+    Edit, EditOp, OVERWRITE_QUESTION, SaveOutcome, apply_edit, delete_question,
+    discard_draft, is_field_name, keep_draft, open_source, save_edit,
 };
+use crate::workspace::workflow_store::{clear_draft, delete, draft_key, duplicate};
 
 /// The workflow list's width, as the Factory view's run list.
 const LIST_W: f32 = 280.0;
@@ -42,17 +39,6 @@ const PANEL_W: f32 = 320.0;
 pub(crate) enum Selection {
     Workflow,
     Stage(String),
-}
-
-/// One of your workflows open for editing: the in-memory copy, the hash of
-/// its files when they were opened (for telling a hand edit on disk since),
-/// whether it differs from them, and its draft key.
-#[derive(Debug, Clone)]
-pub(crate) struct Edit {
-    pub bp: Blueprint,
-    pub opened_hash: Option<u64>,
-    pub dirty: bool,
-    pub folder_key: String,
 }
 
 /// What kind of entry a list row is, which decides what it offers.
@@ -167,365 +153,6 @@ pub(crate) fn menu_items(kind: EntryKind) -> Vec<MenuItem> {
     }
 }
 
-/// Your workflow `loaded` (as the list loaded it) opened for editing: its
-/// files on disk as `saved` (none when they could not be read) and the
-/// draft kept for `folder_key`. A draft is shown as it is, unsaved, with
-/// the hash of the files it was based on, so a hand edit made since is
-/// caught on Save; one equal to the saved workflow has nothing unsaved.
-/// Without a draft: the saved files, else `loaded` itself (a hand-written
-/// file whose prompts sit outside `stages/`).
-pub(crate) fn open_edit(
-    folder_key: String,
-    loaded: &Blueprint,
-    saved: Option<&WorkflowFolder>,
-    draft: Option<&Draft>,
-) -> Edit {
-    let saved_hash = saved.map(content_hash);
-    let saved_bp = saved
-        .and_then(|f| Blueprint::from_folder(f).ok())
-        .unwrap_or_else(|| loaded.clone());
-    match draft {
-        Some(d) if d.blueprint != saved_bp => Edit {
-            bp: d.blueprint.clone(),
-            opened_hash: d.base_hash,
-            dirty: true,
-            folder_key,
-        },
-        _ => Edit {
-            bp: saved_bp,
-            opened_hash: saved_hash,
-            dirty: false,
-            folder_key,
-        },
-    }
-}
-
-/// `source`, one of your workflows, opened for editing from disk: its files
-/// as they are now and its draft, if any. `None` for a built-in or a file
-/// that did not load.
-pub(crate) fn open_source(data_dir: &Path, source: &WorkflowSource) -> Option<Edit> {
-    let loaded = source.workflow.as_ref().ok()?;
-    let key = draft_key(&source.origin)?;
-    let dir = match &source.origin {
-        Origin::Folder(dir) | Origin::Legacy(dir) => dir,
-        Origin::Builtin => return None,
-    };
-    let saved = read_folder(dir)
-        .inspect_err(|e| log::warn!("could not read the workflow in {}: {e}", dir.display()))
-        .ok();
-    let draft = load_draft(data_dir, &key);
-    Some(open_edit(key, loaded, saved.as_ref(), draft.as_ref()))
-}
-
-/// Which of a stage's field lists a row is in.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) enum Side {
-    Inputs,
-    Outputs,
-}
-
-/// One change made in the panel (or by **+ Stage**), as [`apply_edit`]
-/// applies it. Text comes as typed; empty text clears an optional key.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub(crate) enum EditOp {
-    /// The workflow's name.
-    Name(String),
-    Start(String),
-    AddStage { after: Option<String> },
-    DeleteStage(String),
-    RenameStage { from: String, to: String },
-    Worker { stage: String, worker: Worker },
-    About { stage: String, text: String },
-    /// `None` = the task's agent.
-    Agent { stage: String, agent: Option<String> },
-    Model { stage: String, text: String },
-    /// `None` = the agent's default.
-    Effort { stage: String, effort: Option<String> },
-    Approval { stage: String, on: bool },
-    MaxRounds { stage: String, rounds: Option<u32> },
-    Job { stage: String, job: ForemanJob },
-    AddField { stage: String, side: Side },
-    RemoveField { stage: String, side: Side, index: usize },
-    FieldName { stage: String, side: Side, index: usize, text: String },
-    FieldDescription { stage: String, side: Side, index: usize, text: String },
-    Prompt { stage: String, text: String },
-    AddRoute { stage: String },
-    RemoveRoute { stage: String, index: usize },
-    RouteTarget { stage: String, index: usize, target: String },
-    RouteWhen { stage: String, index: usize, text: String },
-}
-
-/// `text` trimmed, `None` when nothing is left.
-fn optional(text: &str) -> Option<String> {
-    let t = text.trim();
-    (!t.is_empty()).then(|| t.to_string())
-}
-
-/// Apply `op` to the workflow being edited, through the factory's edit
-/// operations for stages. Returns whether the workflow changed; then it is
-/// marked dirty (the caller keeps the draft). A value equal to what is
-/// there already (as the file would hold it: trimmed, empty = unset), a
-/// rename the factory refuses, or a row or stage that is not there changes
-/// nothing, so filling an editor with the current value never dirties.
-pub(crate) fn apply_edit(edit: &mut Edit, op: EditOp) -> bool {
-    let before = edit.bp.clone();
-    let bp = &mut edit.bp;
-    fn fields(st: &mut ::factory::Stage, side: Side) -> &mut Vec<::factory::Field> {
-        match side {
-            Side::Inputs => &mut st.inputs,
-            Side::Outputs => &mut st.outputs,
-        }
-    }
-    match op {
-        EditOp::Name(text) => bp.name = text.trim().to_string(),
-        EditOp::Start(stage) => {
-            if bp.stages.contains_key(&stage) {
-                bp.start = stage;
-            }
-        }
-        EditOp::AddStage { after } => {
-            add_stage(bp, after.as_deref());
-        }
-        EditOp::DeleteStage(stage) => {
-            if bp.stages.contains_key(&stage) {
-                delete_stage(bp, &stage);
-            }
-        }
-        EditOp::RenameStage { from, to } => {
-            if bp.stages.contains_key(&from) {
-                // Refused: nothing changes; the panel says why.
-                let _ = rename_stage(bp, &from, &to);
-            }
-        }
-        // The worker or job a stage has already: nothing to refit (doing
-        // it again would rewrite its routes).
-        EditOp::Worker { stage, worker } => {
-            let app = bp.stage(&stage).is_some_and(|st| bp.is_foreman(st));
-            if app != (worker == Worker::App) {
-                set_worker(bp, &stage, worker);
-            }
-        }
-        EditOp::Job { stage, job } => {
-            if bp
-                .stage(&stage)
-                .is_some_and(|st| bp.is_foreman(st) && st.does.unwrap_or(ForemanJob::Deliver) != job)
-            {
-                set_job(bp, &stage, job);
-            }
-        }
-        op => {
-            let stage_name = match &op {
-                EditOp::About { stage, .. }
-                | EditOp::Agent { stage, .. }
-                | EditOp::Model { stage, .. }
-                | EditOp::Effort { stage, .. }
-                | EditOp::Approval { stage, .. }
-                | EditOp::MaxRounds { stage, .. }
-                | EditOp::AddField { stage, .. }
-                | EditOp::RemoveField { stage, .. }
-                | EditOp::FieldName { stage, .. }
-                | EditOp::FieldDescription { stage, .. }
-                | EditOp::Prompt { stage, .. }
-                | EditOp::AddRoute { stage }
-                | EditOp::RemoveRoute { stage, .. }
-                | EditOp::RouteTarget { stage, .. }
-                | EditOp::RouteWhen { stage, .. } => stage.clone(),
-                _ => return false,
-            };
-            let Some(st) = bp.stages.get_mut(&stage_name) else {
-                return false;
-            };
-            match op {
-                EditOp::About { text, .. } => {
-                    st.about = (!text.trim().is_empty()).then_some(text);
-                }
-                EditOp::Agent { agent, .. } => st.agent = agent,
-                EditOp::Model { text, .. } => st.model = optional(&text),
-                EditOp::Effort { effort, .. } => st.effort = effort,
-                EditOp::Approval { on, .. } => st.approval = on,
-                EditOp::MaxRounds { rounds, .. } => st.max_rounds = rounds,
-                EditOp::AddField { side, .. } => {
-                    let list = fields(st, side);
-                    let name = (1..)
-                        .map(|n| format!("field_{n}"))
-                        .find(|n| !list.iter().any(|f| f.name == *n))
-                        .expect("unbounded range");
-                    list.push(::factory::Field {
-                        name,
-                        description: String::new(),
-                    });
-                }
-                EditOp::RemoveField { side, index, .. } => {
-                    let list = fields(st, side);
-                    if index < list.len() {
-                        list.remove(index);
-                    }
-                }
-                EditOp::FieldName {
-                    side, index, text, ..
-                } => {
-                    if let Some(f) = fields(st, side).get_mut(index) {
-                        f.name = text.trim().to_string();
-                    }
-                }
-                EditOp::FieldDescription {
-                    side, index, text, ..
-                } => {
-                    if let Some(f) = fields(st, side).get_mut(index) {
-                        f.description = text.trim().to_string();
-                    }
-                }
-                EditOp::Prompt { text, .. } => st.prompt = text,
-                EditOp::AddRoute { .. } => st.to.push(::factory::Route {
-                    stage: ::factory::END.to_string(),
-                    when: None,
-                }),
-                EditOp::RemoveRoute { index, .. } => {
-                    if index < st.to.len() {
-                        st.to.remove(index);
-                    }
-                }
-                EditOp::RouteTarget { index, target, .. } => {
-                    if let Some(r) = st.to.get_mut(index) {
-                        r.stage = target;
-                    }
-                }
-                EditOp::RouteWhen { index, text, .. } => {
-                    if let Some(r) = st.to.get_mut(index) {
-                        r.when = optional(&text);
-                    }
-                }
-                _ => {}
-            }
-        }
-    }
-    let changed = edit.bp != before;
-    if changed {
-        edit.dirty = true;
-    }
-    changed
-}
-
-/// Keep `edit` as its workflow's draft, on the files it was opened from.
-pub(crate) fn keep_draft(data_dir: &Path, edit: &Edit) {
-    let draft = Draft {
-        base_hash: edit.opened_hash,
-        blueprint: edit.bp.clone(),
-    };
-    if let Err(e) = save_draft(data_dir, &edit.folder_key, &draft) {
-        log::warn!("could not keep the draft of ‘{}’: {e}", edit.bp.name);
-    }
-}
-
-/// Drop `edit`'s draft, so reopening its workflow shows the saved files.
-pub(crate) fn discard_draft(data_dir: &Path, edit: &Edit) {
-    if let Err(e) = clear_draft(data_dir, &edit.folder_key) {
-        log::warn!("could not drop the draft of ‘{}’: {e}", edit.bp.name);
-    }
-}
-
-/// What **Save** came to.
-#[derive(Debug)]
-pub(crate) enum SaveOutcome {
-    Saved,
-    /// The files are not the ones the edit was opened from (edited by hand,
-    /// gone, or unreadable when opened): ask before overwriting them.
-    AskOverwrite,
-    Failed(String),
-}
-
-/// Save `edit` over the workflow at `origin`. Without `overwrite`, only
-/// over the files it was opened from; with it, over whatever is there now
-/// (or afresh, when nothing is).
-pub(crate) fn save_edit(origin: &Origin, edit: &Edit, overwrite: bool) -> SaveOutcome {
-    let opened = if overwrite {
-        let dir = match origin {
-            Origin::Folder(dir) | Origin::Legacy(dir) => dir,
-            Origin::Builtin => {
-                return SaveOutcome::Failed("a built-in workflow is never written".into());
-            }
-        };
-        match read_folder(dir) {
-            Ok(current) => Some(content_hash(&current)),
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => None,
-            Err(e) => return SaveOutcome::Failed(e.to_string()),
-        }
-    } else {
-        edit.opened_hash
-    };
-    match save_folder(origin, &edit.bp.to_folder(), opened) {
-        Ok(_) => SaveOutcome::Saved,
-        Err(SaveError::ChangedOnDisk) => SaveOutcome::AskOverwrite,
-        // Opened without a hash: the save only creates, and the files are there.
-        Err(SaveError::Io(e)) if e.kind() == std::io::ErrorKind::AlreadyExists && !overwrite => {
-            SaveOutcome::AskOverwrite
-        }
-        Err(e) => SaveOutcome::Failed(e.to_string()),
-    }
-}
-
-/// The question Save asks when the files changed since they were opened.
-pub(crate) const OVERWRITE_QUESTION: &str =
-    "The file changed on disk since you opened it. Overwrite it?";
-
-/// The question Delete asks.
-pub(crate) fn delete_question(name: &str) -> String {
-    format!("Delete ‘{name}’? Runs that used it keep their own copy.")
-}
-
-/// The agent choices, as the file writes them: `None` = the task's agent.
-const AGENT_CHOICES: [Option<&str>; 5] = [None, Some("claude-code"), Some("codex"), Some("pi"), Some("other")];
-
-pub(crate) fn agent_label(agent: Option<&str>) -> String {
-    match agent {
-        None => "Task's agent".into(),
-        Some("claude-code") => "Claude Code".into(),
-        Some("codex") => "Codex".into(),
-        Some("pi") => "Pi".into(),
-        Some("other") => "Other agent".into(),
-        Some(other) => other.to_string(),
-    }
-}
-
-const JOB_CHOICES: [ForemanJob; 3] = [ForemanJob::Deliver, ForemanJob::OpenPr, ForemanJob::WatchCi];
-
-pub(crate) fn job_label(job: ForemanJob) -> &'static str {
-    match job {
-        ForemanJob::Deliver => "Deliver",
-        ForemanJob::OpenPr => "Open PR",
-        ForemanJob::WatchCi => "Watch CI",
-    }
-}
-
-pub(crate) fn effort_label(effort: Option<&str>) -> String {
-    effort.unwrap_or("Default").to_string()
-}
-
-/// The efforts `st` may pick: Default, its agent's levels, and its own
-/// value when that is none of them (a hand-written file), kept as it is.
-pub(crate) fn effort_choices(st: &::factory::Stage) -> Vec<Option<String>> {
-    let mut choices: Vec<Option<String>> = std::iter::once(None)
-        .chain(effort_levels(st.agent.as_deref()).into_iter().map(|e| Some(e.to_string())))
-        .collect();
-    if let Some(e) = &st.effort
-        && !choices.contains(&Some(e.clone()))
-    {
-        choices.push(Some(e.clone()));
-    }
-    choices
-}
-
-/// Whether `name` is a field name the file reads back as one: `[a-z_]`
-/// then `[a-z0-9_]*` (the loader's own rule; a later line with any other
-/// name is read as the line above's description).
-fn is_field_name(name: &str) -> bool {
-    let mut chars = name.chars();
-    chars
-        .next()
-        .is_some_and(|c| c.is_ascii_lowercase() || c == '_')
-        && chars.all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == '_')
-}
-
 /// The names `sources[chosen]` may not take: every built-in's (a shadowed
 /// one is not in `sources`) and every other user workflow's that loaded,
 /// except one a later file replaces. A built-in's own name, and that of the
@@ -625,7 +252,7 @@ pub(crate) fn shown_problems(bp: &Blueprint, sources: &[WorkflowSource], chosen:
 /// What the page works out once per change of the workflow it shows, not
 /// per frame: its problems (a YAML round trip), its layout and its stages
 /// the start never reaches.
-struct Shown {
+pub(super) struct Shown {
     problems: Problems,
     layout: Layout,
     unreachable: Vec<String>,
@@ -663,74 +290,36 @@ pub(crate) struct WorkflowsView {
     /// Every workflow source, as `load_workflows` listed them.
     pub sources: Vec<WorkflowSource>,
     /// For the chosen workflow.
-    shown: Option<Shown>,
+    pub(super) shown: Option<Shown>,
     /// The header's ⋯ menu is open.
-    menu_open: bool,
+    pub(super) menu_open: bool,
     /// Where the press on the ⋯ button being handled landed, so the open
     /// menu's outside-press handler leaves that press to the button.
-    menu_press: Option<gpui::Point<Pixels>>,
+    pub(super) menu_press: Option<gpui::Point<Pixels>>,
     /// The page's own focus, so keys never reach the hidden tab.
-    focus: FocusHandle,
+    pub(super) focus: FocusHandle,
     /// The text boxes of the header and the side panel, while one of your
     /// workflows is shown.
-    panel: Option<Panel>,
+    pub(super) panel: Option<Panel>,
     /// The side panel's open dropdown, by id.
-    picker_open: Option<String>,
+    pub(super) picker_open: Option<String>,
     /// As `menu_press`, for the open dropdown.
-    picker_press: Option<gpui::Point<Pixels>>,
+    pub(super) picker_press: Option<gpui::Point<Pixels>>,
     /// A question under the header waiting on its answer.
-    asking: Option<Ask>,
+    pub(super) asking: Option<Ask>,
 }
 
 /// A question the page asks under its header.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum Ask {
+pub(super) enum Ask {
     /// Save found the files changed on disk: Overwrite or Cancel.
     Overwrite,
     /// Delete or Cancel.
     Delete,
 }
 
-/// A text box of the header or the side panel: what it edits.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum TextField {
-    /// The workflow's name in the header (where Rename puts the keyboard).
-    HeaderName,
-    /// The workflow's name in its panel.
-    Name,
-    StageName,
-    About,
-    Model,
-    MaxRounds,
-    Prompt,
-    FieldName(Side, usize),
-    FieldDescription(Side, usize),
-    RouteWhen(usize),
-}
-
-/// The header's and side panel's text boxes for one of your workflows,
-/// made afresh from the workflow whenever the selection changes or a click
-/// changes it, and never while you type: typing changes the workflow
-/// through them, never the other way round.
-struct Panel {
-    /// The stage the boxes are for; `None` for the workflow itself.
-    stage: Option<String>,
-    editors: Vec<(TextField, Entity<Editor>)>,
-    /// Why the stage name typed was not taken (the stage keeps its name).
-    stage_name_error: Option<String>,
-    /// Why the max rounds typed was not taken.
-    rounds_error: Option<String>,
-    _subs: Vec<gpui::Subscription>,
-}
-
-impl Panel {
-    fn editor(&self, field: TextField) -> Option<&Entity<Editor>> {
-        self.editors.iter().find(|(f, _)| *f == field).map(|(_, e)| e)
-    }
-}
-
 impl WorkflowsView {
-    fn kind(&self) -> Option<EntryKind> {
+    pub(super) fn kind(&self) -> Option<EntryKind> {
         self.chosen
             .filter(|i| *i < self.sources.len())
             .map(|i| entry_kind(&self.sources, i))
@@ -738,7 +327,7 @@ impl WorkflowsView {
 
     /// The workflow drawn: the one being edited, else the chosen entry's
     /// as it loaded.
-    fn shown_bp(&self) -> Option<&Blueprint> {
+    pub(super) fn shown_bp(&self) -> Option<&Blueprint> {
         if let Some(e) = &self.editing {
             return Some(&e.bp);
         }
@@ -746,7 +335,7 @@ impl WorkflowsView {
     }
 
     /// Work out [`Shown`] again, after the chosen workflow changed.
-    fn refresh(&mut self) {
+    pub(super) fn refresh(&mut self) {
         self.shown = match (self.chosen, self.shown_bp()) {
             (Some(i), Some(bp)) => Some(Shown::of(bp, &self.sources, i)),
             _ => None,
@@ -842,7 +431,7 @@ impl HarnessWorkspace {
     }
 
     /// Select the workflow itself or one of its stages.
-    fn workflows_select(&mut self, selected: Selection, window: &mut Window, cx: &mut Context<Self>) {
+    pub(super) fn workflows_select(&mut self, selected: Selection, window: &mut Window, cx: &mut Context<Self>) {
         if let Some(view) = self.workflows_view.as_mut()
             && view.selected != selected
         {
@@ -876,7 +465,7 @@ impl HarnessWorkspace {
     /// Apply `op` to the workflow being edited (one of yours only): its
     /// draft is kept and its graph and problems worked out again. Returns
     /// whether it changed.
-    fn workflows_edit(&mut self, op: EditOp, cx: &mut Context<Self>) -> bool {
+    pub(super) fn workflows_edit(&mut self, op: EditOp, cx: &mut Context<Self>) -> bool {
         let data_dir = self.data_dir.clone();
         let Some(view) = self.workflows_view.as_mut() else {
             return false;
@@ -899,7 +488,7 @@ impl HarnessWorkspace {
     /// A change made by a click rather than by typing: applied, the stage
     /// it adds selected, the one it deletes unselected (with a note when the
     /// start moved), and the panel's boxes made afresh.
-    fn workflows_click(&mut self, op: EditOp, window: &mut Window, cx: &mut Context<Self>) {
+    pub(super) fn workflows_click(&mut self, op: EditOp, window: &mut Window, cx: &mut Context<Self>) {
         let Some(view) = self.workflows_view.as_mut() else {
             return;
         };
@@ -933,164 +522,6 @@ impl HarnessWorkspace {
         }
         self.workflows_build_panel(window, cx);
         cx.notify();
-    }
-
-    /// Make the header's and side panel's text boxes afresh from the
-    /// workflow being edited and the selection; none for a workflow that
-    /// is not yours.
-    fn workflows_build_panel(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let Some(view) = self.workflows_view.as_mut() else {
-            return;
-        };
-        view.panel = None;
-        let Some(edit) = view.editing.as_ref() else {
-            return;
-        };
-        let bp = &edit.bp;
-        let stage = match &view.selected {
-            Selection::Stage(s) => bp.stage(s),
-            Selection::Workflow => None,
-        };
-        // (what, text, multi-line, placeholder)
-        let mut boxes: Vec<(TextField, String, bool, &str)> =
-            vec![(TextField::HeaderName, bp.name.clone(), false, "Workflow name")];
-        match stage {
-            None => boxes.push((TextField::Name, bp.name.clone(), false, "Workflow name")),
-            Some(st) => {
-                let foreman = bp.is_foreman(st);
-                boxes.push((TextField::StageName, st.name.clone(), false, "stage_name"));
-                boxes.push((TextField::About, st.about.clone().unwrap_or_default(), true, "What the stage does, for people"));
-                if !foreman {
-                    boxes.push((TextField::Model, st.model.clone().unwrap_or_default(), false, "The agent's default"));
-                    boxes.push((
-                        TextField::MaxRounds,
-                        st.max_rounds.map(|n| n.to_string()).unwrap_or_default(),
-                        false,
-                        "No cap",
-                    ));
-                    boxes.push((TextField::Prompt, st.prompt.clone(), true, "What the agent is asked to do"));
-                }
-                for (side, list) in [(Side::Inputs, &st.inputs), (Side::Outputs, &st.outputs)] {
-                    for (i, f) in list.iter().enumerate() {
-                        boxes.push((TextField::FieldName(side, i), f.name.clone(), false, "name"));
-                        boxes.push((TextField::FieldDescription(side, i), f.description.clone(), false, "What it holds"));
-                    }
-                }
-                if !(foreman && st.does == Some(ForemanJob::WatchCi)) {
-                    for (i, r) in st.to.iter().enumerate() {
-                        boxes.push((TextField::RouteWhen(i), r.when.clone().unwrap_or_default(), false, "Always"));
-                    }
-                }
-            }
-        }
-        let stage = stage.map(|st| st.name.clone());
-        let mut editors = Vec::with_capacity(boxes.len());
-        let mut subs = Vec::with_capacity(boxes.len());
-        for (field, text, multiline, placeholder) in boxes {
-            let editor = cx.new(|cx| {
-                let mut e = if multiline {
-                    Editor::auto_height(3, 8, window, cx)
-                } else {
-                    Editor::single_line(window, cx)
-                };
-                e.set_placeholder_text(placeholder, window, cx);
-                if !text.is_empty() {
-                    e.set_text(text, window, cx);
-                }
-                e
-            });
-            subs.push(cx.subscribe(&editor, move |ws, editor, event, cx| {
-                if matches!(event, editor::EditorEvent::BufferEdited) {
-                    ws.workflows_typed(field, &editor, cx);
-                }
-            }));
-            editors.push((field, editor));
-        }
-        if let Some(view) = self.workflows_view.as_mut() {
-            view.panel = Some(Panel {
-                stage,
-                editors,
-                stage_name_error: None,
-                rounds_error: None,
-                _subs: subs,
-            });
-        }
-    }
-
-    /// Text typed in one of the panel's boxes: applied to the workflow when
-    /// it is a value it can hold, else the reason shown under the box.
-    fn workflows_typed(&mut self, field: TextField, editor: &Entity<Editor>, cx: &mut Context<Self>) {
-        let text = editor.read(cx).text(cx);
-        let Some(view) = self.workflows_view.as_mut() else {
-            return;
-        };
-        let Some(panel) = view.panel.as_mut() else {
-            return;
-        };
-        // A box of an earlier panel (its subscription is gone with it).
-        if panel.editor(field) != Some(editor) {
-            return;
-        }
-        let stage = panel.stage.clone();
-        let op = match (field, stage) {
-            (TextField::HeaderName | TextField::Name, _) => {
-                // The other name box shows the same name.
-                let other = if field == TextField::Name {
-                    TextField::HeaderName
-                } else {
-                    TextField::Name
-                };
-                if let Some(other) = panel.editor(other).cloned()
-                    && other.read(cx).text(cx) != text
-                {
-                    set_editor_text(&other, &text, cx);
-                }
-                EditOp::Name(text)
-            }
-            (TextField::StageName, Some(from)) => {
-                let Some(bp) = view.editing.as_ref().map(|e| &e.bp) else {
-                    return;
-                };
-                if text != from
-                    && let Err(e) = rename_stage(&mut bp.clone(), &from, &text)
-                {
-                    panel.stage_name_error = Some(e);
-                    cx.notify();
-                    return;
-                }
-                panel.stage_name_error = None;
-                panel.stage = Some(text.clone());
-                view.selected = Selection::Stage(text.clone());
-                cx.notify();
-                EditOp::RenameStage { from, to: text }
-            }
-            (TextField::MaxRounds, Some(stage)) => {
-                let rounds = match text.trim() {
-                    "" => None,
-                    t => match t.parse::<u32>() {
-                        Ok(n) => Some(n),
-                        Err(_) => {
-                            panel.rounds_error = Some("a whole number, or empty for no cap".into());
-                            cx.notify();
-                            return;
-                        }
-                    },
-                };
-                panel.rounds_error = None;
-                cx.notify();
-                EditOp::MaxRounds { stage, rounds }
-            }
-            (TextField::About, Some(stage)) => EditOp::About { stage, text },
-            (TextField::Model, Some(stage)) => EditOp::Model { stage, text },
-            (TextField::Prompt, Some(stage)) => EditOp::Prompt { stage, text },
-            (TextField::FieldName(side, index), Some(stage)) => EditOp::FieldName { stage, side, index, text },
-            (TextField::FieldDescription(side, index), Some(stage)) => {
-                EditOp::FieldDescription { stage, side, index, text }
-            }
-            (TextField::RouteWhen(index), Some(stage)) => EditOp::RouteWhen { stage, index, text },
-            _ => return,
-        };
-        self.workflows_edit(op, cx);
     }
 
     /// **Save** (guarded here too: the button's dimmed look takes no
@@ -1873,14 +1304,6 @@ impl HarnessWorkspace {
     }
 }
 
-/// One choice of a panel dropdown: its label, whether it is the value now,
-/// and the change picking it makes.
-struct Choice {
-    label: String,
-    current: bool,
-    op: EditOp,
-}
-
 impl HarnessWorkspace {
     /// An item of the header's ⋯ menu: Rename puts the keyboard in the
     /// header's name box; Delete asks first.
@@ -1970,531 +1393,6 @@ impl HarnessWorkspace {
             )
             .into_any_element()
     }
-
-    /// The side panel: the selected stage's settings, or the workflow's
-    /// own (its name and start stage). Editable on your workflow; values
-    /// only on a built-in.
-    fn render_workflow_panel(
-        &self,
-        view: &WorkflowsView,
-        hx: &HarnessTheme,
-        cx: &mut Context<Self>,
-    ) -> AnyElement {
-        let Some(bp) = view.shown_bp() else {
-            return div().into_any_element();
-        };
-        // Editable only with its boxes made, for the selection drawn.
-        let panel = view
-            .panel
-            .as_ref()
-            .filter(|_| view.kind() == Some(EntryKind::Yours));
-        let stage = match &view.selected {
-            Selection::Stage(s) => bp.stage(s),
-            Selection::Workflow => None,
-        };
-        let panel = panel.filter(|p| p.stage.as_deref() == stage.map(|st| st.name.as_str()));
-        let mut col = div().flex().flex_col().gap_3().p_3();
-        let title = match stage {
-            Some(st) => format!("STAGE · {}", st.name),
-            None => "WORKFLOW".to_string(),
-        };
-        col = col.child(
-            div()
-                .text_xs()
-                .font_weight(gpui::FontWeight::SEMIBOLD)
-                .text_color(hx.tx2)
-                .truncate()
-                .child(title),
-        );
-        let Some(st) = stage else {
-            let start = Choice::list(
-                bp.stages.keys().map(|k| (k.clone(), *k == bp.start, EditOp::Start(k.clone()))),
-            );
-            return col
-                .child(panel_row(
-                    "Name",
-                    self.panel_text_box(panel, TextField::Name, "Name", bp.name.clone(), None, hx, cx),
-                    hx,
-                ))
-                .child(panel_row(
-                    "Start stage",
-                    self.panel_picker(view, panel.is_some(), "start", bp.start.clone(), start, hx, cx),
-                    hx,
-                ))
-                .into_any_element();
-        };
-        let editable = panel.is_some();
-        let foreman = bp.is_foreman(st);
-        let name = st.name.clone();
-        let error = panel.and_then(|p| p.stage_name_error.clone());
-        col = col.child(panel_row(
-            "Name",
-            self.panel_text_box(panel, TextField::StageName, "Stage name", name.clone(), error, hx, cx),
-            hx,
-        ));
-        let worker = Choice::list([
-            ("Agent".to_string(), !foreman, EditOp::Worker { stage: name.clone(), worker: Worker::Agent }),
-            ("App".to_string(), foreman, EditOp::Worker { stage: name.clone(), worker: Worker::App }),
-        ]);
-        let worker_label = if foreman { "App" } else { "Agent" };
-        col = col
-            .child(panel_row(
-                "Worker",
-                self.panel_picker(view, editable, "worker", worker_label.into(), worker, hx, cx),
-                hx,
-            ))
-            .child(panel_row(
-                "About",
-                self.panel_text_box(panel, TextField::About, "About", st.about.clone().unwrap_or_default(), None, hx, cx),
-                hx,
-            ));
-        if foreman {
-            let job = st.does.unwrap_or(ForemanJob::Deliver);
-            let jobs = Choice::list(JOB_CHOICES.map(|j| {
-                (job_label(j).to_string(), j == job, EditOp::Job { stage: name.clone(), job: j })
-            }));
-            col = col.child(panel_row(
-                "Job",
-                self.panel_picker(view, editable, "job", job_label(job).into(), jobs, hx, cx),
-                hx,
-            ));
-        } else {
-            let mut agents: Vec<Option<String>> = AGENT_CHOICES.iter().map(|a| a.map(str::to_string)).collect();
-            if !agents.contains(&st.agent) {
-                agents.push(st.agent.clone());
-            }
-            let agent_choices = Choice::list(agents.into_iter().map(|a| {
-                (
-                    agent_label(a.as_deref()),
-                    a == st.agent,
-                    EditOp::Agent { stage: name.clone(), agent: a },
-                )
-            }));
-            let efforts = Choice::list(effort_choices(st).into_iter().map(|e| {
-                (
-                    effort_label(e.as_deref()),
-                    e == st.effort,
-                    EditOp::Effort { stage: name.clone(), effort: e },
-                )
-            }));
-            let rounds_error = panel.and_then(|p| p.rounds_error.clone());
-            col = col
-                .child(panel_row(
-                    "Agent",
-                    self.panel_picker(view, editable, "agent", agent_label(st.agent.as_deref()), agent_choices, hx, cx),
-                    hx,
-                ))
-                .child(panel_row(
-                    "Model",
-                    self.panel_text_box(panel, TextField::Model, "Model", st.model.clone().unwrap_or_default(), None, hx, cx),
-                    hx,
-                ))
-                .child(panel_row(
-                    "Effort",
-                    self.panel_picker(view, editable, "effort", effort_label(st.effort.as_deref()), efforts, hx, cx),
-                    hx,
-                ))
-                .child(panel_row(
-                    "Max rounds",
-                    self.panel_text_box(
-                        panel,
-                        TextField::MaxRounds,
-                        "Max rounds",
-                        st.max_rounds.map(|n| n.to_string()).unwrap_or_default(),
-                        rounds_error,
-                        hx,
-                        cx,
-                    ),
-                    hx,
-                ));
-        }
-        // Approval, on either worker.
-        let on = st.approval;
-        let approval_stage = name.clone();
-        col = col.child(
-            div()
-                .id("workflows-approval")
-                .role(gpui::Role::CheckBox)
-                .aria_label("Ask me before moving on")
-                .aria_toggled(if on { gpui::Toggled::True } else { gpui::Toggled::False })
-                .flex()
-                .items_center()
-                .gap_2()
-                .text_sm()
-                .text_color(if editable { hx.tx0 } else { hx.tx1 })
-                .when(editable, |d| {
-                    d.cursor_pointer().on_click(cx.listener(move |ws, _, window, cx| {
-                        let op = EditOp::Approval { stage: approval_stage.clone(), on: !on };
-                        ws.workflows_click(op, window, cx);
-                    }))
-                })
-                .child(checkbox_box(on, hx))
-                .child("Ask me before moving on"),
-        );
-        for (side, list, label) in [(Side::Inputs, &st.inputs, "Inputs"), (Side::Outputs, &st.outputs, "Outputs")] {
-            col = col.child(panel_row(label, self.panel_fields(panel, &name, side, list, hx, cx), hx));
-        }
-        if !foreman {
-            col = col.child(
-                panel_row(
-                    "Prompt",
-                    self.panel_text_box(panel, TextField::Prompt, "Prompt", st.prompt.clone(), None, hx, cx),
-                    hx,
-                )
-                .font_family(hx.font_mono),
-            );
-        }
-        col = col.child(panel_row("Routes", self.panel_routes(view, panel, bp, st, hx, cx), hx));
-        if editable {
-            let stage = name.clone();
-            col = col.child(
-                div().pt_1().child(
-                    fv_button("workflows-delete-stage", "Delete stage", false, true, hx)
-                        .text_color(hx.red)
-                        .tooltip(tip("Delete the stage and every route to it"))
-                        .on_click(cx.listener(move |ws, _, window, cx| {
-                            ws.workflows_click(EditOp::DeleteStage(stage.clone()), window, cx)
-                        })),
-                ),
-            );
-        }
-        col.into_any_element()
-    }
-
-    /// A text setting: its box on your workflow, else its value (`—` when
-    /// unset), with why the last text typed was not taken under it.
-    #[allow(clippy::too_many_arguments)]
-    fn panel_text_box(
-        &self,
-        panel: Option<&Panel>,
-        field: TextField,
-        label: &'static str,
-        value: String,
-        error: Option<String>,
-        hx: &HarnessTheme,
-        cx: &mut Context<Self>,
-    ) -> AnyElement {
-        let control = match panel.and_then(|p| p.editor(field)) {
-            Some(editor) => {
-                let multiline = matches!(field, TextField::About | TextField::Prompt);
-                task_input(label, editor, multiline, None, hx, cx).into_any_element()
-            }
-            None => panel_value(value, hx),
-        };
-        div()
-            .flex()
-            .flex_col()
-            .gap_0p5()
-            .w_full()
-            .child(control)
-            .children(error.map(|e| div().text_xs().text_color(hx.red).child(e)))
-            .into_any_element()
-    }
-
-    /// A dropdown setting on your workflow (its value, then a list of the
-    /// choices under it while open), else its value.
-    #[allow(clippy::too_many_arguments)]
-    fn panel_picker(
-        &self,
-        view: &WorkflowsView,
-        editable: bool,
-        id: &str,
-        value: String,
-        choices: Vec<Choice>,
-        hx: &HarnessTheme,
-        cx: &mut Context<Self>,
-    ) -> AnyElement {
-        if !editable {
-            return panel_value(value, hx);
-        }
-        let open = view.picker_open.as_deref() == Some(id);
-        let key = id.to_string();
-        let button = div()
-            .id(gpui::SharedString::from(format!("workflows-picker-{id}")))
-            .role(gpui::Role::ComboBox)
-            .aria_label(value.clone())
-            .aria_expanded(open)
-            .flex()
-            .items_center()
-            .gap_1()
-            .w_full()
-            .h(px(22.0))
-            .px_1p5()
-            .rounded_md()
-            .bg(hx.bg0)
-            .border_1()
-            .border_color(if open { hx.accent } else { hx.border2 })
-            .text_sm()
-            .text_color(hx.tx0)
-            .cursor_pointer()
-            .capture_any_mouse_down(cx.listener(|ws, ev: &MouseDownEvent, _, _| {
-                if let Some(view) = ws.workflows_view.as_mut() {
-                    view.picker_press = Some(ev.position);
-                }
-            }))
-            .on_click(cx.listener(move |ws, _, _, cx| {
-                if let Some(view) = ws.workflows_view.as_mut() {
-                    view.picker_open = if view.picker_open.as_deref() == Some(key.as_str()) {
-                        None
-                    } else {
-                        Some(key.clone())
-                    };
-                    cx.notify();
-                }
-            }))
-            .child(div().flex_1().min_w_0().truncate().child(value))
-            .child(div().flex_none().text_xs().text_color(hx.tx2).child("▾"));
-        let mut col = div().relative().w_full().child(button);
-        if !open {
-            return col.into_any_element();
-        }
-        let items = choices.into_iter().enumerate().map(|(i, choice)| {
-            let (op, current) = (choice.op, choice.current);
-            div()
-                .id(gpui::SharedString::from(format!("workflows-picker-{id}-{i}")))
-                .role(gpui::Role::MenuItem)
-                .aria_label(choice.label.clone())
-                .aria_selected(choice.current)
-                .px_2()
-                .py_1()
-                .rounded_md()
-                .text_xs()
-                .text_color(if choice.current { hx.accent } else { hx.tx0 })
-                .cursor_pointer()
-                .hover(|d| d.bg(tint(hx.tx0, 0.08)))
-                .on_click(cx.listener(move |ws, _, window, cx| {
-                    if current {
-                        // The value already: only the list closes.
-                        if let Some(view) = ws.workflows_view.as_mut() {
-                            view.picker_open = None;
-                        }
-                        cx.notify();
-                    } else {
-                        ws.workflows_click(op.clone(), window, cx)
-                    }
-                }))
-                .child(choice.label)
-        });
-        let list = div()
-            .id(gpui::SharedString::from(format!("workflows-picker-{id}-list")))
-            .mt_1()
-            .min_w(px(160.0))
-            .max_h(px(260.0))
-            .overflow_y_scroll()
-            .p(px(4.0))
-            .rounded_md()
-            .bg(hx.surface2)
-            .border_1()
-            .border_color(hx.border2)
-            .flex()
-            .flex_col()
-            .children(items)
-            .on_mouse_down_out(cx.listener(|ws, ev: &MouseDownEvent, _, cx| {
-                if let Some(view) = ws.workflows_view.as_mut()
-                    && view.picker_press.take() != Some(ev.position)
-                {
-                    view.picker_open = None;
-                    cx.notify();
-                }
-            }));
-        col = col.child(div().absolute().top_full().left_0().child(gpui::deferred(
-            gpui::anchored().anchor(gpui::Anchor::TopLeft).snap_to_window().child(list),
-        )));
-        col.into_any_element()
-    }
-
-    /// A stage's inputs or outputs: a name and description per row, with
-    /// remove and add on your workflow.
-    fn panel_fields(
-        &self,
-        panel: Option<&Panel>,
-        stage: &str,
-        side: Side,
-        list: &[::factory::Field],
-        hx: &HarnessTheme,
-        cx: &mut Context<Self>,
-    ) -> AnyElement {
-        let tag = match side {
-            Side::Inputs => "input",
-            Side::Outputs => "output",
-        };
-        let rows = list.iter().enumerate().map(|(i, f)| {
-            let row = div()
-                .id(gpui::SharedString::from(format!("workflows-{tag}-{i}")))
-                .flex()
-                .flex_col()
-                .gap_0p5()
-                .w_full();
-            let Some(p) = panel else {
-                return row
-                    .child(div().text_xs().font_family(hx.font_mono).text_color(hx.tx0).child(f.name.clone()))
-                    .child(div().text_xs().text_color(hx.tx1).child(f.description.clone()))
-                    .into_any_element();
-            };
-            let remove = stage.to_string();
-            row.child(
-                div()
-                    .flex()
-                    .items_center()
-                    .gap_1()
-                    .children(p.editor(TextField::FieldName(side, i)).map(|e| {
-                        div().flex_1().min_w_0().child(task_input("Field name", e, false, None, hx, cx))
-                    }))
-                    .child(
-                        fv_button(format!("workflows-{tag}-{i}-remove"), "×", false, true, hx)
-                            .aria_label(format!("Remove the {tag} ‘{}’", f.name))
-                            .on_click(cx.listener(move |ws, _, window, cx| {
-                                let op = EditOp::RemoveField { stage: remove.clone(), side, index: i };
-                                ws.workflows_click(op, window, cx)
-                            })),
-                    ),
-            )
-            .children(
-                p.editor(TextField::FieldDescription(side, i))
-                    .map(|e| task_input("Field description", e, false, None, hx, cx)),
-            )
-            .into_any_element()
-        });
-        let add = stage.to_string();
-        let label = match side {
-            Side::Inputs => "+ Input",
-            Side::Outputs => "+ Output",
-        };
-        div()
-            .flex()
-            .flex_col()
-            .gap_2()
-            .w_full()
-            .when(list.is_empty() && panel.is_none(), |d| d.child(panel_value(String::new(), hx)))
-            .children(rows)
-            .when(panel.is_some(), |d| {
-                d.child(
-                    div().child(
-                        fv_button(format!("workflows-add-{tag}"), label, false, true, hx).on_click(cx.listener(
-                            move |ws, _, window, cx| {
-                                ws.workflows_click(EditOp::AddField { stage: add.clone(), side }, window, cx)
-                            },
-                        )),
-                    ),
-                )
-            })
-            .into_any_element()
-    }
-
-    /// A stage's routes: per row, the stage it goes to and when; Watch CI's
-    /// conditions are fixed (`green`, `red`), so only their targets change.
-    fn panel_routes(
-        &self,
-        view: &WorkflowsView,
-        panel: Option<&Panel>,
-        bp: &Blueprint,
-        st: &::factory::Stage,
-        hx: &HarnessTheme,
-        cx: &mut Context<Self>,
-    ) -> AnyElement {
-        let fixed = bp.is_foreman(st) && st.does == Some(ForemanJob::WatchCi);
-        let editable = panel.is_some();
-        let targets: Vec<String> = bp
-            .stages
-            .keys()
-            .cloned()
-            .chain(std::iter::once(::factory::END.to_string()))
-            .collect();
-        let rows = st.to.iter().enumerate().map(|(i, r)| {
-            let choices = Choice::list(targets.iter().map(|t| {
-                (
-                    t.clone(),
-                    *t == r.stage,
-                    EditOp::RouteTarget { stage: st.name.clone(), index: i, target: t.clone() },
-                )
-            }));
-            let target = self.panel_picker(view, editable, &format!("route-{i}"), r.stage.clone(), choices, hx, cx);
-            let when: AnyElement = match panel.and_then(|p| p.editor(TextField::RouteWhen(i))) {
-                Some(editor) if !fixed => task_input("Condition", editor, false, None, hx, cx).into_any_element(),
-                _ => panel_value(r.when.clone().unwrap_or_else(|| "always".into()), hx),
-            };
-            let remove = st.name.clone();
-            div()
-                .id(gpui::SharedString::from(format!("workflows-route-{i}")))
-                .flex()
-                .flex_col()
-                .gap_0p5()
-                .w_full()
-                .child(
-                    div()
-                        .flex()
-                        .items_center()
-                        .gap_1()
-                        .child(div().flex_none().text_xs().text_color(hx.tx2).child("to"))
-                        .child(div().flex_1().min_w_0().child(target))
-                        .when(editable && !fixed, |d| {
-                            d.child(
-                                fv_button(format!("workflows-route-{i}-remove"), "×", false, true, hx)
-                                    .aria_label(format!("Remove the route to {}", r.stage))
-                                    .on_click(cx.listener(move |ws, _, window, cx| {
-                                        let op = EditOp::RemoveRoute { stage: remove.clone(), index: i };
-                                        ws.workflows_click(op, window, cx)
-                                    })),
-                            )
-                        }),
-                )
-                .child(
-                    div()
-                        .flex()
-                        .items_center()
-                        .gap_1()
-                        .child(div().flex_none().text_xs().text_color(hx.tx2).child("when"))
-                        .child(div().flex_1().min_w_0().child(when)),
-                )
-        });
-        let add = st.name.clone();
-        div()
-            .flex()
-            .flex_col()
-            .gap_2()
-            .w_full()
-            .children(rows)
-            .when(editable && !fixed, |d| {
-                d.child(
-                    div().child(
-                        fv_button("workflows-add-route", "+ Route", false, true, hx).on_click(cx.listener(
-                            move |ws, _, window, cx| ws.workflows_click(EditOp::AddRoute { stage: add.clone() }, window, cx),
-                        )),
-                    ),
-                )
-            })
-            .into_any_element()
-    }
-}
-
-impl Choice {
-    fn list(items: impl IntoIterator<Item = (String, bool, EditOp)>) -> Vec<Choice> {
-        items
-            .into_iter()
-            .map(|(label, current, op)| Choice { label, current, op })
-            .collect()
-    }
-}
-
-/// A setting of the side panel: its label over its control.
-fn panel_row(label: &'static str, control: AnyElement, hx: &HarnessTheme) -> gpui::Div {
-    div()
-        .flex()
-        .flex_col()
-        .gap_1()
-        .w_full()
-        .child(div().text_xs().text_color(hx.tx2).child(label))
-        .child(control)
-}
-
-/// A setting's value where it cannot be changed (`—` when unset).
-fn panel_value(value: String, hx: &HarnessTheme) -> AnyElement {
-    let empty = value.trim().is_empty();
-    div()
-        .text_sm()
-        .text_color(if empty { hx.tx2 } else { hx.tx0 })
-        .child(if empty { "—".to_string() } else { value })
-        .into_any_element()
 }
 
 /// The warning icon of a broken row and a problem line.
@@ -2704,275 +1602,6 @@ mod tests {
     }
 
     #[test]
-    fn a_draft_opens_as_unsaved() {
-        let saved_bp = named("Mine");
-        let saved = saved_bp.to_folder();
-        let mut changed = saved_bp.clone();
-        changed.stages.get_mut("self_review").unwrap().effort = Some("xhigh".into());
-        let draft = Draft {
-            base_hash: Some(41),
-            blueprint: changed.clone(),
-        };
-
-        let e = open_edit("mine".into(), &saved_bp, Some(&saved), Some(&draft));
-        assert_eq!(e.bp, changed);
-        assert!(e.dirty);
-        assert_eq!(e.folder_key, "mine");
-        assert_eq!(
-            e.opened_hash,
-            Some(41),
-            "the files the draft was based on, so a hand edit since shows on Save"
-        );
-
-        let e = open_edit("mine".into(), &saved_bp, Some(&saved), None);
-        assert_eq!(e.bp, saved_bp);
-        assert!(!e.dirty);
-        assert_eq!(e.opened_hash, Some(content_hash(&saved)));
-
-        // A draft of a workflow that would not load opens as it is.
-        let mut broken = saved_bp.clone();
-        broken.name = String::new();
-        broken.stages.get_mut("triage").unwrap().to.clear();
-        let draft = Draft {
-            base_hash: None,
-            blueprint: broken.clone(),
-        };
-        let e = open_edit("mine".into(), &saved_bp, Some(&saved), Some(&draft));
-        assert_eq!(e.bp, broken);
-        assert!(e.dirty);
-        assert_eq!(e.opened_hash, None);
-
-        // A draft equal to the saved workflow has nothing unsaved.
-        let same = Draft {
-            base_hash: Some(41),
-            blueprint: saved_bp.clone(),
-        };
-        let e = open_edit("mine".into(), &saved_bp, Some(&saved), Some(&same));
-        assert_eq!(e.bp, saved_bp);
-        assert!(!e.dirty);
-        assert_eq!(e.opened_hash, Some(content_hash(&saved)));
-
-        // Files that cannot be read as a folder: the loaded workflow, no hash.
-        let e = open_edit(".legacy-blueprint".into(), &saved_bp, None, None);
-        assert_eq!(e.bp, saved_bp);
-        assert_eq!(e.opened_hash, None);
-        assert!(!e.dirty);
-    }
-
-    /// `bp` saved as your workflow `folder` under `data`, as the list loads it.
-    fn saved_as(data: &std::path::Path, folder: &str, bp: &Blueprint) -> WorkflowSource {
-        let dir = data.join("factory").join("workflows").join(folder);
-        crate::workspace::workflow_store::save_folder(&Origin::Folder(dir.clone()), &bp.to_folder(), None)
-            .unwrap();
-        load_workflows(data)
-            .into_iter()
-            .find(|s| s.origin == Origin::Folder(dir.clone()))
-            .unwrap()
-    }
-
-    fn stage<'a>(e: &'a Edit, name: &str) -> &'a ::factory::Stage {
-        e.bp.stage(name).unwrap()
-    }
-
-    #[test]
-    fn editing_a_field_marks_dirty_and_writes_a_draft() {
-        let data = tempfile::tempdir().unwrap();
-        let source = saved_as(data.path(), "mine", &named("Mine"));
-        let mut e = open_source(data.path(), &source).unwrap();
-        assert!(!e.dirty);
-        let s = |n: &str| n.to_string();
-
-        // What an editor holds already changes nothing, so making or
-        // filling the panel's editors never marks the workflow dirty.
-        let about = stage(&e, "implement").about.clone().unwrap();
-        let prompt = stage(&e, "implement").prompt.clone();
-        for op in [
-            EditOp::Name(s("Mine ")),
-            EditOp::RenameStage { from: s("implement"), to: s("implement") },
-            EditOp::About { stage: s("implement"), text: about },
-            EditOp::About { stage: s("handoff"), text: s("Done by openOrchestra itself: marks the pull request ready for review once the checks are green, or reports the answer.") },
-            EditOp::Model { stage: s("implement"), text: s("  ") },
-            EditOp::Effort { stage: s("self_review"), effort: Some(s("high")) },
-            EditOp::MaxRounds { stage: s("ci_fixes"), rounds: Some(3) },
-            EditOp::MaxRounds { stage: s("implement"), rounds: None },
-            EditOp::Prompt { stage: s("implement"), text: prompt },
-            EditOp::Approval { stage: s("spec"), on: true },
-            EditOp::RouteWhen { stage: s("monitor_ci"), index: 0, text: s("green") },
-            EditOp::RouteWhen { stage: s("implement"), index: 0, text: s(" ") },
-            EditOp::Start(s("triage")),
-            EditOp::Start(s("nowhere")),
-            EditOp::FieldName { stage: s("triage"), side: Side::Inputs, index: 0, text: s("request") },
-            EditOp::RemoveRoute { stage: s("implement"), index: 5 },
-            // Picking the worker or job a stage has already leaves its
-            // routes alone (a fresh job refits them).
-            EditOp::Worker { stage: s("monitor_ci"), worker: Worker::App },
-            EditOp::Worker { stage: s("implement"), worker: Worker::Agent },
-            EditOp::Job { stage: s("monitor_ci"), job: ForemanJob::WatchCi },
-            EditOp::Job { stage: s("handoff"), job: ForemanJob::Deliver },
-            EditOp::Job { stage: s("implement"), job: ForemanJob::Deliver },
-        ] {
-            assert!(!apply_edit(&mut e, op.clone()), "{op:?}");
-        }
-        assert!(!e.dirty);
-        assert!(load_draft(data.path(), "mine").is_none());
-
-        // A change marks it dirty, and its draft keeps the files' hash.
-        assert!(apply_edit(
-            &mut e,
-            EditOp::Effort { stage: s("self_review"), effort: Some(s("xhigh")) }
-        ));
-        assert!(e.dirty);
-        keep_draft(data.path(), &e);
-        let draft = load_draft(data.path(), "mine").unwrap();
-        assert_eq!(draft.blueprint, e.bp);
-        assert_eq!(draft.base_hash, e.opened_hash);
-        assert!(e.opened_hash.is_some());
-        // Reopening shows it, unsaved.
-        let again = open_source(data.path(), &source).unwrap();
-        assert!(again.dirty);
-        assert_eq!(again.bp, e.bp);
-
-        // Each field lands where the file keeps it.
-        assert!(apply_edit(&mut e, EditOp::Name(s("  Mine 2 "))));
-        assert_eq!(e.bp.name, "Mine 2");
-        assert!(apply_edit(&mut e, EditOp::Model { stage: s("implement"), text: s(" opus ") }));
-        assert_eq!(stage(&e, "implement").model.as_deref(), Some("opus"));
-        assert!(apply_edit(&mut e, EditOp::Model { stage: s("implement"), text: s("") }));
-        assert_eq!(stage(&e, "implement").model, None);
-        assert!(apply_edit(&mut e, EditOp::About { stage: s("implement"), text: s(" ") }));
-        assert_eq!(stage(&e, "implement").about, None);
-        assert!(apply_edit(&mut e, EditOp::Agent { stage: s("self_review"), agent: Some(s("codex")) }));
-        assert_eq!(stage(&e, "self_review").agent.as_deref(), Some("codex"));
-        assert_eq!(stage(&e, "self_review").effort.as_deref(), Some("xhigh"), "kept");
-        assert!(apply_edit(&mut e, EditOp::Effort { stage: s("self_review"), effort: None }));
-        assert_eq!(stage(&e, "self_review").effort, None);
-        assert!(apply_edit(&mut e, EditOp::Approval { stage: s("implement"), on: true }));
-        assert!(stage(&e, "implement").approval);
-        assert!(apply_edit(&mut e, EditOp::MaxRounds { stage: s("implement"), rounds: Some(4) }));
-        assert_eq!(stage(&e, "implement").max_rounds, Some(4));
-        assert!(apply_edit(&mut e, EditOp::Prompt { stage: s("implement"), text: s("Do it.\n") }));
-        assert_eq!(stage(&e, "implement").prompt, "Do it.\n");
-
-        // Inputs and outputs: a new row gets a name the file can hold.
-        let inputs = stage(&e, "triage").inputs.len();
-        assert!(apply_edit(&mut e, EditOp::AddField { stage: s("triage"), side: Side::Inputs }));
-        assert!(apply_edit(&mut e, EditOp::AddField { stage: s("triage"), side: Side::Inputs }));
-        let names: Vec<&str> = stage(&e, "triage").inputs[inputs..].iter().map(|f| f.name.as_str()).collect();
-        assert_eq!(names, ["field_1", "field_2"]);
-        assert!(apply_edit(&mut e, EditOp::FieldName { stage: s("triage"), side: Side::Inputs, index: inputs, text: s(" notes ") }));
-        assert!(apply_edit(&mut e, EditOp::FieldDescription { stage: s("triage"), side: Side::Inputs, index: inputs, text: s(" what to keep in mind ") }));
-        assert_eq!(stage(&e, "triage").inputs[inputs].name, "notes");
-        assert_eq!(stage(&e, "triage").inputs[inputs].description, "what to keep in mind");
-        assert!(apply_edit(&mut e, EditOp::RemoveField { stage: s("triage"), side: Side::Inputs, index: inputs + 1 }));
-        assert_eq!(stage(&e, "triage").inputs.len(), inputs + 1);
-        assert!(apply_edit(&mut e, EditOp::AddField { stage: s("triage"), side: Side::Outputs }));
-        assert_eq!(stage(&e, "triage").outputs.last().unwrap().name, "field_1");
-
-        // Routes.
-        assert!(apply_edit(&mut e, EditOp::AddRoute { stage: s("implement") }));
-        let last = stage(&e, "implement").to.len() - 1;
-        assert_eq!(stage(&e, "implement").to[last].stage, "end");
-        assert!(apply_edit(&mut e, EditOp::RouteTarget { stage: s("implement"), index: last, target: s("handoff") }));
-        assert!(apply_edit(&mut e, EditOp::RouteWhen { stage: s("implement"), index: last, text: s(" in a hurry ") }));
-        assert_eq!(
-            stage(&e, "implement").to[last],
-            ::factory::Route { stage: s("handoff"), when: Some(s("in a hurry")) }
-        );
-        assert!(apply_edit(&mut e, EditOp::RemoveRoute { stage: s("implement"), index: last }));
-        assert_eq!(stage(&e, "implement").to.len(), last);
-
-        // Stages, through the factory's own operations.
-        assert!(apply_edit(&mut e, EditOp::RenameStage { from: s("self_review"), to: s("check") }));
-        assert!(e.bp.stage("self_review").is_none());
-        assert!(stage(&e, "implement").to.iter().any(|r| r.stage == "check"));
-        assert!(!apply_edit(&mut e, EditOp::RenameStage { from: s("check"), to: s("end") }));
-        assert!(!apply_edit(&mut e, EditOp::RenameStage { from: s("check"), to: s("Triage") }));
-        assert!(apply_edit(&mut e, EditOp::Worker { stage: s("check"), worker: Worker::App }));
-        assert!(e.bp.is_foreman(stage(&e, "check")));
-        assert_eq!(stage(&e, "check").agent, None);
-        assert!(apply_edit(&mut e, EditOp::Job { stage: s("check"), job: ForemanJob::WatchCi }));
-        assert_eq!(stage(&e, "check").does, Some(ForemanJob::WatchCi));
-        assert!(apply_edit(&mut e, EditOp::Worker { stage: s("check"), worker: Worker::Agent }));
-        assert_eq!(stage(&e, "check").does, None);
-        assert!(apply_edit(&mut e, EditOp::AddStage { after: Some(s("check")) }));
-        assert!(e.bp.stage("stage_1").is_some());
-        assert!(apply_edit(&mut e, EditOp::DeleteStage(s("triage"))));
-        assert!(e.bp.stage("triage").is_none());
-        assert_ne!(e.bp.start, "triage", "the start moved on");
-        assert!(apply_edit(&mut e, EditOp::Start(s("implement"))));
-        assert_eq!(e.bp.start, "implement");
-    }
-
-    #[test]
-    fn discard_restores_the_saved_workflow() {
-        let data = tempfile::tempdir().unwrap();
-        let saved = named("Mine");
-        let source = saved_as(data.path(), "mine", &saved);
-        let mut e = open_source(data.path(), &source).unwrap();
-        assert!(apply_edit(&mut e, EditOp::DeleteStage("spec".into())));
-        keep_draft(data.path(), &e);
-        assert!(open_source(data.path(), &source).unwrap().dirty);
-
-        discard_draft(data.path(), &e);
-        assert!(load_draft(data.path(), "mine").is_none());
-        let back = open_source(data.path(), &source).unwrap();
-        assert!(!back.dirty);
-        assert_eq!(back.bp, saved);
-        assert_eq!(back.opened_hash, e.opened_hash);
-        // Nothing on disk changed.
-        let dir = data.path().join("factory/workflows/mine");
-        assert_eq!(Blueprint::from_folder(&read_folder(&dir).unwrap()).unwrap(), saved);
-    }
-
-    #[test]
-    fn changed_on_disk_asks_before_overwriting() {
-        let data = tempfile::tempdir().unwrap();
-        let source = saved_as(data.path(), "mine", &named("Mine"));
-        let dir = data.path().join("factory/workflows/mine");
-        let mut e = open_source(data.path(), &source).unwrap();
-        assert!(apply_edit(&mut e, EditOp::Approval { stage: "implement".into(), on: true }));
-
-        // Unchanged on disk: saved, and the edit now stands on what it wrote.
-        assert!(matches!(save_edit(&source.origin, &e, false), SaveOutcome::Saved));
-        let hash = content_hash(&read_folder(&dir).unwrap());
-        assert_ne!(Some(hash), e.opened_hash);
-        e.opened_hash = Some(hash);
-
-        // Edited by hand since: asked, and nothing is written.
-        let by_hand = {
-            let mut bp = e.bp.clone();
-            bp.stages.get_mut("triage").unwrap().about = Some("by hand".into());
-            bp
-        };
-        crate::workspace::workflow_store::save_folder(&source.origin, &by_hand.to_folder(), Some(hash))
-            .unwrap();
-        assert!(apply_edit(&mut e, EditOp::Approval { stage: "triage".into(), on: true }));
-        assert!(matches!(save_edit(&source.origin, &e, false), SaveOutcome::AskOverwrite));
-        assert_eq!(Blueprint::from_folder(&read_folder(&dir).unwrap()).unwrap(), by_hand);
-
-        // Overwrite: what is on disk now is replaced.
-        assert!(matches!(save_edit(&source.origin, &e, true), SaveOutcome::Saved));
-        assert_eq!(Blueprint::from_folder(&read_folder(&dir).unwrap()).unwrap(), e.bp);
-
-        // Files that could not be read when opened ask too, and overwrite.
-        e.opened_hash = None;
-        assert!(matches!(save_edit(&source.origin, &e, false), SaveOutcome::AskOverwrite));
-        assert!(matches!(save_edit(&source.origin, &e, true), SaveOutcome::Saved));
-
-        // Gone from disk: asked, and Overwrite writes it afresh.
-        std::fs::remove_dir_all(&dir).unwrap();
-        e.opened_hash = Some(hash);
-        assert!(matches!(save_edit(&source.origin, &e, false), SaveOutcome::AskOverwrite));
-        assert!(matches!(save_edit(&source.origin, &e, true), SaveOutcome::Saved));
-        assert_eq!(Blueprint::from_folder(&read_folder(&dir).unwrap()).unwrap(), e.bp);
-
-        // A workflow that would not load is never written.
-        let mut bad = e.clone();
-        bad.bp.stages.get_mut("implement").unwrap().to.clear();
-        assert!(matches!(save_edit(&source.origin, &bad, true), SaveOutcome::Failed(_)));
-    }
-
-    #[test]
     fn a_bad_field_name_blocks_save() {
         let sources = vec![yours("a", "Mine")];
         let mut bp = named("Mine");
@@ -2986,29 +1615,6 @@ mod tests {
         assert!(p.errors[0].text.contains("‘Complexity’"), "{}", p.errors[0].text);
         bp.stages.get_mut("triage").unwrap().outputs[1].name = String::new();
         assert!(!shown_problems(&bp, &sources, 0).errors.is_empty());
-    }
-
-    #[test]
-    fn effort_choices_keep_a_hand_written_value() {
-        let mut bp = named("Mine");
-        let choices = |bp: &Blueprint| effort_choices(bp.stage("self_review").unwrap());
-        // Other agent: the union, after Default.
-        let c = choices(&bp);
-        assert_eq!(c[0], None);
-        assert_eq!(c.len(), 1 + ::factory::edit::effort_levels(None).len());
-        let st = bp.stages.get_mut("self_review").unwrap();
-        st.agent = Some("claude-code".into());
-        st.effort = Some("turbo".into());
-        let c: Vec<Option<String>> = choices(&bp);
-        let expect: Vec<Option<String>> = std::iter::once(None)
-            .chain(["low", "medium", "high", "xhigh", "max", "turbo"].map(|e| Some(e.to_string())))
-            .collect();
-        assert_eq!(c, expect);
-        assert_eq!(effort_label(None), "Default");
-        assert_eq!(agent_label(Some("other")), "Other agent");
-        assert_eq!(agent_label(None), "Task's agent");
-        assert_eq!(agent_label(Some("claude-code")), "Claude Code");
-        assert_eq!(job_label(ForemanJob::WatchCi), "Watch CI");
     }
 
     #[test]

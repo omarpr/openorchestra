@@ -1,0 +1,690 @@
+//! Editing one of your factory workflows, without the UI: the copy being
+//! edited, the changes the Workflows page makes to it, and what Save,
+//! Discard and the drafts do with it.
+
+use std::path::Path;
+
+use ::factory::edit::{
+    Worker, add_stage, delete_stage, effort_levels, rename_stage, set_job, set_worker,
+};
+use ::factory::{Blueprint, ForemanJob, WorkflowFolder};
+
+use super::factory::{Origin, WorkflowSource};
+use super::workflow_store::{
+    Draft, SaveError, clear_draft, content_hash, draft_key, load_draft, read_folder, save_draft,
+    save_folder,
+};
+
+/// One of your workflows open for editing: the in-memory copy, the hash of
+/// its files when they were opened (for telling a hand edit on disk since),
+/// whether it differs from them, and its draft key.
+#[derive(Debug, Clone)]
+pub(crate) struct Edit {
+    pub bp: Blueprint,
+    pub opened_hash: Option<u64>,
+    pub dirty: bool,
+    pub folder_key: String,
+}
+
+/// Your workflow `loaded` (as the list loaded it) opened for editing: its
+/// files on disk as `saved` (none when they could not be read) and the
+/// draft kept for `folder_key`. A draft is shown as it is, unsaved, with
+/// the hash of the files it was based on, so a hand edit made since is
+/// caught on Save; one equal to the saved workflow has nothing unsaved.
+/// Without a draft: the saved files, else `loaded` itself (a hand-written
+/// file whose prompts sit outside `stages/`).
+pub(crate) fn open_edit(
+    folder_key: String,
+    loaded: &Blueprint,
+    saved: Option<&WorkflowFolder>,
+    draft: Option<&Draft>,
+) -> Edit {
+    let saved_hash = saved.map(content_hash);
+    let saved_bp = saved
+        .and_then(|f| Blueprint::from_folder(f).ok())
+        .unwrap_or_else(|| loaded.clone());
+    match draft {
+        Some(d) if d.blueprint != saved_bp => Edit {
+            bp: d.blueprint.clone(),
+            opened_hash: d.base_hash,
+            dirty: true,
+            folder_key,
+        },
+        _ => Edit {
+            bp: saved_bp,
+            opened_hash: saved_hash,
+            dirty: false,
+            folder_key,
+        },
+    }
+}
+
+/// `source`, one of your workflows, opened for editing from disk: its files
+/// as they are now and its draft, if any. `None` for a built-in or a file
+/// that did not load.
+pub(crate) fn open_source(data_dir: &Path, source: &WorkflowSource) -> Option<Edit> {
+    let loaded = source.workflow.as_ref().ok()?;
+    let key = draft_key(&source.origin)?;
+    let dir = match &source.origin {
+        Origin::Folder(dir) | Origin::Legacy(dir) => dir,
+        Origin::Builtin => return None,
+    };
+    let saved = read_folder(dir)
+        .inspect_err(|e| log::warn!("could not read the workflow in {}: {e}", dir.display()))
+        .ok();
+    let draft = load_draft(data_dir, &key);
+    Some(open_edit(key, loaded, saved.as_ref(), draft.as_ref()))
+}
+
+/// Which of a stage's field lists a row is in.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Side {
+    Inputs,
+    Outputs,
+}
+
+/// One change made in the panel (or by **+ Stage**), as [`apply_edit`]
+/// applies it. Text comes as typed; empty text clears an optional key.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum EditOp {
+    /// The workflow's name.
+    Name(String),
+    Start(String),
+    AddStage { after: Option<String> },
+    DeleteStage(String),
+    RenameStage { from: String, to: String },
+    Worker { stage: String, worker: Worker },
+    About { stage: String, text: String },
+    /// `None` = the task's agent.
+    Agent { stage: String, agent: Option<String> },
+    Model { stage: String, text: String },
+    /// `None` = the agent's default.
+    Effort { stage: String, effort: Option<String> },
+    Approval { stage: String, on: bool },
+    MaxRounds { stage: String, rounds: Option<u32> },
+    Job { stage: String, job: ForemanJob },
+    AddField { stage: String, side: Side },
+    RemoveField { stage: String, side: Side, index: usize },
+    FieldName { stage: String, side: Side, index: usize, text: String },
+    FieldDescription { stage: String, side: Side, index: usize, text: String },
+    Prompt { stage: String, text: String },
+    AddRoute { stage: String },
+    RemoveRoute { stage: String, index: usize },
+    RouteTarget { stage: String, index: usize, target: String },
+    RouteWhen { stage: String, index: usize, text: String },
+}
+
+/// `text` trimmed, `None` when nothing is left.
+fn optional(text: &str) -> Option<String> {
+    let t = text.trim();
+    (!t.is_empty()).then(|| t.to_string())
+}
+
+/// Apply `op` to the workflow being edited, through the factory's edit
+/// operations for stages. Returns whether the workflow changed; then it is
+/// marked dirty (the caller keeps the draft). A value equal to what is
+/// there already (as the file would hold it: trimmed, empty = unset), a
+/// rename the factory refuses, or a row or stage that is not there changes
+/// nothing, so filling an editor with the current value never dirties.
+pub(crate) fn apply_edit(edit: &mut Edit, op: EditOp) -> bool {
+    let before = edit.bp.clone();
+    let bp = &mut edit.bp;
+    fn fields(st: &mut ::factory::Stage, side: Side) -> &mut Vec<::factory::Field> {
+        match side {
+            Side::Inputs => &mut st.inputs,
+            Side::Outputs => &mut st.outputs,
+        }
+    }
+    match op {
+        EditOp::Name(text) => bp.name = text.trim().to_string(),
+        EditOp::Start(stage) => {
+            if bp.stages.contains_key(&stage) {
+                bp.start = stage;
+            }
+        }
+        EditOp::AddStage { after } => {
+            add_stage(bp, after.as_deref());
+        }
+        EditOp::DeleteStage(stage) => {
+            if bp.stages.contains_key(&stage) {
+                delete_stage(bp, &stage);
+            }
+        }
+        EditOp::RenameStage { from, to } => {
+            if bp.stages.contains_key(&from) {
+                // Refused: nothing changes; the panel says why.
+                let _ = rename_stage(bp, &from, &to);
+            }
+        }
+        // The worker or job a stage has already: nothing to refit (doing
+        // it again would rewrite its routes).
+        EditOp::Worker { stage, worker } => {
+            let app = bp.stage(&stage).is_some_and(|st| bp.is_foreman(st));
+            if app != (worker == Worker::App) {
+                set_worker(bp, &stage, worker);
+            }
+        }
+        EditOp::Job { stage, job } => {
+            if bp
+                .stage(&stage)
+                .is_some_and(|st| bp.is_foreman(st) && st.does.unwrap_or(ForemanJob::Deliver) != job)
+            {
+                set_job(bp, &stage, job);
+            }
+        }
+        op => {
+            let stage_name = match &op {
+                EditOp::About { stage, .. }
+                | EditOp::Agent { stage, .. }
+                | EditOp::Model { stage, .. }
+                | EditOp::Effort { stage, .. }
+                | EditOp::Approval { stage, .. }
+                | EditOp::MaxRounds { stage, .. }
+                | EditOp::AddField { stage, .. }
+                | EditOp::RemoveField { stage, .. }
+                | EditOp::FieldName { stage, .. }
+                | EditOp::FieldDescription { stage, .. }
+                | EditOp::Prompt { stage, .. }
+                | EditOp::AddRoute { stage }
+                | EditOp::RemoveRoute { stage, .. }
+                | EditOp::RouteTarget { stage, .. }
+                | EditOp::RouteWhen { stage, .. } => stage.clone(),
+                _ => return false,
+            };
+            let Some(st) = bp.stages.get_mut(&stage_name) else {
+                return false;
+            };
+            match op {
+                EditOp::About { text, .. } => {
+                    st.about = (!text.trim().is_empty()).then_some(text);
+                }
+                EditOp::Agent { agent, .. } => st.agent = agent,
+                EditOp::Model { text, .. } => st.model = optional(&text),
+                EditOp::Effort { effort, .. } => st.effort = effort,
+                EditOp::Approval { on, .. } => st.approval = on,
+                EditOp::MaxRounds { rounds, .. } => st.max_rounds = rounds,
+                EditOp::AddField { side, .. } => {
+                    let list = fields(st, side);
+                    let name = (1..)
+                        .map(|n| format!("field_{n}"))
+                        .find(|n| !list.iter().any(|f| f.name == *n))
+                        .expect("unbounded range");
+                    list.push(::factory::Field {
+                        name,
+                        description: String::new(),
+                    });
+                }
+                EditOp::RemoveField { side, index, .. } => {
+                    let list = fields(st, side);
+                    if index < list.len() {
+                        list.remove(index);
+                    }
+                }
+                EditOp::FieldName {
+                    side, index, text, ..
+                } => {
+                    if let Some(f) = fields(st, side).get_mut(index) {
+                        f.name = text.trim().to_string();
+                    }
+                }
+                EditOp::FieldDescription {
+                    side, index, text, ..
+                } => {
+                    if let Some(f) = fields(st, side).get_mut(index) {
+                        f.description = text.trim().to_string();
+                    }
+                }
+                EditOp::Prompt { text, .. } => st.prompt = text,
+                EditOp::AddRoute { .. } => st.to.push(::factory::Route {
+                    stage: ::factory::END.to_string(),
+                    when: None,
+                }),
+                EditOp::RemoveRoute { index, .. } => {
+                    if index < st.to.len() {
+                        st.to.remove(index);
+                    }
+                }
+                EditOp::RouteTarget { index, target, .. } => {
+                    if let Some(r) = st.to.get_mut(index) {
+                        r.stage = target;
+                    }
+                }
+                EditOp::RouteWhen { index, text, .. } => {
+                    if let Some(r) = st.to.get_mut(index) {
+                        r.when = optional(&text);
+                    }
+                }
+                _ => {}
+            }
+        }
+    }
+    let changed = edit.bp != before;
+    if changed {
+        edit.dirty = true;
+    }
+    changed
+}
+
+/// Keep `edit` as its workflow's draft, on the files it was opened from.
+pub(crate) fn keep_draft(data_dir: &Path, edit: &Edit) {
+    let draft = Draft {
+        base_hash: edit.opened_hash,
+        blueprint: edit.bp.clone(),
+    };
+    if let Err(e) = save_draft(data_dir, &edit.folder_key, &draft) {
+        log::warn!("could not keep the draft of ‘{}’: {e}", edit.bp.name);
+    }
+}
+
+/// Drop `edit`'s draft, so reopening its workflow shows the saved files.
+pub(crate) fn discard_draft(data_dir: &Path, edit: &Edit) {
+    if let Err(e) = clear_draft(data_dir, &edit.folder_key) {
+        log::warn!("could not drop the draft of ‘{}’: {e}", edit.bp.name);
+    }
+}
+
+/// What **Save** came to.
+#[derive(Debug)]
+pub(crate) enum SaveOutcome {
+    Saved,
+    /// The files are not the ones the edit was opened from (edited by hand,
+    /// gone, or unreadable when opened): ask before overwriting them.
+    AskOverwrite,
+    Failed(String),
+}
+
+/// Save `edit` over the workflow at `origin`. Without `overwrite`, only
+/// over the files it was opened from; with it, over whatever is there now
+/// (or afresh, when nothing is).
+pub(crate) fn save_edit(origin: &Origin, edit: &Edit, overwrite: bool) -> SaveOutcome {
+    let opened = if overwrite {
+        let dir = match origin {
+            Origin::Folder(dir) | Origin::Legacy(dir) => dir,
+            Origin::Builtin => {
+                return SaveOutcome::Failed("a built-in workflow is never written".into());
+            }
+        };
+        match read_folder(dir) {
+            Ok(current) => Some(content_hash(&current)),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => None,
+            Err(e) => return SaveOutcome::Failed(e.to_string()),
+        }
+    } else {
+        edit.opened_hash
+    };
+    match save_folder(origin, &edit.bp.to_folder(), opened) {
+        Ok(_) => SaveOutcome::Saved,
+        Err(SaveError::ChangedOnDisk) => SaveOutcome::AskOverwrite,
+        // Opened without a hash: the save only creates, and the files are there.
+        Err(SaveError::Io(e)) if e.kind() == std::io::ErrorKind::AlreadyExists && !overwrite => {
+            SaveOutcome::AskOverwrite
+        }
+        Err(e) => SaveOutcome::Failed(e.to_string()),
+    }
+}
+
+/// The question Save asks when the files changed since they were opened.
+pub(crate) const OVERWRITE_QUESTION: &str =
+    "The file changed on disk since you opened it. Overwrite it?";
+
+/// The question Delete asks.
+pub(crate) fn delete_question(name: &str) -> String {
+    format!("Delete ‘{name}’? Runs that used it keep their own copy.")
+}
+
+/// The agent choices, as the file writes them: `None` = the task's agent.
+pub(crate) const AGENT_CHOICES: [Option<&str>; 5] = [None, Some("claude-code"), Some("codex"), Some("pi"), Some("other")];
+
+pub(crate) fn agent_label(agent: Option<&str>) -> String {
+    match agent {
+        None => "Task's agent".into(),
+        Some("claude-code") => "Claude Code".into(),
+        Some("codex") => "Codex".into(),
+        Some("pi") => "Pi".into(),
+        Some("other") => "Other agent".into(),
+        Some(other) => other.to_string(),
+    }
+}
+
+pub(crate) const JOB_CHOICES: [ForemanJob; 3] = [ForemanJob::Deliver, ForemanJob::OpenPr, ForemanJob::WatchCi];
+
+pub(crate) fn job_label(job: ForemanJob) -> &'static str {
+    match job {
+        ForemanJob::Deliver => "Deliver",
+        ForemanJob::OpenPr => "Open PR",
+        ForemanJob::WatchCi => "Watch CI",
+    }
+}
+
+pub(crate) fn effort_label(effort: Option<&str>) -> String {
+    effort.unwrap_or("Default").to_string()
+}
+
+/// The efforts `st` may pick: Default, its agent's levels, and its own
+/// value when that is none of them (a hand-written file), kept as it is.
+pub(crate) fn effort_choices(st: &::factory::Stage) -> Vec<Option<String>> {
+    let mut choices: Vec<Option<String>> = std::iter::once(None)
+        .chain(effort_levels(st.agent.as_deref()).into_iter().map(|e| Some(e.to_string())))
+        .collect();
+    if let Some(e) = &st.effort
+        && !choices.contains(&Some(e.clone()))
+    {
+        choices.push(Some(e.clone()));
+    }
+    choices
+}
+
+/// Whether `name` is a field name the file reads back as one: `[a-z_]`
+/// then `[a-z0-9_]*` (the loader's own rule; a later line with any other
+/// name is read as the line above's description).
+pub(crate) fn is_field_name(name: &str) -> bool {
+    let mut chars = name.chars();
+    chars
+        .next()
+        .is_some_and(|c| c.is_ascii_lowercase() || c == '_')
+        && chars.all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == '_')
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::workspace::factory::load_workflows;
+
+    fn named(name: &str) -> Blueprint {
+        let mut bp = Blueprint::builtin_named("Request to Ready PR").unwrap();
+        bp.name = name.to_string();
+        bp
+    }
+
+    #[test]
+    fn a_draft_opens_as_unsaved() {
+        let saved_bp = named("Mine");
+        let saved = saved_bp.to_folder();
+        let mut changed = saved_bp.clone();
+        changed.stages.get_mut("self_review").unwrap().effort = Some("xhigh".into());
+        let draft = Draft {
+            base_hash: Some(41),
+            blueprint: changed.clone(),
+        };
+
+        let e = open_edit("mine".into(), &saved_bp, Some(&saved), Some(&draft));
+        assert_eq!(e.bp, changed);
+        assert!(e.dirty);
+        assert_eq!(e.folder_key, "mine");
+        assert_eq!(
+            e.opened_hash,
+            Some(41),
+            "the files the draft was based on, so a hand edit since shows on Save"
+        );
+
+        let e = open_edit("mine".into(), &saved_bp, Some(&saved), None);
+        assert_eq!(e.bp, saved_bp);
+        assert!(!e.dirty);
+        assert_eq!(e.opened_hash, Some(content_hash(&saved)));
+
+        // A draft of a workflow that would not load opens as it is.
+        let mut broken = saved_bp.clone();
+        broken.name = String::new();
+        broken.stages.get_mut("triage").unwrap().to.clear();
+        let draft = Draft {
+            base_hash: None,
+            blueprint: broken.clone(),
+        };
+        let e = open_edit("mine".into(), &saved_bp, Some(&saved), Some(&draft));
+        assert_eq!(e.bp, broken);
+        assert!(e.dirty);
+        assert_eq!(e.opened_hash, None);
+
+        // A draft equal to the saved workflow has nothing unsaved.
+        let same = Draft {
+            base_hash: Some(41),
+            blueprint: saved_bp.clone(),
+        };
+        let e = open_edit("mine".into(), &saved_bp, Some(&saved), Some(&same));
+        assert_eq!(e.bp, saved_bp);
+        assert!(!e.dirty);
+        assert_eq!(e.opened_hash, Some(content_hash(&saved)));
+
+        // Files that cannot be read as a folder: the loaded workflow, no hash.
+        let e = open_edit(".legacy-blueprint".into(), &saved_bp, None, None);
+        assert_eq!(e.bp, saved_bp);
+        assert_eq!(e.opened_hash, None);
+        assert!(!e.dirty);
+    }
+
+    /// `bp` saved as your workflow `folder` under `data`, as the list loads it.
+    fn saved_as(data: &std::path::Path, folder: &str, bp: &Blueprint) -> WorkflowSource {
+        let dir = data.join("factory").join("workflows").join(folder);
+        crate::workspace::workflow_store::save_folder(&Origin::Folder(dir.clone()), &bp.to_folder(), None)
+            .unwrap();
+        load_workflows(data)
+            .into_iter()
+            .find(|s| s.origin == Origin::Folder(dir.clone()))
+            .unwrap()
+    }
+
+    fn stage<'a>(e: &'a Edit, name: &str) -> &'a ::factory::Stage {
+        e.bp.stage(name).unwrap()
+    }
+
+    #[test]
+    fn editing_a_field_marks_dirty_and_writes_a_draft() {
+        let data = tempfile::tempdir().unwrap();
+        let source = saved_as(data.path(), "mine", &named("Mine"));
+        let mut e = open_source(data.path(), &source).unwrap();
+        assert!(!e.dirty);
+        let s = |n: &str| n.to_string();
+
+        // What an editor holds already changes nothing, so making or
+        // filling the panel's editors never marks the workflow dirty.
+        let about = stage(&e, "implement").about.clone().unwrap();
+        let prompt = stage(&e, "implement").prompt.clone();
+        for op in [
+            EditOp::Name(s("Mine ")),
+            EditOp::RenameStage { from: s("implement"), to: s("implement") },
+            EditOp::About { stage: s("implement"), text: about },
+            EditOp::About { stage: s("handoff"), text: s("Done by openOrchestra itself: marks the pull request ready for review once the checks are green, or reports the answer.") },
+            EditOp::Model { stage: s("implement"), text: s("  ") },
+            EditOp::Effort { stage: s("self_review"), effort: Some(s("high")) },
+            EditOp::MaxRounds { stage: s("ci_fixes"), rounds: Some(3) },
+            EditOp::MaxRounds { stage: s("implement"), rounds: None },
+            EditOp::Prompt { stage: s("implement"), text: prompt },
+            EditOp::Approval { stage: s("spec"), on: true },
+            EditOp::RouteWhen { stage: s("monitor_ci"), index: 0, text: s("green") },
+            EditOp::RouteWhen { stage: s("implement"), index: 0, text: s(" ") },
+            EditOp::Start(s("triage")),
+            EditOp::Start(s("nowhere")),
+            EditOp::FieldName { stage: s("triage"), side: Side::Inputs, index: 0, text: s("request") },
+            EditOp::RemoveRoute { stage: s("implement"), index: 5 },
+            // Picking the worker or job a stage has already leaves its
+            // routes alone (a fresh job refits them).
+            EditOp::Worker { stage: s("monitor_ci"), worker: Worker::App },
+            EditOp::Worker { stage: s("implement"), worker: Worker::Agent },
+            EditOp::Job { stage: s("monitor_ci"), job: ForemanJob::WatchCi },
+            EditOp::Job { stage: s("handoff"), job: ForemanJob::Deliver },
+            EditOp::Job { stage: s("implement"), job: ForemanJob::Deliver },
+        ] {
+            assert!(!apply_edit(&mut e, op.clone()), "{op:?}");
+        }
+        assert!(!e.dirty);
+        assert!(load_draft(data.path(), "mine").is_none());
+
+        // A change marks it dirty, and its draft keeps the files' hash.
+        assert!(apply_edit(
+            &mut e,
+            EditOp::Effort { stage: s("self_review"), effort: Some(s("xhigh")) }
+        ));
+        assert!(e.dirty);
+        keep_draft(data.path(), &e);
+        let draft = load_draft(data.path(), "mine").unwrap();
+        assert_eq!(draft.blueprint, e.bp);
+        assert_eq!(draft.base_hash, e.opened_hash);
+        assert!(e.opened_hash.is_some());
+        // Reopening shows it, unsaved.
+        let again = open_source(data.path(), &source).unwrap();
+        assert!(again.dirty);
+        assert_eq!(again.bp, e.bp);
+
+        // Each field lands where the file keeps it.
+        assert!(apply_edit(&mut e, EditOp::Name(s("  Mine 2 "))));
+        assert_eq!(e.bp.name, "Mine 2");
+        assert!(apply_edit(&mut e, EditOp::Model { stage: s("implement"), text: s(" opus ") }));
+        assert_eq!(stage(&e, "implement").model.as_deref(), Some("opus"));
+        assert!(apply_edit(&mut e, EditOp::Model { stage: s("implement"), text: s("") }));
+        assert_eq!(stage(&e, "implement").model, None);
+        assert!(apply_edit(&mut e, EditOp::About { stage: s("implement"), text: s(" ") }));
+        assert_eq!(stage(&e, "implement").about, None);
+        assert!(apply_edit(&mut e, EditOp::Agent { stage: s("self_review"), agent: Some(s("codex")) }));
+        assert_eq!(stage(&e, "self_review").agent.as_deref(), Some("codex"));
+        assert_eq!(stage(&e, "self_review").effort.as_deref(), Some("xhigh"), "kept");
+        assert!(apply_edit(&mut e, EditOp::Effort { stage: s("self_review"), effort: None }));
+        assert_eq!(stage(&e, "self_review").effort, None);
+        assert!(apply_edit(&mut e, EditOp::Approval { stage: s("implement"), on: true }));
+        assert!(stage(&e, "implement").approval);
+        assert!(apply_edit(&mut e, EditOp::MaxRounds { stage: s("implement"), rounds: Some(4) }));
+        assert_eq!(stage(&e, "implement").max_rounds, Some(4));
+        assert!(apply_edit(&mut e, EditOp::Prompt { stage: s("implement"), text: s("Do it.\n") }));
+        assert_eq!(stage(&e, "implement").prompt, "Do it.\n");
+
+        // Inputs and outputs: a new row gets a name the file can hold.
+        let inputs = stage(&e, "triage").inputs.len();
+        assert!(apply_edit(&mut e, EditOp::AddField { stage: s("triage"), side: Side::Inputs }));
+        assert!(apply_edit(&mut e, EditOp::AddField { stage: s("triage"), side: Side::Inputs }));
+        let names: Vec<&str> = stage(&e, "triage").inputs[inputs..].iter().map(|f| f.name.as_str()).collect();
+        assert_eq!(names, ["field_1", "field_2"]);
+        assert!(apply_edit(&mut e, EditOp::FieldName { stage: s("triage"), side: Side::Inputs, index: inputs, text: s(" notes ") }));
+        assert!(apply_edit(&mut e, EditOp::FieldDescription { stage: s("triage"), side: Side::Inputs, index: inputs, text: s(" what to keep in mind ") }));
+        assert_eq!(stage(&e, "triage").inputs[inputs].name, "notes");
+        assert_eq!(stage(&e, "triage").inputs[inputs].description, "what to keep in mind");
+        assert!(apply_edit(&mut e, EditOp::RemoveField { stage: s("triage"), side: Side::Inputs, index: inputs + 1 }));
+        assert_eq!(stage(&e, "triage").inputs.len(), inputs + 1);
+        assert!(apply_edit(&mut e, EditOp::AddField { stage: s("triage"), side: Side::Outputs }));
+        assert_eq!(stage(&e, "triage").outputs.last().unwrap().name, "field_1");
+
+        // Routes.
+        assert!(apply_edit(&mut e, EditOp::AddRoute { stage: s("implement") }));
+        let last = stage(&e, "implement").to.len() - 1;
+        assert_eq!(stage(&e, "implement").to[last].stage, "end");
+        assert!(apply_edit(&mut e, EditOp::RouteTarget { stage: s("implement"), index: last, target: s("handoff") }));
+        assert!(apply_edit(&mut e, EditOp::RouteWhen { stage: s("implement"), index: last, text: s(" in a hurry ") }));
+        assert_eq!(
+            stage(&e, "implement").to[last],
+            ::factory::Route { stage: s("handoff"), when: Some(s("in a hurry")) }
+        );
+        assert!(apply_edit(&mut e, EditOp::RemoveRoute { stage: s("implement"), index: last }));
+        assert_eq!(stage(&e, "implement").to.len(), last);
+
+        // Stages, through the factory's own operations.
+        assert!(apply_edit(&mut e, EditOp::RenameStage { from: s("self_review"), to: s("check") }));
+        assert!(e.bp.stage("self_review").is_none());
+        assert!(stage(&e, "implement").to.iter().any(|r| r.stage == "check"));
+        assert!(!apply_edit(&mut e, EditOp::RenameStage { from: s("check"), to: s("end") }));
+        assert!(!apply_edit(&mut e, EditOp::RenameStage { from: s("check"), to: s("Triage") }));
+        assert!(apply_edit(&mut e, EditOp::Worker { stage: s("check"), worker: Worker::App }));
+        assert!(e.bp.is_foreman(stage(&e, "check")));
+        assert_eq!(stage(&e, "check").agent, None);
+        assert!(apply_edit(&mut e, EditOp::Job { stage: s("check"), job: ForemanJob::WatchCi }));
+        assert_eq!(stage(&e, "check").does, Some(ForemanJob::WatchCi));
+        assert!(apply_edit(&mut e, EditOp::Worker { stage: s("check"), worker: Worker::Agent }));
+        assert_eq!(stage(&e, "check").does, None);
+        assert!(apply_edit(&mut e, EditOp::AddStage { after: Some(s("check")) }));
+        assert!(e.bp.stage("stage_1").is_some());
+        assert!(apply_edit(&mut e, EditOp::DeleteStage(s("triage"))));
+        assert!(e.bp.stage("triage").is_none());
+        assert_ne!(e.bp.start, "triage", "the start moved on");
+        assert!(apply_edit(&mut e, EditOp::Start(s("implement"))));
+        assert_eq!(e.bp.start, "implement");
+    }
+
+    #[test]
+    fn discard_restores_the_saved_workflow() {
+        let data = tempfile::tempdir().unwrap();
+        let saved = named("Mine");
+        let source = saved_as(data.path(), "mine", &saved);
+        let mut e = open_source(data.path(), &source).unwrap();
+        assert!(apply_edit(&mut e, EditOp::DeleteStage("spec".into())));
+        keep_draft(data.path(), &e);
+        assert!(open_source(data.path(), &source).unwrap().dirty);
+
+        discard_draft(data.path(), &e);
+        assert!(load_draft(data.path(), "mine").is_none());
+        let back = open_source(data.path(), &source).unwrap();
+        assert!(!back.dirty);
+        assert_eq!(back.bp, saved);
+        assert_eq!(back.opened_hash, e.opened_hash);
+        // Nothing on disk changed.
+        let dir = data.path().join("factory/workflows/mine");
+        assert_eq!(Blueprint::from_folder(&read_folder(&dir).unwrap()).unwrap(), saved);
+    }
+
+    #[test]
+    fn changed_on_disk_asks_before_overwriting() {
+        let data = tempfile::tempdir().unwrap();
+        let source = saved_as(data.path(), "mine", &named("Mine"));
+        let dir = data.path().join("factory/workflows/mine");
+        let mut e = open_source(data.path(), &source).unwrap();
+        assert!(apply_edit(&mut e, EditOp::Approval { stage: "implement".into(), on: true }));
+
+        // Unchanged on disk: saved, and the edit now stands on what it wrote.
+        assert!(matches!(save_edit(&source.origin, &e, false), SaveOutcome::Saved));
+        let hash = content_hash(&read_folder(&dir).unwrap());
+        assert_ne!(Some(hash), e.opened_hash);
+        e.opened_hash = Some(hash);
+
+        // Edited by hand since: asked, and nothing is written.
+        let by_hand = {
+            let mut bp = e.bp.clone();
+            bp.stages.get_mut("triage").unwrap().about = Some("by hand".into());
+            bp
+        };
+        crate::workspace::workflow_store::save_folder(&source.origin, &by_hand.to_folder(), Some(hash))
+            .unwrap();
+        assert!(apply_edit(&mut e, EditOp::Approval { stage: "triage".into(), on: true }));
+        assert!(matches!(save_edit(&source.origin, &e, false), SaveOutcome::AskOverwrite));
+        assert_eq!(Blueprint::from_folder(&read_folder(&dir).unwrap()).unwrap(), by_hand);
+
+        // Overwrite: what is on disk now is replaced.
+        assert!(matches!(save_edit(&source.origin, &e, true), SaveOutcome::Saved));
+        assert_eq!(Blueprint::from_folder(&read_folder(&dir).unwrap()).unwrap(), e.bp);
+
+        // Files that could not be read when opened ask too, and overwrite.
+        e.opened_hash = None;
+        assert!(matches!(save_edit(&source.origin, &e, false), SaveOutcome::AskOverwrite));
+        assert!(matches!(save_edit(&source.origin, &e, true), SaveOutcome::Saved));
+
+        // Gone from disk: asked, and Overwrite writes it afresh.
+        std::fs::remove_dir_all(&dir).unwrap();
+        e.opened_hash = Some(hash);
+        assert!(matches!(save_edit(&source.origin, &e, false), SaveOutcome::AskOverwrite));
+        assert!(matches!(save_edit(&source.origin, &e, true), SaveOutcome::Saved));
+        assert_eq!(Blueprint::from_folder(&read_folder(&dir).unwrap()).unwrap(), e.bp);
+
+        // A workflow that would not load is never written.
+        let mut bad = e.clone();
+        bad.bp.stages.get_mut("implement").unwrap().to.clear();
+        assert!(matches!(save_edit(&source.origin, &bad, true), SaveOutcome::Failed(_)));
+    }
+
+    #[test]
+    fn effort_choices_keep_a_hand_written_value() {
+        let mut bp = named("Mine");
+        let choices = |bp: &Blueprint| effort_choices(bp.stage("self_review").unwrap());
+        // Other agent: the union, after Default.
+        let c = choices(&bp);
+        assert_eq!(c[0], None);
+        assert_eq!(c.len(), 1 + ::factory::edit::effort_levels(None).len());
+        let st = bp.stages.get_mut("self_review").unwrap();
+        st.agent = Some("claude-code".into());
+        st.effort = Some("turbo".into());
+        let c: Vec<Option<String>> = choices(&bp);
+        let expect: Vec<Option<String>> = std::iter::once(None)
+            .chain(["low", "medium", "high", "xhigh", "max", "turbo"].map(|e| Some(e.to_string())))
+            .collect();
+        assert_eq!(c, expect);
+        assert_eq!(effort_label(None), "Default");
+        assert_eq!(agent_label(Some("other")), "Other agent");
+        assert_eq!(agent_label(None), "Task's agent");
+        assert_eq!(agent_label(Some("claude-code")), "Claude Code");
+        assert_eq!(job_label(ForemanJob::WatchCi), "Watch CI");
+    }
+}
