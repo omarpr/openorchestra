@@ -1082,7 +1082,6 @@ pub(crate) use render::*;
 mod a2a;
 mod factory;
 mod factory_board;
-// Consumed by the CI watch (a later task).
 mod factory_ci;
 mod agent_restart;
 mod coordinator;

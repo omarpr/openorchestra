@@ -1,10 +1,15 @@
 //! The CI watch's decision: given the head commit the factory pushed and what
-//! the forge reports for the PR, wait, call CI green or red, or stop the run.
-//! Pure: no gpui, no clock, no network.
+//! the forge reports for the PR, wait, call CI green or red, or stop the run;
+//! and the outputs and failure report a finished watch records. No gpui and
+//! no clock: the forge is passed in, and the caller times the polls.
 
+use std::collections::{BTreeMap, HashMap};
+use std::path::Path;
 use std::time::Duration;
 
-use forge::{CheckStatus, HeadChecks, PrState};
+use forge::{CheckStatus, Forge, HeadChecks, PrState};
+
+use super::factory::forge_error_text;
 
 /// How long a pushed head may have no checks at all before the PR is taken
 /// to have no CI.
@@ -88,6 +93,104 @@ pub(crate) fn actions_run_id(url: &str) -> Option<u64> {
 pub(crate) fn tail_lines(text: &str, n: usize) -> String {
     let lines: Vec<&str> = text.lines().collect();
     lines[lines.len().saturating_sub(n)..].join("\n")
+}
+
+/// A check's status as the watch's outputs name it.
+fn check_status_name(status: forge::CheckStatus) -> &'static str {
+    match status {
+        forge::CheckStatus::Pass => "pass",
+        forge::CheckStatus::Fail => "fail",
+        forge::CheckStatus::Running => "running",
+        forge::CheckStatus::Skipped => "skipped",
+    }
+}
+
+/// One poll of the CI watch: what the forge reports for the PR at `pr_url`
+/// (its checks, empty when it reported none) and what that means for the
+/// commit `pushed` `since_push` ago. A failed read is waited out (up to
+/// the watch's timeout), except a missing or signed-out `gh`.
+pub(crate) fn ci_poll(
+    forge: &impl Forge,
+    cwd: &Path,
+    pr_url: &str,
+    pushed: &str,
+    since_push: Duration,
+) -> (CiDecision, Vec<forge::CheckDetail>) {
+    match forge.pr_head_checks(cwd, pr_url) {
+        Ok(seen) => {
+            let decision = ci_decision(pushed, seen.as_ref(), since_push);
+            (decision, seen.map(|s| s.checks).unwrap_or_default())
+        }
+        Err(e @ forge::ForgeError::Unavailable) => {
+            (CiDecision::Stop(forge_error_text(&e)), Vec::new())
+        }
+        // Deliberate: a read that keeps failing (gh errors, no network) is
+        // given the whole timeout, then stops the run with the forge's error.
+        Err(e) if since_push >= CI_TIMEOUT => {
+            (CiDecision::Stop(forge_error_text(&e)), Vec::new())
+        }
+        Err(e) => {
+            log::warn!("factory CI watch: could not read the PR's checks: {e}");
+            (CiDecision::Wait, Vec::new())
+        }
+    }
+}
+
+/// The text of a red watch's `ci-failures.md`: each failed check's name,
+/// link and the last 200 lines of its Actions run's failed log (fetched
+/// once per run).
+pub(crate) fn ci_failures_text(forge: &impl Forge, cwd: &Path, checks: &[forge::CheckDetail]) -> String {
+    let mut logs: HashMap<u64, String> = HashMap::new();
+    let mut out = "# CI failures\n".to_string();
+    for check in checks.iter().filter(|c| c.status == forge::CheckStatus::Fail) {
+        let link = check.url.as_deref().unwrap_or("(no link)");
+        let log = match check.url.as_deref().and_then(actions_run_id) {
+            None => "No log: not a GitHub Actions run.".to_string(),
+            Some(id) => logs
+                .entry(id)
+                .or_insert_with(|| match forge.failed_log(cwd, id) {
+                    Ok(log) => format!("```text\n{}\n```", tail_lines(&log, 200)),
+                    Err(e) => format!("No log: {}", forge_error_text(&e)),
+                })
+                .clone(),
+        };
+        out.push_str(&format!("\n## {}\n\n{link}\n\n{log}\n", check.name));
+    }
+    out
+}
+
+/// A watch's outputs: `outcome`, the pushed `commit`, each check's name,
+/// status and link, a red watch's `failures`, and the note of a green
+/// one with no CI.
+pub(crate) fn ci_outputs(
+    outcome: &str,
+    commit: &str,
+    checks: &[forge::CheckDetail],
+    failures: Option<&str>,
+    no_ci: bool,
+) -> BTreeMap<String, serde_json::Value> {
+    let list: Vec<serde_json::Value> = checks
+        .iter()
+        .map(|c| {
+            serde_json::json!({
+                "name": c.name,
+                "status": check_status_name(c.status),
+                "url": c.url,
+            })
+        })
+        .collect();
+    let mut outputs = BTreeMap::from([
+        ("outcome".to_string(), serde_json::json!(outcome)),
+        ("commit".to_string(), serde_json::json!(commit)),
+        ("checks".to_string(), serde_json::Value::Array(list)),
+    ]);
+    if let Some(text) = failures {
+        outputs.insert("failures".to_string(), serde_json::json!(text));
+    }
+    if no_ci {
+        outputs.insert("note".to_string(), serde_json::json!("no CI checks"));
+    }
+    outputs
 }
 
 #[cfg(test)]
@@ -231,5 +334,145 @@ mod tests {
     fn tail_lines_keeps_the_last_n() {
         assert_eq!(tail_lines("a\nb\nc\nd", 2), "c\nd");
         assert_eq!(tail_lines("a\nb", 200), "a\nb");
+    }
+
+    const PR_URL: &str = "https://github.com/o/r/pull/7";
+
+    #[test]
+    fn a_red_poll_lists_every_failed_check_with_its_log() {
+        use forge::{CheckDetail, CheckStatus, HeadChecks, PrState};
+        let run_url = |id: u64| Some(format!("https://github.com/o/r/actions/runs/{id}/job/1"));
+        let checks = vec![
+            CheckDetail { name: "lint".into(), status: CheckStatus::Pass, url: run_url(1) },
+            CheckDetail { name: "test (mac)".into(), status: CheckStatus::Fail, url: run_url(2) },
+            CheckDetail { name: "test (win)".into(), status: CheckStatus::Fail, url: run_url(2) },
+            CheckDetail {
+                name: "deploy".into(),
+                status: CheckStatus::Fail,
+                url: Some("https://ci.example/9".into()),
+            },
+        ];
+        let log: String = (1..=250).map(|n| format!("line {n}\n")).collect();
+        let forge = CiForge {
+            seen: std::sync::Mutex::new(vec![Ok(Some(HeadChecks {
+                head: "abc".into(),
+                state: PrState::Draft,
+                checks: checks.clone(),
+            }))]),
+            log,
+            logs: Default::default(),
+        };
+        let (decision, seen) =
+            ci_poll(&forge, Path::new("/wt"), PR_URL, "abc", Duration::from_secs(60));
+        assert_eq!(decision, CiDecision::Red);
+        assert_eq!(seen, checks);
+        let text = ci_failures_text(&forge, Path::new("/wt"), &seen);
+        // One fetch per Actions run, whatever its number of failed checks.
+        assert_eq!(forge.logs.load(std::sync::atomic::Ordering::SeqCst), 1);
+        assert!(!text.contains("lint"), "{text}");
+        assert!(text.contains("## test (mac)\n\nhttps://github.com/o/r/actions/runs/2/job/1"), "{text}");
+        assert!(text.contains("## test (win)"), "{text}");
+        assert!(text.contains("## deploy\n\nhttps://ci.example/9\n\nNo log: not a GitHub Actions run."), "{text}");
+        assert!(text.contains("line 51\n") && !text.contains("line 50\n"), "{text}");
+        let outputs = ci_outputs("red", "abc", &seen, Some(&text), false);
+        assert_eq!(outputs["outcome"], serde_json::json!("red"));
+        assert_eq!(outputs["commit"], serde_json::json!("abc"));
+        assert_eq!(outputs["failures"], serde_json::json!(text));
+        assert_eq!(
+            outputs["checks"][1],
+            serde_json::json!({"name": "test (mac)", "status": "fail", "url": run_url(2)})
+        );
+        assert!(!outputs.contains_key("note"));
+    }
+
+    #[test]
+    fn a_poll_error_waits_but_a_missing_pr_stops() {
+        let forge = |seen| CiForge {
+            seen: std::sync::Mutex::new(vec![seen]),
+            log: String::new(),
+            logs: Default::default(),
+        };
+        let wt = Path::new("/wt");
+        let failed = || {
+            Err(forge::ForgeError::CommandFailed {
+                message: "gh: timeout".into(),
+            })
+        };
+        let min = Duration::from_secs(60);
+        assert_eq!(ci_poll(&forge(failed()), wt, PR_URL, "abc", min).0, CiDecision::Wait);
+        assert_eq!(
+            ci_poll(&forge(failed()), wt, PR_URL, "abc", 120 * min).0,
+            CiDecision::Stop("gh: timeout".into())
+        );
+        assert_eq!(
+            ci_poll(&forge(Err(forge::ForgeError::Unavailable)), wt, PR_URL, "abc", min).0,
+            CiDecision::Stop("the GitHub CLI (gh) is not installed or not signed in".into())
+        );
+        assert_eq!(
+            ci_poll(&forge(Ok(None)), wt, PR_URL, "abc", min).0,
+            CiDecision::Stop("the PR was closed".into())
+        );
+    }
+
+    #[test]
+    fn a_green_with_no_ci_says_so() {
+        let outputs = ci_outputs("green", "abc", &[], None, true);
+        assert_eq!(outputs["note"], serde_json::json!("no CI checks"));
+        assert_eq!(outputs["checks"], serde_json::json!([]));
+        assert!(!outputs.contains_key("failures"));
+        assert!(!ci_outputs("green", "abc", &[], None, false).contains_key("note"));
+    }
+
+    /// A forge that reports `seen` in turn for the PR's head and `log` for
+    /// every failed log, counting the log fetches.
+    struct CiForge {
+        seen: std::sync::Mutex<Vec<Result<Option<forge::HeadChecks>, forge::ForgeError>>>,
+        log: String,
+        logs: std::sync::atomic::AtomicUsize,
+    }
+
+    impl Forge for CiForge {
+        fn available(&self) -> bool {
+            true
+        }
+
+        fn pr_for_branch(
+            &self,
+            _: &Path,
+            _: &str,
+        ) -> Result<Option<forge::PrInfo>, forge::ForgeError> {
+            panic!("the watch never looks a PR up by branch")
+        }
+
+        fn checks_for_branch(
+            &self,
+            _: &Path,
+            _: &str,
+        ) -> Result<Vec<forge::CheckRun>, forge::ForgeError> {
+            panic!("the watch reads the PR's head checks")
+        }
+
+        fn create_pr(
+            &self,
+            _: &Path,
+            _: &forge::CreatePrRequest,
+        ) -> Result<forge::PrInfo, forge::ForgeError> {
+            panic!("the watch opens no PR")
+        }
+
+        fn pr_head_checks(
+            &self,
+            _: &Path,
+            pr_url: &str,
+        ) -> Result<Option<forge::HeadChecks>, forge::ForgeError> {
+            assert_eq!(pr_url, PR_URL);
+            self.seen.lock().unwrap().pop().expect("an unexpected poll")
+        }
+
+        fn failed_log(&self, _: &Path, run_id: u64) -> Result<String, forge::ForgeError> {
+            assert_eq!(run_id, 2);
+            self.logs.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            Ok(self.log.clone())
+        }
     }
 }
