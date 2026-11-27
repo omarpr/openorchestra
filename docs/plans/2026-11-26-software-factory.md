@@ -314,6 +314,14 @@ WAITING (1)
   just the default one.
 - An answer-only run shows its answer here. Today it appears only in the
   finish notification and is lost when that closes.
+- Stage tabs say what they serve: `triage · codex`, `implement · claude`. A
+  tab whose attempt is over is marked done, and it stops holding the task's
+  waiting pill.
+- **Workflow editor.** The blueprint is edited in the same graph: add or
+  remove stages, draw routes, set approval marks, the worker and each stage's
+  inputs and outputs, and open a stage's prompt. It saves the YAML file the
+  runner already reads, and validates it as the loader does. It reuses the
+  run graph, so it comes after the Factory view.
 
 ### Verification and merge risk
 
@@ -366,9 +374,11 @@ Each one is its own design, plan and PR.
    helper has to get through. Answering a permission prompt by hand is
    allowed here; removing those is milestone 4.
 2. **Approvals and the Factory view.** Approval marks, feedback reruns, the
-   start dialog, stage chips, the run list, and the per-run graph.
+   start dialog, stage chips, the run list, the per-run graph with
+   drill-down into each stage's attempts, and stage-labelled tabs.
    *Done when* a request that needs a spec parks, you approve it from the
    list, and it finishes, with the graph showing the path it took.
+   The workflow editor follows as its own milestone after this one.
 3. **Planner and queue.** The `plan` stage, `split`, child runs in a chain,
    stacked PRs, and the cap on active runs.
    *Done when* a big idea produces a stack of draft PRs and a failed item
