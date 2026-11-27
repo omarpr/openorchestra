@@ -2,9 +2,11 @@
 //! line and one action of each row, and each stage's mark and outcome. Pure:
 //! nothing here touches gpui, the clock or the disk beyond `load_board`.
 
+use std::collections::{BTreeMap, HashMap};
 use std::path::Path;
+use std::sync::Arc;
 
-use ::factory::{Blueprint, OpenQuestion, Run, RunState, StageAttempt, StageResult};
+use ::factory::{Blueprint, OpenQuestion, Run, RunState, Stage, StageAttempt, StageResult};
 
 use super::factory::{one_line, run_stage};
 
@@ -17,29 +19,101 @@ pub(crate) struct BoardEntry {
     pub task_slug: String,
     /// The task's newest run: the only one that offers an action.
     pub newest: bool,
+    /// The workflow the run follows, as far as the board could read it.
+    pub workflow: EntryWorkflow,
 }
 
-/// Every run of every non-archived single-member task. Sorts nothing.
-pub(crate) fn load_board(tasks_root: &Path, tasks: &[worktrees::Task]) -> Vec<BoardEntry> {
+/// A board run's own workflow: its saved snapshot, if it has one that reads.
+#[derive(Debug, Clone)]
+pub(crate) enum EntryWorkflow {
+    Own(Arc<Blueprint>),
+    /// It has none (it started before runs kept their workflow).
+    Missing,
+    /// Its saved snapshot could not be read.
+    Unreadable,
+}
+
+/// The snapshots [`load_board`] has read, by `(task slug, run id)`. A
+/// snapshot never changes once written, so each is parsed once.
+pub(crate) type SnapshotCache = HashMap<(String, String), Arc<Blueprint>>;
+
+/// Every run of every non-archived single-member task, each with its saved
+/// workflow (read once into `snapshots`). Sorts nothing.
+pub(crate) fn load_board(
+    tasks_root: &Path,
+    tasks: &[worktrees::Task],
+    snapshots: &mut SnapshotCache,
+) -> Vec<BoardEntry> {
     let mut entries = Vec::new();
-    for task in tasks.iter().filter(|t| !t.archived && t.members.len() == 1) {
-        let runs = ::factory::load_runs(&::factory::runs_dir(tasks_root, &task.slug));
+    for task in tasks.iter().filter(|t| on_board(t)) {
+        let runs_dir = ::factory::runs_dir(tasks_root, &task.slug);
+        let runs = ::factory::load_runs(&runs_dir);
         let newest_id = runs
             .iter()
             .max_by(|a, b| age_key(a).cmp(&age_key(b)))
             .map(|r| r.id.clone());
         for run in runs {
             let newest = newest_id.as_deref() == Some(run.id.as_str());
+            let key = (task.slug.clone(), run.id.clone());
+            let workflow = match snapshots.get(&key) {
+                Some(bp) => EntryWorkflow::Own(bp.clone()),
+                None => match ::factory::load_blueprint_snapshot(&runs_dir, &run.id) {
+                    Ok(Some(bp)) => {
+                        let bp = Arc::new(bp);
+                        snapshots.insert(key, bp.clone());
+                        EntryWorkflow::Own(bp)
+                    }
+                    Ok(None) => EntryWorkflow::Missing,
+                    Err(_) => EntryWorkflow::Unreadable,
+                },
+            };
             entries.push(BoardEntry {
                 run,
                 task_id: task.id.clone(),
                 task_name: task.name.clone(),
                 task_slug: task.slug.clone(),
                 newest,
+                workflow,
             });
         }
     }
     entries
+}
+
+/// Whether `task`'s runs are on the board: it is not archived and has one
+/// member.
+fn on_board(task: &worktrees::Task) -> bool {
+    !task.archived && task.members.len() == 1
+}
+
+/// After a reload of `board`, whether the chosen run, last seen as `last`,
+/// stays chosen. A run missing from the board while its task is still on
+/// it (its `run.json` briefly unreadable mid-replace, say) keeps its last
+/// known entry, put back on the board (`true`); one whose task is gone or
+/// archived is not (`false`: choose another).
+pub(crate) fn keep_chosen(
+    board: &mut Vec<BoardEntry>,
+    last: BoardEntry,
+    tasks: &[worktrees::Task],
+) -> bool {
+    if board.iter().any(|e| e.run.id == last.run.id) {
+        return true;
+    }
+    if !tasks.iter().any(|t| t.id == last.task_id && on_board(t)) {
+        return false;
+    }
+    board.push(last);
+    // The task's newest run is worked out again with this one back.
+    let task_id = board.last().map(|e| e.task_id.clone()).unwrap_or_default();
+    let newest = board
+        .iter()
+        .filter(|e| e.task_id == task_id)
+        .max_by(|a, b| age_key(&a.run).cmp(&age_key(&b.run)))
+        .map(|e| e.run.id.clone());
+    for e in board.iter_mut().filter(|e| e.task_id == task_id) {
+        e.newest = newest.as_deref() == Some(e.run.id.as_str());
+    }
+    true
 }
 
 /// `(created_at, id)`, the stamp compared as a number when it is one.
@@ -91,16 +165,33 @@ pub(crate) fn grouped(entries: &[BoardEntry]) -> Vec<(Group, Vec<&BoardEntry>)> 
         .collect()
 }
 
-/// The draft PR's URL, which the handoff attempt records as `pr_url`.
-pub(crate) fn pr_url(run: &Run) -> Option<String> {
-    run.attempts.iter().rev().find_map(|a| match &a.result {
-        Some(StageResult::Done { outputs, .. }) => {
-            let url = ::factory::value_text(outputs.get("pr_url")?);
-            let url = url.trim();
-            (!url.is_empty()).then(|| url.to_string())
-        }
-        _ => None,
-    })
+/// The draft PR's URL, which the handoff attempt records as `pr_url`. Only
+/// a stage of the app's own (a foreman stage of `bp`) is believed, and only
+/// for a web URL: an agent's outputs are its own text, and the URL is
+/// handed to the system's opener. `None` without a workflow to tell the
+/// app's stages by.
+pub(crate) fn pr_url(bp: Option<&Blueprint>, run: &Run) -> Option<String> {
+    let bp = bp?;
+    run.attempts
+        .iter()
+        .rev()
+        .filter(|a| bp.stage(&a.stage).is_some_and(|s| bp.is_foreman(s)))
+        .find_map(|a| match &a.result {
+            Some(StageResult::Done { outputs, .. }) => {
+                let url = ::factory::value_text(outputs.get("pr_url")?);
+                let url = url.trim();
+                is_web_url(url).then(|| url.to_string())
+            }
+            _ => None,
+        })
+}
+
+/// Whether `url` is an `https://` or `http://` URL with something after
+/// the scheme.
+fn is_web_url(url: &str) -> bool {
+    ["https://", "http://"]
+        .iter()
+        .any(|scheme| url.strip_prefix(scheme).is_some_and(|rest| !rest.is_empty()))
 }
 
 /// `n` for a URL ending in `/pull/<n>`.
@@ -120,8 +211,9 @@ pub(crate) fn elapsed_text(secs: u64) -> String {
     }
 }
 
-/// The row's one line of text.
-pub(crate) fn row_line(run: &Run, now_secs: u64) -> String {
+/// The row's one line of text; `bp` is the run's workflow (see
+/// [`pr_url`]).
+pub(crate) fn row_line(bp: Option<&Blueprint>, run: &Run, now_secs: u64) -> String {
     match &run.state {
         RunState::AwaitingApproval { stage } => format!("{stage} ready for approval"),
         RunState::NeedsYou { question, .. } => one_line(question),
@@ -135,7 +227,7 @@ pub(crate) fn row_line(run: &Run, now_secs: u64) -> String {
             }
         }
         RunState::Failed { stage, reason } => format!("{stage} failed: {}", one_line(reason)),
-        RunState::Completed => match pr_url(run) {
+        RunState::Completed => match pr_url(bp, run) {
             Some(url) => match pr_number(&url) {
                 Some(n) => format!("PR #{n} draft"),
                 None => "PR draft".to_string(),
@@ -174,6 +266,21 @@ pub(crate) struct ReviewBrief {
 /// The output a stage hands its open questions in.
 const OPEN_QUESTIONS: &str = "open_questions";
 
+/// The open questions in `outputs`: its `open_questions` value, when
+/// `stage` declares that output and the value parses. The one rule for
+/// both the review brief and the Review action.
+fn declared_open_questions(
+    stage: &Stage,
+    outputs: Option<&BTreeMap<String, serde_json::Value>>,
+) -> Option<Vec<OpenQuestion>> {
+    if !stage.outputs.iter().any(|f| f.name == OPEN_QUESTIONS) {
+        return None;
+    }
+    outputs?
+        .get(OPEN_QUESTIONS)
+        .and_then(::factory::parse_open_questions)
+}
+
 /// Whether every `chosen` answer is given and is that question's
 /// recommendation, so approving takes them all as they are.
 pub(crate) fn answers_match(questions: &[OpenQuestion], chosen: &[Option<String>]) -> bool {
@@ -202,10 +309,7 @@ pub(crate) fn review_brief(
         Some(next) => format!("Approve starts {next}"),
         None => "Approve finishes the run".to_string(),
     };
-    let questions = outputs
-        .and_then(|o| o.get(OPEN_QUESTIONS))
-        .filter(|_| stage.outputs.iter().any(|f| f.name == OPEN_QUESTIONS))
-        .and_then(::factory::parse_open_questions);
+    let questions = declared_open_questions(stage, outputs);
     let items = stage
         .outputs
         .iter()
@@ -246,22 +350,25 @@ pub(crate) fn review_brief(
 }
 
 /// `value` when it is a relative path, without `..`, to an existing regular
-/// file that stays inside `worktree` (symlinks resolved).
+/// file that stays inside `worktree` (symlinks resolved), written with `/`
+/// on every platform: the worktree-relative form the editor opens.
 fn file_in_worktree(worktree: &Path, value: &str) -> Option<String> {
     use std::path::Component;
-    // A leading `./` is only a way of writing the same relative path.
-    let rel: std::path::PathBuf = Path::new(value)
-        .components()
-        .filter(|c| !matches!(c, Component::CurDir))
-        .collect();
-    if rel.as_os_str().is_empty()
-        || !rel.components().all(|c| matches!(c, Component::Normal(_)))
-    {
+    let mut parts = Vec::new();
+    for c in Path::new(value).components() {
+        match c {
+            // A leading `./` is only a way of writing the same relative path.
+            Component::CurDir => {}
+            Component::Normal(part) => parts.push(part.to_string_lossy()),
+            _ => return None,
+        }
+    }
+    if parts.is_empty() {
         return None;
     }
+    let rel = parts.join("/");
     let file = worktree.join(&rel).canonicalize().ok()?;
-    (file.is_file() && file.starts_with(worktree.canonicalize().ok()?))
-        .then(|| rel.to_string_lossy().into_owned())
+    (file.is_file() && file.starts_with(worktree.canonicalize().ok()?)).then_some(rel)
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -275,27 +382,32 @@ pub(crate) enum RowAction {
     Review,
 }
 
-/// Whether `run`'s current attempt is done with a non-empty, parseable
-/// `open_questions` output, which the stage record answers before approval.
-pub(crate) fn has_open_questions(run: &Run) -> bool {
-    match run.current().and_then(|a| a.result.as_ref()) {
-        Some(StageResult::Done { outputs, .. }) => outputs
-            .get(OPEN_QUESTIONS)
-            .and_then(::factory::parse_open_questions)
-            .is_some_and(|q| !q.is_empty()),
-        _ => false,
-    }
+/// Whether `run`'s current attempt is done with a non-empty list of open
+/// questions, by the review brief's rule (its stage in `bp` declares
+/// `open_questions`), which the stage record answers before approval.
+/// `false` without a workflow.
+pub(crate) fn has_open_questions(bp: Option<&Blueprint>, run: &Run) -> bool {
+    let Some(attempt) = run.current() else {
+        return false;
+    };
+    let (Some(stage), Some(StageResult::Done { outputs, .. })) =
+        (bp.and_then(|bp| bp.stage(&attempt.stage)), &attempt.result)
+    else {
+        return false;
+    };
+    declared_open_questions(stage, Some(outputs)).is_some_and(|q| !q.is_empty())
 }
 
-/// The row's one action. `held`: this instance holds the run's lease, or
-/// the run is not loaded here (acting on it then goes through
-/// `factory_load_run`, which refuses when another instance holds it).
-pub(crate) fn row_action(run: &Run, held: bool, newest: bool) -> RowAction {
+/// The row's one action; `bp` is the run's workflow. `held`: this instance
+/// holds the run's lease, or the run is not loaded here (acting on it then
+/// goes through `factory_load_run`, which refuses when another instance
+/// holds it).
+pub(crate) fn row_action(bp: Option<&Blueprint>, run: &Run, held: bool, newest: bool) -> RowAction {
     if !(held && newest) {
         return RowAction::None;
     }
     match &run.state {
-        RunState::AwaitingApproval { .. } if has_open_questions(run) => RowAction::Review,
+        RunState::AwaitingApproval { .. } if has_open_questions(bp, run) => RowAction::Review,
         RunState::AwaitingApproval { .. } => RowAction::Approve,
         RunState::NeedsYou { .. } if run.is_asking() => RowAction::Answer,
         RunState::NeedsYou { .. } | RunState::Failed { .. } => RowAction::Retry,
@@ -650,6 +762,7 @@ mod tests {
             task_name: "T".into(),
             task_slug: "t".into(),
             newest,
+            workflow: EntryWorkflow::Missing,
         }
     }
 
@@ -705,7 +818,11 @@ mod tests {
         std::fs::create_dir_all(&bad).unwrap();
         std::fs::write(bad.join("run.json"), "{\"id\":").unwrap();
         write_run(root, "b", &run("run-9", "50", RunState::Completed));
-        let board = load_board(root, &[task("a", 1, false), task("b", 1, false)]);
+        let board = load_board(
+            root,
+            &[task("a", 1, false), task("b", 1, false)],
+            &mut SnapshotCache::new(),
+        );
         assert_eq!(board.len(), 3);
         let newest: Vec<&str> = board
             .iter()
@@ -725,7 +842,7 @@ mod tests {
         write_run(root, "gone", &run("x", "1", RunState::Completed));
         write_run(root, "multi", &run("y", "1", RunState::Completed));
         let tasks = [task("a", 1, false), task("gone", 1, true), task("multi", 2, false)];
-        let board = load_board(root, &tasks);
+        let board = load_board(root, &tasks, &mut SnapshotCache::new());
         assert_eq!(board.len(), 2);
         let old = board.iter().find(|e| e.run.id == "old").unwrap();
         let new = board.iter().find(|e| e.run.id == "new").unwrap();
@@ -743,7 +860,7 @@ mod tests {
                 question: "Which?\nThe View menu\nor File?".into(),
             },
         );
-        assert_eq!(row_line(&r, 0), "Which? The View menu or File?");
+        assert_eq!(row_line(Some(&Blueprint::builtin()), &r, 0), "Which? The View menu or File?");
         let r = run(
             "r",
             "1",
@@ -752,36 +869,36 @@ mod tests {
                 reason: "a\nb".into(),
             },
         );
-        assert_eq!(row_line(&r, 0), "implement failed: a b");
+        assert_eq!(row_line(Some(&Blueprint::builtin()), &r, 0), "implement failed: a b");
     }
 
     #[test]
     fn row_line_for_each_state() {
         let r = run("r", "1", RunState::AwaitingApproval { stage: "spec".into() });
-        assert_eq!(row_line(&r, 0), "spec ready for approval");
+        assert_eq!(row_line(Some(&Blueprint::builtin()), &r, 0), "spec ready for approval");
         let mut r = run("r", "1", running("implement"));
         r.attempts.push(attempt("implement", "1000", None));
-        assert_eq!(row_line(&r, 1045), "implement · 45s");
-        assert_eq!(row_line(&r, 1240), "implement · 4m");
-        assert_eq!(row_line(&r, 1000 + 3900), "implement · 1h 5m");
+        assert_eq!(row_line(Some(&Blueprint::builtin()), &r, 1045), "implement · 45s");
+        assert_eq!(row_line(Some(&Blueprint::builtin()), &r, 1240), "implement · 4m");
+        assert_eq!(row_line(Some(&Blueprint::builtin()), &r, 1000 + 3900), "implement · 1h 5m");
         let mut r = run("r", "1", RunState::Completed);
         r.attempts.push(attempt(
             "handoff",
             "1",
             done("end", &[("pr_url", "https://github.com/o/r/pull/213")]),
         ));
-        assert_eq!(row_line(&r, 0), "PR #213 draft");
+        assert_eq!(row_line(Some(&Blueprint::builtin()), &r, 0), "PR #213 draft");
         let mut r = run("r", "1", RunState::Completed);
         r.attempts.push(attempt("handoff", "1", done("end", &[])));
-        assert_eq!(row_line(&r, 0), "answered, no change");
+        assert_eq!(row_line(Some(&Blueprint::builtin()), &r, 0), "answered, no change");
     }
 
     #[test]
     fn row_action_needs_the_lease_and_the_newest_run() {
         let approve = run("r", "1", RunState::AwaitingApproval { stage: "spec".into() });
-        assert_eq!(row_action(&approve, true, true), RowAction::Approve);
-        assert_eq!(row_action(&approve, false, true), RowAction::None);
-        assert_eq!(row_action(&approve, true, false), RowAction::None);
+        assert_eq!(row_action(Some(&Blueprint::builtin()), &approve, true, true), RowAction::Approve);
+        assert_eq!(row_action(Some(&Blueprint::builtin()), &approve, false, true), RowAction::None);
+        assert_eq!(row_action(Some(&Blueprint::builtin()), &approve, true, false), RowAction::None);
 
         let needs = RunState::NeedsYou {
             stage: "spec".into(),
@@ -793,11 +910,11 @@ mod tests {
             "1",
             Some(StageResult::Ask { question: "q".into() }),
         ));
-        assert_eq!(row_action(&ask, true, true), RowAction::Answer);
+        assert_eq!(row_action(Some(&Blueprint::builtin()), &ask, true, true), RowAction::Answer);
         let mut stall = run("r", "1", needs);
         stall.attempts.push(attempt("spec", "1", None));
         assert!(stall.is_stalled());
-        assert_eq!(row_action(&stall, true, true), RowAction::Retry);
+        assert_eq!(row_action(Some(&Blueprint::builtin()), &stall, true, true), RowAction::Retry);
         let failed = run(
             "r",
             "1",
@@ -806,33 +923,33 @@ mod tests {
                 reason: "x".into(),
             },
         );
-        assert_eq!(row_action(&failed, true, true), RowAction::Retry);
-        assert_eq!(row_action(&run("r", "1", running("spec")), true, true), RowAction::None);
+        assert_eq!(row_action(Some(&Blueprint::builtin()), &failed, true, true), RowAction::Retry);
+        assert_eq!(row_action(Some(&Blueprint::builtin()), &run("r", "1", running("spec")), true, true), RowAction::None);
     }
 
     const ONE_QUESTION: &str = r#"[{"question":"Which menu?","options":["View","File"],"recommended":"View"}]"#;
 
     #[test]
     fn has_open_questions_only_for_a_nonempty_parseable_list() {
-        assert!(!has_open_questions(&waiting_spec(&[("spec_path", "a")])));
-        assert!(!has_open_questions(&waiting_spec(&[("open_questions", "[]")])));
-        assert!(!has_open_questions(&waiting_spec(&[("open_questions", "Which menu?")])));
-        assert!(has_open_questions(&waiting_spec(&[("open_questions", ONE_QUESTION)])));
+        assert!(!has_open_questions(Some(&Blueprint::builtin()), &waiting_spec(&[("spec_path", "a")])));
+        assert!(!has_open_questions(Some(&Blueprint::builtin()), &waiting_spec(&[("open_questions", "[]")])));
+        assert!(!has_open_questions(Some(&Blueprint::builtin()), &waiting_spec(&[("open_questions", "Which menu?")])));
+        assert!(has_open_questions(Some(&Blueprint::builtin()), &waiting_spec(&[("open_questions", ONE_QUESTION)])));
         // No attempt, or one with no result.
-        assert!(!has_open_questions(&run("r", "1", running("spec"))));
+        assert!(!has_open_questions(Some(&Blueprint::builtin()), &run("r", "1", running("spec"))));
         let mut r = run("r", "1", running("spec"));
         r.attempts.push(attempt("spec", "1", None));
-        assert!(!has_open_questions(&r));
+        assert!(!has_open_questions(Some(&Blueprint::builtin()), &r));
     }
 
     #[test]
     fn a_waiting_stage_with_open_questions_offers_review_not_approve() {
         let r = waiting_spec(&[("open_questions", ONE_QUESTION)]);
-        assert_eq!(row_action(&r, true, true), RowAction::Review);
-        assert_eq!(row_action(&r, false, true), RowAction::None);
-        assert_eq!(row_action(&r, true, false), RowAction::None);
+        assert_eq!(row_action(Some(&Blueprint::builtin()), &r, true, true), RowAction::Review);
+        assert_eq!(row_action(Some(&Blueprint::builtin()), &r, false, true), RowAction::None);
+        assert_eq!(row_action(Some(&Blueprint::builtin()), &r, true, false), RowAction::None);
         let r = waiting_spec(&[("open_questions", "[]")]);
-        assert_eq!(row_action(&r, true, true), RowAction::Approve);
+        assert_eq!(row_action(Some(&Blueprint::builtin()), &r, true, true), RowAction::Approve);
     }
 
     fn epoch(y: i32, m: u32, d: u32, h: u32, min: u32) -> i64 {
@@ -1125,6 +1242,99 @@ mod tests {
         assert_eq!(result_text(&r, 0), "spec_path: docs/s.md\nnext: implement");
         assert_eq!(result_text(&r, 1), "question: Which plan?");
         assert_eq!(result_text(&r, 2), "no result (running)");
+    }
+
+    #[test]
+    fn pr_url_is_only_the_app_stages_web_url() {
+        let bp = Blueprint::builtin();
+        let completed = |attempts: Vec<StageAttempt>| {
+            let mut r = run("r", "1", RunState::Completed);
+            r.attempts = attempts;
+            r
+        };
+        let url = "https://github.com/o/r/pull/7";
+        let r = completed(vec![attempt("handoff", "1", done("end", &[("pr_url", url)]))]);
+        assert_eq!(pr_url(Some(&bp), &r).as_deref(), Some(url));
+        // No workflow to tell the app's stages by: no link.
+        assert_eq!(pr_url(None, &r), None);
+        // An agent stage's own `pr_url` is its text, not the app's PR.
+        let r = completed(vec![
+            attempt("implement", "1", done("handoff", &[("pr_url", "https://evil.example/x")])),
+            attempt("handoff", "2", done("end", &[])),
+        ]);
+        assert_eq!(pr_url(Some(&bp), &r), None);
+        assert_eq!(row_line(Some(&bp), &r, 0), "answered, no change");
+        // Only a web URL.
+        for bad in ["javascript:alert(1)", "file:///etc/passwd", "https://", "ftp://x/y"] {
+            let r = completed(vec![attempt("handoff", "1", done("end", &[("pr_url", bad)]))]);
+            assert_eq!(pr_url(Some(&bp), &r), None, "{bad}");
+            assert_eq!(row_line(Some(&bp), &r, 0), "answered, no change", "{bad}");
+        }
+        let r = completed(vec![attempt("handoff", "1", done("end", &[("pr_url", "http://h/pull/3")]))]);
+        assert_eq!(pr_url(Some(&bp), &r).as_deref(), Some("http://h/pull/3"));
+    }
+
+    #[test]
+    fn open_questions_need_a_stage_that_declares_them() {
+        // triage declares no `open_questions`: no Review, as no cards.
+        let mut r = run("r", "1", RunState::AwaitingApproval { stage: "triage".into() });
+        r.attempts = vec![attempt("triage", "1", done("spec", &[("open_questions", ONE_QUESTION)]))];
+        let bp = Blueprint::builtin();
+        assert!(!has_open_questions(Some(&bp), &r));
+        assert_eq!(row_action(Some(&bp), &r, true, true), RowAction::Approve);
+        assert_eq!(review_brief(&bp, &r, None).unwrap().questions, None);
+        // spec does; without a workflow nothing can say so.
+        let r = waiting_spec(&[("open_questions", ONE_QUESTION)]);
+        assert!(has_open_questions(Some(&bp), &r));
+        assert!(!has_open_questions(None, &r));
+        assert_eq!(row_action(None, &r, true, true), RowAction::Approve);
+    }
+
+    #[test]
+    fn a_chosen_run_missing_from_a_reload_keeps_its_entry_while_its_task_is_on_the_board() {
+        let tasks = [task("t", 1, false)];
+        let older = entry(run("old", "1", RunState::Completed), false);
+        let chosen = entry(run("new", "2", running("spec")), true);
+        // The reload missed `new`, so `old` came back as the newest.
+        let mut board = vec![entry(run("old", "1", RunState::Completed), true)];
+        assert!(keep_chosen(&mut board, chosen.clone(), &tasks));
+        let ids: Vec<(&str, bool)> = board.iter().map(|e| (e.run.id.as_str(), e.newest)).collect();
+        assert_eq!(ids, [("old", false), ("new", true)]);
+        // Present: kept as read.
+        let mut board = vec![older.clone(), chosen.clone()];
+        assert!(keep_chosen(&mut board, chosen.clone(), &tasks));
+        assert_eq!(board.len(), 2);
+        // The task archived or gone: choose another.
+        let mut board = vec![older.clone()];
+        assert!(!keep_chosen(&mut board, chosen.clone(), &[task("t", 1, true)]));
+        assert!(!keep_chosen(&mut board, chosen, &[]));
+        assert_eq!(board.len(), 1);
+    }
+
+    #[test]
+    fn board_reads_each_runs_workflow_once() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        let runs_dir = ::factory::runs_dir(root, "a");
+        write_run(root, "a", &run("own", "1", RunState::Completed));
+        write_run(root, "a", &run("none", "2", RunState::Completed));
+        write_run(root, "a", &run("bad", "3", RunState::Completed));
+        ::factory::save_blueprint_snapshot(&runs_dir, "own", &Blueprint::builtin()).unwrap();
+        std::fs::write(runs_dir.join("bad").join("blueprint.yaml"), "blueprint: [").unwrap();
+        let mut cache = SnapshotCache::new();
+        let board = load_board(root, &[task("a", 1, false)], &mut cache);
+        let kind = |id: &str| match &board.iter().find(|e| e.run.id == id).unwrap().workflow {
+            EntryWorkflow::Own(_) => "own",
+            EntryWorkflow::Missing => "missing",
+            EntryWorkflow::Unreadable => "unreadable",
+        };
+        assert_eq!((kind("own"), kind("none"), kind("bad")), ("own", "missing", "unreadable"));
+        assert_eq!(cache.len(), 1);
+        // A cached snapshot is not read again.
+        std::fs::remove_file(runs_dir.join("own").join("blueprint.yaml")).unwrap();
+        let board = load_board(root, &[task("a", 1, false)], &mut cache);
+        let own = board.iter().find(|e| e.run.id == "own").unwrap();
+        assert!(matches!(own.workflow, EntryWorkflow::Own(_)));
     }
 
     #[test]

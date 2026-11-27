@@ -58,10 +58,10 @@ fn row_time(run: &Run, now_secs: u64, offset_secs: i32) -> String {
 
 /// A list row's one line: [`row_line`], but a running run's names its
 /// stage alone, since the row's time is beside it.
-fn list_row_line(run: &Run, now_secs: u64) -> String {
+fn list_row_line(bp: Option<&::factory::Blueprint>, run: &Run, now_secs: u64) -> String {
     match &run.state {
         RunState::Running { stage } => stage.clone(),
-        _ => row_line(run, now_secs),
+        _ => row_line(bp, run, now_secs),
     }
 }
 
@@ -160,7 +160,8 @@ impl HarnessWorkspace {
             Group::Failed => hx.red,
             Group::Done => hx.tx2,
         };
-        let text = list_row_line(&e.run, now);
+        let bp = self.factory_entry_blueprint(e);
+        let text = list_row_line(bp, &e.run, now);
         let completed = matches!(e.run.state, RunState::Completed);
         let indent = px(DOT + DOT_GAP);
         let line = div()
@@ -169,7 +170,7 @@ impl HarnessWorkspace {
             .text_xs()
             .text_color(color)
             .truncate();
-        let pr = pr_url(&e.run).filter(|_| completed);
+        let pr = pr_url(bp, &e.run).filter(|_| completed);
         let line = match pr {
             Some(url) => {
                 let label = match pr_number(&url) {
@@ -371,10 +372,10 @@ mod tests {
     fn a_running_row_line_names_the_stage_alone() {
         let started = (NOW - 125).to_string();
         let r = run(&started, RunState::Running { stage: "implement".into() }, &[None]);
-        assert_eq!(list_row_line(&r, NOW), "implement");
-        assert_eq!(row_line(&r, NOW), "implement · 2m", "row_line keeps its time");
+        assert_eq!(list_row_line(None, &r, NOW), "implement");
+        assert_eq!(row_line(None, &r, NOW), "implement · 2m", "row_line keeps its time");
         let waiting = run(&started, RunState::AwaitingApproval { stage: "spec".into() }, &[None]);
-        assert_eq!(list_row_line(&waiting, NOW), row_line(&waiting, NOW));
+        assert_eq!(list_row_line(None, &waiting, NOW), row_line(None, &waiting, NOW));
     }
 
     #[test]

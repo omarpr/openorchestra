@@ -14,8 +14,9 @@ impl HarnessWorkspace {
         // Every way the user moves to a task or project (a sidebar row,
         // keyboard switching, a notification, the conductor, a new task)
         // comes through here, and lands on it: an open Factory view closes.
-        // The focus below goes to the newly selected pane.
-        self.factory_view = None;
+        // The focus below goes to the newly selected pane; the view's drafts
+        // wait on the workspace for its next opening.
+        self.take_factory_view(cx);
         self.selection = sel;
         self.menu = None;
         self.tab_context_menu = None;

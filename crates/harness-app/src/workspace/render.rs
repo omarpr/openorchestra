@@ -154,14 +154,23 @@ impl Render for HarnessWorkspace {
                 .on_action(cx.listener(Self::focus_project_search))
                 .on_action(cx.listener(Self::focus_git_tool))
                 .on_action(cx.listener(Self::focus_review_tool))
+                // The tab shortcuts act on what the user sees: with the
+                // Factory view open, ⌘W closes it, and the ones that open or
+                // pick a tab close it first, landing on the task's tabs.
                 .on_action(cx.listener(|ws, _: &crate::NewTerminal, window, cx| {
+                    ws.close_factory_view(window, cx);
                     ws.open_tab(TabKind::Shell, window, cx)
                 }))
                 .on_action(cx.listener(|ws, _: &crate::NewEditor, window, cx| {
+                    ws.close_factory_view(window, cx);
                     ws.open_tab(TabKind::Editor, window, cx)
                 }))
                 .on_action(cx.listener(|ws, _: &crate::CloseTab, window, cx| {
                     log::debug!("CloseTab (root ⌘W)");
+                    if ws.factory_view.is_some() {
+                        ws.close_factory_view(window, cx);
+                        return;
+                    }
                     let Some(r) = ws.resolve() else { return };
                     let Some(active) = ws.panes.get(&r.key).map(|p| p.active) else {
                         return;
@@ -185,38 +194,49 @@ impl Render for HarnessWorkspace {
                     ws.toggle_settings(window, cx);
                 }))
                 .on_action(cx.listener(|ws, _: &crate::ActivateTab1, w, cx| {
+                    ws.close_factory_view(w, cx);
                     ws.activate_tab_at(Some(0), w, cx)
                 }))
                 .on_action(cx.listener(|ws, _: &crate::ActivateTab2, w, cx| {
+                    ws.close_factory_view(w, cx);
                     ws.activate_tab_at(Some(1), w, cx)
                 }))
                 .on_action(cx.listener(|ws, _: &crate::ActivateTab3, w, cx| {
+                    ws.close_factory_view(w, cx);
                     ws.activate_tab_at(Some(2), w, cx)
                 }))
                 .on_action(cx.listener(|ws, _: &crate::ActivateTab4, w, cx| {
+                    ws.close_factory_view(w, cx);
                     ws.activate_tab_at(Some(3), w, cx)
                 }))
                 .on_action(cx.listener(|ws, _: &crate::ActivateTab5, w, cx| {
+                    ws.close_factory_view(w, cx);
                     ws.activate_tab_at(Some(4), w, cx)
                 }))
                 .on_action(cx.listener(|ws, _: &crate::ActivateTab6, w, cx| {
+                    ws.close_factory_view(w, cx);
                     ws.activate_tab_at(Some(5), w, cx)
                 }))
                 .on_action(cx.listener(|ws, _: &crate::ActivateTab7, w, cx| {
+                    ws.close_factory_view(w, cx);
                     ws.activate_tab_at(Some(6), w, cx)
                 }))
                 .on_action(cx.listener(|ws, _: &crate::ActivateTab8, w, cx| {
+                    ws.close_factory_view(w, cx);
                     ws.activate_tab_at(Some(7), w, cx)
                 }))
                 .on_action(cx.listener(|ws, _: &crate::ActivateLastTab, w, cx| {
+                    ws.close_factory_view(w, cx);
                     ws.activate_tab_at(None, w, cx)
                 }))
                 .on_action(cx.listener(|ws, _: &crate::NextTab, w, cx| {
                     cx.stop_propagation();
+                    ws.close_factory_view(w, cx);
                     ws.cycle_tab(true, w, cx);
                 }))
                 .on_action(cx.listener(|ws, _: &crate::PreviousTab, w, cx| {
                     cx.stop_propagation();
+                    ws.close_factory_view(w, cx);
                     ws.cycle_tab(false, w, cx);
                 }))
                 .on_action(cx.listener(|ws, _: &crate::NextWorktree, w, cx| {
@@ -244,6 +264,7 @@ impl Render for HarnessWorkspace {
                     ws.toggle_diff(w, cx);
                 }))
                 .on_action(cx.listener(|ws, _: &crate::NewChat, window, cx| {
+                    ws.close_factory_view(window, cx);
                     ws.open_tab(TabKind::Chat, window, cx)
                 }))
                 // ⌘Q / menu quit routes through the keep-or-close-terminals prompt

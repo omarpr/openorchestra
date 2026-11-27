@@ -15,7 +15,7 @@
 use std::collections::{HashMap, HashSet};
 use std::time::Duration;
 
-use ::factory::{Blueprint, OpenQuestion, ReviewAnswer, RunState, layout, reruns_for};
+use ::factory::{Blueprint, OpenQuestion, ReviewAnswer, Run, RunState, layout, reruns_for};
 
 use super::super::*;
 use super::factory_graph::{GraphGeometry, graph_geometry, paint_edges, with_loose_stages};
@@ -23,8 +23,8 @@ use super::factory_list::{group_color, group_label};
 use crate::workspace::agents::agent_icon;
 use crate::workspace::factory::run_stage;
 use crate::workspace::factory_board::{
-    BoardEntry, CurrentTone, ReviewBrief, RowAction, StageMark, answers_match, display_stamp,
-    factory_summary, group_of, grouped, load_board, local_offset_secs, review_brief, row_action,
+    BoardEntry, CurrentTone, EntryWorkflow, ReviewBrief, RowAction, StageMark, answers_match, display_stamp,
+    factory_summary, group_of, grouped, keep_chosen, load_board, local_offset_secs, review_brief, row_action,
     stage_about, stage_mark, stage_status,
 };
 
@@ -63,14 +63,36 @@ pub(crate) enum Expand {
     Result,
 }
 
+/// Where the workflow a run's graph is drawn from came from.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum WorkflowSource {
+    /// The run's own.
+    Own,
+    /// The app's current one: the run has none of its own.
+    Current,
+    /// The app's current one: the run's own could not be read.
+    Unreadable,
+}
+
+/// The note under the run header about the workflow its graph is drawn
+/// from, if any.
+fn workflow_note(source: WorkflowSource, snapshot_late: bool) -> Option<&'static str> {
+    match source {
+        WorkflowSource::Unreadable => Some("this run's saved workflow could not be read"),
+        _ if snapshot_late => Some("workflow saved when this run was reloaded"),
+        WorkflowSource::Current => Some("drawn from the current workflow"),
+        WorkflowSource::Own => None,
+    }
+}
+
 /// The workflow the chosen run's graph is drawn from, read once per run so
 /// the view's refresh does not parse it again.
 pub(super) struct DrawnWorkflow {
     run_id: String,
     pub(super) blueprint: Blueprint,
-    /// No workflow of the run's own could be read: this is the app's
-    /// current one, read again on every refresh in case the run gets one.
-    pub(super) current: bool,
+    /// Not the run's own (`Current`, `Unreadable`): this is the app's
+    /// current one, taken again on every refresh in case the run's reads.
+    pub(super) source: WorkflowSource,
 }
 
 /// The review brief of the chosen run's stage awaiting approval, with a
@@ -96,6 +118,9 @@ pub(super) struct ReviewAnswers {
     /// Each question's "Other…" box, `None` until it could be made (the
     /// next sync tries again).
     pub(super) other: Vec<Option<Entity<Editor>>>,
+    /// The text each "Other…" box starts with when it is made: a draft
+    /// kept from when the view was last left.
+    other_seed: Vec<String>,
 }
 
 impl ReviewAnswers {
@@ -145,6 +170,92 @@ impl ReviewAnswers {
     }
 }
 
+/// Where a run is, for its drafts: its attempts, the current attempt's
+/// answered questions and its state. A draft written at one point is moot
+/// once the run moves past it (a new attempt, an answer given in place, an
+/// approval).
+type DraftPoint = (usize, usize, RunState);
+
+fn draft_point(run: &Run) -> DraftPoint {
+    let exchanges = run.current().map_or(0, |a| a.exchanges.len());
+    (run.attempts.len(), exchanges, run.state.clone())
+}
+
+/// The answers to a run's open questions as the view held them.
+#[derive(Debug, Clone, PartialEq)]
+pub(crate) struct AnswersDraft {
+    /// The attempt (by index) they answer.
+    attempt: usize,
+    questions: Vec<OpenQuestion>,
+    chosen: Vec<Option<String>>,
+    /// Each "Other…" box's text.
+    other: Vec<String>,
+}
+
+impl AnswersDraft {
+    /// Each question still has its recommendation and no "Other…" text:
+    /// nothing to keep.
+    fn is_default(&self) -> bool {
+        self.other.iter().all(|o| o.trim().is_empty())
+            && self
+                .questions
+                .iter()
+                .zip(&self.chosen)
+                .all(|(q, c)| *c == q.recommended)
+    }
+}
+
+/// What the view held for one run when it was left or another run was
+/// chosen: the feedback and answer boxes' text and the open questions'
+/// answers.
+#[derive(Debug, Clone, PartialEq)]
+pub(crate) struct RunDraft {
+    point: DraftPoint,
+    feedback: String,
+    answer: String,
+    answers: Option<AnswersDraft>,
+}
+
+impl RunDraft {
+    fn is_empty(&self) -> bool {
+        self.feedback.trim().is_empty() && self.answer.trim().is_empty() && self.answers.is_none()
+    }
+}
+
+/// The Factory view's place and drafts, kept on the workspace so they
+/// outlive the view: opening it again (after Open, Tab or a sidebar click)
+/// comes back to the run last chosen with what was typed for it.
+#[derive(Debug, Default)]
+pub(crate) struct FactoryDrafts {
+    /// The run last chosen in the view.
+    last_chosen: Option<String>,
+    runs: HashMap<String, RunDraft>,
+}
+
+impl FactoryDrafts {
+    /// Keep `draft` for run `run_id` (an empty one keeps nothing).
+    fn put(&mut self, run_id: &str, draft: RunDraft) {
+        if draft.is_empty() {
+            self.runs.remove(run_id);
+        } else {
+            self.runs.insert(run_id.to_string(), draft);
+        }
+    }
+
+    /// Run `run`'s draft, taken out; `None` (and it is dropped) once the
+    /// run moved past where it was written.
+    fn take(&mut self, run: &Run) -> Option<RunDraft> {
+        self.runs
+            .remove(&run.id)
+            .filter(|d| d.point == draft_point(run))
+    }
+
+    /// Run `run_id`'s draft was sent or made moot.
+    fn drop_run(&mut self, run_id: &str) {
+        self.runs.remove(run_id);
+    }
+}
+
 pub(crate) struct FactoryView {
     /// The run shown on the right, by id.
     pub chosen: Option<String>,
@@ -166,6 +277,9 @@ pub(crate) struct FactoryView {
     pub(super) review: Option<ReviewView>,
     /// The answers to its open questions, while it waits with some.
     pub(super) answers: Option<ReviewAnswers>,
+    /// The chosen run's kept answers (by its id), for the answers to start
+    /// from when they are next made.
+    restored_answers: Option<(String, AnswersDraft)>,
     /// The chosen run's whole request shows in its header, not just its
     /// start.
     request_expanded: bool,
@@ -182,11 +296,24 @@ pub(crate) struct FactoryView {
 impl FactoryView {
     /// Show run `run_id` (or none) on the right with its current stage's
     /// record open. Moving to another run empties the feedback and answer
-    /// boxes, so a draft typed for one run is never sent to another.
-    fn choose(&mut self, board: &[BoardEntry], run_id: Option<String>, cx: &mut App) {
+    /// boxes, so a draft typed for one run is never sent to another, then
+    /// fills them from that run's kept `draft`.
+    fn choose(
+        &mut self,
+        board: &[BoardEntry],
+        run_id: Option<String>,
+        draft: Option<RunDraft>,
+        cx: &mut App,
+    ) {
         if self.chosen != run_id {
             clear_editor(&self.feedback, cx);
             clear_editor(&self.answer, cx);
+        }
+        self.restored_answers = None;
+        if let (Some(draft), Some(id)) = (draft, run_id.as_ref()) {
+            set_editor_text(&self.feedback, &draft.feedback, cx);
+            set_editor_text(&self.answer, &draft.answer, cx);
+            self.restored_answers = draft.answers.map(|a| (id.clone(), a));
         }
         self.open_stage = run_id
             .as_deref()
@@ -219,9 +346,15 @@ fn request_preview(request: &str) -> (String, bool) {
 
 /// Empty `editor` without a window (its buffer's text is replaced).
 pub(super) fn clear_editor(editor: &Entity<Editor>, cx: &mut App) {
+    set_editor_text(editor, "", cx);
+}
+
+/// Make `editor`'s text `text` without a window (its buffer's text is
+/// replaced).
+fn set_editor_text(editor: &Entity<Editor>, text: &str, cx: &mut App) {
     if let Some(buffer) = editor.read(cx).buffer().read(cx).as_singleton() {
         buffer.update(cx, |b, cx| {
-            b.set_text("", cx);
+            b.set_text(text, cx);
         });
     }
 }
@@ -320,11 +453,14 @@ fn review_editor(text: &str, window: &mut Window, cx: &mut App) -> Entity<Editor
     })
 }
 
-/// An open question's single-line "Other…" box.
-fn other_editor(window: &mut Window, cx: &mut App) -> Entity<Editor> {
+/// An open question's single-line "Other…" box, starting with `text`.
+fn other_editor(text: &str, window: &mut Window, cx: &mut App) -> Entity<Editor> {
     cx.new(|cx| {
         let mut e = Editor::single_line(window, cx);
         e.set_placeholder_text("Other…", window, cx);
+        if !text.is_empty() {
+            e.set_text(text, window, cx);
+        }
         e
     })
 }
@@ -367,6 +503,7 @@ impl HarnessWorkspace {
                 kept_prompts: HashSet::new(),
                 review: None,
                 answers: None,
+                restored_answers: None,
                 request_expanded: false,
                 locked_elsewhere: HashSet::new(),
                 focus: cx.focus_handle(),
@@ -375,19 +512,28 @@ impl HarnessWorkspace {
         }
         self.reload_factory_board(cx);
         let board = &self.factory_board;
-        let Some(view) = self.factory_view.as_mut() else {
-            return;
-        };
         let named = run_id
             .filter(|id| board_entry(board, id).is_some())
             .map(str::to_string);
+        let chosen = self.factory_view.as_ref().and_then(|v| v.chosen.clone());
         if let Some(id) = named {
-            if view.chosen.as_deref() != Some(id.as_str()) {
-                view.choose(board, Some(id), cx);
+            if chosen.as_deref() != Some(id.as_str()) {
+                self.factory_choose(Some(id), cx);
             }
         } else if opening {
-            view.choose(board, first_listed(board), cx);
+            // Back where the view was left, else at the top of the list.
+            let last = self
+                .factory_drafts
+                .last_chosen
+                .clone()
+                .filter(|id| board_entry(board, id).is_some());
+            let first = last.or_else(|| first_listed(board));
+            self.factory_choose(first, cx);
         }
+        let board = &self.factory_board;
+        let Some(view) = self.factory_view.as_mut() else {
+            return;
+        };
         if focus_answer {
             view.open_stage = view
                 .chosen
@@ -424,17 +570,98 @@ impl HarnessWorkspace {
         }
     }
 
-    // Every way out so far selects a task or project, and `select` closes
-    // the view itself; this is for leaving it without moving anywhere.
-    #[allow(dead_code)]
-    /// Close the Factory view; the keyboard goes back to the active pane.
-    /// Nothing happens when it is not open.
+    /// Close the Factory view without moving anywhere (⌘W, or a tab
+    /// shortcut); the keyboard goes back to the active pane. Nothing happens
+    /// when it is not open.
     pub(crate) fn close_factory_view(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        if self.factory_view.take().is_none() {
+        if !self.take_factory_view(cx) {
             return;
         }
         self.focus_active_pane(window, cx);
         cx.notify();
+    }
+
+    /// Drop the Factory view, keeping its chosen run's drafts on the
+    /// workspace for when it opens again: the one way the view goes
+    /// (`select` and [`Self::close_factory_view`]). `false` when it was not
+    /// open.
+    pub(crate) fn take_factory_view(&mut self, cx: &App) -> bool {
+        if self.factory_view.is_none() {
+            return false;
+        }
+        self.stash_factory_draft(cx);
+        self.factory_view = None;
+        true
+    }
+
+    /// Keep what the open view holds for its chosen run (see
+    /// [`FactoryDrafts`]).
+    fn stash_factory_draft(&mut self, cx: &App) {
+        let Some(view) = &self.factory_view else {
+            return;
+        };
+        let Some(e) = view
+            .chosen
+            .as_deref()
+            .and_then(|id| board_entry(&self.factory_board, id))
+        else {
+            return;
+        };
+        let answers = view
+            .answers
+            .as_ref()
+            .filter(|a| a.run_id == e.run.id)
+            .map(|a| AnswersDraft {
+                attempt: a.attempt,
+                questions: a.questions.clone(),
+                chosen: a.chosen.clone(),
+                other: a
+                    .other
+                    .iter()
+                    .enumerate()
+                    .map(|(i, editor)| match editor {
+                        Some(editor) => editor.read(cx).text(cx),
+                        None => a.other_seed.get(i).cloned().unwrap_or_default(),
+                    })
+                    .collect(),
+            })
+            .filter(|a| !a.is_default());
+        let draft = RunDraft {
+            point: draft_point(&e.run),
+            feedback: view.feedback.read(cx).text(cx),
+            answer: view.answer.read(cx).text(cx),
+            answers,
+        };
+        let run_id = e.run.id.clone();
+        self.factory_drafts.put(&run_id, draft);
+    }
+
+    /// Choose run `run_id` (or none) in the open view: what was typed for
+    /// the run chosen until now is kept, and the new one's kept draft, if
+    /// it is still current, fills its boxes.
+    fn factory_choose(&mut self, run_id: Option<String>, cx: &mut App) {
+        let Some(view) = &self.factory_view else {
+            return;
+        };
+        let changing = view.chosen != run_id;
+        if changing {
+            self.stash_factory_draft(cx);
+        }
+        let draft = run_id
+            .as_deref()
+            .and_then(|id| board_entry(&self.factory_board, id))
+            .filter(|_| changing)
+            .and_then(|e| self.factory_drafts.take(&e.run));
+        let Some(view) = self.factory_view.as_mut() else {
+            return;
+        };
+        view.choose(&self.factory_board, run_id, draft, cx);
+        self.factory_drafts.last_chosen = view.chosen.clone();
+    }
+
+    /// Run `run_id`'s draft was sent or acted on: nothing of it is kept.
+    pub(super) fn factory_draft_taken(&mut self, run_id: &str) {
+        self.factory_drafts.drop_run(run_id);
     }
 
     /// Re-read the board from disk and repaint.
@@ -446,18 +673,31 @@ impl HarnessWorkspace {
     /// [`Self::refresh_factory_board`] without the repaint, for callers that
     /// notify themselves: once the workspace is built, after every save of a
     /// run, and on opening the view. In an open view, with no run chosen
-    /// (the board was empty) or the chosen one gone from it (its task was
-    /// archived), the first listed run is chosen.
+    /// (the board was empty) or the chosen one gone with its task (archived,
+    /// say), the first listed run is chosen; a chosen run merely missing
+    /// from this read keeps its last known entry (see [`keep_chosen`]).
     pub(crate) fn reload_factory_board(&mut self, cx: &mut App) {
-        self.factory_board = load_board(&self.data_dir.join("tasks"), self.task_store.tasks());
-        let board = &self.factory_board;
-        if let Some(view) = self.factory_view.as_mut()
-            && view
-                .chosen
-                .as_deref()
-                .is_none_or(|id| board_entry(board, id).is_none())
-        {
-            view.choose(board, first_listed(board), cx);
+        let chosen = self.factory_view.as_ref().and_then(|v| v.chosen.clone());
+        let last = chosen
+            .as_deref()
+            .and_then(|id| board_entry(&self.factory_board, id))
+            .cloned();
+        self.factory_board = load_board(
+            &self.data_dir.join("tasks"),
+            self.task_store.tasks(),
+            &mut self.factory_snapshots,
+        );
+        if self.factory_view.is_some() {
+            let keep = match (chosen.as_deref(), last) {
+                (None, _) => false,
+                (Some(_), Some(last)) => {
+                    keep_chosen(&mut self.factory_board, last, self.task_store.tasks())
+                }
+                (Some(id), None) => board_entry(&self.factory_board, id).is_some(),
+            };
+            if !keep {
+                self.factory_choose(first_listed(&self.factory_board), cx);
+            }
         }
         self.sync_factory_view(None, cx);
     }
@@ -513,17 +753,21 @@ impl HarnessWorkspace {
         let stale = view
             .drawn
             .as_ref()
-            .is_none_or(|d| d.run_id != e.run.id || d.current);
+            .is_none_or(|d| d.run_id != e.run.id || d.source != WorkflowSource::Own);
         let drawn = stale.then(|| {
-            let own = self.factory_run_blueprint(&e.run.id).cloned().or_else(|| {
-                ::factory::load_blueprint_snapshot(&runs_dir, &e.run.id)
-                    .ok()
-                    .flatten()
-            });
+            let current = || self.factory.blueprint.clone();
+            let (source, blueprint) = match self.factory_run_blueprint(&e.run.id) {
+                Some(bp) => (WorkflowSource::Own, bp.clone()),
+                None => match &e.workflow {
+                    EntryWorkflow::Own(bp) => (WorkflowSource::Own, Blueprint::clone(bp)),
+                    EntryWorkflow::Missing => (WorkflowSource::Current, current()),
+                    EntryWorkflow::Unreadable => (WorkflowSource::Unreadable, current()),
+                },
+            };
             DrawnWorkflow {
                 run_id: e.run.id.clone(),
-                current: own.is_none(),
-                blueprint: own.unwrap_or_else(|| self.factory.blueprint.clone()),
+                source,
+                blueprint,
             }
         });
         let kept: HashSet<usize> = e
@@ -617,15 +861,37 @@ impl HarnessWorkspace {
                 let kept = view.answers.take().filter(|a| {
                     a.run_id == run_id && a.attempt == attempt && a.questions == *questions
                 });
-                let mut answers = kept.unwrap_or_else(|| ReviewAnswers {
-                    run_id: run_id.clone(),
-                    attempt,
-                    questions: questions.clone(),
-                    chosen: questions.iter().map(|q| q.recommended.clone()).collect(),
-                    other: vec![None; questions.len()],
+                let mut answers = kept.unwrap_or_else(|| {
+                    // The answers kept from when the view was last left,
+                    // while they are for these questions.
+                    let restored = view
+                        .restored_answers
+                        .take()
+                        .filter(|(id, d)| {
+                            *id == run_id && d.attempt == attempt && d.questions == *questions
+                        })
+                        .map(|(_, d)| d);
+                    let (chosen, other_seed) = match restored {
+                        Some(d) => (d.chosen, d.other),
+                        None => (
+                            questions.iter().map(|q| q.recommended.clone()).collect(),
+                            vec![String::new(); questions.len()],
+                        ),
+                    };
+                    ReviewAnswers {
+                        run_id: run_id.clone(),
+                        attempt,
+                        questions: questions.clone(),
+                        chosen,
+                        other: vec![None; questions.len()],
+                        other_seed,
+                    }
                 });
-                for slot in answers.other.iter_mut().filter(|slot| slot.is_none()) {
-                    *slot = window.as_deref_mut().map(|w| other_editor(w, cx));
+                for (i, slot) in answers.other.iter_mut().enumerate() {
+                    if slot.is_none() {
+                        let seed = answers.other_seed.get(i).map_or("", String::as_str);
+                        *slot = window.as_deref_mut().map(|w| other_editor(seed, w, cx));
+                    }
                 }
                 missing |= answers.other.iter().any(Option::is_none);
                 Some(answers)
@@ -657,10 +923,12 @@ impl HarnessWorkspace {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        if let Some(view) = self.factory_view.as_mut()
-            && view.chosen.as_deref() != Some(run_id)
+        if self
+            .factory_view
+            .as_ref()
+            .is_some_and(|v| v.chosen.as_deref() != Some(run_id))
         {
-            view.choose(&self.factory_board, Some(run_id.to_string()), cx);
+            self.factory_choose(Some(run_id.to_string()), cx);
             self.sync_factory_view(Some(window), cx);
             cx.notify();
         }
@@ -731,6 +999,7 @@ impl HarnessWorkspace {
         if !self.factory_approve(run_id, window, cx) {
             return;
         }
+        self.factory_draft_taken(run_id);
         if let Some(view) = &self.factory_view
             && view.chosen.as_deref() == Some(run_id)
         {
@@ -740,7 +1009,26 @@ impl HarnessWorkspace {
 
     /// The one action `e`'s row and its current stage's record offer.
     pub(super) fn factory_row_action(&self, e: &BoardEntry) -> RowAction {
-        row_action(&e.run, self.factory_acts_here(&e.run.id), e.newest)
+        row_action(
+            self.factory_entry_blueprint(e),
+            &e.run,
+            self.factory_acts_here(&e.run.id),
+            e.newest,
+        )
+    }
+
+    /// The workflow board run `e` follows: the loaded run's own, else its
+    /// saved snapshot, else (a run from before snapshots) the app's
+    /// current one. `None` when its saved workflow could not be read.
+    pub(super) fn factory_entry_blueprint<'a>(&'a self, e: &'a BoardEntry) -> Option<&'a Blueprint> {
+        if let Some(bp) = self.factory_run_blueprint(&e.run.id) {
+            return Some(bp);
+        }
+        match &e.workflow {
+            EntryWorkflow::Own(bp) => Some(bp),
+            EntryWorkflow::Missing => Some(&self.factory.blueprint),
+            EntryWorkflow::Unreadable => None,
+        }
     }
 
     /// The display name of the agent task `task_id`'s stages run.
@@ -902,17 +1190,11 @@ impl HarnessWorkspace {
                 .child("Choose a run")
                 .into_any_element();
         };
-        let (bp, current) = match view.drawn.as_ref().filter(|d| d.run_id == e.run.id) {
-            Some(d) => (&d.blueprint, d.current),
-            None => (&self.factory.blueprint, true),
+        let (bp, source) = match view.drawn.as_ref().filter(|d| d.run_id == e.run.id) {
+            Some(d) => (&d.blueprint, d.source),
+            None => (&self.factory.blueprint, WorkflowSource::Current),
         };
-        let note = if e.run.snapshot_late {
-            Some("workflow saved when this run was reloaded")
-        } else if current {
-            Some("drawn from the current workflow")
-        } else {
-            None
-        };
+        let note = workflow_note(source, e.run.snapshot_late);
         let agent = self.factory_agent(&e.task_id);
         let l = with_loose_stages(
             layout(bp, &reruns_for(bp, Some(&e.run))),
@@ -1256,6 +1538,112 @@ impl HarnessWorkspace {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn an_unreadable_workflow_says_so() {
+        use WorkflowSource::*;
+        assert_eq!(
+            workflow_note(Unreadable, false),
+            Some("this run's saved workflow could not be read")
+        );
+        assert_eq!(
+            workflow_note(Unreadable, true),
+            Some("this run's saved workflow could not be read")
+        );
+        assert_eq!(workflow_note(Current, false), Some("drawn from the current workflow"));
+        assert_eq!(
+            workflow_note(Own, true),
+            Some("workflow saved when this run was reloaded")
+        );
+        assert_eq!(workflow_note(Own, false), None);
+    }
+
+    fn waiting(id: &str) -> Run {
+        let bp = Blueprint::builtin();
+        let (mut run, _) = Run::start(id, "t", "x", &bp, Default::default(), "1");
+        run.state = RunState::AwaitingApproval {
+            stage: "triage".into(),
+        };
+        run
+    }
+
+    fn draft(run: &Run, feedback: &str) -> RunDraft {
+        RunDraft {
+            point: draft_point(run),
+            feedback: feedback.into(),
+            answer: String::new(),
+            answers: None,
+        }
+    }
+
+    #[test]
+    fn a_draft_comes_back_while_the_run_is_where_it_was_written() {
+        let mut drafts = FactoryDrafts::default();
+        let run = waiting("a");
+        drafts.put("a", draft(&run, "Shorter, please"));
+        assert_eq!(drafts.take(&run).map(|d| d.feedback), Some("Shorter, please".into()));
+        // Taken once.
+        assert_eq!(drafts.take(&run), None);
+        // An empty draft keeps nothing.
+        drafts.put("a", draft(&run, "  "));
+        assert_eq!(drafts.take(&run), None);
+        // Sent or acted on: dropped.
+        drafts.put("a", draft(&run, "x"));
+        drafts.drop_run("a");
+        assert_eq!(drafts.take(&run), None);
+    }
+
+    #[test]
+    fn a_draft_is_dropped_once_the_run_moves_on() {
+        let bp = Blueprint::builtin();
+        let mut drafts = FactoryDrafts::default();
+        let run = waiting("a");
+        // A new attempt.
+        drafts.put("a", draft(&run, "x"));
+        let mut moved = run.clone();
+        moved.send_feedback(&bp, "y", "2");
+        assert_eq!(drafts.take(&moved), None);
+        assert_eq!(drafts.take(&run), None, "and it is gone");
+        // The same attempt, approved to the end, or answered in place.
+        drafts.put("a", draft(&run, "x"));
+        let mut done = run.clone();
+        done.state = RunState::Completed;
+        assert_eq!(drafts.take(&done), None);
+        let mut answered = run.clone();
+        answered.current_mut().unwrap().exchanges.push(::factory::Exchange {
+            question: "q".into(),
+            answer: "a".into(),
+            asked_at: "1".into(),
+            answered_at: "2".into(),
+        });
+        drafts.put("a", draft(&run, "x"));
+        assert_eq!(drafts.take(&answered), None);
+        // Other runs' drafts are their own.
+        let other = waiting("b");
+        drafts.put("a", draft(&run, "for a"));
+        drafts.put("b", draft(&other, "for b"));
+        assert_eq!(drafts.take(&other).map(|d| d.feedback), Some("for b".into()));
+        assert_eq!(drafts.take(&run).map(|d| d.feedback), Some("for a".into()));
+    }
+
+    #[test]
+    fn answers_left_at_their_recommendations_are_nothing_to_keep() {
+        let q = OpenQuestion {
+            question: "Which menu?".into(),
+            options: vec!["View".into(), "File".into()],
+            recommended: Some("View".into()),
+            why: None,
+        };
+        let answers = |chosen: &str, other: &str| AnswersDraft {
+            attempt: 0,
+            questions: vec![q.clone()],
+            chosen: vec![Some(chosen.into())],
+            other: vec![other.into()],
+        };
+        assert!(answers("View", "").is_default());
+        assert!(!answers("File", "").is_default());
+        assert!(!answers("View", "Help").is_default());
+    }
 
     #[test]
     fn a_short_request_shows_whole() {

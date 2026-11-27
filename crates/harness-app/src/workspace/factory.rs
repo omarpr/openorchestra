@@ -531,6 +531,16 @@ enum GoneAction {
     AnswerFresh { close_tab: bool },
 }
 
+/// What typing a line to an agent came to: `Some(true)` only when it was
+/// running (`alive`) and the line was `sent`. A send that failed is no
+/// evidence either way (`None`), like an agent that could not be checked.
+fn delivered(alive: Option<bool>, sent: bool) -> Option<bool> {
+    match alive {
+        Some(true) if !sent => None,
+        alive => alive,
+    }
+}
+
 /// [`GoneAction`] for an agent that is gone (`alive` `Some(false)`) or could
 /// not be checked (`None`), while an answer was (`typing_answer`) or was not
 /// being typed.
@@ -578,8 +588,12 @@ pub(crate) enum FactoryBarAction {
 /// The run bar's one line and its button; `None` for a completed run,
 /// which gets no bar. A run another instance drives (`held` false) is shown
 /// with no button.
-pub(crate) fn factory_bar_text(run: &Run, held: bool) -> Option<(String, FactoryBarAction)> {
-    let (text, action) = factory_bar_state(run)?;
+pub(crate) fn factory_bar_text(
+    bp: Option<&Blueprint>,
+    run: &Run,
+    held: bool,
+) -> Option<(String, FactoryBarAction)> {
+    let (text, action) = factory_bar_state(bp, run)?;
     Some(if held {
         (text, action)
     } else {
@@ -590,14 +604,16 @@ pub(crate) fn factory_bar_text(run: &Run, held: bool) -> Option<(String, Factory
     })
 }
 
-fn factory_bar_state(run: &Run) -> Option<(String, FactoryBarAction)> {
+/// The bar of `run`, which follows `bp` (`None`: its saved workflow could
+/// not be read).
+fn factory_bar_state(bp: Option<&Blueprint>, run: &Run) -> Option<(String, FactoryBarAction)> {
     Some(match &run.state {
         RunState::Running { stage } => {
             (format!("Factory: {stage} running"), FactoryBarAction::None)
         }
         RunState::AwaitingApproval { stage } => (
             format!("Factory: {stage} is ready for approval"),
-            if has_open_questions(run) {
+            if has_open_questions(bp, run) {
                 FactoryBarAction::Review
             } else {
                 FactoryBarAction::Approve
@@ -1527,11 +1543,18 @@ impl HarnessWorkspace {
         let cwd = live.cwd.clone();
         let session = crate::tmux::session_name(&key, tab_id);
         if !self.has_tmux {
-            if self.direct_agent_alive(&cwd, tab_id, cx) {
-                crate::tmux::send_keys_async(&session, &text);
-                self.factory_typed(run_id, attempt, tab_id);
-            } else {
+            // Without tmux nothing can type into the agent's terminal: an
+            // answer goes to a fresh attempt at once (the live agent's tab
+            // closes, see `gone_step`).
+            let answering = live.typing_answer.is_some();
+            if !self.direct_agent_alive(&cwd, tab_id, cx) {
                 self.factory_agent_gone(run_id, attempt, tab_id, Some(false), window, cx);
+            } else if answering {
+                self.factory_agent_gone(run_id, attempt, tab_id, None, window, cx);
+            } else {
+                // A correction or nudge: as before, queued for a session
+                // that may not be there.
+                crate::tmux::send_keys_async(&session, &text);
             }
             return;
         }
@@ -1541,10 +1564,8 @@ impl HarnessWorkspace {
             let alive = cx
                 .background_spawn(async move {
                     let alive = super::state::tmux_agent_alive(&target, &key);
-                    if alive == Some(true) {
-                        crate::tmux::send_keys(&session, &text);
-                    }
-                    alive
+                    let sent = alive == Some(true) && crate::tmux::send_keys(&session, &text);
+                    delivered(alive, sent)
                 })
                 .await;
             let _ = view.update_in(cx, |ws, window, cx| {
@@ -2165,14 +2186,14 @@ mod tests {
         };
         // No result on the attempt: a stall, which Retry restarts.
         assert!(run.is_stalled());
-        assert_eq!(factory_bar_text(&run, true).unwrap().1, FactoryBarAction::Retry);
+        assert_eq!(factory_bar_text(Some(&Blueprint::builtin()), &run, true).unwrap().1, FactoryBarAction::Retry);
         run.current_mut().unwrap().result = Some(::factory::StageResult::Ask {
             question: "Which CSV dialect?".into(),
         });
         assert!(run.is_asking());
-        assert_eq!(factory_bar_text(&run, true).unwrap().1, FactoryBarAction::Answer);
+        assert_eq!(factory_bar_text(Some(&Blueprint::builtin()), &run, true).unwrap().1, FactoryBarAction::Answer);
         // Driven by another instance: still no button.
-        assert_eq!(factory_bar_text(&run, false).unwrap().1, FactoryBarAction::None);
+        assert_eq!(factory_bar_text(Some(&Blueprint::builtin()), &run, false).unwrap().1, FactoryBarAction::None);
     }
 
     #[test]
@@ -2181,7 +2202,7 @@ mod tests {
         let (mut run, _) = ::factory::Run::start("r1", "t1", "Add CSV export", &bp, BTreeMap::new(), "1");
         let mut bar = |state: RunState| {
             run.state = state;
-            factory_bar_text(&run, true)
+            factory_bar_text(Some(&Blueprint::builtin()), &run, true)
         };
         assert_eq!(
             bar(RunState::Running {
@@ -2234,7 +2255,7 @@ mod tests {
             reason: "no".into(),
         };
         assert_eq!(
-            factory_bar_text(&run, false),
+            factory_bar_text(Some(&Blueprint::builtin()), &run, false),
             Some((
                 "Factory: triage failed: no (another openOrchestra instance is running it)"
                     .to_string(),
@@ -2242,18 +2263,20 @@ mod tests {
             ))
         );
         run.state = RunState::Completed;
-        assert_eq!(factory_bar_text(&run, false), None);
+        assert_eq!(factory_bar_text(Some(&Blueprint::builtin()), &run, false), None);
     }
 
     #[test]
     fn bar_offers_review_for_a_stage_waiting_with_open_questions() {
         let bp = ::factory::Blueprint::builtin();
         let (mut run, _) = ::factory::Run::start("r1", "t1", "Add CSV export", &bp, BTreeMap::new(), "1");
+        // spec declares `open_questions`; triage does not.
+        run.attempts[0].stage = "spec".into();
         run.state = RunState::AwaitingApproval {
-            stage: "triage".into(),
+            stage: "spec".into(),
         };
         let with = |questions: &str| ::factory::StageResult::Done {
-            next: Some("spec".into()),
+            next: Some("implement".into()),
             outputs: BTreeMap::from([(
                 "open_questions".to_string(),
                 serde_json::json!(questions),
@@ -2261,15 +2284,23 @@ mod tests {
         };
         run.current_mut().unwrap().result = Some(with(r#"[{"question":"Which?"}]"#));
         assert_eq!(
-            factory_bar_text(&run, true),
+            factory_bar_text(Some(&Blueprint::builtin()), &run, true),
             Some((
-                "Factory: triage is ready for approval".to_string(),
+                "Factory: spec is ready for approval".to_string(),
                 FactoryBarAction::Review
             ))
         );
-        assert_eq!(factory_bar_text(&run, false).unwrap().1, FactoryBarAction::None);
+        assert_eq!(factory_bar_text(Some(&Blueprint::builtin()), &run, false).unwrap().1, FactoryBarAction::None);
         run.current_mut().unwrap().result = Some(with("[]"));
-        assert_eq!(factory_bar_text(&run, true).unwrap().1, FactoryBarAction::Approve);
+        assert_eq!(factory_bar_text(Some(&Blueprint::builtin()), &run, true).unwrap().1, FactoryBarAction::Approve);
+        // The same list from a stage that does not declare it: no cards to
+        // review, so Approve.
+        run.current_mut().unwrap().result = Some(with(r#"[{"question":"Which?"}]"#));
+        run.attempts[0].stage = "triage".into();
+        run.state = RunState::AwaitingApproval {
+            stage: "triage".into(),
+        };
+        assert_eq!(factory_bar_text(Some(&Blueprint::builtin()), &run, true).unwrap().1, FactoryBarAction::Approve);
     }
 
     #[test]
@@ -2802,6 +2833,20 @@ mod tests {
         assert_eq!(gone_step(None, None), GoneAction::Stall(StallCause::Unreachable));
         assert_eq!(gone_step(Some("x"), Some(false)), GoneAction::AnswerFresh { close_tab: false });
         assert_eq!(gone_step(Some("x"), None), GoneAction::AnswerFresh { close_tab: true });
+    }
+
+    #[test]
+    fn a_line_is_delivered_only_when_it_was_sent_to_a_running_agent() {
+        assert_eq!(delivered(Some(true), true), Some(true));
+        // Running, but the send failed or timed out: no evidence, so an
+        // answer goes to a fresh attempt and its old tab closes.
+        assert_eq!(delivered(Some(true), false), None);
+        assert_eq!(
+            gone_step(Some("x"), delivered(Some(true), false)),
+            GoneAction::AnswerFresh { close_tab: true }
+        );
+        assert_eq!(delivered(Some(false), false), Some(false));
+        assert_eq!(delivered(None, false), None);
     }
 
     #[test]

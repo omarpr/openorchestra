@@ -769,11 +769,16 @@ pub struct HarnessWorkspace {
     /// The Factory view, drawn in place of the center while set
     /// (`ui/factory_view.rs`). Not persisted.
     factory_view: Option<ui::factory_view::FactoryView>,
+    /// The Factory view's last chosen run and its runs' drafts, kept while
+    /// it is closed.
+    factory_drafts: ui::factory_view::FactoryDrafts,
     /// Every run of every non-archived task, as last read from disk: what
     /// the Factory view lists and the sidebar's Factory entry counts. Read
     /// once the workspace is built, after every save of a run, and every
     /// few seconds while the view is open.
     factory_board: Vec<factory_board::BoardEntry>,
+    /// The board runs' saved workflows, each read once.
+    factory_snapshots: factory_board::SnapshotCache,
     /// Guide starting per-member agents after a multi-member task create.
     start_specialists: Option<StartSpecialistsDialog>,
     /// Localhost A2A brokers keyed by openOrchestra task id.

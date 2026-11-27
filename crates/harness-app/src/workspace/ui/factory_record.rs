@@ -166,7 +166,7 @@ impl HarnessWorkspace {
         // An answer-only run's answer, where the triage gave it.
         let answer = (stage == "triage"
             && matches!(run.state, RunState::Completed)
-            && pr_url(run).is_none())
+            && pr_url(Some(bp), run).is_none())
         .then(|| triage_answer(run))
         .flatten()
         .map(|answer| {
@@ -733,6 +733,7 @@ impl HarnessWorkspace {
     /// Run `run_id`'s review was acted on: its feedback draft and answers
     /// are moot.
     fn factory_review_taken(&mut self, run_id: &str, cx: &mut App) {
+        self.factory_draft_taken(run_id);
         let Some(view) = self.factory_view.as_mut() else {
             return;
         };
@@ -858,6 +859,7 @@ impl HarnessWorkspace {
         // A refused send keeps the text, to send again or copy.
         if taken {
             editor.update(cx, |e, cx| e.set_text("", window, cx));
+            self.factory_draft_taken(run_id);
         }
         cx.notify();
     }
