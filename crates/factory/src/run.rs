@@ -150,11 +150,29 @@ pub fn outputs_lines(outputs: &BTreeMap<String, serde_json::Value>) -> String {
         .join("\n")
 }
 
+/// A Done attempt's outputs as later stages read them. Once its open
+/// questions were answered at approval, they go on as `answered_questions`
+/// (each question with the answer chosen) in place of `open_questions`, so
+/// a later stage does not take them for still open and ask them again.
 fn done_lines(attempt: &StageAttempt) -> Option<String> {
-    match &attempt.result {
-        Some(StageResult::Done { outputs, .. }) => Some(outputs_lines(outputs)),
-        _ => None,
+    let Some(StageResult::Done { outputs, .. }) = &attempt.result else {
+        return None;
+    };
+    if attempt.review_answers.is_empty() {
+        return Some(outputs_lines(outputs));
     }
+    let mut outputs = outputs.clone();
+    outputs.remove("open_questions");
+    let answered = attempt
+        .review_answers
+        .iter()
+        .map(|a| serde_json::json!({"question": a.question, "answer": a.answer}))
+        .collect();
+    outputs.insert(
+        "answered_questions".to_string(),
+        serde_json::Value::Array(answered),
+    );
+    Some(outputs_lines(&outputs))
 }
 
 impl Run {
@@ -1431,6 +1449,36 @@ mod tests {
         assert!(!cur.inputs.contains_key("note"));
         assert!(cur.review_answers.is_empty());
         assert_eq!(run.pending_note, None);
+    }
+
+    #[test]
+    fn stages_after_an_approval_see_the_chosen_answers_not_open_questions() {
+        // Found in the M2 live check: implement got spec's raw
+        // `open_questions` and asked them again, though the owner had
+        // approved the recommendations.
+        let bp = Blueprint::builtin();
+        let (mut run, _) = Run::start("r1", "t1", "Add export", &bp, BTreeMap::new(), T);
+        run.apply_result(&bp, triage("spec"), T);
+        let questions = r#"[{"question": "Which menu?", "options": ["File", "View"], "recommended": "View", "why": "w"}]"#;
+        run.apply_result(
+            &bp,
+            done(
+                "",
+                &[
+                    ("spec_path", "docs/spec.md"),
+                    ("decisions", "d"),
+                    ("open_questions", questions),
+                ],
+            ),
+            T,
+        );
+        run.approve_with(&bp, vec![answer("Which menu?", "View", true)], T2);
+        let spec = &run.current().unwrap().inputs["spec"];
+        assert!(!spec.contains("open_questions"), "{spec}");
+        assert!(spec.contains("answered_questions"), "{spec}");
+        assert!(spec.contains("Which menu?"), "{spec}");
+        assert!(spec.contains("\"answer\": \"View\""), "{spec}");
+        assert!(spec.contains("spec_path: docs/spec.md"), "{spec}");
     }
 
     #[test]
