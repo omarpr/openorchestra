@@ -215,22 +215,15 @@ impl ReviewView {
     }
 }
 
-/// A read-only, selectable box showing `text`. Made in the app's active
-/// window; `None` when no window can be updated right now (this sync runs
-/// inside one), and the next sync tries again.
-fn review_editor(text: &str, cx: &mut App) -> Option<Entity<Editor>> {
-    let window = cx.active_window()?;
-    window
-        .update(cx, |_, window, cx| {
-            cx.new(|cx| {
-                let mut e = Editor::auto_height(1, REVIEW_MAX_LINES, window, cx);
-                e.set_read_only(true);
-                e.set_soft_wrap();
-                e.set_text(text, window, cx);
-                e
-            })
-        })
-        .ok()
+/// A read-only, selectable box showing `text`.
+fn review_editor(text: &str, window: &mut Window, cx: &mut App) -> Entity<Editor> {
+    cx.new(|cx| {
+        let mut e = Editor::auto_height(1, REVIEW_MAX_LINES, window, cx);
+        e.set_read_only(true);
+        e.set_soft_wrap();
+        e.set_text(text, window, cx);
+        e
+    })
 }
 
 impl HarnessWorkspace {
@@ -301,7 +294,7 @@ impl HarnessWorkspace {
         } else if opening {
             window.focus(&view.focus, cx);
         }
-        self.sync_factory_view(cx);
+        self.sync_factory_view(Some(window), cx);
         self.menu = None;
         cx.notify();
     }
@@ -341,14 +334,14 @@ impl HarnessWorkspace {
         {
             view.choose(board, first_listed(board), cx);
         }
-        self.sync_factory_view(cx);
+        self.sync_factory_view(None, cx);
     }
 
     /// Bring the open view's reads of the disk up to date: which runs
     /// another instance holds, and for the chosen run, the workflow its
     /// graph is drawn from (its own, loaded or saved, else the app's current
     /// one) and which of its attempts kept their prompt.
-    fn sync_factory_view(&mut self, cx: &mut App) {
+    fn sync_factory_view(&mut self, window: Option<&mut Window>, cx: &mut App) {
         if self.factory_view.is_none() {
             return;
         }
@@ -435,13 +428,19 @@ impl HarnessWorkspace {
             }
             view.kept_prompts = kept;
         }
-        self.sync_review(run_id, brief, cx);
+        self.sync_review(run_id, brief, window, cx);
     }
 
     /// Make the chosen run's cached review brief `brief`, keeping each
     /// value's box (and any selection in it) and setting its text only when
     /// the value changed.
-    fn sync_review(&mut self, run_id: String, brief: Option<ReviewBrief>, cx: &mut App) {
+    fn sync_review(
+        &mut self,
+        run_id: String,
+        brief: Option<ReviewBrief>,
+        mut window: Option<&mut Window>,
+        cx: &mut App,
+    ) {
         let Some(view) = self.factory_view.as_mut() else {
             return;
         };
@@ -473,24 +472,46 @@ impl HarnessWorkspace {
                     }
                     Some(editor)
                 }
-                None => review_editor(value, cx),
+                None => window.as_deref_mut().map(|w| review_editor(value, w, cx)),
             };
             editors.push(editor);
         }
+        let missing = brief
+            .items
+            .iter()
+            .zip(&editors)
+            .any(|(item, editor)| item.value.is_some() && editor.is_none());
         view.review = Some(ReviewView {
             run_id,
             brief,
             editors,
         });
+        if missing {
+            // No window to make the boxes in (a save path, the timer): do it
+            // as soon as the current update is over.
+            cx.defer(|cx| {
+                if let Some(handle) = cx.active_window().and_then(|w| w.downcast::<HarnessWorkspace>()) {
+                    let _ = handle.update(cx, |ws, window, cx| {
+                        ws.sync_factory_view(Some(window), cx);
+                        cx.notify();
+                    });
+                }
+            });
+        }
     }
 
     /// Show run `run_id` on the right.
-    pub(crate) fn choose_factory_run(&mut self, run_id: &str, cx: &mut Context<Self>) {
+    pub(crate) fn choose_factory_run(
+        &mut self,
+        run_id: &str,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         if let Some(view) = self.factory_view.as_mut()
             && view.chosen.as_deref() != Some(run_id)
         {
             view.choose(&self.factory_board, Some(run_id.to_string()), cx);
-            self.sync_factory_view(cx);
+            self.sync_factory_view(Some(window), cx);
             cx.notify();
         }
     }
@@ -860,7 +881,7 @@ impl HarnessWorkspace {
                 let bg = row_hover_bg(hx, selected);
                 move |d| d.bg(bg)
             })
-            .on_click(cx.listener(move |ws, _, _, cx| ws.choose_factory_run(&choose_id, cx)))
+            .on_click(cx.listener(move |ws, _, window, cx| ws.choose_factory_run(&choose_id, window, cx)))
             .child(
                 div()
                     .flex()
