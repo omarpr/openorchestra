@@ -319,7 +319,7 @@ WAITING (1)
   waiting pill.
 - **Workflow editor.** The blueprint is edited in the same graph: add or
   remove stages, draw routes, set approval marks, the worker, each stage's
-  agent and model, and each stage's inputs and outputs, and open a stage's prompt. It saves the YAML file the
+  agent, model and effort, and each stage's inputs and outputs, and open a stage's prompt. It saves the YAML file the
   runner already reads, and validates it as the loader does. It reuses the
   run graph, so it comes after the Factory view.
 
@@ -392,16 +392,19 @@ Each one is its own design, plan and PR.
    skipped when there is nothing to fix. It pulls the independent review
    stage forward from milestone 5.
    **Agent and model per stage** (added by the owner on 2026-11-27): a stage
-   may name the agent that runs it and its model, e.g. `agent: codex` and
-   `model: <name>`; without them it uses the task's agent and that agent's
-   default model. The model is passed with each agent kind's own launch flag.
+   may name the agent that runs it, its model and its reasoning effort, e.g.
+   `agent: codex`, `model: <name>`, `effort: high`; any left out uses the
+   task's agent and that agent's defaults, so two stages on the same agent
+   can still differ in model or effort. Model and effort are passed with
+   each agent kind's own launch flags; an agent kind with no effort setting
+   ignores `effort`, and the stage record says so.
    Starting a run checks that every named agent is supported and installed,
    and refuses with a note naming the stage and agent otherwise **(my call)**.
    The run's saved workflow keeps the choice; stage tabs, graph boxes and the
    stage record show the stage's own agent. In "Request to Ready PR" the
    self-review stage runs on **Codex** (the owner's choice), so the reviewer
    is a different agent from the implementer. The workflow editor milestone
-   adds choosing the agent and model per stage in the graph.
+   adds choosing the agent, model and effort per stage in the graph.
    *Done when* a request runs through review, a fix round, a draft PR and a
    red-then-green CI, and hands off a PR that is reviewed and passing; the
    review stage ran on Codex while implement ran on the task's agent.
