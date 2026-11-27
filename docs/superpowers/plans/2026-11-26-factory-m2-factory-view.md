@@ -696,6 +696,36 @@ Added 2026-11-26 at the owner's request. Design: "Polish pass". Visual only; beh
 
 ---
 
+### Task 11d: What each stage does
+
+Added 2026-11-27 at the owner's request. Design: "What each stage does".
+
+**Files:**
+- Modify: `crates/factory/src/blueprint.rs` (field, parse, `to_yaml`), `crates/factory/blueprints/default/blueprint.yaml` (texts)
+- Modify: `crates/harness-app/src/workspace/factory_board.rs` (lookup), `crates/harness-app/src/workspace/ui/factory_record.rs` and `factory_view.rs` (render)
+- Test: inline tests
+
+**Interfaces:**
+- `Stage.about: Option<String>`; `RawStage.about: Option<String>` (`deny_unknown_fields` stays, so `about` must be an explicit field); blank → `None`; `to_yaml` writes it when `Some`.
+- The four default texts exactly as the design gives them.
+- `pub(crate) fn stage_about(bp: &Blueprint, stage: &str) -> Option<String>` in factory_board.rs: the stage's own `about`; else, when the stage name is one of the built-in blueprint's and the run's blueprint has no `about` for it, the built-in text; else `None`.
+- Render: the stage record header gets the `about` line under the stage name (dim, wraps); the graph box's tooltip is the `about` text (keep the icon's agent-name tooltip on the icon itself).
+
+- [ ] **Step 1: Write the failing tests**
+
+```rust
+// factory crate
+#[test] fn builtin_stages_say_what_they_do() { /* Blueprint::builtin().stage("spec").unwrap().about starts with "Writes a short spec" */ }
+#[test] fn about_round_trips_through_to_yaml_and_blank_is_none() {}
+// app
+#[test] fn stage_about_falls_back_to_the_builtin_for_old_snapshots() { /* a builtin clone with about cleared → builtin text for "spec"; a custom stage "build" with none → None */ }
+```
+
+- [ ] **Step 2: Run to see them fail.** **Step 3: Implement.** **Step 4: Run** `cargo test -p factory && cargo clippy -p factory --all-targets -- -D warnings && cargo fmt -p factory --check`, then `cd crates/harness-app && cargo test && cargo clippy --all-targets -- -D warnings` → PASS.
+- [ ] **Step 5: Commit** with CHANGELOG Added "Each factory stage says what it does, in the Factory view." (`feat(factory): say what each stage does in the Factory view`)
+
+---
+
 ### Task 12: Live check in the scratch app (controller, with the owner)
 
 Not for a subagent. The controller runs it from the desktop app session.

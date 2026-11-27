@@ -379,6 +379,26 @@ The owner asked to polish the view further. From their screenshot:
   Actions bar (feedback box and buttons) at the bottom. Everything below the
   graph scrolls as one.
 
+### What each stage does (owner request, 2026-11-27)
+
+The owner asked for a short blurb in the Factory view explaining what each
+step does.
+
+- **Blueprint field `about`** on a stage: one or two plain sentences saying
+  what the stage does, for people (not the agent's prompt). Optional; the
+  serializer writes it, so a run's saved workflow keeps it.
+- **Default texts:**
+  - triage: "Reads the request and the code, then decides what it needs: just an answer, a direct change, or a spec first."
+  - spec: "Writes a short spec (behaviour, approach and checks) and commits it to the branch. Waits for your approval before anything is built."
+  - implement: "Makes the change, commits it, and runs the checks. Hands back a title and description for the pull request."
+  - handoff: "Done by openOrchestra itself: pushes the branch and opens a draft pull request, or reports the answer."
+- **Where it shows:** under the stage name at the top of the stage record,
+  and as the stage box's tooltip in the graph. A stage with no `about`
+  shows nothing extra.
+- **Runs saved before this** have no `about` in their snapshot; for a stage
+  of the built-in workflow they show the built-in text for that stage name
+  **(my call)**, otherwise nothing.
+
 ### Approvals and feedback
 
 - **Approve** works as in M1, but by run id (see Run-keyed actions).
