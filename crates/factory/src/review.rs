@@ -71,9 +71,21 @@ pub struct Finding {
     /// `blocking` or `nit`.
     pub severity: String,
     pub file: Option<String>,
+    #[serde(default, deserialize_with = "lenient_line")]
     pub line: Option<u64>,
     pub problem: String,
     pub fix: Option<String>,
+}
+
+/// A line number given as a number or a numeric string; anything else is
+/// `None`.
+fn lenient_line<'de, D: serde::Deserializer<'de>>(d: D) -> Result<Option<u64>, D::Error> {
+    let value = serde_json::Value::deserialize(d)?;
+    Ok(match value {
+        serde_json::Value::Number(n) => n.as_u64(),
+        serde_json::Value::String(s) => s.trim().parse().ok(),
+        _ => None,
+    })
 }
 
 /// The findings in a `findings` output: a list, or a string holding a JSON
@@ -264,5 +276,17 @@ mod tests {
             nits_section(&[finding("blocking", None, None, "Bad")]),
             None
         );
+    }
+
+    #[test]
+    fn a_finding_line_may_be_a_numeric_string_and_bad_lines_are_none() {
+        let v = serde_json::json!([
+            {"severity":"nit","line":"12","problem":"a"},
+            {"severity":"nit","line":"x","problem":"b"},
+            {"severity":"nit","line":-3,"problem":"c"},
+            {"severity":"nit","line":null,"problem":"d"}
+        ]);
+        let lines: Vec<_> = parse_findings(&v).unwrap().iter().map(|f| f.line).collect();
+        assert_eq!(lines, [Some(12), None, None, None]);
     }
 }
