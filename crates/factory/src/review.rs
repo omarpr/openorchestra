@@ -65,6 +65,53 @@ fn open_question(entry: &serde_json::Value) -> Option<OpenQuestion> {
     })
 }
 
+/// One finding of a code review.
+#[derive(Debug, Clone, PartialEq, Deserialize)]
+pub struct Finding {
+    /// `blocking` or `nit`.
+    pub severity: String,
+    pub file: Option<String>,
+    pub line: Option<u64>,
+    pub problem: String,
+    pub fix: Option<String>,
+}
+
+/// The findings in a `findings` output: a list, or a string holding a JSON
+/// list. `None` when it is malformed (not a list, or an entry without a
+/// `severity` and a `problem`).
+pub fn parse_findings(value: &serde_json::Value) -> Option<Vec<Finding>> {
+    let parsed;
+    let list = match value {
+        serde_json::Value::String(text) => {
+            parsed = serde_json::from_str::<serde_json::Value>(text).ok()?;
+            parsed.as_array()?
+        }
+        other => other.as_array()?,
+    };
+    list.iter()
+        .map(|entry| serde_json::from_value::<Finding>(entry.clone()).ok())
+        .collect()
+}
+
+/// The PR-body section listing the nits among `findings`, or `None` when
+/// there are none.
+pub fn nits_section(findings: &[Finding]) -> Option<String> {
+    let lines: Vec<String> = findings
+        .iter()
+        .filter(|f| f.severity.trim().eq_ignore_ascii_case("nit"))
+        .map(|f| match (&f.file, f.line) {
+            (Some(file), Some(line)) => format!("- {file}:{line}: {}", f.problem),
+            (Some(file), None) => format!("- {file}: {}", f.problem),
+            _ => format!("- {}", f.problem),
+        })
+        .collect();
+    if lines.is_empty() {
+        None
+    } else {
+        Some(format!("## Review notes\n\n{}", lines.join("\n")))
+    }
+}
+
 /// The feedback that hands `answers` (and the reviewer's `note`, when there
 /// is one) back to the stage.
 pub fn answers_feedback(answers: &[ReviewAnswer], note: Option<&str>) -> String {
@@ -160,6 +207,62 @@ mod tests {
         assert_eq!(
             answers_feedback(&answers, Some("  ")),
             "Answers to your open questions:\n- Which menu?: File"
+        );
+    }
+
+    #[test]
+    fn findings_parse_from_a_list_or_a_string() {
+        let v = serde_json::json!([
+            {"severity":"blocking","file":"src/a.rs","line":12,"problem":"Panics on empty","fix":"Guard it"},
+            {"severity":"nit","problem":"Name is vague"}
+        ]);
+        let fs = parse_findings(&v).unwrap();
+        assert_eq!(fs.len(), 2);
+        assert_eq!(fs[0].file.as_deref(), Some("src/a.rs"));
+        assert_eq!(fs[0].line, Some(12));
+        assert_eq!(fs[1].file, None);
+        assert_eq!(
+            parse_findings(&serde_json::json!(v.to_string())).unwrap(),
+            fs
+        );
+        assert_eq!(parse_findings(&serde_json::json!("[]")), Some(vec![]));
+        assert_eq!(parse_findings(&serde_json::json!("nope")), None);
+        assert_eq!(
+            parse_findings(&serde_json::json!([{"severity":"nit"}])),
+            None
+        );
+    }
+
+    fn finding(severity: &str, file: Option<&str>, line: Option<u64>, problem: &str) -> Finding {
+        Finding {
+            severity: severity.into(),
+            file: file.map(str::to_string),
+            line,
+            problem: problem.into(),
+            fix: None,
+        }
+    }
+
+    #[test]
+    fn nits_section_lists_only_nits() {
+        let fs = [
+            finding("blocking", Some("a.rs"), Some(1), "Bad"),
+            finding("nit", Some("b.rs"), Some(7), "Rename"),
+            finding("nit", Some("c.rs"), None, "Comment"),
+            finding("nit", None, None, "General"),
+        ];
+        assert_eq!(
+            nits_section(&fs).unwrap(),
+            "## Review notes\n\n- b.rs:7: Rename\n- c.rs: Comment\n- General"
+        );
+    }
+
+    #[test]
+    fn no_nits_no_section() {
+        assert_eq!(nits_section(&[]), None);
+        assert_eq!(
+            nits_section(&[finding("blocking", None, None, "Bad")]),
+            None
         );
     }
 }

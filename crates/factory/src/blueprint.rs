@@ -506,27 +506,28 @@ impl Blueprint {
         })
     }
 
-    /// The blueprint shipped in the binary.
+    /// The blueprint shipped in the binary: Request to PR.
     pub fn builtin() -> Blueprint {
         Blueprint::parse(
             include_str!("../blueprints/default/blueprint.yaml"),
-            &|path| match path {
-                "stages/triage.md" => {
-                    Ok(include_str!("../blueprints/default/stages/triage.md").to_string())
-                }
-                "stages/spec.md" => {
-                    Ok(include_str!("../blueprints/default/stages/spec.md").to_string())
-                }
-                "stages/implement.md" => {
-                    Ok(include_str!("../blueprints/default/stages/implement.md").to_string())
-                }
-                other => Err(std::io::Error::new(
-                    std::io::ErrorKind::NotFound,
-                    format!("no built-in prompt {other}"),
-                )),
-            },
+            &builtin_prompt,
         )
         .expect("built-in blueprint must parse")
+    }
+
+    /// The blueprints shipped in the binary, in the order they are offered.
+    pub fn builtins() -> Vec<Blueprint> {
+        let ready = Blueprint::parse(
+            include_str!("../blueprints/ready-pr/blueprint.yaml"),
+            &builtin_prompt,
+        )
+        .expect("built-in ready-pr blueprint must parse");
+        vec![Blueprint::builtin(), ready]
+    }
+
+    /// The built-in blueprint with this name.
+    pub fn builtin_named(name: &str) -> Option<Blueprint> {
+        Blueprint::builtins().into_iter().find(|b| b.name == name)
     }
 
     pub fn stage(&self, name: &str) -> Option<&Stage> {
@@ -558,6 +559,28 @@ impl Blueprint {
         }
         order
     }
+}
+
+/// The prompt files built into the binary. The built-in workflows share the
+/// default folder's triage, spec and implement prompts.
+fn builtin_prompt(path: &str) -> std::io::Result<String> {
+    let text = match path {
+        "stages/triage.md" => include_str!("../blueprints/default/stages/triage.md"),
+        "stages/spec.md" => include_str!("../blueprints/default/stages/spec.md"),
+        "stages/implement.md" => include_str!("../blueprints/default/stages/implement.md"),
+        "stages/self_review.md" => include_str!("../blueprints/ready-pr/stages/self_review.md"),
+        "stages/code_review_fixes.md" => {
+            include_str!("../blueprints/ready-pr/stages/code_review_fixes.md")
+        }
+        "stages/ci_fixes.md" => include_str!("../blueprints/ready-pr/stages/ci_fixes.md"),
+        other => {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::NotFound,
+                format!("no built-in prompt {other}"),
+            ))
+        }
+    };
+    Ok(text.to_string())
 }
 
 #[cfg(test)]
@@ -706,6 +729,73 @@ mod tests {
             "blueprint:\n  start:\n    to: {name:?}\n  stages:\n    {name:?}:\n      prompt: hi\n      to: end\n"
         );
         Blueprint::parse(&yaml, &no_files)
+    }
+
+    #[test]
+    fn builtins_are_request_to_pr_then_request_to_ready_pr() {
+        let names: Vec<String> = Blueprint::builtins().into_iter().map(|b| b.name).collect();
+        assert_eq!(names, ["Request to PR", "Request to Ready PR"]);
+        assert_eq!(Blueprint::builtin().name, "Request to PR");
+        assert!(Blueprint::builtin_named("Request to Ready PR").is_some());
+        assert!(Blueprint::builtin_named("nope").is_none());
+    }
+
+    fn ready_pr() -> Blueprint {
+        Blueprint::builtin_named("Request to Ready PR").unwrap()
+    }
+
+    #[test]
+    fn ready_pr_has_the_owners_stage_order() {
+        let bp = ready_pr();
+        assert_eq!(
+            bp.stage_order(),
+            [
+                "triage",
+                "spec",
+                "implement",
+                "handoff",
+                "self_review",
+                "code_review_fixes",
+                "create_pr",
+                "monitor_ci",
+                "ci_fixes"
+            ]
+        );
+        assert_eq!(bp.stages.len(), 9);
+    }
+
+    #[test]
+    fn ready_pr_caps_and_agents() {
+        let bp = ready_pr();
+        let review = bp.stage("self_review").unwrap();
+        assert_eq!(review.agent.as_deref(), Some("other"));
+        assert_eq!(review.effort.as_deref(), Some("high"));
+        assert_eq!(bp.stage("code_review_fixes").unwrap().max_rounds, Some(2));
+        assert_eq!(bp.stage("ci_fixes").unwrap().max_rounds, Some(3));
+        assert_eq!(
+            bp.stage("create_pr").unwrap().does,
+            Some(ForemanJob::OpenPr)
+        );
+        assert_eq!(
+            bp.stage("monitor_ci").unwrap().does,
+            Some(ForemanJob::WatchCi)
+        );
+        assert_eq!(bp.stage("handoff").unwrap().does, Some(ForemanJob::Deliver));
+    }
+
+    #[test]
+    fn ready_pr_round_trips_through_to_yaml() {
+        let bp = ready_pr();
+        let back = Blueprint::parse(&bp.to_yaml(), &no_files).unwrap();
+        assert_eq!(back, bp);
+    }
+
+    #[test]
+    fn ready_pr_stages_say_what_they_do() {
+        let bp = ready_pr();
+        for name in bp.stage_order() {
+            assert!(bp.stage(name).unwrap().about.is_some(), "{name}");
+        }
     }
 
     #[test]
