@@ -243,7 +243,7 @@ pub(crate) fn pr_url(bp: Option<&Blueprint>, run: &Run) -> Option<String> {
         })
 }
 
-/// Whether the latest app-stage attempt that recorded a `pr` output says the
+/// Whether the latest foreman (app) stage attempt that recorded a `pr` output says the
 /// PR was marked ready; runs from before the output existed read as draft.
 fn pr_marked_ready(bp: Option<&Blueprint>, run: &Run) -> bool {
     let Some(bp) = bp else { return false };

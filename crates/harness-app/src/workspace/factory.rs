@@ -4231,8 +4231,6 @@ mod tests {
         assert!(flags(&AgentKind::OpenCode, Some("m"), Some("high")).is_empty());
     }
 
-    /// A run that has reached the foreman's handoff, its earlier stages Done
-    /// with `outputs` (the last of them the stage before the handoff).
     #[test]
     fn pr_outputs_record_ready_or_draft() {
         let url = "https://github.com/o/r/pull/2";
@@ -4243,6 +4241,8 @@ mod tests {
         assert!(pr_outputs(None, false).is_empty());
     }
 
+    /// A run that has reached the foreman's handoff, its earlier stages Done
+    /// with `outputs` (the last of them the stage before the handoff).
     fn run_at_handoff(stages: &[(&str, &[(&str, &str)])]) -> ::factory::Run {
         use ::factory::StageResult;
         let bp = ::factory::Blueprint::builtin();
