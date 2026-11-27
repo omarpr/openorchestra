@@ -145,6 +145,9 @@ pub trait Forge: Send + Sync {
 pub struct HeadChecks {
     pub head: String,
     pub state: PrState,
+    /// Whether GitHub can merge the PR: `MERGEABLE`, `CONFLICTING` or
+    /// `UNKNOWN` (still computing); `None` when gh did not say.
+    pub mergeable: Option<String>,
     pub checks: Vec<CheckDetail>,
 }
 

@@ -533,7 +533,7 @@ fn present_gh_binary_reports_available() {
 const HEAD_CHECKS_MIXED: &str = include_str!("../fixtures/pr_head_checks_mixed.json");
 const PR_URL: &str = "https://github.com/o/r/pull/128";
 const HEAD_CHECKS_ARGS: &str =
-    "pr view --json headRefOid,state,isDraft,statusCheckRollup -- https://github.com/o/r/pull/128";
+    "pr view --json headRefOid,state,isDraft,mergeable,statusCheckRollup -- https://github.com/o/r/pull/128";
 
 #[test]
 fn head_checks_map_check_runs_and_status_contexts() {
@@ -542,6 +542,7 @@ fn head_checks_map_check_runs_and_status_contexts() {
     let hc = gh.pr_head_checks(repo(), PR_URL).unwrap().unwrap();
     assert_eq!(hc.head, "9f3c2a1b7d");
     assert_eq!(hc.state, PrState::Draft);
+    assert_eq!(hc.mergeable.as_deref(), Some("MERGEABLE"));
     let got: Vec<(&str, CheckStatus, Option<&str>)> = hc
         .checks
         .iter()
@@ -652,4 +653,32 @@ fn unresolvable_pr_url_is_none_for_head_checks() {
         "GraphQL: Could not resolve to a PullRequest with the number of 128. (repository.pullRequest)\n",
     ));
     assert_eq!(gh.pr_head_checks(repo(), PR_URL).unwrap(), None);
+}
+
+#[test]
+fn head_checks_read_whether_the_pr_merges() {
+    let view = |mergeable: &str| {
+        format!(
+            r#"{{"headRefOid":"a","isDraft":true,"state":"OPEN"{mergeable},"statusCheckRollup":[]}}"#
+        )
+    };
+    let read = |json: String| {
+        let gh = GhCli::with_runner(FakeRunner::new(true).ok(HEAD_CHECKS_ARGS, 0, &json, ""));
+        gh.pr_head_checks(repo(), PR_URL)
+            .unwrap()
+            .unwrap()
+            .mergeable
+    };
+    assert_eq!(
+        read(view(r#","mergeable":"CONFLICTING""#)).as_deref(),
+        Some("CONFLICTING")
+    );
+    assert_eq!(
+        read(view(r#","mergeable":"UNKNOWN""#)).as_deref(),
+        Some("UNKNOWN")
+    );
+    // An older gh, or a field GitHub left out: not known.
+    assert_eq!(read(view("")), None);
+    assert_eq!(read(view(r#","mergeable":"""#)), None);
+    assert_eq!(read(view(r#","mergeable":null"#)), None);
 }

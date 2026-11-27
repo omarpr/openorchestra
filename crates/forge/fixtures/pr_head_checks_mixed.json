@@ -1,6 +1,7 @@
 {
   "headRefOid": "9f3c2a1b7d",
   "isDraft": true,
+  "mergeable": "MERGEABLE",
   "state": "OPEN",
   "statusCheckRollup": [
     {"__typename": "CheckRun", "name": "test", "status": "COMPLETED", "conclusion": "SUCCESS", "detailsUrl": "https://github.com/o/r/actions/runs/101/job/1"},

@@ -9,7 +9,9 @@ use super::*;
 use ::factory::{
     Blueprint, ForemanJob, ResultProbe, ReviewAnswer, Run, RunState, StallCause, Step,
 };
-use super::factory_ci::{CI_POLL, CiDecision, ci_failures_text, ci_outputs, ci_poll};
+use super::factory_ci::{
+    CI_POLL, CiDecision, ci_failures_text, ci_outputs, ci_poll, has_workflow_files,
+};
 use super::factory_board::{
     AgentWatch, attempt_tab_finished, has_open_questions, stage_tab_title,
 };
@@ -2499,8 +2501,11 @@ impl HarnessWorkspace {
         let run_id = run_id.to_string();
         cx.spawn_in(window, async move |view, cx| {
             let push_cwd = cwd.clone();
-            let pushed = cx
-                .background_spawn(async move { push_for_watch(&push_cwd, &branch) })
+            // Whether the repo has CI is read once, with the push.
+            let (pushed, has_workflows) = cx
+                .background_spawn(async move {
+                    (push_for_watch(&push_cwd, &branch), has_workflow_files(&push_cwd))
+                })
                 .await;
             let started = view
                 .update_in(cx, |ws, window, cx| {
@@ -2519,8 +2524,14 @@ impl HarnessWorkspace {
                 let polled = cx
                     .background_spawn(async move {
                         let forge = GhCli::with_runner(NoPromptRunner);
-                        let (decision, checks) =
-                            ci_poll(&forge, &cwd, &pr_url, &pushed, pushed_at.elapsed());
+                        let (decision, checks) = ci_poll(
+                            &forge,
+                            &cwd,
+                            &pr_url,
+                            &pushed,
+                            pushed_at.elapsed(),
+                            has_workflows,
+                        );
                         let failures = (decision == CiDecision::Red).then(|| {
                             let text = ci_failures_text(&forge, &cwd, &checks);
                             let written = std::fs::create_dir_all(&dir)

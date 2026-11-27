@@ -12,7 +12,7 @@ use forge::{CheckStatus, Forge, HeadChecks, PrState};
 use super::factory::forge_error_text;
 
 /// How long a pushed head may have no checks at all before the PR is taken
-/// to have no CI.
+/// to have no CI (or, with workflow files, CI that did not start).
 pub(crate) const NO_CHECKS_AFTER: Duration = Duration::from_secs(5 * 60);
 /// How long after a push an all-passing set of checks must stand before it is
 /// called green: a check from another workflow may register late.
@@ -34,11 +34,14 @@ pub(crate) enum CiDecision {
 
 /// What to do now. `pushed` is the commit the factory pushed; `seen` is what
 /// the forge last reported for the PR (`None`: no PR); `since_push` is how
-/// long ago the push was.
+/// long ago the push was; `has_workflows`: whether the worktree has GitHub
+/// Actions workflow files, so a PR with no checks means CI did not start
+/// rather than that the repo has none.
 pub(crate) fn ci_decision(
     pushed: &str,
     seen: Option<&HeadChecks>,
     since_push: Duration,
+    has_workflows: bool,
 ) -> CiDecision {
     let Some(seen) = seen else {
         return CiDecision::Stop("the PR was closed".to_string());
@@ -60,11 +63,21 @@ pub(crate) fn ci_decision(
     if seen.head != pushed {
         return wait();
     }
+    // GitHub runs no `pull_request` CI on a PR that does not merge.
+    if seen
+        .mergeable
+        .as_deref()
+        .is_some_and(|m| m.eq_ignore_ascii_case("CONFLICTING"))
+    {
+        return CiDecision::Stop("the PR has merge conflicts, so CI did not run".to_string());
+    }
     if seen.checks.is_empty() {
-        return if since_push >= NO_CHECKS_AFTER {
-            CiDecision::Green { no_ci: true }
-        } else {
+        return if since_push < NO_CHECKS_AFTER {
             CiDecision::Wait
+        } else if has_workflows {
+            CiDecision::Stop("CI did not start on the PR".to_string())
+        } else {
+            CiDecision::Green { no_ci: true }
         };
     }
     if seen.checks.iter().any(|c| c.status == CheckStatus::Running) {
@@ -80,6 +93,22 @@ pub(crate) fn ci_decision(
         return CiDecision::Wait;
     }
     CiDecision::Green { no_ci: false }
+}
+
+/// Whether the worktree at `cwd` has GitHub Actions workflow files
+/// (`.github/workflows/*.yml` or `*.yaml`).
+pub(crate) fn has_workflow_files(cwd: &Path) -> bool {
+    let Ok(entries) = std::fs::read_dir(cwd.join(".github").join("workflows")) else {
+        return false;
+    };
+    entries.flatten().any(|e| {
+        let path = e.path();
+        path.is_file()
+            && path
+                .extension()
+                .and_then(|x| x.to_str())
+                .is_some_and(|x| x.eq_ignore_ascii_case("yml") || x.eq_ignore_ascii_case("yaml"))
+    })
 }
 
 /// The Actions run id in `https://github.com/<o>/<r>/actions/runs/<id>/…`.
@@ -107,18 +136,20 @@ fn check_status_name(status: forge::CheckStatus) -> &'static str {
 
 /// One poll of the CI watch: what the forge reports for the PR at `pr_url`
 /// (its checks, empty when it reported none) and what that means for the
-/// commit `pushed` `since_push` ago. A failed read is waited out (up to
-/// the watch's timeout), except a missing or signed-out `gh`.
+/// commit `pushed` `since_push` ago (`has_workflows`: see [`ci_decision`]).
+/// A failed read is waited out (up to the watch's timeout), except a
+/// missing or signed-out `gh`.
 pub(crate) fn ci_poll(
     forge: &impl Forge,
     cwd: &Path,
     pr_url: &str,
     pushed: &str,
     since_push: Duration,
+    has_workflows: bool,
 ) -> (CiDecision, Vec<forge::CheckDetail>) {
     match forge.pr_head_checks(cwd, pr_url) {
         Ok(seen) => {
-            let decision = ci_decision(pushed, seen.as_ref(), since_push);
+            let decision = ci_decision(pushed, seen.as_ref(), since_push, has_workflows);
             (decision, seen.map(|s| s.checks).unwrap_or_default())
         }
         Err(e @ forge::ForgeError::Unavailable) => {
@@ -212,6 +243,7 @@ mod tests {
         HeadChecks {
             head: head.into(),
             state,
+            mergeable: Some("MERGEABLE".into()),
             checks: checks.iter().copied().map(check).collect(),
         }
     }
@@ -223,21 +255,73 @@ mod tests {
     #[test]
     fn old_head_results_are_not_trusted() {
         let s = seen("old", PrState::Draft, &[CheckStatus::Pass]);
-        assert_eq!(ci_decision("abc", Some(&s), 10 * MIN), CiDecision::Wait);
+        assert_eq!(ci_decision("abc", Some(&s), 10 * MIN, false), CiDecision::Wait);
     }
 
     #[test]
     fn no_checks_after_five_minutes_is_green() {
         assert_eq!(
-            ci_decision("abc", Some(&open(&[])), 5 * MIN),
+            ci_decision("abc", Some(&open(&[])), 5 * MIN, false),
             CiDecision::Green { no_ci: true }
         );
     }
 
     #[test]
+    fn no_checks_with_workflow_files_means_ci_did_not_start() {
+        let stop = CiDecision::Stop("CI did not start on the PR".into());
+        assert_eq!(ci_decision("abc", Some(&open(&[])), 5 * MIN, true), stop);
+        assert_eq!(
+            ci_decision("abc", Some(&open(&[])), 4 * MIN, true),
+            CiDecision::Wait
+        );
+        // Checks that did appear are judged as ever.
+        assert_eq!(
+            ci_decision("abc", Some(&open(&[CheckStatus::Fail])), 5 * MIN, true),
+            CiDecision::Red
+        );
+    }
+
+    #[test]
+    fn a_conflicting_pr_stops_the_run() {
+        let stop = CiDecision::Stop("the PR has merge conflicts, so CI did not run".into());
+        let mut s = open(&[]);
+        s.mergeable = Some("CONFLICTING".into());
+        assert_eq!(ci_decision("abc", Some(&s), MIN, false), stop);
+        s.checks = vec![check(CheckStatus::Pass)];
+        assert_eq!(ci_decision("abc", Some(&s), 10 * MIN, false), stop);
+        // Reported on a head we did not push: that push may resolve it.
+        s.head = "old".into();
+        assert_eq!(ci_decision("abc", Some(&s), MIN, false), CiDecision::Wait);
+        // Still computing, or not said: not a conflict.
+        for mergeable in [Some("UNKNOWN"), None] {
+            let mut s = open(&[CheckStatus::Pass]);
+            s.mergeable = mergeable.map(String::from);
+            assert_eq!(
+                ci_decision("abc", Some(&s), 2 * MIN, false),
+                CiDecision::Green { no_ci: false }
+            );
+        }
+    }
+
+    #[test]
+    fn workflow_files_are_yml_or_yaml_in_github_workflows() {
+        let dir = tempfile::tempdir().unwrap();
+        assert!(!has_workflow_files(dir.path()));
+        let workflows = dir.path().join(".github/workflows");
+        std::fs::create_dir_all(&workflows).unwrap();
+        std::fs::write(workflows.join("README.md"), "").unwrap();
+        assert!(!has_workflow_files(dir.path()));
+        std::fs::write(workflows.join("ci.yaml"), "on: push").unwrap();
+        assert!(has_workflow_files(dir.path()));
+        std::fs::remove_file(workflows.join("ci.yaml")).unwrap();
+        std::fs::write(workflows.join("ci.yml"), "on: push").unwrap();
+        assert!(has_workflow_files(dir.path()));
+    }
+
+    #[test]
     fn no_checks_before_five_minutes_waits() {
         assert_eq!(
-            ci_decision("abc", Some(&open(&[])), 4 * MIN),
+            ci_decision("abc", Some(&open(&[])), 4 * MIN, false),
             CiDecision::Wait
         );
     }
@@ -245,7 +329,7 @@ mod tests {
     #[test]
     fn only_skipped_checks_stop_the_run() {
         assert_eq!(
-            ci_decision("abc", Some(&open(&[CheckStatus::Skipped])), MIN),
+            ci_decision("abc", Some(&open(&[CheckStatus::Skipped])), MIN, false),
             CiDecision::Stop("CI skipped every check on the draft PR".into())
         );
     }
@@ -256,7 +340,7 @@ mod tests {
             ci_decision(
                 "abc",
                 Some(&open(&[CheckStatus::Pass, CheckStatus::Skipped])),
-                2 * MIN
+                2 * MIN, false
             ),
             CiDecision::Green { no_ci: false }
         );
@@ -265,9 +349,9 @@ mod tests {
     #[test]
     fn green_waits_until_checks_settle() {
         let s = open(&[CheckStatus::Pass]);
-        assert_eq!(ci_decision("abc", Some(&s), MIN), CiDecision::Wait);
+        assert_eq!(ci_decision("abc", Some(&s), MIN, false), CiDecision::Wait);
         assert_eq!(
-            ci_decision("abc", Some(&s), 2 * MIN),
+            ci_decision("abc", Some(&s), 2 * MIN, false),
             CiDecision::Green { no_ci: false }
         );
     }
@@ -278,7 +362,7 @@ mod tests {
             ci_decision(
                 "abc",
                 Some(&open(&[CheckStatus::Pass, CheckStatus::Fail])),
-                MIN
+                MIN, false
             ),
             CiDecision::Red
         );
@@ -290,7 +374,7 @@ mod tests {
             ci_decision(
                 "abc",
                 Some(&open(&[CheckStatus::Fail, CheckStatus::Running])),
-                MIN
+                MIN, false
             ),
             CiDecision::Wait
         );
@@ -299,10 +383,10 @@ mod tests {
     #[test]
     fn a_closed_pr_stops_the_run() {
         let stop = CiDecision::Stop("the PR was closed".into());
-        assert_eq!(ci_decision("abc", None, MIN), stop);
+        assert_eq!(ci_decision("abc", None, MIN, false), stop);
         for state in [PrState::Closed, PrState::Merged] {
             let s = seen("abc", state, &[CheckStatus::Pass]);
-            assert_eq!(ci_decision("abc", Some(&s), MIN), stop);
+            assert_eq!(ci_decision("abc", Some(&s), MIN, false), stop);
         }
     }
 
@@ -310,10 +394,10 @@ mod tests {
     fn two_hours_of_waiting_stops_the_run() {
         let stop = CiDecision::Stop("CI still running after 120 min".into());
         let running = open(&[CheckStatus::Running]);
-        assert_eq!(ci_decision("abc", Some(&running), 119 * MIN), CiDecision::Wait);
-        assert_eq!(ci_decision("abc", Some(&running), 120 * MIN), stop);
+        assert_eq!(ci_decision("abc", Some(&running), 119 * MIN, false), CiDecision::Wait);
+        assert_eq!(ci_decision("abc", Some(&running), 120 * MIN, false), stop);
         let old = seen("old", PrState::Draft, &[CheckStatus::Pass]);
-        assert_eq!(ci_decision("abc", Some(&old), 120 * MIN), stop);
+        assert_eq!(ci_decision("abc", Some(&old), 120 * MIN, false), stop);
     }
 
     #[test]
@@ -357,13 +441,14 @@ mod tests {
             seen: std::sync::Mutex::new(vec![Ok(Some(HeadChecks {
                 head: "abc".into(),
                 state: PrState::Draft,
+                mergeable: None,
                 checks: checks.clone(),
             }))]),
             log,
             logs: Default::default(),
         };
         let (decision, seen) =
-            ci_poll(&forge, Path::new("/wt"), PR_URL, "abc", Duration::from_secs(60));
+            ci_poll(&forge, Path::new("/wt"), PR_URL, "abc", Duration::from_secs(60), false);
         assert_eq!(decision, CiDecision::Red);
         assert_eq!(seen, checks);
         let text = ci_failures_text(&forge, Path::new("/wt"), &seen);
@@ -399,17 +484,17 @@ mod tests {
             })
         };
         let min = Duration::from_secs(60);
-        assert_eq!(ci_poll(&forge(failed()), wt, PR_URL, "abc", min).0, CiDecision::Wait);
+        assert_eq!(ci_poll(&forge(failed()), wt, PR_URL, "abc", min, false).0, CiDecision::Wait);
         assert_eq!(
-            ci_poll(&forge(failed()), wt, PR_URL, "abc", 120 * min).0,
+            ci_poll(&forge(failed()), wt, PR_URL, "abc", 120 * min, false).0,
             CiDecision::Stop("gh: timeout".into())
         );
         assert_eq!(
-            ci_poll(&forge(Err(forge::ForgeError::Unavailable)), wt, PR_URL, "abc", min).0,
+            ci_poll(&forge(Err(forge::ForgeError::Unavailable)), wt, PR_URL, "abc", min, false).0,
             CiDecision::Stop("the GitHub CLI (gh) is not installed or not signed in".into())
         );
         assert_eq!(
-            ci_poll(&forge(Ok(None)), wt, PR_URL, "abc", min).0,
+            ci_poll(&forge(Ok(None)), wt, PR_URL, "abc", min, false).0,
             CiDecision::Stop("the PR was closed".into())
         );
     }
