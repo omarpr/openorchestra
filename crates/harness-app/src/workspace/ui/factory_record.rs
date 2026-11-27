@@ -2,15 +2,16 @@
 //! the stage awaiting approval, what to review and its open questions to
 //! answer; the open stage's attempts, newest first, with their times,
 //! corrections, nudges, outcome and exchanges, each attempt's prompt,
-//! inputs and result expandable in place as selectable text, and its tab;
-//! and, for the stage the run stopped at, the controls that move it on.
+//! inputs and result as tabs over one panel of selectable text, and its
+//! terminal tab; and, for the stage the run stopped at, the controls that
+//! move it on.
 
 use ::factory::{Blueprint, RunState, StageAttempt};
 
 use super::super::*;
 use super::factory_view::{
-    Expand, FactoryView, RETRY_TIP, ReviewAnswers, board_entry, clear_editor, fv_button,
-    now_secs, worker_label,
+    Expand, FactoryView, RETRY_TIP, ReviewAnswers, board_entry, clear_editor, default_tab,
+    defer_factory_sync, fv_button, next_tab, now_secs, worker_label,
 };
 use crate::workspace::factory::{run_stage, triage_answer};
 use crate::workspace::factory_board::{
@@ -18,8 +19,12 @@ use crate::workspace::factory_board::{
     display_stamp, inputs_text, local_offset_secs, pr_url, quiet_count, result_text, stage_about,
 };
 
-/// The lines an expanded part shows before it scrolls.
+/// The lines a tab's panel shows before it scrolls.
 const EXPANDED_MAX_LINES: usize = 10;
+/// A tab's panel's padding (each side).
+const PANEL_PAD: f32 = 10.0;
+/// The height of an attempt's tab strip.
+const TAB_H: f32 = 28.0;
 /// The lines a review value shows before it scrolls.
 pub(super) const REVIEW_MAX_LINES: usize = 12;
 /// An auto-height editor's line (0.875 rem at the buffer's line height).
@@ -58,9 +63,9 @@ fn card(hx: &HarnessTheme) -> gpui::Div {
         .bg(hx.bg1)
 }
 
-/// An attempt's small, quiet button: no border, a fill on hover, and on
-/// `open` (its part is expanded). A disabled one is dimmed; the caller
-/// leaves its click out.
+/// A small, quiet button (an attempt's Open terminal, say): no border, a
+/// fill on hover, and on `open` (what it shows is on). A disabled one is
+/// dimmed; the caller leaves its click out.
 pub(super) fn quiet_button(
     id: impl Into<gpui::SharedString>,
     label: impl Into<gpui::SharedString>,
@@ -87,30 +92,116 @@ pub(super) fn quiet_button(
         .child(label)
 }
 
-/// One of an attempt's parts as a tab: its text is quiet, and while its part
-/// is `open` it is `tx0` over a 2 px accent underline. A collapsed one keeps
-/// a clear underline so opening it moves nothing.
+/// One of an attempt's parts as a tab: its text is quiet, and while it is
+/// `selected` it is `tx0` over a 2 px accent underline that covers the
+/// strip's rule. An unselected one keeps a clear underline so selecting it
+/// moves nothing. A disabled one is dimmed; the caller leaves its click out.
 fn part_tab(
     id: impl Into<gpui::SharedString>,
     label: &'static str,
-    open: bool,
+    enabled: bool,
+    selected: bool,
     hx: &HarnessTheme,
 ) -> gpui::Stateful<gpui::Div> {
-    let (hover, accent) = (hx.tx0, hx.accent);
+    // The selected tab keeps its `tx0` under the pointer.
+    let (hover, accent) = (if selected { hx.tx0 } else { hx.tx1 }, hx.accent);
     div()
         .id(id.into())
         .role(gpui::Role::Button)
         .aria_label(label)
+        .flex()
         .flex_none()
-        .px_1p5()
-        .py_0p5()
+        .items_center()
+        .h(px(TAB_H))
+        .px_2()
+        .mb(px(-1.0))
         .text_xs()
         .border_b(px(2.0))
-        .border_color(if open { accent } else { gpui::transparent_black().into() })
-        .text_color(if open { hx.tx0 } else { hx.tx1 })
-        .cursor_pointer()
-        .hover(move |h| h.text_color(hover))
+        .border_color(if selected { accent } else { gpui::transparent_black().into() })
+        .text_color(if selected { hx.tx0 } else { hx.tx2 })
+        .when(!enabled, |d| d.opacity(0.6))
+        .when(enabled, |d| d.cursor_pointer().hover(move |h| h.text_color(hover)))
         .child(label)
+}
+
+/// The one panel under an attempt's tabs, around the selected part's
+/// `content`: darker than its card, and tall enough for
+/// [`EXPANDED_MAX_LINES`] lines before the content scrolls.
+fn tab_panel(content: impl IntoElement, hx: &HarnessTheme) -> gpui::Div {
+    div()
+        .max_h(px(EXPANDED_MAX_LINES as f32 * EDITOR_LINE_H + 2.0 * PANEL_PAD + 2.0))
+        .overflow_hidden()
+        .p(px(PANEL_PAD))
+        .rounded_lg()
+        .border_1()
+        .border_color(hx.border)
+        .bg(hx.bg0)
+        .text_xs()
+        .child(content)
+}
+
+/// The text of part `part` of attempt `index` of run `e`, for its panel; the
+/// prompt is read from its kept copy (under `tasks_root`). `None` when there
+/// is no such attempt.
+fn part_text(
+    tasks_root: &std::path::Path,
+    e: &BoardEntry,
+    index: usize,
+    part: Expand,
+) -> Option<String> {
+    let a = e.run.attempts.get(index)?;
+    Some(match part {
+        Expand::Prompt => kept_prompt(&::factory::runs_dir(tasks_root, &e.task_slug), &e.run.id, a),
+        Expand::Inputs => inputs_text(a),
+        Expand::Result => result_text(&e.run, index),
+    })
+}
+
+/// A read-only, wrapping box of `text` for a tab's panel.
+fn part_editor(text: String, window: &mut Window, cx: &mut App) -> Entity<Editor> {
+    cx.new(|cx| {
+        let mut e = Editor::auto_height(1, EXPANDED_MAX_LINES, window, cx);
+        e.set_read_only(true);
+        e.set_soft_wrap();
+        e.set_text(text, window, cx);
+        e
+    })
+}
+
+/// Bring `editor`'s text to `text` when it differs, keeping any selection
+/// in it otherwise.
+fn refresh_editor(editor: &Entity<Editor>, text: String, cx: &mut App) {
+    if editor.read(cx).text(cx) != text
+        && let Some(buffer) = editor.read(cx).buffer().read(cx).as_singleton()
+    {
+        buffer.update(cx, |b, cx| {
+            b.set_text(text, cx);
+        });
+    }
+}
+
+/// The prompt tab's panel content: the kept prompt, read when the tab was
+/// selected.
+fn prompt_content(editor: &Entity<Editor>) -> AnyElement {
+    editor.clone().into_any_element()
+}
+
+/// The inputs tab's panel content: attempt `a`'s inputs, kept current.
+fn inputs_content(editor: &Entity<Editor>, a: &StageAttempt, cx: &mut App) -> AnyElement {
+    refresh_editor(editor, inputs_text(a), cx);
+    editor.clone().into_any_element()
+}
+
+/// The result tab's panel content: what attempt `index` of `run` returned,
+/// kept current (a result arrives as the run goes on).
+fn result_content(
+    editor: &Entity<Editor>,
+    run: &::factory::Run,
+    index: usize,
+    cx: &mut App,
+) -> AnyElement {
+    refresh_editor(editor, result_text(run, index), cx);
+    editor.clone().into_any_element()
 }
 
 impl HarnessWorkspace {
@@ -226,9 +317,9 @@ impl HarnessWorkspace {
             .into_any_element()
     }
 
-    /// Attempt `index` of run `e`: a line of facts, a line of buttons, its
-    /// exchanges, and the parts expanded under it. The `first` in its card
-    /// has no rule above it.
+    /// Attempt `index` of run `e`: a line of facts, a strip of tabs with the
+    /// selected one's panel under it, and its exchanges. The `first` in its
+    /// card has no rule above it.
     fn render_factory_attempt(
         &self,
         view: &FactoryView,
@@ -281,18 +372,19 @@ impl HarnessWorkspace {
                 None => quiet_button(id("tab"), "tab closed", false, false, hx),
             }
         });
-        let toggle = |part: Expand, label: &'static str, cx: &mut Context<Self>| {
-            let open = view.expanded.contains_key(&(index, part));
-            part_tab(id(label), label, open, hx)
-                .aria_expanded(open)
+        let selected = view.expanded.get(&index);
+        let tab = |part: Expand, label: &'static str, cx: &mut Context<Self>| {
+            let on = selected.is_some_and(|(p, _)| *p == part);
+            part_tab(id(label), label, true, on, hx)
+                .aria_selected(on)
                 .on_click(cx.listener(move |ws, _, window, cx| {
                     ws.toggle_factory_expand(index, part, window, cx)
                 }))
         };
-        let prompt_button = if view.kept_prompts.contains(&index) {
-            toggle(Expand::Prompt, "Prompt", cx)
+        let prompt_tab = if view.kept_prompts.contains(&index) {
+            tab(Expand::Prompt, "Prompt", cx)
         } else {
-            quiet_button(id("prompt"), "prompt not kept", false, false, hx)
+            part_tab(id("prompt"), "prompt not kept", false, false, hx)
         };
         let dot = || div().text_color(hx.tx2).child("·");
         let facts = div()
@@ -354,16 +446,25 @@ impl HarnessWorkspace {
                     .children(glyph)
                     .child(activity_text(act))
             });
-        let buttons = div()
+        let strip = div()
             .flex()
-            .flex_wrap()
             .items_center()
-            .gap_1()
-            .ml(px(-6.0))
-            .children(tab_button)
-            .child(prompt_button)
-            .child(toggle(Expand::Inputs, "Inputs", cx))
-            .child(toggle(Expand::Result, "Result", cx));
+            .min_w_0()
+            .border_b_1()
+            .border_color(hx.border)
+            .child(prompt_tab)
+            .child(tab(Expand::Inputs, "Inputs", cx))
+            .child(tab(Expand::Result, "Result", cx))
+            .child(div().flex_1())
+            .children(tab_button);
+        let panel = selected.map(|(part, editor)| {
+            let content = match part {
+                Expand::Prompt => prompt_content(editor),
+                Expand::Inputs => inputs_content(editor, a, cx),
+                Expand::Result => result_content(editor, run, index, cx),
+            };
+            tab_panel(content, hx).mt_1()
+        });
         let exchanges = a.exchanges.iter().map(|x| {
             div()
                 .flex()
@@ -389,27 +490,6 @@ impl HarnessWorkspace {
                 .text_color(hx.tx1)
                 .child(format!("{} → {}{mark}", x.question, x.answer))
         });
-        let parts = [Expand::Prompt, Expand::Inputs, Expand::Result]
-            .into_iter()
-            .filter_map(|part| {
-                let editor = view.expanded.get(&(index, part))?;
-                // Inputs and the result can change as the run goes on (a
-                // result arrives); the prompt is the file read on opening.
-                let current = match part {
-                    Expand::Prompt => None,
-                    Expand::Inputs => Some(inputs_text(a)),
-                    Expand::Result => Some(result_text(run, index)),
-                };
-                if let Some(text) = current
-                    && editor.read(cx).text(cx) != text
-                    && let Some(buffer) = editor.read(cx).buffer().read(cx).as_singleton()
-                {
-                    buffer.update(cx, |b, cx| {
-                        b.set_text(text, cx);
-                    });
-                }
-                Some(value_box(editor.clone(), EXPANDED_MAX_LINES, hx).ml_4())
-            });
         div()
             .flex()
             .flex_col()
@@ -417,10 +497,10 @@ impl HarnessWorkspace {
             .when(!first, |d| d.mt_2().pt_2().border_t_1().border_color(hx.border))
             .child(facts)
             .children(activity_line)
-            .child(buttons)
+            .child(strip)
+            .children(panel)
             .children(exchanges)
             .children(review_answers)
-            .children(parts)
             .into_any_element()
     }
 
@@ -819,8 +899,9 @@ impl HarnessWorkspace {
         self.open_in_editor(path.to_string(), None, window, cx);
     }
 
-    /// Expand part `part` of attempt `index` of the chosen run, or fold it
-    /// away again. The prompt is read from its kept copy now, once.
+    /// A click on tab `part` of attempt `index` of the chosen run: select it,
+    /// or close its panel when it is the selected one ([`next_tab`]). The
+    /// prompt is read from its kept copy now, once.
     pub(crate) fn toggle_factory_expand(
         &mut self,
         index: usize,
@@ -832,46 +913,89 @@ impl HarnessWorkspace {
         let Some(view) = &self.factory_view else {
             return;
         };
-        let text = if view.expanded.contains_key(&(index, part)) {
-            None
-        } else {
-            let Some(e) = view
-                .chosen
-                .as_deref()
-                .and_then(|id| board_entry(&self.factory_board, id))
-            else {
-                return;
-            };
-            let Some(a) = e.run.attempts.get(index) else {
-                return;
-            };
-            Some(match part {
-                Expand::Prompt => kept_prompt(&::factory::runs_dir(&tasks_root, &e.task_slug), &e.run.id, a),
-                Expand::Inputs => inputs_text(a),
-                Expand::Result => result_text(&e.run, index),
-            })
+        let current = view.expanded.get(&index).map(|(p, _)| *p);
+        let editor = match next_tab(current, part) {
+            None => None,
+            Some(part) => {
+                let Some(text) = view
+                    .chosen
+                    .as_deref()
+                    .and_then(|id| board_entry(&self.factory_board, id))
+                    .and_then(|e| part_text(&tasks_root, e, index, part))
+                else {
+                    return;
+                };
+                Some((part, part_editor(text, window, cx)))
+            }
         };
-        let editor = text.map(|text| {
-            cx.new(|cx| {
-                let mut e = Editor::auto_height(1, EXPANDED_MAX_LINES, window, cx);
-                e.set_read_only(true);
-                e.set_soft_wrap();
-                e.set_text(text, window, cx);
-                e
-            })
-        });
         let Some(view) = self.factory_view.as_mut() else {
             return;
         };
         match editor {
-            Some(editor) => {
-                view.expanded.insert((index, part), editor);
+            Some(tab) => {
+                view.expanded.insert(index, tab);
             }
             None => {
-                view.expanded.remove(&(index, part));
+                view.expanded.remove(&index);
             }
         }
+        // A tab picked or closed by hand is never overridden by a default.
+        view.tabs_defaulted = true;
         cx.notify();
+    }
+
+    /// Set the tabs of the chosen run's open stage's attempts to their
+    /// defaults ([`default_tab`]): the newest one's result, else its kept
+    /// prompt; none for the others. Choosing another run or stage closes
+    /// every tab; the default is then given once, as soon as the newest
+    /// attempt has something to show (it may not have started, or kept its
+    /// prompt, yet), unless a tab was picked or closed by hand first. With
+    /// no `window` to make the panel's box in, it is given as soon as the
+    /// current update is over.
+    pub(super) fn sync_factory_tabs(&mut self, window: Option<&mut Window>, cx: &mut App) {
+        let tasks_root = self.data_dir.join("tasks");
+        let Some(view) = &self.factory_view else {
+            return;
+        };
+        let Some(key) = view.chosen.clone().zip(view.open_stage.clone()) else {
+            return;
+        };
+        let fresh = view.tabs_for.as_ref() != Some(&key);
+        if !fresh && view.tabs_defaulted {
+            return;
+        }
+        let entry = board_entry(&self.factory_board, &key.0);
+        let tab = entry.and_then(|e| {
+            let i = e.run.attempts.iter().rposition(|a| a.stage == key.1)?;
+            let a = &e.run.attempts[i];
+            let part = default_tab(true, a.result.is_some(), view.kept_prompts.contains(&i))?;
+            Some((i, part))
+        });
+        if let Some(view) = self.factory_view.as_mut()
+            && fresh
+        {
+            view.expanded.clear();
+            view.tabs_for = Some(key.clone());
+            view.tabs_defaulted = false;
+        }
+        let Some((index, part)) = tab else {
+            return;
+        };
+        let Some(window) = window else {
+            defer_factory_sync(cx);
+            return;
+        };
+        let Some(text) = board_entry(&self.factory_board, &key.0)
+            .and_then(|e| part_text(&tasks_root, e, index, part))
+        else {
+            return;
+        };
+        let editor = part_editor(text, window, cx);
+        let Some(view) = self.factory_view.as_mut() else {
+            return;
+        };
+        view.expanded.insert(index, (part, editor));
+        view.tabs_defaulted = true;
     }
 
     /// Send the feedback box's text (`answer` false) or the answer box's on

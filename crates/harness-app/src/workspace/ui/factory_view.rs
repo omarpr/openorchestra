@@ -62,12 +62,45 @@ const REQUEST_EXPANDED_MAX_H: f32 = 240.0;
 pub(super) const RETRY_TIP: &str =
     "Reruns the stage with this run's own prompt. To use a changed prompt, start a new run.";
 
-/// A part of an attempt in the stage record that can be expanded in place.
+/// A part of an attempt in the stage record, shown as one of its tabs.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub(crate) enum Expand {
     Prompt,
     Inputs,
     Result,
+}
+
+/// The tab an attempt shows after a click on `clicked` while `current` is
+/// selected: clicking the selected tab closes its panel, any other switches
+/// to it.
+pub(super) fn next_tab(current: Option<Expand>, clicked: Expand) -> Option<Expand> {
+    (current != Some(clicked)).then_some(clicked)
+}
+
+/// The tab an attempt starts with when its run or stage is chosen: the
+/// `newest` of the open stage shows its result when it has one, else its
+/// prompt when it was kept; any other starts with none.
+pub(super) fn default_tab(newest: bool, has_result: bool, prompt_kept: bool) -> Option<Expand> {
+    match (newest, has_result, prompt_kept) {
+        (false, _, _) => None,
+        (true, true, _) => Some(Expand::Result),
+        (true, false, true) => Some(Expand::Prompt),
+        (true, false, false) => None,
+    }
+}
+
+/// Bring the open Factory view's reads up to date, with the window to make
+/// its boxes in, as soon as the current update is over: for the callers that
+/// have none (a save path, the timer).
+pub(super) fn defer_factory_sync(cx: &mut App) {
+    cx.defer(|cx| {
+        if let Some(handle) = cx.windows().into_iter().find_map(|w| w.downcast::<HarnessWorkspace>()) {
+            let _ = handle.update(cx, |ws, window, cx| {
+                ws.sync_factory_view(Some(window), cx);
+                cx.notify();
+            });
+        }
+    });
 }
 
 /// Where the workflow a run's graph is drawn from came from.
@@ -268,10 +301,18 @@ pub(crate) struct FactoryView {
     pub chosen: Option<String>,
     /// The stage whose record is open under the graph.
     pub open_stage: Option<String>,
-    /// The expanded parts of attempts (by index into the run's attempts),
-    /// each a read-only box of its text. Cleared when another run is
-    /// chosen.
-    pub expanded: HashMap<(usize, Expand), Entity<Editor>>,
+    /// The selected tab of attempts (by index into the run's attempts),
+    /// with the read-only box of its text its panel shows: at most one per
+    /// attempt. Reset to the defaults ([`default_tab`]) when another run or
+    /// stage is chosen.
+    pub expanded: HashMap<usize, (Expand, Entity<Editor>)>,
+    /// The run and stage whose attempts' tabs were last reset, so they are
+    /// reset once per choice.
+    pub(super) tabs_for: Option<(String, String)>,
+    /// Since that reset, the newest attempt was given its default tab, or a
+    /// tab was picked or closed by hand: no default is given again, so a
+    /// tab closed stays closed.
+    pub(super) tabs_defaulted: bool,
     /// The feedback box for a stage awaiting approval.
     pub feedback: Entity<Editor>,
     /// The answer box for an agent's question.
@@ -337,6 +378,8 @@ impl FactoryView {
             .filter(|stage| !stage.is_empty());
         self.chosen = run_id;
         self.expanded.clear();
+        self.tabs_for = None;
+        self.tabs_defaulted = false;
         self.kept_prompts.clear();
         self.review = None;
         self.answers = None;
@@ -594,7 +637,7 @@ impl HarnessWorkspace {
     /// Open the Factory view, or bring it to `run_id` when it is open:
     /// choose `run_id` (else, on first opening, the first listed run) and
     /// open its current stage. A run already chosen keeps its open stage
-    /// and expanded parts. `focus_answer` opens the current stage and puts
+    /// and selected tabs. `focus_answer` opens the current stage and puts
     /// the keyboard in its answer box, for an agent's question.
     pub(crate) fn open_factory_view(
         &mut self,
@@ -625,6 +668,8 @@ impl HarnessWorkspace {
                 chosen: None,
                 open_stage: None,
                 expanded: HashMap::new(),
+                tabs_for: None,
+                tabs_defaulted: false,
                 feedback,
                 answer,
                 drawn: None,
@@ -693,6 +738,7 @@ impl HarnessWorkspace {
             view.open_stage = board_entry(board, run_id)
                 .map(|e| run_stage(&e.run))
                 .filter(|stage| !stage.is_empty());
+            self.sync_factory_tabs(Some(window), cx);
             cx.notify();
         }
     }
@@ -833,7 +879,7 @@ impl HarnessWorkspace {
     /// another instance holds, and for the chosen run, the workflow its
     /// graph is drawn from (its own, loaded or saved, else the app's current
     /// one) and which of its attempts kept their prompt.
-    fn sync_factory_view(&mut self, window: Option<&mut Window>, cx: &mut App) {
+    fn sync_factory_view(&mut self, mut window: Option<&mut Window>, cx: &mut App) {
         if self.factory_view.is_none() {
             return;
         }
@@ -932,7 +978,8 @@ impl HarnessWorkspace {
             view.kept_prompts = kept;
             view.menu_open &= menu_shown;
         }
-        self.sync_review(run_id, attempt, brief, window, cx);
+        self.sync_review(run_id, attempt, brief, window.as_deref_mut(), cx);
+        self.sync_factory_tabs(window, cx);
     }
 
     /// Make the chosen run's cached review brief `brief`, keeping each
@@ -1036,16 +1083,7 @@ impl HarnessWorkspace {
             editors,
         });
         if missing {
-            // No window to make the boxes in (a save path, the timer): do it
-            // as soon as the current update is over.
-            cx.defer(|cx| {
-                if let Some(handle) = cx.windows().into_iter().find_map(|w| w.downcast::<HarnessWorkspace>()) {
-                    let _ = handle.update(cx, |ws, window, cx| {
-                        ws.sync_factory_view(Some(window), cx);
-                        cx.notify();
-                    });
-                }
-            });
+            defer_factory_sync(cx);
         }
     }
 
@@ -1067,10 +1105,12 @@ impl HarnessWorkspace {
         }
     }
 
-    /// Open `stage`'s record under the graph.
-    fn open_factory_stage(&mut self, stage: &str, cx: &mut Context<Self>) {
+    /// Open `stage`'s record under the graph, its attempts' tabs at their
+    /// defaults when it was not open already.
+    fn open_factory_stage(&mut self, stage: &str, window: &mut Window, cx: &mut Context<Self>) {
         if let Some(view) = self.factory_view.as_mut() {
             view.open_stage = Some(stage.to_string());
+            self.sync_factory_tabs(Some(window), cx);
             cx.notify();
         }
     }
@@ -1896,7 +1936,9 @@ impl HarnessWorkspace {
                     let bg = hx.surface;
                     d.hover(move |d| d.bg(bg))
                 })
-                .on_click(cx.listener(move |ws, _, _, cx| ws.open_factory_stage(&click, cx)))
+                .on_click(cx.listener(move |ws, _, window, cx| {
+                    ws.open_factory_stage(&click, window, cx)
+                }))
                 .child(
                     div()
                         .flex()
@@ -1998,6 +2040,26 @@ mod tests {
         assert!(should_choose(Some("a"), Some("b")));
         assert!(should_choose(Some("a"), None));
         assert!(should_choose(None, Some("a")));
+    }
+
+    #[test]
+    fn clicking_a_tab_selects_it_and_clicking_it_again_closes_it() {
+        let (prompt, inputs, result) = (Expand::Prompt, Expand::Inputs, Expand::Result);
+        assert_eq!(next_tab(None, result), Some(result));
+        assert_eq!(next_tab(Some(result), result), None);
+        assert_eq!(next_tab(Some(prompt), inputs), Some(inputs));
+        assert_eq!(next_tab(Some(inputs), prompt), Some(prompt));
+    }
+
+    #[test]
+    fn the_newest_attempt_starts_on_its_result_else_its_kept_prompt() {
+        assert_eq!(default_tab(true, true, true), Some(Expand::Result));
+        assert_eq!(default_tab(true, true, false), Some(Expand::Result));
+        assert_eq!(default_tab(true, false, true), Some(Expand::Prompt));
+        assert_eq!(default_tab(true, false, false), None);
+        // Older attempts start closed.
+        assert_eq!(default_tab(false, true, true), None);
+        assert_eq!(default_tab(false, false, true), None);
     }
 
     #[test]
