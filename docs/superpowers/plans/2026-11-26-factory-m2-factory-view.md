@@ -612,6 +612,90 @@ Added 2026-11-26 at the owner's request, after seeing the Factory view: an appro
 
 ---
 
+### Task 11b: Open questions for the reviewer
+
+Added 2026-11-26 at the owner's request. Design: "Open questions for the reviewer".
+
+**Files:**
+- Modify: `crates/factory/blueprints/default/blueprint.yaml` (spec outputs), `crates/factory/blueprints/default/stages/spec.md` (prompt), `crates/factory/src/run.rs`, new `crates/factory/src/review.rs` (+ `lib.rs`)
+- Modify: `crates/harness-app/src/workspace/factory_board.rs`, `crates/harness-app/src/workspace/factory.rs`, `crates/harness-app/src/workspace/ui/factory_record.rs`, `crates/harness-app/src/workspace/ui/factory_view.rs`
+- Test: inline tests in each
+
+**Interfaces:**
+- Produces (factory crate):
+  - `pub struct OpenQuestion { pub question: String, pub options: Vec<String>, pub recommended: Option<String>, pub why: Option<String> }`
+  - `pub fn parse_open_questions(value: &serde_json::Value) -> Option<Vec<OpenQuestion>>`: a list, or a string holding a JSON list; `None` when malformed (not a list, or an entry without a non-blank `question`). Blank `recommended`/`why` → `None`.
+  - `pub struct ReviewAnswer { pub question: String, pub answer: String, pub recommended: bool }` (Serialize/Deserialize/Clone/PartialEq/Debug)
+  - `StageAttempt.review_answers: Vec<ReviewAnswer>` (`#[serde(default)]`)
+  - `pub fn answers_feedback(answers: &[ReviewAnswer], note: Option<&str>) -> String`: exactly `"Answers to your open questions:\n- <question>: <answer>\n..."`, then a blank line and the note when the note is non-blank.
+  - `impl Run { pub fn send_answers(&mut self, bp: &Blueprint, answers: Vec<ReviewAnswer>, note: Option<&str>, now: &str) -> Step }`: valid only in `AwaitingApproval`; records the answers on the current attempt, then reruns the stage exactly as `send_feedback` does with `answers_feedback(..)` as the text. Otherwise `Step::Park`.
+  - `impl Run { pub fn approve_with(&mut self, bp: &Blueprint, answers: Vec<ReviewAnswer>, now: &str) -> Step }`: records the answers (all `recommended: true`), then `approve`. Refused (`Park`, nothing recorded) if any answer is not recommended.
+- Blueprint: the spec stage's `outputs` gains the line `open_questions: a JSON list of the decisions you could not make yourself, each {"question", "options" (optional), "recommended", "why"}; [] when there are none.` The spec prompt gains a step telling the agent to list every decision it could not make in `open_questions` with options and a recommendation, and, when `feedback` starts with "Answers to your open questions:", to apply those answers to the spec and drop them from `open_questions`.
+- App:
+  - `factory_board::ReviewBrief` gains `questions: Option<Vec<OpenQuestion>>` (from the `open_questions` output); that output is left out of `items` when it parses, kept as a raw item when it doesn't.
+  - `pub(crate) fn answers_match(questions: &[OpenQuestion], chosen: &[Option<String>]) -> bool` (every chosen answer is `Some` and equals that question's `recommended`).
+  - `FactoryView` keeps the chosen answers per (run id, attempt index): `Vec<Option<String>>` preset to each `recommended`, plus one "Other…" single-line editor per question (created in sync like the value editors). Typing in Other sets that question's answer to the trimmed text (empty → back to unanswered).
+  - Run-keyed actions `factory_send_answers(run_id, answers, note, window, cx) -> bool` and `factory_approve_with(run_id, answers, window, cx) -> bool`, guarded like the others. The record's Approve calls `factory_approve_with` when the brief has questions, else `factory_approve`.
+  - Render: a card per question (question bold; "Recommended: <answer> — <why>" dim; option buttons, selected one accent; the Other box), then the buttons: **Send answers** (primary) when `!answers_match`, with **Approve** disabled and the tooltip "You changed an answer. Send it so the spec takes it in."; otherwise **Approve** primary as today. **Send feedback** stays and, when questions exist, sends the answers too (`factory_send_answers` with the box text as the note). Attempt records show their `review_answers` under the attempt.
+
+- [ ] **Step 1: Write the failing tests** (factory crate)
+
+```rust
+#[test] fn parses_open_questions_from_a_list_or_a_string() {
+    let v = serde_json::json!([{"question":"Which menu?","options":["View","File"],"recommended":"View","why":"It holds toggles"}]);
+    assert_eq!(parse_open_questions(&v).unwrap()[0].recommended.as_deref(), Some("View"));
+    assert_eq!(parse_open_questions(&serde_json::json!(v.to_string())).unwrap().len(), 1);
+    assert_eq!(parse_open_questions(&serde_json::json!([])), Some(vec![]));
+}
+#[test] fn malformed_open_questions_are_none() { /* {"q":1}, [{"options":[]}], [{"question":"  "}], "not json" → None */ }
+#[test] fn answers_feedback_lists_each_answer_then_the_note() {
+    // [("Which menu?","File",false)], Some("also rename it") →
+    // "Answers to your open questions:\n- Which menu?: File\n\nalso rename it"
+    // note None or "  " → no trailing blank line + note
+}
+#[test] fn send_answers_reruns_the_stage_with_the_answers_as_feedback() {
+    // builtin; AwaitingApproval at spec; send_answers → Start { stage: "spec", attempt: 2 }
+    // attempt 1 review_answers recorded; attempt 2 inputs["note"] (the input send_feedback fills) == answers_feedback(..)
+}
+#[test] fn approve_with_records_recommended_answers_and_refuses_a_changed_one() {}
+#[test] fn m1_attempts_load_without_review_answers() {}
+```
+
+App tests (`factory_board.rs`):
+
+```rust
+#[test] fn review_brief_turns_open_questions_into_cards() { /* questions Some(1), open_questions absent from items */ }
+#[test] fn a_malformed_open_questions_stays_a_raw_item() {}
+#[test] fn answers_match_only_when_every_answer_is_the_recommendation() {
+    // [Some("View")] vs recommended View → true; [Some("File")] → false; [None] → false; no recommendation + Some("x") → false
+}
+```
+
+- [ ] **Step 2: Run to see them fail.** **Step 3: Implement** (factory crate first, then the app). **Step 4: Run** `cargo test -p factory && cargo clippy -p factory --all-targets -- -D warnings && cargo fmt -p factory --check`, then `cd crates/harness-app && cargo test && cargo clippy --all-targets -- -D warnings` → PASS.
+- [ ] **Step 5: Commit** with CHANGELOG Added "A spec waiting for approval lists its open questions with options and a recommendation; changing an answer sends it back so the spec takes it in." (`feat(factory): open questions for the reviewer, answered in the Factory view`)
+
+---
+
+### Task 11c: Polish the Factory view
+
+Added 2026-11-26 at the owner's request. Design: "Polish pass". Visual only; behaviour and copy unchanged.
+
+**Files:**
+- Modify: `crates/harness-app/src/workspace/ui/factory_graph.rs`, `factory_view.rs`, `factory_record.rs`
+- Test: inline tests for the geometry change
+
+**Interfaces:**
+- `graph_geometry` scale: `width / natural_width` clamped to `[0.8, 1.6]` (was `[0.8, 1.0]`). Box text: stage name 13 px, worker and status lines 11 px, multiplied by the scale.
+- Run header: the run's `request` (first three lines; a **Show all** / **Show less** toggle when longer), then `task <name> · <workflow> · started <display_stamp>`, a state pill (the group colour) and **Open task**.
+- List rows: an 8 px state dot in the group's colour (Needs you amber, Running accent, Failed red, Done green), task name, `row_line`, and right-aligned time (`elapsed_text` while running, else `display_stamp` of the last attempt's finish); 10 px vertical padding; hover `surface_hover`; selected keeps its fill plus a 2 px accent left border.
+- Stage record: three cards (rounded, `bg1`, 1 px border, 12 px padding, 12 px gap): **Review** (the brief and questions, only while awaiting approval), **Attempts** (line 1: `#N  start → finish  ·  N corrections · N nudges  ·  outcome`; line 2: Tab / Prompt / Inputs / Result as small quiet buttons; expanded parts below), **Actions** (the feedback or answer box and buttons). The area below the graph scrolls as one.
+
+- [ ] **Step 1: Write the failing test** `graph_scales_up_to_fill_a_wide_pane` (default layout, width 1400 px → scale 1.6, box width 160 px) and update `default_graph_fits_and_marks_the_taken_path` if its width now scales up.
+- [ ] **Step 2: Run to see it fail.** **Step 3: Implement.** **Step 4: Run** `cd crates/harness-app && cargo test && cargo clippy --all-targets -- -D warnings` → PASS.
+- [ ] **Step 5: Commit** with CHANGELOG Changed "The Factory view's graph fills its pane, runs show their request, and the stage record is laid out in cards." (`feat(app): polish the Factory view`)
+
+---
+
 ### Task 12: Live check in the scratch app (controller, with the owner)
 
 Not for a subagent. The controller runs it from the desktop app session.
@@ -623,6 +707,8 @@ Not for a subagent. The controller runs it from the desktop app session.
   2. **Send feedback** on a spec: a second spec attempt appears in its record, with the feedback loop lit.
   3. An ask answered from the view: the same agent carries on (one attempt, an exchange shown). Then an ask whose agent tab was closed first: the answer starts a fresh attempt.
   4. An approval mark changed in the start dialog (spec off) takes effect.
-  5. Stage tab titles, ✓ on finished tabs, no waiting pill held by finished tabs, chips on the task row.
-  6. Also retry `test4` (M1's leftover) to confirm the M1 handoff opens its PR.
+  5. Open questions: a spec with open questions shows cards; changing an answer turns Approve into Send answers, and the rerun spec takes the answer in.
+  6. The polish pass reads well at the owner's window size.
+  7. Stage tab titles, ✓ on finished tabs, no waiting pill held by finished tabs, chips on the task row.
+  8. Also retry `test4` (M1's leftover) to confirm the M1 handoff opens its PR.
 - [ ] **Step 4:** Record the outcome and any follow-ups at the end of this plan, as M1 did; commit (`docs(factory): record M2 outcome and follow-ups in the plan`).

@@ -332,6 +332,53 @@ user's blueprint changes while it runs.
   with the parse error, as a broken user blueprint is reported today, and
   the other runs carry on.
 
+### Open questions for the reviewer (owner request, 2026-11-26)
+
+The owner asked that a stage waiting for approval hand the reviewer its open
+questions in a structured form, so answering is easy.
+
+- **The spec stage outputs `open_questions`**: a JSON list of the decisions it
+  could not make itself, each `{"question": "...", "options": ["...", ...],
+  "recommended": "...", "why": "..."}`. `options` is optional (free-text
+  answer); `recommended` is one of the options, or a suggested answer; `why`
+  is one line. An empty list when there are none. The stage prompt tells the
+  agent to put every such decision here, not only in the spec's prose.
+- **In the review brief**, `open_questions` is not shown as a raw value.
+  Each question is a card: the question; "Recommended: <answer>" with the
+  reason; the options as buttons with the recommended one selected; an
+  "Other…" box for a different answer. A question with no recommendation
+  starts unanswered.
+- **What the answers do (owner's choice A):**
+  - If every answer is the recommendation, **Approve** moves on as before.
+  - If any answer differs, or a question has no recommendation, the primary
+    button is **Send answers**. It reruns the stage with the answers (and any
+    text in the feedback box) as its feedback, so the committed spec takes
+    them in and stays the record of what was decided. **Approve** is disabled
+    with the tooltip "You changed an answer. Send it so the spec takes it
+    in." until the answers match the recommendations again.
+  - The answers are saved on the attempt, so its record shows what was
+    chosen, and the next spec attempt's prompt lists them.
+- **A malformed `open_questions`** (not a list, or entries without a
+  `question`) is shown as a plain value with its raw text, as before; it
+  never blocks approval **(my call)**. A JSON list given as a string is
+  accepted.
+
+### Polish pass (owner request, 2026-11-26)
+
+The owner asked to polish the view further. From their screenshot:
+- **Graph:** scale up to fill the pane's width (up to 1.6×), with readable
+  text: stage names about 13 px and the lines under them about 11 px at 1×.
+- **Run header:** shows the run's request (first three lines, then "Show
+  all"), the task, the workflow name, when it started, and a state pill.
+- **Run list rows:** a coloured state dot, the task name, the row line, and
+  the elapsed or finished time right-aligned; clearer hover and selected
+  states and more spacing.
+- **Stage record as cards:** a Review card (the brief and open questions),
+  an Attempts card (each attempt's facts on one line, its Tab / Prompt /
+  Inputs / Result buttons on a second line as small quiet buttons), and an
+  Actions bar (feedback box and buttons) at the bottom. Everything below the
+  graph scrolls as one.
+
 ### Approvals and feedback
 
 - **Approve** works as in M1, but by run id (see Run-keyed actions).
