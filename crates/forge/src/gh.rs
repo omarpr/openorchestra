@@ -53,6 +53,36 @@ impl<R: CommandRunner> GhCli<R> {
         }
     }
 
+    /// The pull request at `url`, read by number (`gh pr view`), or `None`
+    /// when gh fails or prints something unexpected.
+    fn pr_by_url(&self, repo_dir: &Path, url: &str) -> Option<PrInfo> {
+        let out = self
+            .run_gh(
+                repo_dir,
+                &[
+                    "pr",
+                    "view",
+                    "--json",
+                    "number,state,isDraft,title,url",
+                    "--",
+                    url,
+                ],
+            )
+            .ok()?;
+        if !out.success() {
+            return None;
+        }
+        let pr: GhPrView = serde_json::from_str(&out.stdout).ok()?;
+        Some(PrInfo {
+            number: pr.number,
+            state: map_pr_state(&pr.state, pr.is_draft).ok()?,
+            title: pr.title,
+            url: pr
+                .url
+                .filter(|u| u.starts_with("https://") || u.starts_with("http://")),
+        })
+    }
+
     fn run_gh(&self, repo_dir: &Path, args: &[&str]) -> Result<CommandOutput, ForgeError> {
         self.runner
             .run(Some(repo_dir), "gh", args)
@@ -88,6 +118,18 @@ struct GhCheck {
     /// `pass` | `fail` | `pending` | `skipping` | `cancel`
     #[serde(default)]
     bucket: String,
+}
+
+/// The pull request URL `gh pr create` prints as its last line, with its
+/// number: only an `http(s)://…/pull/<n>` URL counts.
+fn created_pr_url(stdout: &str) -> Option<(String, u64)> {
+    let line = stdout.lines().map(str::trim).rfind(|l| !l.is_empty())?;
+    if !(line.starts_with("https://") || line.starts_with("http://")) {
+        return None;
+    }
+    let (_, tail) = line.rsplit_once("/pull/")?;
+    let number = tail.parse().ok()?;
+    Some((line.to_string(), number))
 }
 
 /// gh's stderr when a branch has no PR (`gh pr checks`):
@@ -242,16 +284,39 @@ impl<R: CommandRunner> Forge for GhCli<R> {
             });
         }
 
-        // `gh pr create` prints the new PR's URL, not JSON. Rather than parse
-        // the URL, re-read the branch so the returned PrInfo comes from the
-        // same code path the badges use — one source of truth for PR state.
-        self.pr_for_branch(repo_dir, &req.branch)?
-            .ok_or_else(|| ForgeError::Parse {
+        // `gh pr create` prints the new PR's URL, not JSON. Read that PR by
+        // its URL: gh looks it up by number. The branch read below filters on
+        // `--author`, which sends gh through GitHub search, and search can
+        // miss a PR made a second ago, failing a handoff whose PR exists.
+        let created = created_pr_url(&out.stdout);
+        if let Some((url, _)) = &created {
+            if let Some(pr) = self.pr_by_url(repo_dir, url) {
+                return Ok(pr);
+            }
+        }
+        if let Some(pr) = self.pr_for_branch(repo_dir, &req.branch)? {
+            return Ok(pr);
+        }
+        // gh printed the URL, so the PR exists even if neither read sees it
+        // yet: describe it from the request.
+        match created {
+            Some((url, number)) => Ok(PrInfo {
+                number,
+                state: if req.draft {
+                    PrState::Draft
+                } else {
+                    PrState::Open
+                },
+                title: req.title.clone(),
+                url: Some(url),
+            }),
+            None => Err(ForgeError::Parse {
                 message: format!(
                     "gh pr create succeeded but no PR is visible for {:?}",
                     req.branch
                 ),
-            })
+            }),
+        }
     }
 
     fn checks_for_branch(

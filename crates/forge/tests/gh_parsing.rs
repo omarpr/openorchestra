@@ -348,18 +348,91 @@ fn create_request() -> CreatePrRequest {
 const CREATE_ARGS: &str = "pr create --head feat/nav --title Add worktree navigation sidebar \
                            --body body --base main";
 
+const NEW_PR_URL: &str = "https://github.com/o/r/pull/128";
+const NEW_PR_VIEW_ARGS: &str =
+    "pr view --json number,state,isDraft,title,url -- https://github.com/o/r/pull/128";
+const NEW_PR_VIEW: &str = r#"{"isDraft":true,"number":128,"state":"OPEN","title":"Add worktree navigation sidebar","url":"https://github.com/o/r/pull/128"}"#;
+
 #[test]
-fn create_pr_reports_the_created_pr() {
-    // gh prints a URL, not JSON, so the backend re-reads the branch — that way
-    // the returned PrInfo comes from the same path the badges use.
+fn create_pr_reads_the_new_pr_by_the_url_gh_prints() {
+    // gh prints the new PR's URL. Reading that PR by its URL looks it up by
+    // number; the branch list (`--author @me`) goes through GitHub search,
+    // which can miss a PR made a second ago. No VIEW_ARGS is recorded, so a
+    // branch list here would panic.
     let gh = GhCli::with_runner(
         FakeRunner::new(true)
-            .ok(CREATE_ARGS, 0, "https://github.com/o/r/pull/128\n", "")
+            .ok(CREATE_ARGS, 0, &format!("{NEW_PR_URL}\n"), "")
+            .ok(NEW_PR_VIEW_ARGS, 0, NEW_PR_VIEW, ""),
+    );
+    let pr = gh.create_pr(repo(), &create_request()).unwrap();
+    assert_eq!(pr.number, 128);
+    assert_eq!(pr.state, PrState::Draft);
+    assert_eq!(pr.url.as_deref(), Some(NEW_PR_URL));
+}
+
+#[test]
+fn create_pr_takes_the_url_from_the_last_line_of_gh_output() {
+    // gh may print a note before the URL (e.g. "Warning: 1 uncommitted change").
+    let gh = GhCli::with_runner(
+        FakeRunner::new(true)
+            .ok(
+                CREATE_ARGS,
+                0,
+                &format!("Warning: 1 uncommitted change\n{NEW_PR_URL}\n"),
+                "",
+            )
+            .ok(NEW_PR_VIEW_ARGS, 0, NEW_PR_VIEW, ""),
+    );
+    assert_eq!(gh.create_pr(repo(), &create_request()).unwrap().number, 128);
+}
+
+#[test]
+fn create_pr_reads_the_branch_when_gh_prints_no_url() {
+    let gh = GhCli::with_runner(
+        FakeRunner::new(true)
+            .ok(CREATE_ARGS, 0, "", "")
             .ok(VIEW_ARGS, 0, PR_OPEN, ""),
     );
     let pr = gh.create_pr(repo(), &create_request()).unwrap();
     assert_eq!(pr.number, 128);
     assert_eq!(pr.state, PrState::Open);
+}
+
+#[test]
+fn create_pr_succeeds_from_the_url_when_neither_read_finds_the_pr() {
+    // The PR exists (gh printed its URL); a failed view and a lagging search
+    // must not turn a created PR into a failed handoff.
+    let gh = GhCli::with_runner(
+        FakeRunner::new(true)
+            .ok(
+                &format!("{CREATE_ARGS} --draft"),
+                0,
+                &format!("{NEW_PR_URL}\n"),
+                "",
+            )
+            .ok(NEW_PR_VIEW_ARGS, 1, "", "HTTP 502: Bad Gateway\n")
+            .ok(VIEW_ARGS, 0, "[]", ""),
+    );
+    let mut req = create_request();
+    req.draft = true;
+    let pr = gh.create_pr(repo(), &req).unwrap();
+    assert_eq!(pr.number, 128);
+    assert_eq!(pr.state, PrState::Draft);
+    assert_eq!(pr.title, "Add worktree navigation sidebar");
+    assert_eq!(pr.url.as_deref(), Some(NEW_PR_URL));
+}
+
+#[test]
+fn create_pr_ignores_a_printed_url_that_is_not_a_pull_request() {
+    // Only an http(s) `/pull/<n>` URL is trusted; anything else falls back to
+    // the branch read, and with no PR there it is still an error.
+    let gh = GhCli::with_runner(
+        FakeRunner::new(true)
+            .ok(CREATE_ARGS, 0, "file:///etc/passwd/pull/1\n", "")
+            .ok(VIEW_ARGS, 0, "[]", ""),
+    );
+    let err = gh.create_pr(repo(), &create_request()).unwrap_err();
+    assert!(matches!(err, ForgeError::Parse { .. }), "{err:?}");
 }
 
 #[test]
