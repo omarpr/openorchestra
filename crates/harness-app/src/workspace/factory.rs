@@ -1002,6 +1002,17 @@ fn open_or_find_pr(
     }
 }
 
+/// The commit at `cwd`'s HEAD (`git rev-parse HEAD`).
+fn head_commit(cwd: &Path) -> Result<String, String> {
+    let head = worktrees::CommandRunner::run(&NoPromptRunner, Some(cwd), "git", &["rev-parse", "HEAD"])
+        .map_err(|e| e.to_string())?;
+    let commit = head.stdout.trim().to_string();
+    if head.status != Some(0) || commit.is_empty() {
+        return Err(format!("git rev-parse HEAD failed: {}", head.stderr.trim()));
+    }
+    Ok(commit)
+}
+
 /// For a CI watch: the commit at `cwd`'s HEAD, after pushing it to
 /// `branch` on the default remote (a no-op when the remote is current).
 fn push_for_watch(cwd: &Path, branch: &str) -> Result<String, String> {
@@ -1009,12 +1020,7 @@ fn push_for_watch(cwd: &Path, branch: &str) -> Result<String, String> {
     let remote = git
         .default_remote(cwd)
         .ok_or_else(|| "the repository has no remote to push to".to_string())?;
-    let head = worktrees::CommandRunner::run(&NoPromptRunner, Some(cwd), "git", &["rev-parse", "HEAD"])
-        .map_err(|e| e.to_string())?;
-    let commit = head.stdout.trim().to_string();
-    if head.status != Some(0) || commit.is_empty() {
-        return Err(format!("git rev-parse HEAD failed: {}", head.stderr.trim()));
-    }
+    let commit = head_commit(cwd)?;
     git.push(cwd, Some((remote.as_str(), branch)))
         .map_err(|e| e.to_string())?;
     Ok(commit)
@@ -1142,14 +1148,19 @@ pub(crate) enum DeliverPlan {
     NoPr,
     /// The PR an `open_pr` stage opened passed CI: take it out of draft.
     MarkReady(String),
-    /// The PR an `open_pr` stage opened did not pass CI: leave it a draft.
-    LeaveDraft(String),
+    /// The PR an `open_pr` stage opened did not pass CI on the branch's
+    /// commit: leave it a draft, saying why (`note`).
+    LeaveDraft { url: String, note: &'static str },
     /// No PR yet: push and open a draft (Request to PR's handoff).
     OpenDraft,
 }
 
 /// The note (and output) of a `deliver` that left the PR a draft.
 const LEFT_A_DRAFT: &str = "left the PR as a draft: CI did not pass";
+/// The same, when CI passed on an older commit than the branch's.
+const LEFT_NEW_COMMITS: &str = "left the PR as a draft: new commits since CI passed";
+/// The same, when the branch's commit could not be read.
+const LEFT_UNREAD_HEAD: &str = "left the PR as a draft: could not read the branch's commit";
 
 /// The PR an `open_pr` stage of `run` opened: the `pr_url` of its latest
 /// Done attempt. Read from the run, never looked up by branch (GitHub's
@@ -1175,26 +1186,50 @@ fn foreman_job_of(bp: &Blueprint, stage: &str) -> Option<ForemanJob> {
     bp.stage(stage).and_then(|s| s.does)
 }
 
-/// Whether `run`'s latest `watch_ci` stage last ended green.
-fn last_watch_green(run: &Run, bp: &Blueprint) -> bool {
-    run.attempts
+/// The commit `run`'s latest `watch_ci` stage last passed CI on: the
+/// `commit` of its latest Done attempt, when that one ended green. `None`
+/// when it did not (or recorded no commit), or there was no watch.
+fn last_green_commit(run: &Run, bp: &Blueprint) -> Option<Option<String>> {
+    let stage = &run
+        .attempts
         .iter()
         .rev()
-        .find(|a| foreman_job_of(bp, &a.stage) == Some(ForemanJob::WatchCi))
-        .is_some_and(|a| run.last_outcome(&a.stage).as_deref() == Some("green"))
+        .find(|a| foreman_job_of(bp, &a.stage) == Some(ForemanJob::WatchCi))?
+        .stage;
+    let outputs = run
+        .attempts
+        .iter()
+        .rev()
+        .filter(|a| &a.stage == stage)
+        .find_map(|a| match &a.result {
+            Some(::factory::StageResult::Done { outputs, .. }) => Some(outputs),
+            _ => None,
+        })?;
+    (outputs.get("outcome").and_then(|v| v.as_str()) == Some("green")).then(|| {
+        outputs
+            .get("commit")
+            .and_then(|v| v.as_str())
+            .map(String::from)
+    })
 }
 
 /// What `run`'s `deliver` stage does: nothing to open, mark the open PR
-/// ready (only after a green watch), leave it a draft, or open a draft.
-pub(crate) fn deliver_plan(run: &Run, bp: &Blueprint) -> DeliverPlan {
+/// ready (only after a green watch on `head`, the worktree's commit now:
+/// `None` when it could not be read), leave it a draft, or open a draft.
+pub(crate) fn deliver_plan(run: &Run, bp: &Blueprint, head: Option<&str>) -> DeliverPlan {
     if pr_request(run, "").is_none() {
         return DeliverPlan::NoPr;
     }
-    match open_pr_url(run, bp) {
-        Some(url) if last_watch_green(run, bp) => DeliverPlan::MarkReady(url),
-        Some(url) => DeliverPlan::LeaveDraft(url),
-        None => DeliverPlan::OpenDraft,
-    }
+    let Some(url) = open_pr_url(run, bp) else {
+        return DeliverPlan::OpenDraft;
+    };
+    let note = match (last_green_commit(run, bp), head) {
+        (None, _) => LEFT_A_DRAFT,
+        (Some(_), None) => LEFT_UNREAD_HEAD,
+        (Some(Some(green)), Some(head)) if green == head => return DeliverPlan::MarkReady(url),
+        (Some(_), Some(_)) => LEFT_NEW_COMMITS,
+    };
+    DeliverPlan::LeaveDraft { url, note }
 }
 
 /// Whether `run` is running a `watch_ci` stage of `bp`.
@@ -2336,12 +2371,43 @@ impl HarnessWorkspace {
     /// PR an `open_pr` stage opened is marked ready after a green watch, or
     /// else left a draft; with no PR yet, the task's branch is pushed and a
     /// draft PR opened from the implement stage's title and body.
+    /// The worktree's commit is read first, off the UI thread: a PR is
+    /// marked ready only for the commit CI passed on.
     fn run_factory_deliver(&mut self, run_id: &str, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(live) = self.factory.runs.get(run_id) else {
+            return;
+        };
+        let cwd = live.cwd.clone();
+        let attempts = live.run.attempts.len();
+        let run_id = run_id.to_string();
+        cx.spawn_in(window, async move |view, cx| {
+            let head = cx.background_spawn(async move { head_commit(&cwd) }).await;
+            view.update_in(cx, |ws, window, cx| {
+                if ws.factory_on_attempts(&run_id, attempts) {
+                    let head = head
+                        .inspect_err(|e| log::warn!("factory deliver: {e}"))
+                        .ok();
+                    ws.factory_deliver(&run_id, head.as_deref(), window, cx);
+                }
+            })
+            .ok();
+        })
+        .detach();
+    }
+
+    /// [`Self::run_factory_deliver`] once the worktree's commit `head` is read.
+    fn factory_deliver(
+        &mut self,
+        run_id: &str,
+        head: Option<&str>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         let task = self.factory_task(run_id).map(|(name, _)| name).unwrap_or_default();
         let Some(live) = self.factory.runs.get(run_id) else {
             return;
         };
-        let plan = deliver_plan(&live.run, &live.blueprint);
+        let plan = deliver_plan(&live.run, &live.blueprint, head);
         let no_pr = no_pr_note(&live.run, &task);
         let cwd = live.cwd.clone();
         match plan {
@@ -2355,11 +2421,11 @@ impl HarnessWorkspace {
                 Ok(Some(req)) => self.push_and_open_pr(run_id, req, window, cx),
                 other => self.finish_factory_handoff(run_id, other.map(|_| None), window, cx),
             },
-            DeliverPlan::LeaveDraft(url) => {
-                self.set_note(format!("‘{task}’: {LEFT_A_DRAFT}: {url}"));
+            DeliverPlan::LeaveDraft { url, note } => {
+                self.set_note(format!("‘{task}’: {note}: {url}"));
                 let outputs = BTreeMap::from([
                     ("pr_url".to_string(), serde_json::json!(url)),
-                    ("note".to_string(), serde_json::json!(LEFT_A_DRAFT)),
+                    ("note".to_string(), serde_json::json!(note)),
                 ]);
                 self.finish_factory_job(run_id, None, Ok(outputs), window, cx);
             }
@@ -4323,13 +4389,13 @@ mod tests {
     fn deliver_without_an_open_pr_pushes_and_opens_a_draft() {
         // Request to PR: implement, then the handoff opens the draft.
         let run = run_at_handoff(&[IMPLEMENTED]);
-        assert_eq!(deliver_plan(&run, &Blueprint::builtin()), DeliverPlan::OpenDraft);
+        assert_eq!(deliver_plan(&run, &Blueprint::builtin(), Some("abc")), DeliverPlan::OpenDraft);
         // An open_pr that failed left no PR behind.
         let run = run_at_handoff(&[IMPLEMENTED, ("create_pr", &[])]);
-        assert_eq!(deliver_plan(&run, &ready_pr()), DeliverPlan::OpenDraft);
+        assert_eq!(deliver_plan(&run, &ready_pr(), Some("abc")), DeliverPlan::OpenDraft);
         // An answer-only run opens nothing.
         let run = run_at_handoff(&[("triage", &[("goal", "question"), ("answer", "Yes.")])]);
-        assert_eq!(deliver_plan(&run, &ready_pr()), DeliverPlan::NoPr);
+        assert_eq!(deliver_plan(&run, &ready_pr(), Some("abc")), DeliverPlan::NoPr);
     }
 
     #[test]
@@ -4339,14 +4405,50 @@ mod tests {
             IMPLEMENTED,
             ("self_review", &[("verdict", "pass")]),
             ("create_pr", &[("pr_url", PR_URL)]),
-            ("monitor_ci", &[("outcome", "red")]),
+            ("monitor_ci", &[("outcome", "red"), ("commit", "old")]),
             ("ci_fixes", &[("summary", "fixed")]),
-            ("monitor_ci", &[("outcome", "green")]),
+            ("monitor_ci", &[("outcome", "green"), ("commit", "abc")]),
         ]);
-        assert_eq!(deliver_plan(&run, &bp), DeliverPlan::MarkReady(PR_URL.into()));
+        assert_eq!(
+            deliver_plan(&run, &bp, Some("abc")),
+            DeliverPlan::MarkReady(PR_URL.into())
+        );
         // No watch at all (a hand-written workflow): left a draft.
         let run = run_at_handoff(&[IMPLEMENTED, ("create_pr", &[("pr_url", PR_URL)])]);
-        assert_eq!(deliver_plan(&run, &bp), DeliverPlan::LeaveDraft(PR_URL.into()));
+        assert_eq!(
+            deliver_plan(&run, &bp, Some("abc")),
+            DeliverPlan::LeaveDraft {
+                url: PR_URL.into(),
+                note: LEFT_A_DRAFT,
+            }
+        );
+    }
+
+    #[test]
+    fn deliver_leaves_a_draft_after_new_commits() {
+        let run = run_at_handoff(&[
+            IMPLEMENTED,
+            ("create_pr", &[("pr_url", PR_URL)]),
+            ("monitor_ci", &[("outcome", "green"), ("commit", "abc")]),
+        ]);
+        let left = |note| DeliverPlan::LeaveDraft {
+            url: PR_URL.into(),
+            note,
+        };
+        // A commit made after the green watch: CI never ran on it.
+        assert_eq!(
+            deliver_plan(&run, &ready_pr(), Some("def")),
+            left("left the PR as a draft: new commits since CI passed")
+        );
+        // The branch's commit could not be read: not marked ready either.
+        assert_eq!(deliver_plan(&run, &ready_pr(), None), left(LEFT_UNREAD_HEAD));
+        // A green watch that recorded no commit proves nothing.
+        let run = run_at_handoff(&[
+            IMPLEMENTED,
+            ("create_pr", &[("pr_url", PR_URL)]),
+            ("monitor_ci", &[("outcome", "green")]),
+        ]);
+        assert_eq!(deliver_plan(&run, &ready_pr(), Some("abc")), left(LEFT_NEW_COMMITS));
     }
 
     #[test]
@@ -4354,13 +4456,16 @@ mod tests {
         let run = run_at_handoff(&[
             IMPLEMENTED,
             ("create_pr", &[("pr_url", PR_URL)]),
-            ("monitor_ci", &[("outcome", "green")]),
+            ("monitor_ci", &[("outcome", "green"), ("commit", "abc")]),
             ("ci_fixes", &[("summary", "more")]),
-            ("monitor_ci", &[("outcome", "red")]),
+            ("monitor_ci", &[("outcome", "red"), ("commit", "def")]),
         ]);
         assert_eq!(
-            deliver_plan(&run, &ready_pr()),
-            DeliverPlan::LeaveDraft(PR_URL.into())
+            deliver_plan(&run, &ready_pr(), Some("def")),
+            DeliverPlan::LeaveDraft {
+                url: PR_URL.into(),
+                note: LEFT_A_DRAFT,
+            }
         );
     }
 
