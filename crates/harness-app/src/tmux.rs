@@ -668,6 +668,14 @@ pub fn send_keys(session: &str, command: &str) -> bool {
         .is_some_and(|o| o.status.success())
 }
 
+/// Press one key, by its tmux name (`Escape`, `Enter`), in a live session.
+/// Nothing is typed and Enter is not pressed. Best-effort and bounded;
+/// callers on the UI thread should still run it off-thread.
+pub fn send_key(session: &str, key: &str) -> bool {
+    run_bounded(&["send-keys", "-t", session, key], SEND_KEYS_TIMEOUT)
+        .is_some_and(|o| o.status.success())
+}
+
 /// [`send_keys`] to a session a new tab is still creating: wait (up to 4s,
 /// listings included) for it to exist, then a moment more for its shell to
 /// draw a prompt, or the line vanishes into a missing session. Whether the

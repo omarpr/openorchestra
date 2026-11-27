@@ -14,7 +14,7 @@ use std::time::Instant;
 
 /// How long a stage's agent may sit idle with no result before it is nudged
 /// (and, after one nudge, before the run is parked).
-const STALL_AFTER: Duration = Duration::from_secs(45);
+pub(crate) const STALL_AFTER: Duration = Duration::from_secs(45);
 
 /// How long a stage's agent may go without reporting any state after its tab
 /// opened (a folder-trust prompt, a CLI that never started) before the run is
@@ -439,6 +439,8 @@ pub(crate) struct TickView {
     /// How long the agent has sat idle with no result; `None` when not idle.
     pub idle_for: Option<Duration>,
     pub nudges: u32,
+    /// The user paused the stage's agent: its idling is theirs, not a stall.
+    pub paused: bool,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -453,7 +455,9 @@ pub(crate) enum TickDecision {
 /// What a running stage's tick does, in order: a result read wins; a
 /// result still being written is waited for; then a closed tab, an agent
 /// whose record went away, an agent that never reported, and an idle agent
-/// (wait, nudge once, park).
+/// (wait, nudge once, park). A paused agent's idling is waited out: it is
+/// never nudged or parked for it, though a closed tab or an exited agent
+/// still parks the run.
 pub(crate) fn tick_decision(v: &TickView) -> TickDecision {
     if v.probed {
         return TickDecision::Apply;
@@ -474,6 +478,9 @@ pub(crate) fn tick_decision(v: &TickView) -> TickDecision {
         if !v.reloaded && startup_action(since, v.reported) {
             return TickDecision::Park(StallCause::NotStarted);
         }
+    }
+    if v.paused {
+        return TickDecision::Wait;
     }
     match v.idle_for.map(|idle| stall_action(idle, v.nudges)) {
         Some(StallAction::Nudge) => TickDecision::Nudge,
@@ -516,6 +523,26 @@ fn answer_line(answer_path: &Path, result_path: &Path) -> String {
     )
 }
 
+/// The one line typed to nudge a stage's agent that sat idle with no
+/// result, by the tick or the user. It names only paths the app built.
+pub(crate) fn nudge_line(result: &Path, prompt: &Path) -> String {
+    format!(
+        "You have not written your openOrchestra factory result yet. When this stage is done, write it to {} as described in {}.",
+        result.display(),
+        prompt.display()
+    )
+}
+
+/// The one line typed when the user resumes a paused stage's agent. It
+/// names only paths the app built.
+pub(crate) fn resume_line(result: &Path, prompt: &Path) -> String {
+    format!(
+        "Carry on with this openOrchestra factory stage. When it is done, write your result to {} as described in {}.",
+        result.display(),
+        prompt.display()
+    )
+}
+
 /// Write the user's answer to `answer_path` exactly as they wrote it.
 fn write_answer(answer_path: &Path, text: &str) -> std::io::Result<()> {
     std::fs::write(answer_path, text)
@@ -552,6 +579,12 @@ fn gone_step(typing_answer: Option<&str>, alive: Option<bool>) -> GoneAction {
         (None, Some(false)) => GoneAction::Stall(StallCause::Exited),
         (None, _) => GoneAction::Stall(StallCause::Unreachable),
     }
+}
+
+/// Whether a failed run is worth a note and a notification. A run the user
+/// stopped is not: they just did it. It still lists as Failed and retries.
+fn failure_alert(run: &Run) -> bool {
+    !run.is_stopped()
 }
 
 /// The running attempt's stage folder files: `(prompt_path, result_path)`.
@@ -1681,6 +1714,9 @@ impl HarnessWorkspace {
         else {
             return;
         };
+        if !failure_alert(&live.run) {
+            return;
+        }
         let note = match &live.run.state {
             RunState::Failed { stage, reason } => {
                 format!(
@@ -1964,6 +2000,7 @@ impl HarnessWorkspace {
             reloaded: live.reloaded,
             idle_for: live.idle_since.map(|at| at.elapsed()),
             nudges,
+            paused: live.run.paused,
         };
         let mut decision = tick_decision(&view);
         // An answer is being typed: whether its agent is there is being
@@ -1986,11 +2023,7 @@ impl HarnessWorkspace {
                 // The next wait starts after the nudge.
                 live.idle_since = None;
                 self.save_factory_run(run_id, cx);
-                let text = format!(
-                    "You have not written your openOrchestra factory result yet. When this stage is done, write it to {} as described in {}.",
-                    result_path.display(),
-                    prompt_path.display()
-                );
+                let text = nudge_line(&result_path, &prompt_path);
                 self.type_into_stage(run_id, text, window, cx);
                 None
             }
@@ -2000,6 +2033,188 @@ impl HarnessWorkspace {
             self.save_factory_run(run_id, cx);
             self.apply_factory_step(run_id, step, window, cx);
         }
+    }
+}
+
+/// The user's controls on a running stage: Stop, Pause, Resume and Nudge.
+// The Factory view's header buttons, built in a later task, call these.
+#[allow(dead_code)]
+impl HarnessWorkspace {
+    /// Stop run `run_id`: close its current attempt's tab, so its agent
+    /// stops working the worktree, and fail the run with
+    /// [`::factory::STOPPED_REASON`]. Retry starts the stage again.
+    pub(crate) fn factory_stop(
+        &mut self,
+        run_id: &str,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if !self.factory_actionable(run_id, cx) {
+            return;
+        }
+        let Some(live) = self
+            .factory
+            .runs
+            .get(run_id)
+            .filter(|l| l.held() && l.run.is_active())
+        else {
+            return;
+        };
+        // The handoff stage, or a stage whose tab is not open yet, has none.
+        if let Some(tab_id) = live.run.current().and_then(|a| a.tab_id) {
+            let key = live.member_key.clone();
+            self.close_tab_in(&key, tab_id, window, cx);
+        }
+        let now = super::now_stamp();
+        let Some(live) = self.factory.runs.get_mut(run_id) else {
+            return;
+        };
+        live.typing_answer = None;
+        live.idle_since = None;
+        let step = live.run.stop(&now);
+        self.save_factory_run(run_id, cx);
+        self.apply_factory_step(run_id, step, window, cx);
+    }
+
+    /// Pause run `run_id`'s running stage: mark it paused, so the tick
+    /// neither nudges nor parks its idle agent, and press Escape in its tab
+    /// to interrupt the agent. Should the agent not be there, or the key not
+    /// go through, the pause is undone and the tick handles the stage as
+    /// before. Needs tmux to press the key; without it nothing happens.
+    pub(crate) fn factory_pause(
+        &mut self,
+        run_id: &str,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if !self.has_tmux || !self.factory_actionable(run_id, cx) {
+            return;
+        }
+        let Some(live) = self.factory.runs.get_mut(run_id).filter(|l| l.held()) else {
+            return;
+        };
+        // No tab to interrupt: a pause would never be undone.
+        let Some(tab_id) = live.run.current().and_then(|a| a.tab_id) else {
+            return;
+        };
+        if !live.run.pause() {
+            return;
+        }
+        let attempt = live.run.attempts.len();
+        let key = live.member_key.clone();
+        let target = crate::conductor::AgentTarget::new(&live.cwd, Some(tab_id));
+        let session = crate::tmux::session_name(&key, tab_id);
+        self.save_factory_run(run_id, cx);
+        cx.notify();
+        let run_id = run_id.to_string();
+        cx.spawn_in(window, async move |view, cx| {
+            let pressed = cx
+                .background_spawn(async move {
+                    super::state::tmux_agent_alive(&target, &key) == Some(true)
+                        && crate::tmux::send_key(&session, "Escape")
+                })
+                .await;
+            if pressed {
+                return;
+            }
+            let _ = view.update(cx, |ws, cx| ws.factory_unpause(&run_id, attempt, tab_id, cx));
+        })
+        .detach();
+    }
+
+    /// `factory_pause` could not interrupt the agent: undo the pause, if the
+    /// run is still paused on that attempt and tab.
+    fn factory_unpause(
+        &mut self,
+        run_id: &str,
+        attempt: usize,
+        tab_id: u64,
+        cx: &mut Context<Self>,
+    ) {
+        if !self.factory_on_attempt(run_id, attempt, tab_id) {
+            return;
+        }
+        let Some(live) = self.factory.runs.get_mut(run_id).filter(|l| l.held()) else {
+            return;
+        };
+        if !live.run.resume() {
+            return;
+        }
+        self.save_factory_run(run_id, cx);
+        cx.notify();
+    }
+
+    /// Resume run `run_id`'s paused stage: clear the pause and tell its
+    /// agent to carry on, once it is confirmed running there.
+    pub(crate) fn factory_resume(
+        &mut self,
+        run_id: &str,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if !self.factory_actionable(run_id, cx) {
+            return;
+        }
+        let Some(live) = self.factory.runs.get_mut(run_id).filter(|l| l.held()) else {
+            return;
+        };
+        let Some((prompt_path, result_path)) = attempt_paths(live) else {
+            return;
+        };
+        if !live.run.resume() {
+            return;
+        }
+        // The wait for a result starts again from now.
+        live.idle_since = None;
+        self.save_factory_run(run_id, cx);
+        let text = resume_line(&result_path, &prompt_path);
+        self.type_into_stage(run_id, text, window, cx);
+        cx.notify();
+    }
+
+    /// Nudge run `run_id`'s running or stalled stage now, as the tick does
+    /// after an agent sits idle: count it, and tell the agent where its
+    /// result goes, once it is confirmed running there.
+    pub(crate) fn factory_nudge(
+        &mut self,
+        run_id: &str,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if !self.factory_actionable(run_id, cx) {
+            return;
+        }
+        let Some(live) = self.factory.runs.get_mut(run_id).filter(|l| l.held()) else {
+            return;
+        };
+        let Some((prompt_path, result_path)) = attempt_paths(live) else {
+            return;
+        };
+        if !live.run.nudge() {
+            return;
+        }
+        // The next wait starts after the nudge.
+        live.idle_since = None;
+        self.save_factory_run(run_id, cx);
+        let text = nudge_line(&result_path, &prompt_path);
+        self.type_into_stage(run_id, text, window, cx);
+        cx.notify();
+    }
+
+    /// How long run `run_id`'s stage agent has sat idle with no result, for
+    /// a run this instance drives; `None` when it is not idle.
+    pub(crate) fn factory_quiet_for(&self, run_id: &str) -> Option<Duration> {
+        self.factory
+            .runs
+            .get(run_id)
+            .filter(|l| l.held())
+            .and_then(|l| l.idle_since)
+            .map(|at| at.elapsed())
+    }
+
+    /// Whether a stage's agent can be paused: pressing its key needs tmux.
+    pub(crate) fn factory_can_pause(&self) -> bool {
+        self.has_tmux
     }
 }
 
@@ -2464,6 +2679,84 @@ mod tests {
             TickDecision::Park(StallCause::NotStarted)
         );
         assert_eq!(tick_decision(&due), TickDecision::Nudge);
+    }
+
+    #[test]
+    fn tick_never_nudges_or_parks_a_paused_run() {
+        let paused = |nudges| TickView {
+            idle_for: Some(Duration::from_secs(600)),
+            nudges,
+            paused: true,
+            tab_open: true,
+            reported: true,
+            reported_before: true,
+            ..TickView::default()
+        };
+        assert_eq!(tick_decision(&paused(0)), TickDecision::Wait);
+        assert_eq!(tick_decision(&paused(1)), TickDecision::Wait);
+    }
+
+    #[test]
+    fn a_paused_run_still_parks_when_its_tab_closes() {
+        let closed = TickView {
+            paused: true,
+            tab_open: false,
+            ..TickView::default()
+        };
+        assert_eq!(
+            tick_decision(&closed),
+            TickDecision::Park(StallCause::TabClosed)
+        );
+    }
+
+    #[test]
+    fn a_stopped_run_raises_no_failure_alert() {
+        let bp = Blueprint::builtin();
+        let (mut run, _) = Run::start("r1", "t1", "Add CSV export", &bp, BTreeMap::new(), "1");
+        assert_eq!(run.stop("2"), Step::Fail);
+        assert!(!failure_alert(&run), "the user stopped it");
+        let (mut run, _) = Run::start("r2", "t1", "Add CSV export", &bp, BTreeMap::new(), "1");
+        run.foreman_failed("the task's worktree is gone", "2");
+        assert!(failure_alert(&run), "a real failure still alerts");
+    }
+
+    #[test]
+    fn a_paused_run_still_parks_when_its_agent_exits() {
+        let exited = TickView {
+            paused: true,
+            tab_open: true,
+            reported_before: true,
+            reported: false,
+            ..TickView::default()
+        };
+        assert_eq!(
+            tick_decision(&exited),
+            TickDecision::Park(StallCause::Exited)
+        );
+    }
+
+    #[test]
+    fn resume_line_names_only_app_paths() {
+        let line = resume_line(
+            Path::new("/w/.harness/factory/r/triage-1/result.json"),
+            Path::new("/w/.harness/factory/r/triage-1/prompt.md"),
+        );
+        assert_eq!(
+            line,
+            "Carry on with this openOrchestra factory stage. When it is done, write your result to /w/.harness/factory/r/triage-1/result.json as described in /w/.harness/factory/r/triage-1/prompt.md."
+        );
+    }
+
+    #[test]
+    fn nudge_line_is_unchanged() {
+        let line = nudge_line(
+            Path::new("/w/.harness/factory/r/triage-1/result.json"),
+            Path::new("/w/.harness/factory/r/triage-1/prompt.md"),
+        );
+        assert_eq!(
+            line,
+            "You have not written your openOrchestra factory result yet. When this stage is done, write it to /w/.harness/factory/r/triage-1/result.json as described in /w/.harness/factory/r/triage-1/prompt.md."
+        );
     }
 
     #[test]

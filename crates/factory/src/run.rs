@@ -64,8 +64,8 @@ pub struct Run {
     /// not when it started (an M1 run, which had none).
     #[serde(default)]
     pub snapshot_late: bool,
-    /// The user paused the running stage's agent; cleared by any result,
-    /// retry, stop or new attempt.
+    /// The user paused the running stage's agent; cleared by any result
+    /// (an unreadable one too), a stall, retry, stop or new attempt.
     #[serde(default)]
     pub paused: bool,
 }
@@ -501,6 +501,7 @@ impl Run {
         if self.running_stage().is_none() {
             return Step::Park;
         }
+        self.paused = false;
         self.invalid(format!("the result file could not be read ({error})"))
     }
 
@@ -509,6 +510,7 @@ impl Run {
         let Some(stage) = self.running_stage() else {
             return Step::Park;
         };
+        self.paused = false;
         self.state = RunState::NeedsYou {
             question: cause.question(&stage),
             stage,
@@ -1632,11 +1634,31 @@ mod tests {
     #[test]
     fn retry_clears_paused() {
         let (bp, mut run) = running();
-        run.pause();
         run.stalled(StallCause::Exited, T);
-        assert!(run.paused);
+        // A stall clears it too; set by hand to see retry clear it.
+        run.paused = true;
         run.retry(&bp, None, T2);
         assert!(!run.paused);
+    }
+
+    #[test]
+    fn stalled_clears_paused() {
+        let (_, mut run) = running();
+        run.pause();
+        assert_eq!(run.stalled(StallCause::TabClosed, T), Step::Park);
+        assert!(run.is_stalled());
+        assert!(!run.paused);
+    }
+
+    #[test]
+    fn an_unreadable_result_clears_paused() {
+        let (_, mut run) = running();
+        run.pause();
+        assert!(matches!(
+            run.apply_unreadable("not JSON", T2),
+            Step::Correct { .. }
+        ));
+        assert!(!run.paused, "the corrected agent is watched again");
     }
 
     #[test]

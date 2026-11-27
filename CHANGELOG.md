@@ -20,6 +20,7 @@ Unreleased is empty.
 - The Factory view, from the sidebar's Factory entry: every run with its request, repo, task and how long it has run, its workflow drawn with the path it took and what each stage does, and every attempt's prompt, inputs and result.
 - Choose which factory stages wait for your approval when you start a run; a stage waiting for it says what to review, and a spec lists its open questions with options and a recommendation.
 - Factory stage tabs are named for their agent and stage, finished ones are ticked, and task rows show a run's stages.
+- Stop, pause, resume or nudge a factory run from the Factory view: Stop ends it (Retry restarts the stage), Pause interrupts the agent, Resume and Nudge tell it to carry on.
 
 ### Fixed
 
