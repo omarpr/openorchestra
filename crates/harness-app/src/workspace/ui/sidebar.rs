@@ -669,6 +669,12 @@ impl HarnessWorkspace {
         };
         let a2a_active = in_flight(None);
         let now = self.anim_secs();
+        // A factory run belongs to a single-member task.
+        let chips = if multi {
+            Vec::new()
+        } else {
+            self.factory_task_chips(&task.id)
+        };
 
         let name_el: AnyElement =
             if let Some(editor) = renaming.then(|| self.edit_editor()).flatten() {
@@ -807,7 +813,8 @@ impl HarnessWorkspace {
                                             .child(branch.to_string()),
                                     )
                                 },
-                            ),
+                            )
+                            .when(!chips.is_empty(), |d| d.child(stage_chips(hx, &chips))),
                     )
                     .children({
                         let coord_key = a2a_broker::coordinator_pane_key(&task.id);
@@ -1303,6 +1310,44 @@ fn linked_sidebar_chip(
         })
 }
 
+/// A factory run's stages as a row of small chips, in the run's workflow
+/// order: visited stages green, the current one in its state's colour
+/// (accent running, amber waiting, red failed), the rest grey.
+fn stage_chips(
+    hx: &HarnessTheme,
+    chips: &[(String, crate::workspace::factory_board::StageMark)],
+) -> impl IntoElement {
+    use crate::workspace::factory_board::{CurrentTone, StageMark};
+    div()
+        .flex()
+        .flex_wrap()
+        .gap(px(3.0))
+        .mt(px(2.0))
+        .overflow_hidden()
+        .children(chips.iter().map(|(stage, mark)| {
+            let (edge, text) = match mark {
+                StageMark::Visited => (hx.green, hx.green),
+                StageMark::Current(CurrentTone::Running) => (hx.accent, hx.accent),
+                StageMark::Current(CurrentTone::Waiting) => (hx.amber, hx.amber),
+                StageMark::Current(CurrentTone::Failed) => (hx.red, hx.red),
+                StageMark::NotReached => (hx.border2, hx.tx2),
+            };
+            div()
+                .flex_none()
+                .px(px(3.0))
+                .rounded_sm()
+                .border_1()
+                .border_color(edge)
+                .text_size(px(9.0))
+                .line_height(px(12.0))
+                .text_color(text)
+                .when(matches!(mark, StageMark::Current(_)), |d| {
+                    d.font_weight(gpui::FontWeight::SEMIBOLD)
+                })
+                .child(stage.clone())
+        }))
+}
+
 const ID_TOGGLE: &str = "repo-toggle";
 const ID_MORE: &str = "repo-more";
 const ID_MAIN: &str = "main-entry";
@@ -1664,3 +1709,4 @@ mod tests {
         assert_eq!(member_branch(&t, &t.members[1]), Some("hotfix/urgent"));
     }
 }
+

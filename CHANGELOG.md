@@ -24,6 +24,7 @@ Unreleased is empty.
 ### Changed
 
 - A factory run now keeps the workflow it started with, even if you edit your blueprint while it runs.
+- Factory stage tabs are named for their stage, finished ones are ticked, and task rows show a run's stages.
 
 ### Fixed
 

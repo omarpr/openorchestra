@@ -10,7 +10,7 @@ impl HarnessWorkspace {
         // One launch path for agents, wherever the tab goes.
         if let TabKind::Agent(agent) = kind {
             if self
-                .open_agent_tab_with(r, agent, None, true, window, cx)
+                .open_agent_tab_with(r, agent, None, true, None, window, cx)
                 .is_some()
             {
                 self.focus_active_pane(window, cx);
@@ -145,7 +145,7 @@ impl HarnessWorkspace {
         };
         let Some(r) = self.resolve() else { return };
         if self
-            .open_agent_tab_with(r, kind, Some(FirstTurn::Review(review)), true, window, cx)
+            .open_agent_tab_with(r, kind, Some(FirstTurn::Review(review)), true, None, window, cx)
             .is_some()
         {
             self.focus_active_pane(window, cx);
@@ -160,12 +160,14 @@ impl HarnessWorkspace {
     /// the pane's active tab stay where they are, even in the selected pane,
     /// where a new visible tab would leave the keyboard on a hidden one. Only
     /// a pane with no active tab shows it. A pane set that is not live yet is
-    /// built first, as selecting it would build it.
+    /// built first, as selecting it would build it. `title` names the tab
+    /// for good; without one it is named for the agent's command.
     pub(crate) fn open_agent_tab_at(
         &mut self,
         target: Resolved,
         kind: AgentKind,
         first_prompt: Option<String>,
+        title: Option<String>,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Option<u64> {
@@ -174,6 +176,7 @@ impl HarnessWorkspace {
             kind,
             first_prompt.map(FirstTurn::Prompt),
             false,
+            title,
             window,
             cx,
         )
@@ -182,13 +185,17 @@ impl HarnessWorkspace {
     /// [`Self::open_agent_tab_at`] with any first turn: every agent tab is
     /// launched here. `activate` makes the new tab the pane's active tab, for
     /// a tab the user asked for. Focus is the caller's too: a tab the user
-    /// asked for takes it, a background one does not.
+    /// asked for takes it, a background one does not. A `title` stays the
+    /// tab's title; without one the tab is named for the agent's command
+    /// once it is resolved.
+    #[allow(clippy::too_many_arguments)]
     fn open_agent_tab_with(
         &mut self,
         r: Resolved,
         agent: AgentKind,
         first: Option<FirstTurn>,
         activate: bool,
+        title: Option<String>,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Option<u64> {
@@ -222,11 +229,12 @@ impl HarnessWorkspace {
             )
         });
         let activate = shows_new_tab(activate, self.panes.get(&r.key));
+        let fixed_title = title.is_some();
         self.attach_tab_with(
             &r.key,
             Tab {
                 id: tab_id,
-                title: label,
+                title: title.unwrap_or(label),
                 content: TabContent::Terminal(term_pane),
                 agent: Some(agent.clone()),
             },
@@ -266,7 +274,7 @@ impl HarnessWorkspace {
                         .as_ref()
                         .map(|c| c.label.clone())
                         .unwrap_or_else(|| "shell".to_string());
-                    if tab.title != label {
+                    if !fixed_title && tab.title != label {
                         tab.title = label;
                         ws.save_panes(cx);
                     }

@@ -266,10 +266,20 @@ impl Conductor {
             .min()
     }
 
+    /// The state of every agent under `root` together: the most urgent one.
+    /// The app counts through [`Self::root_state_where`], which can leave
+    /// tabs out.
+    #[cfg(test)]
     pub fn root_state(&self, root: &Path) -> AgentState {
+        self.root_state_where(root, |_| true)
+    }
+
+    /// [`Self::root_state`] over only the agents under `root` that `keep`
+    /// accepts: a finished factory stage's tab, say, is left out.
+    pub fn root_state_where(&self, root: &Path, keep: impl Fn(&AgentTarget) -> bool) -> AgentState {
         self.agents
             .iter()
-            .filter(|(target, _)| target.root == root)
+            .filter(|(target, _)| target.root == root && keep(target))
             .map(|(_, tracked)| tracked.state)
             .max_by_key(|state| match state {
                 AgentState::Unknown => 0,
@@ -599,6 +609,34 @@ mod tests {
         observe(&mut conductor, 8, AgentState::Waiting);
         assert_eq!(conductor.waiting_tab(root), Some(8));
         assert_eq!(conductor.root_state(root), AgentState::Waiting);
+    }
+
+    #[test]
+    fn root_state_where_drops_filtered_tabs() {
+        let now = Instant::now();
+        let root = Path::new("/worktree");
+        let mut conductor = Conductor::default();
+        for (id, state) in [(7, AgentState::Waiting), (8, AgentState::Idle)] {
+            conductor.observe(
+                &AgentTarget::new(root, Some(id)),
+                AgentKind::Codex,
+                state,
+                WaitReason::None,
+                None,
+                None,
+                "(app)".into(),
+                now,
+            );
+        }
+        assert_eq!(conductor.root_state(root), AgentState::Waiting);
+        assert_eq!(
+            conductor.root_state_where(root, |t| t.tab_id != Some(7)),
+            AgentState::Idle
+        );
+        assert_eq!(
+            conductor.root_state_where(root, |_| false),
+            AgentState::Unknown
+        );
     }
 
     #[test]

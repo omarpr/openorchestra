@@ -100,8 +100,17 @@ impl HarnessWorkspace {
 
     pub(crate) fn stop_agent(&mut self, target: &AgentTarget) {
         self.conductor.stopped(target);
-        self.agent_status
-            .insert(target.root.clone(), self.conductor.root_state(&target.root));
+        self.refresh_agent_status(&target.root);
+    }
+
+    /// Recount `root`'s agent status from the conductor, leaving out the
+    /// tabs of finished factory attempts: an agent sitting at its prompt
+    /// after its stage is done is not the task waiting on you.
+    pub(crate) fn refresh_agent_status(&mut self, root: &Path) {
+        let state = self
+            .conductor
+            .root_state_where(root, |t| !self.factory_finished_tab(root, t.tab_id));
+        self.agent_status.insert(root.to_path_buf(), state);
     }
 
     /// The pane key for a main checkout, worktree, or task coordinator.
@@ -370,13 +379,12 @@ impl HarnessWorkspace {
             label.clone(),
             now,
         );
-        self.agent_status
-            .insert(target.root.clone(), self.conductor.root_state(&target.root));
+        self.refresh_agent_status(&target.root);
 
         let alert = if previous != Some(signal.state) && signal.should_notify(fidelity) {
             Some(crate::notifier::AgentAlert::NeedsAttention)
         } else if signal.should_notify_finished(previous, fidelity)
-            && !self.factory_owns_tab(&target.root, target.tab_id)
+            && !self.factory_active_owns_tab(&target.root, target.tab_id)
         {
             Some(crate::notifier::AgentAlert::Finished)
         } else {

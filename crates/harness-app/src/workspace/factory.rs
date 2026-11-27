@@ -7,6 +7,7 @@
 use super::*;
 
 use ::factory::{Blueprint, ResultProbe, Run, RunState, StallCause, Step};
+use super::factory_board::stage_tab_title;
 use forge::Forge;
 use std::collections::BTreeMap;
 use std::time::Instant;
@@ -328,9 +329,10 @@ pub(crate) fn resumable_runs(tasks_root: &Path, tasks: &[worktrees::Task]) -> Ve
         .collect()
 }
 
-/// Whether any attempt of a run in `root` ran in tab `tab_id`. Every
-/// attempt, not only the current one: an agent's end of turn can arrive
-/// after its run has moved on.
+/// Whether any attempt of an active run in `root` ran in tab `tab_id`.
+/// Every attempt, not only the current one: an agent's end of turn can
+/// arrive after its run has moved on. Once the run is completed or failed,
+/// its tabs are ordinary agent tabs again.
 fn owns_tab<'a>(
     runs: impl IntoIterator<Item = &'a LiveRun>,
     root: &Path,
@@ -340,8 +342,45 @@ fn owns_tab<'a>(
         return false;
     };
     runs.into_iter()
-        .filter(|l| l.cwd == root)
+        .filter(|l| l.cwd == root && l.run.is_active())
         .any(|l| l.run.attempts.iter().any(|a| a.tab_id == Some(tab_id)))
+}
+
+/// Whether `run`'s attempt `index` is finished: its result is in, or a
+/// later attempt began.
+fn attempt_finished(run: &Run, index: usize) -> bool {
+    run.attempts
+        .get(index)
+        .is_some_and(|a| a.finished_at.is_some() || index + 1 < run.attempts.len())
+}
+
+/// Whether tab `tab_id` under `root` ran an attempt of one of `runs` that is
+/// finished: its agent's state no longer says anything about the task.
+fn finished_tab<'a>(
+    runs: impl IntoIterator<Item = &'a LiveRun>,
+    root: &Path,
+    tab_id: Option<u64>,
+) -> bool {
+    let Some(tab_id) = tab_id else {
+        return false;
+    };
+    runs.into_iter().filter(|l| l.cwd == root).any(|l| {
+        (0..l.run.attempts.len())
+            .any(|i| l.run.attempts[i].tab_id == Some(tab_id) && attempt_finished(&l.run, i))
+    })
+}
+
+/// The title of every tab `run`'s attempts opened, by tab id:
+/// `<stage> · <agent>`, ticked once the attempt is finished.
+fn stage_tab_titles(run: &Run, agent: &str) -> Vec<(u64, String)> {
+    run.attempts
+        .iter()
+        .enumerate()
+        .filter_map(|(i, a)| {
+            let tab = a.tab_id?;
+            Some((tab, stage_tab_title(&a.stage, agent, attempt_finished(run, i))))
+        })
+        .collect()
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -915,6 +954,25 @@ impl HarnessWorkspace {
         self.factory.runs.get(&id).map(|l| &l.run)
     }
 
+    /// The stage chips of `task_id`'s newest run (see
+    /// [`factory_board::chip_marks`]), while that run is not completed. None
+    /// for a run whose saved workflow could not be read.
+    pub(crate) fn factory_task_chips(
+        &self,
+        task_id: &str,
+    ) -> Vec<(String, factory_board::StageMark)> {
+        let Some(live) = self
+            .factory_newest_run_id(task_id)
+            .and_then(|id| self.factory.runs.get(&id))
+        else {
+            return Vec::new();
+        };
+        if live.blueprint_broken || live.run.state == RunState::Completed {
+            return Vec::new();
+        }
+        factory_board::chip_marks(&live.blueprint, &live.run)
+    }
+
     /// The id of the newest run of `task_id` this session knows about.
     pub(crate) fn factory_newest_run_id(&self, task_id: &str) -> Option<String> {
         self.factory
@@ -1162,6 +1220,7 @@ impl HarnessWorkspace {
         if let Err(e) = ::factory::save_run(&dir, &live.run) {
             log::warn!("could not save factory run {run_id}: {e}");
         }
+        self.retitle_factory_tabs(run_id, cx);
         self.reload_factory_board(cx);
     }
 
@@ -1258,7 +1317,9 @@ impl HarnessWorkspace {
             log::warn!("could not keep the {stage} prompt of factory run {run_id}: {e}");
         }
         let line = ::factory::launch_line(&prompt_path);
-        let Some(tab_id) = self.open_agent_tab_at(target, kind, Some(line), window, cx) else {
+        let title = stage_tab_title(stage, &agent_display(&kind), false);
+        let Some(tab_id) = self.open_agent_tab_at(target, kind, Some(line), Some(title), window, cx)
+        else {
             let reason = format!("could not open an agent tab for the {stage} stage");
             return self.fail_factory_run(run_id, &reason, window, cx);
         };
@@ -1640,10 +1701,64 @@ impl HarnessWorkspace {
         self.apply_factory_step(run_id, step, window, cx);
     }
 
-    /// Whether tab `tab_id` under `root` is a factory stage's: its end of
-    /// turn is the run's business, not a "your turn" alert.
-    pub(crate) fn factory_owns_tab(&self, root: &Path, tab_id: Option<u64>) -> bool {
+    /// Whether tab `tab_id` under `root` is a stage tab of an active
+    /// factory run: its end of turn is the run's business, not a "your
+    /// turn" alert.
+    pub(crate) fn factory_active_owns_tab(&self, root: &Path, tab_id: Option<u64>) -> bool {
         owns_tab(self.factory.runs.values(), root, tab_id)
+    }
+
+    /// Whether tab `tab_id` under `root` ran a factory attempt that is
+    /// finished: it no longer holds the task's waiting pill.
+    pub(crate) fn factory_finished_tab(&self, root: &Path, tab_id: Option<u64>) -> bool {
+        finished_tab(self.factory.runs.values(), root, tab_id)
+    }
+
+    /// Title every tab `run_id`'s attempts opened for its stage, ticked once
+    /// the attempt is finished, and recount its worktree's agent status
+    /// without the finished ones. A tab already closed is skipped; one in a
+    /// pane set that is not live is retitled in its saved record.
+    fn retitle_factory_tabs(&mut self, run_id: &str, cx: &App) {
+        let Some(live) = self.factory.runs.get(run_id) else {
+            return;
+        };
+        let Some(task) = self.task_store.get(&live.run.task_id) else {
+            return;
+        };
+        let titles = stage_tab_titles(&live.run, &agent_display(&task.agent_kind));
+        let root = live.cwd.clone();
+        let mut changed = false;
+        for (tab_id, title) in titles {
+            if let Some(tab) = self
+                .panes
+                .values_mut()
+                .flat_map(|p| p.tabs.iter_mut())
+                .find(|t| t.id == tab_id)
+            {
+                if tab.title != title {
+                    tab.title = title;
+                    changed = true;
+                }
+                continue;
+            }
+            let live_keys: Vec<&String> = self.panes.keys().collect();
+            if let Some(record) = self
+                .panes_state
+                .worktrees
+                .iter_mut()
+                .filter(|(key, _)| !live_keys.contains(key))
+                .flat_map(|(_, w)| w.tabs.iter_mut())
+                .find(|t| t.id == tab_id)
+                && record.title != title
+            {
+                record.title = title;
+                changed = true;
+            }
+        }
+        if changed {
+            self.save_panes(cx);
+        }
+        self.refresh_agent_status(&root);
     }
 
     /// Whether tab `tab_id` is still open in pane `key`: in the live pane
@@ -2331,35 +2446,38 @@ mod tests {
         assert_eq!(ids, [("one", "run-2"), ("fail", "run-3"), ("ask", "run-4")]);
     }
 
+    /// A live run of the builtin blueprint in `cwd`, running its first
+    /// stage, with one attempt of that stage per tab in `tabs`.
+    fn live_run(cwd: &str, tabs: &[u64]) -> LiveRun {
+        let bp = ::factory::Blueprint::builtin();
+        let (mut run, _) = ::factory::Run::start("r1", "t1", "Add CSV export", &bp, BTreeMap::new(), "1");
+        run.attempts[0].tab_id = tabs.first().copied();
+        for (i, tab) in tabs.iter().enumerate().skip(1) {
+            let mut attempt = run.attempts[0].clone();
+            attempt.attempt = i as u32 + 1;
+            attempt.tab_id = Some(*tab);
+            run.attempts.push(attempt);
+        }
+        LiveRun {
+            run,
+            blueprint: bp,
+            blueprint_broken: false,
+            task_slug: "t1".into(),
+            cwd: PathBuf::from(cwd),
+            member_key: "task:t1:member:w1".into(),
+            probe: ::factory::ResultProbe::new(),
+            idle_since: None,
+            launched_at: None,
+            seen_record: false,
+            reloaded: false,
+            lease: None,
+            typing_answer: None,
+        }
+    }
+
     #[test]
     fn a_factory_run_owns_every_tab_its_attempts_opened() {
-        let bp = ::factory::Blueprint::builtin();
-        let live = |cwd: &str, tabs: &[u64]| {
-            let (mut run, _) = ::factory::Run::start("r1", "t1", "Add CSV export", &bp, BTreeMap::new(), "1");
-            run.attempts[0].tab_id = tabs.first().copied();
-            for (i, tab) in tabs.iter().enumerate().skip(1) {
-                let mut attempt = run.attempts[0].clone();
-                attempt.attempt = i as u32 + 1;
-                attempt.tab_id = Some(*tab);
-                run.attempts.push(attempt);
-            }
-            LiveRun {
-                run,
-                blueprint: bp.clone(),
-                blueprint_broken: false,
-                task_slug: "t1".into(),
-                cwd: PathBuf::from(cwd),
-                member_key: "task:t1:member:w1".into(),
-                probe: ::factory::ResultProbe::new(),
-                idle_since: None,
-                launched_at: None,
-                seen_record: false,
-                reloaded: false,
-                lease: None,
-                typing_answer: None,
-            }
-        };
-        let runs = [live("/wt/a", &[3, 7]), live("/wt/b", &[9])];
+        let runs = [live_run("/wt/a", &[3, 7]), live_run("/wt/b", &[9])];
         let wt_a = Path::new("/wt/a");
         // An earlier attempt's tab too: its end of turn can arrive late.
         assert!(owns_tab(&runs, wt_a, Some(3)));
@@ -2368,6 +2486,58 @@ mod tests {
         assert!(!owns_tab(&runs, wt_a, Some(4)));
         assert!(!owns_tab(&runs, wt_a, None));
         assert!(owns_tab(&runs, Path::new("/wt/b"), Some(9)));
+    }
+
+    #[test]
+    fn a_finished_runs_tabs_alert_again() {
+        let root = Path::new("/wt/a");
+        let mut live = live_run("/wt/a", &[3]);
+        assert!(owns_tab([&live], root, Some(3)), "running: the run's business");
+        live.run.state = RunState::NeedsYou {
+            stage: "triage".into(),
+            question: "q".into(),
+        };
+        assert!(owns_tab([&live], root, Some(3)), "parked is still active");
+        live.run.state = RunState::Completed;
+        assert!(!owns_tab([&live], root, Some(3)), "completed: an ordinary tab");
+        live.run.state = RunState::Failed {
+            stage: "triage".into(),
+            reason: "x".into(),
+        };
+        assert!(!owns_tab([&live], root, Some(3)), "failed: an ordinary tab");
+    }
+
+    #[test]
+    fn a_tab_is_finished_once_its_attempt_is() {
+        let root = Path::new("/wt/a");
+        // A stalled attempt 3, replaced by attempt 7 that is still running.
+        let mut live = live_run("/wt/a", &[3, 7]);
+        assert!(finished_tab([&live], root, Some(3)), "a later attempt began");
+        assert!(!finished_tab([&live], root, Some(7)));
+        live.run.attempts[1].finished_at = Some("2".into());
+        assert!(finished_tab([&live], root, Some(7)), "its result is in");
+        assert!(!finished_tab([&live], Path::new("/wt/b"), Some(7)));
+        assert!(!finished_tab([&live], root, Some(9)), "not a stage tab");
+        assert!(!finished_tab([&live], root, None));
+        // An answer resumes the attempt: no longer finished.
+        live.run.attempts[1].finished_at = None;
+        assert!(!finished_tab([&live], root, Some(7)));
+    }
+
+    #[test]
+    fn stage_tabs_are_titled_by_stage_and_ticked_once_finished() {
+        let mut live = live_run("/wt/a", &[3, 7]);
+        let mut tabless = live.run.attempts[0].clone();
+        tabless.tab_id = None;
+        live.run.attempts.insert(0, tabless);
+        assert_eq!(
+            stage_tab_titles(&live.run, "Codex"),
+            [
+                (3, "✓ triage · Codex".to_string()),
+                (7, "triage · Codex".to_string()),
+            ],
+            "an attempt with no tab yet is left out"
+        );
     }
 
     /// A run that has reached the foreman's handoff, its earlier stages Done

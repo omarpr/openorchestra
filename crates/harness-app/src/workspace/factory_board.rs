@@ -367,6 +367,21 @@ pub(crate) fn stage_mark(run: &Run, stage: &str) -> StageMark {
     }
 }
 
+/// The chips a task row shows for `run`: every stage of `bp`, agent and
+/// foreman alike, in the layout's column order (then row), each with its
+/// mark.
+pub(crate) fn chip_marks(bp: &Blueprint, run: &Run) -> Vec<(String, StageMark)> {
+    let mut nodes = ::factory::layout(bp, &[]).nodes;
+    nodes.sort_by_key(|n| (n.column, n.row));
+    nodes
+        .into_iter()
+        .map(|n| {
+            let mark = stage_mark(run, &n.stage);
+            (n.stage, mark)
+        })
+        .collect()
+}
+
 /// What attempt `index` came to, in one line.
 pub(crate) fn attempt_outcome(run: &Run, index: usize) -> String {
     let Some(attempt) = run.attempts.get(index) else {
@@ -466,7 +481,6 @@ pub(crate) fn result_text(run: &Run, index: usize) -> String {
 }
 
 // Read once stage tabs are titled by their stage.
-#[allow(dead_code)]
 /// A factory stage tab's title: `triage · Codex`, `✓ triage · Codex` once
 /// the stage has finished.
 pub(crate) fn stage_tab_title(stage: &str, agent: &str, finished: bool) -> String {
@@ -719,6 +733,25 @@ mod tests {
             "Nov 25 22:00"
         );
         assert_eq!(display_stamp("garbage", now, 0), "garbage");
+    }
+
+    #[test]
+    fn chips_follow_the_layout_order() {
+        let bp = Blueprint::builtin();
+        let mut r = run("r", "1", RunState::AwaitingApproval { stage: "spec".into() });
+        r.attempts.push(attempt("triage", "1", done("spec", &[])));
+        r.attempts.push(attempt("spec", "2", done("implement", &[])));
+        let chips = chip_marks(&bp, &r);
+        let chips: Vec<(&str, StageMark)> = chips.iter().map(|(s, m)| (s.as_str(), *m)).collect();
+        assert_eq!(
+            chips,
+            [
+                ("triage", StageMark::Visited),
+                ("spec", StageMark::Current(CurrentTone::Waiting)),
+                ("implement", StageMark::NotReached),
+                ("handoff", StageMark::NotReached),
+            ]
+        );
     }
 
     #[test]
