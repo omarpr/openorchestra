@@ -229,5 +229,23 @@ Expected: pass, no warnings.
 
 - [ ] **Step 1:** Full checks: `cargo test && cargo clippy --all-targets -- -D warnings` in the repo root and in `crates/harness-app`.
 - [ ] **Step 2:** Scratch app (isolated per Global Constraints): start a run on a sandbox repo; screenshot the view while implement runs; Pause (the agent stops, the header says Resume, no nudge after 45 s), Resume, Nudge (count goes to 1), Stop (Failed, `stopped by you`, Retry works); check the sidebar foot and the conductor badge with a run awaiting approval.
-- [ ] **Step 3:** In the M2 design doc, add a pointer under "Polish pass" to this file's Design section, and mark the live-copy non-goal as unchanged (owner, 2026-11-27).
+- [ ] **Step 3:** In the M2 design doc, add a pointer under "Polish pass" to this file's Design section, and mark the live-copy non-goal as unchanged (owner, 2026-11-27). In `docs/superpowers/plans/2026-11-26-factory-m2-factory-view.md` fix three stale lines: `display_stamp` (≈:406) now reads `4:55am` / `Nov 26, 9:46pm`, not 24-hour; the header order (≈:690) is now pill, repo · task · workflow · started · running for; the CHANGELOG "Changed" line it names (≈:694) no longer exists.
 - [ ] **Step 4: Commit** `docs(factory): the Factory view redesign follows the owner's 2026-11-27 rulings`.
+
+### Task 8: Answer drafts survive reopening the view
+
+Reported by the M2 review (2026-11-27): drafts of open-question answers are lost when the Factory view is reopened and the remembered run is the first-listed one (the usual case: a run waiting with questions sits at the top in "Needs you").
+
+Trace at 4ae579f: `open_factory_view` calls `reload_factory_board`, whose `factory_choose(first_listed)` moves the run's draft out of `FactoryDrafts` into the view. The opening branch then calls `factory_choose(first)` again; `changing` is false, so `draft` is `None`, but `FactoryView::choose` still resets `restored_answers` and `answers`, so the answers are rebuilt from the recommendations and the draft is gone.
+
+**Files:**
+- Modify: `crates/harness-app/src/workspace/ui/factory_view.rs` (`factory_choose`, tests)
+
+**Interfaces:**
+- Behaviour: `factory_choose(run_id)` with the run already chosen (`!changing`) leaves the view untouched (no `view.choose`).
+
+- [ ] **Step 1: Write the failing test** `choosing_the_chosen_run_keeps_its_restored_answers`: a `FactoryView` whose chosen run has restored answers (a non-recommended choice and "Other…" text); choosing the same run again leaves `restored_answers`/`answers` as they were. Test at the level of the pure `FactoryView` state if `factory_choose` needs a window; if it can't be tested without gpui, test the extracted decision `fn should_choose(current: Option<&str>, next: Option<&str>) -> bool`.
+- [ ] **Step 2: Run it to see it fail** — `cargo test factory_view` in `crates/harness-app`.
+- [ ] **Step 3: Implement**: skip `view.choose` when `!changing`.
+- [ ] **Step 4: Run tests and clippy** in `crates/harness-app`.
+- [ ] **Step 5: Commit** `fix(app): answer drafts survive reopening the Factory view` (no CHANGELOG line: the factory hasn't shipped and drafts are part of the existing Added set).
