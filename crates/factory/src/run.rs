@@ -510,7 +510,7 @@ impl Run {
                 cur.finished_at = Some(now.to_string());
             }
         }
-        self.pending_note = Some(format!("You asked: {question}\nThe answer: {text}"));
+        self.pending_note = Some(exchange_note(&question, text));
         self.begin(bp, &stage, now)
     }
 
@@ -594,7 +594,14 @@ impl Run {
             RunState::NeedsYou { stage, .. } | RunState::Failed { stage, .. } => stage.clone(),
             _ => return Step::Park,
         };
-        self.pending_note = note.map(str::to_string);
+        // An answer given in place that the agent never acted on goes to
+        // the new attempt, as it does when answered in a fresh one.
+        let answered = self
+            .current()
+            .filter(|a| a.stage == stage)
+            .and_then(|a| a.exchanges.last())
+            .map(|x| exchange_note(&x.question, &x.answer));
+        self.pending_note = note.map(str::to_string).or(answered);
         self.begin(bp, &stage, now)
     }
 
@@ -636,6 +643,12 @@ impl Run {
         );
         self.fail(&stage_name, reason.to_string())
     }
+}
+
+/// The note a new attempt gets for a question its stage asked and the
+/// answer given.
+fn exchange_note(question: &str, answer: &str) -> String {
+    format!("You asked: {question}\nThe answer: {answer}")
 }
 
 #[cfg(test)]
@@ -1229,6 +1242,37 @@ mod tests {
         );
         assert_eq!(run.attempts[0].finished_at.as_deref(), Some(T2));
         assert_eq!(run.attempts[0].result, None);
+    }
+
+    #[test]
+    fn retry_after_an_in_place_answer_carries_the_answer_as_its_note() {
+        let (bp, mut run) = asking();
+        run.answer("Use View", T2);
+        // The resumed agent stalls before it acts on the answer.
+        run.stalled(StallCause::Exited, T2);
+        let step = run.retry(&bp, None, T2);
+        assert_eq!(
+            step,
+            Step::Start {
+                stage: "triage".into(),
+                attempt: 2
+            }
+        );
+        assert_eq!(
+            run.current().unwrap().inputs["note"],
+            "You asked: Which menu?\nThe answer: Use View"
+        );
+        // A note given wins over the exchange.
+        let (bp, mut run) = asking();
+        run.answer("Use View", T2);
+        run.stalled(StallCause::Exited, T2);
+        run.retry(&bp, Some("Mine"), T2);
+        assert_eq!(run.current().unwrap().inputs["note"], "Mine");
+        // Nothing answered in place: no note.
+        let (mut run, _) = Run::start("r1", "t1", "x", &bp, BTreeMap::new(), T);
+        run.stalled(StallCause::Exited, T);
+        run.retry(&bp, None, T2);
+        assert!(!run.current().unwrap().inputs.contains_key("note"));
     }
 
     #[test]
