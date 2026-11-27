@@ -334,6 +334,9 @@ impl HarnessWorkspace {
             confirm_removal: None,
             factory,
         };
+        // Before the warning, so a broken blueprint is the note left on
+        // screen; each stall still raises its own alert.
+        this.factory_announce_load_stalls();
         if let Some(warning) = factory_warning {
             this.set_error_note(warning);
         }

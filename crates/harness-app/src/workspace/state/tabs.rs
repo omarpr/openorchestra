@@ -583,6 +583,106 @@ impl HarnessWorkspace {
         cx.notify();
     }
 
+    /// Close terminal tab `tab_id` of pane `key`, which need not be the
+    /// selected pane, stopping whatever runs in it. The selection stays,
+    /// and focus moves only when the tab closed was the one on screen. A
+    /// pane set that is not live (evicted, or not rebuilt since a restart)
+    /// has the tab's session killed and its saved record dropped, or the
+    /// next restore would adopt the session again. Nothing happens for a
+    /// tab that is already gone.
+    pub(crate) fn close_tab_in(
+        &mut self,
+        key: &str,
+        tab_id: u64,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let selected = self.resolve().map(|r| r.key);
+        if let Some(pane) = self.panes.get(key) {
+            if selected.as_deref() == Some(key) && pane.active == tab_id {
+                return self.close_tab(tab_id, window, cx);
+            }
+            let Some(tab) = pane.tabs.iter().find(|t| t.id == tab_id) else {
+                return;
+            };
+            if !matches!(tab.content, TabContent::Terminal(_)) {
+                log::warn!("not closing tab {tab_id} of {key}: not a terminal");
+                return;
+            }
+        } else if !self
+            .panes_state
+            .worktrees
+            .get(key)
+            .is_some_and(|w| w.tabs.iter().any(|t| t.id == tab_id))
+        {
+            return;
+        }
+        if self.has_tmux {
+            crate::tmux::kill_session(&crate::tmux::session_name(key, tab_id));
+        }
+        self.remote_unmark(key, Some(tab_id));
+        let path = self
+            .resolve_selection(&selection_for_pane_key(key))
+            .filter(|r| r.key == key)
+            .map(|r| r.path);
+        let agent = match self.panes.get(key) {
+            Some(pane) => pane
+                .tabs
+                .iter()
+                .find(|t| t.id == tab_id)
+                .and_then(|t| t.agent.clone()),
+            None => self.panes_state.worktrees.get(key).and_then(|w| {
+                w.tabs
+                    .iter()
+                    .find(|t| t.id == tab_id)
+                    .and_then(|t| match &t.kind {
+                        crate::panes_state::TabRecordKind::Agent(kind) => Some(kind.clone()),
+                        _ => None,
+                    })
+            }),
+        };
+        if let (Some(agent), Some(path)) = (&agent, &path) {
+            self.remote.forget_session(path, agent.as_str());
+            self.stop_agent(&crate::conductor::AgentTarget::new(path, Some(tab_id)));
+            let _ = std::fs::remove_file(agent_runtime::status_path(path, Some(tab_id)));
+        }
+        let Some(pane) = self.panes.get_mut(key) else {
+            if let Some(w) = self.panes_state.worktrees.get_mut(key) {
+                w.tabs.retain(|t| t.id != tab_id);
+                if w.active == Some(tab_id) {
+                    w.active = w.tabs.first().map(|t| t.id);
+                }
+            }
+            crate::panes_state::save(&self.panes_path, &mut self.panes_state);
+            cx.notify();
+            return;
+        };
+        let Some(ix) = pane.tabs.iter().position(|t| t.id == tab_id) else {
+            return;
+        };
+        pane.remove_tab_at(ix);
+        let emptied = pane.tabs.is_empty();
+        let others_have_agent = pane.tabs.iter().any(|t| t.agent.is_some());
+        if agent.is_some()
+            && !others_have_agent
+            && let Some(path) = &path
+        {
+            self.stop_agent(&crate::conductor::AgentTarget::new(path, None));
+        }
+        self.save_panes(cx);
+        // A worktree with no tabs is a dead end. The selected one gets a
+        // shell back, as `close_tab` gives it; one not on screen is dropped,
+        // so selecting it builds it afresh, a shell first.
+        if emptied {
+            if selected.as_deref() == Some(key) {
+                self.open_tab(TabKind::Shell, window, cx);
+            } else {
+                self.panes.remove(key);
+            }
+        }
+        cx.notify();
+    }
+
     /// Focus the active worktree's browser tab already showing `url`, or
     /// open a new browser tab just after the active tab (always a new, blank
     /// one for `None`). Returns the tab's id; `None` when no worktree is

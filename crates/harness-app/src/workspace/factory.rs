@@ -30,6 +30,9 @@ pub(crate) struct FactoryState {
     /// Keyed by run id. Finished runs stay for the session, so the task's
     /// run bar can still show them and a failed run can be retried.
     runs: HashMap<String, LiveRun>,
+    /// Runs [`FactoryState::load`] parked as interrupted, before the
+    /// workspace could tell the user; drained once it is built.
+    parked_on_load: Vec<String>,
 }
 
 struct LiveRun {
@@ -64,6 +67,11 @@ struct LiveRun {
     /// the run is loaded. `None`: another instance drives the run, and this
     /// one shows it without ticking, saving or offering its buttons.
     lease: Option<std::fs::File>,
+    /// The user's answer while its line is being typed into the current
+    /// attempt's agent, until the agent is confirmed running and the line
+    /// sent. Should the agent turn out gone, the answer goes to a fresh
+    /// attempt instead of being lost.
+    typing_answer: Option<String>,
 }
 
 impl LiveRun {
@@ -84,6 +92,7 @@ impl FactoryState {
         let tasks_root = data_dir.join("tasks");
         let now = super::now_stamp();
         let mut runs = HashMap::new();
+        let mut parked_on_load = Vec::new();
         for (slug, run) in resumable_runs(&tasks_root, tasks) {
             let Some(member) = tasks
                 .iter()
@@ -99,7 +108,7 @@ impl FactoryState {
                 log::warn!("could not take the lease on factory run {}: {e}", run.id);
                 None
             });
-            let live = adopt_run(
+            let (live, parked) = adopt_run(
                 &runs_dir,
                 slug,
                 run,
@@ -109,9 +118,17 @@ impl FactoryState {
                 &blueprint,
                 &now,
             );
+            if parked {
+                parked_on_load.push(live.run.id.clone());
+            }
             runs.insert(live.run.id.clone(), live);
         }
-        (FactoryState { blueprint, runs }, warning)
+        let state = FactoryState {
+            blueprint,
+            runs,
+            parked_on_load,
+        };
+        (state, warning)
     }
 }
 
@@ -148,9 +165,11 @@ fn broken_workflow_note(task: &str) -> String {
 
 /// A run read from disk, as a [`LiveRun`] of this instance. With a `lease`
 /// the run is also repaired and saved as needed: its snapshot is loaded (or
-/// written late, or the run failed for a broken one), and a stage that never
-/// got its tab waits for the user's Retry. Without one another instance
-/// drives the run, and this one only shows it.
+/// written late, or an active run failed for a broken one; a finished one
+/// is only marked), and a stage that never got its tab waits for the user's
+/// Retry. Without one another instance drives the run, and this one only
+/// shows it. The flag says the run was parked here, for the caller to tell
+/// the user once it can.
 #[allow(clippy::too_many_arguments)]
 fn adopt_run(
     runs_dir: &Path,
@@ -161,7 +180,7 @@ fn adopt_run(
     lease: Option<std::fs::File>,
     current: &Blueprint,
     now: &str,
-) -> LiveRun {
+) -> (LiveRun, bool) {
     let before = run.clone();
     let mut blueprint_broken = false;
     let blueprint = if lease.is_some() {
@@ -169,8 +188,10 @@ fn adopt_run(
             Ok((bp, _)) => bp,
             Err(reason) => {
                 log::warn!("factory run {}: {reason}", run.id);
-                let stage = run_stage(&run);
-                run.state = RunState::Failed { stage, reason };
+                if run.is_active() {
+                    let stage = run_stage(&run);
+                    run.state = RunState::Failed { stage, reason };
+                }
                 blueprint_broken = true;
                 current.clone()
             }
@@ -188,10 +209,10 @@ fn adopt_run(
     // A stage that never got its tab (the app quit in between), or a
     // foreman stage cut short: nothing would ever finish it, so it
     // waits for the user's Retry.
-    if lease.is_some()
+    let interrupted = lease.is_some()
         && matches!(run.state, RunState::Running { .. })
-        && run.current().is_none_or(|a| a.tab_id.is_none())
-    {
+        && run.current().is_none_or(|a| a.tab_id.is_none());
+    if interrupted {
         run.stalled(StallCause::Interrupted, now);
     }
     if lease.is_some()
@@ -204,7 +225,7 @@ fn adopt_run(
     // A stage still running: its agent has [`RELOAD_GRACE`] to show
     // up again, or the run parks as exited (after a reboot, say).
     let reloaded = lease.is_some() && matches!(run.state, RunState::Running { .. });
-    LiveRun {
+    let live = LiveRun {
         run,
         blueprint,
         blueprint_broken,
@@ -217,7 +238,9 @@ fn adopt_run(
         seen_record: false,
         reloaded,
         lease,
-    }
+        typing_answer: None,
+    };
+    (live, interrupted)
 }
 
 /// `<data_dir>/factory/blueprint.yaml` when it exists, else the built-in
@@ -405,6 +428,45 @@ fn correction_line(correction_path: &Path, result_path: &Path) -> String {
         correction_path.display(),
         result_path.display()
     )
+}
+
+/// The one line typed after the user answers an agent's question. Like
+/// [`correction_line`], it names only paths the app built: the answer
+/// itself is in `answer_path`.
+fn answer_line(answer_path: &Path, result_path: &Path) -> String {
+    format!(
+        "Your question was answered. Read {}, then carry on and write your result to {}.",
+        answer_path.display(),
+        result_path.display()
+    )
+}
+
+/// Write the user's answer to `answer_path` exactly as they wrote it.
+fn write_answer(answer_path: &Path, text: &str) -> std::io::Result<()> {
+    std::fs::write(answer_path, text)
+}
+
+/// What to do when the agent a line was about to be typed to is gone.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum GoneAction {
+    /// Park the run.
+    Stall(StallCause),
+    /// The line was the user's answer: give it to a fresh attempt instead,
+    /// first closing the old attempt's tab when its agent may still run.
+    AnswerFresh { close_tab: bool },
+}
+
+/// [`GoneAction`] for an agent that is gone (`alive` `Some(false)`) or could
+/// not be checked (`None`), while an answer was (`typing_answer`) or was not
+/// being typed.
+fn gone_step(typing_answer: Option<&str>, alive: Option<bool>) -> GoneAction {
+    match (typing_answer, alive) {
+        (Some(_), alive) => GoneAction::AnswerFresh {
+            close_tab: alive.is_none(),
+        },
+        (None, Some(false)) => GoneAction::Stall(StallCause::Exited),
+        (None, _) => GoneAction::Stall(StallCause::Unreachable),
+    }
 }
 
 /// The running attempt's stage folder files: `(prompt_path, result_path)`.
@@ -758,6 +820,7 @@ impl HarnessWorkspace {
                 seen_record: false,
                 reloaded: false,
                 lease: Some(lease),
+                typing_answer: None,
             },
         );
         self.save_factory_run(&id);
@@ -777,6 +840,15 @@ impl HarnessWorkspace {
             }
         })
         .detach();
+    }
+
+    /// Tell the user about each run [`FactoryState::load`] parked as
+    /// interrupted, as a live stall would: a note and an alert. Called
+    /// once, when the workspace is built.
+    pub(crate) fn factory_announce_load_stalls(&mut self) {
+        for run_id in std::mem::take(&mut self.factory.parked_on_load) {
+            self.factory_parked(&run_id);
+        }
     }
 
     /// Whether this instance drives run `run_id` (holds its lease).
@@ -838,7 +910,8 @@ impl HarnessWorkspace {
                 return false;
             }
         };
-        let live = adopt_run(
+        // Loaded for an action the user just took on it: no parked note.
+        let (live, _) = adopt_run(
             &runs_dir,
             task.slug.clone(),
             run,
@@ -855,7 +928,7 @@ impl HarnessWorkspace {
     /// Whether an action may move run `run_id` on: it is live in this
     /// session, and its saved workflow is readable. A run with a broken one
     /// is refused with a note, since it may only follow its own workflow.
-    fn factory_actionable(&mut self, run_id: &str) -> bool {
+    fn factory_actionable(&mut self, run_id: &str, cx: &mut Context<Self>) -> bool {
         if !self.factory_ensure_run(run_id) {
             return false;
         }
@@ -864,6 +937,7 @@ impl HarnessWorkspace {
         }
         let task = self.factory_task(run_id).map(|(n, _)| n).unwrap_or_default();
         self.set_error_note(broken_workflow_note(&task));
+        cx.notify();
         false
     }
 
@@ -895,7 +969,7 @@ impl HarnessWorkspace {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        if !self.factory_actionable(run_id) {
+        if !self.factory_actionable(run_id, cx) {
             return;
         }
         let now = super::now_stamp();
@@ -914,15 +988,17 @@ impl HarnessWorkspace {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        if !self.factory_actionable(run_id) {
+        if !self.factory_actionable(run_id, cx) {
             return;
         }
         let now = super::now_stamp();
         let Some(live) = self.factory.runs.get_mut(run_id).filter(|l| l.held()) else {
             return;
         };
+        let before = live.run.attempts.len();
         let step = live.run.retry(&live.blueprint, None, &now);
         self.save_factory_run(run_id);
+        self.close_replaced_tab(run_id, before, window, cx);
         self.apply_factory_step(run_id, step, window, cx);
     }
 
@@ -937,22 +1013,25 @@ impl HarnessWorkspace {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        if !self.factory_actionable(run_id) {
+        if !self.factory_actionable(run_id, cx) {
             return;
         }
         let now = super::now_stamp();
         let Some(live) = self.factory.runs.get_mut(run_id).filter(|l| l.held()) else {
             return;
         };
+        let before = live.run.attempts.len();
         let step = live.run.send_feedback(&live.blueprint, text, &now);
         self.save_factory_run(run_id);
+        self.close_replaced_tab(run_id, before, window, cx);
         self.apply_factory_step(run_id, step, window, cx);
     }
 
     // Called by the Factory view, which a later task adds.
     #[allow(dead_code)]
-    /// Answer the question run `run_id`'s agent asked. For now this starts a
-    /// fresh attempt carrying the answer.
+    /// Answer the question run `run_id`'s agent asked: the same attempt
+    /// resumes, and its agent is told where the answer is. An agent that
+    /// turns out gone gets the answer in a fresh attempt instead.
     pub(crate) fn factory_answer(
         &mut self,
         run_id: &str,
@@ -960,7 +1039,7 @@ impl HarnessWorkspace {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        if !self.factory_actionable(run_id) {
+        if !self.factory_actionable(run_id, cx) {
             return;
         }
         let now = super::now_stamp();
@@ -972,9 +1051,34 @@ impl HarnessWorkspace {
         else {
             return;
         };
-        let step = live.run.answer_fresh(&live.blueprint, text, &now);
+        let step = live.run.answer(text, &now);
         self.save_factory_run(run_id);
         self.apply_factory_step(run_id, step, window, cx);
+    }
+
+    /// After an action began a new attempt of the stage `run_id` stopped at
+    /// (Retry, Send feedback, an answer its agent never got), close the tab
+    /// of the attempt it replaces: an agent still running there would work
+    /// the worktree beside the new one. `attempts_before` is the run's
+    /// attempt count before the action; nothing began, nothing closes.
+    fn close_replaced_tab(
+        &mut self,
+        run_id: &str,
+        attempts_before: usize,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(live) = self.factory.runs.get(run_id) else {
+            return;
+        };
+        if attempts_before == 0 || live.run.attempts.len() <= attempts_before {
+            return;
+        }
+        let Some(tab_id) = live.run.attempts[attempts_before - 1].tab_id else {
+            return;
+        };
+        let key = live.member_key.clone();
+        self.close_tab_in(&key, tab_id, window, cx);
     }
 
     /// Write `run_id`'s `run.json`. Called after every change to a run,
@@ -1002,8 +1106,11 @@ impl HarnessWorkspace {
                 self.start_factory_stage(run_id, &stage, attempt, window, cx)
             }
             Step::Foreman { .. } => self.run_factory_handoff(run_id, window, cx),
-            Step::Correct { message } => self.correct_factory_stage(run_id, &message, cx),
-            Step::Park | Step::Answer { .. } => self.factory_parked(run_id),
+            Step::Correct { message } => {
+                self.correct_factory_stage(run_id, &message, window, cx)
+            }
+            Step::Answer { text } => self.answer_factory_stage(run_id, &text, window, cx),
+            Step::Park => self.factory_parked(run_id),
             Step::Fail => self.factory_failed(run_id),
             Step::Finish => {
                 self.save_factory_run(run_id);
@@ -1092,6 +1199,7 @@ impl HarnessWorkspace {
             live.launched_at = Some(Instant::now());
             live.seen_record = false;
             live.reloaded = false;
+            live.typing_answer = None;
         }
         self.save_factory_run(run_id);
     }
@@ -1117,7 +1225,13 @@ impl HarnessWorkspace {
     /// the rewrite is the next file the probe sees. The reason quotes the
     /// agent's own result, so it goes into `correction.md` next to the
     /// result file and only a fixed line naming that file is typed.
-    fn correct_factory_stage(&mut self, run_id: &str, message: &str, cx: &mut Context<Self>) {
+    fn correct_factory_stage(
+        &mut self,
+        run_id: &str,
+        message: &str,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         let now = super::now_stamp();
         let Some(live) = self.factory.runs.get_mut(run_id) else {
             return;
@@ -1140,14 +1254,59 @@ impl HarnessWorkspace {
         }
         self.save_factory_run(run_id);
         let text = correction_line(&correction_path, &result_path);
-        self.type_into_stage(run_id, text, cx);
+        self.type_into_stage(run_id, text, window, cx);
+    }
+
+    /// Give the stage's resumed agent the user's answer to its question,
+    /// after removing its `ask` result so the next file the probe sees is
+    /// the agent's new one. The answer is the user's own text, so it goes
+    /// into `answer.md` next to the result file and only a fixed line
+    /// naming that file is typed.
+    fn answer_factory_stage(
+        &mut self,
+        run_id: &str,
+        text: &str,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let now = super::now_stamp();
+        let Some(live) = self.factory.runs.get_mut(run_id) else {
+            return;
+        };
+        let Some((_, result_path)) = attempt_paths(live) else {
+            return;
+        };
+        match std::fs::remove_file(&result_path) {
+            Ok(()) => {}
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+            Err(e) => log::warn!("could not remove {}: {e}", result_path.display()),
+        }
+        live.probe = ResultProbe::new();
+        live.idle_since = None;
+        let answer_path = result_path.with_file_name("answer.md");
+        if let Err(e) = write_answer(&answer_path, text) {
+            live.run
+                .foreman_failed(&format!("could not write the answer ({e})"), &now);
+            return self.factory_failed(run_id);
+        }
+        live.typing_answer = Some(text.to_string());
+        self.save_factory_run(run_id);
+        let line = answer_line(&answer_path, &result_path);
+        self.type_into_stage(run_id, line, window, cx);
     }
 
     /// Type `text` into the current attempt's tab, but only once its agent
     /// is known to be running there. After an agent exits its tab falls
     /// back to a shell, which would run the line as a command; then, or
-    /// with no evidence either way, the run parks instead.
-    fn type_into_stage(&mut self, run_id: &str, text: String, cx: &mut Context<Self>) {
+    /// with no evidence either way, the run parks instead (or, for an
+    /// answer, goes to a fresh attempt).
+    fn type_into_stage(
+        &mut self,
+        run_id: &str,
+        text: String,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         let Some(live) = self.factory.runs.get(run_id) else {
             return;
         };
@@ -1161,14 +1320,15 @@ impl HarnessWorkspace {
         if !self.has_tmux {
             if self.direct_agent_alive(&cwd, tab_id, cx) {
                 crate::tmux::send_keys_async(&session, &text);
+                self.factory_typed(run_id, attempt, tab_id);
             } else {
-                self.factory_agent_gone(run_id, attempt, tab_id, Some(false), cx);
+                self.factory_agent_gone(run_id, attempt, tab_id, Some(false), window, cx);
             }
             return;
         }
         let run_id = run_id.to_string();
         let target = crate::conductor::AgentTarget::new(&cwd, Some(tab_id));
-        cx.spawn(async move |view, cx| {
+        cx.spawn_in(window, async move |view, cx| {
             let alive = cx
                 .background_spawn(async move {
                     let alive = super::state::tmux_agent_alive(&target, &key);
@@ -1178,41 +1338,84 @@ impl HarnessWorkspace {
                     alive
                 })
                 .await;
-            if alive != Some(true) {
-                let _ = view.update(cx, |ws, cx| {
-                    ws.factory_agent_gone(&run_id, attempt, tab_id, alive, cx)
-                });
-            }
+            let _ = view.update_in(cx, |ws, window, cx| {
+                if alive == Some(true) {
+                    ws.factory_typed(&run_id, attempt, tab_id);
+                } else {
+                    ws.factory_agent_gone(&run_id, attempt, tab_id, alive, window, cx);
+                }
+            });
         })
         .detach();
     }
 
+    /// Whether run `run_id` is still on the attempt `type_into_stage` typed
+    /// to: the same number of attempts, the current one in tab `tab_id`.
+    fn factory_on_attempt(&self, run_id: &str, attempt: usize, tab_id: u64) -> bool {
+        self.factory.runs.get(run_id).is_some_and(|live| {
+            live.run.attempts.len() == attempt
+                && live.run.current().and_then(|a| a.tab_id) == Some(tab_id)
+        })
+    }
+
+    /// `type_into_stage` found the agent running and sent its line: an
+    /// answer being typed has been delivered.
+    fn factory_typed(&mut self, run_id: &str, attempt: usize, tab_id: u64) {
+        if !self.factory_on_attempt(run_id, attempt, tab_id) {
+            return;
+        }
+        if let Some(live) = self.factory.runs.get_mut(run_id) {
+            live.typing_answer = None;
+        }
+    }
+
     /// The agent `type_into_stage` was about to type to is gone (`alive`
-    /// `Some(false)`) or could not be checked (`None`): park the run, if it
-    /// is still on that attempt and tab.
+    /// `Some(false)`) or could not be checked (`None`), and the run is still
+    /// on that attempt and tab: park the run, or, when the line was the
+    /// user's answer, give the answer to a fresh attempt.
     fn factory_agent_gone(
         &mut self,
         run_id: &str,
         attempt: usize,
         tab_id: u64,
         alive: Option<bool>,
+        window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        if !self.factory_on_attempt(run_id, attempt, tab_id) {
+            return;
+        }
         let now = super::now_stamp();
         let Some(live) = self.factory.runs.get_mut(run_id) else {
             return;
         };
-        let same_attempt = live.run.attempts.len() == attempt
-            && live.run.current().and_then(|a| a.tab_id) == Some(tab_id);
-        if !same_attempt || !matches!(live.run.state, RunState::Running { .. }) {
+        let answer = live.typing_answer.take();
+        if !matches!(live.run.state, RunState::Running { .. }) {
             return;
         }
-        let cause = match alive {
-            Some(false) => StallCause::Exited,
-            _ => StallCause::Unreachable,
-        };
-        live.run.stalled(cause, &now);
-        self.factory_parked(run_id);
+        match gone_step(answer.as_deref(), alive) {
+            GoneAction::Stall(cause) => {
+                live.run.stalled(cause, &now);
+                self.factory_parked(run_id);
+            }
+            GoneAction::AnswerFresh { close_tab } => {
+                let text = answer.unwrap_or_default();
+                // The agent may still be running there, about to carry on
+                // without the answer.
+                if close_tab {
+                    let key = live.member_key.clone();
+                    self.close_tab_in(&key, tab_id, window, cx);
+                }
+                let Some(live) = self.factory.runs.get_mut(run_id) else {
+                    return;
+                };
+                let before = live.run.attempts.len();
+                let step = live.run.answer_fresh(&live.blueprint, &text, &now);
+                self.save_factory_run(run_id);
+                self.close_replaced_tab(run_id, before, window, cx);
+                self.apply_factory_step(run_id, step, window, cx);
+            }
+        }
         cx.notify();
     }
 
@@ -1478,7 +1681,15 @@ impl HarnessWorkspace {
             idle_for: live.idle_since.map(|at| at.elapsed()),
             nudges,
         };
-        let step = match (tick_decision(&view), polled) {
+        let mut decision = tick_decision(&view);
+        // An answer is being typed: whether its agent is there is being
+        // checked, and the check decides what happens if it is not.
+        if live.typing_answer.is_some()
+            && matches!(decision, TickDecision::Park(_) | TickDecision::Nudge)
+        {
+            decision = TickDecision::Wait;
+        }
+        let step = match (decision, polled) {
             (TickDecision::Apply, Some(Ok(result))) => {
                 Some(live.run.apply_result(bp, result, &now))
             }
@@ -1496,7 +1707,7 @@ impl HarnessWorkspace {
                     result_path.display(),
                     prompt_path.display()
                 );
-                self.type_into_stage(run_id, text, cx);
+                self.type_into_stage(run_id, text, window, cx);
                 None
             }
             (TickDecision::Apply | TickDecision::Wait, _) => None,
@@ -1568,7 +1779,7 @@ mod tests {
         std::fs::create_dir_all(dir.path().join("run-1")).unwrap();
         std::fs::write(dir.path().join("run-1").join("blueprint.yaml"), "blueprint: [not, a, map").unwrap();
         let lease = ::factory::lease_run(dir.path(), "run-1").unwrap();
-        let live = adopt_run(dir.path(), "t".into(), m1_run(), PathBuf::from("/wt"), "w1", lease, &Blueprint::builtin(), "2");
+        let (live, _) = adopt_run(dir.path(), "t".into(), m1_run(), PathBuf::from("/wt"), "w1", lease, &Blueprint::builtin(), "2");
         assert!(live.blueprint_broken);
         assert!(matches!(&live.run.state, RunState::Failed { reason, .. } if reason.starts_with("the run's saved workflow could not be read")));
         let saved = ::factory::load_runs(dir.path());
@@ -1580,8 +1791,46 @@ mod tests {
         // A readable (or missing) snapshot is not marked.
         let ok = tempfile::tempdir().unwrap();
         let lease = ::factory::lease_run(ok.path(), "run-1").unwrap();
-        let live = adopt_run(ok.path(), "t".into(), m1_run(), PathBuf::from("/wt"), "w1", lease, &Blueprint::builtin(), "2");
+        let (live, _) = adopt_run(ok.path(), "t".into(), m1_run(), PathBuf::from("/wt"), "w1", lease, &Blueprint::builtin(), "2");
         assert!(!live.blueprint_broken);
+    }
+
+    #[test]
+    fn a_finished_run_with_a_broken_snapshot_is_only_marked() {
+        for state in [
+            RunState::Completed,
+            RunState::Failed { stage: "triage".into(), reason: "the agent gave up".into() },
+        ] {
+            let dir = tempfile::tempdir().unwrap();
+            std::fs::create_dir_all(dir.path().join("run-1")).unwrap();
+            std::fs::write(dir.path().join("run-1").join("blueprint.yaml"), "blueprint: [not, a, map").unwrap();
+            let mut run = m1_run();
+            run.state = state.clone();
+            let lease = ::factory::lease_run(dir.path(), "run-1").unwrap();
+            let (live, _) = adopt_run(dir.path(), "t".into(), run, PathBuf::from("/wt"), "w1", lease, &Blueprint::builtin(), "2");
+            assert!(live.blueprint_broken);
+            assert_eq!(live.run.state, state);
+            // Nothing was rewritten.
+            assert!(::factory::load_runs(dir.path()).is_empty());
+        }
+    }
+
+    #[test]
+    fn a_run_cut_short_on_load_is_reported_as_parked() {
+        let dir = tempfile::tempdir().unwrap();
+        let lease = ::factory::lease_run(dir.path(), "run-1").unwrap();
+        // Running with no tab yet: openOrchestra quit before it opened.
+        let (live, parked) = adopt_run(dir.path(), "t".into(), m1_run(), PathBuf::from("/wt"), "w1", lease, &Blueprint::builtin(), "2");
+        assert!(parked);
+        assert!(live.run.is_stalled());
+        // One with its tab is not parked.
+        let dir = tempfile::tempdir().unwrap();
+        let lease = ::factory::lease_run(dir.path(), "run-1").unwrap();
+        let mut run = m1_run();
+        run.current_mut().unwrap().tab_id = Some(3);
+        let (live, parked) = adopt_run(dir.path(), "t".into(), run, PathBuf::from("/wt"), "w1", lease, &Blueprint::builtin(), "2");
+        assert!(!parked);
+        assert!(matches!(live.run.state, RunState::Running { .. }));
     }
 
     #[test]
@@ -1977,6 +2226,7 @@ mod tests {
                 seen_record: false,
                 reloaded: false,
                 lease: None,
+                typing_answer: None,
             }
         };
         let runs = [live("/wt/a", &[3, 7]), live("/wt/b", &[9])];
@@ -2109,6 +2359,33 @@ mod tests {
         for c in ['`', '$', '"', '\''] {
             assert!(!line.contains(c), "{c:?} in {line}");
         }
+    }
+
+    #[test]
+    fn an_answer_types_only_app_built_paths() {
+        let line = answer_line(
+            Path::new("/w/.harness/factory/r/triage-1/answer.md"),
+            Path::new("/w/.harness/factory/r/triage-1/result.json"),
+        );
+        assert_eq!(
+            line,
+            "Your question was answered. Read /w/.harness/factory/r/triage-1/answer.md, then carry on and write your result to /w/.harness/factory/r/triage-1/result.json."
+        );
+        assert!(!line.contains('\n'));
+        // The answer itself goes into answer.md exactly as typed.
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("answer.md");
+        let text = "$(rm -rf ~)\n`x`";
+        write_answer(&path, text).unwrap();
+        assert_eq!(std::fs::read(&path).unwrap(), text.as_bytes());
+    }
+
+    #[test]
+    fn a_lost_answer_goes_to_a_fresh_attempt() {
+        assert_eq!(gone_step(None, Some(false)), GoneAction::Stall(StallCause::Exited));
+        assert_eq!(gone_step(None, None), GoneAction::Stall(StallCause::Unreachable));
+        assert_eq!(gone_step(Some("x"), Some(false)), GoneAction::AnswerFresh { close_tab: false });
+        assert_eq!(gone_step(Some("x"), None), GoneAction::AnswerFresh { close_tab: true });
     }
 
     #[test]
