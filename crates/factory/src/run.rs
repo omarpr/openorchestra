@@ -354,7 +354,7 @@ impl Run {
         let Some(stage) = bp.stage(stage_name) else {
             return self.fail(stage_name, format!("unknown stage {stage_name:?}"));
         };
-        if self.attempts.len() - self.attempts_at_retry >= MAX_ATTEMPTS {
+        if self.attempts.len().saturating_sub(self.attempts_at_retry) >= MAX_ATTEMPTS {
             return self.fail(
                 stage_name,
                 format!("stopped after {MAX_ATTEMPTS} stage attempts"),
@@ -738,9 +738,9 @@ impl Run {
             .and_then(|a| a.exchanges.last())
             .map(|x| exchange_note(&x.question, &x.answer));
         self.pending_note = note.map(str::to_string).or(answered);
-        // A run that failed because the stage is at its cap gets one more
-        // round; any other failure is retried within the same cap.
-        if let (RunState::Failed { .. }, Some(s)) = (&self.state, bp.stage(&stage)) {
+        // A Retry at the stage's cap would fail at once, so it grants one
+        // more round; below the cap it grants nothing.
+        if let Some(s) = bp.stage(&stage) {
             if self
                 .round_limit(s)
                 .is_some_and(|limit| self.attempts_of(&stage) >= limit)
@@ -2004,5 +2004,34 @@ mod tests {
         run.foreman_done(&bp, Some("red"), out, T);
         assert_eq!(run.last_outcome("ci").as_deref(), Some("red"));
         assert_eq!(run.last_outcome("fix"), None);
+    }
+
+    #[test]
+    fn retry_at_the_cap_after_a_stall_grants_one_round() {
+        let bp = loop_bp();
+        let (mut run, _) = Run::start("r1", "t1", "x", &bp, BTreeMap::new(), T);
+        fix_to_ci(&mut run, &bp);
+        run.foreman_done(&bp, Some("red"), BTreeMap::new(), T);
+        run.stalled(StallCause::NoResult, T);
+        assert_eq!(
+            run.retry(&bp, None, T),
+            Step::Start {
+                stage: "fix".into(),
+                attempt: 3
+            }
+        );
+        assert_eq!(run.extra_rounds["fix"], 1);
+        fix_to_ci(&mut run, &bp);
+        assert_eq!(
+            run.foreman_done(&bp, Some("red"), BTreeMap::new(), T),
+            Step::Fail
+        );
+        assert_eq!(
+            run.state,
+            RunState::Failed {
+                stage: "fix".into(),
+                reason: "fix reached its limit of 3 rounds".into()
+            }
+        );
     }
 }
