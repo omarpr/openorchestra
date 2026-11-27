@@ -9,6 +9,9 @@ use forge::{CheckStatus, HeadChecks, PrState};
 /// How long a pushed head may have no checks at all before the PR is taken
 /// to have no CI.
 pub(crate) const NO_CHECKS_AFTER: Duration = Duration::from_secs(5 * 60);
+/// How long after a push an all-passing set of checks must stand before it is
+/// called green: a check from another workflow may register late.
+pub(crate) const CI_SETTLE: Duration = Duration::from_secs(2 * 60);
 /// How long the watch waits for CI to finish before it gives up.
 pub(crate) const CI_TIMEOUT: Duration = Duration::from_secs(120 * 60);
 
@@ -65,6 +68,9 @@ pub(crate) fn ci_decision(
     }
     if seen.checks.iter().any(|c| c.status == CheckStatus::Fail) {
         return CiDecision::Red;
+    }
+    if since_push < CI_SETTLE {
+        return CiDecision::Wait;
     }
     CiDecision::Green { no_ci: false }
 }
@@ -145,8 +151,18 @@ mod tests {
             ci_decision(
                 "abc",
                 Some(&open(&[CheckStatus::Pass, CheckStatus::Skipped])),
-                MIN
+                2 * MIN
             ),
+            CiDecision::Green { no_ci: false }
+        );
+    }
+
+    #[test]
+    fn green_waits_until_checks_settle() {
+        let s = open(&[CheckStatus::Pass]);
+        assert_eq!(ci_decision("abc", Some(&s), MIN), CiDecision::Wait);
+        assert_eq!(
+            ci_decision("abc", Some(&s), 2 * MIN),
             CiDecision::Green { no_ci: false }
         );
     }

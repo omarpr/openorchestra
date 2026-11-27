@@ -157,13 +157,21 @@ struct GhRollupEntry {
     target_url: Option<String>,
 }
 
-fn map_rollup_result(result: &str) -> CheckStatus {
-    match result {
+/// A COMPLETED CheckRun's conclusion. Anything unknown or empty is a failure:
+/// never Running, which would wait out the whole CI timeout.
+fn map_conclusion(conclusion: &str) -> CheckStatus {
+    match conclusion {
         "SUCCESS" => CheckStatus::Pass,
-        "FAILURE" | "ERROR" | "TIMED_OUT" | "CANCELLED" | "ACTION_REQUIRED" | "STARTUP_FAILURE" => {
-            CheckStatus::Fail
-        }
-        "SKIPPED" | "NEUTRAL" => CheckStatus::Skipped,
+        "SKIPPED" | "NEUTRAL" | "STALE" => CheckStatus::Skipped,
+        _ => CheckStatus::Fail,
+    }
+}
+
+/// A StatusContext's state; `PENDING`/`EXPECTED` are still running.
+fn map_context_state(state: &str) -> CheckStatus {
+    match state {
+        "SUCCESS" => CheckStatus::Pass,
+        "FAILURE" | "ERROR" => CheckStatus::Fail,
         _ => CheckStatus::Running,
     }
 }
@@ -174,7 +182,7 @@ fn map_rollup_entry(e: &GhRollupEntry) -> CheckDetail {
         // A CheckRun still queued or in progress is running whatever its
         // (empty) conclusion says.
         let status = if e.status == "COMPLETED" {
-            map_rollup_result(&e.conclusion)
+            map_conclusion(&e.conclusion)
         } else {
             CheckStatus::Running
         };
@@ -186,7 +194,7 @@ fn map_rollup_entry(e: &GhRollupEntry) -> CheckDetail {
     } else {
         CheckDetail {
             name: e.context.clone(),
-            status: map_rollup_result(&e.state),
+            status: map_context_state(&e.state),
             url: non_empty(&e.target_url),
         }
     }

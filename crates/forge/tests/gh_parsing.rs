@@ -621,3 +621,35 @@ fn failed_log_returns_stdout() {
     ));
     assert_eq!(gh.failed_log(repo(), 102).unwrap(), "step\terror here\n");
 }
+
+#[test]
+fn completed_check_run_conclusions_stale_skips_and_unknown_fails() {
+    let json = r#"{"headRefOid":"a","isDraft":false,"state":"OPEN","statusCheckRollup":[
+        {"__typename":"CheckRun","name":"stale","status":"COMPLETED","conclusion":"STALE","detailsUrl":""},
+        {"__typename":"CheckRun","name":"odd","status":"COMPLETED","conclusion":"SOMETHING_NEW","detailsUrl":""},
+        {"__typename":"CheckRun","name":"empty","status":"COMPLETED","conclusion":"","detailsUrl":""},
+        {"__typename":"CheckRun","name":"cancelled","status":"COMPLETED","conclusion":"CANCELLED","detailsUrl":""}]}"#;
+    let gh = GhCli::with_runner(FakeRunner::new(true).ok(HEAD_CHECKS_ARGS, 0, json, ""));
+    let hc = gh.pr_head_checks(repo(), PR_URL).unwrap().unwrap();
+    let got: Vec<CheckStatus> = hc.checks.iter().map(|c| c.status).collect();
+    assert_eq!(
+        got,
+        vec![
+            CheckStatus::Skipped,
+            CheckStatus::Fail,
+            CheckStatus::Fail,
+            CheckStatus::Fail
+        ]
+    );
+}
+
+#[test]
+fn unresolvable_pr_url_is_none_for_head_checks() {
+    let gh = GhCli::with_runner(FakeRunner::new(true).ok(
+        HEAD_CHECKS_ARGS,
+        1,
+        "",
+        "GraphQL: Could not resolve to a PullRequest with the number of 128. (repository.pullRequest)\n",
+    ));
+    assert_eq!(gh.pr_head_checks(repo(), PR_URL).unwrap(), None);
+}
