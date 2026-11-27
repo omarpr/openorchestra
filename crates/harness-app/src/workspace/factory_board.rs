@@ -2,14 +2,17 @@
 //! line and one action of each row, and each stage's mark and outcome. Pure:
 //! nothing here touches gpui, the clock or the disk beyond `load_board`.
 
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, HashMap, HashSet};
+use std::cell::RefCell;
 use std::path::Path;
+use std::rc::Rc;
 use std::sync::Arc;
 use std::time::Duration;
 
 use ::factory::{Blueprint, OpenQuestion, Run, RunState, Stage, StageAttempt, StageResult};
 
 use super::factory::{STALL_AFTER, one_line, run_stage};
+use super::factory_load::Memo;
 
 /// One run on the board with the task it belongs to.
 #[derive(Debug, Clone)]
@@ -27,6 +30,9 @@ pub(crate) struct BoardEntry {
     pub archived: bool,
     /// The workflow the run follows, as far as the board could read it.
     pub workflow: EntryWorkflow,
+    /// The run's attempts (by index) whose prompt was kept, looked for when
+    /// the board is read.
+    pub kept_prompts: HashSet<usize>,
 }
 
 /// A board run's own workflow: its saved snapshot, if it has one that reads.
@@ -122,6 +128,15 @@ fn task_entries(
                 Err(_) => EntryWorkflow::Unreadable,
             },
         };
+        let kept_prompts = run
+            .attempts
+            .iter()
+            .enumerate()
+            .filter(|(_, a)| {
+                ::factory::kept_prompt_path(&runs_dir, &run.id, &a.stage, a.attempt).is_file()
+            })
+            .map(|(i, _)| i)
+            .collect();
         entries.push(BoardEntry {
             run,
             task_id: task.id.clone(),
@@ -131,6 +146,7 @@ fn task_entries(
             newest,
             archived: task.archived,
             workflow,
+            kept_prompts,
         });
     }
     entries
@@ -675,15 +691,34 @@ pub(crate) fn attempt_tab_finished(run: &Run, index: usize) -> bool {
 /// foreman alike, in the layout's column order (then row), each with its
 /// mark.
 pub(crate) fn chip_marks(bp: &Blueprint, run: &Run) -> Vec<(String, StageMark)> {
-    let mut nodes = ::factory::layout(bp, &[]).nodes;
-    nodes.sort_by_key(|n| (n.column, n.row));
-    nodes
-        .into_iter()
-        .map(|n| {
-            let mark = stage_mark(run, &n.stage);
-            (n.stage, mark)
-        })
+    chip_order(bp)
+        .iter()
+        .map(|stage| (stage.clone(), stage_mark(run, stage)))
         .collect()
+}
+
+/// Every stage of `bp` in the layout's column order (then row): the
+/// chips' order. Drawn every frame for each listed run and task row, so it
+/// is laid out once per workflow (kept by its whole value, on the UI
+/// thread).
+fn chip_order(bp: &Blueprint) -> Rc<[String]> {
+    thread_local! {
+        static ORDERS: RefCell<Memo<Blueprint, Rc<[String]>>> = RefCell::new(Memo::new(8));
+    }
+    ORDERS.with(|memo| chip_order_in(&mut memo.borrow_mut(), bp))
+}
+
+/// [`chip_order`], kept in `memo`.
+fn chip_order_in(memo: &mut Memo<Blueprint, Rc<[String]>>, bp: &Blueprint) -> Rc<[String]> {
+    memo.get_or_insert(
+        |kept| kept == bp,
+        || bp.clone(),
+        || {
+            let mut nodes = ::factory::layout(bp, &[]).nodes;
+            nodes.sort_by_key(|n| (n.column, n.row));
+            nodes.into_iter().map(|n| n.stage).collect()
+        },
+    )
 }
 
 /// What attempt `index` came to, in one line.
@@ -869,8 +904,8 @@ pub(crate) fn progress_label(bp: &Blueprint, run: &Run) -> String {
         return String::new();
     }
     let stage = run_stage(run);
-    let chips = chip_marks(bp, run);
-    match chips.iter().position(|(s, _)| *s == stage) {
+    let chips = chip_order(bp);
+    match chips.iter().position(|s| *s == stage) {
         Some(i) => format!("{stage} · {} of {}", i + 1, chips.len()),
         None => String::new(),
     }
@@ -1203,7 +1238,7 @@ pub(crate) fn is_stage_tab_title(title: &str, label: &str) -> bool {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
 
     use ::factory::{Blueprint, StageAttempt};
@@ -1230,7 +1265,7 @@ mod tests {
         assert_eq!(stage_about(&bp, "build"), None);
     }
 
-    fn run(id: &str, created: &str, state: RunState) -> Run {
+    pub(crate) fn run(id: &str, created: &str, state: RunState) -> Run {
         Run {
             id: id.into(),
             task_id: "t".into(),
@@ -1248,7 +1283,7 @@ mod tests {
         }
     }
 
-    fn attempt(stage: &str, started: &str, result: Option<StageResult>) -> StageAttempt {
+    pub(crate) fn attempt(stage: &str, started: &str, result: Option<StageResult>) -> StageAttempt {
         StageAttempt {
             stage: stage.into(),
             attempt: 1,
@@ -1288,10 +1323,11 @@ mod tests {
             newest,
             archived: false,
             workflow: EntryWorkflow::Missing,
+            kept_prompts: HashSet::new(),
         }
     }
 
-    fn task(slug: &str, members: usize, archived: bool) -> worktrees::Task {
+    pub(crate) fn task(slug: &str, members: usize, archived: bool) -> worktrees::Task {
         worktrees::Task {
             id: slug.into(),
             name: format!("Task {slug}"),
@@ -1311,7 +1347,7 @@ mod tests {
         }
     }
 
-    fn write_run(root: &Path, slug: &str, r: &Run) {
+    pub(crate) fn write_run(root: &Path, slug: &str, r: &Run) {
         ::factory::save_run(&::factory::runs_dir(root, slug), r).unwrap();
     }
 
@@ -1697,6 +1733,23 @@ mod tests {
                 ("handoff", StageMark::NotReached),
             ]
         );
+    }
+
+    #[test]
+    fn the_chip_order_is_kept_per_workflow_and_worked_out_again_for_another() {
+        let bp = Blueprint::builtin();
+        let mut memo = Memo::new(4);
+        let first = chip_order_in(&mut memo, &bp);
+        assert_eq!(&*first, ["triage", "spec", "implement", "handoff"]);
+        // An equal workflow (a clone, say) is the same key.
+        assert!(Rc::ptr_eq(&first, &chip_order_in(&mut memo, &bp.clone())));
+        // A changed one is another key, worked out again.
+        let mut changed = bp.clone();
+        changed.stages.get_mut("spec").unwrap().about = Some("Mine.".into());
+        let again = chip_order_in(&mut memo, &changed);
+        assert!(!Rc::ptr_eq(&first, &again));
+        assert_eq!(again, first);
+        assert!(Rc::ptr_eq(&first, &chip_order_in(&mut memo, &bp)));
     }
 
     #[test]

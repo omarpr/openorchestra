@@ -473,7 +473,7 @@ impl HarnessWorkspace {
                     cx.listener(move |ws, _, _, cx| ws.toggle_factory_expand(index, part, cx)),
                 )
         };
-        let prompt_tab = if view.kept_prompts.contains(&index) {
+        let prompt_tab = if e.kept_prompts.contains(&index) {
             tab(Expand::Prompt, "Prompt", cx)
         } else {
             part_tab(id("prompt"), "prompt not kept", false, false, hx)
@@ -1105,7 +1105,7 @@ impl HarnessWorkspace {
         let tab = entry.and_then(|e| {
             let i = e.run.attempts.iter().rposition(|a| a.stage == key.1)?;
             let a = &e.run.attempts[i];
-            let part = default_tab(true, a.result.is_some(), view.kept_prompts.contains(&i))?;
+            let part = default_tab(true, a.result.is_some(), e.kept_prompts.contains(&i))?;
             Some((i, part))
         });
         if let Some(view) = self.factory_view.as_mut()

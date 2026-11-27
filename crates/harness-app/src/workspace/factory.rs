@@ -136,7 +136,7 @@ impl FactoryState {
             let runs_dir = ::factory::runs_dir(&tasks_root, &slug);
             // Another instance (the Dev and release builds share this data)
             // may be driving the run: then this one only shows it.
-            let lease = ::factory::lease_run(&runs_dir, &run.id).unwrap_or_else(|e| {
+            let lease = lease_run(&runs_dir, &run.id).unwrap_or_else(|e| {
                 log::warn!("could not take the lease on factory run {}: {e}", run.id);
                 None
             });
@@ -190,6 +190,14 @@ fn run_blueprint(
 }
 
 /// What an action on a run with an unreadable saved workflow says.
+/// [`::factory::lease_run`], never at the same moment as a background
+/// board load's probe of the same lock (see
+/// [`super::factory_load::lease_gate`]).
+fn lease_run(runs_dir: &Path, run_id: &str) -> std::io::Result<Option<std::fs::File>> {
+    let _gate = super::factory_load::lease_gate();
+    ::factory::lease_run(runs_dir, run_id)
+}
+
 fn broken_workflow_note(task: &str) -> String {
     format!(
         "‘{task}’: this run's saved workflow could not be read, so it cannot go on. Start a new run."
@@ -1370,7 +1378,7 @@ impl HarnessWorkspace {
             n += 1;
         }
         let runs_dir = ::factory::runs_dir(&self.data_dir.join("tasks"), &task.slug);
-        let lease = match ::factory::lease_run(&runs_dir, &id) {
+        let lease = match lease_run(&runs_dir, &id) {
             Ok(Some(lease)) => lease,
             Ok(None) => {
                 self.set_error_note(format!(
@@ -1461,6 +1469,11 @@ impl HarnessWorkspace {
         self.factory.runs.contains_key(run_id)
     }
 
+    /// The runs this instance has loaded, by id.
+    pub(crate) fn factory_loaded_run_ids(&self) -> std::collections::HashSet<String> {
+        self.factory.runs.keys().cloned().collect()
+    }
+
     /// The workflow loaded run `run_id` follows; `None` when it is not
     /// loaded or its saved workflow could not be read.
     pub(crate) fn factory_run_blueprint(&self, run_id: &str) -> Option<&Blueprint> {
@@ -1541,7 +1554,7 @@ impl HarnessWorkspace {
         else {
             return false;
         };
-        let lease = match ::factory::lease_run(&runs_dir, run_id) {
+        let lease = match lease_run(&runs_dir, run_id) {
             Ok(Some(lease)) => lease,
             Ok(None) => {
                 self.set_error_note(format!(
@@ -1809,7 +1822,7 @@ impl HarnessWorkspace {
         // A run still saved after its task was archived: its task's cached
         // entries are read again.
         let slug = live.task_slug.clone();
-        self.factory_archived.remove(&slug);
+        self.factory_load.drop_archived(&mut self.factory_archived, &slug);
         self.retitle_factory_tabs(run_id, cx);
         self.reload_factory_board(cx);
     }

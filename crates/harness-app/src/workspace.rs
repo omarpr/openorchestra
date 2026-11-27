@@ -788,6 +788,18 @@ pub struct HarnessWorkspace {
     factory_snapshots: factory_board::SnapshotCache,
     /// Archived tasks' board entries, each task's read once.
     factory_archived: factory_board::ArchivedCache,
+    /// The board's reads, one at a time off the UI thread (both caches
+    /// above go with the one in flight and come back with it).
+    factory_load: factory_load::LoadGate,
+    /// The sidebar Factory entry's figures, kept until the board or the
+    /// day changes.
+    factory_summary: std::cell::RefCell<factory_load::SummaryCache>,
+    /// This workspace, for a board load to come back to from a caller with
+    /// only an `App`.
+    factory_handle: gpui::WeakEntity<HarnessWorkspace>,
+    /// A run the Factory view was asked to show before the load in flight
+    /// put it on the board (a run just started): chosen when it lands.
+    factory_wanted: Option<String>,
     /// Guide starting per-member agents after a multi-member task create.
     start_specialists: Option<StartSpecialistsDialog>,
     /// Localhost A2A brokers keyed by openOrchestra task id.
@@ -1082,6 +1094,7 @@ pub(crate) use render::*;
 mod a2a;
 mod factory;
 mod factory_board;
+mod factory_load;
 mod factory_ci;
 mod agent_restart;
 mod coordinator;

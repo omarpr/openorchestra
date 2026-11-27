@@ -16,7 +16,7 @@ use std::collections::{HashMap, HashSet};
 use std::time::Duration;
 
 use ::factory::{
-    Blueprint, OpenQuestion, ReviewAnswer, Run, RunState, StallCause, layout, reruns_for,
+    Blueprint, OpenQuestion, ReviewAnswer, Run, RunState, StallCause, layout,
 };
 
 use super::super::*;
@@ -31,8 +31,11 @@ use crate::workspace::factory::{run_stage, stage_agent_named, workflow_named};
 use crate::workspace::factory_board::{
     BoardEntry, CurrentTone, EntryWorkflow, Group, ReviewBrief, RowAction, StageMark, answers_match, display_stamp,
     edge_label,
-    factory_summary, group_of, grouped, keep_chosen, load_board, local_offset_secs, progress_label,
+    group_of, grouped, keep_chosen, local_offset_secs, progress_label,
     review_brief, row_action, row_line, run_duration, stage_about, stage_mark, stage_status, workflow_display_name,
+};
+use crate::workspace::factory_load::{
+    BoardRead, BoardRequest, GraphKey, LoadDone, LoadStart, Memo, graph_layout, read_board,
 };
 
 /// The running stage box's glow alpha at the peak of its breath.
@@ -329,8 +332,9 @@ pub(crate) struct FactoryView {
     pub answer: Entity<Editor>,
     /// The chosen run's workflow.
     pub(super) drawn: Option<DrawnWorkflow>,
-    /// The chosen run's attempts (by index) whose prompt was kept.
-    pub(super) kept_prompts: HashSet<usize>,
+    /// The chosen run's graph layout, laid out again only when its run,
+    /// workflow, attempts or reruns change (see [`graph_layout`]).
+    graph_layout: std::cell::RefCell<Memo<GraphKey, ::factory::Layout>>,
     /// What to review before approving the chosen run, while it waits.
     pub(super) review: Option<ReviewView>,
     /// The answers to its open questions, while it waits with some.
@@ -391,7 +395,6 @@ impl FactoryView {
         self.tabs_for = None;
         self.tabs_defaulted = false;
         self.attempts_toggled.clear();
-        self.kept_prompts.clear();
         self.review = None;
         self.answers = None;
         self.request_expanded = false;
@@ -687,7 +690,7 @@ impl HarnessWorkspace {
                 feedback,
                 answer,
                 drawn: None,
-                kept_prompts: HashSet::new(),
+                graph_layout: std::cell::RefCell::new(Memo::new(1)),
                 review: None,
                 answers: None,
                 restored_answers: None,
@@ -704,6 +707,11 @@ impl HarnessWorkspace {
         let board = &self.factory_board;
         let named = run_id
             .filter(|id| board_entry(board, id).is_some())
+            .map(str::to_string);
+        // A run not on the board yet (one just started, its save still
+        // being read): chosen once the load in flight lands.
+        self.factory_wanted = run_id
+            .filter(|_| named.is_none() && self.factory_load.loading())
             .map(str::to_string);
         let chosen = self.factory_view.as_ref().and_then(|v| v.chosen.clone());
         if let Some(id) = named {
@@ -778,6 +786,7 @@ impl HarnessWorkspace {
         }
         self.stash_factory_draft(cx);
         self.factory_view = None;
+        self.factory_wanted = None;
         true
     }
 
@@ -859,23 +868,65 @@ impl HarnessWorkspace {
 
     /// [`Self::refresh_factory_board`] without the repaint, for callers that
     /// notify themselves: once the workspace is built, after every save of a
-    /// run, and on opening the view. In an open view, with no run chosen
-    /// (the board was empty) or the chosen one gone with its task (deleted),
-    /// the first listed run is chosen; a chosen run merely missing from this
-    /// read keeps its last known entry (see [`keep_chosen`]), archived if
-    /// its task now is.
+    /// run, and on opening the view. The board is read off the UI thread and
+    /// lands, repainting, in [`Self::factory_board_loaded`]; a reload asked
+    /// for while one is in flight is made once that one lands.
     pub(crate) fn reload_factory_board(&mut self, cx: &mut App) {
+        if let LoadStart::Start(generation) = self.factory_load.request() {
+            self.start_factory_board_load(generation, cx);
+        }
+    }
+
+    /// Read the board (load `generation`) on a background thread, with the
+    /// caches, and, while the view is open, probe the leases of the runs this
+    /// instance has not loaded.
+    fn start_factory_board_load(&mut self, generation: u64, cx: &mut App) {
+        let request = BoardRequest {
+            tasks_root: self.data_dir.join("tasks"),
+            tasks: self.task_store.tasks().to_vec(),
+            snapshots: std::mem::take(&mut self.factory_snapshots),
+            archived: std::mem::take(&mut self.factory_archived),
+            probe: self.factory_view.is_some().then(|| self.factory_loaded_run_ids()),
+        };
+        let ws = self.factory_handle.clone();
+        cx.spawn(async move |cx| {
+            let read = cx.background_spawn(async move { read_board(request) }).await;
+            let _ = ws.update(cx, |ws, cx| ws.factory_board_loaded(generation, read, cx));
+        })
+        .detach();
+    }
+
+    /// Board load `generation` came back: its caches go back, and, unless it
+    /// is older than the load in flight, it goes on screen. In an open view,
+    /// with no run chosen (the board was empty) or the chosen one gone with
+    /// its task (deleted), the first listed run is chosen; a chosen run
+    /// merely missing from this read keeps its last known entry (see
+    /// [`keep_chosen`]), archived if its task now is.
+    fn factory_board_loaded(&mut self, generation: u64, read: BoardRead, cx: &mut Context<Self>) {
+        let BoardRead {
+            entries,
+            locked_elsewhere,
+            snapshots,
+            mut archived,
+        } = read;
+        let done = self.factory_load.finished(generation, &mut archived);
+        self.factory_snapshots = snapshots;
+        self.factory_archived = archived;
+        let LoadDone::Apply { rerun } = done else {
+            return;
+        };
         let chosen = self.factory_view.as_ref().and_then(|v| v.chosen.clone());
         let last = chosen
             .as_deref()
             .and_then(|id| board_entry(&self.factory_board, id))
             .cloned();
-        self.factory_board = load_board(
-            &self.data_dir.join("tasks"),
-            self.task_store.tasks(),
-            &mut self.factory_snapshots,
-            &mut self.factory_archived,
-        );
+        self.factory_board = entries;
+        // The chosen run when it is missing from this read and kept from
+        // the last: it was not probed, so it keeps what the last probe found.
+        let unprobed = chosen
+            .as_deref()
+            .filter(|id| board_entry(&self.factory_board, id).is_none())
+            .map(str::to_string);
         if self.factory_view.is_some() {
             let keep = match (chosen.as_deref(), last) {
                 (None, _) => false,
@@ -888,7 +939,38 @@ impl HarnessWorkspace {
                 self.factory_choose(first_listed(&self.factory_board), cx);
             }
         }
+        self.factory_summary.get_mut().clear();
+        // A run this instance loaded since the probe answers from its own
+        // lease instead.
+        if let Some(mut locked) = locked_elsewhere {
+            if let Some(id) = unprobed
+                && self
+                    .factory_view
+                    .as_ref()
+                    .is_some_and(|v| v.locked_elsewhere.contains(&id))
+            {
+                locked.insert(id);
+            }
+            let locked: HashSet<String> = locked
+                .into_iter()
+                .filter(|id| !self.factory_run_loaded(id))
+                .collect();
+            if let Some(view) = self.factory_view.as_mut() {
+                view.locked_elsewhere = locked;
+            }
+        }
+        if let Some(id) = self.factory_wanted.take() {
+            if self.factory_view.is_some() && board_entry(&self.factory_board, &id).is_some() {
+                self.factory_choose(Some(id), cx);
+            } else if rerun.is_some() {
+                self.factory_wanted = Some(id);
+            }
+        }
         self.sync_factory_view(None, cx);
+        cx.notify();
+        if let Some(generation) = rerun {
+            self.start_factory_board_load(generation, cx);
+        }
     }
 
     /// Bring the open view's reads of the disk up to date: which runs
@@ -898,31 +980,6 @@ impl HarnessWorkspace {
     fn sync_factory_view(&mut self, window: Option<&mut Window>, cx: &mut App) {
         if self.factory_view.is_none() {
             return;
-        }
-        let tasks_root = self.data_dir.join("tasks");
-        // Only a task's newest unfinished run offers an action (none of an
-        // archived task's does); one this instance has loaded answers from
-        // its own lease instead.
-        let locked: HashSet<String> = self
-            .factory_board
-            .iter()
-            .filter(|e| {
-                e.newest
-                    && !e.archived
-                    && !matches!(e.run.state, RunState::Completed)
-                    && !self.factory_run_loaded(&e.run.id)
-            })
-            .filter(|e| {
-                let runs_dir = ::factory::runs_dir(&tasks_root, &e.task_slug);
-                ::factory::run_locked_elsewhere(&runs_dir, &e.run.id).unwrap_or_else(|err| {
-                    log::warn!("could not probe the lease on factory run {}: {err}", e.run.id);
-                    false
-                })
-            })
-            .map(|e| e.run.id.clone())
-            .collect();
-        if let Some(view) = self.factory_view.as_mut() {
-            view.locked_elsewhere = locked;
         }
         let Some(view) = &self.factory_view else {
             return;
@@ -934,7 +991,6 @@ impl HarnessWorkspace {
         else {
             if let Some(view) = self.factory_view.as_mut() {
                 view.drawn = None;
-                view.kept_prompts.clear();
                 view.review = None;
                 view.answers = None;
                 view.menu_open = false;
@@ -948,7 +1004,6 @@ impl HarnessWorkspace {
             &e.run,
             e.newest && !e.archived && self.factory_acts_here(&e.run.id),
         );
-        let runs_dir = ::factory::runs_dir(&self.data_dir.join("tasks"), &e.task_slug);
         let stale = view
             .drawn
             .as_ref()
@@ -969,16 +1024,6 @@ impl HarnessWorkspace {
                 blueprint,
             }
         });
-        let kept: HashSet<usize> = e
-            .run
-            .attempts
-            .iter()
-            .enumerate()
-            .filter(|(_, a)| {
-                ::factory::kept_prompt_path(&runs_dir, &e.run.id, &a.stage, a.attempt).is_file()
-            })
-            .map(|(i, _)| i)
-            .collect();
         // The files the brief offers to open are looked for here, never in
         // render.
         let worktree = self.factory_run_cwd(&e.run.id).map(Path::to_path_buf).or_else(|| {
@@ -998,7 +1043,6 @@ impl HarnessWorkspace {
             if drawn.is_some() {
                 view.drawn = drawn;
             }
-            view.kept_prompts = kept;
             view.menu_open &= menu_shown;
         }
         self.sync_review(run_id, attempt, brief, window, cx);
@@ -1111,6 +1155,7 @@ impl HarnessWorkspace {
             .as_ref()
             .is_some_and(|v| v.chosen.as_deref() != Some(run_id))
         {
+            self.factory_wanted = None;
             self.factory_choose(Some(run_id.to_string()), cx);
             self.sync_factory_view(Some(window), cx);
             cx.notify();
@@ -1152,7 +1197,9 @@ impl HarnessWorkspace {
     /// The sidebar Factory entry's need-you count and second line, from the
     /// board the view shows.
     pub(crate) fn factory_entry_summary(&self) -> (usize, String) {
-        factory_summary(&self.factory_board, now_secs(), local_offset_secs())
+        self.factory_summary
+            .borrow_mut()
+            .get(&self.factory_board, now_secs(), local_offset_secs())
     }
 
     /// The newest run waiting on you, as `(run_id, "<task>: <row line>")`, for
@@ -1401,10 +1448,12 @@ impl HarnessWorkspace {
         };
         let note = workflow_note(source, e.run.snapshot_late);
         let task_kind = self.factory_task_kind(&e.task_id);
-        let mut l = with_loose_stages(
-            layout(bp, &reruns_for(bp, Some(&e.run))),
-            e.run.attempts.iter().map(|a| a.stage.as_str()),
-        );
+        let mut l = graph_layout(&mut view.graph_layout.borrow_mut(), bp, &e.run, |reruns| {
+            with_loose_stages(
+                layout(bp, reruns),
+                e.run.attempts.iter().map(|a| a.stage.as_str()),
+            )
+        });
         let path = e.run.path();
         if !view.show_skip_routes {
             hide_untaken_skips(&mut l, &path);
