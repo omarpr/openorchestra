@@ -1319,11 +1319,16 @@ impl HarnessWorkspace {
             return false;
         }
 
+        // Editor, chat and diff tabs are rebuilt with fresh ids: saved id →
+        // new id, so a saved active tab among them is still the one shown.
+        let mut renumbered: Vec<(u64, u64)> = Vec::new();
         for (id, kind, title) in records {
             match kind {
-                K::Editor => self.open_tab(TabKind::Editor, window, cx),
-                K::Chat => self.open_tab(TabKind::Chat, window, cx),
-                K::Diff => self.open_tab(TabKind::Diff, window, cx),
+                K::Editor => {
+                    renumbered.extend(self.reopen_tab(key, id, TabKind::Editor, window, cx))
+                }
+                K::Chat => renumbered.extend(self.reopen_tab(key, id, TabKind::Chat, window, cx)),
+                K::Diff => renumbered.extend(self.reopen_tab(key, id, TabKind::Diff, window, cx)),
                 K::ReviewOverview(saved) => {
                     let mut overview = OverviewTab {
                         preferences: self.prefs.review_overview.clone(),
@@ -1376,22 +1381,17 @@ impl HarnessWorkspace {
             }
         }
 
-        // Restore the active tab if its id survived (ids are stable for
-        // terminal/agent tabs; editor/chat drew fresh ids so may not match).
+        // Restore the active tab: the saved one, under its new id when it
+        // was rebuilt with one.
         if let Some(pane) = self.panes.get_mut(key) {
-            let saved = saved_active.filter(|a| pane.tabs.iter().any(|t| t.id == *a));
-            // No usable saved choice (e.g. tabs recovered from orphaned tmux
-            // sessions): open on the oldest agent, the one holding the longest
-            // conversation and the one A2A should deliver to, not whichever
-            // tab happened to be rebuilt last.
-            let pick = saved.or_else(|| {
-                pane.tabs
-                    .iter()
-                    .filter(|t| t.agent.is_some())
-                    .map(|t| t.id)
-                    .min()
-            });
-            if let Some(active) = pick {
+            let tabs: Vec<u64> = pane.tabs.iter().map(|t| t.id).collect();
+            let agents: Vec<u64> = pane
+                .tabs
+                .iter()
+                .filter(|t| t.agent.is_some())
+                .map(|t| t.id)
+                .collect();
+            if let Some(active) = restored_active(saved_active, &renumbered, &tabs, &agents) {
                 pane.active = active;
                 self.focus_active_pane(window, cx);
             }
@@ -1498,6 +1498,30 @@ impl HarnessWorkspace {
         );
     }
 
+    /// Rebuild saved tab `saved_id` of pane `key` as a new `kind` tab, which
+    /// draws a fresh id. Returns `(saved_id, new id)` when one tab was added.
+    fn reopen_tab(
+        &mut self,
+        key: &str,
+        saved_id: u64,
+        kind: TabKind,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Option<(u64, u64)> {
+        let ids = |ws: &Self| -> Vec<u64> {
+            ws.panes
+                .get(key)
+                .map(|p| p.tabs.iter().map(|t| t.id).collect())
+                .unwrap_or_default()
+        };
+        let before = ids(self);
+        self.open_tab(kind, window, cx);
+        match ids(self).into_iter().filter(|t| !before.contains(t)).collect::<Vec<_>>()[..] {
+            [new_id] => Some((saved_id, new_id)),
+            _ => None,
+        }
+    }
+
     fn attach_tab(&mut self, key: &str, tab: Tab) {
         self.attach_tab_with(key, tab, true);
     }
@@ -1520,6 +1544,30 @@ impl HarnessWorkspace {
         }
         pane.tabs.push(tab);
     }
+}
+
+/// The active tab of a pane just restored from its saved tabs: the saved
+/// active tab, by its new id when it was rebuilt with one (`renumbered`,
+/// saved id → new id), if it is among `tabs`. With no usable saved choice
+/// (tabs recovered from orphaned tmux sessions, say), the oldest of
+/// `agents`: the one holding the longest conversation and the one A2A
+/// delivers to, not whichever tab happened to be rebuilt last. `None`
+/// leaves the pane on the last tab rebuilt.
+fn restored_active(
+    saved: Option<u64>,
+    renumbered: &[(u64, u64)],
+    tabs: &[u64],
+    agents: &[u64],
+) -> Option<u64> {
+    saved
+        .map(|a| {
+            renumbered
+                .iter()
+                .find(|(old, _)| *old == a)
+                .map_or(a, |(_, new)| *new)
+        })
+        .filter(|a| tabs.contains(a))
+        .or_else(|| agents.iter().copied().min())
 }
 
 /// Whether a tab opened into `pane` becomes its active tab: when the opener
@@ -1689,6 +1737,18 @@ mod tests {
             pane_owner("omar-harness/fix-login"),
             PaneOwner::Worktree("omar-harness/fix-login")
         );
+    }
+
+    #[test]
+    fn a_restored_pane_keeps_an_active_tab_that_came_back_with_a_new_id() {
+        // Saved: shell 5 and diff 11, the diff active. A diff, editor or
+        // chat tab is rebuilt with a fresh id: here 12.
+        assert_eq!(restored_active(Some(11), &[(11, 12)], &[5, 12], &[]), Some(12));
+        // An agent tab keeps its id.
+        assert_eq!(restored_active(Some(8), &[(11, 12)], &[8, 12], &[8]), Some(8));
+        // A saved active that is gone: the oldest agent, else no choice.
+        assert_eq!(restored_active(Some(4), &[], &[5, 8, 9], &[9, 8]), Some(8));
+        assert_eq!(restored_active(None, &[], &[5], &[]), None);
     }
 
     #[test]

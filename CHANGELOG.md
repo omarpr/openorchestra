@@ -28,6 +28,7 @@ Unreleased is empty.
 
 ### Fixed
 
+- After a restart, a worktree whose editor, chat or diff tab was the one shown opens on that tab again, instead of on another tab.
 - Retrying a factory stage no longer leaves the old agent running beside the new one.
 - The Factory view shows a run another openOrchestra instance is running as such, without buttons that did nothing; a feedback or answer that is refused keeps its text, and a draft never carries over to another run.
 - Sidebar task rows line up: a task's repo rows sit under its title, the guide line runs under the avatar, the selected row's highlight spans the tile evenly and badges end at the tile's right padding.
