@@ -12,6 +12,8 @@ pub(crate) const NO_CHECKS_AFTER: Duration = Duration::from_secs(5 * 60);
 /// How long after a push an all-passing set of checks must stand before it is
 /// called green: a check from another workflow may register late.
 pub(crate) const CI_SETTLE: Duration = Duration::from_secs(2 * 60);
+/// How often the watch reads the PR's checks.
+pub(crate) const CI_POLL: Duration = Duration::from_secs(30);
 /// How long the watch waits for CI to finish before it gives up.
 pub(crate) const CI_TIMEOUT: Duration = Duration::from_secs(120 * 60);
 

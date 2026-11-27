@@ -1083,7 +1083,6 @@ mod a2a;
 mod factory;
 mod factory_board;
 // Consumed by the CI watch (a later task).
-#[allow(dead_code)]
 mod factory_ci;
 mod agent_restart;
 mod coordinator;

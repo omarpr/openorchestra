@@ -6,7 +6,10 @@
 
 use super::*;
 
-use ::factory::{Blueprint, ResultProbe, ReviewAnswer, Run, RunState, StallCause, Step};
+use ::factory::{
+    Blueprint, ForemanJob, ResultProbe, ReviewAnswer, Run, RunState, StallCause, Step,
+};
+use super::factory_ci::{CI_POLL, CiDecision, actions_run_id, ci_decision, tail_lines};
 use super::factory_board::{
     AgentWatch, attempt_tab_finished, has_open_questions, stage_tab_title,
 };
@@ -84,6 +87,19 @@ struct LiveRun {
     /// active, and for a run that had ended before it was loaded. Not
     /// persisted.
     ended_at: Option<Instant>,
+    /// The commit a `watch_ci` stage pushed, and when. Not persisted: after
+    /// a reload the watch pushes again (a no-op when the remote is current)
+    /// and its clocks start over.
+    ci_watch: Option<CiWatch>,
+    /// The attempt count a CI watcher serves (see [`needs_ci_watcher`]):
+    /// set when the watch starts, so it never gets a second watcher.
+    watching: Option<usize>,
+}
+
+/// What a running CI watch pushed.
+struct CiWatch {
+    pushed: String,
+    pushed_at: Instant,
 }
 
 impl LiveRun {
@@ -221,10 +237,8 @@ fn adopt_run(
     };
     // A stage that never got its tab (the app quit in between), or a
     // foreman stage cut short: nothing would ever finish it, so it
-    // waits for the user's Retry.
-    let interrupted = lease.is_some()
-        && matches!(run.state, RunState::Running { .. })
-        && run.current().is_none_or(|a| a.tab_id.is_none());
+    // waits for the user's Retry. A CI watch is resumed by the tick instead.
+    let interrupted = lease.is_some() && interrupted_on_load(&run, &blueprint);
     if interrupted {
         run.stalled(StallCause::Interrupted, now);
     }
@@ -253,6 +267,8 @@ fn adopt_run(
         lease,
         typing_answer: None,
         ended_at: None,
+        ci_watch: None,
+        watching: None,
     };
     (live, interrupted)
 }
@@ -886,23 +902,42 @@ fn factory_bar_state(bp: Option<&Blueprint>, run: &Run) -> Option<(String, Facto
     })
 }
 
-/// The outputs of the last `Done` attempt before the current (handoff) one.
-fn handoff_outputs(run: &Run) -> Option<&BTreeMap<String, serde_json::Value>> {
-    let earlier = run.attempts.len().checked_sub(1)?;
-    run.attempts[..earlier]
-        .iter()
-        .rev()
-        .find_map(|a| match &a.result {
-            Some(::factory::StageResult::Done { outputs, .. }) => Some(outputs),
-            _ => None,
-        })
+/// The outputs of the latest `Done` attempt that has every one of `keys`.
+fn latest_outputs_with<'a>(
+    run: &'a Run,
+    keys: &[&str],
+) -> Option<&'a BTreeMap<String, serde_json::Value>> {
+    run.attempts.iter().rev().find_map(|a| match &a.result {
+        Some(::factory::StageResult::Done { outputs, .. })
+            if keys.iter().all(|k| outputs.contains_key(*k)) =>
+        {
+            Some(outputs)
+        }
+        _ => None,
+    })
 }
 
-/// The draft PR a run's handoff opens, from the implement stage's `pr_title`
-/// and `pr_body`; `None` when either is missing or blank (an answer-only or
-/// unclear run has nothing to open).
+/// The "Review notes" section of the PR body: the nits of the latest Done
+/// `self_review`.
+fn review_notes(run: &Run) -> Option<String> {
+    let findings = run
+        .attempts
+        .iter()
+        .rev()
+        .filter(|a| a.stage == "self_review")
+        .find_map(|a| match &a.result {
+            Some(::factory::StageResult::Done { outputs, .. }) => outputs.get("findings"),
+            _ => None,
+        })?;
+    ::factory::review::nits_section(&::factory::review::parse_findings(findings)?)
+}
+
+/// The draft PR a run opens, from the `pr_title` and `pr_body` of the
+/// latest Done attempt that gave them (implement's, past any review and CI
+/// stages), with the last review's nits; `None` when either is missing or
+/// blank (an answer-only or unclear run has nothing to open).
 pub(crate) fn pr_request(run: &Run, branch: &str) -> Option<forge::CreatePrRequest> {
-    let outputs = handoff_outputs(run)?;
+    let outputs = latest_outputs_with(run, &["pr_title", "pr_body"])?;
     let text = |key: &str| {
         // `"pr_title": null` is a missing title, not one that reads "null".
         let value = outputs.get(key).filter(|v| !v.is_null())?;
@@ -910,11 +945,14 @@ pub(crate) fn pr_request(run: &Run, branch: &str) -> Option<forge::CreatePrReque
         (!t.is_empty()).then_some(t)
     };
     let (title, body) = (text("pr_title")?, text("pr_body")?);
+    let notes = review_notes(run)
+        .map(|n| format!("\n\n{n}"))
+        .unwrap_or_default();
     Some(forge::CreatePrRequest {
         branch: branch.to_string(),
         title,
         body: format!(
-            "{body}\n\n---\nOpened as a draft by the openOrchestra factory (run {}).",
+            "{body}{notes}\n\n---\nOpened as a draft by the openOrchestra factory (run {}).",
             run.id
         ),
         base: None,
@@ -962,6 +1000,24 @@ fn open_or_find_pr(
         Ok(pr) => Ok(pr_link(&pr)),
         Err(e) => live_pr(forge.pr_for_branch(cwd, &req.branch)).ok_or_else(|| forge_error_text(&e)),
     }
+}
+
+/// For a CI watch: the commit at `cwd`'s HEAD, after pushing it to
+/// `branch` on the default remote (a no-op when the remote is current).
+fn push_for_watch(cwd: &Path, branch: &str) -> Result<String, String> {
+    let git = GitWorktrees::new(NoPromptRunner);
+    let remote = git
+        .default_remote(cwd)
+        .ok_or_else(|| "the repository has no remote to push to".to_string())?;
+    let head = worktrees::CommandRunner::run(&NoPromptRunner, Some(cwd), "git", &["rev-parse", "HEAD"])
+        .map_err(|e| e.to_string())?;
+    let commit = head.stdout.trim().to_string();
+    if head.status != Some(0) || commit.is_empty() {
+        return Err(format!("git rev-parse HEAD failed: {}", head.stderr.trim()));
+    }
+    git.push(cwd, Some((remote.as_str(), branch)))
+        .map_err(|e| e.to_string())?;
+    Ok(commit)
 }
 
 /// Runs the handoff's git and gh with git's terminal prompts off, so a push
@@ -1069,6 +1125,196 @@ fn no_pr_note(run: &Run, task: &str) -> Option<String> {
         Some(missing) => format!("‘{task}’: the request is unclear: {missing}"),
         None => format!("‘{task}’: the request is unclear."),
     })
+}
+
+/// The app job foreman stage `stage` of `bp` does; `deliver` for a stage
+/// that names none (or is unknown).
+pub(crate) fn foreman_job(bp: &Blueprint, stage: &str) -> ForemanJob {
+    bp.stage(stage)
+        .and_then(|s| s.does)
+        .unwrap_or(ForemanJob::Deliver)
+}
+
+/// What a `deliver` stage does.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum DeliverPlan {
+    /// Nothing to open (an answer-only or unclear request): report the answer.
+    NoPr,
+    /// The PR an `open_pr` stage opened passed CI: take it out of draft.
+    MarkReady(String),
+    /// The PR an `open_pr` stage opened did not pass CI: leave it a draft.
+    LeaveDraft(String),
+    /// No PR yet: push and open a draft (Request to PR's handoff).
+    OpenDraft,
+}
+
+/// The note (and output) of a `deliver` that left the PR a draft.
+const LEFT_A_DRAFT: &str = "left the PR as a draft: CI did not pass";
+
+/// The PR an `open_pr` stage of `run` opened: the `pr_url` of its latest
+/// Done attempt. Read from the run, never looked up by branch (GitHub's
+/// search misses a new PR for a while).
+fn open_pr_url(run: &Run, bp: &Blueprint) -> Option<String> {
+    run.attempts
+        .iter()
+        .rev()
+        .filter(|a| foreman_job_of(bp, &a.stage) == Some(ForemanJob::OpenPr))
+        .find_map(|a| match &a.result {
+            Some(::factory::StageResult::Done { outputs, .. }) => outputs
+                .get("pr_url")
+                .and_then(|v| v.as_str())
+                .map(str::trim)
+                .filter(|u| !u.is_empty())
+                .map(String::from),
+            _ => None,
+        })
+}
+
+/// The job of `stage` when it is a foreman stage of `bp`.
+fn foreman_job_of(bp: &Blueprint, stage: &str) -> Option<ForemanJob> {
+    bp.stage(stage).and_then(|s| s.does)
+}
+
+/// Whether `run`'s latest `watch_ci` stage last ended green.
+fn last_watch_green(run: &Run, bp: &Blueprint) -> bool {
+    run.attempts
+        .iter()
+        .rev()
+        .find(|a| foreman_job_of(bp, &a.stage) == Some(ForemanJob::WatchCi))
+        .is_some_and(|a| run.last_outcome(&a.stage).as_deref() == Some("green"))
+}
+
+/// What `run`'s `deliver` stage does: nothing to open, mark the open PR
+/// ready (only after a green watch), leave it a draft, or open a draft.
+pub(crate) fn deliver_plan(run: &Run, bp: &Blueprint) -> DeliverPlan {
+    if pr_request(run, "").is_none() {
+        return DeliverPlan::NoPr;
+    }
+    match open_pr_url(run, bp) {
+        Some(url) if last_watch_green(run, bp) => DeliverPlan::MarkReady(url),
+        Some(url) => DeliverPlan::LeaveDraft(url),
+        None => DeliverPlan::OpenDraft,
+    }
+}
+
+/// Whether `run` is running a `watch_ci` stage of `bp`.
+fn watching_ci(run: &Run, bp: &Blueprint) -> bool {
+    match &run.state {
+        RunState::Running { stage } => foreman_job_of(bp, stage) == Some(ForemanJob::WatchCi),
+        _ => false,
+    }
+}
+
+/// Whether a run read from disk was cut short: a stage that never got its
+/// tab (the app quit in between), or a foreman stage, which nothing would
+/// finish. A `watch_ci` stage is not: the app resumes watching it.
+fn interrupted_on_load(run: &Run, bp: &Blueprint) -> bool {
+    matches!(run.state, RunState::Running { .. })
+        && run.current().is_none_or(|a| a.tab_id.is_none())
+        && !watching_ci(run, bp)
+}
+
+/// Whether `run` is in a `watch_ci` stage with no watcher on its current
+/// attempt (`watching`: the attempt count a watcher serves), as after a
+/// reload: the tick starts one.
+fn needs_ci_watcher(run: &Run, bp: &Blueprint, watching: Option<usize>) -> bool {
+    watching_ci(run, bp) && watching != Some(run.attempts.len())
+}
+
+/// A check's status as the watch's outputs name it.
+fn check_status_name(status: forge::CheckStatus) -> &'static str {
+    match status {
+        forge::CheckStatus::Pass => "pass",
+        forge::CheckStatus::Fail => "fail",
+        forge::CheckStatus::Running => "running",
+        forge::CheckStatus::Skipped => "skipped",
+    }
+}
+
+/// One poll of the CI watch: what the forge reports for the PR at `pr_url`
+/// (its checks, empty when it reported none) and what that means for the
+/// commit `pushed` `since_push` ago. A failed read is waited out (up to
+/// the watch's timeout), except a missing or signed-out `gh`.
+fn ci_poll(
+    forge: &impl Forge,
+    cwd: &Path,
+    pr_url: &str,
+    pushed: &str,
+    since_push: Duration,
+) -> (CiDecision, Vec<forge::CheckDetail>) {
+    match forge.pr_head_checks(cwd, pr_url) {
+        Ok(seen) => {
+            let decision = ci_decision(pushed, seen.as_ref(), since_push);
+            (decision, seen.map(|s| s.checks).unwrap_or_default())
+        }
+        Err(e @ forge::ForgeError::Unavailable) => {
+            (CiDecision::Stop(forge_error_text(&e)), Vec::new())
+        }
+        Err(e) if since_push >= super::factory_ci::CI_TIMEOUT => {
+            (CiDecision::Stop(forge_error_text(&e)), Vec::new())
+        }
+        Err(e) => {
+            log::warn!("factory CI watch: could not read the PR's checks: {e}");
+            (CiDecision::Wait, Vec::new())
+        }
+    }
+}
+
+/// The text of a red watch's `ci-failures.md`: each failed check's name,
+/// link and the last 200 lines of its Actions run's failed log (fetched
+/// once per run).
+fn ci_failures_text(forge: &impl Forge, cwd: &Path, checks: &[forge::CheckDetail]) -> String {
+    let mut logs: HashMap<u64, String> = HashMap::new();
+    let mut out = "# CI failures\n".to_string();
+    for check in checks.iter().filter(|c| c.status == forge::CheckStatus::Fail) {
+        let link = check.url.as_deref().unwrap_or("(no link)");
+        let log = match check.url.as_deref().and_then(actions_run_id) {
+            None => "No log: not a GitHub Actions run.".to_string(),
+            Some(id) => logs
+                .entry(id)
+                .or_insert_with(|| match forge.failed_log(cwd, id) {
+                    Ok(log) => format!("```text\n{}\n```", tail_lines(&log, 200)),
+                    Err(e) => format!("No log: {}", forge_error_text(&e)),
+                })
+                .clone(),
+        };
+        out.push_str(&format!("\n## {}\n\n{link}\n\n{log}\n", check.name));
+    }
+    out
+}
+
+/// A watch's outputs: `outcome`, the pushed `commit`, each check's name,
+/// status and link, a red watch's `failures`, and the note of a green
+/// one with no CI.
+fn ci_outputs(
+    outcome: &str,
+    commit: &str,
+    checks: &[forge::CheckDetail],
+    failures: Option<&str>,
+    no_ci: bool,
+) -> BTreeMap<String, serde_json::Value> {
+    let list: Vec<serde_json::Value> = checks
+        .iter()
+        .map(|c| {
+            serde_json::json!({
+                "name": c.name,
+                "status": check_status_name(c.status),
+                "url": c.url,
+            })
+        })
+        .collect();
+    let mut outputs = BTreeMap::from([
+        ("outcome".to_string(), serde_json::json!(outcome)),
+        ("commit".to_string(), serde_json::json!(commit)),
+        ("checks".to_string(), serde_json::Value::Array(list)),
+    ]);
+    if let Some(text) = failures {
+        outputs.insert("failures".to_string(), serde_json::json!(text));
+    }
+    if no_ci {
+        outputs.insert("note".to_string(), serde_json::json!("no CI checks"));
+    }
+    outputs
 }
 
 impl HarnessWorkspace {
@@ -1201,6 +1447,8 @@ impl HarnessWorkspace {
                 lease: Some(lease),
                 typing_answer: None,
                 ended_at: None,
+                ci_watch: None,
+                watching: None,
             },
         );
         // New Task starts on this workflow next time.
@@ -1610,7 +1858,19 @@ impl HarnessWorkspace {
             Step::Start { stage, attempt } => {
                 self.start_factory_stage(run_id, &stage, attempt, window, cx)
             }
-            Step::Foreman { .. } => self.run_factory_handoff(run_id, window, cx),
+            Step::Foreman { stage } => {
+                let job = self
+                    .factory
+                    .runs
+                    .get(run_id)
+                    .map(|l| foreman_job(&l.blueprint, &stage));
+                match job {
+                    Some(ForemanJob::Deliver) => self.run_factory_deliver(run_id, window, cx),
+                    Some(ForemanJob::OpenPr) => self.run_factory_open_pr(run_id, window, cx),
+                    Some(ForemanJob::WatchCi) => self.run_factory_watch_ci(run_id, window, cx),
+                    None => {}
+                }
+            }
             Step::Correct { message } => {
                 self.correct_factory_stage(run_id, &message, window, cx)
             }
@@ -2046,34 +2306,121 @@ impl HarnessWorkspace {
         );
     }
 
-    /// The foreman's `handoff` stage: push the task's branch and open a draft
-    /// PR from the implement stage's title and body. A run with nothing to
-    /// open (an answer or an unclear request) just ends, its answer shown.
-    fn run_factory_handoff(&mut self, run_id: &str, window: &mut Window, cx: &mut Context<Self>) {
+    /// The task member `run_id` started on (its branch is the one pushed).
+    fn factory_member(&self, run_id: &str) -> Option<&worktrees::TaskMember> {
+        let live = self.factory.runs.get(run_id)?;
+        let task = self.task_store.get(&live.run.task_id)?;
+        member_for_key(&task.members, &live.member_key)
+    }
+
+    /// The repository root of the member `run_id` started on.
+    fn factory_repo_root(&self, run_id: &str) -> Option<PathBuf> {
+        let member = self.factory_member(run_id)?;
+        self.data
+            .repos
+            .iter()
+            .find(|r| r.name == member.repo)
+            .map(|r| r.repo_root.clone())
+    }
+
+    /// The draft PR `run_id` would open (see [`handoff_request`]).
+    fn factory_pr_request(&self, run_id: &str) -> Result<Option<forge::CreatePrRequest>, String> {
+        let Some(live) = self.factory.runs.get(run_id) else {
+            return Ok(None);
+        };
+        handoff_request(&live.run, self.factory_member(run_id))
+    }
+
+    /// A `deliver` stage (Request to PR's `handoff`): a run with nothing to
+    /// open (an answer or an unclear request) just ends, its answer shown; a
+    /// PR an `open_pr` stage opened is marked ready after a green watch, or
+    /// else left a draft; with no PR yet, the task's branch is pushed and a
+    /// draft PR opened from the implement stage's title and body.
+    fn run_factory_deliver(&mut self, run_id: &str, window: &mut Window, cx: &mut Context<Self>) {
+        let task = self.factory_task(run_id).map(|(name, _)| name).unwrap_or_default();
         let Some(live) = self.factory.runs.get(run_id) else {
             return;
         };
-        let member = self
-            .task_store
-            .get(&live.run.task_id)
-            .and_then(|t| member_for_key(&t.members, &live.member_key));
-        let req = match handoff_request(&live.run, member) {
-            Ok(Some(req)) => req,
-            Ok(None) => {
-                let task = self.factory_task(run_id).map(|(name, _)| name).unwrap_or_default();
-                if let Some(note) = no_pr_note(&live.run, &task) {
+        let plan = deliver_plan(&live.run, &live.blueprint);
+        let no_pr = no_pr_note(&live.run, &task);
+        let cwd = live.cwd.clone();
+        match plan {
+            DeliverPlan::NoPr => {
+                if let Some(note) = no_pr {
                     self.set_note(note);
                 }
-                return self.finish_factory_handoff(run_id, Ok(None), window, cx);
+                self.finish_factory_handoff(run_id, Ok(None), window, cx);
             }
-            Err(reason) => {
-                return self.finish_factory_handoff(run_id, Err(reason), window, cx);
+            DeliverPlan::OpenDraft => match self.factory_pr_request(run_id) {
+                Ok(Some(req)) => self.push_and_open_pr(run_id, req, window, cx),
+                other => self.finish_factory_handoff(run_id, other.map(|_| None), window, cx),
+            },
+            DeliverPlan::LeaveDraft(url) => {
+                self.set_note(format!("‘{task}’: {LEFT_A_DRAFT}: {url}"));
+                let outputs = BTreeMap::from([
+                    ("pr_url".to_string(), serde_json::json!(url)),
+                    ("note".to_string(), serde_json::json!(LEFT_A_DRAFT)),
+                ]);
+                self.finish_factory_job(run_id, None, Ok(outputs), window, cx);
             }
+            DeliverPlan::MarkReady(url) => {
+                let repo_root = self.factory_repo_root(run_id);
+                let run_id = run_id.to_string();
+                cx.spawn_in(window, async move |view, cx| {
+                    let ready_url = url.clone();
+                    let result = cx
+                        .background_spawn(async move {
+                            GhCli::with_runner(NoPromptRunner)
+                                .mark_ready(&cwd, &ready_url)
+                                .map_err(|e| forge_error_text(&e))
+                        })
+                        .await;
+                    view.update_in(cx, |ws, window, cx| {
+                        let result = result.map(|()| {
+                            if let Some(root) = &repo_root {
+                                ws.refresh_forge_repo(root);
+                            }
+                            ws.set_note(format!("‘{task}’: PR marked ready for review: {url}"));
+                            BTreeMap::from([("pr_url".to_string(), serde_json::json!(url))])
+                        });
+                        ws.finish_factory_job(&run_id, None, result, window, cx);
+                    })
+                    .ok();
+                })
+                .detach();
+            }
+        }
+    }
+
+    /// An `open_pr` stage: push the task's branch and open a draft PR, or
+    /// take the one already open for it.
+    fn run_factory_open_pr(&mut self, run_id: &str, window: &mut Window, cx: &mut Context<Self>) {
+        match self.factory_pr_request(run_id) {
+            Ok(Some(req)) => self.push_and_open_pr(run_id, req, window, cx),
+            Ok(None) => self.finish_factory_handoff(
+                run_id,
+                Err("no stage gave a PR title and body to open the PR with".to_string()),
+                window,
+                cx,
+            ),
+            Err(reason) => self.finish_factory_handoff(run_id, Err(reason), window, cx),
+        }
+    }
+
+    /// Push the task's branch and open `req`'s draft PR (or take the one
+    /// already open), off the UI thread; the stage ends with the PR's url.
+    fn push_and_open_pr(
+        &mut self,
+        run_id: &str,
+        req: forge::CreatePrRequest,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(live) = self.factory.runs.get(run_id) else {
+            return;
         };
         let cwd = live.cwd.clone();
-        let repo_root = member
-            .and_then(|m| self.data.repos.iter().find(|r| r.name == m.repo))
-            .map(|r| r.repo_root.clone());
+        let repo_root = self.factory_repo_root(run_id);
         let run_id = run_id.to_string();
         cx.spawn_in(window, async move |view, cx| {
             let result = cx
@@ -2098,7 +2445,7 @@ impl HarnessWorkspace {
         .detach();
     }
 
-    /// Record the handoff's outcome: the PR's url, no outputs for a run with
+    /// Record a PR stage's outcome: the PR's url, no outputs for a run with
     /// no PR, or the error text.
     fn finish_factory_handoff(
         &mut self,
@@ -2107,7 +2454,6 @@ impl HarnessWorkspace {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        let now = super::now_stamp();
         let stopped = self
             .factory
             .runs
@@ -2116,20 +2462,199 @@ impl HarnessWorkspace {
         if let (Ok(Some(url)), Some((task, _))) = (&outcome, self.factory_task(run_id)) {
             self.set_note(handoff_note(&task, url, stopped));
         }
+        let result = outcome.map(|url| {
+            url.map(|u| BTreeMap::from([("pr_url".to_string(), serde_json::json!(u))]))
+                .unwrap_or_default()
+        });
+        self.finish_factory_job(run_id, None, result, window, cx);
+    }
+
+    /// End `run_id`'s running foreman stage: Done with `outcome` (the route
+    /// it picks) and these outputs, or failed for the error text.
+    fn finish_factory_job(
+        &mut self,
+        run_id: &str,
+        outcome: Option<&str>,
+        result: Result<BTreeMap<String, serde_json::Value>, String>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let now = super::now_stamp();
         let Some(live) = self.factory.runs.get_mut(run_id) else {
             return;
         };
-        let step = match outcome {
-            Ok(url) => {
-                let outputs = url
-                    .map(|u| BTreeMap::from([("pr_url".to_string(), serde_json::json!(u))]))
-                    .unwrap_or_default();
-                live.run.foreman_done(&live.blueprint, None, outputs, &now)
-            }
+        let step = match result {
+            Ok(outputs) => live.run.foreman_done(&live.blueprint, outcome, outputs, &now),
             Err(reason) => live.run.foreman_failed(&reason, &now),
         };
         self.save_factory_run(run_id, cx);
         self.apply_factory_step(run_id, step, window, cx);
+    }
+
+    /// A `watch_ci` stage: push the task's branch (a no-op when the remote
+    /// is current) and note the pushed commit, then poll the checks on that
+    /// commit of the PR the `open_pr` stage opened, now and every
+    /// [`CI_POLL`], until [`ci_decision`] calls them green or red or stops
+    /// the run. The watcher ends as soon as the run leaves this attempt
+    /// (Stop, Retry), so a late poll never lands on a later stage.
+    fn run_factory_watch_ci(&mut self, run_id: &str, window: &mut Window, cx: &mut Context<Self>) {
+        let branch = self.factory_member(run_id).map(|m| m.branch.clone());
+        let Some(live) = self.factory.runs.get_mut(run_id).filter(|l| l.held()) else {
+            return;
+        };
+        let attempt = live.run.attempts.len();
+        live.watching = Some(attempt);
+        live.ci_watch = None;
+        let pr_url = open_pr_url(&live.run, &live.blueprint);
+        let cwd = live.cwd.clone();
+        let (pr_url, branch) = match (pr_url, branch) {
+            (Some(url), Some(branch)) => (url, branch),
+            (None, _) => return self.fail_factory_run(run_id, "no PR is open to watch", window, cx),
+            (_, None) => {
+                return self.fail_factory_run(run_id, "the task's worktree is gone", window, cx);
+            }
+        };
+        let run_id = run_id.to_string();
+        cx.spawn_in(window, async move |view, cx| {
+            let push_cwd = cwd.clone();
+            let pushed = cx
+                .background_spawn(async move { push_for_watch(&push_cwd, &branch) })
+                .await;
+            let started = view
+                .update_in(cx, |ws, window, cx| {
+                    ws.factory_ci_pushed(&run_id, attempt, pushed, window, cx)
+                })
+                .unwrap_or(false);
+            if !started {
+                return;
+            }
+            while let Some((pushed, pushed_at, dir)) = view
+                .update(cx, |ws, _| ws.factory_ci_target(&run_id, attempt))
+                .ok()
+                .flatten()
+            {
+                let (cwd, pr_url) = (cwd.clone(), pr_url.clone());
+                let polled = cx
+                    .background_spawn(async move {
+                        let forge = GhCli::with_runner(NoPromptRunner);
+                        let (decision, checks) =
+                            ci_poll(&forge, &cwd, &pr_url, &pushed, pushed_at.elapsed());
+                        let failures = (decision == CiDecision::Red).then(|| {
+                            let text = ci_failures_text(&forge, &cwd, &checks);
+                            let written = std::fs::create_dir_all(&dir)
+                                .and_then(|()| std::fs::write(dir.join("ci-failures.md"), &text));
+                            if let Err(e) = written {
+                                log::warn!("could not write {}: {e}", dir.display());
+                            }
+                            text
+                        });
+                        (decision, checks, failures)
+                    })
+                    .await;
+                let waiting = view
+                    .update_in(cx, |ws, window, cx| {
+                        ws.factory_ci_polled(&run_id, attempt, polled, window, cx)
+                    })
+                    .unwrap_or(false);
+                if !waiting {
+                    break;
+                }
+                cx.background_executor().timer(CI_POLL).await;
+            }
+        })
+        .detach();
+    }
+
+    /// Whether `run_id` is still running the `watch_ci` attempt a watcher
+    /// started on (`attempt`: the attempt count then), here.
+    fn factory_ci_live(&self, run_id: &str, attempt: usize) -> bool {
+        self.factory.runs.get(run_id).is_some_and(|l| {
+            l.held()
+                && l.watching == Some(attempt)
+                && l.run.attempts.len() == attempt
+                && watching_ci(&l.run, &l.blueprint)
+        })
+    }
+
+    /// The watch's push came back: note the commit and keep watching, or
+    /// fail the run with git's error. `false`: stop watching.
+    fn factory_ci_pushed(
+        &mut self,
+        run_id: &str,
+        attempt: usize,
+        pushed: Result<String, String>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        if !self.factory_ci_live(run_id, attempt) {
+            return false;
+        }
+        match pushed {
+            Ok(commit) => {
+                if let Some(live) = self.factory.runs.get_mut(run_id) {
+                    live.ci_watch = Some(CiWatch {
+                        pushed: commit,
+                        pushed_at: Instant::now(),
+                    });
+                }
+                true
+            }
+            Err(reason) => {
+                self.fail_factory_run(run_id, &reason, window, cx);
+                false
+            }
+        }
+    }
+
+    /// What the next poll of a live watch needs: the pushed commit, when it
+    /// was pushed, and the stage folder `ci-failures.md` goes in.
+    fn factory_ci_target(&self, run_id: &str, attempt: usize) -> Option<(String, Instant, PathBuf)> {
+        if !self.factory_ci_live(run_id, attempt) {
+            return None;
+        }
+        let live = self.factory.runs.get(run_id)?;
+        let watch = live.ci_watch.as_ref()?;
+        let cur = live.run.current()?;
+        let dir = ::factory::stage_dir(&live.cwd, &live.run.id, &cur.stage, cur.attempt);
+        Some((watch.pushed.clone(), watch.pushed_at, dir))
+    }
+
+    /// Act on one poll of a live watch: keep waiting (`true`), or end the
+    /// stage green or red with its outputs, or fail the run.
+    fn factory_ci_polled(
+        &mut self,
+        run_id: &str,
+        attempt: usize,
+        (decision, checks, failures): (CiDecision, Vec<forge::CheckDetail>, Option<String>),
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        if !self.factory_ci_live(run_id, attempt) {
+            return false;
+        }
+        let (outcome, no_ci) = match decision {
+            CiDecision::Wait => return true,
+            CiDecision::Green { no_ci } => ("green", no_ci),
+            CiDecision::Red => ("red", false),
+            CiDecision::Stop(reason) => {
+                if let Some(live) = self.factory.runs.get_mut(run_id) {
+                    live.ci_watch = None;
+                }
+                self.fail_factory_run(run_id, &reason, window, cx);
+                return false;
+            }
+        };
+        let Some(watch) = self
+            .factory
+            .runs
+            .get_mut(run_id)
+            .and_then(|l| l.ci_watch.take())
+        else {
+            return false;
+        };
+        let outputs = ci_outputs(outcome, &watch.pushed, &checks, failures.as_deref(), no_ci);
+        self.finish_factory_job(run_id, Some(outcome), Ok(outputs), window, cx);
+        false
     }
 
     /// Whether tab `tab_id` under `root` is a stage tab of a factory run
@@ -2211,6 +2736,22 @@ impl HarnessWorkspace {
     pub(crate) fn factory_tick(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if self.factory.runs.is_empty() {
             return;
+        }
+        // A CI watch with no watcher (the run was reloaded while watching):
+        // start one. It pushes again, a no-op when the remote is current,
+        // and its push time is now, so the no-checks and timeout clocks
+        // start over after a restart (accepted: the run waits a little
+        // longer, never less).
+        let unwatched: Vec<String> = self
+            .factory
+            .runs
+            .values()
+            .filter(|l| l.held() && !l.blueprint_broken)
+            .filter(|l| needs_ci_watcher(&l.run, &l.blueprint, l.watching))
+            .map(|l| l.run.id.clone())
+            .collect();
+        for id in unwatched {
+            self.run_factory_watch_ci(&id, window, cx);
         }
         let ids: Vec<String> = self
             .factory
@@ -3509,6 +4050,8 @@ mod tests {
             lease: None,
             typing_answer: None,
             ended_at: None,
+            ci_watch: None,
+            watching: None,
         }
     }
 
@@ -3736,6 +4279,281 @@ mod tests {
         retry.result = None;
         run.attempts.push(retry);
         assert_eq!(pr_request(&run, "b").unwrap().title, "T");
+    }
+
+    const IMPLEMENTED: (&str, &[(&str, &str)]) =
+        ("implement", &[("pr_title", "T"), ("pr_body", "B")]);
+    const PR_URL: &str = "https://github.com/o/r/pull/7";
+
+    #[test]
+    fn foreman_jobs_dispatch_by_does() {
+        use ::factory::ForemanJob;
+        let bp = ready_pr();
+        assert_eq!(foreman_job(&bp, "create_pr"), ForemanJob::OpenPr);
+        assert_eq!(foreman_job(&bp, "monitor_ci"), ForemanJob::WatchCi);
+        assert_eq!(foreman_job(&bp, "handoff"), ForemanJob::Deliver);
+        // Request to PR's handoff, and anything unknown, delivers.
+        assert_eq!(foreman_job(&Blueprint::builtin(), "handoff"), ForemanJob::Deliver);
+        assert_eq!(foreman_job(&bp, "gone"), ForemanJob::Deliver);
+    }
+
+    #[test]
+    fn deliver_without_an_open_pr_pushes_and_opens_a_draft() {
+        // Request to PR: implement, then the handoff opens the draft.
+        let run = run_at_handoff(&[IMPLEMENTED]);
+        assert_eq!(deliver_plan(&run, &Blueprint::builtin()), DeliverPlan::OpenDraft);
+        // An open_pr that failed left no PR behind.
+        let run = run_at_handoff(&[IMPLEMENTED, ("create_pr", &[])]);
+        assert_eq!(deliver_plan(&run, &ready_pr()), DeliverPlan::OpenDraft);
+        // An answer-only run opens nothing.
+        let run = run_at_handoff(&[("triage", &[("goal", "question"), ("answer", "Yes.")])]);
+        assert_eq!(deliver_plan(&run, &ready_pr()), DeliverPlan::NoPr);
+    }
+
+    #[test]
+    fn deliver_marks_ready_only_after_green() {
+        let bp = ready_pr();
+        let run = run_at_handoff(&[
+            IMPLEMENTED,
+            ("self_review", &[("verdict", "pass")]),
+            ("create_pr", &[("pr_url", PR_URL)]),
+            ("monitor_ci", &[("outcome", "red")]),
+            ("ci_fixes", &[("summary", "fixed")]),
+            ("monitor_ci", &[("outcome", "green")]),
+        ]);
+        assert_eq!(deliver_plan(&run, &bp), DeliverPlan::MarkReady(PR_URL.into()));
+        // No watch at all (a hand-written workflow): left a draft.
+        let run = run_at_handoff(&[IMPLEMENTED, ("create_pr", &[("pr_url", PR_URL)])]);
+        assert_eq!(deliver_plan(&run, &bp), DeliverPlan::LeaveDraft(PR_URL.into()));
+    }
+
+    #[test]
+    fn deliver_leaves_a_draft_after_red() {
+        let run = run_at_handoff(&[
+            IMPLEMENTED,
+            ("create_pr", &[("pr_url", PR_URL)]),
+            ("monitor_ci", &[("outcome", "green")]),
+            ("ci_fixes", &[("summary", "more")]),
+            ("monitor_ci", &[("outcome", "red")]),
+        ]);
+        assert_eq!(
+            deliver_plan(&run, &ready_pr()),
+            DeliverPlan::LeaveDraft(PR_URL.into())
+        );
+    }
+
+    #[test]
+    fn pr_body_gets_review_notes_from_the_last_review() {
+        let first = r#"[{"severity":"nit","file":"a.rs","line":3,"problem":"old nit"},
+            {"severity":"blocking","problem":"broken"}]"#;
+        let last = r#"[{"severity":"nit","file":"b.rs","line":9,"problem":"rename it"}]"#;
+        let run = run_at_handoff(&[
+            IMPLEMENTED,
+            ("self_review", &[("verdict", "fixes"), ("findings", first)]),
+            ("code_review_fixes", &[("summary", "fixed")]),
+            ("self_review", &[("verdict", "pass"), ("findings", last)]),
+        ]);
+        assert_eq!(
+            pr_request(&run, "b").unwrap().body,
+            "B\n\n## Review notes\n\n- b.rs:9: rename it\n\n---\n\
+             Opened as a draft by the openOrchestra factory (run r1)."
+        );
+        // A last review with no nits adds nothing.
+        let run = run_at_handoff(&[
+            IMPLEMENTED,
+            ("self_review", &[("verdict", "pass"), ("findings", "[]")]),
+        ]);
+        assert_eq!(
+            pr_request(&run, "b").unwrap().body,
+            "B\n\n---\nOpened as a draft by the openOrchestra factory (run r1)."
+        );
+    }
+
+    #[test]
+    fn pr_request_finds_the_implement_outputs_past_review_stages() {
+        let run = run_at_handoff(&[
+            IMPLEMENTED,
+            ("self_review", &[("verdict", "fixes"), ("findings", "[]")]),
+            ("code_review_fixes", &[("summary", "fixed"), ("checks", "ok")]),
+            ("self_review", &[("verdict", "pass"), ("findings", "[]")]),
+            ("create_pr", &[("pr_url", PR_URL)]),
+            ("monitor_ci", &[("outcome", "green")]),
+        ]);
+        let req = pr_request(&run, "b").expect("a PR request");
+        assert_eq!(req.title, "T");
+        assert!(req.body.starts_with("B\n\n"), "{}", req.body);
+    }
+
+    /// A run of Request to Ready PR running `stage` with no tab.
+    fn ready_run_in(stage: &str) -> Run {
+        let mut run = run_at_handoff(&[IMPLEMENTED, ("create_pr", &[("pr_url", PR_URL)])]);
+        run.current_mut().unwrap().stage = stage.into();
+        run.state = RunState::Running {
+            stage: stage.into(),
+        };
+        run
+    }
+
+    #[test]
+    fn a_watching_run_is_not_interrupted_on_reload() {
+        let bp = ready_pr();
+        let adopt = |run: Run| {
+            let dir = tempfile::tempdir().unwrap();
+            let lease = ::factory::lease_run(dir.path(), "r1").unwrap();
+            let (live, parked) =
+                adopt_run(dir.path(), "t".into(), run, PathBuf::from("/wt"), "w1", lease, &bp, "2");
+            (live, parked)
+        };
+        let (live, parked) = adopt(ready_run_in("monitor_ci"));
+        assert!(!parked);
+        assert!(matches!(live.run.state, RunState::Running { .. }));
+        // Nothing watches it yet: the tick starts a watcher.
+        assert!(needs_ci_watcher(&live.run, &bp, live.watching));
+        assert!(!needs_ci_watcher(&live.run, &bp, Some(live.run.attempts.len())));
+        // Any other app stage cut short still waits for Retry.
+        let (live, parked) = adopt(ready_run_in("create_pr"));
+        assert!(parked);
+        assert!(live.run.is_stalled());
+        assert!(!needs_ci_watcher(&live.run, &bp, None));
+    }
+
+    #[test]
+    fn a_red_poll_lists_every_failed_check_with_its_log() {
+        use forge::{CheckDetail, CheckStatus, HeadChecks, PrState};
+        let run_url = |id: u64| Some(format!("https://github.com/o/r/actions/runs/{id}/job/1"));
+        let checks = vec![
+            CheckDetail { name: "lint".into(), status: CheckStatus::Pass, url: run_url(1) },
+            CheckDetail { name: "test (mac)".into(), status: CheckStatus::Fail, url: run_url(2) },
+            CheckDetail { name: "test (win)".into(), status: CheckStatus::Fail, url: run_url(2) },
+            CheckDetail {
+                name: "deploy".into(),
+                status: CheckStatus::Fail,
+                url: Some("https://ci.example/9".into()),
+            },
+        ];
+        let log: String = (1..=250).map(|n| format!("line {n}\n")).collect();
+        let forge = CiForge {
+            seen: std::sync::Mutex::new(vec![Ok(Some(HeadChecks {
+                head: "abc".into(),
+                state: PrState::Draft,
+                checks: checks.clone(),
+            }))]),
+            log,
+            logs: Default::default(),
+        };
+        let (decision, seen) =
+            ci_poll(&forge, Path::new("/wt"), PR_URL, "abc", Duration::from_secs(60));
+        assert_eq!(decision, super::super::factory_ci::CiDecision::Red);
+        assert_eq!(seen, checks);
+        let text = ci_failures_text(&forge, Path::new("/wt"), &seen);
+        // One fetch per Actions run, whatever its number of failed checks.
+        assert_eq!(forge.logs.load(std::sync::atomic::Ordering::SeqCst), 1);
+        assert!(!text.contains("lint"), "{text}");
+        assert!(text.contains("## test (mac)\n\nhttps://github.com/o/r/actions/runs/2/job/1"), "{text}");
+        assert!(text.contains("## test (win)"), "{text}");
+        assert!(text.contains("## deploy\n\nhttps://ci.example/9\n\nNo log: not a GitHub Actions run."), "{text}");
+        assert!(text.contains("line 51\n") && !text.contains("line 50\n"), "{text}");
+        let outputs = ci_outputs("red", "abc", &seen, Some(&text), false);
+        assert_eq!(outputs["outcome"], serde_json::json!("red"));
+        assert_eq!(outputs["commit"], serde_json::json!("abc"));
+        assert_eq!(outputs["failures"], serde_json::json!(text));
+        assert_eq!(
+            outputs["checks"][1],
+            serde_json::json!({"name": "test (mac)", "status": "fail", "url": run_url(2)})
+        );
+        assert!(!outputs.contains_key("note"));
+    }
+
+    #[test]
+    fn a_poll_error_waits_but_a_missing_pr_stops() {
+        use super::super::factory_ci::CiDecision;
+        let forge = |seen| CiForge {
+            seen: std::sync::Mutex::new(vec![seen]),
+            log: String::new(),
+            logs: Default::default(),
+        };
+        let wt = Path::new("/wt");
+        let failed = || {
+            Err(forge::ForgeError::CommandFailed {
+                message: "gh: timeout".into(),
+            })
+        };
+        let min = Duration::from_secs(60);
+        assert_eq!(ci_poll(&forge(failed()), wt, PR_URL, "abc", min).0, CiDecision::Wait);
+        assert_eq!(
+            ci_poll(&forge(failed()), wt, PR_URL, "abc", 120 * min).0,
+            CiDecision::Stop("gh: timeout".into())
+        );
+        assert_eq!(
+            ci_poll(&forge(Err(forge::ForgeError::Unavailable)), wt, PR_URL, "abc", min).0,
+            CiDecision::Stop("the GitHub CLI (gh) is not installed or not signed in".into())
+        );
+        assert_eq!(
+            ci_poll(&forge(Ok(None)), wt, PR_URL, "abc", min).0,
+            CiDecision::Stop("the PR was closed".into())
+        );
+    }
+
+    #[test]
+    fn a_green_with_no_ci_says_so() {
+        let outputs = ci_outputs("green", "abc", &[], None, true);
+        assert_eq!(outputs["note"], serde_json::json!("no CI checks"));
+        assert_eq!(outputs["checks"], serde_json::json!([]));
+        assert!(!outputs.contains_key("failures"));
+        assert!(!ci_outputs("green", "abc", &[], None, false).contains_key("note"));
+    }
+
+    /// A forge that reports `seen` in turn for the PR's head and `log` for
+    /// every failed log, counting the log fetches.
+    struct CiForge {
+        seen: std::sync::Mutex<Vec<Result<Option<forge::HeadChecks>, forge::ForgeError>>>,
+        log: String,
+        logs: std::sync::atomic::AtomicUsize,
+    }
+
+    impl Forge for CiForge {
+        fn available(&self) -> bool {
+            true
+        }
+
+        fn pr_for_branch(
+            &self,
+            _: &Path,
+            _: &str,
+        ) -> Result<Option<forge::PrInfo>, forge::ForgeError> {
+            panic!("the watch never looks a PR up by branch")
+        }
+
+        fn checks_for_branch(
+            &self,
+            _: &Path,
+            _: &str,
+        ) -> Result<Vec<forge::CheckRun>, forge::ForgeError> {
+            panic!("the watch reads the PR's head checks")
+        }
+
+        fn create_pr(
+            &self,
+            _: &Path,
+            _: &forge::CreatePrRequest,
+        ) -> Result<forge::PrInfo, forge::ForgeError> {
+            panic!("the watch opens no PR")
+        }
+
+        fn pr_head_checks(
+            &self,
+            _: &Path,
+            pr_url: &str,
+        ) -> Result<Option<forge::HeadChecks>, forge::ForgeError> {
+            assert_eq!(pr_url, PR_URL);
+            self.seen.lock().unwrap().pop().expect("an unexpected poll")
+        }
+
+        fn failed_log(&self, _: &Path, run_id: u64) -> Result<String, forge::ForgeError> {
+            assert_eq!(run_id, 2);
+            self.logs.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            Ok(self.log.clone())
+        }
     }
 
     #[test]
