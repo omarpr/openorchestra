@@ -19,6 +19,7 @@ Unreleased is empty.
 - A Factory entry in the sidebar opens a view of every factory run.
 - The Factory view draws each run's workflow, the path it took, and every stage's attempts, prompt, inputs and result.
 - Choose which factory stages wait for your approval when you start a run.
+- Each factory stage says what it does, in the Factory view; a running stage's box breathes.
 - A factory stage waiting for approval now says what to review: what it produced and what each button does.
 - A spec waiting for approval lists its open questions with options and a recommendation; changing an answer sends it back so the spec takes it in.
 

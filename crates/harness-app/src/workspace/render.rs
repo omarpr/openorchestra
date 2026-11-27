@@ -500,6 +500,16 @@ pub(crate) fn dot_blink_opacity(t: f32) -> f32 {
     DOT_BLINK_DIM + (1.0 - DOT_BLINK_DIM) * (0.5 + 0.5 * phase.cos())
 }
 
+/// The low point of a running stage's breathing border.
+pub(crate) const BORDER_BREATH_DIM: f32 = 0.35;
+
+/// How strongly a running stage's border shows at `t` seconds: breathes
+/// between `BORDER_BREATH_DIM` and full over `PULSE_PERIOD`, starting dim.
+pub(crate) fn border_breath_opacity(t: f32) -> f32 {
+    let phase = (t / PULSE_PERIOD).fract() * std::f32::consts::TAU;
+    BORDER_BREATH_DIM + (1.0 - BORDER_BREATH_DIM) * (0.5 - 0.5 * phase.cos())
+}
+
 impl HarnessWorkspace {
     /// Seconds on the indicators' shared clock, so every spinner turns in step.
     pub(crate) fn anim_secs(&self) -> f32 {
@@ -526,6 +536,8 @@ impl HarnessWorkspace {
                 // flight, or a delegation pulsing while it is worked on.
                 || ws.a2a_links.is_animating(ws.anim_secs())
                 || ws.a2a_links.any_active()
+                // The Factory view's running stage breathes its border.
+                || ws.factory_run_running()
         };
         if self.indicator_ticking || !animating(self) {
             return;
@@ -911,6 +923,17 @@ impl HarnessWorkspace {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn border_breath_stays_between_dim_and_full_over_a_period() {
+        use super::{BORDER_BREATH_DIM, PULSE_PERIOD, border_breath_opacity};
+        assert!((border_breath_opacity(0.0) - BORDER_BREATH_DIM).abs() < 1e-5);
+        assert!((border_breath_opacity(PULSE_PERIOD / 2.0) - 1.0).abs() < 1e-5);
+        for i in 0..=48 {
+            let o = border_breath_opacity(i as f32 * PULSE_PERIOD / 24.0);
+            assert!((BORDER_BREATH_DIM - 1e-5..=1.0 + 1e-5).contains(&o), "{o}");
+        }
+    }
+
     use super::{CheckStatus, ci_summary, toast_hides_page};
 
     #[test]

@@ -11,6 +11,8 @@ blueprint:
     to: triage
   stages:
     triage:
+      about: |-
+        Reads the request and the code, then decides what it needs: just an answer, a direct change, or a spec first.
       worker: builder
       inputs: |-
         request: the requester's ask in its exact words, with links and attachments.
@@ -29,6 +31,8 @@ blueprint:
         - stage: handoff
           when: Otherwise. The request was answer-only, or is unclear and waiting on the requester.
     spec:
+      about: |-
+        Writes a short spec (behaviour, approach and checks) and commits it to the branch. Waits for your approval before anything is built.
       worker: builder
       approval: true
       inputs: |-
@@ -45,6 +49,8 @@ blueprint:
         - stage: implement
           when: The spec is written and committed.
     implement:
+      about: |-
+        Makes the change, commits it, and runs the checks. Hands back a title and description for the pull request.
       worker: builder
       inputs: |-
         request: the requester's ask in its exact words, with links and attachments.
@@ -59,6 +65,8 @@ blueprint:
         file: stages/implement.md
       to: handoff
     handoff:
+      about: |-
+        Done by openOrchestra itself: pushes the branch and opens a draft pull request, or reports the answer.
       worker: foreman
       inputs: |-
         report: the previous stage's outputs.

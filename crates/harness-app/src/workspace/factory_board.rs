@@ -385,6 +385,20 @@ pub(crate) enum StageMark {
     Current(CurrentTone),
 }
 
+/// What `stage` does, for people: the run's own text, else, for a stage of
+/// the built-in workflow in a run saved before `about` existed, the built-in
+/// text; else nothing.
+pub(crate) fn stage_about(bp: &Blueprint, stage: &str) -> Option<String> {
+    static BUILTIN: std::sync::OnceLock<Blueprint> = std::sync::OnceLock::new();
+    if let Some(own) = bp.stage(stage).and_then(|s| s.about.clone()) {
+        return Some(own);
+    }
+    BUILTIN
+        .get_or_init(Blueprint::builtin)
+        .stage(stage)
+        .and_then(|s| s.about.clone())
+}
+
 pub(crate) fn stage_mark(run: &Run, stage: &str) -> StageMark {
     let tone = match &run.state {
         RunState::Running { .. } => Some(CurrentTone::Running),
@@ -559,6 +573,27 @@ pub(crate) fn is_stage_tab_title(title: &str, label: &str) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn stage_about_falls_back_to_the_builtin_for_old_snapshots() {
+        let mut bp = Blueprint::builtin();
+        for s in bp.stages.values_mut() {
+            s.about = None;
+        }
+        let builtin = Blueprint::builtin();
+        assert_eq!(
+            stage_about(&bp, "spec"),
+            builtin.stage("spec").unwrap().about.clone()
+        );
+        assert!(stage_about(&bp, "spec").unwrap().starts_with("Writes a short spec"));
+        bp.stages.get_mut("spec").unwrap().about = Some("Mine.".into());
+        assert_eq!(stage_about(&bp, "spec").as_deref(), Some("Mine."));
+        let mut custom = bp.stages.get("implement").unwrap().clone();
+        custom.name = "build".into();
+        custom.about = None;
+        bp.stages.insert("build".into(), custom);
+        assert_eq!(stage_about(&bp, "build"), None);
+    }
     use ::factory::{Blueprint, StageAttempt};
     use std::collections::BTreeMap;
 

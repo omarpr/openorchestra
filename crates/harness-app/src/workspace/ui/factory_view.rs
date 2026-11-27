@@ -25,7 +25,7 @@ use crate::workspace::factory::run_stage;
 use crate::workspace::factory_board::{
     BoardEntry, CurrentTone, ReviewBrief, RowAction, StageMark, answers_match, display_stamp,
     factory_summary, group_of, grouped, load_board, local_offset_secs, review_brief, row_action,
-    stage_mark, stage_status,
+    stage_about, stage_mark, stage_status,
 };
 
 /// How often the board is re-read from disk while the view is open, for the
@@ -673,6 +673,16 @@ impl HarnessWorkspace {
 
     /// Where the keyboard goes while the view is open: stays where it is
     /// inside the view, else the view itself. `false` when it is closed.
+    /// Whether the open Factory view's chosen run has a stage running, so
+    /// its box breathes and the indicator ticker must keep repainting.
+    pub(crate) fn factory_run_running(&self) -> bool {
+        let Some(id) = self.factory_view.as_ref().and_then(|v| v.chosen.as_deref()) else {
+            return false;
+        };
+        board_entry(&self.factory_board, id)
+            .is_some_and(|e| matches!(e.run.state, RunState::Running { .. }))
+    }
+
     pub(crate) fn focus_factory_view(&self, window: &mut Window, cx: &mut App) -> bool {
         let Some(view) = &self.factory_view else {
             return false;
@@ -1132,6 +1142,9 @@ impl HarnessWorkspace {
                 div()
                     .id(gpui::SharedString::from(format!("factory-stage-agent-{stage}")))
                     .flex_none()
+                    .flex()
+                    .items_center()
+                    .h(px(16.0 * s))
                     .tooltip(tip(agent.to_string()))
                     .child(agent_icon(kind, 13.0 * s))
             });
@@ -1140,6 +1153,12 @@ impl HarnessWorkspace {
             } else {
                 format!("{stage} stage, {agent}")
             };
+            // Status sits under the name's text, not under the icon.
+            let status_indent = if icon.is_some() { 13.0 * s + 5.0 * s } else { 0.0 };
+            let about = stage_about(bp, stage);
+            let breathing = mark == StageMark::Current(CurrentTone::Running);
+            let breath = border_breath_opacity(self.anim_secs());
+            let edge = if breathing { tint(hx.accent, breath) } else { edge };
             let open = view.open_stage.as_deref() == Some(stage.as_str());
             let click = stage.clone();
             div()
@@ -1162,6 +1181,16 @@ impl HarnessWorkspace {
                 .when(matches!(mark, StageMark::Current(_)), |d| d.border_2())
                 .when(!matches!(mark, StageMark::Current(_)), |d| d.border_1())
                 .bg(if open { tint(hx.accent, 0.18) } else { fill })
+                .when(breathing, |d| {
+                    d.shadow(vec![gpui::BoxShadow {
+                        color: tint(hx.accent, 0.35 * (breath - BORDER_BREATH_DIM)).into(),
+                        offset: gpui::point(px(0.0), px(0.0)),
+                        blur_radius: px(10.0 * s),
+                        spread_radius: px(0.0),
+                        inset: false,
+                    }])
+                })
+                .when_some(about, |d, text| d.tooltip(tip(text)))
                 .cursor_pointer()
                 .hover({
                     let bg = tint(hx.accent, 0.24);
@@ -1193,6 +1222,7 @@ impl HarnessWorkspace {
                 .child(
                     div()
                         .truncate()
+                        .pl(px(status_indent))
                         .text_size(px(11.0 * s))
                         .line_height(px(14.0 * s))
                         .text_color(status_color)

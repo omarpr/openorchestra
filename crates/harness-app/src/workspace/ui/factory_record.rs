@@ -15,7 +15,7 @@ use super::factory_view::{
 use crate::workspace::factory::{run_stage, triage_answer};
 use crate::workspace::factory_board::{
     BoardEntry, RowAction, attempt_outcome, display_stamp, inputs_text, local_offset_secs,
-    pr_url, result_text,
+    pr_url, result_text, stage_about,
 };
 
 /// The lines an expanded part shows before it scrolls.
@@ -126,7 +126,8 @@ impl HarnessWorkspace {
             .filter(|&i| run.attempts[i].stage == stage)
             .collect();
         let attempts = indexes.len() as u32;
-        let header = div()
+        let blurb = stage_about(bp, &stage);
+        let header_row = div()
             .flex()
             .items_center()
             .gap_1p5()
@@ -155,6 +156,13 @@ impl HarnessWorkspace {
                     .text_color(hx.tx2)
                     .child(counted(attempts, "attempt")),
             );
+        let header = div()
+            .flex()
+            .flex_col()
+            .gap_0p5()
+            .min_w_0()
+            .child(header_row)
+            .children(blurb.map(|text| div().text_xs().text_color(hx.tx2).child(text)));
         // An answer-only run's answer, where the triage gave it.
         let answer = (stage == "triage"
             && matches!(run.state, RunState::Completed)

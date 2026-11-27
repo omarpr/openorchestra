@@ -27,6 +27,8 @@ pub struct Stage {
     pub outputs: Vec<Field>,
     pub prompt: String,
     pub to: Vec<Route>,
+    /// A line or two for people on what the stage does; not the agent's prompt.
+    pub about: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -125,6 +127,8 @@ struct RawStage {
     outputs: Option<String>,
     prompt: Option<RawPrompt>,
     to: Option<RawTo>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    about: Option<String>,
 }
 
 #[derive(Deserialize, Serialize)]
@@ -291,6 +295,12 @@ impl Blueprint {
                     outputs,
                     prompt,
                     to,
+                    about: rs
+                        .about
+                        .as_deref()
+                        .map(str::trim)
+                        .filter(|a| !a.is_empty())
+                        .map(str::to_string),
                 },
             );
         }
@@ -324,6 +334,7 @@ impl Blueprint {
                     outputs: fields_to_text(&s.outputs),
                     prompt: Some(RawPrompt::Text(s.prompt.clone())),
                     to: Some(RawTo::Many(to)),
+                    about: s.about.clone(),
                 };
                 (name.clone(), raw)
             })
@@ -561,6 +572,44 @@ mod tests {
             "blueprint:\n  start:\n    to: {name:?}\n  stages:\n    {name:?}:\n      prompt: hi\n      to: end\n"
         );
         Blueprint::parse(&yaml, &no_files)
+    }
+
+    #[test]
+    fn builtin_stages_say_what_they_do() {
+        let bp = Blueprint::builtin();
+        assert!(bp
+            .stage("spec")
+            .unwrap()
+            .about
+            .as_deref()
+            .unwrap()
+            .starts_with("Writes a short spec"));
+        for name in ["triage", "implement", "handoff"] {
+            assert!(bp.stage(name).unwrap().about.is_some(), "{name}");
+        }
+    }
+
+    #[test]
+    fn about_round_trips_through_to_yaml_and_blank_is_none() {
+        let bp = Blueprint::parse(
+            &one_stage("      about: Does a thing.\n      to: end\n"),
+            &no_files,
+        )
+        .unwrap();
+        assert_eq!(
+            bp.stage("a").unwrap().about.as_deref(),
+            Some("Does a thing.")
+        );
+        let back = Blueprint::parse(&bp.to_yaml(), &no_files).unwrap();
+        assert_eq!(back, bp);
+        let blank = Blueprint::parse(
+            &one_stage("      about: \"  \"\n      to: end\n"),
+            &no_files,
+        )
+        .unwrap();
+        assert_eq!(blank.stage("a").unwrap().about, None);
+        let none = Blueprint::parse(&one_stage("      to: end\n"), &no_files).unwrap();
+        assert!(!none.to_yaml().contains("about"));
     }
 
     #[test]
