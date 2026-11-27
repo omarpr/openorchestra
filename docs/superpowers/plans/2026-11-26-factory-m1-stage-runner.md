@@ -495,3 +495,46 @@ Behavior:
 
 Not a subagent task. In the isolated scratch app, on a throwaway repo with a GitHub remote the user chooses: run one small request with Claude Code and one with Codex, from triage to a draft PR. Record what each agent did with the contract (corrections, nudges) in the ledger.
 
+
+---
+
+## Outcome and follow-ups
+
+Four live runs in an isolated scratch app (2026-11-26), none needing a correction or nudge once the agent was logged in:
+- **Claude Code**, answer-only request: triage → handoff → end, no PR.
+- **Claude Code**, `--region` flag: triage → implement → handoff.
+- **Codex**, `--csv` flag: triage → implement → handoff. Codex's sandbox writes `result.json` in the worktree, which settles the spec's open question.
+- **Codex**, `--top N` flag: triage → spec → Approve → implement → handoff.
+
+Every handoff stopped at `git push`, because the scratch HOME has no GitHub login. The user accepted that. The push plus draft-PR success path is covered by tests (stub forge), not by a live run.
+
+The final whole-branch review's Important findings I1–I8 were fixed in 9a49350..dc5cfdf. Left for later:
+
+**Before repo blueprints (M3)**
+- Validate stage names as `[A-Za-z0-9_-]+` and reject `end`: a `../` stage name escapes the run folder.
+- `RawPrompt::File` should `deny_unknown_fields`; untagged-enum errors are opaque; agent stages with no prompt render "".
+- The escape test covers only `../`.
+- Read `result.json` only if it is a regular file under about 1 MiB (FIFO or symlink to a huge file).
+
+**M2 (Factory view)**
+- Label stage tabs by stage, mark finished attempts' tabs, and stop old attempts' tabs holding the WAITING pill.
+- Show answer-only answers and PR links in the view, not only in notifications.
+- Typed feedback and answers; reload-time stall parks with no note; `now_stamp` epoch seconds need formatting for display.
+- Suppress Finished alerts for stage tabs only while the run is active.
+- An unexplained selected-tab change in a background pane (active 11 → 12 in run 4).
+- Retry after a stall leaves the old agent running next to the new one.
+- `factory_run_id_for_task` duplicates `factory_run_for_task`.
+
+**M4 (unattended hardening)**
+- Pre-trust worktrees for Claude Code and Codex; detect logged-out agents and usage limits.
+- Timeouts on push and `gh`; set-up hooks still running when a run starts.
+- Lease: lock-unsupported filesystems show "another instance" text; the instance that loses never retakes the lease; `run.json` is read before the lock is taken.
+- After a restart, an agent still on a trust prompt is parked as "exited".
+- The liveness wiring before typing has no tests; probe stat/read race; no directory fsync.
+
+**Small**
+- Archiving or deleting a task should drop its live run (on Windows, `run.lock` may block the delete).
+- A failed `save_run` is only logged; `load_runs` drops unparsable runs silently.
+- An adopted non-draft PR is announced as a "draft PR"; the gh warning can replace a just-shown error toast; N13 checks only that `gh` is installed, not that it is signed in.
+- PR base comes from the repo default, not `compare_ref`.
+- Run pi end to end once, or hide it.
