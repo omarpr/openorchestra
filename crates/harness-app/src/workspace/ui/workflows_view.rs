@@ -1036,11 +1036,17 @@ impl HarnessWorkspace {
 /// The warning icon of a broken row and a problem line.
 const WARNING_ICON: &str = "icons/warning.svg";
 
-/// A problem as its line reads, the stage named: the loader's messages
-/// name it already; the others get `<stage>: ` in front.
+/// A problem as its line reads, the stage named: a message that quotes it
+/// already (the loader's `"<stage>"`, the editor's `‘<stage>’`) as it is;
+/// the others with `<stage>: ` in front.
 pub(crate) fn problem_line(p: &::factory::edit::Problem) -> String {
     match &p.stage {
-        Some(stage) if !p.text.contains(stage.as_str()) => format!("{stage}: {}", p.text),
+        Some(stage)
+            if !p.text.contains(&format!("{stage:?}"))
+                && !p.text.contains(&format!("‘{stage}’")) =>
+        {
+            format!("{stage}: {}", p.text)
+        }
         _ => p.text.clone(),
     }
 }
@@ -1097,6 +1103,15 @@ mod tests {
         assert_eq!(
             problem_line(&p(Some("fixes"), "stage \"fixes\" has no route")),
             "stage \"fixes\" has no route"
+        );
+        assert_eq!(
+            problem_line(&p(Some("b"), "stages ‘a’ and ‘b’ differ only by letter case")),
+            "stages ‘a’ and ‘b’ differ only by letter case"
+        );
+        // A stage whose name is a word of the message is still named.
+        assert_eq!(
+            problem_line(&p(Some("start"), "not reachable from the start")),
+            "start: not reachable from the start"
         );
         assert_eq!(
             problem_line(&p(None, "the workflow needs a name")),
