@@ -87,13 +87,14 @@ pub fn launch_line(prompt_path: &Path) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::collections::BTreeMap;
     use std::path::PathBuf;
 
     const T: &str = "2026-11-26T10:00:00Z";
 
     fn start(stage_name: &str) -> (Blueprint, Run) {
         let bp = Blueprint::builtin();
-        let (mut run, _) = Run::start("r1", "t1", "Add CSV export", &bp, T);
+        let (mut run, _) = Run::start("r1", "t1", "Add CSV export", &bp, BTreeMap::new(), T);
         if stage_name != "triage" {
             run.attempts.last_mut().unwrap().stage = stage_name.to_string();
         }

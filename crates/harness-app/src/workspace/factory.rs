@@ -637,7 +637,7 @@ impl HarnessWorkspace {
                 return;
             }
         };
-        let (run, step) = Run::start(&id, &task.id, request, &self.factory.blueprint, &now);
+        let (run, step) = Run::start(&id, &task.id, request, &self.factory.blueprint, BTreeMap::new(), &now);
         self.factory.runs.insert(
             id.clone(),
             LiveRun {
@@ -761,7 +761,7 @@ impl HarnessWorkspace {
             }
             Step::Foreman { .. } => self.run_factory_handoff(run_id, window, cx),
             Step::Correct { message } => self.correct_factory_stage(run_id, &message, cx),
-            Step::Park => self.factory_parked(run_id),
+            Step::Park | Step::Answer { .. } => self.factory_parked(run_id),
             Step::Fail => self.factory_failed(run_id),
             Step::Finish => {
                 self.save_factory_run(run_id);
@@ -1290,7 +1290,7 @@ mod tests {
     #[test]
     fn bar_text_for_each_state() {
         let bp = ::factory::Blueprint::builtin();
-        let (mut run, _) = ::factory::Run::start("r1", "t1", "Add CSV export", &bp, "1");
+        let (mut run, _) = ::factory::Run::start("r1", "t1", "Add CSV export", &bp, BTreeMap::new(), "1");
         let mut bar = |state: RunState| {
             run.state = state;
             factory_bar_text(&run, true)
@@ -1588,7 +1588,7 @@ mod tests {
         let root = tempfile::tempdir().unwrap();
         let bp = ::factory::Blueprint::builtin();
         let save = |slug: &str, id: &str, created: &str, state: RunState| {
-            let (mut run, _) = ::factory::Run::start(id, slug, "Add CSV export", &bp, created);
+            let (mut run, _) = ::factory::Run::start(id, slug, "Add CSV export", &bp, BTreeMap::new(), created);
             run.state = state;
             ::factory::save_run(&::factory::runs_dir(root.path(), slug), &run).unwrap();
         };
@@ -1638,7 +1638,7 @@ mod tests {
     fn a_factory_run_owns_every_tab_its_attempts_opened() {
         let bp = ::factory::Blueprint::builtin();
         let live = |cwd: &str, tabs: &[u64]| {
-            let (mut run, _) = ::factory::Run::start("r1", "t1", "Add CSV export", &bp, "1");
+            let (mut run, _) = ::factory::Run::start("r1", "t1", "Add CSV export", &bp, BTreeMap::new(), "1");
             run.attempts[0].tab_id = tabs.first().copied();
             for (i, tab) in tabs.iter().enumerate().skip(1) {
                 let mut attempt = run.attempts[0].clone();
@@ -1675,7 +1675,7 @@ mod tests {
     fn run_at_handoff(stages: &[(&str, &[(&str, &str)])]) -> ::factory::Run {
         use ::factory::StageResult;
         let bp = ::factory::Blueprint::builtin();
-        let (mut run, _) = ::factory::Run::start("r1", "t1", "Add CSV export", &bp, "1");
+        let (mut run, _) = ::factory::Run::start("r1", "t1", "Add CSV export", &bp, BTreeMap::new(), "1");
         for (stage, outputs) in stages {
             run.current_mut().unwrap().stage = stage.to_string();
             let outputs = outputs

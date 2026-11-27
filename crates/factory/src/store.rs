@@ -137,6 +137,7 @@ mod tests {
             state: RunState::Completed,
             attempts: vec![],
             pending_note: None,
+            approvals: Default::default(),
         }
     }
 

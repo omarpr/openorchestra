@@ -34,6 +34,9 @@ pub struct StageAttempt {
     /// Set by the app to the agent tab running the attempt; never read here.
     #[serde(default)]
     pub tab_id: Option<u64>,
+    /// Questions this attempt asked that were answered in place.
+    #[serde(default)]
+    pub exchanges: Vec<Exchange>,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -46,6 +49,9 @@ pub struct Run {
     pub state: RunState,
     pub attempts: Vec<StageAttempt>,
     pub pending_note: Option<String>,
+    /// Per-run approval marks by stage name; they win over the blueprint's.
+    #[serde(default)]
+    pub approvals: BTreeMap<String, bool>,
 }
 
 /// Why a running stage stopped with no result, which names what to check.
@@ -88,6 +94,16 @@ impl StallCause {
     }
 }
 
+/// One question an agent asked and the answer it was given, kept on the
+/// attempt that asked it.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct Exchange {
+    pub question: String,
+    pub answer: String,
+    pub asked_at: String,
+    pub answered_at: String,
+}
+
 /// What the app should do after a state change.
 #[derive(Debug, Clone, PartialEq)]
 pub enum Step {
@@ -97,6 +113,8 @@ pub enum Step {
     Foreman { stage: String },
     /// Send this message to the stage's agent so it rewrites its result.
     Correct { message: String },
+    /// Type this answer into the running agent.
+    Answer { text: String },
     /// Nothing to do until the user acts.
     Park,
     /// The run failed.
@@ -121,7 +139,14 @@ fn done_lines(attempt: &StageAttempt) -> Option<String> {
 }
 
 impl Run {
-    pub fn start(id: &str, task_id: &str, request: &str, bp: &Blueprint, now: &str) -> (Run, Step) {
+    pub fn start(
+        id: &str,
+        task_id: &str,
+        request: &str,
+        bp: &Blueprint,
+        approvals: BTreeMap<String, bool>,
+        now: &str,
+    ) -> (Run, Step) {
         let mut run = Run {
             id: id.to_string(),
             task_id: task_id.to_string(),
@@ -131,9 +156,19 @@ impl Run {
             state: RunState::Completed,
             attempts: Vec::new(),
             pending_note: None,
+            approvals,
         };
         let step = run.begin(bp, &bp.start.clone(), now);
         (run, step)
+    }
+
+    /// Whether `stage` pauses for approval: this run's mark, else the
+    /// blueprint's.
+    pub fn needs_approval(&self, stage: &Stage) -> bool {
+        self.approvals
+            .get(&stage.name)
+            .copied()
+            .unwrap_or(stage.approval)
     }
 
     pub fn current(&self) -> Option<&StageAttempt> {
@@ -220,6 +255,7 @@ impl Run {
             corrections: 0,
             nudges: 0,
             tab_id: None,
+            exchanges: Vec::new(),
         });
         self.state = RunState::Running {
             stage: stage_name.to_string(),
@@ -335,7 +371,7 @@ impl Run {
                     },
                     now,
                 );
-                if stage.approval {
+                if self.needs_approval(stage) {
                     self.state = RunState::AwaitingApproval { stage: stage_name };
                     Step::Park
                 } else {
@@ -393,6 +429,69 @@ impl Run {
     pub fn is_stalled(&self) -> bool {
         matches!(self.state, RunState::NeedsYou { .. })
             && self.current().is_some_and(|a| a.result.is_none())
+    }
+
+    /// Whether the run is parked on an agent's `ask`: waiting on the user
+    /// with an `Ask` result on its current attempt.
+    pub fn is_asking(&self) -> bool {
+        matches!(self.state, RunState::NeedsYou { .. })
+            && matches!(
+                self.current().and_then(|a| a.result.as_ref()),
+                Some(StageResult::Ask { .. })
+            )
+    }
+
+    /// Answer the agent's question in place: the same attempt resumes and
+    /// the app types `text` into it. `Park`, changing nothing, unless
+    /// [`Run::is_asking`].
+    pub fn answer(&mut self, text: &str, now: &str) -> Step {
+        if !self.is_asking() {
+            return Step::Park;
+        }
+        let RunState::NeedsYou { stage, question } = self.state.clone() else {
+            return Step::Park;
+        };
+        let Some(cur) = self.current_mut() else {
+            return Step::Park;
+        };
+        cur.exchanges.push(Exchange {
+            question,
+            answer: text.to_string(),
+            asked_at: cur.finished_at.take().unwrap_or_default(),
+            answered_at: now.to_string(),
+        });
+        cur.result = None;
+        self.state = RunState::Running { stage };
+        Step::Answer {
+            text: text.to_string(),
+        }
+    }
+
+    /// Answer in a fresh attempt of the same stage, with the exchange as
+    /// its note. Valid while asking, or after [`Run::answer`] when its
+    /// agent never got the answer. `Park` otherwise.
+    pub fn answer_fresh(&mut self, bp: &Blueprint, text: &str, now: &str) -> Step {
+        let (stage, question) = if self.is_asking() {
+            match &self.state {
+                RunState::NeedsYou { stage, question } => (stage.clone(), question.clone()),
+                _ => return Step::Park,
+            }
+        } else {
+            let (Some(stage), Some(cur)) = (self.running_stage(), self.current()) else {
+                return Step::Park;
+            };
+            match cur.exchanges.last() {
+                Some(last) if cur.result.is_none() => (stage, last.question.clone()),
+                _ => return Step::Park,
+            }
+        };
+        if let Some(cur) = self.current_mut() {
+            if cur.result.is_none() {
+                cur.finished_at = Some(now.to_string());
+            }
+        }
+        self.pending_note = Some(format!("You asked: {question}\nThe answer: {text}"));
+        self.begin(bp, &stage, now)
     }
 
     /// A stalled attempt's result arrived late (the user unblocked its
@@ -529,7 +628,7 @@ mod tests {
     #[test]
     fn start_begins_triage_with_the_request_as_input() {
         let bp = Blueprint::builtin();
-        let (run, step) = Run::start("r1", "t1", "Add CSV export", &bp, T);
+        let (run, step) = Run::start("r1", "t1", "Add CSV export", &bp, BTreeMap::new(), T);
         assert_eq!(
             step,
             Step::Start {
@@ -544,7 +643,7 @@ mod tests {
     #[test]
     fn small_change_goes_triage_implement_handoff_end() {
         let bp = Blueprint::builtin();
-        let (mut run, _) = Run::start("r1", "t1", "Fix typo", &bp, T);
+        let (mut run, _) = Run::start("r1", "t1", "Fix typo", &bp, BTreeMap::new(), T);
         let step = run.apply_result(&bp, triage("implement"), T);
         assert_eq!(
             step,
@@ -576,7 +675,7 @@ mod tests {
     #[test]
     fn spec_stage_parks_for_approval_then_approve_starts_implement() {
         let bp = Blueprint::builtin();
-        let (mut run, _) = Run::start("r1", "t1", "Add export", &bp, T);
+        let (mut run, _) = Run::start("r1", "t1", "Add export", &bp, BTreeMap::new(), T);
         run.apply_result(&bp, triage("spec"), T);
         let step = run.apply_result(&bp, spec_done(), T);
         assert_eq!(step, Step::Park);
@@ -604,7 +703,7 @@ mod tests {
     #[test]
     fn feedback_reruns_spec_with_the_feedback_input() {
         let bp = Blueprint::builtin();
-        let (mut run, _) = Run::start("r1", "t1", "Add export", &bp, T);
+        let (mut run, _) = Run::start("r1", "t1", "Add export", &bp, BTreeMap::new(), T);
         run.apply_result(&bp, triage("spec"), T);
         run.apply_result(&bp, spec_done(), T);
         let step = run.send_feedback(&bp, "Put it in the View menu", T);
@@ -625,7 +724,7 @@ mod tests {
     #[test]
     fn next_outside_the_routes_gets_one_correction_naming_the_allowed_stages() {
         let bp = Blueprint::builtin();
-        let (mut run, _) = Run::start("r1", "t1", "x", &bp, T);
+        let (mut run, _) = Run::start("r1", "t1", "x", &bp, BTreeMap::new(), T);
         let step = run.apply_result(&bp, triage("nowhere"), T);
         match step {
             Step::Correct { message } => {
@@ -643,7 +742,7 @@ mod tests {
             }
         );
         // missing next with several routes is invalid too
-        let (mut run, _) = Run::start("r2", "t1", "x", &bp, T);
+        let (mut run, _) = Run::start("r2", "t1", "x", &bp, BTreeMap::new(), T);
         assert!(matches!(
             run.apply_result(&bp, triage(""), T),
             Step::Correct { .. }
@@ -653,7 +752,7 @@ mod tests {
     #[test]
     fn missing_output_gets_a_correction_naming_it() {
         let bp = Blueprint::builtin();
-        let (mut run, _) = Run::start("r1", "t1", "x", &bp, T);
+        let (mut run, _) = Run::start("r1", "t1", "x", &bp, BTreeMap::new(), T);
         let r = done("implement", &[("goal", "change")]);
         match run.apply_result(&bp, r, T) {
             Step::Correct { message } => assert!(message.contains("complexity")),
@@ -664,7 +763,7 @@ mod tests {
     #[test]
     fn second_bad_result_fails_the_run() {
         let bp = Blueprint::builtin();
-        let (mut run, _) = Run::start("r1", "t1", "x", &bp, T);
+        let (mut run, _) = Run::start("r1", "t1", "x", &bp, BTreeMap::new(), T);
         run.apply_result(&bp, triage("nowhere"), T);
         let step = run.apply_result(&bp, triage("nowhere"), T);
         assert_eq!(step, Step::Fail);
@@ -682,7 +781,7 @@ mod tests {
     #[test]
     fn single_route_stage_defaults_next() {
         let bp = Blueprint::builtin();
-        let (mut run, _) = Run::start("r1", "t1", "x", &bp, T);
+        let (mut run, _) = Run::start("r1", "t1", "x", &bp, BTreeMap::new(), T);
         run.apply_result(&bp, triage("implement"), T);
         // implement has one route, so no `next` needed (covered) and a stored next is filled in
         run.apply_result(&bp, implement_done(), T);
@@ -696,7 +795,7 @@ mod tests {
     #[test]
     fn ask_parks_and_retry_carries_the_answer_as_a_note() {
         let bp = Blueprint::builtin();
-        let (mut run, _) = Run::start("r1", "t1", "x", &bp, T);
+        let (mut run, _) = Run::start("r1", "t1", "x", &bp, BTreeMap::new(), T);
         let step = run.apply_result(
             &bp,
             StageResult::Ask {
@@ -727,7 +826,7 @@ mod tests {
     #[test]
     fn fail_result_fails_the_run_and_retry_restarts_the_stage() {
         let bp = Blueprint::builtin();
-        let (mut run, _) = Run::start("r1", "t1", "x", &bp, T);
+        let (mut run, _) = Run::start("r1", "t1", "x", &bp, BTreeMap::new(), T);
         let step = run.apply_result(
             &bp,
             StageResult::Fail {
@@ -757,7 +856,7 @@ mod tests {
     #[test]
     fn unreadable_result_gets_one_correction_then_fails() {
         let bp = Blueprint::builtin();
-        let (mut run, _) = Run::start("r1", "t1", "x", &bp, T);
+        let (mut run, _) = Run::start("r1", "t1", "x", &bp, BTreeMap::new(), T);
         match run.apply_unreadable("expected value at line 1", T) {
             Step::Correct { message } => assert!(message.contains("expected value at line 1")),
             other => panic!("expected Correct, got {other:?}"),
@@ -772,7 +871,7 @@ mod tests {
     #[test]
     fn stalled_parks_with_a_question_naming_the_stage() {
         let bp = Blueprint::builtin();
-        let (mut run, _) = Run::start("r1", "t1", "x", &bp, T);
+        let (mut run, _) = Run::start("r1", "t1", "x", &bp, BTreeMap::new(), T);
         assert_eq!(run.stalled(StallCause::NoResult, T), Step::Park);
         assert_eq!(
             run.state,
@@ -809,7 +908,7 @@ mod tests {
     #[test]
     fn a_stalled_attempt_resumes_and_takes_its_late_result() {
         let bp = Blueprint::builtin();
-        let (mut run, _) = Run::start("r1", "t1", "x", &bp, T);
+        let (mut run, _) = Run::start("r1", "t1", "x", &bp, BTreeMap::new(), T);
         // Not stalled while running: nothing to resume.
         assert!(!run.resume_stalled());
         run.stalled(StallCause::NotStarted, T);
@@ -835,7 +934,7 @@ mod tests {
     #[test]
     fn an_ask_or_a_failure_is_never_resumed() {
         let bp = Blueprint::builtin();
-        let (mut run, _) = Run::start("r1", "t1", "x", &bp, T);
+        let (mut run, _) = Run::start("r1", "t1", "x", &bp, BTreeMap::new(), T);
         run.apply_result(
             &bp,
             StageResult::Ask {
@@ -848,7 +947,7 @@ mod tests {
         assert!(!run.resume_stalled());
         assert_eq!(run, before);
 
-        let (mut run, _) = Run::start("r2", "t1", "x", &bp, T);
+        let (mut run, _) = Run::start("r2", "t1", "x", &bp, BTreeMap::new(), T);
         run.foreman_failed("no", T);
         assert!(!run.resume_stalled());
         assert!(matches!(run.state, RunState::Failed { .. }));
@@ -857,7 +956,7 @@ mod tests {
     #[test]
     fn foreman_failed_fails_the_run() {
         let bp = Blueprint::builtin();
-        let (mut run, _) = Run::start("r1", "t1", "x", &bp, T);
+        let (mut run, _) = Run::start("r1", "t1", "x", &bp, BTreeMap::new(), T);
         run.apply_result(&bp, triage("handoff"), T);
         assert_eq!(run.current().unwrap().stage, "handoff");
         assert_eq!(run.foreman_failed("gh missing", T), Step::Fail);
@@ -873,7 +972,7 @@ mod tests {
     #[test]
     fn retry_after_foreman_failed_keeps_the_implement_outputs() {
         let bp = Blueprint::builtin();
-        let (mut run, _) = Run::start("r1", "t1", "x", &bp, T);
+        let (mut run, _) = Run::start("r1", "t1", "x", &bp, BTreeMap::new(), T);
         run.apply_result(&bp, triage("implement"), T);
         let r = done(
             "",
@@ -905,7 +1004,7 @@ mod tests {
     #[test]
     fn runaway_run_fails_after_attempt_cap() {
         let bp = Blueprint::builtin();
-        let (mut run, _) = Run::start("r1", "t1", "x", &bp, T);
+        let (mut run, _) = Run::start("r1", "t1", "x", &bp, BTreeMap::new(), T);
         run.apply_result(&bp, triage("spec"), T);
         run.apply_result(&bp, spec_done(), T);
         let mut step = Step::Park;
@@ -930,12 +1029,160 @@ mod tests {
     #[test]
     fn run_round_trips_through_json() {
         let bp = Blueprint::builtin();
-        let (mut run, _) = Run::start("r1", "t1", "x", &bp, T);
+        let (mut run, _) = Run::start("r1", "t1", "x", &bp, BTreeMap::new(), T);
         run.apply_result(&bp, triage("spec"), T);
         run.current_mut().unwrap().tab_id = Some(7);
         run.pending_note = Some("n".into());
         let text = serde_json::to_string(&run).unwrap();
         let back: Run = serde_json::from_str(&text).unwrap();
         assert_eq!(back, run);
+    }
+
+    const T2: &str = "2026-11-26T10:05:00Z";
+
+    fn asking() -> (Blueprint, Run) {
+        let bp = Blueprint::builtin();
+        let (mut run, _) = Run::start("r1", "t1", "x", &bp, BTreeMap::new(), T);
+        run.apply_result(
+            &bp,
+            StageResult::Ask {
+                question: "Which menu?".into(),
+            },
+            T,
+        );
+        (bp, run)
+    }
+
+    #[test]
+    fn a_run_mark_overrides_the_blueprint_approval() {
+        let bp = Blueprint::builtin();
+        let (mut run, _) = Run::start(
+            "r1",
+            "t1",
+            "x",
+            &bp,
+            BTreeMap::from([("spec".into(), false)]),
+            T,
+        );
+        run.apply_result(&bp, triage("spec"), T);
+        let step = run.apply_result(&bp, spec_done(), T);
+        assert_eq!(
+            step,
+            Step::Start {
+                stage: "implement".into(),
+                attempt: 1
+            }
+        );
+    }
+
+    #[test]
+    fn an_unlisted_stage_uses_the_blueprint_mark() {
+        let bp = Blueprint::builtin();
+        let (mut run, _) = Run::start("r1", "t1", "x", &bp, BTreeMap::new(), T);
+        run.apply_result(&bp, triage("spec"), T);
+        assert_eq!(run.apply_result(&bp, spec_done(), T), Step::Park);
+        assert!(matches!(run.state, RunState::AwaitingApproval { .. }));
+    }
+
+    #[test]
+    fn answer_resumes_the_same_attempt_and_records_the_exchange() {
+        let (bp, mut run) = asking();
+        assert!(run.is_asking());
+        let step = run.answer("Use View", T2);
+        assert_eq!(
+            step,
+            Step::Answer {
+                text: "Use View".into()
+            }
+        );
+        assert_eq!(
+            run.state,
+            RunState::Running {
+                stage: "triage".into()
+            }
+        );
+        assert_eq!(run.attempts.len(), 1);
+        let a = run.current().unwrap();
+        assert_eq!(a.result, None);
+        assert_eq!(a.finished_at, None);
+        assert_eq!(
+            a.exchanges,
+            vec![Exchange {
+                question: "Which menu?".into(),
+                answer: "Use View".into(),
+                asked_at: T.into(),
+                answered_at: T2.into()
+            }]
+        );
+        let step = run.apply_result(&bp, triage("implement"), T2);
+        assert!(matches!(step, Step::Start { .. }));
+    }
+
+    #[test]
+    fn answer_is_refused_for_a_stall_and_for_a_running_stage() {
+        let bp = Blueprint::builtin();
+        let (mut run, _) = Run::start("r1", "t1", "x", &bp, BTreeMap::new(), T);
+        assert_eq!(run.answer("hi", T2), Step::Park);
+        run.stalled(StallCause::Exited, T);
+        assert!(!run.is_asking());
+        let before = run.clone();
+        assert_eq!(run.answer("hi", T2), Step::Park);
+        assert_eq!(run, before);
+    }
+
+    #[test]
+    fn answer_fresh_starts_a_new_attempt_with_the_exchange_as_its_note() {
+        let (bp, mut run) = asking();
+        let step = run.answer_fresh(&bp, "Use View", T2);
+        assert_eq!(
+            step,
+            Step::Start {
+                stage: "triage".into(),
+                attempt: 2
+            }
+        );
+        assert_eq!(
+            run.current().unwrap().inputs["note"],
+            "You asked: Which menu?\nThe answer: Use View"
+        );
+
+        let (bp, mut run) = asking();
+        run.answer("Use View", T2);
+        let step = run.answer_fresh(&bp, "Use View", T2);
+        assert_eq!(
+            step,
+            Step::Start {
+                stage: "triage".into(),
+                attempt: 2
+            }
+        );
+        assert_eq!(
+            run.current().unwrap().inputs["note"],
+            "You asked: Which menu?\nThe answer: Use View"
+        );
+        assert_eq!(run.attempts[0].finished_at.as_deref(), Some(T2));
+        assert_eq!(run.attempts[0].result, None);
+    }
+
+    #[test]
+    fn answer_fresh_is_refused_when_nothing_was_asked() {
+        let bp = Blueprint::builtin();
+        let (mut run, _) = Run::start("r1", "t1", "x", &bp, BTreeMap::new(), T);
+        assert_eq!(run.answer_fresh(&bp, "x", T2), Step::Park);
+        assert_eq!(run.attempts.len(), 1);
+    }
+
+    #[test]
+    fn m1_run_json_without_new_fields_loads() {
+        let bp = Blueprint::builtin();
+        let (run, _) = Run::start("r1", "t1", "x", &bp, BTreeMap::new(), T);
+        let mut v = serde_json::to_value(&run).unwrap();
+        v.as_object_mut().unwrap().remove("approvals");
+        v["attempts"][0]
+            .as_object_mut()
+            .unwrap()
+            .remove("exchanges");
+        let run: Run = serde_json::from_value(v).unwrap();
+        assert!(run.approvals.is_empty() && run.attempts[0].exchanges.is_empty());
     }
 }
