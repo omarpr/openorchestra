@@ -371,6 +371,7 @@ mod tests {
             pending_note: None,
             approvals: BTreeMap::new(),
             snapshot_late: false,
+            paused: false,
         }
     }
 

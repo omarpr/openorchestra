@@ -220,6 +220,7 @@ mod tests {
             pending_note: None,
             approvals: Default::default(),
             snapshot_late: false,
+            paused: false,
         }
     }
 

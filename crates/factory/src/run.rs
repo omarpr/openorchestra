@@ -12,6 +12,9 @@ use crate::review::{answers_feedback, ReviewAnswer};
 /// A run that would need more stage attempts than this is stopped.
 pub const MAX_ATTEMPTS: usize = 20;
 
+/// The reason a run the user stopped carries in its `Failed` state.
+pub const STOPPED_REASON: &str = "stopped by you";
+
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "state", rename_all = "snake_case")]
 pub enum RunState {
@@ -61,6 +64,10 @@ pub struct Run {
     /// not when it started (an M1 run, which had none).
     #[serde(default)]
     pub snapshot_late: bool,
+    /// The user paused the running stage's agent; cleared by any result,
+    /// retry, stop or new attempt.
+    #[serde(default)]
+    pub paused: bool,
 }
 
 /// Why a running stage stopped with no result, which names what to check.
@@ -167,6 +174,7 @@ impl Run {
             pending_note: None,
             approvals,
             snapshot_late: false,
+            paused: false,
         };
         let step = run.begin(bp, &bp.start.clone(), now);
         (run, step)
@@ -205,6 +213,68 @@ impl Run {
                 | RunState::AwaitingApproval { .. }
                 | RunState::NeedsYou { .. }
         )
+    }
+
+    /// Whether the user stopped the run.
+    pub fn is_stopped(&self) -> bool {
+        matches!(&self.state, RunState::Failed { reason, .. } if reason == STOPPED_REASON)
+    }
+
+    /// Stop the run: its current attempt fails with [`STOPPED_REASON`] (an
+    /// existing result is kept) and the run is `Failed`, so a retry starts
+    /// a new attempt. `Park`, changing nothing, unless active.
+    pub fn stop(&mut self, now: &str) -> Step {
+        let stage = match &self.state {
+            RunState::Running { stage }
+            | RunState::AwaitingApproval { stage }
+            | RunState::NeedsYou { stage, .. } => stage.clone(),
+            _ => return Step::Park,
+        };
+        if let Some(cur) = self.current_mut() {
+            if cur.result.is_none() {
+                cur.result = Some(StageResult::Fail {
+                    reason: STOPPED_REASON.to_string(),
+                });
+            }
+            if cur.finished_at.is_none() {
+                cur.finished_at = Some(now.to_string());
+            }
+        }
+        self.paused = false;
+        self.fail(&stage, STOPPED_REASON.to_string())
+    }
+
+    /// Mark the running stage's agent paused. `false`, changing nothing,
+    /// unless running and not already paused.
+    pub fn pause(&mut self) -> bool {
+        if self.paused || self.running_stage().is_none() {
+            return false;
+        }
+        self.paused = true;
+        true
+    }
+
+    /// Clear the pause. `false`, changing nothing, unless paused and running.
+    pub fn resume(&mut self) -> bool {
+        if !self.paused || self.running_stage().is_none() {
+            return false;
+        }
+        self.paused = false;
+        true
+    }
+
+    /// Count a nudge on the current attempt. `false`, changing nothing,
+    /// unless running (and not paused) or stalled.
+    pub fn nudge(&mut self) -> bool {
+        let live = (self.running_stage().is_some() && !self.paused) || self.is_stalled();
+        if !live {
+            return false;
+        }
+        let Some(cur) = self.current_mut() else {
+            return false;
+        };
+        cur.nudges += 1;
+        true
     }
 
     fn fail(&mut self, stage: &str, reason: String) -> Step {
@@ -264,6 +334,7 @@ impl Run {
         if let Some(note) = self.pending_note.take() {
             inputs.insert("note".to_string(), note);
         }
+        self.paused = false;
         self.attempts.push(StageAttempt {
             stage: stage_name.to_string(),
             attempt,
@@ -293,6 +364,7 @@ impl Run {
     }
 
     fn route(&mut self, bp: &Blueprint, next: &str, now: &str) -> Step {
+        self.paused = false;
         if next == END {
             self.state = RunState::Completed;
             Step::Finish
@@ -375,6 +447,7 @@ impl Run {
         let Some(stage_name) = self.running_stage() else {
             return Step::Park;
         };
+        self.paused = false;
         let Some(stage) = bp.stage(&stage_name) else {
             return self.fail(&stage_name, format!("unknown stage {stage_name:?}"));
         };
@@ -1405,5 +1478,203 @@ mod tests {
         }
         let back: Run = serde_json::from_value(v).unwrap();
         assert!(back.attempts.iter().all(|a| a.review_answers.is_empty()));
+    }
+
+    fn running() -> (Blueprint, Run) {
+        let bp = Blueprint::builtin();
+        let (run, _) = Run::start("r1", "t1", "x", &bp, BTreeMap::new(), T);
+        (bp, run)
+    }
+
+    #[test]
+    fn stop_fails_a_running_run_and_its_attempt() {
+        let (_, mut run) = running();
+        assert_eq!(run.stop("200"), Step::Fail);
+        assert_eq!(
+            run.state,
+            RunState::Failed {
+                stage: "triage".into(),
+                reason: "stopped by you".into()
+            }
+        );
+        let cur = run.current().unwrap();
+        assert_eq!(
+            cur.result,
+            Some(StageResult::Fail {
+                reason: "stopped by you".into()
+            })
+        );
+        assert_eq!(cur.finished_at.as_deref(), Some("200"));
+        assert!(run.is_stopped());
+        assert!(!run.is_active());
+    }
+
+    #[test]
+    fn stop_works_while_awaiting_approval_and_needs_you() {
+        let (_, mut run) = waiting_spec();
+        assert_eq!(run.stop("200"), Step::Fail);
+        assert!(run.is_stopped());
+        // The attempt's Done result and finish time are kept.
+        let cur = run.current().unwrap();
+        assert!(matches!(cur.result, Some(StageResult::Done { .. })));
+        assert_eq!(cur.finished_at.as_deref(), Some(T));
+
+        let (_, mut run) = asking();
+        assert_eq!(run.stop("200"), Step::Fail);
+        assert!(run.is_stopped());
+        assert!(matches!(
+            run.current().unwrap().result,
+            Some(StageResult::Ask { .. })
+        ));
+
+        let (_, mut run) = running();
+        run.stalled(StallCause::Exited, T);
+        assert_eq!(run.stop("200"), Step::Fail);
+        assert!(run.is_stopped());
+        assert_eq!(
+            run.current().unwrap().result,
+            Some(StageResult::Fail {
+                reason: "stopped by you".into()
+            })
+        );
+    }
+
+    #[test]
+    fn stop_on_a_completed_or_failed_run_parks() {
+        let bp = Blueprint::builtin();
+        let (mut run, _) = Run::start("r1", "t1", "x", &bp, BTreeMap::new(), T);
+        run.foreman_failed("no", T);
+        let before = run.clone();
+        assert_eq!(run.stop("200"), Step::Park);
+        assert_eq!(run, before);
+        assert!(!run.is_stopped());
+
+        let mut run = before;
+        run.state = RunState::Completed;
+        let before = run.clone();
+        assert_eq!(run.stop("200"), Step::Park);
+        assert_eq!(run, before);
+    }
+
+    #[test]
+    fn foreman_done_after_stop_parks() {
+        let bp = Blueprint::builtin();
+        let (mut run, _) = Run::start("r1", "t1", "x", &bp, BTreeMap::new(), T);
+        run.apply_result(&bp, triage("handoff"), T);
+        assert_eq!(run.current().unwrap().stage, "handoff");
+        assert_eq!(run.stop("200"), Step::Fail);
+        let step = run.foreman_done(&bp, BTreeMap::new(), T2);
+        assert_eq!(step, Step::Park);
+        assert!(run.is_stopped());
+        assert_eq!(run.attempts.len(), 2);
+    }
+
+    #[test]
+    fn retry_after_stop_starts_a_new_attempt() {
+        let (bp, mut run) = running();
+        run.stop("200");
+        let step = run.retry(&bp, None, T2);
+        assert_eq!(
+            step,
+            Step::Start {
+                stage: "triage".into(),
+                attempt: 2
+            }
+        );
+        assert!(!run.is_stopped());
+    }
+
+    #[test]
+    fn pause_only_while_running() {
+        let (_, mut run) = running();
+        assert!(run.pause());
+        assert!(run.paused);
+        assert!(!run.pause(), "already paused");
+        let (_, mut parked) = asking();
+        let before = parked.clone();
+        assert!(!parked.pause());
+        assert_eq!(parked, before);
+        run.resume();
+        run.stop("200");
+        assert!(!run.pause());
+    }
+
+    #[test]
+    fn resume_only_while_paused() {
+        let (_, mut run) = running();
+        assert!(!run.resume(), "not paused");
+        run.pause();
+        assert!(run.resume());
+        assert!(!run.paused);
+        // Paused, but no longer running: refused.
+        run.pause();
+        run.stalled(StallCause::Exited, T);
+        assert!(!run.resume());
+    }
+
+    #[test]
+    fn a_result_while_paused_clears_it() {
+        let (bp, mut run) = running();
+        run.pause();
+        run.apply_result(&bp, triage("implement"), T2);
+        assert!(!run.paused);
+        run.pause();
+        run.apply_result(
+            &bp,
+            StageResult::Ask {
+                question: "q".into(),
+            },
+            T2,
+        );
+        assert!(!run.paused);
+    }
+
+    #[test]
+    fn retry_clears_paused() {
+        let (bp, mut run) = running();
+        run.pause();
+        run.stalled(StallCause::Exited, T);
+        assert!(run.paused);
+        run.retry(&bp, None, T2);
+        assert!(!run.paused);
+    }
+
+    #[test]
+    fn stop_clears_paused() {
+        let (_, mut run) = running();
+        run.pause();
+        run.stop("200");
+        assert!(!run.paused);
+    }
+
+    #[test]
+    fn nudge_counts_on_the_current_attempt() {
+        let (_, mut run) = running();
+        assert!(run.nudge());
+        assert_eq!(run.current().unwrap().nudges, 1);
+        run.stalled(StallCause::NoResult, T);
+        assert!(run.nudge());
+        assert_eq!(run.current().unwrap().nudges, 2);
+        // Asking is not a stall.
+        let (_, mut run) = asking();
+        assert!(!run.nudge());
+        assert_eq!(run.current().unwrap().nudges, 0);
+    }
+
+    #[test]
+    fn nudge_while_paused_is_refused() {
+        let (_, mut run) = running();
+        run.pause();
+        assert!(!run.nudge());
+        assert_eq!(run.current().unwrap().nudges, 0);
+    }
+
+    #[test]
+    fn a_run_without_paused_loads() {
+        let (_, run) = running();
+        let mut v = serde_json::to_value(&run).unwrap();
+        v.as_object_mut().unwrap().remove("paused");
+        let run: Run = serde_json::from_value(v).unwrap();
+        assert!(!run.paused);
     }
 }
