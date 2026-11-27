@@ -623,7 +623,7 @@ fn project_name_color(included: bool, hx: &HarnessTheme) -> gpui::Rgba {
 }
 
 /// The checkbox square the quit prompt and this dialog share.
-fn checkbox_box(on: bool, hx: &HarnessTheme) -> gpui::Div {
+pub(super) fn checkbox_box(on: bool, hx: &HarnessTheme) -> gpui::Div {
     div()
         .size(px(16.0))
         .flex_none()

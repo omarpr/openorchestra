@@ -521,7 +521,7 @@ pub(super) fn clear_editor(editor: &Entity<Editor>, cx: &mut App) {
 
 /// Make `editor`'s text `text` without a window (its buffer's text is
 /// replaced).
-fn set_editor_text(editor: &Entity<Editor>, text: &str, cx: &mut App) {
+pub(super) fn set_editor_text(editor: &Entity<Editor>, text: &str, cx: &mut App) {
     if let Some(buffer) = editor.read(cx).buffer().read(cx).as_singleton() {
         buffer.update(cx, |b, cx| {
             b.set_text(text, cx);
