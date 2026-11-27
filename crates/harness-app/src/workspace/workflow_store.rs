@@ -487,13 +487,40 @@ pub(crate) fn delete(data_dir: &Path, origin: &Origin, stamp: &str) -> io::Resul
 }
 
 /// The draft key of a workflow: its folder name, [`LEGACY_DRAFT_KEY`] for
-/// the legacy file; a built-in has none.
+/// the legacy file; a built-in has none. A folder named outside
+/// `[A-Za-z0-9_.-]` (by hand) gets `x-<hash of its name>` instead, which is
+/// plain and the same every time.
 pub(crate) fn draft_key(origin: &Origin) -> Option<String> {
     match origin {
         Origin::Builtin => None,
-        Origin::Folder(dir) => Some(dir.file_name()?.to_string_lossy().into_owned()),
+        Origin::Folder(dir) => {
+            let name = dir.file_name()?.to_string_lossy().into_owned();
+            Some(if is_plain_token(&name) {
+                name
+            } else {
+                format!("x-{:016x}", fnv1a(name.as_bytes()))
+            })
+        }
         Origin::Legacy(_) => Some(LEGACY_DRAFT_KEY.to_string()),
     }
+}
+
+/// 64-bit FNV-1a of `bytes`: stable across builds and platforms.
+fn fnv1a(bytes: &[u8]) -> u64 {
+    bytes.iter().fold(0xcbf2_9ce4_8422_2325, |hash, b| {
+        (hash ^ u64::from(*b)).wrapping_mul(0x0000_0100_0000_01b3)
+    })
+}
+
+/// A workflow's unsaved edits: the workflow as it is being edited, kept
+/// as it is (it need not load: no parser reads it back), and the hash of
+/// the files it was based on, for telling a hand edit made since. `None`
+/// when those files could not be read.
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub(crate) struct Draft {
+    pub base_hash: Option<u64>,
+    /// Each stage's prompt text is in its stage.
+    pub blueprint: Blueprint,
 }
 
 /// `<data_dir>/factory/drafts/<folder_key>.json`, for a plain key.
@@ -510,23 +537,20 @@ fn draft_path(data_dir: &Path, folder_key: &str) -> io::Result<PathBuf> {
 /// Keep the unsaved edits of the workflow in `folder_key` at
 /// `<data_dir>/factory/drafts/<folder_key>.json`, through a temp file and
 /// a rename.
-pub(crate) fn save_draft(
-    data_dir: &Path,
-    folder_key: &str,
-    folder: &WorkflowFolder,
-) -> io::Result<()> {
+pub(crate) fn save_draft(data_dir: &Path, folder_key: &str, draft: &Draft) -> io::Result<()> {
     let path = draft_path(data_dir, folder_key)?;
     if let Some(parent) = path.parent() {
         std::fs::create_dir_all(parent)?;
     }
-    let json = serde_json::to_vec(folder).map_err(io::Error::other)?;
+    let json = serde_json::to_vec(draft).map_err(io::Error::other)?;
     let tmp = path.with_extension("json.tmp");
     write_synced(&tmp, &json)?;
     std::fs::rename(&tmp, &path)
 }
 
-/// The unsaved edits kept for `folder_key`, if any (none when unreadable).
-pub(crate) fn load_draft(data_dir: &Path, folder_key: &str) -> Option<WorkflowFolder> {
+/// The unsaved edits kept for `folder_key`, if any (none when unreadable,
+/// or in the old form of the workflow's files).
+pub(crate) fn load_draft(data_dir: &Path, folder_key: &str) -> Option<Draft> {
     let bytes = std::fs::read(draft_path(data_dir, folder_key).ok()?).ok()?;
     serde_json::from_slice(&bytes).ok()
 }
@@ -823,11 +847,66 @@ mod tests {
         );
     }
 
+    fn draft_of(bp: Blueprint) -> Draft {
+        Draft {
+            base_hash: Some(7),
+            blueprint: bp,
+        }
+    }
+
+    #[test]
+    fn a_draft_keeps_a_workflow_that_would_not_load() {
+        let data = tempfile::tempdir().unwrap();
+        let mut bp = ready();
+        bp.name = String::new();
+        bp.stages.get_mut("triage").unwrap().to.clear();
+        bp.stages.get_mut("create_pr").unwrap().to.push(::factory::Route {
+            stage: "ghost".into(),
+            when: None,
+        });
+        assert!(Blueprint::from_folder(&bp.to_folder()).is_err());
+        let draft = Draft {
+            base_hash: Some(u64::MAX),
+            blueprint: bp,
+        };
+        save_draft(data.path(), "mine", &draft).unwrap();
+        assert_eq!(load_draft(data.path(), "mine"), Some(draft));
+        // No base: a workflow whose files could not be read.
+        let draft = Draft {
+            base_hash: None,
+            blueprint: ready(),
+        };
+        save_draft(data.path(), "mine", &draft).unwrap();
+        assert_eq!(load_draft(data.path(), "mine"), Some(draft));
+        // A draft in the old form (the workflow's files) is ignored.
+        let path = data.path().join("factory").join("drafts").join("mine.json");
+        std::fs::write(&path, serde_json::to_vec(&ready().to_folder()).unwrap()).unwrap();
+        assert_eq!(load_draft(data.path(), "mine"), None);
+    }
+
+    #[test]
+    fn a_folder_with_an_odd_name_gets_a_plain_draft_key() {
+        let data = tempfile::tempdir().unwrap();
+        let root = data.path().join("factory").join("workflows");
+        let key = |name: &str| draft_key(&Origin::Folder(root.join(name))).unwrap();
+        assert_eq!(key("my-flow_2.x"), "my-flow_2.x");
+        let odd = key("My Flow");
+        assert!(odd.starts_with("x-"), "{odd}");
+        assert_eq!(odd.len(), 2 + 16, "{odd}");
+        assert_eq!(odd, key("My Flow"), "stable");
+        assert_ne!(odd, key("My  Flow"));
+        assert_ne!(key("café"), key("cafe"));
+        assert_ne!(key("a..b"), "a..b");
+        // A key that works.
+        save_draft(data.path(), &odd, &draft_of(ready())).unwrap();
+        assert_eq!(load_draft(data.path(), &odd), Some(draft_of(ready())));
+    }
+
     #[test]
     fn drafts_round_trip_and_clear() {
         let data = tempfile::tempdir().unwrap();
         assert_eq!(load_draft(data.path(), "mine"), None);
-        let folder = ready().to_folder();
+        let folder = draft_of(ready());
         save_draft(data.path(), "mine", &folder).unwrap();
         assert!(
             data.path()
@@ -852,7 +931,7 @@ mod tests {
             Some(".legacy-blueprint")
         );
         // The legacy key is a plain one: its draft keeps and comes back.
-        let folder = ready().to_folder();
+        let folder = draft_of(ready());
         save_draft(data.path(), LEGACY_DRAFT_KEY, &folder).unwrap();
         assert_eq!(load_draft(data.path(), LEGACY_DRAFT_KEY), Some(folder));
         assert_eq!(load_draft(data.path(), "legacy-blueprint"), None);
@@ -1018,14 +1097,15 @@ mod tests {
     #[test]
     fn draft_keys_and_stamps_must_be_plain() {
         let data = tempfile::tempdir().unwrap();
-        let folder = ready().to_folder();
+        let draft = draft_of(ready());
         for key in ["", "..", "../x", "a/b", "a\\b", "x..y", "C:x"] {
-            assert!(save_draft(data.path(), key, &folder).is_err(), "{key}");
+            assert!(save_draft(data.path(), key, &draft).is_err(), "{key}");
             assert_eq!(load_draft(data.path(), key), None, "{key}");
             assert!(clear_draft(data.path(), key).is_err(), "{key}");
         }
         assert!(!data.path().join("factory").exists());
-        save_draft(data.path(), "my_flow-2.x", &folder).unwrap();
+        save_draft(data.path(), "my_flow-2.x", &draft).unwrap();
+        let folder = ready().to_folder();
 
         let dir = data.path().join("factory").join("workflows").join("mine");
         let origin = Origin::Folder(dir.clone());

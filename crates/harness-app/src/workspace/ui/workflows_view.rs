@@ -16,7 +16,9 @@ use super::factory_graph::{
 use super::factory_view::fv_button;
 use crate::workspace::factory::{Origin, WorkflowSource, load_workflows};
 use crate::workspace::factory_board::edge_label;
-use crate::workspace::workflow_store::{content_hash, draft_key, load_draft, read_folder, save_draft};
+use crate::workspace::workflow_store::{
+    Draft, content_hash, draft_key, load_draft, read_folder, save_draft,
+};
 
 /// The workflow list's width, as the Factory view's run list.
 const LIST_W: f32 = 280.0;
@@ -38,8 +40,6 @@ pub(crate) enum Selection {
 #[derive(Debug, Clone)]
 pub(crate) struct Edit {
     pub bp: Blueprint,
-    // Read by Save, which comes with editing.
-    #[cfg_attr(not(test), allow(dead_code))]
     pub opened_hash: Option<u64>,
     pub dirty: bool,
     pub folder_key: String,
@@ -159,41 +159,45 @@ pub(crate) fn menu_items(kind: EntryKind) -> Vec<MenuItem> {
 
 /// Your workflow `loaded` (as the list loaded it) opened for editing: its
 /// files on disk as `saved` (none when they could not be read) and the
-/// draft kept for `folder_key`. A draft that reads back is shown, unsaved;
-/// else the saved files, else `loaded` itself (a hand-written file whose
-/// prompts sit outside `stages/`).
+/// draft kept for `folder_key`. A draft is shown as it is, unsaved, with
+/// the hash of the files it was based on, so a hand edit made since is
+/// caught on Save; one equal to the saved workflow has nothing unsaved.
+/// Without a draft: the saved files, else `loaded` itself (a hand-written
+/// file whose prompts sit outside `stages/`).
 pub(crate) fn open_edit(
     folder_key: String,
     loaded: &Blueprint,
     saved: Option<&WorkflowFolder>,
-    draft: Option<&WorkflowFolder>,
+    draft: Option<&Draft>,
 ) -> Edit {
-    let opened_hash = saved.map(content_hash);
-    if let Some(bp) = draft.and_then(|d| Blueprint::from_folder(d).ok()) {
-        return Edit {
-            bp,
-            opened_hash,
-            dirty: true,
-            folder_key,
-        };
-    }
-    let bp = saved
+    let saved_hash = saved.map(content_hash);
+    let saved_bp = saved
         .and_then(|f| Blueprint::from_folder(f).ok())
         .unwrap_or_else(|| loaded.clone());
-    Edit {
-        bp,
-        opened_hash,
-        dirty: false,
-        folder_key,
+    match draft {
+        Some(d) if d.blueprint != saved_bp => Edit {
+            bp: d.blueprint.clone(),
+            opened_hash: d.base_hash,
+            dirty: true,
+            folder_key,
+        },
+        _ => Edit {
+            bp: saved_bp,
+            opened_hash: saved_hash,
+            dirty: false,
+            folder_key,
+        },
     }
 }
 
 /// The names `sources[chosen]` may not take: every built-in's (a shadowed
-/// one is not in `sources`) and every other user workflow's that loaded.
+/// one is not in `sources`) and every other user workflow's that loaded,
+/// except one a later file replaces. A built-in's own name, and that of the
+/// built-in a workflow of yours replaces, are its own to keep.
 pub(crate) fn other_names(sources: &[WorkflowSource], chosen: usize) -> Vec<String> {
     let own_builtin = sources
         .get(chosen)
-        .filter(|s| s.origin == Origin::Builtin)
+        .filter(|s| s.origin == Origin::Builtin || s.replaces_builtin)
         .and_then(|s| s.workflow.as_ref().ok())
         .map(|bp| bp.name.as_str());
     let mut names: Vec<String> = Blueprint::builtins()
@@ -202,7 +206,10 @@ pub(crate) fn other_names(sources: &[WorkflowSource], chosen: usize) -> Vec<Stri
         .filter(|n| Some(n.as_str()) != own_builtin)
         .collect();
     for (i, source) in sources.iter().enumerate() {
-        if i == chosen || source.origin == Origin::Builtin {
+        if i == chosen
+            || source.origin == Origin::Builtin
+            || entry_kind(sources, i) == EntryKind::Replaced
+        {
             continue;
         }
         if let Ok(bp) = &source.workflow
@@ -434,7 +441,11 @@ impl HarnessWorkspace {
         };
         let added = add_stage(&mut edit.bp, after.as_deref());
         edit.dirty = true;
-        if let Err(e) = save_draft(&data_dir, &edit.folder_key, &edit.bp.to_folder()) {
+        let draft = Draft {
+            base_hash: edit.opened_hash,
+            blueprint: edit.bp.clone(),
+        };
+        if let Err(e) = save_draft(&data_dir, &edit.folder_key, &draft) {
             log::warn!("could not keep the draft of ‘{}’: {e}", edit.bp.name);
         }
         view.selected = Selection::Stage(added);
@@ -1245,7 +1256,10 @@ mod tests {
         let saved = saved_bp.to_folder();
         let mut changed = saved_bp.clone();
         changed.stages.get_mut("self_review").unwrap().effort = Some("xhigh".into());
-        let draft = changed.to_folder();
+        let draft = Draft {
+            base_hash: Some(41),
+            blueprint: changed.clone(),
+        };
 
         let e = open_edit("mine".into(), &saved_bp, Some(&saved), Some(&draft));
         assert_eq!(e.bp, changed);
@@ -1253,27 +1267,73 @@ mod tests {
         assert_eq!(e.folder_key, "mine");
         assert_eq!(
             e.opened_hash,
-            Some(content_hash(&saved)),
-            "the hash is the files on disk, never the draft"
+            Some(41),
+            "the files the draft was based on, so a hand edit since shows on Save"
         );
 
         let e = open_edit("mine".into(), &saved_bp, Some(&saved), None);
         assert_eq!(e.bp, saved_bp);
         assert!(!e.dirty);
+        assert_eq!(e.opened_hash, Some(content_hash(&saved)));
 
-        // A draft that does not read back leaves the saved workflow showing.
-        let bad = WorkflowFolder {
-            yaml: "blueprint: [not".into(),
-            prompts: Default::default(),
+        // A draft of a workflow that would not load opens as it is.
+        let mut broken = saved_bp.clone();
+        broken.name = String::new();
+        broken.stages.get_mut("triage").unwrap().to.clear();
+        let draft = Draft {
+            base_hash: None,
+            blueprint: broken.clone(),
         };
-        let e = open_edit("mine".into(), &saved_bp, Some(&saved), Some(&bad));
+        let e = open_edit("mine".into(), &saved_bp, Some(&saved), Some(&draft));
+        assert_eq!(e.bp, broken);
+        assert!(e.dirty);
+        assert_eq!(e.opened_hash, None);
+
+        // A draft equal to the saved workflow has nothing unsaved.
+        let same = Draft {
+            base_hash: Some(41),
+            blueprint: saved_bp.clone(),
+        };
+        let e = open_edit("mine".into(), &saved_bp, Some(&saved), Some(&same));
         assert_eq!(e.bp, saved_bp);
         assert!(!e.dirty);
+        assert_eq!(e.opened_hash, Some(content_hash(&saved)));
 
         // Files that cannot be read as a folder: the loaded workflow, no hash.
         let e = open_edit(".legacy-blueprint".into(), &saved_bp, None, None);
         assert_eq!(e.bp, saved_bp);
         assert_eq!(e.opened_hash, None);
         assert!(!e.dirty);
+    }
+
+    #[test]
+    fn a_replaced_workflow_and_a_shadowed_builtin_take_no_name() {
+        let names = |sources: &[WorkflowSource], chosen: usize| {
+            let mut n = other_names(sources, chosen);
+            n.sort();
+            n
+        };
+        // The earlier "Mine" is replaced by the later: it does not hold the
+        // name against the one New Task offers.
+        let sources = vec![builtin("Request to PR"), yours("a", "Mine"), yours("b", "Mine")];
+        assert_eq!(names(&sources, 2), ["Request to PR", "Request to Ready PR"]);
+        assert!(shown_problems(&named("Mine"), &sources, 2).errors.is_empty());
+        // The replaced one still sees the later one's name.
+        assert!(names(&sources, 1).contains(&"Mine".to_string()));
+        // Yours named like a built-in replaces it: that name is its own.
+        let sources = vec![builtin("Request to Ready PR"), yours("my-pr", "Request to PR")];
+        assert_eq!(names(&sources, 1), ["Request to Ready PR"]);
+        assert!(
+            shown_problems(&named("Request to PR"), &sources, 1)
+                .errors
+                .is_empty()
+        );
+        // Anyone else may not take it.
+        let sources = vec![
+            builtin("Request to Ready PR"),
+            yours("my-pr", "Request to PR"),
+            yours("c", "Other"),
+        ];
+        assert!(names(&sources, 2).contains(&"Request to PR".to_string()));
     }
 }
