@@ -19,7 +19,7 @@
 - Every new field on `Run` or `StageAttempt` is `#[serde(default)]`: M1 `run.json` files must still load.
 - Nothing a person or agent wrote is ever typed into a pane. Typed lines name only app-built paths (M1's `correction_line` rule).
 - Run folder layout: `~/.openorchestra/tasks/<slug>/factory/<run_id>/` holds `run.json`, `run.lock`, and now `blueprint.yaml` and `<stage>-<attempt>/prompt.md`. The worktree's `.harness/factory/<run_id>/<stage>-<attempt>/` keeps `prompt.md`, `result.json`, `correction.md` and now `answer.md`.
-- Copy fixed by the spec: "Ask me before moving on" (start dialog tick); "No factory runs yet" / "Start a factory run" (empty state); "replaced by a later run"; "prompt not kept"; "tab closed"; "workflow saved when this run was reloaded"; "(another openOrchestra instance is running it)"; "answered, no change"; "Open in Factory"; "Open task"; "Send feedback"; "Send answer"; "Approve"; "Retry"; "Answer"; stage tab title `<stage> · <agent display name>`, a finished attempt's tab prefixed `✓ `.
+- Copy fixed by the spec: "Ask me before moving on" (start dialog tick); "No factory runs yet" / "Start a factory run" (empty state); "replaced by a later run"; "prompt not kept"; "tab closed"; "workflow saved when this run was reloaded"; "(another openOrchestra instance is running it)"; "answered, no change"; "Open in Factory"; "Open task"; "Send feedback"; "Send answer"; "Approve"; "Retry"; "Answer"; stage tab title `<agent tab label> · <stage>` (the short name an ordinary agent tab shows, e.g. `Claude · triage`), a finished attempt's tab prefixed `✓ `.
 - Every user-visible commit adds one line under `## Unreleased` in `CHANGELOG.md`.
 - Commit messages end with `Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>`.
 

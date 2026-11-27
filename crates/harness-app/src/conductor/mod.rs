@@ -258,10 +258,19 @@ impl Conductor {
     /// The tab id of a waiting agent under `root`, when that wait is tagged
     /// with a tab. A legacy untagged wait returns `None` so navigation stays
     /// kind-based.
+    #[cfg(test)]
     pub fn waiting_tab(&self, root: &Path) -> Option<u64> {
+        self.waiting_tab_where(root, |_| true)
+    }
+
+    /// [`Self::waiting_tab`] over only the agents `keep` accepts: a
+    /// finished factory stage's tab, say, is left out.
+    pub fn waiting_tab_where(&self, root: &Path, keep: impl Fn(&AgentTarget) -> bool) -> Option<u64> {
         self.agents
             .iter()
-            .filter(|(target, tracked)| target.root == root && tracked.state == AgentState::Waiting)
+            .filter(|(target, tracked)| {
+                target.root == root && tracked.state == AgentState::Waiting && keep(target)
+            })
             .filter_map(|(target, _)| target.tab_id)
             .min()
     }
@@ -608,6 +617,9 @@ mod tests {
         observe(&mut conductor, 7, AgentState::Running);
         observe(&mut conductor, 8, AgentState::Waiting);
         assert_eq!(conductor.waiting_tab(root), Some(8));
+        observe(&mut conductor, 9, AgentState::Waiting);
+        assert_eq!(conductor.waiting_tab_where(root, |t| t.tab_id != Some(8)), Some(9));
+        assert_eq!(conductor.waiting_tab_where(root, |_| false), None);
         assert_eq!(conductor.root_state(root), AgentState::Waiting);
     }
 

@@ -496,12 +496,23 @@ pub(crate) fn result_text(run: &Run, index: usize) -> String {
     }
 }
 
-// Read once stage tabs are titled by their stage.
-/// A factory stage tab's title: `triage · Codex`, `✓ triage · Codex` once
-/// the stage has finished.
-pub(crate) fn stage_tab_title(stage: &str, agent: &str, finished: bool) -> String {
+/// A factory stage tab's title: `<label> · <stage>`, where `label` is the
+/// name an ordinary tab of that agent shows (`agent_short_name`), so
+/// `Claude · triage`; `✓ Claude · triage` once the attempt has finished.
+pub(crate) fn stage_tab_title(label: &str, stage: &str, finished: bool) -> String {
     let mark = if finished { "✓ " } else { "" };
-    format!("{mark}{stage} · {agent}")
+    format!("{mark}{label} · {stage}")
+}
+
+/// Whether `title` is a [`stage_tab_title`] for agent label `label`: the tab
+/// strip shows such a title in place of the bare agent name.
+pub(crate) fn is_stage_tab_title(title: &str, label: &str) -> bool {
+    title
+        .strip_prefix("✓ ")
+        .unwrap_or(title)
+        .strip_prefix(label)
+        .and_then(|rest| rest.strip_prefix(" · "))
+        .is_some_and(|stage| !stage.is_empty())
 }
 
 #[cfg(test)]
@@ -947,8 +958,14 @@ mod tests {
 
     #[test]
     fn stage_tab_titles() {
-        assert_eq!(stage_tab_title("triage", "Codex", false), "triage · Codex");
-        assert_eq!(stage_tab_title("triage", "Codex", true), "✓ triage · Codex");
+        assert_eq!(stage_tab_title("Claude", "triage", false), "Claude · triage");
+        assert_eq!(stage_tab_title("Codex", "implement", true), "✓ Codex · implement");
+        assert!(is_stage_tab_title("Claude · triage", "Claude"));
+        assert!(is_stage_tab_title("✓ Codex · implement", "Codex"));
+        // A command label, another agent's title, or no stage.
+        assert!(!is_stage_tab_title("claude", "Claude"));
+        assert!(!is_stage_tab_title("Codex · triage", "Claude"));
+        assert!(!is_stage_tab_title("Claude · ", "Claude"));
     }
 
     #[test]

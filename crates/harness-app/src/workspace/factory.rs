@@ -382,14 +382,14 @@ fn finished_tab<'a>(
 }
 
 /// The title of every tab `run`'s attempts opened, by tab id:
-/// `<stage> · <agent>`, ticked once the attempt is finished.
-fn stage_tab_titles(run: &Run, agent: &str) -> Vec<(u64, String)> {
+/// `<label> · <stage>`, ticked once the attempt is finished.
+fn stage_tab_titles(run: &Run, label: &str) -> Vec<(u64, String)> {
     run.attempts
         .iter()
         .enumerate()
         .filter_map(|(i, a)| {
             let tab = a.tab_id?;
-            Some((tab, stage_tab_title(&a.stage, agent, attempt_tab_finished(run, i))))
+            Some((tab, stage_tab_title(label, &a.stage, attempt_tab_finished(run, i))))
         })
         .collect()
 }
@@ -1333,7 +1333,7 @@ impl HarnessWorkspace {
             log::warn!("could not keep the {stage} prompt of factory run {run_id}: {e}");
         }
         let line = ::factory::launch_line(&prompt_path);
-        let title = stage_tab_title(stage, &agent_display(&kind), false);
+        let title = stage_tab_title(&agent_short_name(&kind), stage, false);
         let Some(tab_id) = self.open_agent_tab_at(target, kind, Some(line), Some(title), window, cx)
         else {
             let reason = format!("could not open an agent tab for the {stage} stage");
@@ -1741,7 +1741,7 @@ impl HarnessWorkspace {
         let Some(task) = self.task_store.get(&live.run.task_id) else {
             return;
         };
-        let titles = stage_tab_titles(&live.run, &agent_display(&task.agent_kind));
+        let titles = stage_tab_titles(&live.run, &agent_short_name(&task.agent_kind));
         let root = live.cwd.clone();
         let mut changed = false;
         for (tab_id, title) in titles {
@@ -2562,8 +2562,8 @@ mod tests {
         assert_eq!(
             stage_tab_titles(&live.run, "Codex"),
             [
-                (3, "✓ triage · Codex".to_string()),
-                (7, "triage · Codex".to_string()),
+                (3, "✓ Codex · triage".to_string()),
+                (7, "Codex · triage".to_string()),
             ],
             "an attempt with no tab yet is left out"
         );

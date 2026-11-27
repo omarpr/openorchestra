@@ -443,8 +443,9 @@ The owner's choice: into the same agent while it runs, else a fresh attempt.
 - **Run bar:** gains **Open in Factory**, which opens the view on that run.
   For an ask, the bar's button becomes **Answer**, which also opens the view
   on that run with the answer box focused (M1 offered Retry here).
-- **Stage tabs** are titled "<stage> · <agent>", for example
-  "triage · Codex" (the app's agent display name). When the attempt the tab
+- **Stage tabs** are titled "<agent> · <stage>", for example
+  "Claude · triage" (the short name an ordinary agent tab of that kind
+  shows) **(owner's order)**. When the attempt the tab
   ran is finished, the title gets a ✓, and the tab no longer counts towards
   the task's waiting pill.
 - **Task rows** in the sidebar show the newest run's stages as small chips,
