@@ -379,6 +379,20 @@ Each one is its own design, plan and PR.
    *Done when* a request that needs a spec parks, you approve it from the
    list, and it finishes, with the graph showing the path it took.
    The workflow editor follows as its own milestone after this one.
+2b. **The "Request to Ready PR" workflow** (added by the owner on
+   2026-11-27; it comes right after milestone 2, before the workflow editor).
+   A second built-in workflow next to "Request to PR" (the renamed default):
+   triage → spec → implement → self-review (by a different agent, fresh
+   context) → code-review fixes (optional; loops back to self-review until
+   it passes) → create PR (draft) → monitor CI → CI fixes (optional; loops
+   back to monitor CI until it is green) → handoff. It needs: choosing a
+   workflow when starting a run; an app-run "create PR" stage mid-run
+   instead of only at the handoff; an app-run CI watch built on the forge's
+   existing branch checks; review and fix loops with a cap; optional stages
+   skipped when there is nothing to fix. It pulls the independent review
+   stage forward from milestone 5.
+   *Done when* a request runs through review, a fix round, a draft PR and a
+   red-then-green CI, and hands off a PR that is reviewed and passing.
 3. **Planner and queue.** The `plan` stage, `split`, child runs in a chain,
    stacked PRs, and the cap on active runs.
    *Done when* a big idea produces a stack of draft PRs and a failed item
