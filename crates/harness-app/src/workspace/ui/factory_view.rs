@@ -21,12 +21,12 @@ use ::factory::{
 
 use super::super::*;
 use super::factory_graph::{
-    GraphGeometry, graph_geometry, hide_untaken_skips, paint_edges, with_loose_stages,
+    BoxLook, GraphGeometry, graph_geometry, hide_untaken_skips, paint_edges, stage_box, stage_icon,
+    with_loose_stages,
 };
 use super::factory_list::{group_color, group_label};
 use super::factory_record::{new_markdown, quiet_button, refresh_markdown};
 use super::toggled;
-use crate::workspace::agents::agent_icon;
 use crate::workspace::factory::{run_stage, stage_agent_named, workflow_named};
 use crate::workspace::factory_board::{
     BoardEntry, CurrentTone, EntryWorkflow, Group, ReviewBrief, RowAction, StageMark, answers_match, display_stamp,
@@ -662,6 +662,8 @@ impl HarnessWorkspace {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        // The Workflows page and this view share the center.
+        self.take_workflows_view();
         let opening = self.factory_view.is_none();
         // Read before anything chooses a run in the new view (the reload
         // below does), which would overwrite it.
@@ -1947,22 +1949,11 @@ impl HarnessWorkspace {
             let kind = task_kind
                 .filter(|_| !foreman)
                 .map(|task_kind| stage_agent_named(bp, stage, task_kind));
-            let icon = kind.as_ref().map(|kind| {
-                div()
-                    .id(gpui::SharedString::from(format!("factory-stage-agent-{stage}")))
-                    .flex_none()
-                    .flex()
-                    .items_center()
-                    .h(px(16.0 * s))
-                    .tooltip(tip(agent_display(kind)))
-                    .child(agent_icon(kind, 13.0 * s))
-            });
+            let icon = kind.as_ref().map(|kind| stage_icon("factory", stage, kind, s));
             let aria = match &kind {
                 Some(kind) => format!("{stage} stage, {}", agent_display(kind)),
                 None => format!("{stage} stage"),
             };
-            // Status sits under the name's text, not under the icon.
-            let status_indent = if icon.is_some() { 13.0 * s + 5.0 * s } else { 0.0 };
             let about = stage_about(bp, stage);
             let breathing = mark == StageMark::Current(CurrentTone::Running);
             let breath = border_breath_opacity(self.anim_secs());
@@ -1978,26 +1969,23 @@ impl HarnessWorkspace {
                 (false, _) => (edge, fill),
             };
             let click = stage.clone();
-            div()
-                .id(gpui::SharedString::from(format!("factory-stage-{stage}")))
-                .role(gpui::Role::Button)
-                .aria_label(aria)
-                .aria_selected(open)
-                .absolute()
-                .left(b.origin.x)
-                .top(b.origin.y)
-                .w(b.size.width)
-                .h(b.size.height)
-                .flex()
-                .flex_col()
-                .justify_center()
-                .overflow_hidden()
-                .px(px(8.0 * s))
-                .rounded(px(6.0 * s))
-                .border_color(edge)
-                .when(current, |d| d.border_2())
-                .when(!current, |d| d.border_1())
-                .bg(fill)
+            let look = BoxLook {
+                edge,
+                fill,
+                thick: current,
+                dashed: false,
+                name_color: if mark == StageMark::NotReached {
+                    hx.tx2
+                } else {
+                    hx.tx0
+                },
+                line: (stage_status(&e.run, stage, now_secs()), status_color),
+                icon,
+                aria,
+                selected: open,
+                hover: (!open).then_some(hx.surface),
+            };
+            stage_box(format!("factory-stage-{stage}"), stage, *b, s, look)
                 .when(breathing, |d| {
                     d.shadow(vec![gpui::BoxShadow {
                         color: tint(hx.accent, GLOW_ALPHA * (breath - BORDER_BREATH_DIM)).into(),
@@ -2008,43 +1996,7 @@ impl HarnessWorkspace {
                     }])
                 })
                 .when_some(about, |d, text| d.tooltip(tip(text)))
-                .cursor_pointer()
-                .when(!open, |d| {
-                    let bg = hx.surface;
-                    d.hover(move |d| d.bg(bg))
-                })
                 .on_click(cx.listener(move |ws, _, _, cx| ws.open_factory_stage(&click, cx)))
-                .child(
-                    div()
-                        .flex()
-                        .items_center()
-                        .gap(px(5.0 * s))
-                        .min_w_0()
-                        .children(icon)
-                        .child(
-                            div()
-                                .min_w_0()
-                                .truncate()
-                                .text_size(px(13.0 * s))
-                                .line_height(px(16.0 * s))
-                                .font_weight(gpui::FontWeight::SEMIBOLD)
-                                .text_color(if mark == StageMark::NotReached {
-                                    hx.tx2
-                                } else {
-                                    hx.tx0
-                                })
-                                .child(stage.clone()),
-                        ),
-                )
-                .child(
-                    div()
-                        .truncate()
-                        .pl(px(status_indent))
-                        .text_size(px(11.0 * s))
-                        .line_height(px(14.0 * s))
-                        .text_color(status_color)
-                        .child(stage_status(&e.run, stage, now_secs())),
-                )
         });
         // `PIPELINE · 3 OF 4`, and the toggle for the skip routes the run
         // did not take.

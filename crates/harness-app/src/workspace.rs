@@ -776,6 +776,10 @@ pub struct HarnessWorkspace {
     /// The Factory view, drawn in place of the center while set
     /// (`ui/factory_view.rs`). Not persisted.
     factory_view: Option<ui::factory_view::FactoryView>,
+    /// The Workflows page, drawn in place of the center while set
+    /// (`ui/workflows_view.rs`); never at the same time as the Factory
+    /// view. Not persisted.
+    workflows_view: Option<ui::workflows_view::WorkflowsView>,
     /// The Factory view's last chosen run and its runs' drafts, kept while
     /// it is closed.
     factory_drafts: ui::factory_view::FactoryDrafts,

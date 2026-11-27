@@ -2,11 +2,20 @@
 //! every route, and the painting of those routes on a canvas. The grid comes
 //! from `factory::layout`; this turns it into boxes and polylines (pure, so
 //! it is unit-tested) and strokes them. The boxes themselves are ordinary
-//! elements laid over the canvas by the Factory view.
+//! elements laid over the canvas ([`stage_box`]), by the Factory view for a
+//! run and by the Workflows page for a workflow.
 
-use gpui::{Bounds, PathBuilder, Pixels, Point, Rgba, Size, Window, point, px, size};
+use gpui::prelude::*;
+use gpui::{
+    AnyElement, Bounds, Div, PathBuilder, Pixels, Point, Rgba, SharedString, Size, Stateful,
+    Window, div, point, px, size,
+};
 
 use ::factory::{Edge, Layout, NodePos};
+
+use crate::workspace::agents::{agent_display, agent_icon};
+use crate::workspace::tip;
+use agent_runtime::AgentKind;
 
 #[derive(Debug, Clone, PartialEq)]
 pub(crate) struct GraphGeometry {
@@ -421,6 +430,107 @@ pub(crate) fn paint_edges(
             window.paint_path(path, color);
         }
     }
+}
+
+/// How a stage box is drawn: its edge and fill, its name's colour, its
+/// second line, the agent icon before its name, and what it says to a
+/// screen reader.
+pub(crate) struct BoxLook {
+    pub edge: Rgba,
+    pub fill: Rgba,
+    /// A 2 px edge (a run's current stage) instead of 1 px.
+    pub thick: bool,
+    /// A dashed edge (a stage the start never reaches).
+    pub dashed: bool,
+    pub name_color: Rgba,
+    /// The line under the name, and its colour.
+    pub line: (String, Rgba),
+    /// From [`stage_icon`].
+    pub icon: Option<AnyElement>,
+    pub aria: String,
+    pub selected: bool,
+    /// The fill under the pointer; none keeps `fill`.
+    pub hover: Option<Rgba>,
+}
+
+/// Stage `stage`'s box at `b` (from [`graph_geometry`], drawn at scale
+/// `s`): its name, after `look`'s icon, over its second line. The caller
+/// adds the click, the tooltip and anything else.
+pub(crate) fn stage_box(
+    id: impl Into<SharedString>,
+    stage: &str,
+    b: Bounds<Pixels>,
+    s: f32,
+    look: BoxLook,
+) -> Stateful<Div> {
+    // The second line sits under the name's text, not under the icon.
+    let indent = if look.icon.is_some() { 13.0 * s + 5.0 * s } else { 0.0 };
+    let (line, line_color) = look.line;
+    div()
+        .id(id.into())
+        .role(gpui::Role::Button)
+        .aria_label(look.aria)
+        .aria_selected(look.selected)
+        .absolute()
+        .left(b.origin.x)
+        .top(b.origin.y)
+        .w(b.size.width)
+        .h(b.size.height)
+        .flex()
+        .flex_col()
+        .justify_center()
+        .overflow_hidden()
+        .px(px(8.0 * s))
+        .rounded(px(6.0 * s))
+        .border_color(look.edge)
+        .when(look.thick, |d| d.border_2())
+        .when(!look.thick, |d| d.border_1())
+        .when(look.dashed, |d| d.border_dashed())
+        .bg(look.fill)
+        .cursor_pointer()
+        .when_some(look.hover, |d, bg| d.hover(move |d| d.bg(bg)))
+        .child(
+            div()
+                .flex()
+                .items_center()
+                .gap(px(5.0 * s))
+                .min_w_0()
+                .children(look.icon)
+                .child(
+                    div()
+                        .min_w_0()
+                        .truncate()
+                        .text_size(px(13.0 * s))
+                        .line_height(px(16.0 * s))
+                        .font_weight(gpui::FontWeight::SEMIBOLD)
+                        .text_color(look.name_color)
+                        .child(stage.to_string()),
+                ),
+        )
+        .child(
+            div()
+                .truncate()
+                .pl(px(indent))
+                .text_size(px(11.0 * s))
+                .line_height(px(14.0 * s))
+                .text_color(line_color)
+                .child(line),
+        )
+}
+
+/// The icon of `kind`, the agent running stage `stage`, for its box, with
+/// the agent's name in the tooltip (`id_prefix` keeps its element id apart
+/// from another graph's).
+pub(crate) fn stage_icon(id_prefix: &str, stage: &str, kind: &AgentKind, s: f32) -> AnyElement {
+    div()
+        .id(SharedString::from(format!("{id_prefix}-stage-agent-{stage}")))
+        .flex_none()
+        .flex()
+        .items_center()
+        .h(px(16.0 * s))
+        .tooltip(tip(agent_display(kind)))
+        .child(agent_icon(kind, 13.0 * s))
+        .into_any_element()
 }
 
 /// A filled triangle with its tip at `tip`, pointing from `from`.

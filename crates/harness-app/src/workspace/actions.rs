@@ -17,6 +17,7 @@ impl HarnessWorkspace {
         // The focus below goes to the newly selected pane; the view's drafts
         // wait on the workspace for its next opening.
         self.take_factory_view(cx);
+        self.take_workflows_view();
         self.selection = sel;
         self.menu = None;
         self.tab_context_menu = None;

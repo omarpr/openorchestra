@@ -30,6 +30,7 @@ pub(crate) mod settings_remote;
 pub(crate) mod sidebar;
 mod start_specialists;
 mod tool_panel;
+pub(crate) mod workflows_view;
 
 use super::*;
 use gpui::{Div, ElementId, ScrollHandle, SharedString, Stateful};

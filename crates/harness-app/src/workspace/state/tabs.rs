@@ -903,7 +903,7 @@ impl HarnessWorkspace {
     fn shown_browser(&self) -> Option<EntityId> {
         if self.browser_window_hidden
             || (self.prefs.diff_open && self.tools_maximized)
-            || self.factory_view.is_some()
+            || self.center_covered()
         {
             return None;
         }
@@ -1106,8 +1106,9 @@ impl HarnessWorkspace {
             }
             return;
         }
-        // The Factory view covers the panes: the keyboard stays in it.
-        if self.focus_factory_view(window, cx) {
+        // The Factory view or the Workflows page covers the panes: the
+        // keyboard stays in it.
+        if self.focus_factory_view(window, cx) || self.focus_workflows_view(window, cx) {
             return;
         }
         let Some(r) = self.resolve() else {

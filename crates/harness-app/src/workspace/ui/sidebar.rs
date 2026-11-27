@@ -385,10 +385,12 @@ impl HarnessWorkspace {
     /// The sidebar's Factories entry: opens the Factory view, and is drawn
     /// selected while it is open. An amber "N need you" pill when any run
     /// waits on you, and a second line such as "1 running · 4 done today".
+    /// The Workflows entry sits directly under it.
     fn render_factory_entry(&self, hx: &HarnessTheme, cx: &mut Context<Self>) -> impl IntoElement {
         let selected = self.factory_view.is_some();
         let (need_you, line) = self.factory_entry_summary();
         let label = factory_entry_label(need_you, &line);
+        let workflows = self.render_workflows_entry(hx, cx);
         div().flex_none().border_t_1().border_color(hx.border).py_1().child(
             div()
                 .id("sidebar-factory")
@@ -470,6 +472,57 @@ impl HarnessWorkspace {
                     )
                 }),
         )
+        .child(workflows)
+    }
+
+    /// The sidebar's Workflows entry, in the Factories entry's row style
+    /// with no count: opens the Workflows page, and is drawn selected while
+    /// it is open.
+    fn render_workflows_entry(&self, hx: &HarnessTheme, cx: &mut Context<Self>) -> AnyElement {
+        let selected = self.workflows_view.is_some();
+        div()
+            .id("sidebar-workflows")
+            .role(gpui::Role::Button)
+            .aria_label("Workflows")
+            .aria_selected(selected)
+            .flex()
+            .items_center()
+            .gap_2()
+            .mx_1()
+            .px_2()
+            .py_1()
+            .rounded_md()
+            // An accent edge marks the open page; the padding gives back its
+            // 2 px so the text does not move.
+            .when(selected, |d| {
+                d.bg(selected_row_bg(hx))
+                    .border_l_2()
+                    .border_color(hx.accent)
+                    .pl(px(6.0))
+            })
+            .cursor_pointer()
+            .hover({
+                let bg = row_hover_bg(hx, selected);
+                move |d| d.bg(bg)
+            })
+            .on_click(cx.listener(|ws, _, window, cx| ws.open_workflows_view(window, cx)))
+            .child(
+                svg()
+                    .path("icons/list_tree.svg")
+                    .size(px(14.0))
+                    .flex_none()
+                    .text_color(if selected { hx.accent } else { hx.tx1 }),
+            )
+            .child(
+                div()
+                    .flex_1()
+                    .min_w_0()
+                    .text_sm()
+                    .font_weight(gpui::FontWeight::SEMIBOLD)
+                    .text_color(hx.tx0)
+                    .child("Workflows"),
+            )
+            .into_any_element()
     }
 
     pub(crate) fn render_sidebar(
@@ -656,7 +709,7 @@ impl HarnessWorkspace {
         let selected = matches!(
             &self.selection,
             Selection::Task { task_id: tid, .. } if tid == &task.id
-        ) && self.factory_view.is_none();
+        ) && !self.center_covered();
         let renaming = matches!(self.edit_kind(), Some(EditKind::Rename(rid)) if rid == &task.id);
         let task_ending = self.ending.get(&task.id).copied();
         let color = SWATCHES[(task.color as usize) % SWATCHES.len()];
@@ -672,7 +725,7 @@ impl HarnessWorkspace {
             .and_then(|member| self.worktree_pull_request(&member.worktree_id, &member.branch));
         let menu_pr = pr_menu_target(task_pr);
         let coord_focused = multi
-            && self.factory_view.is_none()
+            && !self.center_covered()
             && self.focused_coordinator_task().as_deref() == Some(task.id.as_str());
         let coord_missing = multi && self.agent_missing(&task.id, None);
         let coord_fresh = self.restart_is_fresh(&task.id, None);
@@ -915,7 +968,7 @@ impl HarnessWorkspace {
             // row lights only when it is the one picked. A single-member task
             // has no coordinator: its row is the task, so match where the
             // selection lands (`member_id: None` resolves to it).
-            let mem_selected = self.factory_view.is_none()
+            let mem_selected = !self.center_covered()
                 && if multi {
                     matches!(
                         &self.selection,

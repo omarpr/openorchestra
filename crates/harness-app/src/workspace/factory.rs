@@ -316,12 +316,9 @@ pub(crate) struct WorkflowSource {
     pub origin: Origin,
     pub workflow: Result<Blueprint, String>,
     /// A user workflow named like a built-in, whose entry it hides.
-    // Read by the Workflows page (the editor's next task).
-    #[cfg_attr(not(test), allow(dead_code))]
     pub replaces_builtin: bool,
     /// The workflow's name; for one that did not load, its folder name
     /// (`blueprint.yaml` for the legacy file).
-    #[cfg_attr(not(test), allow(dead_code))]
     pub label: String,
 }
 

@@ -403,10 +403,10 @@ impl HarnessWorkspace {
             // A different tab in the same worktree or an inactive app window
             // can still need a native notification.
             // A maximized tools panel omits the center pane, and the Factory
-            // view covers it, so the selected agent tab is not on screen
-            // even though it is the active tab.
+            // view or the Workflows page covers it, so the selected agent tab
+            // is not on screen even though it is the active tab.
             let center_visible =
-                !(self.prefs.diff_open && self.tools_maximized) && self.factory_view.is_none();
+                !(self.prefs.diff_open && self.tools_maximized) && !self.center_covered();
             let visible = window_active
                 && center_visible
                 && self.selected_agent().is_some_and(|(selected, kind)| {

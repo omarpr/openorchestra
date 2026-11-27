@@ -754,9 +754,10 @@ fn take_shot(
 
 impl HarnessWorkspace {
     /// Whether the tools panel is open on the Device tab.
-    /// The Factory view hides the tool panel, and the Device tab with it.
+    /// The Factory view and the Workflows page hide the tool panel, and the
+    /// Device tab with it.
     pub(crate) fn device_tab_shown(&self) -> bool {
-        self.prefs.device_tab_shown() && self.factory_view.is_none()
+        self.prefs.device_tab_shown() && !self.center_covered()
     }
 
     /// Whether the Device tab is on screen: the only time it lists devices,

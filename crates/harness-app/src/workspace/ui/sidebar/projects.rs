@@ -303,7 +303,7 @@ impl HarnessWorkspace {
         let shown_in_tasks =
             wt.task_id.is_some() && !self.section_collapsed(super::SidebarSection::Tasks);
         let selected = !shown_in_tasks
-            && self.factory_view.is_none()
+            && !self.center_covered()
             && self.resolve().is_some_and(|r| r.path == wt.path);
         // Counts live on the task member (the live status pass keeps them
         // current); a worktree with no task has none to show.
@@ -525,7 +525,7 @@ impl HarnessWorkspace {
         cx: &mut Context<Self>,
     ) -> impl IntoElement {
         let selected =
-            self.selection == Selection::Main(repo.name.clone()) && self.factory_view.is_none();
+            self.selection == Selection::Main(repo.name.clone()) && !self.center_covered();
         let repo_name = repo.name.clone();
 
         // Live agent state on the main checkout — main is first-class (D8

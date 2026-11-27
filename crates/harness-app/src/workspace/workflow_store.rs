@@ -1,8 +1,5 @@
 //! Your workflows on disk: saving one as a folder, duplicating, deleting
 //! (into `factory/deleted/`) and the per-workflow drafts of unsaved edits.
-// The Workflows page (the editor's next task) calls most of these; until
-// then only the tests do.
-#![cfg_attr(not(test), allow(dead_code))]
 
 use super::factory::Origin;
 use ::factory::{Blueprint, WorkflowFolder, edit};
@@ -12,8 +9,9 @@ use std::path::{Component, Path, PathBuf};
 
 const YAML: &str = "blueprint.yaml";
 const STAGES: &str = "stages";
-/// The draft key of the legacy `factory/blueprint.yaml`.
-pub(crate) const LEGACY_DRAFT_KEY: &str = "legacy-blueprint";
+/// The draft key of the legacy `factory/blueprint.yaml`: dot-prefixed, so
+/// no folder workflow's key (its folder name, never hidden) can equal it.
+pub(crate) const LEGACY_DRAFT_KEY: &str = ".legacy-blueprint";
 
 /// A stable hash of a workflow folder's contents (FNV-1a over the YAML and
 /// each prompt file in name order, each part framed by its length), for
@@ -134,6 +132,8 @@ fn remove_file_if_there(path: &Path) -> io::Result<()> {
 
 /// Why a workflow was not saved.
 #[derive(Debug)]
+// Returned by Save, which comes with editing.
+#[cfg_attr(not(test), allow(dead_code))]
 pub(crate) enum SaveError {
     /// The files differ from what was opened (edited by hand, or gone).
     ChangedOnDisk,
@@ -249,6 +249,8 @@ fn write_synced(path: &Path, bytes: &[u8]) -> io::Result<()> {
 /// case) is an `AlreadyExists` error, never overwritten. A folder that does not parse, or with a
 /// prompt key that is not a plain `stages/<stage>.md`, is not written.
 /// Returns the saved folder's hash.
+// Called by Save, Duplicate, Delete and Discard, which come with editing.
+#[cfg_attr(not(test), allow(dead_code))]
 pub(crate) fn save_folder(
     origin: &Origin,
     folder: &WorkflowFolder,
@@ -379,6 +381,8 @@ fn save_legacy(dir: &Path, folder: &WorkflowFolder, files: &[&str]) -> io::Resul
 /// `<name> (copy)` (or `(copy N)`) among `existing_names`, in a folder
 /// named after that, clear of `existing_folders` and of folders already
 /// there. Returns the folder and the copy.
+// Called by Save, Duplicate, Delete and Discard, which come with editing.
+#[cfg_attr(not(test), allow(dead_code))]
 pub(crate) fn duplicate(
     workflows_dir: &Path,
     bp: &Blueprint,
@@ -424,6 +428,8 @@ fn invalid(what: String) -> io::Error {
 /// interrupted save left beside it goes too, so loading never brings it
 /// back. Returns where it went. A built-in, a path outside your workflows
 /// and a stamp outside `[A-Za-z0-9_.-]` (or with `..`) are refused.
+// Called by Save, Duplicate, Delete and Discard, which come with editing.
+#[cfg_attr(not(test), allow(dead_code))]
 pub(crate) fn delete(data_dir: &Path, origin: &Origin, stamp: &str) -> io::Result<PathBuf> {
     let factory_dir = data_dir.join("factory");
     let plain = |p: &Path| !p.components().any(|c| c == Component::ParentDir);
@@ -526,6 +532,8 @@ pub(crate) fn load_draft(data_dir: &Path, folder_key: &str) -> Option<WorkflowFo
 }
 
 /// Drop the unsaved edits kept for `folder_key`; none is fine.
+// Called by Save, Duplicate, Delete and Discard, which come with editing.
+#[cfg_attr(not(test), allow(dead_code))]
 pub(crate) fn clear_draft(data_dir: &Path, folder_key: &str) -> io::Result<()> {
     remove_file_if_there(&draft_path(data_dir, folder_key)?)
 }
@@ -841,8 +849,13 @@ mod tests {
         );
         assert_eq!(
             draft_key(&Origin::Legacy(data.path().join("factory"))).as_deref(),
-            Some("legacy-blueprint")
+            Some(".legacy-blueprint")
         );
+        // The legacy key is a plain one: its draft keeps and comes back.
+        let folder = ready().to_folder();
+        save_draft(data.path(), LEGACY_DRAFT_KEY, &folder).unwrap();
+        assert_eq!(load_draft(data.path(), LEGACY_DRAFT_KEY), Some(folder));
+        assert_eq!(load_draft(data.path(), "legacy-blueprint"), None);
     }
 
     #[test]
