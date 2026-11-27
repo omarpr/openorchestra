@@ -105,8 +105,14 @@ pub fn rename_stage(bp: &mut Blueprint, from: &str, to: &str) -> Result<(), Stri
     if !is_plain_stage_name(to) {
         return Err(BlueprintError::BadStageName(to.to_string()).to_string());
     }
-    if bp.stages.contains_key(to) {
-        return Err(format!("a stage called ‘{to}’ already exists"));
+    // Prompt files are named after stages, and macOS and Windows file names
+    // ignore case, so no two stages may differ only by it.
+    if let Some(taken) = bp
+        .stages
+        .keys()
+        .find(|k| k.as_str() != from && k.eq_ignore_ascii_case(to))
+    {
+        return Err(format!("a stage called ‘{taken}’ already exists"));
     }
     if let Some(mut stage) = bp.stages.remove(from) {
         stage.name = to.to_string();
@@ -276,6 +282,15 @@ pub fn problems(bp: &Blueprint, other_names: &[&str]) -> Problems {
             if v.as_deref().is_some_and(|v| v.trim().is_empty()) {
                 err(bad(problem_empty_key(k)));
             }
+        }
+    }
+    let keys: Vec<&String> = bp.stages.keys().collect();
+    for (i, b) in keys.iter().enumerate() {
+        if let Some(a) = keys[..i].iter().find(|a| a.eq_ignore_ascii_case(b)) {
+            out.errors.push(Problem {
+                stage: Some(b.to_string()),
+                text: format!("stages ‘{a}’ and ‘{b}’ differ only by letter case"),
+            });
         }
     }
     if out.errors.is_empty() {
@@ -614,6 +629,35 @@ mod tests {
         assert_eq!(copy_name("X", &[]), "X (copy)");
         assert_eq!(copy_name("X", &["X (copy)"]), "X (copy 2)");
         assert_eq!(copy_name("X", &["X (copy)", "X (copy 2)"]), "X (copy 3)");
+    }
+
+    #[test]
+    fn rename_may_change_only_the_case_of_the_stage_itself() {
+        let mut bp = sample();
+        rename_stage(&mut bp, "build", "Build").unwrap();
+        assert_eq!(bp.start, "Build");
+        assert!(bp.stage("build").is_none());
+        assert_eq!(reparses(&bp).stage_order(), bp.stage_order());
+        let before = bp.clone();
+        let e = rename_stage(&mut bp, "Build", "PR").unwrap_err();
+        assert_eq!(e, "a stage called ‘pr’ already exists");
+        assert_eq!(bp, before);
+    }
+
+    #[test]
+    fn stages_that_differ_only_by_case_are_an_error() {
+        let mut bp = sample();
+        let mut twin = bp.stage("build").unwrap().clone();
+        twin.name = "Build".into();
+        bp.stages.insert("Build".into(), twin);
+        let p = problems(&bp, &[]);
+        assert_eq!(
+            p.errors,
+            [Problem {
+                stage: Some("build".into()),
+                text: "stages ‘Build’ and ‘build’ differ only by letter case".into(),
+            }]
+        );
     }
 
     #[test]
