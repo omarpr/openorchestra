@@ -175,7 +175,7 @@ Expected: pass, no warnings.
 - Consumes: Task 2's controls and `factory_can_pause`; Task 3's `stage_status`, `group_label`.
 - Produces:
   - `FactoryView.show_skip_routes: bool`, `FactoryView.menu_open: bool`.
-  - `pub(super) fn hide_untaken_skips(edges: &mut Vec<Edge>)` in `factory_graph.rs`: drops forward edges spanning more than one column with `taken == false`.
+  - `pub(crate) fn hide_untaken_skips(l: &mut Layout, taken: &[(String, String)])` in `factory_graph.rs`: drops forward edges from `l` that span more than one column and are not in `taken` (the run's `Run::path` pairs).
   - `REQUEST_LINES` becomes `2`.
 
 - [ ] **Step 1: Write the failing tests**: `request_preview` tests updated for two lines; `hide_untaken_skips_keeps_taken_and_adjacent` in `factory_graph.rs` (default blueprint, run triage→spec→implement: the triage→handoff and spec→handoff skips go, triage→spec stays, an untaken adjacent edge stays).

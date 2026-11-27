@@ -325,12 +325,12 @@ impl HarnessWorkspace {
             .child(div().text_color(outcome_color).child(outcome));
         // Under the current attempt of a running run: what its agent is doing.
         let activity_line = (index + 1 == run.attempts.len())
-            .then(|| activity(run, self.factory_quiet_for(&run.id)))
+            .then(|| activity(run, self.factory_agent_watch(&run.id)))
             .flatten()
             .map(|act| {
                 let color = match act {
                     Activity::Working => hx.tx1,
-                    Activity::Quiet(_) => hx.tx2,
+                    Activity::Starting | Activity::Quiet(_) => hx.tx2,
                     Activity::Overdue(_) | Activity::Paused => hx.amber,
                 };
                 // The pause glyph: two short bars. A plain div with no role or
@@ -916,7 +916,7 @@ impl HarnessWorkspace {
         cx.notify();
     }
 
-    /// The record's **Tab** and the run header's **Open terminal**: leave
+    /// The record's and the run header's **Open terminal**: leave
     /// the view for the task's member `worktree_id` and make tab `tab_id`
     /// active there, if it is still open.
     pub(super) fn open_factory_attempt_tab(

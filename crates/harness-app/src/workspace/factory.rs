@@ -7,7 +7,9 @@
 use super::*;
 
 use ::factory::{Blueprint, ResultProbe, ReviewAnswer, Run, RunState, StallCause, Step};
-use super::factory_board::{attempt_tab_finished, has_open_questions, stage_tab_title};
+use super::factory_board::{
+    AgentWatch, attempt_tab_finished, has_open_questions, stage_tab_title,
+};
 use forge::Forge;
 use std::collections::BTreeMap;
 use std::time::Instant;
@@ -579,6 +581,64 @@ fn gone_step(typing_answer: Option<&str>, alive: Option<bool>) -> GoneAction {
         (None, Some(false)) => GoneAction::Stall(StallCause::Exited),
         (None, _) => GoneAction::Stall(StallCause::Unreachable),
     }
+}
+
+/// Take back the nudge counted on `run`'s current attempt when its line
+/// never reached the agent, so the record shows only nudges it was sent.
+fn take_back_nudge(run: &mut Run) {
+    if let Some(cur) = run.current_mut() {
+        cur.nudges = cur.nudges.saturating_sub(1);
+    }
+}
+
+/// The note for a nudge to run `task`'s `stage` agent that was not sent:
+/// the agent is gone (`alive` `Some(false)`) or could not be checked.
+fn nudge_gone_note(task: &str, stage: &str, alive: Option<bool>) -> String {
+    match alive {
+        Some(false) => format!(
+            "‘{task}’: the {stage} agent isn't running, so the nudge was not sent. Use Retry stage."
+        ),
+        _ => format!(
+            "‘{task}’: openOrchestra could not tell whether the {stage} agent is running, so the nudge was not sent."
+        ),
+    }
+}
+
+/// The note for the handoff's draft PR at `url`: the user may have stopped
+/// the run while the push was in flight.
+fn handoff_note(task: &str, url: &str, stopped: bool) -> String {
+    if stopped {
+        format!("‘{task}’: stopped, but its draft PR had already been opened: {url}")
+    } else {
+        format!("‘{task}’: draft PR opened: {url}")
+    }
+}
+
+/// What this instance has seen of a running stage's agent: nothing for a
+/// run another instance drives (`held` false) or an attempt with no agent
+/// tab (a foreman stage, or before its tab opens); starting until the
+/// agent reports (`seen_record`); then quiet for `idle_for`, or working.
+fn agent_watch(
+    held: bool,
+    has_tab: bool,
+    seen_record: bool,
+    idle_for: Option<Duration>,
+) -> Option<AgentWatch> {
+    if !held || !has_tab {
+        return None;
+    }
+    Some(match idle_for {
+        _ if !seen_record => AgentWatch::Starting,
+        Some(d) => AgentWatch::Quiet(d),
+        None => AgentWatch::Working,
+    })
+}
+
+/// Whether a running stage's agent can take Escape: it has reported
+/// (`seen_record`; Escape at a folder-trust prompt exits Claude Code) and
+/// no answer is being typed into it (Escape could wipe the answer's line).
+fn pause_ready(seen_record: bool, typing_answer: Option<&str>) -> bool {
+    seen_record && typing_answer.is_none()
 }
 
 /// Whether a failed run is worth a note and a notification. A run the user
@@ -1512,7 +1572,7 @@ impl HarnessWorkspace {
         }
         self.save_factory_run(run_id, cx);
         let text = correction_line(&correction_path, &result_path);
-        self.type_into_stage(run_id, text, window, cx);
+        self.type_into_stage(run_id, text, false, window, cx);
     }
 
     /// Give the stage's resumed agent the user's answer to its question,
@@ -1550,18 +1610,20 @@ impl HarnessWorkspace {
         live.typing_answer = Some(text.to_string());
         self.save_factory_run(run_id, cx);
         let line = answer_line(&answer_path, &result_path);
-        self.type_into_stage(run_id, line, window, cx);
+        self.type_into_stage(run_id, line, false, window, cx);
     }
 
     /// Type `text` into the current attempt's tab, but only once its agent
     /// is known to be running there. After an agent exits its tab falls
     /// back to a shell, which would run the line as a command; then, or
     /// with no evidence either way, the run parks instead (or, for an
-    /// answer, goes to a fresh attempt).
+    /// answer, goes to a fresh attempt). `nudge`: `text` is a nudge, already
+    /// counted on the attempt, and taken back should it not be sent.
     fn type_into_stage(
         &mut self,
         run_id: &str,
         text: String,
+        nudge: bool,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
@@ -1581,9 +1643,9 @@ impl HarnessWorkspace {
             // closes, see `gone_step`).
             let answering = live.typing_answer.is_some();
             if !self.direct_agent_alive(&cwd, tab_id, cx) {
-                self.factory_agent_gone(run_id, attempt, tab_id, Some(false), window, cx);
+                self.factory_agent_gone(run_id, attempt, tab_id, Some(false), nudge, window, cx);
             } else if answering {
-                self.factory_agent_gone(run_id, attempt, tab_id, None, window, cx);
+                self.factory_agent_gone(run_id, attempt, tab_id, None, nudge, window, cx);
             } else {
                 // A correction or nudge: as before, queued for a session
                 // that may not be there.
@@ -1604,8 +1666,10 @@ impl HarnessWorkspace {
             let _ = view.update_in(cx, |ws, window, cx| {
                 if alive == Some(true) {
                     ws.factory_typed(&run_id, attempt, tab_id);
+                    // An answer delivered lets the header offer Pause again.
+                    cx.notify();
                 } else {
-                    ws.factory_agent_gone(&run_id, attempt, tab_id, alive, window, cx);
+                    ws.factory_agent_gone(&run_id, attempt, tab_id, alive, nudge, window, cx);
                 }
             });
         })
@@ -1635,13 +1699,17 @@ impl HarnessWorkspace {
     /// The agent `type_into_stage` was about to type to is gone (`alive`
     /// `Some(false)`) or could not be checked (`None`), and the run is still
     /// on that attempt and tab: park the run, or, when the line was the
-    /// user's answer, give the answer to a fresh attempt.
+    /// user's answer, give the answer to a fresh attempt. A `nudge` that
+    /// was not sent is taken back; on a stalled run, which stays parked, a
+    /// note says why nothing happened.
+    #[allow(clippy::too_many_arguments)]
     fn factory_agent_gone(
         &mut self,
         run_id: &str,
         attempt: usize,
         tab_id: u64,
         alive: Option<bool>,
+        nudge: bool,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
@@ -1653,7 +1721,18 @@ impl HarnessWorkspace {
             return;
         };
         let answer = live.typing_answer.take();
+        if nudge {
+            take_back_nudge(&mut live.run);
+        }
         if !matches!(live.run.state, RunState::Running { .. }) {
+            if nudge {
+                let stalled = live.run.is_stalled().then(|| run_stage(&live.run));
+                self.save_factory_run(run_id, cx);
+                if let (Some(stage), Some((task, _))) = (stalled, self.factory_task(run_id)) {
+                    self.set_note(nudge_gone_note(&task, &stage, alive));
+                }
+                cx.notify();
+            }
             return;
         }
         match gone_step(answer.as_deref(), alive) {
@@ -1815,8 +1894,13 @@ impl HarnessWorkspace {
         cx: &mut Context<Self>,
     ) {
         let now = super::now_stamp();
+        let stopped = self
+            .factory
+            .runs
+            .get(run_id)
+            .is_some_and(|l| l.run.is_stopped());
         if let (Ok(Some(url)), Some((task, _))) = (&outcome, self.factory_task(run_id)) {
-            self.set_note(format!("‘{task}’: draft PR opened: {url}"));
+            self.set_note(handoff_note(&task, url, stopped));
         }
         let Some(live) = self.factory.runs.get_mut(run_id) else {
             return;
@@ -1981,6 +2065,7 @@ impl HarnessWorkspace {
             return self.apply_factory_step(run_id, step, window, cx);
         }
         let reported_before = live.seen_record;
+        let quiet_before = live.idle_since.is_some();
         if reported {
             live.launched_at = None;
             live.seen_record = true;
@@ -1989,6 +2074,10 @@ impl HarnessWorkspace {
             live.idle_since.get_or_insert_with(Instant::now);
         } else {
             live.idle_since = None;
+        }
+        // The record's activity line and the header's Pause follow these.
+        if live.seen_record != reported_before || live.idle_since.is_some() != quiet_before {
+            cx.notify();
         }
         let view = TickView {
             probed: polled.is_some(),
@@ -2024,7 +2113,7 @@ impl HarnessWorkspace {
                 live.idle_since = None;
                 self.save_factory_run(run_id, cx);
                 let text = nudge_line(&result_path, &prompt_path);
-                self.type_into_stage(run_id, text, window, cx);
+                self.type_into_stage(run_id, text, true, window, cx);
                 None
             }
             (TickDecision::Apply | TickDecision::Wait, _) => None,
@@ -2087,6 +2176,9 @@ impl HarnessWorkspace {
         cx: &mut Context<Self>,
     ) {
         if !self.has_tmux || !self.factory_actionable(run_id, cx) {
+            return;
+        }
+        if !self.factory_pause_ready(run_id) {
             return;
         }
         let Some(live) = self.factory.runs.get_mut(run_id).filter(|l| l.held()) else {
@@ -2167,13 +2259,14 @@ impl HarnessWorkspace {
         live.idle_since = None;
         self.save_factory_run(run_id, cx);
         let text = resume_line(&result_path, &prompt_path);
-        self.type_into_stage(run_id, text, window, cx);
+        self.type_into_stage(run_id, text, false, window, cx);
         cx.notify();
     }
 
     /// Nudge run `run_id`'s running or stalled stage now, as the tick does
     /// after an agent sits idle: count it, and tell the agent where its
-    /// result goes, once it is confirmed running there.
+    /// result goes, once it is confirmed running there. A nudge that does
+    /// not reach the agent is taken back (see `factory_agent_gone`).
     pub(crate) fn factory_nudge(
         &mut self,
         run_id: &str,
@@ -2196,19 +2289,31 @@ impl HarnessWorkspace {
         live.idle_since = None;
         self.save_factory_run(run_id, cx);
         let text = nudge_line(&result_path, &prompt_path);
-        self.type_into_stage(run_id, text, window, cx);
+        self.type_into_stage(run_id, text, true, window, cx);
         cx.notify();
     }
 
-    /// How long run `run_id`'s stage agent has sat idle with no result, for
-    /// a run this instance drives; `None` when it is not idle.
-    pub(crate) fn factory_quiet_for(&self, run_id: &str) -> Option<Duration> {
+    /// What this instance has seen of run `run_id`'s stage agent (see
+    /// [`agent_watch`]); `None` for a run it does not drive or a stage with
+    /// no agent tab.
+    pub(crate) fn factory_agent_watch(&self, run_id: &str) -> Option<AgentWatch> {
+        let live = self.factory.runs.get(run_id)?;
+        agent_watch(
+            live.held(),
+            live.run.current().is_some_and(|a| a.tab_id.is_some()),
+            live.seen_record,
+            live.idle_since.map(|at| at.elapsed()),
+        )
+    }
+
+    /// Whether run `run_id`'s stage agent can take a Pause's Escape now, for
+    /// a run this instance drives (see [`pause_ready`]).
+    pub(crate) fn factory_pause_ready(&self, run_id: &str) -> bool {
         self.factory
             .runs
             .get(run_id)
             .filter(|l| l.held())
-            .and_then(|l| l.idle_since)
-            .map(|at| at.elapsed())
+            .is_some_and(|l| pause_ready(l.seen_record, l.typing_answer.as_deref()))
     }
 
     /// Whether a stage's agent can be paused: pressing its key needs tmux.
@@ -2717,6 +2822,70 @@ mod tests {
         let (mut run, _) = Run::start("r2", "t1", "Add CSV export", &bp, BTreeMap::new(), "1");
         run.foreman_failed("the task's worktree is gone", "2");
         assert!(failure_alert(&run), "a real failure still alerts");
+    }
+
+    #[test]
+    fn an_undelivered_nudge_is_taken_back() {
+        let bp = Blueprint::builtin();
+        let (mut run, _) = Run::start("r1", "t1", "Add CSV export", &bp, BTreeMap::new(), "1");
+        assert!(run.nudge());
+        take_back_nudge(&mut run);
+        assert_eq!(run.current().unwrap().nudges, 0, "it never reached the agent");
+        // Never below none.
+        take_back_nudge(&mut run);
+        assert_eq!(run.current().unwrap().nudges, 0);
+        // An earlier, delivered nudge stays counted.
+        assert!(run.nudge());
+        assert!(run.nudge());
+        take_back_nudge(&mut run);
+        assert_eq!(run.current().unwrap().nudges, 1);
+    }
+
+    #[test]
+    fn a_nudge_to_a_gone_agent_says_so() {
+        assert_eq!(
+            nudge_gone_note("ui-polish", "spec", Some(false)),
+            "‘ui-polish’: the spec agent isn't running, so the nudge was not sent. Use Retry stage."
+        );
+        assert_eq!(
+            nudge_gone_note("ui-polish", "spec", None),
+            "‘ui-polish’: openOrchestra could not tell whether the spec agent is running, so the nudge was not sent."
+        );
+    }
+
+    #[test]
+    fn a_handoff_after_stop_says_the_pr_was_already_open() {
+        let url = "https://github.com/o/r/pull/7";
+        assert_eq!(
+            handoff_note("ui-polish", url, false),
+            "‘ui-polish’: draft PR opened: https://github.com/o/r/pull/7"
+        );
+        assert_eq!(
+            handoff_note("ui-polish", url, true),
+            "‘ui-polish’: stopped, but its draft PR had already been opened: https://github.com/o/r/pull/7"
+        );
+    }
+
+    #[test]
+    fn only_a_watched_agent_has_an_activity() {
+        let quiet = Duration::from_secs(12);
+        // Another instance drives the run: nothing seen here.
+        assert_eq!(agent_watch(false, true, true, Some(quiet)), None);
+        // No agent tab (a foreman stage, or before the tab opens).
+        assert_eq!(agent_watch(true, false, false, None), None);
+        // The tab opened and its agent has not reported yet.
+        assert_eq!(agent_watch(true, true, false, None), Some(AgentWatch::Starting));
+        assert_eq!(agent_watch(true, true, true, None), Some(AgentWatch::Working));
+        assert_eq!(agent_watch(true, true, true, Some(quiet)), Some(AgentWatch::Quiet(quiet)));
+    }
+
+    #[test]
+    fn pause_waits_for_the_agent_and_for_an_answer_being_typed() {
+        // Escape at a folder-trust prompt exits Claude Code.
+        assert!(!pause_ready(false, None));
+        assert!(pause_ready(true, None));
+        // Escape mid-answer can wipe the answer's line.
+        assert!(!pause_ready(true, Some("use the v2 API")));
     }
 
     #[test]

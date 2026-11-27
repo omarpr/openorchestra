@@ -1,5 +1,5 @@
 //! The Factory view's run list: every factory run, grouped under
-//! `NEEDS YOU (n)`-style headers, one row each with a state dot, the task,
+//! `Needs you (n)`-style headers, one row each with a state dot, the task,
 //! its one line, its time and its action.
 
 use ::factory::{Run, RunState};
@@ -73,7 +73,7 @@ fn list_row_line(bp: Option<&::factory::Blueprint>, run: &Run, now_secs: u64) ->
 }
 
 impl HarnessWorkspace {
-    /// The run list: every run, grouped under `NEEDS YOU (n)`-style headers.
+    /// The run list: every run, grouped under `Needs you (n)`-style headers.
     pub(super) fn render_factory_list(
         &self,
         view: &FactoryView,
@@ -321,11 +321,12 @@ impl HarnessWorkspace {
                     .min_w_0()
                     .pl(indent)
                     // Runs of several repos share the list: each says its
-                    // repo first, cut short before the line is.
+                    // repo first, at its width up to REPO_MAX_W; the line
+                    // after it is the one cut short.
                     .child(
                         div()
                             .flex()
-                            .min_w_0()
+                            .flex_none()
                             .max_w(px(REPO_MAX_W))
                             .gap_1()
                             .text_xs()

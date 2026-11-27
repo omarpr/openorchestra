@@ -303,8 +303,13 @@ impl HarnessWorkspace {
         // "finished" opens the full bubble, and so does hovering him.
         let collapsed = !view.needs_you() && !self.conductor_hovered && !dragging;
         let on_left = right + FIGURE / 2.0 < vw / 2.0;
-        // A run waiting on you takes the badge over: it names the run and opens it.
-        let waiting = self.factory_waiting_summary();
+        // A run waiting on you takes the badge over: it names the run and
+        // opens it. Only the collapsed badge shows it.
+        let waiting = if collapsed {
+            self.factory_waiting_summary()
+        } else {
+            None
+        };
         let badge = (collapsed && (view.running > 0 || waiting.is_some())).then(|| {
             let n = view.running;
             let b = div()

@@ -674,7 +674,9 @@ pub(crate) fn stage_status(run: &Run, stage: &str, now_secs: u64) -> String {
 
 /// An attempt's times for the stage record: `started 11:34pm · 5h 24m so
 /// far` while it runs, `11:34pm → 4:58am · 5h 24m` once finished (the
-/// duration is left off when a stamp does not read).
+/// duration is left off when a stamp does not read). A finished attempt
+/// from another day names its date once when it ended on the local day it
+/// started: `Nov 26, 7:12pm → 7:12pm · 21s`.
 pub(crate) fn attempt_times(a: &StageAttempt, now_secs: u64, offset_secs: i32) -> String {
     let start = display_stamp(&a.started_at, now_secs, offset_secs);
     let started = a.started_at.trim().parse::<u64>().ok();
@@ -688,7 +690,15 @@ pub(crate) fn attempt_times(a: &StageAttempt, now_secs: u64, offset_secs: i32) -
         },
         Some(end) => {
             let end_secs = end.trim().parse::<u64>().ok();
-            let end_text = display_stamp(end, now_secs, offset_secs);
+            // An attempt that ended on the local day it started names that
+            // day once, on its start.
+            let same_day = local_time(&a.started_at, offset_secs)
+                .zip(local_time(end, offset_secs))
+                .is_some_and(|(s, e)| s.date() == e.date());
+            let end_text = match local_time(end, offset_secs).filter(|_| same_day) {
+                Some(t) => t.format("%-I:%M%P").to_string(),
+                None => display_stamp(end, now_secs, offset_secs),
+            };
             match started.zip(end_secs) {
                 Some((s, e)) => format!("{start} → {end_text} · {}", elapsed_text(e.saturating_sub(s))),
                 None => format!("{start} → {end_text}"),
@@ -711,6 +721,9 @@ pub(crate) fn quiet_count(n: u32, what: &str) -> (String, bool) {
 /// What a running stage's agent is doing.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum Activity {
+    /// Its tab opened and the agent has not reported yet (it may sit at a
+    /// folder-trust prompt).
+    Starting,
     Working,
     /// Quiet for this many seconds, below [`STALL_AFTER`].
     Quiet(u64),
@@ -719,25 +732,41 @@ pub(crate) enum Activity {
     Paused,
 }
 
-/// The agent's activity while `run` is running (`quiet_for`: how long its
-/// pane has been idle, `None` when it is not); `None` otherwise.
-pub(crate) fn activity(run: &Run, quiet_for: Option<Duration>) -> Option<Activity> {
+/// What this instance has seen of a running stage's agent, from its own
+/// polling; see `HarnessWorkspace::factory_agent_watch`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum AgentWatch {
+    /// Its tab opened and the agent has not reported yet.
+    Starting,
+    /// It reported and is not idle.
+    Working,
+    /// Idle with no result for this long.
+    Quiet(Duration),
+}
+
+/// The agent's activity while `run` is running, from what this instance
+/// has seen of it (`watch`); `None` otherwise. With nothing seen (`None`:
+/// another instance drives the run, or the stage has no agent tab) only a
+/// pause shows, as it is in the run's file.
+pub(crate) fn activity(run: &Run, watch: Option<AgentWatch>) -> Option<Activity> {
     if !matches!(run.state, RunState::Running { .. }) {
         return None;
     }
     if run.paused {
         return Some(Activity::Paused);
     }
-    Some(match quiet_for {
-        None => Activity::Working,
-        Some(d) if d >= STALL_AFTER => Activity::Overdue(d.as_secs()),
-        Some(d) => Activity::Quiet(d.as_secs()),
+    Some(match watch? {
+        AgentWatch::Starting => Activity::Starting,
+        AgentWatch::Working => Activity::Working,
+        AgentWatch::Quiet(d) if d >= STALL_AFTER => Activity::Overdue(d.as_secs()),
+        AgentWatch::Quiet(d) => Activity::Quiet(d.as_secs()),
     })
 }
 
 /// [`Activity`] in words.
 pub(crate) fn activity_text(a: Activity) -> String {
     match a {
+        Activity::Starting => "Starting…".to_string(),
         Activity::Working => "Agent working".to_string(),
         Activity::Quiet(secs) => format!("Quiet for {}", elapsed_text(secs)),
         Activity::Overdue(secs) => format!("Quiet for {} — a nudge is due", elapsed_text(secs)),
@@ -1397,6 +1426,27 @@ mod tests {
     }
 
     #[test]
+    fn attempt_times_name_a_shared_day_once() {
+        let now = epoch(2026, 11, 26, 10, 0) as u64;
+        let mut a = attempt("implement", &epoch(2026, 11, 24, 19, 12).to_string(), None);
+        a.finished_at = Some((epoch(2026, 11, 24, 19, 12) + 21).to_string());
+        assert_eq!(attempt_times(&a, now, 0), "Nov 24, 7:12pm → 7:12pm · 21s");
+        // The local day decides: both ends on Nov 25 at UTC-5, though the
+        // second is Nov 26 in UTC.
+        let now = epoch(2026, 11, 26, 15, 0) as u64;
+        a.started_at = epoch(2026, 11, 26, 1, 0).to_string();
+        a.finished_at = Some(epoch(2026, 11, 26, 2, 5).to_string());
+        assert_eq!(attempt_times(&a, now, -5 * 3600), "Nov 25, 8:00pm → 9:05pm · 1h 5m");
+        // One UTC day, two local ones: both dates stay.
+        a.started_at = epoch(2026, 11, 25, 3, 0).to_string();
+        a.finished_at = Some(epoch(2026, 11, 25, 6, 0).to_string());
+        assert_eq!(
+            attempt_times(&a, now, -5 * 3600),
+            "Nov 24, 10:00pm → Nov 25, 1:00am · 3h 0m"
+        );
+    }
+
+    #[test]
     fn quiet_count_dims_zero() {
         assert_eq!(quiet_count(0, "correction"), ("no corrections".to_string(), false));
         assert_eq!(quiet_count(1, "nudge"), ("1 nudge".to_string(), true));
@@ -1405,15 +1455,26 @@ mod tests {
 
     #[test]
     fn activity_states() {
+        let quiet = |secs| Some(AgentWatch::Quiet(Duration::from_secs(secs)));
         let mut r = run("r", "1", running("implement"));
-        assert_eq!(activity(&r, None), Some(Activity::Working));
-        assert_eq!(activity(&r, Some(Duration::from_secs(12))), Some(Activity::Quiet(12)));
-        assert_eq!(activity(&r, Some(Duration::from_secs(180))), Some(Activity::Overdue(180)));
-        assert_eq!(activity(&r, Some(STALL_AFTER)), Some(Activity::Overdue(45)));
-        r.paused = true;
-        assert_eq!(activity(&r, Some(Duration::from_secs(180))), Some(Activity::Paused));
-        let r = run("r", "1", RunState::Completed);
+        assert_eq!(activity(&r, Some(AgentWatch::Working)), Some(Activity::Working));
+        assert_eq!(activity(&r, Some(AgentWatch::Starting)), Some(Activity::Starting));
+        assert_eq!(activity(&r, quiet(12)), Some(Activity::Quiet(12)));
+        assert_eq!(activity(&r, quiet(180)), Some(Activity::Overdue(180)));
+        assert_eq!(
+            activity(&r, Some(AgentWatch::Quiet(STALL_AFTER))),
+            Some(Activity::Overdue(45))
+        );
+        // Nothing seen here (another instance drives it, or no agent tab):
+        // no claim about the agent.
         assert_eq!(activity(&r, None), None);
+        r.paused = true;
+        assert_eq!(activity(&r, quiet(180)), Some(Activity::Paused));
+        // A pause is in run.json, so it shows wherever the run is driven.
+        assert_eq!(activity(&r, None), Some(Activity::Paused));
+        let r = run("r", "1", RunState::Completed);
+        assert_eq!(activity(&r, Some(AgentWatch::Working)), None);
+        assert_eq!(activity_text(Activity::Starting), "Starting…");
         assert_eq!(activity_text(Activity::Working), "Agent working");
         assert_eq!(activity_text(Activity::Quiet(12)), "Quiet for 12s");
         assert_eq!(activity_text(Activity::Overdue(180)), "Quiet for 3m — a nudge is due");

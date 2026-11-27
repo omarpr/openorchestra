@@ -15,7 +15,9 @@
 use std::collections::{HashMap, HashSet};
 use std::time::Duration;
 
-use ::factory::{Blueprint, OpenQuestion, ReviewAnswer, Run, RunState, layout, reruns_for};
+use ::factory::{
+    Blueprint, OpenQuestion, ReviewAnswer, Run, RunState, StallCause, layout, reruns_for,
+};
 
 use super::super::*;
 use super::factory_graph::{
@@ -382,10 +384,12 @@ fn state_pill(run: &Run) -> String {
 /// this instance may act on it).
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 struct HeaderControls {
-    /// While the stage runs, or the run stalled waiting for a result, and
-    /// its attempt has a tab.
+    /// While the stage runs and is not paused and its attempt has a tab, or
+    /// the run stalled because its agent went quiet without a result and
+    /// that tab is still open.
     nudge: bool,
-    /// While the stage runs, is not paused and its attempt has a tab.
+    /// While the stage runs, is not paused, its attempt has a tab and its
+    /// agent can take Escape (see [`StageFacts::pause_ready`]).
     pause: bool,
     /// While paused.
     resume: bool,
@@ -402,20 +406,42 @@ impl HeaderControls {
     }
 }
 
+/// What the workspace knows of a run's current attempt beyond its run.json,
+/// for [`header_controls`].
+#[derive(Debug, Clone, Copy, Default)]
+struct StageFacts {
+    /// The attempt's tab is open in the task's member pane.
+    tab_open: bool,
+    /// Its agent has reported and no answer is being typed into it, so a
+    /// Pause's Escape lands on the agent: never on a folder-trust prompt
+    /// (which it would exit) or on an answer's line (which it could wipe).
+    pause_ready: bool,
+}
+
 /// Whether the run header shows its ⋯ menu for `run`: this instance moves
 /// it on (`acts`: it drives the task's newest run) and the menu has an item.
 fn menu_offered(run: &Run, acts: bool) -> bool {
-    acts && header_controls(run).menu()
+    acts && header_controls(run, StageFacts::default()).menu()
 }
 
-fn header_controls(run: &Run) -> HeaderControls {
+/// Whether `run` is parked because its agent stopped without writing its
+/// result ([`StallCause::NoResult`]): its agent is still there to nudge,
+/// unlike one that exited, never started or lost its tab.
+fn stalled_without_result(run: &Run) -> bool {
+    run.is_stalled()
+        && matches!(&run.state, RunState::NeedsYou { stage, question }
+            if *question == StallCause::NoResult.question(stage))
+}
+
+fn header_controls(run: &Run, facts: StageFacts) -> HeaderControls {
     let running = matches!(run.state, RunState::Running { .. });
     // Nudge and Pause reach the agent through its tab: none for a foreman
     // stage, or before the stage's tab opens.
     let tab = run.current().is_some_and(|a| a.tab_id.is_some());
     HeaderControls {
-        nudge: tab && ((running && !run.paused) || run.is_stalled()),
-        pause: tab && running && !run.paused,
+        nudge: tab
+            && ((running && !run.paused) || (stalled_without_result(run) && facts.tab_open)),
+        pause: tab && running && !run.paused && facts.pause_ready,
         resume: running && run.paused,
         retry: matches!(run.state, RunState::NeedsYou { .. } | RunState::Failed { .. }),
         stop: run.is_active(),
@@ -450,7 +476,6 @@ pub(super) fn board_entry<'a>(board: &'a [BoardEntry], run_id: &str) -> Option<&
     board.iter().find(|e| e.run.id == run_id)
 }
 
-/// The run the list shows first: the top row of its first group.
 /// Whether choosing `next` in a view showing `current` rebuilds the view's
 /// state. Choosing the run already chosen leaves it, and its restored
 /// answers, alone.
@@ -458,6 +483,7 @@ fn should_choose(current: Option<&str>, next: Option<&str>) -> bool {
     current != next
 }
 
+/// The run the list shows first: the top row of its first group.
 fn first_listed(board: &[BoardEntry]) -> Option<String> {
     grouped(board)
         .first()
@@ -1543,18 +1569,21 @@ impl HarnessWorkspace {
         }
         let mut out = Vec::new();
         // The current attempt's tab in the task's member pane, while it is
-        // open, as the record's Tab button finds it. A foreman attempt never
-        // had one, and gets no button.
-        if let Some(tab_id) = e.run.current().and_then(|a| a.tab_id) {
-            let open = self
-                .task_store
+        // open, as the record's Open terminal button finds it. A foreman
+        // attempt never had one, and gets no button.
+        let tab_id = e.run.current().and_then(|a| a.tab_id);
+        let open = tab_id.and_then(|tab_id| {
+            self.task_store
                 .get(&e.task_id)
                 .and_then(|t| t.members.first())
                 .map(|m| m.worktree_id.clone())
                 .filter(|worktree_id| {
                     let key = a2a_broker::task_member_pane_key(&e.task_id, worktree_id);
                     self.factory_tab_open(&key, tab_id)
-                });
+                })
+        });
+        let tab_open = open.is_some();
+        if let Some(tab_id) = tab_id {
             let button = match open {
                 Some(worktree_id) => {
                     let task_id = e.task_id.clone();
@@ -1571,7 +1600,11 @@ impl HarnessWorkspace {
         if !e.newest {
             return out;
         }
-        let controls = header_controls(&e.run);
+        let facts = StageFacts {
+            tab_open,
+            pause_ready: self.factory_pause_ready(&run_id),
+        };
+        let controls = header_controls(&e.run, facts);
         if controls.nudge {
             let id = run_id.clone();
             out.push(
@@ -2155,9 +2188,13 @@ mod tests {
     #[test]
     fn the_header_offers_the_controls_the_state_takes() {
         let none = HeaderControls::default();
+        let here = StageFacts {
+            tab_open: true,
+            pause_ready: true,
+        };
         let run = in_state(running("implement"));
         assert_eq!(
-            header_controls(&run),
+            header_controls(&run, here),
             HeaderControls {
                 nudge: true,
                 pause: true,
@@ -2168,7 +2205,7 @@ mod tests {
         let mut paused = run.clone();
         paused.paused = true;
         assert_eq!(
-            header_controls(&paused),
+            header_controls(&paused, here),
             HeaderControls {
                 resume: true,
                 stop: true,
@@ -2178,7 +2215,7 @@ mod tests {
         let mut stalled = run.clone();
         stalled.stalled(::factory::StallCause::NoResult, "2");
         assert_eq!(
-            header_controls(&stalled),
+            header_controls(&stalled, here),
             HeaderControls {
                 nudge: true,
                 retry: true,
@@ -2187,7 +2224,7 @@ mod tests {
             }
         );
         assert_eq!(
-            header_controls(&waiting("a")),
+            header_controls(&waiting("a"), here),
             HeaderControls {
                 stop: true,
                 ..none
@@ -2196,23 +2233,69 @@ mod tests {
         let mut stopped = run.clone();
         stopped.stop("2");
         assert_eq!(
-            header_controls(&stopped),
+            header_controls(&stopped, here),
             HeaderControls {
                 retry: true,
                 ..none
             }
         );
-        assert_eq!(header_controls(&in_state(RunState::Completed)), none);
+        assert_eq!(header_controls(&in_state(RunState::Completed), here), none);
         // No tab to reach the agent through: no Nudge or Pause.
         let mut tabless = run.clone();
         tabless.current_mut().unwrap().tab_id = None;
         assert_eq!(
-            header_controls(&tabless),
+            header_controls(&tabless, here),
             HeaderControls {
                 stop: true,
                 ..none
             }
         );
+    }
+
+    #[test]
+    fn a_stall_offers_nudge_only_when_the_agent_went_quiet_in_an_open_tab() {
+        let here = StageFacts {
+            tab_open: true,
+            pause_ready: true,
+        };
+        let stalled = |cause| {
+            let mut run = in_state(running("implement"));
+            run.stalled(cause, "2");
+            run
+        };
+        let no_result = stalled(::factory::StallCause::NoResult);
+        assert!(header_controls(&no_result, here).nudge);
+        // Its tab was closed since: nothing to type into.
+        let closed = StageFacts {
+            tab_open: false,
+            ..here
+        };
+        assert!(!header_controls(&no_result, closed).nudge);
+        // The agent is gone, or may sit at a folder-trust prompt that the
+        // line and Enter would answer: Retry, not Nudge.
+        for cause in [
+            ::factory::StallCause::Exited,
+            ::factory::StallCause::TabClosed,
+            ::factory::StallCause::NotStarted,
+            ::factory::StallCause::Unreachable,
+        ] {
+            let c = header_controls(&stalled(cause), here);
+            assert!(!c.nudge, "{cause:?}");
+            assert!(c.retry, "{cause:?}");
+        }
+        // A running stage keeps Nudge whatever the pane says.
+        assert!(header_controls(&in_state(running("implement")), closed).nudge);
+    }
+
+    #[test]
+    fn pause_is_offered_only_when_the_agent_can_take_escape() {
+        let not_ready = StageFacts {
+            tab_open: true,
+            pause_ready: false,
+        };
+        let c = header_controls(&in_state(running("implement")), not_ready);
+        assert!(!c.pause, "before the agent reports, or while an answer is typed");
+        assert!(c.nudge && c.stop, "the rest stays");
     }
 
     #[test]

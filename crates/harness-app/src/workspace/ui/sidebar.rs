@@ -49,9 +49,6 @@ impl SidebarSection {
 /// itself, leaving PROJECTS room however many tasks there are.
 const TASKS_MAX_SHARE: f32 = 0.3;
 
-/// The share of the sidebar TASKS is capped at, or `None` for no cap. With
-/// PROJECTS collapsed there is nothing to leave room for, so TASKS may use
-/// the free space (it still shrinks and scrolls to what is actually left).
 /// The Factories entry's accessible label: its name, how many runs need the
 /// user, and the one-line summary, each only when there is something to say.
 fn factory_entry_label(need_you: usize, line: &str) -> String {
@@ -63,6 +60,9 @@ fn factory_entry_label(need_you: usize, line: &str) -> String {
     }
 }
 
+/// The share of the sidebar TASKS is capped at, or `None` for no cap. With
+/// PROJECTS collapsed there is nothing to leave room for, so TASKS may use
+/// the free space (it still shrinks and scrolls to what is actually left).
 fn tasks_max_share(projects_collapsed: bool) -> Option<f32> {
     (!projects_collapsed).then_some(TASKS_MAX_SHARE)
 }
@@ -382,7 +382,7 @@ impl HarnessWorkspace {
         self.with_reorder_button(hx, ReorderList::Tasks, self.data.tasks.len(), add, cx)
     }
 
-    /// The Factory entry under STATS: opens the Factory view, and is drawn
+    /// The sidebar's Factories entry: opens the Factory view, and is drawn
     /// selected while it is open. An amber "N need you" pill when any run
     /// waits on you, and a second line such as "1 running · 4 done today".
     fn render_factory_entry(&self, hx: &HarnessTheme, cx: &mut Context<Self>) -> impl IntoElement {
