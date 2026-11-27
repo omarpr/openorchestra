@@ -461,12 +461,12 @@ mod tests {
 
     #[test]
     fn tail_lines_keeps_at_most_the_last_20_kb() {
-        // Few lines, but long ones: the end is kept, cut on a character.
-        let long = format!("{}\n{}\nend", "x".repeat(30_000), "é".repeat(10_000));
+        // Few lines, but long ones: the end is kept. 30,003 bytes, so the
+        // 20 KB mark falls inside an `é`, and the cut moves past it.
+        let long = format!("{}\nen", "é".repeat(15_000));
         let tail = tail_lines(&long, 200);
-        assert!(tail.len() <= LOG_TAIL_BYTES, "{}", tail.len());
-        assert!(tail.len() > LOG_TAIL_BYTES - 4, "{}", tail.len());
-        assert!(tail.ends_with("é\nend"));
+        assert_eq!(tail.len(), LOG_TAIL_BYTES - 1);
+        assert!(tail.ends_with("é\nen"));
         assert!(long.ends_with(&tail));
         // A short log is untouched.
         assert_eq!(tail_lines("é\nb", 200), "é\nb");
