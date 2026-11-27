@@ -712,3 +712,9 @@ Not for a subagent. The controller runs it from the desktop app session.
   7. Stage tab titles, ✓ on finished tabs, no waiting pill held by finished tabs, chips on the task row.
   8. Also retry `test4` (M1's leftover) to confirm the M1 handoff opens its PR.
 - [ ] **Step 4:** Record the outcome and any follow-ups at the end of this plan, as M1 did; commit (`docs(factory): record M2 outcome and follow-ups in the plan`).
+
+---
+
+## Follow-ups
+
+- M1's selected-tab change in a background pane (active 11 → 12 in run 4) is still unexplained. Task 11 ruled out the attach path: `open_agent_tab_at` has passed `activate: false` since fab7321, which predates the live runs. It also ruled out `shows_new_tab`, which found no dangling `active` in a live pane. It did find that restoring a pane rebuilt editor, chat and diff tabs under fresh ids and lost a saved active tab among them; that is fixed in d7db2dc. That fix gives N → N+1 only when the pane has no live agent tab, so it does not account for run 4's later stages. Watch for it in the Task 12 live runs.
