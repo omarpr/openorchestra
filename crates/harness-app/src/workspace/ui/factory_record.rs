@@ -315,7 +315,7 @@ impl HarnessWorkspace {
         };
         let buttons = div().flex().justify_end().gap_2();
         let controls = match (&e.run.state, action) {
-            (RunState::AwaitingApproval { .. }, RowAction::Approve) => {
+            (RunState::AwaitingApproval { .. }, RowAction::Approve | RowAction::Review) => {
                 let note = !empty(&view.feedback, cx);
                 let answers = view.answers.as_ref().filter(|a| a.run_id() == run_id);
                 let matched = answers.is_none_or(|a| a.matched(cx));

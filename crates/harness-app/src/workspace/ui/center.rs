@@ -241,6 +241,9 @@ impl HarnessWorkspace {
                     ws.factory_approve(&run_id, window, cx);
                 }),
             )),
+            FactoryBarAction::Review => Some(button("factory-review", "Review", true).on_click(
+                cx.listener(move |ws, _, window, cx| ws.open_factory_review(&run_id, window, cx)),
+            )),
             FactoryBarAction::Retry => Some(button("factory-retry", "Retry", false).on_click(
                 cx.listener(move |ws, _, window, cx| ws.factory_retry(&run_id, window, cx)),
             )),

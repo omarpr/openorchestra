@@ -7,7 +7,7 @@
 use super::*;
 
 use ::factory::{Blueprint, ResultProbe, ReviewAnswer, Run, RunState, StallCause, Step};
-use super::factory_board::{attempt_tab_finished, stage_tab_title};
+use super::factory_board::{attempt_tab_finished, has_open_questions, stage_tab_title};
 use forge::Forge;
 use std::collections::BTreeMap;
 use std::time::Instant;
@@ -570,6 +570,9 @@ pub(crate) enum FactoryBarAction {
     /// The agent asked a question: open the Factory view on the run, its
     /// answer box focused.
     Answer,
+    /// The stage awaits approval with open questions: open the Factory view
+    /// on the run's stage record, where they are answered.
+    Review,
 }
 
 /// The run bar's one line and its button; `None` for a completed run,
@@ -594,7 +597,11 @@ fn factory_bar_state(run: &Run) -> Option<(String, FactoryBarAction)> {
         }
         RunState::AwaitingApproval { stage } => (
             format!("Factory: {stage} is ready for approval"),
-            FactoryBarAction::Approve,
+            if has_open_questions(run) {
+                FactoryBarAction::Review
+            } else {
+                FactoryBarAction::Approve
+            },
         ),
         RunState::NeedsYou { stage, question } => (
             format!("Factory: {stage} needs you: {}", one_line(question)),
@@ -2236,6 +2243,33 @@ mod tests {
         );
         run.state = RunState::Completed;
         assert_eq!(factory_bar_text(&run, false), None);
+    }
+
+    #[test]
+    fn bar_offers_review_for_a_stage_waiting_with_open_questions() {
+        let bp = ::factory::Blueprint::builtin();
+        let (mut run, _) = ::factory::Run::start("r1", "t1", "Add CSV export", &bp, BTreeMap::new(), "1");
+        run.state = RunState::AwaitingApproval {
+            stage: "triage".into(),
+        };
+        let with = |questions: &str| ::factory::StageResult::Done {
+            next: Some("spec".into()),
+            outputs: BTreeMap::from([(
+                "open_questions".to_string(),
+                serde_json::json!(questions),
+            )]),
+        };
+        run.current_mut().unwrap().result = Some(with(r#"[{"question":"Which?"}]"#));
+        assert_eq!(
+            factory_bar_text(&run, true),
+            Some((
+                "Factory: triage is ready for approval".to_string(),
+                FactoryBarAction::Review
+            ))
+        );
+        assert_eq!(factory_bar_text(&run, false).unwrap().1, FactoryBarAction::None);
+        run.current_mut().unwrap().result = Some(with("[]"));
+        assert_eq!(factory_bar_text(&run, true).unwrap().1, FactoryBarAction::Approve);
     }
 
     #[test]

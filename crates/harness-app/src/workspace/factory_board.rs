@@ -270,6 +270,21 @@ pub(crate) enum RowAction {
     Approve,
     Retry,
     Answer,
+    /// The stage awaits approval with open questions: show its record,
+    /// where they are answered.
+    Review,
+}
+
+/// Whether `run`'s current attempt is done with a non-empty, parseable
+/// `open_questions` output, which the stage record answers before approval.
+pub(crate) fn has_open_questions(run: &Run) -> bool {
+    match run.current().and_then(|a| a.result.as_ref()) {
+        Some(StageResult::Done { outputs, .. }) => outputs
+            .get(OPEN_QUESTIONS)
+            .and_then(::factory::parse_open_questions)
+            .is_some_and(|q| !q.is_empty()),
+        _ => false,
+    }
 }
 
 /// The row's one action. `held`: this instance holds the run's lease, or
@@ -280,6 +295,7 @@ pub(crate) fn row_action(run: &Run, held: bool, newest: bool) -> RowAction {
         return RowAction::None;
     }
     match &run.state {
+        RunState::AwaitingApproval { .. } if has_open_questions(run) => RowAction::Review,
         RunState::AwaitingApproval { .. } => RowAction::Approve,
         RunState::NeedsYou { .. } if run.is_asking() => RowAction::Answer,
         RunState::NeedsYou { .. } | RunState::Failed { .. } => RowAction::Retry,
@@ -752,6 +768,31 @@ mod tests {
         );
         assert_eq!(row_action(&failed, true, true), RowAction::Retry);
         assert_eq!(row_action(&run("r", "1", running("spec")), true, true), RowAction::None);
+    }
+
+    const ONE_QUESTION: &str = r#"[{"question":"Which menu?","options":["View","File"],"recommended":"View"}]"#;
+
+    #[test]
+    fn has_open_questions_only_for_a_nonempty_parseable_list() {
+        assert!(!has_open_questions(&waiting_spec(&[("spec_path", "a")])));
+        assert!(!has_open_questions(&waiting_spec(&[("open_questions", "[]")])));
+        assert!(!has_open_questions(&waiting_spec(&[("open_questions", "Which menu?")])));
+        assert!(has_open_questions(&waiting_spec(&[("open_questions", ONE_QUESTION)])));
+        // No attempt, or one with no result.
+        assert!(!has_open_questions(&run("r", "1", running("spec"))));
+        let mut r = run("r", "1", running("spec"));
+        r.attempts.push(attempt("spec", "1", None));
+        assert!(!has_open_questions(&r));
+    }
+
+    #[test]
+    fn a_waiting_stage_with_open_questions_offers_review_not_approve() {
+        let r = waiting_spec(&[("open_questions", ONE_QUESTION)]);
+        assert_eq!(row_action(&r, true, true), RowAction::Review);
+        assert_eq!(row_action(&r, false, true), RowAction::None);
+        assert_eq!(row_action(&r, true, false), RowAction::None);
+        let r = waiting_spec(&[("open_questions", "[]")]);
+        assert_eq!(row_action(&r, true, true), RowAction::Approve);
     }
 
     fn epoch(y: i32, m: u32, d: u32, h: u32, min: u32) -> i64 {

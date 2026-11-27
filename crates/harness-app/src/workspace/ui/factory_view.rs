@@ -371,6 +371,26 @@ impl HarnessWorkspace {
         cx.notify();
     }
 
+    /// **Review**: open the view on run `run_id` with the record of the
+    /// stage it waits at showing, to answer its open questions there.
+    pub(crate) fn open_factory_review(
+        &mut self,
+        run_id: &str,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.open_factory_view(Some(run_id), false, window, cx);
+        let board = &self.factory_board;
+        if let Some(view) = self.factory_view.as_mut()
+            && view.chosen.as_deref() == Some(run_id)
+        {
+            view.open_stage = board_entry(board, run_id)
+                .map(|e| run_stage(&e.run))
+                .filter(|stage| !stage.is_empty());
+            cx.notify();
+        }
+    }
+
     // Every way out so far selects a task or project, and `select` closes
     // the view itself; this is for leaving it without moving anywhere.
     #[allow(dead_code)]
@@ -943,6 +963,13 @@ impl HarnessWorkspace {
                 cx.listener(move |ws, _, window, cx| {
                     cx.stop_propagation();
                     ws.factory_approve_from_view(&act_id, window, cx);
+                }),
+            )),
+            // The questions are answered in the record, so this shows it.
+            RowAction::Review => Some(fv_button(id("review"), "Review", true, true, hx).on_click(
+                cx.listener(move |ws, _, window, cx| {
+                    cx.stop_propagation();
+                    ws.open_factory_review(&act_id, window, cx);
                 }),
             )),
             RowAction::Retry => Some(
