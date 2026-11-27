@@ -16,12 +16,29 @@ use crate::workspace::factory_board::{
     pr_url, result_text,
 };
 
-/// The most an expanded part shows before it scrolls.
-const EXPANDED_MAX_H: f32 = 240.0;
-/// The lines an expanded part shows before it scrolls, within
-/// [`EXPANDED_MAX_H`]: an auto-height editor's line is about 22 px
-/// (0.875 rem at the buffer's line height).
+/// The lines an expanded part shows before it scrolls.
 const EXPANDED_MAX_LINES: usize = 10;
+/// The lines a review value shows before it scrolls.
+pub(super) const REVIEW_MAX_LINES: usize = 12;
+/// An auto-height editor's line (0.875 rem at the buffer's line height).
+const EDITOR_LINE_H: f32 = 22.0;
+/// A value box's padding and border around its editor.
+const VALUE_BOX_CHROME_H: f32 = 10.0;
+
+/// A bordered, read-only box for `editor`, tall enough for `lines` lines.
+fn value_box(editor: Entity<Editor>, lines: usize, hx: &HarnessTheme) -> gpui::Div {
+    div()
+        .max_h(px(lines as f32 * EDITOR_LINE_H + VALUE_BOX_CHROME_H))
+        .overflow_hidden()
+        .px_2()
+        .py_1()
+        .rounded_md()
+        .border_1()
+        .border_color(hx.border)
+        .bg(hx.bg0)
+        .text_xs()
+        .child(editor)
+}
 
 fn counted(n: u32, what: &str) -> String {
     if n == 1 {
@@ -246,20 +263,7 @@ impl HarnessWorkspace {
                         b.set_text(text, cx);
                     });
                 }
-                Some(
-                    div()
-                        .ml_4()
-                        .max_h(px(EXPANDED_MAX_H))
-                        .overflow_hidden()
-                        .px_2()
-                        .py_1()
-                        .rounded_md()
-                        .border_1()
-                        .border_color(hx.border)
-                        .bg(hx.bg0)
-                        .text_xs()
-                        .child(editor.clone()),
-                )
+                Some(value_box(editor.clone(), EXPANDED_MAX_LINES, hx).ml_4())
             });
         div()
             .flex()
@@ -391,17 +395,7 @@ impl HarnessWorkspace {
                 }))
             });
             let value = match review.editors.get(i).cloned().flatten() {
-                Some(editor) => div()
-                    .max_h(px(EXPANDED_MAX_H))
-                    .overflow_hidden()
-                    .px_2()
-                    .py_1()
-                    .rounded_md()
-                    .border_1()
-                    .border_color(hx.border)
-                    .bg(hx.bg0)
-                    .text_xs()
-                    .child(editor),
+                Some(editor) => value_box(editor, REVIEW_MAX_LINES, hx),
                 None => div()
                     .px_2()
                     .py_1()

@@ -35,9 +35,6 @@ const BOARD_REFRESH: Duration = Duration::from_secs(5);
 /// The run list's width; the run's graph and record take the rest.
 const LIST_W: f32 = 250.0;
 
-/// The lines a review value shows before it scrolls.
-const REVIEW_MAX_LINES: usize = 12;
-
 /// The space around the graph.
 const GRAPH_PAD: f32 = 10.0;
 
@@ -218,7 +215,7 @@ impl ReviewView {
 /// A read-only, selectable box showing `text`.
 fn review_editor(text: &str, window: &mut Window, cx: &mut App) -> Entity<Editor> {
     cx.new(|cx| {
-        let mut e = Editor::auto_height(1, REVIEW_MAX_LINES, window, cx);
+        let mut e = Editor::auto_height(1, super::factory_record::REVIEW_MAX_LINES, window, cx);
         e.set_read_only(true);
         e.set_soft_wrap();
         e.set_text(text, window, cx);
@@ -490,7 +487,7 @@ impl HarnessWorkspace {
             // No window to make the boxes in (a save path, the timer): do it
             // as soon as the current update is over.
             cx.defer(|cx| {
-                if let Some(handle) = cx.active_window().and_then(|w| w.downcast::<HarnessWorkspace>()) {
+                if let Some(handle) = cx.windows().into_iter().find_map(|w| w.downcast::<HarnessWorkspace>()) {
                     let _ = handle.update(cx, |ws, window, cx| {
                         ws.sync_factory_view(Some(window), cx);
                         cx.notify();

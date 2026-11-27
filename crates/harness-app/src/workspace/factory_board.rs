@@ -194,7 +194,8 @@ pub(crate) fn review_brief(
             let value = outputs
                 .and_then(|o| o.get(&field.name))
                 .filter(|v| !v.is_null())
-                .map(::factory::value_text);
+                .map(::factory::value_text)
+                .filter(|v| !v.trim().is_empty());
             let path = value
                 .as_deref()
                 .and_then(|v| worktree.and_then(|w| file_in_worktree(w, v.trim())));
@@ -227,13 +228,19 @@ pub(crate) fn review_brief(
 /// file that stays inside `worktree` (symlinks resolved).
 fn file_in_worktree(worktree: &Path, value: &str) -> Option<String> {
     use std::path::Component;
-    let rel = Path::new(value);
-    if value.is_empty() || !rel.components().all(|c| matches!(c, Component::Normal(_))) {
+    // A leading `./` is only a way of writing the same relative path.
+    let rel: std::path::PathBuf = Path::new(value)
+        .components()
+        .filter(|c| !matches!(c, Component::CurDir))
+        .collect();
+    if rel.as_os_str().is_empty()
+        || !rel.components().all(|c| matches!(c, Component::Normal(_)))
+    {
         return None;
     }
-    let file = worktree.join(rel).canonicalize().ok()?;
+    let file = worktree.join(&rel).canonicalize().ok()?;
     (file.is_file() && file.starts_with(worktree.canonicalize().ok()?))
-        .then(|| value.to_string())
+        .then(|| rel.to_string_lossy().into_owned())
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -970,6 +977,41 @@ mod tests {
         assert_eq!(review_brief(&bp, &r, Some(&wt)).unwrap().items[0].path, None);
         // No worktree: nothing can be opened.
         assert_eq!(review_brief(&bp, &r, None).unwrap().items[0].path, None);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn review_brief_refuses_a_symlink_out_of_the_worktree() {
+        let dir = tempfile::tempdir().unwrap();
+        let wt = dir.path().join("wt");
+        std::fs::create_dir_all(&wt).unwrap();
+        std::fs::write(dir.path().join("outside.md"), "x").unwrap();
+        std::os::unix::fs::symlink(dir.path().join("outside.md"), wt.join("link.md")).unwrap();
+        let r = waiting_spec(&[("spec_path", "link.md")]);
+        let b = review_brief(&Blueprint::builtin(), &r, Some(&wt)).unwrap();
+        assert_eq!(b.items[0].path, None);
+    }
+
+    #[test]
+    fn review_brief_accepts_dot_slash_and_blank_means_not_given() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(dir.path().join("x.md"), "s").unwrap();
+        let r = waiting_spec(&[("spec_path", "./x.md"), ("decisions", "  ")]);
+        let b = review_brief(&Blueprint::builtin(), &r, Some(dir.path())).unwrap();
+        assert_eq!(b.items[0].path.as_deref(), Some("x.md"));
+        assert_eq!(b.items[1].value, None);
+    }
+
+    #[test]
+    fn review_brief_with_no_next_stage_finishes_the_run() {
+        let mut r = waiting_spec(&[]);
+        r.attempts[0].result = Some(StageResult::Done {
+            next: None,
+            outputs: BTreeMap::new(),
+        });
+        let b = review_brief(&Blueprint::builtin(), &r, None).unwrap();
+        assert!(b.actions.contains("Approve finishes the run;"));
+        assert_eq!(b.moves_on_when, None);
     }
 
     #[test]
