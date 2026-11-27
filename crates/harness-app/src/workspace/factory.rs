@@ -2364,6 +2364,7 @@ impl HarnessWorkspace {
                 self.finish_factory_job(run_id, None, Ok(outputs), window, cx);
             }
             DeliverPlan::MarkReady(url) => {
+                let attempts = live.run.attempts.len();
                 let repo_root = self.factory_repo_root(run_id);
                 let run_id = run_id.to_string();
                 cx.spawn_in(window, async move |view, cx| {
@@ -2376,10 +2377,15 @@ impl HarnessWorkspace {
                         })
                         .await;
                     view.update_in(cx, |ws, window, cx| {
+                        if result.is_ok()
+                            && let Some(root) = &repo_root
+                        {
+                            ws.refresh_forge_repo(root);
+                        }
+                        if !ws.factory_on_attempts(&run_id, attempts) {
+                            return;
+                        }
                         let result = result.map(|()| {
-                            if let Some(root) = &repo_root {
-                                ws.refresh_forge_repo(root);
-                            }
                             ws.set_note(format!("‘{task}’: PR marked ready for review: {url}"));
                             BTreeMap::from([("pr_url".to_string(), serde_json::json!(url))])
                         });
@@ -2420,6 +2426,7 @@ impl HarnessWorkspace {
             return;
         };
         let cwd = live.cwd.clone();
+        let attempts = live.run.attempts.len();
         let repo_root = self.factory_repo_root(run_id);
         let run_id = run_id.to_string();
         cx.spawn_in(window, async move |view, cx| {
@@ -2437,6 +2444,11 @@ impl HarnessWorkspace {
             view.update_in(cx, |ws, window, cx| {
                 if let (true, Some(root)) = (result.is_ok(), &repo_root) {
                     ws.refresh_forge_repo(root);
+                }
+                // Stopped and retried meanwhile: the new attempt has its own
+                // push, and this result must not end a later stage.
+                if !ws.factory_on_attempts(&run_id, attempts) {
+                    return;
                 }
                 ws.finish_factory_handoff(&run_id, result.map(Some), window, cx);
             })
@@ -2563,6 +2575,16 @@ impl HarnessWorkspace {
             }
         })
         .detach();
+    }
+
+    /// Whether `run_id` still has the `attempts` it had when an app job
+    /// started: a Stop and Retry meanwhile began a new attempt, which the
+    /// job's late result must not end.
+    fn factory_on_attempts(&self, run_id: &str, attempts: usize) -> bool {
+        self.factory
+            .runs
+            .get(run_id)
+            .is_some_and(|l| l.run.attempts.len() == attempts)
     }
 
     /// Whether `run_id` is still running the `watch_ci` attempt a watcher
