@@ -5,7 +5,7 @@
 use std::collections::{BTreeMap, VecDeque};
 use std::path::Path;
 
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 
 /// The terminal route target: a run that routes here is finished.
 pub const END: &str = "end";
@@ -60,6 +60,9 @@ pub enum BlueprintError {
         path: String,
         error: String,
     },
+    /// A stage name outside `[A-Za-z0-9_-]+`, or the reserved `end`. Stage
+    /// names become folder names, so they must not carry path separators.
+    BadStageName(String),
 }
 
 impl std::fmt::Display for BlueprintError {
@@ -80,18 +83,22 @@ impl std::fmt::Display for BlueprintError {
             BlueprintError::Prompt { stage, path, error } => {
                 write!(f, "stage {stage:?} prompt file {path:?}: {error}")
             }
+            BlueprintError::BadStageName(n) => write!(
+                f,
+                "stage name {n:?} must be letters, digits, `-` or `_` and not `end`"
+            ),
         }
     }
 }
 
 impl std::error::Error for BlueprintError {}
 
-#[derive(Deserialize)]
+#[derive(Deserialize, Serialize)]
 struct RawFile {
     blueprint: RawBlueprint,
 }
 
-#[derive(Deserialize)]
+#[derive(Deserialize, Serialize)]
 struct RawBlueprint {
     #[serde(default = "default_name")]
     name: String,
@@ -101,41 +108,44 @@ struct RawBlueprint {
     stages: BTreeMap<String, RawStage>,
 }
 
-#[derive(Deserialize)]
+#[derive(Deserialize, Serialize)]
 struct RawStart {
     to: String,
 }
 
-#[derive(Deserialize)]
+#[derive(Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 struct RawStage {
     worker: Option<String>,
     #[serde(default)]
     approval: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
     inputs: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     outputs: Option<String>,
     prompt: Option<RawPrompt>,
     to: Option<RawTo>,
 }
 
-#[derive(Deserialize)]
+#[derive(Deserialize, Serialize)]
 #[serde(untagged)]
 enum RawPrompt {
     Text(String),
     File { file: String },
 }
 
-#[derive(Deserialize)]
+#[derive(Deserialize, Serialize)]
 #[serde(untagged)]
 enum RawTo {
     One(String),
     Many(Vec<RawRoute>),
 }
 
-#[derive(Deserialize)]
+#[derive(Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 struct RawRoute {
     stage: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
     when: Option<String>,
 }
 
@@ -177,6 +187,24 @@ fn parse_fields(stage: &str, text: &str) -> Result<Vec<Field>, BlueprintError> {
     Ok(fields)
 }
 
+fn is_plain_stage_name(name: &str) -> bool {
+    name != END
+        && !name.is_empty()
+        && name
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || c == '_' || c == '-')
+}
+
+fn fields_to_text(fields: &[Field]) -> Option<String> {
+    (!fields.is_empty()).then(|| {
+        fields
+            .iter()
+            .map(|f| format!("{}: {}", f.name, f.description))
+            .collect::<Vec<_>>()
+            .join("\n")
+    })
+}
+
 fn split_field(line: &str) -> Option<(&str, &str)> {
     let (name, desc) = line.split_once(':')?;
     let mut chars = name.chars();
@@ -209,6 +237,9 @@ impl Blueprint {
         }
         if !raw.stages.contains_key(&raw.start.to) {
             return Err(BlueprintError::UnknownStart(raw.start.to));
+        }
+        if let Some(bad) = raw.stages.keys().find(|n| !is_plain_stage_name(n)) {
+            return Err(BlueprintError::BadStageName(bad.clone()));
         }
         let mut stages = BTreeMap::new();
         for (name, rs) in &raw.stages {
@@ -269,6 +300,45 @@ impl Blueprint {
             start: raw.start.to,
             stages,
         })
+    }
+
+    /// The blueprint as one self-contained YAML file: every prompt inline,
+    /// every stage's worker and approval explicit. `parse` reads it back to
+    /// an equal blueprint.
+    pub fn to_yaml(&self) -> String {
+        let stages = self
+            .stages
+            .iter()
+            .map(|(name, s)| {
+                let to =
+                    s.to.iter()
+                        .map(|r| RawRoute {
+                            stage: r.stage.clone(),
+                            when: r.when.clone(),
+                        })
+                        .collect();
+                let raw = RawStage {
+                    worker: Some(s.worker.clone()),
+                    approval: s.approval,
+                    inputs: fields_to_text(&s.inputs),
+                    outputs: fields_to_text(&s.outputs),
+                    prompt: Some(RawPrompt::Text(s.prompt.clone())),
+                    to: Some(RawTo::Many(to)),
+                };
+                (name.clone(), raw)
+            })
+            .collect();
+        let file = RawFile {
+            blueprint: RawBlueprint {
+                name: self.name.clone(),
+                worker: self.worker.clone(),
+                start: RawStart {
+                    to: self.start.clone(),
+                },
+                stages,
+            },
+        };
+        serde_yaml_ng::to_string(&file).expect("a blueprint always serializes")
     }
 
     /// Load a blueprint file. `file:` prompts resolve against the
@@ -484,6 +554,44 @@ mod tests {
         assert_eq!(blueprint_dir(Path::new("blueprint.yaml")), Path::new("."));
         assert_eq!(blueprint_dir(Path::new("a/blueprint.yaml")), Path::new("a"));
         assert!(Path::new(".").canonicalize().is_ok());
+    }
+
+    fn parse_one_stage(name: &str) -> Result<Blueprint, BlueprintError> {
+        let yaml = format!(
+            "blueprint:\n  start:\n    to: {name:?}\n  stages:\n    {name:?}:\n      prompt: hi\n      to: end\n"
+        );
+        Blueprint::parse(&yaml, &no_files)
+    }
+
+    #[test]
+    fn builtin_round_trips_through_to_yaml() {
+        let bp = Blueprint::builtin();
+        let back = Blueprint::parse(&bp.to_yaml(), &no_files).unwrap();
+        assert_eq!(back, bp);
+    }
+
+    #[test]
+    fn file_prompts_are_inlined_by_to_yaml() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::create_dir(dir.path().join("stages")).unwrap();
+        std::fs::write(dir.path().join("stages/build.md"), "do:\n  the thing\n").unwrap();
+        let yaml = "blueprint:\n  start:\n    to: build\n  stages:\n    build:\n      inputs: |-\n        goal: what\n      prompt:\n        file: stages/build.md\n      to:\n        - { stage: end, when: done }\n";
+        std::fs::write(dir.path().join("blueprint.yaml"), yaml).unwrap();
+        let bp = Blueprint::load(&dir.path().join("blueprint.yaml")).unwrap();
+        let out = bp.to_yaml();
+        assert!(!out.contains("file:"));
+        assert_eq!(Blueprint::parse(&out, &|_| unreachable!()).unwrap(), bp);
+    }
+
+    #[test]
+    fn stage_names_must_be_plain() {
+        for bad in ["../x", "a b", "end", ""] {
+            assert!(
+                matches!(parse_one_stage(bad), Err(BlueprintError::BadStageName(_))),
+                "{bad}"
+            );
+        }
+        assert!(parse_one_stage("build-2_x").is_ok());
     }
 
     #[test]
