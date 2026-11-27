@@ -390,16 +390,19 @@ impl HarnessWorkspace {
 pub(crate) enum FirstTurn {
     /// Review Overview's follow-up chat: the report, on the review's model.
     Review(ReviewFollowup),
-    /// A message the app sends for the user, such as a factory stage's
-    /// instructions.
-    Prompt(String),
+    /// A factory stage's instructions, after the launch `flags` that set the
+    /// stage's model and effort.
+    Stage { prompt: String, flags: Vec<String> },
 }
 
 impl FirstTurn {
     pub(crate) fn apply(self, command: &mut agent_runtime::AgentCommand) {
         match self {
             FirstTurn::Review(review) => review.apply(command),
-            FirstTurn::Prompt(prompt) => command.args.extend(["--".to_string(), prompt]),
+            FirstTurn::Stage { prompt, flags } => {
+                command.args.extend(flags);
+                command.args.extend(["--".to_string(), prompt]);
+            }
         }
     }
 }
@@ -695,13 +698,39 @@ mod launch_prep_tests {
         }
     }
 
+    fn stage_turn(flags: &[&str]) -> FirstTurn {
+        FirstTurn::Stage {
+            prompt: "Read and follow X.".into(),
+            flags: flags.iter().map(|f| f.to_string()).collect(),
+        }
+    }
+
     #[test]
     fn first_turn_prompt_is_appended_after_a_double_dash() {
         let mut command = permission_mode_command();
-        FirstTurn::Prompt("Read and follow X.".into()).apply(&mut command);
+        stage_turn(&[]).apply(&mut command);
         assert_eq!(
             command.args,
             ["--permission-mode", "auto", "--", "Read and follow X."]
+        );
+    }
+
+    #[test]
+    fn a_stage_turn_puts_flags_before_the_prompt() {
+        let mut command = permission_mode_command();
+        stage_turn(&["--model", "m", "--effort", "high"]).apply(&mut command);
+        assert_eq!(
+            command.args,
+            [
+                "--permission-mode",
+                "auto",
+                "--model",
+                "m",
+                "--effort",
+                "high",
+                "--",
+                "Read and follow X."
+            ]
         );
     }
 
@@ -714,7 +743,7 @@ mod launch_prep_tests {
             .expect("installed");
         assert!(plain.args.iter().any(|a| a == "--continue"));
 
-        let first = FirstTurn::Prompt("Read and follow X.".into());
+        let first = stage_turn(&[]);
         let command = continuing_claude()
             .resolve(Some(first))
             .command

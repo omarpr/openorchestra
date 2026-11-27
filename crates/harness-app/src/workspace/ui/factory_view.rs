@@ -27,7 +27,7 @@ use super::factory_list::{group_color, group_label};
 use super::factory_record::{new_markdown, quiet_button, refresh_markdown};
 use super::toggled;
 use crate::workspace::agents::agent_icon;
-use crate::workspace::factory::{run_stage, workflow_named};
+use crate::workspace::factory::{run_stage, stage_agent_named, workflow_named};
 use crate::workspace::factory_board::{
     BoardEntry, CurrentTone, EntryWorkflow, Group, ReviewBrief, RowAction, StageMark, answers_match, display_stamp,
     factory_summary, group_of, grouped, keep_chosen, load_board, local_offset_secs, progress_label,
@@ -557,12 +557,25 @@ pub(super) fn now_secs() -> u64 {
         .unwrap_or(0)
 }
 
-/// Who works `stage` of `bp`: `app` for the foreman, else `agent`.
-pub(super) fn worker_label(bp: &Blueprint, stage: &str, agent: &str) -> String {
-    match bp.stage(stage) {
-        Some(s) if bp.is_foreman(s) => "app".to_string(),
-        _ => agent.to_string(),
+/// Who works `stage` of `bp` on a task of `task_kind`: `app` for the
+/// foreman, else the stage's agent, with its model and effort when the stage
+/// sets them. Empty when the task is gone.
+pub(super) fn worker_label(bp: &Blueprint, stage: &str, task_kind: Option<&AgentKind>) -> String {
+    let st = bp.stage(stage);
+    if st.is_some_and(|s| bp.is_foreman(s)) {
+        return "app".to_string();
     }
+    let Some(task_kind) = task_kind else {
+        return String::new();
+    };
+    let mut label = agent_display(&stage_agent_named(bp, stage, task_kind));
+    if let Some(model) = st.and_then(|s| s.model.as_deref()) {
+        label.push_str(&format!(" · {model}"));
+    }
+    if let Some(effort) = st.and_then(|s| s.effort.as_deref()) {
+        label.push_str(&format!(" · {effort} effort"));
+    }
+    label
 }
 
 /// The view's small buttons, in the run bar's look. A disabled one is
@@ -1221,12 +1234,10 @@ impl HarnessWorkspace {
         }
     }
 
-    /// The display name of the agent task `task_id`'s stages run.
-    pub(super) fn factory_agent(&self, task_id: &str) -> String {
-        self.task_store
-            .get(task_id)
-            .map(|t| agent_display(&t.agent_kind))
-            .unwrap_or_default()
+    /// The agent kind of task `task_id`, which its stages run on unless they
+    /// name their own (see `stage_agent`).
+    pub(super) fn factory_task_kind(&self, task_id: &str) -> Option<AgentKind> {
+        self.task_store.get(task_id).map(|t| t.agent_kind.clone())
     }
 
     /// The empty state's **Start a factory run**: the New Task dialog with
@@ -1388,7 +1399,7 @@ impl HarnessWorkspace {
             ),
         };
         let note = workflow_note(source, e.run.snapshot_late);
-        let agent = self.factory_agent(&e.task_id);
+        let task_kind = self.factory_task_kind(&e.task_id);
         let mut l = with_loose_stages(
             layout(bp, &reruns_for(bp, Some(&e.run))),
             e.run.attempts.iter().map(|a| a.stage.as_str()),
@@ -1405,7 +1416,7 @@ impl HarnessWorkspace {
             .size_full()
             .min_h_0()
             .child(header)
-            .child(self.render_factory_graph(view, e, bp, &geom, &agent, hx, cx))
+            .child(self.render_factory_graph(view, e, bp, &geom, task_kind.as_ref(), hx, cx))
             .child(
                 div()
                     .id("factory-record")
@@ -1416,7 +1427,7 @@ impl HarnessWorkspace {
                     .overflow_y_scroll()
                     .border_t_1()
                     .border_color(hx.border)
-                    .child(self.render_factory_record(view, e, bp, &agent, hx, cx))
+                    .child(self.render_factory_record(view, e, bp, task_kind.as_ref(), hx, cx))
                     // The record ends with Approve / Send answers, at the
                     // bottom right where the conductor stands by default:
                     // leave room to scroll them up above him.
@@ -1821,11 +1832,10 @@ impl HarnessWorkspace {
         e: &BoardEntry,
         bp: &Blueprint,
         geom: &GraphGeometry,
-        agent: &str,
+        task_kind: Option<&AgentKind>,
         hx: &HarnessTheme,
         cx: &mut Context<Self>,
     ) -> AnyElement {
-        let agent_kind = self.task_store.get(&e.task_id).map(|t| t.agent_kind.clone());
         let s = geom.scale();
         let size = geom.size();
         let edges = geom.edges.clone();
@@ -1883,23 +1893,26 @@ impl HarnessWorkspace {
                 StageMark::Visited => (hx.green, tint(hx.green, 0.10), hx.green),
                 StageMark::NotReached => (hx.border2, hx.bg1, hx.tx2),
             };
-            // An agent stage wears its agent's icon, as its tab does, with
-            // the agent's name in the tooltip; the app's own stages, none.
+            // An agent stage wears its own agent's icon, as its tab does,
+            // with the agent's name in the tooltip; the app's own stages,
+            // none.
             let foreman = bp.stage(stage).is_some_and(|st| bp.is_foreman(st));
-            let icon = agent_kind.as_ref().filter(|_| !foreman).map(|kind| {
+            let kind = task_kind
+                .filter(|_| !foreman)
+                .map(|task_kind| stage_agent_named(bp, stage, task_kind));
+            let icon = kind.as_ref().map(|kind| {
                 div()
                     .id(gpui::SharedString::from(format!("factory-stage-agent-{stage}")))
                     .flex_none()
                     .flex()
                     .items_center()
                     .h(px(16.0 * s))
-                    .tooltip(tip(agent.to_string()))
+                    .tooltip(tip(agent_display(kind)))
                     .child(agent_icon(kind, 13.0 * s))
             });
-            let aria = if foreman || agent.is_empty() {
-                format!("{stage} stage")
-            } else {
-                format!("{stage} stage, {agent}")
+            let aria = match &kind {
+                Some(kind) => format!("{stage} stage, {}", agent_display(kind)),
+                None => format!("{stage} stage"),
             };
             // Status sits under the name's text, not under the icon.
             let status_indent = if icon.is_some() { 13.0 * s + 5.0 * s } else { 0.0 };
@@ -2045,6 +2058,32 @@ impl HarnessWorkspace {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_record_header_names_the_stage_agent_model_and_effort() {
+        let ready = Blueprint::builtin_named("Request to Ready PR").unwrap();
+        let claude = AgentKind::ClaudeCode;
+        assert_eq!(
+            worker_label(&ready, "implement", Some(&claude)),
+            "Claude Code"
+        );
+        assert_eq!(
+            worker_label(&ready, "self_review", Some(&claude)),
+            "Codex · high effort"
+        );
+        assert_eq!(worker_label(&ready, "create_pr", Some(&claude)), "app");
+        assert_eq!(worker_label(&ready, "gone", Some(&claude)), "Claude Code");
+        let mine = Blueprint::parse(
+            "blueprint:\n  name: mine\n  start:\n    to: build\n  stages:\n    build:\n      worker: builder\n      agent: pi\n      model: m\n      effort: low\n      prompt: Build it.\n      to: end\n",
+            &|_| Err(std::io::Error::other("no files")),
+        )
+        .unwrap();
+        assert_eq!(
+            worker_label(&mine, "build", Some(&claude)),
+            "pi · m · low effort"
+        );
+        assert_eq!(worker_label(&ready, "implement", None), "");
+    }
 
     #[test]
     fn choosing_the_chosen_run_keeps_its_restored_answers() {

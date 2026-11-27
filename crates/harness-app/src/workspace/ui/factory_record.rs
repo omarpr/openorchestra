@@ -294,14 +294,14 @@ fn part_content(
 }
 
 impl HarnessWorkspace {
-    /// The open stage's record for run `e`, drawn from `bp`; its agent
-    /// stages are worked by `agent`.
+    /// The open stage's record for run `e`, drawn from `bp`, on a task of
+    /// `task_kind`.
     pub(super) fn render_factory_record(
         &self,
         view: &FactoryView,
         e: &BoardEntry,
         bp: &Blueprint,
-        agent: &str,
+        task_kind: Option<&AgentKind>,
         hx: &HarnessTheme,
         cx: &mut Context<Self>,
     ) -> AnyElement {
@@ -315,7 +315,7 @@ impl HarnessWorkspace {
         };
         let run = &e.run;
         let approval = bp.stage(&stage).is_some_and(|s| run.needs_approval(s));
-        let mut about = format!("· {}", worker_label(bp, &stage, agent));
+        let mut about = format!("· {}", worker_label(bp, &stage, task_kind));
         if approval {
             about.push_str(" · approval required");
         }

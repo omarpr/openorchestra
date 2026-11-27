@@ -363,6 +363,40 @@ pub(crate) fn stage_agent(stage: &::factory::Stage, task_kind: &AgentKind) -> Ag
     }
 }
 
+/// The agent that runs `bp`'s stage `stage` on a task of `task_kind`; the
+/// task's own for a stage the blueprint does not have.
+pub(crate) fn stage_agent_named(bp: &Blueprint, stage: &str, task_kind: &AgentKind) -> AgentKind {
+    bp.stage(stage)
+        .map(|s| stage_agent(s, task_kind))
+        .unwrap_or_else(|| task_kind.clone())
+}
+
+/// The launch flags that set a stage's `model` and `effort` on an agent of
+/// `kind`, passed through as written; none for a kind without them.
+pub(crate) fn stage_flags(
+    kind: &AgentKind,
+    model: Option<&str>,
+    effort: Option<&str>,
+) -> Vec<String> {
+    let pair = |flag: &str, value: String| [flag.to_string(), value];
+    let (model, effort) = match kind {
+        AgentKind::ClaudeCode => (
+            model.map(|m| pair("--model", m.to_string())),
+            effort.map(|e| pair("--effort", e.to_string())),
+        ),
+        AgentKind::Codex => (
+            model.map(|m| pair("-c", format!("model=\"{m}\""))),
+            effort.map(|e| pair("-c", format!("model_reasoning_effort=\"{e}\""))),
+        ),
+        AgentKind::Pi => (
+            model.map(|m| pair("--model", m.to_string())),
+            effort.map(|e| pair("--thinking", e.to_string())),
+        ),
+        _ => (None, None),
+    };
+    model.into_iter().chain(effort).flatten().collect()
+}
+
 /// Why `bp` cannot run on a task of `task_kind`: the first agent stage, in
 /// running order, whose agent the factory cannot drive, is not `installed`,
 /// or has a custom launch command (`overridden`). `None` when every one can.
@@ -503,14 +537,19 @@ fn finished_tab<'a>(
 }
 
 /// The title of every tab `run`'s attempts opened, by tab id:
-/// `<label> · <stage>`, ticked once the attempt is finished.
-fn stage_tab_titles(run: &Run, label: &str) -> Vec<(u64, String)> {
+/// `<agent> · <stage>`, the agent the stage runs on in `bp` on a task of
+/// `task_kind`, ticked once the attempt is finished.
+fn stage_tab_titles(run: &Run, bp: &Blueprint, task_kind: &AgentKind) -> Vec<(u64, String)> {
     run.attempts
         .iter()
         .enumerate()
         .filter_map(|(i, a)| {
             let tab = a.tab_id?;
-            Some((tab, stage_tab_title(label, &a.stage, attempt_tab_finished(run, i))))
+            let label = agent_short_name(&stage_agent_named(bp, &a.stage, task_kind));
+            Some((
+                tab,
+                stage_tab_title(&label, &a.stage, attempt_tab_finished(run, i)),
+            ))
         })
         .collect()
 }
@@ -1593,6 +1632,17 @@ impl HarnessWorkspace {
         Some((task.name.clone(), task.agent_kind.clone()))
     }
 
+    /// The agent `run_id`'s current attempt runs on (see [`stage_agent`]),
+    /// the one its tab was opened for.
+    fn factory_stage_agent(&self, run_id: &str) -> Option<AgentKind> {
+        let live = self.factory.runs.get(run_id)?;
+        let (_, task_kind) = self.factory_task(run_id)?;
+        Some(match live.run.current() {
+            Some(cur) => stage_agent_named(&live.blueprint, &cur.stage, &task_kind),
+            None => task_kind,
+        })
+    }
+
     /// Open the agent tab for `run_id`'s new stage attempt.
     fn start_factory_stage(
         &mut self,
@@ -1618,8 +1668,17 @@ impl HarnessWorkspace {
                 })
             })
             .filter(|t| t.key == member_key);
-        let (Some(target), Some((_, kind))) = (target, self.factory_task(run_id)) else {
+        let (Some(target), Some((_, task_kind))) = (target, self.factory_task(run_id)) else {
             return self.fail_factory_run(run_id, "the task's worktree is gone", window, cx);
+        };
+        // The stage's own agent, model and effort.
+        let (kind, flags) = match live.blueprint.stage(stage) {
+            Some(s) => {
+                let kind = stage_agent(s, &task_kind);
+                let flags = stage_flags(&kind, s.model.as_deref(), s.effort.as_deref());
+                (kind, flags)
+            }
+            None => (task_kind, Vec::new()),
         };
         if let Err(e) = self.manager.git().exclude_locally(&cwd, &[".harness/"]) {
             log::warn!("could not exclude .harness/ in {}: {e}", cwd.display());
@@ -1651,9 +1710,13 @@ impl HarnessWorkspace {
         if let Err(e) = ::factory::keep_prompt(&runs_dir, run_id, stage, attempt, &prompt) {
             log::warn!("could not keep the {stage} prompt of factory run {run_id}: {e}");
         }
-        let line = ::factory::launch_line(&prompt_path);
+        let first = super::state::FirstTurn::Stage {
+            prompt: ::factory::launch_line(&prompt_path),
+            flags,
+        };
         let title = stage_tab_title(&agent_short_name(&kind), stage, false);
-        let Some(tab_id) = self.open_agent_tab_at(target, kind, Some(line), Some(title), window, cx)
+        let Some(tab_id) =
+            self.open_agent_tab_at(target, kind, Some(first), Some(title), window, cx)
         else {
             let reason = format!("could not open an agent tab for the {stage} stage");
             return self.fail_factory_run(run_id, &reason, window, cx);
@@ -1964,9 +2027,10 @@ impl HarnessWorkspace {
 
     /// A native notification about `run_id`, pointing at its current tab.
     fn factory_alert(&self, run_id: &str, alert: crate::notifier::AgentAlert) {
-        let (Some(live), Some((_, kind))) =
-            (self.factory.runs.get(run_id), self.factory_task(run_id))
-        else {
+        let (Some(live), Some(kind)) = (
+            self.factory.runs.get(run_id),
+            self.factory_stage_agent(run_id),
+        ) else {
             return;
         };
         let (worktree, repo, id) = self.alert_target(&live.cwd);
@@ -2092,7 +2156,7 @@ impl HarnessWorkspace {
         let Some(task) = self.task_store.get(&live.run.task_id) else {
             return;
         };
-        let titles = stage_tab_titles(&live.run, &agent_short_name(&task.agent_kind));
+        let titles = stage_tab_titles(&live.run, &live.blueprint, &task.agent_kind);
         let root = live.cwd.clone();
         let mut changed = false;
         for (tab_id, title) in titles {
@@ -2162,7 +2226,7 @@ impl HarnessWorkspace {
     }
 
     fn factory_tick_run(&mut self, run_id: &str, window: &mut Window, cx: &mut Context<Self>) {
-        let kind = self.factory_task(run_id).map(|(_, kind)| kind);
+        let kind = self.factory_stage_agent(run_id);
         let Some(live) = self.factory.runs.get(run_id) else {
             return;
         };
@@ -3516,13 +3580,60 @@ mod tests {
         tabless.tab_id = None;
         live.run.attempts.insert(0, tabless);
         assert_eq!(
-            stage_tab_titles(&live.run, "Codex"),
+            stage_tab_titles(&live.run, &live.blueprint, &AgentKind::Codex),
             [
                 (3, "✓ Codex · triage".to_string()),
                 (7, "Codex · triage".to_string()),
             ],
             "an attempt with no tab yet is left out"
         );
+    }
+
+    #[test]
+    fn stage_titles_use_the_stage_agent() {
+        let bp = Blueprint::builtin_named("Request to Ready PR").unwrap();
+        let (mut run, _) =
+            ::factory::Run::start("r1", "t1", "Add CSV export", &bp, BTreeMap::new(), "1");
+        let mut implement = run.attempts[0].clone();
+        implement.stage = "implement".into();
+        implement.tab_id = Some(3);
+        let mut review = implement.clone();
+        review.stage = "self_review".into();
+        review.tab_id = Some(7);
+        run.attempts = vec![implement, review];
+        assert_eq!(
+            stage_tab_titles(&run, &bp, &AgentKind::ClaudeCode),
+            [
+                (3, "✓ Claude · implement".to_string()),
+                (7, "Codex · self_review".to_string()),
+            ]
+        );
+    }
+
+    #[test]
+    fn stage_flags_per_agent() {
+        let flags = |kind: &AgentKind, model, effort| stage_flags(kind, model, effort);
+        assert_eq!(
+            flags(&AgentKind::ClaudeCode, Some("m"), Some("high")),
+            ["--model", "m", "--effort", "high"]
+        );
+        assert_eq!(
+            flags(&AgentKind::Codex, Some("m"), Some("high")),
+            ["-c", "model=\"m\"", "-c", "model_reasoning_effort=\"high\""]
+        );
+        assert_eq!(
+            flags(&AgentKind::Pi, Some("m"), Some("high")),
+            ["--model", "m", "--thinking", "high"]
+        );
+        assert_eq!(flags(&AgentKind::Pi, Some("m"), None), ["--model", "m"]);
+        assert_eq!(
+            flags(&AgentKind::Codex, None, Some("low")),
+            ["-c", "model_reasoning_effort=\"low\""]
+        );
+        for kind in [AgentKind::ClaudeCode, AgentKind::Codex, AgentKind::Pi] {
+            assert!(flags(&kind, None, None).is_empty(), "{kind}: none set");
+        }
+        assert!(flags(&AgentKind::OpenCode, Some("m"), Some("high")).is_empty());
     }
 
     /// A run that has reached the foreman's handoff, its earlier stages Done

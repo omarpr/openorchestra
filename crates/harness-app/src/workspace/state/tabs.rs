@@ -153,7 +153,7 @@ impl HarnessWorkspace {
     }
 
     /// Open a `kind` agent tab in `target`'s pane set, its CLI started with
-    /// `first_prompt` as the first user message, and return the tab's id.
+    /// `first` as the first user turn, and return the tab's id.
     ///
     /// `target` need not be selected: a factory stage opens its tab from a
     /// background tick while the user is elsewhere. The selection, focus and
@@ -166,20 +166,12 @@ impl HarnessWorkspace {
         &mut self,
         target: Resolved,
         kind: AgentKind,
-        first_prompt: Option<String>,
+        first: Option<FirstTurn>,
         title: Option<String>,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Option<u64> {
-        self.open_agent_tab_with(
-            target,
-            kind,
-            first_prompt.map(FirstTurn::Prompt),
-            false,
-            title,
-            window,
-            cx,
-        )
+        self.open_agent_tab_with(target, kind, first, false, title, window, cx)
     }
 
     /// [`Self::open_agent_tab_at`] with any first turn: every agent tab is
