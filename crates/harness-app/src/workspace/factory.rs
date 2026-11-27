@@ -1914,7 +1914,7 @@ impl HarnessWorkspace {
                 let outputs = url
                     .map(|u| BTreeMap::from([("pr_url".to_string(), serde_json::json!(u))]))
                     .unwrap_or_default();
-                live.run.foreman_done(&live.blueprint, outputs, &now)
+                live.run.foreman_done(&live.blueprint, None, outputs, &now)
             }
             Err(reason) => live.run.foreman_failed(&reason, &now),
         };

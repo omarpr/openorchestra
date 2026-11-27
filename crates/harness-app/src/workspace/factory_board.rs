@@ -1089,6 +1089,8 @@ mod tests {
             approvals: BTreeMap::new(),
             snapshot_late: false,
             paused: false,
+            extra_rounds: Default::default(),
+            attempts_at_retry: 0,
         }
     }
 

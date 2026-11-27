@@ -68,6 +68,13 @@ pub struct Run {
     /// (an unreadable one too), a stall, retry, stop or new attempt.
     #[serde(default)]
     pub paused: bool,
+    /// Rounds a Retry granted a stage beyond its `max_rounds`, by stage.
+    #[serde(default)]
+    pub extra_rounds: BTreeMap<String, u32>,
+    /// How many attempts the run had at its last Retry; the run-wide cap
+    /// counts from there.
+    #[serde(default)]
+    pub attempts_at_retry: usize,
 }
 
 /// Why a running stage stopped with no result, which names what to check.
@@ -196,6 +203,8 @@ impl Run {
             approvals,
             snapshot_late: false,
             paused: false,
+            extra_rounds: BTreeMap::new(),
+            attempts_at_retry: 0,
         };
         let step = run.begin(bp, &bp.start.clone(), now);
         (run, step)
@@ -314,21 +323,52 @@ impl Run {
             .find_map(done_lines)
     }
 
+    fn attempts_of(&self, stage: &str) -> u32 {
+        self.attempts.iter().filter(|a| a.stage == stage).count() as u32
+    }
+
+    /// How many attempts `stage` may have: its `max_rounds` plus the rounds
+    /// a Retry granted it; `None` when it has no cap.
+    fn round_limit(&self, stage: &Stage) -> Option<u32> {
+        stage
+            .max_rounds
+            .map(|cap| cap + self.extra_rounds.get(&stage.name).copied().unwrap_or(0))
+    }
+
+    /// The `outcome` output of the latest Done attempt of `stage`.
+    pub fn last_outcome(&self, stage: &str) -> Option<String> {
+        self.attempts
+            .iter()
+            .rev()
+            .filter(|a| a.stage == stage)
+            .find_map(|a| match &a.result {
+                Some(StageResult::Done { outputs, .. }) => outputs
+                    .get("outcome")
+                    .and_then(|v| v.as_str())
+                    .map(String::from),
+                _ => None,
+            })
+    }
+
     fn begin(&mut self, bp: &Blueprint, stage_name: &str, now: &str) -> Step {
         let Some(stage) = bp.stage(stage_name) else {
             return self.fail(stage_name, format!("unknown stage {stage_name:?}"));
         };
-        if self.attempts.len() >= MAX_ATTEMPTS {
+        if self.attempts.len() - self.attempts_at_retry >= MAX_ATTEMPTS {
             return self.fail(
                 stage_name,
                 format!("stopped after {MAX_ATTEMPTS} stage attempts"),
             );
         }
-        let attempt = 1 + self
-            .attempts
-            .iter()
-            .filter(|a| a.stage == stage_name)
-            .count() as u32;
+        if let Some(limit) = self.round_limit(stage) {
+            if self.attempts_of(stage_name) >= limit {
+                return self.fail(
+                    stage_name,
+                    format!("{stage_name} reached its limit of {limit} rounds"),
+                );
+            }
+        }
+        let attempt = 1 + self.attempts_of(stage_name);
         let none = || "(none)".to_string();
         let mut inputs = BTreeMap::new();
         for field in &stage.inputs {
@@ -698,24 +738,51 @@ impl Run {
             .and_then(|a| a.exchanges.last())
             .map(|x| exchange_note(&x.question, &x.answer));
         self.pending_note = note.map(str::to_string).or(answered);
+        // A run that failed because the stage is at its cap gets one more
+        // round; any other failure is retried within the same cap.
+        if let (RunState::Failed { .. }, Some(s)) = (&self.state, bp.stage(&stage)) {
+            if self
+                .round_limit(s)
+                .is_some_and(|limit| self.attempts_of(&stage) >= limit)
+            {
+                *self.extra_rounds.entry(stage.clone()).or_insert(0) += 1;
+            }
+        }
+        self.attempts_at_retry = self.attempts.len();
         self.begin(bp, &stage, now)
     }
 
     pub fn foreman_done(
         &mut self,
         bp: &Blueprint,
+        outcome: Option<&str>,
         outputs: BTreeMap<String, serde_json::Value>,
         now: &str,
     ) -> Step {
         let Some(stage_name) = self.running_stage() else {
             return Step::Park;
         };
-        let Some(next) = bp
-            .stage(&stage_name)
-            .and_then(|s| s.to.first())
-            .map(|r| r.stage.clone())
-        else {
+        let Some(stage) = bp.stage(&stage_name) else {
             return self.fail(&stage_name, format!("unknown stage {stage_name:?}"));
+        };
+        let route = match outcome {
+            None => stage.to.first(),
+            Some(o) => stage.to.iter().find(|r| r.when.as_deref() == Some(o)),
+        };
+        let Some(next) = route.map(|r| r.stage.clone()) else {
+            return match outcome {
+                Some(o) => {
+                    let reason = format!("{stage_name} has no route for outcome {o}");
+                    self.finish_current(
+                        StageResult::Fail {
+                            reason: reason.clone(),
+                        },
+                        now,
+                    );
+                    self.fail(&stage_name, reason)
+                }
+                None => self.fail(&stage_name, format!("unknown stage {stage_name:?}")),
+            };
         };
         self.finish_current(
             StageResult::Done {
@@ -839,6 +906,7 @@ mod tests {
         assert!(run.current().unwrap().inputs["report"].contains("pr_title: t"));
         let step = run.foreman_done(
             &bp,
+            None,
             BTreeMap::from([("pr_url".into(), serde_json::json!("u"))]),
             T,
         );
@@ -1616,7 +1684,7 @@ mod tests {
         run.apply_result(&bp, triage("handoff"), T);
         assert_eq!(run.current().unwrap().stage, "handoff");
         assert_eq!(run.stop("200"), Step::Fail);
-        let step = run.foreman_done(&bp, BTreeMap::new(), T2);
+        let step = run.foreman_done(&bp, None, BTreeMap::new(), T2);
         assert_eq!(step, Step::Park);
         assert!(run.is_stopped());
         assert_eq!(run.attempts.len(), 2);
@@ -1749,5 +1817,192 @@ mod tests {
         v.as_object_mut().unwrap().remove("paused");
         let run: Run = serde_json::from_value(v).unwrap();
         assert!(!run.paused);
+    }
+
+    fn no_files(_: &str) -> std::io::Result<String> {
+        Err(std::io::Error::new(std::io::ErrorKind::NotFound, "none"))
+    }
+
+    /// fix (agent, capped at 2) -> ci (watch_ci) -> green: ship, red: fix.
+    fn loop_bp() -> Blueprint {
+        let yaml = "blueprint:
+  start:
+    to: fix
+  stages:
+    fix:
+      worker: builder
+      max_rounds: 2
+      prompt: hi
+      to: ci
+    ci:
+      does: watch_ci
+      to:
+        - { stage: ship, when: green }
+        - { stage: fix, when: red }
+    ship:
+      does: deliver
+      to: end
+";
+        Blueprint::parse(yaml, &no_files).unwrap()
+    }
+
+    /// Finish the running fix attempt and park the run at ci.
+    fn fix_to_ci(run: &mut Run, bp: &Blueprint) {
+        assert_eq!(
+            run.apply_result(bp, done("ci", &[]), T),
+            Step::Foreman { stage: "ci".into() }
+        );
+    }
+
+    fn cap_failed() -> (Blueprint, Run) {
+        let bp = loop_bp();
+        let (mut run, _) = Run::start("r1", "t1", "x", &bp, BTreeMap::new(), T);
+        fix_to_ci(&mut run, &bp);
+        run.foreman_done(&bp, Some("red"), BTreeMap::new(), T);
+        fix_to_ci(&mut run, &bp);
+        let step = run.foreman_done(&bp, Some("red"), BTreeMap::new(), T);
+        assert_eq!(step, Step::Fail);
+        (bp, run)
+    }
+
+    #[test]
+    fn foreman_routes_by_outcome() {
+        let bp = loop_bp();
+        let at_ci = || {
+            let (mut run, _) = Run::start("r1", "t1", "x", &bp, BTreeMap::new(), T);
+            fix_to_ci(&mut run, &bp);
+            run
+        };
+        let mut run = at_ci();
+        assert_eq!(
+            run.foreman_done(&bp, Some("red"), BTreeMap::new(), T),
+            Step::Start {
+                stage: "fix".into(),
+                attempt: 2
+            }
+        );
+        let mut run = at_ci();
+        assert_eq!(
+            run.foreman_done(&bp, Some("green"), BTreeMap::new(), T),
+            Step::Foreman {
+                stage: "ship".into()
+            }
+        );
+        let mut run = at_ci();
+        assert_eq!(
+            run.foreman_done(&bp, Some("blue"), BTreeMap::new(), T),
+            Step::Fail
+        );
+        assert_eq!(
+            run.state,
+            RunState::Failed {
+                stage: "ci".into(),
+                reason: "ci has no route for outcome blue".into()
+            }
+        );
+    }
+
+    #[test]
+    fn foreman_done_without_outcome_takes_the_first_route() {
+        let bp = loop_bp();
+        let (mut run, _) = Run::start("r1", "t1", "x", &bp, BTreeMap::new(), T);
+        fix_to_ci(&mut run, &bp);
+        assert_eq!(
+            run.foreman_done(&bp, None, BTreeMap::new(), T),
+            Step::Foreman {
+                stage: "ship".into()
+            }
+        );
+    }
+
+    #[test]
+    fn a_fix_stage_stops_at_its_cap() {
+        let (_, run) = cap_failed();
+        assert_eq!(
+            run.state,
+            RunState::Failed {
+                stage: "fix".into(),
+                reason: "fix reached its limit of 2 rounds".into()
+            }
+        );
+    }
+
+    #[test]
+    fn retry_after_the_cap_grants_exactly_one_round() {
+        let (bp, mut run) = cap_failed();
+        assert_eq!(
+            run.retry(&bp, None, T),
+            Step::Start {
+                stage: "fix".into(),
+                attempt: 3
+            }
+        );
+        assert_eq!(run.extra_rounds["fix"], 1);
+        fix_to_ci(&mut run, &bp);
+        assert_eq!(
+            run.foreman_done(&bp, Some("red"), BTreeMap::new(), T),
+            Step::Fail
+        );
+        assert_eq!(
+            run.state,
+            RunState::Failed {
+                stage: "fix".into(),
+                reason: "fix reached its limit of 3 rounds".into()
+            }
+        );
+    }
+
+    #[test]
+    fn retry_after_a_stall_does_not_grant_a_round() {
+        let bp = loop_bp();
+        let (mut run, _) = Run::start("r1", "t1", "x", &bp, BTreeMap::new(), T);
+        run.stalled(StallCause::NoResult, T);
+        assert!(matches!(run.retry(&bp, None, T), Step::Start { .. }));
+        assert!(run.extra_rounds.is_empty());
+    }
+
+    #[test]
+    fn the_run_wide_cap_counts_from_the_last_retry() {
+        let bp = Blueprint::builtin();
+        let (mut run, _) = Run::start("r1", "t1", "x", &bp, BTreeMap::new(), T);
+        run.apply_result(&bp, triage("spec"), T);
+        run.apply_result(&bp, spec_done(), T);
+        while run.attempts.len() < MAX_ATTEMPTS - 1 {
+            run.send_feedback(&bp, "again", T);
+            run.apply_result(&bp, spec_done(), T);
+        }
+        assert!(matches!(
+            run.send_feedback(&bp, "again", T),
+            Step::Start { .. }
+        ));
+        assert_eq!(run.attempts.len(), MAX_ATTEMPTS);
+        run.apply_result(&bp, spec_done(), T);
+        assert_eq!(run.send_feedback(&bp, "again", T), Step::Fail);
+        assert_eq!(run.attempts.len(), MAX_ATTEMPTS);
+        assert!(matches!(run.retry(&bp, None, T), Step::Start { .. }));
+        assert_eq!(run.attempts.len(), MAX_ATTEMPTS + 1);
+    }
+
+    #[test]
+    fn old_runs_load_without_the_new_fields() {
+        let bp = Blueprint::builtin();
+        let (run, _) = Run::start("r1", "t1", "x", &bp, BTreeMap::new(), T);
+        let mut v = serde_json::to_value(&run).unwrap();
+        let o = v.as_object_mut().unwrap();
+        o.remove("extra_rounds");
+        o.remove("attempts_at_retry");
+        let run: Run = serde_json::from_value(v).unwrap();
+        assert!(run.extra_rounds.is_empty() && run.attempts_at_retry == 0);
+    }
+
+    #[test]
+    fn last_outcome_reads_the_latest_done_attempt() {
+        let bp = loop_bp();
+        let (mut run, _) = Run::start("r1", "t1", "x", &bp, BTreeMap::new(), T);
+        fix_to_ci(&mut run, &bp);
+        let out = BTreeMap::from([("outcome".to_string(), serde_json::json!("red"))]);
+        run.foreman_done(&bp, Some("red"), out, T);
+        assert_eq!(run.last_outcome("ci").as_deref(), Some("red"));
+        assert_eq!(run.last_outcome("fix"), None);
     }
 }
