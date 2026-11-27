@@ -26,6 +26,7 @@ Unreleased is empty.
 
 - The sidebar's CPU and memory stats sit at its bottom, with CPU in cores.
 - The conductor's badge says which factory run needs you and opens it.
+- The New Task dialog's project list is easier to read, with full-size checkboxes.
 
 ### Fixed
 

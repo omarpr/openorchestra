@@ -212,6 +212,10 @@ impl HarnessWorkspace {
                                 .min_h_0()
                                 .max_h(px(180.0))
                                 .overflow_y_scroll()
+                                .p_1()
+                                .rounded_md()
+                                .border_1()
+                                .border_color(hx.border)
                                 .child(self.render_new_task_members(hx, cx)),
                         ),
                 })
@@ -366,8 +370,8 @@ impl HarnessWorkspace {
                         }))
                         .child(
                             div()
-                                .text_size(px(10.0))
-                                .text_color(hx.tx2)
+                                .text_xs()
+                                .text_color(hx.tx1)
                                 .child("Ask me before moving on"),
                         )
                         .child(checkbox_box(on, hx)),
@@ -387,67 +391,43 @@ impl HarnessWorkspace {
         // two or more the task's coordinator leads and every repo is a peer, so
         // there is no home to pick (the first checked one is recorded).
         let multi = self.new_task_repos.len() >= 2;
-        let mut col = div()
-            .flex()
-            .flex_col()
-            .border_l_1()
-            .border_color(hx.border)
-            .pl_1();
+        let mut col = div().flex().flex_col().gap_0p5();
         for (i, repo) in self.data.repos.iter().enumerate() {
             let name = repo.name.clone();
             let included = self.new_task_repos.iter().any(|n| n == &name);
             let is_home = included && !multi && self.new_task_home == name;
-            let check = if included { "☑" } else { "☐" };
             let label = repo.name.clone();
             let name_for_check = name.clone();
             let name_for_home = name.clone();
 
-            let mut row = div()
-                .id(("new-task-repo", i))
-                .flex()
-                .items_center()
-                .gap_1()
-                .px_1()
-                .py_0p5()
-                .rounded_md()
-                .hover(|d| d.bg(hx.surface_hover));
-
-            row = row.child(
-                modal_control(
-                    ("new-task-check", i),
-                    label.clone(),
-                    gpui::Role::CheckBox,
-                    hx,
-                )
-                .aria_toggled(toggled(included))
-                .flex_none()
-                .size(px(16.0))
-                .flex()
-                .items_center()
-                .justify_center()
-                .text_size(px(12.0))
-                .text_color(if included { hx.tx0 } else { hx.tx2 })
-                .cursor_pointer()
-                .on_click(cx.listener(move |ws, _, _, cx| {
-                    cx.stop_propagation();
-                    ws.toggle_new_task_repo(&name_for_check, cx);
-                }))
-                .child(check),
-            );
+            // The whole row is the checkbox: one tab stop, one click target.
+            let mut row = modal_control(
+                ("new-task-check", i),
+                label.clone(),
+                gpui::Role::CheckBox,
+                hx,
+            )
+            .aria_toggled(toggled(included))
+            .flex()
+            .items_center()
+            .gap_2()
+            .h(px(32.0))
+            .px_2()
+            .cursor_pointer()
+            .when(included, |d| d.bg(tint(hx.accent, 0.10)))
+            .hover(|d| d.bg(hx.surface_hover))
+            .on_click(cx.listener(move |ws, _, _, cx| {
+                cx.stop_propagation();
+                ws.toggle_new_task_repo(&name_for_check, cx);
+            }))
+            .child(checkbox_box(included, hx));
 
             row = row.child(
                 div()
                     .flex_1()
                     .min_w_0()
-                    .text_xs()
-                    .font_family(hx.font_mono)
-                    .text_color(if is_home {
-                        hx.accent
-                    } else if included {
-                        hx.tx1
-                    } else {
-                        hx.tx2
-                    })
+                    .text_sm()
+                    .text_color(project_name_color(included, hx))
                     .whitespace_nowrap()
                     .overflow_hidden()
                     .text_ellipsis()
@@ -469,7 +449,7 @@ impl HarnessWorkspace {
                     .items_center()
                     .gap_0p5()
                     .cursor_pointer()
-                    .text_size(px(10.0))
+                    .text_xs()
                     .text_color(if is_home { hx.accent } else { hx.tx2 })
                     .on_click(cx.listener(move |ws, _, _, cx| {
                         cx.stop_propagation();
@@ -478,7 +458,7 @@ impl HarnessWorkspace {
                     .child(radio)
                     .child(
                         div()
-                            .text_size(px(10.0))
+                            .text_xs()
                             .text_color(if is_home { hx.accent } else { hx.tx2 })
                             .child("Home"),
                     ),
@@ -531,6 +511,16 @@ fn render_factory_checkbox(
     )
 }
 
+/// A project name's colour: every name stays readable (`tx1`), the ticked
+/// ones are brighter (`tx0`).
+fn project_name_color(included: bool, hx: &HarnessTheme) -> gpui::Rgba {
+    if included {
+        hx.tx0
+    } else {
+        hx.tx1
+    }
+}
+
 /// The checkbox square the quit prompt and this dialog share.
 fn checkbox_box(on: bool, hx: &HarnessTheme) -> gpui::Div {
     div()
@@ -544,7 +534,14 @@ fn checkbox_box(on: bool, hx: &HarnessTheme) -> gpui::Div {
         .border_color(if on { hx.accent } else { hx.border2 })
         .when(on, |d| d.bg(hx.accent))
         .when(on, |d| {
-            d.child(div().text_xs().text_color(rgb(0xffffff)).child("✓"))
+            d.child(
+                div()
+                    .text_size(px(12.0))
+                    .font_weight(gpui::FontWeight::BOLD)
+                    .line_height(px(14.0))
+                    .text_color(rgb(0xffffff))
+                    .child("✓"),
+            )
         })
 }
 
@@ -585,4 +582,17 @@ pub(super) fn task_input(
         .text_sm()
         .text_color(hx.tx0)
         .child(editor.clone())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::project_name_color;
+    use crate::theme::HarnessTheme;
+
+    #[test]
+    fn project_names_stay_readable_and_ticked_ones_are_brighter() {
+        let hx = HarnessTheme::dark_colors();
+        assert_eq!(project_name_color(true, &hx), hx.tx0);
+        assert_eq!(project_name_color(false, &hx), hx.tx1);
+    }
 }
