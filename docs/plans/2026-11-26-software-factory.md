@@ -397,8 +397,9 @@ Each one is its own design, plan and PR.
    prompt stats off the UI thread and stop recomputing the sidebar's factory
    summary and graph layout every frame. For milestone 4: corrections and
    nudges without tmux, and a failed correction or nudge send currently
-   stalls the run as unreachable. Open for the owner: the conductor's
-   default spot covers the stage record's Approve / Send answers buttons.
+   stalls the run as unreachable. The conductor covering the stage record's
+   Approve / Send answers buttons was fixed after the check (b4c0176): the
+   record scrolls its controls clear of him.
 2b. **The "Request to Ready PR" workflow** (added by the owner on
    2026-11-27; it comes right after milestone 2, before the workflow editor).
    A second built-in workflow next to "Request to PR" (the renamed default):
