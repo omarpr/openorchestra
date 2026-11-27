@@ -423,8 +423,9 @@ Each one is its own design, plan and PR.
    and refuses with a note naming the stage and agent otherwise **(my call)**.
    The run's saved workflow keeps the choice; stage tabs, graph boxes and the
    stage record show the stage's own agent. In "Request to Ready PR" the
-   self-review stage runs on **Codex** (the owner's choice), so the reviewer
-   is a different agent from the implementer. The workflow editor milestone
+   self-review stage runs on **the other agent** (`agent: other`: Codex, or
+   Claude Code when the task runs on Codex; the owner's choice), so the
+   reviewer is always a different agent from the implementer. The workflow editor milestone
    adds choosing the agent, model and effort per stage in the graph.
    *Done when* a request runs through review, a fix round, a draft PR and a
    red-then-green CI, and hands off a PR that is reviewed and passing; the
