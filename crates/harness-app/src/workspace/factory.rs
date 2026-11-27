@@ -38,6 +38,10 @@ struct LiveRun {
     /// its saved snapshot. Every state-machine and prompt call for the run
     /// uses it, never the app-wide blueprint.
     blueprint: Blueprint,
+    /// The run's saved workflow could not be read, so `blueprint` is only a
+    /// placeholder and no action may move the run on. Not persisted: it is
+    /// derived again on every load.
+    blueprint_broken: bool,
     task_slug: String,
     /// The task's worktree: every stage's agent runs here.
     cwd: PathBuf,
@@ -135,6 +139,13 @@ fn run_blueprint(
     Ok((bp, run.snapshot_late.then(|| LATE.to_string())))
 }
 
+/// What an action on a run with an unreadable saved workflow says.
+fn broken_workflow_note(task: &str) -> String {
+    format!(
+        "‘{task}’: this run's saved workflow could not be read, so it cannot go on. Start a new run."
+    )
+}
+
 /// A run read from disk, as a [`LiveRun`] of this instance. With a `lease`
 /// the run is also repaired and saved as needed: its snapshot is loaded (or
 /// written late, or the run failed for a broken one), and a stage that never
@@ -152,6 +163,7 @@ fn adopt_run(
     now: &str,
 ) -> LiveRun {
     let before = run.clone();
+    let mut blueprint_broken = false;
     let blueprint = if lease.is_some() {
         match run_blueprint(runs_dir, &mut run, current) {
             Ok((bp, _)) => bp,
@@ -159,13 +171,18 @@ fn adopt_run(
                 log::warn!("factory run {}: {reason}", run.id);
                 let stage = run_stage(&run);
                 run.state = RunState::Failed { stage, reason };
+                blueprint_broken = true;
                 current.clone()
             }
         }
     } else {
         match ::factory::load_blueprint_snapshot(runs_dir, &run.id) {
             Ok(Some(bp)) => bp,
-            _ => current.clone(),
+            Ok(None) => current.clone(),
+            Err(_) => {
+                blueprint_broken = true;
+                current.clone()
+            }
         }
     };
     // A stage that never got its tab (the app quit in between), or a
@@ -190,6 +207,7 @@ fn adopt_run(
     LiveRun {
         run,
         blueprint,
+        blueprint_broken,
         task_slug,
         cwd,
         member_key,
@@ -730,6 +748,7 @@ impl HarnessWorkspace {
             LiveRun {
                 run,
                 blueprint,
+                blueprint_broken: false,
                 task_slug: task.slug.clone(),
                 cwd: member.path.clone(),
                 member_key: a2a_broker::task_member_pane_key(&task.id, &member.worktree_id),
@@ -833,6 +852,21 @@ impl HarnessWorkspace {
         true
     }
 
+    /// Whether an action may move run `run_id` on: it is live in this
+    /// session, and its saved workflow is readable. A run with a broken one
+    /// is refused with a note, since it may only follow its own workflow.
+    fn factory_actionable(&mut self, run_id: &str) -> bool {
+        if !self.factory_ensure_run(run_id) {
+            return false;
+        }
+        if !self.factory.runs[run_id].blueprint_broken {
+            return true;
+        }
+        let task = self.factory_task(run_id).map(|(n, _)| n).unwrap_or_default();
+        self.set_error_note(broken_workflow_note(&task));
+        false
+    }
+
     /// [`Self::factory_load_run`] for a run whose task is not known: the
     /// task is the one whose run folder holds `run_id`.
     fn factory_ensure_run(&mut self, run_id: &str) -> bool {
@@ -861,7 +895,7 @@ impl HarnessWorkspace {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        if !self.factory_ensure_run(run_id) {
+        if !self.factory_actionable(run_id) {
             return;
         }
         let now = super::now_stamp();
@@ -880,7 +914,7 @@ impl HarnessWorkspace {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        if !self.factory_ensure_run(run_id) {
+        if !self.factory_actionable(run_id) {
             return;
         }
         let now = super::now_stamp();
@@ -903,7 +937,7 @@ impl HarnessWorkspace {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        if !self.factory_ensure_run(run_id) {
+        if !self.factory_actionable(run_id) {
             return;
         }
         let now = super::now_stamp();
@@ -926,7 +960,7 @@ impl HarnessWorkspace {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        if !self.factory_ensure_run(run_id) {
+        if !self.factory_actionable(run_id) {
             return;
         }
         let now = super::now_stamp();
@@ -1529,6 +1563,28 @@ mod tests {
     }
 
     #[test]
+    fn a_run_with_a_broken_snapshot_is_marked_and_failed_on_load() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::create_dir_all(dir.path().join("run-1")).unwrap();
+        std::fs::write(dir.path().join("run-1").join("blueprint.yaml"), "blueprint: [not, a, map").unwrap();
+        let lease = ::factory::lease_run(dir.path(), "run-1").unwrap();
+        let live = adopt_run(dir.path(), "t".into(), m1_run(), PathBuf::from("/wt"), "w1", lease, &Blueprint::builtin(), "2");
+        assert!(live.blueprint_broken);
+        assert!(matches!(&live.run.state, RunState::Failed { reason, .. } if reason.starts_with("the run's saved workflow could not be read")));
+        let saved = ::factory::load_runs(dir.path());
+        assert!(matches!(saved[0].state, RunState::Failed { .. }));
+        assert_eq!(
+            broken_workflow_note("T"),
+            "‘T’: this run's saved workflow could not be read, so it cannot go on. Start a new run."
+        );
+        // A readable (or missing) snapshot is not marked.
+        let ok = tempfile::tempdir().unwrap();
+        let lease = ::factory::lease_run(ok.path(), "run-1").unwrap();
+        let live = adopt_run(ok.path(), "t".into(), m1_run(), PathBuf::from("/wt"), "w1", lease, &Blueprint::builtin(), "2");
+        assert!(!live.blueprint_broken);
+    }
+
+    #[test]
     fn only_claude_codex_and_pi_are_supported() {
         assert!(factory_supported(&AgentKind::ClaudeCode));
         assert!(factory_supported(&AgentKind::Codex));
@@ -1911,6 +1967,7 @@ mod tests {
             LiveRun {
                 run,
                 blueprint: bp.clone(),
+                blueprint_broken: false,
                 task_slug: "t1".into(),
                 cwd: PathBuf::from(cwd),
                 member_key: "task:t1:member:w1".into(),
