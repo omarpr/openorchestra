@@ -15,6 +15,10 @@ const OWN: &[(&str, &[u8])] = &[
         "icons/oo/devices.svg",
         include_bytes!("../icons/devices.svg"),
     ),
+    (
+        "icons/oo/factory.svg",
+        include_bytes!("../icons/factory.svg"),
+    ),
     // The Device tab's bar.
     ("icons/oo/moon.svg", include_bytes!("../icons/moon.svg")),
     ("icons/oo/sun.svg", include_bytes!("../icons/sun.svg")),
@@ -89,6 +93,7 @@ mod tests {
     #[test]
     fn serves_its_own_icons_and_zeds() {
         assert!(AppAssets.load("icons/oo/house.svg").unwrap().is_some());
+        assert!(AppAssets.load("icons/oo/factory.svg").unwrap().is_some());
         assert!(AppAssets.load("icons/git_branch.svg").unwrap().is_some());
         assert!(
             AppAssets

@@ -52,6 +52,17 @@ const TASKS_MAX_SHARE: f32 = 0.3;
 /// The share of the sidebar TASKS is capped at, or `None` for no cap. With
 /// PROJECTS collapsed there is nothing to leave room for, so TASKS may use
 /// the free space (it still shrinks and scrolls to what is actually left).
+/// The Factories entry's accessible label: its name, how many runs need the
+/// user, and the one-line summary, each only when there is something to say.
+fn factory_entry_label(need_you: usize, line: &str) -> String {
+    match (need_you, line.is_empty()) {
+        (0, true) => "Factories".to_string(),
+        (0, false) => format!("Factories, {line}"),
+        (n, true) => format!("Factories, {n} need you"),
+        (n, false) => format!("Factories, {n} need you, {line}"),
+    }
+}
+
 fn tasks_max_share(projects_collapsed: bool) -> Option<f32> {
     (!projects_collapsed).then_some(TASKS_MAX_SHARE)
 }
@@ -377,12 +388,7 @@ impl HarnessWorkspace {
     fn render_factory_entry(&self, hx: &HarnessTheme, cx: &mut Context<Self>) -> impl IntoElement {
         let selected = self.factory_view.is_some();
         let (need_you, line) = self.factory_entry_summary();
-        let label = match (need_you, line.is_empty()) {
-            (0, true) => "Factory".to_string(),
-            (0, false) => format!("Factory, {line}"),
-            (n, true) => format!("Factory, {n} need you"),
-            (n, false) => format!("Factory, {n} need you, {line}"),
-        };
+        let label = factory_entry_label(need_you, &line);
         div().flex_none().border_t_1().border_color(hx.border).py_1().child(
             div()
                 .id("sidebar-factory")
@@ -417,13 +423,20 @@ impl HarnessWorkspace {
                         .items_center()
                         .gap_2()
                         .child(
+                            svg()
+                                .path("icons/oo/factory.svg")
+                                .size(px(14.0))
+                                .flex_none()
+                                .text_color(if selected { hx.accent } else { hx.tx1 }),
+                        )
+                        .child(
                             div()
                                 .flex_1()
                                 .min_w_0()
                                 .text_sm()
                                 .font_weight(gpui::FontWeight::SEMIBOLD)
                                 .text_color(hx.tx0)
-                                .child("Factory"),
+                                .child("Factories"),
                         )
                         .when(need_you > 0, |d| {
                             d.child(
@@ -444,8 +457,10 @@ impl HarnessWorkspace {
                         }),
                 )
                 .when(!line.is_empty(), |d| {
+                    // 14 px icon + the row's gap_2 (8 px): lines up under the text.
                     d.child(
                         div()
+                            .pl(px(22.0))
                             .text_xs()
                             .text_color(hx.tx2)
                             .whitespace_nowrap()
@@ -1630,6 +1645,17 @@ impl Render for ResourceTooltip {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn factory_entry_label_names_the_entry_in_the_plural() {
+        assert_eq!(factory_entry_label(0, ""), "Factories");
+        assert_eq!(factory_entry_label(0, "1 running"), "Factories, 1 running");
+        assert_eq!(factory_entry_label(2, ""), "Factories, 2 need you");
+        assert_eq!(
+            factory_entry_label(1, "1 running"),
+            "Factories, 1 need you, 1 running"
+        );
+    }
 
     #[test]
     fn tasks_cap_only_applies_while_projects_is_open() {
