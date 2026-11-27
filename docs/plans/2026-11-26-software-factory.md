@@ -430,6 +430,23 @@ Each one is its own design, plan and PR.
    *Done when* a request runs through review, a fix round, a draft PR and a
    red-then-green CI, and hands off a PR that is reviewed and passing; the
    review stage ran on Codex while implement ran on the task's agent.
+   **Built 2026-11-27.** Design and plan:
+   `docs/superpowers/specs/2026-11-27-factory-2b-request-to-ready-pr-design.md`,
+   `docs/superpowers/plans/2026-11-27-factory-2b-request-to-ready-pr.md`.
+   Checked live on the sandbox repo, which now has a CI workflow (unit tests
+   and a README-flags check). Run 1, a Claude task: self_review ran on Codex
+   with `-c model_reasoning_effort="high"`; monitor_ci waited for the pushed
+   commit, saw both checks pass, and the handoff marked
+   omarpr/oo-factory-sandbox#2 ready for review. Run 2 went red on the docs
+   check; ci_fixes got each check with its link and the failure log, and the
+   PR (#3) stayed a draft. Fixed on the way: the run list called a ready PR a
+   draft (1d1c795). *Not yet seen live:* a review-fix round, green after a CI
+   fix, and an app restart, Stop or Retry while CI is being watched (all
+   unit-tested). *Follow-ups:* a stalled `git push` before the watch starts
+   leaves monitor_ci running until Stop (milestone 4); the watch shows no
+   progress in the Factory view while it waits; the pre-start agent check
+   ignores Settings' "enabled"; the graph needs sideways scrolling for nine
+   stages on a laptop-width window.
 3. **Planner and queue.** The `plan` stage, `split`, child runs in a chain,
    stacked PRs, and the cap on active runs.
    *Done when* a big idea produces a stack of draft PRs and a failed item
