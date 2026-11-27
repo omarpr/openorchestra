@@ -64,7 +64,10 @@ impl HarnessWorkspace {
         let card = dialog.focus.card(div().id("new-task-card"), title);
         let card =
             card.w(px(480.0).min(window.viewport_size().width - px(24.0)))
-                .max_h(px(640.0))
+                // As tall as the window allows: a fixed cap squeezed the
+                // project list to one row once the factory stages were added.
+                .max_h(window.viewport_size().height - px(48.0))
+                .overflow_y_scroll()
                 .flex()
                 .flex_col()
                 .gap_3()
@@ -209,8 +212,8 @@ impl HarnessWorkspace {
                                 .id("new-task-projects")
                                 .flex()
                                 .flex_col()
-                                .min_h_0()
-                                .max_h(px(180.0))
+                                .flex_shrink_0()
+                                .h(px(project_list_height(self.data.repos.len())))
                                 .overflow_y_scroll()
                                 .p_1()
                                 .rounded_md()
@@ -513,6 +516,13 @@ fn render_factory_checkbox(
 
 /// A project name's colour: every name stays readable (`tx1`), the ticked
 /// ones are brighter (`tx0`).
+/// Height of the New Task dialog's project list: up to four 32 px rows
+/// (2 px apart, in `p_1` padding and a 1 px border); more scroll.
+fn project_list_height(projects: usize) -> f32 {
+    let rows = projects.clamp(1, 4) as f32;
+    rows * 32.0 + (rows - 1.0) * 2.0 + 2.0 * 4.0 + 2.0 * 1.0
+}
+
 fn project_name_color(included: bool, hx: &HarnessTheme) -> gpui::Rgba {
     if included {
         hx.tx0
@@ -586,7 +596,16 @@ pub(super) fn task_input(
 
 #[cfg(test)]
 mod tests {
-    use super::project_name_color;
+    use super::{project_list_height, project_name_color};
+
+    #[test]
+    fn the_project_list_shows_up_to_four_rows_and_scrolls_past_them() {
+        // Rows are 32 px with 2 px between, inside 4 px padding and a 1 px border.
+        assert_eq!(project_list_height(1), 32.0 + 10.0);
+        assert_eq!(project_list_height(4), 4.0 * 32.0 + 3.0 * 2.0 + 10.0);
+        assert_eq!(project_list_height(12), project_list_height(4));
+        assert_eq!(project_list_height(0), project_list_height(1));
+    }
     use crate::theme::HarnessTheme;
 
     #[test]
