@@ -462,6 +462,8 @@ impl HarnessWorkspace {
             if let Err(e) = r.and_then(|_| self.task_store.save().map_err(|e| e.to_string())) {
                 errors.push(e);
             }
+            // Its runs leave the Factory board (and the sidebar's counts).
+            self.reload_factory_board();
         }
         let past = match plan.kind {
             EndKind::Archive => "archived",

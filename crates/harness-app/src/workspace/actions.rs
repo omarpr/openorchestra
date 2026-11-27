@@ -512,6 +512,8 @@ impl HarnessWorkspace {
                     if self.task_store.get(&id).is_some() {
                         let _ = self.task_store.rename(&id, name);
                         let _ = self.task_store.save();
+                        // The Factory board names its runs by their task.
+                        self.reload_factory_board();
                         // Keep member worktree display names in sync.
                         if let Some(task) = self.task_store.get(&id) {
                             for m in &task.members {
