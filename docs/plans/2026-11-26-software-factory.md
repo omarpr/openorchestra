@@ -379,6 +379,26 @@ Each one is its own design, plan and PR.
    *Done when* a request that needs a spec parks, you approve it from the
    list, and it finishes, with the graph showing the path it took.
    The workflow editor follows as its own milestone after this one.
+   **Done 2026-11-27.** Design and plan:
+   `docs/superpowers/specs/2026-11-26-factory-m2-factory-view-design.md`,
+   `docs/superpowers/plans/2026-11-26-factory-m2-factory-view.md`, then the
+   owner's redesign in `docs/superpowers/plans/2026-11-27-factory-view-redesign.md`.
+   Checked live: the owner's own runs on bible-adventures went through spec
+   with a feedback rerun to draft PRs, and a scratch-app run on the sandbox
+   covered an agent's question answered in place, a fresh attempt when the
+   agent was gone, open-question cards (a changed answer offers Send
+   answers), approval from the record, drafts kept across leaving the view,
+   ⌘W/⌘T with the view open, stage tabs (`✓ Codex · spec`), the breathing
+   border, and a draft PR with the graph showing both loops. Fixed on the
+   way: the handoff reading a new PR through GitHub search (6f027cf),
+   approved answers not reaching later stages (1c87279), and a half-removed
+   worktree blocking its task's delete (ec31a58).
+   *Follow-ups:* before milestone 3, move the board load, lock probes and
+   prompt stats off the UI thread and stop recomputing the sidebar's factory
+   summary and graph layout every frame. For milestone 4: corrections and
+   nudges without tmux, and a failed correction or nudge send currently
+   stalls the run as unreachable. Open for the owner: the conductor's
+   default spot covers the stage record's Approve / Send answers buttons.
 2b. **The "Request to Ready PR" workflow** (added by the owner on
    2026-11-27; it comes right after milestone 2, before the workflow editor).
    A second built-in workflow next to "Request to PR" (the renamed default):
