@@ -96,10 +96,18 @@ impl Render for HarnessWorkspace {
                                 cx,
                             ))
                         })
-                        .when(!(self.prefs.diff_open && self.tools_maximized), |d| {
-                            d.child(self.render_center(&hx, window, cx))
+                        // The Factory view takes the center's place, and the
+                        // tool panel's too (prefs unchanged), so its graph
+                        // gets the width; a maximized panel is hidden with it.
+                        .when(self.factory_view.is_some(), |d| {
+                            d.child(self.render_factory_view(&hx, cx))
                         })
-                        .when(self.prefs.diff_open, |d| {
+                        .when(
+                            self.factory_view.is_none()
+                                && !(self.prefs.diff_open && self.tools_maximized),
+                            |d| d.child(self.render_center(&hx, window, cx)),
+                        )
+                        .when(self.prefs.diff_open && self.factory_view.is_none(), |d| {
                             d.when(!self.tools_maximized, |d| {
                                 d.child(self.splitter(&hx, Drag::DiffPanel, cx))
                             })

@@ -230,6 +230,7 @@ impl HarnessWorkspace {
             has_tmux,
             edit: None,
             new_task: None,
+            factory_view: None,
             start_specialists: None,
             task_brokers: HashMap::new(),
             a2a_change_tx,

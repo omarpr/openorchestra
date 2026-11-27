@@ -302,7 +302,9 @@ impl HarnessWorkspace {
         // only while TASKS is collapsed, so the selection never disappears.
         let shown_in_tasks =
             wt.task_id.is_some() && !self.section_collapsed(super::SidebarSection::Tasks);
-        let selected = !shown_in_tasks && self.resolve().is_some_and(|r| r.path == wt.path);
+        let selected = !shown_in_tasks
+            && self.factory_view.is_none()
+            && self.resolve().is_some_and(|r| r.path == wt.path);
         // Counts live on the task member (the live status pass keeps them
         // current); a worktree with no task has none to show.
         let member = self
@@ -357,9 +359,12 @@ impl HarnessWorkspace {
             .when(ending.is_some(), |d| d.opacity(0.55))
             .when(ending.is_none(), |d| {
                 let hover_bg = row_hover_bg(hx, selected);
-                d.cursor_pointer().hover(move |d| d.bg(hover_bg)).on_click(
-                    cx.listener(move |ws, _, window, cx| ws.select(sel.clone(), window, cx)),
-                )
+                d.cursor_pointer().hover(move |d| d.bg(hover_bg)).on_click(cx.listener(
+                    move |ws, _, window, cx| {
+                        ws.close_factory_view(window, cx);
+                        ws.select(sel.clone(), window, cx)
+                    },
+                ))
             })
             // The same Rename / Archive / Delete menu the TASKS card has —
             // keyed on the owning task, since that is what those act on.
@@ -491,6 +496,7 @@ impl HarnessWorkspace {
                             .hover(|d| d.bg(hx.surface_hover).text_color(hx.tx0))
                             .child("restore ⤴")
                             .on_click(cx.listener(move |ws, _, window, cx| {
+                                ws.close_factory_view(window, cx);
                                 ws.restore_repo(restore_root.clone(), window, cx);
                             })),
                     )
@@ -522,7 +528,8 @@ impl HarnessWorkspace {
         repo: &crate::data::RepoView,
         cx: &mut Context<Self>,
     ) -> impl IntoElement {
-        let selected = self.selection == Selection::Main(repo.name.clone());
+        let selected =
+            self.selection == Selection::Main(repo.name.clone()) && self.factory_view.is_none();
         let repo_name = repo.name.clone();
 
         // Live agent state on the main checkout — main is first-class (D8
@@ -561,6 +568,7 @@ impl HarnessWorkspace {
             })
             .tooltip(tip(format!("{} · {title}", repo.name)))
             .on_click(cx.listener(move |ws, _, window, cx| {
+                ws.close_factory_view(window, cx);
                 ws.select(Selection::Main(repo_name.clone()), window, cx);
             }))
             .when_some(pr_menu_target(pr), |d, pr| {

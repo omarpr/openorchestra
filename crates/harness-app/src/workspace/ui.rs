@@ -12,6 +12,7 @@ pub(crate) mod device_panel;
 mod dialogs;
 mod diff;
 mod diff_edit;
+pub(crate) mod factory_view;
 mod new_task;
 pub(crate) mod ports_panel;
 mod preflight;

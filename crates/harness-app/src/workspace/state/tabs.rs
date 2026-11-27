@@ -901,7 +901,10 @@ impl HarnessWorkspace {
     /// (not covered by the maximized tools panel) and the window isn't
     /// minimized or hidden.
     fn shown_browser(&self) -> Option<EntityId> {
-        if self.browser_window_hidden || (self.prefs.diff_open && self.tools_maximized) {
+        if self.browser_window_hidden
+            || (self.prefs.diff_open && self.tools_maximized)
+            || self.factory_view.is_some()
+        {
             return None;
         }
         let r = self.resolve()?;
@@ -1101,6 +1104,10 @@ impl HarnessWorkspace {
             } else {
                 self.settings_focus.restore(window, cx);
             }
+            return;
+        }
+        // The Factory view covers the panes: the keyboard stays in it.
+        if self.focus_factory_view(window, cx) {
             return;
         }
         let Some(r) = self.resolve() else {

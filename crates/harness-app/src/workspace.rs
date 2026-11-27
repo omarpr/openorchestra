@@ -763,6 +763,9 @@ pub struct HarnessWorkspace {
     edit: Option<ActiveEdit>,
     /// Centered new-task dialog (description, branch, members).
     new_task: Option<NewTaskDialog>,
+    /// The Factory view, drawn in place of the center while set
+    /// (`ui/factory_view.rs`). Not persisted.
+    factory_view: Option<ui::factory_view::FactoryView>,
     /// Guide starting per-member agents after a multi-member task create.
     start_specialists: Option<StartSpecialistsDialog>,
     /// Localhost A2A brokers keyed by openOrchestra task id.
@@ -1056,8 +1059,6 @@ pub(crate) use prefs::*;
 pub(crate) use render::*;
 mod a2a;
 mod factory;
-// Read by the Factory view (the next tasks); nothing renders it yet.
-#[allow(dead_code)]
 mod factory_board;
 mod agent_restart;
 mod coordinator;

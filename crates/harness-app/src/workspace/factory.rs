@@ -492,6 +492,9 @@ pub(crate) enum FactoryBarAction {
     None,
     Approve,
     Retry,
+    /// The agent asked a question: open the Factory view on the run, its
+    /// answer box focused.
+    Answer,
 }
 
 /// The run bar's one line and its button; `None` for a completed run,
@@ -520,7 +523,11 @@ fn factory_bar_state(run: &Run) -> Option<(String, FactoryBarAction)> {
         ),
         RunState::NeedsYou { stage, question } => (
             format!("Factory: {stage} needs you: {}", one_line(question)),
-            FactoryBarAction::Retry,
+            if run.is_asking() {
+                FactoryBarAction::Answer
+            } else {
+                FactoryBarAction::Retry
+            },
         ),
         RunState::Failed { stage, reason } => (
             format!("Factory: {stage} failed: {}", one_line(reason)),
@@ -856,6 +863,11 @@ impl HarnessWorkspace {
         self.factory.runs.get(run_id).is_some_and(LiveRun::held)
     }
 
+    /// Every run this session has loaded or started.
+    pub(crate) fn factory_live_runs(&self) -> impl Iterator<Item = &Run> {
+        self.factory.runs.values().map(|l| &l.run)
+    }
+
     /// The newest run of `task_id` this session knows about.
     pub(crate) fn factory_run_for_task(&self, task_id: &str) -> Option<&Run> {
         let id = self.factory_newest_run_id(task_id)?;
@@ -1082,8 +1094,9 @@ impl HarnessWorkspace {
     }
 
     /// Write `run_id`'s `run.json`. Called after every change to a run,
-    /// before the UI hears of it.
-    fn save_factory_run(&self, run_id: &str) {
+    /// before the UI hears of it. An open Factory view re-reads its board,
+    /// so it shows the change; the caller's own notify repaints it.
+    fn save_factory_run(&mut self, run_id: &str) {
         let Some(live) = self.factory.runs.get(run_id).filter(|l| l.held()) else {
             return;
         };
@@ -1091,6 +1104,7 @@ impl HarnessWorkspace {
         if let Err(e) = ::factory::save_run(&dir, &live.run) {
             log::warn!("could not save factory run {run_id}: {e}");
         }
+        self.reload_factory_board();
     }
 
     /// Do what `step` says for `run_id`, whose state change is already saved.
@@ -1852,6 +1866,32 @@ mod tests {
         assert!(!factory_offered(1, Some(&claude), true));
         assert!(!factory_offered(1, Some(&AgentKind::OpenCode), false));
         assert!(!factory_offered(1, None, false));
+    }
+
+    #[test]
+    fn bar_offers_answer_for_an_ask() {
+        let (mut run, _) = ::factory::Run::start(
+            "r1",
+            "t1",
+            "Add CSV export",
+            &Blueprint::builtin(),
+            BTreeMap::new(),
+            "1",
+        );
+        run.state = RunState::NeedsYou {
+            stage: "triage".into(),
+            question: "Which CSV dialect?".into(),
+        };
+        // No result on the attempt: a stall, which Retry restarts.
+        assert!(run.is_stalled());
+        assert_eq!(factory_bar_text(&run, true).unwrap().1, FactoryBarAction::Retry);
+        run.current_mut().unwrap().result = Some(::factory::StageResult::Ask {
+            question: "Which CSV dialect?".into(),
+        });
+        assert!(run.is_asking());
+        assert_eq!(factory_bar_text(&run, true).unwrap().1, FactoryBarAction::Answer);
+        // Driven by another instance: still no button.
+        assert_eq!(factory_bar_text(&run, false).unwrap().1, FactoryBarAction::None);
     }
 
     #[test]

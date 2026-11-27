@@ -484,7 +484,7 @@ fn render_factory_checkbox(
     )
 }
 
-fn task_input(
+pub(super) fn task_input(
     label: &'static str,
     editor: &Entity<Editor>,
     multiline: bool,

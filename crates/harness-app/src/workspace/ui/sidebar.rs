@@ -372,6 +372,92 @@ impl HarnessWorkspace {
         self.with_reorder_button(hx, ReorderList::Tasks, self.data.tasks.len(), add, cx)
     }
 
+    /// The Factory entry under STATS: opens the Factory view, and is drawn
+    /// selected while it is open. An amber "N need you" pill when any run
+    /// waits on you, and a second line such as "1 running · 4 done today".
+    fn render_factory_entry(&self, hx: &HarnessTheme, cx: &mut Context<Self>) -> impl IntoElement {
+        let selected = self.factory_view.is_some();
+        let (need_you, line) = self.factory_entry_summary();
+        let label = match (need_you, line.is_empty()) {
+            (0, true) => "Factory".to_string(),
+            (0, false) => format!("Factory, {line}"),
+            (n, true) => format!("Factory, {n} need you"),
+            (n, false) => format!("Factory, {n} need you, {line}"),
+        };
+        div().flex_none().border_t_1().border_color(hx.border).py_1().child(
+            div()
+                .id("sidebar-factory")
+                .role(gpui::Role::Button)
+                .aria_label(label)
+                .flex()
+                .flex_col()
+                .gap_0p5()
+                .mx_1()
+                .px_2()
+                .py_1()
+                .rounded_md()
+                // An accent edge marks the open view; the padding gives back
+                // its 2 px so the text does not move.
+                .when(selected, |d| {
+                    d.bg(selected_row_bg(hx))
+                        .border_l_2()
+                        .border_color(hx.accent)
+                        .pl(px(6.0))
+                })
+                .cursor_pointer()
+                .hover({
+                    let bg = row_hover_bg(hx, selected);
+                    move |d| d.bg(bg)
+                })
+                .on_click(
+                    cx.listener(|ws, _, window, cx| ws.open_factory_view(None, false, window, cx)),
+                )
+                .child(
+                    div()
+                        .flex()
+                        .items_center()
+                        .gap_2()
+                        .child(
+                            div()
+                                .flex_1()
+                                .min_w_0()
+                                .text_sm()
+                                .font_weight(gpui::FontWeight::SEMIBOLD)
+                                .text_color(hx.tx0)
+                                .child("Factory"),
+                        )
+                        .when(need_you > 0, |d| {
+                            d.child(
+                                div()
+                                    .flex_none()
+                                    .flex()
+                                    .items_center()
+                                    .gap_1()
+                                    .px_1p5()
+                                    .py_0p5()
+                                    .rounded_full()
+                                    .bg(tint(hx.amber, 0.16))
+                                    .text_xs()
+                                    .text_color(hx.amber)
+                                    .child(div().size(px(7.0)).rounded_full().bg(hx.amber))
+                                    .child(format!("{need_you} need you")),
+                            )
+                        }),
+                )
+                .when(!line.is_empty(), |d| {
+                    d.child(
+                        div()
+                            .text_xs()
+                            .text_color(hx.tx2)
+                            .whitespace_nowrap()
+                            .overflow_hidden()
+                            .text_ellipsis()
+                            .child(line),
+                    )
+                }),
+        )
+    }
+
     pub(crate) fn render_sidebar(
         &self,
         hx: &HarnessTheme,
@@ -420,6 +506,8 @@ impl HarnessWorkspace {
                     d.child(self.render_archived(hx, cx))
                 });
         }
+
+        column = column.child(self.render_factory_entry(hx, cx));
 
         // Every section header stays put; each body scrolls inside its own
         // section. TASKS takes what it needs up to a share of the sidebar, so
@@ -536,7 +624,7 @@ impl HarnessWorkspace {
         let selected = matches!(
             &self.selection,
             Selection::Task { task_id: tid, .. } if tid == &task.id
-        );
+        ) && self.factory_view.is_none();
         let renaming = matches!(self.edit_kind(), Some(EditKind::Rename(rid)) if rid == &task.id);
         let task_ending = self.ending.get(&task.id).copied();
         let color = SWATCHES[(task.color as usize) % SWATCHES.len()];
@@ -551,8 +639,9 @@ impl HarnessWorkspace {
             .filter(|_| !multi)
             .and_then(|member| self.worktree_pull_request(&member.worktree_id, &member.branch));
         let menu_pr = pr_menu_target(task_pr);
-        let coord_focused =
-            multi && self.focused_coordinator_task().as_deref() == Some(task.id.as_str());
+        let coord_focused = multi
+            && self.factory_view.is_none()
+            && self.focused_coordinator_task().as_deref() == Some(task.id.as_str());
         let coord_missing = multi && self.agent_missing(&task.id, None);
         let coord_fresh = self.restart_is_fresh(&task.id, None);
         let tid_restart = task.id.clone();
@@ -661,6 +750,7 @@ impl HarnessWorkspace {
                         ))
                     })
                     .on_click(cx.listener(move |ws, _, window, cx| {
+                        ws.close_factory_view(window, cx);
                         ws.select(
                             Selection::Task {
                                 task_id: tid_click.clone(),
@@ -787,18 +877,19 @@ impl HarnessWorkspace {
             // row lights only when it is the one picked. A single-member task
             // has no coordinator: its row is the task, so match where the
             // selection lands (`member_id: None` resolves to it).
-            let mem_selected = if multi {
-                matches!(
-                    &self.selection,
-                    Selection::Task { task_id: t, member_id: Some(id) }
-                        if t == &task.id && id == &m.worktree_id
-                )
-            } else {
-                matches!(
-                    &self.selection,
-                    Selection::Task { task_id: t, .. } if t == &task.id
-                ) && self.resolve().is_some_and(|r| r.path == m.path)
-            };
+            let mem_selected = self.factory_view.is_none()
+                && if multi {
+                    matches!(
+                        &self.selection,
+                        Selection::Task { task_id: t, member_id: Some(id) }
+                            if t == &task.id && id == &m.worktree_id
+                    )
+                } else {
+                    matches!(
+                        &self.selection,
+                        Selection::Task { task_id: t, .. } if t == &task.id
+                    ) && self.resolve().is_some_and(|r| r.path == m.path)
+                };
             if multi {
                 visuals.push(links::link_visual(
                     in_flight(Some(&m.worktree_id)) > 0,
@@ -845,6 +936,7 @@ impl HarnessWorkspace {
                         move |d| d.bg(hover_bg)
                     })
                     .on_click(cx.listener(move |ws, _, window, cx| {
+                        ws.close_factory_view(window, cx);
                         ws.select(
                             Selection::Task {
                                 task_id: tid.clone(),

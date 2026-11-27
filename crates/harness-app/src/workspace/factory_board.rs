@@ -8,6 +8,8 @@ use ::factory::{Run, RunState, StageResult};
 
 use super::factory::{one_line, run_stage};
 
+// Read once the Factory view's stand-in panes give way to the full ones.
+#[allow(dead_code)]
 /// One run on the board with the task it belongs to.
 #[derive(Debug, Clone)]
 pub(crate) struct BoardEntry {
@@ -134,6 +136,8 @@ pub(crate) fn row_line(run: &Run, now_secs: u64) -> String {
     }
 }
 
+// Read once the Factory view's stand-in panes give way to the full ones.
+#[allow(dead_code)]
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum RowAction {
     None,
@@ -142,6 +146,8 @@ pub(crate) enum RowAction {
     Answer,
 }
 
+// Read once the Factory view's stand-in panes give way to the full ones.
+#[allow(dead_code)]
 /// The row's one action. `held`: this instance holds the run's lease, or
 /// the run is not loaded here (acting on it then goes through
 /// `factory_load_run`, which refuses when another instance holds it).
@@ -157,16 +163,15 @@ pub(crate) fn row_action(run: &Run, held: bool, newest: bool) -> RowAction {
     }
 }
 
+// Read once the Factory view's stand-in panes give way to the full ones.
+#[allow(dead_code)]
 /// `stamp` (epoch seconds) as local `HH:MM`, with the date in front when it
 /// is not the same local day as `now_secs`. An unparsable stamp comes back
 /// unchanged.
 pub(crate) fn display_stamp(stamp: &str, now_secs: u64, offset_secs: i32) -> String {
-    let local = |secs: i64| {
-        chrono::DateTime::from_timestamp(secs + i64::from(offset_secs), 0).map(|d| d.naive_utc())
-    };
     let (Some(then), Some(now)) = (
-        stamp.trim().parse::<i64>().ok().and_then(local),
-        i64::try_from(now_secs).ok().and_then(local),
+        local_time(stamp, offset_secs),
+        local_time(&now_secs.to_string(), offset_secs),
     ) else {
         return stamp.to_string();
     };
@@ -177,12 +182,68 @@ pub(crate) fn display_stamp(stamp: &str, now_secs: u64, offset_secs: i32) -> Str
     }
 }
 
+/// `stamp` (epoch seconds) as local wall-clock time; `None` when it is not
+/// a stamp.
+fn local_time(stamp: &str, offset_secs: i32) -> Option<chrono::NaiveDateTime> {
+    let secs = stamp.trim().parse::<i64>().ok()?;
+    chrono::DateTime::from_timestamp(secs.checked_add(i64::from(offset_secs))?, 0)
+        .map(|d| d.naive_utc())
+}
+
+/// The sidebar Factory entry's figures: how many runs need you, and its
+/// second line, such as `1 running · 4 done today` (a part that is 0 is
+/// left out; `""` when both are). "Today" is the local day of `now_secs`,
+/// as [`display_stamp`] reckons it, against the finish of a completed
+/// run's last attempt.
+pub(crate) fn factory_summary(
+    entries: &[BoardEntry],
+    now_secs: u64,
+    offset_secs: i32,
+) -> (usize, String) {
+    runs_summary(entries.iter().map(|e| &e.run), now_secs, offset_secs)
+}
+
+/// [`factory_summary`] over bare runs, for when no board is loaded.
+pub(crate) fn runs_summary<'a>(
+    runs: impl IntoIterator<Item = &'a Run>,
+    now_secs: u64,
+    offset_secs: i32,
+) -> (usize, String) {
+    let today = local_time(&now_secs.to_string(), offset_secs).map(|t| t.date());
+    let (mut need_you, mut running, mut done_today) = (0, 0, 0);
+    for run in runs {
+        match group_of(run) {
+            Group::NeedsYou => need_you += 1,
+            Group::Running => running += 1,
+            Group::Failed => {}
+            Group::Done => {
+                let finished = run
+                    .current()
+                    .and_then(|a| a.finished_at.as_deref())
+                    .and_then(|at| local_time(at, offset_secs))
+                    .map(|t| t.date());
+                if finished.is_some() && finished == today {
+                    done_today += 1;
+                }
+            }
+        }
+    }
+    let parts: Vec<String> = [(running, "running"), (done_today, "done today")]
+        .into_iter()
+        .filter(|(n, _)| *n > 0)
+        .map(|(n, what)| format!("{n} {what}"))
+        .collect();
+    (need_you, parts.join(" · "))
+}
+
 /// This machine's current UTC offset, from the C library via chrono (the
 /// `time` crate cannot read it reliably in a multithreaded process).
 pub(crate) fn local_offset_secs() -> i32 {
     chrono::Local::now().offset().local_minus_utc()
 }
 
+// Read once the Factory view's stand-in panes give way to the full ones.
+#[allow(dead_code)]
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum CurrentTone {
     Running,
@@ -190,6 +251,8 @@ pub(crate) enum CurrentTone {
     Failed,
 }
 
+// Read once the Factory view's stand-in panes give way to the full ones.
+#[allow(dead_code)]
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum StageMark {
     NotReached,
@@ -197,6 +260,8 @@ pub(crate) enum StageMark {
     Current(CurrentTone),
 }
 
+// Read once the Factory view's stand-in panes give way to the full ones.
+#[allow(dead_code)]
 pub(crate) fn stage_mark(run: &Run, stage: &str) -> StageMark {
     let tone = match &run.state {
         RunState::Running { .. } => Some(CurrentTone::Running),
@@ -216,6 +281,8 @@ pub(crate) fn stage_mark(run: &Run, stage: &str) -> StageMark {
     }
 }
 
+// Read once the Factory view's stand-in panes give way to the full ones.
+#[allow(dead_code)]
 /// What attempt `index` came to, in one line.
 pub(crate) fn attempt_outcome(run: &Run, index: usize) -> String {
     let Some(attempt) = run.attempts.get(index) else {
@@ -239,6 +306,8 @@ pub(crate) fn attempt_outcome(run: &Run, index: usize) -> String {
     }
 }
 
+// Read once stage tabs are titled by their stage.
+#[allow(dead_code)]
 /// A factory stage tab's title: `triage · Codex`, `✓ triage · Codex` once
 /// the stage has finished.
 pub(crate) fn stage_tab_title(stage: &str, agent: &str, finished: bool) -> String {
@@ -566,6 +635,70 @@ mod tests {
         );
         r.attempts.push(attempt("implement", "1", None));
         assert_eq!(attempt_outcome(&r, 0), "stopped");
+    }
+
+    fn finished(stage: &str, at: Option<i64>) -> StageAttempt {
+        let mut a = attempt(stage, "1", done("end", &[]));
+        a.finished_at = at.map(|t| t.to_string());
+        a
+    }
+
+    #[test]
+    fn summary_counts_need_you_and_today() {
+        let now = epoch(2026, 11, 26, 15, 0) as u64;
+        let mut entries = vec![
+            entry(run("a", "1", RunState::AwaitingApproval { stage: "spec".into() }), true),
+            entry(
+                run(
+                    "n",
+                    "1",
+                    RunState::NeedsYou {
+                        stage: "spec".into(),
+                        question: "q".into(),
+                    },
+                ),
+                true,
+            ),
+            entry(run("r", "1", running("implement")), true),
+        ];
+        let completed = |id: &str, at: Option<i64>| {
+            let mut r = run(id, "1", RunState::Completed);
+            r.attempts.push(attempt("triage", "1", done("handoff", &[])));
+            r.attempts.push(finished("handoff", at));
+            entry(r, true)
+        };
+        for (i, h) in [9, 10, 11, 14].into_iter().enumerate() {
+            entries.push(completed(&format!("d{i}"), Some(epoch(2026, 11, 26, h, 0))));
+        }
+        entries.push(completed("y", Some(epoch(2026, 11, 25, 23, 0))));
+        // No finish time: not counted as today.
+        entries.push(completed("x", None));
+        assert_eq!(
+            factory_summary(&entries, now, 0),
+            (2, "1 running · 4 done today".to_string())
+        );
+        // Five hours west of UTC, 01:00 UTC on the 26th is still the 25th
+        // locally: the run finished at 23:00 UTC on the 25th is today's, and
+        // the four that finished on the 26th (UTC) are not.
+        let late = epoch(2026, 11, 26, 1, 0) as u64;
+        assert_eq!(
+            factory_summary(&entries, late, -5 * 3600),
+            (2, "1 running · 1 done today".to_string())
+        );
+    }
+
+    #[test]
+    fn summary_leaves_out_empty_parts() {
+        let now = epoch(2026, 11, 26, 15, 0) as u64;
+        assert_eq!(factory_summary(&[], now, 0), (0, String::new()));
+        let entries = [entry(run("r", "1", running("spec")), true)];
+        assert_eq!(factory_summary(&entries, now, 0), (0, "1 running".to_string()));
+        let mut r = run("d", "1", RunState::Completed);
+        r.attempts.push(finished("handoff", Some(epoch(2026, 11, 26, 9, 0))));
+        assert_eq!(
+            factory_summary(&[entry(r, true)], now, 0),
+            (0, "1 done today".to_string())
+        );
     }
 
     #[test]

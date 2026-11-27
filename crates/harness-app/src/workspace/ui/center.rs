@@ -193,7 +193,8 @@ impl HarnessWorkspace {
     }
 
     /// One line above the tab strip while the task's newest factory run is
-    /// not completed: where it is, and the button that moves it on.
+    /// not completed: where it is, **Open in Factory**, and the button that
+    /// moves it on.
     fn render_factory_bar(
         &self,
         task_id: &str,
@@ -228,6 +229,10 @@ impl HarnessWorkspace {
                 .hover(|h| h.bg(hx.surface_hover))
                 .child(label)
         };
+        let open_id = run.id.clone();
+        let open = button("factory-open", "Open in Factory", false).on_click(cx.listener(
+            move |ws, _, window, cx| ws.open_factory_view(Some(&open_id), false, window, cx),
+        ));
         let run_id = run.id.clone();
         let button = match action {
             FactoryBarAction::None => None,
@@ -236,6 +241,11 @@ impl HarnessWorkspace {
             )),
             FactoryBarAction::Retry => Some(button("factory-retry", "Retry", false).on_click(
                 cx.listener(move |ws, _, window, cx| ws.factory_retry(&run_id, window, cx)),
+            )),
+            FactoryBarAction::Answer => Some(button("factory-answer", "Answer", true).on_click(
+                cx.listener(move |ws, _, window, cx| {
+                    ws.open_factory_view(Some(&run_id), true, window, cx)
+                }),
             )),
         };
         Some(
@@ -263,6 +273,7 @@ impl HarnessWorkspace {
                         .tooltip(tip(text.clone()))
                         .child(text),
                 )
+                .child(open)
                 .children(button)
                 .into_any_element(),
         )
