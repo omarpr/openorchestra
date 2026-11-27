@@ -30,6 +30,7 @@ Unreleased is empty.
 ### Fixed
 
 - Messages openOrchestra types into a Codex agent (agent messages, restart nudges, factory answers) are submitted, instead of being left in Codex's input box.
+- Deleting or archiving a task no longer fails with "is not a working tree" when its worktree folder was already removed; the app no longer recreates a removed worktree's folder when it starts.
 - After a restart, a worktree whose editor, chat or diff tab was the one shown opens on that tab again, instead of on another tab.
 - Sidebar task rows line up: a task's repo rows sit under its title, the guide line runs under the avatar, the selected row's highlight spans the tile evenly and badges end at the tile's right padding.
 - The task list uses the sidebar's free space when Projects is collapsed, instead of stopping at 30% of its height.
