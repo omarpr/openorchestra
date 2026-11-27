@@ -122,6 +122,16 @@ impl HarnessWorkspace {
             })
         });
         window.focus(&name.focus_handle(cx), cx);
+        let listed: Vec<&str> = self
+            .factory
+            .workflows
+            .iter()
+            .map(|w| w.name.as_str())
+            .collect();
+        let workflow = crate::workspace::factory::initial_workflow(
+            self.prefs.factory_workflow.as_deref(),
+            &listed,
+        );
         self.new_task = Some(NewTaskDialog {
             focus: ui::ModalFocus::new(cx),
             name,
@@ -133,6 +143,7 @@ impl HarnessWorkspace {
             worktree_for: None,
             factory: false,
             factory_brief_required: false,
+            workflow,
             approvals: std::collections::BTreeMap::new(),
         });
         self.edit = None;
@@ -174,11 +185,37 @@ impl HarnessWorkspace {
         cx.notify();
     }
 
-    /// Fill the dialog's approval ticks from the app's blueprint while
-    /// "Run as factory" is on (a fresh preset each time it is ticked); clear
-    /// them while it is off.
+    /// The workflow the open New Task dialog's factory run would follow.
+    pub(crate) fn new_task_workflow(&self) -> Option<&::factory::Blueprint> {
+        let dialog = self.new_task.as_ref()?;
+        Some(crate::workspace::factory::workflow_named(
+            &self.factory.workflows,
+            &dialog.workflow,
+        ))
+    }
+
+    /// Pick the workflow the dialog's factory run follows; its approval
+    /// ticks start over from that workflow's marks.
+    pub(crate) fn pick_new_task_workflow(&mut self, name: &str, cx: &mut Context<Self>) {
+        let Some(dialog) = self.new_task.as_mut() else {
+            return;
+        };
+        if dialog.workflow == name {
+            return;
+        }
+        dialog.workflow = name.to_string();
+        self.preset_new_task_approvals();
+        cx.notify();
+    }
+
+    /// Fill the dialog's approval ticks from the chosen workflow while
+    /// "Run as factory" is on (a fresh preset each time it is ticked or
+    /// another workflow is picked); clear them while it is off.
     pub(crate) fn preset_new_task_approvals(&mut self) {
-        let rows = crate::workspace::factory::approval_rows(&self.factory.blueprint);
+        let rows = self
+            .new_task_workflow()
+            .map(crate::workspace::factory::approval_rows)
+            .unwrap_or_default();
         if let Some(dialog) = self.new_task.as_mut() {
             dialog.approvals = if dialog.factory {
                 rows.into_iter().collect()
@@ -218,6 +255,7 @@ impl HarnessWorkspace {
         let brief = dialog.brief.read(cx).text(cx);
         let brief = brief.trim().to_string();
         let factory = dialog.factory && offered;
+        let workflow = dialog.workflow.clone();
         let Some(approvals) = crate::workspace::factory::take_submit_approvals(
             factory,
             &brief,
@@ -259,7 +297,7 @@ impl HarnessWorkspace {
             None => self.create_named(&name, &brief, branch.as_deref(), window, cx),
         };
         if factory && let Some(task_id) = task_id {
-            self.start_factory_run(&task_id, &brief, approvals, window, cx);
+            self.start_factory_run(&task_id, &brief, &workflow, approvals, window, cx);
         }
     }
 

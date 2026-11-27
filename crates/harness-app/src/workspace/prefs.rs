@@ -134,6 +134,10 @@ pub(crate) struct Prefs {
     /// `None` = the default corner.
     #[serde(default)]
     pub(crate) conductor_offset: Option<[f32; 2]>,
+    /// The factory workflow last started from New Task, by name; its
+    /// picker starts there while the workflow is still listed.
+    #[serde(default)]
+    pub(crate) factory_workflow: Option<String>,
     /// Show gitignored files in the Files tree and in the ⌘P file finder.
     /// On by default: agents routinely write build output, generated code and
     /// local env files that are ignored, and a tree that hides them makes the
@@ -244,6 +248,7 @@ impl Default for Prefs {
             font_size: None,
             conductor_always_on: true,
             conductor_offset: None,
+            factory_workflow: None,
             show_ignored_files: true,
             shortcuts: Default::default(),
             collapsed: Default::default(),

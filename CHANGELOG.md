@@ -21,6 +21,7 @@ Unreleased is empty.
 - Choose which factory stages wait for your approval when you start a run; a stage waiting for it says what to review, and a spec lists its open questions with options and a recommendation.
 - Factory stage tabs are named for their agent and stage, finished ones are ticked, and task rows show a run's stages.
 - Stop, pause, resume or nudge a factory run from the Factory view: Stop ends it (Retry restarts the stage), Pause interrupts the agent, Resume and Nudge tell it to carry on; a stalled run offers Nudge only while its agent is still there to hear it.
+- The factory has a second workflow, Request to Ready PR: a second agent reviews the change, the app opens the PR and watches CI, and hands it over marked ready for review. Pick it in New Task.
 
 ### Changed
 

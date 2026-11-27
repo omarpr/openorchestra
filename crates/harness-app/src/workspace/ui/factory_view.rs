@@ -27,7 +27,7 @@ use super::factory_list::{group_color, group_label};
 use super::factory_record::{new_markdown, quiet_button, refresh_markdown};
 use super::toggled;
 use crate::workspace::agents::agent_icon;
-use crate::workspace::factory::run_stage;
+use crate::workspace::factory::{run_stage, workflow_named};
 use crate::workspace::factory_board::{
     BoardEntry, CurrentTone, EntryWorkflow, Group, ReviewBrief, RowAction, StageMark, answers_match, display_stamp,
     factory_summary, group_of, grouped, keep_chosen, load_board, local_offset_secs, progress_label,
@@ -940,7 +940,7 @@ impl HarnessWorkspace {
             .as_ref()
             .is_none_or(|d| d.run_id != e.run.id || d.source != WorkflowSource::Own);
         let drawn = stale.then(|| {
-            let current = || self.factory.blueprint.clone();
+            let current = || workflow_named(&self.factory.workflows, &e.run.blueprint).clone();
             let (source, blueprint) = match self.factory_run_blueprint(&e.run.id) {
                 Some(bp) => (WorkflowSource::Own, bp.clone()),
                 None => match &e.workflow {
@@ -1214,7 +1214,9 @@ impl HarnessWorkspace {
         }
         match &e.workflow {
             EntryWorkflow::Own(bp) => Some(bp),
-            EntryWorkflow::Missing => Some(&self.factory.blueprint),
+            EntryWorkflow::Missing => {
+                Some(workflow_named(&self.factory.workflows, &e.run.blueprint))
+            }
             EntryWorkflow::Unreadable => None,
         }
     }
@@ -1380,7 +1382,10 @@ impl HarnessWorkspace {
         };
         let (bp, source) = match view.drawn.as_ref().filter(|d| d.run_id == e.run.id) {
             Some(d) => (&d.blueprint, d.source),
-            None => (&self.factory.blueprint, WorkflowSource::Current),
+            None => (
+                workflow_named(&self.factory.workflows, &e.run.blueprint),
+                WorkflowSource::Current,
+            ),
         };
         let note = workflow_note(source, e.run.snapshot_late);
         let agent = self.factory_agent(&e.task_id);

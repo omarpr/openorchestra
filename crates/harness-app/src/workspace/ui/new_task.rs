@@ -171,7 +171,8 @@ impl HarnessWorkspace {
                     d.child(render_factory_checkbox(factory_on, hx, cx))
                 })
                 .when(factory_offered && factory_on, |d| {
-                    d.child(self.render_new_task_approvals(hx, cx))
+                    d.child(self.render_new_task_workflows(hx, cx))
+                        .child(self.render_new_task_approvals(hx, cx))
                 })
                 .child(
                     div()
@@ -325,6 +326,77 @@ impl HarnessWorkspace {
             .child("ⓘ")
     }
 
+    /// The "Workflow" picker under "Run as factory": one row per listed
+    /// workflow, the chosen one ticked, in the project list's row style.
+    /// Indented to line up with the label.
+    fn render_new_task_workflows(
+        &self,
+        hx: &HarnessTheme,
+        cx: &mut Context<Self>,
+    ) -> impl IntoElement {
+        let chosen = self.new_task_workflow().map(|w| w.name.clone());
+        let mut list = div()
+            .flex()
+            .flex_col()
+            .gap_0p5()
+            .p_1()
+            .rounded_md()
+            .border_1()
+            .border_color(hx.border);
+        for (i, workflow) in self.factory.workflows.iter().enumerate() {
+            let name = workflow.name.clone();
+            let on = chosen.as_ref() == Some(&name);
+            let pick = name.clone();
+            list = list.child(
+                modal_control(
+                    ("new-task-workflow", i),
+                    format!("Workflow: {name}"),
+                    gpui::Role::RadioButton,
+                    hx,
+                )
+                .aria_toggled(toggled(on))
+                .flex()
+                .items_center()
+                .gap_2()
+                .h(px(32.0))
+                .px_2()
+                .cursor_pointer()
+                .when(on, |d| d.bg(tint(hx.accent, 0.10)))
+                .hover(|d| d.bg(hx.surface_hover))
+                .on_click(cx.listener(move |ws, _, _, cx| {
+                    cx.stop_propagation();
+                    ws.pick_new_task_workflow(&pick, cx);
+                }))
+                .child(checkbox_box(on, hx))
+                .child(
+                    div()
+                        .flex_1()
+                        .min_w_0()
+                        .text_sm()
+                        .text_color(project_name_color(on, hx))
+                        .whitespace_nowrap()
+                        .overflow_hidden()
+                        .text_ellipsis()
+                        .child(name),
+                ),
+            );
+        }
+        // px_1 + the 16px box + gap_2 of the checkbox above.
+        div()
+            .flex()
+            .flex_col()
+            .gap_1()
+            .pl(px(28.0))
+            .child(
+                div()
+                    .text_xs()
+                    .font_weight(gpui::FontWeight::SEMIBOLD)
+                    .text_color(hx.tx2)
+                    .child("Workflow"),
+            )
+            .child(list)
+    }
+
     /// One row per stage under "Run as factory": the stage's name, then its
     /// "Ask me before moving on" tick. Indented to line up with the label.
     fn render_new_task_approvals(
@@ -332,7 +404,10 @@ impl HarnessWorkspace {
         hx: &HarnessTheme,
         cx: &mut Context<Self>,
     ) -> impl IntoElement {
-        let rows = crate::workspace::factory::approval_rows(&self.factory.blueprint);
+        let rows = self
+            .new_task_workflow()
+            .map(crate::workspace::factory::approval_rows)
+            .unwrap_or_default();
         let marks = self.new_task.as_ref().map(|d| &d.approvals);
         // px_1 + the 16px box + gap_2 of the checkbox above.
         let mut col = div().flex().flex_col().pl(px(28.0));

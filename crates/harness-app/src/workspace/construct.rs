@@ -160,7 +160,7 @@ impl HarnessWorkspace {
         let (a2a_inbox_tx, a2a_inbox_rx) =
             crossbeam_channel::unbounded::<a2a_broker::InboxDelivery>();
 
-        let (factory, factory_warning) =
+        let (factory, factory_warnings) =
             super::factory::FactoryState::load(&data_dir, task_store.tasks());
 
         let mut this = Self {
@@ -339,12 +339,15 @@ impl HarnessWorkspace {
             confirm_removal: None,
             factory,
         };
-        // Before the warning, so a broken blueprint is the note left on
-        // screen; each stall still raises its own alert.
+        // Before the warnings, so a broken workflow file is the note left
+        // on screen; each stall still raises its own alert.
         this.factory_announce_load_stalls(cx);
         this.reload_factory_board(cx);
-        if let Some(warning) = factory_warning {
-            this.set_error_note(warning);
+        if !factory_warnings.is_empty() {
+            for warning in &factory_warnings {
+                log::warn!("{warning}");
+            }
+            this.set_error_note(factory_warnings.join(" "));
         }
         // Appearance before panes: restore_tabs may open an Editor, which
         // constructs a hosted Workspace that observes window appearance and

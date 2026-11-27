@@ -450,8 +450,12 @@ struct NewTaskDialog {
     factory: bool,
     /// Submitted as a factory run with an empty brief.
     factory_brief_required: bool,
+    /// The factory workflow the run follows, by name: one of the listed
+    /// workflows, picked under "Run as factory".
+    workflow: String,
     /// Per stage, "Ask me before moving on" for this one run. Preset from the
-    /// app's blueprint whenever "Run as factory" is on; empty while it is off.
+    /// chosen workflow whenever "Run as factory" is on or another workflow is
+    /// picked; empty while it is off.
     approvals: std::collections::BTreeMap<String, bool>,
 }
 

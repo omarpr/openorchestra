@@ -31,9 +31,10 @@ const RELOAD_GRACE: Duration = Duration::from_secs(30);
 /// muted: an answer-only run completes mid-turn, and the turn ends after.
 const FINISHED_ALERT_GRACE: Duration = Duration::from_secs(120);
 
-/// Live factory runs and the blueprint they follow.
+/// Live factory runs, and the workflows a new run can follow.
 pub(crate) struct FactoryState {
-    pub(crate) blueprint: Blueprint,
+    /// The built-ins and the user's, as [`load_workflows`] lists them.
+    pub(crate) workflows: Vec<Blueprint>,
     /// Keyed by run id. Finished runs stay for the session, so the task's
     /// run bar can still show them and a failed run can be retried.
     runs: HashMap<String, LiveRun>,
@@ -92,14 +93,14 @@ impl LiveRun {
 }
 
 impl FactoryState {
-    /// The blueprint (and a warning when the user's is broken), and the
-    /// resumable runs of `tasks` from disk, so a restart resumes polling
+    /// The workflows (and a warning per user file that did not load), and
+    /// the resumable runs of `tasks` from disk, so a restart resumes polling
     /// and a failed run can still be retried.
     pub(crate) fn load(
         data_dir: &Path,
         tasks: &[worktrees::Task],
-    ) -> (FactoryState, Option<String>) {
-        let (blueprint, warning) = load_blueprint(data_dir);
+    ) -> (FactoryState, Vec<String>) {
+        let (workflows, warnings) = load_workflows(data_dir);
         let tasks_root = data_dir.join("tasks");
         let now = super::now_stamp();
         let mut runs = HashMap::new();
@@ -119,6 +120,7 @@ impl FactoryState {
                 log::warn!("could not take the lease on factory run {}: {e}", run.id);
                 None
             });
+            let current = workflow_named(&workflows, &run.blueprint).clone();
             let (live, parked) = adopt_run(
                 &runs_dir,
                 slug,
@@ -126,7 +128,7 @@ impl FactoryState {
                 member.path.clone(),
                 &member.worktree_id,
                 lease,
-                &blueprint,
+                &current,
                 &now,
             );
             if parked {
@@ -135,11 +137,11 @@ impl FactoryState {
             runs.insert(live.run.id.clone(), live);
         }
         let state = FactoryState {
-            blueprint,
+            workflows,
             runs,
             parked_on_load,
         };
-        (state, warning)
+        (state, warnings)
     }
 }
 
@@ -255,24 +257,101 @@ fn adopt_run(
     (live, interrupted)
 }
 
-/// `<data_dir>/factory/blueprint.yaml` when it exists, else the built-in
-/// blueprint. A file that does not load falls back to the built-in, with a
-/// warning to show.
-pub(crate) fn load_blueprint(data_dir: &Path) -> (Blueprint, Option<String>) {
-    let path = data_dir.join("factory").join("blueprint.yaml");
-    if !path.exists() {
-        return (Blueprint::builtin(), None);
-    }
-    match Blueprint::load(&path) {
-        Ok(bp) => (bp, None),
-        Err(e) => (
-            Blueprint::builtin(),
-            Some(format!(
+/// The workflow every run falls back to, and New Task starts on.
+pub(crate) const DEFAULT_WORKFLOW: &str = "Request to PR";
+
+/// The workflows New Task offers: the built-ins, then each
+/// `<data_dir>/factory/workflows/*/blueprint.yaml` (by folder name) and
+/// `<data_dir>/factory/blueprint.yaml` that loads. A user workflow named
+/// like one already listed takes its place. Each file that does not load is
+/// left out, with a warning to show.
+pub(crate) fn load_workflows(data_dir: &Path) -> (Vec<Blueprint>, Vec<String>) {
+    let factory_dir = data_dir.join("factory");
+    let mut folders: Vec<PathBuf> = std::fs::read_dir(factory_dir.join("workflows"))
+        .into_iter()
+        .flatten()
+        .flatten()
+        .map(|entry| entry.path().join("blueprint.yaml"))
+        .filter(|path| path.is_file())
+        .collect();
+    folders.sort();
+    folders.push(factory_dir.join("blueprint.yaml"));
+    let mut workflows = Blueprint::builtins();
+    let mut warnings = Vec::new();
+    for path in folders.into_iter().filter(|path| path.exists()) {
+        match Blueprint::load(&path) {
+            Ok(bp) => match workflows.iter_mut().find(|w| w.name == bp.name) {
+                Some(slot) => *slot = bp,
+                None => workflows.push(bp),
+            },
+            Err(e) => warnings.push(format!(
                 "Factory blueprint {} did not load ({e}); using the built-in one.",
                 path.display()
             )),
-        ),
+        }
     }
+    (workflows, warnings)
+}
+
+/// The workflow named `name` in `workflows`, else Request to PR (a run from
+/// before snapshots, whose workflow is gone or was named `default`).
+pub(crate) fn workflow_named<'a>(workflows: &'a [Blueprint], name: &str) -> &'a Blueprint {
+    workflows
+        .iter()
+        .find(|w| w.name == name)
+        .or_else(|| workflows.iter().find(|w| w.name == DEFAULT_WORKFLOW))
+        .unwrap_or(&workflows[0])
+}
+
+/// The workflow New Task's picker starts on: the one last started while it
+/// is still listed, else Request to PR.
+pub(crate) fn initial_workflow(last: Option<&str>, names: &[&str]) -> String {
+    last.filter(|name| names.contains(name))
+        .unwrap_or(DEFAULT_WORKFLOW)
+        .to_string()
+}
+
+/// The agent that runs `stage` on a task of `task_kind`: the stage's own,
+/// with `other` the second agent (Codex, or Claude Code on a Codex task),
+/// else the task's.
+pub(crate) fn stage_agent(stage: &::factory::Stage, task_kind: &AgentKind) -> AgentKind {
+    match stage.agent.as_deref() {
+        None => task_kind.clone(),
+        Some("other") if *task_kind == AgentKind::Codex => AgentKind::ClaudeCode,
+        Some("other") => AgentKind::Codex,
+        Some(name) => AgentKind::from(name),
+    }
+}
+
+/// Why `bp` cannot run on a task of `task_kind`: the first agent stage, in
+/// running order, whose agent the factory cannot drive, is not `installed`,
+/// or has a custom launch command (`overridden`). `None` when every one can.
+pub(crate) fn workflow_refusal(
+    bp: &Blueprint,
+    task_kind: &AgentKind,
+    installed: &dyn Fn(&AgentKind) -> bool,
+    overridden: &dyn Fn(&AgentKind) -> bool,
+) -> Option<String> {
+    bp.stage_order()
+        .into_iter()
+        .filter_map(|name| bp.stage(name))
+        .filter(|stage| !bp.is_foreman(stage))
+        .find_map(|stage| {
+            let kind = stage_agent(stage, task_kind);
+            let agent = agent_display(&kind);
+            let name = &stage.name;
+            if !factory_supported(&kind) {
+                Some(format!("{name} needs {agent}, which the factory cannot run yet"))
+            } else if !installed(&kind) {
+                Some(format!("{name} needs {agent}, which isn't installed"))
+            } else if overridden(&kind) {
+                Some(format!(
+                    "{name} needs {agent}, which the factory can't run with a custom launch command (Settings → Agents)"
+                ))
+            } else {
+                None
+            }
+        })
 }
 
 /// The agent kinds whose first user turn is a positional `-- <prompt>`.
@@ -914,15 +993,17 @@ fn no_pr_note(run: &Run, task: &str) -> Option<String> {
 }
 
 impl HarnessWorkspace {
-    /// Start a factory run of the built-in (or the user's) blueprint on
+    /// Start a factory run of the listed workflow named `workflow` on
     /// `task_id`, for `request`, with `approvals` marking stages that pause
-    /// for approval in this run. The blueprint is saved with the run, which
-    /// follows that copy from then on. Refused, with a note, for a task the
-    /// factory cannot run.
+    /// for approval in this run. The workflow is saved with the run, which
+    /// follows that copy from then on. Refused, with a note and nothing
+    /// created, for a task the factory cannot run, or a workflow stage
+    /// whose agent it cannot start.
     pub(crate) fn start_factory_run(
         &mut self,
         task_id: &str,
         request: &str,
+        workflow: &str,
         approvals: BTreeMap<String, bool>,
         window: &mut Window,
         cx: &mut Context<Self>,
@@ -960,6 +1041,27 @@ impl HarnessWorkspace {
                 format!("`{program}` is not on PATH, so the factory cannot start {agent}.")
             })
         };
+        let blueprint = self
+            .factory
+            .workflows
+            .iter()
+            .find(|w| w.name == workflow)
+            .cloned();
+        let refusal = refusal.or_else(|| match &blueprint {
+            None => Some(format!(
+                "‘{}’: the factory workflow ‘{workflow}’ is not listed any more.",
+                task.name
+            )),
+            Some(bp) => workflow_refusal(
+                bp,
+                &task.agent_kind,
+                &|kind| {
+                    agent_runtime::resolve_on_path(agent_runtime::default_invocation(kind).0)
+                        .is_some()
+                },
+                &|kind| self.has_command_override(kind),
+            ),
+        });
         if let Some(refusal) = refusal {
             self.set_error_note(refusal);
             cx.notify();
@@ -993,7 +1095,9 @@ impl HarnessWorkspace {
                 return;
             }
         };
-        let blueprint = self.factory.blueprint.clone();
+        let Some(blueprint) = blueprint else {
+            return;
+        };
         if let Err(e) = ::factory::save_blueprint_snapshot(&runs_dir, &id, &blueprint) {
             self.set_error_note(format!(
                 "‘{}’: could not start a factory run ({e}).",
@@ -1022,6 +1126,9 @@ impl HarnessWorkspace {
                 ended_at: None,
             },
         );
+        // New Task starts on this workflow next time.
+        self.prefs.factory_workflow = Some(workflow.to_string());
+        self.save_prefs(cx);
         self.save_factory_run(&id, cx);
         self.apply_factory_step(&id, step, window, cx);
         // Without gh the run can still do its work, but not open its PR:
@@ -1156,6 +1263,7 @@ impl HarnessWorkspace {
             }
         };
         // Loaded for an action the user just took on it: no parked note.
+        let current = workflow_named(&self.factory.workflows, &run.blueprint).clone();
         let (live, _) = adopt_run(
             &runs_dir,
             task.slug.clone(),
@@ -1163,7 +1271,7 @@ impl HarnessWorkspace {
             member.path.clone(),
             &member.worktree_id,
             Some(lease),
-            &self.factory.blueprint,
+            &current,
             &super::now_stamp(),
         );
         self.factory.runs.insert(run_id.to_string(), live);
@@ -2942,31 +3050,179 @@ mod tests {
         assert!(has_content(&path));
     }
 
+    fn named_yaml(name: &str) -> String {
+        format!(
+            "blueprint:\n  name: {name}\n  start:\n    to: build\n  stages:\n    build:\n      worker: builder\n      prompt: Build it.\n      to: end\n"
+        )
+    }
+
+    fn names(workflows: &[Blueprint]) -> Vec<&str> {
+        workflows.iter().map(|b| b.name.as_str()).collect()
+    }
+
     #[test]
-    fn user_blueprint_overrides_the_builtin_and_a_broken_one_falls_back_with_a_warning() {
+    fn the_builtins_are_listed_when_the_user_has_no_workflows() {
         let data = tempfile::tempdir().unwrap();
-        let builtin = ::factory::Blueprint::builtin();
+        let (workflows, warnings) = load_workflows(data.path());
+        assert_eq!(workflows, Blueprint::builtins());
+        assert!(warnings.is_empty(), "{warnings:?}");
+    }
 
-        let (bp, warning) = load_blueprint(data.path());
-        assert_eq!(bp, builtin);
-        assert_eq!(warning, None);
+    #[test]
+    fn user_workflows_join_the_builtins_and_replace_by_name() {
+        let data = tempfile::tempdir().unwrap();
+        let root = data.path().join("factory").join("workflows");
+        for (folder, yaml) in [
+            ("mine", named_yaml("Mine")),
+            ("my-pr", named_yaml("Request to PR")),
+            ("broken", "blueprint: [not, a, map".to_string()),
+        ] {
+            std::fs::create_dir_all(root.join(folder)).unwrap();
+            std::fs::write(root.join(folder).join("blueprint.yaml"), yaml).unwrap();
+        }
+        let (workflows, warnings) = load_workflows(data.path());
+        assert_eq!(
+            names(&workflows),
+            ["Request to PR", "Request to Ready PR", "Mine"]
+        );
+        assert!(
+            workflows[0].stage("build").is_some(),
+            "the user's Request to PR replaces the built-in in its place"
+        );
+        assert_eq!(warnings.len(), 1, "{warnings:?}");
+        assert!(warnings[0].contains("broken"), "{}", warnings[0]);
+        assert!(warnings[0].contains("did not load"), "{}", warnings[0]);
+    }
 
+    #[test]
+    fn the_old_single_blueprint_file_is_listed_too() {
+        let data = tempfile::tempdir().unwrap();
         let dir = data.path().join("factory");
         std::fs::create_dir_all(&dir).unwrap();
-        std::fs::write(
-            dir.join("blueprint.yaml"),
-            "blueprint:\n  name: mine\n  start:\n    to: build\n  stages:\n    build:\n      worker: builder\n      prompt: Build it.\n      to: end\n",
-        )
-        .unwrap();
-        let (bp, warning) = load_blueprint(data.path());
-        assert_eq!(bp.name, "mine");
-        assert_eq!(warning, None);
+        std::fs::write(dir.join("blueprint.yaml"), named_yaml("mine")).unwrap();
+        let (workflows, warnings) = load_workflows(data.path());
+        assert_eq!(
+            names(&workflows),
+            ["Request to PR", "Request to Ready PR", "mine"]
+        );
+        assert!(warnings.is_empty(), "{warnings:?}");
 
         std::fs::write(dir.join("blueprint.yaml"), "blueprint: [not, a, map").unwrap();
-        let (bp, warning) = load_blueprint(data.path());
-        assert_eq!(bp, builtin);
-        let warning = warning.expect("a broken blueprint warns");
-        assert!(warning.contains("blueprint.yaml"), "{warning}");
+        let (workflows, warnings) = load_workflows(data.path());
+        assert_eq!(workflows, Blueprint::builtins());
+        assert_eq!(warnings.len(), 1, "{warnings:?}");
+        assert!(warnings[0].contains("blueprint.yaml"), "{}", warnings[0]);
+    }
+
+    #[test]
+    fn a_run_follows_the_workflow_of_its_name_else_request_to_pr() {
+        let workflows = Blueprint::builtins();
+        assert_eq!(
+            workflow_named(&workflows, "Request to Ready PR").name,
+            "Request to Ready PR"
+        );
+        assert_eq!(workflow_named(&workflows, "default").name, "Request to PR");
+        assert_eq!(workflow_named(&workflows, "gone").name, "Request to PR");
+    }
+
+    fn agent_stage(agent: Option<&str>) -> ::factory::Stage {
+        let mut stage = user_bp().stage("build").unwrap().clone();
+        stage.agent = agent.map(str::to_string);
+        stage
+    }
+
+    #[test]
+    fn other_is_codex_unless_the_task_runs_codex() {
+        let other = agent_stage(Some("other"));
+        assert_eq!(stage_agent(&other, &AgentKind::Pi), AgentKind::Codex);
+        assert_eq!(
+            stage_agent(&other, &AgentKind::ClaudeCode),
+            AgentKind::Codex
+        );
+        assert_eq!(
+            stage_agent(&other, &AgentKind::Codex),
+            AgentKind::ClaudeCode
+        );
+        assert_eq!(
+            stage_agent(&agent_stage(None), &AgentKind::Pi),
+            AgentKind::Pi
+        );
+        assert_eq!(
+            stage_agent(&agent_stage(None), &AgentKind::Codex),
+            AgentKind::Codex
+        );
+        assert_eq!(
+            stage_agent(&agent_stage(Some("pi")), &AgentKind::ClaudeCode),
+            AgentKind::Pi
+        );
+        assert_eq!(
+            stage_agent(&agent_stage(Some("claude-code")), &AgentKind::Codex),
+            AgentKind::ClaudeCode
+        );
+    }
+
+    fn ready_pr() -> Blueprint {
+        Blueprint::builtin_named("Request to Ready PR").unwrap()
+    }
+
+    #[test]
+    fn a_missing_stage_agent_refuses_the_run() {
+        let no_codex = |k: &AgentKind| *k != AgentKind::Codex;
+        let never = |_: &AgentKind| false;
+        assert_eq!(
+            workflow_refusal(&ready_pr(), &AgentKind::ClaudeCode, &no_codex, &never),
+            Some("self_review needs Codex, which isn't installed".to_string())
+        );
+        let all = |_: &AgentKind| true;
+        assert_eq!(
+            workflow_refusal(&ready_pr(), &AgentKind::ClaudeCode, &all, &never),
+            None
+        );
+        // Request to PR names no agent: the task's own agent was checked
+        // with the task.
+        assert_eq!(
+            workflow_refusal(
+                &Blueprint::builtin(),
+                &AgentKind::ClaudeCode,
+                &no_codex,
+                &never
+            ),
+            None
+        );
+    }
+
+    #[test]
+    fn an_overridden_stage_agent_refuses_the_run() {
+        let all = |_: &AgentKind| true;
+        let claude_overridden = |k: &AgentKind| *k == AgentKind::ClaudeCode;
+        assert_eq!(
+            workflow_refusal(&ready_pr(), &AgentKind::Codex, &all, &claude_overridden),
+            Some(
+                "self_review needs Claude Code, which the factory can't run with a custom launch command (Settings → Agents)"
+                    .to_string()
+            )
+        );
+        // On a Claude Code task the review runs on Codex.
+        let codex_overridden = |k: &AgentKind| *k == AgentKind::Codex;
+        assert_eq!(
+            workflow_refusal(&ready_pr(), &AgentKind::ClaudeCode, &all, &codex_overridden),
+            Some(
+                "self_review needs Codex, which the factory can't run with a custom launch command (Settings → Agents)"
+                    .to_string()
+            )
+        );
+    }
+
+    #[test]
+    fn the_picker_starts_on_the_last_workflow_still_listed() {
+        let listed = ["Request to PR", "Request to Ready PR", "Mine"];
+        assert_eq!(
+            initial_workflow(Some("Request to Ready PR"), &listed),
+            "Request to Ready PR"
+        );
+        assert_eq!(initial_workflow(Some("Mine"), &listed), "Mine");
+        assert_eq!(initial_workflow(Some("Gone"), &listed), "Request to PR");
+        assert_eq!(initial_workflow(None, &listed), "Request to PR");
     }
 
     fn task(slug: &str, members: usize, archived: bool) -> worktrees::Task {
