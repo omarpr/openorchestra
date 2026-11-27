@@ -5,22 +5,24 @@
 //! is hidden, and nothing keyed on the selection changes, so closing it
 //! returns to the task. Not persisted.
 //!
-//! This file holds the view's state, opening and closing, its board refresh
-//! and the two-column frame. The run list and the run pane drawn here are
+//! The board it shows, every run read from disk, is the workspace's
+//! (`factory_board`), shared with the sidebar's Factory entry so the two
+//! always agree. This file holds the view's state, opening and closing, the
+//! board's refresh and the two-column frame. The run list and the run pane drawn here are
 //! stand-ins for the full list, graph and stage record.
 
 use std::collections::HashSet;
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
 use super::super::*;
 use crate::workspace::factory::run_stage;
 use crate::workspace::factory_board::{
     BoardEntry, Group, factory_summary, group_of, grouped, load_board, local_offset_secs, row_line,
-    runs_summary,
 };
 
-/// How often an open view re-reads every run from disk, for the runs other
-/// openOrchestra instances drive (this one's own saves refresh it at once).
+/// How often the board is re-read from disk while the view is open, for the
+/// runs other openOrchestra instances drive (this one's own saves refresh
+/// it at once).
 const BOARD_REFRESH: Duration = Duration::from_secs(5);
 
 /// The run list's width; the run's graph and record take the rest.
@@ -44,12 +46,6 @@ pub(crate) struct FactoryView {
     /// Which parts of which attempts (by index into the run's attempts)
     /// are expanded. Cleared when another run is chosen.
     pub expanded: HashSet<(usize, Expand)>,
-    /// Every run of every non-archived task, as last read from disk.
-    pub board: Vec<BoardEntry>,
-    /// When `board` was read.
-    // Read by the run list's elapsed times.
-    #[allow(dead_code)]
-    pub refreshed: Instant,
     /// The feedback box for a stage awaiting approval.
     pub feedback: Entity<Editor>,
     /// The answer box for an agent's question.
@@ -62,21 +58,21 @@ pub(crate) struct FactoryView {
 }
 
 impl FactoryView {
-    fn entry(&self, run_id: &str) -> Option<&BoardEntry> {
-        self.board.iter().find(|e| e.run.id == run_id)
-    }
-
     /// Show run `run_id` (or none) on the right with its current stage's
     /// record open.
-    fn choose(&mut self, run_id: Option<String>) {
+    fn choose(&mut self, board: &[BoardEntry], run_id: Option<String>) {
         self.open_stage = run_id
             .as_deref()
-            .and_then(|id| self.entry(id))
+            .and_then(|id| board_entry(board, id))
             .map(|e| run_stage(&e.run))
             .filter(|stage| !stage.is_empty());
         self.chosen = run_id;
         self.expanded.clear();
     }
+}
+
+fn board_entry<'a>(board: &'a [BoardEntry], run_id: &str) -> Option<&'a BoardEntry> {
+    board.iter().find(|e| e.run.id == run_id)
 }
 
 /// The run the list shows first: the top row of its first group.
@@ -110,10 +106,6 @@ fn note_editor(
 }
 
 impl HarnessWorkspace {
-    fn factory_board_from_disk(&self) -> Vec<BoardEntry> {
-        load_board(&self.data_dir.join("tasks"), self.task_store.tasks())
-    }
-
     /// Open the Factory view, or bring it to `run_id` when it is open:
     /// choose `run_id` (else, on first opening, the first listed run) and
     /// open its current stage. `focus_answer` puts the keyboard in the
@@ -144,8 +136,6 @@ impl HarnessWorkspace {
                 chosen: None,
                 open_stage: None,
                 expanded: HashSet::new(),
-                board: Vec::new(),
-                refreshed: Instant::now(),
                 feedback,
                 answer,
                 focus: cx.focus_handle(),
@@ -153,16 +143,17 @@ impl HarnessWorkspace {
             });
         }
         self.reload_factory_board();
+        let board = &self.factory_board;
         let Some(view) = self.factory_view.as_mut() else {
             return;
         };
         let named = run_id
-            .filter(|id| view.entry(id).is_some())
+            .filter(|id| board_entry(board, id).is_some())
             .map(str::to_string);
         if let Some(id) = named {
-            view.choose(Some(id));
+            view.choose(board, Some(id));
         } else if opening {
-            view.choose(first_listed(&view.board));
+            view.choose(board, first_listed(board));
         }
         if focus_answer {
             window.focus(&view.answer.focus_handle(cx), cx);
@@ -173,6 +164,9 @@ impl HarnessWorkspace {
         cx.notify();
     }
 
+    // Every way out so far selects a task or project, and `select` closes
+    // the view itself; this is for leaving it without moving anywhere.
+    #[allow(dead_code)]
     /// Close the Factory view; the keyboard goes back to the active pane.
     /// Nothing happens when it is not open.
     pub(crate) fn close_factory_view(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -183,34 +177,27 @@ impl HarnessWorkspace {
         cx.notify();
     }
 
-    /// Re-read the open view's board from disk and repaint.
+    /// Re-read the board from disk and repaint.
     pub(crate) fn refresh_factory_board(&mut self, cx: &mut Context<Self>) {
-        if self.factory_view.is_some() {
-            self.reload_factory_board();
-            cx.notify();
-        }
+        self.reload_factory_board();
+        cx.notify();
     }
 
     /// [`Self::refresh_factory_board`] without the repaint, for callers that
-    /// notify themselves. With no run chosen (the board was empty), or the
-    /// chosen one gone from it (its task was archived), the first listed
-    /// run is chosen.
+    /// notify themselves: once the workspace is built, after every save of a
+    /// run, and on opening the view. In an open view, with no run chosen
+    /// (the board was empty) or the chosen one gone from it (its task was
+    /// archived), the first listed run is chosen.
     pub(crate) fn reload_factory_board(&mut self) {
-        if self.factory_view.is_none() {
-            return;
-        }
-        let board = self.factory_board_from_disk();
-        let Some(view) = self.factory_view.as_mut() else {
-            return;
-        };
-        view.board = board;
-        view.refreshed = Instant::now();
-        if view
-            .chosen
-            .as_deref()
-            .is_none_or(|id| view.entry(id).is_none())
+        self.factory_board = load_board(&self.data_dir.join("tasks"), self.task_store.tasks());
+        let board = &self.factory_board;
+        if let Some(view) = self.factory_view.as_mut()
+            && view
+                .chosen
+                .as_deref()
+                .is_none_or(|id| board_entry(board, id).is_none())
         {
-            view.choose(first_listed(&view.board));
+            view.choose(board, first_listed(board));
         }
     }
 
@@ -219,7 +206,7 @@ impl HarnessWorkspace {
         if let Some(view) = self.factory_view.as_mut()
             && view.chosen.as_deref() != Some(run_id)
         {
-            view.choose(Some(run_id.to_string()));
+            view.choose(&self.factory_board, Some(run_id.to_string()));
             cx.notify();
         }
     }
@@ -236,21 +223,10 @@ impl HarnessWorkspace {
         true
     }
 
-    /// The sidebar Factory entry's need-you count and second line. From the
-    /// open view's board; with the view closed, from the runs this session
-    /// has in memory, since reading every run from disk is too slow for
-    /// every frame.
+    /// The sidebar Factory entry's need-you count and second line, from the
+    /// board the view shows.
     pub(crate) fn factory_entry_summary(&self) -> (usize, String) {
-        let (now, offset) = (now_secs(), local_offset_secs());
-        match &self.factory_view {
-            Some(view) => factory_summary(&view.board, now, offset),
-            None => runs_summary(
-                self.factory_live_runs()
-                    .filter(|r| self.task_store.get(&r.task_id).is_some_and(|t| !t.archived)),
-                now,
-                offset,
-            ),
-        }
+        factory_summary(&self.factory_board, now_secs(), local_offset_secs())
     }
 
     /// The empty state's **Start a factory run**: the New Task dialog with
@@ -299,7 +275,7 @@ impl HarnessWorkspace {
             .h_full()
             .min_w_0()
             .bg(hx.bg0);
-        if view.board.is_empty() {
+        if self.factory_board.is_empty() {
             return frame
                 .child(self.render_factory_empty(hx, cx))
                 .into_any_element();
@@ -375,8 +351,8 @@ impl HarnessWorkspace {
         hx: &HarnessTheme,
         cx: &mut Context<Self>,
     ) -> AnyElement {
-        let running = view
-            .board
+        let running = self
+            .factory_board
             .iter()
             .filter(|e| group_of(&e.run) == Group::Running)
             .count();
@@ -390,7 +366,7 @@ impl HarnessWorkspace {
             .overflow_y_scroll()
             .px_1()
             .pb_2();
-        for (_, rows) in grouped(&view.board) {
+        for (_, rows) in grouped(&self.factory_board) {
             for e in rows {
                 let selected = view.chosen.as_deref() == Some(e.run.id.as_str());
                 let id = e.run.id.clone();
@@ -473,7 +449,11 @@ impl HarnessWorkspace {
         hx: &HarnessTheme,
         cx: &mut Context<Self>,
     ) -> AnyElement {
-        let Some(e) = view.chosen.as_deref().and_then(|id| view.entry(id)) else {
+        let Some(e) = view
+            .chosen
+            .as_deref()
+            .and_then(|id| board_entry(&self.factory_board, id))
+        else {
             return div()
                 .flex()
                 .flex_1()

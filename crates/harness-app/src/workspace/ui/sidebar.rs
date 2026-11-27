@@ -750,7 +750,6 @@ impl HarnessWorkspace {
                         ))
                     })
                     .on_click(cx.listener(move |ws, _, window, cx| {
-                        ws.close_factory_view(window, cx);
                         ws.select(
                             Selection::Task {
                                 task_id: tid_click.clone(),
@@ -936,7 +935,6 @@ impl HarnessWorkspace {
                         move |d| d.bg(hover_bg)
                     })
                     .on_click(cx.listener(move |ws, _, window, cx| {
-                        ws.close_factory_view(window, cx);
                         ws.select(
                             Selection::Task {
                                 task_id: tid.clone(),

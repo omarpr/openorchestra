@@ -11,6 +11,11 @@ impl HarnessWorkspace {
     pub(crate) fn select(&mut self, sel: Selection, window: &mut Window, cx: &mut Context<Self>) {
         // Heal any hooks-poisoned Main editor before leaving this selection.
         self.exit_hooks_edit(window, cx);
+        // Every way the user moves to a task or project (a sidebar row,
+        // keyboard switching, a notification, the conductor, a new task)
+        // comes through here, and lands on it: an open Factory view closes.
+        // The focus below goes to the newly selected pane.
+        self.factory_view = None;
         self.selection = sel;
         self.menu = None;
         self.tab_context_menu = None;

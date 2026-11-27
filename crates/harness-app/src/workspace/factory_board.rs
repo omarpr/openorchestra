@@ -200,18 +200,9 @@ pub(crate) fn factory_summary(
     now_secs: u64,
     offset_secs: i32,
 ) -> (usize, String) {
-    runs_summary(entries.iter().map(|e| &e.run), now_secs, offset_secs)
-}
-
-/// [`factory_summary`] over bare runs, for when no board is loaded.
-pub(crate) fn runs_summary<'a>(
-    runs: impl IntoIterator<Item = &'a Run>,
-    now_secs: u64,
-    offset_secs: i32,
-) -> (usize, String) {
     let today = local_time(&now_secs.to_string(), offset_secs).map(|t| t.date());
     let (mut need_you, mut running, mut done_today) = (0, 0, 0);
-    for run in runs {
+    for run in entries.iter().map(|e| &e.run) {
         match group_of(run) {
             Group::NeedsYou => need_you += 1,
             Group::Running => running += 1,

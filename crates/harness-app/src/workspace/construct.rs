@@ -231,6 +231,7 @@ impl HarnessWorkspace {
             edit: None,
             new_task: None,
             factory_view: None,
+            factory_board: Vec::new(),
             start_specialists: None,
             task_brokers: HashMap::new(),
             a2a_change_tx,
@@ -338,6 +339,7 @@ impl HarnessWorkspace {
         // Before the warning, so a broken blueprint is the note left on
         // screen; each stall still raises its own alert.
         this.factory_announce_load_stalls();
+        this.reload_factory_board();
         if let Some(warning) = factory_warning {
             this.set_error_note(warning);
         }

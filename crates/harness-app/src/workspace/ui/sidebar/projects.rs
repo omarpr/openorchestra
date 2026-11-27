@@ -359,12 +359,9 @@ impl HarnessWorkspace {
             .when(ending.is_some(), |d| d.opacity(0.55))
             .when(ending.is_none(), |d| {
                 let hover_bg = row_hover_bg(hx, selected);
-                d.cursor_pointer().hover(move |d| d.bg(hover_bg)).on_click(cx.listener(
-                    move |ws, _, window, cx| {
-                        ws.close_factory_view(window, cx);
-                        ws.select(sel.clone(), window, cx)
-                    },
-                ))
+                d.cursor_pointer().hover(move |d| d.bg(hover_bg)).on_click(
+                    cx.listener(move |ws, _, window, cx| ws.select(sel.clone(), window, cx)),
+                )
             })
             // The same Rename / Archive / Delete menu the TASKS card has —
             // keyed on the owning task, since that is what those act on.
@@ -496,7 +493,6 @@ impl HarnessWorkspace {
                             .hover(|d| d.bg(hx.surface_hover).text_color(hx.tx0))
                             .child("restore ⤴")
                             .on_click(cx.listener(move |ws, _, window, cx| {
-                                ws.close_factory_view(window, cx);
                                 ws.restore_repo(restore_root.clone(), window, cx);
                             })),
                     )
@@ -568,7 +564,6 @@ impl HarnessWorkspace {
             })
             .tooltip(tip(format!("{} · {title}", repo.name)))
             .on_click(cx.listener(move |ws, _, window, cx| {
-                ws.close_factory_view(window, cx);
                 ws.select(Selection::Main(repo_name.clone()), window, cx);
             }))
             .when_some(pr_menu_target(pr), |d, pr| {

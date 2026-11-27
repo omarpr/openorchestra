@@ -863,11 +863,6 @@ impl HarnessWorkspace {
         self.factory.runs.get(run_id).is_some_and(LiveRun::held)
     }
 
-    /// Every run this session has loaded or started.
-    pub(crate) fn factory_live_runs(&self) -> impl Iterator<Item = &Run> {
-        self.factory.runs.values().map(|l| &l.run)
-    }
-
     /// The newest run of `task_id` this session knows about.
     pub(crate) fn factory_run_for_task(&self, task_id: &str) -> Option<&Run> {
         let id = self.factory_newest_run_id(task_id)?;
@@ -1094,8 +1089,9 @@ impl HarnessWorkspace {
     }
 
     /// Write `run_id`'s `run.json`. Called after every change to a run,
-    /// before the UI hears of it. An open Factory view re-reads its board,
-    /// so it shows the change; the caller's own notify repaints it.
+    /// before the UI hears of it. The Factory board is re-read with it, so
+    /// the sidebar entry and an open view show the change; the caller's own
+    /// notify repaints them.
     fn save_factory_run(&mut self, run_id: &str) {
         let Some(live) = self.factory.runs.get(run_id).filter(|l| l.held()) else {
             return;
