@@ -10,7 +10,9 @@ use serde::{Deserialize, Serialize};
 /// The terminal route target: a run that routes here is finished.
 pub const END: &str = "end";
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+/// Serde gives the editor's drafts the workflow as it is, even one that
+/// would not load; files go through `to_folder` / `parse` instead.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Blueprint {
     pub name: String,
     pub worker: String,
@@ -26,7 +28,7 @@ pub struct WorkflowFolder {
     pub prompts: BTreeMap<String, String>,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Stage {
     pub name: String,
     pub worker: String,
@@ -49,7 +51,7 @@ pub struct Stage {
 }
 
 /// A job the app does itself on a foreman stage.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub enum ForemanJob {
     Deliver,
     OpenPr,
@@ -80,13 +82,13 @@ impl ForemanJob {
     }
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Field {
     pub name: String,
     pub description: String,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Route {
     pub stage: String,
     pub when: Option<String>,
@@ -639,6 +641,28 @@ fn builtin_prompt(path: &str) -> std::io::Result<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_blueprint_round_trips_through_json_even_when_it_would_not_load() {
+        for bp in Blueprint::builtins() {
+            let json = serde_json::to_string(&bp).unwrap();
+            assert_eq!(serde_json::from_str::<Blueprint>(&json).unwrap(), bp);
+        }
+        // Mid-edit: no name, a stage with no route, one routing nowhere, a
+        // start that is gone. JSON keeps it as it is; YAML would refuse it.
+        let mut bp = Blueprint::builtin_named("Request to Ready PR").unwrap();
+        bp.name = String::new();
+        bp.start = "gone".into();
+        bp.stages.get_mut("triage").unwrap().to.clear();
+        bp.stages.get_mut("spec").unwrap().to.push(Route {
+            stage: "ghost".into(),
+            when: Some("never".into()),
+        });
+        bp.stages.get_mut("create_pr").unwrap().does = Some(ForemanJob::WatchCi);
+        assert!(Blueprint::from_folder(&bp.to_folder()).is_err());
+        let json = serde_json::to_string(&bp).unwrap();
+        assert_eq!(serde_json::from_str::<Blueprint>(&json).unwrap(), bp);
+    }
 
     fn no_files(_: &str) -> std::io::Result<String> {
         Err(std::io::Error::new(std::io::ErrorKind::NotFound, "none"))
