@@ -1,17 +1,19 @@
 //! Your workflows on disk: saving one as a folder, duplicating, deleting
 //! (into `factory/deleted/`) and the per-workflow drafts of unsaved edits.
-// The Workflows page (the editor's next task) calls these; until then only
-// the tests do.
+// The Workflows page (the editor's next task) calls most of these; until
+// then only the tests do.
 #![cfg_attr(not(test), allow(dead_code))]
 
 use super::factory::Origin;
 use ::factory::{Blueprint, WorkflowFolder, edit};
 use std::fmt;
 use std::io::{self, Write as _};
-use std::path::{Path, PathBuf};
+use std::path::{Component, Path, PathBuf};
 
 const YAML: &str = "blueprint.yaml";
 const STAGES: &str = "stages";
+/// The draft key of the legacy `factory/blueprint.yaml`.
+pub(crate) const LEGACY_DRAFT_KEY: &str = "legacy-blueprint";
 
 /// A stable hash of a workflow folder's contents (FNV-1a over the YAML and
 /// each prompt file in name order, each part framed by its length), for
@@ -35,8 +37,10 @@ pub(crate) fn content_hash(folder: &WorkflowFolder) -> u64 {
 }
 
 /// The workflow in `dir`: its `blueprint.yaml` and every `stages/*.md`,
-/// keyed `stages/<file>` as [`Blueprint::to_folder`] keys them.
+/// keyed `stages/<file>` as [`Blueprint::to_folder`] keys them. An
+/// interrupted save is undone first (see [`recover`]).
 pub(crate) fn read_folder(dir: &Path) -> io::Result<WorkflowFolder> {
+    recover(dir)?;
     let yaml = std::fs::read_to_string(dir.join(YAML))?;
     let mut prompts = std::collections::BTreeMap::new();
     for file in prompt_files(dir)? {
@@ -65,12 +69,75 @@ fn prompt_files(dir: &Path) -> io::Result<Vec<String>> {
     Ok(files)
 }
 
+/// `dir`'s hidden sibling `.<folder>.<what>`.
+fn sibling(dir: &Path, what: &str) -> Option<PathBuf> {
+    let name = dir.file_name()?.to_string_lossy();
+    Some(dir.with_file_name(format!(".{name}.{what}")))
+}
+
+/// Put back the workflow in `dir` that an interrupted save set aside: the
+/// folder from `.<folder>.old/` when `dir` is missing, or (the legacy
+/// layout) `blueprint.yaml.old` and `stages.old/` when `blueprint.yaml` is
+/// missing. Anything else is left alone.
+pub(crate) fn recover(dir: &Path) -> io::Result<()> {
+    if !dir.exists() {
+        if let Some(old) = sibling(dir, "old").filter(|old| old.is_dir()) {
+            std::fs::rename(old, dir)?;
+        }
+        return Ok(());
+    }
+    let yaml_old = dir.join("blueprint.yaml.old");
+    if !dir.join(YAML).exists() && yaml_old.is_file() {
+        let stages_old = dir.join("stages.old");
+        if stages_old.is_dir() {
+            remove_dir_if_there(&dir.join(STAGES))?;
+            std::fs::rename(stages_old, dir.join(STAGES))?;
+        }
+        std::fs::rename(yaml_old, dir.join(YAML))?;
+    }
+    Ok(())
+}
+
+/// [`recover`] every folder of `workflows_dir` left aside as `.<folder>.old`.
+pub(crate) fn recover_all(workflows_dir: &Path) -> io::Result<()> {
+    let entries = match std::fs::read_dir(workflows_dir) {
+        Ok(entries) => entries,
+        Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(()),
+        Err(e) => return Err(e),
+    };
+    for entry in entries {
+        let name = entry?.file_name().to_string_lossy().into_owned();
+        if let Some(folder) = name
+            .strip_prefix('.')
+            .and_then(|n| n.strip_suffix(".old"))
+            .filter(|n| !n.is_empty())
+        {
+            recover(&workflows_dir.join(folder))?;
+        }
+    }
+    Ok(())
+}
+
+fn remove_dir_if_there(dir: &Path) -> io::Result<()> {
+    match std::fs::remove_dir_all(dir) {
+        Err(e) if e.kind() != io::ErrorKind::NotFound => Err(e),
+        _ => Ok(()),
+    }
+}
+
+fn remove_file_if_there(path: &Path) -> io::Result<()> {
+    match std::fs::remove_file(path) {
+        Err(e) if e.kind() != io::ErrorKind::NotFound => Err(e),
+        _ => Ok(()),
+    }
+}
+
 /// Why a workflow was not saved.
 #[derive(Debug)]
 pub(crate) enum SaveError {
     /// The files differ from what was opened (edited by hand, or gone).
     ChangedOnDisk,
-    /// The folder does not load as a workflow; nothing was written.
+    /// The folder is not a workflow that can be saved; nothing was written.
     Invalid(String),
     Io(io::Error),
 }
@@ -81,7 +148,7 @@ impl fmt::Display for SaveError {
             SaveError::ChangedOnDisk => {
                 write!(f, "the workflow changed on disk since it was opened")
             }
-            SaveError::Invalid(e) => write!(f, "the workflow does not load ({e})"),
+            SaveError::Invalid(e) => write!(f, "the workflow cannot be saved ({e})"),
             SaveError::Io(e) => write!(f, "{e}"),
         }
     }
@@ -104,73 +171,169 @@ impl From<SaveError> for io::Error {
 
 #[cfg(test)]
 thread_local! {
-    /// Test-only: stop a save right after its prompt files, as a crash would.
-    static CRASH_AFTER_PROMPTS: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    /// Test-only: the step at which a save stops, as a crash would.
+    static CRASH_AT: std::cell::Cell<Option<&'static str>> = const { std::cell::Cell::new(None) };
 }
 
-/// Save `folder` into `dir`: each prompt file, then the YAML, each through
-/// a temp file and a rename, so a crash leaves the old YAML with its prompt
-/// files; then the `stages/*.md` the folder no longer has are removed.
-/// With `opened`, the files on disk must still hash to it. Returns the
-/// saved folder's hash.
+/// Test-only: stop here when a test asked for a crash at `point`.
+#[cfg(test)]
+fn crash_point(point: &'static str) -> io::Result<()> {
+    if CRASH_AT.with(|c| c.get()) == Some(point) {
+        return Err(io::Error::other(format!("stopped at {point}")));
+    }
+    Ok(())
+}
+
+/// The prompt file names of `folder`, each `stages/<stem>.md` with a stem
+/// of `[A-Za-z0-9_-]`, and no two equal ignoring case (macOS and Windows
+/// would write them as one file).
+fn prompt_file_names(folder: &WorkflowFolder) -> Result<Vec<&str>, SaveError> {
+    let mut files: Vec<&str> = Vec::new();
+    for key in folder.prompts.keys() {
+        let file = key
+            .strip_prefix("stages/")
+            .filter(|f| {
+                f.strip_suffix(".md").is_some_and(|stem| {
+                    !stem.is_empty()
+                        && stem
+                            .chars()
+                            .all(|c| c.is_ascii_alphanumeric() || c == '_' || c == '-')
+                })
+            })
+            .ok_or_else(|| SaveError::Invalid(format!("{key} is not a stages/<stage>.md file")))?;
+        if let Some(twin) = files.iter().find(|f| f.eq_ignore_ascii_case(file)) {
+            return Err(SaveError::Invalid(format!(
+                "stages/{twin} and {key} differ only by letter case"
+            )));
+        }
+        files.push(file);
+    }
+    Ok(files)
+}
+
+/// Write the YAML to `yaml` and every prompt into the new folder `stages`.
+fn write_new(
+    yaml: &Path,
+    stages: &Path,
+    folder: &WorkflowFolder,
+    files: &[&str],
+) -> io::Result<()> {
+    std::fs::create_dir_all(stages)?;
+    for (file, text) in files.iter().zip(folder.prompts.values()) {
+        write_synced(&stages.join(file), text.as_bytes())?;
+    }
+    write_synced(yaml, folder.yaml.as_bytes())
+}
+
+fn write_synced(path: &Path, bytes: &[u8]) -> io::Result<()> {
+    let mut file = std::fs::File::create(path)?;
+    file.write_all(bytes)?;
+    file.sync_all()
+}
+
+/// Save `folder` as the workflow of `origin`, so that a crash at any point
+/// leaves either the old or the new version complete, each prompt file
+/// matching its YAML. The whole workflow is written into a hidden sibling
+/// `.<folder>.saving/`; the current folder is renamed to `.<folder>.old/`,
+/// the new one renamed into place, and the old one removed. Loading puts
+/// `.old` back when the folder is missing ([`recover`]). The legacy
+/// `factory/blueprint.yaml` shares its folder with everything else, so it
+/// swaps `blueprint.yaml` and `stages/` the same way through
+/// `blueprint.yaml.saving`/`.old` and `stages.saving/`/`.old/`, the YAML
+/// last: a missing `blueprint.yaml` beside `blueprint.yaml.old` means the
+/// save did not finish.
+///
+/// With `opened`, the files on disk must still hash to it, else
+/// [`SaveError::ChangedOnDisk`]. A folder that does not parse, or with a
+/// prompt key that is not a plain `stages/<stage>.md`, is not written.
+/// Returns the saved folder's hash.
 pub(crate) fn save_folder(
-    dir: &Path,
+    origin: &Origin,
     folder: &WorkflowFolder,
     opened: Option<u64>,
 ) -> Result<u64, SaveError> {
-    Blueprint::from_folder(folder).map_err(|e| SaveError::Invalid(e.to_string()))?;
-    let mut files = Vec::new();
-    for key in folder.prompts.keys() {
-        match key.strip_prefix("stages/") {
-            Some(file) if file.ends_with(".md") && !file.contains(['/', '\\']) && file != ".md" => {
-                files.push(file)
-            }
-            _ => {
-                return Err(SaveError::Invalid(format!(
-                    "{key} is not a stages/<stage>.md file"
-                )));
-            }
+    let (dir, legacy) = match origin {
+        Origin::Builtin => {
+            return Err(SaveError::Invalid(
+                "a built-in workflow is never written".to_string(),
+            ));
         }
-    }
+        Origin::Folder(dir) => (dir, false),
+        Origin::Legacy(dir) => (dir, true),
+    };
+    Blueprint::from_folder(folder).map_err(|e| SaveError::Invalid(e.to_string()))?;
+    let files = prompt_file_names(folder)?;
+    recover(dir)?;
     if let Some(opened) = opened {
         match read_folder(dir) {
             Ok(current) if content_hash(&current) == opened => {}
             Ok(_) => return Err(SaveError::ChangedOnDisk),
-            Err(e) if e.kind() == io::ErrorKind::NotFound => return Err(SaveError::ChangedOnDisk),
+            Err(e) if e.kind() == io::ErrorKind::NotFound => {
+                return Err(SaveError::ChangedOnDisk);
+            }
             Err(e) => return Err(e.into()),
         }
     }
-    let stages = dir.join(STAGES);
-    std::fs::create_dir_all(&stages)?;
-    for (file, text) in files.iter().zip(folder.prompts.values()) {
-        write_atomic(&stages.join(file), text.as_bytes())?;
-    }
-    #[cfg(test)]
-    if CRASH_AFTER_PROMPTS.with(|c| c.get()) {
-        return Err(io::Error::other("crashed after the prompts").into());
-    }
-    write_atomic(&dir.join(YAML), folder.yaml.as_bytes())?;
-    for file in prompt_files(dir)? {
-        if !folder.prompts.contains_key(&format!("{STAGES}/{file}")) {
-            std::fs::remove_file(stages.join(file))?;
-        }
+    if legacy {
+        save_legacy(dir, folder, &files)?;
+    } else {
+        save_swapped(dir, folder, &files)?;
     }
     Ok(content_hash(folder))
 }
 
-/// Write `path` through `.<name>.tmp` beside it and a rename. The temp name
-/// never ends in `.md`, so a leftover is never read as a prompt.
-fn write_atomic(path: &Path, bytes: &[u8]) -> io::Result<()> {
-    let name = path
-        .file_name()
-        .ok_or_else(|| io::Error::other("no file name"))?
-        .to_string_lossy();
-    let tmp = path.with_file_name(format!(".{name}.tmp"));
-    let mut file = std::fs::File::create(&tmp)?;
-    file.write_all(bytes)?;
-    file.sync_all()?;
-    drop(file);
-    std::fs::rename(&tmp, path)
+fn save_swapped(dir: &Path, folder: &WorkflowFolder, files: &[&str]) -> io::Result<()> {
+    let no_name = || io::Error::other("the workflow has no folder name");
+    let saving = sibling(dir, "saving").ok_or_else(no_name)?;
+    let old = sibling(dir, "old").ok_or_else(no_name)?;
+    // `recover` ran: an `.old` beside the folder is a finished save's.
+    remove_dir_if_there(&saving)?;
+    remove_dir_if_there(&old)?;
+    write_new(&saving.join(YAML), &saving.join(STAGES), folder, files)?;
+    #[cfg(test)]
+    crash_point("saving")?;
+    if dir.exists() {
+        std::fs::rename(dir, &old)?;
+    }
+    #[cfg(test)]
+    crash_point("old")?;
+    std::fs::rename(&saving, dir)?;
+    remove_dir_if_there(&old)
+}
+
+fn save_legacy(dir: &Path, folder: &WorkflowFolder, files: &[&str]) -> io::Result<()> {
+    let (yaml, stages) = (dir.join(YAML), dir.join(STAGES));
+    let (yaml_saving, stages_saving) =
+        (dir.join("blueprint.yaml.saving"), dir.join("stages.saving"));
+    let (yaml_old, stages_old) = (dir.join("blueprint.yaml.old"), dir.join("stages.old"));
+    // `recover` ran: any `.old` is a finished save's.
+    remove_file_if_there(&yaml_saving)?;
+    remove_dir_if_there(&stages_saving)?;
+    remove_file_if_there(&yaml_old)?;
+    remove_dir_if_there(&stages_old)?;
+    write_new(&yaml_saving, &stages_saving, folder, files)?;
+    #[cfg(test)]
+    crash_point("saving")?;
+    if yaml.exists() {
+        std::fs::rename(&yaml, &yaml_old)?;
+    }
+    #[cfg(test)]
+    crash_point("yaml-old")?;
+    // An empty `stages.old/` stands for "there were none", so that undoing
+    // the save removes the new ones.
+    if stages.exists() {
+        std::fs::rename(&stages, &stages_old)?;
+    } else {
+        std::fs::create_dir(&stages_old)?;
+    }
+    #[cfg(test)]
+    crash_point("old")?;
+    std::fs::rename(&stages_saving, &stages)?;
+    #[cfg(test)]
+    crash_point("stages")?;
+    std::fs::rename(&yaml_saving, &yaml)?;
+    remove_file_if_there(&yaml_old)?;
+    remove_dir_if_there(&stages_old)
 }
 
 /// Save a copy of `bp` as a new folder in `workflows_dir`: named
@@ -194,29 +357,54 @@ pub(crate) fn duplicate(
     let mut taken: Vec<&str> = existing_folders.to_vec();
     taken.extend(on_disk.iter().map(String::as_str));
     let dir = workflows_dir.join(edit::folder_name(&copy.name, &taken));
-    save_folder(&dir, &copy.to_folder(), None)?;
+    save_folder(&Origin::Folder(dir.clone()), &copy.to_folder(), None)?;
     Ok((dir, copy))
 }
 
+/// A draft key or delete stamp: `[A-Za-z0-9_.-]+` without `..`.
+fn is_plain_token(s: &str) -> bool {
+    !s.is_empty()
+        && !s.contains("..")
+        && s.chars()
+            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '_' | '.' | '-'))
+}
+
+fn invalid(what: String) -> io::Error {
+    io::Error::new(io::ErrorKind::InvalidInput, what)
+}
+
 /// Move a workflow into `<data_dir>/factory/deleted/<folder>-<stamp>/`, so
-/// it can be restored by hand: a folder whole, the legacy file with only
-/// its `stages/`. Returns where it went. A built-in cannot be deleted.
+/// it can be restored by hand: a folder of `factory/workflows/` whole, the
+/// legacy `factory/blueprint.yaml` with only its `stages/`. What an
+/// interrupted save left beside it goes too, so loading never brings it
+/// back. Returns where it went. A built-in, a path outside your workflows
+/// and a stamp outside `[A-Za-z0-9_.-]` (or with `..`) are refused.
 pub(crate) fn delete(data_dir: &Path, origin: &Origin, stamp: &str) -> io::Result<PathBuf> {
+    let factory_dir = data_dir.join("factory");
+    let plain = |p: &Path| !p.components().any(|c| c == Component::ParentDir);
     let (dir, legacy) = match origin {
-        Origin::Builtin => {
-            return Err(io::Error::new(
-                io::ErrorKind::InvalidInput,
-                "a built-in workflow cannot be deleted",
-            ));
+        Origin::Builtin => return Err(invalid("a built-in workflow cannot be deleted".into())),
+        Origin::Folder(dir)
+            if plain(dir) && dir.parent() == Some(factory_dir.join("workflows").as_path()) =>
+        {
+            (dir, false)
         }
-        Origin::Folder(dir) => (dir, false),
-        Origin::Legacy(dir) => (dir, true),
+        Origin::Legacy(dir) if *dir == factory_dir => (dir, true),
+        Origin::Folder(dir) | Origin::Legacy(dir) => {
+            return Err(invalid(format!(
+                "{} is not one of your workflows",
+                dir.display()
+            )));
+        }
     };
+    if !is_plain_token(stamp) {
+        return Err(invalid(format!("‘{stamp}’ is not a plain stamp")));
+    }
     let folder = dir
         .file_name()
         .ok_or_else(|| io::Error::other("the workflow has no folder name"))?
         .to_string_lossy();
-    let deleted = data_dir.join("factory").join("deleted");
+    let deleted = factory_dir.join("deleted");
     let target = deleted.join(format!("{folder}-{stamp}"));
     if target.exists() {
         return Err(io::Error::new(
@@ -224,6 +412,7 @@ pub(crate) fn delete(data_dir: &Path, origin: &Origin, stamp: &str) -> io::Resul
             format!("{} already exists", target.display()),
         ));
     }
+    recover(dir)?;
     std::fs::create_dir_all(&deleted)?;
     if legacy {
         std::fs::create_dir(&target)?;
@@ -231,50 +420,74 @@ pub(crate) fn delete(data_dir: &Path, origin: &Origin, stamp: &str) -> io::Resul
         if dir.join(STAGES).exists() {
             std::fs::rename(dir.join(STAGES), target.join(STAGES))?;
         }
+        remove_file_if_there(&dir.join("blueprint.yaml.old"))?;
+        remove_file_if_there(&dir.join("blueprint.yaml.saving"))?;
+        remove_dir_if_there(&dir.join("stages.old"))?;
+        remove_dir_if_there(&dir.join("stages.saving"))?;
     } else {
         std::fs::rename(dir, &target)?;
+        for what in ["old", "saving"] {
+            if let Some(leftover) = sibling(dir, what) {
+                remove_dir_if_there(&leftover)?;
+            }
+        }
     }
     Ok(target)
 }
 
-fn draft_path(data_dir: &Path, folder_key: &str) -> PathBuf {
-    data_dir
+/// The draft key of a workflow: its folder name, [`LEGACY_DRAFT_KEY`] for
+/// the legacy file; a built-in has none.
+pub(crate) fn draft_key(origin: &Origin) -> Option<String> {
+    match origin {
+        Origin::Builtin => None,
+        Origin::Folder(dir) => Some(dir.file_name()?.to_string_lossy().into_owned()),
+        Origin::Legacy(_) => Some(LEGACY_DRAFT_KEY.to_string()),
+    }
+}
+
+/// `<data_dir>/factory/drafts/<folder_key>.json`, for a plain key.
+fn draft_path(data_dir: &Path, folder_key: &str) -> io::Result<PathBuf> {
+    if !is_plain_token(folder_key) {
+        return Err(invalid(format!("‘{folder_key}’ is not a plain draft key")));
+    }
+    Ok(data_dir
         .join("factory")
         .join("drafts")
-        .join(format!("{folder_key}.json"))
+        .join(format!("{folder_key}.json")))
 }
 
 /// Keep the unsaved edits of the workflow in `folder_key` at
-/// `<data_dir>/factory/drafts/<folder_key>.json`.
+/// `<data_dir>/factory/drafts/<folder_key>.json`, through a temp file and
+/// a rename.
 pub(crate) fn save_draft(
     data_dir: &Path,
     folder_key: &str,
     folder: &WorkflowFolder,
 ) -> io::Result<()> {
-    let path = draft_path(data_dir, folder_key);
+    let path = draft_path(data_dir, folder_key)?;
     if let Some(parent) = path.parent() {
         std::fs::create_dir_all(parent)?;
     }
     let json = serde_json::to_vec(folder).map_err(io::Error::other)?;
-    write_atomic(&path, &json)
+    let tmp = path.with_extension("json.tmp");
+    write_synced(&tmp, &json)?;
+    std::fs::rename(&tmp, &path)
 }
 
 /// The unsaved edits kept for `folder_key`, if any (none when unreadable).
 pub(crate) fn load_draft(data_dir: &Path, folder_key: &str) -> Option<WorkflowFolder> {
-    let bytes = std::fs::read(draft_path(data_dir, folder_key)).ok()?;
+    let bytes = std::fs::read(draft_path(data_dir, folder_key).ok()?).ok()?;
     serde_json::from_slice(&bytes).ok()
 }
 
 /// Drop the unsaved edits kept for `folder_key`; none is fine.
 pub(crate) fn clear_draft(data_dir: &Path, folder_key: &str) -> io::Result<()> {
-    match std::fs::remove_file(draft_path(data_dir, folder_key)) {
-        Err(e) if e.kind() != io::ErrorKind::NotFound => Err(e),
-        _ => Ok(()),
-    }
+    remove_file_if_there(&draft_path(data_dir, folder_key)?)
 }
 
 #[cfg(test)]
 mod tests {
+    use super::super::factory::load_workflows;
     use super::*;
 
     fn ready() -> Blueprint {
@@ -290,39 +503,52 @@ mod tests {
         names
     }
 
-    #[test]
-    fn save_writes_prompts_then_yaml_and_removes_stale_prompts() {
-        let data = tempfile::tempdir().unwrap();
-        let dir = data.path().join("mine");
-        let old = ready();
-        save_folder(&dir, &old.to_folder(), None).unwrap();
-        assert_eq!(Blueprint::load(&dir.join("blueprint.yaml")).unwrap(), old);
-
-        let mut new = old.clone();
+    /// Request to Ready PR with a stage renamed and a prompt changed.
+    fn edited() -> Blueprint {
+        let mut new = ready();
         edit::rename_stage(&mut new, "self_review", "own_review").unwrap();
         new.stages.get_mut("ci_fixes").unwrap().prompt = "Fix CI, carefully.".into();
+        new
+    }
 
-        // A crash after the prompts are written, before the YAML.
-        CRASH_AFTER_PROMPTS.with(|c| c.set(true));
-        let crashed = save_folder(&dir, &new.to_folder(), None);
-        CRASH_AFTER_PROMPTS.with(|c| c.set(false));
-        assert!(crashed.is_err());
-        assert!(dir.join("stages").join("own_review.md").is_file());
-        assert!(
-            dir.join("stages").join("self_review.md").is_file(),
-            "the old YAML's prompt file is still there"
-        );
-        let survived = Blueprint::load(&dir.join("blueprint.yaml")).unwrap();
-        assert!(
-            survived.stage("self_review").is_some(),
-            "the old YAML is in place"
-        );
-        assert!(
-            stage_files(&dir).iter().all(|f| f.ends_with(".md")),
-            "no temp files left"
-        );
+    fn crash_at(point: &'static str, save: impl FnOnce() -> Result<u64, SaveError>) {
+        CRASH_AT.with(|c| c.set(Some(point)));
+        let saved = save();
+        CRASH_AT.with(|c| c.set(None));
+        assert!(saved.is_err(), "the save stops at {point}");
+    }
 
-        let hash = save_folder(&dir, &new.to_folder(), None).unwrap();
+    fn names_in(dir: &Path) -> Vec<String> {
+        let mut names: Vec<String> = std::fs::read_dir(dir)
+            .unwrap()
+            .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
+            .collect();
+        names.sort();
+        names
+    }
+
+    /// The one user workflow `load_workflows` lists.
+    fn listed(data_dir: &Path) -> Blueprint {
+        let sources = load_workflows(data_dir);
+        let mut user = sources.iter().filter(|s| s.origin != Origin::Builtin);
+        let only = user.next().expect("a user workflow is listed");
+        assert!(user.next().is_none(), "one user workflow");
+        only.workflow.clone().unwrap()
+    }
+
+    #[test]
+    fn save_swaps_in_the_whole_folder_and_drops_stale_prompts() {
+        let data = tempfile::tempdir().unwrap();
+        let dir = data.path().join("mine");
+        let origin = Origin::Folder(dir.clone());
+        let old = ready();
+        save_folder(&origin, &old.to_folder(), None).unwrap();
+        assert_eq!(Blueprint::load(&dir.join("blueprint.yaml")).unwrap(), old);
+        assert_eq!(read_folder(&dir).unwrap(), old.to_folder());
+
+        let new = edited();
+        let hash = save_folder(&origin, &new.to_folder(), None).unwrap();
+        assert_eq!(names_in(data.path()), ["mine"], "no .saving or .old left");
         assert_eq!(Blueprint::load(&dir.join("blueprint.yaml")).unwrap(), new);
         assert!(
             !dir.join("stages").join("self_review.md").exists(),
@@ -336,30 +562,31 @@ mod tests {
     fn changed_on_disk_is_detected_by_hash() {
         let data = tempfile::tempdir().unwrap();
         let dir = data.path().join("mine");
+        let origin = Origin::Folder(dir.clone());
         let bp = ready();
-        let opened = save_folder(&dir, &bp.to_folder(), None).unwrap();
+        let opened = save_folder(&origin, &bp.to_folder(), None).unwrap();
         assert_eq!(opened, content_hash(&bp.to_folder()));
 
         // Saving over what was opened is fine, and gives the next hash.
         let mut edited = bp.clone();
         edited.stages.get_mut("ci_fixes").unwrap().prompt = "Edited.".into();
-        let next = save_folder(&dir, &edited.to_folder(), Some(opened)).unwrap();
+        let next = save_folder(&origin, &edited.to_folder(), Some(opened)).unwrap();
         assert_ne!(next, opened);
 
         // A hand edit of a prompt file is a change on disk.
         std::fs::write(dir.join("stages").join("ci_fixes.md"), "By hand.").unwrap();
         assert!(matches!(
-            save_folder(&dir, &bp.to_folder(), Some(next)),
+            save_folder(&origin, &bp.to_folder(), Some(next)),
             Err(SaveError::ChangedOnDisk)
         ));
         // So is the workflow being gone.
         std::fs::remove_dir_all(&dir).unwrap();
         assert!(matches!(
-            save_folder(&dir, &bp.to_folder(), Some(next)),
+            save_folder(&origin, &bp.to_folder(), Some(next)),
             Err(SaveError::ChangedOnDisk)
         ));
         // Without an opened hash it just writes.
-        save_folder(&dir, &bp.to_folder(), None).unwrap();
+        save_folder(&origin, &bp.to_folder(), None).unwrap();
 
         let mut a = bp.to_folder();
         let b = a.clone();
@@ -381,7 +608,7 @@ mod tests {
             prompts: Default::default(),
         };
         assert!(matches!(
-            save_folder(&dir, &folder, None),
+            save_folder(&Origin::Folder(dir.clone()), &folder, None),
             Err(SaveError::Invalid(_))
         ));
         assert!(!dir.join("blueprint.yaml").exists());
@@ -431,7 +658,14 @@ mod tests {
         let data = tempfile::tempdir().unwrap();
         let workflows = data.path().join("factory").join("workflows");
         let dir = workflows.join("mine");
-        save_folder(&dir, &ready().to_folder(), None).unwrap();
+        save_folder(&Origin::Folder(dir.clone()), &ready().to_folder(), None).unwrap();
+        // A copy left aside by an interrupted save is not brought back later.
+        std::fs::create_dir_all(workflows.join(".mine.old").join("stages")).unwrap();
+        std::fs::copy(
+            dir.join("blueprint.yaml"),
+            workflows.join(".mine.old/blueprint.yaml"),
+        )
+        .unwrap();
         let moved = delete(data.path(), &Origin::Folder(dir.clone()), "20261127-170000").unwrap();
         let expected = data
             .path()
@@ -444,6 +678,12 @@ mod tests {
             Blueprint::load(&expected.join("blueprint.yaml")).unwrap(),
             ready()
         );
+        assert!(!workflows.join(".mine.old").exists());
+        assert!(
+            load_workflows(data.path())
+                .iter()
+                .all(|s| s.origin == Origin::Builtin)
+        );
 
         assert!(delete(data.path(), &Origin::Builtin, "x").is_err());
     }
@@ -452,13 +692,19 @@ mod tests {
     fn delete_moves_only_the_legacy_file_and_its_stages() {
         let data = tempfile::tempdir().unwrap();
         let factory_dir = data.path().join("factory");
-        save_folder(&factory_dir, &ready().to_folder(), None).unwrap();
+        let legacy = Origin::Legacy(factory_dir.clone());
+        save_folder(&legacy, &ready().to_folder(), None).unwrap();
+        std::fs::write(factory_dir.join("blueprint.yaml.old"), "stale").unwrap();
         let other = factory_dir.join("workflows").join("other");
-        save_folder(&other, &ready().to_folder(), None).unwrap();
-        let moved = delete(data.path(), &Origin::Legacy(factory_dir.clone()), "s1").unwrap();
+        save_folder(&Origin::Folder(other.clone()), &ready().to_folder(), None).unwrap();
+        let moved = delete(data.path(), &legacy, "s1").unwrap();
         assert_eq!(moved, factory_dir.join("deleted").join("factory-s1"));
         assert!(!factory_dir.join("blueprint.yaml").exists());
         assert!(!factory_dir.join("stages").exists());
+        assert!(
+            !factory_dir.join("blueprint.yaml.old").exists(),
+            "nothing to bring back"
+        );
         assert!(
             other.join("blueprint.yaml").is_file(),
             "your other workflows stay"
@@ -487,5 +733,213 @@ mod tests {
         clear_draft(data.path(), "mine").unwrap();
         assert_eq!(load_draft(data.path(), "mine"), None);
         clear_draft(data.path(), "mine").unwrap();
+
+        assert_eq!(draft_key(&Origin::Builtin), None);
+        assert_eq!(
+            draft_key(&Origin::Folder(data.path().join("mine"))).as_deref(),
+            Some("mine")
+        );
+        assert_eq!(
+            draft_key(&Origin::Legacy(data.path().join("factory"))).as_deref(),
+            Some("legacy-blueprint")
+        );
+    }
+
+    #[test]
+    fn an_interrupted_save_leaves_the_old_workflow_complete() {
+        for point in ["saving", "old"] {
+            let data = tempfile::tempdir().unwrap();
+            let workflows = data.path().join("factory").join("workflows");
+            let dir = workflows.join("mine");
+            let origin = Origin::Folder(dir.clone());
+            save_folder(&origin, &ready().to_folder(), None).unwrap();
+            crash_at(point, || save_folder(&origin, &edited().to_folder(), None));
+
+            assert_eq!(listed(data.path()), ready(), "after a stop at {point}");
+            assert_eq!(read_folder(&dir).unwrap(), ready().to_folder(), "{point}");
+
+            let hash = save_folder(
+                &origin,
+                &edited().to_folder(),
+                Some(content_hash(&ready().to_folder())),
+            )
+            .unwrap();
+            assert_eq!(read_folder(&dir).unwrap(), edited().to_folder(), "{point}");
+            assert_eq!(hash, content_hash(&edited().to_folder()));
+            assert_eq!(
+                names_in(&workflows),
+                ["mine"],
+                "leftovers cleared after {point}"
+            );
+        }
+    }
+
+    #[test]
+    fn read_folder_brings_back_a_folder_left_aside() {
+        let data = tempfile::tempdir().unwrap();
+        let workflows = data.path().join("factory").join("workflows");
+        let dir = workflows.join("mine");
+        let origin = Origin::Folder(dir.clone());
+        save_folder(&origin, &ready().to_folder(), None).unwrap();
+        crash_at("old", || save_folder(&origin, &edited().to_folder(), None));
+        assert!(!dir.exists());
+        assert_eq!(read_folder(&dir).unwrap(), ready().to_folder());
+    }
+
+    #[test]
+    fn an_interrupted_legacy_save_leaves_the_old_workflow_complete() {
+        for point in ["saving", "yaml-old", "old", "stages"] {
+            let data = tempfile::tempdir().unwrap();
+            let factory_dir = data.path().join("factory");
+            let legacy = Origin::Legacy(factory_dir.clone());
+            save_folder(&legacy, &ready().to_folder(), None).unwrap();
+            crash_at(point, || save_folder(&legacy, &edited().to_folder(), None));
+
+            assert_eq!(listed(data.path()), ready(), "after a stop at {point}");
+            assert_eq!(
+                read_folder(&factory_dir).unwrap(),
+                ready().to_folder(),
+                "{point}"
+            );
+
+            save_folder(
+                &legacy,
+                &edited().to_folder(),
+                Some(content_hash(&ready().to_folder())),
+            )
+            .unwrap();
+            assert_eq!(listed(data.path()), edited(), "{point}");
+            assert_eq!(
+                read_folder(&factory_dir).unwrap(),
+                edited().to_folder(),
+                "{point}"
+            );
+            assert_eq!(
+                names_in(&factory_dir),
+                ["blueprint.yaml", "stages"],
+                "{point}"
+            );
+        }
+    }
+
+    #[test]
+    fn hidden_folders_are_not_listed() {
+        let data = tempfile::tempdir().unwrap();
+        let workflows = data.path().join("factory").join("workflows");
+        let hidden = Origin::Folder(workflows.join(".mine.saving"));
+        save_folder(&hidden, &ready().to_folder(), None).unwrap();
+        assert!(
+            load_workflows(data.path())
+                .iter()
+                .all(|s| s.origin == Origin::Builtin)
+        );
+    }
+
+    #[test]
+    fn a_case_only_stage_rename_saves_and_still_loads() {
+        let data = tempfile::tempdir().unwrap();
+        let dir = data.path().join("mine");
+        let origin = Origin::Folder(dir.clone());
+        let opened = save_folder(&origin, &ready().to_folder(), None).unwrap();
+        let mut new = ready();
+        edit::rename_stage(&mut new, "self_review", "Self_review").unwrap();
+        save_folder(&origin, &new.to_folder(), Some(opened)).unwrap();
+        assert_eq!(Blueprint::load(&dir.join("blueprint.yaml")).unwrap(), new);
+        assert_eq!(read_folder(&dir).unwrap(), new.to_folder());
+        let files = stage_files(&dir);
+        assert!(files.contains(&"Self_review.md".to_string()), "{files:?}");
+        assert!(!files.contains(&"self_review.md".to_string()), "{files:?}");
+    }
+
+    #[test]
+    fn prompt_files_that_differ_only_by_case_are_not_saved() {
+        let data = tempfile::tempdir().unwrap();
+        let dir = data.path().join("mine");
+        let mut bp = ready();
+        let mut twin = bp.stage("self_review").unwrap().clone();
+        twin.name = "Self_review".into();
+        twin.prompt = "The twin.".into();
+        bp.stages.insert("Self_review".into(), twin);
+        assert!(matches!(
+            save_folder(&Origin::Folder(dir.clone()), &bp.to_folder(), None),
+            Err(SaveError::Invalid(_))
+        ));
+        assert!(!dir.exists());
+    }
+
+    #[test]
+    fn prompt_keys_must_be_plain_stage_files() {
+        let data = tempfile::tempdir().unwrap();
+        let dir = data.path().join("mine");
+        for key in [
+            "stages/../x.md",
+            "stages/C:x.md",
+            "stages/a b.md",
+            "stages/sub/x.md",
+            "stages/a\\b.md",
+            "stages/.md",
+            "stages/x.txt",
+            "x.md",
+            "../stages/x.md",
+        ] {
+            let mut folder = ready().to_folder();
+            folder.prompts.insert(key.into(), "text".into());
+            assert!(
+                matches!(
+                    save_folder(&Origin::Folder(dir.clone()), &folder, None),
+                    Err(SaveError::Invalid(_))
+                ),
+                "{key}"
+            );
+        }
+        assert!(!dir.exists());
+        assert!(save_folder(&Origin::Builtin, &ready().to_folder(), None).is_err());
+    }
+
+    #[test]
+    fn draft_keys_and_stamps_must_be_plain() {
+        let data = tempfile::tempdir().unwrap();
+        let folder = ready().to_folder();
+        for key in ["", "..", "../x", "a/b", "a\\b", "x..y", "C:x"] {
+            assert!(save_draft(data.path(), key, &folder).is_err(), "{key}");
+            assert_eq!(load_draft(data.path(), key), None, "{key}");
+            assert!(clear_draft(data.path(), key).is_err(), "{key}");
+        }
+        assert!(!data.path().join("factory").exists());
+        save_draft(data.path(), "my_flow-2.x", &folder).unwrap();
+
+        let dir = data.path().join("factory").join("workflows").join("mine");
+        let origin = Origin::Folder(dir.clone());
+        save_folder(&origin, &folder, None).unwrap();
+        for stamp in ["", "..", "../x", "a/b", "1..2"] {
+            assert!(delete(data.path(), &origin, stamp).is_err(), "{stamp}");
+        }
+        assert!(dir.join("blueprint.yaml").is_file());
+        delete(data.path(), &origin, "2026-11-27T17.00").unwrap();
+    }
+
+    #[test]
+    fn delete_refuses_a_path_outside_your_workflows() {
+        let data = tempfile::tempdir().unwrap();
+        let elsewhere = tempfile::tempdir().unwrap();
+        let outside = elsewhere.path().join("mine");
+        save_folder(&Origin::Folder(outside.clone()), &ready().to_folder(), None).unwrap();
+        let factory_dir = data.path().join("factory");
+        for origin in [
+            Origin::Folder(outside.clone()),
+            Origin::Folder(
+                factory_dir
+                    .join("workflows")
+                    .join("..")
+                    .join("..")
+                    .join("x"),
+            ),
+            Origin::Folder(factory_dir.join("workflows")),
+            Origin::Folder(factory_dir.clone()),
+            Origin::Legacy(elsewhere.path().to_path_buf()),
+        ] {
+            assert!(delete(data.path(), &origin, "s").is_err(), "{origin:?}");
+        }
+        assert!(outside.join("blueprint.yaml").is_file());
     }
 }

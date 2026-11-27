@@ -326,16 +326,36 @@ pub(crate) struct WorkflowSource {
 }
 
 /// Every workflow source: the built-ins, then each
-/// `<data_dir>/factory/workflows/*/blueprint.yaml` (by path) and
+/// `<data_dir>/factory/workflows/*/blueprint.yaml` (by path; folders whose
+/// names start with `.` are skipped, and one an interrupted save left
+/// aside is put back first) and
 /// `<data_dir>/factory/blueprint.yaml`, loaded or not. A built-in that a
 /// user workflow of its name replaces is left out. User workflows of the
 /// same name are all listed; [`loaded_workflows`] keeps the later one.
 pub(crate) fn load_workflows(data_dir: &Path) -> Vec<WorkflowSource> {
     let factory_dir = data_dir.join("factory");
-    let mut files: Vec<PathBuf> = std::fs::read_dir(factory_dir.join("workflows"))
+    let workflows_dir = factory_dir.join("workflows");
+    // Put back what an interrupted save set aside.
+    for (dir, recovered) in [
+        (
+            &workflows_dir,
+            super::workflow_store::recover_all(&workflows_dir),
+        ),
+        (&factory_dir, super::workflow_store::recover(&factory_dir)),
+    ] {
+        if let Err(e) = recovered {
+            log::warn!(
+                "could not recover an interrupted workflow save in {}: {e}",
+                dir.display()
+            );
+        }
+    }
+    let mut files: Vec<PathBuf> = std::fs::read_dir(&workflows_dir)
         .into_iter()
         .flatten()
         .flatten()
+        // `.<folder>.saving` and `.<folder>.old` are a save's, not workflows.
+        .filter(|entry| !entry.file_name().to_string_lossy().starts_with('.'))
         .map(|entry| entry.path().join("blueprint.yaml"))
         .filter(|path| path.is_file())
         .collect();
