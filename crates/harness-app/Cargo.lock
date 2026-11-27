@@ -4202,6 +4202,7 @@ dependencies = [
  "assets",
  "block2 0.6.2",
  "breadcrumbs",
+ "chrono",
  "client",
  "clock",
  "crossbeam-channel",

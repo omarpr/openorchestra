@@ -414,7 +414,7 @@ fn has_content(path: &Path) -> bool {
 }
 
 /// Text typed into an agent's terminal: one line, so Enter submits it whole.
-fn one_line(text: &str) -> String {
+pub(crate) fn one_line(text: &str) -> String {
     text.chars()
         .map(|c| if c == '\n' || c == '\r' { ' ' } else { c })
         .collect()
@@ -476,7 +476,7 @@ fn attempt_paths(live: &LiveRun) -> Option<(PathBuf, PathBuf)> {
     Some((dir.join("prompt.md"), dir.join("result.json")))
 }
 
-fn run_stage(run: &Run) -> String {
+pub(crate) fn run_stage(run: &Run) -> String {
     match &run.state {
         RunState::Running { stage }
         | RunState::AwaitingApproval { stage }

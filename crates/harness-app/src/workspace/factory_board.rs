@@ -1,0 +1,558 @@
+//! The Factory view's model: every factory run grouped by state, the one
+//! line and one action of each row, and each stage's mark and outcome. Pure:
+//! nothing here touches gpui, the clock or the disk beyond `load_board`.
+
+use std::path::Path;
+
+use ::factory::{Run, RunState, StageResult};
+
+use super::factory::{one_line, run_stage};
+
+/// One run on the board with the task it belongs to.
+#[derive(Debug, Clone)]
+pub(crate) struct BoardEntry {
+    pub run: Run,
+    pub task_id: String,
+    pub task_name: String,
+    pub task_slug: String,
+    /// The task's newest run: the only one that offers an action.
+    pub newest: bool,
+}
+
+/// Every run of every non-archived single-member task. Sorts nothing.
+pub(crate) fn load_board(tasks_root: &Path, tasks: &[worktrees::Task]) -> Vec<BoardEntry> {
+    let mut entries = Vec::new();
+    for task in tasks.iter().filter(|t| !t.archived && t.members.len() == 1) {
+        let runs = ::factory::load_runs(&::factory::runs_dir(tasks_root, &task.slug));
+        let newest_id = runs
+            .iter()
+            .max_by(|a, b| age_key(a).cmp(&age_key(b)))
+            .map(|r| r.id.clone());
+        for run in runs {
+            let newest = newest_id.as_deref() == Some(run.id.as_str());
+            entries.push(BoardEntry {
+                run,
+                task_id: task.id.clone(),
+                task_name: task.name.clone(),
+                task_slug: task.slug.clone(),
+                newest,
+            });
+        }
+    }
+    entries
+}
+
+/// `(created_at, id)`, the stamp compared as a number when it is one.
+fn age_key(run: &Run) -> (u64, &str, &str) {
+    let n = run.created_at.parse().unwrap_or(0);
+    (n, run.created_at.as_str(), run.id.as_str())
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Group {
+    NeedsYou,
+    Running,
+    Failed,
+    Done,
+}
+
+pub(crate) fn group_of(run: &Run) -> Group {
+    match run.state {
+        RunState::AwaitingApproval { .. } | RunState::NeedsYou { .. } => Group::NeedsYou,
+        RunState::Running { .. } => Group::Running,
+        RunState::Failed { .. } => Group::Failed,
+        RunState::Completed => Group::Done,
+    }
+}
+
+/// The non-empty groups in display order, newest run first within each.
+pub(crate) fn grouped(entries: &[BoardEntry]) -> Vec<(Group, Vec<&BoardEntry>)> {
+    [Group::NeedsYou, Group::Running, Group::Failed, Group::Done]
+        .into_iter()
+        .filter_map(|group| {
+            let mut rows: Vec<&BoardEntry> = entries
+                .iter()
+                .filter(|e| group_of(&e.run) == group)
+                .collect();
+            rows.sort_by(|a, b| age_key(&b.run).cmp(&age_key(&a.run)));
+            (!rows.is_empty()).then_some((group, rows))
+        })
+        .collect()
+}
+
+/// The draft PR's URL, which the handoff attempt records as `pr_url`.
+pub(crate) fn pr_url(run: &Run) -> Option<String> {
+    run.attempts.iter().rev().find_map(|a| match &a.result {
+        Some(StageResult::Done { outputs, .. }) => {
+            let url = ::factory::value_text(outputs.get("pr_url")?);
+            let url = url.trim();
+            (!url.is_empty()).then(|| url.to_string())
+        }
+        _ => None,
+    })
+}
+
+/// `n` for a URL ending in `/pull/<n>`.
+pub(crate) fn pr_number(url: &str) -> Option<u64> {
+    url.trim_end_matches('/')
+        .rsplit_once("/pull/")?
+        .1
+        .parse()
+        .ok()
+}
+
+fn elapsed_text(secs: u64) -> String {
+    match secs {
+        0..=59 => format!("{secs}s"),
+        60..=3599 => format!("{}m", secs / 60),
+        _ => format!("{}h {}m", secs / 3600, secs % 3600 / 60),
+    }
+}
+
+/// The row's one line of text.
+pub(crate) fn row_line(run: &Run, now_secs: u64) -> String {
+    match &run.state {
+        RunState::AwaitingApproval { stage } => format!("{stage} ready for approval"),
+        RunState::NeedsYou { question, .. } => one_line(question),
+        RunState::Running { stage } => {
+            let started = run
+                .current()
+                .and_then(|a| a.started_at.parse::<u64>().ok());
+            match started {
+                Some(s) => format!("{stage} · {}", elapsed_text(now_secs.saturating_sub(s))),
+                None => stage.clone(),
+            }
+        }
+        RunState::Failed { stage, reason } => format!("{stage} failed: {}", one_line(reason)),
+        RunState::Completed => match pr_url(run) {
+            Some(url) => match pr_number(&url) {
+                Some(n) => format!("PR #{n} draft"),
+                None => "PR draft".to_string(),
+            },
+            None => "answered, no change".to_string(),
+        },
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum RowAction {
+    None,
+    Approve,
+    Retry,
+    Answer,
+}
+
+/// The row's one action. `held`: this instance holds the run's lease, or
+/// the run is not loaded here (acting on it then goes through
+/// `factory_load_run`, which refuses when another instance holds it).
+pub(crate) fn row_action(run: &Run, held: bool, newest: bool) -> RowAction {
+    if !(held && newest) {
+        return RowAction::None;
+    }
+    match &run.state {
+        RunState::AwaitingApproval { .. } => RowAction::Approve,
+        RunState::NeedsYou { .. } if run.is_asking() => RowAction::Answer,
+        RunState::NeedsYou { .. } | RunState::Failed { .. } => RowAction::Retry,
+        RunState::Running { .. } | RunState::Completed => RowAction::None,
+    }
+}
+
+/// `stamp` (epoch seconds) as local `HH:MM`, with the date in front when it
+/// is not the same local day as `now_secs`. An unparsable stamp comes back
+/// unchanged.
+pub(crate) fn display_stamp(stamp: &str, now_secs: u64, offset_secs: i32) -> String {
+    let local = |secs: i64| {
+        chrono::DateTime::from_timestamp(secs + i64::from(offset_secs), 0).map(|d| d.naive_utc())
+    };
+    let (Some(then), Some(now)) = (
+        stamp.trim().parse::<i64>().ok().and_then(local),
+        i64::try_from(now_secs).ok().and_then(local),
+    ) else {
+        return stamp.to_string();
+    };
+    if then.date() == now.date() {
+        then.format("%H:%M").to_string()
+    } else {
+        then.format("%b %-d %H:%M").to_string()
+    }
+}
+
+/// This machine's current UTC offset, from the C library via chrono (the
+/// `time` crate cannot read it reliably in a multithreaded process).
+pub(crate) fn local_offset_secs() -> i32 {
+    chrono::Local::now().offset().local_minus_utc()
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum CurrentTone {
+    Running,
+    Waiting,
+    Failed,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum StageMark {
+    NotReached,
+    Visited,
+    Current(CurrentTone),
+}
+
+pub(crate) fn stage_mark(run: &Run, stage: &str) -> StageMark {
+    let tone = match &run.state {
+        RunState::Running { .. } => Some(CurrentTone::Running),
+        RunState::AwaitingApproval { .. } | RunState::NeedsYou { .. } => Some(CurrentTone::Waiting),
+        RunState::Failed { .. } => Some(CurrentTone::Failed),
+        RunState::Completed => None,
+    };
+    if let Some(tone) = tone
+        && run_stage(run) == stage
+    {
+        return StageMark::Current(tone);
+    }
+    if run.attempts.iter().any(|a| a.stage == stage) {
+        StageMark::Visited
+    } else {
+        StageMark::NotReached
+    }
+}
+
+/// What attempt `index` came to, in one line.
+pub(crate) fn attempt_outcome(run: &Run, index: usize) -> String {
+    let Some(attempt) = run.attempts.get(index) else {
+        return String::new();
+    };
+    match &attempt.result {
+        Some(StageResult::Done { next, .. }) => {
+            format!("done → {}", next.as_deref().unwrap_or("?"))
+        }
+        Some(StageResult::Ask { .. }) => "asked a question".to_string(),
+        Some(StageResult::Fail { reason }) => format!("failed: {}", one_line(reason)),
+        None => match &run.state {
+            RunState::NeedsYou { question, .. }
+                if run.is_stalled() && index + 1 == run.attempts.len() =>
+            {
+                format!("stalled: {}", one_line(question))
+            }
+            _ => "running".to_string(),
+        },
+    }
+}
+
+/// A factory stage tab's title: `triage · Codex`, `✓ triage · Codex` once
+/// the stage has finished.
+pub(crate) fn stage_tab_title(stage: &str, agent: &str, finished: bool) -> String {
+    let mark = if finished { "✓ " } else { "" };
+    format!("{mark}{stage} · {agent}")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use ::factory::{Blueprint, StageAttempt};
+    use std::collections::BTreeMap;
+
+    fn run(id: &str, created: &str, state: RunState) -> Run {
+        Run {
+            id: id.into(),
+            task_id: "t".into(),
+            request: "r".into(),
+            blueprint: "b".into(),
+            created_at: created.into(),
+            state,
+            attempts: Vec::new(),
+            pending_note: None,
+            approvals: BTreeMap::new(),
+            snapshot_late: false,
+        }
+    }
+
+    fn attempt(stage: &str, started: &str, result: Option<StageResult>) -> StageAttempt {
+        StageAttempt {
+            stage: stage.into(),
+            attempt: 1,
+            started_at: started.into(),
+            finished_at: None,
+            inputs: BTreeMap::new(),
+            result,
+            corrections: 0,
+            nudges: 0,
+            tab_id: None,
+            exchanges: Vec::new(),
+        }
+    }
+
+    fn done(next: &str, outputs: &[(&str, &str)]) -> Option<StageResult> {
+        Some(StageResult::Done {
+            next: Some(next.into()),
+            outputs: outputs
+                .iter()
+                .map(|(k, v)| (k.to_string(), serde_json::json!(v)))
+                .collect(),
+        })
+    }
+
+    fn running(stage: &str) -> RunState {
+        RunState::Running { stage: stage.into() }
+    }
+
+    fn entry(r: Run, newest: bool) -> BoardEntry {
+        BoardEntry {
+            run: r,
+            task_id: "t".into(),
+            task_name: "T".into(),
+            task_slug: "t".into(),
+            newest,
+        }
+    }
+
+    fn task(slug: &str, members: usize, archived: bool) -> worktrees::Task {
+        worktrees::Task {
+            id: slug.into(),
+            name: format!("Task {slug}"),
+            slug: slug.into(),
+            home_repo: "r".into(),
+            members: (0..members)
+                .map(|i| worktrees::TaskMember {
+                    repo: format!("r{i}"),
+                    worktree_id: String::new(),
+                    path: std::path::PathBuf::new(),
+                    branch: String::new(),
+                })
+                .collect(),
+            agent_kind: Default::default(),
+            created_at: "1".into(),
+            archived,
+        }
+    }
+
+    fn write_run(root: &Path, slug: &str, r: &Run) {
+        ::factory::save_run(&::factory::runs_dir(root, slug), r).unwrap();
+    }
+
+    #[test]
+    fn groups_in_order_and_newest_first() {
+        let entries = vec![
+            entry(run("d", "10", RunState::Completed), true),
+            entry(run("r1", "20", running("spec")), true),
+            entry(run("r2", "30", running("spec")), false),
+            entry(
+                run("n", "5", RunState::AwaitingApproval { stage: "spec".into() }),
+                true,
+            ),
+        ];
+        let g = grouped(&entries);
+        let order: Vec<Group> = g.iter().map(|(g, _)| *g).collect();
+        assert_eq!(order, [Group::NeedsYou, Group::Running, Group::Done]);
+        let running_ids: Vec<&str> = g[1].1.iter().map(|e| e.run.id.as_str()).collect();
+        assert_eq!(running_ids, ["r2", "r1"]);
+    }
+
+    #[test]
+    fn board_skips_an_unreadable_run_and_keeps_the_rest() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        write_run(root, "a", &run("run-1", "100", RunState::Completed));
+        write_run(root, "a", &run("run-3", "300", RunState::Completed));
+        let bad = ::factory::runs_dir(root, "a").join("run-2");
+        std::fs::create_dir_all(&bad).unwrap();
+        std::fs::write(bad.join("run.json"), "{\"id\":").unwrap();
+        write_run(root, "b", &run("run-9", "50", RunState::Completed));
+        let board = load_board(root, &[task("a", 1, false), task("b", 1, false)]);
+        assert_eq!(board.len(), 3);
+        let newest: Vec<&str> = board
+            .iter()
+            .filter(|e| e.newest)
+            .map(|e| e.run.id.as_str())
+            .collect();
+        assert_eq!(newest, ["run-3", "run-9"]);
+        assert!(board.iter().all(|e| e.run.id != "run-2"));
+    }
+
+    #[test]
+    fn board_marks_each_tasks_newest_run_and_leaves_out_archived_tasks() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        write_run(root, "a", &run("old", "100", RunState::Completed));
+        write_run(root, "a", &run("new", "200", RunState::Completed));
+        write_run(root, "gone", &run("x", "1", RunState::Completed));
+        write_run(root, "multi", &run("y", "1", RunState::Completed));
+        let tasks = [task("a", 1, false), task("gone", 1, true), task("multi", 2, false)];
+        let board = load_board(root, &tasks);
+        assert_eq!(board.len(), 2);
+        let old = board.iter().find(|e| e.run.id == "old").unwrap();
+        let new = board.iter().find(|e| e.run.id == "new").unwrap();
+        assert!(!old.newest && new.newest);
+        assert_eq!(new.task_name, "Task a");
+    }
+
+    #[test]
+    fn row_line_is_one_line() {
+        let r = run(
+            "r",
+            "1",
+            RunState::NeedsYou {
+                stage: "spec".into(),
+                question: "Which?\nThe View menu\nor File?".into(),
+            },
+        );
+        assert_eq!(row_line(&r, 0), "Which? The View menu or File?");
+        let r = run(
+            "r",
+            "1",
+            RunState::Failed {
+                stage: "implement".into(),
+                reason: "a\nb".into(),
+            },
+        );
+        assert_eq!(row_line(&r, 0), "implement failed: a b");
+    }
+
+    #[test]
+    fn row_line_for_each_state() {
+        let r = run("r", "1", RunState::AwaitingApproval { stage: "spec".into() });
+        assert_eq!(row_line(&r, 0), "spec ready for approval");
+        let mut r = run("r", "1", running("implement"));
+        r.attempts.push(attempt("implement", "1000", None));
+        assert_eq!(row_line(&r, 1045), "implement · 45s");
+        assert_eq!(row_line(&r, 1240), "implement · 4m");
+        assert_eq!(row_line(&r, 1000 + 3900), "implement · 1h 5m");
+        let mut r = run("r", "1", RunState::Completed);
+        r.attempts.push(attempt(
+            "handoff",
+            "1",
+            done("end", &[("pr_url", "https://github.com/o/r/pull/213")]),
+        ));
+        assert_eq!(row_line(&r, 0), "PR #213 draft");
+        let mut r = run("r", "1", RunState::Completed);
+        r.attempts.push(attempt("handoff", "1", done("end", &[])));
+        assert_eq!(row_line(&r, 0), "answered, no change");
+    }
+
+    #[test]
+    fn row_action_needs_the_lease_and_the_newest_run() {
+        let approve = run("r", "1", RunState::AwaitingApproval { stage: "spec".into() });
+        assert_eq!(row_action(&approve, true, true), RowAction::Approve);
+        assert_eq!(row_action(&approve, false, true), RowAction::None);
+        assert_eq!(row_action(&approve, true, false), RowAction::None);
+
+        let needs = RunState::NeedsYou {
+            stage: "spec".into(),
+            question: "q".into(),
+        };
+        let mut ask = run("r", "1", needs.clone());
+        ask.attempts.push(attempt(
+            "spec",
+            "1",
+            Some(StageResult::Ask { question: "q".into() }),
+        ));
+        assert_eq!(row_action(&ask, true, true), RowAction::Answer);
+        let mut stall = run("r", "1", needs);
+        stall.attempts.push(attempt("spec", "1", None));
+        assert!(stall.is_stalled());
+        assert_eq!(row_action(&stall, true, true), RowAction::Retry);
+        let failed = run(
+            "r",
+            "1",
+            RunState::Failed {
+                stage: "spec".into(),
+                reason: "x".into(),
+            },
+        );
+        assert_eq!(row_action(&failed, true, true), RowAction::Retry);
+        assert_eq!(row_action(&run("r", "1", running("spec")), true, true), RowAction::None);
+    }
+
+    fn epoch(y: i32, m: u32, d: u32, h: u32, min: u32) -> i64 {
+        chrono::NaiveDate::from_ymd_opt(y, m, d)
+            .unwrap()
+            .and_hms_opt(h, min, 0)
+            .unwrap()
+            .and_utc()
+            .timestamp()
+    }
+
+    #[test]
+    fn display_stamp_adds_the_date_when_not_today() {
+        let now = epoch(2026, 11, 26, 10, 0) as u64;
+        let s = |t: i64| t.to_string();
+        assert_eq!(display_stamp(&s(epoch(2026, 11, 26, 9, 6)), now, 0), "09:06");
+        assert_eq!(
+            display_stamp(&s(epoch(2026, 11, 25, 21, 6)), now, 0),
+            "Nov 25 21:06"
+        );
+        assert_eq!(
+            display_stamp(&s(epoch(2026, 12, 3, 8, 5)), epoch(2026, 12, 9, 8, 5) as u64, 0),
+            "Dec 3 08:05"
+        );
+        let now = epoch(2026, 11, 26, 15, 0) as u64;
+        assert_eq!(
+            display_stamp(&s(epoch(2026, 11, 26, 3, 0)), now, -5 * 3600),
+            "Nov 25 22:00"
+        );
+        assert_eq!(display_stamp("garbage", now, 0), "garbage");
+    }
+
+    #[test]
+    fn stage_marks_follow_the_run() {
+        let bp = Blueprint::builtin();
+        let first = bp.start.clone();
+        let mut r = run("r", "1", running("spec"));
+        r.attempts.push(attempt(&first, "1", done("spec", &[])));
+        r.attempts.push(attempt("spec", "2", None));
+        assert_eq!(stage_mark(&r, "spec"), StageMark::Current(CurrentTone::Running));
+        assert_eq!(stage_mark(&r, &first), StageMark::Visited);
+        assert_eq!(stage_mark(&r, "implement"), StageMark::NotReached);
+        r.state = RunState::AwaitingApproval { stage: "spec".into() };
+        assert_eq!(stage_mark(&r, "spec"), StageMark::Current(CurrentTone::Waiting));
+        r.state = RunState::Failed {
+            stage: "spec".into(),
+            reason: "x".into(),
+        };
+        assert_eq!(stage_mark(&r, "spec"), StageMark::Current(CurrentTone::Failed));
+        r.state = RunState::Completed;
+        assert_eq!(stage_mark(&r, "spec"), StageMark::Visited);
+        assert_eq!(stage_mark(&r, "implement"), StageMark::NotReached);
+    }
+
+    #[test]
+    fn attempt_outcomes() {
+        let mut r = run(
+            "r",
+            "1",
+            RunState::NeedsYou {
+                stage: "implement".into(),
+                question: "The implement agent exited.".into(),
+            },
+        );
+        r.attempts.push(attempt("triage", "1", done("spec", &[])));
+        r.attempts.push(attempt(
+            "spec",
+            "2",
+            Some(StageResult::Ask { question: "q".into() }),
+        ));
+        r.attempts.push(attempt(
+            "spec",
+            "3",
+            Some(StageResult::Fail { reason: "a\nb".into() }),
+        ));
+        r.attempts.push(attempt("implement", "4", None));
+        assert_eq!(attempt_outcome(&r, 0), "done → spec");
+        assert_eq!(attempt_outcome(&r, 1), "asked a question");
+        assert_eq!(attempt_outcome(&r, 2), "failed: a b");
+        assert_eq!(attempt_outcome(&r, 3), "stalled: The implement agent exited.");
+        r.state = running("implement");
+        assert_eq!(attempt_outcome(&r, 3), "running");
+    }
+
+    #[test]
+    fn stage_tab_titles() {
+        assert_eq!(stage_tab_title("triage", "Codex", false), "triage · Codex");
+        assert_eq!(stage_tab_title("triage", "Codex", true), "✓ triage · Codex");
+    }
+
+    #[test]
+    fn pr_numbers() {
+        assert_eq!(pr_number("https://github.com/o/r/pull/7"), Some(7));
+        assert_eq!(pr_number("https://github.com/o/r"), None);
+    }
+}

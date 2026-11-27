@@ -1056,6 +1056,9 @@ pub(crate) use prefs::*;
 pub(crate) use render::*;
 mod a2a;
 mod factory;
+// Read by the Factory view (the next tasks); nothing renders it yet.
+#[allow(dead_code)]
+mod factory_board;
 mod agent_restart;
 mod coordinator;
 pub(crate) mod lifecycle;
