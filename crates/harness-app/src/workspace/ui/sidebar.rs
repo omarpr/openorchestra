@@ -105,9 +105,8 @@ impl HarnessWorkspace {
     /// One sidebar section header: disclosure caret, label, optional trailing
     /// action. The whole strip is the click target.
     ///
-    /// STATS is the only section without a top border — it sits directly under
-    /// the window chrome, which already draws that edge. Every other section
-    /// carries one so the sidebar reads as stacked bands.
+    /// Every section carries a top border so the sidebar reads as stacked
+    /// bands (STATS, at the foot, included).
     ///
     /// Only a collapsed header draws a bottom rule. An open section's content
     /// hangs straight off its header: a rule between them made PROJECTS read
@@ -129,7 +128,7 @@ impl HarnessWorkspace {
             .gap_2()
             .h(px(SECTION_HEADER_H))
             .px_3()
-            .when(section != SidebarSection::Stats, |d| d.border_t_1())
+            .border_t_1()
             .when(collapsed, |d| d.border_b_1())
             .border_color(hx.border)
             .cursor_pointer()
@@ -166,7 +165,7 @@ impl HarnessWorkspace {
             .children(action)
     }
 
-    /// The resource band atop the sidebar: openOrchestra's whole CPU/memory
+    /// The resource band at the sidebar's foot: openOrchestra's whole CPU/memory
     /// footprint as two labelled sparklines, with a per-worktree breakdown on
     /// hover. `base + Σ worktrees` by construction, so the hover rows add up to
     /// the totals shown here.
@@ -175,10 +174,10 @@ impl HarnessWorkspace {
         hx: &HarnessTheme,
         _cx: &mut Context<Self>,
     ) -> impl IntoElement {
-        use crate::resource_monitor::{fmt_cpu, fmt_mem};
+        use crate::resource_monitor::{fmt_cores, fmt_cpu, fmt_mem};
         let snap = self.resource.as_ref();
         let cpu_label = snap
-            .map(|s| fmt_cpu(s.total.cpu_pct))
+            .map(|s| fmt_cores(s.total.cpu_pct))
             .unwrap_or_else(|| "—".into());
         let mem_label = snap
             .map(|s| fmt_mem(s.total.rss_bytes))
@@ -260,10 +259,10 @@ impl HarnessWorkspace {
     }
 
     /// While STATS is collapsed, its totals ride on the header line
-    /// ("34% · 618 MB") so collapsing it hides the sparklines, not the numbers.
+    /// ("0.3 cores · 618 MB") so collapsing it hides the sparklines, not the numbers.
     /// `None` while open (the band below shows them) or before the first sample.
     fn stats_summary(&self, hx: &HarnessTheme) -> Option<AnyElement> {
-        use crate::resource_monitor::{fmt_cpu, fmt_mem};
+        use crate::resource_monitor::{fmt_cores, fmt_mem};
         if !self.section_collapsed(SidebarSection::Stats) {
             return None;
         }
@@ -275,7 +274,7 @@ impl HarnessWorkspace {
                 .text_color(hx.tx1)
                 .child(format!(
                     "{} · {}",
-                    fmt_cpu(total.cpu_pct),
+                    fmt_cores(total.cpu_pct),
                     fmt_mem(total.rss_bytes)
                 ))
                 .into_any_element(),
@@ -472,11 +471,7 @@ impl HarnessWorkspace {
             .bg(hx.bg1)
             .border_r_1()
             .border_color(hx.border)
-            .overflow_hidden()
-            .child(self.section_header(hx, SidebarSection::Stats, self.stats_summary(hx), cx));
-        if !self.section_collapsed(SidebarSection::Stats) {
-            column = column.child(self.render_resource_band(hx, cx));
-        }
+            .overflow_hidden();
 
         if self.data.repos.is_empty() {
             let action = self.projects_add_button(hx, cx);
@@ -500,11 +495,12 @@ impl HarnessWorkspace {
                         ),
                 );
             }
-            return column
+            column = column
                 .child(div().flex_1())
                 .when(!self.archived_repos.is_empty(), |d| {
                     d.child(self.render_archived(hx, cx))
                 });
+            return self.with_stats_foot(column, hx, cx);
         }
 
         column = column.child(self.render_factory_entry(hx, cx));
@@ -586,12 +582,33 @@ impl HarnessWorkspace {
             projects = projects.child(body);
         }
 
-        column
+        column = column
             .child(tasks_col)
             .child(projects)
             .when(!self.archived_repos.is_empty(), |d| {
                 d.child(self.render_archived(hx, cx))
-            })
+            });
+        self.with_stats_foot(column, hx, cx)
+    }
+
+    /// STATS closes the column, under ARCHIVED: its header and, while open,
+    /// the resource band.
+    fn with_stats_foot(
+        &self,
+        mut column: gpui::Div,
+        hx: &HarnessTheme,
+        cx: &mut Context<Self>,
+    ) -> gpui::Div {
+        column = column.child(self.section_header(
+            hx,
+            SidebarSection::Stats,
+            self.stats_summary(hx),
+            cx,
+        ));
+        if !self.section_collapsed(SidebarSection::Stats) {
+            column = column.child(self.render_resource_band(hx, cx));
+        }
+        column
     }
 
     /// The small accent dot on a sidebar row whose worktree (pane `key`) has

@@ -22,6 +22,11 @@ Unreleased is empty.
 - Factory stage tabs are named for their agent and stage, finished ones are ticked, and task rows show a run's stages.
 - Stop, pause, resume or nudge a factory run from the Factory view: Stop ends it (Retry restarts the stage), Pause interrupts the agent, Resume and Nudge tell it to carry on.
 
+### Changed
+
+- The sidebar's CPU and memory stats sit at its bottom, with CPU in cores.
+- The conductor's badge says which factory run needs you and opens it.
+
 ### Fixed
 
 - After a restart, a worktree whose editor, chat or diff tab was the one shown opens on that tab again, instead of on another tab.

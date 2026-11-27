@@ -27,9 +27,9 @@ use super::toggled;
 use crate::workspace::agents::agent_icon;
 use crate::workspace::factory::run_stage;
 use crate::workspace::factory_board::{
-    BoardEntry, CurrentTone, EntryWorkflow, ReviewBrief, RowAction, StageMark, answers_match, display_stamp,
+    BoardEntry, CurrentTone, EntryWorkflow, Group, ReviewBrief, RowAction, StageMark, answers_match, display_stamp,
     factory_summary, group_of, grouped, keep_chosen, load_board, local_offset_secs, progress_label,
-    review_brief, row_action, run_duration, stage_about, stage_mark, stage_status, workflow_display_name,
+    review_brief, row_action, row_line, run_duration, stage_about, stage_mark, stage_status, workflow_display_name,
 };
 
 /// The running stage box's glow alpha at the peak of its breath.
@@ -456,6 +456,11 @@ fn first_listed(board: &[BoardEntry]) -> Option<String> {
         .first()
         .and_then(|(_, rows)| rows.first())
         .map(|e| e.run.id.clone())
+}
+
+/// The conductor badge's words for a waiting run: its task, then its row line.
+pub(crate) fn waiting_text(task: &str, line: &str) -> String {
+    format!("{task}: {line}")
 }
 
 pub(super) fn now_secs() -> u64 {
@@ -1063,6 +1068,21 @@ impl HarnessWorkspace {
     /// board the view shows.
     pub(crate) fn factory_entry_summary(&self) -> (usize, String) {
         factory_summary(&self.factory_board, now_secs(), local_offset_secs())
+    }
+
+    /// The newest run waiting on you, as `(run_id, "<task>: <row line>")`, for
+    /// the conductor's badge. `None` when nothing waits, or while the Factory
+    /// view is open (the badge would point at what is already on screen).
+    pub(crate) fn factory_waiting_summary(&self) -> Option<(String, String)> {
+        if self.factory_view.is_some() {
+            return None;
+        }
+        let e = grouped(&self.factory_board)
+            .into_iter()
+            .find(|(group, _)| *group == Group::NeedsYou)
+            .and_then(|(_, rows)| rows.first().copied())?;
+        let line = row_line(self.factory_entry_blueprint(e), &e.run, now_secs());
+        Some((e.run.id.clone(), waiting_text(&e.task_name, &line)))
     }
 
     /// Whether another openOrchestra instance drives run `run_id`: this one
@@ -1928,6 +1948,14 @@ impl HarnessWorkspace {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn waiting_badge_text() {
+        assert_eq!(
+            waiting_text("ui-polish", "spec ready for approval"),
+            "ui-polish: spec ready for approval"
+        );
+    }
 
     #[test]
     fn an_unreadable_workflow_says_so() {

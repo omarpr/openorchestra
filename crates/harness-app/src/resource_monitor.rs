@@ -287,7 +287,6 @@ pub fn fmt_cpu(pct: f32) -> String {
 
 /// `"12.5 cores"` — a CPU percent (100 = one core) as cores, one decimal with
 /// a trailing `.0` dropped: `"1 core"` at 100, `"0.3 cores"`, `"0 cores"`.
-#[allow(dead_code)] // used by the redesigned Factory view (a later task); drop then
 pub fn fmt_cores(pct: f32) -> String {
     let tenths = (pct.max(0.0) / 10.0).round() as u64;
     let text = if tenths.is_multiple_of(10) {

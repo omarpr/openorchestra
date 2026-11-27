@@ -303,7 +303,9 @@ impl HarnessWorkspace {
         // "finished" opens the full bubble, and so does hovering him.
         let collapsed = !view.needs_you() && !self.conductor_hovered && !dragging;
         let on_left = right + FIGURE / 2.0 < vw / 2.0;
-        let badge = (collapsed && view.running > 0).then(|| {
+        // A run waiting on you takes the badge over: it names the run and opens it.
+        let waiting = self.factory_waiting_summary();
+        let badge = (collapsed && (view.running > 0 || waiting.is_some())).then(|| {
             let n = view.running;
             let b = div()
                 .id("conductor-badge")
@@ -322,24 +324,43 @@ impl HarnessWorkspace {
                 .border_color(hx.border2)
                 .text_xs()
                 .text_color(hx.tx1)
-                .whitespace_nowrap()
-                .child(if n == 1 {
-                    "1 agent working".to_string()
-                } else {
-                    format!("{n} agents working")
-                })
-                // Same arc as the sidebar's RUNNING pill, on the same clock,
-                // so the badge and the rows it summarises spin together.
-                .child(spin_arc(
-                    hx.accent,
-                    tint(hx.accent, 0.3),
-                    10.0,
-                    self.anim_secs(),
-                ))
-                .on_hover(cx.listener(|ws, hovered: &bool, _, cx| {
-                    ws.conductor_hovered = *hovered;
-                    cx.notify();
-                }));
+                .whitespace_nowrap();
+            let b = match waiting {
+                // No hover handler here: hovering would open the bubble and
+                // drop the badge from under the pointer, so it could not be
+                // clicked.
+                Some((run_id, text)) => b
+                    .role(gpui::Role::Button)
+                    .aria_label(format!("Open {text} in the Factory view"))
+                    .max_w(px(280.0))
+                    .cursor_pointer()
+                    .bg(tint(hx.amber, 0.16))
+                    .border_color(hx.amber)
+                    .text_color(hx.amber)
+                    .child(div().flex_none().size(px(7.0)).rounded_full().bg(hx.amber))
+                    .child(div().min_w_0().overflow_hidden().text_ellipsis().child(text))
+                    .on_click(cx.listener(move |ws, _, window, cx| {
+                        ws.open_factory_view(Some(&run_id), false, window, cx)
+                    })),
+                None => b
+                    .on_hover(cx.listener(|ws, hovered: &bool, _, cx| {
+                        ws.conductor_hovered = *hovered;
+                        cx.notify();
+                    }))
+                    .child(if n == 1 {
+                        "1 agent working".to_string()
+                    } else {
+                        format!("{n} agents working")
+                    })
+                    // Same arc as the sidebar's RUNNING pill, on the same clock,
+                    // so the badge and the rows it summarises spin together.
+                    .child(spin_arc(
+                        hx.accent,
+                        tint(hx.accent, 0.3),
+                        10.0,
+                        self.anim_secs(),
+                    )),
+            };
             let b = if on_left {
                 b.right(px(right + FIGURE + 2.0))
             } else {
