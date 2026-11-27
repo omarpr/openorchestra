@@ -233,7 +233,8 @@ pub(crate) fn attempt_outcome(run: &Run, index: usize) -> String {
             {
                 format!("stalled: {}", one_line(question))
             }
-            _ => "running".to_string(),
+            RunState::Running { .. } if index + 1 == run.attempts.len() => "running".to_string(),
+            _ => "stopped".to_string(),
         },
     }
 }
@@ -542,6 +543,29 @@ mod tests {
         assert_eq!(attempt_outcome(&r, 3), "stalled: The implement agent exited.");
         r.state = running("implement");
         assert_eq!(attempt_outcome(&r, 3), "running");
+    }
+
+    #[test]
+    fn a_retried_stall_is_stopped_and_only_the_live_attempt_runs() {
+        let mut r = run("r", "1", running("implement"));
+        r.attempts.push(attempt("implement", "1", None));
+        r.attempts.push(attempt("implement", "2", None));
+        assert_eq!(attempt_outcome(&r, 0), "stopped");
+        assert_eq!(attempt_outcome(&r, 1), "running");
+    }
+
+    #[test]
+    fn a_last_attempt_without_a_result_in_a_failed_run_is_stopped() {
+        let mut r = run(
+            "r",
+            "1",
+            RunState::Failed {
+                stage: "implement".into(),
+                reason: "x".into(),
+            },
+        );
+        r.attempts.push(attempt("implement", "1", None));
+        assert_eq!(attempt_outcome(&r, 0), "stopped");
     }
 
     #[test]
