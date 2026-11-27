@@ -479,6 +479,9 @@ impl HarnessWorkspace {
         cx: &mut Context<Self>,
     ) {
         let opening = self.factory_view.is_none();
+        // Read before anything chooses a run in the new view (the reload
+        // below does), which would overwrite it.
+        let last_chosen = self.factory_drafts.last_chosen.clone();
         if opening {
             let feedback = note_editor("What should change before you approve?", window, cx);
             let answer = note_editor("Your answer…", window, cx);
@@ -522,11 +525,7 @@ impl HarnessWorkspace {
             }
         } else if opening {
             // Back where the view was left, else at the top of the list.
-            let last = self
-                .factory_drafts
-                .last_chosen
-                .clone()
-                .filter(|id| board_entry(board, id).is_some());
+            let last = last_chosen.filter(|id| board_entry(board, id).is_some());
             let first = last.or_else(|| first_listed(board));
             self.factory_choose(first, cx);
         }
