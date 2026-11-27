@@ -16,5 +16,6 @@ pub use result::{parse_result, value_text, StageResult};
 pub use run::{Exchange, Run, RunState, StageAttempt, StallCause, Step, MAX_ATTEMPTS};
 pub use store::{
     keep_prompt, kept_prompt_path, lease_run, load_blueprint_snapshot, load_runs,
-    prepare_stage_dir, runs_dir, save_blueprint_snapshot, save_run, stage_dir, ResultProbe,
+    prepare_stage_dir, run_locked_elsewhere, runs_dir, save_blueprint_snapshot, save_run,
+    stage_dir, ResultProbe,
 };

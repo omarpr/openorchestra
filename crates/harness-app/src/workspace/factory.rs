@@ -830,7 +830,7 @@ impl HarnessWorkspace {
                 typing_answer: None,
             },
         );
-        self.save_factory_run(&id);
+        self.save_factory_run(&id, cx);
         self.apply_factory_step(&id, step, window, cx);
         // Without gh the run can still do its work, but not open its PR:
         // say so now rather than at the handoff. `gh --version` blocks.
@@ -852,9 +852,9 @@ impl HarnessWorkspace {
     /// Tell the user about each run [`FactoryState::load`] parked as
     /// interrupted, as a live stall would: a note and an alert. Called
     /// once, when the workspace is built.
-    pub(crate) fn factory_announce_load_stalls(&mut self) {
+    pub(crate) fn factory_announce_load_stalls(&mut self, cx: &mut App) {
         for run_id in std::mem::take(&mut self.factory.parked_on_load) {
-            self.factory_parked(&run_id);
+            self.factory_parked(&run_id, cx);
         }
     }
 
@@ -899,7 +899,7 @@ impl HarnessWorkspace {
     /// Make run `run_id` of `task_id` live in this session: already loaded,
     /// or read from disk (with its snapshot) and its lease taken, the way
     /// startup does. `false` when it is missing, another instance holds its
-    /// lease, or another run of the task is active.
+    /// lease (with a note saying so), or another run of the task is active.
     pub(crate) fn factory_load_run(&mut self, run_id: &str, task_id: &str) -> bool {
         if self.factory.runs.contains_key(run_id) {
             return true;
@@ -927,7 +927,13 @@ impl HarnessWorkspace {
         };
         let lease = match ::factory::lease_run(&runs_dir, run_id) {
             Ok(Some(lease)) => lease,
-            Ok(None) => return false,
+            Ok(None) => {
+                self.set_error_note(format!(
+                    "‘{}’: another openOrchestra instance is running this run.",
+                    task.name
+                ));
+                return false;
+            }
             Err(e) => {
                 log::warn!("could not take the lease on factory run {run_id}: {e}");
                 return false;
@@ -953,6 +959,8 @@ impl HarnessWorkspace {
     /// is refused with a note, since it may only follow its own workflow.
     fn factory_actionable(&mut self, run_id: &str, cx: &mut Context<Self>) -> bool {
         if !self.factory_ensure_run(run_id) {
+            // Loading may have left a note on why.
+            cx.notify();
             return false;
         }
         if !self.factory.runs[run_id].blueprint_broken {
@@ -985,23 +993,27 @@ impl HarnessWorkspace {
         task_id.is_some_and(|task_id| self.factory_load_run(run_id, &task_id))
     }
 
-    /// Approve the stage run `run_id` is waiting on.
+    /// Approve the stage run `run_id` is waiting on. `true` when it was
+    /// approved; `false` when the run could not be acted on here or was not
+    /// waiting for approval.
     pub(crate) fn factory_approve(
         &mut self,
         run_id: &str,
         window: &mut Window,
         cx: &mut Context<Self>,
-    ) {
+    ) -> bool {
         if !self.factory_actionable(run_id, cx) {
-            return;
+            return false;
         }
         let now = super::now_stamp();
         let Some(live) = self.factory.runs.get_mut(run_id).filter(|l| l.held()) else {
-            return;
+            return false;
         };
         let step = live.run.approve(&live.blueprint, &now);
-        self.save_factory_run(run_id);
+        let taken = step != Step::Park;
+        self.save_factory_run(run_id, cx);
         self.apply_factory_step(run_id, step, window, cx);
+        taken
     }
 
     /// Run the stage run `run_id` stopped at again, in a new attempt.
@@ -1020,46 +1032,52 @@ impl HarnessWorkspace {
         };
         let before = live.run.attempts.len();
         let step = live.run.retry(&live.blueprint, None, &now);
-        self.save_factory_run(run_id);
+        self.save_factory_run(run_id, cx);
         self.close_replaced_tab(run_id, before, window, cx);
         self.apply_factory_step(run_id, step, window, cx);
     }
 
     /// Send the user's `text` as feedback on the stage `run_id` is waiting
-    /// on, rerunning it with the feedback.
+    /// on, rerunning it with the feedback. `true` when the feedback was
+    /// taken; `false` when the run could not be acted on here or was not
+    /// waiting for approval.
     pub(crate) fn factory_send_feedback(
         &mut self,
         run_id: &str,
         text: &str,
         window: &mut Window,
         cx: &mut Context<Self>,
-    ) {
+    ) -> bool {
         if !self.factory_actionable(run_id, cx) {
-            return;
+            return false;
         }
         let now = super::now_stamp();
         let Some(live) = self.factory.runs.get_mut(run_id).filter(|l| l.held()) else {
-            return;
+            return false;
         };
         let before = live.run.attempts.len();
         let step = live.run.send_feedback(&live.blueprint, text, &now);
-        self.save_factory_run(run_id);
+        let taken = step != Step::Park;
+        self.save_factory_run(run_id, cx);
         self.close_replaced_tab(run_id, before, window, cx);
         self.apply_factory_step(run_id, step, window, cx);
+        taken
     }
 
     /// Answer the question run `run_id`'s agent asked: the same attempt
     /// resumes, and its agent is told where the answer is. An agent that
-    /// turns out gone gets the answer in a fresh attempt instead.
+    /// turns out gone gets the answer in a fresh attempt instead. `true`
+    /// when the answer was taken; `false` when the run could not be acted
+    /// on here or was not asking.
     pub(crate) fn factory_answer(
         &mut self,
         run_id: &str,
         text: &str,
         window: &mut Window,
         cx: &mut Context<Self>,
-    ) {
+    ) -> bool {
         if !self.factory_actionable(run_id, cx) {
-            return;
+            return false;
         }
         let now = super::now_stamp();
         let Some(live) = self
@@ -1068,11 +1086,13 @@ impl HarnessWorkspace {
             .get_mut(run_id)
             .filter(|l| l.held() && l.run.is_asking())
         else {
-            return;
+            return false;
         };
         let step = live.run.answer(text, &now);
-        self.save_factory_run(run_id);
+        let taken = step != Step::Park;
+        self.save_factory_run(run_id, cx);
         self.apply_factory_step(run_id, step, window, cx);
+        taken
     }
 
     /// After an action began a new attempt of the stage `run_id` stopped at
@@ -1104,7 +1124,7 @@ impl HarnessWorkspace {
     /// before the UI hears of it. The Factory board is re-read with it, so
     /// the sidebar entry and an open view show the change; the caller's own
     /// notify repaints them.
-    fn save_factory_run(&mut self, run_id: &str) {
+    fn save_factory_run(&mut self, run_id: &str, cx: &mut App) {
         let Some(live) = self.factory.runs.get(run_id).filter(|l| l.held()) else {
             return;
         };
@@ -1112,7 +1132,7 @@ impl HarnessWorkspace {
         if let Err(e) = ::factory::save_run(&dir, &live.run) {
             log::warn!("could not save factory run {run_id}: {e}");
         }
-        self.reload_factory_board();
+        self.reload_factory_board(cx);
     }
 
     /// Do what `step` says for `run_id`, whose state change is already saved.
@@ -1132,10 +1152,10 @@ impl HarnessWorkspace {
                 self.correct_factory_stage(run_id, &message, window, cx)
             }
             Step::Answer { text } => self.answer_factory_stage(run_id, &text, window, cx),
-            Step::Park => self.factory_parked(run_id),
-            Step::Fail => self.factory_failed(run_id),
+            Step::Park => self.factory_parked(run_id, cx),
+            Step::Fail => self.factory_failed(run_id, cx),
             Step::Finish => {
-                self.save_factory_run(run_id);
+                self.save_factory_run(run_id, cx);
                 self.factory_alert(run_id, crate::notifier::AgentAlert::Finished);
             }
         }
@@ -1223,7 +1243,7 @@ impl HarnessWorkspace {
             live.reloaded = false;
             live.typing_answer = None;
         }
-        self.save_factory_run(run_id);
+        self.save_factory_run(run_id, cx);
     }
 
     /// Fail `run_id`'s running stage for a reason of the app's own.
@@ -1239,7 +1259,7 @@ impl HarnessWorkspace {
             return;
         };
         let step = live.run.foreman_failed(reason, &now);
-        self.save_factory_run(run_id);
+        self.save_factory_run(run_id, cx);
         self.apply_factory_step(run_id, step, window, cx);
     }
 
@@ -1272,9 +1292,9 @@ impl HarnessWorkspace {
         if let Err(e) = std::fs::write(&correction_path, format!("{message}\n")) {
             live.run
                 .foreman_failed(&format!("could not write the correction ({e})"), &now);
-            return self.factory_failed(run_id);
+            return self.factory_failed(run_id, cx);
         }
-        self.save_factory_run(run_id);
+        self.save_factory_run(run_id, cx);
         let text = correction_line(&correction_path, &result_path);
         self.type_into_stage(run_id, text, window, cx);
     }
@@ -1309,10 +1329,10 @@ impl HarnessWorkspace {
         if let Err(e) = write_answer(&answer_path, text) {
             live.run
                 .foreman_failed(&format!("could not write the answer ({e})"), &now);
-            return self.factory_failed(run_id);
+            return self.factory_failed(run_id, cx);
         }
         live.typing_answer = Some(text.to_string());
-        self.save_factory_run(run_id);
+        self.save_factory_run(run_id, cx);
         let line = answer_line(&answer_path, &result_path);
         self.type_into_stage(run_id, line, window, cx);
     }
@@ -1418,7 +1438,7 @@ impl HarnessWorkspace {
         match gone_step(answer.as_deref(), alive) {
             GoneAction::Stall(cause) => {
                 live.run.stalled(cause, &now);
-                self.factory_parked(run_id);
+                self.factory_parked(run_id, cx);
             }
             GoneAction::AnswerFresh { close_tab } => {
                 let text = answer.unwrap_or_default();
@@ -1433,7 +1453,7 @@ impl HarnessWorkspace {
                 };
                 let before = live.run.attempts.len();
                 let step = live.run.answer_fresh(&live.blueprint, &text, &now);
-                self.save_factory_run(run_id);
+                self.save_factory_run(run_id, cx);
                 self.close_replaced_tab(run_id, before, window, cx);
                 self.apply_factory_step(run_id, step, window, cx);
             }
@@ -1442,8 +1462,8 @@ impl HarnessWorkspace {
     }
 
     /// The run waits on the user: approval, an answer, or a stalled agent.
-    fn factory_parked(&mut self, run_id: &str) {
-        self.save_factory_run(run_id);
+    fn factory_parked(&mut self, run_id: &str, cx: &mut App) {
+        self.save_factory_run(run_id, cx);
         let (Some(live), Some((task, _))) =
             (self.factory.runs.get(run_id), self.factory_task(run_id))
         else {
@@ -1466,8 +1486,8 @@ impl HarnessWorkspace {
         self.factory_alert(run_id, crate::notifier::AgentAlert::NeedsAttention);
     }
 
-    fn factory_failed(&mut self, run_id: &str) {
-        self.save_factory_run(run_id);
+    fn factory_failed(&mut self, run_id: &str, cx: &mut App) {
+        self.save_factory_run(run_id, cx);
         let (Some(live), Some((task, _))) =
             (self.factory.runs.get(run_id), self.factory_task(run_id))
         else {
@@ -1586,7 +1606,7 @@ impl HarnessWorkspace {
             }
             Err(reason) => live.run.foreman_failed(&reason, &now),
         };
-        self.save_factory_run(run_id);
+        self.save_factory_run(run_id, cx);
         self.apply_factory_step(run_id, step, window, cx);
     }
 
@@ -1679,7 +1699,7 @@ impl HarnessWorkspace {
                 Ok(result) => live.run.apply_result(bp, result, &now),
                 Err(e) => live.run.apply_unreadable(&e, &now),
             };
-            self.save_factory_run(run_id);
+            self.save_factory_run(run_id, cx);
             return self.apply_factory_step(run_id, step, window, cx);
         }
         let reported_before = live.seen_record;
@@ -1723,7 +1743,7 @@ impl HarnessWorkspace {
                 }
                 // The next wait starts after the nudge.
                 live.idle_since = None;
-                self.save_factory_run(run_id);
+                self.save_factory_run(run_id, cx);
                 let text = format!(
                     "You have not written your openOrchestra factory result yet. When this stage is done, write it to {} as described in {}.",
                     result_path.display(),
@@ -1735,7 +1755,7 @@ impl HarnessWorkspace {
             (TickDecision::Apply | TickDecision::Wait, _) => None,
         };
         if let Some(step) = step {
-            self.save_factory_run(run_id);
+            self.save_factory_run(run_id, cx);
             self.apply_factory_step(run_id, step, window, cx);
         }
     }

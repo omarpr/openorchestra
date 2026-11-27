@@ -463,7 +463,7 @@ impl HarnessWorkspace {
                 errors.push(e);
             }
             // Its runs leave the Factory board (and the sidebar's counts).
-            self.reload_factory_board();
+            self.reload_factory_board(cx);
         }
         let past = match plan.kind {
             EndKind::Archive => "archived",

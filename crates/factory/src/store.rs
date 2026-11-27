@@ -107,6 +107,28 @@ pub fn lease_run(runs_dir: &Path, run_id: &str) -> io::Result<Option<fs::File>> 
     }
 }
 
+/// Whether another holder has the lease on run `run_id`, probed by taking
+/// the lock and letting it go at once. `false` when the run has no lock
+/// file (it was never leased). A lease this process holds through
+/// [`lease_run`] also reads as `true`, so ask only about runs it does not
+/// hold.
+pub fn run_locked_elsewhere(runs_dir: &Path, run_id: &str) -> io::Result<bool> {
+    let file = match fs::OpenOptions::new()
+        .write(true)
+        .open(runs_dir.join(run_id).join("run.lock"))
+    {
+        Ok(file) => file,
+        Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(false),
+        Err(e) => return Err(e),
+    };
+    match file.try_lock() {
+        // Dropping the file releases the lock.
+        Ok(()) => Ok(false),
+        Err(fs::TryLockError::WouldBlock) => Ok(true),
+        Err(fs::TryLockError::Error(e)) => Err(e),
+    }
+}
+
 /// Every readable run under `runs_dir`, oldest first. Unreadable or
 /// unparsable entries are skipped.
 pub fn load_runs(runs_dir: &Path) -> Vec<Run> {
@@ -226,6 +248,20 @@ mod tests {
         assert!(load_runs(&dir.join("missing")).is_empty());
         let leftovers = fs::read_dir(dir.join("a")).unwrap().count();
         assert_eq!(leftovers, 1);
+    }
+
+    #[test]
+    fn a_probe_sees_another_holders_lease_and_leaves_none_behind() {
+        let tmp = tempfile::tempdir().unwrap();
+        assert!(!run_locked_elsewhere(tmp.path(), "r1").unwrap());
+        assert!(!tmp.path().join("r1").exists(), "probing creates nothing");
+        let held = lease_run(tmp.path(), "r1").unwrap();
+        assert!(held.is_some());
+        assert!(run_locked_elsewhere(tmp.path(), "r1").unwrap());
+        drop(held);
+        assert!(!run_locked_elsewhere(tmp.path(), "r1").unwrap());
+        // The probe let go of the lock: the run can still be leased.
+        assert!(lease_run(tmp.path(), "r1").unwrap().is_some());
     }
 
     #[test]

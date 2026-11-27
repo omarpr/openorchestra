@@ -318,7 +318,7 @@ impl HarnessWorkspace {
                             )
                             .child(fv_button("factory-record-approve", "Approve", true, true, hx).on_click(
                                 cx.listener(move |ws, _, window, cx| {
-                                    ws.factory_approve(&run_id, window, cx)
+                                    ws.factory_approve_from_view(&run_id, window, cx)
                                 }),
                             )),
                     )
@@ -413,7 +413,8 @@ impl HarnessWorkspace {
     }
 
     /// Send the feedback box's text (`answer` false) or the answer box's on
-    /// run `run_id`, then empty the box. Nothing happens when it is blank.
+    /// run `run_id`, emptying the box once it is taken. Nothing happens
+    /// when it is blank.
     fn factory_send_from_view(
         &mut self,
         run_id: &str,
@@ -433,12 +434,15 @@ impl HarnessWorkspace {
         if text.is_empty() {
             return;
         }
-        if answer {
-            self.factory_answer(run_id, &text, window, cx);
+        let taken = if answer {
+            self.factory_answer(run_id, &text, window, cx)
         } else {
-            self.factory_send_feedback(run_id, &text, window, cx);
+            self.factory_send_feedback(run_id, &text, window, cx)
+        };
+        // A refused send keeps the text, to send again or copy.
+        if taken {
+            editor.update(cx, |e, cx| e.set_text("", window, cx));
         }
-        editor.update(cx, |e, cx| e.set_text("", window, cx));
         cx.notify();
     }
 

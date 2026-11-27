@@ -237,7 +237,9 @@ impl HarnessWorkspace {
         let button = match action {
             FactoryBarAction::None => None,
             FactoryBarAction::Approve => Some(button("factory-approve", "Approve", true).on_click(
-                cx.listener(move |ws, _, window, cx| ws.factory_approve(&run_id, window, cx)),
+                cx.listener(move |ws, _, window, cx| {
+                    ws.factory_approve(&run_id, window, cx);
+                }),
             )),
             FactoryBarAction::Retry => Some(button("factory-retry", "Retry", false).on_click(
                 cx.listener(move |ws, _, window, cx| ws.factory_retry(&run_id, window, cx)),

@@ -76,6 +76,9 @@ pub(crate) struct FactoryView {
     pub(super) drawn: Option<DrawnWorkflow>,
     /// The chosen run's attempts (by index) whose prompt was kept.
     pub(super) kept_prompts: HashSet<usize>,
+    /// Runs on the board, not loaded here, whose lease another
+    /// openOrchestra instance holds: they get its note and no action.
+    locked_elsewhere: HashSet<String>,
     /// The view's own focus: where the keyboard goes while it is open and
     /// nothing in it is focused, so keys never reach the hidden tab.
     focus: FocusHandle,
@@ -85,8 +88,13 @@ pub(crate) struct FactoryView {
 
 impl FactoryView {
     /// Show run `run_id` (or none) on the right with its current stage's
-    /// record open.
-    fn choose(&mut self, board: &[BoardEntry], run_id: Option<String>) {
+    /// record open. Moving to another run empties the feedback and answer
+    /// boxes, so a draft typed for one run is never sent to another.
+    fn choose(&mut self, board: &[BoardEntry], run_id: Option<String>, cx: &mut App) {
+        if self.chosen != run_id {
+            clear_editor(&self.feedback, cx);
+            clear_editor(&self.answer, cx);
+        }
         self.open_stage = run_id
             .as_deref()
             .and_then(|id| board_entry(board, id))
@@ -95,6 +103,15 @@ impl FactoryView {
         self.chosen = run_id;
         self.expanded.clear();
         self.kept_prompts.clear();
+    }
+}
+
+/// Empty `editor` without a window (its buffer's text is replaced).
+pub(super) fn clear_editor(editor: &Entity<Editor>, cx: &mut App) {
+    if let Some(buffer) = editor.read(cx).buffer().read(cx).as_singleton() {
+        buffer.update(cx, |b, cx| {
+            b.set_text("", cx);
+        });
     }
 }
 
@@ -211,11 +228,12 @@ impl HarnessWorkspace {
                 answer,
                 drawn: None,
                 kept_prompts: HashSet::new(),
+                locked_elsewhere: HashSet::new(),
                 focus: cx.focus_handle(),
                 _refresh: refresh,
             });
         }
-        self.reload_factory_board();
+        self.reload_factory_board(cx);
         let board = &self.factory_board;
         let Some(view) = self.factory_view.as_mut() else {
             return;
@@ -225,10 +243,10 @@ impl HarnessWorkspace {
             .map(str::to_string);
         if let Some(id) = named {
             if view.chosen.as_deref() != Some(id.as_str()) {
-                view.choose(board, Some(id));
+                view.choose(board, Some(id), cx);
             }
         } else if opening {
-            view.choose(board, first_listed(board));
+            view.choose(board, first_listed(board), cx);
         }
         if focus_answer {
             view.open_stage = view
@@ -261,7 +279,7 @@ impl HarnessWorkspace {
 
     /// Re-read the board from disk and repaint.
     pub(crate) fn refresh_factory_board(&mut self, cx: &mut Context<Self>) {
-        self.reload_factory_board();
+        self.reload_factory_board(cx);
         cx.notify();
     }
 
@@ -270,7 +288,7 @@ impl HarnessWorkspace {
     /// run, and on opening the view. In an open view, with no run chosen
     /// (the board was empty) or the chosen one gone from it (its task was
     /// archived), the first listed run is chosen.
-    pub(crate) fn reload_factory_board(&mut self) {
+    pub(crate) fn reload_factory_board(&mut self, cx: &mut App) {
         self.factory_board = load_board(&self.data_dir.join("tasks"), self.task_store.tasks());
         let board = &self.factory_board;
         if let Some(view) = self.factory_view.as_mut()
@@ -279,15 +297,42 @@ impl HarnessWorkspace {
                 .as_deref()
                 .is_none_or(|id| board_entry(board, id).is_none())
         {
-            view.choose(board, first_listed(board));
+            view.choose(board, first_listed(board), cx);
         }
         self.sync_factory_view();
     }
 
-    /// Bring the open view's per-run reads up to date with the chosen run:
-    /// the workflow its graph is drawn from (its own, loaded or saved, else
-    /// the app's current one) and which of its attempts kept their prompt.
+    /// Bring the open view's reads of the disk up to date: which runs
+    /// another instance holds, and for the chosen run, the workflow its
+    /// graph is drawn from (its own, loaded or saved, else the app's current
+    /// one) and which of its attempts kept their prompt.
     fn sync_factory_view(&mut self) {
+        if self.factory_view.is_none() {
+            return;
+        }
+        let tasks_root = self.data_dir.join("tasks");
+        // Only a task's newest unfinished run offers an action; one this
+        // instance has loaded answers from its own lease instead.
+        let locked: HashSet<String> = self
+            .factory_board
+            .iter()
+            .filter(|e| {
+                e.newest
+                    && !matches!(e.run.state, RunState::Completed)
+                    && !self.factory_run_loaded(&e.run.id)
+            })
+            .filter(|e| {
+                let runs_dir = ::factory::runs_dir(&tasks_root, &e.task_slug);
+                ::factory::run_locked_elsewhere(&runs_dir, &e.run.id).unwrap_or_else(|err| {
+                    log::warn!("could not probe the lease on factory run {}: {err}", e.run.id);
+                    false
+                })
+            })
+            .map(|e| e.run.id.clone())
+            .collect();
+        if let Some(view) = self.factory_view.as_mut() {
+            view.locked_elsewhere = locked;
+        }
         let Some(view) = &self.factory_view else {
             return;
         };
@@ -342,7 +387,7 @@ impl HarnessWorkspace {
         if let Some(view) = self.factory_view.as_mut()
             && view.chosen.as_deref() != Some(run_id)
         {
-            view.choose(&self.factory_board, Some(run_id.to_string()));
+            view.choose(&self.factory_board, Some(run_id.to_string()), cx);
             self.sync_factory_view();
             cx.notify();
         }
@@ -374,11 +419,40 @@ impl HarnessWorkspace {
         factory_summary(&self.factory_board, now_secs(), local_offset_secs())
     }
 
-    /// Whether this instance may act on run `run_id`: it holds the run, or
-    /// the run is not loaded (acting loads it, and refuses when another
-    /// instance holds it).
+    /// Whether another openOrchestra instance drives run `run_id`: this one
+    /// has it loaded without its lease, or found the lease taken when it
+    /// last read the board.
+    fn factory_run_elsewhere(&self, run_id: &str) -> bool {
+        if self.factory_run_loaded(run_id) {
+            return !self.factory_run_held(run_id);
+        }
+        self.factory_view
+            .as_ref()
+            .is_some_and(|v| v.locked_elsewhere.contains(run_id))
+    }
+
+    /// Whether this instance may act on run `run_id`: no other instance
+    /// drives it (a run that is not loaded is loaded by the action).
     fn factory_acts_here(&self, run_id: &str) -> bool {
-        !self.factory_run_loaded(run_id) || self.factory_run_held(run_id)
+        !self.factory_run_elsewhere(run_id)
+    }
+
+    /// Approve run `run_id` from the view; approving the chosen run empties
+    /// its feedback box, whose draft the approval made moot.
+    pub(super) fn factory_approve_from_view(
+        &mut self,
+        run_id: &str,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if !self.factory_approve(run_id, window, cx) {
+            return;
+        }
+        if let Some(view) = &self.factory_view
+            && view.chosen.as_deref() == Some(run_id)
+        {
+            clear_editor(&view.feedback.clone(), cx);
+        }
     }
 
     /// The one action `e`'s row and its current stage's record offer.
@@ -632,8 +706,7 @@ impl HarnessWorkspace {
             },
         }
         .child(text);
-        let elsewhere = self.factory_run_loaded(&run_id) && !self.factory_run_held(&run_id);
-        let note = if elsewhere {
+        let note = if self.factory_run_elsewhere(&run_id) {
             Some("(another openOrchestra instance is running it)")
         } else if !e.newest && !completed {
             Some("replaced by a later run")
@@ -648,7 +721,7 @@ impl HarnessWorkspace {
             RowAction::Approve => Some(fv_button(id("approve"), "Approve", true, true, hx).on_click(
                 cx.listener(move |ws, _, window, cx| {
                     cx.stop_propagation();
-                    ws.factory_approve(&act_id, window, cx);
+                    ws.factory_approve_from_view(&act_id, window, cx);
                 }),
             )),
             RowAction::Retry => Some(
