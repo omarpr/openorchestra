@@ -1,0 +1,384 @@
+# Factory milestone 2: approvals and the Factory view
+
+Status: design, 2026-11-26. Builds on milestone 1 (the stage runner), which is
+on `feat/software-factory`. Umbrella plan:
+`docs/plans/2026-11-26-software-factory.md` ("What you see", "Approvals",
+Milestones → 2). M1 follow-ups this milestone takes:
+`docs/superpowers/plans/2026-11-26-factory-m1-stage-runner.md` → "Outcome
+and follow-ups" → "M2 (Factory view)".
+
+Lines marked **(my call)** were decided by the author of this design, not by
+the project owner. The owner chose the placement, the layout, the stage
+panel's contents and how answers reach an agent, in conversation on
+2026-11-26.
+
+Mockup the owner picked (layout A):
+`.superpowers/brainstorm/98026-1795740231/content/factory-layout.html`
+(local only, git-excluded).
+
+## Intent
+
+One place to watch the factory and move it on. The owner wants a dashboard
+that shows each run's workflow, where the run is in it, and lets them drill
+into any stage. Today the only window onto a run is the one-line run bar
+above a task's tabs, with one button (Approve or Retry). Anything else means
+reading `run.json`.
+
+The anti-goal from the umbrella plan applies directly: **a black box**. If
+you cannot open a stage and see what the agent was asked, what it answered
+and why the run went where it did, the factory has failed.
+
+## Goals
+
+- A **Factory** entry at the top of the sidebar opens the Factory view in the
+  middle of the window.
+- The view lists **every run** (the morning report) and shows **the chosen
+  run's graph** beside the list, on one screen.
+- Clicking a stage in the graph opens its **record**: each attempt and what it
+  was given and returned.
+- You can **approve**, **send feedback** on a spec, **answer** an agent's
+  question and **retry** from the view.
+- The **start dialog** lets you change which stages need approval for one run.
+- **Stage tabs** say which stage they serve, and **task rows** in the sidebar
+  show the run's stages as chips.
+
+*Done when* (from the umbrella plan): a request that needs a spec parks, you
+approve it from the list, and it finishes, with the graph showing the path it
+took.
+
+## Non-goals
+
+- The workflow editor (its own milestone, after this one). The graph here is
+  read-only, but its layout code is written so the editor can reuse it.
+- A live copy of a stage's terminal inside the view. The owner chose "just
+  the record"; the stage's tab is one click away.
+- The `plan` stage, `split`, child runs and the active-run cap (milestone 3).
+  The view must not assume a run has one linear path, but nothing here draws
+  child runs.
+- Unattended hardening (milestone 4): usage limits, pre-trusting worktrees,
+  lease edge cases.
+- Risk badges and proof (milestone 5). The Done row leaves room for them.
+
+## Anti-goals
+
+- **The view becomes the only way to act.** The run bar keeps its buttons.
+- **Anything a person or agent typed runs as a shell command.** No text from
+  the user or an agent is ever typed into a pane. Only fixed lines that name
+  files the app wrote are typed (M1's rule, kept).
+- **A run's record changes when the blueprint changes.** An old run's graph
+  must still show the path it really took.
+
+## Constraints found in the code
+
+- **Only some runs are in memory.** `HarnessWorkspace.factory.runs` holds, per
+  task, the newest run that is not completed (`resumable_runs`). The Done list
+  needs every run of every non-archived task, read from
+  `~/.openorchestra/tasks/<slug>/factory/runs/` with `factory::load_runs`.
+- **`Run.blueprint` is only a name.** The app has one current blueprint
+  (`factory.blueprint`, built-in or the user's copy). A run drawn after the
+  user edits their blueprint can name stages or routes that no longer exist.
+- **Stage folders live in the worktree**, under `.harness/factory/...`
+  (`factory::stage_dir`), and hold `prompt.md`, `result.json` and
+  `correction.md`. Removing the worktree removes them. `run.json` holds each
+  attempt's inputs and result, but not its prompt.
+- **An `ask` cannot be resumed today.** `apply_result` stores the `Ask`
+  result on the attempt and parks as `NeedsYou`. `resume_stalled` refuses a
+  stored result, and `retry` always begins a new attempt. Asks and stalls
+  are both `NeedsYou`; `Run::is_stalled` tells them apart.
+- **Typing into a stage** goes through `type_into_stage`, which types only
+  once the agent is confirmed alive in that tab. If the agent is gone,
+  `factory_agent_gone` parks the run as a stall.
+- **Approve and Retry are keyed by task** (`factory_approve(task_id)`), via
+  `factory_run_id_for_task`, which duplicates `factory_run_for_task`.
+- **Approval is read from the blueprint** (`stage.approval` in
+  `apply_result`). There is no per-run override.
+- **Timestamps are epoch seconds** as strings (`now_stamp`), not fit for
+  display.
+- **The handoff records its PR** as `pr_url` in the handoff attempt's
+  outputs. An answer-only run's answer is triage's `answer` output, so both
+  are in `run.json` already.
+- **Center views are task-bound.** `render_center` draws the selected task's
+  tab strip and active tab. `Selection` has `Main`, `Worktree` and `Task`.
+  Settings is a flag (`settings_open`) drawn as an overlay.
+
+## Approaches
+
+### Where the view lives (owner's choice)
+
+- **A. Its own sidebar entry, filling the middle of the window.** Chosen. It
+  lists runs from every task and leaves room for a wide graph.
+- B. A "Factory" tab in the right-hand panel. Always close by, but shows one
+  task and is too narrow for a graph.
+- C. A tab in the task's own tab row. One task at a time, so no list across
+  tasks.
+
+### Layout (owner's choice)
+
+- **A. One screen: run list on the left, the chosen run's graph on the right,
+  the clicked stage's record under the graph.** Chosen. You see the report and
+  the detail at once. The graph gets less width.
+- B. Two screens: the list full width, then a run page with a back link.
+
+### What a stage shows (owner's choice)
+
+- **The record:** attempts with times, corrections, nudges and outcome, and
+  each attempt's prompt, inputs and result as expandable text. Chosen.
+- The record plus a read-only copy of the bottom of the stage's terminal.
+  Not chosen: costlier, and an exited agent with a closed tab has nothing to
+  show.
+
+### How an answer reaches the agent (owner's choice)
+
+- **Into the same agent while it is still running, else a fresh attempt
+  carrying the answer.** Chosen. The agent keeps what it already read.
+- Always a fresh attempt. Simpler, but the agent redoes its research.
+
+### Drawing the graph (my call)
+
+- **Hand-rolled layered layout, drawn with gpui.** Stages are ordinary
+  positioned elements (clickable, with accessible labels); routes are paths
+  painted on a `canvas` behind them. Chosen: a blueprint has about a dozen
+  stages at most, it works for any blueprint, and the editor can reuse it.
+- A graph-layout crate. Too much for a dozen boxes, and none draw in gpui.
+- A list of stages instead of a graph. Cheaper, but not what the owner asked
+  for.
+
+### Hosting the view (my call)
+
+- **A flag over the center, like Settings** (`factory_view: Option<FactoryView>`
+  on the workspace). Chosen. While it is set, the center draws the Factory
+  view instead of the task's tabs, and nothing keyed on `selection` changes.
+  The selected task stays selected underneath, so leaving the view returns to
+  it.
+- A new `Selection::Factory` variant. Cleaner in name, but `resolve()` and
+  every site keyed on the selection (tab strip, tool panel, persisted
+  selection, shortcuts) would need a case for "no pane".
+
+## Design
+
+### The sidebar entry
+
+- A **Factory** row at the top of the sidebar, under STATS and above TASKS
+  **(my call)**. It shows a "N need you" pill (amber, the waiting pill's look)
+  when any run is awaiting approval or needs you, and a second line such as
+  "1 running · 4 done today".
+- The row is shown once the factory is offered at all (the same test as the
+  new-task dialog's "Run as factory" checkbox), even with no runs yet.
+- Clicking it opens the view. It is drawn selected while the view is open,
+  and the selected task row is drawn unselected. Clicking any task, project or
+  archived row closes the view and selects that row as today.
+- While the view is open, **the right-hand tool panel is hidden**, so the
+  graph gets the width; it comes back when the view closes **(my call)**.
+- Not persisted across restarts: the app opens on the task, as today **(my
+  call)**.
+
+### The run list (left column)
+
+- Groups, in this order: **Needs you** (awaiting approval, or needs you),
+  **Running**, **Failed**, **Done**. Empty groups are hidden. Within a group,
+  newest first.
+- Every run of every non-archived task, loaded from disk when the view opens
+  and refreshed whenever a run this instance drives is saved. Runs that
+  another instance drives are re-read from disk on the view's own refresh
+  **(my call: every 5 s while the view is open)**.
+- Each row: the run's title (the task name; M3's child runs will change
+  this), and one line of state:
+  - awaiting approval: "<stage> ready for approval", with **Approve**;
+  - needs you, an ask: the question, one line;
+  - needs you, a stall: the stall's question, with **Retry**;
+  - running: "<stage> · <elapsed>";
+  - failed: "<stage> failed: <reason>", with **Retry**;
+  - done with a PR: "PR #N draft", a link that opens the PR in the browser;
+  - done, answer only: "answered, no change".
+- A run another instance drives shows "(another openOrchestra instance is
+  running it)" and no buttons, as the run bar does.
+- Clicking a row chooses it for the right-hand side. A button acts without
+  changing the choice. Opening the view chooses the first row, or the run
+  that "Open in Factory" named.
+- The header: "FACTORY", and "N running".
+- **Empty state:** "No factory runs yet" and a **Start a factory run** button,
+  which opens the new-task dialog with "Run as factory" ticked.
+
+### The run's graph (right, top)
+
+- A header: the run's title, "task <name> · <blueprint name>", and **Open
+  task** (closes the view and selects the task).
+- **The blueprint used is the run's own.** At start the app writes the
+  blueprint it ran as `blueprint.yaml` next to the run's `run.json`. A run
+  from before this milestone has none and is drawn from the current blueprint;
+  a stage it visited that the blueprint no longer has is drawn as a loose node
+  with no routes, and the header says "drawn from the current blueprint"
+  **(my call)**.
+- **Layout** is a pure function in the `factory` crate, so it is unit-tested
+  on every CI platform:
+  - Input: the stages, their routes and the start stage. Output: a column and
+    row per stage, and each route as either a forward edge, a back edge or a
+    self-loop.
+  - Back edges are found by a depth-first walk from the start, in route order.
+    Columns are longest-path layers over the remaining forward edges, so the
+    default blueprint lays out as triage │ spec │ implement │ handoff, as in
+    the mockup. Rows within a column follow first-visit order. Stages not
+    reachable from the start go in a last column.
+  - The `end` target is not drawn; a stage that can end has no outgoing edge.
+  - Tests: the default blueprint, a cyclic one, a self-loop, an unreachable
+    stage, one stage.
+- **Drawing:** each stage is a box with its name, its worker (agent kind, or
+  "app" for the foreman) and a status line. Forward edges are curves from the
+  right side of one box to the left side of the next; edges that skip columns
+  route below the boxes; back edges route above; a self-loop is a small arc
+  on top of the box. A route's `when` text is its hover tooltip, since the
+  prose is too long to print along the curve.
+- **The run's path** is drawn over it: every route the run took (from each
+  attempt to the next) in green, routes not taken in grey, and the current
+  stage lit (blue while running, amber while it waits on you, red when it
+  failed). A stage with more than one attempt says "2 attempts". A stage not
+  reached says "not reached".
+- The graph scales down to fit its width. If it would become unreadable
+  (boxes under about 80 px wide), it scrolls sideways instead **(my call)**.
+- Clicking a stage box opens that stage's record below. The current stage's
+  record is open when a run is chosen.
+
+### The stage record (right, bottom)
+
+- A header: the stage name, its worker, and "approval required" when the run
+  stops after it.
+- One row per attempt, newest first: "#N", start → finish time (local time,
+  "21:06", with the date when it is not today), corrections, nudges, and the
+  outcome: "done → implement", "asked a question", "failed: <reason>",
+  "stalled: <cause>", or "running".
+- Per attempt, buttons that expand text in place:
+  - **Prompt:** the prompt the agent was given. At stage start the app copies
+    `prompt.md` into the run folder as
+    `runs/<run>/attempts/<stage>-<n>/prompt.md`, so it outlives the worktree
+    **(my call)**. If it is missing, the button says "prompt not kept".
+  - **Inputs:** each input's name and text.
+  - **Result:** the outputs as name: value, or the question or failure
+    reason.
+  - **Tab:** closes the view, selects the stage's task and makes that
+    attempt's tab active. Disabled with "tab closed" when the tab is gone.
+- Expanded text is selectable and copyable, and long text scrolls inside the
+  panel.
+- **Controls by state**, for the current stage only:
+  - Awaiting approval: a feedback box, **Send feedback** (disabled while the
+    box is empty) and **Approve**.
+  - Needs you after an ask: the question, an answer box and **Send answer**.
+  - Needs you after a stall, or failed: **Retry**.
+- An answer-only run shows its answer in the triage record, and in the Done
+  row's tooltip **(my call)**.
+
+### Approvals and feedback
+
+- **Approve** works as in M1, but by run id (see Run-keyed actions).
+- **Send feedback** calls the existing `Run::send_feedback`: a fresh attempt
+  of the same stage, with the text as the `note` input, on the same branch.
+
+### Answering a question
+
+The owner's choice: into the same agent while it runs, else a fresh attempt.
+
+- **State machine** (`factory` crate, pure, tested):
+  - New `Run::answer(&mut self, text) -> Step`. Valid only when the run is
+    `NeedsYou` after an ask (not a stall). It records the exchange on the
+    current attempt, clears the attempt's result, sets the state back to
+    `Running` on the same attempt and returns a new
+    `Step::Answer { text }`.
+  - New field on `StageAttempt`: `exchanges: Vec<Exchange>`, with
+    `Exchange { question, answer, asked_at, answered_at }`, marked
+    `#[serde(default)]` so M1 runs still load. The record shows them under
+    the attempt.
+  - New `Run::answer_fresh(&mut self, bp, text, now) -> Step`, for when the
+    agent is gone: the same as `retry` with a note of the form "You asked:
+    <question>\nThe answer: <text>".
+- **App:** on `Step::Answer` the app does what `correct_factory_stage` does
+  for a correction:
+  - removes the attempt's `result.json`, resets the probe and idle timer;
+  - writes the answer to `answer.md` in the stage folder;
+  - types one fixed line naming only app-built paths: "Your question was
+    answered. Read <answer.md>, then carry on and write your result to
+    <result.json>." (via `type_into_stage`).
+- **Fallback:** if `type_into_stage` finds the agent gone or cannot tell,
+  the run must not park as a stall (today's `factory_agent_gone` path).
+  It goes to `answer_fresh` with the same text, starting a fresh attempt.
+  That needs `factory_agent_gone` to know why it was typing; the builder
+  picks the mechanism.
+- The answer text is never typed. A multi-line answer works.
+
+### Approval marks in the start dialog
+
+- With "Run as factory" ticked, the new-task dialog lists the blueprint's
+  agent stages in order, each with an "Ask me before moving on" tick, preset
+  from the stage's `approval` mark **(my call on the wording)**.
+- The chosen marks are stored on the run: new field
+  `Run.approvals: BTreeMap<String, bool>`, `#[serde(default)]`. The state
+  machine reads the run's mark and falls back to the blueprint's when the
+  stage is not in the map. `Run::start` takes the marks.
+- The foreman stage (handoff) is not listed.
+
+### Run-keyed actions
+
+- `factory_approve`, `factory_retry`, the new `factory_send_feedback` and
+  `factory_answer` take a run id. The run bar passes its task's newest run.
+  `factory_run_id_for_task` goes away.
+
+### Outside the view
+
+- **Run bar:** gains **Open in Factory**, which opens the view on that run.
+  For an ask, the bar's button becomes **Answer**, which also opens the view
+  on that run with the answer box focused (M1 offered Retry here).
+- **Stage tabs** are titled "<stage> · <agent>", for example
+  "triage · Codex" (the app's agent display name). When the attempt the tab
+  ran is finished, the title gets a ✓, and the tab no longer counts towards
+  the task's waiting pill.
+- **Task rows** in the sidebar show the newest run's stages as small chips,
+  in blueprint order (the layout's column order): visited stages in green,
+  the current one lit in the state colour, not-reached ones grey. Only while
+  the run is not completed **(my call)**; a completed run shows "PR #N draft"
+  or nothing.
+- **Finished alerts:** a stage tab's "agent finished" alert is suppressed
+  only while its run is active. Once the run is completed or failed, the tab
+  is an ordinary agent tab again.
+
+### M1 follow-ups this milestone fixes
+
+- Retry after a stall leaves the old agent running next to the new one. The
+  new attempt now stops the old attempt's agent first, the way closing its
+  tab would, after the run is saved **(my call: close the old attempt's tab)**.
+- A stall found on reload parks with no note. It now raises the same note
+  and alert as a live stall.
+- Timestamps are shown as local time (see the stage record).
+- The unexplained selected-tab change in a background pane (active 11 → 12
+  in M1's run 4). Investigate; fix if the cause is in factory code, otherwise
+  note it.
+
+### What is left to the builder
+
+- How the 5 s refresh and the in-process refresh share code.
+- The exact sizes, spacing and colours, following the sidebar's and run
+  bar's existing look (theme `hx.*` colours: green, amber, red, accent).
+- How `factory_agent_gone` learns that a failed type was an answer.
+- Whether the run list and graph are one gpui entity or several.
+
+## Verification
+
+- Unit tests in the `factory` crate: the layout cases above; `answer` and
+  `answer_fresh` (valid only after an ask, the exchange recorded, state and
+  step); approvals override and fallback; `exchanges` and `approvals`
+  defaults when loading an M1 `run.json`; the blueprint snapshot round trip.
+- Unit tests in `harness-app` for pure helpers: run-list grouping and row
+  text, the stage status line, timestamp formatting, chip colours, tab
+  titles.
+- `cargo test` and `cargo clippy --all-targets -- -D warnings` in the repo
+  root and, separately, in `crates/harness-app`. No `cargo fmt` in
+  harness-app.
+- **Live check in the scratch app** (`/tmp/oo-lt`, own HOME and tmux, gh
+  token passed at launch), driven and screenshotted with computer use from
+  the desktop app, never the owner's own app:
+  1. A request that needs a spec: triage → spec parks; the Factory entry
+     shows "1 need you"; Approve from the list; implement → handoff opens a
+     real draft PR on `omarpr/oo-factory-sandbox`; the graph shows
+     triage → spec → implement → handoff in green.
+  2. Send feedback on a spec: a second spec attempt appears in its record.
+  3. An ask: answer it from the view and see the same agent carry on;
+     then an ask whose agent was closed, answered into a fresh attempt.
+  4. An approval mark changed in the start dialog takes effect.
+  5. Stage tab titles, ✓ on finished tabs, and chips on the task row.
