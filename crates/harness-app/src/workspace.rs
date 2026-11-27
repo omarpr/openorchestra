@@ -1096,6 +1096,7 @@ mod factory;
 mod factory_board;
 mod factory_load;
 mod factory_ci;
+mod workflow_store;
 mod agent_restart;
 mod coordinator;
 pub(crate) mod lifecycle;

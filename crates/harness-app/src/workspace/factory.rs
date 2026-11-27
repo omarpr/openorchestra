@@ -120,7 +120,8 @@ impl FactoryState {
         data_dir: &Path,
         tasks: &[worktrees::Task],
     ) -> (FactoryState, Vec<String>) {
-        let (workflows, warnings) = load_workflows(data_dir);
+        let sources = load_workflows(data_dir);
+        let (workflows, warnings) = (loaded_workflows(&sources), workflow_warnings(&sources));
         let tasks_root = data_dir.join("tasks");
         let now = super::now_stamp();
         let mut runs = HashMap::new();
@@ -286,51 +287,151 @@ fn adopt_run(
 /// The workflow every run falls back to, and New Task starts on.
 pub(crate) const DEFAULT_WORKFLOW: &str = "Request to PR";
 
-/// The workflows New Task offers: the built-ins, then each
-/// `<data_dir>/factory/workflows/*/blueprint.yaml` (by folder name) and
-/// `<data_dir>/factory/blueprint.yaml` that loads. A user workflow named
-/// like one already listed takes its place (with a warning when that one
-/// was the user's too). Each file that does not load is left out, with a
-/// warning to show.
-pub(crate) fn load_workflows(data_dir: &Path) -> (Vec<Blueprint>, Vec<String>) {
+/// Where a listed workflow comes from.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum Origin {
+    /// Shipped with the app; never written.
+    Builtin,
+    /// `<data_dir>/factory/workflows/<folder>`: the folder.
+    Folder(PathBuf),
+    /// The old single `<data_dir>/factory/blueprint.yaml`: its folder,
+    /// `factory/`.
+    Legacy(PathBuf),
+}
+
+impl Origin {
+    /// The workflow's file, for a user source.
+    fn file(&self) -> Option<PathBuf> {
+        match self {
+            Origin::Builtin => None,
+            Origin::Folder(dir) | Origin::Legacy(dir) => Some(dir.join("blueprint.yaml")),
+        }
+    }
+}
+
+/// One entry of the workflow list: where it comes from, and the workflow
+/// or why it did not load.
+#[derive(Debug, Clone)]
+pub(crate) struct WorkflowSource {
+    pub origin: Origin,
+    pub workflow: Result<Blueprint, String>,
+    /// A user workflow named like a built-in, whose entry it hides.
+    // Read by the Workflows page (the editor's next task).
+    #[cfg_attr(not(test), allow(dead_code))]
+    pub replaces_builtin: bool,
+    /// The workflow's name; for one that did not load, its folder name
+    /// (`blueprint.yaml` for the legacy file).
+    #[cfg_attr(not(test), allow(dead_code))]
+    pub label: String,
+}
+
+/// Every workflow source: the built-ins, then each
+/// `<data_dir>/factory/workflows/*/blueprint.yaml` (by path) and
+/// `<data_dir>/factory/blueprint.yaml`, loaded or not. A built-in that a
+/// user workflow of its name replaces is left out. User workflows of the
+/// same name are all listed; [`loaded_workflows`] keeps the later one.
+pub(crate) fn load_workflows(data_dir: &Path) -> Vec<WorkflowSource> {
     let factory_dir = data_dir.join("factory");
-    let mut folders: Vec<PathBuf> = std::fs::read_dir(factory_dir.join("workflows"))
+    let mut files: Vec<PathBuf> = std::fs::read_dir(factory_dir.join("workflows"))
         .into_iter()
         .flatten()
         .flatten()
         .map(|entry| entry.path().join("blueprint.yaml"))
         .filter(|path| path.is_file())
         .collect();
-    folders.sort();
-    folders.push(factory_dir.join("blueprint.yaml"));
-    let mut workflows = Blueprint::builtins();
-    let mut warnings = Vec::new();
-    let mut user_names: Vec<String> = Vec::new();
-    for path in folders.into_iter().filter(|path| path.exists()) {
-        let bp = match Blueprint::load(&path) {
-            Ok(bp) => bp,
-            Err(e) => {
-                warnings.push(format!(
-                    "Factory workflow {} did not load ({e}); it is left out.",
-                    path.display()
-                ));
-                continue;
+    files.sort();
+    let mut user: Vec<WorkflowSource> = files
+        .into_iter()
+        .map(|file| {
+            let dir = file.parent().expect("a file in a folder").to_path_buf();
+            (Origin::Folder(dir), file)
+        })
+        .chain(
+            Some((
+                Origin::Legacy(factory_dir.clone()),
+                factory_dir.join("blueprint.yaml"),
+            ))
+            .filter(|(_, file)| file.exists()),
+        )
+        .map(|(origin, file)| {
+            let workflow = Blueprint::load(&file).map_err(|e| e.to_string());
+            let label = match (&workflow, &origin) {
+                (Ok(bp), _) => bp.name.clone(),
+                (Err(_), Origin::Folder(dir)) => dir
+                    .file_name()
+                    .map(|n| n.to_string_lossy().into_owned())
+                    .unwrap_or_default(),
+                (Err(_), _) => "blueprint.yaml".to_string(),
+            };
+            WorkflowSource {
+                origin,
+                workflow,
+                replaces_builtin: false,
+                label,
             }
-        };
-        if user_names.contains(&bp.name) {
-            warnings.push(format!(
-                "Factory workflow {} has the same name as another one; it replaces it.",
-                path.display()
-            ));
-        } else {
-            user_names.push(bp.name.clone());
-        }
-        match workflows.iter_mut().find(|w| w.name == bp.name) {
-            Some(slot) => *slot = bp,
-            None => workflows.push(bp),
+        })
+        .collect();
+    let builtins = Blueprint::builtins();
+    for source in &mut user {
+        if let Ok(bp) = &source.workflow {
+            source.replaces_builtin = builtins.iter().any(|b| b.name == bp.name);
         }
     }
-    (workflows, warnings)
+    let replaced = |name: &str| {
+        user.iter()
+            .any(|s| s.replaces_builtin && s.workflow.as_ref().is_ok_and(|bp| bp.name == name))
+    };
+    let mut sources: Vec<WorkflowSource> = builtins
+        .iter()
+        .filter(|b| !replaced(&b.name))
+        .map(|b| WorkflowSource {
+            origin: Origin::Builtin,
+            workflow: Ok(b.clone()),
+            replaces_builtin: false,
+            label: b.name.clone(),
+        })
+        .collect();
+    sources.append(&mut user);
+    sources
+}
+
+/// The workflows New Task offers: the built-ins, then each user workflow
+/// of `sources` that loaded. One named like a workflow already listed takes
+/// its place.
+pub(crate) fn loaded_workflows(sources: &[WorkflowSource]) -> Vec<Blueprint> {
+    let mut workflows = Blueprint::builtins();
+    for source in sources.iter().filter(|s| s.origin != Origin::Builtin) {
+        let Ok(bp) = &source.workflow else { continue };
+        match workflows.iter_mut().find(|w| w.name == bp.name) {
+            Some(slot) => *slot = bp.clone(),
+            None => workflows.push(bp.clone()),
+        }
+    }
+    workflows
+}
+
+/// A warning per user workflow of `sources` that did not load, and per one
+/// that replaces an earlier user workflow of its name.
+pub(crate) fn workflow_warnings(sources: &[WorkflowSource]) -> Vec<String> {
+    let mut warnings = Vec::new();
+    let mut user_names: Vec<&str> = Vec::new();
+    for source in sources {
+        let Some(path) = source.origin.file() else {
+            continue;
+        };
+        match &source.workflow {
+            Err(e) => warnings.push(format!(
+                "Factory workflow {} did not load ({e}); it is left out.",
+                path.display()
+            )),
+            Ok(bp) if user_names.contains(&bp.name.as_str()) => warnings.push(format!(
+                "Factory workflow {} has the same name as another one; it replaces it.",
+                path.display()
+            )),
+            Ok(bp) => user_names.push(&bp.name),
+        }
+    }
+    warnings
 }
 
 /// The workflow named `name` in `workflows`, else Request to PR (a run from
@@ -3770,10 +3871,132 @@ mod tests {
         workflows.iter().map(|b| b.name.as_str()).collect()
     }
 
+    /// What New Task and the start check see, and the warnings shown at
+    /// startup: today's pair, through the sources.
+    fn loaded(data_dir: &Path) -> (Vec<Blueprint>, Vec<String>) {
+        let sources = load_workflows(data_dir);
+        (loaded_workflows(&sources), workflow_warnings(&sources))
+    }
+
+    fn write_workflow(data_dir: &Path, folder: &str, yaml: &str) -> PathBuf {
+        let dir = data_dir.join("factory").join("workflows").join(folder);
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("blueprint.yaml"), yaml).unwrap();
+        dir
+    }
+
+    fn labels(sources: &[WorkflowSource]) -> Vec<&str> {
+        sources.iter().map(|s| s.label.as_str()).collect()
+    }
+
+    #[test]
+    fn sources_list_builtins_then_yours_and_broken_ones_with_their_folder() {
+        let data = tempfile::tempdir().unwrap();
+        let mine = write_workflow(data.path(), "mine", &named_yaml("Mine"));
+        let broken = write_workflow(data.path(), "broken", "blueprint: [not, a, map");
+        let factory_dir = data.path().join("factory");
+        std::fs::write(factory_dir.join("blueprint.yaml"), "blueprint: [not").unwrap();
+        let sources = load_workflows(data.path());
+        assert_eq!(
+            labels(&sources),
+            [
+                "Request to PR",
+                "Request to Ready PR",
+                "broken",
+                "Mine",
+                "blueprint.yaml"
+            ]
+        );
+        assert!(matches!(sources[0].origin, Origin::Builtin));
+        assert!(matches!(sources[1].origin, Origin::Builtin));
+        assert!(matches!(&sources[2].origin, Origin::Folder(dir) if *dir == broken));
+        assert!(sources[2].workflow.is_err());
+        assert!(matches!(&sources[3].origin, Origin::Folder(dir) if *dir == mine));
+        assert_eq!(sources[3].workflow.as_ref().unwrap().name, "Mine");
+        assert!(matches!(&sources[4].origin, Origin::Legacy(dir) if *dir == factory_dir));
+        assert!(sources[4].workflow.is_err());
+        assert!(sources.iter().all(|s| !s.replaces_builtin));
+    }
+
+    #[test]
+    fn a_user_workflow_named_like_a_builtin_replaces_it_and_says_so() {
+        let data = tempfile::tempdir().unwrap();
+        let mine = write_workflow(data.path(), "my-pr", &named_yaml("Request to PR"));
+        let sources = load_workflows(data.path());
+        assert_eq!(
+            labels(&sources),
+            ["Request to Ready PR", "Request to PR"],
+            "the built-in Request to PR is not listed beside yours"
+        );
+        assert!(matches!(&sources[1].origin, Origin::Folder(dir) if *dir == mine));
+        assert!(sources[1].replaces_builtin);
+        assert!(!sources[0].replaces_builtin);
+        assert!(
+            sources[1]
+                .workflow
+                .as_ref()
+                .unwrap()
+                .stage("build")
+                .is_some()
+        );
+    }
+
+    #[test]
+    fn new_task_still_sees_only_loaded_workflows() {
+        let data = tempfile::tempdir().unwrap();
+        write_workflow(data.path(), "a", &named_yaml("Mine"));
+        write_workflow(data.path(), "a-b", &named_yaml("Other"));
+        write_workflow(data.path(), "b", &named_yaml("Mine"));
+        write_workflow(data.path(), "broken", "blueprint: [not, a, map");
+        write_workflow(data.path(), "my-pr", &named_yaml("Request to PR"));
+        let factory_dir = data.path().join("factory");
+        std::fs::write(factory_dir.join("blueprint.yaml"), named_yaml("Legacy")).unwrap();
+        let (workflows, warnings) = loaded(data.path());
+        assert_eq!(
+            names(&workflows),
+            [
+                "Request to PR",
+                "Request to Ready PR",
+                "Mine",
+                "Other",
+                "Legacy"
+            ],
+            "folders sort by path, as before"
+        );
+        assert!(workflows[0].stage("build").is_some());
+        let root = factory_dir.join("workflows");
+        assert_eq!(warnings.len(), 2, "{warnings:?}");
+        assert_eq!(
+            warnings[0],
+            format!(
+                "Factory workflow {} has the same name as another one; it replaces it.",
+                root.join("b").join("blueprint.yaml").display()
+            )
+        );
+        assert!(warnings[1].starts_with(&format!(
+            "Factory workflow {} did not load (",
+            root.join("broken").join("blueprint.yaml").display()
+        )));
+        // The sources keep both same-name files for the editor to show.
+        let sources = load_workflows(data.path());
+        assert_eq!(
+            labels(&sources),
+            [
+                "Request to Ready PR",
+                "Mine",
+                "Other",
+                "Mine",
+                "broken",
+                "Request to PR",
+                "Legacy"
+            ]
+        );
+    }
+
     #[test]
     fn the_builtins_are_listed_when_the_user_has_no_workflows() {
         let data = tempfile::tempdir().unwrap();
-        let (workflows, warnings) = load_workflows(data.path());
+        let (workflows, warnings) = loaded(data.path());
         assert_eq!(workflows, Blueprint::builtins());
         assert!(warnings.is_empty(), "{warnings:?}");
     }
@@ -3790,7 +4013,7 @@ mod tests {
             std::fs::create_dir_all(root.join(folder)).unwrap();
             std::fs::write(root.join(folder).join("blueprint.yaml"), yaml).unwrap();
         }
-        let (workflows, warnings) = load_workflows(data.path());
+        let (workflows, warnings) = loaded(data.path());
         assert_eq!(
             names(&workflows),
             ["Request to PR", "Request to Ready PR", "Mine"]
@@ -3824,7 +4047,7 @@ mod tests {
             std::fs::create_dir_all(root.join(folder)).unwrap();
             std::fs::write(root.join(folder).join("blueprint.yaml"), named_yaml("Mine")).unwrap();
         }
-        let (workflows, warnings) = load_workflows(data.path());
+        let (workflows, warnings) = loaded(data.path());
         assert_eq!(
             names(&workflows),
             ["Request to PR", "Request to Ready PR", "Mine"]
@@ -3845,7 +4068,7 @@ mod tests {
         let dir = data.path().join("factory");
         std::fs::create_dir_all(&dir).unwrap();
         std::fs::write(dir.join("blueprint.yaml"), named_yaml("mine")).unwrap();
-        let (workflows, warnings) = load_workflows(data.path());
+        let (workflows, warnings) = loaded(data.path());
         assert_eq!(
             names(&workflows),
             ["Request to PR", "Request to Ready PR", "mine"]
@@ -3853,7 +4076,7 @@ mod tests {
         assert!(warnings.is_empty(), "{warnings:?}");
 
         std::fs::write(dir.join("blueprint.yaml"), "blueprint: [not, a, map").unwrap();
-        let (workflows, warnings) = load_workflows(data.path());
+        let (workflows, warnings) = loaded(data.path());
         assert_eq!(workflows, Blueprint::builtins());
         assert_eq!(warnings.len(), 1, "{warnings:?}");
         let old = dir.join("blueprint.yaml");
