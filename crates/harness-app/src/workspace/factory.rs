@@ -1160,6 +1160,17 @@ const LEFT_NEW_COMMITS: &str = "left the PR as a draft: new commits since CI pas
 /// The same, when the branch's commit could not be read.
 const LEFT_UNREAD_HEAD: &str = "left the PR as a draft: could not read the branch's commit";
 
+/// What an app stage records about the PR it left or opened: its `pr_url`
+/// and whether it is `ready` for review or still a `draft`.
+fn pr_outputs(url: Option<&str>, ready: bool) -> BTreeMap<String, serde_json::Value> {
+    let mut outputs = BTreeMap::new();
+    if let Some(url) = url {
+        outputs.insert("pr_url".to_string(), serde_json::json!(url));
+        outputs.insert("pr".to_string(), serde_json::json!(if ready { "ready" } else { "draft" }));
+    }
+    outputs
+}
+
 /// The PR an `open_pr` stage of `run` opened: the `pr_url` of its latest
 /// Done attempt. Read from the run, never looked up by branch (GitHub's
 /// search misses a new PR for a while).
@@ -2345,10 +2356,8 @@ impl HarnessWorkspace {
             },
             DeliverPlan::LeaveDraft { url, note } => {
                 self.set_note(format!("‘{task}’: {note}: {url}"));
-                let outputs = BTreeMap::from([
-                    ("pr_url".to_string(), serde_json::json!(url)),
-                    ("note".to_string(), serde_json::json!(note)),
-                ]);
+                let mut outputs = pr_outputs(Some(url.as_str()), false);
+                outputs.insert("note".to_string(), serde_json::json!(note));
                 self.finish_factory_job(run_id, None, Ok(outputs), window, cx);
             }
             DeliverPlan::MarkReady(url) => {
@@ -2375,7 +2384,7 @@ impl HarnessWorkspace {
                         }
                         let result = result.map(|()| {
                             ws.set_note(format!("‘{task}’: PR marked ready for review: {url}"));
-                            BTreeMap::from([("pr_url".to_string(), serde_json::json!(url))])
+                            pr_outputs(Some(url.as_str()), true)
                         });
                         ws.finish_factory_job(&run_id, None, result, window, cx);
                     })
@@ -2463,7 +2472,7 @@ impl HarnessWorkspace {
             self.set_note(handoff_note(&task, url, stopped));
         }
         let result = outcome.map(|url| {
-            url.map(|u| BTreeMap::from([("pr_url".to_string(), serde_json::json!(u))]))
+            url.map(|u| pr_outputs(Some(u.as_str()), false))
                 .unwrap_or_default()
         });
         self.finish_factory_job(run_id, None, result, window, cx);
@@ -4224,6 +4233,16 @@ mod tests {
 
     /// A run that has reached the foreman's handoff, its earlier stages Done
     /// with `outputs` (the last of them the stage before the handoff).
+    #[test]
+    fn pr_outputs_record_ready_or_draft() {
+        let url = "https://github.com/o/r/pull/2";
+        let ready = pr_outputs(Some(url), true);
+        assert_eq!(ready["pr"], serde_json::json!("ready"));
+        assert_eq!(ready["pr_url"], serde_json::json!(url));
+        assert_eq!(pr_outputs(Some(url), false)["pr"], serde_json::json!("draft"));
+        assert!(pr_outputs(None, false).is_empty());
+    }
+
     fn run_at_handoff(stages: &[(&str, &[(&str, &str)])]) -> ::factory::Run {
         use ::factory::StageResult;
         let bp = ::factory::Blueprint::builtin();
