@@ -197,6 +197,7 @@ mod tests {
             attempts: vec![],
             pending_note: None,
             approvals: Default::default(),
+            snapshot_late: false,
         }
     }
 

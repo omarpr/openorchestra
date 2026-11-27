@@ -226,7 +226,7 @@ impl HarnessWorkspace {
             None => self.create_named(&name, &brief, branch.as_deref(), window, cx),
         };
         if factory && let Some(task_id) = task_id {
-            self.start_factory_run(&task_id, &brief, window, cx);
+            self.start_factory_run(&task_id, &brief, Default::default(), window, cx);
         }
     }
 

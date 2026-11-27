@@ -16,6 +16,10 @@ Unreleased is empty.
 
 - Factory runs (preview): tick "Run as factory" in New Task to triage, implement and open a draft PR on their own.
 
+### Changed
+
+- A factory run now keeps the workflow it started with, even if you edit your blueprint while it runs.
+
 ### Fixed
 
 - Sidebar task rows line up: a task's repo rows sit under its title, the guide line runs under the avatar, the selected row's highlight spans the tile evenly and badges end at the tile's right padding.

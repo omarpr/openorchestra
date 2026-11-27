@@ -34,6 +34,10 @@ pub(crate) struct FactoryState {
 
 struct LiveRun {
     run: Run,
+    /// The workflow this run follows: the blueprint it started with, from
+    /// its saved snapshot. Every state-machine and prompt call for the run
+    /// uses it, never the app-wide blueprint.
+    blueprint: Blueprint,
     task_slug: String,
     /// The task's worktree: every stage's agent runs here.
     cwd: PathBuf,
@@ -76,7 +80,7 @@ impl FactoryState {
         let tasks_root = data_dir.join("tasks");
         let now = super::now_stamp();
         let mut runs = HashMap::new();
-        for (slug, mut run) in resumable_runs(&tasks_root, tasks) {
+        for (slug, run) in resumable_runs(&tasks_root, tasks) {
             let Some(member) = tasks
                 .iter()
                 .find(|t| t.id == run.task_id)
@@ -91,39 +95,110 @@ impl FactoryState {
                 log::warn!("could not take the lease on factory run {}: {e}", run.id);
                 None
             });
-            // A stage that never got its tab (the app quit in between), or a
-            // foreman stage cut short: nothing would ever finish it, so it
-            // waits for the user's Retry.
-            if lease.is_some()
-                && matches!(run.state, RunState::Running { .. })
-                && run.current().is_none_or(|a| a.tab_id.is_none())
-            {
-                run.stalled(StallCause::Interrupted, &now);
-                if let Err(e) = ::factory::save_run(&runs_dir, &run) {
-                    log::warn!("could not save factory run {}: {e}", run.id);
-                }
-            }
-            let member_key = a2a_broker::task_member_pane_key(&run.task_id, &member.worktree_id);
-            // A stage still running: its agent has [`RELOAD_GRACE`] to show
-            // up again, or the run parks as exited (after a reboot, say).
-            let reloaded = lease.is_some() && matches!(run.state, RunState::Running { .. });
-            runs.insert(
-                run.id.clone(),
-                LiveRun {
-                    run,
-                    task_slug: slug,
-                    cwd: member.path.clone(),
-                    member_key,
-                    probe: ResultProbe::new(),
-                    idle_since: None,
-                    launched_at: reloaded.then(Instant::now),
-                    seen_record: false,
-                    reloaded,
-                    lease,
-                },
+            let live = adopt_run(
+                &runs_dir,
+                slug,
+                run,
+                member.path.clone(),
+                &member.worktree_id,
+                lease,
+                &blueprint,
+                &now,
             );
+            runs.insert(live.run.id.clone(), live);
         }
         (FactoryState { blueprint, runs }, warning)
+    }
+}
+
+/// The blueprint a reloaded `run` follows, and the note to show when its
+/// snapshot was written late. A run's own snapshot wins over `current`. A
+/// run with none (one started before snapshots) gets one written from
+/// `current` now, and `snapshot_late` is set on it for the caller to save.
+/// `Err` is the reason to fail the run: its snapshot is unreadable.
+fn run_blueprint(
+    runs_dir: &Path,
+    run: &mut Run,
+    current: &Blueprint,
+) -> Result<(Blueprint, Option<String>), String> {
+    const LATE: &str = "workflow saved when this run was reloaded";
+    let bp = match ::factory::load_blueprint_snapshot(runs_dir, &run.id) {
+        Ok(Some(bp)) => bp,
+        Ok(None) => {
+            ::factory::save_blueprint_snapshot(runs_dir, &run.id, current)
+                .map_err(|e| format!("the run's saved workflow could not be written ({e})"))?;
+            run.snapshot_late = true;
+            current.clone()
+        }
+        Err(e) => return Err(format!("the run's saved workflow could not be read ({e})")),
+    };
+    Ok((bp, run.snapshot_late.then(|| LATE.to_string())))
+}
+
+/// A run read from disk, as a [`LiveRun`] of this instance. With a `lease`
+/// the run is also repaired and saved as needed: its snapshot is loaded (or
+/// written late, or the run failed for a broken one), and a stage that never
+/// got its tab waits for the user's Retry. Without one another instance
+/// drives the run, and this one only shows it.
+#[allow(clippy::too_many_arguments)]
+fn adopt_run(
+    runs_dir: &Path,
+    task_slug: String,
+    mut run: Run,
+    cwd: PathBuf,
+    worktree_id: &str,
+    lease: Option<std::fs::File>,
+    current: &Blueprint,
+    now: &str,
+) -> LiveRun {
+    let before = run.clone();
+    let blueprint = if lease.is_some() {
+        match run_blueprint(runs_dir, &mut run, current) {
+            Ok((bp, _)) => bp,
+            Err(reason) => {
+                log::warn!("factory run {}: {reason}", run.id);
+                let stage = run_stage(&run);
+                run.state = RunState::Failed { stage, reason };
+                current.clone()
+            }
+        }
+    } else {
+        match ::factory::load_blueprint_snapshot(runs_dir, &run.id) {
+            Ok(Some(bp)) => bp,
+            _ => current.clone(),
+        }
+    };
+    // A stage that never got its tab (the app quit in between), or a
+    // foreman stage cut short: nothing would ever finish it, so it
+    // waits for the user's Retry.
+    if lease.is_some()
+        && matches!(run.state, RunState::Running { .. })
+        && run.current().is_none_or(|a| a.tab_id.is_none())
+    {
+        run.stalled(StallCause::Interrupted, now);
+    }
+    if lease.is_some()
+        && run != before
+        && let Err(e) = ::factory::save_run(runs_dir, &run)
+    {
+        log::warn!("could not save factory run {}: {e}", run.id);
+    }
+    let member_key = a2a_broker::task_member_pane_key(&run.task_id, worktree_id);
+    // A stage still running: its agent has [`RELOAD_GRACE`] to show
+    // up again, or the run parks as exited (after a reboot, say).
+    let reloaded = lease.is_some() && matches!(run.state, RunState::Running { .. });
+    LiveRun {
+        run,
+        blueprint,
+        task_slug,
+        cwd,
+        member_key,
+        probe: ResultProbe::new(),
+        idle_since: None,
+        launched_at: reloaded.then(Instant::now),
+        seen_record: false,
+        reloaded,
+        lease,
     }
 }
 
@@ -562,12 +637,15 @@ fn no_pr_note(run: &Run, task: &str) -> Option<String> {
 
 impl HarnessWorkspace {
     /// Start a factory run of the built-in (or the user's) blueprint on
-    /// `task_id`, for `request`. Refused, with a note, for a task the
+    /// `task_id`, for `request`, with `approvals` marking stages that pause
+    /// for approval in this run. The blueprint is saved with the run, which
+    /// follows that copy from then on. Refused, with a note, for a task the
     /// factory cannot run.
     pub(crate) fn start_factory_run(
         &mut self,
         task_id: &str,
         request: &str,
+        approvals: BTreeMap<String, bool>,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
@@ -637,11 +715,21 @@ impl HarnessWorkspace {
                 return;
             }
         };
-        let (run, step) = Run::start(&id, &task.id, request, &self.factory.blueprint, BTreeMap::new(), &now);
+        let blueprint = self.factory.blueprint.clone();
+        if let Err(e) = ::factory::save_blueprint_snapshot(&runs_dir, &id, &blueprint) {
+            self.set_error_note(format!(
+                "‘{}’: could not start a factory run ({e}).",
+                task.name
+            ));
+            cx.notify();
+            return;
+        }
+        let (run, step) = Run::start(&id, &task.id, request, &blueprint, approvals, &now);
         self.factory.runs.insert(
             id.clone(),
             LiveRun {
                 run,
+                blueprint,
                 task_slug: task.slug.clone(),
                 cwd: member.path.clone(),
                 member_key: a2a_broker::task_member_pane_key(&task.id, &member.worktree_id),
@@ -679,15 +767,12 @@ impl HarnessWorkspace {
 
     /// The newest run of `task_id` this session knows about.
     pub(crate) fn factory_run_for_task(&self, task_id: &str) -> Option<&Run> {
-        self.factory
-            .runs
-            .values()
-            .map(|l| &l.run)
-            .filter(|r| r.task_id == task_id)
-            .max_by(|a, b| a.created_at.cmp(&b.created_at).then(a.id.cmp(&b.id)))
+        let id = self.factory_newest_run_id(task_id)?;
+        self.factory.runs.get(&id).map(|l| &l.run)
     }
 
-    fn factory_run_id_for_task(&self, task_id: &str) -> Option<String> {
+    /// The id of the newest run of `task_id` this session knows about.
+    pub(crate) fn factory_newest_run_id(&self, task_id: &str) -> Option<String> {
         self.factory
             .runs
             .values()
@@ -697,42 +782,165 @@ impl HarnessWorkspace {
             .map(|r| r.id.clone())
     }
 
-    /// Approve the stage `task_id`'s run is waiting on.
-    pub(crate) fn factory_approve(
-        &mut self,
-        task_id: &str,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) {
-        let Some(id) = self.factory_run_id_for_task(task_id) else {
-            return;
+    /// Make run `run_id` of `task_id` live in this session: already loaded,
+    /// or read from disk (with its snapshot) and its lease taken, the way
+    /// startup does. `false` when it is missing, another instance holds its
+    /// lease, or another run of the task is active.
+    pub(crate) fn factory_load_run(&mut self, run_id: &str, task_id: &str) -> bool {
+        if self.factory.runs.contains_key(run_id) {
+            return true;
+        }
+        if self
+            .factory
+            .runs
+            .values()
+            .any(|l| l.run.task_id == task_id && l.run.is_active())
+        {
+            return false;
+        }
+        let Some(task) = self.task_store.get(task_id) else {
+            return false;
         };
-        let now = super::now_stamp();
-        let Some(live) = self.factory.runs.get_mut(&id).filter(|l| l.held()) else {
-            return;
+        let Some(member) = task.members.first().filter(|_| task.members.len() == 1) else {
+            return false;
         };
-        let step = live.run.approve(&self.factory.blueprint, &now);
-        self.save_factory_run(&id);
-        self.apply_factory_step(&id, step, window, cx);
+        let runs_dir = ::factory::runs_dir(&self.data_dir.join("tasks"), &task.slug);
+        let Some(run) = ::factory::load_runs(&runs_dir)
+            .into_iter()
+            .find(|r| r.id == run_id && r.task_id == task_id)
+        else {
+            return false;
+        };
+        let lease = match ::factory::lease_run(&runs_dir, run_id) {
+            Ok(Some(lease)) => lease,
+            Ok(None) => return false,
+            Err(e) => {
+                log::warn!("could not take the lease on factory run {run_id}: {e}");
+                return false;
+            }
+        };
+        let live = adopt_run(
+            &runs_dir,
+            task.slug.clone(),
+            run,
+            member.path.clone(),
+            &member.worktree_id,
+            Some(lease),
+            &self.factory.blueprint,
+            &super::now_stamp(),
+        );
+        self.factory.runs.insert(run_id.to_string(), live);
+        true
     }
 
-    /// Run the stage `task_id`'s run stopped at again, in a new attempt.
-    pub(crate) fn factory_retry(
+    /// [`Self::factory_load_run`] for a run whose task is not known: the
+    /// task is the one whose run folder holds `run_id`.
+    fn factory_ensure_run(&mut self, run_id: &str) -> bool {
+        if self.factory.runs.contains_key(run_id) {
+            return true;
+        }
+        let tasks_root = self.data_dir.join("tasks");
+        let task_id = self
+            .task_store
+            .tasks()
+            .iter()
+            .find(|t| {
+                ::factory::runs_dir(&tasks_root, &t.slug)
+                    .join(run_id)
+                    .join("run.json")
+                    .exists()
+            })
+            .map(|t| t.id.clone());
+        task_id.is_some_and(|task_id| self.factory_load_run(run_id, &task_id))
+    }
+
+    /// Approve the stage run `run_id` is waiting on.
+    pub(crate) fn factory_approve(
         &mut self,
-        task_id: &str,
+        run_id: &str,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        let Some(id) = self.factory_run_id_for_task(task_id) else {
+        if !self.factory_ensure_run(run_id) {
             return;
-        };
+        }
         let now = super::now_stamp();
-        let Some(live) = self.factory.runs.get_mut(&id).filter(|l| l.held()) else {
+        let Some(live) = self.factory.runs.get_mut(run_id).filter(|l| l.held()) else {
             return;
         };
-        let step = live.run.retry(&self.factory.blueprint, None, &now);
-        self.save_factory_run(&id);
-        self.apply_factory_step(&id, step, window, cx);
+        let step = live.run.approve(&live.blueprint, &now);
+        self.save_factory_run(run_id);
+        self.apply_factory_step(run_id, step, window, cx);
+    }
+
+    /// Run the stage run `run_id` stopped at again, in a new attempt.
+    pub(crate) fn factory_retry(
+        &mut self,
+        run_id: &str,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if !self.factory_ensure_run(run_id) {
+            return;
+        }
+        let now = super::now_stamp();
+        let Some(live) = self.factory.runs.get_mut(run_id).filter(|l| l.held()) else {
+            return;
+        };
+        let step = live.run.retry(&live.blueprint, None, &now);
+        self.save_factory_run(run_id);
+        self.apply_factory_step(run_id, step, window, cx);
+    }
+
+    // Called by the Factory view, which a later task adds.
+    #[allow(dead_code)]
+    /// Send the user's `text` as feedback on the stage `run_id` is waiting
+    /// on, rerunning it with the feedback.
+    pub(crate) fn factory_send_feedback(
+        &mut self,
+        run_id: &str,
+        text: &str,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if !self.factory_ensure_run(run_id) {
+            return;
+        }
+        let now = super::now_stamp();
+        let Some(live) = self.factory.runs.get_mut(run_id).filter(|l| l.held()) else {
+            return;
+        };
+        let step = live.run.send_feedback(&live.blueprint, text, &now);
+        self.save_factory_run(run_id);
+        self.apply_factory_step(run_id, step, window, cx);
+    }
+
+    // Called by the Factory view, which a later task adds.
+    #[allow(dead_code)]
+    /// Answer the question run `run_id`'s agent asked. For now this starts a
+    /// fresh attempt carrying the answer.
+    pub(crate) fn factory_answer(
+        &mut self,
+        run_id: &str,
+        text: &str,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if !self.factory_ensure_run(run_id) {
+            return;
+        }
+        let now = super::now_stamp();
+        let Some(live) = self
+            .factory
+            .runs
+            .get_mut(run_id)
+            .filter(|l| l.held() && l.run.is_asking())
+        else {
+            return;
+        };
+        let step = live.run.answer_fresh(&live.blueprint, text, &now);
+        self.save_factory_run(run_id);
+        self.apply_factory_step(run_id, step, window, cx);
     }
 
     /// Write `run_id`'s `run.json`. Called after every change to a run,
@@ -816,7 +1024,7 @@ impl HarnessWorkspace {
                 return;
             };
             ::factory::render_stage_prompt(
-                &self.factory.blueprint,
+                &live.blueprint,
                 &live.run,
                 cur,
                 &dir.join("result.json"),
@@ -829,6 +1037,13 @@ impl HarnessWorkspace {
                 return self.fail_factory_run(run_id, &reason, window, cx);
             }
         };
+        let runs_dir = {
+            let slug = &self.factory.runs[run_id].task_slug;
+            ::factory::runs_dir(&self.data_dir.join("tasks"), slug)
+        };
+        if let Err(e) = ::factory::keep_prompt(&runs_dir, run_id, stage, attempt, &prompt) {
+            log::warn!("could not keep the {stage} prompt of factory run {run_id}: {e}");
+        }
         let line = ::factory::launch_line(&prompt_path);
         let Some(tab_id) = self.open_agent_tab_at(target, kind, Some(line), window, cx) else {
             let reason = format!("could not open an agent tab for the {stage} stage");
@@ -1108,8 +1323,7 @@ impl HarnessWorkspace {
                 let outputs = url
                     .map(|u| BTreeMap::from([("pr_url".to_string(), serde_json::json!(u))]))
                     .unwrap_or_default();
-                live.run
-                    .foreman_done(&self.factory.blueprint, outputs, &now)
+                live.run.foreman_done(&live.blueprint, outputs, &now)
             }
             Err(reason) => live.run.foreman_failed(&reason, &now),
         };
@@ -1187,10 +1401,10 @@ impl HarnessWorkspace {
             .state(&crate::conductor::AgentTarget::new(&cwd, Some(tab_id)))
             .is_some();
         let now = super::now_stamp();
-        let bp = &self.factory.blueprint;
         let Some(live) = self.factory.runs.get_mut(run_id) else {
             return;
         };
+        let bp = &live.blueprint;
         let polled = live.probe.poll(&result_path);
         if stalled {
             // Parked with no result: only a late result moves it on, once
@@ -1265,6 +1479,54 @@ mod tests {
     use super::*;
     use std::path::Path;
     use std::time::Duration;
+
+    fn user_bp() -> Blueprint {
+        Blueprint::parse(
+            "blueprint:\n  name: mine\n  start:\n    to: build\n  stages:\n    build:\n      worker: builder\n      prompt: Build it.\n      to: end\n",
+            &|_| Err(std::io::Error::other("no files")),
+        )
+        .unwrap()
+    }
+
+    fn m1_run() -> Run {
+        Run::start("run-1", "t1", "x", &Blueprint::builtin(), BTreeMap::new(), "1").0
+    }
+
+    #[test]
+    fn a_run_keeps_its_snapshot_after_the_user_blueprint_changes() {
+        let dir = tempfile::tempdir().unwrap();
+        ::factory::save_blueprint_snapshot(dir.path(), "run-1", &Blueprint::builtin()).unwrap();
+        let mut run = m1_run();
+        let (bp, note) = run_blueprint(dir.path(), &mut run, &user_bp()).unwrap();
+        assert_eq!(bp, Blueprint::builtin());
+        assert_eq!(note, None);
+        assert!(!run.snapshot_late);
+    }
+
+    #[test]
+    fn an_m1_run_gets_a_snapshot_on_first_load_and_a_note() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut run = m1_run();
+        let (_, note) = run_blueprint(dir.path(), &mut run, &Blueprint::builtin()).unwrap();
+        assert_eq!(note.as_deref(), Some("workflow saved when this run was reloaded"));
+        assert!(run.snapshot_late);
+        assert!(::factory::load_blueprint_snapshot(dir.path(), &run.id).unwrap().is_some());
+        // Reloaded again: the snapshot is there, the note stays, and the
+        // snapshot (not the changed current blueprint) is followed.
+        let (bp, note) = run_blueprint(dir.path(), &mut run, &user_bp()).unwrap();
+        assert_eq!(bp, Blueprint::builtin());
+        assert_eq!(note.as_deref(), Some("workflow saved when this run was reloaded"));
+    }
+
+    #[test]
+    fn a_broken_snapshot_fails_the_run() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::create_dir_all(dir.path().join("run-1")).unwrap();
+        std::fs::write(dir.path().join("run-1").join("blueprint.yaml"), "blueprint: [not, a, map").unwrap();
+        let mut run = m1_run();
+        let reason = run_blueprint(dir.path(), &mut run, &Blueprint::builtin()).unwrap_err();
+        assert!(reason.starts_with("the run's saved workflow could not be read"), "{reason}");
+    }
 
     #[test]
     fn only_claude_codex_and_pi_are_supported() {
@@ -1648,6 +1910,7 @@ mod tests {
             }
             LiveRun {
                 run,
+                blueprint: bp.clone(),
                 task_slug: "t1".into(),
                 cwd: PathBuf::from(cwd),
                 member_key: "task:t1:member:w1".into(),

@@ -52,6 +52,10 @@ pub struct Run {
     /// Per-run approval marks by stage name; they win over the blueprint's.
     #[serde(default)]
     pub approvals: BTreeMap<String, bool>,
+    /// The run's blueprint snapshot was written when the run was reloaded,
+    /// not when it started (an M1 run, which had none).
+    #[serde(default)]
+    pub snapshot_late: bool,
 }
 
 /// Why a running stage stopped with no result, which names what to check.
@@ -157,6 +161,7 @@ impl Run {
             attempts: Vec::new(),
             pending_note: None,
             approvals,
+            snapshot_late: false,
         };
         let step = run.begin(bp, &bp.start.clone(), now);
         (run, step)
@@ -1193,5 +1198,6 @@ mod tests {
             .remove("exchanges");
         let run: Run = serde_json::from_value(v).unwrap();
         assert!(run.approvals.is_empty() && run.attempts[0].exchanges.is_empty());
+        assert!(!run.snapshot_late);
     }
 }

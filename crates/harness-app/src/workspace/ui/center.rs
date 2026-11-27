@@ -228,14 +228,14 @@ impl HarnessWorkspace {
                 .hover(|h| h.bg(hx.surface_hover))
                 .child(label)
         };
-        let task = task_id.to_string();
+        let run_id = run.id.clone();
         let button = match action {
             FactoryBarAction::None => None,
             FactoryBarAction::Approve => Some(button("factory-approve", "Approve", true).on_click(
-                cx.listener(move |ws, _, window, cx| ws.factory_approve(&task, window, cx)),
+                cx.listener(move |ws, _, window, cx| ws.factory_approve(&run_id, window, cx)),
             )),
             FactoryBarAction::Retry => Some(button("factory-retry", "Retry", false).on_click(
-                cx.listener(move |ws, _, window, cx| ws.factory_retry(&task, window, cx)),
+                cx.listener(move |ws, _, window, cx| ws.factory_retry(&run_id, window, cx)),
             )),
         };
         Some(
