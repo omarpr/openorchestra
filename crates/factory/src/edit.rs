@@ -1,7 +1,10 @@
 //! Editing operations on a `Blueprint`, the problems the editor shows, and
 //! the naming rules for saved workflows. Pure: no files, no clock.
 
-use crate::blueprint::{Blueprint, BlueprintError, ForemanJob, Route, Stage, END};
+use crate::blueprint::{
+    is_plain_stage_name, problem_empty_key, problem_max_rounds, problem_takes_one_route,
+    problem_watch_ci_routes, Blueprint, BlueprintError, ForemanJob, Route, Stage, END,
+};
 
 const CLAUDE_EFFORTS: [&str; 5] = ["low", "medium", "high", "xhigh", "max"];
 const CODEX_EFFORTS: [&str; 5] = ["minimal", "low", "medium", "high", "xhigh"];
@@ -95,7 +98,16 @@ pub fn delete_stage(bp: &mut Blueprint, name: &str) -> Option<String> {
 }
 
 /// Rename a stage: its key, its name, every route to it and the start.
-pub fn rename_stage(bp: &mut Blueprint, from: &str, to: &str) {
+pub fn rename_stage(bp: &mut Blueprint, from: &str, to: &str) -> Result<(), String> {
+    if from == to {
+        return Ok(());
+    }
+    if !is_plain_stage_name(to) {
+        return Err(BlueprintError::BadStageName(to.to_string()).to_string());
+    }
+    if bp.stages.contains_key(to) {
+        return Err(format!("a stage called ‘{to}’ already exists"));
+    }
     if let Some(mut stage) = bp.stages.remove(from) {
         stage.name = to.to_string();
         bp.stages.insert(to.to_string(), stage);
@@ -110,6 +122,7 @@ pub fn rename_stage(bp: &mut Blueprint, from: &str, to: &str) {
     if bp.start == from {
         bp.start = to.to_string();
     }
+    Ok(())
 }
 
 /// Switch a stage between an agent and the app, clearing what the other
@@ -131,6 +144,9 @@ pub fn set_worker(bp: &mut Blueprint, stage: &str, w: Worker) {
             set_job(bp, stage, ForemanJob::Deliver);
         }
         Worker::Agent => {
+            if foreman != s.worker {
+                return;
+            }
             s.worker = agent;
             s.does = None;
         }
@@ -195,14 +211,6 @@ pub fn effort_levels(agent: Option<&str>) -> Vec<&'static str> {
     }
 }
 
-fn is_plain_stage_name(name: &str) -> bool {
-    name != END
-        && !name.is_empty()
-        && name
-            .chars()
-            .all(|c| c.is_ascii_alphanumeric() || c == '_' || c == '-')
-}
-
 /// Everything wrong with the workflow. Errors use the loader's own messages.
 pub fn problems(bp: &Blueprint, other_names: &[&str]) -> Problems {
     let mut out = Problems::default();
@@ -251,28 +259,38 @@ pub fn problems(bp: &Blueprint, other_names: &[&str]) -> Problems {
                         && whens.contains(&Some("green"))
                         && whens.contains(&Some("red")))
                     {
-                        err(bad(
-                            "watch_ci needs one \"green\" and one \"red\" route".to_string()
-                        ));
+                        err(bad(problem_watch_ci_routes()));
                     }
                 }
-                job if s.to.len() > 1 => err(bad(format!("{} takes one route", job.as_str()))),
+                // `Deliver` is not written, so the loader lets it branch.
+                ForemanJob::OpenPr if s.to.len() > 1 => {
+                    err(bad(problem_takes_one_route(ForemanJob::OpenPr)))
+                }
                 _ => {}
             }
         }
         if s.max_rounds == Some(0) {
-            err(bad("max_rounds must be at least 1".to_string()));
+            err(bad(problem_max_rounds()));
         }
         for (k, v) in [("model", &s.model), ("effort", &s.effort)] {
             if v.as_deref().is_some_and(|v| v.trim().is_empty()) {
-                err(bad(format!("\"{k}\" must not be empty")));
+                err(bad(problem_empty_key(k)));
             }
         }
     }
     if out.errors.is_empty() {
         if let Err(e) = Blueprint::from_folder(&bp.to_folder()) {
+            let stage = match &e {
+                BlueprintError::BadStageKey { stage, .. }
+                | BlueprintError::UnknownTarget { stage, .. }
+                | BlueprintError::NoRoute(stage)
+                | BlueprintError::BadField { stage, .. }
+                | BlueprintError::Prompt { stage, .. } => Some(stage.clone()),
+                BlueprintError::BadStageName(n) => Some(n.clone()),
+                _ => None,
+            };
             out.errors.push(Problem {
-                stage: None,
+                stage,
                 text: e.to_string(),
             });
         }
@@ -442,7 +460,7 @@ mod tests {
     #[test]
     fn rename_rewrites_routes_and_start() {
         let mut bp = sample();
-        rename_stage(&mut bp, "build", "make");
+        rename_stage(&mut bp, "build", "make").unwrap();
         assert_eq!(bp.start, "make");
         assert_eq!(bp.stage("make").unwrap().name, "make");
         assert!(bp.stage("build").is_none());
@@ -596,5 +614,112 @@ mod tests {
         assert_eq!(copy_name("X", &[]), "X (copy)");
         assert_eq!(copy_name("X", &["X (copy)"]), "X (copy 2)");
         assert_eq!(copy_name("X", &["X (copy)", "X (copy 2)"]), "X (copy 3)");
+    }
+
+    #[test]
+    fn rename_refuses_a_taken_or_unplain_name() {
+        let mut bp = sample();
+        let before = bp.clone();
+        assert!(rename_stage(&mut bp, "build", "pr").is_err());
+        assert!(rename_stage(&mut bp, "build", "end").is_err());
+        assert!(rename_stage(&mut bp, "build", "a b").is_err());
+        assert_eq!(bp, before);
+    }
+
+    #[test]
+    fn agent_to_agent_keeps_the_worker() {
+        let mut bp = sample();
+        bp.stages.get_mut("build").unwrap().worker = "reviewer".into();
+        set_worker(&mut bp, "build", Worker::Agent);
+        assert_eq!(bp.stage("build").unwrap().worker, "reviewer");
+    }
+
+    #[test]
+    fn set_job_open_pr_keeps_the_plain_route() {
+        let mut bp = sample();
+        set_job(&mut bp, "watch", ForemanJob::OpenPr);
+        let s = bp.stage("watch").unwrap();
+        assert_eq!(s.does, Some(ForemanJob::OpenPr));
+        assert_eq!(
+            s.to,
+            vec![Route {
+                stage: "done".into(),
+                when: None
+            }]
+        );
+        reparses(&bp);
+    }
+
+    #[test]
+    fn deleting_a_missing_stage_changes_nothing() {
+        let mut bp = sample();
+        let before = bp.clone();
+        assert_eq!(delete_stage(&mut bp, "nope"), None);
+        assert_eq!(bp, before);
+    }
+
+    #[test]
+    fn fallback_errors_name_their_stage() {
+        let mut bp = sample();
+        bp.start = "ghost".into();
+        let p = problems(&bp, &[]);
+        assert_eq!(p.errors.len(), 1);
+        assert_eq!(p.errors[0].stage, None);
+        // An error only the loader sees: a stage key the editor checks miss.
+        let mut bp = sample();
+        bp.stages.get_mut("build").unwrap().agent = Some("nope".into());
+        let p = problems(&bp, &[]);
+        assert_eq!(p.errors[0].stage.as_deref(), Some("build"));
+    }
+
+    #[test]
+    fn editor_messages_equal_the_loaders() {
+        type Edit = fn(&mut Blueprint);
+        let cases: Vec<(&str, Edit)> = vec![
+            ("watch", |b| {
+                b.stages.get_mut("watch").unwrap().to.pop();
+            }),
+            ("pr", |b| {
+                b.stages.get_mut("pr").unwrap().to.push(Route {
+                    stage: "end".into(),
+                    when: None,
+                })
+            }),
+            ("build", |b| {
+                b.stages.get_mut("build").unwrap().max_rounds = Some(0)
+            }),
+            ("build", |b| {
+                b.stages.get_mut("build").unwrap().model = Some(" ".into())
+            }),
+            ("build", |b| {
+                b.stages.get_mut("build").unwrap().effort = Some("".into())
+            }),
+        ];
+        for (stage, edit) in cases {
+            let mut bp = sample();
+            edit(&mut bp);
+            let p = problems(&bp, &[]);
+            assert_eq!(p.errors.len(), 1, "{stage}");
+            assert_eq!(p.errors[0].stage.as_deref(), Some(stage));
+            let loader = Blueprint::parse(&bp.to_yaml(), &no_files).unwrap_err();
+            assert_eq!(p.errors[0].text, loader.to_string());
+        }
+    }
+
+    #[test]
+    fn a_branching_deliver_stage_is_not_an_editor_error() {
+        let mut bp = sample();
+        bp.stages.get_mut("done").unwrap().to = vec![
+            Route {
+                stage: "end".into(),
+                when: Some("a".into()),
+            },
+            Route {
+                stage: "build".into(),
+                when: Some("b".into()),
+            },
+        ];
+        assert!(Blueprint::parse(&bp.to_yaml(), &no_files).is_ok());
+        assert!(problems(&bp, &[]).errors.is_empty());
     }
 }

@@ -259,7 +259,23 @@ fn parse_fields(stage: &str, text: &str) -> Result<Vec<Field>, BlueprintError> {
     Ok(fields)
 }
 
-fn is_plain_stage_name(name: &str) -> bool {
+pub(crate) fn problem_watch_ci_routes() -> String {
+    "watch_ci needs one \"green\" and one \"red\" route".to_string()
+}
+
+pub(crate) fn problem_takes_one_route(job: ForemanJob) -> String {
+    format!("{} takes one route", job.as_str())
+}
+
+pub(crate) fn problem_max_rounds() -> String {
+    "max_rounds must be at least 1".to_string()
+}
+
+pub(crate) fn problem_empty_key(key: &str) -> String {
+    format!("\"{key}\" must not be empty")
+}
+
+pub(crate) fn is_plain_stage_name(name: &str) -> bool {
     name != END
         && !name.is_empty()
         && name
@@ -387,11 +403,11 @@ impl Blueprint {
             }
             for (key, v) in [("model", &rs.model), ("effort", &rs.effort)] {
                 if v.as_deref().is_some_and(|v| v.trim().is_empty()) {
-                    return Err(bad(format!("\"{key}\" must not be empty")));
+                    return Err(bad(problem_empty_key(key)));
                 }
             }
             if rs.max_rounds == Some(0) {
-                return Err(bad("max_rounds must be at least 1".to_string()));
+                return Err(bad(problem_max_rounds()));
             }
             let does = foreman.then(|| named_job.unwrap_or(ForemanJob::Deliver));
             match does {
@@ -401,15 +417,13 @@ impl Blueprint {
                         && whens.contains(&Some("green"))
                         && whens.contains(&Some("red")))
                     {
-                        return Err(bad(
-                            "watch_ci needs one \"green\" and one \"red\" route".to_string()
-                        ));
+                        return Err(bad(problem_watch_ci_routes()));
                     }
                 }
                 // Only when written: a pre-2b foreman stage without `does`
                 // may already branch, and must keep loading.
                 Some(job) if named_job.is_some() && to.len() > 1 => {
-                    return Err(bad(format!("{} takes one route", job.as_str())));
+                    return Err(bad(problem_takes_one_route(job)));
                 }
                 _ => {}
             }
