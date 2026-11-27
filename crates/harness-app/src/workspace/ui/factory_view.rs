@@ -451,6 +451,13 @@ pub(super) fn board_entry<'a>(board: &'a [BoardEntry], run_id: &str) -> Option<&
 }
 
 /// The run the list shows first: the top row of its first group.
+/// Whether choosing `next` in a view showing `current` rebuilds the view's
+/// state. Choosing the run already chosen leaves it, and its restored
+/// answers, alone.
+fn should_choose(current: Option<&str>, next: Option<&str>) -> bool {
+    current != next
+}
+
 fn first_listed(board: &[BoardEntry]) -> Option<String> {
     grouped(board)
         .first()
@@ -737,14 +744,14 @@ impl HarnessWorkspace {
         let Some(view) = &self.factory_view else {
             return;
         };
-        let changing = view.chosen != run_id;
-        if changing {
-            self.stash_factory_draft(cx);
+        let changing = should_choose(view.chosen.as_deref(), run_id.as_deref());
+        if !changing {
+            return;
         }
+        self.stash_factory_draft(cx);
         let draft = run_id
             .as_deref()
             .and_then(|id| board_entry(&self.factory_board, id))
-            .filter(|_| changing)
             .and_then(|e| self.factory_drafts.take(&e.run));
         let Some(view) = self.factory_view.as_mut() else {
             return;
@@ -1948,6 +1955,17 @@ impl HarnessWorkspace {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn choosing_the_chosen_run_keeps_its_restored_answers() {
+        // Re-choosing the run already chosen (as opening the view does after
+        // the board reload chose it) must not rebuild its answers.
+        assert!(!should_choose(Some("a"), Some("a")));
+        assert!(!should_choose(None, None));
+        assert!(should_choose(Some("a"), Some("b")));
+        assert!(should_choose(Some("a"), None));
+        assert!(should_choose(None, Some("a")));
+    }
 
     #[test]
     fn waiting_badge_text() {
