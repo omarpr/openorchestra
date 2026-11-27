@@ -33,7 +33,7 @@ use crate::workspace::factory_board::{
 const BOARD_REFRESH: Duration = Duration::from_secs(5);
 
 /// The run list's width; the run's graph and record take the rest.
-const LIST_W: f32 = 250.0;
+const LIST_W: f32 = 280.0;
 
 /// The space around the graph.
 const GRAPH_PAD: f32 = 10.0;

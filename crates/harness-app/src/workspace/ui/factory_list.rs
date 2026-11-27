@@ -56,6 +56,15 @@ fn row_time(run: &Run, now_secs: u64, offset_secs: i32) -> String {
     display_stamp(stamp, now_secs, offset_secs)
 }
 
+/// A list row's one line: [`row_line`], but a running run's names its
+/// stage alone, since the row's time is beside it.
+fn list_row_line(run: &Run, now_secs: u64) -> String {
+    match &run.state {
+        RunState::Running { stage } => stage.clone(),
+        _ => row_line(run, now_secs),
+    }
+}
+
 impl HarnessWorkspace {
     /// The run list: every run, grouped under `NEEDS YOU (n)`-style headers.
     pub(super) fn render_factory_list(
@@ -128,8 +137,9 @@ impl HarnessWorkspace {
             .into_any_element()
     }
 
-    /// One run's row: its state dot, its task and time, its one line, a
-    /// note when it cannot be acted on here, and its action. Clicking the
+    /// One run's row: its state dot, its task and time on one line; its one
+    /// line and its action on the next; and a note when it cannot be acted
+    /// on here. Clicking the
     /// row chooses the run; the action and the PR link act without choosing
     /// it.
     fn render_factory_row(
@@ -150,13 +160,13 @@ impl HarnessWorkspace {
             Group::Failed => hx.red,
             Group::Done => hx.tx2,
         };
-        let text = row_line(&e.run, now);
+        let text = list_row_line(&e.run, now);
         let completed = matches!(e.run.state, RunState::Completed);
         let indent = px(DOT + DOT_GAP);
         let line = div()
             .id(gpui::SharedString::from(format!("factory-row-line-{run_id}")))
+            .flex_1()
             .min_w_0()
-            .pl(indent)
             .text_xs()
             .text_color(color)
             .truncate();
@@ -237,9 +247,9 @@ impl HarnessWorkspace {
         div()
             .id(gpui::SharedString::from(format!("factory-row-{run_id}")))
             .flex()
+            .flex_col()
             .flex_none()
-            .items_center()
-            .gap_2()
+            .gap_0p5()
             .pl(px(6.0))
             .pr_2()
             .py(px(10.0))
@@ -258,52 +268,54 @@ impl HarnessWorkspace {
             .child(
                 div()
                     .flex()
-                    .flex_col()
-                    .flex_1()
+                    .items_center()
+                    .gap(px(DOT_GAP))
                     .min_w_0()
-                    .gap_0p5()
                     .child(
                         div()
-                            .flex()
-                            .items_center()
-                            .gap(px(DOT_GAP))
-                            .min_w_0()
-                            .child(
-                                div()
-                                    .flex_none()
-                                    .size(px(DOT))
-                                    .rounded_full()
-                                    .bg(group_color(group, hx)),
-                            )
-                            .child(
-                                div()
-                                    .flex_1()
-                                    .min_w_0()
-                                    .text_sm()
-                                    .font_weight(gpui::FontWeight::SEMIBOLD)
-                                    .text_color(hx.tx0)
-                                    .truncate()
-                                    .child(e.task_name.clone()),
-                            )
-                            .child(
-                                div()
-                                    .flex_none()
-                                    .text_xs()
-                                    .text_color(hx.tx2)
-                                    .child(row_time(&e.run, now, offset)),
-                            ),
+                            .flex_none()
+                            .size(px(DOT))
+                            .rounded_full()
+                            .bg(group_color(group, hx)),
                     )
-                    .child(line)
-                    .children(note.map(|note| {
+                    .child(
                         div()
-                            .pl(indent)
+                            .id(id("name"))
+                            .flex_1()
+                            .min_w_0()
+                            .text_sm()
+                            .font_weight(gpui::FontWeight::SEMIBOLD)
+                            .text_color(hx.tx0)
+                            .truncate()
+                            .tooltip(tip(e.task_name.clone()))
+                            .child(e.task_name.clone()),
+                    )
+                    .child(
+                        div()
+                            .flex_none()
                             .text_xs()
                             .text_color(hx.tx2)
-                            .truncate()
-                            .child(note)
-                    })),
+                            .child(row_time(&e.run, now, offset)),
+                    ),
             )
-            .children(action)
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .gap_2()
+                    .min_w_0()
+                    .pl(indent)
+                    .child(line)
+                    .children(action),
+            )
+            .children(note.map(|note| {
+                div()
+                    .pl(indent)
+                    .text_xs()
+                    .text_color(hx.tx2)
+                    .truncate()
+                    .child(note)
+            }))
             .into_any_element()
     }
 }
@@ -351,6 +363,16 @@ mod tests {
         let started = (NOW - 125).to_string();
         let r = run(&started, RunState::Running { stage: "spec".into() }, &[None]);
         assert_eq!(row_time(&r, NOW, 0), "2m");
+    }
+
+    #[test]
+    fn a_running_row_line_names_the_stage_alone() {
+        let started = (NOW - 125).to_string();
+        let r = run(&started, RunState::Running { stage: "implement".into() }, &[None]);
+        assert_eq!(list_row_line(&r, NOW), "implement");
+        assert_eq!(row_line(&r, NOW), "implement · 2m", "row_line keeps its time");
+        let waiting = run(&started, RunState::AwaitingApproval { stage: "spec".into() }, &[None]);
+        assert_eq!(list_row_line(&waiting, NOW), row_line(&waiting, NOW));
     }
 
     #[test]
