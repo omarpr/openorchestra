@@ -24,7 +24,7 @@ use super::factory_graph::{
     GraphGeometry, graph_geometry, hide_untaken_skips, paint_edges, with_loose_stages,
 };
 use super::factory_list::{group_color, group_label};
-use super::factory_record::quiet_button;
+use super::factory_record::{new_markdown, quiet_button, refresh_markdown};
 use super::toggled;
 use crate::workspace::agents::agent_icon;
 use crate::workspace::factory::run_stage;
@@ -135,14 +135,13 @@ pub(super) struct DrawnWorkflow {
     pub(super) source: WorkflowSource,
 }
 
-/// The review brief of the chosen run's stage awaiting approval, with a
-/// read-only box for each output's value.
+/// The review brief of the chosen run's stage awaiting approval, with each
+/// output's value as formatted text.
 pub(super) struct ReviewView {
     run_id: String,
     pub(super) brief: ReviewBrief,
-    /// One per item, `None` for an item with no value (or whose box could
-    /// not be made yet: the next sync tries again).
-    pub(super) editors: Vec<Option<Entity<Editor>>>,
+    /// One per item, `None` for an item with no value.
+    pub(super) values: Vec<Option<Entity<markdown::Markdown>>>,
 }
 
 /// The reviewer's answers to the open questions of the chosen run's
@@ -302,10 +301,10 @@ pub(crate) struct FactoryView {
     /// The stage whose record is open under the graph.
     pub open_stage: Option<String>,
     /// The selected tab of attempts (by index into the run's attempts),
-    /// with the read-only box of its text its panel shows: at most one per
-    /// attempt. Reset to the defaults ([`default_tab`]) when another run or
-    /// stage is chosen.
-    pub expanded: HashMap<usize, (Expand, Entity<Editor>)>,
+    /// with the formatted text its panel shows: at most one per attempt.
+    /// Reset to the defaults ([`default_tab`]) when another run or stage is
+    /// chosen.
+    pub expanded: HashMap<usize, (Expand, Entity<markdown::Markdown>)>,
     /// The run and stage whose attempts' tabs were last reset, so they are
     /// reset once per choice.
     pub(super) tabs_for: Option<(String, String)>,
@@ -610,17 +609,6 @@ impl ReviewView {
     }
 }
 
-/// A read-only, selectable box showing `text`.
-fn review_editor(text: &str, window: &mut Window, cx: &mut App) -> Entity<Editor> {
-    cx.new(|cx| {
-        let mut e = Editor::auto_height(1, super::factory_record::REVIEW_MAX_LINES, window, cx);
-        e.set_read_only(true);
-        e.set_soft_wrap();
-        e.set_text(text, window, cx);
-        e
-    })
-}
-
 /// An open question's single-line "Other…" box, starting with `text`.
 fn other_editor(text: &str, window: &mut Window, cx: &mut App) -> Entity<Editor> {
     cx.new(|cx| {
@@ -738,7 +726,7 @@ impl HarnessWorkspace {
             view.open_stage = board_entry(board, run_id)
                 .map(|e| run_stage(&e.run))
                 .filter(|stage| !stage.is_empty());
-            self.sync_factory_tabs(Some(window), cx);
+            self.sync_factory_tabs(cx);
             cx.notify();
         }
     }
@@ -879,7 +867,7 @@ impl HarnessWorkspace {
     /// another instance holds, and for the chosen run, the workflow its
     /// graph is drawn from (its own, loaded or saved, else the app's current
     /// one) and which of its attempts kept their prompt.
-    fn sync_factory_view(&mut self, mut window: Option<&mut Window>, cx: &mut App) {
+    fn sync_factory_view(&mut self, window: Option<&mut Window>, cx: &mut App) {
         if self.factory_view.is_none() {
             return;
         }
@@ -978,14 +966,14 @@ impl HarnessWorkspace {
             view.kept_prompts = kept;
             view.menu_open &= menu_shown;
         }
-        self.sync_review(run_id, attempt, brief, window.as_deref_mut(), cx);
-        self.sync_factory_tabs(window, cx);
+        self.sync_review(run_id, attempt, brief, window, cx);
+        self.sync_factory_tabs(cx);
     }
 
     /// Make the chosen run's cached review brief `brief`, keeping each
-    /// value's box (and any selection in it) and setting its text only when
-    /// the value changed; and keep the answers to its open questions while
-    /// they are for the same `attempt` and questions.
+    /// value's formatted text (and any selection in it) and setting it only
+    /// when the value changed; and keep the answers to its open questions
+    /// while they are for the same `attempt` and questions.
     fn sync_review(
         &mut self,
         run_id: String,
@@ -1003,38 +991,27 @@ impl HarnessWorkspace {
             return;
         };
         let old = view.review.take().filter(|r| r.run_id == run_id);
-        let mut editors = Vec::with_capacity(brief.items.len());
+        let mut values = Vec::with_capacity(brief.items.len());
         for (i, item) in brief.items.iter().enumerate() {
-            let Some(value) = &item.value else {
-                editors.push(None);
+            let Some(text) = &item.markdown else {
+                values.push(None);
                 continue;
             };
             let kept = old
                 .as_ref()
-                .and_then(|r| r.editors.get(i))
+                .and_then(|r| r.values.get(i))
                 .cloned()
                 .flatten()
                 .filter(|_| old.as_ref().is_some_and(|r| r.brief.items[i].name == item.name));
-            let editor = match kept {
-                Some(editor) => {
-                    if editor.read(cx).text(cx) != *value
-                        && let Some(buffer) = editor.read(cx).buffer().read(cx).as_singleton()
-                    {
-                        buffer.update(cx, |b, cx| {
-                            b.set_text(value.as_str(), cx);
-                        });
-                    }
-                    Some(editor)
+            values.push(Some(match kept {
+                Some(markdown) => {
+                    refresh_markdown(&markdown, text, cx);
+                    markdown
                 }
-                None => window.as_deref_mut().map(|w| review_editor(value, w, cx)),
-            };
-            editors.push(editor);
+                None => new_markdown(text, cx),
+            }));
         }
-        let mut missing = brief
-            .items
-            .iter()
-            .zip(&editors)
-            .any(|(item, editor)| item.value.is_some() && editor.is_none());
+        let mut missing = false;
         view.answers = match brief.questions.as_ref().filter(|q| !q.is_empty()) {
             None => None,
             Some(questions) => {
@@ -1080,7 +1057,7 @@ impl HarnessWorkspace {
         view.review = Some(ReviewView {
             run_id,
             brief,
-            editors,
+            values,
         });
         if missing {
             defer_factory_sync(cx);
@@ -1107,10 +1084,10 @@ impl HarnessWorkspace {
 
     /// Open `stage`'s record under the graph, its attempts' tabs at their
     /// defaults when it was not open already.
-    fn open_factory_stage(&mut self, stage: &str, window: &mut Window, cx: &mut Context<Self>) {
+    fn open_factory_stage(&mut self, stage: &str, cx: &mut Context<Self>) {
         if let Some(view) = self.factory_view.as_mut() {
             view.open_stage = Some(stage.to_string());
-            self.sync_factory_tabs(Some(window), cx);
+            self.sync_factory_tabs(cx);
             cx.notify();
         }
     }
@@ -1936,9 +1913,7 @@ impl HarnessWorkspace {
                     let bg = hx.surface;
                     d.hover(move |d| d.bg(bg))
                 })
-                .on_click(cx.listener(move |ws, _, window, cx| {
-                    ws.open_factory_stage(&click, window, cx)
-                }))
+                .on_click(cx.listener(move |ws, _, _, cx| ws.open_factory_stage(&click, cx)))
                 .child(
                     div()
                         .flex()

@@ -277,6 +277,8 @@ pub(crate) struct ReviewItem {
     pub description: String,
     /// What the stage returned; `None` when it gave nothing for this output.
     pub value: Option<String>,
+    /// The value as markdown ([`value_markdown`]), while there is one.
+    pub markdown: Option<String>,
     /// The value as a path relative to the worktree, when it names an
     /// existing regular file inside it.
     pub path: Option<String>,
@@ -347,11 +349,11 @@ pub(crate) fn review_brief(
         .iter()
         .filter(|field| !(field.name == OPEN_QUESTIONS && questions.is_some()))
         .map(|field| {
-            let value = outputs
-                .and_then(|o| o.get(&field.name))
-                .filter(|v| !v.is_null())
+            let raw = outputs.and_then(|o| o.get(&field.name)).filter(|v| !v.is_null());
+            let value = raw
                 .map(::factory::value_text)
                 .filter(|v| !v.trim().is_empty());
+            let markdown = raw.filter(|_| value.is_some()).map(value_markdown);
             let path = value
                 .as_deref()
                 .and_then(|v| worktree.and_then(|w| file_in_worktree(w, v.trim())));
@@ -359,6 +361,7 @@ pub(crate) fn review_brief(
                 name: field.name.clone(),
                 description: field.description.clone(),
                 value,
+                markdown,
                 path,
             }
         })
@@ -824,6 +827,140 @@ pub(crate) fn result_text(run: &Run, index: usize) -> String {
         }
         Some(StageResult::Ask { question }) => format!("question: {question}"),
         Some(StageResult::Fail { reason }) => format!("failed: {reason}"),
+        None => format!("no result ({})", attempt_outcome(run, index)),
+    }
+}
+
+/// `v` as markdown, for the stage record and the review brief: a string as
+/// it is (it is usually markdown or prose), a list of strings as bullets,
+/// any other list as a fenced JSON block, an object as one [`field_markdown`]
+/// per key (in the order serde_json keeps them), anything else as its plain
+/// text. An empty list or object is `none`.
+pub(crate) fn value_markdown(v: &serde_json::Value) -> String {
+    use serde_json::Value;
+    match v {
+        Value::String(s) => s.clone(),
+        Value::Array(items) if items.is_empty() => "none".to_string(),
+        Value::Object(map) if map.is_empty() => "none".to_string(),
+        Value::Array(items) => match items.iter().map(Value::as_str).collect::<Option<Vec<_>>>() {
+            Some(items) => items
+                .iter()
+                .map(|item| format!("- {item}"))
+                .collect::<Vec<_>>()
+                .join("\n"),
+            None => json_block(v),
+        },
+        Value::Object(map) => map
+            .iter()
+            .map(|(name, v)| field_markdown(name, v))
+            .collect::<Vec<_>>()
+            .join("\n\n"),
+        other => other.to_string(),
+    }
+}
+
+/// `v` pretty-printed in a fenced JSON block.
+fn json_block(v: &serde_json::Value) -> String {
+    format!("```json\n{}\n```", serde_json::to_string_pretty(v).unwrap_or_default())
+}
+
+/// One named value as markdown: `**name**: value` for a one-line string, a
+/// number, a bool, null or an empty list or object; `**name**` over a
+/// string of several lines; `**name**:` over a list's [`value_markdown`] or
+/// an object's fenced JSON.
+fn field_markdown(name: &str, v: &serde_json::Value) -> String {
+    use serde_json::Value;
+    match v {
+        Value::String(s) if s.contains('\n') => format!("**{name}**\n\n{s}"),
+        Value::Array(items) if !items.is_empty() => {
+            format!("**{name}**:\n{}", value_markdown(v))
+        }
+        Value::Object(map) if !map.is_empty() => format!("**{name}**:\n{}", json_block(v)),
+        _ => format!("**{name}**: {}", value_markdown(v)),
+    }
+}
+
+/// Attempt `index`'s inputs for the stage record, as markdown: each name in
+/// bold over its text. An input that is an earlier attempt's outputs, as the
+/// factory handed them on ([`::factory::outputs_lines`]), is formatted from
+/// those outputs, a [`field_markdown`] per output.
+pub(crate) fn inputs_markdown(run: &Run, index: usize) -> String {
+    let Some(attempt) = run.attempts.get(index) else {
+        return String::new();
+    };
+    if attempt.inputs.is_empty() {
+        return "no inputs".to_string();
+    }
+    let earlier = &run.attempts[..index];
+    attempt
+        .inputs
+        .iter()
+        .map(|(name, text)| {
+            let text = text.trim_end();
+            let body = match handed_on_outputs(earlier, text) {
+                Some(outputs) => outputs
+                    .iter()
+                    .map(|(name, v)| field_markdown(name, v))
+                    .collect::<Vec<_>>()
+                    .join("\n\n"),
+                None => text.to_string(),
+            };
+            format!("**{name}**\n\n{body}")
+        })
+        .collect::<Vec<_>>()
+        .join("\n\n")
+}
+
+/// The outputs of the newest Done attempt in `earlier` that the factory
+/// handed on as `text`, so they can be formatted from their values rather
+/// than from the flattened lines.
+fn handed_on_outputs<'a>(
+    earlier: &'a [StageAttempt],
+    text: &str,
+) -> Option<&'a BTreeMap<String, serde_json::Value>> {
+    earlier.iter().rev().find_map(|a| match &a.result {
+        Some(StageResult::Done { outputs, .. })
+            if !outputs.is_empty() && ::factory::outputs_lines(outputs).trim_end() == text =>
+        {
+            Some(outputs)
+        }
+        _ => None,
+    })
+}
+
+/// Whether a link clicked in the record's formatted text may open: only a
+/// web page. The text is agent-written, and the system would open any other
+/// scheme (a `file:` script, an app's own scheme) as it is.
+pub(crate) fn link_opens(url: &str) -> bool {
+    url.split_once("://").is_some_and(|(scheme, rest)| {
+        !rest.is_empty()
+            && (scheme.eq_ignore_ascii_case("https") || scheme.eq_ignore_ascii_case("http"))
+    })
+}
+
+/// What attempt `index` returned, for the stage record, as markdown: each
+/// output's [`field_markdown`] and the stage it proposed, the question, or
+/// the failure.
+pub(crate) fn result_markdown(run: &Run, index: usize) -> String {
+    let Some(attempt) = run.attempts.get(index) else {
+        return String::new();
+    };
+    let field = |name: &str, text: &str| field_markdown(name, &serde_json::json!(text));
+    match &attempt.result {
+        Some(StageResult::Done { next, outputs }) => {
+            let mut fields: Vec<String> =
+                outputs.iter().map(|(name, v)| field_markdown(name, v)).collect();
+            if let Some(next) = next {
+                fields.push(field("next", next));
+            }
+            if fields.is_empty() {
+                "done".to_string()
+            } else {
+                fields.join("\n\n")
+            }
+        }
+        Some(StageResult::Ask { question }) => field("question", question),
+        Some(StageResult::Fail { reason }) => field("failed", reason),
         None => format!("no result ({})", attempt_outcome(run, index)),
     }
 }
@@ -1553,6 +1690,150 @@ mod tests {
     }
 
     #[test]
+    fn value_markdown_formats_each_shape() {
+        use serde_json::json;
+        // A string is usually markdown or prose: as it is.
+        assert_eq!(value_markdown(&json!("# Plan\n\n**Do** it")), "# Plan\n\n**Do** it");
+        assert_eq!(value_markdown(&json!(["a", "b"])), "- a\n- b");
+        assert_eq!(value_markdown(&json!([1, 2])), "```json\n[\n  1,\n  2\n]\n```");
+        // One entry per key, in the order serde_json keeps them.
+        let obj = value_markdown(&json!({"spec_path": "docs/x.md", "n": 3}));
+        let mut entries: Vec<&str> = obj.split("\n\n").collect();
+        entries.sort();
+        assert_eq!(entries, ["**n**: 3", "**spec_path**: docs/x.md"]);
+        assert_eq!(
+            value_markdown(&json!({"plan": {"a": 1}})),
+            "**plan**:\n```json\n{\n  \"a\": 1\n}\n```"
+        );
+        assert_eq!(
+            value_markdown(&json!({"decisions": ["A", "B"], "open_questions": []})),
+            "**decisions**:\n- A\n- B\n\n**open_questions**: none"
+        );
+        // A string of several lines is set under its key, not after it.
+        assert_eq!(
+            value_markdown(&json!({"summary": "# Done\n\nAll of it"})),
+            "**summary**\n\n# Done\n\nAll of it"
+        );
+        assert_eq!(value_markdown(&json!(null)), "null");
+        assert_eq!(value_markdown(&json!(true)), "true");
+        assert_eq!(value_markdown(&json!(2.5)), "2.5");
+        assert_eq!(value_markdown(&json!([])), "none");
+        assert_eq!(value_markdown(&json!({})), "none");
+    }
+
+    #[test]
+    fn link_opens_only_web_pages() {
+        assert!(link_opens("https://github.com/o/r/pull/1"));
+        assert!(link_opens("HTTP://example.com"));
+        for url in [
+            "file:///Users/me/x.command",
+            "file:///Applications/Calculator.app",
+            "vscode://file/etc/passwd",
+            "javascript:alert(1)",
+            "mailto:a@b.c",
+            "https:example.com",
+            "https://",
+            "docs/x.md",
+            "",
+        ] {
+            assert!(!link_opens(url), "{url} should not open");
+        }
+    }
+
+    #[test]
+    fn inputs_are_formatted_from_the_outputs_they_came_from() {
+        let summary = "Line one\nNote: careful\nhttps://github.com/o/r";
+        let outputs = BTreeMap::from([
+            (
+                "decisions".to_string(),
+                serde_json::json!(["Requested: X", "Assumption: Y"]),
+            ),
+            ("open_questions".to_string(), serde_json::json!([])),
+            ("summary".to_string(), serde_json::json!(summary)),
+        ]);
+        let mut r = run("r", "1", running("implement"));
+        let mut spec = attempt("spec", "1", None);
+        spec.result = Some(StageResult::Done {
+            next: Some("implement".into()),
+            outputs: outputs.clone(),
+        });
+        r.attempts.push(spec);
+        let mut implement = attempt("implement", "2", None);
+        implement.inputs.insert("spec".into(), ::factory::outputs_lines(&outputs));
+        // The requester's words stay as they are, even when they look like fields.
+        implement.inputs.insert("request".into(), "Goal: billing\n".into());
+        implement.inputs.insert("feedback".into(), "(none)".into());
+        r.attempts.push(implement);
+        // The multi-line summary is one field: its `Note:` and URL lines
+        // stay in it.
+        assert_eq!(
+            inputs_markdown(&r, 1),
+            "**feedback**\n\n(none)\n\n**request**\n\nGoal: billing\n\n**spec**\n\n\
+             **decisions**:\n- Requested: X\n- Assumption: Y\n\n\
+             **open_questions**: none\n\n\
+             **summary**\n\nLine one\nNote: careful\nhttps://github.com/o/r"
+        );
+        // Text no earlier attempt produced stays as it is.
+        r.attempts[1].inputs.insert("spec".into(), "spec_path: docs/s.md\nNote: x".into());
+        assert!(inputs_markdown(&r, 1).ends_with("**spec**\n\nspec_path: docs/s.md\nNote: x"));
+        // Only earlier attempts count.
+        assert_eq!(inputs_markdown(&r, 0), "no inputs");
+        assert_eq!(inputs_markdown(&r, 5), "");
+    }
+
+    #[test]
+    fn record_markdown() {
+        let mut a = attempt("spec", "1", done("implement", &[("spec_path", "docs/s.md")]));
+        a.inputs.insert("request".into(), "Add billing\n".into());
+        a.inputs.insert("note".into(), "Shorter".into());
+        let mut only = run("r", "1", running("spec"));
+        only.attempts.push(a.clone());
+        assert_eq!(
+            inputs_markdown(&only, 0),
+            "**note**\n\nShorter\n\n**request**\n\nAdd billing"
+        );
+        let mut r = run("r", "1", running("spec"));
+        r.attempts.push(a);
+        r.attempts.push(attempt(
+            "spec",
+            "2",
+            Some(StageResult::Ask { question: "Which plan?".into() }),
+        ));
+        r.attempts.push(attempt("spec", "3", None));
+        r.attempts.push(attempt(
+            "spec",
+            "4",
+            Some(StageResult::Fail { reason: "No repo".into() }),
+        ));
+        r.attempts.push(attempt(
+            "spec",
+            "5",
+            Some(StageResult::Done {
+                next: None,
+                outputs: BTreeMap::from([
+                    ("decisions".to_string(), serde_json::json!(["Requested: X", "Assumption: Y"])),
+                    ("open_questions".to_string(), serde_json::json!([])),
+                ]),
+            }),
+        ));
+        r.attempts.push(attempt(
+            "spec",
+            "6",
+            Some(StageResult::Done { next: None, outputs: BTreeMap::new() }),
+        ));
+        assert_eq!(result_markdown(&r, 0), "**spec_path**: docs/s.md\n\n**next**: implement");
+        assert_eq!(result_markdown(&r, 1), "**question**: Which plan?");
+        // Not the newest attempt, so it stopped.
+        assert_eq!(result_markdown(&r, 2), "no result (stopped)");
+        assert_eq!(result_markdown(&r, 3), "**failed**: No repo");
+        assert_eq!(
+            result_markdown(&r, 4),
+            "**decisions**:\n- Requested: X\n- Assumption: Y\n\n**open_questions**: none"
+        );
+        assert_eq!(result_markdown(&r, 5), "done");
+    }
+
+    #[test]
     fn pr_url_is_only_the_app_stages_web_url() {
         let bp = Blueprint::builtin();
         let completed = |attempts: Vec<StageAttempt>| {
@@ -1758,6 +2039,25 @@ mod tests {
         let b = review_brief(&Blueprint::builtin(), &r, None).unwrap();
         assert_eq!(b.questions, Some(vec![]));
         assert!(b.items.iter().all(|i| i.name != "open_questions"));
+    }
+
+    #[test]
+    fn review_items_carry_their_value_as_markdown() {
+        let mut r = waiting_spec(&[]);
+        r.attempts[0].result = Some(StageResult::Done {
+            next: None,
+            outputs: BTreeMap::from([
+                ("spec_path".to_string(), serde_json::json!("docs/x.md")),
+                ("decisions".to_string(), serde_json::json!(["Requested: A", "Assumption: B"])),
+            ]),
+        });
+        let b = review_brief(&Blueprint::builtin(), &r, None).unwrap();
+        let item = |name: &str| b.items.iter().find(|i| i.name == name).unwrap();
+        assert_eq!(item("spec_path").markdown.as_deref(), Some("docs/x.md"));
+        let decisions = item("decisions");
+        assert_eq!(decisions.markdown.as_deref(), Some("- Requested: A\n- Assumption: B"));
+        // The raw value stays, for Copy.
+        assert!(decisions.value.as_deref().unwrap().starts_with('['));
     }
 
     #[test]

@@ -139,7 +139,10 @@ pub enum Step {
     Finish,
 }
 
-fn outputs_lines(outputs: &BTreeMap<String, serde_json::Value>) -> String {
+/// A Done attempt's outputs as a later stage's input: one `name: value`
+/// line per output ([`value_text`]), a list or object pretty-printed over
+/// the lines after it.
+pub fn outputs_lines(outputs: &BTreeMap<String, serde_json::Value>) -> String {
     outputs
         .iter()
         .map(|(k, v)| format!("{k}: {}", value_text(v)))

@@ -16,7 +16,8 @@ pub use prompt::{launch_line, render_stage_prompt};
 pub use result::{parse_result, value_text, StageResult};
 pub use review::{answers_feedback, parse_open_questions, OpenQuestion, ReviewAnswer};
 pub use run::{
-    Exchange, Run, RunState, StageAttempt, StallCause, Step, MAX_ATTEMPTS, STOPPED_REASON,
+    outputs_lines, Exchange, Run, RunState, StageAttempt, StallCause, Step, MAX_ATTEMPTS,
+    STOPPED_REASON,
 };
 pub use store::{
     keep_prompt, kept_prompt_path, lease_run, load_blueprint_snapshot, load_runs,

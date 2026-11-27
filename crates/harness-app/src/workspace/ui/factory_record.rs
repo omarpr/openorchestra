@@ -2,7 +2,7 @@
 //! the stage awaiting approval, what to review and its open questions to
 //! answer; the open stage's attempts, newest first, with their times,
 //! corrections, nudges, outcome and exchanges, each attempt's prompt,
-//! inputs and result as tabs over one panel of selectable text, and its
+//! inputs and result as tabs over one panel of formatted text, and its
 //! terminal tab; and, for the stage the run stopped at, the controls that
 //! move it on.
 
@@ -11,12 +11,13 @@ use ::factory::{Blueprint, RunState, StageAttempt};
 use super::super::*;
 use super::factory_view::{
     Expand, FactoryView, RETRY_TIP, ReviewAnswers, board_entry, clear_editor, default_tab,
-    defer_factory_sync, fv_button, next_tab, now_secs, worker_label,
+    fv_button, next_tab, now_secs, worker_label,
 };
 use crate::workspace::factory::{run_stage, triage_answer};
 use crate::workspace::factory_board::{
     Activity, BoardEntry, RowAction, activity, activity_text, attempt_outcome, attempt_times,
-    display_stamp, inputs_text, local_offset_secs, pr_url, quiet_count, result_text, stage_about,
+    display_stamp, inputs_markdown, inputs_text, link_opens, local_offset_secs, pr_url,
+    quiet_count, result_markdown, result_text, stage_about,
 };
 
 /// The lines a tab's panel shows before it scrolls.
@@ -26,19 +27,29 @@ const PANEL_PAD: f32 = 10.0;
 /// The height of an attempt's tab strip.
 const TAB_H: f32 = 28.0;
 /// The lines a review value shows before it scrolls.
-pub(super) const REVIEW_MAX_LINES: usize = 12;
-/// An auto-height editor's line (0.875 rem at the buffer's line height).
+const REVIEW_MAX_LINES: usize = 12;
+/// A line of the panels' text, as tall as the editor's line they replaced.
 const EDITOR_LINE_H: f32 = 22.0;
-/// A value box's padding and border around its editor.
+/// A value box's padding and border around its text.
 const VALUE_BOX_CHROME_H: f32 = 10.0;
+/// The panels' text size: the record's `text_xs`.
+const RECORD_TEXT_PX: f32 = 12.0;
 /// The disabled Approve's tooltip while an answer is not the recommendation.
 const CHANGED_ANSWER_TIP: &str = "You changed an answer. Send it so the spec takes it in.";
 
-/// A bordered, read-only box for `editor`, tall enough for `lines` lines.
-fn value_box(editor: Entity<Editor>, lines: usize, hx: &HarnessTheme) -> gpui::Div {
+/// A bordered box `id` for review value `markdown`, tall enough for `lines`
+/// lines before it scrolls.
+fn value_box(
+    id: impl Into<gpui::SharedString>,
+    markdown: &Entity<markdown::Markdown>,
+    lines: usize,
+    hx: &HarnessTheme,
+    cx: &App,
+) -> gpui::Stateful<gpui::Div> {
     div()
+        .id(id.into())
         .max_h(px(lines as f32 * EDITOR_LINE_H + VALUE_BOX_CHROME_H))
-        .overflow_hidden()
+        .overflow_y_scroll()
         .px_2()
         .py_1()
         .rounded_md()
@@ -46,7 +57,102 @@ fn value_box(editor: Entity<Editor>, lines: usize, hx: &HarnessTheme) -> gpui::D
         .border_color(hx.border)
         .bg(hx.bg0)
         .text_xs()
-        .child(editor)
+        .child(record_markdown(markdown, hx, cx))
+}
+
+/// The record's look for formatted text: the review overview's
+/// [`markdown_style`](crate::markdown_preview::markdown_style) at the
+/// record's size, with small headings, lines kept as they were written, and
+/// code in the theme's mono face.
+fn record_markdown_style(hx: &HarnessTheme, cx: &App) -> markdown::MarkdownStyle {
+    let mut style = crate::markdown_preview::markdown_style(hx, cx);
+    style.base_text_style.font_size = px(RECORD_TEXT_PX).into();
+    style.inline_code.color = Some(hx.tx1.into());
+    style.inline_code.font_size = Some(px(RECORD_TEXT_PX).into());
+    style.code_block.text.font_family = Some(hx.font_mono.into());
+    style.code_block.text.font_size = Some(px(RECORD_TEXT_PX).into());
+    style.code_block.padding.left = Some(px(6.0).into());
+    style.code_block.padding.right = Some(px(6.0).into());
+    style.code_block.padding.top = Some(px(4.0).into());
+    style.code_block.padding.bottom = Some(px(4.0).into());
+    style.code_block.corner_radii.top_left = Some(px(4.0).into());
+    style.code_block.corner_radii.top_right = Some(px(4.0).into());
+    style.code_block.corner_radii.bottom_left = Some(px(4.0).into());
+    style.code_block.corner_radii.bottom_right = Some(px(4.0).into());
+    style.code_block.background = Some(hx.bg1.into());
+    // A prompt's or an answer's line breaks are the writer's: keep them.
+    style.soft_break_as_hard_break = true;
+    style.paragraph_spacing = px(6.0);
+    // The renderer's own headings are 1.875 rem and down; the record's stay
+    // near its text.
+    let heading = |size: f32| {
+        Some(gpui::TextStyleRefinement {
+            color: Some(hx.tx0.into()),
+            font_weight: Some(gpui::FontWeight::SEMIBOLD),
+            font_size: Some(px(size).into()),
+            ..Default::default()
+        })
+    };
+    style.heading.margin.top = Some(px(8.0).into());
+    style.heading.margin.bottom = Some(px(4.0).into());
+    style.heading_level_styles = Some(markdown::HeadingLevelStyles {
+        h1: heading(15.0),
+        h2: heading(14.0),
+        h3: heading(13.0),
+        h4: heading(12.0),
+        h5: heading(12.0),
+        h6: heading(12.0),
+    });
+    style
+}
+
+/// `markdown` drawn in the record's look. A link clicked in it opens only
+/// when it is a web page ([`link_opens`]); any other is left alone.
+fn record_markdown(
+    markdown: &Entity<markdown::Markdown>,
+    hx: &HarnessTheme,
+    cx: &App,
+) -> markdown::MarkdownElement {
+    markdown::MarkdownElement::new(markdown.clone(), record_markdown_style(hx, cx)).on_url_click(
+        |url, _, cx| {
+            if link_opens(&url) {
+                cx.open_url(&url);
+            }
+        },
+    )
+}
+
+/// Formatted text of markdown `text`, for a panel or a review value. It
+/// needs no window.
+pub(super) fn new_markdown(text: &str, cx: &mut App) -> Entity<markdown::Markdown> {
+    let text = gpui::SharedString::from(text.to_string());
+    cx.new(|cx| markdown::Markdown::new(text, None, None, cx))
+}
+
+/// Bring `markdown`'s text to `text` when it differs, keeping any selection
+/// in it otherwise.
+pub(super) fn refresh_markdown(markdown: &Entity<markdown::Markdown>, text: &str, cx: &mut App) {
+    if markdown.read(cx).source().as_ref() != text {
+        let text = gpui::SharedString::from(text.to_string());
+        markdown.update(cx, |m, cx| m.reset(text, cx));
+    }
+}
+
+/// A quiet **Copy** `id` that puts `text` on the clipboard: the formatted
+/// text can be selected, but ⌘C does not reach it.
+fn copy_button(
+    id: impl Into<gpui::SharedString>,
+    text: String,
+    hx: &HarnessTheme,
+    cx: &mut Context<HarnessWorkspace>,
+) -> gpui::Stateful<gpui::Div> {
+    quiet_button(id, "Copy", true, false, hx)
+        .tooltip(tip("Copy this text"))
+        .on_click(cx.listener(move |ws, _, _, cx| {
+            cx.write_to_clipboard(gpui::ClipboardItem::new_string(text.clone()));
+            ws.set_note("copied".to_string());
+            cx.notify();
+        }))
 }
 
 /// One of the record's cards, in the look of the app's dialogs.
@@ -124,13 +230,18 @@ fn part_tab(
         .child(label)
 }
 
-/// The one panel under an attempt's tabs, around the selected part's
+/// The one panel `id` under an attempt's tabs, around the selected part's
 /// `content`: darker than its card, and tall enough for
 /// [`EXPANDED_MAX_LINES`] lines before the content scrolls.
-fn tab_panel(content: impl IntoElement, hx: &HarnessTheme) -> gpui::Div {
+fn tab_panel(
+    id: impl Into<gpui::SharedString>,
+    content: impl IntoElement,
+    hx: &HarnessTheme,
+) -> gpui::Stateful<gpui::Div> {
     div()
+        .id(id.into())
         .max_h(px(EXPANDED_MAX_LINES as f32 * EDITOR_LINE_H + 2.0 * PANEL_PAD + 2.0))
-        .overflow_hidden()
+        .overflow_y_scroll()
         .p(px(PANEL_PAD))
         .rounded_lg()
         .border_1()
@@ -140,9 +251,9 @@ fn tab_panel(content: impl IntoElement, hx: &HarnessTheme) -> gpui::Div {
         .child(content)
 }
 
-/// The text of part `part` of attempt `index` of run `e`, for its panel; the
-/// prompt is read from its kept copy (under `tasks_root`). `None` when there
-/// is no such attempt.
+/// The formatted text of part `part` of attempt `index` of run `e`, for
+/// its panel; the prompt is read from its kept copy (under `tasks_root`).
+/// `None` when there is no such attempt.
 fn part_text(
     tasks_root: &std::path::Path,
     e: &BoardEntry,
@@ -152,56 +263,34 @@ fn part_text(
     let a = e.run.attempts.get(index)?;
     Some(match part {
         Expand::Prompt => kept_prompt(&::factory::runs_dir(tasks_root, &e.task_slug), &e.run.id, a),
-        Expand::Inputs => inputs_text(a),
-        Expand::Result => result_text(&e.run, index),
+        Expand::Inputs => inputs_markdown(&e.run, index),
+        Expand::Result => result_markdown(&e.run, index),
     })
 }
 
-/// A read-only, wrapping box of `text` for a tab's panel.
-fn part_editor(text: String, window: &mut Window, cx: &mut App) -> Entity<Editor> {
-    cx.new(|cx| {
-        let mut e = Editor::auto_height(1, EXPANDED_MAX_LINES, window, cx);
-        e.set_read_only(true);
-        e.set_soft_wrap();
-        e.set_text(text, window, cx);
-        e
-    })
-}
-
-/// Bring `editor`'s text to `text` when it differs, keeping any selection
-/// in it otherwise.
-fn refresh_editor(editor: &Entity<Editor>, text: String, cx: &mut App) {
-    if editor.read(cx).text(cx) != text
-        && let Some(buffer) = editor.read(cx).buffer().read(cx).as_singleton()
-    {
-        buffer.update(cx, |b, cx| {
-            b.set_text(text, cx);
-        });
-    }
-}
-
-/// The prompt tab's panel content: the kept prompt, read when the tab was
-/// selected.
-fn prompt_content(editor: &Entity<Editor>) -> AnyElement {
-    editor.clone().into_any_element()
-}
-
-/// The inputs tab's panel content: attempt `a`'s inputs, kept current.
-fn inputs_content(editor: &Entity<Editor>, a: &StageAttempt, cx: &mut App) -> AnyElement {
-    refresh_editor(editor, inputs_text(a), cx);
-    editor.clone().into_any_element()
-}
-
-/// The result tab's panel content: what attempt `index` of `run` returned,
-/// kept current (a result arrives as the run goes on).
-fn result_content(
-    editor: &Entity<Editor>,
+/// The selected part's panel content, `markdown`, kept current (inputs and a
+/// result arrive as the run goes on; the prompt was read when its tab was
+/// selected), and the plain text its Copy copies.
+fn part_content(
+    markdown: &Entity<markdown::Markdown>,
+    part: Expand,
     run: &::factory::Run,
     index: usize,
+    hx: &HarnessTheme,
     cx: &mut App,
-) -> AnyElement {
-    refresh_editor(editor, result_text(run, index), cx);
-    editor.clone().into_any_element()
+) -> (AnyElement, String) {
+    let raw = match part {
+        Expand::Prompt => markdown.read(cx).source().to_string(),
+        Expand::Inputs => {
+            refresh_markdown(markdown, &inputs_markdown(run, index), cx);
+            inputs_text(&run.attempts[index])
+        }
+        Expand::Result => {
+            refresh_markdown(markdown, &result_markdown(run, index), cx);
+            result_text(run, index)
+        }
+    };
+    (record_markdown(markdown, hx, cx).into_any_element(), raw)
 }
 
 impl HarnessWorkspace {
@@ -377,9 +466,9 @@ impl HarnessWorkspace {
             let on = selected.is_some_and(|(p, _)| *p == part);
             part_tab(id(label), label, true, on, hx)
                 .aria_selected(on)
-                .on_click(cx.listener(move |ws, _, window, cx| {
-                    ws.toggle_factory_expand(index, part, window, cx)
-                }))
+                .on_click(
+                    cx.listener(move |ws, _, _, cx| ws.toggle_factory_expand(index, part, cx)),
+                )
         };
         let prompt_tab = if view.kept_prompts.contains(&index) {
             tab(Expand::Prompt, "Prompt", cx)
@@ -446,6 +535,17 @@ impl HarnessWorkspace {
                     .children(glyph)
                     .child(activity_text(act))
             });
+        let (panel, copy) = match selected {
+            Some((part, markdown)) => {
+                let (content, raw) = part_content(markdown, *part, run, index, hx, cx);
+                let copy = copy_button(id("copy"), raw, hx, cx);
+                // Keyed on the text's entity, made afresh for each tab picked,
+                // so a new tab or run does not open at the old one's scroll.
+                let panel_id = id(&format!("panel-{}", markdown.entity_id().as_u64()));
+                (Some(tab_panel(panel_id, content, hx).mt_1()), Some(copy))
+            }
+            None => (None, None),
+        };
         let strip = div()
             .flex()
             .items_center()
@@ -456,15 +556,7 @@ impl HarnessWorkspace {
             .child(tab(Expand::Inputs, "Inputs", cx))
             .child(tab(Expand::Result, "Result", cx))
             .child(div().flex_1())
-            .children(tab_button);
-        let panel = selected.map(|(part, editor)| {
-            let content = match part {
-                Expand::Prompt => prompt_content(editor),
-                Expand::Inputs => inputs_content(editor, a, cx),
-                Expand::Result => result_content(editor, run, index, cx),
-            };
-            tab_panel(content, hx).mt_1()
-        });
+            .child(div().flex().flex_none().gap_1().children(copy).children(tab_button));
         let exchanges = a.exchanges.iter().map(|x| {
             div()
                 .flex()
@@ -604,8 +696,9 @@ impl HarnessWorkspace {
     }
 
     /// What to review before approving run `e`'s stage: the heading, what
-    /// each button does, every output with its value in a read-only box
-    /// (and an Open button for a file), and when the run moves on.
+    /// each button does, every output with its value as formatted text (a
+    /// Copy button for its raw text, and an Open button for a file), and
+    /// when the run moves on.
     fn render_factory_review(
         &self,
         view: &FactoryView,
@@ -635,18 +728,25 @@ impl HarnessWorkspace {
                     ws.open_factory_review_file(&task_id, &worktree_id, &path, window, cx)
                 }))
             });
-            let value = match review.editors.get(i).cloned().flatten() {
-                Some(editor) => value_box(editor, REVIEW_MAX_LINES, hx),
+            let copy = item.value.clone().map(|raw| {
+                copy_button(format!("factory-review-copy-{i}"), raw, hx, cx)
+            });
+            let value = match review.values.get(i).cloned().flatten() {
+                Some(markdown) => value_box(
+                    format!("factory-review-value-{i}-{}", markdown.entity_id().as_u64()),
+                    &markdown,
+                    REVIEW_MAX_LINES,
+                    hx,
+                    cx,
+                )
+                .into_any_element(),
                 None => div()
                     .px_2()
                     .py_1()
                     .text_xs()
                     .text_color(hx.tx2)
-                    .child(if item.value.is_some() {
-                        "…"
-                    } else {
-                        "not given"
-                    }),
+                    .child("not given")
+                    .into_any_element(),
             };
             div()
                 .flex()
@@ -672,6 +772,7 @@ impl HarnessWorkspace {
                                 .text_color(hx.tx2)
                                 .child(item.description.clone()),
                         )
+                        .children(copy)
                         .children(open),
                 )
                 .child(value)
@@ -906,7 +1007,6 @@ impl HarnessWorkspace {
         &mut self,
         index: usize,
         part: Expand,
-        window: &mut Window,
         cx: &mut Context<Self>,
     ) {
         let tasks_root = self.data_dir.join("tasks");
@@ -914,7 +1014,7 @@ impl HarnessWorkspace {
             return;
         };
         let current = view.expanded.get(&index).map(|(p, _)| *p);
-        let editor = match next_tab(current, part) {
+        let tab = match next_tab(current, part) {
             None => None,
             Some(part) => {
                 let Some(text) = view
@@ -925,13 +1025,13 @@ impl HarnessWorkspace {
                 else {
                     return;
                 };
-                Some((part, part_editor(text, window, cx)))
+                Some((part, new_markdown(&text, cx)))
             }
         };
         let Some(view) = self.factory_view.as_mut() else {
             return;
         };
-        match editor {
+        match tab {
             Some(tab) => {
                 view.expanded.insert(index, tab);
             }
@@ -949,10 +1049,8 @@ impl HarnessWorkspace {
     /// prompt; none for the others. Choosing another run or stage closes
     /// every tab; the default is then given once, as soon as the newest
     /// attempt has something to show (it may not have started, or kept its
-    /// prompt, yet), unless a tab was picked or closed by hand first. With
-    /// no `window` to make the panel's box in, it is given as soon as the
-    /// current update is over.
-    pub(super) fn sync_factory_tabs(&mut self, window: Option<&mut Window>, cx: &mut App) {
+    /// prompt, yet), unless a tab was picked or closed by hand first.
+    pub(super) fn sync_factory_tabs(&mut self, cx: &mut App) {
         let tasks_root = self.data_dir.join("tasks");
         let Some(view) = &self.factory_view else {
             return;
@@ -981,20 +1079,16 @@ impl HarnessWorkspace {
         let Some((index, part)) = tab else {
             return;
         };
-        let Some(window) = window else {
-            defer_factory_sync(cx);
-            return;
-        };
         let Some(text) = board_entry(&self.factory_board, &key.0)
             .and_then(|e| part_text(&tasks_root, e, index, part))
         else {
             return;
         };
-        let editor = part_editor(text, window, cx);
+        let markdown = new_markdown(&text, cx);
         let Some(view) = self.factory_view.as_mut() else {
             return;
         };
-        view.expanded.insert(index, (part, editor));
+        view.expanded.insert(index, (part, markdown));
         view.tabs_defaulted = true;
     }
 
