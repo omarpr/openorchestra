@@ -13,6 +13,7 @@ mod dialogs;
 mod diff;
 mod diff_edit;
 mod factory_graph;
+mod factory_list;
 mod factory_record;
 pub(crate) mod factory_view;
 mod new_task;

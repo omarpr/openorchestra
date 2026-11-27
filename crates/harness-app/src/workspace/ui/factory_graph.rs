@@ -31,13 +31,16 @@ pub(crate) struct EdgePath {
     pub label: Option<&'static str>,
 }
 
-/// A stage box at 1.0 scale.
+/// A stage box at 1.0 scale: room for its three lines of text (stage name,
+/// worker, status) and a 2 px border.
 const BOX_W: f32 = 100.0;
-const BOX_H: f32 = 44.0;
+const BOX_H: f32 = 50.0;
 const COL_GAP: f32 = 50.0;
 const ROW_GAP: f32 = 30.0;
 /// Below this the boxes are too small to read: the graph scrolls instead.
 const MIN_SCALE: f32 = 0.8;
+/// Above this the graph stops growing to fill a wide pane.
+const MAX_SCALE: f32 = 1.6;
 /// Room around the whole graph.
 const PAD: f32 = 10.0;
 /// How far a self-loop rises above its box.
@@ -73,9 +76,10 @@ struct Planned {
 }
 
 /// The graph of `l` with `taken` (the run's path, as `Run::path` pairs)
-/// marked, fitted to `width`: scaled down to fit but not below
-/// [`MIN_SCALE`], never up. A taken pair the layout has no route for is
-/// drawn dashed; one naming a stage with no box is left out.
+/// marked, fitted to `width`: scaled to fill it, but not below
+/// [`MIN_SCALE`] (it scrolls instead) nor above [`MAX_SCALE`]. A taken
+/// pair the layout has no route for is drawn dashed; one naming a stage
+/// with no box is left out.
 pub(crate) fn graph_geometry(l: &Layout, taken: &[(String, String)], width: Pixels) -> GraphGeometry {
     let cell = |stage: &str| {
         l.nodes
@@ -149,7 +153,7 @@ pub(crate) fn graph_geometry(l: &Layout, taken: &[(String, String)], width: Pixe
     let top = PAD + loop_room + above as f32 * LANE;
     let boxes_bottom = top + rows * BOX_H + (rows - 1.0) * ROW_GAP;
     let natural_w = 2.0 * PAD + columns * BOX_W + (columns - 1.0) * COL_GAP;
-    let s = (f32::from(width) / natural_w).clamp(MIN_SCALE, 1.0);
+    let s = (f32::from(width) / natural_w).clamp(MIN_SCALE, MAX_SCALE);
 
     let origin = |stage: &str| {
         let (col, row) = cell(stage).expect("every node has a cell");
@@ -261,7 +265,8 @@ impl GraphGeometry {
         size(w + pad, h + pad)
     }
 
-    /// The scale the graph is drawn at: 1.0, or less to fit.
+    /// The scale the graph is drawn at, between [`MIN_SCALE`] and
+    /// [`MAX_SCALE`].
     pub(crate) fn scale(&self) -> f32 {
         self.boxes
             .first()
@@ -396,6 +401,7 @@ mod tests {
             pair("implement", "handoff"),
         ];
         let g = graph_geometry(&builtin_layout(), &taken, px(700.0));
+        assert!(g.scale() > 1.0, "a pane wider than the graph scales it up");
         let names: Vec<&str> = g.boxes.iter().map(|(n, _)| n.as_str()).collect();
         assert_eq!(names, ["triage", "spec", "implement", "handoff"]);
         for w in g.boxes.windows(2) {
@@ -415,6 +421,14 @@ mod tests {
         let size = g.size();
         assert!(size.width <= px(700.0));
         assert!(g.boxes.iter().all(|(_, b)| b.right() <= size.width));
+    }
+
+    #[test]
+    fn graph_scales_up_to_fill_a_wide_pane() {
+        let g = graph_geometry(&builtin_layout(), &[], px(1400.0));
+        assert!((g.scale() - 1.6).abs() < 1e-6);
+        assert_eq!(g.boxes[0].1.size.width, px(160.0));
+        assert!(g.size().width < px(1400.0), "it stops growing at 1.6");
     }
 
     #[test]

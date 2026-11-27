@@ -1,9 +1,9 @@
-//! The stage record under a run's graph in the Factory view: the open
-//! stage's attempts, newest first, with their times, corrections, nudges,
-//! outcome and exchanges; each attempt's prompt, inputs and result
-//! expandable in place as selectable text; its tab; and, for the stage the
-//! run stopped at, the controls that move it on, with the stage's open
-//! questions to answer.
+//! The stage record under a run's graph in the Factory view, in cards: for
+//! the stage awaiting approval, what to review and its open questions to
+//! answer; the open stage's attempts, newest first, with their times,
+//! corrections, nudges, outcome and exchanges, each attempt's prompt,
+//! inputs and result expandable in place as selectable text, and its tab;
+//! and, for the stage the run stopped at, the controls that move it on.
 
 use ::factory::{Blueprint, RunState, StageAttempt};
 
@@ -42,6 +42,49 @@ fn value_box(editor: Entity<Editor>, lines: usize, hx: &HarnessTheme) -> gpui::D
         .bg(hx.bg0)
         .text_xs()
         .child(editor)
+}
+
+/// One of the record's cards, in the look of the app's dialogs.
+fn card(hx: &HarnessTheme) -> gpui::Div {
+    div()
+        .flex()
+        .flex_col()
+        .flex_none()
+        .gap_1p5()
+        .p_3()
+        .rounded_lg()
+        .border_1()
+        .border_color(hx.border)
+        .bg(hx.bg1)
+}
+
+/// An attempt's small, quiet button: no border, a fill on hover, and on
+/// `open` (its part is expanded). A disabled one is dimmed; the caller
+/// leaves its click out.
+fn quiet_button(
+    id: impl Into<gpui::SharedString>,
+    label: impl Into<gpui::SharedString>,
+    enabled: bool,
+    open: bool,
+    hx: &HarnessTheme,
+) -> gpui::Stateful<gpui::Div> {
+    let label = label.into();
+    div()
+        .id(id.into())
+        .role(gpui::Role::Button)
+        .aria_label(label.clone())
+        .flex_none()
+        .px_1p5()
+        .py_0p5()
+        .rounded_md()
+        .text_xs()
+        .text_color(if enabled { hx.tx1 } else { hx.tx2 })
+        .when(open, |d| d.bg(hx.surface).text_color(hx.tx0))
+        .when(enabled, |d| {
+            let (hover, text) = (hx.surface_hover, hx.tx0);
+            d.cursor_pointer().hover(move |h| h.bg(hover).text_color(text))
+        })
+        .child(label)
 }
 
 fn counted(n: u32, what: &str) -> String {
@@ -120,33 +163,52 @@ impl HarnessWorkspace {
         .flatten()
         .map(|answer| {
             div()
+                .pb_2()
                 .text_xs()
                 .text_color(hx.tx1)
                 .child(format!("answer: {answer}"))
         });
-        let rows = indexes
+        // The controls and the review are for the stage the run stopped at,
+        // while this instance can act on it.
+        let action = self.factory_row_action(e);
+        let stopped_here = action != RowAction::None && run_stage(run) == stage;
+        let review = (stopped_here
+            && matches!(run.state, RunState::AwaitingApproval { .. })
+            && matches!(action, RowAction::Approve | RowAction::Review))
+        .then(|| self.render_factory_review(view, e, hx, cx))
+        .flatten();
+        let controls = stopped_here
+            .then(|| self.render_factory_controls(view, e, action, hx, cx))
+            .flatten();
+        let rows: Vec<AnyElement> = indexes
             .iter()
-            .map(|&i| self.render_factory_attempt(view, e, i, hx, cx));
+            .enumerate()
+            .map(|(k, &i)| self.render_factory_attempt(view, e, i, k == 0, hx, cx))
+            .collect();
+        let attempts_card = (!rows.is_empty() || answer.is_some())
+            .then(|| card(hx).gap_0().children(answer).children(rows));
         div()
             .flex()
             .flex_col()
-            .gap_1()
-            .px_3()
-            .py_2()
+            .flex_none()
+            .gap_3()
+            .p_3()
             .child(header)
-            .children(answer)
-            .children(rows)
-            .children(self.render_factory_controls(view, e, &stage, hx, cx))
+            .children(review.map(|r| card(hx).child(r)))
+            .children(attempts_card)
+            .children(controls.map(|c| card(hx).child(c)))
             .into_any_element()
     }
 
-    /// Attempt `index` of run `e`: one line of facts and buttons, its
-    /// exchanges, and the parts expanded under it.
+    /// Attempt `index` of run `e`: a line of facts, a line of buttons, its
+    /// exchanges, and the parts expanded under it. The `first` in its card
+    /// has no rule above it.
     fn render_factory_attempt(
         &self,
         view: &FactoryView,
         e: &BoardEntry,
         index: usize,
+        first: bool,
         hx: &HarnessTheme,
         cx: &mut Context<Self>,
     ) -> AnyElement {
@@ -188,20 +250,19 @@ impl HarnessWorkspace {
             match open {
                 Some(worktree_id) => {
                     let task_id = e.task_id.clone();
-                    fv_button(id("tab"), "Tab", false, true, hx)
+                    quiet_button(id("tab"), "Tab", true, false, hx)
                         .tooltip(tip("Show this attempt's tab"))
                         .on_click(cx.listener(move |ws, _, window, cx| {
                             ws.open_factory_attempt_tab(&task_id, &worktree_id, tab_id, window, cx)
                         }))
                 }
-                None => fv_button(id("tab"), "tab closed", false, false, hx),
+                None => quiet_button(id("tab"), "tab closed", false, false, hx),
             }
         });
         let toggle = |part: Expand, label: &'static str, cx: &mut Context<Self>| {
             let open = view.expanded.contains_key(&(index, part));
-            fv_button(id(label), label, false, true, hx)
+            quiet_button(id(label), label, true, open, hx)
                 .aria_expanded(open)
-                .when(open, |d| d.bg(hx.surface))
                 .on_click(cx.listener(move |ws, _, window, cx| {
                     ws.toggle_factory_expand(index, part, window, cx)
                 }))
@@ -209,24 +270,37 @@ impl HarnessWorkspace {
         let prompt_button = if view.kept_prompts.contains(&index) {
             toggle(Expand::Prompt, "Prompt", cx)
         } else {
-            fv_button(id("prompt"), "prompt not kept", false, false, hx)
+            quiet_button(id("prompt"), "prompt not kept", false, false, hx)
         };
-        let line = div()
+        let dot = || div().text_color(hx.tx2).child("·");
+        let facts = div()
             .flex()
             .flex_wrap()
             .items_center()
             .gap_x_2()
             .gap_y_1()
             .text_xs()
-            .child(div().text_color(hx.tx0).child(format!("#{}", a.attempt)))
-            .child(div().text_color(hx.tx2).child(times))
+            .child(
+                div()
+                    .font_weight(gpui::FontWeight::SEMIBOLD)
+                    .text_color(hx.tx0)
+                    .child(format!("#{}", a.attempt)),
+            )
+            .child(div().text_color(hx.tx1).child(times))
+            .child(dot())
             .child(div().text_color(hx.tx2).child(format!(
                 "{} · {}",
                 counted(a.corrections, "correction"),
                 counted(a.nudges, "nudge")
             )))
-            .child(div().text_color(outcome_color).child(outcome))
-            .child(div().flex_1())
+            .child(dot())
+            .child(div().text_color(outcome_color).child(outcome));
+        let buttons = div()
+            .flex()
+            .flex_wrap()
+            .items_center()
+            .gap_1()
+            .ml(px(-6.0))
             .children(tab_button)
             .child(prompt_button)
             .child(toggle(Expand::Inputs, "Inputs", cx))
@@ -281,31 +355,27 @@ impl HarnessWorkspace {
             .flex()
             .flex_col()
             .gap_1()
-            .py_1p5()
-            .border_b_1()
-            .border_color(hx.border)
-            .child(line)
+            .when(!first, |d| d.mt_2().pt_2().border_t_1().border_color(hx.border))
+            .child(facts)
+            .child(buttons)
             .children(exchanges)
             .children(review_answers)
             .children(parts)
             .into_any_element()
     }
 
-    /// The controls of the stage run `e` stopped at, when `stage` is it and
-    /// the run can be acted on here: feedback and Approve for an approval,
-    /// the answer box for a question, Retry for a stall or a failure.
+    /// The controls of the stage run `e` stopped at, for its `action` (not
+    /// `None`; the caller checks the record is that stage's): feedback and
+    /// Approve for an approval, the answer box for a question, Retry for a
+    /// stall or a failure.
     fn render_factory_controls(
         &self,
         view: &FactoryView,
         e: &BoardEntry,
-        stage: &str,
+        action: RowAction,
         hx: &HarnessTheme,
         cx: &mut Context<Self>,
     ) -> Option<AnyElement> {
-        let action = self.factory_row_action(e);
-        if action == RowAction::None || run_stage(&e.run) != stage {
-            return None;
-        }
         let run_id = e.run.id.clone();
         let box_for = |label: &'static str, editor: &Entity<Editor>, cx: &mut Context<Self>| {
             super::new_task::task_input(label, editor, true, None, hx, cx)
@@ -356,7 +426,6 @@ impl HarnessWorkspace {
                     .flex()
                     .flex_col()
                     .gap_1p5()
-                    .children(self.render_factory_review(view, e, hx, cx))
                     .child(box_for("Feedback", &view.feedback, cx))
                     .child(row)
             }
@@ -391,7 +460,7 @@ impl HarnessWorkspace {
             }
             _ => return None,
         };
-        Some(div().pt_2().child(controls).into_any_element())
+        Some(controls.into_any_element())
     }
 
     /// What to review before approving run `e`'s stage: the heading, what

@@ -1,0 +1,379 @@
+//! The Factory view's run list: every factory run, grouped under
+//! `NEEDS YOU (n)`-style headers, one row each with a state dot, the task,
+//! its one line, its time and its action.
+
+use ::factory::{Run, RunState};
+
+use super::super::*;
+use super::factory_view::{FactoryView, RETRY_TIP, fv_button, now_secs};
+use crate::workspace::factory::triage_answer;
+use crate::workspace::factory_board::{
+    BoardEntry, Group, RowAction, display_stamp, elapsed_text, group_header, group_of, grouped,
+    local_offset_secs, pr_number, pr_url, row_line,
+};
+
+/// A row's state dot.
+const DOT: f32 = 8.0;
+/// The gap between the dot and the text beside it.
+const DOT_GAP: f32 = 8.0;
+
+/// The colour of `group`: its row's dot and the run header's state pill.
+pub(super) fn group_color(group: Group, hx: &HarnessTheme) -> Rgba {
+    match group {
+        Group::NeedsYou => hx.amber,
+        Group::Running => hx.accent,
+        Group::Failed => hx.red,
+        Group::Done => hx.green,
+    }
+}
+
+/// The run header's state pill.
+pub(super) fn group_label(group: Group) -> &'static str {
+    match group {
+        Group::NeedsYou => "Needs you",
+        Group::Running => "Running",
+        Group::Failed => "Failed",
+        Group::Done => "Done",
+    }
+}
+
+/// A row's time: how long the run has been going while it runs, else when
+/// its last attempt finished (when it started, if that attempt has not).
+fn row_time(run: &Run, now_secs: u64, offset_secs: i32) -> String {
+    if matches!(run.state, RunState::Running { .. }) {
+        return run
+            .created_at
+            .trim()
+            .parse::<u64>()
+            .map(|s| elapsed_text(now_secs.saturating_sub(s)))
+            .unwrap_or_default();
+    }
+    let stamp = run
+        .attempts
+        .last()
+        .and_then(|a| a.finished_at.as_deref())
+        .unwrap_or(&run.created_at);
+    display_stamp(stamp, now_secs, offset_secs)
+}
+
+impl HarnessWorkspace {
+    /// The run list: every run, grouped under `NEEDS YOU (n)`-style headers.
+    pub(super) fn render_factory_list(
+        &self,
+        view: &FactoryView,
+        hx: &HarnessTheme,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let running = self
+            .factory_board
+            .iter()
+            .filter(|e| group_of(&e.run) == Group::Running)
+            .count();
+        let (now, offset) = (now_secs(), local_offset_secs());
+        let mut list = div()
+            .id("factory-list")
+            .flex()
+            .flex_col()
+            .flex_1()
+            .min_h_0()
+            .overflow_y_scroll()
+            .px_1()
+            .pb_2();
+        for (group, rows) in grouped(&self.factory_board) {
+            list = list.child(
+                div()
+                    .flex_none()
+                    .px_2()
+                    .pt_3()
+                    .pb_1()
+                    .text_xs()
+                    .text_color(hx.tx2)
+                    .child(group_header(group, rows.len())),
+            );
+            for e in rows {
+                list = list.child(self.render_factory_row(view, e, now, offset, hx, cx));
+            }
+        }
+        div()
+            .flex()
+            .flex_col()
+            .size_full()
+            .min_h_0()
+            .child(
+                div()
+                    .flex()
+                    .flex_none()
+                    .items_center()
+                    .gap_2()
+                    .h(px(34.0))
+                    .px_3()
+                    .child(
+                        div()
+                            .flex_1()
+                            .text_xs()
+                            .font_weight(gpui::FontWeight::SEMIBOLD)
+                            .text_color(hx.tx1)
+                            .child("FACTORY"),
+                    )
+                    .when(running > 0, |d| {
+                        d.child(
+                            div()
+                                .text_xs()
+                                .text_color(hx.tx2)
+                                .child(format!("{running} running")),
+                        )
+                    }),
+            )
+            .child(list)
+            .into_any_element()
+    }
+
+    /// One run's row: its state dot, its task and time, its one line, a
+    /// note when it cannot be acted on here, and its action. Clicking the
+    /// row chooses the run; the action and the PR link act without choosing
+    /// it.
+    fn render_factory_row(
+        &self,
+        view: &FactoryView,
+        e: &BoardEntry,
+        now: u64,
+        offset: i32,
+        hx: &HarnessTheme,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let run_id = e.run.id.clone();
+        let selected = view.chosen.as_deref() == Some(run_id.as_str());
+        let group = group_of(&e.run);
+        let color = match group {
+            Group::NeedsYou => hx.amber,
+            Group::Running => hx.accent,
+            Group::Failed => hx.red,
+            Group::Done => hx.tx2,
+        };
+        let text = row_line(&e.run, now);
+        let completed = matches!(e.run.state, RunState::Completed);
+        let indent = px(DOT + DOT_GAP);
+        let line = div()
+            .id(gpui::SharedString::from(format!("factory-row-line-{run_id}")))
+            .min_w_0()
+            .pl(indent)
+            .text_xs()
+            .text_color(color)
+            .truncate();
+        let pr = pr_url(&e.run).filter(|_| completed);
+        let line = match pr {
+            Some(url) => {
+                let label = match pr_number(&url) {
+                    Some(n) => format!("Open PR #{n} in the browser"),
+                    None => "Open the PR in the browser".to_string(),
+                };
+                let accent = hx.accent;
+                line.role(gpui::Role::Link)
+                    .aria_label(label)
+                    .cursor_pointer()
+                    .hover(move |d| d.text_color(accent))
+                    .tooltip(tip(url.clone()))
+                    .on_click(move |_, _, cx| {
+                        cx.open_url(&url);
+                        cx.stop_propagation();
+                    })
+            }
+            None => match triage_answer(&e.run).filter(|_| completed) {
+                Some(answer) => line.tooltip(tip(answer)),
+                None => line.tooltip(tip(text.clone())),
+            },
+        }
+        .child(text);
+        let note = if self.factory_run_elsewhere(&run_id) {
+            Some("(another openOrchestra instance is running it)")
+        } else if !e.newest && !completed {
+            Some("replaced by a later run")
+        } else {
+            None
+        };
+        let failed = matches!(e.run.state, RunState::Failed { .. });
+        let id = |what: &str| gpui::SharedString::from(format!("factory-row-{what}-{run_id}"));
+        let act_id = run_id.clone();
+        let action = match self.factory_row_action(e) {
+            RowAction::None => None,
+            RowAction::Approve => Some(fv_button(id("approve"), "Approve", true, true, hx).on_click(
+                cx.listener(move |ws, _, window, cx| {
+                    cx.stop_propagation();
+                    ws.factory_approve_from_view(&act_id, window, cx);
+                }),
+            )),
+            // The questions are answered in the record, so this shows it.
+            RowAction::Review => Some(fv_button(id("review"), "Review", true, true, hx).on_click(
+                cx.listener(move |ws, _, window, cx| {
+                    cx.stop_propagation();
+                    ws.open_factory_review(&act_id, window, cx);
+                }),
+            )),
+            RowAction::Retry => Some(
+                fv_button(id("retry"), "Retry", false, true, hx)
+                    .when(failed, |d| d.tooltip(tip(RETRY_TIP)))
+                    .on_click(cx.listener(move |ws, _, window, cx| {
+                        cx.stop_propagation();
+                        ws.factory_retry(&act_id, window, cx);
+                    })),
+            ),
+            // The answer goes in the record's box, so this shows the run
+            // with the box focused.
+            RowAction::Answer => Some(fv_button(id("answer"), "Answer", true, true, hx).on_click(
+                cx.listener(move |ws, _, window, cx| {
+                    cx.stop_propagation();
+                    ws.open_factory_view(Some(&act_id), true, window, cx);
+                }),
+            )),
+        };
+        let choose_id = run_id.clone();
+        // Hover over the selected row keeps an accent fill: a neutral one
+        // would hide the selection just after a click (see `row_hover_bg`).
+        let hover = if selected {
+            row_hover_bg(hx, true)
+        } else {
+            hx.surface_hover
+        };
+        div()
+            .id(gpui::SharedString::from(format!("factory-row-{run_id}")))
+            .flex()
+            .flex_none()
+            .items_center()
+            .gap_2()
+            .pl(px(6.0))
+            .pr_2()
+            .py(px(10.0))
+            .rounded_md()
+            // Every row has the border, so selecting one moves nothing.
+            .border_l(px(2.0))
+            .border_color(if selected {
+                hx.accent
+            } else {
+                gpui::transparent_black().into()
+            })
+            .cursor_pointer()
+            .when(selected, |d| d.bg(selected_row_bg(hx)))
+            .hover(move |d| d.bg(hover))
+            .on_click(cx.listener(move |ws, _, window, cx| ws.choose_factory_run(&choose_id, window, cx)))
+            .child(
+                div()
+                    .flex()
+                    .flex_col()
+                    .flex_1()
+                    .min_w_0()
+                    .gap_0p5()
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .gap(px(DOT_GAP))
+                            .min_w_0()
+                            .child(
+                                div()
+                                    .flex_none()
+                                    .size(px(DOT))
+                                    .rounded_full()
+                                    .bg(group_color(group, hx)),
+                            )
+                            .child(
+                                div()
+                                    .flex_1()
+                                    .min_w_0()
+                                    .text_sm()
+                                    .font_weight(gpui::FontWeight::SEMIBOLD)
+                                    .text_color(hx.tx0)
+                                    .truncate()
+                                    .child(e.task_name.clone()),
+                            )
+                            .child(
+                                div()
+                                    .flex_none()
+                                    .text_xs()
+                                    .text_color(hx.tx2)
+                                    .child(row_time(&e.run, now, offset)),
+                            ),
+                    )
+                    .child(line)
+                    .children(note.map(|note| {
+                        div()
+                            .pl(indent)
+                            .text_xs()
+                            .text_color(hx.tx2)
+                            .truncate()
+                            .child(note)
+                    })),
+            )
+            .children(action)
+            .into_any_element()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use ::factory::StageAttempt;
+    use std::collections::BTreeMap;
+
+    fn run(created: &str, state: RunState, finished: &[Option<&str>]) -> Run {
+        Run {
+            id: "r".into(),
+            task_id: "t".into(),
+            request: "r".into(),
+            blueprint: "b".into(),
+            created_at: created.into(),
+            state,
+            attempts: finished
+                .iter()
+                .map(|f| StageAttempt {
+                    stage: "spec".into(),
+                    attempt: 1,
+                    started_at: created.into(),
+                    finished_at: f.map(str::to_string),
+                    inputs: BTreeMap::new(),
+                    result: None,
+                    corrections: 0,
+                    nudges: 0,
+                    tab_id: None,
+                    exchanges: Vec::new(),
+                    review_answers: Vec::new(),
+                })
+                .collect(),
+            pending_note: None,
+            approvals: BTreeMap::new(),
+            snapshot_late: false,
+        }
+    }
+
+    const NOW: u64 = 1_800_000_000;
+
+    #[test]
+    fn a_running_row_shows_how_long_the_run_has_gone() {
+        let started = (NOW - 125).to_string();
+        let r = run(&started, RunState::Running { stage: "spec".into() }, &[None]);
+        assert_eq!(row_time(&r, NOW, 0), "2m");
+    }
+
+    #[test]
+    fn a_stopped_row_shows_when_its_last_attempt_finished() {
+        let finished = (NOW - 600).to_string();
+        let r = run(
+            &(NOW - 3600).to_string(),
+            RunState::AwaitingApproval { stage: "spec".into() },
+            &[Some("1"), Some(finished.as_str())],
+        );
+        assert_eq!(row_time(&r, NOW, 0), display_stamp(&finished, NOW, 0));
+    }
+
+    #[test]
+    fn an_unfinished_last_attempt_falls_back_to_the_run_start() {
+        let created = (NOW - 3600).to_string();
+        let asking = RunState::NeedsYou {
+            stage: "spec".into(),
+            question: "q".into(),
+        };
+        let r = run(&created, asking, &[None]);
+        assert_eq!(row_time(&r, NOW, 0), display_stamp(&created, NOW, 0));
+        let none = run(&created, RunState::Completed, &[]);
+        assert_eq!(row_time(&none, NOW, 0), display_stamp(&created, NOW, 0));
+    }
+}

@@ -8,9 +8,9 @@
 //! The board it shows, every run read from disk, is the workspace's
 //! (`factory_board`), shared with the sidebar's Factory entry so the two
 //! always agree. This file holds the view's state, opening and closing, the
-//! board's refresh, the run list and the run's header and graph; the graph's
-//! geometry and painting are `factory_graph`'s, the stage record under it
-//! `factory_record`'s.
+//! board's refresh and the run's header and graph; the run list is
+//! `factory_list`'s, the graph's geometry and painting `factory_graph`'s,
+//! the stage record under it `factory_record`'s.
 
 use std::collections::{HashMap, HashSet};
 use std::time::Duration;
@@ -19,11 +19,11 @@ use ::factory::{Blueprint, OpenQuestion, ReviewAnswer, RunState, layout, reruns_
 
 use super::super::*;
 use super::factory_graph::{GraphGeometry, graph_geometry, paint_edges, with_loose_stages};
-use crate::workspace::factory::{run_stage, triage_answer};
+use super::factory_list::{group_color, group_label};
+use crate::workspace::factory::run_stage;
 use crate::workspace::factory_board::{
-    ReviewBrief, answers_match, review_brief,
-    BoardEntry, CurrentTone, Group, RowAction, StageMark, factory_summary, group_header, group_of,
-    grouped, load_board, local_offset_secs, pr_number, pr_url, row_action, row_line,
+    BoardEntry, CurrentTone, ReviewBrief, RowAction, StageMark, answers_match, display_stamp,
+    factory_summary, group_of, grouped, load_board, local_offset_secs, review_brief, row_action,
     stage_attempts, stage_mark, stage_status,
 };
 
@@ -37,6 +37,15 @@ const LIST_W: f32 = 250.0;
 
 /// The space around the graph.
 const GRAPH_PAD: f32 = 10.0;
+
+/// The lines of a run's request its header shows until **Show all**.
+const REQUEST_LINES: usize = 3;
+/// The characters of a run's request its header shows until **Show all**:
+/// about three lines of one long paragraph.
+const REQUEST_CHARS: usize = 280;
+/// The height a run's whole request takes in its header before it scrolls:
+/// about twelve lines.
+const REQUEST_EXPANDED_MAX_H: f32 = 240.0;
 
 /// A failed run's Retry tooltip.
 pub(super) const RETRY_TIP: &str =
@@ -153,6 +162,9 @@ pub(crate) struct FactoryView {
     pub(super) review: Option<ReviewView>,
     /// The answers to its open questions, while it waits with some.
     pub(super) answers: Option<ReviewAnswers>,
+    /// The chosen run's whole request shows in its header, not just its
+    /// start.
+    request_expanded: bool,
     /// Runs on the board, not loaded here, whose lease another
     /// openOrchestra instance holds: they get its note and no action.
     locked_elsewhere: HashSet<String>,
@@ -182,7 +194,23 @@ impl FactoryView {
         self.kept_prompts.clear();
         self.review = None;
         self.answers = None;
+        self.request_expanded = false;
     }
+}
+
+/// What a run header shows of `request` until **Show all**: its first
+/// [`REQUEST_LINES`] lines, cut at [`REQUEST_CHARS`] characters, and
+/// whether that leaves some of it out.
+fn request_preview(request: &str) -> (String, bool) {
+    let lines: Vec<&str> = request.trim().lines().collect();
+    let mut longer = lines.len() > REQUEST_LINES;
+    let mut shown = lines[..lines.len().min(REQUEST_LINES)].join("\n");
+    if let Some((cut, _)) = shown.char_indices().nth(REQUEST_CHARS) {
+        shown.truncate(cut);
+        shown = format!("{}…", shown.trim_end());
+        longer = true;
+    }
+    (shown, longer)
 }
 
 /// Empty `editor` without a window (its buffer's text is replaced).
@@ -335,6 +363,7 @@ impl HarnessWorkspace {
                 kept_prompts: HashSet::new(),
                 review: None,
                 answers: None,
+                request_expanded: false,
                 locked_elsewhere: HashSet::new(),
                 focus: cx.focus_handle(),
                 _refresh: refresh,
@@ -662,7 +691,7 @@ impl HarnessWorkspace {
     /// Whether another openOrchestra instance drives run `run_id`: this one
     /// has it loaded without its lease, or found the lease taken when it
     /// last read the board.
-    fn factory_run_elsewhere(&self, run_id: &str) -> bool {
+    pub(super) fn factory_run_elsewhere(&self, run_id: &str) -> bool {
         if self.factory_run_loaded(run_id) {
             return !self.factory_run_held(run_id);
         }
@@ -825,214 +854,6 @@ impl HarnessWorkspace {
             )
     }
 
-    /// The run list: every run, grouped under `NEEDS YOU (n)`-style headers.
-    fn render_factory_list(
-        &self,
-        view: &FactoryView,
-        hx: &HarnessTheme,
-        cx: &mut Context<Self>,
-    ) -> AnyElement {
-        let running = self
-            .factory_board
-            .iter()
-            .filter(|e| group_of(&e.run) == Group::Running)
-            .count();
-        let now = now_secs();
-        let mut list = div()
-            .id("factory-list")
-            .flex()
-            .flex_col()
-            .flex_1()
-            .min_h_0()
-            .overflow_y_scroll()
-            .px_1()
-            .pb_2();
-        for (group, rows) in grouped(&self.factory_board) {
-            list = list.child(
-                div()
-                    .flex_none()
-                    .px_2()
-                    .pt_3()
-                    .pb_1()
-                    .text_xs()
-                    .text_color(hx.tx2)
-                    .child(group_header(group, rows.len())),
-            );
-            for e in rows {
-                list = list.child(self.render_factory_row(view, e, now, hx, cx));
-            }
-        }
-        div()
-            .flex()
-            .flex_col()
-            .size_full()
-            .min_h_0()
-            .child(
-                div()
-                    .flex()
-                    .flex_none()
-                    .items_center()
-                    .gap_2()
-                    .h(px(34.0))
-                    .px_3()
-                    .child(
-                        div()
-                            .flex_1()
-                            .text_xs()
-                            .font_weight(gpui::FontWeight::SEMIBOLD)
-                            .text_color(hx.tx1)
-                            .child("FACTORY"),
-                    )
-                    .when(running > 0, |d| {
-                        d.child(
-                            div()
-                                .text_xs()
-                                .text_color(hx.tx2)
-                                .child(format!("{running} running")),
-                        )
-                    }),
-            )
-            .child(list)
-            .into_any_element()
-    }
-
-    /// One run's row: its task, its one line, a note when it cannot be
-    /// acted on here, and its action. Clicking the row chooses the run; the
-    /// action and the PR link act without choosing it.
-    fn render_factory_row(
-        &self,
-        view: &FactoryView,
-        e: &BoardEntry,
-        now: u64,
-        hx: &HarnessTheme,
-        cx: &mut Context<Self>,
-    ) -> AnyElement {
-        let run_id = e.run.id.clone();
-        let selected = view.chosen.as_deref() == Some(run_id.as_str());
-        let color = match group_of(&e.run) {
-            Group::NeedsYou => hx.amber,
-            Group::Running => hx.accent,
-            Group::Failed => hx.red,
-            Group::Done => hx.tx2,
-        };
-        let text = row_line(&e.run, now);
-        let completed = matches!(e.run.state, RunState::Completed);
-        let line = div()
-            .id(gpui::SharedString::from(format!("factory-row-line-{run_id}")))
-            .min_w_0()
-            .text_xs()
-            .text_color(color)
-            .truncate();
-        let pr = pr_url(&e.run).filter(|_| completed);
-        let line = match pr {
-            Some(url) => {
-                let label = match pr_number(&url) {
-                    Some(n) => format!("Open PR #{n} in the browser"),
-                    None => "Open the PR in the browser".to_string(),
-                };
-                let accent = hx.accent;
-                line.role(gpui::Role::Link)
-                    .aria_label(label)
-                    .cursor_pointer()
-                    .hover(move |d| d.text_color(accent))
-                    .tooltip(tip(url.clone()))
-                    .on_click(move |_, _, cx| {
-                        cx.open_url(&url);
-                        cx.stop_propagation();
-                    })
-            }
-            None => match triage_answer(&e.run).filter(|_| completed) {
-                Some(answer) => line.tooltip(tip(answer)),
-                None => line.tooltip(tip(text.clone())),
-            },
-        }
-        .child(text);
-        let note = if self.factory_run_elsewhere(&run_id) {
-            Some("(another openOrchestra instance is running it)")
-        } else if !e.newest && !completed {
-            Some("replaced by a later run")
-        } else {
-            None
-        };
-        let failed = matches!(e.run.state, RunState::Failed { .. });
-        let id = |what: &str| gpui::SharedString::from(format!("factory-row-{what}-{run_id}"));
-        let act_id = run_id.clone();
-        let action = match self.factory_row_action(e) {
-            RowAction::None => None,
-            RowAction::Approve => Some(fv_button(id("approve"), "Approve", true, true, hx).on_click(
-                cx.listener(move |ws, _, window, cx| {
-                    cx.stop_propagation();
-                    ws.factory_approve_from_view(&act_id, window, cx);
-                }),
-            )),
-            // The questions are answered in the record, so this shows it.
-            RowAction::Review => Some(fv_button(id("review"), "Review", true, true, hx).on_click(
-                cx.listener(move |ws, _, window, cx| {
-                    cx.stop_propagation();
-                    ws.open_factory_review(&act_id, window, cx);
-                }),
-            )),
-            RowAction::Retry => Some(
-                fv_button(id("retry"), "Retry", false, true, hx)
-                    .when(failed, |d| d.tooltip(tip(RETRY_TIP)))
-                    .on_click(cx.listener(move |ws, _, window, cx| {
-                        cx.stop_propagation();
-                        ws.factory_retry(&act_id, window, cx);
-                    })),
-            ),
-            // The answer goes in the record's box, so this shows the run
-            // with the box focused.
-            RowAction::Answer => Some(fv_button(id("answer"), "Answer", true, true, hx).on_click(
-                cx.listener(move |ws, _, window, cx| {
-                    cx.stop_propagation();
-                    ws.open_factory_view(Some(&act_id), true, window, cx);
-                }),
-            )),
-        };
-        let choose_id = run_id.clone();
-        div()
-            .id(gpui::SharedString::from(format!("factory-row-{run_id}")))
-            .flex()
-            .flex_none()
-            .items_center()
-            .gap_2()
-            .px_2()
-            .py_1p5()
-            .rounded_md()
-            .cursor_pointer()
-            .when(selected, |d| d.bg(selected_row_bg(hx)))
-            .hover({
-                let bg = row_hover_bg(hx, selected);
-                move |d| d.bg(bg)
-            })
-            .on_click(cx.listener(move |ws, _, window, cx| ws.choose_factory_run(&choose_id, window, cx)))
-            .child(
-                div()
-                    .flex()
-                    .flex_col()
-                    .flex_1()
-                    .min_w_0()
-                    .child(
-                        div()
-                            .text_sm()
-                            .font_weight(gpui::FontWeight::SEMIBOLD)
-                            .text_color(hx.tx0)
-                            .truncate()
-                            .child(e.task_name.clone()),
-                    )
-                    .child(line)
-                    .children(note.map(|note| {
-                        div()
-                            .text_xs()
-                            .text_color(hx.tx2)
-                            .truncate()
-                            .child(note)
-                    })),
-            )
-            .children(action)
-            .into_any_element()
-    }
-
     /// The width the graph may take: the window less the sidebar, the run
     /// list and the graph's own margin. The tool panel is hidden while the
     /// view is open.
@@ -1084,14 +905,83 @@ impl HarnessWorkspace {
             e.run.attempts.iter().map(|a| a.stage.as_str()),
         );
         let geom = graph_geometry(&l, &e.run.path(), px(self.factory_graph_width(window)));
+        let header = self.render_factory_header(view, e, note, hx, cx);
+        div()
+            .flex()
+            .flex_col()
+            .size_full()
+            .min_h_0()
+            .child(header)
+            .child(self.render_factory_graph(view, e, bp, &geom, &agent, hx, cx))
+            .child(
+                div()
+                    .id("factory-record")
+                    .flex()
+                    .flex_col()
+                    .flex_1()
+                    .min_h_0()
+                    .overflow_y_scroll()
+                    .border_t_1()
+                    .border_color(hx.border)
+                    .child(self.render_factory_record(view, e, bp, &agent, hx, cx)),
+            )
+            .into_any_element()
+    }
+
+    /// The chosen run's header: its request (the start of it until **Show
+    /// all**), its task, workflow and start, a pill of its state, **Open
+    /// task**, and `note` under them.
+    fn render_factory_header(
+        &self,
+        view: &FactoryView,
+        e: &BoardEntry,
+        note: Option<&'static str>,
+        hx: &HarnessTheme,
+        cx: &mut Context<Self>,
+    ) -> impl IntoElement {
+        let (preview, longer) = request_preview(&e.run.request);
+        let request = if preview.is_empty() {
+            e.task_name.clone()
+        } else if view.request_expanded {
+            e.run.request.trim().to_string()
+        } else {
+            preview
+        };
+        let toggle = longer.then(|| {
+            let label = if view.request_expanded {
+                "Show less"
+            } else {
+                "Show all"
+            };
+            let accent = hx.accent;
+            div()
+                .id("factory-request-toggle")
+                .role(gpui::Role::Button)
+                .aria_label(label)
+                .aria_expanded(view.request_expanded)
+                .text_xs()
+                .text_color(hx.tx2)
+                .cursor_pointer()
+                .hover(move |d| d.text_color(accent))
+                .on_click(cx.listener(|ws, _, _, cx| {
+                    if let Some(view) = ws.factory_view.as_mut() {
+                        view.request_expanded = !view.request_expanded;
+                        cx.notify();
+                    }
+                }))
+                .child(label)
+        });
+        let group = group_of(&e.run);
+        let color = group_color(group, hx);
+        let started = display_stamp(&e.run.created_at, now_secs(), local_offset_secs());
         let task_id = e.task_id.clone();
-        let header = div()
+        div()
             .flex()
             .flex_none()
-            .items_center()
-            .gap_2()
+            .items_start()
+            .gap_3()
             .px_3()
-            .py_2()
+            .py_2p5()
             .border_b_1()
             .border_color(hx.border)
             .child(
@@ -1100,27 +990,48 @@ impl HarnessWorkspace {
                     .flex_col()
                     .flex_1()
                     .min_w_0()
+                    .gap_1()
+                    .child(
+                        div()
+                            .id("factory-request")
+                            .min_w_0()
+                            .text_sm()
+                            .font_weight(gpui::FontWeight::MEDIUM)
+                            .text_color(hx.tx0)
+                            // A long request scrolls in place, so the graph
+                            // and Show less stay on screen.
+                            .when(view.request_expanded, |d| {
+                                d.max_h(px(REQUEST_EXPANDED_MAX_H)).overflow_y_scroll()
+                            })
+                            .child(request),
+                    )
+                    .children(toggle)
                     .child(
                         div()
                             .flex()
                             .items_center()
-                            .gap_1p5()
+                            .gap_2()
                             .min_w_0()
-                            .child(
-                                div()
-                                    .flex_none()
-                                    .text_sm()
-                                    .font_weight(gpui::FontWeight::SEMIBOLD)
-                                    .text_color(hx.tx0)
-                                    .child(e.task_name.clone()),
-                            )
                             .child(
                                 div()
                                     .min_w_0()
                                     .truncate()
                                     .text_xs()
                                     .text_color(hx.tx2)
-                                    .child(format!("· task {} · {}", e.task_name, e.run.blueprint)),
+                                    .child(format!(
+                                        "task {} · {} · started {started}",
+                                        e.task_name, e.run.blueprint
+                                    )),
+                            )
+                            .child(
+                                div()
+                                    .flex_none()
+                                    .px_2()
+                                    .rounded_full()
+                                    .text_xs()
+                                    .text_color(color)
+                                    .bg(tint(color, 0.16))
+                                    .child(group_label(group)),
                             ),
                     )
                     .children(note.map(|note| div().text_xs().text_color(hx.tx2).child(note))),
@@ -1138,28 +1049,7 @@ impl HarnessWorkspace {
                         )
                     },
                 )),
-            );
-        div()
-            .flex()
-            .flex_col()
-            .size_full()
-            .min_h_0()
-            .child(header)
-            .child(self.render_factory_graph(view, e, bp, &geom, &agent, hx, cx))
-            .child(
-                div()
-                    .id("factory-record")
-                    .flex()
-                    .flex_col()
-                    .flex_1()
-                    .min_h_0()
-                    .overflow_y_scroll()
-                    .bg(hx.bg1)
-                    .border_t_1()
-                    .border_color(hx.border)
-                    .child(self.render_factory_record(view, e, bp, &agent, hx, cx)),
             )
-            .into_any_element()
     }
 
     /// The run's graph: its routes painted on a canvas, a hover target with
@@ -1256,7 +1146,7 @@ impl HarnessWorkspace {
                 .flex_col()
                 .justify_center()
                 .overflow_hidden()
-                .px(px(8.0 * s))
+                .px(px(7.0 * s))
                 .rounded(px(6.0 * s))
                 .border_color(edge)
                 .when(matches!(mark, StageMark::Current(_)), |d| d.border_2())
@@ -1271,8 +1161,8 @@ impl HarnessWorkspace {
                 .child(
                     div()
                         .truncate()
-                        .text_size(px(11.0 * s))
-                        .line_height(px(13.0 * s))
+                        .text_size(px(13.0 * s))
+                        .line_height(px(16.0 * s))
                         .font_weight(gpui::FontWeight::SEMIBOLD)
                         .text_color(if mark == StageMark::NotReached {
                             hx.tx2
@@ -1284,16 +1174,16 @@ impl HarnessWorkspace {
                 .child(
                     div()
                         .truncate()
-                        .text_size(px(9.0 * s))
-                        .line_height(px(11.0 * s))
+                        .text_size(px(11.0 * s))
+                        .line_height(px(14.0 * s))
                         .text_color(hx.tx2)
                         .child(worker_line),
                 )
                 .child(
                     div()
                         .truncate()
-                        .text_size(px(9.0 * s))
-                        .line_height(px(11.0 * s))
+                        .text_size(px(11.0 * s))
+                        .line_height(px(14.0 * s))
                         .text_color(status_color)
                         .child(stage_status(&e.run, stage, &worker)),
                 )
@@ -1316,5 +1206,33 @@ impl HarnessWorkspace {
                     .children(boxes),
             )
             .into_any_element()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_short_request_shows_whole() {
+        assert_eq!(
+            request_preview("  Fix the login\nbutton\n"),
+            ("Fix the login\nbutton".to_string(), false)
+        );
+        assert_eq!(request_preview("a\nb\nc"), ("a\nb\nc".to_string(), false));
+    }
+
+    #[test]
+    fn a_request_past_three_lines_shows_its_first_three() {
+        assert_eq!(request_preview("a\nb\nc\nd"), ("a\nb\nc".to_string(), true));
+    }
+
+    #[test]
+    fn one_long_paragraph_is_cut() {
+        let long = "word ".repeat(100);
+        let (shown, longer) = request_preview(&long);
+        assert!(longer);
+        assert!(shown.ends_with('…'));
+        assert!(shown.chars().count() <= REQUEST_CHARS + 1, "the cut and its ellipsis");
     }
 }
