@@ -18,6 +18,14 @@ pub struct Blueprint {
     pub stages: BTreeMap<String, Stage>,
 }
 
+/// A workflow as files: the YAML and its prompt files. Prompt keys are paths
+/// relative to the folder (`stages/<stage>.md`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct WorkflowFolder {
+    pub yaml: String,
+    pub prompts: BTreeMap<String, String>,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Stage {
     pub name: String,
@@ -441,6 +449,30 @@ impl Blueprint {
     /// every stage's worker and approval explicit. `parse` reads it back to
     /// an equal blueprint.
     pub fn to_yaml(&self) -> String {
+        self.render(false).0
+    }
+
+    /// The blueprint as a folder: the YAML plus one `stages/<stage>.md` per
+    /// agent stage with a prompt, which the YAML references with `file:`.
+    /// Foreman stages keep their prompts inline. `from_folder` reads it back
+    /// to an equal blueprint.
+    pub fn to_folder(&self) -> WorkflowFolder {
+        let (yaml, prompts) = self.render(true);
+        WorkflowFolder { yaml, prompts }
+    }
+
+    /// Read a folder written by `to_folder`.
+    pub fn from_folder(folder: &WorkflowFolder) -> Result<Blueprint, BlueprintError> {
+        Blueprint::parse(&folder.yaml, &|rel| {
+            folder.prompts.get(rel).cloned().ok_or_else(|| {
+                std::io::Error::new(std::io::ErrorKind::NotFound, "no such prompt file")
+            })
+        })
+    }
+
+    /// The canonical YAML, and (with `files`) the prompt files it points at.
+    fn render(&self, files: bool) -> (String, BTreeMap<String, String>) {
+        let mut prompts = BTreeMap::new();
         let stages = self
             .stages
             .iter()
@@ -457,7 +489,13 @@ impl Blueprint {
                     approval: s.approval,
                     inputs: fields_to_text(&s.inputs),
                     outputs: fields_to_text(&s.outputs),
-                    prompt: Some(RawPrompt::Text(s.prompt.clone())),
+                    prompt: Some(if files && !s.prompt.is_empty() && !self.is_foreman(s) {
+                        let file = format!("stages/{name}.md");
+                        prompts.insert(file.clone(), s.prompt.clone());
+                        RawPrompt::File { file }
+                    } else {
+                        RawPrompt::Text(s.prompt.clone())
+                    }),
                     to: Some(RawTo::Many(to)),
                     about: s.about.clone(),
                     agent: s.agent.clone(),
@@ -482,7 +520,8 @@ impl Blueprint {
                 stages,
             },
         };
-        serde_yaml_ng::to_string(&file).expect("a blueprint always serializes")
+        let yaml = serde_yaml_ng::to_string(&file).expect("a blueprint always serializes");
+        (yaml, prompts)
     }
 
     /// Load a blueprint file. `file:` prompts resolve against the
@@ -1042,5 +1081,43 @@ mod tests {
         let out = bp.to_yaml();
         assert!(!out.contains("does: deliver"));
         assert_eq!(Blueprint::parse(&out, &no_files).unwrap(), bp);
+    }
+
+    #[test]
+    fn builtins_round_trip_through_folders() {
+        for b in Blueprint::builtins() {
+            let folder = b.to_folder();
+            assert_eq!(Blueprint::from_folder(&folder).unwrap(), b, "{}", b.name);
+        }
+    }
+
+    #[test]
+    fn agent_prompts_become_files_and_app_prompts_stay_inline() {
+        let b = Blueprint::builtin_named("Request to Ready PR").unwrap();
+        let folder = b.to_folder();
+        let want: std::collections::BTreeSet<String> = b
+            .stages
+            .values()
+            .filter(|s| !b.is_foreman(s) && !s.prompt.is_empty())
+            .map(|s| format!("stages/{}.md", s.name))
+            .collect();
+        let got: std::collections::BTreeSet<String> = folder.prompts.keys().cloned().collect();
+        assert_eq!(got, want);
+        assert!(!want.is_empty());
+        assert!(folder.yaml.contains("file: stages/self_review.md"));
+        for s in b.stages.values().filter(|s| b.is_foreman(s)) {
+            assert!(!folder.yaml.contains(&format!("file: stages/{}.md", s.name)));
+        }
+    }
+
+    #[test]
+    fn a_missing_prompt_file_is_a_prompt_error() {
+        let b = Blueprint::builtin_named("Request to Ready PR").unwrap();
+        let mut folder = b.to_folder();
+        folder.prompts.remove("stages/self_review.md");
+        assert!(matches!(
+            Blueprint::from_folder(&folder),
+            Err(BlueprintError::Prompt { .. })
+        ));
     }
 }
