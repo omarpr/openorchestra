@@ -61,7 +61,7 @@ fn card(hx: &HarnessTheme) -> gpui::Div {
 /// An attempt's small, quiet button: no border, a fill on hover, and on
 /// `open` (its part is expanded). A disabled one is dimmed; the caller
 /// leaves its click out.
-fn quiet_button(
+pub(super) fn quiet_button(
     id: impl Into<gpui::SharedString>,
     label: impl Into<gpui::SharedString>,
     enabled: bool,
@@ -862,9 +862,10 @@ impl HarnessWorkspace {
         cx.notify();
     }
 
-    /// The record's **Tab**: leave the view for the task's member
-    /// `worktree_id` and make tab `tab_id` active there, if it is still open.
-    fn open_factory_attempt_tab(
+    /// The record's **Tab** and the run header's **Open terminal**: leave
+    /// the view for the task's member `worktree_id` and make tab `tab_id`
+    /// active there, if it is still open.
+    pub(super) fn open_factory_attempt_tab(
         &mut self,
         task_id: &str,
         worktree_id: &str,

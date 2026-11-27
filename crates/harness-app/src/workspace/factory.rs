@@ -2036,9 +2036,8 @@ impl HarnessWorkspace {
     }
 }
 
-/// The user's controls on a running stage: Stop, Pause, Resume and Nudge.
-// The Factory view's header buttons, built in a later task, call these.
-#[allow(dead_code)]
+/// The user's controls on a running stage: Stop, Pause, Resume and Nudge,
+/// called from the Factory view's run header.
 impl HarnessWorkspace {
     /// Stop run `run_id`: close its current attempt's tab, so its agent
     /// stops working the worktree, and fail the run with
@@ -2203,6 +2202,8 @@ impl HarnessWorkspace {
 
     /// How long run `run_id`'s stage agent has sat idle with no result, for
     /// a run this instance drives; `None` when it is not idle.
+    // The stage record's activity line, built in a later task, calls this.
+    #[allow(dead_code)]
     pub(crate) fn factory_quiet_for(&self, run_id: &str) -> Option<Duration> {
         self.factory
             .runs

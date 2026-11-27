@@ -328,6 +328,23 @@ pub(crate) fn with_loose_stages<'a>(
     l
 }
 
+/// `l` without the routes that skip columns and that the run never took
+/// (`taken`, as `Run::path` pairs): the graph shows them only on **Show skip
+/// routes**. Routes to the next column, back routes and loops stay, and so
+/// does every route the run took. Done on the layout, before the routes get
+/// their lanes, so the ones left keep the lanes nearest the boxes.
+pub(crate) fn hide_untaken_skips(l: &mut Layout, taken: &[(String, String)]) {
+    let nodes = &l.nodes;
+    let column = |stage: &str| nodes.iter().find(|n| n.stage == stage).map(|n| n.column);
+    l.edges.retain(|e| {
+        let skips = matches!(
+            (column(&e.from), column(&e.to)),
+            (Some(from), Some(to)) if to > from + 1
+        );
+        !skips || taken.iter().any(|(a, b)| *a == e.from && *b == e.to)
+    });
+}
+
 /// Stroke every route of `edges` (positioned from `origin`, the graph's
 /// top-left in the window) with its arrowhead: `taken` routes in
 /// `taken_color` over the rest in `idle_color`.
@@ -520,6 +537,41 @@ mod tests {
         assert_eq!(l.nodes.iter().filter(|n| n.stage == "triage").count(), 1);
         let g = graph_geometry(&l, &[pair("triage", "review")], px(900.0));
         assert!(edge(&g, "triage", "review").dashed);
+    }
+
+    fn routes(l: &Layout) -> Vec<(&str, &str)> {
+        l.edges
+            .iter()
+            .map(|e| (e.from.as_str(), e.to.as_str()))
+            .collect()
+    }
+
+    #[test]
+    fn hide_untaken_skips_keeps_taken_and_adjacent() {
+        // The builtin's routes: triage→spec, triage→implement,
+        // triage→handoff, spec→implement, implement→handoff, and spec's
+        // feedback loop. The run went triage → spec → implement.
+        let mut l = builtin_layout();
+        let taken = [pair("triage", "spec"), pair("spec", "implement")];
+        hide_untaken_skips(&mut l, &taken);
+        let mut kept = routes(&l);
+        kept.sort();
+        assert_eq!(
+            kept,
+            [
+                ("implement", "handoff"),
+                ("spec", "implement"),
+                ("spec", "spec"),
+                ("triage", "spec"),
+            ],
+            "the skips from triage go; taken, adjacent and loop routes stay"
+        );
+
+        // A skip the run took stays.
+        let mut l = builtin_layout();
+        hide_untaken_skips(&mut l, &[pair("triage", "implement")]);
+        assert!(routes(&l).contains(&("triage", "implement")));
+        assert!(!routes(&l).contains(&("triage", "handoff")));
     }
 
     #[test]

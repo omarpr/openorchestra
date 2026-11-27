@@ -18,14 +18,18 @@ use std::time::Duration;
 use ::factory::{Blueprint, OpenQuestion, ReviewAnswer, Run, RunState, layout, reruns_for};
 
 use super::super::*;
-use super::factory_graph::{GraphGeometry, graph_geometry, paint_edges, with_loose_stages};
+use super::factory_graph::{
+    GraphGeometry, graph_geometry, hide_untaken_skips, paint_edges, with_loose_stages,
+};
 use super::factory_list::{group_color, group_label};
+use super::factory_record::quiet_button;
+use super::toggled;
 use crate::workspace::agents::agent_icon;
 use crate::workspace::factory::run_stage;
 use crate::workspace::factory_board::{
     BoardEntry, CurrentTone, EntryWorkflow, ReviewBrief, RowAction, StageMark, answers_match, display_stamp,
-    factory_summary, group_of, grouped, keep_chosen, load_board, local_offset_secs, review_brief, row_action,
-    run_duration, stage_about, stage_mark, stage_status, workflow_display_name,
+    factory_summary, group_of, grouped, keep_chosen, load_board, local_offset_secs, progress_label,
+    review_brief, row_action, run_duration, stage_about, stage_mark, stage_status, workflow_display_name,
 };
 
 /// The running stage box's glow alpha at the peak of its breath.
@@ -42,11 +46,12 @@ const LIST_W: f32 = 280.0;
 /// The space around the graph.
 const GRAPH_PAD: f32 = 10.0;
 
-/// The lines of a run's request its header shows until **Show all**.
-const REQUEST_LINES: usize = 3;
-/// The characters of a run's request its header shows until **Show all**:
-/// about three lines of one long paragraph.
-const REQUEST_CHARS: usize = 280;
+/// The lines of a run's request its header shows until **Show full
+/// request**.
+const REQUEST_LINES: usize = 2;
+/// The characters of a run's request its header shows until **Show full
+/// request**: about two lines of one long paragraph.
+const REQUEST_CHARS: usize = 180;
 /// The height a run's whole request takes in its header before it scrolls:
 /// about twelve lines.
 const REQUEST_EXPANDED_MAX_H: f32 = 240.0;
@@ -283,6 +288,14 @@ pub(crate) struct FactoryView {
     /// The chosen run's whole request shows in its header, not just its
     /// start.
     request_expanded: bool,
+    /// The graph shows the routes that skip columns and that the run never
+    /// took (**Show skip routes**). For as long as the view is open.
+    pub(super) show_skip_routes: bool,
+    /// The run header's ⋯ menu is open.
+    pub(super) menu_open: bool,
+    /// Where the press on the ⋯ button that is being handled landed, so the
+    /// open menu's outside-press handler leaves that press to the button.
+    menu_press: Option<gpui::Point<Pixels>>,
     /// Runs on the board, not loaded here, whose lease another
     /// openOrchestra instance holds: they get its note and no action.
     locked_elsewhere: HashSet<String>,
@@ -326,22 +339,96 @@ impl FactoryView {
         self.review = None;
         self.answers = None;
         self.request_expanded = false;
+        self.menu_open = false;
     }
 }
 
-/// What a run header shows of `request` until **Show all**: its first
+/// What a run header shows of `request` until **Show full request**: its first
 /// [`REQUEST_LINES`] lines, cut at [`REQUEST_CHARS`] characters, and
 /// whether that leaves some of it out.
 fn request_preview(request: &str) -> (String, bool) {
     let lines: Vec<&str> = request.trim().lines().collect();
     let mut longer = lines.len() > REQUEST_LINES;
-    let mut shown = lines[..lines.len().min(REQUEST_LINES)].join("\n");
+    // Trimmed, so a blank line after a title does not take the second line.
+    let mut shown = lines[..lines.len().min(REQUEST_LINES)]
+        .join("\n")
+        .trim_end()
+        .to_string();
     if let Some((cut, _)) = shown.char_indices().nth(REQUEST_CHARS) {
         shown.truncate(cut);
         shown = format!("{}…", shown.trim_end());
         longer = true;
     }
     (shown, longer)
+}
+
+/// The run header's state pill: `Running · implement`, `Paused ·
+/// implement`, `Needs approval · spec`, `Needs you · implement`, `Failed ·
+/// implement`, `Stopped · implement`, `Done · handoff`.
+fn state_pill(run: &Run) -> String {
+    let word = match &run.state {
+        RunState::Running { .. } if run.paused => "Paused",
+        RunState::AwaitingApproval { .. } => "Needs approval",
+        RunState::Failed { .. } if run.is_stopped() => "Stopped",
+        _ => group_label(group_of(run)),
+    };
+    match run_stage(run) {
+        stage if stage.is_empty() => word.to_string(),
+        stage => format!("{word} · {stage}"),
+    }
+}
+
+/// Which of the run header's controls a run's state takes (before whether
+/// this instance may act on it).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+struct HeaderControls {
+    /// While the stage runs, or the run stalled waiting for a result, and
+    /// its attempt has a tab.
+    nudge: bool,
+    /// While the stage runs, is not paused and its attempt has a tab.
+    pause: bool,
+    /// While paused.
+    resume: bool,
+    /// The ⋯ menu's **Retry stage**: while it needs you or failed.
+    retry: bool,
+    /// The ⋯ menu's **Stop run**: while active.
+    stop: bool,
+}
+
+impl HeaderControls {
+    /// The ⋯ menu has an item.
+    fn menu(&self) -> bool {
+        self.retry || self.stop
+    }
+}
+
+/// Whether the run header shows its ⋯ menu for `run`: this instance moves
+/// it on (`acts`: it drives the task's newest run) and the menu has an item.
+fn menu_offered(run: &Run, acts: bool) -> bool {
+    acts && header_controls(run).menu()
+}
+
+fn header_controls(run: &Run) -> HeaderControls {
+    let running = matches!(run.state, RunState::Running { .. });
+    // Nudge and Pause reach the agent through its tab: none for a foreman
+    // stage, or before the stage's tab opens.
+    let tab = run.current().is_some_and(|a| a.tab_id.is_some());
+    HeaderControls {
+        nudge: tab && ((running && !run.paused) || run.is_stalled()),
+        pause: tab && running && !run.paused,
+        resume: running && run.paused,
+        retry: matches!(run.state, RunState::NeedsYou { .. } | RunState::Failed { .. }),
+        stop: run.is_active(),
+    }
+}
+
+/// The graph's header line: `PIPELINE · 3 OF 4` (the current stage's
+/// column among the workflow's) while the run is active, else `PIPELINE`.
+fn pipeline_label(bp: &Blueprint, run: &Run) -> String {
+    match progress_label(bp, run).rsplit_once(" · ") {
+        Some((_, count)) => format!("PIPELINE · {}", count.to_uppercase()),
+        None => "PIPELINE".to_string(),
+    }
 }
 
 /// Empty `editor` without a window (its buffer's text is replaced).
@@ -508,6 +595,9 @@ impl HarnessWorkspace {
                 answers: None,
                 restored_answers: None,
                 request_expanded: false,
+                show_skip_routes: false,
+                menu_open: false,
+                menu_press: None,
                 locked_elsewhere: HashSet::new(),
                 focus: cx.focus_handle(),
                 _refresh: refresh,
@@ -745,9 +835,14 @@ impl HarnessWorkspace {
                 view.kept_prompts.clear();
                 view.review = None;
                 view.answers = None;
+                view.menu_open = false;
             }
             return;
         };
+        // The run header's ⋯ menu closes once it has nothing to offer (the
+        // run moved on, or another instance took it), so it never comes back
+        // open with the button.
+        let menu_shown = menu_offered(&e.run, e.newest && self.factory_acts_here(&e.run.id));
         let runs_dir = ::factory::runs_dir(&self.data_dir.join("tasks"), &e.task_slug);
         let stale = view
             .drawn
@@ -797,6 +892,7 @@ impl HarnessWorkspace {
                 view.drawn = drawn;
             }
             view.kept_prompts = kept;
+            view.menu_open &= menu_shown;
         }
         self.sync_review(run_id, attempt, brief, window, cx);
     }
@@ -1195,11 +1291,15 @@ impl HarnessWorkspace {
         };
         let note = workflow_note(source, e.run.snapshot_late);
         let agent = self.factory_agent(&e.task_id);
-        let l = with_loose_stages(
+        let mut l = with_loose_stages(
             layout(bp, &reruns_for(bp, Some(&e.run))),
             e.run.attempts.iter().map(|a| a.stage.as_str()),
         );
-        let geom = graph_geometry(&l, &e.run.path(), px(self.factory_graph_width(window)));
+        let path = e.run.path();
+        if !view.show_skip_routes {
+            hide_untaken_skips(&mut l, &path);
+        }
+        let geom = graph_geometry(&l, &path, px(self.factory_graph_width(window)));
         let header = self.render_factory_header(view, e, note, hx, cx);
         div()
             .flex()
@@ -1223,9 +1323,10 @@ impl HarnessWorkspace {
             .into_any_element()
     }
 
-    /// The chosen run's header: its request (the start of it until **Show
-    /// all**), its task, workflow and start, a pill of its state, **Open
-    /// task**, and `note` under them.
+    /// The chosen run's header: its task name with its colour and a pill of
+    /// its state, **Open task** and the run's controls; its repo, workflow
+    /// and start; its request (the start of it until **Show full
+    /// request**); and `note` under them.
     fn render_factory_header(
         &self,
         view: &FactoryView,
@@ -1235,9 +1336,7 @@ impl HarnessWorkspace {
         cx: &mut Context<Self>,
     ) -> impl IntoElement {
         let (preview, longer) = request_preview(&e.run.request);
-        let request = if preview.is_empty() {
-            e.task_name.clone()
-        } else if view.request_expanded {
+        let request = if view.request_expanded {
             e.run.request.trim().to_string()
         } else {
             preview
@@ -1246,7 +1345,7 @@ impl HarnessWorkspace {
             let label = if view.request_expanded {
                 "Show less"
             } else {
-                "Show all"
+                "Show full request"
             };
             let accent = hx.accent;
             div()
@@ -1266,8 +1365,36 @@ impl HarnessWorkspace {
                 }))
                 .child(label)
         });
-        let group = group_of(&e.run);
-        let color = group_color(group, hx);
+        // `REQUEST`, then the request; none for a run with no request.
+        let request_row = (!request.is_empty()).then(|| {
+            div()
+                .flex()
+                .flex_col()
+                .gap_0p5()
+                .min_w_0()
+                .child(
+                    div()
+                        .text_xs()
+                        .font_weight(gpui::FontWeight::SEMIBOLD)
+                        .text_color(hx.tx2)
+                        .child("REQUEST"),
+                )
+                .child(
+                    div()
+                        .id("factory-request")
+                        .min_w_0()
+                        .text_sm()
+                        .text_color(hx.tx1)
+                        // A long request scrolls in place, so the graph and
+                        // Show less stay on screen.
+                        .when(view.request_expanded, |d| {
+                            d.max_h(px(REQUEST_EXPANDED_MAX_H)).overflow_y_scroll()
+                        })
+                        .child(request),
+                )
+                .children(toggle)
+        });
+        let color = group_color(group_of(&e.run), hx);
         let now = now_secs();
         let started = display_stamp(&e.run.created_at, now, local_offset_secs());
         let task_id = e.task_id.clone();
@@ -1278,33 +1405,41 @@ impl HarnessWorkspace {
             .iter()
             .find(|t| t.id == e.task_id)
             .map(|t| rgb(SWATCHES[(t.color as usize) % SWATCHES.len()]));
-        let text = |t: String| div().flex_none().child(t).into_any_element();
-        let task = div()
+        let title = div()
             .flex()
+            .flex_1()
             .items_center()
-            .gap_1()
+            .gap_2()
             .min_w_0()
-            .children(swatch.map(|c| div().flex_none().size(px(8.0)).rounded_sm().bg(c)))
+            .children(swatch.map(|c| div().flex_none().size(px(10.0)).rounded_sm().bg(c)))
             .child(
                 div()
                     .min_w_0()
                     .truncate()
-                    .text_color(hx.tx1)
+                    .text_xl()
+                    .font_weight(gpui::FontWeight::SEMIBOLD)
+                    .text_color(hx.tx0)
                     .child(e.task_name.clone()),
             )
-            .into_any_element();
-        // `[Running] repo · task · workflow · started 9:46pm · running for
-        // 7h 9m`, wrapping between its parts on a narrow pane.
-        let parts: Vec<AnyElement> = [
-            Some(text(e.repo.clone())),
-            Some(task),
-            Some(text(workflow_display_name(&e.run.blueprint).to_string())),
-            Some(text(format!("started {started}"))),
-            run_duration(&e.run, now).map(text),
-        ]
-        .into_iter()
-        .flatten()
-        .collect();
+            .child(
+                div()
+                    .flex_none()
+                    .px_2()
+                    .rounded_full()
+                    .text_xs()
+                    .text_color(color)
+                    .bg(tint(color, 0.16))
+                    .child(state_pill(&e.run)),
+            );
+        let text = |t: String| div().flex_none().child(t);
+        // `repo · workflow · started 9:46pm · running for 7h 9m`, wrapping
+        // between its parts on a narrow pane. The task is the title.
+        let parts = [
+            Some(e.repo.clone()),
+            Some(workflow_display_name(&e.run.blueprint).to_string()),
+            Some(format!("started {started}")),
+            run_duration(&e.run, now),
+        ];
         let mut meta_row = div()
             .flex()
             .flex_wrap()
@@ -1313,27 +1448,30 @@ impl HarnessWorkspace {
             .gap_y_0p5()
             .min_w_0()
             .text_xs()
-            .text_color(hx.tx2)
-            .child(
-                div()
-                    .flex_none()
-                    .px_2()
-                    .rounded_full()
-                    .text_color(color)
-                    .bg(tint(color, 0.16))
-                    .child(group_label(group)),
-            );
-        for (i, part) in parts.into_iter().enumerate() {
+            .text_color(hx.tx2);
+        for (i, part) in parts.into_iter().flatten().enumerate() {
             if i > 0 {
-                meta_row = meta_row.child(div().flex_none().child("·"));
+                meta_row = meta_row.child(text("·".to_string()));
             }
-            meta_row = meta_row.child(part);
+            meta_row = meta_row.child(text(part));
         }
+        let open_task = fv_button("factory-open-task", "Open task", false, true, hx).on_click(
+            cx.listener(move |ws, _, window, cx| {
+                ws.select(
+                    Selection::Task {
+                        task_id: task_id.clone(),
+                        member_id: None,
+                    },
+                    window,
+                    cx,
+                )
+            }),
+        );
         div()
             .flex()
+            .flex_col()
             .flex_none()
-            .items_start()
-            .gap_3()
+            .gap_1p5()
             .px_3()
             .py_2p5()
             .border_b_1()
@@ -1341,47 +1479,224 @@ impl HarnessWorkspace {
             .child(
                 div()
                     .flex()
-                    .flex_col()
-                    .flex_1()
+                    .items_center()
+                    .gap_3()
                     .min_w_0()
-                    .gap_1()
+                    .child(title)
                     .child(
                         div()
-                            .id("factory-request")
-                            .min_w_0()
-                            .text_sm()
-                            .font_weight(gpui::FontWeight::MEDIUM)
-                            .text_color(hx.tx0)
-                            // A long request scrolls in place, so the graph
-                            // and Show less stay on screen.
-                            .when(view.request_expanded, |d| {
-                                d.max_h(px(REQUEST_EXPANDED_MAX_H)).overflow_y_scroll()
-                            })
-                            .child(request),
-                    )
-                    .children(toggle)
-                    .child(meta_row)
-                    .children(note.map(|note| div().text_xs().text_color(hx.tx2).child(note))),
+                            .flex()
+                            .flex_none()
+                            .items_center()
+                            .gap_1p5()
+                            .child(open_task)
+                            .children(self.render_factory_run_controls(view, e, hx, cx)),
+                    ),
             )
-            .child(
-                fv_button("factory-open-task", "Open task", false, true, hx).on_click(cx.listener(
-                    move |ws, _, window, cx| {
-                        ws.select(
-                            Selection::Task {
-                                task_id: task_id.clone(),
-                                member_id: None,
-                            },
-                            window,
-                            cx,
-                        )
-                    },
-                )),
-            )
+            .child(meta_row)
+            .children(request_row)
+            .children(note.map(|note| div().text_xs().text_color(hx.tx2).child(note)))
     }
 
-    /// The run's graph: its routes painted on a canvas, a hover target with
-    /// the route's `when` at the middle of each, loop labels, and a
-    /// clickable box per stage. Scrolls sideways when it does not fit.
+    /// The run header's controls, when this instance may act on run `e`:
+    /// **Open terminal** (the current attempt's tab), **Nudge**, **Pause**
+    /// or **Resume**, and **⋯** with **Retry stage** and **Stop run**, each
+    /// while the run's state takes it. Only a task's newest run is moved on,
+    /// as in the run list and the record.
+    fn render_factory_run_controls(
+        &self,
+        view: &FactoryView,
+        e: &BoardEntry,
+        hx: &HarnessTheme,
+        cx: &mut Context<Self>,
+    ) -> Vec<AnyElement> {
+        let run_id = e.run.id.clone();
+        if !self.factory_acts_here(&run_id) {
+            return Vec::new();
+        }
+        let mut out = Vec::new();
+        // The current attempt's tab in the task's member pane, while it is
+        // open, as the record's Tab button finds it. A foreman attempt never
+        // had one, and gets no button.
+        if let Some(tab_id) = e.run.current().and_then(|a| a.tab_id) {
+            let open = self
+                .task_store
+                .get(&e.task_id)
+                .and_then(|t| t.members.first())
+                .map(|m| m.worktree_id.clone())
+                .filter(|worktree_id| {
+                    let key = a2a_broker::task_member_pane_key(&e.task_id, worktree_id);
+                    self.factory_tab_open(&key, tab_id)
+                });
+            let button = match open {
+                Some(worktree_id) => {
+                    let task_id = e.task_id.clone();
+                    fv_button("factory-open-terminal", "Open terminal", false, true, hx)
+                        .tooltip(tip("Show the stage's agent tab"))
+                        .on_click(cx.listener(move |ws, _, window, cx| {
+                            ws.open_factory_attempt_tab(&task_id, &worktree_id, tab_id, window, cx)
+                        }))
+                }
+                None => fv_button("factory-open-terminal", "tab closed", false, false, hx),
+            };
+            out.push(button.into_any_element());
+        }
+        if !e.newest {
+            return out;
+        }
+        let controls = header_controls(&e.run);
+        if controls.nudge {
+            let id = run_id.clone();
+            out.push(
+                fv_button("factory-nudge", "Nudge", false, true, hx)
+                    .tooltip(tip("Remind the agent to write its result"))
+                    .on_click(cx.listener(move |ws, _, window, cx| ws.factory_nudge(&id, window, cx)))
+                    .into_any_element(),
+            );
+        }
+        if controls.pause {
+            let can = self.factory_can_pause();
+            let id = run_id.clone();
+            out.push(
+                fv_button("factory-pause", "Pause", false, can, hx)
+                    .when(can, |d| {
+                        d.tooltip(tip("Interrupt the agent")).on_click(cx.listener(
+                            move |ws, _, window, cx| ws.factory_pause(&id, window, cx),
+                        ))
+                    })
+                    .when(!can, |d| d.tooltip(tip("Pausing needs tmux")))
+                    .into_any_element(),
+            );
+        }
+        if controls.resume {
+            let id = run_id.clone();
+            out.push(
+                fv_button("factory-resume", "Resume", true, true, hx)
+                    .tooltip(tip("Tell the agent to carry on"))
+                    .on_click(cx.listener(move |ws, _, window, cx| ws.factory_resume(&id, window, cx)))
+                    .into_any_element(),
+            );
+        }
+        if controls.menu() {
+            out.push(self.render_factory_run_menu(view, e, controls, hx, cx));
+        }
+        out
+    }
+
+    /// The run header's **⋯** and, while it is open, its menu under it:
+    /// **Retry stage** and **Stop run**, each while `controls` has it. A
+    /// press outside the menu, or on an item, closes it; the button toggles
+    /// it. Drawn the way the Ports panel's sort menus are.
+    fn render_factory_run_menu(
+        &self,
+        view: &FactoryView,
+        e: &BoardEntry,
+        controls: HeaderControls,
+        hx: &HarnessTheme,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        // Only called while the menu has an item; a flag left set from
+        // before is cleared on the next sync.
+        let open = view.menu_open && controls.menu();
+        let button = fv_button("factory-run-menu", "⋯", false, true, hx)
+            .aria_label("More run actions")
+            .aria_expanded(open)
+            .when(open, |d| d.bg(hx.surface2))
+            // Capture phase: runs before the open menu's outside handler for
+            // this same press, so that handler can leave it to the button.
+            .capture_any_mouse_down(cx.listener(|ws, ev: &MouseDownEvent, _, _| {
+                if let Some(view) = ws.factory_view.as_mut() {
+                    view.menu_press = Some(ev.position);
+                }
+            }))
+            .on_click(cx.listener(|ws, _, _, cx| {
+                if let Some(view) = ws.factory_view.as_mut() {
+                    view.menu_open = !view.menu_open;
+                    cx.notify();
+                }
+            }));
+        let mut col = div().relative().flex_none().child(button);
+        if !open {
+            return col.into_any_element();
+        }
+        let item = |id: &'static str, label: &'static str, color: Rgba| {
+            div()
+                .id(id)
+                .role(gpui::Role::Button)
+                .aria_label(label)
+                .px_2()
+                .py_1()
+                .rounded_md()
+                .text_xs()
+                .text_color(color)
+                .cursor_pointer()
+                // Over the list's `surface2`, which `surface_hover` equals.
+                .hover(|d| d.bg(tint(hx.tx0, 0.08)))
+                .child(label)
+        };
+        let mut list = div()
+            .mt_1()
+            .min_w(px(120.0))
+            .p(px(4.0))
+            .rounded_md()
+            .bg(hx.surface2)
+            .border_1()
+            .border_color(hx.border2)
+            .flex()
+            .flex_col()
+            .on_mouse_down_out(cx.listener(|ws, ev: &MouseDownEvent, _, cx| {
+                if let Some(view) = ws.factory_view.as_mut()
+                    && view.menu_press.take() != Some(ev.position)
+                {
+                    view.menu_open = false;
+                    cx.notify();
+                }
+            }));
+        if controls.retry {
+            let id = e.run.id.clone();
+            let failed = matches!(e.run.state, RunState::Failed { .. });
+            list = list.child(
+                item("factory-menu-retry", "Retry stage", hx.tx0)
+                    .when(failed, |d| d.tooltip(tip(RETRY_TIP)))
+                    .on_click(cx.listener(move |ws, _, window, cx| {
+                        if let Some(view) = ws.factory_view.as_mut() {
+                            view.menu_open = false;
+                        }
+                        ws.factory_retry(&id, window, cx);
+                        cx.notify();
+                    })),
+            );
+        }
+        if controls.stop {
+            let id = e.run.id.clone();
+            list = list.child(item("factory-menu-stop", "Stop run", hx.red).on_click(cx.listener(
+                move |ws, _, window, cx| {
+                    if let Some(view) = ws.factory_view.as_mut() {
+                        view.menu_open = false;
+                    }
+                    ws.factory_stop(&id, window, cx);
+                    cx.notify();
+                },
+            )));
+        }
+        // Deferred + anchored: drawn over the graph instead of pushing it
+        // down, its top-right under the button's bottom-right, and kept
+        // inside the window.
+        col = col.child(
+            div().absolute().top_full().right_0().child(gpui::deferred(
+                gpui::anchored()
+                    .anchor(gpui::Anchor::TopRight)
+                    .snap_to_window()
+                    .child(list),
+            )),
+        );
+        col.into_any_element()
+    }
+
+    /// The run's graph, under a `PIPELINE · 3 OF 4` line with **Show skip
+    /// routes**: its routes painted on a canvas, a hover target with the
+    /// route's `when` at the middle of each, loop labels, and a clickable
+    /// box per stage. Scrolls sideways when it does not fit.
     #[allow(clippy::too_many_arguments)]
     fn render_factory_graph(
         &self,
@@ -1475,7 +1790,16 @@ impl HarnessWorkspace {
             let breathing = mark == StageMark::Current(CurrentTone::Running);
             let breath = border_breath_opacity(self.anim_secs());
             let edge = if breathing { tint(hx.accent, breath) } else { edge };
+            // The open stage is drawn neutral, never in the accent, so being
+            // chosen does not look like running; the current stage keeps its
+            // 2 px state colour edge over it.
             let open = view.open_stage.as_deref() == Some(stage.as_str());
+            let current = matches!(mark, StageMark::Current(_));
+            let (edge, fill) = match (open, current) {
+                (true, true) => (edge, hx.surface2),
+                (true, false) => (hx.border2, hx.surface2),
+                (false, _) => (edge, fill),
+            };
             let click = stage.clone();
             div()
                 .id(gpui::SharedString::from(format!("factory-stage-{stage}")))
@@ -1494,9 +1818,9 @@ impl HarnessWorkspace {
                 .px(px(8.0 * s))
                 .rounded(px(6.0 * s))
                 .border_color(edge)
-                .when(matches!(mark, StageMark::Current(_)), |d| d.border_2())
-                .when(!matches!(mark, StageMark::Current(_)), |d| d.border_1())
-                .bg(if open { tint(hx.accent, 0.18) } else { fill })
+                .when(current, |d| d.border_2())
+                .when(!current, |d| d.border_1())
+                .bg(fill)
                 .when(breathing, |d| {
                     d.shadow(vec![gpui::BoxShadow {
                         color: tint(hx.accent, GLOW_ALPHA * (breath - BORDER_BREATH_DIM)).into(),
@@ -1508,9 +1832,9 @@ impl HarnessWorkspace {
                 })
                 .when_some(about, |d, text| d.tooltip(tip(text)))
                 .cursor_pointer()
-                .hover({
-                    let bg = tint(hx.accent, 0.24);
-                    move |d| d.bg(bg)
+                .when(!open, |d| {
+                    let bg = hx.surface;
+                    d.hover(move |d| d.bg(bg))
                 })
                 .on_click(cx.listener(move |ws, _, _, cx| ws.open_factory_stage(&click, cx)))
                 .child(
@@ -1545,22 +1869,57 @@ impl HarnessWorkspace {
                         .child(stage_status(&e.run, stage, now_secs())),
                 )
         });
-        div()
-            .id("factory-graph")
-            .flex_none()
-            .w_full()
-            .overflow_x_scroll()
-            .p(px(GRAPH_PAD))
+        // `PIPELINE · 3 OF 4`, and the toggle for the skip routes the run
+        // did not take.
+        let skips = view.show_skip_routes;
+        let heading = div()
+            .flex()
+            .items_center()
+            .justify_between()
+            .gap_2()
+            .px(px(GRAPH_PAD))
+            .pt_2()
             .child(
                 div()
-                    .relative()
+                    .text_xs()
+                    .font_weight(gpui::FontWeight::SEMIBOLD)
+                    .text_color(hx.tx2)
+                    .child(pipeline_label(bp, &e.run)),
+            )
+            .child(
+                quiet_button("factory-skip-routes", "Show skip routes", true, skips, hx)
+                    .aria_toggled(toggled(skips))
+                    .on_click(cx.listener(|ws, _, _, cx| {
+                        if let Some(view) = ws.factory_view.as_mut() {
+                            view.show_skip_routes = !view.show_skip_routes;
+                            cx.notify();
+                        }
+                    })),
+            );
+        div()
+            .flex()
+            .flex_col()
+            .flex_none()
+            .w_full()
+            .child(heading)
+            .child(
+                div()
+                    .id("factory-graph")
                     .flex_none()
-                    .w(size.width)
-                    .h(size.height)
-                    .child(routes)
-                    .children(targets)
-                    .children(labels)
-                    .children(boxes),
+                    .w_full()
+                    .overflow_x_scroll()
+                    .p(px(GRAPH_PAD))
+                    .child(
+                        div()
+                            .relative()
+                            .flex_none()
+                            .w(size.width)
+                            .h(size.height)
+                            .child(routes)
+                            .children(targets)
+                            .children(labels)
+                            .children(boxes),
+                    ),
             )
             .into_any_element()
     }
@@ -1682,12 +2041,18 @@ mod tests {
             request_preview("  Fix the login\nbutton\n"),
             ("Fix the login\nbutton".to_string(), false)
         );
-        assert_eq!(request_preview("a\nb\nc"), ("a\nb\nc".to_string(), false));
+        assert_eq!(request_preview("a\nb"), ("a\nb".to_string(), false));
     }
 
     #[test]
-    fn a_request_past_three_lines_shows_its_first_three() {
-        assert_eq!(request_preview("a\nb\nc\nd"), ("a\nb\nc".to_string(), true));
+    fn a_request_past_two_lines_shows_its_first_two() {
+        assert_eq!(request_preview("a\nb\nc"), ("a\nb".to_string(), true));
+        assert_eq!(request_preview("a\nb\nc\nd"), ("a\nb".to_string(), true));
+        assert_eq!(
+            request_preview("Title\n\nBody"),
+            ("Title".to_string(), true),
+            "no blank second line"
+        );
     }
 
     #[test]
@@ -1697,5 +2062,138 @@ mod tests {
         assert!(longer);
         assert!(shown.ends_with('…'));
         assert!(shown.chars().count() <= REQUEST_CHARS + 1, "the cut and its ellipsis");
+    }
+
+    /// A run in `state` whose current attempt has a tab.
+    fn in_state(state: RunState) -> Run {
+        let mut run = waiting("r");
+        run.state = state;
+        run.current_mut().unwrap().tab_id = Some(1);
+        run
+    }
+
+    fn running(stage: &str) -> RunState {
+        RunState::Running {
+            stage: stage.into(),
+        }
+    }
+
+    #[test]
+    fn the_pill_names_the_state_and_the_stage() {
+        assert_eq!(state_pill(&in_state(running("implement"))), "Running · implement");
+        let mut paused = in_state(running("implement"));
+        paused.paused = true;
+        assert_eq!(state_pill(&paused), "Paused · implement");
+        assert_eq!(
+            state_pill(&in_state(RunState::AwaitingApproval {
+                stage: "spec".into()
+            })),
+            "Needs approval · spec"
+        );
+        let mut stalled = in_state(running("implement"));
+        stalled.stalled(::factory::StallCause::NoResult, "2");
+        assert_eq!(state_pill(&stalled), "Needs you · implement");
+        assert_eq!(
+            state_pill(&in_state(RunState::Failed {
+                stage: "implement".into(),
+                reason: "boom".into()
+            })),
+            "Failed · implement"
+        );
+        let mut stopped = in_state(running("implement"));
+        stopped.stop("2");
+        assert_eq!(state_pill(&stopped), "Stopped · implement");
+        assert_eq!(state_pill(&in_state(RunState::Completed)), "Done · triage");
+    }
+
+    #[test]
+    fn the_header_offers_the_controls_the_state_takes() {
+        let none = HeaderControls::default();
+        let run = in_state(running("implement"));
+        assert_eq!(
+            header_controls(&run),
+            HeaderControls {
+                nudge: true,
+                pause: true,
+                stop: true,
+                ..none
+            }
+        );
+        let mut paused = run.clone();
+        paused.paused = true;
+        assert_eq!(
+            header_controls(&paused),
+            HeaderControls {
+                resume: true,
+                stop: true,
+                ..none
+            }
+        );
+        let mut stalled = run.clone();
+        stalled.stalled(::factory::StallCause::NoResult, "2");
+        assert_eq!(
+            header_controls(&stalled),
+            HeaderControls {
+                nudge: true,
+                retry: true,
+                stop: true,
+                ..none
+            }
+        );
+        assert_eq!(
+            header_controls(&waiting("a")),
+            HeaderControls {
+                stop: true,
+                ..none
+            }
+        );
+        let mut stopped = run.clone();
+        stopped.stop("2");
+        assert_eq!(
+            header_controls(&stopped),
+            HeaderControls {
+                retry: true,
+                ..none
+            }
+        );
+        assert_eq!(header_controls(&in_state(RunState::Completed)), none);
+        // No tab to reach the agent through: no Nudge or Pause.
+        let mut tabless = run.clone();
+        tabless.current_mut().unwrap().tab_id = None;
+        assert_eq!(
+            header_controls(&tabless),
+            HeaderControls {
+                stop: true,
+                ..none
+            }
+        );
+    }
+
+    #[test]
+    fn the_menu_is_offered_only_with_an_item_and_here() {
+        let running = in_state(running("implement"));
+        assert!(menu_offered(&running, true));
+        assert!(!menu_offered(&running, false), "another instance, or an older run");
+        let failed = in_state(RunState::Failed {
+            stage: "implement".into(),
+            reason: "boom".into(),
+        });
+        assert!(menu_offered(&failed, true), "Retry stage");
+        assert!(!menu_offered(&in_state(RunState::Completed), true), "nothing to offer");
+    }
+
+    #[test]
+    fn the_pipeline_line_counts_while_active() {
+        let bp = Blueprint::builtin();
+        let mut run = in_state(running("implement"));
+        for stage in ["spec", "implement"] {
+            run.attempts.push(::factory::StageAttempt {
+                stage: stage.into(),
+                ..run.attempts[0].clone()
+            });
+        }
+        assert_eq!(pipeline_label(&bp, &run), "PIPELINE · 3 OF 4");
+        run.state = RunState::Completed;
+        assert_eq!(pipeline_label(&bp, &run), "PIPELINE");
     }
 }

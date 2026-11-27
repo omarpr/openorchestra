@@ -751,7 +751,6 @@ pub(crate) fn activity_text(a: Activity) -> String {
 
 /// How far along `run` is: `implement · 3 of 4` (the current stage and its
 /// column among the workflow's chips) while it is active, else empty.
-#[allow(dead_code)] // used by the redesigned Factory view (a later task); drop then
 pub(crate) fn progress_label(bp: &Blueprint, run: &Run) -> String {
     if !run.is_active() {
         return String::new();
