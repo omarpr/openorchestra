@@ -118,10 +118,19 @@ pub(crate) fn actions_run_id(url: &str) -> Option<u64> {
     id.parse().ok()
 }
 
-/// The last `n` lines of `text`.
+/// The most of a failed log's text a failure report keeps (its end).
+pub(crate) const LOG_TAIL_BYTES: usize = 20 * 1024;
+
+/// The last `n` lines of `text`, and no more than its last
+/// [`LOG_TAIL_BYTES`] (cut on a character).
 pub(crate) fn tail_lines(text: &str, n: usize) -> String {
     let lines: Vec<&str> = text.lines().collect();
-    lines[lines.len().saturating_sub(n)..].join("\n")
+    let tail = lines[lines.len().saturating_sub(n)..].join("\n");
+    let mut cut = tail.len().saturating_sub(LOG_TAIL_BYTES);
+    while !tail.is_char_boundary(cut) {
+        cut += 1;
+    }
+    tail[cut..].to_string()
 }
 
 /// A check's status as the watch's outputs name it.
@@ -168,8 +177,8 @@ pub(crate) fn ci_poll(
 }
 
 /// The text of a red watch's `ci-failures.md`: each failed check's name,
-/// link and the last 200 lines of its Actions run's failed log (fetched
-/// once per run).
+/// link and the last 200 lines (at most 20 KB) of its Actions run's failed
+/// log (fetched once per run).
 pub(crate) fn ci_failures_text(forge: &impl Forge, cwd: &Path, checks: &[forge::CheckDetail]) -> String {
     let mut logs: HashMap<u64, String> = HashMap::new();
     let mut out = "# CI failures\n".to_string();
@@ -418,6 +427,19 @@ mod tests {
     fn tail_lines_keeps_the_last_n() {
         assert_eq!(tail_lines("a\nb\nc\nd", 2), "c\nd");
         assert_eq!(tail_lines("a\nb", 200), "a\nb");
+    }
+
+    #[test]
+    fn tail_lines_keeps_at_most_the_last_20_kb() {
+        // Few lines, but long ones: the end is kept, cut on a character.
+        let long = format!("{}\n{}\nend", "x".repeat(30_000), "é".repeat(10_000));
+        let tail = tail_lines(&long, 200);
+        assert!(tail.len() <= LOG_TAIL_BYTES, "{}", tail.len());
+        assert!(tail.len() > LOG_TAIL_BYTES - 4, "{}", tail.len());
+        assert!(tail.ends_with("é\nend"));
+        assert!(long.ends_with(&tail));
+        // A short log is untouched.
+        assert_eq!(tail_lines("é\nb", 200), "é\nb");
     }
 
     const PR_URL: &str = "https://github.com/o/r/pull/7";
