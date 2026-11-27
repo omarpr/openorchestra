@@ -9,6 +9,7 @@ use std::time::SystemTime;
 
 use tempfile::NamedTempFile;
 
+use crate::blueprint::{Blueprint, BlueprintError};
 use crate::result::{parse_result, StageResult};
 use crate::run::Run;
 
@@ -27,6 +28,64 @@ pub fn save_run(runs_dir: &Path, run: &Run) -> io::Result<()> {
     tmp.as_file().sync_all()?;
     tmp.persist(dir.join("run.json")).map_err(|e| e.error)?;
     Ok(())
+}
+
+/// Atomically write the run's own complete blueprint to
+/// `<runs_dir>/<run_id>/blueprint.yaml`.
+pub fn save_blueprint_snapshot(runs_dir: &Path, run_id: &str, bp: &Blueprint) -> io::Result<()> {
+    let dir = runs_dir.join(run_id);
+    fs::create_dir_all(&dir)?;
+    let mut tmp = NamedTempFile::new_in(&dir)?;
+    tmp.write_all(bp.to_yaml().as_bytes())?;
+    tmp.as_file().sync_all()?;
+    tmp.persist(dir.join("blueprint.yaml"))
+        .map_err(|e| e.error)?;
+    Ok(())
+}
+
+/// The run's blueprint snapshot. `Ok(None)` when there is none; any other
+/// read problem, or a snapshot that does not parse (including one that
+/// points at a `file:` prompt, since a snapshot is self-contained), is an error.
+pub fn load_blueprint_snapshot(
+    runs_dir: &Path,
+    run_id: &str,
+) -> Result<Option<Blueprint>, BlueprintError> {
+    let text = match fs::read_to_string(runs_dir.join(run_id).join("blueprint.yaml")) {
+        Ok(text) => text,
+        Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(None),
+        Err(e) => return Err(BlueprintError::Yaml(e.to_string())),
+    };
+    let no_files = |path: &str| {
+        Err(io::Error::other(format!(
+            "a blueprint snapshot cannot read {path}"
+        )))
+    };
+    Blueprint::parse(&text, &no_files).map(Some)
+}
+
+/// `<runs_dir>/<run_id>/<stage>-<attempt>/prompt.md`: the copy of a stage's
+/// prompt kept with the run (the one under the stage's cwd is scratch).
+pub fn kept_prompt_path(runs_dir: &Path, run_id: &str, stage: &str, attempt: u32) -> PathBuf {
+    runs_dir
+        .join(run_id)
+        .join(format!("{stage}-{attempt}"))
+        .join("prompt.md")
+}
+
+/// Write the kept copy of a stage prompt, creating its folder.
+pub fn keep_prompt(
+    runs_dir: &Path,
+    run_id: &str,
+    stage: &str,
+    attempt: u32,
+    prompt: &str,
+) -> io::Result<PathBuf> {
+    let path = kept_prompt_path(runs_dir, run_id, stage, attempt);
+    if let Some(parent) = path.parent() {
+        fs::create_dir_all(parent)?;
+    }
+    fs::write(&path, prompt)?;
+    Ok(path)
 }
 
 /// This process's lease on run `run_id`: an exclusive lock on
@@ -252,5 +311,55 @@ mod tests {
         let mut probe = ResultProbe::new();
         assert!(probe.poll(&path).is_none());
         assert!(matches!(probe.poll(&path), Some(Err(_))));
+    }
+
+    #[test]
+    fn snapshot_round_trips_and_a_missing_one_is_none() {
+        let dir = tempfile::tempdir().unwrap();
+        assert_eq!(load_blueprint_snapshot(dir.path(), "run-1").unwrap(), None);
+        save_blueprint_snapshot(dir.path(), "run-1", &Blueprint::builtin()).unwrap();
+        assert_eq!(
+            load_blueprint_snapshot(dir.path(), "run-1").unwrap(),
+            Some(Blueprint::builtin())
+        );
+    }
+
+    #[test]
+    fn a_broken_snapshot_is_an_error() {
+        let dir = tempfile::tempdir().unwrap();
+        fs::create_dir_all(dir.path().join("run-1")).unwrap();
+        fs::write(dir.path().join("run-1/blueprint.yaml"), "blueprint: [x").unwrap();
+        assert!(load_blueprint_snapshot(dir.path(), "run-1").is_err());
+    }
+
+    #[test]
+    fn an_unreadable_snapshot_is_an_error_not_none() {
+        let dir = tempfile::tempdir().unwrap();
+        // A directory where the file should be: a read error that is not NotFound.
+        fs::create_dir_all(dir.path().join("run-1/blueprint.yaml")).unwrap();
+        assert!(load_blueprint_snapshot(dir.path(), "run-1").is_err());
+    }
+
+    #[test]
+    fn a_snapshot_with_a_file_prompt_is_an_error() {
+        let dir = tempfile::tempdir().unwrap();
+        fs::create_dir_all(dir.path().join("run-1")).unwrap();
+        let yaml = "blueprint:\n  start:\n    to: a\n  stages:\n    a:\n      prompt:\n        file: stages/a.md\n      to: end\n";
+        fs::write(dir.path().join("run-1/blueprint.yaml"), yaml).unwrap();
+        let err = load_blueprint_snapshot(dir.path(), "run-1").unwrap_err();
+        assert!(format!("{err:?}").contains("stages/a.md"), "{err:?}");
+    }
+
+    #[test]
+    fn kept_prompts_sit_next_to_run_json_and_do_not_confuse_load_runs() {
+        let dir = tempfile::tempdir().unwrap();
+        save_run(dir.path(), &run("run-1", "2026-01-01")).unwrap();
+        let path = keep_prompt(dir.path(), "run-1", "triage", 1, "hi").unwrap();
+        assert_eq!(path, kept_prompt_path(dir.path(), "run-1", "triage", 1));
+        assert_eq!(path, dir.path().join("run-1/triage-1/prompt.md"));
+        assert_eq!(fs::read_to_string(&path).unwrap(), "hi");
+        let runs = load_runs(dir.path());
+        assert_eq!(runs.len(), 1);
+        assert_eq!(runs[0].id, "run-1");
     }
 }
