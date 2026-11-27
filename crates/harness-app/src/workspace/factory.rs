@@ -904,6 +904,11 @@ impl HarnessWorkspace {
             .map(|l| &l.blueprint)
     }
 
+    /// The worktree loaded run `run_id`'s agents work in.
+    pub(crate) fn factory_run_cwd(&self, run_id: &str) -> Option<&Path> {
+        self.factory.runs.get(run_id).map(|l| l.cwd.as_path())
+    }
+
     /// The newest run of `task_id` this session knows about.
     pub(crate) fn factory_run_for_task(&self, task_id: &str) -> Option<&Run> {
         let id = self.factory_newest_run_id(task_id)?;

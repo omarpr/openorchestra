@@ -4,7 +4,7 @@
 
 use std::path::Path;
 
-use ::factory::{Run, RunState, StageAttempt, StageResult};
+use ::factory::{Blueprint, Run, RunState, StageAttempt, StageResult};
 
 use super::factory::{one_line, run_stage};
 
@@ -143,6 +143,97 @@ pub(crate) fn row_line(run: &Run, now_secs: u64) -> String {
             None => "answered, no change".to_string(),
         },
     }
+}
+
+/// One declared output of the stage awaiting approval.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct ReviewItem {
+    pub name: String,
+    /// The blueprint's description of the output.
+    pub description: String,
+    /// What the stage returned; `None` when it gave nothing for this output.
+    pub value: Option<String>,
+    /// The value as a path relative to the worktree, when it names an
+    /// existing regular file inside it.
+    pub path: Option<String>,
+}
+
+/// What to look at before approving the stage a run is parked at.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct ReviewBrief {
+    pub heading: String,
+    pub actions: String,
+    pub items: Vec<ReviewItem>,
+    /// When the blueprint moves the run on to the next stage.
+    pub moves_on_when: Option<String>,
+}
+
+/// The review brief of `run` while it awaits approval, else `None`. With a
+/// `worktree`, an output naming a file inside it carries that path.
+pub(crate) fn review_brief(
+    bp: &Blueprint,
+    run: &Run,
+    worktree: Option<&Path>,
+) -> Option<ReviewBrief> {
+    let RunState::AwaitingApproval { stage: name } = &run.state else {
+        return None;
+    };
+    let stage = bp.stage(name)?;
+    let (next, outputs) = match run.current().and_then(|a| a.result.as_ref()) {
+        Some(StageResult::Done { next, outputs }) => (next.clone(), Some(outputs)),
+        _ => (None, None),
+    };
+    let approve = match &next {
+        Some(next) => format!("Approve starts {next}"),
+        None => "Approve finishes the run".to_string(),
+    };
+    let items = stage
+        .outputs
+        .iter()
+        .map(|field| {
+            let value = outputs
+                .and_then(|o| o.get(&field.name))
+                .filter(|v| !v.is_null())
+                .map(::factory::value_text);
+            let path = value
+                .as_deref()
+                .and_then(|v| worktree.and_then(|w| file_in_worktree(w, v.trim())));
+            ReviewItem {
+                name: field.name.clone(),
+                description: field.description.clone(),
+                value,
+                path,
+            }
+        })
+        .collect();
+    let moves_on_when = next.and_then(|next| {
+        stage
+            .to
+            .iter()
+            .find(|r| r.stage == next)
+            .and_then(|r| r.when.clone())
+    });
+    Some(ReviewBrief {
+        heading: format!("{name} is waiting for your approval"),
+        actions: format!(
+            "Review what it produced below. {approve}; Send feedback runs {name} again with your note."
+        ),
+        items,
+        moves_on_when,
+    })
+}
+
+/// `value` when it is a relative path, without `..`, to an existing regular
+/// file that stays inside `worktree` (symlinks resolved).
+fn file_in_worktree(worktree: &Path, value: &str) -> Option<String> {
+    use std::path::Component;
+    let rel = Path::new(value);
+    if value.is_empty() || !rel.components().all(|c| matches!(c, Component::Normal(_))) {
+        return None;
+    }
+    let file = worktree.join(rel).canonicalize().ok()?;
+    (file.is_file() && file.starts_with(worktree.canonicalize().ok()?))
+        .then(|| value.to_string())
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -827,5 +918,67 @@ mod tests {
     fn pr_numbers() {
         assert_eq!(pr_number("https://github.com/o/r/pull/7"), Some(7));
         assert_eq!(pr_number("https://github.com/o/r"), None);
+    }
+
+    fn waiting_spec(outputs: &[(&str, &str)]) -> Run {
+        let mut r = run("r", "1", RunState::AwaitingApproval { stage: "spec".into() });
+        r.attempts = vec![attempt("spec", "1", done("implement", outputs))];
+        r
+    }
+
+    #[test]
+    fn review_brief_for_a_waiting_spec() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::create_dir_all(dir.path().join("docs")).unwrap();
+        std::fs::write(dir.path().join("docs/x.md"), "spec").unwrap();
+        let r = waiting_spec(&[("spec_path", "docs/x.md"), ("decisions", "Chose A")]);
+        let bp = Blueprint::builtin();
+        let b = review_brief(&bp, &r, Some(dir.path())).unwrap();
+        assert_eq!(b.heading, "spec is waiting for your approval");
+        assert_eq!(
+            b.actions,
+            "Review what it produced below. Approve starts implement; Send feedback runs spec again with your note."
+        );
+        let names: Vec<_> = b.items.iter().map(|i| i.name.as_str()).collect();
+        assert_eq!(names, ["spec_path", "decisions"]);
+        let declared = &bp.stage("spec").unwrap().outputs;
+        assert_eq!(b.items[0].description, declared[0].description);
+        assert_eq!(b.items[1].description, declared[1].description);
+        assert_eq!(b.items[0].value.as_deref(), Some("docs/x.md"));
+        assert_eq!(b.items[1].value.as_deref(), Some("Chose A"));
+        assert_eq!(b.items[0].path.as_deref(), Some("docs/x.md"));
+        assert_eq!(b.items[1].path, None);
+        assert_eq!(
+            b.moves_on_when.as_deref(),
+            Some("The spec is written and committed.")
+        );
+    }
+
+    #[test]
+    fn review_brief_marks_a_missing_output_and_refuses_escaping_paths() {
+        let dir = tempfile::tempdir().unwrap();
+        let wt = dir.path().join("wt");
+        std::fs::create_dir_all(&wt).unwrap();
+        std::fs::write(dir.path().join("outside.md"), "x").unwrap();
+        let bp = Blueprint::builtin();
+        let r = waiting_spec(&[("spec_path", "../outside.md")]);
+        let b = review_brief(&bp, &r, Some(&wt)).unwrap();
+        assert_eq!(b.items[1].value, None);
+        assert_eq!(b.items[0].path, None);
+        let abs = dir.path().join("outside.md").display().to_string();
+        let r = waiting_spec(&[("spec_path", abs.as_str())]);
+        assert_eq!(review_brief(&bp, &r, Some(&wt)).unwrap().items[0].path, None);
+        // No worktree: nothing can be opened.
+        assert_eq!(review_brief(&bp, &r, None).unwrap().items[0].path, None);
+    }
+
+    #[test]
+    fn no_review_brief_unless_awaiting_approval() {
+        let bp = Blueprint::builtin();
+        let mut r = waiting_spec(&[("spec_path", "a")]);
+        r.state = running("spec");
+        assert_eq!(review_brief(&bp, &r, None), None);
+        r.state = RunState::Completed;
+        assert_eq!(review_brief(&bp, &r, None), None);
     }
 }

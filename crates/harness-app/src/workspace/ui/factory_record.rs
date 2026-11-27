@@ -305,6 +305,7 @@ impl HarnessWorkspace {
                     .flex()
                     .flex_col()
                     .gap_1p5()
+                    .children(self.render_factory_review(view, e, hx, cx))
                     .child(box_for("Feedback", &view.feedback, cx))
                     .child(
                         buttons
@@ -355,6 +356,139 @@ impl HarnessWorkspace {
             _ => return None,
         };
         Some(div().pt_2().child(controls).into_any_element())
+    }
+
+    /// What to review before approving run `e`'s stage: the heading, what
+    /// each button does, every output with its value in a read-only box
+    /// (and an Open button for a file), and when the run moves on.
+    fn render_factory_review(
+        &self,
+        view: &FactoryView,
+        e: &BoardEntry,
+        hx: &HarnessTheme,
+        cx: &mut Context<Self>,
+    ) -> Option<AnyElement> {
+        let review = view.review.as_ref().filter(|r| r.run_id() == e.run.id)?;
+        let brief = &review.brief;
+        let member = self
+            .task_store
+            .get(&e.task_id)
+            .and_then(|t| t.members.first())
+            .map(|m| m.worktree_id.clone());
+        let items = brief.items.iter().enumerate().map(|(i, item)| {
+            let open = item.path.clone().zip(member.clone()).map(|(path, worktree_id)| {
+                let task_id = e.task_id.clone();
+                fv_button(
+                    gpui::SharedString::from(format!("factory-review-open-{i}")),
+                    "Open",
+                    false,
+                    true,
+                    hx,
+                )
+                .tooltip(tip("Open this file in the task's editor"))
+                .on_click(cx.listener(move |ws, _, window, cx| {
+                    ws.open_factory_review_file(&task_id, &worktree_id, &path, window, cx)
+                }))
+            });
+            let value = match review.editors.get(i).cloned().flatten() {
+                Some(editor) => div()
+                    .max_h(px(EXPANDED_MAX_H))
+                    .overflow_hidden()
+                    .px_2()
+                    .py_1()
+                    .rounded_md()
+                    .border_1()
+                    .border_color(hx.border)
+                    .bg(hx.bg0)
+                    .text_xs()
+                    .child(editor),
+                None => div()
+                    .px_2()
+                    .py_1()
+                    .text_xs()
+                    .text_color(hx.tx2)
+                    .child(if item.value.is_some() {
+                        "…"
+                    } else {
+                        "not given"
+                    }),
+            };
+            div()
+                .flex()
+                .flex_col()
+                .gap_1()
+                .child(
+                    div()
+                        .flex()
+                        .items_center()
+                        .gap_2()
+                        .text_xs()
+                        .child(
+                            div()
+                                .flex_none()
+                                .font_weight(gpui::FontWeight::SEMIBOLD)
+                                .text_color(hx.tx0)
+                                .child(item.name.clone()),
+                        )
+                        .child(
+                            div()
+                                .flex_1()
+                                .min_w_0()
+                                .text_color(hx.tx2)
+                                .child(item.description.clone()),
+                        )
+                        .children(open),
+                )
+                .child(value)
+        });
+        Some(
+            div()
+                .flex()
+                .flex_col()
+                .gap_1p5()
+                .child(
+                    div()
+                        .text_sm()
+                        .font_weight(gpui::FontWeight::SEMIBOLD)
+                        .text_color(hx.tx0)
+                        .child(brief.heading.clone()),
+                )
+                .child(
+                    div()
+                        .text_xs()
+                        .text_color(hx.tx1)
+                        .child(brief.actions.clone()),
+                )
+                .children(items)
+                .children(brief.moves_on_when.as_ref().map(|when| {
+                    div()
+                        .text_xs()
+                        .text_color(hx.tx2)
+                        .child(format!("Moves on when: {when}"))
+                }))
+                .into_any_element(),
+        )
+    }
+
+    /// The review's **Open**: leave the view for the task's member
+    /// `worktree_id` and open `path` (relative to its worktree) there.
+    fn open_factory_review_file(
+        &mut self,
+        task_id: &str,
+        worktree_id: &str,
+        path: &str,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.select(
+            Selection::Task {
+                task_id: task_id.to_string(),
+                member_id: Some(worktree_id.to_string()),
+            },
+            window,
+            cx,
+        );
+        self.open_in_editor(path.to_string(), None, window, cx);
     }
 
     /// Expand part `part` of attempt `index` of the chosen run, or fold it

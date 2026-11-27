@@ -21,6 +21,7 @@ use super::super::*;
 use super::factory_graph::{GraphGeometry, graph_geometry, paint_edges, with_loose_stages};
 use crate::workspace::factory::{run_stage, triage_answer};
 use crate::workspace::factory_board::{
+    ReviewBrief, review_brief,
     BoardEntry, CurrentTone, Group, RowAction, StageMark, factory_summary, group_header, group_of,
     grouped, load_board, local_offset_secs, pr_number, pr_url, row_action, row_line,
     stage_attempts, stage_mark, stage_status,
@@ -33,6 +34,9 @@ const BOARD_REFRESH: Duration = Duration::from_secs(5);
 
 /// The run list's width; the run's graph and record take the rest.
 const LIST_W: f32 = 250.0;
+
+/// The lines a review value shows before it scrolls.
+const REVIEW_MAX_LINES: usize = 12;
 
 /// The space around the graph.
 const GRAPH_PAD: f32 = 10.0;
@@ -59,6 +63,16 @@ pub(super) struct DrawnWorkflow {
     pub(super) current: bool,
 }
 
+/// The review brief of the chosen run's stage awaiting approval, with a
+/// read-only box for each output's value.
+pub(super) struct ReviewView {
+    run_id: String,
+    pub(super) brief: ReviewBrief,
+    /// One per item, `None` for an item with no value (or whose box could
+    /// not be made yet: the next sync tries again).
+    pub(super) editors: Vec<Option<Entity<Editor>>>,
+}
+
 pub(crate) struct FactoryView {
     /// The run shown on the right, by id.
     pub chosen: Option<String>,
@@ -76,6 +90,8 @@ pub(crate) struct FactoryView {
     pub(super) drawn: Option<DrawnWorkflow>,
     /// The chosen run's attempts (by index) whose prompt was kept.
     pub(super) kept_prompts: HashSet<usize>,
+    /// What to review before approving the chosen run, while it waits.
+    pub(super) review: Option<ReviewView>,
     /// Runs on the board, not loaded here, whose lease another
     /// openOrchestra instance holds: they get its note and no action.
     locked_elsewhere: HashSet<String>,
@@ -103,6 +119,7 @@ impl FactoryView {
         self.chosen = run_id;
         self.expanded.clear();
         self.kept_prompts.clear();
+        self.review = None;
     }
 }
 
@@ -192,6 +209,30 @@ fn note_editor(
     })
 }
 
+impl ReviewView {
+    pub(super) fn run_id(&self) -> &str {
+        &self.run_id
+    }
+}
+
+/// A read-only, selectable box showing `text`. Made in the app's active
+/// window; `None` when no window can be updated right now (this sync runs
+/// inside one), and the next sync tries again.
+fn review_editor(text: &str, cx: &mut App) -> Option<Entity<Editor>> {
+    let window = cx.active_window()?;
+    window
+        .update(cx, |_, window, cx| {
+            cx.new(|cx| {
+                let mut e = Editor::auto_height(1, REVIEW_MAX_LINES, window, cx);
+                e.set_read_only(true);
+                e.set_soft_wrap();
+                e.set_text(text, window, cx);
+                e
+            })
+        })
+        .ok()
+}
+
 impl HarnessWorkspace {
     /// Open the Factory view, or bring it to `run_id` when it is open:
     /// choose `run_id` (else, on first opening, the first listed run) and
@@ -228,6 +269,7 @@ impl HarnessWorkspace {
                 answer,
                 drawn: None,
                 kept_prompts: HashSet::new(),
+                review: None,
                 locked_elsewhere: HashSet::new(),
                 focus: cx.focus_handle(),
                 _refresh: refresh,
@@ -259,7 +301,7 @@ impl HarnessWorkspace {
         } else if opening {
             window.focus(&view.focus, cx);
         }
-        self.sync_factory_view();
+        self.sync_factory_view(cx);
         self.menu = None;
         cx.notify();
     }
@@ -299,14 +341,14 @@ impl HarnessWorkspace {
         {
             view.choose(board, first_listed(board), cx);
         }
-        self.sync_factory_view();
+        self.sync_factory_view(cx);
     }
 
     /// Bring the open view's reads of the disk up to date: which runs
     /// another instance holds, and for the chosen run, the workflow its
     /// graph is drawn from (its own, loaded or saved, else the app's current
     /// one) and which of its attempts kept their prompt.
-    fn sync_factory_view(&mut self) {
+    fn sync_factory_view(&mut self, cx: &mut App) {
         if self.factory_view.is_none() {
             return;
         }
@@ -344,6 +386,7 @@ impl HarnessWorkspace {
             if let Some(view) = self.factory_view.as_mut() {
                 view.drawn = None;
                 view.kept_prompts.clear();
+                view.review = None;
             }
             return;
         };
@@ -374,12 +417,71 @@ impl HarnessWorkspace {
             })
             .map(|(i, _)| i)
             .collect();
+        // The files the brief offers to open are looked for here, never in
+        // render.
+        let worktree = self.factory_run_cwd(&e.run.id).map(Path::to_path_buf).or_else(|| {
+            let member = self.task_store.get(&e.task_id)?.members.first()?;
+            Some(member.path.clone())
+        });
+        let brief = drawn
+            .as_ref()
+            .map(|d| &d.blueprint)
+            .or(view.drawn.as_ref().map(|d| &d.blueprint))
+            .and_then(|bp| review_brief(bp, &e.run, worktree.as_deref()));
+        let run_id = e.run.id.clone();
         if let Some(view) = self.factory_view.as_mut() {
             if drawn.is_some() {
                 view.drawn = drawn;
             }
             view.kept_prompts = kept;
         }
+        self.sync_review(run_id, brief, cx);
+    }
+
+    /// Make the chosen run's cached review brief `brief`, keeping each
+    /// value's box (and any selection in it) and setting its text only when
+    /// the value changed.
+    fn sync_review(&mut self, run_id: String, brief: Option<ReviewBrief>, cx: &mut App) {
+        let Some(view) = self.factory_view.as_mut() else {
+            return;
+        };
+        let Some(brief) = brief else {
+            view.review = None;
+            return;
+        };
+        let old = view.review.take().filter(|r| r.run_id == run_id);
+        let mut editors = Vec::with_capacity(brief.items.len());
+        for (i, item) in brief.items.iter().enumerate() {
+            let Some(value) = &item.value else {
+                editors.push(None);
+                continue;
+            };
+            let kept = old
+                .as_ref()
+                .and_then(|r| r.editors.get(i))
+                .cloned()
+                .flatten()
+                .filter(|_| old.as_ref().is_some_and(|r| r.brief.items[i].name == item.name));
+            let editor = match kept {
+                Some(editor) => {
+                    if editor.read(cx).text(cx) != *value
+                        && let Some(buffer) = editor.read(cx).buffer().read(cx).as_singleton()
+                    {
+                        buffer.update(cx, |b, cx| {
+                            b.set_text(value.as_str(), cx);
+                        });
+                    }
+                    Some(editor)
+                }
+                None => review_editor(value, cx),
+            };
+            editors.push(editor);
+        }
+        view.review = Some(ReviewView {
+            run_id,
+            brief,
+            editors,
+        });
     }
 
     /// Show run `run_id` on the right.
@@ -388,7 +490,7 @@ impl HarnessWorkspace {
             && view.chosen.as_deref() != Some(run_id)
         {
             view.choose(&self.factory_board, Some(run_id.to_string()), cx);
-            self.sync_factory_view();
+            self.sync_factory_view(cx);
             cx.notify();
         }
     }
