@@ -129,9 +129,17 @@ For the workflow itself (empty-space selection): Name, Start stage.
   the folder **(my call)**.
 - **Duplicate** creates a new folder with every prompt written out as files,
   named "<name> (copy)" (then "(copy 2)", …), and opens it.
-- Save writes to a temp file and renames, prompt files first, the YAML last,
-  so a crash never leaves a half-written workflow **(my call)**. Prompt files
-  of deleted or renamed stages are removed after the YAML is written.
+- Save writes the whole workflow (YAML and every prompt file) into a hidden
+  sibling folder `.<folder>.saving/`, then renames the current folder to
+  `.<folder>.old/`, renames the new one into place, and removes the old one.
+  A crash at any point leaves either the old or the new version complete;
+  loading recovers a missing folder from `.<folder>.old/` and ignores folders
+  whose names start with `.` **(my call, revised after the Task 3 review:
+  writing prompts in place first could leave the old YAML with new prompt
+  text)**.
+- Two stages whose names differ only by letter case are an error (macOS and
+  Windows file names ignore case, so their prompt files would collide)
+  **(my call, from the Task 3 review)**.
 - Validation = serialize the edited workflow to the file form and run the
   loader's parser on it (with the prompt files resolved from memory), plus
   two editor-only checks: the name is not empty and not the name of another
