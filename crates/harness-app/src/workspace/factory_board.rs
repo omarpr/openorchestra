@@ -243,12 +243,13 @@ pub(crate) fn pr_url(bp: Option<&Blueprint>, run: &Run) -> Option<String> {
         })
 }
 
-/// Whether `url` is an `https://` or `http://` URL with something after
-/// the scheme.
+/// Whether `url` is an `https://` or `http://` URL (the scheme in any
+/// case, as [`link_opens`] takes it) with something after the scheme.
 fn is_web_url(url: &str) -> bool {
-    ["https://", "http://"]
-        .iter()
-        .any(|scheme| url.strip_prefix(scheme).is_some_and(|rest| !rest.is_empty()))
+    url.split_once("://").is_some_and(|(scheme, rest)| {
+        !rest.is_empty()
+            && (scheme.eq_ignore_ascii_case("https") || scheme.eq_ignore_ascii_case("http"))
+    })
 }
 
 /// `n` for a URL ending in `/pull/<n>`.
@@ -947,7 +948,9 @@ fn field_markdown(name: &str, v: &serde_json::Value) -> String {
 /// Attempt `index`'s inputs for the stage record, as markdown: each name in
 /// bold over its text. An input that is an earlier attempt's outputs, as the
 /// factory handed them on ([`::factory::outputs_lines`]), is formatted from
-/// those outputs, a [`field_markdown`] per output.
+/// those outputs as the Result tab formats them: in [`result_order`], an
+/// [`output_markdown`] per output (a review's findings and a watch's checks
+/// as their rows).
 pub(crate) fn inputs_markdown(run: &Run, index: usize) -> String {
     let Some(attempt) = run.attempts.get(index) else {
         return String::new();
@@ -962,9 +965,8 @@ pub(crate) fn inputs_markdown(run: &Run, index: usize) -> String {
         .map(|(name, text)| {
             let text = text.trim_end();
             let body = match handed_on_outputs(earlier, text) {
-                Some(outputs) => outputs
-                    .iter()
-                    .map(|(name, v)| field_markdown(name, v))
+                Some(outputs) => result_order(outputs)
+                    .map(|(name, v)| output_markdown(name, v))
                     .collect::<Vec<_>>()
                     .join("\n\n"),
                 None => text.to_string(),
@@ -1063,7 +1065,7 @@ fn output_markdown(name: &str, v: &serde_json::Value) -> String {
                 .iter()
                 .map(|f| {
                     let (head, detail) = finding_rows(f);
-                    format!("- **{}**\n  {detail}", markdown_escape(&head))
+                    format!("- **{}**\n  {}", markdown_escape(&head), markdown_escape(&detail))
                 })
                 .collect::<Vec<_>>()
         }),
@@ -2471,6 +2473,9 @@ mod tests {
         let link = |v: serde_json::Value| check_link(&v);
         assert_eq!(link(serde_json::json!("https://github.com/o/r/runs/1")).as_deref(), Some("https://github.com/o/r/runs/1"));
         assert_eq!(link(serde_json::json!(" http://ci.example/x ")).as_deref(), Some("http://ci.example/x"));
+        // The scheme in any case, as a clicked link is taken.
+        assert_eq!(link(serde_json::json!("HTTPS://ci.example/y")).as_deref(), Some("HTTPS://ci.example/y"));
+        assert!(link_opens("HTTPS://ci.example/y"));
         for bad in [
             serde_json::json!("file:///etc/passwd"),
             serde_json::json!("javascript:alert(1)"),
@@ -2555,7 +2560,7 @@ mod tests {
                     (
                         "findings".to_string(),
                         serde_json::json!(
-                            r#"[{"severity":"nit","file":"my_mod.rs","line":"4","problem":"Typo.","fix":null}]"#
+                            r#"[{"severity":"nit","file":"my_mod.rs","line":"4","problem":"Typo in *Option<String>*.","fix":"Use `x`."}]"#
                         ),
                     ),
                     ("notes".to_string(), serde_json::json!("none")),
@@ -2564,7 +2569,7 @@ mod tests {
         ));
         assert_eq!(
             result_markdown(&r, 0),
-            "**verdict**: fixes\n\n**findings**:\n- **nit · my\\_mod.rs:4**\n  Typo.\n\n**notes**: none"
+            "**verdict**: fixes\n\n**findings**:\n- **nit · my\\_mod.rs:4**\n  Typo in \\*Option\\<String\\>\\*. Fix: Use \\`x\\`.\n\n**notes**: none"
         );
         r.attempts.push(attempt(
             "self_review",
@@ -2584,5 +2589,19 @@ mod tests {
             }),
         ));
         assert!(result_markdown(&r, 2).starts_with("**findings**:\n```json"));
+
+        // code_review_fixes's input is the review's outputs, handed on: the
+        // Inputs tab lists the findings as the Result tab does.
+        let handed = match &r.attempts[0].result {
+            Some(StageResult::Done { outputs, .. }) => ::factory::outputs_lines(outputs),
+            _ => unreachable!(),
+        };
+        let mut fix = attempt("code_review_fixes", "4", None);
+        fix.inputs.insert("self_review".into(), handed);
+        r.attempts.push(fix);
+        assert_eq!(
+            inputs_markdown(&r, 3),
+            format!("**self_review**\n\n{}", result_markdown(&r, 0))
+        );
     }
 }
