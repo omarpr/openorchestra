@@ -15,7 +15,7 @@ use super::factory_view::{
 use crate::workspace::factory::{run_stage, triage_answer};
 use crate::workspace::factory_board::{
     BoardEntry, RowAction, attempt_outcome, display_stamp, inputs_text, local_offset_secs,
-    pr_url, result_text, stage_about,
+    pr_url, quiet_count, result_text, stage_about,
 };
 
 /// The lines an expanded part shows before it scrolls.
@@ -87,14 +87,6 @@ fn quiet_button(
         .child(label)
 }
 
-fn counted(n: u32, what: &str) -> String {
-    if n == 1 {
-        format!("1 {what}")
-    } else {
-        format!("{n} {what}s")
-    }
-}
-
 impl HarnessWorkspace {
     /// The open stage's record for run `e`, drawn from `bp`; its agent
     /// stages are worked by `agent`.
@@ -154,7 +146,7 @@ impl HarnessWorkspace {
                     .flex_none()
                     .text_xs()
                     .text_color(hx.tx2)
-                    .child(counted(attempts, "attempt")),
+                    .child(quiet_count(attempts, "attempt").0),
             );
         let header = div()
             .flex()
@@ -296,11 +288,17 @@ impl HarnessWorkspace {
             )
             .child(div().text_color(hx.tx1).child(times))
             .child(dot())
-            .child(div().text_color(hx.tx2).child(format!(
-                "{} · {}",
-                counted(a.corrections, "correction"),
-                counted(a.nudges, "nudge")
-            )))
+            .child({
+                let (corrections, hot_c) = quiet_count(a.corrections, "correction");
+                let (nudges, hot_n) = quiet_count(a.nudges, "nudge");
+                let tone = |hot: bool| if hot { hx.tx1 } else { hx.tx2 };
+                div()
+                    .flex()
+                    .gap_1()
+                    .child(div().text_color(tone(hot_c)).child(corrections))
+                    .child(div().text_color(hx.tx2).child("·"))
+                    .child(div().text_color(tone(hot_n)).child(nudges))
+            })
             .child(dot())
             .child(div().text_color(outcome_color).child(outcome));
         let buttons = div()

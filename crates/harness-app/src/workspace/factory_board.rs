@@ -5,10 +5,11 @@
 use std::collections::{BTreeMap, HashMap};
 use std::path::Path;
 use std::sync::Arc;
+use std::time::Duration;
 
 use ::factory::{Blueprint, OpenQuestion, Run, RunState, Stage, StageAttempt, StageResult};
 
-use super::factory::{one_line, run_stage};
+use super::factory::{STALL_AFTER, one_line, run_stage};
 
 /// One run on the board with the task it belongs to.
 #[derive(Debug, Clone)]
@@ -133,13 +134,13 @@ pub(crate) enum Group {
     Done,
 }
 
-/// A group's header in the run list: `NEEDS YOU (2)`.
+/// A group's header in the run list: `Needs you (2)`.
 pub(crate) fn group_header(group: Group, rows: usize) -> String {
     let name = match group {
-        Group::NeedsYou => "NEEDS YOU",
-        Group::Running => "RUNNING",
-        Group::Failed => "FAILED",
-        Group::Done => "DONE",
+        Group::NeedsYou => "Needs you",
+        Group::Running => "Running",
+        Group::Failed => "Failed",
+        Group::Done => "Done",
     };
     format!("{name} ({rows})")
 }
@@ -625,18 +626,30 @@ pub(crate) fn stage_attempts(run: &Run, stage: &str) -> usize {
     run.attempts.iter().filter(|a| a.stage == stage).count()
 }
 
-/// A graph box's status line for `stage`: `✓ 1m`, `● running`,
-/// `⏸ needs approval`, `⏸ needs you`, `failed` or `not reached`, with
-/// ` · N attempts` after it when the run attempted the stage more than once.
-pub(crate) fn stage_status(run: &Run, stage: &str) -> String {
+/// A graph box's status line for `stage`: `Done · 55s`, `Done`,
+/// `Running · 5h 24m` (the current attempt's time so far, to `now_secs`),
+/// `Paused`, `Needs approval`, `Needs you`, `Failed`, `Stopped` or
+/// `Not reached`, with ` · N attempts` after it when the run attempted the
+/// stage more than once.
+pub(crate) fn stage_status(run: &Run, stage: &str, now_secs: u64) -> String {
     let status = match stage_mark(run, stage) {
-        StageMark::Current(CurrentTone::Running) => "● running".to_string(),
+        StageMark::Current(CurrentTone::Running) if run.paused => "Paused".to_string(),
+        StageMark::Current(CurrentTone::Running) => {
+            let started = run
+                .current()
+                .and_then(|a| a.started_at.trim().parse::<u64>().ok());
+            match started {
+                Some(s) => format!("Running · {}", elapsed_text(now_secs.saturating_sub(s))),
+                None => "Running".to_string(),
+            }
+        }
         StageMark::Current(CurrentTone::Waiting) => match run.state {
-            RunState::AwaitingApproval { .. } => "⏸ needs approval".to_string(),
-            _ => "⏸ needs you".to_string(),
+            RunState::AwaitingApproval { .. } => "Needs approval".to_string(),
+            _ => "Needs you".to_string(),
         },
-        StageMark::Current(CurrentTone::Failed) => "failed".to_string(),
-        StageMark::NotReached => "not reached".to_string(),
+        StageMark::Current(CurrentTone::Failed) if run.is_stopped() => "Stopped".to_string(),
+        StageMark::Current(CurrentTone::Failed) => "Failed".to_string(),
+        StageMark::NotReached => "Not reached".to_string(),
         StageMark::Visited => {
             let took = run
                 .attempts
@@ -648,14 +661,106 @@ pub(crate) fn stage_status(run: &Run, stage: &str) -> String {
                     end.checked_sub(a.started_at.parse::<u64>().ok()?)
                 });
             match took {
-                Some(secs) => format!("✓ {}", elapsed_text(secs)),
-                None => "✓".to_string(),
+                Some(secs) => format!("Done · {}", elapsed_text(secs)),
+                None => "Done".to_string(),
             }
         }
     };
     match stage_attempts(run, stage) {
         n if n > 1 => format!("{status} · {n} attempts"),
         _ => status,
+    }
+}
+
+/// An attempt's times for the stage record: `started 11:34pm · 5h 24m so
+/// far` while it runs, `11:34pm → 4:58am · 5h 24m` once finished (the
+/// duration is left off when a stamp does not read).
+#[allow(dead_code)] // used by the redesigned Factory view (a later task); drop then
+pub(crate) fn attempt_times(a: &StageAttempt, now_secs: u64, offset_secs: i32) -> String {
+    let start = display_stamp(&a.started_at, now_secs, offset_secs);
+    let started = a.started_at.trim().parse::<u64>().ok();
+    match a.finished_at.as_deref() {
+        None => match started {
+            Some(s) => format!(
+                "started {start} · {} so far",
+                elapsed_text(now_secs.saturating_sub(s))
+            ),
+            None => format!("started {start}"),
+        },
+        Some(end) => {
+            let end_secs = end.trim().parse::<u64>().ok();
+            let end_text = display_stamp(end, now_secs, offset_secs);
+            match started.zip(end_secs) {
+                Some((s, e)) => format!("{start} → {end_text} · {}", elapsed_text(e.saturating_sub(s))),
+                None => format!("{start} → {end_text}"),
+            }
+        }
+    }
+}
+
+/// A count for the stage record: `("no corrections", false)` for none,
+/// `("1 nudge", true)` or `("2 nudges", true)` otherwise; the bool says
+/// whether to highlight it.
+pub(crate) fn quiet_count(n: u32, what: &str) -> (String, bool) {
+    match n {
+        0 => (format!("no {what}s"), false),
+        1 => (format!("1 {what}"), true),
+        _ => (format!("{n} {what}s"), true),
+    }
+}
+
+/// What a running stage's agent is doing.
+#[allow(dead_code)] // used by the redesigned Factory view (a later task); drop then
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Activity {
+    Working,
+    /// Quiet for this many seconds, below [`STALL_AFTER`].
+    Quiet(u64),
+    /// Quiet for this many seconds, past [`STALL_AFTER`]: a nudge is due.
+    Overdue(u64),
+    Paused,
+}
+
+/// The agent's activity while `run` is running (`quiet_for`: how long its
+/// pane has been idle, `None` when it is not); `None` otherwise.
+#[allow(dead_code)] // used by the redesigned Factory view (a later task); drop then
+pub(crate) fn activity(run: &Run, quiet_for: Option<Duration>) -> Option<Activity> {
+    if !matches!(run.state, RunState::Running { .. }) {
+        return None;
+    }
+    if run.paused {
+        return Some(Activity::Paused);
+    }
+    Some(match quiet_for {
+        None => Activity::Working,
+        Some(d) if d >= STALL_AFTER => Activity::Overdue(d.as_secs()),
+        Some(d) => Activity::Quiet(d.as_secs()),
+    })
+}
+
+/// [`Activity`] in words.
+#[allow(dead_code)] // used by the redesigned Factory view (a later task); drop then
+pub(crate) fn activity_text(a: Activity) -> String {
+    match a {
+        Activity::Working => "Agent working".to_string(),
+        Activity::Quiet(secs) => format!("Quiet for {}", elapsed_text(secs)),
+        Activity::Overdue(secs) => format!("Quiet for {} — a nudge is due", elapsed_text(secs)),
+        Activity::Paused => "Paused".to_string(),
+    }
+}
+
+/// How far along `run` is: `implement · 3 of 4` (the current stage and its
+/// column among the workflow's chips) while it is active, else empty.
+#[allow(dead_code)] // used by the redesigned Factory view (a later task); drop then
+pub(crate) fn progress_label(bp: &Blueprint, run: &Run) -> String {
+    if !run.is_active() {
+        return String::new();
+    }
+    let stage = run_stage(run);
+    let chips = chip_marks(bp, run);
+    match chips.iter().position(|(s, _)| *s == stage) {
+        Some(i) => format!("{stage} · {} of {}", i + 1, chips.len()),
+        None => String::new(),
     }
 }
 
@@ -1280,37 +1385,94 @@ mod tests {
 
     #[test]
     fn group_headers_count_their_rows() {
-        assert_eq!(group_header(Group::NeedsYou, 2), "NEEDS YOU (2)");
-        assert_eq!(group_header(Group::Done, 1), "DONE (1)");
+        assert_eq!(group_header(Group::NeedsYou, 2), "Needs you (2)");
+        assert_eq!(group_header(Group::Done, 1), "Done (1)");
+    }
+
+    #[test]
+    fn attempt_times_running_and_finished() {
+        let mut a = attempt("implement", "1000", None);
+        assert_eq!(attempt_times(&a, 20440, 0), "started 12:16am · 5h 24m so far");
+        a.finished_at = Some("2000".into());
+        assert_eq!(attempt_times(&a, 20440, 0), "12:16am → 12:33am · 16m");
+        let now = epoch(2026, 11, 26, 10, 0) as u64;
+        a.started_at = epoch(2026, 11, 25, 23, 34).to_string();
+        a.finished_at = Some(epoch(2026, 11, 26, 4, 58).to_string());
+        assert_eq!(attempt_times(&a, now, 0), "Nov 25, 11:34pm → 4:58am · 5h 24m");
+    }
+
+    #[test]
+    fn quiet_count_dims_zero() {
+        assert_eq!(quiet_count(0, "correction"), ("no corrections".to_string(), false));
+        assert_eq!(quiet_count(1, "nudge"), ("1 nudge".to_string(), true));
+        assert_eq!(quiet_count(2, "nudge"), ("2 nudges".to_string(), true));
+    }
+
+    #[test]
+    fn activity_states() {
+        let mut r = run("r", "1", running("implement"));
+        assert_eq!(activity(&r, None), Some(Activity::Working));
+        assert_eq!(activity(&r, Some(Duration::from_secs(12))), Some(Activity::Quiet(12)));
+        assert_eq!(activity(&r, Some(Duration::from_secs(180))), Some(Activity::Overdue(180)));
+        assert_eq!(activity(&r, Some(STALL_AFTER)), Some(Activity::Overdue(45)));
+        r.paused = true;
+        assert_eq!(activity(&r, Some(Duration::from_secs(180))), Some(Activity::Paused));
+        let r = run("r", "1", RunState::Completed);
+        assert_eq!(activity(&r, None), None);
+        assert_eq!(activity_text(Activity::Working), "Agent working");
+        assert_eq!(activity_text(Activity::Quiet(12)), "Quiet for 12s");
+        assert_eq!(activity_text(Activity::Overdue(180)), "Quiet for 3m — a nudge is due");
+        assert_eq!(activity_text(Activity::Paused), "Paused");
+    }
+
+    #[test]
+    fn progress_label_counts_columns() {
+        let bp = Blueprint::builtin();
+        let mut r = run("r", "1", running("implement"));
+        r.attempts.push(attempt("implement", "1", None));
+        assert_eq!(progress_label(&bp, &r), "implement · 3 of 4");
+        r.state = RunState::Completed;
+        assert_eq!(progress_label(&bp, &r), "");
     }
 
     #[test]
     fn stage_status_lines() {
+        // The spec attempt started at 1100.
+        const NOW: u64 = 1100 + 3900;
         let mut r = run("r", "1", RunState::AwaitingApproval { stage: "spec".into() });
         let mut triage = attempt("triage", "1000", done("spec", &[]));
         triage.finished_at = Some("1100".into());
         r.attempts.push(triage);
         r.attempts.push(attempt("spec", "1100", done("implement", &[])));
-        assert_eq!(stage_status(&r, "triage"), "✓ 1m");
-        assert_eq!(stage_status(&r, "spec"), "⏸ needs approval");
-        assert_eq!(stage_status(&r, "implement"), "not reached");
+        assert_eq!(stage_status(&r, "triage", NOW), "Done · 1m");
+        assert_eq!(stage_status(&r, "spec", NOW), "Needs approval");
+        assert_eq!(stage_status(&r, "implement", NOW), "Not reached");
         r.state = RunState::NeedsYou {
             stage: "spec".into(),
             question: "q".into(),
         };
-        assert_eq!(stage_status(&r, "spec"), "⏸ needs you");
+        assert_eq!(stage_status(&r, "spec", NOW), "Needs you");
         r.state = running("spec");
-        assert_eq!(stage_status(&r, "spec"), "● running");
+        assert_eq!(stage_status(&r, "spec", NOW), "Running · 1h 5m");
         r.state = RunState::Failed {
             stage: "spec".into(),
             reason: "x".into(),
         };
-        assert_eq!(stage_status(&r, "spec"), "failed");
+        assert_eq!(stage_status(&r, "spec", NOW), "Failed");
+        r.state = RunState::Failed {
+            stage: "spec".into(),
+            reason: ::factory::STOPPED_REASON.into(),
+        };
+        assert_eq!(stage_status(&r, "spec", NOW), "Stopped");
+        r.state = running("spec");
+        r.paused = true;
+        assert_eq!(stage_status(&r, "spec", NOW), "Paused");
+        r.paused = false;
         r.state = RunState::Completed;
-        assert_eq!(stage_status(&r, "spec"), "✓");
+        assert_eq!(stage_status(&r, "spec", NOW), "Done");
         assert_eq!(stage_attempts(&r, "spec"), 1);
         r.attempts.push(attempt("spec", "1200", None));
-        assert_eq!(stage_status(&r, "spec"), "✓ · 2 attempts");
+        assert_eq!(stage_status(&r, "spec", NOW), "Done · 2 attempts");
         assert_eq!(stage_attempts(&r, "spec"), 2);
     }
 

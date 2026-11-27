@@ -285,6 +285,20 @@ pub fn fmt_cpu(pct: f32) -> String {
     format!("{:.0}%", pct.max(0.0))
 }
 
+/// `"12.5 cores"` — a CPU percent (100 = one core) as cores, one decimal with
+/// a trailing `.0` dropped: `"1 core"` at 100, `"0.3 cores"`, `"0 cores"`.
+#[allow(dead_code)] // used by the redesigned Factory view (a later task); drop then
+pub fn fmt_cores(pct: f32) -> String {
+    let tenths = (pct.max(0.0) / 10.0).round() as u64;
+    let text = if tenths.is_multiple_of(10) {
+        (tenths / 10).to_string()
+    } else {
+        format!("{}.{}", tenths / 10, tenths % 10)
+    };
+    let unit = if tenths == 10 { "core" } else { "cores" };
+    format!("{text} {unit}")
+}
+
 /// `"480 MB"` / `"2.1 GB"` — GB with one decimal at and above 1 GiB, whole MB
 /// below it. Binary units, matching Activity Monitor's "memory" column.
 pub fn fmt_mem(bytes: u64) -> String {
@@ -579,6 +593,16 @@ mod tests {
             "220%",
             "a multi-core subtree may exceed 100"
         );
+    }
+
+    #[test]
+    fn fmt_cores_values() {
+        assert_eq!(fmt_cores(1250.0), "12.5 cores");
+        assert_eq!(fmt_cores(100.0), "1 core");
+        assert_eq!(fmt_cores(30.0), "0.3 cores");
+        assert_eq!(fmt_cores(0.0), "0 cores");
+        assert_eq!(fmt_cores(-4.0), "0 cores");
+        assert_eq!(fmt_cores(200.0), "2 cores");
     }
 
     #[test]

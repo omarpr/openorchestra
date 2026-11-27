@@ -1542,7 +1542,7 @@ impl HarnessWorkspace {
                         .text_size(px(11.0 * s))
                         .line_height(px(14.0 * s))
                         .text_color(status_color)
-                        .child(stage_status(&e.run, stage)),
+                        .child(stage_status(&e.run, stage, now_secs())),
                 )
         });
         div()
