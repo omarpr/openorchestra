@@ -10,7 +10,7 @@ pub mod review;
 pub mod run;
 pub mod store;
 
-pub use blueprint::{Blueprint, BlueprintError, Field, Route, Stage, END};
+pub use blueprint::{Blueprint, BlueprintError, Field, ForemanJob, Route, Stage, END};
 pub use layout::{layout, reruns_for, Edge, EdgeKind, Layout, NodePos, Rerun};
 pub use prompt::{launch_line, render_stage_prompt};
 pub use result::{parse_result, value_text, StageResult};

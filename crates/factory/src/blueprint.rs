@@ -29,6 +29,47 @@ pub struct Stage {
     pub to: Vec<Route>,
     /// A line or two for people on what the stage does; not the agent's prompt.
     pub about: Option<String>,
+    /// The agent kind that runs the stage, as written (`claude-code`,
+    /// `codex`, `pi`, `other`); `None` = the task's agent.
+    pub agent: Option<String>,
+    pub model: Option<String>,
+    pub effort: Option<String>,
+    /// How many attempts the stage may have in one run; `None` = no cap.
+    pub max_rounds: Option<u32>,
+    /// What a foreman stage does; `Some` on every foreman stage.
+    pub does: Option<ForemanJob>,
+}
+
+/// A job the app does itself on a foreman stage.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ForemanJob {
+    Deliver,
+    OpenPr,
+    WatchCi,
+}
+
+impl ForemanJob {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            ForemanJob::Deliver => "deliver",
+            ForemanJob::OpenPr => "open_pr",
+            ForemanJob::WatchCi => "watch_ci",
+        }
+    }
+
+    /// The `when:` values a stage's routes match on.
+    pub fn outcomes(self) -> &'static [&'static str] {
+        match self {
+            ForemanJob::WatchCi => &["green", "red"],
+            _ => &[],
+        }
+    }
+
+    fn from_name(name: &str) -> Option<ForemanJob> {
+        [ForemanJob::Deliver, ForemanJob::OpenPr, ForemanJob::WatchCi]
+            .into_iter()
+            .find(|j| j.as_str() == name)
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -65,6 +106,12 @@ pub enum BlueprintError {
     /// A stage name outside `[A-Za-z0-9_-]+`, or the reserved `end`. Stage
     /// names become folder names, so they must not carry path separators.
     BadStageName(String),
+    /// A stage key that is unknown, misplaced or inconsistent with the
+    /// stage's routes.
+    BadStageKey {
+        stage: String,
+        problem: String,
+    },
 }
 
 impl std::fmt::Display for BlueprintError {
@@ -89,6 +136,9 @@ impl std::fmt::Display for BlueprintError {
                 f,
                 "stage name {n:?} must be letters, digits, `-` or `_` and not `end`"
             ),
+            BlueprintError::BadStageKey { stage, problem } => {
+                write!(f, "stage {stage:?}: {problem}")
+            }
         }
     }
 }
@@ -129,6 +179,16 @@ struct RawStage {
     to: Option<RawTo>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     about: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    agent: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    model: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    effort: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    max_rounds: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    does: Option<String>,
 }
 
 #[derive(Deserialize, Serialize)]
@@ -285,11 +345,67 @@ impl Blueprint {
                     });
                 }
             }
+            let worker = rs.worker.clone().unwrap_or_else(|| raw.worker.clone());
+            let foreman = worker == raw.worker;
+            let bad = |problem: String| BlueprintError::BadStageKey {
+                stage: name.clone(),
+                problem,
+            };
+            if let Some(a) = &rs.agent {
+                if !["claude-code", "codex", "pi", "other"].contains(&a.as_str()) {
+                    return Err(bad(format!("unknown agent {a:?}")));
+                }
+            }
+            let named_job = match &rs.does {
+                None => None,
+                Some(d) => Some(
+                    ForemanJob::from_name(d).ok_or_else(|| bad(format!("unknown job {d:?}")))?,
+                ),
+            };
+            let kind = if foreman { "foreman" } else { "agent" };
+            if !foreman && rs.does.is_some() {
+                return Err(bad(format!("\"does\" is not allowed on a {kind} stage")));
+            }
+            if foreman {
+                for (key, set) in [
+                    ("agent", rs.agent.is_some()),
+                    ("model", rs.model.is_some()),
+                    ("effort", rs.effort.is_some()),
+                    ("max_rounds", rs.max_rounds.is_some()),
+                ] {
+                    if set {
+                        return Err(bad(format!("\"{key}\" is not allowed on a {kind} stage")));
+                    }
+                }
+            }
+            if rs.max_rounds == Some(0) {
+                return Err(bad("max_rounds must be at least 1".to_string()));
+            }
+            let does = foreman.then(|| named_job.unwrap_or(ForemanJob::Deliver));
+            match does {
+                Some(ForemanJob::WatchCi) => {
+                    let whens: Vec<_> = to.iter().map(|r| r.when.as_deref()).collect();
+                    if !(whens.len() == 2
+                        && whens.contains(&Some("green"))
+                        && whens.contains(&Some("red")))
+                    {
+                        return Err(bad(
+                            "watch_ci needs one \"green\" and one \"red\" route".to_string()
+                        ));
+                    }
+                }
+                // Only when written: a pre-2b foreman stage without `does`
+                // may already branch, and must keep loading.
+                Some(job) if named_job.is_some() && to.len() > 1 => {
+                    return Err(bad(format!("{} takes one route", job.as_str())));
+                }
+                _ => {}
+            }
             stages.insert(
                 name.clone(),
                 Stage {
                     name: name.clone(),
-                    worker: rs.worker.clone().unwrap_or_else(|| raw.worker.clone()),
+                    worker,
                     approval: rs.approval,
                     inputs,
                     outputs,
@@ -301,6 +417,11 @@ impl Blueprint {
                         .map(str::trim)
                         .filter(|a| !a.is_empty())
                         .map(str::to_string),
+                    agent: rs.agent.clone(),
+                    model: rs.model.clone(),
+                    effort: rs.effort.clone(),
+                    max_rounds: rs.max_rounds,
+                    does,
                 },
             );
         }
@@ -335,6 +456,14 @@ impl Blueprint {
                     prompt: Some(RawPrompt::Text(s.prompt.clone())),
                     to: Some(RawTo::Many(to)),
                     about: s.about.clone(),
+                    agent: s.agent.clone(),
+                    model: s.model.clone(),
+                    effort: s.effort.clone(),
+                    max_rounds: s.max_rounds,
+                    does: s
+                        .does
+                        .filter(|j| *j != ForemanJob::Deliver)
+                        .map(|j| j.as_str().to_string()),
                 };
                 (name.clone(), raw)
             })
@@ -661,5 +790,140 @@ mod tests {
         assert_eq!(bp.stage("a").unwrap().prompt, "do the thing");
         assert_eq!(bp.name, "custom");
         assert_eq!(bp.worker, "foreman");
+    }
+
+    #[test]
+    fn a_foreman_stage_without_does_is_deliver() {
+        let bp = Blueprint::builtin();
+        let handoff = bp.stage("handoff").unwrap();
+        assert_eq!(handoff.does, Some(ForemanJob::Deliver));
+        let triage = bp.stage("triage").unwrap();
+        assert_eq!(triage.does, None);
+        assert_eq!(triage.agent, None);
+    }
+
+    #[test]
+    fn agent_model_effort_and_max_rounds_are_read() {
+        let yaml = one_stage(
+            "      worker: builder\n      agent: codex\n      model: gpt-5\n      effort: high\n      max_rounds: 2\n      to: end\n",
+        );
+        let bp = Blueprint::parse(&yaml, &no_files).unwrap();
+        let a = bp.stage("a").unwrap();
+        assert_eq!(a.agent.as_deref(), Some("codex"));
+        assert_eq!(a.model.as_deref(), Some("gpt-5"));
+        assert_eq!(a.effort.as_deref(), Some("high"));
+        assert_eq!(a.max_rounds, Some(2));
+        assert_eq!(a.does, None);
+    }
+
+    fn bad_key(extra: &str) -> String {
+        match Blueprint::parse(&one_stage(extra), &no_files) {
+            Err(BlueprintError::BadStageKey { stage, problem }) => {
+                assert_eq!(stage, "a");
+                problem
+            }
+            other => panic!("expected BadStageKey, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn bad_stage_keys_are_rejected() {
+        assert_eq!(
+            bad_key("      worker: builder\n      agent: gemini\n      to: end\n"),
+            "unknown agent \"gemini\""
+        );
+        assert_eq!(
+            bad_key("      does: ship\n      to: end\n"),
+            "unknown job \"ship\""
+        );
+        assert_eq!(
+            bad_key("      worker: builder\n      does: deliver\n      to: end\n"),
+            "\"does\" is not allowed on a agent stage"
+        );
+        for key in ["agent: codex", "model: m", "effort: high", "max_rounds: 2"] {
+            let name = key.split(':').next().unwrap();
+            assert_eq!(
+                bad_key(&format!("      {key}\n      to: end\n")),
+                format!("\"{name}\" is not allowed on a foreman stage")
+            );
+        }
+        assert_eq!(
+            bad_key("      does: watch_ci\n      to: end\n"),
+            "watch_ci needs one \"green\" and one \"red\" route"
+        );
+        assert_eq!(
+            bad_key(
+                "      does: watch_ci\n      to:\n        - { stage: end, when: green }\n        - { stage: end, when: green }\n"
+            ),
+            "watch_ci needs one \"green\" and one \"red\" route"
+        );
+        assert_eq!(
+            bad_key(
+                "      does: open_pr\n      to:\n        - { stage: end }\n        - { stage: a }\n"
+            ),
+            "open_pr takes one route"
+        );
+        assert_eq!(
+            bad_key(
+                "      does: deliver\n      to:\n        - { stage: end }\n        - { stage: a }\n"
+            ),
+            "deliver takes one route"
+        );
+        assert_eq!(
+            bad_key("      worker: builder\n      max_rounds: 0\n      to: end\n"),
+            "max_rounds must be at least 1"
+        );
+        assert_eq!(
+            BlueprintError::BadStageKey {
+                stage: "a".into(),
+                problem: "p".into()
+            }
+            .to_string(),
+            "stage \"a\": p"
+        );
+    }
+
+    #[test]
+    fn foreman_job_names_and_outcomes() {
+        assert_eq!(ForemanJob::OpenPr.as_str(), "open_pr");
+        assert_eq!(ForemanJob::WatchCi.as_str(), "watch_ci");
+        assert_eq!(ForemanJob::Deliver.as_str(), "deliver");
+        assert_eq!(ForemanJob::WatchCi.outcomes(), &["green", "red"]);
+        assert!(ForemanJob::Deliver.outcomes().is_empty());
+        assert!(ForemanJob::OpenPr.outcomes().is_empty());
+    }
+
+    #[test]
+    fn new_keys_round_trip_through_to_yaml() {
+        let yaml = "blueprint:
+  start:
+    to: build
+  stages:
+    build:
+      worker: builder
+      agent: other
+      model: gpt-5
+      effort: high
+      max_rounds: 3
+      prompt: hi
+      to: pr
+    pr:
+      does: open_pr
+      to: watch
+    watch:
+      does: watch_ci
+      to:
+        - { stage: handoff, when: green }
+        - { stage: build, when: red }
+    handoff:
+      does: deliver
+      to: end
+";
+        let bp = Blueprint::parse(yaml, &no_files).unwrap();
+        assert_eq!(bp.stage("pr").unwrap().does, Some(ForemanJob::OpenPr));
+        assert_eq!(bp.stage("build").unwrap().max_rounds, Some(3));
+        let out = bp.to_yaml();
+        assert!(!out.contains("does: deliver"));
+        assert_eq!(Blueprint::parse(&out, &no_files).unwrap(), bp);
     }
 }
