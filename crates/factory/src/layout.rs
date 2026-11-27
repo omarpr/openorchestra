@@ -64,7 +64,9 @@ fn classify<'a>(
     stack.push(name);
     for (i, route) in stage.to.iter().enumerate() {
         let target = route.stage.as_str();
-        if target == END {
+        // A route to a stage the workflow lacks (an editor's mid-edit
+        // workflow, which the problems list reports) is not drawn.
+        if target == END || !bp.stages.contains_key(target) {
             continue;
         }
         let kind = if target == name {
@@ -104,7 +106,7 @@ pub fn layout(bp: &Blueprint, reruns: &[(String, Rerun)]) -> Layout {
     for name in order.iter().chain(unreachable.iter()) {
         let reachable = visited.contains(name);
         for (i, route) in bp.stages[*name].to.iter().enumerate() {
-            if route.stage == END {
+            if route.stage == END || !bp.stages.contains_key(&route.stage) {
                 continue;
             }
             let kind = if reachable {
@@ -254,6 +256,33 @@ mod tests {
             .iter()
             .map(|e| (e.from.as_str(), e.to.as_str(), e.kind))
             .collect()
+    }
+
+    #[test]
+    fn a_route_to_a_missing_stage_is_left_out() {
+        // An editor's workflow mid-edit: the problems list reports the
+        // route; the graph just goes without it.
+        let mut b = bp(&[("a", &["b"]), ("b", &["end"]), ("c", &["a"])], "a");
+        for from in ["a", "c"] {
+            b.stages
+                .get_mut(from)
+                .unwrap()
+                .to
+                .push(crate::blueprint::Route {
+                    stage: "ghost".into(),
+                    when: None,
+                });
+        }
+        let l = layout(&b, &[]);
+        assert_eq!(col_row(&l), [("a", 0, 0), ("b", 1, 0), ("c", 2, 0)]);
+        assert_eq!(
+            kinds(&l),
+            [("a", "b", EdgeKind::Forward), ("c", "a", EdgeKind::Back)]
+        );
+        // A start that is gone: every stage is unreachable, nothing panics.
+        b.start = "ghost".into();
+        let l = layout(&b, &[]);
+        assert_eq!(l.nodes.len(), 3);
     }
 
     #[test]
