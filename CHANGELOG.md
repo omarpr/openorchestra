@@ -29,6 +29,7 @@ Unreleased is empty.
 
 ### Fixed
 
+- Lines openOrchestra types into a Codex agent (answers, nudges, Resume) are submitted, instead of being left in Codex's input box.
 - After a restart, a worktree whose editor, chat or diff tab was the one shown opens on that tab again, instead of on another tab.
 - Sidebar task rows line up: a task's repo rows sit under its title, the guide line runs under the avatar, the selected row's highlight spans the tile evenly and badges end at the tile's right padding.
 - The task list uses the sidebar's free space when Projects is collapsed, instead of stopping at 30% of its height.

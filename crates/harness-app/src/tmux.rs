@@ -648,6 +648,11 @@ const LIST_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(2);
 /// How long a `send-keys` may take before we give up on it.
 const SEND_KEYS_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(3);
 
+/// Pause between typing a line and pressing Enter. Codex treats an Enter that
+/// arrives within a paste burst as part of the paste, leaving the line unsent
+/// in its input box.
+const ENTER_AFTER_TEXT: std::time::Duration = std::time::Duration::from_millis(300);
+
 /// Send a command line to a live session and press Enter. Best-effort and
 /// bounded; callers on the UI thread should still run it off-thread. Enter is
 /// skipped if the text did not go through, so a half-delivered line is never
@@ -664,6 +669,7 @@ pub fn send_keys(session: &str, command: &str) -> bool {
         log::warn!("send-keys to {session} failed or timed out; not pressing Enter");
         return false;
     }
+    std::thread::sleep(ENTER_AFTER_TEXT);
     run_bounded(&["send-keys", "-t", session, "Enter"], SEND_KEYS_TIMEOUT)
         .is_some_and(|o| o.status.success())
 }
@@ -749,6 +755,11 @@ pub fn cancel_copy_mode(session: &str) {
 mod tests {
     use super::*;
     use std::path::PathBuf;
+
+    #[test]
+    fn enter_waits_past_a_paste_burst() {
+        assert!(ENTER_AFTER_TEXT >= std::time::Duration::from_millis(250));
+    }
 
     fn cmd() -> AgentCommand {
         AgentCommand {
