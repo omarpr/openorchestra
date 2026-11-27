@@ -171,6 +171,15 @@ impl Run {
             .unwrap_or(stage.approval)
     }
 
+    /// Each attempt's stage paired with the next attempt's stage, in order;
+    /// a rerun is a pair with the same stage.
+    pub fn path(&self) -> Vec<(String, String)> {
+        self.attempts
+            .windows(2)
+            .map(|w| (w[0].stage.clone(), w[1].stage.clone()))
+            .collect()
+    }
+
     pub fn current(&self) -> Option<&StageAttempt> {
         self.attempts.last()
     }
