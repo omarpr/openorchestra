@@ -5,7 +5,10 @@ use std::path::Path;
 use serde::Deserialize;
 
 use crate::runner::{CommandOutput, CommandRunner, SystemRunner};
-use crate::{CheckRun, CheckStatus, CreatePrRequest, Forge, ForgeError, PrInfo, PrState};
+use crate::{
+    CheckDetail, CheckRun, CheckStatus, CreatePrRequest, Forge, ForgeError, HeadChecks, PrInfo,
+    PrState,
+};
 
 /// `gh`-CLI-backed [`Forge`]. Reuses the user's `gh auth login` — zero auth
 /// work in the harness (§6.3).
@@ -118,6 +121,75 @@ struct GhCheck {
     /// `pass` | `fail` | `pending` | `skipping` | `cancel`
     #[serde(default)]
     bucket: String,
+}
+
+/// Wire shape of `gh pr view --json headRefOid,state,isDraft,statusCheckRollup`.
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct GhHeadChecks {
+    #[serde(default)]
+    head_ref_oid: String,
+    state: String,
+    #[serde(default)]
+    is_draft: bool,
+    #[serde(default)]
+    status_check_rollup: Vec<GhRollupEntry>,
+}
+
+/// One `statusCheckRollup` entry: a `CheckRun` or a `StatusContext`. Fields
+/// of the other kind are simply absent.
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct GhRollupEntry {
+    #[serde(default)]
+    name: String,
+    #[serde(default)]
+    status: String,
+    #[serde(default)]
+    conclusion: String,
+    #[serde(default)]
+    details_url: Option<String>,
+    #[serde(default)]
+    context: String,
+    #[serde(default)]
+    state: String,
+    #[serde(default)]
+    target_url: Option<String>,
+}
+
+fn map_rollup_result(result: &str) -> CheckStatus {
+    match result {
+        "SUCCESS" => CheckStatus::Pass,
+        "FAILURE" | "ERROR" | "TIMED_OUT" | "CANCELLED" | "ACTION_REQUIRED" | "STARTUP_FAILURE" => {
+            CheckStatus::Fail
+        }
+        "SKIPPED" | "NEUTRAL" => CheckStatus::Skipped,
+        _ => CheckStatus::Running,
+    }
+}
+
+fn map_rollup_entry(e: &GhRollupEntry) -> CheckDetail {
+    let non_empty = |u: &Option<String>| u.clone().filter(|u| !u.is_empty());
+    if e.context.is_empty() {
+        // A CheckRun still queued or in progress is running whatever its
+        // (empty) conclusion says.
+        let status = if e.status == "COMPLETED" {
+            map_rollup_result(&e.conclusion)
+        } else {
+            CheckStatus::Running
+        };
+        CheckDetail {
+            name: e.name.clone(),
+            status,
+            url: non_empty(&e.details_url),
+        }
+    } else {
+        CheckDetail {
+            name: e.context.clone(),
+            status: map_rollup_result(&e.state),
+            url: non_empty(&e.target_url),
+        }
+    }
 }
 
 /// The pull request URL `gh pr create` prints as its last line, with its
@@ -361,6 +433,83 @@ impl<R: CommandRunner> Forge for GhCli<R> {
 
         Err(ForgeError::Parse {
             message: "gh pr checks output was not a JSON array".to_string(),
+        })
+    }
+
+    fn pr_head_checks(
+        &self,
+        repo_dir: &Path,
+        pr_url: &str,
+    ) -> Result<Option<HeadChecks>, ForgeError> {
+        self.ensure_available()?;
+        // By URL (gh looks it up by number), after `--`: a branch lookup goes
+        // through GitHub search and misses a PR made seconds ago.
+        let out = self.run_gh(
+            repo_dir,
+            &[
+                "pr",
+                "view",
+                "--json",
+                "headRefOid,state,isDraft,statusCheckRollup",
+                "--",
+                pr_url,
+            ],
+        )?;
+        if !out.success() {
+            if is_no_pr_error(&out.stderr) || out.stderr.contains("Could not resolve to") {
+                return Ok(None);
+            }
+            return Err(ForgeError::CommandFailed {
+                message: format!(
+                    "gh pr view failed ({}): {}",
+                    os_compat::process::exit_text(out.status),
+                    out.stderr.trim()
+                ),
+            });
+        }
+        let view: GhHeadChecks =
+            serde_json::from_str(&out.stdout).map_err(|e| ForgeError::Parse {
+                message: format!("gh pr view output: {e}"),
+            })?;
+        Ok(Some(HeadChecks {
+            head: view.head_ref_oid,
+            state: map_pr_state(&view.state, view.is_draft)?,
+            checks: view
+                .status_check_rollup
+                .iter()
+                .map(map_rollup_entry)
+                .collect(),
+        }))
+    }
+
+    fn failed_log(&self, repo_dir: &Path, run_id: u64) -> Result<String, ForgeError> {
+        self.ensure_available()?;
+        let id = run_id.to_string();
+        let out = self.run_gh(repo_dir, &["run", "view", &id, "--log-failed"])?;
+        if !out.success() {
+            return Err(ForgeError::CommandFailed {
+                message: format!(
+                    "gh run view failed ({}): {}",
+                    os_compat::process::exit_text(out.status),
+                    out.stderr.trim()
+                ),
+            });
+        }
+        Ok(out.stdout)
+    }
+
+    fn mark_ready(&self, repo_dir: &Path, pr_url: &str) -> Result<(), ForgeError> {
+        self.ensure_available()?;
+        let out = self.run_gh(repo_dir, &["pr", "ready", "--", pr_url])?;
+        if out.success() {
+            return Ok(());
+        }
+        Err(ForgeError::CommandFailed {
+            message: format!(
+                "gh pr ready failed ({}): {}",
+                os_compat::process::exit_text(out.status),
+                out.stderr.trim()
+            ),
         })
     }
 }

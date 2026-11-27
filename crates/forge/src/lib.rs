@@ -117,6 +117,43 @@ pub trait Forge: Send + Sync {
     /// than something a poller could ever trigger: creating a PR is
     /// outward-facing and must stay a thing the user asked for.
     fn create_pr(&self, repo_dir: &Path, req: &CreatePrRequest) -> Result<PrInfo, ForgeError>;
+
+    /// The PR at `pr_url`: its head commit, state and every check on that head.
+    /// Read by URL, not branch: finding a PR by branch goes through GitHub
+    /// search, which misses a new PR for seconds. `None` means no such PR.
+    fn pr_head_checks(
+        &self,
+        _repo_dir: &Path,
+        _pr_url: &str,
+    ) -> Result<Option<HeadChecks>, ForgeError> {
+        Err(ForgeError::Unavailable)
+    }
+
+    /// The log of the failed steps of Actions run `run_id`.
+    fn failed_log(&self, _repo_dir: &Path, _run_id: u64) -> Result<String, ForgeError> {
+        Err(ForgeError::Unavailable)
+    }
+
+    /// Take the PR at `pr_url` out of draft.
+    fn mark_ready(&self, _repo_dir: &Path, _pr_url: &str) -> Result<(), ForgeError> {
+        Err(ForgeError::Unavailable)
+    }
+}
+
+/// A PR's head commit with the state of every check reported on it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct HeadChecks {
+    pub head: String,
+    pub state: PrState,
+    pub checks: Vec<CheckDetail>,
+}
+
+/// One check on a PR's head, with where to read more about it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CheckDetail {
+    pub name: String,
+    pub status: CheckStatus,
+    pub url: Option<String>,
 }
 
 /// A request to open a pull request.

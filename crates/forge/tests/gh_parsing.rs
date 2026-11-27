@@ -527,3 +527,97 @@ fn present_gh_binary_reports_available() {
     let gh = GhCli::with_runner(FakeRunner::new(true));
     assert!(gh.available());
 }
+
+// ---- pr_head_checks, failed_log, mark_ready --------------------------------
+
+const HEAD_CHECKS_MIXED: &str = include_str!("../fixtures/pr_head_checks_mixed.json");
+const PR_URL: &str = "https://github.com/o/r/pull/128";
+const HEAD_CHECKS_ARGS: &str =
+    "pr view --json headRefOid,state,isDraft,statusCheckRollup -- https://github.com/o/r/pull/128";
+
+#[test]
+fn head_checks_map_check_runs_and_status_contexts() {
+    let gh =
+        GhCli::with_runner(FakeRunner::new(true).ok(HEAD_CHECKS_ARGS, 0, HEAD_CHECKS_MIXED, ""));
+    let hc = gh.pr_head_checks(repo(), PR_URL).unwrap().unwrap();
+    assert_eq!(hc.head, "9f3c2a1b7d");
+    assert_eq!(hc.state, PrState::Draft);
+    let got: Vec<(&str, CheckStatus, Option<&str>)> = hc
+        .checks
+        .iter()
+        .map(|c| (c.name.as_str(), c.status, c.url.as_deref()))
+        .collect();
+    assert_eq!(
+        got,
+        vec![
+            (
+                "test",
+                CheckStatus::Pass,
+                Some("https://github.com/o/r/actions/runs/101/job/1")
+            ),
+            (
+                "clippy",
+                CheckStatus::Fail,
+                Some("https://github.com/o/r/actions/runs/102/job/2")
+            ),
+            (
+                "docs",
+                CheckStatus::Skipped,
+                Some("https://github.com/o/r/actions/runs/103/job/3")
+            ),
+            (
+                "windows",
+                CheckStatus::Running,
+                Some("https://github.com/o/r/actions/runs/104/job/4")
+            ),
+            ("queued", CheckStatus::Running, None),
+            ("ci/legacy", CheckStatus::Pass, Some("https://ci.example/1")),
+            ("ci/broken", CheckStatus::Fail, None),
+            ("ci/wait", CheckStatus::Running, None),
+        ]
+    );
+}
+
+#[test]
+fn no_pr_is_none_for_head_checks() {
+    let gh = GhCli::with_runner(FakeRunner::new(true).ok(
+        HEAD_CHECKS_ARGS,
+        1,
+        "",
+        "no pull requests found for branch \"feat/nav\"\n",
+    ));
+    assert_eq!(gh.pr_head_checks(repo(), PR_URL).unwrap(), None);
+}
+
+#[test]
+fn head_checks_failure_is_an_error() {
+    let gh = GhCli::with_runner(FakeRunner::new(true).ok(HEAD_CHECKS_ARGS, 1, "", "boom"));
+    assert!(matches!(
+        gh.pr_head_checks(repo(), PR_URL),
+        Err(ForgeError::CommandFailed { .. })
+    ));
+}
+
+#[test]
+fn mark_ready_passes_the_url_after_the_separator() {
+    let gh = GhCli::with_runner(FakeRunner::new(true).ok(
+        "pr ready -- https://github.com/o/r/pull/128",
+        0,
+        "",
+        "",
+    ));
+    gh.mark_ready(repo(), PR_URL).unwrap();
+    let gh = GhCli::with_runner(FakeRunner::new(true).ok("pr ready -- --web", 0, "", ""));
+    gh.mark_ready(repo(), "--web").unwrap();
+}
+
+#[test]
+fn failed_log_returns_stdout() {
+    let gh = GhCli::with_runner(FakeRunner::new(true).ok(
+        "run view 102 --log-failed",
+        0,
+        "step\terror here\n",
+        "",
+    ));
+    assert_eq!(gh.failed_log(repo(), 102).unwrap(), "step\terror here\n");
+}
