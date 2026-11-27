@@ -1,13 +1,14 @@
 //! The CI watch's decision: given the head commit the factory pushed and what
 //! the forge reports for the PR, wait, call CI green or red, or stop the run;
 //! and the outputs and failure report a finished watch records. No gpui and
-//! no clock: the forge is passed in, and the caller times the polls.
+//! no clock: the forge's answers are passed in, and the caller times the
+//! polls and the reads.
 
 use std::collections::{BTreeMap, HashMap};
 use std::path::Path;
 use std::time::Duration;
 
-use forge::{CheckStatus, Forge, HeadChecks, PrState};
+use forge::{CheckStatus, HeadChecks, PrState};
 
 use super::factory::forge_error_text;
 
@@ -21,6 +22,12 @@ pub(crate) const CI_SETTLE: Duration = Duration::from_secs(2 * 60);
 pub(crate) const CI_POLL: Duration = Duration::from_secs(30);
 /// How long the watch waits for CI to finish before it gives up.
 pub(crate) const CI_TIMEOUT: Duration = Duration::from_secs(120 * 60);
+/// How long one read of the PR's checks may take before it counts as a
+/// failed read: a hung `gh` must not hold the watch past [`CI_TIMEOUT`].
+pub(crate) const CI_READ_TIMEOUT: Duration = Duration::from_secs(60);
+/// How long a red watch waits for its failed logs before it reports the
+/// failed checks without them.
+pub(crate) const CI_LOGS_TIMEOUT: Duration = Duration::from_secs(3 * 60);
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) enum CiDecision {
@@ -143,20 +150,27 @@ fn check_status_name(status: forge::CheckStatus) -> &'static str {
     }
 }
 
-/// One poll of the CI watch: what the forge reports for the PR at `pr_url`
-/// (its checks, empty when it reported none) and what that means for the
-/// commit `pushed` `since_push` ago (`has_workflows`: see [`ci_decision`]).
-/// A failed read is waited out (up to the watch's timeout), except a
-/// missing or signed-out `gh`.
-pub(crate) fn ci_poll(
-    forge: &impl Forge,
-    cwd: &Path,
-    pr_url: &str,
+/// One poll of the CI watch: what the forge's read of the PR's head gave
+/// (`None`: no answer within [`CI_READ_TIMEOUT`], a failed read like any
+/// other), the PR's checks (empty when it reported none), and what that
+/// means for the commit `pushed` `since_push` ago (`has_workflows`: see
+/// [`ci_decision`]). A failed read is waited out (up to the watch's
+/// timeout), except a missing or signed-out `gh`.
+pub(crate) fn ci_read(
+    read: Option<Result<Option<HeadChecks>, forge::ForgeError>>,
     pushed: &str,
     since_push: Duration,
     has_workflows: bool,
 ) -> (CiDecision, Vec<forge::CheckDetail>) {
-    match forge.pr_head_checks(cwd, pr_url) {
+    let read = read.unwrap_or_else(|| {
+        Err(forge::ForgeError::CommandFailed {
+            message: format!(
+                "gh pr view did not answer within {} s",
+                CI_READ_TIMEOUT.as_secs()
+            ),
+        })
+    });
+    match read {
         Ok(seen) => {
             let decision = ci_decision(pushed, seen.as_ref(), since_push, has_workflows);
             (decision, seen.map(|s| s.checks).unwrap_or_default())
@@ -164,8 +178,9 @@ pub(crate) fn ci_poll(
         Err(e @ forge::ForgeError::Unavailable) => {
             (CiDecision::Stop(forge_error_text(&e)), Vec::new())
         }
-        // Deliberate: a read that keeps failing (gh errors, no network) is
-        // given the whole timeout, then stops the run with the forge's error.
+        // Deliberate: a read that keeps failing (gh errors, no network, no
+        // answer) is given the whole timeout, then stops the run with the
+        // forge's error.
         Err(e) if since_push >= CI_TIMEOUT => {
             (CiDecision::Stop(forge_error_text(&e)), Vec::new())
         }
@@ -176,10 +191,25 @@ pub(crate) fn ci_poll(
     }
 }
 
+/// The error a red watch's failed logs give when they did not all come
+/// within [`CI_LOGS_TIMEOUT`].
+pub(crate) fn ci_logs_timed_out() -> forge::ForgeError {
+    forge::ForgeError::CommandFailed {
+        message: format!(
+            "gh run view did not answer within {} min",
+            CI_LOGS_TIMEOUT.as_secs() / 60
+        ),
+    }
+}
+
 /// The text of a red watch's `ci-failures.md`: each failed check's name,
 /// link and the last 200 lines (at most 20 KB) of its Actions run's failed
 /// log (fetched once per run).
-pub(crate) fn ci_failures_text(forge: &impl Forge, cwd: &Path, checks: &[forge::CheckDetail]) -> String {
+/// `log` fetches a run's failed log.
+pub(crate) fn ci_failures_text(
+    checks: &[forge::CheckDetail],
+    mut log: impl FnMut(u64) -> Result<String, forge::ForgeError>,
+) -> String {
     let mut logs: HashMap<u64, String> = HashMap::new();
     let mut out = "# CI failures\n".to_string();
     for check in checks.iter().filter(|c| c.status == forge::CheckStatus::Fail) {
@@ -188,7 +218,7 @@ pub(crate) fn ci_failures_text(forge: &impl Forge, cwd: &Path, checks: &[forge::
             None => "No log: not a GitHub Actions run.".to_string(),
             Some(id) => logs
                 .entry(id)
-                .or_insert_with(|| match forge.failed_log(cwd, id) {
+                .or_insert_with(|| match log(id) {
                     Ok(log) => format!("```text\n{}\n```", tail_lines(&log, 200)),
                     Err(e) => format!("No log: {}", forge_error_text(&e)),
                 })
@@ -236,7 +266,7 @@ pub(crate) fn ci_outputs(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use forge::CheckDetail;
+    use forge::{CheckDetail, Forge};
 
     const MIN: Duration = Duration::from_secs(60);
 
@@ -469,11 +499,11 @@ mod tests {
             log,
             logs: Default::default(),
         };
-        let (decision, seen) =
-            ci_poll(&forge, Path::new("/wt"), PR_URL, "abc", Duration::from_secs(60), false);
+        let wt = Path::new("/wt");
+        let (decision, seen) = ci_read(Some(forge.pr_head_checks(wt, PR_URL)), "abc", MIN, false);
         assert_eq!(decision, CiDecision::Red);
         assert_eq!(seen, checks);
-        let text = ci_failures_text(&forge, Path::new("/wt"), &seen);
+        let text = ci_failures_text(&seen, |id| forge.failed_log(wt, id));
         // One fetch per Actions run, whatever its number of failed checks.
         assert_eq!(forge.logs.load(std::sync::atomic::Ordering::SeqCst), 1);
         assert!(!text.contains("lint"), "{text}");
@@ -494,30 +524,58 @@ mod tests {
 
     #[test]
     fn a_poll_error_waits_but_a_missing_pr_stops() {
-        let forge = |seen| CiForge {
-            seen: std::sync::Mutex::new(vec![seen]),
-            log: String::new(),
-            logs: Default::default(),
-        };
-        let wt = Path::new("/wt");
+        let read = |seen, since| ci_read(Some(seen), "abc", since, false).0;
         let failed = || {
             Err(forge::ForgeError::CommandFailed {
                 message: "gh: timeout".into(),
             })
         };
-        let min = Duration::from_secs(60);
-        assert_eq!(ci_poll(&forge(failed()), wt, PR_URL, "abc", min, false).0, CiDecision::Wait);
+        assert_eq!(read(failed(), MIN), CiDecision::Wait);
+        assert_eq!(read(failed(), 120 * MIN), CiDecision::Stop("gh: timeout".into()));
         assert_eq!(
-            ci_poll(&forge(failed()), wt, PR_URL, "abc", 120 * min, false).0,
-            CiDecision::Stop("gh: timeout".into())
-        );
-        assert_eq!(
-            ci_poll(&forge(Err(forge::ForgeError::Unavailable)), wt, PR_URL, "abc", min, false).0,
+            read(Err(forge::ForgeError::Unavailable), MIN),
             CiDecision::Stop("the GitHub CLI (gh) is not installed or not signed in".into())
         );
+        assert_eq!(read(Ok(None), MIN), CiDecision::Stop("the PR was closed".into()));
+    }
+
+    #[test]
+    fn a_read_that_does_not_answer_is_an_error_and_the_deadline_still_stops() {
+        // No answer within the read's timeout: waited out like any failed read…
+        assert_eq!(ci_read(None, "abc", MIN, false), (CiDecision::Wait, Vec::new()));
+        // …until the watch's deadline, which a hung read cannot hold off.
         assert_eq!(
-            ci_poll(&forge(Ok(None)), wt, PR_URL, "abc", min, false).0,
-            CiDecision::Stop("the PR was closed".into())
+            ci_read(None, "abc", 120 * MIN, false).0,
+            CiDecision::Stop("gh pr view did not answer within 60 s".into())
+        );
+        // An answer that is still waiting stops at the deadline too.
+        let running = Ok(Some(open(&[CheckStatus::Running])));
+        assert_eq!(
+            ci_read(Some(running), "abc", 120 * MIN, false).0,
+            CiDecision::Stop("CI still running after 120 min".into())
+        );
+        // A real result that lands just past the deadline stands.
+        let passed = Ok(Some(open(&[CheckStatus::Pass])));
+        assert_eq!(
+            ci_read(Some(passed), "abc", 121 * MIN, false).0,
+            CiDecision::Green { no_ci: false }
+        );
+    }
+
+    #[test]
+    fn failed_logs_that_do_not_come_leave_the_checks_listed() {
+        let checks = vec![CheckDetail {
+            name: "test".into(),
+            status: CheckStatus::Fail,
+            url: Some("https://github.com/o/r/actions/runs/2/job/1".into()),
+        }];
+        let text = ci_failures_text(&checks, |_| Err(ci_logs_timed_out()));
+        assert!(
+            text.contains(
+                "## test\n\nhttps://github.com/o/r/actions/runs/2/job/1\n\n\
+                 No log: gh run view did not answer within 3 min"
+            ),
+            "{text}"
         );
     }
 

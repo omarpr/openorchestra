@@ -10,12 +10,14 @@ use ::factory::{
     Blueprint, ForemanJob, ResultProbe, ReviewAnswer, Run, RunState, StallCause, Step,
 };
 use super::factory_ci::{
-    CI_POLL, CiDecision, ci_failures_text, ci_outputs, ci_poll, has_workflow_files,
+    CI_LOGS_TIMEOUT, CI_POLL, CI_READ_TIMEOUT, CiDecision, ci_failures_text, ci_logs_timed_out,
+    ci_outputs, ci_read, has_workflow_files,
 };
 use super::factory_board::{
     AgentWatch, attempt_tab_finished, has_open_questions, stage_tab_title,
 };
 use forge::Forge;
+use futures::future::Either;
 use std::collections::BTreeMap;
 use std::time::Instant;
 
@@ -2492,9 +2494,10 @@ impl HarnessWorkspace {
     /// A `watch_ci` stage: push the task's branch (a no-op when the remote
     /// is current) and note the pushed commit, then poll the checks on that
     /// commit of the PR the `open_pr` stage opened, now and every
-    /// [`CI_POLL`], until [`ci_decision`] calls them green or red or stops
-    /// the run. The watcher ends as soon as the run leaves this attempt
-    /// (Stop, Retry), so a late poll never lands on a later stage.
+    /// [`CI_POLL`] (each read given [`CI_READ_TIMEOUT`]), until
+    /// [`ci_decision`] calls them green or red or stops the run. The
+    /// watcher ends as soon as the run leaves this attempt (Stop, Retry), so
+    /// a late poll never lands on a later stage.
     fn run_factory_watch_ci(&mut self, run_id: &str, window: &mut Window, cx: &mut Context<Self>) {
         let branch = self.factory_member(run_id).map(|m| m.branch.clone());
         let Some(live) = self.factory.runs.get_mut(run_id).filter(|l| l.held()) else {
@@ -2529,35 +2532,58 @@ impl HarnessWorkspace {
             if !started {
                 return;
             }
+            // The read in flight and how long after the push it started. A
+            // read that has not answered in time counts as a failed one, and
+            // is waited on again at the next wake rather than started anew,
+            // so a hung `gh` holds one thread, not one per poll.
+            let mut reading = None;
             while let Some((pushed, pushed_at, dir)) = view
                 .update(cx, |ws, _| ws.factory_ci_target(&run_id, attempt))
                 .ok()
                 .flatten()
             {
-                let (cwd, pr_url) = (cwd.clone(), pr_url.clone());
-                let polled = cx
-                    .background_spawn(async move {
+                let (read, since) = reading.take().unwrap_or_else(|| {
+                    let (cwd, pr_url) = (cwd.clone(), pr_url.clone());
+                    let read = cx.background_spawn(async move {
+                        GhCli::with_runner(NoPromptRunner).pr_head_checks(&cwd, &pr_url)
+                    });
+                    (read, pushed_at.elapsed())
+                });
+                let timer = cx.background_executor().timer(CI_READ_TIMEOUT);
+                // The deadline is judged on every wake, whether the read
+                // answered or not.
+                let (decision, checks) = match futures::future::select(read, timer).await {
+                    Either::Left((answer, _)) => ci_read(Some(answer), &pushed, since, has_workflows),
+                    Either::Right(((), read)) => {
+                        reading = Some((read, since));
+                        ci_read(None, &pushed, pushed_at.elapsed(), has_workflows)
+                    }
+                };
+                let failures = if decision == CiDecision::Red {
+                    let (cwd, failed) = (cwd.clone(), checks.clone());
+                    let logs = cx.background_spawn(async move {
                         let forge = GhCli::with_runner(NoPromptRunner);
-                        let (decision, checks) = ci_poll(
-                            &forge,
-                            &cwd,
-                            &pr_url,
-                            &pushed,
-                            pushed_at.elapsed(),
-                            has_workflows,
-                        );
-                        let failures = (decision == CiDecision::Red).then(|| {
-                            let text = ci_failures_text(&forge, &cwd, &checks);
-                            let written = std::fs::create_dir_all(&dir)
-                                .and_then(|()| std::fs::write(dir.join("ci-failures.md"), &text));
-                            if let Err(e) = written {
-                                log::warn!("could not write {}: {e}", dir.display());
-                            }
-                            text
-                        });
-                        (decision, checks, failures)
+                        ci_failures_text(&failed, |id| forge.failed_log(&cwd, id))
+                    });
+                    let timer = cx.background_executor().timer(CI_LOGS_TIMEOUT);
+                    let text = match futures::future::select(logs, timer).await {
+                        Either::Left((text, _)) => text,
+                        Either::Right(_) => ci_failures_text(&checks, |_| Err(ci_logs_timed_out())),
+                    };
+                    let written = text.clone();
+                    cx.background_spawn(async move {
+                        let written = std::fs::create_dir_all(&dir)
+                            .and_then(|()| std::fs::write(dir.join("ci-failures.md"), &written));
+                        if let Err(e) = written {
+                            log::warn!("could not write {}: {e}", dir.display());
+                        }
                     })
                     .await;
+                    Some(text)
+                } else {
+                    None
+                };
+                let polled = (decision, checks, failures);
                 let waiting = view
                     .update_in(cx, |ws, window, cx| {
                         ws.factory_ci_polled(&run_id, attempt, polled, window, cx)
