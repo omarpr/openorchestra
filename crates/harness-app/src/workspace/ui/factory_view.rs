@@ -25,7 +25,7 @@ use crate::workspace::factory::run_stage;
 use crate::workspace::factory_board::{
     BoardEntry, CurrentTone, EntryWorkflow, ReviewBrief, RowAction, StageMark, answers_match, display_stamp,
     factory_summary, group_of, grouped, keep_chosen, load_board, local_offset_secs, review_brief, row_action,
-    stage_about, stage_mark, stage_status,
+    run_duration, stage_about, stage_mark, stage_status, workflow_display_name,
 };
 
 /// The running stage box's glow alpha at the peak of its breath.
@@ -1269,8 +1269,67 @@ impl HarnessWorkspace {
         });
         let group = group_of(&e.run);
         let color = group_color(group, hx);
-        let started = display_stamp(&e.run.created_at, now_secs(), local_offset_secs());
+        let now = now_secs();
+        let started = display_stamp(&e.run.created_at, now, local_offset_secs());
         let task_id = e.task_id.clone();
+        // The task's sidebar colour, beside its name.
+        let swatch = self
+            .data
+            .tasks
+            .iter()
+            .find(|t| t.id == e.task_id)
+            .map(|t| rgb(SWATCHES[(t.color as usize) % SWATCHES.len()]));
+        let text = |t: String| div().flex_none().child(t).into_any_element();
+        let task = div()
+            .flex()
+            .items_center()
+            .gap_1()
+            .min_w_0()
+            .children(swatch.map(|c| div().flex_none().size(px(8.0)).rounded_sm().bg(c)))
+            .child(
+                div()
+                    .min_w_0()
+                    .truncate()
+                    .text_color(hx.tx1)
+                    .child(e.task_name.clone()),
+            )
+            .into_any_element();
+        // `[Running] repo · task · workflow · started 9:46pm · running for
+        // 7h 9m`, wrapping between its parts on a narrow pane.
+        let parts: Vec<AnyElement> = [
+            Some(text(e.repo.clone())),
+            Some(task),
+            Some(text(workflow_display_name(&e.run.blueprint).to_string())),
+            Some(text(format!("started {started}"))),
+            run_duration(&e.run, now).map(text),
+        ]
+        .into_iter()
+        .flatten()
+        .collect();
+        let mut meta_row = div()
+            .flex()
+            .flex_wrap()
+            .items_center()
+            .gap_x_1p5()
+            .gap_y_0p5()
+            .min_w_0()
+            .text_xs()
+            .text_color(hx.tx2)
+            .child(
+                div()
+                    .flex_none()
+                    .px_2()
+                    .rounded_full()
+                    .text_color(color)
+                    .bg(tint(color, 0.16))
+                    .child(group_label(group)),
+            );
+        for (i, part) in parts.into_iter().enumerate() {
+            if i > 0 {
+                meta_row = meta_row.child(div().flex_none().child("·"));
+            }
+            meta_row = meta_row.child(part);
+        }
         div()
             .flex()
             .flex_none()
@@ -1302,34 +1361,7 @@ impl HarnessWorkspace {
                             .child(request),
                     )
                     .children(toggle)
-                    .child(
-                        div()
-                            .flex()
-                            .items_center()
-                            .gap_2()
-                            .min_w_0()
-                            .child(
-                                div()
-                                    .min_w_0()
-                                    .truncate()
-                                    .text_xs()
-                                    .text_color(hx.tx2)
-                                    .child(format!(
-                                        "task {} · {} · started {started}",
-                                        e.task_name, e.run.blueprint
-                                    )),
-                            )
-                            .child(
-                                div()
-                                    .flex_none()
-                                    .px_2()
-                                    .rounded_full()
-                                    .text_xs()
-                                    .text_color(color)
-                                    .bg(tint(color, 0.16))
-                                    .child(group_label(group)),
-                            ),
-                    )
+                    .child(meta_row)
                     .children(note.map(|note| div().text_xs().text_color(hx.tx2).child(note))),
             )
             .child(

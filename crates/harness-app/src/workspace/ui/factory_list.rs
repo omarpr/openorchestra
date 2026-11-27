@@ -16,6 +16,8 @@ use crate::workspace::factory_board::{
 const DOT: f32 = 8.0;
 /// The gap between the dot and the text beside it.
 const DOT_GAP: f32 = 8.0;
+/// The most a row's repo name takes before it is cut short.
+const REPO_MAX_W: f32 = 110.0;
 
 /// The colour of `group`: its row's dot and the run header's state pill.
 pub(super) fn group_color(group: Group, hx: &HarnessTheme) -> Rgba {
@@ -305,6 +307,19 @@ impl HarnessWorkspace {
                     .gap_2()
                     .min_w_0()
                     .pl(indent)
+                    // Runs of several repos share the list: each says its
+                    // repo first, cut short before the line is.
+                    .child(
+                        div()
+                            .flex()
+                            .min_w_0()
+                            .max_w(px(REPO_MAX_W))
+                            .gap_1()
+                            .text_xs()
+                            .text_color(hx.tx2)
+                            .child(div().min_w_0().truncate().child(e.repo.clone()))
+                            .child(div().flex_none().child("·")),
+                    )
                     // The line is as wide as its text, so a click beside a
                     // PR link chooses the row instead of opening the PR.
                     .child(line)

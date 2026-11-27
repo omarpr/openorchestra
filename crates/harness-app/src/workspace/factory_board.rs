@@ -17,6 +17,8 @@ pub(crate) struct BoardEntry {
     pub task_id: String,
     pub task_name: String,
     pub task_slug: String,
+    /// The repo (project) of the task's one member.
+    pub repo: String,
     /// The task's newest run: the only one that offers an action.
     pub newest: bool,
     /// The workflow the run follows, as far as the board could read it.
@@ -72,6 +74,7 @@ pub(crate) fn load_board(
                 task_id: task.id.clone(),
                 task_name: task.name.clone(),
                 task_slug: task.slug.clone(),
+                repo: task.members[0].repo.clone(),
                 newest,
                 workflow,
             });
@@ -203,12 +206,40 @@ pub(crate) fn pr_number(url: &str) -> Option<u64> {
         .ok()
 }
 
+/// `45s`, `4m`, `1h 5m`, `2d 3h`.
 pub(crate) fn elapsed_text(secs: u64) -> String {
     match secs {
         0..=59 => format!("{secs}s"),
         60..=3599 => format!("{}m", secs / 60),
-        _ => format!("{}h {}m", secs / 3600, secs % 3600 / 60),
+        3600..=86_399 => format!("{}h {}m", secs / 3600, secs % 3600 / 60),
+        _ => format!("{}d {}h", secs / 86_400, secs % 86_400 / 3600),
     }
+}
+
+/// How long `run` has gone, for its header: `running for 7h 9m` from its
+/// start to `now_secs` while it is active, `took 2h 3m` to its last
+/// attempt's finish once it completed or failed. `None` when the stamps it
+/// needs do not read.
+pub(crate) fn run_duration(run: &Run, now_secs: u64) -> Option<String> {
+    let start = run.created_at.trim().parse::<u64>().ok()?;
+    if run.is_active() {
+        return Some(format!(
+            "running for {}",
+            elapsed_text(now_secs.saturating_sub(start))
+        ));
+    }
+    let end = run
+        .attempts
+        .iter()
+        .rev()
+        .find_map(|a| a.finished_at.as_deref()?.trim().parse::<u64>().ok())?;
+    Some(format!("took {}", elapsed_text(end.saturating_sub(start))))
+}
+
+/// A workflow's name for people. Runs saved before the built-in workflow
+/// was named carry `default`, which is that workflow.
+pub(crate) fn workflow_display_name(name: &str) -> &str {
+    if name == "default" { "Request to PR" } else { name }
 }
 
 /// The row's one line of text; `bp` is the run's workflow (see
@@ -415,21 +446,26 @@ pub(crate) fn row_action(bp: Option<&Blueprint>, run: &Run, held: bool, newest: 
     }
 }
 
-/// `stamp` (epoch seconds) as local `HH:MM`, with the date in front when it
-/// is not the same local day as `now_secs`. An unparsable stamp comes back
-/// unchanged.
+/// `stamp` (epoch seconds) as local 12-hour time, `4:55am`; with the date
+/// in front when it is not the same local day as `now_secs`,
+/// `Nov 26, 9:46pm`, and the year too when it is not the same year,
+/// `Nov 26 2025, 9:46pm`. An unparsable stamp comes back unchanged.
 pub(crate) fn display_stamp(stamp: &str, now_secs: u64, offset_secs: i32) -> String {
+    use chrono::Datelike;
     let (Some(then), Some(now)) = (
         local_time(stamp, offset_secs),
         local_time(&now_secs.to_string(), offset_secs),
     ) else {
         return stamp.to_string();
     };
-    if then.date() == now.date() {
-        then.format("%H:%M").to_string()
+    let format = if then.date() == now.date() {
+        "%-I:%M%P"
+    } else if then.year() == now.year() {
+        "%b %-d, %-I:%M%P"
     } else {
-        then.format("%b %-d %H:%M").to_string()
-    }
+        "%b %-d %Y, %-I:%M%P"
+    };
+    then.format(format).to_string()
 }
 
 /// `stamp` (epoch seconds) as local wall-clock time; `None` when it is not
@@ -761,6 +797,7 @@ mod tests {
             task_id: "t".into(),
             task_name: "T".into(),
             task_slug: "t".into(),
+            repo: "r".into(),
             newest,
             workflow: EntryWorkflow::Missing,
         }
@@ -965,21 +1002,73 @@ mod tests {
     fn display_stamp_adds_the_date_when_not_today() {
         let now = epoch(2026, 11, 26, 10, 0) as u64;
         let s = |t: i64| t.to_string();
-        assert_eq!(display_stamp(&s(epoch(2026, 11, 26, 9, 6)), now, 0), "09:06");
+        assert_eq!(display_stamp(&s(epoch(2026, 11, 26, 9, 6)), now, 0), "9:06am");
+        assert_eq!(display_stamp(&s(epoch(2026, 11, 26, 4, 55)), now, 0), "4:55am");
+        assert_eq!(display_stamp(&s(epoch(2026, 11, 26, 0, 5)), now, 0), "12:05am");
+        assert_eq!(display_stamp(&s(epoch(2026, 11, 26, 12, 0)), now, 0), "12:00pm");
         assert_eq!(
-            display_stamp(&s(epoch(2026, 11, 25, 21, 6)), now, 0),
-            "Nov 25 21:06"
+            display_stamp(&s(epoch(2026, 11, 25, 21, 46)), now, 0),
+            "Nov 25, 9:46pm"
+        );
+        // The next day, as a stamp from the future would be.
+        assert_eq!(
+            display_stamp(&s(epoch(2026, 11, 27, 8, 5)), now, 0),
+            "Nov 27, 8:05am"
         );
         assert_eq!(
             display_stamp(&s(epoch(2026, 12, 3, 8, 5)), epoch(2026, 12, 9, 8, 5) as u64, 0),
-            "Dec 3 08:05"
+            "Dec 3, 8:05am"
+        );
+        assert_eq!(
+            display_stamp(&s(epoch(2025, 11, 26, 21, 46)), now, 0),
+            "Nov 26 2025, 9:46pm"
         );
         let now = epoch(2026, 11, 26, 15, 0) as u64;
         assert_eq!(
             display_stamp(&s(epoch(2026, 11, 26, 3, 0)), now, -5 * 3600),
-            "Nov 25 22:00"
+            "Nov 25, 10:00pm"
         );
         assert_eq!(display_stamp("garbage", now, 0), "garbage");
+    }
+
+    #[test]
+    fn elapsed_texts() {
+        assert_eq!(elapsed_text(45), "45s");
+        assert_eq!(elapsed_text(240), "4m");
+        assert_eq!(elapsed_text(3900), "1h 5m");
+        assert_eq!(elapsed_text(2 * 86_400 + 3 * 3600 + 59), "2d 3h");
+    }
+
+    #[test]
+    fn run_durations() {
+        let mut r = run("r", "1000", running("implement"));
+        r.attempts.push(attempt("triage", "1000", None));
+        let now = 1000 + 7 * 3600 + 9 * 60;
+        assert_eq!(run_duration(&r, now).as_deref(), Some("running for 7h 9m"));
+        // Waiting on you is still going.
+        r.state = RunState::AwaitingApproval { stage: "spec".into() };
+        assert_eq!(run_duration(&r, now).as_deref(), Some("running for 7h 9m"));
+        // Finished: to the last attempt's finish, not to now.
+        r.attempts[0].finished_at = Some((1000 + 2 * 3600 + 3 * 60).to_string());
+        r.state = RunState::Completed;
+        assert_eq!(run_duration(&r, now).as_deref(), Some("took 2h 3m"));
+        r.state = RunState::Failed {
+            stage: "spec".into(),
+            reason: "x".into(),
+        };
+        assert_eq!(run_duration(&r, now).as_deref(), Some("took 2h 3m"));
+        // Never finished an attempt, or an unreadable start: nothing to say.
+        r.attempts[0].finished_at = None;
+        assert_eq!(run_duration(&r, now), None);
+        let r = run("r", "garbage", running("spec"));
+        assert_eq!(run_duration(&r, now), None);
+    }
+
+    #[test]
+    fn the_old_builtin_name_reads_as_request_to_pr() {
+        assert_eq!(workflow_display_name("default"), "Request to PR");
+        assert_eq!(workflow_display_name("Request to PR"), "Request to PR");
+        assert_eq!(workflow_display_name("mine"), "mine");
     }
 
     #[test]
@@ -1329,6 +1418,7 @@ mod tests {
             EntryWorkflow::Unreadable => "unreadable",
         };
         assert_eq!((kind("own"), kind("none"), kind("bad")), ("own", "missing", "unreadable"));
+        assert_eq!(board[0].repo, "r0");
         assert_eq!(cache.len(), 1);
         // A cached snapshot is not read again.
         std::fs::remove_file(runs_dir.join("own").join("blueprint.yaml")).unwrap();
