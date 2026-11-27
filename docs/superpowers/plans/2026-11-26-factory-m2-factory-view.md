@@ -572,6 +572,46 @@ fn a_lost_answer_goes_to_a_fresh_attempt() {
 
 ---
 
+### Task 11a: Explain what to review before approving
+
+Added 2026-11-26 at the owner's request, after seeing the Factory view: an approval must say what needs reviewing.
+
+**Files:**
+- Modify: `crates/harness-app/src/workspace/factory_board.rs` (pure brief model), `crates/harness-app/src/workspace/ui/factory_record.rs` (render)
+- Test: inline tests in `factory_board.rs`
+
+**Interfaces:**
+- Consumes: the run's drawing blueprint (Task 9's `DrawnWorkflow` cache); `open_in_editor(file, line, window, cx)` in `workspace/state/tabs.rs`; the run-keyed `factory_approve` / `factory_send_feedback`.
+- Produces:
+  - `pub(crate) struct ReviewItem { pub name: String, pub description: String, pub value: Option<String>, pub path: Option<String> }`
+  - `pub(crate) struct ReviewBrief { pub heading: String, pub actions: String, pub items: Vec<ReviewItem>, pub moves_on_when: Option<String> }`
+  - `pub(crate) fn review_brief(bp: &Blueprint, run: &Run, worktree: Option<&Path>) -> Option<ReviewBrief>`: `Some` only while the run is `AwaitingApproval`. `heading` = `"<stage> is waiting for your approval"`. `actions` = `"Review what it produced below. Approve starts <next>; Send feedback runs <stage> again with your note."` where `<next>` is the current attempt's `Done { next }`. `items`: every declared output of the stage, in blueprint order, with the blueprint description and `value_text` of the returned value (`None` → shown as "not given"). `path` is `Some(value)` when `worktree` is given and `worktree.join(value)` is an existing regular file inside the worktree (reject absolute paths and `..` components). `moves_on_when` = the `when` of the stage's route to `<next>`.
+  - Render: in the stage record, above the feedback box while the current stage awaits approval: the heading (bold), the actions line, each item as `name` + description (dim) + the value in a read-only, selectable editor (scrolls past about 12 lines; "not given" when `None`), an **Open** button on items with a `path` (closes the view, selects the task, `open_in_editor(path relative to the worktree, None, ..)`), then "Moves on when: <when>". The brief replaces nothing else in the record.
+  - The file-existence check runs in `sync_factory_view` (not in render); cache the brief with the drawn workflow.
+
+- [ ] **Step 1: Write the failing tests**
+
+```rust
+#[test] fn review_brief_for_a_waiting_spec() {
+    // builtin blueprint; run AwaitingApproval at spec with Done { next: implement, outputs: { spec_path: "docs/x.md", decisions: "Chose A" } }
+    // worktree = temp dir containing docs/x.md
+    // heading == "spec is waiting for your approval"
+    // actions == "Review what it produced below. Approve starts implement; Send feedback runs spec again with your note."
+    // items names == ["spec_path", "decisions"], descriptions from the blueprint, values Some(..)
+    // items[0].path == Some("docs/x.md"), items[1].path == None
+    // moves_on_when == Some("The spec is written and committed.")
+}
+#[test] fn review_brief_marks_a_missing_output_and_refuses_escaping_paths() {
+    // outputs only { spec_path: "../outside.md" } → decisions value None; spec_path path None
+}
+#[test] fn no_review_brief_unless_awaiting_approval() { /* Running and Completed → None */ }
+```
+
+- [ ] **Step 2: Run to see them fail.** **Step 3: Implement.** **Step 4: Run** `cd crates/harness-app && cargo test && cargo clippy --all-targets -- -D warnings` → PASS.
+- [ ] **Step 5: Commit** with CHANGELOG Added "A factory stage waiting for approval now says what to review: what it produced and what each button does." (`feat(app): explain what to review before approving a factory stage`)
+
+---
+
 ### Task 12: Live check in the scratch app (controller, with the owner)
 
 Not for a subagent. The controller runs it from the desktop app session.
@@ -579,7 +619,7 @@ Not for a subagent. The controller runs it from the desktop app session.
 - [ ] **Step 1:** Rebuild and refresh the scratch bundle `/tmp/oo-lt/OO Factory Test.app` from `crates/harness-app` (its launcher already isolates HOME, `TMUX_TMPDIR` and passes the gh token). Never touch the owner's own apps or tmux server.
 - [ ] **Step 2:** Get computer-use access to the scratch app only and take screenshots with `app_screenshot`; if screenshots fail, fall back to the bounds probes M1 used and say so.
 - [ ] **Step 3: Run the spec's checks** against `omarpr/oo-factory-sandbox`:
-  1. A request that needs a spec parks at spec; the Factory entry shows "1 need you"; **Approve** from the list; implement and handoff run; a real draft PR opens; the graph shows triage → spec → implement → handoff in green.
+  1. A request that needs a spec parks at spec; the Factory entry shows "1 need you"; the record's review brief names `spec_path` and `decisions` and **Open** opens the spec; **Approve** from the list; implement and handoff run; a real draft PR opens; the graph shows triage → spec → implement → handoff in green.
   2. **Send feedback** on a spec: a second spec attempt appears in its record, with the feedback loop lit.
   3. An ask answered from the view: the same agent carries on (one attempt, an exchange shown). Then an ask whose agent tab was closed first: the answer starts a fresh attempt.
   4. An approval mark changed in the start dialog (spec off) takes effect.

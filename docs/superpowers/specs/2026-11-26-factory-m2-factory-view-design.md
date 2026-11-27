@@ -282,8 +282,23 @@ took.
 - Expanded text is selectable and copyable, and long text scrolls inside the
   panel.
 - **Controls by state**, for the current stage only:
-  - Awaiting approval: a feedback box, **Send feedback** (disabled while the
-    box is empty) and **Approve**.
+  - Awaiting approval: a **review brief**, then a feedback box, **Send
+    feedback** (disabled while the box is empty) and **Approve**. The owner
+    asked (2026-11-26, after seeing the view) that an approval explain what
+    needs reviewing. The brief, above the feedback box:
+    - A heading: "<stage> is waiting for your approval".
+    - One line saying what each button does: "Review what it produced below.
+      Approve starts <next>; Send feedback runs <stage> again with your note."
+      `<next>` is the stage the result proposes.
+    - Every output the stage declares, in blueprint order: its name, its
+      description from the blueprint (what it is), and the value the agent
+      returned, shown in full (selectable, scrolls past about 12 lines). A
+      declared output the agent left out says "not given".
+    - An output whose value is a path to a file in the task's worktree (for
+      the default blueprint, `spec_path`) gets **Open**, which opens that file
+      in the task's editor (closing the view, as Tab does) **(my call)**.
+    - The route's `when` text for the proposed next stage, as "Moves on
+      when: <when>" **(my call)**.
   - Needs you after an ask: the question, an answer box and **Send answer**.
   - Needs you after a stall, or failed: **Retry**.
 - An answer-only run shows its answer in the triage record, and in the Done
