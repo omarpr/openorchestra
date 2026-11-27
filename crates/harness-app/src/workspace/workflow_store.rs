@@ -244,7 +244,9 @@ fn write_synced(path: &Path, bytes: &[u8]) -> io::Result<()> {
 /// save did not finish.
 ///
 /// With `opened`, the files on disk must still hash to it, else
-/// [`SaveError::ChangedOnDisk`]. A folder that does not parse, or with a
+/// [`SaveError::ChangedOnDisk`]. Without it the save only creates: a
+/// workflow already there (for a folder, one whose name equals it ignoring
+/// case) is an `AlreadyExists` error, never overwritten. A folder that does not parse, or with a
 /// prompt key that is not a plain `stages/<stage>.md`, is not written.
 /// Returns the saved folder's hash.
 pub(crate) fn save_folder(
@@ -264,6 +266,13 @@ pub(crate) fn save_folder(
     Blueprint::from_folder(folder).map_err(|e| SaveError::Invalid(e.to_string()))?;
     let files = prompt_file_names(folder)?;
     recover(dir)?;
+    if opened.is_none() && workflow_exists(dir, legacy)? {
+        return Err(io::Error::new(
+            io::ErrorKind::AlreadyExists,
+            format!("a workflow is already saved at {}", dir.display()),
+        )
+        .into());
+    }
     if let Some(opened) = opened {
         match read_folder(dir) {
             Ok(current) if content_hash(&current) == opened => {}
@@ -280,6 +289,36 @@ pub(crate) fn save_folder(
         save_swapped(dir, folder, &files)?;
     }
     Ok(content_hash(folder))
+}
+
+/// Whether a workflow is saved at `dir`: the legacy `blueprint.yaml`, or a
+/// folder whose name equals `dir`'s ignoring ASCII case.
+fn workflow_exists(dir: &Path, legacy: bool) -> io::Result<bool> {
+    if legacy {
+        return Ok(dir.join(YAML).exists());
+    }
+    if dir.exists() {
+        return Ok(true);
+    }
+    let (Some(parent), Some(name)) = (dir.parent(), dir.file_name()) else {
+        return Ok(false);
+    };
+    let name = name.to_string_lossy();
+    let entries = match std::fs::read_dir(parent) {
+        Ok(entries) => entries,
+        Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(false),
+        Err(e) => return Err(e),
+    };
+    for entry in entries {
+        if entry?
+            .file_name()
+            .to_string_lossy()
+            .eq_ignore_ascii_case(&name)
+        {
+            return Ok(true);
+        }
+    }
+    Ok(false)
 }
 
 fn save_swapped(dir: &Path, folder: &WorkflowFolder, files: &[&str]) -> io::Result<()> {
@@ -354,8 +393,14 @@ pub(crate) fn duplicate(
         .flatten()
         .map(|e| e.file_name().to_string_lossy().into_owned())
         .collect();
-    let mut taken: Vec<&str> = existing_folders.to_vec();
-    taken.extend(on_disk.iter().map(String::as_str));
+    // Folder names come out lowercase, and macOS and Windows file names
+    // ignore case: `Foo` on disk takes `foo`.
+    let lowered: Vec<String> = existing_folders
+        .iter()
+        .map(|f| f.to_ascii_lowercase())
+        .chain(on_disk.iter().map(|f| f.to_ascii_lowercase()))
+        .collect();
+    let taken: Vec<&str> = lowered.iter().map(String::as_str).collect();
     let dir = workflows_dir.join(edit::folder_name(&copy.name, &taken));
     save_folder(&Origin::Folder(dir.clone()), &copy.to_folder(), None)?;
     Ok((dir, copy))
@@ -515,7 +560,10 @@ mod tests {
         CRASH_AT.with(|c| c.set(Some(point)));
         let saved = save();
         CRASH_AT.with(|c| c.set(None));
-        assert!(saved.is_err(), "the save stops at {point}");
+        match saved {
+            Err(SaveError::Io(e)) => assert_eq!(e.to_string(), format!("stopped at {point}")),
+            other => panic!("the save should stop at {point}: {other:?}"),
+        }
     }
 
     fn names_in(dir: &Path) -> Vec<String> {
@@ -547,7 +595,12 @@ mod tests {
         assert_eq!(read_folder(&dir).unwrap(), old.to_folder());
 
         let new = edited();
-        let hash = save_folder(&origin, &new.to_folder(), None).unwrap();
+        let hash = save_folder(
+            &origin,
+            &new.to_folder(),
+            Some(content_hash(&old.to_folder())),
+        )
+        .unwrap();
         assert_eq!(names_in(data.path()), ["mine"], "no .saving or .old left");
         assert_eq!(Blueprint::load(&dir.join("blueprint.yaml")).unwrap(), new);
         assert!(
@@ -654,6 +707,53 @@ mod tests {
     }
 
     #[test]
+    fn duplicate_never_reuses_a_folder_that_differs_only_by_case() {
+        let data = tempfile::tempdir().unwrap();
+        let workflows = data.path().join("factory").join("workflows");
+        let by_hand = workflows.join("Request-To-Ready-PR-Copy");
+        let theirs = Blueprint::builtin_named("Request to PR").unwrap();
+        save_folder(&Origin::Folder(by_hand.clone()), &theirs.to_folder(), None).unwrap();
+        let (dir, _) =
+            duplicate(&workflows, &ready(), &[], &["Request-To-Ready-PR-Copy-2"]).unwrap();
+        assert_eq!(dir, workflows.join("request-to-ready-pr-copy-3"));
+        assert_eq!(
+            read_folder(&by_hand).unwrap(),
+            theirs.to_folder(),
+            "left alone"
+        );
+    }
+
+    #[test]
+    fn a_save_without_an_opened_hash_only_creates() {
+        let data = tempfile::tempdir().unwrap();
+        let workflows = data.path().join("factory").join("workflows");
+        let mine = Origin::Folder(workflows.join("mine"));
+        save_folder(&mine, &ready().to_folder(), None).unwrap();
+        let refused = save_folder(&mine, &edited().to_folder(), None);
+        assert!(
+            matches!(&refused, Err(SaveError::Io(e)) if e.kind() == io::ErrorKind::AlreadyExists),
+            "{refused:?}"
+        );
+        assert_eq!(
+            read_folder(&workflows.join("mine")).unwrap(),
+            ready().to_folder()
+        );
+
+        // A folder of the same name but for its case counts as there.
+        let by_hand = workflows.join("Theirs");
+        save_folder(&Origin::Folder(by_hand.clone()), &ready().to_folder(), None).unwrap();
+        let theirs = Origin::Folder(workflows.join("theirs"));
+        assert!(save_folder(&theirs, &edited().to_folder(), None).is_err());
+        assert_eq!(read_folder(&by_hand).unwrap(), ready().to_folder());
+
+        let factory_dir = data.path().join("factory");
+        let legacy = Origin::Legacy(factory_dir.clone());
+        save_folder(&legacy, &ready().to_folder(), None).unwrap();
+        assert!(save_folder(&legacy, &edited().to_folder(), None).is_err());
+        assert_eq!(read_folder(&factory_dir).unwrap(), ready().to_folder());
+    }
+
+    #[test]
     fn delete_moves_into_deleted_with_a_stamp() {
         let data = tempfile::tempdir().unwrap();
         let workflows = data.path().join("factory").join("workflows");
@@ -752,8 +852,10 @@ mod tests {
             let workflows = data.path().join("factory").join("workflows");
             let dir = workflows.join("mine");
             let origin = Origin::Folder(dir.clone());
-            save_folder(&origin, &ready().to_folder(), None).unwrap();
-            crash_at(point, || save_folder(&origin, &edited().to_folder(), None));
+            let opened = save_folder(&origin, &ready().to_folder(), None).unwrap();
+            crash_at(point, || {
+                save_folder(&origin, &edited().to_folder(), Some(opened))
+            });
 
             assert_eq!(listed(data.path()), ready(), "after a stop at {point}");
             assert_eq!(read_folder(&dir).unwrap(), ready().to_folder(), "{point}");
@@ -780,8 +882,10 @@ mod tests {
         let workflows = data.path().join("factory").join("workflows");
         let dir = workflows.join("mine");
         let origin = Origin::Folder(dir.clone());
-        save_folder(&origin, &ready().to_folder(), None).unwrap();
-        crash_at("old", || save_folder(&origin, &edited().to_folder(), None));
+        let opened = save_folder(&origin, &ready().to_folder(), None).unwrap();
+        crash_at("old", || {
+            save_folder(&origin, &edited().to_folder(), Some(opened))
+        });
         assert!(!dir.exists());
         assert_eq!(read_folder(&dir).unwrap(), ready().to_folder());
     }
@@ -792,8 +896,10 @@ mod tests {
             let data = tempfile::tempdir().unwrap();
             let factory_dir = data.path().join("factory");
             let legacy = Origin::Legacy(factory_dir.clone());
-            save_folder(&legacy, &ready().to_folder(), None).unwrap();
-            crash_at(point, || save_folder(&legacy, &edited().to_folder(), None));
+            let opened = save_folder(&legacy, &ready().to_folder(), None).unwrap();
+            crash_at(point, || {
+                save_folder(&legacy, &edited().to_folder(), Some(opened))
+            });
 
             assert_eq!(listed(data.path()), ready(), "after a stop at {point}");
             assert_eq!(
