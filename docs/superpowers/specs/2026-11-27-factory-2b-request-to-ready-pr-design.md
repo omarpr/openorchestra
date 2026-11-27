@@ -222,7 +222,9 @@ when the route before them picks them.
 - It polls every 30 s **(my call)**, off the UI thread, while the app runs.
   An app restart resumes the watch (the stage is still Running; the app
   re-enters it on load).
-- Outcomes: every check passed or skipped → `green`; any check failed or was
+- Outcomes: every check passed or skipped → `green`, but only once at least
+  2 minutes have passed since the push, so a check that registers late is
+  not missed **(my call, added during the build)**; any check failed or was
   cancelled → `red` as soon as all checks have finished **(my call: waiting
   for all, so ci_fixes sees every failure at once)**.
 - **No checks:** if no check has appeared 5 minutes after the push, the
