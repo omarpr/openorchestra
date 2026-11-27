@@ -2,8 +2,9 @@
 //! the naming rules for saved workflows. Pure: no files, no clock.
 
 use crate::blueprint::{
-    is_plain_stage_name, problem_empty_key, problem_max_rounds, problem_takes_one_route,
-    problem_watch_ci_routes, Blueprint, BlueprintError, ForemanJob, Route, Stage, END,
+    field_line, is_field_name, is_plain_stage_name, problem_empty_key, problem_max_rounds,
+    problem_takes_one_route, problem_watch_ci_routes, Blueprint, BlueprintError, ForemanJob, Route,
+    Stage, END,
 };
 
 const CLAUDE_EFFORTS: [&str; 5] = ["low", "medium", "high", "xhigh", "max"];
@@ -257,6 +258,17 @@ pub fn problems(bp: &Blueprint, other_names: &[&str]) -> Problems {
         if s.to.is_empty() {
             err(BlueprintError::NoRoute(key.clone()));
         }
+        // The loader rejects a bad name only on a block's first line; on a
+        // later one it reads the line as the description above, so saving
+        // would silently change the workflow.
+        for f in s.inputs.iter().chain(&s.outputs) {
+            if !is_field_name(&f.name) {
+                err(BlueprintError::BadField {
+                    stage: key.clone(),
+                    line: field_line(f).trim().to_string(),
+                });
+            }
+        }
         if bp.is_foreman(s) {
             match s.does.unwrap_or(ForemanJob::Deliver) {
                 ForemanJob::WatchCi => {
@@ -388,6 +400,7 @@ pub fn copy_name(name: &str, existing: &[&str]) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::blueprint::Field;
 
     fn no_files(_: &str) -> std::io::Result<String> {
         Err(std::io::Error::new(std::io::ErrorKind::NotFound, "none"))
@@ -738,6 +751,18 @@ mod tests {
             ("build", |b| {
                 b.stages.get_mut("build").unwrap().effort = Some("".into())
             }),
+            ("build", |b| {
+                b.stages.get_mut("build").unwrap().inputs = vec![Field {
+                    name: "Goal".into(),
+                    description: "what to build".into(),
+                }]
+            }),
+            ("build", |b| {
+                b.stages.get_mut("build").unwrap().outputs = vec![Field {
+                    name: "".into(),
+                    description: "".into(),
+                }]
+            }),
         ];
         for (stage, edit) in cases {
             let mut bp = sample();
@@ -748,6 +773,34 @@ mod tests {
             let loader = Blueprint::parse(&bp.to_yaml(), &no_files).unwrap_err();
             assert_eq!(p.errors[0].text, loader.to_string());
         }
+    }
+
+    #[test]
+    fn a_bad_field_name_on_a_later_row_is_an_error() {
+        let field = |name: &str| Field {
+            name: name.into(),
+            description: "d".into(),
+        };
+        let mut bp = sample();
+        bp.stages.get_mut("build").unwrap().outputs = vec![field("summary"), field("Notes")];
+        // The loader reads `Notes: d` as more of `summary`'s description.
+        let read = reparses(&bp);
+        assert_eq!(read.stage("build").unwrap().outputs.len(), 1);
+        let p = problems(&bp, &[]);
+        assert_eq!(p.errors.len(), 1, "{p:?}");
+        assert_eq!(p.errors[0].stage.as_deref(), Some("build"));
+        assert_eq!(
+            p.errors[0].text,
+            BlueprintError::BadField {
+                stage: "build".into(),
+                line: "Notes: d".into()
+            }
+            .to_string()
+        );
+        // A name the loader reads back is fine.
+        bp.stages.get_mut("build").unwrap().outputs[1].name = "_notes_2".into();
+        assert!(problems(&bp, &[]).errors.is_empty());
+        assert_eq!(reparses(&bp).stage("build").unwrap().outputs.len(), 2);
     }
 
     #[test]

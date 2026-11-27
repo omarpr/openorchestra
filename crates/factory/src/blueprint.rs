@@ -286,22 +286,27 @@ pub(crate) fn is_plain_stage_name(name: &str) -> bool {
 }
 
 fn fields_to_text(fields: &[Field]) -> Option<String> {
-    (!fields.is_empty()).then(|| {
-        fields
-            .iter()
-            .map(|f| format!("{}: {}", f.name, f.description))
-            .collect::<Vec<_>>()
-            .join("\n")
-    })
+    (!fields.is_empty()).then(|| fields.iter().map(field_line).collect::<Vec<_>>().join("\n"))
 }
 
 fn split_field(line: &str) -> Option<(&str, &str)> {
     let (name, desc) = line.split_once(':')?;
+    is_field_name(name).then_some((name, desc))
+}
+
+/// Whether `name` starts a field line: `[a-z_][a-z0-9_]*`. A line with any
+/// other name continues the previous field's description.
+pub(crate) fn is_field_name(name: &str) -> bool {
     let mut chars = name.chars();
-    let first = chars.next()?;
-    let ok = (first.is_ascii_lowercase() || first == '_')
-        && chars.all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == '_');
-    ok.then_some((name, desc))
+    chars
+        .next()
+        .is_some_and(|c| c.is_ascii_lowercase() || c == '_')
+        && chars.all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == '_')
+}
+
+/// A field as its line is written in `inputs: |-` / `outputs: |-`.
+pub(crate) fn field_line(f: &Field) -> String {
+    format!("{}: {}", f.name, f.description)
 }
 
 /// The folder holding a blueprint file; a bare filename means the current

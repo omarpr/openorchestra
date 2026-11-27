@@ -20,7 +20,7 @@ use crate::workspace::factory::{Origin, WorkflowSource, load_workflows, loaded_w
 use crate::workspace::factory_board::edge_label;
 use crate::workspace::workflow_edit::{
     Edit, EditOp, OVERWRITE_QUESTION, SaveOutcome, apply_edit, delete_question,
-    discard_draft, is_field_name, keep_draft, open_source, save_edit,
+    discard_draft, keep_draft, open_source, save_edit,
 };
 use crate::workspace::workflow_store::{clear_draft, delete, draft_key, duplicate};
 
@@ -228,25 +228,7 @@ pub(crate) fn stage_icon_kind(bp: &Blueprint, stage: &str) -> Option<AgentKind> 
 pub(crate) fn shown_problems(bp: &Blueprint, sources: &[WorkflowSource], chosen: usize) -> Problems {
     let names = other_names(sources, chosen);
     let names: Vec<&str> = names.iter().map(String::as_str).collect();
-    let mut found = problems(bp, &names);
-    // The loader cannot catch these: a bad name on a later row reads back
-    // as the row above's description, so Save would write something else.
-    let mut bad_fields = Vec::new();
-    for (key, st) in &bp.stages {
-        for (side, list) in [("input", &st.inputs), ("output", &st.outputs)] {
-            for f in list.iter().filter(|f| !is_field_name(&f.name)) {
-                bad_fields.push(::factory::edit::Problem {
-                    stage: Some(key.clone()),
-                    text: format!(
-                        "{side} ‘{}’ must start with a lowercase letter or _ and hold only lowercase letters, digits and _",
-                        f.name
-                    ),
-                });
-            }
-        }
-    }
-    found.errors.splice(0..0, bad_fields);
-    found
+    problems(bp, &names)
 }
 
 /// What the page works out once per change of the workflow it shows, not
@@ -1607,14 +1589,13 @@ mod tests {
         let mut bp = named("Mine");
         assert!(shown_problems(&bp, &sources, 0).errors.is_empty());
         // A later row with a bad name would read back as the row above's
-        // description, so it is an error, not a silent change.
+        // description: the factory's problems make it an error.
         bp.stages.get_mut("triage").unwrap().outputs[1].name = "Complexity".into();
         let p = shown_problems(&bp, &sources, 0);
         assert_eq!(p.errors.len(), 1, "{p:?}");
         assert_eq!(p.errors[0].stage.as_deref(), Some("triage"));
-        assert!(p.errors[0].text.contains("‘Complexity’"), "{}", p.errors[0].text);
-        bp.stages.get_mut("triage").unwrap().outputs[1].name = String::new();
-        assert!(!shown_problems(&bp, &sources, 0).errors.is_empty());
+        assert!(p.errors[0].text.contains("Complexity:"), "{}", p.errors[0].text);
+        assert!(!save_enabled(EntryKind::Yours, &p));
     }
 
     #[test]

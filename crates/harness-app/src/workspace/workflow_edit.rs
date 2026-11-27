@@ -374,17 +374,6 @@ pub(crate) fn effort_choices(st: &::factory::Stage) -> Vec<Option<String>> {
     choices
 }
 
-/// Whether `name` is a field name the file reads back as one: `[a-z_]`
-/// then `[a-z0-9_]*` (the loader's own rule; a later line with any other
-/// name is read as the line above's description).
-pub(crate) fn is_field_name(name: &str) -> bool {
-    let mut chars = name.chars();
-    chars
-        .next()
-        .is_some_and(|c| c.is_ascii_lowercase() || c == '_')
-        && chars.all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == '_')
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
