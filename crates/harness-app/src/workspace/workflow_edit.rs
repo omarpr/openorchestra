@@ -394,6 +394,19 @@ pub(crate) fn keep_draft(data_dir: &Path, edit: &Edit) {
     }
 }
 
+/// How often, at most, a workflow being typed into has its draft written.
+pub(crate) const DRAFT_EVERY: std::time::Duration = std::time::Duration::from_millis(500);
+
+/// When the draft of a change made at `now` is due, the last one written
+/// at `last`: `None` = now, else after this long.
+pub(crate) fn draft_wait(
+    last: Option<std::time::Instant>,
+    now: std::time::Instant,
+) -> Option<std::time::Duration> {
+    let since = now.saturating_duration_since(last?);
+    (since < DRAFT_EVERY).then(|| DRAFT_EVERY - since)
+}
+
 /// Drop `edit`'s draft, so reopening its workflow shows the saved files.
 pub(crate) fn discard_draft(data_dir: &Path, edit: &Edit) {
     if let Err(e) = clear_draft(data_dir, &edit.folder_key) {
@@ -754,6 +767,20 @@ mod tests {
             typed(&e.bp, TextField::HeaderName, None, " Mine ", "Ours"),
             Typed::Change(EditOp::Name("Ours".into()))
         );
+    }
+
+    #[test]
+    fn drafts_are_written_at_most_every_half_second() {
+        use std::time::{Duration, Instant};
+        let t0 = Instant::now();
+        // The first change is written at once.
+        assert_eq!(draft_wait(None, t0), None);
+        // Typing on right after waits out the rest of the half second.
+        let ms = Duration::from_millis;
+        assert_eq!(draft_wait(Some(t0), t0 + ms(120)), Some(ms(380)));
+        assert_eq!(draft_wait(Some(t0), t0 + ms(499)), Some(ms(1)));
+        assert_eq!(draft_wait(Some(t0), t0 + DRAFT_EVERY), None);
+        assert_eq!(draft_wait(Some(t0), t0 + ms(2000)), None);
     }
 
     #[test]
