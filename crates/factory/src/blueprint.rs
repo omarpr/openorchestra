@@ -442,6 +442,7 @@ mod tests {
     #[test]
     fn builtin_blueprint_parses_and_matches_the_default_shape() {
         let bp = Blueprint::builtin();
+        assert_eq!(bp.name, "Request to PR");
         assert_eq!(bp.start, "triage");
         assert_eq!(
             bp.stage_order(),

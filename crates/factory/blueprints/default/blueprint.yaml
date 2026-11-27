@@ -5,7 +5,7 @@
 # until you approve. Copy this file to ~/.openorchestra/factory/blueprint.yaml
 # (with a stages/ folder next to it) to change it.
 blueprint:
-  name: default
+  name: Request to PR
   worker: foreman
   start:
     to: triage
