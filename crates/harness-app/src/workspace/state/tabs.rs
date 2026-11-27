@@ -585,7 +585,7 @@ impl HarnessWorkspace {
 
     /// Close terminal tab `tab_id` of pane `key`, which need not be the
     /// selected pane, stopping whatever runs in it. The selection stays,
-    /// and focus moves only when the tab closed was the one on screen. A
+    /// and focus moves only when it was in the tab closed. A
     /// pane set that is not live (evicted, or not rebuilt since a restart)
     /// has the tab's session killed and its saved record dropped, or the
     /// next restore would adopt the session again. Nothing happens for a
@@ -599,14 +599,26 @@ impl HarnessWorkspace {
     ) {
         let selected = self.resolve().map(|r| r.key);
         if let Some(pane) = self.panes.get(key) {
-            if selected.as_deref() == Some(key) && pane.active == tab_id {
-                return self.close_tab(tab_id, window, cx);
-            }
             let Some(tab) = pane.tabs.iter().find(|t| t.id == tab_id) else {
                 return;
             };
-            if !matches!(tab.content, TabContent::Terminal(_)) {
+            let TabContent::Terminal(term) = &tab.content else {
                 log::warn!("not closing tab {tab_id} of {key}: not a terminal");
+                return;
+            };
+            if selected.as_deref() == Some(key) && pane.active == tab_id {
+                // The tab on screen: `close_tab` shows the next one. It
+                // focuses that one too, which only the closed tab's own
+                // focus may become; focus elsewhere stays where it is.
+                let had_focus = term.read(cx).focus_handle(cx).contains_focused(window, cx);
+                let focused = window.focused(cx);
+                self.close_tab(tab_id, window, cx);
+                if !had_focus && window.focused(cx) != focused {
+                    match &focused {
+                        Some(handle) => window.focus(handle, cx),
+                        None => window.blur(cx),
+                    }
+                }
                 return;
             }
         } else if !self
