@@ -1120,4 +1120,29 @@ mod tests {
             Err(BlueprintError::Prompt { .. })
         ));
     }
+
+    #[test]
+    fn arbitrary_prompt_text_round_trips_through_a_folder() {
+        let mut b = Blueprint::builtin_named("Request to Ready PR").unwrap();
+        let agents: Vec<String> = b
+            .stages
+            .values()
+            .filter(|s| !b.is_foreman(s))
+            .map(|s| s.name.clone())
+            .collect();
+        assert!(agents.len() >= 3);
+        let texts = [
+            "",
+            "\n  first\n\n  last  \n\n",
+            "h\u{e9}llo \u{4e16}\u{754c} \u{1f980}\nkey: value\n- item",
+        ];
+        for (name, text) in agents.iter().zip(texts) {
+            b.stages.get_mut(name).unwrap().prompt = text.to_string();
+        }
+        let folder = b.to_folder();
+        assert!(!folder
+            .prompts
+            .contains_key(&format!("stages/{}.md", agents[0])));
+        assert_eq!(Blueprint::from_folder(&folder).unwrap(), b);
+    }
 }
