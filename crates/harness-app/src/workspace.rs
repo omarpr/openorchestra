@@ -453,6 +453,9 @@ struct NewTaskDialog {
     /// The factory workflow the run follows, by name: one of the listed
     /// workflows, picked under "Run as factory".
     workflow: String,
+    /// Why the last submit could not start that workflow (a stage's agent
+    /// missing or launched by a custom command); nothing was created.
+    factory_refusal: Option<String>,
     /// Per stage, "Ask me before moving on" for this one run. Preset from the
     /// chosen workflow whenever "Run as factory" is on or another workflow is
     /// picked; empty while it is off.

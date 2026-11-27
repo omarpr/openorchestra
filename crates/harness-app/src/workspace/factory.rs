@@ -263,8 +263,9 @@ pub(crate) const DEFAULT_WORKFLOW: &str = "Request to PR";
 /// The workflows New Task offers: the built-ins, then each
 /// `<data_dir>/factory/workflows/*/blueprint.yaml` (by folder name) and
 /// `<data_dir>/factory/blueprint.yaml` that loads. A user workflow named
-/// like one already listed takes its place. Each file that does not load is
-/// left out, with a warning to show.
+/// like one already listed takes its place (with a warning when that one
+/// was the user's too). Each file that does not load is left out, with a
+/// warning to show.
 pub(crate) fn load_workflows(data_dir: &Path) -> (Vec<Blueprint>, Vec<String>) {
     let factory_dir = data_dir.join("factory");
     let mut folders: Vec<PathBuf> = std::fs::read_dir(factory_dir.join("workflows"))
@@ -278,16 +279,29 @@ pub(crate) fn load_workflows(data_dir: &Path) -> (Vec<Blueprint>, Vec<String>) {
     folders.push(factory_dir.join("blueprint.yaml"));
     let mut workflows = Blueprint::builtins();
     let mut warnings = Vec::new();
+    let mut user_names: Vec<String> = Vec::new();
     for path in folders.into_iter().filter(|path| path.exists()) {
-        match Blueprint::load(&path) {
-            Ok(bp) => match workflows.iter_mut().find(|w| w.name == bp.name) {
-                Some(slot) => *slot = bp,
-                None => workflows.push(bp),
-            },
-            Err(e) => warnings.push(format!(
-                "Factory blueprint {} did not load ({e}); using the built-in one.",
+        let bp = match Blueprint::load(&path) {
+            Ok(bp) => bp,
+            Err(e) => {
+                warnings.push(format!(
+                    "Factory workflow {} did not load ({e}); it is left out.",
+                    path.display()
+                ));
+                continue;
+            }
+        };
+        if user_names.contains(&bp.name) {
+            warnings.push(format!(
+                "Factory workflow {} has the same name as another one; it replaces it.",
                 path.display()
-            )),
+            ));
+        } else {
+            user_names.push(bp.name.clone());
+        }
+        match workflows.iter_mut().find(|w| w.name == bp.name) {
+            Some(slot) => *slot = bp,
+            None => workflows.push(bp),
         }
     }
     (workflows, warnings)
@@ -301,6 +315,32 @@ pub(crate) fn workflow_named<'a>(workflows: &'a [Blueprint], name: &str) -> &'a 
         .find(|w| w.name == name)
         .or_else(|| workflows.iter().find(|w| w.name == DEFAULT_WORKFLOW))
         .unwrap_or(&workflows[0])
+}
+
+/// What a start of a workflow that is no longer listed says.
+fn unlisted_workflow_note(workflow: &str) -> String {
+    format!("The factory workflow ‘{workflow}’ is not listed any more.")
+}
+
+/// Whether `kind`'s launch program is found on PATH.
+pub(crate) fn agent_on_path(kind: &AgentKind) -> bool {
+    agent_runtime::resolve_on_path(agent_runtime::default_invocation(kind).0).is_some()
+}
+
+/// Why New Task cannot start a factory run of the listed workflow named
+/// `workflow` on a task of `task_kind`: it is not listed, or
+/// [`workflow_refusal`] says why. Checked before the task is created.
+pub(crate) fn factory_start_refusal(
+    workflows: &[Blueprint],
+    workflow: &str,
+    task_kind: &AgentKind,
+    installed: &dyn Fn(&AgentKind) -> bool,
+    overridden: &dyn Fn(&AgentKind) -> bool,
+) -> Option<String> {
+    match workflows.iter().find(|w| w.name == workflow) {
+        None => Some(unlisted_workflow_note(workflow)),
+        Some(bp) => workflow_refusal(bp, task_kind, installed, overridden),
+    }
 }
 
 /// The workflow New Task's picker starts on: the one last started while it
@@ -1013,6 +1053,21 @@ impl HarnessWorkspace {
             cx.notify();
             return;
         };
+        let Some(blueprint) = self
+            .factory
+            .workflows
+            .iter()
+            .find(|w| w.name == workflow)
+            .cloned()
+        else {
+            self.set_error_note(format!(
+                "‘{}’: {}",
+                task.name,
+                unlisted_workflow_note(workflow)
+            ));
+            cx.notify();
+            return;
+        };
         let agent = agent_display(&task.agent_kind);
         let refusal = if task.members.len() != 1 {
             Some(format!(
@@ -1041,26 +1096,12 @@ impl HarnessWorkspace {
                 format!("`{program}` is not on PATH, so the factory cannot start {agent}.")
             })
         };
-        let blueprint = self
-            .factory
-            .workflows
-            .iter()
-            .find(|w| w.name == workflow)
-            .cloned();
-        let refusal = refusal.or_else(|| match &blueprint {
-            None => Some(format!(
-                "‘{}’: the factory workflow ‘{workflow}’ is not listed any more.",
-                task.name
-            )),
-            Some(bp) => workflow_refusal(
-                bp,
-                &task.agent_kind,
-                &|kind| {
-                    agent_runtime::resolve_on_path(agent_runtime::default_invocation(kind).0)
-                        .is_some()
-                },
-                &|kind| self.has_command_override(kind),
-            ),
+        // A backstop: New Task checks the workflow before it creates the
+        // task.
+        let refusal = refusal.or_else(|| {
+            workflow_refusal(&blueprint, &task.agent_kind, &agent_on_path, &|kind| {
+                self.has_command_override(kind)
+            })
         });
         if let Some(refusal) = refusal {
             self.set_error_note(refusal);
@@ -1094,9 +1135,6 @@ impl HarnessWorkspace {
                 cx.notify();
                 return;
             }
-        };
-        let Some(blueprint) = blueprint else {
-            return;
         };
         if let Err(e) = ::factory::save_blueprint_snapshot(&runs_dir, &id, &blueprint) {
             self.set_error_note(format!(
@@ -3090,8 +3128,43 @@ mod tests {
             "the user's Request to PR replaces the built-in in its place"
         );
         assert_eq!(warnings.len(), 1, "{warnings:?}");
-        assert!(warnings[0].contains("broken"), "{}", warnings[0]);
-        assert!(warnings[0].contains("did not load"), "{}", warnings[0]);
+        let broken = root.join("broken").join("blueprint.yaml");
+        assert!(
+            warnings[0].starts_with(&format!(
+                "Factory workflow {} did not load (",
+                broken.display()
+            )),
+            "{}",
+            warnings[0]
+        );
+        assert!(
+            warnings[0].ends_with("); it is left out."),
+            "{}",
+            warnings[0]
+        );
+    }
+
+    #[test]
+    fn a_second_user_workflow_of_the_same_name_replaces_the_first_with_a_warning() {
+        let data = tempfile::tempdir().unwrap();
+        let root = data.path().join("factory").join("workflows");
+        for folder in ["a", "b"] {
+            std::fs::create_dir_all(root.join(folder)).unwrap();
+            std::fs::write(root.join(folder).join("blueprint.yaml"), named_yaml("Mine")).unwrap();
+        }
+        let (workflows, warnings) = load_workflows(data.path());
+        assert_eq!(
+            names(&workflows),
+            ["Request to PR", "Request to Ready PR", "Mine"]
+        );
+        let later = root.join("b").join("blueprint.yaml");
+        assert_eq!(
+            warnings,
+            [format!(
+                "Factory workflow {} has the same name as another one; it replaces it.",
+                later.display()
+            )]
+        );
     }
 
     #[test]
@@ -3111,7 +3184,20 @@ mod tests {
         let (workflows, warnings) = load_workflows(data.path());
         assert_eq!(workflows, Blueprint::builtins());
         assert_eq!(warnings.len(), 1, "{warnings:?}");
-        assert!(warnings[0].contains("blueprint.yaml"), "{}", warnings[0]);
+        let old = dir.join("blueprint.yaml");
+        assert!(
+            warnings[0].starts_with(&format!(
+                "Factory workflow {} did not load (",
+                old.display()
+            )),
+            "{}",
+            warnings[0]
+        );
+        assert!(
+            warnings[0].ends_with("); it is left out."),
+            "{}",
+            warnings[0]
+        );
     }
 
     #[test]
@@ -3210,6 +3296,37 @@ mod tests {
                 "self_review needs Codex, which the factory can't run with a custom launch command (Settings → Agents)"
                     .to_string()
             )
+        );
+    }
+
+    #[test]
+    fn new_task_refuses_a_workflow_it_cannot_start_before_creating_anything() {
+        let workflows = Blueprint::builtins();
+        let no_codex = |k: &AgentKind| *k != AgentKind::Codex;
+        let all = |_: &AgentKind| true;
+        let never = |_: &AgentKind| false;
+        let claude = AgentKind::ClaudeCode;
+        assert_eq!(
+            factory_start_refusal(
+                &workflows,
+                "Request to Ready PR",
+                &claude,
+                &no_codex,
+                &never
+            ),
+            Some("self_review needs Codex, which isn't installed".to_string())
+        );
+        assert_eq!(
+            factory_start_refusal(&workflows, "Request to Ready PR", &claude, &all, &never),
+            None
+        );
+        assert_eq!(
+            factory_start_refusal(&workflows, "Request to PR", &claude, &no_codex, &never),
+            None
+        );
+        assert_eq!(
+            factory_start_refusal(&workflows, "Gone", &claude, &all, &never),
+            Some("The factory workflow ‘Gone’ is not listed any more.".to_string())
         );
     }
 

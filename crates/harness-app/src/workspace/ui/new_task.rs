@@ -52,6 +52,10 @@ impl HarnessWorkspace {
         let factory_on = dialog.factory;
         let brief_error = (factory_offered && dialog.factory_brief_required)
             .then_some("A factory run needs a request in the brief.");
+        let factory_refusal = dialog
+            .factory_refusal
+            .clone()
+            .filter(|_| factory_offered && factory_on);
 
         let field_label = |label: &str| {
             div()
@@ -173,6 +177,18 @@ impl HarnessWorkspace {
                 .when(factory_offered && factory_on, |d| {
                     d.child(self.render_new_task_workflows(hx, cx))
                         .child(self.render_new_task_approvals(hx, cx))
+                })
+                .when_some(factory_refusal, |d, refusal| {
+                    d.child(
+                        div()
+                            .id("new-task-factory-error")
+                            .role(gpui::Role::Alert)
+                            .aria_label(refusal.clone())
+                            .pl(px(28.0))
+                            .text_xs()
+                            .text_color(hx.red)
+                            .child(refusal),
+                    )
                 })
                 .child(
                     div()

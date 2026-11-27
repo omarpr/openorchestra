@@ -144,6 +144,7 @@ impl HarnessWorkspace {
             factory: false,
             factory_brief_required: false,
             workflow,
+            factory_refusal: None,
             approvals: std::collections::BTreeMap::new(),
         });
         self.edit = None;
@@ -181,6 +182,7 @@ impl HarnessWorkspace {
         };
         dialog.factory = !dialog.factory;
         dialog.factory_brief_required = false;
+        dialog.factory_refusal = None;
         self.preset_new_task_approvals();
         cx.notify();
     }
@@ -204,8 +206,23 @@ impl HarnessWorkspace {
             return;
         }
         dialog.workflow = name.to_string();
+        dialog.factory_refusal = None;
         self.preset_new_task_approvals();
         cx.notify();
+    }
+
+    /// Why the open dialog's factory run of `workflow` could not start on a
+    /// task of the kind `create_named` would use: checked before the task
+    /// is created, with the closures [`Self::start_factory_run`] uses.
+    fn new_task_factory_refusal(&self, workflow: &str) -> Option<String> {
+        let kind = default_enabled_agent(&self.prefs)?;
+        crate::workspace::factory::factory_start_refusal(
+            &self.factory.workflows,
+            workflow,
+            &kind,
+            &crate::workspace::factory::agent_on_path,
+            &|k| self.has_command_override(k),
+        )
     }
 
     /// Fill the dialog's approval ticks from the chosen workflow while
@@ -240,6 +257,13 @@ impl HarnessWorkspace {
     pub(crate) fn submit_new_task(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         // A box ticked and then hidden (a second project added) does not count.
         let offered = self.new_task_factory_offered();
+        // A factory run that could not start refuses the submit, so nothing
+        // is created for it.
+        let refusal = self
+            .new_task
+            .as_ref()
+            .filter(|dialog| dialog.factory && offered)
+            .and_then(|dialog| self.new_task_factory_refusal(&dialog.workflow));
         let Some(dialog) = self.new_task.as_mut() else {
             return;
         };
@@ -254,6 +278,11 @@ impl HarnessWorkspace {
         }
         let brief = dialog.brief.read(cx).text(cx);
         let brief = brief.trim().to_string();
+        if let Some(refusal) = refusal {
+            dialog.factory_refusal = Some(refusal);
+            cx.notify();
+            return;
+        }
         let factory = dialog.factory && offered;
         let workflow = dialog.workflow.clone();
         let Some(approvals) = crate::workspace::factory::take_submit_approvals(
