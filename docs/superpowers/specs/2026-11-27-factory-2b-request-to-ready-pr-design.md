@@ -63,7 +63,11 @@ owner's choice, `agent: other`).
 ## What "Ready" means (owner's choice A)
 
 When the review passed and CI is green, the handoff marks the PR **ready for
-review** (`gh pr ready`). When a loop hits its cap, the run **stops for the
+review** (`gh pr ready`). The app checks both itself: the latest review
+attempt's `verdict` must be `pass` (an agent routing on past a failed
+review leaves the PR a draft, "left the PR as a draft: the review did not
+pass"), and the last CI watch must be green for the commit the worktree is
+on **(my call, from the final review)**. When a loop hits its cap, the run **stops for the
 owner** (Failed, with a reason naming the loop) and the PR, if one is open,
 stays a draft. Retry on such a run starts one more round of the loop that
 stopped.
@@ -229,7 +233,13 @@ when the route before them picks them.
   for all, so ci_fixes sees every failure at once)**.
 - **No checks:** if no check has appeared 5 minutes after the push, the
   outcome is `green`, recorded as "no CI checks" **(my call)**: the repo has
-  no CI.
+  no CI. But when the worktree has GitHub Actions workflow files
+  (`.github/workflows/*.yml|yaml`), no checks means CI did not start, and
+  the run stops for the owner ("CI did not start on the PR") **(my call,
+  from the final review)**.
+- **Merge conflicts:** a PR GitHub reports as conflicting gets no
+  `pull_request` CI, so the run stops ("the PR has merge conflicts, so CI
+  did not run") **(my call, from the final review)**.
 - **Only skipped checks** (e.g. a repo whose CI skips draft PRs): CI never
   ran, so the run **stops for the owner** (Failed, "CI skipped every check
   on the draft PR") and the PR stays a draft (owner's choice, 2026-11-27).
