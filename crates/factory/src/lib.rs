@@ -3,6 +3,7 @@
 //! Headless (no UI dependency), no clock and no randomness.
 
 pub mod blueprint;
+pub mod edit;
 pub mod layout;
 pub mod prompt;
 pub mod result;

@@ -1,0 +1,600 @@
+//! Editing operations on a `Blueprint`, the problems the editor shows, and
+//! the naming rules for saved workflows. Pure: no files, no clock.
+
+use crate::blueprint::{Blueprint, BlueprintError, ForemanJob, Route, Stage, END};
+
+const CLAUDE_EFFORTS: [&str; 5] = ["low", "medium", "high", "xhigh", "max"];
+const CODEX_EFFORTS: [&str; 5] = ["minimal", "low", "medium", "high", "xhigh"];
+const PI_EFFORTS: [&str; 7] = ["off", "minimal", "low", "medium", "high", "xhigh", "max"];
+
+/// Who runs a stage: an agent, or the app itself (a foreman job).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Worker {
+    Agent,
+    App,
+}
+
+/// One thing wrong with the workflow; `stage` is None for the workflow itself.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Problem {
+    pub stage: Option<String>,
+    pub text: String,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct Problems {
+    /// Block saving.
+    pub errors: Vec<Problem>,
+    pub warnings: Vec<Problem>,
+}
+
+/// The worker a new agent stage gets: an existing agent stage's, else builder.
+fn agent_worker(bp: &Blueprint, except: Option<&str>) -> String {
+    bp.stages
+        .values()
+        .find(|s| !bp.is_foreman(s) && Some(s.name.as_str()) != except)
+        .map(|s| s.worker.clone())
+        .unwrap_or_else(|| "builder".to_string())
+}
+
+/// Add an agent stage named `stage_N` (lowest free N), ending the workflow;
+/// with `after`, that stage gets a route to it. Returns the new name.
+pub fn add_stage(bp: &mut Blueprint, after: Option<&str>) -> String {
+    let name = (1..)
+        .map(|n| format!("stage_{n}"))
+        .find(|n| !bp.stages.contains_key(n))
+        .expect("unbounded range");
+    let worker = agent_worker(bp, None);
+    bp.stages.insert(
+        name.clone(),
+        Stage {
+            name: name.clone(),
+            worker,
+            approval: false,
+            inputs: Vec::new(),
+            outputs: Vec::new(),
+            prompt: String::new(),
+            to: vec![Route {
+                stage: END.to_string(),
+                when: None,
+            }],
+            about: None,
+            agent: None,
+            model: None,
+            effort: None,
+            max_rounds: None,
+            does: None,
+        },
+    );
+    if let Some(from) = after.and_then(|a| bp.stages.get_mut(a)) {
+        from.to.push(Route {
+            stage: name.clone(),
+            when: None,
+        });
+    }
+    name
+}
+
+/// Remove a stage and every route to it. When it was the start, the start
+/// moves to the first remaining stage of the old order; that name is returned.
+pub fn delete_stage(bp: &mut Blueprint, name: &str) -> Option<String> {
+    let old_order: Vec<String> = bp.stage_order().iter().map(|s| s.to_string()).collect();
+    bp.stages.remove(name);
+    for s in bp.stages.values_mut() {
+        s.to.retain(|r| r.stage != name);
+    }
+    if bp.start != name {
+        return None;
+    }
+    let next = old_order
+        .into_iter()
+        .find(|s| bp.stages.contains_key(s))
+        .or_else(|| bp.stages.keys().next().cloned())?;
+    bp.start = next.clone();
+    Some(next)
+}
+
+/// Rename a stage: its key, its name, every route to it and the start.
+pub fn rename_stage(bp: &mut Blueprint, from: &str, to: &str) {
+    if let Some(mut stage) = bp.stages.remove(from) {
+        stage.name = to.to_string();
+        bp.stages.insert(to.to_string(), stage);
+    }
+    for s in bp.stages.values_mut() {
+        for r in &mut s.to {
+            if r.stage == from {
+                r.stage = to.to_string();
+            }
+        }
+    }
+    if bp.start == from {
+        bp.start = to.to_string();
+    }
+}
+
+/// Switch a stage between an agent and the app, clearing what the other
+/// worker rejects so the stage still parses.
+pub fn set_worker(bp: &mut Blueprint, stage: &str, w: Worker) {
+    let agent = agent_worker(bp, Some(stage));
+    let foreman = bp.worker.clone();
+    let Some(s) = bp.stages.get_mut(stage) else {
+        return;
+    };
+    match w {
+        Worker::App => {
+            s.worker = foreman;
+            s.agent = None;
+            s.model = None;
+            s.effort = None;
+            s.max_rounds = None;
+            // The job takes one plain route, as `set_job` leaves it.
+            set_job(bp, stage, ForemanJob::Deliver);
+        }
+        Worker::Agent => {
+            s.worker = agent;
+            s.does = None;
+        }
+    }
+}
+
+/// Choose a foreman stage's job and fit its routes to it.
+pub fn set_job(bp: &mut Blueprint, stage: &str, job: ForemanJob) {
+    let Some(s) = bp.stages.get_mut(stage) else {
+        return;
+    };
+    let route_to = |s: &Stage, i: usize| {
+        s.to.get(i)
+            .map(|r| r.stage.clone())
+            .unwrap_or_else(|| END.to_string())
+    };
+    s.to = match job {
+        ForemanJob::WatchCi => vec![
+            Route {
+                stage: route_to(s, 0),
+                when: Some("green".to_string()),
+            },
+            Route {
+                stage: route_to(s, 1),
+                when: Some("red".to_string()),
+            },
+        ],
+        ForemanJob::Deliver | ForemanJob::OpenPr => {
+            let keep =
+                s.to.iter()
+                    .find(|r| r.when.is_none())
+                    .map(|r| r.stage.clone())
+                    .unwrap_or_else(|| route_to(s, 0));
+            vec![Route {
+                stage: keep,
+                when: None,
+            }]
+        }
+    };
+    s.does = Some(job);
+}
+
+/// The effort levels an agent accepts; `None` and `other` take the union.
+pub fn effort_levels(agent: Option<&str>) -> Vec<&'static str> {
+    match agent {
+        Some("claude-code") => CLAUDE_EFFORTS.to_vec(),
+        Some("codex") => CODEX_EFFORTS.to_vec(),
+        Some("pi") => PI_EFFORTS.to_vec(),
+        _ => {
+            let mut all: Vec<&'static str> = Vec::new();
+            for e in CLAUDE_EFFORTS
+                .iter()
+                .chain(&CODEX_EFFORTS)
+                .chain(&PI_EFFORTS)
+            {
+                if !all.contains(e) {
+                    all.push(e);
+                }
+            }
+            all
+        }
+    }
+}
+
+fn is_plain_stage_name(name: &str) -> bool {
+    name != END
+        && !name.is_empty()
+        && name
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || c == '_' || c == '-')
+}
+
+/// Everything wrong with the workflow. Errors use the loader's own messages.
+pub fn problems(bp: &Blueprint, other_names: &[&str]) -> Problems {
+    let mut out = Problems::default();
+    let name = bp.name.trim();
+    if name.is_empty() {
+        out.errors.push(Problem {
+            stage: None,
+            text: "the workflow needs a name".to_string(),
+        });
+    } else if other_names.contains(&name) {
+        out.errors.push(Problem {
+            stage: None,
+            text: format!("another workflow is called ‘{name}’"),
+        });
+    }
+    for (key, s) in &bp.stages {
+        let mut err = |e: BlueprintError| {
+            out.errors.push(Problem {
+                stage: Some(key.clone()),
+                text: e.to_string(),
+            })
+        };
+        let bad = |problem: String| BlueprintError::BadStageKey {
+            stage: key.clone(),
+            problem,
+        };
+        if !is_plain_stage_name(key) {
+            err(BlueprintError::BadStageName(key.clone()));
+        }
+        for r in &s.to {
+            if r.stage != END && !bp.stages.contains_key(&r.stage) {
+                err(BlueprintError::UnknownTarget {
+                    stage: key.clone(),
+                    target: r.stage.clone(),
+                });
+            }
+        }
+        if s.to.is_empty() {
+            err(BlueprintError::NoRoute(key.clone()));
+        }
+        if bp.is_foreman(s) {
+            match s.does.unwrap_or(ForemanJob::Deliver) {
+                ForemanJob::WatchCi => {
+                    let whens: Vec<_> = s.to.iter().map(|r| r.when.as_deref()).collect();
+                    if !(whens.len() == 2
+                        && whens.contains(&Some("green"))
+                        && whens.contains(&Some("red")))
+                    {
+                        err(bad(
+                            "watch_ci needs one \"green\" and one \"red\" route".to_string()
+                        ));
+                    }
+                }
+                job if s.to.len() > 1 => err(bad(format!("{} takes one route", job.as_str()))),
+                _ => {}
+            }
+        }
+        if s.max_rounds == Some(0) {
+            err(bad("max_rounds must be at least 1".to_string()));
+        }
+        for (k, v) in [("model", &s.model), ("effort", &s.effort)] {
+            if v.as_deref().is_some_and(|v| v.trim().is_empty()) {
+                err(bad(format!("\"{k}\" must not be empty")));
+            }
+        }
+    }
+    if out.errors.is_empty() {
+        if let Err(e) = Blueprint::from_folder(&bp.to_folder()) {
+            out.errors.push(Problem {
+                stage: None,
+                text: e.to_string(),
+            });
+        }
+    }
+    let order = bp.stage_order();
+    for key in bp.stages.keys() {
+        if !order.contains(&key.as_str()) {
+            out.warnings.push(Problem {
+                stage: Some(key.clone()),
+                text: "not reachable from the start".to_string(),
+            });
+        }
+    }
+    let reaches_end = order
+        .iter()
+        .filter_map(|n| bp.stage(n))
+        .any(|s| s.to.iter().any(|r| r.stage == END));
+    if !reaches_end {
+        out.warnings.push(Problem {
+            stage: None,
+            text: "no path from the start to the end".to_string(),
+        });
+    }
+    for (key, s) in &bp.stages {
+        let Some(e) = s.effort.as_deref().filter(|e| !e.trim().is_empty()) else {
+            continue;
+        };
+        if bp.is_foreman(s) {
+            continue;
+        }
+        if !effort_levels(s.agent.as_deref()).contains(&e) {
+            let who = s.agent.as_deref().unwrap_or("the task's agent");
+            out.warnings.push(Problem {
+                stage: Some(key.clone()),
+                text: format!("effort ‘{e}’ is not one of {who}'s levels"),
+            });
+        }
+    }
+    out
+}
+
+/// The folder a workflow is saved in: lowercase, anything outside
+/// `[a-z0-9_-]` becomes `-`, runs of `-` collapse; `-2`, `-3`, … when taken.
+pub fn folder_name(name: &str, existing: &[&str]) -> String {
+    let mut base = String::new();
+    for c in name.to_lowercase().chars() {
+        let c = if c.is_ascii_alphanumeric() || c == '_' {
+            c
+        } else {
+            '-'
+        };
+        if c == '-' && base.ends_with('-') {
+            continue;
+        }
+        base.push(c);
+    }
+    let base = base.trim_matches('-');
+    let base = if base.is_empty() { "workflow" } else { base };
+    if !existing.contains(&base) {
+        return base.to_string();
+    }
+    (2..)
+        .map(|n| format!("{base}-{n}"))
+        .find(|c| !existing.contains(&c.as_str()))
+        .expect("unbounded range")
+}
+
+/// `<name> (copy)`, then `<name> (copy 2)`, …
+pub fn copy_name(name: &str, existing: &[&str]) -> String {
+    let first = format!("{name} (copy)");
+    if !existing.contains(&first.as_str()) {
+        return first;
+    }
+    (2..)
+        .map(|n| format!("{name} (copy {n})"))
+        .find(|c| !existing.contains(&c.as_str()))
+        .expect("unbounded range")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn no_files(_: &str) -> std::io::Result<String> {
+        Err(std::io::Error::new(std::io::ErrorKind::NotFound, "none"))
+    }
+
+    fn sample() -> Blueprint {
+        let yaml = "blueprint:
+  name: Sample
+  start:
+    to: build
+  stages:
+    build:
+      worker: builder
+      agent: codex
+      effort: high
+      prompt: hi
+      to: pr
+    pr:
+      does: open_pr
+      to: watch
+    watch:
+      does: watch_ci
+      to:
+        - { stage: done, when: green }
+        - { stage: build, when: red }
+    done:
+      does: deliver
+      to: end
+";
+        Blueprint::parse(yaml, &no_files).unwrap()
+    }
+
+    fn reparses(bp: &Blueprint) -> Blueprint {
+        Blueprint::from_folder(&bp.to_folder()).unwrap()
+    }
+
+    #[test]
+    fn add_stage_names_stage_n_and_links_from_the_selected_stage() {
+        let mut bp = sample();
+        let a = add_stage(&mut bp, Some("build"));
+        assert_eq!(a, "stage_1");
+        let s = bp.stage("stage_1").unwrap();
+        assert_eq!(s.worker, "builder");
+        assert_eq!(s.prompt, "");
+        assert_eq!(
+            s.to,
+            vec![Route {
+                stage: END.into(),
+                when: None
+            }]
+        );
+        assert_eq!(
+            bp.stage("build").unwrap().to.last().unwrap().stage,
+            "stage_1"
+        );
+        let b = add_stage(&mut bp, None);
+        assert_eq!(b, "stage_2");
+        bp.stages.remove("stage_1");
+        assert_eq!(add_stage(&mut bp, None), "stage_1");
+        let mut lone = sample();
+        lone.stages.retain(|k, _| k == "pr" || k == "done");
+        lone.stages.get_mut("pr").unwrap().to[0].stage = "done".into();
+        assert_eq!(bp_worker_of(&mut lone), "builder");
+    }
+
+    fn bp_worker_of(bp: &mut Blueprint) -> String {
+        let n = add_stage(bp, None);
+        bp.stage(&n).unwrap().worker.clone()
+    }
+
+    #[test]
+    fn delete_stage_drops_routes_to_it_and_moves_the_start() {
+        let mut bp = sample();
+        assert_eq!(delete_stage(&mut bp, "watch"), None);
+        assert!(bp.stage("watch").is_none());
+        assert!(bp
+            .stages
+            .values()
+            .all(|s| s.to.iter().all(|r| r.stage != "watch")));
+        let mut bp = sample();
+        assert_eq!(delete_stage(&mut bp, "build"), Some("pr".to_string()));
+        assert_eq!(bp.start, "pr");
+    }
+
+    #[test]
+    fn rename_rewrites_routes_and_start() {
+        let mut bp = sample();
+        rename_stage(&mut bp, "build", "make");
+        assert_eq!(bp.start, "make");
+        assert_eq!(bp.stage("make").unwrap().name, "make");
+        assert!(bp.stage("build").is_none());
+        assert_eq!(bp.stage("watch").unwrap().to[1].stage, "make");
+        assert_eq!(reparses(&bp).stage_order(), bp.stage_order());
+    }
+
+    #[test]
+    fn worker_switch_clears_fields_the_other_worker_rejects() {
+        let mut bp = sample();
+        {
+            let s = bp.stages.get_mut("build").unwrap();
+            s.model = Some("m".into());
+            s.max_rounds = Some(3);
+        }
+        set_worker(&mut bp, "build", Worker::App);
+        let s = bp.stage("build").unwrap();
+        assert!(s.agent.is_none() && s.model.is_none() && s.effort.is_none());
+        assert!(s.max_rounds.is_none());
+        assert_eq!(s.does, Some(ForemanJob::Deliver));
+        assert_eq!(s.worker, bp.worker);
+        reparses(&bp);
+        set_worker(&mut bp, "build", Worker::Agent);
+        let s = bp.stage("build").unwrap();
+        assert!(s.does.is_none());
+        assert_ne!(s.worker, bp.worker);
+        reparses(&bp);
+    }
+
+    #[test]
+    fn watch_ci_job_gets_green_and_red_routes() {
+        let mut bp = sample();
+        set_job(&mut bp, "pr", ForemanJob::WatchCi);
+        let s = bp.stage("pr").unwrap();
+        assert_eq!(s.does, Some(ForemanJob::WatchCi));
+        assert_eq!(
+            s.to,
+            vec![
+                Route {
+                    stage: "watch".into(),
+                    when: Some("green".into())
+                },
+                Route {
+                    stage: END.into(),
+                    when: Some("red".into())
+                },
+            ]
+        );
+        reparses(&bp);
+        set_job(&mut bp, "pr", ForemanJob::Deliver);
+        let s = bp.stage("pr").unwrap();
+        assert_eq!(
+            s.to,
+            vec![Route {
+                stage: "watch".into(),
+                when: None
+            }]
+        );
+        reparses(&bp);
+    }
+
+    #[test]
+    fn problems_list_every_error_with_its_stage() {
+        let mut bp = sample();
+        bp.stages.get_mut("build").unwrap().to[0].stage = "nowhere".into();
+        bp.stages.get_mut("pr").unwrap().to.clear();
+        let p = problems(&bp, &[]);
+        assert_eq!(p.errors.len(), 2);
+        assert_eq!(p.errors[0].stage.as_deref(), Some("build"));
+        assert!(p.errors[0].text.contains("nowhere"));
+        assert_eq!(p.errors[1].stage.as_deref(), Some("pr"));
+        assert!(p.errors[1].text.contains("no route"));
+        assert!(problems(&sample(), &[]).errors.is_empty());
+    }
+
+    #[test]
+    fn name_must_differ_from_every_other_workflow() {
+        let mut bp = sample();
+        bp.name = "  ".into();
+        let p = problems(&bp, &[]);
+        assert_eq!(p.errors[0].text, "the workflow needs a name");
+        assert_eq!(p.errors[0].stage, None);
+        bp.name = "Request to PR".into();
+        let p = problems(&bp, &["Other", "Request to PR"]);
+        assert_eq!(
+            p.errors[0].text,
+            "another workflow is called ‘Request to PR’"
+        );
+        assert!(problems(&bp, &["Other"]).errors.is_empty());
+    }
+
+    #[test]
+    fn unreachable_stage_is_a_warning_not_an_error() {
+        let mut bp = sample();
+        let n = add_stage(&mut bp, None);
+        let p = problems(&bp, &[]);
+        assert!(p.errors.is_empty());
+        assert_eq!(p.warnings.len(), 1);
+        assert_eq!(p.warnings[0].stage.as_deref(), Some(n.as_str()));
+        assert_eq!(p.warnings[0].text, "not reachable from the start");
+        let mut bp = sample();
+        bp.stages.get_mut("done").unwrap().to[0].stage = "build".into();
+        let p = problems(&bp, &[]);
+        assert!(p.errors.is_empty());
+        assert!(p
+            .warnings
+            .iter()
+            .any(|w| w.text == "no path from the start to the end"));
+    }
+
+    #[test]
+    fn effort_outside_the_agents_levels_warns() {
+        let mut bp = sample();
+        bp.stages.get_mut("build").unwrap().effort = Some("max".into());
+        let p = problems(&bp, &[]);
+        assert_eq!(p.warnings.len(), 1);
+        assert_eq!(
+            p.warnings[0].text,
+            "effort ‘max’ is not one of codex's levels"
+        );
+        assert_eq!(p.warnings[0].stage.as_deref(), Some("build"));
+    }
+
+    #[test]
+    fn effort_levels_per_agent() {
+        assert_eq!(
+            effort_levels(Some("claude-code")),
+            ["low", "medium", "high", "xhigh", "max"]
+        );
+        assert_eq!(
+            effort_levels(Some("codex")),
+            ["minimal", "low", "medium", "high", "xhigh"]
+        );
+        assert_eq!(
+            effort_levels(Some("pi")),
+            ["off", "minimal", "low", "medium", "high", "xhigh", "max"]
+        );
+        let union = ["low", "medium", "high", "xhigh", "max", "minimal", "off"];
+        assert_eq!(effort_levels(None), union);
+        assert_eq!(effort_levels(Some("other")), union);
+    }
+
+    #[test]
+    fn folder_and_copy_names() {
+        assert_eq!(folder_name("Ready PR (mine)", &[]), "ready-pr-mine");
+        assert_eq!(
+            folder_name("Ready PR (mine)", &["ready-pr-mine"]),
+            "ready-pr-mine-2"
+        );
+        assert_eq!(folder_name("a b", &["a-b", "a-b-2"]), "a-b-3");
+        assert_eq!(copy_name("X", &[]), "X (copy)");
+        assert_eq!(copy_name("X", &["X (copy)"]), "X (copy 2)");
+        assert_eq!(copy_name("X", &["X (copy)", "X (copy 2)"]), "X (copy 3)");
+    }
+}
