@@ -297,9 +297,19 @@ pub(crate) fn apply_edit(edit: &mut Edit, op: EditOp) -> bool {
                 let _ = rename_stage(bp, &from, &to);
             }
         }
-        EditOp::Worker { stage, worker } => set_worker(bp, &stage, worker),
+        // The worker or job a stage has already: nothing to refit (doing
+        // it again would rewrite its routes).
+        EditOp::Worker { stage, worker } => {
+            let app = bp.stage(&stage).is_some_and(|st| bp.is_foreman(st));
+            if app != (worker == Worker::App) {
+                set_worker(bp, &stage, worker);
+            }
+        }
         EditOp::Job { stage, job } => {
-            if bp.stage(&stage).is_some_and(|st| bp.is_foreman(st)) {
+            if bp
+                .stage(&stage)
+                .is_some_and(|st| bp.is_foreman(st) && st.does.unwrap_or(ForemanJob::Deliver) != job)
+            {
                 set_job(bp, &stage, job);
             }
         }
@@ -2239,7 +2249,7 @@ impl HarnessWorkspace {
             return col.into_any_element();
         }
         let items = choices.into_iter().enumerate().map(|(i, choice)| {
-            let op = choice.op;
+            let (op, current) = (choice.op, choice.current);
             div()
                 .id(gpui::SharedString::from(format!("workflows-picker-{id}-{i}")))
                 .role(gpui::Role::MenuItem)
@@ -2252,7 +2262,17 @@ impl HarnessWorkspace {
                 .text_color(if choice.current { hx.accent } else { hx.tx0 })
                 .cursor_pointer()
                 .hover(|d| d.bg(tint(hx.tx0, 0.08)))
-                .on_click(cx.listener(move |ws, _, window, cx| ws.workflows_click(op.clone(), window, cx)))
+                .on_click(cx.listener(move |ws, _, window, cx| {
+                    if current {
+                        // The value already: only the list closes.
+                        if let Some(view) = ws.workflows_view.as_mut() {
+                            view.picker_open = None;
+                        }
+                        cx.notify();
+                    } else {
+                        ws.workflows_click(op.clone(), window, cx)
+                    }
+                }))
                 .child(choice.label)
         });
         let list = div()
@@ -2783,6 +2803,13 @@ mod tests {
             EditOp::Start(s("nowhere")),
             EditOp::FieldName { stage: s("triage"), side: Side::Inputs, index: 0, text: s("request") },
             EditOp::RemoveRoute { stage: s("implement"), index: 5 },
+            // Picking the worker or job a stage has already leaves its
+            // routes alone (a fresh job refits them).
+            EditOp::Worker { stage: s("monitor_ci"), worker: Worker::App },
+            EditOp::Worker { stage: s("implement"), worker: Worker::Agent },
+            EditOp::Job { stage: s("monitor_ci"), job: ForemanJob::WatchCi },
+            EditOp::Job { stage: s("handoff"), job: ForemanJob::Deliver },
+            EditOp::Job { stage: s("implement"), job: ForemanJob::Deliver },
         ] {
             assert!(!apply_edit(&mut e, op.clone()), "{op:?}");
         }
