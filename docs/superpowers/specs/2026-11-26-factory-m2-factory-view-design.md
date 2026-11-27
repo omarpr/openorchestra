@@ -73,10 +73,12 @@ took.
 - **Only some runs are in memory.** `HarnessWorkspace.factory.runs` holds, per
   task, the newest run that is not completed (`resumable_runs`). The Done list
   needs every run of every non-archived task, read from
-  `~/.openorchestra/tasks/<slug>/factory/runs/` with `factory::load_runs`.
+  `~/.openorchestra/tasks/<slug>/factory/<run_id>/run.json` with `factory::load_runs`.
 - **`Run.blueprint` is only a name.** The app has one current blueprint
-  (`factory.blueprint`, built-in or the user's copy). A run drawn after the
-  user edits their blueprint can name stages or routes that no longer exist.
+  (`factory.blueprint`, built-in or the user's copy), loaded once at startup
+  and passed to every state-machine call. The built-in's prompts come from
+  `include_str!` and a user's may be `file:` paths, and `Blueprint` has no
+  serializer, so a raw copy of the YAML is not a complete record.
 - **Stage folders live in the worktree**, under `.harness/factory/...`
   (`factory::stage_dir`), and hold `prompt.md`, `result.json` and
   `correction.md`. Removing the worktree removes them. `run.json` holds each
@@ -133,6 +135,14 @@ took.
   carrying the answer.** Chosen. The agent keeps what it already read.
 - Always a fresh attempt. Simpler, but the agent redoes its research.
 
+### When the blueprint changes mid-run (owner's choice)
+
+- **Each run keeps the blueprint it started with**, for running and drawing.
+  Chosen. Its graph always matches it. Fixing a prompt means starting a new
+  run.
+- Runs pick up the edit. Cheaper and matches M1, but a run's graph could show
+  routes its blueprint no longer has.
+
 ### Drawing the graph (my call)
 
 - **Hand-rolled layered layout, drawn with gpui.** Stages are ordinary
@@ -162,8 +172,9 @@ took.
   **(my call)**. It shows a "N need you" pill (amber, the waiting pill's look)
   when any run is awaiting approval or needs you, and a second line such as
   "1 running · 4 done today".
-- The row is shown once the factory is offered at all (the same test as the
-  new-task dialog's "Run as factory" checkbox), even with no runs yet.
+- The row is shown whenever at least one project is open, even with no runs
+  yet **(my call)**. The dialog's own "Run as factory" test needs an open
+  dialog, so it cannot decide this.
 - Clicking it opens the view. It is drawn selected while the view is open,
   and the selected task row is drawn unselected. Clicking any task, project or
   archived row closes the view and selects that row as today.
@@ -197,18 +208,23 @@ took.
   that "Open in Factory" named.
 - The header: "FACTORY", and "N running".
 - **Empty state:** "No factory runs yet" and a **Start a factory run** button,
-  which opens the new-task dialog with "Run as factory" ticked.
+  which opens the new-task dialog with "Run as factory" ticked and the
+  selected task's project chosen, else the first project **(my call)**. If the
+  factory cannot run that choice (say the agent is not supported), the dialog
+  shows why, as it does today.
+- **Which rows get buttons:** only a task's newest run can be acted on. An
+  older run that a later run replaced shows "replaced by a later run" and no
+  buttons **(my call)**. Acting on the newest run of a task whose run is not
+  in memory (it completed or failed before a restart) loads it from disk and
+  takes its lease first; the one-active-run-per-task guard is unchanged.
 
 ### The run's graph (right, top)
 
 - A header: the run's title, "task <name> · <blueprint name>", and **Open
   task** (closes the view and selects the task).
-- **The blueprint used is the run's own.** At start the app writes the
-  blueprint it ran as `blueprint.yaml` next to the run's `run.json`. A run
-  from before this milestone has none and is drawn from the current blueprint;
-  a stage it visited that the blueprint no longer has is drawn as a loose node
-  with no routes, and the header says "drawn from the current blueprint"
-  **(my call)**.
+- **Each run keeps its own blueprint, for drawing and for running** (the
+  owner's choice). See "A run's own blueprint" below. The graph is always
+  drawn from it, so it matches the run exactly.
 - **Layout** is a pure function in the `factory` crate, so it is unit-tested
   on every CI platform:
   - Input: the stages, their routes and the start stage. Output: a column and
@@ -228,8 +244,15 @@ took.
   route below the boxes; back edges route above; a self-loop is a small arc
   on top of the box. A route's `when` text is its hover tooltip, since the
   prose is too long to print along the curve.
+- **Reruns are drawn as loops** **(my call; the owner's mockup shows a
+  feedback loop on spec)**. The layout function takes, besides the
+  blueprint's routes, a list of stages that can rerun: every stage with
+  approval on (feedback), plus, in a run's graph, every stage the run
+  attempted more than once. Each gets a self-loop, labelled "feedback" or
+  "retry". The editor will call it with the approval stages only.
 - **The run's path** is drawn over it: every route the run took (from each
-  attempt to the next) in green, routes not taken in grey, and the current
+  attempt to the next, a rerun taking its loop) in green, routes not taken in
+  grey, and the current
   stage lit (blue while running, amber while it waits on you, red when it
   failed). A stage with more than one attempt says "2 attempts". A stage not
   reached says "not reached".
@@ -249,7 +272,7 @@ took.
 - Per attempt, buttons that expand text in place:
   - **Prompt:** the prompt the agent was given. At stage start the app copies
     `prompt.md` into the run folder as
-    `runs/<run>/attempts/<stage>-<n>/prompt.md`, so it outlives the worktree
+    `factory/<run_id>/<stage>-<n>/prompt.md` (next to `run.json`), so it outlives the worktree
     **(my call)**. If it is missing, the button says "prompt not kept".
   - **Inputs:** each input's name and text.
   - **Result:** the outputs as name: value, or the question or failure
@@ -265,6 +288,34 @@ took.
   - Needs you after a stall, or failed: **Retry**.
 - An answer-only run shows its answer in the triage record, and in the Done
   row's tooltip **(my call)**.
+
+### A run's own blueprint
+
+The owner's choice: a run follows the workflow it started with, even if the
+user's blueprint changes while it runs.
+
+- **At start** the app writes the run's blueprint to `blueprint.yaml` next to
+  its `run.json`, as a complete, self-contained file: every stage prompt
+  inlined as text, none as a `file:` path, so the run never depends on files
+  the user can later change. That needs a serializer for `Blueprint` in the
+  `factory` crate, whose output `Blueprint::parse` reads back to an equal
+  value (tested on the built-in and on a user blueprint with `file:`
+  prompts).
+- **Every state-machine call for a run** (`apply_result`, `approve`,
+  `send_feedback`, `retry`, `answer`, `foreman_done`, prompt rendering) uses
+  that run's blueprint, held on its `LiveRun`, not the app-wide one. On
+  restart a resumed run loads its snapshot.
+- **The app-wide blueprint** is only for new runs and the start dialog.
+- **Retry** reruns a stage with the run's own prompt. To use a fixed prompt
+  you start a new run. The Failed row's tooltip says so **(my call)**.
+- **A run from before this milestone** has no snapshot. The first time it is
+  loaded, the app writes one from the current blueprint and uses it from then
+  on. Its graph header says "workflow saved when this run was reloaded"
+  **(my call)**. A stage it already visited that this blueprint lacks is
+  drawn as a loose box with no routes.
+- **A snapshot that cannot be read** (edited by hand, say) fails that run
+  with the parse error, as a broken user blueprint is reported today, and
+  the other runs carry on.
 
 ### Approvals and feedback
 
@@ -287,8 +338,11 @@ The owner's choice: into the same agent while it runs, else a fresh attempt.
     `#[serde(default)]` so M1 runs still load. The record shows them under
     the attempt.
   - New `Run::answer_fresh(&mut self, bp, text, now) -> Step`, for when the
-    agent is gone: the same as `retry` with a note of the form "You asked:
-    <question>\nThe answer: <text>".
+    agent is gone: begins a fresh attempt of the same stage with a note of
+    the form "You asked: <question>\nThe answer: <text>". It is valid in two
+    states: `NeedsYou` after an ask, and `Running` on an attempt whose last
+    exchange was answered and which has no result since (the state `answer`
+    leaves it in when typing then fails) **(my call)**.
 - **App:** on `Step::Answer` the app does what `correct_factory_stage` does
   for a correction:
   - removes the attempt's `result.json`, resets the probe and idle timer;
@@ -299,8 +353,10 @@ The owner's choice: into the same agent while it runs, else a fresh attempt.
 - **Fallback:** if `type_into_stage` finds the agent gone or cannot tell,
   the run must not park as a stall (today's `factory_agent_gone` path).
   It goes to `answer_fresh` with the same text, starting a fresh attempt.
-  That needs `factory_agent_gone` to know why it was typing; the builder
-  picks the mechanism.
+  When the app could not tell whether the agent is alive, it closes the old
+  attempt's tab first, as Retry now does, so two agents never share the
+  worktree **(my call)**. How `factory_agent_gone` learns that it was typing
+  an answer is the builder's choice.
 - The answer text is never typed. A multi-line answer works.
 
 ### Approval marks in the start dialog
@@ -363,7 +419,9 @@ The owner's choice: into the same agent while it runs, else a fresh attempt.
 - Unit tests in the `factory` crate: the layout cases above; `answer` and
   `answer_fresh` (valid only after an ask, the exchange recorded, state and
   step); approvals override and fallback; `exchanges` and `approvals`
-  defaults when loading an M1 `run.json`; the blueprint snapshot round trip.
+  defaults when loading an M1 `run.json`; the blueprint serializer round
+  trip; a run keeps routing on its snapshot after the app-wide blueprint
+  changes.
 - Unit tests in `harness-app` for pure helpers: run-list grouping and row
   text, the stage status line, timestamp formatting, chip colours, tab
   titles.
