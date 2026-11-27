@@ -923,9 +923,10 @@ impl HarnessWorkspace {
 
 #[cfg(test)]
 mod tests {
+    use super::{BORDER_BREATH_DIM, CheckStatus, PULSE_PERIOD, border_breath_opacity, ci_summary, toast_hides_page};
+
     #[test]
     fn border_breath_stays_between_dim_and_full_over_a_period() {
-        use super::{BORDER_BREATH_DIM, PULSE_PERIOD, border_breath_opacity};
         assert!((border_breath_opacity(0.0) - BORDER_BREATH_DIM).abs() < 1e-5);
         assert!((border_breath_opacity(PULSE_PERIOD / 2.0) - 1.0).abs() < 1e-5);
         for i in 0..=48 {
@@ -933,8 +934,6 @@ mod tests {
             assert!((BORDER_BREATH_DIM - 1e-5..=1.0 + 1e-5).contains(&o), "{o}");
         }
     }
-
-    use super::{CheckStatus, ci_summary, toast_hides_page};
 
     #[test]
     fn only_a_showing_failure_toast_hides_the_page() {

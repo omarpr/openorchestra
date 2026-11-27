@@ -28,6 +28,9 @@ use crate::workspace::factory_board::{
     stage_about, stage_mark, stage_status,
 };
 
+/// The running stage box's glow alpha at the peak of its breath.
+const GLOW_ALPHA: f32 = 0.35;
+
 /// How often the board is re-read from disk while the view is open, for the
 /// runs other openOrchestra instances drive (this one's own saves refresh
 /// it at once).
@@ -671,8 +674,6 @@ impl HarnessWorkspace {
         }
     }
 
-    /// Where the keyboard goes while the view is open: stays where it is
-    /// inside the view, else the view itself. `false` when it is closed.
     /// Whether the open Factory view's chosen run has a stage running, so
     /// its box breathes and the indicator ticker must keep repainting.
     pub(crate) fn factory_run_running(&self) -> bool {
@@ -683,6 +684,8 @@ impl HarnessWorkspace {
             .is_some_and(|e| matches!(e.run.state, RunState::Running { .. }))
     }
 
+    /// Where the keyboard goes while the view is open: stays where it is
+    /// inside the view, else the view itself. `false` when it is closed.
     pub(crate) fn focus_factory_view(&self, window: &mut Window, cx: &mut App) -> bool {
         let Some(view) = &self.factory_view else {
             return false;
@@ -1183,7 +1186,7 @@ impl HarnessWorkspace {
                 .bg(if open { tint(hx.accent, 0.18) } else { fill })
                 .when(breathing, |d| {
                     d.shadow(vec![gpui::BoxShadow {
-                        color: tint(hx.accent, 0.35 * (breath - BORDER_BREATH_DIM)).into(),
+                        color: tint(hx.accent, GLOW_ALPHA * (breath - BORDER_BREATH_DIM)).into(),
                         offset: gpui::point(px(0.0), px(0.0)),
                         blur_radius: px(10.0 * s),
                         spread_radius: px(0.0),

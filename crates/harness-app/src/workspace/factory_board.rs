@@ -574,6 +574,9 @@ pub(crate) fn is_stage_tab_title(title: &str, label: &str) -> bool {
 mod tests {
     use super::*;
 
+    use ::factory::{Blueprint, StageAttempt};
+    use std::collections::BTreeMap;
+
     #[test]
     fn stage_about_falls_back_to_the_builtin_for_old_snapshots() {
         let mut bp = Blueprint::builtin();
@@ -594,8 +597,6 @@ mod tests {
         bp.stages.insert("build".into(), custom);
         assert_eq!(stage_about(&bp, "build"), None);
     }
-    use ::factory::{Blueprint, StageAttempt};
-    use std::collections::BTreeMap;
 
     fn run(id: &str, created: &str, state: RunState) -> Run {
         Run {

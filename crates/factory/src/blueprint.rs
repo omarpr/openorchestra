@@ -613,6 +613,12 @@ mod tests {
     }
 
     #[test]
+    fn a_misspelled_about_is_rejected() {
+        let yaml = one_stage("      abuot: Does a thing.\n      to: end\n");
+        assert!(Blueprint::parse(&yaml, &no_files).is_err());
+    }
+
+    #[test]
     fn builtin_round_trips_through_to_yaml() {
         let bp = Blueprint::builtin();
         let back = Blueprint::parse(&bp.to_yaml(), &no_files).unwrap();
