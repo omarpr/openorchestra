@@ -318,8 +318,8 @@ WAITING (1)
   tab whose attempt is over is marked done, and it stops holding the task's
   waiting pill.
 - **Workflow editor.** The blueprint is edited in the same graph: add or
-  remove stages, draw routes, set approval marks, the worker and each stage's
-  inputs and outputs, and open a stage's prompt. It saves the YAML file the
+  remove stages, draw routes, set approval marks, the worker, each stage's
+  agent and model, and each stage's inputs and outputs, and open a stage's prompt. It saves the YAML file the
   runner already reads, and validates it as the loader does. It reuses the
   run graph, so it comes after the Factory view.
 
@@ -391,8 +391,20 @@ Each one is its own design, plan and PR.
    existing branch checks; review and fix loops with a cap; optional stages
    skipped when there is nothing to fix. It pulls the independent review
    stage forward from milestone 5.
+   **Agent and model per stage** (added by the owner on 2026-11-27): a stage
+   may name the agent that runs it and its model, e.g. `agent: codex` and
+   `model: <name>`; without them it uses the task's agent and that agent's
+   default model. The model is passed with each agent kind's own launch flag.
+   Starting a run checks that every named agent is supported and installed,
+   and refuses with a note naming the stage and agent otherwise **(my call)**.
+   The run's saved workflow keeps the choice; stage tabs, graph boxes and the
+   stage record show the stage's own agent. In "Request to Ready PR" the
+   self-review stage runs on **Codex** (the owner's choice), so the reviewer
+   is a different agent from the implementer. The workflow editor milestone
+   adds choosing the agent and model per stage in the graph.
    *Done when* a request runs through review, a fix round, a draft PR and a
-   red-then-green CI, and hands off a PR that is reviewed and passing.
+   red-then-green CI, and hands off a PR that is reviewed and passing; the
+   review stage ran on Codex while implement ran on the task's agent.
 3. **Planner and queue.** The `plan` stage, `split`, child runs in a chain,
    stacked PRs, and the cap on active runs.
    *Done when* a big idea produces a stack of draft PRs and a failed item
