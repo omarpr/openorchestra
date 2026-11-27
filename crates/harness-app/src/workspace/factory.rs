@@ -282,6 +282,20 @@ pub(crate) fn approval_rows(bp: &Blueprint) -> Vec<(String, bool)> {
         .collect()
 }
 
+/// What a submit hands the run as its approvals. `None` when the submit is
+/// refused (a factory run with an empty brief): the dialog stays open, so the
+/// ticks are left in place for the next try.
+pub(crate) fn take_submit_approvals(
+    factory: bool,
+    brief: &str,
+    approvals: &mut BTreeMap<String, bool>,
+) -> Option<BTreeMap<String, bool>> {
+    if factory && brief.is_empty() {
+        return None;
+    }
+    Some(std::mem::take(approvals))
+}
+
 /// Whether New Task offers "Run as factory": one project, and a default
 /// agent the factory can drive with its own launch command.
 pub(crate) fn factory_offered(projects: usize, kind: Option<&AgentKind>, overridden: bool) -> bool {
@@ -1796,6 +1810,26 @@ mod tests {
                 ("implement".to_string(), false)
             ]
         );
+    }
+
+    #[test]
+    fn a_refused_submit_keeps_the_dialogs_approvals() {
+        let mut marks = BTreeMap::from([("spec".to_string(), true)]);
+        assert_eq!(take_submit_approvals(true, "", &mut marks), None);
+        assert_eq!(marks.len(), 1);
+        let taken = take_submit_approvals(true, "do it", &mut marks).unwrap();
+        assert_eq!(taken.get("spec"), Some(&true));
+        assert!(marks.is_empty());
+    }
+
+    #[test]
+    fn approval_rows_leave_out_foreman_stages() {
+        let bp = Blueprint::parse(
+            "blueprint:\n  name: mine\n  worker: boss\n  start:\n    to: build\n  stages:\n    build:\n      worker: builder\n      approval: true\n      prompt: Build it.\n      to: wrap\n    wrap:\n      worker: boss\n      prompt: Wrap up.\n      to: end\n",
+            &|_| Err(std::io::Error::other("no files")),
+        )
+        .unwrap();
+        assert_eq!(approval_rows(&bp), vec![("build".to_string(), true)]);
     }
 
     fn m1_run() -> Run {

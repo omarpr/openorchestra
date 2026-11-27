@@ -218,13 +218,16 @@ impl HarnessWorkspace {
         let brief = dialog.brief.read(cx).text(cx);
         let brief = brief.trim().to_string();
         let factory = dialog.factory && offered;
-        let approvals = std::mem::take(&mut dialog.approvals);
-        if factory && brief.is_empty() {
+        let Some(approvals) = crate::workspace::factory::take_submit_approvals(
+            factory,
+            &brief,
+            &mut dialog.approvals,
+        ) else {
             dialog.factory_brief_required = true;
             window.focus(&dialog.brief.focus_handle(cx), cx);
             cx.notify();
             return;
-        }
+        };
         let branch_raw = dialog.branch.read(cx).text(cx);
         let branch = {
             let t = branch_raw.trim();
