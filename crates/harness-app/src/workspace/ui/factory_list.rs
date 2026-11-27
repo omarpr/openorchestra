@@ -165,7 +165,6 @@ impl HarnessWorkspace {
         let indent = px(DOT + DOT_GAP);
         let line = div()
             .id(gpui::SharedString::from(format!("factory-row-line-{run_id}")))
-            .flex_1()
             .min_w_0()
             .text_xs()
             .text_color(color)
@@ -305,7 +304,10 @@ impl HarnessWorkspace {
                     .gap_2()
                     .min_w_0()
                     .pl(indent)
+                    // The line is as wide as its text, so a click beside a
+                    // PR link chooses the row instead of opening the PR.
                     .child(line)
+                    .child(div().flex_1())
                     .children(action),
             )
             .children(note.map(|note| {

@@ -20,11 +20,12 @@ use ::factory::{Blueprint, OpenQuestion, ReviewAnswer, RunState, layout, reruns_
 use super::super::*;
 use super::factory_graph::{GraphGeometry, graph_geometry, paint_edges, with_loose_stages};
 use super::factory_list::{group_color, group_label};
+use crate::workspace::agents::agent_icon;
 use crate::workspace::factory::run_stage;
 use crate::workspace::factory_board::{
     BoardEntry, CurrentTone, ReviewBrief, RowAction, StageMark, answers_match, display_stamp,
     factory_summary, group_of, grouped, load_board, local_offset_secs, review_brief, row_action,
-    stage_attempts, stage_mark, stage_status,
+    stage_mark, stage_status,
 };
 
 /// How often the board is re-read from disk while the view is open, for the
@@ -1066,6 +1067,7 @@ impl HarnessWorkspace {
         hx: &HarnessTheme,
         cx: &mut Context<Self>,
     ) -> AnyElement {
+        let agent_kind = self.task_store.get(&e.task_id).map(|t| t.agent_kind.clone());
         let s = geom.scale();
         let size = geom.size();
         let edges = geom.edges.clone();
@@ -1103,8 +1105,8 @@ impl HarnessWorkspace {
                     .absolute()
                     .left(at.x)
                     .top(at.y)
-                    .text_size(px(9.0 * s))
-                    .line_height(px(11.0 * s))
+                    .text_size(px(11.0 * s))
+                    .line_height(px(14.0 * s))
                     .text_color(if edge.taken { hx.green } else { hx.tx2 })
                     .child(label),
             )
@@ -1123,19 +1125,27 @@ impl HarnessWorkspace {
                 StageMark::Visited => (hx.green, tint(hx.green, 0.10), hx.green),
                 StageMark::NotReached => (hx.border2, hx.bg1, hx.tx2),
             };
-            let worker = worker_label(bp, stage, agent);
-            let attempts = stage_attempts(&e.run, stage);
-            let worker_line = if attempts > 1 {
-                format!("{worker} · {attempts} attempts")
+            // An agent stage wears its agent's icon, as its tab does, with
+            // the agent's name in the tooltip; the app's own stages, none.
+            let foreman = bp.stage(stage).is_some_and(|st| bp.is_foreman(st));
+            let icon = agent_kind.as_ref().filter(|_| !foreman).map(|kind| {
+                div()
+                    .id(gpui::SharedString::from(format!("factory-stage-agent-{stage}")))
+                    .flex_none()
+                    .tooltip(tip(agent.to_string()))
+                    .child(agent_icon(kind, 13.0 * s))
+            });
+            let aria = if foreman || agent.is_empty() {
+                format!("{stage} stage")
             } else {
-                worker.clone()
+                format!("{stage} stage, {agent}")
             };
             let open = view.open_stage.as_deref() == Some(stage.as_str());
             let click = stage.clone();
             div()
                 .id(gpui::SharedString::from(format!("factory-stage-{stage}")))
                 .role(gpui::Role::Button)
-                .aria_label(format!("{stage} stage"))
+                .aria_label(aria)
                 .aria_selected(open)
                 .absolute()
                 .left(b.origin.x)
@@ -1146,7 +1156,7 @@ impl HarnessWorkspace {
                 .flex_col()
                 .justify_center()
                 .overflow_hidden()
-                .px(px(7.0 * s))
+                .px(px(8.0 * s))
                 .rounded(px(6.0 * s))
                 .border_color(edge)
                 .when(matches!(mark, StageMark::Current(_)), |d| d.border_2())
@@ -1160,24 +1170,25 @@ impl HarnessWorkspace {
                 .on_click(cx.listener(move |ws, _, _, cx| ws.open_factory_stage(&click, cx)))
                 .child(
                     div()
-                        .truncate()
-                        .text_size(px(13.0 * s))
-                        .line_height(px(16.0 * s))
-                        .font_weight(gpui::FontWeight::SEMIBOLD)
-                        .text_color(if mark == StageMark::NotReached {
-                            hx.tx2
-                        } else {
-                            hx.tx0
-                        })
-                        .child(stage.clone()),
-                )
-                .child(
-                    div()
-                        .truncate()
-                        .text_size(px(11.0 * s))
-                        .line_height(px(14.0 * s))
-                        .text_color(hx.tx2)
-                        .child(worker_line),
+                        .flex()
+                        .items_center()
+                        .gap(px(5.0 * s))
+                        .min_w_0()
+                        .children(icon)
+                        .child(
+                            div()
+                                .min_w_0()
+                                .truncate()
+                                .text_size(px(13.0 * s))
+                                .line_height(px(16.0 * s))
+                                .font_weight(gpui::FontWeight::SEMIBOLD)
+                                .text_color(if mark == StageMark::NotReached {
+                                    hx.tx2
+                                } else {
+                                    hx.tx0
+                                })
+                                .child(stage.clone()),
+                        ),
                 )
                 .child(
                     div()
@@ -1185,7 +1196,7 @@ impl HarnessWorkspace {
                         .text_size(px(11.0 * s))
                         .line_height(px(14.0 * s))
                         .text_color(status_color)
-                        .child(stage_status(&e.run, stage, &worker)),
+                        .child(stage_status(&e.run, stage)),
                 )
         });
         div()

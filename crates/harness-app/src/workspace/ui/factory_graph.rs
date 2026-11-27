@@ -31,16 +31,20 @@ pub(crate) struct EdgePath {
     pub label: Option<&'static str>,
 }
 
-/// A stage box at 1.0 scale: room for its three lines of text (stage name,
-/// worker, status) and a 2 px border.
-const BOX_W: f32 = 100.0;
-const BOX_H: f32 = 50.0;
+/// A stage box, a fixed readable size that never scales up: room for its
+/// two lines of text (the stage name at 13 px, its status at 11 px), their
+/// padding and a 2 px border.
+const BOX_W: f32 = 150.0;
+const BOX_H: f32 = 46.0;
+/// The space between columns at their natural width; a wide pane stretches
+/// it up to [`MAX_GAP_STRETCH`] times this.
 const COL_GAP: f32 = 50.0;
+/// How far the column gaps stretch to fill a wide pane, so a short graph
+/// does not fly apart.
+const MAX_GAP_STRETCH: f32 = 3.0;
 const ROW_GAP: f32 = 30.0;
 /// Below this the boxes are too small to read: the graph scrolls instead.
 const MIN_SCALE: f32 = 0.8;
-/// Above this the graph stops growing to fill a wide pane.
-const MAX_SCALE: f32 = 1.6;
 /// Room around the whole graph.
 const PAD: f32 = 10.0;
 /// How far a self-loop rises above its box.
@@ -76,8 +80,9 @@ struct Planned {
 }
 
 /// The graph of `l` with `taken` (the run's path, as `Run::path` pairs)
-/// marked, fitted to `width`: scaled to fill it, but not below
-/// [`MIN_SCALE`] (it scrolls instead) nor above [`MAX_SCALE`]. A taken
+/// marked, fitted to `width`: narrower than its natural width it shrinks,
+/// but not below [`MIN_SCALE`] (it scrolls instead); wider, its column gaps
+/// stretch to fill it, up to [`MAX_GAP_STRETCH`]. A taken
 /// pair the layout has no route for is drawn dashed; one naming a stage
 /// with no box is left out.
 pub(crate) fn graph_geometry(l: &Layout, taken: &[(String, String)], width: Pixels) -> GraphGeometry {
@@ -153,12 +158,18 @@ pub(crate) fn graph_geometry(l: &Layout, taken: &[(String, String)], width: Pixe
     let top = PAD + loop_room + above as f32 * LANE;
     let boxes_bottom = top + rows * BOX_H + (rows - 1.0) * ROW_GAP;
     let natural_w = 2.0 * PAD + columns * BOX_W + (columns - 1.0) * COL_GAP;
-    let s = (f32::from(width) / natural_w).clamp(MIN_SCALE, MAX_SCALE);
+    let width = f32::from(width);
+    let s = (width / natural_w).clamp(MIN_SCALE, 1.0);
+    let col_gap = if columns > 1.0 && width > natural_w {
+        (COL_GAP + (width - natural_w) / (columns - 1.0)).min(COL_GAP * MAX_GAP_STRETCH)
+    } else {
+        COL_GAP
+    };
 
     let origin = |stage: &str| {
         let (col, row) = cell(stage).expect("every node has a cell");
         (
-            PAD + col as f32 * (BOX_W + COL_GAP),
+            PAD + col as f32 * (BOX_W + col_gap),
             top + row as f32 * (BOX_H + ROW_GAP),
         )
     };
@@ -265,8 +276,8 @@ impl GraphGeometry {
         size(w + pad, h + pad)
     }
 
-    /// The scale the graph is drawn at, between [`MIN_SCALE`] and
-    /// [`MAX_SCALE`].
+    /// The scale the graph is drawn at: 1.0, or down to [`MIN_SCALE`] to
+    /// fit.
     pub(crate) fn scale(&self) -> f32 {
         self.boxes
             .first()
@@ -401,7 +412,7 @@ mod tests {
             pair("implement", "handoff"),
         ];
         let g = graph_geometry(&builtin_layout(), &taken, px(700.0));
-        assert!(g.scale() > 1.0, "a pane wider than the graph scales it up");
+        assert!(g.scale() < 1.0, "a pane narrower than the graph shrinks it");
         let names: Vec<&str> = g.boxes.iter().map(|(n, _)| n.as_str()).collect();
         assert_eq!(names, ["triage", "spec", "implement", "handoff"]);
         for w in g.boxes.windows(2) {
@@ -423,18 +434,42 @@ mod tests {
         assert!(g.boxes.iter().all(|(_, b)| b.right() <= size.width));
     }
 
+    /// The space between the first two boxes.
+    fn first_gap(g: &GraphGeometry) -> Pixels {
+        g.boxes[1].1.left() - g.boxes[0].1.right()
+    }
+
     #[test]
-    fn graph_scales_up_to_fill_a_wide_pane() {
-        let g = graph_geometry(&builtin_layout(), &[], px(1400.0));
-        assert!((g.scale() - 1.6).abs() < 1e-6);
-        assert_eq!(g.boxes[0].1.size.width, px(160.0));
-        assert!(g.size().width < px(1400.0), "it stops growing at 1.6");
+    fn a_wide_pane_stretches_the_gaps_not_the_boxes() {
+        let natural = graph_geometry(&builtin_layout(), &[], px(770.0));
+        assert_eq!(natural.boxes[0].1.size.width, px(150.0));
+        assert_eq!(first_gap(&natural), px(50.0));
+
+        let g = graph_geometry(&builtin_layout(), &[], px(1000.0));
+        assert!((g.scale() - 1.0).abs() < 1e-6, "boxes never scale up");
+        assert_eq!(g.boxes[0].1.size.width, px(150.0));
+        assert_eq!(g.boxes[0].1.size.height, natural.boxes[0].1.size.height);
+        assert!(first_gap(&g) > px(50.0), "the gaps take the room");
+        assert!((f32::from(g.size().width) - 1000.0).abs() < 0.5, "it fills the pane");
+        // Routes follow the boxes: the adjacent route ends at the next box.
+        let spec = g.boxes[1].1;
+        let route = edge(&g, "triage", "spec");
+        assert!((route.points.last().unwrap().x - spec.left()).abs() < px(0.01));
+    }
+
+    #[test]
+    fn the_gaps_stop_growing_at_three_times_their_natural_width() {
+        let g = graph_geometry(&builtin_layout(), &[], px(3000.0));
+        assert_eq!(g.boxes[0].1.size.width, px(150.0));
+        assert_eq!(first_gap(&g), px(150.0));
+        assert!(g.size().width < px(3000.0));
     }
 
     #[test]
     fn a_narrow_graph_stops_shrinking_at_0_8() {
         let g = graph_geometry(&builtin_layout(), &[], px(200.0));
-        assert_eq!(g.boxes[0].1.size.width, px(80.0));
+        assert_eq!(g.boxes[0].1.size.width, px(120.0));
+        assert_eq!(first_gap(&g), px(40.0));
         assert!(g.size().width > px(200.0), "it scrolls instead");
         assert!((g.scale() - 0.8).abs() < 1e-6);
     }

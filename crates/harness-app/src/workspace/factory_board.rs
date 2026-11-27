@@ -463,11 +463,11 @@ pub(crate) fn stage_attempts(run: &Run, stage: &str) -> usize {
     run.attempts.iter().filter(|a| a.stage == stage).count()
 }
 
-/// A graph box's status line for `stage`, whose worker is `agent`:
-/// `✓ Codex · 1m`, `● running`, `⏸ needs approval`, `⏸ needs you`,
-/// `failed` or `not reached`.
-pub(crate) fn stage_status(run: &Run, stage: &str, agent: &str) -> String {
-    match stage_mark(run, stage) {
+/// A graph box's status line for `stage`: `✓ 1m`, `● running`,
+/// `⏸ needs approval`, `⏸ needs you`, `failed` or `not reached`, with
+/// ` · N attempts` after it when the run attempted the stage more than once.
+pub(crate) fn stage_status(run: &Run, stage: &str) -> String {
+    let status = match stage_mark(run, stage) {
         StageMark::Current(CurrentTone::Running) => "● running".to_string(),
         StageMark::Current(CurrentTone::Waiting) => match run.state {
             RunState::AwaitingApproval { .. } => "⏸ needs approval".to_string(),
@@ -486,10 +486,14 @@ pub(crate) fn stage_status(run: &Run, stage: &str, agent: &str) -> String {
                     end.checked_sub(a.started_at.parse::<u64>().ok()?)
                 });
             match took {
-                Some(secs) => format!("✓ {agent} · {}", elapsed_text(secs)),
-                None => format!("✓ {agent}"),
+                Some(secs) => format!("✓ {}", elapsed_text(secs)),
+                None => "✓".to_string(),
             }
         }
+    };
+    match stage_attempts(run, stage) {
+        n if n > 1 => format!("{status} · {n} attempts"),
+        _ => status,
     }
 }
 
@@ -1044,25 +1048,26 @@ mod tests {
         triage.finished_at = Some("1100".into());
         r.attempts.push(triage);
         r.attempts.push(attempt("spec", "1100", done("implement", &[])));
-        assert_eq!(stage_status(&r, "triage", "Codex"), "✓ Codex · 1m");
-        assert_eq!(stage_status(&r, "spec", "Codex"), "⏸ needs approval");
-        assert_eq!(stage_status(&r, "implement", "Codex"), "not reached");
+        assert_eq!(stage_status(&r, "triage"), "✓ 1m");
+        assert_eq!(stage_status(&r, "spec"), "⏸ needs approval");
+        assert_eq!(stage_status(&r, "implement"), "not reached");
         r.state = RunState::NeedsYou {
             stage: "spec".into(),
             question: "q".into(),
         };
-        assert_eq!(stage_status(&r, "spec", "Codex"), "⏸ needs you");
+        assert_eq!(stage_status(&r, "spec"), "⏸ needs you");
         r.state = running("spec");
-        assert_eq!(stage_status(&r, "spec", "Codex"), "● running");
+        assert_eq!(stage_status(&r, "spec"), "● running");
         r.state = RunState::Failed {
             stage: "spec".into(),
             reason: "x".into(),
         };
-        assert_eq!(stage_status(&r, "spec", "Codex"), "failed");
+        assert_eq!(stage_status(&r, "spec"), "failed");
         r.state = RunState::Completed;
-        assert_eq!(stage_status(&r, "spec", "app"), "✓ app");
+        assert_eq!(stage_status(&r, "spec"), "✓");
         assert_eq!(stage_attempts(&r, "spec"), 1);
         r.attempts.push(attempt("spec", "1200", None));
+        assert_eq!(stage_status(&r, "spec"), "✓ · 2 attempts");
         assert_eq!(stage_attempts(&r, "spec"), 2);
     }
 
