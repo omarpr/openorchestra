@@ -321,22 +321,21 @@ impl EdgePath {
     }
 
     /// Where a route's label goes: just right of the top of its arc, or,
-    /// for a route under the boxes, inside its bend, right of its left leg
-    /// and just above its bottom.
+    /// for a route under the boxes, just under the box it arrives at, right
+    /// of its arriving leg (straight there, where the rest of the bend is
+    /// still well away).
     pub(crate) fn label_origin(&self, scale: f32) -> Point<Pixels> {
         let ys = || self.points.iter().map(|p| p.y);
-        let xs = || self.points.iter().map(|p| p.x);
         let top = ys().fold(px(f32::MAX), Pixels::min);
         let bottom = ys().fold(px(f32::MIN), Pixels::max);
         let ends_bottom = match (self.points.first(), self.points.last()) {
             (Some(a), Some(d)) => a.y.max(d.y),
             _ => bottom,
         };
-        if bottom > ends_bottom + px(1.0) {
-            let left = xs().fold(px(f32::MAX), Pixels::min);
-            return point(left + px(3.0 * scale), bottom - px(16.0 * scale));
+        if let Some(arrival) = self.points.last().filter(|_| bottom > ends_bottom + px(1.0)) {
+            return point(arrival.x + px(3.0 * scale), arrival.y + px(3.0 * scale));
         }
-        let right = xs().fold(px(0.0), Pixels::max);
+        let right = self.points.iter().map(|p| p.x).fold(px(0.0), Pixels::max);
         point(right + px(3.0 * scale), top - px(6.0 * scale))
     }
 }
@@ -505,24 +504,34 @@ mod tests {
     fn ready_pr_loops_carry_their_caps_clear_of_the_boxes() {
         let bp = ready_pr();
         let l = layout(&bp, &reruns_for(&bp, None));
-        let g = labelled(&bp, &l, &[pair("ci_fixes", "monitor_ci")], px(1400.0));
-        let s = g.scale();
-        for (from, to, label) in [
-            ("code_review_fixes", "self_review", "fixes · max 2"),
-            ("ci_fixes", "monitor_ci", "fixes · max 3"),
-        ] {
-            let e = edge(&g, from, to);
-            assert_eq!(e.label.as_deref(), Some(label));
-            // The label's room: its origin, about 70 × 14 at 11 px.
-            let at = e.label_origin(s);
-            let room = Bounds::new(at, size(px(70.0 * s), px(14.0 * s)));
-            for (stage, b) in &g.boxes {
-                assert!(!room.intersects(b), "{from}'s loop label covers {stage}");
+        for width in [px(700.0), px(1400.0), px(2400.0)] {
+            let g = labelled(&bp, &l, &[pair("ci_fixes", "monitor_ci")], width);
+            let s = g.scale();
+            for (from, to, label) in [
+                ("code_review_fixes", "self_review", "fixes · max 2"),
+                ("ci_fixes", "monitor_ci", "fixes · max 3"),
+            ] {
+                let e = edge(&g, from, to);
+                assert_eq!(e.label.as_deref(), Some(label));
+                // The label's room: its origin, about 70 × 14 at 11 px.
+                let at = e.label_origin(s);
+                let room = Bounds::new(at, size(px(70.0 * s), px(14.0 * s)));
+                for (stage, b) in &g.boxes {
+                    assert!(!room.intersects(b), "{from}'s loop label covers {stage} at {width:?}");
+                }
+                for other in &g.edges {
+                    assert!(
+                        !other.points.iter().any(|p| strictly_inside(&room, *p)),
+                        "{from}'s loop label sits on {} → {} at {width:?}",
+                        other.from,
+                        other.to
+                    );
+                }
+                let size = g.size();
+                assert!(room.right() <= size.width && room.bottom() <= size.height + px(1.0));
             }
-            let size = g.size();
-            assert!(room.right() <= size.width && room.bottom() <= size.height + px(1.0));
+            assert!(edge(&g, "ci_fixes", "monitor_ci").taken);
         }
-        assert!(edge(&g, "ci_fixes", "monitor_ci").taken);
     }
 
     fn edge<'a>(g: &'a GraphGeometry, from: &str, to: &str) -> &'a EdgePath {
