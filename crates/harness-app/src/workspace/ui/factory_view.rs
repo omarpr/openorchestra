@@ -77,6 +77,13 @@ pub(super) fn next_tab(current: Option<Expand>, clicked: Expand) -> Option<Expan
     (current != Some(clicked)).then_some(clicked)
 }
 
+/// Whether attempt `index` of the open stage shows its parts, `newest`
+/// being the stage's newest attempt: a hand toggle (`toggled`) wins, else
+/// only the newest is open.
+pub(super) fn attempt_open(index: usize, newest: usize, toggled: Option<bool>) -> bool {
+    toggled.unwrap_or(index == newest)
+}
+
 /// The tab an attempt starts with when its run or stage is chosen: the
 /// `newest` of the open stage shows its result when it has one, else its
 /// prompt when it was kept; any other starts with none.
@@ -312,6 +319,9 @@ pub(crate) struct FactoryView {
     /// tab was picked or closed by hand: no default is given again, so a
     /// tab closed stays closed.
     pub(super) tabs_defaulted: bool,
+    /// Attempts (by index) opened or collapsed by hand since the run or
+    /// stage was chosen; any other follows [`attempt_open`]'s default.
+    pub(super) attempts_toggled: HashMap<usize, bool>,
     /// The feedback box for a stage awaiting approval.
     pub feedback: Entity<Editor>,
     /// The answer box for an agent's question.
@@ -379,6 +389,7 @@ impl FactoryView {
         self.expanded.clear();
         self.tabs_for = None;
         self.tabs_defaulted = false;
+        self.attempts_toggled.clear();
         self.kept_prompts.clear();
         self.review = None;
         self.answers = None;
@@ -658,6 +669,7 @@ impl HarnessWorkspace {
                 expanded: HashMap::new(),
                 tabs_for: None,
                 tabs_defaulted: false,
+                attempts_toggled: HashMap::new(),
                 feedback,
                 answer,
                 drawn: None,
@@ -2024,6 +2036,21 @@ mod tests {
         assert_eq!(next_tab(Some(result), result), None);
         assert_eq!(next_tab(Some(prompt), inputs), Some(inputs));
         assert_eq!(next_tab(Some(inputs), prompt), Some(prompt));
+    }
+
+    #[test]
+    fn the_newest_attempt_is_open_and_a_hand_toggle_wins() {
+        // Newest open, older closed, by default.
+        assert!(attempt_open(2, 2, None));
+        assert!(!attempt_open(1, 2, None));
+        assert!(!attempt_open(0, 2, None));
+        // A hand toggle wins both ways.
+        assert!(attempt_open(0, 2, Some(true)));
+        assert!(!attempt_open(2, 2, Some(false)));
+        // A new newest opens; the one it replaces closes unless toggled.
+        assert!(attempt_open(3, 3, None));
+        assert!(!attempt_open(2, 3, None));
+        assert!(attempt_open(2, 3, Some(true)));
     }
 
     #[test]

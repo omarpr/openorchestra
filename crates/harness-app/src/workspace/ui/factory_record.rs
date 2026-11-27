@@ -10,7 +10,7 @@ use ::factory::{Blueprint, RunState, StageAttempt};
 
 use super::super::*;
 use super::factory_view::{
-    Expand, FactoryView, RETRY_TIP, ReviewAnswers, board_entry, clear_editor, default_tab,
+    Expand, FactoryView, RETRY_TIP, ReviewAnswers, attempt_open, board_entry, clear_editor, default_tab,
     fv_button, next_tab, now_secs, worker_label,
 };
 use crate::workspace::factory::{run_stage, triage_answer};
@@ -388,8 +388,7 @@ impl HarnessWorkspace {
             .flatten();
         let rows: Vec<AnyElement> = indexes
             .iter()
-            .enumerate()
-            .map(|(k, &i)| self.render_factory_attempt(view, e, i, k == 0, hx, cx))
+            .map(|&i| self.render_factory_attempt(view, e, i, indexes[0], hx, cx))
             .collect();
         let attempts_card = (!rows.is_empty() || answer.is_some())
             .then(|| card(hx).gap_0().children(answer).children(rows));
@@ -406,24 +405,28 @@ impl HarnessWorkspace {
             .into_any_element()
     }
 
-    /// Attempt `index` of run `e`: a line of facts, a strip of tabs with the
-    /// selected one's panel under it, and its exchanges. The `first` in its
-    /// card has no rule above it.
+    /// Attempt `index` of run `e`: a line of facts that toggles the rest, a
+    /// strip of tabs with the selected one's panel under it, and its
+    /// exchanges, while it is open ([`attempt_open`]). `newest` is the open
+    /// stage's newest attempt, the first in its card, with no rule above it.
     fn render_factory_attempt(
         &self,
         view: &FactoryView,
         e: &BoardEntry,
         index: usize,
-        first: bool,
+        newest: usize,
         hx: &HarnessTheme,
         cx: &mut Context<Self>,
     ) -> AnyElement {
         let run = &e.run;
         let a = &run.attempts[index];
+        let first = index == newest;
+        let open = attempt_open(index, newest, view.attempts_toggled.get(&index).copied());
         let (now, offset) = (now_secs(), local_offset_secs());
         let stamp = |s: &str| display_stamp(s, now, offset);
         let times = attempt_times(a, now, offset);
         let outcome = attempt_outcome(run, index);
+        let label = format!("Attempt {}, {outcome}", a.attempt);
         let outcome_color = if outcome.starts_with("done") {
             hx.green
         } else if outcome.starts_with("failed") {
@@ -477,12 +480,25 @@ impl HarnessWorkspace {
         };
         let dot = || div().text_color(hx.tx2).child("·");
         let facts = div()
+            .id(id("header"))
+            .role(gpui::Role::Button)
+            .aria_label(label)
+            .aria_expanded(open)
             .flex()
             .flex_wrap()
             .items_center()
             .gap_x_2()
             .gap_y_1()
             .text_xs()
+            .rounded_md()
+            .cursor_pointer()
+            .hover(|h| h.bg(hx.surface_hover))
+            .on_click(cx.listener(move |ws, _, _, cx| ws.toggle_factory_attempt(index, cx)))
+            .child(div().flex_none().w(px(10.0)).text_color(hx.tx2).child(if open {
+                "▾"
+            } else {
+                "▸"
+            }))
             .child(
                 div()
                     .font_weight(gpui::FontWeight::SEMIBOLD)
@@ -588,12 +604,35 @@ impl HarnessWorkspace {
             .gap_1()
             .when(!first, |d| d.mt_2().pt_2().border_t_1().border_color(hx.border))
             .child(facts)
-            .children(activity_line)
-            .child(strip)
-            .children(panel)
-            .children(exchanges)
-            .children(review_answers)
+            .when(open, |d| {
+                d.children(activity_line)
+                    .child(strip)
+                    .children(panel)
+                    .children(exchanges)
+                    .children(review_answers)
+            })
             .into_any_element()
+    }
+
+    /// A click on attempt `index`'s header: open it when it is collapsed,
+    /// collapse it when it is open, for as long as this run and stage stay
+    /// chosen.
+    fn toggle_factory_attempt(&mut self, index: usize, cx: &mut Context<Self>) {
+        let Some(view) = self.factory_view.as_mut() else {
+            return;
+        };
+        let newest = view
+            .chosen
+            .as_deref()
+            .and_then(|id| board_entry(&self.factory_board, id))
+            .zip(view.open_stage.as_deref())
+            .and_then(|(e, stage)| e.run.attempts.iter().rposition(|a| a.stage == stage));
+        let Some(newest) = newest else {
+            return;
+        };
+        let open = attempt_open(index, newest, view.attempts_toggled.get(&index).copied());
+        view.attempts_toggled.insert(index, !open);
+        cx.notify();
     }
 
     /// The controls of the stage run `e` stopped at, for its `action` (not
@@ -1073,6 +1112,7 @@ impl HarnessWorkspace {
             && fresh
         {
             view.expanded.clear();
+            view.attempts_toggled.clear();
             view.tabs_for = Some(key.clone());
             view.tabs_defaulted = false;
         }
