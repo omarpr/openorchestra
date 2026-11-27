@@ -242,8 +242,18 @@ impl StatusWatcher {
     /// exist yet (the directory must exist to be watched; the pi extension
     /// creates it too — whichever side gets there first wins). Immediately
     /// delivers the current status (or `Unknown` if no file) on the channel.
+    ///
+    /// A missing `worktree_root` is an error and is never created: a worktree
+    /// removed while its row is still listed must stay gone, or the empty
+    /// folder left behind blocks deleting it.
     pub fn watch(&mut self, worktree_root: impl AsRef<Path>) -> Result<(), WatchError> {
         let root = worktree_root.as_ref().to_path_buf();
+        if !root.is_dir() {
+            return Err(WatchError::Io(std::io::Error::new(
+                std::io::ErrorKind::NotFound,
+                format!("{} is not a folder", root.display()),
+            )));
+        }
         // Must exist before it can be resolved or watched. The pi extension
         // creates it too — whichever side gets there first wins.
         std::fs::create_dir_all(root.join(".harness"))?;

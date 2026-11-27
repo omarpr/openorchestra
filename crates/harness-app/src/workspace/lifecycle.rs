@@ -110,7 +110,7 @@ fn measure_losses(members: &[EndingMember]) -> Vec<Loss> {
     let git = GitWorktrees::new(SystemRunner);
     members
         .iter()
-        .filter(|m| m.path.exists())
+        .filter(|m| on_disk(&m.path) == OnDisk::Worktree)
         .map(|m| Loss {
             repo: m.repo.clone(),
             branch: m.branch.clone(),
@@ -197,11 +197,18 @@ fn run_end(plan: &EndPlan, data_dir: &Path) -> EndOutcome {
     let mut done = Vec::new();
     for m in &plan.members {
         // Already gone (removed by hand, or a previous attempt got this far):
-        // nothing to remove, and the registry should still let go of it.
-        let removed = if m.path.exists() {
-            git.remove_worktree(&m.repo_root, &m.path)
-        } else {
-            Ok(())
+        // nothing for git to remove, and the registry should still let go of
+        // it. A folder that is no longer a worktree is cleared if it holds
+        // only the app's status files; anything else is left and named.
+        let removed = match on_disk(&m.path) {
+            OnDisk::Worktree => git.remove_worktree(&m.repo_root, &m.path),
+            OnDisk::Gone => Ok(()),
+            OnDisk::Leftover => {
+                if let Err(note) = clear_leftover(&m.path) {
+                    errors.push(format!("{}: {note}", m.repo));
+                }
+                Ok(())
+            }
         };
         if let Err(e) = removed {
             errors.push(format!("{}: {e}", m.repo));
@@ -504,6 +511,46 @@ impl HarnessWorkspace {
     }
 }
 
+/// What is at a member's worktree path.
+#[derive(Debug, PartialEq, Eq)]
+enum OnDisk {
+    Gone,
+    /// A worktree: it has its `.git` file.
+    Worktree,
+    /// A folder git no longer knows as a worktree, e.g. one a status watch
+    /// rebuilt after the worktree was removed.
+    Leftover,
+}
+
+fn on_disk(path: &Path) -> OnDisk {
+    if !path.exists() {
+        OnDisk::Gone
+    } else if path.join(".git").exists() {
+        OnDisk::Worktree
+    } else {
+        OnDisk::Leftover
+    }
+}
+
+/// Remove a leftover member folder when it holds nothing but the app's
+/// `.harness/` status folder; otherwise leave it and say why.
+fn clear_leftover(path: &Path) -> Result<(), String> {
+    let only_ours = std::fs::read_dir(path)
+        .map_err(|e| format!("{}: {e}", path.display()))?
+        .all(|e| e.is_ok_and(|e| e.file_name() == ".harness"));
+    if !only_ours {
+        return Err(format!(
+            "left {} in place: it is not a git worktree and holds other files",
+            path.display()
+        ));
+    }
+    let harness = path.join(".harness");
+    if harness.exists() {
+        std::fs::remove_dir_all(&harness).map_err(|e| format!("{}: {e}", harness.display()))?;
+    }
+    std::fs::remove_dir(path).map_err(|e| format!("{}: {e}", path.display()))
+}
+
 /// Remove a task coordinator's `.harness/status.json` (never the task
 /// folder itself) and return the coordinator dir it belonged to.
 fn clear_coordinator_status(tasks_root: &std::path::Path, slug: &str) -> PathBuf {
@@ -534,6 +581,44 @@ mod tests {
         assert!(dir.join("brief.md").exists(), "task folder untouched");
         // Already gone is fine.
         clear_coordinator_status(&root, "ship-it");
+    }
+
+    #[test]
+    fn a_member_folder_is_a_worktree_only_with_its_git_file() {
+        let tmp = tempfile::tempdir().unwrap();
+        let wt = tmp.path().join("wt");
+        assert_eq!(on_disk(&wt), OnDisk::Gone);
+        std::fs::create_dir_all(wt.join(".harness")).unwrap();
+        assert_eq!(on_disk(&wt), OnDisk::Leftover);
+        std::fs::write(wt.join(".git"), "gitdir: /repo/.git/worktrees/wt").unwrap();
+        assert_eq!(on_disk(&wt), OnDisk::Worktree);
+    }
+
+    #[test]
+    fn a_leftover_holding_only_status_files_is_removed() {
+        // The folder a status watch rebuilt after git removed the worktree.
+        let tmp = tempfile::tempdir().unwrap();
+        let wt = tmp.path().join("wt");
+        std::fs::create_dir_all(wt.join(".harness")).unwrap();
+        std::fs::write(wt.join(".harness/status.json"), "{}").unwrap();
+        assert_eq!(clear_leftover(&wt), Ok(()));
+        assert!(!wt.exists());
+        // An empty folder goes too.
+        std::fs::create_dir_all(&wt).unwrap();
+        assert_eq!(clear_leftover(&wt), Ok(()));
+        assert!(!wt.exists());
+    }
+
+    #[test]
+    fn a_leftover_holding_other_files_is_kept_and_named() {
+        let tmp = tempfile::tempdir().unwrap();
+        let wt = tmp.path().join("wt");
+        std::fs::create_dir_all(wt.join(".harness")).unwrap();
+        std::fs::write(wt.join("notes.md"), "mine").unwrap();
+        let note = clear_leftover(&wt).unwrap_err();
+        assert!(note.contains("not a git worktree"), "{note}");
+        assert!(note.contains(&wt.display().to_string()), "{note}");
+        assert!(wt.join("notes.md").exists(), "never deletes files it did not make");
     }
 
     fn loss(dirty: usize, unpushed: usize) -> Loss {

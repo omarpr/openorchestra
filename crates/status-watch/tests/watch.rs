@@ -288,3 +288,16 @@ fn the_agent_field_identifies_the_writer_and_is_optional() {
         serde_json::from_str(r#"{"state":"idle","timestamp":"t","sessionFile":null}"#).unwrap();
     assert!(without.agent.is_none(), "old files must keep parsing");
 }
+
+#[test]
+fn watching_a_missing_root_does_not_create_it() {
+    // A worktree removed while its row is still listed must stay gone: watching
+    // it used to `create_dir_all(<root>/.harness)`, rebuilding an empty folder
+    // that then blocked deleting the task ("is not a working tree").
+    let parent = tempfile::tempdir().unwrap();
+    let gone = parent.path().join("removed-worktree");
+    let (mut watcher, _rx) = StatusWatcher::new().unwrap();
+    assert!(watcher.watch(&gone).is_err());
+    assert!(!gone.exists(), "watch must not recreate a missing root");
+    assert!(watcher.watched().is_empty());
+}
