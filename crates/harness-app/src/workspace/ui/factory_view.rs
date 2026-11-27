@@ -8,16 +8,22 @@
 //! The board it shows, every run read from disk, is the workspace's
 //! (`factory_board`), shared with the sidebar's Factory entry so the two
 //! always agree. This file holds the view's state, opening and closing, the
-//! board's refresh and the two-column frame. The run list and the run pane drawn here are
-//! stand-ins for the full list, graph and stage record.
+//! board's refresh, the run list and the run's header and graph; the graph's
+//! geometry and painting are `factory_graph`'s, the stage record under it
+//! `factory_record`'s.
 
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::time::Duration;
 
+use ::factory::{Blueprint, RunState, layout, reruns_for};
+
 use super::super::*;
-use crate::workspace::factory::run_stage;
+use super::factory_graph::{GraphGeometry, graph_geometry, paint_edges, with_loose_stages};
+use crate::workspace::factory::{run_stage, triage_answer};
 use crate::workspace::factory_board::{
-    BoardEntry, Group, factory_summary, group_of, grouped, load_board, local_offset_secs, row_line,
+    BoardEntry, CurrentTone, Group, RowAction, StageMark, factory_summary, group_header, group_of,
+    grouped, load_board, local_offset_secs, pr_number, pr_url, row_action, row_line,
+    stage_attempts, stage_mark, stage_status,
 };
 
 /// How often the board is re-read from disk while the view is open, for the
@@ -28,14 +34,29 @@ const BOARD_REFRESH: Duration = Duration::from_secs(5);
 /// The run list's width; the run's graph and record take the rest.
 const LIST_W: f32 = 250.0;
 
+/// The space around the graph.
+const GRAPH_PAD: f32 = 10.0;
+
+/// A failed run's Retry tooltip.
+pub(super) const RETRY_TIP: &str =
+    "Reruns the stage with this run's own prompt. To use a changed prompt, start a new run.";
+
 /// A part of an attempt in the stage record that can be expanded in place.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
-// Expanded by the stage record, which replaces the stand-in run pane.
-#[allow(dead_code)]
 pub(crate) enum Expand {
     Prompt,
     Inputs,
     Result,
+}
+
+/// The workflow the chosen run's graph is drawn from, read once per run so
+/// the view's refresh does not parse it again.
+pub(super) struct DrawnWorkflow {
+    run_id: String,
+    pub(super) blueprint: Blueprint,
+    /// No workflow of the run's own could be read: this is the app's
+    /// current one, read again on every refresh in case the run gets one.
+    pub(super) current: bool,
 }
 
 pub(crate) struct FactoryView {
@@ -43,13 +64,18 @@ pub(crate) struct FactoryView {
     pub chosen: Option<String>,
     /// The stage whose record is open under the graph.
     pub open_stage: Option<String>,
-    /// Which parts of which attempts (by index into the run's attempts)
-    /// are expanded. Cleared when another run is chosen.
-    pub expanded: HashSet<(usize, Expand)>,
+    /// The expanded parts of attempts (by index into the run's attempts),
+    /// each a read-only box of its text. Cleared when another run is
+    /// chosen.
+    pub expanded: HashMap<(usize, Expand), Entity<Editor>>,
     /// The feedback box for a stage awaiting approval.
     pub feedback: Entity<Editor>,
     /// The answer box for an agent's question.
     pub answer: Entity<Editor>,
+    /// The chosen run's workflow.
+    pub(super) drawn: Option<DrawnWorkflow>,
+    /// The chosen run's attempts (by index) whose prompt was kept.
+    pub(super) kept_prompts: HashSet<usize>,
     /// The view's own focus: where the keyboard goes while it is open and
     /// nothing in it is focused, so keys never reach the hidden tab.
     focus: FocusHandle,
@@ -68,10 +94,11 @@ impl FactoryView {
             .filter(|stage| !stage.is_empty());
         self.chosen = run_id;
         self.expanded.clear();
+        self.kept_prompts.clear();
     }
 }
 
-fn board_entry<'a>(board: &'a [BoardEntry], run_id: &str) -> Option<&'a BoardEntry> {
+pub(super) fn board_entry<'a>(board: &'a [BoardEntry], run_id: &str) -> Option<&'a BoardEntry> {
     board.iter().find(|e| e.run.id == run_id)
 }
 
@@ -83,12 +110,55 @@ fn first_listed(board: &[BoardEntry]) -> Option<String> {
         .map(|e| e.run.id.clone())
 }
 
-fn now_secs() -> u64 {
+pub(super) fn now_secs() -> u64 {
     use std::time::{SystemTime, UNIX_EPOCH};
     SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .map(|d| d.as_secs())
         .unwrap_or(0)
+}
+
+/// Who works `stage` of `bp`: `app` for the foreman, else `agent`.
+pub(super) fn worker_label(bp: &Blueprint, stage: &str, agent: &str) -> String {
+    match bp.stage(stage) {
+        Some(s) if bp.is_foreman(s) => "app".to_string(),
+        _ => agent.to_string(),
+    }
+}
+
+/// The view's small buttons, in the run bar's look. A disabled one is
+/// dimmed; the caller leaves its click out.
+pub(super) fn fv_button(
+    id: impl Into<gpui::SharedString>,
+    label: impl Into<gpui::SharedString>,
+    primary: bool,
+    enabled: bool,
+    hx: &HarnessTheme,
+) -> gpui::Stateful<gpui::Div> {
+    let label = label.into();
+    let (border, text) = match (enabled, primary) {
+        (false, _) => (hx.border, hx.tx2),
+        (true, true) => (hx.accent, hx.accent),
+        (true, false) => (hx.border2, hx.tx1),
+    };
+    div()
+        .id(id.into())
+        .role(gpui::Role::Button)
+        .aria_label(label.clone())
+        .flex_none()
+        .px_1p5()
+        .py_0p5()
+        .rounded_md()
+        .text_xs()
+        .border_1()
+        .border_color(border)
+        .when(enabled && primary, |d| d.bg(tint(hx.accent, 0.16)))
+        .text_color(text)
+        .when(enabled, |d| {
+            let hover = hx.surface_hover;
+            d.cursor_pointer().hover(move |h| h.bg(hover))
+        })
+        .child(label)
 }
 
 /// A multi-line box for the view's feedback and answer, made the way the
@@ -108,8 +178,9 @@ fn note_editor(
 impl HarnessWorkspace {
     /// Open the Factory view, or bring it to `run_id` when it is open:
     /// choose `run_id` (else, on first opening, the first listed run) and
-    /// open its current stage. `focus_answer` puts the keyboard in the
-    /// answer box, for an agent's question.
+    /// open its current stage. A run already chosen keeps its open stage
+    /// and expanded parts. `focus_answer` opens the current stage and puts
+    /// the keyboard in its answer box, for an agent's question.
     pub(crate) fn open_factory_view(
         &mut self,
         run_id: Option<&str>,
@@ -135,9 +206,11 @@ impl HarnessWorkspace {
             self.factory_view = Some(FactoryView {
                 chosen: None,
                 open_stage: None,
-                expanded: HashSet::new(),
+                expanded: HashMap::new(),
                 feedback,
                 answer,
+                drawn: None,
+                kept_prompts: HashSet::new(),
                 focus: cx.focus_handle(),
                 _refresh: refresh,
             });
@@ -151,15 +224,24 @@ impl HarnessWorkspace {
             .filter(|id| board_entry(board, id).is_some())
             .map(str::to_string);
         if let Some(id) = named {
-            view.choose(board, Some(id));
+            if view.chosen.as_deref() != Some(id.as_str()) {
+                view.choose(board, Some(id));
+            }
         } else if opening {
             view.choose(board, first_listed(board));
         }
         if focus_answer {
+            view.open_stage = view
+                .chosen
+                .as_deref()
+                .and_then(|id| board_entry(board, id))
+                .map(|e| run_stage(&e.run))
+                .filter(|stage| !stage.is_empty());
             window.focus(&view.answer.focus_handle(cx), cx);
         } else if opening {
             window.focus(&view.focus, cx);
         }
+        self.sync_factory_view();
         self.menu = None;
         cx.notify();
     }
@@ -199,6 +281,60 @@ impl HarnessWorkspace {
         {
             view.choose(board, first_listed(board));
         }
+        self.sync_factory_view();
+    }
+
+    /// Bring the open view's per-run reads up to date with the chosen run:
+    /// the workflow its graph is drawn from (its own, loaded or saved, else
+    /// the app's current one) and which of its attempts kept their prompt.
+    fn sync_factory_view(&mut self) {
+        let Some(view) = &self.factory_view else {
+            return;
+        };
+        let Some(e) = view
+            .chosen
+            .as_deref()
+            .and_then(|id| board_entry(&self.factory_board, id))
+        else {
+            if let Some(view) = self.factory_view.as_mut() {
+                view.drawn = None;
+                view.kept_prompts.clear();
+            }
+            return;
+        };
+        let runs_dir = ::factory::runs_dir(&self.data_dir.join("tasks"), &e.task_slug);
+        let stale = view
+            .drawn
+            .as_ref()
+            .is_none_or(|d| d.run_id != e.run.id || d.current);
+        let drawn = stale.then(|| {
+            let own = self.factory_run_blueprint(&e.run.id).cloned().or_else(|| {
+                ::factory::load_blueprint_snapshot(&runs_dir, &e.run.id)
+                    .ok()
+                    .flatten()
+            });
+            DrawnWorkflow {
+                run_id: e.run.id.clone(),
+                current: own.is_none(),
+                blueprint: own.unwrap_or_else(|| self.factory.blueprint.clone()),
+            }
+        });
+        let kept: HashSet<usize> = e
+            .run
+            .attempts
+            .iter()
+            .enumerate()
+            .filter(|(_, a)| {
+                ::factory::kept_prompt_path(&runs_dir, &e.run.id, &a.stage, a.attempt).is_file()
+            })
+            .map(|(i, _)| i)
+            .collect();
+        if let Some(view) = self.factory_view.as_mut() {
+            if drawn.is_some() {
+                view.drawn = drawn;
+            }
+            view.kept_prompts = kept;
+        }
     }
 
     /// Show run `run_id` on the right.
@@ -207,6 +343,15 @@ impl HarnessWorkspace {
             && view.chosen.as_deref() != Some(run_id)
         {
             view.choose(&self.factory_board, Some(run_id.to_string()));
+            self.sync_factory_view();
+            cx.notify();
+        }
+    }
+
+    /// Open `stage`'s record under the graph.
+    fn open_factory_stage(&mut self, stage: &str, cx: &mut Context<Self>) {
+        if let Some(view) = self.factory_view.as_mut() {
+            view.open_stage = Some(stage.to_string());
             cx.notify();
         }
     }
@@ -227,6 +372,26 @@ impl HarnessWorkspace {
     /// board the view shows.
     pub(crate) fn factory_entry_summary(&self) -> (usize, String) {
         factory_summary(&self.factory_board, now_secs(), local_offset_secs())
+    }
+
+    /// Whether this instance may act on run `run_id`: it holds the run, or
+    /// the run is not loaded (acting loads it, and refuses when another
+    /// instance holds it).
+    fn factory_acts_here(&self, run_id: &str) -> bool {
+        !self.factory_run_loaded(run_id) || self.factory_run_held(run_id)
+    }
+
+    /// The one action `e`'s row and its current stage's record offer.
+    pub(super) fn factory_row_action(&self, e: &BoardEntry) -> RowAction {
+        row_action(&e.run, self.factory_acts_here(&e.run.id), e.newest)
+    }
+
+    /// The display name of the agent task `task_id`'s stages run.
+    pub(super) fn factory_agent(&self, task_id: &str) -> String {
+        self.task_store
+            .get(task_id)
+            .map(|t| agent_display(&t.agent_kind))
+            .unwrap_or_default()
     }
 
     /// The empty state's **Start a factory run**: the New Task dialog with
@@ -262,6 +427,7 @@ impl HarnessWorkspace {
     pub(crate) fn render_factory_view(
         &self,
         hx: &HarnessTheme,
+        window: &Window,
         cx: &mut Context<Self>,
     ) -> AnyElement {
         let Some(view) = &self.factory_view else {
@@ -302,7 +468,7 @@ impl HarnessWorkspace {
                     .min_w_0()
                     .h_full()
                     .min_h_0()
-                    .child(self.render_factory_run(view, hx, cx)),
+                    .child(self.render_factory_run(view, hx, window, cx)),
             )
             .into_any_element()
     }
@@ -344,7 +510,7 @@ impl HarnessWorkspace {
             )
     }
 
-    /// Stand-in run list: every run, grouped, each row choosing its run.
+    /// The run list: every run, grouped under `NEEDS YOU (n)`-style headers.
     fn render_factory_list(
         &self,
         view: &FactoryView,
@@ -366,44 +532,19 @@ impl HarnessWorkspace {
             .overflow_y_scroll()
             .px_1()
             .pb_2();
-        for (_, rows) in grouped(&self.factory_board) {
+        for (group, rows) in grouped(&self.factory_board) {
+            list = list.child(
+                div()
+                    .flex_none()
+                    .px_2()
+                    .pt_3()
+                    .pb_1()
+                    .text_xs()
+                    .text_color(hx.tx2)
+                    .child(group_header(group, rows.len())),
+            );
             for e in rows {
-                let selected = view.chosen.as_deref() == Some(e.run.id.as_str());
-                let id = e.run.id.clone();
-                list = list.child(
-                    div()
-                        .id(gpui::SharedString::from(format!(
-                            "factory-row-{}",
-                            e.run.id
-                        )))
-                        .flex()
-                        .flex_col()
-                        .flex_none()
-                        .px_2()
-                        .py_1()
-                        .rounded_md()
-                        .cursor_pointer()
-                        .when(selected, |d| d.bg(selected_row_bg(hx)))
-                        .hover({
-                            let bg = row_hover_bg(hx, selected);
-                            move |d| d.bg(bg)
-                        })
-                        .on_click(cx.listener(move |ws, _, _, cx| ws.choose_factory_run(&id, cx)))
-                        .child(
-                            div()
-                                .text_sm()
-                                .text_color(hx.tx0)
-                                .truncate()
-                                .child(e.task_name.clone()),
-                        )
-                        .child(
-                            div()
-                                .text_xs()
-                                .text_color(hx.tx2)
-                                .truncate()
-                                .child(row_line(&e.run, now)),
-                        ),
-                );
+                list = list.child(self.render_factory_row(view, e, now, hx, cx));
             }
         }
         div()
@@ -424,7 +565,7 @@ impl HarnessWorkspace {
                             .flex_1()
                             .text_xs()
                             .font_weight(gpui::FontWeight::SEMIBOLD)
-                            .text_color(hx.tx2)
+                            .text_color(hx.tx1)
                             .child("FACTORY"),
                     )
                     .when(running > 0, |d| {
@@ -440,13 +581,154 @@ impl HarnessWorkspace {
             .into_any_element()
     }
 
-    /// Stand-in run pane: the chosen run's header, and the answer or
-    /// feedback box when the run waits on one, so the run bar's Answer has
-    /// a box to focus.
+    /// One run's row: its task, its one line, a note when it cannot be
+    /// acted on here, and its action. Clicking the row chooses the run; the
+    /// action and the PR link act without choosing it.
+    fn render_factory_row(
+        &self,
+        view: &FactoryView,
+        e: &BoardEntry,
+        now: u64,
+        hx: &HarnessTheme,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let run_id = e.run.id.clone();
+        let selected = view.chosen.as_deref() == Some(run_id.as_str());
+        let color = match group_of(&e.run) {
+            Group::NeedsYou => hx.amber,
+            Group::Running => hx.accent,
+            Group::Failed => hx.red,
+            Group::Done => hx.tx2,
+        };
+        let text = row_line(&e.run, now);
+        let completed = matches!(e.run.state, RunState::Completed);
+        let line = div()
+            .id(gpui::SharedString::from(format!("factory-row-line-{run_id}")))
+            .min_w_0()
+            .text_xs()
+            .text_color(color)
+            .truncate();
+        let pr = pr_url(&e.run).filter(|_| completed);
+        let line = match pr {
+            Some(url) => {
+                let label = match pr_number(&url) {
+                    Some(n) => format!("Open PR #{n} in the browser"),
+                    None => "Open the PR in the browser".to_string(),
+                };
+                let accent = hx.accent;
+                line.role(gpui::Role::Link)
+                    .aria_label(label)
+                    .cursor_pointer()
+                    .hover(move |d| d.text_color(accent))
+                    .tooltip(tip(url.clone()))
+                    .on_click(move |_, _, cx| {
+                        cx.open_url(&url);
+                        cx.stop_propagation();
+                    })
+            }
+            None => match triage_answer(&e.run).filter(|_| completed) {
+                Some(answer) => line.tooltip(tip(answer)),
+                None => line.tooltip(tip(text.clone())),
+            },
+        }
+        .child(text);
+        let elsewhere = self.factory_run_loaded(&run_id) && !self.factory_run_held(&run_id);
+        let note = if elsewhere {
+            Some("(another openOrchestra instance is running it)")
+        } else if !e.newest && !completed {
+            Some("replaced by a later run")
+        } else {
+            None
+        };
+        let failed = matches!(e.run.state, RunState::Failed { .. });
+        let id = |what: &str| gpui::SharedString::from(format!("factory-row-{what}-{run_id}"));
+        let act_id = run_id.clone();
+        let action = match self.factory_row_action(e) {
+            RowAction::None => None,
+            RowAction::Approve => Some(fv_button(id("approve"), "Approve", true, true, hx).on_click(
+                cx.listener(move |ws, _, window, cx| {
+                    cx.stop_propagation();
+                    ws.factory_approve(&act_id, window, cx);
+                }),
+            )),
+            RowAction::Retry => Some(
+                fv_button(id("retry"), "Retry", false, true, hx)
+                    .when(failed, |d| d.tooltip(tip(RETRY_TIP)))
+                    .on_click(cx.listener(move |ws, _, window, cx| {
+                        cx.stop_propagation();
+                        ws.factory_retry(&act_id, window, cx);
+                    })),
+            ),
+            // The answer goes in the record's box, so this shows the run
+            // with the box focused.
+            RowAction::Answer => Some(fv_button(id("answer"), "Answer", true, true, hx).on_click(
+                cx.listener(move |ws, _, window, cx| {
+                    cx.stop_propagation();
+                    ws.open_factory_view(Some(&act_id), true, window, cx);
+                }),
+            )),
+        };
+        let choose_id = run_id.clone();
+        div()
+            .id(gpui::SharedString::from(format!("factory-row-{run_id}")))
+            .flex()
+            .flex_none()
+            .items_center()
+            .gap_2()
+            .px_2()
+            .py_1p5()
+            .rounded_md()
+            .cursor_pointer()
+            .when(selected, |d| d.bg(selected_row_bg(hx)))
+            .hover({
+                let bg = row_hover_bg(hx, selected);
+                move |d| d.bg(bg)
+            })
+            .on_click(cx.listener(move |ws, _, _, cx| ws.choose_factory_run(&choose_id, cx)))
+            .child(
+                div()
+                    .flex()
+                    .flex_col()
+                    .flex_1()
+                    .min_w_0()
+                    .child(
+                        div()
+                            .text_sm()
+                            .font_weight(gpui::FontWeight::SEMIBOLD)
+                            .text_color(hx.tx0)
+                            .truncate()
+                            .child(e.task_name.clone()),
+                    )
+                    .child(line)
+                    .children(note.map(|note| {
+                        div()
+                            .text_xs()
+                            .text_color(hx.tx2)
+                            .truncate()
+                            .child(note)
+                    })),
+            )
+            .children(action)
+            .into_any_element()
+    }
+
+    /// The width the graph may take: the window less the sidebar, the run
+    /// list and the graph's own margin. The tool panel is hidden while the
+    /// view is open.
+    fn factory_graph_width(&self, window: &Window) -> f32 {
+        let mut w = f32::from(window.viewport_size().width);
+        if self.prefs.sidebar_open {
+            w -= self.prefs.sidebar_width + SPLITTER_W;
+        }
+        w - LIST_W - 1.0 - 2.0 * GRAPH_PAD
+    }
+
+    /// The chosen run: its header, its graph and the open stage's record.
     fn render_factory_run(
         &self,
         view: &FactoryView,
         hx: &HarnessTheme,
+        window: &Window,
         cx: &mut Context<Self>,
     ) -> AnyElement {
         let Some(e) = view
@@ -464,67 +746,253 @@ impl HarnessWorkspace {
                 .child("Choose a run")
                 .into_any_element();
         };
-        let box_for = |label: &'static str, editor: &Entity<Editor>, cx: &mut Context<Self>| {
-            super::new_task::task_input(label, editor, true, None, hx, cx)
+        let (bp, current) = match view.drawn.as_ref().filter(|d| d.run_id == e.run.id) {
+            Some(d) => (&d.blueprint, d.current),
+            None => (&self.factory.blueprint, true),
         };
-        let waiting_box = match &e.run.state {
-            ::factory::RunState::NeedsYou { question, .. } if e.run.is_asking() => Some(
-                div()
-                    .flex()
-                    .flex_col()
-                    .gap_1()
-                    .child(div().text_sm().text_color(hx.tx0).child(question.clone()))
-                    .child(box_for("Answer", &view.answer, cx)),
-            ),
-            ::factory::RunState::AwaitingApproval { .. } => Some(
-                div()
-                    .flex()
-                    .flex_col()
-                    .gap_1()
-                    .child(box_for("Feedback", &view.feedback, cx)),
-            ),
-            _ => None,
+        let note = if e.run.snapshot_late {
+            Some("workflow saved when this run was reloaded")
+        } else if current {
+            Some("drawn from the current workflow")
+        } else {
+            None
         };
-        div()
+        let agent = self.factory_agent(&e.task_id);
+        let l = with_loose_stages(
+            layout(bp, &reruns_for(bp, Some(&e.run))),
+            e.run.attempts.iter().map(|a| a.stage.as_str()),
+        );
+        let geom = graph_geometry(&l, &e.run.path(), px(self.factory_graph_width(window)));
+        let task_id = e.task_id.clone();
+        let header = div()
             .flex()
-            .flex_col()
-            .size_full()
-            .min_h_0()
-            .child(
-                div()
-                    .flex()
-                    .flex_col()
-                    .flex_none()
-                    .px_3()
-                    .py_2()
-                    .border_b_1()
-                    .border_color(hx.border)
-                    .child(
-                        div()
-                            .text_sm()
-                            .font_weight(gpui::FontWeight::SEMIBOLD)
-                            .text_color(hx.tx0)
-                            .child(e.task_name.clone()),
-                    )
-                    .child(
-                        div()
-                            .text_xs()
-                            .text_color(hx.tx2)
-                            .child(format!("task {} · {}", e.task_name, e.run.blueprint)),
-                    ),
-            )
+            .flex_none()
+            .items_center()
+            .gap_2()
+            .px_3()
+            .py_2()
+            .border_b_1()
+            .border_color(hx.border)
             .child(
                 div()
                     .flex()
                     .flex_col()
                     .flex_1()
+                    .min_w_0()
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .gap_1p5()
+                            .min_w_0()
+                            .child(
+                                div()
+                                    .flex_none()
+                                    .text_sm()
+                                    .font_weight(gpui::FontWeight::SEMIBOLD)
+                                    .text_color(hx.tx0)
+                                    .child(e.task_name.clone()),
+                            )
+                            .child(
+                                div()
+                                    .min_w_0()
+                                    .truncate()
+                                    .text_xs()
+                                    .text_color(hx.tx2)
+                                    .child(format!("· task {} · {}", e.task_name, e.run.blueprint)),
+                            ),
+                    )
+                    .children(note.map(|note| div().text_xs().text_color(hx.tx2).child(note))),
+            )
+            .child(
+                fv_button("factory-open-task", "Open task", false, true, hx).on_click(cx.listener(
+                    move |ws, _, window, cx| {
+                        ws.select(
+                            Selection::Task {
+                                task_id: task_id.clone(),
+                                member_id: None,
+                            },
+                            window,
+                            cx,
+                        )
+                    },
+                )),
+            );
+        div()
+            .flex()
+            .flex_col()
+            .size_full()
+            .min_h_0()
+            .child(header)
+            .child(self.render_factory_graph(view, e, bp, &geom, &agent, hx, cx))
+            .child(
+                div()
+                    .id("factory-record")
+                    .flex()
+                    .flex_col()
+                    .flex_1()
                     .min_h_0()
-                    .gap_2()
-                    .p_3()
-                    .text_xs()
-                    .text_color(hx.tx2)
-                    .when_some(view.open_stage.clone(), |d, stage| d.child(stage))
-                    .children(waiting_box),
+                    .overflow_y_scroll()
+                    .bg(hx.bg1)
+                    .border_t_1()
+                    .border_color(hx.border)
+                    .child(self.render_factory_record(view, e, bp, &agent, hx, cx)),
+            )
+            .into_any_element()
+    }
+
+    /// The run's graph: its routes painted on a canvas, a hover target with
+    /// the route's `when` at the middle of each, loop labels, and a
+    /// clickable box per stage. Scrolls sideways when it does not fit.
+    #[allow(clippy::too_many_arguments)]
+    fn render_factory_graph(
+        &self,
+        view: &FactoryView,
+        e: &BoardEntry,
+        bp: &Blueprint,
+        geom: &GraphGeometry,
+        agent: &str,
+        hx: &HarnessTheme,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let s = geom.scale();
+        let size = geom.size();
+        let edges = geom.edges.clone();
+        let (taken_color, idle_color) = (hx.green, hx.border2);
+        let routes = gpui::canvas(
+            |_, _, _| {},
+            move |bounds, _, window, _| {
+                paint_edges(&edges, bounds.origin, s, taken_color, idle_color, window)
+            },
+        )
+        .absolute()
+        .top_0()
+        .left_0()
+        .size_full();
+        let hover_r = px(6.0);
+        let targets = geom.edges.iter().enumerate().filter_map(|(i, edge)| {
+            let when = edge.when.clone()?;
+            let m = edge.midpoint();
+            Some(
+                div()
+                    .id(gpui::SharedString::from(format!("factory-edge-{i}")))
+                    .absolute()
+                    .left(m.x - hover_r)
+                    .top(m.y - hover_r)
+                    .size(hover_r * 2.0)
+                    .rounded_full()
+                    .tooltip(tip(when)),
+            )
+        });
+        let labels = geom.edges.iter().filter_map(|edge| {
+            let label = edge.label?;
+            let at = edge.label_origin(s);
+            Some(
+                div()
+                    .absolute()
+                    .left(at.x)
+                    .top(at.y)
+                    .text_size(px(9.0 * s))
+                    .line_height(px(11.0 * s))
+                    .text_color(if edge.taken { hx.green } else { hx.tx2 })
+                    .child(label),
+            )
+        });
+        let boxes = geom.boxes.iter().map(|(stage, b)| {
+            let mark = stage_mark(&e.run, stage);
+            let (edge, fill, status_color) = match mark {
+                StageMark::Current(tone) => {
+                    let c = match tone {
+                        CurrentTone::Running => hx.accent,
+                        CurrentTone::Waiting => hx.amber,
+                        CurrentTone::Failed => hx.red,
+                    };
+                    (c, tint(c, 0.14), c)
+                }
+                StageMark::Visited => (hx.green, tint(hx.green, 0.10), hx.green),
+                StageMark::NotReached => (hx.border2, hx.bg1, hx.tx2),
+            };
+            let worker = worker_label(bp, stage, agent);
+            let attempts = stage_attempts(&e.run, stage);
+            let worker_line = if attempts > 1 {
+                format!("{worker} · {attempts} attempts")
+            } else {
+                worker.clone()
+            };
+            let open = view.open_stage.as_deref() == Some(stage.as_str());
+            let click = stage.clone();
+            div()
+                .id(gpui::SharedString::from(format!("factory-stage-{stage}")))
+                .role(gpui::Role::Button)
+                .aria_label(format!("{stage} stage"))
+                .aria_selected(open)
+                .absolute()
+                .left(b.origin.x)
+                .top(b.origin.y)
+                .w(b.size.width)
+                .h(b.size.height)
+                .flex()
+                .flex_col()
+                .justify_center()
+                .overflow_hidden()
+                .px(px(8.0 * s))
+                .rounded(px(6.0 * s))
+                .border_color(edge)
+                .when(matches!(mark, StageMark::Current(_)), |d| d.border_2())
+                .when(!matches!(mark, StageMark::Current(_)), |d| d.border_1())
+                .bg(if open { tint(hx.accent, 0.18) } else { fill })
+                .cursor_pointer()
+                .hover({
+                    let bg = tint(hx.accent, 0.24);
+                    move |d| d.bg(bg)
+                })
+                .on_click(cx.listener(move |ws, _, _, cx| ws.open_factory_stage(&click, cx)))
+                .child(
+                    div()
+                        .truncate()
+                        .text_size(px(11.0 * s))
+                        .line_height(px(13.0 * s))
+                        .font_weight(gpui::FontWeight::SEMIBOLD)
+                        .text_color(if mark == StageMark::NotReached {
+                            hx.tx2
+                        } else {
+                            hx.tx0
+                        })
+                        .child(stage.clone()),
+                )
+                .child(
+                    div()
+                        .truncate()
+                        .text_size(px(9.0 * s))
+                        .line_height(px(11.0 * s))
+                        .text_color(hx.tx2)
+                        .child(worker_line),
+                )
+                .child(
+                    div()
+                        .truncate()
+                        .text_size(px(9.0 * s))
+                        .line_height(px(11.0 * s))
+                        .text_color(status_color)
+                        .child(stage_status(&e.run, stage, &worker)),
+                )
+        });
+        div()
+            .id("factory-graph")
+            .flex_none()
+            .w_full()
+            .overflow_x_scroll()
+            .p(px(GRAPH_PAD))
+            .child(
+                div()
+                    .relative()
+                    .flex_none()
+                    .w(size.width)
+                    .h(size.height)
+                    .child(routes)
+                    .children(targets)
+                    .children(labels)
+                    .children(boxes),
             )
             .into_any_element()
     }

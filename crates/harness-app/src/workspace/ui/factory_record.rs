@@ -1,0 +1,474 @@
+//! The stage record under a run's graph in the Factory view: the open
+//! stage's attempts, newest first, with their times, corrections, nudges,
+//! outcome and exchanges; each attempt's prompt, inputs and result
+//! expandable in place as selectable text; its tab; and, for the stage the
+//! run stopped at, the controls that move it on.
+
+use ::factory::{Blueprint, RunState, StageAttempt};
+
+use super::super::*;
+use super::factory_view::{
+    Expand, FactoryView, RETRY_TIP, board_entry, fv_button, now_secs, worker_label,
+};
+use crate::workspace::factory::{run_stage, triage_answer};
+use crate::workspace::factory_board::{
+    BoardEntry, RowAction, attempt_outcome, display_stamp, inputs_text, local_offset_secs,
+    pr_url, result_text,
+};
+
+/// The most an expanded part shows before it scrolls.
+const EXPANDED_MAX_H: f32 = 240.0;
+/// The lines an expanded part shows before it scrolls, within
+/// [`EXPANDED_MAX_H`]: an auto-height editor's line is about 22 px
+/// (0.875 rem at the buffer's line height).
+const EXPANDED_MAX_LINES: usize = 10;
+
+fn counted(n: u32, what: &str) -> String {
+    if n == 1 {
+        format!("1 {what}")
+    } else {
+        format!("{n} {what}s")
+    }
+}
+
+impl HarnessWorkspace {
+    /// The open stage's record for run `e`, drawn from `bp`; its agent
+    /// stages are worked by `agent`.
+    pub(super) fn render_factory_record(
+        &self,
+        view: &FactoryView,
+        e: &BoardEntry,
+        bp: &Blueprint,
+        agent: &str,
+        hx: &HarnessTheme,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let Some(stage) = view.open_stage.clone() else {
+            return div()
+                .p_3()
+                .text_xs()
+                .text_color(hx.tx2)
+                .child("Click a stage to see its record")
+                .into_any_element();
+        };
+        let run = &e.run;
+        let approval = bp.stage(&stage).is_some_and(|s| run.needs_approval(s));
+        let mut about = format!("· {}", worker_label(bp, &stage, agent));
+        if approval {
+            about.push_str(" · approval required");
+        }
+        let indexes: Vec<usize> = (0..run.attempts.len())
+            .rev()
+            .filter(|&i| run.attempts[i].stage == stage)
+            .collect();
+        let attempts = indexes.len() as u32;
+        let header = div()
+            .flex()
+            .items_center()
+            .gap_1p5()
+            .min_w_0()
+            .child(
+                div()
+                    .flex_none()
+                    .text_sm()
+                    .font_weight(gpui::FontWeight::SEMIBOLD)
+                    .text_color(hx.tx0)
+                    .child(stage.clone()),
+            )
+            .child(
+                div()
+                    .flex_1()
+                    .min_w_0()
+                    .truncate()
+                    .text_xs()
+                    .text_color(hx.tx2)
+                    .child(about),
+            )
+            .child(
+                div()
+                    .flex_none()
+                    .text_xs()
+                    .text_color(hx.tx2)
+                    .child(counted(attempts, "attempt")),
+            );
+        // An answer-only run's answer, where the triage gave it.
+        let answer = (stage == "triage"
+            && matches!(run.state, RunState::Completed)
+            && pr_url(run).is_none())
+        .then(|| triage_answer(run))
+        .flatten()
+        .map(|answer| {
+            div()
+                .text_xs()
+                .text_color(hx.tx1)
+                .child(format!("answer: {answer}"))
+        });
+        let rows = indexes
+            .iter()
+            .map(|&i| self.render_factory_attempt(view, e, i, hx, cx));
+        div()
+            .flex()
+            .flex_col()
+            .gap_1()
+            .px_3()
+            .py_2()
+            .child(header)
+            .children(answer)
+            .children(rows)
+            .children(self.render_factory_controls(view, e, &stage, hx, cx))
+            .into_any_element()
+    }
+
+    /// Attempt `index` of run `e`: one line of facts and buttons, its
+    /// exchanges, and the parts expanded under it.
+    fn render_factory_attempt(
+        &self,
+        view: &FactoryView,
+        e: &BoardEntry,
+        index: usize,
+        hx: &HarnessTheme,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let run = &e.run;
+        let a = &run.attempts[index];
+        let (now, offset) = (now_secs(), local_offset_secs());
+        let stamp = |s: &str| display_stamp(s, now, offset);
+        let times = format!(
+            "{} → {}",
+            stamp(&a.started_at),
+            a.finished_at.as_deref().map(stamp).unwrap_or_default()
+        );
+        let outcome = attempt_outcome(run, index);
+        let outcome_color = if outcome.starts_with("done") {
+            hx.green
+        } else if outcome.starts_with("failed") {
+            hx.red
+        } else if outcome == "running" {
+            hx.accent
+        } else if outcome.starts_with("asked") || outcome.starts_with("stalled") {
+            hx.amber
+        } else {
+            hx.tx2
+        };
+        let id = |what: &str| gpui::SharedString::from(format!("factory-attempt-{index}-{what}"));
+
+        // Tab: the attempt's tab in the task's member pane, while it is
+        // open. A foreman attempt never had one, and gets no button.
+        let member = self
+            .task_store
+            .get(&e.task_id)
+            .and_then(|t| t.members.first())
+            .map(|m| m.worktree_id.clone());
+        let tab_button = a.tab_id.map(|tab_id| {
+            let open = member.clone().filter(|worktree_id| {
+                let key = a2a_broker::task_member_pane_key(&e.task_id, worktree_id);
+                self.factory_tab_open(&key, tab_id)
+            });
+            match open {
+                Some(worktree_id) => {
+                    let task_id = e.task_id.clone();
+                    fv_button(id("tab"), "Tab", false, true, hx)
+                        .tooltip(tip("Show this attempt's tab"))
+                        .on_click(cx.listener(move |ws, _, window, cx| {
+                            ws.open_factory_attempt_tab(&task_id, &worktree_id, tab_id, window, cx)
+                        }))
+                }
+                None => fv_button(id("tab"), "tab closed", false, false, hx),
+            }
+        });
+        let toggle = |part: Expand, label: &'static str, cx: &mut Context<Self>| {
+            let open = view.expanded.contains_key(&(index, part));
+            fv_button(id(label), label, false, true, hx)
+                .aria_expanded(open)
+                .when(open, |d| d.bg(hx.surface))
+                .on_click(cx.listener(move |ws, _, window, cx| {
+                    ws.toggle_factory_expand(index, part, window, cx)
+                }))
+        };
+        let prompt_button = if view.kept_prompts.contains(&index) {
+            toggle(Expand::Prompt, "Prompt", cx)
+        } else {
+            fv_button(id("prompt"), "prompt not kept", false, false, hx)
+        };
+        let line = div()
+            .flex()
+            .flex_wrap()
+            .items_center()
+            .gap_x_2()
+            .gap_y_1()
+            .text_xs()
+            .child(div().text_color(hx.tx0).child(format!("#{}", a.attempt)))
+            .child(div().text_color(hx.tx2).child(times))
+            .child(div().text_color(hx.tx2).child(format!(
+                "{} · {}",
+                counted(a.corrections, "correction"),
+                counted(a.nudges, "nudge")
+            )))
+            .child(div().text_color(outcome_color).child(outcome))
+            .child(div().flex_1())
+            .children(tab_button)
+            .child(prompt_button)
+            .child(toggle(Expand::Inputs, "Inputs", cx))
+            .child(toggle(Expand::Result, "Result", cx));
+        let exchanges = a.exchanges.iter().map(|x| {
+            div()
+                .flex()
+                .flex_col()
+                .pl_4()
+                .text_xs()
+                .child(
+                    div()
+                        .text_color(hx.amber)
+                        .child(format!("asked {}: {}", stamp(&x.asked_at), x.question)),
+                )
+                .child(
+                    div()
+                        .text_color(hx.tx1)
+                        .child(format!("answered {}: {}", stamp(&x.answered_at), x.answer)),
+                )
+        });
+        let parts = [Expand::Prompt, Expand::Inputs, Expand::Result]
+            .into_iter()
+            .filter_map(|part| {
+                let editor = view.expanded.get(&(index, part))?;
+                // Inputs and the result can change as the run goes on (a
+                // result arrives); the prompt is the file read on opening.
+                let current = match part {
+                    Expand::Prompt => None,
+                    Expand::Inputs => Some(inputs_text(a)),
+                    Expand::Result => Some(result_text(run, index)),
+                };
+                if let Some(text) = current
+                    && editor.read(cx).text(cx) != text
+                    && let Some(buffer) = editor.read(cx).buffer().read(cx).as_singleton()
+                {
+                    buffer.update(cx, |b, cx| {
+                        b.set_text(text, cx);
+                    });
+                }
+                Some(
+                    div()
+                        .ml_4()
+                        .max_h(px(EXPANDED_MAX_H))
+                        .overflow_hidden()
+                        .px_2()
+                        .py_1()
+                        .rounded_md()
+                        .border_1()
+                        .border_color(hx.border)
+                        .bg(hx.bg0)
+                        .text_xs()
+                        .child(editor.clone()),
+                )
+            });
+        div()
+            .flex()
+            .flex_col()
+            .gap_1()
+            .py_1p5()
+            .border_b_1()
+            .border_color(hx.border)
+            .child(line)
+            .children(exchanges)
+            .children(parts)
+            .into_any_element()
+    }
+
+    /// The controls of the stage run `e` stopped at, when `stage` is it and
+    /// the run can be acted on here: feedback and Approve for an approval,
+    /// the answer box for a question, Retry for a stall or a failure.
+    fn render_factory_controls(
+        &self,
+        view: &FactoryView,
+        e: &BoardEntry,
+        stage: &str,
+        hx: &HarnessTheme,
+        cx: &mut Context<Self>,
+    ) -> Option<AnyElement> {
+        let action = self.factory_row_action(e);
+        if action == RowAction::None || run_stage(&e.run) != stage {
+            return None;
+        }
+        let run_id = e.run.id.clone();
+        let box_for = |label: &'static str, editor: &Entity<Editor>, cx: &mut Context<Self>| {
+            super::new_task::task_input(label, editor, true, None, hx, cx)
+        };
+        let empty = |editor: &Entity<Editor>, cx: &Context<Self>| {
+            editor.read(cx).text(cx).trim().is_empty()
+        };
+        let buttons = div().flex().justify_end().gap_2();
+        let controls = match (&e.run.state, action) {
+            (RunState::AwaitingApproval { .. }, RowAction::Approve) => {
+                let can_send = !empty(&view.feedback, cx);
+                let send_id = run_id.clone();
+                div()
+                    .flex()
+                    .flex_col()
+                    .gap_1p5()
+                    .child(box_for("Feedback", &view.feedback, cx))
+                    .child(
+                        buttons
+                            .child(
+                                fv_button("factory-send-feedback", "Send feedback", false, can_send, hx)
+                                    .when(can_send, |d| {
+                                        d.on_click(cx.listener(move |ws, _, window, cx| {
+                                            ws.factory_send_from_view(&send_id, false, window, cx)
+                                        }))
+                                    }),
+                            )
+                            .child(fv_button("factory-record-approve", "Approve", true, true, hx).on_click(
+                                cx.listener(move |ws, _, window, cx| {
+                                    ws.factory_approve(&run_id, window, cx)
+                                }),
+                            )),
+                    )
+            }
+            (RunState::NeedsYou { question, .. }, RowAction::Answer) => {
+                let can_send = !empty(&view.answer, cx);
+                div()
+                    .flex()
+                    .flex_col()
+                    .gap_1p5()
+                    .child(div().text_sm().text_color(hx.tx0).child(question.clone()))
+                    .child(box_for("Answer", &view.answer, cx))
+                    .child(buttons.child(
+                        fv_button("factory-send-answer", "Send answer", true, can_send, hx).when(
+                            can_send,
+                            |d| {
+                                d.on_click(cx.listener(move |ws, _, window, cx| {
+                                    ws.factory_send_from_view(&run_id, true, window, cx)
+                                }))
+                            },
+                        ),
+                    ))
+            }
+            (state, RowAction::Retry) => {
+                let failed = matches!(state, RunState::Failed { .. });
+                buttons.child(
+                    fv_button("factory-record-retry", "Retry", false, true, hx)
+                        .when(failed, |d| d.tooltip(tip(RETRY_TIP)))
+                        .on_click(cx.listener(move |ws, _, window, cx| {
+                            ws.factory_retry(&run_id, window, cx)
+                        })),
+                )
+            }
+            _ => return None,
+        };
+        Some(div().pt_2().child(controls).into_any_element())
+    }
+
+    /// Expand part `part` of attempt `index` of the chosen run, or fold it
+    /// away again. The prompt is read from its kept copy now, once.
+    pub(crate) fn toggle_factory_expand(
+        &mut self,
+        index: usize,
+        part: Expand,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let tasks_root = self.data_dir.join("tasks");
+        let Some(view) = &self.factory_view else {
+            return;
+        };
+        let text = if view.expanded.contains_key(&(index, part)) {
+            None
+        } else {
+            let Some(e) = view
+                .chosen
+                .as_deref()
+                .and_then(|id| board_entry(&self.factory_board, id))
+            else {
+                return;
+            };
+            let Some(a) = e.run.attempts.get(index) else {
+                return;
+            };
+            Some(match part {
+                Expand::Prompt => kept_prompt(&::factory::runs_dir(&tasks_root, &e.task_slug), &e.run.id, a),
+                Expand::Inputs => inputs_text(a),
+                Expand::Result => result_text(&e.run, index),
+            })
+        };
+        let editor = text.map(|text| {
+            cx.new(|cx| {
+                let mut e = Editor::auto_height(1, EXPANDED_MAX_LINES, window, cx);
+                e.set_read_only(true);
+                e.set_soft_wrap();
+                e.set_text(text, window, cx);
+                e
+            })
+        });
+        let Some(view) = self.factory_view.as_mut() else {
+            return;
+        };
+        match editor {
+            Some(editor) => {
+                view.expanded.insert((index, part), editor);
+            }
+            None => {
+                view.expanded.remove(&(index, part));
+            }
+        }
+        cx.notify();
+    }
+
+    /// Send the feedback box's text (`answer` false) or the answer box's on
+    /// run `run_id`, then empty the box. Nothing happens when it is blank.
+    fn factory_send_from_view(
+        &mut self,
+        run_id: &str,
+        answer: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(view) = &self.factory_view else {
+            return;
+        };
+        let editor = if answer {
+            view.answer.clone()
+        } else {
+            view.feedback.clone()
+        };
+        let text = editor.read(cx).text(cx).trim().to_string();
+        if text.is_empty() {
+            return;
+        }
+        if answer {
+            self.factory_answer(run_id, &text, window, cx);
+        } else {
+            self.factory_send_feedback(run_id, &text, window, cx);
+        }
+        editor.update(cx, |e, cx| e.set_text("", window, cx));
+        cx.notify();
+    }
+
+    /// The record's **Tab**: leave the view for the task's member
+    /// `worktree_id` and make tab `tab_id` active there, if it is still open.
+    fn open_factory_attempt_tab(
+        &mut self,
+        task_id: &str,
+        worktree_id: &str,
+        tab_id: u64,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let key = a2a_broker::task_member_pane_key(task_id, worktree_id);
+        self.select(
+            Selection::Task {
+                task_id: task_id.to_string(),
+                member_id: Some(worktree_id.to_string()),
+            },
+            window,
+            cx,
+        );
+        if self.factory_tab_open(&key, tab_id) {
+            self.activate_tab(tab_id, window, cx);
+        }
+    }
+}
+
+/// The kept copy of attempt `a`'s prompt, or why there is none.
+fn kept_prompt(runs_dir: &std::path::Path, run_id: &str, a: &StageAttempt) -> String {
+    let path = ::factory::kept_prompt_path(runs_dir, run_id, &a.stage, a.attempt);
+    std::fs::read_to_string(&path).unwrap_or_else(|e| format!("prompt not kept ({e})"))
+}

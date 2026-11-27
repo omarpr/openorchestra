@@ -100,7 +100,7 @@ impl Render for HarnessWorkspace {
                         // tool panel's too (prefs unchanged), so its graph
                         // gets the width; a maximized panel is hidden with it.
                         .when(self.factory_view.is_some(), |d| {
-                            d.child(self.render_factory_view(&hx, cx))
+                            d.child(self.render_factory_view(&hx, window, cx))
                         })
                         .when(
                             self.factory_view.is_none()

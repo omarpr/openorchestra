@@ -705,7 +705,7 @@ fn triage_text(run: &Run, key: &str) -> Option<String> {
 }
 
 /// The triage stage's `answer`, when it gave one worth showing.
-fn triage_answer(run: &Run) -> Option<String> {
+pub(crate) fn triage_answer(run: &Run) -> Option<String> {
     triage_text(run, "answer").filter(|a| !a.eq_ignore_ascii_case("none"))
 }
 
@@ -863,6 +863,22 @@ impl HarnessWorkspace {
         self.factory.runs.get(run_id).is_some_and(LiveRun::held)
     }
 
+    /// Whether run `run_id` is loaded in this session, held or not. A run
+    /// that is not can still be acted on: the action loads it.
+    pub(crate) fn factory_run_loaded(&self, run_id: &str) -> bool {
+        self.factory.runs.contains_key(run_id)
+    }
+
+    /// The workflow loaded run `run_id` follows; `None` when it is not
+    /// loaded or its saved workflow could not be read.
+    pub(crate) fn factory_run_blueprint(&self, run_id: &str) -> Option<&Blueprint> {
+        self.factory
+            .runs
+            .get(run_id)
+            .filter(|l| !l.blueprint_broken)
+            .map(|l| &l.blueprint)
+    }
+
     /// The newest run of `task_id` this session knows about.
     pub(crate) fn factory_run_for_task(&self, task_id: &str) -> Option<&Run> {
         let id = self.factory_newest_run_id(task_id)?;
@@ -1009,8 +1025,6 @@ impl HarnessWorkspace {
         self.apply_factory_step(run_id, step, window, cx);
     }
 
-    // Called by the Factory view, which a later task adds.
-    #[allow(dead_code)]
     /// Send the user's `text` as feedback on the stage `run_id` is waiting
     /// on, rerunning it with the feedback.
     pub(crate) fn factory_send_feedback(
@@ -1034,8 +1048,6 @@ impl HarnessWorkspace {
         self.apply_factory_step(run_id, step, window, cx);
     }
 
-    // Called by the Factory view, which a later task adds.
-    #[allow(dead_code)]
     /// Answer the question run `run_id`'s agent asked: the same attempt
     /// resumes, and its agent is told where the answer is. An agent that
     /// turns out gone gets the answer in a fresh attempt instead.
@@ -1587,7 +1599,7 @@ impl HarnessWorkspace {
     /// Whether tab `tab_id` is still open in pane `key`: in the live pane
     /// set, or, for a set that is not built (after a restart, or evicted
     /// while its sessions run on), in the saved tab records.
-    fn factory_tab_open(&self, key: &str, tab_id: u64) -> bool {
+    pub(crate) fn factory_tab_open(&self, key: &str, tab_id: u64) -> bool {
         match self.panes.get(key) {
             Some(pane) => pane.tabs.iter().any(|t| t.id == tab_id),
             None => self

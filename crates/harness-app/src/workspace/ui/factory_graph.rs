@@ -1,0 +1,484 @@
+//! A factory run's graph in pixels: where each stage's box sits, the path of
+//! every route, and the painting of those routes on a canvas. The grid comes
+//! from `factory::layout`; this turns it into boxes and polylines (pure, so
+//! it is unit-tested) and strokes them. The boxes themselves are ordinary
+//! elements laid over the canvas by the Factory view.
+
+use gpui::{Bounds, PathBuilder, Pixels, Point, Rgba, Size, Window, point, px, size};
+
+use ::factory::{Layout, NodePos, Rerun};
+
+#[derive(Debug, Clone, PartialEq)]
+pub(crate) struct GraphGeometry {
+    /// Each stage's box, by stage name.
+    pub boxes: Vec<(String, Bounds<Pixels>)>,
+    pub edges: Vec<EdgePath>,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub(crate) struct EdgePath {
+    pub from: String,
+    pub to: String,
+    /// The route as a polyline, from the edge of `from`'s box to the edge
+    /// of `to`'s; the arrowhead goes on the last point.
+    pub points: Vec<Point<Pixels>>,
+    /// The run went this way.
+    pub taken: bool,
+    /// The run went this way, but the workflow has no such route.
+    pub dashed: bool,
+    pub when: Option<String>,
+    /// A rerun loop's label: `feedback` or `retry`.
+    pub label: Option<&'static str>,
+}
+
+/// A stage box at 1.0 scale.
+const BOX_W: f32 = 100.0;
+const BOX_H: f32 = 44.0;
+const COL_GAP: f32 = 50.0;
+const ROW_GAP: f32 = 30.0;
+/// Below this the boxes are too small to read: the graph scrolls instead.
+const MIN_SCALE: f32 = 0.8;
+/// Room around the whole graph.
+const PAD: f32 = 10.0;
+/// How far a self-loop rises above its box.
+const LOOP_RISE: f32 = 16.0;
+/// Room between the boxes and the first route stacked below them.
+const BELOW_GAP: f32 = 12.0;
+/// The spacing of routes stacked above or below the boxes.
+const LANE: f32 = 12.0;
+/// Line segments per curve.
+const SAMPLES: usize = 16;
+
+/// How a route is drawn.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Shape {
+    /// To the next column: a curve from side to side.
+    Adjacent,
+    /// Skipping columns: under every box, in lane `n`.
+    Below(usize),
+    /// Back up the graph: over every box, in lane `n`.
+    Above(usize),
+    /// A stage to itself: an arc on top of its box.
+    Loop,
+}
+
+/// One route to draw, before it has a path.
+struct Planned {
+    from: String,
+    to: String,
+    taken: bool,
+    dashed: bool,
+    when: Option<String>,
+    label: Option<&'static str>,
+}
+
+/// The graph of `l` with `taken` (the run's path, as `Run::path` pairs)
+/// marked, fitted to `width`: scaled down to fit but not below
+/// [`MIN_SCALE`], never up. A taken pair the layout has no route for is
+/// drawn dashed; one naming a stage with no box is left out.
+pub(crate) fn graph_geometry(l: &Layout, taken: &[(String, String)], width: Pixels) -> GraphGeometry {
+    let cell = |stage: &str| {
+        l.nodes
+            .iter()
+            .find(|n| n.stage == stage)
+            .map(|n| (n.column, n.row))
+    };
+    let is_taken = |from: &str, to: &str| taken.iter().any(|(a, b)| a == from && b == to);
+
+    let mut planned: Vec<Planned> = Vec::new();
+    for e in &l.edges {
+        if cell(&e.from).is_none() || cell(&e.to).is_none() {
+            continue;
+        }
+        planned.push(Planned {
+            from: e.from.clone(),
+            to: e.to.clone(),
+            taken: is_taken(&e.from, &e.to),
+            dashed: false,
+            when: e.when.clone(),
+            label: e.rerun.map(|r| match r {
+                Rerun::Feedback => "feedback",
+                Rerun::Retry => "retry",
+            }),
+        });
+    }
+    for (from, to) in taken {
+        let known = planned.iter().any(|p| &p.from == from && &p.to == to);
+        if known || cell(from).is_none() || cell(to).is_none() {
+            continue;
+        }
+        planned.push(Planned {
+            from: from.clone(),
+            to: to.clone(),
+            taken: true,
+            dashed: true,
+            when: None,
+            label: None,
+        });
+    }
+
+    // Shapes, with a lane each for the routes that go round the boxes.
+    let (mut below, mut above) = (0, 0);
+    let shapes: Vec<Shape> = planned
+        .iter()
+        .map(|p| {
+            let (from_col, _) = cell(&p.from).expect("planned routes have boxes");
+            let (to_col, _) = cell(&p.to).expect("planned routes have boxes");
+            if p.from == p.to {
+                Shape::Loop
+            } else if to_col == from_col + 1 {
+                Shape::Adjacent
+            } else if to_col > from_col {
+                below += 1;
+                Shape::Below(below - 1)
+            } else {
+                above += 1;
+                Shape::Above(above - 1)
+            }
+        })
+        .collect();
+    let loop_room = if shapes.iter().any(|s| matches!(s, Shape::Loop | Shape::Above(_))) {
+        LOOP_RISE + 6.0
+    } else {
+        0.0
+    };
+
+    // The frame at 1.0 scale.
+    let columns = l.columns.max(1) as f32;
+    let rows = l.rows.max(1) as f32;
+    let top = PAD + loop_room + above as f32 * LANE;
+    let boxes_bottom = top + rows * BOX_H + (rows - 1.0) * ROW_GAP;
+    let natural_w = 2.0 * PAD + columns * BOX_W + (columns - 1.0) * COL_GAP;
+    let s = (f32::from(width) / natural_w).clamp(MIN_SCALE, 1.0);
+
+    let origin = |stage: &str| {
+        let (col, row) = cell(stage).expect("every node has a cell");
+        (
+            PAD + col as f32 * (BOX_W + COL_GAP),
+            top + row as f32 * (BOX_H + ROW_GAP),
+        )
+    };
+    let boxes = l
+        .nodes
+        .iter()
+        .map(|n| {
+            let (x, y) = origin(&n.stage);
+            (
+                n.stage.clone(),
+                Bounds::new(point(px(x * s), px(y * s)), size(px(BOX_W * s), px(BOX_H * s))),
+            )
+        })
+        .collect();
+
+    let edges = planned
+        .into_iter()
+        .zip(shapes)
+        .map(|(p, shape)| {
+            let (fx, fy) = origin(&p.from);
+            let (tx, ty) = origin(&p.to);
+            let curve = match shape {
+                Shape::Adjacent => {
+                    let a = (fx + BOX_W, fy + BOX_H / 2.0);
+                    let d = (tx, ty + BOX_H / 2.0);
+                    let mid = (d.0 - a.0) / 2.0;
+                    cubic(a, (a.0 + mid, a.1), (d.0 - mid, d.1), d)
+                }
+                Shape::Below(lane) => {
+                    let apex = boxes_bottom + BELOW_GAP + lane as f32 * LANE;
+                    // Deeper lanes leave and arrive further out, so routes
+                    // sharing a box nest instead of crossing.
+                    let shift = (lane as f32 * 8.0).min(BOX_W / 2.0 - 6.0);
+                    let a = (fx + BOX_W / 2.0 - shift, fy + BOX_H);
+                    let d = (tx + BOX_W / 2.0 + shift, ty + BOX_H);
+                    round_trip(a, d, apex)
+                }
+                Shape::Above(lane) => {
+                    let apex = top - loop_room - (lane as f32 + 0.5) * LANE;
+                    let a = (fx + BOX_W * 0.2, fy);
+                    let d = (tx + BOX_W * 0.8, ty);
+                    round_trip(a, d, apex)
+                }
+                Shape::Loop => {
+                    let a = (fx + BOX_W * 0.35, fy);
+                    let d = (fx + BOX_W * 0.65, fy);
+                    round_trip(a, d, fy - LOOP_RISE)
+                }
+            };
+            EdgePath {
+                from: p.from,
+                to: p.to,
+                points: curve
+                    .into_iter()
+                    .map(|(x, y)| point(px(x * s), px(y * s)))
+                    .collect(),
+                taken: p.taken,
+                dashed: p.dashed,
+                when: p.when,
+                label: p.label,
+            }
+        })
+        .collect();
+    GraphGeometry { boxes, edges }
+}
+
+/// A cubic Bézier from `a` to `d` as [`SAMPLES`] line segments.
+fn cubic(a: (f32, f32), b: (f32, f32), c: (f32, f32), d: (f32, f32)) -> Vec<(f32, f32)> {
+    (0..=SAMPLES)
+        .map(|i| {
+            let t = i as f32 / SAMPLES as f32;
+            let u = 1.0 - t;
+            let (w0, w1, w2, w3) = (u * u * u, 3.0 * u * u * t, 3.0 * u * t * t, t * t * t);
+            (
+                w0 * a.0 + w1 * b.0 + w2 * c.0 + w3 * d.0,
+                w0 * a.1 + w1 * b.1 + w2 * c.1 + w3 * d.1,
+            )
+        })
+        .collect()
+}
+
+/// A curve leaving `a` and arriving at `d` vertically, out to `apex` (a
+/// height) and back: above both ends when `apex` is smaller, else below.
+/// With the ends level it reaches `apex` halfway.
+fn round_trip(a: (f32, f32), d: (f32, f32), apex: f32) -> Vec<(f32, f32)> {
+    let reach = |y: f32| y + (apex - y) * 4.0 / 3.0;
+    cubic(a, (a.0, reach(a.1)), (d.0, reach(d.1)), d)
+}
+
+impl GraphGeometry {
+    /// The room the boxes and routes take, with a margin.
+    pub(crate) fn size(&self) -> Size<Pixels> {
+        let pad = px(PAD * self.scale());
+        let corners = self
+            .boxes
+            .iter()
+            .map(|(_, b)| b.bottom_right())
+            .chain(self.edges.iter().flat_map(|e| e.points.iter().copied()));
+        let (mut w, mut h) = (px(0.0), px(0.0));
+        for p in corners {
+            w = w.max(p.x);
+            h = h.max(p.y);
+        }
+        size(w + pad, h + pad)
+    }
+
+    /// The scale the graph is drawn at: 1.0, or less to fit.
+    pub(crate) fn scale(&self) -> f32 {
+        self.boxes
+            .first()
+            .map_or(1.0, |(_, b)| f32::from(b.size.width) / BOX_W)
+    }
+}
+
+impl EdgePath {
+    /// A point halfway along the route, where its hover target sits.
+    pub(crate) fn midpoint(&self) -> Point<Pixels> {
+        self.points
+            .get(self.points.len() / 2)
+            .copied()
+            .unwrap_or_default()
+    }
+
+    /// Where a loop's label goes: just right of the top of its arc.
+    pub(crate) fn label_origin(&self, scale: f32) -> Point<Pixels> {
+        let right = self.points.iter().map(|p| p.x).fold(px(0.0), Pixels::max);
+        let top = self.points.iter().map(|p| p.y).fold(px(f32::MAX), Pixels::min);
+        point(right + px(3.0 * scale), top - px(6.0 * scale))
+    }
+}
+
+/// `l` with a box for each of `visited` it lacks, in one more column: a
+/// stage a run went through that its workflow no longer has.
+pub(crate) fn with_loose_stages<'a>(
+    mut l: Layout,
+    visited: impl IntoIterator<Item = &'a str>,
+) -> Layout {
+    let column = l.columns;
+    let mut row = 0;
+    for stage in visited {
+        if l.nodes.iter().any(|n| n.stage == stage) {
+            continue;
+        }
+        l.nodes.push(NodePos {
+            stage: stage.to_string(),
+            column,
+            row,
+        });
+        row += 1;
+    }
+    if row > 0 {
+        l.columns += 1;
+        l.rows = l.rows.max(row);
+    }
+    l
+}
+
+/// Stroke every route of `edges` (positioned from `origin`, the graph's
+/// top-left in the window) with its arrowhead: `taken` routes in
+/// `taken_color` over the rest in `idle_color`.
+pub(crate) fn paint_edges(
+    edges: &[EdgePath],
+    origin: Point<Pixels>,
+    scale: f32,
+    taken_color: Rgba,
+    idle_color: Rgba,
+    window: &mut Window,
+) {
+    let (idle, taken): (Vec<&EdgePath>, Vec<&EdgePath>) = edges.iter().partition(|e| !e.taken);
+    for e in idle.into_iter().chain(taken) {
+        let color = if e.taken { taken_color } else { idle_color };
+        let width = if e.taken { 2.0 } else { 1.3 } * scale;
+        let Some((last, rest)) = e.points.split_last() else {
+            continue;
+        };
+        let Some(first) = rest.first() else {
+            continue;
+        };
+        let mut line = PathBuilder::stroke(px(width));
+        if e.dashed {
+            line = line.dash_array(&[px(4.0 * scale), px(3.0 * scale)]);
+        }
+        line.move_to(origin + *first);
+        for p in &rest[1..] {
+            line.line_to(origin + *p);
+        }
+        line.line_to(origin + *last);
+        if let Ok(path) = line.build() {
+            window.paint_path(path, color);
+        }
+        let before = rest.last().copied().unwrap_or(*first);
+        if let Ok(path) = arrowhead(origin + before, origin + *last, 6.0 * scale).build() {
+            window.paint_path(path, color);
+        }
+    }
+}
+
+/// A filled triangle with its tip at `tip`, pointing from `from`.
+fn arrowhead(from: Point<Pixels>, tip: Point<Pixels>, len: f32) -> PathBuilder {
+    let (dx, dy) = (f32::from(tip.x - from.x), f32::from(tip.y - from.y));
+    let norm = (dx * dx + dy * dy).sqrt().max(f32::EPSILON);
+    let (ux, uy) = (dx / norm, dy / norm);
+    let base = (f32::from(tip.x) - ux * len, f32::from(tip.y) - uy * len);
+    let half = len * 0.5;
+    let mut b = PathBuilder::fill();
+    b.move_to(tip);
+    b.line_to(point(px(base.0 - uy * half), px(base.1 + ux * half)));
+    b.line_to(point(px(base.0 + uy * half), px(base.1 - ux * half)));
+    b.close();
+    b
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use ::factory::{Blueprint, layout, reruns_for};
+
+    fn pair(a: &str, b: &str) -> (String, String) {
+        (a.to_string(), b.to_string())
+    }
+
+    fn builtin_layout() -> Layout {
+        let bp = Blueprint::builtin();
+        layout(&bp, &reruns_for(&bp, None))
+    }
+
+    fn edge<'a>(g: &'a GraphGeometry, from: &str, to: &str) -> &'a EdgePath {
+        g.edges
+            .iter()
+            .find(|e| e.from == from && e.to == to)
+            .unwrap_or_else(|| panic!("no edge {from} → {to}"))
+    }
+
+    #[test]
+    fn default_graph_fits_and_marks_the_taken_path() {
+        let taken = [
+            pair("triage", "spec"),
+            pair("spec", "implement"),
+            pair("implement", "handoff"),
+        ];
+        let g = graph_geometry(&builtin_layout(), &taken, px(700.0));
+        let names: Vec<&str> = g.boxes.iter().map(|(n, _)| n.as_str()).collect();
+        assert_eq!(names, ["triage", "spec", "implement", "handoff"]);
+        for w in g.boxes.windows(2) {
+            assert!(w[0].1.right() < w[1].1.left(), "left to right");
+            assert_eq!(w[0].1.top(), w[1].1.top(), "one row");
+        }
+        assert!(edge(&g, "triage", "spec").taken);
+        let skip = edge(&g, "triage", "handoff");
+        assert!(!skip.taken && !skip.dashed);
+        let lowest_box = g.boxes.iter().map(|(_, b)| b.bottom()).max().unwrap();
+        let n = skip.points.len();
+        assert!(n > 2);
+        assert!(
+            skip.points[1..n - 1].iter().all(|p| p.y > lowest_box),
+            "a route skipping columns passes below every box"
+        );
+        let size = g.size();
+        assert!(size.width <= px(700.0));
+        assert!(g.boxes.iter().all(|(_, b)| b.right() <= size.width));
+    }
+
+    #[test]
+    fn a_narrow_graph_stops_shrinking_at_0_8() {
+        let g = graph_geometry(&builtin_layout(), &[], px(200.0));
+        assert_eq!(g.boxes[0].1.size.width, px(80.0));
+        assert!(g.size().width > px(200.0), "it scrolls instead");
+        assert!((g.scale() - 0.8).abs() < 1e-6);
+    }
+
+    #[test]
+    fn an_off_blueprint_step_is_dashed() {
+        let taken = [
+            pair("triage", "implement"),
+            pair("implement", "triage"),
+        ];
+        let g = graph_geometry(&builtin_layout(), &taken, px(700.0));
+        let dashed: Vec<&EdgePath> = g.edges.iter().filter(|e| e.dashed).collect();
+        assert_eq!(dashed.len(), 1);
+        assert_eq!((dashed[0].from.as_str(), dashed[0].to.as_str()), ("implement", "triage"));
+        assert!(dashed[0].taken);
+        assert!(edge(&g, "triage", "implement").taken);
+        assert!(!edge(&g, "triage", "implement").dashed);
+        // It points back, so it routes above the boxes.
+        let top = g.boxes.iter().map(|(_, b)| b.top()).min().unwrap();
+        let n = dashed[0].points.len();
+        assert!(dashed[0].points[1..n - 1].iter().all(|p| p.y < top));
+    }
+
+    #[test]
+    fn feedback_loop_is_labelled() {
+        let g = graph_geometry(&builtin_layout(), &[pair("spec", "spec")], px(700.0));
+        let lp = edge(&g, "spec", "spec");
+        assert_eq!(lp.label, Some("feedback"));
+        assert!(lp.taken && !lp.dashed);
+        let spec = g.boxes.iter().find(|(n, _)| n == "spec").unwrap().1;
+        assert!(lp.points.iter().all(|p| p.y <= spec.top()), "an arc on top of the box");
+        assert!(lp.points.iter().any(|p| p.y < spec.top()));
+    }
+
+    #[test]
+    fn a_step_to_a_stage_with_no_box_is_left_out() {
+        let g = graph_geometry(&builtin_layout(), &[pair("triage", "review")], px(700.0));
+        assert!(g.edges.iter().all(|e| e.to != "review"));
+        assert!(g.edges.iter().all(|e| !e.dashed));
+    }
+
+    #[test]
+    fn loose_stages_get_a_last_column() {
+        let l = with_loose_stages(builtin_layout(), ["triage", "review"]);
+        let review = l.nodes.iter().find(|n| n.stage == "review").unwrap();
+        assert_eq!(review.column, 4);
+        assert_eq!(l.columns, 5);
+        assert_eq!(l.nodes.iter().filter(|n| n.stage == "triage").count(), 1);
+        let g = graph_geometry(&l, &[pair("triage", "review")], px(900.0));
+        assert!(edge(&g, "triage", "review").dashed);
+    }
+
+    #[test]
+    fn edges_with_a_when_get_a_hover_point_on_their_path() {
+        let g = graph_geometry(&builtin_layout(), &[], px(700.0));
+        let e = edge(&g, "triage", "spec");
+        assert!(e.when.is_some());
+        let m = e.midpoint();
+        assert!(e.points.contains(&m));
+    }
+}

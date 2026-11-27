@@ -17,6 +17,7 @@ Unreleased is empty.
 - Factory runs (preview): tick "Run as factory" in New Task to triage, implement and open a draft PR on their own.
 - Answer a factory agent's question and it carries on in the same session.
 - A Factory entry in the sidebar opens a view of every factory run.
+- The Factory view draws each run's workflow, the path it took, and every stage's attempts, prompt, inputs and result.
 
 ### Changed
 

@@ -4,12 +4,10 @@
 
 use std::path::Path;
 
-use ::factory::{Run, RunState, StageResult};
+use ::factory::{Run, RunState, StageAttempt, StageResult};
 
 use super::factory::{one_line, run_stage};
 
-// Read once the Factory view's stand-in panes give way to the full ones.
-#[allow(dead_code)]
 /// One run on the board with the task it belongs to.
 #[derive(Debug, Clone)]
 pub(crate) struct BoardEntry {
@@ -58,6 +56,17 @@ pub(crate) enum Group {
     Done,
 }
 
+/// A group's header in the run list: `NEEDS YOU (2)`.
+pub(crate) fn group_header(group: Group, rows: usize) -> String {
+    let name = match group {
+        Group::NeedsYou => "NEEDS YOU",
+        Group::Running => "RUNNING",
+        Group::Failed => "FAILED",
+        Group::Done => "DONE",
+    };
+    format!("{name} ({rows})")
+}
+
 pub(crate) fn group_of(run: &Run) -> Group {
     match run.state {
         RunState::AwaitingApproval { .. } | RunState::NeedsYou { .. } => Group::NeedsYou,
@@ -103,7 +112,7 @@ pub(crate) fn pr_number(url: &str) -> Option<u64> {
         .ok()
 }
 
-fn elapsed_text(secs: u64) -> String {
+pub(crate) fn elapsed_text(secs: u64) -> String {
     match secs {
         0..=59 => format!("{secs}s"),
         60..=3599 => format!("{}m", secs / 60),
@@ -136,8 +145,6 @@ pub(crate) fn row_line(run: &Run, now_secs: u64) -> String {
     }
 }
 
-// Read once the Factory view's stand-in panes give way to the full ones.
-#[allow(dead_code)]
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum RowAction {
     None,
@@ -146,8 +153,6 @@ pub(crate) enum RowAction {
     Answer,
 }
 
-// Read once the Factory view's stand-in panes give way to the full ones.
-#[allow(dead_code)]
 /// The row's one action. `held`: this instance holds the run's lease, or
 /// the run is not loaded here (acting on it then goes through
 /// `factory_load_run`, which refuses when another instance holds it).
@@ -163,8 +168,6 @@ pub(crate) fn row_action(run: &Run, held: bool, newest: bool) -> RowAction {
     }
 }
 
-// Read once the Factory view's stand-in panes give way to the full ones.
-#[allow(dead_code)]
 /// `stamp` (epoch seconds) as local `HH:MM`, with the date in front when it
 /// is not the same local day as `now_secs`. An unparsable stamp comes back
 /// unchanged.
@@ -233,8 +236,6 @@ pub(crate) fn local_offset_secs() -> i32 {
     chrono::Local::now().offset().local_minus_utc()
 }
 
-// Read once the Factory view's stand-in panes give way to the full ones.
-#[allow(dead_code)]
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum CurrentTone {
     Running,
@@ -242,8 +243,6 @@ pub(crate) enum CurrentTone {
     Failed,
 }
 
-// Read once the Factory view's stand-in panes give way to the full ones.
-#[allow(dead_code)]
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum StageMark {
     NotReached,
@@ -251,8 +250,6 @@ pub(crate) enum StageMark {
     Current(CurrentTone),
 }
 
-// Read once the Factory view's stand-in panes give way to the full ones.
-#[allow(dead_code)]
 pub(crate) fn stage_mark(run: &Run, stage: &str) -> StageMark {
     let tone = match &run.state {
         RunState::Running { .. } => Some(CurrentTone::Running),
@@ -272,8 +269,6 @@ pub(crate) fn stage_mark(run: &Run, stage: &str) -> StageMark {
     }
 }
 
-// Read once the Factory view's stand-in panes give way to the full ones.
-#[allow(dead_code)]
 /// What attempt `index` came to, in one line.
 pub(crate) fn attempt_outcome(run: &Run, index: usize) -> String {
     let Some(attempt) = run.attempts.get(index) else {
@@ -294,6 +289,81 @@ pub(crate) fn attempt_outcome(run: &Run, index: usize) -> String {
             RunState::Running { .. } if index + 1 == run.attempts.len() => "running".to_string(),
             _ => "stopped".to_string(),
         },
+    }
+}
+
+/// How many times the run attempted `stage`.
+pub(crate) fn stage_attempts(run: &Run, stage: &str) -> usize {
+    run.attempts.iter().filter(|a| a.stage == stage).count()
+}
+
+/// A graph box's status line for `stage`, whose worker is `agent`:
+/// `✓ Codex · 1m`, `● running`, `⏸ needs approval`, `⏸ needs you`,
+/// `failed` or `not reached`.
+pub(crate) fn stage_status(run: &Run, stage: &str, agent: &str) -> String {
+    match stage_mark(run, stage) {
+        StageMark::Current(CurrentTone::Running) => "● running".to_string(),
+        StageMark::Current(CurrentTone::Waiting) => match run.state {
+            RunState::AwaitingApproval { .. } => "⏸ needs approval".to_string(),
+            _ => "⏸ needs you".to_string(),
+        },
+        StageMark::Current(CurrentTone::Failed) => "failed".to_string(),
+        StageMark::NotReached => "not reached".to_string(),
+        StageMark::Visited => {
+            let took = run
+                .attempts
+                .iter()
+                .rev()
+                .find(|a| a.stage == stage)
+                .and_then(|a| {
+                    let end = a.finished_at.as_deref()?.parse::<u64>().ok()?;
+                    end.checked_sub(a.started_at.parse::<u64>().ok()?)
+                });
+            match took {
+                Some(secs) => format!("✓ {agent} · {}", elapsed_text(secs)),
+                None => format!("✓ {agent}"),
+            }
+        }
+    }
+}
+
+/// An attempt's inputs for the stage record: each name, then its text.
+pub(crate) fn inputs_text(attempt: &StageAttempt) -> String {
+    if attempt.inputs.is_empty() {
+        return "no inputs".to_string();
+    }
+    attempt
+        .inputs
+        .iter()
+        .map(|(name, text)| format!("{name}:\n{}", text.trim_end()))
+        .collect::<Vec<_>>()
+        .join("\n\n")
+}
+
+/// What attempt `index` returned, for the stage record: its outputs as
+/// `name: value` and the stage it proposed, the question, or the failure.
+pub(crate) fn result_text(run: &Run, index: usize) -> String {
+    let Some(attempt) = run.attempts.get(index) else {
+        return String::new();
+    };
+    match &attempt.result {
+        Some(StageResult::Done { next, outputs }) => {
+            let mut lines: Vec<String> = outputs
+                .iter()
+                .map(|(name, v)| format!("{name}: {}", ::factory::value_text(v)))
+                .collect();
+            if let Some(next) = next {
+                lines.push(format!("next: {next}"));
+            }
+            if lines.is_empty() {
+                "done".to_string()
+            } else {
+                lines.join("\n")
+            }
+        }
+        Some(StageResult::Ask { question }) => format!("question: {question}"),
+        Some(StageResult::Fail { reason }) => format!("failed: {reason}"),
+        None => format!("no result ({})", attempt_outcome(run, index)),
     }
 }
 
@@ -696,6 +766,61 @@ mod tests {
     fn stage_tab_titles() {
         assert_eq!(stage_tab_title("triage", "Codex", false), "triage · Codex");
         assert_eq!(stage_tab_title("triage", "Codex", true), "✓ triage · Codex");
+    }
+
+    #[test]
+    fn group_headers_count_their_rows() {
+        assert_eq!(group_header(Group::NeedsYou, 2), "NEEDS YOU (2)");
+        assert_eq!(group_header(Group::Done, 1), "DONE (1)");
+    }
+
+    #[test]
+    fn stage_status_lines() {
+        let mut r = run("r", "1", RunState::AwaitingApproval { stage: "spec".into() });
+        let mut triage = attempt("triage", "1000", done("spec", &[]));
+        triage.finished_at = Some("1100".into());
+        r.attempts.push(triage);
+        r.attempts.push(attempt("spec", "1100", done("implement", &[])));
+        assert_eq!(stage_status(&r, "triage", "Codex"), "✓ Codex · 1m");
+        assert_eq!(stage_status(&r, "spec", "Codex"), "⏸ needs approval");
+        assert_eq!(stage_status(&r, "implement", "Codex"), "not reached");
+        r.state = RunState::NeedsYou {
+            stage: "spec".into(),
+            question: "q".into(),
+        };
+        assert_eq!(stage_status(&r, "spec", "Codex"), "⏸ needs you");
+        r.state = running("spec");
+        assert_eq!(stage_status(&r, "spec", "Codex"), "● running");
+        r.state = RunState::Failed {
+            stage: "spec".into(),
+            reason: "x".into(),
+        };
+        assert_eq!(stage_status(&r, "spec", "Codex"), "failed");
+        r.state = RunState::Completed;
+        assert_eq!(stage_status(&r, "spec", "app"), "✓ app");
+        assert_eq!(stage_attempts(&r, "spec"), 1);
+        r.attempts.push(attempt("spec", "1200", None));
+        assert_eq!(stage_attempts(&r, "spec"), 2);
+    }
+
+    #[test]
+    fn record_texts() {
+        let mut a = attempt("spec", "1", done("implement", &[("spec_path", "docs/s.md")]));
+        assert_eq!(inputs_text(&a), "no inputs");
+        a.inputs.insert("request".into(), "Add billing\n".into());
+        a.inputs.insert("note".into(), "Shorter".into());
+        assert_eq!(inputs_text(&a), "note:\nShorter\n\nrequest:\nAdd billing");
+        let mut r = run("r", "1", running("spec"));
+        r.attempts.push(a);
+        r.attempts.push(attempt(
+            "spec",
+            "2",
+            Some(StageResult::Ask { question: "Which plan?".into() }),
+        ));
+        r.attempts.push(attempt("spec", "3", None));
+        assert_eq!(result_text(&r, 0), "spec_path: docs/s.md\nnext: implement");
+        assert_eq!(result_text(&r, 1), "question: Which plan?");
+        assert_eq!(result_text(&r, 2), "no result (running)");
     }
 
     #[test]
