@@ -2202,8 +2202,6 @@ impl HarnessWorkspace {
 
     /// How long run `run_id`'s stage agent has sat idle with no result, for
     /// a run this instance drives; `None` when it is not idle.
-    // The stage record's activity line, built in a later task, calls this.
-    #[allow(dead_code)]
     pub(crate) fn factory_quiet_for(&self, run_id: &str) -> Option<Duration> {
         self.factory
             .runs

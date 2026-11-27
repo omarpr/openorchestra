@@ -17,7 +17,7 @@ Unreleased is empty.
 - Factory runs (preview): tick "Run as factory" in New Task to triage, implement and open a draft PR on their own, following the built-in Request to PR workflow.
 - Each factory run keeps the workflow it started with, even if you edit your blueprint while it runs.
 - Answer a factory agent's question and it carries on in the same session.
-- The Factory view, from the sidebar's Factory entry: every run with its request, repo, task and how long it has run, with its controls in the header, its workflow drawn with the path it took and what each stage does, every attempt's prompt, inputs and result, and whether a stage's agent is working, quiet or paused.
+- The Factory view, from the sidebar's Factory entry: every run with its request, repo, task and how long it has run, with its controls in the header, each run's progress, its workflow drawn with the path it took and what each stage does, every attempt's prompt, inputs and result, and whether a stage's agent is working, quiet or paused.
 - Choose which factory stages wait for your approval when you start a run; a stage waiting for it says what to review, and a spec lists its open questions with options and a recommendation.
 - Factory stage tabs are named for their agent and stage, finished ones are ticked, and task rows show a run's stages.
 - Stop, pause, resume or nudge a factory run from the Factory view: Stop ends it (Retry restarts the stage), Pause interrupts the agent, Resume and Nudge tell it to carry on.

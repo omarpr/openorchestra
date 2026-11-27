@@ -675,7 +675,6 @@ pub(crate) fn stage_status(run: &Run, stage: &str, now_secs: u64) -> String {
 /// An attempt's times for the stage record: `started 11:34pm · 5h 24m so
 /// far` while it runs, `11:34pm → 4:58am · 5h 24m` once finished (the
 /// duration is left off when a stamp does not read).
-#[allow(dead_code)] // used by the redesigned Factory view (a later task); drop then
 pub(crate) fn attempt_times(a: &StageAttempt, now_secs: u64, offset_secs: i32) -> String {
     let start = display_stamp(&a.started_at, now_secs, offset_secs);
     let started = a.started_at.trim().parse::<u64>().ok();
@@ -710,7 +709,6 @@ pub(crate) fn quiet_count(n: u32, what: &str) -> (String, bool) {
 }
 
 /// What a running stage's agent is doing.
-#[allow(dead_code)] // used by the redesigned Factory view (a later task); drop then
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum Activity {
     Working,
@@ -723,7 +721,6 @@ pub(crate) enum Activity {
 
 /// The agent's activity while `run` is running (`quiet_for`: how long its
 /// pane has been idle, `None` when it is not); `None` otherwise.
-#[allow(dead_code)] // used by the redesigned Factory view (a later task); drop then
 pub(crate) fn activity(run: &Run, quiet_for: Option<Duration>) -> Option<Activity> {
     if !matches!(run.state, RunState::Running { .. }) {
         return None;
@@ -739,7 +736,6 @@ pub(crate) fn activity(run: &Run, quiet_for: Option<Duration>) -> Option<Activit
 }
 
 /// [`Activity`] in words.
-#[allow(dead_code)] // used by the redesigned Factory view (a later task); drop then
 pub(crate) fn activity_text(a: Activity) -> String {
     match a {
         Activity::Working => "Agent working".to_string(),

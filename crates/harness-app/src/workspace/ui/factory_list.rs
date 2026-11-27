@@ -8,8 +8,8 @@ use super::super::*;
 use super::factory_view::{FactoryView, RETRY_TIP, fv_button, now_secs};
 use crate::workspace::factory::triage_answer;
 use crate::workspace::factory_board::{
-    BoardEntry, Group, RowAction, display_stamp, elapsed_text, group_header, group_of, grouped,
-    local_offset_secs, pr_number, pr_url, row_line,
+    BoardEntry, CurrentTone, Group, RowAction, StageMark, chip_marks, display_stamp, elapsed_text,
+    group_header, group_of, grouped, local_offset_secs, pr_number, pr_url, progress_label, row_line,
 };
 
 /// A row's state dot.
@@ -39,15 +39,16 @@ pub(super) fn group_label(group: Group) -> &'static str {
     }
 }
 
-/// A row's time: how long the run has been going while it runs, else when
-/// its last attempt finished (when it started, if that attempt has not).
+/// A row's time: how long the run has been going (`7h 12m total`) while it
+/// is active, else when its last attempt finished (when it started, if that
+/// attempt has not).
 fn row_time(run: &Run, now_secs: u64, offset_secs: i32) -> String {
-    if matches!(run.state, RunState::Running { .. }) {
+    if run.is_active() {
         return run
             .created_at
             .trim()
             .parse::<u64>()
-            .map(|s| elapsed_text(now_secs.saturating_sub(s)))
+            .map(|s| format!("{} total", elapsed_text(now_secs.saturating_sub(s))))
             .unwrap_or_default();
     }
     let stamp = run
@@ -58,11 +59,15 @@ fn row_time(run: &Run, now_secs: u64, offset_secs: i32) -> String {
     display_stamp(stamp, now_secs, offset_secs)
 }
 
-/// A list row's one line: [`row_line`], but a running run's names its
-/// stage alone, since the row's time is beside it.
+/// A list row's one line: [`row_line`], but a running run's shows its
+/// progress (`implement · 3 of 4`), or its stage alone when the workflow
+/// is not known, since the row's time is beside it.
 fn list_row_line(bp: Option<&::factory::Blueprint>, run: &Run, now_secs: u64) -> String {
     match &run.state {
-        RunState::Running { stage } => stage.clone(),
+        RunState::Running { stage } => bp
+            .map(|bp| progress_label(bp, run))
+            .filter(|label| !label.is_empty())
+            .unwrap_or_else(|| stage.clone()),
         _ => row_line(bp, run, now_secs),
     }
 }
@@ -75,11 +80,6 @@ impl HarnessWorkspace {
         hx: &HarnessTheme,
         cx: &mut Context<Self>,
     ) -> AnyElement {
-        let running = self
-            .factory_board
-            .iter()
-            .filter(|e| group_of(&e.run) == Group::Running)
-            .count();
         let (now, offset) = (now_secs(), local_offset_secs());
         let mut list = div()
             .id("factory-list")
@@ -125,15 +125,7 @@ impl HarnessWorkspace {
                             .font_weight(gpui::FontWeight::SEMIBOLD)
                             .text_color(hx.tx1)
                             .child("FACTORY"),
-                    )
-                    .when(running > 0, |d| {
-                        d.child(
-                            div()
-                                .text_xs()
-                                .text_color(hx.tx2)
-                                .child(format!("{running} running")),
-                        )
-                    }),
+                    ),
             )
             .child(list)
             .into_any_element()
@@ -238,6 +230,26 @@ impl HarnessWorkspace {
                 }),
             )),
         };
+        // While the run is active, a bar of one segment per stage.
+        let bar = bp.filter(|_| e.run.is_active()).map(|bp| {
+            let segments = chip_marks(bp, &e.run).into_iter().map(|(_, mark)| {
+                let fill = match mark {
+                    StageMark::Visited => hx.green,
+                    StageMark::Current(CurrentTone::Running) => hx.accent,
+                    StageMark::Current(CurrentTone::Waiting) => hx.amber,
+                    StageMark::Current(CurrentTone::Failed) => hx.red,
+                    StageMark::NotReached => hx.border2,
+                };
+                div().flex_1().h_full().rounded_full().bg(fill)
+            });
+            div()
+                .flex()
+                .flex_none()
+                .gap(px(3.0))
+                .h(px(4.0))
+                .ml(indent)
+                .children(segments)
+        });
         let choose_id = run_id.clone();
         // Hover over the selected row keeps an accent fill: a neutral one
         // would hide the selection just after a click (see `row_hover_bg`).
@@ -300,6 +312,7 @@ impl HarnessWorkspace {
                             .child(row_time(&e.run, now, offset)),
                     ),
             )
+            .children(bar)
             .child(
                 div()
                     .flex()
@@ -381,7 +394,25 @@ mod tests {
     fn a_running_row_shows_how_long_the_run_has_gone() {
         let started = (NOW - 125).to_string();
         let r = run(&started, RunState::Running { stage: "spec".into() }, &[None]);
-        assert_eq!(row_time(&r, NOW, 0), "2m");
+        assert_eq!(row_time(&r, NOW, 0), "2m total");
+    }
+
+    #[test]
+    fn a_waiting_row_reads_total_too() {
+        let started = (NOW - 3600).to_string();
+        let approval = run(&started, RunState::AwaitingApproval { stage: "spec".into() }, &[None]);
+        assert_eq!(row_time(&approval, NOW, 0), "1h 0m total");
+        let asking = RunState::NeedsYou { stage: "spec".into(), question: "q".into() };
+        assert_eq!(row_time(&run(&started, asking, &[None]), NOW, 0), "1h 0m total");
+    }
+
+    #[test]
+    fn a_running_row_line_has_its_progress() {
+        let bp = ::factory::Blueprint::builtin();
+        let started = (NOW - 7 * 3600 - 12 * 60).to_string();
+        let r = run(&started, RunState::Running { stage: "implement".into() }, &[None]);
+        assert_eq!(list_row_line(Some(&bp), &r, NOW), "implement · 3 of 4");
+        assert_eq!(row_time(&r, NOW, 0), "7h 12m total");
     }
 
     #[test]
@@ -399,7 +430,7 @@ mod tests {
         let finished = (NOW - 600).to_string();
         let r = run(
             &(NOW - 3600).to_string(),
-            RunState::AwaitingApproval { stage: "spec".into() },
+            RunState::Failed { stage: "spec".into(), reason: "x".into() },
             &[Some("1"), Some(finished.as_str())],
         );
         assert_eq!(row_time(&r, NOW, 0), display_stamp(&finished, NOW, 0));
@@ -408,11 +439,8 @@ mod tests {
     #[test]
     fn an_unfinished_last_attempt_falls_back_to_the_run_start() {
         let created = (NOW - 3600).to_string();
-        let asking = RunState::NeedsYou {
-            stage: "spec".into(),
-            question: "q".into(),
-        };
-        let r = run(&created, asking, &[None]);
+        let failed = RunState::Failed { stage: "spec".into(), reason: "x".into() };
+        let r = run(&created, failed, &[None]);
         assert_eq!(row_time(&r, NOW, 0), display_stamp(&created, NOW, 0));
         let none = run(&created, RunState::Completed, &[]);
         assert_eq!(row_time(&none, NOW, 0), display_stamp(&created, NOW, 0));

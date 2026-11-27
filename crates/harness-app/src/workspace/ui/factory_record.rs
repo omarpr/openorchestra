@@ -14,8 +14,8 @@ use super::factory_view::{
 };
 use crate::workspace::factory::{run_stage, triage_answer};
 use crate::workspace::factory_board::{
-    BoardEntry, RowAction, attempt_outcome, display_stamp, inputs_text, local_offset_secs,
-    pr_url, quiet_count, result_text, stage_about,
+    Activity, BoardEntry, RowAction, activity, activity_text, attempt_outcome, attempt_times,
+    display_stamp, inputs_text, local_offset_secs, pr_url, quiet_count, result_text, stage_about,
 };
 
 /// The lines an expanded part shows before it scrolls.
@@ -84,6 +84,32 @@ pub(super) fn quiet_button(
             let (hover, text) = (hx.surface_hover, hx.tx0);
             d.cursor_pointer().hover(move |h| h.bg(hover).text_color(text))
         })
+        .child(label)
+}
+
+/// One of an attempt's parts as a tab: its text is quiet, and while its part
+/// is `open` it is `tx0` over a 2 px accent underline. A collapsed one keeps
+/// a clear underline so opening it moves nothing.
+fn part_tab(
+    id: impl Into<gpui::SharedString>,
+    label: &'static str,
+    open: bool,
+    hx: &HarnessTheme,
+) -> gpui::Stateful<gpui::Div> {
+    let (hover, accent) = (hx.tx0, hx.accent);
+    div()
+        .id(id.into())
+        .role(gpui::Role::Button)
+        .aria_label(label)
+        .flex_none()
+        .px_1p5()
+        .py_0p5()
+        .text_xs()
+        .border_b(px(2.0))
+        .border_color(if open { accent } else { gpui::transparent_black().into() })
+        .text_color(if open { hx.tx0 } else { hx.tx1 })
+        .cursor_pointer()
+        .hover(move |h| h.text_color(hover))
         .child(label)
 }
 
@@ -216,11 +242,7 @@ impl HarnessWorkspace {
         let a = &run.attempts[index];
         let (now, offset) = (now_secs(), local_offset_secs());
         let stamp = |s: &str| display_stamp(s, now, offset);
-        let times = format!(
-            "{} → {}",
-            stamp(&a.started_at),
-            a.finished_at.as_deref().map(stamp).unwrap_or_default()
-        );
+        let times = attempt_times(a, now, offset);
         let outcome = attempt_outcome(run, index);
         let outcome_color = if outcome.starts_with("done") {
             hx.green
@@ -250,7 +272,7 @@ impl HarnessWorkspace {
             match open {
                 Some(worktree_id) => {
                     let task_id = e.task_id.clone();
-                    quiet_button(id("tab"), "Tab", true, false, hx)
+                    quiet_button(id("tab"), "Open terminal", true, false, hx)
                         .tooltip(tip("Show this attempt's tab"))
                         .on_click(cx.listener(move |ws, _, window, cx| {
                             ws.open_factory_attempt_tab(&task_id, &worktree_id, tab_id, window, cx)
@@ -261,7 +283,7 @@ impl HarnessWorkspace {
         });
         let toggle = |part: Expand, label: &'static str, cx: &mut Context<Self>| {
             let open = view.expanded.contains_key(&(index, part));
-            quiet_button(id(label), label, true, open, hx)
+            part_tab(id(label), label, open, hx)
                 .aria_expanded(open)
                 .on_click(cx.listener(move |ws, _, window, cx| {
                     ws.toggle_factory_expand(index, part, window, cx)
@@ -301,6 +323,37 @@ impl HarnessWorkspace {
             })
             .child(dot())
             .child(div().text_color(outcome_color).child(outcome));
+        // Under the current attempt of a running run: what its agent is doing.
+        let activity_line = (index + 1 == run.attempts.len())
+            .then(|| activity(run, self.factory_quiet_for(&run.id)))
+            .flatten()
+            .map(|act| {
+                let color = match act {
+                    Activity::Working => hx.tx1,
+                    Activity::Quiet(_) => hx.tx2,
+                    Activity::Overdue(_) | Activity::Paused => hx.amber,
+                };
+                // The pause glyph: two short bars. A plain div with no role or
+                // label adds nothing to the accessibility tree, so it is
+                // decorative.
+                let glyph = (act == Activity::Paused).then(|| {
+                    let bar = || div().w(px(2.0)).h(px(8.0)).rounded_sm().bg(color);
+                    div()
+                        .flex()
+                        .flex_none()
+                        .gap(px(2.0))
+                        .child(bar())
+                        .child(bar())
+                });
+                div()
+                    .flex()
+                    .items_center()
+                    .gap_1p5()
+                    .text_xs()
+                    .text_color(color)
+                    .children(glyph)
+                    .child(activity_text(act))
+            });
         let buttons = div()
             .flex()
             .flex_wrap()
@@ -363,6 +416,7 @@ impl HarnessWorkspace {
             .gap_1()
             .when(!first, |d| d.mt_2().pt_2().border_t_1().border_color(hx.border))
             .child(facts)
+            .children(activity_line)
             .child(buttons)
             .children(exchanges)
             .children(review_answers)
