@@ -15,5 +15,9 @@ short spec that an implementer can build from without guessing.
    - **Validation**: a checklist of what must be true for the work to be
      done. The implementer verifies against it.
 4. Commit the spec file on the current branch. Commit nothing else.
-5. If a decision is too important to assume, finish with `ask` and the
+5. List every decision you could not make yourself in `open_questions`,
+   with its options and your recommendation. If `feedback` starts with
+   "Answers to your open questions:", apply those answers to the spec and
+   drop them from `open_questions`.
+6. If a decision is too important to assume, finish with `ask` and the
    question instead of guessing.

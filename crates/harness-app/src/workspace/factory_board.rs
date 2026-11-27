@@ -4,7 +4,7 @@
 
 use std::path::Path;
 
-use ::factory::{Blueprint, Run, RunState, StageAttempt, StageResult};
+use ::factory::{Blueprint, OpenQuestion, Run, RunState, StageAttempt, StageResult};
 
 use super::factory::{one_line, run_stage};
 
@@ -164,8 +164,23 @@ pub(crate) struct ReviewBrief {
     pub heading: String,
     pub actions: String,
     pub items: Vec<ReviewItem>,
+    /// The stage's open questions, from its `open_questions` output when it
+    /// parses (that output is then left out of `items`).
+    pub questions: Option<Vec<OpenQuestion>>,
     /// When the blueprint moves the run on to the next stage.
     pub moves_on_when: Option<String>,
+}
+
+/// The output a stage hands its open questions in.
+const OPEN_QUESTIONS: &str = "open_questions";
+
+/// Whether every `chosen` answer is given and is that question's
+/// recommendation, so approving takes them all as they are.
+pub(crate) fn answers_match(questions: &[OpenQuestion], chosen: &[Option<String>]) -> bool {
+    questions.len() == chosen.len()
+        && questions.iter().zip(chosen).all(|(q, c)| {
+            matches!((c, &q.recommended), (Some(c), Some(r)) if c == r)
+        })
 }
 
 /// The review brief of `run` while it awaits approval, else `None`. With a
@@ -187,9 +202,14 @@ pub(crate) fn review_brief(
         Some(next) => format!("Approve starts {next}"),
         None => "Approve finishes the run".to_string(),
     };
+    let questions = outputs
+        .and_then(|o| o.get(OPEN_QUESTIONS))
+        .filter(|_| stage.outputs.iter().any(|f| f.name == OPEN_QUESTIONS))
+        .and_then(::factory::parse_open_questions);
     let items = stage
         .outputs
         .iter()
+        .filter(|field| !(field.name == OPEN_QUESTIONS && questions.is_some()))
         .map(|field| {
             let value = outputs
                 .and_then(|o| o.get(&field.name))
@@ -220,6 +240,7 @@ pub(crate) fn review_brief(
             "Review what it produced below. {approve}; Send feedback runs {name} again with your note."
         ),
         items,
+        questions,
         moves_on_when,
     })
 }
@@ -548,6 +569,7 @@ mod tests {
             nudges: 0,
             tab_id: None,
             exchanges: Vec::new(),
+            review_answers: Vec::new(),
         }
     }
 
@@ -1049,7 +1071,10 @@ mod tests {
             "Review what it produced below. Approve starts implement; Send feedback runs spec again with your note."
         );
         let names: Vec<_> = b.items.iter().map(|i| i.name.as_str()).collect();
-        assert_eq!(names, ["spec_path", "decisions"]);
+        // open_questions was not given, so it stays a plain item.
+        assert_eq!(names, ["spec_path", "decisions", "open_questions"]);
+        assert_eq!(b.items[2].value, None);
+        assert_eq!(b.questions, None);
         let declared = &bp.stage("spec").unwrap().outputs;
         assert_eq!(b.items[0].description, declared[0].description);
         assert_eq!(b.items[1].description, declared[1].description);
@@ -1114,6 +1139,53 @@ mod tests {
         let b = review_brief(&Blueprint::builtin(), &r, None).unwrap();
         assert!(b.actions.contains("Approve finishes the run;"));
         assert_eq!(b.moves_on_when, None);
+    }
+
+    #[test]
+    fn review_brief_turns_open_questions_into_cards() {
+        let qs = r#"[{"question":"Which menu?","options":["View","File"],"recommended":"View","why":"It holds toggles"}]"#;
+        let r = waiting_spec(&[("spec_path", "a"), ("decisions", "d"), ("open_questions", qs)]);
+        let b = review_brief(&Blueprint::builtin(), &r, None).unwrap();
+        let questions = b.questions.unwrap();
+        assert_eq!(questions.len(), 1);
+        assert_eq!(questions[0].question, "Which menu?");
+        assert_eq!(questions[0].recommended.as_deref(), Some("View"));
+        let names: Vec<_> = b.items.iter().map(|i| i.name.as_str()).collect();
+        assert_eq!(names, ["spec_path", "decisions"]);
+        // An empty list parses too, and is left out.
+        let r = waiting_spec(&[("spec_path", "a"), ("open_questions", "[]")]);
+        let b = review_brief(&Blueprint::builtin(), &r, None).unwrap();
+        assert_eq!(b.questions, Some(vec![]));
+        assert!(b.items.iter().all(|i| i.name != "open_questions"));
+    }
+
+    #[test]
+    fn a_malformed_open_questions_stays_a_raw_item() {
+        let r = waiting_spec(&[("spec_path", "a"), ("open_questions", "Which menu?")]);
+        let b = review_brief(&Blueprint::builtin(), &r, None).unwrap();
+        assert_eq!(b.questions, None);
+        let item = b.items.iter().find(|i| i.name == "open_questions").unwrap();
+        assert_eq!(item.value.as_deref(), Some("Which menu?"));
+    }
+
+    fn question(recommended: Option<&str>) -> OpenQuestion {
+        OpenQuestion {
+            question: "Which menu?".into(),
+            options: vec!["View".into(), "File".into()],
+            recommended: recommended.map(str::to_string),
+            why: None,
+        }
+    }
+
+    #[test]
+    fn answers_match_only_when_every_answer_is_the_recommendation() {
+        let qs = [question(Some("View"))];
+        assert!(answers_match(&qs, &[Some("View".into())]));
+        assert!(!answers_match(&qs, &[Some("File".into())]));
+        assert!(!answers_match(&qs, &[None]));
+        assert!(!answers_match(&[question(None)], &[Some("x".into())]));
+        assert!(!answers_match(&[question(None)], &[None]));
+        assert!(answers_match(&[], &[]));
     }
 
     #[test]

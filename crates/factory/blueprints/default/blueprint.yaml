@@ -38,6 +38,7 @@ blueprint:
       outputs: |-
         spec_path: the path of the committed spec file, relative to the repository root.
         decisions: the choices the requester made, and the assumptions recorded.
+        open_questions: a JSON list of the decisions you could not make yourself, each {"question", "options" (optional), "recommended", "why"}; [] when there are none.
       prompt:
         file: stages/spec.md
       to:

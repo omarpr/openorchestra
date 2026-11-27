@@ -2,13 +2,15 @@
 //! stage's attempts, newest first, with their times, corrections, nudges,
 //! outcome and exchanges; each attempt's prompt, inputs and result
 //! expandable in place as selectable text; its tab; and, for the stage the
-//! run stopped at, the controls that move it on.
+//! run stopped at, the controls that move it on, with the stage's open
+//! questions to answer.
 
 use ::factory::{Blueprint, RunState, StageAttempt};
 
 use super::super::*;
 use super::factory_view::{
-    Expand, FactoryView, RETRY_TIP, board_entry, fv_button, now_secs, worker_label,
+    Expand, FactoryView, RETRY_TIP, ReviewAnswers, board_entry, clear_editor, fv_button,
+    now_secs, worker_label,
 };
 use crate::workspace::factory::{run_stage, triage_answer};
 use crate::workspace::factory_board::{
@@ -24,6 +26,8 @@ pub(super) const REVIEW_MAX_LINES: usize = 12;
 const EDITOR_LINE_H: f32 = 22.0;
 /// A value box's padding and border around its editor.
 const VALUE_BOX_CHROME_H: f32 = 10.0;
+/// The disabled Approve's tooltip while an answer is not the recommendation.
+const CHANGED_ANSWER_TIP: &str = "You changed an answer. Send it so the spec takes it in.";
 
 /// A bordered, read-only box for `editor`, tall enough for `lines` lines.
 fn value_box(editor: Entity<Editor>, lines: usize, hx: &HarnessTheme) -> gpui::Div {
@@ -244,6 +248,14 @@ impl HarnessWorkspace {
                         .child(format!("answered {}: {}", stamp(&x.answered_at), x.answer)),
                 )
         });
+        let review_answers = a.review_answers.iter().map(|x| {
+            let mark = if x.recommended { " (recommended)" } else { "" };
+            div()
+                .pl_4()
+                .text_xs()
+                .text_color(hx.tx1)
+                .child(format!("{} → {}{mark}", x.question, x.answer))
+        });
         let parts = [Expand::Prompt, Expand::Inputs, Expand::Result]
             .into_iter()
             .filter_map(|part| {
@@ -274,6 +286,7 @@ impl HarnessWorkspace {
             .border_color(hx.border)
             .child(line)
             .children(exchanges)
+            .children(review_answers)
             .children(parts)
             .into_any_element()
     }
@@ -303,30 +316,49 @@ impl HarnessWorkspace {
         let buttons = div().flex().justify_end().gap_2();
         let controls = match (&e.run.state, action) {
             (RunState::AwaitingApproval { .. }, RowAction::Approve) => {
-                let can_send = !empty(&view.feedback, cx);
+                let note = !empty(&view.feedback, cx);
+                let answers = view.answers.as_ref().filter(|a| a.run_id() == run_id);
+                let matched = answers.is_none_or(|a| a.matched(cx));
+                let any_answer = answers.is_some_and(|a| !a.review_answers(cx).is_empty());
                 let send_id = run_id.clone();
+                let send_feedback = fv_button("factory-send-feedback", "Send feedback", false, note, hx)
+                    .when(note, |d| {
+                        d.on_click(cx.listener(move |ws, _, window, cx| {
+                            ws.factory_send_from_view(&send_id, false, window, cx)
+                        }))
+                    });
+                let row = if matched {
+                    buttons.child(send_feedback).child(
+                        fv_button("factory-record-approve", "Approve", true, true, hx).on_click(
+                            cx.listener(move |ws, _, window, cx| {
+                                ws.factory_approve_review_from_view(&run_id, window, cx)
+                            }),
+                        ),
+                    )
+                } else {
+                    let can_send = any_answer || note;
+                    buttons
+                        .child(send_feedback)
+                        .child(
+                            fv_button("factory-record-approve", "Approve", false, false, hx)
+                                .tooltip(tip(CHANGED_ANSWER_TIP)),
+                        )
+                        .child(
+                            fv_button("factory-send-answers", "Send answers", true, can_send, hx)
+                                .when(can_send, |d| {
+                                    d.on_click(cx.listener(move |ws, _, window, cx| {
+                                        ws.factory_send_answers_from_view(&run_id, window, cx)
+                                    }))
+                                }),
+                        )
+                };
                 div()
                     .flex()
                     .flex_col()
                     .gap_1p5()
                     .children(self.render_factory_review(view, e, hx, cx))
                     .child(box_for("Feedback", &view.feedback, cx))
-                    .child(
-                        buttons
-                            .child(
-                                fv_button("factory-send-feedback", "Send feedback", false, can_send, hx)
-                                    .when(can_send, |d| {
-                                        d.on_click(cx.listener(move |ws, _, window, cx| {
-                                            ws.factory_send_from_view(&send_id, false, window, cx)
-                                        }))
-                                    }),
-                            )
-                            .child(fv_button("factory-record-approve", "Approve", true, true, hx).on_click(
-                                cx.listener(move |ws, _, window, cx| {
-                                    ws.factory_approve_from_view(&run_id, window, cx)
-                                }),
-                            )),
-                    )
+                    .child(row)
             }
             (RunState::NeedsYou { question, .. }, RowAction::Answer) => {
                 let can_send = !empty(&view.answer, cx);
@@ -454,6 +486,12 @@ impl HarnessWorkspace {
                         .child(brief.actions.clone()),
                 )
                 .children(items)
+                .children(
+                    view.answers
+                        .as_ref()
+                        .filter(|a| a.run_id() == e.run.id)
+                        .map(|a| self.render_factory_questions(a, hx, cx)),
+                )
                 .children(brief.moves_on_when.as_ref().map(|when| {
                     div()
                         .text_xs()
@@ -462,6 +500,172 @@ impl HarnessWorkspace {
                 }))
                 .into_any_element(),
         )
+    }
+
+    /// A card per open question: the question, the recommendation and why,
+    /// a button per option (the picked one accented) and an "Other…" box
+    /// whose text, when there is some, is the answer instead.
+    fn render_factory_questions(
+        &self,
+        answers: &ReviewAnswers,
+        hx: &HarnessTheme,
+        cx: &mut Context<Self>,
+    ) -> impl IntoElement {
+        let cards = answers.questions().iter().enumerate().map(|(i, q)| {
+            let other = answers.other_text(i, cx);
+            // A suggested answer that is not one of the options is offered
+            // as one.
+            let mut options = q.options.clone();
+            if let Some(r) = &q.recommended
+                && !options.contains(r)
+            {
+                options.push(r.clone());
+            }
+            let buttons = options.into_iter().enumerate().map(|(j, option)| {
+                let picked = other.is_none() && answers.chosen[i].as_deref() == Some(option.as_str());
+                fv_button(
+                    gpui::SharedString::from(format!("factory-question-{i}-option-{j}")),
+                    option.clone(),
+                    picked,
+                    true,
+                    hx,
+                )
+                .aria_selected(picked)
+                .on_click(cx.listener(move |ws, _, window, cx| {
+                    ws.pick_factory_answer(i, &option, window, cx)
+                }))
+            });
+            let recommended = q.recommended.as_ref().map(|r| {
+                let text = match &q.why {
+                    Some(why) => format!("Recommended: {r} — {why}"),
+                    None => format!("Recommended: {r}"),
+                };
+                div().text_xs().text_color(hx.tx2).child(text)
+            });
+            let other_box = answers.other[i]
+                .as_ref()
+                .map(|editor| super::new_task::task_input("Other…", editor, false, None, hx, cx));
+            div()
+                .id(gpui::SharedString::from(format!("factory-question-{i}")))
+                .flex()
+                .flex_col()
+                .gap_1()
+                .p_2()
+                .rounded_md()
+                .border_1()
+                .border_color(hx.border)
+                .bg(hx.bg0)
+                .child(
+                    div()
+                        .text_xs()
+                        .font_weight(gpui::FontWeight::SEMIBOLD)
+                        .text_color(hx.tx0)
+                        .child(q.question.clone()),
+                )
+                .children(recommended)
+                .child(div().flex().flex_wrap().gap_1().children(buttons))
+                .children(other_box)
+        });
+        div().flex().flex_col().gap_1p5().children(cards)
+    }
+
+    /// Pick `option` as the answer to open question `index` of the chosen
+    /// run, emptying its "Other…" box.
+    fn pick_factory_answer(
+        &mut self,
+        index: usize,
+        option: &str,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(answers) = self.factory_view.as_mut().and_then(|v| v.answers.as_mut()) else {
+            return;
+        };
+        let Some(chosen) = answers.chosen.get_mut(index) else {
+            return;
+        };
+        *chosen = Some(option.to_string());
+        if let Some(editor) = answers.other.get(index).cloned().flatten() {
+            editor.update(cx, |e, cx| e.set_text("", window, cx));
+        }
+        cx.notify();
+    }
+
+    /// The record's **Approve**: with open questions, approve with their
+    /// answers (refused unless every one is the recommendation); without,
+    /// approve as the list does.
+    fn factory_approve_review_from_view(
+        &mut self,
+        run_id: &str,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let answers = self
+            .factory_view
+            .as_ref()
+            .and_then(|v| v.answers.as_ref())
+            .filter(|a| a.run_id() == run_id);
+        let Some(answers) = answers else {
+            self.factory_approve_from_view(run_id, window, cx);
+            return;
+        };
+        if !answers.matched(cx) {
+            return;
+        }
+        let answers = answers.review_answers(cx);
+        if self.factory_approve_with(run_id, answers, window, cx) {
+            self.factory_review_taken(run_id, cx);
+        }
+    }
+
+    /// **Send answers**: the chosen run's answers to its open questions,
+    /// with the feedback box's text as a note, rerun the stage. With no
+    /// answer given, the note alone is sent as feedback; with neither,
+    /// nothing happens.
+    fn factory_send_answers_from_view(
+        &mut self,
+        run_id: &str,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(view) = &self.factory_view else {
+            return;
+        };
+        let note = view.feedback.read(cx).text(cx).trim().to_string();
+        let answers = view
+            .answers
+            .as_ref()
+            .filter(|a| a.run_id() == run_id)
+            .map(|a| a.review_answers(cx))
+            .unwrap_or_default();
+        let taken = match (answers.is_empty(), note.is_empty()) {
+            (true, true) => return,
+            (true, false) => self.factory_send_feedback(run_id, &note, window, cx),
+            (false, _) => {
+                let note = (!note.is_empty()).then_some(note.as_str());
+                self.factory_send_answers(run_id, answers, note, window, cx)
+            }
+        };
+        // A refused send keeps the answers and the note, to send again.
+        if taken {
+            self.factory_review_taken(run_id, cx);
+        }
+        cx.notify();
+    }
+
+    /// Run `run_id`'s review was acted on: its feedback draft and answers
+    /// are moot.
+    fn factory_review_taken(&mut self, run_id: &str, cx: &mut App) {
+        let Some(view) = self.factory_view.as_mut() else {
+            return;
+        };
+        if view.chosen.as_deref() != Some(run_id) {
+            return;
+        }
+        clear_editor(&view.feedback.clone(), cx);
+        if view.answers.as_ref().is_some_and(|a| a.run_id() == run_id) {
+            view.answers = None;
+        }
     }
 
     /// The review's **Open**: leave the view for the task's member
@@ -553,6 +757,13 @@ impl HarnessWorkspace {
         let Some(view) = &self.factory_view else {
             return;
         };
+        // With open questions, feedback carries the answers too.
+        if !answer && view.answers.as_ref().is_some_and(|a| a.run_id() == run_id) {
+            if !view.feedback.read(cx).text(cx).trim().is_empty() {
+                self.factory_send_answers_from_view(run_id, window, cx);
+            }
+            return;
+        }
         let editor = if answer {
             view.answer.clone()
         } else {

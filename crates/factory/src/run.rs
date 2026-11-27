@@ -7,6 +7,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::blueprint::{Blueprint, Stage, END};
 use crate::result::{value_text, StageResult};
+use crate::review::{answers_feedback, ReviewAnswer};
 
 /// A run that would need more stage attempts than this is stopped.
 pub const MAX_ATTEMPTS: usize = 20;
@@ -37,6 +38,10 @@ pub struct StageAttempt {
     /// Questions this attempt asked that were answered in place.
     #[serde(default)]
     pub exchanges: Vec<Exchange>,
+    /// The reviewer's answers to the open questions of this attempt's
+    /// result.
+    #[serde(default)]
+    pub review_answers: Vec<ReviewAnswer>,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -270,6 +275,7 @@ impl Run {
             nudges: 0,
             tab_id: None,
             exchanges: Vec::new(),
+            review_answers: Vec::new(),
         });
         self.state = RunState::Running {
             stage: stage_name.to_string(),
@@ -543,6 +549,46 @@ impl Run {
         self.begin(bp, &stage, now)
     }
 
+    /// Answer the open questions of the stage awaiting approval: the
+    /// answers are kept on its attempt, and the stage runs again with them
+    /// (and `note`) as its feedback, as [`Run::send_feedback`] does. `Park`,
+    /// changing nothing, unless awaiting approval.
+    pub fn send_answers(
+        &mut self,
+        bp: &Blueprint,
+        answers: Vec<ReviewAnswer>,
+        note: Option<&str>,
+        now: &str,
+    ) -> Step {
+        if !matches!(self.state, RunState::AwaitingApproval { .. }) {
+            return Step::Park;
+        }
+        let text = answers_feedback(&answers, note);
+        if let Some(cur) = self.current_mut() {
+            cur.review_answers = answers;
+        }
+        self.send_feedback(bp, &text, now)
+    }
+
+    /// Approve with every open question answered by its recommendation;
+    /// the answers are kept on the approved attempt. `Park`, changing
+    /// nothing, when an answer is not the recommendation or the run cannot
+    /// be approved.
+    pub fn approve_with(&mut self, bp: &Blueprint, answers: Vec<ReviewAnswer>, now: &str) -> Step {
+        let approvable = matches!(self.state, RunState::AwaitingApproval { .. })
+            && matches!(
+                self.current().and_then(|a| a.result.as_ref()),
+                Some(StageResult::Done { next: Some(_), .. })
+            );
+        if !approvable || answers.iter().any(|a| !a.recommended) {
+            return Step::Park;
+        }
+        if let Some(cur) = self.current_mut() {
+            cur.review_answers = answers;
+        }
+        self.approve(bp, now)
+    }
+
     pub fn retry(&mut self, bp: &Blueprint, note: Option<&str>, now: &str) -> Step {
         let stage = match &self.state {
             RunState::NeedsYou { stage, .. } | RunState::Failed { stage, .. } => stage.clone(),
@@ -636,7 +682,14 @@ mod tests {
     }
 
     fn spec_done() -> StageResult {
-        done("", &[("spec_path", "docs/spec.md"), ("decisions", "d")])
+        done(
+            "",
+            &[
+                ("spec_path", "docs/spec.md"),
+                ("decisions", "d"),
+                ("open_questions", "[]"),
+            ],
+        )
     }
 
     #[test]
@@ -1199,5 +1252,114 @@ mod tests {
         let run: Run = serde_json::from_value(v).unwrap();
         assert!(run.approvals.is_empty() && run.attempts[0].exchanges.is_empty());
         assert!(!run.snapshot_late);
+    }
+
+    fn waiting_spec() -> (Blueprint, Run) {
+        let bp = Blueprint::builtin();
+        let (mut run, _) = Run::start("r1", "t1", "Add export", &bp, BTreeMap::new(), T);
+        run.apply_result(&bp, triage("spec"), T);
+        run.apply_result(&bp, spec_done(), T);
+        (bp, run)
+    }
+
+    fn answer(q: &str, a: &str, recommended: bool) -> ReviewAnswer {
+        ReviewAnswer {
+            question: q.into(),
+            answer: a.into(),
+            recommended,
+        }
+    }
+
+    #[test]
+    fn spec_declares_open_questions() {
+        let bp = Blueprint::builtin();
+        let outputs = &bp.stage("spec").unwrap().outputs;
+        let f = outputs.iter().find(|f| f.name == "open_questions").unwrap();
+        assert_eq!(
+            f.description,
+            r#"a JSON list of the decisions you could not make yourself, each {"question", "options" (optional), "recommended", "why"}; [] when there are none."#
+        );
+        let prompt = &bp.stage("spec").unwrap().prompt;
+        assert!(prompt.contains("`open_questions`"), "{prompt}");
+        assert!(
+            prompt.contains("\"Answers to your open questions:\""),
+            "{prompt}"
+        );
+    }
+
+    #[test]
+    fn send_answers_reruns_the_stage_with_the_answers_as_feedback() {
+        let (bp, mut run) = waiting_spec();
+        let answers = vec![answer("Which menu?", "File", false)];
+        let step = run.send_answers(&bp, answers.clone(), Some("also rename it"), T2);
+        assert_eq!(
+            step,
+            Step::Start {
+                stage: "spec".into(),
+                attempt: 2
+            }
+        );
+        assert_eq!(run.attempts[1].review_answers, answers);
+        let cur = run.current().unwrap();
+        // The spec stage declares `feedback`, which send_feedback fills.
+        assert_eq!(
+            cur.inputs["feedback"],
+            answers_feedback(&answers, Some("also rename it"))
+        );
+        assert!(!cur.inputs.contains_key("note"));
+        assert!(cur.review_answers.is_empty());
+        assert_eq!(run.pending_note, None);
+    }
+
+    #[test]
+    fn send_answers_is_refused_unless_awaiting_approval() {
+        let bp = Blueprint::builtin();
+        let (mut run, _) = Run::start("r1", "t1", "x", &bp, BTreeMap::new(), T);
+        let before = run.clone();
+        let step = run.send_answers(&bp, vec![answer("q", "a", false)], None, T2);
+        assert_eq!(step, Step::Park);
+        assert_eq!(run, before);
+    }
+
+    #[test]
+    fn approve_with_records_recommended_answers_and_refuses_a_changed_one() {
+        let (bp, mut run) = waiting_spec();
+        let before = run.clone();
+        let changed = vec![
+            answer("Which menu?", "View", true),
+            answer("Icon?", "Star", false),
+        ];
+        assert_eq!(run.approve_with(&bp, changed, T2), Step::Park);
+        assert_eq!(run, before);
+
+        let answers = vec![answer("Which menu?", "View", true)];
+        let step = run.approve_with(&bp, answers.clone(), T2);
+        assert_eq!(
+            step,
+            Step::Start {
+                stage: "implement".into(),
+                attempt: 1
+            }
+        );
+        assert_eq!(run.attempts[1].review_answers, answers);
+
+        // Not awaiting approval any more: nothing is recorded.
+        let before = run.clone();
+        assert_eq!(run.approve_with(&bp, answers, T2), Step::Park);
+        assert_eq!(run, before);
+    }
+
+    #[test]
+    fn m1_attempts_load_without_review_answers() {
+        let (_, mut run) = waiting_spec();
+        run.attempts[1].review_answers = vec![answer("q", "a", true)];
+        let text = serde_json::to_string(&run).unwrap();
+        assert_eq!(serde_json::from_str::<Run>(&text).unwrap(), run);
+        let mut v = serde_json::to_value(&run).unwrap();
+        for a in v["attempts"].as_array_mut().unwrap() {
+            a.as_object_mut().unwrap().remove("review_answers");
+        }
+        let back: Run = serde_json::from_value(v).unwrap();
+        assert!(back.attempts.iter().all(|a| a.review_answers.is_empty()));
     }
 }

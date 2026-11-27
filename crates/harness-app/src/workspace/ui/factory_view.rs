@@ -15,13 +15,13 @@
 use std::collections::{HashMap, HashSet};
 use std::time::Duration;
 
-use ::factory::{Blueprint, RunState, layout, reruns_for};
+use ::factory::{Blueprint, OpenQuestion, ReviewAnswer, RunState, layout, reruns_for};
 
 use super::super::*;
 use super::factory_graph::{GraphGeometry, graph_geometry, paint_edges, with_loose_stages};
 use crate::workspace::factory::{run_stage, triage_answer};
 use crate::workspace::factory_board::{
-    ReviewBrief, review_brief,
+    ReviewBrief, answers_match, review_brief,
     BoardEntry, CurrentTone, Group, RowAction, StageMark, factory_summary, group_header, group_of,
     grouped, load_board, local_offset_secs, pr_number, pr_url, row_action, row_line,
     stage_attempts, stage_mark, stage_status,
@@ -70,6 +70,68 @@ pub(super) struct ReviewView {
     pub(super) editors: Vec<Option<Entity<Editor>>>,
 }
 
+/// The reviewer's answers to the open questions of the chosen run's
+/// attempt awaiting approval. Kept across the view's refreshes, and made
+/// afresh for another run or attempt.
+pub(super) struct ReviewAnswers {
+    run_id: String,
+    /// The attempt (by index into the run's attempts) they answer.
+    attempt: usize,
+    questions: Vec<OpenQuestion>,
+    /// Each question's picked option, preset to its recommendation.
+    pub(super) chosen: Vec<Option<String>>,
+    /// Each question's "Other…" box, `None` until it could be made (the
+    /// next sync tries again).
+    pub(super) other: Vec<Option<Entity<Editor>>>,
+}
+
+impl ReviewAnswers {
+    pub(super) fn run_id(&self) -> &str {
+        &self.run_id
+    }
+
+    pub(super) fn questions(&self) -> &[OpenQuestion] {
+        &self.questions
+    }
+
+    /// Question `i`'s "Other…" text, trimmed, when there is some.
+    pub(super) fn other_text(&self, i: usize, cx: &App) -> Option<String> {
+        let editor = self.other.get(i)?.as_ref()?;
+        let text = editor.read(cx).text(cx).trim().to_string();
+        (!text.is_empty()).then_some(text)
+    }
+
+    /// Each question's answer: its "Other…" text when there is some, else
+    /// its picked option.
+    pub(super) fn answers(&self, cx: &App) -> Vec<Option<String>> {
+        (0..self.questions.len())
+            .map(|i| self.other_text(i, cx).or_else(|| self.chosen[i].clone()))
+            .collect()
+    }
+
+    /// Whether every answer is its question's recommendation.
+    pub(super) fn matched(&self, cx: &App) -> bool {
+        answers_match(&self.questions, &self.answers(cx))
+    }
+
+    /// The answers given, for the run; a question left unanswered is left
+    /// out.
+    pub(super) fn review_answers(&self, cx: &App) -> Vec<ReviewAnswer> {
+        self.questions
+            .iter()
+            .zip(self.answers(cx))
+            .filter_map(|(q, answer)| {
+                let answer = answer?;
+                Some(ReviewAnswer {
+                    question: q.question.clone(),
+                    recommended: q.recommended.as_deref() == Some(answer.as_str()),
+                    answer,
+                })
+            })
+            .collect()
+    }
+}
+
 pub(crate) struct FactoryView {
     /// The run shown on the right, by id.
     pub chosen: Option<String>,
@@ -89,6 +151,8 @@ pub(crate) struct FactoryView {
     pub(super) kept_prompts: HashSet<usize>,
     /// What to review before approving the chosen run, while it waits.
     pub(super) review: Option<ReviewView>,
+    /// The answers to its open questions, while it waits with some.
+    pub(super) answers: Option<ReviewAnswers>,
     /// Runs on the board, not loaded here, whose lease another
     /// openOrchestra instance holds: they get its note and no action.
     locked_elsewhere: HashSet<String>,
@@ -117,6 +181,7 @@ impl FactoryView {
         self.expanded.clear();
         self.kept_prompts.clear();
         self.review = None;
+        self.answers = None;
     }
 }
 
@@ -223,6 +288,15 @@ fn review_editor(text: &str, window: &mut Window, cx: &mut App) -> Entity<Editor
     })
 }
 
+/// An open question's single-line "Other…" box.
+fn other_editor(window: &mut Window, cx: &mut App) -> Entity<Editor> {
+    cx.new(|cx| {
+        let mut e = Editor::single_line(window, cx);
+        e.set_placeholder_text("Other…", window, cx);
+        e
+    })
+}
+
 impl HarnessWorkspace {
     /// Open the Factory view, or bring it to `run_id` when it is open:
     /// choose `run_id` (else, on first opening, the first listed run) and
@@ -260,6 +334,7 @@ impl HarnessWorkspace {
                 drawn: None,
                 kept_prompts: HashSet::new(),
                 review: None,
+                answers: None,
                 locked_elsewhere: HashSet::new(),
                 focus: cx.focus_handle(),
                 _refresh: refresh,
@@ -377,6 +452,7 @@ impl HarnessWorkspace {
                 view.drawn = None;
                 view.kept_prompts.clear();
                 view.review = None;
+                view.answers = None;
             }
             return;
         };
@@ -419,21 +495,24 @@ impl HarnessWorkspace {
             .or(view.drawn.as_ref().map(|d| &d.blueprint))
             .and_then(|bp| review_brief(bp, &e.run, worktree.as_deref()));
         let run_id = e.run.id.clone();
+        let attempt = e.run.attempts.len().saturating_sub(1);
         if let Some(view) = self.factory_view.as_mut() {
             if drawn.is_some() {
                 view.drawn = drawn;
             }
             view.kept_prompts = kept;
         }
-        self.sync_review(run_id, brief, window, cx);
+        self.sync_review(run_id, attempt, brief, window, cx);
     }
 
     /// Make the chosen run's cached review brief `brief`, keeping each
     /// value's box (and any selection in it) and setting its text only when
-    /// the value changed.
+    /// the value changed; and keep the answers to its open questions while
+    /// they are for the same `attempt` and questions.
     fn sync_review(
         &mut self,
         run_id: String,
+        attempt: usize,
         brief: Option<ReviewBrief>,
         mut window: Option<&mut Window>,
         cx: &mut App,
@@ -443,6 +522,7 @@ impl HarnessWorkspace {
         };
         let Some(brief) = brief else {
             view.review = None;
+            view.answers = None;
             return;
         };
         let old = view.review.take().filter(|r| r.run_id == run_id);
@@ -473,11 +553,31 @@ impl HarnessWorkspace {
             };
             editors.push(editor);
         }
-        let missing = brief
+        let mut missing = brief
             .items
             .iter()
             .zip(&editors)
             .any(|(item, editor)| item.value.is_some() && editor.is_none());
+        view.answers = match brief.questions.as_ref().filter(|q| !q.is_empty()) {
+            None => None,
+            Some(questions) => {
+                let kept = view.answers.take().filter(|a| {
+                    a.run_id == run_id && a.attempt == attempt && a.questions == *questions
+                });
+                let mut answers = kept.unwrap_or_else(|| ReviewAnswers {
+                    run_id: run_id.clone(),
+                    attempt,
+                    questions: questions.clone(),
+                    chosen: questions.iter().map(|q| q.recommended.clone()).collect(),
+                    other: vec![None; questions.len()],
+                });
+                for slot in answers.other.iter_mut().filter(|slot| slot.is_none()) {
+                    *slot = window.as_deref_mut().map(|w| other_editor(w, cx));
+                }
+                missing |= answers.other.iter().any(Option::is_none);
+                Some(answers)
+            }
+        };
         view.review = Some(ReviewView {
             run_id,
             brief,

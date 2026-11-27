@@ -361,6 +361,7 @@ mod tests {
             nudges: 0,
             tab_id: None,
             exchanges: Vec::new(),
+            review_answers: Vec::new(),
         }
     }
 

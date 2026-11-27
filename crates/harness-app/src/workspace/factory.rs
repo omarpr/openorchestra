@@ -6,7 +6,7 @@
 
 use super::*;
 
-use ::factory::{Blueprint, ResultProbe, Run, RunState, StallCause, Step};
+use ::factory::{Blueprint, ResultProbe, ReviewAnswer, Run, RunState, StallCause, Step};
 use super::factory_board::{attempt_tab_finished, stage_tab_title};
 use forge::Forge;
 use std::collections::BTreeMap;
@@ -1160,6 +1160,59 @@ impl HarnessWorkspace {
         let taken = step != Step::Park;
         self.save_factory_run(run_id, cx);
         self.close_replaced_tab(run_id, before, window, cx);
+        self.apply_factory_step(run_id, step, window, cx);
+        taken
+    }
+
+    /// Send the reviewer's `answers` to the open questions of the stage
+    /// `run_id` is waiting on, with `note`, rerunning it with them as its
+    /// feedback. `true` when they were taken; `false` when the run could
+    /// not be acted on here or was not waiting for approval.
+    pub(crate) fn factory_send_answers(
+        &mut self,
+        run_id: &str,
+        answers: Vec<ReviewAnswer>,
+        note: Option<&str>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        if !self.factory_actionable(run_id, cx) {
+            return false;
+        }
+        let now = super::now_stamp();
+        let Some(live) = self.factory.runs.get_mut(run_id).filter(|l| l.held()) else {
+            return false;
+        };
+        let before = live.run.attempts.len();
+        let step = live.run.send_answers(&live.blueprint, answers, note, &now);
+        let taken = step != Step::Park;
+        self.save_factory_run(run_id, cx);
+        self.close_replaced_tab(run_id, before, window, cx);
+        self.apply_factory_step(run_id, step, window, cx);
+        taken
+    }
+
+    /// Approve the stage run `run_id` is waiting on with `answers`, every
+    /// one its recommendation, kept on the approved attempt. `true` when it
+    /// was approved; `false` when the run could not be acted on here, was
+    /// not waiting for approval, or an answer was not the recommendation.
+    pub(crate) fn factory_approve_with(
+        &mut self,
+        run_id: &str,
+        answers: Vec<ReviewAnswer>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        if !self.factory_actionable(run_id, cx) {
+            return false;
+        }
+        let now = super::now_stamp();
+        let Some(live) = self.factory.runs.get_mut(run_id).filter(|l| l.held()) else {
+            return false;
+        };
+        let step = live.run.approve_with(&live.blueprint, answers, &now);
+        let taken = step != Step::Park;
+        self.save_factory_run(run_id, cx);
         self.apply_factory_step(run_id, step, window, cx);
         taken
     }

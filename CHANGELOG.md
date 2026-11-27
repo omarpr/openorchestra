@@ -20,6 +20,7 @@ Unreleased is empty.
 - The Factory view draws each run's workflow, the path it took, and every stage's attempts, prompt, inputs and result.
 - Choose which factory stages wait for your approval when you start a run.
 - A factory stage waiting for approval now says what to review: what it produced and what each button does.
+- A spec waiting for approval lists its open questions with options and a recommendation; changing an answer sends it back so the spec takes it in.
 
 ### Changed
 
