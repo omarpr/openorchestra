@@ -920,17 +920,9 @@ fn latest_outputs_with<'a>(
 }
 
 /// The "Review notes" section of the PR body: the nits of the latest Done
-/// `self_review`.
+/// attempt (of any stage) that gave `findings`.
 fn review_notes(run: &Run) -> Option<String> {
-    let findings = run
-        .attempts
-        .iter()
-        .rev()
-        .filter(|a| a.stage == "self_review")
-        .find_map(|a| match &a.result {
-            Some(::factory::StageResult::Done { outputs, .. }) => outputs.get("findings"),
-            _ => None,
-        })?;
+    let findings = latest_outputs_with(run, &["findings"])?.get("findings")?;
     ::factory::review::nits_section(&::factory::review::parse_findings(findings)?)
 }
 
@@ -4472,6 +4464,22 @@ mod tests {
         assert_eq!(
             pr_request(&run, "b").unwrap().body,
             "B\n\n---\nOpened as a draft by the openOrchestra factory (run r1)."
+        );
+    }
+
+    #[test]
+    fn review_notes_come_from_any_stage_that_gave_findings() {
+        let nit = r#"[{"severity":"nit","file":"c.rs","line":2,"problem":"tidy it"}]"#;
+        let run = run_at_handoff(&[
+            IMPLEMENTED,
+            ("code_review", &[("verdict", "pass"), ("findings", nit)]),
+            ("create_pr", &[("pr_url", PR_URL)]),
+            ("monitor_ci", &[("outcome", "green"), ("commit", "abc")]),
+        ]);
+        assert_eq!(
+            pr_request(&run, "b").unwrap().body,
+            "B\n\n## Review notes\n\n- c.rs:2: tidy it\n\n---\n\
+             Opened as a draft by the openOrchestra factory (run r1)."
         );
     }
 
