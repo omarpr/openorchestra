@@ -495,6 +495,7 @@ impl HarnessWorkspace {
         if let Some(dialog) = self.new_task.as_mut() {
             dialog.factory = true;
         }
+        self.preset_new_task_approvals();
     }
 
     /// The view, in place of the center while it is open.

@@ -450,6 +450,9 @@ struct NewTaskDialog {
     factory: bool,
     /// Submitted as a factory run with an empty brief.
     factory_brief_required: bool,
+    /// Per stage, "Ask me before moving on" for this one run. Preset from the
+    /// app's blueprint whenever "Run as factory" is on; empty while it is off.
+    approvals: std::collections::BTreeMap<String, bool>,
 }
 
 /// Steps in the post-create "start agents" guide for multi-member tasks.

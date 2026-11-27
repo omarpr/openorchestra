@@ -18,6 +18,7 @@ Unreleased is empty.
 - Answer a factory agent's question and it carries on in the same session.
 - A Factory entry in the sidebar opens a view of every factory run.
 - The Factory view draws each run's workflow, the path it took, and every stage's attempts, prompt, inputs and result.
+- Choose which factory stages wait for your approval when you start a run.
 
 ### Changed
 

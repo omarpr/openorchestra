@@ -133,6 +133,7 @@ impl HarnessWorkspace {
             worktree_for: None,
             factory: false,
             factory_brief_required: false,
+            approvals: std::collections::BTreeMap::new(),
         });
         self.edit = None;
         self.menu = None;
@@ -164,9 +165,37 @@ impl HarnessWorkspace {
 
     /// Tick or untick "Run as factory".
     pub(crate) fn toggle_new_task_factory(&mut self, cx: &mut Context<Self>) {
+        let Some(dialog) = self.new_task.as_mut() else {
+            return;
+        };
+        dialog.factory = !dialog.factory;
+        dialog.factory_brief_required = false;
+        self.preset_new_task_approvals();
+        cx.notify();
+    }
+
+    /// Fill the dialog's approval ticks from the app's blueprint while
+    /// "Run as factory" is on (a fresh preset each time it is ticked); clear
+    /// them while it is off.
+    pub(crate) fn preset_new_task_approvals(&mut self) {
+        let rows = crate::workspace::factory::approval_rows(&self.factory.blueprint);
         if let Some(dialog) = self.new_task.as_mut() {
-            dialog.factory = !dialog.factory;
-            dialog.factory_brief_required = false;
+            dialog.approvals = if dialog.factory {
+                rows.into_iter().collect()
+            } else {
+                std::collections::BTreeMap::new()
+            };
+        }
+    }
+
+    /// Flip one stage's "Ask me before moving on" for the run being started.
+    pub(crate) fn toggle_new_task_approval(&mut self, stage: &str, cx: &mut Context<Self>) {
+        if let Some(mark) = self
+            .new_task
+            .as_mut()
+            .and_then(|dialog| dialog.approvals.get_mut(stage))
+        {
+            *mark = !*mark;
             cx.notify();
         }
     }
@@ -189,6 +218,7 @@ impl HarnessWorkspace {
         let brief = dialog.brief.read(cx).text(cx);
         let brief = brief.trim().to_string();
         let factory = dialog.factory && offered;
+        let approvals = std::mem::take(&mut dialog.approvals);
         if factory && brief.is_empty() {
             dialog.factory_brief_required = true;
             window.focus(&dialog.brief.focus_handle(cx), cx);
@@ -226,7 +256,7 @@ impl HarnessWorkspace {
             None => self.create_named(&name, &brief, branch.as_deref(), window, cx),
         };
         if factory && let Some(task_id) = task_id {
-            self.start_factory_run(&task_id, &brief, Default::default(), window, cx);
+            self.start_factory_run(&task_id, &brief, approvals, window, cx);
         }
     }
 

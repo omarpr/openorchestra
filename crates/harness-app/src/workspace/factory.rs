@@ -271,6 +271,17 @@ pub(crate) fn factory_supported(kind: &AgentKind) -> bool {
     )
 }
 
+/// The start dialog's approval ticks for a blueprint: every stage an agent
+/// runs (not the foreman's own), in running order, with its saved mark.
+pub(crate) fn approval_rows(bp: &Blueprint) -> Vec<(String, bool)> {
+    bp.stage_order()
+        .into_iter()
+        .filter_map(|name| bp.stage(name))
+        .filter(|stage| !bp.is_foreman(stage))
+        .map(|stage| (stage.name.clone(), stage.approval))
+        .collect()
+}
+
 /// Whether New Task offers "Run as factory": one project, and a default
 /// agent the factory can drive with its own launch command.
 pub(crate) fn factory_offered(projects: usize, kind: Option<&AgentKind>, overridden: bool) -> bool {
@@ -1773,6 +1784,18 @@ mod tests {
             &|_| Err(std::io::Error::other("no files")),
         )
         .unwrap()
+    }
+
+    #[test]
+    fn approval_rows_list_agent_stages_with_their_marks() {
+        assert_eq!(
+            approval_rows(&Blueprint::builtin()),
+            vec![
+                ("triage".to_string(), false),
+                ("spec".to_string(), true),
+                ("implement".to_string(), false)
+            ]
+        );
     }
 
     fn m1_run() -> Run {

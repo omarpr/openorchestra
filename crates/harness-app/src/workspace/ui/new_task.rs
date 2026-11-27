@@ -167,6 +167,9 @@ impl HarnessWorkspace {
                 .when(factory_offered, |d| {
                     d.child(render_factory_checkbox(factory_on, hx, cx))
                 })
+                .when(factory_offered && factory_on, |d| {
+                    d.child(self.render_new_task_approvals(hx, cx))
+                })
                 .child(
                     div()
                         .flex()
@@ -315,6 +318,65 @@ impl HarnessWorkspace {
             .child("ⓘ")
     }
 
+    /// One row per stage under "Run as factory": the stage's name, then its
+    /// "Ask me before moving on" tick. Indented to line up with the label.
+    fn render_new_task_approvals(
+        &self,
+        hx: &HarnessTheme,
+        cx: &mut Context<Self>,
+    ) -> impl IntoElement {
+        let rows = crate::workspace::factory::approval_rows(&self.factory.blueprint);
+        let marks = self.new_task.as_ref().map(|d| &d.approvals);
+        // px_1 + the 16px box + gap_2 of the checkbox above.
+        let mut col = div().flex().flex_col().pl(px(28.0));
+        for (i, (stage, _)) in rows.into_iter().enumerate() {
+            let on = marks.and_then(|m| m.get(&stage)).copied().unwrap_or(false);
+            let name = stage.clone();
+            col = col.child(
+                div()
+                    .flex()
+                    .items_center()
+                    .justify_between()
+                    .gap_2()
+                    .px_1()
+                    .py_0p5()
+                    .child(
+                        div()
+                            .min_w_0()
+                            .text_xs()
+                            .font_family(hx.font_mono)
+                            .text_color(hx.tx1)
+                            .child(stage.clone()),
+                    )
+                    .child(
+                        modal_control(
+                            ("new-task-approval", i),
+                            format!("Ask me before moving on: {stage}"),
+                            gpui::Role::CheckBox,
+                            hx,
+                        )
+                        .aria_toggled(toggled(on))
+                        .flex()
+                        .items_center()
+                        .gap_1p5()
+                        .cursor_pointer()
+                        .on_click(cx.listener(move |ws, _, _, cx| {
+                            cx.stop_propagation();
+                            ws.toggle_new_task_approval(&name, cx);
+                        }))
+                        .child(
+                            div()
+                                .text_size(px(10.0))
+                                .text_color(hx.tx2)
+                                .child("Ask me before moving on"),
+                        )
+                        .child(checkbox_box(on, hx)),
+                    ),
+            );
+        }
+        col
+    }
+
     fn render_new_task_members(
         &self,
         hx: &HarnessTheme,
@@ -453,22 +515,7 @@ fn render_factory_checkbox(
         cx.stop_propagation();
         ws.toggle_new_task_factory(cx);
     }))
-    .child(
-        div()
-            .mt(px(1.0))
-            .size(px(16.0))
-            .flex_none()
-            .flex()
-            .items_center()
-            .justify_center()
-            .rounded_sm()
-            .border_1()
-            .border_color(if on { hx.accent } else { hx.border2 })
-            .when(on, |d| d.bg(hx.accent))
-            .when(on, |d| {
-                d.child(div().text_xs().text_color(rgb(0xffffff)).child("✓"))
-            }),
-    )
+    .child(checkbox_box(on, hx).mt(px(1.0)))
     .child(
         div()
             .flex()
@@ -482,6 +529,23 @@ fn render_factory_checkbox(
                     .child("Triage, implement and open a draft PR on its own, in fresh agent tabs."),
             ),
     )
+}
+
+/// The checkbox square the quit prompt and this dialog share.
+fn checkbox_box(on: bool, hx: &HarnessTheme) -> gpui::Div {
+    div()
+        .size(px(16.0))
+        .flex_none()
+        .flex()
+        .items_center()
+        .justify_center()
+        .rounded_sm()
+        .border_1()
+        .border_color(if on { hx.accent } else { hx.border2 })
+        .when(on, |d| d.bg(hx.accent))
+        .when(on, |d| {
+            d.child(div().text_xs().text_color(rgb(0xffffff)).child("✓"))
+        })
 }
 
 pub(super) fn task_input(
