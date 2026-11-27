@@ -362,9 +362,8 @@ impl Blueprint {
                     ForemanJob::from_name(d).ok_or_else(|| bad(format!("unknown job {d:?}")))?,
                 ),
             };
-            let kind = if foreman { "foreman" } else { "agent" };
             if !foreman && rs.does.is_some() {
-                return Err(bad(format!("\"does\" is not allowed on a {kind} stage")));
+                return Err(bad("\"does\" is not allowed on an agent stage".to_string()));
             }
             if foreman {
                 for (key, set) in [
@@ -374,8 +373,13 @@ impl Blueprint {
                     ("max_rounds", rs.max_rounds.is_some()),
                 ] {
                     if set {
-                        return Err(bad(format!("\"{key}\" is not allowed on a {kind} stage")));
+                        return Err(bad(format!("\"{key}\" is not allowed on a foreman stage")));
                     }
+                }
+            }
+            for (key, v) in [("model", &rs.model), ("effort", &rs.effort)] {
+                if v.as_deref().is_some_and(|v| v.trim().is_empty()) {
+                    return Err(bad(format!("\"{key}\" must not be empty")));
                 }
             }
             if rs.max_rounds == Some(0) {
@@ -838,7 +842,7 @@ mod tests {
         );
         assert_eq!(
             bad_key("      worker: builder\n      does: deliver\n      to: end\n"),
-            "\"does\" is not allowed on a agent stage"
+            "\"does\" is not allowed on an agent stage"
         );
         for key in ["agent: codex", "model: m", "effort: high", "max_rounds: 2"] {
             let name = key.split(':').next().unwrap();
@@ -881,6 +885,29 @@ mod tests {
             .to_string(),
             "stage \"a\": p"
         );
+    }
+
+    #[test]
+    fn empty_model_and_effort_are_rejected() {
+        for key in ["model", "effort"] {
+            for v in ["\"\"", "\"  \""] {
+                assert_eq!(
+                    bad_key(&format!(
+                        "      worker: builder\n      {key}: {v}\n      to: end\n"
+                    )),
+                    format!("\"{key}\" must not be empty")
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn an_old_foreman_stage_with_several_routes_still_loads() {
+        let yaml = one_stage(
+            "      to:\n        - { stage: end, when: x }\n        - { stage: a, when: y }\n",
+        );
+        let bp = Blueprint::parse(&yaml, &no_files).unwrap();
+        assert_eq!(bp.stage("a").unwrap().does, Some(ForemanJob::Deliver));
     }
 
     #[test]
