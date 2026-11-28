@@ -447,6 +447,24 @@ Each one is its own design, plan and PR.
    progress in the Factory view while it waits; the pre-start agent check
    ignores Settings' "enabled"; the graph needs sideways scrolling for nine
    stages on a laptop-width window.
+2c. **The workflow editor.** **Built 2026-11-27.** Design and plan:
+   `docs/superpowers/specs/2026-11-27-factory-workflow-editor-design.md`,
+   `docs/superpowers/plans/2026-11-27-factory-workflow-editor.md`. A
+   Workflows page under Factories: built-ins read-only with Duplicate (owner's
+   choice B), its own page with a side panel (mockup B), the panel edits and
+   the graph previews (approach 1). Saves as a folder (YAML + `stages/*.md`) by
+   swapping in a complete new folder, keeping any other files the folder holds;
+   lossless drafts (written on quit too); Delete moves to `factory/deleted/`.
+   Checked live in the scratch app: duplicate, edit effort and approval, add and
+   delete a stage, Save, New Task picks the copy up, the run's snapshot carries
+   the edits, a draft survives a quit. Polished after the owner found it
+   cramped (wider panel, full-size graph, larger fields), and New Task gained a
+   second step for the workflow and approvals of a factory run (owner's choice
+   A). *Follow-ups:* a hand-made non-prompt `stages/*.md` is dropped on Save;
+   + Stage after an Open PR stage adds a second route (an error you fix by
+   hand); the prompt box's height doesn't follow a window resize until the
+   stage is reselected; screenshots of the polished screens still to be taken
+   with the owner.
 3. **Planner and queue.** The `plan` stage, `split`, child runs in a chain,
    stacked PRs, and the cap on active runs.
    *Done when* a big idea produces a stack of draft PRs and a failed item
