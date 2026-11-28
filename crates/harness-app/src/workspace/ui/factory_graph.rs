@@ -606,7 +606,7 @@ mod tests {
         let l = layout(&bp, &reruns);
         for width in [px(700.0), px(1400.0), px(2400.0)] {
             let g = labelled(&bp, &l, &[], width);
-            assert_eq!(g.boxes.len(), 9);
+            assert_eq!(g.boxes.len(), 11);
             assert!(g.boxes.iter().all(|(_, b)| b.size.width >= px(120.0)), "boxes stay readable");
             for e in &g.edges {
                 for (stage, b) in &g.boxes {
@@ -672,10 +672,10 @@ mod tests {
             pair("spec", "implement"),
             pair("implement", "handoff"),
         ];
-        let g = geometry(&builtin_layout(), &taken, px(700.0));
+        let g = geometry(&builtin_layout(), &taken, px(800.0));
         assert!(g.scale() < 1.0, "a pane narrower than the graph shrinks it");
         let names: Vec<&str> = g.boxes.iter().map(|(n, _)| n.as_str()).collect();
-        assert_eq!(names, ["triage", "spec", "implement", "handoff"]);
+        assert_eq!(names, ["triage", "spec", "plan", "implement", "handoff"]);
         for w in g.boxes.windows(2) {
             assert!(w[0].1.right() < w[1].1.left(), "left to right");
             assert_eq!(w[0].1.top(), w[1].1.top(), "one row");
@@ -691,7 +691,7 @@ mod tests {
             "a route skipping columns passes below every box"
         );
         let size = g.size();
-        assert!(size.width <= px(700.0));
+        assert!(size.width <= px(800.0));
         assert!(g.boxes.iter().all(|(_, b)| b.right() <= size.width));
     }
 
@@ -702,7 +702,7 @@ mod tests {
 
     #[test]
     fn a_wide_pane_stretches_the_gaps_not_the_boxes() {
-        let natural = geometry(&builtin_layout(), &[], px(770.0));
+        let natural = geometry(&builtin_layout(), &[], px(970.0));
         assert_eq!(natural.boxes[0].1.size.width, px(150.0));
         assert_eq!(first_gap(&natural), px(50.0));
 
@@ -787,8 +787,8 @@ mod tests {
     fn loose_stages_get_a_last_column() {
         let l = with_loose_stages(builtin_layout(), ["triage", "review"]);
         let review = l.nodes.iter().find(|n| n.stage == "review").unwrap();
-        assert_eq!(review.column, 4);
-        assert_eq!(l.columns, 5);
+        assert_eq!(review.column, 5);
+        assert_eq!(l.columns, 6);
         assert_eq!(l.nodes.iter().filter(|n| n.stage == "triage").count(), 1);
         let g = geometry(&l, &[pair("triage", "review")], px(900.0));
         assert!(edge(&g, "triage", "review").dashed);
@@ -804,8 +804,8 @@ mod tests {
     #[test]
     fn hide_untaken_skips_keeps_taken_and_adjacent() {
         // The builtin's routes: triage→spec, triage→implement,
-        // triage→handoff, spec→implement, implement→handoff, and spec's
-        // feedback loop. The run went triage → spec → implement.
+        // triage→handoff, spec→implement, spec→plan, plan→implement,
+        // implement→handoff, and the spec and plan feedback loops. The run went triage → spec → implement.
         let mut l = builtin_layout();
         let taken = [pair("triage", "spec"), pair("spec", "implement")];
         hide_untaken_skips(&mut l, &taken);
@@ -815,7 +815,10 @@ mod tests {
             kept,
             [
                 ("implement", "handoff"),
+                ("plan", "implement"),
+                ("plan", "plan"),
                 ("spec", "implement"),
+                ("spec", "plan"),
                 ("spec", "spec"),
                 ("triage", "spec"),
             ],

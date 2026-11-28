@@ -60,7 +60,7 @@ fn row_time(run: &Run, now_secs: u64, offset_secs: i32) -> String {
 }
 
 /// A list row's one line: [`row_line`], but a running run's shows its
-/// progress (`implement · 3 of 4`), or its stage alone when the workflow
+/// progress (`implement · 4 of 5`), or its stage alone when the workflow
 /// is not known, since the row's time is beside it.
 fn list_row_line(bp: Option<&::factory::Blueprint>, run: &Run, now_secs: u64) -> String {
     match &run.state {
@@ -430,7 +430,7 @@ mod tests {
         let bp = ::factory::Blueprint::builtin();
         let started = (NOW - 7 * 3600 - 12 * 60).to_string();
         let r = run(&started, RunState::Running { stage: "implement".into() }, &[None]);
-        assert_eq!(list_row_line(Some(&bp), &r, NOW), "implement · 3 of 4");
+        assert_eq!(list_row_line(Some(&bp), &r, NOW), "implement · 4 of 5");
         assert_eq!(row_time(&r, NOW, 0), "7h 12m total");
     }
 

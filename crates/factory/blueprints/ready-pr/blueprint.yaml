@@ -1,7 +1,7 @@
 # openOrchestra's Request to Ready PR blueprint: Request to PR, plus a review
 # by a second agent, a draft PR, and CI that must pass before the PR is
-# marked ready for review. Its triage, spec and implement prompts are the
-# ones in blueprints/default/stages/.
+# marked ready for review. Its triage, spec, plan and implement prompts are
+# the ones in blueprints/default/stages/.
 blueprint:
   name: Request to Ready PR
   worker: foreman
@@ -45,7 +45,27 @@ blueprint:
         file: stages/spec.md
       to:
         - stage: implement
-          when: The spec is written and committed.
+          when: The spec fits one pull request.
+        - stage: plan
+          when: The spec needs several pull requests.
+    plan:
+      about: |-
+        Breaks an approved spec into a build-ordered list of small pull requests, each leaving the code working, and checks that every requirement of the spec is covered. Waits for your approval, then builds the items one after another.
+      worker: builder
+      approval: true
+      split: implement
+      inputs: |-
+        request: the requester's ask in its exact words, with links and attachments.
+        triage: the triage outputs.
+        spec: the approved spec outputs.
+        feedback: the requester's feedback on an earlier draft of this plan, if any.
+      outputs: |-
+        items: a JSON list, in build order, of the pull requests to make, each {"title", "goal", "done_when", "files" (optional list of paths)}. Each one is small, testable on its own, and leaves the code working.
+        coverage: a JSON list with one entry per requirement of the spec, each {"requirement", "items"}, where items are the 1-based numbers of the entries in `items` that deliver it; a requirement no item delivers has "items": [].
+        plan_path: the path of the committed plan document, relative to the repository root.
+      prompt:
+        file: stages/plan.md
+      to: implement
     implement:
       about: |-
         Makes the change, commits it, and runs the checks. Hands back a title and description for the pull request.
@@ -54,6 +74,7 @@ blueprint:
         request: the requester's ask in its exact words, with links and attachments.
         triage: the triage outputs.
         spec: the approved spec outputs, when there is one.
+        plan: the approved plan outputs, when there is one.
       outputs: |-
         summary: what changed and why, in a few sentences.
         checks: the static checks and tests you ran, and their results.
@@ -72,6 +93,7 @@ blueprint:
         request: the requester's ask in its exact words, with links and attachments.
         triage: the triage outputs.
         spec: the approved spec outputs, when there is one.
+        plan: the approved plan outputs, when there is one.
         implement: the implement outputs.
       outputs: |-
         verdict: pass, or fixes when any finding is blocking.
@@ -82,7 +104,7 @@ blueprint:
       to:
         - stage: code_review_fixes
           when: The review found blocking issues.
-        - stage: create_pr
+        - stage: sync_base
           when: The review passed.
     code_review_fixes:
       about: |-
@@ -100,6 +122,15 @@ blueprint:
       prompt:
         file: stages/code_review_fixes.md
       to: self_review
+    sync_base:
+      about: |-
+        Done by openOrchestra itself: fetches and rebases the branch onto its base branch, so the pull request opens up to date. Stops the run if the branch conflicts.
+      worker: foreman
+      does: sync_base
+      inputs: |-
+        report: the previous stage's outputs.
+      prompt: Rebase the branch onto its base branch.
+      to: create_pr
     create_pr:
       about: |-
         Done by openOrchestra itself: pushes the branch and opens a draft pull request.

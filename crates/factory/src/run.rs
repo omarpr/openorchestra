@@ -1182,7 +1182,7 @@ mod tests {
 
     fn spec_done() -> StageResult {
         done(
-            "",
+            "implement",
             &[
                 ("spec_path", "docs/spec.md"),
                 ("decisions", "d"),
@@ -1854,7 +1854,7 @@ mod tests {
         run.apply_result(
             &bp,
             done(
-                "",
+                "implement",
                 &[
                     ("spec_path", "docs/spec.md"),
                     ("decisions", "d"),

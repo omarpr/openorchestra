@@ -4,12 +4,15 @@ you change no code.
 
 1. Read the request, the triage outputs, the spec file named in `spec` (when
    there is one) and the implement outputs.
+   When an `item` input is present, review only that item: its text is the request, and the spec and the plan are context.
 2. Look at the change on the current branch against its merge base with the
    repository's default branch. That is `origin/HEAD`; when it is unset, use
    the remote's main or master (find it with `git symbolic-ref
    refs/remotes/origin/HEAD` or `git remote show origin`). For example
    `git diff $(git merge-base HEAD origin/HEAD)`.
 3. Check, in this order:
+   - Check that the change does what the original request asked, not only what the spec says.
+     With an `item` input, the original request is the item's text.
    - the spec's behaviour and its Validation checklist, item by item;
    - correctness: edge cases, error paths, anything that can panic or lose
      data;

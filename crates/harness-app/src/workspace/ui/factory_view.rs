@@ -505,7 +505,7 @@ fn header_controls(run: &Run, facts: StageFacts) -> HeaderControls {
     }
 }
 
-/// The graph's header line: `PIPELINE · 3 OF 4` (the current stage's
+/// The graph's header line: `PIPELINE · 4 OF 5` (the current stage's
 /// column among the workflow's) while the run is active, else `PIPELINE`.
 fn pipeline_label(bp: &Blueprint, run: &Run) -> String {
     match progress_label(bp, run).rsplit_once(" · ") {
@@ -1870,7 +1870,7 @@ impl HarnessWorkspace {
         col.into_any_element()
     }
 
-    /// The run's graph, under a `PIPELINE · 3 OF 4` line with **Show skip
+    /// The run's graph, under a `PIPELINE · 4 OF 5` line with **Show skip
     /// routes**: its routes painted on a canvas, a hover target with the
     /// route's `when` at the middle of each, loop labels, and a clickable
     /// box per stage. Scrolls sideways when it does not fit.
@@ -1998,7 +1998,7 @@ impl HarnessWorkspace {
                 .when_some(about, |d, text| d.tooltip(tip(text)))
                 .on_click(cx.listener(move |ws, _, _, cx| ws.open_factory_stage(&click, cx)))
         });
-        // `PIPELINE · 3 OF 4`, and the toggle for the skip routes the run
+        // `PIPELINE · 4 OF 5`, and the toggle for the skip routes the run
         // did not take.
         let skips = view.show_skip_routes;
         let heading = div()
@@ -2451,7 +2451,7 @@ mod tests {
                 ..run.attempts[0].clone()
             });
         }
-        assert_eq!(pipeline_label(&bp, &run), "PIPELINE · 3 OF 4");
+        assert_eq!(pipeline_label(&bp, &run), "PIPELINE · 4 OF 5");
         run.state = RunState::Completed;
         assert_eq!(pipeline_label(&bp, &run), "PIPELINE");
     }

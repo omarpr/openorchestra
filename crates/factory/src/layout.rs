@@ -293,13 +293,14 @@ mod tests {
             vec![
                 ("triage", 0, 0),
                 ("spec", 1, 0),
-                ("implement", 2, 0),
-                ("handoff", 3, 0)
+                ("plan", 2, 0),
+                ("implement", 3, 0),
+                ("handoff", 4, 0)
             ]
         );
         assert!(l.edges.iter().all(|e| e.kind == EdgeKind::Forward));
-        assert_eq!(l.edges.len(), 5); // triage→spec, triage→implement, triage→handoff, spec→implement, implement→handoff
-        assert_eq!((l.columns, l.rows), (4, 1));
+        assert_eq!(l.edges.len(), 7); // triage→{spec,implement,handoff}, spec→{implement,plan}, plan→implement, implement→handoff
+        assert_eq!((l.columns, l.rows), (5, 1));
     }
 
     #[test]
@@ -368,7 +369,10 @@ mod tests {
         let bp = Blueprint::builtin();
         assert_eq!(
             reruns_for(&bp, None),
-            vec![("spec".to_string(), Rerun::Feedback)]
+            vec![
+                ("spec".to_string(), Rerun::Feedback),
+                ("plan".to_string(), Rerun::Feedback)
+            ]
         );
         let l = layout(&bp, &reruns_for(&bp, None));
         assert!(l.edges.iter().any(|e| e.from == "spec"
@@ -422,13 +426,17 @@ mod tests {
             reruns_for(&bp, Some(&run)),
             vec![
                 ("triage".to_string(), Rerun::Retry),
-                ("spec".to_string(), Rerun::Feedback)
+                ("spec".to_string(), Rerun::Feedback),
+                ("plan".to_string(), Rerun::Feedback)
             ]
         );
         let off = run_of(&["triage"], &[("spec", false), ("implement", true)]);
         assert_eq!(
             reruns_for(&bp, Some(&off)),
-            vec![("implement".to_string(), Rerun::Feedback)]
+            vec![
+                ("implement".to_string(), Rerun::Feedback),
+                ("plan".to_string(), Rerun::Feedback)
+            ]
         );
     }
 
@@ -452,12 +460,17 @@ mod tests {
         .iter()
         .map(|s| attempt(s, 1))
         .collect();
-        assert_eq!(reruns_for(&bp, Some(&run)), vec![]);
+        // The plan splits, so it always waits for approval and draws feedback.
+        let plan = vec![("plan".to_string(), Rerun::Feedback)];
+        assert_eq!(reruns_for(&bp, Some(&run)), plan);
         // A Retry straight after a stalled attempt is still drawn.
         run.attempts.push(attempt("monitor_ci", 3));
         assert_eq!(
             reruns_for(&bp, Some(&run)),
-            vec![("monitor_ci".to_string(), Rerun::Retry)]
+            vec![
+                ("plan".to_string(), Rerun::Feedback),
+                ("monitor_ci".to_string(), Rerun::Retry)
+            ]
         );
     }
 
@@ -467,13 +480,19 @@ mod tests {
         let run = run_of(&["triage", "spec", "spec", "implement"], &[]);
         assert_eq!(
             reruns_for(&bp, Some(&run)),
-            vec![("spec".to_string(), Rerun::Feedback)]
+            vec![
+                ("spec".to_string(), Rerun::Feedback),
+                ("plan".to_string(), Rerun::Feedback)
+            ]
         );
         // With approval off, the same repeat is drawn as a rerun.
         let off = run_of(&["triage", "spec", "spec"], &[("spec", false)]);
         assert_eq!(
             reruns_for(&bp, Some(&off)),
-            vec![("spec".to_string(), Rerun::Retry)]
+            vec![
+                ("spec".to_string(), Rerun::Retry),
+                ("plan".to_string(), Rerun::Feedback)
+            ]
         );
     }
 

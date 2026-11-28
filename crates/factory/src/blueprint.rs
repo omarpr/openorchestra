@@ -682,6 +682,7 @@ fn builtin_prompt(path: &str) -> std::io::Result<String> {
     let text = match path {
         "stages/triage.md" => include_str!("../blueprints/default/stages/triage.md"),
         "stages/spec.md" => include_str!("../blueprints/default/stages/spec.md"),
+        "stages/plan.md" => include_str!("../blueprints/default/stages/plan.md"),
         "stages/implement.md" => include_str!("../blueprints/default/stages/implement.md"),
         "stages/self_review.md" => include_str!("../blueprints/ready-pr/stages/self_review.md"),
         "stages/code_review_fixes.md" => {
@@ -762,7 +763,7 @@ mod tests {
         assert_eq!(bp.start, "triage");
         assert_eq!(
             bp.stage_order(),
-            vec!["triage", "spec", "implement", "handoff"]
+            vec!["triage", "spec", "implement", "handoff", "plan"]
         );
         let triage = bp.stage("triage").unwrap();
         let targets: Vec<_> = triage.to.iter().map(|r| r.stage.as_str()).collect();
@@ -914,14 +915,16 @@ mod tests {
                 "spec",
                 "implement",
                 "handoff",
+                "plan",
                 "self_review",
                 "code_review_fixes",
+                "sync_base",
                 "create_pr",
                 "monitor_ci",
                 "ci_fixes"
             ]
         );
-        assert_eq!(bp.stages.len(), 9);
+        assert_eq!(bp.stages.len(), 11);
     }
 
     #[test]
@@ -1350,5 +1353,93 @@ mod tests {
         assert!(out.contains("does: sync_base"));
         assert_eq!(Blueprint::parse(&out, &no_files).unwrap(), bp);
         assert_eq!(bad_key("      does: sync_base\n      to:\n        - { stage: end }\n        - { stage: a }\n"), "sync_base takes one route");
+    }
+
+    fn routes_of(bp: &Blueprint, stage: &str) -> Vec<(String, Option<String>)> {
+        bp.stage(stage)
+            .unwrap()
+            .to
+            .iter()
+            .map(|r| (r.stage.clone(), r.when.clone()))
+            .collect()
+    }
+
+    #[test]
+    fn both_builtins_have_a_plan_stage_that_splits() {
+        for bp in Blueprint::builtins() {
+            let plan = bp.stage("plan").unwrap();
+            assert_eq!(plan.split.as_deref(), Some("implement"), "{}", bp.name);
+            assert!(plan.approval, "{}", bp.name);
+            assert!(!bp.is_foreman(plan));
+            assert!(plan.about.is_some());
+            let inputs: Vec<&str> = plan.inputs.iter().map(|f| f.name.as_str()).collect();
+            for name in ["request", "triage", "spec"] {
+                assert!(inputs.contains(&name), "{} {name}", bp.name);
+            }
+            let outputs: Vec<&str> = plan.outputs.iter().map(|f| f.name.as_str()).collect();
+            assert_eq!(outputs, ["items", "coverage", "plan_path"], "{}", bp.name);
+            assert!(plan.prompt.contains("`coverage`") && plan.prompt.contains("1-based"));
+            assert_eq!(
+                routes_of(&bp, "spec"),
+                [
+                    (
+                        "implement".to_string(),
+                        Some("The spec fits one pull request.".to_string())
+                    ),
+                    (
+                        "plan".to_string(),
+                        Some("The spec needs several pull requests.".to_string())
+                    ),
+                ],
+                "{}",
+                bp.name
+            );
+            assert_eq!(Blueprint::parse(&bp.to_yaml(), &no_files).unwrap(), bp);
+            assert_eq!(Blueprint::from_folder(&bp.to_folder()).unwrap(), bp);
+        }
+    }
+
+    #[test]
+    fn ready_pr_syncs_before_create_pr() {
+        let bp = ready_pr();
+        let sync = bp.stage("sync_base").unwrap();
+        assert!(bp.is_foreman(sync));
+        assert_eq!(sync.does, Some(ForemanJob::SyncBase));
+        assert_eq!(
+            routes_of(&bp, "sync_base"),
+            [("create_pr".to_string(), None)]
+        );
+        // Nothing but sync_base leads into create_pr.
+        let into_create: Vec<&str> = bp
+            .stages
+            .values()
+            .filter(|s| s.to.iter().any(|r| r.stage == "create_pr"))
+            .map(|s| s.name.as_str())
+            .collect();
+        assert_eq!(into_create, ["sync_base"]);
+        let review = routes_of(&bp, "self_review");
+        assert_eq!(review[1].0, "sync_base");
+        // Request to PR is unchanged: no sync_base.
+        assert!(Blueprint::builtin().stage("sync_base").is_none());
+    }
+
+    #[test]
+    fn prompts_carry_the_reading_list_lines() {
+        for bp in Blueprint::builtins() {
+            let implement = &bp.stage("implement").unwrap().prompt;
+            for line in [
+                "If the request reports a bug, first write a test that fails because of it, then fix it.",
+                "Update the docs and the changelog if the repository keeps them.",
+                "When an `item` input is present, build only that item",
+            ] {
+                assert!(implement.contains(line), "{} implement: {line}", bp.name);
+            }
+        }
+        let bp = ready_pr();
+        let review = &bp.stage("self_review").unwrap().prompt;
+        assert!(review.contains(
+            "Check that the change does what the original request asked, not only what the spec says."
+        ));
+        assert!(review.contains("When an `item` input is present, review only that item"));
     }
 }

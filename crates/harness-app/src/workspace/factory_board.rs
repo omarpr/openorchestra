@@ -942,7 +942,7 @@ pub(crate) fn activity_text(a: Activity) -> String {
     }
 }
 
-/// How far along `run` is: `implement · 3 of 4` (the current stage and its
+/// How far along `run` is: `implement · 4 of 5` (the current stage and its
 /// column among the workflow's chips) while it is active, else empty.
 pub(crate) fn progress_label(bp: &Blueprint, run: &Run) -> String {
     if !run.is_active() {
@@ -1779,6 +1779,7 @@ pub(crate) mod tests {
             [
                 ("triage", StageMark::Visited),
                 ("spec", StageMark::Current(CurrentTone::Waiting)),
+                ("plan", StageMark::NotReached),
                 ("implement", StageMark::NotReached),
                 ("handoff", StageMark::NotReached),
             ]
@@ -1790,7 +1791,7 @@ pub(crate) mod tests {
         let bp = Blueprint::builtin();
         let mut memo = Memo::new(4);
         let first = chip_order_in(&mut memo, &bp);
-        assert_eq!(&*first, ["triage", "spec", "implement", "handoff"]);
+        assert_eq!(&*first, ["triage", "spec", "plan", "implement", "handoff"]);
         // An equal workflow (a clone, say) is the same key.
         assert!(Rc::ptr_eq(&first, &chip_order_in(&mut memo, &bp.clone())));
         // A changed one is another key, worked out again.
@@ -2056,7 +2057,7 @@ pub(crate) mod tests {
         let bp = Blueprint::builtin();
         let mut r = run("r", "1", running("implement"));
         r.attempts.push(attempt("implement", "1", None));
-        assert_eq!(progress_label(&bp, &r), "implement · 3 of 4");
+        assert_eq!(progress_label(&bp, &r), "implement · 4 of 5");
         r.state = RunState::Completed;
         assert_eq!(progress_label(&bp, &r), "");
     }
@@ -2402,7 +2403,7 @@ pub(crate) mod tests {
         assert_eq!(b.items[1].path, None);
         assert_eq!(
             b.moves_on_when.as_deref(),
-            Some("The spec is written and committed.")
+            Some("The spec fits one pull request.")
         );
     }
 
@@ -2557,14 +2558,14 @@ pub(crate) mod tests {
             .map(|e| (e.from.as_str(), e.to.as_str()))
             .collect();
         assert_eq!(back, [("code_review_fixes", "self_review"), ("ci_fixes", "monitor_ci")]);
-        assert_eq!(l.nodes.len(), 9, "every stage has a box");
+        assert_eq!(l.nodes.len(), 11, "every stage has a box");
         // The app's own stages, which wear the app glyph.
         let foreman: Vec<&str> = bp
             .stage_order()
             .into_iter()
             .filter(|s| bp.is_foreman(bp.stage(s).unwrap()))
             .collect();
-        assert_eq!(foreman, ["handoff", "create_pr", "monitor_ci"]);
+        assert_eq!(foreman, ["handoff", "sync_base", "create_pr", "monitor_ci"]);
     }
 
     #[test]

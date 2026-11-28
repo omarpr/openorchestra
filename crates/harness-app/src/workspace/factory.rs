@@ -3358,7 +3358,8 @@ mod tests {
             vec![
                 ("triage".to_string(), false),
                 ("spec".to_string(), true),
-                ("implement".to_string(), false)
+                ("implement".to_string(), false),
+                ("plan".to_string(), true)
             ]
         );
     }
