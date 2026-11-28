@@ -158,7 +158,7 @@ pub(crate) fn boxes(bp: &Blueprint, stage: Option<&str>) -> Vec<(TextField, Stri
             out.push((TextField::FieldDescription(side, i), f.description.clone()));
         }
     }
-    if !(foreman && st.does == Some(ForemanJob::WatchCi)) {
+    if !::factory::edit::routes_fixed(bp, st) {
         for (i, r) in st.to.iter().enumerate() {
             out.push((TextField::RouteWhen(i), r.when.clone().unwrap_or_default()));
         }

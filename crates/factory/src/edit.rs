@@ -41,8 +41,20 @@ fn agent_worker(bp: &Blueprint, except: Option<&str>) -> String {
         .unwrap_or_else(|| "builder".to_string())
 }
 
+/// Whether a stage's routes are set by its job, not by hand: an app stage
+/// whose job routes on its outcomes (Watch CI's green and red).
+pub fn routes_fixed(bp: &Blueprint, stage: &Stage) -> bool {
+    bp.is_foreman(stage)
+        && !stage
+            .does
+            .unwrap_or(ForemanJob::Deliver)
+            .outcomes()
+            .is_empty()
+}
+
 /// Add an agent stage named `stage_N` (lowest free N), ending the workflow;
-/// with `after`, that stage gets a route to it. Returns the new name.
+/// with `after`, that stage gets a route to it, unless its routes are
+/// fixed ([`routes_fixed`]). Returns the new name.
 pub fn add_stage(bp: &mut Blueprint, after: Option<&str>) -> String {
     let name = (1..)
         .map(|n| format!("stage_{n}"))
@@ -70,7 +82,8 @@ pub fn add_stage(bp: &mut Blueprint, after: Option<&str>) -> String {
             does: None,
         },
     );
-    if let Some(from) = after.and_then(|a| bp.stages.get_mut(a)) {
+    let linked = after.filter(|a| bp.stage(a).is_some_and(|s| !routes_fixed(bp, s)));
+    if let Some(from) = linked.and_then(|a| bp.stages.get_mut(a)) {
         from.to.push(Route {
             stage: name.clone(),
             when: None,
@@ -218,9 +231,100 @@ pub fn effort_levels(agent: Option<&str>) -> Vec<&'static str> {
     }
 }
 
-/// Everything wrong with the workflow. Errors use the loader's own messages.
-pub fn problems(bp: &Blueprint, other_names: &[&str]) -> Problems {
+/// The error of a workflow the loader reads back as another one.
+pub const NOT_LOADED_BACK: &str = "this workflow would not load back as edited";
+
+/// Device names Windows reserves, whatever the extension.
+const WINDOWS_RESERVED: [&str; 22] = [
+    "con", "prn", "aux", "nul", "com1", "com2", "com3", "com4", "com5", "com6", "com7", "com8",
+    "com9", "lpt1", "lpt2", "lpt3", "lpt4", "lpt5", "lpt6", "lpt7", "lpt8", "lpt9",
+];
+
+/// Whether Windows refuses `name` as a file name: a reserved device name,
+/// ignoring case, with or without an extension.
+fn windows_reserved(name: &str) -> bool {
+    let stem = name.split('.').next().unwrap_or(name);
+    WINDOWS_RESERVED
+        .iter()
+        .any(|r| r.eq_ignore_ascii_case(stem))
+}
+
+fn reserved_problem(stage: Option<&str>, name: &str) -> Problem {
+    Problem {
+        stage: stage.map(str::to_string),
+        text: format!("‘{name}’ is a reserved file name on Windows"),
+    }
+}
+
+/// `bp` as written and read back, where that only tidies it: each stage
+/// named by its key, an app stage's job given (Deliver when none is), an
+/// agent stage's Deliver dropped, About and field descriptions trimmed (an
+/// empty About unset).
+fn as_read_back(bp: &Blueprint) -> Blueprint {
+    let mut out = bp.clone();
+    for (key, s) in &mut out.stages {
+        let foreman = s.worker == bp.worker;
+        s.name = key.clone();
+        s.does = if foreman {
+            Some(s.does.unwrap_or(ForemanJob::Deliver))
+        } else {
+            s.does.filter(|j| *j != ForemanJob::Deliver)
+        };
+        s.about = s
+            .about
+            .as_deref()
+            .map(str::trim)
+            .filter(|a| !a.is_empty())
+            .map(str::to_string);
+        for f in s.inputs.iter_mut().chain(&mut s.outputs) {
+            f.description = f.description.trim().to_string();
+        }
+    }
+    out
+}
+
+/// `bp` written as its folder and read back by the loader: the error the
+/// loader gives, or [`NOT_LOADED_BACK`] (naming the first stage that reads
+/// back otherwise) when what it reads is not `bp` up to tidying.
+pub fn load_back(bp: &Blueprint) -> Result<Blueprint, Problem> {
+    let read = Blueprint::from_folder(&bp.to_folder()).map_err(|e| {
+        let stage = match &e {
+            BlueprintError::BadStageKey { stage, .. }
+            | BlueprintError::UnknownTarget { stage, .. }
+            | BlueprintError::NoRoute(stage)
+            | BlueprintError::BadField { stage, .. }
+            | BlueprintError::Prompt { stage, .. } => Some(stage.clone()),
+            BlueprintError::BadStageName(n) => Some(n.clone()),
+            _ => None,
+        };
+        Problem {
+            stage,
+            text: e.to_string(),
+        }
+    })?;
+    let edited = as_read_back(bp);
+    if read == edited {
+        return Ok(read);
+    }
+    let stage = edited
+        .stages
+        .keys()
+        .chain(read.stages.keys())
+        .find(|k| edited.stages.get(*k) != read.stages.get(*k))
+        .cloned();
+    Err(Problem {
+        stage,
+        text: NOT_LOADED_BACK.to_string(),
+    })
+}
+
+/// Everything wrong with the workflow, saved in the folder `folder` (none
+/// for the legacy file). Errors use the loader's own messages.
+pub fn problems(bp: &Blueprint, other_names: &[&str], folder: Option<&str>) -> Problems {
     let mut out = Problems::default();
+    if let Some(folder) = folder.filter(|f| windows_reserved(f)) {
+        out.errors.push(reserved_problem(None, folder));
+    }
     let name = bp.name.trim();
     if name.is_empty() {
         out.errors.push(Problem {
@@ -234,6 +338,10 @@ pub fn problems(bp: &Blueprint, other_names: &[&str]) -> Problems {
         });
     }
     for (key, s) in &bp.stages {
+        // Prompt files are named after stages.
+        if is_plain_stage_name(key) && windows_reserved(key) {
+            out.errors.push(reserved_problem(Some(key), key));
+        }
         let mut err = |e: BlueprintError| {
             out.errors.push(Problem {
                 stage: Some(key.clone()),
@@ -306,20 +414,8 @@ pub fn problems(bp: &Blueprint, other_names: &[&str]) -> Problems {
         }
     }
     if out.errors.is_empty() {
-        if let Err(e) = Blueprint::from_folder(&bp.to_folder()) {
-            let stage = match &e {
-                BlueprintError::BadStageKey { stage, .. }
-                | BlueprintError::UnknownTarget { stage, .. }
-                | BlueprintError::NoRoute(stage)
-                | BlueprintError::BadField { stage, .. }
-                | BlueprintError::Prompt { stage, .. } => Some(stage.clone()),
-                BlueprintError::BadStageName(n) => Some(n.clone()),
-                _ => None,
-            };
-            out.errors.push(Problem {
-                stage,
-                text: e.to_string(),
-            });
+        if let Err(problem) = load_back(bp) {
+            out.errors.push(problem);
         }
     }
     let order = bp.stage_order();
@@ -360,7 +456,8 @@ pub fn problems(bp: &Blueprint, other_names: &[&str]) -> Problems {
 }
 
 /// The folder a workflow is saved in: lowercase, anything outside
-/// `[a-z0-9_-]` becomes `-`, runs of `-` collapse; `-2`, `-3`, … when taken.
+/// `[a-z0-9_-]` becomes `-`, runs of `-` collapse, `-wf` after a name
+/// Windows reserves; `-2`, `-3`, … when taken.
 pub fn folder_name(name: &str, existing: &[&str]) -> String {
     let mut base = String::new();
     for c in name.to_lowercase().chars() {
@@ -375,7 +472,14 @@ pub fn folder_name(name: &str, existing: &[&str]) -> String {
         base.push(c);
     }
     let base = base.trim_matches('-');
-    let base = if base.is_empty() { "workflow" } else { base };
+    let base = if base.is_empty() {
+        "workflow".to_string()
+    } else if windows_reserved(base) {
+        format!("{base}-wf")
+    } else {
+        base.to_string()
+    };
+    let base = base.as_str();
     if !existing.contains(&base) {
         return base.to_string();
     }
@@ -555,43 +659,43 @@ mod tests {
         let mut bp = sample();
         bp.stages.get_mut("build").unwrap().to[0].stage = "nowhere".into();
         bp.stages.get_mut("pr").unwrap().to.clear();
-        let p = problems(&bp, &[]);
+        let p = problems(&bp, &[], None);
         assert_eq!(p.errors.len(), 2);
         assert_eq!(p.errors[0].stage.as_deref(), Some("build"));
         assert!(p.errors[0].text.contains("nowhere"));
         assert_eq!(p.errors[1].stage.as_deref(), Some("pr"));
         assert!(p.errors[1].text.contains("no route"));
-        assert!(problems(&sample(), &[]).errors.is_empty());
+        assert!(problems(&sample(), &[], None).errors.is_empty());
     }
 
     #[test]
     fn name_must_differ_from_every_other_workflow() {
         let mut bp = sample();
         bp.name = "  ".into();
-        let p = problems(&bp, &[]);
+        let p = problems(&bp, &[], None);
         assert_eq!(p.errors[0].text, "the workflow needs a name");
         assert_eq!(p.errors[0].stage, None);
         bp.name = "Request to PR".into();
-        let p = problems(&bp, &["Other", "Request to PR"]);
+        let p = problems(&bp, &["Other", "Request to PR"], None);
         assert_eq!(
             p.errors[0].text,
             "another workflow is called ‘Request to PR’"
         );
-        assert!(problems(&bp, &["Other"]).errors.is_empty());
+        assert!(problems(&bp, &["Other"], None).errors.is_empty());
     }
 
     #[test]
     fn unreachable_stage_is_a_warning_not_an_error() {
         let mut bp = sample();
         let n = add_stage(&mut bp, None);
-        let p = problems(&bp, &[]);
+        let p = problems(&bp, &[], None);
         assert!(p.errors.is_empty());
         assert_eq!(p.warnings.len(), 1);
         assert_eq!(p.warnings[0].stage.as_deref(), Some(n.as_str()));
         assert_eq!(p.warnings[0].text, "not reachable from the start");
         let mut bp = sample();
         bp.stages.get_mut("done").unwrap().to[0].stage = "build".into();
-        let p = problems(&bp, &[]);
+        let p = problems(&bp, &[], None);
         assert!(p.errors.is_empty());
         assert!(p
             .warnings
@@ -603,7 +707,7 @@ mod tests {
     fn effort_outside_the_agents_levels_warns() {
         let mut bp = sample();
         bp.stages.get_mut("build").unwrap().effort = Some("max".into());
-        let p = problems(&bp, &[]);
+        let p = problems(&bp, &[], None);
         assert_eq!(p.warnings.len(), 1);
         assert_eq!(
             p.warnings[0].text,
@@ -663,7 +767,7 @@ mod tests {
         let mut twin = bp.stage("build").unwrap().clone();
         twin.name = "Build".into();
         bp.stages.insert("Build".into(), twin);
-        let p = problems(&bp, &[]);
+        let p = problems(&bp, &[], None);
         assert_eq!(
             p.errors,
             [Problem {
@@ -719,13 +823,13 @@ mod tests {
     fn fallback_errors_name_their_stage() {
         let mut bp = sample();
         bp.start = "ghost".into();
-        let p = problems(&bp, &[]);
+        let p = problems(&bp, &[], None);
         assert_eq!(p.errors.len(), 1);
         assert_eq!(p.errors[0].stage, None);
         // An error only the loader sees: a stage key the editor checks miss.
         let mut bp = sample();
         bp.stages.get_mut("build").unwrap().agent = Some("nope".into());
-        let p = problems(&bp, &[]);
+        let p = problems(&bp, &[], None);
         assert_eq!(p.errors[0].stage.as_deref(), Some("build"));
     }
 
@@ -767,7 +871,7 @@ mod tests {
         for (stage, edit) in cases {
             let mut bp = sample();
             edit(&mut bp);
-            let p = problems(&bp, &[]);
+            let p = problems(&bp, &[], None);
             assert_eq!(p.errors.len(), 1, "{stage}");
             assert_eq!(p.errors[0].stage.as_deref(), Some(stage));
             let loader = Blueprint::parse(&bp.to_yaml(), &no_files).unwrap_err();
@@ -786,7 +890,7 @@ mod tests {
         // The loader reads `Notes: d` as more of `summary`'s description.
         let read = reparses(&bp);
         assert_eq!(read.stage("build").unwrap().outputs.len(), 1);
-        let p = problems(&bp, &[]);
+        let p = problems(&bp, &[], None);
         assert_eq!(p.errors.len(), 1, "{p:?}");
         assert_eq!(p.errors[0].stage.as_deref(), Some("build"));
         assert_eq!(
@@ -799,8 +903,104 @@ mod tests {
         );
         // A name the loader reads back is fine.
         bp.stages.get_mut("build").unwrap().outputs[1].name = "_notes_2".into();
-        assert!(problems(&bp, &[]).errors.is_empty());
+        assert!(problems(&bp, &[], None).errors.is_empty());
         assert_eq!(reparses(&bp).stage("build").unwrap().outputs.len(), 2);
+    }
+
+    #[test]
+    fn a_workflow_that_would_not_load_back_as_edited_is_an_error() {
+        // A newline in a field's description: the loader reads the second
+        // line as a field of its own.
+        let mut bp = sample();
+        bp.stages.get_mut("build").unwrap().outputs = vec![Field {
+            name: "summary".into(),
+            description: "what was done\nnotes: and more".into(),
+        }];
+        assert!(Blueprint::from_folder(&bp.to_folder()).is_ok());
+        let p = problems(&bp, &[], None);
+        assert_eq!(
+            p.errors,
+            [Problem {
+                stage: Some("build".into()),
+                text: NOT_LOADED_BACK.into(),
+            }]
+        );
+        assert_eq!(
+            NOT_LOADED_BACK,
+            "this workflow would not load back as edited"
+        );
+        assert_eq!(load_back(&bp).unwrap_err(), p.errors[0]);
+
+        // What the file form only tidies is no difference: an app stage
+        // without a job (Deliver), an About with spaces round it.
+        let mut bp = sample();
+        bp.stages.get_mut("done").unwrap().does = None;
+        bp.stages.get_mut("build").unwrap().about = Some("Builds it. ".into());
+        bp.stages.get_mut("pr").unwrap().about = Some("  ".into());
+        bp.stages.get_mut("build").unwrap().outputs = vec![Field {
+            name: "summary".into(),
+            description: " padded ".into(),
+        }];
+        assert!(problems(&bp, &[], None).errors.is_empty());
+        let read = load_back(&bp).unwrap();
+        assert_eq!(read.stage("done").unwrap().does, Some(ForemanJob::Deliver));
+        assert_eq!(
+            read.stage("build").unwrap().about.as_deref(),
+            Some("Builds it.")
+        );
+    }
+
+    #[test]
+    fn add_stage_after_a_fixed_route_job_adds_it_unlinked() {
+        let mut bp = sample();
+        let before = bp.stage("watch").unwrap().to.clone();
+        let n = add_stage(&mut bp, Some("watch"));
+        assert!(bp.stage(&n).is_some());
+        assert_eq!(bp.stage("watch").unwrap().to, before);
+        assert!(problems(&bp, &[], None).errors.is_empty());
+        assert!(routes_fixed(&bp, bp.stage("watch").unwrap()));
+        for free in ["build", "pr", "done"] {
+            assert!(!routes_fixed(&bp, bp.stage(free).unwrap()), "{free}");
+        }
+    }
+
+    #[test]
+    fn windows_reserved_names_are_an_error() {
+        for name in [
+            "con", "CON", "Aux", "nul", "prn", "com1", "COM9", "lpt1", "Lpt9",
+        ] {
+            let mut bp = sample();
+            rename_stage(&mut bp, "build", name).unwrap();
+            let p = problems(&bp, &[], None);
+            assert_eq!(
+                p.errors,
+                [Problem {
+                    stage: Some(name.into()),
+                    text: format!("‘{name}’ is a reserved file name on Windows"),
+                }],
+                "{name}"
+            );
+        }
+        for fine in ["console", "com10", "lpt", "com0", "nul_2"] {
+            let mut bp = sample();
+            rename_stage(&mut bp, "build", fine).unwrap();
+            assert!(problems(&bp, &[], None).errors.is_empty(), "{fine}");
+        }
+        for folder in ["aux", "Con.d", "nul.txt", "com3.x.y"] {
+            assert_eq!(
+                problems(&sample(), &[], Some(folder)).errors,
+                [Problem {
+                    stage: None,
+                    text: format!("‘{folder}’ is a reserved file name on Windows"),
+                }],
+                "{folder}"
+            );
+        }
+        assert!(problems(&sample(), &[], Some("my-con")).errors.is_empty());
+        assert_eq!(folder_name("CON", &[]), "con-wf");
+        assert_eq!(folder_name("lpt1", &["lpt1-wf"]), "lpt1-wf-2");
+        assert_eq!(folder_name("Nul!", &[]), "nul-wf");
+        assert_eq!(folder_name("console", &[]), "console");
     }
 
     #[test]
@@ -817,6 +1017,6 @@ mod tests {
             },
         ];
         assert!(Blueprint::parse(&bp.to_yaml(), &no_files).is_ok());
-        assert!(problems(&bp, &[]).errors.is_empty());
+        assert!(problems(&bp, &[], None).errors.is_empty());
     }
 }

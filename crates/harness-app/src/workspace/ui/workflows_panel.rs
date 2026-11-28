@@ -599,7 +599,7 @@ impl HarnessWorkspace {
         hx: &HarnessTheme,
         cx: &mut Context<Self>,
     ) -> AnyElement {
-        let fixed = bp.is_foreman(st) && st.does == Some(ForemanJob::WatchCi);
+        let fixed = ::factory::edit::routes_fixed(bp, st);
         let editable = panel.is_some();
         let targets: Vec<String> = bp
             .stages

@@ -28,6 +28,7 @@ pub struct WorkflowFolder {
     pub prompts: BTreeMap<String, String>,
 }
 
+/// Its optional keys default, so JSON written before one was added reads.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Stage {
     pub name: String,
@@ -38,15 +39,21 @@ pub struct Stage {
     pub prompt: String,
     pub to: Vec<Route>,
     /// A line or two for people on what the stage does; not the agent's prompt.
+    #[serde(default)]
     pub about: Option<String>,
     /// The agent kind that runs the stage, as written (`claude-code`,
     /// `codex`, `pi`, `other`); `None` = the task's agent.
+    #[serde(default)]
     pub agent: Option<String>,
+    #[serde(default)]
     pub model: Option<String>,
+    #[serde(default)]
     pub effort: Option<String>,
     /// How many attempts the stage may have in one run; `None` = no cap.
+    #[serde(default)]
     pub max_rounds: Option<u32>,
     /// What a foreman stage does; `Some` on every foreman stage.
+    #[serde(default)]
     pub does: Option<ForemanJob>,
 }
 
@@ -91,6 +98,7 @@ pub struct Field {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Route {
     pub stage: String,
+    #[serde(default)]
     pub when: Option<String>,
 }
 
@@ -667,6 +675,29 @@ mod tests {
         assert!(Blueprint::from_folder(&bp.to_folder()).is_err());
         let json = serde_json::to_string(&bp).unwrap();
         assert_eq!(serde_json::from_str::<Blueprint>(&json).unwrap(), bp);
+    }
+
+    #[test]
+    fn json_without_a_stages_optional_keys_still_reads() {
+        // As written before a key was added: each optional one left out.
+        let bp = Blueprint::builtin_named("Request to Ready PR").unwrap();
+        let mut json = serde_json::to_value(&bp).unwrap();
+        for stage in json["stages"].as_object_mut().unwrap().values_mut() {
+            let stage = stage.as_object_mut().unwrap();
+            for key in ["about", "agent", "model", "effort", "max_rounds", "does"] {
+                assert!(stage.remove(key).is_some(), "{key}");
+            }
+            for route in stage["to"].as_array_mut().unwrap() {
+                route.as_object_mut().unwrap().remove("when");
+            }
+        }
+        let read: Blueprint = serde_json::from_value(json).unwrap();
+        let triage = read.stage("triage").unwrap();
+        assert_eq!((triage.about.as_deref(), triage.does), (None, None));
+        assert!(read
+            .stages
+            .values()
+            .all(|s| s.to.iter().all(|r| r.when.is_none())));
     }
 
     fn no_files(_: &str) -> std::io::Result<String> {

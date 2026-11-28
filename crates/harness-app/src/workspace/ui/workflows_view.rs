@@ -224,11 +224,16 @@ pub(crate) fn stage_icon_kind(bp: &Blueprint, stage: &str) -> Option<AgentKind> 
         .map(AgentKind::from)
 }
 
-/// The problems of the workflow shown for `sources[chosen]`.
+/// The problems of the workflow shown for `sources[chosen]`, in its own
+/// folder when it has one.
 pub(crate) fn shown_problems(bp: &Blueprint, sources: &[WorkflowSource], chosen: usize) -> Problems {
     let names = other_names(sources, chosen);
     let names: Vec<&str> = names.iter().map(String::as_str).collect();
-    problems(bp, &names)
+    let folder = match sources.get(chosen).map(|s| &s.origin) {
+        Some(Origin::Folder(dir)) => dir.file_name().map(|n| n.to_string_lossy().into_owned()),
+        _ => None,
+    };
+    problems(bp, &names, folder.as_deref())
 }
 
 /// What the page works out once per change of the workflow it shows, not
@@ -1648,6 +1653,16 @@ mod tests {
         assert_eq!(menu_items(EntryKind::Replaced), [Delete]);
         let labels: Vec<&str> = [Rename, Duplicate, Delete].iter().map(|m| m.label()).collect();
         assert_eq!(labels, ["Rename", "Duplicate", "Delete"]);
+    }
+
+    #[test]
+    fn a_folder_windows_reserves_blocks_save() {
+        let sources = vec![yours("aux", "Mine"), yours("mine", "Other")];
+        let p = shown_problems(&named("Mine"), &sources, 0);
+        assert_eq!(p.errors.len(), 1, "{p:?}");
+        assert_eq!(p.errors[0].text, "‘aux’ is a reserved file name on Windows");
+        assert!(!save_enabled(EntryKind::Yours, &p));
+        assert!(shown_problems(&named("Other"), &sources, 1).errors.is_empty());
     }
 
     #[test]
