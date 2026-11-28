@@ -145,7 +145,10 @@ runs keeps several ideas from swamping the machine.
 
 - **Active** = a run in `Running` (an agent or the app working). Runs
   waiting for the owner (`AwaitingApproval`, `NeedsYou`), `Held`, `Queued`,
-  `Split`, `Failed` and `Completed` don't count.
+  `Split`, `Failed` and `Completed` don't count. Nor does a run whose
+  current stage is a `watch_ci` job: a CI wait can last up to two hours and
+  uses no agent (owner's decision, 2026-11-28). Answers, corrections and a
+  stalled agent resuming go straight to the open agent without a slot.
 - `prefs.factory_max_active`, default 3, set in Settings → Factory
   **(my call)**.
 - A run that would start while the cap is full is `Queued` (a new state,
