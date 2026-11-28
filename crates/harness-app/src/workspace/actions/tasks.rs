@@ -98,7 +98,8 @@ impl HarnessWorkspace {
             }
         });
         let brief = cx.new(|cx| {
-            let mut e = Editor::auto_height(3, 8, window, cx);
+            // Five lines even empty: the brief is the request.
+            let mut e = Editor::auto_height(5, 12, window, cx);
             e.set_placeholder_text("What should the agents work on?", window, cx);
             e
         });

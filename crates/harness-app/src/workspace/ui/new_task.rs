@@ -67,15 +67,15 @@ impl HarnessWorkspace {
 
         let card = dialog.focus.card(div().id("new-task-card"), title);
         let card =
-            card.w(px(480.0).min(window.viewport_size().width - px(24.0)))
+            card.w(px(DIALOG_W).min(window.viewport_size().width - px(24.0)))
                 // As tall as the window allows: a fixed cap squeezed the
                 // project list to one row once the factory stages were added.
                 .max_h(window.viewport_size().height - px(48.0))
                 .overflow_y_scroll()
                 .flex()
                 .flex_col()
-                .gap_3()
-                .p_4()
+                .gap_4()
+                .p_5()
                 .rounded_lg()
                 .bg(hx.surface2)
                 .border_1()
@@ -127,7 +127,7 @@ impl HarnessWorkspace {
                         .flex_col()
                         .gap_1()
                         .child(field_label("Name"))
-                        .child(task_input("Name", &dialog.name, false, name_error, hx, cx))
+                        .child(dialog_input(task_input("Name", &dialog.name, false, name_error, hx, cx)))
                         .when_some(name_error, |d, error| {
                             d.child(
                                 div()
@@ -151,7 +151,7 @@ impl HarnessWorkspace {
                         } else {
                             "Brief"
                         }))
-                        .child(task_input("Brief", &dialog.brief, true, brief_error, hx, cx))
+                        .child(dialog_box(task_input("Brief", &dialog.brief, true, brief_error, hx, cx)))
                         .when_some(brief_error, |d, error| {
                             d.child(
                                 div()
@@ -163,7 +163,7 @@ impl HarnessWorkspace {
                                     .child(error),
                             )
                         })
-                        .child(div().text_size(px(10.0)).text_color(hx.tx2).child(
+                        .child(div().text_xs().text_color(hx.tx2).child(
                             if is_worktree {
                                 "Given to the agent as its starting prompt."
                             } else {
@@ -196,10 +196,10 @@ impl HarnessWorkspace {
                         .flex_col()
                         .gap_1()
                         .child(field_label("Branch"))
-                        .child(task_input("Branch", &dialog.branch, false, None, hx, cx))
+                        .child(dialog_input(task_input("Branch", &dialog.branch, false, None, hx, cx)))
                         .child(
                             div()
-                                .text_size(px(10.0))
+                                .text_xs()
                                 .text_color(hx.tx2)
                                 .child("Leave empty to use the placeholder name."),
                         ),
@@ -213,7 +213,7 @@ impl HarnessWorkspace {
                         .child(field_label("Project"))
                         .child(
                             div()
-                                .text_xs()
+                                .text_sm()
                                 .font_family(hx.font_mono)
                                 .text_color(hx.tx1)
                                 .child(repo.clone()),
@@ -426,7 +426,7 @@ impl HarnessWorkspace {
             .unwrap_or_default();
         let marks = self.new_task.as_ref().map(|d| &d.approvals);
         // px_1 + the 16px box + gap_2 of the checkbox above.
-        let mut col = div().flex().flex_col().pl(px(28.0));
+        let mut col = div().flex().flex_col().gap_0p5().pl(px(28.0));
         for (i, (stage, _)) in rows.into_iter().enumerate() {
             let on = marks.and_then(|m| m.get(&stage)).copied().unwrap_or(false);
             let name = stage.clone();
@@ -436,13 +436,13 @@ impl HarnessWorkspace {
                     .items_center()
                     .justify_between()
                     .gap_2()
-                    .px_1()
-                    .py_0p5()
+                    .h(px(32.0))
+                    .px_2()
                     .child(
                         div()
                             .min_w_0()
-                            .text_xs()
-                            .font_family(hx.font_mono)
+                            .truncate()
+                            .text_sm()
                             .text_color(hx.tx1)
                             .child(stage.clone()),
                     )
@@ -456,7 +456,8 @@ impl HarnessWorkspace {
                         .aria_toggled(toggled(on))
                         .flex()
                         .items_center()
-                        .gap_1p5()
+                        .flex_none()
+                        .gap_2()
                         .cursor_pointer()
                         .on_click(cx.listener(move |ws, _, _, cx| {
                             cx.stop_propagation();
@@ -464,7 +465,7 @@ impl HarnessWorkspace {
                         }))
                         .child(
                             div()
-                                .text_xs()
+                                .text_sm()
                                 .text_color(hx.tx1)
                                 .child("Ask me before moving on"),
                         )
@@ -598,15 +599,26 @@ fn render_factory_checkbox(
             .child(div().text_sm().text_color(hx.tx1).child("Run as factory"))
             .child(
                 div()
-                    .text_size(px(10.0))
+                    .text_xs()
                     .text_color(hx.tx2)
                     .child("Triage, implement and open a draft PR on its own, in fresh agent tabs."),
             ),
     )
 }
 
-/// A project name's colour: every name stays readable (`tx1`), the ticked
-/// ones are brighter (`tx0`).
+/// The dialog's width (narrower windows cap it).
+const DIALOG_W: f32 = 600.0;
+
+/// A one-line box of the dialog (Name, Branch), at its size.
+fn dialog_input(input: gpui::Stateful<gpui::Div>) -> gpui::Stateful<gpui::Div> {
+    input.h(px(34.0)).px(px(10.0))
+}
+
+/// The Brief's box: as many lines as its editor shows (five or more).
+fn dialog_box(input: gpui::Stateful<gpui::Div>) -> gpui::Stateful<gpui::Div> {
+    input.min_h(px(0.0)).max_h(px(320.0)).px(px(10.0)).py(px(7.0))
+}
+
 /// Height of the New Task dialog's project list: up to four 32 px rows
 /// (2 px apart, in `p_1` padding and a 1 px border); more scroll.
 fn project_list_height(projects: usize) -> f32 {
@@ -614,6 +626,8 @@ fn project_list_height(projects: usize) -> f32 {
     rows * 32.0 + (rows - 1.0) * 2.0 + 2.0 * 4.0 + 2.0 * 1.0
 }
 
+/// A project name's colour: every name stays readable (`tx1`), the ticked
+/// ones are brighter (`tx0`).
 fn project_name_color(included: bool, hx: &HarnessTheme) -> gpui::Rgba {
     if included {
         hx.tx0
