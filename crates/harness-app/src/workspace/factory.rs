@@ -1611,9 +1611,14 @@ impl HarnessWorkspace {
             cx.notify();
             return;
         }
+        // The images as their copies in the worktree, which every stage's
+        // agent gets (see `AgentLaunchPrep::resolve`).
         let request = factory_request(
             request,
-            &worktrees::read_task_attachments(&self.data_dir.join("tasks"), &task.slug),
+            &worktrees::worktree_attachment_paths(&worktrees::read_task_attachments(
+                &self.data_dir.join("tasks"),
+                &task.slug,
+            )),
         );
         let (run, step) = Run::start(&id, &task.id, &request, &blueprint, approvals, &now);
         self.factory.runs.insert(

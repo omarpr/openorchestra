@@ -619,8 +619,61 @@ pub fn read_task_attachments(tasks_root: &Path, slug: &str) -> Vec<PathBuf> {
     paths
 }
 
-/// The brief's `## Attached images` section, one `- <absolute path>` line
-/// per image; empty for none.
+/// Where a task's images are copied inside each worktree an agent works in,
+/// relative to it: agents read files there without a permission or trust
+/// prompt, which a folder outside the worktree gets. The copy ignores
+/// itself (a `.gitignore` of `*`), so it never shows as a change.
+pub const WORKTREE_ATTACHMENTS: &str = ".harness/attachments";
+
+/// `images` (a task's attachments) as the paths their copies have in a
+/// worktree, relative to it ([`WORKTREE_ATTACHMENTS`]).
+pub fn worktree_attachment_paths(images: &[PathBuf]) -> Vec<PathBuf> {
+    images
+        .iter()
+        .filter_map(|image| image.file_name())
+        .map(|name| Path::new(WORKTREE_ATTACHMENTS).join(name))
+        .collect()
+}
+
+/// Copy the task's images into `worktree`'s [`WORKTREE_ATTACHMENTS`] (an
+/// image already there with the same size is left alone) and return the
+/// copies' absolute paths, sorted; empty when the task has none.
+pub fn mirror_attachments(
+    tasks_root: &Path,
+    slug: &str,
+    worktree: &Path,
+) -> io::Result<Vec<PathBuf>> {
+    let images = read_task_attachments(tasks_root, slug);
+    if images.is_empty() {
+        return Ok(Vec::new());
+    }
+    let dir = worktree.join(WORKTREE_ATTACHMENTS);
+    fs::create_dir_all(&dir)?;
+    let ignore = dir.join(".gitignore");
+    if !ignore.exists() {
+        fs::write(&ignore, "*\n")?;
+    }
+    let mut out = Vec::new();
+    for image in &images {
+        let Some(name) = image.file_name() else {
+            continue;
+        };
+        let copy = dir.join(name);
+        let same = match (fs::metadata(image), fs::metadata(&copy)) {
+            (Ok(a), Ok(b)) => a.len() == b.len(),
+            _ => false,
+        };
+        if !same {
+            fs::copy(image, &copy)?;
+        }
+        out.push(copy);
+    }
+    Ok(out)
+}
+
+/// The brief's `## Attached images` section, one `- <path>` line per image
+/// (as given: the brief lists their [worktree copies](worktree_attachment_paths));
+/// empty for none.
 pub fn attached_images_section(images: &[PathBuf]) -> String {
     if images.is_empty() {
         return String::new();
@@ -826,6 +879,32 @@ pub fn ensure_task_agent_context(
 mod tests {
     use super::*;
     use crate::registry::Avatar;
+
+    #[test]
+    fn worktrees_get_ignored_copies_of_the_images() {
+        let tmp = tempfile::tempdir().unwrap();
+        let tasks = tmp.path().join("tasks");
+        let wt = tmp.path().join("wt");
+        fs::create_dir_all(&wt).unwrap();
+        let src = tmp.path().join("bug.png");
+        fs::write(&src, b"png").unwrap();
+        save_attachments(&tasks, "t", &[Attachment::File(src)]).unwrap();
+        let copies = mirror_attachments(&tasks, "t", &wt).unwrap();
+        assert_eq!(copies, [wt.join(".harness/attachments/bug.png")]);
+        assert_eq!(fs::read(&copies[0]).unwrap(), b"png");
+        assert_eq!(
+            fs::read_to_string(wt.join(".harness/attachments/.gitignore")).unwrap(),
+            "*\n"
+        );
+        // Again: nothing to copy, same answer.
+        assert_eq!(mirror_attachments(&tasks, "t", &wt).unwrap(), copies);
+        // A task without images leaves the worktree alone.
+        assert!(mirror_attachments(&tasks, "none", &wt).unwrap().is_empty());
+        assert_eq!(
+            worktree_attachment_paths(&[tasks.join("t/attachments/bug.png")]),
+            [PathBuf::from(".harness/attachments/bug.png")]
+        );
+    }
 
     fn bare_task(id: &str) -> Task {
         Task {

@@ -486,7 +486,10 @@ impl HarnessWorkspace {
                             Vec::new()
                         }
                     };
-                    if let Err(e) = write_task_brief(&tasks_root, &task.slug, brief, &saved) {
+                    // The brief names the images' copies in the worktree,
+                    // where every agent reads them without a prompt.
+                    let listed = worktrees::worktree_attachment_paths(&saved);
+                    if let Err(e) = write_task_brief(&tasks_root, &task.slug, brief, &listed) {
                         log::warn!("could not write task brief: {e}");
                     }
                     if let Err(e) = write_task_agent_context(task, &tasks_root) {
