@@ -324,8 +324,8 @@ pub(crate) struct WorkflowSource {
 
 /// Every workflow source: the built-ins, then each
 /// `<data_dir>/factory/workflows/*/blueprint.yaml` (by path; folders whose
-/// names start with `.` are skipped, and one an interrupted save left
-/// aside is put back first) and
+/// names start with `.` are skipped; one an interrupted save left aside is
+/// put back first, and one a finished save left goes to `deleted/`) and
 /// `<data_dir>/factory/blueprint.yaml`, loaded or not. A built-in that a
 /// user workflow of its name replaces is left out. User workflows of the
 /// same name are all listed; [`loaded_workflows`] keeps the later one.
@@ -336,7 +336,7 @@ pub(crate) fn load_workflows(data_dir: &Path) -> Vec<WorkflowSource> {
     for (dir, recovered) in [
         (
             &workflows_dir,
-            super::workflow_store::recover_all(&workflows_dir),
+            super::workflow_store::recover_all(&workflows_dir, &super::now_stamp()),
         ),
         (&factory_dir, super::workflow_store::recover(&factory_dir)),
     ] {
@@ -351,7 +351,7 @@ pub(crate) fn load_workflows(data_dir: &Path) -> Vec<WorkflowSource> {
         .into_iter()
         .flatten()
         .flatten()
-        // `.<folder>.saving` and `.<folder>.old` are a save's, not workflows.
+        // `.<folder>.oo-saving` and `.<folder>.oo-old` are a save's, not workflows.
         .filter(|entry| !entry.file_name().to_string_lossy().starts_with('.'))
         .map(|entry| entry.path().join("blueprint.yaml"))
         .filter(|path| path.is_file())

@@ -11,8 +11,8 @@ use ::factory::{Blueprint, ForemanJob, WorkflowFolder};
 
 use super::factory::{Origin, WorkflowSource};
 use super::workflow_store::{
-    Draft, SaveError, clear_draft, content_hash, draft_key, load_draft, read_folder, save_draft,
-    save_folder,
+    Draft, SaveError, clear_draft, content_hash, draft_key, load_draft, overwrite_folder,
+    read_folder, save_draft, save_folder,
 };
 
 /// One of your workflows open for editing: the in-memory copy, the hash of
@@ -426,24 +426,15 @@ pub(crate) enum SaveOutcome {
 
 /// Save `edit` over the workflow at `origin`. Without `overwrite`, only
 /// over the files it was opened from; with it, over whatever is there now
-/// (or afresh, when nothing is).
+/// (a folder whose YAML is gone too, keeping its other files), or afresh
+/// when nothing is.
 pub(crate) fn save_edit(origin: &Origin, edit: &Edit, overwrite: bool) -> SaveOutcome {
-    let opened = if overwrite {
-        let dir = match origin {
-            Origin::Folder(dir) | Origin::Legacy(dir) => dir,
-            Origin::Builtin => {
-                return SaveOutcome::Failed("a built-in workflow is never written".into());
-            }
-        };
-        match read_folder(dir) {
-            Ok(current) => Some(content_hash(&current)),
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => None,
-            Err(e) => return SaveOutcome::Failed(e.to_string()),
-        }
+    let saved = if overwrite {
+        overwrite_folder(origin, &edit.bp)
     } else {
-        edit.opened_hash
+        save_folder(origin, &edit.bp, edit.opened_hash)
     };
-    match save_folder(origin, &edit.bp.to_folder(), opened) {
+    match saved {
         Ok(_) => SaveOutcome::Saved,
         Err(SaveError::ChangedOnDisk) => SaveOutcome::AskOverwrite,
         // Opened without a hash: the save only creates, and the files are there.
@@ -575,7 +566,7 @@ mod tests {
     /// `bp` saved as your workflow `folder` under `data`, as the list loads it.
     fn saved_as(data: &std::path::Path, folder: &str, bp: &Blueprint) -> WorkflowSource {
         let dir = data.join("factory").join("workflows").join(folder);
-        crate::workspace::workflow_store::save_folder(&Origin::Folder(dir.clone()), &bp.to_folder(), None)
+        crate::workspace::workflow_store::save_folder(&Origin::Folder(dir.clone()), bp, None)
             .unwrap();
         load_workflows(data)
             .into_iter()
@@ -824,7 +815,7 @@ mod tests {
             bp.stages.get_mut("triage").unwrap().about = Some("by hand".into());
             bp
         };
-        crate::workspace::workflow_store::save_folder(&source.origin, &by_hand.to_folder(), Some(hash))
+        crate::workspace::workflow_store::save_folder(&source.origin, &by_hand, Some(hash))
             .unwrap();
         assert!(apply_edit(&mut e, EditOp::Approval { stage: "triage".into(), on: true }));
         assert!(matches!(save_edit(&source.origin, &e, false), SaveOutcome::AskOverwrite));
@@ -850,6 +841,23 @@ mod tests {
         let mut bad = e.clone();
         bad.bp.stages.get_mut("implement").unwrap().to.clear();
         assert!(matches!(save_edit(&source.origin, &bad, true), SaveOutcome::Failed(_)));
+    }
+
+    #[test]
+    fn overwrite_saves_over_a_folder_whose_yaml_is_gone() {
+        let data = tempfile::tempdir().unwrap();
+        let source = saved_as(data.path(), "mine", &named("Mine"));
+        let dir = data.path().join("factory/workflows/mine");
+        let mut e = open_source(data.path(), &source).unwrap();
+        assert!(apply_edit(&mut e, EditOp::Approval { stage: "implement".into(), on: true }));
+        std::fs::write(dir.join("README.md"), "Mine.").unwrap();
+        std::fs::remove_file(dir.join("blueprint.yaml")).unwrap();
+
+        assert!(matches!(save_edit(&source.origin, &e, false), SaveOutcome::AskOverwrite));
+        let saved = save_edit(&source.origin, &e, true);
+        assert!(matches!(saved, SaveOutcome::Saved), "{saved:?}");
+        assert_eq!(Blueprint::from_folder(&read_folder(&dir).unwrap()).unwrap(), e.bp);
+        assert_eq!(std::fs::read_to_string(dir.join("README.md")).unwrap(), "Mine.");
     }
 
     #[test]
