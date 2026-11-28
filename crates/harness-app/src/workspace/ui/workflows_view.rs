@@ -314,14 +314,14 @@ pub(super) enum Ask {
 
 impl WorkflowsView {
     /// Write the pending draft of the workflow being edited, if any.
-    fn flush_draft(&mut self, data_dir: &std::path::Path) {
+    /// Not written: the note that says so, for the workspace to show.
+    #[must_use]
+    fn flush_draft(&mut self, data_dir: &std::path::Path) -> Option<String> {
         if !std::mem::take(&mut self.draft_pending) {
-            return;
-        }
-        if let Some(edit) = &self.editing {
-            keep_draft(data_dir, edit);
+            return None;
         }
         self.draft_written = Some(std::time::Instant::now());
+        keep_draft(data_dir, self.editing.as_ref()?).err()
     }
 
     pub(super) fn kind(&self) -> Option<EntryKind> {
@@ -349,6 +349,15 @@ impl WorkflowsView {
 }
 
 impl HarnessWorkspace {
+    /// Write the pending draft of the workflow being edited on the
+    /// Workflows page now (on quit, say); a failure shows as a note.
+    pub(crate) fn flush_workflows_draft(&mut self) {
+        let data_dir = self.data_dir.clone();
+        if let Some(why) = self.workflows_view.as_mut().and_then(|v| v.flush_draft(&data_dir)) {
+            self.set_error_note(why);
+        }
+    }
+
     /// Whether a page (the Factory view or the Workflows page) covers the
     /// center, and the tool panel with it.
     pub(crate) fn center_covered(&self) -> bool {
@@ -420,7 +429,7 @@ impl HarnessWorkspace {
             return;
         };
         // What was typed into the workflow shown so far is kept first.
-        view.flush_draft(&data_dir);
+        let unkept = view.flush_draft(&data_dir);
         view.chosen = index.filter(|i| *i < view.sources.len());
         view.menu_open = false;
         view.picker_open = None;
@@ -436,6 +445,9 @@ impl HarnessWorkspace {
             _ => Selection::Workflow,
         };
         view.refresh();
+        if let Some(why) = unkept {
+            self.set_error_note(why);
+        }
         self.workflows_build_panel(window, cx);
         cx.notify();
     }
@@ -499,24 +511,23 @@ impl HarnessWorkspace {
     /// written less than `DRAFT_EVERY` (half a second) ago; then a timer writes it when
     /// that is up. Leaving the page or the workflow writes it at once.
     fn workflows_queue_draft(&mut self, cx: &mut Context<Self>) {
-        let data_dir = self.data_dir.clone();
         let Some(view) = self.workflows_view.as_mut() else {
             return;
         };
         view.draft_pending = true;
         match draft_wait(view.draft_written, std::time::Instant::now()) {
-            None => view.flush_draft(&data_dir),
+            None => self.flush_workflows_draft(),
             Some(_) if view.draft_timer => {}
             Some(wait) => {
                 view.draft_timer = true;
                 cx.spawn(async move |ws, cx| {
                     cx.background_executor().timer(wait).await;
-                    let _ = ws.update(cx, |ws, _| {
-                        let data_dir = ws.data_dir.clone();
+                    let _ = ws.update(cx, |ws, cx| {
                         if let Some(view) = ws.workflows_view.as_mut() {
                             view.draft_timer = false;
-                            view.flush_draft(&data_dir);
                         }
+                        ws.flush_workflows_draft();
+                        cx.notify();
                     });
                 })
                 .detach();
@@ -587,7 +598,7 @@ impl HarnessWorkspace {
         let name = edit.bp.name.clone();
         view.asking = None;
         // Unless it saves, the draft keeps every change so far.
-        view.flush_draft(&data_dir);
+        let unkept = view.flush_draft(&data_dir);
         let Some(edit) = view.editing.as_ref() else {
             return;
         };
@@ -598,7 +609,12 @@ impl HarnessWorkspace {
                 self.workflows_reload(Some(origin), selected, window, cx);
                 self.set_note(format!("Saved ‘{name}’"));
             }
-            SaveOutcome::AskOverwrite => view.asking = Some(Ask::Overwrite),
+            SaveOutcome::AskOverwrite => {
+                view.asking = Some(Ask::Overwrite);
+                if let Some(why) = unkept {
+                    self.set_error_note(why);
+                }
+            }
             SaveOutcome::Failed(e) => self.set_error_note(format!("Could not save ‘{name}’: {e}")),
         }
         cx.notify();
@@ -700,9 +716,11 @@ impl HarnessWorkspace {
         }
         let origin = view.sources[i].origin.clone();
         let name = view.sources[i].label.clone();
-        view.draft_pending = false;
         match delete(&data_dir, &origin, &super::super::now_stamp()) {
             Ok(_) => {
+                // Gone with it: what was typed since its last draft. A failed
+                // delete keeps it, for the next write.
+                view.draft_pending = false;
                 if let Some(key) = draft_key(&origin)
                     && let Err(e) = clear_draft(&data_dir, &key)
                 {
@@ -728,9 +746,7 @@ impl HarnessWorkspace {
 
     /// Drop the Workflows page, its unsaved edits written to their drafts. `false` when it was not open.
     pub(crate) fn take_workflows_view(&mut self) -> bool {
-        if let Some(view) = self.workflows_view.as_mut() {
-            view.flush_draft(&self.data_dir);
-        }
+        self.flush_workflows_draft();
         self.workflows_view.take().is_some()
     }
 

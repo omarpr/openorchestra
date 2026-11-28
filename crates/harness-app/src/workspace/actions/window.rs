@@ -149,6 +149,8 @@ impl HarnessWorkspace {
     pub(crate) fn request_quit(&mut self, cx: &mut Context<Self>) -> bool {
         self.save_panes(cx);
         self.browser_history.update(cx, |h, _| h.flush());
+        // What was typed on the Workflows page in the last half second.
+        self.flush_workflows_draft();
         let sessions = self.live_harness_sessions();
         // Nothing of ours is running — no reason to ask.
         if sessions.is_empty() {

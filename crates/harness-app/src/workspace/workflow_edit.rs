@@ -166,6 +166,22 @@ pub(crate) fn boxes(bp: &Blueprint, stage: Option<&str>) -> Vec<(TextField, Stri
     out
 }
 
+/// Whether box `field` takes several lines: About and Prompt. The others
+/// hold one line (a name, a model, a field, a condition).
+pub(crate) fn takes_lines(field: TextField) -> bool {
+    matches!(field, TextField::About | TextField::Prompt)
+}
+
+/// `text` as box `field` keeps it: without line breaks in a one-line box
+/// (pasted ones too), as it is in the others.
+pub(crate) fn one_line(field: TextField, text: &str) -> String {
+    if takes_lines(field) {
+        text.to_string()
+    } else {
+        text.chars().filter(|c| !matches!(c, '\n' | '\r')).collect()
+    }
+}
+
 /// What a box's new text comes to.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) enum Typed {
@@ -177,9 +193,9 @@ pub(crate) enum Typed {
 }
 
 /// The text of box `field` (of `stage`, `None` for the workflow) going
-/// from `before` to `text`. Only text that differs from what the box held
-/// is a change, so filling a box with a hand-written value (say a padded
-/// model) never rewrites it.
+/// from `before` to `text` ([`one_line`] in a one-line box). Only text
+/// that differs from what the box held is a change, so filling a box with
+/// a hand-written value (say a padded model) never rewrites it.
 pub(crate) fn typed(
     bp: &Blueprint,
     field: TextField,
@@ -187,10 +203,10 @@ pub(crate) fn typed(
     before: &str,
     text: &str,
 ) -> Typed {
+    let text = one_line(field, text);
     if text == before {
         return Typed::Unchanged;
     }
-    let text = text.to_string();
     let op = match (field, stage.map(str::to_string)) {
         (TextField::HeaderName | TextField::Name, _) => EditOp::Name(text),
         (TextField::StageName, Some(from)) => {
@@ -384,14 +400,16 @@ pub(crate) fn apply_edit(edit: &mut Edit, op: EditOp) -> bool {
 }
 
 /// Keep `edit` as its workflow's draft, on the files it was opened from.
-pub(crate) fn keep_draft(data_dir: &Path, edit: &Edit) {
+/// Not written: the note that says so.
+pub(crate) fn keep_draft(data_dir: &Path, edit: &Edit) -> Result<(), String> {
     let draft = Draft {
         base_hash: edit.opened_hash,
         blueprint: edit.bp.clone(),
     };
-    if let Err(e) = save_draft(data_dir, &edit.folder_key, &draft) {
+    save_draft(data_dir, &edit.folder_key, &draft).map_err(|e| {
         log::warn!("could not keep the draft of ‘{}’: {e}", edit.bp.name);
-    }
+        format!("Could not save the draft of ‘{}’: {e}", edit.bp.name)
+    })
 }
 
 /// How often, at most, a workflow being typed into has its draft written.
@@ -626,7 +644,7 @@ mod tests {
             EditOp::Effort { stage: s("self_review"), effort: Some(s("xhigh")) }
         ));
         assert!(e.dirty);
-        keep_draft(data.path(), &e);
+        keep_draft(data.path(), &e).unwrap();
         let draft = load_draft(data.path(), "mine").unwrap();
         assert_eq!(draft.blueprint, e.bp);
         assert_eq!(draft.base_hash, e.opened_hash);
@@ -761,6 +779,57 @@ mod tests {
     }
 
     #[test]
+    fn single_line_boxes_take_no_line_breaks() {
+        let bp = named("Mine");
+        let st = Some("self_review");
+        assert_eq!(
+            typed(&bp, TextField::Name, None, "Mi", "Mi\nne\r\n"),
+            Typed::Change(EditOp::Name("Mine".into()))
+        );
+        assert_eq!(typed(&bp, TextField::HeaderName, None, "Mine", "Mine\n"), Typed::Unchanged);
+        let (field, desc) = (TextField::FieldDescription(Side::Outputs, 0), "one\ntwo: three");
+        assert_eq!(
+            typed(&bp, field, st, "", desc),
+            Typed::Change(EditOp::FieldDescription {
+                stage: "self_review".into(),
+                side: Side::Outputs,
+                index: 0,
+                text: "onetwo: three".into(),
+            })
+        );
+        for field in [
+            TextField::StageName,
+            TextField::Model,
+            TextField::MaxRounds,
+            TextField::FieldName(Side::Inputs, 0),
+            TextField::RouteWhen(0),
+        ] {
+            assert!(!takes_lines(field), "{field:?}");
+            assert_eq!(one_line(field, "a\r\nb\n"), "ab", "{field:?}");
+        }
+        for field in [TextField::Prompt, TextField::About] {
+            assert!(takes_lines(field), "{field:?}");
+            assert_eq!(one_line(field, "a\nb"), "a\nb");
+        }
+        let Typed::Change(op) = typed(&bp, TextField::Prompt, st, "", "Do it.\nWell.") else {
+            panic!("a change");
+        };
+        assert_eq!(op, EditOp::Prompt { stage: "self_review".into(), text: "Do it.\nWell.".into() });
+    }
+
+    #[test]
+    fn a_draft_that_cannot_be_written_says_why() {
+        let data = tempfile::tempdir().unwrap();
+        // Where the drafts folder would go, a file.
+        std::fs::write(data.path().join("factory"), "not a folder").unwrap();
+        let e = open_edit("mine".into(), &named("Mine"), None, None);
+        let why = keep_draft(data.path(), &e).unwrap_err();
+        assert!(why.starts_with("Could not save the draft of ‘Mine’: "), "{why}");
+        let fine = tempfile::tempdir().unwrap();
+        assert_eq!(keep_draft(fine.path(), &e), Ok(()));
+    }
+
+    #[test]
     fn drafts_are_written_at_most_every_half_second() {
         use std::time::{Duration, Instant};
         let t0 = Instant::now();
@@ -781,7 +850,7 @@ mod tests {
         let source = saved_as(data.path(), "mine", &saved);
         let mut e = open_source(data.path(), &source).unwrap();
         assert!(apply_edit(&mut e, EditOp::DeleteStage("spec".into())));
-        keep_draft(data.path(), &e);
+        keep_draft(data.path(), &e).unwrap();
         assert!(open_source(data.path(), &source).unwrap().dirty);
 
         discard_draft(data.path(), &e);

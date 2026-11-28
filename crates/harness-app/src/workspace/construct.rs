@@ -934,11 +934,13 @@ impl HarnessWorkspace {
         })
         .detach();
 
-        // Browsing history waits up to a second to be written; every quit
-        // path writes what's pending (`request_quit` does too, beside the
-        // tab save, for the quits that go through it).
+        // Browsing history waits up to a second to be written, and a
+        // Workflows draft up to half a second; every quit path writes
+        // what's pending (`request_quit` does too, beside the tab save, for
+        // the quits that go through it).
         cx.on_app_quit(|ws, cx| {
             ws.browser_history.update(cx, |h, _| h.flush());
+            ws.flush_workflows_draft();
             async {}
         })
         .detach();

@@ -208,8 +208,8 @@ For the workflow itself (empty-space selection): Name, Start stage.
   and removed on Save or Discard, so they survive switching views and an
   app quit; reopening the workflow restores the draft with "unsaved
   changes" showing **(my call, from the builder check: no quit prompt is
-  needed, and none exists to hook)**. The anti-goal "losing edits silently"
-  is met by the draft, not by a prompt.
+  needed; quitting writes a draft still waiting to be written)**. The
+  anti-goal "losing edits silently" is met by the draft, not by a prompt.
 - If the file changed on disk since it was opened (edited by hand), Save
   asks before overwriting; "changed" = the file's content hash differs from
   the one taken when it was opened **(my call)**.

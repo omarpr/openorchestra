@@ -11,7 +11,7 @@ use super::new_task::{checkbox_box, task_input};
 use super::workflows_view::{EntryKind, Selection, WorkflowsView};
 use crate::workspace::workflow_edit::{
     AGENT_CHOICES, EditOp, JOB_CHOICES, Side, TextField, Typed, agent_label, boxes, effort_choices,
-    effort_label, job_label, typed,
+    effort_label, job_label, one_line, takes_lines, typed,
 };
 
 /// The header's and side panel's text boxes for one of your workflows,
@@ -108,7 +108,12 @@ impl HarnessWorkspace {
     /// Text typed in one of the panel's boxes: applied to the workflow when
     /// it is a value it can hold, else the reason shown under the box.
     fn workflows_typed(&mut self, field: TextField, editor: &Entity<Editor>, cx: &mut Context<Self>) {
-        let text = editor.read(cx).text(cx);
+        let typed_in = editor.read(cx).text(cx);
+        // A one-line box takes no line breaks, pasted ones included.
+        let text = one_line(field, &typed_in);
+        if text != typed_in {
+            set_editor_text(editor, &text, cx);
+        }
         let Some(view) = self.workflows_view.as_mut() else {
             return;
         };
@@ -706,15 +711,16 @@ fn panel_value(value: String, hx: &HarnessTheme) -> AnyElement {
 
 /// Whether box `field` takes several lines, and what it says when empty.
 fn box_look(field: TextField) -> (bool, &'static str) {
-    match field {
-        TextField::HeaderName | TextField::Name => (false, "Workflow name"),
-        TextField::StageName => (false, "stage_name"),
-        TextField::About => (true, "What the stage does, for people"),
-        TextField::Model => (false, "The agent's default"),
-        TextField::MaxRounds => (false, "No cap"),
-        TextField::Prompt => (true, "What the agent is asked to do"),
-        TextField::FieldName(..) => (false, "name"),
-        TextField::FieldDescription(..) => (false, "What it holds"),
-        TextField::RouteWhen(_) => (false, "Always"),
-    }
+    let placeholder = match field {
+        TextField::HeaderName | TextField::Name => "Workflow name",
+        TextField::StageName => "stage_name",
+        TextField::About => "What the stage does, for people",
+        TextField::Model => "The agent's default",
+        TextField::MaxRounds => "No cap",
+        TextField::Prompt => "What the agent is asked to do",
+        TextField::FieldName(..) => "name",
+        TextField::FieldDescription(..) => "What it holds",
+        TextField::RouteWhen(_) => "Always",
+    };
+    (takes_lines(field), placeholder)
 }
