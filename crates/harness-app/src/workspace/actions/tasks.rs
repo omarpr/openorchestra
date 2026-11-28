@@ -475,20 +475,15 @@ impl HarnessWorkspace {
                 let mut images_failed = None;
                 if let Some(task) = task {
                     // The images first, so the brief can list where they
-                    // were saved. A deleted task's folder stays behind, so a
-                    // new task on its slug must not inherit its images.
-                    let _ = std::fs::remove_dir_all(worktrees::task_attachments_dir(
-                        &tasks_root,
-                        &task.slug,
-                    ));
-                    let saved = match worktrees::save_attachments(&tasks_root, &task.slug, images) {
+                    // were saved. A deleted task's folder stays behind, so
+                    // its images are cleared first, and none are saved into
+                    // a folder that still has them.
+                    let saved = match worktrees::replace_attachments(&tasks_root, &task.slug, images) {
                         Ok(saved) => saved,
                         Err(e) => {
                             log::warn!("could not save the brief's images: {e}");
                             images_failed = Some(e);
-                            // List whatever was saved, as the agents'
-                            // attach flags will.
-                            worktrees::read_task_attachments(&tasks_root, &task.slug)
+                            Vec::new()
                         }
                     };
                     if let Err(e) = write_task_brief(&tasks_root, &task.slug, brief, &saved) {

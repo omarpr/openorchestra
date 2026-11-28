@@ -77,49 +77,40 @@ impl HarnessWorkspace {
         let Some(item) = cx.read_from_clipboard() else {
             return false;
         };
-        let paths: Vec<PathBuf> = item
-            .entries()
-            .iter()
-            .filter_map(|entry| match entry {
-                gpui::ClipboardEntry::ExternalPaths(paths) => Some(paths.paths().to_vec()),
-                _ => None,
-            })
-            .flatten()
-            .collect();
-        if !paths.is_empty() {
-            if !paths.iter().any(|p| has_image_extension(p)) {
-                return false;
+        let image = match brief_paste(item.entries()) {
+            BriefPaste::Text => return false,
+            BriefPaste::Files(paths) => {
+                self.add_brief_files(&paths, cx);
+                return true;
             }
-            self.add_brief_files(&paths, cx);
-            return true;
-        }
-        let image = item.entries().iter().find_map(|entry| match entry {
-            gpui::ClipboardEntry::Image(image) if !image.bytes.is_empty() => Some(image),
-            _ => None,
-        });
-        let Some(image) = image else {
-            return false;
+            BriefPaste::Image(image) => image,
         };
         let Some(dialog) = self.new_task.as_mut() else {
             return false;
         };
         dialog.brief_image_notes.clear();
         let n = dialog.pasted_images + 1;
-        let name = match image.format {
-            gpui::ImageFormat::Png => pasted_name(n),
-            format => format!("pasted-{n}.{}", format.extension()),
+        let accepted = match pasted_image(image.format, &image.bytes) {
+            Some((format, bytes)) => {
+                let name = match format {
+                    gpui::ImageFormat::Png => pasted_name(n),
+                    format => format!("pasted-{n}.{}", format.extension()),
+                };
+                accept_image(Path::new(&name), bytes.len() as u64)
+                    .and_then(|()| accept_image_count(dialog.brief_images.len()))
+                    .map(|()| (name, format, bytes))
+            }
+            None => {
+                let name = format!("pasted-{n}.{}", image.format.extension());
+                Err(format!("‘{name}’ is not an image (PNG, JPEG, GIF or WebP)"))
+            }
         };
-        let accepted = accept_image(Path::new(&name), image.bytes.len() as u64)
-            .and_then(|()| accept_image_count(dialog.brief_images.len()));
         match accepted {
-            Ok(()) => {
+            Ok((name, format, bytes)) => {
                 dialog.pasted_images = n;
-                let thumb = Arc::new(gpui::Image::from_bytes(image.format, image.bytes.clone()));
+                let thumb = Arc::new(gpui::Image::from_bytes(format, bytes.clone()));
                 dialog.brief_images.push(BriefImage {
-                    attachment: worktrees::Attachment::Bytes {
-                        name,
-                        data: image.bytes.clone(),
-                    },
+                    attachment: worktrees::Attachment::Bytes { name, data: bytes },
                     thumb: gpui::ImageSource::from(thumb),
                 });
             }
@@ -938,6 +929,71 @@ pub(crate) fn accept_image_count(have: usize) -> Result<(), String> {
     Ok(())
 }
 
+/// What a paste into the Brief takes.
+pub(crate) enum BriefPaste<'a> {
+    /// The editor's own text paste.
+    Text,
+    /// Files copied in Finder, at least one of them an image.
+    Files(Vec<PathBuf>),
+    /// An image with no file behind it.
+    Image(&'a gpui::Image),
+}
+
+/// What a paste of clipboard `entries` into the Brief takes: copied files
+/// when one is an image (Finder adds their paths as text too), else any
+/// text (Windows gives a spreadsheet copy as text and an image), else an
+/// image, else nothing but the editor's text paste.
+pub(crate) fn brief_paste(entries: &[gpui::ClipboardEntry]) -> BriefPaste<'_> {
+    let paths: Vec<PathBuf> = entries
+        .iter()
+        .filter_map(|entry| match entry {
+            gpui::ClipboardEntry::ExternalPaths(paths) => Some(paths.paths().to_vec()),
+            _ => None,
+        })
+        .flatten()
+        .collect();
+    if paths.iter().any(|p| has_image_extension(p)) {
+        return BriefPaste::Files(paths);
+    }
+    if entries
+        .iter()
+        .any(|entry| matches!(entry, gpui::ClipboardEntry::String(_)))
+    {
+        return BriefPaste::Text;
+    }
+    entries
+        .iter()
+        .find_map(|entry| match entry {
+            gpui::ClipboardEntry::Image(image) if !image.bytes.is_empty() => {
+                Some(BriefPaste::Image(image))
+            }
+            _ => None,
+        })
+        .unwrap_or(BriefPaste::Text)
+}
+
+/// A pasted image as the brief keeps it: PNG, JPEG, GIF and WebP as they
+/// are; BMP (Windows screenshots) and TIFF converted to PNG. `None` for
+/// other kinds, or a BMP or TIFF that does not decode.
+pub(crate) fn pasted_image(
+    format: gpui::ImageFormat,
+    bytes: &[u8],
+) -> Option<(gpui::ImageFormat, Vec<u8>)> {
+    use gpui::ImageFormat;
+    let source = match format {
+        ImageFormat::Png | ImageFormat::Jpeg | ImageFormat::Gif | ImageFormat::Webp => {
+            return Some((format, bytes.to_vec()));
+        }
+        ImageFormat::Bmp => image::ImageFormat::Bmp,
+        ImageFormat::Tiff => image::ImageFormat::Tiff,
+        _ => return None,
+    };
+    let decoded = image::load_from_memory_with_format(bytes, source).ok()?;
+    let mut png = std::io::Cursor::new(Vec::new());
+    decoded.write_to(&mut png, image::ImageFormat::Png).ok()?;
+    Some((ImageFormat::Png, png.into_inner()))
+}
+
 /// The name of the `n`th image pasted into a brief (it has no file).
 pub(crate) fn pasted_name(n: usize) -> String {
     format!("pasted-{n}.png")
@@ -985,8 +1041,8 @@ pub(super) fn task_input(
 #[cfg(test)]
 mod tests {
     use super::{
-        MAX_BRIEF_IMAGES, MAX_IMAGE_BYTES, accept_image, accept_image_count, pasted_name,
-        project_list_height, project_name_color,
+        BriefPaste, MAX_BRIEF_IMAGES, MAX_IMAGE_BYTES, accept_image, accept_image_count,
+        brief_paste, pasted_image, pasted_name, project_list_height, project_name_color,
     };
     use std::path::Path;
 
@@ -1015,6 +1071,57 @@ mod tests {
             accept_image_count(10),
             Err("A brief takes at most 10 images".to_string())
         );
+    }
+
+    #[test]
+    fn text_on_the_clipboard_pastes_as_text() {
+        use gpui::{ClipboardEntry, ClipboardString, ExternalPaths, Image, ImageFormat};
+        let text = || ClipboardEntry::String(ClipboardString::new("A1\tB1".into()));
+        let image = || ClipboardEntry::Image(Image::from_bytes(ImageFormat::Png, b"png".to_vec()));
+        let files = |path: &str| {
+            ClipboardEntry::ExternalPaths(ExternalPaths(vec![std::path::PathBuf::from(path)].into()))
+        };
+        // Windows gives a spreadsheet copy as text and an image.
+        assert!(matches!(brief_paste(&[image(), text()]), BriefPaste::Text));
+        assert!(matches!(brief_paste(&[text()]), BriefPaste::Text));
+        assert!(matches!(brief_paste(&[image()]), BriefPaste::Image(_)));
+        // A Finder copy of an image file carries its path as text too.
+        assert!(matches!(
+            brief_paste(&[files("/x/shot.png"), text()]),
+            BriefPaste::Files(paths) if paths == [std::path::PathBuf::from("/x/shot.png")]
+        ));
+        assert!(matches!(brief_paste(&[files("/x/notes.txt"), text()]), BriefPaste::Text));
+        let empty = ClipboardEntry::Image(Image::from_bytes(ImageFormat::Png, Vec::new()));
+        assert!(matches!(brief_paste(&[empty]), BriefPaste::Text));
+    }
+
+    #[test]
+    fn pasted_bmp_and_tiff_become_png() {
+        use gpui::ImageFormat;
+        let encoded = |format: image::ImageFormat| {
+            let mut out = std::io::Cursor::new(Vec::new());
+            image::RgbImage::from_pixel(2, 3, image::Rgb([200, 10, 10]))
+                .write_to(&mut out, format)
+                .unwrap();
+            out.into_inner()
+        };
+        for (format, bytes) in [
+            (ImageFormat::Bmp, encoded(image::ImageFormat::Bmp)),
+            (ImageFormat::Tiff, encoded(image::ImageFormat::Tiff)),
+        ] {
+            let (kept, png) = pasted_image(format, &bytes).expect("converted");
+            assert_eq!(kept, ImageFormat::Png);
+            let back = image::load_from_memory_with_format(&png, image::ImageFormat::Png).unwrap();
+            assert_eq!((back.width(), back.height()), (2, 3));
+        }
+        // The four a brief takes are kept as they are.
+        assert_eq!(
+            pasted_image(ImageFormat::Jpeg, b"jpeg"),
+            Some((ImageFormat::Jpeg, b"jpeg".to_vec()))
+        );
+        // What does not decode, and other kinds, are refused.
+        assert_eq!(pasted_image(ImageFormat::Bmp, b"not a bmp"), None);
+        assert_eq!(pasted_image(ImageFormat::Svg, b"<svg/>"), None);
     }
 
     #[test]
