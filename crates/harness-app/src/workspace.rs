@@ -56,18 +56,20 @@ pub(crate) enum SettingsSection {
     Editor,
     Diff,
     Agents,
+    Factory,
     Notifications,
     Remote,
     Shortcuts,
 }
 
 impl SettingsSection {
-    pub(crate) const ALL: [SettingsSection; 8] = [
+    pub(crate) const ALL: [SettingsSection; 9] = [
         SettingsSection::General,
         SettingsSection::Appearance,
         SettingsSection::Editor,
         SettingsSection::Diff,
         SettingsSection::Agents,
+        SettingsSection::Factory,
         SettingsSection::Notifications,
         SettingsSection::Remote,
         SettingsSection::Shortcuts,
@@ -82,6 +84,7 @@ impl SettingsSection {
             // Overview: named for the panel it configures.
             SettingsSection::Diff => "Review",
             SettingsSection::Agents => "Agents",
+            SettingsSection::Factory => "Factory",
             SettingsSection::Notifications => "Notifications",
             SettingsSection::Remote => "Remote",
             SettingsSection::Shortcuts => "Shortcuts",
@@ -1115,6 +1118,7 @@ mod factory;
 mod factory_board;
 mod factory_load;
 mod factory_ci;
+mod factory_queue;
 mod workflow_edit;
 mod workflow_store;
 mod agent_restart;

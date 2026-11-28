@@ -318,10 +318,18 @@ pub(crate) fn elapsed_text(secs: u64) -> String {
 }
 
 /// How long `run` has gone, for its header: `running for 7h 9m` from its
-/// start to `now_secs` while it is active, `took 2h 3m` to its last
-/// attempt's finish once it completed or failed. `None` when the stamps it
-/// needs do not read.
+/// start to `now_secs` while it is active (`queued for 5m` from when it
+/// was queued, while queued), `took 2h 3m` to its last attempt's finish
+/// once it completed or failed. `None` when the stamps it needs do not
+/// read.
 pub(crate) fn run_duration(run: &Run, now_secs: u64) -> Option<String> {
+    if let RunState::Queued { since } = &run.state {
+        let since = since.trim().parse::<u64>().ok()?;
+        return Some(format!(
+            "queued for {}",
+            elapsed_text(now_secs.saturating_sub(since))
+        ));
+    }
     let start = run.created_at.trim().parse::<u64>().ok()?;
     if run.is_active() {
         return Some(format!(
@@ -1716,7 +1724,13 @@ pub(crate) mod tests {
             reason: "x".into(),
         };
         assert_eq!(run_duration(&r, now).as_deref(), Some("took 2h 3m"));
+        // Queued: how long it has waited for a slot.
+        r.state = RunState::Queued {
+            since: (1000 + 3600).to_string(),
+        };
+        assert_eq!(run_duration(&r, now).as_deref(), Some("queued for 6h 9m"));
         // Never finished an attempt, or an unreadable start: nothing to say.
+        r.state = RunState::Completed;
         r.attempts[0].finished_at = None;
         assert_eq!(run_duration(&r, now), None);
         let r = run("r", "garbage", running("spec"));

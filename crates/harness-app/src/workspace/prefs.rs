@@ -138,6 +138,10 @@ pub(crate) struct Prefs {
     /// picker starts there while the workflow is still listed.
     #[serde(default)]
     pub(crate) factory_workflow: Option<String>,
+    /// At most this many factory runs work at once (Settings → Factory);
+    /// a run that would start beyond them waits in a queue. At least 1.
+    #[serde(default = "default_factory_max_active")]
+    pub(crate) factory_max_active: u32,
     /// Show gitignored files in the Files tree and in the ⌘P file finder.
     /// On by default: agents routinely write build output, generated code and
     /// local env files that are ignored, and a tree that hides them makes the
@@ -228,6 +232,10 @@ pub(crate) fn default_notify_sound() -> String {
     crate::sounds::DEFAULT.to_string()
 }
 
+pub(crate) fn default_factory_max_active() -> u32 {
+    3
+}
+
 pub(crate) fn default_diff_list_width() -> f32 {
     280.0
 }
@@ -249,6 +257,7 @@ impl Default for Prefs {
             conductor_always_on: true,
             conductor_offset: None,
             factory_workflow: None,
+            factory_max_active: default_factory_max_active(),
             show_ignored_files: true,
             shortcuts: Default::default(),
             collapsed: Default::default(),
@@ -293,6 +302,8 @@ impl Prefs {
         // sanity for a hand-edited or cross-monitor prefs file.
         self.diff_width = self.diff_width.clamp(220.0, MAX_PANEL_W);
         self.diff_list_width = self.diff_list_width.clamp(160.0, 560.0);
+        // A cap of 0 would queue every factory run for good.
+        self.factory_max_active = self.factory_max_active.max(1);
         // The Device tab is macOS-only; elsewhere the file's flag means Review.
         let device_tab = std::mem::take(&mut self.device_tab);
         #[cfg(target_os = "macos")]
@@ -614,6 +625,21 @@ mod links_pref_tests {
         old.as_object_mut().unwrap().remove("links_in_browser_tab");
         let p: Prefs = serde_json::from_value(old).unwrap();
         assert!(p.links_in_browser_tab);
+    }
+
+    #[test]
+    fn factory_max_active_defaults_to_3_and_is_at_least_1() {
+        assert_eq!(Prefs::default().factory_max_active, 3);
+        // A prefs.json written before the setting existed.
+        let mut old = serde_json::to_value(Prefs::default()).unwrap();
+        old.as_object_mut().unwrap().remove("factory_max_active");
+        let p: Prefs = serde_json::from_value(old).unwrap();
+        assert_eq!(p.factory_max_active, 3);
+        // A hand-edited 0 loads as 1.
+        let mut zero = serde_json::to_value(Prefs::default()).unwrap();
+        zero["factory_max_active"] = serde_json::json!(0);
+        let p: Prefs = serde_json::from_value(zero).unwrap();
+        assert_eq!(p.sanitized().factory_max_active, 1);
     }
 }
 

@@ -295,12 +295,15 @@ impl Run {
 
     /// Stop the run: its current attempt fails with [`STOPPED_REASON`] (an
     /// existing result is kept) and the run is `Failed`, so a retry starts
-    /// a new attempt. `Park`, changing nothing, unless active.
-    pub fn stop(&mut self, now: &str) -> Step {
+    /// a new attempt. A `Queued` run fails at the stage it would start at
+    /// and leaves the queue. `Park`, changing nothing, unless running,
+    /// waiting on the user or queued.
+    pub fn stop(&mut self, bp: &Blueprint, now: &str) -> Step {
         let stage = match &self.state {
             RunState::Running { stage }
             | RunState::AwaitingApproval { stage }
             | RunState::NeedsYou { stage, .. } => stage.clone(),
+            RunState::Queued { .. } => self.waiting_stage(bp),
             _ => return Step::Park,
         };
         if let Some(cur) = self.current_mut() {
@@ -849,11 +852,63 @@ impl Run {
         self.begin(bp, &stage, now)
     }
 
+    /// The attempt a `Queued` run was about to start when it was queued:
+    /// the current one, while it has no result.
+    fn queued_attempt(&self) -> Option<&StageAttempt> {
+        self.current().filter(|a| a.result.is_none())
+    }
+
+    /// The stage a `Queued` or `Held` run starts at once it goes on: that
+    /// of the attempt it was queued on, else its first stage (where
+    /// [`Run::start_queued`] begins).
+    fn waiting_stage(&self, bp: &Blueprint) -> String {
+        match self.queued_attempt() {
+            Some(a) => a.stage.clone(),
+            None => self.first_stage(bp),
+        }
+    }
+
+    /// Start a `Queued` run now that a slot is free. A run queued on an
+    /// attempt it had begun (it has no result) starts that attempt, now;
+    /// any other starts as [`Run::start_queued`] does. `Park`, changing
+    /// nothing, unless queued.
+    pub fn dequeue(&mut self, bp: &Blueprint, now: &str) -> Step {
+        if !matches!(self.state, RunState::Queued { .. }) {
+            return Step::Park;
+        }
+        let Some((stage, attempt)) = self.queued_attempt().map(|a| (a.stage.clone(), a.attempt))
+        else {
+            return self.start_queued(bp, now);
+        };
+        let Some(foreman) = bp.stage(&stage).map(|s| bp.is_foreman(s)) else {
+            let reason = format!("unknown stage {stage:?}");
+            self.finish_current(
+                StageResult::Fail {
+                    reason: reason.clone(),
+                },
+                now,
+            );
+            return self.fail(&stage, reason);
+        };
+        if let Some(cur) = self.current_mut() {
+            cur.started_at = now.to_string();
+        }
+        self.state = RunState::Running {
+            stage: stage.clone(),
+        };
+        if foreman {
+            Step::Foreman { stage }
+        } else {
+            Step::Start { stage, attempt }
+        }
+    }
+
     /// Stop this idea: it becomes `Failed` with [`STOPPED_REASON`] at its
     /// split stage. Of its items in `items` (which may hold other ideas'),
-    /// the one running or waiting on the user is stopped as [`Run::stop`]
-    /// does, and each queued or held one is marked [`STOPPED_REASON`] at the
-    /// stage it would start at; completed and failed items are left alone.
+    /// the one running, waiting on the user or queued is stopped as
+    /// [`Run::stop`] does, and each held one is marked [`STOPPED_REASON`] at
+    /// the stage it would start at; completed and failed items are left
+    /// alone.
     /// `false`, changing nothing, unless the idea is `Split`.
     pub fn stop_idea(&mut self, items: &mut [Run], bp: &Blueprint, now: &str) -> bool {
         if !matches!(self.state, RunState::Split { .. }) {
@@ -866,14 +921,12 @@ impl Run {
             match run.state {
                 RunState::Running { .. }
                 | RunState::AwaitingApproval { .. }
-                | RunState::NeedsYou { .. } => {
-                    run.stop(now);
+                | RunState::NeedsYou { .. }
+                | RunState::Queued { .. } => {
+                    run.stop(bp, now);
                 }
-                RunState::Queued { .. } | RunState::Held { .. } => {
-                    let stage = match run.current() {
-                        Some(a) => a.stage.clone(),
-                        None => run.first_stage(bp),
-                    };
+                RunState::Held { .. } => {
+                    let stage = run.waiting_stage(bp);
                     run.paused = false;
                     run.fail(&stage, STOPPED_REASON.to_string());
                 }
@@ -1933,7 +1986,7 @@ mod tests {
     #[test]
     fn stop_fails_a_running_run_and_its_attempt() {
         let (_, mut run) = running();
-        assert_eq!(run.stop("200"), Step::Fail);
+        assert_eq!(run.stop(&Blueprint::builtin(), "200"), Step::Fail);
         assert_eq!(
             run.state,
             RunState::Failed {
@@ -1956,7 +2009,7 @@ mod tests {
     #[test]
     fn stop_works_while_awaiting_approval_and_needs_you() {
         let (_, mut run) = waiting_spec();
-        assert_eq!(run.stop("200"), Step::Fail);
+        assert_eq!(run.stop(&Blueprint::builtin(), "200"), Step::Fail);
         assert!(run.is_stopped());
         // The attempt's Done result and finish time are kept.
         let cur = run.current().unwrap();
@@ -1964,7 +2017,7 @@ mod tests {
         assert_eq!(cur.finished_at.as_deref(), Some(T));
 
         let (_, mut run) = asking();
-        assert_eq!(run.stop("200"), Step::Fail);
+        assert_eq!(run.stop(&Blueprint::builtin(), "200"), Step::Fail);
         assert!(run.is_stopped());
         assert!(matches!(
             run.current().unwrap().result,
@@ -1973,7 +2026,7 @@ mod tests {
 
         let (_, mut run) = running();
         run.stalled(StallCause::Exited, T);
-        assert_eq!(run.stop("200"), Step::Fail);
+        assert_eq!(run.stop(&Blueprint::builtin(), "200"), Step::Fail);
         assert!(run.is_stopped());
         assert_eq!(
             run.current().unwrap().result,
@@ -1989,14 +2042,14 @@ mod tests {
         let (mut run, _) = Run::start("r1", "t1", "x", &bp, BTreeMap::new(), T);
         run.foreman_failed("no", T);
         let before = run.clone();
-        assert_eq!(run.stop("200"), Step::Park);
+        assert_eq!(run.stop(&Blueprint::builtin(), "200"), Step::Park);
         assert_eq!(run, before);
         assert!(!run.is_stopped());
 
         let mut run = before;
         run.state = RunState::Completed;
         let before = run.clone();
-        assert_eq!(run.stop("200"), Step::Park);
+        assert_eq!(run.stop(&Blueprint::builtin(), "200"), Step::Park);
         assert_eq!(run, before);
     }
 
@@ -2006,7 +2059,7 @@ mod tests {
         let (mut run, _) = Run::start("r1", "t1", "x", &bp, BTreeMap::new(), T);
         run.apply_result(&bp, triage("handoff"), T);
         assert_eq!(run.current().unwrap().stage, "handoff");
-        assert_eq!(run.stop("200"), Step::Fail);
+        assert_eq!(run.stop(&Blueprint::builtin(), "200"), Step::Fail);
         let step = run.foreman_done(&bp, None, BTreeMap::new(), T2);
         assert_eq!(step, Step::Park);
         assert!(run.is_stopped());
@@ -2016,7 +2069,7 @@ mod tests {
     #[test]
     fn retry_after_stop_starts_a_new_attempt() {
         let (bp, mut run) = running();
-        run.stop("200");
+        run.stop(&Blueprint::builtin(), "200");
         let step = run.retry(&bp, None, T2);
         assert_eq!(
             step,
@@ -2039,7 +2092,7 @@ mod tests {
         assert!(!parked.pause());
         assert_eq!(parked, before);
         run.resume();
-        run.stop("200");
+        run.stop(&Blueprint::builtin(), "200");
         assert!(!run.pause());
     }
 
@@ -2107,7 +2160,7 @@ mod tests {
     fn stop_clears_paused() {
         let (_, mut run) = running();
         run.pause();
-        run.stop("200");
+        run.stop(&Blueprint::builtin(), "200");
         assert!(!run.paused);
     }
 
@@ -2687,7 +2740,7 @@ mod tests {
         run.apply_result(&bp, done("", &[("items", &plan_items(1))]), T);
         assert!(run.is_active() && !run.counts_toward_cap());
         run.stalled(StallCause::NoResult, T);
-        run.stop(T);
+        run.stop(&bp, T);
         assert!(!run.is_active() && !run.counts_toward_cap());
     }
 
@@ -2785,5 +2838,185 @@ mod tests {
             Run::retry_item(&mut all, "nope", 1, &bp, None, T),
             Step::Park
         );
+    }
+
+    #[test]
+    fn dequeue_starts_the_attempt_a_run_was_queued_on() {
+        // An agent stage begun, then queued by the app because the cap was
+        // full: it starts that same attempt.
+        let (bp, mut run) = running();
+        run.state = RunState::Queued { since: T.into() };
+        let inputs = run.current().unwrap().inputs.clone();
+        assert_eq!(
+            run.dequeue(&bp, T2),
+            Step::Start {
+                stage: "triage".into(),
+                attempt: 1
+            }
+        );
+        assert_eq!(
+            run.state,
+            RunState::Running {
+                stage: "triage".into()
+            }
+        );
+        assert_eq!(run.attempts.len(), 1);
+        let cur = run.current().unwrap();
+        assert_eq!(cur.inputs, inputs);
+        assert_eq!(cur.started_at, T2, "it starts when it leaves the queue");
+        // A foreman stage begun, then queued.
+        let (bp, mut run) = running();
+        assert_eq!(
+            run.apply_result(&bp, triage("handoff"), T),
+            Step::Foreman {
+                stage: "handoff".into()
+            }
+        );
+        run.state = RunState::Queued { since: T.into() };
+        assert_eq!(
+            run.dequeue(&bp, T2),
+            Step::Foreman {
+                stage: "handoff".into()
+            }
+        );
+        assert_eq!(
+            run.state,
+            RunState::Running {
+                stage: "handoff".into()
+            }
+        );
+        assert_eq!(run.attempts.len(), 2);
+        // Only a queued run leaves the queue.
+        let before = run.clone();
+        assert_eq!(run.dequeue(&bp, T2), Step::Park);
+        assert_eq!(run, before);
+    }
+
+    #[test]
+    fn dequeue_starts_a_run_with_no_begun_attempt_at_its_first_stage() {
+        let (bp, _, mut items) = split_into(2);
+        assert!(items[0].attempts.is_empty());
+        assert_eq!(
+            items[0].dequeue(&bp, T2),
+            Step::Start {
+                stage: "build".into(),
+                attempt: 1
+            }
+        );
+        assert_eq!(items[0].attempts.len(), 1);
+        assert_eq!(
+            items[0].state,
+            RunState::Running {
+                stage: "build".into()
+            }
+        );
+        // A held item is not queued.
+        let before = items[1].clone();
+        assert_eq!(items[1].dequeue(&bp, T2), Step::Park);
+        assert_eq!(items[1], before);
+    }
+
+    #[test]
+    fn stop_on_a_queued_run_fails_it_where_it_would_start() {
+        // Queued on a begun attempt: that attempt is closed as stopped, so
+        // Retry starts a fresh one.
+        let (bp, mut run) = running();
+        run.state = RunState::Queued { since: T.into() };
+        assert_eq!(run.stop(&bp, "200"), Step::Fail);
+        assert_eq!(
+            run.state,
+            RunState::Failed {
+                stage: "triage".into(),
+                reason: STOPPED_REASON.into()
+            }
+        );
+        let cur = run.current().unwrap();
+        assert_eq!(
+            cur.result,
+            Some(StageResult::Fail {
+                reason: STOPPED_REASON.into()
+            })
+        );
+        assert_eq!(cur.finished_at.as_deref(), Some("200"));
+        assert!(run.is_stopped() && !run.is_active());
+        assert_eq!(
+            run.retry(&bp, None, T2),
+            Step::Start {
+                stage: "triage".into(),
+                attempt: 2
+            }
+        );
+        // An item queued before it started: at its split target, with no
+        // attempt.
+        let (bp, _, mut items) = split_into(2);
+        assert_eq!(items[0].stop(&bp, "200"), Step::Fail);
+        assert_eq!(
+            items[0].state,
+            RunState::Failed {
+                stage: "build".into(),
+                reason: STOPPED_REASON.into()
+            }
+        );
+        assert!(items[0].attempts.is_empty());
+        // A held item is left as it is.
+        let before = items[1].clone();
+        assert_eq!(items[1].stop(&bp, "200"), Step::Park);
+        assert_eq!(items[1], before);
+    }
+
+    #[test]
+    fn stopping_an_idea_closes_the_attempt_an_item_was_queued_on() {
+        let (bp, mut idea, mut items) = split_into(2);
+        items[0].dequeue(&bp, T);
+        // The app queued it as it was about to launch.
+        items[0].state = RunState::Queued { since: T.into() };
+        assert!(idea.stop_idea(&mut items, &bp, T2));
+        assert!(items[0].is_stopped() && items[1].is_stopped());
+        let cur = items[0].current().unwrap();
+        assert_eq!(
+            cur.result,
+            Some(StageResult::Fail {
+                reason: STOPPED_REASON.into()
+            })
+        );
+        assert_eq!(cur.finished_at.as_deref(), Some(T2));
+    }
+
+    #[test]
+    fn stopping_an_idea_stops_a_held_item_where_it_would_start() {
+        // A held item with an attempt of another stage behind it (Retry held
+        // it again): stopped at the stage it would start at, as a queued one
+        // is, so its Retry starts there too.
+        let (bp, mut idea, mut items) = split_into(2);
+        let spec = idea.attempts[0].clone();
+        assert_eq!(spec.stage, "spec");
+        items[1].attempts.push(spec);
+        assert!(idea.stop_idea(&mut items, &bp, T2));
+        assert_eq!(
+            items[1].state,
+            RunState::Failed {
+                stage: "build".into(),
+                reason: STOPPED_REASON.into()
+            }
+        );
+    }
+
+    #[test]
+    fn dequeue_of_an_unknown_stage_fails_and_closes_the_attempt() {
+        // Queued on a triage attempt, under a workflow with no triage stage.
+        let (_, mut run) = running();
+        run.state = RunState::Queued { since: T.into() };
+        assert_eq!(run.dequeue(&split_bp(), T2), Step::Fail);
+        let reason = "unknown stage \"triage\"".to_string();
+        assert_eq!(
+            run.state,
+            RunState::Failed {
+                stage: "triage".into(),
+                reason: reason.clone()
+            }
+        );
+        let cur = run.current().unwrap();
+        assert_eq!(cur.result, Some(StageResult::Fail { reason }));
+        assert_eq!(cur.finished_at.as_deref(), Some(T2));
     }
 }

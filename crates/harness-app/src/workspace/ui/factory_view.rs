@@ -423,11 +423,13 @@ fn request_preview(request: &str) -> (String, bool) {
 
 /// The run header's state pill: `Running · implement`, `Paused ·
 /// implement`, `Needs approval · spec`, `Needs you · implement`, `Failed ·
-/// implement`, `Stopped · implement`, `Done · handoff`.
+/// implement`, `Stopped · implement`, `Queued · implement`, `Done ·
+/// handoff`.
 fn state_pill(run: &Run) -> String {
     let word = match &run.state {
         RunState::Running { .. } if run.paused => "Paused",
         RunState::AwaitingApproval { .. } => "Needs approval",
+        RunState::Queued { .. } => "Queued",
         RunState::Failed { .. } if run.is_stopped() => "Stopped",
         _ => group_label(group_of(run)),
     };
@@ -2310,9 +2312,13 @@ mod tests {
             "Failed · implement"
         );
         let mut stopped = in_state(running("implement"));
-        stopped.stop("2");
+        stopped.stop(&::factory::Blueprint::builtin(), "2");
         assert_eq!(state_pill(&stopped), "Stopped · implement");
         assert_eq!(state_pill(&in_state(RunState::Completed)), "Done · triage");
+        assert_eq!(
+            state_pill(&in_state(RunState::Queued { since: "1".into() })),
+            "Queued · triage"
+        );
     }
 
     #[test]
@@ -2361,7 +2367,7 @@ mod tests {
             }
         );
         let mut stopped = run.clone();
-        stopped.stop("2");
+        stopped.stop(&::factory::Blueprint::builtin(), "2");
         assert_eq!(
             header_controls(&stopped, here),
             HeaderControls {

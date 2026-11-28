@@ -16,6 +16,7 @@ use super::factory_ci::{
 use super::factory_board::{
     AgentWatch, attempt_tab_finished, has_open_questions, stage_tab_title,
 };
+use super::factory_queue::{cap_full, queue_next};
 use forge::Forge;
 use futures::future::Either;
 use std::collections::BTreeMap;
@@ -48,6 +49,9 @@ pub(crate) struct FactoryState {
     /// Runs [`FactoryState::load`] parked as interrupted, before the
     /// workspace could tell the user; drained once it is built.
     parked_on_load: Vec<String>,
+    /// Queued runs are being started ([`HarnessWorkspace::factory_drain_queue`]):
+    /// a step applied meanwhile leaves the queue to that loop.
+    draining: bool,
 }
 
 struct LiveRun {
@@ -161,6 +165,7 @@ impl FactoryState {
             workflows,
             runs,
             parked_on_load,
+            draining: false,
         };
         (state, warnings)
     }
@@ -679,17 +684,32 @@ pub(crate) fn new_run_id(stamp: &str) -> String {
 }
 
 /// For every non-archived single-member task, its newest run by
-/// `(created_at, id)` unless that run completed, with the task's slug. A
-/// failed or waiting run comes back too, so Retry survives a restart.
+/// `(created_at, id)` unless that run completed, every other run of the
+/// task still active (an idea and its items: queued, held, running), and
+/// every item of an idea kept so (a failed item a later one is held on
+/// too), with the task's slug. A failed or waiting run comes back too, so
+/// Retry survives a restart, and the queue is rebuilt as the run files
+/// left it.
 pub(crate) fn resumable_runs(tasks_root: &Path, tasks: &[worktrees::Task]) -> Vec<(String, Run)> {
     tasks
         .iter()
         .filter(|t| !t.archived && t.members.len() == 1)
-        .filter_map(|t| {
-            ::factory::load_runs(&::factory::runs_dir(tasks_root, &t.slug))
-                .into_iter()
+        .flat_map(|t| {
+            let runs = ::factory::load_runs(&::factory::runs_dir(tasks_root, &t.slug));
+            let newest = runs
+                .iter()
                 .max_by(|a, b| a.created_at.cmp(&b.created_at).then(a.id.cmp(&b.id)))
                 .filter(|run| run.state != RunState::Completed)
+                .map(|run| run.id.clone());
+            let kept: std::collections::HashSet<String> = runs
+                .iter()
+                .filter(|run| Some(&run.id) == newest.as_ref() || run.is_active())
+                .map(|run| run.id.clone())
+                .collect();
+            runs.into_iter()
+                .filter(move |run| {
+                    kept.contains(&run.id) || run.parent.as_ref().is_some_and(|p| kept.contains(p))
+                })
                 .map(|run| (t.slug.clone(), run))
         })
         .collect()
@@ -1087,11 +1107,16 @@ fn factory_bar_state(bp: Option<&Blueprint>, run: &Run) -> Option<(String, Facto
             format!("Factory: {stage} failed: {}", one_line(reason)),
             FactoryBarAction::Retry,
         ),
-        // Task 7 shows ideas, queued and held runs; no bar until then.
-        RunState::Completed
-        | RunState::Split { .. }
-        | RunState::Queued { .. }
-        | RunState::Held { .. } => return None,
+        // Waiting for a slot under the cap on active runs.
+        RunState::Queued { .. } => {
+            let text = match run_stage(run) {
+                stage if stage.is_empty() => "Factory: queued".to_string(),
+                stage => format!("Factory: {stage} queued"),
+            };
+            (text, FactoryBarAction::None)
+        }
+        // Task 7 shows ideas and held runs; no bar until then.
+        RunState::Completed | RunState::Split { .. } | RunState::Held { .. } => return None,
     })
 }
 
@@ -2017,7 +2042,97 @@ impl HarnessWorkspace {
     }
 
     /// Do what `step` says for `run_id`, whose state change is already saved.
+    /// A step that launches an agent or a foreman job waits in the queue
+    /// instead while the cap on active runs is full; Answer and Correct go
+    /// to the agent already open. Then queued runs start while slots are
+    /// free, as one may have just freed.
     fn apply_factory_step(
+        &mut self,
+        run_id: &str,
+        step: Step,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let launches = matches!(step, Step::Start { .. } | Step::Foreman { .. });
+        let runs = self.factory_queue_runs();
+        if launches && cap_full(&runs, run_id, self.prefs.factory_max_active) {
+            self.factory_queue_run(run_id, cx);
+        } else {
+            self.launch_factory_step(run_id, step, window, cx);
+        }
+        cx.notify();
+        self.factory_drain_queue(window, cx);
+    }
+
+    /// The runs the queue and the cap see: those this instance drives (holds
+    /// the lease on) whose saved workflow could be read. Runs another
+    /// instance drives are neither counted nor started, so the Dev and
+    /// release builds, which share the run files, each enforce the cap on
+    /// their own runs.
+    fn factory_queue_runs(&self) -> Vec<&Run> {
+        self.factory
+            .runs
+            .values()
+            .filter(|l| l.held() && !l.blueprint_broken)
+            .map(|l| &l.run)
+            .collect()
+    }
+
+    /// Queue `run_id`, which was about to launch its current attempt: it
+    /// keeps that attempt, and [`Run::dequeue`] starts it once a slot frees.
+    fn factory_queue_run(&mut self, run_id: &str, cx: &mut App) {
+        let Some(live) = self.factory.runs.get_mut(run_id) else {
+            return;
+        };
+        live.run.state = RunState::Queued {
+            since: super::now_stamp(),
+        };
+        live.launched_at = None;
+        live.idle_since = None;
+        self.save_factory_run(run_id, cx);
+        if let Some((task, _)) = self.factory_task(run_id) {
+            self.set_note(format!(
+                "‘{task}’: the factory run is queued; it starts when a running one finishes (Settings → Factory)."
+            ));
+        }
+    }
+
+    /// Start queued runs, oldest first, while the cap leaves slots free
+    /// ([`queue_next`]), each where it was queued ([`Run::dequeue`]). It
+    /// recounts after every start; a step applied by a start (one that fails
+    /// at once) does not start any itself.
+    pub(crate) fn factory_drain_queue(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.factory.draining {
+            return;
+        }
+        self.factory.draining = true;
+        let mut tried = std::collections::HashSet::new();
+        loop {
+            let runs = self.factory_queue_runs();
+            let next = queue_next(&runs, self.prefs.factory_max_active)
+                .into_iter()
+                .find(|id| !tried.contains(id));
+            let Some(id) = next else {
+                break;
+            };
+            tried.insert(id.clone());
+            let now = super::now_stamp();
+            let Some(live) = self.factory.runs.get_mut(&id) else {
+                continue;
+            };
+            let step = live.run.dequeue(&live.blueprint, &now);
+            if step == Step::Park {
+                continue;
+            }
+            self.save_factory_run(&id, cx);
+            self.launch_factory_step(&id, step, window, cx);
+            cx.notify();
+        }
+        self.factory.draining = false;
+    }
+
+    /// [`Self::apply_factory_step`] past the queue.
+    fn launch_factory_step(
         &mut self,
         run_id: &str,
         step: Step,
@@ -2058,7 +2173,6 @@ impl HarnessWorkspace {
                 self.factory_alert(run_id, crate::notifier::AgentAlert::Finished);
             }
         }
-        cx.notify();
     }
 
     /// The task name and agent kind of `run_id`'s task.
@@ -2388,6 +2502,7 @@ impl HarnessWorkspace {
             GoneAction::Stall(cause) => {
                 live.run.stalled(cause, &now);
                 self.factory_parked(run_id, cx);
+                self.factory_drain_queue(window, cx);
             }
             GoneAction::AnswerFresh { close_tab } => {
                 let text = answer.unwrap_or_default();
@@ -3024,6 +3139,9 @@ impl HarnessWorkspace {
         for id in ids {
             self.factory_tick_run(&id, window, cx);
         }
+        // Every change that frees a slot drains the queue itself; this
+        // starts what the runs loaded at startup left queued.
+        self.factory_drain_queue(window, cx);
     }
 
     fn factory_tick_run(&mut self, run_id: &str, window: &mut Window, cx: &mut Context<Self>) {
@@ -3174,7 +3292,7 @@ impl HarnessWorkspace {
         };
         live.typing_answer = None;
         live.idle_since = None;
-        let step = live.run.stop(&now);
+        let step = live.run.stop(&live.blueprint, &now);
         self.save_factory_run(run_id, cx);
         self.apply_factory_step(run_id, step, window, cx);
     }
@@ -3607,6 +3725,11 @@ mod tests {
             .map(|(text, _)| text),
             Some("Factory: triage needs you: Which one? A or B".to_string())
         );
+        // Queued: waiting for a slot, nothing to press.
+        assert_eq!(
+            bar(RunState::Queued { since: "1".into() }),
+            Some(("Factory: triage queued".to_string(), FactoryBarAction::None))
+        );
         // Driven by another instance: shown, with no button.
         run.state = RunState::Failed {
             stage: "triage".into(),
@@ -3856,7 +3979,7 @@ mod tests {
     fn a_stopped_run_raises_no_failure_alert() {
         let bp = Blueprint::builtin();
         let (mut run, _) = Run::start("r1", "t1", "Add CSV export", &bp, BTreeMap::new(), "1");
-        assert_eq!(run.stop("2"), Step::Fail);
+        assert_eq!(run.stop(&bp, "2"), Step::Fail);
         assert!(!failure_alert(&run), "the user stopped it");
         let (mut run, _) = Run::start("r2", "t1", "Add CSV export", &bp, BTreeMap::new(), "1");
         run.foreman_failed("the task's worktree is gone", "2");
@@ -4427,6 +4550,75 @@ mod tests {
             .map(|(slug, run)| (slug.as_str(), run.id.as_str()))
             .collect();
         assert_eq!(ids, [("one", "run-2"), ("fail", "run-3"), ("ask", "run-4")]);
+    }
+
+    #[test]
+    fn the_queue_rebuilds_from_run_files() {
+        use ::factory::RunState;
+        let data = tempfile::tempdir().unwrap();
+        let tasks_root = data.path().join("tasks");
+        let bp = ::factory::Blueprint::builtin();
+        let save = |slug: &str, id: &str, created: &str, state: RunState, idea: Option<(&str, u32)>| {
+            let (mut run, _) = ::factory::Run::start(id, slug, "Add CSV export", &bp, BTreeMap::new(), created);
+            // A running stage has its tab, or the load parks it as cut short.
+            if matches!(state, RunState::Running { .. }) {
+                run.current_mut().unwrap().tab_id = Some(7);
+            }
+            run.state = state;
+            if let Some((parent, k)) = idea {
+                run.parent = Some(parent.to_string());
+                run.item = Some(k);
+            }
+            ::factory::save_run(&::factory::runs_dir(&tasks_root, slug), &run).unwrap();
+            run
+        };
+        let queued = |since: &str| RunState::Queued { since: since.into() };
+        // Mid-chain: an idea whose item 1 runs and item 2 waits on it.
+        let saved = [
+            save("chain", "chain", "1764150000", RunState::Split { items: 2 }, None),
+            save("chain", "chain-1", "1764150001", RunState::Running { stage: "triage".into() }, Some(("chain", 1))),
+            save("chain", "chain-2", "1764150001", RunState::Held { on: 1 }, Some(("chain", 2))),
+            // Another idea, its item 1 queued, later than ...
+            save("other", "other", "1764150000", RunState::Split { items: 2 }, None),
+            save("other", "other-1", "1764150002", queued("1764150007"), Some(("other", 1))),
+            save("other", "other-2", "1764150002", RunState::Held { on: 1 }, Some(("other", 2))),
+            // ... a plain run queued as it resumed: created after other-1,
+            // queued before it.
+            save("plain", "plain", "1764150005", queued("1764150003"), None),
+            // An idea whose item 1 failed and item 2 waits on it: item 1 is
+            // neither active nor the newest, and still comes back to retry.
+            save("stuck", "stuck", "1764150000", RunState::Split { items: 2 }, None),
+            save(
+                "stuck",
+                "stuck-1",
+                "1764150001",
+                RunState::Failed { stage: "triage".into(), reason: "no".into() },
+                Some(("stuck", 1)),
+            ),
+            save("stuck", "stuck-2", "1764150001", RunState::Held { on: 1 }, Some(("stuck", 2))),
+        ];
+        let tasks = [
+            task("chain", 1, false),
+            task("other", 1, false),
+            task("plain", 1, false),
+            task("stuck", 1, false),
+        ];
+
+        let (state, _) = FactoryState::load(data.path(), &tasks);
+        let mut ids: Vec<&str> = state.runs.keys().map(String::as_str).collect();
+        ids.sort();
+        assert_eq!(
+            ids,
+            ["chain", "chain-1", "chain-2", "other", "other-1", "other-2", "plain", "stuck", "stuck-1", "stuck-2"]
+        );
+        for run in &saved {
+            assert_eq!(state.runs[&run.id].run.state, run.state, "{}", run.id);
+        }
+        let runs: Vec<&Run> = state.runs.values().filter(|l| l.held()).map(|l| &l.run).collect();
+        // The running item takes one slot; the queue keeps its order.
+        assert!(queue_next(&runs, 1).is_empty());
+        assert_eq!(queue_next(&runs, 2), ["plain"]);
+        assert_eq!(queue_next(&runs, 3), ["plain", "other-1"]);
     }
 
     /// A live run of the builtin blueprint in `cwd`, running its first
