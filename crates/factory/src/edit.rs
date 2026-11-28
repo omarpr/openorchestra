@@ -3,8 +3,8 @@
 
 use crate::blueprint::{
     field_line, is_field_name, is_plain_stage_name, problem_empty_key, problem_max_rounds,
-    problem_takes_one_route, problem_watch_ci_routes, Blueprint, BlueprintError, ForemanJob, Route,
-    Stage, END,
+    problem_takes_one_route, problem_watch_ci_routes, split_problem, Blueprint, BlueprintError,
+    ForemanJob, Route, Stage, END,
 };
 
 const CLAUDE_EFFORTS: [&str; 5] = ["low", "medium", "high", "xhigh", "max"];
@@ -80,6 +80,7 @@ pub fn add_stage(bp: &mut Blueprint, after: Option<&str>) -> String {
             effort: None,
             max_rounds: None,
             does: None,
+            split: None,
         },
     );
     let linked = after.filter(|a| bp.stage(a).is_some_and(|s| !routes_fixed(bp, s)));
@@ -99,6 +100,9 @@ pub fn delete_stage(bp: &mut Blueprint, name: &str) -> Option<String> {
     bp.stages.remove(name);
     for s in bp.stages.values_mut() {
         s.to.retain(|r| r.stage != name);
+        if s.split.as_deref() == Some(name) {
+            s.split = None;
+        }
     }
     if bp.start != name {
         return None;
@@ -138,6 +142,9 @@ pub fn rename_stage(bp: &mut Blueprint, from: &str, to: &str) -> Result<(), Stri
                 r.stage = to.to_string();
             }
         }
+        if s.split.as_deref() == Some(from) {
+            s.split = Some(to.to_string());
+        }
     }
     if bp.start == from {
         bp.start = to.to_string();
@@ -160,6 +167,7 @@ pub fn set_worker(bp: &mut Blueprint, stage: &str, w: Worker) {
             s.model = None;
             s.effort = None;
             s.max_rounds = None;
+            s.split = None;
             // The job takes one plain route, as `set_job` leaves it.
             set_job(bp, stage, ForemanJob::Deliver);
         }
@@ -194,7 +202,7 @@ pub fn set_job(bp: &mut Blueprint, stage: &str, job: ForemanJob) {
                 when: Some("red".to_string()),
             },
         ],
-        ForemanJob::Deliver | ForemanJob::OpenPr => {
+        ForemanJob::Deliver | ForemanJob::OpenPr | ForemanJob::SyncBase => {
             let keep =
                 s.to.iter()
                     .find(|r| r.when.is_none())
@@ -207,6 +215,13 @@ pub fn set_job(bp: &mut Blueprint, stage: &str, job: ForemanJob) {
         }
     };
     s.does = Some(job);
+}
+
+/// Set (or clear) the stage a split stage's items start at.
+pub fn set_split(bp: &mut Blueprint, stage: &str, target: Option<&str>) {
+    if let Some(s) = bp.stages.get_mut(stage) {
+        s.split = target.map(str::to_string);
+    }
 }
 
 /// The effort levels an agent accepts; `None` and `other` take the union.
@@ -389,14 +404,21 @@ pub fn problems(bp: &Blueprint, other_names: &[&str], folder: Option<&str>) -> P
                     }
                 }
                 // `Deliver` is not written, so the loader lets it branch.
-                ForemanJob::OpenPr if s.to.len() > 1 => {
-                    err(bad(problem_takes_one_route(ForemanJob::OpenPr)))
+                job @ (ForemanJob::OpenPr | ForemanJob::SyncBase) if s.to.len() > 1 => {
+                    err(bad(problem_takes_one_route(job)))
                 }
                 _ => {}
             }
         }
         if s.max_rounds == Some(0) {
             err(bad(problem_max_rounds()));
+        }
+        if let Some(target) = &s.split {
+            let target_is_agent = bp.stage(target).is_some_and(|t| !bp.is_foreman(t));
+            let has_items = s.outputs.iter().any(|f| f.name == "items");
+            if let Some(p) = split_problem(target, s.approval, has_items, target_is_agent) {
+                err(bad(p));
+            }
         }
         for (k, v) in [("model", &s.model), ("effort", &s.effort)] {
             if v.as_deref().is_some_and(|v| v.trim().is_empty()) {
@@ -1018,5 +1040,101 @@ mod tests {
         ];
         assert!(Blueprint::parse(&bp.to_yaml(), &no_files).is_ok());
         assert!(problems(&bp, &[], None).errors.is_empty());
+    }
+
+    #[test]
+    fn sync_base_job_keeps_one_plain_route() {
+        let mut bp = sample();
+        set_job(&mut bp, "watch", ForemanJob::SyncBase);
+        let s = bp.stage("watch").unwrap();
+        assert_eq!(s.does, Some(ForemanJob::SyncBase));
+        assert_eq!(
+            s.to,
+            vec![Route {
+                stage: "done".into(),
+                when: None
+            }]
+        );
+        assert!(!routes_fixed(&bp, s));
+        assert_eq!(reparses(&bp), bp);
+        assert!(problems(&bp, &[], None).errors.is_empty());
+    }
+
+    #[test]
+    fn set_split_follows_renames_and_deletes_and_clears_with_the_worker() {
+        let mut bp = sample();
+        let b = bp.stages.get_mut("build").unwrap();
+        b.approval = true;
+        b.outputs = vec![Field {
+            name: "items".into(),
+            description: "pieces".into(),
+        }];
+        add_stage(&mut bp, None);
+        set_split(&mut bp, "build", Some("stage_1"));
+        assert!(problems(&bp, &[], None).errors.is_empty());
+        assert_eq!(reparses(&bp), bp);
+        rename_stage(&mut bp, "stage_1", "impl").unwrap();
+        assert_eq!(bp.stage("build").unwrap().split.as_deref(), Some("impl"));
+        delete_stage(&mut bp, "impl");
+        assert_eq!(bp.stage("build").unwrap().split, None);
+        set_split(&mut bp, "build", Some("build"));
+        set_worker(&mut bp, "build", Worker::App);
+        assert_eq!(bp.stage("build").unwrap().split, None);
+        set_split(&mut bp, "build", None);
+    }
+
+    #[test]
+    fn editor_split_messages_equal_the_loaders() {
+        type Edit = fn(&mut Blueprint);
+        let cases: Vec<(&str, Edit)> = vec![
+            ("build", |b| {
+                let s = b.stages.get_mut("build").unwrap();
+                s.approval = false;
+                s.outputs = vec![Field {
+                    name: "items".into(),
+                    description: "".into(),
+                }];
+                s.split = Some("build".into());
+            }),
+            ("build", |b| {
+                let s = b.stages.get_mut("build").unwrap();
+                s.approval = true;
+                s.split = Some("build".into());
+            }),
+            ("build", |b| {
+                let s = b.stages.get_mut("build").unwrap();
+                s.approval = true;
+                s.outputs = vec![Field {
+                    name: "items".into(),
+                    description: "".into(),
+                }];
+                s.split = Some("pr".into());
+            }),
+            ("build", |b| {
+                let s = b.stages.get_mut("build").unwrap();
+                s.approval = true;
+                s.outputs = vec![Field {
+                    name: "items".into(),
+                    description: "".into(),
+                }];
+                s.split = Some("nope".into());
+            }),
+            ("pr", |b| {
+                b.stages.get_mut("pr").unwrap().to.push(Route {
+                    stage: "end".into(),
+                    when: None,
+                });
+                b.stages.get_mut("pr").unwrap().does = Some(ForemanJob::SyncBase);
+            }),
+        ];
+        for (stage, edit) in cases {
+            let mut bp = sample();
+            edit(&mut bp);
+            let p = problems(&bp, &[], None);
+            assert_eq!(p.errors.len(), 1, "{stage}: {:?}", p.errors);
+            assert_eq!(p.errors[0].stage.as_deref(), Some(stage));
+            let loader = Blueprint::parse(&bp.to_yaml(), &no_files).unwrap_err();
+            assert_eq!(p.errors[0].text, loader.to_string());
+        }
     }
 }

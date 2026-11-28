@@ -55,6 +55,11 @@ pub struct Stage {
     /// What a foreman stage does; `Some` on every foreman stage.
     #[serde(default)]
     pub does: Option<ForemanJob>,
+    /// An agent stage's split: once its attempt is approved, the run makes
+    /// one item run per entry of its `items` output, each starting at this
+    /// stage. Needs `approval: true` and an `items` output.
+    #[serde(default)]
+    pub split: Option<String>,
 }
 
 /// A job the app does itself on a foreman stage.
@@ -63,6 +68,8 @@ pub enum ForemanJob {
     Deliver,
     OpenPr,
     WatchCi,
+    /// Rebase the branch onto its base branch.
+    SyncBase,
 }
 
 impl ForemanJob {
@@ -71,6 +78,7 @@ impl ForemanJob {
             ForemanJob::Deliver => "deliver",
             ForemanJob::OpenPr => "open_pr",
             ForemanJob::WatchCi => "watch_ci",
+            ForemanJob::SyncBase => "sync_base",
         }
     }
 
@@ -83,9 +91,14 @@ impl ForemanJob {
     }
 
     fn from_name(name: &str) -> Option<ForemanJob> {
-        [ForemanJob::Deliver, ForemanJob::OpenPr, ForemanJob::WatchCi]
-            .into_iter()
-            .find(|j| j.as_str() == name)
+        [
+            ForemanJob::Deliver,
+            ForemanJob::OpenPr,
+            ForemanJob::WatchCi,
+            ForemanJob::SyncBase,
+        ]
+        .into_iter()
+        .find(|j| j.as_str() == name)
     }
 }
 
@@ -207,6 +220,8 @@ struct RawStage {
     max_rounds: Option<u32>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     does: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    split: Option<String>,
 }
 
 #[derive(Deserialize, Serialize)]
@@ -279,6 +294,25 @@ pub(crate) fn problem_takes_one_route(job: ForemanJob) -> String {
 
 pub(crate) fn problem_max_rounds() -> String {
     "max_rounds must be at least 1".to_string()
+}
+
+/// What is wrong with a stage's `split`, if anything: the checks in order,
+/// shared by the loader and the editor so their messages cannot drift.
+pub(crate) fn split_problem(
+    target: &str,
+    approval: bool,
+    has_items_output: bool,
+    target_is_agent_stage: bool,
+) -> Option<String> {
+    if !approval {
+        Some("split needs approval: true".to_string())
+    } else if !has_items_output {
+        Some("split needs an \"items\" output".to_string())
+    } else if !target_is_agent_stage {
+        Some(format!("split target ‘{target}’ is not an agent stage"))
+    } else {
+        None
+    }
 }
 
 pub(crate) fn problem_empty_key(key: &str) -> String {
@@ -410,6 +444,7 @@ impl Blueprint {
                     ("model", rs.model.is_some()),
                     ("effort", rs.effort.is_some()),
                     ("max_rounds", rs.max_rounds.is_some()),
+                    ("split", rs.split.is_some()),
                 ] {
                     if set {
                         return Err(bad(format!("\"{key}\" is not allowed on a foreman stage")));
@@ -423,6 +458,16 @@ impl Blueprint {
             }
             if rs.max_rounds == Some(0) {
                 return Err(bad(problem_max_rounds()));
+            }
+            if let Some(target) = &rs.split {
+                let target_is_agent = raw
+                    .stages
+                    .get(target)
+                    .is_some_and(|t| t.worker.as_ref().unwrap_or(&raw.worker) != &raw.worker);
+                let has_items = outputs.iter().any(|f| f.name == "items");
+                if let Some(p) = split_problem(target, rs.approval, has_items, target_is_agent) {
+                    return Err(bad(p));
+                }
             }
             let does = foreman.then(|| named_job.unwrap_or(ForemanJob::Deliver));
             match does {
@@ -463,6 +508,7 @@ impl Blueprint {
                     effort: rs.effort.clone(),
                     max_rounds: rs.max_rounds,
                     does,
+                    split: rs.split.clone(),
                 },
             );
         }
@@ -535,6 +581,7 @@ impl Blueprint {
                         .does
                         .filter(|j| *j != ForemanJob::Deliver)
                         .map(|j| j.as_str().to_string()),
+                    split: s.split.clone(),
                 };
                 (name.clone(), raw)
             })
@@ -1218,5 +1265,90 @@ mod tests {
             .prompts
             .contains_key(&format!("stages/{}.md", agents[0])));
         assert_eq!(Blueprint::from_folder(&folder).unwrap(), b);
+    }
+
+    fn split_yaml(plan_extra: &str, build_worker: &str) -> String {
+        format!(
+            "blueprint:
+  start:
+    to: plan
+  stages:
+    plan:
+      worker: planner
+      prompt: hi
+{plan_extra}      to: build
+    build:
+      worker: {build_worker}
+      prompt: hi
+      to: end
+"
+        )
+    }
+
+    fn split_problem_of(plan_extra: &str, build_worker: &str) -> String {
+        match Blueprint::parse(&split_yaml(plan_extra, build_worker), &no_files) {
+            Err(BlueprintError::BadStageKey { stage, problem }) => {
+                assert_eq!(stage, "plan");
+                problem
+            }
+            other => panic!("expected BadStageKey, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn split_is_read_and_validated() {
+        let ok = "      approval: true\n      outputs: |-\n        items: the pieces\n      split: build\n";
+        let bp = Blueprint::parse(&split_yaml(ok, "builder"), &no_files).unwrap();
+        assert_eq!(bp.stage("plan").unwrap().split.as_deref(), Some("build"));
+        assert_eq!(bp.stage("build").unwrap().split, None);
+        // Round-trips through both writers; unset stays out of the YAML.
+        assert_eq!(Blueprint::parse(&bp.to_yaml(), &no_files).unwrap(), bp);
+        assert_eq!(Blueprint::from_folder(&bp.to_folder()).unwrap(), bp);
+        assert_eq!(bp.to_yaml().matches("split:").count(), 1);
+        // Old JSON without the key still reads.
+        let mut json = serde_json::to_value(bp.stage("plan").unwrap()).unwrap();
+        json.as_object_mut().unwrap().remove("split");
+        let old: Stage = serde_json::from_value(json).unwrap();
+        assert_eq!(old.split, None);
+
+        assert_eq!(
+            split_problem_of(
+                "      outputs: |-\n        items: x\n      split: build\n",
+                "builder"
+            ),
+            "split needs approval: true"
+        );
+        assert_eq!(
+            split_problem_of("      approval: true\n      split: build\n", "builder"),
+            "split needs an \"items\" output"
+        );
+        assert_eq!(
+            split_problem_of(ok, "foreman"),
+            "split target ‘build’ is not an agent stage"
+        );
+        assert_eq!(
+            split_problem_of(&ok.replace("split: build", "split: nope"), "builder"),
+            "split target ‘nope’ is not an agent stage"
+        );
+        // Never on an app stage.
+        let foreman = one_stage("      split: a\n      to: end\n");
+        assert!(matches!(
+            Blueprint::parse(&foreman, &no_files),
+            Err(BlueprintError::BadStageKey { .. })
+        ));
+    }
+
+    #[test]
+    fn sync_base_job_round_trips() {
+        let yaml =
+            one_stage("      does: sync_base\n      to: end\n").replace("      prompt: hi\n", "");
+        let bp = Blueprint::parse(&yaml, &no_files).unwrap();
+        assert_eq!(bp.stage("a").unwrap().does, Some(ForemanJob::SyncBase));
+        assert_eq!(ForemanJob::SyncBase.as_str(), "sync_base");
+        assert!(ForemanJob::SyncBase.outcomes().is_empty());
+        let out = bp.to_yaml();
+        assert!(out.contains("does: sync_base"));
+        assert_eq!(Blueprint::parse(&out, &no_files).unwrap(), bp);
+        assert_eq!(bad_key("      does: sync_base\n      to:\n        - { stage: end }\n        - { stage: a }\n"), "sync_base takes one route");
     }
 }
