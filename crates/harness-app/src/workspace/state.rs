@@ -385,6 +385,23 @@ impl HarnessWorkspace {
     }
 }
 
+/// The launch arguments that attach a task's `images` to `kind`'s first
+/// prompt: Codex takes `-i <path>` per image, Pi `@<path>`. Other agents
+/// (Claude Code among them) read them by path, from the brief.
+pub(crate) fn attach_flags(kind: &AgentKind, images: &[PathBuf]) -> Vec<String> {
+    images
+        .iter()
+        .flat_map(|image| {
+            let path = image.to_string_lossy().into_owned();
+            match kind {
+                AgentKind::Codex => vec!["-i".to_string(), path],
+                AgentKind::Pi => vec![format!("@{path}")],
+                _ => Vec::new(),
+            }
+        })
+        .collect()
+}
+
 /// The first user turn an agent tab opens with, passed to the CLI as its
 /// positional prompt.
 pub(crate) enum FirstTurn {
@@ -533,15 +550,27 @@ impl AgentLaunchPrep {
         // folder, where the CLI can scope that to the folder (see
         // `continue_args`). User overrides above are free-form lines and start
         // fresh, and so does a tab that opens with a first turn of its own.
+        let mut continued = false;
         if first.is_none()
             && self.continue_next_agent
             && let Some(cmd) = runtime_cmd.as_mut()
             && let Some(args) = agent_runtime::continue_args(&self.kind, &cmd.args)
         {
             cmd.args = args;
+            continued = true;
         }
+        // The task's attached images, with the first prompt of a new
+        // conversation: not again on a continued one, nor with a review
+        // follow-up, which is not the task's brief.
+        let images = match (&self.task, &first) {
+            (Some(task), None | Some(FirstTurn::Stage { .. })) if !continued => {
+                worktrees::read_task_attachments(&self.tasks_root, &task.slug)
+            }
+            _ => Vec::new(),
+        };
         let command = runtime_cmd.map(|cmd| {
             let mut cmd = self.runtime.prepare_launch(cmd);
+            cmd.args.extend(attach_flags(&self.kind, &images));
             if let Some(first) = first {
                 first.apply(&mut cmd);
             }
@@ -732,6 +761,121 @@ mod launch_prep_tests {
                 "Read and follow X."
             ]
         );
+    }
+
+    #[test]
+    fn attach_flags_per_agent() {
+        let images = [PathBuf::from("/oo/a.png"), PathBuf::from("/oo/b.jpg")];
+        assert_eq!(
+            attach_flags(&AgentKind::Codex, &images),
+            ["-i", "/oo/a.png", "-i", "/oo/b.jpg"]
+        );
+        assert_eq!(attach_flags(&AgentKind::Pi, &images), ["@/oo/a.png", "@/oo/b.jpg"]);
+        // Claude Code reads them by path, from the brief.
+        assert!(attach_flags(&AgentKind::ClaudeCode, &images).is_empty());
+        assert!(attach_flags(&AgentKind::OpenCode, &images).is_empty());
+        assert!(attach_flags(&AgentKind::Codex, &[]).is_empty());
+    }
+
+    #[test]
+    fn attach_flags_keep_odd_paths_whole() {
+        let odd = PathBuf::from("/oo/tasks/t/attachments/it's a \"mock\" .png");
+        let images = [odd.clone()];
+        let codex = attach_flags(&AgentKind::Codex, &images);
+        assert_eq!(codex, ["-i".to_string(), odd.to_string_lossy().into_owned()]);
+        let pi = attach_flags(&AgentKind::Pi, &images);
+        assert_eq!(pi, [format!("@{}", odd.display())]);
+        // Each stays one argument on the pane's shell line.
+        let mut command = permission_mode_command();
+        command.args = pi.clone();
+        let line = crate::tmux::agent_command_line(&command);
+        assert!(line.contains(&crate::tmux::shell_quote(&pi[0])), "{line}");
+    }
+
+    /// An installed Codex launched as `codex`.
+    struct InstalledCodex;
+
+    impl agent_runtime::AgentRuntime for InstalledCodex {
+        fn kind(&self) -> AgentKind {
+            AgentKind::Codex
+        }
+        fn fidelity(&self) -> agent_runtime::WaitFidelity {
+            agent_runtime::WaitFidelity::Exact
+        }
+        fn signal_kind(&self) -> agent_runtime::SignalKind {
+            agent_runtime::SignalKind::None
+        }
+        fn on_spawn(&self, _: &Path) -> std::io::Result<()> {
+            Ok(())
+        }
+        fn command(&self, _: &Path) -> Option<agent_runtime::AgentCommand> {
+            Some(agent_runtime::AgentCommand {
+                program: PathBuf::from("/usr/local/bin/codex"),
+                args: Vec::new(),
+                env: Vec::new(),
+                label: "codex".into(),
+            })
+        }
+    }
+
+    #[test]
+    fn a_task_s_images_reach_codex_before_its_prompt() {
+        let tasks_root = tempfile::tempdir().unwrap();
+        let saved = worktrees::save_attachments(
+            tasks_root.path(),
+            "t",
+            &[worktrees::Attachment::Bytes {
+                name: "pasted-1.png".into(),
+                data: b"png".to_vec(),
+            }],
+        )
+        .unwrap();
+        let image = saved[0].to_string_lossy().into_owned();
+        let task = worktrees::Task {
+            id: "t".into(),
+            name: "t".into(),
+            slug: "t".into(),
+            home_repo: "app".into(),
+            members: Vec::new(),
+            agent_kind: AgentKind::Codex,
+            created_at: "now".into(),
+            archived: false,
+        };
+        let prep = |continue_next_agent| AgentLaunchPrep {
+            tab_id: 5,
+            kind: AgentKind::Codex,
+            path: PathBuf::from("/tmp/openorchestra-installed-codex"),
+            runtime: Box::new(InstalledCodex),
+            task: Some(task.clone()),
+            tasks_root: tasks_root.path().to_path_buf(),
+            override_cmd: None,
+            continue_next_agent,
+        };
+        let staged = prep(false)
+            .resolve(Some(stage_turn(&["-c", "model=\"m\""])))
+            .command
+            .expect("installed");
+        assert!(
+            staged.args.ends_with(&[
+                "-i".into(),
+                image.clone(),
+                "-c".into(),
+                "model=\"m\"".into(),
+                "--".into(),
+                "Read and follow X.".into()
+            ]),
+            "{:?}",
+            staged.args
+        );
+        let plain = prep(false).resolve(None).command.expect("installed");
+        assert!(plain.args.ends_with(&["-i".into(), image.clone()]), "{:?}", plain.args);
+        // A review follow-up is not the task's brief.
+        let review = ReviewFollowup::new(&ReviewPreferences::default(), "report", &[], &[]);
+        let reviewed = prep(false)
+            .resolve(Some(FirstTurn::Review(review)))
+            .command
+            .expect("installed");
+        assert!(!reviewed.args.contains(&image), "{:?}", reviewed.args);
     }
 
     #[test]

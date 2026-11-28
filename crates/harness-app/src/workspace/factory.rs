@@ -541,6 +541,17 @@ pub(crate) fn stage_flags(
     model.into_iter().chain(effort).flatten().collect()
 }
 
+/// A factory run's `request` input: the brief's text, then its attached
+/// `images` as the brief lists them, so every stage's prompt names them.
+pub(crate) fn factory_request(brief: &str, images: &[PathBuf]) -> String {
+    let section = worktrees::attached_images_section(images);
+    if section.is_empty() {
+        brief.to_string()
+    } else {
+        format!("{brief}\n\n{section}")
+    }
+}
+
 /// Why `bp` cannot run on a task of `task_kind`: the first agent stage, in
 /// running order, whose agent the factory cannot drive, is not `installed`,
 /// or has a custom launch command (`overridden`). `None` when every one can.
@@ -1568,7 +1579,11 @@ impl HarnessWorkspace {
             cx.notify();
             return;
         }
-        let (run, step) = Run::start(&id, &task.id, request, &blueprint, approvals, &now);
+        let request = factory_request(
+            request,
+            &worktrees::read_task_attachments(&self.data_dir.join("tasks"), &task.slug),
+        );
+        let (run, step) = Run::start(&id, &task.id, &request, &blueprint, approvals, &now);
         self.factory.runs.insert(
             id.clone(),
             LiveRun {
@@ -4528,6 +4543,16 @@ mod tests {
                 (7, "Codex · self_review".to_string()),
             ]
         );
+    }
+
+    #[test]
+    fn factory_request_lists_images() {
+        let images = [PathBuf::from("/oo/tasks/t/attachments/bug.png")];
+        assert_eq!(
+            factory_request("Fix the header", &images),
+            "Fix the header\n\n## Attached images\n- /oo/tasks/t/attachments/bug.png\n"
+        );
+        assert_eq!(factory_request("Fix the header", &[]), "Fix the header");
     }
 
     #[test]

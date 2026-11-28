@@ -23,6 +23,7 @@ Unreleased is empty.
 - Stop, pause, resume or nudge a factory run from the Factory view: Stop ends it (Retry restarts the stage), Pause interrupts the agent, Resume and Nudge tell it to carry on; a stalled run offers Nudge only while its agent is still there to hear it.
 - The factory has a second workflow, Request to Ready PR: a second agent reviews the change, the app opens the PR and watches CI, and hands it over marked ready for review. Pick it in New Task.
 - A Workflows page under Factories edits factory workflows: duplicate a built-in, change its stages, routes, agents and prompts, and save only what the factory can run.
+- Task briefs take images: drop or paste them into New Task's Brief, and every agent on the task sees them.
 
 ### Changed
 
