@@ -385,6 +385,24 @@ impl HarnessWorkspace {
     }
 }
 
+/// The launch arguments that let `kind` read a task's attached `images`,
+/// which sit outside its worktree: Claude Code gets `--add-dir` for each
+/// folder they are in. Others read them as they are.
+pub(crate) fn read_access_flags(kind: &AgentKind, images: &[PathBuf]) -> Vec<String> {
+    if !matches!(kind, AgentKind::ClaudeCode) {
+        return Vec::new();
+    }
+    let mut dirs: Vec<&std::path::Path> = Vec::new();
+    for dir in images.iter().filter_map(|image| image.parent()) {
+        if !dirs.contains(&dir) {
+            dirs.push(dir);
+        }
+    }
+    dirs.into_iter()
+        .flat_map(|dir| ["--add-dir".to_string(), dir.to_string_lossy().into_owned()])
+        .collect()
+}
+
 /// The launch arguments that attach a task's `images` to `kind`'s first
 /// prompt: Codex takes `-i <path>` per image, Pi `@<path>`. Other agents
 /// (Claude Code among them) read them by path, from the brief.
@@ -562,14 +580,22 @@ impl AgentLaunchPrep {
         // would start a turn of only images. A plain tab finds their paths
         // in the brief, through the task context file; a review follow-up
         // is not the task's brief.
-        let images = match (&self.task, &first) {
-            (Some(task), Some(FirstTurn::Stage { .. })) => {
-                worktrees::read_task_attachments(&self.tasks_root, &task.slug)
-            }
+        // Every tab of the task may read them, wherever it found the paths:
+        // they live in the task folder, outside the worktree, and Claude Code
+        // otherwise stops on a permission prompt for each one (which stalls
+        // an unattended factory stage).
+        let attachments = self
+            .task
+            .as_ref()
+            .map(|task| worktrees::read_task_attachments(&self.tasks_root, &task.slug))
+            .unwrap_or_default();
+        let images = match first {
+            Some(FirstTurn::Stage { .. }) => attachments.clone(),
             _ => Vec::new(),
         };
         let command = runtime_cmd.map(|cmd| {
             let mut cmd = self.runtime.prepare_launch(cmd);
+            cmd.args.extend(read_access_flags(&self.kind, &attachments));
             cmd.args.extend(attach_flags(&self.kind, &images));
             if let Some(first) = first {
                 first.apply(&mut cmd);
@@ -761,6 +787,22 @@ mod launch_prep_tests {
                 "Read and follow X."
             ]
         );
+    }
+
+    #[test]
+    fn claude_code_may_read_the_attachments_folder() {
+        let images = [
+            PathBuf::from("/oo/tasks/t/attachments/a.png"),
+            PathBuf::from("/oo/tasks/t/attachments/b.jpg"),
+        ];
+        // One folder, named once.
+        assert_eq!(
+            read_access_flags(&AgentKind::ClaudeCode, &images),
+            ["--add-dir", "/oo/tasks/t/attachments"]
+        );
+        assert!(read_access_flags(&AgentKind::ClaudeCode, &[]).is_empty());
+        assert!(read_access_flags(&AgentKind::Codex, &images).is_empty());
+        assert!(read_access_flags(&AgentKind::Pi, &images).is_empty());
     }
 
     #[test]
