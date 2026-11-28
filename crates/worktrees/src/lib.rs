@@ -38,11 +38,12 @@ pub use registry::{
 pub use runner::{CommandOutput, CommandRunner, SystemRunner};
 pub use tasks::{
     archive_task, attached_images_section, create_task, delete_task, ensure_task_agent_context,
-    migrate_worktrees_to_tasks, read_task_attachments, read_task_brief, save_attachments,
-    task_agent_context, task_agent_context_path, task_agent_context_with_a2a, task_attachments_dir,
-    task_brief_path, task_coordinator_dir, task_name_slug, task_needs_agent_context,
-    write_task_agent_context, write_task_agent_context_with_a2a, write_task_brief, A2aContextInfo,
-    Attachment, CreateTaskMember, CreateTaskRequest, Task, TaskError, TaskMember, TaskStore,
+    migrate_worktrees_to_tasks, read_task_attachments, read_task_brief, replace_attachments,
+    save_attachments, task_agent_context, task_agent_context_path, task_agent_context_with_a2a,
+    task_attachments_dir, task_brief_path, task_coordinator_dir, task_name_slug,
+    task_needs_agent_context, write_task_agent_context, write_task_agent_context_with_a2a,
+    write_task_brief, A2aContextInfo, Attachment, CreateTaskMember, CreateTaskRequest, Task,
+    TaskError, TaskMember, TaskStore,
 };
 
 use std::path::{Path, PathBuf};

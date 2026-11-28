@@ -555,7 +555,8 @@ fn numbered_name(name: &str, n: usize) -> String {
 
 /// Copy (or write) `files` into the task's [attachments
 /// folder](task_attachments_dir), keeping their names and adding `-2`, `-3`,
-/// … on a clash with one already there. Returns the saved absolute paths, in
+/// … on a clash with one already there. A `,` in a name becomes `-`: Codex
+/// splits its `-i` values on commas. Returns the saved absolute paths, in
 /// the order given.
 pub fn save_attachments(
     tasks_root: &Path,
@@ -570,7 +571,7 @@ pub fn save_attachments(
     let dir = std::path::absolute(&dir).unwrap_or(dir);
     let mut saved = Vec::with_capacity(files.len());
     for file in files {
-        let name = file.name();
+        let name = file.name().replace(',', "-");
         let mut target = dir.join(&name);
         let mut n = 2;
         while target.exists() {
@@ -586,6 +587,22 @@ pub fn save_attachments(
         saved.push(target);
     }
     Ok(saved)
+}
+
+/// Make `files` the task's only attachments: clear its [attachments
+/// folder](task_attachments_dir) (a deleted task's folder stays behind, and
+/// a new task can take its slug), then [save](save_attachments) them. A
+/// folder that cannot be cleared is an error, and nothing is saved.
+pub fn replace_attachments(
+    tasks_root: &Path,
+    slug: &str,
+    files: &[Attachment],
+) -> io::Result<Vec<PathBuf>> {
+    match fs::remove_dir_all(task_attachments_dir(tasks_root, slug)) {
+        Err(e) if e.kind() != io::ErrorKind::NotFound => return Err(e),
+        _ => {}
+    }
+    save_attachments(tasks_root, slug, files)
 }
 
 /// The images kept with a task, sorted by path; empty when there are none.
@@ -1128,6 +1145,68 @@ mod tests {
                 attachments.join("screenshot-3.png"),
                 attachments.join("screenshot.png"),
             ]
+        );
+    }
+
+    #[test]
+    fn saved_names_never_carry_commas() {
+        // Codex splits `-i` values on commas.
+        let dir = tempfile::tempdir().unwrap();
+        let bytes = |name: &str| Attachment::Bytes {
+            name: name.into(),
+            data: b"x".to_vec(),
+        };
+        let saved =
+            save_attachments(dir.path(), "t", &[bytes("a,b.png"), bytes("a-b.png")]).unwrap();
+        let attachments = task_attachments_dir(dir.path(), "t");
+        assert_eq!(
+            saved,
+            [attachments.join("a-b.png"), attachments.join("a-b-2.png")]
+        );
+    }
+
+    #[test]
+    fn replacing_attachments_clears_the_old_ones() {
+        let dir = tempfile::tempdir().unwrap();
+        let bytes = |name: &str| Attachment::Bytes {
+            name: name.into(),
+            data: b"x".to_vec(),
+        };
+        save_attachments(dir.path(), "t", &[bytes("old.png")]).unwrap();
+        let saved = replace_attachments(dir.path(), "t", &[bytes("new.png")]).unwrap();
+        let attachments = task_attachments_dir(dir.path(), "t");
+        assert_eq!(saved, [attachments.join("new.png")]);
+        assert_eq!(read_task_attachments(dir.path(), "t"), saved);
+        // None given: the old ones still go.
+        assert!(replace_attachments(dir.path(), "t", &[])
+            .unwrap()
+            .is_empty());
+        assert!(read_task_attachments(dir.path(), "t").is_empty());
+        // No folder yet is not an error.
+        assert!(replace_attachments(dir.path(), "fresh", &[])
+            .unwrap()
+            .is_empty());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_failed_clear_saves_nothing() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = tempfile::tempdir().unwrap();
+        let bytes = |name: &str| Attachment::Bytes {
+            name: name.into(),
+            data: b"x".to_vec(),
+        };
+        save_attachments(dir.path(), "t", &[bytes("old.png")]).unwrap();
+        let attachments = task_attachments_dir(dir.path(), "t");
+        // Its files cannot be removed from a read-only folder.
+        fs::set_permissions(&attachments, fs::Permissions::from_mode(0o555)).unwrap();
+        let result = replace_attachments(dir.path(), "t", &[bytes("new.png")]);
+        fs::set_permissions(&attachments, fs::Permissions::from_mode(0o755)).unwrap();
+        assert!(result.is_err());
+        assert_eq!(
+            read_task_attachments(dir.path(), "t"),
+            [attachments.join("old.png")]
         );
     }
 
