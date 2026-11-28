@@ -148,6 +148,9 @@ impl HarnessWorkspace {
             factory_refusal: None,
             approvals: std::collections::BTreeMap::new(),
             step: Default::default(),
+            brief_images: Vec::new(),
+            brief_image_notes: Vec::new(),
+            pasted_images: 0,
         });
         self.edit = None;
         self.menu = None;
@@ -365,6 +368,10 @@ impl HarnessWorkspace {
                 Some(t.to_string())
             }
         };
+        let images: Vec<worktrees::Attachment> = std::mem::take(&mut dialog.brief_images)
+            .into_iter()
+            .map(|image| image.attachment)
+            .collect();
         self.new_task = None;
         let task_id = match worktree_for {
             // A project's worktree is exactly that one project. Swapped in for
@@ -376,7 +383,8 @@ impl HarnessWorkspace {
                     std::mem::replace(&mut self.new_task_home, repo.clone()),
                     std::mem::replace(&mut self.new_target_repo, repo),
                 );
-                let task_id = self.create_named(&name, &brief, branch.as_deref(), window, cx);
+                let task_id =
+                    self.create_named(&name, &brief, &images, branch.as_deref(), window, cx);
                 (
                     self.new_task_repos,
                     self.new_task_home,
@@ -384,20 +392,21 @@ impl HarnessWorkspace {
                 ) = saved;
                 task_id
             }
-            None => self.create_named(&name, &brief, branch.as_deref(), window, cx),
+            None => self.create_named(&name, &brief, &images, branch.as_deref(), window, cx),
         };
         if factory && let Some(task_id) = task_id {
             self.start_factory_run(&task_id, &brief, &workflow, approvals, window, cx);
         }
     }
 
-    /// Create a task from a name, optional brief, and optional branch override.
-    /// An empty branch uses `feat/{name_slug}`. Returns the new task's id, or
-    /// `None` when nothing was created.
+    /// Create a task from a name, optional brief (and its attached `images`),
+    /// and optional branch override. An empty branch uses `feat/{name_slug}`.
+    /// Returns the new task's id, or `None` when nothing was created.
     pub(crate) fn create_named(
         &mut self,
         name: &str,
         brief: &str,
+        images: &[worktrees::Attachment],
         branch: Option<&str>,
         window: &mut Window,
         cx: &mut Context<Self>,
@@ -463,8 +472,21 @@ impl HarnessWorkspace {
                 // harness state (not project AGENTS.md). Setup runs visibly
                 // in the shell after select so the user can see script output.
                 let task = self.task_store.get(&task_id);
+                let mut images_failed = None;
                 if let Some(task) = task {
-                    if let Err(e) = write_task_brief(&tasks_root, &task.slug, brief, &[]) {
+                    // The images first, so the brief can list where they
+                    // were saved.
+                    let saved = match worktrees::save_attachments(&tasks_root, &task.slug, images) {
+                        Ok(saved) => saved,
+                        Err(e) => {
+                            log::warn!("could not save the brief's images: {e}");
+                            images_failed = Some(e);
+                            // List whatever was saved, as the agents'
+                            // attach flags will.
+                            worktrees::read_task_attachments(&tasks_root, &task.slug)
+                        }
+                    };
+                    if let Err(e) = write_task_brief(&tasks_root, &task.slug, brief, &saved) {
                         log::warn!("could not write task brief: {e}");
                     }
                     if let Err(e) = write_task_agent_context(task, &tasks_root) {
@@ -475,7 +497,12 @@ impl HarnessWorkspace {
                 if multi {
                     self.ensure_task_broker(&task_id);
                 }
-                self.set_note(format!("created task {name}"));
+                match images_failed {
+                    Some(e) => self.set_error_note(format!(
+                        "created task {name}, but could not save its images ({e})"
+                    )),
+                    None => self.set_note(format!("created task {name}")),
+                }
                 self.refresh(window, cx);
                 self.select(
                     Selection::Task {

@@ -29,6 +29,172 @@ impl HarnessWorkspace {
         dialog.auto_branch_shown = auto;
     }
 
+    /// Files dropped (or pasted from Finder) onto the Brief: the images it
+    /// takes join its row; the rest get a note.
+    pub(crate) fn add_brief_files(&mut self, paths: &[PathBuf], cx: &mut Context<Self>) {
+        let Some(dialog) = self.new_task.as_mut() else {
+            return;
+        };
+        dialog.brief_image_notes.clear();
+        for path in paths {
+            let added = dialog.brief_images.iter().any(|image| {
+                matches!(&image.attachment, worktrees::Attachment::File(p) if p == path)
+            });
+            if added {
+                continue;
+            }
+            let size = std::fs::metadata(path)
+                .ok()
+                .filter(|m| m.is_file())
+                .map(|m| m.len());
+            let accepted = match size {
+                Some(size) => accept_image(path, size),
+                None => Err(format!(
+                    "‘{}’ is not an image (PNG, JPEG, GIF or WebP)",
+                    shown_name(path)
+                )),
+            };
+            if let Err(note) = accepted {
+                dialog.brief_image_notes.push(note);
+                continue;
+            }
+            if let Err(note) = accept_image_count(dialog.brief_images.len()) {
+                dialog.brief_image_notes.push(note);
+                break;
+            }
+            dialog.brief_images.push(BriefImage {
+                attachment: worktrees::Attachment::File(path.clone()),
+                thumb: gpui::ImageSource::from(path.clone()),
+            });
+        }
+        cx.notify();
+    }
+
+    /// Paste into the Brief: an image on the clipboard (or image files
+    /// copied in Finder) joins its row and `true` is returned; anything else
+    /// is left to the editor's own text paste.
+    pub(crate) fn paste_into_brief(&mut self, cx: &mut Context<Self>) -> bool {
+        let Some(item) = cx.read_from_clipboard() else {
+            return false;
+        };
+        let paths: Vec<PathBuf> = item
+            .entries()
+            .iter()
+            .filter_map(|entry| match entry {
+                gpui::ClipboardEntry::ExternalPaths(paths) => Some(paths.paths().to_vec()),
+                _ => None,
+            })
+            .flatten()
+            .collect();
+        if !paths.is_empty() {
+            if !paths.iter().any(|p| has_image_extension(p)) {
+                return false;
+            }
+            self.add_brief_files(&paths, cx);
+            return true;
+        }
+        let image = item.entries().iter().find_map(|entry| match entry {
+            gpui::ClipboardEntry::Image(image) if !image.bytes.is_empty() => Some(image),
+            _ => None,
+        });
+        let Some(image) = image else {
+            return false;
+        };
+        let Some(dialog) = self.new_task.as_mut() else {
+            return false;
+        };
+        dialog.brief_image_notes.clear();
+        let n = dialog.pasted_images + 1;
+        let name = match image.format {
+            gpui::ImageFormat::Png => pasted_name(n),
+            format => format!("pasted-{n}.{}", format.extension()),
+        };
+        let accepted = accept_image(Path::new(&name), image.bytes.len() as u64)
+            .and_then(|()| accept_image_count(dialog.brief_images.len()));
+        match accepted {
+            Ok(()) => {
+                dialog.pasted_images = n;
+                let thumb = Arc::new(gpui::Image::from_bytes(image.format, image.bytes.clone()));
+                dialog.brief_images.push(BriefImage {
+                    attachment: worktrees::Attachment::Bytes {
+                        name,
+                        data: image.bytes.clone(),
+                    },
+                    thumb: gpui::ImageSource::from(thumb),
+                });
+            }
+            Err(note) => dialog.brief_image_notes.push(note),
+        }
+        cx.notify();
+        true
+    }
+
+    /// The Brief's ✕ on its `index`th image.
+    fn remove_brief_image(&mut self, index: usize, cx: &mut Context<Self>) {
+        if let Some(dialog) = self.new_task.as_mut()
+            && index < dialog.brief_images.len()
+        {
+            dialog.brief_images.remove(index);
+            dialog.brief_image_notes.clear();
+            cx.notify();
+        }
+    }
+
+    /// The Brief's images, about 64 px each, a ✕ on each to remove it.
+    fn render_brief_images(&self, hx: &HarnessTheme, cx: &mut Context<Self>) -> gpui::Stateful<gpui::Div> {
+        let images = self
+            .new_task
+            .as_ref()
+            .map(|dialog| dialog.brief_images.as_slice())
+            .unwrap_or_default();
+        div()
+            .id("new-task-brief-images")
+            .flex()
+            .flex_wrap()
+            .gap_2()
+            .children(images.iter().enumerate().map(|(i, image)| {
+                let name = image.attachment.name();
+                div()
+                    .id(("new-task-brief-image", i))
+                    .relative()
+                    .size(px(64.0))
+                    .flex_shrink_0()
+                    .rounded_md()
+                    .overflow_hidden()
+                    .border_1()
+                    .border_color(hx.border2)
+                    .bg(hx.bg0)
+                    .role(gpui::Role::Image)
+                    .aria_label(name.clone())
+                    .child(
+                        gpui::img(image.thumb.clone())
+                            .size_full()
+                            .object_fit(gpui::ObjectFit::Cover),
+                    )
+                    .child(
+                        modal_button(("new-task-brief-image-remove", i), format!("Remove {name}"), hx)
+                            .absolute()
+                            .top(px(2.0))
+                            .right(px(2.0))
+                            .size(px(18.0))
+                            .flex()
+                            .items_center()
+                            .justify_center()
+                            .rounded_full()
+                            .bg(hx.surface2)
+                            .text_xs()
+                            .text_color(hx.tx1)
+                            .cursor_pointer()
+                            .hover(|d| d.text_color(hx.tx0))
+                            .child("✕")
+                            .on_click(cx.listener(move |ws, _, _, cx| {
+                                cx.stop_propagation();
+                                ws.remove_brief_image(i, cx);
+                            })),
+                    )
+            }))
+    }
+
     /// Full-window overlay with the new-task form. Click outside or Escape cancels.
     pub(crate) fn render_new_task_dialog(
         &self,
@@ -58,6 +224,9 @@ impl HarnessWorkspace {
             .clone()
             .filter(|_| factory_offered && factory_on);
         let factory = factory_offered && factory_on;
+        let accent = hx.accent;
+        let has_brief_images = !dialog.brief_images.is_empty();
+        let brief_image_notes = dialog.brief_image_notes.clone();
         let step = shown_new_task_step(dialog.step, factory);
         let primary = new_task_primary(dialog.step, factory);
 
@@ -162,7 +331,33 @@ impl HarnessWorkspace {
                             } else {
                                 "Brief"
                             }))
-                            .child(dialog_box(task_input("Brief", &dialog.brief, true, brief_error, hx, cx)))
+                            .child(
+                                dialog_box(task_input("Brief", &dialog.brief, true, brief_error, hx, cx))
+                                    // Images dropped or pasted here join the brief.
+                                    .drag_over::<gpui::ExternalPaths>(move |style, _, _, _| {
+                                        style.border_color(accent)
+                                    })
+                                    .on_drop(cx.listener(|ws, paths: &gpui::ExternalPaths, _, cx| {
+                                        ws.add_brief_files(paths.paths(), cx);
+                                    }))
+                                    .capture_action(cx.listener(
+                                        |ws, _: &editor::actions::Paste, _, cx| {
+                                            if ws.paste_into_brief(cx) {
+                                                cx.stop_propagation();
+                                            }
+                                        },
+                                    )),
+                            )
+                            .when(has_brief_images, |d| d.child(self.render_brief_images(hx, cx)))
+                            .children(brief_image_notes.into_iter().enumerate().map(|(i, note)| {
+                                div()
+                                    .id(("new-task-brief-image-note", i))
+                                    .role(gpui::Role::Alert)
+                                    .aria_label(note.clone())
+                                    .text_xs()
+                                    .text_color(hx.red)
+                                    .child(note)
+                            }))
                             .when_some(brief_error, |d, error| {
                                 d.child(
                                     div()
@@ -701,6 +896,53 @@ pub(super) fn checkbox_box(on: bool, hx: &HarnessTheme) -> gpui::Div {
         })
 }
 
+/// Largest image a brief takes, in bytes.
+pub(crate) const MAX_IMAGE_BYTES: u64 = 20 * 1024 * 1024;
+
+/// Most images a brief takes.
+pub(crate) const MAX_BRIEF_IMAGES: usize = 10;
+
+/// Whether `path` names an image a brief takes, by its extension.
+fn has_image_extension(path: &Path) -> bool {
+    path.extension()
+        .map(|ext| ext.to_string_lossy().to_ascii_lowercase())
+        .is_some_and(|ext| matches!(ext.as_str(), "png" | "jpg" | "jpeg" | "gif" | "webp"))
+}
+
+/// The file name a refusal note names.
+fn shown_name(path: &Path) -> String {
+    path.file_name()
+        .unwrap_or(path.as_os_str())
+        .to_string_lossy()
+        .into_owned()
+}
+
+/// Whether a brief takes the image at `path`, `size` bytes: a PNG, JPEG,
+/// GIF or WebP of at most 20 MB. `Err` is the note saying why not.
+pub(crate) fn accept_image(path: &Path, size: u64) -> Result<(), String> {
+    let name = shown_name(path);
+    if !has_image_extension(path) {
+        return Err(format!("‘{name}’ is not an image (PNG, JPEG, GIF or WebP)"));
+    }
+    if size > MAX_IMAGE_BYTES {
+        return Err(format!("‘{name}’ is over 20 MB"));
+    }
+    Ok(())
+}
+
+/// Whether a brief that already has `have` images takes one more.
+pub(crate) fn accept_image_count(have: usize) -> Result<(), String> {
+    if have >= MAX_BRIEF_IMAGES {
+        return Err(format!("A brief takes at most {MAX_BRIEF_IMAGES} images"));
+    }
+    Ok(())
+}
+
+/// The name of the `n`th image pasted into a brief (it has no file).
+pub(crate) fn pasted_name(n: usize) -> String {
+    format!("pasted-{n}.png")
+}
+
 pub(super) fn task_input(
     label: &'static str,
     editor: &Entity<Editor>,
@@ -742,7 +984,44 @@ pub(super) fn task_input(
 
 #[cfg(test)]
 mod tests {
-    use super::{project_list_height, project_name_color};
+    use super::{
+        MAX_BRIEF_IMAGES, MAX_IMAGE_BYTES, accept_image, accept_image_count, pasted_name,
+        project_list_height, project_name_color,
+    };
+    use std::path::Path;
+
+    #[test]
+    fn accept_image_rules() {
+        for name in ["a.png", "b.JPG", "c.jpeg", "d.gif", "e.WebP"] {
+            assert_eq!(accept_image(Path::new(name), 10), Ok(()), "{name}");
+        }
+        assert_eq!(
+            accept_image(Path::new("/x/notes.pdf"), 10),
+            Err("‘notes.pdf’ is not an image (PNG, JPEG, GIF or WebP)".to_string())
+        );
+        assert_eq!(
+            accept_image(Path::new("/x/README"), 10),
+            Err("‘README’ is not an image (PNG, JPEG, GIF or WebP)".to_string())
+        );
+        assert_eq!(MAX_IMAGE_BYTES, 20 * 1024 * 1024);
+        assert_eq!(accept_image(Path::new("/x/big.png"), MAX_IMAGE_BYTES), Ok(()));
+        assert_eq!(
+            accept_image(Path::new("/x/big.png"), MAX_IMAGE_BYTES + 1),
+            Err("‘big.png’ is over 20 MB".to_string())
+        );
+        assert_eq!(MAX_BRIEF_IMAGES, 10);
+        assert_eq!(accept_image_count(9), Ok(()));
+        assert_eq!(
+            accept_image_count(10),
+            Err("A brief takes at most 10 images".to_string())
+        );
+    }
+
+    #[test]
+    fn pasted_name_numbers() {
+        assert_eq!(pasted_name(1), "pasted-1.png");
+        assert_eq!(pasted_name(12), "pasted-12.png");
+    }
 
     #[test]
     fn the_project_list_shows_up_to_four_rows_and_scrolls_past_them() {

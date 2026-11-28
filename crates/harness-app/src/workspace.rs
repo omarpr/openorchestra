@@ -462,6 +462,19 @@ struct NewTaskDialog {
     approvals: std::collections::BTreeMap<String, bool>,
     /// The screen shown: a factory run picks its workflow on a second one.
     step: factory::NewTaskStep,
+    /// Images dropped or pasted into the Brief, saved with the task on
+    /// Create.
+    brief_images: Vec<BriefImage>,
+    /// Why the last dropped or pasted files were refused, one line each.
+    brief_image_notes: Vec<String>,
+    /// Images pasted so far, numbering their `pasted-<n>` names.
+    pasted_images: usize,
+}
+
+/// An image in the New Task Brief, with its thumbnail built once.
+struct BriefImage {
+    attachment: worktrees::Attachment,
+    thumb: gpui::ImageSource,
 }
 
 /// Steps in the post-create "start agents" guide for multi-member tasks.
