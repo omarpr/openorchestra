@@ -550,20 +550,20 @@ impl AgentLaunchPrep {
         // folder, where the CLI can scope that to the folder (see
         // `continue_args`). User overrides above are free-form lines and start
         // fresh, and so does a tab that opens with a first turn of its own.
-        let mut continued = false;
         if first.is_none()
             && self.continue_next_agent
             && let Some(cmd) = runtime_cmd.as_mut()
             && let Some(args) = agent_runtime::continue_args(&self.kind, &cmd.args)
         {
             cmd.args = args;
-            continued = true;
         }
-        // The task's attached images, with the first prompt of a new
-        // conversation: not again on a continued one, nor with a review
-        // follow-up, which is not the task's brief.
+        // The task's attached images go on the command line only with a
+        // first prompt of the task's (a factory stage's): without one they
+        // would start a turn of only images. A plain tab finds their paths
+        // in the brief, through the task context file; a review follow-up
+        // is not the task's brief.
         let images = match (&self.task, &first) {
-            (Some(task), None | Some(FirstTurn::Stage { .. })) if !continued => {
+            (Some(task), Some(FirstTurn::Stage { .. })) => {
                 worktrees::read_task_attachments(&self.tasks_root, &task.slug)
             }
             _ => Vec::new(),
@@ -819,7 +819,7 @@ mod launch_prep_tests {
     }
 
     #[test]
-    fn a_task_s_images_reach_codex_before_its_prompt() {
+    fn a_task_s_images_reach_codex_only_with_a_first_prompt() {
         let tasks_root = tempfile::tempdir().unwrap();
         let saved = worktrees::save_attachments(
             tasks_root.path(),
@@ -867,8 +867,13 @@ mod launch_prep_tests {
             "{:?}",
             staged.args
         );
+        // A plain tab has no prompt for them: the brief names them.
         let plain = prep(false).resolve(None).command.expect("installed");
-        assert!(plain.args.ends_with(&["-i".into(), image.clone()]), "{:?}", plain.args);
+        assert!(
+            !plain.args.iter().any(|a| a == "-i" || a == &image),
+            "{:?}",
+            plain.args
+        );
         // A review follow-up is not the task's brief.
         let review = ReviewFollowup::new(&ReviewPreferences::default(), "report", &[], &[]);
         let reviewed = prep(false)
