@@ -29,9 +29,10 @@ use super::factory_record::{new_markdown, quiet_button, refresh_markdown};
 use super::toggled;
 use crate::workspace::factory::{run_stage, stage_agent_named, workflow_named};
 use crate::workspace::factory_board::{
-    BoardEntry, CurrentTone, EntryWorkflow, Group, ReviewBrief, RowAction, StageMark, answers_match, display_stamp,
+    BoardEntry, CurrentTone, EntryWorkflow, ReviewBrief, RowAction, StageMark, answers_match, display_stamp,
     edge_label,
-    group_of, grouped, keep_chosen, local_offset_secs, progress_label,
+    group_of, grouped, idea_items, keep_chosen, local_offset_secs, newest_waiting, pr_url,
+    progress_label, restack_blocked,
     review_brief, row_action, row_line, run_duration, stage_about, stage_mark, stage_status, workflow_display_name,
 };
 use crate::workspace::factory_load::{
@@ -478,7 +479,8 @@ struct StageFacts {
 }
 
 /// Whether the run header shows its ⋯ menu for `run`: this instance moves
-/// it on (`acts`: it drives the task's newest run) and the menu has an item.
+/// it on (`acts`: it drives the task's newest run, or a split idea) and the
+/// menu has an item.
 fn menu_offered(run: &Run, acts: bool) -> bool {
     acts && header_controls(run, StageFacts::default()).menu()
 }
@@ -547,7 +549,7 @@ fn first_listed(board: &[BoardEntry]) -> Option<String> {
     grouped(board)
         .first()
         .and_then(|(_, rows)| rows.first())
-        .map(|e| e.run.id.clone())
+        .map(|row| row.entry.run.id.clone())
 }
 
 /// The conductor badge's words for a waiting run: its task, then its row line.
@@ -1005,9 +1007,12 @@ impl HarnessWorkspace {
         // The run header's ⋯ menu closes once it has nothing to offer (the
         // run moved on, or another instance took it), so it never comes back
         // open with the button.
+        // A split idea's header has the menu too (see
+        // `render_factory_run_controls`).
+        let moved_on_here = e.newest || !idea_items(&self.factory_board, e).is_empty();
         let menu_shown = menu_offered(
             &e.run,
-            e.newest && !e.archived && self.factory_acts_here(&e.run.id),
+            moved_on_here && !e.archived && self.factory_acts_here(&e.run.id),
         );
         let stale = view
             .drawn
@@ -1208,11 +1213,9 @@ impl HarnessWorkspace {
         if self.factory_view.is_some() {
             return None;
         }
-        // An archived task's run left waiting is history, not work.
-        let e = grouped(&self.factory_board)
-            .into_iter()
-            .find(|(group, _)| *group == Group::NeedsYou)
-            .and_then(|(_, rows)| rows.into_iter().find(|e| !e.archived))?;
+        // An archived task's run left waiting is history, not work. The
+        // run itself, an item too, not the row it is listed under.
+        let e = newest_waiting(&self.factory_board)?;
         let line = row_line(self.factory_entry_blueprint(e), &e.run, now_secs());
         Some((e.run.id.clone(), waiting_text(&e.task_name, &line)))
     }
@@ -1714,8 +1717,14 @@ impl HarnessWorkspace {
         let mut out = Vec::new();
         // Open task (the header) brings the stage's tab forward.
         let tab_open = self.factory_stage_tab(e).is_some();
-        if !e.newest {
+        // A split idea is moved on as a whole, through its chain (Stop
+        // stops it, Retry resumes it), though its items take the actions.
+        let items = idea_items(&self.factory_board, e);
+        if !e.newest && items.is_empty() {
             return out;
+        }
+        if !items.is_empty() {
+            out.push(self.render_factory_restack(e, &items, hx, cx));
         }
         let facts = StageFacts {
             tab_open,
@@ -1758,6 +1767,40 @@ impl HarnessWorkspace {
             out.push(self.render_factory_run_menu(view, e, controls, hx, cx));
         }
         out
+    }
+
+    /// An idea's **Restack**: rebase its items onto the ones below and push
+    /// them ([`HarnessWorkspace::factory_restack`]). Disabled, saying why,
+    /// while a run of its task is running or a Restack already is.
+    fn render_factory_restack(
+        &self,
+        e: &BoardEntry,
+        items: &[&BoardEntry],
+        hx: &HarnessTheme,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let why = if self.factory_restacking(&e.task_id) {
+            Some("Restacking…")
+        } else {
+            restack_blocked(&self.factory_board, &e.task_slug)
+        };
+        let button = fv_button("factory-restack", "Restack", false, why.is_none(), hx);
+        if let Some(why) = why {
+            return button.tooltip(tip(why)).into_any_element();
+        }
+        let items: Vec<(u32, Option<String>)> = items
+            .iter()
+            .filter_map(|i| Some((i.run.item?, pr_url(self.factory_entry_blueprint(i), &i.run))))
+            .collect();
+        let task_id = e.task_id.clone();
+        button
+            .tooltip(tip(
+                "Rebase each item onto the one below (onto the default branch once the PR below merged) and push it",
+            ))
+            .on_click(cx.listener(move |ws, _, window, cx| {
+                ws.factory_restack(&task_id, items.clone(), window, cx)
+            }))
+            .into_any_element()
     }
 
     /// The run header's **⋯** and, while it is open, its menu under it:

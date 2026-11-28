@@ -15,7 +15,7 @@ use super::factory_view::{
 };
 use crate::workspace::factory::{run_stage, triage_answer};
 use crate::workspace::factory_board::{
-    Activity, BoardEntry, RowAction, activity, activity_text, attempt_outcome, attempt_times,
+    Activity, BoardEntry, CoverageRow, RowAction, activity, activity_text, attempt_outcome, attempt_times,
     display_stamp, inputs_markdown, inputs_text, link_opens, local_offset_secs, pr_url,
     quiet_count, result_markdown, result_text, stage_about,
 };
@@ -153,6 +153,45 @@ fn copy_button(
             ws.set_note("copied".to_string());
             cx.notify();
         }))
+}
+
+/// A plan's coverage as a table in a value box (review item `i`): each
+/// requirement and the items that deliver it, a requirement no item of
+/// the plan delivers in the warning colour.
+fn coverage_table(i: usize, rows: &[CoverageRow], hx: &HarnessTheme) -> gpui::Stateful<gpui::Div> {
+    let cell = |text: String, color: Rgba| div().text_xs().text_color(color).child(text);
+    let head = div()
+        .flex()
+        .gap_3()
+        .pb_0p5()
+        .border_b_1()
+        .border_color(hx.border)
+        .font_weight(gpui::FontWeight::SEMIBOLD)
+        .child(cell("Requirement".into(), hx.tx2).flex_1().min_w_0())
+        .child(cell("Items".into(), hx.tx2).flex_none());
+    let body = rows.iter().map(|row| {
+        let color = if row.covered { hx.tx1 } else { hx.amber };
+        div()
+            .flex()
+            .gap_3()
+            .child(cell(row.requirement.clone(), color).flex_1().min_w_0())
+            .child(cell(row.items.clone(), color).flex_none())
+    });
+    div()
+        .id(gpui::SharedString::from(format!("factory-review-coverage-{i}")))
+        .flex()
+        .flex_col()
+        .gap_0p5()
+        .max_h(px(REVIEW_MAX_LINES as f32 * EDITOR_LINE_H + VALUE_BOX_CHROME_H))
+        .overflow_y_scroll()
+        .px_2()
+        .py_1()
+        .rounded_md()
+        .border_1()
+        .border_color(hx.border)
+        .bg(hx.bg0)
+        .child(head)
+        .children(body)
 }
 
 /// One of the record's cards, in the look of the app's dialogs.
@@ -781,8 +820,9 @@ impl HarnessWorkspace {
             let copy = item.value.clone().map(|raw| {
                 copy_button(format!("factory-review-copy-{i}"), raw, hx, cx)
             });
-            let value = match review.values.get(i).cloned().flatten() {
-                Some(markdown) => value_box(
+            let value = match (&item.coverage, review.values.get(i).cloned().flatten()) {
+                (Some(rows), _) => coverage_table(i, rows, hx).into_any_element(),
+                (None, Some(markdown)) => value_box(
                     format!("factory-review-value-{i}-{}", markdown.entity_id().as_u64()),
                     &markdown,
                     REVIEW_MAX_LINES,
@@ -790,7 +830,7 @@ impl HarnessWorkspace {
                     cx,
                 )
                 .into_any_element(),
-                None => div()
+                (None, None) => div()
                     .px_2()
                     .py_1()
                     .text_xs()

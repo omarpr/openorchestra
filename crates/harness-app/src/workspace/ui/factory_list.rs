@@ -1,6 +1,7 @@
 //! The Factory view's run list: every factory run, grouped under
 //! `Needs you (n)`-style headers, one row each with a state dot, the task,
-//! its one line, its time and its action.
+//! its one line, its time and its action; an idea's items in rows of their
+//! own under it, and queued runs with their place in line.
 
 use ::factory::{Run, RunState};
 
@@ -8,8 +9,9 @@ use super::super::*;
 use super::factory_view::{FactoryView, RETRY_TIP, fv_button, now_secs};
 use crate::workspace::factory::triage_answer;
 use crate::workspace::factory_board::{
-    BoardEntry, CurrentTone, Group, RowAction, StageMark, chip_marks, display_stamp, elapsed_text,
-    group_header, group_of, grouped, local_offset_secs, pr_number, pr_url, progress_label, row_line,
+    BoardEntry, CurrentTone, Group, ListRow, RowAction, StageMark, chip_marks, display_stamp,
+    elapsed_text, group_header, group_of, grouped, idea_line, item_line, local_offset_secs,
+    pr_number, pr_url, progress_label, queue_places, queued_text, row_line,
 };
 
 /// A row's state dot.
@@ -24,6 +26,7 @@ pub(super) fn group_color(group: Group, hx: &HarnessTheme) -> Rgba {
     match group {
         Group::NeedsYou => hx.amber,
         Group::Running => hx.accent,
+        Group::Queued => hx.tx2,
         Group::Failed => hx.red,
         Group::Done => hx.green,
     }
@@ -34,8 +37,19 @@ pub(super) fn group_label(group: Group) -> &'static str {
     match group {
         Group::NeedsYou => "Needs you",
         Group::Running => "Running",
+        Group::Queued => "Queued",
         Group::Failed => "Failed",
         Group::Done => "Done",
+    }
+}
+
+/// The colour of a row's line in `group`.
+fn line_color(group: Group, hx: &HarnessTheme) -> Rgba {
+    match group {
+        Group::NeedsYou => hx.amber,
+        Group::Running => hx.accent,
+        Group::Queued | Group::Done => hx.tx2,
+        Group::Failed => hx.red,
     }
 }
 
@@ -61,19 +75,27 @@ fn row_time(run: &Run, now_secs: u64, offset_secs: i32) -> String {
 
 /// A list row's one line: [`row_line`], but a running run's shows its
 /// progress (`implement · 4 of 5`), or its stage alone when the workflow
-/// is not known, since the row's time is beside it.
-fn list_row_line(bp: Option<&::factory::Blueprint>, run: &Run, now_secs: u64) -> String {
+/// is not known, since the row's time is beside it; a queued run's, its
+/// `place` in line.
+fn list_row_line(
+    bp: Option<&::factory::Blueprint>,
+    run: &Run,
+    now_secs: u64,
+    place: Option<usize>,
+) -> String {
     match &run.state {
         RunState::Running { stage } => bp
             .map(|bp| progress_label(bp, run))
             .filter(|label| !label.is_empty())
             .unwrap_or_else(|| stage.clone()),
+        RunState::Queued { .. } => queued_text(place),
         _ => row_line(bp, run, now_secs),
     }
 }
 
 impl HarnessWorkspace {
-    /// The run list: every run, grouped under `Needs you (n)`-style headers.
+    /// The run list: every run, grouped under `Needs you (n)`-style headers,
+    /// an idea's items under it.
     pub(super) fn render_factory_list(
         &self,
         view: &FactoryView,
@@ -81,6 +103,7 @@ impl HarnessWorkspace {
         cx: &mut Context<Self>,
     ) -> AnyElement {
         let (now, offset) = (now_secs(), local_offset_secs());
+        let places = queue_places(&self.factory_board);
         let mut list = div()
             .id("factory-list")
             .flex()
@@ -101,8 +124,12 @@ impl HarnessWorkspace {
                     .text_color(hx.tx2)
                     .child(group_header(group, rows.len())),
             );
-            for e in rows {
-                list = list.child(self.render_factory_row(view, e, now, offset, hx, cx));
+            for row in &rows {
+                list = list.child(self.render_factory_row(view, row, &places, now, offset, hx, cx));
+                for item in &row.items {
+                    let place = places.get(&item.run.id).copied();
+                    list = list.child(self.render_factory_item_row(view, item, place, hx, cx));
+                }
             }
         }
         div()
@@ -131,74 +158,19 @@ impl HarnessWorkspace {
             .into_any_element()
     }
 
-    /// One run's row: its state dot, its task and time on one line; its one
-    /// line and its action on the next; and a note when it cannot be acted
-    /// on here. Clicking the
-    /// row chooses the run; the action and the PR link act without choosing
-    /// it.
-    fn render_factory_row(
+    /// The one action button of run `e`'s row, while it has one; it acts
+    /// without choosing the row.
+    fn factory_row_button(
         &self,
-        view: &FactoryView,
         e: &BoardEntry,
-        now: u64,
-        offset: i32,
         hx: &HarnessTheme,
         cx: &mut Context<Self>,
-    ) -> AnyElement {
+    ) -> Option<gpui::Stateful<gpui::Div>> {
         let run_id = e.run.id.clone();
-        let selected = view.chosen.as_deref() == Some(run_id.as_str());
-        let group = group_of(&e.run);
-        let color = match group {
-            Group::NeedsYou => hx.amber,
-            Group::Running => hx.accent,
-            Group::Failed => hx.red,
-            Group::Done => hx.tx2,
-        };
-        let bp = self.factory_entry_blueprint(e);
-        let text = list_row_line(bp, &e.run, now);
-        let completed = matches!(e.run.state, RunState::Completed);
-        let indent = px(DOT + DOT_GAP);
-        let line = div()
-            .id(gpui::SharedString::from(format!("factory-row-line-{run_id}")))
-            .min_w_0()
-            .text_xs()
-            .text_color(color)
-            .truncate();
-        let pr = pr_url(bp, &e.run).filter(|_| completed);
-        let line = match pr {
-            Some(url) => {
-                let label = match pr_number(&url) {
-                    Some(n) => format!("Open PR #{n} in the browser"),
-                    None => "Open the PR in the browser".to_string(),
-                };
-                let accent = hx.accent;
-                line.role(gpui::Role::Link)
-                    .aria_label(label)
-                    .cursor_pointer()
-                    .hover(move |d| d.text_color(accent))
-                    .tooltip(tip(url.clone()))
-                    .on_click(move |_, _, cx| {
-                        cx.open_url(&url);
-                        cx.stop_propagation();
-                    })
-            }
-            None => match triage_answer(&e.run).filter(|_| completed) {
-                Some(answer) => line.tooltip(tip(answer)),
-                None => line.tooltip(tip(text.clone())),
-            },
-        }
-        .child(text);
-        let note = if self.factory_run_elsewhere(&run_id) {
-            Some("(another openOrchestra instance is running it)")
-        } else if !e.newest && !completed {
-            Some("replaced by a later run")
-        } else {
-            None
-        };
         let failed = matches!(e.run.state, RunState::Failed { .. });
         let id = |what: &str| gpui::SharedString::from(format!("factory-row-{what}-{run_id}"));
         let act_id = run_id.clone();
-        let action = match self.factory_row_action(e) {
+        match self.factory_row_action(e) {
             RowAction::None => None,
             RowAction::Approve => Some(fv_button(id("approve"), "Approve", true, true, hx).on_click(
                 cx.listener(move |ws, _, window, cx| {
@@ -229,9 +201,83 @@ impl HarnessWorkspace {
                     ws.open_factory_view(Some(&act_id), true, window, cx);
                 }),
             )),
+        }
+    }
+
+    /// One row of the list: its state dot, its task and time on one line;
+    /// its one line and its action on the next; and a note when it cannot
+    /// be acted on here. An idea's row takes the group and dot of the item
+    /// it is on, and its items follow it, each a row of its own
+    /// ([`Self::render_factory_item_row`]). Clicking the row chooses the
+    /// run; the action and the PR link act without choosing it.
+    #[allow(clippy::too_many_arguments)]
+    fn render_factory_row(
+        &self,
+        view: &FactoryView,
+        row: &ListRow,
+        places: &std::collections::HashMap<String, usize>,
+        now: u64,
+        offset: i32,
+        hx: &HarnessTheme,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let e = row.entry;
+        let idea = !row.items.is_empty();
+        let run_id = e.run.id.clone();
+        let selected = view.chosen.as_deref() == Some(run_id.as_str());
+        let group = group_of(&row.current.run);
+        let color = line_color(group, hx);
+        let bp = self.factory_entry_blueprint(e);
+        let text = if idea {
+            idea_line(bp, row, now)
+        } else {
+            list_row_line(bp, &e.run, now, places.get(&run_id).copied())
         };
-        // While the run is active, a bar of one segment per stage.
-        let bar = bp.filter(|_| e.run.is_active()).map(|bp| {
+        let completed = matches!(e.run.state, RunState::Completed);
+        let indent = px(DOT + DOT_GAP);
+        let line = div()
+            .id(gpui::SharedString::from(format!("factory-row-line-{run_id}")))
+            .min_w_0()
+            .text_xs()
+            .text_color(color)
+            .truncate();
+        let pr = pr_url(bp, &e.run).filter(|_| completed);
+        let line = match pr {
+            Some(url) => {
+                let label = match pr_number(&url) {
+                    Some(n) => format!("Open PR #{n} in the browser"),
+                    None => "Open the PR in the browser".to_string(),
+                };
+                let accent = hx.accent;
+                line.role(gpui::Role::Link)
+                    .aria_label(label)
+                    .cursor_pointer()
+                    .hover(move |d| d.text_color(accent))
+                    .tooltip(tip(url.clone()))
+                    .on_click(move |_, _, cx| {
+                        cx.open_url(&url);
+                        cx.stop_propagation();
+                    })
+            }
+            None => match triage_answer(&e.run).filter(|_| completed && !idea) {
+                Some(answer) => line.tooltip(tip(answer)),
+                None => line.tooltip(tip(text.clone())),
+            },
+        }
+        .child(text);
+        // An idea and its items are one chain: none of them was replaced.
+        let note = if self.factory_run_elsewhere(&run_id) {
+            Some("(another openOrchestra instance is running it)")
+        } else if !e.newest && !completed && !idea && e.run.parent.is_none() {
+            Some("replaced by a later run")
+        } else {
+            None
+        };
+        // An idea's actions are on its items.
+        let action = (!idea).then(|| self.factory_row_button(e, hx, cx)).flatten();
+        // While the run is active, a bar of one segment per stage; an
+        // idea's items say where it is instead.
+        let bar = bp.filter(|_| e.run.is_active() && !idea).map(|bp| {
             let segments = chip_marks(bp, &e.run).into_iter().map(|(_, mark)| {
                 let fill = match mark {
                     StageMark::Visited => hx.green,
@@ -251,6 +297,7 @@ impl HarnessWorkspace {
                 .children(segments)
         });
         let choose_id = run_id.clone();
+        let id = |what: &str| gpui::SharedString::from(format!("factory-row-{what}-{run_id}"));
         // Hover over the selected row keeps an accent fill: a neutral one
         // would hide the selection just after a click (see `row_hover_bg`).
         let hover = if selected {
@@ -362,6 +409,99 @@ impl HarnessWorkspace {
             }))
             .into_any_element()
     }
+
+    /// An item's row under its idea's, indented: `<k> · <title> · <state>`
+    /// in its group's colour ([`item_line`], at `place` in line while it is
+    /// queued), its action, and the note when another instance drives it.
+    /// Clicking it chooses the item, whose own graph and record show.
+    fn render_factory_item_row(
+        &self,
+        view: &FactoryView,
+        e: &BoardEntry,
+        place: Option<usize>,
+        hx: &HarnessTheme,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let run_id = e.run.id.clone();
+        let selected = view.chosen.as_deref() == Some(run_id.as_str());
+        let bp = self.factory_entry_blueprint(e);
+        let text = item_line(bp, &e.run, place);
+        let color = line_color(group_of(&e.run), hx);
+        let line = div()
+            .id(gpui::SharedString::from(format!("factory-item-line-{run_id}")))
+            .min_w_0()
+            .text_xs()
+            .text_color(color)
+            .truncate();
+        // A built item's line opens its PR, as a run's row does; it is as
+        // wide as its text, so a click beside it chooses the item.
+        let pr = pr_url(bp, &e.run).filter(|_| e.run.state == RunState::Completed);
+        let line = match pr {
+            Some(url) => {
+                let label = match pr_number(&url) {
+                    Some(n) => format!("Open PR #{n} in the browser"),
+                    None => "Open the PR in the browser".to_string(),
+                };
+                let accent = hx.accent;
+                line.role(gpui::Role::Link)
+                    .aria_label(label)
+                    .cursor_pointer()
+                    .hover(move |d| d.text_color(accent))
+                    .tooltip(tip(format!("{text}\n{url}")))
+                    .on_click(move |_, _, cx| {
+                        cx.open_url(&url);
+                        cx.stop_propagation();
+                    })
+            }
+            None => line.tooltip(tip(text.clone())),
+        }
+        .child(text);
+        let action = self.factory_row_button(e, hx, cx);
+        let elsewhere = self.factory_run_elsewhere(&run_id);
+        let hover = if selected {
+            row_hover_bg(hx, true)
+        } else {
+            hx.surface_hover
+        };
+        let choose_id = run_id.clone();
+        div()
+            .id(gpui::SharedString::from(format!("factory-item-{run_id}")))
+            .flex()
+            .flex_col()
+            .flex_none()
+            .pl(px(6.0 + DOT + DOT_GAP))
+            .pr_2()
+            .py(px(5.0))
+            .rounded_md()
+            .border_l(px(2.0))
+            .border_color(if selected {
+                hx.accent
+            } else {
+                gpui::transparent_black().into()
+            })
+            .cursor_pointer()
+            .when(selected, |d| d.bg(selected_row_bg(hx)))
+            .hover(move |d| d.bg(hover))
+            .on_click(cx.listener(move |ws, _, window, cx| ws.choose_factory_run(&choose_id, window, cx)))
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .gap_2()
+                    .min_w_0()
+                    .child(line)
+                    .child(div().flex_1())
+                    .children(action),
+            )
+            .children(elsewhere.then(|| {
+                div()
+                    .text_xs()
+                    .text_color(hx.tx2)
+                    .truncate()
+                    .child("(another openOrchestra instance is running it)")
+            }))
+            .into_any_element()
+    }
 }
 
 #[cfg(test)]
@@ -431,7 +571,7 @@ mod tests {
         let bp = ::factory::Blueprint::builtin();
         let started = (NOW - 7 * 3600 - 12 * 60).to_string();
         let r = run(&started, RunState::Running { stage: "implement".into() }, &[None]);
-        assert_eq!(list_row_line(Some(&bp), &r, NOW), "implement · 4 of 5");
+        assert_eq!(list_row_line(Some(&bp), &r, NOW, None), "implement · 4 of 5");
         assert_eq!(row_time(&r, NOW, 0), "7h 12m total");
     }
 
@@ -439,10 +579,17 @@ mod tests {
     fn a_running_row_line_names_the_stage_alone() {
         let started = (NOW - 125).to_string();
         let r = run(&started, RunState::Running { stage: "implement".into() }, &[None]);
-        assert_eq!(list_row_line(None, &r, NOW), "implement");
+        assert_eq!(list_row_line(None, &r, NOW, None), "implement");
         assert_eq!(row_line(None, &r, NOW), "implement · 2m", "row_line keeps its time");
         let waiting = run(&started, RunState::AwaitingApproval { stage: "spec".into() }, &[None]);
-        assert_eq!(list_row_line(None, &waiting, NOW), row_line(None, &waiting, NOW));
+        assert_eq!(list_row_line(None, &waiting, NOW, None), row_line(None, &waiting, NOW));
+    }
+
+    #[test]
+    fn a_queued_row_line_has_its_place_in_line() {
+        let r = run("1", RunState::Queued { since: "5".into() }, &[]);
+        assert_eq!(list_row_line(None, &r, NOW, Some(2)), "queued, 2nd in line");
+        assert_eq!(list_row_line(None, &r, NOW, None), "queued");
     }
 
     #[test]

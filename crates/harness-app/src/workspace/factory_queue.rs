@@ -11,6 +11,13 @@ use ::factory::{Run, RunState};
 pub(crate) fn queue_next(runs: &[&Run], cap: u32) -> Vec<String> {
     let running = runs.iter().filter(|r| r.counts_toward_cap()).count();
     let free = (cap.max(1) as usize).saturating_sub(running);
+    queue_order(runs).into_iter().take(free).collect()
+}
+
+/// The ids of the queued runs among `runs` in line: oldest `Queued.since`
+/// first, ties by id. The order [`queue_next`] starts them in, and the
+/// Factory view's place in line.
+pub(crate) fn queue_order(runs: &[&Run]) -> Vec<String> {
     let mut queued: Vec<(&str, &str)> = runs
         .iter()
         .filter_map(|r| match &r.state {
@@ -19,11 +26,7 @@ pub(crate) fn queue_next(runs: &[&Run], cap: u32) -> Vec<String> {
         })
         .collect();
     queued.sort();
-    queued
-        .into_iter()
-        .take(free)
-        .map(|(_, id)| id.to_string())
-        .collect()
+    queued.into_iter().map(|(_, id)| id.to_string()).collect()
 }
 
 /// Whether run `run_id` must wait for a slot before it launches: the

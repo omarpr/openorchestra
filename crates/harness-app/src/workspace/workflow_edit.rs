@@ -5,7 +5,7 @@
 use std::path::Path;
 
 use ::factory::edit::{
-    Worker, add_stage, delete_stage, effort_levels, rename_stage, set_job, set_worker,
+    Worker, add_stage, delete_stage, effort_levels, rename_stage, set_job, set_split, set_worker,
 };
 use ::factory::{Blueprint, ForemanJob, WorkflowFolder};
 
@@ -103,6 +103,8 @@ pub(crate) enum EditOp {
     Approval { stage: String, on: bool },
     MaxRounds { stage: String, rounds: Option<u32> },
     Job { stage: String, job: ForemanJob },
+    /// The stage a split stage's items start at; `None`: it does not split.
+    Split { stage: String, target: Option<String> },
     AddField { stage: String, side: Side },
     RemoveField { stage: String, side: Side, index: usize },
     FieldName { stage: String, side: Side, index: usize, text: String },
@@ -310,6 +312,11 @@ pub(crate) fn apply_edit(edit: &mut Edit, op: EditOp) -> bool {
                 set_job(bp, &stage, job);
             }
         }
+        EditOp::Split { stage, target } => {
+            if bp.stage(&stage).is_some_and(|st| !bp.is_foreman(st)) {
+                set_split(bp, &stage, target.as_deref());
+            }
+        }
         op => {
             let stage_name = match &op {
                 EditOp::About { stage, .. }
@@ -490,7 +497,33 @@ pub(crate) fn agent_label(agent: Option<&str>) -> String {
     }
 }
 
-pub(crate) const JOB_CHOICES: [ForemanJob; 3] = [ForemanJob::Deliver, ForemanJob::OpenPr, ForemanJob::WatchCi];
+pub(crate) const JOB_CHOICES: [ForemanJob; 4] =
+    [ForemanJob::Deliver, ForemanJob::OpenPr, ForemanJob::WatchCi, ForemanJob::SyncBase];
+
+/// The **Split into items starting at** choices for agent stage `stage` of
+/// `bp`: none, then every other agent stage, each with whether it is the
+/// stage's current one. The loader's rules (approval on, an `items`
+/// output) are the problems list's to tell.
+pub(crate) fn split_choices(bp: &Blueprint, stage: &str) -> Vec<(Option<String>, bool)> {
+    let current = bp.stage(stage).and_then(|s| s.split.clone());
+    std::iter::once(None)
+        .chain(
+            bp.stages
+                .values()
+                .filter(|s| s.name != stage && !bp.is_foreman(s))
+                .map(|s| Some(s.name.clone())),
+        )
+        .map(|t| {
+            let on = t == current;
+            (t, on)
+        })
+        .collect()
+}
+
+/// A split choice's label: the stage, or `Don't split`.
+pub(crate) fn split_label(target: Option<&str>) -> String {
+    target.unwrap_or("Don't split").to_string()
+}
 
 pub(crate) fn job_label(job: ForemanJob) -> &'static str {
     match job {
@@ -935,6 +968,44 @@ mod tests {
         assert!(matches!(saved, SaveOutcome::Saved), "{saved:?}");
         assert_eq!(Blueprint::from_folder(&read_folder(&dir).unwrap()).unwrap(), e.bp);
         assert_eq!(std::fs::read_to_string(dir.join("README.md")).unwrap(), "Mine.");
+    }
+
+    #[test]
+    fn the_split_and_sync_with_base_can_be_picked() {
+        let data = tempfile::tempdir().unwrap();
+        let source = saved_as(data.path(), "mine", &named("Mine"));
+        let mut e = open_source(data.path(), &source).unwrap();
+        let s = |n: &str| n.to_string();
+        let split = |stage: &str, target: Option<&str>| EditOp::Split {
+            stage: s(stage),
+            target: target.map(s),
+        };
+        // The plan splits at implement already: picking that changes nothing.
+        assert!(!apply_edit(&mut e, split("plan", Some("implement"))));
+        assert!(!e.dirty);
+        assert!(apply_edit(&mut e, split("plan", None)));
+        assert_eq!(stage(&e, "plan").split, None);
+        assert!(apply_edit(&mut e, split("plan", Some("implement"))));
+        assert_eq!(stage(&e, "plan").split.as_deref(), Some("implement"));
+        // An app stage never splits.
+        assert!(!apply_edit(&mut e, split("handoff", Some("implement"))));
+        assert_eq!(stage(&e, "handoff").split, None);
+        // The picker: Don't split, then every other agent stage (a stage
+        // split into itself is the problems list's to tell).
+        let choices = split_choices(&e.bp, "plan");
+        assert_eq!(choices[0], (None, false));
+        assert!(choices.contains(&(Some(s("implement")), true)));
+        assert!(choices.iter().all(|(t, _)| {
+            t.as_deref()
+                .is_none_or(|t| t != "plan" && !e.bp.is_foreman(e.bp.stage(t).unwrap()))
+        }));
+        assert_eq!(split_label(None), "Don't split");
+        assert_eq!(split_label(Some("implement")), "implement");
+        // Sync with base is a job to pick.
+        assert!(JOB_CHOICES.contains(&ForemanJob::SyncBase));
+        assert_eq!(job_label(ForemanJob::SyncBase), "Sync with base");
+        assert!(apply_edit(&mut e, EditOp::Job { stage: s("handoff"), job: ForemanJob::SyncBase }));
+        assert_eq!(stage(&e, "handoff").does, Some(ForemanJob::SyncBase));
     }
 
     #[test]

@@ -15,7 +15,8 @@ use super::factory_ci::{
     stacked_decision,
 };
 use super::factory_board::{
-    AgentWatch, attempt_tab_finished, has_open_questions, stage_tab_title,
+    AgentWatch, ItemBranch, RestackOnto, RestackStep, attempt_tab_finished, has_open_questions,
+    restack_plan, stage_tab_title,
 };
 use super::factory_queue::{cap_full, queue_next};
 use forge::Forge;
@@ -53,6 +54,9 @@ pub(crate) struct FactoryState {
     /// Queued runs are being started ([`HarnessWorkspace::factory_drain_queue`]):
     /// a step applied meanwhile leaves the queue to that loop.
     draining: bool,
+    /// Tasks whose worktree a Restack is rebasing, by id: none of their
+    /// runs launches meanwhile; each waits in the queue until it is done.
+    restacking: std::collections::HashSet<String>,
 }
 
 struct LiveRun {
@@ -172,6 +176,7 @@ impl FactoryState {
             runs,
             parked_on_load,
             draining: false,
+            restacking: std::collections::HashSet::new(),
         };
         (state, warnings)
     }
@@ -667,6 +672,21 @@ pub(crate) fn approval_rows(bp: &Blueprint) -> Vec<(String, bool)> {
         .filter(|stage| !bp.is_foreman(stage))
         .map(|stage| (stage.name.clone(), stage.approval))
         .collect()
+}
+
+/// Whether `stage` of `bp` always waits for the owner's approval: a split
+/// stage's (the plan's) is locked on, so New Task shows its tick checked
+/// and disabled.
+pub(crate) fn approval_locked(bp: &Blueprint, stage: &str) -> bool {
+    bp.stage(stage).is_some_and(|s| s.split.is_some())
+}
+
+/// Turn on, in a new run's `approvals`, every stage whose approval is
+/// locked on ([`approval_locked`]), whatever the ticks said.
+pub(crate) fn lock_split_approvals(bp: &Blueprint, approvals: &mut BTreeMap<String, bool>) {
+    for stage in bp.stages.values().filter(|s| s.split.is_some()) {
+        approvals.insert(stage.name.clone(), true);
+    }
 }
 
 /// What a submit hands the run as its approvals. `None` when the submit is
@@ -1669,6 +1689,469 @@ pub(crate) fn sync_base<R: worktrees::CommandRunner>(
     }
 }
 
+/// The note an action on a run gets while a Restack works its task's
+/// worktree.
+pub(crate) const RESTACKING_NOTE: &str = "Restack is rebasing this task's branches; try again once it is done";
+
+/// How long each of a Restack's network commands (its fetch, a PR read, a
+/// PR base edit) may run before it is killed, as long as a CI read is
+/// given.
+pub(crate) const RESTACK_STEP_TIMEOUT: Duration = CI_READ_TIMEOUT;
+
+/// How long a Restack's push may run before it is killed: longer, as a
+/// pre-push hook may run the tests.
+pub(crate) const RESTACK_PUSH_TIMEOUT: Duration = Duration::from_secs(300);
+
+/// How a [`DeadlineRunner`] makes the command for a program and its
+/// arguments (tests swap in their own).
+type MakeCommand = std::sync::Arc<dyn Fn(&str, &[&str]) -> std::process::Command + Send + Sync>;
+
+/// Runs a Restack's network commands (git and gh, prompts off as
+/// [`NoPromptRunner`]'s) with a deadline: `limit`, or `push_limit` for a
+/// `git push`. A command still running then is killed with everything it
+/// started, and fails with an error saying so; clones share which deadline
+/// was last hit ([`Self::timed_out`]).
+///
+/// On Unix each command runs in a process group of its own, and the whole
+/// group is killed (`SIGKILL` to the group), hooks and remote helpers with
+/// it. On Windows the tree is killed with `taskkill /T` and the command
+/// with [`std::process::Child::kill`]; a process that left the tree (a
+/// detached launcher or hook) may outlive it there.
+#[derive(Clone)]
+pub(crate) struct DeadlineRunner {
+    limit: Duration,
+    push_limit: Duration,
+    killed: std::sync::Arc<std::sync::Mutex<Option<Duration>>>,
+    make: MakeCommand,
+}
+
+impl DeadlineRunner {
+    /// Restack's own: [`RESTACK_STEP_TIMEOUT`], and
+    /// [`RESTACK_PUSH_TIMEOUT`] for a push.
+    pub(crate) fn new() -> Self {
+        let mut runner = Self::with_command(RESTACK_STEP_TIMEOUT, |program, args| {
+            let mut cmd = os_compat::process::command(program);
+            cmd.args(args).env("GIT_TERMINAL_PROMPT", "0");
+            cmd
+        });
+        runner.push_limit = RESTACK_PUSH_TIMEOUT;
+        runner
+    }
+
+    /// Every command, a push too, given `limit`, made with `make`.
+    fn with_command(
+        limit: Duration,
+        make: impl Fn(&str, &[&str]) -> std::process::Command + Send + Sync + 'static,
+    ) -> Self {
+        DeadlineRunner {
+            limit,
+            push_limit: limit,
+            killed: Default::default(),
+            make: std::sync::Arc::new(make),
+        }
+    }
+
+    /// The deadline a command was killed at since this was last asked, if
+    /// one was; it is asked once per failure, and once before a Restack's
+    /// fetch, so an earlier kill (a forge's `gh --version` probe) never
+    /// reads as the fetch's.
+    fn timed_out(&self) -> Option<Duration> {
+        self.killed.lock().ok()?.take()
+    }
+
+    /// Why a failed `what` (`the push`) failed when a command was killed
+    /// at its deadline, else `None`.
+    fn timed_out_note(&self, what: &str) -> Option<String> {
+        self.timed_out()
+            .map(|limit| format!("{what} did not finish within {} s", limit.as_secs()))
+    }
+
+    /// The deadline of `program` with `args`: a `git push`'s is
+    /// `push_limit`.
+    fn limit_for(&self, program: &str, args: &[&str]) -> Duration {
+        if program == "git" && args.first() == Some(&"push") {
+            self.push_limit
+        } else {
+            self.limit
+        }
+    }
+
+    /// Run `program` with `args` in `cwd`, killed at its deadline. Its
+    /// output is read on threads of its own, so a full pipe never holds it
+    /// up; once it exits, its output is waited for a second at most, so a
+    /// helper it left behind holding the pipes open never holds Restack.
+    fn bounded(&self, cwd: Option<&Path>, program: &str, args: &[&str]) -> std::io::Result<(Option<i32>, String, String)> {
+        use std::io::Read;
+        let limit = self.limit_for(program, args);
+        let mut cmd = (self.make)(program, args);
+        if let Some(dir) = cwd {
+            cmd.current_dir(dir);
+        }
+        cmd.stdin(std::process::Stdio::null())
+            .stdout(std::process::Stdio::piped())
+            .stderr(std::process::Stdio::piped());
+        os_compat::process::own_process_group(&mut cmd);
+        let start = Instant::now();
+        let mut child = cmd.spawn()?;
+        let read = |pipe: Option<Box<dyn Read + Send>>| {
+            let (tx, rx) = std::sync::mpsc::channel();
+            std::thread::spawn(move || {
+                let mut text = Vec::new();
+                if let Some(mut pipe) = pipe {
+                    let _ = pipe.read_to_end(&mut text);
+                }
+                let _ = tx.send(String::from_utf8_lossy(&text).into_owned());
+            });
+            rx
+        };
+        let stdout = read(child.stdout.take().map(|p| Box::new(p) as Box<dyn Read + Send>));
+        let stderr = read(child.stderr.take().map(|p| Box::new(p) as Box<dyn Read + Send>));
+        loop {
+            if let Some(status) = child.try_wait()? {
+                let until = Instant::now() + Duration::from_secs(1);
+                let left = || until.saturating_duration_since(Instant::now());
+                let out = stdout.recv_timeout(left()).unwrap_or_default();
+                let err = stderr.recv_timeout(left()).unwrap_or_default();
+                return Ok((status.code(), out, err));
+            }
+            if start.elapsed() >= limit {
+                os_compat::process::kill_tree(child.id());
+                let _ = child.kill();
+                let _ = child.wait();
+                if let Ok(mut killed) = self.killed.lock() {
+                    *killed = Some(limit);
+                }
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::TimedOut,
+                    format!("`{program}` did not finish within {} s and was stopped", limit.as_secs()),
+                ));
+            }
+            std::thread::sleep(Duration::from_millis(20));
+        }
+    }
+}
+
+impl worktrees::CommandRunner for DeadlineRunner {
+    fn run(&self, cwd: Option<&Path>, program: &str, args: &[&str]) -> std::io::Result<worktrees::CommandOutput> {
+        let (status, stdout, stderr) = self.bounded(cwd, program, args)?;
+        Ok(worktrees::CommandOutput { status, stdout, stderr })
+    }
+}
+
+impl forge::CommandRunner for DeadlineRunner {
+    fn run(&self, cwd: Option<&Path>, program: &str, args: &[&str]) -> std::io::Result<forge::CommandOutput> {
+        let (status, stdout, stderr) = self.bounded(cwd, program, args)?;
+        Ok(forge::CommandOutput { status, stdout, stderr })
+    }
+}
+
+/// The end of a Restack of task `task_id` (named `task`), which has
+/// returned, so nothing of it can still touch the worktree: it no longer
+/// holds the task's runs back, and the note it leaves, with whether it is
+/// a failure's.
+pub(crate) fn restack_ended(
+    restacking: &mut std::collections::HashSet<String>,
+    task_id: &str,
+    task: &str,
+    done: &Result<Restacked, String>,
+) -> (String, bool) {
+    restacking.remove(task_id);
+    restack_note(task, done)
+}
+
+/// What a Restack did: the items it rebased, the items it pushed (with
+/// `--force-with-lease`), the items whose PR it pointed at a new base,
+/// when it stopped early, the item it stopped at with why, and why the
+/// worktree could not go back to its branch, should that ever fail.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub(crate) struct Restacked {
+    pub rebased: Vec<u32>,
+    pub pushed: Vec<u32>,
+    pub retargeted: Vec<u32>,
+    pub stopped: Option<(u32, String)>,
+    pub not_back: Option<String>,
+}
+
+/// The note Restack stops at item `k` with when its branch has commits on
+/// the remote that are not here (R15).
+pub(crate) fn remote_only_note(k: u32) -> String {
+    format!("item {k}'s branch has commits on the remote that aren't here; bring them in and Restack")
+}
+
+/// The note Restack stops at item `k` with when its push failed, with
+/// git's `stderr`: the lease refused it (the branch changed on the remote
+/// after Restack's fetch), or it failed some other way.
+pub(crate) fn push_refused_note(k: u32, stderr: &str) -> String {
+    if stderr.contains("stale info") || stderr.contains("[rejected]") {
+        format!(
+            "item {k}'s branch changed on the remote while Restack ran; it is rebased here but not pushed: {stderr}"
+        )
+    } else {
+        format!("item {k}'s branch is rebased here but could not be pushed: {stderr}")
+    }
+}
+
+/// Restack the items of the chain on task branch `task_branch` in the
+/// worktree at `dir`: `items` are each item's number and the PR its run
+/// opened. Local git runs through `git`; the fetch and pushes through
+/// `net`, and `forge` (which should run on `net` too), each killed at its
+/// deadline. Fetches once, first, then reads each PR's state and each
+/// branch's tip, then follows [`restack_plan`]. Each step switches to the
+/// item's branch and, by R15 and R17:
+/// - stops when its branch on the remote has commits with no equivalent
+///   here past the nearest merged PR below ([`remote_only_note`]);
+/// - rebases it onto its base, replaying only its own commits (`git rebase
+///   --onto <base> <old head below>`, so a squash-merged PR below is not
+///   replayed again);
+/// - pushes it with `--force-with-lease` when it is on the remote and
+///   differs from it (a refusal stops it, [`push_refused_note`]);
+/// - points its PR at its new base when the PR below merged.
+///
+/// The first conflict, refusal, failure or command killed at its deadline
+/// stops it at that item, nothing above touched (a conflict's rebase
+/// aborted). The worktree goes back to the branch it was on, whatever
+/// happened. `Err` before anything was touched: a worktree with changes,
+/// not on a branch, with no remote to fetch, a fetch that failed, or a PR
+/// whose state could not be read.
+pub(crate) fn restack<R: worktrees::CommandRunner>(
+    git: &GitWorktrees<R>,
+    net: &DeadlineRunner,
+    forge: &impl Forge,
+    dir: &Path,
+    task_branch: &str,
+    items: &[(u32, Option<String>)],
+) -> Result<Restacked, String> {
+    if let Err(e) = git.exclude_locally(dir, &[".harness/"]) {
+        log::warn!("could not exclude .harness/ in {}: {e}", dir.display());
+    }
+    let home = git.current_branch(dir).map_err(|e| git_note(&e))?;
+    if home == "HEAD" {
+        return Err("the worktree is not on a branch".to_string());
+    }
+    if !git.is_clean(dir).map_err(|e| git_note(&e))? {
+        return Err(DIRTY_TREE_NOTE.to_string());
+    }
+    let remote = git
+        .default_remote(dir)
+        .ok_or_else(|| "the repository has no remote to fetch from".to_string())?;
+    let default = git.default_branch(dir).map_err(|e| git_note(&e))?;
+    let net_git = GitWorktrees::new(net.clone());
+    // A kill before this one (say, of the forge's `gh --version` probe) is
+    // not the fetch's.
+    let _ = net.timed_out();
+    // The one fetch: every branch tip and PR state below is read after it.
+    if let Err(e) = net_git.fetch(dir, &remote) {
+        return Err(net.timed_out_note("the fetch").unwrap_or_else(|| git_note(&e)));
+    }
+    let mut branches = Vec::with_capacity(items.len());
+    for (k, pr_url) in items {
+        let branch = ::factory::item_branch(task_branch, *k);
+        // A PR not found is not merged; one that cannot be read stops it
+        // before anything moves, as a merged one taken for open would be
+        // rebased and its next left on it.
+        let (merged, merged_head) = match pr_url.as_deref().map(|url| forge.pr_head_checks(dir, url)) {
+            None | Some(Ok(None)) => (false, None),
+            Some(Ok(Some(pr))) => {
+                let merged = pr.state == forge::PrState::Merged;
+                let head = Some(pr.head.trim().to_string()).filter(|h| merged && !h.is_empty());
+                (merged, head)
+            }
+            Some(Err(e)) => {
+                return Err(net
+                    .timed_out_note(&format!("reading the PR of item {k}"))
+                    .unwrap_or_else(|| format!("could not read the PR of item {k}: {}", forge_error_text(&e))));
+            }
+        };
+        let tip = git.commit_of(dir, &format!("refs/heads/{branch}"));
+        branches.push(ItemBranch {
+            k: *k,
+            exists: tip.is_some(),
+            branch,
+            merged,
+            pr_url: pr_url.clone(),
+            tip,
+            merged_head,
+        });
+    }
+    let mut done = Restacked::default();
+    for step in restack_plan(&branches) {
+        let net = (&net_git, net);
+        if let Err(note) = restack_step(git, net, forge, dir, &remote, &default, &step, &mut done) {
+            done.stopped = Some((step.k, note));
+            break;
+        }
+    }
+    if git.current_branch(dir).ok().as_deref() != Some(home.as_str())
+        && let Err(e) = git.switch(dir, &home)
+    {
+        done.not_back = Some(format!(
+            "could not switch back to \u{2018}{home}\u{2019}: {}",
+            git_note(&e)
+        ));
+    }
+    Ok(done)
+}
+
+/// One step of [`restack`], noted in `done` as it goes. `Err` is why it
+/// stopped at this item.
+#[allow(clippy::too_many_arguments)]
+fn restack_step<R: worktrees::CommandRunner>(
+    git: &GitWorktrees<R>,
+    (net_git, net): (&GitWorktrees<DeadlineRunner>, &DeadlineRunner),
+    forge: &impl Forge,
+    dir: &Path,
+    remote: &str,
+    default: &str,
+    step: &RestackStep,
+    done: &mut Restacked,
+) -> Result<(), String> {
+    let k = step.k;
+    let (onto, base) = match &step.onto {
+        RestackOnto::Branch(b) => (b.clone(), b.clone()),
+        RestackOnto::Default => (format!("{remote}/{default}"), default.to_string()),
+    };
+    let local = format!("refs/heads/{}", step.branch);
+    let on_remote = git.commit_of(dir, &format!("refs/remotes/{remote}/{}", step.branch));
+    git.switch(dir, &step.branch).map_err(|e| git_note(&e))?;
+    // R15: commits that are only on the remote (a review's suggestion, an
+    // "Update branch", a push from elsewhere) are never pushed over. The
+    // remote's work counts as here when this branch once held it (R20: its
+    // reflog shows it, so the rewrite of it was ours), or when every commit
+    // of it has an equivalent here, past the nearest merged PR below when
+    // the remote branch still holds it (R17: that PR's own commits went in
+    // squashed, so none of them has an equivalent here).
+    if let (Some(r), Some(p)) = (&on_remote, git.commit_of(dir, &local))
+        && !git.is_ancestor(dir, r, &p).map_err(|e| git_note(&e))?
+        && !git.reflog_holds(dir, &step.branch, r).map_err(|e| git_note(&e))?
+    {
+        let limit = step
+            .merged_below
+            .iter()
+            .find(|m| git.commit_of(dir, m).is_some())
+            .filter(|m| git.is_ancestor(dir, m, r).unwrap_or(false));
+        if !git.cherry(dir, &p, r, limit.map(String::as_str)).map_err(|e| git_note(&e))?.is_empty() {
+            return Err(remote_only_note(k));
+        }
+    }
+    let from = restack_from(git, dir, step);
+    let outcome = match from.as_deref() {
+        Some(from) => git.rebase_onto_from(dir, &onto, from),
+        None => git.rebase_onto(dir, &onto),
+    }
+    .map_err(|e| git_note(&e))?;
+    match outcome {
+        worktrees::RebaseOutcome::Conflict { files } => return Err(sync_conflict_note(&onto, &files)),
+        worktrees::RebaseOutcome::UpToDate => {}
+        worktrees::RebaseOutcome::Rebased => done.rebased.push(k),
+    }
+    // Pushed when it is on the remote and differs from it: everything the
+    // remote has that is not here has its equivalent here (checked above).
+    if let Some(r) = &on_remote
+        && git.commit_of(dir, &local).as_ref() != Some(r)
+    {
+        if let Err(e) = net_git.push_force_with_lease(dir, remote, &step.branch) {
+            return Err(net
+                .timed_out_note("the push")
+                .unwrap_or_else(|| push_refused_note(k, &git_note(&e))));
+        }
+        done.pushed.push(k);
+    }
+    if let Some(url) = &step.retarget {
+        if let Err(e) = forge.edit_pr_base(dir, url, &base) {
+            return Err(net
+                .timed_out_note("the PR base edit")
+                .unwrap_or_else(|| forge_error_text(&e)));
+        }
+        done.retargeted.push(k);
+    }
+    Ok(())
+}
+
+/// The commit above which `step`'s item has its own commits, the ones a
+/// rebase replays: of the old head below (`from`) and the nearest merged
+/// PR below (its head, else that item's tip), the newest that is in the
+/// item's history. The merged one counts when an earlier Restack rewrote
+/// the item below onto the default branch: the item's own copy of the
+/// merged PR's commits has no equivalent there to be dropped by. When
+/// neither is in its history (the item was rebased already), `from` if it
+/// is here, else the item below's tip before Restack; `None` without
+/// either (item 1: a plain rebase). The item below's tip is only ever that
+/// fallback: past a merged head, commits it has beyond the head are the
+/// item's to keep.
+fn restack_from<R: worktrees::CommandRunner>(
+    git: &GitWorktrees<R>,
+    dir: &Path,
+    step: &RestackStep,
+) -> Option<String> {
+    let here = |c: &&str| git.commit_of(dir, c).is_some();
+    let merged = step.merged_below.iter().map(String::as_str).find(here);
+    let in_history: Vec<&str> = [step.from.as_deref(), merged]
+        .into_iter()
+        .flatten()
+        .filter(here)
+        .filter(|c| git.is_ancestor(dir, c, "HEAD").unwrap_or(false))
+        .collect();
+    let newest = in_history.iter().copied().find(|c| {
+        in_history
+            .iter()
+            .all(|o| git.is_ancestor(dir, o, c).unwrap_or(false))
+    });
+    newest
+        .or_else(|| [step.from.as_deref(), step.below_tip.as_deref()].into_iter().flatten().find(here))
+        .map(str::to_string)
+}
+
+/// The note a Restack of task `task` leaves, and whether it is a failure's:
+/// what it rebased, pushed and retargeted, and where and why it stopped.
+pub(crate) fn restack_note(task: &str, done: &Result<Restacked, String>) -> (String, bool) {
+    let done = match done {
+        Ok(done) => done,
+        Err(why) => return (format!("‘{task}’: Restack did not start: {why}"), true),
+    };
+    let list = |ks: &[u32]| {
+        let s = if ks.len() == 1 { "" } else { "s" };
+        let ks: Vec<String> = ks.iter().map(u32::to_string).collect();
+        format!("item{s} {}", ks.join(", "))
+    };
+    let pushed = |k: &u32| done.pushed.contains(k);
+    let both: Vec<u32> = done.rebased.iter().copied().filter(pushed).collect();
+    let rebased_only: Vec<u32> = done.rebased.iter().copied().filter(|k| !pushed(k)).collect();
+    // A push of a branch rebased earlier (its push failed then).
+    let pushed_only: Vec<u32> = done
+        .pushed
+        .iter()
+        .copied()
+        .filter(|k| !done.rebased.contains(k))
+        .collect();
+    let mut parts = Vec::new();
+    if !both.is_empty() {
+        parts.push(format!("rebased and pushed {}", list(&both)));
+    }
+    if !rebased_only.is_empty() {
+        parts.push(format!("rebased {}", list(&rebased_only)));
+    }
+    if !pushed_only.is_empty() {
+        parts.push(format!("pushed {}", list(&pushed_only)));
+    }
+    if !done.retargeted.is_empty() {
+        let s = if done.retargeted.len() == 1 { "" } else { "s" };
+        parts.push(format!("based the PR{s} of {} on the new base", list(&done.retargeted)));
+    }
+    let mut note = match (&done.stopped, parts.is_empty()) {
+        (None, true) => format!("‘{task}’: Restack found every item up to date"),
+        (None, false) => format!("‘{task}’: Restack {}", parts.join(" and ")),
+        (Some((k, why)), true) => format!("‘{task}’: Restack stopped at item {k}: {why}"),
+        (Some((k, why)), false) => format!(
+            "‘{task}’: Restack {}, then stopped at item {k}: {why}",
+            parts.join(" and ")
+        ),
+    };
+    if let Some(why) = &done.not_back {
+        note.push_str(&format!("; {why}"));
+    }
+    (note, done.stopped.is_some() || done.not_back.is_some())
+}
+
 /// The ref a run that is not an item (and item 1) catches up with:
 /// `<remote>/<default branch>`, with the remote. `None` without a remote.
 pub(crate) fn default_base<R: worktrees::CommandRunner>(
@@ -2162,6 +2645,9 @@ impl HarnessWorkspace {
                 &task.slug,
             )),
         );
+        // The plan's approval is locked on, whatever the ticks said.
+        let mut approvals = approvals;
+        lock_split_approvals(&blueprint, &mut approvals);
         let (run, step) = Run::start(&id, &task.id, &request, &blueprint, approvals, &now);
         self.factory.runs.insert(
             id.clone(),
@@ -2379,6 +2865,18 @@ impl HarnessWorkspace {
     fn factory_actionable(&mut self, run_id: &str, cx: &mut Context<Self>) -> bool {
         if !self.factory_ensure_run(run_id) {
             // Loading may have left a note on why.
+            cx.notify();
+            return false;
+        }
+        // A Restack is switching the task's worktree between branches:
+        // nothing may wake an agent or start a job there meanwhile.
+        if self
+            .factory
+            .restacking
+            .contains(&self.factory.runs[run_id].run.task_id)
+        {
+            let task = self.factory_task(run_id).map(|(n, _)| n).unwrap_or_default();
+            self.set_error_note(format!("‘{task}’: {RESTACKING_NOTE}"));
             cx.notify();
             return false;
         }
@@ -2701,8 +3199,17 @@ impl HarnessWorkspace {
     ) {
         let launches = matches!(step, Step::Start { .. } | Step::Foreman { .. });
         let runs = self.factory_queue_runs();
-        if launches && cap_full(&runs, run_id, self.prefs.factory_max_active) {
-            self.factory_queue_run(run_id, cx);
+        // A Restack is switching the task's worktree between branches: the
+        // run waits in line until it is done.
+        let restacking = self
+            .factory
+            .runs
+            .get(run_id)
+            .is_some_and(|l| self.factory.restacking.contains(&l.run.task_id));
+        if launches && restacking {
+            self.factory_queue_run(run_id, false, cx);
+        } else if launches && cap_full(&runs, run_id, self.prefs.factory_max_active) {
+            self.factory_queue_run(run_id, true, cx);
         } else {
             self.launch_factory_step(run_id, step, window, cx);
         }
@@ -2726,7 +3233,8 @@ impl HarnessWorkspace {
 
     /// Queue `run_id`, which was about to launch its current attempt: it
     /// keeps that attempt, and [`Run::dequeue`] starts it once a slot frees.
-    fn factory_queue_run(&mut self, run_id: &str, cx: &mut App) {
+    /// `full`: it waits because the cap is full, which a note says.
+    fn factory_queue_run(&mut self, run_id: &str, full: bool, cx: &mut App) {
         let Some(live) = self.factory.runs.get_mut(run_id) else {
             return;
         };
@@ -2736,7 +3244,7 @@ impl HarnessWorkspace {
         live.launched_at = None;
         live.idle_since = None;
         self.save_factory_run(run_id, cx);
-        if let Some((task, _)) = self.factory_task(run_id) {
+        if let Some((task, _)) = self.factory_task(run_id).filter(|_| full) {
             self.set_note(format!(
                 "‘{task}’: the factory run is queued; it starts when a running one finishes (Settings → Factory)."
             ));
@@ -2754,7 +3262,12 @@ impl HarnessWorkspace {
         self.factory.draining = true;
         let mut tried = std::collections::HashSet::new();
         loop {
-            let runs = self.factory_queue_runs();
+            let mut runs = self.factory_queue_runs();
+            // A restacking task's runs stay in line until it is done.
+            runs.retain(|r| {
+                !(matches!(r.state, RunState::Queued { .. })
+                    && self.factory.restacking.contains(&r.task_id))
+            });
             let next = queue_next(&runs, self.prefs.factory_max_active)
                 .into_iter()
                 .find(|id| !tried.contains(id));
@@ -3841,6 +4354,73 @@ impl HarnessWorkspace {
         .detach();
     }
 
+    /// Whether a Restack is rebasing task `task_id`'s worktree.
+    pub(crate) fn factory_restacking(&self, task_id: &str) -> bool {
+        self.factory.restacking.contains(task_id)
+    }
+
+    /// **Restack** on an idea of task `task_id`: rebase its items (`items`:
+    /// each one's number and the PR its run opened) onto the ones below,
+    /// in its worktree, off the UI thread ([`restack`]), and say what
+    /// happened. Refused while a run of the task is running or a Restack
+    /// already is; meanwhile none of the task's runs launches (each waits
+    /// in line), and they start once it is done.
+    pub(crate) fn factory_restack(
+        &mut self,
+        task_id: &str,
+        items: Vec<(u32, Option<String>)>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(task) = self.task_store.get(task_id).cloned() else {
+            return;
+        };
+        let Some(member) = task.members.first().filter(|_| task.members.len() == 1) else {
+            return;
+        };
+        // Checked again here, not only when the button was drawn.
+        let busy = factory_board::restack_blocked(&self.factory_board, &task.slug).is_some()
+            || self
+                .factory
+                .runs
+                .values()
+                .any(|l| l.run.task_id == task.id && matches!(l.run.state, RunState::Running { .. }));
+        if busy || !self.factory.restacking.insert(task.id.clone()) {
+            self.set_error_note(format!("‘{}’: {}", task.name, factory_board::RESTACK_BUSY_TIP));
+            cx.notify();
+            return;
+        }
+        cx.notify();
+        let (dir, branch, task_id, name) = (
+            member.path.clone(),
+            member.branch.clone(),
+            task.id.clone(),
+            task.name.clone(),
+        );
+        cx.spawn_in(window, async move |view, cx| {
+            // Each network command is killed at its deadline, so this
+            // returns, and only then are the task's runs let go: nothing of
+            // it can touch the worktree after.
+            let done = cx
+                .background_spawn(async move {
+                    let git = GitWorktrees::new(NoPromptRunner);
+                    let net = DeadlineRunner::new();
+                    let forge = GhCli::with_runner(net.clone());
+                    restack(&git, &net, &forge, &dir, &branch, &items)
+                })
+                .await;
+            view.update_in(cx, |ws, window, cx| {
+                let (note, failed) = restack_ended(&mut ws.factory.restacking, &task_id, &name, &done);
+                ws.set_note_as(note, failed);
+                ws.reload_factory_board(cx);
+                ws.factory_drain_queue(window, cx);
+                cx.notify();
+            })
+            .ok();
+        })
+        .detach();
+    }
+
     /// A `watch_ci` stage: push the task's branch (a no-op when the remote
     /// is current) and note the pushed commit, then poll the checks on that
     /// commit of the PR the `open_pr` stage opened, now and every
@@ -4626,6 +5206,22 @@ mod tests {
         let taken = take_submit_approvals(true, "do it", &mut marks).unwrap();
         assert_eq!(taken.get("spec"), Some(&true));
         assert!(marks.is_empty());
+    }
+
+    #[test]
+    fn split_stage_approval_is_locked_on() {
+        let bp = Blueprint::builtin();
+        assert!(approval_locked(&bp, "plan"));
+        assert!(!approval_locked(&bp, "spec"));
+        assert!(!approval_locked(&bp, "nowhere"));
+        // Whatever the ticks said, the plan waits for the owner.
+        let mut marks = BTreeMap::from([("plan".to_string(), false), ("spec".to_string(), false)]);
+        lock_split_approvals(&bp, &mut marks);
+        assert_eq!(marks.get("plan"), Some(&true));
+        assert_eq!(marks.get("spec"), Some(&false));
+        let mut none = BTreeMap::new();
+        lock_split_approvals(&bp, &mut none);
+        assert_eq!(none, BTreeMap::from([("plan".to_string(), true)]));
     }
 
     #[test]
@@ -6928,6 +7524,660 @@ mod tests {
         // ... and an item's branch always does, pushed or not.
         git_in(repo, &["switch", "-q", "feat/x"]);
         assert_eq!(sync_base(&git, repo, "origin", "origin/main", None), Ok(Synced::Rebased));
+    }
+
+    /// A forge for Restack: the PRs in `merged` read as merged (with the
+    /// head they merged at), every other as open (or, `down`, none can be
+    /// read); each base edit is recorded. `on_read` runs once, at the first
+    /// read, which comes after Restack's fetch.
+    #[derive(Default)]
+    struct RestackForge {
+        merged: Vec<(String, String)>,
+        down: bool,
+        on_read: std::sync::Mutex<Option<Box<dyn FnOnce() + Send>>>,
+        edits: std::sync::Mutex<Vec<(String, String)>>,
+    }
+
+    impl Forge for RestackForge {
+        fn available(&self) -> bool {
+            true
+        }
+
+        fn pr_for_branch(&self, _: &Path, _: &str) -> Result<Option<forge::PrInfo>, forge::ForgeError> {
+            panic!("Restack reads PRs by URL")
+        }
+
+        fn checks_for_branch(&self, _: &Path, _: &str) -> Result<Vec<forge::CheckRun>, forge::ForgeError> {
+            Ok(Vec::new())
+        }
+
+        fn create_pr(&self, _: &Path, _: &forge::CreatePrRequest) -> Result<forge::PrInfo, forge::ForgeError> {
+            panic!("Restack opens no PR")
+        }
+
+        fn pr_head_checks(&self, _: &Path, url: &str) -> Result<Option<forge::HeadChecks>, forge::ForgeError> {
+            if let Some(hook) = self.on_read.lock().unwrap().take() {
+                hook();
+            }
+            if self.down {
+                return Err(forge::ForgeError::Unavailable);
+            }
+            let merged = self.merged.iter().find(|(u, _)| u == url);
+            Ok(Some(forge::HeadChecks {
+                head: merged.map(|(_, h)| h.clone()).unwrap_or_default(),
+                state: if merged.is_some() {
+                    forge::PrState::Merged
+                } else {
+                    forge::PrState::Open
+                },
+                mergeable: None,
+                checks: Vec::new(),
+            }))
+        }
+
+        fn edit_pr_base(&self, _: &Path, url: &str, base: &str) -> Result<(), forge::ForgeError> {
+            self.edits.lock().unwrap().push((url.to_string(), base.to_string()));
+            Ok(())
+        }
+    }
+
+    const PR: &str = "https://github.com/o/r/pull/";
+
+    /// A repository with a bare `origin` holding `main`, the task branch
+    /// `feat/big` (a plan commit) and items 1 to 3 stacked on it, each
+    /// pushed: item 1 writes `x` twice (`1a`, then `1`), item 2 rewrites it
+    /// to `2`, item 3 adds `three`. The worktree is left on item 3's branch.
+    fn stacked_repo() -> (tempfile::TempDir, tempfile::TempDir) {
+        let dir = temp_repo();
+        let repo = dir.path();
+        let remote = tempfile::tempdir().unwrap();
+        git_in(remote.path(), &["init", "-q", "--bare", "-b", "main"]);
+        let url = remote.path().to_string_lossy().to_string();
+        git_in(repo, &["remote", "add", "origin", &url]);
+        git_in(repo, &["push", "-q", "origin", "main"]);
+        git_in(repo, &["switch", "-qc", "feat/big"]);
+        commit_file(repo, "plan.md", "plan", "plan");
+        git_in(repo, &["switch", "-qc", "feat/big-1"]);
+        commit_file(repo, "x", "1a", "item 1, first go");
+        commit_file(repo, "x", "1", "item 1");
+        git_in(repo, &["switch", "-qc", "feat/big-2"]);
+        commit_file(repo, "x", "2", "item 2");
+        git_in(repo, &["switch", "-qc", "feat/big-3"]);
+        commit_file(repo, "three", "3", "item 3");
+        for k in 1..=3 {
+            git_in(repo, &["push", "-q", "origin", &format!("feat/big-{k}")]);
+        }
+        (dir, remote)
+    }
+
+    /// `branch`'s commit in `repo` (a bare remote too).
+    fn branch_tip(repo: &Path, branch: &str) -> String {
+        git_in(repo, &["rev-parse", &format!("refs/heads/{branch}")])
+    }
+
+    fn items(n: u32) -> Vec<(u32, Option<String>)> {
+        (1..=n).map(|k| (k, Some(format!("{PR}{k}")))).collect()
+    }
+
+    /// `main` moves on with a commit of its own, pushed.
+    fn main_moves_on(repo: &Path, file: &str) {
+        let back = git_in(repo, &["branch", "--show-current"]);
+        git_in(repo, &["switch", "-q", "main"]);
+        commit_file(repo, file, "1", "elsewhere");
+        git_in(repo, &["push", "-q", "origin", "main"]);
+        git_in(repo, &["switch", "-q", &back]);
+    }
+
+    /// Commit `file` to `branch` on the bare `origin` from a clone of its
+    /// own (a review's suggestion, a push from another machine); the new
+    /// commit.
+    fn push_from_elsewhere(origin: &Path, branch: &str, file: &str) -> String {
+        let dir = tempfile::tempdir().unwrap();
+        let url = origin.to_string_lossy().to_string();
+        git_in(dir.path(), &["clone", "-q", &url, "c"]);
+        let clone = dir.path().join("c");
+        git_in(&clone, &["config", "user.name", "o"]);
+        git_in(&clone, &["config", "user.email", "o@o"]);
+        git_in(&clone, &["config", "commit.gpgsign", "false"]);
+        git_in(&clone, &["switch", "-q", branch]);
+        commit_file(&clone, file, "theirs", "from elsewhere");
+        git_in(&clone, &["push", "-q", "origin", branch]);
+        git_in(&clone, &["rev-parse", "HEAD"])
+    }
+
+    fn no_rebase_left(repo: &Path) -> bool {
+        let git_dir = repo.join(".git");
+        !git_dir.join("rebase-merge").exists() && !git_dir.join("rebase-apply").exists()
+    }
+
+    #[test]
+    fn restack_stops_clean_at_a_conflict() {
+        let (dir, remote) = stacked_repo();
+        let (repo, origin) = (dir.path(), remote.path());
+        let git = GitWorktrees::new(NoPromptRunner);
+        // main moves on, and item 1 gains a commit that rewrites `x`, which
+        // item 2 changed too.
+        main_moves_on(repo, "c");
+        git_in(repo, &["switch", "-q", "feat/big-1"]);
+        commit_file(repo, "x", "1b", "item 1 again");
+        git_in(repo, &["switch", "-q", "feat/big-3"]);
+        let (two, three) = (branch_tip(repo, "feat/big-2"), branch_tip(repo, "feat/big-3"));
+        let forge = RestackForge::default();
+        let done = restack(&git, &net(), &forge, repo, "feat/big", &items(3)).unwrap();
+        // Item 1 went onto the new main and was pushed; item 2 stopped at
+        // its conflict, with the files named.
+        assert_eq!((done.rebased, done.pushed, done.retargeted), (vec![1], vec![1], vec![]));
+        assert_eq!(
+            done.stopped,
+            Some((2, "the branch conflicts with feat/big-1: x; resolve it and Retry".to_string()))
+        );
+        assert!(is_ancestor(repo, "origin/main", "feat/big-1"));
+        assert_eq!(branch_tip(origin, "feat/big-1"), branch_tip(repo, "feat/big-1"));
+        // Nothing from the conflict up was touched, here or on the remote.
+        assert_eq!(branch_tip(repo, "feat/big-2"), two);
+        assert_eq!(branch_tip(repo, "feat/big-3"), three);
+        assert_eq!(branch_tip(origin, "feat/big-2"), two);
+        assert_eq!(branch_tip(origin, "feat/big-3"), three);
+        // The worktree is back on the branch it was on, clean, with no
+        // rebase left in progress.
+        assert_eq!(git.current_branch(repo).unwrap(), "feat/big-3");
+        assert!(git.is_clean(repo).unwrap());
+        assert!(no_rebase_left(repo));
+        assert!(forge.edits.lock().unwrap().is_empty());
+        // A worktree with changes is not restacked at all.
+        std::fs::write(repo.join("three"), "changed").unwrap();
+        let refused = restack(&git, &net(), &forge, repo, "feat/big", &items(3));
+        assert_eq!(refused.err().as_deref(), Some(DIRTY_TREE_NOTE));
+        assert_eq!(branch_tip(repo, "feat/big-1"), branch_tip(origin, "feat/big-1"));
+    }
+
+    #[test]
+    fn restack_moves_the_item_above_a_merged_pr_onto_the_default_branch() {
+        let (dir, remote) = stacked_repo();
+        let (repo, origin) = (dir.path(), remote.path());
+        let git = GitWorktrees::new(NoPromptRunner);
+        // Item 1's PR merged as one squashed commit on main: its plan and
+        // its `x`, which its own two commits wrote in turn.
+        let one = branch_tip(repo, "feat/big-1");
+        git_in(repo, &["switch", "-q", "main"]);
+        std::fs::write(repo.join("plan.md"), "plan").unwrap();
+        std::fs::write(repo.join("x"), "1").unwrap();
+        git_in(repo, &["add", "plan.md", "x"]);
+        git_in(repo, &["commit", "-qm", "item 1 (#1)"]);
+        git_in(repo, &["push", "-q", "origin", "main"]);
+        git_in(repo, &["switch", "-q", "feat/big-2"]);
+        let forge = RestackForge {
+            merged: vec![(format!("{PR}1"), one.clone())],
+            ..Default::default()
+        };
+        let done = restack(&git, &net(), &forge, repo, "feat/big", &items(3)).unwrap();
+        // No conflict: only item 2's own commit was replayed onto main.
+        assert_eq!(done.stopped, None);
+        assert_eq!((done.rebased.clone(), done.retargeted.clone()), (vec![2, 3], vec![2]));
+        assert_eq!(done.pushed, [2, 3]);
+        // The merged item is left alone; item 2 is on main, its PR based
+        // there; item 3 is on item 2 again; both are pushed.
+        assert_eq!(branch_tip(repo, "feat/big-1"), one);
+        assert!(is_ancestor(repo, "origin/main", "feat/big-2"));
+        assert_eq!(git_in(repo, &["rev-list", "--count", "origin/main..feat/big-2"]), "1");
+        assert_eq!(git_in(repo, &["show", "feat/big-2:x"]), "2");
+        assert!(is_ancestor(repo, "feat/big-2", "feat/big-3"));
+        assert_eq!(git_in(repo, &["rev-list", "--count", "feat/big-2..feat/big-3"]), "1");
+        assert_eq!(branch_tip(origin, "feat/big-2"), branch_tip(repo, "feat/big-2"));
+        assert_eq!(branch_tip(origin, "feat/big-3"), branch_tip(repo, "feat/big-3"));
+        assert_eq!(*forge.edits.lock().unwrap(), [(format!("{PR}2"), "main".to_string())]);
+        assert_eq!(git.current_branch(repo).unwrap(), "feat/big-2");
+        // Run again, nothing changed: nothing moves.
+        let again = restack(&git, &net(), &forge, repo, "feat/big", &items(3)).unwrap();
+        assert_eq!(again.stopped, None);
+        // Only the retarget again, which changes nothing.
+        assert_eq!((again.rebased, again.pushed, again.retargeted), (vec![], vec![], vec![2]));
+        // With the PRs' states unknown, nothing moves: a merged one taken
+        // for open would be rebased, and the item above left on it.
+        main_moves_on(repo, "d");
+        git_in(repo, &["switch", "-q", "feat/big-3"]);
+        let (two, three) = (branch_tip(repo, "feat/big-2"), branch_tip(repo, "feat/big-3"));
+        let down = RestackForge {
+            down: true,
+            ..Default::default()
+        };
+        assert_eq!(
+            restack(&git, &net(), &down, repo, "feat/big", &items(3)),
+            Err("could not read the PR of item 1: the GitHub CLI (gh) is not installed or not signed in".to_string())
+        );
+        assert_eq!((branch_tip(repo, "feat/big-2"), branch_tip(repo, "feat/big-3")), (two, three));
+        assert_eq!(git.current_branch(repo).unwrap(), "feat/big-3");
+    }
+
+    #[test]
+    fn restack_stops_at_a_lease_the_remote_refuses() {
+        let (dir, remote) = stacked_repo();
+        let (repo, origin) = (dir.path(), remote.path());
+        let git = GitWorktrees::new(NoPromptRunner);
+        main_moves_on(repo, "c");
+        let (two, three) = (branch_tip(repo, "feat/big-2"), branch_tip(repo, "feat/big-3"));
+        // Someone pushes to item 1 after Restack fetched (the PR reads come
+        // after the fetch).
+        let theirs = std::sync::Arc::new(std::sync::Mutex::new(String::new()));
+        let (seen, at) = (theirs.clone(), origin.to_path_buf());
+        let forge = RestackForge {
+            on_read: std::sync::Mutex::new(Some(Box::new(move || {
+                *seen.lock().unwrap() = push_from_elsewhere(&at, "feat/big-1", "late");
+            }))),
+            ..Default::default()
+        };
+        let done = restack(&git, &net(), &forge, repo, "feat/big", &items(3)).unwrap();
+        let (k, note) = done.stopped.clone().unwrap();
+        assert_eq!(k, 1);
+        assert!(
+            note.starts_with(
+                "item 1's branch changed on the remote while Restack ran; it is rebased here but not pushed: "
+            ),
+            "{note}"
+        );
+        assert!(note.contains("stale info"), "git's own words: {note}");
+        assert_eq!((done.rebased, done.pushed), (vec![1], vec![]));
+        // The remote keeps the new commit; nothing above item 1 moved.
+        assert_eq!(branch_tip(origin, "feat/big-1"), *theirs.lock().unwrap());
+        assert_eq!((branch_tip(repo, "feat/big-2"), branch_tip(repo, "feat/big-3")), (two.clone(), three.clone()));
+        assert_eq!((branch_tip(origin, "feat/big-2"), branch_tip(origin, "feat/big-3")), (two, three));
+        assert_eq!(git.current_branch(repo).unwrap(), "feat/big-3");
+        assert!(no_rebase_left(repo) && git.is_clean(repo).unwrap());
+        // The next Restack sees the new commit only on the remote: it stops
+        // at item 1 before anything, until it is brought in.
+        let again = restack(&git, &net(), &RestackForge::default(), repo, "feat/big", &items(3))
+            .unwrap();
+        assert_eq!(again.stopped, Some((1, remote_only_note(1))));
+        assert_eq!(branch_tip(origin, "feat/big-1"), *theirs.lock().unwrap());
+    }
+
+    #[test]
+    fn restack_never_pushes_over_commits_only_on_the_remote() {
+        let (dir, remote) = stacked_repo();
+        let (repo, origin) = (dir.path(), remote.path());
+        let git = GitWorktrees::new(NoPromptRunner);
+        main_moves_on(repo, "c");
+        // A review's "Commit suggestion" on item 2, before Restack runs.
+        let theirs = push_from_elsewhere(origin, "feat/big-2", "suggested");
+        let three = branch_tip(repo, "feat/big-3");
+        let done = restack(&git, &net(), &RestackForge::default(), repo, "feat/big", &items(3))
+            .unwrap();
+        assert_eq!(
+            done.stopped,
+            Some((
+                2,
+                "item 2's branch has commits on the remote that aren't here; bring them in and Restack".to_string()
+            ))
+        );
+        // Item 1 went on; item 2 and up were left alone, the remote's commit
+        // kept.
+        assert_eq!(done.pushed, [1]);
+        assert_eq!(branch_tip(origin, "feat/big-2"), theirs);
+        assert_eq!(branch_tip(repo, "feat/big-3"), three);
+        assert_eq!(branch_tip(origin, "feat/big-3"), three);
+        assert_eq!(git.current_branch(repo).unwrap(), "feat/big-3");
+    }
+
+    #[test]
+    fn restack_pushes_a_branch_rebased_here_but_not_pushed() {
+        let (dir, remote) = stacked_repo();
+        let (repo, origin) = (dir.path(), remote.path());
+        let git = GitWorktrees::new(NoPromptRunner);
+        // Item 1 was rebased onto the new main here, and its push never
+        // went through: the rebase is up to date, but the remote is not.
+        main_moves_on(repo, "c");
+        git_in(repo, &["switch", "-q", "feat/big-1"]);
+        git_in(repo, &["rebase", "-q", "origin/main"]);
+        git_in(repo, &["switch", "-q", "feat/big-3"]);
+        let done = restack(&git, &net(), &RestackForge::default(), repo, "feat/big", &items(1))
+            .unwrap();
+        assert_eq!(done.stopped, None);
+        assert_eq!((done.rebased, done.pushed), (vec![], vec![1]));
+        assert_eq!(branch_tip(origin, "feat/big-1"), branch_tip(repo, "feat/big-1"));
+        assert_eq!(
+            restack_note("Big", &Ok(Restacked { pushed: vec![1], ..Default::default() })).0,
+            "‘Big’: Restack pushed item 1"
+        );
+    }
+
+    /// The network runner of the Restack tests: real git and gh, with the
+    /// production deadline.
+    fn net() -> DeadlineRunner {
+        DeadlineRunner::new()
+    }
+
+    /// Set to make [`a_command_that_hangs`] hang.
+    const HANG: &str = "OO_TEST_HANG";
+
+    /// Not a test: the command that hangs for the deadline tests, this test
+    /// binary run again on this one test with [`HANG`] set. It sleeps far
+    /// past any test deadline.
+    #[test]
+    #[ignore = "the deadline tests run it; it does nothing on its own"]
+    fn a_command_that_hangs() {
+        if std::env::var_os(HANG).is_some() {
+            std::thread::sleep(Duration::from_secs(120));
+        }
+    }
+
+    /// A command that hangs, on every platform: this test binary running
+    /// [`a_command_that_hangs`].
+    fn hanging_command() -> std::process::Command {
+        let mut cmd = std::process::Command::new(std::env::current_exe().unwrap());
+        cmd.args(["--ignored", "--exact", "workspace::factory::tests::a_command_that_hangs"])
+            .env(HANG, "1");
+        cmd
+    }
+
+    /// Real git and gh, with prompts off, as [`DeadlineRunner::new`]'s.
+    fn real_command(program: &str, args: &[&str]) -> std::process::Command {
+        let mut cmd = std::process::Command::new(program);
+        cmd.args(args).env("GIT_TERMINAL_PROMPT", "0");
+        cmd
+    }
+
+    #[test]
+    fn a_command_past_its_deadline_is_killed() {
+        let runner = DeadlineRunner::with_command(Duration::from_secs(1), |_, _| hanging_command());
+        let started = Instant::now();
+        let out = worktrees::CommandRunner::run(&runner, None, "git", &["fetch"]);
+        let err = out.unwrap_err();
+        assert_eq!(err.kind(), std::io::ErrorKind::TimedOut);
+        assert_eq!(err.to_string(), "`git` did not finish within 1 s and was stopped");
+        // Killed at the deadline, not waited out.
+        assert!(started.elapsed() < Duration::from_secs(30), "{:?}", started.elapsed());
+        assert_eq!(runner.timed_out(), Some(Duration::from_secs(1)));
+        assert_eq!(runner.timed_out(), None, "asked once per failure");
+        // A command that finishes is run as it is, its output whole.
+        let runner = DeadlineRunner::with_command(Duration::from_secs(60), real_command);
+        let out = worktrees::CommandRunner::run(&runner, None, "git", &["--version"]).unwrap();
+        assert_eq!(out.status, Some(0));
+        assert!(out.stdout.starts_with("git version"), "{}", out.stdout);
+        assert_eq!(runner.timed_out(), None);
+        // A push is given longer than the rest: a pre-push hook may run the
+        // tests.
+        let runner = DeadlineRunner::new();
+        assert_eq!(runner.limit_for("git", &["push", "--force-with-lease"]), RESTACK_PUSH_TIMEOUT);
+        assert_eq!(runner.limit_for("git", &["fetch", "--", "origin"]), RESTACK_STEP_TIMEOUT);
+        assert_eq!(runner.limit_for("gh", &["pr", "edit"]), RESTACK_STEP_TIMEOUT);
+        assert_eq!((RESTACK_STEP_TIMEOUT.as_secs(), RESTACK_PUSH_TIMEOUT.as_secs()), (60, 300));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_kill_at_the_deadline_takes_what_the_command_started() {
+        // A command whose child (a hook, say) sleeps on after it, saying its
+        // pid in a file.
+        let dir = tempfile::tempdir().unwrap();
+        let pid_file = dir.path().join("pid");
+        let script = format!("sleep 60 & echo $! > '{}'; wait", pid_file.display());
+        let runner = DeadlineRunner::with_command(Duration::from_secs(1), move |_, _| {
+            let mut cmd = std::process::Command::new("sh");
+            cmd.args(["-c", &script]);
+            cmd
+        });
+        let out = worktrees::CommandRunner::run(&runner, None, "git", &["push"]);
+        assert_eq!(out.unwrap_err().kind(), std::io::ErrorKind::TimedOut);
+        let sleeper: u32 = std::fs::read_to_string(&pid_file).unwrap().trim().parse().unwrap();
+        let start = Instant::now();
+        while os_compat::process::is_alive(sleeper) && start.elapsed() < Duration::from_secs(5) {
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        assert!(!os_compat::process::is_alive(sleeper), "the child outlived the kill");
+    }
+
+    #[test]
+    fn restack_stops_at_a_push_past_its_deadline_and_goes_home() {
+        let (dir, remote) = stacked_repo();
+        let (repo, origin) = (dir.path(), remote.path());
+        let git = GitWorktrees::new(NoPromptRunner);
+        main_moves_on(repo, "c");
+        let before = branch_tip(origin, "feat/big-1");
+        let (two, three) = (branch_tip(repo, "feat/big-2"), branch_tip(repo, "feat/big-3"));
+        // The push hangs; the fetch is real, given time enough on any
+        // machine.
+        let net = DeadlineRunner::with_command(Duration::from_secs(5), |program, args| {
+            if args.first() == Some(&"push") {
+                hanging_command()
+            } else {
+                real_command(program, args)
+            }
+        });
+        let started = Instant::now();
+        let done = restack(&git, &net, &RestackForge::default(), repo, "feat/big", &items(3)).unwrap();
+        assert!(started.elapsed() < Duration::from_secs(30), "{:?}", started.elapsed());
+        // Stopped at item 1, its push named; it was rebased here, not
+        // pushed; nothing above it moved; the worktree is back home.
+        assert_eq!(done.stopped, Some((1, "the push did not finish within 5 s".to_string())));
+        assert_eq!((done.rebased.clone(), done.pushed.clone()), (vec![1], vec![]));
+        assert_eq!(branch_tip(origin, "feat/big-1"), before);
+        assert_eq!((branch_tip(repo, "feat/big-2"), branch_tip(repo, "feat/big-3")), (two, three));
+        assert_eq!(git.current_branch(repo).unwrap(), "feat/big-3");
+        assert!(no_rebase_left(repo) && git.is_clean(repo).unwrap());
+        // Only once it returned is the task let go, with a note naming the
+        // step and the item, and what was done before it.
+        let mut restacking = std::collections::HashSet::from(["t1".to_string(), "t2".to_string()]);
+        assert_eq!(
+            restack_ended(&mut restacking, "t1", "Big", &Ok(done)),
+            (
+                "‘Big’: Restack rebased item 1, then stopped at item 1: the push did not finish within 5 s"
+                    .to_string(),
+                true
+            )
+        );
+        assert_eq!(restacking, std::collections::HashSet::from(["t2".to_string()]));
+        // A fetch past its deadline stops it before anything moves.
+        let net = DeadlineRunner::with_command(Duration::from_secs(1), |_, _| hanging_command());
+        assert_eq!(
+            restack(&git, &net, &RestackForge::default(), repo, "feat/big", &items(3)),
+            Err("the fetch did not finish within 1 s".to_string())
+        );
+        // A kill from before the fetch (a forge's `gh --version` probe) is
+        // not taken for a later failure's cause.
+        let net = DeadlineRunner::with_command(Duration::from_secs(60), real_command);
+        *net.killed.lock().unwrap() = Some(Duration::from_secs(60));
+        let down = RestackForge {
+            down: true,
+            ..Default::default()
+        };
+        assert_eq!(
+            restack(&git, &net, &down, repo, "feat/big", &items(3)),
+            Err("could not read the PR of item 1: the GitHub CLI (gh) is not installed or not signed in".to_string())
+        );
+    }
+
+    /// Item 1's PR squash-merged into main as one commit (its plan and its
+    /// `x`), pushed; the forge that says so, with the head it merged at.
+    fn squash_item_1(repo: &Path) -> RestackForge {
+        let one = branch_tip(repo, "feat/big-1");
+        let back = git_in(repo, &["branch", "--show-current"]);
+        git_in(repo, &["switch", "-q", "main"]);
+        std::fs::write(repo.join("plan.md"), "plan").unwrap();
+        std::fs::write(repo.join("x"), "1").unwrap();
+        git_in(repo, &["add", "plan.md", "x"]);
+        git_in(repo, &["commit", "-qm", "item 1 (#1)"]);
+        git_in(repo, &["push", "-q", "origin", "main"]);
+        git_in(repo, &["switch", "-q", &back]);
+        RestackForge {
+            merged: vec![(format!("{PR}1"), one)],
+            ..Default::default()
+        }
+    }
+
+    /// A network runner whose first push of `branch` fails (git refuses an
+    /// unknown command); everything else is real.
+    fn failing_push_of(branch: &str) -> DeadlineRunner {
+        let refspec = format!("refs/heads/{branch}:refs/heads/{branch}");
+        let once = std::sync::atomic::AtomicBool::new(true);
+        DeadlineRunner::with_command(RESTACK_STEP_TIMEOUT, move |program, args| {
+            let fail = args.first() == Some(&"push")
+                && args.contains(&refspec.as_str())
+                && once.swap(false, std::sync::atomic::Ordering::SeqCst);
+            if fail {
+                real_command("git", &["no-such-push"])
+            } else {
+                real_command(program, args)
+            }
+        })
+    }
+
+    #[test]
+    fn restack_repairs_an_item_whose_push_failed_above_a_squash_merge() {
+        let (dir, remote) = stacked_repo();
+        let (repo, origin) = (dir.path(), remote.path());
+        let git = GitWorktrees::new(NoPromptRunner);
+        let forge = squash_item_1(repo);
+        // Item 2 is rebased onto main, from item 1's merged head, and its
+        // push fails.
+        let failing = failing_push_of("feat/big-2");
+        let done = restack(&git, &failing, &forge, repo, "feat/big", &items(3)).unwrap();
+        let (k, note) = done.stopped.clone().unwrap();
+        assert_eq!(k, 2);
+        assert!(note.starts_with("item 2's branch is rebased here but could not be pushed: "), "{note}");
+        assert_eq!((done.rebased, done.pushed), (vec![2], vec![]));
+        // The next Restack is not fooled by item 1's own commits, which the
+        // remote's item 2 still holds and the squash has no equivalent of:
+        // it pushes item 2, then restacks item 3 on it.
+        let again = restack(&git, &net(), &forge, repo, "feat/big", &items(3)).unwrap();
+        assert_eq!(again.stopped, None);
+        assert_eq!((again.rebased, again.pushed, again.retargeted), (vec![3], vec![2, 3], vec![2]));
+        assert_eq!(branch_tip(origin, "feat/big-2"), branch_tip(repo, "feat/big-2"));
+        assert_eq!(branch_tip(origin, "feat/big-3"), branch_tip(repo, "feat/big-3"));
+        assert_eq!(git_in(repo, &["rev-list", "--count", "origin/main..feat/big-2"]), "1");
+        assert_eq!(git_in(repo, &["rev-list", "--count", "feat/big-2..feat/big-3"]), "1");
+    }
+
+    #[test]
+    fn restack_repairs_an_item_whose_push_failed_two_above_a_squash_merge() {
+        let (dir, remote) = stacked_repo();
+        let (repo, origin) = (dir.path(), remote.path());
+        let git = GitWorktrees::new(NoPromptRunner);
+        let forge = squash_item_1(repo);
+        // Item 2 goes through; item 3 is rebased on it, and its push fails.
+        let done = restack(&git, &failing_push_of("feat/big-3"), &forge, repo, "feat/big", &items(3)).unwrap();
+        assert_eq!(done.stopped.as_ref().map(|(k, _)| *k), Some(3));
+        assert_eq!((done.rebased, done.pushed), (vec![2, 3], vec![2]));
+        // The next Restack pushes item 3, with no remote-only note.
+        let again = restack(&git, &net(), &forge, repo, "feat/big", &items(3)).unwrap();
+        assert_eq!(again.stopped, None);
+        assert_eq!((again.rebased, again.pushed), (vec![], vec![3]));
+        assert_eq!(branch_tip(origin, "feat/big-3"), branch_tip(repo, "feat/big-3"));
+        assert_eq!(git_in(repo, &["rev-list", "--count", "feat/big-2..feat/big-3"]), "1");
+    }
+
+    #[test]
+    fn restack_keeps_what_the_merged_items_branch_had_past_its_merged_head() {
+        let (dir, remote) = stacked_repo();
+        let (repo, origin) = (dir.path(), remote.path());
+        let git = GitWorktrees::new(NoPromptRunner);
+        // Item 1's PR merged at H; its branch here then gained a commit (T),
+        // which item 2 was put on (and item 3 on item 2).
+        let forge = squash_item_1(repo);
+        git_in(repo, &["switch", "-q", "feat/big-1"]);
+        commit_file(repo, "late", "1", "after the merge");
+        for k in 2..=3 {
+            git_in(repo, &["switch", "-q", &format!("feat/big-{k}")]);
+            git_in(repo, &["rebase", "-q", &format!("feat/big-{}", k - 1)]);
+        }
+        let done = restack(&git, &net(), &forge, repo, "feat/big", &items(3)).unwrap();
+        assert_eq!(done.stopped, None);
+        // Item 2 is on main, from H: the commit between H and T stays in it.
+        assert!(is_ancestor(repo, "origin/main", "feat/big-2"));
+        assert_eq!(git_in(repo, &["show", "feat/big-2:late"]), "1");
+        assert_eq!(git_in(repo, &["show", "feat/big-2:x"]), "2");
+        assert_eq!(git_in(repo, &["rev-list", "--count", "origin/main..feat/big-2"]), "2");
+        assert_eq!(branch_tip(origin, "feat/big-2"), branch_tip(repo, "feat/big-2"));
+        assert_eq!(git_in(repo, &["rev-list", "--count", "feat/big-2..feat/big-3"]), "1");
+    }
+
+    #[test]
+    fn restack_repairs_a_push_that_failed_after_a_rebase_moved_its_context() {
+        let (dir, remote) = stacked_repo();
+        let (repo, origin) = (dir.path(), remote.path());
+        let git = GitWorktrees::new(NoPromptRunner);
+        let lines = |changed: &[(usize, &str)]| {
+            (1..=7)
+                .map(|n| changed.iter().find(|(l, _)| *l == n).map_or(format!("line {n}"), |(_, t)| t.to_string()))
+                .collect::<Vec<_>>()
+                .join("\n")
+        };
+        // Item 1 adds `f`; item 2 changes its line 4; both pushed.
+        git_in(repo, &["switch", "-q", "feat/big-1"]);
+        commit_file(repo, "f", &lines(&[]), "f");
+        git_in(repo, &["switch", "-q", "feat/big-2"]);
+        git_in(repo, &["rebase", "-q", "feat/big-1"]);
+        commit_file(repo, "f", &lines(&[(4, "four")]), "four");
+        git_in(repo, &["switch", "-q", "feat/big-3"]);
+        git_in(repo, &["rebase", "-q", "feat/big-2"]);
+        for k in 1..=3 {
+            git_in(repo, &["push", "-qf", "origin", &format!("feat/big-{k}")]);
+        }
+        // Item 1 then changes line 2, inside item 2's hunk's context: item 2
+        // rebases cleanly, but its patch is no longer the same one.
+        git_in(repo, &["switch", "-q", "feat/big-1"]);
+        commit_file(repo, "f", &lines(&[(2, "two")]), "two");
+        git_in(repo, &["switch", "-q", "feat/big-3"]);
+        let failing = failing_push_of("feat/big-2");
+        let done = restack(&git, &failing, &RestackForge::default(), repo, "feat/big", &items(3)).unwrap();
+        assert_eq!(done.stopped.as_ref().map(|(k, _)| *k), Some(2));
+        assert_eq!((done.rebased, done.pushed), (vec![2], vec![1]));
+        // Item 2's branch here held the remote's work (its reflog shows it):
+        // the next Restack pushes it, with no remote-only note.
+        let again = restack(&git, &net(), &RestackForge::default(), repo, "feat/big", &items(3)).unwrap();
+        assert_eq!(again.stopped, None);
+        assert_eq!(again.pushed, [2, 3]);
+        assert_eq!(branch_tip(origin, "feat/big-2"), branch_tip(repo, "feat/big-2"));
+        assert_eq!(git_in(repo, &["show", "feat/big-2:f"]), lines(&[(2, "two"), (4, "four")]));
+    }
+
+    #[test]
+    fn restack_notes_say_what_moved_and_where_it_stopped() {
+        let note = |done: Result<Restacked, String>| restack_note("Big", &done);
+        assert_eq!(
+            note(Ok(Restacked::default())),
+            ("‘Big’: Restack found every item up to date".to_string(), false)
+        );
+        let moved = Restacked {
+            rebased: vec![2, 3],
+            pushed: vec![2, 3],
+            retargeted: vec![2],
+            ..Default::default()
+        };
+        assert_eq!(
+            note(Ok(moved.clone())),
+            (
+                "‘Big’: Restack rebased and pushed items 2, 3 and based the PR of item 2 on the new base"
+                    .to_string(),
+                false
+            )
+        );
+        let stopped = Restacked {
+            rebased: vec![1],
+            stopped: Some((2, "the branch conflicts with feat/big-1: x; resolve it and Retry".into())),
+            ..Default::default()
+        };
+        assert_eq!(
+            note(Ok(stopped)),
+            (
+                "‘Big’: Restack rebased item 1, then stopped at item 2: the branch conflicts with feat/big-1: x; resolve it and Retry"
+                    .to_string(),
+                true
+            )
+        );
+        assert_eq!(
+            note(Err(DIRTY_TREE_NOTE.into())),
+            (format!("‘Big’: Restack did not start: {DIRTY_TREE_NOTE}"), true)
+        );
+        let lost = Restacked {
+            not_back: Some("could not switch back".into()),
+            ..moved
+        };
+        assert!(note(Ok(lost)).1);
+        // A push that failed for another reason than the lease says so.
+        assert_eq!(
+            push_refused_note(1, "fatal: could not read Username"),
+            "item 1's branch is rebased here but could not be pushed: fatal: could not read Username"
+        );
     }
 
     /// Save each of `runs` as a run of task `slug` under `tasks_root`.

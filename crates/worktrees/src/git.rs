@@ -617,7 +617,14 @@ impl<R: CommandRunner> GitWorktrees<R> {
     }
 
     /// Whether `ancestor` is an ancestor of, or equal to, `descendant`.
-    fn is_ancestor(&self, dir: &Path, ancestor: &str, descendant: &str) -> Result<bool, GitError> {
+    pub fn is_ancestor(
+        &self,
+        dir: &Path,
+        ancestor: &str,
+        descendant: &str,
+    ) -> Result<bool, GitError> {
+        self.safe_ref(ancestor, "a commit")?;
+        self.safe_ref(descendant, "a commit")?;
         match self.git_ro(dir, &["merge-base", "--is-ancestor", ancestor, descendant]) {
             Ok(_) => Ok(true),
             Err(GitError::Failed { code: Some(1), .. }) => Ok(false),
@@ -665,6 +672,92 @@ impl<R: CommandRunner> GitWorktrees<R> {
         Ok(out.stdout.trim().is_empty())
     }
 
+    /// The commit `rev` names (`rev-parse --verify <rev>^{commit}`), or
+    /// `None` when it names none here.
+    pub fn commit_of(&self, dir: &Path, rev: &str) -> Option<String> {
+        if !is_safe_ref(rev) {
+            return None;
+        }
+        let out = self
+            .git_ro(
+                dir,
+                &[
+                    "rev-parse",
+                    "--verify",
+                    "--quiet",
+                    &format!("{rev}^{{commit}}"),
+                ],
+            )
+            .ok()?;
+        let sha = out.stdout.trim();
+        (!sha.is_empty()).then(|| sha.to_string())
+    }
+
+    /// The commits of `head` with no patch-equivalent commit in `upstream`
+    /// (the `+` lines of `git cherry <upstream> <head> [<limit>]`), oldest
+    /// first; with `limit`, only those after it.
+    pub fn cherry(
+        &self,
+        dir: &Path,
+        upstream: &str,
+        head: &str,
+        limit: Option<&str>,
+    ) -> Result<Vec<String>, GitError> {
+        self.safe_ref(upstream, "a commit")?;
+        self.safe_ref(head, "a commit")?;
+        let mut args = vec!["cherry", upstream, head];
+        if let Some(limit) = limit {
+            args.push(self.safe_ref(limit, "a commit")?);
+        }
+        let out = self.git_ro(dir, &args)?;
+        Ok(out
+            .stdout
+            .lines()
+            .filter_map(|l| l.strip_prefix("+ "))
+            .map(|sha| sha.trim().to_string())
+            .collect())
+    }
+
+    /// How many of a branch's newest reflog entries
+    /// [`reflog_holds`](Self::reflog_holds) looks through.
+    const REFLOG_LOOKBACK: usize = 100;
+
+    /// Whether local branch `branch` once held `commit`: it is an ancestor
+    /// of, or equal to, one of the branch's newest reflog entries
+    /// ([`Self::REFLOG_LOOKBACK`]). So the work in `commit` was the
+    /// branch's own, even if a rebase rewrote it since.
+    pub fn reflog_holds(&self, dir: &Path, branch: &str, commit: &str) -> Result<bool, GitError> {
+        self.safe_ref(branch, "a branch")?;
+        self.safe_ref(commit, "a commit")?;
+        let limit = format!("-{}", Self::REFLOG_LOOKBACK);
+        let out = self.git_ro(
+            dir,
+            &[
+                "log",
+                "-g",
+                "--format=%H",
+                &limit,
+                &format!("refs/heads/{branch}"),
+            ],
+        )?;
+        let mut entries: Vec<&str> = out
+            .stdout
+            .lines()
+            .map(str::trim)
+            .filter(|l| !l.is_empty())
+            .collect();
+        entries.dedup();
+        if entries.contains(&commit) {
+            return Ok(true);
+        }
+        for entry in entries {
+            if self.is_ancestor(dir, commit, entry)? {
+                return Ok(true);
+            }
+        }
+        Ok(false)
+    }
+
     /// Replay the current branch onto `onto`. On conflicts, the files with
     /// unmerged entries are collected, the rebase is aborted, and they are
     /// returned; any other failure is an error.
@@ -673,7 +766,36 @@ impl<R: CommandRunner> GitWorktrees<R> {
         if self.is_ancestor(dir, onto, "HEAD")? {
             return Ok(RebaseOutcome::UpToDate);
         }
-        match self.git_ok(dir, &["rebase", onto]) {
+        self.rebase_aborting_conflicts(dir, &["rebase", onto])
+    }
+
+    /// Replay onto `onto` only the current branch's commits that are not in
+    /// `upstream` (`git rebase --onto <onto> <upstream>`): after the branch
+    /// below was squash-merged, `upstream` is its old head, so its own
+    /// commits are not replayed again. Up to date when `onto` is in the
+    /// branch already. Conflicts as [`rebase_onto`](Self::rebase_onto)'s.
+    pub fn rebase_onto_from(
+        &self,
+        dir: &Path,
+        onto: &str,
+        upstream: &str,
+    ) -> Result<RebaseOutcome, GitError> {
+        self.safe_ref(onto, "a base")?;
+        self.safe_ref(upstream, "a commit")?;
+        if self.is_ancestor(dir, onto, "HEAD")? {
+            return Ok(RebaseOutcome::UpToDate);
+        }
+        self.rebase_aborting_conflicts(dir, &["rebase", "--onto", onto, upstream])
+    }
+
+    /// Run the rebase `args`; on conflicts, collect the unmerged files,
+    /// abort it and return them.
+    fn rebase_aborting_conflicts(
+        &self,
+        dir: &Path,
+        args: &[&str],
+    ) -> Result<RebaseOutcome, GitError> {
+        match self.git_ok(dir, args) {
             Ok(_) => Ok(RebaseOutcome::Rebased),
             Err(e) => {
                 let files: Vec<String> = self

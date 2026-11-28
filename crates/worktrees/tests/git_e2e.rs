@@ -1035,3 +1035,161 @@ fn force_push_with_lease_refuses_to_overwrite_unseen_commits() {
         theirs
     );
 }
+
+#[test]
+fn commit_of_and_is_ancestor_read_the_history() {
+    let repo = tempfile::tempdir().unwrap();
+    init_stack_repo(repo.path());
+    let wt = GitWorktrees::new(SystemRunner);
+    let base = git_out(repo.path(), &["rev-parse", "HEAD"])
+        .trim()
+        .to_string();
+    wt.branch_from(repo.path(), "feat/x-1", "main").unwrap();
+    commit_file(repo.path(), "a.txt", "a\n", "a");
+    assert_eq!(wt.commit_of(repo.path(), "main"), Some(base.clone()));
+    assert_eq!(wt.commit_of(repo.path(), "refs/heads/nope"), None);
+    assert_eq!(wt.commit_of(repo.path(), "-x"), None);
+    assert!(wt.is_ancestor(repo.path(), "main", "feat/x-1").unwrap());
+    assert!(wt.is_ancestor(repo.path(), "main", "main").unwrap());
+    assert!(!wt.is_ancestor(repo.path(), "feat/x-1", "main").unwrap());
+}
+
+#[test]
+fn cherry_lists_the_commits_with_no_equivalent_upstream() {
+    let repo = tempfile::tempdir().unwrap();
+    init_stack_repo(repo.path());
+    let wt = GitWorktrees::new(SystemRunner);
+    wt.branch_from(repo.path(), "mine", "main").unwrap();
+    commit_file(repo.path(), "a.txt", "a\n", "a");
+    let a = git_out(repo.path(), &["rev-parse", "HEAD"])
+        .trim()
+        .to_string();
+    wt.branch_from(repo.path(), "theirs", "main").unwrap();
+    // The same change as `a` (rewritten, so another commit), and one more.
+    git(repo.path(), &["cherry-pick", &a]);
+    commit_file(repo.path(), "b.txt", "b\n", "b");
+    let b = git_out(repo.path(), &["rev-parse", "HEAD"])
+        .trim()
+        .to_string();
+    assert_eq!(
+        wt.cherry(repo.path(), "mine", "theirs", None).unwrap(),
+        std::slice::from_ref(&b)
+    );
+    assert!(wt
+        .cherry(repo.path(), "theirs", "mine", None)
+        .unwrap()
+        .is_empty());
+    assert!(wt
+        .cherry(repo.path(), "mine", "mine", None)
+        .unwrap()
+        .is_empty());
+    // With a limit, only the commits after it: past the cherry-pick, `b`
+    // alone has no equivalent on `main`.
+    let picked = git_out(repo.path(), &["rev-parse", "theirs~1"])
+        .trim()
+        .to_string();
+    assert_eq!(
+        wt.cherry(repo.path(), "main", "theirs", None)
+            .unwrap()
+            .len(),
+        2
+    );
+    assert_eq!(
+        wt.cherry(repo.path(), "main", "theirs", Some(&picked))
+            .unwrap(),
+        [b]
+    );
+}
+
+#[test]
+fn rebase_onto_from_replays_only_the_branchs_own_commits_after_a_squash() {
+    let repo = tempfile::tempdir().unwrap();
+    init_stack_repo(repo.path());
+    let wt = GitWorktrees::new(SystemRunner);
+    // Item 1 rewrites `x` twice; item 2, on it, once more.
+    wt.branch_from(repo.path(), "feat/x-1", "main").unwrap();
+    commit_file(repo.path(), "x", "1a\n", "1a");
+    commit_file(repo.path(), "x", "1\n", "1");
+    let one = git_out(repo.path(), &["rev-parse", "HEAD"])
+        .trim()
+        .to_string();
+    wt.branch_from(repo.path(), "feat/x-2", "feat/x-1").unwrap();
+    commit_file(repo.path(), "x", "2\n", "2");
+    // Item 1 is squashed into one commit on main.
+    git(repo.path(), &["switch", "main"]);
+    commit_file(repo.path(), "x", "1\n", "item 1 (#1)");
+    git(repo.path(), &["switch", "feat/x-2"]);
+    let tip = git_out(repo.path(), &["rev-parse", "HEAD"]);
+    // Replaying item 1's own commits again conflicts ...
+    assert_eq!(
+        wt.rebase_onto(repo.path(), "main").unwrap(),
+        RebaseOutcome::Conflict {
+            files: vec!["x".to_string()]
+        }
+    );
+    assert_eq!(git_out(repo.path(), &["rev-parse", "HEAD"]), tip);
+    // ... replaying only item 2's does not.
+    assert_eq!(
+        wt.rebase_onto_from(repo.path(), "main", &one).unwrap(),
+        RebaseOutcome::Rebased
+    );
+    assert_eq!(fs::read_to_string(repo.path().join("x")).unwrap(), "2\n");
+    assert!(wt.is_ancestor(repo.path(), "main", "HEAD").unwrap());
+    assert_eq!(
+        git_out(repo.path(), &["rev-list", "--count", "main..HEAD"]).trim(),
+        "1"
+    );
+    // On it already: nothing to do.
+    assert_eq!(
+        wt.rebase_onto_from(repo.path(), "main", &one).unwrap(),
+        RebaseOutcome::UpToDate
+    );
+    // A conflict is aborted, as `rebase_onto`'s is.
+    let tip = git_out(repo.path(), &["rev-parse", "HEAD"]);
+    git(repo.path(), &["switch", "main"]);
+    commit_file(repo.path(), "x", "m\n", "m");
+    git(repo.path(), &["switch", "feat/x-2"]);
+    assert_eq!(
+        wt.rebase_onto_from(repo.path(), "main", &one).unwrap(),
+        RebaseOutcome::Conflict {
+            files: vec!["x".to_string()]
+        }
+    );
+    let git_dir = repo.path().join(".git");
+    assert!(!git_dir.join("rebase-merge").exists() && !git_dir.join("rebase-apply").exists());
+    assert!(wt.is_clean(repo.path()).unwrap());
+    assert_eq!(git_out(repo.path(), &["rev-parse", "HEAD"]), tip);
+}
+
+#[test]
+fn reflog_holds_tells_whether_a_branch_once_held_a_commit() {
+    let repo = tempfile::tempdir().unwrap();
+    init_stack_repo(repo.path());
+    let wt = GitWorktrees::new(SystemRunner);
+    wt.branch_from(repo.path(), "feat/x-1", "main").unwrap();
+    commit_file(repo.path(), "a.txt", "a\n", "a");
+    commit_file(repo.path(), "b.txt", "b\n", "b");
+    let held = git_out(repo.path(), &["rev-parse", "HEAD"])
+        .trim()
+        .to_string();
+    let earlier = git_out(repo.path(), &["rev-parse", "HEAD~1"])
+        .trim()
+        .to_string();
+    // Rewritten since: the branch no longer contains either commit.
+    git(repo.path(), &["switch", "main"]);
+    commit_file(repo.path(), "m.txt", "m\n", "m");
+    git(repo.path(), &["switch", "feat/x-1"]);
+    git(repo.path(), &["rebase", "main"]);
+    assert!(!wt.is_ancestor(repo.path(), &held, "feat/x-1").unwrap());
+    // Its reflog still shows it held them: the tip itself, or one before.
+    assert!(wt.reflog_holds(repo.path(), "feat/x-1", &held).unwrap());
+    assert!(wt.reflog_holds(repo.path(), "feat/x-1", &earlier).unwrap());
+    // Never held by it: another branch's commit.
+    git(repo.path(), &["switch", "-c", "other", "main"]);
+    commit_file(repo.path(), "o.txt", "o\n", "o");
+    let other = git_out(repo.path(), &["rev-parse", "HEAD"])
+        .trim()
+        .to_string();
+    assert!(!wt.reflog_holds(repo.path(), "feat/x-1", &other).unwrap());
+    assert!(wt.reflog_holds(repo.path(), "-x", &other).is_err());
+}

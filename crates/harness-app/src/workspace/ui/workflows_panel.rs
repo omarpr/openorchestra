@@ -11,7 +11,7 @@ use super::new_task::{checkbox_box, task_input};
 use super::workflows_view::{EntryKind, Selection, WorkflowsView};
 use crate::workspace::workflow_edit::{
     AGENT_CHOICES, EditOp, JOB_CHOICES, Side, TextField, Typed, agent_label, boxes, effort_choices,
-    effort_label, job_label, one_line, takes_lines, typed,
+    effort_label, job_label, one_line, split_choices, split_label, takes_lines, typed,
 };
 
 /// The header's and side panel's text boxes for one of your workflows,
@@ -314,6 +314,9 @@ impl HarnessWorkspace {
                 )
             }));
             let rounds_error = panel.and_then(|p| p.rounds_error.clone());
+            let splits = Choice::list(split_choices(bp, &name).into_iter().map(|(t, on)| {
+                (split_label(t.as_deref()), on, EditOp::Split { stage: name.clone(), target: t })
+            }));
             panel_section("Agent", false, hx)
                 .child(panel_row(
                     "Agent",
@@ -341,6 +344,13 @@ impl HarnessWorkspace {
                         hx,
                         cx,
                     ),
+                    hx,
+                ))
+                // After its approval, the stage's `items` become runs that
+                // start here.
+                .child(panel_row(
+                    "Split into items starting at",
+                    self.panel_picker(view, editable, "split", split_label(st.split.as_deref()), splits, hx, cx),
                     hx,
                 ))
         };

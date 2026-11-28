@@ -249,7 +249,14 @@ impl HarnessWorkspace {
     }
 
     /// Flip one stage's "Ask me before moving on" for the run being started.
+    /// A split stage's is locked on, so it never flips.
     pub(crate) fn toggle_new_task_approval(&mut self, stage: &str, cx: &mut Context<Self>) {
+        if self
+            .new_task_workflow()
+            .is_some_and(|bp| crate::workspace::factory::approval_locked(bp, stage))
+        {
+            return;
+        }
         if let Some(mark) = self
             .new_task
             .as_mut()

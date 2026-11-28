@@ -215,6 +215,7 @@ fn age_key(run: &Run) -> (u64, &str, &str) {
 pub(crate) enum Group {
     NeedsYou,
     Running,
+    Queued,
     Failed,
     Done,
 }
@@ -224,6 +225,7 @@ pub(crate) fn group_header(group: Group, rows: usize) -> String {
     let name = match group {
         Group::NeedsYou => "Needs you",
         Group::Running => "Running",
+        Group::Queued => "Queued",
         Group::Failed => "Failed",
         Group::Done => "Done",
     };
@@ -233,29 +235,177 @@ pub(crate) fn group_header(group: Group, rows: usize) -> String {
 pub(crate) fn group_of(run: &Run) -> Group {
     match run.state {
         RunState::AwaitingApproval { .. } | RunState::NeedsYou { .. } => Group::NeedsYou,
-        // Task 7 gives ideas, queued and held runs their own rows.
-        RunState::Running { .. }
-        | RunState::Split { .. }
-        | RunState::Queued { .. }
-        | RunState::Held { .. } => Group::Running,
+        // An idea and its held items are shown under the item they wait on
+        // ([`grouped`]).
+        RunState::Running { .. } | RunState::Split { .. } | RunState::Held { .. } => Group::Running,
+        RunState::Queued { .. } => Group::Queued,
         RunState::Failed { .. } => Group::Failed,
         RunState::Completed => Group::Done,
     }
 }
 
-/// The non-empty groups in display order, newest run first within each.
-pub(crate) fn grouped(entries: &[BoardEntry]) -> Vec<(Group, Vec<&BoardEntry>)> {
-    [Group::NeedsYou, Group::Running, Group::Failed, Group::Done]
+/// A row of the run list: a run, and for an idea split into items, those
+/// items in plan order, shown under it rather than as rows of their own.
+#[derive(Debug, Clone)]
+pub(crate) struct ListRow<'a> {
+    pub entry: &'a BoardEntry,
+    /// The idea's items, in plan order; empty for any other run.
+    pub items: Vec<&'a BoardEntry>,
+    /// The run the row's group follows: an idea's first item that has not
+    /// completed (as [`super::factory::chain_current`] picks it), else the
+    /// run itself.
+    pub current: &'a BoardEntry,
+}
+
+/// The items of idea `idea` among `entries`, in plan order: none unless it
+/// was split ([`super::factory::idea_was_split`]) or is built. Items of a
+/// split whose save never finished are left over, not the idea's. Not
+/// [`super::factory::chain_member_kept`]: that drops a built idea's items,
+/// which the list shows and Restack works on.
+pub(crate) fn idea_items<'a>(entries: &'a [BoardEntry], idea: &BoardEntry) -> Vec<&'a BoardEntry> {
+    let split = super::factory::idea_was_split(&idea.run) || idea.run.state == RunState::Completed;
+    if idea.run.parent.is_some() || !split {
+        return Vec::new();
+    }
+    let mut items: Vec<&BoardEntry> = entries
+        .iter()
+        .filter(|e| e.task_slug == idea.task_slug && e.run.parent.as_deref() == Some(idea.run.id.as_str()))
+        .collect();
+    items.sort_by_key(|e| e.run.item);
+    items
+}
+
+/// The run list's rows, unsorted: every run but an item whose idea is on
+/// the board (it is under its idea's row, or left over and not listed).
+/// An idea's row follows the run [`super::factory::chain_current`] picks.
+fn list_rows(entries: &[BoardEntry]) -> Vec<ListRow<'_>> {
+    entries
+        .iter()
+        .filter(|e| {
+            !e.run.parent.as_deref().is_some_and(|idea| {
+                entries
+                    .iter()
+                    .any(|i| i.task_slug == e.task_slug && i.run.id == idea)
+            })
+        })
+        .map(|e| {
+            let items = idea_items(entries, e);
+            let current = if items.is_empty() {
+                e
+            } else {
+                let runs: Vec<&Run> = entries
+                    .iter()
+                    .filter(|i| i.task_slug == e.task_slug)
+                    .map(|i| &i.run)
+                    .collect();
+                let current = super::factory::chain_current(&runs, &e.run);
+                items
+                    .iter()
+                    .copied()
+                    .find(|i| std::ptr::eq(&i.run, current))
+                    .unwrap_or(e)
+            };
+            ListRow { entry: e, items, current }
+        })
+        .collect()
+}
+
+/// The non-empty groups in display order, each row in the group of the run
+/// it follows ([`ListRow::current`]): newest first within each, but the
+/// queued in line ([`queue_places`]).
+pub(crate) fn grouped(entries: &[BoardEntry]) -> Vec<(Group, Vec<ListRow<'_>>)> {
+    let places = queue_places(entries);
+    let rows = list_rows(entries);
+    [Group::NeedsYou, Group::Running, Group::Queued, Group::Failed, Group::Done]
         .into_iter()
         .filter_map(|group| {
-            let mut rows: Vec<&BoardEntry> = entries
+            let mut rows: Vec<ListRow> = rows
                 .iter()
-                .filter(|e| group_of(&e.run) == group)
+                .filter(|r| group_of(&r.current.run) == group)
+                .cloned()
                 .collect();
-            rows.sort_by(|a, b| age_key(&b.run).cmp(&age_key(&a.run)));
+            rows.sort_by(|a, b| age_key(&b.entry.run).cmp(&age_key(&a.entry.run)));
+            if group == Group::Queued {
+                // Stable: runs with no place (an archived task's) keep newest
+                // first, after the rest.
+                rows.sort_by_key(|r| places.get(&r.current.run.id).copied().unwrap_or(usize::MAX));
+            }
             (!rows.is_empty()).then_some((group, rows))
         })
         .collect()
+}
+
+/// The newest run among `entries` that waits on you (an item too, not the
+/// idea it is listed under), leaving out an archived task's, which is
+/// history, not work.
+pub(crate) fn newest_waiting(entries: &[BoardEntry]) -> Option<&BoardEntry> {
+    entries
+        .iter()
+        .filter(|e| group_of(&e.run) == Group::NeedsYou && !e.archived)
+        .max_by(|a, b| age_key(&a.run).cmp(&age_key(&b.run)))
+}
+
+/// Each queued run's place in line (from 1), by id, in the order the queue
+/// starts them ([`super::factory_queue::queue_order`]). An archived task's
+/// runs never start, so they have none.
+pub(crate) fn queue_places(entries: &[BoardEntry]) -> HashMap<String, usize> {
+    let runs: Vec<&Run> = entries.iter().filter(|e| !e.archived).map(|e| &e.run).collect();
+    super::factory_queue::queue_order(&runs).into_iter().zip(1..).collect()
+}
+
+/// `1st in line`, `2nd in line`, `11th in line`.
+pub(crate) fn place_text(place: usize) -> String {
+    let suffix = match (place % 100, place % 10) {
+        (11..=13, _) => "th",
+        (_, 1) => "st",
+        (_, 2) => "nd",
+        (_, 3) => "rd",
+        _ => "th",
+    };
+    format!("{place}{suffix} in line")
+}
+
+/// A queued run's words: `queued, 2nd in line`, or `queued` without a
+/// place.
+pub(crate) fn queued_text(place: Option<usize>) -> String {
+    match place {
+        Some(place) => format!("queued, {}", place_text(place)),
+        None => "queued".to_string(),
+    }
+}
+
+/// An item's row under its idea: `<k> · <title> · <state>`, the title the
+/// first line of its request, its state such as `PR #12 ready`, `running
+/// implement`, `held after item 2` or `queued, 1st in line` (at `place`).
+pub(crate) fn item_line(bp: Option<&Blueprint>, run: &Run, place: Option<usize>) -> String {
+    let title = run
+        .request
+        .lines()
+        .map(str::trim)
+        .find(|l| !l.is_empty())
+        .unwrap_or_default();
+    let state = match &run.state {
+        RunState::Running { stage } => format!("running {stage}"),
+        RunState::Queued { .. } => queued_text(place),
+        RunState::NeedsYou { stage, .. } => format!("needs you at {stage}"),
+        RunState::Failed { .. } if run.is_stopped() => "stopped".to_string(),
+        RunState::Failed { stage, .. } => format!("{stage} failed"),
+        RunState::Completed if pr_url(bp, run).is_none() => "done".to_string(),
+        _ => row_line(bp, run, 0),
+    };
+    format!("{} · {title} · {state}", run.item.unwrap_or_default())
+}
+
+/// An idea row's one line: `built in 3 items` once every item is, else
+/// [`row_line`]'s (`split into 3 items`). Any other row's is
+/// [`row_line`]'s.
+pub(crate) fn idea_line(bp: Option<&Blueprint>, row: &ListRow, now_secs: u64) -> String {
+    match &row.entry.run.state {
+        RunState::Completed if !row.items.is_empty() => {
+            format!("built in {} items", row.items.len())
+        }
+        _ => row_line(bp, &row.entry.run, now_secs),
+    }
 }
 
 /// The draft PR's URL, which the handoff attempt records as `pr_url`. Only
@@ -376,7 +526,7 @@ pub(crate) fn row_line(bp: Option<&Blueprint>, run: &Run, now_secs: u64) -> Stri
         RunState::Failed { stage, reason } => format!("{stage} failed: {}", one_line(reason)),
         RunState::Split { items } => format!("split into {items} items"),
         RunState::Queued { .. } => "queued".to_string(),
-        RunState::Held { on } => format!("waiting on item {on}"),
+        RunState::Held { on } => format!("held after item {on}"),
         RunState::Completed => match pr_url(bp, run) {
             Some(url) => {
                 let state = if pr_marked_ready(bp, run) { "ready" } else { "draft" };
@@ -388,6 +538,112 @@ pub(crate) fn row_line(bp: Option<&Blueprint>, run: &Run, now_secs: u64) -> Stri
             None => "answered, no change".to_string(),
         },
     }
+}
+
+/// Restack's tooltip while it cannot run.
+pub(crate) const RESTACK_BUSY_TIP: &str = "A run of this task is running; Restack once it stops";
+
+/// Why Restack cannot run on task `task_slug`'s worktree now: a run of the
+/// task is in `Running` (an item's agent or the app working there). `None`
+/// when it may.
+pub(crate) fn restack_blocked(entries: &[BoardEntry], task_slug: &str) -> Option<&'static str> {
+    entries
+        .iter()
+        .any(|e| e.task_slug == task_slug && matches!(e.run.state, RunState::Running { .. }))
+        .then_some(RESTACK_BUSY_TIP)
+}
+
+/// An item of an idea as Restack sees it, read after its fetch.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct ItemBranch {
+    /// Its place in the plan (from 1).
+    pub k: u32,
+    /// `<task branch>-<k>`.
+    pub branch: String,
+    /// The branch is in the worktree's repository: the item has started.
+    pub exists: bool,
+    /// Its PR merged.
+    pub merged: bool,
+    /// The PR its run opened.
+    pub pr_url: Option<String>,
+    /// Its branch's commit here before Restack moved anything.
+    pub tip: Option<String>,
+    /// Once its PR merged, the PR's head commit as it merged.
+    pub merged_head: Option<String>,
+}
+
+/// What a Restack step rebases an item onto.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum RestackOnto {
+    /// The branch of the item just below.
+    Branch(String),
+    /// The repository's default branch (as fetched): for item 1, and for
+    /// an item whose PR below merged.
+    Default,
+}
+
+/// One item Restack rebases, in order: `branch` (item `k`) onto `onto`,
+/// replaying only its commits that are not in `from` (the item below's
+/// old head: its tip before Restack, or its PR's head once that merged;
+/// `None` for item 1, which replays all of its own), else, when `from` is
+/// not here, not in `below_tip` (the item below's tip before Restack); and
+/// when the PR below it merged, its PR (`retarget`, the URL) pointed at
+/// `onto` too. `merged_below`: the nearest merged PR anywhere below it, as
+/// its head, then (should that not be here) that item's tip before
+/// Restack: past it its remote-only commits are looked for (R17).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct RestackStep {
+    pub k: u32,
+    pub branch: String,
+    pub onto: RestackOnto,
+    pub from: Option<String>,
+    pub below_tip: Option<String>,
+    pub merged_below: Vec<String>,
+    pub retarget: Option<String>,
+}
+
+/// Which items Restack rebases, onto what, in plan order: every item that
+/// has a branch and has not merged, each onto the item just below it, or
+/// the default branch for item 1 and once the PR below merged. An item
+/// whose PR merged is left alone; the item just above it has its PR
+/// pointed at the default branch too. The first item with no branch ends
+/// the plan, as nothing above it has one.
+pub(crate) fn restack_plan(items: &[ItemBranch]) -> Vec<RestackStep> {
+    let mut items: Vec<&ItemBranch> = items.iter().collect();
+    items.sort_by_key(|i| i.k);
+    let mut steps = Vec::new();
+    let mut onto = RestackOnto::Default;
+    let (mut from, mut below_tip, mut merged_below) = (None, None, Vec::new());
+    let mut below_merged = false;
+    for item in items {
+        if item.merged {
+            onto = RestackOnto::Default;
+            // After a squash merge the item below's commits are not on the
+            // default branch as they are: replay only what is above them.
+            from = item.merged_head.clone().or_else(|| item.tip.clone());
+            below_tip = item.tip.clone();
+            merged_below = [item.merged_head.clone(), item.tip.clone()].into_iter().flatten().collect();
+            below_merged = true;
+            continue;
+        }
+        if !item.exists {
+            break;
+        }
+        steps.push(RestackStep {
+            k: item.k,
+            branch: item.branch.clone(),
+            onto: onto.clone(),
+            from: from.clone(),
+            below_tip: below_tip.clone(),
+            merged_below: merged_below.clone(),
+            retarget: item.pr_url.clone().filter(|_| below_merged),
+        });
+        onto = RestackOnto::Branch(item.branch.clone());
+        from = item.tip.clone();
+        below_tip = item.tip.clone();
+        below_merged = false;
+    }
+    steps
 }
 
 /// One declared output of the stage awaiting approval.
@@ -403,6 +659,62 @@ pub(crate) struct ReviewItem {
     /// The value as a path relative to the worktree, when it names an
     /// existing regular file inside it.
     pub path: Option<String>,
+    /// A plan's `coverage`, read ([`coverage_rows`]): shown as a table
+    /// instead of its value.
+    pub coverage: Option<Vec<CoverageRow>>,
+}
+
+/// One requirement of a plan's coverage table: the items that deliver it
+/// (`1, 2`, or `none`), and whether any of them is an item of the plan.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct CoverageRow {
+    pub requirement: String,
+    pub items: String,
+    pub covered: bool,
+}
+
+/// A plan's `coverage` output as table rows, for a plan of `items` items:
+/// a requirement is covered when an item of the plan delivers it, so one
+/// listed with `[]`, or only with numbers past the plan, is not. `None`
+/// when it does not read ([`::factory::parse_coverage`]).
+pub(crate) fn coverage_rows(value: &serde_json::Value, items: usize) -> Option<Vec<CoverageRow>> {
+    let rows = ::factory::parse_coverage(value)?
+        .into_iter()
+        .map(|(requirement, ks)| CoverageRow {
+            covered: ks.iter().any(|&k| k as usize <= items),
+            items: if ks.is_empty() {
+                "none".to_string()
+            } else {
+                ks.iter().map(u32::to_string).collect::<Vec<_>>().join(", ")
+            },
+            requirement,
+        })
+        .collect();
+    Some(rows)
+}
+
+/// A plan's items as a numbered list: each title, its goal and when it is
+/// done, and its files when it names some.
+fn plan_items_markdown(items: &[::factory::PlanItem]) -> String {
+    items
+        .iter()
+        .zip(1..)
+        .map(|(item, k)| {
+            let mut text = format!(
+                "{k}. **{}**\n   {}\n   Done when: {}",
+                markdown_escape(&item.title),
+                markdown_escape(&item.goal),
+                markdown_escape(&item.done_when)
+            );
+            if !item.files.is_empty() {
+                let files: Vec<String> =
+                    item.files.iter().map(|f| format!("`{}`", f.replace('`', "'"))).collect();
+                text.push_str(&format!("\n   Files: {}", files.join(", ")));
+            }
+            text
+        })
+        .collect::<Vec<_>>()
+        .join("\n")
 }
 
 /// What to look at before approving the stage a run is parked at.
@@ -466,6 +778,13 @@ pub(crate) fn review_brief(
         None => "Approve finishes the run".to_string(),
     };
     let questions = declared_open_questions(stage, outputs);
+    // A split stage's plan: its items as a numbered list, its coverage as
+    // a table (each only when it reads).
+    let plan = stage
+        .split
+        .is_some()
+        .then(|| outputs?.get("items").and_then(::factory::parse_items))
+        .flatten();
     let items = stage
         .outputs
         .iter()
@@ -475,14 +794,22 @@ pub(crate) fn review_brief(
             let value = raw
                 .map(::factory::value_text)
                 .filter(|v| !v.trim().is_empty());
-            let markdown = raw.filter(|_| value.is_some()).map(value_markdown);
+            let markdown = match (&plan, field.name.as_str()) {
+                (Some(items), "items") => Some(plan_items_markdown(items)),
+                _ => raw.filter(|_| value.is_some()).map(value_markdown),
+            };
             let path = value.as_deref().and_then(|v| files.get(v.trim()).cloned());
+            let coverage = match (&plan, field.name.as_str(), raw) {
+                (Some(items), "coverage", Some(v)) => coverage_rows(v, items.len()),
+                _ => None,
+            };
             ReviewItem {
                 name: field.name.clone(),
                 description: field.description.clone(),
                 value,
                 markdown,
                 path,
+                coverage,
             }
         })
         .collect();
@@ -651,9 +978,11 @@ pub(crate) fn factory_summary(
         match group_of(run) {
             // An archived task's runs are never moved on again: one left
             // waiting or running when it was archived is history, not work.
-            Group::NeedsYou | Group::Running if e.archived => {}
+            Group::NeedsYou | Group::Running | Group::Queued if e.archived => {}
             Group::NeedsYou => need_you += 1,
-            Group::Running => running += 1,
+            // A queued run counts as running here, as it did before it had
+            // a group of its own.
+            Group::Running | Group::Queued => running += 1,
             Group::Failed => {}
             Group::Done => {
                 let finished = run
@@ -1441,8 +1770,289 @@ pub(crate) mod tests {
         let g = grouped(&entries);
         let order: Vec<Group> = g.iter().map(|(g, _)| *g).collect();
         assert_eq!(order, [Group::NeedsYou, Group::Running, Group::Done]);
-        let running_ids: Vec<&str> = g[1].1.iter().map(|e| e.run.id.as_str()).collect();
+        let running_ids: Vec<&str> = g[1].1.iter().map(|r| r.entry.run.id.as_str()).collect();
         assert_eq!(running_ids, ["r2", "r1"]);
+    }
+
+    /// Item `k` of idea `idea`, titled `Item <k> title`.
+    fn item_run(idea: &str, k: u32, state: RunState) -> Run {
+        let mut r = run(&format!("{idea}-item-{k:02}"), "50", state);
+        r.parent = Some(idea.into());
+        r.item = Some(k);
+        r.request = format!("Item {k} title\n\nGoal: g\nDone when: d");
+        r
+    }
+
+    fn row_ids<'a>(rows: &[ListRow<'a>]) -> Vec<&'a str> {
+        rows.iter().map(|r| r.entry.run.id.as_str()).collect()
+    }
+
+    #[test]
+    fn idea_rows_list_items_in_order() {
+        let bp = Blueprint::builtin();
+        let mut first = item_run("idea", 1, RunState::Completed);
+        first.attempts.push(attempt(
+            "handoff",
+            "1",
+            done("end", &[("pr_url", "https://github.com/o/r/pull/12"), ("pr", "ready")]),
+        ));
+        let entries = vec![
+            entry(item_run("idea", 3, RunState::Held { on: 2 }), false),
+            entry(run("idea", "40", RunState::Split { items: 3 }), false),
+            entry(first, false),
+            entry(item_run("idea", 2, running("implement")), true),
+            entry(run("other", "30", RunState::Completed), true),
+        ];
+        let g = grouped(&entries);
+        // The idea is one row, in its current item's group, with its items
+        // under it in plan order: none is a row of its own.
+        assert_eq!(g.len(), 2);
+        assert_eq!(g[0].0, Group::Running);
+        assert_eq!(row_ids(&g[0].1), ["idea"]);
+        let idea = &g[0].1[0];
+        assert_eq!(idea.current.run.id, "idea-item-02");
+        let lines: Vec<String> = idea
+            .items
+            .iter()
+            .map(|e| item_line(Some(&bp), &e.run, None))
+            .collect();
+        assert_eq!(
+            lines,
+            [
+                "1 · Item 1 title · PR #12 ready",
+                "2 · Item 2 title · running implement",
+                "3 · Item 3 title · held after item 2",
+            ]
+        );
+        assert_eq!(idea_line(Some(&bp), idea, 0), "split into 3 items");
+        assert_eq!((g[1].0, row_ids(&g[1].1)), (Group::Done, vec!["other"]));
+
+        // An idea whose item waits on you is under Needs you; once every
+        // item is built, under Done, and says so.
+        let mut entries = entries;
+        entries[3].run.state = RunState::AwaitingApproval { stage: "implement".into() };
+        assert_eq!(grouped(&entries)[0].0, Group::NeedsYou);
+        for e in entries.iter_mut().filter(|e| e.run.parent.is_some()) {
+            e.run.state = RunState::Completed;
+        }
+        entries[1].run.state = RunState::Completed;
+        let g = grouped(&entries);
+        assert_eq!((g[0].0, row_ids(&g[0].1)), (Group::Done, vec!["idea", "other"]));
+        assert_eq!(idea_line(Some(&bp), &g[0].1[0], 0), "built in 3 items");
+
+        // Items left over from a split that never finished are no rows.
+        let leftover = vec![
+            entry(run("idea", "40", RunState::AwaitingApproval { stage: "plan".into() }), true),
+            entry(item_run("idea", 1, RunState::Queued { since: "1".into() }), false),
+        ];
+        let g = grouped(&leftover);
+        assert_eq!(g.len(), 1);
+        assert_eq!(row_ids(&g[0].1), ["idea"]);
+        assert!(g[0].1[0].items.is_empty());
+    }
+
+    #[test]
+    fn queued_group_shows_place_in_line() {
+        let bp = Blueprint::builtin();
+        let queued = |since: &str| RunState::Queued { since: since.into() };
+        let mut entries = vec![
+            entry(run("late", "3", queued("300")), true),
+            entry(run("early", "2", queued("100")), true),
+            entry(run("go", "1", running("spec")), true),
+            // An idea whose current item waits for a slot is in line at
+            // that item's place.
+            entry(run("idea", "4", RunState::Split { items: 2 }), false),
+            entry(item_run("idea", 1, queued("200")), true),
+            entry(item_run("idea", 2, RunState::Held { on: 1 }), false),
+        ];
+        // An archived task's queued run never starts: it has no place.
+        let mut gone = entry(run("gone", "0", queued("50")), true);
+        gone.archived = true;
+        entries.push(gone);
+        let places = queue_places(&entries);
+        assert_eq!(places.get("early"), Some(&1));
+        assert_eq!(places.get("idea-item-01"), Some(&2));
+        assert_eq!(places.get("late"), Some(&3));
+        assert_eq!(places.get("gone"), None);
+        let g = grouped(&entries);
+        let order: Vec<Group> = g.iter().map(|(g, _)| *g).collect();
+        assert_eq!(order, [Group::Running, Group::Queued]);
+        // In line order, not newest first.
+        assert_eq!(row_ids(&g[1].1), ["early", "idea", "late", "gone"]);
+        assert_eq!(group_header(Group::Queued, 4), "Queued (4)");
+        assert_eq!(queued_text(places.get("early").copied()), "queued, 1st in line");
+        assert_eq!(queued_text(places.get("late").copied()), "queued, 3rd in line");
+        assert_eq!(queued_text(None), "queued");
+        let item = &entries[4].run;
+        assert_eq!(
+            item_line(Some(&bp), item, places.get(&item.id).copied()),
+            "1 · Item 1 title · queued, 2nd in line"
+        );
+        let ordinals: Vec<String> = [1, 2, 3, 4, 11, 12, 13, 21, 22, 101, 111].map(place_text).into();
+        assert_eq!(
+            ordinals,
+            [
+                "1st in line", "2nd in line", "3rd in line", "4th in line", "11th in line",
+                "12th in line", "13th in line", "21st in line", "22nd in line", "101st in line",
+                "111th in line",
+            ]
+        );
+    }
+
+    #[test]
+    fn coverage_rows_flag_uncovered() {
+        let coverage = serde_json::json!([
+            {"requirement": "Export CSV", "items": [1, 2]},
+            {"requirement": "Docs", "items": []},
+            {"requirement": "Undo", "items": ["3"]},
+            {"requirement": "Sync", "items": [9]},
+        ]);
+        let row = |requirement: &str, items: &str, covered: bool| CoverageRow {
+            requirement: requirement.into(),
+            items: items.into(),
+            covered,
+        };
+        // Item 9 of a three-item plan delivers nothing.
+        assert_eq!(
+            coverage_rows(&coverage, 3),
+            Some(vec![
+                row("Export CSV", "1, 2", true),
+                row("Docs", "none", false),
+                row("Undo", "3", true),
+                row("Sync", "9", false),
+            ])
+        );
+        assert_eq!(coverage_rows(&serde_json::json!("not a list"), 3), None);
+
+        // The plan's approval card: the items as a numbered list and the
+        // coverage as its rows; any other stage's outputs stay as they are.
+        let items = r#"[{"title":"Model","goal":"Add the model","done_when":"tests pass","files":["a.rs"]},{"title":"UI","goal":"Show it","done_when":"it shows"}]"#;
+        let coverage = r#"[{"requirement":"Export","items":[1,2]},{"requirement":"Docs","items":[]}]"#;
+        let mut r = run("r", "1", RunState::AwaitingApproval { stage: "plan".into() });
+        r.attempts.push(attempt(
+            "plan",
+            "1",
+            done("implement", &[("items", items), ("coverage", coverage), ("plan_path", "docs/plan.md")]),
+        ));
+        let brief = review_brief(&Blueprint::builtin(), &r, &HashMap::new()).unwrap();
+        let by_name = |n: &str| brief.items.iter().find(|i| i.name == n).unwrap();
+        assert_eq!(
+            by_name("items").markdown.as_deref(),
+            Some("1. **Model**\n   Add the model\n   Done when: tests pass\n   Files: `a.rs`\n2. **UI**\n   Show it\n   Done when: it shows")
+        );
+        assert_eq!(by_name("items").coverage, None);
+        assert_eq!(
+            by_name("coverage").coverage,
+            Some(vec![row("Export", "1, 2", true), row("Docs", "none", false)])
+        );
+        assert_eq!(by_name("plan_path").coverage, None);
+        // A spec's outputs keep their own look.
+        let spec = waiting_spec(&[("spec_path", "s.md")]);
+        let brief = review_brief(&Blueprint::builtin(), &spec, &HashMap::new()).unwrap();
+        assert!(brief.items.iter().all(|i| i.coverage.is_none()));
+    }
+
+    #[test]
+    fn restack_plan_orders_and_retargets_merged() {
+        let item = |k: u32, merged: bool| ItemBranch {
+            k,
+            branch: format!("feat/big-{k}"),
+            exists: true,
+            merged,
+            pr_url: Some(format!("https://github.com/o/r/pull/{k}")),
+            tip: Some(format!("tip{k}")),
+            merged_head: merged.then(|| format!("head{k}")),
+        };
+        // `from`: the commit whose commits are not replayed ("tip<k>" or
+        // "head<k>" of the item below), none for item 1; the item below's
+        // tip as the fallback, and no merged PR below.
+        let step = |k: u32, onto: RestackOnto, from: Option<&str>, retarget: bool| RestackStep {
+            k,
+            branch: format!("feat/big-{k}"),
+            onto,
+            from: from.map(str::to_string),
+            below_tip: (k > 1).then(|| format!("tip{}", k - 1)),
+            merged_below: Vec::new(),
+            retarget: retarget.then(|| format!("https://github.com/o/r/pull/{k}")),
+        };
+        // Above merged item `m`: its head, then its tip.
+        let above = |mut s: RestackStep, m: u32| {
+            s.merged_below = vec![format!("head{m}"), format!("tip{m}")];
+            s
+        };
+        let below = |k: u32| RestackOnto::Branch(format!("feat/big-{k}"));
+        let default = RestackOnto::Default;
+        // In plan order, each onto the one below from its old tip, item 1
+        // onto the default branch; nothing to retarget.
+        assert_eq!(
+            restack_plan(&[item(3, false), item(1, false), item(2, false)]),
+            [
+                step(1, default.clone(), None, false),
+                step(2, below(1), Some("tip1"), false),
+                step(3, below(2), Some("tip2"), false)
+            ]
+        );
+        // Item 1 merged: item 2 goes onto the default branch from the merged
+        // PR's head (a squash leaves item 1's commits behind), and its PR is
+        // pointed there; a merged item is not touched.
+        // Every item above a merged PR looks for remote-only commits past
+        // its head only (R17).
+        assert_eq!(
+            restack_plan(&[item(1, true), item(2, false), item(3, false)]),
+            [
+                above(step(2, default.clone(), Some("head1"), true), 1),
+                above(step(3, below(2), Some("tip2"), false), 1)
+            ]
+        );
+        assert_eq!(
+            restack_plan(&[item(1, true), item(2, true), item(3, false)]),
+            [above(step(3, default.clone(), Some("head2"), true), 2)]
+        );
+        // A merged item in the middle: the one above goes onto the default
+        // branch too, where the merged PR's changes are.
+        assert_eq!(
+            restack_plan(&[item(1, false), item(2, true), item(3, false)]),
+            [
+                step(1, default.clone(), None, false),
+                above(step(3, default.clone(), Some("head2"), true), 2)
+            ]
+        );
+        // A merged PR whose head was not read: the item's own old tip.
+        let mut unread = item(1, true);
+        unread.merged_head = None;
+        let mut expect = step(2, default.clone(), Some("tip1"), true);
+        expect.merged_below = vec!["tip1".to_string()];
+        assert_eq!(restack_plan(&[unread, item(2, false)]), [expect]);
+        // An item with no branch yet (it has not started) ends the plan:
+        // nothing above it has a branch either.
+        let mut unstarted = item(2, false);
+        unstarted.exists = false;
+        assert_eq!(
+            restack_plan(&[item(1, false), unstarted, item(3, false)]),
+            [step(1, default.clone(), None, false)]
+        );
+        // Without a PR there is nothing to retarget.
+        let mut no_pr = item(2, false);
+        no_pr.pr_url = None;
+        assert_eq!(
+            restack_plan(&[item(1, true), no_pr]),
+            [above(step(2, default, Some("head1"), false), 1)]
+        );
+        assert!(restack_plan(&[item(1, true)]).is_empty());
+    }
+
+    #[test]
+    fn restack_waits_while_a_run_of_the_task_runs() {
+        let mut entries = vec![
+            entry(run("idea", "40", RunState::Split { items: 2 }), false),
+            entry(item_run("idea", 1, RunState::Completed), false),
+            entry(item_run("idea", 2, RunState::Queued { since: "1".into() }), true),
+        ];
+        assert_eq!(restack_blocked(&entries, "t"), None);
+        entries[2].run.state = running("implement");
+        assert_eq!(restack_blocked(&entries, "t"), Some(RESTACK_BUSY_TIP));
+        // Another task's running run is no reason.
+        assert_eq!(restack_blocked(&entries, "other"), None);
     }
 
     #[test]

@@ -613,20 +613,22 @@ impl HarnessWorkspace {
     }
 
     /// The workflow step's row per stage: the stage's name, then its "Ask me
-    /// before moving on" tick.
+    /// before moving on" tick. A split stage's (the plan's) is checked and
+    /// disabled: the plan always waits for the owner.
     fn render_new_task_approvals(
         &self,
         hx: &HarnessTheme,
         cx: &mut Context<Self>,
     ) -> impl IntoElement {
-        let rows = self
-            .new_task_workflow()
+        let bp = self.new_task_workflow();
+        let rows = bp
             .map(crate::workspace::factory::approval_rows)
             .unwrap_or_default();
         let marks = self.new_task.as_ref().map(|d| &d.approvals);
         let mut col = div().flex().flex_col().gap_0p5();
         for (i, (stage, _)) in rows.into_iter().enumerate() {
-            let on = marks.and_then(|m| m.get(&stage)).copied().unwrap_or(false);
+            let locked = bp.is_some_and(|bp| crate::workspace::factory::approval_locked(bp, &stage));
+            let on = locked || marks.and_then(|m| m.get(&stage)).copied().unwrap_or(false);
             let name = stage.clone();
             col = col.child(
                 div()
@@ -656,11 +658,16 @@ impl HarnessWorkspace {
                         .items_center()
                         .flex_none()
                         .gap_2()
-                        .cursor_pointer()
-                        .on_click(cx.listener(move |ws, _, _, cx| {
-                            cx.stop_propagation();
-                            ws.toggle_new_task_approval(&name, cx);
-                        }))
+                        .when(locked, |d| {
+                            d.opacity(0.6)
+                                .tooltip(tip("The plan always waits for your approval"))
+                        })
+                        .when(!locked, |d| {
+                            d.cursor_pointer().on_click(cx.listener(move |ws, _, _, cx| {
+                                cx.stop_propagation();
+                                ws.toggle_new_task_approval(&name, cx);
+                            }))
+                        })
                         .child(
                             div()
                                 .text_sm()
