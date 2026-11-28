@@ -70,14 +70,27 @@ impl HarnessWorkspace {
         let boxes = boxes(&edit.bp, stage.as_deref());
         let mut editors = Vec::with_capacity(boxes.len());
         let mut subs = Vec::with_capacity(boxes.len());
+        let mono = crate::theme::theme(cx).font_mono;
+        let viewport_h = f32::from(window.viewport_size().height);
         for (field, text) in boxes {
-            let (multiline, placeholder) = box_look(field);
+            let placeholder = box_placeholder(field);
             let editor = cx.new(|cx| {
-                let mut e = if multiline {
-                    Editor::auto_height(3, 8, window, cx)
-                } else {
-                    Editor::single_line(window, cx)
+                let mut e = match box_lines(field, viewport_h) {
+                    Some((min, max)) => Editor::auto_height(min, max, window, cx),
+                    None => Editor::single_line(window, cx),
                 };
+                // The editor draws in its own font, not its box's.
+                match field {
+                    TextField::Prompt => e.set_text_style_refinement(gpui::TextStyleRefinement {
+                        font_family: Some(mono.into()),
+                        ..Default::default()
+                    }),
+                    TextField::HeaderName => e.set_text_style_refinement(gpui::TextStyleRefinement {
+                        font_size: Some(gpui::rems(1.0).into()),
+                        ..Default::default()
+                    }),
+                    _ => {}
+                }
                 e.set_placeholder_text(placeholder, window, cx);
                 if !text.is_empty() {
                     e.set_text(text, window, cx);
@@ -190,8 +203,8 @@ impl HarnessWorkspace {
     }
 
     /// The side panel: the selected stage's settings, or the workflow's
-    /// own (its name and start stage). Editable on your workflow; values
-    /// only on a built-in.
+    /// own (its name and start stage), in labelled sections. Editable on
+    /// your workflow; values only on a built-in.
     pub(super) fn render_workflow_panel(
         &self,
         view: &WorkflowsView,
@@ -211,7 +224,7 @@ impl HarnessWorkspace {
             Selection::Workflow => None,
         };
         let panel = panel.filter(|p| p.stage.as_deref() == stage.map(|st| st.name.as_str()));
-        let mut col = div().flex().flex_col().gap_3().p_3();
+        let mut col = div().flex().flex_col().gap(px(SECTION_GAP)).p_4();
         let title = match stage {
             Some(st) => format!("STAGE · {}", st.name),
             None => "WORKFLOW".to_string(),
@@ -229,53 +242,58 @@ impl HarnessWorkspace {
                 bp.stages.keys().map(|k| (k.clone(), *k == bp.start, EditOp::Start(k.clone()))),
             );
             return col
-                .child(panel_row(
-                    "Name",
-                    self.panel_text_box(panel, TextField::Name, "Name", bp.name.clone(), None, hx, cx),
-                    hx,
-                ))
-                .child(panel_row(
-                    "Start stage",
-                    self.panel_picker(view, panel.is_some(), "start", bp.start.clone(), start, hx, cx),
-                    hx,
-                ))
+                .child(
+                    panel_section("Basics", true, hx)
+                        .child(panel_row(
+                            "Name",
+                            self.panel_text_box(panel, TextField::Name, "Name", bp.name.clone(), None, hx, cx),
+                            hx,
+                        ))
+                        .child(panel_row(
+                            "Start stage",
+                            self.panel_picker(view, panel.is_some(), "start", bp.start.clone(), start, hx, cx),
+                            hx,
+                        )),
+                )
                 .into_any_element();
         };
         let editable = panel.is_some();
         let foreman = bp.is_foreman(st);
         let name = st.name.clone();
         let error = panel.and_then(|p| p.stage_name_error.clone());
-        col = col.child(panel_row(
-            "Name",
-            self.panel_text_box(panel, TextField::StageName, "Stage name", name.clone(), error, hx, cx),
-            hx,
-        ));
         let worker = Choice::list([
             ("Agent".to_string(), !foreman, EditOp::Worker { stage: name.clone(), worker: Worker::Agent }),
             ("App".to_string(), foreman, EditOp::Worker { stage: name.clone(), worker: Worker::App }),
         ]);
         let worker_label = if foreman { "App" } else { "Agent" };
-        col = col
-            .child(panel_row(
-                "Worker",
-                self.panel_picker(view, editable, "worker", worker_label.into(), worker, hx, cx),
-                hx,
-            ))
-            .child(panel_row(
-                "About",
-                self.panel_text_box(panel, TextField::About, "About", st.about.clone().unwrap_or_default(), None, hx, cx),
-                hx,
-            ));
-        if foreman {
+        col = col.child(
+            panel_section("Basics", true, hx)
+                .child(panel_row(
+                    "Name",
+                    self.panel_text_box(panel, TextField::StageName, "Stage name", name.clone(), error, hx, cx),
+                    hx,
+                ))
+                .child(panel_row(
+                    "Worker",
+                    self.panel_picker(view, editable, "worker", worker_label.into(), worker, hx, cx),
+                    hx,
+                ))
+                .child(panel_row(
+                    "About",
+                    self.panel_text_box(panel, TextField::About, "About", st.about.clone().unwrap_or_default(), None, hx, cx),
+                    hx,
+                )),
+        );
+        let mut work = if foreman {
             let job = st.does.unwrap_or(ForemanJob::Deliver);
             let jobs = Choice::list(JOB_CHOICES.map(|j| {
                 (job_label(j).to_string(), j == job, EditOp::Job { stage: name.clone(), job: j })
             }));
-            col = col.child(panel_row(
+            panel_section("Job", false, hx).child(panel_row(
                 "Job",
                 self.panel_picker(view, editable, "job", job_label(job).into(), jobs, hx, cx),
                 hx,
-            ));
+            ))
         } else {
             let mut agents: Vec<Option<String>> = AGENT_CHOICES.iter().map(|a| a.map(str::to_string)).collect();
             if !agents.contains(&st.agent) {
@@ -296,7 +314,7 @@ impl HarnessWorkspace {
                 )
             }));
             let rounds_error = panel.and_then(|p| p.rounds_error.clone());
-            col = col
+            panel_section("Agent", false, hx)
                 .child(panel_row(
                     "Agent",
                     self.panel_picker(view, editable, "agent", agent_label(st.agent.as_deref()), agent_choices, hx, cx),
@@ -324,12 +342,12 @@ impl HarnessWorkspace {
                         cx,
                     ),
                     hx,
-                ));
-        }
+                ))
+        };
         // Approval, on either worker.
         let on = st.approval;
         let approval_stage = name.clone();
-        col = col.child(
+        work = work.child(
             div()
                 .id("workflows-approval")
                 .role(gpui::Role::CheckBox)
@@ -338,6 +356,7 @@ impl HarnessWorkspace {
                 .flex()
                 .items_center()
                 .gap_2()
+                .h(px(INPUT_H))
                 .text_sm()
                 .text_color(if editable { hx.tx0 } else { hx.tx1 })
                 .when(editable, |d| {
@@ -349,25 +368,27 @@ impl HarnessWorkspace {
                 .child(checkbox_box(on, hx))
                 .child("Ask me before moving on"),
         );
+        col = col.child(work);
         for (side, list, label) in [(Side::Inputs, &st.inputs, "Inputs"), (Side::Outputs, &st.outputs, "Outputs")] {
-            col = col.child(panel_row(label, self.panel_fields(panel, &name, side, list, hx, cx), hx));
+            col = col.child(panel_section(label, false, hx).child(self.panel_fields(panel, &name, side, list, hx, cx)));
         }
         if !foreman {
-            col = col.child(
-                panel_row(
-                    "Prompt",
-                    self.panel_text_box(panel, TextField::Prompt, "Prompt", st.prompt.clone(), None, hx, cx),
-                    hx,
-                )
-                .font_family(hx.font_mono),
-            );
+            col = col.child(panel_section("Prompt", false, hx).child(self.panel_text_box(
+                panel,
+                TextField::Prompt,
+                "Prompt",
+                st.prompt.clone(),
+                None,
+                hx,
+                cx,
+            )));
         }
-        col = col.child(panel_row("Routes", self.panel_routes(view, panel, bp, st, hx, cx), hx));
+        col = col.child(panel_section("Routes", false, hx).child(self.panel_routes(view, panel, bp, st, hx, cx)));
         if editable {
             let stage = name.clone();
             col = col.child(
-                div().pt_1().child(
-                    fv_button("workflows-delete-stage", "Delete stage", false, true, hx)
+                div().pt(px(SECTION_GAP)).border_t_1().border_color(hx.border).child(
+                    panel_button(fv_button("workflows-delete-stage", "Delete stage", false, true, hx))
                         .text_color(hx.red)
                         .tooltip(tip("Delete the stage and every route to it"))
                         .on_click(cx.listener(move |ws, _, window, cx| {
@@ -393,15 +414,14 @@ impl HarnessWorkspace {
         cx: &mut Context<Self>,
     ) -> AnyElement {
         let control = match panel.and_then(|p| p.editor(field)) {
-            Some(editor) => {
-                task_input(label, editor, box_look(field).0, error.as_deref(), hx, cx).into_any_element()
-            }
-            None => panel_value(value, hx),
+            Some(editor) => panel_input(label, editor, field, error.as_deref(), hx, cx).into_any_element(),
+            None if field == TextField::Prompt => panel_value(value, hx).font_family(hx.font_mono).into_any_element(),
+            None => panel_value(value, hx).into_any_element(),
         };
         div()
             .flex()
             .flex_col()
-            .gap_0p5()
+            .gap_1()
             .w_full()
             .child(control)
             .children(error.map(|e| div().text_xs().text_color(hx.red).child(e)))
@@ -422,7 +442,7 @@ impl HarnessWorkspace {
         cx: &mut Context<Self>,
     ) -> AnyElement {
         if !editable {
-            return panel_value(value, hx);
+            return panel_value(value, hx).into_any_element();
         }
         let open = view.picker_open.as_deref() == Some(id);
         let key = id.to_string();
@@ -435,8 +455,8 @@ impl HarnessWorkspace {
             .items_center()
             .gap_1()
             .w_full()
-            .h(px(22.0))
-            .px_1p5()
+            .h(px(INPUT_H))
+            .px(px(INPUT_PX))
             .rounded_md()
             .bg(hx.bg0)
             .border_1()
@@ -472,10 +492,12 @@ impl HarnessWorkspace {
                 .role(gpui::Role::MenuItem)
                 .aria_label(choice.label.clone())
                 .aria_selected(choice.current)
+                .flex()
+                .items_center()
+                .h(px(30.0))
                 .px_2()
-                .py_1()
                 .rounded_md()
-                .text_xs()
+                .text_sm()
                 .text_color(if choice.current { hx.accent } else { hx.tx0 })
                 .cursor_pointer()
                 .hover(|d| d.bg(tint(hx.tx0, 0.08)))
@@ -495,8 +517,8 @@ impl HarnessWorkspace {
         let list = div()
             .id(gpui::SharedString::from(format!("workflows-picker-{id}-list")))
             .mt_1()
-            .min_w(px(160.0))
-            .max_h(px(260.0))
+            .min_w(px(200.0))
+            .max_h(px(320.0))
             .overflow_y_scroll()
             .p(px(4.0))
             .rounded_md()
@@ -520,8 +542,8 @@ impl HarnessWorkspace {
         col.into_any_element()
     }
 
-    /// A stage's inputs or outputs: a name and description per row, with
-    /// remove and add on your workflow.
+    /// A stage's inputs or outputs: per row, a name on one line and its
+    /// description in a box under it, with remove and add on your workflow.
     fn panel_fields(
         &self,
         panel: Option<&Panel>,
@@ -540,12 +562,12 @@ impl HarnessWorkspace {
                 .id(gpui::SharedString::from(format!("workflows-{tag}-{i}")))
                 .flex()
                 .flex_col()
-                .gap_0p5()
+                .gap_1()
                 .w_full();
             let Some(p) = panel else {
                 return row
-                    .child(div().text_xs().font_family(hx.font_mono).text_color(hx.tx0).child(f.name.clone()))
-                    .child(div().text_xs().text_color(hx.tx1).child(f.description.clone()))
+                    .child(div().text_sm().font_family(hx.font_mono).text_color(hx.tx0).child(f.name.clone()))
+                    .child(div().text_sm().text_color(hx.tx1).child(f.description.clone()))
                     .into_any_element();
             };
             let remove = stage.to_string();
@@ -553,12 +575,16 @@ impl HarnessWorkspace {
                 div()
                     .flex()
                     .items_center()
-                    .gap_1()
+                    .gap_1p5()
+                    .w_full()
                     .children(p.editor(TextField::FieldName(side, i)).map(|e| {
-                        div().flex_1().min_w_0().child(task_input("Field name", e, false, None, hx, cx))
+                        div()
+                            .flex_1()
+                            .min_w_0()
+                            .child(panel_input("Field name", e, TextField::FieldName(side, i), None, hx, cx))
                     }))
                     .child(
-                        fv_button(format!("workflows-{tag}-{i}-remove"), "×", false, true, hx)
+                        square_button(fv_button(format!("workflows-{tag}-{i}-remove"), "×", false, true, hx))
                             .aria_label(format!("Remove the {tag} ‘{}’", f.name))
                             .on_click(cx.listener(move |ws, _, window, cx| {
                                 let op = EditOp::RemoveField { stage: remove.clone(), side, index: i };
@@ -568,7 +594,7 @@ impl HarnessWorkspace {
             )
             .children(
                 p.editor(TextField::FieldDescription(side, i))
-                    .map(|e| task_input("Field description", e, false, None, hx, cx)),
+                    .map(|e| panel_input("Field description", e, TextField::FieldDescription(side, i), None, hx, cx)),
             )
             .into_any_element()
         });
@@ -580,26 +606,27 @@ impl HarnessWorkspace {
         div()
             .flex()
             .flex_col()
-            .gap_2()
+            .gap(px(ROW_GAP))
             .w_full()
             .when(list.is_empty() && panel.is_none(), |d| d.child(panel_value(String::new(), hx)))
             .children(rows)
             .when(panel.is_some(), |d| {
                 d.child(
-                    div().child(
-                        fv_button(format!("workflows-add-{tag}"), label, false, true, hx).on_click(cx.listener(
-                            move |ws, _, window, cx| {
+                    div().flex().child(
+                        panel_button(fv_button(format!("workflows-add-{tag}"), label, false, true, hx)).on_click(
+                            cx.listener(move |ws, _, window, cx| {
                                 ws.workflows_click(EditOp::AddField { stage: add.clone(), side }, window, cx)
-                            },
-                        )),
+                            }),
+                        ),
                     ),
                 )
             })
             .into_any_element()
     }
 
-    /// A stage's routes: per row, the stage it goes to and when; Watch CI's
-    /// conditions are fixed (`green`, `red`), so only their targets change.
+    /// A stage's routes, a card each: the stage it goes to, then when;
+    /// Watch CI's conditions are fixed (`green`, `red`), so only their
+    /// targets change.
     fn panel_routes(
         &self,
         view: &WorkflowsView,
@@ -627,27 +654,34 @@ impl HarnessWorkspace {
             }));
             let target = self.panel_picker(view, editable, &format!("route-{i}"), r.stage.clone(), choices, hx, cx);
             let when: AnyElement = match panel.and_then(|p| p.editor(TextField::RouteWhen(i))) {
-                Some(editor) if !fixed => task_input("Condition", editor, false, None, hx, cx).into_any_element(),
-                _ => panel_value(r.when.clone().unwrap_or_else(|| "always".into()), hx),
+                Some(editor) if !fixed => {
+                    panel_input("Condition", editor, TextField::RouteWhen(i), None, hx, cx).into_any_element()
+                }
+                _ => panel_value(r.when.clone().unwrap_or_else(|| "always".into()), hx).into_any_element(),
             };
             let remove = st.name.clone();
             div()
                 .id(gpui::SharedString::from(format!("workflows-route-{i}")))
                 .flex()
                 .flex_col()
-                .gap_0p5()
+                .gap_1()
                 .w_full()
+                .p(px(10.0))
+                .rounded_md()
+                .border_1()
+                .border_color(hx.border)
                 .child(
                     div()
                         .flex()
                         .items_center()
+                        .justify_between()
                         .gap_1()
-                        .child(div().flex_none().text_xs().text_color(hx.tx2).child("to"))
-                        .child(div().flex_1().min_w_0().child(target))
+                        .child(field_label("To", hx))
                         .when(editable && !fixed, |d| {
                             d.child(
                                 fv_button(format!("workflows-route-{i}-remove"), "×", false, true, hx)
                                     .aria_label(format!("Remove the route to {}", r.stage))
+                                    .text_sm()
                                     .on_click(cx.listener(move |ws, _, window, cx| {
                                         let op = EditOp::RemoveRoute { stage: remove.clone(), index: i };
                                         ws.workflows_click(op, window, cx)
@@ -655,28 +689,25 @@ impl HarnessWorkspace {
                             )
                         }),
                 )
-                .child(
-                    div()
-                        .flex()
-                        .items_center()
-                        .gap_1()
-                        .child(div().flex_none().text_xs().text_color(hx.tx2).child("when"))
-                        .child(div().flex_1().min_w_0().child(when)),
-                )
+                .child(target)
+                .child(div().pt_1().child(field_label("When", hx)))
+                .child(when)
         });
         let add = st.name.clone();
         div()
             .flex()
             .flex_col()
-            .gap_2()
+            .gap(px(ROW_GAP))
             .w_full()
             .children(rows)
             .when(editable && !fixed, |d| {
                 d.child(
-                    div().child(
-                        fv_button("workflows-add-route", "+ Route", false, true, hx).on_click(cx.listener(
-                            move |ws, _, window, cx| ws.workflows_click(EditOp::AddRoute { stage: add.clone() }, window, cx),
-                        )),
+                    div().flex().child(
+                        panel_button(fv_button("workflows-add-route", "+ Route", false, true, hx)).on_click(
+                            cx.listener(move |ws, _, window, cx| {
+                                ws.workflows_click(EditOp::AddRoute { stage: add.clone() }, window, cx)
+                            }),
+                        ),
                     ),
                 )
             })
@@ -693,6 +724,47 @@ impl Choice {
     }
 }
 
+/// The height of the side panel's one-line boxes and dropdowns.
+const INPUT_H: f32 = 32.0;
+/// The room either side of the text in a box.
+const INPUT_PX: f32 = 9.0;
+/// The space between the settings of a section.
+const FIELD_GAP: f32 = 14.0;
+/// The space either side of the line between two sections.
+const SECTION_GAP: f32 = 20.0;
+/// The space between the rows of a list (inputs, outputs, routes).
+const ROW_GAP: f32 = 10.0;
+/// The tallest a box of several lines grows before it scrolls; its
+/// editor's own line count decides the height below that.
+const MULTI_MAX_H: f32 = 1600.0;
+
+/// A labelled group of the side panel's settings; a thin line over each
+/// but the first.
+fn panel_section(title: &'static str, first: bool, hx: &HarnessTheme) -> gpui::Div {
+    div()
+        .flex()
+        .flex_col()
+        .gap(px(FIELD_GAP))
+        .w_full()
+        .when(!first, |d| d.pt(px(SECTION_GAP)).border_t_1().border_color(hx.border))
+        .child(
+            div()
+                .text_sm()
+                .font_weight(gpui::FontWeight::SEMIBOLD)
+                .text_color(hx.tx0)
+                .child(title),
+        )
+}
+
+/// A setting's label: small, semibold, muted.
+fn field_label(label: &'static str, hx: &HarnessTheme) -> gpui::Div {
+    div()
+        .text_xs()
+        .font_weight(gpui::FontWeight::SEMIBOLD)
+        .text_color(hx.tx2)
+        .child(label)
+}
+
 /// A setting of the side panel: its label over its control.
 fn panel_row(label: &'static str, control: AnyElement, hx: &HarnessTheme) -> gpui::Div {
     div()
@@ -700,23 +772,80 @@ fn panel_row(label: &'static str, control: AnyElement, hx: &HarnessTheme) -> gpu
         .flex_col()
         .gap_1()
         .w_full()
-        .child(div().text_xs().text_color(hx.tx2).child(label))
+        .child(field_label(label, hx))
         .child(control)
 }
 
 /// A setting's value where it cannot be changed (`—` when unset).
-fn panel_value(value: String, hx: &HarnessTheme) -> AnyElement {
+fn panel_value(value: String, hx: &HarnessTheme) -> gpui::Div {
     let empty = value.trim().is_empty();
     div()
         .text_sm()
         .text_color(if empty { hx.tx2 } else { hx.tx0 })
         .child(if empty { "—".to_string() } else { value })
-        .into_any_element()
 }
 
-/// Whether box `field` takes several lines, and what it says when empty.
-fn box_look(field: TextField) -> (bool, &'static str) {
-    let placeholder = match field {
+/// Box `field` at the side panel's size: one line [`INPUT_H`] tall, or as
+/// many lines as its editor shows ([`box_lines`]). A field's description
+/// wraps over two lines but still holds one (`takes_lines`).
+fn panel_input(
+    label: &'static str,
+    editor: &Entity<Editor>,
+    field: TextField,
+    error: Option<&str>,
+    hx: &HarnessTheme,
+    cx: &App,
+) -> gpui::Stateful<gpui::Div> {
+    let wraps = box_lines(field, 0.0).is_some();
+    let input = task_input(label, editor, wraps, error, hx, cx).px(px(INPUT_PX));
+    if !wraps {
+        return input.h(px(INPUT_H));
+    }
+    let input = input.min_h(px(0.0)).max_h(px(MULTI_MAX_H)).py(px(6.0));
+    if takes_lines(field) {
+        input
+    } else {
+        input.role(gpui::Role::TextInput)
+    }
+}
+
+/// One of the side panel's buttons (`+ Input`, `Delete stage`), at its
+/// text size.
+fn panel_button(button: gpui::Stateful<gpui::Div>) -> gpui::Stateful<gpui::Div> {
+    button.flex().items_center().h(px(28.0)).px_2p5().text_sm()
+}
+
+/// A field row's `×`, as tall as the box beside it.
+fn square_button(button: gpui::Stateful<gpui::Div>) -> gpui::Stateful<gpui::Div> {
+    button
+        .flex()
+        .items_center()
+        .justify_center()
+        .size(px(INPUT_H))
+        .p_0()
+        .text_sm()
+}
+
+/// The lines box `field` shows (at least, at most) when it has several,
+/// in a window `viewport_h` tall; `None` for a one-line box.
+fn box_lines(field: TextField, viewport_h: f32) -> Option<(usize, usize)> {
+    match field {
+        TextField::About => Some((3, 8)),
+        TextField::Prompt => Some((prompt_lines(viewport_h), 60)),
+        TextField::FieldDescription(..) => Some((2, 6)),
+        _ => None,
+    }
+}
+
+/// The lines the Prompt box shows even empty: 12, and more in a tall
+/// window (about a line per 24 px past 760), up to 30.
+fn prompt_lines(viewport_h: f32) -> usize {
+    ((viewport_h - 472.0) / 24.0).floor().clamp(12.0, 30.0) as usize
+}
+
+/// What box `field` says when empty.
+fn box_placeholder(field: TextField) -> &'static str {
+    match field {
         TextField::HeaderName | TextField::Name => "Workflow name",
         TextField::StageName => "stage_name",
         TextField::About => "What the stage does, for people",
@@ -726,6 +855,26 @@ fn box_look(field: TextField) -> (bool, &'static str) {
         TextField::FieldName(..) => "name",
         TextField::FieldDescription(..) => "What it holds",
         TextField::RouteWhen(_) => "Always",
-    };
-    (takes_lines(field), placeholder)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{TextField, box_lines, prompt_lines};
+
+    #[test]
+    fn the_prompt_shows_twelve_lines_and_more_in_a_tall_window() {
+        assert_eq!(prompt_lines(600.0), 12);
+        assert_eq!(prompt_lines(760.0), 12);
+        assert_eq!(prompt_lines(1000.0), 22);
+        assert_eq!(prompt_lines(4000.0), 30);
+    }
+
+    #[test]
+    fn descriptions_wrap_over_two_lines_and_names_hold_one() {
+        use crate::workspace::workflow_edit::Side;
+        assert_eq!(box_lines(TextField::FieldDescription(Side::Inputs, 0), 900.0), Some((2, 6)));
+        assert_eq!(box_lines(TextField::FieldName(Side::Inputs, 0), 900.0), None);
+        assert_eq!(box_lines(TextField::Prompt, 900.0).map(|(min, _)| min), Some(prompt_lines(900.0)));
+    }
 }

@@ -104,6 +104,19 @@ pub(crate) fn graph_geometry(
     width: Pixels,
     label: impl Fn(&Edge) -> Option<String>,
 ) -> GraphGeometry {
+    graph_geometry_floored(l, taken, width, MIN_SCALE, label)
+}
+
+/// [`graph_geometry`], shrinking no further than `min_scale` (at most 1.0)
+/// to fit `width`: the Workflows page keeps its boxes at full size (1.0)
+/// and scrolls instead.
+pub(crate) fn graph_geometry_floored(
+    l: &Layout,
+    taken: &[(String, String)],
+    width: Pixels,
+    min_scale: f32,
+    label: impl Fn(&Edge) -> Option<String>,
+) -> GraphGeometry {
     let cell = |stage: &str| {
         l.nodes
             .iter()
@@ -194,7 +207,8 @@ pub(crate) fn graph_geometry(
     let boxes_bottom = top + rows * BOX_H + (rows - 1.0) * ROW_GAP;
     let natural_w = 2.0 * PAD + columns * BOX_W + (columns - 1.0) * COL_GAP;
     let width = f32::from(width);
-    let s = (width / natural_w).clamp(MIN_SCALE, 1.0);
+    let min_scale = min_scale.min(1.0);
+    let s = (width / natural_w).clamp(min_scale, 1.0);
     let col_gap = if columns > 1.0 && width > natural_w {
         (COL_GAP + (width - natural_w) / (columns - 1.0)).min(COL_GAP * MAX_GAP_STRETCH)
     } else {
@@ -719,6 +733,17 @@ mod tests {
         assert_eq!(first_gap(&g), px(40.0));
         assert!(g.size().width > px(200.0), "it scrolls instead");
         assert!((g.scale() - 0.8).abs() < 1e-6);
+    }
+
+    #[test]
+    fn a_floor_of_1_0_keeps_full_size_boxes_and_scrolls() {
+        let bp = Blueprint::builtin();
+        let g = graph_geometry_floored(&builtin_layout(), &[], px(200.0), 1.0, |e| edge_label(&bp, None, e));
+        assert_eq!(g.boxes[0].1.size.width, px(150.0));
+        assert_eq!(g.boxes[0].1.size.height, px(46.0));
+        assert_eq!(first_gap(&g), px(50.0));
+        assert!(g.size().width > px(200.0), "it scrolls instead");
+        assert!((g.scale() - 1.0).abs() < 1e-6);
     }
 
     #[test]

@@ -11,7 +11,7 @@ use ::factory::{Blueprint, ForemanJob, Layout, layout, reruns_for};
 
 use super::super::*;
 use super::factory_graph::{
-    BoxLook, GraphGeometry, graph_geometry, paint_edges, stage_box, stage_icon, with_loose_stages,
+    BoxLook, GraphGeometry, graph_geometry_floored, paint_edges, stage_box, stage_icon, with_loose_stages,
 };
 use super::factory_view::fv_button;
 use super::new_task::task_input;
@@ -24,14 +24,27 @@ use crate::workspace::workflow_edit::{
 };
 use crate::workspace::workflow_store::{clear_draft, delete, draft_key, duplicate};
 
-/// The workflow list's width, as the Factory view's run list.
-const LIST_W: f32 = 280.0;
+/// The workflow list's width.
+const LIST_W: f32 = 220.0;
 
-/// The space around the graph.
-const GRAPH_PAD: f32 = 10.0;
+/// The space around the graph, and the page's margin either side.
+const GRAPH_PAD: f32 = 16.0;
 
 /// The side panel's width.
-const PANEL_W: f32 = 320.0;
+const PANEL_W: f32 = 400.0;
+
+/// The header's name box and buttons are this tall.
+const HEADER_H: f32 = 34.0;
+
+/// The graph is drawn at full size here, never shrunk: it scrolls
+/// sideways instead (the Factory view's may shrink a little).
+const GRAPH_MIN_SCALE: f32 = 1.0;
+
+/// The graph area's height in a window `viewport_h` tall: at least 260,
+/// two fifths of a taller window.
+pub(crate) fn graph_area_height(viewport_h: f32) -> f32 {
+    (viewport_h * 0.4).max(260.0)
+}
 
 /// What the page has selected in the chosen workflow: the workflow itself
 /// (empty space on the graph) or one of its stages.
@@ -845,7 +858,7 @@ impl HarnessWorkspace {
                     .flex()
                     .flex_none()
                     .items_center()
-                    .h(px(34.0))
+                    .h(px(40.0))
                     .px_3()
                     .text_xs()
                     .font_weight(gpui::FontWeight::SEMIBOLD)
@@ -867,8 +880,8 @@ impl HarnessWorkspace {
             .into_any_element()
     }
 
-    /// One entry's row: a warning icon for a file that did not load, its
-    /// name and a `built-in` tag on one line, its note under them.
+    /// One entry's row: a warning icon for a file that did not load and its
+    /// name on one line, its `built-in` tag and note under them.
     fn render_workflows_row(
         &self,
         view: &WorkflowsView,
@@ -878,6 +891,7 @@ impl HarnessWorkspace {
     ) -> AnyElement {
         let selected = view.chosen == Some(row.index);
         let broken = row.kind == EntryKind::Broken;
+        let builtin = row.kind == EntryKind::Builtin;
         let dirty = selected && view.editing.as_ref().is_some_and(|e| e.dirty);
         let hover = if selected {
             row_hover_bg(hx, true)
@@ -897,8 +911,8 @@ impl HarnessWorkspace {
             .flex()
             .flex_col()
             .flex_none()
-            .gap_0p5()
-            .pl(px(6.0))
+            .gap_1()
+            .pl(px(8.0))
             .pr_2()
             .py(px(8.0))
             .rounded_md()
@@ -943,30 +957,40 @@ impl HarnessWorkspace {
                     )
                     .when(dirty, |d| {
                         d.child(div().flex_none().size(px(6.0)).rounded_full().bg(hx.amber))
-                    })
-                    .when(row.kind == EntryKind::Builtin, |d| {
-                        d.child(
-                            div()
-                                .flex_none()
-                                .px_1p5()
-                                .rounded_full()
-                                .border_1()
-                                .border_color(hx.border2)
-                                .text_xs()
-                                .text_color(hx.tx2)
-                                .child("built-in"),
-                        )
                     }),
             )
-            .children(row.note.map(|note| {
-                div()
-                    .id(gpui::SharedString::from(format!("workflows-row-note-{index}")))
-                    .text_xs()
-                    .text_color(if broken { hx.amber } else { hx.tx2 })
-                    .truncate()
-                    .tooltip(tip(note.clone()))
-                    .child(note)
-            }))
+            .when(builtin || row.note.is_some(), |d| {
+                d.child(
+                    div()
+                        .flex()
+                        .items_center()
+                        .gap_1p5()
+                        .min_w_0()
+                        .text_xs()
+                        .when(builtin, |d| {
+                            d.child(
+                                div()
+                                    .flex_none()
+                                    .px_1p5()
+                                    .rounded_full()
+                                    .border_1()
+                                    .border_color(hx.border2)
+                                    .text_color(hx.tx2)
+                                    .child("built-in"),
+                            )
+                        })
+                        .children(row.note.map(|note| {
+                            div()
+                                .id(gpui::SharedString::from(format!("workflows-row-note-{index}")))
+                                .flex_1()
+                                .min_w_0()
+                                .text_color(if broken { hx.amber } else { hx.tx2 })
+                                .truncate()
+                                .tooltip(tip(note.clone()))
+                                .child(note)
+                        })),
+                )
+            })
             .into_any_element()
     }
 
@@ -1033,10 +1057,12 @@ impl HarnessWorkspace {
                 )
                 .into_any_element();
         };
-        let geom = graph_geometry(&shown.layout, &[], px(self.workflows_graph_width(window)), |edge| {
+        let width = px(self.workflows_graph_width(window));
+        let geom = graph_geometry_floored(&shown.layout, &[], width, GRAPH_MIN_SCALE, |edge| {
             edge_label(bp, None, edge)
         });
-        col = col.child(self.render_workflow_graph(view, bp, shown, &geom, hx, cx));
+        let height = graph_area_height(f32::from(window.viewport_size().height));
+        col = col.child(self.render_workflow_graph(view, bp, shown, &geom, height, hx, cx));
         if view.editing.is_some() {
             col = col.child(
                 div().px(px(GRAPH_PAD)).child(
@@ -1081,36 +1107,40 @@ impl HarnessWorkspace {
             .items_center()
             .gap_2()
             .px(px(GRAPH_PAD))
-            .py_2()
+            .py(px(12.0))
             .border_b_1()
             .border_color(hx.border)
             .child(match view.panel.as_ref().and_then(|p| p.editor(TextField::HeaderName)) {
                 Some(editor) => div()
                     .id("workflows-name")
-                    .w(px(240.0))
+                    .w(px(320.0))
                     .min_w_0()
-                    .child(task_input("Workflow name", editor, false, None, hx, cx))
+                    .child(
+                        task_input("Workflow name", editor, false, None, hx, cx)
+                            .h(px(HEADER_H))
+                            .px(px(10.0)),
+                    )
                     .into_any_element(),
                 None => div()
                     .min_w_0()
                     .truncate()
-                    .text_sm()
+                    .text_base()
                     .font_weight(gpui::FontWeight::SEMIBOLD)
                     .text_color(hx.tx0)
                     .child(name)
                     .into_any_element(),
             })
             .when(dirty, |d| {
-                d.child(div().flex_none().text_xs().text_color(hx.amber).child("unsaved changes"))
+                d.child(div().flex_none().text_sm().text_color(hx.amber).child("unsaved changes"))
             })
             .child(div().flex_1())
             .child(
-                fv_button("workflows-discard", "Discard", false, dirty, hx)
+                header_button(fv_button("workflows-discard", "Discard", false, dirty, hx))
                     .tooltip(tip("Drop the unsaved changes"))
                     .on_click(cx.listener(|ws, _, window, cx| ws.workflows_discard(window, cx))),
             )
             .child(
-                fv_button("workflows-save", "Save", true, can_save, hx)
+                header_button(fv_button("workflows-save", "Save", true, can_save, hx))
                     .on_click(cx.listener(|ws, _, window, cx| ws.workflows_save(false, window, cx))),
             )
             .child(self.render_workflow_menu(view, kind, hx, cx))
@@ -1128,7 +1158,7 @@ impl HarnessWorkspace {
         cx: &mut Context<Self>,
     ) -> AnyElement {
         let open = view.menu_open;
-        let button = fv_button("workflows-menu", "⋯", false, true, hx)
+        let button = header_button(fv_button("workflows-menu", "⋯", false, true, hx))
             .aria_label("More workflow actions")
             .aria_expanded(open)
             .when(open, |d| d.bg(hx.surface2))
@@ -1156,9 +1186,9 @@ impl HarnessWorkspace {
                 .role(gpui::Role::Button)
                 .aria_label(item.label())
                 .px_2()
-                .py_1()
+                .py_1p5()
                 .rounded_md()
-                .text_xs()
+                .text_sm()
                 .text_color(color)
                 .cursor_pointer()
                 .hover(|d| d.bg(tint(hx.tx0, 0.08)))
@@ -1173,7 +1203,7 @@ impl HarnessWorkspace {
         });
         let list = div()
             .mt_1()
-            .min_w(px(120.0))
+            .min_w(px(140.0))
             .p(px(4.0))
             .rounded_md()
             .bg(hx.surface2)
@@ -1208,12 +1238,14 @@ impl HarnessWorkspace {
     /// never reaches it, outlined when selected). Clicking a box selects
     /// its stage, clicking around them the workflow. Scrolls sideways when
     /// it does not fit.
+    #[allow(clippy::too_many_arguments)]
     fn render_workflow_graph(
         &self,
         view: &WorkflowsView,
         bp: &Blueprint,
         shown: &Shown,
         geom: &GraphGeometry,
+        height: f32,
         hx: &HarnessTheme,
         cx: &mut Context<Self>,
     ) -> AnyElement {
@@ -1290,8 +1322,11 @@ impl HarnessWorkspace {
         });
         div()
             .id("workflows-graph")
+            .flex()
             .flex_none()
+            .items_center()
             .w_full()
+            .min_h(px(height))
             .overflow_x_scroll()
             .p(px(GRAPH_PAD))
             .on_click(cx.listener(|ws, _, window, cx| {
@@ -1465,6 +1500,11 @@ impl HarnessWorkspace {
     }
 }
 
+/// One of the header's buttons, as tall as its name box.
+fn header_button(button: gpui::Stateful<gpui::Div>) -> gpui::Stateful<gpui::Div> {
+    button.flex().items_center().h(px(HEADER_H)).px_3().text_sm()
+}
+
 /// The warning icon of a broken row and a problem line.
 const WARNING_ICON: &str = "icons/warning.svg";
 
@@ -1519,6 +1559,13 @@ mod tests {
             replaces_builtin: false,
             label: folder.to_string(),
         }
+    }
+
+    #[test]
+    fn the_graph_area_is_260_tall_and_more_in_a_tall_window() {
+        assert_eq!(graph_area_height(500.0), 260.0);
+        assert_eq!(graph_area_height(650.0), 260.0);
+        assert_eq!(graph_area_height(1000.0), 400.0);
     }
 
     #[test]
