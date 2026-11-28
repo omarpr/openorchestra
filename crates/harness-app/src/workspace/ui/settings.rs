@@ -596,7 +596,7 @@ impl HarnessWorkspace {
                         ),
                 )
                 .child(hint(
-                    "Factory runs beyond this wait in a queue and start, oldest first, as running ones finish. Runs waiting on you don't count.",
+                    "Factory runs beyond this wait in a queue and start, oldest first, as running ones finish. Runs waiting on you or on CI don't count.",
                     hx,
                 ));
         }

@@ -396,16 +396,41 @@ pub(crate) fn item_line(bp: Option<&Blueprint>, run: &Run, place: Option<usize>)
     format!("{} · {title} · {state}", run.item.unwrap_or_default())
 }
 
-/// An idea row's one line: `built in 3 items` once every item is, else
-/// [`row_line`]'s (`split into 3 items`). Any other row's is
+/// An idea row's one line: [`idea_state_text`]'s (`split into 3 items`,
+/// `built in 3 items`), else [`row_line`]'s. Any other row's is
 /// [`row_line`]'s.
 pub(crate) fn idea_line(bp: Option<&Blueprint>, row: &ListRow, now_secs: u64) -> String {
-    match &row.entry.run.state {
-        RunState::Completed if !row.items.is_empty() => {
-            format!("built in {} items", row.items.len())
-        }
-        _ => row_line(bp, &row.entry.run, now_secs),
+    idea_state_text(&row.entry.run, row.items.len())
+        .unwrap_or_else(|| row_line(bp, &row.entry.run, now_secs))
+}
+
+/// An idea's state in words, the same on its list row and in its header:
+/// `split into 3 items` while it builds, `built in 3 items` once every
+/// item is (`items`: how many it has, [`idea_items`]). `None` for any
+/// other run or state: a stopped idea keeps its Failed wording.
+pub(crate) fn idea_state_text(run: &Run, items: usize) -> Option<String> {
+    match &run.state {
+        RunState::Split { items } => Some(format!("split into {items} items")),
+        RunState::Completed if items > 0 => Some(format!("built in {items} items")),
+        _ => None,
     }
+}
+
+/// An idea's header duration (`items`: its items, [`idea_items`]): once
+/// built, `took 1h 5m` from its creation to its last item's finish; else
+/// [`run_duration`]'s, which runs to now while it builds (a split idea
+/// is active). Any other run's is [`run_duration`]'s.
+pub(crate) fn idea_duration(run: &Run, items: &[&Run], now_secs: u64) -> Option<String> {
+    if run.state != RunState::Completed || items.is_empty() {
+        return run_duration(run, now_secs);
+    }
+    let start = run.created_at.trim().parse::<u64>().ok()?;
+    let end = items
+        .iter()
+        .flat_map(|item| &item.attempts)
+        .filter_map(|a| a.finished_at.as_deref()?.trim().parse::<u64>().ok())
+        .max()?;
+    Some(format!("took {}", elapsed_text(end.saturating_sub(start))))
 }
 
 /// The draft PR's URL, which the handoff attempt records as `pr_url`. Only
@@ -567,6 +592,16 @@ pub(crate) fn restack_blocked(
     worktree_busy.then_some(RESTACK_WORKTREE_TIP)
 }
 
+/// An item Restack is asked to restack: its place in the plan (from 1),
+/// the PR its run opened, and the commit its branch was cut from or last
+/// rebased onto (its run's `cut_from`, R29).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct RestackItem {
+    pub k: u32,
+    pub pr_url: Option<String>,
+    pub cut_from: Option<String>,
+}
+
 /// An item of an idea as Restack sees it, read after its fetch.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct ItemBranch {
@@ -580,10 +615,14 @@ pub(crate) struct ItemBranch {
     pub merged: bool,
     /// The PR its run opened.
     pub pr_url: Option<String>,
-    /// Its branch's commit here before Restack moved anything.
+    /// Its branch's commit here before Restack moved anything, even the
+    /// fast-forward of a branch only behind its remote (R23, R25): the
+    /// commit the item above was built on.
     pub tip: Option<String>,
     /// Once its PR merged, the PR's head commit as it merged.
     pub merged_head: Option<String>,
+    /// Its run's `cut_from` ([`RestackItem`]).
+    pub cut_from: Option<String>,
 }
 
 /// What a Restack step rebases an item onto.
@@ -597,23 +636,24 @@ pub(crate) enum RestackOnto {
 }
 
 /// One item Restack rebases, in order: `branch` (item `k`) onto `onto`,
-/// replaying only its commits that are not in `from` (the item below's
-/// old head: its tip before Restack, or its PR's head once that merged;
-/// `None` for item 1, which replays all of its own), else, when `from` is
-/// not here, not in `below_tip` (the item below's tip before Restack); and
-/// when the PR below it merged, its PR (`retarget`, the URL) pointed at
-/// `onto` too. `merged_below`: the nearest merged PR anywhere below it, as
-/// its head, then (should that not be here) that item's tip before
-/// Restack: past it its remote-only commits are looked for (R17).
+/// replaying only its own commits, those past `cut_from` (R29); and when
+/// the PR below it merged, its PR (`retarget`, the URL) pointed at `onto`
+/// too. `merged_below`: the nearest merged PR anywhere below it, as its
+/// head, then (should that not be here) that item's tip before Restack:
+/// past it its remote-only commits are looked for (R17).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct RestackStep {
     pub k: u32,
     pub branch: String,
     pub onto: RestackOnto,
-    pub from: Option<String>,
-    pub below_tip: Option<String>,
     pub merged_below: Vec<String>,
+    pub cut_from: Option<String>,
     pub retarget: Option<String>,
+    /// The branch of the item just below (merged or not; none for item
+    /// 1): its reflog may say where this item left it (R31).
+    pub below: Option<String>,
+    /// When the item just below merged, the head its PR merged at.
+    pub merged_head: Option<String>,
 }
 
 /// Which items Restack rebases, onto what, in plan order: every item that
@@ -627,17 +667,15 @@ pub(crate) fn restack_plan(items: &[ItemBranch]) -> Vec<RestackStep> {
     items.sort_by_key(|i| i.k);
     let mut steps = Vec::new();
     let mut onto = RestackOnto::Default;
-    let (mut from, mut below_tip, mut merged_below) = (None, None, Vec::new());
+    let mut merged_below = Vec::new();
     let mut below_merged = false;
+    let mut below: Option<&ItemBranch> = None;
     for item in items {
         if item.merged {
             onto = RestackOnto::Default;
-            // After a squash merge the item below's commits are not on the
-            // default branch as they are: replay only what is above them.
-            from = item.merged_head.clone().or_else(|| item.tip.clone());
-            below_tip = item.tip.clone();
             merged_below = [item.merged_head.clone(), item.tip.clone()].into_iter().flatten().collect();
             below_merged = true;
+            below = Some(item);
             continue;
         }
         if !item.exists {
@@ -647,15 +685,15 @@ pub(crate) fn restack_plan(items: &[ItemBranch]) -> Vec<RestackStep> {
             k: item.k,
             branch: item.branch.clone(),
             onto: onto.clone(),
-            from: from.clone(),
-            below_tip: below_tip.clone(),
             merged_below: merged_below.clone(),
+            cut_from: item.cut_from.clone(),
             retarget: item.pr_url.clone().filter(|_| below_merged),
+            below: below.map(|b| b.branch.clone()),
+            merged_head: below.filter(|_| below_merged).and_then(|b| b.merged_head.clone()),
         });
         onto = RestackOnto::Branch(item.branch.clone());
-        from = item.tip.clone();
-        below_tip = item.tip.clone();
         below_merged = false;
+        below = Some(item);
     }
     steps
 }
@@ -994,9 +1032,14 @@ pub(crate) fn factory_summary(
             // waiting or running when it was archived is history, not work.
             Group::NeedsYou | Group::Running | Group::Queued if e.archived => {}
             Group::NeedsYou => need_you += 1,
-            // A queued run counts as running here, as it did before it had
-            // a group of its own.
-            Group::Running | Group::Queued => running += 1,
+            // Only a run at work counts, as in the list's Running group: an
+            // item does, its split idea and the items held on it or queued
+            // do not.
+            Group::Running | Group::Queued => {
+                if matches!(run.state, RunState::Running { .. }) {
+                    running += 1;
+                }
+            }
             Group::Failed => {}
             Group::Done => {
                 let finished = run
@@ -1067,11 +1110,20 @@ pub(crate) fn stage_mark(run: &Run, stage: &str) -> StageMark {
     {
         return StageMark::Current(tone);
     }
-    if run.attempts.iter().any(|a| a.stage == stage) {
+    if run.attempts.iter().any(|a| a.stage == stage) || done_in_idea(run, stage) {
         StageMark::Visited
     } else {
         StageMark::NotReached
     }
+}
+
+/// Whether item run `run` has `stage` done in its idea, not by itself: a
+/// stage before its split target, whose outputs it inherited, that it
+/// never ran.
+fn done_in_idea(run: &Run, stage: &str) -> bool {
+    run.item.is_some()
+        && run.inherited.contains_key(stage)
+        && !run.attempts.iter().any(|a| a.stage == stage)
 }
 
 /// Whether `run`'s attempt `index` is finished as far as its tab goes: the
@@ -1154,8 +1206,8 @@ pub(crate) fn stage_attempts(run: &Run, stage: &str) -> usize {
 
 /// A graph box's status line for `stage`: `Done · 55s`, `Done`,
 /// `Running · 5h 24m` (the current attempt's time so far, to `now_secs`),
-/// `Paused`, `Needs approval`, `Needs you`, `Failed`, `Stopped` or
-/// `Not reached`, with ` · N attempts` after it when the run attempted the
+/// `Paused`, `Needs approval`, `Needs you`, `Failed`, `Stopped`, `Done in
+/// the idea` (an item's stage its idea ran) or `Not reached`, with ` · N attempts` after it when the run attempted the
 /// stage more than once.
 pub(crate) fn stage_status(run: &Run, stage: &str, now_secs: u64) -> String {
     let status = match stage_mark(run, stage) {
@@ -1176,6 +1228,7 @@ pub(crate) fn stage_status(run: &Run, stage: &str, now_secs: u64) -> String {
         StageMark::Current(CurrentTone::Failed) if run.is_stopped() => "Stopped".to_string(),
         StageMark::Current(CurrentTone::Failed) => "Failed".to_string(),
         StageMark::NotReached => "Not reached".to_string(),
+        StageMark::Visited if done_in_idea(run, stage) => "Done in the idea".to_string(),
         StageMark::Visited => {
             let took = run
                 .attempts
@@ -1474,16 +1527,31 @@ pub(crate) fn link_opens(url: &str) -> bool {
 
 /// What attempt `index` returned, for the stage record, as markdown: each
 /// output's [`field_markdown`] and the stage it proposed, the question, or
-/// the failure.
-pub(crate) fn result_markdown(run: &Run, index: usize) -> String {
+/// the failure. A split stage's plan (its stage in `bp`, the run's
+/// workflow, has a split) shows its `items` as a numbered list and its
+/// `coverage` as a table, as the approval card does, each when it reads.
+pub(crate) fn result_markdown(bp: Option<&Blueprint>, run: &Run, index: usize) -> String {
     let Some(attempt) = run.attempts.get(index) else {
         return String::new();
     };
     let field = |name: &str, text: &str| field_markdown(name, &serde_json::json!(text));
     match &attempt.result {
         Some(StageResult::Done { next, outputs }) => {
+            let split = bp
+                .and_then(|bp| bp.stage(&attempt.stage))
+                .is_some_and(|s| s.split.is_some());
+            let plan = split
+                .then(|| outputs.get("items").and_then(::factory::parse_items))
+                .flatten();
             let mut fields: Vec<String> = result_order(outputs)
-                .map(|(name, v)| output_markdown(name, v))
+                .map(|(name, v)| match (&plan, name.as_str()) {
+                    (Some(items), "items") => format!("**items**:\n{}", plan_items_markdown(items)),
+                    (Some(items), "coverage") => match coverage_rows(v, items.len()) {
+                        Some(rows) => format!("**coverage**:\n\n{}", coverage_markdown(&rows)),
+                        None => output_markdown(name, v),
+                    },
+                    _ => output_markdown(name, v),
+                })
                 .collect();
             if let Some(next) = next {
                 fields.push(field("next", next));
@@ -1498,6 +1566,21 @@ pub(crate) fn result_markdown(run: &Run, index: usize) -> String {
         Some(StageResult::Fail { reason }) => field("failed", reason),
         None => no_result_text(run, index),
     }
+}
+
+/// A plan's coverage rows as a markdown table, a requirement no item of
+/// the plan delivers flagged `⚠ not covered` (the approval card's table
+/// shows it in the warning colour).
+fn coverage_markdown(rows: &[CoverageRow]) -> String {
+    let mut table = "| Requirement | Items |\n| --- | --- |".to_string();
+    for row in rows {
+        let mut items = markdown_escape(&one_line(&row.items));
+        if !row.covered {
+            items.push_str(" · ⚠ not covered");
+        }
+        table.push_str(&format!("\n| {} | {items} |", markdown_escape(&one_line(&row.requirement))));
+    }
+    table
 }
 
 /// The outputs a Result leads with (a watch's outcome, a review's verdict,
@@ -1698,6 +1781,7 @@ pub(crate) mod tests {
             inherited: Default::default(),
             idea_request: None,
             base: None,
+            cut_from: None,
         }
     }
 
@@ -1967,6 +2051,42 @@ pub(crate) mod tests {
     }
 
     #[test]
+    fn a_plans_result_shows_its_items_and_coverage() {
+        let items = r#"[{"title":"Model","goal":"Add the model","done_when":"tests pass","files":["a.rs"]},{"title":"UI","goal":"Show it","done_when":"it shows"}]"#;
+        let coverage = r#"[{"requirement":"Export | CSV","items":[1,2]},{"requirement":"Docs","items":[]},{"requirement":"Sync","items":[9]}]"#;
+        let mut r = run("r", "1", RunState::Split { items: 2 });
+        r.attempts.push(attempt(
+            "plan",
+            "1",
+            done("implement", &[("items", items), ("coverage", coverage), ("plan_path", "docs/plan.md")]),
+        ));
+        let bp = Blueprint::builtin();
+        assert_eq!(
+            result_markdown(Some(&bp), &r, 0),
+            "**coverage**:\n\n\
+             | Requirement | Items |\n\
+             | --- | --- |\n\
+             | Export \\| CSV | 1, 2 |\n\
+             | Docs | none · ⚠ not covered |\n\
+             | Sync | 9 · ⚠ not covered |\n\n\
+             **items**:\n\
+             1. **Model**\n   Add the model\n   Done when: tests pass\n   Files: `a.rs`\n\
+             2. **UI**\n   Show it\n   Done when: it shows\n\n\
+             **plan_path**: docs/plan.md\n\n\
+             **next**: implement"
+        );
+        // Outputs that do not read keep their own look; so does the same
+        // stage of a workflow with no split, and a run with no workflow.
+        r.attempts[0].result = done("implement", &[("items", "not a list"), ("coverage", coverage)]);
+        assert!(result_markdown(Some(&bp), &r, 0).contains("**items**: not a list"));
+        r.attempts[0].result = done("implement", &[("items", items), ("coverage", coverage)]);
+        assert!(!result_markdown(None, &r, 0).contains("| Requirement |"));
+        let mut plain = bp.clone();
+        plain.stages.get_mut("plan").unwrap().split = None;
+        assert!(!result_markdown(Some(&plain), &r, 0).contains("1. **Model**"));
+    }
+
+    #[test]
     fn restack_plan_orders_and_retargets_merged() {
         let item = |k: u32, merged: bool| ItemBranch {
             k,
@@ -1976,82 +2096,86 @@ pub(crate) mod tests {
             pr_url: Some(format!("https://github.com/o/r/pull/{k}")),
             tip: Some(format!("tip{k}")),
             merged_head: merged.then(|| format!("head{k}")),
+            cut_from: Some(format!("cut{k}")),
         };
-        // `from`: the commit whose commits are not replayed ("tip<k>" or
-        // "head<k>" of the item below), none for item 1; the item below's
-        // tip as the fallback, and no merged PR below.
-        let step = |k: u32, onto: RestackOnto, from: Option<&str>, retarget: bool| RestackStep {
+        // Each item replays from its own cut point, with the branch below
+        // named.
+        let step = |k: u32, onto: RestackOnto, retarget: bool| RestackStep {
             k,
             branch: format!("feat/big-{k}"),
             onto,
-            from: from.map(str::to_string),
-            below_tip: (k > 1).then(|| format!("tip{}", k - 1)),
             merged_below: Vec::new(),
+            cut_from: Some(format!("cut{k}")),
             retarget: retarget.then(|| format!("https://github.com/o/r/pull/{k}")),
+            below: (k > 1).then(|| format!("feat/big-{}", k - 1)),
+            merged_head: None,
         };
-        // Above merged item `m`: its head, then its tip.
+        // Above merged item `m`: its head, then its tip; just above it, its
+        // merged head too.
         let above = |mut s: RestackStep, m: u32| {
             s.merged_below = vec![format!("head{m}"), format!("tip{m}")];
+            if s.k == m + 1 {
+                s.merged_head = Some(format!("head{m}"));
+            }
             s
         };
         let below = |k: u32| RestackOnto::Branch(format!("feat/big-{k}"));
         let default = RestackOnto::Default;
-        // In plan order, each onto the one below from its old tip, item 1
-        // onto the default branch; nothing to retarget.
+        // In plan order, each onto the one below, item 1 onto the default
+        // branch; nothing to retarget.
         assert_eq!(
             restack_plan(&[item(3, false), item(1, false), item(2, false)]),
-            [
-                step(1, default.clone(), None, false),
-                step(2, below(1), Some("tip1"), false),
-                step(3, below(2), Some("tip2"), false)
-            ]
+            [step(1, default.clone(), false), step(2, below(1), false), step(3, below(2), false)]
         );
-        // Item 1 merged: item 2 goes onto the default branch from the merged
-        // PR's head (a squash leaves item 1's commits behind), and its PR is
-        // pointed there; a merged item is not touched.
-        // Every item above a merged PR looks for remote-only commits past
-        // its head only (R17).
+        // Item 1 merged: item 2 goes onto the default branch, and its PR is
+        // pointed there; a merged item is not touched. Every item above a
+        // merged PR looks for remote-only commits past its head only (R17).
         assert_eq!(
             restack_plan(&[item(1, true), item(2, false), item(3, false)]),
-            [
-                above(step(2, default.clone(), Some("head1"), true), 1),
-                above(step(3, below(2), Some("tip2"), false), 1)
-            ]
+            [above(step(2, default.clone(), true), 1), above(step(3, below(2), false), 1)]
         );
         assert_eq!(
             restack_plan(&[item(1, true), item(2, true), item(3, false)]),
-            [above(step(3, default.clone(), Some("head2"), true), 2)]
+            [above(step(3, default.clone(), true), 2)]
         );
         // A merged item in the middle: the one above goes onto the default
         // branch too, where the merged PR's changes are.
         assert_eq!(
             restack_plan(&[item(1, false), item(2, true), item(3, false)]),
-            [
-                step(1, default.clone(), None, false),
-                above(step(3, default.clone(), Some("head2"), true), 2)
-            ]
+            [step(1, default.clone(), false), above(step(3, default.clone(), true), 2)]
         );
-        // A merged PR whose head was not read: the item's own old tip.
+        // A merged PR whose head was not read: its tip alone.
         let mut unread = item(1, true);
         unread.merged_head = None;
-        let mut expect = step(2, default.clone(), Some("tip1"), true);
+        let mut expect = step(2, default.clone(), true);
         expect.merged_below = vec!["tip1".to_string()];
         assert_eq!(restack_plan(&[unread, item(2, false)]), [expect]);
+        // Items not numbered one after another: the branch below is the
+        // one just below in the plan.
+        let mut five = step(5, below(3), false);
+        five.below = Some("feat/big-3".to_string());
+        assert_eq!(restack_plan(&[item(3, false), item(5, false)])[1], five);
         // An item with no branch yet (it has not started) ends the plan:
         // nothing above it has a branch either.
         let mut unstarted = item(2, false);
         unstarted.exists = false;
         assert_eq!(
             restack_plan(&[item(1, false), unstarted, item(3, false)]),
-            [step(1, default.clone(), None, false)]
+            [step(1, default.clone(), false)]
         );
         // Without a PR there is nothing to retarget.
         let mut no_pr = item(2, false);
         no_pr.pr_url = None;
         assert_eq!(
             restack_plan(&[item(1, true), no_pr]),
-            [above(step(2, default, Some("head1"), false), 1)]
+            [above(step(2, default, false), 1)]
         );
+        // A run from before cut points were kept has none.
+        let mut old = item(2, false);
+        old.cut_from = None;
+        let mut expect = step(2, below(1), false);
+        expect.cut_from = None;
+        assert_eq!(restack_plan(&[item(1, false), old])[1], expect);
         assert!(restack_plan(&[item(1, true)]).is_empty());
     }
 
@@ -2384,6 +2508,47 @@ pub(crate) mod tests {
     }
 
     #[test]
+    fn an_ideas_duration_runs_to_its_last_items_finish() {
+        let mut idea = run("i", "1000", RunState::Split { items: 2 });
+        let mut plan = attempt("plan", "1000", done("", &[]));
+        plan.finished_at = Some("1600".into());
+        idea.attempts.push(plan);
+        let item = |id: &str, end: Option<&str>| {
+            let mut r = run(id, "1600", RunState::Completed);
+            let mut a = attempt("implement", "1600", done("", &[]));
+            a.finished_at = end.map(str::to_string);
+            r.attempts.push(a);
+            r
+        };
+        let (one, two) = (item("i-1", Some("2000")), item("i-2", Some("1000000")));
+        let now = 1000 + 2 * 3600;
+        // While it builds: from its creation to now.
+        assert_eq!(idea_duration(&idea, &[&one, &two], now).as_deref(), Some("running for 2h 0m"));
+        // Built: to its last item's finish, not its plan's.
+        idea.state = RunState::Completed;
+        let built = idea_duration(&idea, &[&one, &two], now);
+        assert_eq!(built.as_deref(), Some(format!("took {}", elapsed_text(1_000_000 - 1000)).as_str()));
+        assert_eq!(
+            idea_duration(&idea, &[&one], now).as_deref(),
+            Some("took 16m")
+        );
+        // A stopped idea, or a run with no items, keeps run_duration's.
+        assert_eq!(idea_duration(&idea, &[], now), run_duration(&idea, now));
+        idea.state = RunState::Failed {
+            stage: "plan".into(),
+            reason: "stopped by you".into(),
+        };
+        assert_eq!(idea_duration(&idea, &[&one], now).as_deref(), Some("took 10m"));
+        // States in words: split and built; a stopped idea has none.
+        assert_eq!(idea_state_text(&idea, 2), None);
+        idea.state = RunState::Split { items: 2 };
+        assert_eq!(idea_state_text(&idea, 2).as_deref(), Some("split into 2 items"));
+        idea.state = RunState::Completed;
+        assert_eq!(idea_state_text(&idea, 2).as_deref(), Some("built in 2 items"));
+        assert_eq!(idea_state_text(&idea, 0), None);
+    }
+
+    #[test]
     fn the_old_builtin_name_reads_as_request_to_pr() {
         assert_eq!(workflow_display_name("default"), "Request to PR");
         assert_eq!(workflow_display_name("Request to PR"), "Request to PR");
@@ -2603,6 +2768,21 @@ pub(crate) mod tests {
     }
 
     #[test]
+    fn summary_counts_only_running_runs_as_running() {
+        let now = epoch(2026, 11, 26, 15, 0) as u64;
+        // A split idea, its running item, an item held on it and a queued
+        // run: only the item at work is running, as in the list's Running
+        // group.
+        let entries = [
+            entry(run("idea", "1", RunState::Split { items: 3 }), true),
+            entry(run("idea-1", "1", running("implement")), true),
+            entry(run("idea-2", "1", RunState::Held { on: 1 }), true),
+            entry(run("q", "2", RunState::Queued { since: "1".into() }), true),
+        ];
+        assert_eq!(factory_summary(&entries, now, 0), (0, "1 running".to_string()));
+    }
+
+    #[test]
     fn summary_counts_an_archived_tasks_runs_only_as_done() {
         let now = epoch(2026, 11, 26, 15, 0) as u64;
         // An archived task's runs are history: one left waiting or running
@@ -2720,6 +2900,35 @@ pub(crate) mod tests {
         assert_eq!(progress_label(&bp, &r), "implement · 4 of 5");
         r.state = RunState::Completed;
         assert_eq!(progress_label(&bp, &r), "");
+    }
+
+    #[test]
+    fn an_items_stages_done_in_its_idea_show_as_done() {
+        // Item 2 inherited triage, spec and plan from its idea, and works on
+        // implement.
+        let mut r = run("i-2", "1", running("implement"));
+        r.parent = Some("i".into());
+        r.item = Some(2);
+        for stage in ["triage", "spec", "plan"] {
+            r.inherited.insert(stage.into(), "done".into());
+        }
+        r.attempts.push(attempt("implement", "1", None));
+        for stage in ["triage", "spec", "plan"] {
+            assert_eq!(stage_mark(&r, stage), StageMark::Visited, "{stage}");
+            assert_eq!(stage_status(&r, stage, 5), "Done in the idea", "{stage}");
+        }
+        // The item's own stages keep their marks.
+        assert_eq!(stage_mark(&r, "implement"), StageMark::Current(CurrentTone::Running));
+        assert_eq!(stage_mark(&r, "self_review"), StageMark::NotReached);
+        assert_eq!(stage_status(&r, "self_review", 5), "Not reached");
+        // A stage it ran itself is its own, with its own time.
+        let mut spec = attempt("spec", "1", done("implement", &[]));
+        spec.finished_at = Some("61".into());
+        r.attempts.insert(0, spec);
+        assert_eq!(stage_status(&r, "spec", 5), "Done · 1m");
+        // A run that is not an item has nothing done elsewhere.
+        r.item = None;
+        assert_eq!(stage_mark(&r, "plan"), StageMark::NotReached);
     }
 
     #[test]
@@ -2918,16 +3127,16 @@ pub(crate) mod tests {
             "6",
             Some(StageResult::Done { next: None, outputs: BTreeMap::new() }),
         ));
-        assert_eq!(result_markdown(&r, 0), "**spec_path**: docs/s.md\n\n**next**: implement");
-        assert_eq!(result_markdown(&r, 1), "**question**: Which plan?");
+        assert_eq!(result_markdown(None, &r, 0), "**spec_path**: docs/s.md\n\n**next**: implement");
+        assert_eq!(result_markdown(None, &r, 1), "**question**: Which plan?");
         // Not the newest attempt, so it stopped.
-        assert_eq!(result_markdown(&r, 2), "no result (stopped)");
-        assert_eq!(result_markdown(&r, 3), "**failed**: No repo");
+        assert_eq!(result_markdown(None, &r, 2), "no result (stopped)");
+        assert_eq!(result_markdown(None, &r, 3), "**failed**: No repo");
         assert_eq!(
-            result_markdown(&r, 4),
+            result_markdown(None, &r, 4),
             "**decisions**:\n- Requested: X\n- Assumption: Y\n\n**open_questions**: none"
         );
-        assert_eq!(result_markdown(&r, 5), "done");
+        assert_eq!(result_markdown(None, &r, 5), "done");
     }
 
     #[test]
@@ -3309,7 +3518,7 @@ pub(crate) mod tests {
             }),
         ));
         assert_eq!(
-            result_markdown(&r, 0),
+            result_markdown(None, &r, 0),
             "**outcome**: red\n\n\
              **commit**: abc123\n\n\
              **checks**:\n\
@@ -3321,7 +3530,7 @@ pub(crate) mod tests {
         );
         // implement's `checks` is prose, and stays as it was.
         r.attempts.push(attempt("implement", "2", done("self_review", &[("checks", "cargo test: ok")])));
-        assert_eq!(result_markdown(&r, 1), "**checks**: cargo test: ok\n\n**next**: self_review");
+        assert_eq!(result_markdown(None, &r, 1), "**checks**: cargo test: ok\n\n**next**: self_review");
     }
 
     #[test]
@@ -3365,7 +3574,7 @@ pub(crate) mod tests {
             }),
         ));
         assert_eq!(
-            result_markdown(&r, 0),
+            result_markdown(None, &r, 0),
             "**verdict**: fixes\n\n**findings**:\n- **nit · my\\_mod.rs:4**\n  Typo in \\*Option\\<String\\>\\*. Fix: Use \\`x\\`.\n\n**notes**: none"
         );
         r.attempts.push(attempt(
@@ -3376,7 +3585,7 @@ pub(crate) mod tests {
                 outputs: BTreeMap::from([("findings".to_string(), serde_json::json!([]))]),
             }),
         ));
-        assert_eq!(result_markdown(&r, 1), "**findings**: none");
+        assert_eq!(result_markdown(None, &r, 1), "**findings**: none");
         r.attempts.push(attempt(
             "self_review",
             "3",
@@ -3385,7 +3594,7 @@ pub(crate) mod tests {
                 outputs: BTreeMap::from([("findings".to_string(), serde_json::json!([{"file": "a"}]))]),
             }),
         ));
-        assert!(result_markdown(&r, 2).starts_with("**findings**:\n```json"));
+        assert!(result_markdown(None, &r, 2).starts_with("**findings**:\n```json"));
 
         // code_review_fixes's input is the review's outputs, handed on: the
         // Inputs tab lists the findings as the Result tab does.
@@ -3398,7 +3607,7 @@ pub(crate) mod tests {
         r.attempts.push(fix);
         assert_eq!(
             inputs_markdown(&r, 3),
-            format!("**self_review**\n\n{}", result_markdown(&r, 0))
+            format!("**self_review**\n\n{}", result_markdown(None, &r, 0))
         );
     }
 }

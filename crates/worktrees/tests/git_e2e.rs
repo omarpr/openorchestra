@@ -1233,3 +1233,247 @@ fn reflog_holds_tells_whether_a_branch_once_held_a_commit() {
     assert!(!wt.reflog_holds(repo.path(), "feat/x-1", &other).unwrap());
     assert!(wt.reflog_holds(repo.path(), "-x", &other).is_err());
 }
+
+#[test]
+fn fast_forward_moves_a_branch_only_when_it_is_strictly_behind() {
+    let repo = tempfile::tempdir().unwrap();
+    init_stack_repo(repo.path());
+    let wt = GitWorktrees::new(SystemRunner);
+    let rev = |r: &str| git_out(repo.path(), &["rev-parse", r]).trim().to_string();
+    // `ahead` is `behind` plus a commit; the worktree is on main.
+    git(repo.path(), &["branch", "behind"]);
+    git(repo.path(), &["switch", "-c", "ahead"]);
+    commit_file(repo.path(), "a.txt", "a\n", "a");
+    git(repo.path(), &["switch", "main"]);
+    let ahead = rev("ahead");
+    // Not checked out: the branch moves; the worktree stays where it is.
+    assert!(wt.fast_forward(repo.path(), "behind", &ahead).unwrap());
+    assert_eq!(rev("behind"), ahead);
+    assert_eq!(wt.current_branch(repo.path()).unwrap(), "main");
+    assert!(wt.is_clean(repo.path()).unwrap());
+    // At `to` already, or ahead of it: nothing moves.
+    assert!(!wt.fast_forward(repo.path(), "behind", &ahead).unwrap());
+    assert!(!wt.fast_forward(repo.path(), "ahead", "main").unwrap());
+    assert_eq!(rev("ahead"), ahead);
+    // Checked out here: the worktree comes along, clean.
+    git(repo.path(), &["branch", "-f", "behind", "main"]);
+    git(repo.path(), &["switch", "behind"]);
+    assert!(wt.fast_forward(repo.path(), "behind", "ahead").unwrap());
+    assert_eq!(rev("HEAD"), ahead);
+    assert_eq!(
+        fs::read_to_string(repo.path().join("a.txt")).unwrap(),
+        "a\n"
+    );
+    assert!(wt.is_clean(repo.path()).unwrap());
+    // Diverged: a commit of its own that `to` lacks; nothing moves.
+    git(repo.path(), &["switch", "-c", "mine", "main"]);
+    commit_file(repo.path(), "m.txt", "m\n", "m");
+    let mine = rev("mine");
+    assert!(!wt.fast_forward(repo.path(), "mine", &ahead).unwrap());
+    assert_eq!(rev("mine"), mine);
+    // A branch or a commit that is not here: nothing to do.
+    assert!(!wt.fast_forward(repo.path(), "nope", &ahead).unwrap());
+    assert!(!wt
+        .fast_forward(repo.path(), "mine", "refs/heads/nope")
+        .unwrap());
+    // Checked out in another worktree: git refuses, and it stays.
+    git(repo.path(), &["switch", "main"]);
+    git(repo.path(), &["branch", "-f", "behind", "main"]);
+    let other = tempfile::tempdir().unwrap();
+    let other_path = other.path().join("o");
+    git(
+        repo.path(),
+        &["worktree", "add", other_path.to_str().unwrap(), "behind"],
+    );
+    assert!(wt.fast_forward(repo.path(), "behind", &ahead).is_err());
+    assert_eq!(rev("behind"), rev("main"));
+    assert!(wt.fast_forward(repo.path(), "-x", &ahead).is_err());
+}
+
+/// A runner that, just before the first command that moves a branch
+/// (`update-ref`, `branch -f`), puts a commit on `branch` from elsewhere:
+/// another process moving it between a check and the update.
+struct LateCommit {
+    repo: std::path::PathBuf,
+    branch: String,
+    fired: std::sync::atomic::AtomicBool,
+}
+
+impl worktrees::CommandRunner for LateCommit {
+    fn run(
+        &self,
+        cwd: Option<&Path>,
+        program: &str,
+        args: &[&str],
+    ) -> std::io::Result<worktrees::CommandOutput> {
+        let moves = args.first() == Some(&"update-ref")
+            || (args.first() == Some(&"branch") && args.get(1) == Some(&"-f"));
+        if moves && !self.fired.swap(true, std::sync::atomic::Ordering::SeqCst) {
+            let full = format!("refs/heads/{}", self.branch);
+            let tip = git_out(&self.repo, &["rev-parse", &full])
+                .trim()
+                .to_string();
+            let tree = format!("{tip}^{{tree}}");
+            let late = Command::new("git")
+                .args(["commit-tree", &tree, "-p", &tip, "-m", "late"])
+                .current_dir(&self.repo)
+                .env("GIT_AUTHOR_NAME", "t")
+                .env("GIT_AUTHOR_EMAIL", "t@e")
+                .env("GIT_COMMITTER_NAME", "t")
+                .env("GIT_COMMITTER_EMAIL", "t@e")
+                .output()
+                .expect("spawn git");
+            let late = String::from_utf8_lossy(&late.stdout).trim().to_string();
+            git(&self.repo, &["update-ref", &full, &late]);
+        }
+        SystemRunner.run(cwd, program, args)
+    }
+}
+
+#[test]
+fn fast_forward_never_overwrites_a_commit_made_after_its_check() {
+    let repo = tempfile::tempdir().unwrap();
+    init_stack_repo(repo.path());
+    let rev = |r: &str| git_out(repo.path(), &["rev-parse", r]).trim().to_string();
+    git(repo.path(), &["branch", "behind"]);
+    git(repo.path(), &["switch", "-c", "ahead"]);
+    commit_file(repo.path(), "a.txt", "a\n", "a");
+    git(repo.path(), &["switch", "main"]);
+    let wt = GitWorktrees::new(LateCommit {
+        repo: repo.path().to_path_buf(),
+        branch: "behind".into(),
+        fired: Default::default(),
+    });
+    // `behind` gains a commit between the check and the update: the
+    // update refuses, and the commit stays.
+    let ahead = rev("ahead");
+    assert!(wt.fast_forward(repo.path(), "behind", &ahead).is_err());
+    let behind = rev("behind");
+    assert_ne!(behind, ahead);
+    assert_eq!(
+        git_out(repo.path(), &["log", "-1", "--format=%s", "behind"]).trim(),
+        "late"
+    );
+}
+
+#[test]
+fn fast_forward_leaves_a_branch_another_worktree_is_rebasing() {
+    for backend in ["--merge", "--apply"] {
+        let repo = tempfile::tempdir().unwrap();
+        init_stack_repo(repo.path());
+        let wt = GitWorktrees::new(SystemRunner);
+        let rev = |r: &str| git_out(repo.path(), &["rev-parse", r]).trim().to_string();
+        // `b` writes f one way, main another; `ahead` is `b` plus a commit.
+        git(repo.path(), &["switch", "-c", "b"]);
+        commit_file(repo.path(), "f.txt", "b\n", "b");
+        git(repo.path(), &["switch", "-c", "ahead"]);
+        commit_file(repo.path(), "a.txt", "a\n", "a");
+        git(repo.path(), &["switch", "main"]);
+        commit_file(repo.path(), "f.txt", "main\n", "main");
+        // Another worktree rebases `b` onto main and stops at the conflict:
+        // it is detached there, the branch named only by the rebase.
+        let other = tempfile::tempdir().unwrap();
+        let w = other.path().join("w");
+        git(repo.path(), &["worktree", "add", w.to_str().unwrap(), "b"]);
+        let stopped = Command::new("git")
+            .args(["rebase", backend, "main"])
+            .current_dir(&w)
+            .env("GIT_AUTHOR_NAME", "t")
+            .env("GIT_AUTHOR_EMAIL", "t@e")
+            .env("GIT_COMMITTER_NAME", "t")
+            .env("GIT_COMMITTER_EMAIL", "t@e")
+            .output()
+            .unwrap();
+        assert!(!stopped.status.success(), "{backend}: the rebase stops");
+        assert_eq!(wt.current_branch(&w).unwrap(), "HEAD", "{backend}");
+        let b = rev("b");
+        assert!(
+            wt.fast_forward(repo.path(), "b", "ahead").is_err(),
+            "{backend}"
+        );
+        assert_eq!(rev("b"), b, "{backend}");
+    }
+}
+
+#[test]
+fn fork_point_finds_where_a_branch_left_a_rewritten_one() {
+    let repo = tempfile::tempdir().unwrap();
+    init_stack_repo(repo.path());
+    let wt = GitWorktrees::new(SystemRunner);
+    let rev = |r: &str| git_out(repo.path(), &["rev-parse", r]).trim().to_string();
+    // `above` is cut from `below`'s second commit, then `below`'s second
+    // commit is amended: `above` no longer sits on `below`.
+    git(repo.path(), &["switch", "-c", "below"]);
+    commit_file(repo.path(), "a.txt", "a\n", "a");
+    commit_file(repo.path(), "b.txt", "b\n", "b");
+    let old = rev("below");
+    git(repo.path(), &["switch", "-c", "above"]);
+    commit_file(repo.path(), "c.txt", "c\n", "c");
+    git(repo.path(), &["switch", "below"]);
+    commit_file(repo.path(), "b.txt", "b2\n", "b2");
+    git(repo.path(), &["commit", "-q", "--amend", "-m", "b amended"]);
+    git(repo.path(), &["switch", "above"]);
+    assert!(!wt.is_ancestor(repo.path(), "below", "above").unwrap());
+    // Its reflog still says where `above` left it.
+    assert_eq!(
+        wt.fork_point(repo.path(), "below", "above").unwrap(),
+        Some(old)
+    );
+    // A branch `above` never left: an unrelated history.
+    git(repo.path(), &["switch", "--orphan", "lone"]);
+    commit_file(repo.path(), "l.txt", "l\n", "l");
+    git(repo.path(), &["switch", "above"]);
+    assert_eq!(wt.fork_point(repo.path(), "lone", "above").unwrap(), None);
+    // A branch that is not here; a name like an option.
+    assert_eq!(wt.fork_point(repo.path(), "gone", "above").unwrap(), None);
+    assert!(wt.fork_point(repo.path(), "-x", "above").is_err());
+}
+
+#[test]
+fn has_merge_between_finds_a_merge_in_a_range_only() {
+    let repo = tempfile::tempdir().unwrap();
+    init_stack_repo(repo.path());
+    let wt = GitWorktrees::new(SystemRunner);
+    let rev = |r: &str| git_out(repo.path(), &["rev-parse", r]).trim().to_string();
+    let base = rev("main");
+    git(repo.path(), &["switch", "-c", "side"]);
+    commit_file(repo.path(), "s.txt", "s\n", "s");
+    git(repo.path(), &["switch", "-c", "b", "main"]);
+    commit_file(repo.path(), "b.txt", "b\n", "b");
+    // A straight line: no merge.
+    assert!(!wt.has_merge_between(repo.path(), &base, "b").unwrap());
+    git(
+        repo.path(),
+        &["merge", "-q", "--no-edit", "--no-ff", "side"],
+    );
+    let merged = rev("b");
+    // The merge is in the range from `base` ...
+    assert!(wt.has_merge_between(repo.path(), &base, "b").unwrap());
+    // ... and not in one that starts at it.
+    commit_file(repo.path(), "c.txt", "c\n", "c");
+    assert!(!wt.has_merge_between(repo.path(), &merged, "b").unwrap());
+    assert!(wt.has_merge_between(repo.path(), "-x", "b").is_err());
+}
+
+#[test]
+fn reflog_has_entry_tells_a_tip_the_branch_held_from_an_older_commit() {
+    let repo = tempfile::tempdir().unwrap();
+    init_stack_repo(repo.path());
+    let wt = GitWorktrees::new(SystemRunner);
+    let rev = |r: &str| git_out(repo.path(), &["rev-parse", r]).trim().to_string();
+    let base = rev("main");
+    git(repo.path(), &["switch", "-c", "other"]);
+    commit_file(repo.path(), "a.txt", "a\n", "a");
+    commit_file(repo.path(), "b.txt", "b\n", "b");
+    let (a, b) = (rev("other~1"), rev("other"));
+    // `main` is fast-forwarded to `other`'s tip and reset back.
+    git(repo.path(), &["switch", "main"]);
+    git(repo.path(), &["merge", "-q", "--ff-only", "other"]);
+    git(repo.path(), &["reset", "-q", "--hard", &base]);
+    // The tip it held is an entry; the commit under it only an ancestor
+    // of one (which `reflog_holds` counts).
+    assert!(wt.reflog_has_entry(repo.path(), "main", &b).unwrap());
+    assert!(!wt.reflog_has_entry(repo.path(), "main", &a).unwrap());
+    assert!(wt.reflog_holds(repo.path(), "main", &a).unwrap());
+    assert!(wt.reflog_has_entry(repo.path(), "-x", &b).is_err());
+}

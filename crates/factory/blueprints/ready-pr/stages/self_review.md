@@ -11,6 +11,7 @@ you change no code.
    refs/remotes/origin/HEAD` or `git remote show origin`). For example
    `git diff $(git merge-base HEAD origin/HEAD)`.
    When a `base` input is present, look at the change against it instead, for example `git diff $(git merge-base HEAD <base>)`, so the review sees only this item's change.
+   With an `item` input, item 1's pull request also carries the spec and plan documents committed before the split: they are expected, and they are not findings.
 3. Check, in this order:
    - Check that the change does what the original request asked, not only what the spec says.
      With an `item` input, the original request is the item's text.

@@ -295,6 +295,7 @@ fn tab_panel(
 /// `None` when there is no such attempt.
 fn part_text(
     tasks_root: &std::path::Path,
+    bp: Option<&Blueprint>,
     e: &BoardEntry,
     index: usize,
     part: Expand,
@@ -303,7 +304,7 @@ fn part_text(
     Some(match part {
         Expand::Prompt => kept_prompt(&::factory::runs_dir(tasks_root, &e.task_slug), &e.run.id, a),
         Expand::Inputs => inputs_markdown(&e.run, index),
-        Expand::Result => result_markdown(&e.run, index),
+        Expand::Result => result_markdown(bp, &e.run, index),
     })
 }
 
@@ -313,6 +314,7 @@ fn part_text(
 fn part_content(
     markdown: &Entity<markdown::Markdown>,
     part: Expand,
+    bp: Option<&Blueprint>,
     run: &::factory::Run,
     index: usize,
     hx: &HarnessTheme,
@@ -325,7 +327,7 @@ fn part_content(
             inputs_text(&run.attempts[index])
         }
         Expand::Result => {
-            refresh_markdown(markdown, &result_markdown(run, index), cx);
+            refresh_markdown(markdown, &result_markdown(bp, run, index), cx);
             result_text(run, index)
         }
     };
@@ -604,7 +606,8 @@ impl HarnessWorkspace {
             });
         let (panel, copy) = match selected {
             Some((part, markdown)) => {
-                let (content, raw) = part_content(markdown, *part, run, index, hx, cx);
+                let bp = self.factory_entry_blueprint(e);
+                let (content, raw) = part_content(markdown, *part, bp, run, index, hx, cx);
                 let copy = copy_button(id("copy"), raw, hx, cx);
                 // Keyed on the text's entity, made afresh for each tab picked,
                 // so a new tab or run does not open at the old one's scroll.
@@ -1111,7 +1114,7 @@ impl HarnessWorkspace {
                     .chosen
                     .as_deref()
                     .and_then(|id| board_entry(&self.factory_board, id))
-                    .and_then(|e| part_text(&tasks_root, e, index, part))
+                    .and_then(|e| part_text(&tasks_root, self.factory_entry_blueprint(e), e, index, part))
                 else {
                     return;
                 };
@@ -1171,7 +1174,7 @@ impl HarnessWorkspace {
             return;
         };
         let Some(text) = board_entry(&self.factory_board, &key.0)
-            .and_then(|e| part_text(&tasks_root, e, index, part))
+            .and_then(|e| part_text(&tasks_root, self.factory_entry_blueprint(e), e, index, part))
         else {
             return;
         };

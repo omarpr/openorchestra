@@ -228,6 +228,7 @@ mod tests {
             inherited: Default::default(),
             idea_request: None,
             base: None,
+            cut_from: None,
         }
     }
 

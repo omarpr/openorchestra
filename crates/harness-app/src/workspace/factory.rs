@@ -15,7 +15,7 @@ use super::factory_ci::{
     pr_stacked, stacked_decision,
 };
 use super::factory_board::{
-    AgentWatch, ItemBranch, RestackOnto, RestackStep, attempt_tab_finished, has_open_questions,
+    AgentWatch, ItemBranch, RestackItem, RestackOnto, RestackStep, attempt_tab_finished, has_open_questions,
     restack_plan, stage_tab_title,
 };
 use super::factory_queue::{cap_full, queue_next, CapRun};
@@ -1377,6 +1377,15 @@ pub(crate) fn base_ref(item: Option<u32>, task_branch: &str, default_ref: &str) 
     }
 }
 
+/// What `sync_base` replays an item's own commits from (its `cut`): for
+/// item 2 and up, the run's cut point `cut_from` and the branch below,
+/// `onto`. Item 1 (and a run that is not an item) replays everything its
+/// base lacks, the idea's spec and plan included (R30): `None`, as for a
+/// run with no cut point.
+pub(crate) fn sync_cut<'a>(item: Option<u32>, cut_from: Option<&'a str>, onto: &'a str) -> Option<(&'a str, &'a str)> {
+    cut_from.filter(|_| item.is_some_and(|k| k > 1)).map(|c| (c, onto))
+}
+
 /// Where an item's PR sits in its stack, for its body: part `k` of `n` of
 /// the idea named `idea`, over the PR `below` (none for item 1), built to
 /// the plan document at `plan_path`.
@@ -1518,7 +1527,7 @@ pub(crate) fn chain_member_kept(run: &Run, runs: &[Run]) -> bool {
 
 /// Repair, on load, a chain whose last transition was only half saved:
 /// a completed item whose next is still held on it releases that one
-/// ([`::factory::chain_release`]), and an idea every item of which
+/// ([`::factory::chain_advance`]), and an idea every item of which
 /// completed is `Completed`. `items` may hold other ideas'. Whether
 /// anything changed.
 pub(crate) fn repair_chain(idea: &mut Run, items: &mut [Run], now: &str) -> bool {
@@ -1533,12 +1542,7 @@ pub(crate) fn repair_chain(idea: &mut Run, items: &mut [Run], now: &str) -> bool
         .filter_map(|r| r.item)
         .collect();
     for k in done {
-        if let Some(next) = ::factory::chain_release(items, &idea.id, k)
-            && let Some(run) = items.iter_mut().find(|r| r.id == next)
-        {
-            run.state = RunState::Queued {
-                since: now.to_string(),
-            };
+        if ::factory::chain_advance(items, &idea.id, k, now).is_some() {
             changed = true;
         }
     }
@@ -1759,24 +1763,29 @@ fn git_note(e: &worktrees::GitError) -> String {
 }
 
 /// Put the worktree at `dir` on item branch `branch` before the item's
-/// stage starts. Already on it: nothing to do (its own work in progress
-/// stays). Otherwise the tree must be clean ([`DIRTY_TREE_NOTE`]), and the
-/// branch is cut from `from` (the branch below), or switched to when it
-/// already exists on top of `from`. `Err` is the note the item fails with;
-/// the worktree is left as it was.
+/// stage starts, and say where the item's own commits start: its cut
+/// point (R29), the head of `from` it sits on. Already on it: nothing to
+/// do (its own work in progress stays), and the cut point is `from`'s
+/// head while the branch holds it, else unknown (`None`, the run keeps
+/// its own). Otherwise the tree must be clean ([`DIRTY_TREE_NOTE`]), and
+/// the branch is cut from `from` (the branch below), or switched to when
+/// it already exists on top of `from`: either way `from`'s head is where
+/// it left it. `Err` is the note the item fails with; the worktree is
+/// left as it was.
 pub(crate) fn prepare_item_branch<R: worktrees::CommandRunner>(
     git: &GitWorktrees<R>,
     dir: &Path,
     branch: &str,
     from: &str,
-) -> Result<(), String> {
+) -> Result<Option<String>, String> {
     // The factory's own stage files are never the agent's changes.
     if let Err(e) = git.exclude_locally(dir, &[".harness/"]) {
         log::warn!("could not exclude .harness/ in {}: {e}", dir.display());
     }
+    let from_head = git.commit_of(dir, &format!("refs/heads/{from}"));
     let current = git.current_branch(dir).map_err(|e| git_note(&e))?;
     if current == branch {
-        return Ok(());
+        return Ok(from_head.filter(|h| git.is_ancestor(dir, h, "HEAD").unwrap_or(false)));
     }
     if !git.is_clean(dir).map_err(|e| git_note(&e))? {
         return Err(DIRTY_TREE_NOTE.to_string());
@@ -1786,7 +1795,8 @@ pub(crate) fn prepare_item_branch<R: worktrees::CommandRunner>(
             "the branch \u{2018}{from}\u{2019} is gone, so \u{2018}{branch}\u{2019} cannot be cut from it"
         ));
     }
-    git.branch_from(dir, branch, from).map_err(|e| git_note(&e))
+    git.branch_from(dir, branch, from).map_err(|e| git_note(&e))?;
+    Ok(from_head)
 }
 
 /// The note a `sync_base` that hit conflicts fails with.
@@ -1832,10 +1842,15 @@ impl Synced {
 
 /// A `sync_base` job: fetch `remote` through `net` (killed at its
 /// deadline, so the job always returns and Restack is never held for
-/// good), then rebase the worktree's branch onto `onto` with `git`.
-/// `published`: the branch of a run that is not an item, left alone when
-/// `<remote>/<branch>` exists after the fetch ([`Synced::Published`]); an
-/// item's branch (`None`) is always rebased. A conflict is `Err` with
+/// good), then rebase the worktree's branch onto `onto` with `git`, and
+/// say what it did with the commit of `onto` it now sits on (resolved once,
+/// after the fetch; `None` when it was left alone). `published`: the branch
+/// of a run that is not an item, left alone when `<remote>/<branch>` exists
+/// after the fetch ([`Synced::Published`]); an item's branch (`None`) is
+/// always rebased. `cut`: for an item above item 1, its run's cut point and
+/// the branch below; only the item's own commits are replayed then (R31,
+/// [`own_commits_from`]), else (no cut point, or not in the branch's
+/// history; item 1) everything `onto` lacks. A conflict is `Err` with
 /// [`sync_conflict_note`], the rebase aborted and the worktree clean.
 pub(crate) fn sync_base<R: worktrees::CommandRunner>(
     git: &GitWorktrees<R>,
@@ -1844,20 +1859,111 @@ pub(crate) fn sync_base<R: worktrees::CommandRunner>(
     remote: &str,
     onto: &str,
     published: Option<&str>,
-) -> Result<Synced, String> {
+    cut: Option<(&str, &str)>,
+) -> Result<(Synced, Option<String>), String> {
     // A kill before this one is not the fetch's.
     let _ = net.timed_out();
     if let Err(e) = GitWorktrees::new(net.clone()).fetch(dir, remote) {
         return Err(net.timed_out_note("the fetch").unwrap_or_else(|| git_note(&e)));
     }
     if published.is_some_and(|b| git.ref_exists(dir, &format!("refs/remotes/{remote}/{b}"))) {
-        return Ok(Synced::Published(remote.to_string()));
+        return Ok((Synced::Published(remote.to_string()), None));
     }
-    match git.rebase_onto(dir, onto).map_err(|e| git_note(&e))? {
-        worktrees::RebaseOutcome::UpToDate => Ok(Synced::UpToDate),
-        worktrees::RebaseOutcome::Rebased => Ok(Synced::Rebased),
-        worktrees::RebaseOutcome::Conflict { files } => Err(sync_conflict_note(onto, &files)),
+    let at = git
+        .commit_of(dir, onto)
+        .ok_or_else(|| format!("could not find {onto}"))?;
+    let branch = git.current_branch(dir).map_err(|e| git_note(&e))?;
+    let from = cut.and_then(|(cut_from, below)| own_commits_from(git, dir, &branch, Some(cut_from), Some(below)));
+    let outcome = match &from {
+        Some(from) => git.rebase_onto_from(dir, &at, from),
+        None => git.rebase_onto(dir, &at),
+    };
+    let synced = match outcome.map_err(|e| git_note(&e))? {
+        worktrees::RebaseOutcome::UpToDate => Synced::UpToDate,
+        worktrees::RebaseOutcome::Rebased => Synced::Rebased,
+        worktrees::RebaseOutcome::Conflict { files } => return Err(sync_conflict_note(onto, &files)),
+    };
+    Ok((synced, Some(at)))
+}
+
+/// Whether an item's cut point may move from `old` to `new` (R31): only
+/// forward, onto a commit `old` is under, so a late or stale save never
+/// takes the item below's old work for the item's own. An `old` that marks
+/// nothing (none, not a commit here, or not in the history of the branch
+/// checked out at `dir`, the item's) gives way to any `new`. Restack's own
+/// rebase sets the cut point outright instead: the item then sits on
+/// `new`, a new history.
+pub(crate) fn cut_moves<R: worktrees::CommandRunner>(
+    git: &GitWorktrees<R>,
+    dir: &Path,
+    old: Option<&str>,
+    new: &str,
+) -> bool {
+    let Some(old) = old.and_then(|o| git.commit_of(dir, o)) else {
+        return true;
+    };
+    if !git.is_ancestor(dir, &old, "HEAD").unwrap_or(false) {
+        return true;
     }
+    git.is_ancestor(dir, &old, new).unwrap_or(false)
+}
+
+/// The cut point a `sync_base` that `synced` an item onto commit `at` gives
+/// the item, whose cut point was `old`: `at`, if the cut point may move
+/// there ([`cut_moves`]). After a rebase it always may: `old` is then under
+/// `at`, or no longer in the branch's history.
+pub(crate) fn synced_cut<R: worktrees::CommandRunner>(
+    git: &GitWorktrees<R>,
+    dir: &Path,
+    old: Option<&str>,
+    synced: &Synced,
+    at: Option<String>,
+) -> Option<String> {
+    match synced {
+        Synced::Rebased | Synced::UpToDate => at.filter(|at| cut_moves(git, dir, old, at)),
+        Synced::Published(_) => None,
+    }
+}
+
+/// Where an item's own commits start in the branch checked out at `dir`
+/// (R29, R31): its cut point `cut_from` while that is in the branch's
+/// history, moved up to where the branch left `below` (the item below's
+/// branch, by its reflog: [`GitWorktrees::fork_point`]) when that is newer,
+/// a commit past the cut point and in the branch's history. So it only
+/// moves forward: an item moved onto a later commit of the item below (by
+/// hand, or by a Restack whose save was lost) does not replay that commit,
+/// rewritten since. `None` when there is no cut point or it is not in the
+/// branch's history. A git error leaves the cut point as it is.
+///
+/// `None` too (R33) when that fork point is the item's own: HEAD itself
+/// (nothing would be replayed), or a commit `branch`, the item's branch,
+/// was once at by its reflog. The branch below held it only by mistake (a
+/// fast-forward to the item, undone), and moving from there would drop the
+/// item's own commits.
+fn own_commits_from<R: worktrees::CommandRunner>(
+    git: &GitWorktrees<R>,
+    dir: &Path,
+    branch: &str,
+    cut_from: Option<&str>,
+    below: Option<&str>,
+) -> Option<String> {
+    let cut = git.commit_of(dir, cut_from?)?;
+    if !git.is_ancestor(dir, &cut, "HEAD").unwrap_or(false) {
+        return None;
+    }
+    let fork = below
+        .and_then(|b| git.fork_point(dir, b, "HEAD").ok().flatten())
+        .filter(|f| {
+            *f != cut
+                && git.is_ancestor(dir, &cut, f).unwrap_or(false)
+                && git.is_ancestor(dir, f, "HEAD").unwrap_or(false)
+        });
+    if let Some(f) = &fork
+        && (git.commit_of(dir, "HEAD").as_ref() == Some(f) || git.reflog_has_entry(dir, branch, f).unwrap_or(true))
+    {
+        return None;
+    }
+    Some(fork.unwrap_or(cut))
 }
 
 /// The note an action on a run gets while a Restack works its task's
@@ -2016,6 +2122,22 @@ impl forge::CommandRunner for DeadlineRunner {
     }
 }
 
+/// The cut points a Restack noted (`done`), by run: `ids` are the items'
+/// numbers and run ids. Kept whether or not it stopped, as each item's is
+/// noted once it sits on its base.
+pub(crate) fn restack_cut_updates(ids: &[(u32, String)], done: &Result<Restacked, String>) -> Vec<(String, String)> {
+    let Ok(done) = done else {
+        return Vec::new();
+    };
+    done.cut
+        .iter()
+        .filter_map(|(k, cut)| {
+            let id = ids.iter().find(|(i, _)| i == k)?.1.clone();
+            Some((id, cut.clone()))
+        })
+        .collect()
+}
+
 /// The end of a Restack of task `task_id` (named `task`), which has
 /// returned, so nothing of it can still touch the worktree: it no longer
 /// holds the task's runs back, and the note it leaves, with whether it is
@@ -2039,6 +2161,12 @@ pub(crate) struct Restacked {
     pub rebased: Vec<u32>,
     pub pushed: Vec<u32>,
     pub retargeted: Vec<u32>,
+    /// The PRs it pointed at a new base, in order: each one's URL and
+    /// that base.
+    pub based: Vec<(String, String)>,
+    /// Each item's new cut point (R29): the commit it now sits on, for its
+    /// run's `cut_from`, whether or not its push went through.
+    pub cut: Vec<(u32, String)>,
     pub stopped: Option<(u32, String)>,
     pub not_back: Option<String>,
 }
@@ -2047,6 +2175,15 @@ pub(crate) struct Restacked {
 /// the remote that are not here (R15).
 pub(crate) fn remote_only_note(k: u32) -> String {
     format!("item {k}'s branch has commits on the remote that aren't here; bring them in and Restack")
+}
+
+/// The note Restack stops at item `k` with when nothing tells its own
+/// commits from the old ones of the item below (R29, R31): its run has no
+/// cut point, or that point is not in its history; a merge is among the
+/// commits it would replay; or, just above a merged item, they start on
+/// commits its branch gained after the merge ([`restack_from`]).
+pub(crate) fn unclear_base_note(k: u32) -> String {
+    format!("item {k}'s base can't be told apart from the item below's old work; rebase it by hand and Restack")
 }
 
 /// The note Restack stops at item `k` with when its push failed, with
@@ -2063,25 +2200,31 @@ pub(crate) fn push_refused_note(k: u32, stderr: &str) -> String {
 }
 
 /// Restack the items of the chain on task branch `task_branch` in the
-/// worktree at `dir`: `items` are each item's number and the PR its run
-/// opened. Local git runs through `git`; the fetch and pushes through
-/// `net`, and `forge` (which should run on `net` too), each killed at its
-/// deadline. Fetches once, first, then reads each PR's state and each
-/// branch's tip, then follows [`restack_plan`]. Each step switches to the
-/// item's branch and, by R15 and R17:
+/// worktree at `dir`: `items` are each item's number, the PR its run
+/// opened and its cut point. Local git runs through `git`; the fetch and
+/// pushes through `net`, and `forge` (which should run on `net` too), each
+/// killed at its deadline. Fetches once, first, then reads each PR's state
+/// and each branch's tip, brings each branch that is only behind its
+/// remote up to it (a fast-forward, R23), then follows [`restack_plan`].
+/// Each step switches to the item's branch and, by R15, R17, R29 and R31:
 /// - stops when its branch on the remote has commits with no equivalent
 ///   here past the nearest merged PR below ([`remote_only_note`]);
-/// - rebases it onto its base, replaying only its own commits (`git rebase
-///   --onto <base> <old head below>`, so a squash-merged PR below is not
-///   replayed again);
+/// - rebases it onto its base's commit, replaying only its own commits
+///   (`git rebase --onto <base> <cut point>`, the cut point moved up to
+///   where it left the item below when that is newer, [`restack_from`], so
+///   neither a squash-merged PR below nor the item below's old commits are
+///   replayed again), or stops when nothing tells them apart
+///   ([`unclear_base_note`]); and notes its new cut point (`cut`): that
+///   commit, set outright after a rebase, else only moved forward;
 /// - pushes it with `--force-with-lease` when it is on the remote and
 ///   differs from it (a refusal stops it, [`push_refused_note`]);
 /// - points its PR at its new base when the PR below merged.
 ///
 /// The first conflict, refusal, failure or command killed at its deadline
-/// stops it at that item, nothing above touched (a conflict's rebase
-/// aborted). The worktree goes back to the branch it was on, whatever
-/// happened. `Err` before anything was touched: a worktree with changes,
+/// stops it at that item, nothing above rebased or pushed (a conflict's
+/// rebase aborted; a fast-forward made before the plan stays). The
+/// worktree goes back to the branch it was on, whatever happened. `Err`
+/// before anything was touched: a worktree with changes,
 /// not on a branch, with no remote to fetch, a fetch that failed, or a PR
 /// whose state could not be read.
 pub(crate) fn restack<R: worktrees::CommandRunner>(
@@ -2090,7 +2233,7 @@ pub(crate) fn restack<R: worktrees::CommandRunner>(
     forge: &impl Forge,
     dir: &Path,
     task_branch: &str,
-    items: &[(u32, Option<String>)],
+    items: &[RestackItem],
 ) -> Result<Restacked, String> {
     if let Err(e) = git.exclude_locally(dir, &[".harness/"]) {
         log::warn!("could not exclude .harness/ in {}: {e}", dir.display());
@@ -2114,9 +2257,11 @@ pub(crate) fn restack<R: worktrees::CommandRunner>(
     if let Err(e) = net_git.fetch(dir, &remote) {
         return Err(net.timed_out_note("the fetch").unwrap_or_else(|| git_note(&e)));
     }
-    let mut branches = Vec::with_capacity(items.len());
-    for (k, pr_url) in items {
-        let branch = ::factory::item_branch(task_branch, *k);
+    let mut prs = Vec::with_capacity(items.len());
+    // Each PR's base as read: one already on its new base is not pointed
+    // there again.
+    let mut pr_bases = std::collections::HashMap::new();
+    for RestackItem { k, pr_url, cut_from } in items {
         // A PR not found is not merged; one that cannot be read stops it
         // before anything moves, as a merged one taken for open would be
         // rebased and its next left on it.
@@ -2125,6 +2270,10 @@ pub(crate) fn restack<R: worktrees::CommandRunner>(
             Some(Ok(Some(pr))) => {
                 let merged = pr.state == forge::PrState::Merged;
                 let head = Some(pr.head.trim().to_string()).filter(|h| merged && !h.is_empty());
+                let base = pr.base.trim();
+                if !base.is_empty() {
+                    pr_bases.insert(*k, base.to_string());
+                }
                 (merged, head)
             }
             Some(Err(e)) => {
@@ -2133,21 +2282,41 @@ pub(crate) fn restack<R: worktrees::CommandRunner>(
                     .unwrap_or_else(|| format!("could not read the PR of item {k}: {}", forge_error_text(&e))));
             }
         };
-        let tip = git.commit_of(dir, &format!("refs/heads/{branch}"));
-        branches.push(ItemBranch {
-            k: *k,
-            exists: tip.is_some(),
-            branch,
-            merged,
-            pr_url: pr_url.clone(),
-            tip,
-            merged_head,
-        });
+        prs.push((*k, pr_url.clone(), merged, merged_head, cut_from.clone()));
+    }
+    // Every tip before anything moves: a merged item's is where the item
+    // above looks for remote-only commits past (R17).
+    let branches: Vec<ItemBranch> = prs
+        .into_iter()
+        .map(|(k, pr_url, merged, merged_head, cut_from)| {
+            let branch = ::factory::item_branch(task_branch, k);
+            let tip = git.commit_of(dir, &format!("refs/heads/{branch}"));
+            ItemBranch {
+                k,
+                exists: tip.is_some(),
+                branch,
+                merged,
+                pr_url,
+                tip,
+                merged_head,
+                cut_from,
+            }
+        })
+        .collect();
+    // R23: a branch only behind its remote (a commit made on GitHub) is
+    // brought up to it, rewriting nothing, so the item above is moved onto
+    // the change. A diverged branch is left to R15's stop.
+    for item in branches.iter().filter(|i| i.exists) {
+        let tracking = format!("refs/remotes/{remote}/{}", item.branch);
+        if let Err(e) = git.fast_forward(dir, &item.branch, &tracking) {
+            log::warn!("could not bring {} up to {remote}: {}", item.branch, git_note(&e));
+        }
     }
     let mut done = Restacked::default();
     for step in restack_plan(&branches) {
         let net = (&net_git, net);
-        if let Err(note) = restack_step(git, net, forge, dir, &remote, &default, &step, &mut done) {
+        let pr_base = pr_bases.get(&step.k).map(String::as_str);
+        if let Err(note) = restack_step(git, net, forge, dir, (&remote, &default), &step, pr_base, &mut done) {
             done.stopped = Some((step.k, note));
             break;
         }
@@ -2163,24 +2332,35 @@ pub(crate) fn restack<R: worktrees::CommandRunner>(
     Ok(done)
 }
 
-/// One step of [`restack`], noted in `done` as it goes. `Err` is why it
-/// stopped at this item.
+/// One step of [`restack`], noted in `done` as it goes: `remote` and its
+/// `default` branch; `pr_base`, the base the item's PR had when read.
+/// `Err` is why it stopped at this item.
 #[allow(clippy::too_many_arguments)]
 fn restack_step<R: worktrees::CommandRunner>(
     git: &GitWorktrees<R>,
     (net_git, net): (&GitWorktrees<DeadlineRunner>, &DeadlineRunner),
     forge: &impl Forge,
     dir: &Path,
-    remote: &str,
-    default: &str,
+    (remote, default): (&str, &str),
     step: &RestackStep,
+    pr_base: Option<&str>,
     done: &mut Restacked,
 ) -> Result<(), String> {
     let k = step.k;
-    let (onto, base) = match &step.onto {
-        RestackOnto::Branch(b) => (b.clone(), b.clone()),
-        RestackOnto::Default => (format!("{remote}/{default}"), default.to_string()),
+    let (onto, onto_ref, base) = match &step.onto {
+        RestackOnto::Branch(b) => (b.clone(), format!("refs/heads/{b}"), b.clone()),
+        RestackOnto::Default => (
+            format!("{remote}/{default}"),
+            format!("refs/remotes/{remote}/{default}"),
+            default.to_string(),
+        ),
     };
+    // The commit it goes onto, by the base's full name (a tag named like it
+    // is not it), resolved once: the rebase, and the cut point noted after,
+    // are exactly this commit (R31).
+    let at = git
+        .commit_of(dir, &onto_ref)
+        .ok_or_else(|| format!("could not find {onto}"))?;
     let local = format!("refs/heads/{}", step.branch);
     let on_remote = git.commit_of(dir, &format!("refs/remotes/{remote}/{}", step.branch));
     git.switch(dir, &step.branch).map_err(|e| git_note(&e))?;
@@ -2204,16 +2384,30 @@ fn restack_step<R: worktrees::CommandRunner>(
             return Err(remote_only_note(k));
         }
     }
-    let from = restack_from(git, dir, step);
-    let outcome = match from.as_deref() {
-        Some(from) => git.rebase_onto_from(dir, &onto, from),
-        None => git.rebase_onto(dir, &onto),
-    }
-    .map_err(|e| git_note(&e))?;
-    match outcome {
+    // Already on its base: nothing to replay, so no base to find.
+    let outcome = if git.is_ancestor(dir, &at, "HEAD").map_err(|e| git_note(&e))? {
+        worktrees::RebaseOutcome::UpToDate
+    } else {
+        match restack_from(git, dir, step, &at)?.as_deref() {
+            Some(from) => git.rebase_onto_from(dir, &at, from),
+            None => git.rebase_onto(dir, &at),
+        }
+        .map_err(|e| git_note(&e))?
+    };
+    // The item now sits on its base: everything past it is its own (R29).
+    // Noted before the push, so it is kept even if the push fails. Rebased,
+    // it is a new history, and the cut point is set outright; already
+    // there, it only moves forward (R31).
+    let cut = match outcome {
         worktrees::RebaseOutcome::Conflict { files } => return Err(sync_conflict_note(&onto, &files)),
-        worktrees::RebaseOutcome::UpToDate => {}
-        worktrees::RebaseOutcome::Rebased => done.rebased.push(k),
+        worktrees::RebaseOutcome::UpToDate => cut_moves(git, dir, step.cut_from.as_deref(), &at),
+        worktrees::RebaseOutcome::Rebased => {
+            done.rebased.push(k);
+            true
+        }
+    };
+    if cut && step.cut_from.as_ref() != Some(&at) {
+        done.cut.push((k, at));
     }
     // Pushed when it is on the remote and differs from it: everything the
     // remote has that is not here has its equivalent here (checked above).
@@ -2230,67 +2424,102 @@ fn restack_step<R: worktrees::CommandRunner>(
         }
         done.pushed.push(k);
     }
-    if let Some(url) = &step.retarget {
+    if let Some(url) = step.retarget.as_ref().filter(|_| pr_base != Some(base.as_str())) {
         if let Err(e) = forge.edit_pr_base(dir, url, &base) {
             return Err(net
                 .timed_out_note("the PR base edit")
                 .unwrap_or_else(|| forge_error_text(&e)));
         }
         done.retargeted.push(k);
+        done.based.push((url.clone(), base));
     }
     Ok(())
 }
 
 /// The commit above which `step`'s item has its own commits, the ones a
-/// rebase replays: of the old head below (`from`) and the nearest merged
-/// PR below (its head, else that item's tip), the newest that is in the
-/// item's history. The merged one counts when an earlier Restack rewrote
-/// the item below onto the default branch: the item's own copy of the
-/// merged PR's commits has no equivalent there to be dropped by. When
-/// neither is in its history (the item was rebased already), `from` if it
-/// is here, else the item below's tip before Restack; `None` without
-/// either (item 1: a plain rebase). The item below's tip is only ever that
-/// fallback: past a merged head, commits it has beyond the head are the
-/// item's to keep.
+/// rebase onto `at` (the commit of its base) replays (R29, R31): its run's
+/// cut point, or where it left the item below when that is newer
+/// ([`own_commits_from`]). Item 1 replays everything the default branch
+/// lacks, the idea's spec and plan included (`None`, a plain rebase, R30).
+/// `Err` (the note to stop at it with, [`unclear_base_note`]) when nothing
+/// tells the item's own work from the old work of the item below:
+/// - there is no cut point (a run from before they were kept), or it is
+///   not in the item's history;
+/// - a merge is among the commits past its cut point (GitHub's "Update
+///   branch"): a rebase flattens it, replaying with it the commits of the
+///   item below it brought in, which may have been rewritten since;
+/// - just above a merged item, those commits start past the head its PR
+///   merged at, on commits the default branch lacks: commits its branch
+///   gained after the merge, which the rebase would drop.
 fn restack_from<R: worktrees::CommandRunner>(
     git: &GitWorktrees<R>,
     dir: &Path,
     step: &RestackStep,
-) -> Option<String> {
-    let here = |c: &&str| git.commit_of(dir, c).is_some();
-    let merged = step.merged_below.iter().map(String::as_str).find(here);
-    let in_history: Vec<&str> = [step.from.as_deref(), merged]
-        .into_iter()
-        .flatten()
-        .filter(here)
-        .filter(|c| git.is_ancestor(dir, c, "HEAD").unwrap_or(false))
-        .collect();
-    let newest = in_history.iter().copied().find(|c| {
-        in_history
-            .iter()
-            .all(|o| git.is_ancestor(dir, o, c).unwrap_or(false))
-    });
-    newest
-        .or_else(|| [step.from.as_deref(), step.below_tip.as_deref()].into_iter().flatten().find(here))
-        .map(str::to_string)
+    at: &str,
+) -> Result<Option<String>, String> {
+    if step.k == 1 {
+        return Ok(None);
+    }
+    let unclear = || unclear_base_note(step.k);
+    let from = own_commits_from(git, dir, &step.branch, step.cut_from.as_deref(), step.below.as_deref()).ok_or_else(unclear)?;
+    // Past the cut point as recorded, which `from` is at or past.
+    let cut = step.cut_from.as_deref().unwrap_or(&from);
+    if git.has_merge_between(dir, cut, "HEAD").unwrap_or(true) {
+        return Err(unclear());
+    }
+    let late = step
+        .merged_head
+        .as_deref()
+        .and_then(|h| git.commit_of(dir, h))
+        .is_some_and(|head| {
+            head != from
+                && git.is_ancestor(dir, &head, &from).unwrap_or(true)
+                && !git.is_ancestor(dir, &from, at).unwrap_or(false)
+        });
+    if late {
+        return Err(unclear());
+    }
+    Ok(Some(from))
 }
 
-/// The note a Restack of task `task` leaves, and whether it is a failure's:
-/// what it rebased, pushed and retargeted, and where and why it stopped.
+/// The note a Restack of task `task` leaves, and whether it is a failure's.
+/// Once it went through: `Restack: ` and what it did (`rebased and pushed
+/// items 2 and 3; based PR #5 on main`), or `Restack: the stack is
+/// already up to date`. Where it stopped: what it did, then the item it
+/// stopped at and why, under the task's name.
 pub(crate) fn restack_note(task: &str, done: &Result<Restacked, String>) -> (String, bool) {
     let done = match done {
         Ok(done) => done,
         Err(why) => return (format!("‘{task}’: Restack did not start: {why}"), true),
     };
-    let list = |ks: &[u32]| {
+    let parts = restack_done_list(done);
+    let mut note = match (&done.stopped, parts.is_empty()) {
+        (None, true) => "Restack: the stack is already up to date".to_string(),
+        (None, false) => format!("Restack: {}", parts.join("; ")),
+        (Some((k, why)), true) => format!("‘{task}’: Restack stopped at item {k}: {why}"),
+        (Some((k, why)), false) => format!(
+            "‘{task}’: Restack {}, then stopped at item {k}: {why}",
+            parts.join("; ")
+        ),
+    };
+    if let Some(why) = &done.not_back {
+        note.push_str(&format!("; {why}"));
+    }
+    (note, done.stopped.is_some() || done.not_back.is_some())
+}
+
+/// What a Restack did, part by part: `rebased and pushed items 2 and 3`,
+/// `rebased item 1`, `pushed item 4` (a push of a branch rebased earlier,
+/// whose push failed then), `based PR #5 on main`.
+fn restack_done_list(done: &Restacked) -> Vec<String> {
+    let items = |ks: &[u32]| {
         let s = if ks.len() == 1 { "" } else { "s" };
         let ks: Vec<String> = ks.iter().map(u32::to_string).collect();
-        format!("item{s} {}", ks.join(", "))
+        format!("item{s} {}", and_list(&ks))
     };
     let pushed = |k: &u32| done.pushed.contains(k);
     let both: Vec<u32> = done.rebased.iter().copied().filter(pushed).collect();
     let rebased_only: Vec<u32> = done.rebased.iter().copied().filter(|k| !pushed(k)).collect();
-    // A push of a branch rebased earlier (its push failed then).
     let pushed_only: Vec<u32> = done
         .pushed
         .iter()
@@ -2299,31 +2528,51 @@ pub(crate) fn restack_note(task: &str, done: &Result<Restacked, String>) -> (Str
         .collect();
     let mut parts = Vec::new();
     if !both.is_empty() {
-        parts.push(format!("rebased and pushed {}", list(&both)));
+        parts.push(format!("rebased and pushed {}", items(&both)));
     }
     if !rebased_only.is_empty() {
-        parts.push(format!("rebased {}", list(&rebased_only)));
+        parts.push(format!("rebased {}", items(&rebased_only)));
     }
     if !pushed_only.is_empty() {
-        parts.push(format!("pushed {}", list(&pushed_only)));
+        parts.push(format!("pushed {}", items(&pushed_only)));
     }
-    if !done.retargeted.is_empty() {
-        let s = if done.retargeted.len() == 1 { "" } else { "s" };
-        parts.push(format!("based the PR{s} of {} on the new base", list(&done.retargeted)));
+    // The PRs pointed at a new base, by base, in order: `PR #5`, `PRs #5
+    // and #7`, or by item for a URL with no number.
+    let mut bases: Vec<&str> = Vec::new();
+    for (_, base) in &done.based {
+        if !bases.contains(&base.as_str()) {
+            bases.push(base);
+        }
     }
-    let mut note = match (&done.stopped, parts.is_empty()) {
-        (None, true) => format!("‘{task}’: Restack found every item up to date"),
-        (None, false) => format!("‘{task}’: Restack {}", parts.join(" and ")),
-        (Some((k, why)), true) => format!("‘{task}’: Restack stopped at item {k}: {why}"),
-        (Some((k, why)), false) => format!(
-            "‘{task}’: Restack {}, then stopped at item {k}: {why}",
-            parts.join(" and ")
-        ),
-    };
-    if let Some(why) = &done.not_back {
-        note.push_str(&format!("; {why}"));
+    for base in bases {
+        let prs: Vec<(Option<u64>, u32)> = done
+            .based
+            .iter()
+            .zip(&done.retargeted)
+            .filter(|((_, b), _)| b == base)
+            .map(|((url, _), k)| (super::factory_board::pr_number(url), *k))
+            .collect();
+        let named = if prs.iter().all(|(n, _)| n.is_some()) {
+            let s = if prs.len() == 1 { "" } else { "s" };
+            let ns: Vec<String> = prs.iter().filter_map(|(n, _)| n.map(|n| format!("#{n}"))).collect();
+            format!("PR{s} {}", and_list(&ns))
+        } else {
+            let s = if prs.len() == 1 { "" } else { "s" };
+            let ks: Vec<u32> = prs.iter().map(|(_, k)| *k).collect();
+            format!("the PR{s} of {}", items(&ks))
+        };
+        parts.push(format!("based {named} on {base}"));
     }
-    (note, done.stopped.is_some() || done.not_back.is_some())
+    parts
+}
+
+/// `a`, `a and b`, `a, b and c`.
+fn and_list(words: &[String]) -> String {
+    match words {
+        [] => String::new(),
+        [one] => one.clone(),
+        [rest @ .., last] => format!("{} and {last}", rest.join(", ")),
+    }
 }
 
 /// The ref a run that is not an item (and item 1) catches up with:
@@ -3523,12 +3772,18 @@ impl HarnessWorkspace {
         }
         live.preparing = Some(attempts);
         let task_id = live.run.task_id.clone();
+        // The cut point as the job starts, which a cut found by it may only
+        // move forward from (R31).
+        let old_cut = live.run.cut_from.clone();
+        let read_cut = old_cut.clone();
         self.factory.worktree_jobs.begin(&task_id);
         let run_id = run_id.to_string();
         cx.spawn_in(window, async move |view, cx| {
             let prepared = cx
                 .background_spawn(async move {
-                    prepare_item_branch(&GitWorktrees::new(NoPromptRunner), &cwd, &branch, &from)
+                    let git = GitWorktrees::new(NoPromptRunner);
+                    prepare_item_branch(&git, &cwd, &branch, &from)
+                        .map(|cut| cut.filter(|c| cut_moves(&git, &cwd, old_cut.as_deref(), c)))
                 })
                 .await;
             view.update_in(cx, |ws, window, cx| {
@@ -3540,6 +3795,11 @@ impl HarnessWorkspace {
                 {
                     live.preparing = None;
                 }
+                // The branch is cut whatever became of the stage: its cut
+                // point is kept (R29).
+                if let Ok(Some(cut)) = &prepared {
+                    ws.factory_keep_cut(&run_id, read_cut.as_deref(), cut, cx);
+                }
                 let still = ws.factory.runs.get(&run_id).is_some_and(|l| {
                     l.held()
                         && l.run.attempts.len() == attempts
@@ -3549,7 +3809,7 @@ impl HarnessWorkspace {
                     return;
                 }
                 match prepared {
-                    Ok(()) => ws.launch_factory_step_now(&run_id, step, window, cx),
+                    Ok(_) => ws.launch_factory_step_now(&run_id, step, window, cx),
                     Err(note) => ws.fail_factory_run(&run_id, &note, window, cx),
                 }
                 cx.notify();
@@ -3704,21 +3964,18 @@ impl HarnessWorkspace {
         Some((run.parent.clone()?, run.item?))
     }
 
-    /// Item `run_id` completed: its idea's next item is queued
-    /// ([`::factory::chain_release`]), or, once every item completed, the
+    /// Item `run_id` completed: its idea's next item is queued and the
+    /// later ones held wait on it ([`::factory::chain_advance`]), or, once every item completed, the
     /// idea is too.
     fn factory_chain_finished(&mut self, run_id: &str, cx: &mut App) {
         let Some((idea_id, k)) = self.factory_item_of(run_id) else {
             return;
         };
-        let items = self.factory_chain_items(&idea_id);
-        if let Some(next) = ::factory::chain_release(&items, &idea_id, k) {
-            if let Some(live) = self.factory.runs.get_mut(&next).filter(|l| l.held()) {
-                live.run.state = RunState::Queued {
-                    since: super::now_stamp(),
-                };
-                self.save_factory_run(&next, cx);
-            }
+        let mut items = self.factory_chain_items(&idea_id);
+        // The next item is queued and the later ones held now wait on it;
+        // each saved where this instance drives it.
+        if ::factory::chain_advance(&mut items, &idea_id, k, &super::now_stamp()).is_some() {
+            self.factory_put_chain_items(items, cx);
             return;
         }
         let refs: Vec<&Run> = items.iter().collect();
@@ -4483,6 +4740,10 @@ impl HarnessWorkspace {
         let item = live.run.item;
         let attempts = live.run.attempts.len();
         let task_id = live.run.task_id.clone();
+        // The cut point as the job starts: the one it replays from, and the
+        // one it may replace (R31).
+        let old_cut = live.run.cut_from.clone();
+        let read_cut = old_cut.clone();
         self.factory.worktree_jobs.begin(&task_id);
         let run_id = run_id.to_string();
         cx.spawn_in(window, async move |view, cx| {
@@ -4493,18 +4754,28 @@ impl HarnessWorkspace {
                         .ok_or_else(|| "the repository has no remote to fetch from".to_string())?;
                     let onto = base_ref(item, &task_branch, &default_ref);
                     // A task branch already pushed is not rewritten; an
-                    // item's own branch always catches up.
+                    // item's own branch always catches up, an item above
+                    // item 1 replaying only its own commits.
                     let published = item.is_none().then_some(task_branch.as_str());
+                    let cut = sync_cut(item, old_cut.as_deref(), &onto);
                     let net = DeadlineRunner::new();
-                    let synced = sync_base(&git, &net, &cwd, &remote, &onto, published)?;
-                    Ok(synced.outputs(&onto))
+                    let (synced, at) = sync_base(&git, &net, &cwd, &remote, &onto, published, cut)?;
+                    // An item now sits on its base: its new cut point (R29).
+                    let cut = item.and_then(|_| synced_cut(&git, &cwd, old_cut.as_deref(), &synced, at));
+                    Ok((synced.outputs(&onto), cut))
                 })
                 .await;
             view.update_in(cx, |ws, window, cx| {
                 // Returned, whatever became of the run: Restack may run.
                 ws.factory.worktree_jobs.end(&task_id);
                 cx.notify();
+                // The branch moved whatever became of the stage: its cut
+                // point is kept (R29, R31).
+                if let Ok((_, Some(cut))) = &result {
+                    ws.factory_keep_cut(&run_id, read_cut.as_deref(), cut, cx);
+                }
                 if ws.factory_on_attempts(&run_id, attempts) {
+                    let result = result.map(|(outputs, _)| outputs);
                     ws.finish_factory_job(&run_id, None, result, window, cx);
                 }
             })
@@ -4549,7 +4820,7 @@ impl HarnessWorkspace {
     pub(crate) fn factory_restack(
         &mut self,
         task_id: &str,
-        items: Vec<(u32, Option<String>)>,
+        items: Vec<(u32, Option<String>, String)>,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
@@ -4569,12 +4840,30 @@ impl HarnessWorkspace {
             return;
         }
         cx.notify();
-        let (dir, branch, task_id, name) = (
+        let (dir, branch, task_id, name, slug) = (
             member.path.clone(),
             member.branch.clone(),
             task.id.clone(),
             task.name.clone(),
+            task.slug.clone(),
         );
+        // Each item's run, and its cut point as of now: the live run's,
+        // else the board's.
+        let ids: Vec<(u32, String)> = items.iter().map(|(k, _, id)| (*k, id.clone())).collect();
+        let items: Vec<RestackItem> = items
+            .into_iter()
+            .map(|(k, pr_url, id)| {
+                let cut_from = match self.factory.runs.get(&id) {
+                    Some(live) => live.run.cut_from.clone(),
+                    None => self
+                        .factory_board
+                        .iter()
+                        .find(|e| e.run.id == id)
+                        .and_then(|e| e.run.cut_from.clone()),
+                };
+                RestackItem { k, pr_url, cut_from }
+            })
+            .collect();
         cx.spawn_in(window, async move |view, cx| {
             // Each network command is killed at its deadline, so this
             // returns, and only then are the task's runs let go: nothing of
@@ -4590,6 +4879,9 @@ impl HarnessWorkspace {
             view.update_in(cx, |ws, window, cx| {
                 let (note, failed) = restack_ended(&mut ws.factory.restacking, &task_id, &name, &done);
                 ws.set_note_as(note, failed);
+                for (id, cut) in restack_cut_updates(&ids, &done) {
+                    ws.factory_set_cut_from(&slug, &id, cut, cx);
+                }
                 ws.reload_factory_board(cx);
                 ws.factory_drain_queue(window, cx);
                 cx.notify();
@@ -4597,6 +4889,54 @@ impl HarnessWorkspace {
             .ok();
         })
         .detach();
+    }
+
+    /// Keep `cut` as loaded item run `run_id`'s cut point, saved, while
+    /// this instance drives it, and while its cut point is still `was`, the
+    /// one the job that found `cut` read (and checked `cut` against, R31):
+    /// a cut point set since is newer.
+    fn factory_keep_cut(&mut self, run_id: &str, was: Option<&str>, cut: &str, cx: &mut App) {
+        let Some(live) = self.factory.runs.get_mut(run_id).filter(|l| l.held()) else {
+            return;
+        };
+        if live.run.item.is_none()
+            || live.run.cut_from.as_deref() == Some(cut)
+            || live.run.cut_from.as_deref() != was
+        {
+            return;
+        }
+        live.run.cut_from = Some(cut.to_string());
+        self.save_factory_run(run_id, cx);
+    }
+
+    /// Set item run `run_id`'s (of task `slug`) cut point to `cut` and save
+    /// it: the loaded run while this instance drives it, else its file
+    /// (a built idea's items are not loaded), unless another instance
+    /// holds it.
+    fn factory_set_cut_from(&mut self, slug: &str, run_id: &str, cut: String, cx: &mut App) {
+        if let Some(live) = self.factory.runs.get_mut(run_id) {
+            if !live.held() {
+                log::warn!("factory run {run_id} is driven elsewhere; its cut point is not kept");
+                return;
+            }
+            if live.run.cut_from.as_deref() != Some(cut.as_str()) {
+                live.run.cut_from = Some(cut);
+                self.save_factory_run(run_id, cx);
+            }
+            return;
+        }
+        let dir = ::factory::runs_dir(&self.data_dir.join("tasks"), slug);
+        if ::factory::run_locked_elsewhere(&dir, run_id).unwrap_or(false) {
+            log::warn!("factory run {run_id} is driven elsewhere; its cut point is not kept");
+            return;
+        }
+        let Some(mut run) = ::factory::load_runs(&dir).into_iter().find(|r| r.id == run_id) else {
+            return;
+        };
+        run.cut_from = Some(cut);
+        if let Err(e) = ::factory::save_run(&dir, &run) {
+            log::warn!("could not save factory run {run_id}: {e}");
+        }
     }
 
     /// A `watch_ci` stage: push the task's branch (a no-op when the remote
@@ -7606,23 +7946,36 @@ mod tests {
         // The factory's own files are not changes.
         std::fs::create_dir_all(repo.join(".harness/factory")).unwrap();
         std::fs::write(repo.join(".harness/factory/prompt.md"), "p").unwrap();
-        prepare_item_branch(&git, repo, "feat/big-1", &item_source("feat/big", 1)).unwrap();
+        // Each is cut from the head of the branch below: its cut point.
+        let cut = prepare_item_branch(&git, repo, "feat/big-1", &item_source("feat/big", 1)).unwrap();
+        assert_eq!(cut, Some(branch_tip(repo, "feat/big")));
         assert_eq!(git.current_branch(repo).unwrap(), "feat/big-1");
         commit_file(repo, "one", "1", "item 1");
-        prepare_item_branch(&git, repo, "feat/big-2", &item_source("feat/big", 2)).unwrap();
+        let one = branch_tip(repo, "feat/big-1");
+        let cut = prepare_item_branch(&git, repo, "feat/big-2", &item_source("feat/big", 2)).unwrap();
+        assert_eq!(cut.as_deref(), Some(one.as_str()));
         assert_eq!(git.current_branch(repo).unwrap(), "feat/big-2");
         assert!(is_ancestor(repo, "feat/big", "feat/big-1"));
         assert!(is_ancestor(repo, "feat/big-1", "feat/big-2"));
-        // On its branch already: its work in progress stays, nothing runs.
+        commit_file(repo, "two", "2", "item 2");
+        // On its branch already: its work in progress stays, nothing runs;
+        // it still sits on the head below.
         std::fs::write(repo.join("wip"), "w").unwrap();
-        prepare_item_branch(&git, repo, "feat/big-2", "feat/big-1").unwrap();
+        let cut = prepare_item_branch(&git, repo, "feat/big-2", "feat/big-1").unwrap();
+        assert_eq!(cut.as_deref(), Some(one.as_str()));
         assert!(repo.join("wip").exists());
         std::fs::remove_file(repo.join("wip")).unwrap();
         // Elsewhere, an item branch that already sits on the one below is
-        // switched back to, as it is.
+        // switched back to, as it is, from that head.
         git_in(repo, &["switch", "-q", "feat/big-1"]);
-        prepare_item_branch(&git, repo, "feat/big-2", "feat/big-1").unwrap();
+        let cut = prepare_item_branch(&git, repo, "feat/big-2", "feat/big-1").unwrap();
+        assert_eq!(cut.as_deref(), Some(one.as_str()));
         assert_eq!(git.current_branch(repo).unwrap(), "feat/big-2");
+        // Already on it, the branch below having moved on past it: unknown.
+        git_in(repo, &["switch", "-q", "feat/big-1"]);
+        commit_file(repo, "one", "1b", "item 1 again");
+        git_in(repo, &["switch", "-q", "feat/big-2"]);
+        assert_eq!(prepare_item_branch(&git, repo, "feat/big-2", "feat/big-1").unwrap(), None);
         // A branch below deleted by hand: the item fails with a note.
         git_in(repo, &["switch", "-q", "feat/big-1"]);
         git_in(repo, &["branch", "-qD", "feat/big-2"]);
@@ -7672,13 +8025,13 @@ mod tests {
         git_in(repo, &["switch", "-qc", "feat/x"]);
         commit_file(repo, "b", "1", "work");
         // Up to date with origin/main: nothing to do.
-        assert_eq!(sync_base(&git, &net(), repo, "origin", "origin/main", None), Ok(Synced::UpToDate));
+        assert_eq!(sync_base(&git, &net(), repo, "origin", "origin/main", None, None).map(|(s, _)| s), Ok(Synced::UpToDate));
         // main moves on elsewhere: the branch is rebased onto it.
         git_in(repo, &["switch", "-q", "main"]);
         commit_file(repo, "c", "1", "elsewhere");
         git_in(repo, &["push", "-q", "origin", "main"]);
         git_in(repo, &["switch", "-q", "feat/x"]);
-        assert_eq!(sync_base(&git, &net(), repo, "origin", "origin/main", None), Ok(Synced::Rebased));
+        assert_eq!(sync_base(&git, &net(), repo, "origin", "origin/main", None, None).map(|(s, _)| s), Ok(Synced::Rebased));
         assert!(is_ancestor(repo, "origin/main", "feat/x"));
         // main changes the line the branch changed: a conflict.
         commit_file(repo, "a", "branch", "branch side");
@@ -7689,7 +8042,7 @@ mod tests {
         git_in(repo, &["switch", "-q", "feat/x"]);
         let head = git_in(repo, &["rev-parse", "HEAD"]);
         assert_eq!(
-            sync_base(&git, &net(), repo, "origin", "origin/main", None),
+            sync_base(&git, &net(), repo, "origin", "origin/main", None, None).map(|(s, _)| s),
             Err("the branch conflicts with origin/main: a; resolve it and Retry".to_string())
         );
         // The rebase was aborted: same branch and commit, a clean tree.
@@ -7715,7 +8068,7 @@ mod tests {
         let net = DeadlineRunner::with_command(Duration::from_secs(1), |_, _| hanging_command());
         let started = Instant::now();
         assert_eq!(
-            sync_base(&git, &net, repo, "origin", "origin/main", None),
+            sync_base(&git, &net, repo, "origin", "origin/main", None, None).map(|(s, _)| s),
             Err("the fetch did not finish within 1 s".to_string())
         );
         assert!(started.elapsed() < Duration::from_secs(30), "{:?}", started.elapsed());
@@ -7760,7 +8113,7 @@ mod tests {
         git_in(repo, &["push", "-q", "origin", "main"]);
         git_in(repo, &["switch", "-q", "feat/x"]);
         let head = git_in(repo, &["rev-parse", "HEAD"]);
-        let synced = sync_base(&git, &net(), repo, "origin", "origin/main", Some("feat/x"));
+        let synced = sync_base(&git, &net(), repo, "origin", "origin/main", Some("feat/x"), None).map(|(s, _)| s);
         assert_eq!(synced, Ok(Synced::Published("origin".into())));
         // Its published commits are not rewritten.
         assert_eq!(git_in(repo, &["rev-parse", "HEAD"]), head);
@@ -7777,12 +8130,12 @@ mod tests {
         git_in(repo, &["switch", "-qc", "feat/y"]);
         git_in(repo, &["reset", "-q", "--hard", &head]);
         assert_eq!(
-            sync_base(&git, &net(), repo, "origin", "origin/main", Some("feat/y")),
+            sync_base(&git, &net(), repo, "origin", "origin/main", Some("feat/y"), None).map(|(s, _)| s),
             Ok(Synced::Rebased)
         );
         // ... and an item's branch always does, pushed or not.
         git_in(repo, &["switch", "-q", "feat/x"]);
-        assert_eq!(sync_base(&git, &net(), repo, "origin", "origin/main", None), Ok(Synced::Rebased));
+        assert_eq!(sync_base(&git, &net(), repo, "origin", "origin/main", None, None).map(|(s, _)| s), Ok(Synced::Rebased));
     }
 
     /// A forge for Restack: the PRs in `merged` read as merged (with the
@@ -7822,9 +8175,12 @@ mod tests {
                 return Err(forge::ForgeError::Unavailable);
             }
             let merged = self.merged.iter().find(|(u, _)| u == url);
+            // The base it was last pointed at, if any.
+            let edits = self.edits.lock().unwrap();
+            let base = edits.iter().rev().find(|(u, _)| u == url).map(|(_, b)| b.clone());
             Ok(Some(forge::HeadChecks {
                 head: merged.map(|(_, h)| h.clone()).unwrap_or_default(),
-                base: String::new(),
+                base: base.unwrap_or_default(),
                 state: if merged.is_some() {
                     forge::PrState::Merged
                 } else {
@@ -7875,8 +8231,42 @@ mod tests {
         git_in(repo, &["rev-parse", &format!("refs/heads/{branch}")])
     }
 
-    fn items(n: u32) -> Vec<(u32, Option<String>)> {
-        (1..=n).map(|k| (k, Some(format!("{PR}{k}")))).collect()
+    /// Each item's cut point (R29), as the app keeps it in the item's run.
+    type Cuts = BTreeMap<u32, String>;
+
+    /// The cut points of `stacked_repo`'s items, read as it leaves them:
+    /// each item was cut from the head of the branch below it (item 1 from
+    /// the task branch).
+    fn stack_cuts(repo: &Path) -> Cuts {
+        (1..=3).map(|k| (k, branch_tip(repo, &item_source("feat/big", k)))).collect()
+    }
+
+    /// Items 1 to `n`, each with its PR and its cut point in `cuts`.
+    fn items_cut(n: u32, cuts: &Cuts) -> Vec<RestackItem> {
+        (1..=n)
+            .map(|k| RestackItem {
+                k,
+                pr_url: Some(format!("{PR}{k}")),
+                cut_from: cuts.get(&k).cloned(),
+            })
+            .collect()
+    }
+
+    /// [`restack`] items 1 to `n` of `feat/big` from `cuts`, keeping the
+    /// cut points it notes in `cuts` after, as the app saves them.
+    fn restack_kept<R: worktrees::CommandRunner>(
+        git: &GitWorktrees<R>,
+        net: &DeadlineRunner,
+        forge: &impl Forge,
+        repo: &Path,
+        cuts: &mut Cuts,
+        n: u32,
+    ) -> Result<Restacked, String> {
+        let done = restack(git, net, forge, repo, "feat/big", &items_cut(n, cuts));
+        if let Ok(done) = &done {
+            cuts.extend(done.cut.iter().cloned());
+        }
+        done
     }
 
     /// `main` moves on with a commit of its own, pushed.
@@ -7914,6 +8304,7 @@ mod tests {
     fn restack_stops_clean_at_a_conflict() {
         let (dir, remote) = stacked_repo();
         let (repo, origin) = (dir.path(), remote.path());
+        let mut cuts = stack_cuts(repo);
         let git = GitWorktrees::new(NoPromptRunner);
         // main moves on, and item 1 gains a commit that rewrites `x`, which
         // item 2 changed too.
@@ -7923,7 +8314,7 @@ mod tests {
         git_in(repo, &["switch", "-q", "feat/big-3"]);
         let (two, three) = (branch_tip(repo, "feat/big-2"), branch_tip(repo, "feat/big-3"));
         let forge = RestackForge::default();
-        let done = restack(&git, &net(), &forge, repo, "feat/big", &items(3)).unwrap();
+        let done = restack_kept(&git, &net(), &forge, repo, &mut cuts, 3).unwrap();
         // Item 1 went onto the new main and was pushed; item 2 stopped at
         // its conflict, with the files named.
         assert_eq!((done.rebased, done.pushed, done.retargeted), (vec![1], vec![1], vec![]));
@@ -7946,7 +8337,7 @@ mod tests {
         assert!(forge.edits.lock().unwrap().is_empty());
         // A worktree with changes is not restacked at all.
         std::fs::write(repo.join("three"), "changed").unwrap();
-        let refused = restack(&git, &net(), &forge, repo, "feat/big", &items(3));
+        let refused = restack_kept(&git, &net(), &forge, repo, &mut cuts, 3);
         assert_eq!(refused.err().as_deref(), Some(DIRTY_TREE_NOTE));
         assert_eq!(branch_tip(repo, "feat/big-1"), branch_tip(origin, "feat/big-1"));
     }
@@ -7955,6 +8346,7 @@ mod tests {
     fn restack_moves_the_item_above_a_merged_pr_onto_the_default_branch() {
         let (dir, remote) = stacked_repo();
         let (repo, origin) = (dir.path(), remote.path());
+        let mut cuts = stack_cuts(repo);
         let git = GitWorktrees::new(NoPromptRunner);
         // Item 1's PR merged as one squashed commit on main: its plan and
         // its `x`, which its own two commits wrote in turn.
@@ -7970,7 +8362,7 @@ mod tests {
             merged: vec![(format!("{PR}1"), one.clone())],
             ..Default::default()
         };
-        let done = restack(&git, &net(), &forge, repo, "feat/big", &items(3)).unwrap();
+        let done = restack_kept(&git, &net(), &forge, repo, &mut cuts, 3).unwrap();
         // No conflict: only item 2's own commit was replayed onto main.
         assert_eq!(done.stopped, None);
         assert_eq!((done.rebased.clone(), done.retargeted.clone()), (vec![2, 3], vec![2]));
@@ -7987,11 +8379,13 @@ mod tests {
         assert_eq!(branch_tip(origin, "feat/big-3"), branch_tip(repo, "feat/big-3"));
         assert_eq!(*forge.edits.lock().unwrap(), [(format!("{PR}2"), "main".to_string())]);
         assert_eq!(git.current_branch(repo).unwrap(), "feat/big-2");
-        // Run again, nothing changed: nothing moves.
-        let again = restack(&git, &net(), &forge, repo, "feat/big", &items(3)).unwrap();
-        assert_eq!(again.stopped, None);
-        // Only the retarget again, which changes nothing.
-        assert_eq!((again.rebased, again.pushed, again.retargeted), (vec![], vec![], vec![2]));
+        assert_eq!(done.based, [(format!("{PR}2"), "main".to_string())]);
+        // Run again, nothing changed: nothing moves, and item 2's PR, on
+        // main already, is not pointed there again.
+        let again = restack_kept(&git, &net(), &forge, repo, &mut cuts, 3).unwrap();
+        assert_eq!(again, Restacked::default());
+        assert_eq!(forge.edits.lock().unwrap().len(), 1);
+        assert_eq!(restack_note("Big", &Ok(again)).0, "Restack: the stack is already up to date");
         // With the PRs' states unknown, nothing moves: a merged one taken
         // for open would be rebased, and the item above left on it.
         main_moves_on(repo, "d");
@@ -8002,7 +8396,7 @@ mod tests {
             ..Default::default()
         };
         assert_eq!(
-            restack(&git, &net(), &down, repo, "feat/big", &items(3)),
+            restack_kept(&git, &net(), &down, repo, &mut cuts, 3),
             Err("could not read the PR of item 1: the GitHub CLI (gh) is not installed or not signed in".to_string())
         );
         assert_eq!((branch_tip(repo, "feat/big-2"), branch_tip(repo, "feat/big-3")), (two, three));
@@ -8013,6 +8407,7 @@ mod tests {
     fn restack_stops_at_a_lease_the_remote_refuses() {
         let (dir, remote) = stacked_repo();
         let (repo, origin) = (dir.path(), remote.path());
+        let mut cuts = stack_cuts(repo);
         let git = GitWorktrees::new(NoPromptRunner);
         main_moves_on(repo, "c");
         let (two, three) = (branch_tip(repo, "feat/big-2"), branch_tip(repo, "feat/big-3"));
@@ -8026,7 +8421,7 @@ mod tests {
             }))),
             ..Default::default()
         };
-        let done = restack(&git, &net(), &forge, repo, "feat/big", &items(3)).unwrap();
+        let done = restack_kept(&git, &net(), &forge, repo, &mut cuts, 3).unwrap();
         let (k, note) = done.stopped.clone().unwrap();
         assert_eq!(k, 1);
         assert!(
@@ -8045,7 +8440,7 @@ mod tests {
         assert!(no_rebase_left(repo) && git.is_clean(repo).unwrap());
         // The next Restack sees the new commit only on the remote: it stops
         // at item 1 before anything, until it is brought in.
-        let again = restack(&git, &net(), &RestackForge::default(), repo, "feat/big", &items(3))
+        let again = restack_kept(&git, &net(), &RestackForge::default(), repo, &mut cuts, 3)
             .unwrap();
         assert_eq!(again.stopped, Some((1, remote_only_note(1))));
         assert_eq!(branch_tip(origin, "feat/big-1"), *theirs.lock().unwrap());
@@ -8055,6 +8450,7 @@ mod tests {
     fn restack_leases_the_commit_it_examined_not_the_tracking_ref() {
         let (dir, remote) = stacked_repo();
         let (repo, origin) = (dir.path(), remote.path());
+        let mut cuts = stack_cuts(repo);
         let git = GitWorktrees::new(NoPromptRunner);
         main_moves_on(repo, "c");
         let examined = branch_tip(origin, "feat/big-1");
@@ -8076,7 +8472,7 @@ mod tests {
             }
             real_command(program, args)
         });
-        let done = restack(&git, &net, &RestackForge::default(), repo, "feat/big", &items(3)).unwrap();
+        let done = restack_kept(&git, &net, &RestackForge::default(), repo, &mut cuts, 3).unwrap();
         let theirs = theirs.lock().unwrap().clone();
         assert_ne!(theirs, examined);
         // The lease was the commit Restack examined, so the push is refused
@@ -8094,12 +8490,18 @@ mod tests {
     fn restack_never_pushes_over_commits_only_on_the_remote() {
         let (dir, remote) = stacked_repo();
         let (repo, origin) = (dir.path(), remote.path());
+        let mut cuts = stack_cuts(repo);
         let git = GitWorktrees::new(NoPromptRunner);
         main_moves_on(repo, "c");
-        // A review's "Commit suggestion" on item 2, before Restack runs.
+        // A review's "Commit suggestion" on item 2, before Restack runs,
+        // while item 2 has a commit of its own here: the two diverged (a
+        // branch only behind its remote is brought up to it instead).
         let theirs = push_from_elsewhere(origin, "feat/big-2", "suggested");
+        git_in(repo, &["switch", "-q", "feat/big-2"]);
+        commit_file(repo, "mine", "2b", "item 2, here only");
+        git_in(repo, &["switch", "-q", "feat/big-3"]);
         let three = branch_tip(repo, "feat/big-3");
-        let done = restack(&git, &net(), &RestackForge::default(), repo, "feat/big", &items(3))
+        let done = restack_kept(&git, &net(), &RestackForge::default(), repo, &mut cuts, 3)
             .unwrap();
         assert_eq!(
             done.stopped,
@@ -8118,9 +8520,50 @@ mod tests {
     }
 
     #[test]
+    fn restack_moves_the_item_above_onto_a_change_made_on_the_remote() {
+        // The worktree on item 2 (brought up by a fast-forward merge) or on
+        // item 3 (item 2's ref is moved, the worktree left alone).
+        for home in ["feat/big-2", "feat/big-3"] {
+            restack_brings_in_the_remotes_change_to_item_2(home);
+        }
+    }
+
+    fn restack_brings_in_the_remotes_change_to_item_2(home: &str) {
+        let (dir, remote) = stacked_repo();
+        let (repo, origin) = (dir.path(), remote.path());
+        let mut cuts = stack_cuts(repo);
+        let git = GitWorktrees::new(NoPromptRunner);
+        // A commit lands on item 2's branch on GitHub (a suggestion
+        // committed in review); here item 2 is only behind it.
+        let theirs = push_from_elsewhere(origin, "feat/big-2", "suggested");
+        git_in(repo, &["switch", "-q", home]);
+        let one = branch_tip(repo, "feat/big-1");
+        let done = restack_kept(&git, &net(), &RestackForge::default(), repo, &mut cuts, 3)
+            .unwrap();
+        assert_eq!(done.stopped, None);
+        // Item 2 now holds the remote's commit, and is not pushed: it is
+        // equal to its remote. Item 3 was moved onto it and pushed.
+        assert_eq!((done.rebased, done.pushed), (vec![3], vec![3]));
+        assert_eq!(branch_tip(repo, "feat/big-2"), theirs);
+        assert_eq!(branch_tip(origin, "feat/big-2"), theirs);
+        assert!(is_ancestor(repo, "feat/big-2", "feat/big-3"));
+        assert_eq!(git_in(repo, &["rev-list", "--count", "feat/big-2..feat/big-3"]), "1");
+        assert_eq!(git_in(repo, &["show", "feat/big-3:three"]), "3");
+        assert_eq!(branch_tip(origin, "feat/big-3"), branch_tip(repo, "feat/big-3"));
+        // Item 1 was left as it was.
+        assert_eq!(branch_tip(repo, "feat/big-1"), one);
+        assert_eq!(branch_tip(origin, "feat/big-1"), one);
+        // The worktree is home, at that branch's new tip, clean.
+        assert_eq!(git.current_branch(repo).unwrap(), home, "{home}");
+        assert_eq!(git_in(repo, &["rev-parse", "HEAD"]), branch_tip(repo, home), "{home}");
+        assert!(git.is_clean(repo).unwrap() && no_rebase_left(repo), "{home}");
+    }
+
+    #[test]
     fn restack_pushes_a_branch_rebased_here_but_not_pushed() {
         let (dir, remote) = stacked_repo();
         let (repo, origin) = (dir.path(), remote.path());
+        let mut cuts = stack_cuts(repo);
         let git = GitWorktrees::new(NoPromptRunner);
         // Item 1 was rebased onto the new main here, and its push never
         // went through: the rebase is up to date, but the remote is not.
@@ -8128,14 +8571,14 @@ mod tests {
         git_in(repo, &["switch", "-q", "feat/big-1"]);
         git_in(repo, &["rebase", "-q", "origin/main"]);
         git_in(repo, &["switch", "-q", "feat/big-3"]);
-        let done = restack(&git, &net(), &RestackForge::default(), repo, "feat/big", &items(1))
+        let done = restack_kept(&git, &net(), &RestackForge::default(), repo, &mut cuts, 1)
             .unwrap();
         assert_eq!(done.stopped, None);
         assert_eq!((done.rebased, done.pushed), (vec![], vec![1]));
         assert_eq!(branch_tip(origin, "feat/big-1"), branch_tip(repo, "feat/big-1"));
         assert_eq!(
             restack_note("Big", &Ok(Restacked { pushed: vec![1], ..Default::default() })).0,
-            "‘Big’: Restack pushed item 1"
+            "Restack: pushed item 1"
         );
     }
 
@@ -8229,6 +8672,7 @@ mod tests {
     fn restack_stops_at_a_push_past_its_deadline_and_goes_home() {
         let (dir, remote) = stacked_repo();
         let (repo, origin) = (dir.path(), remote.path());
+        let mut cuts = stack_cuts(repo);
         let git = GitWorktrees::new(NoPromptRunner);
         main_moves_on(repo, "c");
         let before = branch_tip(origin, "feat/big-1");
@@ -8243,7 +8687,7 @@ mod tests {
             }
         });
         let started = Instant::now();
-        let done = restack(&git, &net, &RestackForge::default(), repo, "feat/big", &items(3)).unwrap();
+        let done = restack_kept(&git, &net, &RestackForge::default(), repo, &mut cuts, 3).unwrap();
         assert!(started.elapsed() < Duration::from_secs(30), "{:?}", started.elapsed());
         // Stopped at item 1, its push named; it was rebased here, not
         // pushed; nothing above it moved; the worktree is back home.
@@ -8268,7 +8712,7 @@ mod tests {
         // A fetch past its deadline stops it before anything moves.
         let net = DeadlineRunner::with_command(Duration::from_secs(1), |_, _| hanging_command());
         assert_eq!(
-            restack(&git, &net, &RestackForge::default(), repo, "feat/big", &items(3)),
+            restack_kept(&git, &net, &RestackForge::default(), repo, &mut cuts, 3),
             Err("the fetch did not finish within 1 s".to_string())
         );
         // A kill from before the fetch (a forge's `gh --version` probe) is
@@ -8280,7 +8724,7 @@ mod tests {
             ..Default::default()
         };
         assert_eq!(
-            restack(&git, &net, &down, repo, "feat/big", &items(3)),
+            restack_kept(&git, &net, &down, repo, &mut cuts, 3),
             Err("could not read the PR of item 1: the GitHub CLI (gh) is not installed or not signed in".to_string())
         );
     }
@@ -8324,12 +8768,13 @@ mod tests {
     fn restack_repairs_an_item_whose_push_failed_above_a_squash_merge() {
         let (dir, remote) = stacked_repo();
         let (repo, origin) = (dir.path(), remote.path());
+        let mut cuts = stack_cuts(repo);
         let git = GitWorktrees::new(NoPromptRunner);
         let forge = squash_item_1(repo);
         // Item 2 is rebased onto main, from item 1's merged head, and its
         // push fails.
         let failing = failing_push_of("feat/big-2");
-        let done = restack(&git, &failing, &forge, repo, "feat/big", &items(3)).unwrap();
+        let done = restack_kept(&git, &failing, &forge, repo, &mut cuts, 3).unwrap();
         let (k, note) = done.stopped.clone().unwrap();
         assert_eq!(k, 2);
         assert!(note.starts_with("item 2's branch is rebased here but could not be pushed: "), "{note}");
@@ -8337,7 +8782,7 @@ mod tests {
         // The next Restack is not fooled by item 1's own commits, which the
         // remote's item 2 still holds and the squash has no equivalent of:
         // it pushes item 2, then restacks item 3 on it.
-        let again = restack(&git, &net(), &forge, repo, "feat/big", &items(3)).unwrap();
+        let again = restack_kept(&git, &net(), &forge, repo, &mut cuts, 3).unwrap();
         assert_eq!(again.stopped, None);
         assert_eq!((again.rebased, again.pushed, again.retargeted), (vec![3], vec![2, 3], vec![2]));
         assert_eq!(branch_tip(origin, "feat/big-2"), branch_tip(repo, "feat/big-2"));
@@ -8350,49 +8795,730 @@ mod tests {
     fn restack_repairs_an_item_whose_push_failed_two_above_a_squash_merge() {
         let (dir, remote) = stacked_repo();
         let (repo, origin) = (dir.path(), remote.path());
+        let mut cuts = stack_cuts(repo);
         let git = GitWorktrees::new(NoPromptRunner);
         let forge = squash_item_1(repo);
         // Item 2 goes through; item 3 is rebased on it, and its push fails.
-        let done = restack(&git, &failing_push_of("feat/big-3"), &forge, repo, "feat/big", &items(3)).unwrap();
+        let done = restack_kept(&git, &failing_push_of("feat/big-3"), &forge, repo, &mut cuts, 3).unwrap();
         assert_eq!(done.stopped.as_ref().map(|(k, _)| *k), Some(3));
         assert_eq!((done.rebased, done.pushed), (vec![2, 3], vec![2]));
         // The next Restack pushes item 3, with no remote-only note.
-        let again = restack(&git, &net(), &forge, repo, "feat/big", &items(3)).unwrap();
+        let again = restack_kept(&git, &net(), &forge, repo, &mut cuts, 3).unwrap();
         assert_eq!(again.stopped, None);
         assert_eq!((again.rebased, again.pushed), (vec![], vec![3]));
         assert_eq!(branch_tip(origin, "feat/big-3"), branch_tip(repo, "feat/big-3"));
         assert_eq!(git_in(repo, &["rev-list", "--count", "feat/big-2..feat/big-3"]), "1");
     }
 
+    /// Commit `file` with `body` to `branch` on the bare `origin` from a
+    /// clone of its own (a commit made on GitHub); the new commit.
+    fn commit_from_elsewhere(origin: &Path, branch: &str, file: &str, body: &str) -> String {
+        let dir = tempfile::tempdir().unwrap();
+        let url = origin.to_string_lossy().to_string();
+        git_in(dir.path(), &["clone", "-q", &url, "c"]);
+        let clone = dir.path().join("c");
+        git_in(&clone, &["config", "user.name", "o"]);
+        git_in(&clone, &["config", "user.email", "o@o"]);
+        git_in(&clone, &["config", "commit.gpgsign", "false"]);
+        git_in(&clone, &["switch", "-q", branch]);
+        commit_file(&clone, file, body, "on GitHub");
+        git_in(&clone, &["push", "-q", "origin", branch]);
+        git_in(&clone, &["rev-parse", "HEAD"])
+    }
+
+    /// Item 1 squash-merged, then a commit on GitHub to item 2 writes `x`
+    /// as `body` (item 2's own commit wrote it `2`); Restack. Item 3 must
+    /// end with only its own commit on item 2's new tip, with that `x`.
+    fn restack_keeps_a_remote_change_below_above_a_squash(body: &str) {
+        let (dir, remote) = stacked_repo();
+        let (repo, origin) = (dir.path(), remote.path());
+        let mut cuts = stack_cuts(repo);
+        let git = GitWorktrees::new(NoPromptRunner);
+        let forge = squash_item_1(repo);
+        commit_from_elsewhere(origin, "feat/big-2", "x", body);
+        let done = restack_kept(&git, &net(), &forge, repo, &mut cuts, 3).unwrap();
+        assert_eq!(done.stopped, None, "{body}");
+        assert_eq!((done.rebased.clone(), done.pushed.clone()), (vec![2, 3], vec![2, 3]), "{body}");
+        assert!(is_ancestor(repo, "origin/main", "feat/big-2"), "{body}");
+        assert_eq!(git_in(repo, &["show", "feat/big-2:x"]), body);
+        assert!(is_ancestor(repo, "feat/big-2", "feat/big-3"), "{body}");
+        assert_eq!(git_in(repo, &["rev-list", "--count", "feat/big-2..feat/big-3"]), "1", "{body}");
+        // The change made on GitHub is kept in item 3, not undone by a
+        // replay of item 2's old commit.
+        assert_eq!(git_in(repo, &["show", "feat/big-3:x"]), body);
+        assert_eq!(git_in(repo, &["show", "feat/big-3:three"]), "3");
+        assert_eq!(branch_tip(origin, "feat/big-3"), branch_tip(repo, "feat/big-3"));
+        assert!(git.is_clean(repo).unwrap() && no_rebase_left(repo));
+    }
+
+    /// As [`restack_keeps_a_remote_change_below_above_a_squash`], but an
+    /// earlier Restack had already moved item 2 onto main (from item 1's
+    /// merged head) and pushed it, and stopped before item 3: item 3 still
+    /// holds item 2's old commit and item 1's own commits. Then the commit
+    /// on GitHub to item 2.
+    fn restack_keeps_a_remote_change_below_a_rewritten_item(body: &str) {
+        let (dir, remote) = stacked_repo();
+        let (repo, origin) = (dir.path(), remote.path());
+        let mut cuts = stack_cuts(repo);
+        let git = GitWorktrees::new(NoPromptRunner);
+        let one = branch_tip(repo, "feat/big-1");
+        let forge = squash_item_1(repo);
+        git_in(repo, &["switch", "-q", "feat/big-2"]);
+        git_in(repo, &["rebase", "-q", "--onto", "origin/main", &one]);
+        git_in(repo, &["push", "-q", "--force", "origin", "feat/big-2"]);
+        // That Restack kept item 2's new cut point; item 3's is unchanged.
+        cuts.insert(2, git_in(repo, &["rev-parse", "origin/main"]));
+        git_in(repo, &["switch", "-q", "feat/big-3"]);
+        commit_from_elsewhere(origin, "feat/big-2", "x", body);
+        let done = restack_kept(&git, &net(), &forge, repo, &mut cuts, 3).unwrap();
+        assert_eq!(done.stopped, None, "{body}");
+        assert_eq!((done.rebased.clone(), done.pushed.clone()), (vec![3], vec![3]), "{body}");
+        assert_eq!(git_in(repo, &["show", "feat/big-2:x"]), body);
+        assert!(is_ancestor(repo, "feat/big-2", "feat/big-3"), "{body}");
+        assert_eq!(git_in(repo, &["rev-list", "--count", "feat/big-2..feat/big-3"]), "1", "{body}");
+        assert_eq!(git_in(repo, &["show", "feat/big-3:x"]), body);
+        assert_eq!(git_in(repo, &["show", "feat/big-3:three"]), "3");
+        assert_eq!(branch_tip(origin, "feat/big-3"), branch_tip(repo, "feat/big-3"));
+        assert!(git.is_clean(repo).unwrap() && no_rebase_left(repo));
+    }
+
     #[test]
-    fn restack_keeps_what_the_merged_items_branch_had_past_its_merged_head() {
+    fn restack_keeps_a_remote_change_below_an_item_an_earlier_restack_moved() {
+        // A revert of item 2's line, and an overlapping rewrite of it.
+        restack_keeps_a_remote_change_below_a_rewritten_item("1");
+        restack_keeps_a_remote_change_below_a_rewritten_item("2b");
+    }
+
+    /// `f`'s seven lines, `line <n>` but for `changed`.
+    fn seven_lines(changed: &[(usize, &str)]) -> String {
+        (1..=7)
+            .map(|n| changed.iter().find(|(l, _)| *l == n).map_or(format!("line {n}"), |(_, t)| t.to_string()))
+            .collect::<Vec<_>>()
+            .join("\n")
+    }
+
+    /// The stack with `f`: item 1 adds it, item 2 is cut from there and
+    /// changes its line 4 (`four`), item 3 is cut from item 2 and adds
+    /// `three`; all pushed. Then an earlier Restack's
+    /// work: item 1 changes line 2 (inside item 2's hunk's context), item 2
+    /// is rebased onto it and both pushed, and that Restack stopped before
+    /// item 3, which still holds item 2's old commit. Then a commit on
+    /// GitHub to item 2 sets line 4 back. The worktree is on item 3.
+    fn stack_with_item_2_moved_and_reverted_on_github() -> (tempfile::TempDir, tempfile::TempDir, Cuts) {
+        let (dir, remote) = stacked_repo();
+        let (repo, origin) = (dir.path(), remote.path());
+        let mut cuts = stack_cuts(repo);
+        git_in(repo, &["switch", "-q", "feat/big-1"]);
+        commit_file(repo, "f", &seven_lines(&[]), "f");
+        // Items 2 and 3 start again from there, each with one commit.
+        cuts.insert(2, branch_tip(repo, "feat/big-1"));
+        git_in(repo, &["switch", "-qC", "feat/big-2", "feat/big-1"]);
+        commit_file(repo, "f", &seven_lines(&[(4, "four")]), "four");
+        cuts.insert(3, branch_tip(repo, "feat/big-2"));
+        git_in(repo, &["switch", "-qC", "feat/big-3", "feat/big-2"]);
+        commit_file(repo, "three", "3", "item 3");
+        for k in 1..=3 {
+            git_in(repo, &["push", "-qf", "origin", &format!("feat/big-{k}")]);
+        }
+        git_in(repo, &["switch", "-q", "feat/big-1"]);
+        commit_file(repo, "f", &seven_lines(&[(2, "two")]), "two");
+        git_in(repo, &["switch", "-q", "feat/big-2"]);
+        git_in(repo, &["rebase", "-q", "feat/big-1"]);
+        // The earlier Restack kept item 2's new cut point.
+        cuts.insert(2, branch_tip(repo, "feat/big-1"));
+        for k in 1..=2 {
+            git_in(repo, &["push", "-qf", "origin", &format!("feat/big-{k}")]);
+        }
+        git_in(repo, &["switch", "-q", "feat/big-3"]);
+        commit_from_elsewhere(origin, "feat/big-2", "f", &seven_lines(&[(2, "two")]));
+        (dir, remote, cuts)
+    }
+
+    /// Restack moves item 3 from its cut point, item 2's old tip: only its
+    /// own commit is replayed, so the change made on GitHub stays, however
+    /// little item 2's reflog says.
+    fn restack_keeps_the_github_change_from_the_cut_point(repo: &Path, origin: &Path, cuts: &mut Cuts) {
+        let git = GitWorktrees::new(NoPromptRunner);
+        let done = restack_kept(&git, &net(), &RestackForge::default(), repo, cuts, 3).unwrap();
+        assert_eq!(done.stopped, None);
+        assert_eq!((done.rebased.clone(), done.pushed.clone()), (vec![3], vec![3]));
+        assert_eq!(git_in(repo, &["show", "feat/big-2:f"]), seven_lines(&[(2, "two")]));
+        assert_eq!(git_in(repo, &["show", "feat/big-3:f"]), seven_lines(&[(2, "two")]));
+        assert_eq!(git_in(repo, &["rev-list", "--count", "feat/big-2..feat/big-3"]), "1");
+        assert_eq!(branch_tip(origin, "feat/big-3"), branch_tip(repo, "feat/big-3"));
+        assert_eq!(cuts[&3], branch_tip(repo, "feat/big-2"), "item 3's new cut point");
+        assert!(git.is_clean(repo).unwrap() && no_rebase_left(repo));
+    }
+
+    #[test]
+    fn restack_moves_from_the_cut_point_when_item_2s_reflog_lost_its_old_commits() {
+        let (dir, remote, mut cuts) = stack_with_item_2_moved_and_reverted_on_github();
+        let (repo, origin) = (dir.path(), remote.path());
+        // Item 2's reflog lost every entry of its old commits (expired),
+        // keeping only those its tip still holds (fp1).
+        let tip = branch_tip(repo, "feat/big-2");
+        let entries = git_in(repo, &["log", "-g", "--format=%H", "refs/heads/feat/big-2"]);
+        let gone: Vec<usize> = entries
+            .lines()
+            .enumerate()
+            .filter(|(_, h)| !is_ancestor(repo, h, &tip))
+            .map(|(i, _)| i)
+            .collect();
+        assert!(!gone.is_empty());
+        for at in gone.into_iter().rev() {
+            git_in(repo, &["reflog", "delete", &format!("refs/heads/feat/big-2@{{{at}}}")]);
+        }
+        restack_keeps_the_github_change_from_the_cut_point(repo, origin, &mut cuts);
+    }
+
+    #[test]
+    fn restack_moves_from_the_cut_point_when_item_2_has_no_reflog() {
+        let (dir, remote, mut cuts) = stack_with_item_2_moved_and_reverted_on_github();
+        let (repo, origin) = (dir.path(), remote.path());
+        // Item 2 has no reflog (a new clone, say) (fp2).
+        std::fs::remove_file(repo.join(".git/logs/refs/heads/feat/big-2")).unwrap();
+        restack_keeps_the_github_change_from_the_cut_point(repo, origin, &mut cuts);
+    }
+
+    #[test]
+    fn restack_stops_at_an_item_with_no_cut_point() {
         let (dir, remote) = stacked_repo();
         let (repo, origin) = (dir.path(), remote.path());
         let git = GitWorktrees::new(NoPromptRunner);
-        // Item 1's PR merged at H; its branch here then gained a commit (T),
-        // which item 2 was put on (and item 3 on item 2).
-        let forge = squash_item_1(repo);
-        git_in(repo, &["switch", "-q", "feat/big-1"]);
-        commit_file(repo, "late", "1", "after the merge");
-        for k in 2..=3 {
-            git_in(repo, &["switch", "-q", &format!("feat/big-{k}")]);
-            git_in(repo, &["rebase", "-q", &format!("feat/big-{}", k - 1)]);
+        // Runs from before cut points were kept: none (item 1 needs none).
+        let mut cuts: Cuts = BTreeMap::new();
+        main_moves_on(repo, "c");
+        let (two, three) = (branch_tip(repo, "feat/big-2"), branch_tip(repo, "feat/big-3"));
+        let done = restack(&git, &net(), &RestackForge::default(), repo, "feat/big", &items_cut(3, &cuts)).unwrap();
+        assert_eq!(done.stopped, Some((2, unclear_base_note(2))));
+        assert_eq!((done.rebased.clone(), done.pushed.clone()), (vec![1], vec![1]));
+        assert_eq!(
+            restack_note("Big", &Ok(done)).0,
+            format!("‘Big’: Restack rebased and pushed item 1, then stopped at item 2: {}", unclear_base_note(2))
+        );
+        assert_eq!((branch_tip(repo, "feat/big-2"), branch_tip(repo, "feat/big-3")), (two.clone(), three.clone()));
+        assert_eq!((branch_tip(origin, "feat/big-2"), branch_tip(origin, "feat/big-3")), (two, three));
+        // A cut point that is not in the item's history is no better.
+        cuts.insert(2, git_in(repo, &["rev-parse", "main"]));
+        let done = restack_kept(&git, &net(), &RestackForge::default(), repo, &mut cuts, 3).unwrap();
+        assert_eq!(done.stopped, Some((2, unclear_base_note(2))));
+        assert!(git.is_clean(repo).unwrap() && no_rebase_left(repo));
+    }
+
+    #[test]
+    fn restack_keeps_item_1s_spec_and_plan_and_feeds_its_cut_points_forward() {
+        let (dir, remote) = stacked_repo();
+        let (repo, origin) = (dir.path(), remote.path());
+        let mut cuts = stack_cuts(repo);
+        let git = GitWorktrees::new(NoPromptRunner);
+        // main moves on twice, each time followed by a Restack.
+        for file in ["c", "d"] {
+            main_moves_on(repo, file);
+            let done = restack_kept(&git, &net(), &RestackForge::default(), repo, &mut cuts, 3).unwrap();
+            assert_eq!(done.stopped, None, "{file}");
+            assert_eq!(done.rebased, [1, 2, 3], "{file}");
+            // Item 1 keeps the idea's plan, committed on the task branch
+            // before the split; each item has just its own commits.
+            assert_eq!(git_in(repo, &["show", "feat/big-1:plan.md"]), "plan");
+            assert!(is_ancestor(repo, "origin/main", "feat/big-1"));
+            for k in 2..=3 {
+                let range = format!("feat/big-{}..feat/big-{k}", k - 1);
+                assert_eq!(git_in(repo, &["rev-list", "--count", &range]), "1", "{file} {k}");
+                // Each one's cut point is now the tip it sits on.
+                assert_eq!(cuts[&k], branch_tip(repo, &format!("feat/big-{}", k - 1)), "{file} {k}");
+            }
+            assert_eq!(branch_tip(origin, "feat/big-3"), branch_tip(repo, "feat/big-3"));
         }
-        let done = restack(&git, &net(), &forge, repo, "feat/big", &items(3)).unwrap();
+    }
+
+    #[test]
+    fn restack_notes_each_cut_point_for_its_run() {
+        let done = Ok(Restacked {
+            cut: vec![(2, "c2".into()), (3, "c3".into())],
+            ..Default::default()
+        });
+        let ids = [(1, "r-1".to_string()), (2, "r-2".to_string()), (3, "r-3".to_string())];
+        assert_eq!(
+            restack_cut_updates(&ids, &done),
+            [("r-2".to_string(), "c2".to_string()), ("r-3".to_string(), "c3".to_string())]
+        );
+        // Kept even when it stopped after them; nothing when it did not
+        // start, or for an item it was not given.
+        let stopped = Ok(Restacked {
+            cut: vec![(2, "c2".into()), (9, "c9".into())],
+            stopped: Some((3, "x".into())),
+            ..Default::default()
+        });
+        assert_eq!(restack_cut_updates(&ids, &stopped), [("r-2".to_string(), "c2".to_string())]);
+        assert!(restack_cut_updates(&ids, &Err("no".into())).is_empty());
+    }
+
+    /// Item 2 gains a commit adding `f` and `h`; item 3 is cut again from
+    /// there; all pushed. Then item 2's run is reworked: that commit is
+    /// amended to drop `h`, pushed, and the reflog entries no branch holds
+    /// any more expire (as `git gc` expires them). The worktree is on item 3.
+    fn stack_with_item_2_amended() -> (tempfile::TempDir, tempfile::TempDir, Cuts) {
+        let (dir, remote) = stacked_repo();
+        let repo = dir.path();
+        let mut cuts = stack_cuts(repo);
+        git_in(repo, &["switch", "-q", "feat/big-2"]);
+        std::fs::write(repo.join("f"), "f").unwrap();
+        std::fs::write(repo.join("h"), "h").unwrap();
+        git_in(repo, &["add", "f", "h"]);
+        git_in(repo, &["commit", "-qm", "item 2, more"]);
+        cuts.insert(3, branch_tip(repo, "feat/big-2"));
+        git_in(repo, &["switch", "-qC", "feat/big-3", "feat/big-2"]);
+        commit_file(repo, "three", "3", "item 3");
+        for k in 1..=3 {
+            git_in(repo, &["push", "-qf", "origin", &format!("feat/big-{k}")]);
+        }
+        git_in(repo, &["switch", "-q", "feat/big-2"]);
+        git_in(repo, &["rm", "-q", "h"]);
+        git_in(repo, &["commit", "-q", "--amend", "-m", "item 2, more, h dropped"]);
+        git_in(repo, &["push", "-qf", "origin", "feat/big-2"]);
+        git_in(repo, &["switch", "-q", "feat/big-3"]);
+        git_in(repo, &["reflog", "expire", "--expire-unreachable=now", "refs/heads/feat/big-2"]);
+        (dir, remote, cuts)
+    }
+
+    /// After Restack, item 3 holds only its own commit on item 2, without
+    /// the `h` item 2 dropped.
+    fn item_3_has_only_its_own_commit(repo: &Path, origin: &Path, done: &Restacked) {
         assert_eq!(done.stopped, None);
-        // Item 2 is on main, from H: the commit between H and T stays in it.
-        assert!(is_ancestor(repo, "origin/main", "feat/big-2"));
-        assert_eq!(git_in(repo, &["show", "feat/big-2:late"]), "1");
-        assert_eq!(git_in(repo, &["show", "feat/big-2:x"]), "2");
-        assert_eq!(git_in(repo, &["rev-list", "--count", "origin/main..feat/big-2"]), "2");
-        assert_eq!(branch_tip(origin, "feat/big-2"), branch_tip(repo, "feat/big-2"));
+        assert!(done.rebased.contains(&3) && done.pushed.contains(&3), "{done:?}");
+        assert!(is_ancestor(repo, "feat/big-2", "feat/big-3"));
         assert_eq!(git_in(repo, &["rev-list", "--count", "feat/big-2..feat/big-3"]), "1");
+        assert!(git_in(repo, &["ls-tree", "--name-only", "feat/big-3"]).lines().all(|f| f != "h"), "h came back");
+        assert_eq!(git_in(repo, &["show", "feat/big-3:f"]), "f");
+        assert_eq!(git_in(repo, &["show", "feat/big-3:three"]), "3");
+        assert_eq!(branch_tip(origin, "feat/big-3"), branch_tip(repo, "feat/big-3"));
+    }
+
+    #[test]
+    fn restack_never_brings_back_what_an_amend_dropped_below() {
+        let (dir, remote, mut cuts) = stack_with_item_2_amended();
+        let (repo, origin) = (dir.path(), remote.path());
+        let git = GitWorktrees::new(NoPromptRunner);
+        let done = restack_kept(&git, &net(), &RestackForge::default(), repo, &mut cuts, 3).unwrap();
+        item_3_has_only_its_own_commit(repo, origin, &done);
+    }
+
+    #[test]
+    fn restack_never_brings_back_what_an_amend_dropped_above_a_squash() {
+        let (dir, remote, mut cuts) = stack_with_item_2_amended();
+        let (repo, origin) = (dir.path(), remote.path());
+        let git = GitWorktrees::new(NoPromptRunner);
+        let forge = squash_item_1(repo);
+        let done = restack_kept(&git, &net(), &forge, repo, &mut cuts, 3).unwrap();
+        assert!(is_ancestor(repo, "origin/main", "feat/big-2"));
+        item_3_has_only_its_own_commit(repo, origin, &done);
+    }
+
+    /// Item 2 gains a commit adding `f` and `h` (`X`), pushed; the worktree
+    /// is left on item 2.
+    fn item_2_gains_f_and_h(repo: &Path) {
+        git_in(repo, &["switch", "-q", "feat/big-2"]);
+        std::fs::write(repo.join("f"), "f").unwrap();
+        std::fs::write(repo.join("h"), "h").unwrap();
+        git_in(repo, &["add", "f", "h"]);
+        git_in(repo, &["commit", "-qm", "item 2, more"]);
+        git_in(repo, &["push", "-q", "origin", "feat/big-2"]);
+    }
+
+    /// Item 2's last commit is amended to drop `h`, and force-pushed; the
+    /// worktree is left on item 2.
+    fn item_2_drops_h(repo: &Path) {
+        git_in(repo, &["switch", "-q", "feat/big-2"]);
+        git_in(repo, &["rm", "-q", "h"]);
+        git_in(repo, &["commit", "-q", "--amend", "-m", "item 2, more, h dropped"]);
+        git_in(repo, &["push", "-qf", "origin", "feat/big-2"]);
+    }
+
+    /// GitHub's "Update branch" on `branch`'s PR: `from` merged into it on
+    /// the bare `origin`.
+    fn update_branch_on_github(origin: &Path, branch: &str, from: &str) {
+        let dir = tempfile::tempdir().unwrap();
+        let url = origin.to_string_lossy().to_string();
+        git_in(dir.path(), &["clone", "-q", &url, "c"]);
+        let clone = dir.path().join("c");
+        git_in(&clone, &["config", "user.name", "o"]);
+        git_in(&clone, &["config", "user.email", "o@o"]);
+        git_in(&clone, &["config", "commit.gpgsign", "false"]);
+        git_in(&clone, &["switch", "-q", branch]);
+        git_in(&clone, &["merge", "-q", "--no-edit", &format!("origin/{from}")]);
+        git_in(&clone, &["push", "-q", "origin", branch]);
+    }
+
+    /// R31, route 1: GitHub merged item 2's commit `X` into item 3 ("Update
+    /// branch"), which the R23 fast-forward brings here, and then `X` was
+    /// amended. Item 3 still has its old cut point, under `X`. Moving it
+    /// from there would replay `X` and bring `h` back; past the merge,
+    /// nothing tells its own commits apart, so Restack stops at it, whether
+    /// or not item 2's reflog still holds `X`.
+    #[test]
+    fn restack_stops_at_an_item_github_merged_the_item_below_into() {
+        for expired in [false, true] {
+            let (dir, remote) = stacked_repo();
+            let (repo, origin) = (dir.path(), remote.path());
+            let mut cuts = stack_cuts(repo);
+            let git = GitWorktrees::new(NoPromptRunner);
+            item_2_gains_f_and_h(repo);
+            update_branch_on_github(origin, "feat/big-3", "feat/big-2");
+            item_2_drops_h(repo);
+            if expired {
+                git_in(repo, &["reflog", "expire", "--expire-unreachable=now", "refs/heads/feat/big-2"]);
+            }
+            git_in(repo, &["switch", "-q", "feat/big-1"]);
+            let merged = branch_tip(origin, "feat/big-3");
+            let done = restack_kept(&git, &net(), &RestackForge::default(), repo, &mut cuts, 3).unwrap();
+            assert_eq!(done.stopped, Some((3, unclear_base_note(3))), "{expired}");
+            assert!(!done.rebased.contains(&3) && !done.pushed.contains(&3), "{expired} {done:?}");
+            // Item 3 is as GitHub left it, here (fast-forwarded) and there.
+            assert_eq!(branch_tip(repo, "feat/big-3"), merged, "{expired}");
+            assert_eq!(branch_tip(origin, "feat/big-3"), merged, "{expired}");
+            assert_eq!(git.current_branch(repo).unwrap(), "feat/big-1");
+            assert!(git.is_clean(repo).unwrap() && no_rebase_left(repo));
+        }
+    }
+
+    /// Item 2 gains `X` (`f` and `h`); item 3 is moved onto it by hand (or
+    /// by a Restack whose cut point was never saved), so its cut point is
+    /// still item 2's tip from before `X`; both pushed. Then `X` is amended
+    /// to drop `h`, and pushed. Item 2's reflog keeps `X`. The worktree is
+    /// on item 3.
+    fn stack_with_item_3_moved_by_hand_and_item_2_amended() -> (tempfile::TempDir, tempfile::TempDir, Cuts) {
+        let (dir, remote) = stacked_repo();
+        let repo = dir.path();
+        let cuts = stack_cuts(repo);
+        item_2_gains_f_and_h(repo);
+        git_in(repo, &["switch", "-q", "feat/big-3"]);
+        git_in(repo, &["rebase", "-q", "feat/big-2"]);
+        git_in(repo, &["push", "-qf", "origin", "feat/big-3"]);
+        item_2_drops_h(repo);
+        git_in(repo, &["switch", "-q", "feat/big-3"]);
+        (dir, remote, cuts)
+    }
+
+    /// R31, route 2: an item moved by hand onto a commit of the item below
+    /// that was rewritten since is moved from where it left that item (the
+    /// fork point, by the item below's reflog), newer than its stale cut
+    /// point: `X` is not replayed, and `h` stays dropped.
+    #[test]
+    fn restack_moves_an_item_moved_by_hand_from_where_it_left_the_item_below() {
+        let (dir, remote, mut cuts) = stack_with_item_3_moved_by_hand_and_item_2_amended();
+        let (repo, origin) = (dir.path(), remote.path());
+        let git = GitWorktrees::new(NoPromptRunner);
+        let done = restack_kept(&git, &net(), &RestackForge::default(), repo, &mut cuts, 3).unwrap();
+        item_3_has_only_its_own_commit(repo, origin, &done);
+        assert_eq!(cuts[&3], branch_tip(repo, "feat/big-2"), "item 3's new cut point");
+    }
+
+    /// ffreset.sh: item 3 has commits of its own (`three`, `four`), all
+    /// pushed. By mistake, item 2 is fast-forwarded to item 3's tip and reset
+    /// back; with `partial`, item 3 then gains another commit (`five`), so
+    /// item 2's reflog holds an older tip of item 3. Item 2 then gains a
+    /// commit; both pushed. The worktree is on item 3.
+    fn stack_with_item_2_once_at_item_3(partial: bool) -> (tempfile::TempDir, tempfile::TempDir, Cuts) {
+        let (dir, remote) = stacked_repo();
+        let repo = dir.path();
+        let cuts = stack_cuts(repo);
+        git_in(repo, &["switch", "-q", "feat/big-3"]);
+        commit_file(repo, "four", "4", "item 3, more");
+        git_in(repo, &["push", "-q", "origin", "feat/big-3"]);
+        git_in(repo, &["switch", "-q", "feat/big-2"]);
+        git_in(repo, &["merge", "-q", "--ff-only", "feat/big-3"]);
+        git_in(repo, &["reset", "-q", "--hard", &cuts[&3]]);
+        if partial {
+            git_in(repo, &["switch", "-q", "feat/big-3"]);
+            commit_file(repo, "five", "5", "item 3, later");
+            git_in(repo, &["push", "-q", "origin", "feat/big-3"]);
+            git_in(repo, &["switch", "-q", "feat/big-2"]);
+        }
+        commit_file(repo, "g", "2", "item 2, more");
+        git_in(repo, &["push", "-qf", "origin", "feat/big-2"]);
+        git_in(repo, &["switch", "-q", "feat/big-3"]);
+        (dir, remote, cuts)
+    }
+
+    /// R33: a fork point at item 3's own commits (item 2's reflog holds
+    /// them from the mistake) is refused, so Restack stops at item 3 rather
+    /// than moving it without them, and pushing that.
+    #[test]
+    fn restack_stops_when_the_item_below_once_held_the_items_own_commits() {
+        for partial in [false, true] {
+            let (dir, remote, mut cuts) = stack_with_item_2_once_at_item_3(partial);
+            let (repo, origin) = (dir.path(), remote.path());
+            let git = GitWorktrees::new(NoPromptRunner);
+            let three = branch_tip(repo, "feat/big-3");
+            assert_eq!(branch_tip(origin, "feat/big-3"), three, "{partial}");
+            let done = restack_kept(&git, &net(), &RestackForge::default(), repo, &mut cuts, 3).unwrap();
+            assert_eq!(done.stopped, Some((3, unclear_base_note(3))), "{partial}");
+            assert!(!done.rebased.contains(&3) && !done.pushed.contains(&3), "{partial} {done:?}");
+            assert_eq!(branch_tip(repo, "feat/big-3"), three, "{partial}");
+            assert_eq!(branch_tip(origin, "feat/big-3"), three, "{partial}");
+            assert!(git.is_clean(repo).unwrap() && no_rebase_left(repo));
+        }
+    }
+
+    /// R33: sync_base with such a fork point falls back to its plain
+    /// rebase, which keeps the item's own commits.
+    #[test]
+    fn sync_base_keeps_the_items_own_commits_the_item_below_once_held() {
+        let (dir, _remote, cuts) = stack_with_item_2_once_at_item_3(true);
+        let repo = dir.path();
+        let git = GitWorktrees::new(NoPromptRunner);
+        let (synced, _) =
+            sync_base(&git, &net(), repo, "origin", "feat/big-2", None, Some((&cuts[&3], "feat/big-2"))).unwrap();
+        assert_eq!(synced, Synced::Rebased);
+        assert!(is_ancestor(repo, "feat/big-2", "feat/big-3"));
+        assert_eq!(git_in(repo, &["rev-list", "--count", "feat/big-2..feat/big-3"]), "3");
+        for (file, body) in [("three", "3"), ("four", "4"), ("five", "5")] {
+            assert_eq!(git_in(repo, &["show", &format!("feat/big-3:{file}")]), body);
+        }
+    }
+
+    /// An item's cut point never moves back to a commit under it (R31): an
+    /// item already on its base keeps a newer cut point, so a commit the
+    /// item below dropped since is not taken for the item's own.
+    #[test]
+    fn restack_keeps_a_newer_cut_point_of_an_item_already_on_its_base() {
+        let (dir, remote) = stacked_repo();
+        let (repo, origin) = (dir.path(), remote.path());
+        let mut cuts = stack_cuts(repo);
+        let git = GitWorktrees::new(NoPromptRunner);
+        // Item 1 gains `d`; item 2 is moved onto it as sync_base moves it,
+        // so its cut point is item 1's new tip; both pushed.
+        git_in(repo, &["switch", "-q", "feat/big-1"]);
+        commit_file(repo, "d", "d", "item 1, d");
+        git_in(repo, &["switch", "-q", "feat/big-2"]);
+        git_in(repo, &["rebase", "-q", "feat/big-1"]);
+        cuts.insert(2, branch_tip(repo, "feat/big-1"));
+        for k in 1..=2 {
+            git_in(repo, &["push", "-qf", "origin", &format!("feat/big-{k}")]);
+        }
+        // Item 1 then drops `d` again, here and on the remote.
+        git_in(repo, &["switch", "-q", "feat/big-1"]);
+        git_in(repo, &["reset", "-q", "--hard", "HEAD~1"]);
+        git_in(repo, &["push", "-qf", "origin", "feat/big-1"]);
+        git_in(repo, &["switch", "-q", "feat/big-2"]);
+        let newer = cuts[&2].clone();
+        // Item 2 sits on item 1 already: its cut point stays where it was.
+        let done = restack_kept(&git, &net(), &RestackForge::default(), repo, &mut cuts, 2).unwrap();
+        assert_eq!(done.stopped, None);
+        assert!(done.rebased.is_empty());
+        assert_eq!(cuts[&2], newer);
+        // Once item 1 moves, item 2 is moved without `d`.
+        main_moves_on(repo, "c");
+        let done = restack_kept(&git, &net(), &RestackForge::default(), repo, &mut cuts, 2).unwrap();
+        assert_eq!(done.stopped, None);
+        assert_eq!(done.rebased, [1, 2]);
+        assert_eq!(git_in(repo, &["rev-list", "--count", "feat/big-1..feat/big-2"]), "1");
+        assert!(git_in(repo, &["ls-tree", "--name-only", "feat/big-2"]).lines().all(|f| f != "d"), "d came back");
+        assert_eq!(branch_tip(origin, "feat/big-2"), branch_tip(repo, "feat/big-2"));
+    }
+
+    #[test]
+    fn a_cut_point_moves_only_forward() {
+        let dir = temp_repo();
+        let repo = dir.path();
+        let git = GitWorktrees::new(NoPromptRunner);
+        let base = branch_tip(repo, "main");
+        commit_file(repo, "b", "1", "b");
+        let b = branch_tip(repo, "main");
+        commit_file(repo, "c", "1", "c");
+        let c = branch_tip(repo, "main");
+        // None yet, or a newer one: it moves.
+        assert!(cut_moves(&git, repo, None, &b));
+        assert!(cut_moves(&git, repo, Some(&base), &b));
+        assert!(cut_moves(&git, repo, Some(&b), &b));
+        // Back to an older one: it stays.
+        assert!(!cut_moves(&git, repo, Some(&c), &b));
+        // An old one that marks nothing here (not a commit here, or not in
+        // the branch's history) is no cut point: it moves.
+        assert!(cut_moves(&git, repo, Some("0123456789abcdef0123456789abcdef01234567"), &b));
+        git_in(repo, &["switch", "-qc", "other", &base]);
+        commit_file(repo, "o", "1", "o");
+        let o = branch_tip(repo, "other");
+        git_in(repo, &["switch", "-q", "main"]);
+        assert!(cut_moves(&git, repo, Some(&o), &b));
+    }
+
+    /// The item above a merged item, moved onto commits its branch gained
+    /// after the merge (`T`): Restack would drop them as the merged item's
+    /// work, so it stops (R31). Moved by the app (its cut point is `T`) or
+    /// by hand (its cut point is the merged head, and item 1's reflog says
+    /// it left item 1 at `T`).
+    #[test]
+    fn restack_stops_above_a_merged_item_that_gained_a_commit_after_its_merge() {
+        for by_app in [true, false] {
+            let (dir, remote) = stacked_repo();
+            let (repo, origin) = (dir.path(), remote.path());
+            let mut cuts = stack_cuts(repo);
+            let git = GitWorktrees::new(NoPromptRunner);
+            // Item 1's PR merged at H; its branch here then gained a commit
+            // (T), which item 2 was put on (and item 3 on item 2).
+            let forge = squash_item_1(repo);
+            git_in(repo, &["switch", "-q", "feat/big-1"]);
+            commit_file(repo, "late", "1", "after the merge");
+            for k in 2..=3 {
+                git_in(repo, &["switch", "-q", &format!("feat/big-{k}")]);
+                git_in(repo, &["rebase", "-q", &format!("feat/big-{}", k - 1)]);
+            }
+            if by_app {
+                cuts.insert(2, branch_tip(repo, "feat/big-1"));
+            }
+            cuts.insert(3, branch_tip(repo, "feat/big-2"));
+            let (two, three) = (branch_tip(repo, "feat/big-2"), branch_tip(repo, "feat/big-3"));
+            let pushed = branch_tip(origin, "feat/big-2");
+            let done = restack_kept(&git, &net(), &forge, repo, &mut cuts, 3).unwrap();
+            assert_eq!(done.stopped, Some((2, unclear_base_note(2))), "{by_app}");
+            assert!(done.rebased.is_empty() && done.pushed.is_empty(), "{by_app} {done:?}");
+            // T stays in item 2, which is untouched here and there.
+            assert_eq!(git_in(repo, &["show", "feat/big-2:late"]), "1", "{by_app}");
+            assert_eq!((branch_tip(repo, "feat/big-2"), branch_tip(repo, "feat/big-3")), (two, three));
+            assert_eq!(branch_tip(origin, "feat/big-2"), pushed, "{by_app}");
+            assert!(git.is_clean(repo).unwrap() && no_rebase_left(repo));
+        }
+    }
+
+    /// After a merge commit (not a squash), the merged head is in the
+    /// default branch, under the cut point Restack gave the item above: it
+    /// is moved again each time main moves, with no stop.
+    #[test]
+    fn restack_moves_the_item_above_an_item_merged_with_a_merge_commit_each_time() {
+        let (dir, remote) = stacked_repo();
+        let (repo, origin) = (dir.path(), remote.path());
+        let mut cuts = stack_cuts(repo);
+        let git = GitWorktrees::new(NoPromptRunner);
+        let one = branch_tip(repo, "feat/big-1");
+        git_in(repo, &["switch", "-q", "main"]);
+        git_in(repo, &["merge", "-q", "--no-ff", "-m", "Merge #1", "feat/big-1"]);
+        git_in(repo, &["push", "-q", "origin", "main"]);
+        git_in(repo, &["switch", "-q", "feat/big-3"]);
+        let forge = RestackForge {
+            merged: vec![(format!("{PR}1"), one)],
+            ..Default::default()
+        };
+        for file in ["c", "d"] {
+            let done = restack_kept(&git, &net(), &forge, repo, &mut cuts, 3).unwrap();
+            assert_eq!(done.stopped, None, "{file}");
+            assert_eq!(done.rebased, [2, 3], "{file}");
+            assert_eq!(git_in(repo, &["rev-list", "--count", "origin/main..feat/big-2"]), "1", "{file}");
+            assert_eq!(git_in(repo, &["rev-list", "--count", "feat/big-2..feat/big-3"]), "1", "{file}");
+            assert_eq!(branch_tip(origin, "feat/big-3"), branch_tip(repo, "feat/big-3"));
+            main_moves_on(repo, file);
+        }
+    }
+
+    /// Restack moves an item onto the branch below, by its full name: a tag
+    /// named like it is not its base (R31).
+    #[test]
+    fn restack_moves_onto_the_branch_below_not_a_tag_named_like_it() {
+        let (dir, remote) = stacked_repo();
+        let (repo, origin) = (dir.path(), remote.path());
+        let mut cuts = stack_cuts(repo);
+        let git = GitWorktrees::new(NoPromptRunner);
+        let base = branch_tip(repo, "main");
+        git_in(repo, &["tag", "feat/big-1", &base]);
+        main_moves_on(repo, "c");
+        let done = restack_kept(&git, &net(), &RestackForge::default(), repo, &mut cuts, 3).unwrap();
+        assert_eq!(done.stopped, None);
+        assert_eq!(done.rebased, [1, 2, 3]);
+        let one = branch_tip(repo, "feat/big-1");
+        assert!(is_ancestor(repo, &one, "refs/heads/feat/big-2"));
+        assert_eq!(cuts[&2], one, "item 2's cut point is the commit it was moved onto");
+        assert_eq!(branch_tip(origin, "feat/big-2"), branch_tip(repo, "feat/big-2"));
+    }
+
+    /// The item above a merged item whose PR head was not read and whose
+    /// branch is gone here is still not the lowest item: it is moved from
+    /// its cut point, not plainly rebased, which would replay the merged
+    /// item's commits onto their squash (R31).
+    #[test]
+    fn restack_moves_the_item_above_a_merged_item_it_knows_nothing_of_from_its_cut_point() {
+        let (dir, remote) = stacked_repo();
+        let (repo, origin) = (dir.path(), remote.path());
+        let mut cuts = stack_cuts(repo);
+        let git = GitWorktrees::new(NoPromptRunner);
+        squash_item_1(repo);
+        git_in(repo, &["branch", "-qD", "feat/big-1"]);
+        let forge = RestackForge {
+            merged: vec![(format!("{PR}1"), String::new())],
+            ..Default::default()
+        };
+        let done = restack_kept(&git, &net(), &forge, repo, &mut cuts, 3).unwrap();
+        assert_eq!(done.stopped, None);
+        assert_eq!(done.rebased, [2, 3]);
+        assert_eq!(git_in(repo, &["rev-list", "--count", "origin/main..feat/big-2"]), "1");
+        assert_eq!(git_in(repo, &["show", "feat/big-2:x"]), "2");
+        assert_eq!(branch_tip(origin, "feat/big-2"), branch_tip(repo, "feat/big-2"));
+    }
+
+    #[test]
+    fn sync_base_replays_from_a_cut_point_above_item_1_only() {
+        // Item 1 keeps the spec and plan below it (R30); a run that is not
+        // an item has no cut point.
+        assert_eq!(sync_cut(None, Some("c"), "origin/main"), None);
+        assert_eq!(sync_cut(Some(1), Some("c"), "origin/main"), None);
+        assert_eq!(sync_cut(Some(2), Some("c"), "feat/big-1"), Some(("c", "feat/big-1")));
+        assert_eq!(sync_cut(Some(2), None, "feat/big-1"), None);
+    }
+
+    /// sync_base moves an item above item 1 from its cut point, or from
+    /// where it left the item below when that is newer (R31), as Restack
+    /// does; the commit it now sits on is its new cut point, even when the
+    /// item below was rewritten under the old one.
+    #[test]
+    fn sync_base_replays_only_an_items_own_commits() {
+        let git = GitWorktrees::new(NoPromptRunner);
+        // Item 2 amended, its reflog expired: from the cut point.
+        let (dir, _remote, cuts) = stack_with_item_2_amended();
+        let repo = dir.path();
+        let (synced, at) =
+            sync_base(&git, &net(), repo, "origin", "feat/big-2", None, Some((&cuts[&3], "feat/big-2"))).unwrap();
+        assert_eq!(synced, Synced::Rebased);
+        let two = branch_tip(repo, "feat/big-2");
+        assert_eq!(at.as_deref(), Some(two.as_str()));
+        assert_eq!(git_in(repo, &["rev-list", "--count", "feat/big-2..feat/big-3"]), "1");
+        assert!(git_in(repo, &["ls-tree", "--name-only", "feat/big-3"]).lines().all(|f| f != "h"), "h came back");
+        assert_eq!(synced_cut(&git, repo, Some(&cuts[&3]), &synced, at), Some(two));
+        // Item 3 moved by hand, its cut point stale: from the fork point.
+        let (dir, _remote, cuts) = stack_with_item_3_moved_by_hand_and_item_2_amended();
+        let repo = dir.path();
+        let (synced, _) =
+            sync_base(&git, &net(), repo, "origin", "feat/big-2", None, Some((&cuts[&3], "feat/big-2"))).unwrap();
+        assert_eq!(synced, Synced::Rebased);
+        assert_eq!(git_in(repo, &["rev-list", "--count", "feat/big-2..feat/big-3"]), "1");
+        assert!(git_in(repo, &["ls-tree", "--name-only", "feat/big-3"]).lines().all(|f| f != "h"), "h came back");
+        // Up to date: the commit it sits on, unless that is older than its
+        // cut point.
+        let three = branch_tip(repo, "feat/big-3");
+        let (synced, at) = sync_base(&git, &net(), repo, "origin", "feat/big-2", None, None).unwrap();
+        assert_eq!(synced, Synced::UpToDate);
+        let two = branch_tip(repo, "feat/big-2");
+        assert_eq!(synced_cut(&git, repo, Some(&two), &synced, at.clone()), Some(two.clone()));
+        assert_eq!(synced_cut(&git, repo, Some(&three), &synced, at), None);
+        assert_eq!(synced_cut(&git, repo, None, &Synced::Published("origin".into()), None), None);
+    }
+
+    #[test]
+    fn restack_keeps_a_revert_made_on_github_below_above_a_squash() {
+        // Item 2 wrote `x` 1 → 2; the GitHub commit sets it back to 1.
+        restack_keeps_a_remote_change_below_above_a_squash("1");
+    }
+
+    #[test]
+    fn restack_keeps_an_overlapping_change_made_on_github_below_above_a_squash() {
+        // The GitHub commit rewrites the line item 2's commit wrote: a
+        // replay of that commit would conflict.
+        restack_keeps_a_remote_change_below_above_a_squash("2b");
     }
 
     #[test]
     fn restack_repairs_a_push_that_failed_after_a_rebase_moved_its_context() {
         let (dir, remote) = stacked_repo();
         let (repo, origin) = (dir.path(), remote.path());
+        let mut cuts = stack_cuts(repo);
         let git = GitWorktrees::new(NoPromptRunner);
         let lines = |changed: &[(usize, &str)]| {
             (1..=7)
@@ -8408,6 +9534,9 @@ mod tests {
         commit_file(repo, "f", &lines(&[(4, "four")]), "four");
         git_in(repo, &["switch", "-q", "feat/big-3"]);
         git_in(repo, &["rebase", "-q", "feat/big-2"]);
+        // Each moved onto the one below as the app's sync_base moves them.
+        cuts.insert(2, branch_tip(repo, "feat/big-1"));
+        cuts.insert(3, branch_tip(repo, "feat/big-2"));
         for k in 1..=3 {
             git_in(repo, &["push", "-qf", "origin", &format!("feat/big-{k}")]);
         }
@@ -8417,12 +9546,12 @@ mod tests {
         commit_file(repo, "f", &lines(&[(2, "two")]), "two");
         git_in(repo, &["switch", "-q", "feat/big-3"]);
         let failing = failing_push_of("feat/big-2");
-        let done = restack(&git, &failing, &RestackForge::default(), repo, "feat/big", &items(3)).unwrap();
+        let done = restack_kept(&git, &failing, &RestackForge::default(), repo, &mut cuts, 3).unwrap();
         assert_eq!(done.stopped.as_ref().map(|(k, _)| *k), Some(2));
         assert_eq!((done.rebased, done.pushed), (vec![2], vec![1]));
         // Item 2's branch here held the remote's work (its reflog shows it):
         // the next Restack pushes it, with no remote-only note.
-        let again = restack(&git, &net(), &RestackForge::default(), repo, "feat/big", &items(3)).unwrap();
+        let again = restack_kept(&git, &net(), &RestackForge::default(), repo, &mut cuts, 3).unwrap();
         assert_eq!(again.stopped, None);
         assert_eq!(again.pushed, [2, 3]);
         assert_eq!(branch_tip(origin, "feat/big-2"), branch_tip(repo, "feat/big-2"));
@@ -8434,22 +9563,37 @@ mod tests {
         let note = |done: Result<Restacked, String>| restack_note("Big", &done);
         assert_eq!(
             note(Ok(Restacked::default())),
-            ("‘Big’: Restack found every item up to date".to_string(), false)
+            ("Restack: the stack is already up to date".to_string(), false)
         );
         let moved = Restacked {
             rebased: vec![2, 3],
             pushed: vec![2, 3],
             retargeted: vec![2],
+            based: vec![(format!("{PR}5"), "main".into())],
             ..Default::default()
         };
         assert_eq!(
             note(Ok(moved.clone())),
-            (
-                "‘Big’: Restack rebased and pushed items 2, 3 and based the PR of item 2 on the new base"
-                    .to_string(),
-                false
-            )
+            ("Restack: rebased and pushed items 2 and 3; based PR #5 on main".to_string(), false)
         );
+        let mixed = Restacked {
+            rebased: vec![1, 2, 3, 5],
+            pushed: vec![1, 2, 3, 4],
+            retargeted: vec![2, 4],
+            based: vec![(format!("{PR}5"), "main".into()), (format!("{PR}7"), "main".into())],
+            ..Default::default()
+        };
+        assert_eq!(
+            note(Ok(mixed)).0,
+            "Restack: rebased and pushed items 1, 2 and 3; rebased item 5; pushed item 4; based PRs #5 and #7 on main"
+        );
+        // A PR whose URL has no number is named by its item.
+        let unnumbered = Restacked {
+            retargeted: vec![2],
+            based: vec![("https://example.com/x".into(), "main".into())],
+            ..Default::default()
+        };
+        assert_eq!(note(Ok(unnumbered)).0, "Restack: based the PR of item 2 on main");
         let stopped = Restacked {
             rebased: vec![1],
             stopped: Some((2, "the branch conflicts with feat/big-1: x; resolve it and Retry".into())),

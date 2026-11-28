@@ -1441,6 +1441,9 @@ mod tests {
             "Check that the change does what the original request asked, not only what the spec says."
         ));
         assert!(review.contains("When an `item` input is present, review only that item"));
+        assert!(review.contains(
+            "With an `item` input, item 1's pull request also carries the spec and plan documents committed before the split: they are expected, and they are not findings."
+        ));
     }
 
     #[test]

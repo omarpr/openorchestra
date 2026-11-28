@@ -102,6 +102,11 @@ pub struct Run {
     /// the app, which knows the branches.
     #[serde(default)]
     pub base: Option<String>,
+    /// For an item run, the commit its branch was cut from, or last
+    /// rebased onto: everything past it in the branch is the item's own
+    /// (R29). Set by the app; `None` for a run from before it was kept.
+    #[serde(default)]
+    pub cut_from: Option<String>,
 }
 
 /// The items of a split stage's `outputs`, or why the plan cannot be
@@ -252,6 +257,7 @@ impl Run {
             inherited: BTreeMap::new(),
             idea_request: None,
             base: None,
+            cut_from: None,
         };
         let step = run.begin(bp, &bp.start.clone(), now);
         (run, step)
@@ -848,6 +854,7 @@ impl Run {
                 inherited: inherited.clone(),
                 idea_request: Some(self.request.clone()),
                 base: None,
+                cut_from: None,
             })
             .collect::<Vec<_>>();
         self.paused = false;
@@ -1221,6 +1228,32 @@ pub fn chain_release(items: &[Run], idea: &str, finished: u32) -> Option<String>
         .filter(of_idea)
         .find(|r| r.item == Some(finished + 1) && matches!(r.state, RunState::Held { .. }))?;
     completed.then(|| next.id.clone())
+}
+
+/// Release the item after item `finished` of idea `idea` (its run id), as
+/// [`chain_release`] picks it: it is queued (at `now`), and every later
+/// item of the idea still held waits on the item just before it again, as
+/// after the split. The released item's id;
+/// `None`, changing nothing, when none is released. `items` may hold other
+/// ideas' items.
+pub fn chain_advance(items: &mut [Run], idea: &str, finished: u32, now: &str) -> Option<String> {
+    let next = chain_release(items, idea, finished)?;
+    let released = finished + 1;
+    for run in items
+        .iter_mut()
+        .filter(|r| r.parent.as_deref() == Some(idea))
+    {
+        if run.id == next {
+            run.state = RunState::Queued {
+                since: now.to_string(),
+            };
+        } else if matches!(run.state, RunState::Held { .. }) {
+            if let Some(k) = run.item.filter(|&k| k > released) {
+                run.state = RunState::Held { on: k - 1 };
+            }
+        }
+    }
+    Some(next)
 }
 
 /// Item `failed` of idea `idea` (its run id) failed or waits for the owner:
@@ -2419,10 +2452,18 @@ mod tests {
         let o = v.as_object_mut().unwrap();
         o.remove("extra_rounds");
         o.remove("attempts_at_retry");
-        for key in ["parent", "item", "inherited", "idea_request"] {
+        for key in [
+            "parent",
+            "item",
+            "inherited",
+            "idea_request",
+            "base",
+            "cut_from",
+        ] {
             o.remove(key);
         }
         let run: Run = serde_json::from_value(v).unwrap();
+        assert!(run.base.is_none() && run.cut_from.is_none());
         assert!(run.extra_rounds.is_empty() && run.attempts_at_retry == 0);
         assert_eq!((run.parent, run.item), (None, None));
         assert!(run.inherited.is_empty() && run.idea_request.is_none());
@@ -2846,6 +2887,35 @@ mod tests {
         complete(&bp, &mut a[2]);
         // The last item releases nothing.
         assert_eq!(chain_release(&a, "r1", 3), None);
+    }
+
+    #[test]
+    fn advance_queues_the_next_item_and_repoints_the_held_ones() {
+        let (bp, _, _, mut all) = two_ideas(4, 2);
+        // Item 1 failed: the items after it wait on it.
+        fail_item(&bp, &mut all[0]);
+        chain_hold(&mut all, "r1", 1);
+        assert_eq!(all[2].state, RunState::Held { on: 1 });
+        // Nothing moves before it completes.
+        assert_eq!(chain_advance(&mut all, "r1", 1, T), None);
+        assert_eq!(all[1].state, RunState::Held { on: 1 });
+        // Retried, it completes: item 2 is queued, items 3 and 4 now wait
+        // each on the one before it, as after a split, and the other
+        // idea's held item is left alone.
+        assert!(matches!(all[0].retry(&bp, None, T), Step::Start { .. }));
+        all[0].apply_result(&bp, done("", &[]), T);
+        let now = "2026-11-26T12:00:00Z";
+        assert_eq!(
+            chain_advance(&mut all, "r1", 1, now).as_deref(),
+            Some("r1-2")
+        );
+        assert_eq!(all[1].state, RunState::Queued { since: now.into() });
+        assert_eq!(all[2].state, RunState::Held { on: 2 });
+        assert_eq!(all[3].state, RunState::Held { on: 3 });
+        assert_eq!(all[5].state, RunState::Held { on: 1 });
+        // Released once: a second call changes nothing.
+        assert_eq!(chain_advance(&mut all, "r1", 1, T), None);
+        assert_eq!(all[1].state, RunState::Queued { since: now.into() });
     }
 
     #[test]

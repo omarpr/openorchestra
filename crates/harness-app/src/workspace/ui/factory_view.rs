@@ -31,9 +31,10 @@ use crate::workspace::factory::{run_stage, stage_agent_named, workflow_named};
 use crate::workspace::factory_board::{
     BoardEntry, CurrentTone, EntryWorkflow, ReviewBrief, RowAction, StageMark, answers_match, display_stamp,
     edge_label,
-    group_of, grouped, idea_items, keep_chosen, local_offset_secs, newest_waiting, pr_url,
+    group_of, grouped, idea_duration, idea_items, idea_state_text, keep_chosen, local_offset_secs,
+    newest_waiting, pr_url,
     progress_label,
-    review_brief, row_action, row_line, run_duration, stage_about, stage_mark, stage_status, workflow_display_name,
+    review_brief, row_action, row_line, stage_about, stage_mark, stage_status, workflow_display_name,
 };
 use crate::workspace::factory_load::{
     BoardRead, BoardRequest, GraphKey, LoadDone, LoadStart, Memo, graph_layout, read_board,
@@ -438,6 +439,13 @@ fn state_pill(run: &Run) -> String {
         stage if stage.is_empty() => word.to_string(),
         stage => format!("{word} · {stage}"),
     }
+}
+
+/// The run header's pill: an idea's (`items`: how many it has) while it
+/// builds or once built, as its list row says it ([`idea_state_text`]),
+/// else [`state_pill`]'s.
+fn header_pill(run: &Run, items: usize) -> String {
+    idea_state_text(run, items).unwrap_or_else(|| state_pill(run))
 }
 
 /// Which of the run header's controls a run's state takes (before whether
@@ -1568,6 +1576,8 @@ impl HarnessWorkspace {
         let color = group_color(group_of(&e.run), hx);
         let now = now_secs();
         let started = display_stamp(&e.run.created_at, now, local_offset_secs());
+        // An idea's items: its pill and time are the chain's.
+        let items: Vec<&Run> = idea_items(&self.factory_board, e).into_iter().map(|i| &i.run).collect();
         let task_id = e.task_id.clone();
         // The task's sidebar colour, beside its name.
         let swatch = self
@@ -1600,7 +1610,7 @@ impl HarnessWorkspace {
                     .text_xs()
                     .text_color(color)
                     .bg(tint(color, 0.16))
-                    .child(state_pill(&e.run)),
+                    .child(header_pill(&e.run, items.len())),
             );
         let text = |t: String| div().flex_none().child(t);
         // `repo · workflow · started 9:46pm · running for 7h 9m`, wrapping
@@ -1609,7 +1619,7 @@ impl HarnessWorkspace {
             Some(e.repo.clone()),
             Some(workflow_display_name(&e.run.blueprint).to_string()),
             Some(format!("started {started}")),
-            run_duration(&e.run, now),
+            idea_duration(&e.run, &items, now),
         ];
         let mut meta_row = div()
             .flex()
@@ -1788,9 +1798,9 @@ impl HarnessWorkspace {
         if let Some(why) = why {
             return button.tooltip(tip(why)).into_any_element();
         }
-        let items: Vec<(u32, Option<String>)> = items
+        let items: Vec<(u32, Option<String>, String)> = items
             .iter()
-            .filter_map(|i| Some((i.run.item?, pr_url(self.factory_entry_blueprint(i), &i.run))))
+            .filter_map(|i| Some((i.run.item?, pr_url(self.factory_entry_blueprint(i), &i.run), i.run.id.clone())))
             .collect();
         let task_id = e.task_id.clone();
         button
@@ -2360,6 +2370,18 @@ mod tests {
             state_pill(&in_state(RunState::Queued { since: "1".into() })),
             "Queued · triage"
         );
+    }
+
+    #[test]
+    fn an_ideas_pill_says_it_is_split_or_built() {
+        assert_eq!(header_pill(&in_state(RunState::Split { items: 3 }), 0), "split into 3 items");
+        assert_eq!(header_pill(&in_state(RunState::Completed), 3), "built in 3 items");
+        // A run with no items, and a stopped idea, keep the state's words.
+        assert_eq!(header_pill(&in_state(RunState::Completed), 0), "Done · triage");
+        let mut stopped = in_state(running("plan"));
+        stopped.stop(&::factory::Blueprint::builtin(), "2");
+        assert_eq!(header_pill(&stopped, 3), state_pill(&stopped));
+        assert!(header_pill(&stopped, 3).starts_with("Stopped"));
     }
 
     #[test]

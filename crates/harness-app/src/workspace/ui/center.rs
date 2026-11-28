@@ -196,8 +196,8 @@ impl HarnessWorkspace {
     }
 
     /// One line above the tab strip while the task's newest factory run is
-    /// not completed: where it is, **Open in Factory**, and the button that
-    /// moves it on.
+    /// not completed: where it is, the button that moves it on, and
+    /// **Open in Factory**, rightmost.
     fn render_factory_bar(
         &self,
         task_id: &str,
@@ -282,8 +282,11 @@ impl HarnessWorkspace {
                         .tooltip(tip(text.clone()))
                         .child(text),
                 )
-                .child(open)
+                // Open in Factory keeps its place, rightmost, whatever the
+                // action: a click meant to open the run never lands on
+                // Approve.
                 .children(button)
+                .child(open)
                 .into_any_element(),
         )
     }
