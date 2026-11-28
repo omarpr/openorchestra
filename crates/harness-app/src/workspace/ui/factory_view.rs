@@ -1623,20 +1623,30 @@ impl HarnessWorkspace {
             }
             meta_row = meta_row.child(text(part));
         }
-        // An archived task has nothing left to open.
+        // An archived task has nothing left to open. While the current
+        // stage's agent tab is open, Open task brings it to the front.
         let open_task = (!e.archived).then(|| {
-            fv_button("factory-open-task", "Open task", false, true, hx).on_click(cx.listener(
-                move |ws, _, window, cx| {
-                    ws.select(
+            let stage_tab = self.factory_stage_tab(e);
+            let tooltip = if stage_tab.is_some() {
+                "Show the task, at the current stage's agent tab"
+            } else {
+                "Show the task"
+            };
+            fv_button("factory-open-task", "Open task", false, true, hx)
+                .tooltip(tip(tooltip))
+                .on_click(cx.listener(move |ws, _, window, cx| match &stage_tab {
+                    Some((worktree_id, tab_id)) => {
+                        ws.open_factory_attempt_tab(&task_id, worktree_id, *tab_id, window, cx)
+                    }
+                    None => ws.select(
                         Selection::Task {
                             task_id: task_id.clone(),
                             member_id: None,
                         },
                         window,
                         cx,
-                    )
-                },
-            ))
+                    ),
+                }))
         });
         div()
             .flex()
@@ -1669,9 +1679,24 @@ impl HarnessWorkspace {
             .children(note.map(|note| div().text_xs().text_color(hx.tx2).child(note)))
     }
 
+    /// The current attempt's agent tab of run `e` (its worktree and tab),
+    /// while it is open in the task's member pane, as the record's Open
+    /// terminal button finds it. A foreman attempt never had one.
+    fn factory_stage_tab(&self, e: &BoardEntry) -> Option<(String, u64)> {
+        let tab_id = e.run.current().and_then(|a| a.tab_id)?;
+        self.task_store
+            .get(&e.task_id)
+            .and_then(|t| t.members.first())
+            .map(|m| m.worktree_id.clone())
+            .filter(|worktree_id| {
+                let key = a2a_broker::task_member_pane_key(&e.task_id, worktree_id);
+                self.factory_tab_open(&key, tab_id)
+            })
+            .map(|worktree_id| (worktree_id, tab_id))
+    }
+
     /// The run header's controls, when this instance may act on run `e` and
-    /// its task is not archived:
-    /// **Open terminal** (the current attempt's tab), **Nudge**, **Pause**
+    /// its task is not archived: **Nudge**, **Pause**
     /// or **Resume**, and **⋯** with **Retry stage** and **Stop run**, each
     /// while the run's state takes it. Only a task's newest run is moved on,
     /// as in the run list and the record.
@@ -1687,35 +1712,8 @@ impl HarnessWorkspace {
             return Vec::new();
         }
         let mut out = Vec::new();
-        // The current attempt's tab in the task's member pane, while it is
-        // open, as the record's Open terminal button finds it. A foreman
-        // attempt never had one, and gets no button.
-        let tab_id = e.run.current().and_then(|a| a.tab_id);
-        let open = tab_id.and_then(|tab_id| {
-            self.task_store
-                .get(&e.task_id)
-                .and_then(|t| t.members.first())
-                .map(|m| m.worktree_id.clone())
-                .filter(|worktree_id| {
-                    let key = a2a_broker::task_member_pane_key(&e.task_id, worktree_id);
-                    self.factory_tab_open(&key, tab_id)
-                })
-        });
-        let tab_open = open.is_some();
-        if let Some(tab_id) = tab_id {
-            let button = match open {
-                Some(worktree_id) => {
-                    let task_id = e.task_id.clone();
-                    fv_button("factory-open-terminal", "Open terminal", false, true, hx)
-                        .tooltip(tip("Show the stage's agent tab"))
-                        .on_click(cx.listener(move |ws, _, window, cx| {
-                            ws.open_factory_attempt_tab(&task_id, &worktree_id, tab_id, window, cx)
-                        }))
-                }
-                None => fv_button("factory-open-terminal", "tab closed", false, false, hx),
-            };
-            out.push(button.into_any_element());
-        }
+        // Open task (the header) brings the stage's tab forward.
+        let tab_open = self.factory_stage_tab(e).is_some();
         if !e.newest {
             return out;
         }

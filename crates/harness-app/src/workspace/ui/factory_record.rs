@@ -1174,7 +1174,7 @@ impl HarnessWorkspace {
         cx.notify();
     }
 
-    /// The record's and the run header's **Open terminal**: leave
+    /// The record's **Open terminal** and the run header's **Open task**: leave
     /// the view for the task's member `worktree_id` and make tab `tab_id`
     /// active there, if it is still open.
     pub(super) fn open_factory_attempt_tab(
