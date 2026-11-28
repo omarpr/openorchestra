@@ -226,7 +226,11 @@ pub(crate) fn group_header(group: Group, rows: usize) -> String {
 pub(crate) fn group_of(run: &Run) -> Group {
     match run.state {
         RunState::AwaitingApproval { .. } | RunState::NeedsYou { .. } => Group::NeedsYou,
-        RunState::Running { .. } => Group::Running,
+        // Task 7 gives ideas, queued and held runs their own rows.
+        RunState::Running { .. }
+        | RunState::Split { .. }
+        | RunState::Queued { .. }
+        | RunState::Held { .. } => Group::Running,
         RunState::Failed { .. } => Group::Failed,
         RunState::Completed => Group::Done,
     }
@@ -355,6 +359,9 @@ pub(crate) fn row_line(bp: Option<&Blueprint>, run: &Run, now_secs: u64) -> Stri
             }
         }
         RunState::Failed { stage, reason } => format!("{stage} failed: {}", one_line(reason)),
+        RunState::Split { items } => format!("split into {items} items"),
+        RunState::Queued { .. } => "queued".to_string(),
+        RunState::Held { on } => format!("waiting on item {on}"),
         RunState::Completed => match pr_url(bp, run) {
             Some(url) => {
                 let state = if pr_marked_ready(bp, run) { "ready" } else { "draft" };
@@ -574,7 +581,11 @@ pub(crate) fn row_action(
         RunState::AwaitingApproval { .. } => RowAction::Approve,
         RunState::NeedsYou { .. } if run.is_asking() => RowAction::Answer,
         RunState::NeedsYou { .. } | RunState::Failed { .. } => RowAction::Retry,
-        RunState::Running { .. } | RunState::Completed => RowAction::None,
+        RunState::Running { .. }
+        | RunState::Completed
+        | RunState::Split { .. }
+        | RunState::Queued { .. }
+        | RunState::Held { .. } => RowAction::None,
     }
 }
 
@@ -688,7 +699,10 @@ pub(crate) fn stage_mark(run: &Run, stage: &str) -> StageMark {
         RunState::Running { .. } => Some(CurrentTone::Running),
         RunState::AwaitingApproval { .. } | RunState::NeedsYou { .. } => Some(CurrentTone::Waiting),
         RunState::Failed { .. } => Some(CurrentTone::Failed),
-        RunState::Completed => None,
+        RunState::Completed
+        | RunState::Split { .. }
+        | RunState::Queued { .. }
+        | RunState::Held { .. } => None,
     };
     if let Some(tone) = tone
         && run_stage(run) == stage
@@ -1311,6 +1325,10 @@ pub(crate) mod tests {
             paused: false,
             extra_rounds: Default::default(),
             attempts_at_retry: 0,
+            parent: None,
+            item: None,
+            inherited: Default::default(),
+            idea_request: None,
         }
     }
 

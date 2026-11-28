@@ -1020,7 +1020,10 @@ pub(crate) fn run_stage(run: &Run) -> String {
         | RunState::AwaitingApproval { stage }
         | RunState::NeedsYou { stage, .. }
         | RunState::Failed { stage, .. } => stage.clone(),
-        RunState::Completed => run.current().map(|a| a.stage.clone()).unwrap_or_default(),
+        RunState::Completed
+        | RunState::Split { .. }
+        | RunState::Queued { .. }
+        | RunState::Held { .. } => run.current().map(|a| a.stage.clone()).unwrap_or_default(),
     }
 }
 
@@ -1084,7 +1087,11 @@ fn factory_bar_state(bp: Option<&Blueprint>, run: &Run) -> Option<(String, Facto
             format!("Factory: {stage} failed: {}", one_line(reason)),
             FactoryBarAction::Retry,
         ),
-        RunState::Completed => return None,
+        // Task 7 shows ideas, queued and held runs; no bar until then.
+        RunState::Completed
+        | RunState::Split { .. }
+        | RunState::Queued { .. }
+        | RunState::Held { .. } => return None,
     })
 }
 
@@ -2042,7 +2049,9 @@ impl HarnessWorkspace {
                 self.correct_factory_stage(run_id, &message, window, cx)
             }
             Step::Answer { text } => self.answer_factory_stage(run_id, &text, window, cx),
-            Step::Park => self.factory_parked(run_id, cx),
+            // Task 6 calls Run::split here; until then the run stays parked
+            // awaiting approval.
+            Step::Split | Step::Park => self.factory_parked(run_id, cx),
             Step::Fail => self.factory_failed(run_id, cx),
             Step::Finish => {
                 self.save_factory_run(run_id, cx);

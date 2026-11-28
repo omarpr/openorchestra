@@ -400,6 +400,10 @@ mod tests {
             paused: false,
             extra_rounds: Default::default(),
             attempts_at_retry: 0,
+            parent: None,
+            item: None,
+            inherited: Default::default(),
+            idea_request: None,
         }
     }
 
