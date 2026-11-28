@@ -512,23 +512,136 @@ pub fn task_brief_path(tasks_root: &Path, slug: &str) -> PathBuf {
     tasks_root.join(slug).join("brief.md")
 }
 
-/// Persist the user's initial prompt for a task. Empty / whitespace-only clears
-/// any existing brief file.
+/// Folder of the images attached to a task's brief, next to `brief.md`.
+///
+/// Task data, never the repo or a worktree.
+pub fn task_attachments_dir(tasks_root: &Path, slug: &str) -> PathBuf {
+    tasks_root.join(slug).join("attachments")
+}
+
+/// An image to keep with a task: a file on disk (dropped), or bytes with
+/// no file behind them (pasted).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Attachment {
+    File(PathBuf),
+    Bytes { name: String, data: Vec<u8> },
+}
+
+impl Attachment {
+    /// The file name it is kept under, before any clash numbering.
+    pub fn name(&self) -> String {
+        let name = match self {
+            Attachment::File(path) => path.file_name(),
+            Attachment::Bytes { name, .. } => Path::new(name).file_name(),
+        };
+        name.map(|n| n.to_string_lossy().into_owned())
+            .filter(|n| !n.is_empty())
+            .unwrap_or_else(|| "image".to_string())
+    }
+}
+
+/// `name` with `-<n>` before its extension: `shot.png` → `shot-2.png`.
+fn numbered_name(name: &str, n: usize) -> String {
+    let path = Path::new(name);
+    let stem = path
+        .file_stem()
+        .map(|s| s.to_string_lossy().into_owned())
+        .unwrap_or_else(|| name.to_string());
+    match path.extension() {
+        Some(ext) => format!("{stem}-{n}.{}", ext.to_string_lossy()),
+        None => format!("{stem}-{n}"),
+    }
+}
+
+/// Copy (or write) `files` into the task's [attachments
+/// folder](task_attachments_dir), keeping their names and adding `-2`, `-3`,
+/// … on a clash with one already there. Returns the saved absolute paths, in
+/// the order given.
+pub fn save_attachments(
+    tasks_root: &Path,
+    slug: &str,
+    files: &[Attachment],
+) -> io::Result<Vec<PathBuf>> {
+    let dir = task_attachments_dir(tasks_root, slug);
+    if files.is_empty() {
+        return Ok(Vec::new());
+    }
+    fs::create_dir_all(&dir)?;
+    let dir = std::path::absolute(&dir).unwrap_or(dir);
+    let mut saved = Vec::with_capacity(files.len());
+    for file in files {
+        let name = file.name();
+        let mut target = dir.join(&name);
+        let mut n = 2;
+        while target.exists() {
+            target = dir.join(numbered_name(&name, n));
+            n += 1;
+        }
+        match file {
+            Attachment::File(source) => {
+                fs::copy(source, &target)?;
+            }
+            Attachment::Bytes { data, .. } => fs::write(&target, data)?,
+        }
+        saved.push(target);
+    }
+    Ok(saved)
+}
+
+/// The images kept with a task, sorted by path; empty when there are none.
+pub fn read_task_attachments(tasks_root: &Path, slug: &str) -> Vec<PathBuf> {
+    let Ok(entries) = fs::read_dir(task_attachments_dir(tasks_root, slug)) else {
+        return Vec::new();
+    };
+    let mut paths: Vec<PathBuf> = entries
+        .filter_map(|e| e.ok())
+        .filter(|e| e.file_type().is_ok_and(|t| t.is_file()))
+        .map(|e| e.path())
+        .collect();
+    paths.sort();
+    paths
+}
+
+/// The brief's `## Attached images` section, one `- <absolute path>` line
+/// per image; empty for none.
+pub fn attached_images_section(images: &[PathBuf]) -> String {
+    if images.is_empty() {
+        return String::new();
+    }
+    let mut out = String::from("## Attached images\n");
+    for image in images {
+        out.push_str("- ");
+        out.push_str(&image.to_string_lossy());
+        out.push('\n');
+    }
+    out
+}
+
+/// Persist the user's initial prompt for a task, followed by its
+/// [attached images](attached_images_section). An empty / whitespace-only
+/// brief with no attachments clears any existing brief file.
 pub fn write_task_brief(
     tasks_root: &Path,
     slug: &str,
     brief: &str,
+    attachments: &[PathBuf],
 ) -> Result<Option<PathBuf>, TaskError> {
     let path = task_brief_path(tasks_root, slug);
     let trimmed = brief.trim();
-    if trimmed.is_empty() {
+    if trimmed.is_empty() && attachments.is_empty() {
         let _ = fs::remove_file(&path);
         return Ok(None);
     }
     if let Some(parent) = path.parent() {
         fs::create_dir_all(parent)?;
     }
-    fs::write(&path, trimmed)?;
+    let section = attached_images_section(attachments);
+    let body = match (trimmed.is_empty(), section.is_empty()) {
+        (_, true) => trimmed.to_string(),
+        (true, false) => section,
+        (false, false) => format!("{trimmed}\n\n{section}"),
+    };
+    fs::write(&path, body)?;
     Ok(Some(path))
 }
 
@@ -943,7 +1056,7 @@ mod tests {
     #[test]
     fn write_task_agent_context_writes_solo_when_brief_present() {
         let dir = tempfile::tempdir().unwrap();
-        write_task_brief(dir.path(), "solo", "fix the login form").unwrap();
+        write_task_brief(dir.path(), "solo", "fix the login form", &[]).unwrap();
         let task = Task {
             id: "solo".into(),
             name: "solo".into(),
@@ -965,6 +1078,101 @@ mod tests {
         let body = fs::read_to_string(&path).unwrap();
         assert!(body.contains("fix the login form"));
         assert!(!body.contains("Specialists"));
+    }
+
+    #[test]
+    fn same_names_get_numbered() {
+        let dir = tempfile::tempdir().unwrap();
+        let src = tempfile::tempdir().unwrap();
+        let a = src.path().join("a");
+        let b = src.path().join("b");
+        fs::create_dir_all(&a).unwrap();
+        fs::create_dir_all(&b).unwrap();
+        fs::write(a.join("screenshot.png"), b"first").unwrap();
+        fs::write(b.join("screenshot.png"), b"second").unwrap();
+        let saved = save_attachments(
+            dir.path(),
+            "t",
+            &[
+                Attachment::File(a.join("screenshot.png")),
+                Attachment::File(b.join("screenshot.png")),
+            ],
+        )
+        .unwrap();
+        let attachments = task_attachments_dir(dir.path(), "t");
+        assert_eq!(
+            saved,
+            [
+                attachments.join("screenshot.png"),
+                attachments.join("screenshot-2.png")
+            ]
+        );
+        assert_eq!(fs::read(&saved[0]).unwrap(), b"first");
+        assert_eq!(fs::read(&saved[1]).unwrap(), b"second");
+
+        // A later save numbers past what is already on disk.
+        let more = save_attachments(
+            dir.path(),
+            "t",
+            &[Attachment::Bytes {
+                name: "screenshot.png".into(),
+                data: b"third".to_vec(),
+            }],
+        )
+        .unwrap();
+        assert_eq!(more, [attachments.join("screenshot-3.png")]);
+        assert_eq!(
+            read_task_attachments(dir.path(), "t"),
+            [
+                attachments.join("screenshot-2.png"),
+                attachments.join("screenshot-3.png"),
+                attachments.join("screenshot.png"),
+            ]
+        );
+    }
+
+    #[test]
+    fn brief_lists_attached_images() {
+        let dir = tempfile::tempdir().unwrap();
+        let images = [
+            PathBuf::from("/oo/tasks/t/attachments/bug.png"),
+            PathBuf::from("/oo/tasks/t/attachments/my mock.jpg"),
+        ];
+        let path = write_task_brief(dir.path(), "t", "  fix the header  ", &images)
+            .unwrap()
+            .expect("a brief");
+        assert_eq!(
+            fs::read_to_string(&path).unwrap(),
+            "fix the header\n\n## Attached images\n- /oo/tasks/t/attachments/bug.png\n- /oo/tasks/t/attachments/my mock.jpg\n"
+        );
+        assert_eq!(
+            attached_images_section(&images),
+            "## Attached images\n- /oo/tasks/t/attachments/bug.png\n- /oo/tasks/t/attachments/my mock.jpg\n"
+        );
+
+        // Images alone still make a brief, so agents see them.
+        let path = write_task_brief(dir.path(), "u", "  ", &images[..1])
+            .unwrap()
+            .expect("images alone are a brief");
+        assert_eq!(
+            fs::read_to_string(&path).unwrap(),
+            "## Attached images\n- /oo/tasks/t/attachments/bug.png\n"
+        );
+    }
+
+    #[test]
+    fn no_attachments_no_section() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = write_task_brief(dir.path(), "t", "fix the header", &[])
+            .unwrap()
+            .expect("a brief");
+        assert_eq!(fs::read_to_string(&path).unwrap(), "fix the header");
+        assert_eq!(attached_images_section(&[]), "");
+        assert!(read_task_attachments(dir.path(), "t").is_empty());
+        assert!(write_task_brief(dir.path(), "t", " ", &[])
+            .unwrap()
+            .is_none());
+        assert!(!path.exists());
     }
 
     #[test]

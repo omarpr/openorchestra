@@ -114,7 +114,7 @@ fn projects_can_create_worktrees_with_the_same_name_and_branch() {
             git_out(&worktree.path, &["branch", "--show-current"]).trim(),
             "feat/settings"
         );
-        write_task_brief(&tasks_root, &task.slug, project).unwrap();
+        write_task_brief(&tasks_root, &task.slug, project, &[]).unwrap();
     }
 
     let tasks = TaskStore::load(root.join("tasks.json")).unwrap();

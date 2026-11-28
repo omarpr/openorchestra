@@ -464,7 +464,7 @@ impl HarnessWorkspace {
                 // in the shell after select so the user can see script output.
                 let task = self.task_store.get(&task_id);
                 if let Some(task) = task {
-                    if let Err(e) = write_task_brief(&tasks_root, &task.slug, brief) {
+                    if let Err(e) = write_task_brief(&tasks_root, &task.slug, brief, &[]) {
                         log::warn!("could not write task brief: {e}");
                     }
                     if let Err(e) = write_task_agent_context(task, &tasks_root) {
