@@ -981,6 +981,12 @@ pub(crate) fn tick_decision(v: &TickView) -> TickDecision {
     }
 }
 
+/// Whether a stalled stage's agent is back at work, so its run is running
+/// again: its tab is open and its agent reports working.
+pub(crate) fn stalled_agent_back(tab_open: bool, state: Option<AgentState>) -> bool {
+    tab_open && state == Some(AgentState::Running)
+}
+
 /// Whether `path` is a file with something in it. An empty result file is
 /// no result: the probe skips it too.
 fn has_content(path: &Path) -> bool {
@@ -4220,6 +4226,16 @@ impl HarnessWorkspace {
             // the user has unblocked the agent (a folder-trust prompt, a
             // "continue" typed into its tab).
             let Some(polled) = polled else {
+                // Its agent is working again (the user answered a
+                // folder-trust prompt, typed "continue"): the run is
+                // running again, and the usual watch takes it from here.
+                if stalled_agent_back(tab_open, state) && live.run.resume_stalled() {
+                    live.launched_at = None;
+                    live.idle_since = None;
+                    live.seen_record |= reported;
+                    self.save_factory_run(run_id, cx);
+                    cx.notify();
+                }
                 return;
             };
             live.run.resume_stalled();
@@ -4553,6 +4569,17 @@ mod tests {
             &|_| Err(std::io::Error::other("no files")),
         )
         .unwrap()
+    }
+
+    #[test]
+    fn a_stalled_run_resumes_once_its_agent_works() {
+        // The user answered the trust prompt: the agent is working.
+        assert!(stalled_agent_back(true, Some(AgentState::Running)));
+        // Still at the prompt, idle, or gone: the run stays parked.
+        assert!(!stalled_agent_back(true, None));
+        assert!(!stalled_agent_back(true, Some(AgentState::Idle)));
+        assert!(!stalled_agent_back(true, Some(AgentState::Waiting)));
+        assert!(!stalled_agent_back(false, Some(AgentState::Running)));
     }
 
     #[test]
