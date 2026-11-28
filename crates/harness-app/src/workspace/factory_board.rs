@@ -1000,7 +1000,17 @@ pub(crate) fn result_text(run: &Run, index: usize) -> String {
         }
         Some(StageResult::Ask { question }) => format!("question: {question}"),
         Some(StageResult::Fail { reason }) => format!("failed: {reason}"),
-        None => format!("no result ({})", attempt_outcome(run, index)),
+        None => no_result_text(run, index),
+    }
+}
+
+/// What attempt `index` of `run` shows for a result it has not written: while
+/// it runs, that one is coming; else why there is none (`no result
+/// (stopped)`).
+fn no_result_text(run: &Run, index: usize) -> String {
+    match attempt_outcome(run, index).as_str() {
+        "running" => "No result yet; it appears when the stage finishes.".to_string(),
+        outcome => format!("no result ({outcome})"),
     }
 }
 
@@ -1136,7 +1146,7 @@ pub(crate) fn result_markdown(run: &Run, index: usize) -> String {
         }
         Some(StageResult::Ask { question }) => field("question", question),
         Some(StageResult::Fail { reason }) => field("failed", reason),
-        None => format!("no result ({})", attempt_outcome(run, index)),
+        None => no_result_text(run, index),
     }
 }
 
@@ -2134,7 +2144,10 @@ pub(crate) mod tests {
         r.attempts.push(attempt("spec", "3", None));
         assert_eq!(result_text(&r, 0), "spec_path: docs/s.md\nnext: implement");
         assert_eq!(result_text(&r, 1), "question: Which plan?");
-        assert_eq!(result_text(&r, 2), "no result (running)");
+        assert_eq!(
+            result_text(&r, 2),
+            "No result yet; it appears when the stage finishes."
+        );
     }
 
     #[test]

@@ -478,6 +478,43 @@ impl HarnessWorkspace {
         } else {
             part_tab(id("prompt"), "prompt not kept", false, false, hx)
         };
+        // The current attempt of a running run says what its agent is doing
+        // (a spinner while it works) in place of its `running` outcome, so
+        // the card says it once.
+        let activity_chip = (index + 1 == run.attempts.len())
+            .then(|| activity(run, self.factory_agent_watch(&run.id)))
+            .flatten()
+            .map(|act| {
+                let color = match act {
+                    Activity::Working | Activity::Starting => hx.accent,
+                    Activity::Quiet(_) => hx.tx2,
+                    Activity::Overdue(_) | Activity::Paused => hx.amber,
+                };
+                let spinning = matches!(act, Activity::Working | Activity::Starting);
+                let spinner = spinning.then(|| {
+                    spin_arc(hx.accent, tint(hx.accent, 0.3), 10.0, self.anim_secs()).flex_none()
+                });
+                // The pause glyph: two short bars. A plain div with no role or
+                // label adds nothing to the accessibility tree, so it is
+                // decorative.
+                let glyph = (act == Activity::Paused).then(|| {
+                    let bar = || div().w(px(2.0)).h(px(8.0)).rounded_sm().bg(color);
+                    div()
+                        .flex()
+                        .flex_none()
+                        .gap(px(2.0))
+                        .child(bar())
+                        .child(bar())
+                });
+                div()
+                    .flex()
+                    .items_center()
+                    .gap_1p5()
+                    .text_color(color)
+                    .children(spinner)
+                    .children(glyph)
+                    .child(activity_text(act))
+            });
         let dot = || div().text_color(hx.tx2).child("·");
         let facts = div()
             .id(id("header"))
@@ -519,37 +556,12 @@ impl HarnessWorkspace {
                     .child(div().text_color(tone(hot_n)).child(nudges))
             })
             .child(dot())
-            .child(div().text_color(outcome_color).child(outcome));
-        // Under the current attempt of a running run: what its agent is doing.
-        let activity_line = (index + 1 == run.attempts.len())
-            .then(|| activity(run, self.factory_agent_watch(&run.id)))
-            .flatten()
-            .map(|act| {
-                let color = match act {
-                    Activity::Working => hx.tx1,
-                    Activity::Starting | Activity::Quiet(_) => hx.tx2,
-                    Activity::Overdue(_) | Activity::Paused => hx.amber,
-                };
-                // The pause glyph: two short bars. A plain div with no role or
-                // label adds nothing to the accessibility tree, so it is
-                // decorative.
-                let glyph = (act == Activity::Paused).then(|| {
-                    let bar = || div().w(px(2.0)).h(px(8.0)).rounded_sm().bg(color);
-                    div()
-                        .flex()
-                        .flex_none()
-                        .gap(px(2.0))
-                        .child(bar())
-                        .child(bar())
-                });
-                div()
-                    .flex()
-                    .items_center()
-                    .gap_1p5()
-                    .text_xs()
-                    .text_color(color)
-                    .children(glyph)
-                    .child(activity_text(act))
+            .child(match activity_chip {
+                Some(chip) => chip.into_any_element(),
+                None => div()
+                    .text_color(outcome_color)
+                    .child(outcome)
+                    .into_any_element(),
             });
         let (panel, copy) = match selected {
             Some((part, markdown)) => {
@@ -605,8 +617,7 @@ impl HarnessWorkspace {
             .when(!first, |d| d.mt_2().pt_2().border_t_1().border_color(hx.border))
             .child(facts)
             .when(open, |d| {
-                d.children(activity_line)
-                    .child(strip)
+                d.child(strip)
                     .children(panel)
                     .children(exchanges)
                     .children(review_answers)
