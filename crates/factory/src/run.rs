@@ -7,7 +7,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::blueprint::{Blueprint, Stage, END};
 use crate::result::{value_text, StageResult};
-use crate::review::{answers_feedback, item_request, parse_items, ReviewAnswer};
+use crate::review::{answers_feedback, item_request, parse_items, PlanItem, ReviewAnswer};
 
 /// A run that would need more stage attempts than this is stopped.
 pub const MAX_ATTEMPTS: usize = 20;
@@ -102,6 +102,19 @@ pub struct Run {
     /// the app, which knows the branches.
     #[serde(default)]
     pub base: Option<String>,
+}
+
+/// The items of a split stage's `outputs`, or why the plan cannot be
+/// split: none, more than [`MAX_ITEMS`], or unreadable ones.
+fn split_items(outputs: &BTreeMap<String, serde_json::Value>) -> Result<Vec<PlanItem>, String> {
+    match outputs.get("items").and_then(parse_items) {
+        None => Err("the plan's items could not be read".to_string()),
+        Some(items) if items.is_empty() => Err("the plan has no items".to_string()),
+        Some(items) if items.len() > MAX_ITEMS => Err(format!(
+            "the plan has more than {MAX_ITEMS} items; make it shorter"
+        )),
+        Some(items) => Ok(items),
+    }
 }
 
 /// Why a running stage stopped with no result, which names what to check.
@@ -289,9 +302,17 @@ impl Run {
     }
 
     /// Whether the run takes one of the slots the cap on active runs
-    /// allows: only while a stage is running.
-    pub fn counts_toward_cap(&self) -> bool {
-        matches!(self.state, RunState::Running { .. })
+    /// allows, following workflow `bp`: only while a stage is running, and
+    /// not while it waits on CI (a `watch_ci` job, which can wait for two
+    /// hours). The stage a red CI routes to takes a slot again.
+    pub fn counts_toward_cap(&self, bp: &Blueprint) -> bool {
+        match &self.state {
+            RunState::Running { stage } => !matches!(
+                bp.stage(stage).and_then(|s| s.does),
+                Some(crate::blueprint::ForemanJob::WatchCi)
+            ),
+            _ => false,
+        }
     }
 
     /// Whether the user stopped the run.
@@ -580,6 +601,14 @@ impl Run {
                     Ok(n) => n,
                     Err(problem) => return self.invalid(problem),
                 };
+                // A plan that cannot be split is sent back to the planner
+                // now, not after the owner approved it ([`Run::split`]
+                // checks again).
+                if stage.split.is_some() && self.parent.is_none() {
+                    if let Err(problem) = split_items(&outputs) {
+                        return self.invalid(problem);
+                    }
+                }
                 self.finish_current(
                     StageResult::Done {
                         next: Some(resolved.clone()),
@@ -768,23 +797,17 @@ impl Run {
             return Err("the run is not waiting for a plan's approval".to_string());
         };
         let items = match self.current().and_then(|a| a.result.as_ref()) {
-            Some(StageResult::Done { outputs, .. }) => outputs.get("items").and_then(parse_items),
-            _ => None,
+            Some(StageResult::Done { outputs, .. }) => split_items(outputs),
+            _ => Err("the plan's items could not be read".to_string()),
         };
-        let problem = match &items {
-            None => Some("the plan's items could not be read".to_string()),
-            Some(items) if items.is_empty() => Some("the plan has no items".to_string()),
-            Some(items) if items.len() > MAX_ITEMS => Some(format!(
-                "the plan has more than {MAX_ITEMS} items; make it shorter"
-            )),
-            Some(_) => None,
+        let items = match items {
+            Ok(items) => items,
+            Err(problem) => {
+                self.paused = false;
+                self.fail(&stage, problem.clone());
+                return Err(problem);
+            }
         };
-        if let Some(problem) = problem {
-            self.paused = false;
-            self.fail(&stage, problem.clone());
-            return Err(problem);
-        }
-        let items = items.unwrap_or_default();
         let inherited: BTreeMap<String, String> = bp
             .stages
             .keys()
@@ -924,6 +947,20 @@ impl Run {
         if !matches!(self.state, RunState::Split { .. }) {
             return false;
         }
+        self.stop_chain_items(items, bp, now);
+        let stage = self.current().map(|a| a.stage.clone()).unwrap_or_default();
+        self.paused = false;
+        self.fail(&stage, STOPPED_REASON.to_string());
+        true
+    }
+
+    /// Stop this idea's items in `items` (which may hold other ideas'), as
+    /// [`Run::stop_idea`] does: the one running, waiting on the user or
+    /// queued is stopped as [`Run::stop`] does, and each held one is marked
+    /// [`STOPPED_REASON`] at the stage it would start at; completed and
+    /// failed items are left alone. Whether any item changed.
+    pub fn stop_chain_items(&self, items: &mut [Run], bp: &Blueprint, now: &str) -> bool {
+        let mut changed = false;
         for run in items
             .iter_mut()
             .filter(|r| r.parent.as_ref() == Some(&self.id))
@@ -934,19 +971,18 @@ impl Run {
                 | RunState::NeedsYou { .. }
                 | RunState::Queued { .. } => {
                     run.stop(bp, now);
+                    changed = true;
                 }
                 RunState::Held { .. } => {
                     let stage = run.waiting_stage(bp);
                     run.paused = false;
                     run.fail(&stage, STOPPED_REASON.to_string());
+                    changed = true;
                 }
                 _ => {}
             }
         }
-        let stage = self.current().map(|a| a.stage.clone()).unwrap_or_default();
-        self.paused = false;
-        self.fail(&stage, STOPPED_REASON.to_string());
-        true
+        changed
     }
 
     /// Retry this stopped idea: the chain resumes at its first item that
@@ -2560,13 +2596,80 @@ mod tests {
         assert_eq!(idea, before);
     }
 
+    /// An idea awaiting approval of a plan whose `items` output is `items`,
+    /// past the check [`Run::apply_result`] makes (a run saved before it).
+    fn planned_unchecked(items: &str) -> (Blueprint, Run) {
+        let (bp, mut idea) = planned(1);
+        if let Some(StageResult::Done { outputs, .. }) =
+            idea.current_mut().and_then(|a| a.result.as_mut())
+        {
+            outputs.insert("items".into(), serde_json::json!(items));
+        }
+        (bp, idea)
+    }
+
+    #[test]
+    fn a_plan_with_no_items_or_too_many_is_corrected_before_approval() {
+        for (items, reason) in [
+            (plan_items(0), "the plan has no items"),
+            (
+                plan_items(13),
+                "the plan has more than 12 items; make it shorter",
+            ),
+            (
+                "not a list".to_string(),
+                "the plan's items could not be read",
+            ),
+        ] {
+            let bp = split_bp();
+            let (mut idea, _) = Run::start("r1", "t1", "Big idea", &bp, BTreeMap::new(), T);
+            idea.apply_result(&bp, done("", &[("spec_path", "docs/s.md")]), T);
+            // The planner is told what to fix before any approval card.
+            assert_eq!(
+                idea.apply_result(&bp, done("", &[("items", &items)]), T),
+                Step::Correct {
+                    message: format!(
+                        "Your result was not accepted: {reason}. Write the result file again, corrected."
+                    )
+                }
+            );
+            assert_eq!(
+                idea.state,
+                RunState::Running {
+                    stage: "plan".into()
+                }
+            );
+            // A second bad plan fails the stage.
+            idea.apply_result(&bp, done("", &[("items", &items)]), T);
+            assert_eq!(
+                idea.state,
+                RunState::Failed {
+                    stage: "plan".into(),
+                    reason: format!(
+                        "the agent's result was still invalid after a correction: {reason}"
+                    )
+                }
+            );
+        }
+        // 1 and 12 items reach the approval card.
+        for n in [1, 12] {
+            let (_, idea) = planned(n);
+            assert_eq!(
+                idea.state,
+                RunState::AwaitingApproval {
+                    stage: "plan".into()
+                }
+            );
+        }
+    }
+
     #[test]
     fn zero_and_too_many_items_fail() {
         for (n, reason) in [
             (0, "the plan has no items"),
             (13, "the plan has more than 12 items; make it shorter"),
         ] {
-            let (bp, mut idea) = planned(n);
+            let (bp, mut idea) = planned_unchecked(&plan_items(n));
             assert_eq!(idea.approve(&bp, T), Step::Split);
             assert_eq!(idea.split(&bp, T, &ids), Err(reason.to_string()));
             assert_eq!(
@@ -2589,10 +2692,7 @@ mod tests {
         idea.approve(&bp, T);
         assert_eq!(idea.split(&bp, T, &ids).unwrap().len(), 12);
         // Unreadable items fail the stage too.
-        let bp = split_bp();
-        let (mut idea, _) = Run::start("r1", "t1", "x", &bp, BTreeMap::new(), T);
-        idea.apply_result(&bp, done("", &[("spec_path", "s")]), T);
-        idea.apply_result(&bp, done("", &[("items", "not a list")]), T);
+        let (bp, mut idea) = planned_unchecked("not a list");
         idea.approve(&bp, T);
         assert!(idea.split(&bp, T, &ids).is_err());
         assert!(matches!(idea.state, RunState::Failed { .. }));
@@ -2766,16 +2866,49 @@ mod tests {
         let (bp, idea, items) = split_into(2);
         for run in [&idea, &items[0], &items[1]] {
             assert!(run.is_active(), "{:?}", run.state);
-            assert!(!run.counts_toward_cap(), "{:?}", run.state);
+            assert!(!run.counts_toward_cap(&bp), "{:?}", run.state);
         }
         let (mut run, _) = Run::start("p", "t1", "x", &bp, BTreeMap::new(), T);
-        assert!(run.is_active() && run.counts_toward_cap());
+        assert!(run.is_active() && run.counts_toward_cap(&bp));
         run.apply_result(&bp, done("", &[("spec_path", "s")]), T);
         run.apply_result(&bp, done("", &[("items", &plan_items(1))]), T);
-        assert!(run.is_active() && !run.counts_toward_cap());
+        assert!(run.is_active() && !run.counts_toward_cap(&bp));
         run.stalled(StallCause::NoResult, T);
         run.stop(&bp, T);
-        assert!(!run.is_active() && !run.counts_toward_cap());
+        assert!(!run.is_active() && !run.counts_toward_cap(&bp));
+    }
+
+    #[test]
+    fn a_run_waiting_on_ci_takes_no_slot() {
+        let bp = Blueprint::builtins()
+            .into_iter()
+            .find(|b| b.stage("monitor_ci").is_some())
+            .unwrap();
+        assert_eq!(
+            bp.stage("monitor_ci").unwrap().does,
+            Some(crate::blueprint::ForemanJob::WatchCi)
+        );
+        let (mut run, _) = Run::start("p", "t1", "x", &bp, BTreeMap::new(), T);
+        for (stage, counts) in [
+            // Waiting on CI, up to two hours: no slot.
+            ("monitor_ci", false),
+            // Its red route: an agent fixes CI, and takes a slot again.
+            ("ci_fixes", true),
+            // Every other app job still takes one.
+            ("sync_base", true),
+            ("create_pr", true),
+            ("implement", true),
+        ] {
+            run.state = RunState::Running {
+                stage: stage.into(),
+            };
+            assert_eq!(run.counts_toward_cap(&bp), counts, "{stage}");
+        }
+        // A stage the workflow does not know still counts.
+        run.state = RunState::Running {
+            stage: "gone".into(),
+        };
+        assert!(run.counts_toward_cap(&bp));
     }
 
     #[test]

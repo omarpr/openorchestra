@@ -1442,4 +1442,16 @@ mod tests {
         ));
         assert!(review.contains("When an `item` input is present, review only that item"));
     }
+
+    #[test]
+    fn the_plan_prompt_says_not_to_push() {
+        for bp in Blueprint::builtins() {
+            let plan = &bp.stage("plan").unwrap().prompt;
+            assert!(
+                plan.contains("Do not push and do not open a pull request."),
+                "{} plan",
+                bp.name
+            );
+        }
+    }
 }

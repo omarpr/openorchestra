@@ -123,12 +123,14 @@ struct GhCheck {
     bucket: String,
 }
 
-/// Wire shape of `gh pr view --json headRefOid,state,isDraft,mergeable,statusCheckRollup`.
+/// Wire shape of `gh pr view --json headRefOid,baseRefName,state,isDraft,mergeable,statusCheckRollup`.
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase")]
 struct GhHeadChecks {
     #[serde(default)]
     head_ref_oid: String,
+    #[serde(default)]
+    base_ref_name: String,
     state: String,
     #[serde(default)]
     is_draft: bool,
@@ -461,7 +463,7 @@ impl<R: CommandRunner> Forge for GhCli<R> {
                 "pr",
                 "view",
                 "--json",
-                "headRefOid,state,isDraft,mergeable,statusCheckRollup",
+                "headRefOid,baseRefName,state,isDraft,mergeable,statusCheckRollup",
                 "--",
                 pr_url,
             ],
@@ -484,6 +486,7 @@ impl<R: CommandRunner> Forge for GhCli<R> {
             })?;
         Ok(Some(HeadChecks {
             head: view.head_ref_oid,
+            base: view.base_ref_name,
             state: map_pr_state(&view.state, view.is_draft)?,
             mergeable: view.mergeable.filter(|m| !m.is_empty()),
             checks: view

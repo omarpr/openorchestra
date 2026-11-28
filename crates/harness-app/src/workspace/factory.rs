@@ -12,13 +12,13 @@ use ::factory::{
 use super::factory_ci::{
     CI_LOGS_TIMEOUT, CI_POLL, CI_READ_TIMEOUT, CiDecision, NO_CI_STACKED_NOTE, ci_failures_text,
     ci_logs_timed_out, ci_outputs, ci_read, has_workflow_files, no_ci_stacked_outputs,
-    stacked_decision,
+    pr_stacked, stacked_decision,
 };
 use super::factory_board::{
     AgentWatch, ItemBranch, RestackOnto, RestackStep, attempt_tab_finished, has_open_questions,
     restack_plan, stage_tab_title,
 };
-use super::factory_queue::{cap_full, queue_next};
+use super::factory_queue::{cap_full, queue_next, CapRun};
 use forge::Forge;
 use futures::future::Either;
 use std::collections::BTreeMap;
@@ -57,6 +57,37 @@ pub(crate) struct FactoryState {
     /// Tasks whose worktree a Restack is rebasing, by id: none of their
     /// runs launches meanwhile; each waits in the queue until it is done.
     restacking: std::collections::HashSet<String>,
+    /// App jobs on a task's worktree that have not returned (a branch being
+    /// prepared, a `sync_base`), whatever became of their run: Restack
+    /// waits for them.
+    worktree_jobs: WorktreeJobs,
+}
+
+/// The app jobs in flight on each task's worktree, by task id: counted, as
+/// a Stop and Retry can start a second before the first returns.
+#[derive(Debug, Default)]
+pub(crate) struct WorktreeJobs(HashMap<String, usize>);
+
+impl WorktreeJobs {
+    /// A job on task `task_id`'s worktree started.
+    pub(crate) fn begin(&mut self, task_id: &str) {
+        *self.0.entry(task_id.to_string()).or_default() += 1;
+    }
+
+    /// A job on task `task_id`'s worktree returned.
+    pub(crate) fn end(&mut self, task_id: &str) {
+        if let Some(n) = self.0.get_mut(task_id) {
+            *n = n.saturating_sub(1);
+            if *n == 0 {
+                self.0.remove(task_id);
+            }
+        }
+    }
+
+    /// Whether a job on task `task_id`'s worktree has not returned.
+    pub(crate) fn busy(&self, task_id: &str) -> bool {
+        self.0.contains_key(task_id)
+    }
 }
 
 struct LiveRun {
@@ -177,27 +208,33 @@ impl FactoryState {
             parked_on_load,
             draining: false,
             restacking: std::collections::HashSet::new(),
+            worktree_jobs: WorktreeJobs::default(),
         };
         (state, warnings)
     }
 }
 
 /// [`repair_chain`] every split idea among `runs` this instance drives,
-/// with its items, saving each run that changed.
+/// with its items, and [`repair_stopped_chain`] every stopped one, saving
+/// each run that changed.
 fn repair_loaded_chains(runs: &mut HashMap<String, LiveRun>, tasks_root: &Path, now: &str) {
     let ideas: Vec<String> = runs
         .values()
-        .filter(|l| l.held() && matches!(l.run.state, RunState::Split { .. }))
+        .filter(|l| l.held() && l.run.parent.is_none())
+        .filter(|l| matches!(l.run.state, RunState::Split { .. }) || l.run.is_stopped())
         .map(|l| l.run.id.clone())
         .collect();
     for idea_id in ideas {
         let mut idea = runs[&idea_id].run.clone();
+        let bp = runs[&idea_id].blueprint.clone();
         let mut items: Vec<Run> = runs
             .values()
             .filter(|l| l.run.parent.as_deref() == Some(idea_id.as_str()))
             .map(|l| l.run.clone())
             .collect();
-        if !repair_chain(&mut idea, &mut items, now) {
+        let repaired = repair_chain(&mut idea, &mut items, now);
+        let stopped = repair_stopped_chain(&idea, &mut items, &bp, now);
+        if !repaired && !stopped {
             continue;
         }
         for run in std::iter::once(idea).chain(items) {
@@ -1352,6 +1389,16 @@ pub(crate) struct ItemPart {
     pub(crate) plan_path: Option<String>,
 }
 
+/// How many items idea `idea`'s plan was split into, for its items' PR
+/// bodies: its `Split { items }`, else (the idea not loaded here, or no
+/// longer split) the `loaded` item runs.
+pub(crate) fn chain_size(idea: Option<&Run>, loaded: usize) -> u32 {
+    match idea.map(|r| &r.state) {
+        Some(RunState::Split { items }) => *items,
+        _ => loaded as u32,
+    }
+}
+
 /// The idea's name in its items' PRs: the task's name, else the first line
 /// of the idea's request.
 pub(crate) fn idea_name(task_name: &str, idea_request: Option<&str>) -> String {
@@ -1428,8 +1475,15 @@ pub(crate) fn split_retry_note(run: &Run, bp: &Blueprint) -> Option<String> {
         run.current().and_then(|a| a.result.as_ref()),
         Some(::factory::StageResult::Done { .. })
     );
-    (run.parent.is_none() && split_stage && done && reason != ::factory::STOPPED_REASON)
-        .then(|| reason.clone())
+    if run.parent.is_some() || !split_stage || reason == ::factory::STOPPED_REASON {
+        return None;
+    }
+    // A plan sent back before approval and still wrong: its problem.
+    const STILL_INVALID: &str = "the agent's result was still invalid after a correction: ";
+    match reason.strip_prefix(STILL_INVALID) {
+        Some(problem) => Some(problem.to_string()),
+        None => done.then(|| reason.clone()),
+    }
 }
 
 /// The run of a chain a run belongs to: an item's idea, else itself.
@@ -1496,6 +1550,14 @@ pub(crate) fn repair_chain(idea: &mut Run, items: &mut [Run], now: &str) -> bool
     changed
 }
 
+/// Repair, on load, a stopped idea whose Stop was only half saved: its
+/// items still queued, held or at work are stopped as
+/// [`Run::stop_idea`] would have ([`Run::stop_chain_items`]). Whether any
+/// changed.
+pub(crate) fn repair_stopped_chain(idea: &Run, items: &mut [Run], bp: &Blueprint, now: &str) -> bool {
+    idea.parent.is_none() && idea.is_stopped() && idea.stop_chain_items(items, bp, now)
+}
+
 /// Remove the files of runs `ids` from `runs_dir`: the items a split wrote
 /// before its save failed, so none is left to start without its idea.
 pub(crate) fn remove_chain_items(runs_dir: &Path, ids: &[String]) {
@@ -1508,15 +1570,117 @@ pub(crate) fn remove_chain_items(runs_dir: &Path, ids: &[String]) {
     }
 }
 
+/// The item runs of idea `idea` on disk in `runs_dir`, by their folders
+/// (`<idea>-item-<k>`, [`item_run_id`]), whatever their `run.json` says.
+pub(crate) fn idea_item_ids_on_disk(runs_dir: &Path, idea: &str) -> Vec<String> {
+    let prefix = format!("{idea}-item-");
+    let Ok(entries) = std::fs::read_dir(runs_dir) else {
+        return Vec::new();
+    };
+    let mut ids: Vec<String> = entries
+        .flatten()
+        .filter(|e| e.file_type().is_ok_and(|t| t.is_dir()))
+        .filter_map(|e| e.file_name().into_string().ok())
+        .filter(|name| {
+            name.strip_prefix(&prefix)
+                .is_some_and(|k| !k.is_empty() && k.bytes().all(|b| b.is_ascii_digit()))
+        })
+        .collect();
+    ids.sort();
+    ids
+}
+
+/// Remove every item run of idea `idea` from `runs_dir`
+/// ([`idea_item_ids_on_disk`]): ones a split wrote before a crash cut its
+/// save short, a larger plan's, or those of an idea stopped before its
+/// plan was approved. An unapproved plan never builds (R13).
+pub(crate) fn remove_idea_items(runs_dir: &Path, idea: &str) {
+    remove_chain_items(runs_dir, &idea_item_ids_on_disk(runs_dir, idea));
+}
+
+/// Write idea `idea`'s new `items` to `runs_dir`, each leased here, with a
+/// copy of the idea's workflow `bp` ([`save_chain_items`]). Any item runs
+/// of the idea already there go first ([`remove_idea_items`]), so a re-split
+/// leaves none of an earlier one. `Err` is why it could not, with nothing
+/// of the split left behind: the items it leased (and may have written)
+/// are removed.
+pub(crate) fn write_split_items(
+    runs_dir: &Path,
+    idea: &str,
+    bp: &Blueprint,
+    items: &[Run],
+) -> Result<Vec<std::fs::File>, String> {
+    // Before the leases: each item's lock lives in its run folder.
+    remove_idea_items(runs_dir, idea);
+    let mut leases = Vec::new();
+    let mut problem = None;
+    for item in items {
+        match lease_run(runs_dir, &item.id) {
+            Ok(Some(lease)) => leases.push(lease),
+            Ok(None) => {
+                problem = Some(format!("another openOrchestra instance holds {}", item.id));
+                break;
+            }
+            Err(e) => {
+                problem = Some(e.to_string());
+                break;
+            }
+        }
+    }
+    if problem.is_none()
+        && let Err(e) = save_chain_items(runs_dir, bp, items)
+    {
+        problem = Some(e.to_string());
+    }
+    match problem {
+        None => Ok(leases),
+        Some(e) => {
+            let written: Vec<String> = items.iter().take(leases.len()).map(|r| r.id.clone()).collect();
+            drop(leases);
+            remove_chain_items(runs_dir, &written);
+            Err(e)
+        }
+    }
+}
+
+/// Stop `run` (of workflow `bp`, its runs in `runs_dir`) as
+/// [`Run::stop`] does. An idea stopped on its split stage's approval is
+/// never split, so the items of it on disk go first
+/// ([`remove_idea_items`]), before the stop can be saved.
+pub(crate) fn stop_run(run: &mut Run, bp: &Blueprint, runs_dir: &Path, now: &str) -> Step {
+    if awaits_split_approval(run, bp) {
+        remove_idea_items(runs_dir, &run.id);
+    }
+    run.stop(bp, now)
+}
+
+/// Whether `run` is an idea waiting for its split stage's approval: a Stop
+/// now leaves it with no items, so any on disk must go
+/// ([`remove_idea_items`]); a stopped idea's items are otherwise kept and
+/// built on Retry.
+pub(crate) fn awaits_split_approval(run: &Run, bp: &Blueprint) -> bool {
+    let RunState::AwaitingApproval { stage } = &run.state else {
+        return false;
+    };
+    run.parent.is_none() && bp.stage(stage).is_some_and(|s| s.split.is_some())
+}
+
 /// Whether task `task_id`'s chain is building among `runs`: an idea of it
-/// is split and not every item is built. Meanwhile the factory alone pushes
-/// the task's branches.
+/// was split ([`idea_was_split`]: split now, or stopped with its items) and
+/// not every item is built. Meanwhile the factory alone pushes the task's
+/// branches: a stopped chain may have left the worktree on an item's
+/// branch, and Retry builds on. A stopped idea counts only with an item
+/// that did not complete (one stopped on its plan's approval has none).
 pub(crate) fn chain_building(runs: &[&Run], task_id: &str) -> bool {
     runs.iter().any(|idea| {
+        let items = || runs.iter().filter(|r| r.parent.as_deref() == Some(idea.id.as_str()));
+        let open = || items().any(|r| r.state != RunState::Completed);
         idea.task_id == task_id
             && idea.parent.is_none()
-            && matches!(idea.state, RunState::Split { .. })
-            && !chain_built(idea, runs)
+            && match idea.state {
+                RunState::Split { .. } => !chain_built(idea, runs),
+                _ => idea_was_split(idea) && open(),
+            }
     })
 }
 
@@ -1666,19 +1830,26 @@ impl Synced {
     }
 }
 
-/// A `sync_base` job: fetch `remote`, then rebase the worktree's branch
-/// onto `onto`. `published`: the branch of a run that is not an item, left
-/// alone when `<remote>/<branch>` exists after the fetch ([`Synced::Published`]);
-/// an item's branch (`None`) is always rebased. A conflict is `Err` with
+/// A `sync_base` job: fetch `remote` through `net` (killed at its
+/// deadline, so the job always returns and Restack is never held for
+/// good), then rebase the worktree's branch onto `onto` with `git`.
+/// `published`: the branch of a run that is not an item, left alone when
+/// `<remote>/<branch>` exists after the fetch ([`Synced::Published`]); an
+/// item's branch (`None`) is always rebased. A conflict is `Err` with
 /// [`sync_conflict_note`], the rebase aborted and the worktree clean.
 pub(crate) fn sync_base<R: worktrees::CommandRunner>(
     git: &GitWorktrees<R>,
+    net: &DeadlineRunner,
     dir: &Path,
     remote: &str,
     onto: &str,
     published: Option<&str>,
 ) -> Result<Synced, String> {
-    git.fetch(dir, remote).map_err(|e| git_note(&e))?;
+    // A kill before this one is not the fetch's.
+    let _ = net.timed_out();
+    if let Err(e) = GitWorktrees::new(net.clone()).fetch(dir, remote) {
+        return Err(net.timed_out_note("the fetch").unwrap_or_else(|| git_note(&e)));
+    }
     if published.is_some_and(|b| git.ref_exists(dir, &format!("refs/remotes/{remote}/{b}"))) {
         return Ok(Synced::Published(remote.to_string()));
     }
@@ -2049,7 +2220,10 @@ fn restack_step<R: worktrees::CommandRunner>(
     if let Some(r) = &on_remote
         && git.commit_of(dir, &local).as_ref() != Some(r)
     {
-        if let Err(e) = net_git.push_force_with_lease(dir, remote, &step.branch) {
+        // Leased on `r`, the tip examined above: the remote-tracking ref may
+        // have moved since (every worktree's fetches move it), to commits
+        // this step never looked at.
+        if let Err(e) = net_git.push_force_with_lease(dir, remote, &step.branch, r) {
             return Err(net
                 .timed_out_note("the push")
                 .unwrap_or_else(|| push_refused_note(k, &git_note(&e))));
@@ -3222,12 +3396,12 @@ impl HarnessWorkspace {
     /// instance drives are neither counted nor started, so the Dev and
     /// release builds, which share the run files, each enforce the cap on
     /// their own runs.
-    fn factory_queue_runs(&self) -> Vec<&Run> {
+    fn factory_queue_runs(&self) -> Vec<CapRun<'_>> {
         self.factory
             .runs
             .values()
             .filter(|l| l.held() && !l.blueprint_broken)
-            .map(|l| &l.run)
+            .map(|l| (&l.run, &l.blueprint))
             .collect()
     }
 
@@ -3264,7 +3438,7 @@ impl HarnessWorkspace {
         loop {
             let mut runs = self.factory_queue_runs();
             // A restacking task's runs stay in line until it is done.
-            runs.retain(|r| {
+            runs.retain(|(r, _)| {
                 !(matches!(r.state, RunState::Queued { .. })
                     && self.factory.restacking.contains(&r.task_id))
             });
@@ -3348,6 +3522,8 @@ impl HarnessWorkspace {
             return;
         }
         live.preparing = Some(attempts);
+        let task_id = live.run.task_id.clone();
+        self.factory.worktree_jobs.begin(&task_id);
         let run_id = run_id.to_string();
         cx.spawn_in(window, async move |view, cx| {
             let prepared = cx
@@ -3356,6 +3532,9 @@ impl HarnessWorkspace {
                 })
                 .await;
             view.update_in(cx, |ws, window, cx| {
+                // Returned, whatever became of the run: Restack may run.
+                ws.factory.worktree_jobs.end(&task_id);
+                cx.notify();
                 if let Some(live) = ws.factory.runs.get_mut(&run_id)
                     && live.preparing == Some(attempts)
                 {
@@ -3490,35 +3669,9 @@ impl HarnessWorkspace {
             }
         };
         let runs_dir = ::factory::runs_dir(&tasks_root, &live.task_slug);
-        let mut leases = Vec::new();
-        let mut problem = None;
-        for item in &items {
-            match lease_run(&runs_dir, &item.id) {
-                Ok(Some(lease)) => leases.push(lease),
-                Ok(None) => {
-                    problem = Some(format!("another openOrchestra instance holds {}", item.id));
-                    break;
-                }
-                Err(e) => {
-                    problem = Some(e.to_string());
-                    break;
-                }
-            }
-        }
-        if problem.is_none()
-            && let Err(e) = save_chain_items(&runs_dir, &live.blueprint, &items)
-        {
-            problem = Some(e.to_string());
-        }
-        let leases = match problem {
-            None => leases,
-            Some(e) => {
-                // Nothing of the split is left behind: the items this one
-                // leased (and may have written) go, the idea still waits.
-                let written: Vec<String> =
-                    items.iter().take(leases.len()).map(|r| r.id.clone()).collect();
-                drop(leases);
-                remove_chain_items(&runs_dir, &written);
+        let leases = match write_split_items(&runs_dir, run_id, &live.blueprint, &items) {
+            Ok(leases) => leases,
+            Err(e) => {
                 self.set_error_note(format!(
                     "‘{task}’: could not split the plan into items ({e}). Approve it again to retry."
                 ));
@@ -4066,7 +4219,7 @@ impl HarnessWorkspace {
         let task = self.factory_task(run_id).map(|(n, _)| n).unwrap_or_default();
         let part = ItemPart {
             k,
-            n: items.len() as u32,
+            n: chain_size(idea, items.len()),
             idea: idea_name(&task, live.run.idea_request.as_deref()),
             below: items
                 .iter()
@@ -4329,6 +4482,8 @@ impl HarnessWorkspace {
         let cwd = live.cwd.clone();
         let item = live.run.item;
         let attempts = live.run.attempts.len();
+        let task_id = live.run.task_id.clone();
+        self.factory.worktree_jobs.begin(&task_id);
         let run_id = run_id.to_string();
         cx.spawn_in(window, async move |view, cx| {
             let result = cx
@@ -4340,11 +4495,15 @@ impl HarnessWorkspace {
                     // A task branch already pushed is not rewritten; an
                     // item's own branch always catches up.
                     let published = item.is_none().then_some(task_branch.as_str());
-                    let synced = sync_base(&git, &cwd, &remote, &onto, published)?;
+                    let net = DeadlineRunner::new();
+                    let synced = sync_base(&git, &net, &cwd, &remote, &onto, published)?;
                     Ok(synced.outputs(&onto))
                 })
                 .await;
             view.update_in(cx, |ws, window, cx| {
+                // Returned, whatever became of the run: Restack may run.
+                ws.factory.worktree_jobs.end(&task_id);
+                cx.notify();
                 if ws.factory_on_attempts(&run_id, attempts) {
                     ws.finish_factory_job(&run_id, None, result, window, cx);
                 }
@@ -4357,6 +4516,28 @@ impl HarnessWorkspace {
     /// Whether a Restack is rebasing task `task_id`'s worktree.
     pub(crate) fn factory_restacking(&self, task_id: &str) -> bool {
         self.factory.restacking.contains(task_id)
+    }
+
+    /// Why Restack cannot run on task `task_id` (slug `task_slug`) now
+    /// ([`factory_board::restack_blocked`]): a run of it is running, here
+    /// or on the board; an app job on its worktree has not returned; or a
+    /// stalled run's agent still has its tab open, and may start again at
+    /// any moment. The Restack button and [`Self::factory_restack`] both
+    /// ask this.
+    pub(crate) fn factory_restack_blocked(&self, task_id: &str, task_slug: &str) -> Option<&'static str> {
+        let runs = || self.factory.runs.values().filter(|l| l.run.task_id == task_id);
+        if runs().any(|l| matches!(l.run.state, RunState::Running { .. })) {
+            return Some(factory_board::RESTACK_BUSY_TIP);
+        }
+        let stalled_open = runs().any(|l| {
+            l.run.is_stalled()
+                && l.run
+                    .current()
+                    .and_then(|a| a.tab_id)
+                    .is_some_and(|tab| self.factory_tab_open(&l.member_key, tab))
+        });
+        let busy = self.factory.worktree_jobs.busy(task_id) || stalled_open;
+        factory_board::restack_blocked(&self.factory_board, task_slug, busy)
     }
 
     /// **Restack** on an idea of task `task_id`: rebase its items (`items`:
@@ -4379,14 +4560,11 @@ impl HarnessWorkspace {
             return;
         };
         // Checked again here, not only when the button was drawn.
-        let busy = factory_board::restack_blocked(&self.factory_board, &task.slug).is_some()
-            || self
-                .factory
-                .runs
-                .values()
-                .any(|l| l.run.task_id == task.id && matches!(l.run.state, RunState::Running { .. }));
-        if busy || !self.factory.restacking.insert(task.id.clone()) {
-            self.set_error_note(format!("‘{}’: {}", task.name, factory_board::RESTACK_BUSY_TIP));
+        let blocked = self.factory_restack_blocked(&task.id, &task.slug);
+        if let Some(why) = blocked.or_else(|| {
+            (!self.factory.restacking.insert(task.id.clone())).then_some(factory_board::RESTACK_BUSY_TIP)
+        }) {
+            self.set_error_note(format!("‘{}’: {why}", task.name));
             cx.notify();
             return;
         }
@@ -4441,6 +4619,7 @@ impl HarnessWorkspace {
         live.ci_watch = None;
         let pr_url = open_pr_url(&live.run, &live.blueprint);
         let cwd = live.cwd.clone();
+        let item = live.run.item;
         let (pr_url, branch) = match (pr_url, branch) {
             (Some(url), Some(branch)) => (url, branch),
             (None, _) => return self.fail_factory_run(run_id, "no PR is open to watch", window, cx),
@@ -4451,10 +4630,12 @@ impl HarnessWorkspace {
         let run_id = run_id.to_string();
         cx.spawn_in(window, async move |view, cx| {
             let push_cwd = cwd.clone();
-            // Whether the repo has CI is read once, with the push.
-            let (pushed, has_workflows) = cx
+            // Whether the repo has CI, and its default branch (which an
+            // item's PR is not stacked on), are read once, with the push.
+            let (pushed, has_workflows, default) = cx
                 .background_spawn(async move {
-                    (push_for_watch(&push_cwd, &branch), has_workflow_files(&push_cwd))
+                    let default = GitWorktrees::new(NoPromptRunner).default_branch(&push_cwd).ok();
+                    (push_for_watch(&push_cwd, &branch), has_workflow_files(&push_cwd), default)
                 })
                 .await;
             let started = view
@@ -4470,6 +4651,8 @@ impl HarnessWorkspace {
             // is waited on again at the next wake rather than started anew,
             // so a hung `gh` holds one thread, not one per poll.
             let mut reading = None;
+            // The PR's base as last read: whether it is stacked follows it.
+            let mut base: Option<String> = None;
             while let Some((pushed, pushed_at, dir)) = view
                 .update(cx, |ws, _| ws.factory_ci_target(&run_id, attempt))
                 .ok()
@@ -4486,7 +4669,12 @@ impl HarnessWorkspace {
                 // The deadline is judged on every wake, whether the read
                 // answered or not.
                 let (decision, checks) = match futures::future::select(read, timer).await {
-                    Either::Left((answer, _)) => ci_read(Some(answer), &pushed, since, has_workflows),
+                    Either::Left((answer, _)) => {
+                        if let Ok(Some(seen)) = &answer {
+                            base = Some(seen.base.clone());
+                        }
+                        ci_read(Some(answer), &pushed, since, has_workflows)
+                    }
                     Either::Right(((), read)) => {
                         reading = Some((read, since));
                         ci_read(None, &pushed, pushed_at.elapsed(), has_workflows)
@@ -4516,7 +4704,8 @@ impl HarnessWorkspace {
                 } else {
                     None
                 };
-                let polled = (decision, checks, failures);
+                let stacked = pr_stacked(item, base.as_deref(), default.as_deref());
+                let polled = (decision, checks, failures, stacked);
                 let waiting = view
                     .update_in(cx, |ws, window, cx| {
                         ws.factory_ci_polled(&run_id, attempt, polled, window, cx)
@@ -4601,19 +4790,15 @@ impl HarnessWorkspace {
         &mut self,
         run_id: &str,
         attempt: usize,
-        (decision, checks, failures): (CiDecision, Vec<forge::CheckDetail>, Option<String>),
+        (decision, checks, failures, stacked): (CiDecision, Vec<forge::CheckDetail>, Option<String>, bool),
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> bool {
         if !self.factory_ci_live(run_id, attempt) {
             return false;
         }
-        // An item above the first has a stacked PR, which CI may skip.
-        let stacked = self
-            .factory
-            .runs
-            .get(run_id)
-            .is_some_and(|l| l.run.item.is_some_and(|k| k > 1));
+        // A stacked PR ([`pr_stacked`]: based on the branch below, as gh
+        // reads it), which CI may skip.
         let (outcome, no_ci) = match stacked_decision(decision, stacked) {
             CiDecision::Wait => return true,
             CiDecision::Green { no_ci } => ("green", no_ci),
@@ -4799,6 +4984,12 @@ impl HarnessWorkspace {
         let Some(live) = self.factory.runs.get_mut(run_id) else {
             return;
         };
+        // A Restack is rebasing the worktree: a stalled run is neither
+        // resumed nor read until it is done (Restack refuses while its tab
+        // is open, so its agent is not expected back meanwhile).
+        if stalled && self.factory.restacking.contains(&live.run.task_id) {
+            return;
+        }
         let bp = &live.blueprint;
         let polled = live.probe.poll(&result_path);
         if stalled {
@@ -4928,12 +5119,16 @@ impl HarnessWorkspace {
             self.close_tab_in(&key, tab_id, window, cx);
         }
         let now = super::now_stamp();
+        let tasks_root = self.data_dir.join("tasks");
         let Some(live) = self.factory.runs.get_mut(run_id) else {
             return;
         };
         live.typing_answer = None;
         live.idle_since = None;
-        let step = live.run.stop(&live.blueprint, &now);
+        // An idea stopped on its plan's approval loses the items a split
+        // left on disk, which the stopped idea would otherwise keep.
+        let runs_dir = ::factory::runs_dir(&tasks_root, &live.task_slug);
+        let step = stop_run(&mut live.run, &live.blueprint, &runs_dir, &now);
         self.save_factory_run(run_id, cx);
         self.apply_factory_step(run_id, step, window, cx);
     }
@@ -4969,11 +5164,13 @@ impl HarnessWorkspace {
                 live.idle_since = None;
             }
         }
+        // The items first: a stopped idea whose items were not saved yet
+        // is repaired on load ([`repair_stopped_chain`]).
+        self.factory_put_chain_items(items, cx);
         if let Some(live) = self.factory.runs.get_mut(idea) {
             live.run = idea_run;
         }
         self.save_factory_run(idea, cx);
-        self.factory_put_chain_items(items, cx);
         cx.notify();
         // The stopped item's slot is free.
         self.factory_drain_queue(window, cx);
@@ -6323,7 +6520,12 @@ mod tests {
         for run in &saved {
             assert_eq!(state.runs[&run.id].run.state, run.state, "{}", run.id);
         }
-        let runs: Vec<&Run> = state.runs.values().filter(|l| l.held()).map(|l| &l.run).collect();
+        let runs: Vec<CapRun> = state
+            .runs
+            .values()
+            .filter(|l| l.held())
+            .map(|l| (&l.run, &l.blueprint))
+            .collect();
         // The running item takes one slot; the queue keeps its order.
         assert!(queue_next(&runs, 1).is_empty());
         assert_eq!(queue_next(&runs, 2), ["plain"]);
@@ -7172,6 +7374,22 @@ mod tests {
         let mut idea = planned_idea(&bp, 0);
         assert!(split_idea(&mut idea, &bp, "2", "feat/big", "origin/main").is_err());
         assert_eq!(split_retry_note(&idea, &bp).as_deref(), Some("the plan has no items"));
+        // A plan sent back before approval (no items twice) says why too.
+        let (mut idea, _) = Run::start("idea", "t1", "Big idea", &bp, BTreeMap::new(), "1");
+        idea.state = RunState::Running { stage: "plan".into() };
+        idea.current_mut().unwrap().stage = "plan".into();
+        let empty = || ::factory::StageResult::Done {
+            next: Some("implement".into()),
+            outputs: BTreeMap::from([
+                ("items".to_string(), serde_json::json!([])),
+                ("coverage".to_string(), serde_json::json!([])),
+                ("plan_path".to_string(), serde_json::json!("docs/plan.md")),
+            ]),
+        };
+        assert!(matches!(idea.apply_result(&bp, empty(), "2"), Step::Correct { .. }));
+        idea.apply_result(&bp, empty(), "3");
+        assert!(matches!(idea.state, RunState::Failed { .. }));
+        assert_eq!(split_retry_note(&idea, &bp).as_deref(), Some("the plan has no items"));
         // A plan the owner stopped, or any other failure, retries plainly.
         let mut idea = planned_idea(&bp, 2);
         idea.stop(&bp, "2");
@@ -7291,6 +7509,10 @@ mod tests {
         let req = stack_pr(pr_request(&run, "feat/big-1").unwrap(), &part, item_pr_base("feat/big", 1));
         assert_eq!(req.base, None);
         assert!(req.body.starts_with("Part 1 of 3 of \u{2018}Big idea\u{2019}\n\nThe plan: `docs/plan.md`\n\nB"), "{}", req.body);
+        // N is the plan's item count, not how many items are loaded here.
+        let (idea, _) = split_chain(3);
+        assert_eq!(chain_size(Some(&idea), 2), 3);
+        assert_eq!(chain_size(None, 2), 2);
         // The idea is named by its task, else by its request's first line.
         assert_eq!(idea_name("Big idea", Some("x")), "Big idea");
         assert_eq!(idea_name(" ", Some("\n Add CSV export \nmore")), "Add CSV export");
@@ -7450,13 +7672,13 @@ mod tests {
         git_in(repo, &["switch", "-qc", "feat/x"]);
         commit_file(repo, "b", "1", "work");
         // Up to date with origin/main: nothing to do.
-        assert_eq!(sync_base(&git, repo, "origin", "origin/main", None), Ok(Synced::UpToDate));
+        assert_eq!(sync_base(&git, &net(), repo, "origin", "origin/main", None), Ok(Synced::UpToDate));
         // main moves on elsewhere: the branch is rebased onto it.
         git_in(repo, &["switch", "-q", "main"]);
         commit_file(repo, "c", "1", "elsewhere");
         git_in(repo, &["push", "-q", "origin", "main"]);
         git_in(repo, &["switch", "-q", "feat/x"]);
-        assert_eq!(sync_base(&git, repo, "origin", "origin/main", None), Ok(Synced::Rebased));
+        assert_eq!(sync_base(&git, &net(), repo, "origin", "origin/main", None), Ok(Synced::Rebased));
         assert!(is_ancestor(repo, "origin/main", "feat/x"));
         // main changes the line the branch changed: a conflict.
         commit_file(repo, "a", "branch", "branch side");
@@ -7467,7 +7689,7 @@ mod tests {
         git_in(repo, &["switch", "-q", "feat/x"]);
         let head = git_in(repo, &["rev-parse", "HEAD"]);
         assert_eq!(
-            sync_base(&git, repo, "origin", "origin/main", None),
+            sync_base(&git, &net(), repo, "origin", "origin/main", None),
             Err("the branch conflicts with origin/main: a; resolve it and Retry".to_string())
         );
         // The rebase was aborted: same branch and commit, a clean tree.
@@ -7480,6 +7702,43 @@ mod tests {
             default_base(&git, repo),
             Some(("origin".to_string(), "origin/main".to_string()))
         );
+    }
+
+    #[test]
+    fn sync_base_fetch_past_its_deadline_fails_the_job() {
+        let dir = temp_repo();
+        let repo = dir.path();
+        let git = GitWorktrees::new(NoPromptRunner);
+        let head = git_in(repo, &["rev-parse", "HEAD"]);
+        // A fetch that hangs is killed, so the job returns and lets
+        // Restack go; nothing was rebased.
+        let net = DeadlineRunner::with_command(Duration::from_secs(1), |_, _| hanging_command());
+        let started = Instant::now();
+        assert_eq!(
+            sync_base(&git, &net, repo, "origin", "origin/main", None),
+            Err("the fetch did not finish within 1 s".to_string())
+        );
+        assert!(started.elapsed() < Duration::from_secs(30), "{:?}", started.elapsed());
+        assert_eq!(git_in(repo, &["rev-parse", "HEAD"]), head);
+    }
+
+    #[test]
+    fn worktree_jobs_are_counted_per_task() {
+        let mut jobs = WorktreeJobs::default();
+        assert!(!jobs.busy("t1"));
+        // A Stop and Retry start a second preparation before the first
+        // returns: the task stays busy until both have.
+        jobs.begin("t1");
+        jobs.begin("t1");
+        jobs.begin("t2");
+        jobs.end("t1");
+        assert!(jobs.busy("t1"));
+        jobs.end("t1");
+        assert!(!jobs.busy("t1"));
+        assert!(jobs.busy("t2"));
+        // An end with nothing in flight changes nothing.
+        jobs.end("t1");
+        assert!(!jobs.busy("t1"));
     }
 
     #[test]
@@ -7501,7 +7760,7 @@ mod tests {
         git_in(repo, &["push", "-q", "origin", "main"]);
         git_in(repo, &["switch", "-q", "feat/x"]);
         let head = git_in(repo, &["rev-parse", "HEAD"]);
-        let synced = sync_base(&git, repo, "origin", "origin/main", Some("feat/x"));
+        let synced = sync_base(&git, &net(), repo, "origin", "origin/main", Some("feat/x"));
         assert_eq!(synced, Ok(Synced::Published("origin".into())));
         // Its published commits are not rewritten.
         assert_eq!(git_in(repo, &["rev-parse", "HEAD"]), head);
@@ -7518,12 +7777,12 @@ mod tests {
         git_in(repo, &["switch", "-qc", "feat/y"]);
         git_in(repo, &["reset", "-q", "--hard", &head]);
         assert_eq!(
-            sync_base(&git, repo, "origin", "origin/main", Some("feat/y")),
+            sync_base(&git, &net(), repo, "origin", "origin/main", Some("feat/y")),
             Ok(Synced::Rebased)
         );
         // ... and an item's branch always does, pushed or not.
         git_in(repo, &["switch", "-q", "feat/x"]);
-        assert_eq!(sync_base(&git, repo, "origin", "origin/main", None), Ok(Synced::Rebased));
+        assert_eq!(sync_base(&git, &net(), repo, "origin", "origin/main", None), Ok(Synced::Rebased));
     }
 
     /// A forge for Restack: the PRs in `merged` read as merged (with the
@@ -7565,6 +7824,7 @@ mod tests {
             let merged = self.merged.iter().find(|(u, _)| u == url);
             Ok(Some(forge::HeadChecks {
                 head: merged.map(|(_, h)| h.clone()).unwrap_or_default(),
+                base: String::new(),
                 state: if merged.is_some() {
                     forge::PrState::Merged
                 } else {
@@ -7789,6 +8049,45 @@ mod tests {
             .unwrap();
         assert_eq!(again.stopped, Some((1, remote_only_note(1))));
         assert_eq!(branch_tip(origin, "feat/big-1"), *theirs.lock().unwrap());
+    }
+
+    #[test]
+    fn restack_leases_the_commit_it_examined_not_the_tracking_ref() {
+        let (dir, remote) = stacked_repo();
+        let (repo, origin) = (dir.path(), remote.path());
+        let git = GitWorktrees::new(NoPromptRunner);
+        main_moves_on(repo, "c");
+        let examined = branch_tip(origin, "feat/big-1");
+        // Another worktree of the same repository, whose fetches move the
+        // remote-tracking refs every worktree shares.
+        let other_dir = tempfile::tempdir().unwrap();
+        let other = other_dir.path().join("other");
+        let other_arg = other.to_string_lossy().to_string();
+        git_in(repo, &["worktree", "add", "-q", "--detach", &other_arg, "main"]);
+        // Between Restack's check of item 1 and its push, someone pushes to
+        // item 1, and that worktree fetches it (an IDE's autofetch, say).
+        let theirs = std::sync::Arc::new(std::sync::Mutex::new(String::new()));
+        let (seen, at) = (theirs.clone(), origin.to_path_buf());
+        let once = std::sync::atomic::AtomicBool::new(true);
+        let net = DeadlineRunner::with_command(RESTACK_STEP_TIMEOUT, move |program, args| {
+            if args.first() == Some(&"push") && once.swap(false, std::sync::atomic::Ordering::SeqCst) {
+                *seen.lock().unwrap() = push_from_elsewhere(&at, "feat/big-1", "late");
+                git_in(&other, &["fetch", "-q", "origin"]);
+            }
+            real_command(program, args)
+        });
+        let done = restack(&git, &net, &RestackForge::default(), repo, "feat/big", &items(3)).unwrap();
+        let theirs = theirs.lock().unwrap().clone();
+        assert_ne!(theirs, examined);
+        // The lease was the commit Restack examined, so the push is refused
+        // and the commit it never saw stays on the remote.
+        assert_eq!(branch_tip(origin, "feat/big-1"), theirs, "their commit was pushed over");
+        let (k, note) = done.stopped.clone().expect("the push must be refused");
+        assert_eq!(k, 1);
+        assert!(note.contains("stale info"), "git's own words: {note}");
+        assert_eq!(done.pushed, Vec::<u32>::new());
+        // The fetch elsewhere had brought their commit in here too.
+        assert_eq!(git_in(repo, &["rev-parse", "refs/remotes/origin/feat/big-1"]), theirs);
     }
 
     #[test]
@@ -8226,7 +8525,7 @@ mod tests {
         ids.sort();
         assert_eq!(ids, ["idea", "stopped", "stopped-item-01", "stopped-item-02"]);
         // Nothing of the orphans can start.
-        let runs: Vec<&Run> = state.runs.values().map(|l| &l.run).collect();
+        let runs: Vec<CapRun> = state.runs.values().map(|l| (&l.run, &l.blueprint)).collect();
         assert!(queue_next(&runs, 3).is_empty());
         // On the board, which reads every file, the idea is what waits.
         let mut all = vec![waiting];
@@ -8241,6 +8540,90 @@ mod tests {
         remove_chain_items(dir.path(), &ids);
         assert!(::factory::load_runs(dir.path()).is_empty());
         assert!(!dir.path().join("idea-item-01").exists());
+    }
+
+    #[test]
+    fn a_split_removes_the_ideas_items_left_on_disk() {
+        let dir = tempfile::tempdir().unwrap();
+        let bp = Blueprint::builtin();
+        // A split of 3 whose save a crash cut short, another idea's item,
+        // and a run whose id only starts like the idea's.
+        let (_, three) = split_chain(3);
+        save_chain_items(dir.path(), &bp, &three).unwrap();
+        let (_, mut other) = split_chain(1);
+        other[0].parent = Some("other".into());
+        other[0].id = item_run_id("other", 1);
+        let mut lookalike = other[0].clone();
+        lookalike.id = "idea-item-notes".into();
+        save_chain_items(dir.path(), &bp, &[other[0].clone(), lookalike]).unwrap();
+        assert_eq!(
+            idea_item_ids_on_disk(dir.path(), "idea"),
+            ["idea-item-01", "idea-item-02", "idea-item-03"]
+        );
+        // The plan is approved again, now with 2 items: only those 2 are
+        // left, each leased here.
+        let (_, two) = split_chain(2);
+        let leases = write_split_items(dir.path(), "idea", &bp, &two).unwrap();
+        assert_eq!(leases.len(), 2);
+        let mut ids: Vec<String> = ::factory::load_runs(dir.path()).into_iter().map(|r| r.id).collect();
+        ids.sort();
+        assert_eq!(ids, ["idea-item-01", "idea-item-02", "idea-item-notes", "other-item-01"]);
+        assert!(!dir.path().join("idea-item-03").exists());
+        assert!(::factory::run_locked_elsewhere(dir.path(), "idea-item-01").unwrap());
+    }
+
+    #[test]
+    fn an_idea_stopped_on_its_plans_approval_loses_its_items() {
+        let data = tempfile::tempdir().unwrap();
+        let tasks_root = data.path().join("tasks");
+        let bp = Blueprint::builtin();
+        // Items a crashed split left, for an idea still awaiting approval.
+        let (_, items) = split_chain(2);
+        let mut idea = planned_idea(&bp, 2);
+        assert!(awaits_split_approval(&idea, &bp));
+        let runs_dir = ::factory::runs_dir(&tasks_root, "t");
+        save_runs(&tasks_root, "t", &items);
+        // Stop removes them before the stopped idea is saved: a stopped
+        // idea keeps its items otherwise.
+        assert_eq!(stop_run(&mut idea, &bp, &runs_dir, "3"), Step::Fail);
+        assert!(idea.is_stopped());
+        assert!(idea_item_ids_on_disk(&runs_dir, "idea").is_empty());
+        save_runs(&tasks_root, "t", std::slice::from_ref(&idea));
+        assert!(idea_was_split(&idea), "a stopped idea's items would be kept");
+        let (state, _) = FactoryState::load(data.path(), &[task("t", 1, false)]);
+        let ids: Vec<&str> = state.runs.keys().map(String::as_str).collect();
+        assert_eq!(ids, ["idea"]);
+        // Only an idea waiting on a split stage's approval.
+        let (split, items) = split_chain(1);
+        assert!(!awaits_split_approval(&split, &bp));
+        assert!(!awaits_split_approval(&items[0], &bp));
+    }
+
+    #[test]
+    fn a_half_saved_stop_is_finished_on_load() {
+        let data = tempfile::tempdir().unwrap();
+        let tasks_root = data.path().join("tasks");
+        let bp = Blueprint::builtin();
+        // The idea was saved stopped; its items were not (item 1 queued,
+        // item 2 held, item 3 held).
+        let (mut idea, items) = split_chain(3);
+        let mut stopped_items = items.clone();
+        assert!(idea.stop_idea(&mut stopped_items, &bp, "3"));
+        save_runs(&tasks_root, "t", std::slice::from_ref(&idea));
+        save_runs(&tasks_root, "t", &items);
+        let (state, _) = FactoryState::load(data.path(), &[task("t", 1, false)]);
+        let on_disk = ::factory::load_runs(&::factory::runs_dir(&tasks_root, "t"));
+        for k in 1..=3 {
+            let id = item_run_id("idea", k);
+            assert!(state.runs[&id].run.is_stopped(), "item {k} loaded stopped");
+            let saved = on_disk.iter().find(|r| r.id == id).unwrap();
+            assert!(saved.is_stopped(), "item {k} saved stopped");
+        }
+        // Nothing of the stopped chain starts.
+        let runs: Vec<CapRun> = state.runs.values().map(|l| (&l.run, &l.blueprint)).collect();
+        assert!(queue_next(&runs, 3).is_empty());
+        // A stop saved whole needs nothing.
+        assert!(!repair_stopped_chain(&idea, &mut stopped_items, &bp, "4"));
     }
 
     #[test]
@@ -8299,15 +8682,22 @@ mod tests {
         let other: Vec<Run> = refs(&idea, &items);
         let other_refs: Vec<&Run> = other.iter().collect();
         assert!(!chain_building(&other_refs, "t2"));
-        // Built, or stopped: the button is the owner's again.
+        // Stopped with its items: still the factory's, as the worktree may
+        // be on an item's branch and Retry builds on.
+        let bp = Blueprint::builtin();
+        let (mut stopped, mut rest) = split_chain(2);
+        assert!(stopped.stop_idea(&mut rest, &bp, "3"));
+        assert!(building(&refs(&stopped, &rest)));
+        // Stopped on its plan's approval, never split: the owner's.
+        let mut unsplit = planned_idea(&bp, 2);
+        unsplit.stop(&bp, "3");
+        assert!(idea_was_split(&unsplit));
+        assert!(!building(&refs(&unsplit, &[])));
+        // Built: the button is the owner's again.
         for item in &mut items {
             item.state = RunState::Completed;
         }
         assert!(!building(&refs(&idea, &items)));
-        let bp = Blueprint::builtin();
-        let (mut stopped, mut rest) = split_chain(2);
-        assert!(stopped.stop_idea(&mut rest, &bp, "3"));
-        assert!(!building(&refs(&stopped, &rest)));
         idea.state = RunState::Completed;
         assert!(!building(&refs(&idea, &items)));
         assert_eq!(

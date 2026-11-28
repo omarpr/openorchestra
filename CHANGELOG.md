@@ -32,6 +32,7 @@ Unreleased is empty.
 - The conductor's badge says which factory run needs you and opens it.
 - The New Task dialog's project list is easier to read, with full-size checkboxes.
 - Deleting a task that has factory runs warns that their history goes with it and offers Archive instead.
+- PROJECTS lists only worktrees no task owns; a task's worktrees are under TASKS, with an "N in tasks" line under their project.
 
 ### Fixed
 

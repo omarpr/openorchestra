@@ -23,7 +23,9 @@ one after another. You research and write the plan; you change no code.
    request (for example `docs/plans/expand-collapse-folders.md`), with the
    items in order (title, goal, done when, files) and the coverage table.
 6. Commit the plan file on the current branch. Commit nothing else.
-7. Report the result:
+7. Do not push and do not open a pull request. openOrchestra pushes the
+   items' branches and opens their pull requests.
+8. Report the result:
    - `items`: a JSON list, in build order, of
      `{"title", "goal", "done_when", "files"}`. `title` names the pull
      request, `goal` says what it adds, `done_when` says what a reviewer can
@@ -35,5 +37,5 @@ one after another. You research and write the plan; you change no code.
      does.
    - `plan_path`: the path of the committed plan file, relative to the
      repository root.
-8. If a decision is too important to assume, finish with `ask` and the
+9. If a decision is too important to assume, finish with `ask` and the
    question instead of guessing.

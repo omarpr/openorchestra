@@ -993,8 +993,28 @@ fn fetch_switch_and_force_push_with_lease_work_against_a_remote() {
 
     wt.branch_from(repo.path(), "feat/x-1", "main").unwrap();
     commit_file(repo.path(), "a.txt", "a\n", "a");
-    wt.push_force_with_lease(repo.path(), "origin", "feat/x-1")
+    git(repo.path(), &["push", "origin", "feat/x-1"]);
+    let pushed = git_out(repo.path(), &["rev-parse", "HEAD"])
+        .trim()
+        .to_string();
+    // Rewritten here, it replaces the commit the lease names.
+    git(repo.path(), &["commit", "--amend", "-m", "a rewritten"]);
+    let rewritten = git_out(repo.path(), &["rev-parse", "HEAD"])
+        .trim()
+        .to_string();
+    wt.push_force_with_lease(repo.path(), "origin", "feat/x-1", &pushed)
         .unwrap();
+    assert_eq!(
+        git_out(remote.path(), &["rev-parse", "refs/heads/feat/x-1"]).trim(),
+        rewritten
+    );
+    // A lease that is not a commit id is refused before git runs.
+    assert!(wt
+        .push_force_with_lease(repo.path(), "origin", "feat/x-1", "HEAD")
+        .is_err());
+    assert!(wt
+        .push_force_with_lease(repo.path(), "origin", "feat/x-1", "")
+        .is_err());
     wt.fetch(repo.path(), "origin").unwrap();
     wt.switch(repo.path(), "main").unwrap();
     assert_eq!(wt.current_branch(repo.path()).unwrap(), "main");
@@ -1013,8 +1033,10 @@ fn force_push_with_lease_refuses_to_overwrite_unseen_commits() {
 
     wt.branch_from(first.path(), "b", "main").unwrap();
     commit_file(first.path(), "a.txt", "a\n", "a");
-    wt.push_force_with_lease(first.path(), "origin", "b")
-        .unwrap();
+    git(first.path(), &["push", "origin", "b"]);
+    let examined = git_out(first.path(), &["rev-parse", "HEAD"])
+        .trim()
+        .to_string();
 
     // Someone else advances `b` on the remote.
     let second_dir = tempfile::tempdir().unwrap();
@@ -1028,8 +1050,26 @@ fn force_push_with_lease_refuses_to_overwrite_unseen_commits() {
 
     // The first clone has not fetched; it rewrites `b` and tries to push.
     git(first.path(), &["commit", "--amend", "-m", "a rewritten"]);
-    let err = wt.push_force_with_lease(first.path(), "origin", "b");
+    let err = wt.push_force_with_lease(first.path(), "origin", "b", &examined);
     assert!(err.is_err(), "the lease must refuse: {err:?}");
+    assert_eq!(
+        git_out(remote.path(), &["rev-parse", "refs/heads/b"]),
+        theirs
+    );
+    // A fetch after the check (another worktree's, an IDE's autofetch)
+    // moves the remote-tracking ref to their commit: a bare lease would now
+    // push over it, the one on the commit examined still refuses.
+    git(first.path(), &["fetch", "origin"]);
+    assert_eq!(
+        git_out(first.path(), &["rev-parse", "refs/remotes/origin/b"]),
+        theirs
+    );
+    match wt.push_force_with_lease(first.path(), "origin", "b", &examined) {
+        Err(GitError::Failed { stderr, .. }) => {
+            assert!(stderr.contains("stale info"), "{stderr}")
+        }
+        other => panic!("the lease must refuse: {other:?}"),
+    }
     assert_eq!(
         git_out(remote.path(), &["rev-parse", "refs/heads/b"]),
         theirs

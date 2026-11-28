@@ -114,6 +114,24 @@ pub(crate) fn ci_decision(
     CiDecision::Green { no_ci: false }
 }
 
+/// Whether the PR of a run with item number `item` is stacked, for its CI:
+/// it is an item's above the first, and the PR is based (`base`, as gh
+/// reads it) on a branch other than the repository's default branch
+/// (`default`). An item whose PR Restack pointed at the default branch,
+/// once the PR below merged, is not. When either is unknown it is, as it
+/// was opened. Item 1 never is: its PR is opened on the default branch,
+/// and `default` may be a guess (`git` falls back to `main`, `master` or
+/// the current branch without `origin/HEAD`).
+pub(crate) fn pr_stacked(item: Option<u32>, base: Option<&str>, default: Option<&str>) -> bool {
+    if !item.is_some_and(|k| k > 1) {
+        return false;
+    }
+    match (base.map(str::trim).filter(|b| !b.is_empty()), default) {
+        (Some(base), Some(default)) => base != default,
+        _ => true,
+    }
+}
+
 /// [`ci_decision`]'s `decision` for a PR that is `stacked` (based on the
 /// branch of the item below it): CI that did not start is
 /// [`CiDecision::NoCiStacked`], not a stop. Any other decision, and every
@@ -315,6 +333,7 @@ mod tests {
     fn seen(head: &str, state: PrState, checks: &[CheckStatus]) -> HeadChecks {
         HeadChecks {
             head: head.into(),
+            base: "main".into(),
             state,
             mergeable: Some("MERGEABLE".into()),
             checks: checks.iter().copied().map(check).collect(),
@@ -352,6 +371,31 @@ mod tests {
             ci_decision("abc", Some(&open(&[CheckStatus::Fail])), 5 * MIN, true),
             CiDecision::Red
         );
+    }
+
+    #[test]
+    fn stacked_is_the_prs_base_not_the_items_number() {
+        // Item 2 on item 1's branch is stacked; item 1 on main is not.
+        assert!(pr_stacked(Some(2), Some("feat/big-1"), Some("main")));
+        assert!(!pr_stacked(Some(1), Some("main"), Some("main")));
+        // Item 2 retargeted onto main (the PR below merged) follows the
+        // normal rule: CI that did not start stops it.
+        assert!(!pr_stacked(Some(2), Some("main"), Some("main")));
+        let no_checks = ci_decision("abc", Some(&open(&[])), 5 * MIN, true);
+        assert_eq!(
+            stacked_decision(no_checks, pr_stacked(Some(2), Some("main"), Some("main"))),
+            CiDecision::Stop(CI_DID_NOT_START.into())
+        );
+        // Unknown base or default: as opened, item 2 and up are stacked.
+        assert!(pr_stacked(Some(2), None, Some("main")));
+        assert!(pr_stacked(Some(2), Some(" "), Some("main")));
+        assert!(pr_stacked(Some(3), Some("feat/big-2"), None));
+        assert!(!pr_stacked(Some(1), None, None));
+        // Item 1 keeps the normal rule even when the default branch read is
+        // a guess (the current branch, with no `origin/HEAD`).
+        assert!(!pr_stacked(Some(1), Some("main"), Some("feat/big-1")));
+        // A run that is not an item never is.
+        assert!(!pr_stacked(None, Some("feat/other"), Some("main")));
     }
 
     #[test]
@@ -552,6 +596,7 @@ mod tests {
         let forge = CiForge {
             seen: std::sync::Mutex::new(vec![Ok(Some(HeadChecks {
                 head: "abc".into(),
+                base: "main".into(),
                 state: PrState::Draft,
                 mergeable: None,
                 checks: checks.clone(),

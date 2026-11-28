@@ -820,18 +820,30 @@ impl<R: CommandRunner> GitWorktrees<R> {
         }
     }
 
-    /// `git push --force-with-lease -- <remote> <branch>`. Only the app calls
-    /// this, and only for factory item branches.
+    /// `git push --force-with-lease=refs/heads/<branch>:<expected> --
+    /// <remote> <branch>`: the push goes through only while the remote's
+    /// branch is still at `expected`, the commit the caller examined. Not a
+    /// bare lease, which trusts the remote-tracking ref: every worktree of
+    /// the repository shares it, and any fetch (another task's, an IDE's)
+    /// moves it to commits the caller never saw. Only the app calls this,
+    /// and only for factory item branches.
     pub fn push_force_with_lease(
         &self,
         dir: &Path,
         remote: &str,
         branch: &str,
+        expected: &str,
     ) -> Result<(), GitError> {
         self.safe_ref(remote, "a remote")?;
         self.safe_ref(branch, "a branch")?;
+        if expected.is_empty() || !expected.bytes().all(|b| b.is_ascii_hexdigit()) {
+            return Err(GitError::Spawn(format!(
+                "refusing to lease on a commit named {expected:?}"
+            )));
+        }
+        let lease = format!("--force-with-lease=refs/heads/{branch}:{expected}");
         let refspec = format!("refs/heads/{branch}:refs/heads/{branch}");
-        self.git_ok(dir, &["push", "--force-with-lease", "--", remote, &refspec])?;
+        self.git_ok(dir, &["push", &lease, "--", remote, &refspec])?;
         Ok(())
     }
 

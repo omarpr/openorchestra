@@ -543,14 +543,28 @@ pub(crate) fn row_line(bp: Option<&Blueprint>, run: &Run, now_secs: u64) -> Stri
 /// Restack's tooltip while it cannot run.
 pub(crate) const RESTACK_BUSY_TIP: &str = "A run of this task is running; Restack once it stops";
 
+/// Restack's tooltip while something of the factory may still touch the
+/// task's worktree though no run of it is running: a branch being prepared
+/// or caught up with its base, or a stalled agent whose tab is still open.
+pub(crate) const RESTACK_WORKTREE_TIP: &str =
+    "The factory is still at work in this task's worktree; Restack once it is done";
+
 /// Why Restack cannot run on task `task_slug`'s worktree now: a run of the
-/// task is in `Running` (an item's agent or the app working there). `None`
-/// when it may.
-pub(crate) fn restack_blocked(entries: &[BoardEntry], task_slug: &str) -> Option<&'static str> {
-    entries
+/// task is in `Running` (an item's agent or the app working there), or
+/// `worktree_busy` (an app job on the worktree has not returned, or a
+/// stalled agent may start again at any moment). `None` when it may.
+pub(crate) fn restack_blocked(
+    entries: &[BoardEntry],
+    task_slug: &str,
+    worktree_busy: bool,
+) -> Option<&'static str> {
+    if entries
         .iter()
         .any(|e| e.task_slug == task_slug && matches!(e.run.state, RunState::Running { .. }))
-        .then_some(RESTACK_BUSY_TIP)
+    {
+        return Some(RESTACK_BUSY_TIP);
+    }
+    worktree_busy.then_some(RESTACK_WORKTREE_TIP)
 }
 
 /// An item of an idea as Restack sees it, read after its fetch.
@@ -2048,11 +2062,15 @@ pub(crate) mod tests {
             entry(item_run("idea", 1, RunState::Completed), false),
             entry(item_run("idea", 2, RunState::Queued { since: "1".into() }), true),
         ];
-        assert_eq!(restack_blocked(&entries, "t"), None);
+        assert_eq!(restack_blocked(&entries, "t", false), None);
+        // Nothing running, but the factory still works the worktree (a
+        // branch being prepared or synced after a Stop, a stalled agent
+        // whose tab is open).
+        assert_eq!(restack_blocked(&entries, "t", true), Some(RESTACK_WORKTREE_TIP));
         entries[2].run.state = running("implement");
-        assert_eq!(restack_blocked(&entries, "t"), Some(RESTACK_BUSY_TIP));
+        assert_eq!(restack_blocked(&entries, "t", false), Some(RESTACK_BUSY_TIP));
         // Another task's running run is no reason.
-        assert_eq!(restack_blocked(&entries, "other"), None);
+        assert_eq!(restack_blocked(&entries, "other", false), None);
     }
 
     #[test]

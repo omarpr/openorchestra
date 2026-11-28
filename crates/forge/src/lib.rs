@@ -149,6 +149,9 @@ pub trait Forge: Send + Sync {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct HeadChecks {
     pub head: String,
+    /// The branch the PR is based on (`baseRefName`): the default branch,
+    /// or for a stacked PR the branch below it. Empty when gh did not say.
+    pub base: String,
     pub state: PrState,
     /// Whether GitHub can merge the PR: `MERGEABLE`, `CONFLICTING` or
     /// `UNKNOWN` (still computing); `None` when gh did not say.

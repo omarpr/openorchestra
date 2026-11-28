@@ -32,7 +32,7 @@ use crate::workspace::factory_board::{
     BoardEntry, CurrentTone, EntryWorkflow, ReviewBrief, RowAction, StageMark, answers_match, display_stamp,
     edge_label,
     group_of, grouped, idea_items, keep_chosen, local_offset_secs, newest_waiting, pr_url,
-    progress_label, restack_blocked,
+    progress_label,
     review_brief, row_action, row_line, run_duration, stage_about, stage_mark, stage_status, workflow_display_name,
 };
 use crate::workspace::factory_load::{
@@ -1782,7 +1782,7 @@ impl HarnessWorkspace {
         let why = if self.factory_restacking(&e.task_id) {
             Some("Restacking…")
         } else {
-            restack_blocked(&self.factory_board, &e.task_slug)
+            self.factory_restack_blocked(&e.task_id, &e.task_slug)
         };
         let button = fv_button("factory-restack", "Restack", false, why.is_none(), hx);
         if let Some(why) = why {

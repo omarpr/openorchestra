@@ -533,7 +533,7 @@ fn present_gh_binary_reports_available() {
 const HEAD_CHECKS_MIXED: &str = include_str!("../fixtures/pr_head_checks_mixed.json");
 const PR_URL: &str = "https://github.com/o/r/pull/128";
 const HEAD_CHECKS_ARGS: &str =
-    "pr view --json headRefOid,state,isDraft,mergeable,statusCheckRollup -- https://github.com/o/r/pull/128";
+    "pr view --json headRefOid,baseRefName,state,isDraft,mergeable,statusCheckRollup -- https://github.com/o/r/pull/128";
 
 #[test]
 fn head_checks_map_check_runs_and_status_contexts() {
@@ -541,6 +541,8 @@ fn head_checks_map_check_runs_and_status_contexts() {
         GhCli::with_runner(FakeRunner::new(true).ok(HEAD_CHECKS_ARGS, 0, HEAD_CHECKS_MIXED, ""));
     let hc = gh.pr_head_checks(repo(), PR_URL).unwrap().unwrap();
     assert_eq!(hc.head, "9f3c2a1b7d");
+    // The branch the PR is based on: a stacked PR's is the one below.
+    assert_eq!(hc.base, "feat/big-1");
     assert_eq!(hc.state, PrState::Draft);
     assert_eq!(hc.mergeable.as_deref(), Some("MERGEABLE"));
     let got: Vec<(&str, CheckStatus, Option<&str>)> = hc

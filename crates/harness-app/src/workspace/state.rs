@@ -842,7 +842,11 @@ mod launch_prep_tests {
         .unwrap();
         // The agent gets the copy in its worktree, not the task folder's.
         let worktree = tempfile::tempdir().unwrap();
-        let copy = worktree.path().join(".harness/attachments/pasted-1.png");
+        let copy = worktree
+            .path()
+            .join(".harness")
+            .join("attachments")
+            .join("pasted-1.png");
         let image = copy.to_string_lossy().into_owned();
         assert_ne!(saved[0], copy);
         let task = worktrees::Task {
