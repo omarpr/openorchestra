@@ -2031,6 +2031,10 @@ impl HarnessWorkspace {
                     Some(ForemanJob::Deliver) => self.run_factory_deliver(run_id, window, cx),
                     Some(ForemanJob::OpenPr) => self.run_factory_open_pr(run_id, window, cx),
                     Some(ForemanJob::WatchCi) => self.run_factory_watch_ci(run_id, window, cx),
+                    // Task 6 implements the real job; until then it is done.
+                    Some(ForemanJob::SyncBase) => {
+                        self.finish_factory_handoff(run_id, Ok(None), window, cx)
+                    }
                     None => {}
                 }
             }

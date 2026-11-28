@@ -497,6 +497,7 @@ pub(crate) fn job_label(job: ForemanJob) -> &'static str {
         ForemanJob::Deliver => "Deliver",
         ForemanJob::OpenPr => "Open PR",
         ForemanJob::WatchCi => "Watch CI",
+        ForemanJob::SyncBase => "Sync with base",
     }
 }
 

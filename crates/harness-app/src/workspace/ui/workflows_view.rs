@@ -209,6 +209,7 @@ pub(crate) fn stage_line(bp: &Blueprint, stage: &str) -> String {
             ForemanJob::Deliver => "Deliver",
             ForemanJob::OpenPr => "Open PR",
             ForemanJob::WatchCi => "Watch CI",
+            ForemanJob::SyncBase => "Sync with base",
         };
         return format!("app · {job}");
     }
