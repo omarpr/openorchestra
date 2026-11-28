@@ -860,7 +860,8 @@ impl Run {
     /// that had started retries as [`Run::retry`] does; one stopped before
     /// it started begins its first stage (with `note`). The items after it
     /// that are waiting or stopped wait on the one before them again.
-    /// `Park`, changing nothing, unless that item can be retried.
+    /// `Park`, changing nothing, unless that item can be retried and every
+    /// item before it completed (the chain resumes in order).
     pub fn retry_item(
         items: &mut [Run],
         item: u32,
@@ -868,6 +869,13 @@ impl Run {
         note: Option<&str>,
         now: &str,
     ) -> Step {
+        let in_order = items
+            .iter()
+            .filter(|r| r.item.is_some_and(|k| k < item))
+            .all(|r| r.state == RunState::Completed);
+        if !in_order {
+            return Step::Park;
+        }
         let Some(run) = items.iter_mut().find(|r| r.item == Some(item)) else {
             return Step::Park;
         };
@@ -1027,27 +1035,46 @@ impl Run {
     }
 }
 
-/// The item of one idea's `items` to queue now that item `finished`
-/// completed: the next one, when it is held. `None` when `finished` has not
-/// completed, was the last, or the next is not waiting.
+/// The item to queue now that item `finished` completed: the next item of
+/// the same idea, when it is held. `None` when no idea's item `finished`
+/// completed with its next one held (it was the last, or the next is not
+/// waiting). `items` may hold several ideas' items.
 pub fn chain_release(items: &[Run], finished: u32) -> Option<u32> {
-    let completed = items
-        .iter()
-        .any(|r| r.item == Some(finished) && r.state == RunState::Completed);
     let next = finished + 1;
-    let held = items
+    let released = items
         .iter()
-        .any(|r| r.item == Some(next) && matches!(r.state, RunState::Held { .. }));
-    (completed && held).then_some(next)
+        .filter(|r| r.item == Some(finished) && r.state == RunState::Completed)
+        .any(|done| {
+            items.iter().any(|r| {
+                r.parent == done.parent
+                    && r.item == Some(next)
+                    && matches!(r.state, RunState::Held { .. })
+            })
+        });
+    released.then_some(next)
 }
 
-/// Item `failed` of one idea's `items` failed or waits for the owner: every
-/// queued or held item after it waits on it. Items before it, and items
-/// that are running, completed or failed, are left alone. `items` must be
-/// a single idea's items.
+/// Item `failed` failed or waits for the owner: every queued or held item
+/// after it, of the same idea, waits on it. Items before it, items that are
+/// running, completed or failed, and other ideas' items (`items` may hold
+/// several ideas'; only an idea whose item `failed` is failed or waiting on
+/// the owner is held) are left alone.
 pub fn chain_hold(items: &mut [Run], failed: u32) {
+    let ideas: Vec<Option<String>> = items
+        .iter()
+        .filter(|r| r.item == Some(failed))
+        .filter(|r| {
+            matches!(
+                r.state,
+                RunState::Failed { .. }
+                    | RunState::NeedsYou { .. }
+                    | RunState::AwaitingApproval { .. }
+            )
+        })
+        .map(|r| r.parent.clone())
+        .collect();
     for run in items.iter_mut() {
-        let after = run.item.is_some_and(|k| k > failed);
+        let after = run.item.is_some_and(|k| k > failed) && ideas.contains(&run.parent);
         if after && matches!(run.state, RunState::Queued { .. } | RunState::Held { .. }) {
             run.state = RunState::Held { on: failed };
         }
@@ -2504,29 +2531,36 @@ mod tests {
 
     #[test]
     fn a_failed_item_holds_the_rest_of_its_chain_only() {
-        let (bp, _, mut a) = split_into(4);
-        let (bp_b, mut idea_b) = planned_with("b", 2, BTreeMap::new());
+        let (bp, _, a) = split_into(4);
+        let (bp_b, mut idea_b) = planned_with("b", 4, BTreeMap::new());
         idea_b.approve(&bp_b, T);
         let b = idea_b.split(&bp_b, T, &|k| format!("b-{k}")).unwrap();
-        let b_before = b.clone();
-        a[0].start_queued(&bp, T);
-        a[0].apply_result(&bp, done("", &[]), T);
-        assert_eq!(a[0].state, RunState::Completed);
-        a[1].state = RunState::Queued { since: T.into() };
-        a[1].start_queued(&bp, T);
-        a[1].apply_result(
+        // Both ideas' items in one slice; idea B's item 1 is running.
+        let mut all: Vec<Run> = a.into_iter().chain(b).collect();
+        all[4].start_queued(&bp, T);
+        all[0].start_queued(&bp, T);
+        all[0].apply_result(&bp, done("", &[]), T);
+        assert_eq!(all[0].state, RunState::Completed);
+        all[1].state = RunState::Queued { since: T.into() };
+        all[1].start_queued(&bp, T);
+        all[1].apply_result(
             &bp,
             StageResult::Fail {
                 reason: "no".into(),
             },
             T,
         );
-        chain_hold(&mut a, 2);
-        assert_eq!(a[0].state, RunState::Completed);
-        assert!(matches!(a[1].state, RunState::Failed { .. }));
-        assert_eq!(a[2].state, RunState::Held { on: 2 });
-        assert_eq!(a[3].state, RunState::Held { on: 2 });
-        assert_eq!(b, b_before);
+        let b_before = all[4..].to_vec();
+        chain_hold(&mut all, 2);
+        assert_eq!(all[0].state, RunState::Completed);
+        assert!(matches!(all[1].state, RunState::Failed { .. }));
+        assert_eq!(all[2].state, RunState::Held { on: 2 });
+        assert_eq!(all[3].state, RunState::Held { on: 2 });
+        assert_eq!(all[4..], b_before[..]);
+        assert_eq!(all[7].state, RunState::Held { on: 3 });
+        // A's item 1 completed, but neither its item 2 (failed) nor B's
+        // (its item 1 still running) is released.
+        assert_eq!(chain_release(&all, 1), None);
         // Waiting on the owner holds the chain the same way.
         let (bp, _, mut a) = split_into(3);
         a[0].start_queued(&bp, T);
@@ -2606,6 +2640,10 @@ mod tests {
         let (bp, _, mut a) = split_into(3);
         Run::stop_idea(&mut a, &bp, T);
         assert!(a.iter().all(Run::is_stopped));
+        // Retry resumes the chain in order: not past a stopped item.
+        let before = a.clone();
+        assert_eq!(Run::retry_item(&mut a, 2, &bp, None, T), Step::Park);
+        assert_eq!(a, before);
         assert_eq!(
             Run::retry_item(&mut a, 1, &bp, Some("go"), T),
             Step::Start {
