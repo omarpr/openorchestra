@@ -805,14 +805,22 @@ fn panel_input(
     if takes_lines(field) {
         return input;
     }
-    // One line that wraps: Tab moves on to the next box, as in a one-line
-    // box, instead of the editor's indenting.
+    // One line that wraps, so keys act as in a one-line box: Tab and
+    // Shift-Tab move to the next and previous box instead of indenting, and
+    // a new line is never typed (to be stripped again).
     input
         .role(gpui::Role::TextInput)
         .capture_action(|_: &editor::actions::Tab, window, cx| {
             cx.stop_propagation();
             window.focus_next(cx);
         })
+        .capture_action(|_: &editor::actions::Backtab, window, cx| {
+            cx.stop_propagation();
+            window.focus_prev(cx);
+        })
+        .capture_action(|_: &editor::actions::Newline, _, cx| cx.stop_propagation())
+        .capture_action(|_: &editor::actions::NewlineAbove, _, cx| cx.stop_propagation())
+        .capture_action(|_: &editor::actions::NewlineBelow, _, cx| cx.stop_propagation())
 }
 
 /// One of the side panel's buttons (`+ Input`, `Delete stage`), at its
