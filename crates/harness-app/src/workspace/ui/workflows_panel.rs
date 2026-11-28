@@ -109,11 +109,6 @@ impl HarnessWorkspace {
     /// it is a value it can hold, else the reason shown under the box.
     fn workflows_typed(&mut self, field: TextField, editor: &Entity<Editor>, cx: &mut Context<Self>) {
         let typed_in = editor.read(cx).text(cx);
-        // A one-line box takes no line breaks, pasted ones included.
-        let text = one_line(field, &typed_in);
-        if text != typed_in {
-            set_editor_text(editor, &text, cx);
-        }
         let Some(view) = self.workflows_view.as_mut() else {
             return;
         };
@@ -129,6 +124,16 @@ impl HarnessWorkspace {
         };
         let stage = panel.stage.clone();
         let before = panel.held(field).map(|t| t.clone()).unwrap_or_default();
+        // The filling itself, as the box was filled (a hand-written value
+        // may hold a line break).
+        if typed_in == before {
+            return;
+        }
+        // A one-line box takes no line breaks, pasted ones included.
+        let text = one_line(field, &typed_in);
+        if text != typed_in {
+            set_editor_text(editor, &text, cx);
+        }
         let result = typed(bp, field, stage.as_deref(), &before, &text);
         if result == Typed::Unchanged {
             return;

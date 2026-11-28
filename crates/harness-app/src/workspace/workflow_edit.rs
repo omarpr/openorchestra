@@ -195,7 +195,8 @@ pub(crate) enum Typed {
 /// The text of box `field` (of `stage`, `None` for the workflow) going
 /// from `before` to `text` ([`one_line`] in a one-line box). Only text
 /// that differs from what the box held is a change, so filling a box with
-/// a hand-written value (say a padded model) never rewrites it.
+/// a hand-written value (say a padded model, or one with a line break)
+/// never rewrites it.
 pub(crate) fn typed(
     bp: &Blueprint,
     field: TextField,
@@ -203,6 +204,9 @@ pub(crate) fn typed(
     before: &str,
     text: &str,
 ) -> Typed {
+    if text == before {
+        return Typed::Unchanged;
+    }
     let text = one_line(field, text);
     if text == before {
         return Typed::Unchanged;
@@ -736,6 +740,9 @@ mod tests {
         st.max_rounds = Some(0);
         st.outputs[0].description = " padded ".into();
         st.to[0].when = Some(" blocking ".into());
+        // Line breaks a one-line box would not take: `when: |`, say.
+        st.to[1].when = Some("nits\n".into());
+        st.model = Some(" opus\n".into());
         e.bp.name = " Mine ".into();
         let mut selections: Vec<Option<String>> = vec![None];
         selections.extend(e.bp.stages.keys().cloned().map(Some));

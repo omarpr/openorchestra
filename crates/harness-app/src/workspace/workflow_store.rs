@@ -316,7 +316,9 @@ fn keep_unmanaged_stages(from: &Path, to: &Path) -> io::Result<()> {
 
 /// Copy `from` to `to`, folders whole and links as links. A file is a
 /// hard link where the disk allows one (the folder it came from goes once
-/// the save is in), else a synced copy.
+/// the save is in), else a synced copy. A file never replaces one already
+/// at `to`: that is one the save wrote (`Blueprint.yaml` on a disk that
+/// ignores case is `blueprint.yaml`).
 fn copy_entry(from: &Path, to: &Path) -> io::Result<()> {
     let kind = std::fs::symlink_metadata(from)?.file_type();
     if kind.is_symlink() {
@@ -344,11 +346,24 @@ fn copy_entry(from: &Path, to: &Path) -> io::Result<()> {
         }
         return Ok(());
     }
-    if std::fs::hard_link(from, to).is_ok() {
-        return Ok(());
+    match std::fs::hard_link(from, to) {
+        Ok(()) => return Ok(()),
+        Err(e) if e.kind() == io::ErrorKind::AlreadyExists => return Ok(()),
+        Err(_) => {}
     }
-    std::fs::copy(from, to)?;
-    std::fs::File::open(to)?.sync_all()
+    let mut source = std::fs::File::open(from)?;
+    let mut copy = match std::fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .open(to)
+    {
+        Ok(copy) => copy,
+        Err(e) if e.kind() == io::ErrorKind::AlreadyExists => return Ok(()),
+        Err(e) => return Err(e),
+    };
+    io::copy(&mut source, &mut copy)?;
+    copy.set_permissions(source.metadata()?.permissions())?;
+    copy.sync_all()
 }
 
 /// What a save expects on disk.
@@ -1245,6 +1260,19 @@ mod tests {
         assert_eq!(read("stages/notes.txt"), "Notes.");
         assert_eq!(read("README.md"), "Mine.");
         assert_eq!(read_folder(&factory_dir).unwrap(), edited().to_folder());
+    }
+
+    #[test]
+    fn keeping_a_file_never_overwrites_what_the_save_wrote() {
+        let data = tempfile::tempdir().unwrap();
+        let (from, to) = (data.path().join("Blueprint.yaml"), data.path().join("new.yaml"));
+        std::fs::write(&from, "by hand").unwrap();
+        std::fs::write(&to, "saved").unwrap();
+        copy_entry(&from, &to).unwrap();
+        assert_eq!(std::fs::read_to_string(&to).unwrap(), "saved");
+        let fresh = data.path().join("fresh.yaml");
+        copy_entry(&from, &fresh).unwrap();
+        assert_eq!(std::fs::read_to_string(&fresh).unwrap(), "by hand");
     }
 
     #[test]
