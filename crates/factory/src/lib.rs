@@ -17,10 +17,13 @@ pub use blueprint::{
 pub use layout::{layout, reruns_for, Edge, EdgeKind, Layout, NodePos, Rerun};
 pub use prompt::{launch_line, render_stage_prompt};
 pub use result::{parse_result, value_text, StageResult};
-pub use review::{answers_feedback, parse_open_questions, OpenQuestion, ReviewAnswer};
+pub use review::{
+    answers_feedback, item_request, parse_coverage, parse_items, parse_open_questions,
+    OpenQuestion, PlanItem, ReviewAnswer,
+};
 pub use run::{
-    outputs_lines, Exchange, Run, RunState, StageAttempt, StallCause, Step, MAX_ATTEMPTS,
-    STOPPED_REASON,
+    chain_hold, chain_release, outputs_lines, Exchange, Run, RunState, StageAttempt, StallCause,
+    Step, MAX_ATTEMPTS, MAX_ITEMS, STOPPED_REASON,
 };
 pub use store::{
     keep_prompt, kept_prompt_path, lease_run, load_blueprint_snapshot, load_runs,

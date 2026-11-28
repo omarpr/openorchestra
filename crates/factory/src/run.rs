@@ -7,14 +7,20 @@ use serde::{Deserialize, Serialize};
 
 use crate::blueprint::{Blueprint, Stage, END};
 use crate::result::{value_text, StageResult};
-use crate::review::{answers_feedback, ReviewAnswer};
+use crate::review::{answers_feedback, item_request, parse_items, ReviewAnswer};
 
 /// A run that would need more stage attempts than this is stopped.
 pub const MAX_ATTEMPTS: usize = 20;
 
+/// A plan may split an idea into at most this many items.
+pub const MAX_ITEMS: usize = 12;
+
 /// The reason a run the user stopped carries in its `Failed` state.
 pub const STOPPED_REASON: &str = "stopped by you";
 
+/// Where a run is. `Split`: an idea split into `items` item runs, waiting
+/// on them. `Queued`: waiting since `since` for a free slot to start.
+/// `Held`: an item waiting on item `on` of its idea.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "state", rename_all = "snake_case")]
 pub enum RunState {
@@ -23,6 +29,9 @@ pub enum RunState {
     NeedsYou { stage: String, question: String },
     Failed { stage: String, reason: String },
     Completed,
+    Split { items: u32 },
+    Queued { since: String },
+    Held { on: u32 },
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -75,6 +84,19 @@ pub struct Run {
     /// counts from there.
     #[serde(default)]
     pub attempts_at_retry: usize,
+    /// For an item run, the id of the idea run it was split from.
+    #[serde(default)]
+    pub parent: Option<String>,
+    /// For an item run, its 1-based place in the idea's plan.
+    #[serde(default)]
+    pub item: Option<u32>,
+    /// The idea's Done outputs by stage, as lines, captured at the split; a
+    /// stage-named input this run has no attempt for reads them.
+    #[serde(default)]
+    pub inherited: BTreeMap<String, String>,
+    /// For an item run, the idea's request (its `idea` input).
+    #[serde(default)]
+    pub idea_request: Option<String>,
 }
 
 /// Why a running stage stopped with no result, which names what to check.
@@ -138,6 +160,8 @@ pub enum Step {
     Correct { message: String },
     /// Type this answer into the running agent.
     Answer { text: String },
+    /// A split stage was approved: the app calls [`Run::split`].
+    Split,
     /// Nothing to do until the user acts.
     Park,
     /// The run failed.
@@ -205,18 +229,24 @@ impl Run {
             paused: false,
             extra_rounds: BTreeMap::new(),
             attempts_at_retry: 0,
+            parent: None,
+            item: None,
+            inherited: BTreeMap::new(),
+            idea_request: None,
         };
         let step = run.begin(bp, &bp.start.clone(), now);
         (run, step)
     }
 
-    /// Whether `stage` pauses for approval: this run's mark, else the
-    /// blueprint's.
+    /// Whether `stage` pauses for approval: always for a split stage, else
+    /// this run's mark, else the blueprint's.
     pub fn needs_approval(&self, stage: &Stage) -> bool {
-        self.approvals
-            .get(&stage.name)
-            .copied()
-            .unwrap_or(stage.approval)
+        stage.split.is_some()
+            || self
+                .approvals
+                .get(&stage.name)
+                .copied()
+                .unwrap_or(stage.approval)
     }
 
     /// Each attempt's stage paired with the next attempt's stage, in order;
@@ -376,7 +406,9 @@ impl Run {
             let value = if name == "request" {
                 self.request.clone()
             } else if bp.stages.contains_key(name) {
-                self.latest_done_lines(name).unwrap_or_else(none)
+                self.latest_done_lines(name)
+                    .or_else(|| self.inherited.get(name).cloned())
+                    .unwrap_or_else(none)
             } else if name == "feedback" {
                 self.pending_note.take().unwrap_or_else(none)
             } else {
@@ -391,6 +423,11 @@ impl Run {
                     .unwrap_or_else(none)
             };
             inputs.insert(name.to_string(), value);
+        }
+        if self.item.is_some() {
+            inputs.insert("item".to_string(), self.request.clone());
+            let idea = self.idea_request.clone().unwrap_or_else(none);
+            inputs.insert("idea".to_string(), idea);
         }
         if let Some(note) = self.pending_note.take() {
             inputs.insert("note".to_string(), note);
@@ -674,7 +711,189 @@ impl Run {
             Some(StageResult::Done { next: Some(n), .. }) => n.clone(),
             _ => return Step::Park,
         };
+        if self.parent.is_none() && self.awaiting_split(bp).is_some() {
+            return Step::Split;
+        }
         self.route(bp, &next, now)
+    }
+
+    /// The stage awaiting approval and its split target, when it splits.
+    fn awaiting_split(&self, bp: &Blueprint) -> Option<(String, String)> {
+        let RunState::AwaitingApproval { stage } = &self.state else {
+            return None;
+        };
+        let target = bp.stage(stage)?.split.clone()?;
+        Some((stage.clone(), target))
+    }
+
+    /// Split an idea whose split stage was approved ([`Step::Split`]) into
+    /// its item runs, in plan order, and make it `Split`. Each item starts
+    /// at the split target with no attempt and every approval off; item 1
+    /// is `Queued`, item k waits on item k-1. A plan with no items, more
+    /// than [`MAX_ITEMS`] or unreadable items fails the stage, so Retry runs
+    /// it again. `Err`, changing nothing, unless an idea awaits approval of
+    /// a split stage.
+    pub fn split(
+        &mut self,
+        bp: &Blueprint,
+        now: &str,
+        new_id: &dyn Fn(u32) -> String,
+    ) -> Result<Vec<Run>, String> {
+        let Some((stage, _)) = self.awaiting_split(bp).filter(|_| self.parent.is_none()) else {
+            return Err("the run is not waiting for a plan's approval".to_string());
+        };
+        let items = match self.current().and_then(|a| a.result.as_ref()) {
+            Some(StageResult::Done { outputs, .. }) => outputs.get("items").and_then(parse_items),
+            _ => None,
+        };
+        let problem = match &items {
+            None => Some("the plan's items could not be read".to_string()),
+            Some(items) if items.is_empty() => Some("the plan has no items".to_string()),
+            Some(items) if items.len() > MAX_ITEMS => Some(format!(
+                "the plan has more than {MAX_ITEMS} items; make it shorter"
+            )),
+            Some(_) => None,
+        };
+        if let Some(problem) = problem {
+            self.paused = false;
+            self.fail(&stage, problem.clone());
+            return Err(problem);
+        }
+        let items = items.unwrap_or_default();
+        let inherited: BTreeMap<String, String> = bp
+            .stages
+            .keys()
+            .filter_map(|name| {
+                let lines = self
+                    .latest_done_lines(name)
+                    .or_else(|| self.inherited.get(name).cloned())?;
+                Some((name.clone(), lines))
+            })
+            .collect();
+        let approvals: BTreeMap<String, bool> =
+            bp.stages.keys().map(|name| (name.clone(), false)).collect();
+        let runs = items
+            .iter()
+            .zip(1u32..)
+            .map(|(item, k)| Run {
+                id: new_id(k),
+                task_id: self.task_id.clone(),
+                request: item_request(item),
+                blueprint: self.blueprint.clone(),
+                created_at: now.to_string(),
+                state: if k == 1 {
+                    RunState::Queued {
+                        since: now.to_string(),
+                    }
+                } else {
+                    RunState::Held { on: k - 1 }
+                },
+                attempts: Vec::new(),
+                pending_note: None,
+                approvals: approvals.clone(),
+                snapshot_late: false,
+                paused: false,
+                extra_rounds: BTreeMap::new(),
+                attempts_at_retry: 0,
+                parent: Some(self.id.clone()),
+                item: Some(k),
+                inherited: inherited.clone(),
+                idea_request: Some(self.request.clone()),
+            })
+            .collect::<Vec<_>>();
+        self.paused = false;
+        self.state = RunState::Split {
+            items: runs.len() as u32,
+        };
+        Ok(runs)
+    }
+
+    /// The stage an item run starts at: the split target of the idea's
+    /// split stage (the one whose outputs it inherited).
+    fn item_start(&self, bp: &Blueprint) -> Option<String> {
+        self.item?;
+        let splits = || bp.stages.values().filter(|s| s.split.is_some());
+        splits()
+            .find(|s| self.inherited.contains_key(&s.name))
+            .or_else(|| splits().next())
+            .and_then(|s| s.split.clone())
+    }
+
+    /// The stage a run that has not started begins with: an item's split
+    /// target, else the blueprint's start.
+    fn first_stage(&self, bp: &Blueprint) -> String {
+        self.item_start(bp).unwrap_or_else(|| bp.start.clone())
+    }
+
+    /// Start a `Queued` run that has no attempt yet at its first stage (an
+    /// item's split target, else the blueprint's start). `Park`, changing
+    /// nothing, unless queued.
+    pub fn start_queued(&mut self, bp: &Blueprint, now: &str) -> Step {
+        if !matches!(self.state, RunState::Queued { .. }) {
+            return Step::Park;
+        }
+        let stage = self.first_stage(bp);
+        self.begin(bp, &stage, now)
+    }
+
+    /// Stop an idea: of its `items`, the active one is stopped as
+    /// [`Run::stop`] does, and each queued or held one is marked
+    /// [`STOPPED_REASON`] at the stage it would start at. Completed and
+    /// failed items, and the idea itself (still `Split`), are left as they
+    /// are.
+    pub fn stop_idea(items: &mut [Run], bp: &Blueprint, now: &str) {
+        for run in items.iter_mut() {
+            if run.is_active() {
+                run.stop(now);
+            } else if matches!(run.state, RunState::Queued { .. } | RunState::Held { .. }) {
+                let stage = match run.current() {
+                    Some(a) => a.stage.clone(),
+                    None => run.first_stage(bp),
+                };
+                run.paused = false;
+                run.fail(&stage, STOPPED_REASON.to_string());
+            }
+        }
+    }
+
+    /// Retry item `item` of one idea's `items`: a stopped or failed item
+    /// that had started retries as [`Run::retry`] does; one stopped before
+    /// it started begins its first stage (with `note`). The items after it
+    /// that are waiting or stopped wait on the one before them again.
+    /// `Park`, changing nothing, unless that item can be retried.
+    pub fn retry_item(
+        items: &mut [Run],
+        item: u32,
+        bp: &Blueprint,
+        note: Option<&str>,
+        now: &str,
+    ) -> Step {
+        let Some(run) = items.iter_mut().find(|r| r.item == Some(item)) else {
+            return Step::Park;
+        };
+        let step = if run.attempts.is_empty() {
+            if !matches!(run.state, RunState::Failed { .. }) {
+                return Step::Park;
+            }
+            run.pending_note = note.map(str::to_string);
+            let stage = run.first_stage(bp);
+            run.begin(bp, &stage, now)
+        } else {
+            run.retry(bp, note, now)
+        };
+        if step == Step::Park {
+            return step;
+        }
+        for run in items.iter_mut() {
+            let Some(k) = run.item.filter(|k| *k > item) else {
+                continue;
+            };
+            let waiting = matches!(run.state, RunState::Queued { .. } | RunState::Held { .. });
+            if waiting || run.is_stopped() {
+                run.state = RunState::Held { on: k - 1 };
+            }
+        }
+        step
     }
 
     pub fn send_feedback(&mut self, bp: &Blueprint, text: &str, now: &str) -> Step {
@@ -805,6 +1024,33 @@ impl Run {
             now,
         );
         self.fail(&stage_name, reason.to_string())
+    }
+}
+
+/// The item of one idea's `items` to queue now that item `finished`
+/// completed: the next one, when it is held. `None` when `finished` has not
+/// completed, was the last, or the next is not waiting.
+pub fn chain_release(items: &[Run], finished: u32) -> Option<u32> {
+    let completed = items
+        .iter()
+        .any(|r| r.item == Some(finished) && r.state == RunState::Completed);
+    let next = finished + 1;
+    let held = items
+        .iter()
+        .any(|r| r.item == Some(next) && matches!(r.state, RunState::Held { .. }));
+    (completed && held).then_some(next)
+}
+
+/// Item `failed` of one idea's `items` failed or waits for the owner: every
+/// queued or held item after it waits on it. Items before it, and items
+/// that are running, completed or failed, are left alone. `items` must be
+/// a single idea's items.
+pub fn chain_hold(items: &mut [Run], failed: u32) {
+    for run in items.iter_mut() {
+        let after = run.item.is_some_and(|k| k > failed);
+        if after && matches!(run.state, RunState::Queued { .. } | RunState::Held { .. }) {
+            run.state = RunState::Held { on: failed };
+        }
     }
 }
 
@@ -1991,8 +2237,31 @@ mod tests {
         let o = v.as_object_mut().unwrap();
         o.remove("extra_rounds");
         o.remove("attempts_at_retry");
+        for key in ["parent", "item", "inherited", "idea_request"] {
+            o.remove(key);
+        }
         let run: Run = serde_json::from_value(v).unwrap();
         assert!(run.extra_rounds.is_empty() && run.attempts_at_retry == 0);
+        assert_eq!((run.parent, run.item), (None, None));
+        assert!(run.inherited.is_empty() && run.idea_request.is_none());
+        // The new states keep the serde shape of the old ones.
+        for (state, json) in [
+            (
+                RunState::Split { items: 3 },
+                serde_json::json!({"state": "split", "items": 3}),
+            ),
+            (
+                RunState::Queued { since: T.into() },
+                serde_json::json!({"state": "queued", "since": T}),
+            ),
+            (
+                RunState::Held { on: 2 },
+                serde_json::json!({"state": "held", "on": 2}),
+            ),
+        ] {
+            assert_eq!(serde_json::to_value(&state).unwrap(), json);
+            assert_eq!(serde_json::from_value::<RunState>(json).unwrap(), state);
+        }
     }
 
     #[test]
@@ -2033,5 +2302,322 @@ mod tests {
                 reason: "fix reached its limit of 3 rounds".into()
             }
         );
+    }
+
+    /// spec -> plan (approval, splits into build) -> build (approval) -> end.
+    fn split_bp() -> Blueprint {
+        let yaml = "blueprint:
+  start:
+    to: spec
+  stages:
+    spec:
+      worker: builder
+      prompt: hi
+      inputs: |-
+        request: the ask
+      outputs: |-
+        spec_path: the spec
+      to: plan
+    plan:
+      worker: planner
+      prompt: hi
+      approval: true
+      inputs: |-
+        request: the ask
+        spec: the spec
+      outputs: |-
+        items: the pieces
+      split: build
+      to: build
+    build:
+      worker: builder
+      prompt: hi
+      approval: true
+      inputs: |-
+        request: the ask
+        spec: the spec
+        plan: the plan
+      to: end
+";
+        Blueprint::parse(yaml, &no_files).unwrap()
+    }
+
+    fn plan_items(n: usize) -> String {
+        let items: Vec<_> = (1..=n)
+            .map(|k| serde_json::json!({"title": format!("Part {k}"), "goal": "g", "done_when": "d"}))
+            .collect();
+        serde_json::Value::Array(items).to_string()
+    }
+
+    /// An idea awaiting approval of a plan with `n` items.
+    fn planned_with(id: &str, n: usize, approvals: BTreeMap<String, bool>) -> (Blueprint, Run) {
+        let bp = split_bp();
+        let (mut run, _) = Run::start(id, "t1", "Big idea", &bp, approvals, T);
+        run.apply_result(&bp, done("", &[("spec_path", "docs/s.md")]), T);
+        let step = run.apply_result(&bp, done("", &[("items", &plan_items(n))]), T);
+        assert_eq!(step, Step::Park);
+        (bp, run)
+    }
+
+    fn planned(n: usize) -> (Blueprint, Run) {
+        planned_with("r1", n, BTreeMap::new())
+    }
+
+    fn ids(k: u32) -> String {
+        format!("r1-{k}")
+    }
+
+    fn split_into(n: usize) -> (Blueprint, Run, Vec<Run>) {
+        let (bp, mut idea) = planned(n);
+        assert_eq!(idea.approve(&bp, T), Step::Split);
+        let items = idea.split(&bp, "2026-11-26T11:00:00Z", &ids).unwrap();
+        (bp, idea, items)
+    }
+
+    #[test]
+    fn split_creates_items_in_order() {
+        let (bp, mut idea) = planned(3);
+        assert_eq!(idea.approve(&bp, T), Step::Split);
+        // Approving a split stage does not route on; the app splits.
+        assert_eq!(
+            idea.state,
+            RunState::AwaitingApproval {
+                stage: "plan".into()
+            }
+        );
+        let now = "2026-11-26T11:00:00Z";
+        let items = idea.split(&bp, now, &ids).unwrap();
+        assert_eq!(idea.state, RunState::Split { items: 3 });
+        assert_eq!(items.len(), 3);
+        let parsed = crate::review::parse_items(&serde_json::json!(plan_items(3))).unwrap();
+        for (k, item) in items.iter().enumerate() {
+            let k = k as u32 + 1;
+            assert_eq!(item.id, format!("r1-{k}"));
+            assert_eq!(item.parent.as_deref(), Some("r1"));
+            assert_eq!(item.item, Some(k));
+            assert_eq!(item.task_id, "t1");
+            assert_eq!(item.blueprint, bp.name);
+            assert_eq!(item.created_at, now);
+            assert_eq!(
+                item.request,
+                crate::review::item_request(&parsed[k as usize - 1])
+            );
+            assert_eq!(item.idea_request.as_deref(), Some("Big idea"));
+            assert!(item.attempts.is_empty());
+        }
+        assert_eq!(items[0].state, RunState::Queued { since: now.into() });
+        assert_eq!(items[1].state, RunState::Held { on: 1 });
+        assert_eq!(items[2].state, RunState::Held { on: 2 });
+        // Splitting again is refused and changes nothing.
+        let before = idea.clone();
+        assert!(idea.split(&bp, now, &ids).is_err());
+        assert_eq!(idea, before);
+    }
+
+    #[test]
+    fn zero_and_too_many_items_fail() {
+        for (n, reason) in [
+            (0, "the plan has no items"),
+            (13, "the plan has more than 12 items; make it shorter"),
+        ] {
+            let (bp, mut idea) = planned(n);
+            assert_eq!(idea.approve(&bp, T), Step::Split);
+            assert_eq!(idea.split(&bp, T, &ids), Err(reason.to_string()));
+            assert_eq!(
+                idea.state,
+                RunState::Failed {
+                    stage: "plan".into(),
+                    reason: reason.into()
+                }
+            );
+            // Retry runs the plan again.
+            assert_eq!(
+                idea.retry(&bp, None, T),
+                Step::Start {
+                    stage: "plan".into(),
+                    attempt: 2
+                }
+            );
+        }
+        let (bp, mut idea) = planned(12);
+        idea.approve(&bp, T);
+        assert_eq!(idea.split(&bp, T, &ids).unwrap().len(), 12);
+        // Unreadable items fail the stage too.
+        let bp = split_bp();
+        let (mut idea, _) = Run::start("r1", "t1", "x", &bp, BTreeMap::new(), T);
+        idea.apply_result(&bp, done("", &[("spec_path", "s")]), T);
+        idea.apply_result(&bp, done("", &[("items", "not a list")]), T);
+        idea.approve(&bp, T);
+        assert!(idea.split(&bp, T, &ids).is_err());
+        assert!(matches!(idea.state, RunState::Failed { .. }));
+    }
+
+    #[test]
+    fn items_read_the_ideas_outputs() {
+        let (bp, _, mut items) = split_into(2);
+        assert!(items[0].inherited["spec"].contains("spec_path: docs/s.md"));
+        assert!(items[0].inherited["plan"].contains("items:"));
+        assert_eq!(
+            items[0].start_queued(&bp, T),
+            Step::Start {
+                stage: "build".into(),
+                attempt: 1
+            }
+        );
+        let inputs = &items[0].current().unwrap().inputs;
+        assert!(inputs["spec"].contains("spec_path: docs/s.md"));
+        assert!(inputs["plan"].contains("Part 2"));
+        assert_eq!(inputs["request"], items[0].request);
+        assert_eq!(inputs["item"], items[0].request);
+        assert_eq!(inputs["idea"], "Big idea");
+        assert!(items[0].request.starts_with("Part 1"));
+        // Only a queued run starts.
+        let before = items[1].clone();
+        assert_eq!(items[1].start_queued(&bp, T), Step::Park);
+        assert_eq!(items[1], before);
+        // A run that is not an item gets neither input.
+        let (plain, _) = Run::start("p", "t1", "x", &bp, BTreeMap::new(), T);
+        let inputs = &plain.current().unwrap().inputs;
+        assert!(!inputs.contains_key("item") && !inputs.contains_key("idea"));
+    }
+
+    #[test]
+    fn items_start_with_no_approvals() {
+        let marks = BTreeMap::from([("build".to_string(), true), ("plan".to_string(), false)]);
+        let (bp, mut idea) = planned_with("r1", 2, marks);
+        // A split stage waits for approval whatever the run's mark says.
+        assert!(matches!(idea.state, RunState::AwaitingApproval { .. }));
+        idea.approve(&bp, T);
+        let mut items = idea.split(&bp, T, &ids).unwrap();
+        let build = bp.stage("build").unwrap();
+        assert!(build.approval);
+        for item in &items {
+            assert!(bp
+                .stages
+                .keys()
+                .all(|s| item.approvals.get(s) == Some(&false)));
+            assert!(!item.needs_approval(build));
+        }
+        items[0].start_queued(&bp, T);
+        assert_eq!(items[0].apply_result(&bp, done("", &[]), T), Step::Finish);
+    }
+
+    #[test]
+    fn a_failed_item_holds_the_rest_of_its_chain_only() {
+        let (bp, _, mut a) = split_into(4);
+        let (bp_b, mut idea_b) = planned_with("b", 2, BTreeMap::new());
+        idea_b.approve(&bp_b, T);
+        let b = idea_b.split(&bp_b, T, &|k| format!("b-{k}")).unwrap();
+        let b_before = b.clone();
+        a[0].start_queued(&bp, T);
+        a[0].apply_result(&bp, done("", &[]), T);
+        assert_eq!(a[0].state, RunState::Completed);
+        a[1].state = RunState::Queued { since: T.into() };
+        a[1].start_queued(&bp, T);
+        a[1].apply_result(
+            &bp,
+            StageResult::Fail {
+                reason: "no".into(),
+            },
+            T,
+        );
+        chain_hold(&mut a, 2);
+        assert_eq!(a[0].state, RunState::Completed);
+        assert!(matches!(a[1].state, RunState::Failed { .. }));
+        assert_eq!(a[2].state, RunState::Held { on: 2 });
+        assert_eq!(a[3].state, RunState::Held { on: 2 });
+        assert_eq!(b, b_before);
+        // Waiting on the owner holds the chain the same way.
+        let (bp, _, mut a) = split_into(3);
+        a[0].start_queued(&bp, T);
+        a[0].stalled(StallCause::NoResult, T);
+        chain_hold(&mut a, 1);
+        assert!(matches!(a[0].state, RunState::NeedsYou { .. }));
+        assert_eq!(a[1].state, RunState::Held { on: 1 });
+        assert_eq!(a[2].state, RunState::Held { on: 1 });
+    }
+
+    #[test]
+    fn release_queues_the_next_item() {
+        let (bp, _, mut a) = split_into(3);
+        // Nothing is released before an item completes.
+        assert_eq!(chain_release(&a, 1), None);
+        a[0].start_queued(&bp, T);
+        a[0].apply_result(&bp, done("", &[]), T);
+        assert_eq!(chain_release(&a, 1), Some(2));
+        a[1].state = RunState::Queued { since: T.into() };
+        a[1].start_queued(&bp, T);
+        a[1].apply_result(
+            &bp,
+            StageResult::Fail {
+                reason: "no".into(),
+            },
+            T,
+        );
+        chain_hold(&mut a, 2);
+        assert_eq!(chain_release(&a, 2), None);
+        // Retry item 2; once it completes, item 3 (held on 2) is next.
+        assert!(matches!(a[1].retry(&bp, None, T), Step::Start { .. }));
+        a[1].apply_result(&bp, done("", &[]), T);
+        assert_eq!(chain_release(&a, 2), Some(3));
+        a[2].state = RunState::Queued { since: T.into() };
+        a[2].start_queued(&bp, T);
+        a[2].apply_result(&bp, done("", &[]), T);
+        // The last item releases nothing.
+        assert_eq!(chain_release(&a, 3), None);
+    }
+
+    #[test]
+    fn stopping_an_idea_stops_its_items_and_retry_resumes() {
+        let (bp, idea, mut a) = split_into(3);
+        a[0].start_queued(&bp, T);
+        a[0].apply_result(&bp, done("", &[]), T);
+        a[1].state = RunState::Queued { since: T.into() };
+        a[1].start_queued(&bp, T);
+        Run::stop_idea(&mut a, &bp, T);
+        assert_eq!(a[0].state, RunState::Completed);
+        assert!(a[1].is_stopped() && a[2].is_stopped());
+        assert_eq!(
+            a[1].current().unwrap().result,
+            Some(StageResult::Fail {
+                reason: STOPPED_REASON.into()
+            })
+        );
+        assert_eq!(
+            a[2].state,
+            RunState::Failed {
+                stage: "build".into(),
+                reason: STOPPED_REASON.into()
+            }
+        );
+        assert!(a[2].attempts.is_empty());
+        assert_eq!(idea.state, RunState::Split { items: 3 });
+        // Retry resumes the stopped item and holds the ones after it again.
+        assert_eq!(
+            Run::retry_item(&mut a, 2, &bp, None, T),
+            Step::Start {
+                stage: "build".into(),
+                attempt: 2
+            }
+        );
+        assert_eq!(a[2].state, RunState::Held { on: 2 });
+
+        // Stopped before it started: Retry starts it at the split target.
+        let (bp, _, mut a) = split_into(3);
+        Run::stop_idea(&mut a, &bp, T);
+        assert!(a.iter().all(Run::is_stopped));
+        assert_eq!(
+            Run::retry_item(&mut a, 1, &bp, Some("go"), T),
+            Step::Start {
+                stage: "build".into(),
+                attempt: 1
+            }
+        );
+        assert_eq!(a[0].current().unwrap().inputs["note"], "go");
+        assert_eq!(a[1].state, RunState::Held { on: 1 });
+        assert_eq!(a[2].state, RunState::Held { on: 2 });
+        // An item that is not stopped or failed is not retried.
+        assert_eq!(Run::retry_item(&mut a, 2, &bp, None, T), Step::Park);
+        assert_eq!(Run::retry_item(&mut a, 9, &bp, None, T), Step::Park);
     }
 }
