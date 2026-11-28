@@ -4,6 +4,20 @@ use crate::blueprint::Blueprint;
 use crate::run::{Run, StageAttempt};
 use std::path::Path;
 
+/// The inputs every attempt of an item run gets besides its stage's own,
+/// with the description its prompt shows.
+const ITEM_INPUTS: [(&str, &str); 3] = [
+    (
+        "item",
+        "the one item of the plan this run builds: its title, goal and done-when.",
+    ),
+    ("idea", "the original request the plan was made for."),
+    (
+        "base",
+        "the branch this item's pull request is based on; diff against it.",
+    ),
+];
+
 pub fn render_stage_prompt(
     bp: &Blueprint,
     run: &Run,
@@ -21,7 +35,8 @@ pub fn render_stage_prompt(
     }
 
     out.push_str("## Inputs\n");
-    for f in stage.map(|s| s.inputs.as_slice()).unwrap_or_default() {
+    let declared = stage.map(|s| s.inputs.as_slice()).unwrap_or_default();
+    for f in declared {
         let value = attempt
             .inputs
             .get(&f.name)
@@ -31,6 +46,15 @@ pub fn render_stage_prompt(
             "\n### {}\n\n*{}*\n\n{}\n",
             f.name, f.description, value
         ));
+    }
+    // An item run's own inputs, which no stage declares.
+    for (name, description) in ITEM_INPUTS {
+        if declared.iter().any(|f| f.name == name) {
+            continue;
+        }
+        if let Some(value) = attempt.inputs.get(name) {
+            out.push_str(&format!("\n### {name}\n\n*{description}*\n\n{value}\n"));
+        }
     }
     if let Some(note) = attempt.inputs.get("note") {
         out.push_str(&format!("\n### note\n\n{note}\n"));
@@ -157,6 +181,42 @@ mod tests {
         );
         assert!(p.contains("### note"), "{p}");
         assert!(p.contains("Please keep it small"));
+    }
+
+    #[test]
+    fn an_item_runs_prompt_shows_its_item_idea_and_base() {
+        let (bp, mut run) = start("implement");
+        let inputs = &mut run.attempts.last_mut().unwrap().inputs;
+        inputs.insert("item".into(), "Part 2: the export button".into());
+        inputs.insert("idea".into(), "Add CSV export everywhere".into());
+        inputs.insert("base".into(), "feat/csv-1".into());
+        let p = render_stage_prompt(
+            &bp,
+            &run,
+            run.current().unwrap(),
+            Path::new("/x/result.json"),
+        );
+        for want in [
+            "### item",
+            "Part 2: the export button",
+            "### idea",
+            "Add CSV export everywhere",
+            "### base",
+            "feat/csv-1",
+        ] {
+            assert!(p.contains(want), "missing {want:?} in:\n{p}");
+        }
+        // A run that is not an item shows none of them.
+        let (bp, run) = start("implement");
+        let p = render_stage_prompt(
+            &bp,
+            &run,
+            run.current().unwrap(),
+            Path::new("/x/result.json"),
+        );
+        for absent in ["### item", "### idea", "### base"] {
+            assert!(!p.contains(absent), "{absent:?} in:\n{p}");
+        }
     }
 
     #[test]

@@ -275,6 +275,17 @@ impl HarnessWorkspace {
         if state.unpushed == 0 {
             return;
         }
+        // A factory chain building its stack of item branches: a push from
+        // here would publish an item's commits to the task's own branch.
+        if r.task_id
+            .as_deref()
+            .is_some_and(|t| self.factory_task_building(t))
+        {
+            self.push_armed = false;
+            self.set_note(crate::workspace::factory::CHAIN_PUSH_NOTE.to_string());
+            cx.notify();
+            return;
+        }
         if !self.push_armed {
             self.push_armed = true;
             cx.notify();

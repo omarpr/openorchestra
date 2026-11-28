@@ -26,7 +26,8 @@ pub(crate) struct BoardEntry {
     pub task_slug: String,
     /// The repo (project) of the task's one member.
     pub repo: String,
-    /// The task's newest run: the only one that offers an action.
+    /// The task's newest run (for a split idea, the item it is on): the
+    /// only one that offers an action.
     pub newest: bool,
     /// The task is archived: its runs are history, and none offers an
     /// action.
@@ -116,10 +117,7 @@ fn task_entries(
 ) -> Vec<BoardEntry> {
     let runs_dir = ::factory::runs_dir(tasks_root, &task.slug);
     let runs = load_runs(&runs_dir);
-    let newest_id = runs
-        .iter()
-        .max_by(|a, b| age_key(a).cmp(&age_key(b)))
-        .map(|r| r.id.clone());
+    let newest_id = acting_run(&runs.iter().collect::<Vec<_>>());
     let mut entries = Vec::with_capacity(runs.len());
     for run in runs {
         let newest = newest_id.as_deref() == Some(run.id.as_str());
@@ -187,15 +185,24 @@ pub(crate) fn keep_chosen(
     board.push(BoardEntry { archived, ..last });
     // The task's newest run is worked out again with this one back.
     let task_id = board.last().map(|e| e.task_id.clone()).unwrap_or_default();
-    let newest = board
+    let runs: Vec<&Run> = board
         .iter()
         .filter(|e| e.task_id == task_id)
-        .max_by(|a, b| age_key(&a.run).cmp(&age_key(&b.run)))
-        .map(|e| e.run.id.clone());
+        .map(|e| &e.run)
+        .collect();
+    let newest = acting_run(&runs);
     for e in board.iter_mut().filter(|e| e.task_id == task_id) {
         e.newest = newest.as_deref() == Some(e.run.id.as_str());
     }
     true
+}
+
+/// The id of the run among a task's `runs` that offers the task's actions:
+/// the newest by [`age_key`], or for a split idea the item it is on
+/// ([`chain_current`]), so Retry and Stop reach the item that needs them.
+fn acting_run(runs: &[&Run]) -> Option<String> {
+    let newest = runs.iter().copied().max_by(|a, b| age_key(a).cmp(&age_key(b)))?;
+    Some(super::factory::chain_current(runs, newest).id.clone())
 }
 
 /// `(created_at, id)`, the stamp compared as a number when it is one.
@@ -1347,6 +1354,7 @@ pub(crate) mod tests {
             item: None,
             inherited: Default::default(),
             idea_request: None,
+            base: None,
         }
     }
 

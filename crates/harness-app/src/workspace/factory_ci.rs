@@ -29,12 +29,24 @@ pub(crate) const CI_READ_TIMEOUT: Duration = Duration::from_secs(60);
 /// failed checks without them.
 pub(crate) const CI_LOGS_TIMEOUT: Duration = Duration::from_secs(3 * 60);
 
+/// Why [`ci_decision`] stops a watch whose PR has workflow files but no checks.
+pub(crate) const CI_DID_NOT_START: &str = "CI did not start on the PR";
+
+/// The note a stacked item's PR is left a draft with when its CI did not run.
+pub(crate) const NO_CI_STACKED_NOTE: &str =
+    "CI did not run on this stacked PR; it runs once the PR below merges";
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) enum CiDecision {
     Wait,
     /// Every finished check passed (or was skipped); `no_ci` when there were
     /// no checks at all.
     Green { no_ci: bool },
+    /// A stacked PR (an item above the first) whose CI did not start: many
+    /// repositories run CI only on PRs into the default branch. The watch
+    /// ends on its green route, recording `no_ci_stacked`, and deliver
+    /// leaves the PR a draft.
+    NoCiStacked,
     Red,
     Stop(String),
 }
@@ -82,7 +94,7 @@ pub(crate) fn ci_decision(
         return if since_push < NO_CHECKS_AFTER {
             CiDecision::Wait
         } else if has_workflows {
-            CiDecision::Stop("CI did not start on the PR".to_string())
+            CiDecision::Stop(CI_DID_NOT_START.to_string())
         } else {
             CiDecision::Green { no_ci: true }
         };
@@ -100,6 +112,19 @@ pub(crate) fn ci_decision(
         return CiDecision::Wait;
     }
     CiDecision::Green { no_ci: false }
+}
+
+/// [`ci_decision`]'s `decision` for a PR that is `stacked` (based on the
+/// branch of the item below it): CI that did not start is
+/// [`CiDecision::NoCiStacked`], not a stop. Any other decision, and every
+/// decision for a PR that is not stacked, is unchanged.
+pub(crate) fn stacked_decision(decision: CiDecision, stacked: bool) -> CiDecision {
+    match decision {
+        CiDecision::Stop(reason) if stacked && reason == CI_DID_NOT_START => {
+            CiDecision::NoCiStacked
+        }
+        other => other,
+    }
 }
 
 /// Whether the worktree at `cwd` has GitHub Actions workflow files
@@ -263,6 +288,15 @@ pub(crate) fn ci_outputs(
     outputs
 }
 
+/// The outputs of a stacked PR's watch whose CI did not run: green, with
+/// `no_ci_stacked` set and the note deliver repeats.
+pub(crate) fn no_ci_stacked_outputs(commit: &str) -> BTreeMap<String, serde_json::Value> {
+    let mut outputs = ci_outputs("green", commit, &[], None, false);
+    outputs.insert("no_ci_stacked".to_string(), serde_json::json!(true));
+    outputs.insert("note".to_string(), serde_json::json!(NO_CI_STACKED_NOTE));
+    outputs
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -318,6 +352,32 @@ mod tests {
             ci_decision("abc", Some(&open(&[CheckStatus::Fail])), 5 * MIN, true),
             CiDecision::Red
         );
+    }
+
+    #[test]
+    fn stacked_items_without_ci_stay_drafts() {
+        let no_checks = ci_decision("abc", Some(&open(&[])), 5 * MIN, true);
+        // Item 1 keeps the rule: CI that did not start stops the run.
+        assert_eq!(
+            stacked_decision(no_checks.clone(), false),
+            CiDecision::Stop(CI_DID_NOT_START.into())
+        );
+        // Items 2 and up end green, marked, for deliver to leave a draft.
+        assert_eq!(stacked_decision(no_checks, true), CiDecision::NoCiStacked);
+        let outputs = no_ci_stacked_outputs("abc");
+        assert_eq!(outputs["outcome"], serde_json::json!("green"));
+        assert_eq!(outputs["commit"], serde_json::json!("abc"));
+        assert_eq!(outputs["no_ci_stacked"], serde_json::json!(true));
+        assert_eq!(outputs["note"], serde_json::json!(NO_CI_STACKED_NOTE));
+        // Every other decision is the same stacked or not.
+        for d in [
+            CiDecision::Wait,
+            CiDecision::Red,
+            CiDecision::Green { no_ci: true },
+            CiDecision::Stop("the PR was closed".into()),
+        ] {
+            assert_eq!(stacked_decision(d.clone(), true), d);
+        }
     }
 
     #[test]

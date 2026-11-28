@@ -10,8 +10,9 @@ use ::factory::{
     Blueprint, ForemanJob, ResultProbe, ReviewAnswer, Run, RunState, StallCause, Step,
 };
 use super::factory_ci::{
-    CI_LOGS_TIMEOUT, CI_POLL, CI_READ_TIMEOUT, CiDecision, ci_failures_text, ci_logs_timed_out,
-    ci_outputs, ci_read, has_workflow_files,
+    CI_LOGS_TIMEOUT, CI_POLL, CI_READ_TIMEOUT, CiDecision, NO_CI_STACKED_NOTE, ci_failures_text,
+    ci_logs_timed_out, ci_outputs, ci_read, has_workflow_files, no_ci_stacked_outputs,
+    stacked_decision,
 };
 use super::factory_board::{
     AgentWatch, attempt_tab_finished, has_open_questions, stage_tab_title,
@@ -102,6 +103,10 @@ struct LiveRun {
     /// The attempt count a CI watcher serves (see [`needs_ci_watcher`]):
     /// set when the watch starts, so it never gets a second watcher.
     watching: Option<usize>,
+    /// The attempt count an item's branch is being prepared for, before its
+    /// stage launches ([`HarnessWorkspace::prepare_then_launch`]); cleared
+    /// when the preparation returns. Not persisted.
+    preparing: Option<usize>,
 }
 
 /// What a running CI watch pushed.
@@ -161,6 +166,7 @@ impl FactoryState {
             }
             runs.insert(live.run.id.clone(), live);
         }
+        repair_loaded_chains(&mut runs, &tasks_root, &now);
         let state = FactoryState {
             workflows,
             runs,
@@ -168,6 +174,37 @@ impl FactoryState {
             draining: false,
         };
         (state, warnings)
+    }
+}
+
+/// [`repair_chain`] every split idea among `runs` this instance drives,
+/// with its items, saving each run that changed.
+fn repair_loaded_chains(runs: &mut HashMap<String, LiveRun>, tasks_root: &Path, now: &str) {
+    let ideas: Vec<String> = runs
+        .values()
+        .filter(|l| l.held() && matches!(l.run.state, RunState::Split { .. }))
+        .map(|l| l.run.id.clone())
+        .collect();
+    for idea_id in ideas {
+        let mut idea = runs[&idea_id].run.clone();
+        let mut items: Vec<Run> = runs
+            .values()
+            .filter(|l| l.run.parent.as_deref() == Some(idea_id.as_str()))
+            .map(|l| l.run.clone())
+            .collect();
+        if !repair_chain(&mut idea, &mut items, now) {
+            continue;
+        }
+        for run in std::iter::once(idea).chain(items) {
+            let Some(live) = runs.get_mut(&run.id).filter(|l| l.held() && l.run != run) else {
+                continue;
+            };
+            live.run = run;
+            let dir = ::factory::runs_dir(tasks_root, &live.task_slug);
+            if let Err(e) = ::factory::save_run(&dir, &live.run) {
+                log::warn!("could not save factory run {}: {e}", live.run.id);
+            }
+        }
     }
 }
 
@@ -285,8 +322,33 @@ fn adopt_run(
         ended_at: None,
         ci_watch: None,
         watching: None,
+        preparing: None,
     };
     (live, interrupted)
+}
+
+/// A new item run of the idea `parent` drives, leased here by `lease`: it
+/// shares the idea's task, worktree and workflow.
+fn item_live(parent: &LiveRun, run: Run, lease: std::fs::File) -> LiveRun {
+    LiveRun {
+        run,
+        blueprint: parent.blueprint.clone(),
+        blueprint_broken: false,
+        task_slug: parent.task_slug.clone(),
+        cwd: parent.cwd.clone(),
+        member_key: parent.member_key.clone(),
+        probe: ResultProbe::new(),
+        idle_since: None,
+        launched_at: None,
+        seen_record: false,
+        reloaded: false,
+        lease: Some(lease),
+        typing_answer: None,
+        ended_at: None,
+        ci_watch: None,
+        watching: None,
+        preparing: None,
+    }
 }
 
 /// The workflow every run falls back to, and New Task starts on.
@@ -684,35 +746,83 @@ pub(crate) fn new_run_id(stamp: &str) -> String {
 }
 
 /// For every non-archived single-member task, its newest run by
-/// `(created_at, id)` unless that run completed, every other run of the
-/// task still active (an idea and its items: queued, held, running), and
-/// every item of an idea kept so (a failed item a later one is held on
-/// too), with the task's slug. A failed or waiting run comes back too, so
-/// Retry survives a restart, and the queue is rebuilt as the run files
-/// left it.
+/// `(created_at, id)` unless that run completed, and every other run of the
+/// task still active (queued, held, running, waiting), with the task's
+/// slug. A chain counts as one: when any run of an idea's chain is kept,
+/// the idea and every item are (a failed item a later one is held on, the
+/// completed ones below it, a stopped idea whose newest run is an item),
+/// and it is dropped only once the idea completed. A failed or waiting
+/// run comes back too, so Retry survives a restart, and the queue is
+/// rebuilt as the run files left it.
 pub(crate) fn resumable_runs(tasks_root: &Path, tasks: &[worktrees::Task]) -> Vec<(String, Run)> {
     tasks
         .iter()
         .filter(|t| !t.archived && t.members.len() == 1)
         .flat_map(|t| {
             let runs = ::factory::load_runs(&::factory::runs_dir(tasks_root, &t.slug));
+            // A chain (an idea and its items) is kept or dropped whole: by
+            // its root, the idea, which completes only once every item has.
+            let completed = |root: &str| {
+                runs.iter()
+                    .find(|r| r.id == root)
+                    .is_some_and(|r| r.state == RunState::Completed)
+            };
             let newest = runs
                 .iter()
                 .max_by(|a, b| a.created_at.cmp(&b.created_at).then(a.id.cmp(&b.id)))
-                .filter(|run| run.state != RunState::Completed)
-                .map(|run| run.id.clone());
+                .map(|run| chain_root(run).to_string())
+                .filter(|root| !completed(root));
             let kept: std::collections::HashSet<String> = runs
                 .iter()
-                .filter(|run| Some(&run.id) == newest.as_ref() || run.is_active())
+                .filter(|run| run.is_active())
+                .map(|run| chain_root(run).to_string())
+                .chain(newest)
+                .collect();
+            let members: std::collections::HashSet<String> = runs
+                .iter()
+                .filter(|run| chain_member_kept(run, &runs))
                 .map(|run| run.id.clone())
                 .collect();
             runs.into_iter()
-                .filter(move |run| {
-                    kept.contains(&run.id) || run.parent.as_ref().is_some_and(|p| kept.contains(p))
-                })
+                .filter(move |run| kept.contains(chain_root(run)) && members.contains(&run.id))
                 .map(|run| (t.slug.clone(), run))
         })
         .collect()
+}
+
+/// Split `idea`, whose plan was just approved ([`Step::Split`]), into its
+/// item runs ([`Run::split`]): ids from [`item_run_id`], and each item's
+/// `base` input the branch its PR is based on ([`base_ref`], the task's on
+/// `task_branch`, `default_ref` for item 1). `Err`: the plan could not be
+/// split, and `idea` failed at its plan stage with that reason.
+pub(crate) fn split_idea(
+    idea: &mut Run,
+    bp: &Blueprint,
+    now: &str,
+    task_branch: &str,
+    default_ref: &str,
+) -> Result<Vec<Run>, String> {
+    let id = idea.id.clone();
+    let mut items = idea.split(bp, now, &|k| item_run_id(&id, k))?;
+    for item in &mut items {
+        item.base = Some(base_ref(item.item, task_branch, default_ref));
+    }
+    Ok(items)
+}
+
+/// Write each of `items` (an idea's new item runs) to `runs_dir` with a
+/// copy of the idea's workflow `bp` as its snapshot, the snapshot first so
+/// no item is ever read without one.
+pub(crate) fn save_chain_items(
+    runs_dir: &Path,
+    bp: &Blueprint,
+    items: &[Run],
+) -> std::io::Result<()> {
+    for item in items {
+        ::factory::save_blueprint_snapshot(runs_dir, &item.id, bp)?;
+        ::factory::save_run(runs_dir, item)?;
+    }
+    Ok(())
 }
 
 /// Whether any attempt of a run in `root` whose stage tabs' "agent
@@ -1170,6 +1280,401 @@ pub(crate) fn pr_request(run: &Run, branch: &str) -> Option<forge::CreatePrReque
     })
 }
 
+/// The branch `run` works on: an item's `<task branch>-<k>`, else the
+/// task's own branch.
+pub(crate) fn run_branch(run: &Run, task_branch: &str) -> String {
+    match run.item {
+        Some(k) => ::factory::item_branch(task_branch, k),
+        None => task_branch.to_string(),
+    }
+}
+
+/// The branch item `k` is cut from: the task branch (which holds the
+/// idea's spec and plan) for item 1, else the branch of item `k - 1`.
+pub(crate) fn item_source(task_branch: &str, k: u32) -> String {
+    match k {
+        0 | 1 => task_branch.to_string(),
+        k => ::factory::item_branch(task_branch, k - 1),
+    }
+}
+
+/// The base of item `k`'s PR: the repository's default branch (`None`) for
+/// item 1, else the branch of item `k - 1`.
+pub(crate) fn item_pr_base(task_branch: &str, k: u32) -> Option<String> {
+    (k > 1).then(|| ::factory::item_branch(task_branch, k - 1))
+}
+
+/// What a run with item number `item` catches up with, and an item's
+/// `base` input: the item below's branch for item 2 and up, else
+/// `default_ref` (`<remote>/<default branch>`).
+pub(crate) fn base_ref(item: Option<u32>, task_branch: &str, default_ref: &str) -> String {
+    match item {
+        Some(k) if k > 1 => ::factory::item_branch(task_branch, k - 1),
+        _ => default_ref.to_string(),
+    }
+}
+
+/// Where an item's PR sits in its stack, for its body: part `k` of `n` of
+/// the idea named `idea`, over the PR `below` (none for item 1), built to
+/// the plan document at `plan_path`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct ItemPart {
+    pub(crate) k: u32,
+    pub(crate) n: u32,
+    pub(crate) idea: String,
+    pub(crate) below: Option<String>,
+    pub(crate) plan_path: Option<String>,
+}
+
+/// The idea's name in its items' PRs: the task's name, else the first line
+/// of the idea's request.
+pub(crate) fn idea_name(task_name: &str, idea_request: Option<&str>) -> String {
+    let name = task_name.trim();
+    if !name.is_empty() {
+        return name.to_string();
+    }
+    idea_request
+        .and_then(|r| r.lines().map(str::trim).find(|l| !l.is_empty()))
+        .unwrap_or_default()
+        .to_string()
+}
+
+/// `req` as the PR of a stacked item: based on the branch below it
+/// (`base`, `None` for item 1), its body opening with
+/// `Part <k> of <N> of ‘<idea>’`, a link to the PR below and the plan.
+pub(crate) fn stack_pr(
+    mut req: forge::CreatePrRequest,
+    part: &ItemPart,
+    base: Option<String>,
+) -> forge::CreatePrRequest {
+    let mut head = vec![format!(
+        "Part {} of {} of \u{2018}{}\u{2019}",
+        part.k, part.n, part.idea
+    )];
+    let mut links = Vec::new();
+    if let Some(below) = &part.below {
+        links.push(format!("Based on the PR below: {below}"));
+    }
+    if let Some(plan) = &part.plan_path {
+        links.push(format!("The plan: `{plan}`"));
+    }
+    if !links.is_empty() {
+        head.push(links.join("\n"));
+    }
+    head.push(req.body);
+    req.body = head.join("\n\n");
+    req.base = base;
+    req
+}
+
+/// The PR `run` opened or left: the `pr_url` of its latest Done attempt
+/// (of any stage) that recorded one.
+fn run_pr_url(run: &Run) -> Option<String> {
+    run.attempts.iter().rev().find_map(|a| match &a.result {
+        Some(::factory::StageResult::Done { outputs, .. }) => outputs
+            .get("pr_url")
+            .and_then(|v| v.as_str())
+            .map(str::trim)
+            .filter(|u| !u.is_empty())
+            .map(String::from),
+        _ => None,
+    })
+}
+
+/// The plan document an idea's plan stage committed: its latest Done
+/// `plan_path`.
+fn plan_path(idea: &Run) -> Option<String> {
+    let path = ::factory::value_text(latest_outputs_with(idea, &["plan_path"])?.get("plan_path")?);
+    let path = path.trim();
+    (!path.is_empty()).then(|| path.to_string())
+}
+
+/// The note Retry passes to an idea whose plan could not be split (no
+/// items, more than 12, unreadable ones): the reason, so the planner sees
+/// what to correct. `None` for any other run or failure.
+pub(crate) fn split_retry_note(run: &Run, bp: &Blueprint) -> Option<String> {
+    let RunState::Failed { stage, reason } = &run.state else {
+        return None;
+    };
+    let split_stage = bp.stage(stage).is_some_and(|s| s.split.is_some());
+    // A failed split leaves the approved attempt Done; a stop does not count.
+    let done = matches!(
+        run.current().and_then(|a| a.result.as_ref()),
+        Some(::factory::StageResult::Done { .. })
+    );
+    (run.parent.is_none() && split_stage && done && reason != ::factory::STOPPED_REASON)
+        .then(|| reason.clone())
+}
+
+/// The run of a chain a run belongs to: an item's idea, else itself.
+pub(crate) fn chain_root(run: &Run) -> &str {
+    run.parent.as_deref().unwrap_or(&run.id)
+}
+
+/// Whether idea `idea` was really split into items: it is `Split`, or it
+/// was stopped on its approved plan (a stopped idea keeps its items). An
+/// idea still waiting on its plan's approval, say, has none: items found
+/// for it are left over from a split whose save did not finish, and are
+/// neither loaded nor started.
+pub(crate) fn idea_was_split(idea: &Run) -> bool {
+    matches!(idea.state, RunState::Split { .. })
+        || (idea.is_stopped()
+            && matches!(
+                idea.current().and_then(|a| a.result.as_ref()),
+                Some(::factory::StageResult::Done { .. })
+            ))
+}
+
+/// Whether `run`, among its task's `runs`, belongs: any run that is not an
+/// item, and an item whose idea is there and [`idea_was_split`].
+pub(crate) fn chain_member_kept(run: &Run, runs: &[Run]) -> bool {
+    let Some(parent) = &run.parent else {
+        return true;
+    };
+    runs.iter()
+        .find(|r| &r.id == parent)
+        .is_some_and(idea_was_split)
+}
+
+/// Repair, on load, a chain whose last transition was only half saved:
+/// a completed item whose next is still held on it releases that one
+/// ([`::factory::chain_release`]), and an idea every item of which
+/// completed is `Completed`. `items` may hold other ideas'. Whether
+/// anything changed.
+pub(crate) fn repair_chain(idea: &mut Run, items: &mut [Run], now: &str) -> bool {
+    if !matches!(idea.state, RunState::Split { .. }) {
+        return false;
+    }
+    let mut changed = false;
+    let done: Vec<u32> = items
+        .iter()
+        .filter(|r| r.parent.as_deref() == Some(idea.id.as_str()))
+        .filter(|r| r.state == RunState::Completed)
+        .filter_map(|r| r.item)
+        .collect();
+    for k in done {
+        if let Some(next) = ::factory::chain_release(items, &idea.id, k)
+            && let Some(run) = items.iter_mut().find(|r| r.id == next)
+        {
+            run.state = RunState::Queued {
+                since: now.to_string(),
+            };
+            changed = true;
+        }
+    }
+    let refs: Vec<&Run> = items.iter().collect();
+    if chain_built(idea, &refs) {
+        idea.state = RunState::Completed;
+        changed = true;
+    }
+    changed
+}
+
+/// Remove the files of runs `ids` from `runs_dir`: the items a split wrote
+/// before its save failed, so none is left to start without its idea.
+pub(crate) fn remove_chain_items(runs_dir: &Path, ids: &[String]) {
+    for id in ids {
+        match std::fs::remove_dir_all(runs_dir.join(id)) {
+            Ok(()) => {}
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+            Err(e) => log::warn!("could not remove factory run {id}: {e}"),
+        }
+    }
+}
+
+/// Whether task `task_id`'s chain is building among `runs`: an idea of it
+/// is split and not every item is built. Meanwhile the factory alone pushes
+/// the task's branches.
+pub(crate) fn chain_building(runs: &[&Run], task_id: &str) -> bool {
+    runs.iter().any(|idea| {
+        idea.task_id == task_id
+            && idea.parent.is_none()
+            && matches!(idea.state, RunState::Split { .. })
+            && !chain_built(idea, runs)
+    })
+}
+
+/// The note the Push button gives on a task whose chain is building.
+pub(crate) const CHAIN_PUSH_NOTE: &str =
+    "the factory pushes this task's branches while it builds its stack";
+
+/// The run a task's bar, chips and row actions follow, given its `newest`
+/// run among `runs` (the task's): for a split idea, its first item that
+/// has not completed (the one running, queued, waiting on you, failed or
+/// stopped), else the idea itself once every item completed. Any other
+/// run is followed itself.
+pub(crate) fn chain_current<'a>(runs: &[&'a Run], newest: &'a Run) -> &'a Run {
+    let root = chain_root(newest);
+    let items = || runs.iter().copied().filter(|r| r.parent.as_deref() == Some(root));
+    if items().next().is_none() {
+        return newest;
+    }
+    // Items left over from an unfinished split: the idea is what waits.
+    if let Some(idea) = runs.iter().copied().find(|r| r.id == root)
+        && !idea_was_split(idea)
+    {
+        return idea;
+    }
+    items()
+        .filter(|r| r.state != RunState::Completed)
+        .min_by_key(|r| r.item)
+        .or_else(|| runs.iter().copied().find(|r| r.id == root))
+        .unwrap_or(newest)
+}
+
+/// The first item of idea `idea` among `items` that has not completed: the
+/// one Retry on a stopped idea resumes.
+pub(crate) fn first_open_item(items: &[Run], idea: &str) -> Option<u32> {
+    items
+        .iter()
+        .filter(|r| r.parent.as_deref() == Some(idea) && r.state != RunState::Completed)
+        .filter_map(|r| r.item)
+        .min()
+}
+
+/// Whether idea `idea` is built: it is split into `items` runs and every
+/// one of them among `runs` completed.
+pub(crate) fn chain_built(idea: &Run, runs: &[&Run]) -> bool {
+    let RunState::Split { items } = idea.state else {
+        return false;
+    };
+    let completed = runs
+        .iter()
+        .filter(|r| r.parent.as_deref() == Some(idea.id.as_str()))
+        .filter(|r| r.state == RunState::Completed)
+        .count();
+    items > 0 && completed == items as usize
+}
+
+/// The id of item `k` of idea `idea`. Not `<idea>-<k>`: a run started in
+/// the same second as another is already named so.
+pub(crate) fn item_run_id(idea: &str, k: u32) -> String {
+    format!("{idea}-item-{k:02}")
+}
+
+/// The note an item that would start on a worktree with uncommitted
+/// changes fails with.
+pub(crate) const DIRTY_TREE_NOTE: &str =
+    "the worktree has uncommitted changes; commit or discard them and Retry";
+
+/// A git error as a run's failure note: git's own message when it gave one
+/// (a refused `branch_from` puts its note there), else the error.
+fn git_note(e: &worktrees::GitError) -> String {
+    match e {
+        worktrees::GitError::Failed { stderr, .. } if !stderr.trim().is_empty() => {
+            stderr.trim().to_string()
+        }
+        other => other.to_string(),
+    }
+}
+
+/// Put the worktree at `dir` on item branch `branch` before the item's
+/// stage starts. Already on it: nothing to do (its own work in progress
+/// stays). Otherwise the tree must be clean ([`DIRTY_TREE_NOTE`]), and the
+/// branch is cut from `from` (the branch below), or switched to when it
+/// already exists on top of `from`. `Err` is the note the item fails with;
+/// the worktree is left as it was.
+pub(crate) fn prepare_item_branch<R: worktrees::CommandRunner>(
+    git: &GitWorktrees<R>,
+    dir: &Path,
+    branch: &str,
+    from: &str,
+) -> Result<(), String> {
+    // The factory's own stage files are never the agent's changes.
+    if let Err(e) = git.exclude_locally(dir, &[".harness/"]) {
+        log::warn!("could not exclude .harness/ in {}: {e}", dir.display());
+    }
+    let current = git.current_branch(dir).map_err(|e| git_note(&e))?;
+    if current == branch {
+        return Ok(());
+    }
+    if !git.is_clean(dir).map_err(|e| git_note(&e))? {
+        return Err(DIRTY_TREE_NOTE.to_string());
+    }
+    if !git.ref_exists(dir, &format!("refs/heads/{from}")) {
+        return Err(format!(
+            "the branch \u{2018}{from}\u{2019} is gone, so \u{2018}{branch}\u{2019} cannot be cut from it"
+        ));
+    }
+    git.branch_from(dir, branch, from).map_err(|e| git_note(&e))
+}
+
+/// The note a `sync_base` that hit conflicts fails with.
+pub(crate) fn sync_conflict_note(base: &str, files: &[String]) -> String {
+    format!(
+        "the branch conflicts with {base}: {}; resolve it and Retry",
+        files.join(", ")
+    )
+}
+
+/// What a `sync_base` job did.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum Synced {
+    /// The branch already had its base.
+    UpToDate,
+    /// The branch was replayed onto its base.
+    Rebased,
+    /// The branch is already on the remote (named), so it was left alone:
+    /// rebasing it would rewrite published commits that a plain push could
+    /// never replace.
+    Published(String),
+}
+
+impl Synced {
+    /// The job's outputs, with `onto` as its `base`.
+    pub(crate) fn outputs(&self, onto: &str) -> BTreeMap<String, serde_json::Value> {
+        let mut outputs = BTreeMap::from([
+            ("base".to_string(), serde_json::json!(onto)),
+            (
+                "rebased".to_string(),
+                serde_json::json!(*self == Synced::Rebased),
+            ),
+        ]);
+        if let Synced::Published(remote) = self {
+            outputs.insert(
+                "note".to_string(),
+                serde_json::json!(format!("the branch is already on {remote}; not rebased")),
+            );
+        }
+        outputs
+    }
+}
+
+/// A `sync_base` job: fetch `remote`, then rebase the worktree's branch
+/// onto `onto`. `published`: the branch of a run that is not an item, left
+/// alone when `<remote>/<branch>` exists after the fetch ([`Synced::Published`]);
+/// an item's branch (`None`) is always rebased. A conflict is `Err` with
+/// [`sync_conflict_note`], the rebase aborted and the worktree clean.
+pub(crate) fn sync_base<R: worktrees::CommandRunner>(
+    git: &GitWorktrees<R>,
+    dir: &Path,
+    remote: &str,
+    onto: &str,
+    published: Option<&str>,
+) -> Result<Synced, String> {
+    git.fetch(dir, remote).map_err(|e| git_note(&e))?;
+    if published.is_some_and(|b| git.ref_exists(dir, &format!("refs/remotes/{remote}/{b}"))) {
+        return Ok(Synced::Published(remote.to_string()));
+    }
+    match git.rebase_onto(dir, onto).map_err(|e| git_note(&e))? {
+        worktrees::RebaseOutcome::UpToDate => Ok(Synced::UpToDate),
+        worktrees::RebaseOutcome::Rebased => Ok(Synced::Rebased),
+        worktrees::RebaseOutcome::Conflict { files } => Err(sync_conflict_note(onto, &files)),
+    }
+}
+
+/// The ref a run that is not an item (and item 1) catches up with:
+/// `<remote>/<default branch>`, with the remote. `None` without a remote.
+pub(crate) fn default_base<R: worktrees::CommandRunner>(
+    git: &GitWorktrees<R>,
+    dir: &Path,
+) -> Option<(String, String)> {
+    let remote = git.default_remote(dir)?;
+    let default = git.default_branch(dir).ok()?;
+    let base = format!("{remote}/{default}");
+    Some((remote, base))
+}
+
 /// A forge error as the run bar and its note show it.
 pub(crate) fn forge_error_text(e: &forge::ForgeError) -> String {
     match e {
@@ -1300,7 +1805,7 @@ fn handoff_request(
     member: Option<&worktrees::TaskMember>,
 ) -> Result<Option<forge::CreatePrRequest>, String> {
     match member {
-        Some(m) => Ok(pr_request(run, &m.branch)),
+        Some(m) => Ok(pr_request(run, &run_branch(run, &m.branch))),
         None if pr_request(run, "").is_some() => Err("the task's worktree is gone".to_string()),
         None => Ok(None),
     }
@@ -1413,27 +1918,43 @@ fn foreman_job_of(bp: &Blueprint, stage: &str) -> Option<ForemanJob> {
 /// `commit` of its latest Done attempt, when that one ended green. `None`
 /// when it did not (or recorded no commit), or there was no watch.
 fn last_green_commit(run: &Run, bp: &Blueprint) -> Option<Option<String>> {
-    let stage = &run
-        .attempts
-        .iter()
-        .rev()
-        .find(|a| foreman_job_of(bp, &a.stage) == Some(ForemanJob::WatchCi))?
-        .stage;
-    let outputs = run
-        .attempts
-        .iter()
-        .rev()
-        .filter(|a| &a.stage == stage)
-        .find_map(|a| match &a.result {
-            Some(::factory::StageResult::Done { outputs, .. }) => Some(outputs),
-            _ => None,
-        })?;
+    let outputs = last_watch_outputs(run, bp)?;
     (outputs.get("outcome").and_then(|v| v.as_str()) == Some("green")).then(|| {
         outputs
             .get("commit")
             .and_then(|v| v.as_str())
             .map(String::from)
     })
+}
+
+/// The outputs of the latest Done attempt of `run`'s latest `watch_ci`
+/// stage.
+fn last_watch_outputs<'a>(
+    run: &'a Run,
+    bp: &Blueprint,
+) -> Option<&'a BTreeMap<String, serde_json::Value>> {
+    let stage = &run
+        .attempts
+        .iter()
+        .rev()
+        .find(|a| foreman_job_of(bp, &a.stage) == Some(ForemanJob::WatchCi))?
+        .stage;
+    run.attempts
+        .iter()
+        .rev()
+        .filter(|a| &a.stage == stage)
+        .find_map(|a| match &a.result {
+            Some(::factory::StageResult::Done { outputs, .. }) => Some(outputs),
+            _ => None,
+        })
+}
+
+/// Whether `run`'s latest CI watch ended green because CI could not run on
+/// its stacked PR (see [`CiDecision::NoCiStacked`]).
+fn watch_no_ci_stacked(run: &Run, bp: &Blueprint) -> bool {
+    last_watch_outputs(run, bp)
+        .and_then(|o| o.get("no_ci_stacked"))
+        .is_some_and(|v| v.as_bool() == Some(true) || v.as_str() == Some("true"))
 }
 
 /// Whether `run`'s latest review passed: the `verdict` of the latest Done
@@ -1466,6 +1987,13 @@ pub(crate) fn deliver_plan(run: &Run, bp: &Blueprint, head: Option<&str>) -> Del
             note: LEFT_REVIEW_FAILED,
         };
     }
+    // Green only because CI could not run on the stacked PR: never ready.
+    if watch_no_ci_stacked(run, bp) {
+        return DeliverPlan::LeaveDraft {
+            url,
+            note: NO_CI_STACKED_NOTE,
+        };
+    }
     let note = match (last_green_commit(run, bp), head) {
         (None, _) => LEFT_A_DRAFT,
         (Some(_), None) => LEFT_UNREAD_HEAD,
@@ -1494,9 +2022,17 @@ fn interrupted_on_load(run: &Run, bp: &Blueprint) -> bool {
 
 /// Whether `run` is in a `watch_ci` stage with no watcher on its current
 /// attempt (`watching`: the attempt count a watcher serves), as after a
-/// reload: the tick starts one.
-fn needs_ci_watcher(run: &Run, bp: &Blueprint, watching: Option<usize>) -> bool {
-    watching_ci(run, bp) && watching != Some(run.attempts.len())
+/// reload: the tick starts one. Not while the item's branch is being
+/// prepared for that attempt (`preparing`): the launch after it starts the
+/// watcher, and a second one would push and poll beside it.
+fn needs_ci_watcher(
+    run: &Run,
+    bp: &Blueprint,
+    watching: Option<usize>,
+    preparing: Option<usize>,
+) -> bool {
+    let attempts = Some(run.attempts.len());
+    watching_ci(run, bp) && watching != attempts && preparing != attempts
 }
 
 impl HarnessWorkspace {
@@ -1640,6 +2176,7 @@ impl HarnessWorkspace {
                 ended_at: None,
                 ci_watch: None,
                 watching: None,
+                preparing: None,
             },
         );
         // New Task starts on this workflow next time.
@@ -1734,45 +2271,56 @@ impl HarnessWorkspace {
     }
 
     /// The id of the newest run of `task_id` this session knows about.
+    /// For a split idea, the item it is on ([`chain_current`]).
     pub(crate) fn factory_newest_run_id(&self, task_id: &str) -> Option<String> {
-        self.factory
+        let runs: Vec<&Run> = self
+            .factory
             .runs
             .values()
             .map(|l| &l.run)
             .filter(|r| r.task_id == task_id)
-            .max_by(|a, b| a.created_at.cmp(&b.created_at).then(a.id.cmp(&b.id)))
-            .map(|r| r.id.clone())
+            .collect();
+        let newest = runs
+            .iter()
+            .copied()
+            .max_by(|a, b| a.created_at.cmp(&b.created_at).then(a.id.cmp(&b.id)))?;
+        Some(chain_current(&runs, newest).id.clone())
     }
 
     /// Make run `run_id` of `task_id` live in this session: already loaded,
     /// or read from disk (with its snapshot) and its lease taken, the way
-    /// startup does. `false` when it is missing, another instance holds its
-    /// lease (with a note saying so), or another run of the task is active.
+    /// startup does, with the rest of its chain (its idea and every item),
+    /// so the chain rules see all of it. `false` when it is missing, another
+    /// instance holds its lease (with a note saying so), or a run of the
+    /// task outside its chain is active.
     pub(crate) fn factory_load_run(&mut self, run_id: &str, task_id: &str) -> bool {
         if self.factory.runs.contains_key(run_id) {
             return true;
         }
-        if self
-            .factory
-            .runs
-            .values()
-            .any(|l| l.run.task_id == task_id && l.run.is_active())
-        {
-            return false;
-        }
-        let Some(task) = self.task_store.get(task_id) else {
+        let Some(task) = self.task_store.get(task_id).cloned() else {
             return false;
         };
         let Some(member) = task.members.first().filter(|_| task.members.len() == 1) else {
             return false;
         };
         let runs_dir = ::factory::runs_dir(&self.data_dir.join("tasks"), &task.slug);
-        let Some(run) = ::factory::load_runs(&runs_dir)
-            .into_iter()
+        let on_disk = ::factory::load_runs(&runs_dir);
+        let Some(run) = on_disk
+            .iter()
             .find(|r| r.id == run_id && r.task_id == task_id)
+            .cloned()
         else {
             return false;
         };
+        if !chain_member_kept(&run, &on_disk) {
+            return false;
+        }
+        let root = chain_root(&run).to_string();
+        if self.factory.runs.values().any(|l| {
+            l.run.task_id == task_id && l.run.is_active() && chain_root(&l.run) != root
+        }) {
+            return false;
+        }
         let lease = match lease_run(&runs_dir, run_id) {
             Ok(Some(lease)) => lease,
             Ok(None) => {
@@ -1788,18 +2336,34 @@ impl HarnessWorkspace {
             }
         };
         // Loaded for an action the user just took on it: no parked note.
-        let current = workflow_named(&self.factory.workflows, &run.blueprint).clone();
-        let (live, _) = adopt_run(
-            &runs_dir,
-            task.slug.clone(),
-            run,
-            member.path.clone(),
-            &member.worktree_id,
-            Some(lease),
-            &current,
-            &super::now_stamp(),
-        );
-        self.factory.runs.insert(run_id.to_string(), live);
+        let now = super::now_stamp();
+        let rest: Vec<Run> = on_disk
+            .iter()
+            .filter(|r| r.id != run_id && chain_root(r) == root)
+            .filter(|r| !self.factory.runs.contains_key(&r.id))
+            .filter(|r| chain_member_kept(r, &on_disk))
+            .cloned()
+            .collect();
+        for (run, lease) in std::iter::once((run, Some(lease))).chain(rest.into_iter().map(|r| {
+            let lease = lease_run(&runs_dir, &r.id).unwrap_or_else(|e| {
+                log::warn!("could not take the lease on factory run {}: {e}", r.id);
+                None
+            });
+            (r, lease)
+        })) {
+            let current = workflow_named(&self.factory.workflows, &run.blueprint).clone();
+            let (live, _) = adopt_run(
+                &runs_dir,
+                task.slug.clone(),
+                run,
+                member.path.clone(),
+                &member.worktree_id,
+                lease,
+                &current,
+                &now,
+            );
+            self.factory.runs.insert(live.run.id.clone(), live);
+        }
         true
     }
 
@@ -1875,15 +2439,86 @@ impl HarnessWorkspace {
         if !self.factory_actionable(run_id, cx) {
             return;
         }
+        if let Some(idea) = self.factory_chain_of(run_id) {
+            return self.factory_retry_chain(&idea, run_id, window, cx);
+        }
         let now = super::now_stamp();
         let Some(live) = self.factory.runs.get_mut(run_id).filter(|l| l.held()) else {
             return;
         };
         let before = live.run.attempts.len();
-        let step = live.run.retry(&live.blueprint, None, &now);
+        // A plan that could not be split is told why.
+        let note = split_retry_note(&live.run, &live.blueprint);
+        let step = live.run.retry(&live.blueprint, note.as_deref(), &now);
         self.save_factory_run(run_id, cx);
         self.close_replaced_tab(run_id, before, window, cx);
         self.apply_factory_step(run_id, step, window, cx);
+    }
+
+    /// The idea whose chain run `run_id` is in: an item's idea, or the run
+    /// itself once it was split into items. `None` for any other run.
+    fn factory_chain_of(&self, run_id: &str) -> Option<String> {
+        let run = &self.factory.runs.get(run_id)?.run;
+        if let Some(parent) = &run.parent {
+            return Some(parent.clone());
+        }
+        self.factory
+            .runs
+            .values()
+            .any(|l| l.run.parent.as_deref() == Some(run_id))
+            .then(|| run_id.to_string())
+    }
+
+    /// Retry on a run of idea `idea`'s chain (`run_id`, the idea or an
+    /// item): a stopped idea resumes at its first item that did not
+    /// complete ([`Run::retry_idea`]); otherwise the item retried is
+    /// `run_id` ([`Run::retry_item`]). The step goes to the item that
+    /// resumed.
+    fn factory_retry_chain(
+        &mut self,
+        idea: &str,
+        run_id: &str,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let now = super::now_stamp();
+        let Some(live) = self.factory.runs.get(idea).filter(|l| l.held()) else {
+            return;
+        };
+        let bp = live.blueprint.clone();
+        let mut idea_run = live.run.clone();
+        let mut items = self.factory_chain_items(idea);
+        let (k, step) = if idea_run.is_stopped() {
+            let Some(k) = first_open_item(&items, idea) else {
+                return;
+            };
+            (k, idea_run.retry_idea(&mut items, &bp, None, &now))
+        } else {
+            let Some(k) = self.factory.runs.get(run_id).and_then(|l| l.run.item) else {
+                return;
+            };
+            (k, Run::retry_item(&mut items, idea, k, &bp, None, &now))
+        };
+        if step == Step::Park {
+            return;
+        }
+        let Some(target) = items.iter().find(|r| r.item == Some(k)).map(|r| r.id.clone()) else {
+            return;
+        };
+        let before = self
+            .factory
+            .runs
+            .get(&target)
+            .map_or(0, |l| l.run.attempts.len());
+        if let Some(live) = self.factory.runs.get_mut(idea)
+            && live.run != idea_run
+        {
+            live.run = idea_run;
+            self.save_factory_run(idea, cx);
+        }
+        self.factory_put_chain_items(items, cx);
+        self.close_replaced_tab(&target, before, window, cx);
+        self.apply_factory_step(&target, step, window, cx);
     }
 
     /// Send the user's `text` as feedback on the stage `run_id` is waiting
@@ -2136,8 +2771,98 @@ impl HarnessWorkspace {
         self.factory.draining = false;
     }
 
-    /// [`Self::apply_factory_step`] past the queue.
+    /// [`Self::apply_factory_step`] past the queue. An item's stage starts
+    /// only once the worktree is on the item's branch
+    /// ([`prepare_item_branch`]).
     fn launch_factory_step(
+        &mut self,
+        run_id: &str,
+        step: Step,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let stage = match &step {
+            Step::Start { stage, .. } | Step::Foreman { stage } => Some(stage.clone()),
+            _ => None,
+        };
+        match (stage, self.factory_item_branches(run_id)) {
+            (Some(stage), Some(branches)) => {
+                self.prepare_then_launch(run_id, stage, step, branches, window, cx)
+            }
+            _ => self.launch_factory_step_now(run_id, step, window, cx),
+        }
+    }
+
+    /// For an item run: its worktree, its branch and the branch it is cut
+    /// from ([`item_source`]). `None` for any other run, or when the task's
+    /// member is gone (the stage then fails as it would anyway).
+    fn factory_item_branches(&self, run_id: &str) -> Option<(PathBuf, String, String)> {
+        let live = self.factory.runs.get(run_id)?;
+        let k = live.run.item?;
+        let task_branch = &self.factory_member(run_id)?.branch;
+        Some((
+            live.cwd.clone(),
+            ::factory::item_branch(task_branch, k),
+            item_source(task_branch, k),
+        ))
+    }
+
+    /// Put the worktree on item `run_id`'s branch off the UI thread, then
+    /// launch `step` (of `stage`), or fail the item with the note. Should
+    /// the run have left that stage meanwhile (Stop, Retry), nothing runs.
+    fn prepare_then_launch(
+        &mut self,
+        run_id: &str,
+        stage: String,
+        step: Step,
+        (cwd, branch, from): (PathBuf, String, String),
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(live) = self.factory.runs.get_mut(run_id) else {
+            return;
+        };
+        let attempts = live.run.attempts.len();
+        // One preparation per attempt: a tick meanwhile neither starts a CI
+        // watcher nor prepares again.
+        if live.preparing == Some(attempts) {
+            return;
+        }
+        live.preparing = Some(attempts);
+        let run_id = run_id.to_string();
+        cx.spawn_in(window, async move |view, cx| {
+            let prepared = cx
+                .background_spawn(async move {
+                    prepare_item_branch(&GitWorktrees::new(NoPromptRunner), &cwd, &branch, &from)
+                })
+                .await;
+            view.update_in(cx, |ws, window, cx| {
+                if let Some(live) = ws.factory.runs.get_mut(&run_id)
+                    && live.preparing == Some(attempts)
+                {
+                    live.preparing = None;
+                }
+                let still = ws.factory.runs.get(&run_id).is_some_and(|l| {
+                    l.held()
+                        && l.run.attempts.len() == attempts
+                        && matches!(&l.run.state, RunState::Running { stage: s } if *s == stage)
+                });
+                if !still {
+                    return;
+                }
+                match prepared {
+                    Ok(()) => ws.launch_factory_step_now(&run_id, step, window, cx),
+                    Err(note) => ws.fail_factory_run(&run_id, &note, window, cx),
+                }
+                cx.notify();
+            })
+            .ok();
+        })
+        .detach();
+    }
+
+    /// [`Self::launch_factory_step`] once the worktree is ready.
+    fn launch_factory_step_now(
         &mut self,
         run_id: &str,
         step: Step,
@@ -2158,10 +2883,7 @@ impl HarnessWorkspace {
                     Some(ForemanJob::Deliver) => self.run_factory_deliver(run_id, window, cx),
                     Some(ForemanJob::OpenPr) => self.run_factory_open_pr(run_id, window, cx),
                     Some(ForemanJob::WatchCi) => self.run_factory_watch_ci(run_id, window, cx),
-                    // Task 6 implements the real job; until then it is done.
-                    Some(ForemanJob::SyncBase) => {
-                        self.finish_factory_handoff(run_id, Ok(None), window, cx)
-                    }
+                    Some(ForemanJob::SyncBase) => self.run_factory_sync_base(run_id, window, cx),
                     None => {}
                 }
             }
@@ -2169,15 +2891,200 @@ impl HarnessWorkspace {
                 self.correct_factory_stage(run_id, &message, window, cx)
             }
             Step::Answer { text } => self.answer_factory_stage(run_id, &text, window, cx),
-            // Task 6 calls Run::split here; until then the run stays parked
-            // awaiting approval.
-            Step::Split | Step::Park => self.factory_parked(run_id, cx),
+            Step::Split => self.factory_split(run_id, window, cx),
+            Step::Park => self.factory_parked(run_id, cx),
             Step::Fail => self.factory_failed(run_id, cx),
             Step::Finish => {
                 self.save_factory_run(run_id, cx);
                 self.factory_alert(run_id, crate::notifier::AgentAlert::Finished);
+                self.factory_chain_finished(run_id, cx);
             }
         }
+    }
+
+    /// The plan of idea `run_id` was approved: read the branch item 1
+    /// catches up with off the UI thread, then split the idea
+    /// ([`Self::factory_split_with`]).
+    fn factory_split(&mut self, run_id: &str, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(live) = self.factory.runs.get(run_id).filter(|l| l.held()) else {
+            return;
+        };
+        let cwd = live.cwd.clone();
+        let attempts = live.run.attempts.len();
+        let run_id = run_id.to_string();
+        cx.spawn_in(window, async move |view, cx| {
+            let default_ref = cx
+                .background_spawn(async move {
+                    let git = GitWorktrees::new(NoPromptRunner);
+                    default_base(&git, &cwd)
+                        .map(|(_, base)| base)
+                        .or_else(|| git.default_branch(&cwd).ok())
+                        .unwrap_or_else(|| "main".to_string())
+                })
+                .await;
+            view.update_in(cx, |ws, window, cx| {
+                if ws.factory_on_attempts(&run_id, attempts) {
+                    ws.factory_split_with(&run_id, &default_ref, window, cx);
+                }
+            })
+            .ok();
+        })
+        .detach();
+    }
+
+    /// Split idea `run_id` into its item runs ([`split_idea`]), each saved
+    /// with a copy of the idea's workflow and leased here, and start item 1
+    /// through the queue. A plan that cannot be split fails the plan stage
+    /// (Retry tells the planner why); items that cannot be saved leave the
+    /// idea waiting for approval, with a note.
+    fn factory_split_with(
+        &mut self,
+        run_id: &str,
+        default_ref: &str,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let task = self.factory_task(run_id).map(|(n, _)| n).unwrap_or_default();
+        let Some(task_branch) = self.factory_member(run_id).map(|m| m.branch.clone()) else {
+            self.set_error_note(format!("‘{task}’: the task's worktree is gone."));
+            cx.notify();
+            return;
+        };
+        let now = super::now_stamp();
+        let tasks_root = self.data_dir.join("tasks");
+        let Some(live) = self
+            .factory
+            .runs
+            .get_mut(run_id)
+            .filter(|l| l.held() && matches!(l.run.state, RunState::AwaitingApproval { .. }))
+        else {
+            return;
+        };
+        let mut idea = live.run.clone();
+        let items = match split_idea(&mut idea, &live.blueprint, &now, &task_branch, default_ref) {
+            Ok(items) => items,
+            Err(_) => {
+                live.run = idea;
+                self.factory_failed(run_id, cx);
+                cx.notify();
+                return;
+            }
+        };
+        let runs_dir = ::factory::runs_dir(&tasks_root, &live.task_slug);
+        let mut leases = Vec::new();
+        let mut problem = None;
+        for item in &items {
+            match lease_run(&runs_dir, &item.id) {
+                Ok(Some(lease)) => leases.push(lease),
+                Ok(None) => {
+                    problem = Some(format!("another openOrchestra instance holds {}", item.id));
+                    break;
+                }
+                Err(e) => {
+                    problem = Some(e.to_string());
+                    break;
+                }
+            }
+        }
+        if problem.is_none()
+            && let Err(e) = save_chain_items(&runs_dir, &live.blueprint, &items)
+        {
+            problem = Some(e.to_string());
+        }
+        let leases = match problem {
+            None => leases,
+            Some(e) => {
+                // Nothing of the split is left behind: the items this one
+                // leased (and may have written) go, the idea still waits.
+                let written: Vec<String> =
+                    items.iter().take(leases.len()).map(|r| r.id.clone()).collect();
+                drop(leases);
+                remove_chain_items(&runs_dir, &written);
+                self.set_error_note(format!(
+                    "‘{task}’: could not split the plan into items ({e}). Approve it again to retry."
+                ));
+                cx.notify();
+                return;
+            }
+        };
+        live.run = idea;
+        let count = items.len();
+        let parent = &self.factory.runs[run_id];
+        let lives: Vec<LiveRun> = items
+            .into_iter()
+            .zip(leases)
+            .map(|(item, lease)| item_live(parent, item, lease))
+            .collect();
+        for live in lives {
+            self.factory.runs.insert(live.run.id.clone(), live);
+        }
+        self.save_factory_run(run_id, cx);
+        self.set_note(format!(
+            "‘{task}’: the plan is split into {count} items, built one after another."
+        ));
+        cx.notify();
+        self.factory_drain_queue(window, cx);
+    }
+
+    /// The item and idea of item run `run_id`: `(idea id, k)`.
+    fn factory_item_of(&self, run_id: &str) -> Option<(String, u32)> {
+        let run = &self.factory.runs.get(run_id)?.run;
+        Some((run.parent.clone()?, run.item?))
+    }
+
+    /// Item `run_id` completed: its idea's next item is queued
+    /// ([`::factory::chain_release`]), or, once every item completed, the
+    /// idea is too.
+    fn factory_chain_finished(&mut self, run_id: &str, cx: &mut App) {
+        let Some((idea_id, k)) = self.factory_item_of(run_id) else {
+            return;
+        };
+        let items = self.factory_chain_items(&idea_id);
+        if let Some(next) = ::factory::chain_release(&items, &idea_id, k) {
+            if let Some(live) = self.factory.runs.get_mut(&next).filter(|l| l.held()) {
+                live.run.state = RunState::Queued {
+                    since: super::now_stamp(),
+                };
+                self.save_factory_run(&next, cx);
+            }
+            return;
+        }
+        let refs: Vec<&Run> = items.iter().collect();
+        let built = self
+            .factory
+            .runs
+            .get(&idea_id)
+            .is_some_and(|l| l.held() && chain_built(&l.run, &refs));
+        if !built {
+            return;
+        }
+        if let Some(live) = self.factory.runs.get_mut(&idea_id) {
+            live.run.state = RunState::Completed;
+        }
+        self.save_factory_run(&idea_id, cx);
+        if let Some((task, _)) = self.factory_task(&idea_id) {
+            self.set_note(format!("‘{task}’: every item of the plan is built."));
+        }
+    }
+
+    /// Item `run_id` failed or waits for you: the items after it wait on it
+    /// ([`::factory::chain_hold`]).
+    fn factory_chain_hold(&mut self, run_id: &str, cx: &mut App) {
+        let Some((idea_id, k)) = self.factory_item_of(run_id) else {
+            return;
+        };
+        let stuck = self.factory.runs.get(run_id).is_some_and(|l| {
+            matches!(
+                l.run.state,
+                RunState::Failed { .. } | RunState::NeedsYou { .. } | RunState::AwaitingApproval { .. }
+            )
+        });
+        if !stuck {
+            return;
+        }
+        let mut items = self.factory_chain_items(&idea_id);
+        ::factory::chain_hold(&mut items, &idea_id, k);
+        self.factory_put_chain_items(items, cx);
     }
 
     /// The task name and agent kind of `run_id`'s task.
@@ -2533,6 +3440,7 @@ impl HarnessWorkspace {
     /// The run waits on the user: approval, an answer, or a stalled agent.
     fn factory_parked(&mut self, run_id: &str, cx: &mut App) {
         self.save_factory_run(run_id, cx);
+        self.factory_chain_hold(run_id, cx);
         let (Some(live), Some((task, _))) =
             (self.factory.runs.get(run_id), self.factory_task(run_id))
         else {
@@ -2557,6 +3465,7 @@ impl HarnessWorkspace {
 
     fn factory_failed(&mut self, run_id: &str, cx: &mut App) {
         self.save_factory_run(run_id, cx);
+        self.factory_chain_hold(run_id, cx);
         let (Some(live), Some((task, _))) =
             (self.factory.runs.get(run_id), self.factory_task(run_id))
         else {
@@ -2619,12 +3528,71 @@ impl HarnessWorkspace {
             .map(|r| r.repo_root.clone())
     }
 
-    /// The draft PR `run_id` would open (see [`handoff_request`]).
+    /// The draft PR `run_id` would open (see [`handoff_request`]); an item's
+    /// is based on the branch below it and says where it sits in the stack
+    /// ([`stack_pr`]).
     fn factory_pr_request(&self, run_id: &str) -> Result<Option<forge::CreatePrRequest>, String> {
         let Some(live) = self.factory.runs.get(run_id) else {
             return Ok(None);
         };
-        handoff_request(&live.run, self.factory_member(run_id))
+        let member = self.factory_member(run_id);
+        let req = handoff_request(&live.run, member)?;
+        let (Some(req), Some(k), Some(idea_id), Some(m)) =
+            (req.clone(), live.run.item, live.run.parent.as_deref(), member)
+        else {
+            return Ok(req);
+        };
+        let idea = self.factory.runs.get(idea_id).map(|l| &l.run);
+        let items = self.factory_chain_items(idea_id);
+        let task = self.factory_task(run_id).map(|(n, _)| n).unwrap_or_default();
+        let part = ItemPart {
+            k,
+            n: items.len() as u32,
+            idea: idea_name(&task, live.run.idea_request.as_deref()),
+            below: items
+                .iter()
+                .find(|r| r.item == Some(k - 1))
+                .and_then(run_pr_url),
+            plan_path: idea.and_then(plan_path),
+        };
+        Ok(Some(stack_pr(req, &part, item_pr_base(&m.branch, k))))
+    }
+
+    /// Whether task `task_id`'s chain is building ([`chain_building`]): the
+    /// Push button leaves its branches to the factory meanwhile.
+    pub(crate) fn factory_task_building(&self, task_id: &str) -> bool {
+        let runs: Vec<&Run> = self.factory.runs.values().map(|l| &l.run).collect();
+        chain_building(&runs, task_id)
+    }
+
+    /// The item runs of idea `idea` loaded here, in plan order (copies).
+    fn factory_chain_items(&self, idea: &str) -> Vec<Run> {
+        let mut items: Vec<Run> = self
+            .factory
+            .runs
+            .values()
+            .filter(|l| l.run.parent.as_deref() == Some(idea))
+            .map(|l| l.run.clone())
+            .collect();
+        items.sort_by_key(|r| r.item);
+        items
+    }
+
+    /// Put back `items` (from [`Self::factory_chain_items`], changed by a
+    /// chain rule) and save each one that changed and that this instance
+    /// drives.
+    fn factory_put_chain_items(&mut self, items: Vec<Run>, cx: &mut App) {
+        for item in items {
+            let id = item.id.clone();
+            let Some(live) = self.factory.runs.get_mut(&id).filter(|l| l.held()) else {
+                continue;
+            };
+            if live.run == item {
+                continue;
+            }
+            live.run = item;
+            self.save_factory_run(&id, cx);
+        }
     }
 
     /// A `deliver` stage (Request to PR's `handoff`): a run with nothing to
@@ -2828,6 +3796,45 @@ impl HarnessWorkspace {
         self.apply_factory_step(run_id, step, window, cx);
     }
 
+    /// A `sync_base` stage: fetch, then rebase the run's branch onto its
+    /// base ([`base_ref`]: the item below's branch, else
+    /// `<remote>/<default>`), off the UI thread. A conflict fails the run
+    /// with the files, the rebase aborted.
+    fn run_factory_sync_base(&mut self, run_id: &str, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(task_branch) = self.factory_member(run_id).map(|m| m.branch.clone()) else {
+            return self.fail_factory_run(run_id, "the task's worktree is gone", window, cx);
+        };
+        let Some(live) = self.factory.runs.get(run_id) else {
+            return;
+        };
+        let cwd = live.cwd.clone();
+        let item = live.run.item;
+        let attempts = live.run.attempts.len();
+        let run_id = run_id.to_string();
+        cx.spawn_in(window, async move |view, cx| {
+            let result = cx
+                .background_spawn(async move {
+                    let git = GitWorktrees::new(NoPromptRunner);
+                    let (remote, default_ref) = default_base(&git, &cwd)
+                        .ok_or_else(|| "the repository has no remote to fetch from".to_string())?;
+                    let onto = base_ref(item, &task_branch, &default_ref);
+                    // A task branch already pushed is not rewritten; an
+                    // item's own branch always catches up.
+                    let published = item.is_none().then_some(task_branch.as_str());
+                    let synced = sync_base(&git, &cwd, &remote, &onto, published)?;
+                    Ok(synced.outputs(&onto))
+                })
+                .await;
+            view.update_in(cx, |ws, window, cx| {
+                if ws.factory_on_attempts(&run_id, attempts) {
+                    ws.finish_factory_job(&run_id, None, result, window, cx);
+                }
+            })
+            .ok();
+        })
+        .detach();
+    }
+
     /// A `watch_ci` stage: push the task's branch (a no-op when the remote
     /// is current) and note the pushed commit, then poll the checks on that
     /// commit of the PR the `open_pr` stage opened, now and every
@@ -2836,7 +3843,10 @@ impl HarnessWorkspace {
     /// watcher ends as soon as the run leaves this attempt (Stop, Retry), so
     /// a late poll never lands on a later stage.
     fn run_factory_watch_ci(&mut self, run_id: &str, window: &mut Window, cx: &mut Context<Self>) {
-        let branch = self.factory_member(run_id).map(|m| m.branch.clone());
+        let branch = self.factory_member(run_id).and_then(|m| {
+            let live = self.factory.runs.get(run_id)?;
+            Some(run_branch(&live.run, &m.branch))
+        });
         let Some(live) = self.factory.runs.get_mut(run_id).filter(|l| l.held()) else {
             return;
         };
@@ -3012,9 +4022,28 @@ impl HarnessWorkspace {
         if !self.factory_ci_live(run_id, attempt) {
             return false;
         }
-        let (outcome, no_ci) = match decision {
+        // An item above the first has a stacked PR, which CI may skip.
+        let stacked = self
+            .factory
+            .runs
+            .get(run_id)
+            .is_some_and(|l| l.run.item.is_some_and(|k| k > 1));
+        let (outcome, no_ci) = match stacked_decision(decision, stacked) {
             CiDecision::Wait => return true,
             CiDecision::Green { no_ci } => ("green", no_ci),
+            CiDecision::NoCiStacked => {
+                let Some(watch) = self
+                    .factory
+                    .runs
+                    .get_mut(run_id)
+                    .and_then(|l| l.ci_watch.take())
+                else {
+                    return false;
+                };
+                let outputs = no_ci_stacked_outputs(&watch.pushed);
+                self.finish_factory_job(run_id, Some("green"), Ok(outputs), window, cx);
+                return false;
+            }
             CiDecision::Red => ("red", false),
             CiDecision::Stop(reason) => {
                 if let Some(live) = self.factory.runs.get_mut(run_id) {
@@ -3122,16 +4151,17 @@ impl HarnessWorkspace {
         // and its push time is now, so the no-checks and timeout clocks
         // start over after a restart (accepted: the run waits a little
         // longer, never less).
-        let unwatched: Vec<String> = self
+        let unwatched: Vec<(String, String)> = self
             .factory
             .runs
             .values()
             .filter(|l| l.held() && !l.blueprint_broken)
-            .filter(|l| needs_ci_watcher(&l.run, &l.blueprint, l.watching))
-            .map(|l| l.run.id.clone())
+            .filter(|l| needs_ci_watcher(&l.run, &l.blueprint, l.watching, l.preparing))
+            .map(|l| (l.run.id.clone(), run_stage(&l.run)))
             .collect();
-        for id in unwatched {
-            self.run_factory_watch_ci(&id, window, cx);
+        // Through the launch, so an item's branch is checked first.
+        for (id, stage) in unwatched {
+            self.launch_factory_step(&id, Step::Foreman { stage }, window, cx);
         }
         let ids: Vec<String> = self
             .factory
@@ -3278,6 +4308,16 @@ impl HarnessWorkspace {
         if !self.factory_actionable(run_id, cx) {
             return;
         }
+        // Stop on any run of a split idea's chain stops the whole chain.
+        if let Some(idea) = self.factory_chain_of(run_id)
+            && self
+                .factory
+                .runs
+                .get(&idea)
+                .is_some_and(|l| matches!(l.run.state, RunState::Split { .. }))
+        {
+            return self.factory_stop_idea(&idea, window, cx);
+        }
         let Some(live) = self
             .factory
             .runs
@@ -3300,6 +4340,47 @@ impl HarnessWorkspace {
         let step = live.run.stop(&live.blueprint, &now);
         self.save_factory_run(run_id, cx);
         self.apply_factory_step(run_id, step, window, cx);
+    }
+
+    /// Stop split idea `idea` ([`Run::stop_idea`]): its current item's tab
+    /// closes, that item and every queued or held one are marked "stopped
+    /// by you" (kept on disk), and the idea is Failed. Retry on any run of
+    /// the chain resumes it at the stopped item.
+    fn factory_stop_idea(&mut self, idea: &str, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(live) = self.factory.runs.get(idea).filter(|l| l.held()) else {
+            return;
+        };
+        let bp = live.blueprint.clone();
+        let key = live.member_key.clone();
+        let mut idea_run = live.run.clone();
+        let mut items = self.factory_chain_items(idea);
+        // The tabs of the items still at work, read before the stop.
+        let tabs: Vec<u64> = items
+            .iter()
+            .filter(|r| r.is_active())
+            .filter_map(|r| r.current().and_then(|a| a.tab_id))
+            .collect();
+        let now = super::now_stamp();
+        if !idea_run.stop_idea(&mut items, &bp, &now) {
+            return;
+        }
+        for tab_id in tabs {
+            self.close_tab_in(&key, tab_id, window, cx);
+        }
+        for item in &items {
+            if let Some(live) = self.factory.runs.get_mut(&item.id) {
+                live.typing_answer = None;
+                live.idle_since = None;
+            }
+        }
+        if let Some(live) = self.factory.runs.get_mut(idea) {
+            live.run = idea_run;
+        }
+        self.save_factory_run(idea, cx);
+        self.factory_put_chain_items(items, cx);
+        cx.notify();
+        // The stopped item's slot is free.
+        self.factory_drain_queue(window, cx);
     }
 
     /// Pause run `run_id`'s running stage: mark it paused, so the tick
@@ -4655,6 +5736,7 @@ mod tests {
             ended_at: None,
             ci_watch: None,
             watching: None,
+            preparing: None,
         }
     }
 
@@ -5128,13 +6210,19 @@ mod tests {
         assert!(!parked);
         assert!(matches!(live.run.state, RunState::Running { .. }));
         // Nothing watches it yet: the tick starts a watcher.
-        assert!(needs_ci_watcher(&live.run, &bp, live.watching));
-        assert!(!needs_ci_watcher(&live.run, &bp, Some(live.run.attempts.len())));
+        assert!(needs_ci_watcher(&live.run, &bp, live.watching, live.preparing));
+        let attempts = Some(live.run.attempts.len());
+        assert!(!needs_ci_watcher(&live.run, &bp, attempts, None));
+        // An item's branch being prepared for this watch: its launch starts
+        // the watcher, so the tick must not start a second one.
+        assert!(!needs_ci_watcher(&live.run, &bp, None, attempts));
+        // A preparation for an earlier attempt does not hold the watch back.
+        assert!(needs_ci_watcher(&live.run, &bp, None, Some(1)));
         // Any other app stage cut short still waits for Retry.
         let (live, parked) = adopt(ready_run_in("create_pr"));
         assert!(parked);
         assert!(live.run.is_stalled());
-        assert!(!needs_ci_watcher(&live.run, &bp, None));
+        assert!(!needs_ci_watcher(&live.run, &bp, None, None));
     }
 
     #[test]
@@ -5401,5 +6489,553 @@ mod tests {
         }
         let run = run_at_handoff(&[("triage", &[("answer", "Yes.\nIt is.")])]);
         assert_eq!(triage_answer(&run).as_deref(), Some("Yes. It is."));
+    }
+
+    /// An idea of `bp` waiting on the approval of its plan, which has `n`
+    /// items and commits `docs/plan.md`.
+    fn planned_idea(bp: &Blueprint, n: usize) -> Run {
+        use ::factory::StageResult;
+        let (mut idea, _) = Run::start("idea", "t1", "Big idea\nwith details", bp, BTreeMap::new(), "1");
+        let items: Vec<serde_json::Value> = (1..=n)
+            .map(|k| serde_json::json!({"title": format!("Part {k}"), "goal": "g", "done_when": "d"}))
+            .collect();
+        let cur = idea.current_mut().unwrap();
+        cur.stage = "plan".into();
+        cur.result = Some(StageResult::Done {
+            next: Some("implement".into()),
+            outputs: BTreeMap::from([
+                ("items".to_string(), serde_json::Value::Array(items)),
+                ("coverage".to_string(), serde_json::json!([])),
+                ("plan_path".to_string(), serde_json::json!("docs/plan.md")),
+            ]),
+        });
+        idea.state = RunState::AwaitingApproval { stage: "plan".into() };
+        idea
+    }
+
+    #[test]
+    fn split_saves_items_with_snapshots() {
+        let bp = ready_pr();
+        let mut idea = planned_idea(&bp, 3);
+        assert_eq!(idea.approve(&bp, "2"), Step::Split);
+        let items = split_idea(&mut idea, &bp, "2", "feat/big", "origin/main").unwrap();
+        assert_eq!(idea.state, RunState::Split { items: 3 });
+        let ids: Vec<&str> = items.iter().map(|r| r.id.as_str()).collect();
+        assert_eq!(ids, ["idea-item-01", "idea-item-02", "idea-item-03"]);
+        // Each item's base is the branch its PR is based on.
+        let bases: Vec<Option<&str>> = items.iter().map(|r| r.base.as_deref()).collect();
+        assert_eq!(bases, [Some("origin/main"), Some("feat/big-1"), Some("feat/big-2")]);
+        let dir = tempfile::tempdir().unwrap();
+        save_chain_items(dir.path(), &bp, &items).unwrap();
+        let mut loaded = ::factory::load_runs(dir.path());
+        loaded.sort_by(|a, b| a.id.cmp(&b.id));
+        assert_eq!(loaded, items);
+        for item in &items {
+            let snapshot = ::factory::load_blueprint_snapshot(dir.path(), &item.id).unwrap();
+            assert_eq!(snapshot.as_ref(), Some(&bp), "{}", item.id);
+        }
+        // Item 1 waits in the queue; the rest wait on the one before.
+        assert!(matches!(items[0].state, RunState::Queued { .. }));
+        assert_eq!(items[2].state, RunState::Held { on: 2 });
+    }
+
+    #[test]
+    fn a_plan_that_cannot_split_fails_and_retry_says_why() {
+        let bp = ready_pr();
+        let mut idea = planned_idea(&bp, 13);
+        let reason = "the plan has more than 12 items; make it shorter";
+        assert_eq!(split_idea(&mut idea, &bp, "2", "feat/big", "origin/main").unwrap_err(), reason);
+        assert_eq!(split_retry_note(&idea, &bp).as_deref(), Some(reason));
+        let mut idea = planned_idea(&bp, 0);
+        assert!(split_idea(&mut idea, &bp, "2", "feat/big", "origin/main").is_err());
+        assert_eq!(split_retry_note(&idea, &bp).as_deref(), Some("the plan has no items"));
+        // A plan the owner stopped, or any other failure, retries plainly.
+        let mut idea = planned_idea(&bp, 2);
+        idea.stop(&bp, "2");
+        assert_eq!(split_retry_note(&idea, &bp), None);
+        let mut run = run_at_handoff(&[IMPLEMENTED]);
+        run.state = RunState::Failed { stage: "implement".into(), reason: "no".into() };
+        assert_eq!(split_retry_note(&run, &Blueprint::builtin()), None);
+    }
+
+    #[test]
+    fn a_task_follows_the_current_item_of_its_chain() {
+        let bp = ready_pr();
+        let mut idea = planned_idea(&bp, 3);
+        idea.approve(&bp, "2");
+        let mut items = split_idea(&mut idea, &bp, "2", "feat/big", "origin/main").unwrap();
+        let all = |items: &[Run]| -> Vec<Run> {
+            std::iter::once(idea.clone()).chain(items.iter().cloned()).collect()
+        };
+        let current = |runs: &[Run]| {
+            let refs: Vec<&Run> = runs.iter().collect();
+            // Items are newer than their idea; the last is the newest.
+            chain_current(&refs, refs.last().unwrap()).id.clone()
+        };
+        assert_eq!(current(&all(&items)), "idea-item-01");
+        items[0].state = RunState::Completed;
+        items[1].state = RunState::Failed { stage: "implement".into(), reason: "no".into() };
+        assert_eq!(current(&all(&items)), "idea-item-02");
+        assert_eq!(first_open_item(&items, "idea"), Some(2));
+        for item in &mut items {
+            item.state = RunState::Completed;
+        }
+        assert_eq!(current(&all(&items)), "idea");
+        let runs = all(&items);
+        let refs: Vec<&Run> = runs.iter().collect();
+        assert!(chain_built(&idea, &refs));
+        assert!(!chain_built(&idea, &refs[..3]), "one item is missing");
+        // A run that is not in a chain is followed itself.
+        let plain = run_at_handoff(&[IMPLEMENTED]);
+        assert_eq!(chain_current(&[&plain], &plain).id, plain.id);
+    }
+
+    #[test]
+    fn a_stopped_chain_comes_back_whole_and_a_built_one_does_not() {
+        let root = tempfile::tempdir().unwrap();
+        let bp = ready_pr();
+        let save = |slug: &str, run: &Run| {
+            let mut run = run.clone();
+            run.task_id = slug.into();
+            ::factory::save_run(&::factory::runs_dir(root.path(), slug), &run).unwrap();
+        };
+        let mut idea = planned_idea(&bp, 2);
+        idea.approve(&bp, "2");
+        let mut items = split_idea(&mut idea, &bp, "2", "feat/big", "origin/main").unwrap();
+        // Stopped: item 1 completed, item 2 stopped before it started, and
+        // the idea stopped.
+        items[0].state = RunState::Completed;
+        let stopped = || RunState::Failed {
+            stage: "implement".into(),
+            reason: ::factory::STOPPED_REASON.into(),
+        };
+        items[1].state = stopped();
+        idea.state = stopped();
+        // The completed item sorts last: it is the task's newest run.
+        items[0].id = "idea-item-99".into();
+        for run in std::iter::once(&idea).chain(&items) {
+            save("stopped", run);
+        }
+        // Built: every item and the idea completed.
+        idea.state = RunState::Completed;
+        for item in &mut items {
+            item.state = RunState::Completed;
+        }
+        for run in std::iter::once(&idea).chain(&items) {
+            save("built", run);
+        }
+        let tasks = [task("stopped", 1, false), task("built", 1, false)];
+        let mut ids: Vec<(String, String)> = resumable_runs(root.path(), &tasks)
+            .into_iter()
+            .map(|(slug, run)| (slug, run.id))
+            .collect();
+        ids.sort();
+        let want: Vec<(String, String)> = ["idea", "idea-item-02", "idea-item-99"]
+            .iter()
+            .map(|id| ("stopped".to_string(), id.to_string()))
+            .collect();
+        assert_eq!(ids, want);
+    }
+
+    #[test]
+    fn item_prs_are_based_on_the_branch_below() {
+        let run = run_at_handoff(&[IMPLEMENTED]);
+        let mut item = run.clone();
+        item.item = Some(2);
+        assert_eq!(run_branch(&run, "feat/big"), "feat/big");
+        assert_eq!(run_branch(&item, "feat/big"), "feat/big-2");
+        let req = pr_request(&item, &run_branch(&item, "feat/big")).unwrap();
+        let part = ItemPart {
+            k: 2,
+            n: 3,
+            idea: "Big idea".into(),
+            below: Some("https://github.com/o/r/pull/6".into()),
+            plan_path: Some("docs/plan.md".into()),
+        };
+        let req = stack_pr(req, &part, item_pr_base("feat/big", 2));
+        assert_eq!(req.branch, "feat/big-2");
+        assert_eq!(req.base.as_deref(), Some("feat/big-1"));
+        assert!(req.draft);
+        assert!(
+            req.body.starts_with(
+                "Part 2 of 3 of \u{2018}Big idea\u{2019}\n\nBased on the PR below: https://github.com/o/r/pull/6\nThe plan: `docs/plan.md`\n\nB"
+            ),
+            "{}",
+            req.body
+        );
+        // Item 1 is based on the default branch and has no PR below.
+        let part = ItemPart { k: 1, below: None, ..part };
+        let req = stack_pr(pr_request(&run, "feat/big-1").unwrap(), &part, item_pr_base("feat/big", 1));
+        assert_eq!(req.base, None);
+        assert!(req.body.starts_with("Part 1 of 3 of \u{2018}Big idea\u{2019}\n\nThe plan: `docs/plan.md`\n\nB"), "{}", req.body);
+        // The idea is named by its task, else by its request's first line.
+        assert_eq!(idea_name("Big idea", Some("x")), "Big idea");
+        assert_eq!(idea_name(" ", Some("\n Add CSV export \nmore")), "Add CSV export");
+        // Where each item is cut from and what it catches up with.
+        assert_eq!(item_source("feat/big", 1), "feat/big");
+        assert_eq!(item_source("feat/big", 3), "feat/big-2");
+        assert_eq!(base_ref(Some(1), "feat/big", "origin/main"), "origin/main");
+        assert_eq!(base_ref(Some(3), "feat/big", "origin/main"), "feat/big-2");
+        assert_eq!(base_ref(None, "feat/big", "origin/main"), "origin/main");
+        // The PR below is the one its run recorded, at whichever stage.
+        let below = run_at_handoff(&[IMPLEMENTED, ("handoff", &[("pr_url", PR_URL)])]);
+        assert_eq!(run_pr_url(&below).as_deref(), Some(PR_URL));
+        assert_eq!(run_pr_url(&run), None);
+    }
+
+    #[test]
+    fn deliver_leaves_a_stacked_item_without_ci_a_draft() {
+        let bp = ready_pr();
+        let mut run = run_at_handoff(&[
+            IMPLEMENTED,
+            ("self_review", &[("verdict", "pass")]),
+            ("create_pr", &[("pr_url", PR_URL)]),
+            ("monitor_ci", &[("outcome", "green"), ("commit", "abc")]),
+        ]);
+        // Green on the branch's commit: ready, as for any run ...
+        assert_eq!(deliver_plan(&run, &bp, Some("abc")), DeliverPlan::MarkReady(PR_URL.into()));
+        // ... unless it was green only because CI could not run.
+        let watch = run.attempts.len() - 2;
+        run.attempts[watch].result = Some(::factory::StageResult::Done {
+            next: Some("handoff".into()),
+            outputs: no_ci_stacked_outputs("abc"),
+        });
+        assert_eq!(
+            deliver_plan(&run, &bp, Some("abc")),
+            DeliverPlan::LeaveDraft {
+                url: PR_URL.into(),
+                note: NO_CI_STACKED_NOTE,
+            }
+        );
+    }
+
+    /// Run git in `dir`, which must succeed; its stdout.
+    fn git_in(dir: &Path, args: &[&str]) -> String {
+        let out = std::process::Command::new("git")
+            .args(args)
+            .current_dir(dir)
+            .output()
+            .unwrap();
+        assert!(
+            out.status.success(),
+            "git {args:?}: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        String::from_utf8_lossy(&out.stdout).trim().to_string()
+    }
+
+    /// A repository on `main` with one commit, its identity set locally.
+    fn temp_repo() -> tempfile::TempDir {
+        let dir = tempfile::tempdir().unwrap();
+        let repo = dir.path();
+        git_in(repo, &["init", "-q", "-b", "main"]);
+        git_in(repo, &["config", "user.name", "t"]);
+        git_in(repo, &["config", "user.email", "t@t"]);
+        git_in(repo, &["config", "commit.gpgsign", "false"]);
+        commit_file(repo, "a", "1", "base");
+        dir
+    }
+
+    fn commit_file(repo: &Path, file: &str, text: &str, message: &str) {
+        std::fs::write(repo.join(file), text).unwrap();
+        git_in(repo, &["add", file]);
+        git_in(repo, &["commit", "-qm", message]);
+    }
+
+    fn is_ancestor(repo: &Path, a: &str, b: &str) -> bool {
+        std::process::Command::new("git")
+            .args(["merge-base", "--is-ancestor", a, b])
+            .current_dir(repo)
+            .status()
+            .unwrap()
+            .success()
+    }
+
+    #[test]
+    fn item_branches_stack() {
+        let dir = temp_repo();
+        let repo = dir.path();
+        let git = GitWorktrees::new(NoPromptRunner);
+        git_in(repo, &["switch", "-qc", "feat/big"]);
+        commit_file(repo, "plan.md", "plan", "plan");
+        // The factory's own files are not changes.
+        std::fs::create_dir_all(repo.join(".harness/factory")).unwrap();
+        std::fs::write(repo.join(".harness/factory/prompt.md"), "p").unwrap();
+        prepare_item_branch(&git, repo, "feat/big-1", &item_source("feat/big", 1)).unwrap();
+        assert_eq!(git.current_branch(repo).unwrap(), "feat/big-1");
+        commit_file(repo, "one", "1", "item 1");
+        prepare_item_branch(&git, repo, "feat/big-2", &item_source("feat/big", 2)).unwrap();
+        assert_eq!(git.current_branch(repo).unwrap(), "feat/big-2");
+        assert!(is_ancestor(repo, "feat/big", "feat/big-1"));
+        assert!(is_ancestor(repo, "feat/big-1", "feat/big-2"));
+        // On its branch already: its work in progress stays, nothing runs.
+        std::fs::write(repo.join("wip"), "w").unwrap();
+        prepare_item_branch(&git, repo, "feat/big-2", "feat/big-1").unwrap();
+        assert!(repo.join("wip").exists());
+        std::fs::remove_file(repo.join("wip")).unwrap();
+        // Elsewhere, an item branch that already sits on the one below is
+        // switched back to, as it is.
+        git_in(repo, &["switch", "-q", "feat/big-1"]);
+        prepare_item_branch(&git, repo, "feat/big-2", "feat/big-1").unwrap();
+        assert_eq!(git.current_branch(repo).unwrap(), "feat/big-2");
+        // A branch below deleted by hand: the item fails with a note.
+        git_in(repo, &["switch", "-q", "feat/big-1"]);
+        git_in(repo, &["branch", "-qD", "feat/big-2"]);
+        let note = prepare_item_branch(&git, repo, "feat/big-3", "feat/big-2").unwrap_err();
+        assert_eq!(
+            note,
+            "the branch \u{2018}feat/big-2\u{2019} is gone, so \u{2018}feat/big-3\u{2019} cannot be cut from it"
+        );
+        // An existing branch not on the one below is refused with git's note.
+        git_in(repo, &["branch", "-q", "feat/big-9", "main"]);
+        let note = prepare_item_branch(&git, repo, "feat/big-9", "feat/big-1").unwrap_err();
+        assert_eq!(
+            note,
+            "branch \u{2018}feat/big-9\u{2019} already exists and is not based on \u{2018}feat/big-1\u{2019}"
+        );
+        assert_eq!(git.current_branch(repo).unwrap(), "feat/big-1");
+    }
+
+    #[test]
+    fn a_dirty_tree_stops_the_next_item() {
+        let dir = temp_repo();
+        let repo = dir.path();
+        let git = GitWorktrees::new(NoPromptRunner);
+        git_in(repo, &["switch", "-qc", "feat/big-1"]);
+        // Item 1's agent left a change and a new file behind.
+        std::fs::write(repo.join("a"), "changed").unwrap();
+        std::fs::write(repo.join("new"), "n").unwrap();
+        let note = prepare_item_branch(&git, repo, "feat/big-2", "feat/big-1").unwrap_err();
+        assert_eq!(note, DIRTY_TREE_NOTE);
+        // Nothing moved and nothing was lost.
+        assert_eq!(git.current_branch(repo).unwrap(), "feat/big-1");
+        assert!(!git.ref_exists(repo, "refs/heads/feat/big-2"));
+        assert_eq!(std::fs::read_to_string(repo.join("a")).unwrap(), "changed");
+        assert_eq!(std::fs::read_to_string(repo.join("new")).unwrap(), "n");
+    }
+
+    #[test]
+    fn sync_base_conflict_fails_with_files() {
+        let dir = temp_repo();
+        let repo = dir.path();
+        let remote = tempfile::tempdir().unwrap();
+        git_in(remote.path(), &["init", "-q", "--bare", "-b", "main"]);
+        let url = remote.path().to_string_lossy().to_string();
+        git_in(repo, &["remote", "add", "origin", &url]);
+        git_in(repo, &["push", "-q", "origin", "main"]);
+        let git = GitWorktrees::new(NoPromptRunner);
+        git_in(repo, &["switch", "-qc", "feat/x"]);
+        commit_file(repo, "b", "1", "work");
+        // Up to date with origin/main: nothing to do.
+        assert_eq!(sync_base(&git, repo, "origin", "origin/main", None), Ok(Synced::UpToDate));
+        // main moves on elsewhere: the branch is rebased onto it.
+        git_in(repo, &["switch", "-q", "main"]);
+        commit_file(repo, "c", "1", "elsewhere");
+        git_in(repo, &["push", "-q", "origin", "main"]);
+        git_in(repo, &["switch", "-q", "feat/x"]);
+        assert_eq!(sync_base(&git, repo, "origin", "origin/main", None), Ok(Synced::Rebased));
+        assert!(is_ancestor(repo, "origin/main", "feat/x"));
+        // main changes the line the branch changed: a conflict.
+        commit_file(repo, "a", "branch", "branch side");
+        git_in(repo, &["switch", "-q", "main"]);
+        git_in(repo, &["reset", "-q", "--hard", "origin/main"]);
+        commit_file(repo, "a", "main", "main side");
+        git_in(repo, &["push", "-q", "origin", "main"]);
+        git_in(repo, &["switch", "-q", "feat/x"]);
+        let head = git_in(repo, &["rev-parse", "HEAD"]);
+        assert_eq!(
+            sync_base(&git, repo, "origin", "origin/main", None),
+            Err("the branch conflicts with origin/main: a; resolve it and Retry".to_string())
+        );
+        // The rebase was aborted: same branch and commit, a clean tree.
+        assert_eq!(git.current_branch(repo).unwrap(), "feat/x");
+        assert_eq!(git_in(repo, &["rev-parse", "HEAD"]), head);
+        assert!(git.is_clean(repo).unwrap());
+        // A run that is not an item (and item 1) catches up with the
+        // remote's default branch.
+        assert_eq!(
+            default_base(&git, repo),
+            Some(("origin".to_string(), "origin/main".to_string()))
+        );
+    }
+
+    #[test]
+    fn sync_base_leaves_a_published_branch_alone() {
+        let dir = temp_repo();
+        let repo = dir.path();
+        let remote = tempfile::tempdir().unwrap();
+        git_in(remote.path(), &["init", "-q", "--bare", "-b", "main"]);
+        let url = remote.path().to_string_lossy().to_string();
+        git_in(repo, &["remote", "add", "origin", &url]);
+        git_in(repo, &["push", "-q", "origin", "main"]);
+        let git = GitWorktrees::new(NoPromptRunner);
+        // A task branch already pushed, and main moved on since.
+        git_in(repo, &["switch", "-qc", "feat/x"]);
+        commit_file(repo, "b", "1", "work");
+        git_in(repo, &["push", "-q", "origin", "feat/x"]);
+        git_in(repo, &["switch", "-q", "main"]);
+        commit_file(repo, "c", "1", "elsewhere");
+        git_in(repo, &["push", "-q", "origin", "main"]);
+        git_in(repo, &["switch", "-q", "feat/x"]);
+        let head = git_in(repo, &["rev-parse", "HEAD"]);
+        let synced = sync_base(&git, repo, "origin", "origin/main", Some("feat/x"));
+        assert_eq!(synced, Ok(Synced::Published("origin".into())));
+        // Its published commits are not rewritten.
+        assert_eq!(git_in(repo, &["rev-parse", "HEAD"]), head);
+        let outputs = Synced::Published("origin".into()).outputs("origin/main");
+        assert_eq!(outputs["rebased"], serde_json::json!(false));
+        assert_eq!(outputs["base"], serde_json::json!("origin/main"));
+        assert_eq!(
+            outputs["note"],
+            serde_json::json!("the branch is already on origin; not rebased")
+        );
+        assert!(!Synced::Rebased.outputs("x").contains_key("note"));
+        assert_eq!(Synced::Rebased.outputs("x")["rebased"], serde_json::json!(true));
+        // A task branch not pushed yet still catches up ...
+        git_in(repo, &["switch", "-qc", "feat/y"]);
+        git_in(repo, &["reset", "-q", "--hard", &head]);
+        assert_eq!(
+            sync_base(&git, repo, "origin", "origin/main", Some("feat/y")),
+            Ok(Synced::Rebased)
+        );
+        // ... and an item's branch always does, pushed or not.
+        git_in(repo, &["switch", "-q", "feat/x"]);
+        assert_eq!(sync_base(&git, repo, "origin", "origin/main", None), Ok(Synced::Rebased));
+    }
+
+    /// Save each of `runs` as a run of task `slug` under `tasks_root`.
+    fn save_runs(tasks_root: &Path, slug: &str, runs: &[Run]) {
+        for run in runs {
+            let mut run = run.clone();
+            run.task_id = slug.into();
+            ::factory::save_run(&::factory::runs_dir(tasks_root, slug), &run).unwrap();
+        }
+    }
+
+    /// An idea of Request to PR split into `n` items, all in their first
+    /// state (item 1 queued, the rest held).
+    fn split_chain(n: usize) -> (Run, Vec<Run>) {
+        let bp = Blueprint::builtin();
+        let mut idea = planned_idea(&bp, n);
+        idea.approve(&bp, "2");
+        let items = split_idea(&mut idea, &bp, "2", "feat/big", "origin/main").unwrap();
+        (idea, items)
+    }
+
+    #[test]
+    fn items_of_an_unfinished_split_are_not_loaded() {
+        let data = tempfile::tempdir().unwrap();
+        let tasks_root = data.path().join("tasks");
+        // The items were written, but the idea's Split never was: it still
+        // waits on its plan's approval, and item 1 is queued on disk.
+        let (_, items) = split_chain(2);
+        let waiting = planned_idea(&Blueprint::builtin(), 2);
+        save_runs(&tasks_root, "orphan", std::slice::from_ref(&waiting));
+        save_runs(&tasks_root, "orphan", &items);
+        // A stopped idea keeps its items.
+        let (mut idea, mut kept) = split_chain(2);
+        idea.id = "stopped".into();
+        for item in &mut kept {
+            item.parent = Some("stopped".into());
+            item.id = item.id.replace("idea", "stopped");
+        }
+        let bp = Blueprint::builtin();
+        assert!(idea.stop_idea(&mut kept, &bp, "3"));
+        save_runs(&tasks_root, "stopped", &[idea]);
+        save_runs(&tasks_root, "stopped", &kept);
+        let tasks = [task("orphan", 1, false), task("stopped", 1, false)];
+        let (state, _) = FactoryState::load(data.path(), &tasks);
+        let mut ids: Vec<&str> = state.runs.keys().map(String::as_str).collect();
+        ids.sort();
+        assert_eq!(ids, ["idea", "stopped", "stopped-item-01", "stopped-item-02"]);
+        // Nothing of the orphans can start.
+        let runs: Vec<&Run> = state.runs.values().map(|l| &l.run).collect();
+        assert!(queue_next(&runs, 3).is_empty());
+        // On the board, which reads every file, the idea is what waits.
+        let mut all = vec![waiting];
+        all.extend(items);
+        let refs: Vec<&Run> = all.iter().collect();
+        assert_eq!(chain_current(&refs, refs.last().unwrap()).id, "idea");
+        assert!(!chain_member_kept(&all[1], &all));
+        // A split that failed to save removes what it wrote.
+        let dir = tempfile::tempdir().unwrap();
+        save_chain_items(dir.path(), &bp, &all[1..]).unwrap();
+        let ids: Vec<String> = all[1..].iter().map(|r| r.id.clone()).collect();
+        remove_chain_items(dir.path(), &ids);
+        assert!(::factory::load_runs(dir.path()).is_empty());
+        assert!(!dir.path().join("idea-item-01").exists());
+    }
+
+    #[test]
+    fn a_half_saved_transition_is_repaired_on_load() {
+        let data = tempfile::tempdir().unwrap();
+        let tasks_root = data.path().join("tasks");
+        // Item 1 saved Completed, item 2 never saved as queued.
+        let (idea, mut items) = split_chain(3);
+        items[0].state = RunState::Completed;
+        save_runs(&tasks_root, "release", &[idea]);
+        save_runs(&tasks_root, "release", &items);
+        // Every item saved Completed, the idea never saved as built.
+        let (mut built, mut done) = split_chain(2);
+        built.id = "built".into();
+        for item in &mut done {
+            item.parent = Some("built".into());
+            item.id = item.id.replace("idea", "built");
+            item.state = RunState::Completed;
+        }
+        save_runs(&tasks_root, "built", &[built]);
+        save_runs(&tasks_root, "built", &done);
+        let tasks = [task("release", 1, false), task("built", 1, false)];
+        let (state, _) = FactoryState::load(data.path(), &tasks);
+        assert!(matches!(
+            state.runs["idea-item-02"].run.state,
+            RunState::Queued { .. }
+        ));
+        assert_eq!(state.runs["idea-item-03"].run.state, RunState::Held { on: 2 });
+        assert_eq!(state.runs["idea"].run.state, RunState::Split { items: 3 });
+        assert_eq!(state.runs["built"].run.state, RunState::Completed);
+        // The repairs were saved.
+        let on_disk = ::factory::load_runs(&::factory::runs_dir(&tasks_root, "release"));
+        let item2 = on_disk.iter().find(|r| r.id == "idea-item-02").unwrap();
+        assert!(matches!(item2.state, RunState::Queued { .. }));
+        let on_disk = ::factory::load_runs(&::factory::runs_dir(&tasks_root, "built"));
+        let idea = on_disk.iter().find(|r| r.id == "built").unwrap();
+        assert_eq!(idea.state, RunState::Completed);
+        // A chain saved whole needs nothing.
+        let (mut idea, mut items) = split_chain(2);
+        assert!(!repair_chain(&mut idea, &mut items, "3"));
+    }
+
+    #[test]
+    fn a_building_chain_refuses_the_push_button() {
+        let (mut idea, mut items) = split_chain(2);
+        let refs = |idea: &Run, items: &[Run]| -> Vec<Run> {
+            std::iter::once(idea.clone()).chain(items.iter().cloned()).collect()
+        };
+        let building = |runs: &[Run]| {
+            let refs: Vec<&Run> = runs.iter().collect();
+            chain_building(&refs, "t1")
+        };
+        assert!(building(&refs(&idea, &items)));
+        assert!(!building(&refs(&idea, &items)[1..]), "no idea, no chain");
+        // Another task's chain does not hold this one's button.
+        let other: Vec<Run> = refs(&idea, &items);
+        let other_refs: Vec<&Run> = other.iter().collect();
+        assert!(!chain_building(&other_refs, "t2"));
+        // Built, or stopped: the button is the owner's again.
+        for item in &mut items {
+            item.state = RunState::Completed;
+        }
+        assert!(!building(&refs(&idea, &items)));
+        let bp = Blueprint::builtin();
+        let (mut stopped, mut rest) = split_chain(2);
+        assert!(stopped.stop_idea(&mut rest, &bp, "3"));
+        assert!(!building(&refs(&stopped, &rest)));
+        idea.state = RunState::Completed;
+        assert!(!building(&refs(&idea, &items)));
+        assert_eq!(
+            CHAIN_PUSH_NOTE,
+            "the factory pushes this task's branches while it builds its stack"
+        );
     }
 }

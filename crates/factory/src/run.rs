@@ -97,6 +97,11 @@ pub struct Run {
     /// For an item run, the idea's request (its `idea` input).
     #[serde(default)]
     pub idea_request: Option<String>,
+    /// For an item run, the branch its changes sit on (its `base` input):
+    /// the item below's branch, or the default branch for item 1. Set by
+    /// the app, which knows the branches.
+    #[serde(default)]
+    pub base: Option<String>,
 }
 
 /// Why a running stage stopped with no result, which names what to check.
@@ -233,6 +238,7 @@ impl Run {
             item: None,
             inherited: BTreeMap::new(),
             idea_request: None,
+            base: None,
         };
         let step = run.begin(bp, &bp.start.clone(), now);
         (run, step)
@@ -444,6 +450,9 @@ impl Run {
             inputs.insert("item".to_string(), self.request.clone());
             let idea = self.idea_request.clone().unwrap_or_else(none);
             inputs.insert("idea".to_string(), idea);
+        }
+        if let Some(base) = &self.base {
+            inputs.insert("base".to_string(), base.clone());
         }
         if let Some(note) = self.pending_note.take() {
             inputs.insert("note".to_string(), note);
@@ -815,6 +824,7 @@ impl Run {
                 item: Some(k),
                 inherited: inherited.clone(),
                 idea_request: Some(self.request.clone()),
+                base: None,
             })
             .collect::<Vec<_>>();
         self.paused = false;
@@ -1152,6 +1162,12 @@ impl Run {
         );
         self.fail(&stage_name, reason.to_string())
     }
+}
+
+/// The branch item `k` (1-based) of an idea on `task_branch` works on:
+/// `<task branch>-<k>`.
+pub fn item_branch(task_branch: &str, k: u32) -> String {
+    format!("{task_branch}-{k}")
 }
 
 /// The run to queue now that item `finished` of idea `idea` (its run id)
@@ -2609,6 +2625,24 @@ mod tests {
         let (plain, _) = Run::start("p", "t1", "x", &bp, BTreeMap::new(), T);
         let inputs = &plain.current().unwrap().inputs;
         assert!(!inputs.contains_key("item") && !inputs.contains_key("idea"));
+    }
+
+    #[test]
+    fn an_items_base_is_one_of_its_inputs() {
+        let (bp, _, mut items) = split_into(2);
+        items[0].base = Some("feat/x-1".into());
+        items[0].start_queued(&bp, T);
+        assert_eq!(items[0].current().unwrap().inputs["base"], "feat/x-1");
+        // No base, no input: the review diffs against the default branch.
+        items[1].state = RunState::Queued { since: T.into() };
+        items[1].start_queued(&bp, T);
+        assert!(!items[1].current().unwrap().inputs.contains_key("base"));
+    }
+
+    #[test]
+    fn item_branches_are_numbered_after_the_task_branch() {
+        assert_eq!(item_branch("feat/big-idea", 1), "feat/big-idea-1");
+        assert_eq!(item_branch("feat/big-idea", 12), "feat/big-idea-12");
     }
 
     /// Ideas "r1" (`na` items) and "b" (`nb` items), split, with all

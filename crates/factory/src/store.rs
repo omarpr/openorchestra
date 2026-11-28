@@ -227,6 +227,7 @@ mod tests {
             item: None,
             inherited: Default::default(),
             idea_request: None,
+            base: None,
         }
     }
 
