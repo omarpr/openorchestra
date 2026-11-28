@@ -108,6 +108,7 @@
 - The plan's approval card: numbered items, a coverage table, uncovered requirements in the warning colour.
 - Restack: `pub(crate) fn restack_plan(items: &[ItemBranch]) -> Vec<RestackStep>` (pure: which items to rebase onto what, in order; a merged PR below → onto the default branch and `edit_pr_base`); the button only when no item is Running (tooltip otherwise); runs the steps off-thread, stops at the first conflict with a note naming the files, returns the worktree to the current item's branch.
 - Workflows editor: `Split into items starting at` picker on agent stages; `Sync with base` in the Job picker.
+- New Task step 2: a split stage's "Ask me before moving on" tick shows checked and disabled (plan's approval is locked on); `start_factory_run` forces `approvals[split stage] = true`. Test `split_stage_approval_is_locked_on`.
 - [ ] Tests: `idea_rows_list_items_in_order`, `queued_group_shows_place_in_line`, `coverage_rows_flag_uncovered`, `restack_plan_orders_and_retargets_merged`, `restack_stops_clean_at_a_conflict` (Review Focus 5, temp repos). App checks. Commit `feat(app): ideas, plans and Restack in the Factory view`.
 
 ### Task 8: Live check (controller-only, with the owner)
