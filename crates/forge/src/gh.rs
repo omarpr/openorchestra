@@ -524,4 +524,19 @@ impl<R: CommandRunner> Forge for GhCli<R> {
             ),
         })
     }
+
+    fn edit_pr_base(&self, repo_dir: &Path, pr_url: &str, base: &str) -> Result<(), ForgeError> {
+        self.ensure_available()?;
+        let out = self.run_gh(repo_dir, &["pr", "edit", "--base", base, "--", pr_url])?;
+        if out.success() {
+            return Ok(());
+        }
+        Err(ForgeError::CommandFailed {
+            message: format!(
+                "gh pr edit failed ({}): {}",
+                os_compat::process::exit_text(out.status),
+                out.stderr.trim()
+            ),
+        })
+    }
 }

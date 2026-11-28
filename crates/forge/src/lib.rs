@@ -138,6 +138,11 @@ pub trait Forge: Send + Sync {
     fn mark_ready(&self, _repo_dir: &Path, _pr_url: &str) -> Result<(), ForgeError> {
         Err(ForgeError::Unavailable)
     }
+
+    /// Point the PR at `pr_url` at a different base branch.
+    fn edit_pr_base(&self, _repo_dir: &Path, _pr_url: &str, _base: &str) -> Result<(), ForgeError> {
+        Err(ForgeError::Unavailable)
+    }
 }
 
 /// A PR's head commit with the state of every check reported on it.

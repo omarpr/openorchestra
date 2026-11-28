@@ -8,7 +8,8 @@ use std::process::Command;
 
 use worktrees::{
     create_task, read_task_brief, write_task_brief, Change, CreateRequest, CreateTaskMember,
-    CreateTaskRequest, GitWorktrees, Manager, Registry, SystemRunner, TaskStore,
+    CreateTaskRequest, GitError, GitWorktrees, Manager, RebaseOutcome, Registry, SystemRunner,
+    TaskStore,
 };
 
 /// Run git for test setup, asserting success.
@@ -851,5 +852,186 @@ fn git_errors_name_the_exit_code_in_words() {
     assert_eq!(
         failed(None).to_string(),
         "git push failed (stopped by a signal): rejected"
+    );
+}
+
+// ---- stacked branches and rebase ---------------------------------------------
+
+/// A repo whose commits work whatever the user's global git config says.
+fn init_stack_repo(root: &Path) {
+    init_repo(root);
+    git(root, &["config", "commit.gpgsign", "false"]);
+}
+
+fn commit_file(dir: &Path, name: &str, body: &str, msg: &str) {
+    fs::write(dir.join(name), body).unwrap();
+    git(dir, &["add", name]);
+    git(dir, &["commit", "-m", msg]);
+}
+
+#[test]
+fn branch_from_creates_and_switches() {
+    let repo = tempfile::tempdir().unwrap();
+    init_stack_repo(repo.path());
+    let wt = GitWorktrees::new(SystemRunner);
+
+    wt.branch_from(repo.path(), "feat/x-1", "main").unwrap();
+    assert_eq!(wt.current_branch(repo.path()).unwrap(), "feat/x-1");
+
+    // Already contains `main`'s head, so it is accepted and kept as it is.
+    commit_file(repo.path(), "a.txt", "a\n", "a");
+    let tip = git_out(repo.path(), &["rev-parse", "HEAD"]);
+    git(repo.path(), &["switch", "main"]);
+    wt.branch_from(repo.path(), "feat/x-1", "main").unwrap();
+    assert_eq!(wt.current_branch(repo.path()).unwrap(), "feat/x-1");
+    assert_eq!(git_out(repo.path(), &["rev-parse", "HEAD"]), tip);
+}
+
+#[test]
+fn branch_from_refuses_an_unrelated_existing_branch() {
+    let repo = tempfile::tempdir().unwrap();
+    init_stack_repo(repo.path());
+    let wt = GitWorktrees::new(SystemRunner);
+
+    // `other` forks from the base; `main` then moves on, so `other` lacks it.
+    git(repo.path(), &["switch", "-c", "other"]);
+    commit_file(repo.path(), "o.txt", "o\n", "o");
+    git(repo.path(), &["switch", "main"]);
+    commit_file(repo.path(), "m.txt", "m\n", "m");
+
+    let err = wt.branch_from(repo.path(), "other", "main").unwrap_err();
+    match err {
+        GitError::Failed { stderr, .. } => assert_eq!(
+            stderr,
+            "branch \u{2018}other\u{2019} already exists and is not based on \u{2018}main\u{2019}"
+        ),
+        other => panic!("expected Failed, got {other:?}"),
+    }
+    // The worktree stays where it was.
+    assert_eq!(wt.current_branch(repo.path()).unwrap(), "main");
+}
+
+#[test]
+fn is_clean_counts_untracked_files() {
+    let repo = tempfile::tempdir().unwrap();
+    init_stack_repo(repo.path());
+    let wt = GitWorktrees::new(SystemRunner);
+    assert!(wt.is_clean(repo.path()).unwrap());
+    fs::write(repo.path().join("new.txt"), "x").unwrap();
+    assert!(!wt.is_clean(repo.path()).unwrap());
+}
+
+#[test]
+fn rebase_onto_up_to_date() {
+    let repo = tempfile::tempdir().unwrap();
+    init_stack_repo(repo.path());
+    let wt = GitWorktrees::new(SystemRunner);
+    wt.branch_from(repo.path(), "feat/x-1", "main").unwrap();
+    commit_file(repo.path(), "a.txt", "a\n", "a");
+    let tip = git_out(repo.path(), &["rev-parse", "HEAD"]);
+
+    assert_eq!(
+        wt.rebase_onto(repo.path(), "main").unwrap(),
+        RebaseOutcome::UpToDate
+    );
+    assert_eq!(git_out(repo.path(), &["rev-parse", "HEAD"]), tip);
+}
+
+#[test]
+fn rebase_onto_moves_the_branch_when_base_advanced() {
+    let repo = tempfile::tempdir().unwrap();
+    init_stack_repo(repo.path());
+    let wt = GitWorktrees::new(SystemRunner);
+    wt.branch_from(repo.path(), "feat/x-1", "main").unwrap();
+    commit_file(repo.path(), "a.txt", "a\n", "a");
+    git(repo.path(), &["switch", "main"]);
+    commit_file(repo.path(), "m.txt", "m\n", "m");
+    git(repo.path(), &["switch", "feat/x-1"]);
+
+    assert_eq!(
+        wt.rebase_onto(repo.path(), "main").unwrap(),
+        RebaseOutcome::Rebased
+    );
+    assert!(repo.path().join("m.txt").exists() && repo.path().join("a.txt").exists());
+}
+
+#[test]
+fn rebase_onto_reports_conflicts_and_aborts() {
+    let repo = tempfile::tempdir().unwrap();
+    init_stack_repo(repo.path());
+    let wt = GitWorktrees::new(SystemRunner);
+    wt.branch_from(repo.path(), "feat/x-1", "main").unwrap();
+    commit_file(repo.path(), "README.md", "mine\n", "mine");
+    let tip = git_out(repo.path(), &["rev-parse", "HEAD"]);
+    git(repo.path(), &["switch", "main"]);
+    commit_file(repo.path(), "README.md", "theirs\n", "theirs");
+    git(repo.path(), &["switch", "feat/x-1"]);
+
+    assert_eq!(
+        wt.rebase_onto(repo.path(), "main").unwrap(),
+        RebaseOutcome::Conflict {
+            files: vec!["README.md".to_string()]
+        }
+    );
+    let git_dir = repo.path().join(".git");
+    assert!(!git_dir.join("rebase-merge").exists());
+    assert!(!git_dir.join("rebase-apply").exists());
+    assert!(wt.is_clean(repo.path()).unwrap());
+    assert_eq!(wt.current_branch(repo.path()).unwrap(), "feat/x-1");
+    assert_eq!(git_out(repo.path(), &["rev-parse", "HEAD"]), tip);
+}
+
+#[test]
+fn fetch_switch_and_force_push_with_lease_work_against_a_remote() {
+    let remote = tempfile::tempdir().unwrap();
+    git(remote.path(), &["init", "--bare", "-b", "main"]);
+    let repo = tempfile::tempdir().unwrap();
+    init_stack_repo(repo.path());
+    let url = remote.path().to_string_lossy().into_owned();
+    git(repo.path(), &["remote", "add", "origin", &url]);
+    let wt = GitWorktrees::new(SystemRunner);
+
+    wt.branch_from(repo.path(), "feat/x-1", "main").unwrap();
+    commit_file(repo.path(), "a.txt", "a\n", "a");
+    wt.push_force_with_lease(repo.path(), "origin", "feat/x-1")
+        .unwrap();
+    wt.fetch(repo.path(), "origin").unwrap();
+    wt.switch(repo.path(), "main").unwrap();
+    assert_eq!(wt.current_branch(repo.path()).unwrap(), "main");
+    assert!(git_out(remote.path(), &["branch", "--list", "feat/x-1"]).contains("feat/x-1"));
+}
+
+#[test]
+fn force_push_with_lease_refuses_to_overwrite_unseen_commits() {
+    let remote = tempfile::tempdir().unwrap();
+    git(remote.path(), &["init", "--bare", "-b", "main"]);
+    let url = remote.path().to_string_lossy().into_owned();
+    let first = tempfile::tempdir().unwrap();
+    init_stack_repo(first.path());
+    git(first.path(), &["remote", "add", "origin", &url]);
+    let wt = GitWorktrees::new(SystemRunner);
+
+    wt.branch_from(first.path(), "b", "main").unwrap();
+    commit_file(first.path(), "a.txt", "a\n", "a");
+    wt.push_force_with_lease(first.path(), "origin", "b")
+        .unwrap();
+
+    // Someone else advances `b` on the remote.
+    let second_dir = tempfile::tempdir().unwrap();
+    let second = second_dir.path().join("clone");
+    git(second_dir.path(), &["clone", &url, "clone"]);
+    git(&second, &["config", "commit.gpgsign", "false"]);
+    git(&second, &["switch", "b"]);
+    commit_file(&second, "c.txt", "c\n", "c");
+    git(&second, &["push", "origin", "b"]);
+    let theirs = git_out(&second, &["rev-parse", "HEAD"]);
+
+    // The first clone has not fetched; it rewrites `b` and tries to push.
+    git(first.path(), &["commit", "--amend", "-m", "a rewritten"]);
+    let err = wt.push_force_with_lease(first.path(), "origin", "b");
+    assert!(err.is_err(), "the lease must refuse: {err:?}");
+    assert_eq!(
+        git_out(remote.path(), &["rev-parse", "refs/heads/b"]),
+        theirs
     );
 }

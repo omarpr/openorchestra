@@ -682,3 +682,27 @@ fn head_checks_read_whether_the_pr_merges() {
     assert_eq!(read(view(r#","mergeable":"""#)), None);
     assert_eq!(read(view(r#","mergeable":null"#)), None);
 }
+
+#[test]
+fn edit_pr_base_passes_the_url_after_the_separator() {
+    let gh = GhCli::with_runner(FakeRunner::new(true).ok(
+        "pr edit --base feat/idea-1 -- https://github.com/o/r/pull/128",
+        0,
+        "",
+        "",
+    ));
+    gh.edit_pr_base(repo(), PR_URL, "feat/idea-1").unwrap();
+
+    let failing = GhCli::with_runner(FakeRunner::new(true).ok(
+        "pr edit --base main -- https://github.com/o/r/pull/128",
+        1,
+        "",
+        "no such branch\n",
+    ));
+    match failing.edit_pr_base(repo(), PR_URL, "main") {
+        Err(ForgeError::CommandFailed { message }) => {
+            assert!(message.contains("no such branch"), "{message}")
+        }
+        other => panic!("expected CommandFailed, got {other:?}"),
+    }
+}

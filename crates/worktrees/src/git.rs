@@ -32,6 +32,18 @@ pub fn is_safe_ref(r: &str) -> bool {
     !r.is_empty() && !r.starts_with('-')
 }
 
+/// How [`GitWorktrees::rebase_onto`] ended.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum RebaseOutcome {
+    /// The base was already in the branch's history; nothing ran.
+    UpToDate,
+    /// The branch was replayed onto the base.
+    Rebased,
+    /// The replay stopped on conflicts in these files, and was aborted: the
+    /// worktree is back where it started.
+    Conflict { files: Vec<String> },
+}
+
 /// Aggregate git status for a worktree card.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub struct GitStatus {
@@ -591,6 +603,121 @@ impl<R: CommandRunner> GitWorktrees<R> {
             None => self.git_ok(worktree, &["push"])?,
         };
         Ok(out.stderr.trim().to_string())
+    }
+
+    /// Refuse a name that git would read as an option; git never ran.
+    fn safe_ref<'a>(&self, r: &'a str, what: &str) -> Result<&'a str, GitError> {
+        if is_safe_ref(r) {
+            Ok(r)
+        } else {
+            Err(GitError::Spawn(format!(
+                "refusing to use {what} named {r:?}"
+            )))
+        }
+    }
+
+    /// Whether `ancestor` is an ancestor of, or equal to, `descendant`.
+    fn is_ancestor(&self, dir: &Path, ancestor: &str, descendant: &str) -> Result<bool, GitError> {
+        match self.git_ro(dir, &["merge-base", "--is-ancestor", ancestor, descendant]) {
+            Ok(_) => Ok(true),
+            Err(GitError::Failed { code: Some(1), .. }) => Ok(false),
+            Err(e) => Err(e),
+        }
+    }
+
+    /// Create `new` at `from` and switch to it. An existing `new` is accepted
+    /// only when it already contains `from`'s head (it is then switched to,
+    /// untouched); otherwise the worktree stays where it is.
+    pub fn branch_from(&self, dir: &Path, new: &str, from: &str) -> Result<(), GitError> {
+        self.safe_ref(new, "a branch")?;
+        self.safe_ref(from, "a base")?;
+        let full = format!("refs/heads/{new}");
+        let exists = self
+            .git_ro(dir, &["rev-parse", "--verify", "--quiet", &full])
+            .is_ok();
+        if !exists {
+            self.git_ok(dir, &["switch", "-c", new, from])?;
+            return Ok(());
+        }
+        if !self.is_ancestor(dir, from, &full)? {
+            return Err(GitError::Failed {
+                command: format!("switch {new}"),
+                code: Some(1),
+                stderr: format!(
+                    "branch \u{2018}{new}\u{2019} already exists and is not based on \u{2018}{from}\u{2019}"
+                ),
+            });
+        }
+        self.git_ok(dir, &["switch", new])?;
+        Ok(())
+    }
+
+    /// Switch the worktree to the existing branch `branch`.
+    pub fn switch(&self, dir: &Path, branch: &str) -> Result<(), GitError> {
+        self.safe_ref(branch, "a branch")?;
+        self.git_ok(dir, &["switch", branch])?;
+        Ok(())
+    }
+
+    /// Whether the worktree has nothing to commit; untracked files count.
+    pub fn is_clean(&self, dir: &Path) -> Result<bool, GitError> {
+        let out = self.git_ro(dir, &["status", "--porcelain"])?;
+        Ok(out.stdout.trim().is_empty())
+    }
+
+    /// Replay the current branch onto `onto`. On conflicts, the files with
+    /// unmerged entries are collected, the rebase is aborted, and they are
+    /// returned; any other failure is an error.
+    pub fn rebase_onto(&self, dir: &Path, onto: &str) -> Result<RebaseOutcome, GitError> {
+        self.safe_ref(onto, "a base")?;
+        if self.is_ancestor(dir, onto, "HEAD")? {
+            return Ok(RebaseOutcome::UpToDate);
+        }
+        match self.git_ok(dir, &["rebase", onto]) {
+            Ok(_) => Ok(RebaseOutcome::Rebased),
+            Err(e) => {
+                let files: Vec<String> = self
+                    .git_ro(dir, &["diff", "--name-only", "--diff-filter=U"])
+                    .map(|o| {
+                        o.stdout
+                            .lines()
+                            .filter(|l| !l.is_empty())
+                            .map(str::to_string)
+                            .collect()
+                    })
+                    .unwrap_or_default();
+                // Nothing to abort when the rebase never started (a dirty
+                // tree, say); the original error is what matters then.
+                let aborted = self.git_ok(dir, &["rebase", "--abort"]);
+                if files.is_empty() {
+                    return Err(e);
+                }
+                aborted?;
+                Ok(RebaseOutcome::Conflict { files })
+            }
+        }
+    }
+
+    /// `git push --force-with-lease -- <remote> <branch>`. Only the app calls
+    /// this, and only for factory item branches.
+    pub fn push_force_with_lease(
+        &self,
+        dir: &Path,
+        remote: &str,
+        branch: &str,
+    ) -> Result<(), GitError> {
+        self.safe_ref(remote, "a remote")?;
+        self.safe_ref(branch, "a branch")?;
+        let refspec = format!("refs/heads/{branch}:refs/heads/{branch}");
+        self.git_ok(dir, &["push", "--force-with-lease", "--", remote, &refspec])?;
+        Ok(())
+    }
+
+    /// `git fetch -- <remote>`.
+    pub fn fetch(&self, dir: &Path, remote: &str) -> Result<(), GitError> {
+        self.safe_ref(remote, "a remote")?;
+        self.git_ok(dir, &["fetch", "--", remote])?;
+        Ok(())
     }
 
     /// Diff the worktree against `merge-base(base_ref, HEAD)` (§6.1 D10).
