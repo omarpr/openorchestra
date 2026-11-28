@@ -605,6 +605,53 @@ pub(crate) fn take_submit_approvals(
     Some(std::mem::take(approvals))
 }
 
+/// The New Task dialog's screens: a factory run asks for its workflow
+/// (and its approval ticks) on a second one; a plain task has one.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub(crate) enum NewTaskStep {
+    /// Name, brief, branch, projects and "Run as factory".
+    #[default]
+    Details,
+    /// The workflow picker and the approval ticks.
+    Workflow,
+}
+
+/// What New Task's primary button (and Enter) does.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum NewTaskPrimary {
+    /// Create the task (and start its run, when a factory run).
+    Create,
+    /// Go on to the workflow step.
+    Next,
+}
+
+/// The step New Task draws: the workflow step only while a factory run
+/// (`factory`: ticked and offered) is on.
+pub(crate) fn shown_new_task_step(step: NewTaskStep, factory: bool) -> NewTaskStep {
+    if factory { step } else { NewTaskStep::Details }
+}
+
+/// What the primary button does on `step`: **Next** on the first step of
+/// a factory run, **Create** otherwise.
+pub(crate) fn new_task_primary(step: NewTaskStep, factory: bool) -> NewTaskPrimary {
+    match shown_new_task_step(step, factory) {
+        NewTaskStep::Details if factory => NewTaskPrimary::Next,
+        _ => NewTaskPrimary::Create,
+    }
+}
+
+/// The step after **Next**: the workflow step, unless something stopped
+/// it (a missing name or brief, a refused run), which keeps the first.
+pub(crate) fn new_task_step_after_next(step: NewTaskStep, stopped: bool) -> NewTaskStep {
+    if stopped { step } else { NewTaskStep::Workflow }
+}
+
+/// The step after **Back**, or after a Create stopped by a field of the
+/// first step (the name, the brief): the first, everything typed kept.
+pub(crate) fn new_task_step_back(_: NewTaskStep) -> NewTaskStep {
+    NewTaskStep::Details
+}
+
 /// Whether New Task offers "Run as factory": one project, and a default
 /// agent the factory can drive with its own launch command.
 pub(crate) fn factory_offered(projects: usize, kind: Option<&AgentKind>, overridden: bool) -> bool {
@@ -3286,6 +3333,29 @@ mod tests {
                 ("implement".to_string(), false)
             ]
         );
+    }
+
+    #[test]
+    fn new_task_says_next_on_a_factory_runs_first_step_only() {
+        use NewTaskPrimary::{Create, Next};
+        use NewTaskStep::{Details, Workflow};
+        assert_eq!(new_task_primary(Details, true), Next);
+        assert_eq!(new_task_primary(Workflow, true), Create);
+        // A plain task keeps one screen.
+        assert_eq!(new_task_primary(Details, false), Create);
+        assert_eq!(new_task_primary(Workflow, false), Create);
+        assert_eq!(shown_new_task_step(Workflow, false), Details);
+        assert_eq!(shown_new_task_step(Workflow, true), Workflow);
+    }
+
+    #[test]
+    fn next_goes_on_unless_stopped_and_back_returns() {
+        use NewTaskStep::{Details, Workflow};
+        assert_eq!(new_task_step_after_next(Details, false), Workflow);
+        assert_eq!(new_task_step_after_next(Details, true), Details);
+        assert_eq!(new_task_step_back(Workflow), Details);
+        assert_eq!(new_task_step_back(Details), Details);
+        assert_eq!(NewTaskStep::default(), Details);
     }
 
     #[test]

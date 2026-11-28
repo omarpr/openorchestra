@@ -803,10 +803,16 @@ fn panel_input(
     }
     let input = input.min_h(px(0.0)).max_h(px(MULTI_MAX_H)).py(px(6.0));
     if takes_lines(field) {
-        input
-    } else {
-        input.role(gpui::Role::TextInput)
+        return input;
     }
+    // One line that wraps: Tab moves on to the next box, as in a one-line
+    // box, instead of the editor's indenting.
+    input
+        .role(gpui::Role::TextInput)
+        .capture_action(|_: &editor::actions::Tab, window, cx| {
+            cx.stop_propagation();
+            window.focus_next(cx);
+        })
 }
 
 /// One of the side panel's buttons (`+ Input`, `Delete stage`), at its

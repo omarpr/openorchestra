@@ -147,6 +147,7 @@ impl HarnessWorkspace {
             workflow,
             factory_refusal: None,
             approvals: std::collections::BTreeMap::new(),
+            step: Default::default(),
         });
         self.edit = None;
         self.menu = None;
@@ -184,6 +185,7 @@ impl HarnessWorkspace {
         dialog.factory = !dialog.factory;
         dialog.factory_brief_required = false;
         dialog.factory_refusal = None;
+        dialog.step = crate::workspace::factory::new_task_step_back(dialog.step);
         self.preset_new_task_approvals();
         cx.notify();
     }
@@ -255,7 +257,63 @@ impl HarnessWorkspace {
         }
     }
 
+    /// The dialog's primary button, or Enter: **Next** on a factory run's
+    /// first step, **Create** otherwise.
     pub(crate) fn submit_new_task(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        use crate::workspace::factory::{NewTaskPrimary, new_task_primary};
+        let factory = self.new_task_factory_offered() && self.new_task.as_ref().is_some_and(|d| d.factory);
+        let Some(step) = self.new_task.as_ref().map(|d| d.step) else {
+            return;
+        };
+        match new_task_primary(step, factory) {
+            NewTaskPrimary::Next => self.new_task_next(window, cx),
+            NewTaskPrimary::Create => self.create_new_task(window, cx),
+        }
+    }
+
+    /// **Back** on the workflow step: the first step again, everything
+    /// typed kept.
+    pub(crate) fn new_task_back(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(dialog) = self.new_task.as_mut() else {
+            return;
+        };
+        dialog.step = crate::workspace::factory::new_task_step_back(dialog.step);
+        window.focus(&dialog.name.focus_handle(cx), cx);
+        cx.notify();
+    }
+
+    /// **Next** on a factory run's first step: on to the workflow step,
+    /// unless the name or the brief is missing or the chosen workflow could
+    /// not start (its note shown, the first step kept).
+    fn new_task_next(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let refusal = self
+            .new_task
+            .as_ref()
+            .and_then(|dialog| self.new_task_factory_refusal(&dialog.workflow));
+        let Some(dialog) = self.new_task.as_mut() else {
+            return;
+        };
+        let name_missing = dialog.name.read(cx).text(cx).trim().is_empty();
+        let brief_missing = dialog.brief.read(cx).text(cx).trim().is_empty();
+        if name_missing {
+            dialog.name_required = true;
+            window.focus(&dialog.name.focus_handle(cx), cx);
+        } else if brief_missing {
+            dialog.factory_brief_required = true;
+            window.focus(&dialog.brief.focus_handle(cx), cx);
+        }
+        dialog.factory_refusal = refusal;
+        let stopped = name_missing || brief_missing || dialog.factory_refusal.is_some();
+        dialog.step = crate::workspace::factory::new_task_step_after_next(dialog.step, stopped);
+        if !stopped {
+            // The card itself, so Enter reaches its Create.
+            dialog.focus.focus(window, cx);
+        }
+        cx.notify();
+    }
+
+    /// **Create**: the task, and its factory run when one is on.
+    fn create_new_task(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         // A box ticked and then hidden (a second project added) does not count.
         let offered = self.new_task_factory_offered();
         // A factory run that could not start refuses the submit, so nothing
@@ -273,6 +331,7 @@ impl HarnessWorkspace {
         let worktree_for = dialog.worktree_for.clone();
         if name.is_empty() {
             dialog.name_required = true;
+            dialog.step = crate::workspace::factory::new_task_step_back(dialog.step);
             window.focus(&dialog.name.focus_handle(cx), cx);
             cx.notify();
             return;
@@ -292,6 +351,7 @@ impl HarnessWorkspace {
             &mut dialog.approvals,
         ) else {
             dialog.factory_brief_required = true;
+            dialog.step = crate::workspace::factory::new_task_step_back(dialog.step);
             window.focus(&dialog.brief.focus_handle(cx), cx);
             cx.notify();
             return;

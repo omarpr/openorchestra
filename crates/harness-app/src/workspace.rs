@@ -460,6 +460,8 @@ struct NewTaskDialog {
     /// chosen workflow whenever "Run as factory" is on or another workflow is
     /// picked; empty while it is off.
     approvals: std::collections::BTreeMap<String, bool>,
+    /// The screen shown: a factory run picks its workflow on a second one.
+    step: factory::NewTaskStep,
 }
 
 /// Steps in the post-create "start agents" guide for multi-member tasks.

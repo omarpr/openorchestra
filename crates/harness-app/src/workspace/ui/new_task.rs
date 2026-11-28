@@ -3,6 +3,7 @@
 
 use super::super::*;
 use super::{modal_button, modal_control, toggled};
+use crate::workspace::factory::{NewTaskPrimary, NewTaskStep, new_task_primary, shown_new_task_step};
 
 impl HarnessWorkspace {
     /// Push `feat/{slug}` into the branch field placeholder when the name changes.
@@ -56,6 +57,9 @@ impl HarnessWorkspace {
             .factory_refusal
             .clone()
             .filter(|_| factory_offered && factory_on);
+        let factory = factory_offered && factory_on;
+        let step = shown_new_task_step(dialog.step, factory);
+        let primary = new_task_primary(dialog.step, factory);
 
         let field_label = |label: &str| {
             div()
@@ -120,160 +124,152 @@ impl HarnessWorkspace {
                                         })),
                                 ),
                         ),
-                )
-                .child(
-                    div()
-                        .flex()
-                        .flex_col()
-                        .gap_1()
-                        .child(field_label("Name"))
-                        .child(dialog_input(task_input("Name", &dialog.name, false, name_error, hx, cx)))
-                        .when_some(name_error, |d, error| {
-                            d.child(
-                                div()
-                                    .id("new-task-name-error")
-                                    .role(gpui::Role::Alert)
-                                    .aria_label(error)
-                                    .text_xs()
-                                    .text_color(hx.red)
-                                    .child(error),
-                            )
-                        }),
-                )
-                .child(
-                    div()
-                        .flex()
-                        .flex_col()
-                        .gap_1()
-                        // A factory run needs its request in the brief.
-                        .child(field_label(if is_worktree && !(factory_offered && factory_on) {
-                            "Brief (optional)"
-                        } else {
-                            "Brief"
-                        }))
-                        .child(dialog_box(task_input("Brief", &dialog.brief, true, brief_error, hx, cx)))
-                        .when_some(brief_error, |d, error| {
-                            d.child(
-                                div()
-                                    .id("new-task-brief-error")
-                                    .role(gpui::Role::Alert)
-                                    .aria_label(error)
-                                    .text_xs()
-                                    .text_color(hx.red)
-                                    .child(error),
-                            )
-                        })
-                        .child(div().text_xs().text_color(hx.tx2).child(
-                            if is_worktree {
-                                "Given to the agent as its starting prompt."
-                            } else {
-                                "Shared with every agent as the starting prompt."
-                            },
-                        )),
-                )
-                .when(factory_offered, |d| {
-                    d.child(render_factory_checkbox(factory_on, hx, cx))
-                })
-                .when(factory_offered && factory_on, |d| {
-                    d.child(self.render_new_task_workflows(hx, cx))
-                        .child(self.render_new_task_approvals(hx, cx))
-                })
-                .when_some(factory_refusal, |d, refusal| {
-                    d.child(
+                );
+        let card = if step == NewTaskStep::Workflow {
+            card.child(self.render_new_task_summary(hx, cx))
+                .child(self.render_new_task_workflows(hx, cx))
+                .child(self.render_new_task_approvals(hx, cx))
+                .when_some(factory_refusal, |d, refusal| d.child(refusal_note(refusal, hx)))
+        } else {
+            card
+                    .child(
                         div()
-                            .id("new-task-factory-error")
-                            .role(gpui::Role::Alert)
-                            .aria_label(refusal.clone())
-                            .pl(px(28.0))
-                            .text_xs()
-                            .text_color(hx.red)
-                            .child(refusal),
+                            .flex()
+                            .flex_col()
+                            .gap_1()
+                            .child(field_label("Name"))
+                            .child(dialog_input(task_input("Name", &dialog.name, false, name_error, hx, cx)))
+                            .when_some(name_error, |d, error| {
+                                d.child(
+                                    div()
+                                        .id("new-task-name-error")
+                                        .role(gpui::Role::Alert)
+                                        .aria_label(error)
+                                        .text_xs()
+                                        .text_color(hx.red)
+                                        .child(error),
+                                )
+                            }),
                     )
-                })
-                .child(
-                    div()
-                        .flex()
-                        .flex_col()
-                        .gap_1()
-                        .child(field_label("Branch"))
-                        .child(dialog_input(task_input("Branch", &dialog.branch, false, None, hx, cx)))
-                        .child(
-                            div()
-                                .text_xs()
-                                .text_color(hx.tx2)
-                                .child("Leave empty to use the placeholder name."),
-                        ),
-                )
-                .child(match &worktree_for {
-                    // One project, fixed by where `+` was clicked: shown, not picked.
-                    Some(repo) => div()
-                        .flex()
-                        .flex_col()
-                        .gap_1()
-                        .child(field_label("Project"))
-                        .child(
-                            div()
-                                .text_sm()
-                                .font_family(hx.font_mono)
-                                .text_color(hx.tx1)
-                                .child(repo.clone()),
-                        ),
-                    None => div()
-                        .flex()
-                        .flex_col()
-                        .gap_1()
-                        .min_h_0()
-                        .child(field_label("Projects"))
-                        .child(
-                            div()
-                                .id("new-task-projects")
-                                .flex()
-                                .flex_col()
-                                .flex_shrink_0()
-                                .h(px(project_list_height(self.data.repos.len())))
-                                .overflow_y_scroll()
-                                .p_1()
-                                .rounded_md()
-                                .border_1()
-                                .border_color(hx.border)
-                                .child(self.render_new_task_members(hx, cx)),
-                        ),
-                })
+                    .child(
+                        div()
+                            .flex()
+                            .flex_col()
+                            .gap_1()
+                            // A factory run needs its request in the brief.
+                            .child(field_label(if is_worktree && !(factory_offered && factory_on) {
+                                "Brief (optional)"
+                            } else {
+                                "Brief"
+                            }))
+                            .child(dialog_box(task_input("Brief", &dialog.brief, true, brief_error, hx, cx)))
+                            .when_some(brief_error, |d, error| {
+                                d.child(
+                                    div()
+                                        .id("new-task-brief-error")
+                                        .role(gpui::Role::Alert)
+                                        .aria_label(error)
+                                        .text_xs()
+                                        .text_color(hx.red)
+                                        .child(error),
+                                )
+                            })
+                            .child(div().text_xs().text_color(hx.tx2).child(
+                                if is_worktree {
+                                    "Given to the agent as its starting prompt."
+                                } else {
+                                    "Shared with every agent as the starting prompt."
+                                },
+                            )),
+                    )
+                    .when(factory_offered, |d| {
+                        d.child(render_factory_checkbox(factory_on, hx, cx))
+                    })
+                    .when_some(factory_refusal.clone(), |d, refusal| {
+                        // Under "Run as factory": px_1 + the 16px box + gap_2.
+                        d.child(refusal_note(refusal, hx).pl(px(28.0)))
+                    })
+                    .child(
+                        div()
+                            .flex()
+                            .flex_col()
+                            .gap_1()
+                            .child(field_label("Branch"))
+                            .child(dialog_input(task_input("Branch", &dialog.branch, false, None, hx, cx)))
+                            .child(
+                                div()
+                                    .text_xs()
+                                    .text_color(hx.tx2)
+                                    .child("Leave empty to use the placeholder name."),
+                            ),
+                    )
+                    .child(match &worktree_for {
+                        // One project, fixed by where `+` was clicked: shown, not picked.
+                        Some(repo) => div()
+                            .flex()
+                            .flex_col()
+                            .gap_1()
+                            .child(field_label("Project"))
+                            .child(
+                                div()
+                                    .text_sm()
+                                    .font_family(hx.font_mono)
+                                    .text_color(hx.tx1)
+                                    .child(repo.clone()),
+                            ),
+                        None => div()
+                            .flex()
+                            .flex_col()
+                            .gap_1()
+                            .min_h_0()
+                            .child(field_label("Projects"))
+                            .child(
+                                div()
+                                    .id("new-task-projects")
+                                    .flex()
+                                    .flex_col()
+                                    .flex_shrink_0()
+                                    .h(px(project_list_height(self.data.repos.len())))
+                                    .overflow_y_scroll()
+                                    .p_1()
+                                    .rounded_md()
+                                    .border_1()
+                                    .border_color(hx.border)
+                                    .child(self.render_new_task_members(hx, cx)),
+                            ),
+                    })
+        };
+        let primary_label = match (primary, is_worktree) {
+            (NewTaskPrimary::Next, _) => "Next",
+            (NewTaskPrimary::Create, true) => "Create worktree",
+            (NewTaskPrimary::Create, false) => "Create",
+        };
+        let primary_id = match primary {
+            NewTaskPrimary::Next => "new-task-next",
+            NewTaskPrimary::Create => "new-task-create",
+        };
+        let card = card
                 .child(
                     div()
                         .flex()
                         .gap_2()
                         .mt_1()
                         .child(
-                            modal_button("new-task-cancel", "Cancel", hx)
-                                .flex_1()
-                                .flex()
-                                .items_center()
-                                .justify_center()
-                                .h(px(34.0))
-                                .rounded_md()
-                                .border_1()
-                                .border_color(hx.border2)
-                                .bg(hx.surface)
-                                .text_sm()
-                                .text_color(hx.tx0)
-                                .cursor_pointer()
-                                .hover(|d| d.border_color(hx.border).text_color(hx.tx0))
+                            dialog_secondary(modal_button("new-task-cancel", "Cancel", hx), hx)
                                 .child("Cancel")
                                 .on_click(
                                     cx.listener(|ws, _, window, cx| ws.close_new_task(window, cx)),
                                 ),
                         )
-                        .child(
-                            modal_button(
-                                "new-task-create",
-                                if is_worktree {
-                                    "Create worktree"
-                                } else {
-                                    "Create"
-                                },
-                                hx,
+                        .when(step == NewTaskStep::Workflow, |d| {
+                            d.child(
+                                dialog_secondary(modal_button("new-task-back", "Back", hx), hx)
+                                    .child("Back")
+                                    .on_click(cx.listener(|ws, _, window, cx| ws.new_task_back(window, cx))),
                             )
+                        })
+                        .child(
+                            modal_button(primary_id, primary_label, hx)
                             .flex_1()
                             .flex()
                             .items_center()
@@ -287,11 +283,7 @@ impl HarnessWorkspace {
                             .text_color(hx.accent)
                             .cursor_pointer()
                             .hover(|d| d.border_color(hx.accent).text_color(hx.accent))
-                            .child(if is_worktree {
-                                "Create worktree"
-                            } else {
-                                "Create"
-                            })
+                            .child(primary_label)
                             .on_click(cx.listener(
                                 |ws, _, window, cx| {
                                     ws.submit_new_task(window, cx);
@@ -342,9 +334,32 @@ impl HarnessWorkspace {
             .child("ⓘ")
     }
 
-    /// The "Workflow" picker under "Run as factory": one row per listed
-    /// workflow, the chosen one ticked, in the project list's row style.
-    /// Indented to line up with the label.
+    /// The workflow step's first line: the task the run is for.
+    fn render_new_task_summary(&self, hx: &HarnessTheme, cx: &App) -> impl IntoElement {
+        let name = self
+            .new_task
+            .as_ref()
+            .map(|d| d.name.read(cx).text(cx).trim().to_string())
+            .unwrap_or_default();
+        div()
+            .flex()
+            .items_center()
+            .gap_2()
+            .min_w_0()
+            .text_sm()
+            .child(div().flex_none().text_color(hx.tx2).child("Factory run for"))
+            .child(
+                div()
+                    .min_w_0()
+                    .truncate()
+                    .font_weight(gpui::FontWeight::SEMIBOLD)
+                    .text_color(hx.tx0)
+                    .child(name),
+            )
+    }
+
+    /// The workflow step's "Workflow" picker: one row per listed workflow,
+    /// the chosen one ticked, in the project list's row style.
     fn render_new_task_workflows(
         &self,
         hx: &HarnessTheme,
@@ -397,12 +412,10 @@ impl HarnessWorkspace {
                 ),
             );
         }
-        // px_1 + the 16px box + gap_2 of the checkbox above.
         div()
             .flex()
             .flex_col()
             .gap_1()
-            .pl(px(28.0))
             .child(
                 div()
                     .text_xs()
@@ -413,8 +426,8 @@ impl HarnessWorkspace {
             .child(list)
     }
 
-    /// One row per stage under "Run as factory": the stage's name, then its
-    /// "Ask me before moving on" tick. Indented to line up with the label.
+    /// The workflow step's row per stage: the stage's name, then its "Ask me
+    /// before moving on" tick.
     fn render_new_task_approvals(
         &self,
         hx: &HarnessTheme,
@@ -425,8 +438,7 @@ impl HarnessWorkspace {
             .map(crate::workspace::factory::approval_rows)
             .unwrap_or_default();
         let marks = self.new_task.as_ref().map(|d| &d.approvals);
-        // px_1 + the 16px box + gap_2 of the checkbox above.
-        let mut col = div().flex().flex_col().gap_0p5().pl(px(28.0));
+        let mut col = div().flex().flex_col().gap_0p5();
         for (i, (stage, _)) in rows.into_iter().enumerate() {
             let on = marks.and_then(|m| m.get(&stage)).copied().unwrap_or(false);
             let name = stage.clone();
@@ -604,6 +616,35 @@ fn render_factory_checkbox(
                     .child("Triage, implement and open a draft PR on its own, in fresh agent tabs."),
             ),
     )
+}
+
+/// Why the chosen workflow could not start, under where it was asked for.
+fn refusal_note(refusal: String, hx: &HarnessTheme) -> gpui::Stateful<gpui::Div> {
+    div()
+        .id("new-task-factory-error")
+        .role(gpui::Role::Alert)
+        .aria_label(refusal.clone())
+        .text_xs()
+        .text_color(hx.red)
+        .child(refusal)
+}
+
+/// A button of the dialog's row other than its primary one (Cancel, Back).
+fn dialog_secondary(button: gpui::Stateful<gpui::Div>, hx: &HarnessTheme) -> gpui::Stateful<gpui::Div> {
+    button
+        .flex_1()
+        .flex()
+        .items_center()
+        .justify_center()
+        .h(px(34.0))
+        .rounded_md()
+        .border_1()
+        .border_color(hx.border2)
+        .bg(hx.surface)
+        .text_sm()
+        .text_color(hx.tx0)
+        .cursor_pointer()
+        .hover(|d| d.border_color(hx.border).text_color(hx.tx0))
 }
 
 /// The dialog's width (narrower windows cap it).
