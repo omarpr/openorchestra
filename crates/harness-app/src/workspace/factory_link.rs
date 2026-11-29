@@ -108,6 +108,11 @@ impl<R> Linked<R> {
     pub(crate) fn new(inner: R, link: Arc<GitLink>) -> Self {
         Linked { inner, link }
     }
+
+    /// The runner the link check wraps.
+    pub(crate) fn inner(&self) -> &R {
+        &self.inner
+    }
 }
 
 fn refused(link: &GitLink) -> std::io::Result<()> {

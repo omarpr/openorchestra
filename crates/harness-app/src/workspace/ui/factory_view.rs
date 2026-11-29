@@ -32,7 +32,7 @@ use crate::workspace::factory_board::{
     BoardEntry, CurrentTone, EntryWorkflow, ReviewBrief, RowAction, StageMark, answers_match, display_stamp,
     edge_label,
     group_of, grouped, idea_duration, idea_items, idea_state_text, keep_chosen, local_offset_secs,
-    newest_waiting, pr_url,
+    newest_waiting, permissions_label, pr_url,
     progress_label,
     review_brief, row_action, row_line, stage_about, stage_mark, stage_status, workflow_display_name,
 };
@@ -810,7 +810,16 @@ impl HarnessWorkspace {
         self.stash_factory_draft(cx);
         self.factory_view = None;
         self.factory_wanted = None;
+        self.factory_note_seen(cx);
         true
+    }
+
+    /// The morning summary counts from the last time the Factory view was
+    /// open: note now as that time, when the view is open (it closes, is
+    /// replaced, or the app quits).
+    pub(crate) fn factory_note_seen(&mut self, cx: &App) {
+        self.prefs.factory_last_seen = Some(now_secs());
+        self.save_prefs(cx);
     }
 
     /// Keep what the open view holds for its chosen run (see
@@ -1629,6 +1638,11 @@ impl HarnessWorkspace {
             Some(workflow_display_name(&e.run.blueprint).to_string()),
             Some(format!("started {started}")),
             idea_duration(&e.run, &items, now),
+            // The level the run's own copy of the workflow was started at.
+            match &e.workflow {
+                EntryWorkflow::Own(bp) => Some(format!("{} permissions", permissions_label(bp.permissions))),
+                _ => None,
+            },
         ];
         let mut meta_row = div()
             .flex()

@@ -149,7 +149,7 @@ pub(crate) struct RemoteRuntime {
     /// Read-only copy of `panes.json` (with its mtime) for marks made in the
     /// other build; re-read only while such marks exist and the file changed.
     disk_panes: Option<(SystemTime, crate::panes_state::PanesState)>,
-    keep_awake: Option<KeepAwake>,
+    keep_awake: AwakeHolder<KeepAwake>,
     /// Newest transcript per (worktree root, agent kind), from adapter signals
     /// and the registry at startup; forgotten when a tab of that kind opens
     /// or closes there.
@@ -204,7 +204,7 @@ impl RemoteRuntime {
             server: None,
             snapshot_tx,
             disk_panes: None,
-            keep_awake: None,
+            keep_awake: AwakeHolder::new(),
             session_files: HashMap::new(),
             _watcher: watcher,
             changes,
@@ -221,7 +221,7 @@ impl RemoteRuntime {
     /// `QUIT_RESTORE` (instant when nothing is fitted): the quit paths call
     /// `cx.quit()` right after this.
     pub(crate) fn shutdown_detached(&mut self) {
-        self.keep_awake = None;
+        self.keep_awake.release();
         self.status = None;
         if let Some(server) = self.server.take() {
             server.restore_fits_now(QUIT_RESTORE);
@@ -277,17 +277,76 @@ impl RemoteRuntime {
         self.file = self.store.load();
     }
 
-    /// Hold `caffeinate` iff serving with keep-awake on.
+    /// Phone sharing's reason to hold keep-awake: serving with it on.
     fn sync_keep_awake(&mut self) {
         let want = self.serve == RemoteServe::Serving && self.file.keep_awake;
-        if want && self.keep_awake.is_none() {
-            match KeepAwake::start() {
-                Ok(k) => self.keep_awake = Some(k),
-                Err(e) => log::warn!("remote: keep-awake failed: {e}"),
-            }
-        } else if !want {
-            self.keep_awake = None;
+        self.keep_awake.set(AwakeReason::Phone, want, KeepAwake::start);
+    }
+
+    /// The factory's reason to hold keep-awake: runs are pending, with
+    /// Settings → Factory's toggle on.
+    /// Whether the hold is taken afterwards, for any reason.
+    pub(crate) fn set_factory_awake(&mut self, want: bool) -> bool {
+        self.keep_awake.set(AwakeReason::Factory, want, KeepAwake::start);
+        self.keep_awake.held()
+    }
+}
+
+/// A reason to keep this Mac awake.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum AwakeReason {
+    /// Sharing to the phone, with its keep-awake setting on.
+    Phone,
+    /// Factory runs are pending.
+    Factory,
+}
+
+/// One keep-awake hold on behalf of every reason: taken when any reason
+/// wants it, released when none does, so either phone sharing or the
+/// factory keeps the Mac awake and neither lets go of the other's hold.
+/// `H` is the hold itself (a [`KeepAwake`]); it is generic so a test needs
+/// no `caffeinate`.
+pub(crate) struct AwakeHolder<H> {
+    phone: bool,
+    factory: bool,
+    held: Option<H>,
+}
+
+impl<H> AwakeHolder<H> {
+    pub(crate) fn new() -> Self {
+        AwakeHolder { phone: false, factory: false, held: None }
+    }
+
+    /// Whether the hold is taken.
+    pub(crate) fn held(&self) -> bool {
+        self.held.is_some()
+    }
+
+    /// `reason` wants the hold (`want`) or no longer does; `start` takes
+    /// it when it is wanted and not held (a failed start is logged, and
+    /// tried again at the next call).
+    pub(crate) fn set(&mut self, reason: AwakeReason, want: bool, start: impl FnOnce() -> std::io::Result<H>) {
+        match reason {
+            AwakeReason::Phone => self.phone = want,
+            AwakeReason::Factory => self.factory = want,
         }
+        if self.phone || self.factory {
+            if self.held.is_none() {
+                match start() {
+                    Ok(h) => self.held = Some(h),
+                    Err(e) => log::warn!("keep-awake failed: {e}"),
+                }
+            }
+        } else {
+            self.held = None;
+        }
+    }
+
+    /// Let go of the hold for every reason (quit).
+    pub(crate) fn release(&mut self) {
+        self.phone = false;
+        self.factory = false;
+        self.held = None;
     }
 }
 
@@ -1327,6 +1386,40 @@ mod tests {
             read_only: false,
             origin_host: String::new(),
         }
+    }
+
+    #[test]
+    fn phone_sharing_and_factory_share_keep_awake() {
+        let starts = std::cell::Cell::new(0);
+        let start = || {
+            starts.set(starts.get() + 1);
+            Ok(())
+        };
+        let mut awake = AwakeHolder::<()>::new();
+        assert!(!awake.held());
+        // Either reason takes the hold; the second finds it taken.
+        awake.set(AwakeReason::Phone, true, start);
+        awake.set(AwakeReason::Factory, true, start);
+        assert!(awake.held());
+        assert_eq!(starts.get(), 1);
+        // One letting go leaves the other's hold alone.
+        awake.set(AwakeReason::Phone, false, start);
+        assert!(awake.held());
+        awake.set(AwakeReason::Phone, false, start);
+        assert!(awake.held());
+        // Only the last lets it go; the factory alone can take it again.
+        awake.set(AwakeReason::Factory, false, start);
+        assert!(!awake.held());
+        awake.set(AwakeReason::Factory, true, start);
+        assert!(awake.held());
+        assert_eq!(starts.get(), 2);
+        awake.release();
+        assert!(!awake.held());
+        // A failed start holds nothing and is tried again.
+        awake.set(AwakeReason::Phone, true, || Err(std::io::Error::other("no caffeinate")));
+        assert!(!awake.held());
+        awake.set(AwakeReason::Phone, true, start);
+        assert!(awake.held());
     }
 
     #[test]

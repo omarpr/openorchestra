@@ -552,6 +552,22 @@ impl HarnessWorkspace {
         cx: &mut Context<Self>,
     ) -> impl IntoElement {
         let chosen = self.new_task_workflow().map(|w| w.name.clone());
+        // The chosen workflow's permission level, and what Unattended means.
+        let permissions = self.new_task_workflow().map(|bp| {
+            let warning = crate::workspace::workflow_edit::permissions_warning(bp.permissions);
+            div()
+                .flex()
+                .flex_col()
+                .gap_0p5()
+                .px_2()
+                .text_xs()
+                .text_color(hx.tx2)
+                .child(format!(
+                    "Permissions: {}",
+                    crate::workspace::factory_board::permissions_label(bp.permissions)
+                ))
+                .children(warning.map(|w| div().text_color(hx.amber).child(w)))
+        });
         let mut list = div()
             .flex()
             .flex_col()
@@ -610,6 +626,7 @@ impl HarnessWorkspace {
                     .child("Workflow"),
             )
             .child(list)
+            .children(permissions)
     }
 
     /// The workflow step's row per stage: the stage's name, then its "Ask me

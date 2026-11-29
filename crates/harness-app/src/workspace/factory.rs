@@ -68,6 +68,12 @@ pub(crate) struct FactoryState {
     /// prepared, a `sync_base`), whatever became of their run: Restack
     /// waits for them.
     worktree_jobs: WorktreeJobs,
+    /// When the app started (epoch seconds): the morning summary's "since"
+    /// until the Factory view has been open and closed once.
+    pub(crate) started_at: u64,
+    /// Whether the factory last asked to keep this Mac awake, so the
+    /// holder is only told when that changes.
+    awake: bool,
 }
 
 /// The app jobs in flight on each task's worktree, by task id: counted, as
@@ -155,6 +161,9 @@ struct LiveRun {
     /// What this session has done towards continuing a limited run. Not
     /// persisted: after a restart it starts over.
     limit: LimitWait,
+    /// A nudge, correction or resume whose send failed, to be sent once
+    /// more on the next tick. Not persisted.
+    resend: Option<Resend>,
 }
 
 /// What this session has done towards continuing a run that waits out a
@@ -241,6 +250,8 @@ impl FactoryState {
             draining: false,
             restacking: std::collections::HashSet::new(),
             worktree_jobs: WorktreeJobs::default(),
+            started_at: now.trim().parse().unwrap_or(0),
+            awake: false,
         };
         (state, warnings)
     }
@@ -406,6 +417,7 @@ fn adopt_run(
         preparing: None,
         watch,
         limit: LimitWait::default(),
+        resend: None,
     };
     (live, interrupted)
 }
@@ -433,6 +445,7 @@ fn item_live(parent: &LiveRun, run: Run, lease: std::fs::File) -> LiveRun {
         preparing: None,
         watch: ScreenWatch::default(),
         limit: LimitWait::default(),
+        resend: None,
     }
 }
 
@@ -1533,6 +1546,59 @@ fn delivered(alive: Option<bool>, sent: bool) -> Option<bool> {
     }
 }
 
+/// Why a send to a stage's agent failed, for [`type_failed_note`]: its
+/// agent was there, and tmux did not take the keys.
+const SEND_FAILED: &str = "tmux did not take the keys";
+
+/// A line to a stage's agent (a nudge, correction or resume) whose send
+/// failed, kept to be sent once more.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct Resend {
+    text: String,
+    /// The line is a nudge, already counted on the attempt.
+    nudge: bool,
+    /// How many attempts the run had when the send failed.
+    attempt: usize,
+    /// The second send is on its way.
+    sending: bool,
+}
+
+/// What a failed send leads to.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum SendFailed {
+    /// Try again on the next tick.
+    Retry,
+    /// It failed twice: park the run with [`type_failed_note`].
+    Park,
+}
+
+/// The send of `text` to a run's agent, on its `attempt`th attempt,
+/// failed: the first failure is kept for [`resend_due`]; one while that
+/// second send was out parks the run.
+pub(crate) fn send_failed(slot: &mut Option<Resend>, text: String, nudge: bool, attempt: usize) -> SendFailed {
+    if slot.take().is_some_and(|r| r.attempt == attempt) {
+        return SendFailed::Park;
+    }
+    *slot = Some(Resend { text, nudge, attempt, sending: false });
+    SendFailed::Retry
+}
+
+/// The line to send again at this tick, once: none while its second send
+/// is out, and a line of another attempt, or of a run no longer running, is
+/// dropped.
+pub(crate) fn resend_due(slot: &mut Option<Resend>, running: bool, attempt: usize) -> Option<(String, bool)> {
+    let resend = slot.as_mut()?;
+    if !running || resend.attempt != attempt {
+        *slot = None;
+        return None;
+    }
+    if resend.sending {
+        return None;
+    }
+    resend.sending = true;
+    Some((resend.text.clone(), resend.nudge))
+}
+
 /// [`GoneAction`] for an agent that is gone (`alive` `Some(false)`) or could
 /// not be checked (`None`), while an answer was (`typing_answer`) or was not
 /// being typed.
@@ -2509,11 +2575,14 @@ pub(crate) const RESTACK_PUSH_TIMEOUT: Duration = Duration::from_secs(300);
 /// arguments (tests swap in their own).
 type MakeCommand = std::sync::Arc<dyn Fn(&str, &[&str]) -> std::process::Command + Send + Sync>;
 
-/// Runs a Restack's network commands (git and gh, prompts off as
-/// [`NoPromptRunner`]'s) with a deadline: `limit`, or `push_limit` for a
-/// `git push`. A command still running then is killed with everything it
-/// started, and fails with an error saying so; clones share which deadline
-/// was last hit ([`Self::timed_out`]).
+/// Runs network commands (git and gh, prompts off) with a deadline:
+/// `limit`, or `push_limit` for a `git push`. A command still running then
+/// is killed with everything it started, and fails with an error saying so;
+/// clones share which deadline was last hit ([`Self::timed_out`]).
+/// [`Self::new`] bounds every command (Restack's network runner, which runs
+/// nothing local); [`Self::network_only`] bounds only a push, a fetch, an
+/// `ls-remote` and `gh`, and leaves local git (a rebase, a checkout and its
+/// hooks) unbounded.
 ///
 /// On Unix each command runs in a process group of its own, and the whole
 /// group is killed (`SIGKILL` to the group), hooks and remote helpers with
@@ -2528,6 +2597,8 @@ pub(crate) struct DeadlineRunner {
     make: MakeCommand,
     /// Checked before every command when set ([`Self::linked`]).
     link: Option<std::sync::Arc<GitLink>>,
+    /// Only network commands have a deadline; any other runs unbounded.
+    network_only: bool,
 }
 
 impl DeadlineRunner {
@@ -2554,7 +2625,17 @@ impl DeadlineRunner {
             killed: Default::default(),
             make: std::sync::Arc::new(make),
             link: None,
+            network_only: false,
         }
+    }
+
+    /// The factory jobs' own: a push gets [`RESTACK_PUSH_TIMEOUT`], a
+    /// fetch, an `ls-remote` and every `gh` call [`RESTACK_STEP_TIMEOUT`],
+    /// and every other command, local git above all, runs unbounded.
+    pub(crate) fn network_only() -> Self {
+        let mut runner = Self::new();
+        runner.network_only = true;
+        runner
     }
 
     /// This runner, refusing every command once the worktree's git link
@@ -2580,13 +2661,15 @@ impl DeadlineRunner {
     }
 
     /// The deadline of `program` with `args`: a `git push`'s is
-    /// `push_limit`.
-    fn limit_for(&self, program: &str, args: &[&str]) -> Duration {
-        if program == "git" && args.first() == Some(&"push") {
-            self.push_limit
-        } else {
-            self.limit
+    /// `push_limit`; with [`Self::network_only`], a command that is not a
+    /// network one has none.
+    fn limit_for(&self, program: &str, args: &[&str]) -> Option<Duration> {
+        let git = program == "git";
+        if git && args.first() == Some(&"push") {
+            return Some(self.push_limit);
         }
+        let network = program == "gh" || (git && matches!(args.first(), Some(&"fetch" | &"ls-remote")));
+        (!self.network_only || network).then_some(self.limit)
     }
 
     /// Run `program` with `args` in `cwd`, killed at its deadline. Its
@@ -2628,7 +2711,8 @@ impl DeadlineRunner {
                 let err = stderr.recv_timeout(left()).unwrap_or_default();
                 return Ok((status.code(), out, err));
             }
-            if start.elapsed() >= limit {
+            if limit.is_some_and(|limit| start.elapsed() >= limit) {
+                let limit = limit.unwrap_or_default();
                 os_compat::process::kill_tree(child.id());
                 let _ = child.kill();
                 let _ = child.wait();
@@ -3152,23 +3236,44 @@ fn live_pr(found: Result<Option<forge::PrInfo>, forge::ForgeError>) -> Option<St
 /// branch: an earlier handoff may have opened it before failing (or before
 /// the app quit), or the user opened it by hand. A failed create is checked
 /// once more, since gh may have opened the PR and failed after.
+#[cfg(test)]
 fn open_or_find_pr(
     forge: &impl Forge,
     cwd: &Path,
     req: &forge::CreatePrRequest,
 ) -> Result<String, String> {
+    open_or_find_pr_with(forge, cwd, req, || {}, || None)
+}
+
+/// [`open_or_find_pr`], calling `before_create` right before the create and
+/// `create_failed` right after a failed one, whose note, if any, replaces
+/// the create's own error (a deadline that killed the create).
+fn open_or_find_pr_with(
+    forge: &impl Forge,
+    cwd: &Path,
+    req: &forge::CreatePrRequest,
+    before_create: impl FnOnce(),
+    create_failed: impl FnOnce() -> Option<String>,
+) -> Result<String, String> {
     if let Some(url) = live_pr(forge.pr_for_branch(cwd, &req.branch)) {
         return Ok(url);
     }
+    before_create();
     match forge.create_pr(cwd, req) {
         Ok(pr) => Ok(pr_link(&pr)),
-        Err(e) => live_pr(forge.pr_for_branch(cwd, &req.branch)).ok_or_else(|| forge_error_text(&e)),
+        Err(e) => {
+            let note = create_failed();
+            live_pr(forge.pr_for_branch(cwd, &req.branch))
+                .ok_or_else(|| note.unwrap_or_else(|| forge_error_text(&e)))
+        }
     }
 }
 
 /// Push `cwd`'s branch `req.branch` to the default remote, then open its
-/// draft PR (or find the one open), all with `runner`.
-fn push_and_open<R>(runner: &R, cwd: &Path, req: &forge::CreatePrRequest) -> Result<String, String>
+/// draft PR (or find the one open), all with `runner`, whose deadlines
+/// `net` reports: a push or a `gh` call killed at its deadline fails the
+/// stage with a note naming it.
+fn push_and_open<R>(runner: &R, net: &DeadlineRunner, cwd: &Path, req: &forge::CreatePrRequest) -> Result<String, String>
 where
     R: worktrees::CommandRunner + forge::CommandRunner + Clone,
 {
@@ -3176,9 +3281,25 @@ where
     let remote = git
         .default_remote(cwd)
         .ok_or_else(|| "the repository has no remote to push to".to_string())?;
+    let _ = net.timed_out();
     git.push(cwd, Some((remote.as_str(), req.branch.as_str())))
-        .map_err(|e| e.to_string())?;
-    open_or_find_pr(&GhCli::with_runner(runner.clone()), cwd, req)
+        .map_err(|e| net.timed_out_note("the push").unwrap_or_else(|| e.to_string()))?;
+    // Building the client probes `gh --version`; one that hangs there
+    // leaves every later call "unavailable", so say what hung.
+    let forge = GhCli::with_runner(runner.clone());
+    if let Some(note) = net.timed_out_note("checking the GitHub CLI") {
+        return Err(note);
+    }
+    // Only a create that was itself killed is told as a deadline.
+    open_or_find_pr_with(
+        &forge,
+        cwd,
+        req,
+        || {
+            let _ = net.timed_out();
+        },
+        || net.timed_out_note("opening the PR"),
+    )
 }
 
 /// The commit at `cwd`'s HEAD (`git rev-parse HEAD`), read with `runner`.
@@ -3195,21 +3316,30 @@ fn head_commit(runner: &impl worktrees::CommandRunner, cwd: &Path) -> Result<Str
 
 /// For a CI watch: the commit at `cwd`'s HEAD, after pushing it to
 /// `branch` on the default remote (a no-op when the remote is current).
-fn push_for_watch<R: worktrees::CommandRunner + Clone>(runner: &R, cwd: &Path, branch: &str) -> Result<String, String> {
+/// `net` reports the deadline `runner` killed the push at, if it did.
+fn push_for_watch<R: worktrees::CommandRunner + Clone>(
+    runner: &R,
+    net: &DeadlineRunner,
+    cwd: &Path,
+    branch: &str,
+) -> Result<String, String> {
     let git = GitWorktrees::new(runner.clone());
     let remote = git
         .default_remote(cwd)
         .ok_or_else(|| "the repository has no remote to push to".to_string())?;
     let commit = head_commit(runner, cwd)?;
+    let _ = net.timed_out();
     git.push(cwd, Some((remote.as_str(), branch)))
-        .map_err(|e| e.to_string())?;
+        .map_err(|e| net.timed_out_note("the push").unwrap_or_else(|| e.to_string()))?;
     Ok(commit)
 }
 
 /// The runner for a factory job's git and gh in a worktree whose link must
-/// be `link`: [`NoPromptRunner`]'s, refusing everything once it is not.
-fn linked(link: &std::sync::Arc<GitLink>) -> Linked<NoPromptRunner> {
-    Linked::new(NoPromptRunner, link.clone())
+/// be `link`: [`DeadlineRunner::network_only`]'s (prompts off; a push killed
+/// at 300 s, a fetch or `gh` call at 60 s, local git unbounded), refusing
+/// everything once the link is not.
+fn linked(link: &std::sync::Arc<GitLink>) -> Linked<DeadlineRunner> {
+    Linked::new(DeadlineRunner::network_only(), link.clone())
 }
 
 /// [`GitLink::expect`] for a job's background thread, shared by its runners.
@@ -3219,9 +3349,11 @@ fn expect_link(repo_root: Option<&Path>, cwd: &Path) -> Result<std::sync::Arc<Gi
 
 /// Runs the handoff's git and gh with git's terminal prompts off, so a push
 /// that needs credentials fails instead of waiting on a prompt in no window.
+#[cfg(test)]
 #[derive(Debug, Clone, Copy)]
 pub(crate) struct NoPromptRunner;
 
+#[cfg(test)]
 impl NoPromptRunner {
     fn output(cwd: Option<&Path>, program: &str, args: &[&str]) -> std::io::Result<std::process::Output> {
         let mut cmd = os_compat::process::command(program);
@@ -3233,6 +3365,7 @@ impl NoPromptRunner {
     }
 }
 
+#[cfg(test)]
 impl worktrees::CommandRunner for NoPromptRunner {
     fn run(
         &self,
@@ -3249,6 +3382,7 @@ impl worktrees::CommandRunner for NoPromptRunner {
     }
 }
 
+#[cfg(test)]
 impl forge::CommandRunner for NoPromptRunner {
     fn run(
         &self,
@@ -3658,6 +3792,7 @@ impl HarnessWorkspace {
                 preparing: None,
                 watch: ScreenWatch::default(),
                 limit: LimitWait::default(),
+                resend: None,
             },
         );
         // New Task starts on this workflow next time.
@@ -4869,11 +5004,13 @@ impl HarnessWorkspace {
         let run_id = run_id.to_string();
         let target = crate::conductor::AgentTarget::new(&cwd, Some(tab_id));
         cx.spawn_in(window, async move |view, cx| {
-            let alive = cx
+            let line = text.clone();
+            let (alive, refused) = cx
                 .background_spawn(async move {
                     let alive = super::state::tmux_agent_alive(&target, &key);
                     let sent = alive == Some(true) && crate::tmux::send_keys(&session, &text);
-                    delivered(alive, sent)
+                    // `refused`: the agent was there and the keys were not taken.
+                    (delivered(alive, sent), alive == Some(true) && !sent)
                 })
                 .await;
             let _ = view.update_in(cx, |ws, window, cx| {
@@ -4881,12 +5018,57 @@ impl HarnessWorkspace {
                     ws.factory_typed(&run_id, attempt, tab_id);
                     // An answer delivered lets the header offer Pause again.
                     cx.notify();
-                } else {
+                } else if !(refused
+                    && ws.factory_send_failed(&run_id, attempt, tab_id, line, nudge, window, cx))
+                {
                     ws.factory_agent_gone(&run_id, attempt, tab_id, alive, nudge, window, cx);
                 }
             });
         })
         .detach();
+    }
+
+    /// `type_into_stage` found the agent running but its keys were not
+    /// taken: a nudge, correction or resume is sent once more at the next
+    /// tick ([`send_failed`]), and the run parks with [`type_failed_note`]
+    /// if that fails too. `false`, with nothing done, when this is not such
+    /// a send (an answer being typed has its own handling, as does a
+    /// stalled run or an agent of no known kind).
+    #[allow(clippy::too_many_arguments)]
+    fn factory_send_failed(
+        &mut self,
+        run_id: &str,
+        attempt: usize,
+        tab_id: u64,
+        text: String,
+        nudge: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        if !self.factory_on_attempt(run_id, attempt, tab_id) {
+            // The run moved on: this send is nobody's now.
+            return true;
+        }
+        let kind = self.factory_stage_agent(run_id);
+        let Some(live) = self.factory.runs.get_mut(run_id) else {
+            return true;
+        };
+        let (Some(kind), None, true) = (
+            kind,
+            live.typing_answer.as_ref(),
+            matches!(live.run.state, RunState::Running { .. }),
+        ) else {
+            return false;
+        };
+        if send_failed(&mut live.resend, text, nudge, attempt) == SendFailed::Retry {
+            return true;
+        }
+        if nudge {
+            take_back_nudge(&mut live.run);
+        }
+        let note = type_failed_note(&run_stage(&live.run), SEND_FAILED);
+        self.factory_park_on_screen(run_id, &note, "unknown", &kind, window, cx);
+        true
     }
 
     /// Whether run `run_id` is still on the attempt `type_into_stage` typed
@@ -4906,6 +5088,7 @@ impl HarnessWorkspace {
         }
         if let Some(live) = self.factory.runs.get_mut(run_id) {
             live.typing_answer = None;
+            live.resend = None;
         }
     }
 
@@ -4934,6 +5117,7 @@ impl HarnessWorkspace {
             return;
         };
         let answer = live.typing_answer.take();
+        live.resend = None;
         if nudge {
             take_back_nudge(&mut live.run);
         }
@@ -5313,9 +5497,18 @@ impl HarnessWorkspace {
                         .background_spawn(async move {
                             let link = expect_link(link_root.as_deref(), &cwd)?;
                             link.guard(|| {
-                                GhCli::with_runner(linked(&link))
+                                let runner = linked(&link);
+                                let net = runner.inner().clone();
+                                let _ = net.timed_out();
+                                let forge = GhCli::with_runner(runner);
+                                if let Some(note) = net.timed_out_note("checking the GitHub CLI") {
+                                    return Err(note);
+                                }
+                                forge
                                     .mark_ready(&cwd, &ready_url)
-                                    .map_err(|e| forge_error_text(&e))
+                                    .map_err(|e| {
+                                        net.timed_out_note("marking the PR ready").unwrap_or_else(|| forge_error_text(&e))
+                                    })
                             })
                         })
                         .await;
@@ -5377,7 +5570,10 @@ impl HarnessWorkspace {
             let result = cx
                 .background_spawn(async move {
                     let link = expect_link(link_root.as_deref(), &cwd)?;
-                    link.guard(|| push_and_open(&linked(&link), &cwd, &req))
+                    link.guard(|| {
+                        let runner = linked(&link);
+                        push_and_open(&runner, runner.inner(), &cwd, &req)
+                    })
                 })
                 .await;
             view.update_in(cx, |ws, window, cx| {
@@ -5731,7 +5927,7 @@ impl HarnessWorkspace {
                         Err(note) => return (Err(note), false, None, None),
                     };
                     let runner = linked(&link);
-                    let pushed = link.guard(|| push_for_watch(&runner, &push_cwd, &branch));
+                    let pushed = link.guard(|| push_for_watch(&runner, runner.inner(), &push_cwd, &branch));
                     if pushed.is_err() {
                         return (pushed, false, None, None);
                     }
@@ -6022,6 +6218,7 @@ impl HarnessWorkspace {
     /// Once a second: read each running stage's result, or watch its agent
     /// for a stall; and read a stalled stage's late result.
     pub(crate) fn factory_tick(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.factory_sync_awake();
         if self.factory.runs.is_empty() {
             return;
         }
@@ -6057,7 +6254,33 @@ impl HarnessWorkspace {
         self.factory_drain_queue(window, cx);
     }
 
+    /// Hold keep-awake while factory runs are pending and Settings →
+    /// Factory has it on, and let go when none is. The holder is shared
+    /// with phone sharing, so either keeps the Mac awake.
+    pub(crate) fn factory_sync_awake(&mut self) {
+        let want = self.prefs.factory_keep_awake
+            && factory_wants_awake(self.factory.runs.values().map(|l| &l.run));
+        if want != self.factory.awake {
+            // What the holder confirmed, so a failed start is tried again.
+            self.factory.awake = self.remote.set_factory_awake(want) && want;
+        }
+    }
+
+    /// The time the morning summary counts from: when the Factory view was
+    /// last closed, else when the app started.
+    pub(crate) fn factory_summary_since(&self) -> u64 {
+        self.prefs.factory_last_seen.unwrap_or(self.factory.started_at)
+    }
+
     fn factory_tick_run(&mut self, run_id: &str, window: &mut Window, cx: &mut Context<Self>) {
+        // A send that failed last tick is tried once more.
+        if let Some(live) = self.factory.runs.get_mut(run_id) {
+            let running = matches!(live.run.state, RunState::Running { .. });
+            let attempts = live.run.attempts.len();
+            if let Some((text, nudge)) = resend_due(&mut live.resend, running, attempts) {
+                self.type_into_stage(run_id, text, nudge, window, cx);
+            }
+        }
         let kind = self.factory_stage_agent(run_id);
         let Some(live) = self.factory.runs.get(run_id) else {
             return;
@@ -6250,6 +6473,18 @@ impl HarnessWorkspace {
             self.apply_factory_step(run_id, step, window, cx);
         }
     }
+}
+
+/// Whether any of `runs` is pending: running, queued or waiting out a
+/// usage limit, so the Mac should stay awake for it. A run waiting on the
+/// owner, or finished, is not.
+pub(crate) fn factory_wants_awake<'a>(runs: impl IntoIterator<Item = &'a Run>) -> bool {
+    runs.into_iter().any(|r| {
+        matches!(
+            r.state,
+            RunState::Running { .. } | RunState::Queued { .. } | RunState::Limited { .. }
+        )
+    })
 }
 
 /// Whether the tick takes `live`: a run this instance drives that is
@@ -7030,7 +7265,10 @@ mod tests {
         });
         assert!(synced.is_ok(), "{synced:?}");
         f.redirect();
-        let pushed = link.guard(|| push_and_open(&linked(&link), &f.wt, &req));
+        let pushed = link.guard(|| {
+            let runner = linked(&link);
+            push_and_open(&runner, runner.inner(), &f.wt, &req)
+        });
         assert_eq!(pushed, Err(note.clone()));
         let rebased = link.guard(|| {
             let git = GitWorktrees::new(linked(&link));
@@ -7376,6 +7614,71 @@ mod tests {
         assert!(reloaded.back_from_park(true, Some(t1)));
         // And a changed record of an agent that is not running is not back.
         assert!(!stalled_agent_back(true, Some(AgentState::Waiting)));
+    }
+
+    #[test]
+    fn keep_awake_follows_pending_runs() {
+        let in_state = |state: RunState| {
+            let mut run = m1_run();
+            run.state = state;
+            run
+        };
+        let running = in_state(RunState::Running { stage: "implement".into() });
+        let queued = in_state(RunState::Queued { since: "1".into() });
+        let limited = in_state(limited_on("codex", "2026-11-29T15:00:00Z"));
+        // Running, queued and waiting out a limit are pending.
+        for pending in [&running, &queued, &limited] {
+            assert!(factory_wants_awake([pending]), "{:?}", pending.state);
+        }
+        // Waiting on the owner, held, split or finished are not.
+        for idle in [
+            RunState::AwaitingApproval { stage: "plan".into() },
+            RunState::NeedsYou { stage: "plan".into(), question: "q".into() },
+            RunState::Failed { stage: "plan".into(), reason: "r".into() },
+            RunState::Completed,
+            RunState::Held { on: 1 },
+            RunState::Split { items: 2 },
+        ] {
+            assert!(!factory_wants_awake([&in_state(idle.clone())]), "{idle:?}");
+        }
+        assert!(!factory_wants_awake([]));
+        // One pending run among finished ones keeps it held; the last to
+        // finish lets it go.
+        let done = in_state(RunState::Completed);
+        assert!(factory_wants_awake([&done, &limited, &done]));
+        assert!(!factory_wants_awake([&done, &done]));
+    }
+
+    #[test]
+    fn a_nudge_or_correction_that_fails_to_send_is_retried_then_parked() {
+        let mut slot = None;
+        // The first failure is kept for the next tick, and sent once.
+        assert_eq!(send_failed(&mut slot, "nudge".into(), true, 2), SendFailed::Retry);
+        assert_eq!(resend_due(&mut slot, true, 2), Some(("nudge".to_string(), true)));
+        // While that second send is out, nothing is sent again.
+        assert_eq!(resend_due(&mut slot, true, 2), None);
+        // It failed again: the run parks, with the fixed copy.
+        assert_eq!(send_failed(&mut slot, "nudge".into(), true, 2), SendFailed::Park);
+        assert_eq!(slot, None);
+        assert_eq!(
+            type_failed_note("implement", SEND_FAILED),
+            "couldn't type into the implement tab (tmux did not take the keys); open it and Retry"
+        );
+        // A correction's first failure is sent again once, not as a nudge.
+        let mut slot = None;
+        assert_eq!(send_failed(&mut slot, "fix it".into(), false, 2), SendFailed::Retry);
+        assert_eq!(resend_due(&mut slot, true, 2), Some(("fix it".to_string(), false)));
+        // A run that stopped running, or moved to another attempt, drops it.
+        let mut slot = None;
+        send_failed(&mut slot, "fix it".into(), false, 2);
+        assert_eq!(resend_due(&mut slot, false, 2), None);
+        assert_eq!(slot, None);
+        send_failed(&mut slot, "fix it".into(), false, 2);
+        assert_eq!(resend_due(&mut slot, true, 3), None);
+        assert_eq!(slot, None);
+        // A failure on a later attempt starts over rather than parking.
+        send_failed(&mut slot, "a".into(), false, 2);
+        assert_eq!(send_failed(&mut slot, "b".into(), false, 3), SendFailed::Retry);
     }
 
     #[test]
@@ -8874,6 +9177,7 @@ mod tests {
             preparing: None,
             watch: ScreenWatch::default(),
             limit: LimitWait::default(),
+            resend: None,
         }
     }
 
@@ -10341,6 +10645,121 @@ mod tests {
         assert_eq!(git_in(repo, &["rev-parse", "HEAD"]), head);
     }
 
+    /// A repository on `main` with a bare `origin` it is pushed to.
+    fn repo_with_origin() -> (tempfile::TempDir, tempfile::TempDir) {
+        let dir = temp_repo();
+        let remote = tempfile::tempdir().unwrap();
+        git_in(remote.path(), &["init", "-q", "--bare", "-b", "main"]);
+        git_in(dir.path(), &["remote", "add", "origin", &remote.path().to_string_lossy()]);
+        git_in(dir.path(), &["push", "-q", "origin", "main"]);
+        (dir, remote)
+    }
+
+    /// Real git, and a `program` that hangs: `gh`, or a push.
+    fn hanging(program: &'static str, limit: Duration) -> DeadlineRunner {
+        DeadlineRunner::with_command(limit, move |name, args| {
+            let hangs = if program == "push" {
+                name == "git" && args.first() == Some(&"push")
+            } else {
+                name == program
+            };
+            if hangs { hanging_command() } else { real_command(name, args) }
+        })
+    }
+
+    #[test]
+    fn a_push_past_its_deadline_fails_the_stage() {
+        let (dir, _remote) = repo_with_origin();
+        let repo = dir.path();
+        commit_file(repo, "b", "2", "more");
+        let net = hanging("push", Duration::from_secs(1));
+        let started = Instant::now();
+        // The push before the CI watch.
+        assert_eq!(
+            push_for_watch(&net, &net, repo, "main"),
+            Err("the push did not finish within 1 s".to_string())
+        );
+        // create_pr's push.
+        let req = forge::CreatePrRequest {
+            branch: "main".into(),
+            title: "t".into(),
+            body: "b".into(),
+            base: None,
+            draft: true,
+        };
+        assert_eq!(
+            push_and_open(&net, &net, repo, &req),
+            Err("the push did not finish within 1 s".to_string())
+        );
+        assert!(started.elapsed() < Duration::from_secs(60), "{:?}", started.elapsed());
+        // Nothing reached the remote, so Retry has the whole push to do.
+        assert_ne!(git_in(repo, &["rev-parse", "HEAD"]), git_in(repo, &["rev-parse", "origin/main"]));
+        // The deadlines are the fixed ones: 300 s for a push, 60 s for the rest.
+        let real = DeadlineRunner::new();
+        assert_eq!(real.limit_for("git", &["push", "origin"]), Some(Duration::from_secs(300)));
+        assert_eq!(real.limit_for("gh", &["pr", "list"]), Some(Duration::from_secs(60)));
+        assert_eq!(real.limit_for("git", &["fetch"]), Some(Duration::from_secs(60)));
+        // The factory jobs' runner bounds only the network: local git has none.
+        let jobs = DeadlineRunner::network_only();
+        assert_eq!(jobs.limit_for("git", &["push", "origin"]), Some(Duration::from_secs(300)));
+        assert_eq!(jobs.limit_for("git", &["fetch", "origin"]), Some(Duration::from_secs(60)));
+        assert_eq!(jobs.limit_for("git", &["ls-remote", "origin"]), Some(Duration::from_secs(60)));
+        assert_eq!(jobs.limit_for("gh", &["pr", "view"]), Some(Duration::from_secs(60)));
+        for local in [&["rebase", "origin/main"][..], &["switch", "-q", "x"], &["merge", "--ff-only"], &["rebase", "--abort"]] {
+            assert_eq!(jobs.limit_for("git", local), None, "{local:?}");
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_slow_local_git_command_is_not_killed() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = temp_repo();
+        let repo = dir.path();
+        git_in(repo, &["switch", "-qc", "feat/x"]);
+        commit_file(repo, "b", "1", "work");
+        git_in(repo, &["switch", "-q", "main"]);
+        commit_file(repo, "c", "1", "main moved");
+        git_in(repo, &["switch", "-q", "feat/x"]);
+        // A rebase held up longer than the runner's deadline by a hook.
+        let hook = repo.join(".git/hooks/pre-rebase");
+        std::fs::write(&hook, "#!/bin/sh\nsleep 3\n").unwrap();
+        std::fs::set_permissions(&hook, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let mut slow = DeadlineRunner::with_command(Duration::from_secs(1), real_command);
+        slow.network_only = true;
+        let out = worktrees::CommandRunner::run(&slow, Some(repo), "git", &["rebase", "main"]).unwrap();
+        assert_eq!(out.status, Some(0), "{}", out.stderr);
+        assert!(is_ancestor(repo, "main", "feat/x"));
+        assert_eq!(slow.timed_out(), None);
+        // The same runner still kills a hung fetch at its deadline.
+        let mut hung = DeadlineRunner::with_command(Duration::from_secs(1), |_, _| hanging_command());
+        hung.network_only = true;
+        assert!(worktrees::CommandRunner::run(&hung, Some(repo), "git", &["fetch"]).is_err());
+    }
+
+    #[test]
+    fn a_gh_call_past_its_deadline_fails_the_stage() {
+        let (dir, remote) = repo_with_origin();
+        let repo = dir.path();
+        commit_file(repo, "b", "2", "more");
+        let net = hanging("gh", Duration::from_secs(1));
+        let req = forge::CreatePrRequest {
+            branch: "main".into(),
+            title: "t".into(),
+            body: "b".into(),
+            base: None,
+            draft: true,
+        };
+        let started = Instant::now();
+        // The push goes through; the gh call after it is killed.
+        assert_eq!(
+            push_and_open(&net, &net, repo, &req),
+            Err("checking the GitHub CLI did not finish within 1 s".to_string())
+        );
+        assert!(started.elapsed() < Duration::from_secs(60), "{:?}", started.elapsed());
+        assert_eq!(git_in(remote.path(), &["rev-parse", "main"]), git_in(repo, &["rev-parse", "HEAD"]));
+    }
+
     #[test]
     fn worktree_jobs_are_counted_per_task() {
         let mut jobs = WorktreeJobs::default();
@@ -10905,9 +11324,9 @@ mod tests {
         // A push is given longer than the rest: a pre-push hook may run the
         // tests.
         let runner = DeadlineRunner::new();
-        assert_eq!(runner.limit_for("git", &["push", "--force-with-lease"]), RESTACK_PUSH_TIMEOUT);
-        assert_eq!(runner.limit_for("git", &["fetch", "--", "origin"]), RESTACK_STEP_TIMEOUT);
-        assert_eq!(runner.limit_for("gh", &["pr", "edit"]), RESTACK_STEP_TIMEOUT);
+        assert_eq!(runner.limit_for("git", &["push", "--force-with-lease"]), Some(RESTACK_PUSH_TIMEOUT));
+        assert_eq!(runner.limit_for("git", &["fetch", "--", "origin"]), Some(RESTACK_STEP_TIMEOUT));
+        assert_eq!(runner.limit_for("gh", &["pr", "edit"]), Some(RESTACK_STEP_TIMEOUT));
         assert_eq!((RESTACK_STEP_TIMEOUT.as_secs(), RESTACK_PUSH_TIMEOUT.as_secs()), (60, 300));
     }
 

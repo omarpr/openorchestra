@@ -103,8 +103,7 @@ pub(crate) enum EditOp {
     Approval { stage: String, on: bool },
     MaxRounds { stage: String, rounds: Option<u32> },
     Job { stage: String, job: ForemanJob },
-    /// The workflow's permission level. Not offered in the panel yet.
-    #[allow(dead_code)]
+    /// The workflow's permission level.
     SetPermissions(::factory::Permissions),
     /// The stage a split stage's items start at; `None`: it does not split.
     Split { stage: String, target: Option<String> },
@@ -532,6 +531,19 @@ pub(crate) fn split_choices(bp: &Blueprint, stage: &str) -> Vec<(Option<String>,
 pub(crate) fn split_label(target: Option<&str>) -> String {
     target.unwrap_or("Don't split").to_string()
 }
+
+/// The permission levels the editor offers, least trusting first.
+pub(crate) const PERMISSION_CHOICES: [::factory::Permissions; 2] =
+    [::factory::Permissions::Guarded, ::factory::Permissions::Unattended];
+
+/// The warning under the Permissions control: only for `Unattended`.
+pub(crate) fn permissions_warning(permissions: ::factory::Permissions) -> Option<&'static str> {
+    (permissions == ::factory::Permissions::Unattended).then_some(PERMISSIONS_WARNING)
+}
+
+/// The fixed copy the editor warns with on `Unattended`.
+pub(crate) const PERMISSIONS_WARNING: &str =
+    "Agents run any command on this Mac without asking, and each run's folder is trusted automatically.";
 
 pub(crate) fn job_label(job: ForemanJob) -> &'static str {
     match job {
@@ -1020,6 +1032,30 @@ mod tests {
         assert!(apply_edit(&mut e, EditOp::SetPermissions(unattended)));
         assert_eq!(e.bp.permissions, unattended);
         assert!(!apply_edit(&mut e, EditOp::SetPermissions(unattended)));
+    }
+
+    #[test]
+    fn permissions_control_sets_the_workflow_level() {
+        use super::super::factory_board::permissions_label;
+        use ::factory::Permissions::{Guarded, Unattended};
+        let mut e = open_edit("mine".into(), &named("Mine"), None, None);
+        // Both levels are offered, Guarded (the default) first.
+        assert_eq!(PERMISSION_CHOICES, [Guarded, Unattended]);
+        assert_eq!(permissions_label(Guarded), "Guarded");
+        assert_eq!(permissions_label(Unattended), "Unattended");
+        assert_eq!(e.bp.permissions, Guarded);
+        // Choosing Unattended sets the workflow's level, and warns.
+        assert_eq!(permissions_warning(Guarded), None);
+        assert!(apply_edit(&mut e, EditOp::SetPermissions(Unattended)));
+        assert_eq!(e.bp.permissions, Unattended);
+        assert_eq!(
+            permissions_warning(e.bp.permissions),
+            Some("Agents run any command on this Mac without asking, and each run's folder is trusted automatically.")
+        );
+        // Choosing Guarded again takes it back, and the same level is no change.
+        assert!(apply_edit(&mut e, EditOp::SetPermissions(Guarded)));
+        assert_eq!(e.bp.permissions, Guarded);
+        assert!(!apply_edit(&mut e, EditOp::SetPermissions(Guarded)));
     }
 
     #[test]

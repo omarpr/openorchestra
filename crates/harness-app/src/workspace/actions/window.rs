@@ -151,6 +151,9 @@ impl HarnessWorkspace {
         self.browser_history.update(cx, |h, _| h.flush());
         // What was typed on the Workflows page in the last half second.
         self.flush_workflows_draft();
+        if self.factory_view.is_some() {
+            self.factory_note_seen(cx);
+        }
         let sessions = self.live_harness_sessions();
         // Nothing of ours is running — no reason to ask.
         if sessions.is_empty() {

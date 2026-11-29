@@ -142,6 +142,15 @@ pub(crate) struct Prefs {
     /// a run that would start beyond them waits in a queue. At least 1.
     #[serde(default = "default_factory_max_active")]
     pub(crate) factory_max_active: u32,
+    /// Keep this Mac awake while factory runs are pending (Settings →
+    /// Factory). On by default, including for prefs files from before it.
+    #[serde(default = "default_true")]
+    pub(crate) factory_keep_awake: bool,
+    /// When the Factory view was last open and then closed or replaced
+    /// (epoch seconds): the morning summary counts from it. `None` until
+    /// then, when it counts from the app's start.
+    #[serde(default)]
+    pub(crate) factory_last_seen: Option<u64>,
     /// Show gitignored files in the Files tree and in the ⌘P file finder.
     /// On by default: agents routinely write build output, generated code and
     /// local env files that are ignored, and a tree that hides them makes the
@@ -258,6 +267,8 @@ impl Default for Prefs {
             conductor_offset: None,
             factory_workflow: None,
             factory_max_active: default_factory_max_active(),
+            factory_keep_awake: true,
+            factory_last_seen: None,
             show_ignored_files: true,
             shortcuts: Default::default(),
             collapsed: Default::default(),
@@ -625,6 +636,19 @@ mod links_pref_tests {
         old.as_object_mut().unwrap().remove("links_in_browser_tab");
         let p: Prefs = serde_json::from_value(old).unwrap();
         assert!(p.links_in_browser_tab);
+    }
+
+    #[test]
+    fn factory_keep_awake_is_on_and_last_seen_unset_for_old_files() {
+        assert!(Prefs::default().factory_keep_awake);
+        assert_eq!(Prefs::default().factory_last_seen, None);
+        let mut old = serde_json::to_value(Prefs::default()).unwrap();
+        let o = old.as_object_mut().unwrap();
+        o.remove("factory_keep_awake");
+        o.remove("factory_last_seen");
+        let p: Prefs = serde_json::from_value(old).unwrap();
+        assert!(p.factory_keep_awake);
+        assert_eq!(p.factory_last_seen, None);
     }
 
     #[test]

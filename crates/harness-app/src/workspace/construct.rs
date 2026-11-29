@@ -942,6 +942,9 @@ impl HarnessWorkspace {
         cx.on_app_quit(|ws, cx| {
             ws.browser_history.update(cx, |h, _| h.flush());
             ws.flush_workflows_draft();
+            if ws.factory_view.is_some() {
+                ws.factory_note_seen(cx);
+            }
             async {}
         })
         .detach();

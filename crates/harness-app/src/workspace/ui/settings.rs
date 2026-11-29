@@ -598,7 +598,26 @@ impl HarnessWorkspace {
                 .child(hint(
                     "Factory runs beyond this wait in a queue and start, oldest first, as running ones finish. Runs waiting on you or on CI don't count.",
                     hx,
-                ));
+                ))
+                .child(section_title("Sleep"))
+                .child(
+                    toggle_row(
+                        focus,
+                        "factory-keep-awake-toggle",
+                        "Keep this Mac awake while factory runs are pending",
+                        "While a run is running, queued or waiting on a usage limit.",
+                        self.prefs.factory_keep_awake,
+                        hx,
+                        cx,
+                    )
+                    .on_click(cx.listener(|ws, _, _, cx| {
+                        cx.stop_propagation();
+                        ws.prefs.factory_keep_awake = !ws.prefs.factory_keep_awake;
+                        ws.save_prefs(cx);
+                        ws.factory_sync_awake();
+                        cx.notify();
+                    })),
+                );
         }
 
         if sec == S::Notifications {

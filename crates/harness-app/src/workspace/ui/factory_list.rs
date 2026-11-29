@@ -11,7 +11,8 @@ use crate::workspace::factory::triage_answer;
 use crate::workspace::factory_board::{
     BoardEntry, CurrentTone, Group, ListRow, RowAction, StageMark, chip_marks, display_stamp,
     elapsed_text, group_header, group_of, grouped, idea_line, item_line, local_offset_secs,
-    pr_number, pr_url, progress_label, queue_places, queued_text, row_line,
+    morning_summary, pr_number, pr_url, progress_label, queue_places, queued_text, row_line,
+    summary_line, summary_parts,
 };
 
 /// A row's state dot.
@@ -155,8 +156,63 @@ impl HarnessWorkspace {
                             .child("FACTORY"),
                     ),
             )
+            .children(self.render_factory_summary(hx, cx))
             .child(list)
             .into_any_element()
+    }
+
+    /// The morning summary under the list's title: what happened since the
+    /// view was last open, each count a link to the first run of its group.
+    /// Nothing while every count is 0.
+    fn render_factory_summary(&self, hx: &HarnessTheme, cx: &mut Context<Self>) -> Option<AnyElement> {
+        let since = self.factory_summary_since();
+        let summary = morning_summary(self.factory_board.iter().map(|e| &e.run), since);
+        let (now, offset) = (now_secs(), local_offset_secs());
+        let (prefix, parts) = summary_parts(&summary, since, now, offset)?;
+        let mut line = div()
+            .id("factory-summary")
+            .aria_label(summary_line(&summary, since, now, offset).unwrap_or_default())
+            .flex()
+            .flex_wrap()
+            .items_center()
+            .gap_x_1()
+            .px_3()
+            .pb_1()
+            .text_xs()
+            .text_color(hx.tx2)
+            .child(prefix);
+        let groups = grouped(&self.factory_board);
+        for (i, (group, text)) in parts.into_iter().enumerate() {
+            if i > 0 {
+                line = line.child("·");
+            }
+            // The first run of the group, as the list shows it; a "needs
+            // you" count that is all failed runs links to the first of those.
+            let first_of = |g: Group| {
+                groups
+                    .iter()
+                    .find(|(found, _)| *found == g)
+                    .and_then(|(_, rows)| rows.first().map(|r| r.current.run.id.clone()))
+            };
+            let first = first_of(group).or_else(|| (group == Group::NeedsYou).then(|| first_of(Group::Failed)).flatten());
+            let accent = hx.accent;
+            line = line.child(
+                div()
+                    .id(("factory-summary-count", i))
+                    .role(gpui::Role::Button)
+                    .aria_label(text.clone())
+                    .when(first.is_some(), |d| {
+                        d.cursor_pointer().hover(move |d| d.text_color(accent))
+                    })
+                    .on_click(cx.listener(move |ws, _, window, cx| {
+                        if let Some(id) = &first {
+                            ws.choose_factory_run(id, window, cx);
+                        }
+                    }))
+                    .child(text),
+            );
+        }
+        Some(line.into_any_element())
     }
 
     /// The one action button of run `e`'s row, while it has one; it acts

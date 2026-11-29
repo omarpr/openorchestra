@@ -1009,6 +1009,117 @@ pub(crate) fn until_text(until: &str, now_secs: u64, offset_secs: i32) -> String
     format!("until {when}")
 }
 
+/// What the factory did since the owner last had the Factory view open:
+/// the morning summary line's counts.
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub(crate) struct Summary {
+    /// Runs completed since (epoch seconds) the owner last looked.
+    pub done: usize,
+    /// Runs waiting on the owner now (an answer, an approval, a login or a
+    /// permission to give), and runs that failed since: a failed run needs
+    /// the owner's Retry, and the line has no count of its own for it.
+    pub needs_you: usize,
+    /// Runs waiting out a usage limit now.
+    pub limited: usize,
+    /// The earliest of their resets (RFC 3339), if any is waiting.
+    pub limited_until: Option<String>,
+    /// Runs working now.
+    pub running: usize,
+}
+
+impl Summary {
+    /// Nothing to say: no run is done, waiting or running.
+    pub(crate) fn is_empty(&self) -> bool {
+        self.done + self.needs_you + self.limited + self.running == 0
+    }
+}
+
+/// When `run` finished, in epoch seconds: its last attempt's end, else its
+/// start.
+fn finished_secs(run: &Run) -> u64 {
+    run.attempts
+        .iter()
+        .rev()
+        .find_map(|a| a.finished_at.as_deref()?.trim().parse::<u64>().ok())
+        .or_else(|| run.created_at.trim().parse().ok())
+        .unwrap_or(0)
+}
+
+/// The morning summary of `runs` since `since` (epoch seconds): the runs
+/// that completed after it, and those needing the owner, waiting on a limit
+/// or running now (the states are today's, whenever they began).
+pub(crate) fn morning_summary<'a>(runs: impl IntoIterator<Item = &'a Run>, since: u64) -> Summary {
+    let mut summary = Summary::default();
+    let mut until: Option<(i64, &str)> = None;
+    for run in runs {
+        match &run.state {
+            // An item's run is part of its idea, which is counted instead.
+            RunState::Completed if run.parent.is_none() && finished_secs(run) >= since => summary.done += 1,
+            RunState::Failed { .. } if finished_secs(run) >= since => summary.needs_you += 1,
+            RunState::NeedsYou { .. } | RunState::AwaitingApproval { .. } => summary.needs_you += 1,
+            RunState::Running { .. } => summary.running += 1,
+            RunState::Limited { until: at, .. } => {
+                summary.limited += 1;
+                // An unreadable stamp sorts last, so a readable one wins.
+                let key = chrono::DateTime::parse_from_rfc3339(at)
+                    .map(|t| t.timestamp())
+                    .unwrap_or(i64::MAX);
+                if until.is_none_or(|(best, _)| key < best) {
+                    until = Some((key, at));
+                }
+            }
+            _ => {}
+        }
+    }
+    summary.limited_until = until.map(|(_, at)| at.to_string());
+    summary
+}
+
+/// The summary line as its parts: `Since 11:02pm:`, then each count with
+/// the group it links to (`4 done`, `1 needs you`, `1 waiting on limit
+/// (until 10:20am)`, `2 running`). `None` when every count is 0. `since`
+/// and `now_secs` are epoch seconds.
+pub(crate) fn summary_parts(
+    summary: &Summary,
+    since: u64,
+    now_secs: u64,
+    offset_secs: i32,
+) -> Option<(String, [(Group, String); 4])> {
+    if summary.is_empty() {
+        return None;
+    }
+    let since = display_stamp(&since.to_string(), now_secs, offset_secs);
+    let limit = match &summary.limited_until {
+        Some(until) => format!(" ({})", until_text(until, now_secs, offset_secs)),
+        None => String::new(),
+    };
+    Some((
+        format!("Since {since}:"),
+        [
+            (Group::Done, format!("{} done", summary.done)),
+            (Group::NeedsYou, format!("{} needs you", summary.needs_you)),
+            (Group::Limited, format!("{} waiting on limit{limit}", summary.limited)),
+            (Group::Running, format!("{} running", summary.running)),
+        ],
+    ))
+}
+
+/// The summary line whole, `Since 11:02pm: 4 done · 1 needs you · 1 waiting
+/// on limit (until 10:20am) · 2 running`; `None` when every count is 0.
+pub(crate) fn summary_line(summary: &Summary, since: u64, now_secs: u64, offset_secs: i32) -> Option<String> {
+    let (since, parts) = summary_parts(summary, since, now_secs, offset_secs)?;
+    let counts: Vec<String> = parts.into_iter().map(|(_, text)| text).collect();
+    Some(format!("{since} {}", counts.join(" · ")))
+}
+
+/// A workflow's permission level for people.
+pub(crate) fn permissions_label(permissions: ::factory::Permissions) -> &'static str {
+    match permissions {
+        ::factory::Permissions::Guarded => "Guarded",
+        ::factory::Permissions::Unattended => "Unattended",
+    }
+}
+
 /// `stamp` (epoch seconds) as local 12-hour time, `4:55am`; with the date
 /// in front when it is not the same local day as `now_secs`,
 /// `Nov 26, 9:46pm`, and the year too when it is not the same year,
@@ -1845,6 +1956,80 @@ pub(crate) mod tests {
 
     fn running(stage: &str) -> RunState {
         RunState::Running { stage: stage.into() }
+    }
+
+    #[test]
+    fn morning_summary_counts_since_last_seen() {
+        let finished = |id: &str, at: &str| {
+            let mut r = run(id, "1795900000", RunState::Completed);
+            let mut a = attempt("handoff", "1795900000", None);
+            a.finished_at = Some(at.to_string());
+            r.attempts.push(a);
+            r
+        };
+        let limited = |id: &str, until: &str| {
+            run(id, "1795900000", RunState::Limited {
+                stage: "implement".into(),
+                agent: "codex".into(),
+                until: until.into(),
+            })
+        };
+        let runs = [
+            finished("before", "1795950000"),
+            finished("after", "1795960000"),
+            finished("after-too", "1795960001"),
+            run("asks", "1795900000", RunState::NeedsYou { stage: "s".into(), question: "q".into() }),
+            run("approve", "1795900000", RunState::AwaitingApproval { stage: "s".into() }),
+            limited("late", "2026-11-29T16:00:00Z"),
+            limited("soon", "2026-11-29T15:20:00Z"),
+            run("going", "1795900000", running("implement")),
+            run("waits", "1795900000", RunState::Queued { since: "1".into() }),
+            // Failed before `since`: not news. Failed after it: needs you.
+            run("broke", "1795900000", RunState::Failed { stage: "s".into(), reason: "r".into() }),
+            {
+                let mut r = run("broke-now", "1795900000", RunState::Failed { stage: "s".into(), reason: "r".into() });
+                let mut a = attempt("implement", "1795900000", None);
+                a.finished_at = Some("1795960002".into());
+                r.attempts.push(a);
+                r
+            },
+            // An item is its idea's, counted once with it.
+            {
+                let mut r = finished("item", "1795960003");
+                r.parent = Some("after".into());
+                r
+            },
+        ];
+        let since = 1_795_955_000;
+        let summary = morning_summary(&runs, since);
+        assert_eq!(
+            summary,
+            Summary {
+                done: 2,
+                needs_you: 3,
+                limited: 2,
+                limited_until: Some("2026-11-29T15:20:00Z".into()),
+                running: 1,
+            }
+        );
+        // From before them all, the earlier completion counts too.
+        assert_eq!(morning_summary(&runs, 0).done, 3);
+        assert_eq!(morning_summary(&runs, 0).needs_you, 4);
+        // 14:00Z, 9:00am at UTC−5; since 7:23am.
+        let (now, offset) = (1_795_960_800, -5 * 3600);
+        assert_eq!(
+            summary_line(&summary, since, now, offset).unwrap(),
+            "Since 7:23am: 2 done · 3 needs you · 2 waiting on limit (until 10:20am) · 1 running"
+        );
+        // Without a limit the count stands alone; with nothing at all the line is hidden.
+        let none = morning_summary(&[run("going", "1", running("implement"))], since);
+        assert_eq!(
+            summary_line(&none, since, now, offset).unwrap(),
+            "Since 7:23am: 0 done · 0 needs you · 0 waiting on limit · 1 running"
+        );
+        assert_eq!(summary_line(&morning_summary([], since), since, now, offset), None);
+        let queued_only = morning_summary(&[run("q", "1", RunState::Queued { since: "1".into() })], since);
+        assert_eq!(summary_line(&queued_only, since, now, offset), None);
     }
 
     #[test]

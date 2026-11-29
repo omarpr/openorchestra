@@ -11,8 +11,10 @@ use super::new_task::{checkbox_box, task_input};
 use super::workflows_view::{EntryKind, Selection, WorkflowsView};
 use crate::workspace::workflow_edit::{
     AGENT_CHOICES, EditOp, JOB_CHOICES, Side, TextField, Typed, agent_label, boxes, effort_choices,
-    effort_label, job_label, one_line, split_choices, split_label, takes_lines, typed,
+    effort_label, job_label, one_line, permissions_warning, split_choices, split_label, takes_lines,
+    typed, PERMISSION_CHOICES,
 };
+use crate::workspace::factory_board::permissions_label;
 
 /// The header's and side panel's text boxes for one of your workflows,
 /// made afresh from the workflow whenever the selection changes or a click
@@ -241,6 +243,9 @@ impl HarnessWorkspace {
             let start = Choice::list(
                 bp.stages.keys().map(|k| (k.clone(), *k == bp.start, EditOp::Start(k.clone()))),
             );
+            let permissions = Choice::list(PERMISSION_CHOICES.map(|p| {
+                (permissions_label(p).to_string(), p == bp.permissions, EditOp::SetPermissions(p))
+            }));
             return col
                 .child(
                     panel_section("Basics", true, hx)
@@ -253,7 +258,23 @@ impl HarnessWorkspace {
                             "Start stage",
                             self.panel_picker(view, panel.is_some(), "start", bp.start.clone(), start, hx, cx),
                             hx,
-                        )),
+                        ))
+                        .child(panel_row(
+                            "Permissions",
+                            self.panel_picker(
+                                view,
+                                panel.is_some(),
+                                "permissions",
+                                permissions_label(bp.permissions).into(),
+                                permissions,
+                                hx,
+                                cx,
+                            ),
+                            hx,
+                        ))
+                        .children(permissions_warning(bp.permissions).map(|warning| {
+                            div().text_xs().text_color(hx.amber).child(warning)
+                        })),
                 )
                 .into_any_element();
         };
