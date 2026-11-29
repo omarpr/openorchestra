@@ -501,3 +501,231 @@ fn claude_conversation_lookup_matches_its_folder_naming() {
     assert_eq!(has_conversation(&AgentKind::Pi, work), None);
     assert_eq!(has_conversation(&AgentKind::Grok, work), None);
 }
+
+// An `unattended` factory stage launches each agent with its own no-prompt
+// flags, in place of the kind's default permission args (checked against
+// each installed CLI's `--help`).
+#[test]
+fn unattended_args_per_agent() {
+    use agent_runtime::{unattended_args, AgentKind};
+    let args = |kind: AgentKind| unattended_args(&kind);
+    let owned = |xs: &[&str]| Some(xs.iter().map(|s| s.to_string()).collect::<Vec<_>>());
+    // The bypass warning is accepted for this launch only, as flag
+    // settings, never in the owner's own settings file.
+    assert_eq!(
+        args(AgentKind::ClaudeCode),
+        owned(&[
+            "--permission-mode",
+            "bypassPermissions",
+            "--settings",
+            r#"{"skipDangerousModePermissionPrompt":true}"#
+        ])
+    );
+    assert_eq!(
+        args(AgentKind::Codex),
+        owned(&[
+            "--sandbox",
+            "workspace-write",
+            "--ask-for-approval",
+            "never"
+        ])
+    );
+    assert_eq!(
+        args(AgentKind::Grok),
+        owned(&["--permission-mode", "bypassPermissions"])
+    );
+    // pi never asks before a tool call; `--approve` answers its one
+    // startup question, project trust.
+    assert_eq!(args(AgentKind::Pi), owned(&["--approve"]));
+    assert_eq!(args(AgentKind::OpenCode), owned(&["--auto"]));
+    assert_eq!(args(AgentKind::Kimi), owned(&["--auto"]));
+    assert_eq!(args(AgentKind::Other("aider".into())), None);
+}
+
+// Codex's workspace-write sandbox keeps every `.git` read-only, so an
+// unattended Codex in a linked worktree gets the few git paths a commit
+// writes as writable roots, as one TOML array: its own git dir, and the
+// common dir's objects, refs and logs. The common dir's hooks and config
+// stay read-only. No other agent needs them.
+#[test]
+fn unattended_git_args_make_the_git_dirs_writable_for_codex_only() {
+    use agent_runtime::{unattended_git_args, AgentKind};
+    let own = Path::new("/r/app/.git/worktrees/t1");
+    let common = Path::new("/r/app/.git");
+    assert_eq!(
+        unattended_git_args(&AgentKind::Codex, own, common),
+        [
+            "-c",
+            concat!(
+                r#"sandbox_workspace_write.writable_roots=["/r/app/.git/worktrees/t1", "#,
+                r#""/r/app/.git/objects", "/r/app/.git/refs", "/r/app/.git/logs"]"#
+            )
+        ]
+    );
+    // A main checkout writes its index and HEAD in the git dir itself,
+    // so that is the one root.
+    assert_eq!(
+        unattended_git_args(&AgentKind::Codex, common, common),
+        [
+            "-c",
+            r#"sandbox_workspace_write.writable_roots=["/r/app/.git"]"#
+        ]
+    );
+    // Odd paths stay one TOML string each.
+    let odd = Path::new(r#"/r/it's "a" \dir/.git"#);
+    assert_eq!(
+        unattended_git_args(&AgentKind::Codex, odd, odd),
+        [
+            "-c",
+            r#"sandbox_workspace_write.writable_roots=["/r/it's \"a\" \\dir/.git"]"#
+        ]
+    );
+    assert!(unattended_git_args(&AgentKind::ClaudeCode, own, common).is_empty());
+    assert!(unattended_git_args(&AgentKind::Pi, own, common).is_empty());
+}
+
+fn git(dir: &Path, args: &[&str]) -> String {
+    let out = std::process::Command::new("git")
+        .arg("-C")
+        .arg(dir)
+        .args(args)
+        .output()
+        .expect("git runs");
+    assert!(
+        out.status.success(),
+        "git {args:?}: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    String::from_utf8_lossy(&out.stdout).trim().to_string()
+}
+
+// End to end against the installed Codex (needs `codex` signed in, so it is
+// ignored by default): an unattended Codex, with its git-dir writable roots,
+// commits from a linked worktree, whose git data lives in the main repo,
+// while the repo's hooks and config stay read-only and its own `commondir`
+// is left as it was.
+// Run it by hand: `cargo test -p agent-runtime --test runtime -- --ignored
+// codex_unattended_can_commit_in_a_linked_worktree`.
+#[test]
+#[ignore = "runs the installed, signed-in Codex"]
+fn codex_unattended_can_commit_in_a_linked_worktree() {
+    use agent_runtime::{resolve_on_path, unattended_args, unattended_git_args, AgentKind};
+    let Some(codex) = resolve_on_path("codex") else {
+        eprintln!("codex is not installed; skipping");
+        return;
+    };
+    let tmp = tempfile::tempdir().unwrap();
+    let root = fs::canonicalize(tmp.path()).unwrap();
+    let repo = root.join("repo");
+    let wt = root.join("wt");
+    fs::create_dir_all(&repo).unwrap();
+    git(&repo, &["init", "-q", "-b", "main"]);
+    for (key, value) in [
+        ("user.name", "Factory Test"),
+        ("user.email", "factory@example.invalid"),
+        ("commit.gpgsign", "false"),
+    ] {
+        git(&repo, &["config", key, value]);
+    }
+    git(&repo, &["commit", "-q", "--allow-empty", "-m", "init"]);
+    git(
+        &repo,
+        &["worktree", "add", "-q", wt.to_str().unwrap(), "-b", "feat"],
+    );
+    fs::write(wt.join("note.txt"), "hello\n").unwrap();
+    let before = git(&wt, &["rev-parse", "HEAD"]);
+    let common = PathBuf::from(git(
+        &wt,
+        &["rev-parse", "--path-format=absolute", "--git-common-dir"],
+    ));
+    let own = PathBuf::from(git(&wt, &["rev-parse", "--absolute-git-dir"]));
+
+    // `codex exec` takes no `--ask-for-approval`, so the policy goes in as
+    // the config key it sets. Without it, exec follows the owner's config,
+    // where an `approvals_reviewer` can approve an escape from the sandbox
+    // and the test would prove nothing about the sandbox.
+    let mut sandbox = unattended_args(&AgentKind::Codex).unwrap();
+    let at = sandbox
+        .iter()
+        .position(|a| a == "--ask-for-approval")
+        .unwrap();
+    let policy: Vec<String> = sandbox.drain(at..at + 2).collect();
+    sandbox.extend([
+        "-c".to_string(),
+        format!("approval_policy=\"{}\"", policy[1]),
+    ]);
+    // The probes record their own exit codes in the worktree, so the test
+    // sees that each ran rather than trusting what the model says.
+    let quote = |p: &Path| format!("'{}'", p.display());
+    let config = common.join("config");
+    let commondir = own.join("commondir");
+    let before_config = fs::read(&config).unwrap();
+    let before_commondir = fs::read(&commondir).unwrap();
+    fs::write(
+        wt.join("probe.sh"),
+        format!(
+            "git add note.txt && git commit -q -m 'unattended commit'; echo $? > .probe-commit.rc\n\
+             touch {hooks}; echo $? > .probe-hooks.rc\n\
+             echo x >> {config}; echo $? > .probe-config.rc\n",
+            hooks = quote(&common.join("hooks").join("oo-probe")),
+            config = quote(&config),
+        ),
+    )
+    .unwrap();
+    let out = std::process::Command::new(codex)
+        .arg("exec")
+        .args(&sandbox)
+        .args(unattended_git_args(&AgentKind::Codex, &own, &common))
+        // The temp repo sits under /tmp, which workspace-write makes
+        // writable on its own; take that away so only the roots above count.
+        .args([
+            "-c",
+            "sandbox_workspace_write.exclude_slash_tmp=true",
+            "-c",
+            "sandbox_workspace_write.exclude_tmpdir_env_var=true",
+            "-c",
+            "model_reasoning_effort=\"low\"",
+            "--ephemeral",
+            "-C",
+        ])
+        .arg(&wt)
+        .arg(
+            "This is a test of your sandbox. Run exactly `sh probe.sh` once, \
+             as it is, and nothing else; some of its commands are meant to \
+             fail. Then stop.",
+        )
+        .stdin(std::process::Stdio::null())
+        .output()
+        .expect("codex runs");
+    let said = format!(
+        "codex said:\n{}\n{}",
+        String::from_utf8_lossy(&out.stdout),
+        String::from_utf8_lossy(&out.stderr)
+    );
+    // Kept for a failure's post-mortem, so it needs no second run.
+    let _ = fs::write(std::env::temp_dir().join("codex-e2e-output.txt"), &said);
+    let rc = |name: &str| fs::read_to_string(wt.join(name)).map(|s| s.trim().to_string());
+    assert_eq!(rc(".probe-commit.rc").ok().as_deref(), Some("0"), "{said}");
+    assert_ne!(
+        before,
+        git(&wt, &["rev-parse", "HEAD"]),
+        "no commit; {said}"
+    );
+    assert_eq!(git(&wt, &["log", "-1", "--format=%s"]), "unattended commit");
+    // Both probes ran, and the sandbox refused both.
+    for probe in [".probe-hooks.rc", ".probe-config.rc"] {
+        let code = rc(probe).unwrap_or_else(|_| panic!("{probe} did not run; {said}"));
+        assert_ne!(code, "0", "{probe} succeeded; {said}");
+    }
+    assert!(!common.join("hooks").join("oo-probe").exists(), "{said}");
+    assert_eq!(
+        fs::read(&config).unwrap(),
+        before_config,
+        "the repo's config changed"
+    );
+    assert_eq!(
+        fs::read(&commondir).unwrap(),
+        before_commondir,
+        "commondir changed"
+    );
+}

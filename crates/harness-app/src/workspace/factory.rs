@@ -18,6 +18,7 @@ use super::factory_board::{
     AgentWatch, ItemBranch, RestackItem, RestackOnto, RestackStep, attempt_tab_finished, has_open_questions,
     restack_plan, stage_tab_title,
 };
+use super::factory_link::{GitLink, Linked};
 use super::factory_queue::{cap_full, queue_next, CapRun};
 use forge::Forge;
 use futures::future::Either;
@@ -650,6 +651,23 @@ pub(crate) fn stage_flags(
     model.into_iter().chain(effort).flatten().collect()
 }
 
+/// How a stage of a workflow at `permissions` launches unattended: `None`
+/// under `guarded`, which pre-trusts nothing and so never looks up `homes`.
+/// `git_common`: the worktree's verified common git dir ([`GitLink`]).
+pub(crate) fn stage_unattended(
+    permissions: ::factory::Permissions,
+    homes: impl FnOnce() -> Option<super::factory_trust::AgentHomes>,
+    git_common: Option<PathBuf>,
+) -> Option<super::state::Unattended> {
+    match permissions {
+        ::factory::Permissions::Guarded => None,
+        ::factory::Permissions::Unattended => Some(super::state::Unattended {
+            homes: homes(),
+            git_common,
+        }),
+    }
+}
+
 /// A factory run's `request` input: the brief's text, then its attached
 /// `images` as the brief lists them, so every stage's prompt names them.
 pub(crate) fn factory_request(brief: &str, images: &[PathBuf]) -> String {
@@ -662,13 +680,26 @@ pub(crate) fn factory_request(brief: &str, images: &[PathBuf]) -> String {
 }
 
 /// Why `bp` cannot run on a task of `task_kind`: the first agent stage, in
-/// running order, whose agent the factory cannot drive, is not `installed`,
-/// or has a custom launch command (`overridden`). `None` when every one can.
+/// running order, whose agent the factory cannot drive, cannot run
+/// unattended (for an `unattended` workflow), is not `installed`, or has a
+/// custom launch command (`overridden`). `None` when every one can.
 pub(crate) fn workflow_refusal(
     bp: &Blueprint,
     task_kind: &AgentKind,
     installed: &dyn Fn(&AgentKind) -> bool,
     overridden: &dyn Fn(&AgentKind) -> bool,
+) -> Option<String> {
+    let unattended = |kind: &AgentKind| agent_runtime::unattended_args(kind).is_some();
+    refusal_with(bp, task_kind, installed, overridden, &unattended)
+}
+
+/// [`workflow_refusal`], with whether a kind has an unattended mode given.
+fn refusal_with(
+    bp: &Blueprint,
+    task_kind: &AgentKind,
+    installed: &dyn Fn(&AgentKind) -> bool,
+    overridden: &dyn Fn(&AgentKind) -> bool,
+    has_unattended: &dyn Fn(&AgentKind) -> bool,
 ) -> Option<String> {
     bp.stage_order()
         .into_iter()
@@ -680,6 +711,10 @@ pub(crate) fn workflow_refusal(
             let name = &stage.name;
             if !factory_supported(&kind) {
                 Some(format!("{name} needs {agent}, which the factory cannot run yet"))
+            } else if bp.permissions == ::factory::Permissions::Unattended
+                && !has_unattended(&kind)
+            {
+                Some(format!("{name} needs {agent}, which can't run unattended"))
             } else if !installed(&kind) {
                 Some(format!("{name} needs {agent}, which isn't installed"))
             } else if overridden(&kind) {
@@ -2005,6 +2040,8 @@ pub(crate) struct DeadlineRunner {
     push_limit: Duration,
     killed: std::sync::Arc<std::sync::Mutex<Option<Duration>>>,
     make: MakeCommand,
+    /// Checked before every command when set ([`Self::linked`]).
+    link: Option<std::sync::Arc<GitLink>>,
 }
 
 impl DeadlineRunner {
@@ -2030,7 +2067,15 @@ impl DeadlineRunner {
             push_limit: limit,
             killed: Default::default(),
             make: std::sync::Arc::new(make),
+            link: None,
         }
+    }
+
+    /// This runner, refusing every command once the worktree's git link
+    /// is not `link` ([`GitLink::check`]).
+    pub(crate) fn linked(mut self, link: std::sync::Arc<GitLink>) -> Self {
+        self.link = Some(link);
+        self
     }
 
     /// The deadline a command was killed at since this was last asked, if
@@ -2064,6 +2109,7 @@ impl DeadlineRunner {
     /// helper it left behind holding the pipes open never holds Restack.
     fn bounded(&self, cwd: Option<&Path>, program: &str, args: &[&str]) -> std::io::Result<(Option<i32>, String, String)> {
         use std::io::Read;
+        super::factory_link::check_link(self.link.as_deref())?;
         let limit = self.limit_for(program, args);
         let mut cmd = (self.make)(program, args);
         if let Some(dir) = cwd {
@@ -2634,9 +2680,25 @@ fn open_or_find_pr(
     }
 }
 
-/// The commit at `cwd`'s HEAD (`git rev-parse HEAD`).
-fn head_commit(cwd: &Path) -> Result<String, String> {
-    let head = worktrees::CommandRunner::run(&NoPromptRunner, Some(cwd), "git", &["rev-parse", "HEAD"])
+/// Push `cwd`'s branch `req.branch` to the default remote, then open its
+/// draft PR (or find the one open), all with `runner`.
+fn push_and_open<R>(runner: &R, cwd: &Path, req: &forge::CreatePrRequest) -> Result<String, String>
+where
+    R: worktrees::CommandRunner + forge::CommandRunner + Clone,
+{
+    let git = GitWorktrees::new(runner.clone());
+    let remote = git
+        .default_remote(cwd)
+        .ok_or_else(|| "the repository has no remote to push to".to_string())?;
+    git.push(cwd, Some((remote.as_str(), req.branch.as_str())))
+        .map_err(|e| e.to_string())?;
+    open_or_find_pr(&GhCli::with_runner(runner.clone()), cwd, req)
+}
+
+/// The commit at `cwd`'s HEAD (`git rev-parse HEAD`), read with `runner`.
+fn head_commit(runner: &impl worktrees::CommandRunner, cwd: &Path) -> Result<String, String> {
+    let head = runner
+        .run(Some(cwd), "git", &["rev-parse", "HEAD"])
         .map_err(|e| e.to_string())?;
     let commit = head.stdout.trim().to_string();
     if head.status != Some(0) || commit.is_empty() {
@@ -2647,21 +2709,32 @@ fn head_commit(cwd: &Path) -> Result<String, String> {
 
 /// For a CI watch: the commit at `cwd`'s HEAD, after pushing it to
 /// `branch` on the default remote (a no-op when the remote is current).
-fn push_for_watch(cwd: &Path, branch: &str) -> Result<String, String> {
-    let git = GitWorktrees::new(NoPromptRunner);
+fn push_for_watch<R: worktrees::CommandRunner + Clone>(runner: &R, cwd: &Path, branch: &str) -> Result<String, String> {
+    let git = GitWorktrees::new(runner.clone());
     let remote = git
         .default_remote(cwd)
         .ok_or_else(|| "the repository has no remote to push to".to_string())?;
-    let commit = head_commit(cwd)?;
+    let commit = head_commit(runner, cwd)?;
     git.push(cwd, Some((remote.as_str(), branch)))
         .map_err(|e| e.to_string())?;
     Ok(commit)
 }
 
+/// The runner for a factory job's git and gh in a worktree whose link must
+/// be `link`: [`NoPromptRunner`]'s, refusing everything once it is not.
+fn linked(link: &std::sync::Arc<GitLink>) -> Linked<NoPromptRunner> {
+    Linked::new(NoPromptRunner, link.clone())
+}
+
+/// [`GitLink::expect`] for a job's background thread, shared by its runners.
+fn expect_link(repo_root: Option<&Path>, cwd: &Path) -> Result<std::sync::Arc<GitLink>, String> {
+    GitLink::expect(repo_root, cwd).map(std::sync::Arc::new)
+}
+
 /// Runs the handoff's git and gh with git's terminal prompts off, so a push
 /// that needs credentials fails instead of waiting on a prompt in no window.
 #[derive(Debug, Clone, Copy)]
-struct NoPromptRunner;
+pub(crate) struct NoPromptRunner;
 
 impl NoPromptRunner {
     fn output(cwd: Option<&Path>, program: &str, args: &[&str]) -> std::io::Result<std::process::Output> {
@@ -3782,13 +3855,17 @@ impl HarnessWorkspace {
         let old_cut = live.run.cut_from.clone();
         let read_cut = old_cut.clone();
         self.factory.worktree_jobs.begin(&task_id);
+        let repo_root = self.factory_repo_root(run_id);
         let run_id = run_id.to_string();
         cx.spawn_in(window, async move |view, cx| {
             let prepared = cx
                 .background_spawn(async move {
-                    let git = GitWorktrees::new(NoPromptRunner);
-                    prepare_item_branch(&git, &cwd, &branch, &from)
-                        .map(|cut| cut.filter(|c| cut_moves(&git, &cwd, old_cut.as_deref(), c)))
+                    let link = expect_link(repo_root.as_deref(), &cwd)?;
+                    link.guard(|| {
+                        let git = GitWorktrees::new(linked(&link));
+                        prepare_item_branch(&git, &cwd, &branch, &from)
+                            .map(|cut| cut.filter(|c| cut_moves(&git, &cwd, old_cut.as_deref(), c)))
+                    })
                 })
                 .await;
             view.update_in(cx, |ws, window, cx| {
@@ -3874,20 +3951,27 @@ impl HarnessWorkspace {
         };
         let cwd = live.cwd.clone();
         let attempts = live.run.attempts.len();
+        let repo_root = self.factory_repo_root(run_id);
         let run_id = run_id.to_string();
         cx.spawn_in(window, async move |view, cx| {
             let default_ref = cx
                 .background_spawn(async move {
-                    let git = GitWorktrees::new(NoPromptRunner);
-                    default_base(&git, &cwd)
-                        .map(|(_, base)| base)
-                        .or_else(|| git.default_branch(&cwd).ok())
-                        .unwrap_or_else(|| "main".to_string())
+                    let link = expect_link(repo_root.as_deref(), &cwd)?;
+                    link.guard(|| {
+                        let git = GitWorktrees::new(linked(&link));
+                        Ok(default_base(&git, &cwd)
+                            .map(|(_, base)| base)
+                            .or_else(|| git.default_branch(&cwd).ok())
+                            .unwrap_or_else(|| "main".to_string()))
+                    })
                 })
                 .await;
             view.update_in(cx, |ws, window, cx| {
                 if ws.factory_on_attempts(&run_id, attempts) {
-                    ws.factory_split_with(&run_id, &default_ref, window, cx);
+                    match default_ref {
+                        Ok(default_ref) => ws.factory_split_with(&run_id, &default_ref, window, cx),
+                        Err(note) => ws.fail_factory_run(&run_id, &note, window, cx),
+                    }
                 }
             })
             .ok();
@@ -4076,6 +4160,13 @@ impl HarnessWorkspace {
             }
             None => (task_kind, Vec::new()),
         };
+        // No git runs in a worktree whose git link was changed (see
+        // factory_link), and no agent starts there.
+        let link = GitLink::expect(self.factory_repo_root(run_id).as_deref(), &cwd);
+        if let Err(note) = link.as_ref().map_err(String::clone).and_then(GitLink::check) {
+            return self.fail_factory_run(run_id, &note, window, cx);
+        }
+        let git_common = link.ok().map(|link| link.common().to_path_buf());
         if let Err(e) = self.manager.git().exclude_locally(&cwd, &[".harness/"]) {
             log::warn!("could not exclude .harness/ in {}: {e}", cwd.display());
         }
@@ -4106,9 +4197,15 @@ impl HarnessWorkspace {
         if let Err(e) = ::factory::keep_prompt(&runs_dir, run_id, stage, attempt, &prompt) {
             log::warn!("could not keep the {stage} prompt of factory run {run_id}: {e}");
         }
+        let unattended = stage_unattended(
+            self.factory.runs[run_id].blueprint.permissions,
+            super::factory_trust::AgentHomes::from_env,
+            git_common,
+        );
         let first = super::state::FirstTurn::Stage {
             prompt: ::factory::launch_line(&prompt_path),
             flags,
+            unattended,
         };
         let title = stage_tab_title(&agent_short_name(&kind), stage, false);
         let Some(tab_id) =
@@ -4542,11 +4639,23 @@ impl HarnessWorkspace {
         };
         let cwd = live.cwd.clone();
         let attempts = live.run.attempts.len();
+        let repo_root = self.factory_repo_root(run_id);
         let run_id = run_id.to_string();
         cx.spawn_in(window, async move |view, cx| {
-            let head = cx.background_spawn(async move { head_commit(&cwd) }).await;
+            // Outer: the worktree's git link; inner: the read itself.
+            let head = cx
+                .background_spawn(async move {
+                    let link = expect_link(repo_root.as_deref(), &cwd)?;
+                    link.check()?;
+                    Ok::<_, String>(head_commit(&linked(&link), &cwd))
+                })
+                .await;
             view.update_in(cx, |ws, window, cx| {
                 if ws.factory_on_attempts(&run_id, attempts) {
+                    let head = match head {
+                        Ok(head) => head,
+                        Err(note) => return ws.fail_factory_run(&run_id, &note, window, cx),
+                    };
                     let head = head
                         .inspect_err(|e| log::warn!("factory deliver: {e}"))
                         .ok();
@@ -4594,13 +4703,17 @@ impl HarnessWorkspace {
                 let attempts = live.run.attempts.len();
                 let repo_root = self.factory_repo_root(run_id);
                 let run_id = run_id.to_string();
+                let link_root = repo_root.clone();
                 cx.spawn_in(window, async move |view, cx| {
                     let ready_url = url.clone();
                     let result = cx
                         .background_spawn(async move {
-                            GhCli::with_runner(NoPromptRunner)
-                                .mark_ready(&cwd, &ready_url)
-                                .map_err(|e| forge_error_text(&e))
+                            let link = expect_link(link_root.as_deref(), &cwd)?;
+                            link.guard(|| {
+                                GhCli::with_runner(linked(&link))
+                                    .mark_ready(&cwd, &ready_url)
+                                    .map_err(|e| forge_error_text(&e))
+                            })
                         })
                         .await;
                     view.update_in(cx, |ws, window, cx| {
@@ -4656,16 +4769,12 @@ impl HarnessWorkspace {
         let attempts = live.run.attempts.len();
         let repo_root = self.factory_repo_root(run_id);
         let run_id = run_id.to_string();
+        let link_root = repo_root.clone();
         cx.spawn_in(window, async move |view, cx| {
             let result = cx
                 .background_spawn(async move {
-                    let git = GitWorktrees::new(NoPromptRunner);
-                    let remote = git
-                        .default_remote(&cwd)
-                        .ok_or_else(|| "the repository has no remote to push to".to_string())?;
-                    git.push(&cwd, Some((remote.as_str(), req.branch.as_str())))
-                        .map_err(|e| e.to_string())?;
-                    open_or_find_pr(&GhCli::with_runner(NoPromptRunner), &cwd, &req)
+                    let link = expect_link(link_root.as_deref(), &cwd)?;
+                    link.guard(|| push_and_open(&linked(&link), &cwd, &req))
                 })
                 .await;
             view.update_in(cx, |ws, window, cx| {
@@ -4750,24 +4859,28 @@ impl HarnessWorkspace {
         let old_cut = live.run.cut_from.clone();
         let read_cut = old_cut.clone();
         self.factory.worktree_jobs.begin(&task_id);
+        let repo_root = self.factory_repo_root(run_id);
         let run_id = run_id.to_string();
         cx.spawn_in(window, async move |view, cx| {
             let result = cx
                 .background_spawn(async move {
-                    let git = GitWorktrees::new(NoPromptRunner);
-                    let (remote, default_ref) = default_base(&git, &cwd)
-                        .ok_or_else(|| "the repository has no remote to fetch from".to_string())?;
-                    let onto = base_ref(item, &task_branch, &default_ref);
-                    // A task branch already pushed is not rewritten; an
-                    // item's own branch always catches up, an item above
-                    // item 1 replaying only its own commits.
-                    let published = item.is_none().then_some(task_branch.as_str());
-                    let cut = sync_cut(item, old_cut.as_deref(), &onto);
-                    let net = DeadlineRunner::new();
-                    let (synced, at) = sync_base(&git, &net, &cwd, &remote, &onto, published, cut)?;
-                    // An item now sits on its base: its new cut point (R29).
-                    let cut = item.and_then(|_| synced_cut(&git, &cwd, old_cut.as_deref(), &synced, at));
-                    Ok((synced.outputs(&onto), cut))
+                    let link = expect_link(repo_root.as_deref(), &cwd)?;
+                    link.guard(|| {
+                        let git = GitWorktrees::new(linked(&link));
+                        let (remote, default_ref) = default_base(&git, &cwd)
+                            .ok_or_else(|| "the repository has no remote to fetch from".to_string())?;
+                        let onto = base_ref(item, &task_branch, &default_ref);
+                        // A task branch already pushed is not rewritten; an
+                        // item's own branch always catches up, an item above
+                        // item 1 replaying only its own commits.
+                        let published = item.is_none().then_some(task_branch.as_str());
+                        let cut = sync_cut(item, old_cut.as_deref(), &onto);
+                        let net = DeadlineRunner::new().linked(link.clone());
+                        let (synced, at) = sync_base(&git, &net, &cwd, &remote, &onto, published, cut)?;
+                        // An item now sits on its base: its new cut point (R29).
+                        let cut = item.and_then(|_| synced_cut(&git, &cwd, old_cut.as_deref(), &synced, at));
+                        Ok((synced.outputs(&onto), cut))
+                    })
                 })
                 .await;
             view.update_in(cx, |ws, window, cx| {
@@ -4852,6 +4965,12 @@ impl HarnessWorkspace {
             task.name.clone(),
             task.slug.clone(),
         );
+        let repo_root = self
+            .data
+            .repos
+            .iter()
+            .find(|r| r.name == member.repo)
+            .map(|r| r.repo_root.clone());
         // Each item's run, and its cut point as of now: the live run's,
         // else the board's.
         let ids: Vec<(u32, String)> = items.iter().map(|(k, _, id)| (*k, id.clone())).collect();
@@ -4875,10 +4994,13 @@ impl HarnessWorkspace {
             // it can touch the worktree after.
             let done = cx
                 .background_spawn(async move {
-                    let git = GitWorktrees::new(NoPromptRunner);
-                    let net = DeadlineRunner::new();
-                    let forge = GhCli::with_runner(net.clone());
-                    restack(&git, &net, &forge, &dir, &branch, &items)
+                    let link = expect_link(repo_root.as_deref(), &dir)?;
+                    link.guard(|| {
+                        let git = GitWorktrees::new(linked(&link));
+                        let net = DeadlineRunner::new().linked(link.clone());
+                        let forge = GhCli::with_runner(net.clone());
+                        restack(&git, &net, &forge, &dir, &branch, &items)
+                    })
                 })
                 .await;
             view.update_in(cx, |ws, window, cx| {
@@ -4972,17 +5094,35 @@ impl HarnessWorkspace {
                 return self.fail_factory_run(run_id, "the task's worktree is gone", window, cx);
             }
         };
+        let repo_root = self.factory_repo_root(run_id);
         let run_id = run_id.to_string();
         cx.spawn_in(window, async move |view, cx| {
             let push_cwd = cwd.clone();
             // Whether the repo has CI, and its default branch (which an
             // item's PR is not stacked on), are read once, with the push.
-            let (pushed, has_workflows, default) = cx
+            // The link found here guards every read of the watch.
+            let (pushed, has_workflows, default, link) = cx
                 .background_spawn(async move {
-                    let default = GitWorktrees::new(NoPromptRunner).default_branch(&push_cwd).ok();
-                    (push_for_watch(&push_cwd, &branch), has_workflow_files(&push_cwd), default)
+                    let link = match expect_link(repo_root.as_deref(), &push_cwd) {
+                        Ok(link) => link,
+                        Err(note) => return (Err(note), false, None, None),
+                    };
+                    let runner = linked(&link);
+                    let pushed = link.guard(|| push_for_watch(&runner, &push_cwd, &branch));
+                    if pushed.is_err() {
+                        return (pushed, false, None, None);
+                    }
+                    let default = GitWorktrees::new(runner).default_branch(&push_cwd).ok();
+                    (pushed, has_workflow_files(&push_cwd), default, Some(link))
                 })
                 .await;
+            let Some(link) = link else {
+                view.update_in(cx, |ws, window, cx| {
+                    ws.factory_ci_pushed(&run_id, attempt, pushed, window, cx)
+                })
+                .ok();
+                return;
+            };
             let started = view
                 .update_in(cx, |ws, window, cx| {
                     ws.factory_ci_pushed(&run_id, attempt, pushed, window, cx)
@@ -5004,9 +5144,9 @@ impl HarnessWorkspace {
                 .flatten()
             {
                 let (read, since) = reading.take().unwrap_or_else(|| {
-                    let (cwd, pr_url) = (cwd.clone(), pr_url.clone());
+                    let (cwd, pr_url, link) = (cwd.clone(), pr_url.clone(), link.clone());
                     let read = cx.background_spawn(async move {
-                        GhCli::with_runner(NoPromptRunner).pr_head_checks(&cwd, &pr_url)
+                        GhCli::with_runner(linked(&link)).pr_head_checks(&cwd, &pr_url)
                     });
                     (read, pushed_at.elapsed())
                 });
@@ -5026,9 +5166,9 @@ impl HarnessWorkspace {
                     }
                 };
                 let failures = if decision == CiDecision::Red {
-                    let (cwd, failed) = (cwd.clone(), checks.clone());
+                    let (cwd, failed, link) = (cwd.clone(), checks.clone(), link.clone());
                     let logs = cx.background_spawn(async move {
-                        let forge = GhCli::with_runner(NoPromptRunner);
+                        let forge = GhCli::with_runner(linked(&link));
                         ci_failures_text(&failed, |id| forge.failed_log(&cwd, id))
                     });
                     let timer = cx.background_executor().timer(CI_LOGS_TIMEOUT);
@@ -5682,6 +5822,64 @@ impl HarnessWorkspace {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    // R7: a factory job runs nothing in a worktree whose `commondir` was
+    // pointed at a planted repository, and says so with the fixed note.
+    #[test]
+    fn a_redirected_worktree_is_neither_pushed_nor_rebased() {
+        use super::super::factory_link::tests::{git, Fixture};
+        let f = Fixture::new();
+        let link = std::sync::Arc::new(f.link());
+        let req = forge::CreatePrRequest {
+            branch: "feat".into(),
+            title: "t".into(),
+            body: "b".into(),
+            base: None,
+            draft: true,
+        };
+        let note = format!(
+            "the worktree's git link points somewhere else ({}); check {} and Retry",
+            f.evil.join(".git").display(),
+            f.wt.join(".git").display()
+        );
+        let remote_main = git(&f.remote, &["rev-parse", "main"]);
+        // Control: an untouched worktree catches up as usual.
+        let synced = link.guard(|| {
+            let git = GitWorktrees::new(linked(&link));
+            let net = DeadlineRunner::new().linked(link.clone());
+            sync_base(&git, &net, &f.wt, "origin", "origin/main", None, None)
+        });
+        assert!(synced.is_ok(), "{synced:?}");
+        f.redirect();
+        let pushed = link.guard(|| push_and_open(&linked(&link), &f.wt, &req));
+        assert_eq!(pushed, Err(note.clone()));
+        let rebased = link.guard(|| {
+            let git = GitWorktrees::new(linked(&link));
+            let net = DeadlineRunner::new().linked(link.clone());
+            sync_base(&git, &net, &f.wt, "origin", "origin/main", None, None)
+        });
+        assert_eq!(rebased.map(|_| ()), Err(note));
+        // A link changed while a job runs: each command is refused even
+        // past the job's first check.
+        let git = GitWorktrees::new(linked(&link));
+        let net = DeadlineRunner::new().linked(link.clone());
+        assert!(sync_base(&git, &net, &f.wt, "origin", "origin/main", None, None).is_err());
+        let refused = restack(&git, &net, &GhCli::with_runner(net.clone()), &f.wt, "feat", &[]);
+        assert!(refused.is_err());
+        assert!(!f.marker.exists(), "a planted hook ran");
+        assert_eq!(git_rev(&f.remote, "main"), remote_main);
+        assert!(git_rev(&f.remote, "feat").is_empty(), "nothing was pushed");
+    }
+
+    fn git_rev(dir: &Path, rev: &str) -> String {
+        let out = std::process::Command::new("git")
+            .arg("-C")
+            .arg(dir)
+            .args(["rev-parse", "--verify", "--quiet", rev])
+            .output()
+            .unwrap();
+        String::from_utf8_lossy(&out.stdout).trim().to_string()
+    }
     use std::path::Path;
     use std::time::Duration;
 
@@ -6660,6 +6858,37 @@ mod tests {
             ),
             None
         );
+    }
+
+    #[test]
+    fn unattended_workflow_refuses_an_agent_without_a_mode() {
+        let all = |_: &AgentKind| true;
+        let never = |_: &AgentKind| false;
+        // Pretend Codex had no unattended mode.
+        let no_codex = |k: &AgentKind| *k != AgentKind::Codex;
+        let mut bp = ready_pr();
+        assert_eq!(
+            refusal_with(&bp, &AgentKind::ClaudeCode, &all, &never, &no_codex),
+            None,
+            "a guarded run needs no unattended mode"
+        );
+        ::factory::edit::set_permissions(&mut bp, ::factory::Permissions::Unattended);
+        assert_eq!(
+            refusal_with(&bp, &AgentKind::ClaudeCode, &all, &never, &no_codex),
+            Some("self_review needs Codex, which can't run unattended".to_string())
+        );
+        // An agent the factory cannot drive at all says so first.
+        bp.stages.get_mut("implement").unwrap().agent = Some("aider".into());
+        assert_eq!(
+            workflow_refusal(&bp, &AgentKind::ClaudeCode, &all, &never),
+            Some("implement needs aider, which the factory cannot run yet".to_string())
+        );
+        // Every agent the factory runs has an unattended mode.
+        for kind in [AgentKind::ClaudeCode, AgentKind::Codex, AgentKind::Pi] {
+            let mut ready = ready_pr();
+            ::factory::edit::set_permissions(&mut ready, ::factory::Permissions::Unattended);
+            assert_eq!(workflow_refusal(&ready, &kind, &all, &never), None, "{kind}");
+        }
     }
 
     #[test]

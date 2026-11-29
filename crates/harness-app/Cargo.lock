@@ -4269,6 +4269,7 @@ dependencies = [
  "theme_settings",
  "time",
  "tokio",
+ "toml_edit 0.25.19+spec-1.1.0",
  "tonic",
  "tonic-prost",
  "tower",

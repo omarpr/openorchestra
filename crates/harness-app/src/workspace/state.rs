@@ -408,15 +408,108 @@ pub(crate) enum FirstTurn {
     /// Review Overview's follow-up chat: the report, on the review's model.
     Review(ReviewFollowup),
     /// A factory stage's instructions, after the launch `flags` that set the
-    /// stage's model and effort.
-    Stage { prompt: String, flags: Vec<String> },
+    /// stage's model and effort. `unattended` for a stage of an `unattended`
+    /// workflow only.
+    Stage {
+        prompt: String,
+        flags: Vec<String>,
+        unattended: Option<Unattended>,
+    },
+}
+
+/// How a factory stage of an `unattended` workflow launches: with the
+/// kind's no-prompt args in place of its default permission args, after its
+/// folder is recorded as trusted in the agent's own config under `homes`
+/// (nothing is recorded when they could not be found).
+pub(crate) struct Unattended {
+    pub(crate) homes: Option<super::factory_trust::AgentHomes>,
+    /// The worktree's common git dir as checked at the stage's start
+    /// ([`super::factory_link::GitLink`]): Codex's writable git roots are
+    /// built from it, never from a link read again at launch.
+    pub(crate) git_common: Option<PathBuf>,
+}
+
+/// `args`, an agent's default launch, with the kind's default permission
+/// args replaced by its unattended ones (see [`agent_runtime::unattended_args`])
+/// and, for Codex, the git paths a commit writes made writable (`git_dirs`:
+/// the worktree's own git dir and its repo's common one). Unchanged for a
+/// kind without an unattended mode, which a run refuses at start.
+pub(crate) fn unattended_launch_args(
+    kind: &AgentKind,
+    args: &[String],
+    git_dirs: Option<&(PathBuf, PathBuf)>,
+) -> Vec<String> {
+    let Some(mut out) = agent_runtime::unattended_args(kind) else {
+        log::warn!("{kind} has no unattended mode; launching it as guarded");
+        return args.to_vec();
+    };
+    let defaults = agent_runtime::default_invocation(kind).1;
+    let rest = match args.get(..defaults.len()) {
+        Some(head) if head.iter().zip(defaults).all(|(a, d)| a == d) => &args[defaults.len()..],
+        _ => args,
+    };
+    if let Some((git_dir, common_dir)) = git_dirs {
+        out.extend(agent_runtime::unattended_git_args(kind, git_dir, common_dir));
+    }
+    out.extend(rest.iter().cloned());
+    out
+}
+
+/// The git dirs a commit from `dir` writes to: its own
+/// (`--absolute-git-dir`) and the repo's common one (`--git-common-dir`),
+/// the same folder for a main checkout. `None` when git cannot tell.
+fn commit_git_dirs(dir: &Path) -> Option<(PathBuf, PathBuf)> {
+    let out = os_compat::process::command("git")
+        .arg("-C")
+        .arg(dir)
+        .args(["rev-parse", "--absolute-git-dir", "--git-common-dir"])
+        .output();
+    let out = match out {
+        Ok(out) if out.status.success() => out,
+        Ok(out) => {
+            log::warn!(
+                "could not find the git dirs of {}: {}",
+                dir.display(),
+                String::from_utf8_lossy(&out.stderr).trim()
+            );
+            return None;
+        }
+        Err(e) => {
+            log::warn!("could not find the git dirs of {}: {e}", dir.display());
+            return None;
+        }
+    };
+    let text = String::from_utf8_lossy(&out.stdout);
+    let mut dirs = text
+        .lines()
+        .filter(|line| !line.is_empty())
+        // `--git-common-dir` may be relative to `dir`.
+        .map(|line| super::factory_trust::real_path(&dir.join(line)));
+    Some((dirs.next()?, dirs.next()?))
+}
+
+/// `found` (a worktree's own and common git dir, read at launch) when its
+/// common dir is still the `verified` one; none otherwise, so Codex is given
+/// no git root a changed link chose.
+fn verified_git_dirs(found: Option<(PathBuf, PathBuf)>, verified: Option<&Path>) -> Option<(PathBuf, PathBuf)> {
+    match (found, verified) {
+        (Some((own, common)), Some(verified)) if common != verified => {
+            log::warn!(
+                "the git link of {} changed since the stage started ({}); no git folder is writable",
+                own.display(),
+                common.display()
+            );
+            None
+        }
+        (found, _) => found,
+    }
 }
 
 impl FirstTurn {
     pub(crate) fn apply(self, command: &mut agent_runtime::AgentCommand) {
         match self {
             FirstTurn::Review(review) => review.apply(command),
-            FirstTurn::Stage { prompt, flags } => {
+            FirstTurn::Stage { prompt, flags, .. } => {
                 command.args.extend(flags);
                 command.args.extend(["--".to_string(), prompt]);
             }
@@ -489,6 +582,33 @@ impl AgentLaunchPrep {
         ];
         if let Some(cmd) = runtime_cmd.as_mut() {
             cmd.env.extend(tab_env.clone());
+        }
+        // An unattended stage: its folder is trusted before the agent
+        // starts, and it launches with the kind's no-prompt args.
+        if let Some(FirstTurn::Stage {
+            unattended: Some(unattended),
+            ..
+        }) = &first
+        {
+            // An agent that is not installed launches nothing to trust for.
+            if let Some(cmd) = runtime_cmd.as_mut() {
+                if let Some(homes) = &unattended.homes {
+                    match super::factory_trust::trust_worktree(&self.kind, homes, &self.path) {
+                        Ok(true) => {}
+                        Ok(false) => log::warn!(
+                            "{}'s config was left alone, so {} was not pre-trusted",
+                            self.kind,
+                            self.path.display()
+                        ),
+                        Err(e) => log::warn!("could not pre-trust {}: {e}", self.path.display()),
+                    }
+                }
+                let git_dirs = match self.kind {
+                    AgentKind::Codex => verified_git_dirs(commit_git_dirs(&self.path), unattended.git_common.as_deref()),
+                    _ => None,
+                };
+                cmd.args = unattended_launch_args(&self.kind, &cmd.args, git_dirs.as_ref());
+            }
         }
         let runtime_env = runtime_cmd
             .as_ref()
@@ -741,7 +861,215 @@ mod launch_prep_tests {
         FirstTurn::Stage {
             prompt: "Read and follow X.".into(),
             flags: flags.iter().map(|f| f.to_string()).collect(),
+            unattended: None,
         }
+    }
+
+    fn claude_in(path: &Path) -> AgentLaunchPrep {
+        AgentLaunchPrep {
+            tab_id: 6,
+            kind: AgentKind::ClaudeCode,
+            path: path.to_path_buf(),
+            runtime: Box::new(InstalledClaude),
+            task: None,
+            tasks_root: PathBuf::from("/tmp"),
+            override_cmd: None,
+            continue_next_agent: false,
+        }
+    }
+
+    fn unattended_turn(flags: &[&str], home: &Path) -> FirstTurn {
+        let FirstTurn::Stage { prompt, flags, .. } = stage_turn(flags) else {
+            unreachable!()
+        };
+        FirstTurn::Stage {
+            prompt,
+            flags,
+            unattended: Some(Unattended {
+                homes: Some(crate::workspace::factory_trust::AgentHomes::under(home)),
+                git_common: None,
+            }),
+        }
+    }
+
+    #[test]
+    fn guarded_stage_keeps_todays_flags() {
+        let worktree = tempfile::tempdir().unwrap();
+        let command = claude_in(worktree.path())
+            .resolve(Some(stage_turn(&["--model", "m"])))
+            .command
+            .expect("installed");
+        assert_eq!(
+            command.args,
+            ["--permission-mode", "auto", "--model", "m", "--", "Read and follow X."]
+        );
+        // So does every tab outside the factory.
+        let plain = claude_in(worktree.path())
+            .resolve(None)
+            .command
+            .expect("installed");
+        assert_eq!(plain.args, ["--permission-mode", "auto"]);
+    }
+
+    #[test]
+    fn an_unattended_stage_swaps_only_the_permission_args() {
+        let home = tempfile::tempdir().unwrap();
+        let worktree = tempfile::tempdir().unwrap();
+        let command = claude_in(worktree.path())
+            .resolve(Some(unattended_turn(&["--model", "m"], home.path())))
+            .command
+            .expect("installed");
+        assert_eq!(
+            command.args,
+            [
+                "--permission-mode",
+                "bypassPermissions",
+                "--settings",
+                r#"{"skipDangerousModePermissionPrompt":true}"#,
+                "--model",
+                "m",
+                "--",
+                "Read and follow X."
+            ]
+        );
+        // Its folder was pre-trusted in the given home, before the launch.
+        let config = std::fs::read_to_string(home.path().join(".claude.json")).unwrap();
+        let key = std::fs::canonicalize(worktree.path()).unwrap();
+        let config: serde_json::Value = serde_json::from_str(&config).unwrap();
+        assert_eq!(
+            config["projects"][key.to_string_lossy().as_ref()]["hasTrustDialogAccepted"],
+            true
+        );
+    }
+
+    #[test]
+    fn an_agent_that_is_not_installed_is_not_pre_trusted() {
+        let home = tempfile::tempdir().unwrap();
+        let worktree = tempfile::tempdir().unwrap();
+        let prep = AgentLaunchPrep {
+            path: worktree.path().to_path_buf(),
+            ..prep()
+        };
+        let resolved = prep.resolve(Some(unattended_turn(&[], home.path())));
+        assert!(resolved.command.is_none());
+        assert_eq!(std::fs::read_dir(home.path()).unwrap().count(), 0);
+    }
+
+    #[test]
+    fn unattended_launch_args_per_agent() {
+        let owned = |xs: &[&str]| xs.iter().map(|s| s.to_string()).collect::<Vec<_>>();
+        let dirs = (PathBuf::from("/r/.git/worktrees/t"), PathBuf::from("/r/.git"));
+        let dirs = Some(&dirs);
+        // Codex: the sandbox stays, approvals go, and the git dirs are
+        // writable; what follows the defaults is kept.
+        assert_eq!(
+            unattended_launch_args(
+                &AgentKind::Codex,
+                &owned(&["--sandbox", "workspace-write", "--ask-for-approval", "on-request", "--no-daemon"]),
+                dirs
+            ),
+            owned(&[
+                "--sandbox",
+                "workspace-write",
+                "--ask-for-approval",
+                "never",
+                "-c",
+                concat!(
+                    r#"sandbox_workspace_write.writable_roots=["/r/.git/worktrees/t", "#,
+                    r#""/r/.git/objects", "/r/.git/refs", "/r/.git/logs"]"#
+                ),
+                "--no-daemon"
+            ])
+        );
+        // pi has no default args; its extension flags stay.
+        assert_eq!(
+            unattended_launch_args(&AgentKind::Pi, &owned(&["-e", "/x.ts"]), dirs),
+            owned(&["--approve", "-e", "/x.ts"])
+        );
+        // An agent without the mode is left as it was.
+        let other = AgentKind::Other("aider".into());
+        assert_eq!(
+            unattended_launch_args(&other, &owned(&["--x"]), dirs),
+            owned(&["--x"])
+        );
+    }
+
+    #[test]
+    fn an_unattended_codex_can_write_its_repo_s_git_dir() {
+        let repo = tempfile::tempdir().unwrap();
+        let ok = std::process::Command::new("git")
+            .arg("-C")
+            .arg(repo.path())
+            .args(["init", "-q"])
+            .status()
+            .unwrap();
+        assert!(ok.success());
+        let git_dir = std::fs::canonicalize(repo.path().join(".git")).unwrap();
+        // A main checkout: its git dir is the common dir.
+        assert_eq!(commit_git_dirs(repo.path()), Some((git_dir.clone(), git_dir.clone())));
+        // A linked worktree: its own, inside the common one.
+        let linked = repo.path().join("wt");
+        let ok = std::process::Command::new("git")
+            .arg("-C")
+            .arg(repo.path())
+            .args(["-c", "user.name=t", "-c", "user.email=t@t"])
+            .args(["commit", "-q", "--allow-empty", "-m", "init"])
+            .status()
+            .unwrap();
+        assert!(ok.success());
+        let ok = std::process::Command::new("git")
+            .arg("-C")
+            .arg(repo.path())
+            .args(["worktree", "add", "-q", "wt", "-b", "t"])
+            .status()
+            .unwrap();
+        assert!(ok.success());
+        assert_eq!(
+            commit_git_dirs(&linked),
+            Some((git_dir.join("worktrees").join("wt"), git_dir.clone()))
+        );
+        let not_a_repo = tempfile::tempdir().unwrap();
+        assert!(commit_git_dirs(not_a_repo.path()).is_none());
+        // Codex is given them only while the common dir is the one checked
+        // at the stage's start.
+        let found = commit_git_dirs(&linked);
+        let common = git_dir.as_path();
+        assert_eq!(verified_git_dirs(found.clone(), Some(common)), found);
+        assert_eq!(verified_git_dirs(found.clone(), Some(Path::new("/elsewhere/.git"))), None);
+        assert_eq!(verified_git_dirs(found.clone(), None), found);
+    }
+
+    #[test]
+    fn guarded_runs_never_write_agent_config() {
+        use crate::workspace::factory::stage_unattended;
+        use ::factory::Permissions;
+        let home = tempfile::tempdir().unwrap();
+        let worktree = tempfile::tempdir().unwrap();
+        let first = |permissions| {
+            let FirstTurn::Stage { prompt, flags, .. } = stage_turn(&[]) else {
+                unreachable!()
+            };
+            FirstTurn::Stage {
+                prompt,
+                flags,
+                unattended: stage_unattended(
+                    permissions,
+                    || Some(crate::workspace::factory_trust::AgentHomes::under(home.path())),
+                    None,
+                ),
+            }
+        };
+        // Guarded never even looks up the home.
+        assert!(stage_unattended(Permissions::Guarded, || panic!("home looked up"), None).is_none());
+        let guarded = claude_in(worktree.path())
+            .resolve(Some(first(Permissions::Guarded)))
+            .command
+            .expect("installed");
+        assert_eq!(guarded.args[..2], ["--permission-mode", "auto"]);
+        assert_eq!(std::fs::read_dir(home.path()).unwrap().count(), 0);
+        // Control: the same launch unattended does write there.
+        claude_in(worktree.path()).resolve(Some(first(Permissions::Unattended)));
+        assert!(home.path().join(".claude.json").exists());
     }
 
     #[test]

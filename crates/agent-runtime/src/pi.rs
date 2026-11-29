@@ -36,6 +36,10 @@ use crate::{resolve_on_path, AgentCommand, AgentKind, AgentRuntime, SignalKind, 
 /// paths added at spawn time.
 pub(crate) const PROGRAM: &str = "pi";
 pub(crate) const DEFAULT_ARGS: &[&str] = &[];
+/// The no-prompt launch of an `unattended` factory stage. pi never asks
+/// before a tool call; its one startup question is project trust, which
+/// `--approve` answers for the run (`pi --help`, 1.5.0).
+pub(crate) const UNATTENDED_ARGS: Option<&[&str]> = Some(&["--approve"]);
 
 const ASSETS: &[(&str, &str)] = &[
     (

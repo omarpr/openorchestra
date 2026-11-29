@@ -242,6 +242,36 @@ pub fn default_invocation(kind: &AgentKind) -> (&str, &'static [&'static str]) {
     }
 }
 
+/// The args that launch `kind` without prompts, for a factory stage of an
+/// `unattended` workflow: they replace the kind's default permission args
+/// (see [`default_invocation`]). `None` when the kind has no such mode.
+///
+/// Each agent's `UNATTENDED_ARGS` const in its own module is the single
+/// definition, checked against that CLI's `--help`.
+pub fn unattended_args(kind: &AgentKind) -> Option<Vec<String>> {
+    let args = match kind {
+        AgentKind::Pi => pi::UNATTENDED_ARGS,
+        AgentKind::OpenCode => opencode::UNATTENDED_ARGS,
+        AgentKind::ClaudeCode => claude_code::UNATTENDED_ARGS,
+        AgentKind::Codex => codex::UNATTENDED_ARGS,
+        AgentKind::Kimi => kimi::UNATTENDED_ARGS,
+        AgentKind::Grok => grok::UNATTENDED_ARGS,
+        AgentKind::Other(_) => None,
+    }?;
+    Some(args.iter().map(|s| s.to_string()).collect())
+}
+
+/// The extra unattended args that let `kind` commit from a worktree whose
+/// own git dir is `git_dir` (`--absolute-git-dir`) and whose repo's is
+/// `common_dir` (`--git-common-dir`): only Codex needs them, since its
+/// sandbox keeps `.git` read-only. Empty for every other kind.
+pub fn unattended_git_args(kind: &AgentKind, git_dir: &Path, common_dir: &Path) -> Vec<String> {
+    match kind {
+        AgentKind::Codex => codex::writable_roots_args(git_dir, common_dir),
+        _ => Vec::new(),
+    }
+}
+
 /// `args` rewritten to continue the agent's most recent conversation **in the
 /// directory it is launched in**, for a restart after the agent went missing
 /// (computer restart, agent quit). `None` when the kind has no

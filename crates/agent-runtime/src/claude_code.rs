@@ -49,6 +49,20 @@ const SHIM_FILENAME: &str = "claude-code-status.mjs";
 /// [`crate::default_command_display`]) derives from these two consts.
 pub(crate) const PROGRAM: &str = "claude";
 pub(crate) const DEFAULT_ARGS: &[&str] = &["--permission-mode", "auto"];
+/// The no-prompt launch of an `unattended` factory stage, in place of
+/// [`DEFAULT_ARGS`]. `claude --help` lists `bypassPermissions` among
+/// `--permission-mode`'s choices (2.1.332).
+///
+/// The one-time bypass warning is accepted for this launch only, through
+/// `--settings`: Claude Code skips that dialog when consent is in flag
+/// settings, so the owner's `~/.claude/settings.json` (whose consent would
+/// also cover background bypass sessions everywhere) is never written.
+pub(crate) const UNATTENDED_ARGS: Option<&[&str]> = Some(&[
+    "--permission-mode",
+    "bypassPermissions",
+    "--settings",
+    r#"{"skipDangerousModePermissionPrompt":true}"#,
+]);
 
 pub struct ClaudeCodeRuntime {
     state_dir: PathBuf,
