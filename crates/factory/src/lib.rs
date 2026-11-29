@@ -23,8 +23,8 @@ pub use review::{
     OpenQuestion, PlanItem, ReviewAnswer,
 };
 pub use run::{
-    chain_advance, chain_hold, chain_release, item_branch, outputs_lines, Exchange, Run, RunState,
-    StageAttempt, StallCause, Step, MAX_ATTEMPTS, MAX_ITEMS, STOPPED_REASON,
+    chain_advance, chain_hold, chain_release, item_branch, outputs_lines, Exchange, ParkedOn, Run,
+    RunState, StageAttempt, StallCause, Step, MAX_ATTEMPTS, MAX_ITEMS, STOPPED_REASON,
 };
 pub use store::{
     keep_prompt, kept_prompt_path, lease_run, load_blueprint_snapshot, load_runs,

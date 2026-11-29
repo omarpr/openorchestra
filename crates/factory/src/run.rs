@@ -139,6 +139,19 @@ pub struct Run {
     /// When the run last continued after a usage limit (RFC 3339).
     #[serde(default)]
     pub limit_continued_at: Option<String>,
+    /// Why the app parked the run from its agent's screen
+    /// ([`Run::stalled_on`]); cleared once it moves on.
+    #[serde(default)]
+    pub parked_on: Option<ParkedOn>,
+}
+
+/// What a run parked from its agent's screen waits on.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ParkedOn {
+    /// `login`, `permission`, `trust` or `unknown`.
+    pub cause: String,
+    /// The agent's kind (`claude-code`, `codex`, …).
+    pub agent: String,
 }
 
 /// Seconds since the Unix epoch of an RFC 3339 stamp (`2026-11-26T10:00:00Z`,
@@ -346,6 +359,7 @@ impl Run {
             cut_from: None,
             limit_streak: 0,
             limit_continued_at: None,
+            parked_on: None,
         };
         let step = run.begin(bp, &bp.start.clone(), now);
         (run, step)
@@ -442,6 +456,7 @@ impl Run {
         self.paused = false;
         self.limit_streak = 0;
         self.limit_continued_at = None;
+        self.parked_on = None;
         self.fail(&stage, STOPPED_REASON.to_string())
     }
 
@@ -691,6 +706,7 @@ impl Run {
         };
         self.paused = false;
         self.limit_streak = 0;
+        self.parked_on = None;
         let Some(stage) = bp.stage(&stage_name) else {
             return self.fail(&stage_name, format!("unknown stage {stage_name:?}"));
         };
@@ -754,6 +770,7 @@ impl Run {
         }
         self.paused = false;
         self.limit_streak = 0;
+        self.parked_on = None;
         self.invalid(format!("the result file could not be read ({error})"))
     }
 
@@ -805,11 +822,28 @@ impl Run {
         let Some(stage) = self.running_stage() else {
             return Step::Park;
         };
-        self.paused = false;
-        self.state = RunState::NeedsYou {
-            question: cause.question(&stage),
-            stage,
+        self.park_stalled(cause.question(&stage), None)
+    }
+
+    /// The running stage stopped with no result, and `question` says why:
+    /// the app read `parked_on` from the agent's screen, and keeps it on
+    /// the run until it moves on. Parked like [`Run::stalled`], so
+    /// [`Run::resume_stalled`] still applies. `Park`, changing nothing,
+    /// unless running.
+    pub fn stalled_on(&mut self, question: &str, parked_on: ParkedOn, _now: &str) -> Step {
+        if self.running_stage().is_none() {
+            return Step::Park;
+        }
+        self.park_stalled(question.to_string(), Some(parked_on))
+    }
+
+    fn park_stalled(&mut self, question: String, parked_on: Option<ParkedOn>) -> Step {
+        let Some(stage) = self.running_stage() else {
+            return Step::Park;
         };
+        self.paused = false;
+        self.parked_on = parked_on;
+        self.state = RunState::NeedsYou { question, stage };
         Step::Park
     }
 
@@ -897,6 +931,7 @@ impl Run {
         self.state = RunState::Running {
             stage: stage.clone(),
         };
+        self.parked_on = None;
         true
     }
 
@@ -994,6 +1029,7 @@ impl Run {
                 cut_from: None,
                 limit_streak: 0,
                 limit_continued_at: None,
+                parked_on: None,
             })
             .collect::<Vec<_>>();
         self.paused = false;
@@ -1290,6 +1326,7 @@ impl Run {
         self.attempts_at_retry = self.attempts.len();
         self.limit_streak = 0;
         self.limit_continued_at = None;
+        self.parked_on = None;
         self.begin(bp, &stage, now)
     }
 
@@ -1744,6 +1781,81 @@ mod tests {
             }
         );
         assert!(run.is_stalled());
+    }
+
+    fn login_park() -> ParkedOn {
+        ParkedOn {
+            cause: "login".into(),
+            agent: "codex".into(),
+        }
+    }
+
+    #[test]
+    fn stalled_on_parks_with_the_given_question_and_resumes() {
+        let bp = Blueprint::builtin();
+        let (mut run, _) = Run::start("r1", "t1", "x", &bp, BTreeMap::new(), T);
+        run.pause();
+        let q = "Codex isn't signed in on this Mac; sign in in its tab, then Retry";
+        assert_eq!(run.stalled_on(q, login_park(), T), Step::Park);
+        assert_eq!(
+            run.state,
+            RunState::NeedsYou {
+                stage: "triage".into(),
+                question: q.into()
+            }
+        );
+        assert!(run.is_stalled());
+        assert!(!run.paused);
+        assert_eq!(run.parked_on, Some(login_park()));
+        assert!(run.resume_stalled());
+        assert_eq!(run.parked_on, None, "running again");
+        // Not running: nothing to park.
+        run.stalled(StallCause::NoResult, T);
+        assert_eq!(run.parked_on, None, "a stall that is not the screen's");
+        let before = run.clone();
+        assert_eq!(run.stalled_on(q, login_park(), T), Step::Park);
+        assert_eq!(run, before);
+    }
+
+    #[test]
+    fn the_park_marker_clears_on_retry_stop_and_a_result() {
+        let bp = Blueprint::builtin();
+        let parked = || {
+            let (mut run, _) = Run::start("r1", "t1", "x", &bp, BTreeMap::new(), T);
+            run.stalled_on("q", login_park(), T);
+            run
+        };
+        let mut run = parked();
+        run.retry(&bp, None, T);
+        assert_eq!(run.parked_on, None, "retry");
+        let mut run = parked();
+        run.stop(&bp, T);
+        assert_eq!(run.parked_on, None, "stop");
+        // A late result: the app resumes the stall, then applies it.
+        let mut run = parked();
+        run.resume_stalled();
+        run.parked_on = Some(login_park());
+        run.apply_result(&bp, triage("implement"), T);
+        assert_eq!(run.parked_on, None, "a result");
+        let mut run = parked();
+        run.resume_stalled();
+        run.parked_on = Some(login_park());
+        run.apply_unreadable("bad json", T);
+        assert_eq!(run.parked_on, None, "an unreadable result");
+    }
+
+    #[test]
+    fn the_park_marker_is_saved_and_old_runs_load_without_it() {
+        let bp = Blueprint::builtin();
+        let (mut run, _) = Run::start("r1", "t1", "x", &bp, BTreeMap::new(), T);
+        run.stalled_on("q", login_park(), T);
+        let json = serde_json::to_string(&run).unwrap();
+        let back: Run = serde_json::from_str(&json).unwrap();
+        assert_eq!(back.parked_on, Some(login_park()));
+        let mut old: serde_json::Value = serde_json::from_str(&json).unwrap();
+        old.as_object_mut().unwrap().remove("parked_on");
+        let old: Run = serde_json::from_value(old).unwrap();
+        assert_eq!(old.parked_on, None);
     }
 
     #[test]

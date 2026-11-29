@@ -452,9 +452,10 @@ fn header_pill(run: &Run, items: usize) -> String {
 /// this instance may act on it).
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 struct HeaderControls {
-    /// While the stage runs and is not paused and its attempt has a tab, or
-    /// the run stalled because its agent went quiet without a result and
-    /// that tab is still open.
+    /// While its agent is idle (see [`StageFacts::agent_idle`]), and the
+    /// stage runs and is not paused and its attempt has a tab, or the run
+    /// stalled because its agent went quiet without a result and that tab
+    /// is still open.
     nudge: bool,
     /// While the stage runs, is not paused, its attempt has a tab and its
     /// agent can take Escape (see [`StageFacts::pause_ready`]).
@@ -484,6 +485,10 @@ struct StageFacts {
     /// Pause's Escape lands on the agent: never on a folder-trust prompt
     /// (which it would exit) or on an answer's line (which it could wipe).
     pause_ready: bool,
+    /// Its agent's signal is idle ([`super::super::factory::nudge_ready`]):
+    /// a waiting one sits at a prompt or menu, where a Nudge's line could
+    /// pick an option.
+    agent_idle: bool,
 }
 
 /// Whether the run header shows its ⋯ menu for `run`: this instance moves
@@ -509,6 +514,7 @@ fn header_controls(run: &Run, facts: StageFacts) -> HeaderControls {
     let tab = run.current().is_some_and(|a| a.tab_id.is_some());
     HeaderControls {
         nudge: tab
+            && facts.agent_idle
             && ((running && !run.paused) || (stalled_without_result(run) && facts.tab_open)),
         pause: tab && running && !run.paused && facts.pause_ready,
         resume: running && run.paused,
@@ -1739,6 +1745,7 @@ impl HarnessWorkspace {
         let facts = StageFacts {
             tab_open,
             pause_ready: self.factory_pause_ready(&run_id),
+            agent_idle: self.factory_nudge_ready(&run_id),
         };
         let controls = header_controls(&e.run, facts);
         if controls.nudge {
@@ -2390,6 +2397,7 @@ mod tests {
         let here = StageFacts {
             tab_open: true,
             pause_ready: true,
+            agent_idle: true,
         };
         let run = in_state(running("implement"));
         assert_eq!(
@@ -2456,6 +2464,7 @@ mod tests {
         let here = StageFacts {
             tab_open: true,
             pause_ready: true,
+            agent_idle: true,
         };
         let stalled = |cause| {
             let mut run = in_state(running("implement"));
@@ -2484,6 +2493,13 @@ mod tests {
         }
         // A running stage keeps Nudge whatever the pane says.
         assert!(header_controls(&in_state(running("implement")), closed).nudge);
+        // Not while its agent is not idle: it may sit at a menu.
+        let busy = StageFacts {
+            agent_idle: false,
+            ..here
+        };
+        assert!(!header_controls(&in_state(running("implement")), busy).nudge);
+        assert!(!header_controls(&no_result, busy).nudge);
     }
 
     #[test]
@@ -2491,6 +2507,7 @@ mod tests {
         let not_ready = StageFacts {
             tab_open: true,
             pause_ready: false,
+            agent_idle: true,
         };
         let c = header_controls(&in_state(running("implement")), not_ready);
         assert!(!c.pause, "before the agent reports, or while an answer is typed");

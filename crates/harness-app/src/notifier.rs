@@ -34,21 +34,41 @@ pub fn notify_agent(
     sound: &str,
 ) {
     let (title, body) = alert_text(agent, worktree_name, repo, alert);
+    post_alert(&title, &body, worktree_id, sound);
+}
+
+/// [`notify_agent`] with `note` as the body in place of the usual line:
+/// the factory's park note, which says why the agent stopped.
+pub fn notify_agent_note(
+    agent: &str,
+    worktree_name: &str,
+    repo: &str,
+    worktree_id: &str,
+    alert: AgentAlert,
+    note: &str,
+    sound: &str,
+) {
+    let (title, _) = alert_text(agent, worktree_name, repo, alert);
+    post_alert(&title, note, worktree_id, sound);
+}
+
+/// Post an alert's `title` and `body` (see [`notify_agent`]).
+fn post_alert(title: &str, body: &str, worktree_id: &str, sound: &str) {
     log::info!("NOTIFY posting: {title}: {body}");
     #[cfg(target_os = "macos")]
     {
-        if mac::post(&title, &body, worktree_id, sound) {
+        if mac::post(title, body, worktree_id, sound) {
             return;
         }
     }
     #[cfg(windows)]
     {
-        if win::post(&title, &body, worktree_id, sound) {
+        if win::post(title, body, worktree_id, sound) {
             return;
         }
     }
     let _ = (worktree_id, sound);
-    post(&title, &body);
+    post(title, body);
 }
 
 /// The navigation channel: the platform delegate pushes a worktree id when

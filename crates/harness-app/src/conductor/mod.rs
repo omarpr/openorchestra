@@ -60,6 +60,9 @@ struct Tracked {
     session_file: Option<PathBuf>,
     /// The tool its hook last said it was about to run.
     tool: Option<agent_runtime::ToolCall>,
+    /// When its status record last changed (state or timestamp): every
+    /// observed signal is one, as the watcher drops repeats.
+    signaled_at: Instant,
 }
 
 /// An event he's announcing for one agent, in place of its usual line.
@@ -196,7 +199,9 @@ impl Conductor {
                 since: legacy_state.and_then(|tracked| tracked.since),
                 session_file: None,
                 tool: None,
+                signaled_at: now,
             });
+        t.signaled_at = now;
         t.kind = kind;
         t.label = label;
         t.reason = reason;
@@ -233,6 +238,11 @@ impl Conductor {
 
     pub fn state(&self, target: &AgentTarget) -> Option<AgentState> {
         self.agents.get(target).map(|tracked| tracked.state)
+    }
+
+    /// When `target`'s status record last changed: its last hook activity.
+    pub fn signaled_at(&self, target: &AgentTarget) -> Option<Instant> {
+        self.agents.get(target).map(|tracked| tracked.signaled_at)
     }
 
     pub fn selection_target(
@@ -595,6 +605,32 @@ mod tests {
         assert_eq!(cap.text, "Working for 1m 23s…");
         assert_eq!(v.running, 1);
         assert!(v.frame < CONDUCT_FRAMES * 2, "conducting frames come first");
+    }
+
+    #[test]
+    fn every_signal_stamps_the_records_last_change() {
+        let t0 = Instant::now();
+        let target = AgentTarget::new(Path::new("/worktree"), Some(3));
+        let mut conductor = Conductor::default();
+        assert_eq!(conductor.signaled_at(&target), None);
+        let observe = |conductor: &mut Conductor, state, now| {
+            conductor.observe(
+                &target,
+                AgentKind::ClaudeCode,
+                state,
+                WaitReason::None,
+                None,
+                None,
+                "(app)".into(),
+                now,
+            )
+        };
+        observe(&mut conductor, AgentState::Running, t0);
+        assert_eq!(conductor.signaled_at(&target), Some(t0));
+        // A repeated Running (a new timestamp) is hook activity too.
+        let later = t0 + Duration::from_secs(5);
+        observe(&mut conductor, AgentState::Running, later);
+        assert_eq!(conductor.signaled_at(&target), Some(later));
     }
 
     #[test]

@@ -1120,6 +1120,7 @@ mod factory_load;
 mod factory_ci;
 mod factory_queue;
 mod factory_trust;
+mod factory_screen;
 mod factory_link;
 mod workflow_edit;
 mod workflow_store;

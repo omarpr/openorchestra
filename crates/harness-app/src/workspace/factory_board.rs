@@ -1791,6 +1791,7 @@ pub(crate) mod tests {
             cut_from: None,
             limit_streak: 0,
             limit_continued_at: None,
+            parked_on: None,
         }
     }
 

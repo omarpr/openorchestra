@@ -19,6 +19,11 @@ use super::factory_board::{
     restack_plan, stage_tab_title,
 };
 use super::factory_link::{GitLink, Linked};
+use super::factory_screen::{
+    LIMIT_NO_RESET_WAIT, QUIET_AFTER, ScreenRead, ScreenWatch, StopCause, StopKind,
+    UNKNOWN_WAIT_PARK, UNREPORTED_READ_AFTER, WAITING_SETTLE, login_note, permission_note,
+    prompt_line, screen_cause_since, screen_counts, unknown_note,
+};
 use super::factory_queue::{cap_full, queue_next, CapRun};
 use forge::Forge;
 use futures::future::Either;
@@ -143,6 +148,9 @@ struct LiveRun {
     /// stage launches ([`HarnessWorkspace::prepare_then_launch`]); cleared
     /// when the preparation returns. Not persisted.
     preparing: Option<usize>,
+    /// The quiet and waiting clocks of the current attempt's agent and
+    /// screen, for telling why it stopped. Not persisted.
+    watch: ScreenWatch,
 }
 
 /// What a running CI watch pushed.
@@ -348,6 +356,13 @@ fn adopt_run(
     // A stage still running: its agent has [`RELOAD_GRACE`] to show
     // up again, or the run parks as exited (after a reboot, say).
     let reloaded = lease.is_some() && matches!(run.state, RunState::Running { .. });
+    // Its tab may still show lines from before the restart (a park and a
+    // resume, a limit and a continue): the first screen read is stale.
+    let watch = if lease.is_some() {
+        ScreenWatch::loaded()
+    } else {
+        ScreenWatch::default()
+    };
     let live = LiveRun {
         run,
         blueprint,
@@ -366,6 +381,7 @@ fn adopt_run(
         ci_watch: None,
         watching: None,
         preparing: None,
+        watch,
     };
     (live, interrupted)
 }
@@ -391,6 +407,7 @@ fn item_live(parent: &LiveRun, run: Run, lease: std::fs::File) -> LiveRun {
         ci_watch: None,
         watching: None,
         preparing: None,
+        watch: ScreenWatch::default(),
     }
 }
 
@@ -1025,6 +1042,19 @@ pub(crate) struct TickView {
     pub nudges: u32,
     /// The user paused the stage's agent: its idling is theirs, not a stall.
     pub paused: bool,
+    /// The agent's state signal; `None` before it reports one.
+    pub signal: Option<AgentState>,
+    /// How long a running agent has shown no hook activity and no change
+    /// of a readable screen.
+    pub quiet_for: Option<Duration>,
+    /// How long the agent has been waiting (on the same screen, while it
+    /// can be read).
+    pub waiting_for: Option<Duration>,
+    /// How long distinct reads have shown its screen unchanged; `None`
+    /// while it cannot be read.
+    pub still_for: Option<Duration>,
+    /// What the agent's table read on its screen this tick.
+    pub screen: Option<StopKind>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -1032,16 +1062,22 @@ pub(crate) enum TickDecision {
     /// Apply what the probe read.
     Apply,
     Park(StallCause),
+    /// The agent stopped for this reason, read from its screen (or, waiting
+    /// or quiet too long on an unrecognised one, `Unknown`).
+    Stopped(StopKind),
     Nudge,
     Wait,
 }
 
 /// What a running stage's tick does, in order: a result read wins; a
 /// result still being written is waited for; then a closed tab, an agent
-/// whose record went away, an agent that never reported, and an idle agent
-/// (wait, nudge once, park). A paused agent's idling is waited out: it is
-/// never nudged or parked for it, though a closed tab or an exited agent
-/// still parks the run.
+/// whose record went away, a stop its screen explains ([`screen_stop`]), an
+/// agent that never reported, and then by its signal: a waiting (or quiet)
+/// agent is never typed into and parks after [`UNKNOWN_WAIT_PARK`] on an
+/// unrecognised screen; an idle one waits, is nudged once, then parks. A
+/// paused agent is waited out: it is never nudged or parked for its screen
+/// or its idling, though a closed tab or an exited agent still parks the
+/// run.
 pub(crate) fn tick_decision(v: &TickView) -> TickDecision {
     if v.probed {
         return TickDecision::Apply;
@@ -1055,6 +1091,11 @@ pub(crate) fn tick_decision(v: &TickView) -> TickDecision {
     if v.reported_before && !v.reported {
         return TickDecision::Park(StallCause::Exited);
     }
+    if !v.paused
+        && let Some(kind) = screen_stop(v)
+    {
+        return TickDecision::Stopped(kind);
+    }
     if let Some(since) = v.launched_for {
         if v.reloaded && !v.reported && since >= RELOAD_GRACE {
             return TickDecision::Park(StallCause::Exited);
@@ -1066,6 +1107,23 @@ pub(crate) fn tick_decision(v: &TickView) -> TickDecision {
     if v.paused {
         return TickDecision::Wait;
     }
+    // Waiting (on a still screen), or running but quiet, on something the
+    // table did not recognise: never a nudge, which could pick a menu
+    // option.
+    let waited = match v.signal {
+        Some(AgentState::Waiting) => Some(v.waiting_for.unwrap_or_default()),
+        Some(AgentState::Running | AgentState::Unknown) => {
+            v.quiet_for.filter(|&q| q >= QUIET_AFTER)
+        }
+        _ => None,
+    };
+    if let Some(waited) = waited {
+        return if waited >= UNKNOWN_WAIT_PARK {
+            TickDecision::Stopped(StopKind::Unknown)
+        } else {
+            TickDecision::Wait
+        };
+    }
     match v.idle_for.map(|idle| stall_action(idle, v.nudges)) {
         Some(StallAction::Nudge) => TickDecision::Nudge,
         Some(StallAction::Park) => TickDecision::Park(StallCause::NoResult),
@@ -1073,10 +1131,39 @@ pub(crate) fn tick_decision(v: &TickView) -> TickDecision {
     }
 }
 
+/// The stop `v`'s screen explains, when the screen may be trusted: the
+/// agent is idle; it is waiting on a screen distinct reads have shown still
+/// for [`WAITING_SETTLE`] (an allowed command's output moves it); it never
+/// reported (after [`UNREPORTED_READ_AFTER`], so a reloaded run's record
+/// can arrive); or it reports running, or a state this build does not
+/// know, but has been quiet for [`QUIET_AFTER`]. A working agent's screen
+/// is never read, so text quoted in its output parks nothing. `Unknown` is
+/// left to the wait clock.
+fn screen_stop(v: &TickView) -> Option<StopKind> {
+    let readable = match v.signal {
+        Some(AgentState::Running | AgentState::Unknown) => {
+            v.quiet_for.is_some_and(|q| q >= QUIET_AFTER)
+        }
+        Some(AgentState::Waiting) => v.still_for.is_some_and(|w| w >= WAITING_SETTLE),
+        Some(AgentState::Idle) => true,
+        None => v
+            .launched_for
+            .is_none_or(|since| since >= UNREPORTED_READ_AFTER),
+    };
+    v.screen.filter(|&kind| readable && kind != StopKind::Unknown)
+}
+
 /// Whether a stalled stage's agent is back at work, so its run is running
 /// again: its tab is open and its agent reports working.
 pub(crate) fn stalled_agent_back(tab_open: bool, state: Option<AgentState>) -> bool {
     tab_open && state == Some(AgentState::Running)
+}
+
+/// Whether the user's Nudge may type into a stage's agent whose signal is
+/// `state`: only an idle one. A waiting agent sits at a prompt or menu,
+/// where the line could pick an option; a working one needs no reminder.
+pub(crate) fn nudge_ready(state: Option<AgentState>) -> bool {
+    state == Some(AgentState::Idle)
 }
 
 /// Whether `path` is a file with something in it. An empty result file is
@@ -3170,6 +3257,7 @@ impl HarnessWorkspace {
                 ci_watch: None,
                 watching: None,
                 preparing: None,
+                watch: ScreenWatch::default(),
             },
         );
         // New Task starts on this workflow next time.
@@ -4470,6 +4558,12 @@ impl HarnessWorkspace {
 
     /// The run waits on the user: approval, an answer, or a stalled agent.
     fn factory_parked(&mut self, run_id: &str, cx: &mut App) {
+        self.factory_parked_with(run_id, None, cx);
+    }
+
+    /// [`Self::factory_parked`], its notification saying `body` (why the
+    /// agent stopped) in place of the usual line when given.
+    fn factory_parked_with(&mut self, run_id: &str, body: Option<&str>, cx: &mut App) {
         self.save_factory_run(run_id, cx);
         self.factory_chain_hold(run_id, cx);
         let (Some(live), Some((task, _))) =
@@ -4491,7 +4585,10 @@ impl HarnessWorkspace {
             _ => return,
         };
         self.set_note(note);
-        self.factory_alert(run_id, crate::notifier::AgentAlert::NeedsAttention);
+        match body {
+            Some(body) => self.factory_alert_note(run_id, body),
+            None => self.factory_alert(run_id, crate::notifier::AgentAlert::NeedsAttention),
+        }
     }
 
     fn factory_failed(&mut self, run_id: &str, cx: &mut App) {
@@ -4538,6 +4635,29 @@ impl HarnessWorkspace {
             &repo,
             &nav,
             alert,
+            &self.prefs.notify_sound,
+        );
+    }
+
+    /// A "needs your attention" notification about `run_id` whose body is
+    /// `note`, pointing at its current tab.
+    fn factory_alert_note(&self, run_id: &str, note: &str) {
+        let (Some(live), Some(kind)) = (
+            self.factory.runs.get(run_id),
+            self.factory_stage_agent(run_id),
+        ) else {
+            return;
+        };
+        let (worktree, repo, id) = self.alert_target(&live.cwd);
+        let tab_id = live.run.current().and_then(|a| a.tab_id);
+        let nav = super::state::alert_nav_id(&id, &kind, tab_id);
+        crate::notifier::notify_agent_note(
+            &agent_display(&kind),
+            &worktree,
+            &repo,
+            &nav,
+            crate::notifier::AgentAlert::NeedsAttention,
+            note,
             &self.prefs.notify_sound,
         );
     }
@@ -5465,6 +5585,27 @@ impl HarnessWorkspace {
             .conductor
             .state(&crate::conductor::AgentTarget::new(&cwd, Some(tab_id)))
             .is_some();
+        // The same record as `state`: its last change is its hook activity.
+        let signal_at = kind.as_ref().and_then(|kind| {
+            let target = self.agent_selection_target(
+                crate::conductor::AgentTarget::new(&cwd, Some(tab_id)),
+                kind,
+            );
+            self.conductor.signaled_at(&target)
+        });
+        let member_key = live.member_key.clone();
+        // Read while stalled too: the lines on screen at a resume are the
+        // stale ones then.
+        let every = if stalled {
+            CAPTURE_EVERY_PARKED
+        } else {
+            CAPTURE_EVERY
+        };
+        let screen = self.factory_tab_screen(run_id, &member_key, tab_id, every, window, cx);
+        let counts = match (&kind, &screen) {
+            (Some(kind), Some((text, _))) => screen_counts(kind, text),
+            _ => Vec::new(),
+        };
         let now = super::now_stamp();
         let Some(live) = self.factory.runs.get_mut(run_id) else {
             return;
@@ -5475,6 +5616,13 @@ impl HarnessWorkspace {
         if stalled && self.factory.restacking.contains(&live.run.task_id) {
             return;
         }
+        let at = Instant::now();
+        let read = screen.as_ref().map(|(text, read_at)| ScreenRead {
+            text,
+            at: *read_at,
+            counts,
+        });
+        live.watch.observe(tab_id, state, signal_at, read, at);
         let bp = &live.blueprint;
         let polled = live.probe.poll(&result_path);
         if stalled {
@@ -5485,9 +5633,17 @@ impl HarnessWorkspace {
                 // Its agent is working again (the user answered a
                 // folder-trust prompt, typed "continue"): the run is
                 // running again, and the usual watch takes it from here.
-                if stalled_agent_back(tab_open, state) && live.run.resume_stalled() {
+                // One parked by its screen is back only on hook activity
+                // since: Codex says "running" at its approval prompt.
+                if stalled_agent_back(tab_open, state)
+                    && live
+                        .watch
+                        .back_from_park(live.run.parked_on.is_some(), signal_at)
+                    && live.run.resume_stalled()
+                {
                     live.launched_at = None;
                     live.idle_since = None;
+                    live.watch.resumed();
                     live.seen_record |= reported;
                     self.save_factory_run(run_id, cx);
                     cx.notify();
@@ -5497,6 +5653,7 @@ impl HarnessWorkspace {
             live.run.resume_stalled();
             live.launched_at = None;
             live.idle_since = None;
+            live.watch.resumed();
             let step = match polled {
                 Ok(result) => live.run.apply_result(bp, result, &now),
                 Err(e) => live.run.apply_unreadable(&e, &now),
@@ -5519,6 +5676,17 @@ impl HarnessWorkspace {
         if live.seen_record != reported_before || live.idle_since.is_some() != quiet_before {
             cx.notify();
         }
+        let quiet_for = live.watch.quiet_for(at);
+        // A working agent's screen is not even matched: see `screen_stop`.
+        let working = matches!(state, Some(AgentState::Running | AgentState::Unknown))
+            && quiet_for.is_none_or(|q| q < QUIET_AFTER);
+        let text = screen.as_ref().map(|(text, _)| text.as_str());
+        let cause = match (&kind, text) {
+            (Some(kind), Some(text)) if !working => {
+                screen_cause_since(kind, text, chrono::Utc::now(), live.watch.baseline())
+            }
+            _ => None,
+        };
         let view = TickView {
             probed: polled.is_some(),
             tab_open,
@@ -5530,12 +5698,20 @@ impl HarnessWorkspace {
             idle_for: live.idle_since.map(|at| at.elapsed()),
             nudges,
             paused: live.run.paused,
+            signal: state,
+            quiet_for,
+            waiting_for: live.watch.waiting_for(at),
+            still_for: live.watch.still_for(),
+            screen: cause.as_ref().map(StopCause::kind),
         };
         let mut decision = tick_decision(&view);
         // An answer is being typed: whether its agent is there is being
         // checked, and the check decides what happens if it is not.
         if live.typing_answer.is_some()
-            && matches!(decision, TickDecision::Park(_) | TickDecision::Nudge)
+            && matches!(
+                decision,
+                TickDecision::Park(_) | TickDecision::Nudge | TickDecision::Stopped(_)
+            )
         {
             decision = TickDecision::Wait;
         }
@@ -5556,12 +5732,165 @@ impl HarnessWorkspace {
                 self.type_into_stage(run_id, text, true, window, cx);
                 None
             }
+            (TickDecision::Stopped(stop), _) => {
+                let cause = cause
+                    .filter(|c| c.kind() == stop)
+                    .unwrap_or(StopCause::Unknown);
+                return self.factory_screen_stop(run_id, cause, text, window, cx);
+            }
             (TickDecision::Apply | TickDecision::Wait, _) => None,
         };
         if let Some(step) = step {
             self.save_factory_run(run_id, cx);
             self.apply_factory_step(run_id, step, window, cx);
         }
+    }
+}
+
+/// How often the screen of a running stage's tab whose pane set is not
+/// built is read again from its tmux session.
+const CAPTURE_EVERY: Duration = Duration::from_secs(2);
+
+/// [`CAPTURE_EVERY`] for a run that stays parked: its screen only matters
+/// for the lines that are stale when it resumes.
+const CAPTURE_EVERY_PARKED: Duration = Duration::from_secs(30);
+
+/// Reading a stage tab's screen, and parking its run on what it shows.
+impl HarnessWorkspace {
+    /// The text on run `run_id`'s tab `tab_id` in pane set `key`, and when
+    /// it was read: from the app's own terminal when it can show it; else
+    /// the last read of its tmux session, at most `every` × 2 old (another
+    /// is started every `every`, off the UI thread, and lands for a later
+    /// tick). `None` when it cannot be read, and while the user has the tab
+    /// scrolled back.
+    fn factory_tab_screen(
+        &mut self,
+        run_id: &str,
+        key: &str,
+        tab_id: u64,
+        every: Duration,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Option<(String, Instant)> {
+        if let Some(pane) = self.panes.get(key) {
+            let tab = pane.tabs.iter().find(|t| t.id == tab_id)?;
+            let TabContent::Terminal(term) = &tab.content else {
+                return None;
+            };
+            match term.read(cx).visible_text(cx) {
+                crate::terminal_pane::ScreenText::Shown(text) => {
+                    return Some((text, Instant::now()));
+                }
+                crate::terminal_pane::ScreenText::ScrolledBack => return None,
+                // No terminal yet: its tmux session may still show it.
+                crate::terminal_pane::ScreenText::NotReady => {}
+            }
+        }
+        if !self.has_tmux {
+            return None;
+        }
+        let live = self.factory.runs.get_mut(run_id)?;
+        let last = live
+            .watch
+            .captured
+            .as_ref()
+            .filter(|(t, _, at)| *t == tab_id && at.elapsed() <= every * 2);
+        let screen = last.and_then(|(_, text, at)| Some((text.clone()?, *at)));
+        let due = last.is_none_or(|(_, _, at)| at.elapsed() >= every);
+        if last.is_none() {
+            live.watch.captured = None;
+        }
+        if due && !live.watch.capturing {
+            live.watch.capturing = true;
+            let attempts = live.run.attempts.len();
+            // `=name:`, the exact session (a bare name also matches a
+            // longer one it prefixes); `=name` alone is no pane target.
+            let target = format!("={}:", crate::tmux::session_name(key, tab_id));
+            let run_id = run_id.to_string();
+            cx.spawn_in(window, async move |view, cx| {
+                let text = cx
+                    .background_spawn(async move {
+                        crate::tmux::run_bounded(
+                            &["capture-pane", "-p", "-J", "-t", &target],
+                            Duration::from_secs(2),
+                        )
+                        .filter(|o| o.status.success())
+                        .map(|o| String::from_utf8_lossy(&o.stdout).into_owned())
+                    })
+                    .await;
+                let _ = view.update(cx, |ws, _| {
+                    let current = ws.factory_on_attempt(&run_id, attempts, tab_id);
+                    if let Some(live) = ws.factory.runs.get_mut(&run_id) {
+                        live.watch.capturing = false;
+                        live.watch.captured = current.then(|| (tab_id, text, Instant::now()));
+                    }
+                });
+            })
+            .detach();
+        }
+        screen
+    }
+
+    /// Run `run_id`'s agent stopped for `cause`, read from `screen`: a limit
+    /// waits it out ([`Run::limited`]); anything else parks the run with
+    /// its note, which the notification says too.
+    fn factory_screen_stop(
+        &mut self,
+        run_id: &str,
+        cause: StopCause,
+        screen: Option<&str>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(agent) = self.factory_stage_agent(run_id) else {
+            return;
+        };
+        let now = super::now_stamp();
+        let Some(live) = self.factory.runs.get_mut(run_id) else {
+            return;
+        };
+        let stage = run_stage(&live.run);
+        let parked = match &cause {
+            StopCause::Login => "login",
+            StopCause::Permission { .. } => "permission",
+            StopCause::Trust => "trust",
+            StopCause::Limit { .. } | StopCause::Unknown => "unknown",
+        };
+        let note = match cause {
+            StopCause::Limit { until } => {
+                let until = until.unwrap_or_else(|| {
+                    chrono::Utc::now()
+                        + chrono::TimeDelta::from_std(LIMIT_NO_RESET_WAIT).unwrap_or_default()
+                });
+                let until = until.to_rfc3339_opts(chrono::SecondsFormat::Secs, true);
+                live.idle_since = None;
+                // What is on screen now is stale for the continue.
+                live.watch.rebaseline();
+                let step = live.run.limited(agent.as_str(), &until, &now);
+                self.save_factory_run(run_id, cx);
+                return self.apply_factory_step(run_id, step, window, cx);
+            }
+            StopCause::Login => login_note(&agent_display(&agent)),
+            StopCause::Permission { line } => permission_note(&stage, &line),
+            StopCause::Trust => {
+                let line = screen.and_then(|s| prompt_line(&agent, s, live.watch.baseline()));
+                permission_note(&stage, line.as_deref().unwrap_or("a folder-trust prompt"))
+            }
+            StopCause::Unknown => unknown_note(&stage),
+        };
+        let parked_on = ::factory::ParkedOn {
+            cause: parked.to_string(),
+            agent: agent.as_str().to_string(),
+        };
+        live.run.stalled_on(&note, parked_on, &now);
+        if !live.run.is_stalled() {
+            return;
+        }
+        live.idle_since = None;
+        live.watch.parked();
+        self.factory_parked_with(run_id, Some(&note), cx);
+        cx.notify();
+        self.factory_drain_queue(window, cx);
     }
 }
 
@@ -5773,6 +6102,17 @@ impl HarnessWorkspace {
         if !self.factory_actionable(run_id, cx) {
             return;
         }
+        if !self.factory_nudge_ready(run_id) {
+            if let (Some((task, _)), Some(live)) =
+                (self.factory_task(run_id), self.factory.runs.get(run_id))
+            {
+                let stage = run_stage(&live.run);
+                self.set_note(format!(
+                    "‘{task}’: the {stage} agent isn't idle, so it was not nudged; answer in its tab."
+                ));
+            }
+            return;
+        }
         let Some(live) = self.factory.runs.get_mut(run_id).filter(|l| l.held()) else {
             return;
         };
@@ -5788,6 +6128,22 @@ impl HarnessWorkspace {
         let text = nudge_line(&result_path, &prompt_path);
         self.type_into_stage(run_id, text, true, window, cx);
         cx.notify();
+    }
+
+    /// Whether run `run_id`'s stage agent may be nudged ([`nudge_ready`]).
+    pub(crate) fn factory_nudge_ready(&self, run_id: &str) -> bool {
+        let (Some(live), Some(kind)) = (
+            self.factory.runs.get(run_id),
+            self.factory_stage_agent(run_id),
+        ) else {
+            return false;
+        };
+        let state = live
+            .run
+            .current()
+            .and_then(|a| a.tab_id)
+            .and_then(|tab_id| self.agent_tab_state(&live.cwd, tab_id, &kind));
+        nudge_ready(state)
     }
 
     /// What this instance has seen of run `run_id`'s stage agent (see
@@ -6422,6 +6778,263 @@ mod tests {
             tick_decision(&closed),
             TickDecision::Park(StallCause::TabClosed)
         );
+    }
+
+    /// A live tab whose agent reports `state`, and whose screen the table
+    /// read as `screen`.
+    fn signalled(state: AgentState, screen: Option<StopKind>) -> TickView {
+        TickView {
+            signal: Some(state),
+            screen,
+            ..busy()
+        }
+    }
+
+    const MIN: Duration = Duration::from_secs(60);
+
+    #[test]
+    fn a_working_agent_is_never_parked_by_its_screen() {
+        // A limit or login text quoted in a working agent's own output.
+        for screen in [
+            StopKind::Login,
+            StopKind::Limit,
+            StopKind::Permission,
+            StopKind::Trust,
+        ] {
+            let working = TickView {
+                quiet_for: Some(9 * MIN),
+                ..signalled(AgentState::Running, Some(screen))
+            };
+            assert_eq!(tick_decision(&working), TickDecision::Wait, "{screen:?}");
+            // A screen that cannot be read is never quiet.
+            let unread = TickView {
+                quiet_for: None,
+                ..working
+            };
+            assert_eq!(tick_decision(&unread), TickDecision::Wait, "{screen:?}");
+        }
+        // Nor after a long busy stretch with no screen text at all.
+        let busy_long = TickView {
+            quiet_for: Some(9 * MIN),
+            ..signalled(AgentState::Running, None)
+        };
+        assert_eq!(tick_decision(&busy_long), TickDecision::Wait);
+    }
+
+    #[test]
+    fn a_quiet_running_agent_is_read_after_ten_minutes() {
+        let quiet = |screen| TickView {
+            quiet_for: Some(10 * MIN),
+            ..signalled(AgentState::Running, screen)
+        };
+        // Codex keeps "running" at its approval prompt.
+        assert_eq!(
+            tick_decision(&quiet(Some(StopKind::Permission))),
+            TickDecision::Stopped(StopKind::Permission)
+        );
+        assert_eq!(
+            tick_decision(&quiet(Some(StopKind::Limit))),
+            TickDecision::Stopped(StopKind::Limit)
+        );
+        assert_eq!(
+            tick_decision(&quiet(Some(StopKind::Login))),
+            TickDecision::Stopped(StopKind::Login)
+        );
+        // Nothing recognised: it waits on something unknown.
+        assert_eq!(
+            tick_decision(&quiet(None)),
+            TickDecision::Stopped(StopKind::Unknown)
+        );
+    }
+
+    #[test]
+    fn a_waiting_agent_is_never_nudged() {
+        for mins in [0, 1, 5, 9] {
+            let waiting = TickView {
+                waiting_for: Some(mins * MIN),
+                // Even with an idle clock running (a stale one).
+                idle_for: Some(mins * MIN + Duration::from_secs(45)),
+                ..signalled(AgentState::Waiting, None)
+            };
+            assert_eq!(tick_decision(&waiting), TickDecision::Wait, "{mins} min");
+        }
+        // An idle agent on a login screen is not typed into either.
+        let idle_login = TickView {
+            idle_for: Some(Duration::from_secs(45)),
+            ..signalled(AgentState::Idle, Some(StopKind::Login))
+        };
+        assert_eq!(
+            tick_decision(&idle_login),
+            TickDecision::Stopped(StopKind::Login)
+        );
+        // A waiting agent's recognised prompt parks once its screen settles.
+        let asking = TickView {
+            waiting_for: Some(Duration::from_secs(3)),
+            still_for: Some(Duration::from_secs(3)),
+            ..signalled(AgentState::Waiting, Some(StopKind::Permission))
+        };
+        assert_eq!(
+            tick_decision(&asking),
+            TickDecision::Stopped(StopKind::Permission)
+        );
+        // An idle agent showing nothing known keeps today's nudge.
+        let idle = TickView {
+            idle_for: Some(Duration::from_secs(45)),
+            ..signalled(AgentState::Idle, None)
+        };
+        assert_eq!(tick_decision(&idle), TickDecision::Nudge);
+    }
+
+    #[test]
+    fn a_waiting_agent_running_an_allowed_command_is_not_parked() {
+        // Claude Code says "waiting" until its next tool, through the whole
+        // command it was allowed to run: its output keeps the screen moving.
+        let moving = |still, screen| TickView {
+            waiting_for: Some(still),
+            still_for: Some(still),
+            ..signalled(AgentState::Waiting, screen)
+        };
+        let s = Duration::from_secs;
+        assert_eq!(
+            tick_decision(&moving(s(2), Some(StopKind::Login))),
+            TickDecision::Wait
+        );
+        assert_eq!(tick_decision(&moving(s(2), None)), TickDecision::Wait);
+        // A screen that cannot be read never settles: no cause is taken.
+        let unread = TickView {
+            waiting_for: Some(s(30)),
+            still_for: None,
+            ..signalled(AgentState::Waiting, Some(StopKind::Login))
+        };
+        assert_eq!(tick_decision(&unread), TickDecision::Wait);
+        // Once distinct reads show it holding still, it is the prompt.
+        assert_eq!(
+            tick_decision(&moving(s(3), Some(StopKind::Login))),
+            TickDecision::Stopped(StopKind::Login)
+        );
+    }
+
+    #[test]
+    fn an_unreadable_waiting_or_quiet_screen_parks_after_ten_minutes() {
+        // Scrolled back, copy mode, no view: nothing is typed, and after ten
+        // minutes the run parks as waiting on something unknown.
+        let waiting = |for_| TickView {
+            waiting_for: Some(for_),
+            still_for: None,
+            ..signalled(AgentState::Waiting, None)
+        };
+        assert_eq!(tick_decision(&waiting(9 * MIN)), TickDecision::Wait);
+        assert_eq!(
+            tick_decision(&waiting(10 * MIN)),
+            TickDecision::Stopped(StopKind::Unknown)
+        );
+        let quiet = TickView {
+            quiet_for: Some(10 * MIN),
+            ..signalled(AgentState::Running, None)
+        };
+        assert_eq!(tick_decision(&quiet), TickDecision::Stopped(StopKind::Unknown));
+        // A state this build does not know is treated as running.
+        let unknown = |q| TickView {
+            quiet_for: Some(q),
+            ..signalled(AgentState::Unknown, Some(StopKind::Login))
+        };
+        assert_eq!(tick_decision(&unknown(9 * MIN)), TickDecision::Wait);
+        assert_eq!(
+            tick_decision(&unknown(10 * MIN)),
+            TickDecision::Stopped(StopKind::Login)
+        );
+    }
+
+    #[test]
+    fn an_unknown_waiting_screen_parks_after_ten_minutes() {
+        let waiting = |for_, screen| TickView {
+            waiting_for: Some(for_),
+            ..signalled(AgentState::Waiting, screen)
+        };
+        let almost = 10 * MIN - Duration::from_secs(1);
+        assert_eq!(tick_decision(&waiting(almost, None)), TickDecision::Wait);
+        assert_eq!(
+            tick_decision(&waiting(10 * MIN, None)),
+            TickDecision::Stopped(StopKind::Unknown)
+        );
+        assert_eq!(
+            tick_decision(&waiting(almost, Some(StopKind::Unknown))),
+            TickDecision::Wait
+        );
+        assert_eq!(
+            tick_decision(&waiting(10 * MIN, Some(StopKind::Unknown))),
+            TickDecision::Stopped(StopKind::Unknown)
+        );
+        // A paused agent's wait is the user's.
+        let paused = TickView {
+            paused: true,
+            ..waiting(30 * MIN, Some(StopKind::Login))
+        };
+        assert_eq!(tick_decision(&paused), TickDecision::Wait);
+    }
+
+    #[test]
+    fn a_login_screen_on_reload_is_not_exited() {
+        let reloaded = |secs, screen| TickView {
+            tab_open: true,
+            launched_for: Some(Duration::from_secs(secs)),
+            reloaded: true,
+            screen,
+            ..TickView::default()
+        };
+        assert_eq!(
+            tick_decision(&reloaded(30, Some(StopKind::Login))),
+            TickDecision::Stopped(StopKind::Login)
+        );
+        assert_eq!(
+            tick_decision(&reloaded(30, Some(StopKind::Trust))),
+            TickDecision::Stopped(StopKind::Trust)
+        );
+        // Its record may still be on the way: the screen waits a little.
+        assert_eq!(
+            tick_decision(&reloaded(5, Some(StopKind::Login))),
+            TickDecision::Wait
+        );
+        // Nothing on screen: exited, as before.
+        assert_eq!(
+            tick_decision(&reloaded(30, None)),
+            TickDecision::Park(StallCause::Exited)
+        );
+        // A fresh tab on a trust prompt parks with that, not "not started".
+        let fresh = TickView {
+            reloaded: false,
+            ..reloaded(90, Some(StopKind::Trust))
+        };
+        assert_eq!(tick_decision(&fresh), TickDecision::Stopped(StopKind::Trust));
+    }
+
+    #[test]
+    fn an_idle_agent_with_only_stale_lines_gets_the_nudge() {
+        // Signed in and resumed: its old error line is still on screen.
+        let kind = AgentKind::ClaudeCode;
+        let stale = "  ⎿  Login expired · Please run /login\n● Carrying on\n\n> ";
+        let baseline = super::super::factory_screen::screen_counts(&kind, stale);
+        let later = format!("{stale}\n● Done editing, no result written\n\n> ");
+        let cause = screen_cause_since(&kind, &later, chrono::Utc::now(), Some(&baseline));
+        assert_eq!(cause, None);
+        let idle = TickView {
+            idle_for: Some(Duration::from_secs(45)),
+            ..signalled(AgentState::Idle, cause.as_ref().map(StopCause::kind))
+        };
+        assert_eq!(tick_decision(&idle), TickDecision::Nudge);
+    }
+
+    #[test]
+    fn a_nudge_types_only_into_an_idle_agent() {
+        assert!(nudge_ready(Some(AgentState::Idle)));
+        for state in [
+            Some(AgentState::Waiting),
+            Some(AgentState::Running),
+            Some(AgentState::Unknown),
+            None,
+        ] {
+            assert!(!nudge_ready(state), "{state:?}");
+        }
     }
 
     #[test]
@@ -7136,6 +7749,7 @@ mod tests {
             ci_watch: None,
             watching: None,
             preparing: None,
+            watch: ScreenWatch::default(),
         }
     }
 
