@@ -469,10 +469,71 @@ Each one is its own design, plan and PR.
    stacked PRs, and the cap on active runs.
    *Done when* a big idea produces a stack of draft PRs and a failed item
    parks the ones after it.
+   **Done 2026-11-28.** Design and plan:
+   `docs/superpowers/specs/2026-11-27-factory-m3-planner-and-queue-design.md`,
+   `docs/superpowers/plans/2026-11-27-factory-m3-planner-and-queue.md`.
+   Checked live in the scratch app on the sandbox: spec → plan → three items
+   with the right bases; stacked draft PRs #4–#6 with "Part k of 3" and
+   links; closing item 2's tab parked it and held item 3; Retry finished the
+   chain; a squash-merge of #4 plus Restack retargeted #5 to main and rebased
+   #6, keeping a GitHub suggestion commit; cap 1 queued a second run "1st in
+   line" and started it when the first finished; a restart rebuilt every run.
+   Ten live findings were fixed (9f3ec3d) and rechecked. Added on the way at
+   the owner's request: one Open task button, task worktrees shown only under
+   TASKS, images reaching agents as worktree copies, the running-attempt
+   card, a stalled run resuming once its agent works again.
+   Rulings worth keeping: the cap counts Running only, and a run waiting on
+   CI takes no slot; the queue gates new launches, not answers or
+   corrections to an open agent; Stop on an idea fails it "stopped by you";
+   an unapproved plan never builds (orphan items from a half-saved split are
+   removed); Restack fetches once, pushes with an explicit-sha lease, and
+   stops with a note rather than replay anything it can't place, using the
+   cut point each item records (`cut_from`); its network commands run under
+   per-command deadlines in their own process group.
+   *Not seen live:* the plan approval card's numbered items, Stop and Retry
+   on a whole idea, quitting with a run queued, a CI wait not taking a slot,
+   the manual Push refusal. *Follow-ups:* Restack stops at every GitHub
+   "Update branch" on a stacked PR until it is rebased by hand; a stacked PR
+   merged into the item below is read as merged into main; the Factory view
+   is crowded (declutter and confirmation popovers parked).
 4. **Unattended hardening.** No-prompt launch per agent, usage limits,
    keep-awake, and resume after an app restart.
    *Done when* a queue of requests runs through a night, including a forced
    app restart, and the morning report matches what happened.
+   **Built 2026-11-29.** Design and plan:
+   `docs/superpowers/specs/2026-11-29-factory-m4-unattended-design.md`,
+   `docs/superpowers/plans/2026-11-29-factory-m4-unattended.md`; commits
+   ed663be..f113925. The owner's choices: permissions per workflow (Guarded
+   by default, Unattended opt-in), wait out a usage limit and continue in the
+   same agent, an agent resolves rebase conflicts in the catch-up step, stop
+   detection from the agent's signal plus its screen, and trust plus the
+   bypass prompt pre-accepted for unattended runs only.
+   Checked live in the scratch app on the sandbox: the unattended copy and
+   its warnings; pre-trust written to the scratch home's `~/.claude.json`;
+   keep-awake held while the run worked and released on quit and on
+   completion; a conflicting commit on main kept by sync_base, merged by
+   resolve_conflicts, and sync_base 2 up to date; a quit mid-create_pr
+   parked "cut short when openOrchestra quit", and Retry ran to green CI and
+   marked #8 ready; the morning summary line live.
+   Rulings worth keeping: Claude's bypass prompt is skipped per launch with
+   `--settings`, never in the owner's global settings; Codex unattended gets
+   `--sandbox workspace-write --ask-for-approval never` with writable roots
+   limited to its own worktree's git dir and the shared objects/refs/logs;
+   every factory git and gh command first checks the worktree is linked to
+   the repo (GitLink) and runs nothing otherwise; trust-file writes re-check
+   the file and never overwrite `untrusted` or a file they can't parse;
+   nothing is typed into a working or waiting agent; a third limit with no
+   result in between parks the run; limited runs continue only as slots
+   free; Failed runs since the last look count as "needs you"; only network
+   git and gh calls have deadlines (push 300 s, fetch and gh 60 s).
+   *Not seen live:* a real usage limit, Codex as an unattended implementer,
+   a restart during resolve_conflicts itself, and the full overnight queue
+   this milestone's *Done when* names. *Follow-ups:* the owner's Codex
+   `approvals_reviewer = "auto_review"` approves sandbox escapes when no
+   policy is passed (the factory passes "never ask"); residual minors in the
+   limit path (an Enter after a menu pick dropped when the agent reports
+   working, a held nudge typed at the next idle, "Continue now" silent while
+   the cap is full, a fresh continue not slot-gated).
 5. **Verification and risk.** Skill templates, proof in the PR, the risk
    badge, and the independent review stage.
    *Done when* every factory PR carries visual proof, impact and rollback
@@ -492,7 +553,8 @@ planner.
 - **How A2A's helpers get through Codex's sandbox today.** Not checked; the
   answer may settle the point above.
 - **Worktree reuse for chained items.** See Placement.
-- **How a usage limit is detected** per agent kind.
+- **How a usage limit is detected** per agent kind. Settled in milestone 4:
+  the agent's signal plus a per-agent table of screen texts.
 - **Rate limits for Linear personal keys.** The figure found was from a
   third-party page.
 - **Licence of Warp's merge-risk skill.** One listing says MIT for the
