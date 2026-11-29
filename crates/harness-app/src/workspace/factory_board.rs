@@ -1947,6 +1947,7 @@ pub(crate) mod tests {
             limit_streak: 0,
             limit_continued_at: None,
             parked_on: None,
+            held: None,
         }
     }
 
@@ -1963,6 +1964,7 @@ pub(crate) mod tests {
             tab_id: None,
             exchanges: Vec::new(),
             review_answers: Vec::new(),
+            verified_change: None,
         }
     }
 
@@ -2934,6 +2936,7 @@ pub(crate) mod tests {
                 ("spec", StageMark::Current(CurrentTone::Waiting)),
                 ("plan", StageMark::NotReached),
                 ("implement", StageMark::NotReached),
+                ("verify", StageMark::NotReached),
                 ("handoff", StageMark::NotReached),
             ]
         );
@@ -2944,7 +2947,7 @@ pub(crate) mod tests {
         let bp = Blueprint::builtin();
         let mut memo = Memo::new(4);
         let first = chip_order_in(&mut memo, &bp);
-        assert_eq!(&*first, ["triage", "spec", "plan", "implement", "handoff"]);
+        assert_eq!(&*first, ["triage", "spec", "plan", "implement", "verify", "handoff"]);
         // An equal workflow (a clone, say) is the same key.
         assert!(Rc::ptr_eq(&first, &chip_order_in(&mut memo, &bp.clone())));
         // A changed one is another key, worked out again.
@@ -3225,7 +3228,7 @@ pub(crate) mod tests {
         let bp = Blueprint::builtin();
         let mut r = run("r", "1", running("implement"));
         r.attempts.push(attempt("implement", "1", None));
-        assert_eq!(progress_label(&bp, &r), "implement · 4 of 5");
+        assert_eq!(progress_label(&bp, &r), "implement · 4 of 6");
         r.state = RunState::Completed;
         assert_eq!(progress_label(&bp, &r), "");
     }
@@ -3765,7 +3768,7 @@ pub(crate) mod tests {
                 ("resolve_conflicts", "sync_base")
             ]
         );
-        assert_eq!(l.nodes.len(), 12, "every stage has a box");
+        assert_eq!(l.nodes.len(), 13, "every stage has a box");
         // The app's own stages, which wear the app glyph.
         let foreman: Vec<&str> = bp
             .stage_order()

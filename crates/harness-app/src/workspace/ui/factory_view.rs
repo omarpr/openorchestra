@@ -2580,7 +2580,7 @@ mod tests {
                 ..run.attempts[0].clone()
             });
         }
-        assert_eq!(pipeline_label(&bp, &run), "PIPELINE · 4 OF 5");
+        assert_eq!(pipeline_label(&bp, &run), "PIPELINE · 4 OF 6");
         run.state = RunState::Completed;
         assert_eq!(pipeline_label(&bp, &run), "PIPELINE");
     }

@@ -295,12 +295,13 @@ mod tests {
                 ("spec", 1, 0),
                 ("plan", 2, 0),
                 ("implement", 3, 0),
-                ("handoff", 4, 0)
+                ("verify", 4, 0),
+                ("handoff", 5, 0)
             ]
         );
         assert!(l.edges.iter().all(|e| e.kind == EdgeKind::Forward));
-        assert_eq!(l.edges.len(), 7); // triage→{spec,implement,handoff}, spec→{implement,plan}, plan→implement, implement→handoff
-        assert_eq!((l.columns, l.rows), (5, 1));
+        assert_eq!(l.edges.len(), 8); // triage→{spec,implement,handoff}, spec→{implement,plan}, plan→implement, implement→verify, verify→handoff
+        assert_eq!((l.columns, l.rows), (6, 1));
     }
 
     #[test]
@@ -401,6 +402,7 @@ mod tests {
             tab_id: None,
             exchanges: Vec::new(),
             review_answers: Vec::new(),
+            verified_change: None,
         }
     }
 

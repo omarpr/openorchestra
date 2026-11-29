@@ -20,11 +20,12 @@ pub use prompt::{launch_line, render_stage_prompt};
 pub use result::{parse_result, value_text, StageResult};
 pub use review::{
     answers_feedback, item_request, parse_coverage, parse_items, parse_open_questions,
-    OpenQuestion, PlanItem, ReviewAnswer,
+    verify_outcome, OpenQuestion, PlanItem, ProofFile, ReviewAnswer, Risk, VerifyOutcome, Works,
 };
 pub use run::{
     chain_advance, chain_hold, chain_release, item_branch, outputs_lines, Exchange, ParkedOn, Run,
-    RunState, StageAttempt, StallCause, Step, MAX_ATTEMPTS, MAX_ITEMS, STOPPED_REASON,
+    RunState, StageAttempt, StallCause, Step, HOLD_CHANGED, HOLD_COULD_NOT_RUN, HOLD_NOT_ATTACHED,
+    HOLD_NO_PROOF, HOLD_RISK_HIGH, MAX_ATTEMPTS, MAX_ITEMS, REVERIFY_LAP, STOPPED_REASON,
 };
 pub use store::{
     keep_prompt, kept_prompt_path, lease_run, load_blueprint_snapshot, load_runs,

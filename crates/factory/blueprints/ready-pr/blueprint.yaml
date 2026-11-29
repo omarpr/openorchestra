@@ -1,7 +1,7 @@
 # openOrchestra's Request to Ready PR blueprint: Request to PR, plus a review
 # by a second agent, a draft PR, and CI that must pass before the PR is
-# marked ready for review. Its triage, spec, plan and implement prompts are
-# the ones in blueprints/default/stages/.
+# marked ready for review. Its triage, spec, plan, implement and verify
+# prompts are the ones in blueprints/default/stages/.
 blueprint:
   name: Request to Ready PR
   worker: foreman
@@ -104,11 +104,42 @@ blueprint:
       to:
         - stage: code_review_fixes
           when: The review found blocking issues.
-        - stage: sync_base
+        - stage: verify
           when: The review passed.
+    verify:
+      about: |-
+        Starts the app, proves the change on it with screenshots or a short video, and rates the merge risk. Stops the run after three rounds.
+      worker: builder
+      effort: high
+      max_rounds: 3
+      verifies: true
+      inputs: |-
+        request: the requester's ask in its exact words, with links and attachments.
+        triage: the triage outputs, when there is one.
+        spec: the approved spec outputs, when there is one.
+        plan: the approved plan outputs, when there is one.
+        implement: the implement outputs, when there is one.
+        self_review: the latest review's verdict and findings, when there is one.
+        code_review_fixes: the latest code-review fixes outputs, when there is one.
+        skills: the verification and merge-risk skill paths and the port to use (set by openOrchestra).
+      outputs: |-
+        ui_change: "yes" or "no", then a colon and a one-line reason (for example "yes: the export button moved to the toolbar").
+        works: works, broken (the change does not do what it should on the running app), or could_not_run (the app would not start: missing secrets, services, or a sandbox refusal).
+        proof: a JSON list of the proof files, each {"path", "caption"}, with paths relative to the worktree and under .harness/proof/; [] when there is none.
+        problems: for a broken result, a JSON list of what is wrong, each {"problem", "fix"}; [] otherwise.
+        risk: low, medium or high, as the merge-risk skill rates it.
+        risk_report: the merge-risk report, in the merge-risk skill's Markdown format.
+        gotchas: a JSON list of short lines worth adding to the verification skill; [] when there are none.
+      prompt:
+        file: stages/verify.md
+      to:
+        - stage: code_review_fixes
+          when: The app does not do what the change should.
+        - stage: sync_base
+          when: Otherwise. The app works, the change shows nothing a person sees, or the app could not run.
     code_review_fixes:
       about: |-
-        Fixes the blocking problems the review found, commits, and runs the checks. The review then runs again. Stops the run after two rounds.
+        Fixes the blocking problems the review found, or the problems verify found on the running app, commits, and runs the checks. The review then runs again. Stops the run after two rounds.
       worker: builder
       max_rounds: 2
       inputs: |-
@@ -116,6 +147,7 @@ blueprint:
         spec: the approved spec outputs, when there is one.
         implement: the implement outputs.
         self_review: the review's verdict and findings.
+        verify: the latest verify outputs, when it found the app broken.
       outputs: |-
         summary: what you fixed and why, in a few sentences.
         checks: the static checks and tests you ran, and their results.

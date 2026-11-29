@@ -1,5 +1,6 @@
 //! The open questions a stage hands its reviewer, and the answers the
-//! reviewer gives back.
+//! reviewer gives back; and reading the lists other stages output (review
+//! findings, plan items and coverage, what verify found).
 
 use serde::{Deserialize, Serialize};
 
@@ -236,6 +237,161 @@ pub fn answers_feedback(answers: &[ReviewAnswer], note: Option<&str>) -> String 
     out
 }
 
+/// What a verify stage found on the running app ([`verify_outcome`]).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct VerifyOutcome {
+    /// The change touches something a person sees.
+    pub ui_change: bool,
+    /// The one-line reason given with `ui_change`.
+    pub ui_reason: String,
+    pub works: Works,
+    pub proof: Vec<ProofFile>,
+    /// Each problem found on a broken app, with its fix when one was given.
+    pub problems: Vec<(String, Option<String>)>,
+    pub risk: Option<Risk>,
+    /// The merge-risk report, in the merge-risk skill's Markdown format.
+    pub risk_report: String,
+    /// Lines worth adding to the verification skill.
+    pub gotchas: Vec<String>,
+}
+
+/// Whether the change did what it should on the running app.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Works {
+    Works,
+    /// The change does not do what it should on the running app.
+    Broken,
+    /// The app would not start (missing secrets or services, a sandbox
+    /// refusal).
+    CouldNotRun,
+}
+
+/// One proof file a verify stage saved, as it listed it: `path` is
+/// relative to the worktree and not yet checked.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ProofFile {
+    pub path: String,
+    pub caption: String,
+}
+
+/// A merge-risk rating, ordered from the least risky.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+pub enum Risk {
+    Low,
+    Medium,
+    High,
+}
+
+/// The first word of `text`, lowercased, past any leading punctuation (so
+/// `**High**` reads `high`), and the text after it with leading
+/// separators trimmed.
+fn first_word(text: &str) -> (String, &str) {
+    let text = text.trim_start_matches(|c: char| !c.is_alphanumeric());
+    let end = text
+        .find(|c: char| !c.is_alphanumeric() && c != '_')
+        .unwrap_or(text.len());
+    let rest = text[end..]
+        .trim_start_matches(|c: char| c.is_whitespace() || ":-–—,.;*".contains(c))
+        .trim_end();
+    (text[..end].to_lowercase(), rest)
+}
+
+/// A verify stage's outputs read for the app: lists given as JSON or as a
+/// string holding JSON, like [`parse_open_questions`]. A malformed list
+/// reads as empty, a bad entry is skipped, and a missing or unknown `risk`
+/// is `None`. Whether a PR goes ready argues from three fields, so they
+/// fail toward holding it: a `ui_change` that is not plainly `no` (or
+/// `false`) is a UI change; `works` is [`Works::Works`] only when it is
+/// exactly `works` (case and surrounding punctuation aside), and anything
+/// else that does not start with `broken` reads as [`Works::CouldNotRun`];
+/// a `risk` naming more than one rating ("medium-high") is the highest.
+pub fn verify_outcome(
+    outputs: &std::collections::BTreeMap<String, serde_json::Value>,
+) -> VerifyOutcome {
+    let text = |key: &str| outputs.get(key).map(crate::result::value_text);
+    let list = |key: &str| outputs.get(key).and_then(json_list).unwrap_or_default();
+    let (ui_change, ui_reason) = match outputs.get("ui_change") {
+        Some(serde_json::Value::Bool(b)) => (*b, String::new()),
+        Some(serde_json::Value::Null) | None => (true, String::new()),
+        Some(v) => {
+            let full = crate::result::value_text(v);
+            let (word, rest) = first_word(&full);
+            match word.as_str() {
+                "yes" | "true" => (true, rest.to_string()),
+                "no" | "false" => (false, rest.to_string()),
+                _ => (true, full.trim().to_string()),
+            }
+        }
+    };
+    let works = text("works")
+        .map(|w| {
+            let w = w
+                .trim_matches(|c: char| !c.is_alphanumeric())
+                .to_lowercase();
+            if w == "works" {
+                Works::Works
+            } else if w.starts_with("broken") {
+                Works::Broken
+            } else {
+                Works::CouldNotRun
+            }
+        })
+        .unwrap_or(Works::CouldNotRun);
+    let proof = list("proof")
+        .iter()
+        .filter_map(|entry| match entry {
+            serde_json::Value::String(path) => Some(ProofFile {
+                path: path.trim().to_string(),
+                caption: String::new(),
+            })
+            .filter(|p| !p.path.is_empty()),
+            _ => Some(ProofFile {
+                path: text_at(entry, "path")?,
+                caption: text_at(entry, "caption").unwrap_or_default(),
+            }),
+        })
+        .collect();
+    let problems = list("problems")
+        .iter()
+        .filter_map(|entry| match entry {
+            serde_json::Value::String(p) => {
+                Some((p.trim().to_string(), None)).filter(|(p, _)| !p.is_empty())
+            }
+            _ => Some((text_at(entry, "problem")?, text_at(entry, "fix"))),
+        })
+        .collect();
+    let risk = text("risk").and_then(|r| {
+        r.to_lowercase()
+            .split(|c: char| !c.is_alphanumeric())
+            .filter_map(|word| match word {
+                "low" => Some(Risk::Low),
+                "medium" => Some(Risk::Medium),
+                "high" => Some(Risk::High),
+                _ => None,
+            })
+            .max()
+    });
+    let gotchas = list("gotchas")
+        .iter()
+        .filter_map(|g| g.as_str())
+        .map(str::trim)
+        .filter(|g| !g.is_empty())
+        .map(str::to_string)
+        .collect();
+    VerifyOutcome {
+        ui_change,
+        ui_reason,
+        works,
+        proof,
+        problems,
+        risk,
+        risk_report: text("risk_report")
+            .map(|r| r.trim().to_string())
+            .unwrap_or_default(),
+        gotchas,
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -461,5 +617,197 @@ mod tests {
         ]);
         let lines: Vec<_> = parse_findings(&v).unwrap().iter().map(|f| f.line).collect();
         assert_eq!(lines, [Some(12), None, None, None]);
+    }
+
+    fn outputs(
+        pairs: &[(&str, serde_json::Value)],
+    ) -> std::collections::BTreeMap<String, serde_json::Value> {
+        pairs
+            .iter()
+            .map(|(k, v)| (k.to_string(), v.clone()))
+            .collect()
+    }
+
+    #[test]
+    fn verify_outcome_reads_lists_and_strings() {
+        use serde_json::json;
+        // Lists as JSON.
+        let o = verify_outcome(&outputs(&[
+            ("ui_change", json!("yes: the export button moved")),
+            ("works", json!("works")),
+            (
+                "proof",
+                json!([{"path": ".harness/proof/a.png", "caption": "The toolbar"}]),
+            ),
+            ("problems", json!([])),
+            ("risk", json!("low")),
+            ("risk_report", json!("## Merge risk: low\n")),
+            ("gotchas", json!(["Run `npm ci` first"])),
+        ]));
+        assert_eq!(
+            o,
+            VerifyOutcome {
+                ui_change: true,
+                ui_reason: "the export button moved".into(),
+                works: Works::Works,
+                proof: vec![ProofFile {
+                    path: ".harness/proof/a.png".into(),
+                    caption: "The toolbar".into(),
+                }],
+                problems: vec![],
+                risk: Some(Risk::Low),
+                risk_report: "## Merge risk: low".into(),
+                gotchas: vec!["Run `npm ci` first".into()],
+            }
+        );
+        // The same lists as strings holding JSON.
+        let o = verify_outcome(&outputs(&[
+            ("ui_change", json!("No - only a refactor")),
+            ("works", json!("Broken")),
+            (
+                "proof",
+                json!(r#"[{"path": ".harness/proof/b.mp4"}, ".harness/proof/c.png"]"#),
+            ),
+            (
+                "problems",
+                json!(
+                    r#"[{"problem": "the button does nothing", "fix": "wire it"}, {"problem": "no toast"}, "a plain one"]"#
+                ),
+            ),
+            ("risk", json!("**High**")),
+            ("risk_report", json!("r")),
+            ("gotchas", json!(r#"["a", " ", "b"]"#)),
+        ]));
+        assert!(!o.ui_change);
+        assert_eq!(o.ui_reason, "only a refactor");
+        assert_eq!(o.works, Works::Broken);
+        assert_eq!(
+            o.proof,
+            [
+                ProofFile {
+                    path: ".harness/proof/b.mp4".into(),
+                    caption: String::new(),
+                },
+                ProofFile {
+                    path: ".harness/proof/c.png".into(),
+                    caption: String::new(),
+                }
+            ]
+        );
+        assert_eq!(
+            o.problems,
+            [
+                (
+                    "the button does nothing".to_string(),
+                    Some("wire it".to_string())
+                ),
+                ("no toast".to_string(), None),
+                ("a plain one".to_string(), None),
+            ]
+        );
+        assert_eq!(o.risk, Some(Risk::High));
+        assert_eq!(o.gotchas, ["a", "b"]);
+        // Other spellings.
+        let o = verify_outcome(&outputs(&[
+            ("ui_change", json!(false)),
+            ("works", json!("could not run")),
+            ("risk", json!("Medium: touches the store")),
+        ]));
+        assert!(!o.ui_change);
+        assert_eq!(o.works, Works::CouldNotRun);
+        assert_eq!(o.risk, Some(Risk::Medium));
+        let o = verify_outcome(&outputs(&[
+            ("ui_change", json!(true)),
+            ("works", json!("could-not-run")),
+        ]));
+        assert!(o.ui_change);
+        assert_eq!(o.works, Works::CouldNotRun);
+    }
+
+    #[test]
+    fn verify_outcome_ignores_malformed_fields() {
+        use serde_json::json;
+        let o = verify_outcome(&outputs(&[
+            ("ui_change", json!("maybe")),
+            ("works", json!("sort of")),
+            ("proof", json!("not json")),
+            ("problems", json!({"problem": "not a list"})),
+            ("risk", json!("extreme")),
+            ("risk_report", json!(null)),
+            ("gotchas", json!([1, {"a": 2}, "kept"])),
+        ]));
+        // Whether the PR goes ready argues from these two: they fail closed.
+        assert!(o.ui_change);
+        assert_eq!(o.ui_reason, "maybe");
+        assert_eq!(o.works, Works::CouldNotRun);
+        assert!(o.proof.is_empty());
+        assert!(o.problems.is_empty());
+        assert_eq!(o.risk, None);
+        assert_eq!(o.gotchas, ["kept"]);
+        // Entries without the key they need are skipped, the rest kept.
+        let o = verify_outcome(&outputs(&[
+            (
+                "proof",
+                json!([{"caption": "no path"}, 3, {"path": " "}, {"path": "p.png"}]),
+            ),
+            (
+                "problems",
+                json!([{"fix": "no problem"}, null, {"problem": "real"}]),
+            ),
+        ]));
+        assert_eq!(o.proof.len(), 1);
+        assert_eq!(o.proof[0].path, "p.png");
+        assert_eq!(o.problems, [("real".to_string(), None)]);
+        // No outputs at all: nothing panics, and it fails closed.
+        let o = verify_outcome(&std::collections::BTreeMap::new());
+        assert!(o.ui_change);
+        assert_eq!(o.works, Works::CouldNotRun);
+        assert_eq!(o.risk, None);
+        assert_eq!(o.risk_report, "");
+        assert!(o.proof.is_empty() && o.problems.is_empty() && o.gotchas.is_empty());
+        // Odd text never panics.
+        for text in ["", ":", "é", "—yes", "yes", "nö", "\u{1F600} high"] {
+            let o = verify_outcome(&outputs(&[
+                ("ui_change", json!(text)),
+                ("works", json!(text)),
+                ("risk", json!(text)),
+            ]));
+            let _ = (o.ui_change, o.works, o.risk);
+        }
+    }
+
+    #[test]
+    fn mixed_ratings_read_as_the_riskier_one() {
+        use serde_json::json;
+        let read = |works: &str, risk: &str| {
+            let o = verify_outcome(&outputs(&[("works", json!(works)), ("risk", json!(risk))]));
+            (o.works, o.risk)
+        };
+        // Only a plain `works` is Works.
+        assert_eq!(read("works", "low").0, Works::Works);
+        assert_eq!(read("  Works. ", "low").0, Works::Works);
+        assert_eq!(read("**works**", "low").0, Works::Works);
+        assert_eq!(
+            read("works, but the toast is missing", "low").0,
+            Works::CouldNotRun
+        );
+        assert_eq!(read("mostly works", "low").0, Works::CouldNotRun);
+        assert_eq!(read("works_partially", "low").0, Works::CouldNotRun);
+        assert_eq!(
+            read("broken: the button does nothing", "low").0,
+            Works::Broken
+        );
+        assert_eq!(read("could_not_run", "low").0, Works::CouldNotRun);
+        // More than one rating: the highest.
+        assert_eq!(read("works", "medium-high").1, Some(Risk::High));
+        assert_eq!(read("works", "low to medium").1, Some(Risk::Medium));
+        assert_eq!(read("works", "Low/High").1, Some(Risk::High));
+        assert_eq!(read("works", "**Medium**").1, Some(Risk::Medium));
+        assert_eq!(read("works", "lowish").1, None);
+        assert_eq!(read("works", "").1, None);
+        // A null ui_change is a UI change, with no reason.
+        let o = verify_outcome(&outputs(&[("ui_change", json!(null))]));
+        assert!(o.ui_change);
+        assert_eq!(o.ui_reason, "");
     }
 }

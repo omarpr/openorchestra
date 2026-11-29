@@ -85,6 +85,10 @@ pub struct Stage {
     /// stage. Needs `approval: true` and an `items` output.
     #[serde(default)]
     pub split: Option<String>,
+    /// The agent stage that proves the change on the running app and rates
+    /// its merge risk. At most one stage of a blueprint verifies.
+    #[serde(default)]
+    pub verifies: bool,
 }
 
 /// A job the app does itself on a foreman stage.
@@ -258,6 +262,8 @@ struct RawStage {
     does: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     split: Option<String>,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    verifies: bool,
 }
 
 #[derive(Deserialize, Serialize)]
@@ -398,6 +404,24 @@ pub(crate) fn split_problem(
     }
 }
 
+/// The problem of a second stage with `verifies: true`, where `first` (the
+/// first by name) already verifies. Shared by the loader and the editor.
+pub(crate) fn problem_second_verifier(first: &str) -> String {
+    format!("only one stage may verify, and ‘{first}’ already does")
+}
+
+/// The first two stages by name with `verifies: true`, when there are two.
+pub(crate) fn two_verifiers<'a>(
+    stages: impl Iterator<Item = (&'a str, bool)>,
+) -> Option<(&'a str, &'a str)> {
+    let mut verifiers = stages.filter(|(_, v)| *v).map(|(name, _)| name);
+    Some((verifiers.next()?, verifiers.next()?))
+}
+
+pub(crate) fn problem_not_on_foreman(key: &str) -> String {
+    format!("\"{key}\" is not allowed on a foreman stage")
+}
+
 pub(crate) fn problem_empty_key(key: &str) -> String {
     format!("\"{key}\" must not be empty")
 }
@@ -528,9 +552,10 @@ impl Blueprint {
                     ("effort", rs.effort.is_some()),
                     ("max_rounds", rs.max_rounds.is_some()),
                     ("split", rs.split.is_some()),
+                    ("verifies", rs.verifies),
                 ] {
                     if set {
-                        return Err(bad(format!("\"{key}\" is not allowed on a foreman stage")));
+                        return Err(bad(problem_not_on_foreman(key)));
                     }
                 }
             }
@@ -592,8 +617,17 @@ impl Blueprint {
                     max_rounds: rs.max_rounds,
                     does,
                     split: rs.split.clone(),
+                    verifies: rs.verifies,
                 },
             );
+        }
+        if let Some((first, second)) =
+            two_verifiers(raw.stages.iter().map(|(n, s)| (n.as_str(), s.verifies)))
+        {
+            return Err(BlueprintError::BadStageKey {
+                stage: second.to_string(),
+                problem: problem_second_verifier(first),
+            });
         }
         for (name, s) in &stages {
             if s.does != Some(ForemanJob::SyncBase) {
@@ -682,6 +716,7 @@ impl Blueprint {
                         .filter(|j| *j != ForemanJob::Deliver)
                         .map(|j| j.as_str().to_string()),
                     split: s.split.clone(),
+                    verifies: s.verifies,
                 };
                 (name.clone(), raw)
             })
@@ -777,6 +812,14 @@ impl Blueprint {
             .find(|s| self.conflict_route(s) == Some(stage))
     }
 
+    /// The stage with `verifies: true`, if any.
+    pub fn verify_stage(&self) -> Option<&str> {
+        self.stages
+            .iter()
+            .find(|(_, s)| s.verifies)
+            .map(|(name, _)| name.as_str())
+    }
+
     /// True when the stage is run by the blueprint's own (foreman) worker.
     pub fn is_foreman(&self, stage: &Stage) -> bool {
         stage.worker == self.worker
@@ -805,13 +848,14 @@ impl Blueprint {
 }
 
 /// The prompt files built into the binary. The built-in workflows share the
-/// default folder's triage, spec and implement prompts.
+/// default folder's triage, spec, plan, implement and verify prompts.
 fn builtin_prompt(path: &str) -> std::io::Result<String> {
     let text = match path {
         "stages/triage.md" => include_str!("../blueprints/default/stages/triage.md"),
         "stages/spec.md" => include_str!("../blueprints/default/stages/spec.md"),
         "stages/plan.md" => include_str!("../blueprints/default/stages/plan.md"),
         "stages/implement.md" => include_str!("../blueprints/default/stages/implement.md"),
+        "stages/verify.md" => include_str!("../blueprints/default/stages/verify.md"),
         "stages/self_review.md" => include_str!("../blueprints/ready-pr/stages/self_review.md"),
         "stages/code_review_fixes.md" => {
             include_str!("../blueprints/ready-pr/stages/code_review_fixes.md")
@@ -894,7 +938,7 @@ mod tests {
         assert_eq!(bp.start, "triage");
         assert_eq!(
             bp.stage_order(),
-            vec!["triage", "spec", "implement", "handoff", "plan"]
+            vec!["triage", "spec", "implement", "handoff", "plan", "verify"]
         );
         let triage = bp.stage("triage").unwrap();
         let targets: Vec<_> = triage.to.iter().map(|r| r.stage.as_str()).collect();
@@ -1049,6 +1093,7 @@ mod tests {
                 "plan",
                 "self_review",
                 "code_review_fixes",
+                "verify",
                 "sync_base",
                 "create_pr",
                 "resolve_conflicts",
@@ -1056,7 +1101,7 @@ mod tests {
                 "ci_fixes"
             ]
         );
-        assert_eq!(bp.stages.len(), 12);
+        assert_eq!(bp.stages.len(), 13);
     }
 
     #[test]
@@ -1630,6 +1675,147 @@ mod tests {
         let mut json: serde_json::Value = serde_json::to_value(&bp).unwrap();
         json.as_object_mut().unwrap().remove("permissions");
         assert_eq!(serde_json::from_value::<Blueprint>(json).unwrap(), bp);
+        // A copy saved before verify: no verify stage, no `verifies` key.
+        let mut bp = ready_pr();
+        bp.stages.remove("verify");
+        bp.stages.get_mut("self_review").unwrap().to[1].stage = "sync_base".into();
+        let yaml = bp.to_yaml();
+        assert!(!yaml.contains("verifies:"));
+        let back = Blueprint::parse(&yaml, &no_files).unwrap();
+        assert_eq!(back, bp);
+        assert_eq!(back.verify_stage(), None);
+        let mut json: serde_json::Value = serde_json::to_value(&bp).unwrap();
+        for stage in json["stages"].as_object_mut().unwrap().values_mut() {
+            stage.as_object_mut().unwrap().remove("verifies");
+        }
+        assert_eq!(serde_json::from_value::<Blueprint>(json).unwrap(), bp);
+    }
+
+    #[test]
+    fn verify_stage_is_in_both_builtins() {
+        let names = |fields: &[Field]| fields.iter().map(|f| f.name.clone()).collect::<Vec<_>>();
+        for bp in Blueprint::builtins() {
+            let ready = bp.name == "Request to Ready PR";
+            assert_eq!(bp.verify_stage(), Some("verify"), "{}", bp.name);
+            let v = bp.stage("verify").unwrap();
+            assert!(v.verifies && !bp.is_foreman(v));
+            assert_eq!(v.max_rounds, Some(3));
+            assert_eq!(v.effort.as_deref(), Some("high"));
+            assert_eq!(v.agent, None);
+            assert!(v.about.is_some());
+            assert_eq!(
+                names(&v.outputs),
+                [
+                    "ui_change",
+                    "works",
+                    "proof",
+                    "problems",
+                    "risk",
+                    "risk_report",
+                    "gotchas"
+                ]
+            );
+            let mut inputs = vec!["request", "triage", "spec", "plan", "implement"];
+            if ready {
+                inputs.extend(["self_review", "code_review_fixes"]);
+            }
+            inputs.push("skills");
+            assert_eq!(names(&v.inputs), inputs, "{}", bp.name);
+            let skills = v.inputs.iter().find(|f| f.name == "skills").unwrap();
+            assert_eq!(
+                skills.description,
+                "the verification and merge-risk skill paths and the port to use (set by openOrchestra)."
+            );
+            for line in [
+                ".harness/proof/",
+                "Do not commit, and do not push.",
+                "Stop everything you started",
+                "Never capture secrets",
+                "its own Markdown output format, in `risk_report`",
+            ] {
+                assert!(v.prompt.contains(line), "{line}");
+            }
+            // Only one stage of a built-in verifies.
+            assert_eq!(bp.stages.values().filter(|s| s.verifies).count(), 1);
+        }
+        let bp = Blueprint::builtin();
+        assert_eq!(routes_of(&bp, "implement"), [("verify".into(), None)]);
+        assert_eq!(routes_of(&bp, "verify"), [("handoff".into(), None)]);
+        let bp = ready_pr();
+        let verify = routes_of(&bp, "verify");
+        assert_eq!(
+            verify[0],
+            (
+                "code_review_fixes".into(),
+                Some("The app does not do what the change should.".into())
+            )
+        );
+        assert_eq!(verify[1].0, "sync_base");
+        let fixes = bp.stage("code_review_fixes").unwrap();
+        let input = fixes.inputs.iter().find(|f| f.name == "verify").unwrap();
+        assert_eq!(
+            input.description,
+            "the latest verify outputs, when it found the app broken."
+        );
+        assert!(fixes.prompt.contains("`problems`"));
+    }
+
+    #[test]
+    fn verifies_round_trips_and_validates() {
+        let yaml = one_stage("      worker: builder\n      verifies: true\n      to: end\n");
+        let bp = Blueprint::parse(&yaml, &no_files).unwrap();
+        assert!(bp.stage("a").unwrap().verifies);
+        assert_eq!(bp.verify_stage(), Some("a"));
+        let out = bp.to_yaml();
+        assert_eq!(out.matches("verifies: true").count(), 1);
+        assert_eq!(Blueprint::parse(&out, &no_files).unwrap(), bp);
+        assert_eq!(Blueprint::from_folder(&bp.to_folder()).unwrap(), bp);
+        // The editor saves it and reads it back unchanged.
+        assert!(crate::edit::problems(&bp, &[], None).errors.is_empty());
+        assert_eq!(crate::edit::load_back(&bp).unwrap(), bp);
+        // Not written when false.
+        let plain = Blueprint::parse(
+            &one_stage("      worker: builder\n      to: end\n"),
+            &no_files,
+        )
+        .unwrap();
+        assert!(!plain.to_yaml().contains("verifies"));
+        assert_eq!(plain.verify_stage(), None);
+        // Only an agent stage verifies.
+        let foreman = "stage \"a\": \"verifies\" is not allowed on a foreman stage";
+        assert_eq!(
+            bad_key("      verifies: true\n      to: end\n"),
+            "\"verifies\" is not allowed on a foreman stage"
+        );
+        // At most one stage verifies; the second by name is blamed.
+        let two = "blueprint:\n  start:\n    to: a\n  stages:\n    a:\n      worker: builder\n      prompt: hi\n      verifies: true\n      to: b\n    b:\n      worker: builder\n      prompt: hi\n      verifies: true\n      to: end\n";
+        let second = "stage \"b\": only one stage may verify, and ‘a’ already does";
+        assert_eq!(
+            Blueprint::parse(two, &no_files).unwrap_err().to_string(),
+            second
+        );
+        // The editor says the same.
+        let mut edited = bp.clone();
+        crate::edit::add_stage(&mut edited, Some("a"));
+        edited.stages.get_mut("stage_1").unwrap().verifies = true;
+        let problems = crate::edit::problems(&edited, &[], None);
+        let texts: Vec<_> = problems.errors.iter().map(|p| p.text.as_str()).collect();
+        assert!(
+            texts.contains(&"stage \"stage_1\": only one stage may verify, and ‘a’ already does"),
+            "{texts:?}"
+        );
+        let mut edited = bp.clone();
+        edited.stages.get_mut("a").unwrap().worker = edited.worker.clone();
+        let problems = crate::edit::problems(&edited, &[], None);
+        assert!(
+            problems.errors.iter().any(|p| p.text == foreman),
+            "{problems:?}"
+        );
+        // Making it an app stage clears it.
+        let mut edited = bp.clone();
+        crate::edit::set_worker(&mut edited, "a", crate::edit::Worker::App);
+        assert!(!edited.stage("a").unwrap().verifies);
+        assert!(crate::edit::problems(&edited, &[], None).errors.is_empty());
     }
 
     fn routes_of(bp: &Blueprint, stage: &str) -> Vec<(String, Option<String>)> {
@@ -1700,8 +1886,11 @@ mod tests {
             .map(|s| s.name.as_str())
             .collect();
         assert_eq!(into_create, ["sync_base"]);
+        // A passed review goes to verify, and verify on to sync_base.
         let review = routes_of(&bp, "self_review");
-        assert_eq!(review[1].0, "sync_base");
+        assert_eq!(review[1].0, "verify");
+        let verify = routes_of(&bp, "verify");
+        assert_eq!(verify[1].0, "sync_base");
         // Request to PR is unchanged: no sync_base.
         assert!(Blueprint::builtin().stage("sync_base").is_none());
     }

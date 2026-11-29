@@ -12,6 +12,10 @@ use crate::review::{answers_feedback, item_request, parse_items, PlanItem, Revie
 /// A run that would need more stage attempts than this is stopped.
 pub const MAX_ATTEMPTS: usize = 20;
 
+/// The attempts one re-verify lap takes: verify, sync_base, create_pr,
+/// monitor_ci and the handoff again ([`Run::reverify`]).
+pub const REVERIFY_LAP: usize = 5;
+
 /// A usage limit this soon after continuing from one counts as "again".
 pub const LIMIT_AGAIN_MINUTES: i64 = 10;
 
@@ -20,6 +24,14 @@ pub const MAX_ITEMS: usize = 12;
 
 /// The reason a run the user stopped carries in its `Failed` state.
 pub const STOPPED_REASON: &str = "stopped by you";
+
+/// The reasons a run is held ([`Run::hold`]): its PR stays a draft and the
+/// run waits for the owner, completed.
+pub const HOLD_RISK_HIGH: &str = "Merge risk high";
+pub const HOLD_NO_PROOF: &str = "No proof of the UI change";
+pub const HOLD_COULD_NOT_RUN: &str = "The app could not run for verification";
+pub const HOLD_NOT_ATTACHED: &str = "Proof could not be attached";
+pub const HOLD_CHANGED: &str = "Changed after verification";
 
 /// Where a run is. `Split`: an idea split into `items` item runs, waiting
 /// on them. `Queued`: waiting since `since` for a free slot to start.
@@ -80,6 +92,11 @@ pub struct StageAttempt {
     /// result.
     #[serde(default)]
     pub review_answers: Vec<ReviewAnswer>,
+    /// For an attempt of the verify stage: the id of the branch's change
+    /// the app read when the attempt finished. Set by the app; `None` when
+    /// it was not read (which counts as changed since).
+    #[serde(default)]
+    pub verified_change: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -143,6 +160,11 @@ pub struct Run {
     /// ([`Run::stalled_on`]); cleared once it moves on.
     #[serde(default)]
     pub parked_on: Option<ParkedOn>,
+    /// Why a completed run's PR was left a draft for the owner
+    /// ([`Run::hold`]): one of the `HOLD_` reasons. Cleared by
+    /// [`Run::release_hold`] and [`Run::retry_held`].
+    #[serde(default)]
+    pub held: Option<String>,
 }
 
 /// What a run parked from its agent's screen waits on.
@@ -360,6 +382,7 @@ impl Run {
             limit_streak: 0,
             limit_continued_at: None,
             parked_on: None,
+            held: None,
         };
         let step = run.begin(bp, &bp.start.clone(), now);
         (run, step)
@@ -611,6 +634,7 @@ impl Run {
             tab_id: None,
             exchanges: Vec::new(),
             review_answers: Vec::new(),
+            verified_change: None,
         });
         self.state = RunState::Running {
             stage: stage_name.to_string(),
@@ -1037,6 +1061,7 @@ impl Run {
                 limit_streak: 0,
                 limit_continued_at: None,
                 parked_on: None,
+                held: None,
             })
             .collect::<Vec<_>>();
         self.paused = false;
@@ -1349,6 +1374,107 @@ impl Run {
         self.begin(bp, &start, now)
     }
 
+    /// Hold the run: its running stage's attempt finishes (an existing
+    /// result is kept, else it is Done, routed to the end, with no
+    /// outputs), the run is `Completed` and carries `reason` (one of the
+    /// `HOLD_` reasons) in `held`. Being completed, it takes no slot and
+    /// the chain of its idea goes on past it. `Park`, changing nothing,
+    /// unless running.
+    pub fn hold(&mut self, reason: &str, now: &str) -> Step {
+        if self.running_stage().is_none() {
+            return Step::Park;
+        }
+        if let Some(cur) = self.current_mut() {
+            if cur.result.is_none() {
+                cur.result = Some(StageResult::Done {
+                    next: Some(END.to_string()),
+                    outputs: BTreeMap::new(),
+                });
+            }
+            if cur.finished_at.is_none() {
+                cur.finished_at = Some(now.to_string());
+            }
+        }
+        self.paused = false;
+        self.limit_streak = 0;
+        self.parked_on = None;
+        self.held = Some(reason.to_string());
+        self.state = RunState::Completed;
+        Step::Finish
+    }
+
+    /// Clear the run's hold (Mark ready and Dismiss); it stays completed.
+    pub fn release_hold(&mut self) {
+        self.held = None;
+    }
+
+    /// Retry a held run: the hold is cleared and the blueprint's verify
+    /// stage runs again, as [`Run::retry`] does (one more round when it is
+    /// at its cap). `Park`, changing nothing, unless the run is completed
+    /// and held and `bp` has a verify stage.
+    pub fn retry_held(&mut self, bp: &Blueprint, now: &str) -> Step {
+        if self.state != RunState::Completed || self.held.is_none() {
+            return Step::Park;
+        }
+        let Some(stage) = bp.verify_stage().and_then(|v| bp.stage(v)) else {
+            return Step::Park;
+        };
+        let name = stage.name.clone();
+        if self
+            .round_limit(stage)
+            .is_some_and(|limit| self.attempts_of(&name) >= limit)
+        {
+            *self.extra_rounds.entry(name.clone()).or_insert(0) += 1;
+        }
+        self.held = None;
+        self.pending_note = None;
+        self.attempts_at_retry = self.attempts.len();
+        self.limit_streak = 0;
+        self.limit_continued_at = None;
+        self.parked_on = None;
+        self.begin(bp, &name, now)
+    }
+
+    /// Verify again from the handoff (a `deliver` stage that is running),
+    /// because the branch changed since the last verify: the handoff
+    /// attempt finishes, Done and routed to the verify stage with no
+    /// outputs, and a new verify attempt begins. `None`, changing nothing,
+    /// when the verify stage is at its round cap, or when fewer than
+    /// [`REVERIFY_LAP`] attempts remain under the run-wide cap
+    /// ([`MAX_ATTEMPTS`], counted from the last Retry), so the lap would
+    /// fail the run before reaching the handoff (in both cases the caller
+    /// holds the run, [`HOLD_CHANGED`]); also when `bp` has no verify
+    /// stage, or the run is not at a handoff.
+    pub fn reverify(&mut self, bp: &Blueprint, now: &str) -> Option<Step> {
+        let at_handoff = self.running_stage().is_some_and(|s| {
+            bp.stage(&s)
+                .is_some_and(|st| bp.is_foreman(st) && st.does == Some(ForemanJob::Deliver))
+        });
+        if !at_handoff {
+            return None;
+        }
+        let verify = bp.stage(bp.verify_stage()?)?;
+        let name = verify.name.clone();
+        if self
+            .round_limit(verify)
+            .is_some_and(|limit| self.attempts_of(&name) >= limit)
+        {
+            return None;
+        }
+        let used = self.attempts.len().saturating_sub(self.attempts_at_retry);
+        if MAX_ATTEMPTS.saturating_sub(used) < REVERIFY_LAP {
+            return None;
+        }
+        self.finish_current(
+            StageResult::Done {
+                next: Some(name.clone()),
+                outputs: BTreeMap::new(),
+            },
+            now,
+        );
+        Some(self.begin(bp, &name, now))
+    }
+
     pub fn foreman_done(
         &mut self,
         bp: &Blueprint,
@@ -1534,6 +1660,22 @@ mod tests {
         )
     }
 
+    /// A verify that found no UI change, routed on by default.
+    fn verify_done(next: &str) -> StageResult {
+        done(
+            next,
+            &[
+                ("ui_change", "no: a typo in a comment"),
+                ("works", "works"),
+                ("proof", "[]"),
+                ("problems", "[]"),
+                ("risk", "low"),
+                ("risk_report", "r"),
+                ("gotchas", "[]"),
+            ],
+        )
+    }
+
     fn spec_done() -> StageResult {
         done(
             "implement",
@@ -1561,7 +1703,7 @@ mod tests {
     }
 
     #[test]
-    fn small_change_goes_triage_implement_handoff_end() {
+    fn small_change_goes_triage_implement_verify_handoff_end() {
         let bp = Blueprint::builtin();
         let (mut run, _) = Run::start("r1", "t1", "Fix typo", &bp, BTreeMap::new(), T);
         let step = run.apply_result(&bp, triage("implement"), T);
@@ -1576,11 +1718,21 @@ mod tests {
         let step = run.apply_result(&bp, implement_done(), T);
         assert_eq!(
             step,
+            Step::Start {
+                stage: "verify".into(),
+                attempt: 1
+            }
+        );
+        assert!(run.current().unwrap().inputs["implement"].contains("pr_title: t"));
+        let step = run.apply_result(&bp, verify_done(""), T);
+        assert_eq!(
+            step,
             Step::Foreman {
                 stage: "handoff".into()
             }
         );
-        assert!(run.current().unwrap().inputs["report"].contains("pr_title: t"));
+        // The handoff's report is the stage before it: verify.
+        assert!(run.current().unwrap().inputs["report"].contains("risk: low"));
         let step = run.foreman_done(
             &bp,
             None,
@@ -1708,7 +1860,7 @@ mod tests {
         run.apply_result(&bp, implement_done(), T);
         let prev = &run.attempts[1];
         assert!(
-            matches!(&prev.result, Some(StageResult::Done { next: Some(n), .. }) if n == "handoff")
+            matches!(&prev.result, Some(StageResult::Done { next: Some(n), .. }) if n == "verify")
         );
         assert_eq!(prev.finished_at.as_deref(), Some(T));
     }
@@ -1979,7 +2131,8 @@ mod tests {
                 ("pr_body", "b"),
             ],
         );
-        let step = run.apply_result(&bp, r, T);
+        run.apply_result(&bp, r, T);
+        let step = run.apply_result(&bp, verify_done(""), T);
         assert_eq!(
             step,
             Step::Foreman {
@@ -1994,7 +2147,12 @@ mod tests {
                 stage: "handoff".into()
             }
         );
-        assert!(run.current().unwrap().inputs["report"].contains("Add CSV export"));
+        assert!(run.current().unwrap().inputs["report"].contains("risk: low"));
+        // The implement outputs the PR is made from are still the run's.
+        assert!(run
+            .attempts
+            .iter()
+            .any(|a| a.stage == "implement" && done_lines(a).unwrap().contains("Add CSV export")));
     }
 
     #[test]
@@ -3636,10 +3794,25 @@ mod tests {
         let obj = json.as_object_mut().unwrap();
         obj.remove("limit_streak");
         obj.remove("limit_continued_at");
+        obj.remove("held");
+        for a in obj["attempts"].as_array_mut().unwrap() {
+            a.as_object_mut().unwrap().remove("verified_change");
+        }
         let old: Run = serde_json::from_value(json).unwrap();
         assert_eq!(old, run);
         assert_eq!(old.limit_streak, 0);
         assert_eq!(old.limit_continued_at, None);
+        assert_eq!(old.held, None);
+        assert_eq!(old.attempts[0].verified_change, None);
+        // A workflow with no verify stage has nothing to hold or re-verify.
+        assert_eq!(bp.verify_stage(), None);
+        let (mut run, _) = Run::start("r1", "t1", "x", &bp, BTreeMap::new(), T);
+        assert_eq!(run.reverify(&bp, T), None);
+        assert_eq!(run.attempts.len(), 1);
+        run.state = RunState::Completed;
+        run.held = Some(HOLD_RISK_HIGH.into());
+        assert_eq!(run.retry_held(&bp, T), Step::Park);
+        assert_eq!(run.held.as_deref(), Some(HOLD_RISK_HIGH));
     }
 
     #[test]
@@ -3662,6 +3835,7 @@ mod tests {
                 tab_id: None,
                 exchanges: Vec::new(),
                 review_answers: Vec::new(),
+                verified_change: None,
             });
             run
         };
@@ -3698,6 +3872,7 @@ mod tests {
             tab_id: None,
             exchanges: Vec::new(),
             review_answers: Vec::new(),
+            verified_change: None,
         });
         run
     }
@@ -3969,5 +4144,302 @@ mod tests {
         assert_eq!(run.waiting_stage(&bp), begun);
         run.attempts.clear();
         assert_eq!(run.waiting_stage(&bp), bp.start);
+    }
+
+    fn review_done(verdict: &str, next: &str) -> StageResult {
+        done(
+            next,
+            &[("verdict", verdict), ("findings", "[]"), ("notes", "")],
+        )
+    }
+
+    fn verify_broken() -> StageResult {
+        done(
+            "code_review_fixes",
+            &[
+                ("ui_change", "yes: the export button"),
+                ("works", "broken"),
+                ("proof", "[]"),
+                (
+                    "problems",
+                    r#"[{"problem": "the button does nothing", "fix": "wire the handler"}]"#,
+                ),
+                ("risk", "medium"),
+                ("risk_report", "r"),
+                ("gotchas", "[]"),
+            ],
+        )
+    }
+
+    fn fixes_done() -> StageResult {
+        done("", &[("summary", "s"), ("checks", "c")])
+    }
+
+    /// A Request to Ready PR run at its first verify, past a passed review.
+    fn at_verify(bp: &Blueprint) -> Run {
+        let (mut run, _) = Run::start("r1", "t1", "Add export", bp, BTreeMap::new(), T);
+        run.apply_result(bp, triage("implement"), T);
+        run.apply_result(bp, implement_done(), T);
+        let step = run.apply_result(bp, review_done("pass", "verify"), T);
+        assert_eq!(
+            step,
+            Step::Start {
+                stage: "verify".into(),
+                attempt: 1
+            }
+        );
+        run
+    }
+
+    /// Walk `run` from a verify that routes on to the handoff, the way
+    /// Request to Ready PR does: sync_base, create_pr, monitor_ci (green).
+    fn verify_to_handoff(bp: &Blueprint, run: &mut Run) {
+        let step = run.apply_result(bp, verify_done("sync_base"), T);
+        assert_eq!(
+            step,
+            Step::Foreman {
+                stage: "sync_base".into()
+            }
+        );
+        run.foreman_done(bp, None, BTreeMap::new(), T);
+        run.foreman_done(bp, None, BTreeMap::new(), T);
+        let step = run.foreman_done(bp, Some("green"), BTreeMap::new(), T);
+        assert_eq!(
+            step,
+            Step::Foreman {
+                stage: "handoff".into()
+            }
+        );
+    }
+
+    #[test]
+    fn a_ready_pr_broken_verify_goes_to_fixes_and_back_through_review() {
+        let bp = Blueprint::builtin_named("Request to Ready PR").unwrap();
+        let mut run = at_verify(&bp);
+        let cur = run.current().unwrap();
+        assert!(cur.inputs["implement"].contains("pr_title: t"));
+        assert!(cur.inputs["self_review"].contains("verdict: pass"));
+        assert_eq!(cur.inputs["code_review_fixes"], "(none)");
+        let step = run.apply_result(&bp, verify_broken(), T);
+        assert_eq!(
+            step,
+            Step::Start {
+                stage: "code_review_fixes".into(),
+                attempt: 1
+            }
+        );
+        let cur = run.current().unwrap();
+        assert!(cur.inputs["verify"].contains("works: broken"));
+        assert!(cur.inputs["verify"].contains("wire the handler"));
+        let step = run.apply_result(&bp, fixes_done(), T);
+        assert_eq!(
+            step,
+            Step::Start {
+                stage: "self_review".into(),
+                attempt: 2
+            }
+        );
+        let step = run.apply_result(&bp, review_done("pass", "verify"), T);
+        assert_eq!(
+            step,
+            Step::Start {
+                stage: "verify".into(),
+                attempt: 2
+            }
+        );
+        // The second verify sees the fixes.
+        let cur = run.current().unwrap();
+        assert!(cur.inputs["code_review_fixes"].contains("summary: s"));
+        // Broken again: the fixes' two-round cap still stops the run.
+        run.apply_result(&bp, verify_broken(), T);
+        run.apply_result(&bp, fixes_done(), T);
+        run.apply_result(&bp, review_done("pass", "verify"), T);
+        let step = run.apply_result(&bp, verify_broken(), T);
+        assert_eq!(step, Step::Fail);
+        assert!(
+            matches!(&run.state, RunState::Failed { stage, .. } if stage == "code_review_fixes")
+        );
+        // A verify that works goes on to sync_base.
+        let mut run = at_verify(&bp);
+        verify_to_handoff(&bp, &mut run);
+    }
+
+    #[test]
+    fn a_held_run_is_completed_and_keeps_its_reason() {
+        let bp = Blueprint::builtin_named("Request to Ready PR").unwrap();
+        let mut run = at_verify(&bp);
+        // Only a running run can be held.
+        let mut waiting = run.clone();
+        waiting.state = RunState::NeedsYou {
+            stage: "verify".into(),
+            question: "q".into(),
+        };
+        assert_eq!(waiting.hold(HOLD_RISK_HIGH, T), Step::Park);
+        assert_eq!(waiting.held, None);
+        verify_to_handoff(&bp, &mut run);
+        let later = "2026-11-26T12:00:00Z";
+        assert_eq!(run.hold(HOLD_RISK_HIGH, later), Step::Finish);
+        assert_eq!(run.state, RunState::Completed);
+        assert_eq!(run.held.as_deref(), Some("Merge risk high"));
+        assert!(!run.is_active());
+        assert!(!run.counts_toward_cap(&bp));
+        let handoff = run.current().unwrap();
+        assert_eq!(handoff.stage, "handoff");
+        assert_eq!(handoff.finished_at.as_deref(), Some(later));
+        assert!(matches!(
+            &handoff.result,
+            Some(StageResult::Done { next: Some(n), .. }) if n == END
+        ));
+        // Held again, completed: nothing changes.
+        assert_eq!(run.hold(HOLD_NO_PROOF, T), Step::Park);
+        assert_eq!(run.held.as_deref(), Some(HOLD_RISK_HIGH));
+        // It survives a save and a load.
+        let back: Run = serde_json::from_str(&serde_json::to_string(&run).unwrap()).unwrap();
+        assert_eq!(back, run);
+        // A result the app set before holding is kept.
+        let mut run = at_verify(&bp);
+        verify_to_handoff(&bp, &mut run);
+        let outputs = BTreeMap::from([("pr".to_string(), serde_json::json!("draft"))]);
+        run.current_mut().unwrap().result = Some(StageResult::Done {
+            next: Some(END.into()),
+            outputs: outputs.clone(),
+        });
+        run.hold(HOLD_COULD_NOT_RUN, T);
+        assert!(matches!(
+            &run.current().unwrap().result,
+            Some(StageResult::Done { outputs: o, .. }) if *o == outputs
+        ));
+        // Mark ready and Dismiss release it; it stays completed.
+        run.release_hold();
+        assert_eq!(run.held, None);
+        assert_eq!(run.state, RunState::Completed);
+        assert_eq!(HOLD_RISK_HIGH, "Merge risk high");
+        assert_eq!(HOLD_NO_PROOF, "No proof of the UI change");
+        assert_eq!(HOLD_COULD_NOT_RUN, "The app could not run for verification");
+        assert_eq!(HOLD_NOT_ATTACHED, "Proof could not be attached");
+        assert_eq!(HOLD_CHANGED, "Changed after verification");
+    }
+
+    #[test]
+    fn a_held_item_releases_the_chain() {
+        let (bp, _, mut a) = split_into(3);
+        a[0].start_queued(&bp, T);
+        assert_eq!(a[0].hold(HOLD_RISK_HIGH, T), Step::Finish);
+        assert_eq!(a[0].state, RunState::Completed);
+        let now = "2026-11-26T12:00:00Z";
+        assert_eq!(chain_advance(&mut a, "r1", 1, now).as_deref(), Some("r1-2"));
+        assert_eq!(a[1].state, RunState::Queued { since: now.into() });
+        assert_eq!(a[2].state, RunState::Held { on: 2 });
+        // Item 2 builds; item 1 keeps its hold.
+        assert!(matches!(a[1].dequeue(&bp, T), Step::Start { .. }));
+        assert_eq!(a[0].held.as_deref(), Some(HOLD_RISK_HIGH));
+    }
+
+    #[test]
+    fn retry_held_starts_verify_again() {
+        let bp = Blueprint::builtin_named("Request to Ready PR").unwrap();
+        let mut run = at_verify(&bp);
+        verify_to_handoff(&bp, &mut run);
+        // Not held: nothing to retry.
+        let mut plain = run.clone();
+        plain.foreman_done(&bp, None, BTreeMap::new(), T);
+        assert_eq!(plain.state, RunState::Completed);
+        assert_eq!(plain.retry_held(&bp, T), Step::Park);
+        assert_eq!(plain.attempts.len(), run.attempts.len());
+        run.hold(HOLD_NO_PROOF, T);
+        let before = run.attempts.len();
+        let step = run.retry_held(&bp, T);
+        assert_eq!(
+            step,
+            Step::Start {
+                stage: "verify".into(),
+                attempt: 2
+            }
+        );
+        assert_eq!(run.held, None);
+        assert_eq!(run.attempts.len(), before + 1);
+        assert_eq!(run.attempts_at_retry, before);
+        assert!(run.is_active());
+        // At verify's cap, a retry from a hold grants one more round.
+        for _ in 0..2 {
+            verify_to_handoff(&bp, &mut run);
+            run.hold(HOLD_NO_PROOF, T);
+            assert!(matches!(run.retry_held(&bp, T), Step::Start { .. }));
+        }
+        assert_eq!(run.attempts_of("verify"), 4);
+        assert_eq!(run.extra_rounds.get("verify"), Some(&1));
+    }
+
+    #[test]
+    fn reverify_stops_at_three_rounds() {
+        let bp = Blueprint::builtin_named("Request to Ready PR").unwrap();
+        assert_eq!(bp.stage("verify").unwrap().max_rounds, Some(3));
+        let mut run = at_verify(&bp);
+        // Not at the handoff: no re-verify.
+        assert_eq!(run.reverify(&bp, T), None);
+        verify_to_handoff(&bp, &mut run);
+        for attempt in 2..=3 {
+            let step = run.reverify(&bp, T);
+            assert_eq!(
+                step,
+                Some(Step::Start {
+                    stage: "verify".into(),
+                    attempt
+                })
+            );
+            // The handoff it left routed to verify.
+            let handoff = &run.attempts[run.attempts.len() - 2];
+            assert_eq!(handoff.stage, "handoff");
+            assert!(matches!(
+                &handoff.result,
+                Some(StageResult::Done { next: Some(n), .. }) if n == "verify"
+            ));
+            verify_to_handoff(&bp, &mut run);
+        }
+        // Three verify rounds: the caller holds the run instead.
+        let before = run.clone();
+        assert_eq!(run.reverify(&bp, T), None);
+        assert_eq!(run, before);
+        assert_eq!(run.hold(HOLD_CHANGED, T), Step::Finish);
+        assert_eq!(run.held.as_deref(), Some("Changed after verification"));
+    }
+
+    #[test]
+    fn reverify_holds_before_the_run_wide_cap() {
+        let bp = Blueprint::builtin_named("Request to Ready PR").unwrap();
+        let mut run = at_verify(&bp);
+        verify_to_handoff(&bp, &mut run);
+        // Well below the cap: 8 attempts used, a lap fits.
+        assert_eq!(run.attempts.len(), 8);
+        let mut below = run.clone();
+        assert!(matches!(
+            below.reverify(&bp, T),
+            Some(Step::Start { ref stage, attempt: 2 }) if stage == "verify"
+        ));
+        // Pad the run with fix rounds until only 4 attempts remain: the lap
+        // would fail the run, so there is no re-verify and nothing changes.
+        let filler = run.attempts[0].clone();
+        let at_handoff = run.attempts.pop().unwrap();
+        while run.attempts.len() < MAX_ATTEMPTS - REVERIFY_LAP {
+            run.attempts.push(StageAttempt {
+                stage: "ci_fixes".into(),
+                ..filler.clone()
+            });
+        }
+        run.attempts.push(at_handoff.clone());
+        assert_eq!(MAX_ATTEMPTS - run.attempts.len(), REVERIFY_LAP - 1);
+        let before = run.clone();
+        assert_eq!(run.reverify(&bp, T), None);
+        assert_eq!(run, before);
+        // Exactly a lap left: it fits, and reaches the handoff again.
+        run.attempts.remove(run.attempts.len() - 2);
+        assert_eq!(MAX_ATTEMPTS - run.attempts.len(), REVERIFY_LAP);
+        assert!(matches!(run.reverify(&bp, T), Some(Step::Start { .. })));
+        verify_to_handoff(&bp, &mut run);
+        assert_eq!(run.attempts.len(), MAX_ATTEMPTS);
+        // The cap counts from the last Retry.
+        let mut retried = before.clone();
+        retried.attempts_at_retry = 10;
+        assert!(matches!(retried.reverify(&bp, T), Some(Step::Start { .. })));
     }
 }

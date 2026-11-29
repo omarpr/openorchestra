@@ -590,6 +590,7 @@ mod tests {
                     tab_id: None,
                     exchanges: Vec::new(),
                     review_answers: Vec::new(),
+                    verified_change: None,
                 })
                 .collect(),
             pending_note: None,
@@ -607,6 +608,7 @@ mod tests {
             limit_streak: 0,
             limit_continued_at: None,
             parked_on: None,
+            held: None,
         }
     }
 
@@ -633,7 +635,7 @@ mod tests {
         let bp = ::factory::Blueprint::builtin();
         let started = (NOW - 7 * 3600 - 12 * 60).to_string();
         let r = run(&started, RunState::Running { stage: "implement".into() }, &[None]);
-        assert_eq!(list_row_line(Some(&bp), &r, NOW, None), "implement · 4 of 5");
+        assert_eq!(list_row_line(Some(&bp), &r, NOW, None), "implement · 4 of 6");
         assert_eq!(row_time(&r, NOW, 0), "7h 12m total");
     }
 

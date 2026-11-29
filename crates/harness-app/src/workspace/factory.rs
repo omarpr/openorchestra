@@ -7541,7 +7541,8 @@ mod tests {
                 ("triage".to_string(), false),
                 ("spec".to_string(), true),
                 ("implement".to_string(), false),
-                ("plan".to_string(), true)
+                ("plan".to_string(), true),
+                ("verify".to_string(), false)
             ]
         );
     }

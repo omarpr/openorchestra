@@ -3,9 +3,9 @@
 
 use crate::blueprint::{
     field_line, is_field_name, is_plain_stage_name, job_routes_ok, problem_empty_key,
-    problem_max_rounds, problem_takes_one_route, problem_watch_ci_routes, split_problem,
-    sync_base_routes_problem, Blueprint, BlueprintError, ForemanJob, Permissions, Route, Stage,
-    END,
+    problem_max_rounds, problem_not_on_foreman, problem_second_verifier, problem_takes_one_route,
+    problem_watch_ci_routes, split_problem, sync_base_routes_problem, two_verifiers, Blueprint,
+    BlueprintError, ForemanJob, Permissions, Route, Stage, END,
 };
 
 const CLAUDE_EFFORTS: [&str; 5] = ["low", "medium", "high", "xhigh", "max"];
@@ -82,6 +82,7 @@ pub fn add_stage(bp: &mut Blueprint, after: Option<&str>) -> String {
             max_rounds: None,
             does: None,
             split: None,
+            verifies: false,
         },
     );
     let linked = after.filter(|a| bp.stage(a).is_some_and(|s| !routes_fixed(bp, s)));
@@ -169,6 +170,7 @@ pub fn set_worker(bp: &mut Blueprint, stage: &str, w: Worker) {
             s.effort = None;
             s.max_rounds = None;
             s.split = None;
+            s.verifies = false;
             // The job takes one plain route, as `set_job` leaves it.
             set_job(bp, stage, ForemanJob::Deliver);
         }
@@ -438,6 +440,20 @@ pub fn problems(bp: &Blueprint, other_names: &[&str], folder: Option<&str>) -> P
                 err(bad(problem_empty_key(k)));
             }
         }
+        if s.verifies && bp.is_foreman(s) {
+            err(bad(problem_not_on_foreman("verifies")));
+        }
+    }
+    let verifiers = bp.stages.iter().map(|(k, s)| (k.as_str(), s.verifies));
+    if let Some((first, second)) = two_verifiers(verifiers) {
+        out.errors.push(Problem {
+            stage: Some(second.to_string()),
+            text: BlueprintError::BadStageKey {
+                stage: second.to_string(),
+                problem: problem_second_verifier(first),
+            }
+            .to_string(),
+        });
     }
     let keys: Vec<&String> = bp.stages.keys().collect();
     for (i, b) in keys.iter().enumerate() {

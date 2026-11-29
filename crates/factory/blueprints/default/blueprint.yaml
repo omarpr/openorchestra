@@ -84,6 +84,31 @@ blueprint:
         pr_body: the pull request description, in Markdown.
       prompt:
         file: stages/implement.md
+      to: verify
+    verify:
+      about: |-
+        Starts the app, proves the change on it with screenshots or a short video, and rates the merge risk. Stops the run after three rounds.
+      worker: builder
+      effort: high
+      max_rounds: 3
+      verifies: true
+      inputs: |-
+        request: the requester's ask in its exact words, with links and attachments.
+        triage: the triage outputs, when there is one.
+        spec: the approved spec outputs, when there is one.
+        plan: the approved plan outputs, when there is one.
+        implement: the implement outputs, when there is one.
+        skills: the verification and merge-risk skill paths and the port to use (set by openOrchestra).
+      outputs: |-
+        ui_change: "yes" or "no", then a colon and a one-line reason (for example "yes: the export button moved to the toolbar").
+        works: works, broken (the change does not do what it should on the running app), or could_not_run (the app would not start: missing secrets, services, or a sandbox refusal).
+        proof: a JSON list of the proof files, each {"path", "caption"}, with paths relative to the worktree and under .harness/proof/; [] when there is none.
+        problems: for a broken result, a JSON list of what is wrong, each {"problem", "fix"}; [] otherwise.
+        risk: low, medium or high, as the merge-risk skill rates it.
+        risk_report: the merge-risk report, in the merge-risk skill's Markdown format.
+        gotchas: a JSON list of short lines worth adding to the verification skill; [] when there are none.
+      prompt:
+        file: stages/verify.md
       to: handoff
     handoff:
       about: |-
