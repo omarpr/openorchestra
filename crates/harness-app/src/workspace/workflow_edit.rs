@@ -103,6 +103,9 @@ pub(crate) enum EditOp {
     Approval { stage: String, on: bool },
     MaxRounds { stage: String, rounds: Option<u32> },
     Job { stage: String, job: ForemanJob },
+    /// The workflow's permission level. Not offered in the panel yet.
+    #[allow(dead_code)]
+    SetPermissions(::factory::Permissions),
     /// The stage a split stage's items start at; `None`: it does not split.
     Split { stage: String, target: Option<String> },
     AddField { stage: String, side: Side },
@@ -302,6 +305,11 @@ pub(crate) fn apply_edit(edit: &mut Edit, op: EditOp) -> bool {
             let app = bp.stage(&stage).is_some_and(|st| bp.is_foreman(st));
             if app != (worker == Worker::App) {
                 set_worker(bp, &stage, worker);
+            }
+        }
+        EditOp::SetPermissions(permissions) => {
+            if bp.permissions != permissions {
+                ::factory::edit::set_permissions(bp, permissions);
             }
         }
         EditOp::Job { stage, job } => {
@@ -1006,6 +1014,12 @@ mod tests {
         assert_eq!(job_label(ForemanJob::SyncBase), "Sync with base");
         assert!(apply_edit(&mut e, EditOp::Job { stage: s("handoff"), job: ForemanJob::SyncBase }));
         assert_eq!(stage(&e, "handoff").does, Some(ForemanJob::SyncBase));
+        // The permission level is the workflow's own; the same value is no change.
+        let unattended = ::factory::Permissions::Unattended;
+        assert!(!apply_edit(&mut e, EditOp::SetPermissions(::factory::Permissions::Guarded)));
+        assert!(apply_edit(&mut e, EditOp::SetPermissions(unattended)));
+        assert_eq!(e.bp.permissions, unattended);
+        assert!(!apply_edit(&mut e, EditOp::SetPermissions(unattended)));
     }
 
     #[test]

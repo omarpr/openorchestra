@@ -606,7 +606,7 @@ mod tests {
         let l = layout(&bp, &reruns);
         for width in [px(700.0), px(1400.0), px(2400.0)] {
             let g = labelled(&bp, &l, &[], width);
-            assert_eq!(g.boxes.len(), 11);
+            assert_eq!(g.boxes.len(), 12);
             assert!(g.boxes.iter().all(|(_, b)| b.size.width >= px(120.0)), "boxes stay readable");
             for e in &g.edges {
                 for (stage, b) in &g.boxes {

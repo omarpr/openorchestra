@@ -124,13 +124,32 @@ blueprint:
       to: self_review
     sync_base:
       about: |-
-        Done by openOrchestra itself: fetches and rebases the branch onto its base branch, so the pull request opens up to date. Stops the run if the branch conflicts.
+        Done by openOrchestra itself: fetches and rebases the branch onto its base branch, so the pull request opens up to date. If the branch conflicts, an agent resolves the conflicts first.
       worker: foreman
       does: sync_base
       inputs: |-
         report: the previous stage's outputs.
       prompt: Rebase the branch onto its base branch.
-      to: create_pr
+      to:
+        - stage: create_pr
+        # The `when` is prose for people: openOrchestra picks this route for
+        # a conflict outcome, not by matching the text.
+        - stage: resolve_conflicts
+          when: The rebase stopped on a conflict.
+    resolve_conflicts:
+      about: |-
+        Resolves the conflicts a rebase onto the base branch stopped on, keeping both sides' intent, and finishes the rebase. Stops the run after two rounds.
+      worker: builder
+      max_rounds: 2
+      inputs: |-
+        request: the requester's ask in its exact words, with links and attachments.
+        sync_base: the base branch, the conflicting files and the git state.
+      outputs: |-
+        summary: how each conflict was resolved, in a few sentences.
+        checks: the static checks and tests you ran, and their results.
+      prompt:
+        file: stages/resolve_conflicts.md
+      to: sync_base
     create_pr:
       about: |-
         Done by openOrchestra itself: pushes the branch and opens a draft pull request.

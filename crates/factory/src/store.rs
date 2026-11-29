@@ -229,6 +229,8 @@ mod tests {
             idea_request: None,
             base: None,
             cut_from: None,
+            limit_streak: 0,
+            limit_continued_at: None,
         }
     }
 

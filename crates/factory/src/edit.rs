@@ -2,9 +2,9 @@
 //! the naming rules for saved workflows. Pure: no files, no clock.
 
 use crate::blueprint::{
-    field_line, is_field_name, is_plain_stage_name, problem_empty_key, problem_max_rounds,
-    problem_takes_one_route, problem_watch_ci_routes, split_problem, Blueprint, BlueprintError,
-    ForemanJob, Route, Stage, END,
+    field_line, is_field_name, is_plain_stage_name, job_routes_ok, problem_empty_key,
+    problem_max_rounds, problem_takes_one_route, problem_watch_ci_routes, split_problem, Blueprint,
+    BlueprintError, ForemanJob, Permissions, Route, Stage, END,
 };
 
 const CLAUDE_EFFORTS: [&str; 5] = ["low", "medium", "high", "xhigh", "max"];
@@ -217,6 +217,11 @@ pub fn set_job(bp: &mut Blueprint, stage: &str, job: ForemanJob) {
     s.does = Some(job);
 }
 
+/// Set the workflow's permission level.
+pub fn set_permissions(bp: &mut Blueprint, permissions: Permissions) {
+    bp.permissions = permissions;
+}
+
 /// Set (or clear) the stage a split stage's items start at.
 pub fn set_split(bp: &mut Blueprint, stage: &str, target: Option<&str>) {
     if let Some(s) = bp.stages.get_mut(stage) {
@@ -404,7 +409,7 @@ pub fn problems(bp: &Blueprint, other_names: &[&str], folder: Option<&str>) -> P
                     }
                 }
                 // `Deliver` is not written, so the loader lets it branch.
-                job @ (ForemanJob::OpenPr | ForemanJob::SyncBase) if s.to.len() > 1 => {
+                job @ (ForemanJob::OpenPr | ForemanJob::SyncBase) if !job_routes_ok(job, &s.to) => {
                     err(bad(problem_takes_one_route(job)))
                 }
                 _ => {}
@@ -1136,5 +1141,27 @@ mod tests {
             let loader = Blueprint::parse(&bp.to_yaml(), &no_files).unwrap_err();
             assert_eq!(p.errors[0].text, loader.to_string());
         }
+    }
+
+    #[test]
+    fn set_permissions_sets_the_level_and_it_reads_back() {
+        let mut bp = sample();
+        assert_eq!(bp.permissions, Permissions::Guarded);
+        set_permissions(&mut bp, Permissions::Unattended);
+        assert_eq!(reparses(&bp).permissions, Permissions::Unattended);
+        assert!(problems(&bp, &[], None).errors.is_empty());
+    }
+
+    #[test]
+    fn sync_base_may_have_a_conflict_route_in_the_editor() {
+        let mut bp = Blueprint::builtin_named("Request to Ready PR").unwrap();
+        assert!(problems(&bp, &[], None).errors.is_empty());
+        assert_eq!(reparses(&bp), bp);
+        let sync = bp.stages.get_mut("sync_base").unwrap();
+        sync.to.push(Route {
+            stage: "create_pr".into(),
+            when: Some("again".into()),
+        });
+        assert!(!problems(&bp, &[], None).errors.is_empty());
     }
 }

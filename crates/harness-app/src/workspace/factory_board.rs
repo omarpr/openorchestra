@@ -237,7 +237,10 @@ pub(crate) fn group_of(run: &Run) -> Group {
         RunState::AwaitingApproval { .. } | RunState::NeedsYou { .. } => Group::NeedsYou,
         // An idea and its held items are shown under the item they wait on
         // ([`grouped`]).
-        RunState::Running { .. } | RunState::Split { .. } | RunState::Held { .. } => Group::Running,
+        RunState::Running { .. }
+        | RunState::Split { .. }
+        | RunState::Held { .. }
+        | RunState::Limited { .. } => Group::Running,
         RunState::Queued { .. } => Group::Queued,
         RunState::Failed { .. } => Group::Failed,
         RunState::Completed => Group::Done,
@@ -551,6 +554,7 @@ pub(crate) fn row_line(bp: Option<&Blueprint>, run: &Run, now_secs: u64) -> Stri
         RunState::Failed { stage, reason } => format!("{stage} failed: {}", one_line(reason)),
         RunState::Split { items } => format!("split into {items} items"),
         RunState::Queued { .. } => "queued".to_string(),
+        RunState::Limited { agent, .. } => format!("waiting on {agent}'s usage limit"),
         RunState::Held { on } => format!("held after item {on}"),
         RunState::Completed => match pr_url(bp, run) {
             Some(url) => {
@@ -979,6 +983,7 @@ pub(crate) fn row_action(
         | RunState::Completed
         | RunState::Split { .. }
         | RunState::Queued { .. }
+        | RunState::Limited { .. }
         | RunState::Held { .. } => RowAction::None,
     }
 }
@@ -1098,7 +1103,9 @@ pub(crate) fn stage_about(bp: &Blueprint, stage: &str) -> Option<String> {
 pub(crate) fn stage_mark(run: &Run, stage: &str) -> StageMark {
     let tone = match &run.state {
         RunState::Running { .. } => Some(CurrentTone::Running),
-        RunState::AwaitingApproval { .. } | RunState::NeedsYou { .. } => Some(CurrentTone::Waiting),
+        RunState::AwaitingApproval { .. }
+        | RunState::NeedsYou { .. }
+        | RunState::Limited { .. } => Some(CurrentTone::Waiting),
         RunState::Failed { .. } => Some(CurrentTone::Failed),
         RunState::Completed
         | RunState::Split { .. }
@@ -1782,6 +1789,8 @@ pub(crate) mod tests {
             idea_request: None,
             base: None,
             cut_from: None,
+            limit_streak: 0,
+            limit_continued_at: None,
         }
     }
 
@@ -3420,7 +3429,7 @@ pub(crate) mod tests {
     }
 
     #[test]
-    fn ready_pr_layout_has_two_back_edges() {
+    fn ready_pr_layout_has_three_back_edges() {
         let bp = ready_pr();
         let l = ::factory::layout(&bp, &[]);
         let back: Vec<(&str, &str)> = l
@@ -3429,8 +3438,15 @@ pub(crate) mod tests {
             .filter(|e| e.kind == ::factory::EdgeKind::Back)
             .map(|e| (e.from.as_str(), e.to.as_str()))
             .collect();
-        assert_eq!(back, [("code_review_fixes", "self_review"), ("ci_fixes", "monitor_ci")]);
-        assert_eq!(l.nodes.len(), 11, "every stage has a box");
+        assert_eq!(
+            back,
+            [
+                ("code_review_fixes", "self_review"),
+                ("ci_fixes", "monitor_ci"),
+                ("resolve_conflicts", "sync_base")
+            ]
+        );
+        assert_eq!(l.nodes.len(), 12, "every stage has a box");
         // The app's own stages, which wear the app glyph.
         let foreman: Vec<&str> = bp
             .stage_order()

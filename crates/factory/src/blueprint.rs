@@ -10,6 +10,12 @@ use serde::{Deserialize, Serialize};
 /// The terminal route target: a run that routes here is finished.
 pub const END: &str = "end";
 
+/// The outcome a catch-up (`sync_base`) stage reports for a rebase that
+/// stopped on a conflict. Its route is the stage's one route with a `when:`
+/// (whose text only describes it for people; it is matched by this outcome,
+/// not by its text; the plain route is the other).
+pub const CONFLICT: &str = "conflict";
+
 /// Serde gives the editor's drafts the workflow as it is, even one that
 /// would not load; files go through `to_folder` / `parse` instead.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -18,6 +24,25 @@ pub struct Blueprint {
     pub worker: String,
     pub start: String,
     pub stages: BTreeMap<String, Stage>,
+    /// How much the workflow's agents may do without asking.
+    #[serde(default)]
+    pub permissions: Permissions,
+}
+
+/// The permission level of a workflow's agents: `Guarded` launches them as
+/// the app always has; `Unattended` gives each agent its own no-prompt flags.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum Permissions {
+    #[default]
+    Guarded,
+    Unattended,
+}
+
+impl Permissions {
+    fn is_guarded(&self) -> bool {
+        *self == Permissions::Guarded
+    }
 }
 
 /// A workflow as files: the YAML and its prompt files. Prompt keys are paths
@@ -86,6 +111,15 @@ impl ForemanJob {
     pub fn outcomes(self) -> &'static [&'static str] {
         match self {
             ForemanJob::WatchCi => &["green", "red"],
+            _ => &[],
+        }
+    }
+
+    /// Outcomes a stage may route on besides its plain route: a rebase that
+    /// stopped on a conflict.
+    pub fn optional_outcomes(self) -> &'static [&'static str] {
+        match self {
+            ForemanJob::SyncBase => &[CONFLICT],
             _ => &[],
         }
     }
@@ -189,6 +223,8 @@ struct RawBlueprint {
     worker: String,
     start: RawStart,
     stages: BTreeMap<String, RawStage>,
+    #[serde(default, skip_serializing_if = "Permissions::is_guarded")]
+    permissions: Permissions,
 }
 
 #[derive(Deserialize, Serialize)]
@@ -290,6 +326,18 @@ pub(crate) fn problem_watch_ci_routes() -> String {
 
 pub(crate) fn problem_takes_one_route(job: ForemanJob) -> String {
     format!("{} takes one route", job.as_str())
+}
+
+/// Whether a stage that does `job` has routes the job allows, where it
+/// takes one: one route, or for `SyncBase` also a plain route plus one
+/// with a `when` (its conflict route). `Deliver` may branch, as old workflows did.
+pub(crate) fn job_routes_ok(job: ForemanJob, to: &[Route]) -> bool {
+    match job {
+        ForemanJob::SyncBase => {
+            to.len() <= 1 || (to.len() == 2 && to.iter().filter(|r| r.when.is_none()).count() == 1)
+        }
+        _ => to.len() <= 1,
+    }
 }
 
 pub(crate) fn problem_max_rounds() -> String {
@@ -482,7 +530,7 @@ impl Blueprint {
                 }
                 // Only when written: a pre-2b foreman stage without `does`
                 // may already branch, and must keep loading.
-                Some(job) if named_job.is_some() && to.len() > 1 => {
+                Some(job) if named_job.is_some() && !job_routes_ok(job, &to) => {
                     return Err(bad(problem_takes_one_route(job)));
                 }
                 _ => {}
@@ -517,6 +565,7 @@ impl Blueprint {
             worker: raw.worker,
             start: raw.start.to,
             stages,
+            permissions: raw.permissions,
         })
     }
 
@@ -594,6 +643,7 @@ impl Blueprint {
                     to: self.start.clone(),
                 },
                 stages,
+                permissions: self.permissions,
             },
         };
         let yaml = serde_yaml_ng::to_string(&file).expect("a blueprint always serializes");
@@ -689,6 +739,9 @@ fn builtin_prompt(path: &str) -> std::io::Result<String> {
             include_str!("../blueprints/ready-pr/stages/code_review_fixes.md")
         }
         "stages/ci_fixes.md" => include_str!("../blueprints/ready-pr/stages/ci_fixes.md"),
+        "stages/resolve_conflicts.md" => {
+            include_str!("../blueprints/ready-pr/stages/resolve_conflicts.md")
+        }
         other => {
             return Err(std::io::Error::new(
                 std::io::ErrorKind::NotFound,
@@ -920,11 +973,12 @@ mod tests {
                 "code_review_fixes",
                 "sync_base",
                 "create_pr",
+                "resolve_conflicts",
                 "monitor_ci",
                 "ci_fixes"
             ]
         );
-        assert_eq!(bp.stages.len(), 11);
+        assert_eq!(bp.stages.len(), 12);
     }
 
     #[test]
@@ -1355,6 +1409,120 @@ mod tests {
         assert_eq!(bad_key("      does: sync_base\n      to:\n        - { stage: end }\n        - { stage: a }\n"), "sync_base takes one route");
     }
 
+    #[test]
+    fn permissions_default_to_guarded() {
+        assert_eq!(Permissions::default(), Permissions::Guarded);
+        assert_eq!(Blueprint::builtin().permissions, Permissions::Guarded);
+        for bp in Blueprint::builtins() {
+            assert_eq!(bp.permissions, Permissions::Guarded);
+            // Guarded is not written, so old files and hashes are unchanged.
+            assert!(!bp.to_yaml().contains("permissions"));
+        }
+        let old = one_stage("      does: deliver\n      to: end\n");
+        assert_eq!(
+            Blueprint::parse(&old, &no_files).unwrap().permissions,
+            Permissions::Guarded
+        );
+    }
+
+    #[test]
+    fn permissions_round_trip() {
+        assert_eq!(
+            serde_json::to_string(&Permissions::Unattended).unwrap(),
+            "\"unattended\""
+        );
+        assert_eq!(
+            serde_json::from_str::<Permissions>("\"guarded\"").unwrap(),
+            Permissions::Guarded
+        );
+        let mut bp = ready_pr();
+        bp.permissions = Permissions::Unattended;
+        let yaml = bp.to_yaml();
+        assert!(yaml.contains("permissions: unattended"));
+        assert_eq!(Blueprint::parse(&yaml, &no_files).unwrap(), bp);
+        assert_eq!(Blueprint::from_folder(&bp.to_folder()).unwrap(), bp);
+        let json = serde_json::to_string(&bp).unwrap();
+        assert_eq!(serde_json::from_str::<Blueprint>(&json).unwrap(), bp);
+        // Folder prompts keep the new stage's prompt file.
+        assert!(bp
+            .to_folder()
+            .prompts
+            .contains_key("stages/resolve_conflicts.md"));
+    }
+
+    #[test]
+    fn ready_pr_routes_a_conflict_to_resolve_conflicts_and_back() {
+        let bp = ready_pr();
+        let sync = bp.stage("sync_base").unwrap();
+        assert_eq!(sync.to[0].stage, "create_pr");
+        assert_eq!(sync.to[0].when, None);
+        assert_eq!(sync.to[1].stage, "resolve_conflicts");
+        assert_eq!(
+            sync.to[1].when.as_deref(),
+            Some("The rebase stopped on a conflict.")
+        );
+        assert_eq!(ForemanJob::SyncBase.optional_outcomes(), &[CONFLICT]);
+        assert!(ForemanJob::SyncBase.outcomes().is_empty());
+        let fix = bp.stage("resolve_conflicts").unwrap();
+        assert!(!bp.is_foreman(fix));
+        assert_eq!(fix.max_rounds, Some(2));
+        assert!(!fix.approval);
+        assert_eq!(fix.agent, None);
+        assert_eq!(
+            routes_of(&bp, "resolve_conflicts"),
+            [("sync_base".to_string(), None)]
+        );
+        // Nothing else leads into it.
+        let into: Vec<&str> = bp
+            .stages
+            .values()
+            .filter(|s| s.to.iter().any(|r| r.stage == "resolve_conflicts"))
+            .map(|s| s.name.as_str())
+            .collect();
+        assert_eq!(into, ["sync_base"]);
+        let prompt = &fix.prompt;
+        let at = |needle: &str| prompt.find(needle).unwrap_or_else(|| panic!("{needle}"));
+        assert!(at("keeping both sides") < at("checks"));
+        assert!(at("checks") < at("git rebase --continue"));
+        assert!(at("git rebase --continue") < at("Never push"));
+        assert!(at("Never push") < at("git rebase --abort"));
+        assert!(at("git rebase --abort") < at("write the result"));
+        // A second conditional route, or two plain ones, is refused.
+        let two = "      does: sync_base\n      to:\n        - { stage: end }\n        - { stage: end, when: x }\n        - { stage: end, when: y }\n";
+        assert_eq!(bad_key(two), "sync_base takes one route");
+        let ok = one_stage("      does: sync_base\n      to:\n        - { stage: end }\n        - { stage: end, when: x }\n")
+            .replace("      prompt: hi\n", "");
+        assert!(Blueprint::parse(&ok, &no_files).is_ok());
+    }
+
+    #[test]
+    fn request_to_pr_is_unchanged() {
+        let bp = Blueprint::builtin();
+        assert_eq!(bp.name, "Request to PR");
+        assert!(bp.stage("sync_base").is_none());
+        assert!(bp.stage("resolve_conflicts").is_none());
+        assert_eq!(bp.permissions, Permissions::Guarded);
+        assert!(!bp.to_yaml().contains("permissions"));
+        assert!(!bp.to_yaml().contains("conflict"));
+    }
+
+    #[test]
+    fn old_runs_and_workflows_load_unchanged() {
+        // A copy of Request to Ready PR saved before this change: one route
+        // from sync_base, no resolve_conflicts, no permissions.
+        let mut bp = ready_pr();
+        bp.stages.remove("resolve_conflicts");
+        bp.stages.get_mut("sync_base").unwrap().to.truncate(1);
+        let back = Blueprint::parse(&bp.to_yaml(), &no_files).unwrap();
+        assert_eq!(back, bp);
+        assert_eq!(back.permissions, Permissions::Guarded);
+        assert_eq!(Blueprint::from_folder(&bp.to_folder()).unwrap(), bp);
+        // JSON of a blueprint with no `permissions` key reads as guarded.
+        let mut json: serde_json::Value = serde_json::to_value(&bp).unwrap();
+        json.as_object_mut().unwrap().remove("permissions");
+        assert_eq!(serde_json::from_value::<Blueprint>(json).unwrap(), bp);
+    }
+
     fn routes_of(bp: &Blueprint, stage: &str) -> Vec<(String, Option<String>)> {
         bp.stage(stage)
             .unwrap()
@@ -1407,7 +1575,13 @@ mod tests {
         assert_eq!(sync.does, Some(ForemanJob::SyncBase));
         assert_eq!(
             routes_of(&bp, "sync_base"),
-            [("create_pr".to_string(), None)]
+            [
+                ("create_pr".to_string(), None),
+                (
+                    "resolve_conflicts".to_string(),
+                    Some("The rebase stopped on a conflict.".to_string())
+                )
+            ]
         );
         // Nothing but sync_base leads into create_pr.
         let into_create: Vec<&str> = bp

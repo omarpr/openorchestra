@@ -5,12 +5,15 @@ use std::collections::BTreeMap;
 
 use serde::{Deserialize, Serialize};
 
-use crate::blueprint::{Blueprint, Stage, END};
+use crate::blueprint::{Blueprint, ForemanJob, Stage, CONFLICT, END};
 use crate::result::{value_text, StageResult};
 use crate::review::{answers_feedback, item_request, parse_items, PlanItem, ReviewAnswer};
 
 /// A run that would need more stage attempts than this is stopped.
 pub const MAX_ATTEMPTS: usize = 20;
+
+/// A usage limit this soon after continuing from one counts as "again".
+pub const LIMIT_AGAIN_MINUTES: i64 = 10;
 
 /// A plan may split an idea into at most this many items.
 pub const MAX_ITEMS: usize = 12;
@@ -24,14 +27,37 @@ pub const STOPPED_REASON: &str = "stopped by you";
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "state", rename_all = "snake_case")]
 pub enum RunState {
-    Running { stage: String },
-    AwaitingApproval { stage: String },
-    NeedsYou { stage: String, question: String },
-    Failed { stage: String, reason: String },
+    Running {
+        stage: String,
+    },
+    AwaitingApproval {
+        stage: String,
+    },
+    NeedsYou {
+        stage: String,
+        question: String,
+    },
+    Failed {
+        stage: String,
+        reason: String,
+    },
     Completed,
-    Split { items: u32 },
-    Queued { since: String },
-    Held { on: u32 },
+    Split {
+        items: u32,
+    },
+    Queued {
+        since: String,
+    },
+    Held {
+        on: u32,
+    },
+    /// The stage's agent hit its usage limit; the run waits, without a
+    /// slot, until `until` (an RFC 3339 stamp), then continues.
+    Limited {
+        stage: String,
+        agent: String,
+        until: String,
+    },
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -107,6 +133,66 @@ pub struct Run {
     /// (R29). Set by the app; `None` for a run from before it was kept.
     #[serde(default)]
     pub cut_from: Option<String>,
+    /// Usage limits in a row, with no result between them; a result resets it.
+    #[serde(default)]
+    pub limit_streak: u32,
+    /// When the run last continued after a usage limit (RFC 3339).
+    #[serde(default)]
+    pub limit_continued_at: Option<String>,
+}
+
+/// Seconds since the Unix epoch of an RFC 3339 stamp (`2026-11-26T10:00:00Z`,
+/// with optional fraction and `+hh:mm` offset), or `None` if it isn't one.
+fn rfc3339_secs(stamp: &str) -> Option<i64> {
+    let b = stamp.as_bytes();
+    let num = |from: usize, len: usize| -> Option<i64> {
+        let digits = b.get(from..from + len)?;
+        digits.iter().all(u8::is_ascii_digit).then(|| {
+            digits
+                .iter()
+                .fold(0i64, |n, d| n * 10 + i64::from(d - b'0'))
+        })
+    };
+    let sep = |at: usize, want: &[u8]| b.get(at).is_some_and(|c| want.contains(c));
+    if !(sep(4, b"-") && sep(7, b"-") && sep(10, b"Tt ") && sep(13, b":") && sep(16, b":")) {
+        return None;
+    }
+    let (y, m, d) = (num(0, 4)?, num(5, 2)?, num(8, 2)?);
+    let (hh, mm, ss) = (num(11, 2)?, num(14, 2)?, num(17, 2)?);
+    if !(1..=12).contains(&m) || !(1..=31).contains(&d) || hh > 23 || mm > 59 || ss > 60 {
+        return None;
+    }
+    let mut at = 19;
+    if sep(at, b".") {
+        at += 1;
+        let start = at;
+        while b.get(at).is_some_and(u8::is_ascii_digit) {
+            at += 1;
+        }
+        if at == start {
+            return None;
+        }
+    }
+    let offset = match b.get(at)? {
+        b'Z' | b'z' if at + 1 == b.len() => 0,
+        sign @ (b'+' | b'-') if at + 6 == b.len() && sep(at + 3, b":") => {
+            let secs = num(at + 1, 2)? * 3600 + num(at + 4, 2)? * 60;
+            if *sign == b'-' {
+                -secs
+            } else {
+                secs
+            }
+        }
+        _ => return None,
+    };
+    // Days from the civil date (Howard Hinnant's algorithm).
+    let y = if m <= 2 { y - 1 } else { y };
+    let era = y.div_euclid(400);
+    let yoe = y - era * 400;
+    let doy = (153 * (if m > 2 { m - 3 } else { m + 9 }) + 2) / 5 + d - 1;
+    let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
+    let days = era * 146_097 + doe - 719_468;
+    Some(days * 86_400 + hh * 3600 + mm * 60 + ss - offset)
 }
 
 /// The items of a split stage's `outputs`, or why the plan cannot be
@@ -258,6 +344,8 @@ impl Run {
             idea_request: None,
             base: None,
             cut_from: None,
+            limit_streak: 0,
+            limit_continued_at: None,
         };
         let step = run.begin(bp, &bp.start.clone(), now);
         (run, step)
@@ -304,6 +392,7 @@ impl Run {
                 | RunState::Split { .. }
                 | RunState::Queued { .. }
                 | RunState::Held { .. }
+                | RunState::Limited { .. }
         )
     }
 
@@ -335,7 +424,8 @@ impl Run {
         let stage = match &self.state {
             RunState::Running { stage }
             | RunState::AwaitingApproval { stage }
-            | RunState::NeedsYou { stage, .. } => stage.clone(),
+            | RunState::NeedsYou { stage, .. }
+            | RunState::Limited { stage, .. } => stage.clone(),
             RunState::Queued { .. } => self.waiting_stage(bp),
             _ => return Step::Park,
         };
@@ -350,6 +440,8 @@ impl Run {
             }
         }
         self.paused = false;
+        self.limit_streak = 0;
+        self.limit_continued_at = None;
         self.fail(&stage, STOPPED_REASON.to_string())
     }
 
@@ -598,6 +690,7 @@ impl Run {
             return Step::Park;
         };
         self.paused = false;
+        self.limit_streak = 0;
         let Some(stage) = bp.stage(&stage_name) else {
             return self.fail(&stage_name, format!("unknown stage {stage_name:?}"));
         };
@@ -660,7 +753,51 @@ impl Run {
             return Step::Park;
         }
         self.paused = false;
+        self.limit_streak = 0;
         self.invalid(format!("the result file could not be read ({error})"))
+    }
+
+    /// The running stage's agent hit its usage limit: the run waits in
+    /// `Limited` until `until` (RFC 3339) and counts the limit in
+    /// `limit_streak`. `Park`, changing nothing, unless running.
+    pub fn limited(&mut self, agent: &str, until: &str, _now: &str) -> Step {
+        let Some(stage) = self.running_stage() else {
+            return Step::Park;
+        };
+        self.paused = false;
+        self.limit_streak += 1;
+        self.state = RunState::Limited {
+            stage,
+            agent: agent.to_string(),
+            until: until.to_string(),
+        };
+        Step::Park
+    }
+
+    /// The wait for a usage limit is over: the run is `Running` its stage
+    /// again, and `now` is kept for [`Run::limit_again`]. `Park`, changing
+    /// nothing, unless `Limited`.
+    pub fn continue_after_limit(&mut self, now: &str) -> Step {
+        let RunState::Limited { stage, .. } = &self.state else {
+            return Step::Park;
+        };
+        self.state = RunState::Running {
+            stage: stage.clone(),
+        };
+        self.limit_continued_at = Some(now.to_string());
+        Step::Park
+    }
+
+    /// Whether a limit seen at `now` follows the last continue after one
+    /// closely: that continue was less than [`LIMIT_AGAIN_MINUTES`] ago.
+    pub fn limit_again(&self, now: &str) -> bool {
+        let (Some(then), Some(now)) = (
+            self.limit_continued_at.as_deref().and_then(rfc3339_secs),
+            rfc3339_secs(now),
+        ) else {
+            return false;
+        };
+        (0..LIMIT_AGAIN_MINUTES * 60).contains(&(now - then))
     }
 
     /// The running stage stopped with no result, for `cause`.
@@ -855,6 +992,8 @@ impl Run {
                 idea_request: Some(self.request.clone()),
                 base: None,
                 cut_from: None,
+                limit_streak: 0,
+                limit_continued_at: None,
             })
             .collect::<Vec<_>>();
         self.paused = false;
@@ -976,6 +1115,7 @@ impl Run {
                 RunState::Running { .. }
                 | RunState::AwaitingApproval { .. }
                 | RunState::NeedsYou { .. }
+                | RunState::Limited { .. }
                 | RunState::Queued { .. } => {
                     run.stop(bp, now);
                     changed = true;
@@ -1148,6 +1288,8 @@ impl Run {
             }
         }
         self.attempts_at_retry = self.attempts.len();
+        self.limit_streak = 0;
+        self.limit_continued_at = None;
         self.begin(bp, &stage, now)
     }
 
@@ -1165,8 +1307,24 @@ impl Run {
             return self.fail(&stage_name, format!("unknown stage {stage_name:?}"));
         };
         let route = match outcome {
-            None => stage.to.first(),
-            Some(o) => stage.to.iter().find(|r| r.when.as_deref() == Some(o)),
+            // The plain route; a catch-up stage's conditional one is only
+            // for its conflict outcome, wherever it sits in the list.
+            None => stage
+                .to
+                .iter()
+                .find(|r| r.when.is_none())
+                .or_else(|| stage.to.first()),
+            Some(o) => stage
+                .to
+                .iter()
+                .find(|r| r.when.as_deref() == Some(o))
+                .or_else(|| {
+                    // A catch-up stage's conflict route is its one route
+                    // with a `when`, whatever the text says.
+                    (stage.does == Some(ForemanJob::SyncBase) && o == CONFLICT)
+                        .then(|| stage.to.iter().find(|r| r.when.is_some()))
+                        .flatten()
+                }),
         };
         let Some(next) = route.map(|r| r.stage.clone()) else {
             return match outcome {
@@ -3255,5 +3413,205 @@ mod tests {
         let cur = run.current().unwrap();
         assert_eq!(cur.result, Some(StageResult::Fail { reason }));
         assert_eq!(cur.finished_at.as_deref(), Some(T2));
+    }
+    fn limited_run() -> (Blueprint, Run) {
+        let bp = loop_bp();
+        let (mut run, _) = Run::start("r1", "t1", "x", &bp, BTreeMap::new(), T);
+        assert_eq!(run.limited("codex", "2026-11-26T12:00:00Z", T), Step::Park);
+        (bp, run)
+    }
+
+    #[test]
+    fn limited_is_waiting_not_active_for_the_cap() {
+        let (bp, mut run) = limited_run();
+        assert_eq!(
+            run.state,
+            RunState::Limited {
+                stage: "fix".into(),
+                agent: "codex".into(),
+                until: "2026-11-26T12:00:00Z".into()
+            }
+        );
+        assert!(run.is_active());
+        assert!(!run.counts_toward_cap(&bp));
+        assert!(!run.is_stopped());
+        // It survives a restart as JSON.
+        let json = serde_json::to_string(&run).unwrap();
+        assert_eq!(serde_json::from_str::<Run>(&json).unwrap(), run);
+        // `Limited` ends in Running the same stage, which takes a slot.
+        assert_eq!(run.continue_after_limit(T2), Step::Park);
+        assert_eq!(
+            run.state,
+            RunState::Running {
+                stage: "fix".into()
+            }
+        );
+        assert!(run.counts_toward_cap(&bp));
+        // Only a limited run continues, and only a running one is limited.
+        assert_eq!(run.continue_after_limit(T2), Step::Park);
+        let mut parked = run.clone();
+        parked.state = RunState::Completed;
+        assert_eq!(parked.limited("codex", T2, T), Step::Park);
+        assert_eq!(parked.state, RunState::Completed);
+        assert_eq!(parked.limit_streak, run.limit_streak);
+        // A limited run can be stopped.
+        let (bp, mut run) = limited_run();
+        assert_eq!(run.stop(&bp, T2), Step::Fail);
+        assert!(run.is_stopped());
+    }
+
+    #[test]
+    fn limit_again_is_true_within_ten_minutes_of_the_continue() {
+        let (_, mut run) = limited_run();
+        assert!(!run.limit_again("2026-11-26T12:01:00Z"));
+        run.continue_after_limit("2026-11-26T12:01:00Z");
+        assert!(run.limit_again("2026-11-26T12:01:00Z"));
+        assert!(run.limit_again("2026-11-26T12:10:59Z"));
+        assert!(!run.limit_again("2026-11-26T12:11:00Z"));
+        assert!(!run.limit_again("2026-11-26T12:00:59Z"));
+        assert!(!run.limit_again("not a time"));
+        // Offsets count: 07:05 at -05:00 is 12:05Z.
+        assert!(run.limit_again("2026-11-26T07:05:00-05:00"));
+    }
+
+    #[test]
+    fn limit_streak_counts_and_resets() {
+        let (bp, mut run) = limited_run();
+        assert_eq!(run.limit_streak, 1);
+        run.continue_after_limit(T);
+        run.limited("codex", T2, T);
+        assert_eq!(run.limit_streak, 2);
+        run.continue_after_limit(T);
+        assert_eq!(run.limit_streak, 2);
+        run.limited("codex", T2, T);
+        assert_eq!(run.limit_streak, 3);
+        run.continue_after_limit(T);
+        run.apply_result(&bp, done("ci", &[]), T);
+        assert_eq!(run.limit_streak, 0);
+        // An unreadable result is a result too.
+        let (_, mut run) = limited_run();
+        run.continue_after_limit(T);
+        run.apply_unreadable("bad", T);
+        assert_eq!(run.limit_streak, 0);
+    }
+
+    #[test]
+    fn old_runs_and_workflows_load_unchanged() {
+        let bp = loop_bp();
+        let (run, _) = Run::start("r1", "t1", "x", &bp, BTreeMap::new(), T);
+        let mut json: serde_json::Value = serde_json::to_value(&run).unwrap();
+        let obj = json.as_object_mut().unwrap();
+        obj.remove("limit_streak");
+        obj.remove("limit_continued_at");
+        let old: Run = serde_json::from_value(json).unwrap();
+        assert_eq!(old, run);
+        assert_eq!(old.limit_streak, 0);
+        assert_eq!(old.limit_continued_at, None);
+    }
+
+    #[test]
+    fn a_catch_up_stage_routes_a_conflict_to_its_conditional_route() {
+        let bp = Blueprint::builtin_named("Request to Ready PR").unwrap();
+        let sync = || {
+            let (mut run, _) = Run::start("r1", "t1", "x", &bp, BTreeMap::new(), T);
+            run.state = RunState::Running {
+                stage: "sync_base".into(),
+            };
+            run.attempts.push(StageAttempt {
+                stage: "sync_base".into(),
+                attempt: 1,
+                started_at: T.into(),
+                finished_at: None,
+                inputs: BTreeMap::new(),
+                result: None,
+                corrections: 0,
+                nudges: 0,
+                tab_id: None,
+                exchanges: Vec::new(),
+                review_answers: Vec::new(),
+            });
+            run
+        };
+        let mut run = sync();
+        let step = run.foreman_done(&bp, Some("conflict"), BTreeMap::new(), T);
+        assert!(matches!(&step, Step::Start { stage, .. } if stage == "resolve_conflicts"));
+        // After the fix, the route goes back to sync_base.
+        run.apply_result(&bp, done("", &[("summary", "ok"), ("checks", "ok")]), T);
+        assert!(
+            matches!(&run.state, RunState::Running { stage } if stage == "sync_base"),
+            "{:?}",
+            run.state
+        );
+        // No outcome takes the plain route.
+        let mut run = sync();
+        let step = run.foreman_done(&bp, None, BTreeMap::new(), T);
+        assert!(matches!(&step, Step::Foreman { stage } if stage == "create_pr"));
+    }
+
+    fn sync_running(bp: &Blueprint) -> Run {
+        let (mut run, _) = Run::start("r1", "t1", "x", bp, BTreeMap::new(), T);
+        run.state = RunState::Running {
+            stage: "sync_base".into(),
+        };
+        run.attempts.push(StageAttempt {
+            stage: "sync_base".into(),
+            attempt: 1,
+            started_at: T.into(),
+            finished_at: None,
+            inputs: BTreeMap::new(),
+            result: None,
+            corrections: 0,
+            nudges: 0,
+            tab_id: None,
+            exchanges: Vec::new(),
+            review_answers: Vec::new(),
+        });
+        run
+    }
+
+    #[test]
+    fn route_order_does_not_matter_for_a_catch_up_stage() {
+        let mut bp = Blueprint::builtin_named("Request to Ready PR").unwrap();
+        bp.stages.get_mut("sync_base").unwrap().to.reverse();
+        assert!(bp.stage("sync_base").unwrap().to[0].when.is_some());
+        let step = sync_running(&bp).foreman_done(&bp, None, BTreeMap::new(), T);
+        assert!(matches!(&step, Step::Foreman { stage } if stage == "create_pr"));
+        let step = sync_running(&bp).foreman_done(&bp, Some("conflict"), BTreeMap::new(), T);
+        assert!(matches!(&step, Step::Start { stage, .. } if stage == "resolve_conflicts"));
+    }
+
+    #[test]
+    fn a_conflict_with_no_conflict_route_fails_with_its_message() {
+        let mut bp = Blueprint::builtin_named("Request to Ready PR").unwrap();
+        bp.stages.get_mut("sync_base").unwrap().to.truncate(1);
+        let mut run = sync_running(&bp);
+        assert_eq!(
+            run.foreman_done(&bp, Some("conflict"), BTreeMap::new(), T),
+            Step::Fail
+        );
+        assert_eq!(
+            run.state,
+            RunState::Failed {
+                stage: "sync_base".into(),
+                reason: "sync_base has no route for outcome conflict".into()
+            }
+        );
+    }
+
+    #[test]
+    fn stop_and_retry_clear_the_limit_counters() {
+        let (bp, mut run) = limited_run();
+        run.continue_after_limit(T);
+        run.limited("codex", T2, T);
+        assert_eq!(run.limit_streak, 2);
+        run.stop(&bp, T2);
+        assert_eq!(
+            (run.limit_streak, run.limit_continued_at.clone()),
+            (0, None)
+        );
+        run.limit_streak = 2;
+        run.limit_continued_at = Some(T.into());
+        run.retry(&bp, None, T2);
+        assert_eq!((run.limit_streak, run.limit_continued_at), (0, None));
     }
 }

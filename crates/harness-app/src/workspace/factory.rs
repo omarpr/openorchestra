@@ -1212,6 +1212,7 @@ pub(crate) fn run_stage(run: &Run) -> String {
         RunState::Running { stage }
         | RunState::AwaitingApproval { stage }
         | RunState::NeedsYou { stage, .. }
+        | RunState::Limited { stage, .. }
         | RunState::Failed { stage, .. } => stage.clone(),
         RunState::Completed
         | RunState::Split { .. }
@@ -1260,6 +1261,10 @@ fn factory_bar_state(bp: Option<&Blueprint>, run: &Run) -> Option<(String, Facto
         RunState::Running { stage } => {
             (format!("Factory: {stage} running"), FactoryBarAction::None)
         }
+        RunState::Limited { stage, agent, .. } => (
+            format!("Factory: {stage} is waiting for {agent}'s usage limit"),
+            FactoryBarAction::None,
+        ),
         RunState::AwaitingApproval { stage } => (
             format!("Factory: {stage} is ready for approval"),
             if has_open_questions(bp, run) {
