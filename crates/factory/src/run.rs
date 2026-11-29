@@ -556,6 +556,8 @@ impl Run {
         }
         let attempt = 1 + self.attempts_of(stage_name);
         let none = || "(none)".to_string();
+        // A note is for an agent: a foreman stage leaves it for the next.
+        let foreman = bp.is_foreman(stage);
         let mut inputs = BTreeMap::new();
         for field in &stage.inputs {
             let name = field.name.as_str();
@@ -566,7 +568,12 @@ impl Run {
                     .or_else(|| self.inherited.get(name).cloned())
                     .unwrap_or_else(none)
             } else if name == "feedback" {
-                self.pending_note.take().unwrap_or_else(none)
+                let note = if foreman {
+                    self.pending_note.clone()
+                } else {
+                    self.pending_note.take()
+                };
+                note.unwrap_or_else(none)
             } else {
                 // Any other name: the outputs of the latest attempt of a
                 // different stage that is Done, so a retry of this stage
@@ -588,7 +595,7 @@ impl Run {
         if let Some(base) = &self.base {
             inputs.insert("base".to_string(), base.clone());
         }
-        if let Some(note) = self.pending_note.take() {
+        if let Some(note) = self.pending_note.take_if(|_| !foreman) {
             inputs.insert("note".to_string(), note);
         }
         self.paused = false;
@@ -1327,11 +1334,19 @@ impl Run {
                 *self.extra_rounds.entry(stage.clone()).or_insert(0) += 1;
             }
         }
+        // A failed (or stopped) conflict stage left no rebase behind, the
+        // app aborted it: the catch-up stage it came from runs again, so
+        // the conflict stage starts over on a fresh one. A stage waiting on
+        // the user or a limit kept its rebase, and starts again itself.
+        let start = match &self.state {
+            RunState::Failed { .. } => bp.conflict_source(&stage).unwrap_or(&stage).to_string(),
+            _ => stage,
+        };
         self.attempts_at_retry = self.attempts.len();
         self.limit_streak = 0;
         self.limit_continued_at = None;
         self.parked_on = None;
-        self.begin(bp, &stage, now)
+        self.begin(bp, &start, now)
     }
 
     pub fn foreman_done(
@@ -3683,6 +3698,173 @@ mod tests {
             review_answers: Vec::new(),
         });
         run
+    }
+
+    /// A Ready PR run that hit a conflict and is at `resolve_conflicts`.
+    fn resolving(bp: &Blueprint) -> Run {
+        let mut run = sync_running(bp);
+        let step = run.foreman_done(bp, Some(CONFLICT), conflict_outputs(&["a"]), T);
+        assert!(matches!(&step, Step::Start { stage, .. } if stage == "resolve_conflicts"));
+        run
+    }
+
+    fn conflict_outputs(files: &[&str]) -> BTreeMap<String, serde_json::Value> {
+        BTreeMap::from([
+            ("base".to_string(), serde_json::json!("origin/main")),
+            ("files".to_string(), serde_json::json!(files)),
+            ("rebase_in_progress".to_string(), serde_json::json!(true)),
+        ])
+    }
+
+    fn resolved() -> StageResult {
+        done("", &[("summary", "ok"), ("checks", "ok")])
+    }
+
+    #[test]
+    fn retry_of_a_failed_conflict_stage_starts_again_at_its_sync_base() {
+        let bp = Blueprint::builtin_named("Request to Ready PR").unwrap();
+        assert_eq!(bp.conflict_route("sync_base"), Some("resolve_conflicts"));
+        assert_eq!(bp.conflict_source("resolve_conflicts"), Some("sync_base"));
+        assert_eq!(bp.conflict_source("sync_base"), None);
+        let mut run = resolving(&bp);
+        run.apply_result(
+            &bp,
+            StageResult::Fail {
+                reason: "stuck".into(),
+            },
+            T,
+        );
+        assert!(
+            matches!(&run.state, RunState::Failed { stage, .. } if stage == "resolve_conflicts")
+        );
+        // The rebase was aborted: the catch-up stage runs again, keeping
+        // the Retry note for the next agent stage.
+        let step = run.retry(&bp, Some("keep their API"), T);
+        assert_eq!(
+            step,
+            Step::Foreman {
+                stage: "sync_base".into()
+            }
+        );
+        assert!(!run.current().unwrap().inputs.contains_key("note"));
+        assert_eq!(run.pending_note.as_deref(), Some("keep their API"));
+        // It conflicts again: the conflict stage starts on the new state,
+        // with the note.
+        let step = run.foreman_done(&bp, Some(CONFLICT), conflict_outputs(&["a", "b"]), T);
+        assert_eq!(
+            step,
+            Step::Start {
+                stage: "resolve_conflicts".into(),
+                attempt: 2
+            }
+        );
+        let cur = run.current().unwrap();
+        assert!(
+            cur.inputs["sync_base"].contains("\"b\""),
+            "{}",
+            cur.inputs["sync_base"]
+        );
+        assert_eq!(cur.inputs["note"], "keep their API");
+        assert_eq!(run.pending_note, None);
+        // Stopped there, it goes back to sync_base the same way.
+        run.stop(&bp, T);
+        assert_eq!(
+            run.retry(&bp, None, T),
+            Step::Foreman {
+                stage: "sync_base".into()
+            }
+        );
+    }
+
+    #[test]
+    fn retry_at_the_conflict_stage_cap_grants_the_round_the_new_conflict_needs() {
+        let bp = Blueprint::builtin_named("Request to Ready PR").unwrap();
+        let mut run = resolving(&bp);
+        run.apply_result(&bp, resolved(), T);
+        run.foreman_done(&bp, Some(CONFLICT), conflict_outputs(&["a"]), T);
+        // Round 2 of 2 fails.
+        run.apply_result(
+            &bp,
+            StageResult::Fail {
+                reason: "stuck".into(),
+            },
+            T,
+        );
+        assert_eq!(
+            run.retry(&bp, None, T),
+            Step::Foreman {
+                stage: "sync_base".into()
+            }
+        );
+        assert_eq!(run.extra_rounds.get("resolve_conflicts"), Some(&1));
+        assert_eq!(
+            run.foreman_done(&bp, Some(CONFLICT), conflict_outputs(&["a"]), T),
+            Step::Start {
+                stage: "resolve_conflicts".into(),
+                attempt: 3
+            }
+        );
+    }
+
+    #[test]
+    fn retry_of_a_conflict_stage_waiting_on_you_or_a_limit_starts_it_again() {
+        let bp = Blueprint::builtin_named("Request to Ready PR").unwrap();
+        // Waiting on the user: the rebase was kept, so the stage itself.
+        let mut run = resolving(&bp);
+        run.apply_result(
+            &bp,
+            StageResult::Ask {
+                question: "which?".into(),
+            },
+            T,
+        );
+        assert!(matches!(run.state, RunState::NeedsYou { .. }));
+        assert_eq!(
+            run.retry(&bp, None, T),
+            Step::Start {
+                stage: "resolve_conflicts".into(),
+                attempt: 2
+            }
+        );
+        // At a usage limit: the same (the app's fresh start after a limit).
+        let mut run = resolving(&bp);
+        run.state = RunState::Limited {
+            stage: "resolve_conflicts".into(),
+            agent: "claude-code".into(),
+            until: T.into(),
+        };
+        assert_eq!(
+            run.retry(&bp, None, T),
+            Step::Start {
+                stage: "resolve_conflicts".into(),
+                attempt: 2
+            }
+        );
+        // A failure elsewhere starts that stage again, as before.
+        let mut run = sync_running(&bp);
+        run.foreman_failed("no remote", T);
+        assert_eq!(
+            run.retry(&bp, None, T),
+            Step::Foreman {
+                stage: "sync_base".into()
+            }
+        );
+    }
+
+    #[test]
+    fn a_foreman_stage_leaves_a_note_for_the_next_agent_stage() {
+        let bp = Blueprint::builtin_named("Request to Ready PR").unwrap();
+        let mut run = sync_running(&bp);
+        run.foreman_failed("no remote", T);
+        assert_eq!(
+            run.retry(&bp, Some("fetch first"), T),
+            Step::Foreman {
+                stage: "sync_base".into()
+            }
+        );
+        assert!(!run.current().unwrap().inputs.contains_key("note"));
+        run.foreman_done(&bp, Some(CONFLICT), conflict_outputs(&["a"]), T);
+        assert_eq!(run.current().unwrap().inputs["note"], "fetch first");
     }
 
     #[test]

@@ -982,6 +982,103 @@ fn rebase_onto_reports_conflicts_and_aborts() {
 }
 
 #[test]
+fn rebase_onto_keep_conflict_leaves_the_rebase_stopped() {
+    let repo = tempfile::tempdir().unwrap();
+    init_stack_repo(repo.path());
+    let wt = GitWorktrees::new(SystemRunner);
+    wt.branch_from(repo.path(), "feat/x-1", "main").unwrap();
+    commit_file(repo.path(), "README.md", "mine\n", "mine");
+    // Up to date: nothing runs, as for `rebase_onto`.
+    assert_eq!(
+        wt.rebase_onto_keep_conflict(repo.path(), "main", None)
+            .unwrap(),
+        RebaseOutcome::UpToDate
+    );
+    assert!(!wt.rebase_in_progress(repo.path()).unwrap());
+    git(repo.path(), &["switch", "main"]);
+    commit_file(repo.path(), "README.md", "theirs\n", "theirs");
+    git(repo.path(), &["switch", "feat/x-1"]);
+
+    assert_eq!(
+        wt.rebase_onto_keep_conflict(repo.path(), "main", None)
+            .unwrap(),
+        RebaseOutcome::Conflict {
+            files: vec!["README.md".to_string()]
+        }
+    );
+    // Stopped on the conflict, the file holding both sides.
+    assert!(wt.rebase_in_progress(repo.path()).unwrap());
+    let text = fs::read_to_string(repo.path().join("README.md")).unwrap();
+    assert!(text.contains("<<<<<<<") && text.contains("mine") && text.contains("theirs"));
+    // Resolved and continued, it finishes on the base.
+    fs::write(repo.path().join("README.md"), "both\n").unwrap();
+    git(repo.path(), &["add", "README.md"]);
+    git(
+        repo.path(),
+        &["-c", "core.editor=true", "rebase", "--continue"],
+    );
+    assert!(!wt.rebase_in_progress(repo.path()).unwrap());
+    assert!(!wt.abort_rebase(repo.path()).unwrap());
+    assert_eq!(wt.current_branch(repo.path()).unwrap(), "feat/x-1");
+    assert!(wt.is_ancestor(repo.path(), "main", "HEAD").unwrap());
+}
+
+#[test]
+fn a_kept_conflict_from_an_upstream_aborts_in_a_linked_worktree() {
+    let repo = tempfile::tempdir().unwrap();
+    init_stack_repo(repo.path());
+    let wt = GitWorktrees::new(SystemRunner);
+    // Item 1, and item 2 on it in its own linked worktree.
+    wt.branch_from(repo.path(), "feat/x-1", "main").unwrap();
+    commit_file(repo.path(), "x", "1\n", "1");
+    let one = git_out(repo.path(), &["rev-parse", "HEAD"])
+        .trim()
+        .to_string();
+    let linked = repo.path().join("linked");
+    git(
+        repo.path(),
+        &[
+            "worktree",
+            "add",
+            "-q",
+            "-b",
+            "feat/x-2",
+            linked.to_str().unwrap(),
+            "feat/x-1",
+        ],
+    );
+    commit_file(&linked, "x", "2\n", "2");
+    let tip = git_out(&linked, &["rev-parse", "HEAD"]);
+    // main changes `x` too.
+    git(repo.path(), &["switch", "main"]);
+    commit_file(repo.path(), "x", "m\n", "m");
+
+    assert_eq!(
+        wt.rebase_onto_keep_conflict(&linked, "main", Some(&one))
+            .unwrap(),
+        RebaseOutcome::Conflict {
+            files: vec!["x".to_string()]
+        }
+    );
+    // The rebase is the linked worktree's, not the main one's, and of its
+    // branch.
+    assert!(wt.rebase_in_progress(&linked).unwrap());
+    assert!(!wt.rebase_in_progress(repo.path()).unwrap());
+    assert_eq!(
+        wt.rebase_head_name(&linked).unwrap().as_deref(),
+        Some("refs/heads/feat/x-2")
+    );
+    assert_eq!(wt.rebase_head_name(repo.path()).unwrap(), None);
+    // Aborted, it is back where it started, clean.
+    assert!(wt.abort_rebase(&linked).unwrap());
+    assert!(!wt.rebase_in_progress(&linked).unwrap());
+    assert_eq!(wt.rebase_head_name(&linked).unwrap(), None);
+    assert!(wt.is_clean(&linked).unwrap());
+    assert_eq!(wt.current_branch(&linked).unwrap(), "feat/x-2");
+    assert_eq!(git_out(&linked, &["rev-parse", "HEAD"]), tip);
+}
+
+#[test]
 fn fetch_switch_and_force_push_with_lease_work_against_a_remote() {
     let remote = tempfile::tempdir().unwrap();
     git(remote.path(), &["init", "--bare", "-b", "main"]);

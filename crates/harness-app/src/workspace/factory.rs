@@ -2225,6 +2225,12 @@ pub(crate) fn sync_conflict_note(base: &str, files: &[String]) -> String {
     )
 }
 
+/// The note a `sync_base` fails with when it finds a rebase already in
+/// progress in the worktree (one a conflict stage left stopped), which it
+/// aborted.
+pub(crate) const MID_REBASE_NOTE: &str =
+    "the branch was left in the middle of a rebase, so the rebase was aborted; Retry";
+
 /// What a `sync_base` job did.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) enum Synced {
@@ -2236,11 +2242,28 @@ pub(crate) enum Synced {
     /// rebasing it would rewrite published commits that a plain push could
     /// never replace.
     Published(String),
+    /// The replay stopped on conflicts in these files and was left so, the
+    /// rebase in progress, for the workflow's conflict stage to resolve.
+    Conflict { files: Vec<String> },
 }
 
 impl Synced {
-    /// The job's outputs, with `onto` as its `base`.
+    /// The outcome the job ends its stage with, the route it picks: the
+    /// conflict route for a conflict left stopped, else the plain one.
+    pub(crate) fn outcome(&self) -> Option<&'static str> {
+        matches!(self, Synced::Conflict { .. }).then_some(::factory::CONFLICT)
+    }
+
+    /// The job's outputs, with `onto` as its `base`. A conflict left
+    /// stopped names its files and the git state instead.
     pub(crate) fn outputs(&self, onto: &str) -> BTreeMap<String, serde_json::Value> {
+        if let Synced::Conflict { files } = self {
+            return BTreeMap::from([
+                ("base".to_string(), serde_json::json!(onto)),
+                ("files".to_string(), serde_json::json!(files)),
+                ("rebase_in_progress".to_string(), serde_json::json!(true)),
+            ]);
+        }
         let mut outputs = BTreeMap::from([
             ("base".to_string(), serde_json::json!(onto)),
             (
@@ -2269,7 +2292,15 @@ impl Synced {
 /// the branch below; only the item's own commits are replayed then (R31,
 /// [`own_commits_from`]), else (no cut point, or not in the branch's
 /// history; item 1) everything `onto` lacks. A conflict is `Err` with
-/// [`sync_conflict_note`], the rebase aborted and the worktree clean.
+/// [`sync_conflict_note`], the rebase aborted and the worktree clean;
+/// with `keep_conflict` (the run's workflow has a conflict route on the
+/// stage, [`Blueprint::conflict_route`]) it is left stopped instead, the
+/// rebase in progress, and is [`Synced::Conflict`] with no new commit to
+/// sit on. A rebase already in progress when it starts (one a conflict
+/// stage left) is aborted, and the job fails with [`MID_REBASE_NOTE`]:
+/// mid-rebase, HEAD already sits on the base, which would pass for up to
+/// date.
+#[allow(clippy::too_many_arguments)]
 pub(crate) fn sync_base<R: worktrees::CommandRunner>(
     git: &GitWorktrees<R>,
     net: &DeadlineRunner,
@@ -2278,7 +2309,11 @@ pub(crate) fn sync_base<R: worktrees::CommandRunner>(
     onto: &str,
     published: Option<&str>,
     cut: Option<(&str, &str)>,
+    keep_conflict: bool,
 ) -> Result<(Synced, Option<String>), String> {
+    if abort_left_rebase(git, dir)? {
+        return Err(MID_REBASE_NOTE.to_string());
+    }
     // A kill before this one is not the fetch's.
     let _ = net.timed_out();
     if let Err(e) = GitWorktrees::new(net.clone()).fetch(dir, remote) {
@@ -2292,16 +2327,88 @@ pub(crate) fn sync_base<R: worktrees::CommandRunner>(
         .ok_or_else(|| format!("could not find {onto}"))?;
     let branch = git.current_branch(dir).map_err(|e| git_note(&e))?;
     let from = cut.and_then(|(cut_from, below)| own_commits_from(git, dir, &branch, Some(cut_from), Some(below)));
-    let outcome = match &from {
-        Some(from) => git.rebase_onto_from(dir, &at, from),
-        None => git.rebase_onto(dir, &at),
+    let outcome = match (&from, keep_conflict) {
+        (from, true) => git.rebase_onto_keep_conflict(dir, &at, from.as_deref()),
+        (Some(from), false) => git.rebase_onto_from(dir, &at, from),
+        (None, false) => git.rebase_onto(dir, &at),
     };
     let synced = match outcome.map_err(|e| git_note(&e))? {
         worktrees::RebaseOutcome::UpToDate => Synced::UpToDate,
         worktrees::RebaseOutcome::Rebased => Synced::Rebased,
+        worktrees::RebaseOutcome::Conflict { files } if keep_conflict => {
+            return Ok((Synced::Conflict { files }, None));
+        }
         worktrees::RebaseOutcome::Conflict { files } => return Err(sync_conflict_note(onto, &files)),
     };
     Ok((synced, Some(at)))
+}
+
+/// Abort a rebase left in progress in the worktree at `dir`
+/// ([`GitWorktrees::abort_rebase`]), so it is clean again; whether there
+/// was one.
+pub(crate) fn abort_left_rebase<R: worktrees::CommandRunner>(
+    git: &GitWorktrees<R>,
+    dir: &Path,
+) -> Result<bool, String> {
+    git.abort_rebase(dir).map_err(|e| git_note(&e))
+}
+
+/// [`prepare_item_branch`], unless the worktree is in the middle of a
+/// rebase of the item's own branch `branch` (a conflict its catch-up stage
+/// left stopped for the conflict stage): then nothing runs that would
+/// refuse or disturb it, and the cut point is unknown (`None`, the run
+/// keeps its own).
+pub(crate) fn prepare_item_unless_rebasing<R: worktrees::CommandRunner>(
+    git: &GitWorktrees<R>,
+    dir: &Path,
+    branch: &str,
+    from: &str,
+) -> Result<Option<String>, String> {
+    let rebasing = git.rebase_head_name(dir).map_err(|e| git_note(&e))?;
+    if rebasing.as_deref() == Some(format!("refs/heads/{branch}").as_str()) {
+        return Ok(None);
+    }
+    prepare_item_branch(git, dir, branch, from)
+}
+
+/// Whether a `sync_base` job of `run` that ended with `outcome` left a
+/// rebase no stage will resolve: it kept a conflict, but its attempt no
+/// longer runs (`on_attempts`: the run still has the attempts it had when
+/// the job started). A Stop adds no attempt but ends the run; a Stop and
+/// Retry adds one, whose own sync_base waits for the abort
+/// ([`sync_waits_on_jobs`]).
+pub(crate) fn kept_conflict_orphaned(run: &Run, outcome: Option<&str>, on_attempts: bool) -> bool {
+    outcome == Some(::factory::CONFLICT) && !(on_attempts && matches!(run.state, RunState::Running { .. }))
+}
+
+/// Whether `run`, failed (or stopped), may have left a rebase stopped in
+/// its worktree, for the app to abort: it failed at a catch-up stage that
+/// keeps its conflicts ([`Blueprint::conflict_route`]), or at the stage it
+/// hands them to.
+pub(crate) fn may_leave_a_rebase(bp: &Blueprint, run: &Run) -> bool {
+    match &run.state {
+        RunState::Failed { stage, .. } => {
+            bp.conflict_route(stage).is_some() || bp.conflict_source(stage).is_some()
+        }
+        _ => false,
+    }
+}
+
+/// Whether `run` failed (or was stopped) at a conflict stage of `bp`
+/// ([`Blueprint::conflict_source`]): one loaded so may have left its
+/// rebase, should the app have quit before aborting it.
+pub(crate) fn failed_at_conflict_stage(bp: &Blueprint, run: &Run) -> bool {
+    matches!(&run.state, RunState::Failed { stage, .. } if bp.conflict_source(stage).is_some())
+}
+
+/// Whether `run`'s next launch, its current attempt, is a `sync_base`
+/// stage of `bp` that must wait while an app job on its task's worktree
+/// has not returned (`busy`): its rebase never races one (an abort, a
+/// late job of a stopped attempt).
+pub(crate) fn sync_waits_on_jobs(run: &Run, bp: &Blueprint, busy: bool) -> bool {
+    busy && run
+        .current()
+        .is_some_and(|a| foreman_job_of(bp, &a.stage) == Some(ForemanJob::SyncBase))
 }
 
 /// Whether an item's cut point may move from `old` to `new` (R31): only
@@ -2339,7 +2446,8 @@ pub(crate) fn synced_cut<R: worktrees::CommandRunner>(
 ) -> Option<String> {
     match synced {
         Synced::Rebased | Synced::UpToDate => at.filter(|at| cut_moves(git, dir, old, at)),
-        Synced::Published(_) => None,
+        // Not on its base until the rebase finishes.
+        Synced::Published(_) | Synced::Conflict { .. } => None,
     }
 }
 
@@ -4087,7 +4195,11 @@ impl HarnessWorkspace {
             .runs
             .get(run_id)
             .is_some_and(|l| self.factory.restacking.contains(&l.run.task_id));
-        if launches && restacking {
+        // A catch-up stage waits, too, for the app jobs on the worktree.
+        let jobs_busy = self.factory.runs.get(run_id).is_some_and(|l| {
+            sync_waits_on_jobs(&l.run, &l.blueprint, self.factory.worktree_jobs.busy(&l.run.task_id))
+        });
+        if launches && (restacking || jobs_busy) {
             self.factory_queue_run(run_id, false, cx);
         } else if launches && cap_full(&runs, run_id, self.prefs.factory_max_active) {
             self.factory_queue_run(run_id, true, cx);
@@ -4152,10 +4264,12 @@ impl HarnessWorkspace {
             let holding = holding_runs(self.factory.runs.values(), self.task_store.tasks());
             let held = held_agents(&holding);
             let mut runs = self.factory_queue_runs();
-            // A restacking task's runs stay in line until it is done.
-            runs.retain(|(r, _)| {
+            // A restacking task's runs stay in line until it is done; a
+            // catch-up stage, until the app jobs on its worktree return.
+            runs.retain(|(r, bp)| {
+                let busy = self.factory.worktree_jobs.busy(&r.task_id);
                 !(matches!(r.state, RunState::Queued { .. })
-                    && self.factory.restacking.contains(&r.task_id))
+                    && (self.factory.restacking.contains(&r.task_id) || sync_waits_on_jobs(r, bp, busy)))
             });
             let agent_of = |r: &Run, bp: &Blueprint| {
                 kinds.get(&r.task_id).and_then(|k| queued_agent(r, bp, k))
@@ -4184,7 +4298,7 @@ impl HarnessWorkspace {
 
     /// [`Self::apply_factory_step`] past the queue. An item's stage starts
     /// only once the worktree is on the item's branch
-    /// ([`prepare_item_branch`]).
+    /// ([`prepare_item_unless_rebasing`]).
     fn launch_factory_step(
         &mut self,
         run_id: &str,
@@ -4254,7 +4368,9 @@ impl HarnessWorkspace {
                     let link = expect_link(repo_root.as_deref(), &cwd)?;
                     link.guard(|| {
                         let git = GitWorktrees::new(linked(&link));
-                        prepare_item_branch(&git, &cwd, &branch, &from)
+                        // A conflict stage starts mid-rebase, as the
+                        // worktree is.
+                        prepare_item_unless_rebasing(&git, &cwd, &branch, &from)
                             .map(|cut| cut.filter(|c| cut_moves(&git, &cwd, old_cut.as_deref(), c)))
                     })
                 })
@@ -4894,9 +5010,10 @@ impl HarnessWorkspace {
         }
     }
 
-    fn factory_failed(&mut self, run_id: &str, cx: &mut App) {
+    fn factory_failed(&mut self, run_id: &str, cx: &mut Context<Self>) {
         self.save_factory_run(run_id, cx);
         self.factory_chain_hold(run_id, cx);
+        self.factory_abort_left_rebase(run_id, cx);
         let (Some(live), Some((task, _))) =
             (self.factory.runs.get(run_id), self.factory_task(run_id))
         else {
@@ -4919,6 +5036,69 @@ impl HarnessWorkspace {
         };
         self.set_error_note(note);
         self.factory_alert(run_id, crate::notifier::AgentAlert::NeedsAttention);
+    }
+
+    /// Runs loaded failed at a conflict stage ([`Blueprint::conflict_source`])
+    /// leave no rebase behind: the app may have quit before aborting the
+    /// one the stage left. Called once, when the workspace is built.
+    pub(crate) fn factory_abort_rebases_left_on_load(&mut self, cx: &mut Context<Self>) {
+        let ids: Vec<String> = self
+            .factory
+            .runs
+            .values()
+            .filter(|l| l.held() && !l.blueprint_broken)
+            .filter(|l| failed_at_conflict_stage(&l.blueprint, &l.run))
+            .map(|l| l.run.id.clone())
+            .collect();
+        for id in ids {
+            self.factory_abort_rebase(&id, cx);
+        }
+    }
+
+    /// Run `run_id` just failed or was stopped: a conflict stage that did
+    /// (or a catch-up stage refused mid-rebase, [`may_leave_a_rebase`])
+    /// leaves the worktree clean, any rebase it left aborted. A job still
+    /// running there aborts its own on return.
+    fn factory_abort_left_rebase(&mut self, run_id: &str, cx: &mut Context<Self>) {
+        let left = self.factory.runs.get(run_id).is_some_and(|l| {
+            may_leave_a_rebase(&l.blueprint, &l.run) && !self.factory.worktree_jobs.busy(&l.run.task_id)
+        });
+        if left {
+            self.factory_abort_rebase(run_id, cx);
+        }
+    }
+
+    /// Abort a rebase left in progress in `run_id`'s worktree
+    /// ([`abort_left_rebase`]), off the UI thread, through the worktree's
+    /// git link; Restack waits for it.
+    fn factory_abort_rebase(&mut self, run_id: &str, cx: &mut Context<Self>) {
+        let Some(live) = self.factory.runs.get(run_id) else {
+            return;
+        };
+        let cwd = live.cwd.clone();
+        let task_id = live.run.task_id.clone();
+        let repo_root = self.factory_repo_root(run_id);
+        self.factory.worktree_jobs.begin(&task_id);
+        cx.spawn(async move |view, cx| {
+            let dir = cwd.clone();
+            let aborted = cx
+                .background_spawn(async move {
+                    let link = expect_link(repo_root.as_deref(), &dir)?;
+                    link.guard(|| abort_left_rebase(&GitWorktrees::new(linked(&link)), &dir))
+                })
+                .await;
+            match aborted {
+                Ok(true) => log::info!("aborted the rebase left in {}", cwd.display()),
+                Ok(false) => {}
+                Err(e) => log::warn!("could not abort the rebase in {}: {e}", cwd.display()),
+            }
+            view.update(cx, |ws, cx| {
+                ws.factory.worktree_jobs.end(&task_id);
+                cx.notify();
+            })
+            .ok();
+        })
+        .detach();
     }
 
     /// A native notification about `run_id`, pointing at its current tab.
@@ -5264,7 +5444,9 @@ impl HarnessWorkspace {
 
     /// A `sync_base` stage: fetch, then rebase the run's branch onto its
     /// base ([`base_ref`]: the item below's branch, else
-    /// `<remote>/<default>`), off the UI thread. A conflict fails the run
+    /// `<remote>/<default>`), off the UI thread. A conflict, when the run's
+    /// workflow routes one on ([`Blueprint::conflict_route`]), is left
+    /// stopped and ends the stage on that route; otherwise it fails the run
     /// with the files, the rebase aborted.
     fn run_factory_sync_base(&mut self, run_id: &str, window: &mut Window, cx: &mut Context<Self>) {
         let Some(task_branch) = self.factory_member(run_id).map(|m| m.branch.clone()) else {
@@ -5273,6 +5455,11 @@ impl HarnessWorkspace {
         let Some(live) = self.factory.runs.get(run_id) else {
             return;
         };
+        // The run's own copy of the workflow decides, not the built-in.
+        let keep_conflict = matches!(
+            &live.run.state,
+            RunState::Running { stage } if live.blueprint.conflict_route(stage).is_some()
+        );
         let cwd = live.cwd.clone();
         let item = live.run.item;
         let attempts = live.run.attempts.len();
@@ -5299,10 +5486,11 @@ impl HarnessWorkspace {
                         let published = item.is_none().then_some(task_branch.as_str());
                         let cut = sync_cut(item, old_cut.as_deref(), &onto);
                         let net = DeadlineRunner::new().linked(link.clone());
-                        let (synced, at) = sync_base(&git, &net, &cwd, &remote, &onto, published, cut)?;
+                        let (synced, at) =
+                            sync_base(&git, &net, &cwd, &remote, &onto, published, cut, keep_conflict)?;
                         // An item now sits on its base: its new cut point (R29).
                         let cut = item.and_then(|_| synced_cut(&git, &cwd, old_cut.as_deref(), &synced, at));
-                        Ok((synced.outputs(&onto), cut))
+                        Ok((synced.outputs(&onto), synced.outcome(), cut))
                     })
                 })
                 .await;
@@ -5312,12 +5500,24 @@ impl HarnessWorkspace {
                 cx.notify();
                 // The branch moved whatever became of the stage: its cut
                 // point is kept (R29, R31).
-                if let Ok((_, Some(cut))) = &result {
+                if let Ok((_, _, Some(cut))) = &result {
                     ws.factory_keep_cut(&run_id, read_cut.as_deref(), cut, cx);
                 }
-                if ws.factory_on_attempts(&run_id, attempts) {
-                    let result = result.map(|(outputs, _)| outputs);
-                    ws.finish_factory_job(&run_id, None, result, window, cx);
+                let outcome = result.as_ref().ok().and_then(|(_, outcome, _)| *outcome);
+                // Stopped while the job ran (its Stop skipped the cleanup,
+                // the job being busy): the conflict it left stopped is no
+                // stage's to resolve.
+                let on_attempts = ws.factory_on_attempts(&run_id, attempts);
+                if ws
+                    .factory
+                    .runs
+                    .get(&run_id)
+                    .is_some_and(|l| kept_conflict_orphaned(&l.run, outcome, on_attempts))
+                {
+                    ws.factory_abort_rebase(&run_id, cx);
+                } else if on_attempts {
+                    let result = result.map(|(outputs, _, _)| outputs);
+                    ws.finish_factory_job(&run_id, outcome, result, window, cx);
                 }
             })
             .ok();
@@ -6583,6 +6783,7 @@ impl HarnessWorkspace {
             .filter(|r| r.is_active())
             .filter_map(|r| r.current().and_then(|a| a.tab_id))
             .collect();
+        let active: Vec<String> = items.iter().filter(|r| r.is_active()).map(|r| r.id.clone()).collect();
         let now = super::now_stamp();
         if !idea_run.stop_idea(&mut items, &bp, &now) {
             return;
@@ -6599,6 +6800,10 @@ impl HarnessWorkspace {
         // The items first: a stopped idea whose items were not saved yet
         // is repaired on load ([`repair_stopped_chain`]).
         self.factory_put_chain_items(items, cx);
+        // An item stopped at its conflict stage leaves no rebase behind.
+        for id in &active {
+            self.factory_abort_left_rebase(id, cx);
+        }
         if let Some(live) = self.factory.runs.get_mut(idea) {
             live.run = idea_run;
         }
@@ -6821,7 +7026,7 @@ mod tests {
         let synced = link.guard(|| {
             let git = GitWorktrees::new(linked(&link));
             let net = DeadlineRunner::new().linked(link.clone());
-            sync_base(&git, &net, &f.wt, "origin", "origin/main", None, None)
+            sync_base(&git, &net, &f.wt, "origin", "origin/main", None, None, false)
         });
         assert!(synced.is_ok(), "{synced:?}");
         f.redirect();
@@ -6830,14 +7035,14 @@ mod tests {
         let rebased = link.guard(|| {
             let git = GitWorktrees::new(linked(&link));
             let net = DeadlineRunner::new().linked(link.clone());
-            sync_base(&git, &net, &f.wt, "origin", "origin/main", None, None)
+            sync_base(&git, &net, &f.wt, "origin", "origin/main", None, None, false)
         });
         assert_eq!(rebased.map(|_| ()), Err(note));
         // A link changed while a job runs: each command is refused even
         // past the job's first check.
         let git = GitWorktrees::new(linked(&link));
         let net = DeadlineRunner::new().linked(link.clone());
-        assert!(sync_base(&git, &net, &f.wt, "origin", "origin/main", None, None).is_err());
+        assert!(sync_base(&git, &net, &f.wt, "origin", "origin/main", None, None, false).is_err());
         let refused = restack(&git, &net, &GhCli::with_runner(net.clone()), &f.wt, "feat", &[]);
         assert!(refused.is_err());
         assert!(!f.marker.exists(), "a planted hook ran");
@@ -9792,13 +9997,13 @@ mod tests {
         git_in(repo, &["switch", "-qc", "feat/x"]);
         commit_file(repo, "b", "1", "work");
         // Up to date with origin/main: nothing to do.
-        assert_eq!(sync_base(&git, &net(), repo, "origin", "origin/main", None, None).map(|(s, _)| s), Ok(Synced::UpToDate));
+        assert_eq!(sync_base(&git, &net(), repo, "origin", "origin/main", None, None, false).map(|(s, _)| s), Ok(Synced::UpToDate));
         // main moves on elsewhere: the branch is rebased onto it.
         git_in(repo, &["switch", "-q", "main"]);
         commit_file(repo, "c", "1", "elsewhere");
         git_in(repo, &["push", "-q", "origin", "main"]);
         git_in(repo, &["switch", "-q", "feat/x"]);
-        assert_eq!(sync_base(&git, &net(), repo, "origin", "origin/main", None, None).map(|(s, _)| s), Ok(Synced::Rebased));
+        assert_eq!(sync_base(&git, &net(), repo, "origin", "origin/main", None, None, false).map(|(s, _)| s), Ok(Synced::Rebased));
         assert!(is_ancestor(repo, "origin/main", "feat/x"));
         // main changes the line the branch changed: a conflict.
         commit_file(repo, "a", "branch", "branch side");
@@ -9809,7 +10014,7 @@ mod tests {
         git_in(repo, &["switch", "-q", "feat/x"]);
         let head = git_in(repo, &["rev-parse", "HEAD"]);
         assert_eq!(
-            sync_base(&git, &net(), repo, "origin", "origin/main", None, None).map(|(s, _)| s),
+            sync_base(&git, &net(), repo, "origin", "origin/main", None, None, false).map(|(s, _)| s),
             Err("the branch conflicts with origin/main: a; resolve it and Retry".to_string())
         );
         // The rebase was aborted: same branch and commit, a clean tree.
@@ -9824,6 +10029,300 @@ mod tests {
         );
     }
 
+    /// A run of `bp` at its `sync_base` stage.
+    fn run_at_sync_base(bp: &Blueprint) -> Run {
+        let (mut run, _) = Run::start("r1", "t1", "Add CSV export", bp, BTreeMap::new(), "1");
+        run.current_mut().unwrap().stage = "sync_base".into();
+        run.state = RunState::Running {
+            stage: "sync_base".into(),
+        };
+        run
+    }
+
+    /// A repository on branch `feat/x` with a bare `origin`, whose `main`
+    /// changed file `a` as the branch did: catching up conflicts.
+    fn conflicting_repo() -> (tempfile::TempDir, tempfile::TempDir) {
+        let dir = temp_repo();
+        let repo = dir.path();
+        let remote = tempfile::tempdir().unwrap();
+        git_in(remote.path(), &["init", "-q", "--bare", "-b", "main"]);
+        let url = remote.path().to_string_lossy().to_string();
+        git_in(repo, &["remote", "add", "origin", &url]);
+        git_in(repo, &["push", "-q", "origin", "main"]);
+        git_in(repo, &["switch", "-qc", "feat/x"]);
+        commit_file(repo, "a", "branch", "branch side");
+        git_in(repo, &["switch", "-q", "main"]);
+        commit_file(repo, "a", "main", "main side");
+        git_in(repo, &["push", "-q", "origin", "main"]);
+        git_in(repo, &["switch", "-q", "feat/x"]);
+        (dir, remote)
+    }
+
+    #[test]
+    fn a_conflict_routes_to_resolve_conflicts_with_the_rebase_stopped() {
+        let (dir, _remote) = conflicting_repo();
+        let repo = dir.path();
+        let git = GitWorktrees::new(NoPromptRunner);
+        // The run's own copy of the workflow hands sync_base's conflicts on.
+        let bp = ready_pr();
+        assert_eq!(bp.conflict_route("sync_base"), Some("resolve_conflicts"));
+        assert_eq!(bp.conflict_source("resolve_conflicts"), Some("sync_base"));
+        assert_eq!(bp.conflict_source("implement"), None);
+        assert_eq!(bp.conflict_route("implement"), None);
+        let keep = bp.conflict_route("sync_base").is_some();
+        let (synced, at) = sync_base(&git, &net(), repo, "origin", "origin/main", None, None, keep).unwrap();
+        assert_eq!(synced, Synced::Conflict { files: vec!["a".to_string()] });
+        assert_eq!(synced.outcome(), Some(::factory::CONFLICT));
+        // Left stopped, the conflict in the file; no new cut point yet.
+        assert!(git.rebase_in_progress(repo).unwrap());
+        assert!(std::fs::read_to_string(repo.join("a")).unwrap().contains("<<<<<<<"));
+        assert_eq!(at, None);
+        assert_eq!(synced_cut(&git, repo, None, &synced, at), None);
+        let outputs = synced.outputs("origin/main");
+        assert_eq!(
+            outputs,
+            BTreeMap::from([
+                ("base".to_string(), serde_json::json!("origin/main")),
+                ("files".to_string(), serde_json::json!(["a"])),
+                ("rebase_in_progress".to_string(), serde_json::json!(true)),
+            ])
+        );
+        // The run goes to resolve_conflicts, whose input carries them.
+        let mut run = run_at_sync_base(&bp);
+        let step = run.foreman_done(&bp, synced.outcome(), outputs, "2");
+        assert!(matches!(&step, Step::Start { stage, .. } if stage == "resolve_conflicts"), "{step:?}");
+        assert_eq!(
+            run.current().unwrap().inputs["sync_base"],
+            "base: origin/main\nfiles: [\n  \"a\"\n]\nrebase_in_progress: true"
+        );
+        // Its stage starts as the worktree is, mid-rebase of the item's own
+        // branch: nothing prepares it. Another item's prep runs, and is
+        // refused without disturbing the rebase.
+        assert_eq!(prepare_item_unless_rebasing(&git, repo, "feat/x", "main"), Ok(None));
+        assert!(git.rebase_in_progress(repo).unwrap());
+        assert!(prepare_item_unless_rebasing(&git, repo, "feat/y", "main").is_err());
+        assert!(git.rebase_in_progress(repo).unwrap());
+        assert_eq!(git.rebase_head_name(repo).unwrap().as_deref(), Some("refs/heads/feat/x"));
+    }
+
+    #[test]
+    fn after_resolve_conflicts_sync_base_finds_it_up_to_date() {
+        let (dir, _remote) = stacked_repo();
+        let repo = dir.path();
+        let cuts = stack_cuts(repo);
+        let git = GitWorktrees::new(NoPromptRunner);
+        // Item 1 rewrites `x` again, which item 2 changed too.
+        git_in(repo, &["switch", "-q", "feat/big-1"]);
+        commit_file(repo, "x", "1b", "item 1 again");
+        let one = branch_tip(repo, "feat/big-1");
+        git_in(repo, &["switch", "-q", "feat/big-2"]);
+        let cut = Some((cuts[&2].as_str(), "feat/big-1"));
+        let (synced, _) = sync_base(&git, &net(), repo, "origin", "feat/big-1", None, cut, true).unwrap();
+        assert_eq!(synced, Synced::Conflict { files: vec!["x".to_string()] });
+        // The agent resolves it and finishes the rebase.
+        std::fs::write(repo.join("x"), "2").unwrap();
+        git_in(repo, &["add", "x"]);
+        git_in(repo, &["-c", "core.editor=true", "rebase", "--continue"]);
+        // sync_base again: up to date, on to create_pr.
+        let (synced, at) = sync_base(&git, &net(), repo, "origin", "feat/big-1", None, cut, true).unwrap();
+        assert_eq!(synced, Synced::UpToDate);
+        assert_eq!(synced.outcome(), None);
+        assert_eq!(at.as_deref(), Some(one.as_str()));
+        assert_eq!(git.current_branch(repo).unwrap(), "feat/big-2");
+        assert_eq!(git_in(repo, &["rev-list", "--count", "feat/big-1..feat/big-2"]), "1");
+        // The item's cut point is now the base it sits on (R29).
+        assert_eq!(synced_cut(&git, repo, Some(&cuts[&2]), &synced, at), Some(one));
+        let bp = ready_pr();
+        let mut run = run_at_sync_base(&bp);
+        let step = run.foreman_done(&bp, synced.outcome(), synced.outputs("feat/big-1"), "2");
+        assert!(matches!(&step, Step::Foreman { stage } if stage == "create_pr"), "{step:?}");
+    }
+
+    /// Review Focus 5: a copy of the workflow made before the conflict
+    /// route keeps today's abort and fail.
+    #[test]
+    fn a_workflow_without_a_conflict_route_still_aborts() {
+        let (dir, _remote) = conflicting_repo();
+        let repo = dir.path();
+        let git = GitWorktrees::new(NoPromptRunner);
+        let mut bp = ready_pr();
+        bp.stages.remove("resolve_conflicts");
+        bp.stages.get_mut("sync_base").unwrap().to.truncate(1);
+        assert_eq!(bp.conflict_route("sync_base"), None);
+        let head = git_in(repo, &["rev-parse", "HEAD"]);
+        let keep = bp.conflict_route("sync_base").is_some();
+        assert_eq!(
+            sync_base(&git, &net(), repo, "origin", "origin/main", None, None, keep).map(|(s, _)| s),
+            Err("the branch conflicts with origin/main: a; resolve it and Retry".to_string())
+        );
+        assert!(!git.rebase_in_progress(repo).unwrap());
+        assert!(git.is_clean(repo).unwrap());
+        assert_eq!(git.current_branch(repo).unwrap(), "feat/x");
+        assert_eq!(git_in(repo, &["rev-parse", "HEAD"]), head);
+        // Its failure leaves nothing for the app to abort.
+        let mut run = run_at_sync_base(&bp);
+        run.foreman_failed("the branch conflicts", "2");
+        assert!(!may_leave_a_rebase(&bp, &run));
+    }
+
+    #[test]
+    fn a_failed_resolve_leaves_no_rebase_in_progress() {
+        use super::super::factory_link::tests::{Fixture, git};
+        // A task worktree, linked, whose branch conflicts with origin/main.
+        let f = Fixture::new();
+        for (k, v) in [("user.name", "t"), ("user.email", "t@t"), ("commit.gpgsign", "false")] {
+            git(&f.repo, &["config", k, v]);
+        }
+        std::fs::write(f.wt.join("a"), "branch").unwrap();
+        git(&f.wt, &["add", "a"]);
+        git(&f.wt, &["commit", "-qm", "branch side"]);
+        std::fs::write(f.repo.join("a"), "main").unwrap();
+        git(&f.repo, &["add", "a"]);
+        git(&f.repo, &["commit", "-qm", "main side"]);
+        git(&f.repo, &["push", "-q", "origin", "main"]);
+        let head = git(&f.wt, &["rev-parse", "HEAD"]);
+        let link = std::sync::Arc::new(f.link());
+        let wt = GitWorktrees::new(linked(&link));
+        let net = DeadlineRunner::new().linked(link.clone());
+        let bp = ready_pr();
+        let sync = || link.guard(|| sync_base(&wt, &net, &f.wt, "origin", "origin/main", None, None, true));
+        let (synced, _) = sync().unwrap();
+        assert!(wt.rebase_in_progress(&f.wt).unwrap());
+        let mut run = run_at_sync_base(&bp);
+        run.foreman_done(&bp, synced.outcome(), synced.outputs("origin/main"), "2");
+        // The agent gives up without aborting the rebase.
+        run.apply_result(&bp, ::factory::StageResult::Fail { reason: "stuck".into() }, "3");
+        assert!(matches!(&run.state, RunState::Failed { stage, .. } if stage == "resolve_conflicts"));
+        assert!(may_leave_a_rebase(&bp, &run));
+        // The app aborts it: the branch is back where it was, clean.
+        assert_eq!(link.guard(|| abort_left_rebase(&wt, &f.wt)), Ok(true));
+        assert!(!wt.rebase_in_progress(&f.wt).unwrap());
+        assert!(wt.is_clean(&f.wt).unwrap());
+        assert_eq!(wt.current_branch(&f.wt).unwrap(), "feat");
+        assert_eq!(git(&f.wt, &["rev-parse", "HEAD"]), head);
+        // Nothing left: nothing to abort.
+        assert_eq!(link.guard(|| abort_left_rebase(&wt, &f.wt)), Ok(false));
+        // An agent that wrote Done but left the rebase stopped: sync_base
+        // aborts it and fails, rather than take the stopped rebase's HEAD
+        // for an up-to-date branch.
+        assert!(sync().is_ok());
+        assert_eq!(sync().map(|(s, _)| s), Err(MID_REBASE_NOTE.to_string()));
+        assert!(!wt.rebase_in_progress(&f.wt).unwrap());
+        assert_eq!(git(&f.wt, &["rev-parse", "HEAD"]), head);
+        // A third conflict in a row fails resolve_conflicts at its round
+        // limit before any agent starts, the rebase still stopped.
+        let mut run = run_at_sync_base(&bp);
+        for _ in 0..2 {
+            run.foreman_done(&bp, Some(::factory::CONFLICT), BTreeMap::new(), "2");
+            let outputs = ["summary", "checks"].map(|k| (k.to_string(), serde_json::json!("ok"))).into();
+            run.apply_result(&bp, ::factory::StageResult::Done { next: None, outputs }, "3");
+            assert!(matches!(&run.state, RunState::Running { stage } if stage == "sync_base"), "{:?}", run.state);
+        }
+        assert_eq!(run.foreman_done(&bp, Some(::factory::CONFLICT), BTreeMap::new(), "4"), Step::Fail);
+        assert!(matches!(&run.state, RunState::Failed { stage, .. } if stage == "resolve_conflicts"), "{:?}", run.state);
+        assert!(may_leave_a_rebase(&bp, &run));
+        assert!(failed_at_conflict_stage(&bp, &run));
+        // Stopped while its sync_base job ran: the Stop adds no attempt,
+        // so the job's late conflict is the app's to abort, not a stage's.
+        let conflict = Some(::factory::CONFLICT);
+        let mut run = run_at_sync_base(&bp);
+        let attempts = run.attempts.len();
+        assert!(!kept_conflict_orphaned(&run, conflict, true));
+        run.stop(&bp, "2");
+        assert_eq!(run.attempts.len(), attempts);
+        assert!(kept_conflict_orphaned(&run, conflict, true));
+        assert!(!kept_conflict_orphaned(&run, None, true));
+        // Stopped and retried while it ran: a new sync_base attempt runs,
+        // and the old job's conflict is still aborted. The new attempt's
+        // sync_base waits until the abort returns.
+        run.retry(&bp, None, "3");
+        assert!(matches!(&run.state, RunState::Running { stage } if stage == "sync_base"));
+        assert!(kept_conflict_orphaned(&run, conflict, false));
+        assert!(sync_waits_on_jobs(&run, &bp, true));
+        assert!(!sync_waits_on_jobs(&run, &bp, false));
+        let (other, _) = Run::start("r2", "t1", "x", &bp, BTreeMap::new(), "1");
+        assert!(!sync_waits_on_jobs(&other, &bp, true));
+        // A failure at the catch-up stage that keeps its conflicts may
+        // have left one too (an item's branch refused mid-rebase); one at
+        // any other stage cannot.
+        let mut run = run_at_sync_base(&bp);
+        run.foreman_failed("the worktree has changes", "2");
+        assert!(may_leave_a_rebase(&bp, &run));
+        assert!(!failed_at_conflict_stage(&bp, &run));
+        let (mut run, _) = Run::start("r1", "t1", "x", &bp, BTreeMap::new(), "1");
+        run.foreman_failed("no", "2");
+        assert!(!may_leave_a_rebase(&bp, &run));
+    }
+
+    /// R24: Retry after a failed resolve_conflicts meets the conflict
+    /// again, at sync_base, so the conflict stage starts on a real one.
+    #[test]
+    fn retry_after_a_failed_resolve_conflicts_starts_on_a_fresh_conflict() {
+        let dir = temp_repo();
+        let repo = dir.path();
+        let remote = tempfile::tempdir().unwrap();
+        git_in(remote.path(), &["init", "-q", "--bare", "-b", "main"]);
+        let url = remote.path().to_string_lossy().to_string();
+        git_in(repo, &["remote", "add", "origin", &url]);
+        commit_file(repo, "b", "1", "b");
+        git_in(repo, &["push", "-q", "origin", "main"]);
+        // The branch changes `a` and `b` in one commit; main changes `a`.
+        git_in(repo, &["switch", "-qc", "feat/x"]);
+        std::fs::write(repo.join("b"), "branch").unwrap();
+        git_in(repo, &["add", "b"]);
+        commit_file(repo, "a", "branch", "branch a and b");
+        git_in(repo, &["switch", "-q", "main"]);
+        commit_file(repo, "a", "main", "main a");
+        git_in(repo, &["push", "-q", "origin", "main"]);
+        git_in(repo, &["switch", "-q", "feat/x"]);
+        let git = GitWorktrees::new(NoPromptRunner);
+        let bp = ready_pr();
+        let sync = || sync_base(&git, &net(), repo, "origin", "origin/main", None, None, true).unwrap().0;
+        let synced = sync();
+        assert_eq!(synced, Synced::Conflict { files: vec!["a".to_string()] });
+        let mut run = run_at_sync_base(&bp);
+        run.foreman_done(&bp, synced.outcome(), synced.outputs("origin/main"), "2");
+        // The agent fails; the app aborts the rebase it left.
+        run.apply_result(&bp, ::factory::StageResult::Fail { reason: "stuck".into() }, "3");
+        assert!(may_leave_a_rebase(&bp, &run));
+        assert_eq!(abort_left_rebase(&git, repo), Ok(true));
+        // main moves on meanwhile, changing `b` too.
+        git_in(repo, &["switch", "-q", "main"]);
+        commit_file(repo, "b", "main", "main b");
+        git_in(repo, &["push", "-q", "origin", "main"]);
+        git_in(repo, &["switch", "-q", "feat/x"]);
+        // Retry: sync_base again, which conflicts again on today's base.
+        let step = run.retry(&bp, Some("keep main's wording"), "4");
+        assert_eq!(step, Step::Foreman { stage: "sync_base".into() });
+        let synced = sync();
+        assert_eq!(synced, Synced::Conflict { files: vec!["a".to_string(), "b".to_string()] });
+        let step = run.foreman_done(&bp, synced.outcome(), synced.outputs("origin/main"), "5");
+        assert_eq!(step, Step::Start { stage: "resolve_conflicts".into(), attempt: 2 });
+        // A fresh input, from the new sync_base attempt; the rebase really
+        // stopped; the note along.
+        assert_eq!(run.attempts.iter().filter(|a| a.stage == "sync_base").count(), 2);
+        let cur = run.current().unwrap();
+        assert_eq!(
+            cur.inputs["sync_base"],
+            "base: origin/main\nfiles: [\n  \"a\",\n  \"b\"\n]\nrebase_in_progress: true"
+        );
+        assert_eq!(cur.inputs["note"], "keep main's wording");
+        assert!(git.rebase_in_progress(repo).unwrap());
+        assert_eq!(prepare_item_unless_rebasing(&git, repo, "feat/x", "main"), Ok(None));
+        // The agent resolves both files and finishes the rebase.
+        for f in ["a", "b"] {
+            std::fs::write(repo.join(f), "both").unwrap();
+        }
+        git_in(repo, &["add", "a", "b"]);
+        git_in(repo, &["-c", "core.editor=true", "rebase", "--continue"]);
+        run.apply_result(&bp, ::factory::StageResult::Done {
+            next: None,
+            outputs: ["summary", "checks"].map(|k| (k.to_string(), serde_json::json!("ok"))).into(),
+        }, "6");
+        assert!(matches!(&run.state, RunState::Running { stage } if stage == "sync_base"));
+        assert_eq!(sync(), Synced::UpToDate);
+    }
+
     #[test]
     fn sync_base_fetch_past_its_deadline_fails_the_job() {
         let dir = temp_repo();
@@ -9835,7 +10334,7 @@ mod tests {
         let net = DeadlineRunner::with_command(Duration::from_secs(1), |_, _| hanging_command());
         let started = Instant::now();
         assert_eq!(
-            sync_base(&git, &net, repo, "origin", "origin/main", None, None).map(|(s, _)| s),
+            sync_base(&git, &net, repo, "origin", "origin/main", None, None, false).map(|(s, _)| s),
             Err("the fetch did not finish within 1 s".to_string())
         );
         assert!(started.elapsed() < Duration::from_secs(30), "{:?}", started.elapsed());
@@ -9880,7 +10379,7 @@ mod tests {
         git_in(repo, &["push", "-q", "origin", "main"]);
         git_in(repo, &["switch", "-q", "feat/x"]);
         let head = git_in(repo, &["rev-parse", "HEAD"]);
-        let synced = sync_base(&git, &net(), repo, "origin", "origin/main", Some("feat/x"), None).map(|(s, _)| s);
+        let synced = sync_base(&git, &net(), repo, "origin", "origin/main", Some("feat/x"), None, false).map(|(s, _)| s);
         assert_eq!(synced, Ok(Synced::Published("origin".into())));
         // Its published commits are not rewritten.
         assert_eq!(git_in(repo, &["rev-parse", "HEAD"]), head);
@@ -9897,12 +10396,12 @@ mod tests {
         git_in(repo, &["switch", "-qc", "feat/y"]);
         git_in(repo, &["reset", "-q", "--hard", &head]);
         assert_eq!(
-            sync_base(&git, &net(), repo, "origin", "origin/main", Some("feat/y"), None).map(|(s, _)| s),
+            sync_base(&git, &net(), repo, "origin", "origin/main", Some("feat/y"), None, false).map(|(s, _)| s),
             Ok(Synced::Rebased)
         );
         // ... and an item's branch always does, pushed or not.
         git_in(repo, &["switch", "-q", "feat/x"]);
-        assert_eq!(sync_base(&git, &net(), repo, "origin", "origin/main", None, None).map(|(s, _)| s), Ok(Synced::Rebased));
+        assert_eq!(sync_base(&git, &net(), repo, "origin", "origin/main", None, None, false).map(|(s, _)| s), Ok(Synced::Rebased));
     }
 
     /// A forge for Restack: the PRs in `merged` read as merged (with the
@@ -11035,7 +11534,7 @@ mod tests {
         let repo = dir.path();
         let git = GitWorktrees::new(NoPromptRunner);
         let (synced, _) =
-            sync_base(&git, &net(), repo, "origin", "feat/big-2", None, Some((&cuts[&3], "feat/big-2"))).unwrap();
+            sync_base(&git, &net(), repo, "origin", "feat/big-2", None, Some((&cuts[&3], "feat/big-2")), false).unwrap();
         assert_eq!(synced, Synced::Rebased);
         assert!(is_ancestor(repo, "feat/big-2", "feat/big-3"));
         assert_eq!(git_in(repo, &["rev-list", "--count", "feat/big-2..feat/big-3"]), "3");
@@ -11242,7 +11741,7 @@ mod tests {
         let (dir, _remote, cuts) = stack_with_item_2_amended();
         let repo = dir.path();
         let (synced, at) =
-            sync_base(&git, &net(), repo, "origin", "feat/big-2", None, Some((&cuts[&3], "feat/big-2"))).unwrap();
+            sync_base(&git, &net(), repo, "origin", "feat/big-2", None, Some((&cuts[&3], "feat/big-2")), false).unwrap();
         assert_eq!(synced, Synced::Rebased);
         let two = branch_tip(repo, "feat/big-2");
         assert_eq!(at.as_deref(), Some(two.as_str()));
@@ -11253,14 +11752,14 @@ mod tests {
         let (dir, _remote, cuts) = stack_with_item_3_moved_by_hand_and_item_2_amended();
         let repo = dir.path();
         let (synced, _) =
-            sync_base(&git, &net(), repo, "origin", "feat/big-2", None, Some((&cuts[&3], "feat/big-2"))).unwrap();
+            sync_base(&git, &net(), repo, "origin", "feat/big-2", None, Some((&cuts[&3], "feat/big-2")), false).unwrap();
         assert_eq!(synced, Synced::Rebased);
         assert_eq!(git_in(repo, &["rev-list", "--count", "feat/big-2..feat/big-3"]), "1");
         assert!(git_in(repo, &["ls-tree", "--name-only", "feat/big-3"]).lines().all(|f| f != "h"), "h came back");
         // Up to date: the commit it sits on, unless that is older than its
         // cut point.
         let three = branch_tip(repo, "feat/big-3");
-        let (synced, at) = sync_base(&git, &net(), repo, "origin", "feat/big-2", None, None).unwrap();
+        let (synced, at) = sync_base(&git, &net(), repo, "origin", "feat/big-2", None, None, false).unwrap();
         assert_eq!(synced, Synced::UpToDate);
         let two = branch_tip(repo, "feat/big-2");
         assert_eq!(synced_cut(&git, repo, Some(&two), &synced, at.clone()), Some(two.clone()));

@@ -3,8 +3,9 @@
 
 use crate::blueprint::{
     field_line, is_field_name, is_plain_stage_name, job_routes_ok, problem_empty_key,
-    problem_max_rounds, problem_takes_one_route, problem_watch_ci_routes, split_problem, Blueprint,
-    BlueprintError, ForemanJob, Permissions, Route, Stage, END,
+    problem_max_rounds, problem_takes_one_route, problem_watch_ci_routes, split_problem,
+    sync_base_routes_problem, Blueprint, BlueprintError, ForemanJob, Permissions, Route, Stage,
+    END,
 };
 
 const CLAUDE_EFFORTS: [&str; 5] = ["low", "medium", "high", "xhigh", "max"];
@@ -409,8 +410,15 @@ pub fn problems(bp: &Blueprint, other_names: &[&str], folder: Option<&str>) -> P
                     }
                 }
                 // `Deliver` is not written, so the loader lets it branch.
-                job @ (ForemanJob::OpenPr | ForemanJob::SyncBase) if !job_routes_ok(job, &s.to) => {
+                job @ ForemanJob::OpenPr if !job_routes_ok(job, &s.to) => {
                     err(bad(problem_takes_one_route(job)))
+                }
+                ForemanJob::SyncBase => {
+                    let target =
+                        |t: &str| bp.stage(t).map(|t| (!bp.is_foreman(t), t.to.as_slice()));
+                    if let Some(p) = sync_base_routes_problem(key, &s.to, target) {
+                        err(bad(p))
+                    }
                 }
                 _ => {}
             }
@@ -1150,6 +1158,47 @@ mod tests {
         set_permissions(&mut bp, Permissions::Unattended);
         assert_eq!(reparses(&bp).permissions, Permissions::Unattended);
         assert!(problems(&bp, &[], None).errors.is_empty());
+    }
+
+    #[test]
+    fn sync_base_conflict_routes_are_checked_as_the_loader_does() {
+        type Edit = fn(&mut Blueprint);
+        let cases: Vec<(Edit, &str)> = vec![
+            // A conditional route alone.
+            (
+                |b| b.stages.get_mut("sync_base").unwrap().to.retain(|r| r.when.is_some()),
+                "sync_base needs a route without a \"when\"",
+            ),
+            // To a foreman stage.
+            (
+                |b| b.stages.get_mut("sync_base").unwrap().to[1].stage = "create_pr".into(),
+                "the conflict route goes to \u{2018}create_pr\u{2019}, which must be an agent stage whose only route is back to \u{2018}sync_base\u{2019}",
+            ),
+            // To an agent stage that goes on elsewhere.
+            (
+                |b| b.stages.get_mut("resolve_conflicts").unwrap().to[0].stage = "create_pr".into(),
+                "the conflict route goes to \u{2018}resolve_conflicts\u{2019}, which must be an agent stage whose only route is back to \u{2018}sync_base\u{2019}",
+            ),
+            (
+                |b| {
+                    b.stages.get_mut("resolve_conflicts").unwrap().to.push(Route {
+                        stage: "create_pr".into(),
+                        when: None,
+                    })
+                },
+                "the conflict route goes to \u{2018}resolve_conflicts\u{2019}, which must be an agent stage whose only route is back to \u{2018}sync_base\u{2019}",
+            ),
+        ];
+        for (edit, text) in cases {
+            let mut bp = Blueprint::builtin_named("Request to Ready PR").unwrap();
+            edit(&mut bp);
+            let p = problems(&bp, &[], None);
+            assert_eq!(p.errors.len(), 1, "{p:?}");
+            assert_eq!(p.errors[0].stage.as_deref(), Some("sync_base"));
+            assert!(p.errors[0].text.ends_with(text), "{}", p.errors[0].text);
+            let loader = Blueprint::parse(&bp.to_yaml(), &no_files).unwrap_err();
+            assert_eq!(p.errors[0].text, loader.to_string());
+        }
     }
 
     #[test]

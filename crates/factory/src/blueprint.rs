@@ -329,14 +329,49 @@ pub(crate) fn problem_takes_one_route(job: ForemanJob) -> String {
 }
 
 /// Whether a stage that does `job` has routes the job allows, where it
-/// takes one: one route, or for `SyncBase` also a plain route plus one
-/// with a `when` (its conflict route). `Deliver` may branch, as old workflows did.
+/// takes one: one route. `SyncBase`'s are checked whole by
+/// [`sync_base_routes_problem`]. `Deliver` may branch, as old workflows did.
 pub(crate) fn job_routes_ok(job: ForemanJob, to: &[Route]) -> bool {
     match job {
-        ForemanJob::SyncBase => {
-            to.len() <= 1 || (to.len() == 2 && to.iter().filter(|r| r.when.is_none()).count() == 1)
-        }
+        ForemanJob::SyncBase => true,
         _ => to.len() <= 1,
+    }
+}
+
+pub(crate) fn problem_sync_base_plain_route() -> String {
+    "sync_base needs a route without a \"when\"".to_string()
+}
+
+pub(crate) fn problem_conflict_target(sync_base: &str, target: &str) -> String {
+    format!(
+        "the conflict route goes to \u{2018}{target}\u{2019}, which must be an agent stage whose only route is back to \u{2018}{sync_base}\u{2019}"
+    )
+}
+
+/// What is wrong with the routes `to` of `sync_base` stage `name`, if
+/// anything: the checks in order, shared by the loader and the editor so
+/// their messages cannot drift. It takes one plain route, and at most one
+/// with a `when`, its conflict route. That one must go to an agent stage
+/// whose only route leads back to `name`, so the rebase it starts with
+/// stopped is finished by the catch-up stage again. `target(t)`: whether
+/// stage `t` is an agent stage, and its routes; `None` for no such stage.
+pub(crate) fn sync_base_routes_problem<'a>(
+    name: &str,
+    to: &[Route],
+    target: impl Fn(&str) -> Option<(bool, &'a [Route])>,
+) -> Option<String> {
+    let plain = to.iter().filter(|r| r.when.is_none()).count();
+    if to.len() > 2 || plain > 1 || to.len() - plain > 1 {
+        return Some(problem_takes_one_route(ForemanJob::SyncBase));
+    }
+    if !to.is_empty() && plain == 0 {
+        return Some(problem_sync_base_plain_route());
+    }
+    let conflict = to.iter().find(|r| r.when.is_some())?;
+    let back = |routes: &[Route]| routes.len() == 1 && routes[0].stage == name;
+    match target(&conflict.stage) {
+        Some((true, routes)) if back(routes) => None,
+        _ => Some(problem_conflict_target(name, &conflict.stage)),
     }
 }
 
@@ -560,6 +595,22 @@ impl Blueprint {
                 },
             );
         }
+        for (name, s) in &stages {
+            if s.does != Some(ForemanJob::SyncBase) {
+                continue;
+            }
+            let target = |t: &str| {
+                stages
+                    .get(t)
+                    .map(|t| (t.worker != raw.worker, t.to.as_slice()))
+            };
+            if let Some(problem) = sync_base_routes_problem(name, &s.to, target) {
+                return Err(BlueprintError::BadStageKey {
+                    stage: name.clone(),
+                    problem,
+                });
+            }
+        }
         Ok(Blueprint {
             name: raw.name,
             worker: raw.worker,
@@ -697,6 +748,33 @@ impl Blueprint {
 
     pub fn stage(&self, name: &str) -> Option<&Stage> {
         self.stages.get(name)
+    }
+
+    /// The stage that catch-up stage `stage` hands a conflict to: its route
+    /// with a `when`, the one [`crate::Run::foreman_done`] takes for the
+    /// conflict outcome. `None` for any other stage, or a catch-up stage
+    /// without the route (a copy made before it), whose conflicts are
+    /// aborted and fail the run.
+    pub fn conflict_route(&self, stage: &str) -> Option<&str> {
+        let stage = self
+            .stage(stage)
+            .filter(|s| s.does == Some(ForemanJob::SyncBase))?;
+        stage
+            .to
+            .iter()
+            .find(|r| r.when.as_deref() == Some(CONFLICT))
+            .or_else(|| stage.to.iter().find(|r| r.when.is_some()))
+            .map(|r| r.stage.as_str())
+    }
+
+    /// The catch-up stage whose conflicts go to `stage`
+    /// ([`Self::conflict_route`]), if any: `stage` then starts with a
+    /// rebase stopped in the worktree.
+    pub fn conflict_source(&self, stage: &str) -> Option<&str> {
+        self.stages
+            .keys()
+            .map(String::as_str)
+            .find(|s| self.conflict_route(s) == Some(stage))
     }
 
     /// True when the stage is run by the blueprint's own (foreman) worker.
@@ -1490,9 +1568,40 @@ mod tests {
         // A second conditional route, or two plain ones, is refused.
         let two = "      does: sync_base\n      to:\n        - { stage: end }\n        - { stage: end, when: x }\n        - { stage: end, when: y }\n";
         assert_eq!(bad_key(two), "sync_base takes one route");
-        let ok = one_stage("      does: sync_base\n      to:\n        - { stage: end }\n        - { stage: end, when: x }\n")
-            .replace("      prompt: hi\n", "");
-        assert!(Blueprint::parse(&ok, &no_files).is_ok());
+        // A conditional route alone is refused: it needs a plain one.
+        let alone = "      does: sync_base\n      to:\n        - { stage: end, when: x }\n";
+        assert_eq!(bad_key(alone), "sync_base needs a route without a \"when\"");
+        // The conflict route goes to an agent stage that only goes back.
+        let to_end = "      does: sync_base\n      to:\n        - { stage: end }\n        - { stage: end, when: x }\n";
+        assert_eq!(
+            bad_key(to_end),
+            "the conflict route goes to \u{2018}end\u{2019}, which must be an agent stage whose only route is back to \u{2018}a\u{2019}"
+        );
+        let conflict_stage = |routes: &str| {
+            format!(
+                "blueprint:\n  start:\n    to: a\n  stages:\n    a:\n      does: sync_base\n      to:\n        - {{ stage: end }}\n        - {{ stage: fix, when: x }}\n    fix:\n      worker: builder\n      prompt: hi\n      to: {routes}\n"
+            )
+        };
+        assert!(Blueprint::parse(&conflict_stage("a"), &no_files).is_ok());
+        let problem = |yaml: &str| match Blueprint::parse(yaml, &no_files) {
+            Err(BlueprintError::BadStageKey { stage, problem }) => (stage, problem),
+            other => panic!("{other:?}"),
+        };
+        let away = "the conflict route goes to \u{2018}fix\u{2019}, which must be an agent stage whose only route is back to \u{2018}a\u{2019}";
+        assert_eq!(
+            problem(&conflict_stage("end")),
+            ("a".to_string(), away.to_string())
+        );
+        assert_eq!(
+            problem(&conflict_stage("[a, end]").replace(
+                "to: [a, end]",
+                "to:\n        - { stage: a }\n        - { stage: end }"
+            )),
+            ("a".to_string(), away.to_string())
+        );
+        // A foreman stage there is refused too.
+        let foreman = conflict_stage("a").replace("      worker: builder\n      prompt: hi\n", "");
+        assert_eq!(problem(&foreman), ("a".to_string(), away.to_string()));
     }
 
     #[test]

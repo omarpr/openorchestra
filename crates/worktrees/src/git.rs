@@ -39,8 +39,11 @@ pub enum RebaseOutcome {
     UpToDate,
     /// The branch was replayed onto the base.
     Rebased,
-    /// The replay stopped on conflicts in these files, and was aborted: the
-    /// worktree is back where it started.
+    /// The replay stopped on conflicts in these files. From
+    /// [`GitWorktrees::rebase_onto`] and [`GitWorktrees::rebase_onto_from`]
+    /// it was aborted, the worktree back where it started; from
+    /// [`GitWorktrees::rebase_onto_keep_conflict`] it is left stopped, the
+    /// conflicts in place.
     Conflict { files: Vec<String> },
 }
 
@@ -908,6 +911,98 @@ impl<R: CommandRunner> GitWorktrees<R> {
         self.rebase_aborting_conflicts(dir, &["rebase", "--onto", onto, upstream])
     }
 
+    /// [`rebase_onto`](Self::rebase_onto) (`upstream` `None`) or
+    /// [`rebase_onto_from`](Self::rebase_onto_from) (`Some`), except that a
+    /// replay stopped on conflicts is left stopped: the conflicting files
+    /// stay in place, the rebase in progress, for someone to resolve and
+    /// `git rebase --continue`. Any other failure is aborted and an error,
+    /// as theirs are.
+    pub fn rebase_onto_keep_conflict(
+        &self,
+        dir: &Path,
+        onto: &str,
+        upstream: Option<&str>,
+    ) -> Result<RebaseOutcome, GitError> {
+        self.safe_ref(onto, "a base")?;
+        if let Some(upstream) = upstream {
+            self.safe_ref(upstream, "a commit")?;
+        }
+        if self.is_ancestor(dir, onto, "HEAD")? {
+            return Ok(RebaseOutcome::UpToDate);
+        }
+        let args = match upstream {
+            Some(upstream) => vec!["rebase", "--onto", onto, upstream],
+            None => vec!["rebase", onto],
+        };
+        match self.git_ok(dir, &args) {
+            Ok(_) => Ok(RebaseOutcome::Rebased),
+            Err(e) => {
+                let files = self.unmerged_files(dir);
+                if files.is_empty() {
+                    // Nothing to abort when the rebase never started.
+                    let _ = self.git_ok(dir, &["rebase", "--abort"]);
+                    return Err(e);
+                }
+                Ok(RebaseOutcome::Conflict { files })
+            }
+        }
+    }
+
+    /// Whether a rebase is in progress in the worktree at `dir`: its own
+    /// git dir (a linked worktree's, not the repository's) holds
+    /// `rebase-merge` or `rebase-apply`.
+    pub fn rebase_in_progress(&self, dir: &Path) -> Result<bool, GitError> {
+        let git_dir = self.own_git_dir(dir)?;
+        Ok(["rebase-merge", "rebase-apply"]
+            .iter()
+            .any(|d| git_dir.join(d).exists()))
+    }
+
+    /// The branch the rebase in progress in the worktree at `dir` is
+    /// replaying (its `head-name`, `refs/heads/<branch>`), or `None` when
+    /// none is, or it replays a detached HEAD.
+    pub fn rebase_head_name(&self, dir: &Path) -> Result<Option<String>, GitError> {
+        let git_dir = self.own_git_dir(dir)?;
+        Ok(["rebase-merge", "rebase-apply"].iter().find_map(|d| {
+            std::fs::read_to_string(git_dir.join(d).join("head-name"))
+                .ok()
+                .map(|name| name.trim().to_string())
+                .filter(|name| name.starts_with("refs/heads/"))
+        }))
+    }
+
+    /// The worktree's own git dir (`rev-parse --absolute-git-dir`): a linked
+    /// worktree's, not the repository's.
+    fn own_git_dir(&self, dir: &Path) -> Result<std::path::PathBuf, GitError> {
+        let out = self.git_ro(dir, &["rev-parse", "--absolute-git-dir"])?;
+        Ok(std::path::PathBuf::from(out.stdout.trim()))
+    }
+
+    /// Abort the rebase in progress in the worktree at `dir`, if there is
+    /// one (`git rebase --abort`): the branch goes back to where the rebase
+    /// started. Whether there was one.
+    pub fn abort_rebase(&self, dir: &Path) -> Result<bool, GitError> {
+        if !self.rebase_in_progress(dir)? {
+            return Ok(false);
+        }
+        self.git_ok(dir, &["rebase", "--abort"])?;
+        Ok(true)
+    }
+
+    /// The files with unmerged entries (`git diff --name-only
+    /// --diff-filter=U`); none when git cannot tell.
+    fn unmerged_files(&self, dir: &Path) -> Vec<String> {
+        self.git_ro(dir, &["diff", "--name-only", "--diff-filter=U"])
+            .map(|o| {
+                o.stdout
+                    .lines()
+                    .filter(|l| !l.is_empty())
+                    .map(str::to_string)
+                    .collect()
+            })
+            .unwrap_or_default()
+    }
+
     /// Run the rebase `args`; on conflicts, collect the unmerged files,
     /// abort it and return them.
     fn rebase_aborting_conflicts(
@@ -918,16 +1013,7 @@ impl<R: CommandRunner> GitWorktrees<R> {
         match self.git_ok(dir, args) {
             Ok(_) => Ok(RebaseOutcome::Rebased),
             Err(e) => {
-                let files: Vec<String> = self
-                    .git_ro(dir, &["diff", "--name-only", "--diff-filter=U"])
-                    .map(|o| {
-                        o.stdout
-                            .lines()
-                            .filter(|l| !l.is_empty())
-                            .map(str::to_string)
-                            .collect()
-                    })
-                    .unwrap_or_default();
+                let files = self.unmerged_files(dir);
                 // Nothing to abort when the rebase never started (a dirty
                 // tree, say); the original error is what matters then.
                 let aborted = self.git_ok(dir, &["rebase", "--abort"]);

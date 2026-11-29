@@ -347,6 +347,7 @@ impl HarnessWorkspace {
         // Before the warnings, so a broken workflow file is the note left
         // on screen; each stall still raises its own alert.
         this.factory_announce_load_stalls(cx);
+        this.factory_abort_rebases_left_on_load(cx);
         this.reload_factory_board(cx);
         if !factory_warnings.is_empty() {
             for warning in &factory_warnings {
