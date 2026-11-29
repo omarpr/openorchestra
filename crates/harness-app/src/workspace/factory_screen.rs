@@ -305,16 +305,15 @@ impl Screen {
         screen
     }
 
-    /// Every place `e` matches in `flat`: the start of its first needle,
-    /// top to bottom.
-    fn find_all(&self, e: &Entry) -> Vec<usize> {
+    /// Every place `e` matches in `flat`, top to bottom: the start of its
+    /// first needle and the end of its last.
+    fn find_all(&self, e: &Entry) -> Vec<(usize, usize)> {
         let Some((first, rest)) = e.needles.split_first() else {
             return Vec::new();
         };
         self.flat
             .match_indices(first)
-            .map(|(at, _)| at)
-            .filter(|&at| {
+            .filter_map(|(at, _)| {
                 let mut end = at + first.len();
                 rest.iter()
                     .all(|needle| match self.flat[end..].find(needle) {
@@ -324,8 +323,17 @@ impl Screen {
                         }
                         _ => false,
                     })
+                    .then_some((at, end))
             })
             .collect()
+    }
+
+    /// The first of the screen's bottom [`BOTTOM_LINES`] lines, counted up
+    /// from the last line with text: the rows below it are a pane's blank
+    /// ones.
+    fn bottom_start(&self) -> usize {
+        let last = self.lines.iter().rposition(|l| !l.is_empty()).unwrap_or(0);
+        last.saturating_sub(BOTTOM_LINES - 1)
     }
 
     /// The reset time of a limit whose text matched on line `anchor`: the
@@ -393,22 +401,35 @@ pub(crate) fn screen_counts(kind: &AgentKind, screen: &str) -> Counts {
         .collect()
 }
 
+/// How many lines at the bottom of a screen a login or a limit text is
+/// looked for in. Permission and trust menus sit at the bottom anyway.
+const BOTTOM_LINES: usize = 15;
+
 /// The bottom-most match of `kind`'s table on `screen`, table order
 /// breaking a tie on one line: the newest text is the lowest. An entry
 /// shown no more times than its `baseline` count (lines that were on screen
-/// when the run was last parked or resumed) is stale and skipped.
+/// when the run was last parked or resumed) is stale and skipped, and so is
+/// a login or limit text whose newest match ends above the bottom
+/// [`BOTTOM_LINES`] lines. The counts stay those of the whole screen.
 fn bottom_match(
     kind: &AgentKind,
     screen: &Screen,
     baseline: Option<&[usize]>,
 ) -> Option<(&'static Entry, usize)> {
     let mut best: Option<(usize, &'static Entry, usize)> = None;
+    let bottom = screen.bottom_start();
     for (i, e) in table(kind)?.iter().enumerate() {
         let all = screen.find_all(e);
         let stale = baseline.and_then(|b| b.get(i)).copied().unwrap_or(0);
-        let Some(&at) = all.last().filter(|_| all.len() > stale) else {
+        let Some(&(at, end)) = all.last().filter(|_| all.len() > stale) else {
             continue;
         };
+        // A login or a limit the agent shows sits at the bottom; one
+        // higher up is quoted in its own output.
+        let at_bottom = screen.line_at(end.saturating_sub(1)) >= bottom;
+        if matches!(e.cause, StopKind::Login | StopKind::Limit) && !at_bottom {
+            continue;
+        }
         let line = screen.line_at(at);
         if best.is_none_or(|(l, _, _)| line > l) {
             best = Some((line, e, at));
@@ -483,6 +504,9 @@ pub(crate) enum ResetScreen {
     Stopped(StopCause),
     /// No menu: `continue` is typed, as a nudge is.
     Plain,
+    /// Nothing the table knows, the limit gone too: `continue` is typed
+    /// only into an agent that is not working (or waiting) again.
+    Unmatched,
 }
 
 /// Whether a limit menu's option `text` waits for the limit or continues
@@ -554,7 +578,7 @@ pub(crate) fn reset_screen(
         }
         _ => match screen_cause_since(kind, screen, now, baseline) {
             Some(c) if c.kind() != StopKind::Limit => ResetScreen::Stopped(c),
-            _ => ResetScreen::Plain,
+            _ => ResetScreen::Unmatched,
         },
     }
 }
@@ -765,6 +789,9 @@ pub(crate) struct ScreenWatch {
     /// fires until its next tool), so a screen change starts it again. An
     /// unreadable screen does not stop it. `None` while not waiting.
     waiting_since: Option<Instant>,
+    /// The current screen differs from the one read before it (a first
+    /// read, with none before, is no change).
+    moved: bool,
     /// The table counts of the last readable screen.
     counts: Option<Counts>,
     /// The counts taken when the run was last parked, resumed or continued:
@@ -783,8 +810,8 @@ pub(crate) struct ScreenWatch {
     /// The run was parked by its screen, with the record's stamp then: its
     /// agent is back only once the record changes after it.
     pub(crate) parked_on: Option<Option<Instant>>,
-    /// The last `capture-pane` of the tab: `(tab, text, when)`; no text
-    /// when it failed.
+    /// The last `capture-pane` of the tab: `(tab, text, when it was asked
+    /// for)`; no text when it failed.
     pub(crate) captured: Option<(u64, Option<String>, Instant)>,
     /// A `capture-pane` is running.
     pub(crate) capturing: bool,
@@ -827,7 +854,11 @@ impl ScreenWatch {
         self.seen = match (&read, self.seen) {
             (None, _) => None,
             (Some(r), Some((first, _))) if !changed => Some((first, r.at.max(first))),
-            (Some(r), _) => Some((r.at, r.at)),
+            (Some(r), _) => {
+                // A screen read before, and now another: it moved.
+                self.moved = changed && self.hash.is_some();
+                Some((r.at, r.at))
+            }
         };
         self.waiting_since = match (state, self.waiting_since) {
             (Some(AgentState::Waiting), Some(_)) if changed => Some(now),
@@ -861,6 +892,31 @@ impl ScreenWatch {
     pub(crate) fn still_for(&self) -> Option<Duration> {
         self.seen
             .map(|(first, last)| last.saturating_duration_since(first))
+    }
+
+    /// Whether the current screen was seen to change from the one read
+    /// before it: with [`Self::still_for`] under [`WAITING_SETTLE`], it is
+    /// moving. A first read (after a restart, a resume or a new tab) is not
+    /// known to have moved.
+    pub(crate) fn moved(&self) -> bool {
+        self.moved
+    }
+
+    /// A `capture-pane` of the tab is asked for now; when, to stamp its
+    /// read with.
+    pub(crate) fn capture_started(&mut self) -> Instant {
+        self.capturing = true;
+        Instant::now()
+    }
+
+    /// The `capture-pane` of tab `tab` asked for at `asked` landed with
+    /// `text` (`None`: it failed); `current`: the run is still on that
+    /// tab's attempt, else it is dropped. The read is stamped when it was
+    /// asked for, not when it landed: one asked for before a key was sent
+    /// may show nothing of it.
+    pub(crate) fn capture_landed(&mut self, tab: u64, text: Option<String>, asked: Instant, current: bool) {
+        self.capturing = false;
+        self.captured = current.then_some((tab, text, asked));
     }
 
     /// The watch of a run loaded at startup: its tab's first readable
@@ -1090,6 +1146,11 @@ mod tests {
             ResetScreen::Plain
         );
         assert_eq!(limit_note("Codex"), "Codex is still at its usage limit");
+        // The limit gone from the screen (the agent was continued, and has
+        // written past it): nothing it knows.
+        assert_eq!(reset(&claude_turn("Edited 3 files")), ResetScreen::Unmatched);
+        let scrolled = format!("  ⎿  You've hit your limit · resets 3pm\n{}", claude_turn(&output(20)));
+        assert_eq!(reset(&scrolled), ResetScreen::Unmatched);
     }
 
     #[test]
@@ -1162,6 +1223,54 @@ mod tests {
         // The terminal wrapped the question; a box frames it.
         let screen = "│ Allow this read outside the working │\n│ directories?                         │\n│ ❯ 1. Yes                             │";
         assert!(matches!(claude(screen), Some(StopCause::Permission { .. })));
+    }
+
+    /// `lines` lines of an agent's own output, numbered.
+    fn output(lines: usize) -> String {
+        (1..=lines)
+            .map(|i| format!("  wrote line {i} of the report"))
+            .collect::<Vec<_>>()
+            .join("\n")
+    }
+
+    #[test]
+    fn a_login_or_limit_quoted_above_the_bottom_lines_parks_nothing() {
+        // The agent's own message quotes the texts; 15 lines of its output
+        // and its prompt box follow.
+        for quoted in [
+            "Login expired · Please run /login",
+            "You've hit your limit · resets 3pm",
+        ] {
+            let screen = format!("  ⎿  {quoted}\n{}", claude_turn(&output(15)));
+            assert_eq!(claude(&screen), None, "{quoted}");
+        }
+        let screen = format!(
+            "  The doc says: You've hit your usage limit. Sign in with ChatGPT to continue.\n{}\n› Ask Codex to do anything\n  ? for shortcuts",
+            output(15)
+        );
+        assert_eq!(codex(&screen), None);
+        // In the bottom lines they still match.
+        let screen = format!("  ⎿  Login expired · Please run /login\n{}", claude_turn(&output(4)));
+        assert_eq!(claude(&screen), Some(StopCause::Login));
+        // A permission prompt is matched wherever it is.
+        let screen = format!(
+            "│ Allow this read outside the working directories? │\n{}",
+            output(30)
+        );
+        assert!(matches!(claude(&screen), Some(StopCause::Permission { .. })));
+    }
+
+    #[test]
+    fn a_sign_in_screen_on_a_tall_empty_pane_still_matches() {
+        // Codex draws it at the top of a fresh pane; the rows below are
+        // blank, and the bottom lines count up from the last one with text.
+        let screen = format!(
+            "  >_ Welcome to Codex, OpenAI's command-line coding agent\n\n› 1. Sign in from another device with a one-time code{}",
+            "\n".repeat(40)
+        );
+        assert_eq!(codex(&screen), Some(StopCause::Login));
+        let screen = format!("{}{}", claude_turn("Login expired · Please run /login"), "\n   ".repeat(40));
+        assert_eq!(claude(&screen), Some(StopCause::Login));
     }
 
     #[test]
@@ -1589,6 +1698,26 @@ mod tests {
             at,
             counts: vec![n, 0],
         })
+    }
+
+    #[test]
+    fn a_capture_is_stamped_when_it_was_asked_for() {
+        let mut w = ScreenWatch::default();
+        let asked = w.capture_started();
+        assert!(w.capturing);
+        // A key is sent while the capture is out, and it lands after.
+        let sent = Instant::now();
+        std::thread::sleep(Duration::from_millis(2));
+        w.capture_landed(3, Some("screen".into()), asked, true);
+        let (tab, text, at) = w.captured.clone().unwrap();
+        assert_eq!((tab, text.as_deref(), w.capturing), (3, Some("screen"), false));
+        // So it is no read made after the key.
+        assert_eq!(at, asked);
+        assert!(at <= sent);
+        // One for an attempt the run left is dropped.
+        let asked = w.capture_started();
+        w.capture_landed(3, Some("screen".into()), asked, false);
+        assert!(w.captured.is_none() && !w.capturing);
     }
 
     #[test]

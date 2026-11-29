@@ -1363,13 +1363,15 @@ impl Run {
             return self.fail(&stage_name, format!("unknown stage {stage_name:?}"));
         };
         let route = match outcome {
-            // The plain route; a catch-up stage's conditional one is only
-            // for its conflict outcome, wherever it sits in the list.
-            None => stage
+            // A catch-up stage's plain route: its conditional one is only
+            // for its conflict outcome, wherever it sits in the list. Any
+            // other stage takes its first route.
+            None if stage.does == Some(ForemanJob::SyncBase) => stage
                 .to
                 .iter()
                 .find(|r| r.when.is_none())
                 .or_else(|| stage.to.first()),
+            None => stage.to.first(),
             Some(o) => stage
                 .to
                 .iter()
@@ -3876,6 +3878,33 @@ mod tests {
         assert!(matches!(&step, Step::Foreman { stage } if stage == "create_pr"));
         let step = sync_running(&bp).foreman_done(&bp, Some("conflict"), BTreeMap::new(), T);
         assert!(matches!(&step, Step::Start { stage, .. } if stage == "resolve_conflicts"));
+    }
+
+    #[test]
+    fn only_a_catch_up_stage_passes_over_its_conditional_route() {
+        // Any other foreman stage ending with no outcome takes its first
+        // route, as before the catch-up stage's conflict route existed.
+        let mut bp = Blueprint::builtin();
+        let handoff = bp.stages.get_mut("handoff").unwrap();
+        assert_eq!(handoff.does, Some(ForemanJob::Deliver));
+        handoff.to = vec![
+            crate::blueprint::Route {
+                stage: "implement".into(),
+                when: Some("again".into()),
+            },
+            crate::blueprint::Route {
+                stage: END.into(),
+                when: None,
+            },
+        ];
+        let (mut run, _) = Run::start("r1", "t1", "x", &bp, BTreeMap::new(), T);
+        run.apply_result(&bp, triage("handoff"), T);
+        assert_eq!(run.current().unwrap().stage, "handoff");
+        let step = run.foreman_done(&bp, None, BTreeMap::new(), T);
+        assert!(
+            matches!(&step, Step::Start { stage, .. } if stage == "implement"),
+            "{step:?}"
+        );
     }
 
     #[test]

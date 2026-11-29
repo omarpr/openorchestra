@@ -47,12 +47,25 @@ impl GitLink {
     }
 
     /// `Ok` when git, asked from the worktree, finds the expected common
-    /// git dir; else [`link_note`].
+    /// git dir, and the worktree's own git dir is one of its linked
+    /// worktrees' (`<common>/worktrees/<name>`, so never the common dir
+    /// itself, which would open all of `.git` to an unattended Codex); else
+    /// [`link_note`].
     pub(crate) fn check(&self) -> Result<(), String> {
-        match common_dir(&self.worktree) {
-            Some(found) if found == self.common => Ok(()),
+        match git_dirs(&self.worktree) {
+            Some((own, common))
+                if common == self.common && own.parent() == Some(self.common.join("worktrees").as_path()) =>
+            {
+                Ok(())
+            }
             found => {
-                let found = found.unwrap_or_else(|| self.worktree.join(".git"));
+                // The dir that is wrong: the common one, else the worktree's
+                // own.
+                let found = match found {
+                    Some((_, common)) if common != self.common => common,
+                    Some((own, _)) => own,
+                    None => self.worktree.join(".git"),
+                };
                 Err(link_note(&found, &self.worktree))
             }
         }
@@ -77,13 +90,28 @@ pub(crate) fn link_note(found: &Path, worktree: &Path) -> String {
 }
 
 /// The common git dir git finds from `dir` (`--git-common-dir`, resolved
-/// against `dir`), `None` when git cannot tell. Runs nothing a repository
-/// configures: `rev-parse` runs no hook.
+/// against `dir`), `None` when git cannot tell.
 fn common_dir(dir: &Path) -> Option<PathBuf> {
+    rev_parse(dir, &["--git-common-dir"])?.pop()
+}
+
+/// The own and the common git dir git finds from `dir`
+/// (`--absolute-git-dir`, `--git-common-dir`), from one `rev-parse`;
+/// `None` when git cannot tell.
+fn git_dirs(dir: &Path) -> Option<(PathBuf, PathBuf)> {
+    let mut dirs = rev_parse(dir, &["--absolute-git-dir", "--git-common-dir"])?.into_iter();
+    Some((dirs.next()?, dirs.next()?))
+}
+
+/// The paths `git rev-parse <args>` prints from `dir`, each resolved
+/// against `dir`; `None` when it fails or prints fewer lines than `args`.
+/// Runs nothing a repository configures: `rev-parse` runs no hook.
+fn rev_parse(dir: &Path, args: &[&str]) -> Option<Vec<PathBuf>> {
     let out = os_compat::process::command("git")
         .arg("-C")
         .arg(dir)
-        .args(["rev-parse", "--git-common-dir"])
+        .arg("rev-parse")
+        .args(args)
         .env("GIT_TERMINAL_PROMPT", "0")
         .env_remove("GIT_DIR")
         .env_remove("GIT_COMMON_DIR")
@@ -91,8 +119,14 @@ fn common_dir(dir: &Path) -> Option<PathBuf> {
         .stdin(std::process::Stdio::null())
         .output()
         .ok()?;
-    let line = String::from_utf8_lossy(&out.stdout).trim().to_string();
-    (out.status.success() && !line.is_empty()).then(|| real_path(&dir.join(line)))
+    let text = String::from_utf8_lossy(&out.stdout);
+    let paths: Vec<PathBuf> = text
+        .lines()
+        .map(str::trim)
+        .filter(|line| !line.is_empty())
+        .map(|line| real_path(&dir.join(line)))
+        .collect();
+    (out.status.success() && paths.len() == args.len()).then_some(paths)
 }
 
 /// A command runner that checks a worktree's [`GitLink`] before every
@@ -296,6 +330,27 @@ pub(crate) mod tests {
             Ok(())
         });
         assert!(refused.is_err() && !ran);
+    }
+
+    #[test]
+    fn a_worktree_pointed_at_the_repo_s_own_git_dir_is_refused() {
+        let f = Fixture::new();
+        let link = f.link();
+        // Its common dir is the real one, but its own git dir is no longer
+        // one of the repository's worktrees: it is the whole `.git`.
+        fs::write(
+            f.wt.join(".git"),
+            format!("gitdir: {}\n", f.repo.join(".git").display()),
+        )
+        .unwrap();
+        assert_eq!(
+            link.check(),
+            Err(format!(
+                "the worktree's git link points somewhere else ({}); check {} and Retry",
+                f.repo.join(".git").display(),
+                f.wt.join(".git").display()
+            ))
+        );
     }
 
     #[test]

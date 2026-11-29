@@ -12,7 +12,7 @@ use crate::workspace::factory_board::{
     BoardEntry, CurrentTone, Group, ListRow, RowAction, StageMark, chip_marks, display_stamp,
     elapsed_text, group_header, group_of, grouped, idea_line, item_line, local_offset_secs,
     morning_summary, pr_number, pr_url, progress_label, queue_places, queued_text, row_line,
-    summary_line, summary_parts,
+    summary_line, summary_parts, summary_runs,
 };
 
 /// A row's state dot.
@@ -166,7 +166,8 @@ impl HarnessWorkspace {
     /// Nothing while every count is 0.
     fn render_factory_summary(&self, hx: &HarnessTheme, cx: &mut Context<Self>) -> Option<AnyElement> {
         let since = self.factory_summary_since();
-        let summary = morning_summary(self.factory_board.iter().map(|e| &e.run), since);
+        let held = |id: &str| self.factory_run_lease(id);
+        let summary = morning_summary(summary_runs(&self.factory_board, held), since);
         let (now, offset) = (now_secs(), local_offset_secs());
         let (prefix, parts) = summary_parts(&summary, since, now, offset)?;
         let mut line = div()

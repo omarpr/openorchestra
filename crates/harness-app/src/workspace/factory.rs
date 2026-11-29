@@ -25,7 +25,7 @@ use super::factory_screen::{
     limit_note, login_note, permission_note, prompt_line, reset_screen, screen_cause_since,
     screen_counts, type_failed_note, unknown_note,
 };
-use super::factory_queue::{cap_full, held_agents, queue_next, CapRun};
+use super::factory_queue::{cap_full, free_slots, held_agents, limit_continues, queue_next, CapRun};
 use forge::Forge;
 use futures::future::Either;
 use std::collections::BTreeMap;
@@ -720,18 +720,13 @@ pub(crate) fn stage_flags(
 
 /// How a stage of a workflow at `permissions` launches unattended: `None`
 /// under `guarded`, which pre-trusts nothing and so never looks up `homes`.
-/// `git_common`: the worktree's verified common git dir ([`GitLink`]).
 pub(crate) fn stage_unattended(
     permissions: ::factory::Permissions,
     homes: impl FnOnce() -> Option<super::factory_trust::AgentHomes>,
-    git_common: Option<PathBuf>,
 ) -> Option<super::state::Unattended> {
     match permissions {
         ::factory::Permissions::Guarded => None,
-        ::factory::Permissions::Unattended => Some(super::state::Unattended {
-            homes: homes(),
-            git_common,
-        }),
+        ::factory::Permissions::Unattended => Some(super::state::Unattended { homes: homes() }),
     }
 }
 
@@ -1124,7 +1119,9 @@ pub(crate) enum TickDecision {
 /// whose record went away, a stop its screen explains ([`screen_stop`]), an
 /// agent that never reported, and then by its signal: a waiting (or quiet)
 /// agent is never typed into and parks after [`UNKNOWN_WAIT_PARK`] on an
-/// unrecognised screen; an idle one waits, is nudged once, then parks. A
+/// unrecognised screen; an idle one waits, is nudged once (only once its
+/// screen is read; unread for [`UNKNOWN_WAIT_PARK`] more, it parks), then
+/// parks. A
 /// paused agent is waited out: it is never nudged or parked for its screen
 /// or its idling, though a closed tab or an exited agent still parks the
 /// run.
@@ -1174,10 +1171,15 @@ pub(crate) fn tick_decision(v: &TickView) -> TickDecision {
             TickDecision::Wait
         };
     }
-    match v.idle_for.map(|idle| stall_action(idle, v.nudges)) {
-        Some(StallAction::Nudge) => TickDecision::Nudge,
-        Some(StallAction::Park) => TickDecision::Park(StallCause::NoResult),
-        Some(StallAction::Wait) | None => TickDecision::Wait,
+    match v.idle_for.map(|idle| (idle, stall_action(idle, v.nudges))) {
+        Some((_, StallAction::Nudge)) if v.still_for.is_some() => TickDecision::Nudge,
+        // Nothing is typed into a screen that was not read; one unread
+        // for long parks rather than waiting all night.
+        Some((idle, StallAction::Nudge)) if idle >= STALL_AFTER + UNKNOWN_WAIT_PARK => {
+            TickDecision::Park(StallCause::NoResult)
+        }
+        Some((_, StallAction::Nudge | StallAction::Wait)) | None => TickDecision::Wait,
+        Some((_, StallAction::Park)) => TickDecision::Park(StallCause::NoResult),
     }
 }
 
@@ -1207,6 +1209,16 @@ fn screen_stop(v: &TickView) -> Option<StopKind> {
 /// again: its tab is open and its agent reports working.
 pub(crate) fn stalled_agent_back(tab_open: bool, state: Option<AgentState>) -> bool {
     tab_open && state == Some(AgentState::Running)
+}
+
+/// Whether a limited run's agent, whose `state` it reports, was continued
+/// by the owner: its record `changed` since the limit, its tab is open, and
+/// it works, or reports a state this build does not know (which only the
+/// record's change makes news).
+pub(crate) fn limit_back(changed: bool, tab_open: bool, state: Option<AgentState>) -> bool {
+    changed
+        && tab_open
+        && matches!(state, Some(AgentState::Running | AgentState::Unknown))
 }
 
 /// Now as an RFC 3339 stamp (`2026-11-29T15:01:00Z`), which the limit calls
@@ -1268,6 +1280,35 @@ pub(crate) struct LimitView {
     /// What its screen shows ([`reset_screen`]), read after the last keys
     /// sent; `None` while there is no such read.
     pub screen: Option<ResetScreen>,
+    /// Its agent's signal.
+    pub signal: Option<AgentState>,
+    /// How long distinct reads have shown its screen unchanged
+    /// ([`ScreenWatch::still_for`]); `None` while it cannot be read.
+    pub still_for: Option<Duration>,
+    /// Its screen was seen to change from the read before
+    /// ([`ScreenWatch::moved`]).
+    pub moved: bool,
+    /// A slot under the cap is free for it to continue in, in its turn
+    /// ([`limit_continues`]).
+    pub slot_free: bool,
+}
+
+/// Whether keys may go to a limited agent showing `v`'s screen: an agent
+/// that reports working, a state this build does not know, or nothing yet,
+/// is typed to only once its screen has held still for [`WAITING_SETTLE`]. One seen to
+/// move meanwhile has been continued, by the owner or itself: `None`, and
+/// it is taken as continued with nothing typed. A first read, not known to
+/// have moved, is waited on: `Some(false)`.
+fn limit_typing(v: &LimitView) -> Option<bool> {
+    // No signal yet (a reloaded run's record arrives a little after
+    // startup) may be a working agent too.
+    let working = matches!(v.signal, Some(AgentState::Running | AgentState::Unknown) | None);
+    match v.still_for {
+        _ if !working => Some(true),
+        Some(still) if still >= WAITING_SETTLE => Some(true),
+        _ if v.moved => None,
+        _ => Some(false),
+    }
 }
 
 /// What is sent to a limited run's agent; each is sent only once the agent
@@ -1309,7 +1350,10 @@ pub(crate) enum LimitDecision {
 /// continued, due or not; nothing more before the limit is due; then a
 /// gone tab or agent gets a fresh attempt; then by its screen, which must
 /// have been read: nothing is typed into a screen that was not, and one
-/// unread for [`LIMIT_READ_WAIT`] has its agent checked.
+/// unread for [`LIMIT_READ_WAIT`] has its agent checked. Nothing is typed
+/// into a working agent whose screen moves ([`limit_typing`]), nor into one
+/// that shows nothing the table knows; and nothing is sent until a slot
+/// under the cap is free for it ([`LimitView::slot_free`]).
 pub(crate) fn limit_decision(v: &LimitView) -> LimitDecision {
     if v.probed {
         return LimitDecision::Apply;
@@ -1326,21 +1370,40 @@ pub(crate) fn limit_decision(v: &LimitView) -> LimitDecision {
     if !v.tab_open || v.gone {
         return LimitDecision::Fresh;
     }
+    // Keys typed into a screen that holds still; a moving one was
+    // continued.
+    let typed = |send: LimitSend| match limit_typing(v) {
+        Some(true) => LimitDecision::Send(send),
+        Some(false) => LimitDecision::Wait,
+        None => LimitDecision::Continue,
+    };
     if let Some((n, since)) = v.picked {
         return match &v.screen {
-            Some(ResetScreen::Pick(shown)) if *shown == n => LimitDecision::Send(LimitSend::Enter),
+            Some(ResetScreen::Pick(shown)) if *shown == n => typed(LimitSend::Enter),
             Some(_) => LimitDecision::Continue,
             None if since >= LIMIT_READ_WAIT => LimitDecision::Continue,
             None => LimitDecision::Wait,
         };
     }
-    match &v.screen {
+    let working = matches!(
+        v.signal,
+        Some(AgentState::Running | AgentState::Unknown | AgentState::Waiting)
+    );
+    let decision = match &v.screen {
         None if due_for >= LIMIT_READ_WAIT => LimitDecision::Send(LimitSend::Check),
         None => LimitDecision::Wait,
-        Some(ResetScreen::Pick(n)) => LimitDecision::Send(LimitSend::Pick(*n)),
-        Some(ResetScreen::Plain) => LimitDecision::Send(LimitSend::Line("continue".into())),
+        Some(ResetScreen::Pick(n)) => typed(LimitSend::Pick(*n)),
+        Some(ResetScreen::Plain) => typed(LimitSend::Line("continue".into())),
+        // The limit is gone from a working (or waiting) agent's screen: it
+        // was continued, and what it waits on now is the usual tick's.
+        Some(ResetScreen::Unmatched) if working => LimitDecision::Continue,
+        Some(ResetScreen::Unmatched) => typed(LimitSend::Line("continue".into())),
         Some(ResetScreen::NoFit) => LimitDecision::ParkLimit,
         Some(ResetScreen::Stopped(cause)) => LimitDecision::Stopped(cause.clone()),
+    };
+    match decision {
+        LimitDecision::Send(_) if !v.slot_free => LimitDecision::Wait,
+        decision => decision,
     }
 }
 
@@ -1445,11 +1508,11 @@ fn limit_fresh(live: &mut LiveRun, now: &str) -> (usize, Step) {
     (before, live.run.retry(&live.blueprint, None, now))
 }
 
-/// The runs whose limit or login park holds their agent's queue
-/// ([`held_agents`]): those this instance drives whose task is still
-/// listed and not archived. A run another instance drives is only a
-/// snapshot here, and an archived task's is history.
-fn holding_runs<'a>(
+/// The runs this instance drives whose task is still listed and not
+/// archived. A run another instance drives is only a snapshot here, and an
+/// archived task's is history. Only these hold an agent's queue
+/// ([`holding_runs`]) or keep the Mac awake ([`factory_wants_awake`]).
+fn driven_runs<'a>(
     runs: impl IntoIterator<Item = &'a LiveRun>,
     tasks: &[worktrees::Task],
 ) -> Vec<&'a Run> {
@@ -1460,11 +1523,22 @@ fn holding_runs<'a>(
         .collect()
 }
 
-/// Whether the user's Nudge may type into a stage's agent whose signal is
-/// `state`: only an idle one. A waiting agent sits at a prompt or menu,
-/// where the line could pick an option; a working one needs no reminder.
-pub(crate) fn nudge_ready(state: Option<AgentState>) -> bool {
-    state == Some(AgentState::Idle)
+/// The runs whose limit or login park holds their agent's queue
+/// ([`held_agents`]): the [`driven_runs`].
+fn holding_runs<'a>(
+    runs: impl IntoIterator<Item = &'a LiveRun>,
+    tasks: &[worktrees::Task],
+) -> Vec<&'a Run> {
+    driven_runs(runs, tasks)
+}
+
+/// Whether a nudge (the user's, or one sent again) may type into a stage's
+/// agent whose signal is `state`: only an idle one whose screen is
+/// `readable`. A waiting agent sits at a prompt or menu, where the line
+/// could pick an option; a working one needs no reminder; and a screen
+/// that was not read may show a login or prompt the table would park on.
+pub(crate) fn nudge_ready(state: Option<AgentState>, readable: bool) -> bool {
+    state == Some(AgentState::Idle) && readable
 }
 
 /// Whether `path` is a file with something in it. An empty result file is
@@ -1585,14 +1659,25 @@ pub(crate) fn send_failed(slot: &mut Option<Resend>, text: String, nudge: bool, 
 
 /// The line to send again at this tick, once: none while its second send
 /// is out, and a line of another attempt, or of a run no longer running, is
-/// dropped.
-pub(crate) fn resend_due(slot: &mut Option<Resend>, running: bool, attempt: usize) -> Option<(String, bool)> {
+/// dropped. It is held, to go at a later tick, while its agent (whose
+/// signal is `state`, its screen `readable` or not) may not be typed to: a
+/// waiting agent never, as its prompt or menu could take the line; and a
+/// nudge only as [`nudge_ready`] allows.
+pub(crate) fn resend_due(
+    slot: &mut Option<Resend>,
+    running: bool,
+    attempt: usize,
+    state: Option<AgentState>,
+    readable: bool,
+) -> Option<(String, bool)> {
     let resend = slot.as_mut()?;
     if !running || resend.attempt != attempt {
         *slot = None;
         return None;
     }
-    if resend.sending {
+    let held = state == Some(AgentState::Waiting)
+        || (resend.nudge && !nudge_ready(state, readable));
+    if resend.sending || held {
         return None;
     }
     resend.sending = true;
@@ -2465,6 +2550,23 @@ pub(crate) fn may_leave_a_rebase(bp: &Blueprint, run: &Run) -> bool {
 /// rebase, should the app have quit before aborting it.
 pub(crate) fn failed_at_conflict_stage(bp: &Blueprint, run: &Run) -> bool {
     matches!(&run.state, RunState::Failed { stage, .. } if bp.conflict_source(stage).is_some())
+}
+
+/// Whether `run`, loaded, may have left a rebase no stage will resolve, to
+/// abort once the workspace is built: it failed at a conflict stage
+/// ([`failed_at_conflict_stage`]), or openOrchestra quit during a catch-up
+/// stage with a conflict route, which may have kept a conflict for a
+/// conflict stage that never started (parked as interrupted).
+pub(crate) fn rebase_left_on_load(bp: &Blueprint, run: &Run) -> bool {
+    let interrupted = match &run.state {
+        RunState::NeedsYou { stage, question } => {
+            run.is_stalled()
+                && bp.conflict_route(stage).is_some()
+                && *question == StallCause::Interrupted.question(stage)
+        }
+        _ => false,
+    };
+    interrupted || failed_at_conflict_stage(bp, run)
 }
 
 /// Whether `run`'s next launch, its current attempt, is a `sync_base`
@@ -3831,6 +3933,12 @@ impl HarnessWorkspace {
         self.factory.runs.get(run_id).is_some_and(LiveRun::held)
     }
 
+    /// Whether this instance holds the lease on run `run_id`, which it has
+    /// loaded; `None` when it has not loaded it.
+    pub(crate) fn factory_run_lease(&self, run_id: &str) -> Option<bool> {
+        self.factory.runs.get(run_id).map(LiveRun::held)
+    }
+
     /// Whether run `run_id` is loaded in this session, held or not. A run
     /// that is not can still be acted on: the action loads it.
     pub(crate) fn factory_run_loaded(&self, run_id: &str) -> bool {
@@ -4409,6 +4517,12 @@ impl HarnessWorkspace {
             let agent_of = |r: &Run, bp: &Blueprint| {
                 kinds.get(&r.task_id).and_then(|k| queued_agent(r, bp, k))
             };
+            // A limited run's continue on its way has its slot already, and
+            // one whose limit is due goes before the queue.
+            let reserved = self.factory_limit_reserved() + self.factory_limits_due().len();
+            if free_slots(&runs, self.prefs.factory_max_active, reserved) == 0 {
+                break;
+            }
             let next = queue_next(&runs, self.prefs.factory_max_active, &held, agent_of)
                 .into_iter()
                 .find(|id| !tried.contains(id));
@@ -4803,15 +4917,14 @@ impl HarnessWorkspace {
             None => (task_kind, Vec::new()),
         };
         // No git runs in a worktree whose git link was changed (see
-        // factory_link), and no agent starts there.
-        let link = GitLink::expect(self.factory_repo_root(run_id).as_deref(), &cwd);
-        if let Err(note) = link.as_ref().map_err(String::clone).and_then(GitLink::check) {
-            return self.fail_factory_run(run_id, &note, window, cx);
-        }
-        let git_common = link.ok().map(|link| link.common().to_path_buf());
-        if let Err(e) = self.manager.git().exclude_locally(&cwd, &[".harness/"]) {
-            log::warn!("could not exclude .harness/ in {}: {e}", cwd.display());
-        }
+        // factory_link), and no agent starts there: the launch checks it,
+        // off the UI thread, before it runs anything in the worktree
+        // (`.harness/`'s local exclude too), and a wrong one fails the
+        // stage ([`Self::factory_stage_link_refused`]).
+        let link = super::state::StageLink {
+            repo_root: self.factory_repo_root(run_id),
+            worktree: cwd.clone(),
+        };
         let dir = ::factory::stage_dir(&cwd, run_id, stage, attempt);
         let prompt = {
             let live = &self.factory.runs[run_id];
@@ -4842,12 +4955,12 @@ impl HarnessWorkspace {
         let unattended = stage_unattended(
             self.factory.runs[run_id].blueprint.permissions,
             super::factory_trust::AgentHomes::from_env,
-            git_common,
         );
         let first = super::state::FirstTurn::Stage {
             prompt: ::factory::launch_line(&prompt_path),
             flags,
             unattended,
+            link: Some(link),
         };
         let title = stage_tab_title(&agent_short_name(&kind), stage, false);
         let Some(tab_id) =
@@ -4868,6 +4981,37 @@ impl HarnessWorkspace {
             live.typing_answer = None;
         }
         self.save_factory_run(run_id, cx);
+    }
+
+    /// The stage tab `tab_id` in pane set `key` launched nothing: its
+    /// worktree's git link is wrong (`note`, see `factory_link`). The tab
+    /// closes, and the run whose current attempt it was fails with the note.
+    pub(crate) fn factory_stage_link_refused(
+        &mut self,
+        key: &str,
+        tab_id: u64,
+        note: &str,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let run_id = self
+            .factory
+            .runs
+            .values()
+            .find(|l| l.member_key == key && l.run.current().and_then(|a| a.tab_id) == Some(tab_id))
+            .map(|l| l.run.id.clone());
+        if let Some(pane) = self.panes.get_mut(key)
+            && let Some(ix) = pane.tabs.iter().position(|t| t.id == tab_id)
+        {
+            pane.remove_tab_at(ix);
+        }
+        self.pending_agent_launches.remove(&tab_id);
+        self.save_panes(cx);
+        cx.notify();
+        match run_id {
+            Some(run_id) => self.fail_factory_run(&run_id, note, window, cx),
+            None => log::warn!("a factory stage tab was not launched: {note}"),
+        }
     }
 
     /// Fail `run_id`'s running stage for a reason of the app's own.
@@ -5222,16 +5366,18 @@ impl HarnessWorkspace {
         self.factory_alert(run_id, crate::notifier::AgentAlert::NeedsAttention);
     }
 
-    /// Runs loaded failed at a conflict stage ([`Blueprint::conflict_source`])
-    /// leave no rebase behind: the app may have quit before aborting the
-    /// one the stage left. Called once, when the workspace is built.
+    /// Runs loaded failed at a conflict stage ([`Blueprint::conflict_source`]),
+    /// or cut short at a catch-up stage that keeps its conflicts, leave no
+    /// rebase behind ([`rebase_left_on_load`]): the app may have quit
+    /// before aborting the one the stage left, or before the conflict stage
+    /// started. Called once, when the workspace is built.
     pub(crate) fn factory_abort_rebases_left_on_load(&mut self, cx: &mut Context<Self>) {
         let ids: Vec<String> = self
             .factory
             .runs
             .values()
             .filter(|l| l.held() && !l.blueprint_broken)
-            .filter(|l| failed_at_conflict_stage(&l.blueprint, &l.run))
+            .filter(|l| rebase_left_on_load(&l.blueprint, &l.run))
             .map(|l| l.run.id.clone())
             .collect();
         for id in ids {
@@ -5729,22 +5875,19 @@ impl HarnessWorkspace {
     /// Why Restack cannot run on task `task_id` (slug `task_slug`) now
     /// ([`factory_board::restack_blocked`]): a run of it is running, here
     /// or on the board; an app job on its worktree has not returned; or a
-    /// stalled run's agent still has its tab open, and may start again at
-    /// any moment. The Restack button and [`Self::factory_restack`] both
-    /// ask this.
+    /// stalled or limited run's agent still has its tab open, and may
+    /// start again at any moment ([`restack_waits_on`]). The Restack button
+    /// and [`Self::factory_restack`] both ask this.
     pub(crate) fn factory_restack_blocked(&self, task_id: &str, task_slug: &str) -> Option<&'static str> {
         let runs = || self.factory.runs.values().filter(|l| l.run.task_id == task_id);
         if runs().any(|l| matches!(l.run.state, RunState::Running { .. })) {
             return Some(factory_board::RESTACK_BUSY_TIP);
         }
-        let stalled_open = runs().any(|l| {
-            l.run.is_stalled()
-                && l.run
-                    .current()
-                    .and_then(|a| a.tab_id)
-                    .is_some_and(|tab| self.factory_tab_open(&l.member_key, tab))
+        let waiting_open = runs().any(|l| {
+            let tab = l.run.current().and_then(|a| a.tab_id);
+            restack_waits_on(&l.run, tab.is_some_and(|tab| self.factory_tab_open(&l.member_key, tab)))
         });
-        let busy = self.factory.worktree_jobs.busy(task_id) || stalled_open;
+        let busy = self.factory.worktree_jobs.busy(task_id) || waiting_open;
         factory_board::restack_blocked(&self.factory_board, task_slug, busy)
     }
 
@@ -6259,7 +6402,7 @@ impl HarnessWorkspace {
     /// with phone sharing, so either keeps the Mac awake.
     pub(crate) fn factory_sync_awake(&mut self) {
         let want = self.prefs.factory_keep_awake
-            && factory_wants_awake(self.factory.runs.values().map(|l| &l.run));
+            && awake_wanted(self.factory.runs.values(), self.task_store.tasks());
         if want != self.factory.awake {
             // What the holder confirmed, so a failed start is tried again.
             self.factory.awake = self.remote.set_factory_awake(want) && want;
@@ -6273,15 +6416,21 @@ impl HarnessWorkspace {
     }
 
     fn factory_tick_run(&mut self, run_id: &str, window: &mut Window, cx: &mut Context<Self>) {
-        // A send that failed last tick is tried once more.
+        let kind = self.factory_stage_agent(run_id);
+        // A send that failed last tick is tried once more, once its agent
+        // may be typed to.
+        let state = self.factory.runs.get(run_id).filter(|l| l.resend.is_some()).and_then(|l| {
+            let tab_id = l.run.current()?.tab_id?;
+            self.agent_tab_state(&l.cwd, tab_id, kind.as_ref()?)
+        });
         if let Some(live) = self.factory.runs.get_mut(run_id) {
             let running = matches!(live.run.state, RunState::Running { .. });
             let attempts = live.run.attempts.len();
-            if let Some((text, nudge)) = resend_due(&mut live.resend, running, attempts) {
+            let readable = live.watch.still_for().is_some();
+            if let Some((text, nudge)) = resend_due(&mut live.resend, running, attempts, state, readable) {
                 self.type_into_stage(run_id, text, nudge, window, cx);
             }
         }
-        let kind = self.factory_stage_agent(run_id);
         let Some(live) = self.factory.runs.get(run_id) else {
             return;
         };
@@ -6475,6 +6624,14 @@ impl HarnessWorkspace {
     }
 }
 
+/// Whether `run` keeps Restack from rebasing its worktree while its tab is
+/// open (`tab_open`): it is stalled, or waits out a usage limit, and its
+/// agent may start working again at any moment (the owner answers in the
+/// tab, or the limit resets).
+pub(crate) fn restack_waits_on(run: &Run, tab_open: bool) -> bool {
+    tab_open && (run.is_stalled() || matches!(run.state, RunState::Limited { .. }))
+}
+
 /// Whether any of `runs` is pending: running, queued or waiting out a
 /// usage limit, so the Mac should stay awake for it. A run waiting on the
 /// owner, or finished, is not.
@@ -6485,6 +6642,12 @@ pub(crate) fn factory_wants_awake<'a>(runs: impl IntoIterator<Item = &'a Run>) -
             RunState::Running { .. } | RunState::Queued { .. } | RunState::Limited { .. }
         )
     })
+}
+
+/// Whether the Mac should stay awake for `runs`: one of the
+/// [`driven_runs`] among them is pending ([`factory_wants_awake`]).
+fn awake_wanted<'a>(runs: impl IntoIterator<Item = &'a LiveRun>, tasks: &[worktrees::Task]) -> bool {
+    factory_wants_awake(driven_runs(runs, tasks))
 }
 
 /// Whether the tick takes `live`: a run this instance drives that is
@@ -6551,7 +6714,7 @@ impl HarnessWorkspace {
             live.watch.captured = None;
         }
         if due && !live.watch.capturing {
-            live.watch.capturing = true;
+            let asked = live.watch.capture_started();
             let attempts = live.run.attempts.len();
             // `=name:`, the exact session (a bare name also matches a
             // longer one it prefixes); `=name` alone is no pane target.
@@ -6571,8 +6734,7 @@ impl HarnessWorkspace {
                 let _ = view.update(cx, |ws, _| {
                     let current = ws.factory_on_attempt(&run_id, attempts, tab_id);
                     if let Some(live) = ws.factory.runs.get_mut(&run_id) {
-                        live.watch.capturing = false;
-                        live.watch.captured = current.then(|| (tab_id, text, Instant::now()));
+                        live.watch.capture_landed(tab_id, text, asked, current);
                     }
                 });
             })
@@ -6714,11 +6876,16 @@ impl HarnessWorkspace {
             }
             _ => None,
         };
+        let slot_free = self.factory_limit_slot_free(run_id);
         let Some(live) = self.factory.runs.get_mut(run_id) else {
             return;
         };
         let at = Instant::now();
         let due_for = limit_due_for(&mut live.limit, &until, chrono::Utc::now(), at);
+        if !slot_free {
+            // Its wait for a readable screen starts once a slot is free.
+            live.limit.due_since = None;
+        }
         // A read from before a menu option was typed says nothing of it.
         let picked_at = live.limit.picked.map(|(_, p)| p);
         let read = match (&kind, &screen, tab_id) {
@@ -6741,10 +6908,12 @@ impl HarnessWorkspace {
             }
             _ => None,
         };
-        // Its record changed since the limit, and it runs: the owner typed
-        // to it. The stamp is seeded on the first tick after a restart.
+        // Its record changed since the limit, and it runs (or reports a
+        // state this build does not know, which only a change makes
+        // news): the owner typed to it. The stamp is seeded on the first
+        // tick after a restart.
         let changed = live.watch.back_from_park(true, signal_at);
-        let back = changed && stalled_agent_back(tab_open, state);
+        let back = limit_back(changed, tab_open, state);
         let polled = live.probe.poll(&result_path);
         let view = LimitView {
             probed: polled.is_some(),
@@ -6758,6 +6927,10 @@ impl HarnessWorkspace {
                 .picked
                 .map(|(n, p)| (n, at.saturating_duration_since(p))),
             screen: read,
+            signal: state,
+            still_for: live.watch.still_for(),
+            moved: live.watch.moved(),
+            slot_free,
         };
         match limit_decision(&view) {
             LimitDecision::Wait => {}
@@ -6794,6 +6967,47 @@ impl HarnessWorkspace {
                 self.factory_screen_stop(run_id, cause, text, window, cx);
             }
         }
+    }
+
+    /// The limited runs whose continue is on its way (keys sent, or a menu
+    /// option typed): each takes its slot already.
+    fn factory_limit_reserved(&self) -> usize {
+        self.factory
+            .runs
+            .values()
+            .filter(|l| l.held() && !l.blueprint_broken)
+            .filter(|l| matches!(l.run.state, RunState::Limited { .. }))
+            .filter(|l| l.limit.busy || l.limit.picked.is_some())
+            .count()
+    }
+
+    /// The limited runs whose limit is due (or **Continue now**), waiting
+    /// to continue, each as `(until, id)`: none whose continue is on its
+    /// way, or whose task a Restack is rebasing.
+    fn factory_limits_due(&self) -> Vec<(&str, &str)> {
+        let now = chrono::Utc::now();
+        self.factory
+            .runs
+            .values()
+            .filter(|l| l.held() && !l.blueprint_broken && !l.limit.busy && l.limit.picked.is_none())
+            .filter(|l| !self.factory.restacking.contains(&l.run.task_id))
+            .filter_map(|l| match &l.run.state {
+                RunState::Limited { until, .. } if l.limit.now || limit_due(until, now).is_some() => {
+                    Some((until.as_str(), l.run.id.as_str()))
+                }
+                _ => None,
+            })
+            .collect()
+    }
+
+    /// Whether limited run `run_id` may continue now: its turn among the
+    /// runs whose limit is due has a free slot ([`limit_continues`]).
+    fn factory_limit_slot_free(&self, run_id: &str) -> bool {
+        let runs = self.factory_queue_runs();
+        let due = self.factory_limits_due();
+        limit_continues(&runs, self.prefs.factory_max_active, self.factory_limit_reserved(), &due)
+            .iter()
+            .any(|id| id == run_id)
     }
 
     /// Send `send` to limited run `run_id`'s agent, once it is seen alive
@@ -7201,7 +7415,7 @@ impl HarnessWorkspace {
             .current()
             .and_then(|a| a.tab_id)
             .and_then(|tab_id| self.agent_tab_state(&live.cwd, tab_id, &kind));
-        nudge_ready(state)
+        nudge_ready(state, live.watch.still_for().is_some())
     }
 
     /// What this instance has seen of run `run_id`'s stage agent (see
@@ -7489,6 +7703,10 @@ mod tests {
             gone: false,
             picked: None,
             screen,
+            signal: None,
+            still_for: Some(WAITING_SETTLE),
+            moved: false,
+            slot_free: true,
         }
     }
 
@@ -7553,6 +7771,105 @@ mod tests {
         assert_eq!(limit_outcome(&mut wait, &sent, Some(true), Instant::now()), LimitOutcome::Continue);
     }
 
+    /// A limited run's tick after a restart, its tab read `text` at `at`
+    /// while its agent reports `signal`: what the limited tick does, its
+    /// watch fed as production feeds it.
+    fn reloaded_tick(
+        watch: &mut ScreenWatch,
+        signal: Option<AgentState>,
+        text: &str,
+        at: Instant,
+    ) -> LimitDecision {
+        let kind = AgentKind::Codex;
+        let read = ScreenRead {
+            text,
+            at,
+            counts: screen_counts(&kind, text),
+        };
+        watch.observe(3, signal, None, Some(read), at);
+        let screen = reset_screen(&kind, text, chrono::Utc::now(), watch.baseline());
+        limit_decision(&LimitView {
+            signal,
+            still_for: watch.still_for(),
+            moved: watch.moved(),
+            ..due(Some(screen))
+        })
+    }
+
+    #[test]
+    fn an_agent_continued_while_the_app_was_closed_is_not_typed_into() {
+        // Codex's limit is still on its screen, and it works: the owner
+        // typed `continue` while openOrchestra was closed.
+        let limit = "■ You've hit your usage limit. Try again at 3:05 PM.\n";
+        // No signal yet: its record has not been read since the restart.
+        for signal in [Some(AgentState::Running), Some(AgentState::Unknown), None] {
+            let mut watch = ScreenWatch::loaded();
+            let t0 = Instant::now();
+            // The first read after the restart: not known to move yet.
+            let first = format!("{limit}• Working (1s)\n› ");
+            assert_eq!(reloaded_tick(&mut watch, signal, &first, t0), LimitDecision::Wait);
+            // The next read differs: it is at work, and nothing is typed.
+            let t1 = t0 + Duration::from_secs(2);
+            let next = format!("{limit}• Working (3s)\n› ");
+            assert_eq!(
+                reloaded_tick(&mut watch, signal, &next, t1),
+                LimitDecision::Continue,
+                "{signal:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_still_codex_at_its_limit_is_typed_continue_though_it_reports_running() {
+        // Codex keeps "running" at its limit; its screen holds still.
+        let screen = "■ You've hit your usage limit. Try again at 3:05 PM.\n\n› Ask Codex to do anything";
+        let mut watch = ScreenWatch::loaded();
+        let t0 = Instant::now();
+        let running = Some(AgentState::Running);
+        assert_eq!(reloaded_tick(&mut watch, running, screen, t0), LimitDecision::Wait);
+        let t1 = t0 + Duration::from_secs(2);
+        assert_eq!(reloaded_tick(&mut watch, running, screen, t1), LimitDecision::Wait);
+        let t2 = t0 + WAITING_SETTLE;
+        assert_eq!(reloaded_tick(&mut watch, running, screen, t2), line("continue"));
+        // Idle, it is typed to at once.
+        let mut watch = ScreenWatch::loaded();
+        assert_eq!(reloaded_tick(&mut watch, Some(AgentState::Idle), screen, t0), line("continue"));
+    }
+
+    #[test]
+    fn a_limited_agent_showing_nothing_known_is_typed_to_only_when_idle() {
+        let unmatched = |signal| LimitView {
+            signal,
+            ..due(Some(ResetScreen::Unmatched))
+        };
+        assert_eq!(limit_decision(&unmatched(Some(AgentState::Idle))), line("continue"));
+        assert_eq!(limit_decision(&unmatched(None)), line("continue"));
+        for working in [AgentState::Running, AgentState::Unknown, AgentState::Waiting] {
+            assert_eq!(limit_decision(&unmatched(Some(working))), LimitDecision::Continue);
+        }
+        // A menu option's Enter, too, goes only into a screen holding still.
+        let moving = LimitView {
+            signal: Some(AgentState::Running),
+            still_for: Some(Duration::ZERO),
+            moved: true,
+            picked: Some((2, Duration::from_secs(1))),
+            ..due(Some(ResetScreen::Pick(2)))
+        };
+        assert_eq!(limit_decision(&moving), LimitDecision::Continue);
+        // And nothing is sent while the cap is full.
+        let full = LimitView {
+            slot_free: false,
+            ..due(Some(ResetScreen::Plain))
+        };
+        assert_eq!(limit_decision(&full), LimitDecision::Wait);
+        let unread = LimitView {
+            slot_free: false,
+            due_for: Some(LIMIT_READ_WAIT),
+            ..due(None)
+        };
+        assert_eq!(limit_decision(&unread), LimitDecision::Wait);
+    }
+
     #[test]
     fn a_menu_option_is_typed_then_entered_only_while_still_shown() {
         // The digit goes without Enter, and is kept with when it was sent.
@@ -7614,6 +7931,37 @@ mod tests {
         assert!(reloaded.back_from_park(true, Some(t1)));
         // And a changed record of an agent that is not running is not back.
         assert!(!stalled_agent_back(true, Some(AgentState::Waiting)));
+        assert!(!limit_back(true, true, Some(AgentState::Waiting)));
+        assert!(!limit_back(true, true, Some(AgentState::Idle)));
+        // One whose state this build does not know is, once its record
+        // changed; never on its signal alone.
+        assert!(limit_back(true, true, Some(AgentState::Unknown)));
+        assert!(!limit_back(false, true, Some(AgentState::Unknown)));
+        assert!(limit_back(true, true, Some(AgentState::Running)));
+        assert!(!limit_back(true, false, Some(AgentState::Running)));
+    }
+
+    #[test]
+    fn restack_waits_on_a_limited_run_whose_tab_is_open() {
+        let mut run = m1_run();
+        run.state = limited_on("claude-code", "2026-11-29T15:00:00Z");
+        // Its agent continues at the reset, or when the owner types to it.
+        assert!(restack_waits_on(&run, true));
+        assert!(!restack_waits_on(&run, false));
+        // As a stalled run's does.
+        run.state = RunState::NeedsYou {
+            stage: "triage".into(),
+            question: "The triage agent exited.".into(),
+        };
+        assert!(run.is_stalled());
+        assert!(restack_waits_on(&run, true));
+        assert!(!restack_waits_on(&run, false));
+        // A failed or finished one does not.
+        run.state = RunState::Failed {
+            stage: "triage".into(),
+            reason: "no".into(),
+        };
+        assert!(!restack_waits_on(&run, true));
     }
 
     #[test]
@@ -7654,9 +8002,9 @@ mod tests {
         let mut slot = None;
         // The first failure is kept for the next tick, and sent once.
         assert_eq!(send_failed(&mut slot, "nudge".into(), true, 2), SendFailed::Retry);
-        assert_eq!(resend_due(&mut slot, true, 2), Some(("nudge".to_string(), true)));
+        assert_eq!(resend_due(&mut slot, true, 2, IDLE, true), Some(("nudge".to_string(), true)));
         // While that second send is out, nothing is sent again.
-        assert_eq!(resend_due(&mut slot, true, 2), None);
+        assert_eq!(resend_due(&mut slot, true, 2, IDLE, true), None);
         // It failed again: the run parks, with the fixed copy.
         assert_eq!(send_failed(&mut slot, "nudge".into(), true, 2), SendFailed::Park);
         assert_eq!(slot, None);
@@ -7667,18 +8015,40 @@ mod tests {
         // A correction's first failure is sent again once, not as a nudge.
         let mut slot = None;
         assert_eq!(send_failed(&mut slot, "fix it".into(), false, 2), SendFailed::Retry);
-        assert_eq!(resend_due(&mut slot, true, 2), Some(("fix it".to_string(), false)));
+        assert_eq!(resend_due(&mut slot, true, 2, IDLE, true), Some(("fix it".to_string(), false)));
         // A run that stopped running, or moved to another attempt, drops it.
         let mut slot = None;
         send_failed(&mut slot, "fix it".into(), false, 2);
-        assert_eq!(resend_due(&mut slot, false, 2), None);
+        assert_eq!(resend_due(&mut slot, false, 2, IDLE, true), None);
         assert_eq!(slot, None);
         send_failed(&mut slot, "fix it".into(), false, 2);
-        assert_eq!(resend_due(&mut slot, true, 3), None);
+        assert_eq!(resend_due(&mut slot, true, 3, IDLE, true), None);
         assert_eq!(slot, None);
         // A failure on a later attempt starts over rather than parking.
         send_failed(&mut slot, "a".into(), false, 2);
         assert_eq!(send_failed(&mut slot, "b".into(), false, 3), SendFailed::Retry);
+    }
+
+    const IDLE: Option<AgentState> = Some(AgentState::Idle);
+
+    #[test]
+    fn a_resend_waits_for_an_agent_it_may_type_to() {
+        let waiting = Some(AgentState::Waiting);
+        let running = Some(AgentState::Running);
+        // A nudge goes again only to an idle agent whose screen is read.
+        let mut slot = None;
+        send_failed(&mut slot, "nudge".into(), true, 2);
+        for (state, readable) in [(waiting, true), (running, true), (None, true), (IDLE, false)] {
+            assert_eq!(resend_due(&mut slot, true, 2, state, readable), None, "{state:?} {readable}");
+        }
+        // Held, not dropped: it goes once the agent is idle again.
+        assert_eq!(resend_due(&mut slot, true, 2, IDLE, true), Some(("nudge".to_string(), true)));
+        // Any line is held while the agent waits on a prompt or menu, which
+        // it could answer.
+        let mut slot = None;
+        send_failed(&mut slot, "fix it".into(), false, 2);
+        assert_eq!(resend_due(&mut slot, true, 2, waiting, true), None);
+        assert_eq!(resend_due(&mut slot, true, 2, running, false), Some(("fix it".to_string(), false)));
     }
 
     #[test]
@@ -7829,6 +8199,10 @@ mod tests {
         let runs = [mine, archived, gone, theirs];
         let holding = holding_runs(runs.iter(), &tasks);
         assert_eq!(holding.len(), 1);
+        // Keep-awake follows the same runs: only this instance's run of a
+        // listed task keeps the Mac awake.
+        assert!(awake_wanted(runs.iter(), &tasks));
+        assert!(!awake_wanted(runs[1..].iter(), &tasks));
         assert_eq!(holding[0].task_id, "listed");
         assert_eq!(
             super::super::factory_queue::held_agents(&holding),
@@ -8049,14 +8423,41 @@ mod tests {
         assert!(startup_action(Duration::from_secs(90), false));
     }
 
-    /// A live tab, with its agent reported and busy.
+    /// A live tab, with its agent reported and busy, and its screen read.
     fn busy() -> TickView {
         TickView {
             tab_open: true,
             reported: true,
             reported_before: true,
+            still_for: Some(Duration::ZERO),
             ..TickView::default()
         }
+    }
+
+    #[test]
+    fn an_idle_agent_whose_screen_was_not_read_is_not_nudged() {
+        let unread = |secs| TickView {
+            idle_for: Some(Duration::from_secs(secs)),
+            still_for: None,
+            ..busy()
+        };
+        // It may show a login or a prompt the nudge would type into.
+        assert_eq!(tick_decision(&unread(45)), TickDecision::Wait);
+        // Unread that long, it parks rather than waiting all night.
+        assert_eq!(tick_decision(&unread(45 + 599)), TickDecision::Wait);
+        assert_eq!(
+            tick_decision(&unread(45 + 600)),
+            TickDecision::Park(StallCause::NoResult)
+        );
+        // Read, it is nudged.
+        let read = TickView {
+            still_for: Some(Duration::ZERO),
+            ..unread(45)
+        };
+        assert_eq!(tick_decision(&read), TickDecision::Nudge);
+        // The user's Nudge, likewise.
+        assert!(nudge_ready(Some(AgentState::Idle), true));
+        assert!(!nudge_ready(Some(AgentState::Idle), false));
     }
 
     #[test]
@@ -8452,14 +8853,14 @@ mod tests {
 
     #[test]
     fn a_nudge_types_only_into_an_idle_agent() {
-        assert!(nudge_ready(Some(AgentState::Idle)));
+        assert!(nudge_ready(Some(AgentState::Idle), true));
         for state in [
             Some(AgentState::Waiting),
             Some(AgentState::Running),
             Some(AgentState::Unknown),
             None,
         ] {
-            assert!(!nudge_ready(state), "{state:?}");
+            assert!(!nudge_ready(state, true), "{state:?}");
         }
     }
 
@@ -10556,6 +10957,39 @@ mod tests {
         let (mut run, _) = Run::start("r1", "t1", "x", &bp, BTreeMap::new(), "1");
         run.foreman_failed("no", "2");
         assert!(!may_leave_a_rebase(&bp, &run));
+    }
+
+    #[test]
+    fn a_catch_up_stage_cut_short_by_a_quit_has_its_rebase_aborted_on_load() {
+        let bp = Blueprint::builtin_named("Request to Ready PR").unwrap();
+        let dir = tempfile::tempdir().unwrap();
+        // openOrchestra quit while sync_base ran: it may have kept a
+        // conflict for resolve_conflicts, which never started.
+        let lease = ::factory::lease_run(dir.path(), "r1").unwrap();
+        let (live, parked) = adopt_run(dir.path(), "t".into(), run_at_sync_base(&bp), PathBuf::from("/wt"), "w1", lease, &bp, "2");
+        assert!(parked && live.run.is_stalled(), "{:?}", live.run.state);
+        assert!(rebase_left_on_load(&bp, &live.run));
+        // Failed at the conflict stage, as before.
+        let mut run = run_at_sync_base(&bp);
+        run.foreman_done(&bp, Some(::factory::CONFLICT), BTreeMap::new(), "2");
+        run.foreman_failed("no", "3");
+        assert!(rebase_left_on_load(&bp, &run));
+        // Not a conflict stage cut short: an interrupted resolve_conflicts
+        // keeps its rebase for its Retry, and a catch-up stage with no
+        // conflict route never keeps one.
+        let mut run = run_at_sync_base(&bp);
+        run.foreman_done(&bp, Some(::factory::CONFLICT), BTreeMap::new(), "2");
+        run.stalled(StallCause::Interrupted, "3");
+        assert!(!rebase_left_on_load(&bp, &run));
+        let mut plain = bp.clone();
+        plain.stages.get_mut("sync_base").unwrap().to.truncate(1);
+        let mut run = run_at_sync_base(&plain);
+        run.stalled(StallCause::Interrupted, "2");
+        assert!(!rebase_left_on_load(&plain, &run));
+        // Nor a catch-up stage parked for another reason.
+        let mut run = run_at_sync_base(&bp);
+        run.stalled(StallCause::Exited, "2");
+        assert!(!rebase_left_on_load(&bp, &run));
     }
 
     /// R24: Retry after a failed resolve_conflicts meets the conflict

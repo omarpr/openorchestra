@@ -1045,6 +1045,28 @@ fn finished_secs(run: &Run) -> u64 {
         .unwrap_or(0)
 }
 
+/// The board's runs the morning summary counts: those of tasks not
+/// archived, which this instance drives. `held(id)`: whether this instance
+/// holds the lease on run `id` it has loaded; `None` for a run it has not
+/// loaded, which counts only once finished (a run completed before a
+/// restart is not loaded again, and an unfinished one of a listed task is
+/// always loaded, so it is another instance's).
+pub(crate) fn summary_runs<'a>(
+    entries: &'a [BoardEntry],
+    held: impl Fn(&str) -> Option<bool> + 'a,
+) -> impl Iterator<Item = &'a Run> + 'a {
+    entries
+        .iter()
+        .filter(move |e| {
+            !e.archived
+                && held(&e.run.id).unwrap_or(matches!(
+                    e.run.state,
+                    RunState::Completed | RunState::Failed { .. }
+                ))
+        })
+        .map(|e| &e.run)
+}
+
 /// The morning summary of `runs` since `since` (epoch seconds): the runs
 /// that completed after it, and those needing the owner, waiting on a limit
 /// or running now (the states are today's, whenever they began).
@@ -1956,6 +1978,38 @@ pub(crate) mod tests {
 
     fn running(stage: &str) -> RunState {
         RunState::Running { stage: stage.into() }
+    }
+
+    #[test]
+    fn the_summary_counts_only_this_instances_listed_runs() {
+        let on = |id: &str, state: RunState, archived: bool| BoardEntry {
+            archived,
+            ..entry(run(id, "1795900000", state), true)
+        };
+        let board = [
+            on("mine", running("implement"), false),
+            on("theirs", running("implement"), false),
+            on("archived", running("implement"), false),
+            on("history", RunState::Completed, true),
+            on("done", RunState::Completed, false),
+            on("their-failure", RunState::Failed { stage: "s".into(), reason: "r".into() }, false),
+        ];
+        // Loaded here: with this instance's lease (`Some(true)`) or
+        // another's (`Some(false)`); `None`: not loaded, as a run that
+        // completed before a restart.
+        let held = |id: &str| match id {
+            "mine" => Some(true),
+            "theirs" | "their-failure" => Some(false),
+            // An archived task's run, as it was loaded before the archive.
+            "archived" => Some(true),
+            _ => None,
+        };
+        let mut board = board;
+        board[2].archived = true;
+        let ids: Vec<&str> = summary_runs(&board, held).map(|r| r.id.as_str()).collect();
+        assert_eq!(ids, ["mine", "done"]);
+        let summary = morning_summary(summary_runs(&board, held), 0);
+        assert_eq!((summary.running, summary.done, summary.needs_you), (1, 1, 0));
     }
 
     #[test]

@@ -409,12 +409,39 @@ pub(crate) enum FirstTurn {
     Review(ReviewFollowup),
     /// A factory stage's instructions, after the launch `flags` that set the
     /// stage's model and effort. `unattended` for a stage of an `unattended`
-    /// workflow only.
+    /// workflow only. `link`: the worktree's git link, checked before
+    /// anything runs there.
     Stage {
         prompt: String,
         flags: Vec<String>,
         unattended: Option<Unattended>,
+        link: Option<StageLink>,
     },
+}
+
+/// A factory stage's worktree, whose git link ([`super::factory_link::GitLink`])
+/// the launch checks off the UI thread before it runs anything there: no
+/// git command, and no agent. A wrong one launches nothing
+/// ([`ResolvedLaunch::link_refused`]).
+pub(crate) struct StageLink {
+    /// The main checkout of the task's repository, the link is read from;
+    /// `None` when it is no longer listed.
+    pub(crate) repo_root: Option<PathBuf>,
+    pub(crate) worktree: PathBuf,
+}
+
+impl StageLink {
+    /// Check the worktree's link, then exclude the factory's `.harness/`
+    /// files locally: the checked common git dir, or `Err` with the note
+    /// the stage fails with when the link is wrong (nothing then runs).
+    fn prepare(&self) -> Result<PathBuf, String> {
+        let link = super::factory_link::GitLink::expect(self.repo_root.as_deref(), &self.worktree)?;
+        link.check()?;
+        if let Err(e) = GitWorktrees::new(SystemRunner).exclude_locally(&self.worktree, &[".harness/"]) {
+            log::warn!("could not exclude .harness/ in {}: {e}", self.worktree.display());
+        }
+        Ok(link.common().to_path_buf())
+    }
 }
 
 /// How a factory stage of an `unattended` workflow launches: with the
@@ -423,10 +450,6 @@ pub(crate) enum FirstTurn {
 /// (nothing is recorded when they could not be found).
 pub(crate) struct Unattended {
     pub(crate) homes: Option<super::factory_trust::AgentHomes>,
-    /// The worktree's common git dir as checked at the stage's start
-    /// ([`super::factory_link::GitLink`]): Codex's writable git roots are
-    /// built from it, never from a link read again at launch.
-    pub(crate) git_common: Option<PathBuf>,
 }
 
 /// `args`, an agent's default launch, with the kind's default permission
@@ -489,8 +512,10 @@ fn commit_git_dirs(dir: &Path) -> Option<(PathBuf, PathBuf)> {
 }
 
 /// `found` (a worktree's own and common git dir, read at launch) when its
-/// common dir is still the `verified` one; none otherwise, so Codex is given
-/// no git root a changed link chose.
+/// common dir is still the `verified` one and its own git dir is not that
+/// common dir (a factory worktree is always a linked one, and its own is
+/// never all of `.git`, hooks and config too); none otherwise, so Codex is
+/// given no git root a changed link chose.
 fn verified_git_dirs(found: Option<(PathBuf, PathBuf)>, verified: Option<&Path>) -> Option<(PathBuf, PathBuf)> {
     match (found, verified) {
         (Some((own, common)), Some(verified)) if common != verified => {
@@ -498,6 +523,13 @@ fn verified_git_dirs(found: Option<(PathBuf, PathBuf)>, verified: Option<&Path>)
                 "the git link of {} changed since the stage started ({}); no git folder is writable",
                 own.display(),
                 common.display()
+            );
+            None
+        }
+        (Some((own, common)), _) if own == common => {
+            log::warn!(
+                "{} is not a linked worktree's git folder; no git folder is writable",
+                own.display()
             );
             None
         }
@@ -542,6 +574,23 @@ impl AgentLaunchPrep {
     /// prompt) is not used.
     pub(crate) fn resolve(self, first: Option<FirstTurn>) -> ResolvedLaunch {
         let kind_label = super::agents::agent_display(&self.kind);
+        // A factory stage's git link first: nothing runs in a worktree
+        // whose link was changed. Codex's writable git roots are built
+        // from the common dir checked here, never from one read again.
+        let git_common = match &first {
+            Some(FirstTurn::Stage { link: Some(link), .. }) => match link.prepare() {
+                Ok(common) => Some(common),
+                Err(note) => {
+                    return ResolvedLaunch {
+                        command: None,
+                        review_cli_missing: false,
+                        link_refused: Some(note),
+                        kind_label,
+                    };
+                }
+            },
+            _ => None,
+        };
         if let Err(e) = self.runtime.on_spawn(&self.path) {
             log::warn!(
                 "{} setup failed for {}: {e}",
@@ -604,7 +653,7 @@ impl AgentLaunchPrep {
                     }
                 }
                 let git_dirs = match self.kind {
-                    AgentKind::Codex => verified_git_dirs(commit_git_dirs(&self.path), unattended.git_common.as_deref()),
+                    AgentKind::Codex => verified_git_dirs(commit_git_dirs(&self.path), git_common.as_deref()),
                     _ => None,
                 };
                 cmd.args = unattended_launch_args(&self.kind, &cmd.args, git_dirs.as_ref());
@@ -650,6 +699,7 @@ impl AgentLaunchPrep {
                     label: self.kind.as_str().to_string(),
                 })),
                 review_cli_missing: false,
+                link_refused: None,
                 kind_label,
             };
         }
@@ -709,6 +759,7 @@ impl AgentLaunchPrep {
         ResolvedLaunch {
             command,
             review_cli_missing,
+            link_refused: None,
             kind_label,
         }
     }
@@ -719,6 +770,9 @@ pub(crate) struct ResolvedLaunch {
     pub(crate) command: Option<agent_runtime::AgentCommand>,
     /// The follow-up CLI is not installed. The caller must not open a shell.
     pub(crate) review_cli_missing: bool,
+    /// A factory stage's worktree git link is wrong, and why: nothing was
+    /// run there. The caller must not open a shell, and fails the stage.
+    pub(crate) link_refused: Option<String>,
     pub(crate) kind_label: String,
 }
 
@@ -862,6 +916,7 @@ mod launch_prep_tests {
             prompt: "Read and follow X.".into(),
             flags: flags.iter().map(|f| f.to_string()).collect(),
             unattended: None,
+            link: None,
         }
     }
 
@@ -887,9 +942,70 @@ mod launch_prep_tests {
             flags,
             unattended: Some(Unattended {
                 homes: Some(crate::workspace::factory_trust::AgentHomes::under(home)),
-                git_common: None,
             }),
+            link: None,
         }
+    }
+
+    /// An installed agent whose setup must not run.
+    struct NoSetup;
+
+    impl agent_runtime::AgentRuntime for NoSetup {
+        fn kind(&self) -> AgentKind {
+            AgentKind::ClaudeCode
+        }
+        fn fidelity(&self) -> agent_runtime::WaitFidelity {
+            agent_runtime::WaitFidelity::Exact
+        }
+        fn signal_kind(&self) -> agent_runtime::SignalKind {
+            agent_runtime::SignalKind::None
+        }
+        fn on_spawn(&self, path: &Path) -> std::io::Result<()> {
+            panic!("set up in {}", path.display())
+        }
+        fn command(&self, _: &Path) -> Option<agent_runtime::AgentCommand> {
+            Some(permission_mode_command())
+        }
+    }
+
+    #[test]
+    fn a_stage_whose_git_link_is_wrong_launches_nothing() {
+        use crate::workspace::factory_link::tests::Fixture;
+        let f = Fixture::new();
+        let linked = |f: &Fixture| FirstTurn::Stage {
+            prompt: "Read and follow X.".into(),
+            flags: Vec::new(),
+            unattended: None,
+            link: Some(StageLink {
+                repo_root: Some(f.repo.clone()),
+                worktree: f.wt.clone(),
+            }),
+        };
+        let exclude = f.repo.join(".git").join("info").join("exclude");
+        f.redirect();
+        let refused = AgentLaunchPrep {
+            path: f.wt.clone(),
+            runtime: Box::new(NoSetup),
+            ..claude_in(&f.wt)
+        }
+        .resolve(Some(linked(&f)));
+        assert!(refused.command.is_none());
+        assert_eq!(
+            refused.link_refused,
+            Some(format!(
+                "the worktree's git link points somewhere else ({}); check {} and Retry",
+                f.evil.join(".git").display(),
+                f.wt.join(".git").display()
+            ))
+        );
+        assert!(!std::fs::read_to_string(&exclude).unwrap_or_default().contains(".harness/"));
+        // An intact link launches, with `.harness/` excluded first.
+        let f = Fixture::new();
+        let exclude = f.repo.join(".git").join("info").join("exclude");
+        let launched = claude_in(&f.wt).resolve(Some(linked(&f)));
+        assert_eq!(launched.link_refused, None);
+        assert!(launched.command.is_some());
+        assert!(std::fs::read_to_string(&exclude).unwrap().contains(".harness/"));
     }
 
     #[test]
@@ -1037,6 +1153,17 @@ mod launch_prep_tests {
         assert_eq!(verified_git_dirs(found.clone(), Some(common)), found);
         assert_eq!(verified_git_dirs(found.clone(), Some(Path::new("/elsewhere/.git"))), None);
         assert_eq!(verified_git_dirs(found.clone(), None), found);
+        // A worktree whose `.git` file was pointed at the repo's own git
+        // dir finds the right common dir, but would make all of `.git`
+        // (its hooks and config) writable: no root at all.
+        std::fs::write(linked.join(".git"), format!("gitdir: {}\n", git_dir.display())).unwrap();
+        let found = commit_git_dirs(&linked);
+        assert_eq!(found, Some((git_dir.clone(), git_dir.clone())));
+        assert_eq!(verified_git_dirs(found.clone(), Some(common)), None);
+        assert_eq!(verified_git_dirs(found, None), None);
+        let dirs = verified_git_dirs(commit_git_dirs(&linked), Some(common));
+        let args = unattended_launch_args(&AgentKind::Codex, &[], dirs.as_ref());
+        assert!(!args.iter().any(|a| a.contains("writable_roots")), "{args:?}");
     }
 
     #[test]
@@ -1055,12 +1182,12 @@ mod launch_prep_tests {
                 unattended: stage_unattended(
                     permissions,
                     || Some(crate::workspace::factory_trust::AgentHomes::under(home.path())),
-                    None,
                 ),
+                link: None,
             }
         };
         // Guarded never even looks up the home.
-        assert!(stage_unattended(Permissions::Guarded, || panic!("home looked up"), None).is_none());
+        assert!(stage_unattended(Permissions::Guarded, || panic!("home looked up")).is_none());
         let guarded = claude_in(worktree.path())
             .resolve(Some(first(Permissions::Guarded)))
             .command

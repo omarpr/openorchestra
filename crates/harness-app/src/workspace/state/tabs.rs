@@ -245,6 +245,10 @@ impl HarnessWorkspace {
                 .await;
             let launch = view
                 .update_in(cx, |ws, window, cx| {
+                    if let Some(note) = &resolved.link_refused {
+                        ws.factory_stage_link_refused(&key, tab_id, note, window, cx);
+                        return None;
+                    }
                     if resolved.review_cli_missing {
                         ws.abandon_missing_review_cli(
                             &key,

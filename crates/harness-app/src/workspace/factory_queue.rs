@@ -19,6 +19,31 @@ fn taking_slots<'a>(runs: impl IntoIterator<Item = &'a CapRun<'a>>) -> usize {
     runs.into_iter().filter(|(r, bp)| r.counts_toward_cap(bp)).count()
 }
 
+/// How many slots under `cap` (below 1 taken as 1) are free among `runs`,
+/// with `reserved` more taken: limited runs whose continue is on its way,
+/// running again once it lands.
+pub(crate) fn free_slots(runs: &[CapRun], cap: u32, reserved: usize) -> usize {
+    (cap.max(1) as usize).saturating_sub(taking_slots(runs) + reserved)
+}
+
+/// The ids of the limited runs among `due` (each `(until, id)`: a run whose
+/// limit is due, with when it reset) that may continue now: in order of
+/// `until`, then id, as many as [`free_slots`] leaves. The rest stay
+/// limited until a slot frees.
+pub(crate) fn limit_continues(
+    runs: &[CapRun],
+    cap: u32,
+    reserved: usize,
+    due: &[(&str, &str)],
+) -> Vec<String> {
+    let mut due = due.to_vec();
+    due.sort();
+    due.into_iter()
+        .take(free_slots(runs, cap, reserved))
+        .map(|(_, id)| id.to_string())
+        .collect()
+}
+
 /// The agents no queued run may start on now (as `AgentKind::as_str`
 /// names them): one a run among `runs` waits out a usage limit on, or one
 /// a run is parked on because it isn't signed in. The hold lasts as long
@@ -49,7 +74,7 @@ pub(crate) fn queue_next(
     held: &HashSet<String>,
     agent_of: impl Fn(&Run, &Blueprint) -> Option<String>,
 ) -> Vec<String> {
-    let free = (cap.max(1) as usize).saturating_sub(taking_slots(runs));
+    let free = free_slots(runs, cap, 0);
     let all: Vec<&Run> = runs.iter().map(|(r, _)| *r).collect();
     let is_held = |id: &str| {
         runs.iter()
@@ -141,6 +166,47 @@ mod tests {
     fn next(runs: &[Run], bp: &Blueprint, cap: u32) -> Vec<String> {
         let all: Vec<&Run> = runs.iter().collect();
         queue_next(&with(runs, bp), cap, &held_agents(&all), agent_of)
+    }
+
+    #[test]
+    fn limited_runs_continue_at_the_reset_only_into_free_slots() {
+        let bp = Blueprint::builtin();
+        let limited = |id: &str| {
+            on(
+                "claude",
+                run(id, "1", RunState::Limited {
+                    stage: "spec".into(),
+                    agent: "claude-code".into(),
+                    until: "2026-11-29T15:00:00Z".into(),
+                }),
+            )
+        };
+        let mut runs = vec![
+            limited("c1"),
+            limited("c2"),
+            limited("c3"),
+            on("codex-1", running("x1")),
+            on("codex-2", running("x2")),
+            on("codex-3", running("x3")),
+        ];
+        // Each due at the reset, with when its limit reset.
+        let due = [
+            ("2026-11-29T15:00:00Z", "c3"),
+            ("2026-11-29T15:00:00Z", "c1"),
+            ("2026-11-29T14:30:00Z", "c2"),
+        ];
+        // Cap 3, three Codex runs running: none continues.
+        assert!(limit_continues(&with(&runs, &bp), 3, 0, &due).is_empty());
+        // One finishes: the first by its reset, then id.
+        runs[5].state = RunState::Completed;
+        assert_eq!(limit_continues(&with(&runs, &bp), 3, 0, &due), ["c2"]);
+        runs[4].state = RunState::Completed;
+        assert_eq!(limit_continues(&with(&runs, &bp), 3, 0, &due), ["c2", "c1"]);
+        // A continue on its way takes its slot already.
+        assert_eq!(limit_continues(&with(&runs, &bp), 3, 1, &due[..2]), ["c1"]);
+        assert_eq!(free_slots(&with(&runs, &bp), 3, 2), 0);
+        // The limited runs themselves take none.
+        assert_eq!(free_slots(&with(&runs[..3], &bp), 3, 0), 3);
     }
 
     #[test]
