@@ -215,6 +215,9 @@ fn age_key(run: &Run) -> (u64, &str, &str) {
 pub(crate) enum Group {
     NeedsYou,
     Running,
+    /// Waiting out an agent's usage limit: neither running nor waiting on
+    /// you.
+    Limited,
     Queued,
     Failed,
     Done,
@@ -225,6 +228,7 @@ pub(crate) fn group_header(group: Group, rows: usize) -> String {
     let name = match group {
         Group::NeedsYou => "Needs you",
         Group::Running => "Running",
+        Group::Limited => "Waiting on limit",
         Group::Queued => "Queued",
         Group::Failed => "Failed",
         Group::Done => "Done",
@@ -237,10 +241,10 @@ pub(crate) fn group_of(run: &Run) -> Group {
         RunState::AwaitingApproval { .. } | RunState::NeedsYou { .. } => Group::NeedsYou,
         // An idea and its held items are shown under the item they wait on
         // ([`grouped`]).
-        RunState::Running { .. }
-        | RunState::Split { .. }
-        | RunState::Held { .. }
-        | RunState::Limited { .. } => Group::Running,
+        RunState::Running { .. } | RunState::Split { .. } | RunState::Held { .. } => {
+            Group::Running
+        }
+        RunState::Limited { .. } => Group::Limited,
         RunState::Queued { .. } => Group::Queued,
         RunState::Failed { .. } => Group::Failed,
         RunState::Completed => Group::Done,
@@ -319,9 +323,16 @@ fn list_rows(entries: &[BoardEntry]) -> Vec<ListRow<'_>> {
 pub(crate) fn grouped(entries: &[BoardEntry]) -> Vec<(Group, Vec<ListRow<'_>>)> {
     let places = queue_places(entries);
     let rows = list_rows(entries);
-    [Group::NeedsYou, Group::Running, Group::Queued, Group::Failed, Group::Done]
-        .into_iter()
-        .filter_map(|group| {
+    [
+        Group::NeedsYou,
+        Group::Running,
+        Group::Limited,
+        Group::Queued,
+        Group::Failed,
+        Group::Done,
+    ]
+    .into_iter()
+    .filter_map(|group| {
             let mut rows: Vec<ListRow> = rows
                 .iter()
                 .filter(|r| group_of(&r.current.run) == group)
@@ -554,7 +565,7 @@ pub(crate) fn row_line(bp: Option<&Blueprint>, run: &Run, now_secs: u64) -> Stri
         RunState::Failed { stage, reason } => format!("{stage} failed: {}", one_line(reason)),
         RunState::Split { items } => format!("split into {items} items"),
         RunState::Queued { .. } => "queued".to_string(),
-        RunState::Limited { agent, .. } => format!("waiting on {agent}'s usage limit"),
+        RunState::Limited { until, .. } => until_text(until, now_secs, local_offset_secs()),
         RunState::Held { on } => format!("held after item {on}"),
         RunState::Completed => match pr_url(bp, run) {
             Some(url) => {
@@ -988,6 +999,16 @@ pub(crate) fn row_action(
     }
 }
 
+/// A limited run's row line: when its limit resets (`until`, RFC 3339), as
+/// [`display_stamp`] shows a time, `until 10:20am`; the stamp as written
+/// when it cannot be read.
+pub(crate) fn until_text(until: &str, now_secs: u64, offset_secs: i32) -> String {
+    let when = chrono::DateTime::parse_from_rfc3339(until)
+        .map(|t| display_stamp(&t.timestamp().to_string(), now_secs, offset_secs))
+        .unwrap_or_else(|_| until.to_string());
+    format!("until {when}")
+}
+
 /// `stamp` (epoch seconds) as local 12-hour time, `4:55am`; with the date
 /// in front when it is not the same local day as `now_secs`,
 /// `Nov 26, 9:46pm`, and the year too when it is not the same year,
@@ -1035,7 +1056,7 @@ pub(crate) fn factory_summary(
         match group_of(run) {
             // An archived task's runs are never moved on again: one left
             // waiting or running when it was archived is history, not work.
-            Group::NeedsYou | Group::Running | Group::Queued if e.archived => {}
+            Group::NeedsYou | Group::Running | Group::Limited | Group::Queued if e.archived => {}
             Group::NeedsYou => need_you += 1,
             // Only a run at work counts, as in the list's Running group: an
             // item does, its split idea and the items held on it or queued
@@ -1045,7 +1066,8 @@ pub(crate) fn factory_summary(
                     running += 1;
                 }
             }
-            Group::Failed => {}
+            // Waiting out a limit is neither running nor waiting on you.
+            Group::Limited | Group::Failed => {}
             Group::Done => {
                 let finished = run
                     .current()
@@ -1823,6 +1845,63 @@ pub(crate) mod tests {
 
     fn running(stage: &str) -> RunState {
         RunState::Running { stage: stage.into() }
+    }
+
+    #[test]
+    fn waiting_on_limit_group_shows_until() {
+        // 14:00Z, 9:00am at UTC−5.
+        let (now, offset) = (1_795_960_800, -5 * 3600);
+        let limited = run(
+            "limited",
+            "1795950000",
+            RunState::Limited {
+                stage: "implement".into(),
+                agent: "codex".into(),
+                until: "2026-11-29T15:20:00Z".into(),
+            },
+        );
+        let going = run("going", "1795950001", RunState::Running { stage: "spec".into() });
+        let asking = run(
+            "asking",
+            "1795950002",
+            RunState::NeedsYou {
+                stage: "spec".into(),
+                question: "q".into(),
+            },
+        );
+        let entries = [
+            entry(limited.clone(), true),
+            entry(going, true),
+            entry(asking, true),
+        ];
+        let g = grouped(&entries);
+        let order: Vec<Group> = g.iter().map(|(g, _)| *g).collect();
+        // Its own group, after Running: it neither runs nor needs you.
+        assert_eq!(order, [Group::NeedsYou, Group::Running, Group::Limited]);
+        assert_eq!(row_ids(&g[2].1), ["limited"]);
+        assert_eq!(group_header(Group::Limited, 1), "Waiting on limit (1)");
+        // Each row says until when, in local time.
+        assert_eq!(until_text("2026-11-29T15:20:00Z", now, offset), "until 10:20am");
+        assert_eq!(
+            until_text("2026-11-30T15:20:00Z", now, offset),
+            "until Nov 30, 10:20am"
+        );
+        assert_eq!(until_text("soon", now, offset), "until soon");
+        assert_eq!(
+            row_line(None, &limited, now),
+            until_text("2026-11-29T15:20:00Z", now, local_offset_secs())
+        );
+        // Not "needs you", and not running, in the sidebar's figures.
+        assert_eq!(factory_summary(&entries[..1], now, offset), (0, String::new()));
+        // The task's run bar names the agent for people.
+        use crate::workspace::factory::{FactoryBarAction, factory_bar_text};
+        assert_eq!(
+            factory_bar_text(None, &limited, true),
+            Some((
+                "Factory: implement is waiting for Codex's usage limit".to_string(),
+                FactoryBarAction::None
+            ))
+        );
     }
 
     fn entry(r: Run, newest: bool) -> BoardEntry {

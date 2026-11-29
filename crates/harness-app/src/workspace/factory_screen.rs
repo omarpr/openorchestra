@@ -29,6 +29,14 @@ pub(crate) const UNKNOWN_WAIT_PARK: Duration = Duration::from_secs(10 * 60);
 /// How long a usage limit with no reset time on screen is waited out.
 pub(crate) const LIMIT_NO_RESET_WAIT: Duration = Duration::from_secs(60 * 60);
 
+/// How long past a usage limit's reset its run continues: the reset shown
+/// is to the minute, and the agent's own clock may run a little behind.
+pub(crate) const LIMIT_SLACK: Duration = Duration::from_secs(60);
+
+/// How long a run whose limit is due waits for its tab's screen to be read
+/// before it parks: nothing is typed into a screen that was not read.
+pub(crate) const LIMIT_READ_WAIT: Duration = Duration::from_secs(2 * 60);
+
 /// How long an agent that has not reported any state is given before its
 /// screen is read: a reloaded run's status files are read when watching
 /// starts, and a working agent must not be judged by its screen meanwhile.
@@ -91,6 +99,20 @@ pub(crate) fn permission_note(stage: &str, line: &str) -> String {
 /// The park note for a stage whose agent waits on something unrecognised.
 pub(crate) fn unknown_note(stage: &str) -> String {
     format!("{stage} is waiting on something openOrchestra doesn't recognise; check its tab")
+}
+
+/// The park note for a run whose agent is still at its usage limit after
+/// waiting it out twice, or whose limit menu offers no way to wait. `agent`
+/// is its display name. Parked, the run is under **Needs you**, which is
+/// the copy's `Needs you · ` (its group and state pill).
+pub(crate) fn limit_note(agent: &str) -> String {
+    format!("{agent} is still at its usage limit")
+}
+
+/// The park note for a stage whose agent could not be typed into, with
+/// why.
+pub(crate) fn type_failed_note(stage: &str, error: &str) -> String {
+    format!("couldn't type into the {stage} tab ({error}); open it and Retry")
 }
 
 /// One entry of an agent's table: `needles`, normalised, found in order,
@@ -442,6 +464,99 @@ pub(crate) fn prompt_line(
     let (e, at) = bottom_match(kind, &s, baseline)?;
     matches!(e.cause, StopKind::Permission | StopKind::Trust)
         .then(|| s.prompt_line(s.line_at(at), *kind == AgentKind::ClaudeCode))
+}
+
+/// What a limited agent's screen shows when its limit is due, which says
+/// how the run continues.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum ResetScreen {
+    /// The limit is shown as a numbered menu, and this option waits or
+    /// continues: its number is typed.
+    Pick(u32),
+    /// The limit is shown as a numbered menu, and no option waits or
+    /// continues (they upgrade, switch or buy extra usage): nothing is
+    /// typed, and the run parks.
+    NoFit,
+    /// The agent shows something else it stopped on, below the limit: a
+    /// login, a permission or a trust prompt. Nothing is typed; the run
+    /// parks on it.
+    Stopped(StopCause),
+    /// No menu: `continue` is typed, as a nudge is.
+    Plain,
+}
+
+/// Whether a limit menu's option `text` waits for the limit or continues
+/// after it, rather than upgrading, switching model or buying usage.
+fn waits_out_the_limit(text: &str) -> bool {
+    let text = text.to_lowercase();
+    (text.contains("wait") || text.contains("continue"))
+        && !["upgrade", "switch", "extra usage"]
+            .iter()
+            .any(|no| text.contains(no))
+}
+
+/// A numbered menu option, `1. Switch to another model` (a cleaned line,
+/// with or without the cursor before it): its number and its text.
+fn menu_option(line: &str) -> Option<(u32, &str)> {
+    let line = line.trim_start_matches(['❯', '>', '›', '▶', '→', '*', '●', '○', ' ']);
+    let (n, rest) = number(line)?;
+    let text = rest
+        .strip_prefix(['.', ')'])?
+        .strip_prefix(' ')?
+        .trim();
+    (!text.is_empty()).then_some((n, text))
+}
+
+impl Screen {
+    /// The options of the numbered menu the limit text on line `anchor`
+    /// belongs to: the run of option lines through `anchor`, or else the
+    /// first one starting within a few lines below it. A numbered list
+    /// above the limit (the agent's own output) is never its menu. Empty
+    /// when it has none.
+    fn limit_menu(&self, anchor: usize) -> Vec<(u32, &str)> {
+        let is_option = |i: usize| self.lines.get(i).and_then(|l| menu_option(l));
+        let first = if is_option(anchor).is_some() {
+            (0..=anchor)
+                .rev()
+                .take_while(|&i| is_option(i).is_some())
+                .last()
+                .unwrap_or(anchor)
+        } else {
+            match (anchor + 1..=anchor + 6).find(|&i| is_option(i).is_some()) {
+                Some(i) => i,
+                None => return Vec::new(),
+            }
+        };
+        (first..self.lines.len()).map_while(is_option).collect()
+    }
+}
+
+/// What `kind`'s agent, at its usage limit, shows on `screen` now that the
+/// limit is due (see [`ResetScreen`]). The limit's own lines were stale
+/// from the moment it was seen, so the menu is read past `baseline`; a
+/// newer prompt below it is read with it.
+pub(crate) fn reset_screen(
+    kind: &AgentKind,
+    screen: &str,
+    now: DateTime<Utc>,
+    baseline: Option<&[usize]>,
+) -> ResetScreen {
+    let s = Screen::new(screen);
+    match bottom_match(kind, &s, None) {
+        Some((e, at)) if e.cause == StopKind::Limit => {
+            let menu = s.limit_menu(s.line_at(at));
+            if menu.is_empty() {
+                return ResetScreen::Plain;
+            }
+            menu.iter()
+                .find(|(_, text)| waits_out_the_limit(text))
+                .map_or(ResetScreen::NoFit, |(n, _)| ResetScreen::Pick(*n))
+        }
+        _ => match screen_cause_since(kind, screen, now, baseline) {
+            Some(c) if c.kind() != StopKind::Limit => ResetScreen::Stopped(c),
+            _ => ResetScreen::Plain,
+        },
+    }
 }
 
 /// When a usage limit shown in `text` resets, relative to `now`: a time of
@@ -929,6 +1044,52 @@ mod tests {
                 until: parse_reset("resets 3pm", now())
             })
         );
+    }
+
+    #[test]
+    fn a_limit_menu_picks_the_wait_option() {
+        let claude = AgentKind::ClaudeCode;
+        let reset = |screen: &str| reset_screen(&claude, screen, now(), None);
+        // Claude's limit menu: the wait option, by its number on screen,
+        // never the switch above it.
+        let menu = "  ⎿  You've hit your session limit · resets 3pm\n\n  What do you want to do?\n\n  ❯ 1. Switch to another model\n    2. Wait for limit to reset\n\n  Esc to cancel";
+        assert_eq!(reset(menu), ResetScreen::Pick(2));
+        // The menu without the message above it.
+        let menu = "  What do you want to do?\n\n  ❯ 1. Switch to another model\n    2. Wait for limit to reset  Resets 3pm\n\n  Esc to cancel";
+        assert_eq!(reset(menu), ResetScreen::Pick(2));
+        // A continue option, under the message, below an upgrade.
+        let menu = "  You've hit your limit · resets 3pm\n  ❯ 1. Upgrade your plan\n    2. Continue once the limit resets\n";
+        assert_eq!(reset(menu), ResetScreen::Pick(2));
+        // Waiting with extra usage is buying it: no option fits.
+        let menu = "  You've hit your limit · resets 3pm\n  ❯ 1. Upgrade to Max\n    2. Wait less with extra usage\n    3. Switch to another model\n";
+        assert_eq!(reset(menu), ResetScreen::NoFit);
+        // A plain message has no menu: `continue` is typed.
+        assert_eq!(
+            reset(&claude_turn("You've hit your limit · resets 3pm")),
+            ResetScreen::Plain
+        );
+        // The agent's own numbered list above the message is no menu.
+        let list = claude_turn(
+            "Done so far:\n     1. Wait for the build\n     2. Continue with the tests\n  ⎿  You've hit your limit · resets 3pm",
+        );
+        assert_eq!(reset(&list), ResetScreen::Plain);
+        // A prompt below the limit is what the agent stopped on since.
+        let prompt = "  ⎿  You've hit your limit · resets 3pm\n Bash command\n   rm -rf build\n Do you want to proceed?\n ❯ 1. Yes\n   2. No, and tell Claude what to do differently (esc)";
+        assert!(matches!(
+            reset(prompt),
+            ResetScreen::Stopped(StopCause::Permission { .. })
+        ));
+        // Codex shows no menu at its limit.
+        assert_eq!(
+            reset_screen(
+                &AgentKind::Codex,
+                "■ You've hit your usage limit. Try again at 3:05 PM.",
+                now(),
+                None
+            ),
+            ResetScreen::Plain
+        );
+        assert_eq!(limit_note("Codex"), "Codex is still at its usage limit");
     }
 
     #[test]

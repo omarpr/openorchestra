@@ -1076,7 +1076,7 @@ impl Run {
     /// The stage a `Queued` or `Held` run starts at once it goes on: that
     /// of the attempt it was queued on, else its first stage (where
     /// [`Run::start_queued`] begins).
-    fn waiting_stage(&self, bp: &Blueprint) -> String {
+    pub fn waiting_stage(&self, bp: &Blueprint) -> String {
         match self.queued_attempt() {
             Some(a) => a.stage.clone(),
             None => self.first_stage(bp),
@@ -1302,7 +1302,11 @@ impl Run {
 
     pub fn retry(&mut self, bp: &Blueprint, note: Option<&str>, now: &str) -> Step {
         let stage = match &self.state {
-            RunState::NeedsYou { stage, .. } | RunState::Failed { stage, .. } => stage.clone(),
+            // A limited run is retried by the app when its agent's tab is
+            // gone at the reset.
+            RunState::NeedsYou { stage, .. }
+            | RunState::Failed { stage, .. }
+            | RunState::Limited { stage, .. } => stage.clone(),
             _ => return Step::Park,
         };
         // An answer given in place that the agent never acted on goes to
@@ -3725,5 +3729,34 @@ mod tests {
         run.limit_continued_at = Some(T.into());
         run.retry(&bp, None, T2);
         assert_eq!((run.limit_streak, run.limit_continued_at), (0, None));
+    }
+
+    #[test]
+    fn a_limited_run_retries_in_a_fresh_attempt() {
+        // Its agent's tab is gone at the reset: the stage starts over.
+        let (bp, mut run) = limited_run();
+        let before = run.attempts.len();
+        assert!(
+            matches!(run.retry(&bp, None, T2), Step::Start { ref stage, .. } if stage == "fix")
+        );
+        assert_eq!(run.attempts.len(), before + 1);
+        assert_eq!(
+            run.state,
+            RunState::Running {
+                stage: "fix".into()
+            }
+        );
+        assert_eq!(run.limit_streak, 0);
+    }
+
+    #[test]
+    fn a_queued_run_waits_at_the_stage_it_starts_at() {
+        let bp = loop_bp();
+        let (mut run, _) = Run::start("r1", "t1", "x", &bp, BTreeMap::new(), T);
+        let begun = run.current().unwrap().stage.clone();
+        run.state = RunState::Queued { since: T.into() };
+        assert_eq!(run.waiting_stage(&bp), begun);
+        run.attempts.clear();
+        assert_eq!(run.waiting_stage(&bp), bp.start);
     }
 }

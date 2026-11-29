@@ -3,6 +3,10 @@
 //! ([`Run::counts_toward_cap`], by the run's own workflow); a run that
 //! would launch an agent or a foreman job while the cap is full waits as
 //! `Queued`, and the oldest queued run starts as soon as a slot frees.
+//! While an agent is held ([`held_agents`]), the queued runs whose next
+//! stage runs on it stay in line, and those behind them may start.
+
+use std::collections::HashSet;
 
 use ::factory::{Blueprint, Run, RunState};
 
@@ -15,13 +19,49 @@ fn taking_slots<'a>(runs: impl IntoIterator<Item = &'a CapRun<'a>>) -> usize {
     runs.into_iter().filter(|(r, bp)| r.counts_toward_cap(bp)).count()
 }
 
+/// The agents no queued run may start on now (as `AgentKind::as_str`
+/// names them): one a run among `runs` waits out a usage limit on, or one
+/// a run is parked on because it isn't signed in. The hold lasts as long
+/// as that state: it ends once the run runs again, is retried, stopped or
+/// failed, or its park clears.
+pub(crate) fn held_agents(runs: &[&Run]) -> HashSet<String> {
+    runs.iter()
+        .filter_map(|r| match &r.state {
+            RunState::Limited { agent, .. } => Some(agent.clone()),
+            RunState::NeedsYou { .. } => r
+                .parked_on
+                .as_ref()
+                .filter(|p| p.cause == "login")
+                .map(|p| p.agent.clone()),
+            _ => None,
+        })
+        .collect()
+}
+
 /// The ids of the queued runs among `runs` to start now: oldest
 /// `Queued.since` first (ties by id), while the runs that take a slot
-/// number fewer than `cap`. A cap below 1 is taken as 1.
-pub(crate) fn queue_next(runs: &[CapRun], cap: u32) -> Vec<String> {
+/// number fewer than `cap`, passing over each whose next stage runs on an
+/// agent in `held` (`agent_of`: that agent; `None`, not known, is never
+/// held). A cap below 1 is taken as 1.
+pub(crate) fn queue_next(
+    runs: &[CapRun],
+    cap: u32,
+    held: &HashSet<String>,
+    agent_of: impl Fn(&Run, &Blueprint) -> Option<String>,
+) -> Vec<String> {
     let free = (cap.max(1) as usize).saturating_sub(taking_slots(runs));
     let all: Vec<&Run> = runs.iter().map(|(r, _)| *r).collect();
-    queue_order(&all).into_iter().take(free).collect()
+    let is_held = |id: &str| {
+        runs.iter()
+            .find(|(r, _)| r.id == id)
+            .and_then(|(r, bp)| agent_of(r, bp))
+            .is_some_and(|agent| held.contains(&agent))
+    };
+    queue_order(&all)
+        .into_iter()
+        .filter(|id| !is_held(id))
+        .take(free)
+        .collect()
 }
 
 /// The ids of the queued runs among `runs` in line: oldest `Queued.since`
@@ -49,7 +89,9 @@ pub(crate) fn cap_full(runs: &[CapRun], run_id: &str, cap: u32) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::workspace::factory::queued_agent;
     use crate::workspace::factory_board::tests::run;
+    use agent_runtime::AgentKind;
 
     fn queued(id: &str, since: &str) -> Run {
         run(id, "1", RunState::Queued { since: since.into() })
@@ -75,6 +117,124 @@ mod tests {
         run(id, "1", RunState::Running { stage: stage.into() })
     }
 
+    /// The agent each test run's next stage runs on: a Codex task's for a
+    /// task id starting `codex`, else Claude Code's.
+    fn agent_of(r: &Run, bp: &Blueprint) -> Option<String> {
+        let kind = if r.task_id.starts_with("codex") {
+            AgentKind::Codex
+        } else {
+            AgentKind::ClaudeCode
+        };
+        queued_agent(r, bp, &kind)
+    }
+
+    fn on(task: &str, mut r: Run) -> Run {
+        r.task_id = task.into();
+        r
+    }
+
+    /// [`queue_next`] with no agent held.
+    fn unheld(runs: &[CapRun], cap: u32) -> Vec<String> {
+        queue_next(runs, cap, &HashSet::new(), |_, _| None)
+    }
+
+    fn next(runs: &[Run], bp: &Blueprint, cap: u32) -> Vec<String> {
+        let all: Vec<&Run> = runs.iter().collect();
+        queue_next(&with(runs, bp), cap, &held_agents(&all), agent_of)
+    }
+
+    #[test]
+    fn a_limited_agent_holds_its_queued_runs_only() {
+        let bp = Blueprint::builtin();
+        let limited = RunState::Limited {
+            stage: "spec".into(),
+            agent: "codex".into(),
+            until: "2026-11-29T15:00:00Z".into(),
+        };
+        let mut runs = vec![
+            on("codex-a", run("limited", "1", limited.clone())),
+            on("codex-b", queued("codex-next", "1764150001")),
+            on("claude", queued("claude-next", "1764150002")),
+            // Already running on Codex: the hold does not touch it.
+            on("codex-c", running("codex-busy")),
+        ];
+        let all: Vec<&Run> = runs.iter().collect();
+        assert_eq!(held_agents(&all), HashSet::from(["codex".to_string()]));
+        // First in line, the Codex run stays queued; the Claude Code run
+        // behind it takes the free slot.
+        assert_eq!(next(&runs, &bp, 2), ["claude-next"]);
+        assert_eq!(next(&runs, &bp, 9), ["claude-next"]);
+        // The limited run takes no slot, the running one does.
+        assert!(next(&runs, &bp, 1).is_empty());
+        // A Claude Code task whose next stage runs on the other agent is
+        // held too, and a Codex task's is not.
+        let mut other = bp.clone();
+        other.stages.get_mut(&other.start.clone()).unwrap().agent = Some("other".into());
+        assert_eq!(next(&runs, &other, 9), ["codex-next"]);
+        // The hold ends once the limited run runs again ...
+        runs[0].state = RunState::Running { stage: "spec".into() };
+        assert_eq!(next(&runs, &bp, 9), ["codex-next", "claude-next"]);
+        // ... or is stopped ...
+        runs[0].state = limited.clone();
+        runs[0].stop(&bp, "2");
+        assert_eq!(next(&runs, &bp, 9), ["codex-next", "claude-next"]);
+        // ... or fails.
+        runs[0].state = limited.clone();
+        assert_eq!(next(&runs, &bp, 9), ["claude-next"]);
+        runs[0].state = RunState::Failed {
+            stage: "spec".into(),
+            reason: "the agent gave up".into(),
+        };
+        assert_eq!(next(&runs, &bp, 9), ["codex-next", "claude-next"]);
+    }
+
+    #[test]
+    fn a_held_agent_holds_no_foreman_stage() {
+        let bp = ready_pr();
+        let foreman = bp
+            .stages
+            .iter()
+            .find(|(_, s)| bp.is_foreman(s))
+            .map(|(name, _)| name.clone())
+            .unwrap();
+        let limited = RunState::Limited {
+            stage: "implement".into(),
+            agent: "codex".into(),
+            until: "2026-11-29T15:00:00Z".into(),
+        };
+        // Queued on its foreman stage (it had begun it): no agent launches.
+        let mut job = on("codex-b", queued("codex-job", "1764150001"));
+        job.attempts
+            .push(crate::workspace::factory_board::tests::attempt(&foreman, "1", None));
+        let runs = vec![on("codex-a", run("limited", "1", limited)), job];
+        assert_eq!(next(&runs, &bp, 9), ["codex-job"]);
+    }
+
+    #[test]
+    fn a_login_park_holds_its_agent_too() {
+        let bp = Blueprint::builtin();
+        let (mut parked, _) = Run::start("parked", "codex-a", "x", &bp, Default::default(), "1");
+        let note = "Codex isn't signed in on this Mac; sign in in its tab, then Retry";
+        let login = ::factory::ParkedOn {
+            cause: "login".into(),
+            agent: "codex".into(),
+        };
+        parked.stalled_on(note, login, "2");
+        let mut runs = vec![
+            parked,
+            on("codex-b", queued("codex-next", "1764150001")),
+            on("claude", queued("claude-next", "1764150002")),
+        ];
+        assert_eq!(next(&runs, &bp, 9), ["claude-next"]);
+        // A park on a prompt holds nothing: the agent is signed in.
+        let mut prompt = runs.clone();
+        prompt[0].parked_on.as_mut().unwrap().cause = "permission".into();
+        assert_eq!(next(&prompt, &bp, 9), ["codex-next", "claude-next"]);
+        // The hold ends when the park does: the run resumes or is retried.
+        assert!(runs[0].resume_stalled());
+        assert_eq!(next(&runs, &bp, 9), ["codex-next", "claude-next"]);
+    }
+
     #[test]
     fn runs_waiting_on_ci_leave_their_slots_to_agents() {
         let bp = ready_pr();
@@ -85,15 +245,15 @@ mod tests {
         ];
         // Two runs waiting on CI take no slot: at a cap of 1 the queued run
         // starts, and may launch.
-        assert_eq!(queue_next(&with(&runs, &bp), 1), ["next"]);
+        assert_eq!(unheld(&with(&runs, &bp), 1), ["next"]);
         assert!(!cap_full(&with(&runs, &bp), "next", 1));
         // An agent implementing takes the one slot ...
         runs.push(at("agent", "implement"));
-        assert!(queue_next(&with(&runs, &bp), 1).is_empty());
+        assert!(unheld(&with(&runs, &bp), 1).is_empty());
         assert!(cap_full(&with(&runs, &bp), "next", 1));
         // ... and only it: at a cap of 2 the queued run starts beside it
         // and the two CI waits.
-        assert_eq!(queue_next(&with(&runs, &bp), 2), ["next"]);
+        assert_eq!(unheld(&with(&runs, &bp), 2), ["next"]);
     }
 
     #[test]
@@ -134,16 +294,16 @@ mod tests {
         ];
         let bp = Blueprint::builtin();
         let refs = with(&runs, &bp);
-        assert_eq!(queue_next(&refs, 1), Vec::<String>::new(), "the cap is full");
-        assert_eq!(queue_next(&refs, 2), ["early"]);
+        assert_eq!(unheld(&refs, 1), Vec::<String>::new(), "the cap is full");
+        assert_eq!(unheld(&refs, 2), ["early"]);
         // Equal stamps go by id, so the order never depends on load order.
-        assert_eq!(queue_next(&refs, 4), ["early", "mid-a", "mid-b"]);
-        assert_eq!(queue_next(&refs, 9), ["early", "mid-a", "mid-b", "late"]);
+        assert_eq!(unheld(&refs, 4), ["early", "mid-a", "mid-b"]);
+        assert_eq!(unheld(&refs, 9), ["early", "mid-a", "mid-b", "late"]);
         // A cap of 0 (a hand-edited prefs file) still lets one run.
         let idle: Vec<CapRun> = refs[1..].to_vec();
-        assert_eq!(queue_next(&idle, 0), ["early"]);
+        assert_eq!(unheld(&idle, 0), ["early"]);
         // Nothing queued, nothing to start.
-        assert!(queue_next(&refs[..1], 3).is_empty());
+        assert!(unheld(&refs[..1], 3).is_empty());
     }
 
     #[test]
@@ -176,7 +336,7 @@ mod tests {
         let bp = Blueprint::builtin();
         let refs = with(&runs, &bp);
         // Only `go` takes a slot of the two.
-        assert_eq!(queue_next(&refs, 2), ["next"]);
+        assert_eq!(unheld(&refs, 2), ["next"]);
         assert!(!cap_full(&refs, "new", 2));
         assert!(cap_full(&refs, "new", 1));
         // A run is never counted against itself.

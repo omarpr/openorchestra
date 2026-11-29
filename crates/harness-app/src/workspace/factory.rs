@@ -20,11 +20,12 @@ use super::factory_board::{
 };
 use super::factory_link::{GitLink, Linked};
 use super::factory_screen::{
-    LIMIT_NO_RESET_WAIT, QUIET_AFTER, ScreenRead, ScreenWatch, StopCause, StopKind,
-    UNKNOWN_WAIT_PARK, UNREPORTED_READ_AFTER, WAITING_SETTLE, login_note, permission_note,
-    prompt_line, screen_cause_since, screen_counts, unknown_note,
+    LIMIT_NO_RESET_WAIT, LIMIT_READ_WAIT, LIMIT_SLACK, QUIET_AFTER, ResetScreen, ScreenRead,
+    ScreenWatch, StopCause, StopKind, UNKNOWN_WAIT_PARK, UNREPORTED_READ_AFTER, WAITING_SETTLE,
+    limit_note, login_note, permission_note, prompt_line, reset_screen, screen_cause_since,
+    screen_counts, type_failed_note, unknown_note,
 };
-use super::factory_queue::{cap_full, queue_next, CapRun};
+use super::factory_queue::{cap_full, held_agents, queue_next, CapRun};
 use forge::Forge;
 use futures::future::Either;
 use std::collections::BTreeMap;
@@ -151,6 +152,28 @@ struct LiveRun {
     /// The quiet and waiting clocks of the current attempt's agent and
     /// screen, for telling why it stopped. Not persisted.
     watch: ScreenWatch,
+    /// What this session has done towards continuing a limited run. Not
+    /// persisted: after a restart it starts over.
+    limit: LimitWait,
+}
+
+/// What this session has done towards continuing a run that waits out a
+/// usage limit; cleared when it continues, starts over or parks.
+#[derive(Debug, Default)]
+pub(crate) struct LimitWait {
+    /// When this session first saw the limit due (its reset passed, or
+    /// **Continue now**): the wait for a readable screen counts from here,
+    /// not from the reset, which may have passed while the app was closed.
+    due_since: Option<Instant>,
+    /// The user asked to continue now (**Continue now**).
+    now: bool,
+    /// Keys are being sent to its agent, or its agent is being checked.
+    busy: bool,
+    /// A limit menu's option was typed, without Enter, and when: a menu
+    /// still showing it on a later read takes an Enter.
+    picked: Option<(u32, Instant)>,
+    /// Sends to its agent that could not be confirmed.
+    failed_sends: u32,
 }
 
 /// What a running CI watch pushed.
@@ -382,6 +405,7 @@ fn adopt_run(
         watching: None,
         preparing: None,
         watch,
+        limit: LimitWait::default(),
     };
     (live, interrupted)
 }
@@ -408,6 +432,7 @@ fn item_live(parent: &LiveRun, run: Run, lease: std::fs::File) -> LiveRun {
         watching: None,
         preparing: None,
         watch: ScreenWatch::default(),
+        limit: LimitWait::default(),
     }
 }
 
@@ -640,6 +665,18 @@ pub(crate) fn stage_agent_named(bp: &Blueprint, stage: &str, task_kind: &AgentKi
     bp.stage(stage)
         .map(|s| stage_agent(s, task_kind))
         .unwrap_or_else(|| task_kind.clone())
+}
+
+/// The agent (as `AgentKind::as_str` names it) queued run `run` of a task
+/// of `task_kind` launches once it leaves the queue: that of the stage it
+/// starts or resumes at ([`Run::waiting_stage`]). `None` for a foreman
+/// stage, which launches no agent.
+pub(crate) fn queued_agent(run: &Run, bp: &Blueprint, task_kind: &AgentKind) -> Option<String> {
+    let stage = run.waiting_stage(bp);
+    if bp.stage(&stage).is_some_and(|s| bp.is_foreman(s)) {
+        return None;
+    }
+    Some(stage_agent_named(bp, &stage, task_kind).as_str().to_string())
 }
 
 /// The launch flags that set a stage's `model` and `effort` on an agent of
@@ -1159,6 +1196,257 @@ pub(crate) fn stalled_agent_back(tab_open: bool, state: Option<AgentState>) -> b
     tab_open && state == Some(AgentState::Running)
 }
 
+/// Now as an RFC 3339 stamp (`2026-11-29T15:01:00Z`), which the limit calls
+/// ([`Run::limited`], [`Run::continue_after_limit`], [`Run::limit_again`])
+/// compare. Every other stamp of a run stays in epoch seconds.
+pub(crate) fn now_rfc3339() -> String {
+    chrono::Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Secs, true)
+}
+
+/// How long past due a usage limit that resets at `until` (RFC 3339) is at
+/// `now`: due [`LIMIT_SLACK`] after the reset; `None` before. A reset that
+/// cannot be read is due at once.
+pub(crate) fn limit_due(until: &str, now: chrono::DateTime<chrono::Utc>) -> Option<Duration> {
+    let Ok(until) = chrono::DateTime::parse_from_rfc3339(until) else {
+        return Some(Duration::ZERO);
+    };
+    let due = until.with_timezone(&chrono::Utc)
+        + chrono::TimeDelta::from_std(LIMIT_SLACK).unwrap_or_default();
+    (now >= due).then(|| (now - due).to_std().unwrap_or_default())
+}
+
+/// How long this session has seen `wait`'s limit, which resets at `until`
+/// (see [`limit_due`]), as due at `at` (`now` on the wall clock); `None`
+/// while it is not. The first tick that sees it due (a restart long after
+/// the reset too) starts the clock.
+pub(crate) fn limit_due_for(
+    wait: &mut LimitWait,
+    until: &str,
+    now: chrono::DateTime<chrono::Utc>,
+    at: Instant,
+) -> Option<Duration> {
+    if !wait.now && limit_due(until, now).is_none() {
+        return None;
+    }
+    Some(at.saturating_duration_since(*wait.due_since.get_or_insert(at)))
+}
+
+/// What the tick knows of a limited run (see [`limit_decision`]).
+#[derive(Debug, Clone)]
+pub(crate) struct LimitView {
+    /// The probe read the stage's result: its agent was continued in its
+    /// tab by the user, and finished.
+    pub probed: bool,
+    /// Its agent's record changed since the limit, and it reports running:
+    /// the owner continued it in its tab.
+    pub back: bool,
+    /// Keys are on their way, or the agent is being checked
+    /// ([`LimitWait::busy`]).
+    pub busy: bool,
+    /// How long this session has seen the limit due ([`limit_due_for`]);
+    /// `None` while it is not.
+    pub due_for: Option<Duration>,
+    /// The attempt's tab is open.
+    pub tab_open: bool,
+    /// The agent's own record went away after it had one: it exited.
+    pub gone: bool,
+    /// A limit menu's option typed without Enter, and how long ago.
+    pub picked: Option<(u32, Duration)>,
+    /// What its screen shows ([`reset_screen`]), read after the last keys
+    /// sent; `None` while there is no such read.
+    pub screen: Option<ResetScreen>,
+}
+
+/// What is sent to a limited run's agent; each is sent only once the agent
+/// is seen alive.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum LimitSend {
+    /// A line and Enter: `continue`, as a nudge types.
+    Line(String),
+    /// A limit menu option's number, without Enter: a menu that confirms
+    /// on the digit gets no stray Enter.
+    Pick(u32),
+    /// Enter alone, for a menu that still shows the option picked.
+    Enter,
+    /// Nothing: the screen could not be read, so only whether the agent is
+    /// still there is checked.
+    Check,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum LimitDecision {
+    /// Continue, then apply what the probe read.
+    Apply,
+    Wait,
+    /// Continue, typing nothing: the owner continued the agent, or the
+    /// menu option picked was taken.
+    Continue,
+    /// The agent's tab or process is gone: a fresh attempt of the stage.
+    Fresh,
+    /// Send this to the agent, then go on as [`limit_outcome`] says.
+    Send(LimitSend),
+    /// Park with [`limit_note`]: the limit menu offers no way to wait.
+    ParkLimit,
+    /// Continue, then park on what the screen shows instead of the limit.
+    Stopped(StopCause),
+}
+
+/// What a limited run's tick does, in order: a result read wins; nothing
+/// happens while keys are on their way; an agent the owner continued is
+/// continued, due or not; nothing more before the limit is due; then a
+/// gone tab or agent gets a fresh attempt; then by its screen, which must
+/// have been read: nothing is typed into a screen that was not, and one
+/// unread for [`LIMIT_READ_WAIT`] has its agent checked.
+pub(crate) fn limit_decision(v: &LimitView) -> LimitDecision {
+    if v.probed {
+        return LimitDecision::Apply;
+    }
+    if v.busy {
+        return LimitDecision::Wait;
+    }
+    if v.back {
+        return LimitDecision::Continue;
+    }
+    let Some(due_for) = v.due_for else {
+        return LimitDecision::Wait;
+    };
+    if !v.tab_open || v.gone {
+        return LimitDecision::Fresh;
+    }
+    if let Some((n, since)) = v.picked {
+        return match &v.screen {
+            Some(ResetScreen::Pick(shown)) if *shown == n => LimitDecision::Send(LimitSend::Enter),
+            Some(_) => LimitDecision::Continue,
+            None if since >= LIMIT_READ_WAIT => LimitDecision::Continue,
+            None => LimitDecision::Wait,
+        };
+    }
+    match &v.screen {
+        None if due_for >= LIMIT_READ_WAIT => LimitDecision::Send(LimitSend::Check),
+        None => LimitDecision::Wait,
+        Some(ResetScreen::Pick(n)) => LimitDecision::Send(LimitSend::Pick(*n)),
+        Some(ResetScreen::Plain) => LimitDecision::Send(LimitSend::Line("continue".into())),
+        Some(ResetScreen::NoFit) => LimitDecision::ParkLimit,
+        Some(ResetScreen::Stopped(cause)) => LimitDecision::Stopped(cause.clone()),
+    }
+}
+
+/// How sending to a limited run's agent came out ([`limit_outcome`]).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum LimitOutcome {
+    /// It is running its stage again.
+    Continue,
+    /// Its menu option was typed; a later read decides on Enter.
+    Picked(u32),
+    /// Its agent is gone: a fresh attempt.
+    Fresh,
+    /// The send could not be confirmed: try again on a later tick.
+    Retry,
+    /// Continue, then park on an unknown wait: its screen could not be
+    /// read and its agent is there.
+    ParkUnread,
+    /// Continue, then park with [`type_failed_note`]: a second send could
+    /// not be confirmed either.
+    ParkUntyped,
+}
+
+/// How many sends to a limited run's agent that cannot be confirmed are
+/// tried before it parks.
+const LIMIT_SENDS: u32 = 2;
+
+/// What sending `sent` to a limited run's agent, which [`delivered`] came
+/// to `outcome`, leads to, kept in `wait` (at `at`). Only an agent seen
+/// gone (`Some(false)`, its tmux session missing too) starts over.
+pub(crate) fn limit_outcome(
+    wait: &mut LimitWait,
+    sent: &LimitSend,
+    outcome: Option<bool>,
+    at: Instant,
+) -> LimitOutcome {
+    wait.busy = false;
+    match (outcome, sent) {
+        (Some(false), _) => LimitOutcome::Fresh,
+        (_, LimitSend::Check) => LimitOutcome::ParkUnread,
+        (Some(true), LimitSend::Pick(n)) => {
+            wait.picked = Some((*n, at));
+            LimitOutcome::Picked(*n)
+        }
+        (Some(true), _) => LimitOutcome::Continue,
+        (None, _) => {
+            wait.failed_sends += 1;
+            if wait.failed_sends >= LIMIT_SENDS {
+                LimitOutcome::ParkUntyped
+            } else {
+                LimitOutcome::Retry
+            }
+        }
+    }
+}
+
+/// How many usage limits in a row a run waits out; the next parks it.
+const LIMITS_WAITED: u32 = 2;
+
+/// Running `run`'s `agent` hit its usage limit at `now` (RFC 3339), which
+/// resets at `until`: it waits ([`Run::limited`]), and `None`; or, the
+/// third limit in a row, it stays running for the caller to park with the
+/// note returned. In a row: with no result applied between them
+/// ([`Run::limit_streak`]), however long after the continue the limit
+/// showed or was seen (a quiet agent's screen is read only after 10
+/// minutes).
+pub(crate) fn limit_or_park(
+    run: &mut Run,
+    agent: &AgentKind,
+    until: &str,
+    now: &str,
+) -> Option<String> {
+    if run.limit_streak >= LIMITS_WAITED {
+        // The fixed copy, `Needs you · <agent> is still at its usage
+        // limit`, is assembled from two parts: this note, shown under the
+        // parked run's Needs you group and state pill.
+        return Some(limit_note(&agent_display(agent)));
+    }
+    run.limited(agent.as_str(), until, now);
+    None
+}
+
+/// Continue limited `live`: it is running its stage again
+/// ([`Run::continue_after_limit`]), its clocks start over, and what its
+/// screen shows now is stale. `false`, changing nothing, unless limited.
+fn limit_continued(live: &mut LiveRun) -> bool {
+    if !matches!(live.run.state, RunState::Limited { .. }) {
+        return false;
+    }
+    live.run.continue_after_limit(&now_rfc3339());
+    live.limit = LimitWait::default();
+    live.idle_since = None;
+    live.launched_at = None;
+    live.watch.resumed();
+    true
+}
+
+/// Start limited `live`'s stage over in a fresh attempt, as Retry does:
+/// the attempt count before it, and the step.
+fn limit_fresh(live: &mut LiveRun, now: &str) -> (usize, Step) {
+    live.limit = LimitWait::default();
+    let before = live.run.attempts.len();
+    (before, live.run.retry(&live.blueprint, None, now))
+}
+
+/// The runs whose limit or login park holds their agent's queue
+/// ([`held_agents`]): those this instance drives whose task is still
+/// listed and not archived. A run another instance drives is only a
+/// snapshot here, and an archived task's is history.
+fn holding_runs<'a>(
+    runs: impl IntoIterator<Item = &'a LiveRun>,
+    tasks: &[worktrees::Task],
+) -> Vec<&'a Run> {
+    runs.into_iter()
+        .filter(|l| l.held())
+        .filter(|l| tasks.iter().any(|t| t.id == l.run.task_id && !t.archived))
+        .map(|l| &l.run)
+        .collect()
+}
+
 /// Whether the user's Nudge may type into a stage's agent whose signal is
 /// `state`: only an idle one. A waiting agent sits at a prompt or menu,
 /// where the line could pick an option; a working one needs no reminder.
@@ -1384,7 +1672,10 @@ fn factory_bar_state(bp: Option<&Blueprint>, run: &Run) -> Option<(String, Facto
             (format!("Factory: {stage} running"), FactoryBarAction::None)
         }
         RunState::Limited { stage, agent, .. } => (
-            format!("Factory: {stage} is waiting for {agent}'s usage limit"),
+            format!(
+                "Factory: {stage} is waiting for {}'s usage limit",
+                agent_display(&AgentKind::from(agent.as_str()))
+            ),
             FactoryBarAction::None,
         ),
         RunState::AwaitingApproval { stage } => (
@@ -3258,6 +3549,7 @@ impl HarnessWorkspace {
                 watching: None,
                 preparing: None,
                 watch: ScreenWatch::default(),
+                limit: LimitWait::default(),
             },
         );
         // New Task starts on this workflow next time.
@@ -3850,14 +4142,25 @@ impl HarnessWorkspace {
         }
         self.factory.draining = true;
         let mut tried = std::collections::HashSet::new();
+        let kinds: HashMap<String, AgentKind> = self
+            .task_store
+            .tasks()
+            .iter()
+            .map(|t| (t.id.clone(), t.agent_kind.clone()))
+            .collect();
         loop {
+            let holding = holding_runs(self.factory.runs.values(), self.task_store.tasks());
+            let held = held_agents(&holding);
             let mut runs = self.factory_queue_runs();
             // A restacking task's runs stay in line until it is done.
             runs.retain(|(r, _)| {
                 !(matches!(r.state, RunState::Queued { .. })
                     && self.factory.restacking.contains(&r.task_id))
             });
-            let next = queue_next(&runs, self.prefs.factory_max_active)
+            let agent_of = |r: &Run, bp: &Blueprint| {
+                kinds.get(&r.task_id).and_then(|k| queued_agent(r, bp, k))
+            };
+            let next = queue_next(&runs, self.prefs.factory_max_active, &held, agent_of)
                 .into_iter()
                 .find(|id| !tried.contains(id));
             let Some(id) = next else {
@@ -5543,8 +5846,7 @@ impl HarnessWorkspace {
             .factory
             .runs
             .values()
-            .filter(|l| l.held())
-            .filter(|l| matches!(l.run.state, RunState::Running { .. }) || l.run.is_stalled())
+            .filter(|l| ticks(l))
             .map(|l| l.run.id.clone())
             .collect();
         for id in ids {
@@ -5560,6 +5862,9 @@ impl HarnessWorkspace {
         let Some(live) = self.factory.runs.get(run_id) else {
             return;
         };
+        if matches!(live.run.state, RunState::Limited { .. }) {
+            return self.factory_tick_limited(run_id, window, cx);
+        }
         let stalled = live.run.is_stalled();
         if !stalled && !matches!(live.run.state, RunState::Running { .. }) {
             return;
@@ -5747,6 +6052,16 @@ impl HarnessWorkspace {
     }
 }
 
+/// Whether the tick takes `live`: a run this instance drives that is
+/// running, stalled, or waiting out a usage limit.
+fn ticks(live: &LiveRun) -> bool {
+    live.held()
+        && (matches!(
+            live.run.state,
+            RunState::Running { .. } | RunState::Limited { .. }
+        ) || live.run.is_stalled())
+}
+
 /// How often the screen of a running stage's tab whose pane set is not
 /// built is read again from its tmux session.
 const CAPTURE_EVERY: Duration = Duration::from_secs(2);
@@ -5845,7 +6160,6 @@ impl HarnessWorkspace {
         let Some(agent) = self.factory_stage_agent(run_id) else {
             return;
         };
-        let now = super::now_stamp();
         let Some(live) = self.factory.runs.get_mut(run_id) else {
             return;
         };
@@ -5864,11 +6178,18 @@ impl HarnessWorkspace {
                 });
                 let until = until.to_rfc3339_opts(chrono::SecondsFormat::Secs, true);
                 live.idle_since = None;
-                // What is on screen now is stale for the continue.
-                live.watch.rebaseline();
-                let step = live.run.limited(agent.as_str(), &until, &now);
-                self.save_factory_run(run_id, cx);
-                return self.apply_factory_step(run_id, step, window, cx);
+                live.limit = LimitWait::default();
+                // What is on screen now is stale for the continue, and the
+                // record's stamp tells an agent the owner continued.
+                live.watch.parked();
+                match limit_or_park(&mut live.run, &agent, &until, &now_rfc3339()) {
+                    // The third limit in a row parks, as below.
+                    Some(note) => note,
+                    None => {
+                        self.save_factory_run(run_id, cx);
+                        return self.apply_factory_step(run_id, Step::Park, window, cx);
+                    }
+                }
             }
             StopCause::Login => login_note(&agent_display(&agent)),
             StopCause::Permission { line } => permission_note(&stage, &line),
@@ -5878,19 +6199,316 @@ impl HarnessWorkspace {
             }
             StopCause::Unknown => unknown_note(&stage),
         };
+        self.factory_park_on_screen(run_id, &note, parked, &agent, window, cx);
+    }
+
+    /// Park running run `run_id` with `note`, read from its `agent`'s
+    /// screen (`cause`: what [`::factory::ParkedOn`] keeps), and say so.
+    fn factory_park_on_screen(
+        &mut self,
+        run_id: &str,
+        note: &str,
+        cause: &str,
+        agent: &AgentKind,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let now = super::now_stamp();
+        let Some(live) = self.factory.runs.get_mut(run_id) else {
+            return;
+        };
         let parked_on = ::factory::ParkedOn {
-            cause: parked.to_string(),
+            cause: cause.to_string(),
             agent: agent.as_str().to_string(),
         };
-        live.run.stalled_on(&note, parked_on, &now);
+        live.run.stalled_on(note, parked_on, &now);
         if !live.run.is_stalled() {
             return;
         }
         live.idle_since = None;
         live.watch.parked();
-        self.factory_parked_with(run_id, Some(&note), cx);
+        self.factory_parked_with(run_id, Some(note), cx);
         cx.notify();
         self.factory_drain_queue(window, cx);
+    }
+}
+
+/// Waiting out a usage limit: the tick of a limited run, and its continue.
+impl HarnessWorkspace {
+    /// A tick of run `run_id`, which waits out its agent's usage limit: a
+    /// result its agent wrote meanwhile is applied, and an agent the owner
+    /// continued in its tab is taken as continued; once the limit is due
+    /// ([`limit_due`]), or the user asked to continue now, its screen is
+    /// read and the run continues as [`limit_decision`] says.
+    fn factory_tick_limited(&mut self, run_id: &str, window: &mut Window, cx: &mut Context<Self>) {
+        let kind = self.factory_stage_agent(run_id);
+        let Some(live) = self.factory.runs.get(run_id) else {
+            return;
+        };
+        let RunState::Limited { until, .. } = &live.run.state else {
+            return;
+        };
+        let until = until.clone();
+        // A Restack is rebasing the worktree: nothing wakes its agent.
+        if self.factory.restacking.contains(&live.run.task_id) {
+            return;
+        }
+        let Some((_, result_path)) = attempt_paths(live) else {
+            return;
+        };
+        let due = live.limit.now || limit_due(&until, chrono::Utc::now()).is_some();
+        let cwd = live.cwd.clone();
+        let member_key = live.member_key.clone();
+        let tab_id = live.run.current().and_then(|a| a.tab_id);
+        let tab_open = tab_id.is_some_and(|t| self.factory_tab_open(&member_key, t));
+        let (state, signal_at, reported) = match (tab_id, &kind) {
+            (Some(tab_id), Some(kind)) => {
+                let target = crate::conductor::AgentTarget::new(&cwd, Some(tab_id));
+                let reported = self.conductor.state(&target).is_some();
+                let signal_at = self
+                    .conductor
+                    .signaled_at(&self.agent_selection_target(target, kind));
+                (self.agent_tab_state(&cwd, tab_id, kind), signal_at, reported)
+            }
+            _ => (None, None, false),
+        };
+        // Its screen only matters once the limit is due.
+        let screen = match tab_id {
+            Some(tab_id) if due && tab_open => {
+                self.factory_tab_screen(run_id, &member_key, tab_id, CAPTURE_EVERY, window, cx)
+            }
+            _ => None,
+        };
+        let Some(live) = self.factory.runs.get_mut(run_id) else {
+            return;
+        };
+        let at = Instant::now();
+        let due_for = limit_due_for(&mut live.limit, &until, chrono::Utc::now(), at);
+        // A read from before a menu option was typed says nothing of it.
+        let picked_at = live.limit.picked.map(|(_, p)| p);
+        let read = match (&kind, &screen, tab_id) {
+            (Some(kind), Some((text, read_at)), Some(tab_id))
+                if picked_at.is_none_or(|p| *read_at > p) =>
+            {
+                let counts = screen_counts(kind, text);
+                live.watch.observe(
+                    tab_id,
+                    state,
+                    signal_at,
+                    Some(ScreenRead {
+                        text,
+                        at: *read_at,
+                        counts,
+                    }),
+                    at,
+                );
+                Some(reset_screen(kind, text, chrono::Utc::now(), live.watch.baseline()))
+            }
+            _ => None,
+        };
+        // Its record changed since the limit, and it runs: the owner typed
+        // to it. The stamp is seeded on the first tick after a restart.
+        let changed = live.watch.back_from_park(true, signal_at);
+        let back = changed && stalled_agent_back(tab_open, state);
+        let polled = live.probe.poll(&result_path);
+        let view = LimitView {
+            probed: polled.is_some(),
+            back,
+            busy: live.limit.busy,
+            due_for,
+            tab_open,
+            gone: live.seen_record && !reported,
+            picked: live
+                .limit
+                .picked
+                .map(|(n, p)| (n, at.saturating_duration_since(p))),
+            screen: read,
+        };
+        match limit_decision(&view) {
+            LimitDecision::Wait => {}
+            LimitDecision::Apply => {
+                let Some(polled) = polled else {
+                    return;
+                };
+                limit_continued(live);
+                let now = super::now_stamp();
+                let step = match polled {
+                    Ok(result) => live.run.apply_result(&live.blueprint, result, &now),
+                    Err(e) => live.run.apply_unreadable(&e, &now),
+                };
+                self.save_factory_run(run_id, cx);
+                self.apply_factory_step(run_id, step, window, cx);
+            }
+            LimitDecision::Continue => self.factory_limit_go_on(run_id, window, cx),
+            LimitDecision::Fresh => self.factory_limit_fresh(run_id, window, cx),
+            LimitDecision::Send(send) => {
+                live.limit.busy = true;
+                self.factory_limit_send(run_id, send, window, cx);
+            }
+            LimitDecision::ParkLimit => {
+                let Some(kind) = kind else {
+                    return;
+                };
+                limit_continued(live);
+                let note = limit_note(&agent_display(&kind));
+                self.factory_park_on_screen(run_id, &note, "unknown", &kind, window, cx);
+            }
+            LimitDecision::Stopped(cause) => {
+                limit_continued(live);
+                let text = screen.as_ref().map(|(text, _)| text.as_str());
+                self.factory_screen_stop(run_id, cause, text, window, cx);
+            }
+        }
+    }
+
+    /// Send `send` to limited run `run_id`'s agent, once it is seen alive
+    /// there, as `type_into_stage` does; [`Self::factory_limit_sent`] takes
+    /// it from there. Without tmux nothing confirms a send: one to an agent
+    /// seen alive is taken as sent (a menu option then gets its Enter).
+    fn factory_limit_send(
+        &mut self,
+        run_id: &str,
+        send: LimitSend,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(live) = self.factory.runs.get(run_id) else {
+            return;
+        };
+        let Some(tab_id) = live.run.current().and_then(|a| a.tab_id) else {
+            return;
+        };
+        let attempt = live.run.attempts.len();
+        let key = live.member_key.clone();
+        let cwd = live.cwd.clone();
+        let session = crate::tmux::session_name(&key, tab_id);
+        if !self.has_tmux {
+            let alive = self.direct_agent_alive(&cwd, tab_id, cx);
+            if alive {
+                match &send {
+                    LimitSend::Line(text) => crate::tmux::send_keys_async(&session, text),
+                    LimitSend::Pick(n) => crate::tmux::send_keys_async(&session, &n.to_string()),
+                    LimitSend::Enter | LimitSend::Check => {}
+                }
+            }
+            return self.factory_limit_sent(run_id, attempt, tab_id, &send, Some(alive), window, cx);
+        }
+        let run_id = run_id.to_string();
+        let target = crate::conductor::AgentTarget::new(&cwd, Some(tab_id));
+        cx.spawn_in(window, async move |view, cx| {
+            let job = send.clone();
+            let outcome = cx
+                .background_spawn(async move {
+                    let alive = super::state::tmux_agent_alive(&target, &key);
+                    let sent = alive == Some(true)
+                        && match &job {
+                            LimitSend::Line(text) => crate::tmux::send_keys(&session, text),
+                            LimitSend::Pick(n) => crate::tmux::send_key(&session, &n.to_string()),
+                            LimitSend::Enter => crate::tmux::send_key(&session, "Enter"),
+                            LimitSend::Check => true,
+                        };
+                    delivered(alive, sent)
+                })
+                .await;
+            let _ = view.update_in(cx, |ws, window, cx| {
+                ws.factory_limit_sent(&run_id, attempt, tab_id, &send, outcome, window, cx);
+            });
+        })
+        .detach();
+    }
+
+    /// Sending `send` to limited run `run_id`'s agent, on attempt `attempt`
+    /// in tab `tab_id`, came to `outcome` ([`delivered`]): the run goes on
+    /// as [`limit_outcome`] says.
+    #[allow(clippy::too_many_arguments)]
+    fn factory_limit_sent(
+        &mut self,
+        run_id: &str,
+        attempt: usize,
+        tab_id: u64,
+        send: &LimitSend,
+        outcome: Option<bool>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let on_attempt = self.factory_on_attempt(run_id, attempt, tab_id);
+        let kind = self.factory_stage_agent(run_id);
+        let Some(live) = self.factory.runs.get_mut(run_id) else {
+            return;
+        };
+        if !on_attempt || !matches!(live.run.state, RunState::Limited { .. }) {
+            live.limit.busy = false;
+            return;
+        }
+        match limit_outcome(&mut live.limit, send, outcome, Instant::now()) {
+            LimitOutcome::Picked(_) | LimitOutcome::Retry => cx.notify(),
+            LimitOutcome::Continue => self.factory_limit_go_on(run_id, window, cx),
+            LimitOutcome::Fresh => self.factory_limit_fresh(run_id, window, cx),
+            LimitOutcome::ParkUnread => {
+                limit_continued(live);
+                self.factory_screen_stop(run_id, StopCause::Unknown, None, window, cx);
+            }
+            LimitOutcome::ParkUntyped => {
+                let Some(kind) = kind else {
+                    return;
+                };
+                let stage = run_stage(&live.run);
+                limit_continued(live);
+                let note = type_failed_note(&stage, "its agent could not be reached");
+                self.factory_park_on_screen(run_id, &note, "unknown", &kind, window, cx);
+            }
+        }
+    }
+
+    /// Limited run `run_id` is running its stage again, with nothing more
+    /// typed ([`limit_continued`]); its agent's hold may end.
+    fn factory_limit_go_on(&mut self, run_id: &str, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(live) = self.factory.runs.get_mut(run_id) else {
+            return;
+        };
+        if !limit_continued(live) {
+            return;
+        }
+        self.save_factory_run(run_id, cx);
+        cx.notify();
+        self.factory_drain_queue(window, cx);
+    }
+
+    /// Limited run `run_id`'s agent is gone (its tab closed, or its process
+    /// exited): the stage starts over in a fresh attempt ([`limit_fresh`]).
+    fn factory_limit_fresh(&mut self, run_id: &str, window: &mut Window, cx: &mut Context<Self>) {
+        let now = super::now_stamp();
+        let Some(live) = self.factory.runs.get_mut(run_id) else {
+            return;
+        };
+        let (before, step) = limit_fresh(live, &now);
+        self.save_factory_run(run_id, cx);
+        self.close_replaced_tab(run_id, before, window, cx);
+        self.apply_factory_step(run_id, step, window, cx);
+    }
+
+    /// **Continue now** on limited run `run_id`: its limit is taken as due
+    /// from now, and it continues as it would at the reset.
+    pub(crate) fn factory_continue_now(
+        &mut self,
+        run_id: &str,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if !self.factory_actionable(run_id, cx) {
+            return;
+        }
+        let Some(live) = self
+            .factory
+            .runs
+            .get_mut(run_id)
+            .filter(|l| l.held() && matches!(l.run.state, RunState::Limited { .. }))
+        else {
+            return;
+        };
+        live.limit.now = true;
+        self.factory_tick_limited(run_id, window, cx);
+        cx.notify();
     }
 }
 
@@ -6410,6 +7028,306 @@ mod tests {
             // Nothing was rewritten.
             assert!(::factory::load_runs(dir.path()).is_empty());
         }
+    }
+
+    fn at(stamp: &str) -> chrono::DateTime<chrono::Utc> {
+        stamp.parse().unwrap()
+    }
+
+    /// The tick of a limited run whose limit this session has just seen
+    /// due, its tab open and its screen read as `screen`.
+    fn due(screen: Option<ResetScreen>) -> LimitView {
+        LimitView {
+            probed: false,
+            back: false,
+            busy: false,
+            due_for: Some(Duration::ZERO),
+            tab_open: true,
+            gone: false,
+            picked: None,
+            screen,
+        }
+    }
+
+    fn line(text: &str) -> LimitDecision {
+        LimitDecision::Send(LimitSend::Line(text.into()))
+    }
+
+    /// A loaded, leased run of task `task` in `state`, its attempt in tab 3.
+    fn leased(dir: &Path, task: &str, state: RunState) -> LiveRun {
+        let lease = ::factory::lease_run(dir, "run-1").unwrap();
+        let mut run = m1_run();
+        run.task_id = task.into();
+        run.current_mut().unwrap().tab_id = Some(3);
+        run.state = state;
+        adopt_run(dir, "t".into(), run, PathBuf::from("/wt"), "w1", lease, &Blueprint::builtin(), "2").0
+    }
+
+    fn limited_on(agent: &str, until: &str) -> RunState {
+        RunState::Limited {
+            stage: "triage".into(),
+            agent: agent.into(),
+            until: until.into(),
+        }
+    }
+
+    #[test]
+    fn continue_at_the_reset_types_continue() {
+        let until = "2026-11-29T15:00:00Z";
+        // A minute after the reset, not before.
+        assert_eq!(limit_due(until, at("2026-11-29T15:00:59Z")), None);
+        assert_eq!(limit_due(until, at("2026-11-29T15:01:00Z")), Some(Duration::ZERO));
+        assert_eq!(limit_due(until, at("2026-11-29T15:03:00Z")), Some(Duration::from_secs(120)));
+        // An unreadable reset is due at once.
+        assert_eq!(limit_due("soon", at("2026-11-29T15:00:00Z")), Some(Duration::ZERO));
+        // No menu on screen: `continue` and Enter, as a nudge types.
+        let plain = due(Some(ResetScreen::Plain));
+        assert_eq!(limit_decision(&plain), line("continue"));
+        // Before the reset it waits.
+        let early = LimitView { due_for: None, ..plain.clone() };
+        assert_eq!(limit_decision(&early), LimitDecision::Wait);
+        // A result its agent wrote meanwhile is applied, due or not.
+        assert_eq!(limit_decision(&LimitView { probed: true, ..early }), LimitDecision::Apply);
+        // Nothing is sent twice while keys are on their way.
+        assert_eq!(limit_decision(&LimitView { busy: true, ..plain.clone() }), LimitDecision::Wait);
+        // A limit menu: its option's number; none that waits: a park.
+        assert_eq!(
+            limit_decision(&due(Some(ResetScreen::Pick(2)))),
+            LimitDecision::Send(LimitSend::Pick(2))
+        );
+        assert_eq!(limit_decision(&due(Some(ResetScreen::NoFit))), LimitDecision::ParkLimit);
+        // A prompt shown since: the run parks on it, with nothing typed.
+        assert_eq!(
+            limit_decision(&due(Some(ResetScreen::Stopped(StopCause::Login)))),
+            LimitDecision::Stopped(StopCause::Login)
+        );
+        // Its tab or agent gone: a fresh attempt, whatever the screen.
+        assert_eq!(limit_decision(&LimitView { tab_open: false, ..due(None) }), LimitDecision::Fresh);
+        assert_eq!(limit_decision(&LimitView { gone: true, ..plain }), LimitDecision::Fresh);
+        // `continue` sent: the run is running again.
+        let mut wait = LimitWait::default();
+        let sent = LimitSend::Line("continue".into());
+        assert_eq!(limit_outcome(&mut wait, &sent, Some(true), Instant::now()), LimitOutcome::Continue);
+    }
+
+    #[test]
+    fn a_menu_option_is_typed_then_entered_only_while_still_shown() {
+        // The digit goes without Enter, and is kept with when it was sent.
+        let mut wait = LimitWait {
+            busy: true,
+            ..LimitWait::default()
+        };
+        let sent_at = Instant::now();
+        assert_eq!(
+            limit_outcome(&mut wait, &LimitSend::Pick(2), Some(true), sent_at),
+            LimitOutcome::Picked(2)
+        );
+        assert_eq!((wait.picked, wait.busy), (Some((2, sent_at)), false));
+        let picked = |screen| LimitView {
+            picked: Some((2, Duration::from_secs(1))),
+            ..due(screen)
+        };
+        // The same menu still shows: it takes one Enter, which continues it.
+        assert_eq!(
+            limit_decision(&picked(Some(ResetScreen::Pick(2)))),
+            LimitDecision::Send(LimitSend::Enter)
+        );
+        assert_eq!(
+            limit_outcome(&mut wait, &LimitSend::Enter, Some(true), Instant::now()),
+            LimitOutcome::Continue
+        );
+        // The menu took the digit: the run continues, typing nothing more.
+        assert_eq!(limit_decision(&picked(Some(ResetScreen::Plain))), LimitDecision::Continue);
+        // No read since the digit: wait for one, then go on.
+        assert_eq!(limit_decision(&picked(None)), LimitDecision::Wait);
+        let long = LimitView {
+            picked: Some((2, LIMIT_READ_WAIT)),
+            ..due(None)
+        };
+        assert_eq!(limit_decision(&long), LimitDecision::Continue);
+    }
+
+    #[test]
+    fn an_agent_the_owner_continued_is_not_typed_into() {
+        // Its record changed after the limit, and it runs: continued, with
+        // nothing typed, due or not.
+        let back = LimitView {
+            back: true,
+            ..due(Some(ResetScreen::Plain))
+        };
+        assert_eq!(limit_decision(&back), LimitDecision::Continue);
+        assert_eq!(limit_decision(&LimitView { due_for: None, ..back }), LimitDecision::Continue);
+        // The record's stamp at the limit is the one compared.
+        let (t0, t1) = (Instant::now(), Instant::now() + Duration::from_secs(5));
+        let mut watch = ScreenWatch::default();
+        watch.observe(3, Some(AgentState::Idle), Some(t0), None, t0);
+        watch.parked();
+        assert!(!watch.back_from_park(true, Some(t0)));
+        assert!(watch.back_from_park(true, Some(t1)));
+        // A plain running signal is not enough after a restart: the first
+        // stamp seen is the limit's.
+        let mut reloaded = ScreenWatch::loaded();
+        assert!(!reloaded.back_from_park(true, Some(t0)));
+        assert!(reloaded.back_from_park(true, Some(t1)));
+        // And a changed record of an agent that is not running is not back.
+        assert!(!stalled_agent_back(true, Some(AgentState::Waiting)));
+    }
+
+    #[test]
+    fn a_failed_send_is_tried_once_more_then_parks() {
+        let mut wait = LimitWait::default();
+        let sent = LimitSend::Line("continue".into());
+        // Not confirmed: once more on a later tick, then a park.
+        assert_eq!(limit_outcome(&mut wait, &sent, None, Instant::now()), LimitOutcome::Retry);
+        assert_eq!(limit_outcome(&mut wait, &sent, None, Instant::now()), LimitOutcome::ParkUntyped);
+        assert_eq!(
+            type_failed_note("implement", "its agent could not be reached"),
+            "couldn't type into the implement tab (its agent could not be reached); open it and Retry"
+        );
+        // Only an agent seen gone starts over.
+        let mut wait = LimitWait::default();
+        assert_eq!(limit_outcome(&mut wait, &sent, Some(false), Instant::now()), LimitOutcome::Fresh);
+    }
+
+    #[test]
+    fn a_third_limit_in_a_row_parks() {
+        let codex = AgentKind::Codex;
+        let mut run = m1_run();
+        let until = "2026-11-29T15:00:00Z";
+        // The first limit waits.
+        assert_eq!(limit_or_park(&mut run, &codex, until, "2026-11-29T10:00:00Z"), None);
+        assert!(matches!(run.state, RunState::Limited { ref agent, .. } if agent == "codex"));
+        // Limited again with no result since the continue: it waits once
+        // more, though the limit was seen 19 minutes on (a quiet agent's
+        // screen is read only after 10).
+        run.continue_after_limit("2026-11-29T15:01:00Z");
+        assert_eq!(limit_or_park(&mut run, &codex, until, "2026-11-29T15:20:00Z"), None);
+        assert_eq!(run.limit_streak, 2);
+        // The third in a row parks, still running: the caller parks it.
+        run.continue_after_limit("2026-11-29T15:21:00Z");
+        assert_eq!(
+            limit_or_park(&mut run, &codex, until, "2026-11-29T16:30:00Z").as_deref(),
+            Some("Codex is still at its usage limit")
+        );
+        assert!(matches!(run.state, RunState::Running { .. }));
+        // A result between limits starts the row again.
+        let mut run = m1_run();
+        limit_or_park(&mut run, &codex, until, "2026-11-29T10:00:00Z");
+        run.continue_after_limit("2026-11-29T15:01:00Z");
+        limit_or_park(&mut run, &codex, until, "2026-11-29T15:02:00Z");
+        run.continue_after_limit("2026-11-29T15:03:00Z");
+        run.apply_unreadable("not json", "3");
+        assert_eq!(limit_or_park(&mut run, &codex, until, "2026-11-29T15:04:00Z"), None);
+        assert_eq!(run.limit_streak, 1);
+    }
+
+    #[test]
+    fn a_limit_past_its_reset_continues_after_a_restart() {
+        let dir = tempfile::tempdir().unwrap();
+        let until = "2026-11-29T06:00:00Z";
+        let mut live = leased(dir.path(), "t1", limited_on("claude-code", until));
+        // Still waiting out its limit, not parked as interrupted, and the
+        // tick takes it.
+        assert_eq!(live.run.state, limited_on("claude-code", until));
+        assert!(ticks(&live));
+        // Its reset passed hours ago, while the app was closed: the read
+        // wait counts from this first tick, whose capture is not in yet.
+        let (now, t0) = (at("2026-11-29T09:00:00Z"), Instant::now());
+        let due_for = limit_due_for(&mut live.limit, until, now, t0);
+        assert_eq!(due_for, Some(Duration::ZERO));
+        let first = LimitView { due_for, ..due(None) };
+        assert_eq!(limit_decision(&first), LimitDecision::Wait);
+        // A second on, the capture lands: `continue`.
+        let t1 = t0 + Duration::from_secs(1);
+        let due_for = limit_due_for(&mut live.limit, until, now, t1);
+        assert_eq!(due_for, Some(Duration::from_secs(1)));
+        let read = LimitView {
+            due_for,
+            ..due(Some(ResetScreen::Plain))
+        };
+        assert_eq!(limit_decision(&read), line("continue"));
+        // Never readable: its agent is checked, and its tmux session gone
+        // (seen as `Some(false)`), it starts over in a fresh attempt.
+        let due_for = limit_due_for(&mut live.limit, until, now, t0 + LIMIT_READ_WAIT);
+        let unread = LimitView { due_for, ..due(None) };
+        assert_eq!(limit_decision(&unread), LimitDecision::Send(LimitSend::Check));
+        let check = LimitSend::Check;
+        assert_eq!(limit_outcome(&mut live.limit, &check, Some(false), t1), LimitOutcome::Fresh);
+        // Its agent there but unread: an unknown wait.
+        assert_eq!(limit_outcome(&mut live.limit, &check, Some(true), t1), LimitOutcome::ParkUnread);
+        assert_eq!(limit_outcome(&mut live.limit, &check, None, t1), LimitOutcome::ParkUnread);
+        // The fresh attempt, as Retry makes it.
+        let attempts = live.run.attempts.len();
+        let (before, step) = limit_fresh(&mut live, "3");
+        assert_eq!(before, attempts);
+        assert!(matches!(step, Step::Start { .. }));
+        assert_eq!(live.run.attempts.len(), attempts + 1);
+        assert!(matches!(live.run.state, RunState::Running { .. }));
+        assert_eq!(live.limit.due_since, None);
+    }
+
+    #[test]
+    fn a_continue_runs_the_stage_again() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut live = leased(dir.path(), "t1", limited_on("codex", "2026-11-29T06:00:00Z"));
+        live.limit = LimitWait {
+            due_since: Some(Instant::now()),
+            now: true,
+            busy: false,
+            picked: Some((2, Instant::now())),
+            failed_sends: 1,
+        };
+        live.idle_since = Some(Instant::now());
+        assert!(limit_continued(&mut live));
+        assert!(matches!(live.run.state, RunState::Running { ref stage } if stage == "triage"));
+        assert!(live.run.limit_continued_at.is_some());
+        assert_eq!(
+            (live.limit.due_since, live.limit.now, live.limit.picked, live.limit.failed_sends),
+            (None, false, None, 0)
+        );
+        assert_eq!(live.idle_since, None);
+        // Only a limited run continues.
+        assert!(!limit_continued(&mut live));
+    }
+
+    #[test]
+    fn only_this_instances_listed_runs_hold_an_agent() {
+        let limited = || limited_on("codex", "2026-11-29T06:00:00Z");
+        let login = |mut live: LiveRun| {
+            let stage = run_stage(&live.run);
+            live.run.state = RunState::NeedsYou {
+                stage,
+                question: "Codex isn't signed in on this Mac; sign in in its tab, then Retry".into(),
+            };
+            live.run.parked_on = Some(::factory::ParkedOn {
+                cause: "login".into(),
+                agent: "claude-code".into(),
+            });
+            live
+        };
+        let dirs: Vec<_> = (0..4).map(|_| tempfile::tempdir().unwrap()).collect();
+        let mine = leased(dirs[0].path(), "listed", limited());
+        let archived = login(leased(dirs[1].path(), "archived", limited()));
+        let gone = leased(dirs[2].path(), "deleted", limited());
+        // Another instance drives it: shown here from its run.json only.
+        let _theirs_lease = ::factory::lease_run(dirs[3].path(), "run-1").unwrap();
+        let mut theirs = leased(dirs[3].path(), "listed", limited());
+        assert!(!theirs.held());
+        theirs.run.id = "theirs".into();
+        let tasks = [
+            crate::workspace::factory_board::tests::task("listed", 1, false),
+            crate::workspace::factory_board::tests::task("archived", 1, true),
+        ];
+        let runs = [mine, archived, gone, theirs];
+        let holding = holding_runs(runs.iter(), &tasks);
+        assert_eq!(holding.len(), 1);
+        assert_eq!(holding[0].task_id, "listed");
+        assert_eq!(
+            super::super::factory_queue::held_agents(&holding),
+            std::collections::HashSet::from(["codex".to_string()])
+        );
+        // The archived task's login park holds nothing.
+        assert!(holding.iter().all(|r| r.parked_on.is_none()));
     }
 
     #[test]
@@ -7714,9 +8632,9 @@ mod tests {
             .map(|l| (&l.run, &l.blueprint))
             .collect();
         // The running item takes one slot; the queue keeps its order.
-        assert!(queue_next(&runs, 1).is_empty());
-        assert_eq!(queue_next(&runs, 2), ["plain"]);
-        assert_eq!(queue_next(&runs, 3), ["plain", "other-1"]);
+        assert!(queue_next(&runs, 1, &Default::default(), |_, _| None).is_empty());
+        assert_eq!(queue_next(&runs, 2, &Default::default(), |_, _| None), ["plain"]);
+        assert_eq!(queue_next(&runs, 3, &Default::default(), |_, _| None), ["plain", "other-1"]);
     }
 
     /// A live run of the builtin blueprint in `cwd`, running its first
@@ -7750,6 +8668,7 @@ mod tests {
             watching: None,
             preparing: None,
             watch: ScreenWatch::default(),
+            limit: LimitWait::default(),
         }
     }
 
@@ -10518,7 +11437,7 @@ mod tests {
         assert_eq!(ids, ["idea", "stopped", "stopped-item-01", "stopped-item-02"]);
         // Nothing of the orphans can start.
         let runs: Vec<CapRun> = state.runs.values().map(|l| (&l.run, &l.blueprint)).collect();
-        assert!(queue_next(&runs, 3).is_empty());
+        assert!(queue_next(&runs, 3, &Default::default(), |_, _| None).is_empty());
         // On the board, which reads every file, the idea is what waits.
         let mut all = vec![waiting];
         all.extend(items);
@@ -10613,7 +11532,7 @@ mod tests {
         }
         // Nothing of the stopped chain starts.
         let runs: Vec<CapRun> = state.runs.values().map(|l| (&l.run, &l.blueprint)).collect();
-        assert!(queue_next(&runs, 3).is_empty());
+        assert!(queue_next(&runs, 3, &Default::default(), |_, _| None).is_empty());
         // A stop saved whole needs nothing.
         assert!(!repair_stopped_chain(&idea, &mut stopped_items, &bp, "4"));
     }

@@ -462,6 +462,8 @@ struct HeaderControls {
     pause: bool,
     /// While paused.
     resume: bool,
+    /// **Continue now**: while it waits out its agent's usage limit.
+    continue_now: bool,
     /// The ⋯ menu's **Retry stage**: while it needs you or failed.
     retry: bool,
     /// The ⋯ menu's **Stop run**: while active.
@@ -518,6 +520,7 @@ fn header_controls(run: &Run, facts: StageFacts) -> HeaderControls {
             && ((running && !run.paused) || (stalled_without_result(run) && facts.tab_open)),
         pause: tab && running && !run.paused && facts.pause_ready,
         resume: running && run.paused,
+        continue_now: matches!(run.state, RunState::Limited { .. }),
         retry: matches!(run.state, RunState::NeedsYou { .. } | RunState::Failed { .. }),
         stop: run.is_active(),
     }
@@ -1780,6 +1783,17 @@ impl HarnessWorkspace {
                     .into_any_element(),
             );
         }
+        if controls.continue_now {
+            let id = run_id.clone();
+            out.push(
+                fv_button("factory-continue-now", "Continue now", true, true, hx)
+                    .tooltip(tip("Continue the agent now instead of waiting for the reset"))
+                    .on_click(
+                        cx.listener(move |ws, _, window, cx| ws.factory_continue_now(&id, window, cx)),
+                    )
+                    .into_any_element(),
+            );
+        }
         if controls.menu() {
             out.push(self.render_factory_run_menu(view, e, controls, hx, cx));
         }
@@ -2447,6 +2461,21 @@ mod tests {
             }
         );
         assert_eq!(header_controls(&in_state(RunState::Completed), here), none);
+        // Waiting out a usage limit: Continue now, and Stop; no Retry.
+        let limited = in_state(RunState::Limited {
+            stage: "implement".into(),
+            agent: "codex".into(),
+            until: "2026-11-29T15:20:00Z".into(),
+        });
+        assert_eq!(
+            header_controls(&limited, here),
+            HeaderControls {
+                continue_now: true,
+                stop: true,
+                ..none
+            }
+        );
+        assert_eq!(state_pill(&limited), "Waiting on limit · implement");
         // No tab to reach the agent through: no Nudge or Pause.
         let mut tabless = run.clone();
         tabless.current_mut().unwrap().tab_id = None;

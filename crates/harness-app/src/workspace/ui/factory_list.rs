@@ -26,7 +26,7 @@ pub(super) fn group_color(group: Group, hx: &HarnessTheme) -> Rgba {
     match group {
         Group::NeedsYou => hx.amber,
         Group::Running => hx.accent,
-        Group::Queued => hx.tx2,
+        Group::Limited | Group::Queued => hx.tx2,
         Group::Failed => hx.red,
         Group::Done => hx.green,
     }
@@ -37,6 +37,7 @@ pub(super) fn group_label(group: Group) -> &'static str {
     match group {
         Group::NeedsYou => "Needs you",
         Group::Running => "Running",
+        Group::Limited => "Waiting on limit",
         Group::Queued => "Queued",
         Group::Failed => "Failed",
         Group::Done => "Done",
@@ -48,7 +49,7 @@ fn line_color(group: Group, hx: &HarnessTheme) -> Rgba {
     match group {
         Group::NeedsYou => hx.amber,
         Group::Running => hx.accent,
-        Group::Queued | Group::Done => hx.tx2,
+        Group::Limited | Group::Queued | Group::Done => hx.tx2,
         Group::Failed => hx.red,
     }
 }
