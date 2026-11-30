@@ -758,7 +758,7 @@ pub(crate) fn display_title(kind: Option<&str>) -> String {
 }
 
 /// A plain bordered button (the Settings "Reset …" style).
-pub(super) fn button(hx: &HarnessTheme, label: &str) -> gpui::Div {
+fn button(hx: &HarnessTheme, label: &str) -> gpui::Div {
     div()
         .px_3()
         .py_1()

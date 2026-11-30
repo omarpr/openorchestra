@@ -635,9 +635,22 @@ impl HarnessWorkspace {
                 .pb_1()
                 .child(div().flex_1().text_sm().text_color(hx.tx0).child(status));
             if let Some(action) = action {
+                // A real focus target, reached by Tab like Settings' other
+                // controls, in the plain bordered button style.
                 row = row.child(
-                    super::settings_remote::button(hx, action)
-                        .id("linear-sign-in-out")
+                    focus
+                        .scroll_button("linear-sign-in-out", action, hx, cx)
+                        .px_3()
+                        .py_1()
+                        .rounded_md()
+                        .border_1()
+                        .border_color(hx.border)
+                        .bg(hx.surface)
+                        .text_xs()
+                        .text_color(hx.tx1)
+                        .cursor_pointer()
+                        .hover(|d| d.bg(hx.surface_hover).text_color(hx.tx0))
+                        .child(action)
                         .on_click(cx.listener(move |ws, _, _, cx| {
                             cx.stop_propagation();
                             if signed_in {
