@@ -14,6 +14,7 @@ Unreleased is empty.
 
 ### Security
 
+- A factory run file whose id, stage names or branch refs aren't plain names is skipped on load instead of steering file paths or git commands.
 - Factory stage prompts are never written through a `.harness` link a repo commits; the stage fails instead of writing outside the worktree.
 
 ### Fixed

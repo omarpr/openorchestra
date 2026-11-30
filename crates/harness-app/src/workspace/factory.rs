@@ -4307,6 +4307,9 @@ pub(crate) fn change_id(
         }
         Ok(out.stdout)
     };
+    if !worktrees::is_safe_ref(base) {
+        return Err(format!("refusing to compare with a base named {base:?}"));
+    }
     let fork = git("merge-base", &["merge-base", "HEAD", base])?.trim().to_string();
     if fork.is_empty() {
         return Err(format!("git merge-base found nothing in common with {base}"));
@@ -12409,6 +12412,9 @@ mod tests {
         assert_eq!(deliver_plan(&run, &ready_pr(), Some("abc"), Some(&fixed)), DeliverPlan::Reverify);
         // A base that is not there: no id, which counts as changed.
         assert!(change_id(&NoPromptRunner, repo, "origin/nowhere").is_err());
+        // An option-shaped base never reaches git.
+        let refused = change_id(&NoPromptRunner, repo, "--output=/tmp/x").unwrap_err();
+        assert!(refused.contains("refusing"), "{refused}");
     }
 
     #[test]
