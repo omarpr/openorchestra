@@ -326,10 +326,19 @@ impl HarnessWorkspace {
     /// unless the name or the brief is missing or the chosen workflow could
     /// not start (its note shown, the first step kept).
     fn new_task_next(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let refusal = self
-            .new_task
-            .as_ref()
-            .and_then(|dialog| self.new_task_factory_refusal(&dialog.workflow));
+        // A refusal the review-agent choice on the next step can clear does
+        // not stop Next; Create checks the choice made.
+        let refusal = self.new_task.as_ref().and_then(|dialog| {
+            let kind = default_enabled_agent(&self.prefs)?;
+            crate::workspace::factory::factory_next_refusal(
+                &self.factory.workflows,
+                &dialog.workflow,
+                &kind,
+                dialog.review_agent.as_deref(),
+                &crate::workspace::factory::agent_on_path,
+                &|k| self.has_command_override(k),
+            )
+        });
         let Some(dialog) = self.new_task.as_mut() else {
             return;
         };

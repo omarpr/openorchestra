@@ -884,6 +884,21 @@ pub(crate) fn factory_start_refusal(
     }
 }
 
+/// [`factory_start_refusal`] for New Task's **Next**: a refusal that
+/// "Same as the task" (picked on the next step) would clear does not stop
+/// it; Create still checks the choice made.
+pub(crate) fn factory_next_refusal(
+    workflows: &[Blueprint],
+    workflow: &str,
+    task_kind: &AgentKind,
+    review_agent: Option<&str>,
+    installed: &dyn Fn(&AgentKind) -> bool,
+    overridden: &dyn Fn(&AgentKind) -> bool,
+) -> Option<String> {
+    let refusal = factory_start_refusal(workflows, workflow, task_kind, review_agent, installed, overridden)?;
+    factory_start_refusal(workflows, workflow, task_kind, Some("same"), installed, overridden).map(|_| refusal)
+}
+
 /// New Task's choices for a run's review agent: the other agent (the
 /// workflow's own `other`), the task's own, then each of `installed` the
 /// factory can drive, as `(choice, label)`.
@@ -11387,6 +11402,23 @@ mod tests {
             factory_start_refusal(&workflows, "Gone", &claude, None, &all, &never),
             Some("The factory workflow ‘Gone’ is not listed any more.".to_string())
         );
+    }
+
+    #[test]
+    fn next_lets_the_review_choice_clear_a_refusal() {
+        let workflows = Blueprint::builtins();
+        let no_codex = |k: &AgentKind| *k != AgentKind::Codex;
+        let no_claude = |k: &AgentKind| *k != AgentKind::ClaudeCode;
+        let never = |_: &AgentKind| false;
+        let claude = AgentKind::ClaudeCode;
+        // The reviewer (Codex) is missing, but "Same as the task", picked on
+        // the next step, clears it: Next goes on.
+        assert_eq!(factory_next_refusal(&workflows, "Request to Ready PR", &claude, None, &no_codex, &never), None);
+        // The task's own agent is missing: no review choice helps.
+        let refused = factory_next_refusal(&workflows, "Request to Ready PR", &claude, None, &no_claude, &never);
+        assert!(refused.is_some(), "{refused:?}");
+        // Create still refuses the run the choice left refused.
+        assert!(factory_start_refusal(&workflows, "Request to Ready PR", &claude, None, &no_codex, &never).is_some());
     }
 
     #[test]
