@@ -22,6 +22,10 @@ Unreleased is empty.
 - A factory run file whose id, stage names or branch refs aren't plain names is skipped on load instead of steering file paths or git commands.
 - Factory stage prompts are never written through a `.harness` link a repo commits; the stage fails instead of writing outside the worktree.
 
+### Changed
+
+- A factory task's sidebar row is quieter: instead of a chip per stage, it shows where the run is (`5/13`, or `2/4 · 6/13` on an idea's item) and a thin progress bar, both in the run's state colour. Hover over the count for the stage.
+
 ### Fixed
 
 - Reopening phone setup right after its port was freed no longer reports "another app" using the port.

@@ -755,10 +755,11 @@ impl HarnessWorkspace {
         let a2a_active = in_flight(None);
         let now = self.anim_secs();
         // A factory run belongs to a single-member task.
-        let chips = if multi {
-            Vec::new()
+        let progress = if multi {
+            None
         } else {
-            self.factory_task_chips(&task.id)
+            crate::workspace::factory_board::chip_progress(&self.factory_task_chips(&task.id))
+                .map(|p| (p, self.factory_task_item(&task.id)))
         };
 
         let name_el: AnyElement =
@@ -883,7 +884,16 @@ impl HarnessWorkspace {
                             .min_w_0()
                             .flex()
                             .flex_col()
-                            .child(name_el)
+                            .child(match &progress {
+                                Some((p, item)) => div()
+                                    .flex()
+                                    .items_baseline()
+                                    .gap_1p5()
+                                    .child(div().flex_1().min_w_0().child(name_el))
+                                    .child(stage_count(hx, &task.id, p, *item))
+                                    .into_any_element(),
+                                None => name_el,
+                            })
                             .when_some(
                                 task_branch(task).filter(|branch| *branch != task.name),
                                 |d, branch| {
@@ -899,7 +909,7 @@ impl HarnessWorkspace {
                                     )
                                 },
                             )
-                            .when(!chips.is_empty(), |d| d.child(stage_chips(hx, &chips))),
+                            .when_some(progress.as_ref(), |d, (p, _)| d.child(stage_bar(hx, p))),
                     )
                     .children({
                         let coord_key = a2a_broker::coordinator_pane_key(&task.id);
@@ -1400,42 +1410,64 @@ fn linked_sidebar_chip(
         })
 }
 
-/// A factory run's stages as a row of small chips, in the run's workflow
-/// order: visited stages green, the current one in its state's colour
-/// (accent running, amber waiting, red failed), the rest grey.
-fn stage_chips(
+/// The colour of a factory run's place: its current stage's state
+/// (accent running, amber waiting, red failed), else the visited green.
+fn progress_color(hx: &HarnessTheme, p: &crate::workspace::factory_board::ChipProgress) -> gpui::Rgba {
+    use crate::workspace::factory_board::CurrentTone;
+    match p.current.as_ref().map(|(_, tone)| tone) {
+        Some(CurrentTone::Running) => hx.accent,
+        Some(CurrentTone::Waiting) => hx.amber,
+        Some(CurrentTone::Failed) => hx.red,
+        None => hx.green,
+    }
+}
+
+/// A factory run's place on its task row's name line: `5/13` (`2/4 · 6/13`
+/// on an item of a split idea), in its state's colour; the stage and its
+/// state on hover.
+fn stage_count(
     hx: &HarnessTheme,
-    chips: &[(String, crate::workspace::factory_board::StageMark)],
-) -> impl IntoElement {
-    use crate::workspace::factory_board::{CurrentTone, StageMark};
+    task_id: &str,
+    p: &crate::workspace::factory_board::ChipProgress,
+    item: Option<(u32, u32)>,
+) -> gpui::Stateful<gpui::Div> {
+    use crate::workspace::factory_board::CurrentTone;
+    let count = match item {
+        Some((k, of)) => format!("{k}/{of} · {}/{}", p.at, p.of),
+        None => format!("{}/{}", p.at, p.of),
+    };
+    let mut about = match &p.current {
+        Some((stage, CurrentTone::Running)) => format!("{stage}: running"),
+        Some((stage, CurrentTone::Waiting)) => format!("{stage}: waiting for you"),
+        Some((stage, CurrentTone::Failed)) => format!("{stage}: failed"),
+        None => "Between stages".to_string(),
+    };
+    about.push_str(&format!(" (stage {} of {})", p.at, p.of));
+    if let Some((k, of)) = item {
+        about.push_str(&format!(", item {k} of {of}"));
+    }
     div()
-        .flex()
-        .flex_wrap()
-        .gap(px(3.0))
-        .mt(px(2.0))
+        .id(gpui::SharedString::from(format!("task-stage-count-{task_id}")))
+        .flex_none()
+        .text_size(px(10.0))
+        .font_family(hx.font_mono)
+        .text_color(progress_color(hx, p))
+        .tooltip(tip(about))
+        .child(count)
+}
+
+/// A factory run's progress as a thin bar under its task row's branch, in
+/// its state's colour, filled to the current stage.
+fn stage_bar(hx: &HarnessTheme, p: &crate::workspace::factory_board::ChipProgress) -> impl IntoElement {
+    let filled = if p.of == 0 { 0.0 } else { p.at as f32 / p.of as f32 };
+    div()
+        .mt(px(3.0))
+        .h(px(3.0))
+        .w_full()
+        .rounded(px(2.0))
+        .bg(hx.border2)
         .overflow_hidden()
-        .children(chips.iter().map(|(stage, mark)| {
-            let (edge, text) = match mark {
-                StageMark::Visited => (hx.green, hx.green),
-                StageMark::Current(CurrentTone::Running) => (hx.accent, hx.accent),
-                StageMark::Current(CurrentTone::Waiting) => (hx.amber, hx.amber),
-                StageMark::Current(CurrentTone::Failed) => (hx.red, hx.red),
-                StageMark::NotReached => (hx.border2, hx.tx2),
-            };
-            div()
-                .flex_none()
-                .px(px(3.0))
-                .rounded_sm()
-                .border_1()
-                .border_color(edge)
-                .text_size(px(9.0))
-                .line_height(px(12.0))
-                .text_color(text)
-                .when(matches!(mark, StageMark::Current(_)), |d| {
-                    d.font_weight(gpui::FontWeight::SEMIBOLD)
-                })
-                .child(stage.clone())
-        }))
+        .child(div().h_full().w(gpui::relative(filled)).bg(progress_color(hx, p)))
 }
 
 const ID_TOGGLE: &str = "repo-toggle";

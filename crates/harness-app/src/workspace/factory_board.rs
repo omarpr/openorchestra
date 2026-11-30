@@ -1510,6 +1510,36 @@ pub(crate) fn chip_marks(bp: &Blueprint, run: &Run) -> Vec<(String, StageMark)> 
         .collect()
 }
 
+/// Where a run is, in one glance (a task row's `5/13`): the current stage's
+/// place among the chips, 1-based (the stages visited, when none is
+/// current), how many chips there are, and the current stage with its tone.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct ChipProgress {
+    pub at: usize,
+    pub of: usize,
+    pub current: Option<(String, CurrentTone)>,
+}
+
+/// [`ChipProgress`] of `chips` ([`chip_marks`]); `None` when there are none.
+pub(crate) fn chip_progress(chips: &[(String, StageMark)]) -> Option<ChipProgress> {
+    if chips.is_empty() {
+        return None;
+    }
+    let current = chips.iter().enumerate().find_map(|(i, (stage, mark))| match mark {
+        StageMark::Current(tone) => Some((i, stage.clone(), *tone)),
+        _ => None,
+    });
+    let at = match &current {
+        Some((i, _, _)) => i + 1,
+        None => chips.iter().filter(|(_, m)| *m == StageMark::Visited).count(),
+    };
+    Some(ChipProgress {
+        at,
+        of: chips.len(),
+        current: current.map(|(_, stage, tone)| (stage, tone)),
+    })
+}
+
 /// Every stage of `bp` in the layout's column order (then row): the
 /// chips' order. Drawn every frame for each listed run and task row, so it
 /// is laid out once per workflow (kept by its whole value, on the UI
@@ -3227,6 +3257,31 @@ pub(crate) mod tests {
                 ("handoff", StageMark::NotReached),
             ]
         );
+    }
+
+    #[test]
+    fn chip_progress_counts_to_the_current_stage() {
+        let mark = |marks: &[(&str, StageMark)]| -> Vec<(String, StageMark)> {
+            marks.iter().map(|(s, m)| (s.to_string(), *m)).collect()
+        };
+        assert_eq!(chip_progress(&[]), None);
+        let waiting = mark(&[
+            ("triage", StageMark::Visited),
+            ("spec", StageMark::Current(CurrentTone::Waiting)),
+            ("plan", StageMark::NotReached),
+            ("implement", StageMark::NotReached),
+        ]);
+        assert_eq!(
+            chip_progress(&waiting),
+            Some(ChipProgress { at: 2, of: 4, current: Some(("spec".into(), CurrentTone::Waiting)) })
+        );
+        // No current stage: as far as the stages visited.
+        let between = mark(&[
+            ("triage", StageMark::Visited),
+            ("spec", StageMark::Visited),
+            ("plan", StageMark::NotReached),
+        ]);
+        assert_eq!(chip_progress(&between), Some(ChipProgress { at: 2, of: 3, current: None }));
     }
 
     #[test]

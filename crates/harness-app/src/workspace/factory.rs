@@ -5356,6 +5356,20 @@ impl HarnessWorkspace {
         factory_board::chip_marks(&live.blueprint, &live.run)
     }
 
+    /// For a task whose newest run is an item of a split idea: its number
+    /// and how many items the idea has, as this session knows them.
+    pub(crate) fn factory_task_item(&self, task_id: &str) -> Option<(u32, u32)> {
+        let run = &self.factory.runs.get(&self.factory_newest_run_id(task_id)?)?.run;
+        let (k, idea) = (run.item?, run.parent.as_deref()?);
+        let items = self
+            .factory
+            .runs
+            .values()
+            .filter(|l| l.run.parent.as_deref() == Some(idea))
+            .count() as u32;
+        Some((k, items.max(k)))
+    }
+
     /// The id of the newest run of `task_id` this session knows about.
     /// For a split idea, the item it is on ([`chain_current`]).
     pub(crate) fn factory_newest_run_id(&self, task_id: &str) -> Option<String> {
