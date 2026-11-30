@@ -10,9 +10,15 @@
   <a href="LICENSE"><img src="https://img.shields.io/badge/license-GPL--3.0--or--later-blue" alt="License GPL-3.0-or-later"></a>
 </p>
 
-A native macOS workspace (and, in beta, Windows) for running coding agents in
-parallel Git worktrees, editing with Zed, and reviewing changes before you ship. openOrchestra runs locally and
-requires no openOrchestra account. It collects no telemetry.
+<p align="center"><b>A native, local-only agentic development environment (ADE) for running Claude Code, Codex and other coding agents in parallel, with a software factory that turns a request into a reviewed draft pull request.</b></p>
+
+openOrchestra is a native macOS app, with Windows in beta. Give its **software
+factory** a request and it takes it through spec, implementation, review by a
+second agent and a check of the change in your running app. You get back a
+draft pull request with screenshots and a merge-risk rating. You can also run
+Claude Code, Codex, OpenCode, pi and other coding agents yourself in parallel
+Git worktrees, then review their changes in an embedded Zed editor. Everything
+runs on your machine: there's no openOrchestra account and no telemetry.
 
 ![A pi agent in the Trail Notes worktree with Git changes visible in the tools panel](docs/screenshots/running-agent.png)
 
@@ -34,8 +40,41 @@ source as described in [Windows (beta)](#windows-beta). It needs
 [Git for Windows](https://git-scm.com/download/win) (agents run through Git
 Bash) and no tmux.
 
+## openOrchestra vs Conductor and Claude Squad
+
+Many tools run coding agents in parallel worktrees. openOrchestra also takes
+work from a request to a verified pull request and gives you a real editor to
+review it in.
+
+| | openOrchestra | Conductor | Claude Squad |
+|---|---|---|---|
+| Form | Native desktop app (Rust + GPUI) | Mac app | Terminal UI (Go) |
+| Request → spec → build → agent review → in-app check → draft PR | **Yes, the software factory** | Not documented (Routines run a saved prompt from a webhook) | No |
+| Editing in the app | **Embedded Zed, with language servers and project search** | Diff viewer; open the workspace in your IDE | Diff tab |
+| Agents keep running after you quit | Yes (tmux; a bundled session host on Windows) | Not documented | Yes, through tmux |
+| One task across several repos, with a coordinator agent | Yes, over a local A2A broker | Not documented | Not documented |
+| Telemetry | **None** | Usage analytics and crash logs | Not documented |
+| License | GPL-3.0-or-later | Proprietary | AGPL-3.0 |
+| Platforms | macOS, Windows (beta) | macOS | Not stated; needs tmux |
+
+Checked against each project's own docs and README on 2026-11-30. "Not
+documented" means we couldn't find it in their docs, not that it's missing.
+Claude Squad is a good fit if you'd rather stay in the terminal, and Conductor
+offers cloud workspaces for teams, which openOrchestra doesn't.
+
+openOrchestra isn't related to Open Orchestrator, a separate Python CLI for
+worktrees and agents.
+
 ## Features
 
+- **Software factory.** Hand openOrchestra a request and a workflow carries it
+  from triage through spec, implementation and a review by a second agent to a
+  draft pull request, then watches CI until it's green. A plan stage can split a
+  big idea into stacked PRs. Each workflow sets the agent, model and effort per
+  stage, and can run unattended. A verify stage tests the change in the running
+  app and attaches screenshots to the PR with a merge-risk rating. High-risk or
+  unproven PRs stay drafts until you decide. Edit or duplicate workflows in the
+  Workflows view. The factory is in preview.
 - **Parallel tasks.** Press `⌘N` to start a task on its own branch and worktree.
   Multi-repository tasks can run a specialist in each repo and a coordinator
   that delegates over a local A2A broker. Setup and teardown hooks can prepare
@@ -56,15 +95,7 @@ Bash) and no tmux.
 - **Local development servers.** The Ports panel finds listening services,
   including Docker-published ports, and lets you open or copy their URLs.
   WebKit browser tabs can open local development links alongside the editor and
-  terminals. [Browser tabs are unreleased](CHANGELOG.md#unreleased).
-- **Software factory.** Hand openOrchestra a request and a workflow carries it
-  from triage through spec, implementation and a review by a second agent to a
-  draft pull request, then watches CI until it's green. A plan stage can split a
-  big idea into stacked PRs. Each workflow sets the agent, model and effort per
-  stage, and can run unattended. A verify stage tests the change in the running
-  app and attaches screenshots to the PR with a merge-risk rating. High-risk or
-  unproven PRs stay drafts until you decide. Edit or duplicate workflows in the
-  Workflows view. [The factory is unreleased](CHANGELOG.md#unreleased).
+  terminals.
 - **Phone and tablet access.** Share individual agent or shell tabs on your
   local network. Follow conversations or use the terminal, send replies and
   screenshots, and dictate on supported Macs. [Remote setup](docs/remote-control.md)
