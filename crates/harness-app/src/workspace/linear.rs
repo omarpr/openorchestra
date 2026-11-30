@@ -566,6 +566,24 @@ pub(crate) fn drop_pick(name: &str, brief: &str, picked: &PickedTicket) -> (Stri
     )
 }
 
+/// The ticket's text as a task attachment (`linear-<ID>.md`): saved with
+/// the task, copied into its worktree and listed for every agent.
+pub(crate) fn ticket_attachment(t: &Ticket) -> worktrees::Attachment {
+    worktrees::Attachment::Bytes {
+        name: linear::ticket_file_name(&t.identifier),
+        data: linear::ticket_markdown(t).into_bytes(),
+    }
+}
+
+/// What the task keeps of its ticket, to comment on it.
+pub(crate) fn ticket_ref(t: &Ticket) -> worktrees::LinearTicketRef {
+    worktrees::LinearTicketRef {
+        id: t.id.clone(),
+        identifier: t.identifier.clone(),
+        url: t.url.clone(),
+    }
+}
+
 /// What Sign out says, and where access is revoked for good.
 pub(crate) const SIGNED_OUT_NOTE: &str =
     "Signed out. To revoke openOrchestra's access, remove it under Linear → Settings → Security & access.";
@@ -710,5 +728,25 @@ mod tests {
 
     fn brief_of(p: &PickedTicket) -> String {
         linear::brief_line(&p.ticket.identifier)
+    }
+
+    #[test]
+    fn a_picked_ticket_is_attached() {
+        let mut t = picked("ENG-123");
+        t.description = "- [ ] It works".into();
+        let worktrees::Attachment::Bytes { name, data } = ticket_attachment(&t) else {
+            panic!("bytes, not a file");
+        };
+        assert_eq!(name, "linear-ENG-123.md");
+        assert_eq!(String::from_utf8(data).unwrap(), linear::ticket_markdown(&t));
+        // A run's request lists it under its own heading.
+        let listed = worktrees::worktree_attachment_paths(&[std::path::PathBuf::from("/t/attachments/linear-ENG-123.md")]);
+        let request = crate::workspace::factory::factory_request("Execute the ticket ENG-123", &listed);
+        assert!(request.contains("## Linear ticket\n"), "{request}");
+        assert!(request.contains(".harness/attachments/linear-ENG-123.md"), "{request}");
+        assert_eq!(
+            ticket_ref(&t),
+            worktrees::LinearTicketRef { id: "id-ENG-123".into(), identifier: "ENG-123".into(), url: String::new() }
+        );
     }
 }

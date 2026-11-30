@@ -512,6 +512,43 @@ pub fn task_brief_path(tasks_root: &Path, slug: &str) -> PathBuf {
     tasks_root.join(slug).join("brief.md")
 }
 
+/// The Linear ticket a task was started from: enough to comment on it.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct LinearTicketRef {
+    /// Linear's own id (what a comment is posted to).
+    pub id: String,
+    /// `ENG-123`.
+    pub identifier: String,
+    pub url: String,
+}
+
+fn task_linear_path(tasks_root: &Path, slug: &str) -> PathBuf {
+    tasks_root.join(slug).join("linear.json")
+}
+
+/// Keep `ticket` as task `slug`'s Linear ticket (`linear.json` beside its
+/// brief), or remove it (`None`).
+pub fn write_task_linear(tasks_root: &Path, slug: &str, ticket: Option<&LinearTicketRef>) -> io::Result<()> {
+    let path = task_linear_path(tasks_root, slug);
+    match ticket {
+        Some(ticket) => {
+            if let Some(parent) = path.parent() {
+                fs::create_dir_all(parent)?;
+            }
+            fs::write(&path, serde_json::to_vec_pretty(ticket).map_err(io::Error::other)?)
+        }
+        None => match fs::remove_file(&path) {
+            Err(e) if e.kind() != io::ErrorKind::NotFound => Err(e),
+            _ => Ok(()),
+        },
+    }
+}
+
+/// Task `slug`'s Linear ticket, when it has one that reads.
+pub fn read_task_linear(tasks_root: &Path, slug: &str) -> Option<LinearTicketRef> {
+    serde_json::from_slice(&fs::read(task_linear_path(tasks_root, slug)).ok()?).ok()
+}
+
 /// Folder of the images attached to a task's brief, next to `brief.md`.
 ///
 /// Task data, never the repo or a worktree.
@@ -1349,6 +1386,25 @@ mod tests {
             fs::read_to_string(&path).unwrap(),
             "## Attached images\n- /oo/tasks/t/attachments/bug.png\n"
         );
+    }
+
+    #[test]
+    fn a_task_keeps_its_linear_ticket() {
+        let dir = tempfile::tempdir().unwrap();
+        assert_eq!(read_task_linear(dir.path(), "t"), None);
+        let ticket = LinearTicketRef {
+            id: "uuid-1".into(),
+            identifier: "ENG-123".into(),
+            url: "https://linear.app/acme/issue/ENG-123".into(),
+        };
+        write_task_linear(dir.path(), "t", Some(&ticket)).unwrap();
+        assert_eq!(read_task_linear(dir.path(), "t"), Some(ticket));
+        // Another task has none.
+        assert_eq!(read_task_linear(dir.path(), "u"), None);
+        // None takes it away, and taking away what isn't there is fine.
+        write_task_linear(dir.path(), "t", None).unwrap();
+        assert_eq!(read_task_linear(dir.path(), "t"), None);
+        write_task_linear(dir.path(), "t", None).unwrap();
     }
 
     #[test]

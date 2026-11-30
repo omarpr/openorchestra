@@ -406,10 +406,15 @@ impl HarnessWorkspace {
                 Some(t.to_string())
             }
         };
-        let images: Vec<worktrees::Attachment> = std::mem::take(&mut dialog.brief_images)
+        let mut images: Vec<worktrees::Attachment> = std::mem::take(&mut dialog.brief_images)
             .into_iter()
             .map(|image| image.attachment)
             .collect();
+        // A picked Linear ticket's text goes with the task like an image.
+        let ticket = dialog.picked.take().map(|p| p.ticket);
+        if let Some(t) = &ticket {
+            images.push(crate::workspace::linear::ticket_attachment(t));
+        }
         self.new_task = None;
         let task_id = match worktree_for {
             // A project's worktree is exactly that one project. Swapped in for
@@ -432,6 +437,14 @@ impl HarnessWorkspace {
             }
             None => self.create_named(&name, &brief, &images, branch.as_deref(), window, cx),
         };
+        // The task keeps its ticket (or none: a re-created task of the same
+        // name does not inherit one) for the run's comments.
+        if let Some(slug) = task_id.as_ref().and_then(|id| self.task_store.get(id)).map(|t| t.slug.clone()) {
+            let kept = ticket.as_ref().map(crate::workspace::linear::ticket_ref);
+            if let Err(e) = worktrees::write_task_linear(&self.data_dir.join("tasks"), &slug, kept.as_ref()) {
+                log::warn!("could not keep the task's Linear ticket: {e}");
+            }
+        }
         if factory && let Some(task_id) = task_id {
             self.start_factory_run(&task_id, &brief, &workflow, approvals, review_agent.as_deref(), window, cx);
         }
