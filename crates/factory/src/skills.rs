@@ -354,21 +354,49 @@ pub fn skill_fingerprint(source: &str, path: &Path) -> io::Result<String> {
             .parent()
             .ok_or_else(|| io::Error::other(format!("{} has no folder", path.display())))?;
         let mut files = Vec::new();
-        walk(dir, dir, &mut files)?;
+        let mut budget = MAX_FINGERPRINT_BYTES;
+        walk(dir, dir, &mut files, &mut budget)?;
         for (rel, link, bytes) in files {
             add(&format!("{}{rel}", if link.is_some() { "link:" } else { "file:" }), link.as_deref().unwrap_or_default().as_bytes());
             add(&rel, &bytes);
         }
     } else {
-        add("SKILL.md", &fs::read(path)?);
+        let mut budget = MAX_FINGERPRINT_BYTES;
+        add("SKILL.md", &read_capped(path, &mut budget)?);
     }
     Ok(format!("{:x}", hash.finalize()))
 }
 
+/// At most this many bytes are read to fingerprint a skill: the skill's
+/// folder comes from the repo, and it is read before the stage starts.
+const MAX_FINGERPRINT_BYTES: u64 = 8 * 1024 * 1024;
+
+/// The bytes of `path`, which must be a regular file (through a link too)
+/// no bigger than what is left of `budget`; anything else (a device, a
+/// pipe, a file too big) is an error, and nothing is read from it.
+fn read_capped(path: &Path, budget: &mut u64) -> io::Result<Vec<u8>> {
+    let meta = fs::metadata(path)?;
+    if !meta.is_file() {
+        return Err(io::Error::other(format!("{} is not a regular file", path.display())));
+    }
+    if meta.len() > *budget {
+        return Err(io::Error::other(format!("{} is too big to read", path.display())));
+    }
+    let bytes = fs::read(path)?;
+    *budget = budget.saturating_sub(bytes.len() as u64);
+    Ok(bytes)
+}
+
 /// Every file under `dir` (relative to `root`), sorted: its path, its link
 /// target when it is a link, and the bytes it reads as (empty for a link
-/// to a folder or nowhere). At most 1000 entries.
-fn walk(root: &Path, dir: &Path, out: &mut Vec<(String, Option<String>, Vec<u8>)>) -> io::Result<()> {
+/// to a folder or nowhere). At most 1000 entries, and `budget` bytes in
+/// all ([`read_capped`]).
+fn walk(
+    root: &Path,
+    dir: &Path,
+    out: &mut Vec<(String, Option<String>, Vec<u8>)>,
+    budget: &mut u64,
+) -> io::Result<()> {
     let mut entries: Vec<_> = fs::read_dir(dir)?.collect::<Result<_, _>>()?;
     entries.sort_by_key(|e| e.file_name());
     for entry in entries {
@@ -380,12 +408,17 @@ fn walk(root: &Path, dir: &Path, out: &mut Vec<(String, Option<String>, Vec<u8>)
         let kind = entry.file_type()?;
         if kind.is_symlink() {
             let target = fs::read_link(&path)?.to_string_lossy().into_owned();
-            let bytes = fs::read(&path).unwrap_or_default();
+            // A link to a folder, or to nothing, is its target alone.
+            let bytes = match fs::metadata(&path) {
+                Ok(meta) if meta.is_dir() => Vec::new(),
+                Err(e) if e.kind() == io::ErrorKind::NotFound => Vec::new(),
+                _ => read_capped(&path, budget)?,
+            };
             out.push((rel, Some(target), bytes));
         } else if kind.is_dir() {
-            walk(root, &path, out)?;
+            walk(root, &path, out, budget)?;
         } else {
-            out.push((rel, None, fs::read(&path)?));
+            out.push((rel, None, read_capped(&path, budget)?));
         }
     }
     Ok(())
@@ -1153,6 +1186,32 @@ mod tests {
         assert!(approve_skill(store, "k", &changed).unwrap());
         write(&wt.join(".agents/skills/verification/more.md"), "x");
         assert!(skill_to_review(wt, store, "k").unwrap().is_some());
+    }
+
+    /// A repo skill's folder is read with a cap: a link to a device, or a
+    /// file too big, fails the fingerprint instead of reading it.
+    #[cfg(unix)]
+    #[test]
+    fn a_skill_folder_that_would_not_end_is_refused() {
+        use std::os::unix::fs::symlink;
+        let store = tmp();
+        let wt = tmp();
+        let wt = wt.path();
+        let dir = wt.join(".agents/skills/verification");
+        write(&dir.join("SKILL.md"), "# Verify");
+        symlink("/dev/zero", dir.join("zero")).unwrap();
+        let refused = skill_to_review(wt, store.path(), "k").unwrap_err();
+        assert!(refused.to_string().contains("not a regular file"), "{refused}");
+        fs::remove_file(dir.join("zero")).unwrap();
+        let big = fs::File::create(dir.join("big")).unwrap();
+        big.set_len(MAX_FINGERPRINT_BYTES + 1).unwrap();
+        let refused = skill_to_review(wt, store.path(), "k").unwrap_err();
+        assert!(refused.to_string().contains("too big"), "{refused}");
+        // A link to nowhere, or to a folder, is fine: its target is hashed.
+        fs::remove_file(dir.join("big")).unwrap();
+        symlink("/nowhere", dir.join("gone")).unwrap();
+        symlink("/", dir.join("root")).unwrap();
+        assert!(skill_to_review(wt, store.path(), "k").unwrap().is_some());
     }
 
     #[cfg(unix)]

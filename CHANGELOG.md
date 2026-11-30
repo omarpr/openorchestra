@@ -17,7 +17,7 @@ Unreleased is empty.
 - SECURITY.md now describes what unattended factory workflows trust, what the app guards on its own side, and what the merge gate can't promise.
 - Your machine-local hooks (`~/.openorchestra/hooks/<repo>.toml`) and a task's own `setup.sh`/`teardown.sh` now ask for approval before they run, like a project's committed hooks: any program running as you, agents included, can write them. You'll be asked again if they change.
 - A factory verify stage waits for your approval before following a verification skill the repository supplies, or one an earlier verify run wrote, until you approve its exact content with Approve skill. A changed skill asks again.
-- The folder trust an unattended factory run adds to Claude Code's and Codex's configs is taken back once its worktree is archived or deleted (and at the next start for older ones). Trust you set yourself is never touched.
+- The folder trust an unattended factory run adds to Claude Code's and Codex's configs is taken back once its worktree is archived or deleted. Trust you set yourself is never touched; trust written by 1.7.0 isn't tracked and stays.
 - An unattended factory workflow's own git commands run no hooks, fsmonitor or askpass the repository configures. Guarded workflows still run your hooks (pre-push checks, git-lfs).
 - A factory run file whose id, stage names or branch refs aren't plain names is skipped on load instead of steering file paths or git commands.
 - Factory stage prompts are never written through a `.harness` link a repo commits; the stage fails instead of writing outside the worktree.

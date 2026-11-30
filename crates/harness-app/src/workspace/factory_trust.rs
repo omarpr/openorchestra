@@ -741,9 +741,11 @@ notifications = true
         assert_eq!(claude["projects"]["/elsewhere"]["hasTrustDialogAccepted"], false);
         // Codex: the gone folder's table is gone; the rest is as it was.
         let toml = read(&codex);
-        assert!(!toml.contains(&gone), "{toml}");
-        assert!(toml.contains(&kept), "{toml}");
-        assert!(toml.contains("[projects.\"/elsewhere\"]\ntrust_level = \"trusted\""), "{toml}");
+        let doc = toml.parse::<toml_edit::DocumentMut>().unwrap();
+        let level = |key: &str| doc["projects"].get(key).map(|e| e["trust_level"].as_str().map(str::to_string));
+        assert_eq!(level(&gone), None, "{toml}");
+        assert_eq!(level(&kept), Some(Some("trusted".to_string())), "{toml}");
+        assert_eq!(level("/elsewhere"), Some(Some("trusted".to_string())), "{toml}");
         assert_eq!(read_ledger(&ledger).len(), 2);
         // Again: nothing left to take back.
         assert_eq!(revoke_where(&homes, &ledger, &gone_folder), Ok(0));
