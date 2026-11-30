@@ -14,6 +14,7 @@ Unreleased is empty.
 
 ### Security
 
+- The folder trust an unattended factory run adds to Claude Code's and Codex's configs is taken back once its worktree is archived or deleted (and at the next start for older ones). Trust you set yourself is never touched.
 - An unattended factory workflow's own git commands run no hooks, fsmonitor or askpass the repository configures. Guarded workflows still run your hooks (pre-push checks, git-lfs).
 - A factory run file whose id, stage names or branch refs aren't plain names is skipped on load instead of steering file paths or git commands.
 - Factory stage prompts are never written through a `.harness` link a repo commits; the stage fails instead of writing outside the worktree.

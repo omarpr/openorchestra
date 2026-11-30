@@ -942,13 +942,15 @@ pub(crate) fn stage_flags(
 
 /// How a stage of a workflow at `permissions` launches unattended: `None`
 /// under `guarded`, which pre-trusts nothing and so never looks up `homes`.
+/// The pre-trust it writes is noted in `ledger`.
 pub(crate) fn stage_unattended(
     permissions: ::factory::Permissions,
     homes: impl FnOnce() -> Option<super::factory_trust::AgentHomes>,
+    ledger: Option<PathBuf>,
 ) -> Option<super::state::Unattended> {
     match permissions {
         ::factory::Permissions::Guarded => None,
-        ::factory::Permissions::Unattended => Some(super::state::Unattended { homes: homes() }),
+        ::factory::Permissions::Unattended => Some(super::state::Unattended { homes: homes(), ledger }),
     }
 }
 
@@ -6427,6 +6429,7 @@ impl HarnessWorkspace {
         let unattended = stage_unattended(
             self.factory.runs[run_id].blueprint.permissions,
             super::factory_trust::AgentHomes::from_env,
+            Some(super::factory_trust::pretrust_ledger(&self.data_dir)),
         );
         let first = super::state::FirstTurn::Stage {
             prompt: ::factory::launch_line(&prompt_path),
@@ -6843,6 +6846,15 @@ impl HarnessWorkspace {
     /// rebase behind ([`rebase_left_on_load`]): the app may have quit
     /// before aborting the one the stage left, or before the conflict stage
     /// started. Called once, when the workspace is built.
+    /// Off the UI thread, take back the agents' folder trust the factory
+    /// wrote for worktrees that are gone ([`super::factory_trust::sweep`]):
+    /// at start, and after a task is archived or deleted.
+    pub(crate) fn factory_sweep_pretrust(&self, cx: &mut Context<Self>) {
+        let data_dir = self.data_dir.clone();
+        cx.background_spawn(async move { super::factory_trust::sweep(&data_dir) })
+            .detach();
+    }
+
     pub(crate) fn factory_abort_rebases_left_on_load(&mut self, cx: &mut Context<Self>) {
         let ids: Vec<String> = self
             .factory

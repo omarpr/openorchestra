@@ -495,6 +495,11 @@ impl HarnessWorkspace {
         if let Err(e) = self.manager.registry.save() {
             errors.push(format!("registry: {e}"));
         }
+        // Their worktrees gone, no folder trust the factory wrote for them
+        // is left for whatever takes their paths next.
+        if !outcome.done.is_empty() {
+            self.factory_sweep_pretrust(cx);
+        }
         // The task only ends once every member did; a partial failure leaves
         // it in place so the rest can be retried.
         let all_done = outcome.done.len() == plan.members.len();
