@@ -57,6 +57,14 @@ Bash) and no tmux.
   including Docker-published ports, and lets you open or copy their URLs.
   WebKit browser tabs can open local development links alongside the editor and
   terminals. [Browser tabs are unreleased](CHANGELOG.md#unreleased).
+- **Software factory.** Hand openOrchestra a request and a workflow carries it
+  from triage through spec, implementation and a review by a second agent to a
+  draft pull request, then watches CI until it's green. A plan stage can split a
+  big idea into stacked PRs. Each workflow sets the agent, model and effort per
+  stage, and can run unattended. A verify stage tests the change in the running
+  app and attaches screenshots to the PR with a merge-risk rating. High-risk or
+  unproven PRs stay drafts until you decide. Edit or duplicate workflows in the
+  Workflows view. [The factory is unreleased](CHANGELOG.md#unreleased).
 - **Phone and tablet access.** Share individual agent or shell tabs on your
   local network. Follow conversations or use the terminal, send replies and
   screenshots, and dictate on supported Macs. [Remote setup](docs/remote-control.md)
