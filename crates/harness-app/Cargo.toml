@@ -137,6 +137,11 @@ fs = { git = "https://github.com/zed-industries/zed.git", rev = "e8bc16acee5ae19
 client = { git = "https://github.com/zed-industries/zed.git", rev = "e8bc16acee5ae1937600d571d441c4b5d7b0d288" }
 clock = { git = "https://github.com/zed-industries/zed.git", rev = "e8bc16acee5ae1937600d571d441c4b5d7b0d288" }
 http_client = { git = "https://github.com/zed-industries/zed.git", rev = "e8bc16acee5ae1937600d571d441c4b5d7b0d288" }
+# Linear's MCP server: Zed's MCP client (HTTP transport + OAuth) over Zed's
+# reqwest client, which only `linear_http` hands out (wrapped so it reaches
+# linear.app alone); everything else keeps the blocked client.
+context_server = { git = "https://github.com/zed-industries/zed.git", rev = "e8bc16acee5ae1937600d571d441c4b5d7b0d288" }
+reqwest_client = { git = "https://github.com/zed-industries/zed.git", rev = "e8bc16acee5ae1937600d571d441c4b5d7b0d288" }
 node_runtime = { git = "https://github.com/zed-industries/zed.git", rev = "e8bc16acee5ae1937600d571d441c4b5d7b0d288" }
 # `test-support` only to reach `Session::test()` — see workspace_host.rs for
 # why a fresh, history-less session is the semantically correct choice here.
