@@ -5825,6 +5825,25 @@ impl HarnessWorkspace {
     /// before the UI hears of it. The Factory board is re-read with it, so
     /// the sidebar entry and an open view show the change; the caller's own
     /// notify repaints them.
+    /// For [`Self::linear_flush`]: mark `event` posted on run `run_id` and
+    /// save the run, giving the ticket of its task to post it on; `None`
+    /// when the task has no ticket or the run already posted it.
+    pub(super) fn factory_take_linear_event(
+        &mut self,
+        run_id: &str,
+        event: &::linear::Event,
+        cx: &mut App,
+    ) -> Option<worktrees::LinearTicketRef> {
+        let tasks_root = self.data_dir.join("tasks");
+        let live = self.factory.runs.get_mut(run_id)?;
+        let ticket = worktrees::read_task_linear(&tasks_root, &live.task_slug)?;
+        if !super::linear::take_event(&mut live.run.linear_posted, event) {
+            return None;
+        }
+        self.save_factory_run(run_id, cx);
+        Some(ticket)
+    }
+
     fn save_factory_run(&mut self, run_id: &str, cx: &mut App) {
         let Some(live) = self.factory.runs.get_mut(run_id).filter(|l| l.held()) else {
             return;
@@ -6929,6 +6948,15 @@ impl HarnessWorkspace {
         else {
             return;
         };
+        // The run's ticket hears of a question or an approval due, once.
+        let attempt = live.run.attempts.len().saturating_sub(1);
+        let event = match &live.run.state {
+            RunState::AwaitingApproval { stage } => Some(::linear::Event::Approval { attempt, stage: stage.clone() }),
+            RunState::NeedsYou { question, .. } if live.run.is_asking() => {
+                Some(::linear::Event::Question { attempt, text: question.clone() })
+            }
+            _ => None,
+        };
         let note = match &live.run.state {
             RunState::AwaitingApproval { stage } => {
                 format!("‘{task}’: the {stage} stage is ready for your approval.")
@@ -6943,6 +6971,9 @@ impl HarnessWorkspace {
             _ => return,
         };
         self.set_note(note);
+        if let Some(event) = event {
+            self.linear_queue(run_id, event);
+        }
         match body {
             Some(body) => self.factory_alert_note(run_id, body),
             None => self.factory_alert(run_id, crate::notifier::AgentAlert::NeedsAttention),
@@ -7327,6 +7358,7 @@ impl HarnessWorkspace {
                         }
                         let result = result.map(|()| {
                             ws.set_note(format!("‘{task}’: PR marked ready for review: {url}"));
+                            ws.linear_queue(&run_id, ::linear::Event::PrReady(url.clone()));
                             pr_outputs(Some(url.as_str()), true)
                         });
                         ws.finish_factory_job(&run_id, None, result, window, cx);
@@ -7419,6 +7451,7 @@ impl HarnessWorkspace {
                             .is_some_and(|l| mark_held_ready(&mut l.run, &l.blueprint));
                         if marked {
                             ws.save_factory_run(&run_id, cx);
+                            ws.linear_queue(&run_id, ::linear::Event::PrReady(url.clone()));
                             ws.set_note(format!("‘{task}’: PR {MARKED_READY_NOTE}: {url}"));
                         } else {
                             ws.set_note(format!(
@@ -7611,6 +7644,9 @@ impl HarnessWorkspace {
             .runs
             .get(run_id)
             .is_some_and(|l| l.run.is_stopped());
+        if let Ok(Some(done)) = &outcome {
+            self.linear_queue(run_id, ::linear::Event::PrOpened(done.url.clone()));
+        }
         if let (Ok(Some(done)), Some((task, _))) = (&outcome, self.factory_task(run_id)) {
             let note = handoff_note(&task, &done.url, stopped);
             self.set_note(match done.proof.as_ref().and_then(ProofReport::note) {
@@ -8231,6 +8267,7 @@ impl HarnessWorkspace {
     /// Once a second: read each running stage's result, or watch its agent
     /// for a stall; and read a stalled stage's late result.
     pub(crate) fn factory_tick(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.linear_flush(cx);
         self.factory_sync_awake();
         if self.factory.runs.is_empty() {
             return;

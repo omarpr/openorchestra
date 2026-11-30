@@ -286,6 +286,19 @@ pub(crate) struct LinearState {
     pub(crate) loading: bool,
     /// The latest search or pick: an answer to an older one is dropped.
     seq: u64,
+    /// Comments due on runs' tickets, posted on the next factory tick.
+    pending: Vec<(String, linear::Event)>,
+}
+
+/// Mark `event` posted in `posted`: `true` the first time, so it is posted;
+/// `false` once it was, so it never is again.
+pub(crate) fn take_event(posted: &mut Vec<String>, event: &linear::Event) -> bool {
+    let key = event.key();
+    if posted.contains(&key) {
+        return false;
+    }
+    posted.push(key);
+    true
 }
 
 /// How long the picker waits after a keystroke before it searches.
@@ -499,6 +512,48 @@ impl super::HarnessWorkspace {
         }
         self.linear.conn = None;
         self.linear.note = Some(e.to_string());
+    }
+
+    /// Tell run `run_id`'s Linear ticket about `event`, once: queued here
+    /// (any context will do) and posted on the next factory tick
+    /// ([`Self::linear_flush`]). Nothing for a task without a ticket.
+    pub(crate) fn linear_queue(&mut self, run_id: &str, event: linear::Event) {
+        self.linear.pending.push((run_id.to_string(), event));
+    }
+
+    /// Post the queued comments: each one not yet posted for its run is
+    /// marked posted (and the run saved), then sent off the UI thread. A
+    /// failure is a note; the run never waits on Linear.
+    pub(crate) fn linear_flush(&mut self, cx: &mut gpui::Context<Self>) {
+        for (run_id, event) in std::mem::take(&mut self.linear.pending) {
+            let Some(ticket) = self.factory_take_linear_event(&run_id, &event, cx) else {
+                continue;
+            };
+            let body = event.comment();
+            let kept = self.linear.conn.clone();
+            cx.spawn(async move |ws, cx| {
+                let posted = match conn_or_connect(kept, cx).await {
+                    Ok(conn) => conn.comment(&ticket.id, &body).await.map(|()| conn),
+                    Err(e) => Err(e),
+                };
+                ws.update(cx, |ws, cx| {
+                    match posted {
+                        Ok(conn) => ws.linear.conn = Some(conn),
+                        Err(LinearError::SignedOut) => {
+                            ws.linear_signed_out(cx);
+                            ws.set_error_note(format!("Signed out of Linear; {} didn't get its comment.", ticket.identifier));
+                        }
+                        Err(e) => {
+                            ws.linear.conn = None;
+                            ws.set_error_note(format!("Couldn't comment on {} in Linear ({e}).", ticket.identifier));
+                        }
+                    }
+                    cx.notify();
+                })
+                .ok();
+            })
+            .detach();
+        }
     }
 
     /// A call came back [`LinearError::SignedOut`]: the saved sign-in no
@@ -748,5 +803,27 @@ mod tests {
             ticket_ref(&t),
             worktrees::LinearTicketRef { id: "id-ENG-123".into(), identifier: "ENG-123".into(), url: String::new() }
         );
+    }
+
+    #[test]
+    fn a_posted_key_is_not_posted_again() {
+        let mut posted = Vec::new();
+        let opened = linear::Event::PrOpened("https://github.com/o/r/pull/1".into());
+        assert!(take_event(&mut posted, &opened));
+        assert!(!take_event(&mut posted, &opened), "not twice");
+        let question = linear::Event::Question { attempt: 2, text: "Which DB?".into() };
+        assert!(take_event(&mut posted, &question));
+        // Kept with the run, through a save and a load.
+        let bp = ::factory::Blueprint::builtin();
+        let (mut run, _) = ::factory::Run::start("r1", "t1", "x", &bp, Default::default(), "2026-11-30T00:00:00Z");
+        run.linear_posted = posted;
+        let back: ::factory::Run = serde_json::from_str(&serde_json::to_string(&run).unwrap()).unwrap();
+        let mut posted = back.linear_posted;
+        assert!(!take_event(&mut posted, &opened));
+        assert!(!take_event(&mut posted, &question));
+        // An older run file has none.
+        let mut old = serde_json::to_value(&run).unwrap();
+        old.as_object_mut().unwrap().remove("linear_posted");
+        assert!(serde_json::from_value::<::factory::Run>(old).unwrap().linear_posted.is_empty());
     }
 }

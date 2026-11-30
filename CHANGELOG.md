@@ -14,6 +14,7 @@ Unreleased is empty.
 
 ### Added
 
+- A factory run started from a Linear ticket comments on it once per event: when it opens its draft PR, when the PR is marked ready, and when it waits on a question or your approval.
 - New Task picks a Linear ticket: it lists open tickets with your factory label and searches by text or number (ENG-123). Picking one names the task after it and fills the brief with “Execute the ticket ENG-123 and follow its acceptance criteria.”, both still yours to edit; text you typed is never overwritten.
 - Settings → Factory → Linear: sign in with Linear (in your browser, through Linear's official MCP server; nothing is sent to Linear until you do) and set the factory label New Task's ticket picker lists first (`factory` by default).
 - New Task's factory step lets you choose who reviews the run: the other agent (as before), the same agent as the task, or a named one. Request to Ready PR no longer needs Codex installed when you review with the task's own agent.

@@ -2175,6 +2175,7 @@ pub(crate) mod tests {
             parked_on: None,
             held: None,
             skill_review: None,
+            linear_posted: Vec::new(),
         }
     }
 

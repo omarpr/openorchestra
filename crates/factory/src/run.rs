@@ -171,6 +171,10 @@ pub struct Run {
     /// moves on.
     #[serde(default)]
     pub skill_review: Option<SkillReview>,
+    /// What the run already told its Linear ticket, by event key (the app
+    /// posts each once).
+    #[serde(default)]
+    pub linear_posted: Vec<String>,
 }
 
 /// What a run parked from its agent's screen waits on.
@@ -390,6 +394,7 @@ impl Run {
             parked_on: None,
             held: None,
             skill_review: None,
+            linear_posted: Vec::new(),
         };
         let step = run.begin(bp, &bp.start.clone(), now);
         (run, step)
@@ -1097,6 +1102,7 @@ impl Run {
                 parked_on: None,
                 held: None,
                 skill_review: None,
+                linear_posted: Vec::new(),
             })
             .collect::<Vec<_>>();
         self.paused = false;
