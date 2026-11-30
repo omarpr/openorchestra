@@ -230,7 +230,9 @@ pub(crate) mod tests {
     impl Fixture {
         pub(crate) fn new() -> Fixture {
             let tmp = tempfile::tempdir().unwrap();
-            let root = fs::canonicalize(tmp.path()).unwrap();
+            // Resolved the way the app resolves a folder: no `\\?\` prefix,
+            // which git on Windows can't create paths under.
+            let root = crate::workspace::factory_trust::real_path(tmp.path());
             let (repo, remote, wt, evil) = (
                 root.join("repo"),
                 root.join("remote.git"),

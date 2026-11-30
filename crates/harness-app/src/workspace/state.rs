@@ -1050,7 +1050,7 @@ mod launch_prep_tests {
         );
         // Its folder was pre-trusted in the given home, before the launch.
         let config = std::fs::read_to_string(home.path().join(".claude.json")).unwrap();
-        let key = std::fs::canonicalize(worktree.path()).unwrap();
+        let key = crate::workspace::factory_trust::real_path(worktree.path());
         let config: serde_json::Value = serde_json::from_str(&config).unwrap();
         assert_eq!(
             config["projects"][key.to_string_lossy().as_ref()]["hasTrustDialogAccepted"],
@@ -1076,6 +1076,19 @@ mod launch_prep_tests {
         let owned = |xs: &[&str]| xs.iter().map(|s| s.to_string()).collect::<Vec<_>>();
         let dirs = (PathBuf::from("/r/.git/worktrees/t"), PathBuf::from("/r/.git"));
         let dirs = Some(&dirs);
+        // Each root as a TOML string, joined the way this platform joins paths.
+        let toml = |p: &Path| format!("\"{}\"", p.display().to_string().replace('\\', "\\\\"));
+        let common = Path::new("/r/.git");
+        let roots = format!(
+            "sandbox_workspace_write.writable_roots=[{}]",
+            [
+                toml(Path::new("/r/.git/worktrees/t")),
+                toml(&common.join("objects")),
+                toml(&common.join("refs")),
+                toml(&common.join("logs")),
+            ]
+            .join(", ")
+        );
         // Codex: the sandbox stays, approvals go, and the git dirs are
         // writable; what follows the defaults is kept.
         assert_eq!(
@@ -1090,10 +1103,7 @@ mod launch_prep_tests {
                 "--ask-for-approval",
                 "never",
                 "-c",
-                concat!(
-                    r#"sandbox_workspace_write.writable_roots=["/r/.git/worktrees/t", "#,
-                    r#""/r/.git/objects", "/r/.git/refs", "/r/.git/logs"]"#
-                ),
+                roots.as_str(),
                 "--no-daemon"
             ])
         );
@@ -1120,7 +1130,7 @@ mod launch_prep_tests {
             .status()
             .unwrap();
         assert!(ok.success());
-        let git_dir = std::fs::canonicalize(repo.path().join(".git")).unwrap();
+        let git_dir = crate::workspace::factory_trust::real_path(&repo.path().join(".git"));
         // A main checkout: its git dir is the common dir.
         assert_eq!(commit_git_dirs(repo.path()), Some((git_dir.clone(), git_dir.clone())));
         // A linked worktree: its own, inside the common one.

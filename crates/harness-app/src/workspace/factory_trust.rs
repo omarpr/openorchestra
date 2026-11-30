@@ -383,10 +383,7 @@ mod tests {
     /// A worktree folder and the key the agents record it under.
     fn worktree() -> (tempfile::TempDir, String) {
         let dir = tempfile::tempdir().unwrap();
-        let key = fs::canonicalize(dir.path())
-            .unwrap()
-            .to_string_lossy()
-            .into_owned();
+        let key = real_path(dir.path()).to_string_lossy().into_owned();
         (dir, key)
     }
 
