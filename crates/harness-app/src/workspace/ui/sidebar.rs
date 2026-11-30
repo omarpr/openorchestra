@@ -759,7 +759,7 @@ impl HarnessWorkspace {
             None
         } else {
             crate::workspace::factory_board::chip_progress(&self.factory_task_chips(&task.id))
-                .map(|p| (p, self.factory_task_item(&task.id)))
+                .map(|p| (p, self.factory_task_item(&task.id), self.factory_task_limited(&task.id)))
         };
 
         let name_el: AnyElement =
@@ -885,12 +885,12 @@ impl HarnessWorkspace {
                             .flex()
                             .flex_col()
                             .child(match &progress {
-                                Some((p, item)) => div()
+                                Some((p, item, limited)) => div()
                                     .flex()
                                     .items_baseline()
                                     .gap_1p5()
                                     .child(div().flex_1().min_w_0().child(name_el))
-                                    .child(stage_count(hx, &task.id, p, *item))
+                                    .child(stage_count(hx, &task.id, p, *item, *limited))
                                     .into_any_element(),
                                 None => name_el,
                             })
@@ -909,7 +909,7 @@ impl HarnessWorkspace {
                                     )
                                 },
                             )
-                            .when_some(progress.as_ref(), |d, (p, _)| d.child(stage_bar(hx, p))),
+                            .when_some(progress.as_ref(), |d, (p, _, _)| d.child(stage_bar(hx, p))),
                     )
                     .children({
                         let coord_key = a2a_broker::coordinator_pane_key(&task.id);
@@ -1430,22 +1430,13 @@ fn stage_count(
     task_id: &str,
     p: &crate::workspace::factory_board::ChipProgress,
     item: Option<(u32, u32)>,
+    limited: bool,
 ) -> gpui::Stateful<gpui::Div> {
-    use crate::workspace::factory_board::CurrentTone;
     let count = match item {
         Some((k, of)) => format!("{k}/{of} · {}/{}", p.at, p.of),
         None => format!("{}/{}", p.at, p.of),
     };
-    let mut about = match &p.current {
-        Some((stage, CurrentTone::Running)) => format!("{stage}: running"),
-        Some((stage, CurrentTone::Waiting)) => format!("{stage}: waiting for you"),
-        Some((stage, CurrentTone::Failed)) => format!("{stage}: failed"),
-        None => "Between stages".to_string(),
-    };
-    about.push_str(&format!(" (stage {} of {})", p.at, p.of));
-    if let Some((k, of)) = item {
-        about.push_str(&format!(", item {k} of {of}"));
-    }
+    let about = stage_count_about(p, item, limited);
     div()
         .id(gpui::SharedString::from(format!("task-stage-count-{task_id}")))
         .flex_none()
@@ -1454,6 +1445,31 @@ fn stage_count(
         .text_color(progress_color(hx, p))
         .tooltip(tip(about))
         .child(count)
+}
+
+/// The count's tooltip: the current stage and its state, where it is, and
+/// the item of a split idea. A run waiting out its agent's usage limit
+/// (`limited`) waits on no one.
+fn stage_count_about(
+    p: &crate::workspace::factory_board::ChipProgress,
+    item: Option<(u32, u32)>,
+    limited: bool,
+) -> String {
+    use crate::workspace::factory_board::CurrentTone;
+    let mut about = match &p.current {
+        Some((stage, CurrentTone::Running)) => format!("{stage}: running"),
+        Some((stage, CurrentTone::Waiting)) if limited => {
+            format!("{stage}: waiting for the agent's usage limit to reset")
+        }
+        Some((stage, CurrentTone::Waiting)) => format!("{stage}: waiting for you"),
+        Some((stage, CurrentTone::Failed)) => format!("{stage}: failed"),
+        None => "Between stages".to_string(),
+    };
+    about.push_str(&format!(" (stage {} of {})", p.at, p.of));
+    if let Some((k, of)) = item {
+        about.push_str(&format!(", item {k} of {of}"));
+    }
+    about
 }
 
 /// A factory run's progress as a thin bar under its task row's branch, in
@@ -1734,6 +1750,19 @@ impl Render for ResourceTooltip {
 
 #[cfg(test)]
 mod tests {
+
+    #[test]
+    fn a_usage_limit_wait_is_not_waiting_for_you() {
+        use crate::workspace::factory_board::{ChipProgress, CurrentTone};
+        let waiting = ChipProgress { at: 5, of: 13, current: Some(("implement".into(), CurrentTone::Waiting)) };
+        assert_eq!(stage_count_about(&waiting, None, false), "implement: waiting for you (stage 5 of 13)");
+        assert_eq!(
+            stage_count_about(&waiting, Some((2, 4)), true),
+            "implement: waiting for the agent's usage limit to reset (stage 5 of 13), item 2 of 4"
+        );
+        let running = ChipProgress { at: 2, of: 6, current: Some(("spec".into(), CurrentTone::Running)) };
+        assert_eq!(stage_count_about(&running, None, true), "spec: running (stage 2 of 6)");
+    }
     use super::*;
 
     #[test]

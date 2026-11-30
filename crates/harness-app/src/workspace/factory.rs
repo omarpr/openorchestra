@@ -5430,6 +5430,13 @@ impl HarnessWorkspace {
         factory_board::chip_marks(&live.blueprint, &live.run)
     }
 
+    /// Whether `task_id`'s newest run waits out its agent's usage limit.
+    pub(crate) fn factory_task_limited(&self, task_id: &str) -> bool {
+        self.factory_newest_run_id(task_id)
+            .and_then(|id| self.factory.runs.get(&id))
+            .is_some_and(|l| matches!(l.run.state, RunState::Limited { .. }))
+    }
+
     /// For a task whose newest run is an item of a split idea: its number
     /// and how many items the idea has, as this session knows them.
     pub(crate) fn factory_task_item(&self, task_id: &str) -> Option<(u32, u32)> {
