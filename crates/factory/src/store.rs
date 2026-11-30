@@ -223,7 +223,18 @@ pub fn prepare_stage_dir(
     fs::create_dir_all(dir)?;
     let prompt_path = dir.join("prompt.md");
     let result_path = dir.join("result.json");
-    fs::write(&prompt_path, prompt)?;
+    // Whatever is at `prompt.md` goes (a link itself, not its target), and
+    // the prompt is a new file: `create_new` follows no link put back since.
+    match fs::remove_file(&prompt_path) {
+        Ok(()) => {}
+        Err(e) if e.kind() == io::ErrorKind::NotFound => {}
+        Err(e) => return Err(e),
+    }
+    fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .open(&prompt_path)?
+        .write_all(prompt.as_bytes())?;
     match fs::remove_file(&result_path) {
         Ok(()) => {}
         Err(e) if e.kind() == io::ErrorKind::NotFound => {}
@@ -449,6 +460,17 @@ mod tests {
             assert!(prepare_stage_dir(wt.path(), &dir, "do it").is_err(), "{link}");
             assert_eq!(fs::read_dir(outside.path()).unwrap().count(), 0, "{link}");
         }
+        // `prompt.md` itself a link out: replaced, never written through.
+        let wt = tempfile::tempdir().unwrap();
+        let dir = stage_dir(wt.path(), "r1", "triage", 1);
+        fs::create_dir_all(&dir).unwrap();
+        let target = outside.path().join("victim");
+        fs::write(&target, "keep").unwrap();
+        symlink(&target, dir.join("prompt.md")).unwrap();
+        prepare_stage_dir(wt.path(), &dir, "do it").unwrap();
+        assert_eq!(fs::read_to_string(&target).unwrap(), "keep");
+        assert!(!fs::symlink_metadata(dir.join("prompt.md")).unwrap().file_type().is_symlink());
+        assert_eq!(fs::read_to_string(dir.join("prompt.md")).unwrap(), "do it");
         // `.harness` a file: refused too.
         let wt = tempfile::tempdir().unwrap();
         fs::write(wt.path().join(".harness"), "x").unwrap();
