@@ -552,13 +552,21 @@ fn unattended_git_args_make_the_git_dirs_writable_for_codex_only() {
     use agent_runtime::{unattended_git_args, AgentKind};
     let own = Path::new("/r/app/.git/worktrees/t1");
     let common = Path::new("/r/app/.git");
+    // Each root as a TOML string, joined the way this platform joins paths.
+    let toml = |p: &Path| format!("\"{}\"", p.display().to_string().replace('\\', "\\\\"));
+    let roots = [
+        toml(own),
+        toml(&common.join("objects")),
+        toml(&common.join("refs")),
+        toml(&common.join("logs")),
+    ];
     assert_eq!(
         unattended_git_args(&AgentKind::Codex, own, common),
         [
-            "-c",
-            concat!(
-                r#"sandbox_workspace_write.writable_roots=["/r/app/.git/worktrees/t1", "#,
-                r#""/r/app/.git/objects", "/r/app/.git/refs", "/r/app/.git/logs"]"#
+            "-c".to_string(),
+            format!(
+                "sandbox_workspace_write.writable_roots=[{}]",
+                roots.join(", ")
             )
         ]
     );

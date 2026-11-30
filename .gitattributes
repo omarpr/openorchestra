@@ -2,3 +2,9 @@
 # expects LF; a Windows checkout with core.autocrlf would hand it CRLF and
 # fail every file.
 web/remote/** text=auto eol=lf
+
+# The factory's built-in prompts and skills are compiled in with
+# include_str!; keep them LF on every checkout so the text agents get, and
+# the tests that read it, are the same on Windows.
+crates/factory/assets/** text eol=lf
+crates/factory/blueprints/** text eol=lf

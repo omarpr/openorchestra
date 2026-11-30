@@ -1270,7 +1270,12 @@ fn rebase_onto_from_replays_only_the_branchs_own_commits_after_a_squash() {
         wt.rebase_onto_from(repo.path(), "main", &one).unwrap(),
         RebaseOutcome::Rebased
     );
-    assert_eq!(fs::read_to_string(repo.path().join("x")).unwrap(), "2\n");
+    assert_eq!(
+        fs::read_to_string(repo.path().join("x"))
+            .unwrap()
+            .replace("\r\n", "\n"),
+        "2\n"
+    );
     assert!(wt.is_ancestor(repo.path(), "main", "HEAD").unwrap());
     assert_eq!(
         git_out(repo.path(), &["rev-list", "--count", "main..HEAD"]).trim(),
@@ -1357,8 +1362,11 @@ fn fast_forward_moves_a_branch_only_when_it_is_strictly_behind() {
     git(repo.path(), &["switch", "behind"]);
     assert!(wt.fast_forward(repo.path(), "behind", "ahead").unwrap());
     assert_eq!(rev("HEAD"), ahead);
+    // A Windows checkout may turn the line ending into CRLF.
     assert_eq!(
-        fs::read_to_string(repo.path().join("a.txt")).unwrap(),
+        fs::read_to_string(repo.path().join("a.txt"))
+            .unwrap()
+            .replace("\r\n", "\n"),
         "a\n"
     );
     assert!(wt.is_clean(repo.path()).unwrap());
