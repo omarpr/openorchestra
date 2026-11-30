@@ -4228,6 +4228,7 @@ dependencies = [
  "language_model",
  "languages",
  "libc",
+ "linear",
  "log",
  "markdown",
  "markdown_preview",
@@ -5566,6 +5567,14 @@ dependencies = [
  "cc",
  "pkg-config",
  "vcpkg",
+]
+
+[[package]]
+name = "linear"
+version = "0.1.0"
+dependencies = [
+ "serde",
+ "serde_json",
 ]
 
 [[package]]
