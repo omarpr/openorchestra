@@ -297,6 +297,7 @@ mod tests {
             limit_continued_at: None,
             parked_on: None,
             held: None,
+            skill_review: None,
         }
     }
 

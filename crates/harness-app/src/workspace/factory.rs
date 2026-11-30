@@ -470,21 +470,27 @@ pub(crate) fn skill_store(data_dir: &Path) -> PathBuf {
 /// the repo's skills ([`::factory::prepare_skills`], keyed by `repo_root`,
 /// the main worktree of the run's repo, in `store`) and a free port, as its
 /// `skills` input, and keep what was handed on `live`. Any other stage:
-/// nothing. The error is the reason the stage fails with.
+/// nothing. `Ok(Some(review))`, and nothing handed, when the skill the
+/// agent would follow is not one the owner approved as it is now
+/// ([`::factory::skill_to_review`]): the stage is to wait for that. The
+/// error is the reason the stage fails with.
 fn prepare_verify_launch(
     live: &mut LiveRun,
     stage: &str,
     store: &Path,
     repo_root: Option<&Path>,
-) -> Result<(), String> {
+) -> Result<Option<::factory::SkillReview>, String> {
     if live.blueprint.verify_stage() != Some(stage)
         || live.run.current().is_none_or(|cur| cur.stage != stage)
     {
-        return Ok(());
+        return Ok(None);
     }
     let fail = |e: &dyn std::fmt::Display| format!("could not prepare the verify skills ({e})");
     let root = repo_root.ok_or_else(|| fail(&"the task's repository is not known"))?;
     let key = ::factory::repo_key(root);
+    if let Some(review) = ::factory::skill_to_review(&live.cwd, store, &key).map_err(|e| fail(&e))? {
+        return Ok(Some(review));
+    }
     let prepared = ::factory::prepare_skills(&live.cwd, store, &key).map_err(|e| fail(&e))?;
     let port = free_port().map_err(|e| fail(&e))?;
     if let Some(cur) = live.run.current_mut() {
@@ -492,7 +498,7 @@ fn prepare_verify_launch(
             .insert("skills".into(), verify_skills_input(&prepared, port));
     }
     live.skills = Some(prepared);
-    Ok(())
+    Ok(None)
 }
 
 /// The verify stage's `skills` input: the two skill paths, what the
@@ -6385,10 +6391,12 @@ impl HarnessWorkspace {
         // The verify stage is handed its skills and a port, as an input its
         // prompt shows.
         let store = skill_store(&self.data_dir);
-        if let Some(live) = self.factory.runs.get_mut(run_id)
-            && let Err(reason) = prepare_verify_launch(live, stage, &store, repo_root.as_deref())
-        {
-            return self.fail_factory_run(run_id, &reason, window, cx);
+        if let Some(live) = self.factory.runs.get_mut(run_id) {
+            match prepare_verify_launch(live, stage, &store, repo_root.as_deref()) {
+                Ok(None) => {}
+                Ok(Some(review)) => return self.factory_hold_for_skill(run_id, review, window, cx),
+                Err(reason) => return self.fail_factory_run(run_id, &reason, window, cx),
+            }
         }
         // No git runs in a worktree whose git link was changed (see
         // factory_link), and no agent starts there: the launch checks it,
@@ -6785,6 +6793,68 @@ impl HarnessWorkspace {
 
     /// [`Self::factory_parked`], its notification saying `body` (why the
     /// agent stopped) in place of the usual line when given.
+    /// Hold run `run_id`'s verify stage, just started, before its agent
+    /// starts: its verification skill (`review`) waits for the owner's
+    /// approval ([`Self::factory_approve_skill`]).
+    fn factory_hold_for_skill(
+        &mut self,
+        run_id: &str,
+        review: ::factory::SkillReview,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(live) = self.factory.runs.get_mut(run_id) else {
+            return;
+        };
+        log::info!(
+            "factory run {run_id}: the {} verification skill at {} waits for approval",
+            review.source,
+            review.path.display()
+        );
+        live.run.hold_for_skill(review);
+        live.idle_since = None;
+        live.watch.parked();
+        self.factory_parked_with(run_id, None, cx);
+        cx.notify();
+        self.factory_drain_queue(window, cx);
+    }
+
+    /// **Approve skill** on run `run_id`, held for its verification skill
+    /// ([`Self::factory_hold_for_skill`]): the skill is approved for the
+    /// repo as it was shown, and the verify stage starts again. A skill that
+    /// changed since is not approved: the run is held for it as it is now.
+    pub(crate) fn factory_approve_skill(&mut self, run_id: &str, window: &mut Window, cx: &mut Context<Self>) {
+        if !self.factory_actionable(run_id, cx) {
+            return;
+        }
+        let Some(review) = self.factory.runs.get(run_id).and_then(|l| l.run.skill_review.clone()) else {
+            return;
+        };
+        let Some(root) = self.factory_repo_root(run_id) else {
+            return self.set_error_note("the task's repository is not known".to_string());
+        };
+        let store = skill_store(&self.data_dir);
+        match ::factory::approve_skill(&store, &::factory::repo_key(&root), &review) {
+            Ok(true) => self.factory_retry(run_id, window, cx),
+            Ok(false) => {
+                self.set_error_note(format!(
+                    "{} changed since it was shown; read it again before approving",
+                    review.path.display()
+                ));
+                let cwd = self.factory.runs.get(run_id).map(|l| l.cwd.clone());
+                let now = cwd.and_then(|cwd| {
+                    ::factory::skill_to_review(&cwd, &store, &::factory::repo_key(&root)).ok().flatten()
+                });
+                if let (Some(now), Some(live)) = (now, self.factory.runs.get_mut(run_id)) {
+                    live.run.skill_review = Some(now);
+                    self.save_factory_run(run_id, cx);
+                }
+                cx.notify();
+            }
+            Err(e) => self.set_error_note(format!("could not approve {}: {e}", review.path.display())),
+        }
+    }
+
     fn factory_parked_with(&mut self, run_id: &str, body: Option<&str>, cx: &mut App) {
         self.save_factory_run(run_id, cx);
         self.factory_chain_hold(run_id, cx);
@@ -11371,7 +11441,15 @@ mod tests {
         let kept_dir = store.join(&key).join("verify");
         std::fs::create_dir_all(&kept_dir).unwrap();
         std::fs::write(kept_dir.join("SKILL.md"), "kept").unwrap();
-        prepare_verify_launch(&mut live, "verify", &store, Some(repo.path())).unwrap();
+        // Not handed over until the owner approves it as it is.
+        let before = live.run.current().unwrap().inputs["skills"].clone();
+        let review = prepare_verify_launch(&mut live, "verify", &store, Some(repo.path()))
+            .unwrap()
+            .expect("a kept skill to approve");
+        assert_eq!((review.source.as_str(), review.path.as_path()), ("kept", kept_dir.join("SKILL.md").as_path()));
+        assert_eq!(live.run.current().unwrap().inputs["skills"], before, "nothing handed");
+        assert!(::factory::approve_skill(&store, &key, &review).unwrap());
+        assert_eq!(prepare_verify_launch(&mut live, "verify", &store, Some(repo.path())), Ok(None));
         assert_eq!(live.skills.as_ref().unwrap().source, ::factory::SkillSource::Kept);
         let skills = &live.run.current().unwrap().inputs["skills"];
         assert!(skills.contains("(a draft: complete it as you learn the app)"), "{skills}");
@@ -11385,6 +11463,11 @@ mod tests {
         let own = wt.path().join("skills").join("verification").join("SKILL.md");
         std::fs::create_dir_all(own.parent().unwrap()).unwrap();
         std::fs::write(&own, "own").unwrap();
+        let review = prepare_verify_launch(&mut live, "verify", &store, Some(repo.path()))
+            .unwrap()
+            .expect("the repo's own skill to approve");
+        assert_eq!((review.source.as_str(), review.path.as_path()), ("repo", own.as_path()));
+        assert!(::factory::approve_skill(&store, &key, &review).unwrap());
         prepare_verify_launch(&mut live, "verify", &store, Some(repo.path())).unwrap();
         let prepared = live.skills.clone().unwrap();
         assert_eq!(prepared.verify, own);

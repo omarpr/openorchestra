@@ -1800,6 +1800,26 @@ impl HarnessWorkspace {
             agent_idle: self.factory_nudge_ready(&run_id),
         };
         let controls = header_controls(&e.run, facts);
+        // Held for its verification skill: approve it as it is now, and
+        // the verify stage starts again.
+        if let Some(review) = e
+            .run
+            .skill_review
+            .as_ref()
+            .filter(|_| matches!(e.run.state, RunState::NeedsYou { .. }))
+        {
+            let id = run_id.clone();
+            let what = format!(
+                "Approve {} (as it is now, for this repository) and start verify again",
+                review.path.display()
+            );
+            out.push(
+                fv_button("factory-approve-skill", "Approve skill", true, true, hx)
+                    .tooltip(tip(what))
+                    .on_click(cx.listener(move |ws, _, window, cx| ws.factory_approve_skill(&id, window, cx)))
+                    .into_any_element(),
+            );
+        }
         if controls.nudge {
             let id = run_id.clone();
             out.push(
