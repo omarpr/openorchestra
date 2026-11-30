@@ -36,6 +36,7 @@ fn pr(number: u64) -> PrInfo {
         state: PrState::Open,
         title: format!("PR #{number}"),
         url: None,
+        attach_failed: Vec::new(),
     }
 }
 

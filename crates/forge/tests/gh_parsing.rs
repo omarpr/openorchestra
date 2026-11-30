@@ -342,6 +342,7 @@ fn create_request() -> CreatePrRequest {
         body: "body".into(),
         base: Some("main".into()),
         draft: false,
+        attach: Vec::new(),
     }
 }
 
@@ -707,4 +708,161 @@ fn edit_pr_base_passes_the_url_after_the_separator() {
         }
         other => panic!("expected CommandFailed, got {other:?}"),
     }
+}
+
+// ---- attachments (proof in the PR) -----------------------------------------
+
+fn attachment(path: &str, alt: &str) -> forge::Attachment {
+    forge::Attachment {
+        path: path.into(),
+        alt: alt.into(),
+    }
+}
+
+#[test]
+fn create_passes_attachments() {
+    let mut req = create_request();
+    req.attach = vec![
+        attachment("/wt/.harness/proof/login.png", "The login\nerror, #2"),
+        attachment("/wt/.harness/proof/walk.mp4", ""),
+    ];
+    let gh = GhCli::with_runner(
+        FakeRunner::new(true)
+            .ok(
+                &format!(
+                    "{CREATE_ARGS} --attach /wt/.harness/proof/login.png#The login error 2 \
+                     --attach /wt/.harness/proof/walk.mp4"
+                ),
+                0,
+                &format!("{NEW_PR_URL}\n"),
+                "",
+            )
+            .ok(NEW_PR_VIEW_ARGS, 0, NEW_PR_VIEW, ""),
+    );
+    let pr = gh.create_pr(repo(), &req).unwrap();
+    assert_eq!(pr.number, 128);
+    assert!(pr.attach_failed.is_empty(), "{:?}", pr.attach_failed);
+
+    // At most 50 go to gh; the rest count as not attached.
+    let mut req = create_request();
+    req.attach = (0..51)
+        .map(|i| attachment(&format!("/p/{i}.png"), ""))
+        .collect();
+    let sent: Vec<String> = (0..50).map(|i| format!("--attach /p/{i}.png")).collect();
+    let gh = GhCli::with_runner(
+        FakeRunner::new(true)
+            .ok(
+                &format!("{CREATE_ARGS} {}", sent.join(" ")),
+                0,
+                &format!("{NEW_PR_URL}\n"),
+                "",
+            )
+            .ok(NEW_PR_VIEW_ARGS, 0, NEW_PR_VIEW, ""),
+    );
+    let pr = gh.create_pr(repo(), &req).unwrap();
+    assert_eq!(
+        pr.attach_failed,
+        vec![std::path::PathBuf::from("/p/50.png")]
+    );
+}
+
+#[test]
+fn a_partial_upload_keeps_the_pr() {
+    let mut req = create_request();
+    req.attach = vec![
+        attachment("/wt/.harness/proof/a.png", "A"),
+        attachment("/wt/.harness/proof/b.png", "B"),
+    ];
+    let args = format!(
+        "{CREATE_ARGS} --attach /wt/.harness/proof/a.png#A --attach /wt/.harness/proof/b.png#B"
+    );
+    // gh names the file that failed: only that one is not attached.
+    let gh = GhCli::with_runner(
+        FakeRunner::new(true)
+            .ok(
+                &args,
+                1,
+                &format!("{NEW_PR_URL}\n"),
+                "failed to upload /wt/.harness/proof/b.png: HTTP 502\n",
+            )
+            .ok(NEW_PR_VIEW_ARGS, 0, NEW_PR_VIEW, ""),
+    );
+    let pr = gh.create_pr(repo(), &req).unwrap();
+    assert_eq!(pr.number, 128);
+    assert_eq!(pr.url.as_deref(), Some(NEW_PR_URL));
+    assert_eq!(
+        pr.attach_failed,
+        vec![std::path::PathBuf::from("/wt/.harness/proof/b.png")]
+    );
+
+    // gh's words name no file: every one counts as not attached, and the PR
+    // is still the one it printed, even when it can't be read back.
+    let gh = GhCli::with_runner(
+        FakeRunner::new(true)
+            .ok(
+                &args,
+                1,
+                &format!("{NEW_PR_URL}\n"),
+                "some uploads failed\n",
+            )
+            .ok(NEW_PR_VIEW_ARGS, 1, "", "HTTP 502\n"),
+    );
+    let pr = gh.create_pr(repo(), &req).unwrap();
+    assert_eq!(pr.number, 128);
+    assert_eq!(pr.attach_failed.len(), 2);
+
+    // A failure with no URL printed is still a failed create.
+    let gh = GhCli::with_runner(FakeRunner::new(true).ok(&args, 1, "", "no commits\n"));
+    assert!(matches!(
+        gh.create_pr(repo(), &req),
+        Err(ForgeError::CommandFailed { .. })
+    ));
+}
+
+#[test]
+fn edit_pr_proof_replaces_the_body_and_attaches() {
+    let attach = [attachment("/wt/.harness/proof/a.png", "A")];
+    let args = "pr edit --body new body --attach /wt/.harness/proof/a.png#A -- \
+                https://github.com/o/r/pull/128";
+    let gh = GhCli::with_runner(FakeRunner::new(true).ok(args, 0, PR_URL, ""));
+    assert_eq!(
+        gh.edit_pr_proof(repo(), PR_URL, "new body", &attach),
+        Ok(vec![])
+    );
+    // A partial upload updates the PR all the same.
+    let gh = GhCli::with_runner(FakeRunner::new(true).ok(args, 1, PR_URL, "upload failed\n"));
+    assert_eq!(
+        gh.edit_pr_proof(repo(), PR_URL, "new body", &attach),
+        Ok(vec![std::path::PathBuf::from("/wt/.harness/proof/a.png")])
+    );
+    // Nothing to attach: the body alone; a failure is an error.
+    let gh = GhCli::with_runner(FakeRunner::new(true).ok(
+        "pr edit --body b -- https://github.com/o/r/pull/128",
+        1,
+        "",
+        "HTTP 502\n",
+    ));
+    assert!(matches!(
+        gh.edit_pr_proof(repo(), PR_URL, "b", &[]),
+        Err(ForgeError::CommandFailed { .. })
+    ));
+}
+
+#[test]
+fn supports_attach_reads_help_once() {
+    let help = "USAGE\n  gh pr create [flags]\n\nFLAGS\n      --attach file   Attach an image or video file\n";
+    // The FakeRunner answers each command once: a second read would panic.
+    let gh = GhCli::with_runner(FakeRunner::new(true).ok("pr create --help", 0, help, ""));
+    assert!(gh.supports_attach());
+    assert!(gh.supports_attach());
+    let old = GhCli::with_runner(FakeRunner::new(true).ok(
+        "pr create --help",
+        0,
+        "FLAGS\n  -b, --body string\n",
+        "",
+    ));
+    assert!(!old.supports_attach());
+    assert!(!old.supports_attach());
+    // No gh at all: nothing is run.
+    assert!(!GhCli::with_runner(FakeRunner::new(false)).supports_attach());
 }

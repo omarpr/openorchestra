@@ -79,10 +79,18 @@ pub(crate) const AGENTS: [&str; 6] = ["claude", "codex", "opencode", "kimi", "gr
 ///
 /// The real one is [`version_on_path`]; tests pass a fake so the classification
 /// can be asserted on a machine that has any mix of these installed.
+///
+/// A machine with gh is given one whose `gh pr create --help` lists
+/// `--attach`.
 #[cfg(test)]
 pub fn probe(lookup: impl Fn(&str, &str) -> Option<String>) -> Vec<Check> {
-    probe_all(lookup).checks
+    let help = lookup("gh", "--version").map(|_| "--attach file".to_string());
+    probe_all(lookup, move || help.clone()).checks
 }
+
+/// The name of the row that says whether gh can attach proof to a PR
+/// (short, for the screen's name column).
+pub const ATTACH_CHECK: &str = "gh --attach";
 
 /// One agent CLI on the screen's Agents tab.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -117,8 +125,13 @@ pub struct Probe {
     pub agents: Vec<AgentCheck>,
 }
 
-/// [`probe`], plus each agent CLI on its own.
-pub fn probe_all(lookup: impl Fn(&str, &str) -> Option<String>) -> Probe {
+/// [`probe`], plus each agent CLI on its own. `gh_help` is what
+/// `gh pr create --help` prints ([`gh_create_help`] for real), asked only
+/// when gh is found.
+pub fn probe_all(
+    lookup: impl Fn(&str, &str) -> Option<String>,
+    gh_help: impl Fn() -> Option<String>,
+) -> Probe {
     let agents: Vec<AgentCheck> = crate::platform::CURRENT
         .agents
         .iter()
@@ -146,7 +159,24 @@ pub fn probe_all(lookup: impl Fn(&str, &str) -> Option<String>) -> Probe {
         Fix::Run(&[crate::platform::ADD_ANALYZER])
     };
 
-    let checks = vec![
+    let gh = lookup("gh", "--version");
+    // Only with gh found (the gh row covers a missing one): whether its
+    // `gh pr create --help` lists `--attach`.
+    let attach_row = gh.clone().map(|version| Check {
+        name: ATTACH_CHECK,
+        severity: Severity::Recommended,
+        found: gh_help()
+            .is_some_and(|help| help.contains("--attach"))
+            .then_some(version),
+        cost: "factory PRs go up without the screenshots and recordings that prove a UI change, \
+               and such a PR waits for you as a draft",
+        fix: Fix::Advice(
+            "update gh so it can attach proof to PRs: `gh pr create --help` must list --attach",
+        ),
+        version_flag: "--version",
+    });
+
+    let mut checks = vec![
         Check {
             name: "git",
             severity: Severity::Required,
@@ -177,7 +207,7 @@ pub fn probe_all(lookup: impl Fn(&str, &str) -> Option<String>) -> Probe {
         Check {
             name: "gh",
             severity: Severity::Optional,
-            found: lookup("gh", "--version"),
+            found: gh,
             cost: "pull-request and CI badges stay hidden on worktree cards",
             fix: crate::platform::CURRENT.install.gh,
             version_flag: "--version",
@@ -191,6 +221,10 @@ pub fn probe_all(lookup: impl Fn(&str, &str) -> Option<String>) -> Probe {
             version_flag: "--version",
         },
     ];
+    if let Some(row) = attach_row {
+        let at = checks.iter().position(|c| c.name == "gh").map_or(checks.len(), |i| i + 1);
+        checks.insert(at, row);
+    }
     Probe { checks, agents }
 }
 
@@ -245,6 +279,20 @@ fn version_from(stdout: &[u8], stderr: &[u8]) -> String {
         .find(|t| t.chars().next().is_some_and(|c| c.is_ascii_digit()))
         .unwrap_or(&line)
         .to_string()
+}
+
+/// What `gh pr create --help` prints (stdout and stderr), or `None` when gh
+/// can't be started.
+pub fn gh_create_help() -> Option<String> {
+    let out = os_compat::process::command("gh")
+        .args(["pr", "create", "--help"])
+        .output()
+        .ok()?;
+    Some(format!(
+        "{}\n{}",
+        String::from_utf8_lossy(&out.stdout),
+        String::from_utf8_lossy(&out.stderr)
+    ))
 }
 
 /// `<bin> <flag>`'s output, or `None` when `bin` is not on PATH at all.
@@ -436,7 +484,7 @@ mod tests {
 
     #[test]
     fn the_agents_tab_reports_each_agent_on_its_own() {
-        let p = probe_all(|bin, _| (bin == "codex").then(|| "0.171.0".to_string()));
+        let p = probe_all(|bin, _| (bin == "codex").then(|| "0.171.0".to_string()), || None);
         let found: Vec<(&str, bool)> = p.agents.iter().map(|a| (a.program, a.found.is_some())).collect();
         assert_eq!(
             found,
@@ -448,7 +496,7 @@ mod tests {
 
     #[test]
     fn an_agent_that_fails_to_start_on_old_node_asks_for_newer_node() {
-        let mut agents = probe_all(|bin, _| (bin == "codex").then(|| "0.171.0".into())).agents;
+        let mut agents = probe_all(|bin, _| (bin == "codex").then(|| "0.171.0".into()), || None).agents;
         // pi is on PATH but crashes; grok is simply absent.
         let failure = |bin: &str| (bin == "pi").then(|| "SyntaxError: Invalid regular expression flags".into());
         diagnose_with(&mut agents, failure, Some(16));
@@ -464,7 +512,7 @@ mod tests {
 
     #[test]
     fn an_agent_that_fails_on_new_enough_node_keeps_its_own_fix() {
-        let mut agents = probe_all(|_, _| None).agents;
+        let mut agents = probe_all(|_, _| None, || None).agents;
         diagnose_with(&mut agents, |bin| (bin == "pi").then(|| "boom".into()), Some(22));
         let pi = agents.iter().find(|a| a.program == "pi").unwrap();
         assert_eq!(pi.broken, Some(Broken { error: "boom".into(), fix: pi.fix }));
@@ -511,6 +559,25 @@ mod tests {
                 .unwrap()
                 .missing()
         );
+    }
+
+    #[test]
+    fn preflight_warns_without_attach() {
+        let gh = |bin: &str, _: &str| (bin == "gh").then(|| "2.62.0".to_string());
+        let row = |checks: Vec<Check>| checks.into_iter().find(|c| c.name == ATTACH_CHECK).unwrap();
+        // An old gh: its help has no --attach. A warning, not a block.
+        let old = row(probe_all(gh, || Some("FLAGS\n  -b, --body string\n".into())).checks);
+        assert!(old.missing());
+        assert_eq!(old.severity, Severity::Recommended);
+        assert!(!blocked(&[old]));
+        // A gh that can attach.
+        let new = row(probe_all(gh, || Some("      --attach file   Attach an image or video file".into())).checks);
+        assert_eq!(new.found.as_deref(), Some("2.62.0"));
+        // No gh at all: its help is never asked for, and the row is left
+        // out (the gh row says gh is missing).
+        let none = probe_all(|_, _| None, || panic!("gh's help read without gh")).checks;
+        assert!(none.iter().all(|c| c.name != ATTACH_CHECK));
+        assert!(none.iter().any(|c| c.name == "gh" && c.missing()));
     }
 
     #[test]

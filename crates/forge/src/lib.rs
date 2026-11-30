@@ -28,7 +28,10 @@ pub use gh::GhCli;
 pub use poller::{BranchKey, BranchStatus, ForgeUpdate, Poller, PollerConfig};
 pub use runner::{CommandOutput, CommandRunner, SystemRunner};
 
-use std::path::Path;
+use std::path::{Path, PathBuf};
+
+/// The most files one `gh pr create` or `gh pr edit` attaches.
+pub const MAX_ATTACHMENTS: usize = 50;
 
 /// PR lifecycle state, as shown on the sidebar PR badge.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -46,6 +49,9 @@ pub struct PrInfo {
     pub state: PrState,
     pub title: String,
     pub url: Option<String>,
+    /// The attachments a create sent that did not upload: gh made the PR
+    /// with the others. Empty when every one uploaded (or none was sent).
+    pub attach_failed: Vec<PathBuf>,
 }
 
 /// Status of a single CI check, as shown on the sidebar CI indicator.
@@ -74,6 +80,8 @@ pub enum ForgeError {
     CommandFailed { message: String },
     /// The command produced output we could not parse.
     Parse { message: String },
+    /// The backend has no such operation.
+    Unsupported,
 }
 
 impl std::fmt::Display for ForgeError {
@@ -83,6 +91,7 @@ impl std::fmt::Display for ForgeError {
             // The message already names the command ("gh pr create failed …").
             ForgeError::CommandFailed { message } => write!(f, "{message}"),
             ForgeError::Parse { message } => write!(f, "forge output unparsable: {message}"),
+            ForgeError::Unsupported => write!(f, "not supported by this forge backend"),
         }
     }
 }
@@ -143,6 +152,32 @@ pub trait Forge: Send + Sync {
     fn edit_pr_base(&self, _repo_dir: &Path, _pr_url: &str, _base: &str) -> Result<(), ForgeError> {
         Err(ForgeError::Unavailable)
     }
+
+    /// Replace the body of the PR at `pr_url` with `body` and attach
+    /// `attach` (at most [`MAX_ATTACHMENTS`]). The PR is updated even when
+    /// some uploads fail: those files are returned.
+    fn edit_pr_proof(
+        &self,
+        _repo_dir: &Path,
+        _pr_url: &str,
+        _body: &str,
+        _attach: &[Attachment],
+    ) -> Result<Vec<PathBuf>, ForgeError> {
+        Err(ForgeError::Unsupported)
+    }
+
+    /// Whether this backend can attach files to a PR it creates or edits.
+    fn supports_attach(&self) -> bool {
+        false
+    }
+}
+
+/// A file to upload with a PR (an image or a video), shown with `alt` as
+/// its alt text. An empty `alt` sends none (a video takes none).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Attachment {
+    pub path: PathBuf,
+    pub alt: String,
 }
 
 /// A PR's head commit with the state of every check reported on it.
@@ -168,7 +203,7 @@ pub struct CheckDetail {
 }
 
 /// A request to open a pull request.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub struct CreatePrRequest {
     pub branch: String,
     pub title: String,
@@ -176,4 +211,7 @@ pub struct CreatePrRequest {
     /// Base branch; `None` lets gh pick the repo's default.
     pub base: Option<String>,
     pub draft: bool,
+    /// Files to upload with it (at most [`MAX_ATTACHMENTS`]; any past that
+    /// are not sent and count as failed).
+    pub attach: Vec<Attachment>,
 }

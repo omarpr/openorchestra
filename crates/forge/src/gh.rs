@@ -1,13 +1,14 @@
 //! GitHub backend: shells out to the `gh` CLI and parses its `--json` output.
 
-use std::path::Path;
+use std::path::{Path, PathBuf};
+use std::sync::OnceLock;
 
 use serde::Deserialize;
 
 use crate::runner::{CommandOutput, CommandRunner, SystemRunner};
 use crate::{
-    CheckDetail, CheckRun, CheckStatus, CreatePrRequest, Forge, ForgeError, HeadChecks, PrInfo,
-    PrState,
+    Attachment, CheckDetail, CheckRun, CheckStatus, CreatePrRequest, Forge, ForgeError, HeadChecks,
+    PrInfo, PrState, MAX_ATTACHMENTS,
 };
 
 /// `gh`-CLI-backed [`Forge`]. Reuses the user's `gh auth login` — zero auth
@@ -15,6 +16,8 @@ use crate::{
 pub struct GhCli<R: CommandRunner = SystemRunner> {
     runner: R,
     available: bool,
+    /// Whether `gh pr create --help` lists `--attach`, read once.
+    attach: OnceLock<bool>,
 }
 
 impl GhCli<SystemRunner> {
@@ -40,7 +43,11 @@ impl<R: CommandRunner> GhCli<R> {
             runner.run(None, "gh", &["--version"]),
             Ok(ref out) if out.success()
         );
-        GhCli { runner, available }
+        GhCli {
+            runner,
+            available,
+            attach: OnceLock::new(),
+        }
     }
 
     /// The injected runner (tests assert on the exact argv it received).
@@ -83,6 +90,7 @@ impl<R: CommandRunner> GhCli<R> {
             url: pr
                 .url
                 .filter(|u| u.starts_with("https://") || u.starts_with("http://")),
+            attach_failed: Vec::new(),
         })
     }
 
@@ -217,6 +225,67 @@ fn created_pr_url(stdout: &str) -> Option<(String, u64)> {
     Some((line.to_string(), number))
 }
 
+/// The `--attach` arguments for `attach`: `<path>#<alt>`, or the bare path
+/// when `alt` is empty, for the first [`MAX_ATTACHMENTS`]. Alt text is put
+/// on one line, without `#` or `,`: how gh splits a value holding them is
+/// not known.
+fn attach_args(attach: &[Attachment]) -> Vec<String> {
+    attach
+        .iter()
+        .take(MAX_ATTACHMENTS)
+        .flat_map(|a| {
+            let alt: String = a
+                .alt
+                .chars()
+                .filter(|c| *c != '#' && *c != ',')
+                .map(|c| if c == '\n' || c == '\r' { ' ' } else { c })
+                .collect();
+            let alt = alt.trim();
+            let path = a.path.to_string_lossy();
+            let value = if alt.is_empty() {
+                path.into_owned()
+            } else {
+                format!("{path}#{alt}")
+            };
+            ["--attach".to_string(), value]
+        })
+        .collect()
+}
+
+/// The attachments past [`MAX_ATTACHMENTS`], which are never sent.
+fn over_the_cap(attach: &[Attachment]) -> Vec<PathBuf> {
+    attach
+        .iter()
+        .skip(MAX_ATTACHMENTS)
+        .map(|a| a.path.clone())
+        .collect()
+}
+
+/// The attachments that did not upload when gh made or updated the PR but
+/// exited non-zero: those of the sent ones whose path or file name gh's
+/// `stderr` names, or all of them when it names none (gh's wording is not
+/// relied on), with every one past the cap.
+fn failed_uploads(attach: &[Attachment], stderr: &str) -> Vec<PathBuf> {
+    let sent = &attach[..attach.len().min(MAX_ATTACHMENTS)];
+    let named: Vec<PathBuf> = sent
+        .iter()
+        .filter(|a| {
+            let path = a.path.to_string_lossy();
+            let name = a.path.file_name().map(|n| n.to_string_lossy());
+            stderr.contains(path.as_ref())
+                || name.is_some_and(|n| !n.is_empty() && stderr.contains(n.as_ref()))
+        })
+        .map(|a| a.path.clone())
+        .collect();
+    let mut failed = if named.is_empty() {
+        sent.iter().map(|a| a.path.clone()).collect()
+    } else {
+        named
+    };
+    failed.extend(over_the_cap(attach));
+    failed
+}
+
 /// gh's stderr when a branch has no PR (`gh pr checks`):
 /// `no pull requests found for branch "<name>"`.
 ///
@@ -331,6 +400,7 @@ impl<R: CommandRunner> Forge for GhCli<R> {
                 .url
                 .clone()
                 .filter(|url| url.starts_with("https://") || url.starts_with("http://")),
+            attach_failed: Vec::new(),
         }))
     }
 
@@ -341,6 +411,7 @@ impl<R: CommandRunner> Forge for GhCli<R> {
         // being interpolated, and there are no positionals at all, so a branch
         // or title beginning with `-` cannot be read as an option (the same
         // arg-injection discipline as the `--` terminators elsewhere).
+        let attach = attach_args(&req.attach);
         let mut args: Vec<&str> = vec![
             "pr",
             "create",
@@ -357,9 +428,14 @@ impl<R: CommandRunner> Forge for GhCli<R> {
         if req.draft {
             args.push("--draft");
         }
+        args.extend(attach.iter().map(String::as_str));
 
         let out = self.run_gh(repo_dir, &args)?;
-        if !out.success() {
+        // Some attachments failed to upload: gh still made the PR, exits
+        // non-zero and prints its URL. The PR is kept.
+        let created = created_pr_url(&out.stdout);
+        let partial = !out.success() && !req.attach.is_empty() && created.is_some();
+        if !out.success() && !partial {
             return Err(ForgeError::CommandFailed {
                 message: format!(
                     "gh pr create failed ({}): {}",
@@ -368,24 +444,36 @@ impl<R: CommandRunner> Forge for GhCli<R> {
                 ),
             });
         }
+        let attach_failed = if partial {
+            failed_uploads(&req.attach, &out.stderr)
+        } else {
+            over_the_cap(&req.attach)
+        };
+        let with_failed = |pr: PrInfo| PrInfo {
+            attach_failed: attach_failed.clone(),
+            ..pr
+        };
 
         // `gh pr create` prints the new PR's URL, not JSON. Read that PR by
         // its URL: gh looks it up by number. The branch read below filters on
         // `--author`, which sends gh through GitHub search, and search can
         // miss a PR made a second ago, failing a handoff whose PR exists.
-        let created = created_pr_url(&out.stdout);
         if let Some((url, _)) = &created {
             if let Some(pr) = self.pr_by_url(repo_dir, url) {
-                return Ok(pr);
+                return Ok(with_failed(pr));
             }
         }
-        if let Some(pr) = self.pr_for_branch(repo_dir, &req.branch)? {
-            return Ok(pr);
+        // A partial upload printed the URL: the PR is the one it names, not
+        // whatever a lagging search finds.
+        if !partial {
+            if let Some(pr) = self.pr_for_branch(repo_dir, &req.branch)? {
+                return Ok(with_failed(pr));
+            }
         }
         // gh printed the URL, so the PR exists even if neither read sees it
         // yet: describe it from the request.
         match created {
-            Some((url, number)) => Ok(PrInfo {
+            Some((url, number)) => Ok(with_failed(PrInfo {
                 number,
                 state: if req.draft {
                     PrState::Draft
@@ -394,7 +482,8 @@ impl<R: CommandRunner> Forge for GhCli<R> {
                 },
                 title: req.title.clone(),
                 url: Some(url),
-            }),
+                attach_failed: Vec::new(),
+            })),
             None => Err(ForgeError::Parse {
                 message: format!(
                     "gh pr create succeeded but no PR is visible for {:?}",
@@ -525,6 +614,49 @@ impl<R: CommandRunner> Forge for GhCli<R> {
                 os_compat::process::exit_text(out.status),
                 out.stderr.trim()
             ),
+        })
+    }
+
+    fn edit_pr_proof(
+        &self,
+        repo_dir: &Path,
+        pr_url: &str,
+        body: &str,
+        attach: &[Attachment],
+    ) -> Result<Vec<PathBuf>, ForgeError> {
+        self.ensure_available()?;
+        // The body goes in argv, as `create_pr`'s does: the runner has no
+        // stdin to feed `--body-file -`. The URL comes after `--`.
+        let attach_args = attach_args(attach);
+        let mut args: Vec<&str> = vec!["pr", "edit", "--body", body];
+        args.extend(attach_args.iter().map(String::as_str));
+        args.extend_from_slice(&["--", pr_url]);
+        let out = self.run_gh(repo_dir, &args)?;
+        if out.success() {
+            return Ok(over_the_cap(attach));
+        }
+        // Some uploads failed: gh still updated the PR and printed its URL.
+        if !attach.is_empty() && created_pr_url(&out.stdout).is_some() {
+            return Ok(failed_uploads(attach, &out.stderr));
+        }
+        Err(ForgeError::CommandFailed {
+            message: format!(
+                "gh pr edit failed ({}): {}",
+                os_compat::process::exit_text(out.status),
+                out.stderr.trim()
+            ),
+        })
+    }
+
+    fn supports_attach(&self) -> bool {
+        *self.attach.get_or_init(|| {
+            self.available
+                && self
+                    .runner
+                    .run(None, "gh", &["pr", "create", "--help"])
+                    .is_ok_and(|out| {
+                        out.stdout.contains("--attach") || out.stderr.contains("--attach")
+                    })
         })
     }
 

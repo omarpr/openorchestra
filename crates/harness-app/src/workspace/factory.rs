@@ -1957,6 +1957,17 @@ fn review_notes(run: &Run) -> Option<String> {
 /// stages), with the last review's nits; `None` when either is missing or
 /// blank (an answer-only or unclear run has nothing to open).
 pub(crate) fn pr_request(run: &Run, branch: &str) -> Option<forge::CreatePrRequest> {
+    pr_request_with(run, branch, None)
+}
+
+/// [`pr_request`], with the `## Proof` and `## Merge risk` sections of a
+/// run that verified (`proof`) after the body and review notes, and its
+/// proof files attached.
+pub(crate) fn pr_request_with(
+    run: &Run,
+    branch: &str,
+    proof: Option<&PrProof>,
+) -> Option<forge::CreatePrRequest> {
     let outputs = latest_outputs_with(run, &["pr_title", "pr_body"])?;
     let text = |key: &str| {
         // `"pr_title": null` is a missing title, not one that reads "null".
@@ -1968,16 +1979,262 @@ pub(crate) fn pr_request(run: &Run, branch: &str) -> Option<forge::CreatePrReque
     let notes = review_notes(run)
         .map(|n| format!("\n\n{n}"))
         .unwrap_or_default();
+    let sections = proof
+        .map(|p| format!("\n\n{}", p.sections()))
+        .unwrap_or_default();
     Some(forge::CreatePrRequest {
         branch: branch.to_string(),
         title,
         body: format!(
-            "{body}{notes}\n\n---\nOpened as a draft by the openOrchestra factory (run {}).",
+            "{body}{notes}{sections}\n\n---\nOpened as a draft by the openOrchestra factory (run {}).",
             run.id
         ),
         base: None,
         draft: true,
+        attach: proof.map(PrProof::attachments).unwrap_or_default(),
     })
+}
+
+/// The file extensions proof may have: images and videos.
+const PROOF_EXTENSIONS: [&str; 8] = ["png", "jpg", "jpeg", "gif", "webp", "mp4", "mov", "webm"];
+/// Of those, the videos, which gh gives no alt text.
+const VIDEO_EXTENSIONS: [&str; 3] = ["mp4", "mov", "webm"];
+/// The most characters of a proof caption, and of the merge-risk report,
+/// that go into a PR body (GitHub takes 65 536, and the body goes on gh's
+/// command line).
+const MAX_CAPTION: usize = 300;
+const MAX_RISK_REPORT: usize = 8000;
+
+/// `text` cut to `max` characters, with `…` after the cut.
+fn capped(text: &str, max: usize) -> String {
+    match text.char_indices().nth(max) {
+        Some((at, _)) => format!("{}…", &text[..at]),
+        None => text.to_string(),
+    }
+}
+
+/// Why proof was not attached when the GitHub CLI is too old to.
+pub(crate) const CANT_ATTACH: &str = "the GitHub CLI here can't attach proof; update gh";
+
+/// What the latest Done attempt of `bp`'s verify stage found; `None` when
+/// `bp` has no verify stage or it never finished.
+pub(crate) fn run_verify_outcome(run: &Run, bp: &Blueprint) -> Option<::factory::VerifyOutcome> {
+    let stage = bp.verify_stage()?;
+    run.attempts
+        .iter()
+        .rev()
+        .filter(|a| a.stage == stage)
+        .find_map(|a| match &a.result {
+            Some(::factory::StageResult::Done { outputs, .. }) => {
+                Some(::factory::verify_outcome(outputs))
+            }
+            _ => None,
+        })
+}
+
+/// One proof file that can be attached: the path the verify stage listed,
+/// its caption, and the file to upload.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct ProofItem {
+    pub(crate) listed: String,
+    pub(crate) caption: String,
+    pub(crate) file: forge::Attachment,
+}
+
+/// The proof files of `outcome` that can be attached, and each one that
+/// can't with why. A file is proof when its path, relative to `cwd`,
+/// resolves (links followed) inside `cwd`'s `.harness/proof/`, names a
+/// file, and has a proof extension; at most [`forge::MAX_ATTACHMENTS`],
+/// each file once.
+fn checked_proof(cwd: &Path, outcome: &::factory::VerifyOutcome) -> (Vec<ProofItem>, Vec<(String, String)>) {
+    let root = std::fs::canonicalize(cwd).ok();
+    let folder = root.as_ref().map(|r| r.join(".harness").join("proof"));
+    let mut items: Vec<ProofItem> = Vec::new();
+    let mut rejected = Vec::new();
+    for proof in &outcome.proof {
+        let listed = one_line(proof.path.trim());
+        let why = (|| {
+            let rel = Path::new(&listed);
+            if listed.is_empty() {
+                return Err("no path given");
+            }
+            if rel.is_absolute() || rel.has_root() {
+                return Err("not a path in the worktree");
+            }
+            let ext = rel
+                .extension()
+                .map(|e| e.to_string_lossy().to_ascii_lowercase())
+                .unwrap_or_default();
+            if !PROOF_EXTENSIONS.contains(&ext.as_str()) {
+                return Err("not an image or video");
+            }
+            // gh reads `<file>#<alt>`: a `#` in the path would cut it short.
+            if listed.contains('#') {
+                return Err("the path has a #");
+            }
+            let (Some(root), Some(folder)) = (&root, &folder) else {
+                return Err("the worktree is gone");
+            };
+            // This guards against an agent's mistakes, not a hostile agent: a
+            // hard link or copy into the folder, or a swap after this check,
+            // still passes.
+            // Joined onto `cwd` as given, not onto the canonical root: a
+            // canonical Windows root is a `\\?\` path, which takes neither
+            // `/` nor `..`.
+            let Ok(resolved) = std::fs::canonicalize(cwd.join(rel)) else {
+                return Err("missing");
+            };
+            if !resolved.starts_with(folder) {
+                return Err("outside .harness/proof/");
+            }
+            if !resolved.is_file() {
+                return Err("not a file");
+            }
+            // Uploaded by its path relative to the worktree, gh's working
+            // directory, with no link left in it: `./.harness/proof/…`, with
+            // `/` on every system. The body references the file by the same
+            // string, so gh rewrites the reference to the upload.
+            let Ok(tail) = resolved.strip_prefix(root) else {
+                return Err("outside .harness/proof/");
+            };
+            let parts: Vec<String> = tail
+                .components()
+                .map(|c| c.as_os_str().to_string_lossy().into_owned())
+                .collect();
+            let file = format!("./{}", parts.join("/"));
+            if file.contains('#') {
+                return Err("the path has a #");
+            }
+            if file.contains(|c: char| c.is_whitespace() || "()[]<>".contains(c)) {
+                return Err("the path has a character a Markdown link can't hold");
+            }
+            let file = PathBuf::from(file);
+            if items.iter().any(|i| i.file.path == file) {
+                return Err("listed twice");
+            }
+            if items.len() >= forge::MAX_ATTACHMENTS {
+                return Err("more than 50 proof files");
+            }
+            let caption = capped(one_line(proof.caption.trim()).trim(), MAX_CAPTION);
+            let caption = if caption.is_empty() { listed.clone() } else { caption };
+            let alt = if VIDEO_EXTENSIONS.contains(&ext.as_str()) {
+                String::new()
+            } else {
+                caption.clone()
+            };
+            Ok(ProofItem {
+                listed: listed.clone(),
+                caption,
+                file: forge::Attachment { path: file, alt },
+            })
+        })();
+        match why {
+            Ok(item) => items.push(item),
+            Err(why) => rejected.push((listed, why.to_string())),
+        }
+    }
+    (items, rejected)
+}
+
+/// The proof files of `outcome` (paths relative to `cwd`) that can be
+/// attached, and a `<path>: <why>` line for each one that can't
+/// ([`checked_proof`]).
+#[cfg(test)]
+pub(crate) fn proof_files(cwd: &Path, outcome: &::factory::VerifyOutcome) -> (Vec<forge::Attachment>, Vec<String>) {
+    let (items, rejected) = checked_proof(cwd, outcome);
+    (
+        items.into_iter().map(|i| i.file).collect(),
+        rejected.into_iter().map(|(path, why)| format!("{path}: {why}")).collect(),
+    )
+}
+
+/// What a run that verified puts in its PR: the verify outcome, the proof
+/// files to attach, and those it can't, with why.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct PrProof {
+    pub(crate) outcome: ::factory::VerifyOutcome,
+    pub(crate) items: Vec<ProofItem>,
+    pub(crate) rejected: Vec<(String, String)>,
+}
+
+impl PrProof {
+    /// `run`'s proof, its files checked in its worktree `cwd`; `None` when
+    /// it has no verify outcome ([`run_verify_outcome`]).
+    pub(crate) fn of(run: &Run, bp: &Blueprint, cwd: &Path) -> Option<Self> {
+        let outcome = run_verify_outcome(run, bp)?;
+        let (items, rejected) = checked_proof(cwd, &outcome);
+        Some(PrProof { outcome, items, rejected })
+    }
+
+    /// The same proof when nothing can be attached: every file is not
+    /// attached, `why`.
+    pub(crate) fn unattached(&self, why: &str) -> Self {
+        let mut rejected: Vec<(String, String)> = self
+            .items
+            .iter()
+            .map(|i| (i.listed.clone(), why.to_string()))
+            .collect();
+        rejected.extend(self.rejected.iter().cloned());
+        PrProof {
+            outcome: self.outcome.clone(),
+            items: Vec::new(),
+            rejected,
+        }
+    }
+
+    /// The files to upload.
+    pub(crate) fn attachments(&self) -> Vec<forge::Attachment> {
+        self.items.iter().map(|i| i.file.clone()).collect()
+    }
+
+    /// The `## Proof` section (`No UI change: <reason>` for a change with
+    /// no UI, `No proof of the UI change.` for one with nothing to attach,
+    /// each attached file's caption with an inline reference to it, then a
+    /// `Not attached: <path>: <why>` line for each file left out) and the
+    /// `## Merge risk` section (the risk report).
+    pub(crate) fn sections(&self) -> String {
+        let mut lines = Vec::new();
+        if !self.outcome.ui_change {
+            lines.push(format!("No UI change: {}", one_line(self.outcome.ui_reason.trim())));
+        } else if self.items.is_empty() {
+            lines.push("No proof of the UI change.".to_string());
+        }
+        // Each file under its caption: gh replaces the reference, written
+        // with the exact path it is given to attach, with the upload.
+        for item in &self.items {
+            let alt = item
+                .caption
+                .replace('\\', "\\\\")
+                .replace('[', "\\[")
+                .replace(']', "\\]");
+            lines.push(format!("- {}\n  ![{alt}]({})", item.caption, item.file.path.to_string_lossy()));
+        }
+        for (path, why) in &self.rejected {
+            lines.push(format!("- Not attached: {path}: {why}"));
+        }
+        let section = |heading: &str, text: &str| match text.trim() {
+            "" => heading.to_string(),
+            text => format!("{heading}\n\n{text}"),
+        };
+        format!(
+            "{}\n\n{}",
+            section("## Proof", &lines.join("\n")),
+            section("## Merge risk", &capped(&self.outcome.risk_report, MAX_RISK_REPORT))
+        )
+    }
+
+    /// The listed paths not attached when gh reports `failed` of the files
+    /// it was sent: those left out first, then the failed uploads.
+    fn not_attached(&self, failed: &[PathBuf]) -> Vec<String> {
+        let mut paths: Vec<String> = self.rejected.iter().map(|(p, _)| p.clone()).collect();
+        paths.extend(
+            self.items
+                .iter()
+                .filter(|i| failed.contains(&i.file.path))
+                .map(|i| i.listed.clone()),
+        );
+        paths
+    }
 }
 
 /// The branch `run` works on: an item's `<task branch>-<k>`, else the
@@ -2830,12 +3087,22 @@ impl DeadlineRunner {
             .map(|limit| format!("{what} did not finish within {} s", limit.as_secs()))
     }
 
-    /// The deadline of `program` with `args`: a `git push`'s is
+    /// The deadline of `program` with `args`: a `git push`'s, and a
+    /// `gh pr create` or `gh pr edit` that attaches files, is
     /// `push_limit`; with [`Self::network_only`], a command that is not a
     /// network one has none.
     fn limit_for(&self, program: &str, args: &[&str]) -> Option<Duration> {
         let git = program == "git";
         if git && args.first() == Some(&"push") {
+            return Some(self.push_limit);
+        }
+        // A PR create or edit that uploads attachments may take as long as
+        // a push.
+        let attaching = program == "gh"
+            && args.first() == Some(&"pr")
+            && matches!(args.get(1), Some(&"create" | &"edit"))
+            && args.contains(&"--attach");
+        if attaching {
             return Some(self.push_limit);
         }
         let network = program == "gh" || (git && matches!(args.first(), Some(&"fetch" | &"ls-remote")));
@@ -3395,11 +3662,42 @@ fn pr_link(pr: &forge::PrInfo) -> String {
 
 /// The branch's pull request when it is still open (a draft counts).
 fn live_pr(found: Result<Option<forge::PrInfo>, forge::ForgeError>) -> Option<String> {
+    live_pr_info(found).map(|pr| pr_link(&pr))
+}
+
+/// [`live_pr`]'s pull request itself.
+fn live_pr_info(found: Result<Option<forge::PrInfo>, forge::ForgeError>) -> Option<forge::PrInfo> {
     found
         .ok()
         .flatten()
         .filter(|pr| matches!(pr.state, forge::PrState::Open | forge::PrState::Draft))
-        .map(|pr| pr_link(&pr))
+}
+
+/// What a PR job asks of its runner's deadlines: [`DeadlineRunner`]'s, or
+/// none (`()`, in tests).
+trait Deadlines {
+    /// Forget a deadline hit before now.
+    fn clear(&self);
+    /// Why `what` failed when a command was killed at its deadline.
+    fn note(&self, what: &str) -> Option<String>;
+}
+
+impl Deadlines for DeadlineRunner {
+    fn clear(&self) {
+        let _ = self.timed_out();
+    }
+
+    fn note(&self, what: &str) -> Option<String> {
+        self.timed_out_note(what)
+    }
+}
+
+impl Deadlines for () {
+    fn clear(&self) {}
+
+    fn note(&self, _: &str) -> Option<String> {
+        None
+    }
 }
 
 /// Open the handoff's draft PR, or take the one already open for the
@@ -3412,38 +3710,181 @@ fn open_or_find_pr(
     cwd: &Path,
     req: &forge::CreatePrRequest,
 ) -> Result<String, String> {
-    open_or_find_pr_with(forge, cwd, req, || {}, || None)
+    open_or_find_pr_with(forge, cwd, req, false, &()).map(|opened| opened.url)
 }
 
-/// [`open_or_find_pr`], calling `before_create` right before the create and
-/// `create_failed` right after a failed one, whose note, if any, replaces
-/// the create's own error (a deadline that killed the create).
+/// The PR [`open_or_find_pr_with`] opened or found: its link, the
+/// attachments that did not reach it, and why its proof could not be
+/// updated, if it could not.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct Opened {
+    url: String,
+    failed: Vec<PathBuf>,
+    note: Option<String>,
+}
+
+/// [`open_or_find_pr`], with the PR's link and the attachments of `req`
+/// that did not reach it: a create's failed uploads, or every one when the
+/// create failed and the PR was found after. With `edit` (a run that
+/// verified), a PR already open gets `req`'s body and attachments
+/// ([`Forge::edit_pr_proof`]); an edit that fails leaves the PR as it was
+/// and the stage goes on, every attachment not attached and the `note`
+/// saying why. `net`'s deadlines name what was killed: a create (whose
+/// note replaces its own error) or the edit.
 fn open_or_find_pr_with(
     forge: &impl Forge,
     cwd: &Path,
     req: &forge::CreatePrRequest,
-    before_create: impl FnOnce(),
-    create_failed: impl FnOnce() -> Option<String>,
-) -> Result<String, String> {
-    if let Some(url) = live_pr(forge.pr_for_branch(cwd, &req.branch)) {
-        return Ok(url);
+    edit: bool,
+    net: &impl Deadlines,
+) -> Result<Opened, String> {
+    let all = || req.attach.iter().map(|a| a.path.clone()).collect::<Vec<_>>();
+    let opened = |url: String, failed: Vec<PathBuf>| Opened { url, failed, note: None };
+    if let Some(pr) = live_pr_info(forge.pr_for_branch(cwd, &req.branch)) {
+        if !edit {
+            return Ok(opened(pr_link(&pr), Vec::new()));
+        }
+        let target = pr.url.clone().unwrap_or_else(|| pr.number.to_string());
+        net.clear();
+        return Ok(match forge.edit_pr_proof(cwd, &target, &req.body, &req.attach) {
+            Ok(failed) => opened(pr_link(&pr), failed),
+            Err(e) => {
+                let why = net.note("it").unwrap_or_else(|| forge_error_text(&e));
+                Opened {
+                    url: pr_link(&pr),
+                    failed: all(),
+                    note: Some(format!("couldn't update the PR's proof ({why})")),
+                }
+            }
+        });
     }
-    before_create();
+    net.clear();
     match forge.create_pr(cwd, req) {
-        Ok(pr) => Ok(pr_link(&pr)),
+        Ok(pr) => Ok(opened(pr_link(&pr), pr.attach_failed)),
         Err(e) => {
-            let note = create_failed();
+            let note = net.note("opening the PR");
             live_pr(forge.pr_for_branch(cwd, &req.branch))
+                .map(|url| opened(url, all()))
                 .ok_or_else(|| note.unwrap_or_else(|| forge_error_text(&e)))
         }
     }
 }
 
+/// What a PR job hands its run that verified, beside the request: its
+/// proof, and the same request with nothing attached, for a GitHub CLI
+/// that can't attach.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct PlanProof {
+    pub(crate) proof: PrProof,
+    pub(crate) unattached: forge::CreatePrRequest,
+}
+
+/// The PR a job opens or finds ([`PrPlan::req`]), with the proof of a run
+/// that verified.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct PrPlan {
+    pub(crate) req: forge::CreatePrRequest,
+    pub(crate) proof: Option<PlanProof>,
+}
+
+/// The PR job's plan: the request `build` makes with `proof`, and for a
+/// run that verified, the one it makes with nothing attached
+/// ([`CANT_ATTACH`]). `None` when there is nothing to open.
+fn pr_plan(
+    proof: Option<PrProof>,
+    build: impl Fn(Option<&PrProof>) -> Result<Option<forge::CreatePrRequest>, String>,
+) -> Result<Option<PrPlan>, String> {
+    let Some(req) = build(proof.as_ref())? else {
+        return Ok(None);
+    };
+    let proof = match proof {
+        Some(proof) => {
+            let unattached = build(Some(&proof.unattached(CANT_ATTACH)))?.unwrap_or_else(|| req.clone());
+            Some(PlanProof { proof, unattached })
+        }
+        None => None,
+    };
+    Ok(Some(PrPlan { req, proof }))
+}
+
+/// What a PR job did: the PR's link, and for a run that verified, what of
+/// its proof reached the PR.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct Delivered {
+    pub(crate) url: String,
+    pub(crate) proof: Option<ProofReport>,
+}
+
+/// How many proof files reached the PR, the listed paths of those that
+/// did not, whether the GitHub CLI here could not attach at all, and why
+/// the proof of a PR already open could not be updated, if it could not.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct ProofReport {
+    pub(crate) attached: usize,
+    pub(crate) not_attached: Vec<String>,
+    pub(crate) cant_attach: bool,
+    pub(crate) edit_failed: Option<String>,
+}
+
+impl ProofReport {
+    /// What the stage's note adds: [`CANT_ATTACH`] and the failed edit.
+    pub(crate) fn note(&self) -> Option<String> {
+        let notes: Vec<&str> = [self.cant_attach.then_some(CANT_ATTACH), self.edit_failed.as_deref()]
+            .into_iter()
+            .flatten()
+            .collect();
+        (!notes.is_empty()).then(|| notes.join("; "))
+    }
+}
+
+/// Open `req`'s PR or update the open one ([`open_or_find_pr_with`]),
+/// attaching `proof`'s files when the GitHub CLI can
+/// ([`Forge::supports_attach`], asked only when there are files): when it
+/// can't, the request with nothing attached goes instead, its body naming
+/// each file not attached ([`CANT_ATTACH`]).
+fn deliver_pr(
+    forge: &impl Forge,
+    cwd: &Path,
+    req: &forge::CreatePrRequest,
+    proof: Option<&PlanProof>,
+    net: &impl Deadlines,
+) -> Result<Delivered, String> {
+    let (req, proof, cant_attach) = match proof {
+        Some(p) if !p.proof.items.is_empty() => {
+            let can = forge.supports_attach();
+            if let Some(note) = net.note("checking the GitHub CLI") {
+                return Err(note);
+            }
+            if can {
+                (req, Some(p.proof.clone()), false)
+            } else {
+                (&p.unattached, Some(p.proof.unattached(CANT_ATTACH)), true)
+            }
+        }
+        Some(p) => (req, Some(p.proof.clone()), false),
+        None => (req, None, false),
+    };
+    let Opened { url, failed, note } = open_or_find_pr_with(forge, cwd, req, proof.is_some(), net)?;
+    let proof = proof.map(|p| ProofReport {
+        attached: p.items.iter().filter(|i| !failed.contains(&i.file.path)).count(),
+        not_attached: p.not_attached(&failed),
+        cant_attach,
+        edit_failed: note,
+    });
+    Ok(Delivered { url, proof })
+}
+
 /// Push `cwd`'s branch `req.branch` to the default remote, then open its
-/// draft PR (or find the one open), all with `runner`, whose deadlines
-/// `net` reports: a push or a `gh` call killed at its deadline fails the
-/// stage with a note naming it.
-fn push_and_open<R>(runner: &R, net: &DeadlineRunner, cwd: &Path, req: &forge::CreatePrRequest) -> Result<String, String>
+/// draft PR (or find the one open, and with `proof` update it), all with
+/// `runner`, whose deadlines `net` reports: a push or a `gh` call killed at
+/// its deadline fails the stage with a note naming it.
+fn push_and_open<R>(
+    runner: &R,
+    net: &DeadlineRunner,
+    cwd: &Path,
+    req: &forge::CreatePrRequest,
+    proof: Option<&PlanProof>,
+) -> Result<Delivered, String>
 where
     R: worktrees::CommandRunner + forge::CommandRunner + Clone,
 {
@@ -3460,16 +3901,8 @@ where
     if let Some(note) = net.timed_out_note("checking the GitHub CLI") {
         return Err(note);
     }
-    // Only a create that was itself killed is told as a deadline.
-    open_or_find_pr_with(
-        &forge,
-        cwd,
-        req,
-        || {
-            let _ = net.timed_out();
-        },
-        || net.timed_out_note("opening the PR"),
-    )
+    // Only a create (or edit) that was itself killed is told as a deadline.
+    deliver_pr(&forge, cwd, req, proof, net)
 }
 
 /// The commit at `cwd`'s HEAD (`git rev-parse HEAD`), read with `runner`.
@@ -3580,12 +4013,22 @@ fn member_for_key<'a>(
 
 /// The handoff's PR request: `Ok(None)` for a run with nothing to open, and
 /// an error when there is a PR to open but the member to push from is gone.
+#[cfg(test)]
 fn handoff_request(
     run: &Run,
     member: Option<&worktrees::TaskMember>,
 ) -> Result<Option<forge::CreatePrRequest>, String> {
+    handoff_request_with(run, member, None)
+}
+
+/// [`handoff_request`], with a verified run's `proof` ([`pr_request_with`]).
+fn handoff_request_with(
+    run: &Run,
+    member: Option<&worktrees::TaskMember>,
+    proof: Option<&PrProof>,
+) -> Result<Option<forge::CreatePrRequest>, String> {
     match member {
-        Some(m) => Ok(pr_request(run, &run_branch(run, &m.branch))),
+        Some(m) => Ok(pr_request_with(run, &run_branch(run, &m.branch), proof)),
         None if pr_request(run, "").is_some() => Err("the task's worktree is gone".to_string()),
         None => Ok(None),
     }
@@ -3666,6 +4109,22 @@ fn pr_outputs(url: Option<&str>, ready: bool) -> BTreeMap<String, serde_json::Va
     if let Some(url) = url {
         outputs.insert("pr_url".to_string(), serde_json::json!(url));
         outputs.insert("pr".to_string(), serde_json::json!(if ready { "ready" } else { "draft" }));
+    }
+    outputs
+}
+
+/// What a PR job that opened or found `done`'s PR records: [`pr_outputs`]
+/// (a draft), and for a run that verified, how many proof files were
+/// `attached` and the paths `not_attached` (with the `note` when the GitHub
+/// CLI here can't attach, or the proof of an open PR could not be updated).
+fn delivered_outputs(done: &Delivered) -> BTreeMap<String, serde_json::Value> {
+    let mut outputs = pr_outputs(Some(done.url.as_str()), false);
+    if let Some(p) = &done.proof {
+        outputs.insert("attached".to_string(), serde_json::json!(p.attached));
+        outputs.insert("not_attached".to_string(), serde_json::json!(p.not_attached));
+        if let Some(note) = p.note() {
+            outputs.insert("note".to_string(), serde_json::json!(note));
+        }
     }
     outputs
 }
@@ -5572,18 +6031,32 @@ impl HarnessWorkspace {
 
     /// The draft PR `run_id` would open (see [`handoff_request`]); an item's
     /// is based on the branch below it and says where it sits in the stack
-    /// ([`stack_pr`]).
-    fn factory_pr_request(&self, run_id: &str) -> Result<Option<forge::CreatePrRequest>, String> {
+    /// ([`stack_pr`]). A run that verified carries its proof
+    /// ([`PrProof::of`], checked in its worktree), and the same request with
+    /// nothing attached, for a GitHub CLI that can't attach.
+    fn factory_pr_request(&self, run_id: &str) -> Result<Option<PrPlan>, String> {
         let Some(live) = self.factory.runs.get(run_id) else {
             return Ok(None);
         };
         let member = self.factory_member(run_id);
-        let req = handoff_request(&live.run, member)?;
-        let (Some(req), Some(k), Some(idea_id), Some(m)) =
-            (req.clone(), live.run.item, live.run.parent.as_deref(), member)
-        else {
-            return Ok(req);
+        let proof = PrProof::of(&live.run, &live.blueprint, &live.cwd);
+        let part = self.factory_item_part(run_id);
+        let build = |proof: Option<&PrProof>| -> Result<Option<forge::CreatePrRequest>, String> {
+            let req = handoff_request_with(&live.run, member, proof)?;
+            Ok(match (req, &part) {
+                (Some(req), Some((part, base))) => Some(stack_pr(req, part, base.clone())),
+                (req, _) => req,
+            })
         };
+        pr_plan(proof, build)
+    }
+
+    /// Where item run `run_id` sits in its stack, for its PR, and the base
+    /// its PR goes on; `None` for a run that is not an item.
+    fn factory_item_part(&self, run_id: &str) -> Option<(ItemPart, Option<String>)> {
+        let live = self.factory.runs.get(run_id)?;
+        let m = self.factory_member(run_id)?;
+        let (k, idea_id) = (live.run.item?, live.run.parent.as_deref()?);
         let idea = self.factory.runs.get(idea_id).map(|l| &l.run);
         let items = self.factory_chain_items(idea_id);
         let task = self.factory_task(run_id).map(|(n, _)| n).unwrap_or_default();
@@ -5597,7 +6070,7 @@ impl HarnessWorkspace {
                 .and_then(run_pr_url),
             plan_path: idea.and_then(plan_path),
         };
-        Ok(Some(stack_pr(req, &part, item_pr_base(&m.branch, k))))
+        Some((part, item_pr_base(&m.branch, k)))
     }
 
     /// Whether task `task_id`'s chain is building ([`chain_building`]): the
@@ -5701,7 +6174,7 @@ impl HarnessWorkspace {
                 self.finish_factory_handoff(run_id, Ok(None), window, cx);
             }
             DeliverPlan::OpenDraft => match self.factory_pr_request(run_id) {
-                Ok(Some(req)) => self.push_and_open_pr(run_id, req, window, cx),
+                Ok(Some(plan)) => self.push_and_open_pr(run_id, plan, window, cx),
                 other => self.finish_factory_handoff(run_id, other.map(|_| None), window, cx),
             },
             DeliverPlan::LeaveDraft { url, note } => {
@@ -5762,7 +6235,7 @@ impl HarnessWorkspace {
     /// take the one already open for it.
     fn run_factory_open_pr(&mut self, run_id: &str, window: &mut Window, cx: &mut Context<Self>) {
         match self.factory_pr_request(run_id) {
-            Ok(Some(req)) => self.push_and_open_pr(run_id, req, window, cx),
+            Ok(Some(plan)) => self.push_and_open_pr(run_id, plan, window, cx),
             Ok(None) => self.finish_factory_handoff(
                 run_id,
                 Err("no stage gave a PR title and body to open the PR with".to_string()),
@@ -5773,12 +6246,13 @@ impl HarnessWorkspace {
         }
     }
 
-    /// Push the task's branch and open `req`'s draft PR (or take the one
-    /// already open), off the UI thread; the stage ends with the PR's url.
+    /// Push the task's branch and open `plan`'s draft PR (or take the one
+    /// already open, updating a verified run's proof on it), off the UI
+    /// thread; the stage ends with the PR's url and what proof reached it.
     fn push_and_open_pr(
         &mut self,
         run_id: &str,
-        req: forge::CreatePrRequest,
+        plan: PrPlan,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
@@ -5796,7 +6270,7 @@ impl HarnessWorkspace {
                     let link = expect_link(link_root.as_deref(), &cwd)?;
                     link.guard(|| {
                         let runner = linked(&link);
-                        push_and_open(&runner, runner.inner(), &cwd, &req)
+                        push_and_open(&runner, runner.inner(), &cwd, &plan.req, plan.proof.as_ref())
                     })
                 })
                 .await;
@@ -5816,12 +6290,13 @@ impl HarnessWorkspace {
         .detach();
     }
 
-    /// Record a PR stage's outcome: the PR's url, no outputs for a run with
-    /// no PR, or the error text.
+    /// Record a PR stage's outcome: the PR's url (with what proof reached
+    /// it, for a run that verified), no outputs for a run with no PR, or
+    /// the error text.
     fn finish_factory_handoff(
         &mut self,
         run_id: &str,
-        outcome: Result<Option<String>, String>,
+        outcome: Result<Option<Delivered>, String>,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
@@ -5830,13 +6305,14 @@ impl HarnessWorkspace {
             .runs
             .get(run_id)
             .is_some_and(|l| l.run.is_stopped());
-        if let (Ok(Some(url)), Some((task, _))) = (&outcome, self.factory_task(run_id)) {
-            self.set_note(handoff_note(&task, url, stopped));
+        if let (Ok(Some(done)), Some((task, _))) = (&outcome, self.factory_task(run_id)) {
+            let note = handoff_note(&task, &done.url, stopped);
+            self.set_note(match done.proof.as_ref().and_then(ProofReport::note) {
+                Some(more) => format!("{note} — {more}"),
+                None => note,
+            });
         }
-        let result = outcome.map(|url| {
-            url.map(|u| pr_outputs(Some(u.as_str()), false))
-                .unwrap_or_default()
-        });
+        let result = outcome.map(|done| done.map(|d| delivered_outputs(&d)).unwrap_or_default());
         self.finish_factory_job(run_id, None, result, window, cx);
     }
 
@@ -7542,6 +8018,7 @@ mod tests {
             body: "b".into(),
             base: None,
             draft: true,
+            attach: Vec::new(),
         };
         let note = format!(
             "the worktree's git link points somewhere else ({}); check {} and Retry",
@@ -7559,7 +8036,7 @@ mod tests {
         f.redirect();
         let pushed = link.guard(|| {
             let runner = linked(&link);
-            push_and_open(&runner, runner.inner(), &f.wt, &req)
+            push_and_open(&runner, runner.inner(), &f.wt, &req, None)
         });
         assert_eq!(pushed, Err(note.clone()));
         let rebased = link.guard(|| {
@@ -9990,6 +10467,403 @@ mod tests {
         assert_eq!(pr_request(&run, "b").unwrap().title, "T");
     }
 
+    /// A worktree whose `.harness/proof/` holds `files`.
+    fn proof_worktree(files: &[&str]) -> tempfile::TempDir {
+        let dir = tempfile::tempdir().unwrap();
+        let folder = dir.path().join(".harness").join("proof");
+        std::fs::create_dir_all(&folder).unwrap();
+        for f in files {
+            std::fs::write(folder.join(f), b"png").unwrap();
+        }
+        dir
+    }
+
+    /// A verify outcome listing `proof` as `(path, caption)`.
+    fn outcome_with(proof: &[(&str, &str)]) -> ::factory::VerifyOutcome {
+        ::factory::VerifyOutcome {
+            ui_change: true,
+            ui_reason: String::new(),
+            works: ::factory::Works::Works,
+            proof: proof
+                .iter()
+                .map(|(path, caption)| ::factory::ProofFile {
+                    path: path.to_string(),
+                    caption: caption.to_string(),
+                })
+                .collect(),
+            problems: vec![],
+            risk: Some(::factory::Risk::Low),
+            risk_report: String::new(),
+            gotchas: vec![],
+        }
+    }
+
+    // Review Focus 2.
+    #[test]
+    fn proof_outside_the_folder_is_not_proof() {
+        let wt = proof_worktree(&["a.png", "notes.txt"]);
+        let dir = wt.path();
+        std::fs::write(dir.join("secret.png"), b"png").unwrap();
+        std::fs::create_dir(dir.join(".harness").join("proof").join("sub.png")).unwrap();
+        let absolute = dir.join(".harness").join("proof").join("a.png");
+        let outcome = outcome_with(&[
+            (".harness/proof/a.png", "The toolbar"),
+            (&absolute.to_string_lossy(), "absolute"),
+            (".harness/proof/../../secret.png", "climbs out"),
+            ("secret.png", "beside the folder"),
+            (".harness/proof/notes.txt", "not an image"),
+            (".harness/proof/missing.png", "gone"),
+            (".harness/proof/sub.png", "a folder"),
+            ("./.harness/proof/a.png", "again"),
+            (".harness/proof/a#b.png", "a hash"),
+        ]);
+        let (attach, rejected) = proof_files(dir, &outcome);
+        // Sent by its path from the worktree (gh's working directory), with
+        // `/` on every system.
+        assert_eq!(
+            attach,
+            vec![forge::Attachment {
+                path: "./.harness/proof/a.png".into(),
+                alt: "The toolbar".into(),
+            }]
+        );
+        assert_eq!(
+            rejected,
+            vec![
+                format!("{}: not a path in the worktree", absolute.to_string_lossy()),
+                ".harness/proof/../../secret.png: outside .harness/proof/".to_string(),
+                "secret.png: outside .harness/proof/".to_string(),
+                ".harness/proof/notes.txt: not an image or video".to_string(),
+                ".harness/proof/missing.png: missing".to_string(),
+                ".harness/proof/sub.png: not a file".to_string(),
+                "./.harness/proof/a.png: listed twice".to_string(),
+                ".harness/proof/a#b.png: the path has a #".to_string(),
+            ]
+        );
+        // The path sent is relative, so a `#` in the worktree's own path is
+        // no matter; a name a Markdown link can't hold is left out.
+        let hashed = tempfile::Builder::new().prefix("wt#").tempdir().unwrap();
+        let folder = hashed.path().join(".harness").join("proof");
+        std::fs::create_dir_all(folder.join("sub")).unwrap();
+        std::fs::write(folder.join("sub").join("a.png"), b"png").unwrap();
+        std::fs::write(folder.join("a b.png"), b"png").unwrap();
+        let (attach, rejected) = proof_files(
+            hashed.path(),
+            &outcome_with(&[(".harness/proof/sub/a.png", "A"), (".harness/proof/a b.png", "B")]),
+        );
+        assert_eq!(attach.iter().map(|a| a.path.clone()).collect::<Vec<_>>(), vec![PathBuf::from("./.harness/proof/sub/a.png")]);
+        assert_eq!(
+            rejected,
+            vec![".harness/proof/a b.png: the path has a character a Markdown link can't hold".to_string()]
+        );
+        // A video takes no alt text; the extension's case doesn't matter.
+        let wt = proof_worktree(&["walk.MP4"]);
+        let (attach, rejected) = proof_files(wt.path(), &outcome_with(&[(".harness/proof/walk.MP4", "Walk")]));
+        assert_eq!(attach.len(), 1, "{rejected:?}");
+        assert_eq!(attach[0].alt, "");
+        // At most 50 go up; the rest are named.
+        let names: Vec<String> = (0..51).map(|i| format!("{i}.png")).collect();
+        let wt = proof_worktree(&names.iter().map(String::as_str).collect::<Vec<_>>());
+        let listed: Vec<(String, &str)> = names.iter().map(|n| (format!(".harness/proof/{n}"), "x")).collect();
+        let listed: Vec<(&str, &str)> = listed.iter().map(|(p, c)| (p.as_str(), *c)).collect();
+        let (attach, rejected) = proof_files(wt.path(), &outcome_with(&listed));
+        assert_eq!(attach.len(), 50);
+        assert_eq!(rejected, vec![".harness/proof/50.png: more than 50 proof files".to_string()]);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn proof_through_a_link_out_of_the_folder_is_not_proof() {
+        let outside = tempfile::tempdir().unwrap();
+        std::fs::write(outside.path().join("x.png"), b"png").unwrap();
+        let wt = proof_worktree(&[]);
+        let folder = wt.path().join(".harness").join("proof");
+        std::os::unix::fs::symlink(outside.path().join("x.png"), folder.join("link.png")).unwrap();
+        let (attach, rejected) = proof_files(wt.path(), &outcome_with(&[(".harness/proof/link.png", "x")]));
+        assert!(attach.is_empty());
+        assert_eq!(rejected, vec![".harness/proof/link.png: outside .harness/proof/".to_string()]);
+        // A `.harness` that is itself a link out of the worktree.
+        let wt = tempfile::tempdir().unwrap();
+        std::fs::create_dir_all(outside.path().join("proof")).unwrap();
+        std::fs::write(outside.path().join("proof").join("y.png"), b"png").unwrap();
+        std::os::unix::fs::symlink(outside.path(), wt.path().join(".harness")).unwrap();
+        let (attach, rejected) = proof_files(wt.path(), &outcome_with(&[(".harness/proof/y.png", "y")]));
+        assert!(attach.is_empty());
+        assert_eq!(rejected, vec![".harness/proof/y.png: outside .harness/proof/".to_string()]);
+    }
+
+    /// A run at its handoff that implemented and then verified with
+    /// `verify`'s outputs.
+    fn verified_run(verify: &[(&str, &str)]) -> Run {
+        run_at_handoff(&[IMPLEMENTED, ("verify", verify)])
+    }
+
+    #[test]
+    fn pr_body_has_proof_and_merge_risk_sections() {
+        let wt = proof_worktree(&["a.png"]);
+        let run = verified_run(&[
+            ("ui_change", "yes: the button moved"),
+            ("works", "works"),
+            (
+                "proof",
+                r#"[{"path": ".harness/proof/a.png", "caption": "The new\nbutton"},
+                    {"path": ".harness/proof/log.txt", "caption": "A log"}]"#,
+            ),
+            ("risk", "low"),
+            ("risk_report", "Low: one file, covered by tests.\n"),
+        ]);
+        let bp = Blueprint::builtin();
+        let proof = PrProof::of(&run, &bp, wt.path()).expect("the run verified");
+        let req = pr_request_with(&run, "b", Some(&proof)).unwrap();
+        assert_eq!(
+            req.body,
+            "B\n\n## Proof\n\n- The new button\n  ![The new button](./.harness/proof/a.png)\n\
+             - Not attached: .harness/proof/log.txt: not an image or video\n\n\
+             ## Merge risk\n\nLow: one file, covered by tests.\n\n\
+             ---\nOpened as a draft by the openOrchestra factory (run r1)."
+        );
+        assert_eq!(
+            req.attach,
+            vec![forge::Attachment {
+                path: "./.harness/proof/a.png".into(),
+                alt: "The new button".into(),
+            }]
+        );
+        // The reference in the body is the exact string gh is given to attach.
+        assert!(req.body.contains(&format!("]({})", req.attach[0].path.to_string_lossy())));
+        // A UI change with nothing to attach says so.
+        let unproven = verified_run(&[("ui_change", "yes"), ("works", "works"), ("risk_report", "Low.")]);
+        let proof = PrProof::of(&unproven, &bp, wt.path()).unwrap();
+        assert!(
+            pr_request_with(&unproven, "b", Some(&proof))
+                .unwrap()
+                .body
+                .contains("## Proof\n\nNo proof of the UI change.\n\n## Merge risk\n\nLow."),
+        );
+        // The plain request is today's: no sections, nothing attached.
+        let plain = pr_request(&run, "b").unwrap();
+        assert!(!plain.body.contains("## Proof") && plain.attach.is_empty(), "{}", plain.body);
+        // A workflow with no verify stage, or a verify that never finished:
+        // no proof at all.
+        let mut no_verify = bp.clone();
+        for stage in no_verify.stages.values_mut() {
+            stage.verifies = false;
+        }
+        assert_eq!(PrProof::of(&run, &no_verify, wt.path()), None);
+        let mut unfinished = run.clone();
+        let verify = unfinished.attempts.iter_mut().find(|a| a.stage == "verify").unwrap();
+        verify.result = Some(::factory::StageResult::Fail { reason: "x".into() });
+        assert_eq!(PrProof::of(&unfinished, &bp, wt.path()), None);
+        assert_eq!(PrProof::of(&run_at_handoff(&[IMPLEMENTED]), &bp, wt.path()), None);
+    }
+
+    #[test]
+    fn long_captions_and_risk_reports_are_capped() {
+        assert_eq!(capped("abc", 3), "abc");
+        assert_eq!(capped("abcd", 3), "abc…");
+        // Cut at a character, never inside one.
+        assert_eq!(capped("ééé", 2), "éé…");
+        let wt = proof_worktree(&["a.png"]);
+        let long = "é".repeat(400);
+        let mut outcome = outcome_with(&[(".harness/proof/a.png", &long)]);
+        outcome.risk_report = "r".repeat(9000);
+        let (items, rejected) = checked_proof(wt.path(), &outcome);
+        assert!(rejected.is_empty(), "{rejected:?}");
+        let caption = format!("{}…", "é".repeat(300));
+        assert_eq!(items[0].caption, caption);
+        assert_eq!(items[0].file.alt, caption);
+        let proof = PrProof { outcome, items, rejected };
+        let sections = proof.sections();
+        assert!(sections.ends_with(&format!("## Merge risk\n\n{}…", "r".repeat(8000))), "{}", sections.len());
+    }
+
+    #[test]
+    fn an_inline_alt_escapes_what_ends_it() {
+        let wt = proof_worktree(&["a.png"]);
+        let outcome = outcome_with(&[(".harness/proof/a.png", r"a\b [c]")]);
+        let (items, rejected) = checked_proof(wt.path(), &outcome);
+        let proof = PrProof { outcome, items, rejected };
+        assert!(
+            proof
+                .sections()
+                .contains(concat!(r"- a\b [c]", "\n", r"  ![a\\b \[c\]](./.harness/proof/a.png)")),
+            "{}",
+            proof.sections()
+        );
+    }
+
+    #[test]
+    fn no_ui_change_body() {
+        let wt = proof_worktree(&[]);
+        let run = verified_run(&[
+            ("ui_change", "no: only the CSV writer changed"),
+            ("works", "works"),
+            ("risk", "low"),
+            ("risk_report", "Low."),
+        ]);
+        let proof = PrProof::of(&run, &Blueprint::builtin(), wt.path()).unwrap();
+        let req = pr_request_with(&run, "b", Some(&proof)).unwrap();
+        assert!(
+            req.body.starts_with(
+                "B\n\n## Proof\n\nNo UI change: only the CSV writer changed\n\n## Merge risk\n\nLow.\n\n---\n"
+            ),
+            "{}",
+            req.body
+        );
+        assert!(req.attach.is_empty());
+    }
+
+    /// The plan the PR job gets for `run`, verified in `wt`.
+    fn plan_of(run: &Run, wt: &Path) -> PrPlan {
+        let proof = PrProof::of(run, &Blueprint::builtin(), wt);
+        pr_plan(proof, |p| Ok(pr_request_with(run, "add-csv", p))).unwrap().unwrap()
+    }
+
+    const PROVEN: &[(&str, &str)] = &[
+        ("ui_change", "yes"),
+        ("works", "works"),
+        ("proof", r#"[{"path": ".harness/proof/a.png", "caption": "The button"}]"#),
+        ("risk", "low"),
+        ("risk_report", "Low."),
+    ];
+
+    #[test]
+    fn edit_replaces_proof_on_an_open_pr() {
+        use forge::PrState;
+        let wt = proof_worktree(&["a.png"]);
+        let plan = plan_of(&verified_run(PROVEN), wt.path());
+        let unused = || Err(forge::ForgeError::Unavailable);
+        // Re-verify or Retry: the PR is open, so its body and proof are
+        // replaced; nothing is created.
+        let forge = StubForge::new(vec![Ok(Some(pr(7, PrState::Draft)))], unused());
+        let done = deliver_pr(&forge, wt.path(), &plan.req, plan.proof.as_ref(), &()).unwrap();
+        assert_eq!(forge.creates(), 0);
+        assert_eq!(
+            *forge.edits.lock().unwrap(),
+            vec![(
+                "https://github.com/o/r/pull/7".to_string(),
+                plan.req.body.clone(),
+                plan.req.attach.clone()
+            )]
+        );
+        assert_eq!(
+            done,
+            Delivered {
+                url: "https://github.com/o/r/pull/7".into(),
+                proof: Some(ProofReport { attached: 1, not_attached: vec![], cant_attach: false, edit_failed: None }),
+            }
+        );
+        let outputs = delivered_outputs(&done);
+        assert_eq!(outputs["attached"], serde_json::json!(1));
+        assert_eq!(outputs["not_attached"], serde_json::json!([]));
+        assert!(!outputs.contains_key("note"));
+        // A run that did not verify leaves an open PR as it is.
+        let plain = forge::CreatePrRequest { attach: vec![], ..plan.req.clone() };
+        let forge = StubForge::new(vec![Ok(Some(pr(7, PrState::Draft)))], unused());
+        let done = deliver_pr(&forge, wt.path(), &plain, None, &()).unwrap();
+        assert!(forge.edits.lock().unwrap().is_empty());
+        assert_eq!(done.proof, None);
+        assert_eq!(delivered_outputs(&done), pr_outputs(Some("https://github.com/o/r/pull/7"), false));
+    }
+
+    #[test]
+    fn a_failed_proof_edit_keeps_the_stage_and_attaches_nothing() {
+        use forge::PrState;
+        let wt = proof_worktree(&["a.png"]);
+        let run = verified_run(&[
+            ("ui_change", "yes"),
+            ("works", "works"),
+            (
+                "proof",
+                r#"[{"path": ".harness/proof/a.png", "caption": "A"},
+                    {"path": ".harness/proof/x.txt", "caption": "X"}]"#,
+            ),
+        ]);
+        let plan = plan_of(&run, wt.path());
+        let mut forge = StubForge::new(vec![Ok(Some(pr(7, PrState::Draft)))], Err(forge::ForgeError::Unavailable));
+        forge.edit_error = Some(forge::ForgeError::CommandFailed { message: "HTTP 502".into() });
+        let done = deliver_pr(&forge, wt.path(), &plan.req, plan.proof.as_ref(), &()).unwrap();
+        assert_eq!(done.url, "https://github.com/o/r/pull/7");
+        assert_eq!(forge.creates(), 0);
+        let report = done.proof.clone().unwrap();
+        assert_eq!(report.attached, 0);
+        assert_eq!(report.not_attached, vec![".harness/proof/x.txt".to_string(), ".harness/proof/a.png".to_string()]);
+        let outputs = delivered_outputs(&done);
+        assert_eq!(outputs["attached"], serde_json::json!(0));
+        assert_eq!(outputs["note"], serde_json::json!("couldn't update the PR's proof (HTTP 502)"));
+        assert_eq!(outputs["pr_url"], serde_json::json!("https://github.com/o/r/pull/7"));
+    }
+
+    #[test]
+    fn a_failed_upload_counts_as_not_attached() {
+        use forge::PrState;
+        let wt = proof_worktree(&["a.png", "b.png"]);
+        let run = verified_run(&[
+            ("ui_change", "yes"),
+            ("works", "works"),
+            (
+                "proof",
+                r#"[{"path": ".harness/proof/a.png", "caption": "A"},
+                    {"path": ".harness/proof/b.png", "caption": "B"}]"#,
+            ),
+        ]);
+        let plan = plan_of(&run, wt.path());
+        let b = PathBuf::from("./.harness/proof/b.png");
+        let partial = forge::PrInfo { attach_failed: vec![b], ..pr(8, PrState::Draft) };
+        let forge = StubForge::new(vec![Ok(None)], Ok(partial));
+        let done = deliver_pr(&forge, wt.path(), &plan.req, plan.proof.as_ref(), &()).unwrap();
+        assert_eq!(done.url, "https://github.com/o/r/pull/8");
+        assert_eq!(
+            done.proof,
+            Some(ProofReport {
+                attached: 1,
+                not_attached: vec![".harness/proof/b.png".into()],
+                cant_attach: false,
+                edit_failed: None,
+            })
+        );
+        // The create failed but the PR turned up: none of it is known to
+        // have reached it.
+        let failed = Err(forge::ForgeError::CommandFailed { message: "killed".into() });
+        let forge = StubForge::new(vec![Ok(None), Ok(Some(pr(9, PrState::Draft)))], failed);
+        let done = deliver_pr(&forge, wt.path(), &plan.req, plan.proof.as_ref(), &()).unwrap();
+        assert_eq!(done.proof.unwrap().attached, 0);
+    }
+
+    #[test]
+    fn an_old_gh_attaches_nothing_and_says_so() {
+        use forge::PrState;
+        let wt = proof_worktree(&["a.png"]);
+        let plan = plan_of(&verified_run(PROVEN), wt.path());
+        let mut forge = StubForge::new(vec![Ok(None)], Ok(pr(8, PrState::Draft)));
+        forge.attach = false;
+        let done = deliver_pr(&forge, wt.path(), &plan.req, plan.proof.as_ref(), &()).unwrap();
+        let sent = forge.created.lock().unwrap().clone().unwrap();
+        assert!(sent.attach.is_empty());
+        assert!(
+            sent.body.contains(
+                "## Proof\n\nNo proof of the UI change.\n\
+                 - Not attached: .harness/proof/a.png: the GitHub CLI here can't attach proof; update gh\n\n## Merge risk"
+            ),
+            "{}",
+            sent.body
+        );
+        assert!(!sent.body.contains("- The button"), "{}", sent.body);
+        assert_eq!(
+            done.proof,
+            Some(ProofReport {
+                attached: 0,
+                not_attached: vec![".harness/proof/a.png".into()],
+                cant_attach: true,
+                edit_failed: None,
+            })
+        );
+        let outputs = delivered_outputs(&done);
+        assert_eq!(outputs["attached"], serde_json::json!(0));
+        assert_eq!(outputs["not_attached"], serde_json::json!([".harness/proof/a.png"]));
+        assert_eq!(outputs["note"], serde_json::json!(CANT_ATTACH));
+    }
+
     const IMPLEMENTED: (&str, &[(&str, &str)]) =
         ("implement", &[("pr_title", "T"), ("pr_body", "B")]);
     const PR_URL: &str = "https://github.com/o/r/pull/7";
@@ -10343,6 +11217,14 @@ mod tests {
         found: std::sync::Mutex<Vec<Result<Option<forge::PrInfo>, forge::ForgeError>>>,
         create: std::sync::Mutex<Option<Result<forge::PrInfo, forge::ForgeError>>>,
         creates: std::sync::atomic::AtomicUsize,
+        /// The request of the last create.
+        created: std::sync::Mutex<Option<forge::CreatePrRequest>>,
+        /// Each proof edit: the PR, the body and the attachments.
+        edits: std::sync::Mutex<Vec<(String, String, Vec<forge::Attachment>)>>,
+        /// What `supports_attach` answers.
+        attach: bool,
+        /// What a proof edit fails with, if it does.
+        edit_error: Option<forge::ForgeError>,
     }
 
     impl StubForge {
@@ -10354,6 +11236,10 @@ mod tests {
                 found: std::sync::Mutex::new(found.into_iter().rev().collect()),
                 create: std::sync::Mutex::new(Some(create)),
                 creates: Default::default(),
+                created: Default::default(),
+                edits: Default::default(),
+                attach: true,
+                edit_error: None,
             }
         }
 
@@ -10386,10 +11272,29 @@ mod tests {
         fn create_pr(
             &self,
             _: &Path,
-            _: &forge::CreatePrRequest,
+            req: &forge::CreatePrRequest,
         ) -> Result<forge::PrInfo, forge::ForgeError> {
             self.creates.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            *self.created.lock().unwrap() = Some(req.clone());
             self.create.lock().unwrap().take().expect("a second create_pr")
+        }
+
+        fn edit_pr_proof(
+            &self,
+            _: &Path,
+            pr_url: &str,
+            body: &str,
+            attach: &[forge::Attachment],
+        ) -> Result<Vec<PathBuf>, forge::ForgeError> {
+            self.edits
+                .lock()
+                .unwrap()
+                .push((pr_url.to_string(), body.to_string(), attach.to_vec()));
+            self.edit_error.clone().map_or(Ok(Vec::new()), Err)
+        }
+
+        fn supports_attach(&self) -> bool {
+            self.attach
         }
     }
 
@@ -10399,6 +11304,7 @@ mod tests {
             state,
             title: "T".into(),
             url: Some(format!("https://github.com/o/r/pull/{number}")),
+            attach_failed: Vec::new(),
         }
     }
 
@@ -10409,6 +11315,7 @@ mod tests {
             body: "B".into(),
             base: None,
             draft: true,
+            attach: Vec::new(),
         }
     }
 
@@ -11282,9 +12189,10 @@ mod tests {
             body: "b".into(),
             base: None,
             draft: true,
+            attach: Vec::new(),
         };
         assert_eq!(
-            push_and_open(&net, &net, repo, &req),
+            push_and_open(&net, &net, repo, &req, None),
             Err("the push did not finish within 1 s".to_string())
         );
         assert!(started.elapsed() < Duration::from_secs(60), "{:?}", started.elapsed());
@@ -11301,6 +12209,13 @@ mod tests {
         assert_eq!(jobs.limit_for("git", &["fetch", "origin"]), Some(Duration::from_secs(60)));
         assert_eq!(jobs.limit_for("git", &["ls-remote", "origin"]), Some(Duration::from_secs(60)));
         assert_eq!(jobs.limit_for("gh", &["pr", "view"]), Some(Duration::from_secs(60)));
+        // A create or edit that uploads attachments gets a push's time.
+        let attaching = ["pr", "create", "--head", "b", "--attach", "./.harness/proof/a.png#A"];
+        assert_eq!(jobs.limit_for("gh", &attaching), Some(Duration::from_secs(300)));
+        let editing = ["pr", "edit", "--body", "b", "--attach", "./a.png", "--", "u"];
+        assert_eq!(jobs.limit_for("gh", &editing), Some(Duration::from_secs(300)));
+        assert_eq!(jobs.limit_for("gh", &["pr", "create", "--head", "b"]), Some(Duration::from_secs(60)));
+        assert_eq!(jobs.limit_for("gh", &["pr", "edit", "--body", "b", "--", "u"]), Some(Duration::from_secs(60)));
         for local in [&["rebase", "origin/main"][..], &["switch", "-q", "x"], &["merge", "--ff-only"], &["rebase", "--abort"]] {
             assert_eq!(jobs.limit_for("git", local), None, "{local:?}");
         }
@@ -11345,11 +12260,12 @@ mod tests {
             body: "b".into(),
             base: None,
             draft: true,
+            attach: Vec::new(),
         };
         let started = Instant::now();
         // The push goes through; the gh call after it is killed.
         assert_eq!(
-            push_and_open(&net, &net, repo, &req),
+            push_and_open(&net, &net, repo, &req, None),
             Err("checking the GitHub CLI did not finish within 1 s".to_string())
         );
         assert!(started.elapsed() < Duration::from_secs(60), "{:?}", started.elapsed());
