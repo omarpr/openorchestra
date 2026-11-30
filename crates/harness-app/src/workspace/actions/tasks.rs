@@ -448,14 +448,26 @@ impl HarnessWorkspace {
         };
         // The task keeps its ticket (or none: a re-created task of the same
         // name does not inherit one) for the run's comments.
+        let mut ticket_lost = None;
         if let Some(slug) = task_id.as_ref().and_then(|id| self.task_store.get(id)).map(|t| t.slug.clone()) {
             let kept = ticket.as_ref().map(crate::workspace::linear::ticket_ref);
             if let Err(e) = worktrees::write_task_linear(&self.data_dir.join("tasks"), &slug, kept.as_ref()) {
                 log::warn!("could not keep the task's Linear ticket: {e}");
+                // Said after the run starts, so its own note doesn't hide it.
+                ticket_lost = ticket.as_ref().map(|t| {
+                    format!(
+                        "Created ‘{name}’, but couldn't keep its Linear ticket ({e}): {} won't get the run's comments.",
+                        t.identifier
+                    )
+                });
             }
         }
         if factory && let Some(task_id) = task_id {
             self.start_factory_run(&task_id, &brief, &workflow, approvals, review_agent.as_deref(), window, cx);
+        }
+        if let Some(note) = ticket_lost {
+            self.set_error_note(note);
+            cx.notify();
         }
     }
 
