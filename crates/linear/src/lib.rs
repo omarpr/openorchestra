@@ -173,9 +173,11 @@ pub enum Event {
     PrOpened(String),
     /// The app marked the PR ready for review.
     PrReady(String),
-    /// Attempt `attempt` asked the owner a question.
+    /// The run's attempt `attempt` (its index among all of the run's
+    /// attempts, whatever the stage) asked the owner a question.
     Question { attempt: usize, text: String },
-    /// Attempt `attempt` of `stage` waits for the owner's approval.
+    /// The run's attempt `attempt`, of `stage`, waits for the owner's
+    /// approval.
     Approval { attempt: usize, stage: String },
 }
 

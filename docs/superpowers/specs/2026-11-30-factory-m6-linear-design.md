@@ -231,8 +231,9 @@ For a run of a task with a ticket, a comment is posted when:
   2,000 characters).
 
 Each comment is keyed (`pr-opened:<url>`, `pr-ready:<url>`,
-`question:<attempt>`, `approval:<attempt>`) and the keys posted are kept on
-the run, so a retry or a restart never posts one twice. Events are queued
+`question:<attempt>`, `approval:<attempt>`, where `<attempt>` is the
+attempt's index among all of the run's attempts, so two stages never share
+one) and the keys posted are kept on the run, so a retry or a restart never posts one twice. Events are queued
 where they happen and posted on the next factory tick (1 s), off the UI
 thread; a
 failure is logged and shown as a note, never fails or holds the run. An
