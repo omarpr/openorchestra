@@ -34,7 +34,8 @@ use crate::workspace::factory_board::{
     group_of, grouped, idea_duration, idea_items, idea_state_text, keep_chosen, local_offset_secs,
     newest_waiting, permissions_label, pr_url,
     progress_label,
-    review_brief, row_action, row_line, stage_about, stage_mark, stage_status, workflow_display_name,
+    review_brief, row_action, row_line, stage_about, stage_mark, stage_status, tile_risk,
+    workflow_display_name, RISK_HIGH,
 };
 use crate::workspace::factory_load::{
     BoardRead, BoardRequest, GraphKey, LoadDone, LoadStart, Memo, graph_layout, read_board,
@@ -341,6 +342,8 @@ pub(crate) struct FactoryView {
     pub(super) review: Option<ReviewView>,
     /// The answers to its open questions, while it waits with some.
     pub(super) answers: Option<ReviewAnswers>,
+    /// What the chosen run's latest verify found, for its stage's record.
+    pub(super) verify: Option<super::factory_record::VerifyRecord>,
     /// The chosen run's kept answers (by its id), for the answers to start
     /// from when they are next made.
     restored_answers: Option<(String, AnswersDraft)>,
@@ -399,6 +402,7 @@ impl FactoryView {
         self.attempts_toggled.clear();
         self.review = None;
         self.answers = None;
+        self.verify = None;
         self.request_expanded = false;
         self.menu_open = false;
     }
@@ -716,6 +720,7 @@ impl HarnessWorkspace {
                 graph_layout: std::cell::RefCell::new(Memo::new(1)),
                 review: None,
                 answers: None,
+                verify: None,
                 restored_answers: None,
                 request_expanded: false,
                 show_skip_routes: false,
@@ -1026,6 +1031,7 @@ impl HarnessWorkspace {
                 view.drawn = None;
                 view.review = None;
                 view.answers = None;
+                view.verify = None;
                 view.menu_open = false;
             }
             return;
@@ -1077,6 +1083,7 @@ impl HarnessWorkspace {
         }
         self.sync_review(run_id, attempt, brief, window, cx);
         self.sync_factory_tabs(cx);
+        self.sync_verify_record(cx);
     }
 
     /// Make the chosen run's cached review brief `brief`, keeping each
@@ -1291,6 +1298,19 @@ impl HarnessWorkspace {
             self.factory_acts_here(&e.run.id),
             e.newest,
             e.archived,
+        )
+    }
+
+    /// What task `task_id`'s tile shows beside its PR badge for PR number
+    /// `pr`: `risk high` when the factory run that recorded that PR was
+    /// rated high ([`tile_risk`]), else nothing.
+    pub(super) fn factory_tile_risk(&self, task_id: &str, pr: u64) -> Option<&'static str> {
+        tile_risk(
+            self.factory_board
+                .iter()
+                .filter(|e| e.task_id == task_id)
+                .map(|e| (&e.run, self.factory_entry_blueprint(e), e.verify_words.as_slice())),
+            pr,
         )
     }
 
@@ -1653,11 +1673,26 @@ impl HarnessWorkspace {
             .min_w_0()
             .text_xs()
             .text_color(hx.tx2);
-        for (i, part) in parts.into_iter().flatten().enumerate() {
+        // Then the run's verify words (`risk low · proof ✓`), as its row
+        // shows them after its PR state; `risk high` in the warning colour.
+        let words = e
+            .verify_words
+            .iter()
+            .copied()
+            .filter(|_| e.run.state == RunState::Completed);
+        let parts = parts
+            .into_iter()
+            .flatten()
+            .map(|p| (p, hx.tx2))
+            .chain(words.map(|w| {
+                let color = if w == RISK_HIGH { hx.amber } else { hx.tx2 };
+                (w.to_string(), color)
+            }));
+        for (i, (part, color)) in parts.enumerate() {
             if i > 0 {
                 meta_row = meta_row.child(text("·".to_string()));
             }
-            meta_row = meta_row.child(text(part));
+            meta_row = meta_row.child(text(part).text_color(color));
         }
         // An archived task has nothing left to open. While the current
         // stage's agent tab is open, Open task brings it to the front.

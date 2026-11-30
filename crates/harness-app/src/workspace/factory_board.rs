@@ -42,6 +42,11 @@ pub(crate) struct BoardEntry {
     /// worktree-relative path ([`brief_files`]), looked for when the board
     /// is read: the files its review brief offers to open.
     pub brief_files: HashMap<String, String>,
+    /// The run's [`verify_words`] (`risk low`, `proof ✓`), read from its
+    /// own workflow when the board is read, for its row, header and task
+    /// tile; none for a run with no verify outcome, or no workflow of its
+    /// own (one from before runs kept theirs has no verify stage).
+    pub verify_words: Vec<&'static str>,
 }
 
 /// A board run's own workflow: its saved snapshot, if it has one that reads.
@@ -143,7 +148,12 @@ fn task_entries(
             })
             .map(|(i, _)| i)
             .collect();
+        let verify_words = match &workflow {
+            EntryWorkflow::Own(bp) => verify_words(Some(bp), &run),
+            _ => Vec::new(),
+        };
         entries.push(BoardEntry {
+            verify_words,
             run,
             task_id: task.id.clone(),
             task_name: task.name.clone(),
@@ -403,7 +413,12 @@ pub(crate) fn queued_text(place: Option<usize>) -> String {
 /// An item's row under its idea: `<k> · <title> · <state>`, the title the
 /// first line of its request, its state such as `PR #12 ready`, `running
 /// implement`, `held after item 2` or `queued, 1st in line` (at `place`).
-pub(crate) fn item_line(bp: Option<&Blueprint>, run: &Run, place: Option<usize>) -> String {
+pub(crate) fn item_line(
+    bp: Option<&Blueprint>,
+    run: &Run,
+    place: Option<usize>,
+    words: &[&'static str],
+) -> String {
     let title = run
         .request
         .lines()
@@ -417,7 +432,7 @@ pub(crate) fn item_line(bp: Option<&Blueprint>, run: &Run, place: Option<usize>)
         RunState::Failed { .. } if run.is_stopped() => "stopped".to_string(),
         RunState::Failed { stage, .. } => format!("{stage} failed"),
         RunState::Completed if pr_url(bp, run).is_none() => "done".to_string(),
-        _ => row_line(bp, run, 0),
+        _ => with_verify_words(run, row_line(bp, run, 0), words),
     };
     format!("{} · {title} · {state}", run.item.unwrap_or_default())
 }
@@ -591,6 +606,106 @@ pub(crate) fn row_line(bp: Option<&Blueprint>, run: &Run, now_secs: u64) -> Stri
             None => "answered, no change".to_string(),
         },
     }
+}
+
+/// A completed run's row line (its PR state, or why it is held) followed
+/// by its verify `words` ([`verify_words`], kept on its board entry), each
+/// after a ` · `: `PR #212 draft · risk low · proof ✓`. Any other run's
+/// line, and one with no verify outcome, is unchanged. The conductor's
+/// waiting line leaves them out.
+pub(crate) fn with_verify_words(run: &Run, line: String, words: &[&'static str]) -> String {
+    let mut line = line;
+    if run.state == RunState::Completed {
+        for word in words {
+            line.push_str(" · ");
+            line.push_str(word);
+        }
+    }
+    line
+}
+
+/// The run's [`risk_word`] and [`proof_word`], those it has, in that order:
+/// what its row and its header show of its verify.
+pub(crate) fn verify_words(bp: Option<&Blueprint>, run: &Run) -> Vec<&'static str> {
+    [risk_word(run, bp), proof_word(run, bp)].into_iter().flatten().collect()
+}
+
+/// The merge-risk word of `run`'s latest verify (`risk low`, `risk medium`,
+/// `risk high`); `None` without a workflow, a verify outcome, or a rating
+/// it could read.
+pub(crate) fn risk_word(run: &Run, bp: Option<&Blueprint>) -> Option<&'static str> {
+    let outcome = super::factory::run_verify_outcome(run, bp?)?;
+    Some(match outcome.risk? {
+        ::factory::Risk::Low => "risk low",
+        ::factory::Risk::Medium => "risk medium",
+        ::factory::Risk::High => RISK_HIGH,
+    })
+}
+
+/// [`risk_word`] for a high rating, which is shown in the warning colour.
+pub(crate) const RISK_HIGH: &str = "risk high";
+
+/// What `run`'s latest verify proved of its change: `no UI change`; for a
+/// UI change, `proof ✓` when the app worked and proof reached the PR
+/// ([`proof_reached_pr`]), else `no proof`. `None` without a workflow or a
+/// verify outcome.
+pub(crate) fn proof_word(run: &Run, bp: Option<&Blueprint>) -> Option<&'static str> {
+    let bp = bp?;
+    let outcome = super::factory::run_verify_outcome(run, bp)?;
+    Some(if !outcome.ui_change {
+        "no UI change"
+    } else if outcome.works == ::factory::Works::Works && proof_reached_pr(bp, run) {
+        "proof ✓"
+    } else {
+        "no proof"
+    })
+}
+
+/// Whether proof reached `run`'s PR: the latest Done app (foreman) attempt
+/// that recorded an `attached` count (an `open_pr` stage, or Request to
+/// PR's handoff that opened the PR) counts at least one, as a number or as
+/// text holding one.
+fn proof_reached_pr(bp: &Blueprint, run: &Run) -> bool {
+    run.attempts
+        .iter()
+        .rev()
+        .filter(|a| bp.stage(&a.stage).is_some_and(|s| bp.is_foreman(s)))
+        .find_map(|a| match &a.result {
+            Some(StageResult::Done { outputs, .. }) => outputs.get("attached").map(|v| {
+                v.as_u64()
+                    .or_else(|| ::factory::value_text(v).trim().parse().ok())
+                    .unwrap_or(0)
+            }),
+            _ => None,
+        })
+        .is_some_and(|n| n > 0)
+}
+
+/// Where `line` (a row's, from [`row_line`]) has its [`RISK_HIGH`] word, to
+/// draw it in the warning colour: the last ` · risk high`, past its
+/// separator, so a held reason that names the risk is not taken for it.
+pub(crate) fn risk_high_range(line: &str) -> Option<std::ops::Range<usize>> {
+    let sep = " · ";
+    let at = line.rfind(&format!("{sep}{RISK_HIGH}"))? + sep.len();
+    let end = at + RISK_HIGH.len();
+    // The word ends there: at the line's end or before the next ` · `.
+    (line[end..].is_empty() || line[end..].starts_with(sep)).then_some(at..end)
+}
+
+/// What a task's tile shows beside its PR badge (PR number `pr`) of the
+/// factory's verify: [`RISK_HIGH`] when the newest of the task's `runs`
+/// (each with its workflow and its [`verify_words`]) that recorded that PR
+/// was rated high, else nothing, so the tile stays quiet for a low or
+/// medium risk.
+pub(crate) fn tile_risk<'a>(
+    runs: impl IntoIterator<Item = (&'a Run, Option<&'a Blueprint>, &'a [&'static str])>,
+    pr: u64,
+) -> Option<&'static str> {
+    let (_, _, words) = runs
+        .into_iter()
+        .filter(|(run, bp, _)| pr_url(*bp, run).and_then(|u| pr_number(&u)) == Some(pr))
+        .max_by(|(a, _, _), (b, _, _)| age_key(a).cmp(&age_key(b)))?;
+    words.contains(&RISK_HIGH).then_some(RISK_HIGH)
 }
 
 /// Restack's tooltip while it cannot run.
@@ -965,6 +1080,9 @@ pub(crate) enum RowAction {
     /// The stage awaits approval with open questions: show its record,
     /// where they are answered.
     Review,
+    /// The run completed held at its handoff: **Mark ready**, **Dismiss**
+    /// and **Retry**.
+    Held,
 }
 
 /// Whether `run`'s current attempt is done with a non-empty list of open
@@ -995,7 +1113,16 @@ pub(crate) fn row_action(
     newest: bool,
     archived: bool,
 ) -> RowAction {
-    if archived || !(held && newest) {
+    if archived || !held {
+        return RowAction::None;
+    }
+    // A held run stays the owner's to act on when it is not its task's
+    // newest: a held item while a later item of its idea builds, or a run
+    // a later run replaced (offered no Retry, [`held_retry_offered`]).
+    if run.state == RunState::Completed && run.held.is_some() {
+        return RowAction::Held;
+    }
+    if !newest {
         return RowAction::None;
     }
     match &run.state {
@@ -1010,6 +1137,14 @@ pub(crate) fn row_action(
         | RunState::Limited { .. }
         | RunState::Held { .. } => RowAction::None,
     }
+}
+
+/// Whether held run `e` offers **Retry**: it is its task's newest run, or
+/// an item (whose chain decides, [`super::factory::held_retry_blocked`]).
+/// A run a later run of its task replaced does not: its worktree is that
+/// run's now.
+pub(crate) fn held_retry_offered(e: &BoardEntry) -> bool {
+    e.newest || e.run.parent.is_some()
 }
 
 /// A limited run's row line: when its limit resets (`until`, RFC 3339), as
@@ -2307,6 +2442,7 @@ pub(crate) mod tests {
             workflow: EntryWorkflow::Missing,
             kept_prompts: HashSet::new(),
             brief_files: HashMap::new(),
+            verify_words: Vec::new(),
         }
     }
 
@@ -2392,7 +2528,7 @@ pub(crate) mod tests {
         let lines: Vec<String> = idea
             .items
             .iter()
-            .map(|e| item_line(Some(&bp), &e.run, None))
+            .map(|e| item_line(Some(&bp), &e.run, None, &[]))
             .collect();
         assert_eq!(
             lines,
@@ -2463,7 +2599,7 @@ pub(crate) mod tests {
         assert_eq!(queued_text(None), "queued");
         let item = &entries[4].run;
         assert_eq!(
-            item_line(Some(&bp), item, places.get(&item.id).copied()),
+            item_line(Some(&bp), item, places.get(&item.id).copied(), &[]),
             "1 · Item 1 title · queued, 2nd in line"
         );
         let ordinals: Vec<String> = [1, 2, 3, 4, 11, 12, 13, 21, 22, 101, 111].map(place_text).into();
@@ -4097,5 +4233,137 @@ pub(crate) mod tests {
             inputs_markdown(&r, 3),
             format!("**self_review**\n\n{}", result_markdown(None, &r, 0))
         );
+    }
+
+    /// A Request to PR run completed at `PR #212`: its verify Done with
+    /// `verify` outputs, its handoff with `handoff` outputs (the PR's url
+    /// added).
+    pub(crate) fn verified_run(verify: &[(&str, &str)], handoff: &[(&str, &str)]) -> Run {
+        let mut r = run("r", "1", RunState::Completed);
+        r.attempts.push(attempt("verify", "1", done("handoff", verify)));
+        let mut outs = vec![("pr_url", "https://github.com/o/r/pull/212"), ("pr", "draft")];
+        outs.extend_from_slice(handoff);
+        r.attempts.push(attempt("handoff", "2", done("end", &outs)));
+        r
+    }
+
+    pub(crate) const UI_WORKS: [(&str, &str); 3] = [
+        ("ui_change", "yes, the toolbar"),
+        ("works", "works"),
+        ("proof", r#"[{"path": ".harness/proof/a.png", "caption": "The toolbar"}]"#),
+    ];
+
+    fn with_risk(risk: &str) -> Vec<(&str, &str)> {
+        let mut outs = UI_WORKS.to_vec();
+        outs.push(("risk", risk));
+        outs
+    }
+
+    /// `r`'s whole row line, with its verify words, as its row shows it.
+    pub(crate) fn full_line(bp: &Blueprint, r: &Run) -> String {
+        with_verify_words(r, row_line(Some(bp), r, 0), &verify_words(Some(bp), r))
+    }
+
+    #[test]
+    fn row_line_with_risk_and_proof() {
+        let bp = Blueprint::builtin();
+        let line = |r: &Run| full_line(&bp, r);
+        let r = verified_run(&with_risk("low"), &[("attached", "1")]);
+        assert_eq!(line(&r), "PR #212 draft · risk low · proof ✓");
+        assert_eq!((risk_word(&r, Some(&bp)), proof_word(&r, Some(&bp))), (Some("risk low"), Some("proof ✓")));
+        assert_eq!(risk_high_range(&line(&r)), None);
+        // Nothing reached the PR, or the app did not work: no proof.
+        let r = verified_run(&with_risk("medium"), &[("attached", "0")]);
+        assert_eq!(line(&r), "PR #212 draft · risk medium · no proof");
+        let mut outs = with_risk("low");
+        outs[1] = ("works", "could not run");
+        assert_eq!(line(&verified_run(&outs, &[("attached", "1")])), "PR #212 draft · risk low · no proof");
+        // No UI change, ready.
+        let docs = [("ui_change", "no: docs only"), ("works", "works"), ("risk", "low")];
+        let r = verified_run(&docs, &[("pr", "ready")]);
+        assert_eq!(line(&r), "PR #212 ready · risk low · no UI change");
+        // Risk high, drawn in the warning colour.
+        let text = line(&verified_run(&with_risk("high"), &[("attached", "2")]));
+        assert_eq!(text, "PR #212 draft · risk high · proof ✓");
+        assert_eq!(risk_high_range(&text).map(|r| &text[r]), Some("risk high"));
+        // An unreadable rating: the proof word alone.
+        let text = line(&verified_run(&with_risk("unsure"), &[("attached", "1")]));
+        assert_eq!(text, "PR #212 draft · proof ✓");
+        // No workflow, or no verify outcome: today's line.
+        let mut r = verified_run(&with_risk("low"), &[("attached", "1")]);
+        assert_eq!(verify_words(None, &r), Vec::<&str>::new());
+        // The bare line (the conductor's) has no words.
+        assert_eq!(row_line(Some(&bp), &r, 0), "PR #212 draft");
+        // Only a completed run's line takes them.
+        let mut going = r.clone();
+        going.state = RunState::Running { stage: "handoff".into() };
+        assert_eq!(with_verify_words(&going, "handoff".into(), &["risk low"]), "handoff");
+        r.attempts.remove(0);
+        assert_eq!(line(&r), "PR #212 draft");
+        assert_eq!(verify_words(Some(&bp), &r), Vec::<&str>::new());
+    }
+
+    #[test]
+    fn a_held_row_shows_its_reason() {
+        let bp = Blueprint::builtin();
+        let mut r = verified_run(&with_risk("high"), &[("attached", "1"), ("note", ::factory::HOLD_RISK_HIGH)]);
+        r.held = Some(::factory::HOLD_RISK_HIGH.into());
+        let text = full_line(&bp, &r);
+        assert_eq!(text, "Merge risk high · risk high · proof ✓");
+        assert_eq!(row_line(Some(&bp), &r, 0), "Merge risk high");
+        // The word coloured is the risk word, not the reason's.
+        let range = risk_high_range(&text).unwrap();
+        assert_eq!(range.start, "Merge risk high · ".len());
+        assert_eq!(risk_high_range("Merge risk high"), None);
+        assert_eq!(group_of(&r), Group::NeedsYou);
+        // No verify outcome: the reason alone, as before.
+        r.attempts.remove(0);
+        assert_eq!(full_line(&bp, &r), "Merge risk high");
+        // Its actions: Mark ready, Dismiss and Retry, with the lease, on a
+        // live task; an item's even while a later item is its task's newest.
+        assert_eq!(row_action(Some(&bp), &r, true, true, false), RowAction::Held);
+        assert_eq!(row_action(Some(&bp), &r, false, true, false), RowAction::None);
+        assert_eq!(row_action(Some(&bp), &r, true, true, true), RowAction::None);
+        // Replaced by a later run: still Mark ready and Dismiss, no Retry.
+        assert_eq!(row_action(Some(&bp), &r, true, false, false), RowAction::Held);
+        assert!(!held_retry_offered(&entry(r.clone(), false)));
+        assert!(held_retry_offered(&entry(r.clone(), true)));
+        r.parent = Some("idea".into());
+        r.item = Some(1);
+        assert_eq!(row_action(Some(&bp), &r, true, false, false), RowAction::Held);
+        assert!(held_retry_offered(&entry(r.clone(), false)));
+        // Released: no action.
+        r.held = None;
+        assert_eq!(row_action(Some(&bp), &r, true, true, false), RowAction::None);
+    }
+
+    #[test]
+    fn risk_high_only_on_the_tile() {
+        let bp = Blueprint::builtin();
+        let words = |r: &Run| verify_words(Some(&bp), r);
+        let tile = |risk: &str, pr: u64| {
+            let r = verified_run(&with_risk(risk), &[("attached", "1")]);
+            let w = words(&r);
+            tile_risk([(&r, Some(&bp), w.as_slice())], pr)
+        };
+        assert_eq!(tile("high", 212), Some("risk high"));
+        assert_eq!(tile("low", 212), None);
+        assert_eq!(tile("medium", 212), None);
+        assert_eq!(tile("unsure", 212), None);
+        // Another PR's badge.
+        assert_eq!(tile("high", 7), None);
+        // No workflow to read the run by: nothing.
+        let r = verified_run(&with_risk("high"), &[("attached", "1")]);
+        let (high, low) = (words(&r), vec!["risk low", "proof ✓"]);
+        assert_eq!(tile_risk([(&r, None, high.as_slice())], 212), None);
+        // The newest run that recorded the PR speaks for it.
+        let mut newer = verified_run(&with_risk("low"), &[("attached", "1")]);
+        (newer.id, newer.created_at) = ("newer".into(), "5".into());
+        let both = |newer: &Run| {
+            tile_risk([(&r, Some(&bp), high.as_slice()), (newer, Some(&bp), low.as_slice())], 212)
+        };
+        assert_eq!(both(&newer), None);
+        newer.created_at = "0".into();
+        assert_eq!(both(&newer), Some("risk high"));
     }
 }

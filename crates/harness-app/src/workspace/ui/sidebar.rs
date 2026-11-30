@@ -1086,6 +1086,11 @@ impl HarnessWorkspace {
                         &worktree_pane_key(Some(&task.id), &m.worktree_id),
                     ))
                     .children(pr.map(|pr| pr_badge(hx, pr)))
+                    // The factory rated the PR's change high: said beside it.
+                    .children(
+                        pr.and_then(|pr| self.factory_tile_risk(&task.id, pr.number))
+                            .map(|word| sidebar_chip(hx, hx.amber).child(word)),
+                    )
                     .children(git_counts(hx, m.ahead, m.behind, m.dirty))
                     // No pill at rest adds no child: an empty one still took a
                     // gap, which left the badges a gap short of the tile's

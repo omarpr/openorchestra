@@ -11,8 +11,8 @@ use crate::workspace::factory::triage_answer;
 use crate::workspace::factory_board::{
     BoardEntry, CurrentTone, Group, ListRow, RowAction, StageMark, chip_marks, display_stamp,
     elapsed_text, group_header, group_of, grouped, idea_line, item_line, local_offset_secs,
-    morning_summary, pr_number, pr_url, progress_label, queue_places, queued_text, row_group,
-    row_line, summary_line, summary_parts, summary_runs,
+    morning_summary, pr_number, pr_url, progress_label, queue_places, queued_text, risk_high_range,
+    held_retry_offered, row_group, row_line, summary_line, summary_parts, summary_runs, with_verify_words,
 };
 
 /// A row's state dot.
@@ -93,6 +93,20 @@ fn list_row_line(
         RunState::Queued { .. } => queued_text(place),
         _ => row_line(bp, run, now_secs),
     }
+}
+
+/// The held actions' tooltip while a Mark ready of the run is running.
+const MARKING_READY_TIP: &str = "Marking the PR ready…";
+
+/// A row's line with its `risk high` word, if it has one, in the warning
+/// colour ([`risk_high_range`]); the rest takes the row's colour.
+fn warned_text(text: String, hx: &HarnessTheme) -> gpui::StyledText {
+    let style = gpui::HighlightStyle {
+        color: Some(hx.amber.into()),
+        ..Default::default()
+    };
+    let range = risk_high_range(&text);
+    gpui::StyledText::new(text).with_highlights(range.map(|r| (r, style)))
 }
 
 impl HarnessWorkspace {
@@ -223,13 +237,16 @@ impl HarnessWorkspace {
         e: &BoardEntry,
         hx: &HarnessTheme,
         cx: &mut Context<Self>,
-    ) -> Option<gpui::Stateful<gpui::Div>> {
+    ) -> Option<AnyElement> {
         let run_id = e.run.id.clone();
         let failed = matches!(e.run.state, RunState::Failed { .. });
         let id = |what: &str| gpui::SharedString::from(format!("factory-row-{what}-{run_id}"));
         let act_id = run_id.clone();
-        match self.factory_row_action(e) {
+        let button = match self.factory_row_action(e) {
             RowAction::None => None,
+            RowAction::Held => {
+                return Some(self.render_held_actions(e, "factory-row", hx, cx).into_any_element());
+            }
             RowAction::Approve => Some(fv_button(id("approve"), "Approve", true, true, hx).on_click(
                 cx.listener(move |ws, _, window, cx| {
                     cx.stop_propagation();
@@ -259,7 +276,76 @@ impl HarnessWorkspace {
                     ws.open_factory_view(Some(&act_id), true, window, cx);
                 }),
             )),
+        };
+        button.map(IntoElement::into_any_element)
+    }
+
+    /// Held run `e`'s actions, in its row's bar and its record (`prefix`
+    /// keeps their ids apart): **Mark ready**, **Dismiss** and **Retry**,
+    /// Retry disabled, saying why, for an item while another run of its
+    /// idea builds. A run a later run of its task replaced offers no Retry:
+    /// verifying it again would work in the worktree the later run owns.
+    /// Each acts without choosing the row.
+    pub(super) fn render_held_actions(
+        &self,
+        e: &BoardEntry,
+        prefix: &str,
+        hx: &HarnessTheme,
+        cx: &mut Context<Self>,
+    ) -> gpui::Div {
+        let run = &e.run;
+        let run_id = run.id.clone();
+        let id = |what: &str| gpui::SharedString::from(format!("{prefix}-{what}-{run_id}"));
+        let (ready_id, dismiss_id, retry_id) = (run_id.clone(), run_id.clone(), run_id.clone());
+        // While a Mark ready runs, every held action waits for it.
+        if self.factory_marking_ready(&run_id) {
+            let waiting = |what: &str, label: &'static str| {
+                fv_button(id(what), label, false, false, hx).tooltip(tip(MARKING_READY_TIP))
+            };
+            return div()
+                .flex()
+                .flex_none()
+                .items_center()
+                .gap_1()
+                .child(waiting("mark-ready", "Mark ready"))
+                .child(waiting("dismiss", "Dismiss"))
+                .children(held_retry_offered(e).then(|| waiting("held-retry", "Retry")));
         }
+        let retry = held_retry_offered(e).then(|| {
+            let blocked = self.factory_held_retry_blocked(run);
+            let retry = fv_button(id("held-retry"), "Retry", false, blocked.is_none(), hx);
+            match blocked {
+                Some(why) => retry.tooltip(tip(why)),
+                None => retry
+                    .tooltip(tip("Verify the change again"))
+                    .on_click(cx.listener(move |ws, _, window, cx| {
+                        cx.stop_propagation();
+                        ws.factory_retry_held(&retry_id, window, cx);
+                    })),
+            }
+        });
+        div()
+            .flex()
+            .flex_none()
+            .items_center()
+            .gap_1()
+            .child(
+                fv_button(id("mark-ready"), "Mark ready", true, true, hx)
+                    .tooltip(tip("Take the PR out of draft"))
+                    .on_click(cx.listener(move |ws, _, window, cx| {
+                        cx.stop_propagation();
+                        ws.factory_mark_held_ready(&ready_id, window, cx);
+                    })),
+            )
+            .child(
+                fv_button(id("dismiss"), "Dismiss", false, true, hx)
+                    .tooltip(tip("Leave the PR a draft"))
+                    .on_click(cx.listener(move |ws, _, _, cx| {
+                        cx.stop_propagation();
+                        ws.factory_dismiss_held(&dismiss_id, cx);
+                    })),
+            )
+            .children(retry)
     }
 
     /// One row of the list: its state dot, its task and time on one line;
@@ -289,7 +375,7 @@ impl HarnessWorkspace {
         let text = if idea {
             idea_line(bp, row, now)
         } else {
-            list_row_line(bp, &e.run, now, places.get(&run_id).copied())
+            with_verify_words(&e.run, list_row_line(bp, &e.run, now, places.get(&run_id).copied()), &e.verify_words)
         };
         let completed = matches!(e.run.state, RunState::Completed);
         let indent = px(DOT + DOT_GAP);
@@ -322,7 +408,7 @@ impl HarnessWorkspace {
                 None => line.tooltip(tip(text.clone())),
             },
         }
-        .child(text);
+        .child(warned_text(text, hx));
         // An idea and its items are one chain: none of them was replaced.
         let note = if self.factory_run_elsewhere(&run_id) {
             Some("(another openOrchestra instance is running it)")
@@ -483,7 +569,7 @@ impl HarnessWorkspace {
         let run_id = e.run.id.clone();
         let selected = view.chosen.as_deref() == Some(run_id.as_str());
         let bp = self.factory_entry_blueprint(e);
-        let text = item_line(bp, &e.run, place);
+        let text = item_line(bp, &e.run, place, &e.verify_words);
         let color = line_color(group_of(&e.run), hx);
         let line = div()
             .id(gpui::SharedString::from(format!("factory-item-line-{run_id}")))
@@ -513,7 +599,7 @@ impl HarnessWorkspace {
             }
             None => line.tooltip(tip(text.clone())),
         }
-        .child(text);
+        .child(warned_text(text, hx));
         let action = self.factory_row_button(e, hx, cx);
         let elsewhere = self.factory_run_elsewhere(&run_id);
         let hover = if selected {

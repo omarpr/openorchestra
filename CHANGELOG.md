@@ -26,6 +26,7 @@ Unreleased is empty.
 - Task briefs take images: drop or paste them into New Task's Brief, and every agent on the task sees them.
 - The factory plans big ideas into a stack of small PRs, built one after another, and queues runs beyond 3 at a time.
 - Factory runs keep going overnight: unattended workflows, waits for usage limits, agent-resolved rebase conflicts and a morning summary.
+- Factory PRs carry proof from the running app and a merge-risk rating; risky or unproven ones wait for you as drafts.
 
 ### Changed
 

@@ -13,7 +13,10 @@ use super::factory_view::{
     Expand, FactoryView, RETRY_TIP, ReviewAnswers, attempt_open, board_entry, clear_editor, default_tab,
     fv_button, next_tab, now_secs, worker_label,
 };
-use crate::workspace::factory::{run_stage, triage_answer};
+use crate::workspace::factory::{
+    ShownProof, gotchas_added, proof_is_current, record_skill, run_stage, run_verify_outcome, shown_proof,
+    skill_store, triage_answer,
+};
 use crate::workspace::factory_board::{
     Activity, BoardEntry, CoverageRow, RowAction, activity, activity_text, attempt_outcome, attempt_times,
     display_stamp, inputs_markdown, inputs_text, link_opens, local_offset_secs, pr_url,
@@ -36,6 +39,28 @@ const VALUE_BOX_CHROME_H: f32 = 10.0;
 const RECORD_TEXT_PX: f32 = 12.0;
 /// The disabled Approve's tooltip while an answer is not the recommendation.
 const CHANGED_ANSWER_TIP: &str = "You changed an answer. Send it so the spec takes it in.";
+
+/// The side of a proof image's thumbnail in the verify record.
+const PROOF_THUMB: f32 = 96.0;
+
+/// What the chosen run's latest Done verify attempt found, read for its
+/// stage's record when the view syncs (never while drawing): the proof
+/// files that passed the checks, the merge-risk report as formatted text,
+/// the verification skill and the gotchas the app added to it.
+pub(super) struct VerifyRecord {
+    pub(super) run_id: String,
+    /// The verify attempt shown, by index into the run's attempts.
+    pub(super) index: usize,
+    pub(super) proof: Vec<ShownProof>,
+    /// `None` when the verify gave no report.
+    pub(super) report: Option<Entity<markdown::Markdown>>,
+    /// The skill's path, and whether it is the one openOrchestra keeps
+    /// (which **Discard skill** moves aside); `None` when none is saved.
+    pub(super) skill: Option<(std::path::PathBuf, bool)>,
+    /// The repo key the kept skill is stored under.
+    pub(super) key: Option<String>,
+    pub(super) gotchas: Vec<String>,
+}
 
 /// A bordered box `id` for review value `markdown`, tall enough for `lines`
 /// lines before it scrolls.
@@ -433,6 +458,12 @@ impl HarnessWorkspace {
             .collect();
         let attempts_card = (!rows.is_empty() || answer.is_some())
             .then(|| card(hx).gap_0().children(answer).children(rows));
+        // The verify stage's record leads with what it found.
+        let verify = view
+            .verify
+            .as_ref()
+            .filter(|v| v.run_id == run.id && bp.verify_stage() == Some(stage.as_str()))
+            .map(|v| card(hx).child(self.render_verify_record(v, hx, cx)));
         div()
             .flex()
             .flex_col()
@@ -441,9 +472,223 @@ impl HarnessWorkspace {
             .p_3()
             .child(header)
             .children(review.map(|r| card(hx).child(r)))
+            .children(verify)
             .children(attempts_card)
             .children(controls.map(|c| card(hx).child(c)))
             .into_any_element()
+    }
+
+    /// What the chosen run's latest verify found ([`VerifyRecord`]): each
+    /// proof file's caption, an image's with a thumbnail, each opening the
+    /// file; the merge-risk report; the verification skill's path, which
+    /// opens it, with **Discard skill** for a kept one; and the gotchas
+    /// added to it.
+    fn render_verify_record(&self, v: &VerifyRecord, hx: &HarnessTheme, cx: &mut Context<Self>) -> AnyElement {
+        let label = |text: &'static str| {
+            div()
+                .text_xs()
+                .font_weight(gpui::FontWeight::SEMIBOLD)
+                .text_color(hx.tx2)
+                .child(text)
+        };
+        let accent = hx.accent;
+        let mut col = div().flex().flex_col().gap_2().min_w_0();
+        if !v.proof.is_empty() {
+            let mut tiles = div().flex().flex_wrap().gap_2();
+            for (i, p) in v.proof.iter().enumerate() {
+                // Gone, or perhaps replaced by a later verify's: its caption.
+                let Some(path) = p.path.clone() else {
+                    let mark = if p.video { "▶ " } else { "" };
+                    tiles = tiles.child(
+                        div()
+                            .max_w(px(PROOF_THUMB * 2.0))
+                            .text_xs()
+                            .text_color(hx.tx2)
+                            .child(format!("{mark}{}", p.caption)),
+                    );
+                    continue;
+                };
+                let shown_path = path.display().to_string();
+                let image = gpui::ImageSource::from(path.clone());
+                let open = move |_: &gpui::ClickEvent, _: &mut Window, cx: &mut App| cx.open_with_system(&path);
+                let tile = if p.video {
+                    div()
+                        .id(gpui::SharedString::from(format!("factory-verify-proof-{i}")))
+                        .role(gpui::Role::Link)
+                        .aria_label(format!("Open the video: {}", p.caption))
+                        .max_w(px(PROOF_THUMB * 2.0))
+                        .text_xs()
+                        .text_color(hx.tx1)
+                        .cursor_pointer()
+                        .hover(move |d| d.text_color(accent))
+                        .tooltip(tip(shown_path))
+                        .on_click(open)
+                        .child(format!("▶ {}", p.caption))
+                } else {
+                    div()
+                        .id(gpui::SharedString::from(format!("factory-verify-proof-{i}")))
+                        .role(gpui::Role::Link)
+                        .aria_label(format!("Open the image: {}", p.caption))
+                        .flex()
+                        .flex_col()
+                        .gap_1()
+                        .w(px(PROOF_THUMB))
+                        .cursor_pointer()
+                        .tooltip(tip(shown_path))
+                        .on_click(open)
+                        .child(
+                            div()
+                                .size(px(PROOF_THUMB))
+                                .rounded_md()
+                                .overflow_hidden()
+                                .border_1()
+                                .border_color(hx.border2)
+                                .bg(hx.bg0)
+                                .child(
+                                    gpui::img(image)
+                                        .size_full()
+                                        .object_fit(gpui::ObjectFit::Cover),
+                                ),
+                        )
+                        .child(div().text_xs().text_color(hx.tx1).child(p.caption.clone()))
+                };
+                tiles = tiles.child(tile);
+            }
+            col = col.child(label("Proof")).child(tiles);
+        }
+        if let Some(report) = &v.report {
+            col = col.child(label("Merge risk")).child(record_markdown(report, hx, cx));
+        }
+        if let Some((path, kept)) = &v.skill {
+            let open_path = path.clone();
+            let link = div()
+                .id("factory-verify-skill")
+                .role(gpui::Role::Link)
+                .aria_label("Open the verification skill")
+                .min_w_0()
+                .truncate()
+                .text_xs()
+                .font_family(hx.font_mono)
+                .text_color(hx.tx1)
+                .cursor_pointer()
+                .hover(move |d| d.text_color(accent))
+                .tooltip(tip("Open the verification skill"))
+                .on_click(move |_, _, cx| cx.open_with_system(&open_path))
+                .child(path.display().to_string());
+            let discard = v.key.clone().filter(|_| *kept).map(|key| {
+                fv_button("factory-verify-discard-skill", "Discard skill", false, true, hx)
+                    .tooltip(tip("Move the kept skill aside; the next verify run drafts it again"))
+                    .on_click(cx.listener(move |ws, _, _, cx| {
+                        ws.factory_discard_skill(&key, cx);
+                        ws.sync_verify_record(cx);
+                    }))
+            });
+            col = col.child(label("Skill")).child(
+                div()
+                    .flex()
+                    .items_center()
+                    .gap_2()
+                    .min_w_0()
+                    .child(link)
+                    .child(div().flex_1())
+                    .children(discard),
+            );
+        }
+        if !v.gotchas.is_empty() {
+            col = col.child(label("Gotchas added")).children(
+                v.gotchas
+                    .iter()
+                    .map(|g| div().pl_2().text_xs().text_color(hx.tx1).child(format!("• {g}"))),
+            );
+        }
+        col.into_any_element()
+    }
+
+    /// Read what the chosen run's latest Done verify attempt found into the
+    /// view ([`VerifyRecord`]): its proof checked in the run's worktree, the
+    /// skill looked for, the report's formatted text kept (and its
+    /// selection) while it is unchanged. Nothing for a run whose workflow
+    /// has no verify stage, or that never finished one.
+    pub(super) fn sync_verify_record(&mut self, cx: &mut App) {
+        let Some(view) = &self.factory_view else {
+            return;
+        };
+        let store = skill_store(&self.data_dir);
+        let found = view
+            .chosen
+            .as_deref()
+            .and_then(|id| board_entry(&self.factory_board, id))
+            .and_then(|e| {
+                let bp = self.factory_entry_blueprint(e)?;
+                let stage = bp.verify_stage()?;
+                let index = e.run.attempts.iter().rposition(|a| {
+                    a.stage == stage && matches!(a.result, Some(::factory::StageResult::Done { .. }))
+                })?;
+                let outcome = run_verify_outcome(&e.run, bp)?;
+                let worktree = self.factory_run_cwd(&e.run.id).or_else(|| {
+                    let task = self.task_store.get(&e.task_id)?;
+                    Some(task.members.first()?.path.clone())
+                });
+                let key = self
+                    .data
+                    .repos
+                    .iter()
+                    .find(|r| r.name == e.repo)
+                    .map(|r| ::factory::repo_key(&r.repo_root));
+                let runs: Vec<&::factory::Run> = self
+                    .factory_board
+                    .iter()
+                    .filter(|o| o.task_id == e.task_id)
+                    .map(|o| &o.run)
+                    .collect();
+                let current = proof_is_current(&runs, &e.run, index, stage);
+                let proof = worktree
+                    .as_deref()
+                    .map(|w| shown_proof(w, &outcome, current))
+                    .unwrap_or_default();
+                let skill = worktree
+                    .as_deref()
+                    .and_then(|w| record_skill(w, &store, key.as_deref()));
+                Some((
+                    e.run.id.clone(),
+                    index,
+                    outcome.risk_report.trim().to_string(),
+                    proof,
+                    skill,
+                    key,
+                    gotchas_added(&e.run.attempts[index]),
+                ))
+            });
+        let Some((run_id, index, report, proof, skill, key, gotchas)) = found else {
+            if let Some(view) = self.factory_view.as_mut() {
+                view.verify = None;
+            }
+            return;
+        };
+        let kept = self
+            .factory_view
+            .as_ref()
+            .and_then(|v| v.verify.as_ref())
+            .filter(|v| v.run_id == run_id && v.index == index)
+            .and_then(|v| v.report.clone());
+        let report = (!report.is_empty()).then(|| match kept {
+            Some(markdown) => {
+                refresh_markdown(&markdown, &report, cx);
+                markdown
+            }
+            None => new_markdown(&report, cx),
+        });
+        if let Some(view) = self.factory_view.as_mut() {
+            view.verify = Some(VerifyRecord {
+                run_id,
+                index,
+                proof,
+                report,
+                skill,
+                key,
+                gotchas,
+            });
+        }
     }
 
     /// Attempt `index` of run `e`: a line of facts that toggles the rest, a
@@ -772,6 +1017,12 @@ impl HarnessWorkspace {
                         ),
                     ))
             }
+            (_, RowAction::Held) => div()
+                .flex()
+                .flex_col()
+                .gap_1p5()
+                .children(e.run.held.clone().map(|reason| div().text_sm().text_color(hx.tx0).child(reason)))
+                .child(buttons.child(self.render_held_actions(e, "factory-record", hx, cx))),
             (state, RowAction::Retry) => {
                 let failed = matches!(state, RunState::Failed { .. });
                 buttons.child(

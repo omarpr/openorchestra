@@ -497,6 +497,7 @@ mod tests {
             workflow: super::super::factory_board::EntryWorkflow::Missing,
             kept_prompts: HashSet::new(),
             brief_files: HashMap::new(),
+            verify_words: Vec::new(),
         }
     }
 

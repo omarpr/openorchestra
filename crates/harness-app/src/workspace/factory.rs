@@ -64,6 +64,9 @@ pub(crate) struct FactoryState {
     /// Tasks whose worktree a Restack is rebasing, by id: none of their
     /// runs launches meanwhile; each waits in the queue until it is done.
     restacking: std::collections::HashSet<String>,
+    /// Held runs whose PR a **Mark ready** is taking out of draft, by id:
+    /// until it returns, none of their held actions runs again.
+    marking_ready: std::collections::HashSet<String>,
     /// App jobs on a task's worktree that have not returned (a branch being
     /// prepared, a `sync_base`), whatever became of their run: Restack
     /// waits for them.
@@ -169,12 +172,6 @@ struct LiveRun {
     /// `None`, and its source is worked out again when it is needed
     /// ([`rebuilt_source`]).
     skills: Option<::factory::PreparedSkills>,
-    /// What keeping the skill changed after the verify attempt at this
-    /// index finished ([`after_verify`]). Not persisted: the gotchas added
-    /// are also saved on the attempt's outputs ([`record_after_verify`]).
-    // Read by the verify stage's record (milestone 5 task 5).
-    #[allow(dead_code)]
-    skill_change: Option<(usize, ::factory::SkillChange)>,
 }
 
 /// What this session has done towards continuing a run that waits out a
@@ -260,6 +257,7 @@ impl FactoryState {
             parked_on_load,
             draining: false,
             restacking: std::collections::HashSet::new(),
+            marking_ready: std::collections::HashSet::new(),
             worktree_jobs: WorktreeJobs::default(),
             started_at: now.trim().parse().unwrap_or(0),
             awake: false,
@@ -430,7 +428,6 @@ fn adopt_run(
         limit: LimitWait::default(),
         resend: None,
         skills: None,
-        skill_change: None,
     };
     (live, interrupted)
 }
@@ -460,13 +457,12 @@ fn item_live(parent: &LiveRun, run: Run, lease: std::fs::File) -> LiveRun {
         limit: LimitWait::default(),
         resend: None,
         skills: None,
-        skill_change: None,
     }
 }
 
 /// `<data_dir>/factory/repos`: where openOrchestra keeps each repo's
 /// verification skill (`<repo key>/verify/SKILL.md`).
-fn skill_store(data_dir: &Path) -> PathBuf {
+pub(crate) fn skill_store(data_dir: &Path) -> PathBuf {
     data_dir.join("factory").join("repos")
 }
 
@@ -4125,6 +4121,25 @@ fn linked(link: &std::sync::Arc<GitLink>) -> Linked<DeadlineRunner> {
     Linked::new(DeadlineRunner::network_only(), link.clone())
 }
 
+/// Off the UI thread: take PR `url` out of draft with gh in `cwd`, whose
+/// git link must be the one `repo_root` expects ([`linked`]'s runner). The
+/// error is the note to show.
+fn mark_pr_ready(repo_root: Option<&Path>, cwd: &Path, url: &str) -> Result<(), String> {
+    let link = expect_link(repo_root, cwd)?;
+    link.guard(|| {
+        let runner = linked(&link);
+        let net = runner.inner().clone();
+        let _ = net.timed_out();
+        let forge = GhCli::with_runner(runner);
+        if let Some(note) = net.timed_out_note("checking the GitHub CLI") {
+            return Err(note);
+        }
+        forge
+            .mark_ready(cwd, url)
+            .map_err(|e| net.timed_out_note("marking the PR ready").unwrap_or_else(|| forge_error_text(&e)))
+    })
+}
+
 /// [`GitLink::expect`] for a job's background thread, shared by its runners.
 fn expect_link(repo_root: Option<&Path>, cwd: &Path) -> Result<std::sync::Arc<GitLink>, String> {
     GitLink::expect(repo_root, cwd).map(std::sync::Arc::new)
@@ -4566,6 +4581,170 @@ fn hold_plan(
     None
 }
 
+/// The note a held run's handoff records when you take its PR out of draft.
+pub(crate) const MARKED_READY_NOTE: &str = "marked ready by you";
+
+/// A held item's **Retry** tooltip while another run of its idea builds
+/// (the manual Push refusal's wording, ruling R14, for Retry).
+pub(crate) const HELD_RETRY_TIP: &str = "A run of this idea is building; Retry once it stops";
+
+/// Why held run `run`'s **Retry** waits: it is an item, and another item of
+/// its idea among `runs` is building (running, queued, awaiting approval,
+/// waiting on you or on a usage limit), so verifying again would switch
+/// the shared worktree under it. A failed, stopped or held-back item is not
+/// building. `None` when it may retry.
+pub(crate) fn held_retry_blocked(runs: &[&Run], run: &Run) -> Option<&'static str> {
+    let idea = run.parent.as_deref()?;
+    runs.iter()
+        .any(|r| {
+            r.id != run.id
+                && r.parent.as_deref() == Some(idea)
+                && matches!(
+                    r.state,
+                    RunState::Running { .. }
+                        | RunState::Queued { .. }
+                        | RunState::AwaitingApproval { .. }
+                        | RunState::NeedsYou { .. }
+                        | RunState::Limited { .. }
+                )
+        })
+        .then_some(HELD_RETRY_TIP)
+}
+
+/// **Mark ready** took held run `run`'s PR out of draft: the app stage that
+/// recorded the PR (its handoff) now records it `ready`, with
+/// [`MARKED_READY_NOTE`], and the hold is cleared. `false`, changing
+/// nothing, unless `run` is completed and held.
+pub(crate) fn mark_held_ready(run: &mut Run, bp: &Blueprint) -> bool {
+    if run.state != RunState::Completed || run.held.is_none() {
+        return false;
+    }
+    let recorded = run
+        .attempts
+        .iter_mut()
+        .rev()
+        .filter(|a| bp.stage(&a.stage).is_some_and(|s| bp.is_foreman(s)))
+        .find_map(|a| match &mut a.result {
+            Some(::factory::StageResult::Done { outputs, .. }) if outputs.contains_key("pr") => Some(outputs),
+            _ => None,
+        });
+    if let Some(outputs) = recorded {
+        outputs.insert("pr".to_string(), serde_json::json!("ready"));
+        outputs.insert("note".to_string(), serde_json::json!(MARKED_READY_NOTE));
+    }
+    run.release_hold();
+    true
+}
+
+/// A proof file as the verify stage's record shows it: its caption, the
+/// file in the worktree when it may be shown and opened (`None` for one
+/// that is gone, or one a later verify may have replaced), and whether it
+/// is a video (shown by its caption, with no thumbnail).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct ShownProof {
+    pub(crate) caption: String,
+    pub(crate) path: Option<PathBuf>,
+    pub(crate) video: bool,
+}
+
+/// The proof files of `outcome` in worktree `cwd` that the record shows, in
+/// the order listed: those that pass [`checked_proof`] (inside
+/// `.harness/proof/`, an image or video) with their file, so a click never
+/// opens anything else an agent listed, and those whose file is gone (a
+/// later verify in the worktree cleared the folder) by their caption alone.
+/// `current`: no later verify ran in the worktree, so its files are this
+/// verify's; otherwise every one shows by its caption alone.
+pub(crate) fn shown_proof(cwd: &Path, outcome: &::factory::VerifyOutcome, current: bool) -> Vec<ShownProof> {
+    let (items, rejected) = checked_proof(cwd, outcome);
+    let is_video = |path: &Path| {
+        path.extension()
+            .is_some_and(|e| VIDEO_EXTENSIONS.contains(&e.to_string_lossy().to_ascii_lowercase().as_str()))
+    };
+    let mut shown = Vec::new();
+    for proof in &outcome.proof {
+        let listed = one_line(proof.path.trim());
+        // Each path once, whether its file is there or gone.
+        if shown.iter().any(|s: &(String, ShownProof)| s.0 == listed) {
+            continue;
+        }
+        if let Some(item) = items.iter().find(|i| i.listed == listed) {
+            shown.push((
+                listed,
+                ShownProof {
+                    caption: item.caption.clone(),
+                    path: current.then(|| cwd.join(&item.file.path)),
+                    video: is_video(&item.file.path),
+                },
+            ));
+        } else if rejected.iter().any(|(l, why)| *l == listed && why == "missing") {
+            let caption = capped(one_line(proof.caption.trim()).trim(), MAX_CAPTION);
+            shown.push((
+                listed.clone(),
+                ShownProof {
+                    caption: if caption.is_empty() { listed.clone() } else { caption },
+                    path: None,
+                    video: is_video(Path::new(&listed)),
+                },
+            ));
+        }
+    }
+    shown.into_iter().map(|(_, p)| p).collect()
+}
+
+/// Whether verify attempt `index` of `run` was the last verify to start in
+/// its worktree: no verify attempt (stage `stage`) of `runs` (its task's)
+/// started after it, so the files in `.harness/proof/` are still its own.
+/// Stamps that do not read count as later.
+pub(crate) fn proof_is_current(runs: &[&Run], run: &Run, index: usize, stage: &str) -> bool {
+    let Some(at) = run.attempts.get(index).and_then(|a| a.started_at.trim().parse::<u64>().ok()) else {
+        return false;
+    };
+    runs.iter().all(|r| {
+        r.attempts.iter().enumerate().all(|(i, a)| {
+            a.stage != stage
+                || (r.id == run.id && i == index)
+                || a.started_at.trim().parse::<u64>().is_ok_and(|t| t <= at && !(r.id == run.id && i > index))
+        })
+    })
+}
+
+/// The verification skill a verify record links to: the repo's own in
+/// worktree `cwd`, else the one kept for repo `key` in `store`, with
+/// whether it is that kept one (which **Discard skill** applies to).
+/// `None` when there is neither (no run has saved one yet).
+pub(crate) fn record_skill(cwd: &Path, store: &Path, key: Option<&str>) -> Option<(PathBuf, bool)> {
+    if let Some(path) = ::factory::repo_skill(cwd) {
+        return Some((path, false));
+    }
+    ::factory::kept_skill(store, key?).map(|kept| (kept.path, true))
+}
+
+/// The gotchas the app added to the kept skill after verify `attempt`
+/// finished: its `gotchas_added` output ([`record_after_verify`]), a JSON
+/// list, or text holding one. Empty when it has none.
+pub(crate) fn gotchas_added(attempt: &::factory::StageAttempt) -> Vec<String> {
+    let Some(::factory::StageResult::Done { outputs, .. }) = &attempt.result else {
+        return Vec::new();
+    };
+    let list = match outputs.get("gotchas_added") {
+        Some(serde_json::Value::Array(list)) => list.clone(),
+        Some(serde_json::Value::String(text)) => serde_json::from_str(text).unwrap_or_default(),
+        _ => Vec::new(),
+    };
+    list.iter()
+        .filter_map(|g| g.as_str())
+        .map(str::trim)
+        .filter(|g| !g.is_empty())
+        .map(str::to_string)
+        .collect()
+}
+
+/// `<data_dir>/factory/deleted`: where a discarded kept skill goes, to be
+/// restored by hand.
+pub(crate) fn skill_deleted_dir(data_dir: &Path) -> PathBuf {
+    data_dir.join("factory").join("deleted")
+}
+
 /// Whether `run` is running a `watch_ci` stage of `bp`.
 fn watching_ci(run: &Run, bp: &Blueprint) -> bool {
     match &run.state {
@@ -4747,7 +4926,6 @@ impl HarnessWorkspace {
                 limit: LimitWait::default(),
                 resend: None,
                 skills: None,
-                skill_change: None,
             },
         );
         // New Task starts on this workflow next time.
@@ -4801,6 +4979,11 @@ impl HarnessWorkspace {
     /// The runs this instance has loaded, by id.
     pub(crate) fn factory_loaded_run_ids(&self) -> std::collections::HashSet<String> {
         self.factory.runs.keys().cloned().collect()
+    }
+
+    /// The worktree run `run_id` works in, when this instance has loaded it.
+    pub(crate) fn factory_run_cwd(&self, run_id: &str) -> Option<PathBuf> {
+        self.factory.runs.get(run_id).map(|l| l.cwd.clone())
     }
 
     /// The worktree each run this instance has loaded works in, by run id.
@@ -5385,7 +5568,6 @@ impl HarnessWorkspace {
                 match done {
                     Ok(done) => {
                         record_after_verify(&mut live.run, index, &done);
-                        live.skill_change = Some((index, done.skill));
                         ws.save_factory_run(&run_id, cx);
                         if due {
                             ws.apply_factory_step(&run_id, step, window, cx);
@@ -6639,23 +6821,7 @@ impl HarnessWorkspace {
                 cx.spawn_in(window, async move |view, cx| {
                     let ready_url = url.clone();
                     let result = cx
-                        .background_spawn(async move {
-                            let link = expect_link(link_root.as_deref(), &cwd)?;
-                            link.guard(|| {
-                                let runner = linked(&link);
-                                let net = runner.inner().clone();
-                                let _ = net.timed_out();
-                                let forge = GhCli::with_runner(runner);
-                                if let Some(note) = net.timed_out_note("checking the GitHub CLI") {
-                                    return Err(note);
-                                }
-                                forge
-                                    .mark_ready(&cwd, &ready_url)
-                                    .map_err(|e| {
-                                        net.timed_out_note("marking the PR ready").unwrap_or_else(|| forge_error_text(&e))
-                                    })
-                            })
-                        })
+                        .background_spawn(async move { mark_pr_ready(link_root.as_deref(), &cwd, &ready_url) })
                         .await;
                     view.update_in(cx, |ws, window, cx| {
                         if result.is_ok()
@@ -6709,6 +6875,172 @@ impl HarnessWorkspace {
         self.set_note(format!("‘{task}’: {reason}; the PR stays a draft: {url}"));
         cx.notify();
         self.factory_drain_queue(window, cx);
+    }
+
+    /// A held run's **Mark ready**: off the UI thread, take its PR out of
+    /// draft with gh; then its handoff records it ready, noting it was you
+    /// ([`mark_held_ready`]), and the hold is cleared. A failure leaves the
+    /// run held, with the note why.
+    pub(crate) fn factory_mark_held_ready(&mut self, run_id: &str, window: &mut Window, cx: &mut Context<Self>) {
+        if self.factory_marking_ready(run_id) || !self.factory_actionable(run_id, cx) {
+            return;
+        }
+        let task = self.factory_task(run_id).map(|(n, _)| n).unwrap_or_default();
+        let Some(live) = self
+            .factory
+            .runs
+            .get(run_id)
+            .filter(|l| l.held() && l.run.state == RunState::Completed && l.run.held.is_some())
+        else {
+            return;
+        };
+        let Some(url) = factory_board::pr_url(Some(&live.blueprint), &live.run) else {
+            self.set_error_note(format!("‘{task}’: the run recorded no PR to mark ready"));
+            cx.notify();
+            return;
+        };
+        let cwd = live.cwd.clone();
+        let repo_root = self.factory_repo_root(run_id);
+        let link_root = repo_root.clone();
+        let run_id = run_id.to_string();
+        // Until gh returns, Mark ready, Dismiss and Retry wait (and show so).
+        self.factory.marking_ready.insert(run_id.clone());
+        cx.notify();
+        cx.spawn_in(window, async move |view, cx| {
+            let ready_url = url.clone();
+            let result = cx
+                .background_spawn(async move { mark_pr_ready(link_root.as_deref(), &cwd, &ready_url) })
+                .await;
+            view.update_in(cx, |ws, _, cx| {
+                ws.factory.marking_ready.remove(&run_id);
+                match result {
+                    Ok(()) => {
+                        if let Some(root) = &repo_root {
+                            ws.refresh_forge_repo(root);
+                        }
+                        let marked = ws
+                            .factory
+                            .runs
+                            .get_mut(&run_id)
+                            .filter(|l| l.held())
+                            .is_some_and(|l| mark_held_ready(&mut l.run, &l.blueprint));
+                        if marked {
+                            ws.save_factory_run(&run_id, cx);
+                            ws.set_note(format!("‘{task}’: PR {MARKED_READY_NOTE}: {url}"));
+                        } else {
+                            ws.set_note(format!(
+                                "‘{task}’: the PR was marked ready, but the run had moved on and was left as it is: {url}"
+                            ));
+                        }
+                    }
+                    Err(note) => ws.set_error_note(format!("‘{task}’: could not mark the PR ready: {note}")),
+                }
+                cx.notify();
+            })
+            .ok();
+        })
+        .detach();
+    }
+
+    /// A held run's **Dismiss**: the hold is cleared and its PR stays the
+    /// draft it is.
+    pub(crate) fn factory_dismiss_held(&mut self, run_id: &str, cx: &mut Context<Self>) {
+        if self.factory_marking_ready(run_id) || !self.factory_actionable(run_id, cx) {
+            return;
+        }
+        let Some(live) = self
+            .factory
+            .runs
+            .get_mut(run_id)
+            .filter(|l| l.held() && l.run.held.is_some())
+        else {
+            return;
+        };
+        live.run.release_hold();
+        self.save_factory_run(run_id, cx);
+        cx.notify();
+    }
+
+    /// Whether a **Mark ready** of held run `run_id` has not returned yet:
+    /// its held actions wait for it.
+    pub(crate) fn factory_marking_ready(&self, run_id: &str) -> bool {
+        self.factory.marking_ready.contains(run_id)
+    }
+
+    /// The verify record's **Discard skill**: move the skill kept for repo
+    /// `key` aside ([`::factory::discard_skill`]), so the next verify run
+    /// drafts it again.
+    pub(crate) fn factory_discard_skill(&mut self, key: &str, cx: &mut Context<Self>) {
+        let deleted = skill_deleted_dir(&self.data_dir);
+        match ::factory::discard_skill(&skill_store(&self.data_dir), key, &deleted) {
+            Ok(()) => self.set_note(format!(
+                "The kept verification skill was moved to {}; the next verify run drafts it again.",
+                deleted.display()
+            )),
+            Err(e) => self.set_error_note(format!("Could not discard the verification skill: {e}")),
+        }
+        cx.notify();
+    }
+
+    /// Why held run `run`'s **Retry** waits ([`held_retry_blocked`]), over
+    /// its task's runs: those loaded here as they are now, the rest as the
+    /// board read them.
+    pub(crate) fn factory_held_retry_blocked(&self, run: &Run) -> Option<&'static str> {
+        let mut runs: Vec<&Run> = self
+            .factory
+            .runs
+            .values()
+            .map(|l| &l.run)
+            .filter(|r| r.task_id == run.task_id)
+            .collect();
+        runs.extend(
+            self.factory_board
+                .iter()
+                .filter(|e| e.task_id == run.task_id && !self.factory.runs.contains_key(&e.run.id))
+                .map(|e| &e.run),
+        );
+        held_retry_blocked(&runs, run)
+    }
+
+    /// A held run's **Retry**: the hold is cleared and its verify stage
+    /// runs again ([`::factory::Run::retry_held`]), through the queue like
+    /// any launch. Refused, with the note why, for an item while another
+    /// run of its idea builds.
+    pub(crate) fn factory_retry_held(&mut self, run_id: &str, window: &mut Window, cx: &mut Context<Self>) {
+        if self.factory_marking_ready(run_id) || !self.factory_actionable(run_id, cx) {
+            return;
+        }
+        // A run a later run replaced is not verified again (no Retry is
+        // offered for it either).
+        let offered = self
+            .factory_board
+            .iter()
+            .find(|e| e.run.id == run_id)
+            .is_some_and(factory_board::held_retry_offered);
+        if !offered {
+            return;
+        }
+        let blocked = self
+            .factory
+            .runs
+            .get(run_id)
+            .and_then(|l| self.factory_held_retry_blocked(&l.run));
+        if let Some(why) = blocked {
+            let task = self.factory_task(run_id).map(|(n, _)| n).unwrap_or_default();
+            self.set_error_note(format!("‘{task}’: {why}"));
+            cx.notify();
+            return;
+        }
+        let now = super::now_stamp();
+        let Some(live) = self.factory.runs.get_mut(run_id).filter(|l| l.held()) else {
+            return;
+        };
+        let step = live.run.retry_held(&live.blueprint, &now);
+        if step == Step::Park {
+            return;
+        }
+        self.save_factory_run(run_id, cx);
+        self.apply_factory_step(run_id, step, window, cx);
     }
 
     /// An `open_pr` stage: push the task's branch and open a draft PR, or
@@ -10616,7 +10948,6 @@ mod tests {
             limit: LimitWait::default(),
             resend: None,
             skills: None,
-            skill_change: None,
         }
     }
 
@@ -14983,5 +15314,238 @@ mod tests {
             CHAIN_PUSH_NOTE,
             "the factory pushes this task's branches while it builds its stack"
         );
+    }
+
+    /// A held Request to PR run at `PR #212`, rated high with its proof
+    /// attached.
+    fn held_run() -> Run {
+        use crate::workspace::factory_board::tests::{UI_WORKS, verified_run};
+        let mut verify = UI_WORKS.to_vec();
+        verify.push(("risk", "high"));
+        let mut r = verified_run(&verify, &[("attached", "1"), ("note", ::factory::HOLD_RISK_HIGH)]);
+        r.held = Some(::factory::HOLD_RISK_HIGH.into());
+        r
+    }
+
+    fn handoff_output(r: &Run, key: &str) -> Option<serde_json::Value> {
+        match &r.attempts.last()?.result {
+            Some(::factory::StageResult::Done { outputs, .. }) => outputs.get(key).cloned(),
+            _ => None,
+        }
+    }
+
+    #[test]
+    fn mark_ready_releases_the_hold() {
+        let bp = Blueprint::builtin();
+        let mut r = held_run();
+        assert!(mark_held_ready(&mut r, &bp));
+        assert_eq!(r.held, None);
+        assert_eq!(r.state, RunState::Completed);
+        assert_eq!(handoff_output(&r, "pr"), Some(serde_json::json!("ready")));
+        assert_eq!(handoff_output(&r, "note"), Some(serde_json::json!("marked ready by you")));
+        assert_eq!(
+            crate::workspace::factory_board::tests::full_line(&bp, &r),
+            "PR #212 ready · risk high · proof ✓"
+        );
+        assert_eq!(factory_board::group_of(&r), factory_board::Group::Done);
+        // Not held (any more): nothing changes.
+        let before = r.clone();
+        assert!(!mark_held_ready(&mut r, &bp));
+        assert_eq!(r, before);
+    }
+
+    #[test]
+    fn dismiss_keeps_the_draft() {
+        let bp = Blueprint::builtin();
+        let mut r = held_run();
+        r.release_hold();
+        assert_eq!(r.held, None);
+        assert_eq!(handoff_output(&r, "pr"), Some(serde_json::json!("draft")));
+        assert_eq!(
+            crate::workspace::factory_board::tests::full_line(&bp, &r),
+            "PR #212 draft · risk high · proof ✓"
+        );
+        assert_eq!(factory_board::group_of(&r), factory_board::Group::Done);
+    }
+
+    #[test]
+    fn retry_on_a_held_item_waits_for_the_chain() {
+        let bp = Blueprint::builtin();
+        let mut one = held_run();
+        (one.id, one.parent, one.item) = ("one".into(), Some("idea".into()), Some(1));
+        let mut two = crate::workspace::factory_board::tests::run("two", "1", RunState::Completed);
+        (two.parent, two.item) = (Some("idea".into()), Some(2));
+        let blocked = |two: &Run| held_retry_blocked(&[&one, two], &one);
+        let building = [
+            RunState::Running { stage: "implement".into() },
+            RunState::Queued { since: "1".into() },
+            RunState::AwaitingApproval { stage: "spec".into() },
+            RunState::NeedsYou { stage: "implement".into(), question: "q".into() },
+            RunState::Limited { stage: "implement".into(), agent: "claude".into(), until: "x".into() },
+        ];
+        for state in building {
+            two.state = state.clone();
+            assert_eq!(blocked(&two), Some(HELD_RETRY_TIP), "{state:?}");
+        }
+        assert_eq!(HELD_RETRY_TIP, "A run of this idea is building; Retry once it stops");
+        // Done, failed or held back: nothing builds.
+        for state in [
+            RunState::Completed,
+            RunState::Failed { stage: "implement".into(), reason: "x".into() },
+            RunState::Held { on: 1 },
+        ] {
+            two.state = state.clone();
+            assert_eq!(blocked(&two), None, "{state:?}");
+        }
+        // Another idea's item building, or a run that is no item: no wait.
+        two.state = RunState::Running { stage: "implement".into() };
+        two.parent = Some("other".into());
+        assert_eq!(blocked(&two), None);
+        let mut lone = held_run();
+        lone.id = "lone".into();
+        assert_eq!(held_retry_blocked(&[&lone, &two], &lone), None);
+        // Once it may: the hold is cleared and verify runs again.
+        let step = one.retry_held(&bp, "9");
+        assert_eq!(step, Step::Start { stage: "verify".into(), attempt: 2 });
+        assert_eq!(one.held, None);
+        assert_eq!(one.state, RunState::Running { stage: "verify".into() });
+    }
+
+    #[test]
+    fn a_ready_pr_run_reads_proof_from_create_pr_and_marks_the_handoff() {
+        use crate::workspace::factory_board::tests::{UI_WORKS, attempt, done, full_line, run};
+        let bp = ready_pr();
+        let url = "https://github.com/o/r/pull/212";
+        let mut verify = UI_WORKS.to_vec();
+        verify.push(("risk", "high"));
+        let held = |attached: &str| {
+            let mut r = run("r", "1", RunState::Completed);
+            r.attempts.push(attempt("verify", "1", done("sync_base", &verify)));
+            r.attempts.push(attempt("sync_base", "2", done("create_pr", &[])));
+            r.attempts.push(attempt(
+                "create_pr",
+                "3",
+                done("monitor_ci", &[("pr_url", url), ("pr", "draft"), ("attached", attached)]),
+            ));
+            r.attempts.push(attempt("monitor_ci", "4", done("handoff", &[("ci", "pass")])));
+            r.attempts.push(attempt(
+                "handoff",
+                "5",
+                done("end", &[("pr_url", url), ("pr", "draft"), ("note", ::factory::HOLD_RISK_HIGH)]),
+            ));
+            r.held = Some(::factory::HOLD_RISK_HIGH.into());
+            r
+        };
+        // The handoff records no `attached`: create_pr's count is read.
+        assert_eq!(full_line(&bp, &held("2")), "Merge risk high · risk high · proof ✓");
+        assert_eq!(full_line(&bp, &held("0")), "Merge risk high · risk high · no proof");
+        // Mark ready rewrites the handoff's record, not create_pr's.
+        let mut r = held("2");
+        assert!(mark_held_ready(&mut r, &bp));
+        let output = |i: usize, key: &str| match &r.attempts[i].result {
+            Some(::factory::StageResult::Done { outputs, .. }) => outputs.get(key).cloned(),
+            _ => None,
+        };
+        assert_eq!(output(4, "pr"), Some(serde_json::json!("ready")));
+        assert_eq!(output(4, "note"), Some(serde_json::json!(MARKED_READY_NOTE)));
+        assert_eq!(output(2, "pr"), Some(serde_json::json!("draft")));
+        assert_eq!(output(2, "note"), None);
+        assert_eq!(full_line(&bp, &r), "PR #212 ready · risk high · proof ✓");
+    }
+
+    #[test]
+    fn proof_is_current_until_a_later_verify_starts() {
+        use crate::workspace::factory_board::tests::{attempt, run};
+        let mut one = run("one", "1", RunState::Completed);
+        one.attempts.push(attempt("implement", "100", None));
+        one.attempts.push(attempt("verify", "200", None));
+        one.attempts.push(attempt("handoff", "300", None));
+        let mut two = run("two", "1", RunState::Running { stage: "implement".into() });
+        two.attempts.push(attempt("implement", "400", None));
+        assert!(proof_is_current(&[&one, &two], &one, 1, "verify"));
+        // Item 2's verify started later: its files may be in the folder.
+        two.attempts.push(attempt("verify", "500", None));
+        assert!(!proof_is_current(&[&one, &two], &one, 1, "verify"));
+        // An earlier verify elsewhere doesn't count.
+        two.attempts[1].started_at = "150".into();
+        assert!(proof_is_current(&[&one, &two], &one, 1, "verify"));
+        // A later verify attempt of the same run (a Retry) does.
+        one.attempts.push(attempt("verify", "600", None));
+        assert!(!proof_is_current(&[&one, &two], &one, 1, "verify"));
+        one.attempts.pop();
+        // A stamp that does not read counts as later.
+        two.attempts[1].started_at = "soon".into();
+        assert!(!proof_is_current(&[&one, &two], &one, 1, "verify"));
+    }
+
+    #[test]
+    fn the_verify_record_reads_its_proof_skill_and_gotchas() {
+        let wt = tempfile::tempdir().unwrap();
+        let proof = wt.path().join(".harness").join("proof");
+        std::fs::create_dir_all(&proof).unwrap();
+        std::fs::write(proof.join("a.png"), b"png").unwrap();
+        std::fs::write(proof.join("b.mp4"), b"mp4").unwrap();
+        std::fs::write(wt.path().join("x.command"), b"sh").unwrap();
+        let mut outputs = BTreeMap::new();
+        outputs.insert(
+            "proof".to_string(),
+            serde_json::json!([
+                {"path": ".harness/proof/a.png", "caption": "The toolbar"},
+                {"path": ".harness/proof/b.mp4", "caption": "A click"},
+                {"path": "x.command", "caption": "not proof"},
+                {"path": ".harness/proof/gone.png", "caption": "Gone"},
+                {"path": ".harness/proof/gone.png", "caption": "Gone again"},
+            ]),
+        );
+        let outcome = ::factory::verify_outcome(&outputs);
+        let names = |current: bool| -> Vec<(String, bool, bool)> {
+            shown_proof(wt.path(), &outcome, current)
+                .iter()
+                .map(|p| (p.caption.clone(), p.video, p.path.as_ref().is_some_and(|f| f.is_file())))
+                .collect()
+        };
+        let gone = ("Gone".to_string(), false, false);
+        assert_eq!(
+            names(true),
+            [("The toolbar".to_string(), false, true), ("A click".to_string(), true, true), gone.clone()]
+        );
+        // A later verify may have replaced the files: captions alone.
+        assert_eq!(
+            names(false),
+            [("The toolbar".to_string(), false, false), ("A click".to_string(), true, false), gone.clone()]
+        );
+        // A later verify cleared the folder: the gone file keeps its caption.
+        std::fs::remove_file(proof.join("a.png")).unwrap();
+        assert_eq!(
+            names(true),
+            [("The toolbar".to_string(), false, false), ("A click".to_string(), true, true), gone]
+        );
+        // The skill: none yet; the kept one; the repo's own first.
+        let store = tempfile::tempdir().unwrap();
+        assert_eq!(record_skill(wt.path(), store.path(), Some("k")), None);
+        let kept = store.path().join("k").join("verify").join("SKILL.md");
+        std::fs::create_dir_all(kept.parent().unwrap()).unwrap();
+        std::fs::write(&kept, "# skill").unwrap();
+        assert_eq!(record_skill(wt.path(), store.path(), Some("k")), Some((kept, true)));
+        assert_eq!(record_skill(wt.path(), store.path(), None), None);
+        let own = wt.path().join(".claude").join("skills").join("verification").join("SKILL.md");
+        std::fs::create_dir_all(own.parent().unwrap()).unwrap();
+        std::fs::write(&own, "# own").unwrap();
+        assert_eq!(record_skill(wt.path(), store.path(), Some("k")), Some((own, false)));
+        // The gotchas the app added, as a list or as text holding one.
+        let mut a = crate::workspace::factory_board::tests::attempt(
+            "verify",
+            "1",
+            Some(::factory::StageResult::Done {
+                next: None,
+                outputs: [("gotchas_added".to_string(), serde_json::json!(["Run npm i first", " "]))].into(),
+            }),
+        );
+        assert_eq!(gotchas_added(&a), ["Run npm i first"]);
+        a.result = crate::workspace::factory_board::tests::done("x", &[("gotchas_added", r#"["Port 5173"]"#)]);
+        assert_eq!(gotchas_added(&a), ["Port 5173"]);
+        a.result = None;
+        assert!(gotchas_added(&a).is_empty());
+        assert_eq!(skill_deleted_dir(Path::new("d")), Path::new("d").join("factory").join("deleted"));
     }
 }
