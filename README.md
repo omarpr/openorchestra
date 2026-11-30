@@ -18,7 +18,7 @@ openOrchestra is a native macOS app, with Windows in beta. Give its **software
 factory** a request and it takes it through spec, implementation, review by a
 second agent and a check of the change in your running app. You get back a
 draft pull request with screenshots and a merge-risk rating. You can also run
-Claude Code, Codex, OpenCode, pi and other coding agents yourself in parallel
+Claude Code, Codex, OpenCode, pi, Grok and other coding agents yourself in parallel
 Git worktrees, then review their changes in an embedded Zed editor. Everything
 runs on your machine: there's no openOrchestra account and no telemetry.
 
