@@ -3344,10 +3344,17 @@ const GIT_JOB_HARDENING: &[(&str, &str)] = &[
 /// rebase's own) has it too; and an empty `GIT_ASKPASS`, which git reads
 /// as no askpass at all, before `core.askPass` or `SSH_ASKPASS`.
 fn harden_git(cmd: &mut std::process::Command) {
-    let first: usize = std::env::var("GIT_CONFIG_COUNT")
-        .ok()
-        .and_then(|n| n.parse().ok())
-        .unwrap_or(0);
+    // The count the command will see: its own setting (or removal), else
+    // what it inherits from this process.
+    let own = cmd
+        .get_envs()
+        .find(|(key, _)| *key == "GIT_CONFIG_COUNT")
+        .map(|(_, value)| value.map(|v| v.to_string_lossy().into_owned()));
+    let count = match own {
+        Some(value) => value,
+        None => std::env::var("GIT_CONFIG_COUNT").ok(),
+    };
+    let first: usize = count.and_then(|n| n.parse().ok()).unwrap_or(0);
     for (i, (key, value)) in GIT_JOB_HARDENING.iter().enumerate() {
         cmd.env(format!("GIT_CONFIG_KEY_{}", first + i), key);
         cmd.env(format!("GIT_CONFIG_VALUE_{}", first + i), value);
@@ -14482,20 +14489,27 @@ mod tests {
     #[cfg(unix)]
     #[test]
     fn a_hardened_jobs_gh_passes_the_hardening_to_its_git() {
-        let echo_count = |_: &str, _: &[&str]| {
-            let mut cmd = std::process::Command::new("sh");
-            cmd.args(["-c", "printf '%s|%s' \"$GIT_CONFIG_KEY_0\" \"${GIT_ASKPASS-unset}\""]);
-            cmd.env_remove("GIT_CONFIG_COUNT").env_remove("GIT_CONFIG_KEY_0").env_remove("GIT_ASKPASS");
-            cmd
+        // The stand-in for gh prints the entry the hardening appended (at
+        // the count it inherited), the count, and GIT_ASKPASS.
+        let script = "n=$((${GIT_CONFIG_COUNT:-3} - 3)); eval \"k=\\${GIT_CONFIG_KEY_$n-}\"; printf '%s|%s|%s' \"$k\" \"${GIT_CONFIG_COUNT-unset}\" \"${GIT_ASKPASS-unset}\"";
+        let run = |inherited: Option<&'static str>, hardened: bool| {
+            let make = move |_: &str, _: &[&str]| {
+                let mut cmd = std::process::Command::new("sh");
+                cmd.args(["-c", script]).env_remove("GIT_ASKPASS");
+                match inherited {
+                    // A git config the environment already passes on.
+                    Some(n) => cmd.env("GIT_CONFIG_COUNT", n).env("GIT_CONFIG_KEY_0", "user.name").env("GIT_CONFIG_VALUE_0", "x"),
+                    None => cmd.env_remove("GIT_CONFIG_COUNT"),
+                };
+                cmd
+            };
+            let runner = DeadlineRunner::with_command(Duration::from_secs(5), make).hardened(hardened);
+            worktrees::CommandRunner::run(&runner, None, "gh", &["pr", "create"]).unwrap().stdout
         };
-        let run = |runner: DeadlineRunner| {
-            let out = worktrees::CommandRunner::run(&runner, None, "gh", &["pr", "create"]).unwrap();
-            out.stdout
-        };
-        let hardened = DeadlineRunner::with_command(Duration::from_secs(5), echo_count).hardened(true);
-        assert_eq!(run(hardened), "core.hooksPath|");
-        let guarded = DeadlineRunner::with_command(Duration::from_secs(5), echo_count);
-        assert_eq!(run(guarded), "|unset");
+        assert_eq!(run(None, true), "core.hooksPath|3|");
+        // An inherited entry keeps its place; the hardening goes after it.
+        assert_eq!(run(Some("1"), true), "core.hooksPath|4|");
+        assert_eq!(run(None, false), "|unset|unset");
     }
 
     /// Real git, and a `program` that hangs: `gh`, or a push.
