@@ -147,13 +147,18 @@ fn trust_worktree_with(
         _ => return Ok(true),
     }?;
     if let (true, true, Some(ledger), Some(agent)) = (done, wrote.get(), ledger, ledger_agent(kind)) {
-        let mut granted = read_ledger(ledger);
         let entry = Granted { agent: agent.to_string(), folder: key };
-        if !granted.contains(&entry) {
-            granted.push(entry);
-            if let Err(e) = write_ledger(ledger, &granted) {
-                log::warn!("could not note the pre-trust of {}: {e}", worktree.display());
-            }
+        let noted = read_ledger(ledger)
+            .map_err(|e| format!("could not read {}: {e}", ledger.display()))
+            .and_then(|mut granted| {
+                if granted.contains(&entry) {
+                    return Ok(());
+                }
+                granted.push(entry);
+                write_ledger(ledger, &granted)
+            });
+        if let Err(e) = noted {
+            log::warn!("could not note the pre-trust of {}: {e}", worktree.display());
         }
     }
     Ok(done)
@@ -180,14 +185,24 @@ fn ledger_agent(kind: &AgentKind) -> Option<&'static str> {
     }
 }
 
-/// The ledger's entries; none when it is missing or will not parse.
-fn read_ledger(ledger: &Path) -> Vec<Granted> {
-    match fs::read(ledger) {
-        Ok(bytes) => serde_json::from_slice(&bytes).unwrap_or_else(|e| {
-            log::warn!("{} will not parse ({e}); starting it again", ledger.display());
-            Vec::new()
-        }),
-        Err(_) => Vec::new(),
+/// The ledger's entries; none when it is missing. One that will not parse
+/// is moved aside to `pretrusted.json.corrupt` (so the grants it lists can
+/// still be found) and a new one starts; any other read error is an error,
+/// so the ledger is never overwritten unread.
+fn read_ledger(ledger: &Path) -> io::Result<Vec<Granted>> {
+    let bytes = match fs::read(ledger) {
+        Ok(bytes) => bytes,
+        Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(Vec::new()),
+        Err(e) => return Err(e),
+    };
+    match serde_json::from_slice(&bytes) {
+        Ok(granted) => Ok(granted),
+        Err(e) => {
+            let aside = ledger.with_extension("json.corrupt");
+            log::warn!("{} will not parse ({e}); moved to {}", ledger.display(), aside.display());
+            fs::rename(ledger, &aside)?;
+            Ok(Vec::new())
+        }
     }
 }
 
@@ -232,7 +247,7 @@ fn revoke_where(
     let _one_at_a_time = TRUST_WRITES
         .lock()
         .unwrap_or_else(|poisoned| poisoned.into_inner());
-    let granted = read_ledger(ledger);
+    let granted = read_ledger(ledger).map_err(|e| format!("could not read {}: {e}", ledger.display()))?;
     let mut kept = Vec::new();
     let mut revoked = 0;
     for entry in &granted {
@@ -723,7 +738,7 @@ notifications = true
         }
         // An entry already in place (the owner's own) is not the app's.
         assert_eq!(trust_worktree(&AgentKind::Codex, &homes, Path::new("/elsewhere"), Some(&ledger)), Ok(true));
-        assert_eq!(read_ledger(&ledger).len(), 4);
+        assert_eq!(read_ledger(&ledger).unwrap().len(), 4);
         #[cfg(unix)]
         {
             use std::os::unix::fs::PermissionsExt;
@@ -746,7 +761,7 @@ notifications = true
         assert_eq!(level(&gone), None, "{toml}");
         assert_eq!(level(&kept), Some(Some("trusted".to_string())), "{toml}");
         assert_eq!(level("/elsewhere"), Some(Some("trusted".to_string())), "{toml}");
-        assert_eq!(read_ledger(&ledger).len(), 2);
+        assert_eq!(read_ledger(&ledger).unwrap().len(), 2);
         // Again: nothing left to take back.
         assert_eq!(revoke_where(&homes, &ledger, &gone_folder), Ok(0));
 
@@ -759,7 +774,22 @@ notifications = true
         write(&codex, &text);
         assert_eq!(revoke_where(&homes, &ledger, &|_| true), Ok(2));
         assert!(read(&codex).contains("\"untrusted\""));
-        assert!(read_ledger(&ledger).is_empty());
+        assert!(read_ledger(&ledger).unwrap().is_empty());
+    }
+
+    /// A ledger that won't parse is kept aside, not overwritten: the grants
+    /// it lists can still be found and taken back by hand.
+    #[test]
+    fn a_corrupt_ledger_is_kept_aside() {
+        let home = tempfile::tempdir().unwrap();
+        let homes = AgentHomes::under(home.path());
+        let ledger_dir = tempfile::tempdir().unwrap();
+        let ledger = pretrust_ledger(ledger_dir.path());
+        write(&ledger, "{not json");
+        let (_wt, key) = worktree();
+        assert_eq!(trust_worktree(&AgentKind::Codex, &homes, Path::new(&key), Some(&ledger)), Ok(true));
+        assert_eq!(read(&ledger.with_extension("json.corrupt")), "{not json");
+        assert_eq!(read_ledger(&ledger).unwrap().len(), 1);
     }
 
     #[test]
