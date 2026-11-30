@@ -692,6 +692,26 @@ pub fn compute_agents(
         .collect()
 }
 
+/// How long [`bind_riding_out_spawns`] keeps retrying an address in use.
+const SPAWN_BIND_GRACE: Duration = Duration::from_millis(100);
+
+/// Bind `addr`, retrying briefly while it reads as in use. A child process
+/// spawned anywhere in the app (tmux polls, hooks) holds a copy of every open
+/// socket until its exec closes them, so a listener that was just closed keeps
+/// its port for a fraction of a millisecond after it is dropped. A real holder
+/// still fails, after [`SPAWN_BIND_GRACE`].
+fn bind_riding_out_spawns(addr: SocketAddr) -> io::Result<StdListener> {
+    let deadline = Instant::now() + SPAWN_BIND_GRACE;
+    loop {
+        match StdListener::bind(addr) {
+            Err(e) if e.kind() == io::ErrorKind::AddrInUse && Instant::now() < deadline => {
+                std::thread::sleep(Duration::from_millis(2));
+            }
+            result => return result,
+        }
+    }
+}
+
 pub struct RemoteServer {
     shared: Arc<Shared>,
     rt: Option<tokio::runtime::Runtime>,
@@ -879,7 +899,7 @@ impl RemoteServer {
             return;
         }
         let Some(rt) = &self.rt else { return };
-        let listener = match StdListener::bind((self.bind_ip, self.setup_port)) {
+        let listener = match bind_riding_out_spawns((self.bind_ip, self.setup_port).into()) {
             Ok(l) => l,
             Err(_) => {
                 eprintln!("oo-remote: could not open the phone setup listener");

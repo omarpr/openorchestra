@@ -12,6 +12,10 @@ Unreleased is empty.
 
 ## Unreleased
 
+### Fixed
+
+- Reopening phone setup right after its port was freed no longer reports "another app" using the port.
+
 ## 1.7.0 - 2026-11-30
 
 ### Added
