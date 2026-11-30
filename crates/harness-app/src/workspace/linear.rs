@@ -820,7 +820,8 @@ mod tests {
         let listed = worktrees::worktree_attachment_paths(&[std::path::PathBuf::from("/t/attachments/linear-ENG-123.md")]);
         let request = crate::workspace::factory::factory_request("Execute the ticket ENG-123", &listed);
         assert!(request.contains("## Linear ticket\n"), "{request}");
-        assert!(request.contains(".harness/attachments/linear-ENG-123.md"), "{request}");
+        let copy = worktrees::worktree_attachments_dir().join("linear-ENG-123.md");
+        assert!(request.contains(&*copy.to_string_lossy()), "{request}");
         assert_eq!(
             ticket_ref(&t),
             worktrees::LinearTicketRef { id: "id-ENG-123".into(), identifier: "ENG-123".into(), url: String::new() }
