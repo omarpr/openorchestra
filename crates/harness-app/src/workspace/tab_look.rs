@@ -97,6 +97,19 @@ pub(crate) fn terminal_label(agent: Option<&AgentKind>) -> String {
     }
 }
 
+/// The name a terminal tab shows: [`terminal_label`], or for a factory
+/// stage's agent tab its stored stage title (`Claude · triage`), which the
+/// factory keeps up to date. Any other stored title is the command the tab
+/// started with and is not shown.
+pub(crate) fn terminal_tab_label(agent: Option<&AgentKind>, title: &str) -> String {
+    let label = terminal_label(agent);
+    if agent.is_some() && super::factory_board::is_stage_tab_title(title, &label) {
+        title.to_string()
+    } else {
+        label
+    }
+}
+
 /// A browser tab's name: "Browser · <page title>", else the host, else
 /// plain "Browser".
 pub(crate) fn browser_label(page_title: Option<&str>, host: Option<&str>) -> String {
@@ -116,7 +129,7 @@ pub(crate) fn browser_label(page_title: Option<&str>, host: Option<&str>) -> Str
 /// kept equal to its page's label (`BrowserPane::label`) by the workspace.
 pub(crate) fn tab_label(tab: &Tab) -> String {
     match (&tab.content, &tab.agent) {
-        (TabContent::Terminal(_), agent) => terminal_label(agent.as_ref()),
+        (TabContent::Terminal(_), agent) => terminal_tab_label(agent.as_ref(), &tab.title),
         (TabContent::Editor(_), _) => "Editor".to_string(),
         (TabContent::Diff, _) => "Diff".to_string(),
         (TabContent::Chat(_), _) => "pi chat".to_string(),
@@ -199,6 +212,17 @@ mod tests {
             agent_short_name(&AgentKind::Other("cursor-agent".into())),
             "cursor-agent"
         );
+    }
+
+    #[test]
+    fn a_factory_stage_tab_shows_its_stage_title() {
+        let claude = AgentKind::ClaudeCode;
+        assert_eq!(terminal_tab_label(Some(&claude), "Claude · triage"), "Claude · triage");
+        assert_eq!(terminal_tab_label(Some(&claude), "✓ Claude · spec"), "✓ Claude · spec");
+        // An ordinary agent tab's stored title is its command: not shown.
+        assert_eq!(terminal_tab_label(Some(&claude), "claude"), "Claude");
+        // A stage tab whose agent died is a shell now.
+        assert_eq!(terminal_tab_label(None, "Claude · triage"), "Shell");
     }
 
     #[test]

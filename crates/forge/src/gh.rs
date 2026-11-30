@@ -1,17 +1,26 @@
 //! GitHub backend: shells out to the `gh` CLI and parses its `--json` output.
 
-use std::path::Path;
+use std::path::{Path, PathBuf};
+use std::sync::OnceLock;
 
 use serde::Deserialize;
 
 use crate::runner::{CommandOutput, CommandRunner, SystemRunner};
-use crate::{CheckRun, CheckStatus, CreatePrRequest, Forge, ForgeError, PrInfo, PrState};
+use crate::{
+    Attachment, CheckDetail, CheckRun, CheckStatus, CreatePrRequest, Forge, ForgeError, HeadChecks,
+    PrInfo, PrState, MAX_ATTACHMENTS,
+};
 
 /// `gh`-CLI-backed [`Forge`]. Reuses the user's `gh auth login` — zero auth
 /// work in the harness (§6.3).
 pub struct GhCli<R: CommandRunner = SystemRunner> {
     runner: R,
     available: bool,
+    /// Whether `gh pr create --help` lists `--attach`, read once.
+    attach: OnceLock<bool>,
+    /// Where a PR body is written for gh to read (`--body-file`), relative
+    /// to the repo folder of the call; `None` passes it as `--body`.
+    body_file: Option<PathBuf>,
 }
 
 impl GhCli<SystemRunner> {
@@ -37,7 +46,23 @@ impl<R: CommandRunner> GhCli<R> {
             runner.run(None, "gh", &["--version"]),
             Ok(ref out) if out.success()
         );
-        GhCli { runner, available }
+        GhCli {
+            runner,
+            available,
+            attach: OnceLock::new(),
+            body_file: None,
+        }
+    }
+
+    /// Hand each PR body to gh as a file (`--body-file <path>`) instead of
+    /// on its command line, which has a length limit on Windows: written at
+    /// `path` (relative to the repo folder of the call, its folder made if
+    /// missing) just before gh runs, and removed once it returns. gh reads
+    /// the paths the body references relative to the file's folder, falling
+    /// back to the repo folder.
+    pub fn with_body_file(mut self, path: impl Into<PathBuf>) -> Self {
+        self.body_file = Some(path.into());
+        self
     }
 
     /// The injected runner (tests assert on the exact argv it received).
@@ -53,6 +78,79 @@ impl<R: CommandRunner> GhCli<R> {
         }
     }
 
+    /// The pull request at `url`, read by number (`gh pr view`), or `None`
+    /// when gh fails or prints something unexpected.
+    fn pr_by_url(&self, repo_dir: &Path, url: &str) -> Option<PrInfo> {
+        let out = self
+            .run_gh(
+                repo_dir,
+                &[
+                    "pr",
+                    "view",
+                    "--json",
+                    "number,state,isDraft,title,url",
+                    "--",
+                    url,
+                ],
+            )
+            .ok()?;
+        if !out.success() {
+            return None;
+        }
+        let pr: GhPrView = serde_json::from_str(&out.stdout).ok()?;
+        Some(PrInfo {
+            number: pr.number,
+            state: map_pr_state(&pr.state, pr.is_draft).ok()?,
+            title: pr.title,
+            url: pr
+                .url
+                .filter(|u| u.starts_with("https://") || u.starts_with("http://")),
+            attach_failed: Vec::new(),
+        })
+    }
+
+    /// The arguments that hand gh `body`: `--body-file <path>` with the file
+    /// written ([`Self::with_body_file`]; it is removed when the guard
+    /// drops), else `--body <body>`.
+    fn body_args(
+        &self,
+        repo_dir: &Path,
+        body: &str,
+    ) -> Result<(Vec<String>, Option<BodyFile>), ForgeError> {
+        let Some(rel) = &self.body_file else {
+            return Ok((vec!["--body".to_string(), body.to_string()], None));
+        };
+        let path = repo_dir.join(rel);
+        // A file (or a link) left there is removed first, and the body goes
+        // to a new file: never written through a link to somewhere else.
+        let written = path
+            .parent()
+            .map_or(Ok(()), std::fs::create_dir_all)
+            .and_then(|()| match std::fs::remove_file(&path) {
+                Err(e) if e.kind() != std::io::ErrorKind::NotFound => Err(e),
+                _ => Ok(()),
+            })
+            .and_then(|()| {
+                std::fs::OpenOptions::new()
+                    .write(true)
+                    .create_new(true)
+                    .open(&path)
+            })
+            .and_then(|mut file| std::io::Write::write_all(&mut file, body.as_bytes()));
+        if let Err(e) = written {
+            return Err(ForgeError::CommandFailed {
+                message: format!("could not write the PR body to {}: {e}", path.display()),
+            });
+        }
+        Ok((
+            vec![
+                "--body-file".to_string(),
+                rel.to_string_lossy().into_owned(),
+            ],
+            Some(BodyFile(path)),
+        ))
+    }
+
     fn run_gh(&self, repo_dir: &Path, args: &[&str]) -> Result<CommandOutput, ForgeError> {
         self.runner
             .run(Some(repo_dir), "gh", args)
@@ -60,6 +158,22 @@ impl<R: CommandRunner> GhCli<R> {
                 message: format!("failed to spawn gh: {e}"),
             })
     }
+}
+
+/// A PR body written for gh to read, removed when dropped.
+struct BodyFile(PathBuf);
+
+impl Drop for BodyFile {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_file(&self.0);
+    }
+}
+
+/// Wire shape of `gh pr view --json body`.
+#[derive(Deserialize)]
+struct GhPrBody {
+    #[serde(default)]
+    body: String,
 }
 
 /// Wire shape of one element of `gh pr list --head <branch> --author @me
@@ -88,6 +202,161 @@ struct GhCheck {
     /// `pass` | `fail` | `pending` | `skipping` | `cancel`
     #[serde(default)]
     bucket: String,
+}
+
+/// Wire shape of `gh pr view --json headRefOid,baseRefName,state,isDraft,mergeable,statusCheckRollup`.
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct GhHeadChecks {
+    #[serde(default)]
+    head_ref_oid: String,
+    #[serde(default)]
+    base_ref_name: String,
+    state: String,
+    #[serde(default)]
+    is_draft: bool,
+    /// `MERGEABLE` | `CONFLICTING` | `UNKNOWN`
+    #[serde(default)]
+    mergeable: Option<String>,
+    #[serde(default)]
+    status_check_rollup: Vec<GhRollupEntry>,
+}
+
+/// One `statusCheckRollup` entry: a `CheckRun` or a `StatusContext`. Fields
+/// of the other kind are simply absent.
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct GhRollupEntry {
+    #[serde(default)]
+    name: String,
+    #[serde(default)]
+    status: String,
+    #[serde(default)]
+    conclusion: String,
+    #[serde(default)]
+    details_url: Option<String>,
+    #[serde(default)]
+    context: String,
+    #[serde(default)]
+    state: String,
+    #[serde(default)]
+    target_url: Option<String>,
+}
+
+/// A COMPLETED CheckRun's conclusion. Anything unknown or empty is a failure:
+/// never Running, which would wait out the whole CI timeout.
+fn map_conclusion(conclusion: &str) -> CheckStatus {
+    match conclusion {
+        "SUCCESS" => CheckStatus::Pass,
+        "SKIPPED" | "NEUTRAL" | "STALE" => CheckStatus::Skipped,
+        _ => CheckStatus::Fail,
+    }
+}
+
+/// A StatusContext's state; `PENDING`/`EXPECTED` are still running.
+fn map_context_state(state: &str) -> CheckStatus {
+    match state {
+        "SUCCESS" => CheckStatus::Pass,
+        "FAILURE" | "ERROR" => CheckStatus::Fail,
+        _ => CheckStatus::Running,
+    }
+}
+
+fn map_rollup_entry(e: &GhRollupEntry) -> CheckDetail {
+    let non_empty = |u: &Option<String>| u.clone().filter(|u| !u.is_empty());
+    if e.context.is_empty() {
+        // A CheckRun still queued or in progress is running whatever its
+        // (empty) conclusion says.
+        let status = if e.status == "COMPLETED" {
+            map_conclusion(&e.conclusion)
+        } else {
+            CheckStatus::Running
+        };
+        CheckDetail {
+            name: e.name.clone(),
+            status,
+            url: non_empty(&e.details_url),
+        }
+    } else {
+        CheckDetail {
+            name: e.context.clone(),
+            status: map_context_state(&e.state),
+            url: non_empty(&e.target_url),
+        }
+    }
+}
+
+/// The pull request URL `gh pr create` prints as its last line, with its
+/// number: only an `http(s)://…/pull/<n>` URL counts.
+fn created_pr_url(stdout: &str) -> Option<(String, u64)> {
+    let line = stdout.lines().map(str::trim).rfind(|l| !l.is_empty())?;
+    if !(line.starts_with("https://") || line.starts_with("http://")) {
+        return None;
+    }
+    let (_, tail) = line.rsplit_once("/pull/")?;
+    let number = tail.parse().ok()?;
+    Some((line.to_string(), number))
+}
+
+/// The `--attach` arguments for `attach`: `<path>#<alt>`, or the bare path
+/// when `alt` is empty, for the first [`MAX_ATTACHMENTS`]. Alt text is put
+/// on one line, without `#` or `,`: how gh splits a value holding them is
+/// not known.
+fn attach_args(attach: &[Attachment]) -> Vec<String> {
+    attach
+        .iter()
+        .take(MAX_ATTACHMENTS)
+        .flat_map(|a| {
+            let alt: String = a
+                .alt
+                .chars()
+                .filter(|c| *c != '#' && *c != ',')
+                .map(|c| if c == '\n' || c == '\r' { ' ' } else { c })
+                .collect();
+            let alt = alt.trim();
+            let path = a.path.to_string_lossy();
+            let value = if alt.is_empty() {
+                path.into_owned()
+            } else {
+                format!("{path}#{alt}")
+            };
+            ["--attach".to_string(), value]
+        })
+        .collect()
+}
+
+/// The attachments past [`MAX_ATTACHMENTS`], which are never sent.
+fn over_the_cap(attach: &[Attachment]) -> Vec<PathBuf> {
+    attach
+        .iter()
+        .skip(MAX_ATTACHMENTS)
+        .map(|a| a.path.clone())
+        .collect()
+}
+
+/// The attachments that did not upload when gh made or updated the PR but
+/// exited non-zero: those of the sent ones whose path or file name gh's
+/// `stderr` names, or all of them when it names none (gh's wording is not
+/// relied on), with every one past the cap.
+fn failed_uploads(attach: &[Attachment], stderr: &str) -> Vec<PathBuf> {
+    let sent = &attach[..attach.len().min(MAX_ATTACHMENTS)];
+    let named: Vec<PathBuf> = sent
+        .iter()
+        .filter(|a| {
+            let path = a.path.to_string_lossy();
+            let name = a.path.file_name().map(|n| n.to_string_lossy());
+            stderr.contains(path.as_ref())
+                || name.is_some_and(|n| !n.is_empty() && stderr.contains(n.as_ref()))
+        })
+        .map(|a| a.path.clone())
+        .collect();
+    let mut failed = if named.is_empty() {
+        sent.iter().map(|a| a.path.clone()).collect()
+    } else {
+        named
+    };
+    failed.extend(over_the_cap(attach));
+    failed
 }
 
 /// gh's stderr when a branch has no PR (`gh pr checks`):
@@ -173,8 +442,8 @@ impl<R: CommandRunner> Forge for GhCli<R> {
             }
             return Err(ForgeError::CommandFailed {
                 message: format!(
-                    "gh pr list exited with {:?}: {}",
-                    out.status,
+                    "gh pr list failed ({}): {}",
+                    os_compat::process::exit_text(out.status),
                     out.stderr.trim()
                 ),
             });
@@ -204,6 +473,7 @@ impl<R: CommandRunner> Forge for GhCli<R> {
                 .url
                 .clone()
                 .filter(|url| url.starts_with("https://") || url.starts_with("http://")),
+            attach_failed: Vec::new(),
         }))
     }
 
@@ -214,44 +484,82 @@ impl<R: CommandRunner> Forge for GhCli<R> {
         // being interpolated, and there are no positionals at all, so a branch
         // or title beginning with `-` cannot be read as an option (the same
         // arg-injection discipline as the `--` terminators elsewhere).
-        let mut args: Vec<&str> = vec![
-            "pr",
-            "create",
-            "--head",
-            &req.branch,
-            "--title",
-            &req.title,
-            "--body",
-            &req.body,
-        ];
+        let attach = attach_args(&req.attach);
+        let (body, body_file) = self.body_args(repo_dir, &req.body)?;
+        let mut args: Vec<&str> =
+            vec!["pr", "create", "--head", &req.branch, "--title", &req.title];
+        args.extend(body.iter().map(String::as_str));
         if let Some(base) = &req.base {
             args.extend_from_slice(&["--base", base]);
         }
         if req.draft {
             args.push("--draft");
         }
+        args.extend(attach.iter().map(String::as_str));
 
-        let out = self.run_gh(repo_dir, &args)?;
-        if !out.success() {
+        let out = self.run_gh(repo_dir, &args);
+        drop(body_file);
+        let out = out?;
+        // Some attachments failed to upload: gh still made the PR, exits
+        // non-zero and prints its URL. The PR is kept.
+        let created = created_pr_url(&out.stdout);
+        let partial = !out.success() && !req.attach.is_empty() && created.is_some();
+        if !out.success() && !partial {
             return Err(ForgeError::CommandFailed {
                 message: format!(
-                    "gh pr create exited with {:?}: {}",
-                    out.status,
+                    "gh pr create failed ({}): {}",
+                    os_compat::process::exit_text(out.status),
                     out.stderr.trim()
                 ),
             });
         }
+        let attach_failed = if partial {
+            failed_uploads(&req.attach, &out.stderr)
+        } else {
+            over_the_cap(&req.attach)
+        };
+        let with_failed = |pr: PrInfo| PrInfo {
+            attach_failed: attach_failed.clone(),
+            ..pr
+        };
 
-        // `gh pr create` prints the new PR's URL, not JSON. Rather than parse
-        // the URL, re-read the branch so the returned PrInfo comes from the
-        // same code path the badges use — one source of truth for PR state.
-        self.pr_for_branch(repo_dir, &req.branch)?
-            .ok_or_else(|| ForgeError::Parse {
+        // `gh pr create` prints the new PR's URL, not JSON. Read that PR by
+        // its URL: gh looks it up by number. The branch read below filters on
+        // `--author`, which sends gh through GitHub search, and search can
+        // miss a PR made a second ago, failing a handoff whose PR exists.
+        if let Some((url, _)) = &created {
+            if let Some(pr) = self.pr_by_url(repo_dir, url) {
+                return Ok(with_failed(pr));
+            }
+        }
+        // A partial upload printed the URL: the PR is the one it names, not
+        // whatever a lagging search finds.
+        if !partial {
+            if let Some(pr) = self.pr_for_branch(repo_dir, &req.branch)? {
+                return Ok(with_failed(pr));
+            }
+        }
+        // gh printed the URL, so the PR exists even if neither read sees it
+        // yet: describe it from the request.
+        match created {
+            Some((url, number)) => Ok(with_failed(PrInfo {
+                number,
+                state: if req.draft {
+                    PrState::Draft
+                } else {
+                    PrState::Open
+                },
+                title: req.title.clone(),
+                url: Some(url),
+                attach_failed: Vec::new(),
+            })),
+            None => Err(ForgeError::Parse {
                 message: format!(
                     "gh pr create succeeded but no PR is visible for {:?}",
                     req.branch
                 ),
-            })
+            }),
+        }
     }
 
     fn checks_for_branch(
@@ -287,8 +595,8 @@ impl<R: CommandRunner> Forge for GhCli<R> {
         if !out.success() {
             return Err(ForgeError::CommandFailed {
                 message: format!(
-                    "gh pr checks exited with {:?}: {}",
-                    out.status,
+                    "gh pr checks failed ({}): {}",
+                    os_compat::process::exit_text(out.status),
                     out.stderr.trim()
                 ),
             });
@@ -296,6 +604,172 @@ impl<R: CommandRunner> Forge for GhCli<R> {
 
         Err(ForgeError::Parse {
             message: "gh pr checks output was not a JSON array".to_string(),
+        })
+    }
+
+    fn pr_head_checks(
+        &self,
+        repo_dir: &Path,
+        pr_url: &str,
+    ) -> Result<Option<HeadChecks>, ForgeError> {
+        self.ensure_available()?;
+        // By URL (gh looks it up by number), after `--`: a branch lookup goes
+        // through GitHub search and misses a PR made seconds ago.
+        let out = self.run_gh(
+            repo_dir,
+            &[
+                "pr",
+                "view",
+                "--json",
+                "headRefOid,baseRefName,state,isDraft,mergeable,statusCheckRollup",
+                "--",
+                pr_url,
+            ],
+        )?;
+        if !out.success() {
+            if is_no_pr_error(&out.stderr) || out.stderr.contains("Could not resolve to") {
+                return Ok(None);
+            }
+            return Err(ForgeError::CommandFailed {
+                message: format!(
+                    "gh pr view failed ({}): {}",
+                    os_compat::process::exit_text(out.status),
+                    out.stderr.trim()
+                ),
+            });
+        }
+        let view: GhHeadChecks =
+            serde_json::from_str(&out.stdout).map_err(|e| ForgeError::Parse {
+                message: format!("gh pr view output: {e}"),
+            })?;
+        Ok(Some(HeadChecks {
+            head: view.head_ref_oid,
+            base: view.base_ref_name,
+            state: map_pr_state(&view.state, view.is_draft)?,
+            mergeable: view.mergeable.filter(|m| !m.is_empty()),
+            checks: view
+                .status_check_rollup
+                .iter()
+                .map(map_rollup_entry)
+                .collect(),
+        }))
+    }
+
+    fn failed_log(&self, repo_dir: &Path, run_id: u64) -> Result<String, ForgeError> {
+        self.ensure_available()?;
+        let id = run_id.to_string();
+        let out = self.run_gh(repo_dir, &["run", "view", &id, "--log-failed"])?;
+        if !out.success() {
+            return Err(ForgeError::CommandFailed {
+                message: format!(
+                    "gh run view failed ({}): {}",
+                    os_compat::process::exit_text(out.status),
+                    out.stderr.trim()
+                ),
+            });
+        }
+        Ok(out.stdout)
+    }
+
+    fn mark_ready(&self, repo_dir: &Path, pr_url: &str) -> Result<(), ForgeError> {
+        self.ensure_available()?;
+        let out = self.run_gh(repo_dir, &["pr", "ready", "--", pr_url])?;
+        if out.success() {
+            return Ok(());
+        }
+        Err(ForgeError::CommandFailed {
+            message: format!(
+                "gh pr ready failed ({}): {}",
+                os_compat::process::exit_text(out.status),
+                out.stderr.trim()
+            ),
+        })
+    }
+
+    fn edit_pr_proof(
+        &self,
+        repo_dir: &Path,
+        pr_url: &str,
+        body: Option<&str>,
+        attach: &[Attachment],
+    ) -> Result<Vec<PathBuf>, ForgeError> {
+        self.ensure_available()?;
+        if body.is_none() && attach.is_empty() {
+            return Ok(Vec::new());
+        }
+        // The body as `create_pr` hands it (a file, when one is set: the
+        // runner has no stdin to feed `--body-file -`); none keeps the PR's
+        // own, gh appending the attachments. The URL comes after `--`.
+        let attach_args = attach_args(attach);
+        let (body_args, body_file) = match body {
+            Some(body) => self.body_args(repo_dir, body)?,
+            None => (Vec::new(), None),
+        };
+        let mut args: Vec<&str> = vec!["pr", "edit"];
+        args.extend(body_args.iter().map(String::as_str));
+        args.extend(attach_args.iter().map(String::as_str));
+        args.extend_from_slice(&["--", pr_url]);
+        let out = self.run_gh(repo_dir, &args);
+        drop(body_file);
+        let out = out?;
+        if out.success() {
+            return Ok(over_the_cap(attach));
+        }
+        // Some uploads failed: gh still updated the PR and printed its URL.
+        if !attach.is_empty() && created_pr_url(&out.stdout).is_some() {
+            return Ok(failed_uploads(attach, &out.stderr));
+        }
+        Err(ForgeError::CommandFailed {
+            message: format!(
+                "gh pr edit failed ({}): {}",
+                os_compat::process::exit_text(out.status),
+                out.stderr.trim()
+            ),
+        })
+    }
+
+    fn pr_body(&self, repo_dir: &Path, pr_url: &str) -> Result<String, ForgeError> {
+        self.ensure_available()?;
+        let out = self.run_gh(repo_dir, &["pr", "view", "--json", "body", "--", pr_url])?;
+        if !out.success() {
+            return Err(ForgeError::CommandFailed {
+                message: format!(
+                    "gh pr view failed ({}): {}",
+                    os_compat::process::exit_text(out.status),
+                    out.stderr.trim()
+                ),
+            });
+        }
+        let view: GhPrBody = serde_json::from_str(&out.stdout).map_err(|e| ForgeError::Parse {
+            message: format!("gh pr view output: {e}"),
+        })?;
+        Ok(view.body)
+    }
+
+    fn supports_attach(&self) -> bool {
+        *self.attach.get_or_init(|| {
+            self.available
+                && self
+                    .runner
+                    .run(None, "gh", &["pr", "create", "--help"])
+                    .is_ok_and(|out| {
+                        out.stdout.contains("--attach") || out.stderr.contains("--attach")
+                    })
+        })
+    }
+
+    fn edit_pr_base(&self, repo_dir: &Path, pr_url: &str, base: &str) -> Result<(), ForgeError> {
+        self.ensure_available()?;
+        let out = self.run_gh(repo_dir, &["pr", "edit", "--base", base, "--", pr_url])?;
+        if out.success() {
+            return Ok(());
+        }
+        Err(ForgeError::CommandFailed {
+            message: format!(
+                "gh pr edit failed ({}): {}",
+                os_compat::process::exit_text(out.status),
+                out.stderr.trim()
+            ),
         })
     }
 }

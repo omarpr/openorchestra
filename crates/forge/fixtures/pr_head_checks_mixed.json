@@ -1,0 +1,17 @@
+{
+  "baseRefName": "feat/big-1",
+  "headRefOid": "9f3c2a1b7d",
+  "isDraft": true,
+  "mergeable": "MERGEABLE",
+  "state": "OPEN",
+  "statusCheckRollup": [
+    {"__typename": "CheckRun", "name": "test", "status": "COMPLETED", "conclusion": "SUCCESS", "detailsUrl": "https://github.com/o/r/actions/runs/101/job/1"},
+    {"__typename": "CheckRun", "name": "clippy", "status": "COMPLETED", "conclusion": "FAILURE", "detailsUrl": "https://github.com/o/r/actions/runs/102/job/2"},
+    {"__typename": "CheckRun", "name": "docs", "status": "COMPLETED", "conclusion": "SKIPPED", "detailsUrl": "https://github.com/o/r/actions/runs/103/job/3"},
+    {"__typename": "CheckRun", "name": "windows", "status": "IN_PROGRESS", "conclusion": "", "detailsUrl": "https://github.com/o/r/actions/runs/104/job/4"},
+    {"__typename": "CheckRun", "name": "queued", "status": "QUEUED", "conclusion": "", "detailsUrl": ""},
+    {"__typename": "StatusContext", "context": "ci/legacy", "state": "SUCCESS", "targetUrl": "https://ci.example/1"},
+    {"__typename": "StatusContext", "context": "ci/broken", "state": "ERROR", "targetUrl": ""},
+    {"__typename": "StatusContext", "context": "ci/wait", "state": "PENDING", "targetUrl": null}
+  ]
+}

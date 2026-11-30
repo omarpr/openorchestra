@@ -96,10 +96,22 @@ impl Render for HarnessWorkspace {
                                 cx,
                             ))
                         })
-                        .when(!(self.prefs.diff_open && self.tools_maximized), |d| {
-                            d.child(self.render_center(&hx, window, cx))
+                        // The Factory view or the Workflows page takes the
+                        // center's place, and the tool panel's too (prefs
+                        // unchanged), so its graph gets the width; a
+                        // maximized panel is hidden with it.
+                        .when(self.factory_view.is_some(), |d| {
+                            d.child(self.render_factory_view(&hx, window, cx))
                         })
-                        .when(self.prefs.diff_open, |d| {
+                        .when(self.workflows_view.is_some(), |d| {
+                            d.child(self.render_workflows_view(&hx, window, cx))
+                        })
+                        .when(
+                            !self.center_covered()
+                                && !(self.prefs.diff_open && self.tools_maximized),
+                            |d| d.child(self.render_center(&hx, window, cx)),
+                        )
+                        .when(self.prefs.diff_open && !self.center_covered(), |d| {
                             d.when(!self.tools_maximized, |d| {
                                 d.child(self.splitter(&hx, Drag::DiffPanel, cx))
                             })
@@ -146,14 +158,24 @@ impl Render for HarnessWorkspace {
                 .on_action(cx.listener(Self::focus_project_search))
                 .on_action(cx.listener(Self::focus_git_tool))
                 .on_action(cx.listener(Self::focus_review_tool))
+                // The tab shortcuts act on what the user sees: with the
+                // Factory view or the Workflows page open, ⌘W closes it, and
+                // the ones that open or pick a tab close it first, landing
+                // on the task's tabs.
                 .on_action(cx.listener(|ws, _: &crate::NewTerminal, window, cx| {
+                    ws.close_center_page(window, cx);
                     ws.open_tab(TabKind::Shell, window, cx)
                 }))
                 .on_action(cx.listener(|ws, _: &crate::NewEditor, window, cx| {
+                    ws.close_center_page(window, cx);
                     ws.open_tab(TabKind::Editor, window, cx)
                 }))
                 .on_action(cx.listener(|ws, _: &crate::CloseTab, window, cx| {
                     log::debug!("CloseTab (root ⌘W)");
+                    if ws.center_covered() {
+                        ws.close_center_page(window, cx);
+                        return;
+                    }
                     let Some(r) = ws.resolve() else { return };
                     let Some(active) = ws.panes.get(&r.key).map(|p| p.active) else {
                         return;
@@ -177,38 +199,49 @@ impl Render for HarnessWorkspace {
                     ws.toggle_settings(window, cx);
                 }))
                 .on_action(cx.listener(|ws, _: &crate::ActivateTab1, w, cx| {
+                    ws.close_center_page(w, cx);
                     ws.activate_tab_at(Some(0), w, cx)
                 }))
                 .on_action(cx.listener(|ws, _: &crate::ActivateTab2, w, cx| {
+                    ws.close_center_page(w, cx);
                     ws.activate_tab_at(Some(1), w, cx)
                 }))
                 .on_action(cx.listener(|ws, _: &crate::ActivateTab3, w, cx| {
+                    ws.close_center_page(w, cx);
                     ws.activate_tab_at(Some(2), w, cx)
                 }))
                 .on_action(cx.listener(|ws, _: &crate::ActivateTab4, w, cx| {
+                    ws.close_center_page(w, cx);
                     ws.activate_tab_at(Some(3), w, cx)
                 }))
                 .on_action(cx.listener(|ws, _: &crate::ActivateTab5, w, cx| {
+                    ws.close_center_page(w, cx);
                     ws.activate_tab_at(Some(4), w, cx)
                 }))
                 .on_action(cx.listener(|ws, _: &crate::ActivateTab6, w, cx| {
+                    ws.close_center_page(w, cx);
                     ws.activate_tab_at(Some(5), w, cx)
                 }))
                 .on_action(cx.listener(|ws, _: &crate::ActivateTab7, w, cx| {
+                    ws.close_center_page(w, cx);
                     ws.activate_tab_at(Some(6), w, cx)
                 }))
                 .on_action(cx.listener(|ws, _: &crate::ActivateTab8, w, cx| {
+                    ws.close_center_page(w, cx);
                     ws.activate_tab_at(Some(7), w, cx)
                 }))
                 .on_action(cx.listener(|ws, _: &crate::ActivateLastTab, w, cx| {
+                    ws.close_center_page(w, cx);
                     ws.activate_tab_at(None, w, cx)
                 }))
                 .on_action(cx.listener(|ws, _: &crate::NextTab, w, cx| {
                     cx.stop_propagation();
+                    ws.close_center_page(w, cx);
                     ws.cycle_tab(true, w, cx);
                 }))
                 .on_action(cx.listener(|ws, _: &crate::PreviousTab, w, cx| {
                     cx.stop_propagation();
+                    ws.close_center_page(w, cx);
                     ws.cycle_tab(false, w, cx);
                 }))
                 .on_action(cx.listener(|ws, _: &crate::NextWorktree, w, cx| {
@@ -236,6 +269,7 @@ impl Render for HarnessWorkspace {
                     ws.toggle_diff(w, cx);
                 }))
                 .on_action(cx.listener(|ws, _: &crate::NewChat, window, cx| {
+                    ws.close_center_page(window, cx);
                     ws.open_tab(TabKind::Chat, window, cx)
                 }))
                 // ⌘Q / menu quit routes through the keep-or-close-terminals prompt
@@ -492,6 +526,16 @@ pub(crate) fn dot_blink_opacity(t: f32) -> f32 {
     DOT_BLINK_DIM + (1.0 - DOT_BLINK_DIM) * (0.5 + 0.5 * phase.cos())
 }
 
+/// The low point of a running stage's breathing border.
+pub(crate) const BORDER_BREATH_DIM: f32 = 0.35;
+
+/// How strongly a running stage's border shows at `t` seconds: breathes
+/// between `BORDER_BREATH_DIM` and full over `PULSE_PERIOD`, starting dim.
+pub(crate) fn border_breath_opacity(t: f32) -> f32 {
+    let phase = (t / PULSE_PERIOD).fract() * std::f32::consts::TAU;
+    BORDER_BREATH_DIM + (1.0 - BORDER_BREATH_DIM) * (0.5 - 0.5 * phase.cos())
+}
+
 impl HarnessWorkspace {
     /// Seconds on the indicators' shared clock, so every spinner turns in step.
     pub(crate) fn anim_secs(&self) -> f32 {
@@ -518,6 +562,8 @@ impl HarnessWorkspace {
                 // flight, or a delegation pulsing while it is worked on.
                 || ws.a2a_links.is_animating(ws.anim_secs())
                 || ws.a2a_links.any_active()
+                // The Factory view's running stage breathes its border.
+                || ws.factory_run_running()
         };
         if self.indicator_ticking || !animating(self) {
             return;
@@ -630,6 +676,12 @@ pub(crate) fn agent_pill(hx: &HarnessTheme, state: AgentState, t: f32) -> AnyEle
         .child(indicator)
         .child(label)
         .into_any_element()
+}
+
+/// [`agent_pill`] as an optional child: `None` at rest, so a row with a flex
+/// gap doesn't spend one on an empty pill at its end.
+pub(crate) fn agent_pill_opt(hx: &HarnessTheme, state: AgentState, t: f32) -> Option<AnyElement> {
+    matches!(state, AgentState::Running | AgentState::Waiting).then(|| agent_pill(hx, state, t))
 }
 
 /// A task agent that should be running but is not. Same shape as
@@ -897,7 +949,17 @@ impl HarnessWorkspace {
 
 #[cfg(test)]
 mod tests {
-    use super::{CheckStatus, ci_summary, toast_hides_page};
+    use super::{BORDER_BREATH_DIM, CheckStatus, PULSE_PERIOD, border_breath_opacity, ci_summary, toast_hides_page};
+
+    #[test]
+    fn border_breath_stays_between_dim_and_full_over_a_period() {
+        assert!((border_breath_opacity(0.0) - BORDER_BREATH_DIM).abs() < 1e-5);
+        assert!((border_breath_opacity(PULSE_PERIOD / 2.0) - 1.0).abs() < 1e-5);
+        for i in 0..=48 {
+            let o = border_breath_opacity(i as f32 * PULSE_PERIOD / 24.0);
+            assert!((BORDER_BREATH_DIM - 1e-5..=1.0 + 1e-5).contains(&o), "{o}");
+        }
+    }
 
     #[test]
     fn only_a_showing_failure_toast_hides_the_page() {

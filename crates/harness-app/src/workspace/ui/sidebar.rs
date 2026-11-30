@@ -49,6 +49,24 @@ impl SidebarSection {
 /// itself, leaving PROJECTS room however many tasks there are.
 const TASKS_MAX_SHARE: f32 = 0.3;
 
+/// The Factories entry's accessible label: its name, how many runs need the
+/// user, and the one-line summary, each only when there is something to say.
+fn factory_entry_label(need_you: usize, line: &str) -> String {
+    match (need_you, line.is_empty()) {
+        (0, true) => "Factories".to_string(),
+        (0, false) => format!("Factories, {line}"),
+        (n, true) => format!("Factories, {n} need you"),
+        (n, false) => format!("Factories, {n} need you, {line}"),
+    }
+}
+
+/// The share of the sidebar TASKS is capped at, or `None` for no cap. With
+/// PROJECTS collapsed there is nothing to leave room for, so TASKS may use
+/// the free space (it still shrinks and scrolls to what is actually left).
+fn tasks_max_share(projects_collapsed: bool) -> Option<f32> {
+    (!projects_collapsed).then_some(TASKS_MAX_SHARE)
+}
+
 /// Archived rows shown before the section scrolls inside itself.
 const ARCHIVED_VISIBLE_ROWS: f32 = 5.0;
 const ARCHIVED_ROW_H: f32 = 30.0;
@@ -98,9 +116,8 @@ impl HarnessWorkspace {
     /// One sidebar section header: disclosure caret, label, optional trailing
     /// action. The whole strip is the click target.
     ///
-    /// STATS is the only section without a top border — it sits directly under
-    /// the window chrome, which already draws that edge. Every other section
-    /// carries one so the sidebar reads as stacked bands.
+    /// Every section carries a top border so the sidebar reads as stacked
+    /// bands (STATS, at the foot, included).
     ///
     /// Only a collapsed header draws a bottom rule. An open section's content
     /// hangs straight off its header: a rule between them made PROJECTS read
@@ -122,7 +139,7 @@ impl HarnessWorkspace {
             .gap_2()
             .h(px(SECTION_HEADER_H))
             .px_3()
-            .when(section != SidebarSection::Stats, |d| d.border_t_1())
+            .border_t_1()
             .when(collapsed, |d| d.border_b_1())
             .border_color(hx.border)
             .cursor_pointer()
@@ -159,7 +176,7 @@ impl HarnessWorkspace {
             .children(action)
     }
 
-    /// The resource band atop the sidebar: openOrchestra's whole CPU/memory
+    /// The resource band at the sidebar's foot: openOrchestra's whole CPU/memory
     /// footprint as two labelled sparklines, with a per-worktree breakdown on
     /// hover. `base + Σ worktrees` by construction, so the hover rows add up to
     /// the totals shown here.
@@ -168,10 +185,10 @@ impl HarnessWorkspace {
         hx: &HarnessTheme,
         _cx: &mut Context<Self>,
     ) -> impl IntoElement {
-        use crate::resource_monitor::{fmt_cpu, fmt_mem};
+        use crate::resource_monitor::{fmt_cores, fmt_cpu, fmt_mem};
         let snap = self.resource.as_ref();
         let cpu_label = snap
-            .map(|s| fmt_cpu(s.total.cpu_pct))
+            .map(|s| fmt_cores(s.total.cpu_pct))
             .unwrap_or_else(|| "—".into());
         let mem_label = snap
             .map(|s| fmt_mem(s.total.rss_bytes))
@@ -253,10 +270,10 @@ impl HarnessWorkspace {
     }
 
     /// While STATS is collapsed, its totals ride on the header line
-    /// ("34% · 618 MB") so collapsing it hides the sparklines, not the numbers.
+    /// ("0.3 cores · 618 MB") so collapsing it hides the sparklines, not the numbers.
     /// `None` while open (the band below shows them) or before the first sample.
     fn stats_summary(&self, hx: &HarnessTheme) -> Option<AnyElement> {
-        use crate::resource_monitor::{fmt_cpu, fmt_mem};
+        use crate::resource_monitor::{fmt_cores, fmt_mem};
         if !self.section_collapsed(SidebarSection::Stats) {
             return None;
         }
@@ -268,7 +285,7 @@ impl HarnessWorkspace {
                 .text_color(hx.tx1)
                 .child(format!(
                     "{} · {}",
-                    fmt_cpu(total.cpu_pct),
+                    fmt_cores(total.cpu_pct),
                     fmt_mem(total.rss_bytes)
                 ))
                 .into_any_element(),
@@ -365,6 +382,149 @@ impl HarnessWorkspace {
         self.with_reorder_button(hx, ReorderList::Tasks, self.data.tasks.len(), add, cx)
     }
 
+    /// The sidebar's Factories entry: opens the Factory view, and is drawn
+    /// selected while it is open. An amber "N need you" pill when any run
+    /// waits on you, and a second line such as "1 running · 4 done today".
+    /// The Workflows entry sits directly under it.
+    fn render_factory_entry(&self, hx: &HarnessTheme, cx: &mut Context<Self>) -> impl IntoElement {
+        let selected = self.factory_view.is_some();
+        let (need_you, line) = self.factory_entry_summary();
+        let label = factory_entry_label(need_you, &line);
+        let workflows = self.render_workflows_entry(hx, cx);
+        div().flex_none().border_t_1().border_color(hx.border).py_1().child(
+            div()
+                .id("sidebar-factory")
+                .role(gpui::Role::Button)
+                .aria_label(label)
+                .flex()
+                .flex_col()
+                .gap_0p5()
+                .mx_1()
+                .px_2()
+                .py_1()
+                .rounded_md()
+                // An accent edge marks the open view; the padding gives back
+                // its 2 px so the text does not move.
+                .when(selected, |d| {
+                    d.bg(selected_row_bg(hx))
+                        .border_l_2()
+                        .border_color(hx.accent)
+                        .pl(px(6.0))
+                })
+                .cursor_pointer()
+                .hover({
+                    let bg = row_hover_bg(hx, selected);
+                    move |d| d.bg(bg)
+                })
+                .on_click(
+                    cx.listener(|ws, _, window, cx| ws.open_factory_view(None, false, window, cx)),
+                )
+                .child(
+                    div()
+                        .flex()
+                        .items_center()
+                        .gap_2()
+                        .child(
+                            svg()
+                                .path("icons/oo/factory.svg")
+                                .size(px(14.0))
+                                .flex_none()
+                                .text_color(if selected { hx.accent } else { hx.tx1 }),
+                        )
+                        .child(
+                            div()
+                                .flex_1()
+                                .min_w_0()
+                                .text_sm()
+                                .font_weight(gpui::FontWeight::SEMIBOLD)
+                                .text_color(hx.tx0)
+                                .child("Factories"),
+                        )
+                        .when(need_you > 0, |d| {
+                            d.child(
+                                div()
+                                    .flex_none()
+                                    .flex()
+                                    .items_center()
+                                    .gap_1()
+                                    .px_1p5()
+                                    .py_0p5()
+                                    .rounded_full()
+                                    .bg(tint(hx.amber, 0.16))
+                                    .text_xs()
+                                    .text_color(hx.amber)
+                                    .child(div().size(px(7.0)).rounded_full().bg(hx.amber))
+                                    .child(format!("{need_you} need you")),
+                            )
+                        }),
+                )
+                .when(!line.is_empty(), |d| {
+                    // 14 px icon + the row's gap_2 (8 px): lines up under the text.
+                    d.child(
+                        div()
+                            .pl(px(22.0))
+                            .text_xs()
+                            .text_color(hx.tx2)
+                            .whitespace_nowrap()
+                            .overflow_hidden()
+                            .text_ellipsis()
+                            .child(line),
+                    )
+                }),
+        )
+        .child(workflows)
+    }
+
+    /// The sidebar's Workflows entry, in the Factories entry's row style
+    /// with no count: opens the Workflows page, and is drawn selected while
+    /// it is open.
+    fn render_workflows_entry(&self, hx: &HarnessTheme, cx: &mut Context<Self>) -> AnyElement {
+        let selected = self.workflows_view.is_some();
+        div()
+            .id("sidebar-workflows")
+            .role(gpui::Role::Button)
+            .aria_label("Workflows")
+            .aria_selected(selected)
+            .flex()
+            .items_center()
+            .gap_2()
+            .mx_1()
+            .px_2()
+            .py_1()
+            .rounded_md()
+            // An accent edge marks the open page; the padding gives back its
+            // 2 px so the text does not move.
+            .when(selected, |d| {
+                d.bg(selected_row_bg(hx))
+                    .border_l_2()
+                    .border_color(hx.accent)
+                    .pl(px(6.0))
+            })
+            .cursor_pointer()
+            .hover({
+                let bg = row_hover_bg(hx, selected);
+                move |d| d.bg(bg)
+            })
+            .on_click(cx.listener(|ws, _, window, cx| ws.open_workflows_view(window, cx)))
+            .child(
+                svg()
+                    .path("icons/list_tree.svg")
+                    .size(px(14.0))
+                    .flex_none()
+                    .text_color(if selected { hx.accent } else { hx.tx1 }),
+            )
+            .child(
+                div()
+                    .flex_1()
+                    .min_w_0()
+                    .text_sm()
+                    .font_weight(gpui::FontWeight::SEMIBOLD)
+                    .text_color(hx.tx0)
+                    .child("Workflows"),
+            )
+            .into_any_element()
+    }
+
     pub(crate) fn render_sidebar(
         &self,
         hx: &HarnessTheme,
@@ -379,11 +539,7 @@ impl HarnessWorkspace {
             .bg(hx.bg1)
             .border_r_1()
             .border_color(hx.border)
-            .overflow_hidden()
-            .child(self.section_header(hx, SidebarSection::Stats, self.stats_summary(hx), cx));
-        if !self.section_collapsed(SidebarSection::Stats) {
-            column = column.child(self.render_resource_band(hx, cx));
-        }
+            .overflow_hidden();
 
         if self.data.repos.is_empty() {
             let action = self.projects_add_button(hx, cx);
@@ -407,12 +563,15 @@ impl HarnessWorkspace {
                         ),
                 );
             }
-            return column
+            column = column
                 .child(div().flex_1())
                 .when(!self.archived_repos.is_empty(), |d| {
                     d.child(self.render_archived(hx, cx))
                 });
+            return self.with_stats_foot(column, hx, cx);
         }
+
+        column = column.child(self.render_factory_entry(hx, cx));
 
         // Every section header stays put; each body scrolls inside its own
         // section. TASKS takes what it needs up to a share of the sidebar, so
@@ -420,11 +579,16 @@ impl HarnessWorkspace {
         // the rest, and being `flex_1` even when short keeps ARCHIVED at the
         // bottom.
         let tasks_action = self.tasks_add_button(hx, cx);
+        let projects_collapsed = self.section_collapsed(SidebarSection::Projects);
+        let tasks_share = tasks_max_share(projects_collapsed);
         let mut tasks_col = div()
             .flex()
             .flex_col()
-            .flex_none()
-            .max_h(gpui::relative(TASKS_MAX_SHARE))
+            // Uncapped, TASKS must be able to shrink below its content so the
+            // PROJECTS header below it is never pushed out of view.
+            .when(tasks_share.is_some(), |d| d.flex_none())
+            .when(tasks_share.is_none(), |d| d.flex_initial().min_h_0())
+            .when_some(tasks_share, |d, share| d.max_h(gpui::relative(share)))
             .child(self.section_header(hx, SidebarSection::Tasks, Some(tasks_action), cx));
         if !self.section_collapsed(SidebarSection::Tasks) {
             // Body gets its own top padding now that the header owns the rule.
@@ -463,8 +627,11 @@ impl HarnessWorkspace {
             .flex_col()
             .flex_1()
             .min_h_0()
+            // Collapsed, PROJECTS is just its header: keep that much even
+            // when a tall TASKS list wants the whole column.
+            .when(projects_collapsed, |d| d.min_h(px(SECTION_HEADER_H)))
             .child(self.section_header(hx, SidebarSection::Projects, Some(projects_action), cx));
-        if !self.section_collapsed(SidebarSection::Projects) {
+        if !projects_collapsed {
             let mut body = div()
                 .id("projects-scroll")
                 .flex()
@@ -483,12 +650,33 @@ impl HarnessWorkspace {
             projects = projects.child(body);
         }
 
-        column
+        column = column
             .child(tasks_col)
             .child(projects)
             .when(!self.archived_repos.is_empty(), |d| {
                 d.child(self.render_archived(hx, cx))
-            })
+            });
+        self.with_stats_foot(column, hx, cx)
+    }
+
+    /// STATS closes the column, under ARCHIVED: its header and, while open,
+    /// the resource band.
+    fn with_stats_foot(
+        &self,
+        mut column: gpui::Div,
+        hx: &HarnessTheme,
+        cx: &mut Context<Self>,
+    ) -> gpui::Div {
+        column = column.child(self.section_header(
+            hx,
+            SidebarSection::Stats,
+            self.stats_summary(hx),
+            cx,
+        ));
+        if !self.section_collapsed(SidebarSection::Stats) {
+            column = column.child(self.render_resource_band(hx, cx));
+        }
+        column
     }
 
     /// The small accent dot on a sidebar row whose worktree (pane `key`) has
@@ -521,7 +709,7 @@ impl HarnessWorkspace {
         let selected = matches!(
             &self.selection,
             Selection::Task { task_id: tid, .. } if tid == &task.id
-        );
+        ) && !self.center_covered();
         let renaming = matches!(self.edit_kind(), Some(EditKind::Rename(rid)) if rid == &task.id);
         let task_ending = self.ending.get(&task.id).copied();
         let color = SWATCHES[(task.color as usize) % SWATCHES.len()];
@@ -536,8 +724,9 @@ impl HarnessWorkspace {
             .filter(|_| !multi)
             .and_then(|member| self.worktree_pull_request(&member.worktree_id, &member.branch));
         let menu_pr = pr_menu_target(task_pr);
-        let coord_focused =
-            multi && self.focused_coordinator_task().as_deref() == Some(task.id.as_str());
+        let coord_focused = multi
+            && !self.center_covered()
+            && self.focused_coordinator_task().as_deref() == Some(task.id.as_str());
         let coord_missing = multi && self.agent_missing(&task.id, None);
         let coord_fresh = self.restart_is_fresh(&task.id, None);
         let tid_restart = task.id.clone();
@@ -565,6 +754,12 @@ impl HarnessWorkspace {
         };
         let a2a_active = in_flight(None);
         let now = self.anim_secs();
+        // A factory run belongs to a single-member task.
+        let chips = if multi {
+            Vec::new()
+        } else {
+            self.factory_task_chips(&task.id)
+        };
 
         let name_el: AnyElement =
             if let Some(editor) = renaming.then(|| self.edit_editor()).flatten() {
@@ -628,7 +823,7 @@ impl HarnessWorkspace {
                     // themselves against the pair.
                     .items_start()
                     .gap_2()
-                    .px_2()
+                    .px(ui_px(links::ROW_PAD_X))
                     .py_1()
                     .cursor_pointer()
                     .when(coord_focused, |d| d.bg(selected_row_bg(hx)))
@@ -657,7 +852,7 @@ impl HarnessWorkspace {
                     }))
                     .child(
                         div()
-                            .size(px(22.0))
+                            .size(ui_px(links::AVATAR))
                             // Without flex_none the 22px box is a shrinkable
                             // flex item: a long task name squeezed it narrower
                             // than its height, so the initials sat left of
@@ -673,7 +868,7 @@ impl HarnessWorkspace {
                             // baseline (ascent > cap height, descent unused by
                             // all-caps initials), which reads as the text
                             // riding high inside the swatch.
-                            .line_height(px(22.0))
+                            .line_height(ui_px(links::AVATAR))
                             .text_xs()
                             .font_weight(gpui::FontWeight::SEMIBOLD)
                             .text_color(rgb(0xffffff))
@@ -703,7 +898,8 @@ impl HarnessWorkspace {
                                             .child(branch.to_string()),
                                     )
                                 },
-                            ),
+                            )
+                            .when(!chips.is_empty(), |d| d.child(stage_chips(hx, &chips))),
                     )
                     .children({
                         let coord_key = a2a_broker::coordinator_pane_key(&task.id);
@@ -721,11 +917,12 @@ impl HarnessWorkspace {
                     // centre on the name line (the row is top-aligned for the
                     // two-line name/branch). Same 10px mono and the same order
                     // as a repo row — counts, then the pill — so `~N` here
-                    // lines up over the repos' `~N` below.
-                    .child(
+                    // lines up over the repos' `~N` below. Only a coordinator
+                    // has any: an empty strip still cost the name a gap.
+                    .when(multi, |d| d.child(
                         div()
                             .flex_none()
-                            .h(px(22.0))
+                            .h(ui_px(links::AVATAR))
                             .flex()
                             .items_center()
                             .gap_1()
@@ -753,24 +950,16 @@ impl HarnessWorkspace {
                                         cx,
                                     ))
                                 } else {
-                                    d.child(agent_pill(hx, coord_state, now))
+                                    d.children(agent_pill_opt(hx, coord_state, now))
                                 }
                             }),
-                    ),
+                    )),
             );
         // Multi-project tasks draw live connectors in the gutter (see
-        // `links`); a single-member task keeps the plain rule.
-        let mut members = if multi {
-            div().relative().flex().flex_col()
-        } else {
-            div()
-                .flex()
-                .flex_col()
-                .ml(px(12.0))
-                .pl_1()
-                .border_l_1()
-                .border_color(hx.border)
-        };
+        // `links`); a single-member task keeps the plain rule. Either way the
+        // line runs down the avatar's centre, and the rows span the tile so a
+        // highlight meets both of its edges, as the task row's own does.
+        let mut members = div().relative().flex().flex_col();
         let mut visuals: Vec<links::LinkVisual> = Vec::new();
         for m in task.members.iter() {
             let tid = task.id.clone();
@@ -779,18 +968,19 @@ impl HarnessWorkspace {
             // row lights only when it is the one picked. A single-member task
             // has no coordinator: its row is the task, so match where the
             // selection lands (`member_id: None` resolves to it).
-            let mem_selected = if multi {
-                matches!(
-                    &self.selection,
-                    Selection::Task { task_id: t, member_id: Some(id) }
-                        if t == &task.id && id == &m.worktree_id
-                )
-            } else {
-                matches!(
-                    &self.selection,
-                    Selection::Task { task_id: t, .. } if t == &task.id
-                ) && self.resolve().is_some_and(|r| r.path == m.path)
-            };
+            let mem_selected = !self.center_covered()
+                && if multi {
+                    matches!(
+                        &self.selection,
+                        Selection::Task { task_id: t, member_id: Some(id) }
+                            if t == &task.id && id == &m.worktree_id
+                    )
+                } else {
+                    matches!(
+                        &self.selection,
+                        Selection::Task { task_id: t, .. } if t == &task.id
+                    ) && self.resolve().is_some_and(|r| r.path == m.path)
+                };
             if multi {
                 visuals.push(links::link_visual(
                     in_flight(Some(&m.worktree_id)) > 0,
@@ -816,11 +1006,14 @@ impl HarnessWorkspace {
                     .flex()
                     .items_center()
                     .gap_2()
-                    .px_2()
-                    .py_0p5()
-                    // Fixed height and offset with connectors, so their
-                    // geometry is known without measuring the layout.
-                    .when(multi, |d| d.h(ui_px(links::ROW_H)).ml(ui_px(ROW_INSET)))
+                    .px(ui_px(links::ROW_PAD_X))
+                    // Fixed height with connectors, so their geometry is known
+                    // without measuring the layout. Otherwise the task row's
+                    // own `py_1`: the tile's text then has the same air above
+                    // the avatar as below the last row, and the branch line
+                    // isn't crowded onto the row under it.
+                    .when(multi, |d| d.py_0p5().h(ui_px(links::ROW_H)))
+                    .when(!multi, |d| d.py_1())
                     .rounded_md()
                     // The whole block is already `surface` while its task is
                     // selected, so a `surface` fill here was invisible. The
@@ -856,6 +1049,9 @@ impl HarnessWorkspace {
                             cx.notify();
                         }),
                     )
+                    // The avatar's column, where the guide line runs: the label
+                    // after it starts where the task title does.
+                    .child(div().flex_none().w(ui_px(links::AVATAR)))
                     .child(
                         div()
                             .flex_1()
@@ -890,23 +1086,46 @@ impl HarnessWorkspace {
                         &worktree_pane_key(Some(&task.id), &m.worktree_id),
                     ))
                     .children(pr.map(|pr| pr_badge(hx, pr)))
+                    // The factory rated the PR's change high: said beside it.
+                    .children(
+                        pr.and_then(|pr| self.factory_tile_risk(&task.id, pr.number))
+                            .map(|word| sidebar_chip(hx, hx.amber).child(word)),
+                    )
                     .children(git_counts(hx, m.ahead, m.behind, m.dirty))
-                    .child(match task_ending {
-                        Some(kind) => busy_pill(hx, kind.doing_label(), now).into_any_element(),
-                        None if self.agent_missing(&task.id, Some(&m.worktree_id)) => restart_pill(
-                            hx,
-                            self.restart_is_fresh(&task.id, Some(&m.worktree_id)),
-                            task.id.clone(),
-                            Some(m.worktree_id.clone()),
-                            cx,
-                        )
-                        .into_any_element(),
-                        None => agent_pill(hx, agent, now).into_any_element(),
+                    // No pill at rest adds no child: an empty one still took a
+                    // gap, which left the badges a gap short of the tile's
+                    // right padding.
+                    .children(match task_ending {
+                        Some(kind) => {
+                            Some(busy_pill(hx, kind.doing_label(), now).into_any_element())
+                        }
+                        None if self.agent_missing(&task.id, Some(&m.worktree_id)) => Some(
+                            restart_pill(
+                                hx,
+                                self.restart_is_fresh(&task.id, Some(&m.worktree_id)),
+                                task.id.clone(),
+                                Some(m.worktree_id.clone()),
+                                cx,
+                            )
+                            .into_any_element(),
+                        ),
+                        None => agent_pill_opt(hx, agent, now),
                     }),
             );
         }
+        // After the rows, so a row's highlight doesn't paint over its line.
         if multi {
             members = members.children(link_connectors(hx, &visuals));
+        } else {
+            members = members.child(
+                div()
+                    .absolute()
+                    .left(ui_px(links::SPINE_X))
+                    .top(px(0.0))
+                    .bottom(px(0.0))
+                    .w(px(1.0))
+                    .bg(hx.border),
+            );
         }
         block = block.child(members);
         block
@@ -1181,6 +1400,44 @@ fn linked_sidebar_chip(
         })
 }
 
+/// A factory run's stages as a row of small chips, in the run's workflow
+/// order: visited stages green, the current one in its state's colour
+/// (accent running, amber waiting, red failed), the rest grey.
+fn stage_chips(
+    hx: &HarnessTheme,
+    chips: &[(String, crate::workspace::factory_board::StageMark)],
+) -> impl IntoElement {
+    use crate::workspace::factory_board::{CurrentTone, StageMark};
+    div()
+        .flex()
+        .flex_wrap()
+        .gap(px(3.0))
+        .mt(px(2.0))
+        .overflow_hidden()
+        .children(chips.iter().map(|(stage, mark)| {
+            let (edge, text) = match mark {
+                StageMark::Visited => (hx.green, hx.green),
+                StageMark::Current(CurrentTone::Running) => (hx.accent, hx.accent),
+                StageMark::Current(CurrentTone::Waiting) => (hx.amber, hx.amber),
+                StageMark::Current(CurrentTone::Failed) => (hx.red, hx.red),
+                StageMark::NotReached => (hx.border2, hx.tx2),
+            };
+            div()
+                .flex_none()
+                .px(px(3.0))
+                .rounded_sm()
+                .border_1()
+                .border_color(edge)
+                .text_size(px(9.0))
+                .line_height(px(12.0))
+                .text_color(text)
+                .when(matches!(mark, StageMark::Current(_)), |d| {
+                    d.font_weight(gpui::FontWeight::SEMIBOLD)
+                })
+                .child(stage.clone())
+        }))
+}
+
 const ID_TOGGLE: &str = "repo-toggle";
 const ID_MORE: &str = "repo-more";
 const ID_MAIN: &str = "main-entry";
@@ -1191,10 +1448,6 @@ const ID_NEW_WT: &str = "repo-new-worktree";
 /// same set `render_repo_group` and `render_main_entry` actually render.
 #[cfg(test)]
 const REPO_ID_PREFIXES: [&str; 4] = [ID_TOGGLE, ID_MORE, ID_MAIN, ID_NEW_WT];
-
-/// How far a connected repo row sits in from the task block's edge: past
-/// the spine, where the old rule plus its padding put it.
-const ROW_INSET: f32 = links::SPINE_X + 5.0;
 
 /// A length given in px at the default 16px rem, scaled with the UI font
 /// size (Settings ⌘± changes the rem), so the fixed-height rows and the
@@ -1450,6 +1703,23 @@ impl Render for ResourceTooltip {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn factory_entry_label_names_the_entry_in_the_plural() {
+        assert_eq!(factory_entry_label(0, ""), "Factories");
+        assert_eq!(factory_entry_label(0, "1 running"), "Factories, 1 running");
+        assert_eq!(factory_entry_label(2, ""), "Factories, 2 need you");
+        assert_eq!(
+            factory_entry_label(1, "1 running"),
+            "Factories, 1 need you, 1 running"
+        );
+    }
+
+    #[test]
+    fn tasks_cap_only_applies_while_projects_is_open() {
+        assert_eq!(tasks_max_share(false), Some(TASKS_MAX_SHARE));
+        assert_eq!(tasks_max_share(true), None);
+    }
     use crate::data::{TaskMemberView, TaskView};
     use std::path::PathBuf;
 
@@ -1540,3 +1810,4 @@ mod tests {
         assert_eq!(member_branch(&t, &t.members[1]), Some("hotfix/urgent"));
     }
 }
+

@@ -175,7 +175,11 @@ impl HarnessWorkspace {
         // Root state is Waiting when any tab is. Kind-only navigation would
         // open the first tab of that kind and dismiss that one, leaving the
         // tab that is actually waiting.
-        let nav = super::state::alert_nav_id(&id, &kind, self.conductor.waiting_tab(&path));
+        // A finished factory stage's tab is not what is waiting on you.
+        let tab = self
+            .conductor
+            .waiting_tab_where(&path, |t| !self.factory_finished_tab(&path, t.tab_id));
+        let nav = super::state::alert_nav_id(&id, &kind, tab);
         self.navigate_to_alert(&nav, window, cx);
         self.dismiss_selected_agent();
     }

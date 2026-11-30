@@ -100,7 +100,7 @@ impl HarnessWorkspace {
                     // Usually pressed right after an install, whose new PATH
                     // entry this process would otherwise never see.
                     crate::platform::refresh_path();
-                    let mut probe = crate::preflight::probe_all(crate::preflight::version_on_path);
+                    let mut probe = crate::preflight::probe_all(crate::preflight::version_on_path, crate::preflight::gh_create_help);
                     crate::preflight::diagnose(&mut probe.agents);
                     probe
                 })
@@ -273,6 +273,17 @@ impl HarnessWorkspace {
         };
         let Some(r) = self.resolve() else { return };
         if state.unpushed == 0 {
+            return;
+        }
+        // A factory chain building its stack of item branches: a push from
+        // here would publish an item's commits to the task's own branch.
+        if r.task_id
+            .as_deref()
+            .is_some_and(|t| self.factory_task_building(t))
+        {
+            self.push_armed = false;
+            self.set_note(crate::workspace::factory::CHAIN_PUSH_NOTE.to_string());
+            cx.notify();
             return;
         }
         if !self.push_armed {

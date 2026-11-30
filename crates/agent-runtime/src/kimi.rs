@@ -18,6 +18,9 @@ use crate::{resolve_on_path, AgentCommand, AgentKind, AgentRuntime, SignalKind, 
 /// derive from these two consts.
 pub(crate) const PROGRAM: &str = "kimi";
 pub(crate) const DEFAULT_ARGS: &[&str] = &[];
+/// The no-prompt launch of an `unattended` run: `--auto` starts in Never Ask
+/// mode (`kimi --help`, 2.7.2).
+pub(crate) const UNATTENDED_ARGS: Option<&[&str]> = Some(&["--auto"]);
 
 /// Kimi: runs in the terminal, offers no signal from the TUI.
 ///

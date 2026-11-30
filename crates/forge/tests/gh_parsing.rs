@@ -342,24 +342,98 @@ fn create_request() -> CreatePrRequest {
         body: "body".into(),
         base: Some("main".into()),
         draft: false,
+        attach: Vec::new(),
     }
 }
 
 const CREATE_ARGS: &str = "pr create --head feat/nav --title Add worktree navigation sidebar \
                            --body body --base main";
 
+const NEW_PR_URL: &str = "https://github.com/o/r/pull/128";
+const NEW_PR_VIEW_ARGS: &str =
+    "pr view --json number,state,isDraft,title,url -- https://github.com/o/r/pull/128";
+const NEW_PR_VIEW: &str = r#"{"isDraft":true,"number":128,"state":"OPEN","title":"Add worktree navigation sidebar","url":"https://github.com/o/r/pull/128"}"#;
+
 #[test]
-fn create_pr_reports_the_created_pr() {
-    // gh prints a URL, not JSON, so the backend re-reads the branch — that way
-    // the returned PrInfo comes from the same path the badges use.
+fn create_pr_reads_the_new_pr_by_the_url_gh_prints() {
+    // gh prints the new PR's URL. Reading that PR by its URL looks it up by
+    // number; the branch list (`--author @me`) goes through GitHub search,
+    // which can miss a PR made a second ago. No VIEW_ARGS is recorded, so a
+    // branch list here would panic.
     let gh = GhCli::with_runner(
         FakeRunner::new(true)
-            .ok(CREATE_ARGS, 0, "https://github.com/o/r/pull/128\n", "")
+            .ok(CREATE_ARGS, 0, &format!("{NEW_PR_URL}\n"), "")
+            .ok(NEW_PR_VIEW_ARGS, 0, NEW_PR_VIEW, ""),
+    );
+    let pr = gh.create_pr(repo(), &create_request()).unwrap();
+    assert_eq!(pr.number, 128);
+    assert_eq!(pr.state, PrState::Draft);
+    assert_eq!(pr.url.as_deref(), Some(NEW_PR_URL));
+}
+
+#[test]
+fn create_pr_takes_the_url_from_the_last_line_of_gh_output() {
+    // gh may print a note before the URL (e.g. "Warning: 1 uncommitted change").
+    let gh = GhCli::with_runner(
+        FakeRunner::new(true)
+            .ok(
+                CREATE_ARGS,
+                0,
+                &format!("Warning: 1 uncommitted change\n{NEW_PR_URL}\n"),
+                "",
+            )
+            .ok(NEW_PR_VIEW_ARGS, 0, NEW_PR_VIEW, ""),
+    );
+    assert_eq!(gh.create_pr(repo(), &create_request()).unwrap().number, 128);
+}
+
+#[test]
+fn create_pr_reads_the_branch_when_gh_prints_no_url() {
+    let gh = GhCli::with_runner(
+        FakeRunner::new(true)
+            .ok(CREATE_ARGS, 0, "", "")
             .ok(VIEW_ARGS, 0, PR_OPEN, ""),
     );
     let pr = gh.create_pr(repo(), &create_request()).unwrap();
     assert_eq!(pr.number, 128);
     assert_eq!(pr.state, PrState::Open);
+}
+
+#[test]
+fn create_pr_succeeds_from_the_url_when_neither_read_finds_the_pr() {
+    // The PR exists (gh printed its URL); a failed view and a lagging search
+    // must not turn a created PR into a failed handoff.
+    let gh = GhCli::with_runner(
+        FakeRunner::new(true)
+            .ok(
+                &format!("{CREATE_ARGS} --draft"),
+                0,
+                &format!("{NEW_PR_URL}\n"),
+                "",
+            )
+            .ok(NEW_PR_VIEW_ARGS, 1, "", "HTTP 502: Bad Gateway\n")
+            .ok(VIEW_ARGS, 0, "[]", ""),
+    );
+    let mut req = create_request();
+    req.draft = true;
+    let pr = gh.create_pr(repo(), &req).unwrap();
+    assert_eq!(pr.number, 128);
+    assert_eq!(pr.state, PrState::Draft);
+    assert_eq!(pr.title, "Add worktree navigation sidebar");
+    assert_eq!(pr.url.as_deref(), Some(NEW_PR_URL));
+}
+
+#[test]
+fn create_pr_ignores_a_printed_url_that_is_not_a_pull_request() {
+    // Only an http(s) `/pull/<n>` URL is trusted; anything else falls back to
+    // the branch read, and with no PR there it is still an error.
+    let gh = GhCli::with_runner(
+        FakeRunner::new(true)
+            .ok(CREATE_ARGS, 0, "file:///etc/passwd/pull/1\n", "")
+            .ok(VIEW_ARGS, 0, "[]", ""),
+    );
+    let err = gh.create_pr(repo(), &create_request()).unwrap_err();
+    assert!(matches!(err, ForgeError::Parse { .. }), "{err:?}");
 }
 
 #[test]
@@ -374,6 +448,11 @@ fn create_pr_surfaces_gh_failures() {
     assert!(
         matches!(&err, ForgeError::CommandFailed { message } if message.contains("No commits")),
         "{err:?}"
+    );
+    // A plain exit code, and the command named once.
+    assert_eq!(
+        err.to_string(),
+        "gh pr create failed (exit code 1): pull request create failed: GraphQL: No commits between main and feat/nav"
     );
 }
 
@@ -448,4 +527,484 @@ fn missing_gh_binary_degrades_gracefully() {
 fn present_gh_binary_reports_available() {
     let gh = GhCli::with_runner(FakeRunner::new(true));
     assert!(gh.available());
+}
+
+// ---- pr_head_checks, failed_log, mark_ready --------------------------------
+
+const HEAD_CHECKS_MIXED: &str = include_str!("../fixtures/pr_head_checks_mixed.json");
+const PR_URL: &str = "https://github.com/o/r/pull/128";
+const HEAD_CHECKS_ARGS: &str =
+    "pr view --json headRefOid,baseRefName,state,isDraft,mergeable,statusCheckRollup -- https://github.com/o/r/pull/128";
+
+#[test]
+fn head_checks_map_check_runs_and_status_contexts() {
+    let gh =
+        GhCli::with_runner(FakeRunner::new(true).ok(HEAD_CHECKS_ARGS, 0, HEAD_CHECKS_MIXED, ""));
+    let hc = gh.pr_head_checks(repo(), PR_URL).unwrap().unwrap();
+    assert_eq!(hc.head, "9f3c2a1b7d");
+    // The branch the PR is based on: a stacked PR's is the one below.
+    assert_eq!(hc.base, "feat/big-1");
+    assert_eq!(hc.state, PrState::Draft);
+    assert_eq!(hc.mergeable.as_deref(), Some("MERGEABLE"));
+    let got: Vec<(&str, CheckStatus, Option<&str>)> = hc
+        .checks
+        .iter()
+        .map(|c| (c.name.as_str(), c.status, c.url.as_deref()))
+        .collect();
+    assert_eq!(
+        got,
+        vec![
+            (
+                "test",
+                CheckStatus::Pass,
+                Some("https://github.com/o/r/actions/runs/101/job/1")
+            ),
+            (
+                "clippy",
+                CheckStatus::Fail,
+                Some("https://github.com/o/r/actions/runs/102/job/2")
+            ),
+            (
+                "docs",
+                CheckStatus::Skipped,
+                Some("https://github.com/o/r/actions/runs/103/job/3")
+            ),
+            (
+                "windows",
+                CheckStatus::Running,
+                Some("https://github.com/o/r/actions/runs/104/job/4")
+            ),
+            ("queued", CheckStatus::Running, None),
+            ("ci/legacy", CheckStatus::Pass, Some("https://ci.example/1")),
+            ("ci/broken", CheckStatus::Fail, None),
+            ("ci/wait", CheckStatus::Running, None),
+        ]
+    );
+}
+
+#[test]
+fn no_pr_is_none_for_head_checks() {
+    let gh = GhCli::with_runner(FakeRunner::new(true).ok(
+        HEAD_CHECKS_ARGS,
+        1,
+        "",
+        "no pull requests found for branch \"feat/nav\"\n",
+    ));
+    assert_eq!(gh.pr_head_checks(repo(), PR_URL).unwrap(), None);
+}
+
+#[test]
+fn head_checks_failure_is_an_error() {
+    let gh = GhCli::with_runner(FakeRunner::new(true).ok(HEAD_CHECKS_ARGS, 1, "", "boom"));
+    assert!(matches!(
+        gh.pr_head_checks(repo(), PR_URL),
+        Err(ForgeError::CommandFailed { .. })
+    ));
+}
+
+#[test]
+fn mark_ready_passes_the_url_after_the_separator() {
+    let gh = GhCli::with_runner(FakeRunner::new(true).ok(
+        "pr ready -- https://github.com/o/r/pull/128",
+        0,
+        "",
+        "",
+    ));
+    gh.mark_ready(repo(), PR_URL).unwrap();
+    let gh = GhCli::with_runner(FakeRunner::new(true).ok("pr ready -- --web", 0, "", ""));
+    gh.mark_ready(repo(), "--web").unwrap();
+}
+
+#[test]
+fn failed_log_returns_stdout() {
+    let gh = GhCli::with_runner(FakeRunner::new(true).ok(
+        "run view 102 --log-failed",
+        0,
+        "step\terror here\n",
+        "",
+    ));
+    assert_eq!(gh.failed_log(repo(), 102).unwrap(), "step\terror here\n");
+}
+
+#[test]
+fn completed_check_run_conclusions_stale_skips_and_unknown_fails() {
+    let json = r#"{"headRefOid":"a","isDraft":false,"state":"OPEN","statusCheckRollup":[
+        {"__typename":"CheckRun","name":"stale","status":"COMPLETED","conclusion":"STALE","detailsUrl":""},
+        {"__typename":"CheckRun","name":"odd","status":"COMPLETED","conclusion":"SOMETHING_NEW","detailsUrl":""},
+        {"__typename":"CheckRun","name":"empty","status":"COMPLETED","conclusion":"","detailsUrl":""},
+        {"__typename":"CheckRun","name":"cancelled","status":"COMPLETED","conclusion":"CANCELLED","detailsUrl":""}]}"#;
+    let gh = GhCli::with_runner(FakeRunner::new(true).ok(HEAD_CHECKS_ARGS, 0, json, ""));
+    let hc = gh.pr_head_checks(repo(), PR_URL).unwrap().unwrap();
+    let got: Vec<CheckStatus> = hc.checks.iter().map(|c| c.status).collect();
+    assert_eq!(
+        got,
+        vec![
+            CheckStatus::Skipped,
+            CheckStatus::Fail,
+            CheckStatus::Fail,
+            CheckStatus::Fail
+        ]
+    );
+}
+
+#[test]
+fn unresolvable_pr_url_is_none_for_head_checks() {
+    let gh = GhCli::with_runner(FakeRunner::new(true).ok(
+        HEAD_CHECKS_ARGS,
+        1,
+        "",
+        "GraphQL: Could not resolve to a PullRequest with the number of 128. (repository.pullRequest)\n",
+    ));
+    assert_eq!(gh.pr_head_checks(repo(), PR_URL).unwrap(), None);
+}
+
+#[test]
+fn head_checks_read_whether_the_pr_merges() {
+    let view = |mergeable: &str| {
+        format!(
+            r#"{{"headRefOid":"a","isDraft":true,"state":"OPEN"{mergeable},"statusCheckRollup":[]}}"#
+        )
+    };
+    let read = |json: String| {
+        let gh = GhCli::with_runner(FakeRunner::new(true).ok(HEAD_CHECKS_ARGS, 0, &json, ""));
+        gh.pr_head_checks(repo(), PR_URL)
+            .unwrap()
+            .unwrap()
+            .mergeable
+    };
+    assert_eq!(
+        read(view(r#","mergeable":"CONFLICTING""#)).as_deref(),
+        Some("CONFLICTING")
+    );
+    assert_eq!(
+        read(view(r#","mergeable":"UNKNOWN""#)).as_deref(),
+        Some("UNKNOWN")
+    );
+    // An older gh, or a field GitHub left out: not known.
+    assert_eq!(read(view("")), None);
+    assert_eq!(read(view(r#","mergeable":"""#)), None);
+    assert_eq!(read(view(r#","mergeable":null"#)), None);
+}
+
+#[test]
+fn edit_pr_base_passes_the_url_after_the_separator() {
+    let gh = GhCli::with_runner(FakeRunner::new(true).ok(
+        "pr edit --base feat/idea-1 -- https://github.com/o/r/pull/128",
+        0,
+        "",
+        "",
+    ));
+    gh.edit_pr_base(repo(), PR_URL, "feat/idea-1").unwrap();
+
+    let failing = GhCli::with_runner(FakeRunner::new(true).ok(
+        "pr edit --base main -- https://github.com/o/r/pull/128",
+        1,
+        "",
+        "no such branch\n",
+    ));
+    match failing.edit_pr_base(repo(), PR_URL, "main") {
+        Err(ForgeError::CommandFailed { message }) => {
+            assert!(message.contains("no such branch"), "{message}")
+        }
+        other => panic!("expected CommandFailed, got {other:?}"),
+    }
+}
+
+// ---- attachments (proof in the PR) -----------------------------------------
+
+fn attachment(path: &str, alt: &str) -> forge::Attachment {
+    forge::Attachment {
+        path: path.into(),
+        alt: alt.into(),
+    }
+}
+
+#[test]
+fn create_passes_attachments() {
+    let mut req = create_request();
+    req.attach = vec![
+        attachment("/wt/.harness/proof/login.png", "The login\nerror, #2"),
+        attachment("/wt/.harness/proof/walk.mp4", ""),
+    ];
+    let gh = GhCli::with_runner(
+        FakeRunner::new(true)
+            .ok(
+                &format!(
+                    "{CREATE_ARGS} --attach /wt/.harness/proof/login.png#The login error 2 \
+                     --attach /wt/.harness/proof/walk.mp4"
+                ),
+                0,
+                &format!("{NEW_PR_URL}\n"),
+                "",
+            )
+            .ok(NEW_PR_VIEW_ARGS, 0, NEW_PR_VIEW, ""),
+    );
+    let pr = gh.create_pr(repo(), &req).unwrap();
+    assert_eq!(pr.number, 128);
+    assert!(pr.attach_failed.is_empty(), "{:?}", pr.attach_failed);
+
+    // At most 50 go to gh; the rest count as not attached.
+    let mut req = create_request();
+    req.attach = (0..51)
+        .map(|i| attachment(&format!("/p/{i}.png"), ""))
+        .collect();
+    let sent: Vec<String> = (0..50).map(|i| format!("--attach /p/{i}.png")).collect();
+    let gh = GhCli::with_runner(
+        FakeRunner::new(true)
+            .ok(
+                &format!("{CREATE_ARGS} {}", sent.join(" ")),
+                0,
+                &format!("{NEW_PR_URL}\n"),
+                "",
+            )
+            .ok(NEW_PR_VIEW_ARGS, 0, NEW_PR_VIEW, ""),
+    );
+    let pr = gh.create_pr(repo(), &req).unwrap();
+    assert_eq!(
+        pr.attach_failed,
+        vec![std::path::PathBuf::from("/p/50.png")]
+    );
+}
+
+#[test]
+fn a_partial_upload_keeps_the_pr() {
+    let mut req = create_request();
+    req.attach = vec![
+        attachment("/wt/.harness/proof/a.png", "A"),
+        attachment("/wt/.harness/proof/b.png", "B"),
+    ];
+    let args = format!(
+        "{CREATE_ARGS} --attach /wt/.harness/proof/a.png#A --attach /wt/.harness/proof/b.png#B"
+    );
+    // gh names the file that failed: only that one is not attached.
+    let gh = GhCli::with_runner(
+        FakeRunner::new(true)
+            .ok(
+                &args,
+                1,
+                &format!("{NEW_PR_URL}\n"),
+                "failed to upload /wt/.harness/proof/b.png: HTTP 502\n",
+            )
+            .ok(NEW_PR_VIEW_ARGS, 0, NEW_PR_VIEW, ""),
+    );
+    let pr = gh.create_pr(repo(), &req).unwrap();
+    assert_eq!(pr.number, 128);
+    assert_eq!(pr.url.as_deref(), Some(NEW_PR_URL));
+    assert_eq!(
+        pr.attach_failed,
+        vec![std::path::PathBuf::from("/wt/.harness/proof/b.png")]
+    );
+
+    // gh's words name no file: every one counts as not attached, and the PR
+    // is still the one it printed, even when it can't be read back.
+    let gh = GhCli::with_runner(
+        FakeRunner::new(true)
+            .ok(
+                &args,
+                1,
+                &format!("{NEW_PR_URL}\n"),
+                "some uploads failed\n",
+            )
+            .ok(NEW_PR_VIEW_ARGS, 1, "", "HTTP 502\n"),
+    );
+    let pr = gh.create_pr(repo(), &req).unwrap();
+    assert_eq!(pr.number, 128);
+    assert_eq!(pr.attach_failed.len(), 2);
+
+    // A failure with no URL printed is still a failed create.
+    let gh = GhCli::with_runner(FakeRunner::new(true).ok(&args, 1, "", "no commits\n"));
+    assert!(matches!(
+        gh.create_pr(repo(), &req),
+        Err(ForgeError::CommandFailed { .. })
+    ));
+}
+
+#[test]
+fn edit_pr_proof_replaces_the_body_and_attaches() {
+    let attach = [attachment("/wt/.harness/proof/a.png", "A")];
+    let args = "pr edit --body new body --attach /wt/.harness/proof/a.png#A -- \
+                https://github.com/o/r/pull/128";
+    let gh = GhCli::with_runner(FakeRunner::new(true).ok(args, 0, PR_URL, ""));
+    assert_eq!(
+        gh.edit_pr_proof(repo(), PR_URL, Some("new body"), &attach),
+        Ok(vec![])
+    );
+    // A partial upload updates the PR all the same.
+    let gh = GhCli::with_runner(FakeRunner::new(true).ok(args, 1, PR_URL, "upload failed\n"));
+    assert_eq!(
+        gh.edit_pr_proof(repo(), PR_URL, Some("new body"), &attach),
+        Ok(vec![std::path::PathBuf::from("/wt/.harness/proof/a.png")])
+    );
+    // Nothing to attach: the body alone; a failure is an error.
+    let gh = GhCli::with_runner(FakeRunner::new(true).ok(
+        "pr edit --body b -- https://github.com/o/r/pull/128",
+        1,
+        "",
+        "HTTP 502\n",
+    ));
+    assert!(matches!(
+        gh.edit_pr_proof(repo(), PR_URL, Some("b"), &[]),
+        Err(ForgeError::CommandFailed { .. })
+    ));
+}
+
+#[test]
+fn supports_attach_reads_help_once() {
+    let help = "USAGE\n  gh pr create [flags]\n\nFLAGS\n      --attach file   Attach an image or video file\n";
+    // The FakeRunner answers each command once: a second read would panic.
+    let gh = GhCli::with_runner(FakeRunner::new(true).ok("pr create --help", 0, help, ""));
+    assert!(gh.supports_attach());
+    assert!(gh.supports_attach());
+    let old = GhCli::with_runner(FakeRunner::new(true).ok(
+        "pr create --help",
+        0,
+        "FLAGS\n  -b, --body string\n",
+        "",
+    ));
+    assert!(!old.supports_attach());
+    assert!(!old.supports_attach());
+    // No gh at all: nothing is run.
+    assert!(!GhCli::with_runner(FakeRunner::new(false)).supports_attach());
+}
+
+// ---- the body as a file (Windows argv limit) -------------------------------
+
+/// [`FakeRunner`], also noting what the body file at `file` held each time
+/// gh ran (`None` when there was none).
+struct ReadsBodyFile {
+    inner: FakeRunner,
+    file: std::path::PathBuf,
+    seen: Mutex<Vec<Option<String>>>,
+}
+
+impl CommandRunner for ReadsBodyFile {
+    fn run(&self, cwd: Option<&Path>, program: &str, args: &[&str]) -> io::Result<CommandOutput> {
+        if args != ["--version"] {
+            self.seen
+                .lock()
+                .unwrap()
+                .push(std::fs::read_to_string(&self.file).ok());
+        }
+        self.inner.run(cwd, program, args)
+    }
+}
+
+fn reads_body_file(dir: &Path, inner: FakeRunner) -> GhCli<ReadsBodyFile> {
+    GhCli::with_runner(ReadsBodyFile {
+        inner,
+        file: dir.join(".harness").join("pr-body.md"),
+        seen: Mutex::new(Vec::new()),
+    })
+    .with_body_file(".harness/pr-body.md")
+}
+
+#[test]
+fn create_hands_the_body_over_in_a_file() {
+    let dir = tempfile::tempdir().unwrap();
+    let args = "pr create --head feat/nav --title Add worktree navigation sidebar \
+                --body-file .harness/pr-body.md --base main";
+    let gh = reads_body_file(
+        dir.path(),
+        FakeRunner::new(true)
+            .ok(args, 0, &format!("{NEW_PR_URL}\n"), "")
+            .ok(NEW_PR_VIEW_ARGS, 0, NEW_PR_VIEW, ""),
+    );
+    // `.harness/` is made when it is missing.
+    let pr = gh.create_pr(dir.path(), &create_request()).unwrap();
+    assert_eq!(pr.number, 128);
+    // The create read the body from the file; it is gone once gh returned.
+    assert_eq!(
+        *gh.runner().seen.lock().unwrap(),
+        vec![Some("body".to_string()), None]
+    );
+    let file = dir.path().join(".harness").join("pr-body.md");
+    assert!(!file.exists());
+    // A link left at the file's place is replaced, not written through.
+    #[cfg(unix)]
+    {
+        let elsewhere = dir.path().join("elsewhere.md");
+        std::fs::write(&elsewhere, "keep").unwrap();
+        std::os::unix::fs::symlink(&elsewhere, &file).unwrap();
+        let gh = reads_body_file(
+            dir.path(),
+            FakeRunner::new(true)
+                .ok(args, 0, &format!("{NEW_PR_URL}\n"), "")
+                .ok(NEW_PR_VIEW_ARGS, 0, NEW_PR_VIEW, ""),
+        );
+        gh.create_pr(dir.path(), &create_request()).unwrap();
+        assert_eq!(gh.runner().seen.lock().unwrap()[0].as_deref(), Some("body"));
+        assert_eq!(std::fs::read_to_string(&elsewhere).unwrap(), "keep");
+        assert!(std::fs::symlink_metadata(&file).is_err());
+    }
+    // A failed create removes it too.
+    let gh = reads_body_file(
+        dir.path(),
+        FakeRunner::new(true).ok(args, 1, "", "HTTP 502\n"),
+    );
+    assert!(gh.create_pr(dir.path(), &create_request()).is_err());
+    assert_eq!(
+        *gh.runner().seen.lock().unwrap(),
+        vec![Some("body".to_string())]
+    );
+    assert!(!file.exists());
+}
+
+#[test]
+fn edit_pr_proof_hands_the_body_over_in_a_file() {
+    let dir = tempfile::tempdir().unwrap();
+    let attach = [attachment("./.harness/proof/a.png", "A")];
+    let args = "pr edit --body-file .harness/pr-body.md --attach ./.harness/proof/a.png#A \
+                -- https://github.com/o/r/pull/128";
+    let gh = reads_body_file(dir.path(), FakeRunner::new(true).ok(args, 0, PR_URL, ""));
+    assert_eq!(
+        gh.edit_pr_proof(dir.path(), PR_URL, Some("new body"), &attach),
+        Ok(vec![])
+    );
+    assert_eq!(
+        *gh.runner().seen.lock().unwrap(),
+        vec![Some("new body".to_string())]
+    );
+    assert!(!dir.path().join(".harness").join("pr-body.md").exists());
+}
+
+#[test]
+fn edit_pr_proof_without_a_body_keeps_the_prs_own() {
+    let attach = [attachment("./.harness/proof/a.png", "A")];
+    // No body flag: gh keeps the body and appends the attachment.
+    let args = "pr edit --attach ./.harness/proof/a.png#A -- https://github.com/o/r/pull/128";
+    let gh = GhCli::with_runner(FakeRunner::new(true).ok(args, 0, PR_URL, ""));
+    assert_eq!(gh.edit_pr_proof(repo(), PR_URL, None, &attach), Ok(vec![]));
+    // Nothing to send: gh is not run (the FakeRunner would panic).
+    let gh = GhCli::with_runner(FakeRunner::new(true));
+    assert_eq!(gh.edit_pr_proof(repo(), PR_URL, None, &[]), Ok(vec![]));
+}
+
+#[test]
+fn pr_body_reads_the_prs_body() {
+    let args = "pr view --json body -- https://github.com/o/r/pull/128";
+    let gh = GhCli::with_runner(FakeRunner::new(true).ok(
+        args,
+        0,
+        r#"{"body":"Adds it.\r\n\r\n---\r\nOpened by hand."}"#,
+        "",
+    ));
+    assert_eq!(
+        gh.pr_body(repo(), PR_URL).as_deref(),
+        Ok("Adds it.\r\n\r\n---\r\nOpened by hand.")
+    );
+    // A failed read is an error, never an empty body.
+    let gh = GhCli::with_runner(FakeRunner::new(true).ok(args, 1, "", "HTTP 502\n"));
+    assert!(matches!(
+        gh.pr_body(repo(), PR_URL),
+        Err(ForgeError::CommandFailed { .. })
+    ));
+    let gh = GhCli::with_runner(FakeRunner::new(true).ok(args, 0, "not json", ""));
+    assert!(matches!(
+        gh.pr_body(repo(), PR_URL),
+        Err(ForgeError::Parse { .. })
+    ));
+    assert_eq!(
+        GhCli::with_runner(FakeRunner::new(false)).pr_body(repo(), PR_URL),
+        Err(ForgeError::Unavailable)
+    );
 }

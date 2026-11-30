@@ -1,0 +1,231 @@
+# openOrchestra's Request to Ready PR blueprint: Request to PR, plus a review
+# by a second agent, a draft PR, and CI that must pass before the PR is
+# marked ready for review. Its triage, spec, plan, implement and verify
+# prompts are the ones in blueprints/default/stages/.
+blueprint:
+  name: Request to Ready PR
+  worker: foreman
+  start:
+    to: triage
+  stages:
+    triage:
+      about: |-
+        Reads the request and the code, then decides what it needs: just an answer, a direct change, or a spec first.
+      worker: builder
+      inputs: |-
+        request: the requester's ask in its exact words, with links and attachments.
+      outputs: |-
+        goal: answer, change, or unclear.
+        complexity: small, medium, or large, and any behavior choices left open.
+        spec: whether a spec is needed, and why.
+        answer: for an answer-only request, the answer; otherwise "none".
+      prompt:
+        file: stages/triage.md
+      to:
+        - stage: spec
+          when: A spec is needed, or the requester asked for one.
+        - stage: implement
+          when: The goal is a change, and no spec is needed.
+        - stage: handoff
+          when: Otherwise. The request was answer-only, or is unclear and waiting on the requester.
+    spec:
+      about: |-
+        Writes a short spec (behaviour, approach and checks) and commits it to the branch. Waits for your approval before anything is built.
+      worker: builder
+      approval: true
+      inputs: |-
+        request: the requester's ask in its exact words, with links and attachments.
+        triage: the triage outputs.
+        feedback: the requester's feedback on an earlier draft of this spec, if any.
+      outputs: |-
+        spec_path: the path of the committed spec file, relative to the repository root.
+        decisions: the choices the requester made, and the assumptions recorded.
+        open_questions: a JSON list of the decisions you could not make yourself, each {"question", "options" (optional), "recommended", "why"}; [] when there are none.
+      prompt:
+        file: stages/spec.md
+      to:
+        - stage: implement
+          when: The spec fits one pull request.
+        - stage: plan
+          when: The spec needs several pull requests.
+    plan:
+      about: |-
+        Breaks an approved spec into a build-ordered list of small pull requests, each leaving the code working, and checks that every requirement of the spec is covered. Waits for your approval, then builds the items one after another.
+      worker: builder
+      approval: true
+      split: implement
+      inputs: |-
+        request: the requester's ask in its exact words, with links and attachments.
+        triage: the triage outputs.
+        spec: the approved spec outputs.
+        feedback: the requester's feedback on an earlier draft of this plan, if any.
+      outputs: |-
+        items: a JSON list, in build order, of the pull requests to make, each {"title", "goal", "done_when", "files" (optional list of paths)}. Each one is small, testable on its own, and leaves the code working.
+        coverage: a JSON list with one entry per requirement of the spec, each {"requirement", "items"}, where items are the 1-based numbers of the entries in `items` that deliver it; a requirement no item delivers has "items": [].
+        plan_path: the path of the committed plan document, relative to the repository root.
+      prompt:
+        file: stages/plan.md
+      to: implement
+    implement:
+      about: |-
+        Makes the change, commits it, and runs the checks. Hands back a title and description for the pull request.
+      worker: builder
+      inputs: |-
+        request: the requester's ask in its exact words, with links and attachments.
+        triage: the triage outputs.
+        spec: the approved spec outputs, when there is one.
+        plan: the approved plan outputs, when there is one.
+      outputs: |-
+        summary: what changed and why, in a few sentences.
+        checks: the static checks and tests you ran, and their results.
+        pr_title: a pull request title.
+        pr_body: the pull request description, in Markdown.
+      prompt:
+        file: stages/implement.md
+      to: self_review
+    self_review:
+      about: |-
+        A second agent reviews the change as someone who did not write it, and says whether it needs fixes before a pull request is opened.
+      worker: builder
+      agent: other
+      effort: high
+      inputs: |-
+        request: the requester's ask in its exact words, with links and attachments.
+        triage: the triage outputs.
+        spec: the approved spec outputs, when there is one.
+        plan: the approved plan outputs, when there is one.
+        implement: the implement outputs.
+      outputs: |-
+        verdict: pass, or fixes when any finding is blocking.
+        findings: a JSON list of the problems found, each {"severity" ("blocking" or "nit"), "file", "line", "problem", "fix"}; [] when there are none.
+        notes: anything else the requester should know.
+      prompt:
+        file: stages/self_review.md
+      to:
+        - stage: code_review_fixes
+          when: The review found blocking issues.
+        - stage: verify
+          when: The review passed.
+    verify:
+      about: |-
+        Starts the app, proves the change on it with screenshots or a short video, and rates the merge risk. Stops the run after three rounds.
+      worker: builder
+      effort: high
+      max_rounds: 3
+      verifies: true
+      inputs: |-
+        request: the requester's ask in its exact words, with links and attachments.
+        triage: the triage outputs, when there is one.
+        spec: the approved spec outputs, when there is one.
+        plan: the approved plan outputs, when there is one.
+        implement: the implement outputs, when there is one.
+        self_review: the latest review's verdict and findings, when there is one.
+        code_review_fixes: the latest code-review fixes outputs, when there is one.
+        skills: the verification and merge-risk skill paths and the port to use (set by openOrchestra).
+      outputs: |-
+        ui_change: "yes" or "no", then a colon and a one-line reason (for example "yes: the export button moved to the toolbar").
+        works: works, broken (the change does not do what it should on the running app), or could_not_run (the app would not start: missing secrets, services, or a sandbox refusal).
+        proof: a JSON list of the proof files, each {"path", "caption"}, with paths relative to the worktree and under .harness/proof/; [] when there is none.
+        problems: for a broken result, a JSON list of what is wrong, each {"problem", "fix"}; [] otherwise.
+        risk: low, medium or high, as the merge-risk skill rates it.
+        risk_report: the merge-risk report, in the merge-risk skill's Markdown format.
+        gotchas: a JSON list of short lines worth adding to the verification skill; [] when there are none.
+      prompt:
+        file: stages/verify.md
+      to:
+        - stage: code_review_fixes
+          when: The app does not do what the change should.
+        - stage: sync_base
+          when: Otherwise. The app works, the change shows nothing a person sees, or the app could not run.
+    code_review_fixes:
+      about: |-
+        Fixes the blocking problems the review found, or the problems verify found on the running app, commits, and runs the checks. The review then runs again. Stops the run after two rounds.
+      worker: builder
+      max_rounds: 2
+      inputs: |-
+        request: the requester's ask in its exact words, with links and attachments.
+        spec: the approved spec outputs, when there is one.
+        implement: the implement outputs.
+        self_review: the review's verdict and findings.
+        verify: the latest verify outputs, when it found the app broken.
+      outputs: |-
+        summary: what you fixed and why, in a few sentences.
+        checks: the static checks and tests you ran, and their results.
+      prompt:
+        file: stages/code_review_fixes.md
+      to: self_review
+    sync_base:
+      about: |-
+        Done by openOrchestra itself: fetches and rebases the branch onto its base branch, so the pull request opens up to date. If the branch conflicts, an agent resolves the conflicts first.
+      worker: foreman
+      does: sync_base
+      inputs: |-
+        report: the previous stage's outputs.
+      prompt: Rebase the branch onto its base branch.
+      to:
+        - stage: create_pr
+        # The `when` is prose for people: openOrchestra picks this route for
+        # a conflict outcome, not by matching the text.
+        - stage: resolve_conflicts
+          when: The rebase stopped on a conflict.
+    resolve_conflicts:
+      about: |-
+        Resolves the conflicts a rebase onto the base branch stopped on, keeping both sides' intent, and finishes the rebase. Stops the run after two rounds.
+      worker: builder
+      max_rounds: 2
+      inputs: |-
+        request: the requester's ask in its exact words, with links and attachments.
+        sync_base: the base branch, the conflicting files and the git state.
+      outputs: |-
+        summary: how each conflict was resolved, in a few sentences.
+        checks: the static checks and tests you ran, and their results.
+      prompt:
+        file: stages/resolve_conflicts.md
+      to: sync_base
+    create_pr:
+      about: |-
+        Done by openOrchestra itself: pushes the branch and opens a draft pull request.
+      worker: foreman
+      does: open_pr
+      inputs: |-
+        report: the previous stage's outputs.
+      prompt: Open a draft pull request for the branch.
+      to: monitor_ci
+    monitor_ci:
+      about: |-
+        Done by openOrchestra itself: pushes any new commits and waits for the pull request's checks to finish.
+      worker: foreman
+      does: watch_ci
+      inputs: |-
+        report: the previous stage's outputs.
+      prompt: Wait for the pull request's checks to finish.
+      to:
+        - stage: handoff
+          when: green
+        - stage: ci_fixes
+          when: red
+    ci_fixes:
+      about: |-
+        Fixes the checks that failed on the pull request and commits. The checks then run again. Stops the run after three rounds.
+      worker: builder
+      max_rounds: 3
+      inputs: |-
+        request: the requester's ask in its exact words, with links and attachments.
+        spec: the approved spec outputs, when there is one.
+        implement: the implement outputs.
+        monitor_ci: the failing checks and their logs.
+      outputs: |-
+        summary: what you fixed and why, in a few sentences.
+        checks: the static checks and tests you ran, and their results.
+      prompt:
+        file: stages/ci_fixes.md
+      to: monitor_ci
+    handoff:
+      about: |-
+        Done by openOrchestra itself: marks the pull request ready for review once the checks are green, or reports the answer.
+      worker: foreman
+      does: deliver
+      inputs: |-
+        report: the previous stage's outputs.
+      prompt: Deliver the result to the requester, including the PR link when there is one.
+      to: end

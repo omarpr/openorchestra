@@ -48,7 +48,42 @@ pub(crate) const DEFAULT_ARGS: &[&str] = &[
     "--ask-for-approval",
     "on-request",
 ];
+/// The no-prompt launch of an `unattended` factory stage, in place of
+/// [`DEFAULT_ARGS`]: the same sandbox, and no approval prompts. Writes stay
+/// in the worktree, and network access keeps Codex's own default.
+pub(crate) const UNATTENDED_ARGS: Option<&[&str]> = Some(&[
+    "--sandbox",
+    "workspace-write",
+    "--ask-for-approval",
+    "never",
+]);
 const NO_DAEMON: &str = "--no-daemon";
+
+/// The `-c` override that makes the git paths a commit writes writable
+/// roots of Codex's workspace-write sandbox, which keeps every `.git`
+/// read-only. Checked with `codex sandbox` on 0.172.0, a linked worktree
+/// commits with exactly these: its own git dir (`--absolute-git-dir`: index,
+/// HEAD) and the common dir's (`--git-common-dir`) `objects`, `refs` and
+/// `logs`; each one left out fails the commit. The common dir's `hooks` and
+/// `config` stay read-only. A main checkout keeps its index and HEAD in the
+/// git dir itself, so that is its one root.
+pub(crate) fn writable_roots_args(git_dir: &Path, common_dir: &Path) -> Vec<String> {
+    let mut dirs = vec![git_dir.to_path_buf()];
+    if git_dir != common_dir {
+        dirs.extend(["objects", "refs", "logs"].map(|sub| common_dir.join(sub)));
+    }
+    let roots: Vec<String> = dirs
+        .iter()
+        .map(|dir| crate::task_context::toml_basic_string(&dir.to_string_lossy()))
+        .collect();
+    vec![
+        "-c".to_string(),
+        format!(
+            "sandbox_workspace_write.writable_roots=[{}]",
+            roots.join(", ")
+        ),
+    ]
+}
 
 pub struct CodexRuntime {
     state_dir: PathBuf,

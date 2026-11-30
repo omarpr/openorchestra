@@ -6,29 +6,17 @@ use super::*;
 impl HarnessWorkspace {
     /// Open a new tab in the active worktree's set and focus it.
     pub(crate) fn open_tab(&mut self, kind: TabKind, window: &mut Window, cx: &mut Context<Self>) {
-        self.open_tab_with_review(kind, None, window, cx);
-    }
-
-    pub(crate) fn open_review_chat(
-        &mut self,
-        review: ReviewFollowup,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) {
-        let Some(kind) = review.cli.agent_kind() else {
-            return;
-        };
-        self.open_tab_with_review(TabKind::Agent(kind), Some(review), window, cx);
-    }
-
-    fn open_tab_with_review(
-        &mut self,
-        kind: TabKind,
-        review: Option<ReviewFollowup>,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) {
         let Some(r) = self.resolve() else { return };
+        // One launch path for agents, wherever the tab goes.
+        if let TabKind::Agent(agent) = kind {
+            if self
+                .open_agent_tab_with(r, agent, None, true, None, window, cx)
+                .is_some()
+            {
+                self.focus_active_pane(window, cx);
+            }
+            return;
+        }
         // `main` is a read-only checkout with no agent (D8).
         // D8 revised (July 22, 2026): agents may run on main too — it is the
         // user's repo and their call. Worktrees remain the *recommended*
@@ -63,7 +51,6 @@ impl HarnessWorkspace {
 
         let tab_id = self.next_tab_id();
 
-        let mut pending_agent_launch = None;
         let (content, title) = match kind {
             TabKind::Shell => {
                 let session = self.has_tmux.then(|| {
@@ -85,28 +72,8 @@ impl HarnessWorkspace {
                     "❯_ shell".to_string(),
                 )
             }
-            TabKind::Agent(ref agent) => {
-                let prep = self.prepare_agent_launch(agent, &r, tab_id);
-                let session = self
-                    .has_tmux
-                    .then(|| crate::terminal_pane::TerminalSession {
-                        name: crate::tmux::session_name(&r.key, tab_id),
-                        attach_only: false,
-                        env: self.pane_env(&r),
-                    });
-                let label = agent.as_str().to_string();
-                let term_pane = cx.new(|cx| {
-                    TerminalPane::new_pending(
-                        r.path.clone(),
-                        label.clone(),
-                        session.as_ref().map(|s| s.name.clone()),
-                        window,
-                        cx,
-                    )
-                });
-                pending_agent_launch = Some((prep, session));
-                (TabContent::Terminal(term_pane), label)
-            }
+            // Handled above (`open_agent_tab_with`).
+            TabKind::Agent(_) => return,
             // Nothing to construct: the surface reads state the view already
             // holds, so the tab is a marker saying where to draw it.
             TabKind::Diff => (TabContent::Diff, "⑂ diff".to_string()),
@@ -145,10 +112,6 @@ impl HarnessWorkspace {
             }
         };
 
-        let agent_of_kind = match &kind {
-            TabKind::Agent(a) => Some(a.clone()),
-            _ => None,
-        };
         // Create the pane if it does not exist yet. This was `if let Some`,
         // and the else case silently dropped the tab — including a fully
         // constructed zed Workspace, whose own diagnostics all read healthy
@@ -160,84 +123,227 @@ impl HarnessWorkspace {
                 id: tab_id,
                 title,
                 content,
-                agent: agent_of_kind,
+                agent: None,
             },
         );
-        if let TabKind::Agent(a) = &kind {
-            // The transcript on record is an earlier session's, not this tab's.
-            self.remote.forget_session(&r.path, a.as_str());
-        }
         self.focus_active_pane(window, cx);
         self.save_panes(cx);
         if kind == TabKind::ReviewOverview {
             self.run_review_overview(cx);
         }
-        if let Some((prep, session)) = pending_agent_launch {
-            self.pending_agent_launches.insert(tab_id);
-            let key = r.key.clone();
-            let session_name = session.as_ref().map(|session| session.name.clone());
-            cx.spawn_in(window, async move |view, cx| {
-                let resolved = cx
-                    .background_executor()
-                    .spawn(async move { prep.resolve(review) })
-                    .await;
-                let launch = view
-                    .update_in(cx, |ws, window, cx| {
-                        if resolved.review_cli_missing {
-                            ws.abandon_missing_review_cli(
-                                &key,
-                                tab_id,
-                                &resolved.kind_label,
-                                window,
-                                cx,
-                            );
-                            return None;
-                        }
-                        let command = resolved.command;
-                        let pane = ws.panes.get_mut(&key)?;
-                        let tab = pane.tabs.iter_mut().find(|t| t.id == tab_id)?;
-                        let TabContent::Terminal(term_pane) = &tab.content else {
-                            return None;
-                        };
-                        let term_pane = term_pane.clone();
-                        let label = command
-                            .as_ref()
-                            .map(|c| c.label.clone())
-                            .unwrap_or_else(|| "shell".to_string());
-                        if tab.title != label {
-                            tab.title = label;
-                            ws.save_panes(cx);
-                        }
-                        let launch = term_pane
-                            .update(cx, |pane, cx| pane.launch(command, session, window, cx));
-                        cx.notify();
-                        Some(launch)
-                    })
-                    .ok()
-                    .flatten();
-                let started = match launch {
-                    Some(launch) => launch.await,
-                    None => false,
-                };
-                if started && let Some(name) = session_name {
-                    // A spawned client can still be creating its detached session.
-                    cx.background_executor()
-                        .spawn(async move { crate::tmux::wait_for_session(&name) })
-                        .await;
-                }
-                let _ = view.update(cx, |ws, cx| {
-                    ws.pending_agent_launches.remove(&tab_id);
-                    if started {
-                        ws.flush_a2a_inbox_for_pane(&key);
-                    }
-                    let active = ws.resolve().map(|r| r.key).unwrap_or_default();
-                    ws.evict_stale_panes(&active, cx);
-                    cx.notify();
-                });
-            })
-            .detach();
-        }
         cx.notify();
+    }
+
+    pub(crate) fn open_review_chat(
+        &mut self,
+        review: ReviewFollowup,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(kind) = review.cli.agent_kind() else {
+            return;
+        };
+        let Some(r) = self.resolve() else { return };
+        if self
+            .open_agent_tab_with(r, kind, Some(FirstTurn::Review(review)), true, None, window, cx)
+            .is_some()
+        {
+            self.focus_active_pane(window, cx);
+        }
+    }
+
+    /// Open a `kind` agent tab in `target`'s pane set, its CLI started with
+    /// `first` as the first user turn, and return the tab's id.
+    ///
+    /// `target` need not be selected: a factory stage opens its tab from a
+    /// background tick while the user is elsewhere. The selection, focus and
+    /// the pane's active tab stay where they are, even in the selected pane,
+    /// where a new visible tab would leave the keyboard on a hidden one. Only
+    /// a pane with no active tab shows it. A pane set that is not live yet is
+    /// built first, as selecting it would build it. `title` names the tab
+    /// for good; without one it is named for the agent's command.
+    pub(crate) fn open_agent_tab_at(
+        &mut self,
+        target: Resolved,
+        kind: AgentKind,
+        first: Option<FirstTurn>,
+        title: Option<String>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Option<u64> {
+        self.open_agent_tab_with(target, kind, first, false, title, window, cx)
+    }
+
+    /// [`Self::open_agent_tab_at`] with any first turn: every agent tab is
+    /// launched here. `activate` makes the new tab the pane's active tab, for
+    /// a tab the user asked for. Focus is the caller's too: a tab the user
+    /// asked for takes it, a background one does not. A `title` stays the
+    /// tab's title; without one the tab is named for the agent's command
+    /// once it is resolved.
+    #[allow(clippy::too_many_arguments)]
+    fn open_agent_tab_with(
+        &mut self,
+        r: Resolved,
+        agent: AgentKind,
+        first: Option<FirstTurn>,
+        activate: bool,
+        title: Option<String>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Option<u64> {
+        let selected = self.resolve().is_some_and(|s| s.key == r.key);
+        // A bare tab in a pane set that is not live would replace that
+        // worktree's saved tabs at the next save (see `open_browser_tab_in`),
+        // so the set is restored first.
+        if !selected
+            && !self.panes.contains_key(&r.key)
+            && !self.make_pane_live_unselected(&r, window, cx)
+        {
+            return None;
+        }
+        let tab_id = self.next_tab_id();
+        let prep = self.prepare_agent_launch(&agent, &r, tab_id);
+        let session = self
+            .has_tmux
+            .then(|| crate::terminal_pane::TerminalSession {
+                name: crate::tmux::session_name(&r.key, tab_id),
+                attach_only: false,
+                env: self.pane_env(&r),
+            });
+        let label = agent.as_str().to_string();
+        let term_pane = cx.new(|cx| {
+            TerminalPane::new_pending(
+                r.path.clone(),
+                label.clone(),
+                session.as_ref().map(|s| s.name.clone()),
+                window,
+                cx,
+            )
+        });
+        let activate = shows_new_tab(activate, self.panes.get(&r.key));
+        let fixed_title = title.is_some();
+        self.attach_tab_with(
+            &r.key,
+            Tab {
+                id: tab_id,
+                title: title.unwrap_or(label),
+                content: TabContent::Terminal(term_pane),
+                agent: Some(agent.clone()),
+            },
+            activate,
+        );
+        // The transcript on record is an earlier session's, not this tab's.
+        self.remote.forget_session(&r.path, agent.as_str());
+        self.save_panes(cx);
+        self.pending_agent_launches.insert(tab_id);
+        let key = r.key.clone();
+        let session_name = session.as_ref().map(|session| session.name.clone());
+        cx.spawn_in(window, async move |view, cx| {
+            let resolved = cx
+                .background_executor()
+                .spawn(async move { prep.resolve(first) })
+                .await;
+            let launch = view
+                .update_in(cx, |ws, window, cx| {
+                    if let Some(note) = &resolved.link_refused {
+                        ws.factory_stage_link_refused(&key, tab_id, note, window, cx);
+                        return None;
+                    }
+                    if resolved.review_cli_missing {
+                        ws.abandon_missing_review_cli(
+                            &key,
+                            tab_id,
+                            &resolved.kind_label,
+                            window,
+                            cx,
+                        );
+                        return None;
+                    }
+                    let command = resolved.command;
+                    let pane = ws.panes.get_mut(&key)?;
+                    let tab = pane.tabs.iter_mut().find(|t| t.id == tab_id)?;
+                    let TabContent::Terminal(term_pane) = &tab.content else {
+                        return None;
+                    };
+                    let term_pane = term_pane.clone();
+                    let label = command
+                        .as_ref()
+                        .map(|c| c.label.clone())
+                        .unwrap_or_else(|| "shell".to_string());
+                    if !fixed_title && tab.title != label {
+                        tab.title = label;
+                        ws.save_panes(cx);
+                    }
+                    let launch =
+                        term_pane.update(cx, |pane, cx| pane.launch(command, session, window, cx));
+                    cx.notify();
+                    Some(launch)
+                })
+                .ok()
+                .flatten();
+            let started = match launch {
+                Some(launch) => launch.await,
+                None => false,
+            };
+            if started && let Some(name) = session_name {
+                // A spawned client can still be creating its detached session.
+                cx.background_executor()
+                    .spawn(async move { crate::tmux::wait_for_session(&name) })
+                    .await;
+            }
+            let _ = view.update(cx, |ws, cx| {
+                ws.pending_agent_launches.remove(&tab_id);
+                if started {
+                    ws.flush_a2a_inbox_for_pane(&key);
+                }
+                let active = ws.resolve().map(|r| r.key).unwrap_or_default();
+                ws.evict_stale_panes(&active, cx);
+                cx.notify();
+            });
+        })
+        .detach();
+        cx.notify();
+        Some(tab_id)
+    }
+
+    /// Build the pane set of `target`, which is not selected, exactly as
+    /// selecting it would ([`Self::make_pane_live`]), and leave the
+    /// selection and focus as they were. Returns whether the set is live.
+    ///
+    /// The restore path reads the selection throughout (`open_tab`,
+    /// `restore_terminal_tab`, the editor workspace), so `target` stands in
+    /// as the selection while it runs and nothing is drawn in between. The
+    /// stand-in must resolve to `target`'s pane, or the tabs would land in
+    /// the wrong set with the wrong cwd. Nothing is evicted here: the pane on
+    /// screen is not the one being built, and the launch evicts once its tab
+    /// has started.
+    fn make_pane_live_unselected(
+        &mut self,
+        target: &Resolved,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        let stand_in = selection_for_pane_key(&target.key);
+        if self.resolve_selection(&stand_in).map(|r| r.key).as_deref() != Some(target.key.as_str())
+        {
+            log::warn!(
+                "no selection resolves to pane {}; agent tab not opened",
+                target.key
+            );
+            return false;
+        }
+        let focused = window.focused(cx);
+        let selection = std::mem::replace(&mut self.selection, stand_in);
+        self.make_pane_live(target, window, cx);
+        self.selection = selection;
+        // Restoring a pane focuses its active tab; the user is elsewhere.
+        if window.focused(cx) != focused {
+            match &focused {
+                Some(handle) => window.focus(handle, cx),
+                None => window.blur(cx),
+            }
+        }
+        self.panes.contains_key(&target.key)
     }
 
     /// The user tried to edit a diff line. A diff is a picture of a change, not
@@ -481,6 +587,118 @@ impl HarnessWorkspace {
         cx.notify();
     }
 
+    /// Close terminal tab `tab_id` of pane `key`, which need not be the
+    /// selected pane, stopping whatever runs in it. The selection stays,
+    /// and focus moves only when it was in the tab closed. A
+    /// pane set that is not live (evicted, or not rebuilt since a restart)
+    /// has the tab's session killed and its saved record dropped, or the
+    /// next restore would adopt the session again. Nothing happens for a
+    /// tab that is already gone.
+    pub(crate) fn close_tab_in(
+        &mut self,
+        key: &str,
+        tab_id: u64,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let selected = self.resolve().map(|r| r.key);
+        if let Some(pane) = self.panes.get(key) {
+            let Some(tab) = pane.tabs.iter().find(|t| t.id == tab_id) else {
+                return;
+            };
+            let TabContent::Terminal(term) = &tab.content else {
+                log::warn!("not closing tab {tab_id} of {key}: not a terminal");
+                return;
+            };
+            if selected.as_deref() == Some(key) && pane.active == tab_id {
+                // The tab on screen: `close_tab` shows the next one. It
+                // focuses that one too, which only the closed tab's own
+                // focus may become; focus elsewhere stays where it is.
+                let had_focus = term.read(cx).focus_handle(cx).contains_focused(window, cx);
+                let focused = window.focused(cx);
+                self.close_tab(tab_id, window, cx);
+                if !had_focus && window.focused(cx) != focused {
+                    match &focused {
+                        Some(handle) => window.focus(handle, cx),
+                        None => window.blur(cx),
+                    }
+                }
+                return;
+            }
+        } else if !self
+            .panes_state
+            .worktrees
+            .get(key)
+            .is_some_and(|w| w.tabs.iter().any(|t| t.id == tab_id))
+        {
+            return;
+        }
+        if self.has_tmux {
+            crate::tmux::kill_session(&crate::tmux::session_name(key, tab_id));
+        }
+        self.remote_unmark(key, Some(tab_id));
+        let path = self
+            .resolve_selection(&selection_for_pane_key(key))
+            .filter(|r| r.key == key)
+            .map(|r| r.path);
+        let agent = match self.panes.get(key) {
+            Some(pane) => pane
+                .tabs
+                .iter()
+                .find(|t| t.id == tab_id)
+                .and_then(|t| t.agent.clone()),
+            None => self.panes_state.worktrees.get(key).and_then(|w| {
+                w.tabs
+                    .iter()
+                    .find(|t| t.id == tab_id)
+                    .and_then(|t| match &t.kind {
+                        crate::panes_state::TabRecordKind::Agent(kind) => Some(kind.clone()),
+                        _ => None,
+                    })
+            }),
+        };
+        if let (Some(agent), Some(path)) = (&agent, &path) {
+            self.remote.forget_session(path, agent.as_str());
+            self.stop_agent(&crate::conductor::AgentTarget::new(path, Some(tab_id)));
+            let _ = std::fs::remove_file(agent_runtime::status_path(path, Some(tab_id)));
+        }
+        let Some(pane) = self.panes.get_mut(key) else {
+            if let Some(w) = self.panes_state.worktrees.get_mut(key) {
+                w.tabs.retain(|t| t.id != tab_id);
+                if w.active == Some(tab_id) {
+                    w.active = w.tabs.first().map(|t| t.id);
+                }
+            }
+            crate::panes_state::save(&self.panes_path, &mut self.panes_state);
+            cx.notify();
+            return;
+        };
+        let Some(ix) = pane.tabs.iter().position(|t| t.id == tab_id) else {
+            return;
+        };
+        pane.remove_tab_at(ix);
+        let emptied = pane.tabs.is_empty();
+        let others_have_agent = pane.tabs.iter().any(|t| t.agent.is_some());
+        if agent.is_some()
+            && !others_have_agent
+            && let Some(path) = &path
+        {
+            self.stop_agent(&crate::conductor::AgentTarget::new(path, None));
+        }
+        self.save_panes(cx);
+        // A worktree with no tabs is a dead end. The selected one gets a
+        // shell back, as `close_tab` gives it; one not on screen is dropped,
+        // so selecting it builds it afresh, a shell first.
+        if emptied {
+            if selected.as_deref() == Some(key) {
+                self.open_tab(TabKind::Shell, window, cx);
+            } else {
+                self.panes.remove(key);
+            }
+        }
+        cx.notify();
+    }
+
     /// Focus the active worktree's browser tab already showing `url`, or
     /// open a new browser tab just after the active tab (always a new, blank
     /// one for `None`). Returns the tab's id; `None` when no worktree is
@@ -687,7 +905,10 @@ impl HarnessWorkspace {
     /// (not covered by the maximized tools panel) and the window isn't
     /// minimized or hidden.
     fn shown_browser(&self) -> Option<EntityId> {
-        if self.browser_window_hidden || (self.prefs.diff_open && self.tools_maximized) {
+        if self.browser_window_hidden
+            || (self.prefs.diff_open && self.tools_maximized)
+            || self.center_covered()
+        {
             return None;
         }
         let r = self.resolve()?;
@@ -887,6 +1108,11 @@ impl HarnessWorkspace {
             } else {
                 self.settings_focus.restore(window, cx);
             }
+            return;
+        }
+        // The Factory view or the Workflows page covers the panes: the
+        // keyboard stays in it.
+        if self.focus_factory_view(window, cx) || self.focus_workflows_view(window, cx) {
             return;
         }
         let Some(r) = self.resolve() else {
@@ -1090,11 +1316,16 @@ impl HarnessWorkspace {
             return false;
         }
 
+        // Editor, chat and diff tabs are rebuilt with fresh ids: saved id →
+        // new id, so a saved active tab among them is still the one shown.
+        let mut renumbered: Vec<(u64, u64)> = Vec::new();
         for (id, kind, title) in records {
             match kind {
-                K::Editor => self.open_tab(TabKind::Editor, window, cx),
-                K::Chat => self.open_tab(TabKind::Chat, window, cx),
-                K::Diff => self.open_tab(TabKind::Diff, window, cx),
+                K::Editor => {
+                    renumbered.extend(self.reopen_tab(key, id, TabKind::Editor, window, cx))
+                }
+                K::Chat => renumbered.extend(self.reopen_tab(key, id, TabKind::Chat, window, cx)),
+                K::Diff => renumbered.extend(self.reopen_tab(key, id, TabKind::Diff, window, cx)),
                 K::ReviewOverview(saved) => {
                     let mut overview = OverviewTab {
                         preferences: self.prefs.review_overview.clone(),
@@ -1147,22 +1378,17 @@ impl HarnessWorkspace {
             }
         }
 
-        // Restore the active tab if its id survived (ids are stable for
-        // terminal/agent tabs; editor/chat drew fresh ids so may not match).
+        // Restore the active tab: the saved one, under its new id when it
+        // was rebuilt with one.
         if let Some(pane) = self.panes.get_mut(key) {
-            let saved = saved_active.filter(|a| pane.tabs.iter().any(|t| t.id == *a));
-            // No usable saved choice (e.g. tabs recovered from orphaned tmux
-            // sessions): open on the oldest agent, the one holding the longest
-            // conversation and the one A2A should deliver to, not whichever
-            // tab happened to be rebuilt last.
-            let pick = saved.or_else(|| {
-                pane.tabs
-                    .iter()
-                    .filter(|t| t.agent.is_some())
-                    .map(|t| t.id)
-                    .min()
-            });
-            if let Some(active) = pick {
+            let tabs: Vec<u64> = pane.tabs.iter().map(|t| t.id).collect();
+            let agents: Vec<u64> = pane
+                .tabs
+                .iter()
+                .filter(|t| t.agent.is_some())
+                .map(|t| t.id)
+                .collect();
+            if let Some(active) = restored_active(saved_active, &renumbered, &tabs, &agents) {
                 pane.active = active;
                 self.focus_active_pane(window, cx);
             }
@@ -1269,7 +1495,37 @@ impl HarnessWorkspace {
         );
     }
 
+    /// Rebuild saved tab `saved_id` of pane `key` as a new `kind` tab, which
+    /// draws a fresh id. Returns `(saved_id, new id)` when one tab was added.
+    fn reopen_tab(
+        &mut self,
+        key: &str,
+        saved_id: u64,
+        kind: TabKind,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Option<(u64, u64)> {
+        let ids = |ws: &Self| -> Vec<u64> {
+            ws.panes
+                .get(key)
+                .map(|p| p.tabs.iter().map(|t| t.id).collect())
+                .unwrap_or_default()
+        };
+        let before = ids(self);
+        self.open_tab(kind, window, cx);
+        match ids(self).into_iter().filter(|t| !before.contains(t)).collect::<Vec<_>>()[..] {
+            [new_id] => Some((saved_id, new_id)),
+            _ => None,
+        }
+    }
+
     fn attach_tab(&mut self, key: &str, tab: Tab) {
+        self.attach_tab_with(key, tab, true);
+    }
+
+    /// [`Self::attach_tab`], making `tab` the pane's active tab only when
+    /// `activate` says so.
+    fn attach_tab_with(&mut self, key: &str, tab: Tab, activate: bool) {
         self.pane_clock = self.pane_clock.wrapping_add(1);
         let pane = self
             .panes
@@ -1280,8 +1536,58 @@ impl HarnessWorkspace {
                 last_used: 0,
             });
         pane.last_used = self.pane_clock;
-        pane.active = tab.id;
+        if activate {
+            pane.active = tab.id;
+        }
         pane.tabs.push(tab);
+    }
+}
+
+/// The active tab of a pane just restored from its saved tabs: the saved
+/// active tab, by its new id when it was rebuilt with one (`renumbered`,
+/// saved id → new id), if it is among `tabs`. With no usable saved choice
+/// (tabs recovered from orphaned tmux sessions, say), the oldest of
+/// `agents`: the one holding the longest conversation and the one A2A
+/// delivers to, not whichever tab happened to be rebuilt last. `None`
+/// leaves the pane on the last tab rebuilt.
+fn restored_active(
+    saved: Option<u64>,
+    renumbered: &[(u64, u64)],
+    tabs: &[u64],
+    agents: &[u64],
+) -> Option<u64> {
+    saved
+        .map(|a| {
+            renumbered
+                .iter()
+                .find(|(old, _)| *old == a)
+                .map_or(a, |(_, new)| *new)
+        })
+        .filter(|a| tabs.contains(a))
+        .or_else(|| agents.iter().copied().min())
+}
+
+/// Whether a tab opened into `pane` becomes its active tab: when the opener
+/// asked for that, or when the pane has no tab to show (none yet, or a set
+/// made only for file tabs). Otherwise the pane keeps showing what it showed.
+fn shows_new_tab(asked: bool, pane: Option<&PaneSet>) -> bool {
+    asked || pane.is_none_or(|p| p.active_tab().is_none())
+}
+
+/// The selection whose pane key is `key`: the inverse of `resolve`'s keys,
+/// for building a pane that is not selected. A caller checks the round trip
+/// (a legacy `task:<id>` key, say, has no selection).
+fn selection_for_pane_key(key: &str) -> Selection {
+    if let Some(repo) = key.strip_prefix("main:") {
+        Selection::Main(repo.to_string())
+    } else if let Some((task_id, member)) = a2a_broker::parse_task_member_pane_key(key) {
+        Selection::Task {
+            task_id: task_id.to_string(),
+            // The coordinator is what a task selection with no member shows.
+            member_id: (member != a2a_broker::COORDINATOR_TENANT).then(|| member.to_string()),
+        }
+    } else {
+        Selection::Worktree(key.to_string())
     }
 }
 
@@ -1427,6 +1733,68 @@ mod tests {
         assert_eq!(
             pane_owner("omar-harness/fix-login"),
             PaneOwner::Worktree("omar-harness/fix-login")
+        );
+    }
+
+    #[test]
+    fn a_restored_pane_keeps_an_active_tab_that_came_back_with_a_new_id() {
+        // Saved: shell 5 and diff 11, the diff active. A diff, editor or
+        // chat tab is rebuilt with a fresh id: here 12.
+        assert_eq!(restored_active(Some(11), &[(11, 12)], &[5, 12], &[]), Some(12));
+        // An agent tab keeps its id.
+        assert_eq!(restored_active(Some(8), &[(11, 12)], &[8, 12], &[8]), Some(8));
+        // A saved active that is gone: the oldest agent, else no choice.
+        assert_eq!(restored_active(Some(4), &[], &[5, 8, 9], &[9, 8]), Some(8));
+        assert_eq!(restored_active(None, &[], &[5], &[]), None);
+    }
+
+    #[test]
+    fn a_background_tab_leaves_the_active_tab_alone_unless_there_is_none() {
+        let pane = |active| PaneSet {
+            tabs: vec![Tab {
+                id: 1,
+                title: String::new(),
+                content: TabContent::Diff,
+                agent: None,
+            }],
+            active,
+            last_used: 0,
+        };
+        // A tab the user asked for always shows.
+        assert!(shows_new_tab(true, Some(&pane(1))));
+        // A background tab does not replace the tab on screen.
+        assert!(!shows_new_tab(false, Some(&pane(1))));
+        // With nothing to show (no set yet, or no valid active tab), it shows.
+        assert!(shows_new_tab(false, None));
+        assert!(shows_new_tab(false, Some(&pane(0))));
+    }
+
+    #[test]
+    fn a_pane_key_maps_back_to_the_selection_that_shows_it() {
+        assert_eq!(
+            selection_for_pane_key("main:omar-harness"),
+            Selection::Main("omar-harness".into())
+        );
+        assert_eq!(
+            selection_for_pane_key(&a2a_broker::task_member_pane_key(
+                "auth",
+                "omar-harness/auth"
+            )),
+            Selection::Task {
+                task_id: "auth".into(),
+                member_id: Some("omar-harness/auth".into()),
+            }
+        );
+        assert_eq!(
+            selection_for_pane_key(&a2a_broker::coordinator_pane_key("auth")),
+            Selection::Task {
+                task_id: "auth".into(),
+                member_id: None,
+            }
+        );
+        assert_eq!(
+            selection_for_pane_key("omar-harness/fix-login"),
+            Selection::Worktree("omar-harness/fix-login".into())
         );
     }
 

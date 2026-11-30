@@ -108,6 +108,8 @@ forge = { path = "../forge" }
 agent-runtime = { path = "../agent-runtime" }
 # Localhost A2A broker for multi-member task orchestration.
 a2a-broker = { path = "../a2a-broker" }
+# The software factory: blueprints, the stage run state machine, run files.
+factory = { path = "../factory" }
 # M8: the Phase 2 chat tab drives a `pi --mode rpc` sidecar through this.
 pi-client = { path = "../pi-client" }
 # oo-remote: phone-reachable HTTP/SSE server + embedded PWA for remote agent control.
@@ -193,13 +195,25 @@ env_logger = "0.11"
 # value (every content field is Option/#[serde(default)], so a partial object
 # deserializes cleanly). serde_json is already deep in the zed cone.
 serde = { version = "1", features = ["derive", "rc"] }
-serde_json = "1"
+# `raw_value`: factory_trust.rs rewrites an agent's own config keeping every
+# value it does not change byte for byte.
+serde_json = { version = "1", features = ["raw_value"] }
+# Format-preserving edit of Codex's config.toml (factory_trust.rs); the
+# version agent-runtime already uses.
+toml_edit = "0.25"
 # kill(pid, 0) liveness probe — unsticks an agent pill left on waiting/running
 # by a process that died without writing "idle".
 libc = "0.2"
 # Per-process CPU/RSS sampling for the sidebar resource band. 0.37.2 is already
 # resolved in this lockfile via the zed cone, so pinning here adds no new copy.
 sysinfo = "0.37"
+# Local UTC offset for the factory board's timestamps. 0.4.42 is already
+# resolved in this lockfile via the zed cone, so this adds no new copy.
+chrono = "0.4"
+# This Mac's IANA zone name, to tell a usage limit's named reset zone from
+# its own. 0.1.64 is already resolved in this lockfile through chrono, so
+# this adds no new copy.
+iana-time-zone = "0.1"
 # Only to name `Platform::update_jump_list`'s argument type in the link
 # routing wrapper (link_routing/platform.rs); gpui doesn't re-export it.
 # 1.16.1 is already resolved in this lockfile through gpui.
@@ -211,8 +225,9 @@ shlex = "1.3.0"
 # The conductor's frames are handed to gpui as `image::Frame`s. Already in
 # the lockfile via gpui, so this adds no new copy. `webp` decodes an Android
 # emulator skin's art (`devices::android::skin`); gpui enables it too, but
-# that isn't ours to rely on.
-image = { version = "0.25", default-features = false, features = ["webp"] }
+# that isn't ours to rely on. `bmp`, `tiff` and `png` turn a BMP or TIFF
+# pasted into a task's brief into a PNG (gpui enables them too).
+image = { version = "0.25", default-features = false, features = ["webp", "bmp", "tiff", "png"] }
 # Settings → Remote draws the "Add a device" QR from its modules (as divs), so
 # none of its image/svg renderers are needed.
 qrcode = { version = "0.14.1", default-features = false }

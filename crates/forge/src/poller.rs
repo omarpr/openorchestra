@@ -335,6 +335,7 @@ mod tests {
                 state: PrState::Open,
                 title: String::new(),
                 url: None,
+                attach_failed: Vec::new(),
             }),
             checks: vec![
                 CheckRun {

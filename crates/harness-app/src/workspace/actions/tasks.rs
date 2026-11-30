@@ -98,7 +98,8 @@ impl HarnessWorkspace {
             }
         });
         let brief = cx.new(|cx| {
-            let mut e = Editor::auto_height(3, 8, window, cx);
+            // Five lines even empty: the brief is the request.
+            let mut e = Editor::auto_height(5, 12, window, cx);
             e.set_placeholder_text("What should the agents work on?", window, cx);
             e
         });
@@ -109,13 +110,29 @@ impl HarnessWorkspace {
             e
         });
         let [brief_sub, branch_sub] = [&brief, &branch].map(|field| {
-            cx.subscribe(field, |_, _, event, cx| {
+            cx.subscribe(field, |ws, editor, event, cx| {
                 if matches!(event, editor::EditorEvent::BufferEdited) {
+                    if let Some(dialog) = ws.new_task.as_mut()
+                        && dialog.brief == editor
+                        && !editor.read(cx).text(cx).trim().is_empty()
+                    {
+                        dialog.factory_brief_required = false;
+                    }
                     cx.notify();
                 }
             })
         });
         window.focus(&name.focus_handle(cx), cx);
+        let listed: Vec<&str> = self
+            .factory
+            .workflows
+            .iter()
+            .map(|w| w.name.as_str())
+            .collect();
+        let workflow = crate::workspace::factory::initial_workflow(
+            self.prefs.factory_workflow.as_deref(),
+            &listed,
+        );
         self.new_task = Some(NewTaskDialog {
             focus: ui::ModalFocus::new(cx),
             name,
@@ -125,6 +142,15 @@ impl HarnessWorkspace {
             auto_branch_shown: auto,
             _field_subs: [name_sub, brief_sub, branch_sub],
             worktree_for: None,
+            factory: false,
+            factory_brief_required: false,
+            workflow,
+            factory_refusal: None,
+            approvals: std::collections::BTreeMap::new(),
+            step: Default::default(),
+            brief_images: Vec::new(),
+            brief_image_notes: Vec::new(),
+            pasted_images: 0,
         });
         self.edit = None;
         self.menu = None;
@@ -137,7 +163,176 @@ impl HarnessWorkspace {
         cx.notify();
     }
 
+    /// Whether the open New Task dialog offers "Run as factory": exactly one
+    /// project (the worktree form's, or one ticked in the picker) and a
+    /// default agent the factory can drive — the kind `create_named` uses.
+    pub(crate) fn new_task_factory_offered(&self) -> bool {
+        let Some(dialog) = self.new_task.as_ref() else {
+            return false;
+        };
+        let projects = if dialog.worktree_for.is_some() {
+            1
+        } else {
+            self.new_task_repos.len()
+        };
+        let kind = default_enabled_agent(&self.prefs);
+        let overridden = kind.as_ref().is_some_and(|k| self.has_command_override(k));
+        crate::workspace::factory::factory_offered(projects, kind.as_ref(), overridden)
+    }
+
+    /// Tick or untick "Run as factory".
+    pub(crate) fn toggle_new_task_factory(&mut self, cx: &mut Context<Self>) {
+        let Some(dialog) = self.new_task.as_mut() else {
+            return;
+        };
+        dialog.factory = !dialog.factory;
+        dialog.factory_brief_required = false;
+        dialog.factory_refusal = None;
+        dialog.step = crate::workspace::factory::new_task_step_back(dialog.step);
+        self.preset_new_task_approvals();
+        cx.notify();
+    }
+
+    /// The workflow the open New Task dialog's factory run would follow.
+    pub(crate) fn new_task_workflow(&self) -> Option<&::factory::Blueprint> {
+        let dialog = self.new_task.as_ref()?;
+        Some(crate::workspace::factory::workflow_named(
+            &self.factory.workflows,
+            &dialog.workflow,
+        ))
+    }
+
+    /// Pick the workflow the dialog's factory run follows; its approval
+    /// ticks start over from that workflow's marks.
+    pub(crate) fn pick_new_task_workflow(&mut self, name: &str, cx: &mut Context<Self>) {
+        let Some(dialog) = self.new_task.as_mut() else {
+            return;
+        };
+        if dialog.workflow == name {
+            return;
+        }
+        dialog.workflow = name.to_string();
+        dialog.factory_refusal = None;
+        self.preset_new_task_approvals();
+        cx.notify();
+    }
+
+    /// Why the open dialog's factory run of `workflow` could not start on a
+    /// task of the kind `create_named` would use: checked before the task
+    /// is created, with the closures [`Self::start_factory_run`] uses.
+    fn new_task_factory_refusal(&self, workflow: &str) -> Option<String> {
+        let kind = default_enabled_agent(&self.prefs)?;
+        crate::workspace::factory::factory_start_refusal(
+            &self.factory.workflows,
+            workflow,
+            &kind,
+            &crate::workspace::factory::agent_on_path,
+            &|k| self.has_command_override(k),
+        )
+    }
+
+    /// Fill the dialog's approval ticks from the chosen workflow while
+    /// "Run as factory" is on (a fresh preset each time it is ticked or
+    /// another workflow is picked); clear them while it is off.
+    pub(crate) fn preset_new_task_approvals(&mut self) {
+        let rows = self
+            .new_task_workflow()
+            .map(crate::workspace::factory::approval_rows)
+            .unwrap_or_default();
+        if let Some(dialog) = self.new_task.as_mut() {
+            dialog.approvals = if dialog.factory {
+                rows.into_iter().collect()
+            } else {
+                std::collections::BTreeMap::new()
+            };
+        }
+    }
+
+    /// Flip one stage's "Ask me before moving on" for the run being started.
+    /// A split stage's is locked on, so it never flips.
+    pub(crate) fn toggle_new_task_approval(&mut self, stage: &str, cx: &mut Context<Self>) {
+        if self
+            .new_task_workflow()
+            .is_some_and(|bp| crate::workspace::factory::approval_locked(bp, stage))
+        {
+            return;
+        }
+        if let Some(mark) = self
+            .new_task
+            .as_mut()
+            .and_then(|dialog| dialog.approvals.get_mut(stage))
+        {
+            *mark = !*mark;
+            cx.notify();
+        }
+    }
+
+    /// The dialog's primary button, or Enter: **Next** on a factory run's
+    /// first step, **Create** otherwise.
     pub(crate) fn submit_new_task(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        use crate::workspace::factory::{NewTaskPrimary, new_task_primary};
+        let factory = self.new_task_factory_offered() && self.new_task.as_ref().is_some_and(|d| d.factory);
+        let Some(step) = self.new_task.as_ref().map(|d| d.step) else {
+            return;
+        };
+        match new_task_primary(step, factory) {
+            NewTaskPrimary::Next => self.new_task_next(window, cx),
+            NewTaskPrimary::Create => self.create_new_task(window, cx),
+        }
+    }
+
+    /// **Back** on the workflow step: the first step again, everything
+    /// typed kept.
+    pub(crate) fn new_task_back(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(dialog) = self.new_task.as_mut() else {
+            return;
+        };
+        dialog.step = crate::workspace::factory::new_task_step_back(dialog.step);
+        window.focus(&dialog.name.focus_handle(cx), cx);
+        cx.notify();
+    }
+
+    /// **Next** on a factory run's first step: on to the workflow step,
+    /// unless the name or the brief is missing or the chosen workflow could
+    /// not start (its note shown, the first step kept).
+    fn new_task_next(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let refusal = self
+            .new_task
+            .as_ref()
+            .and_then(|dialog| self.new_task_factory_refusal(&dialog.workflow));
+        let Some(dialog) = self.new_task.as_mut() else {
+            return;
+        };
+        let name_missing = dialog.name.read(cx).text(cx).trim().is_empty();
+        let brief_missing = dialog.brief.read(cx).text(cx).trim().is_empty();
+        if name_missing {
+            dialog.name_required = true;
+            window.focus(&dialog.name.focus_handle(cx), cx);
+        } else if brief_missing {
+            dialog.factory_brief_required = true;
+            window.focus(&dialog.brief.focus_handle(cx), cx);
+        }
+        dialog.factory_refusal = refusal;
+        let stopped = name_missing || brief_missing || dialog.factory_refusal.is_some();
+        dialog.step = crate::workspace::factory::new_task_step_after_next(dialog.step, stopped);
+        if !stopped {
+            // The card itself, so Enter reaches its Create.
+            dialog.focus.focus(window, cx);
+        }
+        cx.notify();
+    }
+
+    /// **Create**: the task, and its factory run when one is on.
+    fn create_new_task(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        // A box ticked and then hidden (a second project added) does not count.
+        let offered = self.new_task_factory_offered();
+        // A factory run that could not start refuses the submit, so nothing
+        // is created for it.
+        let refusal = self
+            .new_task
+            .as_ref()
+            .filter(|dialog| dialog.factory && offered)
+            .and_then(|dialog| self.new_task_factory_refusal(&dialog.workflow));
         let Some(dialog) = self.new_task.as_mut() else {
             return;
         };
@@ -146,12 +341,31 @@ impl HarnessWorkspace {
         let worktree_for = dialog.worktree_for.clone();
         if name.is_empty() {
             dialog.name_required = true;
+            dialog.step = crate::workspace::factory::new_task_step_back(dialog.step);
             window.focus(&dialog.name.focus_handle(cx), cx);
             cx.notify();
             return;
         }
         let brief = dialog.brief.read(cx).text(cx);
         let brief = brief.trim().to_string();
+        if let Some(refusal) = refusal {
+            dialog.factory_refusal = Some(refusal);
+            cx.notify();
+            return;
+        }
+        let factory = dialog.factory && offered;
+        let workflow = dialog.workflow.clone();
+        let Some(approvals) = crate::workspace::factory::take_submit_approvals(
+            factory,
+            &brief,
+            &mut dialog.approvals,
+        ) else {
+            dialog.factory_brief_required = true;
+            dialog.step = crate::workspace::factory::new_task_step_back(dialog.step);
+            window.focus(&dialog.brief.focus_handle(cx), cx);
+            cx.notify();
+            return;
+        };
         let branch_raw = dialog.branch.read(cx).text(cx);
         let branch = {
             let t = branch_raw.trim();
@@ -161,8 +375,12 @@ impl HarnessWorkspace {
                 Some(t.to_string())
             }
         };
+        let images: Vec<worktrees::Attachment> = std::mem::take(&mut dialog.brief_images)
+            .into_iter()
+            .map(|image| image.attachment)
+            .collect();
         self.new_task = None;
-        match worktree_for {
+        let task_id = match worktree_for {
             // A project's worktree is exactly that one project. Swapped in for
             // the create only, so the TASKS dialog's own project selection is
             // still there the next time it opens.
@@ -172,31 +390,38 @@ impl HarnessWorkspace {
                     std::mem::replace(&mut self.new_task_home, repo.clone()),
                     std::mem::replace(&mut self.new_target_repo, repo),
                 );
-                self.create_named(&name, &brief, branch.as_deref(), window, cx);
+                let task_id =
+                    self.create_named(&name, &brief, &images, branch.as_deref(), window, cx);
                 (
                     self.new_task_repos,
                     self.new_task_home,
                     self.new_target_repo,
                 ) = saved;
+                task_id
             }
-            None => self.create_named(&name, &brief, branch.as_deref(), window, cx),
+            None => self.create_named(&name, &brief, &images, branch.as_deref(), window, cx),
+        };
+        if factory && let Some(task_id) = task_id {
+            self.start_factory_run(&task_id, &brief, &workflow, approvals, window, cx);
         }
     }
 
-    /// Create a task from a name, optional brief, and optional branch override.
-    /// An empty branch uses `feat/{name_slug}`.
+    /// Create a task from a name, optional brief (and its attached `images`),
+    /// and optional branch override. An empty branch uses `feat/{name_slug}`.
+    /// Returns the new task's id, or `None` when nothing was created.
     pub(crate) fn create_named(
         &mut self,
         name: &str,
         brief: &str,
+        images: &[worktrees::Attachment],
         branch: Option<&str>,
         window: &mut Window,
         cx: &mut Context<Self>,
-    ) {
+    ) -> Option<String> {
         if self.data.repos.is_empty() {
             self.set_note("add a project first".to_string());
             cx.notify();
-            return;
+            return None;
         }
         // Members: prefer explicit multi-select; fall back to new_target_repo.
         let mut member_names = self.new_task_repos.clone();
@@ -254,8 +479,24 @@ impl HarnessWorkspace {
                 // harness state (not project AGENTS.md). Setup runs visibly
                 // in the shell after select so the user can see script output.
                 let task = self.task_store.get(&task_id);
+                let mut images_failed = None;
                 if let Some(task) = task {
-                    if let Err(e) = write_task_brief(&tasks_root, &task.slug, brief) {
+                    // The images first, so the brief can list where they
+                    // were saved. A deleted task's folder stays behind, so
+                    // its images are cleared first, and none are saved into
+                    // a folder that still has them.
+                    let saved = match worktrees::replace_attachments(&tasks_root, &task.slug, images) {
+                        Ok(saved) => saved,
+                        Err(e) => {
+                            log::warn!("could not save the brief's images: {e}");
+                            images_failed = Some(e);
+                            Vec::new()
+                        }
+                    };
+                    // The brief names the images' copies in the worktree,
+                    // where every agent reads them without a prompt.
+                    let listed = worktrees::worktree_attachment_paths(&saved);
+                    if let Err(e) = write_task_brief(&tasks_root, &task.slug, brief, &listed) {
                         log::warn!("could not write task brief: {e}");
                     }
                     if let Err(e) = write_task_agent_context(task, &tasks_root) {
@@ -266,7 +507,12 @@ impl HarnessWorkspace {
                 if multi {
                     self.ensure_task_broker(&task_id);
                 }
-                self.set_note(format!("created task {name}"));
+                match images_failed {
+                    Some(e) => self.set_error_note(format!(
+                        "created task {name}, but could not save its images ({e})"
+                    )),
+                    None => self.set_note(format!("created task {name}")),
+                }
                 self.refresh(window, cx);
                 self.select(
                     Selection::Task {
@@ -278,12 +524,14 @@ impl HarnessWorkspace {
                 );
                 self.run_visible_setup_hooks(window, cx);
                 if multi {
-                    self.open_start_specialists(task_id, cx);
+                    self.open_start_specialists(task_id.clone(), cx);
                 }
+                Some(task_id)
             }
             Err(e) => {
                 self.set_error_note(format!("create failed: {e}"));
                 cx.notify();
+                None
             }
         }
     }

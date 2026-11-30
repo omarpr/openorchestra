@@ -60,6 +60,9 @@ struct Tracked {
     session_file: Option<PathBuf>,
     /// The tool its hook last said it was about to run.
     tool: Option<agent_runtime::ToolCall>,
+    /// When its status record last changed (state or timestamp): every
+    /// observed signal is one, as the watcher drops repeats.
+    signaled_at: Instant,
 }
 
 /// An event he's announcing for one agent, in place of its usual line.
@@ -196,7 +199,9 @@ impl Conductor {
                 since: legacy_state.and_then(|tracked| tracked.since),
                 session_file: None,
                 tool: None,
+                signaled_at: now,
             });
+        t.signaled_at = now;
         t.kind = kind;
         t.label = label;
         t.reason = reason;
@@ -235,6 +240,11 @@ impl Conductor {
         self.agents.get(target).map(|tracked| tracked.state)
     }
 
+    /// When `target`'s status record last changed: its last hook activity.
+    pub fn signaled_at(&self, target: &AgentTarget) -> Option<Instant> {
+        self.agents.get(target).map(|tracked| tracked.signaled_at)
+    }
+
     pub fn selection_target(
         &self,
         target: AgentTarget,
@@ -258,18 +268,37 @@ impl Conductor {
     /// The tab id of a waiting agent under `root`, when that wait is tagged
     /// with a tab. A legacy untagged wait returns `None` so navigation stays
     /// kind-based.
+    #[cfg(test)]
     pub fn waiting_tab(&self, root: &Path) -> Option<u64> {
+        self.waiting_tab_where(root, |_| true)
+    }
+
+    /// [`Self::waiting_tab`] over only the agents `keep` accepts: a
+    /// finished factory stage's tab, say, is left out.
+    pub fn waiting_tab_where(&self, root: &Path, keep: impl Fn(&AgentTarget) -> bool) -> Option<u64> {
         self.agents
             .iter()
-            .filter(|(target, tracked)| target.root == root && tracked.state == AgentState::Waiting)
+            .filter(|(target, tracked)| {
+                target.root == root && tracked.state == AgentState::Waiting && keep(target)
+            })
             .filter_map(|(target, _)| target.tab_id)
             .min()
     }
 
+    /// The state of every agent under `root` together: the most urgent one.
+    /// The app counts through [`Self::root_state_where`], which can leave
+    /// tabs out.
+    #[cfg(test)]
     pub fn root_state(&self, root: &Path) -> AgentState {
+        self.root_state_where(root, |_| true)
+    }
+
+    /// [`Self::root_state`] over only the agents under `root` that `keep`
+    /// accepts: a finished factory stage's tab, say, is left out.
+    pub fn root_state_where(&self, root: &Path, keep: impl Fn(&AgentTarget) -> bool) -> AgentState {
         self.agents
             .iter()
-            .filter(|(target, _)| target.root == root)
+            .filter(|(target, _)| target.root == root && keep(target))
             .map(|(_, tracked)| tracked.state)
             .max_by_key(|state| match state {
                 AgentState::Unknown => 0,
@@ -579,6 +608,32 @@ mod tests {
     }
 
     #[test]
+    fn every_signal_stamps_the_records_last_change() {
+        let t0 = Instant::now();
+        let target = AgentTarget::new(Path::new("/worktree"), Some(3));
+        let mut conductor = Conductor::default();
+        assert_eq!(conductor.signaled_at(&target), None);
+        let observe = |conductor: &mut Conductor, state, now| {
+            conductor.observe(
+                &target,
+                AgentKind::ClaudeCode,
+                state,
+                WaitReason::None,
+                None,
+                None,
+                "(app)".into(),
+                now,
+            )
+        };
+        observe(&mut conductor, AgentState::Running, t0);
+        assert_eq!(conductor.signaled_at(&target), Some(t0));
+        // A repeated Running (a new timestamp) is hook activity too.
+        let later = t0 + Duration::from_secs(5);
+        observe(&mut conductor, AgentState::Running, later);
+        assert_eq!(conductor.signaled_at(&target), Some(later));
+    }
+
+    #[test]
     fn a_waiting_tab_is_named_even_when_an_earlier_tab_is_running() {
         let now = Instant::now();
         let root = Path::new("/worktree");
@@ -598,7 +653,38 @@ mod tests {
         observe(&mut conductor, 7, AgentState::Running);
         observe(&mut conductor, 8, AgentState::Waiting);
         assert_eq!(conductor.waiting_tab(root), Some(8));
+        observe(&mut conductor, 9, AgentState::Waiting);
+        assert_eq!(conductor.waiting_tab_where(root, |t| t.tab_id != Some(8)), Some(9));
+        assert_eq!(conductor.waiting_tab_where(root, |_| false), None);
         assert_eq!(conductor.root_state(root), AgentState::Waiting);
+    }
+
+    #[test]
+    fn root_state_where_drops_filtered_tabs() {
+        let now = Instant::now();
+        let root = Path::new("/worktree");
+        let mut conductor = Conductor::default();
+        for (id, state) in [(7, AgentState::Waiting), (8, AgentState::Idle)] {
+            conductor.observe(
+                &AgentTarget::new(root, Some(id)),
+                AgentKind::Codex,
+                state,
+                WaitReason::None,
+                None,
+                None,
+                "(app)".into(),
+                now,
+            );
+        }
+        assert_eq!(conductor.root_state(root), AgentState::Waiting);
+        assert_eq!(
+            conductor.root_state_where(root, |t| t.tab_id != Some(7)),
+            AgentState::Idle
+        );
+        assert_eq!(
+            conductor.root_state_where(root, |_| false),
+            AgentState::Unknown
+        );
     }
 
     #[test]

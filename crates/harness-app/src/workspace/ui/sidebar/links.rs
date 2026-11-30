@@ -20,10 +20,17 @@ pub(crate) const ACTIVE_PULSE_PERIOD: f32 = 1.6;
 /// Member row height in the task block, fixed so the connector geometry
 /// below can be computed without layout feedback.
 pub(crate) const ROW_H: f32 = 26.0;
-/// The spine's x inside the task block's member gutter.
-pub(crate) const SPINE_X: f32 = 12.0;
-/// Where an elbow ends, just short of the row's text.
-pub(crate) const ELBOW_END_X: f32 = 20.0;
+/// The task tile's avatar side. Repo rows reserve the same width ahead of
+/// their label, so the label sits on the task title's column.
+pub(crate) const AVATAR: f32 = 22.0;
+/// Every row's inside padding in the task tile (`px_2`).
+pub(crate) const ROW_PAD_X: f32 = 8.0;
+/// The spine's left edge in the task tile: its 1px line centred under the
+/// avatar.
+pub(crate) const SPINE_X: f32 = ROW_PAD_X + (AVATAR - 1.0) / 2.0;
+/// Where an elbow ends: the avatar column's right edge, one gap short of the
+/// row's text.
+pub(crate) const ELBOW_END_X: f32 = ROW_PAD_X + AVATAR;
 
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub(crate) enum LinkEventKind {

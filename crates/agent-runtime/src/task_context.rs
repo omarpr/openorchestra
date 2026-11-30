@@ -96,7 +96,7 @@ fn shell_single_quote(s: &str) -> String {
 }
 
 /// TOML basic string literal suitable for `codex -c key=<value>`.
-fn toml_basic_string(s: &str) -> String {
+pub(crate) fn toml_basic_string(s: &str) -> String {
     let mut out = String::from('"');
     for ch in s.chars() {
         match ch {
@@ -107,6 +107,10 @@ fn toml_basic_string(s: &str) -> String {
             '\n' => out.push_str("\\n"),
             '\r' => out.push_str("\\r"),
             '\t' => out.push_str("\\t"),
+            '\u{8}' => out.push_str("\\b"),
+            '\u{c}' => out.push_str("\\f"),
+            // TOML allows no other control character raw in a basic string.
+            c if c.is_ascii_control() => out.push_str(&format!("\\u{:04X}", c as u32)),
             c => out.push(c),
         }
     }
@@ -118,6 +122,24 @@ fn toml_basic_string(s: &str) -> String {
 mod tests {
     use super::*;
     use std::path::PathBuf;
+
+    #[test]
+    fn toml_basic_strings_escape_every_control_character() {
+        assert_eq!(toml_basic_string("a\"b\\c"), r#""a\"b\\c""#);
+        assert_eq!(toml_basic_string("\n\r\t"), r#""\n\r\t""#);
+        assert_eq!(
+            toml_basic_string("\u{0}\u{8}\u{1b}\u{1f}\u{7f}"),
+            r#""\u0000\b\u001B\u001F\u007F""#
+        );
+        assert_eq!(toml_basic_string("\u{c}"), r#""\f""#);
+        assert_eq!(toml_basic_string("café"), r#""café""#);
+        // Each one parses back to what went in.
+        for s in ["\u{0}x\u{1f}\u{7f}", "tab\there", "q\"\\"] {
+            let doc: toml_edit::DocumentMut =
+                format!("v = {}", toml_basic_string(s)).parse().unwrap();
+            assert_eq!(doc["v"].as_str(), Some(s));
+        }
+    }
 
     fn empty_cmd() -> AgentCommand {
         AgentCommand {

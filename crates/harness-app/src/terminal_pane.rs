@@ -64,6 +64,15 @@ pub struct TerminalSession {
     pub env: Vec<(String, String)>,
 }
 
+/// What [`TerminalPane::visible_text`] read.
+pub(crate) enum ScreenText {
+    Shown(String),
+    /// The user has it scrolled back: what shows is history.
+    ScrolledBack,
+    /// The terminal does not exist yet.
+    NotReady,
+}
+
 pub struct TerminalPane {
     view: Option<Entity<TerminalView>>,
     /// Typed into the terminal as soon as it exists ([`Self::type_when_ready`]).
@@ -182,6 +191,37 @@ impl TerminalPane {
             }
             None => self.pending_input = Some(text),
         }
+    }
+
+    /// The text on the terminal's screen, one line per row, read from its
+    /// live grid: the paint-time snapshot is not refreshed for a tab that is
+    /// not on screen, and the full content would include scrollback. A row
+    /// the terminal wrapped stays two lines; readers join them.
+    pub(crate) fn visible_text(&self, cx: &App) -> ScreenText {
+        // tmux copy mode, or the terminal's own scrollback: a still view of
+        // history, not what the agent shows now.
+        if self.copy_mode {
+            return ScreenText::ScrolledBack;
+        }
+        let Some(view) = self.view.as_ref() else {
+            return ScreenText::NotReady;
+        };
+        let terminal = view.read(cx).terminal().read(cx);
+        if terminal.last_content().display_offset != 0 {
+            return ScreenText::ScrolledBack;
+        }
+        ScreenText::Shown(terminal.with_renderable_cells(|cells| {
+            let mut text = String::new();
+            let mut row = None;
+            for cell in cells {
+                if row.is_some_and(|r| r != cell.point.line) {
+                    text.push('\n');
+                }
+                row = Some(cell.point.line);
+                text.push(cell.character());
+            }
+            text
+        }))
     }
 
     fn spawn(

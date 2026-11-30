@@ -100,8 +100,17 @@ impl HarnessWorkspace {
 
     pub(crate) fn stop_agent(&mut self, target: &AgentTarget) {
         self.conductor.stopped(target);
-        self.agent_status
-            .insert(target.root.clone(), self.conductor.root_state(&target.root));
+        self.refresh_agent_status(&target.root);
+    }
+
+    /// Recount `root`'s agent status from the conductor, leaving out the
+    /// tabs of finished factory attempts: an agent sitting at its prompt
+    /// after its stage is done is not the task waiting on you.
+    pub(crate) fn refresh_agent_status(&mut self, root: &Path) {
+        let state = self
+            .conductor
+            .root_state_where(root, |t| !self.factory_finished_tab(root, t.tab_id));
+        self.agent_status.insert(root.to_path_buf(), state);
     }
 
     /// The pane key for a main checkout, worktree, or task coordinator.
@@ -137,6 +146,14 @@ impl HarnessWorkspace {
             .tabs
             .iter()
             .find(|tab| tab.id == tab_id && tab.agent.is_some())
+    }
+
+    /// Without tmux: whether agent tab `tab_id` under `root` still runs its
+    /// agent.
+    pub(crate) fn direct_agent_alive(&self, root: &Path, tab_id: u64, cx: &App) -> bool {
+        self.agent_tab(root, tab_id).is_some_and(|tab| {
+            matches!(&tab.content, TabContent::Terminal(pane) if !pane.read(cx).direct_agent_exited())
+        })
     }
 
     /// The agent of tab `tab_id` under `root`, if it is an agent tab. An
@@ -362,12 +379,13 @@ impl HarnessWorkspace {
             label.clone(),
             now,
         );
-        self.agent_status
-            .insert(target.root.clone(), self.conductor.root_state(&target.root));
+        self.refresh_agent_status(&target.root);
 
         let alert = if previous != Some(signal.state) && signal.should_notify(fidelity) {
             Some(crate::notifier::AgentAlert::NeedsAttention)
-        } else if signal.should_notify_finished(previous, fidelity) {
+        } else if signal.should_notify_finished(previous, fidelity)
+            && !self.factory_active_owns_tab(&target.root, target.tab_id)
+        {
             Some(crate::notifier::AgentAlert::Finished)
         } else {
             None
@@ -384,9 +402,11 @@ impl HarnessWorkspace {
                 .announce(&target, label, text, nav.clone(), bow, now);
             // A different tab in the same worktree or an inactive app window
             // can still need a native notification.
-            // A maximized tools panel omits the center pane, so the selected
-            // agent tab is not on screen even though it is the active tab.
-            let center_visible = !(self.prefs.diff_open && self.tools_maximized);
+            // A maximized tools panel omits the center pane, and the Factory
+            // view or the Workflows page covers it, so the selected agent tab
+            // is not on screen even though it is the active tab.
+            let center_visible =
+                !(self.prefs.diff_open && self.tools_maximized) && !self.center_covered();
             let visible = window_active
                 && center_visible
                 && self.selected_agent().is_some_and(|(selected, kind)| {
@@ -595,37 +615,58 @@ fn dead_agents(candidates: Vec<(AgentTarget, String)>, has_tmux: bool) -> Vec<Ag
     } else {
         Some(Vec::new())
     };
-    let mut dead = Vec::new();
-    for (target, key) in candidates {
-        // Strongest signal: a stamped pid. Live is authoritative; gone is dead.
-        if let Some(pid) = status_pid(&target) {
-            if !pid_alive(pid) {
-                dead.push(target);
-            }
-            continue;
-        }
-        if procs.is_empty() || panes.is_none() {
-            continue;
-        }
-        let panes = panes.as_deref().unwrap_or(&[]);
-        let prefix = crate::tmux::session_prefix(&key);
-        let session_name = target.tab_id.map(|id| crate::tmux::session_name(&key, id));
-        let pane_pids: Vec<u32> = panes
-            .iter()
-            .filter(|(session, _)| match &session_name {
-                Some(name) => session == name,
-                None => session
-                    .strip_prefix(&prefix)
-                    .is_some_and(|suffix| suffix.parse::<u64>().is_ok()),
-            })
-            .map(|(_, pid)| *pid)
-            .collect();
-        // Either no live session, or the session is now just a shell.
-        if !crate::resource_monitor::agent_running_in(&procs, &pane_pids) {
-            dead.push(target);
-        }
+    candidates
+        .into_iter()
+        .filter(|(target, key)| agent_gone(target, key, &procs, panes.as_deref()) == Some(true))
+        .map(|(target, _)| target)
+        .collect()
+}
+
+/// Whether `target`'s agent (pane key `key`) is gone: `Some(true)` gone,
+/// `Some(false)` alive, `None` no evidence either way. `procs` empty or
+/// `panes` `None` means that listing failed.
+fn agent_gone(
+    target: &AgentTarget,
+    key: &str,
+    procs: &[crate::resource_monitor::ProcInfo],
+    panes: Option<&[(String, u32)]>,
+) -> Option<bool> {
+    // Strongest signal: a stamped pid. Live is authoritative; gone is dead.
+    if let Some(pid) = status_pid(target) {
+        return Some(!pid_alive(pid));
     }
-    dead
+    if procs.is_empty() {
+        return None;
+    }
+    let panes = panes?;
+    let prefix = crate::tmux::session_prefix(key);
+    let session_name = target.tab_id.map(|id| crate::tmux::session_name(key, id));
+    let pane_pids: Vec<u32> = panes
+        .iter()
+        .filter(|(session, _)| match &session_name {
+            Some(name) => session == name,
+            None => session
+                .strip_prefix(&prefix)
+                .is_some_and(|suffix| suffix.parse::<u64>().is_ok()),
+        })
+        .map(|(_, pid)| *pid)
+        .collect();
+    // Either no live session, or the session is now just a shell.
+    Some(!crate::resource_monitor::agent_running_in(procs, &pane_pids))
+}
+
+/// Whether the agent in tmux tab `target` (pane key `key`) is still
+/// running, for the factory before it types into the tab: `Some(true)`
+/// alive, `Some(false)` gone (the tab may be a bare shell now), `None` no
+/// evidence. The same evidence as [`dead_agents`]. Blocking: run off-thread.
+pub(crate) fn tmux_agent_alive(target: &AgentTarget, key: &str) -> Option<bool> {
+    let procs = process_snapshot();
+    let panes = if procs.is_empty() {
+        None
+    } else {
+        crate::tmux::list_session_panes().ok()
+    };
+    agent_gone(target, key, &procs, panes.as_deref()).map(|gone| !gone)
 }
 
 /// Every process's pid, parent and command, for agent-liveness checks.

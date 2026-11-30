@@ -106,6 +106,12 @@ mod os_tests {
     use std::path::Path;
 
     #[test]
+    fn exit_text_names_the_code_or_the_signal() {
+        assert_eq!(super::process::exit_text(Some(128)), "exit code 128");
+        assert_eq!(super::process::exit_text(None), "stopped by a signal");
+    }
+
+    #[test]
     fn shell_path_uses_forward_slashes_only_on_windows() {
         let p = Path::new(r"C:\Users\me\a2a\complete.sh");
         assert_eq!(Os::Windows.shell_path(p), "C:/Users/me/a2a/complete.sh");
@@ -363,6 +369,15 @@ pub mod ffi {
 }
 
 pub mod process {
+    /// A finished command's exit status for an error message: "exit code 1",
+    /// or "stopped by a signal" when it has no code.
+    pub fn exit_text(code: Option<i32>) -> String {
+        match code {
+            Some(code) => format!("exit code {code}"),
+            None => "stopped by a signal".to_string(),
+        }
+    }
+
     /// Whether a process with this pid exists (`kill(pid, 0)` on Unix).
     pub fn is_alive(pid: u32) -> bool {
         if pid == 0 {
@@ -420,6 +435,19 @@ pub mod process {
                 .stderr(std::process::Stdio::null())
                 .status();
         }
+    }
+
+    /// Start `command` in a process group of its own on Unix, so
+    /// [`kill_tree`] with its pid reaches everything it starts (a git hook,
+    /// a remote helper, ssh). A no-op on Windows, where [`kill_tree`] walks
+    /// the process tree instead (`taskkill /T`).
+    pub fn own_process_group(command: &mut std::process::Command) -> &mut std::process::Command {
+        #[cfg(unix)]
+        {
+            use std::os::unix::process::CommandExt;
+            command.process_group(0);
+        }
+        command
     }
 
     /// Start `command` without a console window of its own. The Windows app
@@ -812,5 +840,34 @@ pub mod env {
             // follows its NUL must not come along (it crashed set_var).
             assert!(all.iter().all(|p| !p.contains('\0')), "NUL inside: {all:?}");
         }
+    }
+}
+
+#[cfg(all(test, unix))]
+mod process_tests {
+    use super::process::{is_alive, kill_tree, own_process_group};
+    use std::io::{BufRead, BufReader};
+    use std::time::{Duration, Instant};
+
+    #[test]
+    fn kill_tree_reaches_what_a_command_in_its_own_group_started() {
+        // A shell that starts a sleeper and waits on it, saying its pid.
+        let mut cmd = std::process::Command::new("sh");
+        cmd.args(["-c", "sleep 30 & echo $!; wait"])
+            .stdout(std::process::Stdio::piped());
+        let mut child = own_process_group(&mut cmd).spawn().unwrap();
+        let mut line = String::new();
+        BufReader::new(child.stdout.take().unwrap())
+            .read_line(&mut line)
+            .unwrap();
+        let sleeper: u32 = line.trim().parse().unwrap();
+        assert!(is_alive(sleeper));
+        kill_tree(child.id());
+        let _ = child.wait();
+        let start = Instant::now();
+        while is_alive(sleeper) && start.elapsed() < Duration::from_secs(5) {
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        assert!(!is_alive(sleeper), "the sleeper outlived the kill");
     }
 }

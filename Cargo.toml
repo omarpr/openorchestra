@@ -12,6 +12,7 @@ members = [
     "crates/remote",
     "crates/os-compat",
     "crates/oo-session",
+    "crates/factory",
 ]
 # harness-app is intentionally a standalone package for the spike phase:
 # it drags the zed git dependency cone, and keeping it out of this workspace

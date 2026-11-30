@@ -12,6 +12,39 @@ Unreleased is empty.
 
 ## Unreleased
 
+### Added
+
+- Factory runs (preview): tick "Run as factory" in New Task to triage, implement and open a draft PR on their own, following the built-in Request to PR workflow.
+- Each factory run keeps the workflow it started with, even if you edit your blueprint while it runs.
+- Answer a factory agent's question and it carries on in the same session.
+- The Factory view, from the sidebar's Factories entry: every run, including archived tasks' runs, with its request, repo, task and how long it has run, with its controls in the header, each run's progress, its workflow drawn with the path it took and what each stage does, every attempt (older ones collapsed, each opened or collapsed from its header) with its prompt, inputs and result shown as formatted text (as are the values a stage gives for review), and whether a stage's agent is starting, working, quiet or paused.
+- Choose which factory stages wait for your approval when you start a run; a stage waiting for it says what to review, and a spec lists its open questions with options and a recommendation.
+- Factory stage tabs are named for their agent and stage, finished ones are ticked, and task rows show a run's stages.
+- Stop, pause, resume or nudge a factory run from the Factory view: Stop ends it (Retry restarts the stage), Pause interrupts the agent, Resume and Nudge tell it to carry on; a stalled run offers Nudge only while its agent is still there to hear it.
+- The factory has a second workflow, Request to Ready PR: a second agent reviews the change, the app opens the PR and watches CI, and hands it over marked ready for review. Pick it in New Task.
+- A Workflows page under Factories edits factory workflows: duplicate a built-in, change its stages, routes, agents and prompts, and save only what the factory can run.
+- Task briefs take images: drop or paste them into New Task's Brief, and every agent on the task sees them.
+- The factory plans big ideas into a stack of small PRs, built one after another, and queues runs beyond 3 at a time.
+- Factory runs keep going overnight: unattended workflows, waits for usage limits, agent-resolved rebase conflicts and a morning summary.
+- Factory PRs carry proof from the running app and a merge-risk rating; risky or unproven ones wait for you as drafts.
+
+### Changed
+
+- The sidebar's CPU and memory stats sit at its bottom, with CPU in cores.
+- The conductor's badge says which factory run needs you and opens it.
+- The New Task dialog's project list is easier to read, with full-size checkboxes.
+- Deleting a task that has factory runs warns that their history goes with it and offers Archive instead.
+- PROJECTS lists only worktrees no task owns; a task's worktrees are under TASKS, with an "N in tasks" line under their project.
+
+### Fixed
+
+- Messages openOrchestra types into a Codex agent (agent messages, restart nudges, factory answers) are submitted, instead of being left in Codex's input box.
+- Deleting or archiving a task no longer fails with "is not a working tree" when its worktree folder was already removed; the app no longer recreates a removed worktree's folder when it starts.
+- After a restart, a worktree whose editor, chat or diff tab was the one shown opens on that tab again, instead of on another tab.
+- Sidebar task rows line up: a task's repo rows sit under its title, the guide line runs under the avatar, the selected row's highlight spans the tile evenly and badges end at the tile's right padding.
+- The task list uses the sidebar's free space when Projects is collapsed, instead of stopping at 30% of its height.
+- Git and GitHub CLI errors name the exit code in words ("exit code 128", "stopped by a signal") instead of showing "exit Some(128)", and no longer repeat "forge command failed:" before the gh message.
+
 ### Security
 
 - Phone remote pairing and quick-reply requests use size-bounded, strict JSON deserialization.

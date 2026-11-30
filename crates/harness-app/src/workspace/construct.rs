@@ -160,6 +160,9 @@ impl HarnessWorkspace {
         let (a2a_inbox_tx, a2a_inbox_rx) =
             crossbeam_channel::unbounded::<a2a_broker::InboxDelivery>();
 
+        let (factory, factory_warnings) =
+            super::factory::FactoryState::load(&data_dir, task_store.tasks());
+
         let mut this = Self {
             manager,
             task_store,
@@ -227,6 +230,16 @@ impl HarnessWorkspace {
             has_tmux,
             edit: None,
             new_task: None,
+            factory_view: None,
+            workflows_view: None,
+            factory_drafts: Default::default(),
+            factory_board: Vec::new(),
+            factory_snapshots: Default::default(),
+            factory_archived: Default::default(),
+            factory_load: Default::default(),
+            factory_summary: Default::default(),
+            factory_handle: cx.weak_entity(),
+            factory_wanted: None,
             start_specialists: None,
             task_brokers: HashMap::new(),
             a2a_change_tx,
@@ -329,7 +342,19 @@ impl HarnessWorkspace {
             archived_repos,
             archived_path,
             confirm_removal: None,
+            factory,
         };
+        // Before the warnings, so a broken workflow file is the note left
+        // on screen; each stall still raises its own alert.
+        this.factory_announce_load_stalls(cx);
+        this.factory_abort_rebases_left_on_load(cx);
+        this.reload_factory_board(cx);
+        if !factory_warnings.is_empty() {
+            for warning in &factory_warnings {
+                log::warn!("{warning}");
+            }
+            this.set_error_note(factory_warnings.join(" "));
+        }
         // Appearance before panes: restore_tabs may open an Editor, which
         // constructs a hosted Workspace that observes window appearance and
         // reloads GlobalTheme from ThemeSettings. Sync ThemeSettings first so
@@ -345,7 +370,7 @@ impl HarnessWorkspace {
         cx.spawn(async move |view, cx| {
             let crate::preflight::Probe { checks, agents } = cx
                 .background_spawn(async move {
-                    let mut probe = crate::preflight::probe_all(crate::preflight::version_on_path);
+                    let mut probe = crate::preflight::probe_all(crate::preflight::version_on_path, crate::preflight::gh_create_help);
                     crate::preflight::diagnose(&mut probe.agents);
                     probe
                 })
@@ -564,6 +589,23 @@ impl HarnessWorkspace {
                             .await;
                     }
                     Err(crossbeam_channel::TryRecvError::Disconnected) => break,
+                }
+            }
+        })
+        .detach();
+
+        // Factory runs: poll each running stage's result file and watch its
+        // agent for a stall. Opening a stage's tab needs the window.
+        cx.spawn_in(window, async move |view, cx| {
+            loop {
+                cx.background_executor()
+                    .timer(Duration::from_secs(1))
+                    .await;
+                if view
+                    .update_in(cx, |ws, window, cx| ws.factory_tick(window, cx))
+                    .is_err()
+                {
+                    break;
                 }
             }
         })
@@ -893,11 +935,16 @@ impl HarnessWorkspace {
         })
         .detach();
 
-        // Browsing history waits up to a second to be written; every quit
-        // path writes what's pending (`request_quit` does too, beside the
-        // tab save, for the quits that go through it).
+        // Browsing history waits up to a second to be written, and a
+        // Workflows draft up to half a second; every quit path writes
+        // what's pending (`request_quit` does too, beside the tab save, for
+        // the quits that go through it).
         cx.on_app_quit(|ws, cx| {
             ws.browser_history.update(cx, |h, _| h.flush());
+            ws.flush_workflows_draft();
+            if ws.factory_view.is_some() {
+                ws.factory_note_seen(cx);
+            }
             async {}
         })
         .detach();

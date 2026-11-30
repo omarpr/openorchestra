@@ -45,10 +45,18 @@ fn main_resolved(r: &crate::data::RepoView) -> Resolved {
 }
 
 impl HarnessWorkspace {
+    /// What the current selection points at: its pane key, cwd and agent.
     pub(crate) fn resolve(&self) -> Option<Resolved> {
+        self.resolve_selection(&self.selection)
+    }
+
+    /// What `sel` would point at if it were selected. Lets a caller target a
+    /// pane the user is not looking at (a factory stage in another task)
+    /// without moving the selection.
+    pub(crate) fn resolve_selection(&self, sel: &Selection) -> Option<Resolved> {
         let primary = self.data.repos.first()?;
         let main_of = main_resolved;
-        match &self.selection {
+        match sel {
             Selection::Main(repo) => {
                 let r = self
                     .data
@@ -238,6 +246,23 @@ impl HarnessWorkspace {
 
     pub(crate) fn ensure_pane(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let Some(r) = self.resolve() else { return };
+        if self.make_pane_live(&r, window, cx) {
+            self.evict_stale_panes(&r.key, cx);
+        }
+    }
+
+    /// Build `r.key`'s pane set if it is not live: its saved tabs restored,
+    /// or its first tab opened. Returns whether it built one.
+    ///
+    /// The restore path reads the selection (`open_tab`, `restore_tabs`), so
+    /// `r` must be what [`Self::resolve`] returns while this runs. Eviction
+    /// is the caller's: it decides which pane is the one on screen.
+    fn make_pane_live(
+        &mut self,
+        r: &Resolved,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> bool {
         // Every path that can spawn a task pane (select, startup restore,
         // notification click) goes through here, so start the broker first:
         // a coordinator spawned before it would bake a tmux env with no
@@ -249,7 +274,7 @@ impl HarnessWorkspace {
         self.pane_clock = self.pane_clock.wrapping_add(1);
         if let Some(existing) = self.panes.get_mut(&r.key) {
             existing.last_used = self.pane_clock;
-            return;
+            return false;
         }
 
         // The coordinator's cwd is the task folder, which nothing else
@@ -272,7 +297,16 @@ impl HarnessWorkspace {
                 None => self.open_tab(TabKind::Shell, window, cx),
             }
         }
-        self.evict_stale_panes(&r.key, cx);
+        true
+    }
+
+    /// The user replaced `kind`'s launch command with a line of their own
+    /// (Settings → Agents). Such a launch cannot take a first message.
+    pub(crate) fn has_command_override(&self, kind: &AgentKind) -> bool {
+        self.prefs
+            .agents
+            .get(kind.as_str())
+            .is_some_and(|p| p.command.is_some())
     }
 
     /// Fidelity for notifications: prefs signal profile for custom agents,
@@ -351,6 +385,170 @@ impl HarnessWorkspace {
     }
 }
 
+/// The launch arguments that attach a task's `images` to `kind`'s first
+/// prompt: Codex takes `-i <path>` per image, Pi `@<path>`. Other agents
+/// (Claude Code among them) read them by path, from the brief.
+pub(crate) fn attach_flags(kind: &AgentKind, images: &[PathBuf]) -> Vec<String> {
+    images
+        .iter()
+        .flat_map(|image| {
+            let path = image.to_string_lossy().into_owned();
+            match kind {
+                AgentKind::Codex => vec!["-i".to_string(), path],
+                AgentKind::Pi => vec![format!("@{path}")],
+                _ => Vec::new(),
+            }
+        })
+        .collect()
+}
+
+/// The first user turn an agent tab opens with, passed to the CLI as its
+/// positional prompt.
+pub(crate) enum FirstTurn {
+    /// Review Overview's follow-up chat: the report, on the review's model.
+    Review(ReviewFollowup),
+    /// A factory stage's instructions, after the launch `flags` that set the
+    /// stage's model and effort. `unattended` for a stage of an `unattended`
+    /// workflow only. `link`: the worktree's git link, checked before
+    /// anything runs there.
+    Stage {
+        prompt: String,
+        flags: Vec<String>,
+        unattended: Option<Unattended>,
+        link: Option<StageLink>,
+    },
+}
+
+/// A factory stage's worktree, whose git link ([`super::factory_link::GitLink`])
+/// the launch checks off the UI thread before it runs anything there: no
+/// git command, and no agent. A wrong one launches nothing
+/// ([`ResolvedLaunch::link_refused`]).
+pub(crate) struct StageLink {
+    /// The main checkout of the task's repository, the link is read from;
+    /// `None` when it is no longer listed.
+    pub(crate) repo_root: Option<PathBuf>,
+    pub(crate) worktree: PathBuf,
+}
+
+impl StageLink {
+    /// Check the worktree's link, then exclude the factory's `.harness/`
+    /// files locally: the checked common git dir, or `Err` with the note
+    /// the stage fails with when the link is wrong (nothing then runs).
+    fn prepare(&self) -> Result<PathBuf, String> {
+        let link = super::factory_link::GitLink::expect(self.repo_root.as_deref(), &self.worktree)?;
+        link.check()?;
+        if let Err(e) = GitWorktrees::new(SystemRunner).exclude_locally(&self.worktree, &[".harness/"]) {
+            log::warn!("could not exclude .harness/ in {}: {e}", self.worktree.display());
+        }
+        Ok(link.common().to_path_buf())
+    }
+}
+
+/// How a factory stage of an `unattended` workflow launches: with the
+/// kind's no-prompt args in place of its default permission args, after its
+/// folder is recorded as trusted in the agent's own config under `homes`
+/// (nothing is recorded when they could not be found).
+pub(crate) struct Unattended {
+    pub(crate) homes: Option<super::factory_trust::AgentHomes>,
+}
+
+/// `args`, an agent's default launch, with the kind's default permission
+/// args replaced by its unattended ones (see [`agent_runtime::unattended_args`])
+/// and, for Codex, the git paths a commit writes made writable (`git_dirs`:
+/// the worktree's own git dir and its repo's common one). Unchanged for a
+/// kind without an unattended mode, which a run refuses at start.
+pub(crate) fn unattended_launch_args(
+    kind: &AgentKind,
+    args: &[String],
+    git_dirs: Option<&(PathBuf, PathBuf)>,
+) -> Vec<String> {
+    let Some(mut out) = agent_runtime::unattended_args(kind) else {
+        log::warn!("{kind} has no unattended mode; launching it as guarded");
+        return args.to_vec();
+    };
+    let defaults = agent_runtime::default_invocation(kind).1;
+    let rest = match args.get(..defaults.len()) {
+        Some(head) if head.iter().zip(defaults).all(|(a, d)| a == d) => &args[defaults.len()..],
+        _ => args,
+    };
+    if let Some((git_dir, common_dir)) = git_dirs {
+        out.extend(agent_runtime::unattended_git_args(kind, git_dir, common_dir));
+    }
+    out.extend(rest.iter().cloned());
+    out
+}
+
+/// The git dirs a commit from `dir` writes to: its own
+/// (`--absolute-git-dir`) and the repo's common one (`--git-common-dir`),
+/// the same folder for a main checkout. `None` when git cannot tell.
+fn commit_git_dirs(dir: &Path) -> Option<(PathBuf, PathBuf)> {
+    let out = os_compat::process::command("git")
+        .arg("-C")
+        .arg(dir)
+        .args(["rev-parse", "--absolute-git-dir", "--git-common-dir"])
+        .output();
+    let out = match out {
+        Ok(out) if out.status.success() => out,
+        Ok(out) => {
+            log::warn!(
+                "could not find the git dirs of {}: {}",
+                dir.display(),
+                String::from_utf8_lossy(&out.stderr).trim()
+            );
+            return None;
+        }
+        Err(e) => {
+            log::warn!("could not find the git dirs of {}: {e}", dir.display());
+            return None;
+        }
+    };
+    let text = String::from_utf8_lossy(&out.stdout);
+    let mut dirs = text
+        .lines()
+        .filter(|line| !line.is_empty())
+        // `--git-common-dir` may be relative to `dir`.
+        .map(|line| super::factory_trust::real_path(&dir.join(line)));
+    Some((dirs.next()?, dirs.next()?))
+}
+
+/// `found` (a worktree's own and common git dir, read at launch) when its
+/// common dir is still the `verified` one and its own git dir is not that
+/// common dir (a factory worktree is always a linked one, and its own is
+/// never all of `.git`, hooks and config too); none otherwise, so Codex is
+/// given no git root a changed link chose.
+fn verified_git_dirs(found: Option<(PathBuf, PathBuf)>, verified: Option<&Path>) -> Option<(PathBuf, PathBuf)> {
+    match (found, verified) {
+        (Some((own, common)), Some(verified)) if common != verified => {
+            log::warn!(
+                "the git link of {} changed since the stage started ({}); no git folder is writable",
+                own.display(),
+                common.display()
+            );
+            None
+        }
+        (Some((own, common)), _) if own == common => {
+            log::warn!(
+                "{} is not a linked worktree's git folder; no git folder is writable",
+                own.display()
+            );
+            None
+        }
+        (found, _) => found,
+    }
+}
+
+impl FirstTurn {
+    pub(crate) fn apply(self, command: &mut agent_runtime::AgentCommand) {
+        match self {
+            FirstTurn::Review(review) => review.apply(command),
+            FirstTurn::Stage { prompt, flags, .. } => {
+                command.args.extend(flags);
+                command.args.extend(["--".to_string(), prompt]);
+            }
+        }
+    }
+}
+
 /// Captured UI-thread inputs for preparing an agent command on a worker thread.
 pub(crate) struct AgentLaunchPrep {
     tab_id: u64,
@@ -370,8 +568,29 @@ impl AgentLaunchPrep {
     /// A missing CLI still falls back to a shell for an ordinary agent tab. A
     /// review follow-up does not: the report would never be applied, and the
     /// caller reports that the CLI is unavailable instead.
-    pub(crate) fn resolve(self, review: Option<ReviewFollowup>) -> ResolvedLaunch {
+    ///
+    /// A tab with a first turn starts a new conversation: it never continues
+    /// the last one, and a user command override (which cannot take the
+    /// prompt) is not used.
+    pub(crate) fn resolve(self, first: Option<FirstTurn>) -> ResolvedLaunch {
         let kind_label = super::agents::agent_display(&self.kind);
+        // A factory stage's git link first: nothing runs in a worktree
+        // whose link was changed. Codex's writable git roots are built
+        // from the common dir checked here, never from one read again.
+        let git_common = match &first {
+            Some(FirstTurn::Stage { link: Some(link), .. }) => match link.prepare() {
+                Ok(common) => Some(common),
+                Err(note) => {
+                    return ResolvedLaunch {
+                        command: None,
+                        review_cli_missing: false,
+                        link_refused: Some(note),
+                        kind_label,
+                    };
+                }
+            },
+            _ => None,
+        };
         if let Err(e) = self.runtime.on_spawn(&self.path) {
             log::warn!(
                 "{} setup failed for {}: {e}",
@@ -413,6 +632,33 @@ impl AgentLaunchPrep {
         if let Some(cmd) = runtime_cmd.as_mut() {
             cmd.env.extend(tab_env.clone());
         }
+        // An unattended stage: its folder is trusted before the agent
+        // starts, and it launches with the kind's no-prompt args.
+        if let Some(FirstTurn::Stage {
+            unattended: Some(unattended),
+            ..
+        }) = &first
+        {
+            // An agent that is not installed launches nothing to trust for.
+            if let Some(cmd) = runtime_cmd.as_mut() {
+                if let Some(homes) = &unattended.homes {
+                    match super::factory_trust::trust_worktree(&self.kind, homes, &self.path) {
+                        Ok(true) => {}
+                        Ok(false) => log::warn!(
+                            "{}'s config was left alone, so {} was not pre-trusted",
+                            self.kind,
+                            self.path.display()
+                        ),
+                        Err(e) => log::warn!("could not pre-trust {}: {e}", self.path.display()),
+                    }
+                }
+                let git_dirs = match self.kind {
+                    AgentKind::Codex => verified_git_dirs(commit_git_dirs(&self.path), git_common.as_deref()),
+                    _ => None,
+                };
+                cmd.args = unattended_launch_args(&self.kind, &cmd.args, git_dirs.as_ref());
+            }
+        }
         let runtime_env = runtime_cmd
             .as_ref()
             .map(|c| c.env.clone())
@@ -425,9 +671,10 @@ impl AgentLaunchPrep {
         });
 
         // Review follow-ups use the same installed CLI and model as the
-        // report. Free-form interactive overrides may select another model
-        // or consume the initial prompt themselves.
-        if let Some(cmd) = self.override_cmd.filter(|_| review.is_none()) {
+        // report, and any first turn needs the structured command to carry
+        // it. Free-form interactive overrides may select another model or
+        // consume the initial prompt themselves.
+        if let Some(cmd) = self.override_cmd.filter(|_| first.is_none()) {
             // Login + interactive: an override is a line the user typed, so it
             // has to resolve the way it would in their terminal — including
             // aliases and shell functions, which only exist once `.zshrc` runs.
@@ -452,10 +699,12 @@ impl AgentLaunchPrep {
                     label: self.kind.as_str().to_string(),
                 })),
                 review_cli_missing: false,
+                link_refused: None,
                 kind_label,
             };
         }
-        let review_cli_missing = review.is_some() && runtime_cmd.is_none();
+        let review_cli_missing =
+            matches!(first, Some(FirstTurn::Review(_))) && runtime_cmd.is_none();
         if review_cli_missing {
             log::info!(
                 "{} not on PATH — the review follow-up was not opened",
@@ -470,24 +719,47 @@ impl AgentLaunchPrep {
         // A restart of a missing agent continues its last conversation in this
         // folder, where the CLI can scope that to the folder (see
         // `continue_args`). User overrides above are free-form lines and start
-        // fresh.
-        if review.is_none()
+        // fresh, and so does a tab that opens with a first turn of its own.
+        if first.is_none()
             && self.continue_next_agent
             && let Some(cmd) = runtime_cmd.as_mut()
             && let Some(args) = agent_runtime::continue_args(&self.kind, &cmd.args)
         {
             cmd.args = args;
         }
+        // The task's attached images go on the command line only with a
+        // first prompt of the task's (a factory stage's): without one they
+        // would start a turn of only images. A plain tab finds their paths
+        // in the brief, through the task context file; a review follow-up
+        // is not the task's brief.
+        // Every tab works on copies inside its worktree, which the brief
+        // lists: the task folder is outside it, and Claude Code stops on a
+        // permission or trust prompt to read there (which stalls an
+        // unattended factory stage).
+        let attachments = match &self.task {
+            Some(task) => worktrees::mirror_attachments(&self.tasks_root, &task.slug, &self.path)
+                .unwrap_or_else(|e| {
+                    log::warn!("could not copy the task's images into {}: {e}", self.path.display());
+                    Vec::new()
+                }),
+            None => Vec::new(),
+        };
+        let images = match first {
+            Some(FirstTurn::Stage { .. }) => attachments,
+            _ => Vec::new(),
+        };
         let command = runtime_cmd.map(|cmd| {
             let mut cmd = self.runtime.prepare_launch(cmd);
-            if let Some(review) = review {
-                review.apply(&mut cmd);
+            cmd.args.extend(attach_flags(&self.kind, &images));
+            if let Some(first) = first {
+                first.apply(&mut cmd);
             }
             cmd
         });
         ResolvedLaunch {
             command,
             review_cli_missing,
+            link_refused: None,
             kind_label,
         }
     }
@@ -498,6 +770,9 @@ pub(crate) struct ResolvedLaunch {
     pub(crate) command: Option<agent_runtime::AgentCommand>,
     /// The follow-up CLI is not installed. The caller must not open a shell.
     pub(crate) review_cli_missing: bool,
+    /// A factory stage's worktree git link is wrong, and why: nothing was
+    /// run there. The caller must not open a shell, and fails the stage.
+    pub(crate) link_refused: Option<String>,
     pub(crate) kind_label: String,
 }
 
@@ -580,7 +855,7 @@ mod launch_prep_tests {
     #[test]
     fn a_missing_review_cli_is_not_a_shell() {
         let review = ReviewFollowup::new(&ReviewPreferences::default(), "report", &[], &[]);
-        let resolved = prep().resolve(Some(review));
+        let resolved = prep().resolve(Some(FirstTurn::Review(review)));
         assert!(resolved.review_cli_missing);
         assert!(resolved.command.is_none());
         assert_eq!(resolved.kind_label, "Codex");
@@ -591,5 +866,533 @@ mod launch_prep_tests {
         let resolved = prep().resolve(None);
         assert!(!resolved.review_cli_missing);
         assert!(resolved.command.is_none());
+    }
+
+    /// An installed Claude Code launched as `claude --permission-mode auto`.
+    struct InstalledClaude;
+
+    impl agent_runtime::AgentRuntime for InstalledClaude {
+        fn kind(&self) -> AgentKind {
+            AgentKind::ClaudeCode
+        }
+        fn fidelity(&self) -> agent_runtime::WaitFidelity {
+            agent_runtime::WaitFidelity::Exact
+        }
+        fn signal_kind(&self) -> agent_runtime::SignalKind {
+            agent_runtime::SignalKind::None
+        }
+        fn on_spawn(&self, _: &Path) -> std::io::Result<()> {
+            Ok(())
+        }
+        fn command(&self, _: &Path) -> Option<agent_runtime::AgentCommand> {
+            Some(permission_mode_command())
+        }
+    }
+
+    fn permission_mode_command() -> agent_runtime::AgentCommand {
+        agent_runtime::AgentCommand {
+            program: PathBuf::from("/usr/local/bin/claude"),
+            args: vec!["--permission-mode".into(), "auto".into()],
+            env: Vec::new(),
+            label: "claude".into(),
+        }
+    }
+
+    fn continuing_claude() -> AgentLaunchPrep {
+        AgentLaunchPrep {
+            tab_id: 4,
+            kind: AgentKind::ClaudeCode,
+            path: PathBuf::from("/tmp/openorchestra-installed-claude"),
+            runtime: Box::new(InstalledClaude),
+            task: None,
+            tasks_root: PathBuf::from("/tmp"),
+            override_cmd: None,
+            continue_next_agent: true,
+        }
+    }
+
+    fn stage_turn(flags: &[&str]) -> FirstTurn {
+        FirstTurn::Stage {
+            prompt: "Read and follow X.".into(),
+            flags: flags.iter().map(|f| f.to_string()).collect(),
+            unattended: None,
+            link: None,
+        }
+    }
+
+    fn claude_in(path: &Path) -> AgentLaunchPrep {
+        AgentLaunchPrep {
+            tab_id: 6,
+            kind: AgentKind::ClaudeCode,
+            path: path.to_path_buf(),
+            runtime: Box::new(InstalledClaude),
+            task: None,
+            tasks_root: PathBuf::from("/tmp"),
+            override_cmd: None,
+            continue_next_agent: false,
+        }
+    }
+
+    fn unattended_turn(flags: &[&str], home: &Path) -> FirstTurn {
+        let FirstTurn::Stage { prompt, flags, .. } = stage_turn(flags) else {
+            unreachable!()
+        };
+        FirstTurn::Stage {
+            prompt,
+            flags,
+            unattended: Some(Unattended {
+                homes: Some(crate::workspace::factory_trust::AgentHomes::under(home)),
+            }),
+            link: None,
+        }
+    }
+
+    /// An installed agent whose setup must not run.
+    struct NoSetup;
+
+    impl agent_runtime::AgentRuntime for NoSetup {
+        fn kind(&self) -> AgentKind {
+            AgentKind::ClaudeCode
+        }
+        fn fidelity(&self) -> agent_runtime::WaitFidelity {
+            agent_runtime::WaitFidelity::Exact
+        }
+        fn signal_kind(&self) -> agent_runtime::SignalKind {
+            agent_runtime::SignalKind::None
+        }
+        fn on_spawn(&self, path: &Path) -> std::io::Result<()> {
+            panic!("set up in {}", path.display())
+        }
+        fn command(&self, _: &Path) -> Option<agent_runtime::AgentCommand> {
+            Some(permission_mode_command())
+        }
+    }
+
+    #[test]
+    fn a_stage_whose_git_link_is_wrong_launches_nothing() {
+        use crate::workspace::factory_link::tests::Fixture;
+        let f = Fixture::new();
+        let linked = |f: &Fixture| FirstTurn::Stage {
+            prompt: "Read and follow X.".into(),
+            flags: Vec::new(),
+            unattended: None,
+            link: Some(StageLink {
+                repo_root: Some(f.repo.clone()),
+                worktree: f.wt.clone(),
+            }),
+        };
+        let exclude = f.repo.join(".git").join("info").join("exclude");
+        f.redirect();
+        let refused = AgentLaunchPrep {
+            path: f.wt.clone(),
+            runtime: Box::new(NoSetup),
+            ..claude_in(&f.wt)
+        }
+        .resolve(Some(linked(&f)));
+        assert!(refused.command.is_none());
+        assert_eq!(
+            refused.link_refused,
+            Some(format!(
+                "the worktree's git link points somewhere else ({}); check {} and Retry",
+                f.evil.join(".git").display(),
+                f.wt.join(".git").display()
+            ))
+        );
+        assert!(!std::fs::read_to_string(&exclude).unwrap_or_default().contains(".harness/"));
+        // An intact link launches, with `.harness/` excluded first.
+        let f = Fixture::new();
+        let exclude = f.repo.join(".git").join("info").join("exclude");
+        let launched = claude_in(&f.wt).resolve(Some(linked(&f)));
+        assert_eq!(launched.link_refused, None);
+        assert!(launched.command.is_some());
+        assert!(std::fs::read_to_string(&exclude).unwrap().contains(".harness/"));
+    }
+
+    #[test]
+    fn guarded_stage_keeps_todays_flags() {
+        let worktree = tempfile::tempdir().unwrap();
+        let command = claude_in(worktree.path())
+            .resolve(Some(stage_turn(&["--model", "m"])))
+            .command
+            .expect("installed");
+        assert_eq!(
+            command.args,
+            ["--permission-mode", "auto", "--model", "m", "--", "Read and follow X."]
+        );
+        // So does every tab outside the factory.
+        let plain = claude_in(worktree.path())
+            .resolve(None)
+            .command
+            .expect("installed");
+        assert_eq!(plain.args, ["--permission-mode", "auto"]);
+    }
+
+    #[test]
+    fn an_unattended_stage_swaps_only_the_permission_args() {
+        let home = tempfile::tempdir().unwrap();
+        let worktree = tempfile::tempdir().unwrap();
+        let command = claude_in(worktree.path())
+            .resolve(Some(unattended_turn(&["--model", "m"], home.path())))
+            .command
+            .expect("installed");
+        assert_eq!(
+            command.args,
+            [
+                "--permission-mode",
+                "bypassPermissions",
+                "--settings",
+                r#"{"skipDangerousModePermissionPrompt":true}"#,
+                "--model",
+                "m",
+                "--",
+                "Read and follow X."
+            ]
+        );
+        // Its folder was pre-trusted in the given home, before the launch.
+        let config = std::fs::read_to_string(home.path().join(".claude.json")).unwrap();
+        let key = crate::workspace::factory_trust::real_path(worktree.path());
+        let config: serde_json::Value = serde_json::from_str(&config).unwrap();
+        assert_eq!(
+            config["projects"][key.to_string_lossy().as_ref()]["hasTrustDialogAccepted"],
+            true
+        );
+    }
+
+    #[test]
+    fn an_agent_that_is_not_installed_is_not_pre_trusted() {
+        let home = tempfile::tempdir().unwrap();
+        let worktree = tempfile::tempdir().unwrap();
+        let prep = AgentLaunchPrep {
+            path: worktree.path().to_path_buf(),
+            ..prep()
+        };
+        let resolved = prep.resolve(Some(unattended_turn(&[], home.path())));
+        assert!(resolved.command.is_none());
+        assert_eq!(std::fs::read_dir(home.path()).unwrap().count(), 0);
+    }
+
+    #[test]
+    fn unattended_launch_args_per_agent() {
+        let owned = |xs: &[&str]| xs.iter().map(|s| s.to_string()).collect::<Vec<_>>();
+        let dirs = (PathBuf::from("/r/.git/worktrees/t"), PathBuf::from("/r/.git"));
+        let dirs = Some(&dirs);
+        // Each root as a TOML string, joined the way this platform joins paths.
+        let toml = |p: &Path| format!("\"{}\"", p.display().to_string().replace('\\', "\\\\"));
+        let common = Path::new("/r/.git");
+        let roots = format!(
+            "sandbox_workspace_write.writable_roots=[{}]",
+            [
+                toml(Path::new("/r/.git/worktrees/t")),
+                toml(&common.join("objects")),
+                toml(&common.join("refs")),
+                toml(&common.join("logs")),
+            ]
+            .join(", ")
+        );
+        // Codex: the sandbox stays, approvals go, and the git dirs are
+        // writable; what follows the defaults is kept.
+        assert_eq!(
+            unattended_launch_args(
+                &AgentKind::Codex,
+                &owned(&["--sandbox", "workspace-write", "--ask-for-approval", "on-request", "--no-daemon"]),
+                dirs
+            ),
+            owned(&[
+                "--sandbox",
+                "workspace-write",
+                "--ask-for-approval",
+                "never",
+                "-c",
+                roots.as_str(),
+                "--no-daemon"
+            ])
+        );
+        // pi has no default args; its extension flags stay.
+        assert_eq!(
+            unattended_launch_args(&AgentKind::Pi, &owned(&["-e", "/x.ts"]), dirs),
+            owned(&["--approve", "-e", "/x.ts"])
+        );
+        // An agent without the mode is left as it was.
+        let other = AgentKind::Other("aider".into());
+        assert_eq!(
+            unattended_launch_args(&other, &owned(&["--x"]), dirs),
+            owned(&["--x"])
+        );
+    }
+
+    #[test]
+    fn an_unattended_codex_can_write_its_repo_s_git_dir() {
+        let repo = tempfile::tempdir().unwrap();
+        let ok = std::process::Command::new("git")
+            .arg("-C")
+            .arg(repo.path())
+            .args(["init", "-q"])
+            .status()
+            .unwrap();
+        assert!(ok.success());
+        let git_dir = crate::workspace::factory_trust::real_path(&repo.path().join(".git"));
+        // A main checkout: its git dir is the common dir.
+        assert_eq!(commit_git_dirs(repo.path()), Some((git_dir.clone(), git_dir.clone())));
+        // A linked worktree: its own, inside the common one.
+        let linked = repo.path().join("wt");
+        let ok = std::process::Command::new("git")
+            .arg("-C")
+            .arg(repo.path())
+            .args(["-c", "user.name=t", "-c", "user.email=t@t"])
+            .args(["commit", "-q", "--allow-empty", "-m", "init"])
+            .status()
+            .unwrap();
+        assert!(ok.success());
+        let ok = std::process::Command::new("git")
+            .arg("-C")
+            .arg(repo.path())
+            .args(["worktree", "add", "-q", "wt", "-b", "t"])
+            .status()
+            .unwrap();
+        assert!(ok.success());
+        assert_eq!(
+            commit_git_dirs(&linked),
+            Some((git_dir.join("worktrees").join("wt"), git_dir.clone()))
+        );
+        let not_a_repo = tempfile::tempdir().unwrap();
+        assert!(commit_git_dirs(not_a_repo.path()).is_none());
+        // Codex is given them only while the common dir is the one checked
+        // at the stage's start.
+        let found = commit_git_dirs(&linked);
+        let common = git_dir.as_path();
+        assert_eq!(verified_git_dirs(found.clone(), Some(common)), found);
+        assert_eq!(verified_git_dirs(found.clone(), Some(Path::new("/elsewhere/.git"))), None);
+        assert_eq!(verified_git_dirs(found.clone(), None), found);
+        // A worktree whose `.git` file was pointed at the repo's own git
+        // dir finds the right common dir, but would make all of `.git`
+        // (its hooks and config) writable: no root at all.
+        std::fs::write(linked.join(".git"), format!("gitdir: {}\n", git_dir.display())).unwrap();
+        let found = commit_git_dirs(&linked);
+        assert_eq!(found, Some((git_dir.clone(), git_dir.clone())));
+        assert_eq!(verified_git_dirs(found.clone(), Some(common)), None);
+        assert_eq!(verified_git_dirs(found, None), None);
+        let dirs = verified_git_dirs(commit_git_dirs(&linked), Some(common));
+        let args = unattended_launch_args(&AgentKind::Codex, &[], dirs.as_ref());
+        assert!(!args.iter().any(|a| a.contains("writable_roots")), "{args:?}");
+    }
+
+    #[test]
+    fn guarded_runs_never_write_agent_config() {
+        use crate::workspace::factory::stage_unattended;
+        use ::factory::Permissions;
+        let home = tempfile::tempdir().unwrap();
+        let worktree = tempfile::tempdir().unwrap();
+        let first = |permissions| {
+            let FirstTurn::Stage { prompt, flags, .. } = stage_turn(&[]) else {
+                unreachable!()
+            };
+            FirstTurn::Stage {
+                prompt,
+                flags,
+                unattended: stage_unattended(
+                    permissions,
+                    || Some(crate::workspace::factory_trust::AgentHomes::under(home.path())),
+                ),
+                link: None,
+            }
+        };
+        // Guarded never even looks up the home.
+        assert!(stage_unattended(Permissions::Guarded, || panic!("home looked up")).is_none());
+        let guarded = claude_in(worktree.path())
+            .resolve(Some(first(Permissions::Guarded)))
+            .command
+            .expect("installed");
+        assert_eq!(guarded.args[..2], ["--permission-mode", "auto"]);
+        assert_eq!(std::fs::read_dir(home.path()).unwrap().count(), 0);
+        // Control: the same launch unattended does write there.
+        claude_in(worktree.path()).resolve(Some(first(Permissions::Unattended)));
+        assert!(home.path().join(".claude.json").exists());
+    }
+
+    #[test]
+    fn first_turn_prompt_is_appended_after_a_double_dash() {
+        let mut command = permission_mode_command();
+        stage_turn(&[]).apply(&mut command);
+        assert_eq!(
+            command.args,
+            ["--permission-mode", "auto", "--", "Read and follow X."]
+        );
+    }
+
+    #[test]
+    fn a_stage_turn_puts_flags_before_the_prompt() {
+        let mut command = permission_mode_command();
+        stage_turn(&["--model", "m", "--effort", "high"]).apply(&mut command);
+        assert_eq!(
+            command.args,
+            [
+                "--permission-mode",
+                "auto",
+                "--model",
+                "m",
+                "--effort",
+                "high",
+                "--",
+                "Read and follow X."
+            ]
+        );
+    }
+
+    #[test]
+    fn attach_flags_per_agent() {
+        let images = [PathBuf::from("/oo/a.png"), PathBuf::from("/oo/b.jpg")];
+        assert_eq!(
+            attach_flags(&AgentKind::Codex, &images),
+            ["-i", "/oo/a.png", "-i", "/oo/b.jpg"]
+        );
+        assert_eq!(attach_flags(&AgentKind::Pi, &images), ["@/oo/a.png", "@/oo/b.jpg"]);
+        // Claude Code reads them by path, from the brief.
+        assert!(attach_flags(&AgentKind::ClaudeCode, &images).is_empty());
+        assert!(attach_flags(&AgentKind::OpenCode, &images).is_empty());
+        assert!(attach_flags(&AgentKind::Codex, &[]).is_empty());
+    }
+
+    #[test]
+    fn attach_flags_keep_odd_paths_whole() {
+        let odd = PathBuf::from("/oo/tasks/t/attachments/it's a \"mock\" .png");
+        let images = [odd.clone()];
+        let codex = attach_flags(&AgentKind::Codex, &images);
+        assert_eq!(codex, ["-i".to_string(), odd.to_string_lossy().into_owned()]);
+        let pi = attach_flags(&AgentKind::Pi, &images);
+        assert_eq!(pi, [format!("@{}", odd.display())]);
+        // Each stays one argument on the pane's shell line.
+        let mut command = permission_mode_command();
+        command.args = pi.clone();
+        let line = crate::tmux::agent_command_line(&command);
+        assert!(line.contains(&crate::tmux::shell_quote(&pi[0])), "{line}");
+    }
+
+    /// An installed Codex launched as `codex`.
+    struct InstalledCodex;
+
+    impl agent_runtime::AgentRuntime for InstalledCodex {
+        fn kind(&self) -> AgentKind {
+            AgentKind::Codex
+        }
+        fn fidelity(&self) -> agent_runtime::WaitFidelity {
+            agent_runtime::WaitFidelity::Exact
+        }
+        fn signal_kind(&self) -> agent_runtime::SignalKind {
+            agent_runtime::SignalKind::None
+        }
+        fn on_spawn(&self, _: &Path) -> std::io::Result<()> {
+            Ok(())
+        }
+        fn command(&self, _: &Path) -> Option<agent_runtime::AgentCommand> {
+            Some(agent_runtime::AgentCommand {
+                program: PathBuf::from("/usr/local/bin/codex"),
+                args: Vec::new(),
+                env: Vec::new(),
+                label: "codex".into(),
+            })
+        }
+    }
+
+    #[test]
+    fn a_task_s_images_reach_codex_only_with_a_first_prompt() {
+        let tasks_root = tempfile::tempdir().unwrap();
+        let saved = worktrees::save_attachments(
+            tasks_root.path(),
+            "t",
+            &[worktrees::Attachment::Bytes {
+                name: "pasted-1.png".into(),
+                data: b"png".to_vec(),
+            }],
+        )
+        .unwrap();
+        // The agent gets the copy in its worktree, not the task folder's.
+        let worktree = tempfile::tempdir().unwrap();
+        let copy = worktree
+            .path()
+            .join(".harness")
+            .join("attachments")
+            .join("pasted-1.png");
+        let image = copy.to_string_lossy().into_owned();
+        assert_ne!(saved[0], copy);
+        let task = worktrees::Task {
+            id: "t".into(),
+            name: "t".into(),
+            slug: "t".into(),
+            home_repo: "app".into(),
+            members: Vec::new(),
+            agent_kind: AgentKind::Codex,
+            created_at: "now".into(),
+            archived: false,
+        };
+        let prep = |continue_next_agent| AgentLaunchPrep {
+            tab_id: 5,
+            kind: AgentKind::Codex,
+            path: worktree.path().to_path_buf(),
+            runtime: Box::new(InstalledCodex),
+            task: Some(task.clone()),
+            tasks_root: tasks_root.path().to_path_buf(),
+            override_cmd: None,
+            continue_next_agent,
+        };
+        let staged = prep(false)
+            .resolve(Some(stage_turn(&["-c", "model=\"m\""])))
+            .command
+            .expect("installed");
+        assert!(
+            staged.args.ends_with(&[
+                "-i".into(),
+                image.clone(),
+                "-c".into(),
+                "model=\"m\"".into(),
+                "--".into(),
+                "Read and follow X.".into()
+            ]),
+            "{:?}",
+            staged.args
+        );
+        assert_eq!(std::fs::read(&copy).unwrap(), b"png");
+        // A plain tab has no prompt for them: the brief names them.
+        let plain = prep(false).resolve(None).command.expect("installed");
+        assert!(
+            !plain.args.iter().any(|a| a == "-i" || a == &image),
+            "{:?}",
+            plain.args
+        );
+        // A review follow-up is not the task's brief.
+        let review = ReviewFollowup::new(&ReviewPreferences::default(), "report", &[], &[]);
+        let reviewed = prep(false)
+            .resolve(Some(FirstTurn::Review(review)))
+            .command
+            .expect("installed");
+        assert!(!reviewed.args.contains(&image), "{:?}", reviewed.args);
+    }
+
+    #[test]
+    fn a_first_turn_never_continues_the_last_conversation() {
+        // Control: without a first turn, a restart continues.
+        let plain = continuing_claude()
+            .resolve(None)
+            .command
+            .expect("installed");
+        assert!(plain.args.iter().any(|a| a == "--continue"));
+
+        let first = stage_turn(&[]);
+        let command = continuing_claude()
+            .resolve(Some(first))
+            .command
+            .expect("installed");
+        assert!(
+            !command
+                .args
+                .iter()
+                .any(|a| a == "--continue" || a == "resume"),
+            "{:?}",
+            command.args
+        );
+        assert!(
+            command
+                .args
+                .ends_with(&["--".into(), "Read and follow X.".into()])
+        );
     }
 }

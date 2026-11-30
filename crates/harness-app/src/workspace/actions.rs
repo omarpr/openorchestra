@@ -11,6 +11,13 @@ impl HarnessWorkspace {
     pub(crate) fn select(&mut self, sel: Selection, window: &mut Window, cx: &mut Context<Self>) {
         // Heal any hooks-poisoned Main editor before leaving this selection.
         self.exit_hooks_edit(window, cx);
+        // Every way the user moves to a task or project (a sidebar row,
+        // keyboard switching, a notification, the conductor, a new task)
+        // comes through here, and lands on it: an open Factory view closes.
+        // The focus below goes to the newly selected pane; the view's drafts
+        // wait on the workspace for its next opening.
+        self.take_factory_view(cx);
+        self.take_workflows_view();
         self.selection = sel;
         self.menu = None;
         self.tab_context_menu = None;
@@ -507,6 +514,8 @@ impl HarnessWorkspace {
                     if self.task_store.get(&id).is_some() {
                         let _ = self.task_store.rename(&id, name);
                         let _ = self.task_store.save();
+                        // The Factory board names its runs by their task.
+                        self.reload_factory_board(cx);
                         // Keep member worktree display names in sync.
                         if let Some(task) = self.task_store.get(&id) {
                             for m in &task.members {

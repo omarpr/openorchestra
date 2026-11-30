@@ -37,6 +37,11 @@ const CLASSIFY_FILENAME: &str = "claude-code-status.mjs";
 /// registry kind is "grok"; the binary is `grok`.
 pub(crate) const PROGRAM: &str = "grok";
 pub(crate) const DEFAULT_ARGS: &[&str] = &["--permission-mode", "auto"];
+/// The no-prompt launch of an `unattended` run, in place of [`DEFAULT_ARGS`]:
+/// `grok --help` lists `bypassPermissions` among `--permission-mode`'s
+/// values (1.0.92).
+pub(crate) const UNATTENDED_ARGS: Option<&[&str]> =
+    Some(&["--permission-mode", "bypassPermissions"]);
 
 /// Gitexclude path for the hook file this adapter writes.
 const HOOK_EXCLUDE: &str = ".grok/hooks/openorchestra.json";

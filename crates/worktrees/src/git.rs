@@ -32,6 +32,21 @@ pub fn is_safe_ref(r: &str) -> bool {
     !r.is_empty() && !r.starts_with('-')
 }
 
+/// How [`GitWorktrees::rebase_onto`] ended.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum RebaseOutcome {
+    /// The base was already in the branch's history; nothing ran.
+    UpToDate,
+    /// The branch was replayed onto the base.
+    Rebased,
+    /// The replay stopped on conflicts in these files. From
+    /// [`GitWorktrees::rebase_onto`] and [`GitWorktrees::rebase_onto_from`]
+    /// it was aborted, the worktree back where it started; from
+    /// [`GitWorktrees::rebase_onto_keep_conflict`] it is left stopped, the
+    /// conflicts in place.
+    Conflict { files: Vec<String> },
+}
+
 /// Aggregate git status for a worktree card.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub struct GitStatus {
@@ -168,7 +183,12 @@ impl std::fmt::Display for GitError {
                 command,
                 code,
                 stderr,
-            } => write!(f, "git {command} failed (exit {code:?}): {}", stderr.trim()),
+            } => write!(
+                f,
+                "git {command} failed ({}): {}",
+                os_compat::process::exit_text(*code),
+                stderr.trim()
+            ),
         }
     }
 }
@@ -576,17 +596,468 @@ impl<R: CommandRunner> GitWorktrees<R> {
                 // option (`--receive-pack=<cmd>`) can be hand-written into
                 // `.git/config`, and would otherwise reach git as a flag.
                 if !is_safe_ref(remote) {
-                    return Err(GitError::Failed {
-                        command: "push".into(),
-                        code: None,
-                        stderr: format!("refusing to push to a remote named {remote:?}"),
-                    });
+                    // Git never ran, so there is no exit status to report.
+                    return Err(GitError::Spawn(format!(
+                        "refusing to push to a remote named {remote:?}"
+                    )));
                 }
                 self.git_ok(worktree, &["push", "-u", "--", remote, &refspec])?
             }
             None => self.git_ok(worktree, &["push"])?,
         };
         Ok(out.stderr.trim().to_string())
+    }
+
+    /// Refuse a name that git would read as an option; git never ran.
+    fn safe_ref<'a>(&self, r: &'a str, what: &str) -> Result<&'a str, GitError> {
+        if is_safe_ref(r) {
+            Ok(r)
+        } else {
+            Err(GitError::Spawn(format!(
+                "refusing to use {what} named {r:?}"
+            )))
+        }
+    }
+
+    /// Whether `ancestor` is an ancestor of, or equal to, `descendant`.
+    pub fn is_ancestor(
+        &self,
+        dir: &Path,
+        ancestor: &str,
+        descendant: &str,
+    ) -> Result<bool, GitError> {
+        self.safe_ref(ancestor, "a commit")?;
+        self.safe_ref(descendant, "a commit")?;
+        match self.git_ro(dir, &["merge-base", "--is-ancestor", ancestor, descendant]) {
+            Ok(_) => Ok(true),
+            Err(GitError::Failed { code: Some(1), .. }) => Ok(false),
+            Err(e) => Err(e),
+        }
+    }
+
+    /// Create `new` at `from` and switch to it. An existing `new` is accepted
+    /// only when it already contains `from`'s head (it is then switched to,
+    /// untouched); otherwise the worktree stays where it is.
+    pub fn branch_from(&self, dir: &Path, new: &str, from: &str) -> Result<(), GitError> {
+        self.safe_ref(new, "a branch")?;
+        self.safe_ref(from, "a base")?;
+        let full = format!("refs/heads/{new}");
+        let exists = self
+            .git_ro(dir, &["rev-parse", "--verify", "--quiet", &full])
+            .is_ok();
+        if !exists {
+            self.git_ok(dir, &["switch", "-c", new, from])?;
+            return Ok(());
+        }
+        if !self.is_ancestor(dir, from, &full)? {
+            return Err(GitError::Failed {
+                command: format!("switch {new}"),
+                code: Some(1),
+                stderr: format!(
+                    "branch \u{2018}{new}\u{2019} already exists and is not based on \u{2018}{from}\u{2019}"
+                ),
+            });
+        }
+        self.git_ok(dir, &["switch", new])?;
+        Ok(())
+    }
+
+    /// Switch the worktree to the existing branch `branch`.
+    pub fn switch(&self, dir: &Path, branch: &str) -> Result<(), GitError> {
+        self.safe_ref(branch, "a branch")?;
+        self.git_ok(dir, &["switch", branch])?;
+        Ok(())
+    }
+
+    /// Fast-forward local branch `branch` to the commit `to` names, when
+    /// the branch's tip is a strict ancestor of it (`to` only adds commits;
+    /// nothing is rewritten): `merge --ff-only` while `dir` has the branch
+    /// checked out, else `update-ref` from the tip it checked (so a commit
+    /// that landed on the branch since is never overwritten). A branch
+    /// another worktree has checked out, or is rebasing, is refused.
+    /// Whether it moved;
+    /// `false`, touching nothing, when the branch or `to` is not here, the
+    /// branch is at `to` already, or it has commits `to` lacks (ahead or
+    /// diverged).
+    pub fn fast_forward(&self, dir: &Path, branch: &str, to: &str) -> Result<bool, GitError> {
+        self.safe_ref(branch, "a branch")?;
+        self.safe_ref(to, "a commit")?;
+        let tip = self.commit_of(dir, &format!("refs/heads/{branch}"));
+        let (Some(tip), Some(target)) = (tip, self.commit_of(dir, to)) else {
+            return Ok(false);
+        };
+        if tip == target || !self.is_ancestor(dir, &tip, &target)? {
+            return Ok(false);
+        }
+        if self.current_branch(dir)? == branch {
+            self.git_ok(dir, &["merge", "--ff-only", "--quiet", &target])?;
+            return Ok(true);
+        }
+        let elsewhere = self
+            .list_worktrees(dir)?
+            .into_iter()
+            .find(|w| w.branch.as_deref() == Some(branch) || self.rebasing(w, branch));
+        if let Some(w) = elsewhere {
+            return Err(GitError::Failed {
+                command: format!("update-ref refs/heads/{branch}"),
+                code: None,
+                stderr: format!(
+                    "branch \u{2018}{branch}\u{2019} is checked out in another worktree, at {}",
+                    w.path
+                ),
+            });
+        }
+        let full = format!("refs/heads/{branch}");
+        self.git_ok(dir, &["update-ref", &full, &target, &tip])?;
+        Ok(true)
+    }
+
+    /// Whether worktree `w` is detached in the middle of a rebase of
+    /// `branch`: its git dir's `rebase-merge/head-name` or
+    /// `rebase-apply/head-name` names it. `git worktree list` shows such a
+    /// worktree as detached, though the branch is in use there.
+    fn rebasing(&self, w: &WorktreeListEntry, branch: &str) -> bool {
+        if w.branch.is_some() {
+            return false;
+        }
+        let Ok(out) = self.git_ro(Path::new(&w.path), &["rev-parse", "--absolute-git-dir"]) else {
+            return false;
+        };
+        let git_dir = std::path::PathBuf::from(out.stdout.trim());
+        let full = format!("refs/heads/{branch}");
+        ["rebase-merge", "rebase-apply"].iter().any(|d| {
+            std::fs::read_to_string(git_dir.join(d).join("head-name"))
+                .is_ok_and(|name| name.trim() == full)
+        })
+    }
+
+    /// Whether the worktree has nothing to commit; untracked files count.
+    pub fn is_clean(&self, dir: &Path) -> Result<bool, GitError> {
+        let out = self.git_ro(dir, &["status", "--porcelain"])?;
+        Ok(out.stdout.trim().is_empty())
+    }
+
+    /// The commit `rev` names (`rev-parse --verify <rev>^{commit}`), or
+    /// `None` when it names none here.
+    pub fn commit_of(&self, dir: &Path, rev: &str) -> Option<String> {
+        if !is_safe_ref(rev) {
+            return None;
+        }
+        let out = self
+            .git_ro(
+                dir,
+                &[
+                    "rev-parse",
+                    "--verify",
+                    "--quiet",
+                    &format!("{rev}^{{commit}}"),
+                ],
+            )
+            .ok()?;
+        let sha = out.stdout.trim();
+        (!sha.is_empty()).then(|| sha.to_string())
+    }
+
+    /// The commits of `head` with no patch-equivalent commit in `upstream`
+    /// (the `+` lines of `git cherry <upstream> <head> [<limit>]`), oldest
+    /// first; with `limit`, only those after it.
+    pub fn cherry(
+        &self,
+        dir: &Path,
+        upstream: &str,
+        head: &str,
+        limit: Option<&str>,
+    ) -> Result<Vec<String>, GitError> {
+        self.safe_ref(upstream, "a commit")?;
+        self.safe_ref(head, "a commit")?;
+        let mut args = vec!["cherry", upstream, head];
+        if let Some(limit) = limit {
+            args.push(self.safe_ref(limit, "a commit")?);
+        }
+        let out = self.git_ro(dir, &args)?;
+        Ok(out
+            .stdout
+            .lines()
+            .filter_map(|l| l.strip_prefix("+ "))
+            .map(|sha| sha.trim().to_string())
+            .collect())
+    }
+
+    /// How many of a branch's newest reflog entries
+    /// [`reflog_holds`](Self::reflog_holds) looks through.
+    const REFLOG_LOOKBACK: usize = 100;
+
+    /// Whether local branch `branch` once held `commit`: it is an ancestor
+    /// of, or equal to, one of the branch's newest reflog entries
+    /// ([`Self::REFLOG_LOOKBACK`]). So the work in `commit` was the
+    /// branch's own, even if a rebase rewrote it since.
+    pub fn reflog_holds(&self, dir: &Path, branch: &str, commit: &str) -> Result<bool, GitError> {
+        self.safe_ref(commit, "a commit")?;
+        let entries = self.reflog_entries(dir, branch)?;
+        if entries.iter().any(|e| e == commit) {
+            return Ok(true);
+        }
+        for entry in entries {
+            if self.is_ancestor(dir, commit, &entry)? {
+                return Ok(true);
+            }
+        }
+        Ok(false)
+    }
+
+    /// Whether local branch `branch` was once at `commit` itself: it is one
+    /// of the branch's newest reflog entries ([`Self::REFLOG_LOOKBACK`]), not
+    /// only under one as [`reflog_holds`](Self::reflog_holds) allows.
+    pub fn reflog_has_entry(
+        &self,
+        dir: &Path,
+        branch: &str,
+        commit: &str,
+    ) -> Result<bool, GitError> {
+        self.safe_ref(commit, "a commit")?;
+        Ok(self
+            .reflog_entries(dir, branch)?
+            .iter()
+            .any(|e| e == commit))
+    }
+
+    /// The commits of local branch `branch`'s newest reflog entries
+    /// ([`Self::REFLOG_LOOKBACK`]), newest first, runs of one commit as one.
+    fn reflog_entries(&self, dir: &Path, branch: &str) -> Result<Vec<String>, GitError> {
+        self.safe_ref(branch, "a branch")?;
+        let limit = format!("-{}", Self::REFLOG_LOOKBACK);
+        let out = self.git_ro(
+            dir,
+            &[
+                "log",
+                "-g",
+                "--format=%H",
+                &limit,
+                &format!("refs/heads/{branch}"),
+            ],
+        )?;
+        let mut entries: Vec<String> = out
+            .stdout
+            .lines()
+            .map(str::trim)
+            .filter(|l| !l.is_empty())
+            .map(str::to_string)
+            .collect();
+        entries.dedup();
+        Ok(entries)
+    }
+
+    /// Where the history of `head` left local branch `branch`, by the
+    /// branch's reflog (`git merge-base --fork-point refs/heads/<branch>
+    /// <head>`): the newest commit the branch once held that `head` is built
+    /// on, even after the branch was rewritten. `None` when the branch is not
+    /// here or `head` was never built on it.
+    pub fn fork_point(
+        &self,
+        dir: &Path,
+        branch: &str,
+        head: &str,
+    ) -> Result<Option<String>, GitError> {
+        self.safe_ref(branch, "a branch")?;
+        self.safe_ref(head, "a commit")?;
+        let full = format!("refs/heads/{branch}");
+        if !self.ref_exists(dir, &full) {
+            return Ok(None);
+        }
+        match self.git_ro(dir, &["merge-base", "--fork-point", &full, head]) {
+            Ok(out) => Ok(Some(out.stdout.trim().to_string()).filter(|s| !s.is_empty())),
+            Err(GitError::Failed { code: Some(1), .. }) => Ok(None),
+            Err(e) => Err(e),
+        }
+    }
+
+    /// Whether `to` holds a merge commit that `from` does not (`git rev-list
+    /// --merges <from>..<to>`).
+    pub fn has_merge_between(&self, dir: &Path, from: &str, to: &str) -> Result<bool, GitError> {
+        self.safe_ref(from, "a commit")?;
+        self.safe_ref(to, "a commit")?;
+        let range = format!("{from}..{to}");
+        let out = self.git_ro(dir, &["rev-list", "--merges", "--max-count=1", &range])?;
+        Ok(!out.stdout.trim().is_empty())
+    }
+
+    /// Replay the current branch onto `onto`. On conflicts, the files with
+    /// unmerged entries are collected, the rebase is aborted, and they are
+    /// returned; any other failure is an error.
+    pub fn rebase_onto(&self, dir: &Path, onto: &str) -> Result<RebaseOutcome, GitError> {
+        self.safe_ref(onto, "a base")?;
+        if self.is_ancestor(dir, onto, "HEAD")? {
+            return Ok(RebaseOutcome::UpToDate);
+        }
+        self.rebase_aborting_conflicts(dir, &["rebase", onto])
+    }
+
+    /// Replay onto `onto` only the current branch's commits that are not in
+    /// `upstream` (`git rebase --onto <onto> <upstream>`): after the branch
+    /// below was squash-merged, `upstream` is its old head, so its own
+    /// commits are not replayed again. Up to date when `onto` is in the
+    /// branch already. Conflicts as [`rebase_onto`](Self::rebase_onto)'s.
+    pub fn rebase_onto_from(
+        &self,
+        dir: &Path,
+        onto: &str,
+        upstream: &str,
+    ) -> Result<RebaseOutcome, GitError> {
+        self.safe_ref(onto, "a base")?;
+        self.safe_ref(upstream, "a commit")?;
+        if self.is_ancestor(dir, onto, "HEAD")? {
+            return Ok(RebaseOutcome::UpToDate);
+        }
+        self.rebase_aborting_conflicts(dir, &["rebase", "--onto", onto, upstream])
+    }
+
+    /// [`rebase_onto`](Self::rebase_onto) (`upstream` `None`) or
+    /// [`rebase_onto_from`](Self::rebase_onto_from) (`Some`), except that a
+    /// replay stopped on conflicts is left stopped: the conflicting files
+    /// stay in place, the rebase in progress, for someone to resolve and
+    /// `git rebase --continue`. Any other failure is aborted and an error,
+    /// as theirs are.
+    pub fn rebase_onto_keep_conflict(
+        &self,
+        dir: &Path,
+        onto: &str,
+        upstream: Option<&str>,
+    ) -> Result<RebaseOutcome, GitError> {
+        self.safe_ref(onto, "a base")?;
+        if let Some(upstream) = upstream {
+            self.safe_ref(upstream, "a commit")?;
+        }
+        if self.is_ancestor(dir, onto, "HEAD")? {
+            return Ok(RebaseOutcome::UpToDate);
+        }
+        let args = match upstream {
+            Some(upstream) => vec!["rebase", "--onto", onto, upstream],
+            None => vec!["rebase", onto],
+        };
+        match self.git_ok(dir, &args) {
+            Ok(_) => Ok(RebaseOutcome::Rebased),
+            Err(e) => {
+                let files = self.unmerged_files(dir);
+                if files.is_empty() {
+                    // Nothing to abort when the rebase never started.
+                    let _ = self.git_ok(dir, &["rebase", "--abort"]);
+                    return Err(e);
+                }
+                Ok(RebaseOutcome::Conflict { files })
+            }
+        }
+    }
+
+    /// Whether a rebase is in progress in the worktree at `dir`: its own
+    /// git dir (a linked worktree's, not the repository's) holds
+    /// `rebase-merge` or `rebase-apply`.
+    pub fn rebase_in_progress(&self, dir: &Path) -> Result<bool, GitError> {
+        let git_dir = self.own_git_dir(dir)?;
+        Ok(["rebase-merge", "rebase-apply"]
+            .iter()
+            .any(|d| git_dir.join(d).exists()))
+    }
+
+    /// The branch the rebase in progress in the worktree at `dir` is
+    /// replaying (its `head-name`, `refs/heads/<branch>`), or `None` when
+    /// none is, or it replays a detached HEAD.
+    pub fn rebase_head_name(&self, dir: &Path) -> Result<Option<String>, GitError> {
+        let git_dir = self.own_git_dir(dir)?;
+        Ok(["rebase-merge", "rebase-apply"].iter().find_map(|d| {
+            std::fs::read_to_string(git_dir.join(d).join("head-name"))
+                .ok()
+                .map(|name| name.trim().to_string())
+                .filter(|name| name.starts_with("refs/heads/"))
+        }))
+    }
+
+    /// The worktree's own git dir (`rev-parse --absolute-git-dir`): a linked
+    /// worktree's, not the repository's.
+    fn own_git_dir(&self, dir: &Path) -> Result<std::path::PathBuf, GitError> {
+        let out = self.git_ro(dir, &["rev-parse", "--absolute-git-dir"])?;
+        Ok(std::path::PathBuf::from(out.stdout.trim()))
+    }
+
+    /// Abort the rebase in progress in the worktree at `dir`, if there is
+    /// one (`git rebase --abort`): the branch goes back to where the rebase
+    /// started. Whether there was one.
+    pub fn abort_rebase(&self, dir: &Path) -> Result<bool, GitError> {
+        if !self.rebase_in_progress(dir)? {
+            return Ok(false);
+        }
+        self.git_ok(dir, &["rebase", "--abort"])?;
+        Ok(true)
+    }
+
+    /// The files with unmerged entries (`git diff --name-only
+    /// --diff-filter=U`); none when git cannot tell.
+    fn unmerged_files(&self, dir: &Path) -> Vec<String> {
+        self.git_ro(dir, &["diff", "--name-only", "--diff-filter=U"])
+            .map(|o| {
+                o.stdout
+                    .lines()
+                    .filter(|l| !l.is_empty())
+                    .map(str::to_string)
+                    .collect()
+            })
+            .unwrap_or_default()
+    }
+
+    /// Run the rebase `args`; on conflicts, collect the unmerged files,
+    /// abort it and return them.
+    fn rebase_aborting_conflicts(
+        &self,
+        dir: &Path,
+        args: &[&str],
+    ) -> Result<RebaseOutcome, GitError> {
+        match self.git_ok(dir, args) {
+            Ok(_) => Ok(RebaseOutcome::Rebased),
+            Err(e) => {
+                let files = self.unmerged_files(dir);
+                // Nothing to abort when the rebase never started (a dirty
+                // tree, say); the original error is what matters then.
+                let aborted = self.git_ok(dir, &["rebase", "--abort"]);
+                if files.is_empty() {
+                    return Err(e);
+                }
+                aborted?;
+                Ok(RebaseOutcome::Conflict { files })
+            }
+        }
+    }
+
+    /// `git push --force-with-lease=refs/heads/<branch>:<expected> --
+    /// <remote> <branch>`: the push goes through only while the remote's
+    /// branch is still at `expected`, the commit the caller examined. Not a
+    /// bare lease, which trusts the remote-tracking ref: every worktree of
+    /// the repository shares it, and any fetch (another task's, an IDE's)
+    /// moves it to commits the caller never saw. Only the app calls this,
+    /// and only for factory item branches.
+    pub fn push_force_with_lease(
+        &self,
+        dir: &Path,
+        remote: &str,
+        branch: &str,
+        expected: &str,
+    ) -> Result<(), GitError> {
+        self.safe_ref(remote, "a remote")?;
+        self.safe_ref(branch, "a branch")?;
+        if expected.is_empty() || !expected.bytes().all(|b| b.is_ascii_hexdigit()) {
+            return Err(GitError::Spawn(format!(
+                "refusing to lease on a commit named {expected:?}"
+            )));
+        }
+        let lease = format!("--force-with-lease=refs/heads/{branch}:{expected}");
+        let refspec = format!("refs/heads/{branch}:refs/heads/{branch}");
+        self.git_ok(dir, &["push", &lease, "--", remote, &refspec])?;
+        Ok(())
+    }
+
+    /// `git fetch -- <remote>`.
+    pub fn fetch(&self, dir: &Path, remote: &str) -> Result<(), GitError> {
+        self.safe_ref(remote, "a remote")?;
+        self.git_ok(dir, &["fetch", "--", remote])?;
+        Ok(())
     }
 
     /// Diff the worktree against `merge-base(base_ref, HEAD)` (§6.1 D10).

@@ -56,18 +56,20 @@ pub(crate) enum SettingsSection {
     Editor,
     Diff,
     Agents,
+    Factory,
     Notifications,
     Remote,
     Shortcuts,
 }
 
 impl SettingsSection {
-    pub(crate) const ALL: [SettingsSection; 8] = [
+    pub(crate) const ALL: [SettingsSection; 9] = [
         SettingsSection::General,
         SettingsSection::Appearance,
         SettingsSection::Editor,
         SettingsSection::Diff,
         SettingsSection::Agents,
+        SettingsSection::Factory,
         SettingsSection::Notifications,
         SettingsSection::Remote,
         SettingsSection::Shortcuts,
@@ -82,6 +84,7 @@ impl SettingsSection {
             // Overview: named for the panel it configures.
             SettingsSection::Diff => "Review",
             SettingsSection::Agents => "Agents",
+            SettingsSection::Factory => "Factory",
             SettingsSection::Notifications => "Notifications",
             SettingsSection::Remote => "Remote",
             SettingsSection::Shortcuts => "Shortcuts",
@@ -444,6 +447,37 @@ struct NewTaskDialog {
     /// worktree wording. Under the hood it is still a one-member task, so the
     /// agent, branch and setup hooks behave exactly as for any task.
     worktree_for: Option<String>,
+    /// "Run as factory" is ticked: the new task starts a factory run on its
+    /// brief. Only acted on while the dialog offers it (one project, a
+    /// supported default agent).
+    factory: bool,
+    /// Submitted as a factory run with an empty brief.
+    factory_brief_required: bool,
+    /// The factory workflow the run follows, by name: one of the listed
+    /// workflows, picked under "Run as factory".
+    workflow: String,
+    /// Why the last submit could not start that workflow (a stage's agent
+    /// missing or launched by a custom command); nothing was created.
+    factory_refusal: Option<String>,
+    /// Per stage, "Ask me before moving on" for this one run. Preset from the
+    /// chosen workflow whenever "Run as factory" is on or another workflow is
+    /// picked; empty while it is off.
+    approvals: std::collections::BTreeMap<String, bool>,
+    /// The screen shown: a factory run picks its workflow on a second one.
+    step: factory::NewTaskStep,
+    /// Images dropped or pasted into the Brief, saved with the task on
+    /// Create.
+    brief_images: Vec<BriefImage>,
+    /// Why the last dropped or pasted files were refused, one line each.
+    brief_image_notes: Vec<String>,
+    /// Images pasted so far, numbering their `pasted-<n>` names.
+    pasted_images: usize,
+}
+
+/// An image in the New Task Brief, with its thumbnail built once.
+struct BriefImage {
+    attachment: worktrees::Attachment,
+    thumb: gpui::ImageSource,
 }
 
 /// Steps in the post-create "start agents" guide for multi-member tasks.
@@ -757,6 +791,37 @@ pub struct HarnessWorkspace {
     edit: Option<ActiveEdit>,
     /// Centered new-task dialog (description, branch, members).
     new_task: Option<NewTaskDialog>,
+    /// The Factory view, drawn in place of the center while set
+    /// (`ui/factory_view.rs`). Not persisted.
+    factory_view: Option<ui::factory_view::FactoryView>,
+    /// The Workflows page, drawn in place of the center while set
+    /// (`ui/workflows_view.rs`); never at the same time as the Factory
+    /// view. Not persisted.
+    workflows_view: Option<ui::workflows_view::WorkflowsView>,
+    /// The Factory view's last chosen run and its runs' drafts, kept while
+    /// it is closed.
+    factory_drafts: ui::factory_view::FactoryDrafts,
+    /// Every run of every single-member task, archived ones included, as
+    /// last read from disk: what the Factory view lists and the sidebar's
+    /// Factory entry counts. Read once the workspace is built, after every
+    /// save of a run, and every few seconds while the view is open.
+    factory_board: Vec<factory_board::BoardEntry>,
+    /// The board runs' saved workflows, each read once.
+    factory_snapshots: factory_board::SnapshotCache,
+    /// Archived tasks' board entries, each task's read once.
+    factory_archived: factory_board::ArchivedCache,
+    /// The board's reads, one at a time off the UI thread (both caches
+    /// above go with the one in flight and come back with it).
+    factory_load: factory_load::LoadGate,
+    /// The sidebar Factory entry's figures, kept until the board or the
+    /// day changes.
+    factory_summary: std::cell::RefCell<factory_load::SummaryCache>,
+    /// This workspace, for a board load to come back to from a caller with
+    /// only an `App`.
+    factory_handle: gpui::WeakEntity<HarnessWorkspace>,
+    /// A run the Factory view was asked to show before the load in flight
+    /// put it on the board (a run just started): chosen when it lands.
+    factory_wanted: Option<String>,
     /// Guide starting per-member agents after a multi-member task create.
     start_specialists: Option<StartSpecialistsDialog>,
     /// Localhost A2A brokers keyed by openOrchestra task id.
@@ -1010,6 +1075,8 @@ pub struct HarnessWorkspace {
     /// A removal waiting on the confirm dialog — so a stray click can't drop
     /// a whole project.
     confirm_removal: Option<Removal>,
+    /// Software factory runs and their blueprint (`factory.rs`).
+    factory: factory::FactoryState,
 }
 
 /// Repos whose committed hooks need approval before setup runs:
@@ -1047,6 +1114,16 @@ pub(crate) use diff_rows::*;
 pub(crate) use prefs::*;
 pub(crate) use render::*;
 mod a2a;
+mod factory;
+mod factory_board;
+mod factory_load;
+mod factory_ci;
+mod factory_queue;
+mod factory_trust;
+mod factory_screen;
+mod factory_link;
+mod workflow_edit;
+mod workflow_store;
 mod agent_restart;
 mod coordinator;
 pub(crate) mod lifecycle;

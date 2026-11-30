@@ -528,6 +528,98 @@ impl HarnessWorkspace {
             );
         }
 
+        if sec == S::Factory {
+            // ---- Factory: how many runs work at once ------------------------
+            let cap = self.prefs.factory_max_active.max(1);
+            let step = |delta: i64| {
+                move |ws: &mut Self,
+                      _: &gpui::ClickEvent,
+                      window: &mut Window,
+                      cx: &mut Context<Self>| {
+                    let cur = i64::from(ws.prefs.factory_max_active.max(1));
+                    let next = u32::try_from((cur + delta).max(1)).unwrap_or(u32::MAX);
+                    if next == ws.prefs.factory_max_active {
+                        return;
+                    }
+                    ws.prefs.factory_max_active = next;
+                    ws.save_prefs(cx);
+                    // A higher cap starts queued runs now.
+                    ws.factory_drain_queue(window, cx);
+                    cx.notify();
+                }
+            };
+            let cap_chip = |label: &str| {
+                div()
+                    .px_2()
+                    .py_0p5()
+                    .rounded_md()
+                    .border_1()
+                    .border_color(hx.border)
+                    .bg(hx.surface)
+                    .text_xs()
+                    .font_family(hx.font_mono)
+                    .text_color(hx.tx0)
+                    .cursor_pointer()
+                    .hover(|d| d.bg(hx.surface_hover))
+                    .child(label.to_string())
+            };
+            body = body
+                .child(section_title("Active runs at most"))
+                .child(
+                    div()
+                        .flex()
+                        .items_center()
+                        .gap_1p5()
+                        .pb_1()
+                        .child(
+                            focus
+                                .scroll_button("factory-cap-minus", "Fewer active runs", hx, cx)
+                                .tooltip(tip("Fewer"))
+                                .child(cap_chip("−"))
+                                .on_click(cx.listener(step(-1))),
+                        )
+                        .child(
+                            div()
+                                .w(px(44.0))
+                                .text_center()
+                                .text_xs()
+                                .font_family(hx.font_mono)
+                                .text_color(hx.tx0)
+                                .child(cap.to_string()),
+                        )
+                        .child(
+                            focus
+                                .scroll_button("factory-cap-plus", "More active runs", hx, cx)
+                                .tooltip(tip("More"))
+                                .child(cap_chip("+"))
+                                .on_click(cx.listener(step(1))),
+                        ),
+                )
+                .child(hint(
+                    "Factory runs beyond this wait in a queue and start, oldest first, as running ones finish. Runs waiting on you or on CI don't count.",
+                    hx,
+                ))
+                .child(section_title("Sleep"))
+                .child(
+                    toggle_row(
+                        focus,
+                        "factory-keep-awake-toggle",
+                        "Keep this Mac awake while factory runs are pending",
+                        "While a run is running, queued or waiting on a usage limit.",
+                        self.prefs.factory_keep_awake,
+                        hx,
+                        cx,
+                    )
+                    .on_click(cx.listener(|ws, _, _, cx| {
+                        cx.stop_propagation();
+                        ws.prefs.factory_keep_awake = !ws.prefs.factory_keep_awake;
+                        ws.save_prefs(cx);
+                        ws.factory_sync_awake();
+                        cx.notify();
+                    })),
+                );
+        }
+
         if sec == S::Notifications {
             let current = self.prefs.notify_sound.clone();
             let mut list = div().flex().flex_col().gap_0p5().pb_1();

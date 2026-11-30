@@ -2896,6 +2896,16 @@ dependencies = [
 ]
 
 [[package]]
+name = "factory"
+version = "0.1.0"
+dependencies = [
+ "serde",
+ "serde_json",
+ "serde_yaml_ng",
+ "tempfile",
+]
+
+[[package]]
 name = "fancy-regex"
 version = "0.19.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -4192,12 +4202,14 @@ dependencies = [
  "assets",
  "block2 0.6.2",
  "breadcrumbs",
+ "chrono",
  "client",
  "clock",
  "crossbeam-channel",
  "dispatch2",
  "editor",
  "env_logger 0.11.8",
+ "factory",
  "file_finder",
  "forge",
  "fs",
@@ -4209,6 +4221,7 @@ dependencies = [
  "grammars",
  "http_client",
  "hyper-util",
+ "iana-time-zone",
  "image",
  "language",
  "language_model",
@@ -4257,6 +4270,7 @@ dependencies = [
  "theme_settings",
  "time",
  "tokio",
+ "toml_edit 0.25.19+spec-1.1.0",
  "tonic",
  "tonic-prost",
  "tower",

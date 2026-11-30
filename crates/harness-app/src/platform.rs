@@ -439,6 +439,16 @@ mod system_process_tests {
     }
 }
 
+/// The environment variables that name the user's home folder on `os`, in
+/// the order its agents prefer them: Windows' own `USERPROFILE` first there
+/// (a `HOME` may be one Git Bash or MSYS set), `HOME` elsewhere.
+pub fn home_vars(os: Os) -> [&'static str; 2] {
+    match os {
+        Os::Windows => ["USERPROFILE", "HOME"],
+        Os::Mac | Os::Linux => ["HOME", "USERPROFILE"],
+    }
+}
+
 /// The OS's own curl, by absolute path so nothing earlier on PATH can stand
 /// in for it. Windows 10 (1803) and later ship one in System32.
 pub fn system_curl() -> std::path::PathBuf {

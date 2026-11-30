@@ -1,0 +1,2622 @@
+//! The Factory view: every factory run, the chosen run's graph and the
+//! clicked stage's record, filling the middle of the window. It is a flag
+//! over the center, the way Settings is an overlay flag: while it is set the
+//! center draws this view instead of the selected task's tabs, the tool panel
+//! is hidden, and nothing keyed on the selection changes, so closing it
+//! returns to the task. Not persisted.
+//!
+//! The board it shows, every run read from disk, is the workspace's
+//! (`factory_board`), shared with the sidebar's Factory entry so the two
+//! always agree. This file holds the view's state, opening and closing, the
+//! board's refresh and the run's header and graph; the run list is
+//! `factory_list`'s, the graph's geometry and painting `factory_graph`'s,
+//! the stage record under it `factory_record`'s.
+
+use std::collections::{HashMap, HashSet};
+use std::time::Duration;
+
+use ::factory::{
+    Blueprint, OpenQuestion, ReviewAnswer, Run, RunState, StallCause, layout,
+};
+
+use super::super::*;
+use super::factory_graph::{
+    BoxLook, GraphGeometry, graph_geometry, hide_untaken_skips, paint_edges, stage_box, stage_icon,
+    with_loose_stages,
+};
+use super::factory_list::{group_color, group_label};
+use super::factory_record::{new_markdown, quiet_button, refresh_markdown};
+use super::toggled;
+use crate::workspace::factory::{run_stage, stage_agent_named, workflow_named};
+use crate::workspace::factory_board::{
+    BoardEntry, CurrentTone, EntryWorkflow, ReviewBrief, RowAction, StageMark, answers_match, display_stamp,
+    edge_label,
+    group_of, grouped, idea_duration, idea_items, idea_state_text, keep_chosen, local_offset_secs,
+    newest_waiting, permissions_label, pr_url,
+    progress_label,
+    review_brief, row_action, row_line, stage_about, stage_mark, stage_status, tile_risk,
+    workflow_display_name, RISK_HIGH,
+};
+use crate::workspace::factory_load::{
+    BoardRead, BoardRequest, GraphKey, LoadDone, LoadStart, Memo, graph_layout, read_board,
+};
+
+/// The running stage box's glow alpha at the peak of its breath.
+const GLOW_ALPHA: f32 = 0.35;
+
+/// How often the board is re-read from disk while the view is open, for the
+/// runs other openOrchestra instances drive (this one's own saves refresh
+/// it at once).
+const BOARD_REFRESH: Duration = Duration::from_secs(5);
+
+/// The run list's width; the run's graph and record take the rest.
+const LIST_W: f32 = 280.0;
+
+/// The space around the graph.
+const GRAPH_PAD: f32 = 10.0;
+
+/// The lines of a run's request its header shows until **Show full
+/// request**.
+const REQUEST_LINES: usize = 2;
+/// The characters of a run's request its header shows until **Show full
+/// request**: about two lines of one long paragraph.
+const REQUEST_CHARS: usize = 180;
+/// The height a run's whole request takes in its header before it scrolls:
+/// about twelve lines.
+const REQUEST_EXPANDED_MAX_H: f32 = 240.0;
+
+/// A failed run's Retry tooltip.
+pub(super) const RETRY_TIP: &str =
+    "Reruns the stage with this run's own prompt. To use a changed prompt, start a new run.";
+
+/// A part of an attempt in the stage record, shown as one of its tabs.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub(crate) enum Expand {
+    Prompt,
+    Inputs,
+    Result,
+}
+
+/// The tab an attempt shows after a click on `clicked` while `current` is
+/// selected: clicking the selected tab closes its panel, any other switches
+/// to it.
+pub(super) fn next_tab(current: Option<Expand>, clicked: Expand) -> Option<Expand> {
+    (current != Some(clicked)).then_some(clicked)
+}
+
+/// Whether attempt `index` of the open stage shows its parts, `newest`
+/// being the stage's newest attempt: a hand toggle (`toggled`) wins, else
+/// only the newest is open.
+pub(super) fn attempt_open(index: usize, newest: usize, toggled: Option<bool>) -> bool {
+    toggled.unwrap_or(index == newest)
+}
+
+/// The tab an attempt starts with when its run or stage is chosen: the
+/// `newest` of the open stage shows its result when it has one, else its
+/// prompt when it was kept; any other starts with none.
+pub(super) fn default_tab(newest: bool, has_result: bool, prompt_kept: bool) -> Option<Expand> {
+    match (newest, has_result, prompt_kept) {
+        (false, _, _) => None,
+        (true, true, _) => Some(Expand::Result),
+        (true, false, true) => Some(Expand::Prompt),
+        (true, false, false) => None,
+    }
+}
+
+/// Bring the open Factory view's reads up to date, with the window to make
+/// its boxes in, as soon as the current update is over: for the callers that
+/// have none (a save path, the timer).
+pub(super) fn defer_factory_sync(cx: &mut App) {
+    cx.defer(|cx| {
+        if let Some(handle) = cx.windows().into_iter().find_map(|w| w.downcast::<HarnessWorkspace>()) {
+            let _ = handle.update(cx, |ws, window, cx| {
+                ws.sync_factory_view(Some(window), cx);
+                cx.notify();
+            });
+        }
+    });
+}
+
+/// Where the workflow a run's graph is drawn from came from.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum WorkflowSource {
+    /// The run's own.
+    Own,
+    /// The app's current one: the run has none of its own.
+    Current,
+    /// The app's current one: the run's own could not be read.
+    Unreadable,
+}
+
+/// The note under the run header about the workflow its graph is drawn
+/// from, if any.
+fn workflow_note(source: WorkflowSource, snapshot_late: bool) -> Option<&'static str> {
+    match source {
+        WorkflowSource::Unreadable => Some("this run's saved workflow could not be read"),
+        _ if snapshot_late => Some("workflow saved when this run was reloaded"),
+        WorkflowSource::Current => Some("drawn from the current workflow"),
+        WorkflowSource::Own => None,
+    }
+}
+
+/// The workflow the chosen run's graph is drawn from, read once per run so
+/// the view's refresh does not parse it again.
+pub(super) struct DrawnWorkflow {
+    run_id: String,
+    pub(super) blueprint: Blueprint,
+    /// Not the run's own (`Current`, `Unreadable`): this is the app's
+    /// current one, taken again on every refresh in case the run's reads.
+    pub(super) source: WorkflowSource,
+}
+
+/// The review brief of the chosen run's stage awaiting approval, with each
+/// output's value as formatted text.
+pub(super) struct ReviewView {
+    run_id: String,
+    pub(super) brief: ReviewBrief,
+    /// One per item, `None` for an item with no value.
+    pub(super) values: Vec<Option<Entity<markdown::Markdown>>>,
+}
+
+/// The reviewer's answers to the open questions of the chosen run's
+/// attempt awaiting approval. Kept across the view's refreshes, and made
+/// afresh for another run or attempt.
+pub(super) struct ReviewAnswers {
+    run_id: String,
+    /// The attempt (by index into the run's attempts) they answer.
+    attempt: usize,
+    questions: Vec<OpenQuestion>,
+    /// Each question's picked option, preset to its recommendation.
+    pub(super) chosen: Vec<Option<String>>,
+    /// Each question's "Other…" box, `None` until it could be made (the
+    /// next sync tries again).
+    pub(super) other: Vec<Option<Entity<Editor>>>,
+    /// The text each "Other…" box starts with when it is made: a draft
+    /// kept from when the view was last left.
+    other_seed: Vec<String>,
+}
+
+impl ReviewAnswers {
+    pub(super) fn run_id(&self) -> &str {
+        &self.run_id
+    }
+
+    pub(super) fn questions(&self) -> &[OpenQuestion] {
+        &self.questions
+    }
+
+    /// Question `i`'s "Other…" text, trimmed, when there is some.
+    pub(super) fn other_text(&self, i: usize, cx: &App) -> Option<String> {
+        let editor = self.other.get(i)?.as_ref()?;
+        let text = editor.read(cx).text(cx).trim().to_string();
+        (!text.is_empty()).then_some(text)
+    }
+
+    /// Each question's answer: its "Other…" text when there is some, else
+    /// its picked option.
+    pub(super) fn answers(&self, cx: &App) -> Vec<Option<String>> {
+        (0..self.questions.len())
+            .map(|i| self.other_text(i, cx).or_else(|| self.chosen[i].clone()))
+            .collect()
+    }
+
+    /// Whether every answer is its question's recommendation.
+    pub(super) fn matched(&self, cx: &App) -> bool {
+        answers_match(&self.questions, &self.answers(cx))
+    }
+
+    /// The answers given, for the run; a question left unanswered is left
+    /// out.
+    pub(super) fn review_answers(&self, cx: &App) -> Vec<ReviewAnswer> {
+        self.questions
+            .iter()
+            .zip(self.answers(cx))
+            .filter_map(|(q, answer)| {
+                let answer = answer?;
+                Some(ReviewAnswer {
+                    question: q.question.clone(),
+                    recommended: q.recommended.as_deref() == Some(answer.as_str()),
+                    answer,
+                })
+            })
+            .collect()
+    }
+}
+
+/// Where a run is, for its drafts: its attempts, the current attempt's
+/// answered questions and its state. A draft written at one point is moot
+/// once the run moves past it (a new attempt, an answer given in place, an
+/// approval).
+type DraftPoint = (usize, usize, RunState);
+
+fn draft_point(run: &Run) -> DraftPoint {
+    let exchanges = run.current().map_or(0, |a| a.exchanges.len());
+    (run.attempts.len(), exchanges, run.state.clone())
+}
+
+/// The answers to a run's open questions as the view held them.
+#[derive(Debug, Clone, PartialEq)]
+pub(crate) struct AnswersDraft {
+    /// The attempt (by index) they answer.
+    attempt: usize,
+    questions: Vec<OpenQuestion>,
+    chosen: Vec<Option<String>>,
+    /// Each "Other…" box's text.
+    other: Vec<String>,
+}
+
+impl AnswersDraft {
+    /// Each question still has its recommendation and no "Other…" text:
+    /// nothing to keep.
+    fn is_default(&self) -> bool {
+        self.other.iter().all(|o| o.trim().is_empty())
+            && self
+                .questions
+                .iter()
+                .zip(&self.chosen)
+                .all(|(q, c)| *c == q.recommended)
+    }
+}
+
+/// What the view held for one run when it was left or another run was
+/// chosen: the feedback and answer boxes' text and the open questions'
+/// answers.
+#[derive(Debug, Clone, PartialEq)]
+pub(crate) struct RunDraft {
+    point: DraftPoint,
+    feedback: String,
+    answer: String,
+    answers: Option<AnswersDraft>,
+}
+
+impl RunDraft {
+    fn is_empty(&self) -> bool {
+        self.feedback.trim().is_empty() && self.answer.trim().is_empty() && self.answers.is_none()
+    }
+}
+
+/// The Factory view's place and drafts, kept on the workspace so they
+/// outlive the view: opening it again (after Open, Tab or a sidebar click)
+/// comes back to the run last chosen with what was typed for it.
+#[derive(Debug, Default)]
+pub(crate) struct FactoryDrafts {
+    /// The run last chosen in the view.
+    last_chosen: Option<String>,
+    runs: HashMap<String, RunDraft>,
+}
+
+impl FactoryDrafts {
+    /// Keep `draft` for run `run_id` (an empty one keeps nothing).
+    fn put(&mut self, run_id: &str, draft: RunDraft) {
+        if draft.is_empty() {
+            self.runs.remove(run_id);
+        } else {
+            self.runs.insert(run_id.to_string(), draft);
+        }
+    }
+
+    /// Run `run`'s draft, taken out; `None` (and it is dropped) once the
+    /// run moved past where it was written.
+    fn take(&mut self, run: &Run) -> Option<RunDraft> {
+        self.runs
+            .remove(&run.id)
+            .filter(|d| d.point == draft_point(run))
+    }
+
+    /// Run `run_id`'s draft was sent or made moot.
+    fn drop_run(&mut self, run_id: &str) {
+        self.runs.remove(run_id);
+    }
+}
+
+pub(crate) struct FactoryView {
+    /// The run shown on the right, by id.
+    pub chosen: Option<String>,
+    /// The stage whose record is open under the graph.
+    pub open_stage: Option<String>,
+    /// The selected tab of attempts (by index into the run's attempts),
+    /// with the formatted text its panel shows: at most one per attempt.
+    /// Reset to the defaults ([`default_tab`]) when another run or stage is
+    /// chosen.
+    pub expanded: HashMap<usize, (Expand, Entity<markdown::Markdown>)>,
+    /// The run and stage whose attempts' tabs were last reset, so they are
+    /// reset once per choice.
+    pub(super) tabs_for: Option<(String, String)>,
+    /// Since that reset, the newest attempt was given its default tab, or a
+    /// tab was picked or closed by hand: no default is given again, so a
+    /// tab closed stays closed.
+    pub(super) tabs_defaulted: bool,
+    /// Attempts (by index) opened or collapsed by hand since the run or
+    /// stage was chosen; any other follows [`attempt_open`]'s default.
+    pub(super) attempts_toggled: HashMap<usize, bool>,
+    /// The feedback box for a stage awaiting approval.
+    pub feedback: Entity<Editor>,
+    /// The answer box for an agent's question.
+    pub answer: Entity<Editor>,
+    /// The chosen run's workflow.
+    pub(super) drawn: Option<DrawnWorkflow>,
+    /// The chosen run's graph layout, laid out again only when its run,
+    /// workflow, attempts or reruns change (see [`graph_layout`]).
+    graph_layout: std::cell::RefCell<Memo<GraphKey, ::factory::Layout>>,
+    /// What to review before approving the chosen run, while it waits.
+    pub(super) review: Option<ReviewView>,
+    /// The answers to its open questions, while it waits with some.
+    pub(super) answers: Option<ReviewAnswers>,
+    /// What the chosen run's latest verify found, for its stage's record.
+    pub(super) verify: Option<super::factory_record::VerifyRecord>,
+    /// The chosen run's kept answers (by its id), for the answers to start
+    /// from when they are next made.
+    restored_answers: Option<(String, AnswersDraft)>,
+    /// The chosen run's whole request shows in its header, not just its
+    /// start.
+    request_expanded: bool,
+    /// The graph shows the routes that skip columns and that the run never
+    /// took (**Show skip routes**). For as long as the view is open.
+    pub(super) show_skip_routes: bool,
+    /// The run header's ⋯ menu is open.
+    pub(super) menu_open: bool,
+    /// Where the press on the ⋯ button that is being handled landed, so the
+    /// open menu's outside-press handler leaves that press to the button.
+    menu_press: Option<gpui::Point<Pixels>>,
+    /// Runs on the board, not loaded here, whose lease another
+    /// openOrchestra instance holds: they get its note and no action.
+    locked_elsewhere: HashSet<String>,
+    /// The view's own focus: where the keyboard goes while it is open and
+    /// nothing in it is focused, so keys never reach the hidden tab.
+    focus: FocusHandle,
+    /// The [`BOARD_REFRESH`] loop. Dropped, and so stopped, with the view.
+    _refresh: gpui::Task<()>,
+}
+
+impl FactoryView {
+    /// Show run `run_id` (or none) on the right with its current stage's
+    /// record open. Moving to another run empties the feedback and answer
+    /// boxes, so a draft typed for one run is never sent to another, then
+    /// fills them from that run's kept `draft`.
+    fn choose(
+        &mut self,
+        board: &[BoardEntry],
+        run_id: Option<String>,
+        draft: Option<RunDraft>,
+        cx: &mut App,
+    ) {
+        if self.chosen != run_id {
+            clear_editor(&self.feedback, cx);
+            clear_editor(&self.answer, cx);
+        }
+        self.restored_answers = None;
+        if let (Some(draft), Some(id)) = (draft, run_id.as_ref()) {
+            set_editor_text(&self.feedback, &draft.feedback, cx);
+            set_editor_text(&self.answer, &draft.answer, cx);
+            self.restored_answers = draft.answers.map(|a| (id.clone(), a));
+        }
+        self.open_stage = run_id
+            .as_deref()
+            .and_then(|id| board_entry(board, id))
+            .map(|e| run_stage(&e.run))
+            .filter(|stage| !stage.is_empty());
+        self.chosen = run_id;
+        self.expanded.clear();
+        self.tabs_for = None;
+        self.tabs_defaulted = false;
+        self.attempts_toggled.clear();
+        self.review = None;
+        self.answers = None;
+        self.verify = None;
+        self.request_expanded = false;
+        self.menu_open = false;
+    }
+}
+
+/// What a run header shows of `request` until **Show full request**: its first
+/// [`REQUEST_LINES`] lines, cut at [`REQUEST_CHARS`] characters, and
+/// whether that leaves some of it out.
+fn request_preview(request: &str) -> (String, bool) {
+    let lines: Vec<&str> = request.trim().lines().collect();
+    let mut longer = lines.len() > REQUEST_LINES;
+    // Trimmed, so a blank line after a title does not take the second line.
+    let mut shown = lines[..lines.len().min(REQUEST_LINES)]
+        .join("\n")
+        .trim_end()
+        .to_string();
+    if let Some((cut, _)) = shown.char_indices().nth(REQUEST_CHARS) {
+        shown.truncate(cut);
+        shown = format!("{}…", shown.trim_end());
+        longer = true;
+    }
+    (shown, longer)
+}
+
+/// The run header's state pill: `Running · implement`, `Paused ·
+/// implement`, `Needs approval · spec`, `Needs you · implement`, `Failed ·
+/// implement`, `Stopped · implement`, `Queued · implement`, `Done ·
+/// handoff`.
+fn state_pill(run: &Run) -> String {
+    let word = match &run.state {
+        RunState::Running { .. } if run.paused => "Paused",
+        RunState::AwaitingApproval { .. } => "Needs approval",
+        RunState::Queued { .. } => "Queued",
+        RunState::Failed { .. } if run.is_stopped() => "Stopped",
+        _ => group_label(group_of(run)),
+    };
+    match run_stage(run) {
+        stage if stage.is_empty() => word.to_string(),
+        stage => format!("{word} · {stage}"),
+    }
+}
+
+/// The run header's pill: an idea's (`items`: how many it has) while it
+/// builds or once built, as its list row says it ([`idea_state_text`]),
+/// else [`state_pill`]'s.
+fn header_pill(run: &Run, items: usize) -> String {
+    idea_state_text(run, items).unwrap_or_else(|| state_pill(run))
+}
+
+/// Which of the run header's controls a run's state takes (before whether
+/// this instance may act on it).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+struct HeaderControls {
+    /// While its agent is idle (see [`StageFacts::agent_idle`]), and the
+    /// stage runs and is not paused and its attempt has a tab, or the run
+    /// stalled because its agent went quiet without a result and that tab
+    /// is still open.
+    nudge: bool,
+    /// While the stage runs, is not paused, its attempt has a tab and its
+    /// agent can take Escape (see [`StageFacts::pause_ready`]).
+    pause: bool,
+    /// While paused.
+    resume: bool,
+    /// **Continue now**: while it waits out its agent's usage limit.
+    continue_now: bool,
+    /// The ⋯ menu's **Retry stage**: while it needs you or failed.
+    retry: bool,
+    /// The ⋯ menu's **Stop run**: while active.
+    stop: bool,
+}
+
+impl HeaderControls {
+    /// The ⋯ menu has an item.
+    fn menu(&self) -> bool {
+        self.retry || self.stop
+    }
+}
+
+/// What the workspace knows of a run's current attempt beyond its run.json,
+/// for [`header_controls`].
+#[derive(Debug, Clone, Copy, Default)]
+struct StageFacts {
+    /// The attempt's tab is open in the task's member pane.
+    tab_open: bool,
+    /// Its agent has reported and no answer is being typed into it, so a
+    /// Pause's Escape lands on the agent: never on a folder-trust prompt
+    /// (which it would exit) or on an answer's line (which it could wipe).
+    pause_ready: bool,
+    /// Its agent's signal is idle ([`super::super::factory::nudge_ready`]):
+    /// a waiting one sits at a prompt or menu, where a Nudge's line could
+    /// pick an option.
+    agent_idle: bool,
+}
+
+/// Whether the run header shows its ⋯ menu for `run`: this instance moves
+/// it on (`acts`: it drives the task's newest run, or a split idea) and the
+/// menu has an item.
+fn menu_offered(run: &Run, acts: bool) -> bool {
+    acts && header_controls(run, StageFacts::default()).menu()
+}
+
+/// Whether `run` is parked because its agent stopped without writing its
+/// result ([`StallCause::NoResult`]): its agent is still there to nudge,
+/// unlike one that exited, never started or lost its tab.
+fn stalled_without_result(run: &Run) -> bool {
+    run.is_stalled()
+        && matches!(&run.state, RunState::NeedsYou { stage, question }
+            if *question == StallCause::NoResult.question(stage))
+}
+
+fn header_controls(run: &Run, facts: StageFacts) -> HeaderControls {
+    let running = matches!(run.state, RunState::Running { .. });
+    // Nudge and Pause reach the agent through its tab: none for a foreman
+    // stage, or before the stage's tab opens.
+    let tab = run.current().is_some_and(|a| a.tab_id.is_some());
+    HeaderControls {
+        nudge: tab
+            && facts.agent_idle
+            && ((running && !run.paused) || (stalled_without_result(run) && facts.tab_open)),
+        pause: tab && running && !run.paused && facts.pause_ready,
+        resume: running && run.paused,
+        continue_now: matches!(run.state, RunState::Limited { .. }),
+        retry: matches!(run.state, RunState::NeedsYou { .. } | RunState::Failed { .. }),
+        stop: run.is_active(),
+    }
+}
+
+/// The graph's header line: `PIPELINE · 4 OF 5` (the current stage's
+/// column among the workflow's) while the run is active, else `PIPELINE`.
+fn pipeline_label(bp: &Blueprint, run: &Run) -> String {
+    match progress_label(bp, run).rsplit_once(" · ") {
+        Some((_, count)) => format!("PIPELINE · {}", count.to_uppercase()),
+        None => "PIPELINE".to_string(),
+    }
+}
+
+/// Empty `editor` without a window (its buffer's text is replaced).
+pub(super) fn clear_editor(editor: &Entity<Editor>, cx: &mut App) {
+    set_editor_text(editor, "", cx);
+}
+
+/// Make `editor`'s text `text` without a window (its buffer's text is
+/// replaced).
+pub(super) fn set_editor_text(editor: &Entity<Editor>, text: &str, cx: &mut App) {
+    if let Some(buffer) = editor.read(cx).buffer().read(cx).as_singleton() {
+        buffer.update(cx, |b, cx| {
+            b.set_text(text, cx);
+        });
+    }
+}
+
+pub(super) fn board_entry<'a>(board: &'a [BoardEntry], run_id: &str) -> Option<&'a BoardEntry> {
+    board.iter().find(|e| e.run.id == run_id)
+}
+
+/// Whether choosing `next` in a view showing `current` rebuilds the view's
+/// state. Choosing the run already chosen leaves it, and its restored
+/// answers, alone.
+fn should_choose(current: Option<&str>, next: Option<&str>) -> bool {
+    current != next
+}
+
+/// The run the list shows first: the top row of its first group.
+fn first_listed(board: &[BoardEntry]) -> Option<String> {
+    grouped(board)
+        .first()
+        .and_then(|(_, rows)| rows.first())
+        .map(|row| row.entry.run.id.clone())
+}
+
+/// The conductor badge's words for a waiting run: its task, then its row line.
+pub(crate) fn waiting_text(task: &str, line: &str) -> String {
+    format!("{task}: {line}")
+}
+
+pub(super) fn now_secs() -> u64 {
+    use std::time::{SystemTime, UNIX_EPOCH};
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0)
+}
+
+/// Who works `stage` of `bp` on a task of `task_kind`: `app` for the
+/// foreman, else the stage's agent, with its model and effort when the stage
+/// sets them. Empty when the task is gone.
+pub(super) fn worker_label(bp: &Blueprint, stage: &str, task_kind: Option<&AgentKind>) -> String {
+    let st = bp.stage(stage);
+    if st.is_some_and(|s| bp.is_foreman(s)) {
+        return "app".to_string();
+    }
+    let Some(task_kind) = task_kind else {
+        return String::new();
+    };
+    let mut label = agent_display(&stage_agent_named(bp, stage, task_kind));
+    if let Some(model) = st.and_then(|s| s.model.as_deref()) {
+        label.push_str(&format!(" · {model}"));
+    }
+    if let Some(effort) = st.and_then(|s| s.effort.as_deref()) {
+        label.push_str(&format!(" · {effort} effort"));
+    }
+    label
+}
+
+/// The view's small buttons, in the run bar's look. A disabled one is
+/// dimmed; the caller leaves its click out.
+pub(super) fn fv_button(
+    id: impl Into<gpui::SharedString>,
+    label: impl Into<gpui::SharedString>,
+    primary: bool,
+    enabled: bool,
+    hx: &HarnessTheme,
+) -> gpui::Stateful<gpui::Div> {
+    let label = label.into();
+    let (border, text) = match (enabled, primary) {
+        (false, _) => (hx.border, hx.tx2),
+        (true, true) => (hx.accent, hx.accent),
+        (true, false) => (hx.border2, hx.tx1),
+    };
+    div()
+        .id(id.into())
+        .role(gpui::Role::Button)
+        .aria_label(label.clone())
+        .flex_none()
+        .px_1p5()
+        .py_0p5()
+        .rounded_md()
+        .text_xs()
+        .border_1()
+        .border_color(border)
+        .when(enabled && primary, |d| d.bg(tint(hx.accent, 0.16)))
+        .text_color(text)
+        .when(enabled, |d| {
+            let hover = hx.surface_hover;
+            d.cursor_pointer().hover(move |h| h.bg(hover))
+        })
+        .child(label)
+}
+
+/// A multi-line box for the view's feedback and answer, made the way the
+/// New Task dialog makes its brief.
+fn note_editor(
+    placeholder: &str,
+    window: &mut Window,
+    cx: &mut Context<HarnessWorkspace>,
+) -> Entity<Editor> {
+    cx.new(|cx| {
+        let mut e = Editor::auto_height(3, 8, window, cx);
+        e.set_placeholder_text(placeholder, window, cx);
+        e
+    })
+}
+
+impl ReviewView {
+    pub(super) fn run_id(&self) -> &str {
+        &self.run_id
+    }
+}
+
+/// An open question's single-line "Other…" box, starting with `text`.
+fn other_editor(text: &str, window: &mut Window, cx: &mut App) -> Entity<Editor> {
+    cx.new(|cx| {
+        let mut e = Editor::single_line(window, cx);
+        e.set_placeholder_text("Other…", window, cx);
+        if !text.is_empty() {
+            e.set_text(text, window, cx);
+        }
+        e
+    })
+}
+
+impl HarnessWorkspace {
+    /// Open the Factory view, or bring it to `run_id` when it is open:
+    /// choose `run_id` (else, on first opening, the first listed run) and
+    /// open its current stage. A run already chosen keeps its open stage
+    /// and selected tabs. `focus_answer` opens the current stage and puts
+    /// the keyboard in its answer box, for an agent's question.
+    pub(crate) fn open_factory_view(
+        &mut self,
+        run_id: Option<&str>,
+        focus_answer: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        // The Workflows page and this view share the center.
+        self.take_workflows_view();
+        let opening = self.factory_view.is_none();
+        // Read before anything chooses a run in the new view (the reload
+        // below does), which would overwrite it.
+        let last_chosen = self.factory_drafts.last_chosen.clone();
+        if opening {
+            let feedback = note_editor("What should change before you approve?", window, cx);
+            let answer = note_editor("Your answer…", window, cx);
+            let refresh = cx.spawn(async move |ws, cx| {
+                loop {
+                    cx.background_executor().timer(BOARD_REFRESH).await;
+                    if ws
+                        .update(cx, |ws, cx| ws.refresh_factory_board(cx))
+                        .is_err()
+                    {
+                        break;
+                    }
+                }
+            });
+            self.factory_view = Some(FactoryView {
+                chosen: None,
+                open_stage: None,
+                expanded: HashMap::new(),
+                tabs_for: None,
+                tabs_defaulted: false,
+                attempts_toggled: HashMap::new(),
+                feedback,
+                answer,
+                drawn: None,
+                graph_layout: std::cell::RefCell::new(Memo::new(1)),
+                review: None,
+                answers: None,
+                verify: None,
+                restored_answers: None,
+                request_expanded: false,
+                show_skip_routes: false,
+                menu_open: false,
+                menu_press: None,
+                locked_elsewhere: HashSet::new(),
+                focus: cx.focus_handle(),
+                _refresh: refresh,
+            });
+        }
+        self.reload_factory_board(cx);
+        let board = &self.factory_board;
+        let named = run_id
+            .filter(|id| board_entry(board, id).is_some())
+            .map(str::to_string);
+        // A run not on the board yet (one just started, its save still
+        // being read): chosen once the load in flight lands.
+        self.factory_wanted = run_id
+            .filter(|_| named.is_none() && self.factory_load.loading())
+            .map(str::to_string);
+        let chosen = self.factory_view.as_ref().and_then(|v| v.chosen.clone());
+        if let Some(id) = named {
+            if chosen.as_deref() != Some(id.as_str()) {
+                self.factory_choose(Some(id), cx);
+            }
+        } else if opening {
+            // Back where the view was left, else at the top of the list.
+            let last = last_chosen.filter(|id| board_entry(board, id).is_some());
+            let first = last.or_else(|| first_listed(board));
+            self.factory_choose(first, cx);
+        }
+        let board = &self.factory_board;
+        let Some(view) = self.factory_view.as_mut() else {
+            return;
+        };
+        if focus_answer {
+            view.open_stage = view
+                .chosen
+                .as_deref()
+                .and_then(|id| board_entry(board, id))
+                .map(|e| run_stage(&e.run))
+                .filter(|stage| !stage.is_empty());
+            window.focus(&view.answer.focus_handle(cx), cx);
+        } else if opening {
+            window.focus(&view.focus, cx);
+        }
+        self.sync_factory_view(Some(window), cx);
+        self.menu = None;
+        cx.notify();
+    }
+
+    /// **Review**: open the view on run `run_id` with the record of the
+    /// stage it waits at showing, to answer its open questions there.
+    pub(crate) fn open_factory_review(
+        &mut self,
+        run_id: &str,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.open_factory_view(Some(run_id), false, window, cx);
+        let board = &self.factory_board;
+        if let Some(view) = self.factory_view.as_mut()
+            && view.chosen.as_deref() == Some(run_id)
+        {
+            view.open_stage = board_entry(board, run_id)
+                .map(|e| run_stage(&e.run))
+                .filter(|stage| !stage.is_empty());
+            self.sync_factory_tabs(cx);
+            cx.notify();
+        }
+    }
+
+    /// Close the Factory view without moving anywhere (⌘W, or a tab
+    /// shortcut); the keyboard goes back to the active pane. Nothing happens
+    /// when it is not open.
+    pub(crate) fn close_factory_view(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if !self.take_factory_view(cx) {
+            return;
+        }
+        self.focus_active_pane(window, cx);
+        cx.notify();
+    }
+
+    /// Drop the Factory view, keeping its chosen run's drafts on the
+    /// workspace for when it opens again: the one way the view goes
+    /// (`select` and [`Self::close_factory_view`]). `false` when it was not
+    /// open.
+    pub(crate) fn take_factory_view(&mut self, cx: &App) -> bool {
+        if self.factory_view.is_none() {
+            return false;
+        }
+        self.stash_factory_draft(cx);
+        self.factory_view = None;
+        self.factory_wanted = None;
+        self.factory_note_seen(cx);
+        true
+    }
+
+    /// The morning summary counts from the last time the Factory view was
+    /// open: note now as that time, when the view is open (it closes, is
+    /// replaced, or the app quits).
+    pub(crate) fn factory_note_seen(&mut self, cx: &App) {
+        self.prefs.factory_last_seen = Some(now_secs());
+        self.save_prefs(cx);
+    }
+
+    /// Keep what the open view holds for its chosen run (see
+    /// [`FactoryDrafts`]).
+    fn stash_factory_draft(&mut self, cx: &App) {
+        let Some(view) = &self.factory_view else {
+            return;
+        };
+        let Some(e) = view
+            .chosen
+            .as_deref()
+            .and_then(|id| board_entry(&self.factory_board, id))
+        else {
+            return;
+        };
+        let answers = view
+            .answers
+            .as_ref()
+            .filter(|a| a.run_id == e.run.id)
+            .map(|a| AnswersDraft {
+                attempt: a.attempt,
+                questions: a.questions.clone(),
+                chosen: a.chosen.clone(),
+                other: a
+                    .other
+                    .iter()
+                    .enumerate()
+                    .map(|(i, editor)| match editor {
+                        Some(editor) => editor.read(cx).text(cx),
+                        None => a.other_seed.get(i).cloned().unwrap_or_default(),
+                    })
+                    .collect(),
+            })
+            .filter(|a| !a.is_default());
+        let draft = RunDraft {
+            point: draft_point(&e.run),
+            feedback: view.feedback.read(cx).text(cx),
+            answer: view.answer.read(cx).text(cx),
+            answers,
+        };
+        let run_id = e.run.id.clone();
+        self.factory_drafts.put(&run_id, draft);
+    }
+
+    /// Choose run `run_id` (or none) in the open view: what was typed for
+    /// the run chosen until now is kept, and the new one's kept draft, if
+    /// it is still current, fills its boxes.
+    fn factory_choose(&mut self, run_id: Option<String>, cx: &mut App) {
+        let Some(view) = &self.factory_view else {
+            return;
+        };
+        let changing = should_choose(view.chosen.as_deref(), run_id.as_deref());
+        if !changing {
+            return;
+        }
+        self.stash_factory_draft(cx);
+        let draft = run_id
+            .as_deref()
+            .and_then(|id| board_entry(&self.factory_board, id))
+            .and_then(|e| self.factory_drafts.take(&e.run));
+        let Some(view) = self.factory_view.as_mut() else {
+            return;
+        };
+        view.choose(&self.factory_board, run_id, draft, cx);
+        self.factory_drafts.last_chosen = view.chosen.clone();
+    }
+
+    /// Run `run_id`'s draft was sent or acted on: nothing of it is kept.
+    pub(super) fn factory_draft_taken(&mut self, run_id: &str) {
+        self.factory_drafts.drop_run(run_id);
+    }
+
+    /// Re-read the board from disk and repaint.
+    pub(crate) fn refresh_factory_board(&mut self, cx: &mut Context<Self>) {
+        self.reload_factory_board(cx);
+        cx.notify();
+    }
+
+    /// [`Self::refresh_factory_board`] without the repaint, for callers that
+    /// notify themselves: once the workspace is built, after every save of a
+    /// run, and on opening the view. The board is read off the UI thread and
+    /// lands, repainting, in [`Self::factory_board_loaded`]; a reload asked
+    /// for while one is in flight is made once that one lands.
+    pub(crate) fn reload_factory_board(&mut self, cx: &mut App) {
+        if let LoadStart::Start(generation) = self.factory_load.request() {
+            self.start_factory_board_load(generation, cx);
+        }
+    }
+
+    /// Read the board (load `generation`) on a background thread, with the
+    /// caches, and, while the view is open, probe the leases of the runs this
+    /// instance has not loaded.
+    fn start_factory_board_load(&mut self, generation: u64, cx: &mut App) {
+        let request = BoardRequest {
+            tasks_root: self.data_dir.join("tasks"),
+            tasks: self.task_store.tasks().to_vec(),
+            snapshots: std::mem::take(&mut self.factory_snapshots),
+            archived: std::mem::take(&mut self.factory_archived),
+            probe: self.factory_view.is_some().then(|| self.factory_loaded_run_ids()),
+            run_cwds: self.factory_loaded_run_cwds(),
+        };
+        let ws = self.factory_handle.clone();
+        cx.spawn(async move |cx| {
+            let read = cx.background_spawn(async move { read_board(request) }).await;
+            let _ = ws.update(cx, |ws, cx| ws.factory_board_loaded(generation, read, cx));
+        })
+        .detach();
+    }
+
+    /// Board load `generation` came back: its caches go back, and, unless it
+    /// is older than the load in flight, it goes on screen. In an open view,
+    /// with no run chosen (the board was empty) or the chosen one gone with
+    /// its task (deleted), the first listed run is chosen; a chosen run
+    /// merely missing from this read keeps its last known entry (see
+    /// [`keep_chosen`]), archived if its task now is.
+    fn factory_board_loaded(&mut self, generation: u64, read: BoardRead, cx: &mut Context<Self>) {
+        let BoardRead {
+            entries,
+            locked_elsewhere,
+            snapshots,
+            mut archived,
+        } = read;
+        let done = self.factory_load.finished(generation, &mut archived);
+        self.factory_snapshots = snapshots;
+        self.factory_archived = archived;
+        let LoadDone::Apply { rerun } = done else {
+            return;
+        };
+        let chosen = self.factory_view.as_ref().and_then(|v| v.chosen.clone());
+        let last = chosen
+            .as_deref()
+            .and_then(|id| board_entry(&self.factory_board, id))
+            .cloned();
+        self.factory_board = entries;
+        // The chosen run when it is missing from this read and kept from
+        // the last: it was not probed, so it keeps what the last probe found.
+        let unprobed = chosen
+            .as_deref()
+            .filter(|id| board_entry(&self.factory_board, id).is_none())
+            .map(str::to_string);
+        if self.factory_view.is_some() {
+            let keep = match (chosen.as_deref(), last) {
+                (None, _) => false,
+                (Some(_), Some(last)) => {
+                    keep_chosen(&mut self.factory_board, last, self.task_store.tasks())
+                }
+                (Some(id), None) => board_entry(&self.factory_board, id).is_some(),
+            };
+            if !keep {
+                self.factory_choose(first_listed(&self.factory_board), cx);
+            }
+        }
+        self.factory_summary.get_mut().clear();
+        // A run this instance loaded since the probe answers from its own
+        // lease instead.
+        if let Some(mut locked) = locked_elsewhere {
+            if let Some(id) = unprobed
+                && self
+                    .factory_view
+                    .as_ref()
+                    .is_some_and(|v| v.locked_elsewhere.contains(&id))
+            {
+                locked.insert(id);
+            }
+            let locked: HashSet<String> = locked
+                .into_iter()
+                .filter(|id| !self.factory_run_loaded(id))
+                .collect();
+            if let Some(view) = self.factory_view.as_mut() {
+                view.locked_elsewhere = locked;
+            }
+        }
+        if let Some(id) = self.factory_wanted.take() {
+            if self.factory_view.is_some() && board_entry(&self.factory_board, &id).is_some() {
+                self.factory_choose(Some(id), cx);
+            } else if rerun.is_some() {
+                self.factory_wanted = Some(id);
+            }
+        }
+        self.sync_factory_view(None, cx);
+        cx.notify();
+        if let Some(generation) = rerun {
+            self.start_factory_board_load(generation, cx);
+        }
+    }
+
+    /// Bring the open view's reads of the disk up to date: which runs
+    /// another instance holds, and for the chosen run, the workflow its
+    /// graph is drawn from (its own, loaded or saved, else the app's current
+    /// one) and which of its attempts kept their prompt.
+    fn sync_factory_view(&mut self, window: Option<&mut Window>, cx: &mut App) {
+        if self.factory_view.is_none() {
+            return;
+        }
+        let Some(view) = &self.factory_view else {
+            return;
+        };
+        let Some(e) = view
+            .chosen
+            .as_deref()
+            .and_then(|id| board_entry(&self.factory_board, id))
+        else {
+            if let Some(view) = self.factory_view.as_mut() {
+                view.drawn = None;
+                view.review = None;
+                view.answers = None;
+                view.verify = None;
+                view.menu_open = false;
+            }
+            return;
+        };
+        // The run header's ⋯ menu closes once it has nothing to offer (the
+        // run moved on, or another instance took it), so it never comes back
+        // open with the button.
+        // A split idea's header has the menu too (see
+        // `render_factory_run_controls`).
+        let moved_on_here = e.newest || !idea_items(&self.factory_board, e).is_empty();
+        let menu_shown = menu_offered(
+            &e.run,
+            moved_on_here && !e.archived && self.factory_acts_here(&e.run.id),
+        );
+        let stale = view
+            .drawn
+            .as_ref()
+            .is_none_or(|d| d.run_id != e.run.id || d.source != WorkflowSource::Own);
+        let drawn = stale.then(|| {
+            let current = || workflow_named(&self.factory.workflows, &e.run.blueprint).clone();
+            let (source, blueprint) = match self.factory_run_blueprint(&e.run.id) {
+                Some(bp) => (WorkflowSource::Own, bp.clone()),
+                None => match &e.workflow {
+                    EntryWorkflow::Own(bp) => (WorkflowSource::Own, Blueprint::clone(bp)),
+                    EntryWorkflow::Missing => (WorkflowSource::Current, current()),
+                    EntryWorkflow::Unreadable => (WorkflowSource::Unreadable, current()),
+                },
+            };
+            DrawnWorkflow {
+                run_id: e.run.id.clone(),
+                source,
+                blueprint,
+            }
+        });
+        // An archived task's run is never reviewed: it offers no action.
+        let brief = drawn
+            .as_ref()
+            .map(|d| &d.blueprint)
+            .or(view.drawn.as_ref().map(|d| &d.blueprint))
+            .filter(|_| !e.archived)
+            .and_then(|bp| review_brief(bp, &e.run, &e.brief_files));
+        let run_id = e.run.id.clone();
+        let attempt = e.run.attempts.len().saturating_sub(1);
+        if let Some(view) = self.factory_view.as_mut() {
+            if drawn.is_some() {
+                view.drawn = drawn;
+            }
+            view.menu_open &= menu_shown;
+        }
+        self.sync_review(run_id, attempt, brief, window, cx);
+        self.sync_factory_tabs(cx);
+        self.sync_verify_record(cx);
+    }
+
+    /// Make the chosen run's cached review brief `brief`, keeping each
+    /// value's formatted text (and any selection in it) and setting it only
+    /// when the value changed; and keep the answers to its open questions
+    /// while they are for the same `attempt` and questions.
+    fn sync_review(
+        &mut self,
+        run_id: String,
+        attempt: usize,
+        brief: Option<ReviewBrief>,
+        mut window: Option<&mut Window>,
+        cx: &mut App,
+    ) {
+        let Some(view) = self.factory_view.as_mut() else {
+            return;
+        };
+        let Some(brief) = brief else {
+            view.review = None;
+            view.answers = None;
+            return;
+        };
+        let old = view.review.take().filter(|r| r.run_id == run_id);
+        let mut values = Vec::with_capacity(brief.items.len());
+        for (i, item) in brief.items.iter().enumerate() {
+            let Some(text) = &item.markdown else {
+                values.push(None);
+                continue;
+            };
+            let kept = old
+                .as_ref()
+                .and_then(|r| r.values.get(i))
+                .cloned()
+                .flatten()
+                .filter(|_| old.as_ref().is_some_and(|r| r.brief.items[i].name == item.name));
+            values.push(Some(match kept {
+                Some(markdown) => {
+                    refresh_markdown(&markdown, text, cx);
+                    markdown
+                }
+                None => new_markdown(text, cx),
+            }));
+        }
+        let mut missing = false;
+        view.answers = match brief.questions.as_ref().filter(|q| !q.is_empty()) {
+            None => None,
+            Some(questions) => {
+                let kept = view.answers.take().filter(|a| {
+                    a.run_id == run_id && a.attempt == attempt && a.questions == *questions
+                });
+                let mut answers = kept.unwrap_or_else(|| {
+                    // The answers kept from when the view was last left,
+                    // while they are for these questions.
+                    let restored = view
+                        .restored_answers
+                        .take()
+                        .filter(|(id, d)| {
+                            *id == run_id && d.attempt == attempt && d.questions == *questions
+                        })
+                        .map(|(_, d)| d);
+                    let (chosen, other_seed) = match restored {
+                        Some(d) => (d.chosen, d.other),
+                        None => (
+                            questions.iter().map(|q| q.recommended.clone()).collect(),
+                            vec![String::new(); questions.len()],
+                        ),
+                    };
+                    ReviewAnswers {
+                        run_id: run_id.clone(),
+                        attempt,
+                        questions: questions.clone(),
+                        chosen,
+                        other: vec![None; questions.len()],
+                        other_seed,
+                    }
+                });
+                for (i, slot) in answers.other.iter_mut().enumerate() {
+                    if slot.is_none() {
+                        let seed = answers.other_seed.get(i).map_or("", String::as_str);
+                        *slot = window.as_deref_mut().map(|w| other_editor(seed, w, cx));
+                    }
+                }
+                missing |= answers.other.iter().any(Option::is_none);
+                Some(answers)
+            }
+        };
+        view.review = Some(ReviewView {
+            run_id,
+            brief,
+            values,
+        });
+        if missing {
+            defer_factory_sync(cx);
+        }
+    }
+
+    /// Show run `run_id` on the right.
+    pub(crate) fn choose_factory_run(
+        &mut self,
+        run_id: &str,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self
+            .factory_view
+            .as_ref()
+            .is_some_and(|v| v.chosen.as_deref() != Some(run_id))
+        {
+            self.factory_wanted = None;
+            self.factory_choose(Some(run_id.to_string()), cx);
+            self.sync_factory_view(Some(window), cx);
+            cx.notify();
+        }
+    }
+
+    /// Open `stage`'s record under the graph, its attempts' tabs at their
+    /// defaults when it was not open already.
+    fn open_factory_stage(&mut self, stage: &str, cx: &mut Context<Self>) {
+        if let Some(view) = self.factory_view.as_mut() {
+            view.open_stage = Some(stage.to_string());
+            self.sync_factory_tabs(cx);
+            cx.notify();
+        }
+    }
+
+    /// Whether the open Factory view's chosen run has a stage running, so
+    /// its box breathes and the indicator ticker must keep repainting.
+    pub(crate) fn factory_run_running(&self) -> bool {
+        let Some(id) = self.factory_view.as_ref().and_then(|v| v.chosen.as_deref()) else {
+            return false;
+        };
+        board_entry(&self.factory_board, id)
+            .is_some_and(|e| matches!(e.run.state, RunState::Running { .. }))
+    }
+
+    /// Where the keyboard goes while the view is open: stays where it is
+    /// inside the view, else the view itself. `false` when it is closed.
+    pub(crate) fn focus_factory_view(&self, window: &mut Window, cx: &mut App) -> bool {
+        let Some(view) = &self.factory_view else {
+            return false;
+        };
+        if !view.focus.contains_focused(window, cx) {
+            window.focus(&view.focus, cx);
+        }
+        true
+    }
+
+    /// The sidebar Factory entry's need-you count and second line, from the
+    /// board the view shows.
+    pub(crate) fn factory_entry_summary(&self) -> (usize, String) {
+        self.factory_summary
+            .borrow_mut()
+            .get(&self.factory_board, now_secs(), local_offset_secs())
+    }
+
+    /// The newest run waiting on you, as `(run_id, "<task>: <row line>")`, for
+    /// the conductor's badge. `None` when nothing waits, or while the Factory
+    /// view is open (the badge would point at what is already on screen).
+    pub(crate) fn factory_waiting_summary(&self) -> Option<(String, String)> {
+        if self.factory_view.is_some() {
+            return None;
+        }
+        // An archived task's run left waiting is history, not work. The
+        // run itself, an item too, not the row it is listed under.
+        let e = newest_waiting(&self.factory_board)?;
+        let line = row_line(self.factory_entry_blueprint(e), &e.run, now_secs());
+        Some((e.run.id.clone(), waiting_text(&e.task_name, &line)))
+    }
+
+    /// Whether another openOrchestra instance drives run `run_id`: this one
+    /// has it loaded without its lease, or found the lease taken when it
+    /// last read the board.
+    pub(super) fn factory_run_elsewhere(&self, run_id: &str) -> bool {
+        if self.factory_run_loaded(run_id) {
+            return !self.factory_run_held(run_id);
+        }
+        self.factory_view
+            .as_ref()
+            .is_some_and(|v| v.locked_elsewhere.contains(run_id))
+    }
+
+    /// Whether this instance may act on run `run_id`: no other instance
+    /// drives it (a run that is not loaded is loaded by the action).
+    fn factory_acts_here(&self, run_id: &str) -> bool {
+        !self.factory_run_elsewhere(run_id)
+    }
+
+    /// Approve run `run_id` from the view; approving the chosen run empties
+    /// its feedback box, whose draft the approval made moot.
+    pub(super) fn factory_approve_from_view(
+        &mut self,
+        run_id: &str,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if !self.factory_approve(run_id, window, cx) {
+            return;
+        }
+        self.factory_draft_taken(run_id);
+        if let Some(view) = &self.factory_view
+            && view.chosen.as_deref() == Some(run_id)
+        {
+            clear_editor(&view.feedback.clone(), cx);
+        }
+    }
+
+    /// The one action `e`'s row and its current stage's record offer.
+    pub(super) fn factory_row_action(&self, e: &BoardEntry) -> RowAction {
+        row_action(
+            self.factory_entry_blueprint(e),
+            &e.run,
+            self.factory_acts_here(&e.run.id),
+            e.newest,
+            e.archived,
+        )
+    }
+
+    /// What task `task_id`'s tile shows beside its PR badge for PR number
+    /// `pr`: `risk high` when the factory run that recorded that PR was
+    /// rated high ([`tile_risk`]), else nothing.
+    pub(super) fn factory_tile_risk(&self, task_id: &str, pr: u64) -> Option<&'static str> {
+        tile_risk(
+            self.factory_board
+                .iter()
+                .filter(|e| e.task_id == task_id)
+                .map(|e| (&e.run, self.factory_entry_blueprint(e), e.verify_words.as_slice())),
+            pr,
+        )
+    }
+
+    /// The workflow board run `e` follows: the loaded run's own, else its
+    /// saved snapshot, else (a run from before snapshots) the app's
+    /// current one. `None` when its saved workflow could not be read.
+    pub(super) fn factory_entry_blueprint<'a>(&'a self, e: &'a BoardEntry) -> Option<&'a Blueprint> {
+        if let Some(bp) = self.factory_run_blueprint(&e.run.id) {
+            return Some(bp);
+        }
+        match &e.workflow {
+            EntryWorkflow::Own(bp) => Some(bp),
+            EntryWorkflow::Missing => {
+                Some(workflow_named(&self.factory.workflows, &e.run.blueprint))
+            }
+            EntryWorkflow::Unreadable => None,
+        }
+    }
+
+    /// The agent kind of task `task_id`, which its stages run on unless they
+    /// name their own (see `stage_agent`).
+    pub(super) fn factory_task_kind(&self, task_id: &str) -> Option<AgentKind> {
+        self.task_store.get(task_id).map(|t| t.agent_kind.clone())
+    }
+
+    /// The empty state's **Start a factory run**: the New Task dialog with
+    /// "Run as factory" ticked, on the selected task's project, else the
+    /// first project.
+    pub(crate) fn start_factory_run_from_view(
+        &mut self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let selected = match &self.selection {
+            Selection::Task { task_id, .. } => {
+                self.task_store.get(task_id).map(|t| t.home_repo.clone())
+            }
+            _ => None,
+        };
+        let project = selected
+            .filter(|name| self.data.repos.iter().any(|r| &r.name == name))
+            .or_else(|| self.data.repos.first().map(|r| r.name.clone()));
+        let Some(project) = project else {
+            return;
+        };
+        self.new_task_repos = vec![project.clone()];
+        self.new_task_home = project.clone();
+        self.new_target_repo = project;
+        self.open_new_task(window, cx);
+        if let Some(dialog) = self.new_task.as_mut() {
+            dialog.factory = true;
+        }
+        self.preset_new_task_approvals();
+    }
+
+    /// The view, in place of the center while it is open.
+    pub(crate) fn render_factory_view(
+        &self,
+        hx: &HarnessTheme,
+        window: &Window,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let Some(view) = &self.factory_view else {
+            return div().into_any_element();
+        };
+        let frame = div()
+            .id("factory-view")
+            .track_focus(&view.focus)
+            .flex()
+            .flex_1()
+            .h_full()
+            .min_w_0()
+            .bg(hx.bg0);
+        if self.factory_board.is_empty() {
+            return frame
+                .child(self.render_factory_empty(hx, cx))
+                .into_any_element();
+        }
+        frame
+            .child(
+                div()
+                    .flex()
+                    .flex_col()
+                    .flex_none()
+                    .w(px(LIST_W))
+                    .h_full()
+                    .min_h_0()
+                    .bg(hx.bg1)
+                    .border_r_1()
+                    .border_color(hx.border)
+                    .child(self.render_factory_list(view, hx, cx)),
+            )
+            .child(
+                div()
+                    .flex()
+                    .flex_col()
+                    .flex_1()
+                    .min_w_0()
+                    .h_full()
+                    .min_h_0()
+                    .child(self.render_factory_run(view, hx, window, cx)),
+            )
+            .into_any_element()
+    }
+
+    fn render_factory_empty(&self, hx: &HarnessTheme, cx: &mut Context<Self>) -> impl IntoElement {
+        div()
+            .flex()
+            .flex_col()
+            .flex_1()
+            .h_full()
+            .items_center()
+            .justify_center()
+            .gap_3()
+            .child(
+                div()
+                    .text_sm()
+                    .font_weight(gpui::FontWeight::SEMIBOLD)
+                    .text_color(hx.tx1)
+                    .child("No factory runs yet"),
+            )
+            .child(
+                div()
+                    .id("factory-start-run")
+                    .role(gpui::Role::Button)
+                    .aria_label("Start a factory run")
+                    .mt_2()
+                    .px_3()
+                    .py_1()
+                    .rounded_md()
+                    .bg(tint(hx.accent, 0.16))
+                    .text_sm()
+                    .text_color(hx.accent)
+                    .cursor_pointer()
+                    .hover(|d| d.bg(tint(hx.accent, 0.24)))
+                    .on_click(
+                        cx.listener(|ws, _, window, cx| ws.start_factory_run_from_view(window, cx)),
+                    )
+                    .child("Start a factory run"),
+            )
+    }
+
+    /// The width the graph may take: the window less the sidebar, the run
+    /// list and the graph's own margin. The tool panel is hidden while the
+    /// view is open.
+    fn factory_graph_width(&self, window: &Window) -> f32 {
+        let mut w = f32::from(window.viewport_size().width);
+        if self.prefs.sidebar_open {
+            w -= self.prefs.sidebar_width + SPLITTER_W;
+        }
+        w - LIST_W - 1.0 - 2.0 * GRAPH_PAD
+    }
+
+    /// The chosen run: its header, its graph and the open stage's record.
+    fn render_factory_run(
+        &self,
+        view: &FactoryView,
+        hx: &HarnessTheme,
+        window: &Window,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let Some(e) = view
+            .chosen
+            .as_deref()
+            .and_then(|id| board_entry(&self.factory_board, id))
+        else {
+            return div()
+                .flex()
+                .flex_1()
+                .items_center()
+                .justify_center()
+                .text_sm()
+                .text_color(hx.tx2)
+                .child("Choose a run")
+                .into_any_element();
+        };
+        let (bp, source) = match view.drawn.as_ref().filter(|d| d.run_id == e.run.id) {
+            Some(d) => (&d.blueprint, d.source),
+            None => (
+                workflow_named(&self.factory.workflows, &e.run.blueprint),
+                WorkflowSource::Current,
+            ),
+        };
+        let note = workflow_note(source, e.run.snapshot_late);
+        let task_kind = self.factory_task_kind(&e.task_id);
+        let mut l = graph_layout(&mut view.graph_layout.borrow_mut(), bp, &e.run, |reruns| {
+            with_loose_stages(
+                layout(bp, reruns),
+                e.run.attempts.iter().map(|a| a.stage.as_str()),
+            )
+        });
+        let path = e.run.path();
+        if !view.show_skip_routes {
+            hide_untaken_skips(&mut l, &path);
+        }
+        let geom = graph_geometry(&l, &path, px(self.factory_graph_width(window)), |edge| {
+            edge_label(bp, Some(&e.run), edge)
+        });
+        let header = self.render_factory_header(view, e, note, hx, cx);
+        div()
+            .flex()
+            .flex_col()
+            .size_full()
+            .min_h_0()
+            .child(header)
+            .child(self.render_factory_graph(view, e, bp, &geom, task_kind.as_ref(), hx, cx))
+            .child(
+                div()
+                    .id("factory-record")
+                    .flex()
+                    .flex_col()
+                    .flex_1()
+                    .min_h_0()
+                    .overflow_y_scroll()
+                    .border_t_1()
+                    .border_color(hx.border)
+                    .child(self.render_factory_record(view, e, bp, task_kind.as_ref(), hx, cx))
+                    // The record ends with Approve / Send answers, at the
+                    // bottom right where the conductor stands by default:
+                    // leave room to scroll them up above him.
+                    .child(
+                        div()
+                            .flex_shrink_0()
+                            .h(px(self.conductor_scroll_clearance(window))),
+                    ),
+            )
+            .into_any_element()
+    }
+
+    /// The chosen run's header: its task name with its colour and a pill of
+    /// its state, **Open task** and the run's controls; its repo, workflow
+    /// and start; its request (the start of it until **Show full
+    /// request**); and `note` under them.
+    fn render_factory_header(
+        &self,
+        view: &FactoryView,
+        e: &BoardEntry,
+        note: Option<&'static str>,
+        hx: &HarnessTheme,
+        cx: &mut Context<Self>,
+    ) -> impl IntoElement {
+        let (preview, longer) = request_preview(&e.run.request);
+        let request = if view.request_expanded {
+            e.run.request.trim().to_string()
+        } else {
+            preview
+        };
+        let toggle = longer.then(|| {
+            let label = if view.request_expanded {
+                "Show less"
+            } else {
+                "Show full request"
+            };
+            let accent = hx.accent;
+            div()
+                .id("factory-request-toggle")
+                .role(gpui::Role::Button)
+                .aria_label(label)
+                .aria_expanded(view.request_expanded)
+                .text_xs()
+                .text_color(hx.tx2)
+                .cursor_pointer()
+                .hover(move |d| d.text_color(accent))
+                .on_click(cx.listener(|ws, _, _, cx| {
+                    if let Some(view) = ws.factory_view.as_mut() {
+                        view.request_expanded = !view.request_expanded;
+                        cx.notify();
+                    }
+                }))
+                .child(label)
+        });
+        // `REQUEST`, then the request; none for a run with no request.
+        let request_row = (!request.is_empty()).then(|| {
+            div()
+                .flex()
+                .flex_col()
+                .gap_0p5()
+                .min_w_0()
+                .child(
+                    div()
+                        .text_xs()
+                        .font_weight(gpui::FontWeight::SEMIBOLD)
+                        .text_color(hx.tx2)
+                        .child("REQUEST"),
+                )
+                .child(
+                    div()
+                        .id("factory-request")
+                        .min_w_0()
+                        .text_sm()
+                        .text_color(hx.tx1)
+                        // A long request scrolls in place, so the graph and
+                        // Show less stay on screen.
+                        .when(view.request_expanded, |d| {
+                            d.max_h(px(REQUEST_EXPANDED_MAX_H)).overflow_y_scroll()
+                        })
+                        .child(request),
+                )
+                .children(toggle)
+        });
+        let color = group_color(group_of(&e.run), hx);
+        let now = now_secs();
+        let started = display_stamp(&e.run.created_at, now, local_offset_secs());
+        // An idea's items: its pill and time are the chain's.
+        let items: Vec<&Run> = idea_items(&self.factory_board, e).into_iter().map(|i| &i.run).collect();
+        let task_id = e.task_id.clone();
+        // The task's sidebar colour, beside its name.
+        let swatch = self
+            .data
+            .tasks
+            .iter()
+            .find(|t| t.id == e.task_id)
+            .map(|t| rgb(SWATCHES[(t.color as usize) % SWATCHES.len()]));
+        let title = div()
+            .flex()
+            .flex_1()
+            .items_center()
+            .gap_2()
+            .min_w_0()
+            .children(swatch.map(|c| div().flex_none().size(px(10.0)).rounded_sm().bg(c)))
+            .child(
+                div()
+                    .min_w_0()
+                    .truncate()
+                    .text_xl()
+                    .font_weight(gpui::FontWeight::SEMIBOLD)
+                    .text_color(hx.tx0)
+                    .child(e.task_name.clone()),
+            )
+            .child(
+                div()
+                    .flex_none()
+                    .px_2()
+                    .rounded_full()
+                    .text_xs()
+                    .text_color(color)
+                    .bg(tint(color, 0.16))
+                    .child(header_pill(&e.run, items.len())),
+            );
+        let text = |t: String| div().flex_none().child(t);
+        // `repo · workflow · started 9:46pm · running for 7h 9m`, wrapping
+        // between its parts on a narrow pane. The task is the title.
+        let parts = [
+            Some(e.repo.clone()),
+            Some(workflow_display_name(&e.run.blueprint).to_string()),
+            Some(format!("started {started}")),
+            idea_duration(&e.run, &items, now),
+            // The level the run's own copy of the workflow was started at.
+            match &e.workflow {
+                EntryWorkflow::Own(bp) => Some(format!("{} permissions", permissions_label(bp.permissions))),
+                _ => None,
+            },
+        ];
+        let mut meta_row = div()
+            .flex()
+            .flex_wrap()
+            .items_center()
+            .gap_x_1p5()
+            .gap_y_0p5()
+            .min_w_0()
+            .text_xs()
+            .text_color(hx.tx2);
+        // Then the run's verify words (`risk low · proof ✓`), as its row
+        // shows them after its PR state; `risk high` in the warning colour.
+        let words = e
+            .verify_words
+            .iter()
+            .copied()
+            .filter(|_| e.run.state == RunState::Completed);
+        let parts = parts
+            .into_iter()
+            .flatten()
+            .map(|p| (p, hx.tx2))
+            .chain(words.map(|w| {
+                let color = if w == RISK_HIGH { hx.amber } else { hx.tx2 };
+                (w.to_string(), color)
+            }));
+        for (i, (part, color)) in parts.enumerate() {
+            if i > 0 {
+                meta_row = meta_row.child(text("·".to_string()));
+            }
+            meta_row = meta_row.child(text(part).text_color(color));
+        }
+        // An archived task has nothing left to open. While the current
+        // stage's agent tab is open, Open task brings it to the front.
+        let open_task = (!e.archived).then(|| {
+            let stage_tab = self.factory_stage_tab(e);
+            let tooltip = if stage_tab.is_some() {
+                "Show the task, at the current stage's agent tab"
+            } else {
+                "Show the task"
+            };
+            fv_button("factory-open-task", "Open task", false, true, hx)
+                .tooltip(tip(tooltip))
+                .on_click(cx.listener(move |ws, _, window, cx| match &stage_tab {
+                    Some((worktree_id, tab_id)) => {
+                        ws.open_factory_attempt_tab(&task_id, worktree_id, *tab_id, window, cx)
+                    }
+                    None => ws.select(
+                        Selection::Task {
+                            task_id: task_id.clone(),
+                            member_id: None,
+                        },
+                        window,
+                        cx,
+                    ),
+                }))
+        });
+        div()
+            .flex()
+            .flex_col()
+            .flex_none()
+            .gap_1p5()
+            .px_3()
+            .py_2p5()
+            .border_b_1()
+            .border_color(hx.border)
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .gap_3()
+                    .min_w_0()
+                    .child(title)
+                    .child(
+                        div()
+                            .flex()
+                            .flex_none()
+                            .items_center()
+                            .gap_1p5()
+                            .children(open_task)
+                            .children(self.render_factory_run_controls(view, e, hx, cx)),
+                    ),
+            )
+            .child(meta_row)
+            .children(request_row)
+            .children(note.map(|note| div().text_xs().text_color(hx.tx2).child(note)))
+    }
+
+    /// The current attempt's agent tab of run `e` (its worktree and tab),
+    /// while it is open in the task's member pane, as the record's Open
+    /// terminal button finds it. A foreman attempt never had one.
+    fn factory_stage_tab(&self, e: &BoardEntry) -> Option<(String, u64)> {
+        let tab_id = e.run.current().and_then(|a| a.tab_id)?;
+        self.task_store
+            .get(&e.task_id)
+            .and_then(|t| t.members.first())
+            .map(|m| m.worktree_id.clone())
+            .filter(|worktree_id| {
+                let key = a2a_broker::task_member_pane_key(&e.task_id, worktree_id);
+                self.factory_tab_open(&key, tab_id)
+            })
+            .map(|worktree_id| (worktree_id, tab_id))
+    }
+
+    /// The run header's controls, when this instance may act on run `e` and
+    /// its task is not archived: **Nudge**, **Pause**
+    /// or **Resume**, and **⋯** with **Retry stage** and **Stop run**, each
+    /// while the run's state takes it. Only a task's newest run is moved on,
+    /// as in the run list and the record.
+    fn render_factory_run_controls(
+        &self,
+        view: &FactoryView,
+        e: &BoardEntry,
+        hx: &HarnessTheme,
+        cx: &mut Context<Self>,
+    ) -> Vec<AnyElement> {
+        let run_id = e.run.id.clone();
+        if e.archived || !self.factory_acts_here(&run_id) {
+            return Vec::new();
+        }
+        let mut out = Vec::new();
+        // Open task (the header) brings the stage's tab forward.
+        let tab_open = self.factory_stage_tab(e).is_some();
+        // A split idea is moved on as a whole, through its chain (Stop
+        // stops it, Retry resumes it), though its items take the actions.
+        let items = idea_items(&self.factory_board, e);
+        if !e.newest && items.is_empty() {
+            return out;
+        }
+        if !items.is_empty() {
+            out.push(self.render_factory_restack(e, &items, hx, cx));
+        }
+        let facts = StageFacts {
+            tab_open,
+            pause_ready: self.factory_pause_ready(&run_id),
+            agent_idle: self.factory_nudge_ready(&run_id),
+        };
+        let controls = header_controls(&e.run, facts);
+        if controls.nudge {
+            let id = run_id.clone();
+            out.push(
+                fv_button("factory-nudge", "Nudge", false, true, hx)
+                    .tooltip(tip("Remind the agent to write its result"))
+                    .on_click(cx.listener(move |ws, _, window, cx| ws.factory_nudge(&id, window, cx)))
+                    .into_any_element(),
+            );
+        }
+        if controls.pause {
+            let can = self.factory_can_pause();
+            let id = run_id.clone();
+            out.push(
+                fv_button("factory-pause", "Pause", false, can, hx)
+                    .when(can, |d| {
+                        d.tooltip(tip("Interrupt the agent")).on_click(cx.listener(
+                            move |ws, _, window, cx| ws.factory_pause(&id, window, cx),
+                        ))
+                    })
+                    .when(!can, |d| d.tooltip(tip("Pausing needs tmux")))
+                    .into_any_element(),
+            );
+        }
+        if controls.resume {
+            let id = run_id.clone();
+            out.push(
+                fv_button("factory-resume", "Resume", true, true, hx)
+                    .tooltip(tip("Tell the agent to carry on"))
+                    .on_click(cx.listener(move |ws, _, window, cx| ws.factory_resume(&id, window, cx)))
+                    .into_any_element(),
+            );
+        }
+        if controls.continue_now {
+            let id = run_id.clone();
+            out.push(
+                fv_button("factory-continue-now", "Continue now", true, true, hx)
+                    .tooltip(tip("Continue the agent now instead of waiting for the reset"))
+                    .on_click(
+                        cx.listener(move |ws, _, window, cx| ws.factory_continue_now(&id, window, cx)),
+                    )
+                    .into_any_element(),
+            );
+        }
+        if controls.menu() {
+            out.push(self.render_factory_run_menu(view, e, controls, hx, cx));
+        }
+        out
+    }
+
+    /// An idea's **Restack**: rebase its items onto the ones below and push
+    /// them ([`HarnessWorkspace::factory_restack`]). Disabled, saying why,
+    /// while a run of its task is running or a Restack already is.
+    fn render_factory_restack(
+        &self,
+        e: &BoardEntry,
+        items: &[&BoardEntry],
+        hx: &HarnessTheme,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let why = if self.factory_restacking(&e.task_id) {
+            Some("Restacking…")
+        } else {
+            self.factory_restack_blocked(&e.task_id, &e.task_slug)
+        };
+        let button = fv_button("factory-restack", "Restack", false, why.is_none(), hx);
+        if let Some(why) = why {
+            return button.tooltip(tip(why)).into_any_element();
+        }
+        let items: Vec<(u32, Option<String>, String)> = items
+            .iter()
+            .filter_map(|i| Some((i.run.item?, pr_url(self.factory_entry_blueprint(i), &i.run), i.run.id.clone())))
+            .collect();
+        let task_id = e.task_id.clone();
+        button
+            .tooltip(tip(
+                "Rebase each item onto the one below (onto the default branch once the PR below merged) and push it",
+            ))
+            .on_click(cx.listener(move |ws, _, window, cx| {
+                ws.factory_restack(&task_id, items.clone(), window, cx)
+            }))
+            .into_any_element()
+    }
+
+    /// The run header's **⋯** and, while it is open, its menu under it:
+    /// **Retry stage** and **Stop run**, each while `controls` has it. A
+    /// press outside the menu, or on an item, closes it; the button toggles
+    /// it. Drawn the way the Ports panel's sort menus are.
+    fn render_factory_run_menu(
+        &self,
+        view: &FactoryView,
+        e: &BoardEntry,
+        controls: HeaderControls,
+        hx: &HarnessTheme,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        // Only called while the menu has an item; a flag left set from
+        // before is cleared on the next sync.
+        let open = view.menu_open && controls.menu();
+        let button = fv_button("factory-run-menu", "⋯", false, true, hx)
+            .aria_label("More run actions")
+            .aria_expanded(open)
+            .when(open, |d| d.bg(hx.surface2))
+            // Capture phase: runs before the open menu's outside handler for
+            // this same press, so that handler can leave it to the button.
+            .capture_any_mouse_down(cx.listener(|ws, ev: &MouseDownEvent, _, _| {
+                if let Some(view) = ws.factory_view.as_mut() {
+                    view.menu_press = Some(ev.position);
+                }
+            }))
+            .on_click(cx.listener(|ws, _, _, cx| {
+                if let Some(view) = ws.factory_view.as_mut() {
+                    view.menu_open = !view.menu_open;
+                    cx.notify();
+                }
+            }));
+        let mut col = div().relative().flex_none().child(button);
+        if !open {
+            return col.into_any_element();
+        }
+        let item = |id: &'static str, label: &'static str, color: Rgba| {
+            div()
+                .id(id)
+                .role(gpui::Role::Button)
+                .aria_label(label)
+                .px_2()
+                .py_1()
+                .rounded_md()
+                .text_xs()
+                .text_color(color)
+                .cursor_pointer()
+                // Over the list's `surface2`, which `surface_hover` equals.
+                .hover(|d| d.bg(tint(hx.tx0, 0.08)))
+                .child(label)
+        };
+        let mut list = div()
+            .mt_1()
+            .min_w(px(120.0))
+            .p(px(4.0))
+            .rounded_md()
+            .bg(hx.surface2)
+            .border_1()
+            .border_color(hx.border2)
+            .flex()
+            .flex_col()
+            .on_mouse_down_out(cx.listener(|ws, ev: &MouseDownEvent, _, cx| {
+                if let Some(view) = ws.factory_view.as_mut()
+                    && view.menu_press.take() != Some(ev.position)
+                {
+                    view.menu_open = false;
+                    cx.notify();
+                }
+            }));
+        if controls.retry {
+            let id = e.run.id.clone();
+            let failed = matches!(e.run.state, RunState::Failed { .. });
+            list = list.child(
+                item("factory-menu-retry", "Retry stage", hx.tx0)
+                    .when(failed, |d| d.tooltip(tip(RETRY_TIP)))
+                    .on_click(cx.listener(move |ws, _, window, cx| {
+                        if let Some(view) = ws.factory_view.as_mut() {
+                            view.menu_open = false;
+                        }
+                        ws.factory_retry(&id, window, cx);
+                        cx.notify();
+                    })),
+            );
+        }
+        if controls.stop {
+            let id = e.run.id.clone();
+            list = list.child(item("factory-menu-stop", "Stop run", hx.red).on_click(cx.listener(
+                move |ws, _, window, cx| {
+                    if let Some(view) = ws.factory_view.as_mut() {
+                        view.menu_open = false;
+                    }
+                    ws.factory_stop(&id, window, cx);
+                    cx.notify();
+                },
+            )));
+        }
+        // Deferred + anchored: drawn over the graph instead of pushing it
+        // down, its top-right under the button's bottom-right, and kept
+        // inside the window.
+        col = col.child(
+            div().absolute().top_full().right_0().child(gpui::deferred(
+                gpui::anchored()
+                    .anchor(gpui::Anchor::TopRight)
+                    .snap_to_window()
+                    .child(list),
+            )),
+        );
+        col.into_any_element()
+    }
+
+    /// The run's graph, under a `PIPELINE · 4 OF 5` line with **Show skip
+    /// routes**: its routes painted on a canvas, a hover target with the
+    /// route's `when` at the middle of each, loop labels, and a clickable
+    /// box per stage. Scrolls sideways when it does not fit.
+    #[allow(clippy::too_many_arguments)]
+    fn render_factory_graph(
+        &self,
+        view: &FactoryView,
+        e: &BoardEntry,
+        bp: &Blueprint,
+        geom: &GraphGeometry,
+        task_kind: Option<&AgentKind>,
+        hx: &HarnessTheme,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let s = geom.scale();
+        let size = geom.size();
+        let edges = geom.edges.clone();
+        let (taken_color, idle_color) = (hx.green, hx.border2);
+        let routes = gpui::canvas(
+            |_, _, _| {},
+            move |bounds, _, window, _| {
+                paint_edges(&edges, bounds.origin, s, taken_color, idle_color, window)
+            },
+        )
+        .absolute()
+        .top_0()
+        .left_0()
+        .size_full();
+        let hover_r = px(6.0);
+        let targets = geom.edges.iter().enumerate().filter_map(|(i, edge)| {
+            let when = edge.when.clone()?;
+            let m = edge.midpoint();
+            Some(
+                div()
+                    .id(gpui::SharedString::from(format!("factory-edge-{i}")))
+                    .absolute()
+                    .left(m.x - hover_r)
+                    .top(m.y - hover_r)
+                    .size(hover_r * 2.0)
+                    .rounded_full()
+                    .tooltip(tip(when)),
+            )
+        });
+        let labels = geom.edges.iter().filter_map(|edge| {
+            let label = edge.label.clone()?;
+            let at = edge.label_origin(s);
+            Some(
+                div()
+                    .absolute()
+                    .left(at.x)
+                    .top(at.y)
+                    .text_size(px(11.0 * s))
+                    .line_height(px(14.0 * s))
+                    .text_color(if edge.taken { hx.green } else { hx.tx2 })
+                    .child(label),
+            )
+        });
+        let boxes = geom.boxes.iter().map(|(stage, b)| {
+            let mark = stage_mark(&e.run, stage);
+            let (edge, fill, status_color) = match mark {
+                StageMark::Current(tone) => {
+                    let c = match tone {
+                        CurrentTone::Running => hx.accent,
+                        CurrentTone::Waiting => hx.amber,
+                        CurrentTone::Failed => hx.red,
+                    };
+                    (c, tint(c, 0.14), c)
+                }
+                StageMark::Visited => (hx.green, tint(hx.green, 0.10), hx.green),
+                StageMark::NotReached => (hx.border2, hx.bg1, hx.tx2),
+            };
+            // An agent stage wears its own agent's icon, as its tab does,
+            // with the agent's name in the tooltip; the app's own stages,
+            // none.
+            let foreman = bp.stage(stage).is_some_and(|st| bp.is_foreman(st));
+            let kind = task_kind
+                .filter(|_| !foreman)
+                .map(|task_kind| stage_agent_named(bp, stage, task_kind));
+            let icon = kind.as_ref().map(|kind| stage_icon("factory", stage, kind, s));
+            let aria = match &kind {
+                Some(kind) => format!("{stage} stage, {}", agent_display(kind)),
+                None => format!("{stage} stage"),
+            };
+            let about = stage_about(bp, stage);
+            let breathing = mark == StageMark::Current(CurrentTone::Running);
+            let breath = border_breath_opacity(self.anim_secs());
+            let edge = if breathing { tint(hx.accent, breath) } else { edge };
+            // The open stage is drawn neutral, never in the accent, so being
+            // chosen does not look like running; the current stage keeps its
+            // 2 px state colour edge over it.
+            let open = view.open_stage.as_deref() == Some(stage.as_str());
+            let current = matches!(mark, StageMark::Current(_));
+            let (edge, fill) = match (open, current) {
+                (true, true) => (edge, hx.surface2),
+                (true, false) => (hx.border2, hx.surface2),
+                (false, _) => (edge, fill),
+            };
+            let click = stage.clone();
+            let look = BoxLook {
+                edge,
+                fill,
+                thick: current,
+                dashed: false,
+                name_color: if mark == StageMark::NotReached {
+                    hx.tx2
+                } else {
+                    hx.tx0
+                },
+                line: (stage_status(&e.run, stage, now_secs()), status_color),
+                icon,
+                aria,
+                selected: open,
+                hover: (!open).then_some(hx.surface),
+            };
+            stage_box(format!("factory-stage-{stage}"), stage, *b, s, look)
+                .when(breathing, |d| {
+                    d.shadow(vec![gpui::BoxShadow {
+                        color: tint(hx.accent, GLOW_ALPHA * (breath - BORDER_BREATH_DIM)).into(),
+                        offset: gpui::point(px(0.0), px(0.0)),
+                        blur_radius: px(10.0 * s),
+                        spread_radius: px(0.0),
+                        inset: false,
+                    }])
+                })
+                .when_some(about, |d, text| d.tooltip(tip(text)))
+                .on_click(cx.listener(move |ws, _, _, cx| ws.open_factory_stage(&click, cx)))
+        });
+        // `PIPELINE · 4 OF 5`, and the toggle for the skip routes the run
+        // did not take.
+        let skips = view.show_skip_routes;
+        let heading = div()
+            .flex()
+            .items_center()
+            .justify_between()
+            .gap_2()
+            .px(px(GRAPH_PAD))
+            .pt_2()
+            .child(
+                div()
+                    .text_xs()
+                    .font_weight(gpui::FontWeight::SEMIBOLD)
+                    .text_color(hx.tx2)
+                    .child(pipeline_label(bp, &e.run)),
+            )
+            .child(
+                quiet_button("factory-skip-routes", "Show skip routes", true, skips, hx)
+                    .aria_toggled(toggled(skips))
+                    .on_click(cx.listener(|ws, _, _, cx| {
+                        if let Some(view) = ws.factory_view.as_mut() {
+                            view.show_skip_routes = !view.show_skip_routes;
+                            cx.notify();
+                        }
+                    })),
+            );
+        div()
+            .flex()
+            .flex_col()
+            .flex_none()
+            .w_full()
+            .child(heading)
+            .child(
+                div()
+                    .id("factory-graph")
+                    .flex_none()
+                    .w_full()
+                    .overflow_x_scroll()
+                    .p(px(GRAPH_PAD))
+                    .child(
+                        div()
+                            .relative()
+                            .flex_none()
+                            .w(size.width)
+                            .h(size.height)
+                            .child(routes)
+                            .children(targets)
+                            .children(labels)
+                            .children(boxes),
+                    ),
+            )
+            .into_any_element()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn the_record_header_names_the_stage_agent_model_and_effort() {
+        let ready = Blueprint::builtin_named("Request to Ready PR").unwrap();
+        let claude = AgentKind::ClaudeCode;
+        assert_eq!(
+            worker_label(&ready, "implement", Some(&claude)),
+            "Claude Code"
+        );
+        assert_eq!(
+            worker_label(&ready, "self_review", Some(&claude)),
+            "Codex · high effort"
+        );
+        assert_eq!(worker_label(&ready, "create_pr", Some(&claude)), "app");
+        assert_eq!(worker_label(&ready, "gone", Some(&claude)), "Claude Code");
+        let mine = Blueprint::parse(
+            "blueprint:\n  name: mine\n  start:\n    to: build\n  stages:\n    build:\n      worker: builder\n      agent: pi\n      model: m\n      effort: low\n      prompt: Build it.\n      to: end\n",
+            &|_| Err(std::io::Error::other("no files")),
+        )
+        .unwrap();
+        assert_eq!(
+            worker_label(&mine, "build", Some(&claude)),
+            "pi · m · low effort"
+        );
+        assert_eq!(worker_label(&ready, "implement", None), "");
+    }
+
+    #[test]
+    fn choosing_the_chosen_run_keeps_its_restored_answers() {
+        // Re-choosing the run already chosen (as opening the view does after
+        // the board reload chose it) must not rebuild its answers.
+        assert!(!should_choose(Some("a"), Some("a")));
+        assert!(!should_choose(None, None));
+        assert!(should_choose(Some("a"), Some("b")));
+        assert!(should_choose(Some("a"), None));
+        assert!(should_choose(None, Some("a")));
+    }
+
+    #[test]
+    fn clicking_a_tab_selects_it_and_clicking_it_again_closes_it() {
+        let (prompt, inputs, result) = (Expand::Prompt, Expand::Inputs, Expand::Result);
+        assert_eq!(next_tab(None, result), Some(result));
+        assert_eq!(next_tab(Some(result), result), None);
+        assert_eq!(next_tab(Some(prompt), inputs), Some(inputs));
+        assert_eq!(next_tab(Some(inputs), prompt), Some(prompt));
+    }
+
+    #[test]
+    fn the_newest_attempt_is_open_and_a_hand_toggle_wins() {
+        // Newest open, older closed, by default.
+        assert!(attempt_open(2, 2, None));
+        assert!(!attempt_open(1, 2, None));
+        assert!(!attempt_open(0, 2, None));
+        // A hand toggle wins both ways.
+        assert!(attempt_open(0, 2, Some(true)));
+        assert!(!attempt_open(2, 2, Some(false)));
+        // A new newest opens; the one it replaces closes unless toggled.
+        assert!(attempt_open(3, 3, None));
+        assert!(!attempt_open(2, 3, None));
+        assert!(attempt_open(2, 3, Some(true)));
+    }
+
+    #[test]
+    fn the_newest_attempt_starts_on_its_result_else_its_kept_prompt() {
+        assert_eq!(default_tab(true, true, true), Some(Expand::Result));
+        assert_eq!(default_tab(true, true, false), Some(Expand::Result));
+        assert_eq!(default_tab(true, false, true), Some(Expand::Prompt));
+        assert_eq!(default_tab(true, false, false), None);
+        // Older attempts start closed.
+        assert_eq!(default_tab(false, true, true), None);
+        assert_eq!(default_tab(false, false, true), None);
+    }
+
+    #[test]
+    fn waiting_badge_text() {
+        assert_eq!(
+            waiting_text("ui-polish", "spec ready for approval"),
+            "ui-polish: spec ready for approval"
+        );
+    }
+
+    #[test]
+    fn an_unreadable_workflow_says_so() {
+        use WorkflowSource::*;
+        assert_eq!(
+            workflow_note(Unreadable, false),
+            Some("this run's saved workflow could not be read")
+        );
+        assert_eq!(
+            workflow_note(Unreadable, true),
+            Some("this run's saved workflow could not be read")
+        );
+        assert_eq!(workflow_note(Current, false), Some("drawn from the current workflow"));
+        assert_eq!(
+            workflow_note(Own, true),
+            Some("workflow saved when this run was reloaded")
+        );
+        assert_eq!(workflow_note(Own, false), None);
+    }
+
+    fn waiting(id: &str) -> Run {
+        let bp = Blueprint::builtin();
+        let (mut run, _) = Run::start(id, "t", "x", &bp, Default::default(), "1");
+        run.state = RunState::AwaitingApproval {
+            stage: "triage".into(),
+        };
+        run
+    }
+
+    fn draft(run: &Run, feedback: &str) -> RunDraft {
+        RunDraft {
+            point: draft_point(run),
+            feedback: feedback.into(),
+            answer: String::new(),
+            answers: None,
+        }
+    }
+
+    #[test]
+    fn a_draft_comes_back_while_the_run_is_where_it_was_written() {
+        let mut drafts = FactoryDrafts::default();
+        let run = waiting("a");
+        drafts.put("a", draft(&run, "Shorter, please"));
+        assert_eq!(drafts.take(&run).map(|d| d.feedback), Some("Shorter, please".into()));
+        // Taken once.
+        assert_eq!(drafts.take(&run), None);
+        // An empty draft keeps nothing.
+        drafts.put("a", draft(&run, "  "));
+        assert_eq!(drafts.take(&run), None);
+        // Sent or acted on: dropped.
+        drafts.put("a", draft(&run, "x"));
+        drafts.drop_run("a");
+        assert_eq!(drafts.take(&run), None);
+    }
+
+    #[test]
+    fn a_draft_is_dropped_once_the_run_moves_on() {
+        let bp = Blueprint::builtin();
+        let mut drafts = FactoryDrafts::default();
+        let run = waiting("a");
+        // A new attempt.
+        drafts.put("a", draft(&run, "x"));
+        let mut moved = run.clone();
+        moved.send_feedback(&bp, "y", "2");
+        assert_eq!(drafts.take(&moved), None);
+        assert_eq!(drafts.take(&run), None, "and it is gone");
+        // The same attempt, approved to the end, or answered in place.
+        drafts.put("a", draft(&run, "x"));
+        let mut done = run.clone();
+        done.state = RunState::Completed;
+        assert_eq!(drafts.take(&done), None);
+        let mut answered = run.clone();
+        answered.current_mut().unwrap().exchanges.push(::factory::Exchange {
+            question: "q".into(),
+            answer: "a".into(),
+            asked_at: "1".into(),
+            answered_at: "2".into(),
+        });
+        drafts.put("a", draft(&run, "x"));
+        assert_eq!(drafts.take(&answered), None);
+        // Other runs' drafts are their own.
+        let other = waiting("b");
+        drafts.put("a", draft(&run, "for a"));
+        drafts.put("b", draft(&other, "for b"));
+        assert_eq!(drafts.take(&other).map(|d| d.feedback), Some("for b".into()));
+        assert_eq!(drafts.take(&run).map(|d| d.feedback), Some("for a".into()));
+    }
+
+    #[test]
+    fn answers_left_at_their_recommendations_are_nothing_to_keep() {
+        let q = OpenQuestion {
+            question: "Which menu?".into(),
+            options: vec!["View".into(), "File".into()],
+            recommended: Some("View".into()),
+            why: None,
+        };
+        let answers = |chosen: &str, other: &str| AnswersDraft {
+            attempt: 0,
+            questions: vec![q.clone()],
+            chosen: vec![Some(chosen.into())],
+            other: vec![other.into()],
+        };
+        assert!(answers("View", "").is_default());
+        assert!(!answers("File", "").is_default());
+        assert!(!answers("View", "Help").is_default());
+    }
+
+    #[test]
+    fn a_short_request_shows_whole() {
+        assert_eq!(
+            request_preview("  Fix the login\nbutton\n"),
+            ("Fix the login\nbutton".to_string(), false)
+        );
+        assert_eq!(request_preview("a\nb"), ("a\nb".to_string(), false));
+    }
+
+    #[test]
+    fn a_request_past_two_lines_shows_its_first_two() {
+        assert_eq!(request_preview("a\nb\nc"), ("a\nb".to_string(), true));
+        assert_eq!(request_preview("a\nb\nc\nd"), ("a\nb".to_string(), true));
+        assert_eq!(
+            request_preview("Title\n\nBody"),
+            ("Title".to_string(), true),
+            "no blank second line"
+        );
+    }
+
+    #[test]
+    fn one_long_paragraph_is_cut() {
+        let long = "word ".repeat(100);
+        let (shown, longer) = request_preview(&long);
+        assert!(longer);
+        assert!(shown.ends_with('…'));
+        assert!(shown.chars().count() <= REQUEST_CHARS + 1, "the cut and its ellipsis");
+    }
+
+    /// A run in `state` whose current attempt has a tab.
+    fn in_state(state: RunState) -> Run {
+        let mut run = waiting("r");
+        run.state = state;
+        run.current_mut().unwrap().tab_id = Some(1);
+        run
+    }
+
+    fn running(stage: &str) -> RunState {
+        RunState::Running {
+            stage: stage.into(),
+        }
+    }
+
+    #[test]
+    fn the_pill_names_the_state_and_the_stage() {
+        assert_eq!(state_pill(&in_state(running("implement"))), "Running · implement");
+        let mut paused = in_state(running("implement"));
+        paused.paused = true;
+        assert_eq!(state_pill(&paused), "Paused · implement");
+        assert_eq!(
+            state_pill(&in_state(RunState::AwaitingApproval {
+                stage: "spec".into()
+            })),
+            "Needs approval · spec"
+        );
+        let mut stalled = in_state(running("implement"));
+        stalled.stalled(::factory::StallCause::NoResult, "2");
+        assert_eq!(state_pill(&stalled), "Needs you · implement");
+        assert_eq!(
+            state_pill(&in_state(RunState::Failed {
+                stage: "implement".into(),
+                reason: "boom".into()
+            })),
+            "Failed · implement"
+        );
+        let mut stopped = in_state(running("implement"));
+        stopped.stop(&::factory::Blueprint::builtin(), "2");
+        assert_eq!(state_pill(&stopped), "Stopped · implement");
+        assert_eq!(state_pill(&in_state(RunState::Completed)), "Done · triage");
+        assert_eq!(
+            state_pill(&in_state(RunState::Queued { since: "1".into() })),
+            "Queued · triage"
+        );
+    }
+
+    #[test]
+    fn an_ideas_pill_says_it_is_split_or_built() {
+        assert_eq!(header_pill(&in_state(RunState::Split { items: 3 }), 0), "split into 3 items");
+        assert_eq!(header_pill(&in_state(RunState::Completed), 3), "built in 3 items");
+        // A run with no items, and a stopped idea, keep the state's words.
+        assert_eq!(header_pill(&in_state(RunState::Completed), 0), "Done · triage");
+        let mut stopped = in_state(running("plan"));
+        stopped.stop(&::factory::Blueprint::builtin(), "2");
+        assert_eq!(header_pill(&stopped, 3), state_pill(&stopped));
+        assert!(header_pill(&stopped, 3).starts_with("Stopped"));
+    }
+
+    #[test]
+    fn the_header_offers_the_controls_the_state_takes() {
+        let none = HeaderControls::default();
+        let here = StageFacts {
+            tab_open: true,
+            pause_ready: true,
+            agent_idle: true,
+        };
+        let run = in_state(running("implement"));
+        assert_eq!(
+            header_controls(&run, here),
+            HeaderControls {
+                nudge: true,
+                pause: true,
+                stop: true,
+                ..none
+            }
+        );
+        let mut paused = run.clone();
+        paused.paused = true;
+        assert_eq!(
+            header_controls(&paused, here),
+            HeaderControls {
+                resume: true,
+                stop: true,
+                ..none
+            }
+        );
+        let mut stalled = run.clone();
+        stalled.stalled(::factory::StallCause::NoResult, "2");
+        assert_eq!(
+            header_controls(&stalled, here),
+            HeaderControls {
+                nudge: true,
+                retry: true,
+                stop: true,
+                ..none
+            }
+        );
+        assert_eq!(
+            header_controls(&waiting("a"), here),
+            HeaderControls {
+                stop: true,
+                ..none
+            }
+        );
+        let mut stopped = run.clone();
+        stopped.stop(&::factory::Blueprint::builtin(), "2");
+        assert_eq!(
+            header_controls(&stopped, here),
+            HeaderControls {
+                retry: true,
+                ..none
+            }
+        );
+        assert_eq!(header_controls(&in_state(RunState::Completed), here), none);
+        // Waiting out a usage limit: Continue now, and Stop; no Retry.
+        let limited = in_state(RunState::Limited {
+            stage: "implement".into(),
+            agent: "codex".into(),
+            until: "2026-11-29T15:20:00Z".into(),
+        });
+        assert_eq!(
+            header_controls(&limited, here),
+            HeaderControls {
+                continue_now: true,
+                stop: true,
+                ..none
+            }
+        );
+        assert_eq!(state_pill(&limited), "Waiting on limit · implement");
+        // No tab to reach the agent through: no Nudge or Pause.
+        let mut tabless = run.clone();
+        tabless.current_mut().unwrap().tab_id = None;
+        assert_eq!(
+            header_controls(&tabless, here),
+            HeaderControls {
+                stop: true,
+                ..none
+            }
+        );
+    }
+
+    #[test]
+    fn a_stall_offers_nudge_only_when_the_agent_went_quiet_in_an_open_tab() {
+        let here = StageFacts {
+            tab_open: true,
+            pause_ready: true,
+            agent_idle: true,
+        };
+        let stalled = |cause| {
+            let mut run = in_state(running("implement"));
+            run.stalled(cause, "2");
+            run
+        };
+        let no_result = stalled(::factory::StallCause::NoResult);
+        assert!(header_controls(&no_result, here).nudge);
+        // Its tab was closed since: nothing to type into.
+        let closed = StageFacts {
+            tab_open: false,
+            ..here
+        };
+        assert!(!header_controls(&no_result, closed).nudge);
+        // The agent is gone, or may sit at a folder-trust prompt that the
+        // line and Enter would answer: Retry, not Nudge.
+        for cause in [
+            ::factory::StallCause::Exited,
+            ::factory::StallCause::TabClosed,
+            ::factory::StallCause::NotStarted,
+            ::factory::StallCause::Unreachable,
+        ] {
+            let c = header_controls(&stalled(cause), here);
+            assert!(!c.nudge, "{cause:?}");
+            assert!(c.retry, "{cause:?}");
+        }
+        // A running stage keeps Nudge whatever the pane says.
+        assert!(header_controls(&in_state(running("implement")), closed).nudge);
+        // Not while its agent is not idle: it may sit at a menu.
+        let busy = StageFacts {
+            agent_idle: false,
+            ..here
+        };
+        assert!(!header_controls(&in_state(running("implement")), busy).nudge);
+        assert!(!header_controls(&no_result, busy).nudge);
+    }
+
+    #[test]
+    fn pause_is_offered_only_when_the_agent_can_take_escape() {
+        let not_ready = StageFacts {
+            tab_open: true,
+            pause_ready: false,
+            agent_idle: true,
+        };
+        let c = header_controls(&in_state(running("implement")), not_ready);
+        assert!(!c.pause, "before the agent reports, or while an answer is typed");
+        assert!(c.nudge && c.stop, "the rest stays");
+    }
+
+    #[test]
+    fn the_menu_is_offered_only_with_an_item_and_here() {
+        let running = in_state(running("implement"));
+        assert!(menu_offered(&running, true));
+        assert!(!menu_offered(&running, false), "another instance, or an older run");
+        let failed = in_state(RunState::Failed {
+            stage: "implement".into(),
+            reason: "boom".into(),
+        });
+        assert!(menu_offered(&failed, true), "Retry stage");
+        assert!(!menu_offered(&in_state(RunState::Completed), true), "nothing to offer");
+    }
+
+    #[test]
+    fn the_pipeline_line_counts_while_active() {
+        let bp = Blueprint::builtin();
+        let mut run = in_state(running("implement"));
+        for stage in ["spec", "implement"] {
+            run.attempts.push(::factory::StageAttempt {
+                stage: stage.into(),
+                ..run.attempts[0].clone()
+            });
+        }
+        assert_eq!(pipeline_label(&bp, &run), "PIPELINE · 4 OF 6");
+        run.state = RunState::Completed;
+        assert_eq!(pipeline_label(&bp, &run), "PIPELINE");
+    }
+}
