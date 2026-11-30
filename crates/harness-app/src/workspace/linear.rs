@@ -310,7 +310,14 @@ pub(crate) async fn sign_in(cx: &mut AsyncApp) -> anyhow::Result<()> {
         (Ok(()), None) => anyhow::bail!("Linear's MCP server didn't ask to sign in"),
         (Err(e), None) => return Err(e.context("could not reach Linear's MCP server")),
     };
-    let discovery = oauth::discover(&http, &url, &challenge).await.context("Linear's sign-in could not be found")?;
+    // Each call to Linear has its own limit; only the browser gets minutes.
+    let step = |cx: &AsyncApp| cx.background_executor().timer(CALL_TIMEOUT);
+    let discovery = before(
+        async { oauth::discover(&http, &url, &challenge).await.context("Linear's sign-in could not be found") },
+        step(cx),
+        "Linear's sign-in could not be found within 30 seconds",
+    )
+    .await?;
     let authorize = &discovery.auth_server_metadata.authorization_endpoint;
     if !linear::host_allowed(authorize.scheme(), authorize.host_str().unwrap_or("")) {
         anyhow::bail!("Linear named a sign-in page off linear.app ({authorize}); not opened");
@@ -320,9 +327,12 @@ pub(crate) async fn sign_in(cx: &mut AsyncApp) -> anyhow::Result<()> {
     // The state is another PKCE verifier: random, and only this flow knows it.
     let state = oauth::generate_pkce_challenge().verifier;
     let (redirect_uri, callback) = oauth::start_callback_server().context("could not listen for Linear's answer")?;
-    let registration = register(&http, &discovery, &redirect_uri)
-        .await
-        .context("Linear did not register openOrchestra")?;
+    let registration = before(
+        async { register(&http, &discovery, &redirect_uri).await.context("Linear did not register openOrchestra") },
+        step(cx),
+        "Linear did not register openOrchestra within 30 seconds",
+    )
+    .await?;
     let auth_url = oauth::build_authorization_url(
         &discovery.auth_server_metadata,
         &registration.client_id,
@@ -343,18 +353,25 @@ pub(crate) async fn sign_in(cx: &mut AsyncApp) -> anyhow::Result<()> {
     if callback.state != state {
         anyhow::bail!("Linear's answer was not for this sign-in");
     }
-    let tokens = oauth::exchange_code(
-        &http,
-        &discovery.auth_server_metadata,
-        &callback.code,
-        &registration.client_id,
-        &redirect_uri,
-        &pkce.verifier,
-        &resource,
-        registration.client_secret.as_deref(),
+    let tokens = before(
+        async {
+            oauth::exchange_code(
+                &http,
+                &discovery.auth_server_metadata,
+                &callback.code,
+                &registration.client_id,
+                &redirect_uri,
+                &pkce.verifier,
+                &resource,
+                registration.client_secret.as_deref(),
+            )
+            .await
+            .context("Linear did not complete the sign-in")
+        },
+        step(cx),
+        "Linear did not complete the sign-in within 30 seconds",
     )
-    .await
-    .context("Linear did not complete the sign-in")?;
+    .await?;
     let session = OAuthSession {
         token_endpoint: discovery.auth_server_metadata.token_endpoint.clone(),
         resource: discovery.resource_metadata.resource.clone(),
