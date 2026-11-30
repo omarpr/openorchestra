@@ -215,6 +215,53 @@ pub(crate) async fn connect(cx: &mut AsyncApp) -> Result<LinearConn, LinearError
     Ok(LinearConn::new(Arc::new(McpCaller { server }), tools))
 }
 
+/// The dynamic client registration this app sends: Zed's, named
+/// openOrchestra (Zed's own names Zed), so Linear's consent page and its
+/// list of authorized apps say which app this is.
+fn registration_body(redirect_uri: &str, server_grant_types: Option<&[String]>, scopes: &[String]) -> Value {
+    let mut body = oauth::dcr_registration_body(redirect_uri, server_grant_types, scopes);
+    body["client_name"] = Value::String("openOrchestra".to_string());
+    body
+}
+
+/// Register openOrchestra with Linear's authorization server, by dynamic
+/// client registration at the endpoint it names (on linear.app). Never by
+/// Zed's client metadata document, which would sign in as Zed.
+async fn register(
+    http: &Arc<dyn http_client::HttpClient>,
+    discovery: &oauth::OAuthDiscovery,
+    redirect_uri: &str,
+) -> anyhow::Result<oauth::OAuthClientRegistration> {
+    use futures::AsyncReadExt as _;
+    let meta = &discovery.auth_server_metadata;
+    let Some(endpoint) = &meta.registration_endpoint else {
+        anyhow::bail!("Linear offers no way for openOrchestra to register");
+    };
+    let body = registration_body(redirect_uri, meta.grant_types_supported.as_deref(), &discovery.scopes);
+    let request = http_client::Request::builder()
+        .method(http_client::http::Method::POST)
+        .uri(endpoint.as_str())
+        .header("Content-Type", "application/json")
+        .header("Accept", "application/json")
+        .body(http_client::AsyncBody::from(serde_json::to_vec(&body)?))?;
+    let mut response = http.send(request).await?;
+    let mut text = String::new();
+    response.body_mut().read_to_string(&mut text).await?;
+    if !response.status().is_success() {
+        anyhow::bail!("Linear refused the registration ({}): {text}", response.status());
+    }
+    #[derive(serde::Deserialize)]
+    struct Registered {
+        client_id: String,
+        client_secret: Option<String>,
+    }
+    let registered: Registered = serde_json::from_str(&text)?;
+    Ok(oauth::OAuthClientRegistration {
+        client_id: registered.client_id,
+        client_secret: registered.client_secret,
+    })
+}
+
 /// Sign in to Linear's MCP server in the browser (OAuth 2.1: dynamic client
 /// registration, PKCE, a loopback callback) and save the session. Every
 /// address Linear names for it must be on `linear.app`.
@@ -249,7 +296,7 @@ pub(crate) async fn sign_in(cx: &mut AsyncApp) -> anyhow::Result<()> {
     // The state is another PKCE verifier: random, and only this flow knows it.
     let state = oauth::generate_pkce_challenge().verifier;
     let (redirect_uri, callback) = oauth::start_callback_server().context("could not listen for Linear's answer")?;
-    let registration = oauth::resolve_client_registration(&http, &discovery, &redirect_uri)
+    let registration = register(&http, &discovery, &redirect_uri)
         .await
         .context("Linear did not register openOrchestra")?;
     let auth_url = oauth::build_authorization_url(
@@ -857,5 +904,16 @@ mod tests {
         assert_eq!(gave_up.unwrap_err().to_string(), "gave up");
         let done = futures::executor::block_on(before(ready(anyhow::Ok(7u8)), pending::<()>(), "gave up"));
         assert_eq!(done.unwrap(), 7);
+    }
+
+    #[test]
+    fn linear_registers_openorchestra_not_zed() {
+        let scopes = vec!["read".to_string(), "write".to_string()];
+        let grants = vec!["authorization_code".to_string(), "refresh_token".to_string()];
+        let body = registration_body("http://127.0.0.1:5555/callback", Some(&grants), &scopes);
+        assert_eq!(body["client_name"], "openOrchestra");
+        assert_eq!(body["redirect_uris"], serde_json::json!(["http://127.0.0.1:5555/callback"]));
+        assert_eq!(body["scope"], "read write");
+        assert_eq!(body["token_endpoint_auth_method"], "none");
     }
 }
