@@ -1,0 +1,4 @@
+User-agent: *
+Allow: /
+
+Sitemap: https://omarpr.github.io/openorchestra/sitemap.xml

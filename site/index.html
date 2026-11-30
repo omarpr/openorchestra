@@ -1,0 +1,396 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>openOrchestra: native app to run Claude Code, Codex and other coding agents in parallel</title>
+<meta name="description" content="openOrchestra is a free, open-source, native macOS app (Windows in beta) for running Claude Code, Codex, OpenCode and pi in parallel Git worktrees. Its software factory takes a request through spec, build, review and in-app verification to a draft pull request. Embedded Zed editor. No account, no telemetry.">
+<link rel="canonical" href="https://omarpr.github.io/openorchestra/">
+<link rel="icon" type="image/png" href="img/favicon.png">
+<link rel="apple-touch-icon" href="img/apple-touch-icon.png">
+<meta name="color-scheme" content="dark light">
+<meta name="theme-color" content="#0b0f18" media="(prefers-color-scheme: dark)">
+<meta name="theme-color" content="#f7f8fb" media="(prefers-color-scheme: light)">
+
+<meta property="og:type" content="website">
+<meta property="og:site_name" content="openOrchestra">
+<meta property="og:title" content="openOrchestra: run coding agents in parallel, ship reviewed pull requests">
+<meta property="og:description" content="A native, local-only agentic development environment for Claude Code, Codex and more, with a software factory that turns a request into a verified draft PR.">
+<meta property="og:url" content="https://omarpr.github.io/openorchestra/">
+<meta property="og:image" content="https://omarpr.github.io/openorchestra/img/og.jpg">
+<meta property="og:image:width" content="1200">
+<meta property="og:image:height" content="630">
+<meta name="twitter:card" content="summary_large_image">
+
+<script type="application/ld+json">
+{
+  "@context": "https://schema.org",
+  "@type": "SoftwareApplication",
+  "name": "openOrchestra",
+  "alternateName": "open Orchestra",
+  "description": "A native, local-only agentic development environment (ADE) for running Claude Code, Codex, OpenCode, pi and other coding agents in parallel Git worktrees, with an embedded Zed editor and a software factory that takes a request to a verified draft pull request.",
+  "applicationCategory": "DeveloperApplication",
+  "operatingSystem": "macOS 12 or later; Windows 10/11 (beta)",
+  "license": "https://www.gnu.org/licenses/gpl-3.0.html",
+  "offers": { "@type": "Offer", "price": "0", "priceCurrency": "USD" },
+  "url": "https://omarpr.github.io/openorchestra/",
+  "downloadUrl": "https://github.com/omarpr/openorchestra/releases/latest",
+  "codeRepository": "https://github.com/omarpr/openorchestra",
+  "image": "https://omarpr.github.io/openorchestra/img/og.jpg",
+  "screenshot": "https://omarpr.github.io/openorchestra/img/running-agent.webp"
+}
+</script>
+<script type="application/ld+json">
+{
+  "@context": "https://schema.org",
+  "@type": "FAQPage",
+  "mainEntity": [
+    { "@type": "Question", "name": "Is openOrchestra free?",
+      "acceptedAnswer": { "@type": "Answer", "text": "Yes. openOrchestra is free and open source under GPL-3.0-or-later. You bring your own agent CLIs and their subscriptions or API keys." } },
+    { "@type": "Question", "name": "Which coding agents does openOrchestra support?",
+      "acceptedAnswer": { "@type": "Answer", "text": "Claude Code, Codex, OpenCode, pi, Kimi and Grok, plus any custom command-line agent. Each one runs as the vendor's own CLI with your own login." } },
+    { "@type": "Question", "name": "Does openOrchestra send my code anywhere?",
+      "acceptedAnswer": { "@type": "Answer", "text": "No. There is no openOrchestra account, no cloud service and no telemetry. Your agents talk to their own providers, exactly as they would in a terminal." } },
+    { "@type": "Question", "name": "Is openOrchestra the same as Open Orchestrator?",
+      "acceptedAnswer": { "@type": "Answer", "text": "No. Open Orchestrator is a separate, unrelated Python CLI. openOrchestra is a native desktop app built in Rust." } },
+    { "@type": "Question", "name": "Does openOrchestra run on Windows or Linux?",
+      "acceptedAnswer": { "@type": "Answer", "text": "macOS 12 or later is fully supported. Windows 10/11 is in beta and is built from source for now. Linux isn't supported yet." } },
+    { "@type": "Question", "name": "How is openOrchestra different from Conductor or Claude Squad?",
+      "acceptedAnswer": { "@type": "Answer", "text": "All three run coding agents in parallel worktrees. openOrchestra adds a software factory that takes a request through spec, build, agent review and a check in your running app to a draft pull request, plus an embedded Zed editor with language servers for reviewing the work. It is open source and collects no telemetry." } }
+  ]
+}
+</script>
+
+<style>
+  :root {
+    --bg: #0b0f18;
+    --bg-2: #111725;
+    --panel: #151c2c;
+    --line: #232c40;
+    --text: #e7ebf3;
+    --muted: #9aa4b8;
+    --blue: #60a5fa;
+    --violet: #a78bfa;
+    --teal: #22c3d6;
+    --green: #4ade80;
+    --nav-bg: rgba(11,15,24,.75);
+    --chip: #1c2438;
+    --on-text: #0b0f18;
+    --btn-hover: #fff;
+    --line-strong: #3a4766;
+    --sep: #4b566e;
+    --glow: rgba(167,139,250,.18);
+    --shadow: rgba(96,165,250,.25);
+    --grad: linear-gradient(90deg, var(--blue), var(--violet) 50%, var(--teal));
+    --radius: 14px;
+    --mono: ui-monospace, "SF Mono", SFMono-Regular, Menlo, Consolas, monospace;
+  }
+  * { box-sizing: border-box; }
+  html { scroll-behavior: smooth; }
+  body {
+    margin: 0;
+    font: 16px/1.6 -apple-system, BlinkMacSystemFont, "Segoe UI", Inter, Roboto, sans-serif;
+    color: var(--text);
+    background:
+      radial-gradient(1000px 600px at 50% -200px, var(--glow), transparent 70%),
+      var(--bg);
+    -webkit-font-smoothing: antialiased;
+  }
+  a { color: var(--blue); text-decoration: none; }
+  a:hover { text-decoration: underline; }
+  .wrap { max-width: 1120px; margin: 0 auto; padding: 0 24px; }
+
+  /* nav */
+  nav { position: sticky; top: 0; z-index: 10; backdrop-filter: blur(12px);
+        background: var(--nav-bg); border-bottom: 1px solid var(--line); }
+  nav .wrap { display: flex; align-items: center; gap: 28px; height: 60px; }
+  .brand { display: flex; align-items: center; gap: 10px; color: var(--text); font-weight: 650; font-size: 17px; }
+  .brand:hover { text-decoration: none; }
+  .brand img { width: 28px; height: 28px; }
+  nav .links { display: flex; gap: 22px; margin-left: auto; font-size: 14px; }
+  nav .links a { color: var(--muted); }
+  nav .links a:hover { color: var(--text); text-decoration: none; }
+  @media (max-width: 640px) { nav .links a:not(.gh) { display: none; } }
+
+  /* hero */
+  .hero { text-align: center; padding-top: 88px; }
+  .hero .icon { width: 96px; height: 96px; filter: drop-shadow(0 12px 32px var(--shadow)); }
+  h1 { font-size: clamp(36px, 6vw, 60px); line-height: 1.08; letter-spacing: -.025em; margin: 24px auto 18px; max-width: 900px; font-weight: 750; }
+  h1 .g { background: var(--grad); -webkit-background-clip: text; background-clip: text; color: transparent; }
+  .lede { font-size: clamp(17px, 2vw, 20px); color: var(--muted); max-width: 760px; margin: 0 auto 34px; }
+  .lede strong { color: var(--text); font-weight: 600; }
+  .cta { display: flex; flex-wrap: wrap; justify-content: center; gap: 12px; align-items: center; }
+  .install {
+    display: inline-flex; align-items: center; gap: 12px;
+    font: 15px var(--mono); background: var(--panel); border: 1px solid var(--line);
+    border-radius: 10px; padding: 11px 12px 11px 16px; color: var(--text);
+  }
+  .install .p { color: var(--teal); user-select: none; }
+  .copy { font: 13px/1 -apple-system, sans-serif; color: var(--muted); background: var(--chip); border: 1px solid var(--line);
+          border-radius: 7px; padding: 7px 10px; cursor: pointer; }
+  .copy:hover { color: var(--text); }
+  .btn { display: inline-flex; align-items: center; gap: 8px; padding: 12px 18px; border-radius: 10px; font-weight: 600; font-size: 15px; }
+  .btn:hover { text-decoration: none; }
+  .btn.primary { background: var(--text); color: var(--on-text); }
+  .btn.primary:hover { background: var(--btn-hover); }
+  .btn.ghost { color: var(--text); border: 1px solid var(--line); }
+  .btn.ghost:hover { border-color: var(--line-strong); }
+  .meta { margin-top: 18px; font-size: 13.5px; color: var(--muted); }
+  .meta span + span::before { content: "·"; margin: 0 10px; color: var(--sep); }
+
+  .shot { margin: 40px auto 0; }
+  .shot img { display: block; width: 100%; height: auto; }
+
+  /* sections */
+  section.wrap { padding-top: 96px; }
+  .eyebrow { font: 600 12.5px/1 var(--mono); letter-spacing: .12em; text-transform: uppercase; color: var(--teal); }
+  h2 { font-size: clamp(28px, 4vw, 40px); letter-spacing: -.02em; line-height: 1.15; margin: 14px 0 14px; font-weight: 720; }
+  .sub { color: var(--muted); font-size: 18px; max-width: 720px; margin: 0 0 40px; }
+  .badge { display: inline-block; vertical-align: middle; font: 600 11px/1 var(--mono); letter-spacing: .08em; text-transform: uppercase;
+           color: var(--violet); border: 1px solid rgba(167,139,250,.4); border-radius: 999px; padding: 5px 9px; margin-left: 10px; position: relative; top: -4px; }
+
+  /* factory pipeline */
+  .pipeline { display: grid; grid-template-columns: repeat(7, 1fr); gap: 0; margin: 8px 0 40px; counter-reset: s; }
+  .stage { position: relative; padding: 18px 12px 16px; text-align: center; }
+  .stage::after { content: ""; position: absolute; top: 37px; left: calc(50% + 22px); right: calc(-50% + 22px); height: 2px; background: var(--line); }
+  .stage:last-child::after { display: none; }
+  .dot { width: 40px; height: 40px; margin: 0 auto 12px; border-radius: 50%; display: grid; place-items: center;
+         background: var(--panel); border: 1px solid var(--line); font: 600 14px var(--mono); color: var(--muted); }
+  .stage:nth-child(1) .dot { color: var(--blue); border-color: rgba(96,165,250,.5); }
+  .stage:nth-child(2) .dot, .stage:nth-child(3) .dot { color: #8b9cf8; border-color: rgba(139,156,248,.5); }
+  .stage:nth-child(4) .dot { color: var(--violet); border-color: rgba(167,139,250,.55); }
+  .stage:nth-child(5) .dot, .stage:nth-child(6) .dot { color: #6fb0e8; border-color: rgba(111,176,232,.5); }
+  .stage:nth-child(7) .dot { color: #fff; background: var(--teal); border-color: var(--teal); }
+  .stage b { display: block; font-size: 14.5px; font-weight: 620; }
+  .stage small { display: block; color: var(--muted); font-size: 12.5px; line-height: 1.45; margin-top: 4px; }
+  @media (max-width: 860px) {
+    .pipeline { grid-template-columns: 1fr; }
+    .stage { display: grid; grid-template-columns: 40px 1fr; gap: 0 16px; text-align: left; padding: 10px 0; }
+    .stage .dot { margin: 0; grid-row: span 2; }
+    .stage::after { top: 52px; bottom: -12px; left: 19px; right: auto; width: 2px; height: auto; }
+  }
+
+  .grid { display: grid; gap: 16px; grid-template-columns: repeat(auto-fill, minmax(300px, 1fr)); }
+  .grid.four { grid-template-columns: repeat(4, 1fr); }
+  @media (max-width: 1000px) { .grid.four { grid-template-columns: 1fr 1fr; } }
+  @media (max-width: 560px) { .grid.four { grid-template-columns: 1fr; } }
+  .card { background: linear-gradient(180deg, var(--panel), var(--bg-2)); border: 1px solid var(--line); border-radius: var(--radius); padding: 22px 22px 20px; }
+  .card h3 { margin: 0 0 6px; font-size: 16.5px; font-weight: 640; }
+  .card p { margin: 0; color: var(--muted); font-size: 15px; }
+  .card kbd { font: 12.5px var(--mono); background: var(--chip); border: 1px solid var(--line); border-radius: 5px; padding: 1px 6px; color: var(--text); }
+
+  .shots { display: grid; gap: 20px; grid-template-columns: 1fr 1fr; }
+  .shots figure { margin: 0; }
+  .shots .shot { margin: 0; }
+  .shots figcaption { color: var(--muted); font-size: 14px; margin-top: 4px; text-align: center; }
+  @media (max-width: 760px) { .shots { grid-template-columns: 1fr; } }
+
+  /* compare table */
+  .tablewrap { overflow-x: auto; border: 1px solid var(--line); border-radius: var(--radius); }
+  table { width: 100%; border-collapse: collapse; font-size: 15px; min-width: 720px; }
+  th, td { text-align: left; padding: 14px 18px; border-bottom: 1px solid var(--line); vertical-align: top; }
+  tr:last-child td { border-bottom: 0; }
+  thead th { font-size: 13px; text-transform: uppercase; letter-spacing: .06em; color: var(--muted); background: var(--bg-2); font-weight: 600; }
+  thead th.us { color: var(--text); }
+  tbody th { font-weight: 560; color: var(--text); width: 26%; }
+  td { color: var(--muted); }
+  td.us { color: var(--text); background: rgba(96,165,250,.05); }
+  td.us strong { color: var(--green); font-weight: 600; }
+  .note { color: var(--muted); font-size: 14px; margin-top: 16px; max-width: 820px; }
+
+  /* faq */
+  details { border-bottom: 1px solid var(--line); padding: 18px 0; }
+  details:first-of-type { border-top: 1px solid var(--line); }
+  summary { cursor: pointer; font-weight: 600; font-size: 17px; list-style: none; display: flex; justify-content: space-between; gap: 16px; }
+  summary::-webkit-details-marker { display: none; }
+  summary::after { content: "+"; color: var(--muted); font-weight: 400; font-size: 22px; line-height: 1; }
+  details[open] summary::after { content: "−"; }
+  details p { color: var(--muted); margin: 10px 0 0; max-width: 820px; }
+
+  /* closing */
+  .closing { text-align: center; padding: 110px 0 96px; }
+  .closing h2 { margin-top: 0; }
+  footer { border-top: 1px solid var(--line); padding: 28px 0 40px; color: var(--muted); font-size: 14px; }
+  footer .wrap { display: flex; flex-wrap: wrap; gap: 12px 24px; align-items: center; }
+  footer .right { margin-left: auto; display: flex; flex-wrap: wrap; gap: 20px; }
+  footer a { color: var(--muted); }
+  footer a:hover { color: var(--text); }
+  @media (prefers-color-scheme: light) {
+    :root {
+      --bg: #f7f8fb;
+      --bg-2: #eef1f6;
+      --panel: #ffffff;
+      --line: #dfe3ec;
+      --text: #111827;
+      --muted: #566074;
+      --blue: #2563eb;
+      --violet: #7c3aed;
+      --teal: #0891b2;
+      --green: #15803d;
+      --nav-bg: rgba(247,248,251,.8);
+      --chip: #eef1f6;
+      --on-text: #ffffff;
+      --btn-hover: #000;
+      --line-strong: #b9c1d1;
+      --sep: #a3abbb;
+      --glow: rgba(124,58,237,.12);
+      --shadow: rgba(37,99,235,.25);
+    }
+    .card { background: var(--panel); box-shadow: 0 1px 2px rgba(17,24,39,.04); }
+    .stage:nth-child(2) .dot, .stage:nth-child(3) .dot { color: #4f46e5; }
+    .stage:nth-child(5) .dot, .stage:nth-child(6) .dot { color: #2563eb; }
+  }
+</style>
+</head>
+<body>
+
+<nav>
+  <div class="wrap">
+    <a class="brand" href="#top"><img src="img/icon-256.png" alt="" width="28" height="28">openOrchestra</a>
+    <div class="links">
+      <a href="#factory">Factory</a>
+      <a href="#features">Features</a>
+      <a href="#compare">Compare</a>
+      <a href="#faq">FAQ</a>
+      <a class="gh" href="https://github.com/omarpr/openorchestra">GitHub</a>
+    </div>
+  </div>
+</nav>
+
+<main id="top">
+  <header class="hero wrap">
+    <img class="icon" src="img/icon-256.png" alt="openOrchestra app icon" width="96" height="96">
+    <h1>Run coding agents in parallel.<br><span class="g">Ship reviewed pull requests.</span></h1>
+    <p class="lede">openOrchestra is a native, local-only <strong>agentic development environment</strong> for Claude Code, Codex, OpenCode, pi and more. Run agents side by side in their own Git worktrees, review their work in an embedded Zed editor, or hand a request to the <strong>software factory</strong> and get back a verified draft pull request.</p>
+    <div class="cta">
+      <div class="install"><span class="p">$</span><span id="cmd">brew install --cask omarpr/tap/openorchestra</span><button class="copy" type="button" data-copy="brew install --cask omarpr/tap/openorchestra">Copy</button></div>
+      <a class="btn primary" href="https://github.com/omarpr/openorchestra/releases/latest">Download for macOS</a>
+      <a class="btn ghost" href="https://github.com/omarpr/openorchestra">View on GitHub</a>
+    </div>
+    <p class="meta"><span>Free and open source (GPL-3.0)</span><span>macOS 12+, Apple Silicon and Intel</span><span>Windows beta</span><span>No account, no telemetry</span></p>
+
+    <div class="shot">
+      <img src="img/running-agent.webp" width="1800" height="1076" alt="openOrchestra running a pi agent in a Git worktree, with the task sidebar on the left and the changed files in the Git panel on the right">
+    </div>
+  </header>
+
+  <section id="factory" class="wrap">
+    <div class="eyebrow">Software factory</div>
+    <h2>From a request to a draft PR you can trust <span class="badge">Preview</span></h2>
+    <p class="sub">Running agents in parallel is table stakes. The factory carries the whole job: it plans, builds, gets a second agent to review the work, checks the change in your running app, and opens the PR with the evidence attached.</p>
+
+    <div class="pipeline">
+      <div class="stage"><div class="dot">1</div><b>Triage</b><small>Read the request and decide the route</small></div>
+      <div class="stage"><div class="dot">2</div><b>Spec</b><small>Write the plan, with open questions for you</small></div>
+      <div class="stage"><div class="dot">3</div><b>Build</b><small>Implement it in a fresh worktree</small></div>
+      <div class="stage"><div class="dot">4</div><b>Review</b><small>A second agent reviews the change</small></div>
+      <div class="stage"><div class="dot">5</div><b>Verify</b><small>Test it in the running app and take screenshots</small></div>
+      <div class="stage"><div class="dot">6</div><b>Draft PR</b><small>Proof attached, with a merge-risk rating</small></div>
+      <div class="stage"><div class="dot">✓</div><b>CI green</b><small>Watches checks until they pass</small></div>
+    </div>
+
+    <div class="grid four">
+      <div class="card"><h3>You choose the checkpoints</h3><p>Pick which stages wait for your approval. High-risk or unproven PRs stay drafts until you decide.</p></div>
+      <div class="card"><h3>Big ideas become stacked PRs</h3><p>A plan stage splits large work into a stack of small pull requests, built one after another.</p></div>
+      <div class="card"><h3>Runs overnight</h3><p>Unattended workflows wait out usage limits, let agents resolve rebase conflicts, and leave you a morning summary.</p></div>
+      <div class="card"><h3>Workflows you can edit</h3><p>Set the agent, model and effort for each stage. Duplicate a built-in workflow and change its stages, routes and prompts.</p></div>
+    </div>
+  </section>
+
+  <section id="features" class="wrap">
+    <div class="eyebrow">The workspace</div>
+    <h2>Everything you need to run agents and review their work</h2>
+    <p class="sub">One native window for your agents, their branches and a real IDE, so you never lose track of which worktree you're in.</p>
+    <div class="grid">
+      <div class="card"><h3>Parallel tasks in Git worktrees</h3><p>Press <kbd>⌘N</kbd> to start a task on its own branch and worktree. Setup and teardown hooks prepare each one.</p></div>
+      <div class="card"><h3>Bring any agent</h3><p>Claude Code, Codex, OpenCode, pi, Kimi, Grok or a custom CLI, each with your own login.</p></div>
+      <div class="card"><h3>Embedded Zed editor</h3><p>Zed's own editor with language servers, go to definition, <kbd>⌘P</kbd> quick open and project search. No jumping to another IDE.</p></div>
+      <div class="card"><h3>Diff review built for agents</h3><p>Split or unified diffs, any comparison base, reviewed checkboxes and line comments you can hand back to the agent.</p></div>
+      <div class="card"><h3>Agents keep running</h3><p>Every tab runs in tmux, so agents keep working when you quit or the app crashes. Reopen and they reattach.</p></div>
+      <div class="card"><h3>Multi-repo tasks</h3><p>One specialist agent per repo and a coordinator that delegates to them over a local A2A broker.</p></div>
+      <div class="card"><h3>AI review overview</h3><p>Generate a review of the branch with Codex, Claude Code, pi or Grok, and follow its links straight into the code.</p></div>
+      <div class="card"><h3>PRs, CI and notifications</h3><p>The sidebar tracks agent activity, Git changes, pull requests and CI. Native notifications take you to agents that need you.</p></div>
+      <div class="card"><h3>Phone and tablet access</h3><p>Follow and reply to agents from your phone on your local network. No cloud relay.</p></div>
+    </div>
+
+    <div class="shots" style="margin-top:40px">
+      <figure>
+        <div class="shot"><img src="img/inside-editor.webp" width="1800" height="1076" loading="lazy" alt="The embedded Zed editor with Rust syntax highlighting, Git gutter markers and the file explorer"></div>
+        <figcaption>Zed's editor, inside the same window as your agents.</figcaption>
+      </figure>
+      <figure>
+        <div class="shot"><img src="img/embedded-diff.webp" width="1800" height="1076" loading="lazy" alt="The Review panel with changed files and a diff with word-level highlights"></div>
+        <figcaption>Review every change before it ships.</figcaption>
+      </figure>
+    </div>
+  </section>
+
+  <section id="compare" class="wrap">
+    <div class="eyebrow">Compare</div>
+    <h2>openOrchestra vs Conductor and Claude Squad</h2>
+    <p class="sub">Many tools run coding agents in parallel worktrees. openOrchestra also takes work from a request to a verified pull request, and gives you a real editor to review it in.</p>
+    <div class="tablewrap">
+      <table>
+        <thead><tr><th></th><th class="us">openOrchestra</th><th>Conductor</th><th>Claude Squad</th></tr></thead>
+        <tbody>
+          <tr><th>Form</th><td class="us">Native desktop app (Rust + GPUI)</td><td>Mac app</td><td>Terminal UI (Go)</td></tr>
+          <tr><th>Request → spec → build → agent review → in-app check → draft PR</th><td class="us"><strong>Yes</strong>, the software factory</td><td>Not documented (Routines run a saved prompt from a webhook)</td><td>No</td></tr>
+          <tr><th>Editing in the app</th><td class="us"><strong>Embedded Zed</strong>, with language servers and project search</td><td>Diff viewer; open the workspace in your IDE</td><td>Diff tab</td></tr>
+          <tr><th>Agents keep running after you quit</th><td class="us">Yes (tmux; a bundled session host on Windows)</td><td>Not documented</td><td>Yes, through tmux</td></tr>
+          <tr><th>One task across several repos, with a coordinator agent</th><td class="us">Yes, over a local A2A broker</td><td>Not documented</td><td>Not documented</td></tr>
+          <tr><th>Telemetry</th><td class="us"><strong>None</strong></td><td>Usage analytics and crash logs</td><td>Not documented</td></tr>
+          <tr><th>License</th><td class="us">GPL-3.0-or-later</td><td>Proprietary</td><td>AGPL-3.0</td></tr>
+          <tr><th>Platforms</th><td class="us">macOS, Windows (beta)</td><td>macOS</td><td>Not stated; needs tmux</td></tr>
+        </tbody>
+      </table>
+    </div>
+    <p class="note">Checked against each project's own docs and README on 30 November 2026. "Not documented" means we couldn't find it in their docs, not that it's missing. Claude Squad is a good fit if you'd rather stay in the terminal, and Conductor offers cloud workspaces for teams, which openOrchestra doesn't.</p>
+  </section>
+
+  <section id="faq" class="wrap">
+    <div class="eyebrow">FAQ</div>
+    <h2>Questions</h2>
+    <details><summary>Is openOrchestra free?</summary><p>Yes. openOrchestra is free and open source under GPL-3.0-or-later. You bring your own agent CLIs and their subscriptions or API keys.</p></details>
+    <details><summary>Which coding agents does it support?</summary><p>Claude Code, Codex, OpenCode, pi, Kimi and Grok, plus any custom command-line agent. Each one runs as the vendor's own CLI with your own login.</p></details>
+    <details><summary>Does it send my code anywhere?</summary><p>No. There's no openOrchestra account, no cloud service and no telemetry. Your agents talk to their own providers, exactly as they would in a terminal.</p></details>
+    <details><summary>Is openOrchestra the same as Open Orchestrator?</summary><p>No. Open Orchestrator is a separate, unrelated Python CLI. openOrchestra is a native desktop app built in Rust.</p></details>
+    <details><summary>Does it run on Windows or Linux?</summary><p>macOS 12 or later is fully supported. Windows 10/11 is in beta and is <a href="https://github.com/omarpr/openorchestra#windows-beta">built from source</a> for now. Linux isn't supported yet.</p></details>
+    <details><summary>What do I need to install?</summary><p>Git, tmux (Homebrew installs it with the app) and the agent CLI you want to use. Install and sign in to <code>gh</code> to see pull request and CI status.</p></details>
+  </section>
+
+  <section class="closing wrap">
+    <h2>Try it in one command</h2>
+    <p class="sub" style="margin:0 auto 30px">Signed and notarized universal build for Apple Silicon and Intel.</p>
+    <div class="cta">
+      <div class="install"><span class="p">$</span><span>brew install --cask omarpr/tap/openorchestra</span><button class="copy" type="button" data-copy="brew install --cask omarpr/tap/openorchestra">Copy</button></div>
+      <a class="btn primary" href="https://github.com/omarpr/openorchestra/releases/latest">Download the DMG</a>
+    </div>
+  </section>
+</main>
+
+<footer>
+  <div class="wrap">
+    <a class="brand" href="#top" style="font-size:15px"><img src="img/icon-256.png" alt="" width="22" height="22" style="width:22px;height:22px">openOrchestra</a>
+    <div class="right">
+      <a href="https://github.com/omarpr/openorchestra">GitHub</a>
+      <a href="https://github.com/omarpr/openorchestra/blob/master/CHANGELOG.md">Changelog</a>
+      <a href="https://join.slack.com/t/openorchestra-group/shared_invite/zt-4h5n9li83-bbPit9xyTUvizQt7wh9bgQ">Slack</a>
+      <a href="https://github.com/omarpr/openorchestra/issues">Issues</a>
+      <a href="https://github.com/omarpr/openorchestra/blob/master/SECURITY.md">Security</a>
+      <a href="https://github.com/omarpr/openorchestra/blob/master/LICENSE">GPL-3.0-or-later</a>
+    </div>
+  </div>
+</footer>
+
+<script>
+  document.querySelectorAll('.copy').forEach(function (b) {
+    b.addEventListener('click', function () {
+      navigator.clipboard.writeText(b.dataset.copy).then(function () {
+        b.textContent = 'Copied';
+        setTimeout(function () { b.textContent = 'Copy'; }, 1500);
+      });
+    });
+  });
+</script>
+</body>
+</html>

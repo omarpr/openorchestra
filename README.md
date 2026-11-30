@@ -12,6 +12,8 @@
 
 <p align="center"><b>A native, local-only agentic development environment (ADE) for running Claude Code, Codex and other coding agents in parallel, with a software factory that turns a request into a reviewed draft pull request.</b></p>
 
+<p align="center"><a href="https://omarpr.github.io/openorchestra/">Website</a> · <a href="https://github.com/omarpr/openorchestra/releases/latest">Download</a> · <a href="#openorchestra-vs-conductor-and-claude-squad">Compare</a></p>
+
 openOrchestra is a native macOS app, with Windows in beta. Give its **software
 factory** a request and it takes it through spec, implementation, review by a
 second agent and a check of the change in your running app. You get back a
