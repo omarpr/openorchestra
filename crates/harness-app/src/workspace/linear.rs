@@ -23,6 +23,22 @@ const CREDENTIALS_USER: &str = "mcp-oauth";
 /// How long one call to Linear may take.
 const CALL_TIMEOUT: Duration = Duration::from_secs(30);
 
+/// How long sign-in waits for the browser to come back.
+const SIGN_IN_WAIT: Duration = Duration::from_secs(5 * 60);
+
+/// `work`, unless `deadline` comes first: then an error saying `what`.
+pub(crate) async fn before<T>(
+    work: impl std::future::Future<Output = anyhow::Result<T>>,
+    deadline: impl std::future::Future<Output = ()>,
+    what: &str,
+) -> anyhow::Result<T> {
+    futures::pin_mut!(work, deadline);
+    match futures::future::select(work, deadline).await {
+        futures::future::Either::Left((result, _)) => result,
+        futures::future::Either::Right(((), _)) => Err(anyhow::anyhow!("{what}")),
+    }
+}
+
 /// How many tickets the picker lists at most.
 const LIST_LIMIT: u32 = 25;
 
@@ -246,7 +262,13 @@ pub(crate) async fn sign_in(cx: &mut AsyncApp) -> anyhow::Result<()> {
         &state,
     );
     cx.update(|cx| cx.open_url(auth_url.as_str()));
-    let callback = callback.await.context("Linear's answer could not be read")?;
+    let deadline = cx.background_executor().timer(SIGN_IN_WAIT);
+    let callback = before(
+        async { callback.await.context("Linear's answer could not be read") },
+        deadline,
+        "the Linear sign-in page wasn't finished within 5 minutes; try again",
+    )
+    .await?;
     if callback.state != state {
         anyhow::bail!("Linear's answer was not for this sign-in");
     }
@@ -825,5 +847,14 @@ mod tests {
         let mut old = serde_json::to_value(&run).unwrap();
         old.as_object_mut().unwrap().remove("linear_posted");
         assert!(serde_json::from_value::<::factory::Run>(old).unwrap().linear_posted.is_empty());
+    }
+
+    #[test]
+    fn an_unfinished_sign_in_gives_up() {
+        use futures::future::{pending, ready};
+        let gave_up = futures::executor::block_on(before(pending::<anyhow::Result<u8>>(), ready(()), "gave up"));
+        assert_eq!(gave_up.unwrap_err().to_string(), "gave up");
+        let done = futures::executor::block_on(before(ready(anyhow::Ok(7u8)), pending::<()>(), "gave up"));
+        assert_eq!(done.unwrap(), 7);
     }
 }
