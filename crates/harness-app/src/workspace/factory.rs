@@ -166,10 +166,15 @@ struct LiveRun {
     resend: Option<Resend>,
     /// The skills the latest verify attempt was handed, set at its launch
     /// ([`prepare_verify_launch`]). Not persisted: after a restart it is
-    /// `None`, and its source is worked out again when it is needed.
-    // Read once the verify stage's result is applied (milestone 5 task 4).
-    #[allow(dead_code)]
+    /// `None`, and its source is worked out again when it is needed
+    /// ([`rebuilt_source`]).
     skills: Option<::factory::PreparedSkills>,
+    /// What keeping the skill changed after the verify attempt at this
+    /// index finished ([`after_verify`]). Not persisted: the gotchas added
+    /// are also saved on the attempt's outputs ([`record_after_verify`]).
+    // Read by the verify stage's record (milestone 5 task 5).
+    #[allow(dead_code)]
+    skill_change: Option<(usize, ::factory::SkillChange)>,
 }
 
 /// What this session has done towards continuing a run that waits out a
@@ -425,6 +430,7 @@ fn adopt_run(
         limit: LimitWait::default(),
         resend: None,
         skills: None,
+        skill_change: None,
     };
     (live, interrupted)
 }
@@ -454,6 +460,7 @@ fn item_live(parent: &LiveRun, run: Run, lease: std::fs::File) -> LiveRun {
         limit: LimitWait::default(),
         resend: None,
         skills: None,
+        skill_change: None,
     }
 }
 
@@ -507,6 +514,104 @@ fn verify_skills_input(prepared: &::factory::PreparedSkills, port: u16) -> Strin
         prepared.verify.display(),
         prepared.merge_risk.display()
     )
+}
+
+/// Whether the result just applied to attempt `index` of `run` finished
+/// `bp`'s verify stage Done (a result sent back for a correction did
+/// not): the step it took then waits for [`after_verify`].
+fn verify_finished(run: &Run, bp: &Blueprint, index: usize) -> bool {
+    run.attempts.get(index).is_some_and(|a| {
+        bp.verify_stage() == Some(a.stage.as_str())
+            && matches!(a.result, Some(::factory::StageResult::Done { .. }))
+    })
+}
+
+/// Where a finished verify attempt's skill is kept ([`::factory::save_after_verify`]):
+/// the store, the repo's key, and the source its launch handed it, when
+/// this session launched it.
+#[derive(Debug, Clone)]
+struct SkillSave {
+    store: PathBuf,
+    key: String,
+    source: Option<::factory::SkillSource>,
+}
+
+/// What [`after_verify`] found once a verify attempt finished Done.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+struct AfterVerify {
+    /// The branch's change verified ([`change_id`]); `None` when it could
+    /// not be read, which the handoff counts as changed.
+    change: Option<String>,
+    skill: ::factory::SkillChange,
+}
+
+/// The source of the verification skill a verify attempt in `cwd` was
+/// handed, worked out again when this session did not launch it (after a
+/// restart): the repo's own, else the kept one, else the draft.
+fn rebuilt_source(cwd: &Path, store: &Path, key: &str) -> ::factory::SkillSource {
+    if let Some(path) = ::factory::repo_skill(cwd) {
+        ::factory::SkillSource::Repo(path)
+    } else if ::factory::kept_skill(store, key).is_some() {
+        ::factory::SkillSource::Kept
+    } else {
+        ::factory::SkillSource::Draft
+    }
+}
+
+/// Off the UI thread, once a verify attempt in `cwd` finished Done: read
+/// the branch's change on `base` ([`branch_change`]) with `runner`, and
+/// keep what the attempt learned about the skill (`save`, with whether the
+/// app `works` and its `gotchas`). Neither failing stops the run: an
+/// unread change counts as changed at the handoff, and a skill not saved
+/// is only logged.
+fn after_verify<R: worktrees::CommandRunner + Clone>(
+    runner: &R,
+    cwd: &Path,
+    base: Option<&str>,
+    save: Option<&SkillSave>,
+    works: bool,
+    gotchas: &[String],
+) -> AfterVerify {
+    let change = branch_change(runner, cwd, base)
+        .inspect_err(|e| log::warn!("factory: could not read the verified change: {e}"))
+        .ok();
+    let skill = save
+        .and_then(|save| {
+            let source = save
+                .source
+                .clone()
+                .unwrap_or_else(|| rebuilt_source(cwd, &save.store, &save.key));
+            ::factory::save_after_verify(cwd, &save.store, &save.key, &source, works, gotchas)
+                .inspect_err(|e| log::warn!("factory: could not keep the verification skill: {e}"))
+                .ok()
+        })
+        .unwrap_or_default();
+    AfterVerify { change, skill }
+}
+
+/// Record on verify attempt `index` of `run` what [`after_verify`] found:
+/// the change it verified, and under its outputs' `gotchas_added` the
+/// gotchas added to the kept skill (the app's key: it replaces any the
+/// agent wrote there), so its record shows them after a restart.
+fn record_after_verify(run: &mut Run, index: usize, done: &AfterVerify) {
+    let Some(attempt) = run.attempts.get_mut(index) else {
+        return;
+    };
+    let Some(::factory::StageResult::Done { outputs, .. }) = &mut attempt.result else {
+        return;
+    };
+    outputs.insert(
+        "gotchas_added".to_string(),
+        serde_json::json!(done.skill.gotchas_added),
+    );
+    attempt.verified_change = done.change.clone();
+}
+
+/// Whether the step `run` took when its verify attempt finished may go
+/// ahead once [`after_verify`] returns: it has the `attempts` and `state`
+/// it had then (no Stop, Retry or other move meanwhile).
+fn verify_step_due(run: &Run, attempts: usize, state: &RunState) -> bool {
+    run.attempts.len() == attempts && run.state == *state
 }
 
 /// A port nothing listens on now: bound on 127.0.0.1 and let go. Another
@@ -3917,6 +4022,81 @@ fn head_commit(runner: &impl worktrees::CommandRunner, cwd: &Path) -> Result<Str
     Ok(commit)
 }
 
+/// The change `cwd`'s branch makes on `base`: an id of
+/// `git diff <merge-base HEAD base> HEAD`, so a rebase onto a moved base
+/// that leaves the change as it was keeps its id, and any commit that
+/// changes what the branch does gives a new one. `git patch-id --stable`
+/// reads its diff from stdin, which the runner can't give, so the id is
+/// its equivalent made here: the diff with no context lines (`-U0`), binary
+/// files in full, every `index` line left out and each hunk header cut to
+/// `@@` (its line numbers move with the base), hashed with 64-bit FNV-1a,
+/// which is the same on every build and platform (the id is saved with
+/// the run). Read with `runner`.
+pub(crate) fn change_id(
+    runner: &impl worktrees::CommandRunner,
+    cwd: &Path,
+    base: &str,
+) -> Result<String, String> {
+    let git = |what: &str, args: &[&str]| -> Result<String, String> {
+        let out = runner.run(Some(cwd), "git", args).map_err(|e| e.to_string())?;
+        if out.status != Some(0) {
+            return Err(format!("git {what} failed: {}", out.stderr.trim()));
+        }
+        Ok(out.stdout)
+    };
+    let fork = git("merge-base", &["merge-base", "HEAD", base])?.trim().to_string();
+    if fork.is_empty() {
+        return Err(format!("git merge-base found nothing in common with {base}"));
+    }
+    let diff = git(
+        "diff",
+        &[
+            "-c",
+            "core.quotePath=false",
+            "diff",
+            "--no-color",
+            "--no-ext-diff",
+            "--no-textconv",
+            "--no-renames",
+            "--binary",
+            "-U0",
+            &fork,
+            "HEAD",
+            "--",
+        ],
+    )?;
+    Ok(change_hash(&diff))
+}
+
+/// [`change_id`]'s hash of `diff`.
+fn change_hash(diff: &str) -> String {
+    let hash = diff
+        .lines()
+        .filter(|l| !l.starts_with("index "))
+        .map(|l| if l.starts_with("@@") { "@@" } else { l })
+        .flat_map(|l| l.bytes().chain(std::iter::once(b'\n')))
+        .fold(0xcbf2_9ce4_8422_2325_u64, |hash, b| {
+            (hash ^ u64::from(b)).wrapping_mul(0x0000_0100_0000_01b3)
+        });
+    format!("{hash:016x}")
+}
+
+/// [`change_id`] on `run_base` (an item's base branch), else on the
+/// repo's default branch at its remote ([`default_base`]).
+fn branch_change<R: worktrees::CommandRunner + Clone>(
+    runner: &R,
+    cwd: &Path,
+    run_base: Option<&str>,
+) -> Result<String, String> {
+    let base = match run_base {
+        Some(base) => base.to_string(),
+        None => default_base(&GitWorktrees::new(runner.clone()), cwd)
+            .map(|(_, base)| base)
+            .ok_or_else(|| "the repository has no remote to compare with".to_string())?,
+    };
+    change_id(runner, cwd, &base)
+}
+
 /// For a CI watch: the commit at `cwd`'s HEAD, after pushing it to
 /// `branch` on the default remote (a no-op when the remote is current).
 /// `net` reports the deadline `runner` killed the push at, if it did.
@@ -4091,6 +4271,14 @@ pub(crate) enum DeliverPlan {
     LeaveDraft { url: String, note: &'static str },
     /// No PR yet: push and open a draft (Request to PR's handoff).
     OpenDraft,
+    /// The branch's change is not the one verify saw its UI change on
+    /// (commits landed since, or either could not be read): verify again
+    /// ([`::factory::Run::reverify`]). Only with an `open_pr` stage's PR,
+    /// so never in Request to PR.
+    Reverify,
+    /// Leave the PR a draft and hold the run for the owner, for `reason`
+    /// (one of the `HOLD_` reasons).
+    Hold { url: String, reason: &'static str },
 }
 
 /// The note (and output) of a `deliver` that left the PR a draft.
@@ -4101,6 +4289,9 @@ const LEFT_REVIEW_FAILED: &str = "left the PR as a draft: the review did not pas
 const LEFT_NEW_COMMITS: &str = "left the PR as a draft: new commits since CI passed";
 /// The same, when the branch's commit could not be read.
 const LEFT_UNREAD_HEAD: &str = "left the PR as a draft: could not read the branch's commit";
+/// The same, when the latest verify found the UI change broken (an agent
+/// routed past the fix loop): a broken app is not a hold.
+const LEFT_BROKEN: &str = "left the PR as a draft: verify found the change broken";
 
 /// What an app stage records about the PR it left or opened: its `pr_url`
 /// and whether it is `ready` for review or still a `draft`.
@@ -4212,8 +4403,16 @@ fn review_passed(run: &Run) -> bool {
 /// What `run`'s `deliver` stage does: nothing to open, mark the open PR
 /// ready (only after a passed review, if there was one, and a green watch
 /// on `head`, the worktree's commit now: `None` when it could not be
-/// read), leave it a draft, or open a draft.
-pub(crate) fn deliver_plan(run: &Run, bp: &Blueprint, head: Option<&str>) -> DeliverPlan {
+/// read; then the hold rule, [`hold_plan`], with `change`, the branch's
+/// change id now: [`change_id`]), verify again, hold the run, leave it a
+/// draft, or open a draft. A stacked item CI could not run on is left a
+/// draft, or held when the hold rule (without re-verifying) says so.
+pub(crate) fn deliver_plan(
+    run: &Run,
+    bp: &Blueprint,
+    head: Option<&str>,
+    change: Option<&str>,
+) -> DeliverPlan {
     if pr_request(run, "").is_none() {
         return DeliverPlan::NoPr;
     }
@@ -4226,20 +4425,145 @@ pub(crate) fn deliver_plan(run: &Run, bp: &Blueprint, head: Option<&str>) -> Del
             note: LEFT_REVIEW_FAILED,
         };
     }
-    // Green only because CI could not run on the stacked PR: never ready.
+    // Green only because CI could not run on the stacked PR: never ready,
+    // but a risky or unproven item is flagged too (with no CI, nothing
+    // re-verifies it).
     if watch_no_ci_stacked(run, bp) {
-        return DeliverPlan::LeaveDraft {
+        return hold_plan(run, bp, &url, change, false).unwrap_or(DeliverPlan::LeaveDraft {
             url,
             note: NO_CI_STACKED_NOTE,
-        };
+        });
     }
+    // The hold rule only once CI passed on the branch's commit.
     let note = match (last_green_commit(run, bp), head) {
         (None, _) => LEFT_A_DRAFT,
         (Some(_), None) => LEFT_UNREAD_HEAD,
-        (Some(Some(green)), Some(head)) if green == head => return DeliverPlan::MarkReady(url),
+        (Some(Some(green)), Some(head)) if green == head => {
+            return hold_plan(run, bp, &url, change, true).unwrap_or(DeliverPlan::MarkReady(url));
+        }
         (Some(_), Some(_)) => LEFT_NEW_COMMITS,
     };
     DeliverPlan::LeaveDraft { url, note }
+}
+
+/// Verify `run` again from its handoff ([`::factory::Run::reverify`]), or
+/// when it can't (verify at its round cap, or too few attempts left for
+/// the lap), the reason to hold it: [`::factory::HOLD_CHANGED`].
+fn reverify_or_hold(run: &mut Run, bp: &Blueprint, now: &str) -> Result<Step, &'static str> {
+    run.reverify(bp, now).ok_or(::factory::HOLD_CHANGED)
+}
+
+/// Hold `run` at its handoff for `reason` ([`::factory::Run::hold`]), the
+/// handoff attempt first recording the PR `url` it left a draft (as any
+/// handoff that leaves one does) and the reason as its note, so neither
+/// is lost.
+fn hold_at_handoff(run: &mut Run, url: &str, reason: &str, now: &str) -> Step {
+    let running = matches!(run.state, RunState::Running { .. });
+    if let Some(cur) = run.current_mut().filter(|_| running)
+        && cur.result.is_none()
+    {
+        let mut outputs = pr_outputs(Some(url).filter(|u| !u.is_empty()), false);
+        outputs.insert("note".to_string(), serde_json::json!(reason));
+        cur.result = Some(::factory::StageResult::Done {
+            next: Some(::factory::END.to_string()),
+            outputs,
+        });
+    }
+    run.hold(reason, now)
+}
+
+/// The latest Done attempt of `bp`'s verify stage in `run`.
+fn latest_verify<'a>(run: &'a Run, bp: &Blueprint) -> Option<&'a ::factory::StageAttempt> {
+    let stage = bp.verify_stage()?;
+    run.attempts
+        .iter()
+        .rev()
+        .filter(|a| a.stage == stage)
+        .find(|a| matches!(a.result, Some(::factory::StageResult::Done { .. })))
+}
+
+/// How many proof files reached the PR: the `attached` count of `run`'s
+/// latest Done `open_pr` attempt (a number, or text holding one); 0 when it
+/// recorded none.
+fn proof_attached(run: &Run, bp: &Blueprint) -> u64 {
+    run.attempts
+        .iter()
+        .rev()
+        .filter(|a| foreman_job_of(bp, &a.stage) == Some(ForemanJob::OpenPr))
+        .find_map(|a| match &a.result {
+            Some(::factory::StageResult::Done { outputs, .. }) => Some(outputs.get("attached").map(|v| {
+                v.as_u64()
+                    .or_else(|| ::factory::value_text(v).trim().parse().ok())
+                    .unwrap_or(0)
+            })),
+            _ => None,
+        })
+        .flatten()
+        .unwrap_or(0)
+}
+
+/// The hold rule at the handoff of `run`'s open PR `url`, for a workflow
+/// with a verify stage (`None`, never holding, for one without): from the
+/// latest verify's outcome (a run that never verified reads as an unclear
+/// one, so it is verified), in this order:
+///
+/// - with `reverify`, a UI change verified on another change than
+///   `change` (the branch's now; `None`, or no change recorded at verify,
+///   counts as changed): [`DeliverPlan::Reverify`];
+/// - a risk that is not low or medium (an unknown one too):
+///   [`::factory::HOLD_RISK_HIGH`];
+/// - for a UI change: an app that could not run
+///   ([`::factory::HOLD_COULD_NOT_RUN`]); a broken one is left a draft,
+///   not held; no proof listed ([`::factory::HOLD_NO_PROOF`]); none of it
+///   attached to the PR ([`::factory::HOLD_NOT_ATTACHED`]).
+///
+/// `None` when nothing holds the PR back.
+fn hold_plan(
+    run: &Run,
+    bp: &Blueprint,
+    url: &str,
+    change: Option<&str>,
+    reverify: bool,
+) -> Option<DeliverPlan> {
+    bp.verify_stage()?;
+    let latest = latest_verify(run, bp);
+    let outcome = match latest.and_then(|a| a.result.as_ref()) {
+        Some(::factory::StageResult::Done { outputs, .. }) => ::factory::verify_outcome(outputs),
+        _ => ::factory::verify_outcome(&BTreeMap::new()),
+    };
+    let verified = latest.and_then(|a| a.verified_change.as_deref());
+    let hold = |reason| {
+        Some(DeliverPlan::Hold {
+            url: url.to_string(),
+            reason,
+        })
+    };
+    if reverify && outcome.ui_change && (change.is_none() || change != verified) {
+        return Some(DeliverPlan::Reverify);
+    }
+    if !matches!(outcome.risk, Some(::factory::Risk::Low | ::factory::Risk::Medium)) {
+        return hold(::factory::HOLD_RISK_HIGH);
+    }
+    if !outcome.ui_change {
+        return None;
+    }
+    match outcome.works {
+        ::factory::Works::CouldNotRun => return hold(::factory::HOLD_COULD_NOT_RUN),
+        ::factory::Works::Broken => {
+            return Some(DeliverPlan::LeaveDraft {
+                url: url.to_string(),
+                note: LEFT_BROKEN,
+            });
+        }
+        ::factory::Works::Works => {}
+    }
+    if outcome.proof.is_empty() {
+        return hold(::factory::HOLD_NO_PROOF);
+    }
+    if proof_attached(run, bp) == 0 {
+        return hold(::factory::HOLD_NOT_ATTACHED);
+    }
+    None
 }
 
 /// Whether `run` is running a `watch_ci` stage of `bp`.
@@ -4423,6 +4747,7 @@ impl HarnessWorkspace {
                 limit: LimitWait::default(),
                 resend: None,
                 skills: None,
+                skill_change: None,
             },
         );
         // New Task starts on this workflow next time.
@@ -4979,6 +5304,100 @@ impl HarnessWorkspace {
         }
         cx.notify();
         self.factory_drain_queue(window, cx);
+    }
+
+    /// Save `run_id` and do `step`, the step the result just applied to its
+    /// attempt `index` took: at once, unless that result finished the
+    /// verify stage Done, whose routing waits for the app's job on it
+    /// ([`Self::factory_after_verify`]), saving the run only then. Should
+    /// the app quit meanwhile, the verify result is read again on reload.
+    fn factory_route_result(
+        &mut self,
+        run_id: &str,
+        index: usize,
+        step: Step,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let verified = self
+            .factory
+            .runs
+            .get(run_id)
+            .is_some_and(|l| verify_finished(&l.run, &l.blueprint, index));
+        if verified {
+            return self.factory_after_verify(run_id, index, step, window, cx);
+        }
+        self.save_factory_run(run_id, cx);
+        self.apply_factory_step(run_id, step, window, cx);
+    }
+
+    /// Verify attempt `index` of `run_id` finished Done, taking `step`: off
+    /// the UI thread, read the change it verified and keep the skill
+    /// ([`after_verify`]); then record both ([`record_after_verify`]), save
+    /// the run and do `step`, unless the run moved meanwhile
+    /// ([`verify_step_due`]).
+    fn factory_after_verify(
+        &mut self,
+        run_id: &str,
+        index: usize,
+        step: Step,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let repo_root = self.factory_repo_root(run_id);
+        let store = skill_store(&self.data_dir);
+        let Some(live) = self.factory.runs.get(run_id) else {
+            return;
+        };
+        let outcome = match live.run.attempts.get(index).and_then(|a| a.result.as_ref()) {
+            Some(::factory::StageResult::Done { outputs, .. }) => ::factory::verify_outcome(outputs),
+            _ => {
+                self.save_factory_run(run_id, cx);
+                return self.apply_factory_step(run_id, step, window, cx);
+            }
+        };
+        let works = outcome.works == ::factory::Works::Works;
+        let gotchas = outcome.gotchas;
+        let save = repo_root.as_deref().map(|root| SkillSave {
+            store,
+            key: ::factory::repo_key(root),
+            source: live.skills.as_ref().map(|s| s.source.clone()),
+        });
+        let cwd = live.cwd.clone();
+        let base = live.run.base.clone();
+        let attempts = live.run.attempts.len();
+        let state = live.run.state.clone();
+        let run_id = run_id.to_string();
+        cx.spawn_in(window, async move |view, cx| {
+            let done = cx
+                .background_spawn(async move {
+                    let link = expect_link(repo_root.as_deref(), &cwd)?;
+                    link.check()?;
+                    let runner = linked(&link);
+                    Ok::<_, String>(after_verify(&runner, &cwd, base.as_deref(), save.as_ref(), works, &gotchas))
+                })
+                .await;
+            view.update_in(cx, |ws, window, cx| {
+                let Some(live) = ws.factory.runs.get_mut(&run_id) else {
+                    return;
+                };
+                let due = verify_step_due(&live.run, attempts, &state);
+                match done {
+                    Ok(done) => {
+                        record_after_verify(&mut live.run, index, &done);
+                        live.skill_change = Some((index, done.skill));
+                        ws.save_factory_run(&run_id, cx);
+                        if due {
+                            ws.apply_factory_step(&run_id, step, window, cx);
+                        }
+                    }
+                    Err(note) if due => ws.fail_factory_run(&run_id, &note, window, cx),
+                    Err(_) => {}
+                }
+            })
+            .ok();
+        })
+        .detach();
     }
 
     /// The runs the queue and the cap see: those this instance drives (holds
@@ -6123,27 +6542,38 @@ impl HarnessWorkspace {
         };
         let cwd = live.cwd.clone();
         let attempts = live.run.attempts.len();
+        // The branch's change is read only where the hold rule can verify
+        // again: a workflow with a verify stage and a PR opened mid-run.
+        let bp = &live.blueprint;
+        let verifies = bp.verify_stage().is_some()
+            && bp.stages.values().any(|s| s.does == Some(ForemanJob::OpenPr));
+        let base = live.run.base.clone();
         let repo_root = self.factory_repo_root(run_id);
         let run_id = run_id.to_string();
         cx.spawn_in(window, async move |view, cx| {
-            // Outer: the worktree's git link; inner: the read itself.
-            let head = cx
+            // Outer: the worktree's git link; inner: the reads themselves.
+            let read = cx
                 .background_spawn(async move {
                     let link = expect_link(repo_root.as_deref(), &cwd)?;
                     link.check()?;
-                    Ok::<_, String>(head_commit(&linked(&link), &cwd))
+                    let runner = linked(&link);
+                    let head = head_commit(&runner, &cwd);
+                    let change = verifies.then(|| branch_change(&runner, &cwd, base.as_deref()));
+                    Ok::<_, String>((head, change))
                 })
                 .await;
             view.update_in(cx, |ws, window, cx| {
                 if ws.factory_on_attempts(&run_id, attempts) {
-                    let head = match head {
-                        Ok(head) => head,
+                    let (head, change) = match read {
+                        Ok(read) => read,
                         Err(note) => return ws.fail_factory_run(&run_id, &note, window, cx),
                     };
                     let head = head
                         .inspect_err(|e| log::warn!("factory deliver: {e}"))
                         .ok();
-                    ws.factory_deliver(&run_id, head.as_deref(), window, cx);
+                    let change = change
+                        .and_then(|c| c.inspect_err(|e| log::warn!("factory deliver: {e}")).ok());
+                    ws.factory_deliver(&run_id, head.as_deref(), change.as_deref(), window, cx);
                 }
             })
             .ok();
@@ -6151,11 +6581,13 @@ impl HarnessWorkspace {
         .detach();
     }
 
-    /// [`Self::run_factory_deliver`] once the worktree's commit `head` is read.
+    /// [`Self::run_factory_deliver`] once the worktree's commit `head` and,
+    /// for a workflow with a verify stage, the branch's `change` are read.
     fn factory_deliver(
         &mut self,
         run_id: &str,
         head: Option<&str>,
+        change: Option<&str>,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
@@ -6163,10 +6595,26 @@ impl HarnessWorkspace {
         let Some(live) = self.factory.runs.get(run_id) else {
             return;
         };
-        let plan = deliver_plan(&live.run, &live.blueprint, head);
+        let plan = deliver_plan(&live.run, &live.blueprint, head, change);
         let no_pr = no_pr_note(&live.run, &task);
         let cwd = live.cwd.clone();
         match plan {
+            DeliverPlan::Reverify => {
+                let url = open_pr_url(&live.run, &live.blueprint).unwrap_or_default();
+                let now = super::now_stamp();
+                let Some(live) = self.factory.runs.get_mut(run_id) else {
+                    return;
+                };
+                match reverify_or_hold(&mut live.run, &live.blueprint, &now) {
+                    Ok(step) => {
+                        self.set_note(format!("‘{task}’: the branch changed after verify; verifying again."));
+                        self.save_factory_run(run_id, cx);
+                        self.apply_factory_step(run_id, step, window, cx);
+                    }
+                    Err(reason) => self.factory_hold(run_id, &url, reason, window, cx),
+                }
+            }
+            DeliverPlan::Hold { url, reason } => self.factory_hold(run_id, &url, reason, window, cx),
             DeliverPlan::NoPr => {
                 if let Some(note) = no_pr {
                     self.set_note(note);
@@ -6229,6 +6677,38 @@ impl HarnessWorkspace {
                 .detach();
             }
         }
+    }
+
+    /// Hold `run_id` at its handoff for `reason`, its PR `url` left a
+    /// draft: the handoff attempt records the PR first ([`::factory::Run::hold`]
+    /// keeps it), the run completes held, and the owner is told as for a
+    /// run that needs them, with the reason. Being completed, its idea's
+    /// chain goes on past it, and its slot is free.
+    fn factory_hold(
+        &mut self,
+        run_id: &str,
+        url: &str,
+        reason: &'static str,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let task = self.factory_task(run_id).map(|(name, _)| name).unwrap_or_default();
+        let now = super::now_stamp();
+        let Some(live) = self.factory.runs.get_mut(run_id) else {
+            return;
+        };
+        if hold_at_handoff(&mut live.run, url, reason, &now) != Step::Finish {
+            self.save_factory_run(run_id, cx);
+            return;
+        }
+        self.save_factory_run(run_id, cx);
+        self.factory_alert_note(run_id, reason);
+        self.factory_chain_finished(run_id, cx);
+        // After the chain's own note ("every item … is built"): the hold is
+        // the news.
+        self.set_note(format!("‘{task}’: {reason}; the PR stays a draft: {url}"));
+        cx.notify();
+        self.factory_drain_queue(window, cx);
     }
 
     /// An `open_pr` stage: push the task's branch and open a draft PR, or
@@ -7085,12 +7565,12 @@ impl HarnessWorkspace {
             live.launched_at = None;
             live.idle_since = None;
             live.watch.resumed();
+            let index = live.run.attempts.len().saturating_sub(1);
             let step = match polled {
                 Ok(result) => live.run.apply_result(bp, result, &now),
                 Err(e) => live.run.apply_unreadable(&e, &now),
             };
-            self.save_factory_run(run_id, cx);
-            return self.apply_factory_step(run_id, step, window, cx);
+            return self.factory_route_result(run_id, index, step, window, cx);
         }
         let reported_before = live.seen_record;
         let quiet_before = live.idle_since.is_some();
@@ -7146,6 +7626,7 @@ impl HarnessWorkspace {
         {
             decision = TickDecision::Wait;
         }
+        let index = live.run.attempts.len().saturating_sub(1);
         let step = match (decision, polled) {
             (TickDecision::Apply, Some(Ok(result))) => {
                 Some(live.run.apply_result(bp, result, &now))
@@ -7172,8 +7653,7 @@ impl HarnessWorkspace {
             (TickDecision::Apply | TickDecision::Wait, _) => None,
         };
         if let Some(step) = step {
-            self.save_factory_run(run_id, cx);
-            self.apply_factory_step(run_id, step, window, cx);
+            self.factory_route_result(run_id, index, step, window, cx);
         }
     }
 }
@@ -7494,12 +7974,12 @@ impl HarnessWorkspace {
                 };
                 limit_continued(live);
                 let now = super::now_stamp();
+                let index = live.run.attempts.len().saturating_sub(1);
                 let step = match polled {
                     Ok(result) => live.run.apply_result(&live.blueprint, result, &now),
                     Err(e) => live.run.apply_unreadable(&e, &now),
                 };
-                self.save_factory_run(run_id, cx);
-                self.apply_factory_step(run_id, step, window, cx);
+                self.factory_route_result(run_id, index, step, window, cx);
             }
             LimitDecision::Continue => self.factory_limit_go_on(run_id, window, cx),
             LimitDecision::Fresh => self.factory_limit_fresh(run_id, window, cx),
@@ -10136,6 +10616,7 @@ mod tests {
             limit: LimitWait::default(),
             resend: None,
             skills: None,
+            skill_change: None,
         }
     }
 
@@ -10867,6 +11348,12 @@ mod tests {
     const IMPLEMENTED: (&str, &[(&str, &str)]) =
         ("implement", &[("pr_title", "T"), ("pr_body", "B")]);
     const PR_URL: &str = "https://github.com/o/r/pull/7";
+    /// A verify that found no UI change, at low risk: the hold rule lets
+    /// the PR on to the CI checks.
+    const NO_UI_VERIFY: (&str, &[(&str, &str)]) = (
+        "verify",
+        &[("ui_change", "no: docs only"), ("works", "works"), ("risk", "low")],
+    );
 
     #[test]
     fn foreman_jobs_dispatch_by_does() {
@@ -10884,13 +11371,13 @@ mod tests {
     fn deliver_without_an_open_pr_pushes_and_opens_a_draft() {
         // Request to PR: implement, then the handoff opens the draft.
         let run = run_at_handoff(&[IMPLEMENTED]);
-        assert_eq!(deliver_plan(&run, &Blueprint::builtin(), Some("abc")), DeliverPlan::OpenDraft);
+        assert_eq!(deliver_plan(&run, &Blueprint::builtin(), Some("abc"), None), DeliverPlan::OpenDraft);
         // An open_pr that failed left no PR behind.
         let run = run_at_handoff(&[IMPLEMENTED, ("create_pr", &[])]);
-        assert_eq!(deliver_plan(&run, &ready_pr(), Some("abc")), DeliverPlan::OpenDraft);
+        assert_eq!(deliver_plan(&run, &ready_pr(), Some("abc"), None), DeliverPlan::OpenDraft);
         // An answer-only run opens nothing.
         let run = run_at_handoff(&[("triage", &[("goal", "question"), ("answer", "Yes.")])]);
-        assert_eq!(deliver_plan(&run, &ready_pr(), Some("abc")), DeliverPlan::NoPr);
+        assert_eq!(deliver_plan(&run, &ready_pr(), Some("abc"), None), DeliverPlan::NoPr);
     }
 
     #[test]
@@ -10898,6 +11385,7 @@ mod tests {
         let bp = ready_pr();
         let run = run_at_handoff(&[
             IMPLEMENTED,
+            NO_UI_VERIFY,
             ("self_review", &[("verdict", "pass")]),
             ("create_pr", &[("pr_url", PR_URL)]),
             ("monitor_ci", &[("outcome", "red"), ("commit", "old")]),
@@ -10905,13 +11393,13 @@ mod tests {
             ("monitor_ci", &[("outcome", "green"), ("commit", "abc")]),
         ]);
         assert_eq!(
-            deliver_plan(&run, &bp, Some("abc")),
+            deliver_plan(&run, &bp, Some("abc"), None),
             DeliverPlan::MarkReady(PR_URL.into())
         );
         // No watch at all (a hand-written workflow): left a draft.
-        let run = run_at_handoff(&[IMPLEMENTED, ("create_pr", &[("pr_url", PR_URL)])]);
+        let run = run_at_handoff(&[IMPLEMENTED, NO_UI_VERIFY, ("create_pr", &[("pr_url", PR_URL)])]);
         assert_eq!(
-            deliver_plan(&run, &bp, Some("abc")),
+            deliver_plan(&run, &bp, Some("abc"), None),
             DeliverPlan::LeaveDraft {
                 url: PR_URL.into(),
                 note: LEFT_A_DRAFT,
@@ -10925,6 +11413,7 @@ mod tests {
         let run_with = |verdict| {
             run_at_handoff(&[
                 IMPLEMENTED,
+                NO_UI_VERIFY,
                 ("self_review", &[("verdict", "fixes")]),
                 ("code_review_fixes", &[("summary", "fixed")]),
                 ("self_review", &[("verdict", verdict)]),
@@ -10934,7 +11423,7 @@ mod tests {
         };
         // An agent that routed on past a failed review: CI green, still a draft.
         assert_eq!(
-            deliver_plan(&run_with("fixes"), &bp, Some("abc")),
+            deliver_plan(&run_with("fixes"), &bp, Some("abc"), None),
             DeliverPlan::LeaveDraft {
                 url: PR_URL.into(),
                 note: "left the PR as a draft: the review did not pass",
@@ -10942,18 +11431,19 @@ mod tests {
         );
         // The latest review is the one that counts, read loosely.
         assert_eq!(
-            deliver_plan(&run_with(" Pass\n"), &bp, Some("abc")),
+            deliver_plan(&run_with(" Pass\n"), &bp, Some("abc"), None),
             DeliverPlan::MarkReady(PR_URL.into())
         );
         // Any stage that gave a verdict is a review.
         let run = run_at_handoff(&[
             IMPLEMENTED,
+            NO_UI_VERIFY,
             ("code_review", &[("verdict", "fixes")]),
             ("create_pr", &[("pr_url", PR_URL)]),
             ("monitor_ci", &[("outcome", "green"), ("commit", "abc")]),
         ]);
         assert_eq!(
-            deliver_plan(&run, &bp, Some("abc")),
+            deliver_plan(&run, &bp, Some("abc"), None),
             DeliverPlan::LeaveDraft {
                 url: PR_URL.into(),
                 note: LEFT_REVIEW_FAILED,
@@ -10965,6 +11455,7 @@ mod tests {
     fn deliver_leaves_a_draft_after_new_commits() {
         let run = run_at_handoff(&[
             IMPLEMENTED,
+            NO_UI_VERIFY,
             ("create_pr", &[("pr_url", PR_URL)]),
             ("monitor_ci", &[("outcome", "green"), ("commit", "abc")]),
         ]);
@@ -10974,36 +11465,482 @@ mod tests {
         };
         // A commit made after the green watch: CI never ran on it.
         assert_eq!(
-            deliver_plan(&run, &ready_pr(), Some("def")),
+            deliver_plan(&run, &ready_pr(), Some("def"), None),
             left("left the PR as a draft: new commits since CI passed")
         );
         // The branch's commit could not be read: not marked ready either.
-        assert_eq!(deliver_plan(&run, &ready_pr(), None), left(LEFT_UNREAD_HEAD));
+        assert_eq!(deliver_plan(&run, &ready_pr(), None, None), left(LEFT_UNREAD_HEAD));
         // A green watch that recorded no commit proves nothing.
         let run = run_at_handoff(&[
             IMPLEMENTED,
+            NO_UI_VERIFY,
             ("create_pr", &[("pr_url", PR_URL)]),
             ("monitor_ci", &[("outcome", "green")]),
         ]);
-        assert_eq!(deliver_plan(&run, &ready_pr(), Some("abc")), left(LEFT_NEW_COMMITS));
+        assert_eq!(deliver_plan(&run, &ready_pr(), Some("abc"), None), left(LEFT_NEW_COMMITS));
     }
 
     #[test]
     fn deliver_leaves_a_draft_after_red() {
         let run = run_at_handoff(&[
             IMPLEMENTED,
+            NO_UI_VERIFY,
             ("create_pr", &[("pr_url", PR_URL)]),
             ("monitor_ci", &[("outcome", "green"), ("commit", "abc")]),
             ("ci_fixes", &[("summary", "more")]),
             ("monitor_ci", &[("outcome", "red"), ("commit", "def")]),
         ]);
         assert_eq!(
-            deliver_plan(&run, &ready_pr(), Some("def")),
+            deliver_plan(&run, &ready_pr(), Some("def"), None),
             DeliverPlan::LeaveDraft {
                 url: PR_URL.into(),
                 note: LEFT_A_DRAFT,
             }
         );
+    }
+
+    /// A UI change verified with proof at low risk, unless `verify` says
+    /// otherwise.
+    const UI_VERIFY: &[(&str, &str)] = &[
+        ("ui_change", "yes: the export button moved"),
+        ("works", "works"),
+        ("proof", r#"[{"path": ".harness/proof/a.png", "caption": "The button"}]"#),
+        ("risk", "low"),
+        ("risk_report", "Low."),
+    ];
+
+    /// A Request to Ready PR run at its handoff: reviewed, verified with
+    /// `verify` on change `verified`, its PR opened with `attached` proof
+    /// files, and CI green on commit `abc`.
+    fn verified_at_handoff(verify: &[(&str, &str)], verified: Option<&str>, attached: &str) -> Run {
+        let mut run = run_at_handoff(&[
+            IMPLEMENTED,
+            ("self_review", &[("verdict", "pass")]),
+            ("verify", verify),
+            ("sync_base", &[("outcome", "synced")]),
+            ("create_pr", &[("pr_url", PR_URL), ("attached", attached)]),
+            ("monitor_ci", &[("outcome", "green"), ("commit", "abc")]),
+        ]);
+        run.attempts[2].verified_change = verified.map(String::from);
+        run.state = RunState::Running {
+            stage: "handoff".into(),
+        };
+        run
+    }
+
+    /// `verify`'s outputs with `key` set to `value` (or left out, `None`).
+    fn with(verify: &[(&'static str, &'static str)], key: &'static str, value: Option<&'static str>) -> Vec<(&'static str, &'static str)> {
+        let mut out: Vec<_> = verify.iter().copied().filter(|(k, _)| *k != key).collect();
+        out.extend(value.map(|v| (key, v)));
+        out
+    }
+
+    fn held(reason: &'static str) -> DeliverPlan {
+        DeliverPlan::Hold {
+            url: PR_URL.into(),
+            reason,
+        }
+    }
+
+    #[test]
+    fn a_verified_ui_change_with_proof_goes_ready() {
+        let run = verified_at_handoff(UI_VERIFY, Some("c1"), "1");
+        assert_eq!(
+            deliver_plan(&run, &ready_pr(), Some("abc"), Some("c1")),
+            DeliverPlan::MarkReady(PR_URL.into())
+        );
+        // A medium risk is fine too.
+        let run = verified_at_handoff(&with(UI_VERIFY, "risk", Some("Medium")), Some("c1"), "1");
+        assert_eq!(
+            deliver_plan(&run, &ready_pr(), Some("abc"), Some("c1")),
+            DeliverPlan::MarkReady(PR_URL.into())
+        );
+    }
+
+    #[test]
+    fn a_clean_rebase_keeps_the_verification() {
+        let dir = temp_repo();
+        let repo = dir.path();
+        let lines = |edit: &str, first: &str| {
+            let mut l: Vec<String> = (1..=20).map(|n| format!("line {n}")).collect();
+            l[14] = edit.to_string();
+            l.insert(0, first.to_string());
+            l.join("\n") + "\n"
+        };
+        commit_file(repo, "f.txt", &lines("line 15", "top"), "base file");
+        git_in(repo, &["switch", "-qc", "feat"]);
+        commit_file(repo, "f.txt", &lines("line 15 changed", "top"), "the change");
+        let verified = change_id(&NoPromptRunner, repo, "main").unwrap();
+        // The base moves, in the same file above the edit (its line
+        // numbers shift), and the branch is rebased cleanly onto it.
+        git_in(repo, &["switch", "-q", "main"]);
+        let mut moved = lines("line 15", "top").replace("top\n", "top\nnew one\nnew two\n");
+        moved = moved.replace("line 1\n", "line 1 edited\n");
+        commit_file(repo, "f.txt", &moved, "base moved");
+        git_in(repo, &["switch", "-q", "feat"]);
+        git_in(repo, &["rebase", "-q", "main"]);
+        let rebased = change_id(&NoPromptRunner, repo, "main").unwrap();
+        assert_eq!(rebased, verified);
+        // The run is not verified again: its PR goes ready.
+        let run = verified_at_handoff(UI_VERIFY, Some(&verified), "1");
+        assert_eq!(
+            deliver_plan(&run, &ready_pr(), Some("abc"), Some(&rebased)),
+            DeliverPlan::MarkReady(PR_URL.into())
+        );
+        // A commit that changes what the branch does is a new change.
+        // (Whatever line endings the checkout has: `line 3` is unique.)
+        let text = std::fs::read_to_string(repo.join("f.txt")).unwrap();
+        assert!(text.contains("line 3"));
+        commit_file(repo, "f.txt", &text.replace("line 3", "line 3 fixed"), "a CI fix");
+        let fixed = change_id(&NoPromptRunner, repo, "main").unwrap();
+        assert_ne!(fixed, verified);
+        assert_eq!(deliver_plan(&run, &ready_pr(), Some("abc"), Some(&fixed)), DeliverPlan::Reverify);
+        // A base that is not there: no id, which counts as changed.
+        assert!(change_id(&NoPromptRunner, repo, "origin/nowhere").is_err());
+    }
+
+    #[test]
+    fn a_changed_binary_file_is_a_new_change() {
+        let dir = temp_repo();
+        let repo = dir.path();
+        git_in(repo, &["switch", "-qc", "feat"]);
+        std::fs::write(repo.join("logo.png"), [0u8, 1, 2, 3, 255, 0, 9]).unwrap();
+        git_in(repo, &["add", "logo.png"]);
+        git_in(repo, &["commit", "-qm", "logo"]);
+        let first = change_id(&NoPromptRunner, repo, "main").unwrap();
+        std::fs::write(repo.join("logo.png"), [0u8, 1, 2, 3, 255, 0, 8]).unwrap();
+        git_in(repo, &["commit", "-qam", "logo again"]);
+        assert_ne!(change_id(&NoPromptRunner, repo, "main").unwrap(), first);
+    }
+
+    #[test]
+    fn a_ci_fix_after_verify_reverifies() {
+        let bp = ready_pr();
+        let mut run = verified_at_handoff(UI_VERIFY, Some("c1"), "1");
+        // ci_fixes committed since verify: the change is not the one seen.
+        assert_eq!(deliver_plan(&run, &bp, Some("abc"), Some("c2")), DeliverPlan::Reverify);
+        // A change that could not be read, or never recorded, counts as
+        // changed too.
+        assert_eq!(deliver_plan(&run, &bp, Some("abc"), None), DeliverPlan::Reverify);
+        let unrecorded = verified_at_handoff(UI_VERIFY, None, "1");
+        assert_eq!(deliver_plan(&unrecorded, &bp, Some("abc"), Some("c1")), DeliverPlan::Reverify);
+        // The handoff ends routed to verify, and verify runs again.
+        let before = run.attempts.len();
+        let step = reverify_or_hold(&mut run, &bp, "9").unwrap();
+        assert!(matches!(step, Step::Start { ref stage, attempt: 2 } if stage == "verify"), "{step:?}");
+        assert_eq!(run.attempts.len(), before + 1);
+        assert!(matches!(
+            &run.attempts[before - 1].result,
+            Some(::factory::StageResult::Done { next: Some(n), .. }) if n == "verify"
+        ));
+        assert_eq!(run.held, None);
+        // No UI change: what landed since doesn't matter.
+        let run = verified_at_handoff(&with(UI_VERIFY, "ui_change", Some("no: docs")), Some("c1"), "0");
+        assert_eq!(
+            deliver_plan(&run, &bp, Some("abc"), Some("c2")),
+            DeliverPlan::MarkReady(PR_URL.into())
+        );
+    }
+
+    #[test]
+    fn reverify_at_the_cap_holds_changed_after_verification() {
+        let bp = ready_pr();
+        let mut run = verified_at_handoff(UI_VERIFY, Some("c1"), "1");
+        // Verify has had its three rounds.
+        for n in 2..=3 {
+            let mut again = run.attempts[2].clone();
+            again.attempt = n;
+            run.attempts.insert(2, again);
+        }
+        assert_eq!(deliver_plan(&run, &bp, Some("abc"), Some("c2")), DeliverPlan::Reverify);
+        let before = run.attempts.len();
+        assert_eq!(reverify_or_hold(&mut run, &bp, "9"), Err(::factory::HOLD_CHANGED));
+        assert_eq!(run.attempts.len(), before, "nothing changed");
+        // The hold keeps the PR the handoff left a draft.
+        assert_eq!(hold_at_handoff(&mut run, PR_URL, ::factory::HOLD_CHANGED, "9"), Step::Finish);
+        assert_eq!(run.state, RunState::Completed);
+        assert_eq!(run.held.as_deref(), Some("Changed after verification"));
+        match &run.current().unwrap().result {
+            Some(::factory::StageResult::Done { next, outputs }) => {
+                assert_eq!(next.as_deref(), Some(::factory::END));
+                assert_eq!(outputs["pr_url"], serde_json::json!(PR_URL));
+                assert_eq!(outputs["pr"], serde_json::json!("draft"));
+                assert_eq!(outputs["note"], serde_json::json!("Changed after verification"));
+            }
+            other => panic!("{other:?}"),
+        }
+        assert_eq!(super::factory_board::pr_url(Some(&bp), &run).as_deref(), Some(PR_URL));
+        // A run no longer running is not held.
+        let mut stopped = verified_at_handoff(UI_VERIFY, Some("c1"), "1");
+        stopped.state = RunState::Failed {
+            stage: "handoff".into(),
+            reason: "stopped".into(),
+        };
+        assert_eq!(hold_at_handoff(&mut stopped, PR_URL, ::factory::HOLD_CHANGED, "9"), Step::Park);
+        assert_eq!(stopped.held, None);
+        assert!(stopped.current().unwrap().result.is_none());
+    }
+
+    #[test]
+    fn high_risk_holds() {
+        let bp = ready_pr();
+        let run = verified_at_handoff(&with(UI_VERIFY, "risk", Some("high")), Some("c1"), "1");
+        assert_eq!(deliver_plan(&run, &bp, Some("abc"), Some("c1")), held("Merge risk high"));
+        // An unknown or missing risk counts as high (R5).
+        for risk in [Some("unsure"), None] {
+            let run = verified_at_handoff(&with(UI_VERIFY, "risk", risk), Some("c1"), "1");
+            assert_eq!(deliver_plan(&run, &bp, Some("abc"), Some("c1")), held("Merge risk high"));
+        }
+        // With no UI change as well.
+        let no_ui = with(&with(UI_VERIFY, "risk", Some("high")), "ui_change", Some("no: config"));
+        let run = verified_at_handoff(&no_ui, None, "0");
+        assert_eq!(deliver_plan(&run, &bp, Some("abc"), None), held("Merge risk high"));
+    }
+
+    #[test]
+    fn could_not_run_holds_a_ui_change() {
+        let bp = ready_pr();
+        let run = verified_at_handoff(&with(UI_VERIFY, "works", Some("could_not_run")), Some("c1"), "1");
+        assert_eq!(
+            deliver_plan(&run, &bp, Some("abc"), Some("c1")),
+            held("The app could not run for verification")
+        );
+        // A change with no UI needs no running app.
+        let no_ui = with(&with(UI_VERIFY, "works", Some("could_not_run")), "ui_change", Some("no: a script"));
+        let run = verified_at_handoff(&no_ui, None, "0");
+        assert_eq!(deliver_plan(&run, &bp, Some("abc"), None), DeliverPlan::MarkReady(PR_URL.into()));
+        // A broken app an agent routed past is not held, nor ready.
+        let run = verified_at_handoff(&with(UI_VERIFY, "works", Some("broken")), Some("c1"), "1");
+        assert_eq!(
+            deliver_plan(&run, &bp, Some("abc"), Some("c1")),
+            DeliverPlan::LeaveDraft {
+                url: PR_URL.into(),
+                note: LEFT_BROKEN,
+            }
+        );
+    }
+
+    #[test]
+    fn no_proof_holds_a_ui_change() {
+        let bp = ready_pr();
+        let run = verified_at_handoff(&with(UI_VERIFY, "proof", Some("[]")), Some("c1"), "0");
+        assert_eq!(deliver_plan(&run, &bp, Some("abc"), Some("c1")), held("No proof of the UI change"));
+        let run = verified_at_handoff(&with(UI_VERIFY, "proof", None), Some("c1"), "0");
+        assert_eq!(deliver_plan(&run, &bp, Some("abc"), Some("c1")), held("No proof of the UI change"));
+    }
+
+    #[test]
+    fn unattached_proof_holds() {
+        let bp = ready_pr();
+        let run = verified_at_handoff(UI_VERIFY, Some("c1"), "0");
+        assert_eq!(deliver_plan(&run, &bp, Some("abc"), Some("c1")), held("Proof could not be attached"));
+        // A PR stage that recorded no count attached nothing.
+        let mut run = verified_at_handoff(UI_VERIFY, Some("c1"), "1");
+        if let Some(::factory::StageResult::Done { outputs, .. }) = &mut run.attempts[4].result {
+            outputs.remove("attached");
+        }
+        assert_eq!(deliver_plan(&run, &bp, Some("abc"), Some("c1")), held("Proof could not be attached"));
+        // The count as a number, as the app writes it.
+        if let Some(::factory::StageResult::Done { outputs, .. }) = &mut run.attempts[4].result {
+            outputs.insert("attached".into(), serde_json::json!(2));
+        }
+        assert_eq!(deliver_plan(&run, &bp, Some("abc"), Some("c1")), DeliverPlan::MarkReady(PR_URL.into()));
+    }
+
+    #[test]
+    fn no_ui_change_goes_ready_without_proof() {
+        let no_ui = [("ui_change", "no: only the CLI's help text"), ("works", "works"), ("proof", "[]"), ("risk", "low")];
+        let run = verified_at_handoff(&no_ui, None, "0");
+        assert_eq!(
+            deliver_plan(&run, &ready_pr(), Some("abc"), None),
+            DeliverPlan::MarkReady(PR_URL.into())
+        );
+        // The CI checks come first: a head CI did not pass on is left a draft.
+        assert_eq!(
+            deliver_plan(&run, &ready_pr(), Some("def"), None),
+            DeliverPlan::LeaveDraft {
+                url: PR_URL.into(),
+                note: LEFT_NEW_COMMITS,
+            }
+        );
+    }
+
+    #[test]
+    fn a_stacked_item_is_held_before_no_ci_stacked() {
+        let bp = ready_pr();
+        let stacked = |verify: &[(&str, &str)]| {
+            let mut run = verified_at_handoff(verify, Some("c1"), "1");
+            run.item = Some(2);
+            run.attempts[5].result = Some(::factory::StageResult::Done {
+                next: Some("handoff".into()),
+                outputs: no_ci_stacked_outputs("abc"),
+            });
+            run
+        };
+        let run = stacked(&with(UI_VERIFY, "risk", Some("high")));
+        assert_eq!(deliver_plan(&run, &bp, Some("abc"), Some("c1")), held("Merge risk high"));
+        // Its PR has no CI to run again after a re-verify: a changed
+        // branch is not verified again, and the other reasons still apply.
+        let run = stacked(&with(UI_VERIFY, "proof", Some("[]")));
+        assert_eq!(deliver_plan(&run, &bp, Some("abc"), Some("c2")), held("No proof of the UI change"));
+        // Nothing to hold it for: a draft, as CI could not run.
+        let run = stacked(UI_VERIFY);
+        assert_eq!(
+            deliver_plan(&run, &bp, Some("abc"), Some("c2")),
+            DeliverPlan::LeaveDraft {
+                url: PR_URL.into(),
+                note: NO_CI_STACKED_NOTE,
+            }
+        );
+        assert_eq!(
+            deliver_plan(&run, &bp, Some("abc"), Some("c1")),
+            DeliverPlan::LeaveDraft {
+                url: PR_URL.into(),
+                note: NO_CI_STACKED_NOTE,
+            }
+        );
+    }
+
+    #[test]
+    fn red_ci_leaves_a_draft_before_the_hold_rule() {
+        let bp = ready_pr();
+        let left = |note| DeliverPlan::LeaveDraft {
+            url: PR_URL.into(),
+            note,
+        };
+        // A risky change whose CI went red: CI's note, not a hold.
+        let mut run = verified_at_handoff(&with(UI_VERIFY, "risk", Some("high")), Some("c1"), "1");
+        run.attempts[5].result = Some(::factory::StageResult::Done {
+            next: Some("ci_fixes".into()),
+            outputs: [("outcome", "red"), ("commit", "abc")]
+                .iter()
+                .map(|(k, v)| (k.to_string(), serde_json::json!(v)))
+                .collect(),
+        });
+        assert_eq!(deliver_plan(&run, &bp, Some("abc"), Some("c1")), left(LEFT_A_DRAFT));
+        // Changed since verify too: still CI's note, not a re-verify.
+        assert_eq!(deliver_plan(&run, &bp, Some("abc"), Some("c2")), left(LEFT_A_DRAFT));
+        // Green on an older commit, or the head unread: CI's notes too.
+        let run = verified_at_handoff(&with(UI_VERIFY, "proof", Some("[]")), Some("c1"), "0");
+        assert_eq!(deliver_plan(&run, &bp, Some("def"), Some("c2")), left(LEFT_NEW_COMMITS));
+        assert_eq!(deliver_plan(&run, &bp, None, Some("c1")), left(LEFT_UNREAD_HEAD));
+        // Green on the head: now the hold rule.
+        assert_eq!(deliver_plan(&run, &bp, Some("abc"), Some("c1")), held("No proof of the UI change"));
+    }
+
+    #[test]
+    fn a_workflow_without_verify_is_never_held() {
+        // A Ready PR workflow saved before the verify stage: its runs
+        // never verified, and hand off exactly as before.
+        let mut old = ready_pr();
+        old.stages.get_mut("verify").unwrap().verifies = false;
+        assert_eq!(old.verify_stage(), None);
+        let run = run_at_handoff(&[
+            IMPLEMENTED,
+            ("self_review", &[("verdict", "pass")]),
+            ("create_pr", &[("pr_url", PR_URL)]),
+            ("monitor_ci", &[("outcome", "green"), ("commit", "abc")]),
+        ]);
+        assert_eq!(deliver_plan(&run, &old, Some("abc"), None), DeliverPlan::MarkReady(PR_URL.into()));
+        // Even with outputs a hold would read as high risk and no proof.
+        let run = verified_at_handoff(&[("risk", "high"), ("ui_change", "yes")], None, "0");
+        assert_eq!(deliver_plan(&run, &old, Some("abc"), None), DeliverPlan::MarkReady(PR_URL.into()));
+        // The same run on today's workflow is verified first.
+        assert_eq!(deliver_plan(&run, &ready_pr(), Some("abc"), None), DeliverPlan::Reverify);
+    }
+
+    #[test]
+    fn request_to_pr_is_never_held() {
+        // Its handoff opens the draft: never held, never verified again.
+        let bp = Blueprint::builtin();
+        assert_eq!(bp.verify_stage(), Some("verify"));
+        let risky = [("ui_change", "yes"), ("works", "could_not_run"), ("proof", "[]"), ("risk", "high")];
+        let run = run_at_handoff(&[IMPLEMENTED, ("verify", &risky)]);
+        assert_eq!(deliver_plan(&run, &bp, Some("abc"), None), DeliverPlan::OpenDraft);
+        assert_eq!(deliver_plan(&run, &bp, Some("abc"), Some("c9")), DeliverPlan::OpenDraft);
+    }
+
+    #[test]
+    fn a_finished_verify_routes_on_only_after_its_job() {
+        use ::factory::StageResult;
+        let bp = ready_pr();
+        let (mut run, _) = Run::start("r1", "t1", "Add CSV export", &bp, BTreeMap::new(), "1");
+        // Implement's result routes on at once: nothing waits.
+        run.attempts[0].stage = "implement".into();
+        run.state = RunState::Running {
+            stage: "implement".into(),
+        };
+        let outputs = |pairs: &[(&str, &str)]| -> BTreeMap<String, serde_json::Value> {
+            pairs.iter().map(|(k, v)| (k.to_string(), serde_json::json!(v))).collect()
+        };
+        let implemented = outputs(&[("summary", "s"), ("pr_title", "T"), ("pr_body", "B"), ("checks", "ok")]);
+        let step = run.apply_result(&bp, StageResult::Done { next: None, outputs: implemented }, "2");
+        assert!(matches!(step, Step::Start { ref stage, .. } if stage == "self_review"), "{step:?}");
+        assert!(!verify_finished(&run, &bp, 0));
+        // Verify's result is applied, but the step it took waits.
+        run.attempts.last_mut().unwrap().stage = "verify".into();
+        run.state = RunState::Running {
+            stage: "verify".into(),
+        };
+        let index = run.attempts.len() - 1;
+        // A result sent back for a correction starts no job.
+        let step = run.apply_result(&bp, StageResult::Done { next: Some("sync_base".into()), outputs: outputs(&[("works", "works")]) }, "3");
+        assert!(matches!(step, Step::Correct { .. }), "{step:?}");
+        assert!(!verify_finished(&run, &bp, index));
+        let verified = outputs(&[
+            ("ui_change", "yes: a button"),
+            ("works", "works"),
+            ("proof", "[]"),
+            ("problems", "[]"),
+            ("risk", "low"),
+            ("risk_report", "Low."),
+            ("gotchas", r#"["Run make dev first."]"#),
+            ("gotchas_added", r#"["made up by the agent"]"#),
+        ]);
+        let step = run.apply_result(&bp, StageResult::Done { next: Some("sync_base".into()), outputs: verified }, "4");
+        assert_eq!(step, Step::Foreman { stage: "sync_base".into() });
+        assert!(verify_finished(&run, &bp, index));
+        let (attempts, state) = (run.attempts.len(), run.state.clone());
+        // The job reads the change on a real branch, and keeps the skill.
+        let dir = temp_repo();
+        let repo = dir.path();
+        git_in(repo, &["switch", "-qc", "feat"]);
+        commit_file(repo, "b", "2", "the change");
+        let store = tempfile::tempdir().unwrap();
+        let save = SkillSave {
+            store: store.path().to_path_buf(),
+            key: "repo-1234abcd".into(),
+            source: None,
+        };
+        let done = after_verify(&NoPromptRunner, repo, Some("main"), Some(&save), true, &[]);
+        assert_eq!(done.change, Some(change_id(&NoPromptRunner, repo, "main").unwrap()));
+        assert_eq!(done.skill, ::factory::SkillChange::default());
+        // After a restart the source is worked out again: a draft here.
+        assert_eq!(rebuilt_source(repo, store.path(), "repo-1234abcd"), ::factory::SkillSource::Draft);
+        // No base to compare with: no id.
+        assert_eq!(after_verify(&NoPromptRunner, repo, Some("gone"), None, true, &[]).change, None);
+        // Recorded on the verify attempt, then the step goes ahead.
+        let done = AfterVerify {
+            change: Some("c1".into()),
+            skill: ::factory::SkillChange {
+                saved: false,
+                gotchas_added: vec!["Run make dev first.".into()],
+            },
+        };
+        record_after_verify(&mut run, index, &done);
+        assert_eq!(run.attempts[index].verified_change.as_deref(), Some("c1"));
+        match &run.attempts[index].result {
+            Some(StageResult::Done { outputs, .. }) => {
+                assert_eq!(outputs["gotchas_added"], serde_json::json!(["Run make dev first."]));
+            }
+            other => panic!("{other:?}"),
+        }
+        assert!(verify_step_due(&run, attempts, &state));
+        // Stopped while the job ran: the step must not launch.
+        let mut stopped = run.clone();
+        stopped.stop(&bp, "5");
+        assert_eq!(stopped.attempts.len(), attempts);
+        assert!(!verify_step_due(&stopped, attempts, &state));
     }
 
     #[test]
@@ -11619,12 +12556,13 @@ mod tests {
         let bp = ready_pr();
         let mut run = run_at_handoff(&[
             IMPLEMENTED,
+            NO_UI_VERIFY,
             ("self_review", &[("verdict", "pass")]),
             ("create_pr", &[("pr_url", PR_URL)]),
             ("monitor_ci", &[("outcome", "green"), ("commit", "abc")]),
         ]);
         // Green on the branch's commit: ready, as for any run ...
-        assert_eq!(deliver_plan(&run, &bp, Some("abc")), DeliverPlan::MarkReady(PR_URL.into()));
+        assert_eq!(deliver_plan(&run, &bp, Some("abc"), None), DeliverPlan::MarkReady(PR_URL.into()));
         // ... unless it was green only because CI could not run.
         let watch = run.attempts.len() - 2;
         run.attempts[watch].result = Some(::factory::StageResult::Done {
@@ -11632,7 +12570,7 @@ mod tests {
             outputs: no_ci_stacked_outputs("abc"),
         });
         assert_eq!(
-            deliver_plan(&run, &bp, Some("abc")),
+            deliver_plan(&run, &bp, Some("abc"), None),
             DeliverPlan::LeaveDraft {
                 url: PR_URL.into(),
                 note: NO_CI_STACKED_NOTE,

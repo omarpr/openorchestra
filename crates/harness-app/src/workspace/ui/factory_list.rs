@@ -11,8 +11,8 @@ use crate::workspace::factory::triage_answer;
 use crate::workspace::factory_board::{
     BoardEntry, CurrentTone, Group, ListRow, RowAction, StageMark, chip_marks, display_stamp,
     elapsed_text, group_header, group_of, grouped, idea_line, item_line, local_offset_secs,
-    morning_summary, pr_number, pr_url, progress_label, queue_places, queued_text, row_line,
-    summary_line, summary_parts, summary_runs,
+    morning_summary, pr_number, pr_url, progress_label, queue_places, queued_text, row_group,
+    row_line, summary_line, summary_parts, summary_runs,
 };
 
 /// A row's state dot.
@@ -283,7 +283,7 @@ impl HarnessWorkspace {
         let idea = !row.items.is_empty();
         let run_id = e.run.id.clone();
         let selected = view.chosen.as_deref() == Some(run_id.as_str());
-        let group = group_of(&row.current.run);
+        let group = row_group(row);
         let color = line_color(group, hx);
         let bp = self.factory_entry_blueprint(e);
         let text = if idea {

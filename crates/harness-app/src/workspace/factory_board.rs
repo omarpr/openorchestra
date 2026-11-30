@@ -239,6 +239,8 @@ pub(crate) fn group_header(group: Group, rows: usize) -> String {
 pub(crate) fn group_of(run: &Run) -> Group {
     match run.state {
         RunState::AwaitingApproval { .. } | RunState::NeedsYou { .. } => Group::NeedsYou,
+        // Held at its handoff: completed, but waiting on you.
+        RunState::Completed if run.held.is_some() => Group::NeedsYou,
         // An idea and its held items are shown under the item they wait on
         // ([`grouped`]).
         RunState::Running { .. } | RunState::Split { .. } | RunState::Held { .. } => {
@@ -317,9 +319,19 @@ fn list_rows(entries: &[BoardEntry]) -> Vec<ListRow<'_>> {
         .collect()
 }
 
-/// The non-empty groups in display order, each row in the group of the run
-/// it follows ([`ListRow::current`]): newest first within each, but the
-/// queued in line ([`queue_places`]).
+/// The group a list row is in: that of the run it follows
+/// ([`ListRow::current`]), but Needs you while an item of its idea is held
+/// at its handoff (the chain goes on past a held item, so the row follows
+/// a later one, or the built idea).
+pub(crate) fn row_group(row: &ListRow) -> Group {
+    if row.items.iter().any(|i| group_of(&i.run) == Group::NeedsYou && i.run.held.is_some()) {
+        return Group::NeedsYou;
+    }
+    group_of(&row.current.run)
+}
+
+/// The non-empty groups in display order, each row in its [`row_group`]:
+/// newest first within each, but the queued in line ([`queue_places`]).
 pub(crate) fn grouped(entries: &[BoardEntry]) -> Vec<(Group, Vec<ListRow<'_>>)> {
     let places = queue_places(entries);
     let rows = list_rows(entries);
@@ -335,7 +347,7 @@ pub(crate) fn grouped(entries: &[BoardEntry]) -> Vec<(Group, Vec<ListRow<'_>>)> 
     .filter_map(|group| {
             let mut rows: Vec<ListRow> = rows
                 .iter()
-                .filter(|r| group_of(&r.current.run) == group)
+                .filter(|r| row_group(r) == group)
                 .cloned()
                 .collect();
             rows.sort_by(|a, b| age_key(&b.entry.run).cmp(&age_key(&a.entry.run)));
@@ -567,6 +579,7 @@ pub(crate) fn row_line(bp: Option<&Blueprint>, run: &Run, now_secs: u64) -> Stri
         RunState::Queued { .. } => "queued".to_string(),
         RunState::Limited { until, .. } => until_text(until, now_secs, local_offset_secs()),
         RunState::Held { on } => format!("held after item {on}"),
+        RunState::Completed if run.held.is_some() => run.held.clone().unwrap_or_default(),
         RunState::Completed => match pr_url(bp, run) {
             Some(url) => {
                 let state = if pr_marked_ready(bp, run) { "ready" } else { "draft" };
@@ -1067,14 +1080,54 @@ pub(crate) fn summary_runs<'a>(
         .map(|e| &e.run)
 }
 
+/// The items of idea `idea` among `runs` held at their handoff (none for
+/// a run that is not an idea).
+fn held_items<'a>(runs: &[&'a Run], idea: &Run) -> Vec<&'a Run> {
+    if idea.parent.is_some() {
+        return Vec::new();
+    }
+    runs.iter()
+        .copied()
+        .filter(|r| r.parent.as_deref() == Some(idea.id.as_str()) && group_of(r) == Group::NeedsYou && r.held.is_some())
+        .collect()
+}
+
+/// Whether `run` is a held item whose idea is among `runs`: the summaries
+/// count it through its idea ([`held_items`]), as the list does
+/// ([`row_group`]).
+fn held_via_idea(runs: &[&Run], run: &Run) -> bool {
+    run.held.is_some()
+        && group_of(run) == Group::NeedsYou
+        && run
+            .parent
+            .as_deref()
+            .is_some_and(|idea| runs.iter().any(|r| r.id == idea))
+}
+
 /// The morning summary of `runs` since `since` (epoch seconds): the runs
 /// that completed after it, and those needing the owner, waiting on a limit
 /// or running now (the states are today's, whenever they began).
 pub(crate) fn morning_summary<'a>(runs: impl IntoIterator<Item = &'a Run>, since: u64) -> Summary {
     let mut summary = Summary::default();
     let mut until: Option<(i64, &str)> = None;
-    for run in runs {
+    let runs: Vec<&Run> = runs.into_iter().collect();
+    for &run in &runs {
+        let held = held_items(&runs, run);
         match &run.state {
+            // A held item is counted through its idea, as its row is.
+            _ if held_via_idea(&runs, run) => {}
+            // An idea with a held item waits on you, not done.
+            _ if !held.is_empty() => {
+                if held.iter().any(|i| finished_secs(i) >= since) {
+                    summary.needs_you += 1;
+                }
+            }
+            // Held: it waits on you.
+            RunState::Completed if run.held.is_some() => {
+                if finished_secs(run) >= since {
+                    summary.needs_you += 1;
+                }
+            }
             // An item's run is part of its idea, which is counted instead.
             RunState::Completed if run.parent.is_none() && finished_secs(run) >= since => summary.done += 1,
             RunState::Failed { .. } if finished_secs(run) >= since => summary.needs_you += 1,
@@ -1184,9 +1237,17 @@ pub(crate) fn factory_summary(
 ) -> (usize, String) {
     let today = local_time(&now_secs.to_string(), offset_secs).map(|t| t.date());
     let (mut need_you, mut running, mut done_today) = (0, 0, 0);
+    let runs: Vec<&Run> = entries.iter().map(|e| &e.run).collect();
     for e in entries {
         let run = &e.run;
-        match group_of(run) {
+        // A held item is counted through its idea, which waits on you.
+        let group = if held_items(&runs, run).is_empty() {
+            group_of(run)
+        } else {
+            Group::NeedsYou
+        };
+        match group {
+            _ if held_via_idea(&runs, run) => {}
             // An archived task's runs are never moved on again: one left
             // waiting or running when it was archived is history, not work.
             Group::NeedsYou | Group::Running | Group::Limited | Group::Queued if e.archived => {}
@@ -2012,6 +2073,95 @@ pub(crate) mod tests {
         assert_eq!(ids, ["mine", "done"]);
         let summary = morning_summary(summary_runs(&board, held), 0);
         assert_eq!((summary.running, summary.done, summary.needs_you), (1, 1, 0));
+    }
+
+    #[test]
+    fn held_runs_show_under_needs_you_and_in_the_summary() {
+        let held_at = |id: &str, at: &str| {
+            let mut r = run(id, "1795900000", RunState::Completed);
+            let mut a = attempt("handoff", "1795900000", None);
+            a.finished_at = Some(at.to_string());
+            r.attempts.push(a);
+            r.held = Some(::factory::HOLD_RISK_HIGH.into());
+            r
+        };
+        let held = held_at("held", "1795960000");
+        assert_eq!(group_of(&held), Group::NeedsYou);
+        assert_eq!(row_line(None, &held, 0), "Merge risk high");
+        // Dismissed or marked ready: done again.
+        let mut released = held.clone();
+        released.held = None;
+        assert_eq!(group_of(&released), Group::Done);
+        let entries = [entry(held.clone(), true), entry(released.clone(), true)];
+        let groups: Vec<Group> = grouped(&entries).iter().map(|(g, _)| *g).collect();
+        assert_eq!(groups, [Group::NeedsYou, Group::Done]);
+        assert_eq!(newest_waiting(&entries).map(|e| e.run.id.as_str()), Some("held"));
+        // A held item of a split idea: the chain went on past it, but the
+        // idea's row waits on you, with item 2 running or every item built.
+        let idea = run("idea", "1795900000", RunState::Split { items: 2 });
+        let mut one = held_at("one", "1795960000");
+        (one.parent, one.item) = (Some("idea".into()), Some(1));
+        let mut two = run("two", "1795900000", running("implement"));
+        (two.parent, two.item) = (Some("idea".into()), Some(2));
+        let chain = [entry(idea.clone(), true), entry(one.clone(), false), entry(two.clone(), false)];
+        let g = grouped(&chain);
+        assert_eq!(g.len(), 1);
+        assert_eq!((g[0].0, g[0].1[0].entry.run.id.as_str()), (Group::NeedsYou, "idea"));
+        two.state = RunState::Completed;
+        let mut built = idea.clone();
+        built.state = RunState::Completed;
+        let chain = [entry(built, true), entry(one, false), entry(two, false)];
+        assert_eq!(grouped(&chain)[0].0, Group::NeedsYou);
+        // The summary counts it as needing you once it finished since you
+        // last looked, an item too; not as done.
+        let mut item = held_at("item", "1795960001");
+        item.parent = Some("idea".into());
+        let earlier = held_at("earlier", "1795950000");
+        let since = 1_795_955_000;
+        let summary = morning_summary(&[held, item, earlier, released], since);
+        assert_eq!((summary.needs_you, summary.done), (2, 1));
+    }
+
+    #[test]
+    fn an_idea_with_a_held_item_counts_once_as_needing_you() {
+        let at = "1795960000";
+        let done = |id: &str, state: RunState| {
+            let mut r = run(id, "1795900000", state);
+            let mut a = attempt("handoff", "1795900000", None);
+            a.finished_at = Some(at.to_string());
+            r.attempts.push(a);
+            r
+        };
+        let item = |id: &str, k: u32, state: RunState| {
+            let mut r = done(id, state);
+            (r.parent, r.item) = (Some("idea".into()), Some(k));
+            r
+        };
+        let mut one = item("one", 1, RunState::Completed);
+        one.held = Some(::factory::HOLD_NO_PROOF.into());
+        // Built, item 1 held: one "needs you", through the idea, and the
+        // idea is not done.
+        let built = [
+            done("idea", RunState::Completed),
+            one.clone(),
+            item("two", 2, RunState::Completed),
+        ];
+        let summary = morning_summary(&built, 1_795_955_000);
+        assert_eq!((summary.needs_you, summary.done), (1, 0));
+        let entries: Vec<BoardEntry> = built.iter().cloned().map(|r| entry(r, true)).collect();
+        let (need_you, text) = factory_summary(&entries, 1_795_960_100, 0);
+        assert_eq!(need_you, 1);
+        assert_eq!(text, "1 done today", "item 2 only, not the idea");
+        // Still building on item 2: needs you once, one running.
+        let building = [
+            done("idea", RunState::Split { items: 2 }),
+            one,
+            item("two", 2, running("implement")),
+        ];
+        let summary = morning_summary(&building, 1_795_955_000);
+        assert_eq!((summary.needs_you, summary.running, summary.done), (1, 1, 0));
+        let entries: Vec<BoardEntry> = building.iter().cloned().map(|r| entry(r, true)).collect();
+        assert_eq!(factory_summary(&entries, 1_795_960_100, 0), (1, "1 running".to_string()));
     }
 
     #[test]

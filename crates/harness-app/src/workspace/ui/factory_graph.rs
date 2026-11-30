@@ -769,6 +769,30 @@ mod tests {
     }
 
     #[test]
+    fn a_reverify_lap_draws_as_a_taken_route() {
+        // Verify again from the handoff: the handoff's Done routes to
+        // verify, which no route of the workflow declares.
+        let bp = ready_pr();
+        let lap = [
+            "implement", "self_review", "verify", "sync_base", "create_pr", "monitor_ci", "handoff", "verify",
+            "sync_base",
+        ];
+        let taken: Vec<(String, String)> = lap.windows(2).map(|w| pair(w[0], w[1])).collect();
+        assert!(bp.stage("handoff").unwrap().to.iter().all(|r| r.stage != "verify"));
+        let mut l = with_loose_stages(layout(&bp, &reruns_for(&bp, None)), lap);
+        hide_untaken_skips(&mut l, &taken);
+        for width in [px(700.0), px(1400.0)] {
+            let g = labelled(&bp, &l, &taken, width);
+            let back = edge(&g, "handoff", "verify");
+            assert!(back.taken && back.dashed);
+            assert!(back.points.len() > 2);
+            // Drawn once, beside the declared routes the run took.
+            assert_eq!(g.edges.iter().filter(|e| e.from == "handoff" && e.to == "verify").count(), 1);
+            assert!(edge(&g, "verify", "sync_base").taken);
+        }
+    }
+
+    #[test]
     fn feedback_loop_is_labelled() {
         let g = geometry(&builtin_layout(), &[pair("spec", "spec")], px(700.0));
         let lp = edge(&g, "spec", "spec");
