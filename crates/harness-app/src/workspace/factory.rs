@@ -921,6 +921,26 @@ pub(crate) fn stage_agent(stage: &::factory::Stage, task_kind: &AgentKind) -> Ag
     }
 }
 
+/// What Approve skill does when the skill changed since it was shown, by
+/// what the skill is now ([`::factory::skill_to_review`]).
+#[derive(Debug, PartialEq)]
+pub(crate) enum StaleApproval {
+    /// It is approved as it is now (changed back): verify can start.
+    Retry,
+    /// It needs approving as it is now: the run is held for that.
+    Hold(::factory::SkillReview),
+    /// It could not be read: the run stays as it is.
+    Stay,
+}
+
+pub(crate) fn after_stale_approval(now: std::io::Result<Option<::factory::SkillReview>>) -> StaleApproval {
+    match now {
+        Ok(None) => StaleApproval::Retry,
+        Ok(Some(review)) => StaleApproval::Hold(review),
+        Err(_) => StaleApproval::Stay,
+    }
+}
+
 /// Whether `bp` has a review stage: an agent stage whose agent is `other`
 /// (the built-in workflows review with the other agent).
 pub(crate) fn has_review_stage(bp: &Blueprint) -> bool {
@@ -6924,17 +6944,24 @@ impl HarnessWorkspace {
         match ::factory::approve_skill(&store, &::factory::repo_key(&root), &review) {
             Ok(true) => self.factory_retry(run_id, window, cx),
             Ok(false) => {
-                self.set_error_note(format!(
+                let changed = format!(
                     "{} changed since it was shown; read it again before approving",
                     review.path.display()
-                ));
-                let cwd = self.factory.runs.get(run_id).map(|l| l.cwd.clone());
-                let now = cwd.and_then(|cwd| {
-                    ::factory::skill_to_review(&cwd, &store, &::factory::repo_key(&root)).ok().flatten()
-                });
-                if let (Some(now), Some(live)) = (now, self.factory.runs.get_mut(run_id)) {
-                    live.run.skill_review = Some(now);
-                    self.save_factory_run(run_id, cx);
+                );
+                let Some(cwd) = self.factory.runs.get(run_id).map(|l| l.cwd.clone()) else {
+                    return;
+                };
+                let now = ::factory::skill_to_review(&cwd, &store, &::factory::repo_key(&root));
+                match after_stale_approval(now) {
+                    StaleApproval::Retry => return self.factory_retry(run_id, window, cx),
+                    StaleApproval::Hold(now) => {
+                        self.set_error_note(changed);
+                        if let Some(live) = self.factory.runs.get_mut(run_id) {
+                            live.run.skill_review = Some(now);
+                            self.save_factory_run(run_id, cx);
+                        }
+                    }
+                    StaleApproval::Stay => self.set_error_note(changed),
                 }
                 cx.notify();
             }
@@ -11183,6 +11210,21 @@ mod tests {
 
     fn ready_pr() -> Blueprint {
         Blueprint::builtin_named("Request to Ready PR").unwrap()
+    }
+
+    #[test]
+    fn a_stale_approval_retries_once_the_skill_is_approved_again() {
+        let review = ::factory::SkillReview {
+            source: "kept".into(),
+            path: "/s/SKILL.md".into(),
+            fingerprint: "b".into(),
+        };
+        // Changed back to what was approved: nothing to review, so retry.
+        assert_eq!(after_stale_approval(Ok(None)), StaleApproval::Retry);
+        // Changed to something new: held for that.
+        assert_eq!(after_stale_approval(Ok(Some(review.clone()))), StaleApproval::Hold(review));
+        // Unreadable: stays as it is.
+        assert_eq!(after_stale_approval(Err(std::io::Error::other("x"))), StaleApproval::Stay);
     }
 
     #[test]
