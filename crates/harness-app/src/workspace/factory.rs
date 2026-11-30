@@ -3390,7 +3390,7 @@ impl DeadlineRunner {
     }
 
     /// This runner, with git's hooks, fsmonitor and askpass off when `on`
-    /// ([`GIT_JOB_HARDENING`]). For an `unattended` run's jobs: a
+    /// ([`GIT_JOB_HARDENING`]), for git and for the git gh runs. For an `unattended` run's jobs: a
     /// repository's own config and hooks can be written by its agent or
     /// arrive with the repo, and nobody watches what they run. Off, git
     /// keeps the user's hooks (pre-push checks, git-lfs).
@@ -3452,7 +3452,9 @@ impl DeadlineRunner {
         super::factory_link::check_link(self.link.as_deref())?;
         let limit = self.limit_for(program, args);
         let mut cmd = (self.make)(program, args);
-        if self.hardened && program == "git" {
+        // gh runs git itself (`gh pr create` checks the worktree with `git
+        // status`), and its git inherits this environment.
+        if self.hardened && matches!(program, "git" | "gh") {
             harden_git(&mut cmd);
         }
         if let Some(dir) = cwd {
@@ -14392,6 +14394,27 @@ mod tests {
         run(&guarded, &["switch", "-q", "-c", "guarded"]);
         run(&guarded, &["push", "-q", "origin", "guarded"]);
         assert!(checkout.exists() && pre_push.exists());
+    }
+
+    /// `gh` runs git itself (`gh pr create` checks the worktree with `git
+    /// status`): a hardened job's gh hands its git the same config.
+    #[cfg(unix)]
+    #[test]
+    fn a_hardened_jobs_gh_passes_the_hardening_to_its_git() {
+        let echo_count = |_: &str, _: &[&str]| {
+            let mut cmd = std::process::Command::new("sh");
+            cmd.args(["-c", "printf '%s|%s' \"$GIT_CONFIG_KEY_0\" \"${GIT_ASKPASS-unset}\""]);
+            cmd.env_remove("GIT_CONFIG_COUNT").env_remove("GIT_CONFIG_KEY_0").env_remove("GIT_ASKPASS");
+            cmd
+        };
+        let run = |runner: DeadlineRunner| {
+            let out = worktrees::CommandRunner::run(&runner, None, "gh", &["pr", "create"]).unwrap();
+            out.stdout
+        };
+        let hardened = DeadlineRunner::with_command(Duration::from_secs(5), echo_count).hardened(true);
+        assert_eq!(run(hardened), "core.hooksPath|");
+        let guarded = DeadlineRunner::with_command(Duration::from_secs(5), echo_count);
+        assert_eq!(run(guarded), "|unset");
     }
 
     /// Real git, and a `program` that hangs: `gh`, or a push.
