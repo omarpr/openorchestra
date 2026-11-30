@@ -153,9 +153,29 @@ pub fn stage_dir(stage_cwd: &Path, run_id: &str, stage: &str, attempt: u32) -> P
         .join(format!("{stage}-{attempt}"))
 }
 
-/// Create the stage folder, write `prompt.md`, drop any stale `result.json`.
-/// Returns `(prompt_path, result_path)`.
-pub fn prepare_stage_dir(dir: &Path, prompt: &str) -> io::Result<(PathBuf, PathBuf)> {
+/// Create the stage folder `dir` (a [`stage_dir`] of `stage_cwd`), write
+/// `prompt.md`, drop any stale `result.json`. Returns
+/// `(prompt_path, result_path)`.
+pub fn prepare_stage_dir(
+    stage_cwd: &Path,
+    dir: &Path,
+    prompt: &str,
+) -> io::Result<(PathBuf, PathBuf)> {
+    // A repo can commit `.harness` or a folder in it as a link: refuse every
+    // one between `.harness` and `dir`, so nothing is written out of the
+    // worktree through it.
+    let harness = stage_cwd.join(".harness");
+    let inside: Vec<&Path> = dir
+        .ancestors()
+        .filter(|a| a.starts_with(&harness) && *a != harness)
+        .collect();
+    if inside.is_empty() {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            format!("{} is not under {}", dir.display(), harness.display()),
+        ));
+    }
+    crate::skills::no_links_in_harness(stage_cwd, &inside)?;
     fs::create_dir_all(dir)?;
     let prompt_path = dir.join("prompt.md");
     let result_path = dir.join("result.json");
@@ -307,11 +327,34 @@ mod tests {
         let dir = stage_dir(tmp.path(), "r1", "triage", 1);
         fs::create_dir_all(&dir).unwrap();
         fs::write(dir.join("result.json"), "old").unwrap();
-        let (prompt, result) = prepare_stage_dir(&dir, "do it").unwrap();
+        let (prompt, result) = prepare_stage_dir(tmp.path(), &dir, "do it").unwrap();
         assert_eq!(fs::read_to_string(prompt).unwrap(), "do it");
         assert!(!result.exists());
         assert_eq!(result, dir.join("result.json"));
-        prepare_stage_dir(&dir, "again").unwrap();
+        prepare_stage_dir(tmp.path(), &dir, "again").unwrap();
+    }
+
+    /// A repo can commit `.harness` (or a folder inside it) as a link; the
+    /// app's stage prompt is never written through one out of the worktree.
+    #[cfg(unix)]
+    #[test]
+    fn prepare_stage_dir_refuses_links_in_harness() {
+        use std::os::unix::fs::symlink;
+        let outside = tempfile::tempdir().unwrap();
+        for link in [".harness", ".harness/factory", ".harness/factory/r1", ".harness/factory/r1/triage-1"] {
+            let wt = tempfile::tempdir().unwrap();
+            let at = wt.path().join(link);
+            fs::create_dir_all(at.parent().unwrap()).unwrap();
+            symlink(outside.path(), &at).unwrap();
+            let dir = stage_dir(wt.path(), "r1", "triage", 1);
+            assert!(prepare_stage_dir(wt.path(), &dir, "do it").is_err(), "{link}");
+            assert_eq!(fs::read_dir(outside.path()).unwrap().count(), 0, "{link}");
+        }
+        // `.harness` a file: refused too.
+        let wt = tempfile::tempdir().unwrap();
+        fs::write(wt.path().join(".harness"), "x").unwrap();
+        let dir = stage_dir(wt.path(), "r1", "triage", 1);
+        assert!(prepare_stage_dir(wt.path(), &dir, "do it").is_err());
     }
 
     #[test]

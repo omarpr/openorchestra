@@ -6361,7 +6361,7 @@ impl HarnessWorkspace {
                 &dir.join("result.json"),
             )
         };
-        let prompt_path = match ::factory::prepare_stage_dir(&dir, &prompt) {
+        let prompt_path = match ::factory::prepare_stage_dir(&cwd, &dir, &prompt) {
             Ok((prompt_path, _)) => prompt_path,
             Err(e) => {
                 let reason = format!("could not write the {stage} prompt ({e})");

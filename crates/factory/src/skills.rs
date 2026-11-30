@@ -448,7 +448,7 @@ fn write_atomic(path: &Path, text: &str) -> io::Result<()> {
 /// Fail when `<worktree>/.harness` is a link or not a folder, or when one
 /// of `dirs` (inside it) is a link; missing ones are fine. Nothing is then
 /// removed, read or written through a link out of the worktree.
-fn no_links_in_harness(worktree: &Path, dirs: &[&Path]) -> io::Result<()> {
+pub(crate) fn no_links_in_harness(worktree: &Path, dirs: &[&Path]) -> io::Result<()> {
     let refused = |path: &Path, what: &str| {
         io::Error::new(
             io::ErrorKind::InvalidInput,

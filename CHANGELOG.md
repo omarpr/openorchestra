@@ -12,6 +12,10 @@ Unreleased is empty.
 
 ## Unreleased
 
+### Security
+
+- Factory stage prompts are never written through a `.harness` link a repo commits; the stage fails instead of writing outside the worktree.
+
 ### Fixed
 
 - Reopening phone setup right after its port was freed no longer reports "another app" using the port.
