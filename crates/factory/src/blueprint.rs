@@ -1730,6 +1730,7 @@ mod tests {
                 ".harness/proof/",
                 "Do not commit, and do not push.",
                 "Stop everything you started",
+                "Leave `git status` exactly as you found it",
                 "Never capture secrets",
                 "its own Markdown output format, in `risk_report`",
             ] {

@@ -153,16 +153,23 @@ pub trait Forge: Send + Sync {
         Err(ForgeError::Unavailable)
     }
 
-    /// Replace the body of the PR at `pr_url` with `body` and attach
-    /// `attach` (at most [`MAX_ATTACHMENTS`]). The PR is updated even when
-    /// some uploads fail: those files are returned.
+    /// Update the PR at `pr_url`: replace its body with `body`, when given
+    /// (without one the PR keeps its body, and the attachments are appended
+    /// to it), and attach `attach` (at most [`MAX_ATTACHMENTS`]). The PR is
+    /// updated even when some uploads fail: those files are returned. With
+    /// neither a body nor anything to attach there is nothing to do.
     fn edit_pr_proof(
         &self,
         _repo_dir: &Path,
         _pr_url: &str,
-        _body: &str,
+        _body: Option<&str>,
         _attach: &[Attachment],
     ) -> Result<Vec<PathBuf>, ForgeError> {
+        Err(ForgeError::Unsupported)
+    }
+
+    /// The body of the PR at `pr_url`, as it is now.
+    fn pr_body(&self, _repo_dir: &Path, _pr_url: &str) -> Result<String, ForgeError> {
         Err(ForgeError::Unsupported)
     }
 

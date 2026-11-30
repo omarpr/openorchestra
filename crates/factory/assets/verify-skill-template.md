@@ -22,6 +22,9 @@ when they are all still here.
   `curl -sf http://127.0.0.1:<port>/` until it answers: *(fill in)*
 - Stop it when you are done, and anything else you started with it
   (servers, browsers, recorders): *(fill in)*
+- Leave `git status` exactly as you found it: undo any change the install,
+  build or run made outside `.harness/` (lockfiles, build or cache folders,
+  a capture tool's folder). How to undo them on this app: *(fill in)*
 
 ## Reach a change
 

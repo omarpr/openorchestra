@@ -539,6 +539,53 @@ struct AfterVerify {
     /// not be read, which the handoff counts as changed.
     change: Option<String>,
     skill: ::factory::SkillChange,
+    /// The note the stage fails with when the attempt left the worktree
+    /// changed outside `.harness/` ([`verify_left_changes`]).
+    left: Option<String>,
+}
+
+/// The note a verify attempt that left the worktree changed fails with,
+/// from `git status --porcelain -z` (`status`): each path changed or
+/// untracked outside `.harness/` (the factory's own files), the first
+/// three named. `None` when there is none. Nothing is restored: the files
+/// may be the owner's or the agent's, so they are only named (R24).
+pub(crate) fn verify_left_changes(status: &str) -> Option<String> {
+    let mut paths = Vec::new();
+    let mut fields = status.split('\0').filter(|f| !f.is_empty());
+    while let Some(entry) = fields.next() {
+        let (Some(xy), Some(path)) = (entry.get(..2), entry.get(3..)) else {
+            continue;
+        };
+        // A rename or copy names its other path in the next field.
+        if xy.contains(['R', 'C']) {
+            fields.next();
+        }
+        let ours = path == ".harness" || path.starts_with(".harness/");
+        if !ours && !path.is_empty() {
+            paths.push(path.to_string());
+        }
+    }
+    let (first, rest) = paths.split_at(paths.len().min(3));
+    let mut named = first.join(", ");
+    match rest.len() {
+        0 if first.is_empty() => return None,
+        0 => {}
+        n => named.push_str(&format!(", and {n} more")),
+    }
+    Some(format!(
+        "verify left changes in the worktree ({named}); clean them up and Retry"
+    ))
+}
+
+/// `git status --porcelain -z` in `cwd`, read with `runner`.
+fn worktree_status(runner: &impl worktrees::CommandRunner, cwd: &Path) -> Result<String, String> {
+    let out = runner
+        .run(Some(cwd), "git", &["status", "--porcelain", "-z"])
+        .map_err(|e| e.to_string())?;
+    if out.status != Some(0) {
+        return Err(format!("git status failed: {}", out.stderr.trim()));
+    }
+    Ok(out.stdout)
 }
 
 /// The source of the verification skill a verify attempt in `cwd` was
@@ -555,11 +602,13 @@ fn rebuilt_source(cwd: &Path, store: &Path, key: &str) -> ::factory::SkillSource
 }
 
 /// Off the UI thread, once a verify attempt in `cwd` finished Done: read
-/// the branch's change on `base` ([`branch_change`]) with `runner`, and
-/// keep what the attempt learned about the skill (`save`, with whether the
-/// app `works` and its `gotchas`). Neither failing stops the run: an
-/// unread change counts as changed at the handoff, and a skill not saved
-/// is only logged.
+/// the branch's change on `base` ([`branch_change`]) with `runner`, keep
+/// what the attempt learned about the skill (`save`, with whether the app
+/// `works` and its `gotchas`), and check it left the worktree as it found
+/// it ([`verify_left_changes`]). Neither of the first two failing stops
+/// the run: an unread change counts as changed at the handoff, and a skill
+/// not saved is only logged; an unread status is only logged too (the next
+/// item's cut checks the tree again).
 fn after_verify<R: worktrees::CommandRunner + Clone>(
     runner: &R,
     cwd: &Path,
@@ -582,7 +631,11 @@ fn after_verify<R: worktrees::CommandRunner + Clone>(
                 .ok()
         })
         .unwrap_or_default();
-    AfterVerify { change, skill }
+    let left = worktree_status(runner, cwd)
+        .inspect_err(|e| log::warn!("factory: could not read the worktree's status after verify: {e}"))
+        .ok()
+        .and_then(|status| verify_left_changes(&status));
+    AfterVerify { change, skill, left }
 }
 
 /// Record on verify attempt `index` of `run` what [`after_verify`] found:
@@ -2086,14 +2139,22 @@ pub(crate) fn pr_request_with(
     Some(forge::CreatePrRequest {
         branch: branch.to_string(),
         title,
-        body: format!(
-            "{body}{notes}{sections}\n\n---\nOpened as a draft by the openOrchestra factory (run {}).",
-            run.id
-        ),
+        body: format!("{body}{notes}{sections}\n\n---\n{}.", factory_footer(&run.id)),
         base: None,
         draft: true,
         attach: proof.map(PrProof::attachments).unwrap_or_default(),
     })
+}
+
+/// The start of the line that ends the body of every PR the factory opens,
+/// whatever its run: a PR found open whose body has it was written by the
+/// factory, not by the owner (R25, R27).
+pub(crate) const FACTORY_FOOTER_MARK: &str = "Opened as a draft by the openOrchestra factory (run ";
+
+/// The line that ends the body of a PR the factory opened for run
+/// `run_id` (with a `.` after it).
+pub(crate) fn factory_footer(run_id: &str) -> String {
+    format!("{FACTORY_FOOTER_MARK}{run_id})")
 }
 
 /// The file extensions proof may have: images and videos.
@@ -2101,8 +2162,7 @@ const PROOF_EXTENSIONS: [&str; 8] = ["png", "jpg", "jpeg", "gif", "webp", "mp4",
 /// Of those, the videos, which gh gives no alt text.
 const VIDEO_EXTENSIONS: [&str; 3] = ["mp4", "mov", "webm"];
 /// The most characters of a proof caption, and of the merge-risk report,
-/// that go into a PR body (GitHub takes 65 536, and the body goes on gh's
-/// command line).
+/// that go into a PR body (GitHub takes 65 536).
 const MAX_CAPTION: usize = 300;
 const MAX_RISK_REPORT: usize = 8000;
 
@@ -2193,8 +2253,9 @@ fn checked_proof(cwd: &Path, outcome: &::factory::VerifyOutcome) -> (Vec<ProofIt
             }
             // Uploaded by its path relative to the worktree, gh's working
             // directory, with no link left in it: `./.harness/proof/…`, with
-            // `/` on every system. The body references the file by the same
-            // string, so gh rewrites the reference to the upload.
+            // `/` on every system. The body references the same file from
+            // its own folder ([`body_ref`]), so gh rewrites the reference
+            // to the upload.
             let Ok(tail) = resolved.strip_prefix(root) else {
                 return Err("outside .harness/proof/");
             };
@@ -2249,6 +2310,35 @@ pub(crate) fn proof_files(cwd: &Path, outcome: &::factory::VerifyOutcome) -> (Ve
     )
 }
 
+/// Where the PR body is written for gh to read (`--body-file`), relative to
+/// the worktree: under `.harness/`, so it is never the agent's change, and
+/// off gh's command line, which has a length limit on Windows (R26).
+pub(crate) const PR_BODY_FILE: &str = ".harness/pr-body.md";
+
+/// How the PR body references a proof file attached by `file`
+/// (`./.harness/proof/…`, relative to the worktree, gh's working
+/// directory): relative to the body file's folder, `.harness/`, the way gh
+/// reads a body file's paths, so `./proof/…`. Both name the same file, so
+/// gh rewrites the reference to the upload (R13).
+pub(crate) fn body_ref(file: &Path) -> String {
+    let file = file.to_string_lossy();
+    match file.strip_prefix("./.harness/") {
+        Some(rest) => format!("./{rest}"),
+        None => file.into_owned(),
+    }
+}
+
+/// An attached proof file's lines in the Proof section: its caption, and
+/// under it the image reference gh rewrites to the upload.
+fn proof_line(item: &ProofItem) -> String {
+    let alt = item
+        .caption
+        .replace('\\', "\\\\")
+        .replace('[', "\\[")
+        .replace(']', "\\]");
+    format!("- {}\n  ![{alt}]({})", item.caption, body_ref(&item.file.path))
+}
+
 /// What a run that verified puts in its PR: the verify outcome, the proof
 /// files to attach, and those it can't, with why.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -2288,27 +2378,47 @@ impl PrProof {
         self.items.iter().map(|i| i.file.clone()).collect()
     }
 
-    /// The `## Proof` section (`No UI change: <reason>` for a change with
-    /// no UI, `No proof of the UI change.` for one with nothing to attach,
-    /// each attached file's caption with an inline reference to it, then a
-    /// `Not attached: <path>: <why>` line for each file left out) and the
-    /// `## Merge risk` section (the risk report).
+    /// The `## Proof` section and the `## Merge risk` section (the risk
+    /// report). The Proof section leads, for an app verify found broken,
+    /// with `Verify found the change broken:` and each problem (with its fix
+    /// when one was given); then `No UI change: <reason>` for a change with
+    /// no UI, `Verify could not run the app: <reason>` for a UI change whose
+    /// app would not start, or `No proof of the UI change.` for one with
+    /// nothing to attach; then each attached file's caption with an inline
+    /// reference to it ([`body_ref`]), and a `Not attached: <path>: <why>`
+    /// line for each file left out.
     pub(crate) fn sections(&self) -> String {
         let mut lines = Vec::new();
-        if !self.outcome.ui_change {
-            lines.push(format!("No UI change: {}", one_line(self.outcome.ui_reason.trim())));
+        let outcome = &self.outcome;
+        let line = |text: &str| capped(one_line(text.trim()).trim(), MAX_CAPTION);
+        if outcome.works == ::factory::Works::Broken {
+            if outcome.problems.is_empty() {
+                lines.push("Verify found the change broken.".to_string());
+            } else {
+                lines.push("Verify found the change broken:".to_string());
+            }
+            for (problem, fix) in &outcome.problems {
+                match fix.as_deref().map(line).filter(|f| !f.is_empty()) {
+                    Some(fix) => lines.push(format!("- {} (fix: {fix})", line(problem))),
+                    None => lines.push(format!("- {}", line(problem))),
+                }
+            }
+        }
+        let reason = one_line(outcome.ui_reason.trim());
+        if !outcome.ui_change {
+            lines.push(format!("No UI change: {reason}"));
+        } else if outcome.works == ::factory::Works::CouldNotRun {
+            lines.push(match reason.trim() {
+                "" => "Verify could not run the app.".to_string(),
+                reason => format!("Verify could not run the app: {reason}"),
+            });
         } else if self.items.is_empty() {
             lines.push("No proof of the UI change.".to_string());
         }
-        // Each file under its caption: gh replaces the reference, written
-        // with the exact path it is given to attach, with the upload.
+        // Each file under its caption: gh replaces the reference to the
+        // file it is given to attach with the upload.
         for item in &self.items {
-            let alt = item
-                .caption
-                .replace('\\', "\\\\")
-                .replace('[', "\\[")
-                .replace(']', "\\]");
-            lines.push(format!("- {}\n  ![{alt}]({})", item.caption, item.file.path.to_string_lossy()));
+            lines.push(proof_line(item));
         }
         for (path, why) in &self.rejected {
             lines.push(format!("- Not attached: {path}: {why}"));
@@ -2493,6 +2603,18 @@ pub(crate) fn split_retry_note(run: &Run, bp: &Blueprint) -> Option<String> {
 /// The run of a chain a run belongs to: an item's idea, else itself.
 pub(crate) fn chain_root(run: &Run) -> &str {
     run.parent.as_deref().unwrap_or(&run.id)
+}
+
+/// The note an action on a run gets when the run can't be loaded because
+/// another run of its task, outside its chain, is active.
+pub(crate) const ANOTHER_RUN_ACTIVE_NOTE: &str = "another run of this task is active; try again once it stops";
+
+/// Whether a run of task `task_id` among `runs`, outside the chain whose
+/// root is `root` ([`chain_root`]), is active: a run of that chain is not
+/// loaded meanwhile.
+pub(crate) fn other_chain_active<'a>(runs: impl IntoIterator<Item = &'a Run>, task_id: &str, root: &str) -> bool {
+    runs.into_iter()
+        .any(|r| r.task_id == task_id && r.is_active() && chain_root(r) != root)
 }
 
 /// Whether idea `idea` was really split into items: it is `Split`, or it
@@ -2862,10 +2984,11 @@ impl Synced {
 /// deadline, so the job always returns and Restack is never held for
 /// good), then rebase the worktree's branch onto `onto` with `git`, and
 /// say what it did with the commit of `onto` it now sits on (resolved once,
-/// after the fetch; `None` when it was left alone). `published`: the branch
-/// of a run that is not an item, left alone when `<remote>/<branch>` exists
-/// after the fetch ([`Synced::Published`]); an item's branch (`None`) is
-/// always rebased. `cut`: for an item above item 1, its run's cut point and
+/// after the fetch; `None` when it was left alone). `published`: the
+/// branch left alone when `<remote>/<branch>` exists after the fetch
+/// ([`Synced::Published`]): a task branch, or an item's once its run
+/// opened a PR ([`sync_published`]); an item's branch before then (`None`)
+/// is always rebased. `cut`: for an item above item 1, its run's cut point and
 /// the branch below; only the item's own commits are replayed then (R31,
 /// [`own_commits_from`]), else (no cut point, or not in the branch's
 /// history; item 1) everything `onto` lacks. A conflict is `Err` with
@@ -2918,6 +3041,19 @@ pub(crate) fn sync_base<R: worktrees::CommandRunner>(
         worktrees::RebaseOutcome::Conflict { files } => return Err(sync_conflict_note(onto, &files)),
     };
     Ok((synced, Some(at)))
+}
+
+/// The branch a `sync_base` job of `run` (whose task's branch is
+/// `task_branch`) leaves alone once it is on the remote: a task branch, and
+/// an item's own branch once its run recorded an open PR (a verify again,
+/// or a held run's Retry, goes through sync_base after the PR is open:
+/// rewriting the branch would have its plain push refused). `None`, an
+/// item's branch before its PR, always catches up.
+pub(crate) fn sync_published(run: &Run, bp: &Blueprint, task_branch: &str) -> Option<String> {
+    match run.item {
+        None => Some(task_branch.to_string()),
+        Some(_) => open_pr_url(run, bp).map(|_| run_branch(run, task_branch)),
+    }
 }
 
 /// Abort a rebase left in progress in the worktree at `dir`
@@ -3815,23 +3951,39 @@ fn open_or_find_pr(
 }
 
 /// The PR [`open_or_find_pr_with`] opened or found: its link, the
-/// attachments that did not reach it, and why its proof could not be
-/// updated, if it could not.
+/// attachments that did not reach it, why its proof could not be updated,
+/// if it could not, the note for a PR the owner opened whose body was
+/// left as it is, and whether the request's body went to the PR.
 #[derive(Debug, Clone, PartialEq, Eq)]
 struct Opened {
     url: String,
     failed: Vec<PathBuf>,
     note: Option<String>,
+    kept: Option<&'static str>,
+    body_sent: bool,
 }
+
+/// The note for proof added to a PR the owner opened by hand, whose body
+/// the factory leaves as it is (R25).
+pub(crate) const KEPT_THEIR_BODY: &str = "added proof to a PR you opened; its description was left as you wrote it";
+
+/// The note for a PR the owner opened by hand when there was no proof file
+/// to add to it: nothing was changed.
+pub(crate) const FOUND_THEIR_PR: &str = "found a PR you opened; its description was left as you wrote it";
 
 /// [`open_or_find_pr`], with the PR's link and the attachments of `req`
 /// that did not reach it: a create's failed uploads, or every one when the
 /// create failed and the PR was found after. With `edit` (a run that
-/// verified), a PR already open gets `req`'s body and attachments
-/// ([`Forge::edit_pr_proof`]); an edit that fails leaves the PR as it was
-/// and the stage goes on, every attachment not attached and the `note`
-/// saying why. `net`'s deadlines name what was killed: a create (whose
-/// note replaces its own error) or the edit.
+/// verified), a PR already open gets `req`'s
+/// attachments ([`Forge::edit_pr_proof`]), and `req`'s body too when its
+/// own body, read first, carries any factory run's footer
+/// ([`FACTORY_FOOTER_MARK`], R25, R27). A PR the owner opened
+/// (or whose body could not be read) keeps its body: gh appends the files
+/// to it, the `kept` note saying so, and nothing is sent when there is no
+/// file. An edit that fails leaves the PR as it was and the stage goes on,
+/// every attachment not attached and the `note` saying why. `net`'s
+/// deadlines name what was killed: a create (whose note replaces its own
+/// error) or the edit.
 fn open_or_find_pr_with(
     forge: &impl Forge,
     cwd: &Path,
@@ -3840,36 +3992,100 @@ fn open_or_find_pr_with(
     net: &impl Deadlines,
 ) -> Result<Opened, String> {
     let all = || req.attach.iter().map(|a| a.path.clone()).collect::<Vec<_>>();
-    let opened = |url: String, failed: Vec<PathBuf>| Opened { url, failed, note: None };
+    let opened = |url: String, failed: Vec<PathBuf>, body_sent: bool| Opened {
+        url,
+        failed,
+        note: None,
+        kept: None,
+        body_sent,
+    };
     if let Some(pr) = live_pr_info(forge.pr_for_branch(cwd, &req.branch)) {
         if !edit {
-            return Ok(opened(pr_link(&pr), Vec::new()));
+            return Ok(opened(pr_link(&pr), Vec::new(), false));
         }
         let target = pr.url.clone().unwrap_or_else(|| pr.number.to_string());
         net.clear();
-        return Ok(match forge.edit_pr_proof(cwd, &target, &req.body, &req.attach) {
-            Ok(failed) => opened(pr_link(&pr), failed),
+        let ours = forge
+            .pr_body(cwd, &target)
+            .inspect_err(|e| log::warn!("factory: could not read the PR's body, so it is left as it is: {e}"))
+            .is_ok_and(|body| body.contains(FACTORY_FOOTER_MARK));
+        // A read killed at its deadline is not the edit's.
+        net.clear();
+        if !ours && req.attach.is_empty() {
+            return Ok(Opened {
+                kept: Some(FOUND_THEIR_PR),
+                ..opened(pr_link(&pr), Vec::new(), false)
+            });
+        }
+        let body = ours.then_some(req.body.as_str());
+        return Ok(match forge.edit_pr_proof(cwd, &target, body, &req.attach) {
+            Ok(failed) => Opened {
+                kept: (!ours).then_some(KEPT_THEIR_BODY),
+                ..opened(pr_link(&pr), failed, ours)
+            },
             Err(e) => {
                 let why = net.note("it").unwrap_or_else(|| forge_error_text(&e));
                 Opened {
-                    url: pr_link(&pr),
-                    failed: all(),
                     note: Some(format!("couldn't update the PR's proof ({why})")),
+                    ..opened(pr_link(&pr), all(), false)
                 }
             }
         });
     }
     net.clear();
     match forge.create_pr(cwd, req) {
-        Ok(pr) => Ok(opened(pr_link(&pr), pr.attach_failed)),
+        Ok(pr) => Ok(opened(pr_link(&pr), pr.attach_failed, true)),
         Err(e) => {
             let note = net.note("opening the PR");
             live_pr(forge.pr_for_branch(cwd, &req.branch))
-                .map(|url| opened(url, all()))
+                .map(|url| opened(url, all(), false))
                 .ok_or_else(|| note.unwrap_or_else(|| forge_error_text(&e)))
         }
     }
 }
+
+/// The PR body `body` (as GitHub has it now, after a partial upload
+/// rewrote the references to the files that uploaded) with each of
+/// `failed`'s files taken out of the Proof section, its caption and its
+/// image reference (which would show a broken image), and named on a
+/// `Not attached: <path>: <why>` line instead, at the end of the section.
+/// The text is otherwise kept as it is, line endings made `\n`.
+fn without_failed_uploads(body: &str, failed: &[&ProofItem], why: &str) -> String {
+    let mut lines: Vec<String> = body.lines().map(String::from).collect();
+    let mut moved = Vec::new();
+    for item in failed {
+        let reference = format!("]({})", body_ref(&item.file.path));
+        let Some(at) = lines
+            .iter()
+            .position(|l| l.trim_start().starts_with("![") && l.trim_end().ends_with(&reference))
+        else {
+            continue;
+        };
+        lines.remove(at);
+        if at > 0 && lines[at - 1] == format!("- {}", item.caption) {
+            lines.remove(at - 1);
+        }
+        moved.push(format!("- Not attached: {}: {why}", item.listed));
+    }
+    if moved.is_empty() {
+        return body.to_string();
+    }
+    // Before the blank lines that end the Proof section.
+    let risk = lines.iter().position(|l| l == "## Merge risk").unwrap_or(lines.len());
+    let mut at = risk;
+    while at > 0 && lines[at - 1].trim().is_empty() {
+        at -= 1;
+    }
+    lines.splice(at..at, moved);
+    let mut text = lines.join("\n");
+    if body.ends_with('\n') {
+        text.push('\n');
+    }
+    text
+}
+
+/// Why a proof file the PR create or edit could not upload is not attached.
+const UPLOAD_FAILED: &str = "the upload failed";
 
 /// What a PR job hands its run that verified, beside the request: its
 /// proof, and the same request with nothing attached, for a GitHub CLI
@@ -3917,20 +4133,24 @@ pub(crate) struct Delivered {
 }
 
 /// How many proof files reached the PR, the listed paths of those that
-/// did not, whether the GitHub CLI here could not attach at all, and why
-/// the proof of a PR already open could not be updated, if it could not.
+/// did not, whether the GitHub CLI here could not attach at all, why the
+/// proof of a PR already open (or its body after a partial upload) could
+/// not be updated, if it could not, and the note for a PR the owner opened
+/// whose body was left as it is ([`KEPT_THEIR_BODY`]).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct ProofReport {
     pub(crate) attached: usize,
     pub(crate) not_attached: Vec<String>,
     pub(crate) cant_attach: bool,
     pub(crate) edit_failed: Option<String>,
+    pub(crate) kept: Option<&'static str>,
 }
 
 impl ProofReport {
-    /// What the stage's note adds: [`CANT_ATTACH`] and the failed edit.
+    /// What the stage's note adds: [`CANT_ATTACH`], the failed edit and
+    /// the owner's body kept.
     pub(crate) fn note(&self) -> Option<String> {
-        let notes: Vec<&str> = [self.cant_attach.then_some(CANT_ATTACH), self.edit_failed.as_deref()]
+        let notes: Vec<&str> = [self.cant_attach.then_some(CANT_ATTACH), self.edit_failed.as_deref(), self.kept]
             .into_iter()
             .flatten()
             .collect();
@@ -3939,18 +4159,20 @@ impl ProofReport {
 }
 
 /// Open `req`'s PR or update the open one ([`open_or_find_pr_with`]),
-/// attaching `proof`'s files when the GitHub CLI can
+/// attaching the files of `plan`'s proof when the GitHub CLI can
 /// ([`Forge::supports_attach`], asked only when there are files): when it
 /// can't, the request with nothing attached goes instead, its body naming
-/// each file not attached ([`CANT_ATTACH`]).
+/// each file not attached ([`CANT_ATTACH`]). When some files of a body it
+/// sent did not upload, the body is edited once more without them
+/// ([`rewrite_after_partial_upload`]).
 fn deliver_pr(
     forge: &impl Forge,
     cwd: &Path,
     req: &forge::CreatePrRequest,
-    proof: Option<&PlanProof>,
+    plan: Option<&PlanProof>,
     net: &impl Deadlines,
 ) -> Result<Delivered, String> {
-    let (req, proof, cant_attach) = match proof {
+    let (req, proof, cant_attach) = match plan {
         Some(p) if !p.proof.items.is_empty() => {
             let can = forge.supports_attach();
             if let Some(note) = net.note("checking the GitHub CLI") {
@@ -3965,14 +4187,59 @@ fn deliver_pr(
         Some(p) => (req, Some(p.proof.clone()), false),
         None => (req, None, false),
     };
-    let Opened { url, failed, note } = open_or_find_pr_with(forge, cwd, req, proof.is_some(), net)?;
-    let proof = proof.map(|p| ProofReport {
-        attached: p.items.iter().filter(|i| !failed.contains(&i.file.path)).count(),
-        not_attached: p.not_attached(&failed),
-        cant_attach,
-        edit_failed: note,
+    let Opened {
+        url,
+        failed,
+        mut note,
+        kept,
+        body_sent,
+    } = open_or_find_pr_with(forge, cwd, req, proof.is_some(), net)?;
+    let proof = proof.map(|p| {
+        let attached = p.items.iter().filter(|i| !failed.contains(&i.file.path)).count();
+        // Some uploads failed, and the body names them: it goes again
+        // without their references, which would show broken images, so a
+        // PR that goes ready has none.
+        if body_sent && attached > 0 && !failed.is_empty() {
+            let failed_items: Vec<&ProofItem> = p.items.iter().filter(|i| failed.contains(&i.file.path)).collect();
+            if let Err(why) = rewrite_after_partial_upload(forge, cwd, &url, &failed_items, net) {
+                note.get_or_insert(format!("couldn't take the failed uploads out of the PR's description ({why})"));
+            }
+        }
+        ProofReport {
+            attached,
+            not_attached: p.not_attached(&failed),
+            cant_attach,
+            edit_failed: note,
+            kept,
+        }
     });
     Ok(Delivered { url, proof })
+}
+
+/// After a partial upload to the PR at `url`: read its body as it is now
+/// and, when it still references any of `failed`, edit it once with those
+/// references taken out ([`without_failed_uploads`]), attaching nothing.
+fn rewrite_after_partial_upload(
+    forge: &impl Forge,
+    cwd: &Path,
+    url: &str,
+    failed: &[&ProofItem],
+    net: &impl Deadlines,
+) -> Result<(), String> {
+    let target = url.trim_start_matches('#');
+    net.clear();
+    let body = forge
+        .pr_body(cwd, target)
+        .map_err(|e| net.note("reading the PR").unwrap_or_else(|| forge_error_text(&e)))?;
+    let fixed = without_failed_uploads(&body, failed, UPLOAD_FAILED);
+    if fixed == body {
+        return Ok(());
+    }
+    net.clear();
+    forge
+        .edit_pr_proof(cwd, target, Some(&fixed), &[])
+        .map(|_| ())
+        .map_err(|e| net.note("the edit").unwrap_or_else(|| forge_error_text(&e)))
 }
 
 /// Push `cwd`'s branch `req.branch` to the default remote, then open its
@@ -3998,7 +4265,7 @@ where
         .map_err(|e| net.timed_out_note("the push").unwrap_or_else(|| e.to_string()))?;
     // Building the client probes `gh --version`; one that hangs there
     // leaves every later call "unavailable", so say what hung.
-    let forge = GhCli::with_runner(runner.clone());
+    let forge = GhCli::with_runner(runner.clone()).with_body_file(PR_BODY_FILE);
     if let Some(note) = net.timed_out_note("checking the GitHub CLI") {
         return Err(note);
     }
@@ -4522,9 +4789,11 @@ fn proof_attached(run: &Run, bp: &Blueprint) -> u64 {
 /// latest verify's outcome (a run that never verified reads as an unclear
 /// one, so it is verified), in this order:
 ///
-/// - with `reverify`, a UI change verified on another change than
-///   `change` (the branch's now; `None`, or no change recorded at verify,
-///   counts as changed): [`DeliverPlan::Reverify`];
+/// - a UI change verified on another change than `change` (the branch's
+///   now; `None`, or no change recorded at verify, counts as changed):
+///   with `reverify`, [`DeliverPlan::Reverify`]; without (a stacked item
+///   CI could not run on, which nothing verifies again),
+///   [`::factory::HOLD_CHANGED`];
 /// - a risk that is not low or medium (an unknown one too):
 ///   [`::factory::HOLD_RISK_HIGH`];
 /// - for a UI change: an app that could not run
@@ -4553,8 +4822,11 @@ fn hold_plan(
             reason,
         })
     };
-    if reverify && outcome.ui_change && (change.is_none() || change != verified) {
-        return Some(DeliverPlan::Reverify);
+    if outcome.ui_change && (change.is_none() || change != verified) {
+        if reverify {
+            return Some(DeliverPlan::Reverify);
+        }
+        return hold(::factory::HOLD_CHANGED);
     }
     if !matches!(outcome.risk, Some(::factory::Risk::Low | ::factory::Risk::Medium)) {
         return hold(::factory::HOLD_RISK_HIGH);
@@ -5051,8 +5323,9 @@ impl HarnessWorkspace {
     /// or read from disk (with its snapshot) and its lease taken, the way
     /// startup does, with the rest of its chain (its idea and every item),
     /// so the chain rules see all of it. `false` when it is missing, another
-    /// instance holds its lease (with a note saying so), or a run of the
-    /// task outside its chain is active.
+    /// instance holds its lease, or a run of the task outside its chain is
+    /// active (each of the last two with a note saying so: every caller is
+    /// an action the owner just took).
     pub(crate) fn factory_load_run(&mut self, run_id: &str, task_id: &str) -> bool {
         if self.factory.runs.contains_key(run_id) {
             return true;
@@ -5076,9 +5349,8 @@ impl HarnessWorkspace {
             return false;
         }
         let root = chain_root(&run).to_string();
-        if self.factory.runs.values().any(|l| {
-            l.run.task_id == task_id && l.run.is_active() && chain_root(&l.run) != root
-        }) {
+        if other_chain_active(self.factory.runs.values().map(|l| &l.run), task_id, &root) {
+            self.set_error_note(format!("‘{}’: {ANOTHER_RUN_ACTIVE_NOTE}", task.name));
             return false;
         }
         let lease = match lease_run(&runs_dir, run_id) {
@@ -5565,12 +5837,25 @@ impl HarnessWorkspace {
                     return;
                 };
                 let due = verify_step_due(&live.run, attempts, &state);
+                // Left changes fail the stage the step began (its Retry
+                // starts it again, on a tree cleaned by hand). A step that
+                // began none (verify routed to the end, or to an approval)
+                // goes ahead, the note told.
+                let running = matches!(live.run.state, RunState::Running { .. });
                 match done {
                     Ok(done) => {
                         record_after_verify(&mut live.run, index, &done);
                         ws.save_factory_run(&run_id, cx);
-                        if due {
-                            ws.apply_factory_step(&run_id, step, window, cx);
+                        match (due, &done.left) {
+                            (false, _) => {}
+                            (true, Some(note)) if running => ws.fail_factory_run(&run_id, note, window, cx),
+                            (true, left) => {
+                                if let Some(note) = left {
+                                    let task = ws.factory_task(&run_id).map(|(n, _)| n).unwrap_or_default();
+                                    ws.set_error_note(format!("‘{task}’: {note}"));
+                                }
+                                ws.apply_factory_step(&run_id, step, window, cx);
+                            }
                         }
                     }
                     Err(note) if due => ws.fail_factory_run(&run_id, &note, window, cx),
@@ -7170,6 +7455,10 @@ impl HarnessWorkspace {
         );
         let cwd = live.cwd.clone();
         let item = live.run.item;
+        // A task branch already pushed is not rewritten, nor an item's
+        // whose PR is open; an item's own branch otherwise catches up, an
+        // item above item 1 replaying only its own commits.
+        let published = sync_published(&live.run, &live.blueprint, &task_branch);
         let attempts = live.run.attempts.len();
         let task_id = live.run.task_id.clone();
         // The cut point as the job starts: the one it replays from, and the
@@ -7188,14 +7477,18 @@ impl HarnessWorkspace {
                         let (remote, default_ref) = default_base(&git, &cwd)
                             .ok_or_else(|| "the repository has no remote to fetch from".to_string())?;
                         let onto = base_ref(item, &task_branch, &default_ref);
-                        // A task branch already pushed is not rewritten; an
-                        // item's own branch always catches up, an item above
-                        // item 1 replaying only its own commits.
-                        let published = item.is_none().then_some(task_branch.as_str());
                         let cut = sync_cut(item, old_cut.as_deref(), &onto);
                         let net = DeadlineRunner::new().linked(link.clone());
-                        let (synced, at) =
-                            sync_base(&git, &net, &cwd, &remote, &onto, published, cut, keep_conflict)?;
+                        let (synced, at) = sync_base(
+                            &git,
+                            &net,
+                            &cwd,
+                            &remote,
+                            &onto,
+                            published.as_deref(),
+                            cut,
+                            keep_conflict,
+                        )?;
                         // An item now sits on its base: its new cut point (R29).
                         let cut = item.and_then(|_| synced_cut(&git, &cwd, old_cut.as_deref(), &synced, at));
                         Ok((synced.outputs(&onto), synced.outcome(), cut))
@@ -11429,7 +11722,7 @@ mod tests {
         let req = pr_request_with(&run, "b", Some(&proof)).unwrap();
         assert_eq!(
             req.body,
-            "B\n\n## Proof\n\n- The new button\n  ![The new button](./.harness/proof/a.png)\n\
+            "B\n\n## Proof\n\n- The new button\n  ![The new button](./proof/a.png)\n\
              - Not attached: .harness/proof/log.txt: not an image or video\n\n\
              ## Merge risk\n\nLow: one file, covered by tests.\n\n\
              ---\nOpened as a draft by the openOrchestra factory (run r1)."
@@ -11441,8 +11734,13 @@ mod tests {
                 alt: "The new button".into(),
             }]
         );
-        // The reference in the body is the exact string gh is given to attach.
-        assert!(req.body.contains(&format!("]({})", req.attach[0].path.to_string_lossy())));
+        // The reference names the attached file from the body file's
+        // folder, `.harness/`, the way gh reads a body file's paths.
+        assert_eq!(Path::new(PR_BODY_FILE).parent(), Some(Path::new(".harness")));
+        let reference = body_ref(&req.attach[0].path);
+        assert_eq!(reference, "./proof/a.png");
+        assert!(req.body.contains(&format!("]({reference})")));
+        assert!(wt.path().join(".harness").join(&reference).is_file());
         // A UI change with nothing to attach says so.
         let unproven = verified_run(&[("ui_change", "yes"), ("works", "works"), ("risk_report", "Low.")]);
         let proof = PrProof::of(&unproven, &bp, wt.path()).unwrap();
@@ -11498,7 +11796,7 @@ mod tests {
         assert!(
             proof
                 .sections()
-                .contains(concat!(r"- a\b [c]", "\n", r"  ![a\\b \[c\]](./.harness/proof/a.png)")),
+                .contains(concat!(r"- a\b [c]", "\n", r"  ![a\\b \[c\]](./proof/a.png)")),
             "{}",
             proof.sections()
         );
@@ -11525,6 +11823,67 @@ mod tests {
         assert!(req.attach.is_empty());
     }
 
+    #[test]
+    fn a_broken_change_says_so_in_the_pr_body() {
+        let wt = proof_worktree(&["a.png"]);
+        let run = verified_run(&[
+            ("ui_change", "yes: the export button"),
+            ("works", "broken"),
+            (
+                "problems",
+                r#"[{"problem": "The button does\nnothing", "fix": "Wire its click handler"},
+                    {"problem": "The label is cut off"}]"#,
+            ),
+            ("proof", r#"[{"path": ".harness/proof/a.png", "caption": "Clicked, nothing"}]"#),
+            ("risk", "medium"),
+            ("risk_report", "Medium."),
+        ]);
+        let proof = PrProof::of(&run, &Blueprint::builtin(), wt.path()).unwrap();
+        assert_eq!(proof.outcome.problems.len(), 2, "{:?}", proof.outcome.problems);
+        let body = pr_request_with(&run, "b", Some(&proof)).unwrap().body;
+        assert!(
+            body.contains(
+                "## Proof\n\nVerify found the change broken:\n\
+                 - The button does nothing (fix: Wire its click handler)\n\
+                 - The label is cut off\n\
+                 - Clicked, nothing\n  ![Clicked, nothing](./proof/a.png)\n\n## Merge risk"
+            ),
+            "{body}"
+        );
+        // Broken with no problem listed still says it.
+        let run = verified_run(&[("ui_change", "yes"), ("works", "broken"), ("risk_report", "R.")]);
+        let proof = PrProof::of(&run, &Blueprint::builtin(), wt.path()).unwrap();
+        assert!(
+            proof.sections().starts_with("## Proof\n\nVerify found the change broken.\nNo proof of the UI change.\n"),
+            "{}",
+            proof.sections()
+        );
+    }
+
+    #[test]
+    fn an_app_that_could_not_run_says_so_in_the_pr_body() {
+        let wt = proof_worktree(&[]);
+        let run = verified_run(&[
+            ("ui_change", "yes: the settings page"),
+            ("works", "could_not_run"),
+            ("risk", "low"),
+            ("risk_report", "Low."),
+        ]);
+        let proof = PrProof::of(&run, &Blueprint::builtin(), wt.path()).unwrap();
+        assert_eq!(
+            proof.sections(),
+            "## Proof\n\nVerify could not run the app: the settings page\n\n## Merge risk\n\nLow."
+        );
+        // With no reason given.
+        let run = verified_run(&[("ui_change", "yes"), ("works", "could_not_run"), ("risk_report", "Low.")]);
+        let proof = PrProof::of(&run, &Blueprint::builtin(), wt.path()).unwrap();
+        assert!(proof.sections().starts_with("## Proof\n\nVerify could not run the app.\n\n"), "{}", proof.sections());
+        // No UI change: what verify could run doesn't change the line.
+        let run = verified_run(&[("ui_change", "no: docs"), ("works", "could_not_run"), ("risk_report", "Low.")]);
+        let proof = PrProof::of(&run, &Blueprint::builtin(), wt.path()).unwrap();
+        assert!(proof.sections().starts_with("## Proof\n\nNo UI change: docs\n\n"), "{}", proof.sections());
+    }
+
     /// The plan the PR job gets for `run`, verified in `wt`.
     fn plan_of(run: &Run, wt: &Path) -> PrPlan {
         let proof = PrProof::of(run, &Blueprint::builtin(), wt);
@@ -11545,16 +11904,19 @@ mod tests {
         let wt = proof_worktree(&["a.png"]);
         let plan = plan_of(&verified_run(PROVEN), wt.path());
         let unused = || Err(forge::ForgeError::Unavailable);
-        // Re-verify or Retry: the PR is open, so its body and proof are
+        // Re-verify or Retry: the PR is open, and its body is this run's
+        // (as GitHub returns it, with CRLF), so its body and proof are
         // replaced; nothing is created.
-        let forge = StubForge::new(vec![Ok(Some(pr(7, PrState::Draft)))], unused());
+        let ours = "Old body.\r\n\r\n---\r\nOpened as a draft by the openOrchestra factory (run r1).";
+        let forge = StubForge::new(vec![Ok(Some(pr(7, PrState::Draft)))], unused()).with_bodies(vec![Ok(ours.into())]);
         let done = deliver_pr(&forge, wt.path(), &plan.req, plan.proof.as_ref(), &()).unwrap();
         assert_eq!(forge.creates(), 0);
+        assert_eq!(*forge.body_reads.lock().unwrap(), vec!["https://github.com/o/r/pull/7".to_string()]);
         assert_eq!(
             *forge.edits.lock().unwrap(),
             vec![(
                 "https://github.com/o/r/pull/7".to_string(),
-                plan.req.body.clone(),
+                Some(plan.req.body.clone()),
                 plan.req.attach.clone()
             )]
         );
@@ -11562,7 +11924,7 @@ mod tests {
             done,
             Delivered {
                 url: "https://github.com/o/r/pull/7".into(),
-                proof: Some(ProofReport { attached: 1, not_attached: vec![], cant_attach: false, edit_failed: None }),
+                proof: Some(ProofReport { attached: 1, not_attached: vec![], cant_attach: false, edit_failed: None, kept: None }),
             }
         );
         let outputs = delivered_outputs(&done);
@@ -11576,6 +11938,122 @@ mod tests {
         assert!(forge.edits.lock().unwrap().is_empty());
         assert_eq!(done.proof, None);
         assert_eq!(delivered_outputs(&done), pr_outputs(Some("https://github.com/o/r/pull/7"), false));
+    }
+
+    #[test]
+    fn a_pr_opened_by_hand_keeps_its_description() {
+        use forge::PrState;
+        let wt = proof_worktree(&["a.png"]);
+        let plan = plan_of(&verified_run(PROVEN), wt.path());
+        let unused = || Err(forge::ForgeError::Unavailable);
+        let url = "https://github.com/o/r/pull/7".to_string();
+        // An earlier factory run's PR (another run id in its footer) is
+        // factory-written too: its body is replaced (R27).
+        let earlier = "Old proof.\r\n\r\n---\r\nOpened as a draft by the openOrchestra factory (run r12).";
+        let forge = StubForge::new(vec![Ok(Some(pr(7, PrState::Draft)))], unused()).with_bodies(vec![Ok(earlier.into())]);
+        let done = deliver_pr(&forge, wt.path(), &plan.req, plan.proof.as_ref(), &()).unwrap();
+        assert_eq!(
+            *forge.edits.lock().unwrap(),
+            vec![(url.clone(), Some(plan.req.body.clone()), plan.req.attach.clone())]
+        );
+        assert_eq!(done.proof.unwrap().kept, None);
+        // No factory footer (the owner's own words), or a body that could
+        // not be read: the proof is appended, the body left as it is.
+        for body in [Ok("My own words.".to_string()), Err(forge::ForgeError::CommandFailed { message: "HTTP 502".into() })] {
+            let forge = StubForge::new(vec![Ok(Some(pr(7, PrState::Draft)))], unused()).with_bodies(vec![body]);
+            let done = deliver_pr(&forge, wt.path(), &plan.req, plan.proof.as_ref(), &()).unwrap();
+            assert_eq!(forge.creates(), 0);
+            assert_eq!(*forge.edits.lock().unwrap(), vec![(url.clone(), None, plan.req.attach.clone())]);
+            let report = done.proof.clone().unwrap();
+            assert_eq!((report.attached, report.kept), (1, Some(KEPT_THEIR_BODY)));
+            assert_eq!(
+                delivered_outputs(&done)["note"],
+                serde_json::json!("added proof to a PR you opened; its description was left as you wrote it")
+            );
+        }
+        // Nothing to attach: the PR is not touched at all.
+        let run = verified_run(&[("ui_change", "no: docs"), ("works", "works"), ("risk", "low"), ("risk_report", "Low.")]);
+        let plan = plan_of(&run, wt.path());
+        let forge = StubForge::new(vec![Ok(Some(pr(7, PrState::Draft)))], unused()).with_bodies(vec![Ok("Mine.".into())]);
+        let done = deliver_pr(&forge, wt.path(), &plan.req, plan.proof.as_ref(), &()).unwrap();
+        assert!(forge.edits.lock().unwrap().is_empty());
+        assert_eq!(done.proof.unwrap().kept, Some(FOUND_THEIR_PR));
+        // The mark the check looks for starts the footer the body ends with.
+        assert!(plan.req.body.ends_with(&format!("\n---\n{}.", factory_footer("r1"))));
+        assert!(factory_footer("r1").starts_with(FACTORY_FOOTER_MARK));
+    }
+
+    #[test]
+    fn a_partial_upload_takes_the_failed_files_out_of_the_body() {
+        use forge::PrState;
+        let wt = proof_worktree(&["a.png", "b.png"]);
+        let run = verified_run(&[
+            ("ui_change", "yes"),
+            ("works", "works"),
+            (
+                "proof",
+                r#"[{"path": ".harness/proof/a.png", "caption": "A"},
+                    {"path": ".harness/proof/b.png", "caption": "B"}]"#,
+            ),
+            ("risk", "low"),
+            ("risk_report", "Low."),
+        ]);
+        let plan = plan_of(&run, wt.path());
+        assert!(plan.req.body.contains("- A\n  ![A](./proof/a.png)\n- B\n  ![B](./proof/b.png)\n\n## Merge risk"), "{}", plan.req.body);
+        // gh made the PR, rewrote a.png's reference to its upload, and
+        // left b.png's, which failed.
+        let live = plan.req.body.replace("./proof/a.png", "https://github.com/user-attachments/assets/1");
+        let b = PathBuf::from("./.harness/proof/b.png");
+        let partial = forge::PrInfo { attach_failed: vec![b.clone()], ..pr(8, PrState::Draft) };
+        let forge = StubForge::new(vec![Ok(None)], Ok(partial.clone())).with_bodies(vec![Ok(live.clone())]);
+        let done = deliver_pr(&forge, wt.path(), &plan.req, plan.proof.as_ref(), &()).unwrap();
+        let fixed = live.replace(
+            "- B\n  ![B](./proof/b.png)\n\n## Merge risk",
+            "- Not attached: .harness/proof/b.png: the upload failed\n\n## Merge risk",
+        );
+        assert_ne!(fixed, live);
+        // The body is read back and edited once, with nothing attached.
+        assert_eq!(*forge.body_reads.lock().unwrap(), vec!["https://github.com/o/r/pull/8".to_string()]);
+        assert_eq!(*forge.edits.lock().unwrap(), vec![("https://github.com/o/r/pull/8".to_string(), Some(fixed), vec![])]);
+        let report = done.proof.unwrap();
+        assert_eq!((report.attached, report.edit_failed), (1, None));
+        assert_eq!(report.not_attached, vec![".harness/proof/b.png".to_string()]);
+        // The read fails: the PR is kept, and the note says the body is stale.
+        let forge = StubForge::new(vec![Ok(None)], Ok(partial.clone()))
+            .with_bodies(vec![Err(forge::ForgeError::CommandFailed { message: "HTTP 502".into() })]);
+        let done = deliver_pr(&forge, wt.path(), &plan.req, plan.proof.as_ref(), &()).unwrap();
+        assert!(forge.edits.lock().unwrap().is_empty());
+        assert_eq!(
+            done.proof.unwrap().edit_failed.as_deref(),
+            Some("couldn't take the failed uploads out of the PR's description (HTTP 502)")
+        );
+        // Nothing uploaded: the run is held anyway, and the body left.
+        let none = forge::PrInfo { attach_failed: vec![PathBuf::from("./.harness/proof/a.png"), b], ..pr(8, PrState::Draft) };
+        let forge = StubForge::new(vec![Ok(None)], Ok(none));
+        let done = deliver_pr(&forge, wt.path(), &plan.req, plan.proof.as_ref(), &()).unwrap();
+        assert!(forge.body_reads.lock().unwrap().is_empty());
+        assert_eq!(done.proof.unwrap().attached, 0);
+    }
+
+    #[test]
+    fn without_failed_uploads_keeps_the_rest_of_the_body() {
+        let wt = proof_worktree(&["a.png", "b.png"]);
+        let mut outcome = outcome_with(&[(".harness/proof/a.png", "A"), (".harness/proof/b.png", "B")]);
+        outcome.risk_report = "Low.".into();
+        let (items, rejected) = checked_proof(wt.path(), &outcome);
+        let failed = [&items[0]];
+        // GitHub's CRLF, a file already not attached, and a footer.
+        let body = "Text.\r\n\r\n## Proof\r\n\r\n- A\r\n  ![A](./proof/a.png)\r\n- B\r\n  ![B](https://u/2)\r\n\
+                    - Not attached: x.txt: not an image or video\r\n\r\n## Merge risk\r\n\r\nLow.\r\n\r\n---\r\nfooter";
+        assert_eq!(
+            without_failed_uploads(body, &failed, "the upload failed"),
+            "Text.\n\n## Proof\n\n- B\n  ![B](https://u/2)\n- Not attached: x.txt: not an image or video\n\
+             - Not attached: .harness/proof/a.png: the upload failed\n\n## Merge risk\n\nLow.\n\n---\nfooter"
+        );
+        // A reference already gone (edited by hand): the body is as it was.
+        let gone = "## Proof\n\n- B\n  ![B](https://u/2)\n\n## Merge risk\n";
+        assert_eq!(without_failed_uploads(gone, &failed, "x"), gone);
+        assert!(rejected.is_empty());
     }
 
     #[test]
@@ -11622,7 +12100,8 @@ mod tests {
         let plan = plan_of(&run, wt.path());
         let b = PathBuf::from("./.harness/proof/b.png");
         let partial = forge::PrInfo { attach_failed: vec![b], ..pr(8, PrState::Draft) };
-        let forge = StubForge::new(vec![Ok(None)], Ok(partial));
+        // (Its body, read back, no longer references the failed file.)
+        let forge = StubForge::new(vec![Ok(None)], Ok(partial)).with_bodies(vec![Ok("Edited.".into())]);
         let done = deliver_pr(&forge, wt.path(), &plan.req, plan.proof.as_ref(), &()).unwrap();
         assert_eq!(done.url, "https://github.com/o/r/pull/8");
         assert_eq!(
@@ -11632,6 +12111,7 @@ mod tests {
                 not_attached: vec![".harness/proof/b.png".into()],
                 cant_attach: false,
                 edit_failed: None,
+                kept: None,
             })
         );
         // The create failed but the PR turned up: none of it is known to
@@ -11668,6 +12148,7 @@ mod tests {
                 not_attached: vec![".harness/proof/a.png".into()],
                 cant_attach: true,
                 edit_failed: None,
+                kept: None,
             })
         );
         let outputs = delivered_outputs(&done);
@@ -12097,6 +12578,23 @@ mod tests {
     }
 
     #[test]
+    fn a_held_run_is_not_loaded_while_another_run_of_its_task_is_active() {
+        let bp = ready_pr();
+        let held_run = verified_at_handoff(UI_VERIFY, Some("c1"), "1");
+        let (mut other, _) = Run::start("r2", "t1", "Something else", &bp, BTreeMap::new(), "5");
+        // Another run of the task is running: the held run waits, and the
+        // action says why.
+        assert!(other_chain_active([&other], "t1", chain_root(&held_run)));
+        assert_eq!(ANOTHER_RUN_ACTIVE_NOTE, "another run of this task is active; try again once it stops");
+        // Not once it stopped, nor for another task's run, nor for a run of
+        // the held run's own chain.
+        assert!(!other_chain_active([&other], "t2", chain_root(&held_run)));
+        assert!(!other_chain_active([&other], "t1", "r2"));
+        other.stop(&bp, "6");
+        assert!(!other_chain_active([&other], "t1", chain_root(&held_run)));
+    }
+
+    #[test]
     fn a_stacked_item_is_held_before_no_ci_stacked() {
         let bp = ready_pr();
         let stacked = |verify: &[(&str, &str)]| {
@@ -12110,19 +12608,25 @@ mod tests {
         };
         let run = stacked(&with(UI_VERIFY, "risk", Some("high")));
         assert_eq!(deliver_plan(&run, &bp, Some("abc"), Some("c1")), held("Merge risk high"));
-        // Its PR has no CI to run again after a re-verify: a changed
-        // branch is not verified again, and the other reasons still apply.
+        // Its PR has no CI to run again after a re-verify, so a UI change
+        // that changed since verify is held for it (an unread change
+        // counts as changed), not verified again; then the other reasons.
         let run = stacked(&with(UI_VERIFY, "proof", Some("[]")));
-        assert_eq!(deliver_plan(&run, &bp, Some("abc"), Some("c2")), held("No proof of the UI change"));
-        // Nothing to hold it for: a draft, as CI could not run.
+        assert_eq!(deliver_plan(&run, &bp, Some("abc"), Some("c2")), held("Changed after verification"));
+        assert_eq!(deliver_plan(&run, &bp, Some("abc"), Some("c1")), held("No proof of the UI change"));
         let run = stacked(UI_VERIFY);
+        assert_eq!(deliver_plan(&run, &bp, Some("abc"), Some("c2")), held("Changed after verification"));
+        assert_eq!(deliver_plan(&run, &bp, Some("abc"), None), held("Changed after verification"));
+        // With no UI change, what landed since doesn't matter.
+        let no_ui = stacked(&with(UI_VERIFY, "ui_change", Some("no: docs")));
         assert_eq!(
-            deliver_plan(&run, &bp, Some("abc"), Some("c2")),
+            deliver_plan(&no_ui, &bp, Some("abc"), Some("c2")),
             DeliverPlan::LeaveDraft {
                 url: PR_URL.into(),
                 note: NO_CI_STACKED_NOTE,
             }
         );
+        // Nothing to hold it for: a draft, as CI could not run.
         assert_eq!(
             deliver_plan(&run, &bp, Some("abc"), Some("c1")),
             DeliverPlan::LeaveDraft {
@@ -12257,6 +12761,7 @@ mod tests {
                 saved: false,
                 gotchas_added: vec!["Run make dev first.".into()],
             },
+            left: None,
         };
         record_after_verify(&mut run, index, &done);
         assert_eq!(run.attempts[index].verified_change.as_deref(), Some("c1"));
@@ -12272,6 +12777,81 @@ mod tests {
         stopped.stop(&bp, "5");
         assert_eq!(stopped.attempts.len(), attempts);
         assert!(!verify_step_due(&stopped, attempts, &state));
+    }
+
+    #[test]
+    fn verify_left_changes_names_what_is_left_outside_harness() {
+        // Only the factory's own files: nothing is left.
+        assert_eq!(verify_left_changes(""), None);
+        assert_eq!(verify_left_changes("?? .harness/\0"), None);
+        assert_eq!(verify_left_changes(" M .harness/proof/a.png\0?? .harness\0"), None);
+        // A changed lockfile and a folder a capture tool left.
+        assert_eq!(
+            verify_left_changes(" M package-lock.json\0?? test-results/\0?? .harness/\0").as_deref(),
+            Some("verify left changes in the worktree (package-lock.json, test-results/); clean them up and Retry")
+        );
+        // A rename's other path is not a path of its own; a name with a
+        // space or an arrow is read as it is.
+        assert_eq!(
+            verify_left_changes("R  new name.txt\0old -> name.txt\0").as_deref(),
+            Some("verify left changes in the worktree (new name.txt); clean them up and Retry")
+        );
+        // The first three are named.
+        assert_eq!(
+            verify_left_changes(" M a\0 M b\0 D c\0?? d\0?? e\0").as_deref(),
+            Some("verify left changes in the worktree (a, b, c, and 2 more); clean them up and Retry")
+        );
+    }
+
+    #[test]
+    fn a_verify_that_leaves_changes_fails_the_next_stage() {
+        use ::factory::StageResult;
+        let dir = temp_repo();
+        let repo = dir.path();
+        git_in(repo, &["switch", "-qc", "feat"]);
+        commit_file(repo, "b", "2", "the change");
+        // The proof and skills are the factory's: a clean tree.
+        std::fs::create_dir_all(repo.join(".harness/proof")).unwrap();
+        std::fs::write(repo.join(".harness/proof/a.png"), b"png").unwrap();
+        let done = after_verify(&NoPromptRunner, repo, Some("main"), None, true, &[]);
+        assert_eq!(done.left, None);
+        // An install rewrote a tracked file and a build left a folder.
+        std::fs::write(repo.join("b"), "rebuilt").unwrap();
+        std::fs::create_dir_all(repo.join("dist")).unwrap();
+        std::fs::write(repo.join("dist/app.js"), "x").unwrap();
+        let done = after_verify(&NoPromptRunner, repo, Some("main"), None, true, &[]);
+        assert_eq!(
+            done.left.as_deref(),
+            Some("verify left changes in the worktree (b, dist/); clean them up and Retry")
+        );
+        // The change is still read, and nothing is restored.
+        assert!(done.change.is_some());
+        assert_eq!(std::fs::read_to_string(repo.join("b")).unwrap(), "rebuilt");
+        // The stage verify's step began fails with the note, and Retry
+        // starts that stage again.
+        let bp = ready_pr();
+        let mut run = verified_at_handoff(UI_VERIFY, Some("c1"), "1");
+        let step = reverify_or_hold(&mut run, &bp, "9").unwrap();
+        assert!(matches!(step, Step::Start { ref stage, .. } if stage == "verify"), "{step:?}");
+        let mut outputs: BTreeMap<String, serde_json::Value> = UI_VERIFY
+            .iter()
+            .map(|(k, v)| (k.to_string(), serde_json::json!(v)))
+            .collect();
+        outputs.insert("problems".into(), serde_json::json!([]));
+        outputs.insert("gotchas".into(), serde_json::json!([]));
+        let step = run.apply_result(&bp, StageResult::Done { next: Some("sync_base".into()), outputs }, "10");
+        assert_eq!(step, Step::Foreman { stage: "sync_base".into() });
+        let note = done.left.unwrap();
+        assert_eq!(run.foreman_failed(&note, "11"), Step::Fail);
+        assert_eq!(
+            run.state,
+            RunState::Failed {
+                stage: "sync_base".into(),
+                reason: note
+            }
+        );
+        let step = run.retry(&bp, None, "12");
+        assert_eq!(step, Step::Foreman { stage: "sync_base".into() });
     }
 
     #[test]
@@ -12479,6 +13059,10 @@ mod tests {
         assert_eq!(no_pr_note(&run, "Export").as_deref(), Some("Yes."));
     }
 
+    /// A proof edit a [`StubForge`] saw: the PR, the body (`None`: kept)
+    /// and the attachments.
+    type ProofEdit = (String, Option<String>, Vec<forge::Attachment>);
+
     /// A forge whose `pr_for_branch` answers in turn and whose `create_pr`
     /// answers once, counting the creates.
     struct StubForge {
@@ -12487,8 +13071,15 @@ mod tests {
         creates: std::sync::atomic::AtomicUsize,
         /// The request of the last create.
         created: std::sync::Mutex<Option<forge::CreatePrRequest>>,
-        /// Each proof edit: the PR, the body and the attachments.
-        edits: std::sync::Mutex<Vec<(String, String, Vec<forge::Attachment>)>>,
+        /// Each proof edit: the PR, the body (`None`: kept) and the
+        /// attachments.
+        edits: std::sync::Mutex<Vec<ProofEdit>>,
+        /// What each body read answers, in turn; past them, unsupported.
+        bodies: std::sync::Mutex<Vec<Result<String, forge::ForgeError>>>,
+        /// Each body read's PR.
+        body_reads: std::sync::Mutex<Vec<String>>,
+        /// What each proof edit fails with after the first, if they do.
+        later_edit_error: Option<forge::ForgeError>,
         /// What `supports_attach` answers.
         attach: bool,
         /// What a proof edit fails with, if it does.
@@ -12506,9 +13097,18 @@ mod tests {
                 creates: Default::default(),
                 created: Default::default(),
                 edits: Default::default(),
+                bodies: Default::default(),
+                body_reads: Default::default(),
+                later_edit_error: None,
                 attach: true,
                 edit_error: None,
             }
+        }
+
+        /// The body reads answer `bodies`, in turn.
+        fn with_bodies(self, bodies: Vec<Result<String, forge::ForgeError>>) -> Self {
+            *self.bodies.lock().unwrap() = bodies.into_iter().rev().collect();
+            self
         }
 
         fn creates(&self) -> usize {
@@ -12551,14 +13151,18 @@ mod tests {
             &self,
             _: &Path,
             pr_url: &str,
-            body: &str,
+            body: Option<&str>,
             attach: &[forge::Attachment],
         ) -> Result<Vec<PathBuf>, forge::ForgeError> {
-            self.edits
-                .lock()
-                .unwrap()
-                .push((pr_url.to_string(), body.to_string(), attach.to_vec()));
-            self.edit_error.clone().map_or(Ok(Vec::new()), Err)
+            let mut edits = self.edits.lock().unwrap();
+            edits.push((pr_url.to_string(), body.map(String::from), attach.to_vec()));
+            let error = if edits.len() == 1 { &self.edit_error } else { &self.later_edit_error };
+            error.clone().map_or(Ok(Vec::new()), Err)
+        }
+
+        fn pr_body(&self, _: &Path, pr_url: &str) -> Result<String, forge::ForgeError> {
+            self.body_reads.lock().unwrap().push(pr_url.to_string());
+            self.bodies.lock().unwrap().pop().unwrap_or(Err(forge::ForgeError::Unsupported))
         }
 
         fn supports_attach(&self) -> bool {
@@ -13490,6 +14094,54 @@ mod tests {
         }
     }
 
+    /// A stand-in for gh: answers `--version`, `pr list` (no PR), `pr
+    /// create` (noting its arguments and the body file it was handed, in
+    /// `$LOG`) and `pr view`.
+    #[cfg(unix)]
+    const FAKE_GH: &str = r#"case "$1 $2" in
+  "--version "*) echo "gh version 2.106.0" ;;
+  "pr list") echo "[]" ;;
+  "pr create") echo "$*" >> "$LOG"; cat .harness/pr-body.md >> "$LOG" ;
+    echo https://github.com/o/r/pull/5 ;;
+  "pr view") echo '{"number":5,"state":"OPEN","isDraft":true,"title":"t","url":"https://github.com/o/r/pull/5"}' ;;
+  *) exit 1 ;;
+esac"#;
+
+    #[cfg(unix)]
+    #[test]
+    fn the_pr_job_hands_gh_the_body_in_a_file() {
+        let (dir, _remote) = repo_with_origin();
+        let repo = dir.path();
+        commit_file(repo, "b", "2", "more");
+        let logs = tempfile::tempdir().unwrap();
+        let log = logs.path().join("gh.log");
+        let log_for_gh = log.clone();
+        let net = DeadlineRunner::with_command(Duration::from_secs(60), move |name, args| {
+            if name != "gh" {
+                return real_command(name, args);
+            }
+            let mut cmd = std::process::Command::new("sh");
+            cmd.args(["-c", FAKE_GH, "gh"]).args(args).env("LOG", &log_for_gh);
+            cmd
+        });
+        let req = forge::CreatePrRequest {
+            branch: "main".into(),
+            title: "t".into(),
+            body: "A long body.".into(),
+            base: None,
+            draft: true,
+            attach: Vec::new(),
+        };
+        let done = push_and_open(&net, &net, repo, &req, None).unwrap();
+        assert_eq!(done.url, "https://github.com/o/r/pull/5");
+        // gh got the body as `.harness/pr-body.md`, which is gone after.
+        assert_eq!(
+            std::fs::read_to_string(&log).unwrap(),
+            "pr create --head main --title t --body-file .harness/pr-body.md --draft\nA long body."
+        );
+        assert!(!repo.join(PR_BODY_FILE).exists());
+    }
+
     #[cfg(unix)]
     #[test]
     fn a_slow_local_git_command_is_not_killed() {
@@ -13599,9 +14251,70 @@ mod tests {
             sync_base(&git, &net(), repo, "origin", "origin/main", Some("feat/y"), None, false).map(|(s, _)| s),
             Ok(Synced::Rebased)
         );
-        // ... and an item's branch always does, pushed or not.
+        // ... and so does an item's branch before its PR is open
+        // ([`sync_published`]), pushed or not.
         git_in(repo, &["switch", "-q", "feat/x"]);
         assert_eq!(sync_base(&git, &net(), repo, "origin", "origin/main", None, None, false).map(|(s, _)| s), Ok(Synced::Rebased));
+    }
+
+    #[test]
+    fn an_items_open_pr_branch_is_not_rewritten_by_a_reverify() {
+        use ::factory::StageResult;
+        let bp = ready_pr();
+        // Item 1 of a split idea, its PR open.
+        let mut run = verified_at_handoff(UI_VERIFY, Some("c1"), "1");
+        run.item = Some(1);
+        run.parent = Some("idea".into());
+        assert_eq!(sync_published(&run, &bp, "feat/x").as_deref(), Some("feat/x-1"));
+        // Before its PR is open an item's branch catches up; a task branch
+        // is left alone whenever it is on the remote.
+        let mut first = run.clone();
+        first.attempts.retain(|a| a.stage != "create_pr");
+        assert_eq!(sync_published(&first, &bp, "feat/x"), None);
+        first.item = None;
+        assert_eq!(sync_published(&first, &bp, "feat/x").as_deref(), Some("feat/x"));
+        // Its branch is on the remote, and main moved after its first sync.
+        let dir = temp_repo();
+        let repo = dir.path();
+        let remote = tempfile::tempdir().unwrap();
+        git_in(remote.path(), &["init", "-q", "--bare", "-b", "main"]);
+        git_in(repo, &["remote", "add", "origin", &remote.path().to_string_lossy()]);
+        git_in(repo, &["push", "-q", "origin", "main"]);
+        git_in(repo, &["switch", "-qc", "feat/x-1"]);
+        commit_file(repo, "b", "1", "item 1");
+        git_in(repo, &["push", "-q", "origin", "feat/x-1"]);
+        git_in(repo, &["switch", "-q", "main"]);
+        commit_file(repo, "c", "1", "elsewhere");
+        git_in(repo, &["push", "-q", "origin", "main"]);
+        git_in(repo, &["switch", "-q", "feat/x-1"]);
+        let head = git_in(repo, &["rev-parse", "HEAD"]);
+        // A change after verify: the handoff verifies again.
+        let step = reverify_or_hold(&mut run, &bp, "9").unwrap();
+        assert!(matches!(step, Step::Start { ref stage, .. } if stage == "verify"), "{step:?}");
+        let mut verified: BTreeMap<String, serde_json::Value> = UI_VERIFY
+            .iter()
+            .map(|(k, v)| (k.to_string(), serde_json::json!(v)))
+            .collect();
+        verified.insert("problems".into(), serde_json::json!([]));
+        verified.insert("gotchas".into(), serde_json::json!([]));
+        let step = run.apply_result(&bp, StageResult::Done { next: Some("sync_base".into()), outputs: verified }, "10");
+        assert_eq!(step, Step::Foreman { stage: "sync_base".into() });
+        // The lap's sync_base leaves the pushed branch as it is.
+        let git = GitWorktrees::new(NoPromptRunner);
+        let published = sync_published(&run, &bp, "feat/x");
+        let cut = sync_cut(run.item, run.cut_from.as_deref(), "origin/main");
+        let (synced, at) = sync_base(&git, &net(), repo, "origin", "origin/main", published.as_deref(), cut, true).unwrap();
+        assert_eq!(synced, Synced::Published("origin".into()));
+        assert_eq!(git_in(repo, &["rev-parse", "HEAD"]), head);
+        assert_eq!(synced_cut(&git, repo, run.cut_from.as_deref(), &synced, at), None);
+        // So the lap goes on to the PR, its CI, and the handoff.
+        let step = run.foreman_done(&bp, synced.outcome(), synced.outputs("origin/main"), "11");
+        assert_eq!(step, Step::Foreman { stage: "create_pr".into() });
+        let step = run.foreman_done(&bp, None, pr_outputs(Some(PR_URL), false), "12");
+        assert_eq!(step, Step::Foreman { stage: "monitor_ci".into() });
+        let green = BTreeMap::from([("commit".to_string(), serde_json::json!(head))]);
+        let step = run.foreman_done(&bp, Some("green"), green, "13");
+        assert_eq!(step, Step::Foreman { stage: "handoff".into() });
     }
 
     /// A forge for Restack: the PRs in `merged` read as merged (with the

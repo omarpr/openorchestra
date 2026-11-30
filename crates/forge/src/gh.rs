@@ -18,6 +18,9 @@ pub struct GhCli<R: CommandRunner = SystemRunner> {
     available: bool,
     /// Whether `gh pr create --help` lists `--attach`, read once.
     attach: OnceLock<bool>,
+    /// Where a PR body is written for gh to read (`--body-file`), relative
+    /// to the repo folder of the call; `None` passes it as `--body`.
+    body_file: Option<PathBuf>,
 }
 
 impl GhCli<SystemRunner> {
@@ -47,7 +50,19 @@ impl<R: CommandRunner> GhCli<R> {
             runner,
             available,
             attach: OnceLock::new(),
+            body_file: None,
         }
+    }
+
+    /// Hand each PR body to gh as a file (`--body-file <path>`) instead of
+    /// on its command line, which has a length limit on Windows: written at
+    /// `path` (relative to the repo folder of the call, its folder made if
+    /// missing) just before gh runs, and removed once it returns. gh reads
+    /// the paths the body references relative to the file's folder, falling
+    /// back to the repo folder.
+    pub fn with_body_file(mut self, path: impl Into<PathBuf>) -> Self {
+        self.body_file = Some(path.into());
+        self
     }
 
     /// The injected runner (tests assert on the exact argv it received).
@@ -94,6 +109,48 @@ impl<R: CommandRunner> GhCli<R> {
         })
     }
 
+    /// The arguments that hand gh `body`: `--body-file <path>` with the file
+    /// written ([`Self::with_body_file`]; it is removed when the guard
+    /// drops), else `--body <body>`.
+    fn body_args(
+        &self,
+        repo_dir: &Path,
+        body: &str,
+    ) -> Result<(Vec<String>, Option<BodyFile>), ForgeError> {
+        let Some(rel) = &self.body_file else {
+            return Ok((vec!["--body".to_string(), body.to_string()], None));
+        };
+        let path = repo_dir.join(rel);
+        // A file (or a link) left there is removed first, and the body goes
+        // to a new file: never written through a link to somewhere else.
+        let written = path
+            .parent()
+            .map_or(Ok(()), std::fs::create_dir_all)
+            .and_then(|()| match std::fs::remove_file(&path) {
+                Err(e) if e.kind() != std::io::ErrorKind::NotFound => Err(e),
+                _ => Ok(()),
+            })
+            .and_then(|()| {
+                std::fs::OpenOptions::new()
+                    .write(true)
+                    .create_new(true)
+                    .open(&path)
+            })
+            .and_then(|mut file| std::io::Write::write_all(&mut file, body.as_bytes()));
+        if let Err(e) = written {
+            return Err(ForgeError::CommandFailed {
+                message: format!("could not write the PR body to {}: {e}", path.display()),
+            });
+        }
+        Ok((
+            vec![
+                "--body-file".to_string(),
+                rel.to_string_lossy().into_owned(),
+            ],
+            Some(BodyFile(path)),
+        ))
+    }
+
     fn run_gh(&self, repo_dir: &Path, args: &[&str]) -> Result<CommandOutput, ForgeError> {
         self.runner
             .run(Some(repo_dir), "gh", args)
@@ -101,6 +158,22 @@ impl<R: CommandRunner> GhCli<R> {
                 message: format!("failed to spawn gh: {e}"),
             })
     }
+}
+
+/// A PR body written for gh to read, removed when dropped.
+struct BodyFile(PathBuf);
+
+impl Drop for BodyFile {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_file(&self.0);
+    }
+}
+
+/// Wire shape of `gh pr view --json body`.
+#[derive(Deserialize)]
+struct GhPrBody {
+    #[serde(default)]
+    body: String,
 }
 
 /// Wire shape of one element of `gh pr list --head <branch> --author @me
@@ -412,16 +485,10 @@ impl<R: CommandRunner> Forge for GhCli<R> {
         // or title beginning with `-` cannot be read as an option (the same
         // arg-injection discipline as the `--` terminators elsewhere).
         let attach = attach_args(&req.attach);
-        let mut args: Vec<&str> = vec![
-            "pr",
-            "create",
-            "--head",
-            &req.branch,
-            "--title",
-            &req.title,
-            "--body",
-            &req.body,
-        ];
+        let (body, body_file) = self.body_args(repo_dir, &req.body)?;
+        let mut args: Vec<&str> =
+            vec!["pr", "create", "--head", &req.branch, "--title", &req.title];
+        args.extend(body.iter().map(String::as_str));
         if let Some(base) = &req.base {
             args.extend_from_slice(&["--base", base]);
         }
@@ -430,7 +497,9 @@ impl<R: CommandRunner> Forge for GhCli<R> {
         }
         args.extend(attach.iter().map(String::as_str));
 
-        let out = self.run_gh(repo_dir, &args)?;
+        let out = self.run_gh(repo_dir, &args);
+        drop(body_file);
+        let out = out?;
         // Some attachments failed to upload: gh still made the PR, exits
         // non-zero and prints its URL. The PR is kept.
         let created = created_pr_url(&out.stdout);
@@ -621,17 +690,28 @@ impl<R: CommandRunner> Forge for GhCli<R> {
         &self,
         repo_dir: &Path,
         pr_url: &str,
-        body: &str,
+        body: Option<&str>,
         attach: &[Attachment],
     ) -> Result<Vec<PathBuf>, ForgeError> {
         self.ensure_available()?;
-        // The body goes in argv, as `create_pr`'s does: the runner has no
-        // stdin to feed `--body-file -`. The URL comes after `--`.
+        if body.is_none() && attach.is_empty() {
+            return Ok(Vec::new());
+        }
+        // The body as `create_pr` hands it (a file, when one is set: the
+        // runner has no stdin to feed `--body-file -`); none keeps the PR's
+        // own, gh appending the attachments. The URL comes after `--`.
         let attach_args = attach_args(attach);
-        let mut args: Vec<&str> = vec!["pr", "edit", "--body", body];
+        let (body_args, body_file) = match body {
+            Some(body) => self.body_args(repo_dir, body)?,
+            None => (Vec::new(), None),
+        };
+        let mut args: Vec<&str> = vec!["pr", "edit"];
+        args.extend(body_args.iter().map(String::as_str));
         args.extend(attach_args.iter().map(String::as_str));
         args.extend_from_slice(&["--", pr_url]);
-        let out = self.run_gh(repo_dir, &args)?;
+        let out = self.run_gh(repo_dir, &args);
+        drop(body_file);
+        let out = out?;
         if out.success() {
             return Ok(over_the_cap(attach));
         }
@@ -646,6 +726,24 @@ impl<R: CommandRunner> Forge for GhCli<R> {
                 out.stderr.trim()
             ),
         })
+    }
+
+    fn pr_body(&self, repo_dir: &Path, pr_url: &str) -> Result<String, ForgeError> {
+        self.ensure_available()?;
+        let out = self.run_gh(repo_dir, &["pr", "view", "--json", "body", "--", pr_url])?;
+        if !out.success() {
+            return Err(ForgeError::CommandFailed {
+                message: format!(
+                    "gh pr view failed ({}): {}",
+                    os_compat::process::exit_text(out.status),
+                    out.stderr.trim()
+                ),
+            });
+        }
+        let view: GhPrBody = serde_json::from_str(&out.stdout).map_err(|e| ForgeError::Parse {
+            message: format!("gh pr view output: {e}"),
+        })?;
+        Ok(view.body)
     }
 
     fn supports_attach(&self) -> bool {

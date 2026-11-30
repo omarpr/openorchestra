@@ -31,6 +31,10 @@ result file.
    (missing secrets or services, or the sandbox refused). With no UI change,
    set `works` from the checks you could run, and leave `proof` as `[]`.
 4. Stop everything you started: the app, any server, browser or recorder.
+   Leave `git status` exactly as you found it: undo every change the app's
+   install, build or run made outside `.harness/` (a lockfile, a build or
+   cache folder, a folder a capture tool left), so the worktree holds only
+   the change. openOrchestra fails the stage when anything else is left.
 5. Rate the merge risk with the merge-risk skill, using the proof you saved.
    Set `risk` to `low`, `medium` or `high`, and put the skill's report, in
    its own Markdown output format, in `risk_report`.

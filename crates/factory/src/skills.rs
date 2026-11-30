@@ -260,7 +260,12 @@ pub struct SkillChange {
 ///   template untouched, and it is proven;
 /// - a proven kept skill (one just saved too): `gotchas` are added under
 ///   its `## Gotchas` heading, skipping exact duplicates, empty lines, lines
-///   with a line break and lines over 300 characters, at most 10 a run.
+///   with a line break and lines over 300 characters, at most 10 a run;
+///   none once the kept file is 64 KB or more, so it stops growing.
+///
+/// A skill handed over as the kept one that is gone now (Discard skill
+/// while the stage ran) stays gone: nothing is saved, and no gotchas are
+/// added.
 ///
 /// A copy that can't be kept (missing, a link, too big, a heading gone,
 /// untouched) is not an error: nothing is saved. A `.harness`,
@@ -280,6 +285,9 @@ pub fn save_after_verify(
     }
     let dir = kept_dir(store, key)?;
     let kept = kept_skill(store, key);
+    if *source == SkillSource::Kept && kept.is_none() {
+        return Ok(change);
+    }
     let proven = kept.as_ref().is_some_and(|k| k.proven);
     if !proven && works {
         let skills = skills_dir(worktree);
@@ -296,6 +304,9 @@ pub fn save_after_verify(
     if proven_now && !gotchas.is_empty() {
         let path = dir.join("SKILL.md");
         let text = fs::read_to_string(&path)?;
+        if text.len() as u64 >= MAX_SKILL_BYTES {
+            return Ok(change);
+        }
         let (text, added) = add_gotchas(&text, gotchas);
         if !added.is_empty() {
             write_atomic(&path, &text)?;
@@ -609,6 +620,7 @@ mod tests {
             "video",
             "caption",
             "Stop it",
+            "Leave `git status` exactly as you found it",
             "before-and-after",
             "Never capture secrets",
         ] {
@@ -812,6 +824,53 @@ mod tests {
         // A skill whose Gotchas heading was removed by hand gets it back.
         let (added, _) = add_gotchas("# App\n\nstuff\n\n", &lines(&["g"]));
         assert_eq!(added, "# App\n\nstuff\n\n## Gotchas\n\n- g\n");
+    }
+
+    #[test]
+    fn a_skill_discarded_during_the_stage_stays_gone() {
+        let wt = tmp();
+        let store = tmp();
+        let (wt, store) = (wt.path(), store.path());
+        write(&store.join("k/verify/SKILL.md"), &completed());
+        write(&store.join("k/verify/meta.json"), "{\"proven\": false}");
+        let prepared = prepare_skills(wt, store, "k").unwrap();
+        assert_eq!(prepared.source, SkillSource::Kept);
+        write(&worktree_skill(wt), &completed().replace("npm", "yarn"));
+        // Discard skill while the verify ran: the working copy is not
+        // saved back, and no gotchas go anywhere.
+        let deleted = tmp();
+        discard_skill(store, "k", deleted.path()).unwrap();
+        let change =
+            save_after_verify(wt, store, "k", &SkillSource::Kept, true, &lines(&["g"])).unwrap();
+        assert_eq!(change, SkillChange::default());
+        assert_eq!(kept_skill(store, "k"), None);
+        assert!(!store.join("k/verify/SKILL.md").exists());
+        // A first draft is still kept when there was nothing to discard.
+        let change = save_after_verify(wt, store, "k", &SkillSource::Draft, true, &[]).unwrap();
+        assert!(change.saved);
+    }
+
+    #[test]
+    fn gotchas_stop_once_the_kept_skill_is_64_kb() {
+        let wt = tmp();
+        let store = tmp();
+        let (wt, store) = (wt.path(), store.path());
+        write(&store.join("k/verify/meta.json"), "{\"proven\": true}");
+        let path = store.join("k/verify/SKILL.md");
+        // At 64 KB: nothing more is added.
+        write(&path, &sized(MAX_SKILL_BYTES as usize));
+        let change =
+            save_after_verify(wt, store, "k", &SkillSource::Kept, true, &lines(&["g"])).unwrap();
+        assert!(change.gotchas_added.is_empty());
+        assert_eq!(
+            fs::read_to_string(&path).unwrap(),
+            sized(MAX_SKILL_BYTES as usize)
+        );
+        // Just under: still added.
+        write(&path, &sized(MAX_SKILL_BYTES as usize - 1));
+        let change =
+            save_after_verify(wt, store, "k", &SkillSource::Kept, true, &lines(&["g"])).unwrap();
+        assert_eq!(change.gotchas_added, lines(&["g"]));
     }
 
     #[test]

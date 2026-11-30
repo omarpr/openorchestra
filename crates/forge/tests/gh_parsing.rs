@@ -826,13 +826,13 @@ fn edit_pr_proof_replaces_the_body_and_attaches() {
                 https://github.com/o/r/pull/128";
     let gh = GhCli::with_runner(FakeRunner::new(true).ok(args, 0, PR_URL, ""));
     assert_eq!(
-        gh.edit_pr_proof(repo(), PR_URL, "new body", &attach),
+        gh.edit_pr_proof(repo(), PR_URL, Some("new body"), &attach),
         Ok(vec![])
     );
     // A partial upload updates the PR all the same.
     let gh = GhCli::with_runner(FakeRunner::new(true).ok(args, 1, PR_URL, "upload failed\n"));
     assert_eq!(
-        gh.edit_pr_proof(repo(), PR_URL, "new body", &attach),
+        gh.edit_pr_proof(repo(), PR_URL, Some("new body"), &attach),
         Ok(vec![std::path::PathBuf::from("/wt/.harness/proof/a.png")])
     );
     // Nothing to attach: the body alone; a failure is an error.
@@ -843,7 +843,7 @@ fn edit_pr_proof_replaces_the_body_and_attaches() {
         "HTTP 502\n",
     ));
     assert!(matches!(
-        gh.edit_pr_proof(repo(), PR_URL, "b", &[]),
+        gh.edit_pr_proof(repo(), PR_URL, Some("b"), &[]),
         Err(ForgeError::CommandFailed { .. })
     ));
 }
@@ -865,4 +865,146 @@ fn supports_attach_reads_help_once() {
     assert!(!old.supports_attach());
     // No gh at all: nothing is run.
     assert!(!GhCli::with_runner(FakeRunner::new(false)).supports_attach());
+}
+
+// ---- the body as a file (Windows argv limit) -------------------------------
+
+/// [`FakeRunner`], also noting what the body file at `file` held each time
+/// gh ran (`None` when there was none).
+struct ReadsBodyFile {
+    inner: FakeRunner,
+    file: std::path::PathBuf,
+    seen: Mutex<Vec<Option<String>>>,
+}
+
+impl CommandRunner for ReadsBodyFile {
+    fn run(&self, cwd: Option<&Path>, program: &str, args: &[&str]) -> io::Result<CommandOutput> {
+        if args != ["--version"] {
+            self.seen
+                .lock()
+                .unwrap()
+                .push(std::fs::read_to_string(&self.file).ok());
+        }
+        self.inner.run(cwd, program, args)
+    }
+}
+
+fn reads_body_file(dir: &Path, inner: FakeRunner) -> GhCli<ReadsBodyFile> {
+    GhCli::with_runner(ReadsBodyFile {
+        inner,
+        file: dir.join(".harness").join("pr-body.md"),
+        seen: Mutex::new(Vec::new()),
+    })
+    .with_body_file(".harness/pr-body.md")
+}
+
+#[test]
+fn create_hands_the_body_over_in_a_file() {
+    let dir = tempfile::tempdir().unwrap();
+    let args = "pr create --head feat/nav --title Add worktree navigation sidebar \
+                --body-file .harness/pr-body.md --base main";
+    let gh = reads_body_file(
+        dir.path(),
+        FakeRunner::new(true)
+            .ok(args, 0, &format!("{NEW_PR_URL}\n"), "")
+            .ok(NEW_PR_VIEW_ARGS, 0, NEW_PR_VIEW, ""),
+    );
+    // `.harness/` is made when it is missing.
+    let pr = gh.create_pr(dir.path(), &create_request()).unwrap();
+    assert_eq!(pr.number, 128);
+    // The create read the body from the file; it is gone once gh returned.
+    assert_eq!(
+        *gh.runner().seen.lock().unwrap(),
+        vec![Some("body".to_string()), None]
+    );
+    let file = dir.path().join(".harness").join("pr-body.md");
+    assert!(!file.exists());
+    // A link left at the file's place is replaced, not written through.
+    #[cfg(unix)]
+    {
+        let elsewhere = dir.path().join("elsewhere.md");
+        std::fs::write(&elsewhere, "keep").unwrap();
+        std::os::unix::fs::symlink(&elsewhere, &file).unwrap();
+        let gh = reads_body_file(
+            dir.path(),
+            FakeRunner::new(true)
+                .ok(args, 0, &format!("{NEW_PR_URL}\n"), "")
+                .ok(NEW_PR_VIEW_ARGS, 0, NEW_PR_VIEW, ""),
+        );
+        gh.create_pr(dir.path(), &create_request()).unwrap();
+        assert_eq!(gh.runner().seen.lock().unwrap()[0].as_deref(), Some("body"));
+        assert_eq!(std::fs::read_to_string(&elsewhere).unwrap(), "keep");
+        assert!(std::fs::symlink_metadata(&file).is_err());
+    }
+    // A failed create removes it too.
+    let gh = reads_body_file(
+        dir.path(),
+        FakeRunner::new(true).ok(args, 1, "", "HTTP 502\n"),
+    );
+    assert!(gh.create_pr(dir.path(), &create_request()).is_err());
+    assert_eq!(
+        *gh.runner().seen.lock().unwrap(),
+        vec![Some("body".to_string())]
+    );
+    assert!(!file.exists());
+}
+
+#[test]
+fn edit_pr_proof_hands_the_body_over_in_a_file() {
+    let dir = tempfile::tempdir().unwrap();
+    let attach = [attachment("./.harness/proof/a.png", "A")];
+    let args = "pr edit --body-file .harness/pr-body.md --attach ./.harness/proof/a.png#A \
+                -- https://github.com/o/r/pull/128";
+    let gh = reads_body_file(dir.path(), FakeRunner::new(true).ok(args, 0, PR_URL, ""));
+    assert_eq!(
+        gh.edit_pr_proof(dir.path(), PR_URL, Some("new body"), &attach),
+        Ok(vec![])
+    );
+    assert_eq!(
+        *gh.runner().seen.lock().unwrap(),
+        vec![Some("new body".to_string())]
+    );
+    assert!(!dir.path().join(".harness").join("pr-body.md").exists());
+}
+
+#[test]
+fn edit_pr_proof_without_a_body_keeps_the_prs_own() {
+    let attach = [attachment("./.harness/proof/a.png", "A")];
+    // No body flag: gh keeps the body and appends the attachment.
+    let args = "pr edit --attach ./.harness/proof/a.png#A -- https://github.com/o/r/pull/128";
+    let gh = GhCli::with_runner(FakeRunner::new(true).ok(args, 0, PR_URL, ""));
+    assert_eq!(gh.edit_pr_proof(repo(), PR_URL, None, &attach), Ok(vec![]));
+    // Nothing to send: gh is not run (the FakeRunner would panic).
+    let gh = GhCli::with_runner(FakeRunner::new(true));
+    assert_eq!(gh.edit_pr_proof(repo(), PR_URL, None, &[]), Ok(vec![]));
+}
+
+#[test]
+fn pr_body_reads_the_prs_body() {
+    let args = "pr view --json body -- https://github.com/o/r/pull/128";
+    let gh = GhCli::with_runner(FakeRunner::new(true).ok(
+        args,
+        0,
+        r#"{"body":"Adds it.\r\n\r\n---\r\nOpened by hand."}"#,
+        "",
+    ));
+    assert_eq!(
+        gh.pr_body(repo(), PR_URL).as_deref(),
+        Ok("Adds it.\r\n\r\n---\r\nOpened by hand.")
+    );
+    // A failed read is an error, never an empty body.
+    let gh = GhCli::with_runner(FakeRunner::new(true).ok(args, 1, "", "HTTP 502\n"));
+    assert!(matches!(
+        gh.pr_body(repo(), PR_URL),
+        Err(ForgeError::CommandFailed { .. })
+    ));
+    let gh = GhCli::with_runner(FakeRunner::new(true).ok(args, 0, "not json", ""));
+    assert!(matches!(
+        gh.pr_body(repo(), PR_URL),
+        Err(ForgeError::Parse { .. })
+    ));
+    assert_eq!(
+        GhCli::with_runner(FakeRunner::new(false)).pr_body(repo(), PR_URL),
+        Err(ForgeError::Unavailable)
+    );
 }
