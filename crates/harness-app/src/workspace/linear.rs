@@ -149,6 +149,25 @@ impl ToolCaller for McpCaller {
     }
 }
 
+/// Which sign-in is current. Sign out, or a sign-in that stopped working,
+/// ends it, so a token refresh begun under it is not saved afterwards.
+#[derive(Clone, Default)]
+pub(crate) struct SignInEpoch(Arc<std::sync::atomic::AtomicU64>);
+
+impl SignInEpoch {
+    pub(crate) fn current(&self) -> u64 {
+        self.0.load(std::sync::atomic::Ordering::SeqCst)
+    }
+
+    pub(crate) fn is_current(&self, epoch: u64) -> bool {
+        self.current() == epoch
+    }
+
+    pub(crate) fn end(&self) {
+        self.0.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+    }
+}
+
 /// The saved sign-in, if there is one that reads.
 pub(crate) async fn load_session(cx: &AsyncApp) -> Option<OAuthSession> {
     let read = cx.update(|cx| cx.read_credentials(CREDENTIALS_URL));
@@ -171,12 +190,17 @@ fn server_url() -> url::Url {
 
 /// Connect with the saved sign-in: [`LinearError::SignedOut`] when there is
 /// none, or Linear no longer takes it. A refreshed token is saved again.
-pub(crate) async fn connect(cx: &mut AsyncApp) -> Result<LinearConn, LinearError> {
+pub(crate) async fn connect(epoch: SignInEpoch, cx: &mut AsyncApp) -> Result<LinearConn, LinearError> {
+    let connected = epoch.current();
     let session = load_session(cx).await.ok_or(LinearError::SignedOut)?;
     let http = crate::linear_http::linear_http_client();
     let (refreshed_tx, mut refreshed_rx) = futures::channel::mpsc::unbounded::<OAuthSession>();
     cx.spawn(async move |cx| {
         while let Some(session) = refreshed_rx.next().await {
+            // Signed out since: the refreshed session is not saved back.
+            if !epoch.is_current(connected) {
+                continue;
+            }
             if let Err(e) = store_session(&session, cx).await {
                 log::warn!("could not save the refreshed Linear sign-in: {e:#}");
             }
@@ -357,6 +381,8 @@ pub(crate) struct LinearState {
     seq: u64,
     /// Comments due on runs' tickets, posted on the next factory tick.
     pending: Vec<(String, linear::Event)>,
+    /// The current sign-in ([`SignInEpoch`]).
+    epoch: SignInEpoch,
 }
 
 /// Mark `event` posted in `posted`: `true` the first time, so it is posted;
@@ -386,10 +412,10 @@ async fn search(conn: &LinearConn, label: &str, query: &str) -> Result<Vec<Ticke
 }
 
 /// The connection to use: the kept one, else a new one.
-async fn conn_or_connect(kept: Option<LinearConn>, cx: &mut AsyncApp) -> Result<LinearConn, LinearError> {
+async fn conn_or_connect(kept: Option<LinearConn>, epoch: SignInEpoch, cx: &mut AsyncApp) -> Result<LinearConn, LinearError> {
     match kept {
         Some(conn) => Ok(conn),
-        None => connect(cx).await,
+        None => connect(epoch, cx).await,
     }
 }
 
@@ -421,6 +447,9 @@ impl super::HarnessWorkspace {
                 ws.linear.signing_in = false;
                 match result {
                     Ok(()) => {
+                        // Connections of an earlier sign-in end with it.
+                        ws.linear.epoch.end();
+                        ws.linear.conn = None;
                         ws.linear.signed_in = Some(true);
                         ws.set_note("Signed in to Linear.".to_string());
                     }
@@ -435,6 +464,10 @@ impl super::HarnessWorkspace {
 
     /// **Sign out**: forget the saved sign-in.
     pub(crate) fn linear_sign_out(&mut self, cx: &mut gpui::Context<Self>) {
+        // No refresh begun before this is saved after it, and no call reuses
+        // the old connection.
+        self.linear.epoch.end();
+        self.linear.conn = None;
         cx.spawn(async move |ws, cx| {
             let result = delete_session(cx).await;
             ws.update(cx, |ws, cx| {
@@ -468,13 +501,14 @@ impl super::HarnessWorkspace {
         self.linear.loading = true;
         self.linear.note = None;
         let kept = self.linear.conn.clone();
+        let epoch = self.linear.epoch.clone();
         cx.notify();
         cx.spawn(async move |ws, cx| {
             cx.background_executor().timer(SEARCH_DEBOUNCE).await;
             if ws.update(cx, |ws, _| ws.linear.seq != seq).unwrap_or(true) {
                 return;
             }
-            let (conn, found) = match conn_or_connect(kept, cx).await {
+            let (conn, found) = match conn_or_connect(kept, epoch, cx).await {
                 Ok(conn) => {
                     let found = search(&conn, &label, &query).await;
                     (Some(conn), found)
@@ -517,9 +551,10 @@ impl super::HarnessWorkspace {
         self.linear.loading = true;
         self.linear.note = None;
         let kept = self.linear.conn.clone();
+        let epoch = self.linear.epoch.clone();
         cx.notify();
         cx.spawn_in(window, async move |ws, cx| {
-            let (conn, found) = match conn_or_connect(kept, cx).await {
+            let (conn, found) = match conn_or_connect(kept, epoch, cx).await {
                 Ok(conn) => {
                     let found = conn.ticket(&identifier).await;
                     (Some(conn), found)
@@ -600,8 +635,9 @@ impl super::HarnessWorkspace {
             };
             let body = event.comment();
             let kept = self.linear.conn.clone();
+            let epoch = self.linear.epoch.clone();
             cx.spawn(async move |ws, cx| {
-                let posted = match conn_or_connect(kept, cx).await {
+                let posted = match conn_or_connect(kept, epoch, cx).await {
                     Ok(conn) => conn.comment(&ticket.id, &body).await.map(|()| conn),
                     Err(e) => Err(e),
                 };
@@ -629,6 +665,7 @@ impl super::HarnessWorkspace {
     /// longer works, so it goes, and Settings says signed out.
     pub(crate) fn linear_signed_out(&mut self, cx: &mut gpui::Context<Self>) {
         self.linear.signed_in = Some(false);
+        self.linear.epoch.end();
         self.linear.conn = None;
         cx.spawn(async move |_, cx| {
             if let Err(e) = delete_session(cx).await {
@@ -915,5 +952,18 @@ mod tests {
         assert_eq!(body["redirect_uris"], serde_json::json!(["http://127.0.0.1:5555/callback"]));
         assert_eq!(body["scope"], "read write");
         assert_eq!(body["token_endpoint_auth_method"], "none");
+    }
+
+    #[test]
+    fn a_refresh_from_before_sign_out_is_not_saved() {
+        let epoch = SignInEpoch::default();
+        let connected = epoch.current();
+        assert!(epoch.is_current(connected), "an active sign-in saves its refreshes");
+        // A clone (the writer's) sees the same sign-in.
+        let writer = epoch.clone();
+        epoch.end();
+        assert!(!writer.is_current(connected), "after Sign out it doesn't");
+        let next = epoch.current();
+        assert!(writer.is_current(next), "the next sign-in's do");
     }
 }
