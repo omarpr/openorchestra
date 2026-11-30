@@ -419,6 +419,8 @@ pub(crate) enum EditKind {
     NewAgent,
     /// Settings → Remote's HTTPS port.
     RemotePort,
+    /// Settings → Factory → Linear's factory label.
+    LinearLabel,
 }
 
 /// An inline edit in progress: what it targets, and the single-line `Editor`
@@ -1081,6 +1083,8 @@ pub struct HarnessWorkspace {
     confirm_removal: Option<Removal>,
     /// Software factory runs and their blueprint (`factory.rs`).
     factory: factory::FactoryState,
+    /// The Linear sign-in and New Task's ticket picker.
+    linear: linear::LinearState,
 }
 
 /// Hooks that need approval before setup runs: a repo's committed ones or

@@ -14,6 +14,7 @@ Unreleased is empty.
 
 ### Added
 
+- Settings → Factory → Linear: sign in with Linear (in your browser, through Linear's official MCP server; nothing is sent to Linear until you do) and set the factory label New Task's ticket picker lists first (`factory` by default).
 - New Task's factory step lets you choose who reviews the run: the other agent (as before), the same agent as the task, or a named one. Request to Ready PR no longer needs Codex installed when you review with the task's own agent.
 
 ### Security

@@ -271,6 +271,90 @@ pub(crate) async fn sign_in(cx: &mut AsyncApp) -> anyhow::Result<()> {
     store_session(&session, cx).await.context("could not save the Linear sign-in")
 }
 
+/// The app's Linear state: whether it is signed in (unknown until read),
+/// whether a sign-in is under way, and New Task's picker.
+#[derive(Default)]
+pub(crate) struct LinearState {
+    pub(crate) signed_in: Option<bool>,
+    pub(crate) signing_in: bool,
+}
+
+impl super::HarnessWorkspace {
+    /// Read whether a Linear sign-in is saved (no call to Linear).
+    pub(crate) fn linear_check_signed_in(&mut self, cx: &mut gpui::Context<Self>) {
+        cx.spawn(async move |ws, cx| {
+            let saved = load_session(cx).await.is_some();
+            ws.update(cx, |ws, cx| {
+                ws.linear.signed_in = Some(saved);
+                cx.notify();
+            })
+            .ok();
+        })
+        .detach();
+    }
+
+    /// **Sign in with Linear**: the browser flow, then signed in.
+    pub(crate) fn linear_sign_in(&mut self, cx: &mut gpui::Context<Self>) {
+        if self.linear.signing_in {
+            return;
+        }
+        self.linear.signing_in = true;
+        self.set_note("Signing in to Linear in your browser…".to_string());
+        cx.notify();
+        cx.spawn(async move |ws, cx| {
+            let result = sign_in(cx).await;
+            ws.update(cx, |ws, cx| {
+                ws.linear.signing_in = false;
+                match result {
+                    Ok(()) => {
+                        ws.linear.signed_in = Some(true);
+                        ws.set_note("Signed in to Linear.".to_string());
+                    }
+                    Err(e) => ws.set_error_note(format!("Linear sign-in failed: {e:#}")),
+                }
+                cx.notify();
+            })
+            .ok();
+        })
+        .detach();
+    }
+
+    /// **Sign out**: forget the saved sign-in.
+    pub(crate) fn linear_sign_out(&mut self, cx: &mut gpui::Context<Self>) {
+        cx.spawn(async move |ws, cx| {
+            let result = delete_session(cx).await;
+            ws.update(cx, |ws, cx| {
+                match result {
+                    Ok(()) => {
+                        ws.linear.signed_in = Some(false);
+                        ws.set_note(SIGNED_OUT_NOTE.to_string());
+                    }
+                    Err(e) => ws.set_error_note(format!("Could not sign out of Linear: {e:#}")),
+                }
+                cx.notify();
+            })
+            .ok();
+        })
+        .detach();
+    }
+
+    /// A call came back [`LinearError::SignedOut`]: the saved sign-in no
+    /// longer works, so it goes, and Settings says signed out.
+    pub(crate) fn linear_signed_out(&mut self, cx: &mut gpui::Context<Self>) {
+        self.linear.signed_in = Some(false);
+        cx.spawn(async move |_, cx| {
+            if let Err(e) = delete_session(cx).await {
+                log::warn!("could not forget the Linear sign-in: {e:#}");
+            }
+        })
+        .detach();
+    }
+}
+
+/// What Sign out says, and where access is revoked for good.
+pub(crate) const SIGNED_OUT_NOTE: &str =
+    "Signed out. To revoke openOrchestra's access, remove it under Linear → Settings → Security & access.";
+
 #[cfg(test)]
 mod tests {
     use super::*;

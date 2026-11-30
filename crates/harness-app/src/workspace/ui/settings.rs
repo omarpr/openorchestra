@@ -618,6 +618,81 @@ impl HarnessWorkspace {
                         cx.notify();
                     })),
                 );
+
+            // ---- Linear: sign in, and the label New Task lists ---------------
+            let signed_in = self.linear.signed_in == Some(true);
+            let (status, action) = if self.linear.signing_in {
+                ("Signing in…", None)
+            } else if signed_in {
+                ("Signed in to Linear", Some("Sign out"))
+            } else {
+                ("Not signed in", Some("Sign in with Linear"))
+            };
+            let mut row = div()
+                .flex()
+                .items_center()
+                .gap_2()
+                .pb_1()
+                .child(div().flex_1().text_sm().text_color(hx.tx0).child(status));
+            if let Some(action) = action {
+                row = row.child(
+                    super::settings_remote::button(hx, action)
+                        .id("linear-sign-in-out")
+                        .on_click(cx.listener(move |ws, _, _, cx| {
+                            cx.stop_propagation();
+                            if signed_in {
+                                ws.linear_sign_out(cx);
+                            } else {
+                                ws.linear_sign_in(cx);
+                            }
+                        })),
+                );
+            }
+            let label = self.prefs.linear_label.clone();
+            let editing_label = matches!(self.edit_kind(), Some(EditKind::LinearLabel));
+            let mut label_row = div()
+                .flex()
+                .items_center()
+                .gap_2()
+                .pb_1()
+                .child(div().text_xs().text_color(hx.tx1).child("Factory label"));
+            if let Some(editor) = editing_label.then(|| self.edit_editor()).flatten() {
+                label_row = label_row.child(div().w(px(180.0)).child(self.render_input(hx, editor, cx)));
+            } else {
+                label_row = label_row.child(
+                    focus
+                        .scroll_button("linear-label", "Edit the factory label", hx, cx)
+                        .w(px(180.0))
+                        .px_2()
+                        .py_0p5()
+                        .rounded_md()
+                        .bg(hx.surface)
+                        .border_1()
+                        .border_color(hx.border)
+                        .text_xs()
+                        .font_family(hx.font_mono)
+                        .text_color(hx.tx0)
+                        .cursor_pointer()
+                        .hover(|d| d.bg(hx.surface_hover))
+                        .child(label.clone())
+                        .on_click(cx.listener(move |ws, _, window, cx| {
+                            cx.stop_propagation();
+                            ws.begin_edit(EditKind::LinearLabel, &label, "factory", window, cx);
+                        })),
+                );
+            }
+            body = body
+                .child(section_title("Linear"))
+                .child(row)
+                .child(hint(
+                    "Picking tickets in New Task and commenting on them calls Linear's servers. Nothing is sent until you sign in.",
+                    hx,
+                ))
+                .child(label_row)
+                .child(hint(
+                    "New Task's ticket picker lists open tickets with this label first.",
+                    hx,
+                ));
         }
 
         if sec == S::Notifications {
