@@ -12,6 +12,8 @@ Unreleased is empty.
 
 ## Unreleased
 
+## 1.7.0 - 2026-11-30
+
 ### Added
 
 - Factory runs (preview): tick "Run as factory" in New Task to triage, implement and open a draft PR on their own, following the built-in Request to PR workflow.
