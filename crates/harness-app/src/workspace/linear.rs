@@ -277,6 +277,38 @@ pub(crate) async fn sign_in(cx: &mut AsyncApp) -> anyhow::Result<()> {
 pub(crate) struct LinearState {
     pub(crate) signed_in: Option<bool>,
     pub(crate) signing_in: bool,
+    /// The open connection, kept between the picker's calls.
+    conn: Option<LinearConn>,
+    /// The picker's last results, and why there are none.
+    pub(crate) results: Vec<Ticket>,
+    pub(crate) note: Option<String>,
+    /// A search or pick is under way.
+    pub(crate) loading: bool,
+    /// The latest search or pick: an answer to an older one is dropped.
+    seq: u64,
+}
+
+/// How long the picker waits after a keystroke before it searches.
+const SEARCH_DEBOUNCE: Duration = Duration::from_millis(300);
+
+/// What the picker's query asks for: the factory label's tickets when it is
+/// empty, one ticket by identifier, else a text search.
+async fn search(conn: &LinearConn, label: &str, query: &str) -> Result<Vec<Ticket>, LinearError> {
+    if query.is_empty() {
+        conn.tickets(Some(label), None).await
+    } else if linear::is_identifier(query) {
+        Ok(conn.ticket(query).await?.into_iter().collect())
+    } else {
+        conn.tickets(None, Some(query)).await
+    }
+}
+
+/// The connection to use: the kept one, else a new one.
+async fn conn_or_connect(kept: Option<LinearConn>, cx: &mut AsyncApp) -> Result<LinearConn, LinearError> {
+    match kept {
+        Some(conn) => Ok(conn),
+        None => connect(cx).await,
+    }
 }
 
 impl super::HarnessWorkspace {
@@ -338,10 +370,142 @@ impl super::HarnessWorkspace {
         .detach();
     }
 
+    /// Search the picker's query (see [`search`]), a moment after the last
+    /// keystroke; only while signed in and New Task is open.
+    pub(crate) fn linear_search(&mut self, cx: &mut gpui::Context<Self>) {
+        if self.linear.signed_in != Some(true) {
+            return;
+        }
+        let Some(dialog) = self.new_task.as_ref() else {
+            return;
+        };
+        let query = dialog.ticket_query.read(cx).text(cx).trim().to_string();
+        let label = self.prefs.linear_label.clone();
+        self.linear.seq += 1;
+        let seq = self.linear.seq;
+        self.linear.loading = true;
+        self.linear.note = None;
+        let kept = self.linear.conn.clone();
+        cx.notify();
+        cx.spawn(async move |ws, cx| {
+            cx.background_executor().timer(SEARCH_DEBOUNCE).await;
+            if ws.update(cx, |ws, _| ws.linear.seq != seq).unwrap_or(true) {
+                return;
+            }
+            let (conn, found) = match conn_or_connect(kept, cx).await {
+                Ok(conn) => {
+                    let found = search(&conn, &label, &query).await;
+                    (Some(conn), found)
+                }
+                Err(e) => (None, Err(e)),
+            };
+            ws.update(cx, |ws, cx| {
+                if ws.linear.seq != seq {
+                    return;
+                }
+                ws.linear.loading = false;
+                if conn.is_some() {
+                    ws.linear.conn = conn;
+                }
+                match found {
+                    Ok(tickets) => {
+                        ws.linear.note = tickets.is_empty().then(|| {
+                            if query.is_empty() {
+                                format!("No open tickets labelled “{label}”.")
+                            } else {
+                                "No tickets match.".to_string()
+                            }
+                        });
+                        ws.linear.results = tickets;
+                    }
+                    Err(e) => ws.linear_failed(e, cx),
+                }
+                cx.notify();
+            })
+            .ok();
+        })
+        .detach();
+    }
+
+    /// Pick ticket `identifier`: it is fetched in full, then the dialog's
+    /// name and brief take it ([`apply_pick`]).
+    pub(crate) fn linear_pick(&mut self, identifier: String, window: &mut gpui::Window, cx: &mut gpui::Context<Self>) {
+        self.linear.seq += 1;
+        let seq = self.linear.seq;
+        self.linear.loading = true;
+        self.linear.note = None;
+        let kept = self.linear.conn.clone();
+        cx.notify();
+        cx.spawn_in(window, async move |ws, cx| {
+            let (conn, found) = match conn_or_connect(kept, cx).await {
+                Ok(conn) => {
+                    let found = conn.ticket(&identifier).await;
+                    (Some(conn), found)
+                }
+                Err(e) => (None, Err(e)),
+            };
+            ws.update_in(cx, |ws, window, cx| {
+                if ws.linear.seq != seq {
+                    return;
+                }
+                ws.linear.loading = false;
+                if conn.is_some() {
+                    ws.linear.conn = conn;
+                }
+                match found {
+                    Ok(Some(ticket)) => ws.linear_apply_pick(ticket, window, cx),
+                    Ok(None) => ws.linear.note = Some(format!("Linear has no ticket {identifier}.")),
+                    Err(e) => ws.linear_failed(e, cx),
+                }
+                cx.notify();
+            })
+            .ok();
+        })
+        .detach();
+    }
+
+    fn linear_apply_pick(&mut self, ticket: Ticket, window: &mut gpui::Window, cx: &mut gpui::Context<Self>) {
+        let Some(dialog) = self.new_task.as_mut() else {
+            return;
+        };
+        let name = dialog.name.read(cx).text(cx);
+        let brief = dialog.brief.read(cx).text(cx);
+        let (name, brief, picked) = apply_pick(&name, &brief, dialog.picked.as_ref(), &ticket);
+        dialog.name.update(cx, |e, cx| e.set_text(name, window, cx));
+        dialog.brief.update(cx, |e, cx| e.set_text(brief, window, cx));
+        dialog.picked = Some(picked);
+    }
+
+    /// ✕ on the picked ticket: the name and brief go back ([`drop_pick`]).
+    pub(crate) fn linear_drop_pick(&mut self, window: &mut gpui::Window, cx: &mut gpui::Context<Self>) {
+        let Some(dialog) = self.new_task.as_mut() else {
+            return;
+        };
+        let Some(picked) = dialog.picked.take() else {
+            return;
+        };
+        let name = dialog.name.read(cx).text(cx);
+        let brief = dialog.brief.read(cx).text(cx);
+        let (name, brief) = drop_pick(&name, &brief, &picked);
+        dialog.name.update(cx, |e, cx| e.set_text(name, window, cx));
+        dialog.brief.update(cx, |e, cx| e.set_text(brief, window, cx));
+        cx.notify();
+    }
+
+    /// A picker call failed: say why in the picker.
+    fn linear_failed(&mut self, e: LinearError, cx: &mut gpui::Context<Self>) {
+        if e == LinearError::SignedOut {
+            self.linear_signed_out(cx);
+        }
+        self.linear.conn = None;
+        self.linear.note = Some(e.to_string());
+    }
+
     /// A call came back [`LinearError::SignedOut`]: the saved sign-in no
     /// longer works, so it goes, and Settings says signed out.
     pub(crate) fn linear_signed_out(&mut self, cx: &mut gpui::Context<Self>) {
         self.linear.signed_in = Some(false);
+        self.linear.conn = None;
         cx.spawn(async move |_, cx| {
             if let Err(e) = delete_session(cx).await {
                 log::warn!("could not forget the Linear sign-in: {e:#}");
@@ -349,6 +513,57 @@ impl super::HarnessWorkspace {
         })
         .detach();
     }
+}
+
+/// The ticket picked in New Task, with the name and brief the dialog had
+/// before the first pick (to give back when it is dropped).
+#[derive(Debug, Clone, PartialEq)]
+pub(crate) struct PickedTicket {
+    pub(crate) ticket: Ticket,
+    pub(crate) name_was: String,
+    pub(crate) brief_was: String,
+}
+
+/// The dialog's name and brief once `ticket` is picked (`previous` the pick
+/// it replaces): each becomes the ticket's (its identifier; the brief line)
+/// only when it is blank or still the previous pick's, so text the owner
+/// typed is never overwritten.
+pub(crate) fn apply_pick(
+    name: &str,
+    brief: &str,
+    previous: Option<&PickedTicket>,
+    ticket: &Ticket,
+) -> (String, String, PickedTicket) {
+    let was_pick_name = |p: &PickedTicket| name == p.ticket.identifier;
+    let was_pick_brief = |p: &PickedTicket| brief == linear::brief_line(&p.ticket.identifier);
+    let name_free = name.trim().is_empty() || previous.is_some_and(was_pick_name);
+    let brief_free = brief.trim().is_empty() || previous.is_some_and(was_pick_brief);
+    let picked = PickedTicket {
+        ticket: ticket.clone(),
+        name_was: match previous {
+            Some(p) if was_pick_name(p) => p.name_was.clone(),
+            _ => name.to_string(),
+        },
+        brief_was: match previous {
+            Some(p) if was_pick_brief(p) => p.brief_was.clone(),
+            _ => brief.to_string(),
+        },
+    };
+    (
+        if name_free { ticket.identifier.clone() } else { name.to_string() },
+        if brief_free { linear::brief_line(&ticket.identifier) } else { brief.to_string() },
+        picked,
+    )
+}
+
+/// The dialog's name and brief once `picked` is dropped: each that is still
+/// the ticket's goes back to what it was before the pick.
+pub(crate) fn drop_pick(name: &str, brief: &str, picked: &PickedTicket) -> (String, String) {
+    let id = &picked.ticket.identifier;
+    (
+        if name == id { picked.name_was.clone() } else { name.to_string() },
+        if brief == linear::brief_line(id) { picked.brief_was.clone() } else { brief.to_string() },
+    )
 }
 
 /// What Sign out says, and where access is revoked for good.
@@ -453,5 +668,47 @@ mod tests {
         // And a call that comes back signed out says so.
         let (conn, _) = conn(vec![("list_issues", Err(LinearError::SignedOut))], &ALL);
         assert_eq!(futures::executor::block_on(conn.tickets(None, Some("x"))), Err(LinearError::SignedOut));
+    }
+
+    fn picked(identifier: &str) -> linear::Ticket {
+        linear::Ticket {
+            id: format!("id-{identifier}"),
+            identifier: identifier.into(),
+            title: "t".into(),
+            description: String::new(),
+            url: String::new(),
+            labels: vec![],
+            state: None,
+        }
+    }
+
+    #[test]
+    fn picking_keeps_what_the_owner_typed() {
+        // Nothing typed: the ticket fills both.
+        let (name, brief, first) = apply_pick("", "  ", None, &picked("ENG-1"));
+        assert_eq!(name, "ENG-1");
+        assert_eq!(brief, "Execute the ticket ENG-1 and follow its acceptance criteria.");
+        // Typed text is kept.
+        let (name, brief, _) = apply_pick("Login fix", "Do the login fix", None, &picked("ENG-1"));
+        assert_eq!((name.as_str(), brief.as_str()), ("Login fix", "Do the login fix"));
+        // Picking another replaces only the earlier pick's text.
+        let (name, brief, second) = apply_pick(&name_of(&first), &brief_of(&first), Some(&first), &picked("ENG-2"));
+        assert_eq!(name, "ENG-2");
+        assert_eq!(brief, "Execute the ticket ENG-2 and follow its acceptance criteria.");
+        // Dropping it gives back what was there before the first pick.
+        assert_eq!(drop_pick(&name, &brief, &second), (String::new(), "  ".to_string()));
+        // An edit after the pick is kept on drop.
+        let edited = format!("{brief} Also the logout bug.");
+        assert_eq!(drop_pick("ENG-2", &edited, &second), (String::new(), edited.clone()));
+        let (name, _, kept) = apply_pick("Mine", "", None, &picked("ENG-3"));
+        assert_eq!(drop_pick(&name, "", &kept).0, "Mine");
+    }
+
+    fn name_of(p: &PickedTicket) -> String {
+        p.ticket.identifier.clone()
+    }
+
+    fn brief_of(p: &PickedTicket) -> String {
+        linear::brief_line(&p.ticket.identifier)
     }
 }

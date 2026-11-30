@@ -478,6 +478,12 @@ struct NewTaskDialog {
     brief_image_notes: Vec<String>,
     /// Images pasted so far, numbering their `pasted-<n>` names.
     pasted_images: usize,
+    /// The Linear ticket picker's search box; its results are on
+    /// [`linear::LinearState`].
+    ticket_query: Entity<Editor>,
+    _ticket_sub: gpui::Subscription,
+    /// The Linear ticket picked, attached to the task on Create.
+    picked: Option<linear::PickedTicket>,
 }
 
 /// An image in the New Task Brief, with its thumbnail built once.

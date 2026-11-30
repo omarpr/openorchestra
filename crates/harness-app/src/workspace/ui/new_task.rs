@@ -311,6 +311,7 @@ impl HarnessWorkspace {
                                 )
                             }),
                     )
+                    .children(self.render_new_task_ticket(hx, cx))
                     .child(
                         div()
                             .flex()
@@ -628,6 +629,107 @@ impl HarnessWorkspace {
             .child(list)
             .children(permissions)
             .children(self.render_new_task_review_agent(hx, cx))
+    }
+
+    /// "Linear ticket", while signed in to Linear: the picked ticket with
+    /// ✕, else a search box and the tickets it found (the factory label's
+    /// when it is empty).
+    fn render_new_task_ticket(&self, hx: &HarnessTheme, cx: &mut Context<Self>) -> Option<AnyElement> {
+        if self.linear.signed_in != Some(true) {
+            return None;
+        }
+        let dialog = self.new_task.as_ref()?;
+        let label = div()
+            .flex()
+            .items_center()
+            .gap_2()
+            .child(
+                div()
+                    .text_xs()
+                    .font_weight(gpui::FontWeight::SEMIBOLD)
+                    .text_color(hx.tx2)
+                    .child("Linear ticket"),
+            )
+            .when(self.linear.loading, |d| d.child(div().text_xs().text_color(hx.tx2).child("…")));
+        let mut col = div().flex().flex_col().gap_1().child(label);
+        if let Some(picked) = &dialog.picked {
+            let t = &picked.ticket;
+            col = col.child(
+                div()
+                    .flex()
+                    .items_center()
+                    .gap_2()
+                    .px_2()
+                    .py_1()
+                    .rounded_md()
+                    .border_1()
+                    .border_color(hx.border)
+                    .child(div().text_xs().font_family(hx.font_mono).text_color(hx.accent).child(t.identifier.clone()))
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w_0()
+                            .text_sm()
+                            .text_color(hx.tx0)
+                            .whitespace_nowrap()
+                            .overflow_hidden()
+                            .text_ellipsis()
+                            .child(t.title.clone()),
+                    )
+                    .child(
+                        modal_button("new-task-ticket-drop", format!("Drop {}", t.identifier), hx)
+                            .child("✕")
+                            .on_click(cx.listener(|ws, _, window, cx| {
+                                cx.stop_propagation();
+                                ws.linear_drop_pick(window, cx);
+                            })),
+                    ),
+            );
+            return Some(col.into_any_element());
+        }
+        col = col.child(dialog_input(task_input("Linear ticket", &dialog.ticket_query, false, None, hx, cx)));
+        let mut list = div().flex().flex_col().gap_0p5();
+        for (i, t) in self.linear.results.iter().take(8).enumerate() {
+            let pick = t.identifier.clone();
+            let labels = t.labels.join(", ");
+            list = list.child(
+                modal_control(
+                    ("new-task-ticket", i),
+                    format!("Ticket {}: {}", t.identifier, t.title),
+                    gpui::Role::Button,
+                    hx,
+                )
+                .flex()
+                .items_center()
+                .gap_2()
+                .h(px(28.0))
+                .px_2()
+                .cursor_pointer()
+                .hover(|d| d.bg(hx.surface_hover))
+                .on_click(cx.listener(move |ws, _, window, cx| {
+                    cx.stop_propagation();
+                    ws.linear_pick(pick.clone(), window, cx);
+                }))
+                .child(div().flex_none().text_xs().font_family(hx.font_mono).text_color(hx.tx1).child(t.identifier.clone()))
+                .child(
+                    div()
+                        .flex_1()
+                        .min_w_0()
+                        .text_sm()
+                        .text_color(hx.tx0)
+                        .whitespace_nowrap()
+                        .overflow_hidden()
+                        .text_ellipsis()
+                        .child(t.title.clone()),
+                )
+                .child(div().flex_none().text_xs().text_color(hx.tx2).child(labels)),
+            );
+        }
+        col = col.child(list);
+        if let Some(note) = &self.linear.note {
+            col = col.child(div().text_xs().text_color(hx.tx2).child(note.clone()));
+        }
+        Some(col.into_any_element())
     }
 
     /// "Review agent", for a workflow with a review stage: who runs it.

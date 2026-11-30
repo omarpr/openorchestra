@@ -122,6 +122,16 @@ impl HarnessWorkspace {
                 }
             })
         });
+        let ticket_query = cx.new(|cx| {
+            let mut e = Editor::single_line(window, cx);
+            e.set_placeholder_text("Search tickets, or ENG-123", window, cx);
+            e
+        });
+        let ticket_sub = cx.subscribe(&ticket_query, |ws, _, event, cx| {
+            if matches!(event, editor::EditorEvent::BufferEdited) {
+                ws.linear_search(cx);
+            }
+        });
         window.focus(&name.focus_handle(cx), cx);
         let listed: Vec<&str> = self
             .factory
@@ -152,9 +162,15 @@ impl HarnessWorkspace {
             brief_images: Vec::new(),
             brief_image_notes: Vec::new(),
             pasted_images: 0,
+            ticket_query,
+            _ticket_sub: ticket_sub,
+            picked: None,
         });
         self.edit = None;
         self.menu = None;
+        // The tickets with the factory label, listed as the dialog opens.
+        self.linear.results.clear();
+        self.linear_search(cx);
         cx.notify();
     }
 
