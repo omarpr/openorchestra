@@ -164,6 +164,12 @@ struct LiveRun {
     /// A nudge, correction or resume whose send failed, to be sent once
     /// more on the next tick. Not persisted.
     resend: Option<Resend>,
+    /// The skills the latest verify attempt was handed, set at its launch
+    /// ([`prepare_verify_launch`]). Not persisted: after a restart it is
+    /// `None`, and its source is worked out again when it is needed.
+    // Read once the verify stage's result is applied (milestone 5 task 4).
+    #[allow(dead_code)]
+    skills: Option<::factory::PreparedSkills>,
 }
 
 /// What this session has done towards continuing a run that waits out a
@@ -418,6 +424,7 @@ fn adopt_run(
         watch,
         limit: LimitWait::default(),
         resend: None,
+        skills: None,
     };
     (live, interrupted)
 }
@@ -446,7 +453,68 @@ fn item_live(parent: &LiveRun, run: Run, lease: std::fs::File) -> LiveRun {
         watch: ScreenWatch::default(),
         limit: LimitWait::default(),
         resend: None,
+        skills: None,
     }
+}
+
+/// `<data_dir>/factory/repos`: where openOrchestra keeps each repo's
+/// verification skill (`<repo key>/verify/SKILL.md`).
+fn skill_store(data_dir: &Path) -> PathBuf {
+    data_dir.join("factory").join("repos")
+}
+
+/// Before the verify stage's attempt of `live` renders its prompt: hand it
+/// the repo's skills ([`::factory::prepare_skills`], keyed by `repo_root`,
+/// the main worktree of the run's repo, in `store`) and a free port, as its
+/// `skills` input, and keep what was handed on `live`. Any other stage:
+/// nothing. The error is the reason the stage fails with.
+fn prepare_verify_launch(
+    live: &mut LiveRun,
+    stage: &str,
+    store: &Path,
+    repo_root: Option<&Path>,
+) -> Result<(), String> {
+    if live.blueprint.verify_stage() != Some(stage)
+        || live.run.current().is_none_or(|cur| cur.stage != stage)
+    {
+        return Ok(());
+    }
+    let fail = |e: &dyn std::fmt::Display| format!("could not prepare the verify skills ({e})");
+    let root = repo_root.ok_or_else(|| fail(&"the task's repository is not known"))?;
+    let key = ::factory::repo_key(root);
+    let prepared = ::factory::prepare_skills(&live.cwd, store, &key).map_err(|e| fail(&e))?;
+    let port = free_port().map_err(|e| fail(&e))?;
+    if let Some(cur) = live.run.current_mut() {
+        cur.inputs
+            .insert("skills".into(), verify_skills_input(&prepared, port));
+    }
+    live.skills = Some(prepared);
+    Ok(())
+}
+
+/// The verify stage's `skills` input: the two skill paths, what the
+/// verification skill is, and the port to start the app on. A kept skill no
+/// run has proven is a draft too, so a working run can complete it before
+/// it is saved.
+fn verify_skills_input(prepared: &::factory::PreparedSkills, port: u16) -> String {
+    let what = match prepared.source {
+        ::factory::SkillSource::Repo(_) => "the repo's own; don't change it",
+        _ if prepared.draft => "a draft: complete it as you learn the app",
+        _ => "kept by openOrchestra",
+    };
+    format!(
+        "verification skill: {} ({what})\nmerge-risk skill: {}\nport: {port}",
+        prepared.verify.display(),
+        prepared.merge_risk.display()
+    )
+}
+
+/// A port nothing listens on now: bound on 127.0.0.1 and let go. Another
+/// program could take it before the app starts; that small race is
+/// accepted.
+fn free_port() -> std::io::Result<u16> {
+    let listener = std::net::TcpListener::bind(("127.0.0.1", 0))?;
+    Ok(listener.local_addr()?.port())
 }
 
 /// The workflow every run falls back to, and New Task starts on.
@@ -3895,6 +3963,7 @@ impl HarnessWorkspace {
                 watch: ScreenWatch::default(),
                 limit: LimitWait::default(),
                 resend: None,
+                skills: None,
             },
         );
         // New Task starts on this workflow next time.
@@ -4916,13 +4985,22 @@ impl HarnessWorkspace {
             }
             None => (task_kind, Vec::new()),
         };
+        let repo_root = self.factory_repo_root(run_id);
+        // The verify stage is handed its skills and a port, as an input its
+        // prompt shows.
+        let store = skill_store(&self.data_dir);
+        if let Some(live) = self.factory.runs.get_mut(run_id)
+            && let Err(reason) = prepare_verify_launch(live, stage, &store, repo_root.as_deref())
+        {
+            return self.fail_factory_run(run_id, &reason, window, cx);
+        }
         // No git runs in a worktree whose git link was changed (see
         // factory_link), and no agent starts there: the launch checks it,
         // off the UI thread, before it runs anything in the worktree
         // (`.harness/`'s local exclude too), and a wrong one fails the
         // stage ([`Self::factory_stage_link_refused`]).
         let link = super::state::StageLink {
-            repo_root: self.factory_repo_root(run_id),
+            repo_root,
             worktree: cwd.clone(),
         };
         let dir = ::factory::stage_dir(&cwd, run_id, stage, attempt);
@@ -9580,7 +9658,90 @@ mod tests {
             watch: ScreenWatch::default(),
             limit: LimitWait::default(),
             resend: None,
+            skills: None,
         }
+    }
+
+    #[test]
+    fn verify_launch_sets_skills_and_port_inputs() {
+        let wt = tempfile::tempdir().unwrap();
+        let repo = tempfile::tempdir().unwrap();
+        let data = tempfile::tempdir().unwrap();
+        let store = skill_store(data.path());
+        let mut live = live_run(wt.path().to_str().unwrap(), &[3]);
+        assert_eq!(live.blueprint.verify_stage(), Some("verify"));
+        // Another stage is handed nothing.
+        prepare_verify_launch(&mut live, "triage", &store, Some(repo.path())).unwrap();
+        assert!(live.skills.is_none());
+        assert!(!live.run.current().unwrap().inputs.contains_key("skills"));
+        // A verify attempt whose `skills` input still holds what the stage
+        // before it left there.
+        let mut attempt = live.run.attempts[0].clone();
+        attempt.stage = "verify".into();
+        attempt.inputs.insert("skills".into(), "stale implement outputs".into());
+        live.run.attempts.push(attempt);
+        prepare_verify_launch(&mut live, "verify", &store, Some(repo.path())).unwrap();
+        let prepared = live.skills.clone().expect("kept for after the stage");
+        assert_eq!(prepared.source, ::factory::SkillSource::Draft);
+        let copy = wt.path().join(".harness").join("skills").join("verify").join("SKILL.md");
+        assert_eq!(prepared.verify, copy);
+        assert!(prepared.verify.is_file() && prepared.merge_risk.is_file());
+        let skills = live.run.current().unwrap().inputs["skills"].clone();
+        let lines: Vec<&str> = skills.lines().collect();
+        assert_eq!(lines.len(), 3, "{skills}");
+        assert_eq!(
+            lines[0],
+            format!(
+                "verification skill: {} (a draft: complete it as you learn the app)",
+                prepared.verify.display()
+            )
+        );
+        assert_eq!(lines[1], format!("merge-risk skill: {}", prepared.merge_risk.display()));
+        let port: u16 = lines[2].strip_prefix("port: ").unwrap().parse().unwrap();
+        assert_ne!(port, 0);
+        // The prompt shows them, not the stale text.
+        let prompt = ::factory::render_stage_prompt(
+            &live.blueprint,
+            &live.run,
+            live.run.current().unwrap(),
+            Path::new("/r.json"),
+        );
+        assert!(prompt.contains(&skills), "{prompt}");
+        assert!(!prompt.contains("stale implement outputs"));
+        // Kept skills are keyed by the repo, not the worktree. One no run
+        // has proven is still a draft to complete.
+        let key = ::factory::repo_key(repo.path());
+        let kept_dir = store.join(&key).join("verify");
+        std::fs::create_dir_all(&kept_dir).unwrap();
+        std::fs::write(kept_dir.join("SKILL.md"), "kept").unwrap();
+        prepare_verify_launch(&mut live, "verify", &store, Some(repo.path())).unwrap();
+        assert_eq!(live.skills.as_ref().unwrap().source, ::factory::SkillSource::Kept);
+        let skills = &live.run.current().unwrap().inputs["skills"];
+        assert!(skills.contains("(a draft: complete it as you learn the app)"), "{skills}");
+        // A proven one is kept as it is.
+        std::fs::write(kept_dir.join("meta.json"), "{\"proven\": true}").unwrap();
+        prepare_verify_launch(&mut live, "verify", &store, Some(repo.path())).unwrap();
+        assert_eq!(live.skills.as_ref().unwrap().source, ::factory::SkillSource::Kept);
+        let skills = &live.run.current().unwrap().inputs["skills"];
+        assert!(skills.contains("(kept by openOrchestra)"), "{skills}");
+        // The repo's own skill, handed where it is in the worktree.
+        let own = wt.path().join("skills").join("verification").join("SKILL.md");
+        std::fs::create_dir_all(own.parent().unwrap()).unwrap();
+        std::fs::write(&own, "own").unwrap();
+        prepare_verify_launch(&mut live, "verify", &store, Some(repo.path())).unwrap();
+        let prepared = live.skills.clone().unwrap();
+        assert_eq!(prepared.verify, own);
+        let skills = &live.run.current().unwrap().inputs["skills"];
+        assert!(
+            skills.starts_with(&format!(
+                "verification skill: {} (the repo's own; don't change it)\n",
+                prepared.verify.display()
+            )),
+            "{skills}"
+        );
+        // No known repo: the stage fails with the reason.
+        let err = prepare_verify_launch(&mut live, "verify", &store, None).unwrap_err();
+        assert!(err.starts_with("could not prepare the verify skills ("), "{err}");
     }
 
     #[test]

@@ -9,6 +9,7 @@ pub mod prompt;
 pub mod result;
 pub mod review;
 pub mod run;
+pub mod skills;
 pub mod store;
 
 pub use blueprint::{
@@ -26,6 +27,10 @@ pub use run::{
     chain_advance, chain_hold, chain_release, item_branch, outputs_lines, Exchange, ParkedOn, Run,
     RunState, StageAttempt, StallCause, Step, HOLD_CHANGED, HOLD_COULD_NOT_RUN, HOLD_NOT_ATTACHED,
     HOLD_NO_PROOF, HOLD_RISK_HIGH, MAX_ATTEMPTS, MAX_ITEMS, REVERIFY_LAP, STOPPED_REASON,
+};
+pub use skills::{
+    discard_skill, kept_skill, prepare_skills, repo_key, repo_skill, save_after_verify, KeptSkill,
+    PreparedSkills, SkillChange, SkillSource,
 };
 pub use store::{
     keep_prompt, kept_prompt_path, lease_run, load_blueprint_snapshot, load_runs,
