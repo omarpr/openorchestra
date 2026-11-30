@@ -12,6 +12,10 @@ Unreleased is empty.
 
 ## Unreleased
 
+### Added
+
+- New Task's factory step lets you choose who reviews the run: the other agent (as before), the same agent as the task, or a named one. Request to Ready PR no longer needs Codex installed when you review with the task's own agent.
+
 ### Security
 
 - SECURITY.md now describes what unattended factory workflows trust, what the app guards on its own side, and what the merge gate can't promise.

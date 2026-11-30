@@ -147,6 +147,7 @@ impl HarnessWorkspace {
             workflow,
             factory_refusal: None,
             approvals: std::collections::BTreeMap::new(),
+            review_agent: None,
             step: Default::default(),
             brief_images: Vec::new(),
             brief_image_notes: Vec::new(),
@@ -204,6 +205,17 @@ impl HarnessWorkspace {
 
     /// Pick the workflow the dialog's factory run follows; its approval
     /// ticks start over from that workflow's marks.
+    /// Pick who reviews the dialog's factory run ([`review_agent_options`]).
+    ///
+    /// [`review_agent_options`]: crate::workspace::factory::review_agent_options
+    pub(crate) fn pick_new_task_review_agent(&mut self, choice: Option<String>, cx: &mut Context<Self>) {
+        if let Some(dialog) = self.new_task.as_mut() {
+            dialog.review_agent = choice;
+            dialog.factory_refusal = None;
+            cx.notify();
+        }
+    }
+
     pub(crate) fn pick_new_task_workflow(&mut self, name: &str, cx: &mut Context<Self>) {
         let Some(dialog) = self.new_task.as_mut() else {
             return;
@@ -222,10 +234,12 @@ impl HarnessWorkspace {
     /// is created, with the closures [`Self::start_factory_run`] uses.
     fn new_task_factory_refusal(&self, workflow: &str) -> Option<String> {
         let kind = default_enabled_agent(&self.prefs)?;
+        let review = self.new_task.as_ref().and_then(|d| d.review_agent.clone());
         crate::workspace::factory::factory_start_refusal(
             &self.factory.workflows,
             workflow,
             &kind,
+            review.as_deref(),
             &crate::workspace::factory::agent_on_path,
             &|k| self.has_command_override(k),
         )
@@ -355,6 +369,7 @@ impl HarnessWorkspace {
         }
         let factory = dialog.factory && offered;
         let workflow = dialog.workflow.clone();
+        let review_agent = dialog.review_agent.clone();
         let Some(approvals) = crate::workspace::factory::take_submit_approvals(
             factory,
             &brief,
@@ -402,7 +417,7 @@ impl HarnessWorkspace {
             None => self.create_named(&name, &brief, &images, branch.as_deref(), window, cx),
         };
         if factory && let Some(task_id) = task_id {
-            self.start_factory_run(&task_id, &brief, &workflow, approvals, window, cx);
+            self.start_factory_run(&task_id, &brief, &workflow, approvals, review_agent.as_deref(), window, cx);
         }
     }
 

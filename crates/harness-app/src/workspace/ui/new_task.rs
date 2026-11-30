@@ -627,6 +627,67 @@ impl HarnessWorkspace {
             )
             .child(list)
             .children(permissions)
+            .children(self.render_new_task_review_agent(hx, cx))
+    }
+
+    /// "Review agent", for a workflow with a review stage: who runs it.
+    fn render_new_task_review_agent(&self, hx: &HarnessTheme, cx: &mut Context<Self>) -> Option<AnyElement> {
+        use crate::workspace::factory::{agent_on_path, has_review_stage, review_agent_options};
+        if !self.new_task_workflow().is_some_and(has_review_stage) {
+            return None;
+        }
+        let chosen = self.new_task.as_ref()?.review_agent.clone();
+        let installed: Vec<AgentKind> = AgentKind::known().into_iter().filter(agent_on_path).collect();
+        let mut list = div()
+            .flex()
+            .flex_col()
+            .gap_0p5()
+            .p_1()
+            .rounded_md()
+            .border_1()
+            .border_color(hx.border);
+        for (i, (choice, label)) in review_agent_options(&installed).into_iter().enumerate() {
+            let on = choice == chosen;
+            list = list.child(
+                modal_control(
+                    ("new-task-review-agent", i),
+                    format!("Review agent: {label}"),
+                    gpui::Role::RadioButton,
+                    hx,
+                )
+                .aria_toggled(toggled(on))
+                .flex()
+                .items_center()
+                .gap_2()
+                .h(px(28.0))
+                .px_2()
+                .cursor_pointer()
+                .when(on, |d| d.bg(tint(hx.accent, 0.10)))
+                .hover(|d| d.bg(hx.surface_hover))
+                .on_click(cx.listener(move |ws, _, _, cx| {
+                    cx.stop_propagation();
+                    ws.pick_new_task_review_agent(choice.clone(), cx);
+                }))
+                .child(checkbox_box(on, hx))
+                .child(div().text_sm().text_color(project_name_color(on, hx)).child(label)),
+            );
+        }
+        Some(
+            div()
+                .flex()
+                .flex_col()
+                .gap_1()
+                .mt_1()
+                .child(
+                    div()
+                        .text_xs()
+                        .font_weight(gpui::FontWeight::SEMIBOLD)
+                        .text_color(hx.tx2)
+                        .child("Review agent"),
+                )
+                .child(list)
+                .into_any_element(),
+        )
     }
 
     /// The workflow step's row per stage: the stage's name, then its "Ask me

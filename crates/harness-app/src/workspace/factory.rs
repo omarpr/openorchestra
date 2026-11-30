@@ -871,13 +871,34 @@ pub(crate) fn factory_start_refusal(
     workflows: &[Blueprint],
     workflow: &str,
     task_kind: &AgentKind,
+    review_agent: Option<&str>,
     installed: &dyn Fn(&AgentKind) -> bool,
     overridden: &dyn Fn(&AgentKind) -> bool,
 ) -> Option<String> {
     match workflows.iter().find(|w| w.name == workflow) {
         None => Some(unlisted_workflow_note(workflow)),
-        Some(bp) => workflow_refusal(bp, task_kind, installed, overridden),
+        Some(bp) => {
+            let bp = with_review_agent(bp, task_kind, review_agent);
+            workflow_refusal(&bp, task_kind, installed, overridden)
+        }
     }
+}
+
+/// New Task's choices for a run's review agent: the other agent (the
+/// workflow's own `other`), the task's own, then each of `installed` the
+/// factory can drive, as `(choice, label)`.
+pub(crate) fn review_agent_options(installed: &[AgentKind]) -> Vec<(Option<String>, String)> {
+    let mut options = vec![
+        (None, "Other agent".to_string()),
+        (Some("same".to_string()), "Same as the task".to_string()),
+    ];
+    options.extend(
+        installed
+            .iter()
+            .filter(|kind| factory_supported(kind))
+            .map(|kind| (Some(kind.as_str().to_string()), agent_display(kind))),
+    );
+    options
 }
 
 /// The workflow New Task's picker starts on: the one last started while it
@@ -898,6 +919,35 @@ pub(crate) fn stage_agent(stage: &::factory::Stage, task_kind: &AgentKind) -> Ag
         Some("other") => AgentKind::Codex,
         Some(name) => AgentKind::from(name),
     }
+}
+
+/// Whether `bp` has a review stage: an agent stage whose agent is `other`
+/// (the built-in workflows review with the other agent).
+pub(crate) fn has_review_stage(bp: &Blueprint) -> bool {
+    bp.stages
+        .values()
+        .any(|s| !bp.is_foreman(s) && s.agent.as_deref() == Some("other"))
+}
+
+/// `bp` as a run that chose its review agent (`review`) follows it: every
+/// `other` stage runs on `same` (the task's own agent, `task_kind`) or the
+/// named agent. `None` keeps `other`. Applied to the run's own copy at
+/// start, so the workflow is untouched and the run keeps its choice.
+pub(crate) fn with_review_agent(bp: &Blueprint, task_kind: &AgentKind, review: Option<&str>) -> Blueprint {
+    let mut bp = bp.clone();
+    let Some(review) = review else {
+        return bp;
+    };
+    let agent = match review {
+        "same" => task_kind.as_str().to_string(),
+        name => name.to_string(),
+    };
+    for stage in bp.stages.values_mut() {
+        if stage.agent.as_deref() == Some("other") {
+            stage.agent = Some(agent.clone());
+        }
+    }
+    bp
 }
 
 /// The agent that runs `bp`'s stage `stage` on a task of `task_kind`; the
@@ -5110,12 +5160,14 @@ impl HarnessWorkspace {
     /// follows that copy from then on. Refused, with a note and nothing
     /// created, for a task the factory cannot run, or a workflow stage
     /// whose agent it cannot start.
+    #[allow(clippy::too_many_arguments)]
     pub(crate) fn start_factory_run(
         &mut self,
         task_id: &str,
         request: &str,
         workflow: &str,
         approvals: BTreeMap<String, bool>,
+        review_agent: Option<&str>,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
@@ -5129,7 +5181,7 @@ impl HarnessWorkspace {
             .workflows
             .iter()
             .find(|w| w.name == workflow)
-            .cloned()
+            .map(|w| with_review_agent(w, &task.agent_kind, review_agent))
         else {
             self.set_error_note(format!(
                 "‘{}’: {}",
@@ -11095,6 +11147,45 @@ mod tests {
     }
 
     #[test]
+    fn the_runs_review_agent_wins_over_other() {
+        let ready = ready_pr();
+        assert!(has_review_stage(&ready));
+        assert!(!has_review_stage(&Blueprint::builtin()));
+        let claude = AgentKind::ClaudeCode;
+        let agent_of = |bp: &Blueprint, stage: &str| stage_agent_named(bp, stage, &claude);
+        // None: today's rule, the other agent.
+        let other = with_review_agent(&ready, &claude, None);
+        assert_eq!(agent_of(&other, "self_review"), AgentKind::Codex);
+        // Same as the task.
+        let same = with_review_agent(&ready, &claude, Some("same"));
+        assert_eq!(agent_of(&same, "self_review"), AgentKind::ClaudeCode);
+        assert_eq!(same.stage("self_review").unwrap().agent.as_deref(), Some("claude-code"));
+        // A named agent.
+        let codex = with_review_agent(&ready, &AgentKind::Codex, Some("codex"));
+        assert_eq!(stage_agent_named(&codex, "self_review", &AgentKind::Codex), AgentKind::Codex);
+        // Stages that aren't `other` keep their agent; the copy still loads
+        // as a snapshot does.
+        assert_eq!(agent_of(&same, "implement"), AgentKind::ClaudeCode);
+        let no_files = |_: &str| -> std::io::Result<String> { Err(std::io::Error::other("no files")) };
+        let yaml = same.to_yaml();
+        assert!(Blueprint::parse(&yaml, &no_files).is_ok(), "{yaml}");
+        // The workflow itself is untouched.
+        assert_eq!(ready.stage("self_review").unwrap().agent.as_deref(), Some("other"));
+    }
+
+    #[test]
+    fn refusal_follows_the_review_choice() {
+        let no_codex = |k: &AgentKind| *k != AgentKind::Codex;
+        let never = |_: &AgentKind| false;
+        let claude = AgentKind::ClaudeCode;
+        let other = with_review_agent(&ready_pr(), &claude, None);
+        let refused = workflow_refusal(&other, &claude, &no_codex, &never).expect("refused");
+        assert!(refused.contains("self_review"), "{refused}");
+        let same = with_review_agent(&ready_pr(), &claude, Some("same"));
+        assert_eq!(workflow_refusal(&same, &claude, &no_codex, &never), None);
+    }
+
+    #[test]
     fn a_missing_stage_agent_refuses_the_run() {
         let no_codex = |k: &AgentKind| *k != AgentKind::Codex;
         let never = |_: &AgentKind| false;
@@ -11185,22 +11276,42 @@ mod tests {
                 &workflows,
                 "Request to Ready PR",
                 &claude,
+                None,
                 &no_codex,
                 &never
             ),
             Some("self_review needs Codex, which isn't installed".to_string())
         );
+        // Reviewing with the task's own agent needs no Codex.
         assert_eq!(
-            factory_start_refusal(&workflows, "Request to Ready PR", &claude, &all, &never),
+            factory_start_refusal(&workflows, "Request to Ready PR", &claude, Some("same"), &no_codex, &never),
             None
         );
         assert_eq!(
-            factory_start_refusal(&workflows, "Request to PR", &claude, &no_codex, &never),
+            factory_start_refusal(&workflows, "Request to Ready PR", &claude, None, &all, &never),
             None
         );
         assert_eq!(
-            factory_start_refusal(&workflows, "Gone", &claude, &all, &never),
+            factory_start_refusal(&workflows, "Request to PR", &claude, None, &no_codex, &never),
+            None
+        );
+        assert_eq!(
+            factory_start_refusal(&workflows, "Gone", &claude, None, &all, &never),
             Some("The factory workflow ‘Gone’ is not listed any more.".to_string())
+        );
+    }
+
+    #[test]
+    fn review_agent_options_lead_with_other_and_same() {
+        let installed = [AgentKind::ClaudeCode, AgentKind::OpenCode, AgentKind::Codex];
+        assert_eq!(
+            review_agent_options(&installed),
+            vec![
+                (None, "Other agent".to_string()),
+                (Some("same".to_string()), "Same as the task".to_string()),
+                (Some("claude-code".to_string()), agent_display(&AgentKind::ClaudeCode)),
+                (Some("codex".to_string()), agent_display(&AgentKind::Codex)),
+            ]
         );
     }
 

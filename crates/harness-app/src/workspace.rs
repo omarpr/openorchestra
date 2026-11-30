@@ -463,6 +463,10 @@ struct NewTaskDialog {
     /// chosen workflow whenever "Run as factory" is on or another workflow is
     /// picked; empty while it is off.
     approvals: std::collections::BTreeMap<String, bool>,
+    /// Who reviews the factory run, for a workflow with a review stage:
+    /// `None` the workflow's other agent, `same` the task's own, else an
+    /// agent by name ([`factory::review_agent_options`]).
+    review_agent: Option<String>,
     /// The screen shown: a factory run picks its workflow on a second one.
     step: factory::NewTaskStep,
     /// Images dropped or pasted into the Brief, saved with the task on
