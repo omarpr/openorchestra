@@ -443,6 +443,7 @@ dependencies = [
  "os-compat",
  "serde",
  "serde_json",
+ "tempfile",
 ]
 
 [[package]]
