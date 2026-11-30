@@ -1079,11 +1079,24 @@ pub struct HarnessWorkspace {
     factory: factory::FactoryState,
 }
 
-/// Repos whose committed hooks need approval before setup runs:
-/// (display name, repo root, scripts that would run).
+/// Hooks that need approval before setup runs: a repo's committed ones or
+/// machine-local override, or the task's own scripts.
 #[derive(Clone, Debug)]
 pub(crate) struct HookTrustPrompt {
-    pub repos: Vec<(String, PathBuf, Vec<PathBuf>)>,
+    pub repos: Vec<HookApproval>,
+}
+
+/// One set of hooks [`HookTrustPrompt`] asks about, as it was read.
+#[derive(Clone, Debug)]
+pub(crate) struct HookApproval {
+    /// The project's display name, or `task <slug>`.
+    pub name: String,
+    /// The folder the scripts are shown relative to.
+    pub root: PathBuf,
+    pub scripts: Vec<PathBuf>,
+    /// What [`worktrees::HookTrust::approve`] records.
+    pub key: String,
+    pub print: String,
 }
 
 /// What the remove-confirmation dialog is asking about.

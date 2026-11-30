@@ -550,10 +550,27 @@ impl HarnessWorkspace {
             return;
         };
 
-        let task_hooks = TaskHooks::load(&self.data_dir, &task.slug);
         let member_paths = task.member_paths();
         let mut members: Vec<(HookEnv, Vec<PathBuf>)> = Vec::new();
-        let mut untrusted: Vec<(String, PathBuf, Vec<PathBuf>)> = Vec::new();
+        let mut untrusted: Vec<super::HookApproval> = Vec::new();
+        let task_hooks = match TaskHooks::load_trusted(&self.data_dir, &task.slug) {
+            Ok(hooks) => hooks,
+            Err(worktrees::HooksError::Untrusted { repo_root, scripts, key, print }) => {
+                untrusted.push(super::HookApproval {
+                    name: format!("task {}", task.slug),
+                    root: repo_root,
+                    scripts,
+                    key,
+                    print,
+                });
+                TaskHooks::default()
+            }
+            Err(e) => {
+                self.set_error_note(format!("task hooks: {e}"));
+                cx.notify();
+                return;
+            }
+        };
         for m in &task.members {
             let Some(entry) = self.manager.registry.get(&m.worktree_id) else {
                 continue;
@@ -572,8 +589,14 @@ impl HarnessWorkspace {
                         members.push((env, hooks.setup));
                     }
                 }
-                Err(worktrees::HooksError::Untrusted { repo_root, scripts }) => {
-                    untrusted.push((m.repo.clone(), repo_root, scripts));
+                Err(worktrees::HooksError::Untrusted { repo_root, scripts, key, print }) => {
+                    untrusted.push(super::HookApproval {
+                        name: m.repo.clone(),
+                        root: repo_root,
+                        scripts,
+                        key,
+                        print,
+                    });
                 }
                 Err(e) => {
                     self.set_error_note(format!("hooks load {}: {e}", m.repo));
@@ -581,8 +604,9 @@ impl HarnessWorkspace {
                 }
             }
         }
-        // A repo's own committed scripts never run unasked: hold everything
-        // until the user has seen what they are (`render_hook_trust`).
+        // No hook runs unapproved (a repo's committed ones, its local
+        // override, the task's own scripts): hold everything until the user
+        // has seen what they are (`render_hook_trust`).
         if !untrusted.is_empty() {
             self.hook_trust = Some(super::HookTrustPrompt { repos: untrusted });
             self.set_note("setup is waiting for you to approve the project's hooks".into());
