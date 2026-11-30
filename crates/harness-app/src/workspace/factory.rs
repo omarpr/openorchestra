@@ -3237,6 +3237,32 @@ pub(crate) const RESTACK_PUSH_TIMEOUT: Duration = Duration::from_secs(300);
 
 /// How a [`DeadlineRunner`] makes the command for a program and its
 /// arguments (tests swap in their own).
+/// The config a [`DeadlineRunner::hardened`] git runs with: no hooks, no
+/// fsmonitor and no askpass, whatever the repository's config says, the
+/// same switches the app's own background git queries use.
+const GIT_JOB_HARDENING: &[(&str, &str)] = &[
+    ("core.hooksPath", "/dev/null"),
+    ("core.fsmonitor", "false"),
+    ("core.askPass", ""),
+];
+
+/// Give `cmd` (a git) [`GIT_JOB_HARDENING`] through `GIT_CONFIG_COUNT`,
+/// after any the environment already sets, so every git it starts (a
+/// rebase's own) has it too; and an empty `GIT_ASKPASS`, which git reads
+/// as no askpass at all, before `core.askPass` or `SSH_ASKPASS`.
+fn harden_git(cmd: &mut std::process::Command) {
+    let first: usize = std::env::var("GIT_CONFIG_COUNT")
+        .ok()
+        .and_then(|n| n.parse().ok())
+        .unwrap_or(0);
+    for (i, (key, value)) in GIT_JOB_HARDENING.iter().enumerate() {
+        cmd.env(format!("GIT_CONFIG_KEY_{}", first + i), key);
+        cmd.env(format!("GIT_CONFIG_VALUE_{}", first + i), value);
+    }
+    cmd.env("GIT_CONFIG_COUNT", (first + GIT_JOB_HARDENING.len()).to_string());
+    cmd.env("GIT_ASKPASS", "");
+}
+
 type MakeCommand = std::sync::Arc<dyn Fn(&str, &[&str]) -> std::process::Command + Send + Sync>;
 
 /// Runs network commands (git and gh, prompts off) with a deadline:
@@ -3263,6 +3289,8 @@ pub(crate) struct DeadlineRunner {
     link: Option<std::sync::Arc<GitLink>>,
     /// Only network commands have a deadline; any other runs unbounded.
     network_only: bool,
+    /// Git runs with no repo-configured program ([`Self::hardened`]).
+    hardened: bool,
 }
 
 impl DeadlineRunner {
@@ -3290,6 +3318,7 @@ impl DeadlineRunner {
             make: std::sync::Arc::new(make),
             link: None,
             network_only: false,
+            hardened: false,
         }
     }
 
@@ -3300,6 +3329,16 @@ impl DeadlineRunner {
         let mut runner = Self::new();
         runner.network_only = true;
         runner
+    }
+
+    /// This runner, with git's hooks, fsmonitor and askpass off when `on`
+    /// ([`GIT_JOB_HARDENING`]). For an `unattended` run's jobs: a
+    /// repository's own config and hooks can be written by its agent or
+    /// arrive with the repo, and nobody watches what they run. Off, git
+    /// keeps the user's hooks (pre-push checks, git-lfs).
+    pub(crate) fn hardened(mut self, on: bool) -> Self {
+        self.hardened = on;
+        self
     }
 
     /// This runner, refusing every command once the worktree's git link
@@ -3355,6 +3394,9 @@ impl DeadlineRunner {
         super::factory_link::check_link(self.link.as_deref())?;
         let limit = self.limit_for(program, args);
         let mut cmd = (self.make)(program, args);
+        if self.hardened && program == "git" {
+            harden_git(&mut cmd);
+        }
         if let Some(dir) = cwd {
             cmd.current_dir(dir);
         }
@@ -4387,8 +4429,9 @@ fn push_for_watch<R: worktrees::CommandRunner + Clone>(
 /// be `link`: [`DeadlineRunner::network_only`]'s (prompts off; a push killed
 /// at 300 s, a fetch or `gh` call at 60 s, local git unbounded), refusing
 /// everything once the link is not.
-fn linked(link: &std::sync::Arc<GitLink>) -> Linked<DeadlineRunner> {
-    Linked::new(DeadlineRunner::network_only(), link.clone())
+/// `hardened` for an `unattended` run's jobs ([`DeadlineRunner::hardened`]).
+fn linked(link: &std::sync::Arc<GitLink>, hardened: bool) -> Linked<DeadlineRunner> {
+    Linked::new(DeadlineRunner::network_only().hardened(hardened), link.clone())
 }
 
 /// Off the UI thread: take PR `url` out of draft with gh in `cwd`, whose
@@ -4397,7 +4440,7 @@ fn linked(link: &std::sync::Arc<GitLink>) -> Linked<DeadlineRunner> {
 fn mark_pr_ready(repo_root: Option<&Path>, cwd: &Path, url: &str) -> Result<(), String> {
     let link = expect_link(repo_root, cwd)?;
     link.guard(|| {
-        let runner = linked(&link);
+        let runner = linked(&link, false);
         let net = runner.inner().clone();
         let _ = net.timed_out();
         let forge = GhCli::with_runner(runner);
@@ -5803,6 +5846,7 @@ impl HarnessWorkspace {
         cx: &mut Context<Self>,
     ) {
         let repo_root = self.factory_repo_root(run_id);
+        let hardened = self.factory_hardened(run_id);
         let store = skill_store(&self.data_dir);
         let Some(live) = self.factory.runs.get(run_id) else {
             return;
@@ -5831,7 +5875,7 @@ impl HarnessWorkspace {
                 .background_spawn(async move {
                     let link = expect_link(repo_root.as_deref(), &cwd)?;
                     link.check()?;
-                    let runner = linked(&link);
+                    let runner = linked(&link, hardened);
                     Ok::<_, String>(after_verify(&runner, &cwd, base.as_deref(), save.as_ref(), works, &gotchas))
                 })
                 .await;
@@ -6027,13 +6071,14 @@ impl HarnessWorkspace {
         let read_cut = old_cut.clone();
         self.factory.worktree_jobs.begin(&task_id);
         let repo_root = self.factory_repo_root(run_id);
+        let hardened = self.factory_hardened(run_id);
         let run_id = run_id.to_string();
         cx.spawn_in(window, async move |view, cx| {
             let prepared = cx
                 .background_spawn(async move {
                     let link = expect_link(repo_root.as_deref(), &cwd)?;
                     link.guard(|| {
-                        let git = GitWorktrees::new(linked(&link));
+                        let git = GitWorktrees::new(linked(&link, hardened));
                         // A conflict stage starts mid-rebase, as the
                         // worktree is.
                         prepare_item_unless_rebasing(&git, &cwd, &branch, &from)
@@ -6125,13 +6170,14 @@ impl HarnessWorkspace {
         let cwd = live.cwd.clone();
         let attempts = live.run.attempts.len();
         let repo_root = self.factory_repo_root(run_id);
+        let hardened = self.factory_hardened(run_id);
         let run_id = run_id.to_string();
         cx.spawn_in(window, async move |view, cx| {
             let default_ref = cx
                 .background_spawn(async move {
                     let link = expect_link(repo_root.as_deref(), &cwd)?;
                     link.guard(|| {
-                        let git = GitWorktrees::new(linked(&link));
+                        let git = GitWorktrees::new(linked(&link, hardened));
                         Ok(default_base(&git, &cwd)
                             .map(|(_, base)| base)
                             .or_else(|| git.default_branch(&cwd).ok())
@@ -6834,13 +6880,14 @@ impl HarnessWorkspace {
         let cwd = live.cwd.clone();
         let task_id = live.run.task_id.clone();
         let repo_root = self.factory_repo_root(run_id);
+        let hardened = self.factory_hardened(run_id);
         self.factory.worktree_jobs.begin(&task_id);
         cx.spawn(async move |view, cx| {
             let dir = cwd.clone();
             let aborted = cx
                 .background_spawn(async move {
                     let link = expect_link(repo_root.as_deref(), &dir)?;
-                    link.guard(|| abort_left_rebase(&GitWorktrees::new(linked(&link)), &dir))
+                    link.guard(|| abort_left_rebase(&GitWorktrees::new(linked(&link, hardened)), &dir))
                 })
                 .await;
             match aborted {
@@ -6909,6 +6956,15 @@ impl HarnessWorkspace {
     }
 
     /// The repository root of the member `run_id` started on.
+    /// Whether `run_id`'s own git jobs run [`DeadlineRunner::hardened`]:
+    /// those of an `unattended` workflow's run, which nobody watches.
+    fn factory_hardened(&self, run_id: &str) -> bool {
+        self.factory
+            .runs
+            .get(run_id)
+            .is_some_and(|l| l.blueprint.permissions == ::factory::Permissions::Unattended)
+    }
+
     fn factory_repo_root(&self, run_id: &str) -> Option<PathBuf> {
         let member = self.factory_member(run_id)?;
         self.data
@@ -7019,6 +7075,7 @@ impl HarnessWorkspace {
             && bp.stages.values().any(|s| s.does == Some(ForemanJob::OpenPr));
         let base = live.run.base.clone();
         let repo_root = self.factory_repo_root(run_id);
+        let hardened = self.factory_hardened(run_id);
         let run_id = run_id.to_string();
         cx.spawn_in(window, async move |view, cx| {
             // Outer: the worktree's git link; inner: the reads themselves.
@@ -7026,7 +7083,7 @@ impl HarnessWorkspace {
                 .background_spawn(async move {
                     let link = expect_link(repo_root.as_deref(), &cwd)?;
                     link.check()?;
-                    let runner = linked(&link);
+                    let runner = linked(&link, hardened);
                     let head = head_commit(&runner, &cwd);
                     let change = verifies.then(|| branch_change(&runner, &cwd, base.as_deref()));
                     Ok::<_, String>((head, change))
@@ -7362,6 +7419,7 @@ impl HarnessWorkspace {
         let cwd = live.cwd.clone();
         let attempts = live.run.attempts.len();
         let repo_root = self.factory_repo_root(run_id);
+        let hardened = self.factory_hardened(run_id);
         let run_id = run_id.to_string();
         let link_root = repo_root.clone();
         cx.spawn_in(window, async move |view, cx| {
@@ -7369,7 +7427,7 @@ impl HarnessWorkspace {
                 .background_spawn(async move {
                     let link = expect_link(link_root.as_deref(), &cwd)?;
                     link.guard(|| {
-                        let runner = linked(&link);
+                        let runner = linked(&link, hardened);
                         push_and_open(&runner, runner.inner(), &cwd, &plan.req, plan.proof.as_ref())
                     })
                 })
@@ -7470,18 +7528,19 @@ impl HarnessWorkspace {
         let read_cut = old_cut.clone();
         self.factory.worktree_jobs.begin(&task_id);
         let repo_root = self.factory_repo_root(run_id);
+        let hardened = self.factory_hardened(run_id);
         let run_id = run_id.to_string();
         cx.spawn_in(window, async move |view, cx| {
             let result = cx
                 .background_spawn(async move {
                     let link = expect_link(repo_root.as_deref(), &cwd)?;
                     link.guard(|| {
-                        let git = GitWorktrees::new(linked(&link));
+                        let git = GitWorktrees::new(linked(&link, hardened));
                         let (remote, default_ref) = default_base(&git, &cwd)
                             .ok_or_else(|| "the repository has no remote to fetch from".to_string())?;
                         let onto = base_ref(item, &task_branch, &default_ref);
                         let cut = sync_cut(item, old_cut.as_deref(), &onto);
-                        let net = DeadlineRunner::new().linked(link.clone());
+                        let net = DeadlineRunner::new().hardened(hardened).linked(link.clone());
                         let (synced, at) = sync_base(
                             &git,
                             &net,
@@ -7620,8 +7679,8 @@ impl HarnessWorkspace {
                 .background_spawn(async move {
                     let link = expect_link(repo_root.as_deref(), &dir)?;
                     link.guard(|| {
-                        let git = GitWorktrees::new(linked(&link));
-                        let net = DeadlineRunner::new().linked(link.clone());
+                        let git = GitWorktrees::new(linked(&link, false));
+                        let net = DeadlineRunner::new().hardened(false).linked(link.clone());
                         let forge = GhCli::with_runner(net.clone());
                         restack(&git, &net, &forge, &dir, &branch, &items)
                     })
@@ -7719,6 +7778,7 @@ impl HarnessWorkspace {
             }
         };
         let repo_root = self.factory_repo_root(run_id);
+        let hardened = self.factory_hardened(run_id);
         let run_id = run_id.to_string();
         cx.spawn_in(window, async move |view, cx| {
             let push_cwd = cwd.clone();
@@ -7731,7 +7791,7 @@ impl HarnessWorkspace {
                         Ok(link) => link,
                         Err(note) => return (Err(note), false, None, None),
                     };
-                    let runner = linked(&link);
+                    let runner = linked(&link, hardened);
                     let pushed = link.guard(|| push_for_watch(&runner, runner.inner(), &push_cwd, &branch));
                     if pushed.is_err() {
                         return (pushed, false, None, None);
@@ -7770,7 +7830,7 @@ impl HarnessWorkspace {
                 let (read, since) = reading.take().unwrap_or_else(|| {
                     let (cwd, pr_url, link) = (cwd.clone(), pr_url.clone(), link.clone());
                     let read = cx.background_spawn(async move {
-                        GhCli::with_runner(linked(&link)).pr_head_checks(&cwd, &pr_url)
+                        GhCli::with_runner(linked(&link, hardened)).pr_head_checks(&cwd, &pr_url)
                     });
                     (read, pushed_at.elapsed())
                 });
@@ -7792,7 +7852,7 @@ impl HarnessWorkspace {
                 let failures = if decision == CiDecision::Red {
                     let (cwd, failed, link) = (cwd.clone(), checks.clone(), link.clone());
                     let logs = cx.background_spawn(async move {
-                        let forge = GhCli::with_runner(linked(&link));
+                        let forge = GhCli::with_runner(linked(&link, hardened));
                         ci_failures_text(&failed, |id| forge.failed_log(&cwd, id))
                     });
                     let timer = cx.background_executor().timer(CI_LOGS_TIMEOUT);
@@ -9136,26 +9196,26 @@ mod tests {
         let remote_main = git(&f.remote, &["rev-parse", "main"]);
         // Control: an untouched worktree catches up as usual.
         let synced = link.guard(|| {
-            let git = GitWorktrees::new(linked(&link));
+            let git = GitWorktrees::new(linked(&link, false));
             let net = DeadlineRunner::new().linked(link.clone());
             sync_base(&git, &net, &f.wt, "origin", "origin/main", None, None, false)
         });
         assert!(synced.is_ok(), "{synced:?}");
         f.redirect();
         let pushed = link.guard(|| {
-            let runner = linked(&link);
+            let runner = linked(&link, false);
             push_and_open(&runner, runner.inner(), &f.wt, &req, None)
         });
         assert_eq!(pushed, Err(note.clone()));
         let rebased = link.guard(|| {
-            let git = GitWorktrees::new(linked(&link));
+            let git = GitWorktrees::new(linked(&link, false));
             let net = DeadlineRunner::new().linked(link.clone());
             sync_base(&git, &net, &f.wt, "origin", "origin/main", None, None, false)
         });
         assert_eq!(rebased.map(|_| ()), Err(note));
         // A link changed while a job runs: each command is refused even
         // past the job's first check.
-        let git = GitWorktrees::new(linked(&link));
+        let git = GitWorktrees::new(linked(&link, false));
         let net = DeadlineRunner::new().linked(link.clone());
         assert!(sync_base(&git, &net, &f.wt, "origin", "origin/main", None, None, false).is_err());
         let refused = restack(&git, &net, &GhCli::with_runner(net.clone()), &f.wt, "feat", &[]);
@@ -13835,7 +13895,7 @@ mod tests {
         git(&f.repo, &["push", "-q", "origin", "main"]);
         let head = git(&f.wt, &["rev-parse", "HEAD"]);
         let link = std::sync::Arc::new(f.link());
-        let wt = GitWorktrees::new(linked(&link));
+        let wt = GitWorktrees::new(linked(&link, false));
         let net = DeadlineRunner::new().linked(link.clone());
         let bp = ready_pr();
         let sync = || link.guard(|| sync_base(&wt, &net, &f.wt, "origin", "origin/main", None, None, true));
@@ -14035,6 +14095,46 @@ mod tests {
         git_in(dir.path(), &["remote", "add", "origin", &remote.path().to_string_lossy()]);
         git_in(dir.path(), &["push", "-q", "origin", "main"]);
         (dir, remote)
+    }
+
+    /// An unattended run's git runs no program the repository configures:
+    /// hooks (here `post-checkout`, `pre-push`) and an fsmonitor stay off.
+    /// A guarded run's git keeps the user's hooks.
+    #[cfg(unix)]
+    #[test]
+    fn a_hardened_job_runs_no_repo_configured_program() {
+        use std::os::unix::fs::PermissionsExt;
+        let (repo, _remote) = repo_with_origin();
+        let dir = repo.path();
+        let marks = tempfile::tempdir().unwrap();
+        let plant = |name: &str| -> PathBuf {
+            let script = dir.join(".git/hooks").join(name);
+            let mark = marks.path().join(name);
+            std::fs::create_dir_all(script.parent().unwrap()).unwrap();
+            std::fs::write(&script, format!("#!/bin/sh\ntouch '{}'\n", mark.display())).unwrap();
+            std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755)).unwrap();
+            mark
+        };
+        let checkout = plant("post-checkout");
+        let pre_push = plant("pre-push");
+        let fsmonitor = plant("fsmonitor");
+        git_in(dir, &["config", "core.fsmonitor", &dir.join(".git/hooks/fsmonitor").to_string_lossy()]);
+        let run = |runner: &DeadlineRunner, args: &[&str]| {
+            let out = worktrees::CommandRunner::run(runner, Some(dir), "git", args).unwrap();
+            assert_eq!(out.status, Some(0), "git {args:?}: {}", out.stderr);
+        };
+        let hardened = DeadlineRunner::network_only().hardened(true);
+        run(&hardened, &["switch", "-q", "-c", "unattended"]);
+        run(&hardened, &["status", "--porcelain"]);
+        run(&hardened, &["push", "-q", "origin", "unattended"]);
+        for mark in [&checkout, &pre_push, &fsmonitor] {
+            assert!(!mark.exists(), "{} ran", mark.display());
+        }
+        // Control: the same hooks run for a guarded run's job.
+        let guarded = DeadlineRunner::network_only();
+        run(&guarded, &["switch", "-q", "-c", "guarded"]);
+        run(&guarded, &["push", "-q", "origin", "guarded"]);
+        assert!(checkout.exists() && pre_push.exists());
     }
 
     /// Real git, and a `program` that hangs: `gh`, or a push.
