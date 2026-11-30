@@ -163,10 +163,9 @@ fn trust_worktree_with(
         // parks).
         if let Err(e) = noted {
             let undone = untrust(homes, agent, &entry_folder);
-            return Err(match undone {
-                Ok(_) => format!("could not note the pre-trust, so it was taken back: {e}"),
-                Err(undo) => format!("could not note the pre-trust ({e}), nor take it back ({undo})"),
-            });
+            let error = undo_error(&e, undone);
+            log::warn!("{}: {error}", worktree.display());
+            return Err(error);
         }
     }
     Ok(done)
@@ -241,6 +240,21 @@ pub(crate) fn sweep(data_dir: &Path) {
         Ok(0) => {}
         Ok(n) => log::info!("took back the pre-trust of {n} gone factory worktree(s)"),
         Err(e) => log::warn!("could not take back factory pre-trust: {e}"),
+    }
+}
+
+/// Why trusting failed: the ledger could not record it (`e`), and whether
+/// it was then taken back. An undo the config refused (it kept changing,
+/// or would not parse: `Ok(false)`) did not take it back.
+fn undo_error(e: &str, undone: Result<bool, String>) -> String {
+    match undone {
+        Ok(true) => format!("could not note the pre-trust, so it was taken back: {e}"),
+        Ok(false) => format!(
+            "could not note the pre-trust ({e}), and the config refused the undo, so the folder is still trusted"
+        ),
+        Err(undo) => format!(
+            "could not note the pre-trust ({e}), nor take it back ({undo}): the folder is still trusted"
+        ),
     }
 }
 
@@ -830,6 +844,19 @@ notifications = true
         let doc = read(&codex).parse::<toml_edit::DocumentMut>().unwrap();
         assert!(doc["projects"].get(&key).is_none(), "{doc}");
         assert!(ledger.is_dir(), "the ledger's place is left alone");
+    }
+
+    #[test]
+    fn a_refused_undo_is_not_reported_as_done() {
+        assert_eq!(
+            undo_error("disk full", Ok(true)),
+            "could not note the pre-trust, so it was taken back: disk full"
+        );
+        let refused = undo_error("disk full", Ok(false));
+        assert!(refused.contains("is still trusted"), "{refused}");
+        assert!(!refused.contains("taken back:"), "{refused}");
+        let failed = undo_error("disk full", Err("read-only".into()));
+        assert!(failed.contains("read-only") && failed.contains("is still trusted"), "{failed}");
     }
 
     #[test]
