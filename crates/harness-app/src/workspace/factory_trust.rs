@@ -147,6 +147,7 @@ fn trust_worktree_with(
         _ => return Ok(true),
     }?;
     if let (true, true, Some(ledger), Some(agent)) = (done, wrote.get(), ledger, ledger_agent(kind)) {
+        let entry_folder = key.clone();
         let entry = Granted { agent: agent.to_string(), folder: key };
         let noted = read_ledger(ledger)
             .map_err(|e| format!("could not read {}: {e}", ledger.display()))
@@ -157,8 +158,15 @@ fn trust_worktree_with(
                 granted.push(entry);
                 write_ledger(ledger, &granted)
             });
+        // Trust no sweep could find is not left behind: it is taken back
+        // now, and the launch goes on untrusted (the agent asks, the run
+        // parks).
         if let Err(e) = noted {
-            log::warn!("could not note the pre-trust of {}: {e}", worktree.display());
+            let undone = untrust(homes, agent, &entry_folder);
+            return Err(match undone {
+                Ok(_) => format!("could not note the pre-trust, so it was taken back: {e}"),
+                Err(undo) => format!("could not note the pre-trust ({e}), nor take it back ({undo})"),
+            });
         }
     }
     Ok(done)
@@ -236,6 +244,31 @@ pub(crate) fn sweep(data_dir: &Path) {
     }
 }
 
+/// Take back `agent`'s (`claude`, `codex`) trust in `folder` from its
+/// config under `homes`, as [`edit_config`] answers; the caller holds
+/// [`TRUST_WRITES`].
+fn untrust(homes: &AgentHomes, agent: &str, folder: &str) -> Result<bool, String> {
+    match agent {
+        "claude" => edit_config(
+            &homes.claude.join(".claude.json"),
+            &|text| match text {
+                None => Some(None),
+                Some(text) => unset_json_true(text, &["projects", folder], "hasTrustDialogAccepted"),
+            },
+            &mut || {},
+        ),
+        "codex" => edit_config(
+            &homes.codex.join("config.toml"),
+            &|text| match text {
+                None => Some(None),
+                Some(text) => untrust_in_codex(text, folder),
+            },
+            &mut || {},
+        ),
+        _ => Ok(true),
+    }
+}
+
 /// Mark untrusted again every folder in `ledger` that `gone` says is gone,
 /// and drop it from the ledger. An entry the owner changed since is left as
 /// it is. How many were taken back.
@@ -256,26 +289,7 @@ fn revoke_where(
             continue;
         }
         let key = entry.folder.as_str();
-        let done = match entry.agent.as_str() {
-            "claude" => edit_config(
-                &homes.claude.join(".claude.json"),
-                &|text| match text {
-                    None => Some(None),
-                    Some(text) => unset_json_true(text, &["projects", key], "hasTrustDialogAccepted"),
-                },
-                &mut || {},
-            ),
-            "codex" => edit_config(
-                &homes.codex.join("config.toml"),
-                &|text| match text {
-                    None => Some(None),
-                    Some(text) => untrust_in_codex(text, key),
-                },
-                &mut || {},
-            ),
-            _ => Ok(true),
-        };
-        match done {
+        match untrust(homes, &entry.agent, key) {
             Ok(true) => revoked += 1,
             Ok(false) => kept.push(entry.clone()),
             Err(e) => {
@@ -790,6 +804,32 @@ notifications = true
         assert_eq!(trust_worktree(&AgentKind::Codex, &homes, Path::new(&key), Some(&ledger)), Ok(true));
         assert_eq!(read(&ledger.with_extension("json.corrupt")), "{not json");
         assert_eq!(read_ledger(&ledger).unwrap().len(), 1);
+    }
+
+    /// Trust the ledger can't record is taken back at once: nothing is left
+    /// trusted that a sweep could not find.
+    #[test]
+    fn trust_the_ledger_cannot_record_is_undone() {
+        let home = tempfile::tempdir().unwrap();
+        let homes = AgentHomes::under(home.path());
+        let claude_json = home.path().join(".claude.json");
+        let codex = home.path().join(".codex").join("config.toml");
+        write(&claude_json, CLAUDE_JSON);
+        write(&codex, CODEX_TOML);
+        let ledger_dir = tempfile::tempdir().unwrap();
+        let ledger = pretrust_ledger(ledger_dir.path());
+        // A folder where the ledger should be: it can be neither read nor written.
+        fs::create_dir_all(&ledger).unwrap();
+        let (_wt, key) = worktree();
+        for kind in [AgentKind::ClaudeCode, AgentKind::Codex] {
+            let refused = trust_worktree(&kind, &homes, Path::new(&key), Some(&ledger));
+            assert!(refused.is_err(), "{kind}: {refused:?}");
+        }
+        let claude: serde_json::Value = serde_json::from_str(&read(&claude_json)).unwrap();
+        assert_ne!(claude["projects"][&key]["hasTrustDialogAccepted"], true);
+        let doc = read(&codex).parse::<toml_edit::DocumentMut>().unwrap();
+        assert!(doc["projects"].get(&key).is_none(), "{doc}");
+        assert!(ledger.is_dir(), "the ledger's place is left alone");
     }
 
     #[test]
