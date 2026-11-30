@@ -31,13 +31,19 @@ openOrchestra runs entirely on your Mac. The parts most worth a look:
   they change.
 - **The software factory** (`crates/factory` and the `factory_*` modules in
   `crates/harness-app`): see the next section.
+- **The Linear sign-in** (`crates/linear`, `crates/harness-app/src/linear_http.rs`
+  and `workspace/linear.rs`): OAuth through Linear's official MCP server. The
+  session is kept in the macOS Keychain (Credential Manager on Windows), and the
+  app's only network HTTP client sends to `https` hosts on `linear.app` alone,
+  following no redirect. Nothing is sent before you sign in.
 - **State under `~/.openorchestra`**: written with private permissions.
 
 ## The software factory and unattended workflows
 
 A factory run hands a request to agents, stage by stage. Its prompts include
 text that can come from the repository being worked on, or from wherever the
-request came from: the request brief, earlier stages' outputs, and an
+request came from: the request brief, a picked Linear ticket's text (attached
+under a header saying whose text it is), earlier stages' outputs, and an
 instruction to follow the repo's `CLAUDE.md`/`AGENTS.md`. Treat all of it as
 untrusted input to an agent that acts with your permissions.
 

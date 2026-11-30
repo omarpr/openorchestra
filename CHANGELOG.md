@@ -21,6 +21,7 @@ Unreleased is empty.
 
 ### Security
 
+- The Linear sign-in is kept in the system credential store, and the app's one network HTTP client sends only to `https` hosts on `linear.app`, following no redirect.
 - SECURITY.md now describes what unattended factory workflows trust, what the app guards on its own side, and what the merge gate can't promise.
 - Your machine-local hooks (`~/.openorchestra/hooks/<repo>.toml`) and a task's own `setup.sh`/`teardown.sh` now ask for approval before they run, like a project's committed hooks: any program running as you, agents included, can write them. You'll be asked again if they change.
 - A factory verify stage waits for your approval before following a verification skill the repository supplies, or one an earlier verify run wrote, until you approve its exact content with Approve skill. A changed skill asks again.
