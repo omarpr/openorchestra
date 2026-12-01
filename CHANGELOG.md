@@ -12,6 +12,8 @@ Unreleased is empty.
 
 ## Unreleased
 
+## 1.7.1 - 2026-11-30
+
 ### Added
 
 - A factory run started from a Linear ticket comments on it once per event: when it opens its draft PR, when the PR is marked ready, and when it waits on a question or your approval.
