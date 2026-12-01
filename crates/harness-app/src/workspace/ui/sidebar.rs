@@ -713,6 +713,7 @@ impl HarnessWorkspace {
             Selection::Task { task_id: tid, .. } if tid == &task.id
         ) && !self.center_covered();
         let renaming = matches!(self.edit_kind(), Some(EditKind::Rename(rid)) if rid == &task.id);
+        let avatar_open = matches!(self.edit_kind(), Some(EditKind::Avatar(aid)) if aid == &task.id);
         let task_ending = self.ending.get(&task.id).copied();
         let color = SWATCHES[(task.color as usize) % SWATCHES.len()];
         let tid_click = task_id.clone();
@@ -764,6 +765,55 @@ impl HarnessWorkspace {
                 .map(|p| (p, self.factory_task_item(&task.id), self.factory_task_limited(&task.id)))
         };
 
+        // A single-repo task is one block: its repo, PR, counts and agent
+        // pill go on the task row's second line, not on a repo row of their
+        // own under it (which repeated what the task row already said).
+        let single = task.members.first().filter(|_| !multi);
+        // A stopped agent says STOPPED in full only while its factory run is
+        // meant to be working; otherwise a quiet ring.
+        let loud_stop = progress.as_ref().is_some_and(|(p, _, _)| {
+            matches!(
+                p.current,
+                Some((_, crate::workspace::factory_board::CurrentTone::Running))
+            )
+        });
+        let single_selected =
+            single.is_some_and(|m| selected && self.resolve().is_some_and(|r| r.path == m.path));
+        let single_line = single.map(|m| {
+            let branch = Some(m.branch.as_str()).filter(|b| !branch_repeats_name(b, &task.name));
+            div()
+                .flex()
+                .items_center()
+                .gap_2()
+                .min_w_0()
+                .mt(px(2.0))
+                // The repo keeps its name and a branch beside it gives way,
+                // down to an ellipsis; a very long repo name still stops at
+                // two thirds of the line.
+                .child(
+                    div()
+                        .flex_shrink_0()
+                        .max_w(gpui::relative(0.66))
+                        .text_xs()
+                        .text_color(hx.tx1)
+                        .truncate()
+                        .child(m.repo.clone()),
+                )
+                .when_some(branch, |d, branch| {
+                    d.child(
+                        div()
+                            .min_w_0()
+                            .text_size(px(10.0))
+                            .font_family(hx.font_mono)
+                            .text_color(hx.tx2)
+                            .truncate()
+                            .child(branch.to_string()),
+                    )
+                })
+                .child(div().flex_1())
+                .children(self.member_badges(hx, task, m, loud_stop, cx))
+        });
+
         let name_el: AnyElement =
             if let Some(editor) = renaming.then(|| self.edit_editor()).flatten() {
                 self.render_input(hx, editor, cx).into_any_element()
@@ -780,7 +830,7 @@ impl HarnessWorkspace {
                     .into_any_element()
             };
 
-        let mut block = div()
+        let block = div()
             // Unique per task: `("task-row", task.id.len())` gave every task
             // whose id happened to be the same length one shared element
             // identity, and hover state is tracked per identity.
@@ -793,13 +843,21 @@ impl HarnessWorkspace {
             // Rows paint their own hover background; without clipping they
             // square off the corners this block just rounded.
             .overflow_hidden()
-            .when(selected, |d| d.bg(hx.surface))
+            // A single-repo task is one row from top to bottom, its factory
+            // bar included: the block itself takes the selection and the
+            // hover. A coordinator's block is a card of rows that each take
+            // their own.
+            .when(selected && multi, |d| d.bg(hx.surface))
+            .when(single_selected, |d| d.bg(selected_row_bg(hx)))
             .when(task_ending.is_some(), |d| d.opacity(0.55))
             // A task and its repos are one card, so hovering anywhere lifts the
             // whole block one step on the surface ramp. The row under the cursor
             // then takes a second step, which keeps it clear what a click hits —
             // the repo rows are individually selectable.
-            .hover(|d| d.bg(hx.surface))
+            .hover({
+                let hover_bg = if multi { hx.surface } else { row_hover_bg(hx, single_selected) };
+                move |d| d.bg(hover_bg)
+            })
             // Rename/Archive/Delete all act on the task, so the menu opens from
             // anywhere in the block, including the repo rows — which previously
             // had no right-click of their own and so looked inert.
@@ -821,22 +879,21 @@ impl HarnessWorkspace {
                 div()
                     .id(gpui::SharedString::from(format!("task-row-{}", task.id)))
                     .flex()
-                    // Two lines now (name over branch), so the avatar and the
-                    // dirty count sit with the name rather than centring
-                    // themselves against the pair.
-                    .items_start()
+                    // A coordinator's avatar and trailing strip sit with the
+                    // name (its repo connectors run from there). A single-repo
+                    // task's avatar centres on its two lines, name and repo,
+                    // with the factory's bar under both.
+                    .when(multi, |d| d.items_start())
+                    .when(!multi, |d| d.items_center())
                     .gap_2()
                     .px(ui_px(links::ROW_PAD_X))
                     .py_1()
+                    .when(progress.is_some(), |d| d.pb_0())
                     .cursor_pointer()
                     .when(coord_focused, |d| d.bg(selected_row_bg(hx)))
-                    .hover({
-                        let hover_bg = if multi {
-                            row_hover_bg(hx, coord_focused)
-                        } else {
-                            hx.surface_hover
-                        };
-                        move |d| d.bg(hover_bg)
+                    .when(multi, |d| {
+                        let hover_bg = row_hover_bg(hx, coord_focused);
+                        d.hover(move |d| d.bg(hover_bg))
                     })
                     .when(multi, |d| {
                         d.tooltip(tip(
@@ -855,6 +912,20 @@ impl HarnessWorkspace {
                     }))
                     .child(
                         div()
+                            .id(gpui::SharedString::from(format!("task-avatar-{}", task.id)))
+                            .relative()
+                            .role(gpui::Role::Button)
+                            .aria_label("Change avatar")
+                            .cursor_pointer()
+                            .tooltip(tip("Change avatar"))
+                            .on_click({
+                                let task_id = task.id.clone();
+                                let initials = task.initials.clone();
+                                cx.listener(move |ws, _, window, cx| {
+                                    cx.stop_propagation();
+                                    ws.begin_edit(EditKind::Avatar(task_id.clone()), &initials, "AB", window, cx);
+                                })
+                            })
                             .size(ui_px(links::AVATAR))
                             // Without flex_none the 22px box is a shrinkable
                             // flex item: a long task name squeezed it narrower
@@ -875,7 +946,20 @@ impl HarnessWorkspace {
                             .text_xs()
                             .font_weight(gpui::FontWeight::SEMIBOLD)
                             .text_color(rgb(0xffffff))
-                            .child(task.initials.clone()),
+                            .child(task.initials.clone())
+                            .when(avatar_open, |d| {
+                                d.child(
+                                    // Beside the tile, not under it: near the
+                                    // window's bottom the popover slides up to
+                                    // fit, and below the tile it then covered it.
+                                    div().absolute().top_0().left_full().ml_2().child(gpui::deferred(
+                                        gpui::anchored()
+                                            .anchor(gpui::Anchor::TopLeft)
+                                            .snap_to_window()
+                                            .child(self.render_avatar_popover(hx, task, cx)),
+                                    )),
+                                )
+                            }),
                     )
                     // Name over branch in one column, so the branch starts at
                     // the name's first letter without hand-tuned padding that
@@ -897,7 +981,9 @@ impl HarnessWorkspace {
                                 None => name_el,
                             })
                             .when_some(
-                                task_branch(task).filter(|branch| *branch != task.name),
+                                task_branch(task)
+                                    .filter(|_| multi)
+                                    .filter(|branch| !branch_repeats_name(branch, &task.name)),
                                 |d, branch| {
                                     d.child(
                                         div()
@@ -911,7 +997,7 @@ impl HarnessWorkspace {
                                     )
                                 },
                             )
-                            .when_some(progress.as_ref(), |d, (p, _, _)| d.child(stage_bar(hx, p))),
+                            .children(single_line),
                     )
                     .children({
                         let coord_key = a2a_broker::coordinator_pane_key(&task.id);
@@ -957,6 +1043,7 @@ impl HarnessWorkspace {
                                     d.child(restart_pill(
                                         hx,
                                         coord_fresh,
+                                        false,
                                         tid_restart.clone(),
                                         None,
                                         cx,
@@ -971,44 +1058,39 @@ impl HarnessWorkspace {
         // `links`); a single-member task keeps the plain rule. Either way the
         // line runs down the avatar's centre, and the rows span the tile so a
         // highlight meets both of its edges, as the task row's own does.
+        // Under the name and repo lines, from where their text starts.
+        let block = block.children(progress.as_ref().map(|(p, _, _)| {
+            div()
+                .pl(ui_px(links::ROW_PAD_X + links::AVATAR + 8.0))
+                .pr(ui_px(links::ROW_PAD_X))
+                .pb_1()
+                .child(stage_bar(hx, p))
+        }));
+        if !multi {
+            return block;
+        }
         let mut members = div().relative().flex().flex_col();
         let mut visuals: Vec<links::LinkVisual> = Vec::new();
         for m in task.members.iter() {
             let tid = task.id.clone();
             let mid = m.worktree_id.clone();
-            // With a coordinator, the task row is the coordinator and a repo
-            // row lights only when it is the one picked. A single-member task
-            // has no coordinator: its row is the task, so match where the
-            // selection lands (`member_id: None` resolves to it).
+            // The task row is the coordinator; a repo row lights only when
+            // it is the one picked.
             let mem_selected = !self.center_covered()
-                && if multi {
-                    matches!(
-                        &self.selection,
-                        Selection::Task { task_id: t, member_id: Some(id) }
-                            if t == &task.id && id == &m.worktree_id
-                    )
-                } else {
-                    matches!(
-                        &self.selection,
-                        Selection::Task { task_id: t, .. } if t == &task.id
-                    ) && self.resolve().is_some_and(|r| r.path == m.path)
-                };
-            if multi {
-                visuals.push(links::link_visual(
-                    in_flight(Some(&m.worktree_id)) > 0,
-                    &self.a2a_links.events_for(&task.id, &m.worktree_id),
-                    now,
-                ));
-            }
+                && matches!(
+                    &self.selection,
+                    Selection::Task { task_id: t, member_id: Some(id) }
+                        if t == &task.id && id == &m.worktree_id
+                );
+            visuals.push(links::link_visual(
+                in_flight(Some(&m.worktree_id)) > 0,
+                &self.a2a_links.events_for(&task.id, &m.worktree_id),
+                now,
+            ));
             let label = m.repo.clone();
             let pr = self.worktree_pull_request(&m.worktree_id, &m.branch);
             let pr_for_menu = pr_menu_target(pr);
             let member_menu_id = tid.clone();
-            let agent = self
-                .agent_status
-                .get(&m.path)
-                .copied()
-                .unwrap_or(AgentState::Unknown);
             members = members.child(
                 div()
                     .id(gpui::SharedString::from(format!(
@@ -1024,8 +1106,8 @@ impl HarnessWorkspace {
                     // own `py_1`: the tile's text then has the same air above
                     // the avatar as below the last row, and the branch line
                     // isn't crowded onto the row under it.
-                    .when(multi, |d| d.py_0p5().h(ui_px(links::ROW_H)))
-                    .when(!multi, |d| d.py_1())
+                    .py_0p5()
+                    .h(ui_px(links::ROW_H))
                     .rounded_md()
                     // The whole block is already `surface` while its task is
                     // selected, so a `surface` fill here was invisible. The
@@ -1092,55 +1174,185 @@ impl HarnessWorkspace {
                                 .child(branch.to_string()),
                         )
                     })
-                    .children(self.remote_dot(
-                        hx,
-                        format!("remote-dot-member-{}-{}", task.id, m.worktree_id),
-                        &worktree_pane_key(Some(&task.id), &m.worktree_id),
-                    ))
-                    .children(pr.map(|pr| pr_badge(hx, pr)))
-                    // The factory rated the PR's change high: said beside it.
-                    .children(
-                        pr.and_then(|pr| self.factory_tile_risk(&task.id, pr.number))
-                            .map(|word| sidebar_chip(hx, hx.amber).child(word)),
-                    )
-                    .children(git_counts(hx, m.ahead, m.behind, m.dirty))
-                    // No pill at rest adds no child: an empty one still took a
-                    // gap, which left the badges a gap short of the tile's
-                    // right padding.
-                    .children(match task_ending {
-                        Some(kind) => {
-                            Some(busy_pill(hx, kind.doing_label(), now).into_any_element())
-                        }
-                        None if self.agent_missing(&task.id, Some(&m.worktree_id)) => Some(
-                            restart_pill(
-                                hx,
-                                self.restart_is_fresh(&task.id, Some(&m.worktree_id)),
-                                task.id.clone(),
-                                Some(m.worktree_id.clone()),
-                                cx,
-                            )
-                            .into_any_element(),
-                        ),
-                        None => agent_pill_opt(hx, agent, now),
-                    }),
+                    .children(self.member_badges(hx, task, m, false, cx)),
             );
         }
         // After the rows, so a row's highlight doesn't paint over its line.
-        if multi {
-            members = members.children(link_connectors(hx, &visuals));
-        } else {
-            members = members.child(
+        members = members.children(link_connectors(hx, &visuals));
+        block.child(members)
+    }
+
+    /// What a task repo's row ends with, on a multi-repo task's repo row or
+    /// a single-repo task's own second line: the remote dot, the PR and its
+    /// risk, the git counts, and the agent's pill (STOPPED in full when
+    /// `loud_stop`, else a quiet ring that restarts it the same).
+    fn member_badges(
+        &self,
+        hx: &HarnessTheme,
+        task: &crate::data::TaskView,
+        m: &crate::data::TaskMemberView,
+        loud_stop: bool,
+        cx: &mut Context<Self>,
+    ) -> Vec<AnyElement> {
+        let now = self.anim_secs();
+        let pr = self.worktree_pull_request(&m.worktree_id, &m.branch);
+        let agent = self
+            .agent_status
+            .get(&m.path)
+            .copied()
+            .unwrap_or(AgentState::Unknown);
+        let mut out: Vec<AnyElement> = Vec::new();
+        out.extend(
+            self.remote_dot(
+                hx,
+                format!("remote-dot-member-{}-{}", task.id, m.worktree_id),
+                &worktree_pane_key(Some(&task.id), &m.worktree_id),
+            )
+            .map(IntoElement::into_any_element),
+        );
+        out.extend(pr.map(|pr| pr_badge(hx, pr).into_any_element()));
+        // The factory rated the PR's change high: said beside it.
+        out.extend(
+            pr.and_then(|pr| self.factory_tile_risk(&task.id, pr.number))
+                .map(|word| sidebar_chip(hx, hx.amber).child(word).into_any_element()),
+        );
+        out.extend(git_counts(hx, m.ahead, m.behind, m.dirty).map(IntoElement::into_any_element));
+        // No pill at rest adds no child: an empty one still took a gap, which
+        // left the badges a gap short of the tile's right padding.
+        out.extend(match self.ending.get(&task.id).copied() {
+            Some(kind) => Some(busy_pill(hx, kind.doing_label(), now).into_any_element()),
+            None if self.agent_missing(&task.id, Some(&m.worktree_id)) => Some(
+                restart_pill(
+                    hx,
+                    self.restart_is_fresh(&task.id, Some(&m.worktree_id)),
+                    loud_stop,
+                    task.id.clone(),
+                    Some(m.worktree_id.clone()),
+                    cx,
+                )
+                .into_any_element(),
+            ),
+            None => agent_pill_opt(hx, agent, now),
+        });
+        out
+    }
+
+    /// The task avatar's editor, under its tile: the initials (Enter keeps
+    /// them, escape leaves them), the palette (a pick applies at once), and
+    /// Reset, back to the ones the task's name gives. A press outside keeps
+    /// what was typed and closes it.
+    fn render_avatar_popover(
+        &self,
+        hx: &HarnessTheme,
+        task: &crate::data::TaskView,
+        cx: &mut Context<Self>,
+    ) -> impl IntoElement {
+        let label = |text: &'static str| {
+            div()
+                .text_xs()
+                .font_weight(gpui::FontWeight::SEMIBOLD)
+                .text_color(hx.tx2)
+                .child(text)
+        };
+        let mut swatches = div().flex().gap_1();
+        for ix in 0..SWATCHES.len() as u8 {
+            let task_id = task.id.clone();
+            let current = ix == task.color % SWATCHES.len() as u8;
+            let edge = hx.tx0;
+            swatches = swatches.child(
                 div()
-                    .absolute()
-                    .left(ui_px(links::SPINE_X))
-                    .top(px(0.0))
-                    .bottom(px(0.0))
-                    .w(px(1.0))
-                    .bg(hx.border),
+                    .id(gpui::SharedString::from(format!("avatar-swatch-{ix}")))
+                    .role(gpui::Role::Button)
+                    .aria_label(format!("Colour {}", ix + 1))
+                    .aria_selected(current)
+                    .size(px(20.0))
+                    .flex_none()
+                    .rounded_md()
+                    .bg(rgb(SWATCHES[ix as usize]))
+                    .border_2()
+                    .border_color(if current { edge } else { gpui::transparent_black().into() })
+                    .cursor_pointer()
+                    .hover(move |d| d.border_color(edge))
+                    .on_click(cx.listener(move |ws, _, window, cx| {
+                        cx.stop_propagation();
+                        ws.set_task_avatar(&task_id, |a| a.color = ix);
+                        ws.refresh(window, cx);
+                    })),
             );
         }
-        block = block.child(members);
-        block
+        let reset_id = task.id.clone();
+        let reset = div()
+            .id("avatar-reset")
+            .role(gpui::Role::Button)
+            .aria_label("Reset avatar")
+            .text_xs()
+            .text_color(hx.tx1)
+            .cursor_pointer()
+            .hover(|d| d.text_color(hx.tx0))
+            .tooltip(tip("Back to the initials and colour the task's name gives"))
+            .on_click(cx.listener(move |ws, _, window, cx| {
+                cx.stop_propagation();
+                ws.reset_task_avatar(&reset_id);
+                ws.edit = None;
+                ws.refresh(window, cx);
+            }))
+            .child("Reset");
+        div()
+            .id("avatar-popover")
+            .w(px(204.0))
+            .p_2()
+            .flex()
+            .flex_col()
+            .gap_1p5()
+            .rounded_md()
+            .bg(hx.surface2)
+            .border_1()
+            .border_color(hx.border2)
+            .shadow_lg()
+            .on_mouse_down_out(cx.listener(|ws, _, window, cx| {
+                if matches!(ws.edit_kind(), Some(EditKind::Avatar(_))) {
+                    ws.commit_edit(window, cx);
+                }
+            }))
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .justify_between()
+                    .child(label("Initials"))
+                    .child(reset),
+            )
+            .children(self.edit_editor().map(|editor| self.render_input(hx, editor, cx)))
+            .child(label("Colour"))
+            .child(swatches)
+    }
+
+    /// Change task `task_id`'s avatar with `change`, on every repo it has
+    /// (the task shows its repos' avatar), and keep it.
+    pub(crate) fn set_task_avatar(&mut self, task_id: &str, change: impl Fn(&mut worktrees::Avatar)) {
+        let Some(task) = self.task_store.get(task_id) else {
+            return;
+        };
+        for m in &task.members {
+            if let Some(mut avatar) = self.manager.registry.get(&m.worktree_id).map(|e| e.avatar.clone()) {
+                change(&mut avatar);
+                let _ = self.manager.registry.set_avatar(&m.worktree_id, avatar);
+            }
+        }
+        let _ = self.manager.registry.save();
+    }
+
+    /// Task `task_id`'s avatar back to the one its repos were made with.
+    fn reset_task_avatar(&mut self, task_id: &str) {
+        let Some(task) = self.task_store.get(task_id) else {
+            return;
+        };
+        for m in &task.members {
+            if let Some(slug) = self.manager.registry.get(&m.worktree_id).map(|e| e.task_slug.clone()) {
+                let _ = self.manager.registry.set_avatar(&m.worktree_id, worktrees::Avatar::from_slug(&slug));
+            }
+        }
+        let _ = self.manager.registry.save();
     }
 
     /// The chrome around an inline edit's `Editor`. The wrapper carries the
@@ -1508,6 +1720,7 @@ const REPO_ID_PREFIXES: [&str; 4] = [ID_TOGGLE, ID_MORE, ID_MAIN, ID_NEW_WT];
 fn restart_pill(
     hx: &HarnessTheme,
     fresh: bool,
+    loud: bool,
     task_id: String,
     member_id: Option<String>,
     cx: &mut Context<HarnessWorkspace>,
@@ -1519,11 +1732,17 @@ fn restart_pill(
     };
     let hover_bg = tint(hx.accent, 0.16);
     let hover_fg = hx.accent;
-    crate::workspace::render::stopped_pill(hx)
-        .id(gpui::SharedString::from(format!(
+    let pill = if loud {
+        crate::workspace::render::stopped_pill(hx)
+    } else {
+        crate::workspace::render::stopped_ring(hx)
+    };
+    pill.id(gpui::SharedString::from(format!(
             "restart-{task_id}-{}",
             member_id.as_deref().unwrap_or("coordinator")
         )))
+        .role(gpui::Role::Button)
+        .aria_label(tip_text)
         .cursor_pointer()
         .hover(move |d| d.bg(hover_bg).text_color(hover_fg))
         .tooltip(tip(tip_text))
@@ -1635,6 +1854,25 @@ fn task_branch(task: &crate::data::TaskView) -> Option<&str> {
         .find(|m| m.is_home)
         .or_else(|| task.members.first())
         .map(|m| m.branch.as_str())
+}
+
+/// The most characters a task avatar shows.
+pub(crate) const AVATAR_CHARS: usize = 2;
+
+/// The initials typed for an avatar as its tile shows them: trimmed, upper
+/// case, at most two characters (an emoji is one). `None` for nothing typed,
+/// which keeps the ones it had.
+pub(crate) fn avatar_initials(text: &str) -> Option<String> {
+    let initials: String = text.chars().filter(|c| !c.is_whitespace()).take(AVATAR_CHARS).collect();
+    (!initials.is_empty()).then(|| initials.to_uppercase())
+}
+
+/// Whether `branch` only repeats task `name`: it is the name, or its last
+/// part is the name's slug, as a new task names its branch (`POS-3797` on
+/// `feat/pos-3797`). A branch picked by hand still shows.
+fn branch_repeats_name(branch: &str, name: &str) -> bool {
+    let last = branch.rsplit('/').next().unwrap_or(branch);
+    branch == name || last.eq_ignore_ascii_case(&worktrees::task_name_slug(name))
 }
 
 /// The branch to show on one repo row: `None` when it is the task's own.
@@ -1776,6 +2014,27 @@ mod tests {
             factory_entry_label(1, "1 running"),
             "Factories, 1 need you, 1 running"
         );
+    }
+
+    #[test]
+    fn avatar_initials_are_two_characters_in_upper_case() {
+        assert_eq!(avatar_initials(" pos "), Some("PO".into()));
+        assert_eq!(avatar_initials("a b"), Some("AB".into()));
+        assert_eq!(avatar_initials("🚀"), Some("🚀".into()));
+        assert_eq!(avatar_initials("x"), Some("X".into()));
+        assert_eq!(avatar_initials("   "), None);
+    }
+
+    #[test]
+    fn a_branch_named_after_its_task_is_not_shown_again() {
+        // As a new task names its branch.
+        assert!(branch_repeats_name("feat/pos-3797", "POS-3797"));
+        assert!(branch_repeats_name("feat/editor-check", "editor-check"));
+        assert!(branch_repeats_name("fix login", "fix login"));
+        // Picked by hand, or moved since: still worth seeing.
+        assert!(!branch_repeats_name("feat/pos-3797-retry", "POS-3797"));
+        assert!(!branch_repeats_name("main", "POS-3797"));
+        assert!(!branch_repeats_name("omar/other-work", "POS-3797"));
     }
 
     #[test]

@@ -105,16 +105,9 @@ impl Render for ReorderRowGhost {
 }
 
 /// The worktrees PROJECTS lists under a project, and how many it leaves to
-/// TASKS: while TASKS is open (`tasks_open`), a worktree `in_task` says is a
-/// task's is listed only there; with TASKS collapsed every one shows here.
-fn project_rows<T>(
-    worktrees: &[T],
-    in_task: impl Fn(&T) -> bool,
-    tasks_open: bool,
-) -> (Vec<&T>, usize) {
-    if !tasks_open {
-        return (worktrees.iter().collect(), 0);
-    }
+/// TASKS: a worktree `in_task` says is a task's belongs to the task and is
+/// listed only there, TASKS collapsed or not.
+fn project_rows<T>(worktrees: &[T], in_task: impl Fn(&T) -> bool) -> (Vec<&T>, usize) {
     let (in_tasks, rows): (Vec<&T>, Vec<&T>) = worktrees.iter().partition(|wt| in_task(wt));
     (rows, in_tasks.len())
 }
@@ -283,12 +276,9 @@ impl HarnessWorkspace {
                 .border_color(hx.border);
             // Main checkout first, then the project's worktrees that no task
             // owns. A task's worktree is listed under TASKS only, with a quiet
-            // "N in tasks" line here in its place; while TASKS is collapsed
-            // it is listed here too, so no worktree is ever out of sight.
+            // "N in tasks" line here in its place.
             body = body.child(self.render_main_entry(hx, repo, cx));
-            let tasks_open = !self.section_collapsed(super::SidebarSection::Tasks);
-            let (rows, in_tasks) =
-                project_rows(&repo.worktrees, |wt| wt.task_id.is_some(), tasks_open);
+            let (rows, in_tasks) = project_rows(&repo.worktrees, |wt| wt.task_id.is_some());
             for wt in rows {
                 body = body.child(self.render_project_worktree_row(hx, &repo.repo_root, wt, cx));
             }
@@ -332,13 +322,8 @@ impl HarnessWorkspace {
         // task selected from TASKS, a restore, or the conductor can carry
         // `member_id: None` (the home member) or a bare `Worktree` id, and an
         // exact `==` against this row's own selection missed those.
-        // A task's worktree shows its selection under TASKS; marking it here
-        // too put the indicator in the wrong section. Fall back to this row
-        // only while TASKS is collapsed, so the selection never disappears.
-        let shown_in_tasks =
-            wt.task_id.is_some() && !self.section_collapsed(super::SidebarSection::Tasks);
-        let selected = !shown_in_tasks
-            && !self.center_covered()
+        // Only a worktree no task owns gets a row here (see `project_rows`).
+        let selected = !self.center_covered()
             && self.resolve().is_some_and(|r| r.path == wt.path);
         // Counts live on the task member (the live status pass keeps them
         // current); a worktree with no task has none to show.
@@ -899,20 +884,12 @@ mod tests {
     use super::{in_tasks_label, project_rows};
 
     #[test]
-    fn task_worktrees_leave_projects_while_tasks_is_open() {
+    fn task_worktrees_are_listed_under_tasks_only() {
         // (name, owned by a task)
         let wts = [("loose", false), ("t1", true), ("t2", true)];
-        let (rows, in_tasks) = project_rows(&wts, |w| w.1, true);
+        let (rows, in_tasks) = project_rows(&wts, |w| w.1);
         assert_eq!(rows.iter().map(|w| w.0).collect::<Vec<_>>(), ["loose"]);
         assert_eq!(in_tasks, 2);
-    }
-
-    #[test]
-    fn every_worktree_shows_while_tasks_is_collapsed() {
-        let wts = [("loose", false), ("t1", true)];
-        let (rows, in_tasks) = project_rows(&wts, |w| w.1, false);
-        assert_eq!(rows.iter().map(|w| w.0).collect::<Vec<_>>(), ["loose", "t1"]);
-        assert_eq!(in_tasks, 0);
     }
 
     #[test]

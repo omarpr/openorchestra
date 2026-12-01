@@ -11,9 +11,11 @@ use super::new_task::{checkbox_box, task_input};
 use super::workflows_view::{EntryKind, Selection, WorkflowsView};
 use crate::workspace::workflow_edit::{
     AGENT_CHOICES, EditOp, JOB_CHOICES, Side, TextField, Typed, agent_label, boxes, effort_choices,
-    effort_label, job_label, one_line, permissions_warning, split_choices, split_label, takes_lines,
-    typed, PERMISSION_CHOICES,
+    effort_label, job_label, model_choices, model_cli, model_label, one_line, permissions_warning,
+    split_choices, split_label, takes_lines, typed, PERMISSION_CHOICES,
 };
+use crate::review_overview::ReviewCli;
+use crate::review_overview::models::ModelCatalog;
 use crate::workspace::factory_board::permissions_label;
 
 /// The header's and details panel's text boxes for one of your workflows,
@@ -46,11 +48,18 @@ impl Panel {
 }
 
 /// One choice of a panel dropdown: its label, whether it is the value now,
-/// and the change picking it makes.
+/// and what picking it does.
 struct Choice {
     label: String,
     current: bool,
-    op: EditOp,
+    action: ChoiceAction,
+}
+
+enum ChoiceAction {
+    /// Change the workflow.
+    Edit(EditOp),
+    /// Ask the CLI for its models again (the Model dropdown's last row).
+    ReloadModels(ReviewCli),
 }
 
 impl HarnessWorkspace {
@@ -346,7 +355,7 @@ impl HarnessWorkspace {
                 ))
                 .child(panel_row(
                     "Model",
-                    self.panel_text_box(panel, TextField::Model, "Model", st.model.clone().unwrap_or_default(), None, hx, cx),
+                    self.panel_model_picker(view, editable, st, hx, cx),
                     hx,
                 ))
                 .child(panel_row(
@@ -431,6 +440,90 @@ impl HarnessWorkspace {
         col.into_any_element()
     }
 
+    /// Stage `st`'s model, picked from its agent's models (the same catalog
+    /// the Review settings list), with what the list is waiting on under it.
+    fn panel_model_picker(
+        &self,
+        view: &WorkflowsView,
+        editable: bool,
+        st: &::factory::Stage,
+        hx: &HarnessTheme,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let cli = model_cli(st.agent.as_deref());
+        let catalog = cli.and_then(|c| self.review_model_catalogs.get(&c));
+        let models = match catalog {
+            Some(ModelCatalog::Ready(models)) => models.as_slice(),
+            _ => &[],
+        };
+        let stage = st.name.clone();
+        let mut choices = Choice::list(model_choices(st, models).into_iter().map(|(label, model)| {
+            let current = model == st.model;
+            (label, current, EditOp::Model { stage: stage.clone(), model })
+        }));
+        if let Some(cli) = cli {
+            choices.push(Choice {
+                label: "Reload models".into(),
+                current: false,
+                action: ChoiceAction::ReloadModels(cli),
+            });
+        }
+        let note = match (cli, catalog) {
+            (Some(_), Some(ModelCatalog::Loading)) => Some("Loading models…".to_string()),
+            (Some(_), Some(ModelCatalog::Failed(why))) => Some(why.clone()),
+            (Some(_), _) => None,
+            (None, _) if st.agent.is_none() => {
+                Some("Pick an agent to choose from its models.".to_string())
+            }
+            (None, _) => Some("This agent is launched without a model.".to_string()),
+        };
+        let picker = self.panel_picker(
+            view,
+            editable,
+            MODEL_PICKER,
+            model_label(st.model.as_deref()),
+            choices,
+            hx,
+            cx,
+        );
+        div()
+            .flex()
+            .flex_col()
+            .gap_1()
+            .w_full()
+            .child(picker)
+            .children(
+                note.filter(|_| editable)
+                    .map(|n| div().text_xs().text_color(hx.tx2).child(n)),
+            )
+            .into_any_element()
+    }
+
+    /// The Model dropdown opened: its agent's models from the last catalog
+    /// stored, else asked of the CLI (opening the list is asking for them).
+    fn workflows_models_opened(&mut self, cx: &mut Context<Self>) {
+        let Some(view) = self.workflows_view.as_ref() else {
+            return;
+        };
+        let agent = match (&view.selected, view.editing.as_ref()) {
+            (Selection::Stage(s), Some(e)) => e.bp.stage(s).and_then(|st| st.agent.clone()),
+            _ => return,
+        };
+        let Some(cli) = model_cli(agent.as_deref()) else {
+            return;
+        };
+        if self.review_model_catalogs.contains_key(&cli) {
+            return;
+        }
+        match crate::review_overview::models::read_cache(&self.state_dir, cli) {
+            Some(models) => {
+                self.review_model_catalogs
+                    .insert(cli, ModelCatalog::Ready(models));
+            }
+            None => self.load_review_model_catalog(cli, cx),
+        }
+    }
+
     /// A text setting: its box on your workflow, else its value (`—` when
     /// unset), with why the last text typed was not taken under it.
     #[allow(clippy::too_many_arguments)]
@@ -502,11 +595,11 @@ impl HarnessWorkspace {
             }))
             .on_click(cx.listener(move |ws, _, _, cx| {
                 if let Some(view) = ws.workflows_view.as_mut() {
-                    view.picker_open = if view.picker_open.as_deref() == Some(key.as_str()) {
-                        None
-                    } else {
-                        Some(key.clone())
-                    };
+                    let opening = view.picker_open.as_deref() != Some(key.as_str());
+                    view.picker_open = opening.then(|| key.clone());
+                    if opening && key == MODEL_PICKER {
+                        ws.workflows_models_opened(cx);
+                    }
                     cx.notify();
                 }
             }))
@@ -517,7 +610,7 @@ impl HarnessWorkspace {
             return col.into_any_element();
         }
         let items = choices.into_iter().enumerate().map(|(i, choice)| {
-            let (op, current) = (choice.op, choice.current);
+            let (action, current) = (choice.action, choice.current);
             div()
                 .id(gpui::SharedString::from(format!("workflows-picker-{id}-{i}")))
                 .role(gpui::Role::MenuItem)
@@ -533,14 +626,17 @@ impl HarnessWorkspace {
                 .cursor_pointer()
                 .hover(|d| d.bg(tint(hx.tx0, 0.08)))
                 .on_click(cx.listener(move |ws, _, window, cx| {
-                    if current {
+                    match &action {
                         // The value already: only the list closes.
-                        if let Some(view) = ws.workflows_view.as_mut() {
-                            view.picker_open = None;
+                        ChoiceAction::Edit(_) if current => {
+                            if let Some(view) = ws.workflows_view.as_mut() {
+                                view.picker_open = None;
+                            }
+                            cx.notify();
                         }
-                        cx.notify();
-                    } else {
-                        ws.workflows_click(op.clone(), window, cx)
+                        ChoiceAction::Edit(op) => ws.workflows_click(op.clone(), window, cx),
+                        // The list stays open, to fill in as the models come.
+                        ChoiceAction::ReloadModels(cli) => ws.load_review_model_catalog(*cli, cx),
                     }
                 }))
                 .child(choice.label)
@@ -750,10 +846,17 @@ impl Choice {
     fn list(items: impl IntoIterator<Item = (String, bool, EditOp)>) -> Vec<Choice> {
         items
             .into_iter()
-            .map(|(label, current, op)| Choice { label, current, op })
+            .map(|(label, current, op)| Choice {
+                label,
+                current,
+                action: ChoiceAction::Edit(op),
+            })
             .collect()
     }
 }
+
+/// The Model dropdown's id, which loads its models as it opens.
+const MODEL_PICKER: &str = "model";
 
 /// The height of the details panel's one-line boxes and dropdowns.
 const INPUT_H: f32 = 32.0;
@@ -894,7 +997,6 @@ fn box_placeholder(field: TextField) -> &'static str {
         TextField::HeaderName | TextField::Name => "Workflow name",
         TextField::StageName => "stage_name",
         TextField::About => "What the stage does, for people",
-        TextField::Model => "The agent's default",
         TextField::MaxRounds => "No cap",
         TextField::Prompt => "What the agent is asked to do",
         TextField::FieldName(..) => "name",

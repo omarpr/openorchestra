@@ -12,6 +12,19 @@ Unreleased is empty.
 
 ## Unreleased
 
+### Changed
+
+- Workflow stages pick their model from a dropdown of the chosen agent's models.
+- Sidebar: a single-repo task is one compact card, a branch named after its task is hidden, and a stopped agent shows a quiet ring.
+- Sidebar: a task's avatar (initials and colour) can be edited again by clicking it.
+- Sidebar: a task's worktrees are listed only under TASKS.
+- Factory: a long pipeline scrolls to the open stage, with a scroll bar under it.
+
+### Fixed
+
+- A task no longer shows STOPPED while its agent runs behind a wrapper script or a shell without job control.
+- Factory: the merge-risk report uses the record's text size, and a failed attempt's reason no longer overflows its card.
+
 ## 1.7.2 - 2026-12-01
 
 ### Fixed

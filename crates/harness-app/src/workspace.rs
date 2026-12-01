@@ -421,6 +421,9 @@ pub(crate) enum EditKind {
     RemotePort,
     /// Settings → Factory → Linear's factory label.
     LinearLabel,
+    /// Task `id`'s avatar: the editor holds its initials, and its colour is
+    /// picked beside it (see `render_avatar_popover`).
+    Avatar(String),
 }
 
 /// An inline edit in progress: what it targets, and the single-line `Editor`
@@ -429,6 +432,9 @@ pub(crate) enum EditKind {
 struct ActiveEdit {
     kind: EditKind,
     editor: Entity<Editor>,
+    /// What keeps the editor's text in shape as it is typed (an avatar's
+    /// two characters); dropped with the edit.
+    _limit: Option<gpui::Subscription>,
 }
 
 /// Centered "New task" dialog: name, brief, optional branch, project members.

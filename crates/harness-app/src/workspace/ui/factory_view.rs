@@ -353,6 +353,11 @@ pub(crate) struct FactoryView {
     /// The graph shows the routes that skip columns and that the run never
     /// took (**Show skip routes**). For as long as the view is open.
     pub(super) show_skip_routes: bool,
+    /// The graph's sideways scroll: a long workflow is wider than the pane.
+    graph_scroll: gpui::ScrollHandle,
+    /// The next frame scrolls the graph to the open stage's box (a run or a
+    /// stage was just chosen), once the graph has been laid out.
+    graph_reveal: std::cell::Cell<bool>,
     /// The run header's ⋯ menu is open.
     pub(super) menu_open: bool,
     /// Where the press on the ⋯ button that is being handled landed, so the
@@ -366,6 +371,50 @@ pub(crate) struct FactoryView {
     focus: FocusHandle,
     /// The [`BOARD_REFRESH`] loop. Dropped, and so stopped, with the view.
     _refresh: gpui::Task<()>,
+}
+
+/// The graph's sideways scroll offset (`offset` now, ≤ 0) that shows a box
+/// at `left`..`left + width` of a `content`-wide graph in a `pane`-wide
+/// view, with [`GRAPH_PAD`] room beside it: unchanged when it shows already.
+fn reveal_offset(offset: f32, left: f32, width: f32, pane: f32, content: f32) -> f32 {
+    let max = (content - pane).max(0.0);
+    let shown = -offset;
+    let to = if left - GRAPH_PAD < shown {
+        left - GRAPH_PAD
+    } else if left + width + GRAPH_PAD > shown + pane {
+        left + width + GRAPH_PAD - pane
+    } else {
+        shown
+    };
+    -to.clamp(0.0, max)
+}
+
+/// A thin bar under a graph wider than its pane: where the pane is along
+/// the `content`-wide graph, which scrolls sideways. Read as it is painted,
+/// so it follows the scroll.
+fn graph_scroll_bar(handle: &gpui::ScrollHandle, content: Pixels, hx: &HarnessTheme) -> impl IntoElement {
+    let handle = handle.clone();
+    let (track, thumb) = (hx.border, hx.border2);
+    gpui::canvas(
+        |_, _, _| {},
+        move |bounds, _, window, _| {
+            let pane = handle.bounds().size.width;
+            if pane <= px(0.0) || content <= pane {
+                return;
+            }
+            let radius = bounds.size.height / 2.0;
+            window.paint_quad(gpui::fill(bounds, track).corner_radii(radius));
+            let thumb_w = bounds.size.width * (pane / content);
+            let pos = (-f32::from(handle.offset().x) / f32::from(content - pane)).clamp(0.0, 1.0);
+            let x = bounds.origin.x + (bounds.size.width - thumb_w) * pos;
+            let at = gpui::Bounds::new(gpui::point(x, bounds.origin.y), gpui::size(thumb_w, bounds.size.height));
+            window.paint_quad(gpui::fill(at, thumb).corner_radii(radius));
+        },
+    )
+    .flex_none()
+    .h(px(4.0))
+    .mx(px(GRAPH_PAD))
+    .mb(px(6.0))
 }
 
 impl FactoryView {
@@ -405,6 +454,7 @@ impl FactoryView {
         self.verify = None;
         self.request_expanded = false;
         self.menu_open = false;
+        self.graph_reveal.set(true);
     }
 }
 
@@ -724,6 +774,8 @@ impl HarnessWorkspace {
                 restored_answers: None,
                 request_expanded: false,
                 show_skip_routes: false,
+                graph_scroll: gpui::ScrollHandle::new(),
+                graph_reveal: std::cell::Cell::new(true),
                 menu_open: false,
                 menu_press: None,
                 locked_elsewhere: HashSet::new(),
@@ -1204,6 +1256,7 @@ impl HarnessWorkspace {
     fn open_factory_stage(&mut self, stage: &str, cx: &mut Context<Self>) {
         if let Some(view) = self.factory_view.as_mut() {
             view.open_stage = Some(stage.to_string());
+            view.graph_reveal.set(true);
             self.sync_factory_tabs(cx);
             cx.notify();
         }
@@ -1510,6 +1563,12 @@ impl HarnessWorkspace {
             edge_label(bp, Some(&e.run), edge)
         });
         let header = self.render_factory_header(view, e, note, hx, cx);
+        // The graph is scrolled to the open stage once its pane has a width
+        // (see `render_factory_graph`); on the view's first frame it has
+        // none yet, so ask for the next one.
+        if view.graph_reveal.get() {
+            window.request_animation_frame();
+        }
         div()
             .flex()
             .flex_col()
@@ -1517,6 +1576,10 @@ impl HarnessWorkspace {
             .min_h_0()
             .child(header)
             .child(self.render_factory_graph(view, e, bp, &geom, task_kind.as_ref(), hx, cx))
+            .children(
+                (geom.size().width + px(2.0 * GRAPH_PAD) > px(self.factory_graph_width(window) + 2.0 * GRAPH_PAD))
+                    .then(|| graph_scroll_bar(&view.graph_scroll, geom.size().width + px(2.0 * GRAPH_PAD), hx)),
+            )
             .child(
                 div()
                     .id("factory-record")
@@ -2030,6 +2093,27 @@ impl HarnessWorkspace {
     ) -> AnyElement {
         let s = geom.scale();
         let size = geom.size();
+        if view.graph_reveal.get() {
+            let open = view.open_stage.as_deref();
+            let open_box = geom.boxes.iter().find(|(stage, _)| Some(stage.as_str()) == open);
+            let pane = view.graph_scroll.bounds().size.width;
+            // Not laid out yet: the next frame tries again.
+            if pane > px(0.0) {
+                view.graph_reveal.set(false);
+                if let Some((_, b)) = open_box {
+                    let offset = view.graph_scroll.offset();
+                    let content = size.width + px(2.0 * GRAPH_PAD);
+                    let x = reveal_offset(
+                        f32::from(offset.x),
+                        f32::from(b.origin.x) + GRAPH_PAD,
+                        f32::from(b.size.width),
+                        f32::from(pane),
+                        f32::from(content),
+                    );
+                    view.graph_scroll.set_offset(gpui::point(px(x), offset.y));
+                }
+            }
+        }
         let edges = geom.edges.clone();
         let (taken_color, idle_color) = (hx.green, hx.border2);
         let routes = gpui::canvas(
@@ -2180,6 +2264,7 @@ impl HarnessWorkspace {
                     .flex_none()
                     .w_full()
                     .overflow_x_scroll()
+                    .track_scroll(&view.graph_scroll)
                     .p(px(GRAPH_PAD))
                     .child(
                         div()
@@ -2200,6 +2285,23 @@ impl HarnessWorkspace {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_graph_scrolls_just_enough_to_show_the_open_stage() {
+        // A 1000-wide graph in a 400-wide pane, scrolled to the start.
+        let at = |offset, left| reveal_offset(offset, left, 120.0, 400.0, 1000.0);
+        // Shown already: it stays.
+        assert_eq!(at(0.0, 100.0), 0.0);
+        // Past the right edge: scrolled until its right side shows, with room.
+        assert_eq!(at(0.0, 700.0), -(700.0 + 120.0 + GRAPH_PAD - 400.0));
+        // Before the left edge: scrolled back to it, with room.
+        assert_eq!(at(-600.0, 300.0), -(300.0 - GRAPH_PAD));
+        // Never past either end.
+        assert_eq!(at(-600.0, 5.0), 0.0);
+        assert_eq!(at(0.0, 990.0), -600.0);
+        // A graph that fits does not scroll.
+        assert_eq!(reveal_offset(0.0, 300.0, 120.0, 400.0, 380.0), 0.0);
+    }
 
     #[test]
     fn the_record_header_names_the_stage_agent_model_and_effort() {
