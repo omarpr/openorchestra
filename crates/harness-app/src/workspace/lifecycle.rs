@@ -192,7 +192,21 @@ fn run_end(plan: &EndPlan, data_dir: &Path) -> EndOutcome {
 
     if let Some(slug) = &plan.task_slug {
         let task_dir = data_dir.join("tasks").join(slug);
-        if let Err(e) = TaskHooks::load(data_dir, slug).run_teardown(
+        // Never approved (or changed since): skip the script, not the removal.
+        let hooks = match TaskHooks::load_trusted(data_dir, slug) {
+            Ok(hooks) => hooks,
+            Err(HooksError::Untrusted { .. }) => {
+                if TaskHooks::load(data_dir, slug).teardown.is_some() {
+                    errors.push("task teardown skipped (not approved)".to_string());
+                }
+                TaskHooks::default()
+            }
+            Err(e) => {
+                errors.push(format!("task hooks: {e}"));
+                TaskHooks::default()
+            }
+        };
+        if let Err(e) = hooks.run_teardown(
             git.runner(),
             &task_dir,
             &plan.member_paths,
@@ -495,6 +509,11 @@ impl HarnessWorkspace {
         if let Err(e) = self.manager.registry.save() {
             errors.push(format!("registry: {e}"));
         }
+        // Their worktrees gone, no folder trust the factory wrote for them
+        // is left for whatever takes their paths next.
+        if !outcome.done.is_empty() {
+            self.factory_sweep_pretrust(cx);
+        }
         // The task only ends once every member did; a partial failure leaves
         // it in place so the rest can be retried.
         let all_done = outcome.done.len() == plan.members.len();
@@ -536,17 +555,19 @@ impl HarnessWorkspace {
         self.refresh(window, cx);
     }
 
-    /// Approve a repo's committed hooks as they are now, then retry setup.
+    /// Approve hooks as they were shown (`(key, print)` each, from
+    /// [`worktrees::HooksError::Untrusted`]), then retry setup. Any that
+    /// changed since are asked about again.
     pub(crate) fn trust_hooks_and_run(
         &mut self,
-        roots: Vec<PathBuf>,
+        approvals: Vec<(String, String)>,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
         self.hook_trust = None;
-        for root in &roots {
-            if let Err(e) = HookTrust::trust(&self.data_dir, root) {
-                self.set_error_note(format!("could not trust hooks in {}: {e}", root.display()));
+        for (key, print) in &approvals {
+            if let Err(e) = HookTrust::approve(&self.data_dir, key, print) {
+                self.set_error_note(format!("could not trust hooks ({key}): {e}"));
                 cx.notify();
                 return;
             }

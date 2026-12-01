@@ -122,6 +122,16 @@ impl HarnessWorkspace {
                 }
             })
         });
+        let ticket_query = cx.new(|cx| {
+            let mut e = Editor::single_line(window, cx);
+            e.set_placeholder_text("Search tickets, or ENG-123", window, cx);
+            e
+        });
+        let ticket_sub = cx.subscribe(&ticket_query, |ws, _, event, cx| {
+            if matches!(event, editor::EditorEvent::BufferEdited) {
+                ws.linear_search(cx);
+            }
+        });
         window.focus(&name.focus_handle(cx), cx);
         let listed: Vec<&str> = self
             .factory
@@ -147,13 +157,20 @@ impl HarnessWorkspace {
             workflow,
             factory_refusal: None,
             approvals: std::collections::BTreeMap::new(),
+            review_agent: None,
             step: Default::default(),
             brief_images: Vec::new(),
             brief_image_notes: Vec::new(),
             pasted_images: 0,
+            ticket_query,
+            _ticket_sub: ticket_sub,
+            picked: None,
         });
         self.edit = None;
         self.menu = None;
+        // The tickets with the factory label, listed as the dialog opens.
+        self.linear.results.clear();
+        self.linear_search(cx);
         cx.notify();
     }
 
@@ -204,6 +221,17 @@ impl HarnessWorkspace {
 
     /// Pick the workflow the dialog's factory run follows; its approval
     /// ticks start over from that workflow's marks.
+    /// Pick who reviews the dialog's factory run ([`review_agent_options`]).
+    ///
+    /// [`review_agent_options`]: crate::workspace::factory::review_agent_options
+    pub(crate) fn pick_new_task_review_agent(&mut self, choice: Option<String>, cx: &mut Context<Self>) {
+        if let Some(dialog) = self.new_task.as_mut() {
+            dialog.review_agent = choice;
+            dialog.factory_refusal = None;
+            cx.notify();
+        }
+    }
+
     pub(crate) fn pick_new_task_workflow(&mut self, name: &str, cx: &mut Context<Self>) {
         let Some(dialog) = self.new_task.as_mut() else {
             return;
@@ -222,10 +250,12 @@ impl HarnessWorkspace {
     /// is created, with the closures [`Self::start_factory_run`] uses.
     fn new_task_factory_refusal(&self, workflow: &str) -> Option<String> {
         let kind = default_enabled_agent(&self.prefs)?;
+        let review = self.new_task.as_ref().and_then(|d| d.review_agent.clone());
         crate::workspace::factory::factory_start_refusal(
             &self.factory.workflows,
             workflow,
             &kind,
+            review.as_deref(),
             &crate::workspace::factory::agent_on_path,
             &|k| self.has_command_override(k),
         )
@@ -296,10 +326,19 @@ impl HarnessWorkspace {
     /// unless the name or the brief is missing or the chosen workflow could
     /// not start (its note shown, the first step kept).
     fn new_task_next(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let refusal = self
-            .new_task
-            .as_ref()
-            .and_then(|dialog| self.new_task_factory_refusal(&dialog.workflow));
+        // A refusal the review-agent choice on the next step can clear does
+        // not stop Next; Create checks the choice made.
+        let refusal = self.new_task.as_ref().and_then(|dialog| {
+            let kind = default_enabled_agent(&self.prefs)?;
+            crate::workspace::factory::factory_next_refusal(
+                &self.factory.workflows,
+                &dialog.workflow,
+                &kind,
+                dialog.review_agent.as_deref(),
+                &crate::workspace::factory::agent_on_path,
+                &|k| self.has_command_override(k),
+            )
+        });
         let Some(dialog) = self.new_task.as_mut() else {
             return;
         };
@@ -355,6 +394,7 @@ impl HarnessWorkspace {
         }
         let factory = dialog.factory && offered;
         let workflow = dialog.workflow.clone();
+        let review_agent = dialog.review_agent.clone();
         let Some(approvals) = crate::workspace::factory::take_submit_approvals(
             factory,
             &brief,
@@ -375,10 +415,15 @@ impl HarnessWorkspace {
                 Some(t.to_string())
             }
         };
-        let images: Vec<worktrees::Attachment> = std::mem::take(&mut dialog.brief_images)
+        let mut images: Vec<worktrees::Attachment> = std::mem::take(&mut dialog.brief_images)
             .into_iter()
             .map(|image| image.attachment)
             .collect();
+        // A picked Linear ticket's text goes with the task like an image.
+        let ticket = dialog.picked.take().map(|p| p.ticket);
+        if let Some(t) = &ticket {
+            images.push(crate::workspace::linear::ticket_attachment(t));
+        }
         self.new_task = None;
         let task_id = match worktree_for {
             // A project's worktree is exactly that one project. Swapped in for
@@ -401,8 +446,28 @@ impl HarnessWorkspace {
             }
             None => self.create_named(&name, &brief, &images, branch.as_deref(), window, cx),
         };
+        // The task keeps its ticket (or none: a re-created task of the same
+        // name does not inherit one) for the run's comments.
+        let mut ticket_lost = None;
+        if let Some(slug) = task_id.as_ref().and_then(|id| self.task_store.get(id)).map(|t| t.slug.clone()) {
+            let kept = ticket.as_ref().map(crate::workspace::linear::ticket_ref);
+            if let Err(e) = worktrees::write_task_linear(&self.data_dir.join("tasks"), &slug, kept.as_ref()) {
+                log::warn!("could not keep the task's Linear ticket: {e}");
+                // Said after the run starts, so its own note doesn't hide it.
+                ticket_lost = ticket.as_ref().map(|t| {
+                    format!(
+                        "Created ‘{name}’, but couldn't keep its Linear ticket ({e}): {} won't get the run's comments.",
+                        t.identifier
+                    )
+                });
+            }
+        }
         if factory && let Some(task_id) = task_id {
-            self.start_factory_run(&task_id, &brief, &workflow, approvals, window, cx);
+            self.start_factory_run(&task_id, &brief, &workflow, approvals, review_agent.as_deref(), window, cx);
+        }
+        if let Some(note) = ticket_lost {
+            self.set_error_note(note);
+            cx.notify();
         }
     }
 
@@ -550,10 +615,27 @@ impl HarnessWorkspace {
             return;
         };
 
-        let task_hooks = TaskHooks::load(&self.data_dir, &task.slug);
         let member_paths = task.member_paths();
         let mut members: Vec<(HookEnv, Vec<PathBuf>)> = Vec::new();
-        let mut untrusted: Vec<(String, PathBuf, Vec<PathBuf>)> = Vec::new();
+        let mut untrusted: Vec<super::HookApproval> = Vec::new();
+        let task_hooks = match TaskHooks::load_trusted(&self.data_dir, &task.slug) {
+            Ok(hooks) => hooks,
+            Err(worktrees::HooksError::Untrusted { repo_root, scripts, key, print }) => {
+                untrusted.push(super::HookApproval {
+                    name: format!("task {}", task.slug),
+                    root: repo_root,
+                    scripts,
+                    key,
+                    print,
+                });
+                TaskHooks::default()
+            }
+            Err(e) => {
+                self.set_error_note(format!("task hooks: {e}"));
+                cx.notify();
+                return;
+            }
+        };
         for m in &task.members {
             let Some(entry) = self.manager.registry.get(&m.worktree_id) else {
                 continue;
@@ -572,8 +654,14 @@ impl HarnessWorkspace {
                         members.push((env, hooks.setup));
                     }
                 }
-                Err(worktrees::HooksError::Untrusted { repo_root, scripts }) => {
-                    untrusted.push((m.repo.clone(), repo_root, scripts));
+                Err(worktrees::HooksError::Untrusted { repo_root, scripts, key, print }) => {
+                    untrusted.push(super::HookApproval {
+                        name: m.repo.clone(),
+                        root: repo_root,
+                        scripts,
+                        key,
+                        print,
+                    });
                 }
                 Err(e) => {
                     self.set_error_note(format!("hooks load {}: {e}", m.repo));
@@ -581,8 +669,9 @@ impl HarnessWorkspace {
                 }
             }
         }
-        // A repo's own committed scripts never run unasked: hold everything
-        // until the user has seen what they are (`render_hook_trust`).
+        // No hook runs unapproved (a repo's committed ones, its local
+        // override, the task's own scripts): hold everything until the user
+        // has seen what they are (`render_hook_trust`).
         if !untrusted.is_empty() {
             self.hook_trust = Some(super::HookTrustPrompt { repos: untrusted });
             self.set_note("setup is waiting for you to approve the project's hooks".into());

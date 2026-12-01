@@ -717,11 +717,32 @@ async fn setup_port_bind_failure_is_reported() {
     assert!(err.contains(&h.setup_port.to_string()), "{err}");
     assert!(err.contains("another app"), "{err}");
 
-    // Closing the panel clears it; reopening once the port is free works.
+    // Closing the panel clears it; reopening once the port is free works,
+    // even while the app is spawning processes: each child holds a copy of
+    // the just-closed blocker until its exec, which kept the port busy for a
+    // moment and made this reopen fail when other tests spawned tmux.
     h.server().set_setup_open(false);
     assert_eq!(h.server().status().setup_error, None);
+    let spawning = Arc::new(std::sync::atomic::AtomicBool::new(true));
+    let spawner = {
+        let spawning = spawning.clone();
+        std::thread::spawn(move || {
+            // Cheapest child per platform, to spawn as often as possible.
+            let (program, args) = if cfg!(windows) {
+                ("cmd", &["/c", "rem"][..])
+            } else {
+                ("true", &[][..])
+            };
+            while spawning.load(Ordering::Relaxed) {
+                let _ = StdCommand::new(program).args(args).status();
+            }
+        })
+    };
+    std::thread::sleep(Duration::from_millis(20));
     drop(blocker);
     h.server().set_setup_open(true);
+    spawning.store(false, Ordering::Relaxed);
+    spawner.join().unwrap();
     assert_eq!(h.server().status().setup_error, None);
     let r = reqwest::Client::new()
         .get(format!("http://127.0.0.1:{}/setup", h.setup_port))

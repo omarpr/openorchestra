@@ -450,6 +450,9 @@ impl StageLink {
 /// (nothing is recorded when they could not be found).
 pub(crate) struct Unattended {
     pub(crate) homes: Option<super::factory_trust::AgentHomes>,
+    /// Where the pre-trust the launch writes is noted, to be taken back
+    /// ([`super::factory_trust::sweep`]).
+    pub(crate) ledger: Option<PathBuf>,
 }
 
 /// `args`, an agent's default launch, with the kind's default permission
@@ -642,7 +645,12 @@ impl AgentLaunchPrep {
             // An agent that is not installed launches nothing to trust for.
             if let Some(cmd) = runtime_cmd.as_mut() {
                 if let Some(homes) = &unattended.homes {
-                    match super::factory_trust::trust_worktree(&self.kind, homes, &self.path) {
+                    match super::factory_trust::trust_worktree(
+                        &self.kind,
+                        homes,
+                        &self.path,
+                        unattended.ledger.as_deref(),
+                    ) {
                         Ok(true) => {}
                         Ok(false) => log::warn!(
                             "{}'s config was left alone, so {} was not pre-trusted",
@@ -942,6 +950,7 @@ mod launch_prep_tests {
             flags,
             unattended: Some(Unattended {
                 homes: Some(crate::workspace::factory_trust::AgentHomes::under(home)),
+                ledger: None,
             }),
             link: None,
         }
@@ -1192,12 +1201,13 @@ mod launch_prep_tests {
                 unattended: stage_unattended(
                     permissions,
                     || Some(crate::workspace::factory_trust::AgentHomes::under(home.path())),
+                    None,
                 ),
                 link: None,
             }
         };
         // Guarded never even looks up the home.
-        assert!(stage_unattended(Permissions::Guarded, || panic!("home looked up")).is_none());
+        assert!(stage_unattended(Permissions::Guarded, || panic!("home looked up"), None).is_none());
         let guarded = claude_in(worktree.path())
             .resolve(Some(first(Permissions::Guarded)))
             .command

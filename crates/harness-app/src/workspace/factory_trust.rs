@@ -13,6 +13,12 @@
 //!   `config.toml` (in `$CODEX_HOME`, else `~/.codex`). A folder the owner
 //!   marked `untrusted` stays so: the prompt then parks the run.
 //!
+//! What the app adds is taken back: each entry it wrote (not one the owner
+//! already had) is listed in a ledger ([`pretrust_ledger`]), and once that
+//! worktree is gone (the task archived or deleted) [`sweep`] marks the
+//! folder untrusted again, so whatever later takes its path is not
+//! pre-trusted.
+//!
 //! These files belong to the owner, so every write is careful: read, change
 //! only those keys, write a temp file beside it, rename. Every other value
 //! keeps its exact text. A file that will not parse is left alone: the agent
@@ -87,12 +93,15 @@ impl AgentHomes {
 /// changing under the edit, or (Codex) marks the folder untrusted. `Ok(true)`
 /// when the entry is in place (or `kind` has nothing to record). `Err` when a
 /// config could not be read or written.
+/// An entry the app writes is listed in `ledger` (when given), to be taken
+/// back by [`sweep`].
 pub(crate) fn trust_worktree(
     kind: &AgentKind,
     homes: &AgentHomes,
     worktree: &Path,
+    ledger: Option<&Path>,
 ) -> Result<bool, String> {
-    trust_worktree_with(kind, homes, worktree, &mut || {})
+    trust_worktree_with(kind, homes, worktree, ledger, &mut || {})
 }
 
 /// [`trust_worktree`], calling `before_rename` between writing the temp file
@@ -101,6 +110,7 @@ fn trust_worktree_with(
     kind: &AgentKind,
     homes: &AgentHomes,
     worktree: &Path,
+    ledger: Option<&Path>,
     before_rename: &mut dyn FnMut(),
 ) -> Result<bool, String> {
     // The agents key a folder by its real path (`process.cwd()` and
@@ -111,25 +121,201 @@ fn trust_worktree_with(
     let _one_at_a_time = TRUST_WRITES
         .lock()
         .unwrap_or_else(|poisoned| poisoned.into_inner());
-    match kind {
+    // Whether the last edit tried wrote the entry (not found it in place).
+    let wrote = std::cell::Cell::new(false);
+    let noting = |change: Option<Option<String>>| {
+        wrote.set(matches!(change, Some(Some(_))));
+        change
+    };
+    let done = match kind {
         AgentKind::ClaudeCode => edit_config(
             &homes.claude.join(".claude.json"),
             &|text| {
-                set_json_true(
+                noting(set_json_true(
                     text.unwrap_or("{}"),
                     &["projects", &key],
                     "hasTrustDialogAccepted",
-                )
+                ))
             },
             before_rename,
         ),
         AgentKind::Codex => edit_config(
             &homes.codex.join("config.toml"),
-            &|text| trust_in_codex(text.unwrap_or(""), &key),
+            &|text| noting(trust_in_codex(text.unwrap_or(""), &key)),
             before_rename,
+        ),
+        _ => return Ok(true),
+    }?;
+    if let (true, true, Some(ledger), Some(agent)) = (done, wrote.get(), ledger, ledger_agent(kind)) {
+        let entry_folder = key.clone();
+        let entry = Granted { agent: agent.to_string(), folder: key };
+        let noted = read_ledger(ledger)
+            .map_err(|e| format!("could not read {}: {e}", ledger.display()))
+            .and_then(|mut granted| {
+                if granted.contains(&entry) {
+                    return Ok(());
+                }
+                granted.push(entry);
+                write_ledger(ledger, &granted)
+            });
+        // Trust no sweep could find is not left behind: it is taken back
+        // now, and the launch goes on untrusted (the agent asks, the run
+        // parks).
+        if let Err(e) = noted {
+            let undone = untrust(homes, agent, &entry_folder);
+            let error = undo_error(&e, undone);
+            log::warn!("{}: {error}", worktree.display());
+            return Err(error);
+        }
+    }
+    Ok(done)
+}
+
+/// The ledger of the trust entries the app wrote itself, under `data_dir`.
+pub(crate) fn pretrust_ledger(data_dir: &Path) -> PathBuf {
+    data_dir.join("factory").join("pretrusted.json")
+}
+
+/// One entry of the ledger: `agent`'s config trusts `folder` because the
+/// app wrote it so.
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+struct Granted {
+    agent: String,
+    folder: String,
+}
+
+fn ledger_agent(kind: &AgentKind) -> Option<&'static str> {
+    match kind {
+        AgentKind::ClaudeCode => Some("claude"),
+        AgentKind::Codex => Some("codex"),
+        _ => None,
+    }
+}
+
+/// The ledger's entries; none when it is missing. One that will not parse
+/// is moved aside to `pretrusted.json.corrupt` (so the grants it lists can
+/// still be found) and a new one starts; any other read error is an error,
+/// so the ledger is never overwritten unread.
+fn read_ledger(ledger: &Path) -> io::Result<Vec<Granted>> {
+    let bytes = match fs::read(ledger) {
+        Ok(bytes) => bytes,
+        Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(Vec::new()),
+        Err(e) => return Err(e),
+    };
+    match serde_json::from_slice(&bytes) {
+        Ok(granted) => Ok(granted),
+        Err(e) => {
+            let aside = ledger.with_extension("json.corrupt");
+            log::warn!("{} will not parse ({e}); moved to {}", ledger.display(), aside.display());
+            fs::rename(ledger, &aside)?;
+            Ok(Vec::new())
+        }
+    }
+}
+
+/// Write the ledger in one step, readable by the owner only.
+fn write_ledger(ledger: &Path, granted: &[Granted]) -> Result<(), String> {
+    let error = |e: io::Error| format!("could not write {}: {e}", ledger.display());
+    let dir = ledger
+        .parent()
+        .ok_or_else(|| format!("{} has no folder", ledger.display()))?;
+    fs::create_dir_all(dir).map_err(error)?;
+    let json = serde_json::to_vec_pretty(granted).map_err(|e| e.to_string())?;
+    // `NamedTempFile` is created 0600 on Unix.
+    let mut tmp = tempfile::NamedTempFile::new_in(dir).map_err(error)?;
+    tmp.write_all(&json).map_err(error)?;
+    tmp.as_file().sync_all().map_err(error)?;
+    tmp.persist(ledger).map_err(|e| error(e.error))?;
+    Ok(())
+}
+
+/// Take back every pre-trust in the ledger under `data_dir` whose worktree
+/// is gone, in the agents' configs where they live now. Logs what fails;
+/// an entry that could not be taken back stays listed for the next sweep.
+pub(crate) fn sweep(data_dir: &Path) {
+    let Some(homes) = AgentHomes::from_env() else {
+        return;
+    };
+    match revoke_where(&homes, &pretrust_ledger(data_dir), &|folder| !Path::new(folder).exists()) {
+        Ok(0) => {}
+        Ok(n) => log::info!("took back the pre-trust of {n} gone factory worktree(s)"),
+        Err(e) => log::warn!("could not take back factory pre-trust: {e}"),
+    }
+}
+
+/// Why trusting failed: the ledger could not record it (`e`), and whether
+/// it was then taken back. An undo the config refused (it kept changing,
+/// or would not parse: `Ok(false)`) did not take it back.
+fn undo_error(e: &str, undone: Result<bool, String>) -> String {
+    match undone {
+        Ok(true) => format!("could not note the pre-trust, so it was taken back: {e}"),
+        Ok(false) => format!(
+            "could not note the pre-trust ({e}), and the config refused the undo, so the folder is still trusted"
+        ),
+        Err(undo) => format!(
+            "could not note the pre-trust ({e}), nor take it back ({undo}): the folder is still trusted"
+        ),
+    }
+}
+
+/// Take back `agent`'s (`claude`, `codex`) trust in `folder` from its
+/// config under `homes`, as [`edit_config`] answers; the caller holds
+/// [`TRUST_WRITES`].
+fn untrust(homes: &AgentHomes, agent: &str, folder: &str) -> Result<bool, String> {
+    match agent {
+        "claude" => edit_config(
+            &homes.claude.join(".claude.json"),
+            &|text| match text {
+                None => Some(None),
+                Some(text) => unset_json_true(text, &["projects", folder], "hasTrustDialogAccepted"),
+            },
+            &mut || {},
+        ),
+        "codex" => edit_config(
+            &homes.codex.join("config.toml"),
+            &|text| match text {
+                None => Some(None),
+                Some(text) => untrust_in_codex(text, folder),
+            },
+            &mut || {},
         ),
         _ => Ok(true),
     }
+}
+
+/// Mark untrusted again every folder in `ledger` that `gone` says is gone,
+/// and drop it from the ledger. An entry the owner changed since is left as
+/// it is. How many were taken back.
+fn revoke_where(
+    homes: &AgentHomes,
+    ledger: &Path,
+    gone: &dyn Fn(&str) -> bool,
+) -> Result<usize, String> {
+    let _one_at_a_time = TRUST_WRITES
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    let granted = read_ledger(ledger).map_err(|e| format!("could not read {}: {e}", ledger.display()))?;
+    let mut kept = Vec::new();
+    let mut revoked = 0;
+    for entry in &granted {
+        if !gone(&entry.folder) {
+            kept.push(entry.clone());
+            continue;
+        }
+        let key = entry.folder.as_str();
+        match untrust(homes, &entry.agent, key) {
+            Ok(true) => revoked += 1,
+            Ok(false) => kept.push(entry.clone()),
+            Err(e) => {
+                log::warn!("could not take back the pre-trust of {key}: {e}");
+                kept.push(entry.clone());
+            }
+        }
+    }
+    if kept.len() != granted.len() {
+        write_ledger(ledger, &kept)?;
+    }
+    Ok(revoked)
 }
 
 /// Serialises this app's own edits of the agents' config files.
@@ -192,6 +378,22 @@ fn set_json_true(text: &str, path: &[&str], key: &str) -> Option<Option<String>>
     if !root.set_true(path, key)? {
         return Some(None);
     }
+    encode_like(&root, text).map(Some)
+}
+
+/// `text` with `key` at `path` turned from `true` to `false`, the way
+/// [`set_json_true`] keeps the rest. `Some(None)` when it is not `true`
+/// there (or the path is missing): nothing to take back.
+fn unset_json_true(text: &str, path: &[&str], key: &str) -> Option<Option<String>> {
+    let mut root = serde_json::from_str::<Object>(text).ok()?;
+    if !root.unset_true(path, key) {
+        return Some(None);
+    }
+    encode_like(&root, text).map(Some)
+}
+
+/// `root` encoded with `text`'s own indent and trailing whitespace.
+fn encode_like(root: &Object, text: &str) -> Option<String> {
     let indent = text
         .lines()
         .nth(1)
@@ -204,7 +406,7 @@ fn set_json_true(text: &str, path: &[&str], key: &str) -> Option<Option<String>>
     root.serialize(&mut serializer).ok()?;
     let mut out = String::from_utf8(out).ok()?;
     out.push_str(&text[text.trim_end().len()..]);
-    Some(Some(out))
+    Some(out)
 }
 
 /// A JSON object kept as its members in order, each either untouched text or
@@ -249,6 +451,36 @@ impl Object {
         match member {
             Member::Object(inner) => inner.set_true(rest, key),
             Member::Raw(_) => None,
+        }
+    }
+}
+
+impl Object {
+    /// Set `key` at `path` to `false` when it is `true` there; `false` when
+    /// it is not (or a member on `path` is missing or not an object).
+    fn unset_true(&mut self, path: &[&str], key: &str) -> bool {
+        let Some((head, rest)) = path.split_first() else {
+            let Some((_, member)) = self.0.iter_mut().find(|(k, _)| k == key) else {
+                return false;
+            };
+            if !matches!(member, Member::Raw(raw) if raw.get().trim() == "true") {
+                return false;
+            }
+            *member = Member::Raw(RawValue::from_string("false".into()).expect("valid JSON"));
+            return true;
+        };
+        let Some((_, member)) = self.0.iter_mut().find(|(k, _)| k == head) else {
+            return false;
+        };
+        if let Member::Raw(raw) = member {
+            match serde_json::from_str(raw.get()) {
+                Ok(inner) => *member = Member::Object(inner),
+                Err(_) => return false,
+            }
+        }
+        match member {
+            Member::Object(inner) => inner.unset_true(rest, key),
+            Member::Raw(_) => false,
         }
     }
 }
@@ -311,6 +543,28 @@ fn trust_in_codex(text: &str, key: &str) -> Option<Option<String>> {
         _ => {}
     }
     entry.insert("trust_level", toml_edit::value("trusted"));
+    Some(Some(doc.to_string()))
+}
+
+/// Codex's `config.toml` `text` without the `trust_level = "trusted"` of
+/// `[projects."<key>"]`, and without that table once nothing is left in it.
+/// `None` when it does not parse; `Some(None)` when the folder is not
+/// trusted there (the owner may have changed it since).
+fn untrust_in_codex(text: &str, key: &str) -> Option<Option<String>> {
+    let mut doc = text.parse::<toml_edit::DocumentMut>().ok()?;
+    let Some(projects) = doc.get_mut("projects").and_then(|p| p.as_table_like_mut()) else {
+        return Some(None);
+    };
+    let Some(entry) = projects.get_mut(key).and_then(|e| e.as_table_like_mut()) else {
+        return Some(None);
+    };
+    if entry.get("trust_level").and_then(|v| v.as_str()) != Some("trusted") {
+        return Some(None);
+    }
+    entry.remove("trust_level");
+    if entry.is_empty() {
+        projects.remove(key);
+    }
     Some(Some(doc.to_string()))
 }
 
@@ -433,7 +687,7 @@ notifications = true
     }
 
     fn trust(kind: AgentKind, home: &Path, key: &str) -> Result<bool, String> {
-        trust_worktree(&kind, &AgentHomes::under(home), Path::new(key))
+        trust_worktree(&kind, &AgentHomes::under(home), Path::new(key), None)
     }
 
     /// `CLAUDE_JSON` with `key`'s entry added after the other project.
@@ -489,6 +743,120 @@ notifications = true
             assert_eq!(trust(kind, home.path(), &key), Ok(true));
         }
         assert_eq!([read(&claude_json), read(&settings), read(&codex)], before);
+    }
+
+    /// What the app trusted is taken back once its worktree is gone, and
+    /// only that: the owner's own entries, and folders still there, stay.
+    #[test]
+    fn pretrust_of_a_gone_worktree_is_taken_back() {
+        let home = tempfile::tempdir().unwrap();
+        let homes = AgentHomes::under(home.path());
+        let ledger_dir = tempfile::tempdir().unwrap();
+        let ledger = pretrust_ledger(ledger_dir.path());
+        let claude_json = home.path().join(".claude.json");
+        let codex = home.path().join(".codex").join("config.toml");
+        write(&claude_json, CLAUDE_JSON);
+        write(&codex, CODEX_TOML);
+        let (gone_wt, gone) = worktree();
+        let (_kept_wt, kept) = worktree();
+        for key in [&gone, &kept] {
+            for kind in [AgentKind::ClaudeCode, AgentKind::Codex] {
+                assert_eq!(trust_worktree(&kind, &homes, Path::new(key), Some(&ledger)), Ok(true));
+            }
+        }
+        // An entry already in place (the owner's own) is not the app's.
+        assert_eq!(trust_worktree(&AgentKind::Codex, &homes, Path::new("/elsewhere"), Some(&ledger)), Ok(true));
+        assert_eq!(read_ledger(&ledger).unwrap().len(), 4);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mode = fs::metadata(&ledger).unwrap().permissions().mode();
+            assert_eq!(mode & 0o077, 0, "{mode:o}");
+        }
+
+        drop(gone_wt);
+        let gone_folder = |folder: &str| !Path::new(folder).exists();
+        assert_eq!(revoke_where(&homes, &ledger, &gone_folder), Ok(2));
+        // Claude Code: the gone folder's trust is off, the kept one's on.
+        let claude: serde_json::Value = serde_json::from_str(&read(&claude_json)).unwrap();
+        assert_eq!(claude["projects"][&gone]["hasTrustDialogAccepted"], false);
+        assert_eq!(claude["projects"][&kept]["hasTrustDialogAccepted"], true);
+        assert_eq!(claude["projects"]["/elsewhere"]["hasTrustDialogAccepted"], false);
+        // Codex: the gone folder's table is gone; the rest is as it was.
+        let toml = read(&codex);
+        let doc = toml.parse::<toml_edit::DocumentMut>().unwrap();
+        let level = |key: &str| doc["projects"].get(key).map(|e| e["trust_level"].as_str().map(str::to_string));
+        assert_eq!(level(&gone), None, "{toml}");
+        assert_eq!(level(&kept), Some(Some("trusted".to_string())), "{toml}");
+        assert_eq!(level("/elsewhere"), Some(Some("trusted".to_string())), "{toml}");
+        assert_eq!(read_ledger(&ledger).unwrap().len(), 2);
+        // Again: nothing left to take back.
+        assert_eq!(revoke_where(&homes, &ledger, &gone_folder), Ok(0));
+
+        // An entry the owner changed since is left as it is, and dropped.
+        let mut text = read(&codex);
+        text = text.replace(
+            &format!("[projects.{}]\ntrust_level = \"trusted\"", toml_edit::Key::new(kept.as_str())),
+            &format!("[projects.{}]\ntrust_level = \"untrusted\"", toml_edit::Key::new(kept.as_str())),
+        );
+        write(&codex, &text);
+        assert_eq!(revoke_where(&homes, &ledger, &|_| true), Ok(2));
+        assert!(read(&codex).contains("\"untrusted\""));
+        assert!(read_ledger(&ledger).unwrap().is_empty());
+    }
+
+    /// A ledger that won't parse is kept aside, not overwritten: the grants
+    /// it lists can still be found and taken back by hand.
+    #[test]
+    fn a_corrupt_ledger_is_kept_aside() {
+        let home = tempfile::tempdir().unwrap();
+        let homes = AgentHomes::under(home.path());
+        let ledger_dir = tempfile::tempdir().unwrap();
+        let ledger = pretrust_ledger(ledger_dir.path());
+        write(&ledger, "{not json");
+        let (_wt, key) = worktree();
+        assert_eq!(trust_worktree(&AgentKind::Codex, &homes, Path::new(&key), Some(&ledger)), Ok(true));
+        assert_eq!(read(&ledger.with_extension("json.corrupt")), "{not json");
+        assert_eq!(read_ledger(&ledger).unwrap().len(), 1);
+    }
+
+    /// Trust the ledger can't record is taken back at once: nothing is left
+    /// trusted that a sweep could not find.
+    #[test]
+    fn trust_the_ledger_cannot_record_is_undone() {
+        let home = tempfile::tempdir().unwrap();
+        let homes = AgentHomes::under(home.path());
+        let claude_json = home.path().join(".claude.json");
+        let codex = home.path().join(".codex").join("config.toml");
+        write(&claude_json, CLAUDE_JSON);
+        write(&codex, CODEX_TOML);
+        let ledger_dir = tempfile::tempdir().unwrap();
+        let ledger = pretrust_ledger(ledger_dir.path());
+        // A folder where the ledger should be: it can be neither read nor written.
+        fs::create_dir_all(&ledger).unwrap();
+        let (_wt, key) = worktree();
+        for kind in [AgentKind::ClaudeCode, AgentKind::Codex] {
+            let refused = trust_worktree(&kind, &homes, Path::new(&key), Some(&ledger));
+            assert!(refused.is_err(), "{kind}: {refused:?}");
+        }
+        let claude: serde_json::Value = serde_json::from_str(&read(&claude_json)).unwrap();
+        assert_ne!(claude["projects"][&key]["hasTrustDialogAccepted"], true);
+        let doc = read(&codex).parse::<toml_edit::DocumentMut>().unwrap();
+        assert!(doc["projects"].get(&key).is_none(), "{doc}");
+        assert!(ledger.is_dir(), "the ledger's place is left alone");
+    }
+
+    #[test]
+    fn a_refused_undo_is_not_reported_as_done() {
+        assert_eq!(
+            undo_error("disk full", Ok(true)),
+            "could not note the pre-trust, so it was taken back: disk full"
+        );
+        let refused = undo_error("disk full", Ok(false));
+        assert!(refused.contains("is still trusted"), "{refused}");
+        assert!(!refused.contains("taken back:"), "{refused}");
+        let failed = undo_error("disk full", Err("read-only".into()));
+        assert!(failed.contains("read-only") && failed.contains("is still trusted"), "{failed}");
     }
 
     #[test]
@@ -618,7 +986,7 @@ notifications = true
             codex: dirs.path().join("codex"),
         };
         for kind in [AgentKind::ClaudeCode, AgentKind::Codex] {
-            assert_eq!(trust_worktree(&kind, &homes, Path::new(&key)), Ok(true));
+            assert_eq!(trust_worktree(&kind, &homes, Path::new(&key), None), Ok(true));
         }
         assert!(dirs.path().join("claude").join(".claude.json").exists());
         assert!(dirs.path().join("codex").join("config.toml").exists());
@@ -708,6 +1076,7 @@ notifications = true
                 &AgentKind::ClaudeCode,
                 &AgentHomes::under(home.path()),
                 Path::new(&key),
+                None,
                 &mut claude_writes,
             ),
             Ok(true)
@@ -737,6 +1106,7 @@ notifications = true
                 &AgentKind::ClaudeCode,
                 &AgentHomes::under(home.path()),
                 Path::new(&key),
+                None,
                 &mut claude_writes,
             ),
             Ok(true)
@@ -779,6 +1149,7 @@ notifications = true
                     &kind,
                     &AgentHomes::under(home.path()),
                     Path::new(&key),
+                    None,
                     &mut keeps_writing,
                 ),
                 Ok(false),

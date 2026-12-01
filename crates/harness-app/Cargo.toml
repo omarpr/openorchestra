@@ -110,6 +110,8 @@ agent-runtime = { path = "../agent-runtime" }
 a2a-broker = { path = "../a2a-broker" }
 # The software factory: blueprints, the stage run state machine, run files.
 factory = { path = "../factory" }
+# Linear tickets: parsing, text and the host allow-list (headless).
+linear = { path = "../linear" }
 # M8: the Phase 2 chat tab drives a `pi --mode rpc` sidecar through this.
 pi-client = { path = "../pi-client" }
 # oo-remote: phone-reachable HTTP/SSE server + embedded PWA for remote agent control.
@@ -135,6 +137,11 @@ fs = { git = "https://github.com/zed-industries/zed.git", rev = "e8bc16acee5ae19
 client = { git = "https://github.com/zed-industries/zed.git", rev = "e8bc16acee5ae1937600d571d441c4b5d7b0d288" }
 clock = { git = "https://github.com/zed-industries/zed.git", rev = "e8bc16acee5ae1937600d571d441c4b5d7b0d288" }
 http_client = { git = "https://github.com/zed-industries/zed.git", rev = "e8bc16acee5ae1937600d571d441c4b5d7b0d288" }
+# Linear's MCP server: Zed's MCP client (HTTP transport + OAuth) over Zed's
+# reqwest client, which only `linear_http` hands out (wrapped so it reaches
+# linear.app alone); everything else keeps the blocked client.
+context_server = { git = "https://github.com/zed-industries/zed.git", rev = "e8bc16acee5ae1937600d571d441c4b5d7b0d288" }
+reqwest_client = { git = "https://github.com/zed-industries/zed.git", rev = "e8bc16acee5ae1937600d571d441c4b5d7b0d288" }
 node_runtime = { git = "https://github.com/zed-industries/zed.git", rev = "e8bc16acee5ae1937600d571d441c4b5d7b0d288" }
 # `test-support` only to reach `Session::test()` — see workspace_host.rs for
 # why a fresh, history-less session is the semantically correct choice here.

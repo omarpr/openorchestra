@@ -146,6 +146,10 @@ pub(crate) struct Prefs {
     /// Factory). On by default, including for prefs files from before it.
     #[serde(default = "default_true")]
     pub(crate) factory_keep_awake: bool,
+    /// The Linear label New Task's ticket picker lists first (Settings →
+    /// Factory → Linear).
+    #[serde(default = "default_linear_label")]
+    pub(crate) linear_label: String,
     /// When the Factory view was last open and then closed or replaced
     /// (epoch seconds): the morning summary counts from it. `None` until
     /// then, when it counts from the app's start.
@@ -241,6 +245,18 @@ pub(crate) fn default_notify_sound() -> String {
     crate::sounds::DEFAULT.to_string()
 }
 
+pub(crate) fn default_linear_label() -> String {
+    "factory".to_string()
+}
+
+/// `text` as the Linear label: trimmed, or the default when blank.
+pub(crate) fn linear_label_or_default(text: &str) -> String {
+    match text.trim() {
+        "" => default_linear_label(),
+        label => label.to_string(),
+    }
+}
+
 pub(crate) fn default_factory_max_active() -> u32 {
     3
 }
@@ -268,6 +284,7 @@ impl Default for Prefs {
             factory_workflow: None,
             factory_max_active: default_factory_max_active(),
             factory_keep_awake: true,
+            linear_label: default_linear_label(),
             factory_last_seen: None,
             show_ignored_files: true,
             shortcuts: Default::default(),
@@ -669,7 +686,7 @@ mod links_pref_tests {
 
 #[cfg(test)]
 mod device_frame_pref_tests {
-    use super::{Prefs, load_prefs, save_prefs_to};
+    use super::{Prefs, linear_label_or_default, load_prefs, save_prefs_to};
 
     #[test]
     fn device_frame_defaults_on_and_survives_a_save_load_cycle() {
@@ -686,5 +703,18 @@ mod device_frame_pref_tests {
         assert!(!load_prefs(&path).device_frame);
         save_prefs_to(&path, &Prefs::default());
         assert!(load_prefs(&path).device_frame);
+    }
+
+    #[test]
+    fn the_linear_label_defaults_to_factory() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("prefs.json");
+        // An older prefs file has no label.
+        std::fs::write(&path, r#"{"dark": true, "sidebar_width": 260, "diff_width": 420, "review_overview": {}}"#).unwrap();
+        assert_eq!(load_prefs(&path).linear_label, "factory");
+        assert_eq!(Prefs::default().linear_label, "factory");
+        // A label typed blank is the default again.
+        assert_eq!(linear_label_or_default("   "), "factory");
+        assert_eq!(linear_label_or_default("  ready-for-ai "), "ready-for-ai");
     }
 }

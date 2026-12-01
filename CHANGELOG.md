@@ -12,6 +12,32 @@ Unreleased is empty.
 
 ## Unreleased
 
+### Added
+
+- A factory run started from a Linear ticket comments on it once per event: when it opens its draft PR, when the PR is marked ready, and when it waits on a question or your approval.
+- New Task picks a Linear ticket: it lists open tickets with your factory label and searches by text or number (ENG-123). Picking one names the task after it and fills the brief with “Execute the ticket ENG-123 and follow its acceptance criteria.”, both still yours to edit; text you typed is never overwritten.
+- Settings → Factory → Linear: sign in with Linear (in your browser, through Linear's official MCP server; nothing is sent to Linear until you do) and set the factory label New Task's ticket picker lists first (`factory` by default).
+- New Task's factory step lets you choose who reviews the run: the other agent (as before), the same agent as the task, or a named one. Request to Ready PR no longer needs Codex installed when you review with the task's own agent.
+
+### Security
+
+- The Linear sign-in is kept in the system credential store, and the app's one network HTTP client sends only to `https` hosts on `linear.app`, following no redirect.
+- SECURITY.md now describes what unattended factory workflows trust, what the app guards on its own side, and what the merge gate can't promise.
+- Your machine-local hooks (`~/.openorchestra/hooks/<repo>.toml`) and a task's own `setup.sh`/`teardown.sh` now ask for approval before they run, like a project's committed hooks: any program running as you, agents included, can write them. You'll be asked again if they change.
+- A factory verify stage waits for your approval before following a verification skill the repository supplies, or one an earlier verify run wrote, until you approve its exact content with Approve skill. A changed skill asks again.
+- The folder trust an unattended factory run adds to Claude Code's and Codex's configs is taken back once its worktree is archived or deleted. Trust you set yourself is never touched; trust written by 1.7.0 isn't tracked and stays.
+- An unattended factory workflow's own git commands run no hooks, fsmonitor or askpass the repository configures. Guarded workflows still run your hooks (pre-push checks, git-lfs).
+- A factory run file whose id, stage names or branch refs aren't plain names is skipped on load instead of steering file paths or git commands.
+- Factory stage prompts are never written through a `.harness` link a repo commits; the stage fails instead of writing outside the worktree.
+
+### Changed
+
+- A factory task's sidebar row is quieter: instead of a chip per stage, it shows where the run is (`5/13`, or `2/4 · 6/13` on an idea's item) and a thin progress bar, both in the run's state colour. Hover over the count for the stage.
+
+### Fixed
+
+- Reopening phone setup right after its port was freed no longer reports "another app" using the port.
+
 ## 1.7.0 - 2026-11-30
 
 ### Added

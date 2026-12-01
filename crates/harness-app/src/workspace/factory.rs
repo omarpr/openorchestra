@@ -470,21 +470,27 @@ pub(crate) fn skill_store(data_dir: &Path) -> PathBuf {
 /// the repo's skills ([`::factory::prepare_skills`], keyed by `repo_root`,
 /// the main worktree of the run's repo, in `store`) and a free port, as its
 /// `skills` input, and keep what was handed on `live`. Any other stage:
-/// nothing. The error is the reason the stage fails with.
+/// nothing. `Ok(Some(review))`, and nothing handed, when the skill the
+/// agent would follow is not one the owner approved as it is now
+/// ([`::factory::skill_to_review`]): the stage is to wait for that. The
+/// error is the reason the stage fails with.
 fn prepare_verify_launch(
     live: &mut LiveRun,
     stage: &str,
     store: &Path,
     repo_root: Option<&Path>,
-) -> Result<(), String> {
+) -> Result<Option<::factory::SkillReview>, String> {
     if live.blueprint.verify_stage() != Some(stage)
         || live.run.current().is_none_or(|cur| cur.stage != stage)
     {
-        return Ok(());
+        return Ok(None);
     }
     let fail = |e: &dyn std::fmt::Display| format!("could not prepare the verify skills ({e})");
     let root = repo_root.ok_or_else(|| fail(&"the task's repository is not known"))?;
     let key = ::factory::repo_key(root);
+    if let Some(review) = ::factory::skill_to_review(&live.cwd, store, &key).map_err(|e| fail(&e))? {
+        return Ok(Some(review));
+    }
     let prepared = ::factory::prepare_skills(&live.cwd, store, &key).map_err(|e| fail(&e))?;
     let port = free_port().map_err(|e| fail(&e))?;
     if let Some(cur) = live.run.current_mut() {
@@ -492,7 +498,7 @@ fn prepare_verify_launch(
             .insert("skills".into(), verify_skills_input(&prepared, port));
     }
     live.skills = Some(prepared);
-    Ok(())
+    Ok(None)
 }
 
 /// The verify stage's `skills` input: the two skill paths, what the
@@ -865,13 +871,49 @@ pub(crate) fn factory_start_refusal(
     workflows: &[Blueprint],
     workflow: &str,
     task_kind: &AgentKind,
+    review_agent: Option<&str>,
     installed: &dyn Fn(&AgentKind) -> bool,
     overridden: &dyn Fn(&AgentKind) -> bool,
 ) -> Option<String> {
     match workflows.iter().find(|w| w.name == workflow) {
         None => Some(unlisted_workflow_note(workflow)),
-        Some(bp) => workflow_refusal(bp, task_kind, installed, overridden),
+        Some(bp) => {
+            let bp = with_review_agent(bp, task_kind, review_agent);
+            workflow_refusal(&bp, task_kind, installed, overridden)
+        }
     }
+}
+
+/// [`factory_start_refusal`] for New Task's **Next**: a refusal that
+/// "Same as the task" (picked on the next step) would clear does not stop
+/// it; Create still checks the choice made.
+pub(crate) fn factory_next_refusal(
+    workflows: &[Blueprint],
+    workflow: &str,
+    task_kind: &AgentKind,
+    review_agent: Option<&str>,
+    installed: &dyn Fn(&AgentKind) -> bool,
+    overridden: &dyn Fn(&AgentKind) -> bool,
+) -> Option<String> {
+    let refusal = factory_start_refusal(workflows, workflow, task_kind, review_agent, installed, overridden)?;
+    factory_start_refusal(workflows, workflow, task_kind, Some("same"), installed, overridden).map(|_| refusal)
+}
+
+/// New Task's choices for a run's review agent: the other agent (the
+/// workflow's own `other`), the task's own, then each of `installed` the
+/// factory can drive, as `(choice, label)`.
+pub(crate) fn review_agent_options(installed: &[AgentKind]) -> Vec<(Option<String>, String)> {
+    let mut options = vec![
+        (None, "Other agent".to_string()),
+        (Some("same".to_string()), "Same as the task".to_string()),
+    ];
+    options.extend(
+        installed
+            .iter()
+            .filter(|kind| factory_supported(kind))
+            .map(|kind| (Some(kind.as_str().to_string()), agent_display(kind))),
+    );
+    options
 }
 
 /// The workflow New Task's picker starts on: the one last started while it
@@ -892,6 +934,55 @@ pub(crate) fn stage_agent(stage: &::factory::Stage, task_kind: &AgentKind) -> Ag
         Some("other") => AgentKind::Codex,
         Some(name) => AgentKind::from(name),
     }
+}
+
+/// What Approve skill does when the skill changed since it was shown, by
+/// what the skill is now ([`::factory::skill_to_review`]).
+#[derive(Debug, PartialEq)]
+pub(crate) enum StaleApproval {
+    /// It is approved as it is now (changed back): verify can start.
+    Retry,
+    /// It needs approving as it is now: the run is held for that.
+    Hold(::factory::SkillReview),
+    /// It could not be read: the run stays as it is.
+    Stay,
+}
+
+pub(crate) fn after_stale_approval(now: std::io::Result<Option<::factory::SkillReview>>) -> StaleApproval {
+    match now {
+        Ok(None) => StaleApproval::Retry,
+        Ok(Some(review)) => StaleApproval::Hold(review),
+        Err(_) => StaleApproval::Stay,
+    }
+}
+
+/// Whether `bp` has a review stage: an agent stage whose agent is `other`
+/// (the built-in workflows review with the other agent).
+pub(crate) fn has_review_stage(bp: &Blueprint) -> bool {
+    bp.stages
+        .values()
+        .any(|s| !bp.is_foreman(s) && s.agent.as_deref() == Some("other"))
+}
+
+/// `bp` as a run that chose its review agent (`review`) follows it: every
+/// `other` stage runs on `same` (the task's own agent, `task_kind`) or the
+/// named agent. `None` keeps `other`. Applied to the run's own copy at
+/// start, so the workflow is untouched and the run keeps its choice.
+pub(crate) fn with_review_agent(bp: &Blueprint, task_kind: &AgentKind, review: Option<&str>) -> Blueprint {
+    let mut bp = bp.clone();
+    let Some(review) = review else {
+        return bp;
+    };
+    let agent = match review {
+        "same" => task_kind.as_str().to_string(),
+        name => name.to_string(),
+    };
+    for stage in bp.stages.values_mut() {
+        if stage.agent.as_deref() == Some("other") {
+            stage.agent = Some(agent.clone());
+        }
+    }
+    bp
 }
 
 /// The agent that runs `bp`'s stage `stage` on a task of `task_kind`; the
@@ -942,13 +1033,15 @@ pub(crate) fn stage_flags(
 
 /// How a stage of a workflow at `permissions` launches unattended: `None`
 /// under `guarded`, which pre-trusts nothing and so never looks up `homes`.
+/// The pre-trust it writes is noted in `ledger`.
 pub(crate) fn stage_unattended(
     permissions: ::factory::Permissions,
     homes: impl FnOnce() -> Option<super::factory_trust::AgentHomes>,
+    ledger: Option<PathBuf>,
 ) -> Option<super::state::Unattended> {
     match permissions {
         ::factory::Permissions::Guarded => None,
-        ::factory::Permissions::Unattended => Some(super::state::Unattended { homes: homes() }),
+        ::factory::Permissions::Unattended => Some(super::state::Unattended { homes: homes(), ledger }),
     }
 }
 
@@ -3237,6 +3330,39 @@ pub(crate) const RESTACK_PUSH_TIMEOUT: Duration = Duration::from_secs(300);
 
 /// How a [`DeadlineRunner`] makes the command for a program and its
 /// arguments (tests swap in their own).
+/// The config a [`DeadlineRunner::hardened`] git runs with: no hooks, no
+/// fsmonitor and no askpass, whatever the repository's config says, the
+/// same switches the app's own background git queries use.
+const GIT_JOB_HARDENING: &[(&str, &str)] = &[
+    ("core.hooksPath", "/dev/null"),
+    ("core.fsmonitor", "false"),
+    ("core.askPass", ""),
+];
+
+/// Give `cmd` (a git) [`GIT_JOB_HARDENING`] through `GIT_CONFIG_COUNT`,
+/// after any the environment already sets, so every git it starts (a
+/// rebase's own) has it too; and an empty `GIT_ASKPASS`, which git reads
+/// as no askpass at all, before `core.askPass` or `SSH_ASKPASS`.
+fn harden_git(cmd: &mut std::process::Command) {
+    // The count the command will see: its own setting (or removal), else
+    // what it inherits from this process.
+    let own = cmd
+        .get_envs()
+        .find(|(key, _)| *key == "GIT_CONFIG_COUNT")
+        .map(|(_, value)| value.map(|v| v.to_string_lossy().into_owned()));
+    let count = match own {
+        Some(value) => value,
+        None => std::env::var("GIT_CONFIG_COUNT").ok(),
+    };
+    let first: usize = count.and_then(|n| n.parse().ok()).unwrap_or(0);
+    for (i, (key, value)) in GIT_JOB_HARDENING.iter().enumerate() {
+        cmd.env(format!("GIT_CONFIG_KEY_{}", first + i), key);
+        cmd.env(format!("GIT_CONFIG_VALUE_{}", first + i), value);
+    }
+    cmd.env("GIT_CONFIG_COUNT", (first + GIT_JOB_HARDENING.len()).to_string());
+    cmd.env("GIT_ASKPASS", "");
+}
+
 type MakeCommand = std::sync::Arc<dyn Fn(&str, &[&str]) -> std::process::Command + Send + Sync>;
 
 /// Runs network commands (git and gh, prompts off) with a deadline:
@@ -3263,6 +3389,8 @@ pub(crate) struct DeadlineRunner {
     link: Option<std::sync::Arc<GitLink>>,
     /// Only network commands have a deadline; any other runs unbounded.
     network_only: bool,
+    /// Git runs with no repo-configured program ([`Self::hardened`]).
+    hardened: bool,
 }
 
 impl DeadlineRunner {
@@ -3290,6 +3418,7 @@ impl DeadlineRunner {
             make: std::sync::Arc::new(make),
             link: None,
             network_only: false,
+            hardened: false,
         }
     }
 
@@ -3300,6 +3429,16 @@ impl DeadlineRunner {
         let mut runner = Self::new();
         runner.network_only = true;
         runner
+    }
+
+    /// This runner, with git's hooks, fsmonitor and askpass off when `on`
+    /// ([`GIT_JOB_HARDENING`]), for git and for the git gh runs. For an `unattended` run's jobs: a
+    /// repository's own config and hooks can be written by its agent or
+    /// arrive with the repo, and nobody watches what they run. Off, git
+    /// keeps the user's hooks (pre-push checks, git-lfs).
+    pub(crate) fn hardened(mut self, on: bool) -> Self {
+        self.hardened = on;
+        self
     }
 
     /// This runner, refusing every command once the worktree's git link
@@ -3355,6 +3494,11 @@ impl DeadlineRunner {
         super::factory_link::check_link(self.link.as_deref())?;
         let limit = self.limit_for(program, args);
         let mut cmd = (self.make)(program, args);
+        // gh runs git itself (`gh pr create` checks the worktree with `git
+        // status`), and its git inherits this environment.
+        if self.hardened && matches!(program, "git" | "gh") {
+            harden_git(&mut cmd);
+        }
         if let Some(dir) = cwd {
             cmd.current_dir(dir);
         }
@@ -4307,6 +4451,9 @@ pub(crate) fn change_id(
         }
         Ok(out.stdout)
     };
+    if !worktrees::is_safe_ref(base) {
+        return Err(format!("refusing to compare with a base named {base:?}"));
+    }
     let fork = git("merge-base", &["merge-base", "HEAD", base])?.trim().to_string();
     if fork.is_empty() {
         return Err(format!("git merge-base found nothing in common with {base}"));
@@ -4384,8 +4531,9 @@ fn push_for_watch<R: worktrees::CommandRunner + Clone>(
 /// be `link`: [`DeadlineRunner::network_only`]'s (prompts off; a push killed
 /// at 300 s, a fetch or `gh` call at 60 s, local git unbounded), refusing
 /// everything once the link is not.
-fn linked(link: &std::sync::Arc<GitLink>) -> Linked<DeadlineRunner> {
-    Linked::new(DeadlineRunner::network_only(), link.clone())
+/// `hardened` for an `unattended` run's jobs ([`DeadlineRunner::hardened`]).
+fn linked(link: &std::sync::Arc<GitLink>, hardened: bool) -> Linked<DeadlineRunner> {
+    Linked::new(DeadlineRunner::network_only().hardened(hardened), link.clone())
 }
 
 /// Off the UI thread: take PR `url` out of draft with gh in `cwd`, whose
@@ -4394,7 +4542,7 @@ fn linked(link: &std::sync::Arc<GitLink>) -> Linked<DeadlineRunner> {
 fn mark_pr_ready(repo_root: Option<&Path>, cwd: &Path, url: &str) -> Result<(), String> {
     let link = expect_link(repo_root, cwd)?;
     link.guard(|| {
-        let runner = linked(&link);
+        let runner = linked(&link, false);
         let net = runner.inner().clone();
         let _ = net.timed_out();
         let forge = GhCli::with_runner(runner);
@@ -5056,12 +5204,14 @@ impl HarnessWorkspace {
     /// follows that copy from then on. Refused, with a note and nothing
     /// created, for a task the factory cannot run, or a workflow stage
     /// whose agent it cannot start.
+    #[allow(clippy::too_many_arguments)]
     pub(crate) fn start_factory_run(
         &mut self,
         task_id: &str,
         request: &str,
         workflow: &str,
         approvals: BTreeMap<String, bool>,
+        review_agent: Option<&str>,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
@@ -5075,7 +5225,7 @@ impl HarnessWorkspace {
             .workflows
             .iter()
             .find(|w| w.name == workflow)
-            .cloned()
+            .map(|w| with_review_agent(w, &task.agent_kind, review_agent))
         else {
             self.set_error_note(format!(
                 "‘{}’: {}",
@@ -5300,6 +5450,27 @@ impl HarnessWorkspace {
             return Vec::new();
         }
         factory_board::chip_marks(&live.blueprint, &live.run)
+    }
+
+    /// Whether `task_id`'s newest run waits out its agent's usage limit.
+    pub(crate) fn factory_task_limited(&self, task_id: &str) -> bool {
+        self.factory_newest_run_id(task_id)
+            .and_then(|id| self.factory.runs.get(&id))
+            .is_some_and(|l| matches!(l.run.state, RunState::Limited { .. }))
+    }
+
+    /// For a task whose newest run is an item of a split idea: its number
+    /// and how many items the idea has, as this session knows them.
+    pub(crate) fn factory_task_item(&self, task_id: &str) -> Option<(u32, u32)> {
+        let run = &self.factory.runs.get(&self.factory_newest_run_id(task_id)?)?.run;
+        let (k, idea) = (run.item?, run.parent.as_deref()?);
+        let items = self
+            .factory
+            .runs
+            .values()
+            .filter(|l| l.run.parent.as_deref() == Some(idea))
+            .count() as u32;
+        Some((k, items.max(k)))
     }
 
     /// The id of the newest run of `task_id` this session knows about.
@@ -5705,6 +5876,25 @@ impl HarnessWorkspace {
     /// before the UI hears of it. The Factory board is re-read with it, so
     /// the sidebar entry and an open view show the change; the caller's own
     /// notify repaints them.
+    /// For [`Self::linear_flush`]: mark `event` posted on run `run_id` and
+    /// save the run, giving the ticket of its task to post it on; `None`
+    /// when the task has no ticket or the run already posted it.
+    pub(super) fn factory_take_linear_event(
+        &mut self,
+        run_id: &str,
+        event: &::linear::Event,
+        cx: &mut App,
+    ) -> Option<worktrees::LinearTicketRef> {
+        let tasks_root = self.data_dir.join("tasks");
+        let live = self.factory.runs.get_mut(run_id)?;
+        let ticket = worktrees::read_task_linear(&tasks_root, &live.task_slug)?;
+        if !super::linear::take_event(&mut live.run.linear_posted, event) {
+            return None;
+        }
+        self.save_factory_run(run_id, cx);
+        Some(ticket)
+    }
+
     fn save_factory_run(&mut self, run_id: &str, cx: &mut App) {
         let Some(live) = self.factory.runs.get_mut(run_id).filter(|l| l.held()) else {
             return;
@@ -5800,6 +5990,7 @@ impl HarnessWorkspace {
         cx: &mut Context<Self>,
     ) {
         let repo_root = self.factory_repo_root(run_id);
+        let hardened = self.factory_hardened(run_id);
         let store = skill_store(&self.data_dir);
         let Some(live) = self.factory.runs.get(run_id) else {
             return;
@@ -5828,7 +6019,7 @@ impl HarnessWorkspace {
                 .background_spawn(async move {
                     let link = expect_link(repo_root.as_deref(), &cwd)?;
                     link.check()?;
-                    let runner = linked(&link);
+                    let runner = linked(&link, hardened);
                     Ok::<_, String>(after_verify(&runner, &cwd, base.as_deref(), save.as_ref(), works, &gotchas))
                 })
                 .await;
@@ -6024,13 +6215,14 @@ impl HarnessWorkspace {
         let read_cut = old_cut.clone();
         self.factory.worktree_jobs.begin(&task_id);
         let repo_root = self.factory_repo_root(run_id);
+        let hardened = self.factory_hardened(run_id);
         let run_id = run_id.to_string();
         cx.spawn_in(window, async move |view, cx| {
             let prepared = cx
                 .background_spawn(async move {
                     let link = expect_link(repo_root.as_deref(), &cwd)?;
                     link.guard(|| {
-                        let git = GitWorktrees::new(linked(&link));
+                        let git = GitWorktrees::new(linked(&link, hardened));
                         // A conflict stage starts mid-rebase, as the
                         // worktree is.
                         prepare_item_unless_rebasing(&git, &cwd, &branch, &from)
@@ -6122,13 +6314,14 @@ impl HarnessWorkspace {
         let cwd = live.cwd.clone();
         let attempts = live.run.attempts.len();
         let repo_root = self.factory_repo_root(run_id);
+        let hardened = self.factory_hardened(run_id);
         let run_id = run_id.to_string();
         cx.spawn_in(window, async move |view, cx| {
             let default_ref = cx
                 .background_spawn(async move {
                     let link = expect_link(repo_root.as_deref(), &cwd)?;
                     link.guard(|| {
-                        let git = GitWorktrees::new(linked(&link));
+                        let git = GitWorktrees::new(linked(&link, hardened));
                         Ok(default_base(&git, &cwd)
                             .map(|(_, base)| base)
                             .or_else(|| git.default_branch(&cwd).ok())
@@ -6334,10 +6527,12 @@ impl HarnessWorkspace {
         // The verify stage is handed its skills and a port, as an input its
         // prompt shows.
         let store = skill_store(&self.data_dir);
-        if let Some(live) = self.factory.runs.get_mut(run_id)
-            && let Err(reason) = prepare_verify_launch(live, stage, &store, repo_root.as_deref())
-        {
-            return self.fail_factory_run(run_id, &reason, window, cx);
+        if let Some(live) = self.factory.runs.get_mut(run_id) {
+            match prepare_verify_launch(live, stage, &store, repo_root.as_deref()) {
+                Ok(None) => {}
+                Ok(Some(review)) => return self.factory_hold_for_skill(run_id, review, window, cx),
+                Err(reason) => return self.fail_factory_run(run_id, &reason, window, cx),
+            }
         }
         // No git runs in a worktree whose git link was changed (see
         // factory_link), and no agent starts there: the launch checks it,
@@ -6361,7 +6556,7 @@ impl HarnessWorkspace {
                 &dir.join("result.json"),
             )
         };
-        let prompt_path = match ::factory::prepare_stage_dir(&dir, &prompt) {
+        let prompt_path = match ::factory::prepare_stage_dir(&cwd, &dir, &prompt) {
             Ok((prompt_path, _)) => prompt_path,
             Err(e) => {
                 let reason = format!("could not write the {stage} prompt ({e})");
@@ -6378,6 +6573,7 @@ impl HarnessWorkspace {
         let unattended = stage_unattended(
             self.factory.runs[run_id].blueprint.permissions,
             super::factory_trust::AgentHomes::from_env,
+            Some(super::factory_trust::pretrust_ledger(&self.data_dir)),
         );
         let first = super::state::FirstTurn::Stage {
             prompt: ::factory::launch_line(&prompt_path),
@@ -6733,6 +6929,75 @@ impl HarnessWorkspace {
 
     /// [`Self::factory_parked`], its notification saying `body` (why the
     /// agent stopped) in place of the usual line when given.
+    /// Hold run `run_id`'s verify stage, just started, before its agent
+    /// starts: its verification skill (`review`) waits for the owner's
+    /// approval ([`Self::factory_approve_skill`]).
+    fn factory_hold_for_skill(
+        &mut self,
+        run_id: &str,
+        review: ::factory::SkillReview,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(live) = self.factory.runs.get_mut(run_id) else {
+            return;
+        };
+        log::info!(
+            "factory run {run_id}: the {} verification skill at {} waits for approval",
+            review.source,
+            review.path.display()
+        );
+        live.run.hold_for_skill(review);
+        live.idle_since = None;
+        live.watch.parked();
+        self.factory_parked_with(run_id, None, cx);
+        cx.notify();
+        self.factory_drain_queue(window, cx);
+    }
+
+    /// **Approve skill** on run `run_id`, held for its verification skill
+    /// ([`Self::factory_hold_for_skill`]): the skill is approved for the
+    /// repo as it was shown, and the verify stage starts again. A skill that
+    /// changed since is not approved: the run is held for it as it is now.
+    pub(crate) fn factory_approve_skill(&mut self, run_id: &str, window: &mut Window, cx: &mut Context<Self>) {
+        if !self.factory_actionable(run_id, cx) {
+            return;
+        }
+        let Some(review) = self.factory.runs.get(run_id).and_then(|l| l.run.skill_review.clone()) else {
+            return;
+        };
+        let Some(root) = self.factory_repo_root(run_id) else {
+            return self.set_error_note("the task's repository is not known".to_string());
+        };
+        let store = skill_store(&self.data_dir);
+        match ::factory::approve_skill(&store, &::factory::repo_key(&root), &review) {
+            Ok(true) => self.factory_retry(run_id, window, cx),
+            Ok(false) => {
+                let changed = format!(
+                    "{} changed since it was shown; read it again before approving",
+                    review.path.display()
+                );
+                let Some(cwd) = self.factory.runs.get(run_id).map(|l| l.cwd.clone()) else {
+                    return;
+                };
+                let now = ::factory::skill_to_review(&cwd, &store, &::factory::repo_key(&root));
+                match after_stale_approval(now) {
+                    StaleApproval::Retry => return self.factory_retry(run_id, window, cx),
+                    StaleApproval::Hold(now) => {
+                        self.set_error_note(changed);
+                        if let Some(live) = self.factory.runs.get_mut(run_id) {
+                            live.run.skill_review = Some(now);
+                            self.save_factory_run(run_id, cx);
+                        }
+                    }
+                    StaleApproval::Stay => self.set_error_note(changed),
+                }
+                cx.notify();
+            }
+            Err(e) => self.set_error_note(format!("could not approve {}: {e}", review.path.display())),
+        }
+    }
+
     fn factory_parked_with(&mut self, run_id: &str, body: Option<&str>, cx: &mut App) {
         self.save_factory_run(run_id, cx);
         self.factory_chain_hold(run_id, cx);
@@ -6740,6 +7005,15 @@ impl HarnessWorkspace {
             (self.factory.runs.get(run_id), self.factory_task(run_id))
         else {
             return;
+        };
+        // The run's ticket hears of a question or an approval due, once.
+        let attempt = live.run.attempts.len().saturating_sub(1);
+        let event = match &live.run.state {
+            RunState::AwaitingApproval { stage } => Some(::linear::Event::Approval { attempt, stage: stage.clone() }),
+            RunState::NeedsYou { question, .. } if live.run.is_asking() => {
+                Some(::linear::Event::Question { attempt, text: question.clone() })
+            }
+            _ => None,
         };
         let note = match &live.run.state {
             RunState::AwaitingApproval { stage } => {
@@ -6755,6 +7029,9 @@ impl HarnessWorkspace {
             _ => return,
         };
         self.set_note(note);
+        if let Some(event) = event {
+            self.linear_queue(run_id, event);
+        }
         match body {
             Some(body) => self.factory_alert_note(run_id, body),
             None => self.factory_alert(run_id, crate::notifier::AgentAlert::NeedsAttention),
@@ -6794,6 +7071,15 @@ impl HarnessWorkspace {
     /// rebase behind ([`rebase_left_on_load`]): the app may have quit
     /// before aborting the one the stage left, or before the conflict stage
     /// started. Called once, when the workspace is built.
+    /// Off the UI thread, take back the agents' folder trust the factory
+    /// wrote for worktrees that are gone ([`super::factory_trust::sweep`]):
+    /// at start, and after a task is archived or deleted.
+    pub(crate) fn factory_sweep_pretrust(&self, cx: &mut Context<Self>) {
+        let data_dir = self.data_dir.clone();
+        cx.background_spawn(async move { super::factory_trust::sweep(&data_dir) })
+            .detach();
+    }
+
     pub(crate) fn factory_abort_rebases_left_on_load(&mut self, cx: &mut Context<Self>) {
         let ids: Vec<String> = self
             .factory
@@ -6831,13 +7117,14 @@ impl HarnessWorkspace {
         let cwd = live.cwd.clone();
         let task_id = live.run.task_id.clone();
         let repo_root = self.factory_repo_root(run_id);
+        let hardened = self.factory_hardened(run_id);
         self.factory.worktree_jobs.begin(&task_id);
         cx.spawn(async move |view, cx| {
             let dir = cwd.clone();
             let aborted = cx
                 .background_spawn(async move {
                     let link = expect_link(repo_root.as_deref(), &dir)?;
-                    link.guard(|| abort_left_rebase(&GitWorktrees::new(linked(&link)), &dir))
+                    link.guard(|| abort_left_rebase(&GitWorktrees::new(linked(&link, hardened)), &dir))
                 })
                 .await;
             match aborted {
@@ -6906,6 +7193,15 @@ impl HarnessWorkspace {
     }
 
     /// The repository root of the member `run_id` started on.
+    /// Whether `run_id`'s own git jobs run [`DeadlineRunner::hardened`]:
+    /// those of an `unattended` workflow's run, which nobody watches.
+    fn factory_hardened(&self, run_id: &str) -> bool {
+        self.factory
+            .runs
+            .get(run_id)
+            .is_some_and(|l| l.blueprint.permissions == ::factory::Permissions::Unattended)
+    }
+
     fn factory_repo_root(&self, run_id: &str) -> Option<PathBuf> {
         let member = self.factory_member(run_id)?;
         self.data
@@ -7016,6 +7312,7 @@ impl HarnessWorkspace {
             && bp.stages.values().any(|s| s.does == Some(ForemanJob::OpenPr));
         let base = live.run.base.clone();
         let repo_root = self.factory_repo_root(run_id);
+        let hardened = self.factory_hardened(run_id);
         let run_id = run_id.to_string();
         cx.spawn_in(window, async move |view, cx| {
             // Outer: the worktree's git link; inner: the reads themselves.
@@ -7023,7 +7320,7 @@ impl HarnessWorkspace {
                 .background_spawn(async move {
                     let link = expect_link(repo_root.as_deref(), &cwd)?;
                     link.check()?;
-                    let runner = linked(&link);
+                    let runner = linked(&link, hardened);
                     let head = head_commit(&runner, &cwd);
                     let change = verifies.then(|| branch_change(&runner, &cwd, base.as_deref()));
                     Ok::<_, String>((head, change))
@@ -7119,6 +7416,7 @@ impl HarnessWorkspace {
                         }
                         let result = result.map(|()| {
                             ws.set_note(format!("‘{task}’: PR marked ready for review: {url}"));
+                            ws.linear_queue(&run_id, ::linear::Event::PrReady(url.clone()));
                             pr_outputs(Some(url.as_str()), true)
                         });
                         ws.finish_factory_job(&run_id, None, result, window, cx);
@@ -7211,6 +7509,7 @@ impl HarnessWorkspace {
                             .is_some_and(|l| mark_held_ready(&mut l.run, &l.blueprint));
                         if marked {
                             ws.save_factory_run(&run_id, cx);
+                            ws.linear_queue(&run_id, ::linear::Event::PrReady(url.clone()));
                             ws.set_note(format!("‘{task}’: PR {MARKED_READY_NOTE}: {url}"));
                         } else {
                             ws.set_note(format!(
@@ -7359,6 +7658,7 @@ impl HarnessWorkspace {
         let cwd = live.cwd.clone();
         let attempts = live.run.attempts.len();
         let repo_root = self.factory_repo_root(run_id);
+        let hardened = self.factory_hardened(run_id);
         let run_id = run_id.to_string();
         let link_root = repo_root.clone();
         cx.spawn_in(window, async move |view, cx| {
@@ -7366,7 +7666,7 @@ impl HarnessWorkspace {
                 .background_spawn(async move {
                     let link = expect_link(link_root.as_deref(), &cwd)?;
                     link.guard(|| {
-                        let runner = linked(&link);
+                        let runner = linked(&link, hardened);
                         push_and_open(&runner, runner.inner(), &cwd, &plan.req, plan.proof.as_ref())
                     })
                 })
@@ -7402,6 +7702,9 @@ impl HarnessWorkspace {
             .runs
             .get(run_id)
             .is_some_and(|l| l.run.is_stopped());
+        if let Ok(Some(done)) = &outcome {
+            self.linear_queue(run_id, ::linear::Event::PrOpened(done.url.clone()));
+        }
         if let (Ok(Some(done)), Some((task, _))) = (&outcome, self.factory_task(run_id)) {
             let note = handoff_note(&task, &done.url, stopped);
             self.set_note(match done.proof.as_ref().and_then(ProofReport::note) {
@@ -7467,18 +7770,19 @@ impl HarnessWorkspace {
         let read_cut = old_cut.clone();
         self.factory.worktree_jobs.begin(&task_id);
         let repo_root = self.factory_repo_root(run_id);
+        let hardened = self.factory_hardened(run_id);
         let run_id = run_id.to_string();
         cx.spawn_in(window, async move |view, cx| {
             let result = cx
                 .background_spawn(async move {
                     let link = expect_link(repo_root.as_deref(), &cwd)?;
                     link.guard(|| {
-                        let git = GitWorktrees::new(linked(&link));
+                        let git = GitWorktrees::new(linked(&link, hardened));
                         let (remote, default_ref) = default_base(&git, &cwd)
                             .ok_or_else(|| "the repository has no remote to fetch from".to_string())?;
                         let onto = base_ref(item, &task_branch, &default_ref);
                         let cut = sync_cut(item, old_cut.as_deref(), &onto);
-                        let net = DeadlineRunner::new().linked(link.clone());
+                        let net = DeadlineRunner::new().hardened(hardened).linked(link.clone());
                         let (synced, at) = sync_base(
                             &git,
                             &net,
@@ -7617,8 +7921,8 @@ impl HarnessWorkspace {
                 .background_spawn(async move {
                     let link = expect_link(repo_root.as_deref(), &dir)?;
                     link.guard(|| {
-                        let git = GitWorktrees::new(linked(&link));
-                        let net = DeadlineRunner::new().linked(link.clone());
+                        let git = GitWorktrees::new(linked(&link, false));
+                        let net = DeadlineRunner::new().hardened(false).linked(link.clone());
                         let forge = GhCli::with_runner(net.clone());
                         restack(&git, &net, &forge, &dir, &branch, &items)
                     })
@@ -7716,6 +8020,7 @@ impl HarnessWorkspace {
             }
         };
         let repo_root = self.factory_repo_root(run_id);
+        let hardened = self.factory_hardened(run_id);
         let run_id = run_id.to_string();
         cx.spawn_in(window, async move |view, cx| {
             let push_cwd = cwd.clone();
@@ -7728,7 +8033,7 @@ impl HarnessWorkspace {
                         Ok(link) => link,
                         Err(note) => return (Err(note), false, None, None),
                     };
-                    let runner = linked(&link);
+                    let runner = linked(&link, hardened);
                     let pushed = link.guard(|| push_for_watch(&runner, runner.inner(), &push_cwd, &branch));
                     if pushed.is_err() {
                         return (pushed, false, None, None);
@@ -7767,7 +8072,7 @@ impl HarnessWorkspace {
                 let (read, since) = reading.take().unwrap_or_else(|| {
                     let (cwd, pr_url, link) = (cwd.clone(), pr_url.clone(), link.clone());
                     let read = cx.background_spawn(async move {
-                        GhCli::with_runner(linked(&link)).pr_head_checks(&cwd, &pr_url)
+                        GhCli::with_runner(linked(&link, hardened)).pr_head_checks(&cwd, &pr_url)
                     });
                     (read, pushed_at.elapsed())
                 });
@@ -7789,7 +8094,7 @@ impl HarnessWorkspace {
                 let failures = if decision == CiDecision::Red {
                     let (cwd, failed, link) = (cwd.clone(), checks.clone(), link.clone());
                     let logs = cx.background_spawn(async move {
-                        let forge = GhCli::with_runner(linked(&link));
+                        let forge = GhCli::with_runner(linked(&link, hardened));
                         ci_failures_text(&failed, |id| forge.failed_log(&cwd, id))
                     });
                     let timer = cx.background_executor().timer(CI_LOGS_TIMEOUT);
@@ -8020,6 +8325,7 @@ impl HarnessWorkspace {
     /// Once a second: read each running stage's result, or watch its agent
     /// for a stall; and read a stalled stage's late result.
     pub(crate) fn factory_tick(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.linear_flush(cx);
         self.factory_sync_awake();
         if self.factory.runs.is_empty() {
             return;
@@ -9133,26 +9439,26 @@ mod tests {
         let remote_main = git(&f.remote, &["rev-parse", "main"]);
         // Control: an untouched worktree catches up as usual.
         let synced = link.guard(|| {
-            let git = GitWorktrees::new(linked(&link));
+            let git = GitWorktrees::new(linked(&link, false));
             let net = DeadlineRunner::new().linked(link.clone());
             sync_base(&git, &net, &f.wt, "origin", "origin/main", None, None, false)
         });
         assert!(synced.is_ok(), "{synced:?}");
         f.redirect();
         let pushed = link.guard(|| {
-            let runner = linked(&link);
+            let runner = linked(&link, false);
             push_and_open(&runner, runner.inner(), &f.wt, &req, None)
         });
         assert_eq!(pushed, Err(note.clone()));
         let rebased = link.guard(|| {
-            let git = GitWorktrees::new(linked(&link));
+            let git = GitWorktrees::new(linked(&link, false));
             let net = DeadlineRunner::new().linked(link.clone());
             sync_base(&git, &net, &f.wt, "origin", "origin/main", None, None, false)
         });
         assert_eq!(rebased.map(|_| ()), Err(note));
         // A link changed while a job runs: each command is refused even
         // past the job's first check.
-        let git = GitWorktrees::new(linked(&link));
+        let git = GitWorktrees::new(linked(&link, false));
         let net = DeadlineRunner::new().linked(link.clone());
         assert!(sync_base(&git, &net, &f.wt, "origin", "origin/main", None, None, false).is_err());
         let refused = restack(&git, &net, &GhCli::with_runner(net.clone()), &f.wt, "feat", &[]);
@@ -10936,6 +11242,60 @@ mod tests {
     }
 
     #[test]
+    fn a_stale_approval_retries_once_the_skill_is_approved_again() {
+        let review = ::factory::SkillReview {
+            source: "kept".into(),
+            path: "/s/SKILL.md".into(),
+            fingerprint: "b".into(),
+        };
+        // Changed back to what was approved: nothing to review, so retry.
+        assert_eq!(after_stale_approval(Ok(None)), StaleApproval::Retry);
+        // Changed to something new: held for that.
+        assert_eq!(after_stale_approval(Ok(Some(review.clone()))), StaleApproval::Hold(review));
+        // Unreadable: stays as it is.
+        assert_eq!(after_stale_approval(Err(std::io::Error::other("x"))), StaleApproval::Stay);
+    }
+
+    #[test]
+    fn the_runs_review_agent_wins_over_other() {
+        let ready = ready_pr();
+        assert!(has_review_stage(&ready));
+        assert!(!has_review_stage(&Blueprint::builtin()));
+        let claude = AgentKind::ClaudeCode;
+        let agent_of = |bp: &Blueprint, stage: &str| stage_agent_named(bp, stage, &claude);
+        // None: today's rule, the other agent.
+        let other = with_review_agent(&ready, &claude, None);
+        assert_eq!(agent_of(&other, "self_review"), AgentKind::Codex);
+        // Same as the task.
+        let same = with_review_agent(&ready, &claude, Some("same"));
+        assert_eq!(agent_of(&same, "self_review"), AgentKind::ClaudeCode);
+        assert_eq!(same.stage("self_review").unwrap().agent.as_deref(), Some("claude-code"));
+        // A named agent.
+        let codex = with_review_agent(&ready, &AgentKind::Codex, Some("codex"));
+        assert_eq!(stage_agent_named(&codex, "self_review", &AgentKind::Codex), AgentKind::Codex);
+        // Stages that aren't `other` keep their agent; the copy still loads
+        // as a snapshot does.
+        assert_eq!(agent_of(&same, "implement"), AgentKind::ClaudeCode);
+        let no_files = |_: &str| -> std::io::Result<String> { Err(std::io::Error::other("no files")) };
+        let yaml = same.to_yaml();
+        assert!(Blueprint::parse(&yaml, &no_files).is_ok(), "{yaml}");
+        // The workflow itself is untouched.
+        assert_eq!(ready.stage("self_review").unwrap().agent.as_deref(), Some("other"));
+    }
+
+    #[test]
+    fn refusal_follows_the_review_choice() {
+        let no_codex = |k: &AgentKind| *k != AgentKind::Codex;
+        let never = |_: &AgentKind| false;
+        let claude = AgentKind::ClaudeCode;
+        let other = with_review_agent(&ready_pr(), &claude, None);
+        let refused = workflow_refusal(&other, &claude, &no_codex, &never).expect("refused");
+        assert!(refused.contains("self_review"), "{refused}");
+        let same = with_review_agent(&ready_pr(), &claude, Some("same"));
+        assert_eq!(workflow_refusal(&same, &claude, &no_codex, &never), None);
+    }
+
+    #[test]
     fn a_missing_stage_agent_refuses_the_run() {
         let no_codex = |k: &AgentKind| *k != AgentKind::Codex;
         let never = |_: &AgentKind| false;
@@ -11026,22 +11386,59 @@ mod tests {
                 &workflows,
                 "Request to Ready PR",
                 &claude,
+                None,
                 &no_codex,
                 &never
             ),
             Some("self_review needs Codex, which isn't installed".to_string())
         );
+        // Reviewing with the task's own agent needs no Codex.
         assert_eq!(
-            factory_start_refusal(&workflows, "Request to Ready PR", &claude, &all, &never),
+            factory_start_refusal(&workflows, "Request to Ready PR", &claude, Some("same"), &no_codex, &never),
             None
         );
         assert_eq!(
-            factory_start_refusal(&workflows, "Request to PR", &claude, &no_codex, &never),
+            factory_start_refusal(&workflows, "Request to Ready PR", &claude, None, &all, &never),
             None
         );
         assert_eq!(
-            factory_start_refusal(&workflows, "Gone", &claude, &all, &never),
+            factory_start_refusal(&workflows, "Request to PR", &claude, None, &no_codex, &never),
+            None
+        );
+        assert_eq!(
+            factory_start_refusal(&workflows, "Gone", &claude, None, &all, &never),
             Some("The factory workflow ‘Gone’ is not listed any more.".to_string())
+        );
+    }
+
+    #[test]
+    fn next_lets_the_review_choice_clear_a_refusal() {
+        let workflows = Blueprint::builtins();
+        let no_codex = |k: &AgentKind| *k != AgentKind::Codex;
+        let no_claude = |k: &AgentKind| *k != AgentKind::ClaudeCode;
+        let never = |_: &AgentKind| false;
+        let claude = AgentKind::ClaudeCode;
+        // The reviewer (Codex) is missing, but "Same as the task", picked on
+        // the next step, clears it: Next goes on.
+        assert_eq!(factory_next_refusal(&workflows, "Request to Ready PR", &claude, None, &no_codex, &never), None);
+        // The task's own agent is missing: no review choice helps.
+        let refused = factory_next_refusal(&workflows, "Request to Ready PR", &claude, None, &no_claude, &never);
+        assert!(refused.is_some(), "{refused:?}");
+        // Create still refuses the run the choice left refused.
+        assert!(factory_start_refusal(&workflows, "Request to Ready PR", &claude, None, &no_codex, &never).is_some());
+    }
+
+    #[test]
+    fn review_agent_options_lead_with_other_and_same() {
+        let installed = [AgentKind::ClaudeCode, AgentKind::OpenCode, AgentKind::Codex];
+        assert_eq!(
+            review_agent_options(&installed),
+            vec![
+                (None, "Other agent".to_string()),
+                (Some("same".to_string()), "Same as the task".to_string()),
+                (Some("claude-code".to_string()), agent_display(&AgentKind::ClaudeCode)),
+                (Some("codex".to_string()), agent_display(&AgentKind::Codex)),
+            ]
         );
     }
 
@@ -11296,7 +11693,15 @@ mod tests {
         let kept_dir = store.join(&key).join("verify");
         std::fs::create_dir_all(&kept_dir).unwrap();
         std::fs::write(kept_dir.join("SKILL.md"), "kept").unwrap();
-        prepare_verify_launch(&mut live, "verify", &store, Some(repo.path())).unwrap();
+        // Not handed over until the owner approves it as it is.
+        let before = live.run.current().unwrap().inputs["skills"].clone();
+        let review = prepare_verify_launch(&mut live, "verify", &store, Some(repo.path()))
+            .unwrap()
+            .expect("a kept skill to approve");
+        assert_eq!((review.source.as_str(), review.path.as_path()), ("kept", kept_dir.join("SKILL.md").as_path()));
+        assert_eq!(live.run.current().unwrap().inputs["skills"], before, "nothing handed");
+        assert!(::factory::approve_skill(&store, &key, &review).unwrap());
+        assert_eq!(prepare_verify_launch(&mut live, "verify", &store, Some(repo.path())), Ok(None));
         assert_eq!(live.skills.as_ref().unwrap().source, ::factory::SkillSource::Kept);
         let skills = &live.run.current().unwrap().inputs["skills"];
         assert!(skills.contains("(a draft: complete it as you learn the app)"), "{skills}");
@@ -11310,6 +11715,11 @@ mod tests {
         let own = wt.path().join("skills").join("verification").join("SKILL.md");
         std::fs::create_dir_all(own.parent().unwrap()).unwrap();
         std::fs::write(&own, "own").unwrap();
+        let review = prepare_verify_launch(&mut live, "verify", &store, Some(repo.path()))
+            .unwrap()
+            .expect("the repo's own skill to approve");
+        assert_eq!((review.source.as_str(), review.path.as_path()), ("repo", own.as_path()));
+        assert!(::factory::approve_skill(&store, &key, &review).unwrap());
         prepare_verify_launch(&mut live, "verify", &store, Some(repo.path())).unwrap();
         let prepared = live.skills.clone().unwrap();
         assert_eq!(prepared.verify, own);
@@ -12409,6 +12819,9 @@ mod tests {
         assert_eq!(deliver_plan(&run, &ready_pr(), Some("abc"), Some(&fixed)), DeliverPlan::Reverify);
         // A base that is not there: no id, which counts as changed.
         assert!(change_id(&NoPromptRunner, repo, "origin/nowhere").is_err());
+        // An option-shaped base never reaches git.
+        let refused = change_id(&NoPromptRunner, repo, "--output=/tmp/x").unwrap_err();
+        assert!(refused.contains("refusing"), "{refused}");
     }
 
     #[test]
@@ -13829,7 +14242,7 @@ mod tests {
         git(&f.repo, &["push", "-q", "origin", "main"]);
         let head = git(&f.wt, &["rev-parse", "HEAD"]);
         let link = std::sync::Arc::new(f.link());
-        let wt = GitWorktrees::new(linked(&link));
+        let wt = GitWorktrees::new(linked(&link, false));
         let net = DeadlineRunner::new().linked(link.clone());
         let bp = ready_pr();
         let sync = || link.guard(|| sync_base(&wt, &net, &f.wt, "origin", "origin/main", None, None, true));
@@ -14029,6 +14442,74 @@ mod tests {
         git_in(dir.path(), &["remote", "add", "origin", &remote.path().to_string_lossy()]);
         git_in(dir.path(), &["push", "-q", "origin", "main"]);
         (dir, remote)
+    }
+
+    /// An unattended run's git runs no program the repository configures:
+    /// hooks (here `post-checkout`, `pre-push`) and an fsmonitor stay off.
+    /// A guarded run's git keeps the user's hooks.
+    #[cfg(unix)]
+    #[test]
+    fn a_hardened_job_runs_no_repo_configured_program() {
+        use std::os::unix::fs::PermissionsExt;
+        let (repo, _remote) = repo_with_origin();
+        let dir = repo.path();
+        let marks = tempfile::tempdir().unwrap();
+        let plant = |name: &str| -> PathBuf {
+            let script = dir.join(".git/hooks").join(name);
+            let mark = marks.path().join(name);
+            std::fs::create_dir_all(script.parent().unwrap()).unwrap();
+            std::fs::write(&script, format!("#!/bin/sh\ntouch '{}'\n", mark.display())).unwrap();
+            std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755)).unwrap();
+            mark
+        };
+        let checkout = plant("post-checkout");
+        let pre_push = plant("pre-push");
+        let fsmonitor = plant("fsmonitor");
+        git_in(dir, &["config", "core.fsmonitor", &dir.join(".git/hooks/fsmonitor").to_string_lossy()]);
+        let run = |runner: &DeadlineRunner, args: &[&str]| {
+            let out = worktrees::CommandRunner::run(runner, Some(dir), "git", args).unwrap();
+            assert_eq!(out.status, Some(0), "git {args:?}: {}", out.stderr);
+        };
+        let hardened = DeadlineRunner::network_only().hardened(true);
+        run(&hardened, &["switch", "-q", "-c", "unattended"]);
+        run(&hardened, &["status", "--porcelain"]);
+        run(&hardened, &["push", "-q", "origin", "unattended"]);
+        for mark in [&checkout, &pre_push, &fsmonitor] {
+            assert!(!mark.exists(), "{} ran", mark.display());
+        }
+        // Control: the same hooks run for a guarded run's job.
+        let guarded = DeadlineRunner::network_only();
+        run(&guarded, &["switch", "-q", "-c", "guarded"]);
+        run(&guarded, &["push", "-q", "origin", "guarded"]);
+        assert!(checkout.exists() && pre_push.exists());
+    }
+
+    /// `gh` runs git itself (`gh pr create` checks the worktree with `git
+    /// status`): a hardened job's gh hands its git the same config.
+    #[cfg(unix)]
+    #[test]
+    fn a_hardened_jobs_gh_passes_the_hardening_to_its_git() {
+        // The stand-in for gh prints the entry the hardening appended (at
+        // the count it inherited), the count, and GIT_ASKPASS.
+        let script = "n=$((${GIT_CONFIG_COUNT:-3} - 3)); eval \"k=\\${GIT_CONFIG_KEY_$n-}\"; printf '%s|%s|%s' \"$k\" \"${GIT_CONFIG_COUNT-unset}\" \"${GIT_ASKPASS-unset}\"";
+        let run = |inherited: Option<&'static str>, hardened: bool| {
+            let make = move |_: &str, _: &[&str]| {
+                let mut cmd = std::process::Command::new("sh");
+                cmd.args(["-c", script]).env_remove("GIT_ASKPASS");
+                match inherited {
+                    // A git config the environment already passes on.
+                    Some(n) => cmd.env("GIT_CONFIG_COUNT", n).env("GIT_CONFIG_KEY_0", "user.name").env("GIT_CONFIG_VALUE_0", "x"),
+                    None => cmd.env_remove("GIT_CONFIG_COUNT"),
+                };
+                cmd
+            };
+            let runner = DeadlineRunner::with_command(Duration::from_secs(5), make).hardened(hardened);
+            worktrees::CommandRunner::run(&runner, None, "gh", &["pr", "create"]).unwrap().stdout
+        };
+        assert_eq!(run(None, true), "core.hooksPath|3|");
+        // An inherited entry keeps its place; the hardening goes after it.
+        assert_eq!(run(Some("1"), true), "core.hooksPath|4|");
+        assert_eq!(run(None, false), "|unset|unset");
     }
 
     /// Real git, and a `program` that hangs: `gh`, or a push.

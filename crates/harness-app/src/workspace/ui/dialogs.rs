@@ -430,11 +430,12 @@ impl HarnessWorkspace {
         cx: &mut Context<Self>,
     ) -> Option<AnyElement> {
         let prompt = self.hook_trust.clone()?;
-        let names: Vec<String> = prompt.repos.iter().map(|(n, _, _)| n.clone()).collect();
-        let roots: Vec<PathBuf> = prompt.repos.iter().map(|(_, r, _)| r.clone()).collect();
+        let names: Vec<String> = prompt.repos.iter().map(|a| a.name.clone()).collect();
+        let approvals: Vec<(String, String)> =
+            prompt.repos.iter().map(|a| (a.key.clone(), a.print.clone())).collect();
 
         let mut list = div().flex().flex_col().gap_1();
-        for (name, root, scripts) in &prompt.repos {
+        for super::super::HookApproval { name, root, scripts, .. } in &prompt.repos {
             list = list.child(
                 div()
                     .text_sm()
@@ -462,8 +463,9 @@ impl HarnessWorkspace {
         let card = self
             .dialog_card(hx, format!("Run setup scripts from {}?", names.join(", ")), cx)
             .child(div().text_sm().text_color(hx.tx1).child(
-                "These scripts are committed in the repository and run on your machine with your permissions. \
-                 Only allow them if you trust where this project came from. You'll be asked again if they change.",
+                "These scripts run on your machine with your permissions. A project's committed scripts arrive with the repository; \
+                 your own local and task scripts can be changed by any program running as you, agents included. \
+                 Only allow them if you know what they do. You'll be asked again if they change.",
             ))
             .child(list)
             .child(
@@ -479,7 +481,7 @@ impl HarnessWorkspace {
                         },
                     )))
                     .child(dialog_button(hx, "trust-run", "Trust and run", Tone::Plain).on_click(cx.listener(
-                        move |ws, _, window, cx| ws.trust_hooks_and_run(roots.clone(), window, cx),
+                        move |ws, _, window, cx| ws.trust_hooks_and_run(approvals.clone(), window, cx),
                     ))),
             );
         Some(self.dialog_backdrop(

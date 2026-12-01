@@ -7,6 +7,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::blueprint::{Blueprint, ForemanJob, Stage, CONFLICT, END};
 use crate::result::{value_text, StageResult};
+use crate::skills::SkillReview;
 use crate::review::{answers_feedback, item_request, parse_items, PlanItem, ReviewAnswer};
 
 /// A run that would need more stage attempts than this is stopped.
@@ -165,6 +166,15 @@ pub struct Run {
     /// [`Run::release_hold`] and [`Run::retry_held`].
     #[serde(default)]
     pub held: Option<String>,
+    /// The verification skill the run waits on the owner to approve before
+    /// its verify stage starts ([`Run::hold_for_skill`]); cleared once it
+    /// moves on.
+    #[serde(default)]
+    pub skill_review: Option<SkillReview>,
+    /// What the run already told its Linear ticket, by event key (the app
+    /// posts each once).
+    #[serde(default)]
+    pub linear_posted: Vec<String>,
 }
 
 /// What a run parked from its agent's screen waits on.
@@ -383,6 +393,8 @@ impl Run {
             limit_continued_at: None,
             parked_on: None,
             held: None,
+            skill_review: None,
+            linear_posted: Vec::new(),
         };
         let step = run.begin(bp, &bp.start.clone(), now);
         (run, step)
@@ -480,6 +492,7 @@ impl Run {
         self.limit_streak = 0;
         self.limit_continued_at = None;
         self.parked_on = None;
+        self.skill_review = None;
         self.fail(&stage, STOPPED_REASON.to_string())
     }
 
@@ -738,6 +751,7 @@ impl Run {
         self.paused = false;
         self.limit_streak = 0;
         self.parked_on = None;
+        self.skill_review = None;
         let Some(stage) = bp.stage(&stage_name) else {
             return self.fail(&stage_name, format!("unknown stage {stage_name:?}"));
         };
@@ -802,6 +816,7 @@ impl Run {
         self.paused = false;
         self.limit_streak = 0;
         self.parked_on = None;
+        self.skill_review = None;
         self.invalid(format!("the result file could not be read ({error})"))
     }
 
@@ -866,6 +881,29 @@ impl Run {
             return Step::Park;
         }
         self.park_stalled(question.to_string(), Some(parked_on))
+    }
+
+    /// The verify stage just started is held before its agent starts: its
+    /// verification skill (`review`) is not one the owner approved as it is
+    /// now. The run waits on the owner like a stall, carrying `review`;
+    /// approving it and retrying starts the stage again. `Park`, changing
+    /// nothing, unless running.
+    pub fn hold_for_skill(&mut self, review: SkillReview) -> Step {
+        if self.running_stage().is_none() {
+            return Step::Park;
+        }
+        let whose = if review.source == "repo" {
+            "This repository supplies its own verification skill"
+        } else {
+            "The verification skill an earlier verify run wrote for this repository is new or changed"
+        };
+        let question = format!(
+            "{whose}, which the verify agent would follow with your permissions: {}. Read it (and the files beside it); Approve skill to verify with it as it is now, or Stop.",
+            review.path.display()
+        );
+        let step = self.park_stalled(question, None);
+        self.skill_review = Some(review);
+        step
     }
 
     fn park_stalled(&mut self, question: String, parked_on: Option<ParkedOn>) -> Step {
@@ -963,6 +1001,7 @@ impl Run {
             stage: stage.clone(),
         };
         self.parked_on = None;
+        self.skill_review = None;
         true
     }
 
@@ -1062,6 +1101,8 @@ impl Run {
                 limit_continued_at: None,
                 parked_on: None,
                 held: None,
+                skill_review: None,
+                linear_posted: Vec::new(),
             })
             .collect::<Vec<_>>();
         self.paused = false;
@@ -1371,6 +1412,7 @@ impl Run {
         self.limit_streak = 0;
         self.limit_continued_at = None;
         self.parked_on = None;
+        self.skill_review = None;
         self.begin(bp, &start, now)
     }
 
@@ -1398,6 +1440,7 @@ impl Run {
         self.paused = false;
         self.limit_streak = 0;
         self.parked_on = None;
+        self.skill_review = None;
         self.held = Some(reason.to_string());
         self.state = RunState::Completed;
         Step::Finish
@@ -1432,6 +1475,7 @@ impl Run {
         self.limit_streak = 0;
         self.limit_continued_at = None;
         self.parked_on = None;
+        self.skill_review = None;
         self.begin(bp, &name, now)
     }
 
@@ -1961,6 +2005,34 @@ mod tests {
             cause: "login".into(),
             agent: "codex".into(),
         }
+    }
+
+    #[test]
+    fn hold_for_skill_parks_with_the_review_until_retried() {
+        let bp = Blueprint::builtin();
+        let (mut run, _) = Run::start("r1", "t1", "x", &bp, BTreeMap::new(), T);
+        let review = SkillReview {
+            source: "repo".into(),
+            path: "/wt/.agents/skills/verification/SKILL.md".into(),
+            fingerprint: "ab".into(),
+        };
+        assert_eq!(run.hold_for_skill(review.clone()), Step::Park);
+        assert!(run.is_stalled());
+        assert_eq!(run.skill_review, Some(review.clone()));
+        let RunState::NeedsYou { question, .. } = &run.state else { panic!("{:?}", run.state) };
+        assert!(question.contains("/wt/.agents/skills/verification/SKILL.md"), "{question}");
+        assert!(question.contains("own verification skill"), "{question}");
+        // Kept, through serde.
+        let back: Run = serde_json::from_str(&serde_json::to_string(&run).unwrap()).unwrap();
+        assert_eq!(back.skill_review, Some(review));
+        // Retry moves on, and the review goes.
+        assert!(matches!(run.retry(&bp, None, T), Step::Start { .. }));
+        assert_eq!(run.skill_review, None);
+        // Not running: nothing changes.
+        run.stop(&bp, T);
+        let before = run.clone();
+        assert_eq!(run.hold_for_skill(SkillReview { source: "kept".into(), path: "/s".into(), fingerprint: "c".into() }), Step::Park);
+        assert_eq!(run, before);
     }
 
     #[test]

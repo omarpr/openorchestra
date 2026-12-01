@@ -580,6 +580,12 @@ impl HarnessWorkspace {
                 self.settings_focus.focus(window, cx);
                 cx.notify();
             }
+            EditKind::LinearLabel => {
+                self.prefs.linear_label = super::prefs::linear_label_or_default(&text);
+                self.save_prefs(cx);
+                self.settings_focus.focus(window, cx);
+                cx.notify();
+            }
             EditKind::RemotePort => {
                 match super::ui::settings_remote::parse_port(&text) {
                     Ok(port) => self.remote_set_port(port, cx),

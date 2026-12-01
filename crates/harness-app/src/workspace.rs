@@ -419,6 +419,8 @@ pub(crate) enum EditKind {
     NewAgent,
     /// Settings → Remote's HTTPS port.
     RemotePort,
+    /// Settings → Factory → Linear's factory label.
+    LinearLabel,
 }
 
 /// An inline edit in progress: what it targets, and the single-line `Editor`
@@ -463,6 +465,10 @@ struct NewTaskDialog {
     /// chosen workflow whenever "Run as factory" is on or another workflow is
     /// picked; empty while it is off.
     approvals: std::collections::BTreeMap<String, bool>,
+    /// Who reviews the factory run, for a workflow with a review stage:
+    /// `None` the workflow's other agent, `same` the task's own, else an
+    /// agent by name ([`factory::review_agent_options`]).
+    review_agent: Option<String>,
     /// The screen shown: a factory run picks its workflow on a second one.
     step: factory::NewTaskStep,
     /// Images dropped or pasted into the Brief, saved with the task on
@@ -472,6 +478,12 @@ struct NewTaskDialog {
     brief_image_notes: Vec<String>,
     /// Images pasted so far, numbering their `pasted-<n>` names.
     pasted_images: usize,
+    /// The Linear ticket picker's search box; its results are on
+    /// [`linear::LinearState`].
+    ticket_query: Entity<Editor>,
+    _ticket_sub: gpui::Subscription,
+    /// The Linear ticket picked, attached to the task on Create.
+    picked: Option<linear::PickedTicket>,
 }
 
 /// An image in the New Task Brief, with its thumbnail built once.
@@ -1077,13 +1089,28 @@ pub struct HarnessWorkspace {
     confirm_removal: Option<Removal>,
     /// Software factory runs and their blueprint (`factory.rs`).
     factory: factory::FactoryState,
+    /// The Linear sign-in and New Task's ticket picker.
+    linear: linear::LinearState,
 }
 
-/// Repos whose committed hooks need approval before setup runs:
-/// (display name, repo root, scripts that would run).
+/// Hooks that need approval before setup runs: a repo's committed ones or
+/// machine-local override, or the task's own scripts.
 #[derive(Clone, Debug)]
 pub(crate) struct HookTrustPrompt {
-    pub repos: Vec<(String, PathBuf, Vec<PathBuf>)>,
+    pub repos: Vec<HookApproval>,
+}
+
+/// One set of hooks [`HookTrustPrompt`] asks about, as it was read.
+#[derive(Clone, Debug)]
+pub(crate) struct HookApproval {
+    /// The project's display name, or `task <slug>`.
+    pub name: String,
+    /// The folder the scripts are shown relative to.
+    pub root: PathBuf,
+    pub scripts: Vec<PathBuf>,
+    /// What [`worktrees::HookTrust::approve`] records.
+    pub key: String,
+    pub print: String,
 }
 
 /// What the remove-confirmation dialog is asking about.
@@ -1122,6 +1149,7 @@ mod factory_queue;
 mod factory_trust;
 mod factory_screen;
 mod factory_link;
+mod linear;
 mod workflow_edit;
 mod workflow_store;
 mod agent_restart;

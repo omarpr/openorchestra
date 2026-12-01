@@ -9,9 +9,9 @@ use std::time::SystemTime;
 
 use tempfile::NamedTempFile;
 
-use crate::blueprint::{Blueprint, BlueprintError};
+use crate::blueprint::{is_plain_stage_name, Blueprint, BlueprintError};
 use crate::result::{parse_result, StageResult};
-use crate::run::Run;
+use crate::run::{Run, RunState};
 
 /// `<tasks_root>/<slug>/factory`.
 pub fn runs_dir(tasks_root: &Path, task_slug: &str) -> PathBuf {
@@ -130,18 +130,62 @@ pub fn run_locked_elsewhere(runs_dir: &Path, run_id: &str) -> io::Result<bool> {
 }
 
 /// Every readable run under `runs_dir`, oldest first. Unreadable or
-/// unparsable entries are skipped.
+/// unparsable entries are skipped, and so is a run that is not safe to
+/// act on ([`run_problem`]) or does not sit in the folder of its own id.
 pub fn load_runs(runs_dir: &Path) -> Vec<Run> {
     let Ok(entries) = fs::read_dir(runs_dir) else {
         return Vec::new();
     };
     let mut runs: Vec<Run> = entries
         .flatten()
-        .filter_map(|e| fs::read(e.path().join("run.json")).ok())
-        .filter_map(|bytes| serde_json::from_slice::<Run>(&bytes).ok())
+        .filter_map(|e| {
+            let bytes = fs::read(e.path().join("run.json")).ok()?;
+            let run = serde_json::from_slice::<Run>(&bytes).ok()?;
+            (run_problem(&run).is_none() && e.file_name() == run.id.as_str()).then_some(run)
+        })
         .collect();
     runs.sort_by(|a, b| a.created_at.cmp(&b.created_at).then(a.id.cmp(&b.id)));
     runs
+}
+
+/// Why a run read from disk is not safe to act on: `run.json` is a file
+/// any same-user process (the run's own agent included) can rewrite, and
+/// its id and stage names go into paths, its refs into git's argv. `None`
+/// when every one is plain.
+fn run_problem(run: &Run) -> Option<String> {
+    let plain = |s: &str| {
+        !s.is_empty()
+            && !s.starts_with('-')
+            && s.chars().all(|c| c.is_ascii_alphanumeric() || c == '_' || c == '-')
+    };
+    // A ref git reads as a ref: not an option, no space or control char.
+    let git_ref = |s: &str| {
+        !s.is_empty() && !s.starts_with('-') && !s.chars().any(|c| c.is_whitespace() || c.is_control())
+    };
+    if !plain(&run.id) {
+        return Some(format!("run id {:?}", run.id));
+    }
+    if let Some(parent) = run.parent.as_deref().filter(|p| !plain(p)) {
+        return Some(format!("parent run id {parent:?}"));
+    }
+    let state_stage = match &run.state {
+        RunState::Running { stage }
+        | RunState::AwaitingApproval { stage }
+        | RunState::NeedsYou { stage, .. }
+        | RunState::Failed { stage, .. }
+        | RunState::Limited { stage, .. } => Some(stage),
+        RunState::Completed | RunState::Split { .. } | RunState::Queued { .. } | RunState::Held { .. } => None,
+    };
+    let stages = state_stage.into_iter().chain(run.attempts.iter().map(|a| &a.stage));
+    if let Some(stage) = stages.into_iter().find(|s| !is_plain_stage_name(s)) {
+        return Some(format!("stage {stage:?}"));
+    }
+    for (what, r) in [("base", &run.base), ("cut_from", &run.cut_from)] {
+        if let Some(r) = r.as_deref().filter(|r| !git_ref(r)) {
+            return Some(format!("{what} {r:?}"));
+        }
+    }
+    None
 }
 
 /// `<cwd>/.harness/factory/<run_id>/<stage>-<attempt>`.
@@ -153,13 +197,44 @@ pub fn stage_dir(stage_cwd: &Path, run_id: &str, stage: &str, attempt: u32) -> P
         .join(format!("{stage}-{attempt}"))
 }
 
-/// Create the stage folder, write `prompt.md`, drop any stale `result.json`.
-/// Returns `(prompt_path, result_path)`.
-pub fn prepare_stage_dir(dir: &Path, prompt: &str) -> io::Result<(PathBuf, PathBuf)> {
+/// Create the stage folder `dir` (a [`stage_dir`] of `stage_cwd`), write
+/// `prompt.md`, drop any stale `result.json`. Returns
+/// `(prompt_path, result_path)`.
+pub fn prepare_stage_dir(
+    stage_cwd: &Path,
+    dir: &Path,
+    prompt: &str,
+) -> io::Result<(PathBuf, PathBuf)> {
+    // A repo can commit `.harness` or a folder in it as a link: refuse every
+    // one between `.harness` and `dir`, so nothing is written out of the
+    // worktree through it.
+    let harness = stage_cwd.join(".harness");
+    let inside: Vec<&Path> = dir
+        .ancestors()
+        .filter(|a| a.starts_with(&harness) && *a != harness)
+        .collect();
+    if inside.is_empty() {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            format!("{} is not under {}", dir.display(), harness.display()),
+        ));
+    }
+    crate::skills::no_links_in_harness(stage_cwd, &inside)?;
     fs::create_dir_all(dir)?;
     let prompt_path = dir.join("prompt.md");
     let result_path = dir.join("result.json");
-    fs::write(&prompt_path, prompt)?;
+    // Whatever is at `prompt.md` goes (a link itself, not its target), and
+    // the prompt is a new file: `create_new` follows no link put back since.
+    match fs::remove_file(&prompt_path) {
+        Ok(()) => {}
+        Err(e) if e.kind() == io::ErrorKind::NotFound => {}
+        Err(e) => return Err(e),
+    }
+    fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .open(&prompt_path)?
+        .write_all(prompt.as_bytes())?;
     match fs::remove_file(&result_path) {
         Ok(()) => {}
         Err(e) if e.kind() == io::ErrorKind::NotFound => {}
@@ -233,6 +308,8 @@ mod tests {
             limit_continued_at: None,
             parked_on: None,
             held: None,
+            skill_review: None,
+            linear_posted: Vec::new(),
         }
     }
 
@@ -294,6 +371,59 @@ mod tests {
     }
 
     #[test]
+    fn load_runs_drops_runs_that_would_escape_or_inject() {
+        use crate::run::StageAttempt;
+        let tmp = tempfile::tempdir().unwrap();
+        let attempt = |stage: &str| StageAttempt {
+            stage: stage.into(),
+            attempt: 1,
+            started_at: "2026-01-01".into(),
+            finished_at: None,
+            inputs: Default::default(),
+            result: None,
+            corrections: 0,
+            nudges: 0,
+            tab_id: None,
+            exchanges: vec![],
+            review_answers: vec![],
+            verified_change: None,
+        };
+        // Written the way a hand-edited (or agent-edited) file would be:
+        // into a folder of any name, whatever `id` it claims.
+        let put = |dir: &str, run: &Run| {
+            let dir = tmp.path().join(dir);
+            fs::create_dir_all(&dir).unwrap();
+            fs::write(dir.join("run.json"), serde_json::to_vec(run).unwrap()).unwrap();
+        };
+        put("run-1", &run("run-1", "2026-01-01"));
+        put("elsewhere", &run("../../escape", "2026-01-02"));
+        put("run-2", &run("run-3", "2026-01-03"));
+        let mut bad_state = run("run-4", "2026-01-04");
+        bad_state.state = RunState::Running { stage: "../x".into() };
+        put("run-4", &bad_state);
+        let mut bad_attempt = run("run-5", "2026-01-05");
+        bad_attempt.attempts.push(attempt("a/b"));
+        put("run-5", &bad_attempt);
+        let mut bad_base = run("run-6", "2026-01-06");
+        bad_base.base = Some("--upload-pack=evil".into());
+        put("run-6", &bad_base);
+        let mut bad_cut = run("run-7", "2026-01-07");
+        bad_cut.cut_from = Some("-x".into());
+        put("run-7", &bad_cut);
+        let mut bad_parent = run("run-8", "2026-01-08");
+        bad_parent.parent = Some("../run-1".into());
+        put("run-8", &bad_parent);
+        let mut good = run("run-9", "2026-01-09");
+        good.state = RunState::Running { stage: "implement".into() };
+        good.attempts.push(attempt("triage"));
+        good.base = Some("factory/item-1".into());
+        good.parent = Some("run-1".into());
+        put("run-9", &good);
+        let ids: Vec<String> = load_runs(tmp.path()).into_iter().map(|r| r.id).collect();
+        assert_eq!(ids, ["run-1", "run-9"]);
+    }
+
+    #[test]
     fn stage_dir_is_inside_dot_harness() {
         assert_eq!(
             stage_dir(Path::new("/wt"), "r1", "triage", 1),
@@ -307,11 +437,45 @@ mod tests {
         let dir = stage_dir(tmp.path(), "r1", "triage", 1);
         fs::create_dir_all(&dir).unwrap();
         fs::write(dir.join("result.json"), "old").unwrap();
-        let (prompt, result) = prepare_stage_dir(&dir, "do it").unwrap();
+        let (prompt, result) = prepare_stage_dir(tmp.path(), &dir, "do it").unwrap();
         assert_eq!(fs::read_to_string(prompt).unwrap(), "do it");
         assert!(!result.exists());
         assert_eq!(result, dir.join("result.json"));
-        prepare_stage_dir(&dir, "again").unwrap();
+        prepare_stage_dir(tmp.path(), &dir, "again").unwrap();
+    }
+
+    /// A repo can commit `.harness` (or a folder inside it) as a link; the
+    /// app's stage prompt is never written through one out of the worktree.
+    #[cfg(unix)]
+    #[test]
+    fn prepare_stage_dir_refuses_links_in_harness() {
+        use std::os::unix::fs::symlink;
+        let outside = tempfile::tempdir().unwrap();
+        for link in [".harness", ".harness/factory", ".harness/factory/r1", ".harness/factory/r1/triage-1"] {
+            let wt = tempfile::tempdir().unwrap();
+            let at = wt.path().join(link);
+            fs::create_dir_all(at.parent().unwrap()).unwrap();
+            symlink(outside.path(), &at).unwrap();
+            let dir = stage_dir(wt.path(), "r1", "triage", 1);
+            assert!(prepare_stage_dir(wt.path(), &dir, "do it").is_err(), "{link}");
+            assert_eq!(fs::read_dir(outside.path()).unwrap().count(), 0, "{link}");
+        }
+        // `prompt.md` itself a link out: replaced, never written through.
+        let wt = tempfile::tempdir().unwrap();
+        let dir = stage_dir(wt.path(), "r1", "triage", 1);
+        fs::create_dir_all(&dir).unwrap();
+        let target = outside.path().join("victim");
+        fs::write(&target, "keep").unwrap();
+        symlink(&target, dir.join("prompt.md")).unwrap();
+        prepare_stage_dir(wt.path(), &dir, "do it").unwrap();
+        assert_eq!(fs::read_to_string(&target).unwrap(), "keep");
+        assert!(!fs::symlink_metadata(dir.join("prompt.md")).unwrap().file_type().is_symlink());
+        assert_eq!(fs::read_to_string(dir.join("prompt.md")).unwrap(), "do it");
+        // `.harness` a file: refused too.
+        let wt = tempfile::tempdir().unwrap();
+        fs::write(wt.path().join(".harness"), "x").unwrap();
+        let dir = stage_dir(wt.path(), "r1", "triage", 1);
+        assert!(prepare_stage_dir(wt.path(), &dir, "do it").is_err());
     }
 
     #[test]
