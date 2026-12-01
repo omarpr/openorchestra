@@ -3,6 +3,7 @@
 
 use super::super::*;
 use super::{modal_button, modal_control, toggled};
+use gpui::SharedString;
 use crate::workspace::factory::{NewTaskPrimary, NewTaskStep, new_task_primary, shown_new_task_step};
 
 impl HarnessWorkspace {
@@ -221,17 +222,13 @@ impl HarnessWorkspace {
         let step = shown_new_task_step(dialog.step, factory);
         let primary = new_task_primary(dialog.step, factory);
 
-        let field_label = |label: &str| {
-            div()
-                .text_xs()
-                .font_weight(gpui::FontWeight::SEMIBOLD)
-                .text_color(hx.tx2)
-                .child(label.to_string())
-        };
+        // The Projects list's width: the card's, inside its padding and border.
+        let card_w = px(DIALOG_W).min(window.viewport_size().width - px(24.0));
+        let list_w = card_w - px(42.0);
 
         let card = dialog.focus.card(div().id("new-task-card"), title);
         let card =
-            card.w(px(DIALOG_W).min(window.viewport_size().width - px(24.0)))
+            card.w(card_w)
                 // As tall as the window allows: a fixed cap squeezed the
                 // project list to one row once the factory stages were added.
                 .max_h(window.viewport_size().height - px(48.0))
@@ -287,17 +284,20 @@ impl HarnessWorkspace {
                 );
         let card = if step == NewTaskStep::Workflow {
             card.child(self.render_new_task_summary(hx, cx))
-                .child(self.render_new_task_workflows(hx, cx))
+                .child(self.render_new_task_workflows(list_w, hx, cx))
                 .child(self.render_new_task_approvals(hx, cx))
                 .when_some(factory_refusal, |d, refusal| d.child(refusal_note(refusal, hx)))
         } else {
             card
+                    // The ticket first: picking one names the task and fills
+                    // the brief.
+                    .children(self.render_new_task_ticket(hx, cx))
                     .child(
                         div()
                             .flex()
                             .flex_col()
                             .gap_1()
-                            .child(field_label("Name"))
+                            .child(field_label("Name", hx))
                             .child(dialog_input(task_input("Name", &dialog.name, false, name_error, hx, cx)))
                             .when_some(name_error, |d, error| {
                                 d.child(
@@ -311,18 +311,26 @@ impl HarnessWorkspace {
                                 )
                             }),
                     )
-                    .children(self.render_new_task_ticket(hx, cx))
                     .child(
                         div()
                             .flex()
                             .flex_col()
                             .gap_1()
                             // A factory run needs its request in the brief.
-                            .child(field_label(if is_worktree && !(factory_offered && factory_on) {
-                                "Brief (optional)"
-                            } else {
-                                "Brief"
-                            }))
+                            .child(field_label_info(
+                                if is_worktree && !(factory_offered && factory_on) {
+                                    "Brief (optional)"
+                                } else {
+                                    "Brief"
+                                },
+                                "new-task-brief-info",
+                                if is_worktree {
+                                    "Given to the agent as its starting prompt. Drop or paste images to add them."
+                                } else {
+                                    "Shared with every agent as the starting prompt. Drop or paste images to add them."
+                                },
+                                hx,
+                            ))
                             .child(
                                 dialog_box(task_input("Brief", &dialog.brief, true, brief_error, hx, cx))
                                     // Images dropped or pasted here join the brief.
@@ -360,14 +368,20 @@ impl HarnessWorkspace {
                                         .text_color(hx.red)
                                         .child(error),
                                 )
-                            })
-                            .child(div().text_xs().text_color(hx.tx2).child(
-                                if is_worktree {
-                                    "Given to the agent as its starting prompt."
-                                } else {
-                                    "Shared with every agent as the starting prompt."
-                                },
-                            )),
+                            }),
+                    )
+                    .child(
+                        div()
+                            .flex()
+                            .flex_col()
+                            .gap_1()
+                            .child(field_label_info(
+                                "Branch",
+                                "new-task-branch-info",
+                                "Leave it empty to use the name shown in the box, made from the task's name.",
+                                hx,
+                            ))
+                            .child(dialog_input(task_input("Branch", &dialog.branch, false, None, hx, cx))),
                     )
                     .when(factory_offered, |d| {
                         d.child(render_factory_checkbox(factory_on, hx, cx))
@@ -376,27 +390,13 @@ impl HarnessWorkspace {
                         // Under "Run as factory": px_1 + the 16px box + gap_2.
                         d.child(refusal_note(refusal, hx).pl(px(28.0)))
                     })
-                    .child(
-                        div()
-                            .flex()
-                            .flex_col()
-                            .gap_1()
-                            .child(field_label("Branch"))
-                            .child(dialog_input(task_input("Branch", &dialog.branch, false, None, hx, cx)))
-                            .child(
-                                div()
-                                    .text_xs()
-                                    .text_color(hx.tx2)
-                                    .child("Leave empty to use the placeholder name."),
-                            ),
-                    )
                     .child(match &worktree_for {
                         // One project, fixed by where `+` was clicked: shown, not picked.
                         Some(repo) => div()
                             .flex()
                             .flex_col()
                             .gap_1()
-                            .child(field_label("Project"))
+                            .child(field_label("Project", hx))
                             .child(
                                 div()
                                     .text_sm()
@@ -408,22 +408,23 @@ impl HarnessWorkspace {
                             .flex()
                             .flex_col()
                             .gap_1()
-                            .min_h_0()
-                            .child(field_label("Projects"))
-                            .child(
-                                div()
-                                    .id("new-task-projects")
-                                    .flex()
-                                    .flex_col()
-                                    .flex_shrink_0()
-                                    .h(px(project_list_height(self.data.repos.len())))
-                                    .overflow_y_scroll()
-                                    .p_1()
-                                    .rounded_md()
-                                    .border_1()
-                                    .border_color(hx.border)
-                                    .child(self.render_new_task_members(hx, cx)),
-                            ),
+                            .child(if factory {
+                                field_label_info(
+                                    "Project",
+                                    "new-task-projects-info",
+                                    "The factory runs single-project tasks, so a factory run picks one project.",
+                                    hx,
+                                )
+                            } else {
+                                field_label_info(
+                                    "Projects",
+                                    "new-task-projects-info",
+                                    "The projects the task works in. With two or more, a coordinator agent \
+                                     delegates to each project's agent over A2A.",
+                                    hx,
+                                )
+                            })
+                            .child(self.render_new_task_projects(list_w, hx, cx)),
                     })
         };
         let primary_label = match (primary, is_worktree) {
@@ -545,95 +546,67 @@ impl HarnessWorkspace {
             )
     }
 
-    /// The workflow step's "Workflow" picker: one row per listed workflow,
-    /// the chosen one ticked, in the project list's row style.
-    fn render_new_task_workflows(
-        &self,
-        hx: &HarnessTheme,
-        cx: &mut Context<Self>,
-    ) -> impl IntoElement {
-        let chosen = self.new_task_workflow().map(|w| w.name.clone());
-        // The chosen workflow's permission level, and what Unattended means.
-        let permissions = self.new_task_workflow().map(|bp| {
-            let warning = crate::workspace::workflow_edit::permissions_warning(bp.permissions);
-            div()
-                .flex()
-                .flex_col()
-                .gap_0p5()
-                .px_2()
-                .text_xs()
-                .text_color(hx.tx2)
-                .child(format!(
-                    "Permissions: {}",
-                    crate::workspace::factory_board::permissions_label(bp.permissions)
-                ))
-                .children(warning.map(|w| div().text_color(hx.amber).child(w)))
-        });
-        let mut list = div()
+    /// The workflow step's "Workflow" dropdown, its permission level on the
+    /// box, then the Review agent dropdown when the workflow reviews.
+    fn render_new_task_workflows(&self, list_w: Pixels, hx: &HarnessTheme, cx: &mut Context<Self>) -> impl IntoElement {
+        use crate::workspace::workflow_edit::permissions_warning;
+        let bp = self.new_task_workflow();
+        let chosen = bp.map(|w| w.name.clone()).unwrap_or_default();
+        let permissions = bp.map(|bp| bp.permissions);
+        let rows = self
+            .factory
+            .workflows
+            .iter()
+            .map(|w| MenuRow {
+                label: w.name.clone().into(),
+                detail: None,
+                icon: None,
+                chosen: w.name == chosen,
+            })
+            .collect();
+        let shown = div()
             .flex()
-            .flex_col()
-            .gap_0p5()
-            .p_1()
-            .rounded_md()
-            .border_1()
-            .border_color(hx.border);
-        for (i, workflow) in self.factory.workflows.iter().enumerate() {
-            let name = workflow.name.clone();
-            let on = chosen.as_ref() == Some(&name);
-            let pick = name.clone();
-            list = list.child(
-                modal_control(
-                    ("new-task-workflow", i),
-                    format!("Workflow: {name}"),
-                    gpui::Role::RadioButton,
-                    hx,
-                )
-                .aria_toggled(toggled(on))
-                .flex()
-                .items_center()
-                .gap_2()
-                .h(px(32.0))
-                .px_2()
-                .cursor_pointer()
-                .when(on, |d| d.bg(tint(hx.accent, 0.10)))
-                .hover(|d| d.bg(hx.surface_hover))
-                .on_click(cx.listener(move |ws, _, _, cx| {
-                    cx.stop_propagation();
-                    ws.pick_new_task_workflow(&pick, cx);
-                }))
-                .child(checkbox_box(on, hx))
-                .child(
-                    div()
-                        .flex_1()
-                        .min_w_0()
-                        .text_sm()
-                        .text_color(project_name_color(on, hx))
-                        .whitespace_nowrap()
-                        .overflow_hidden()
-                        .text_ellipsis()
-                        .child(name),
-                ),
-            );
-        }
+            .flex_1()
+            .min_w_0()
+            .items_center()
+            .gap_2()
+            .child(div().flex_1().min_w_0().truncate().child(chosen.clone()))
+            .children(permissions.map(|p| permissions_tag(p, hx)));
         div()
             .flex()
             .flex_col()
             .gap_1()
-            .child(
-                div()
-                    .text_xs()
-                    .font_weight(gpui::FontWeight::SEMIBOLD)
-                    .text_color(hx.tx2)
-                    .child("Workflow"),
+            .child(field_label_info(
+                "Workflow",
+                "new-task-workflow-info",
+                "The stages the run goes through. Guarded: agents start with their usual permission \
+                 prompts. Unattended: they run without asking.",
+                hx,
+            ))
+            .child(self.render_menu(
+                NewTaskMenu::Workflow,
+                "Workflow",
+                false,
+                shown.into_any_element(),
+                chosen,
+                rows,
+                list_w,
+                hx,
+                cx,
+            ))
+            // A safety warning, so in plain view rather than an ⓘ.
+            .children(
+                permissions
+                    .and_then(permissions_warning)
+                    .map(|w| div().text_xs().text_color(hx.amber).child(w)),
             )
-            .child(list)
-            .children(permissions)
-            .children(self.render_new_task_review_agent(hx, cx))
+            .children(self.render_new_task_review_agent(list_w, hx, cx))
     }
 
     /// "Linear ticket", while signed in to Linear: the picked ticket with
-    /// ✕, else a search box and the tickets it found (the factory label's
-    /// when it is empty).
+    /// ✕ and what blocks it, else a search box and the tickets it found (the
+    /// factory label's open ones when it is empty). ↑/↓ move through them and
+    /// Enter picks one.
     fn render_new_task_ticket(&self, hx: &HarnessTheme, cx: &mut Context<Self>) -> Option<AnyElement> {
         if self.linear.signed_in != Some(true) {
             return None;
@@ -643,55 +616,74 @@ impl HarnessWorkspace {
             .flex()
             .items_center()
             .gap_2()
-            .child(
-                div()
-                    .text_xs()
-                    .font_weight(gpui::FontWeight::SEMIBOLD)
-                    .text_color(hx.tx2)
-                    .child("Linear ticket"),
-            )
-            .when(self.linear.loading, |d| d.child(div().text_xs().text_color(hx.tx2).child("…")));
+            .child(field_label_info(
+                "Linear ticket",
+                "new-task-ticket-info",
+                "Search by words, a team key (MIN) or a ticket number (MIN-5). With nothing typed, it lists the open \
+                 tickets with the factory label. ↑↓ move, Enter picks. Picking one names the task and \
+                 fills the brief.",
+                hx,
+            ))
+            .when(self.linear.loading, |d| d.child(div().text_xs().text_color(hx.tx2).child("Loading…")));
         let mut col = div().flex().flex_col().gap_1().child(label);
         if let Some(picked) = &dialog.picked {
             let t = &picked.ticket;
-            col = col.child(
-                div()
-                    .flex()
-                    .items_center()
-                    .gap_2()
-                    .px_2()
-                    .py_1()
-                    .rounded_md()
-                    .border_1()
-                    .border_color(hx.border)
-                    .child(div().text_xs().font_family(hx.font_mono).text_color(hx.accent).child(t.identifier.clone()))
-                    .child(
-                        div()
-                            .flex_1()
-                            .min_w_0()
-                            .text_sm()
-                            .text_color(hx.tx0)
-                            .whitespace_nowrap()
-                            .overflow_hidden()
-                            .text_ellipsis()
-                            .child(t.title.clone()),
-                    )
-                    .child(
-                        modal_button("new-task-ticket-drop", format!("Drop {}", t.identifier), hx)
-                            .child("✕")
-                            .on_click(cx.listener(|ws, _, window, cx| {
-                                cx.stop_propagation();
-                                ws.linear_drop_pick(window, cx);
-                            })),
-                    ),
-            );
-            return Some(col.into_any_element());
+            let card = div()
+                .flex()
+                .flex_col()
+                .gap_2()
+                .p_2()
+                .rounded_md()
+                .border_1()
+                .border_color(hx.border2)
+                .bg(hx.bg0)
+                .child(
+                    div()
+                        .flex()
+                        .items_start()
+                        .gap_2()
+                        .child(self.ticket_summary(t, &t.blocked_by, hx).flex_1().min_w_0())
+                        .child(
+                            modal_button("new-task-ticket-drop", format!("Drop {}", t.identifier), hx)
+                                .flex_none()
+                                .child("✕")
+                                .on_click(cx.listener(|ws, _, window, cx| {
+                                    cx.stop_propagation();
+                                    ws.linear_drop_pick(window, cx);
+                                })),
+                        ),
+                );
+            return Some(col.child(card).into_any_element());
         }
-        col = col.child(dialog_input(task_input("Linear ticket", &dialog.ticket_query, false, None, hx, cx)));
-        let mut list = div().flex().flex_col().gap_0p5();
-        for (i, t) in self.linear.results.iter().take(8).enumerate() {
+        let input = div()
+            .on_action(cx.listener(|ws, _: &zed_actions::editor::MoveUp, _, cx| ws.linear_step_highlight(false, cx)))
+            .on_action(cx.listener(|ws, _: &zed_actions::editor::MoveDown, _, cx| ws.linear_step_highlight(true, cx)))
+            .on_action(cx.listener(|ws, _: &::menu::Confirm, window, cx| {
+                // With no result, Enter submits the dialog as anywhere else.
+                if !ws.linear_pick_highlighted(window, cx) {
+                    cx.propagate();
+                }
+            }))
+            .child(dialog_input(task_input("Linear ticket", &dialog.ticket_query, false, None, hx, cx)));
+        col = col.child(input);
+        // Every ticket found, in a box about five rows high, the rest a
+        // scroll away.
+        let mut list = div()
+            .id("new-task-tickets")
+            .track_scroll(&self.linear.list_scroll)
+            .flex()
+            .flex_col()
+            .gap_0p5()
+            .p_1()
+            .max_h(px(280.0))
+            .overflow_y_scroll()
+            .rounded_md()
+            .border_1()
+            .border_color(hx.border)
+            .bg(hx.bg0);
+        for (i, t) in self.linear.results.iter().enumerate() {
             let pick = t.identifier.clone();
-            let labels = t.labels.join(", ");
+            let highlighted = i == self.linear.highlight;
             list = list.child(
                 modal_control(
                     ("new-task-ticket", i),
@@ -699,296 +691,531 @@ impl HarnessWorkspace {
                     gpui::Role::Button,
                     hx,
                 )
-                .flex()
-                .items_center()
-                .gap_2()
-                .h(px(28.0))
                 .px_2()
+                .py_1p5()
+                .rounded_sm()
                 .cursor_pointer()
+                .when(highlighted, |d| d.bg(hx.surface_hover))
                 .hover(|d| d.bg(hx.surface_hover))
                 .on_click(cx.listener(move |ws, _, window, cx| {
                     cx.stop_propagation();
                     ws.linear_pick(pick.clone(), window, cx);
                 }))
-                .child(div().flex_none().text_xs().font_family(hx.font_mono).text_color(hx.tx1).child(t.identifier.clone()))
-                .child(
-                    div()
-                        .flex_1()
-                        .min_w_0()
-                        .text_sm()
-                        .text_color(hx.tx0)
-                        .whitespace_nowrap()
-                        .overflow_hidden()
-                        .text_ellipsis()
-                        .child(t.title.clone()),
-                )
-                .child(div().flex_none().text_xs().text_color(hx.tx2).child(labels)),
+                .child(self.ticket_summary(t, self.linear.blockers.get(&t.identifier).map_or(&[], Vec::as_slice), hx)),
             );
         }
-        col = col.child(list);
+        if !self.linear.results.is_empty() {
+            col = col.child(list);
+        }
         if let Some(note) = &self.linear.note {
             col = col.child(div().text_xs().text_color(hx.tx2).child(note.clone()));
         }
         Some(col.into_any_element())
     }
 
-    /// "Review agent", for a workflow with a review stage: who runs it.
-    fn render_new_task_review_agent(&self, hx: &HarnessTheme, cx: &mut Context<Self>) -> Option<AnyElement> {
-        use crate::workspace::factory::{agent_on_path, has_review_stage, review_agent_options};
+    /// A ticket as the picker shows it: its number and title with its status
+    /// and assignee, then its labels in Linear's colors, then what blocks it
+    /// right now (`blocked`, its open blockers).
+    fn ticket_summary(&self, t: &::linear::Ticket, blocked: &[::linear::Linked], hx: &HarnessTheme) -> gpui::Div {
+        let line_h = px(18.0);
+        let top = div()
+            .flex()
+            .items_center()
+            .gap_2()
+            .child(
+                div()
+                    .flex_none()
+                    .text_sm()
+                    .line_height(line_h)
+                    .font_family(hx.font_mono)
+                    .font_weight(gpui::FontWeight::SEMIBOLD)
+                    .text_color(hx.accent)
+                    .child(t.identifier.clone()),
+            )
+            .child(
+                div()
+                    .flex_1()
+                    .min_w_0()
+                    .text_sm()
+                    .line_height(line_h)
+                    .text_color(hx.tx0)
+                    .whitespace_nowrap()
+                    .overflow_hidden()
+                    .text_ellipsis()
+                    .child(t.title.clone()),
+            )
+            .when_some(t.state.clone(), |d, state| d.child(status_chip(state, t.state_type.as_deref(), hx)))
+            .children(self.assignee_avatar(t, hx));
+        let mut summary = div().flex().flex_col().gap_1().child(top);
+        if !t.labels.is_empty() {
+            let mut labels = div().flex().flex_wrap().gap_x_3().gap_y_0p5();
+            for name in &t.labels {
+                let color = self.linear.label_colors.get(name).map_or(hx.tx2, |c| gpui::rgb(*c));
+                labels = labels.child(label_tag(name.clone(), color, hx));
+            }
+            summary = summary.child(labels);
+        }
+        if !blocked.is_empty() {
+            summary = summary.child(blocked_by_note(&t.identifier, blocked, hx));
+        }
+        summary
+    }
+
+    /// The assignee's photo, from Linear once it has loaded, else their
+    /// initials; nothing for an unassigned ticket.
+    fn assignee_avatar(&self, t: &::linear::Ticket, hx: &HarnessTheme) -> Option<gpui::Stateful<gpui::Div>> {
+        let name = t.assignee.as_ref()?;
+        let size = px(18.0);
+        let photo = t.assignee_id.as_ref().and_then(|id| self.linear.avatars.get(id)).cloned().flatten();
+        let circle = div()
+            .id(gpui::SharedString::from(format!("assignee-{}", t.identifier)))
+            .role(gpui::Role::Image)
+            .aria_label(format!("Assigned to {name}"))
+            .flex_none()
+            .size(size)
+            .rounded_full()
+            .overflow_hidden();
+        Some(match photo {
+            Some(image) => circle.child(gpui::img(image).size(size).rounded_full()),
+            None => circle
+                .flex()
+                .items_center()
+                .justify_center()
+                .bg(tint(hx.accent, 0.2))
+                .text_color(hx.accent)
+                .text_size(px(9.0))
+                .font_weight(gpui::FontWeight::SEMIBOLD)
+                .child(::linear::initials(name)),
+        })
+    }
+
+    /// "Review agent", for a workflow with a review stage: who runs it, each
+    /// with its agent's icon, and the agent "Other agent" and "Same as the
+    /// task" come to.
+    fn render_new_task_review_agent(&self, list_w: Pixels, hx: &HarnessTheme, cx: &mut Context<Self>) -> Option<AnyElement> {
+        use crate::workspace::factory::has_review_stage;
         if !self.new_task_workflow().is_some_and(has_review_stage) {
             return None;
         }
         let chosen = self.new_task.as_ref()?.review_agent.clone();
-        let installed: Vec<AgentKind> = AgentKind::known().into_iter().filter(agent_on_path).collect();
-        let mut list = div()
-            .flex()
-            .flex_col()
-            .gap_0p5()
-            .p_1()
-            .rounded_md()
-            .border_1()
-            .border_color(hx.border);
-        for (i, (choice, label)) in review_agent_options(&installed).into_iter().enumerate() {
-            let on = choice == chosen;
-            list = list.child(
-                modal_control(
-                    ("new-task-review-agent", i),
-                    format!("Review agent: {label}"),
-                    gpui::Role::RadioButton,
-                    hx,
-                )
-                .aria_toggled(toggled(on))
-                .flex()
-                .items_center()
-                .gap_2()
-                .h(px(28.0))
-                .px_2()
-                .cursor_pointer()
-                .when(on, |d| d.bg(tint(hx.accent, 0.10)))
-                .hover(|d| d.bg(hx.surface_hover))
-                .on_click(cx.listener(move |ws, _, _, cx| {
-                    cx.stop_propagation();
-                    ws.pick_new_task_review_agent(choice.clone(), cx);
-                }))
-                .child(checkbox_box(on, hx))
-                .child(div().text_sm().text_color(project_name_color(on, hx)).child(label)),
-            );
-        }
+        let task_kind = default_enabled_agent(&self.prefs);
+        let choices = self.new_task_review_choices();
+        let row = |choice: &Option<String>, label: &str| {
+            let kind = review_kind(choice.as_deref(), task_kind.as_ref());
+            // A named agent's label is its name already.
+            let detail = kind
+                .as_ref()
+                .filter(|_| choice.as_deref().is_none_or(|c| c == "same"))
+                .map(|k| SharedString::from(agent_display(k)));
+            MenuRow {
+                label: label.to_string().into(),
+                detail,
+                icon: kind.map(|k| agent_icon(&k, 14.0)),
+                chosen: *choice == chosen,
+            }
+        };
+        let rows: Vec<MenuRow> = choices.iter().map(|(choice, label)| row(choice, label)).collect();
+        let (shown, said) = match choices.iter().find(|(choice, _)| *choice == chosen) {
+            Some((choice, label)) => {
+                let r = row(choice, label);
+                let said = match &r.detail {
+                    Some(d) => format!("{label} ({d})"),
+                    None => label.clone(),
+                };
+                (menu_row_content(r, hx), said)
+            }
+            None => (div().child("Pick an agent").into_any_element(), "Pick an agent".to_string()),
+        };
         Some(
             div()
                 .flex()
                 .flex_col()
                 .gap_1()
-                .mt_1()
-                .child(
-                    div()
-                        .text_xs()
-                        .font_weight(gpui::FontWeight::SEMIBOLD)
-                        .text_color(hx.tx2)
-                        .child("Review agent"),
-                )
-                .child(list)
+                .mt_2()
+                .child(field_label_info(
+                    "Review agent",
+                    "new-task-review-agent-info",
+                    "Who runs the workflow's review stage. Other agent is not the one that made the \
+                     change, for a second opinion.",
+                    hx,
+                ))
+                .child(self.render_menu(NewTaskMenu::ReviewAgent, "Review agent", false, shown, said, rows, list_w, hx, cx))
                 .into_any_element(),
         )
     }
 
-    /// The workflow step's row per stage: the stage's name, then its "Ask me
-    /// before moving on" tick. A split stage's (the plan's) is checked and
+    /// The workflow step's stages under "Ask me before moving on": each
+    /// stage's name and its tick. A split stage's (the plan's) is ticked and
     /// disabled: the plan always waits for the owner.
-    fn render_new_task_approvals(
-        &self,
-        hx: &HarnessTheme,
-        cx: &mut Context<Self>,
-    ) -> impl IntoElement {
+    fn render_new_task_approvals(&self, hx: &HarnessTheme, cx: &mut Context<Self>) -> impl IntoElement {
         let bp = self.new_task_workflow();
-        let rows = bp
-            .map(crate::workspace::factory::approval_rows)
-            .unwrap_or_default();
+        let rows = bp.map(crate::workspace::factory::approval_rows).unwrap_or_default();
         let marks = self.new_task.as_ref().map(|d| &d.approvals);
-        let mut col = div().flex().flex_col().gap_0p5();
+        let mut col = div().flex().flex_col().gap_0p5().child(field_label_info(
+            "Ask me before moving on",
+            "new-task-approvals-info",
+            "A ticked stage waits for your approval before the run moves on. A plan that splits the \
+             work always waits.",
+            hx,
+        ));
         for (i, (stage, _)) in rows.into_iter().enumerate() {
             let locked = bp.is_some_and(|bp| crate::workspace::factory::approval_locked(bp, &stage));
             let on = locked || marks.and_then(|m| m.get(&stage)).copied().unwrap_or(false);
             let name = stage.clone();
             col = col.child(
-                div()
-                    .flex()
-                    .items_center()
-                    .justify_between()
-                    .gap_2()
-                    .h(px(32.0))
-                    .px_2()
-                    .child(
-                        div()
-                            .min_w_0()
-                            .truncate()
-                            .text_sm()
-                            .text_color(hx.tx1)
-                            .child(stage.clone()),
-                    )
-                    .child(
-                        modal_control(
-                            ("new-task-approval", i),
-                            format!("Ask me before moving on: {stage}"),
-                            gpui::Role::CheckBox,
-                            hx,
-                        )
-                        .aria_toggled(toggled(on))
-                        .flex()
-                        .items_center()
-                        .flex_none()
-                        .gap_2()
-                        .when(locked, |d| {
-                            d.opacity(0.6)
-                                .tooltip(tip("The plan always waits for your approval"))
-                        })
-                        .when(!locked, |d| {
-                            d.cursor_pointer().on_click(cx.listener(move |ws, _, _, cx| {
-                                cx.stop_propagation();
-                                ws.toggle_new_task_approval(&name, cx);
-                            }))
-                        })
-                        .child(
-                            div()
-                                .text_sm()
-                                .text_color(hx.tx1)
-                                .child("Ask me before moving on"),
-                        )
-                        .child(checkbox_box(on, hx)),
-                    ),
+                // The whole row is the tick: one tab stop, one click target.
+                modal_control(
+                    ("new-task-approval", i),
+                    format!("Ask me before moving on: {stage}"),
+                    gpui::Role::CheckBox,
+                    hx,
+                )
+                .aria_toggled(toggled(on))
+                .flex()
+                .items_center()
+                .justify_between()
+                .gap_2()
+                .h(px(30.0))
+                .px_2()
+                .when(locked, |d| d.opacity(0.6).tooltip(tip("The plan always waits for your approval")))
+                .when(!locked, |d| {
+                    d.cursor_pointer()
+                        .hover(|d| d.bg(hx.surface_hover))
+                        .on_click(cx.listener(move |ws, _, _, cx| {
+                            cx.stop_propagation();
+                            ws.toggle_new_task_approval(&name, cx);
+                        }))
+                })
+                .child(div().min_w_0().truncate().text_sm().text_color(hx.tx1).child(stage))
+                .child(checkbox_box(on, hx)),
             );
         }
         col
     }
 
-    fn render_new_task_members(
+    /// "Projects": the ticked projects on the box, every project in its list.
+    /// A factory run picks one.
+    fn render_new_task_projects(&self, list_w: Pixels, hx: &HarnessTheme, cx: &mut Context<Self>) -> AnyElement {
+        let summary = projects_summary(&self.new_task_repos);
+        let rows = self
+            .data
+            .repos
+            .iter()
+            .map(|r| MenuRow {
+                label: r.name.clone().into(),
+                detail: None,
+                icon: None,
+                chosen: self.new_task_repos.contains(&r.name),
+            })
+            .collect();
+        let shown = div().flex_1().min_w_0().truncate().child(summary.clone()).into_any_element();
+        let multi = !self.new_task_single_project();
+        self.render_menu(NewTaskMenu::Projects, "Projects", multi, shown, summary, rows, list_w, hx, cx)
+    }
+
+    /// One of the dialog's dropdowns: a box showing `shown` (`said` to screen
+    /// readers) with ▾, and while open its list of `rows` under it, drawn over
+    /// the card. A `multi` list ticks rows (checkboxes, and it stays open);
+    /// otherwise the chosen row has a ✓ and a pick closes it. With the box
+    /// focused, ↓/↑ open the list and move through it, Space or Enter picks
+    /// the highlighted row, and Esc or Tab closes it.
+    #[allow(clippy::too_many_arguments)]
+    fn render_menu(
         &self,
+        menu: NewTaskMenu,
+        name: &'static str,
+        multi: bool,
+        shown: AnyElement,
+        said: String,
+        rows: Vec<MenuRow>,
+        list_w: Pixels,
         hx: &HarnessTheme,
         cx: &mut Context<Self>,
-    ) -> impl IntoElement {
-        // One row per project, previewing the post-create member list: checkbox
-        // for include, and a Home radio only while a single project is in. With
-        // two or more the task's coordinator leads and every repo is a peer, so
-        // there is no home to pick (the first checked one is recorded).
-        let multi = self.new_task_repos.len() >= 2;
-        let mut col = div().flex().flex_col().gap_0p5();
-        for (i, repo) in self.data.repos.iter().enumerate() {
-            let name = repo.name.clone();
-            let included = self.new_task_repos.iter().any(|n| n == &name);
-            let is_home = included && !multi && self.new_task_home == name;
-            let label = repo.name.clone();
-            let name_for_check = name.clone();
-            let name_for_home = name.clone();
-
-            // The whole row is the checkbox: one tab stop, one click target.
-            let mut row = modal_control(
-                ("new-task-check", i),
-                label.clone(),
-                gpui::Role::CheckBox,
-                hx,
-            )
-            .aria_toggled(toggled(included))
+    ) -> AnyElement {
+        let Some(dialog) = self.new_task.as_ref() else {
+            return div().into_any_element();
+        };
+        let open = dialog.menu == Some(menu);
+        let highlight = dialog.menu_highlight;
+        let is_open = move |ws: &HarnessWorkspace| ws.new_task.as_ref().is_some_and(|d| d.menu == Some(menu));
+        let mut button = modal_control(("new-task-menu", menu as usize), format!("{name}: {said}"), gpui::Role::ComboBox, hx)
+            .aria_expanded(open)
+            .relative()
             .flex()
             .items_center()
             .gap_2()
-            .h(px(32.0))
-            .px_2()
+            .w_full()
+            .h(px(34.0))
+            .px(px(10.0))
+            .bg(hx.bg0)
+            .border_color(if open { hx.accent } else { hx.border2 })
+            .text_sm()
+            .text_color(hx.tx0)
             .cursor_pointer()
-            .when(included, |d| d.bg(tint(hx.accent, 0.10)))
-            .hover(|d| d.bg(hx.surface_hover))
-            .on_click(cx.listener(move |ws, _, _, cx| {
-                cx.stop_propagation();
-                ws.toggle_new_task_repo(&name_for_check, cx);
+            .capture_any_mouse_down(cx.listener(|ws, ev: &MouseDownEvent, _, _| {
+                if let Some(dialog) = ws.new_task.as_mut() {
+                    dialog.menu_press = Some(ev.position);
+                }
             }))
-            .child(checkbox_box(included, hx));
-
-            row = row.child(
+            .on_click(cx.listener(move |ws, ev: &gpui::ClickEvent, _, cx| {
+                cx.stop_propagation();
+                let open = is_open(ws);
+                match ev {
+                    // Enter is `menu::Confirm`'s, below.
+                    gpui::ClickEvent::Keyboard(k) if k.button == gpui::KeyboardButton::Enter => {}
+                    gpui::ClickEvent::Keyboard(_) if open => ws.pick_new_task_menu(None, cx),
+                    _ => ws.set_new_task_menu((!open).then_some(menu), cx),
+                }
+            }))
+            .on_key_down(cx.listener(move |ws, ev: &gpui::KeyDownEvent, _, cx| {
+                let down = match ev.keystroke.key.as_str() {
+                    "down" => true,
+                    "up" => false,
+                    _ => return,
+                };
+                if ev.keystroke.modifiers.modified() {
+                    return;
+                }
+                cx.stop_propagation();
+                if is_open(ws) {
+                    ws.step_new_task_menu(down, cx);
+                } else {
+                    ws.set_new_task_menu(Some(menu), cx);
+                }
+            }))
+            // Open, Enter picks and Esc closes the list; closed, both reach
+            // the dialog (Create or Next, Cancel).
+            .on_action(cx.listener(move |ws, _: &::menu::Confirm, _, cx| {
+                if is_open(ws) {
+                    ws.pick_new_task_menu(None, cx);
+                } else {
+                    cx.propagate();
+                }
+            }))
+            .on_action(cx.listener(move |ws, _: &::menu::Cancel, _, cx| {
+                if is_open(ws) {
+                    ws.set_new_task_menu(None, cx);
+                } else {
+                    cx.propagate();
+                }
+            }))
+            .on_action(cx.listener(|ws, _: &crate::FocusNextModalControl, _, cx| {
+                ws.set_new_task_menu(None, cx);
+                cx.propagate();
+            }))
+            .on_action(cx.listener(|ws, _: &crate::FocusPreviousModalControl, _, cx| {
+                ws.set_new_task_menu(None, cx);
+                cx.propagate();
+            }))
+            .child(shown)
+            .child(div().flex_none().text_xs().text_color(hx.tx2).child("▾"));
+        if !open {
+            return button.into_any_element();
+        }
+        let mut list = div()
+            .id(("new-task-menu-list", menu as usize))
+            .role(gpui::Role::ListBox)
+            .aria_label(name)
+            .mt_1()
+            .w(list_w)
+            .max_h(px(264.0))
+            .overflow_y_scroll()
+            .p_1()
+            .flex()
+            .flex_col()
+            .gap_0p5()
+            .rounded_md()
+            .bg(hx.surface2)
+            .border_1()
+            .border_color(hx.border2)
+            .shadow_lg()
+            .on_mouse_down_out(cx.listener(move |ws, ev: &MouseDownEvent, _, cx| {
+                // A press on a box toggles a list in its click.
+                let on_box = ws.new_task.as_mut().and_then(|d| d.menu_press.take()) == Some(ev.position);
+                if !on_box && is_open(ws) {
+                    ws.set_new_task_menu(None, cx);
+                }
+            }));
+        for (i, row) in rows.into_iter().enumerate() {
+            let chosen = row.chosen;
+            list = list.child(
                 div()
-                    .flex_1()
-                    .min_w_0()
-                    .text_sm()
-                    .text_color(project_name_color(included, hx))
-                    .whitespace_nowrap()
-                    .overflow_hidden()
-                    .text_ellipsis()
-                    .child(label),
-            );
-
-            if included && !multi {
-                let radio = if is_home { "●" } else { "○" };
-                row = row.child(
-                    modal_control(
-                        ("new-task-home", i),
-                        format!("{} as home project", name),
-                        gpui::Role::RadioButton,
-                        hx,
-                    )
-                    .aria_toggled(toggled(is_home))
-                    .flex_none()
+                    .id(gpui::SharedString::from(format!("new-task-menu-{}-{i}", menu as usize)))
+                    .role(gpui::Role::ListBoxOption)
+                    .aria_label(row.label.clone())
+                    .aria_selected(chosen)
+                    .when(i == highlight, |d| d.aria_active_descendant().bg(hx.surface_hover))
                     .flex()
+                    .flex_none()
                     .items_center()
-                    .gap_0p5()
+                    .gap_2()
+                    .h(px(32.0))
+                    .px_2()
+                    .rounded_md()
                     .cursor_pointer()
-                    .text_xs()
-                    .text_color(if is_home { hx.accent } else { hx.tx2 })
+                    .hover(|d| d.bg(hx.surface_hover))
                     .on_click(cx.listener(move |ws, _, _, cx| {
                         cx.stop_propagation();
-                        ws.set_new_task_home(&name_for_home, cx);
+                        ws.pick_new_task_menu(Some(i), cx);
                     }))
-                    .child(radio)
-                    .child(
-                        div()
-                            .text_xs()
-                            .text_color(if is_home { hx.accent } else { hx.tx2 })
-                            .child("Home"),
-                    ),
-                );
-            }
-
-            col = col.child(row);
+                    .when(multi, |d| d.child(checkbox_box(chosen, hx)))
+                    .child(menu_row_content(row, hx))
+                    .when(!multi && chosen, |d| {
+                        d.child(div().flex_none().text_sm().text_color(hx.accent).child("✓"))
+                    }),
+            );
         }
-        col
+        // Inside the focused box, so its highlighted row is what a screen
+        // reader announces; drawn over the card and not clipped by it.
+        button = button.child(div().absolute().top_full().left_0().child(gpui::deferred(
+            gpui::anchored().anchor(gpui::Anchor::TopLeft).snap_to_window().child(list),
+        )));
+        button.into_any_element()
     }
 }
 
 /// "Run as factory": the quit prompt's checkbox look, in the modal's tab
-/// order like the project checkboxes, with what a run does underneath.
+/// order, with what a run does in the ⓘ beside it.
 fn render_factory_checkbox(
     on: bool,
     hx: &HarnessTheme,
     cx: &mut Context<HarnessWorkspace>,
 ) -> impl IntoElement {
-    modal_control(
-        "new-task-factory",
-        "Run as factory",
-        gpui::Role::CheckBox,
+    let checkbox = modal_control("new-task-factory", "Run as factory", gpui::Role::CheckBox, hx)
+        .aria_toggled(toggled(on))
+        .flex()
+        .flex_none()
+        .items_center()
+        .gap_2()
+        .px_1()
+        .py_0p5()
+        .cursor_pointer()
+        .on_click(cx.listener(|ws, _, _, cx| {
+            cx.stop_propagation();
+            ws.toggle_new_task_factory(cx);
+        }))
+        .child(checkbox_box(on, hx))
+        .child(div().text_sm().text_color(hx.tx1).child("Run as factory"));
+    div().flex().items_center().gap_1().child(checkbox).child(info_blurb(
+        "new-task-factory-info",
+        "Triage, implement and open a draft PR on its own, in fresh agent tabs. You pick the \
+         workflow on the next step.",
         hx,
-    )
-    .aria_toggled(toggled(on))
-    .flex()
-    .items_start()
-    .gap_2()
-    .px_1()
-    .py_0p5()
-    .cursor_pointer()
-    .on_click(cx.listener(|ws, _, _, cx| {
-        cx.stop_propagation();
-        ws.toggle_new_task_factory(cx);
-    }))
-    .child(checkbox_box(on, hx).mt(px(1.0)))
-    .child(
-        div()
-            .flex()
-            .flex_col()
-            .min_w_0()
-            .child(div().text_sm().text_color(hx.tx1).child("Run as factory"))
-            .child(
-                div()
-                    .text_xs()
-                    .text_color(hx.tx2)
-                    .child("Triage, implement and open a draft PR on its own, in fresh agent tabs."),
-            ),
-    )
+    ))
+}
+
+/// A field's label.
+fn field_label(label: &'static str, hx: &HarnessTheme) -> gpui::Div {
+    div()
+        .text_xs()
+        .font_weight(gpui::FontWeight::SEMIBOLD)
+        .text_color(hx.tx2)
+        .child(label)
+}
+
+/// A field's label with an ⓘ after it, holding the field's help: the dialog
+/// keeps help in these rather than in lines under its fields.
+fn field_label_info(label: &'static str, id: &'static str, info: &'static str, hx: &HarnessTheme) -> gpui::Div {
+    div()
+        .flex()
+        .items_center()
+        .gap_1()
+        .child(field_label(label, hx))
+        .child(info_blurb(id, info, hx))
+}
+
+/// An ⓘ that shows `text` on hover, and gives it to screen readers.
+fn info_blurb(id: &'static str, text: &'static str, hx: &HarnessTheme) -> gpui::Stateful<gpui::Div> {
+    div()
+        .id(id)
+        .role(gpui::Role::Note)
+        .aria_label(text)
+        .flex_none()
+        .flex()
+        .items_center()
+        .justify_center()
+        .size(px(16.0))
+        .rounded_full()
+        .text_xs()
+        .text_color(hx.tx2)
+        .cursor_default()
+        .hover(|d| d.text_color(hx.tx0))
+        .tooltip(tip(text))
+        .child("ⓘ")
+}
+
+/// A row of one of the dialog's dropdowns.
+struct MenuRow {
+    label: SharedString,
+    /// Muted text after the label: the agent "Other agent" comes to.
+    detail: Option<SharedString>,
+    icon: Option<AnyElement>,
+    chosen: bool,
+}
+
+/// A dropdown row's icon, label and detail, as its list and its box show it.
+fn menu_row_content(row: MenuRow, hx: &HarnessTheme) -> AnyElement {
+    div()
+        .flex()
+        .flex_1()
+        .min_w_0()
+        .items_center()
+        .gap_2()
+        .children(row.icon.map(|icon| div().flex_none().flex().items_center().child(icon)))
+        .child(
+            div()
+                .min_w_0()
+                .truncate()
+                .text_sm()
+                .text_color(project_name_color(row.chosen, hx))
+                .child(row.label),
+        )
+        .children(row.detail.map(|d| div().flex_none().text_xs().text_color(hx.tx2).child(d)))
+        .into_any_element()
+}
+
+/// The agent a review choice comes to on a task of `task_kind`: the
+/// workflow's other agent for `None` (Codex, or Claude Code on a Codex task),
+/// the task's for `same`, else the named one.
+fn review_kind(choice: Option<&str>, task_kind: Option<&AgentKind>) -> Option<AgentKind> {
+    match choice {
+        None => task_kind.map(|k| {
+            if *k == AgentKind::Codex {
+                AgentKind::ClaudeCode
+            } else {
+                AgentKind::Codex
+            }
+        }),
+        Some("same") => task_kind.cloned(),
+        Some(name) => Some(AgentKind::from(name)),
+    }
+}
+
+/// A workflow's permission level as a small tag on its box: Unattended in
+/// amber.
+fn permissions_tag(permissions: ::factory::Permissions, hx: &HarnessTheme) -> gpui::Div {
+    let color = match permissions {
+        ::factory::Permissions::Guarded => hx.tx2,
+        ::factory::Permissions::Unattended => hx.amber,
+    };
+    div()
+        .flex_none()
+        .px_1p5()
+        .rounded_full()
+        .bg(tint(color, 0.14))
+        .text_xs()
+        .text_color(color)
+        .child(crate::workspace::factory_board::permissions_label(permissions))
+}
+
+/// What the Projects box says: the ticked projects, the first two by name.
+fn projects_summary(repos: &[String]) -> String {
+    match repos {
+        [] => "Pick a project".to_string(),
+        [one] => one.clone(),
+        [a, b] => format!("{a}, {b}"),
+        [a, b, rest @ ..] => format!("{a}, {b} + {} more", rest.len()),
+    }
 }
 
 /// Why the chosen workflow could not start, under where it was asked for.
@@ -1031,13 +1258,6 @@ fn dialog_input(input: gpui::Stateful<gpui::Div>) -> gpui::Stateful<gpui::Div> {
 /// The Brief's box: as many lines as its editor shows (five or more).
 fn dialog_box(input: gpui::Stateful<gpui::Div>) -> gpui::Stateful<gpui::Div> {
     input.min_h(px(0.0)).max_h(px(320.0)).px(px(10.0)).py(px(7.0))
-}
-
-/// Height of the New Task dialog's project list: up to four 32 px rows
-/// (2 px apart, in `p_1` padding and a 1 px border); more scroll.
-fn project_list_height(projects: usize) -> f32 {
-    let rows = projects.clamp(1, 4) as f32;
-    rows * 32.0 + (rows - 1.0) * 2.0 + 2.0 * 4.0 + 2.0 * 1.0
 }
 
 /// A project name's colour: every name stays readable (`tx1`), the ticked
@@ -1225,11 +1445,96 @@ pub(super) fn task_input(
         .child(editor.clone())
 }
 
+/// A small rounded chip: a dot in `color`, then `text`.
+fn chip(text: String, color: gpui::Rgba, hx: &HarnessTheme) -> gpui::Div {
+    div()
+        .flex()
+        .flex_none()
+        .items_center()
+        .gap_1()
+        .px_1p5()
+        .rounded_full()
+        .border_1()
+        .border_color(hx.border)
+        .text_xs()
+        .text_color(hx.tx1)
+        .child(div().flex_none().size(px(7.0)).rounded_full().bg(color))
+        .child(text)
+}
+
+/// A ticket label: a dot in its Linear color, then its name. No border or
+/// padding, so the first dot lines up with the ticket number above it.
+fn label_tag(text: String, color: gpui::Rgba, hx: &HarnessTheme) -> gpui::Div {
+    div()
+        .flex()
+        .flex_none()
+        .items_center()
+        .gap_1p5()
+        .text_xs()
+        .text_color(hx.tx1)
+        .child(div().flex_none().size(px(7.0)).rounded_full().bg(color))
+        .child(text)
+}
+
+/// A ticket's status as a chip. Linear doesn't send its states' colors, so
+/// the theme's stand in by kind: in progress amber, done green, triage red,
+/// the rest muted.
+fn status_chip(state: String, state_type: Option<&str>, hx: &HarnessTheme) -> gpui::Div {
+    let color = match state_type {
+        Some("started") => hx.amber,
+        Some("completed") => hx.green,
+        Some("triage") => hx.red,
+        _ => hx.tx2,
+    };
+    chip(state, color, hx).bg(tint(color, 0.12))
+}
+
+/// "Blocked by" and each of ticket `of`'s open blockers, by number and title.
+fn blocked_by_note(of: &str, blockers: &[::linear::Linked], hx: &HarnessTheme) -> gpui::Stateful<gpui::Div> {
+    let said = blockers.iter().map(|b| format!("{} {}", b.identifier, b.title)).collect::<Vec<_>>().join(", ");
+    let mut note = div()
+        .id(gpui::SharedString::from(format!("blocked-{of}")))
+        .role(gpui::Role::Alert)
+        .aria_label(format!("Blocked by {said}"))
+        .flex()
+        .flex_wrap()
+        .items_center()
+        .gap_x_2()
+        .gap_y_0p5()
+        .px_2()
+        .py_1()
+        .rounded_sm()
+        .bg(tint(hx.red, 0.12))
+        .text_xs()
+        .line_height(px(16.0))
+        .child(div().flex_none().font_weight(gpui::FontWeight::SEMIBOLD).text_color(hx.red).child("Blocked by"));
+    for b in blockers {
+        note = note.child(
+            div()
+                .flex()
+                .items_center()
+                .gap_1()
+                .min_w_0()
+                // The UI font, not mono: in one 16 px line the mono font's
+                // glyphs sit about a pixel higher than the words beside them.
+                .child(
+                    div()
+                        .flex_none()
+                        .font_weight(gpui::FontWeight::MEDIUM)
+                        .text_color(hx.red)
+                        .child(b.identifier.clone()),
+                )
+                .child(div().text_color(hx.tx1).child(b.title.clone())),
+        );
+    }
+    note
+}
+
 #[cfg(test)]
 mod tests {
     use super::{
         BriefPaste, MAX_BRIEF_IMAGES, MAX_IMAGE_BYTES, accept_image, accept_image_count,
-        brief_paste, pasted_image, pasted_name, project_list_height, project_name_color,
+        brief_paste, pasted_image, pasted_name, project_name_color, projects_summary, review_kind,
     };
     use std::path::Path;
 
@@ -1318,12 +1623,26 @@ mod tests {
     }
 
     #[test]
-    fn the_project_list_shows_up_to_four_rows_and_scrolls_past_them() {
-        // Rows are 32 px with 2 px between, inside 4 px padding and a 1 px border.
-        assert_eq!(project_list_height(1), 32.0 + 10.0);
-        assert_eq!(project_list_height(4), 4.0 * 32.0 + 3.0 * 2.0 + 10.0);
-        assert_eq!(project_list_height(12), project_list_height(4));
-        assert_eq!(project_list_height(0), project_list_height(1));
+    fn review_choices_come_to_the_other_agent_the_tasks_or_the_named_one() {
+        use agent_runtime::AgentKind;
+        let claude = AgentKind::ClaudeCode;
+        let codex = AgentKind::Codex;
+        assert_eq!(review_kind(None, Some(&claude)), Some(codex.clone()));
+        assert_eq!(review_kind(None, Some(&codex)), Some(claude.clone()));
+        assert_eq!(review_kind(Some("same"), Some(&codex)), Some(codex.clone()));
+        assert_eq!(review_kind(Some("pi"), Some(&claude)), Some(AgentKind::Pi));
+        // No default agent: nothing to resolve "other" or "same" to.
+        assert_eq!(review_kind(None, None), None);
+        assert_eq!(review_kind(Some("same"), None), None);
+    }
+
+    #[test]
+    fn the_projects_box_names_two_and_counts_the_rest() {
+        let v = |names: &[&str]| names.iter().map(|n| n.to_string()).collect::<Vec<_>>();
+        assert_eq!(projects_summary(&[]), "Pick a project");
+        assert_eq!(projects_summary(&v(&["app"])), "app");
+        assert_eq!(projects_summary(&v(&["app", "api"])), "app, api");
+        assert_eq!(projects_summary(&v(&["app", "api", "web", "docs"])), "app, api + 2 more");
     }
     use crate::theme::HarnessTheme;
 
