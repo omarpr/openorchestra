@@ -16,6 +16,10 @@ Unreleased is empty.
 
 - STATS is back at the top of the sidebar, above Factories.
 
+### Added
+
+- The Factory view's run list has a **New run** button, like the empty view's **Start a factory run**.
+
 ## 1.7.1 - 2026-11-30
 
 ### Added

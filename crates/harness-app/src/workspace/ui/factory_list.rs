@@ -168,7 +168,12 @@ impl HarnessWorkspace {
                             .font_weight(gpui::FontWeight::SEMIBOLD)
                             .text_color(hx.tx1)
                             .child("FACTORY"),
-                    ),
+                    )
+                    // What the empty view's "Start a factory run" does, once
+                    // there are runs.
+                    .child(fv_button("factory-new-run", "New run", true, true, hx).on_click(
+                        cx.listener(|ws, _, window, cx| ws.start_factory_run_from_view(window, cx)),
+                    )),
             )
             .children(self.render_factory_summary(hx, cx))
             .child(list)
