@@ -71,6 +71,8 @@ worktrees and agents.
 
 ## Features
 
+![The Factory view: a finished run's pipeline from triage through review and verify, with the verify stage's merge-risk rating below it](docs/screenshots/factory-run.png)
+
 - **Software factory.** Hand openOrchestra a request and a workflow carries it
   from triage through spec, implementation and a review by a second agent to a
   draft pull request, then watches CI until it's green. A plan stage can split a
@@ -109,7 +111,9 @@ worktrees and agents.
   worktrees, including agent processes.
 
 <details>
-<summary>Editor and diff review screenshots</summary>
+<summary>Factory checkpoint, editor and diff review screenshots</summary>
+
+![A factory run paused at its self-review stage, waiting for approval, with the review's verdict and Send feedback and Approve buttons](docs/screenshots/factory-approval.png)
 
 ![The embedded Zed editor with Rust syntax highlighting, Git gutter markers, and the file explorer](docs/screenshots/inside-editor.png)
 
