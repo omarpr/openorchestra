@@ -12,6 +12,8 @@ Unreleased is empty.
 
 ## Unreleased
 
+## 1.7.2 - 2026-12-01
+
 ### Fixed
 
 - New Task's Linear picker shows tickets again. It read none of Linear's current replies, so it always said no tickets matched.
