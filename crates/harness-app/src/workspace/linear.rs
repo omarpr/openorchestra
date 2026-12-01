@@ -40,7 +40,10 @@ pub(crate) async fn before<T>(
 }
 
 /// How many tickets the picker lists at most.
-const LIST_LIMIT: u32 = 25;
+const LIST_LIMIT: u32 = 50;
+
+/// How many labels the picker reads colors for (Linear's most per call).
+const LABEL_LIMIT: u32 = 250;
 
 /// Why a call to Linear did not work.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -112,6 +115,18 @@ impl LinearConn {
         Ok(linear::parse_tickets(r.structured.as_ref(), &r.text))
     }
 
+    /// Team `team`'s tickets (its key, name or id), as Linear lists them.
+    pub(crate) async fn team_tickets(&self, team: &str) -> Result<Vec<Ticket>, LinearError> {
+        let r = self.call(Tool::ListIssues, linear::team_issues_args(team, LIST_LIMIT)).await?;
+        Ok(linear::parse_tickets(r.structured.as_ref(), &r.text))
+    }
+
+    /// The workspace's label colors (`0xRRGGBB` by name), for the picker.
+    pub(crate) async fn label_colors(&self) -> Result<Vec<(String, u32)>, LinearError> {
+        let r = self.call(Tool::ListIssueLabels, linear::list_labels_args(LABEL_LIMIT)).await?;
+        Ok(linear::parse_label_colors(r.structured.as_ref(), &r.text))
+    }
+
     /// The ticket `identifier` in full; `None` when Linear answered with no
     /// ticket.
     pub(crate) async fn ticket(&self, identifier: &str) -> Result<Option<Ticket>, LinearError> {
@@ -119,9 +134,39 @@ impl LinearConn {
         Ok(linear::parse_ticket(r.structured.as_ref(), &r.text))
     }
 
+    /// The tickets blocking ticket `identifier`, whatever their state.
+    pub(crate) async fn relations(&self, identifier: &str) -> Result<Vec<linear::Linked>, LinearError> {
+        let r = self.call(Tool::GetIssue, linear::relations_args(identifier)).await?;
+        Ok(linear::parse_blocked_by(r.structured.as_ref(), &r.text))
+    }
+
+    /// User `user_id`'s photo URL, when Linear has one on its own hosts.
+    pub(crate) async fn avatar_url(&self, user_id: &str) -> Result<Option<String>, LinearError> {
+        let r = self.call(Tool::GetUser, linear::get_user_args(user_id)).await?;
+        Ok(linear::parse_avatar_url(r.structured.as_ref(), &r.text))
+    }
+
+    /// Those of `blocked_by` that still block: not completed, canceled or a
+    /// duplicate. A blocker whose state Linear won't give is kept.
+    pub(crate) async fn open_blockers(&self, blocked_by: &[linear::Linked]) -> Result<Vec<linear::Linked>, LinearError> {
+        let mut open = Vec::new();
+        for blocker in blocked_by {
+            let still = match self.call(Tool::GetIssue, linear::blocker_args(&blocker.identifier)).await {
+                Ok(r) => linear::parse_ticket(r.structured.as_ref(), &r.text)
+                    .is_none_or(|b| !linear::is_closed(b.state_type.as_deref())),
+                Err(LinearError::Call(_)) => true,
+                Err(e) => return Err(e),
+            };
+            if still {
+                open.push(blocker.clone());
+            }
+        }
+        Ok(open)
+    }
+
     /// Post `body` as a comment on the ticket with Linear id `issue_id`.
     pub(crate) async fn comment(&self, issue_id: &str, body: &str) -> Result<(), LinearError> {
-        self.call(Tool::CreateComment, linear::create_comment_args(issue_id, body)).await.map(|_| ())
+        self.call(Tool::SaveComment, linear::save_comment_args(issue_id, body)).await.map(|_| ())
     }
 }
 
@@ -392,6 +437,20 @@ pub(crate) struct LinearState {
     /// The picker's last results, and why there are none.
     pub(crate) results: Vec<Ticket>,
     pub(crate) note: Option<String>,
+    /// Label colors (`0xRRGGBB` by name), read with the first search of a
+    /// sign-in; a label missing here is drawn without its color.
+    pub(crate) label_colors: std::collections::HashMap<String, u32>,
+    /// Open blockers by ticket identifier, filled in after each search
+    /// ([`HarnessWorkspace::linear_enrich`]); a ticket missing here is not
+    /// looked up yet.
+    pub(crate) blockers: std::collections::HashMap<String, Vec<linear::Linked>>,
+    /// Assignee photos by Linear user id: `None` once looked up without one,
+    /// so the initials stay.
+    pub(crate) avatars: std::collections::HashMap<String, Option<Arc<gpui::Image>>>,
+    /// The result ↑/↓ moves to and Enter picks.
+    pub(crate) highlight: usize,
+    /// The result list's scroll, kept so ↑/↓ can bring a row into view.
+    pub(crate) list_scroll: gpui::ScrollHandle,
     /// A search or pick is under way.
     pub(crate) loading: bool,
     /// The latest search or pick: an answer to an older one is dropped.
@@ -417,14 +476,95 @@ pub(crate) fn take_event(posted: &mut Vec<String>, event: &linear::Event) -> boo
 const SEARCH_DEBOUNCE: Duration = Duration::from_millis(300);
 
 /// What the picker's query asks for: the factory label's tickets when it is
-/// empty, one ticket by identifier, else a text search.
+/// empty. Otherwise, each ticket once, in this order: for a ticket number
+/// (`MIN-5`, `min 5`) that ticket and the team's tickets whose number starts
+/// with it; for a team key (`MIN`, `MIN-`) the team's tickets; then the text
+/// search (which also finds a bare number, `5`).
 async fn search(conn: &LinearConn, label: &str, query: &str) -> Result<Vec<Ticket>, LinearError> {
     if query.is_empty() {
-        conn.tickets(Some(label), None).await
-    } else if linear::is_identifier(query) {
-        Ok(conn.ticket(query).await?.into_iter().collect())
+        return conn.tickets(Some(label), None).await;
+    }
+    let mut found = Vec::new();
+    if let Some(identifier) = linear::as_identifier(query) {
+        match conn.ticket(&identifier).await {
+            Ok(ticket) => found.extend(ticket),
+            // No such ticket, or not yet: the number is still being typed.
+            Err(LinearError::Call(_)) => {}
+            Err(e) => return Err(e),
+        }
+        let team = identifier.split_once('-').map_or(identifier.as_str(), |(team, _)| team);
+        let started = conn.team_tickets(team).await?.into_iter();
+        found.extend(started.filter(|t| t.identifier.to_ascii_uppercase().starts_with(&identifier)));
+    } else if let Some(team) = linear::team_key(query) {
+        found.extend(conn.team_tickets(team).await?);
+    }
+    found.extend(conn.tickets(None, Some(query)).await?);
+    let mut seen = std::collections::HashSet::new();
+    found.retain(|t| seen.insert(t.identifier.clone()));
+    Ok(found)
+}
+
+/// The most bytes an avatar may take.
+const AVATAR_MAX_BYTES: u64 = 1024 * 1024;
+
+/// The image format of an avatar: its `Content-Type`, else its first bytes.
+pub(crate) fn image_format(content_type: Option<&str>, bytes: &[u8]) -> Option<gpui::ImageFormat> {
+    let mime = content_type.map(|c| c.split(';').next().unwrap_or(c).trim());
+    if let Some(format) = mime.and_then(gpui::ImageFormat::from_mime_type) {
+        return Some(format);
+    }
+    match bytes {
+        [0x89, b'P', b'N', b'G', ..] => Some(gpui::ImageFormat::Png),
+        [0xFF, 0xD8, ..] => Some(gpui::ImageFormat::Jpeg),
+        [b'G', b'I', b'F', b'8', ..] => Some(gpui::ImageFormat::Gif),
+        [b'R', b'I', b'F', b'F', _, _, _, _, b'W', b'E', b'B', b'P', ..] => Some(gpui::ImageFormat::Webp),
+        _ => None,
+    }
+}
+
+/// Download the avatar at `url` through the Linear-only client: `None`
+/// when it can't be had (another host, a redirect, too big, not an image).
+async fn fetch_avatar(url: String) -> Option<Arc<gpui::Image>> {
+    use futures::AsyncReadExt as _;
+    let response = crate::linear_http::linear_http_client()
+        .get(&url, http_client::AsyncBody::empty(), false)
+        .await
+        .ok()?;
+    if !response.status().is_success() {
+        return None;
+    }
+    let content_type = response
+        .headers()
+        .get(http_client::http::header::CONTENT_TYPE)
+        .and_then(|v| v.to_str().ok())
+        .map(str::to_string);
+    let mut bytes = Vec::new();
+    response.into_body().take(AVATAR_MAX_BYTES + 1).read_to_end(&mut bytes).await.ok()?;
+    if bytes.len() as u64 > AVATAR_MAX_BYTES {
+        return None;
+    }
+    let format = image_format(content_type.as_deref(), &bytes)?;
+    Some(Arc::new(gpui::Image::from_bytes(format, bytes)))
+}
+
+/// What the picker lists for `query`'s `found` tickets: for the factory
+/// label (an empty query) only the open ones, since done work isn't picked
+/// up again; a search shows every state, each with its status.
+pub(crate) fn picker_results(query: &str, found: Vec<Ticket>) -> Vec<Ticket> {
+    if query.is_empty() {
+        found.into_iter().filter(|t| !linear::is_closed(t.state_type.as_deref())).collect()
     } else {
-        conn.tickets(None, Some(query)).await
+        found
+    }
+}
+
+/// The highlight after ↑ (`down` false) or ↓ among `len` results: it stops
+/// at either end.
+pub(crate) fn step_highlight(current: usize, len: usize, down: bool) -> usize {
+    match (down, len) {
+        (_, 0) => 0,
+        (true, _) => (current + 1).min(len - 1),
+        (false, _) => current.saturating_sub(1),
     }
 }
 
@@ -467,6 +607,9 @@ impl super::HarnessWorkspace {
                         // Connections of an earlier sign-in end with it.
                         ws.linear.epoch.end();
                         ws.linear.conn = None;
+                        // The new sign-in may be another workspace.
+                        ws.linear.label_colors.clear();
+                        ws.linear.avatars.clear();
                         ws.linear.signed_in = Some(true);
                         ws.set_note("Signed in to Linear.".to_string());
                     }
@@ -519,18 +662,24 @@ impl super::HarnessWorkspace {
         self.linear.note = None;
         let kept = self.linear.conn.clone();
         let epoch = self.linear.epoch.clone();
+        let need_colors = self.linear.label_colors.is_empty();
         cx.notify();
         cx.spawn(async move |ws, cx| {
             cx.background_executor().timer(SEARCH_DEBOUNCE).await;
             if ws.update(cx, |ws, _| ws.linear.seq != seq).unwrap_or(true) {
                 return;
             }
-            let (conn, found) = match conn_or_connect(kept, epoch, cx).await {
+            let (conn, found, colors) = match conn_or_connect(kept, epoch, cx).await {
                 Ok(conn) => {
                     let found = search(&conn, &label, &query).await;
-                    (Some(conn), found)
+                    // Colors are a nicety: without them labels are still listed.
+                    let colors = match (&found, need_colors) {
+                        (Ok(_), true) => conn.label_colors().await.unwrap_or_default(),
+                        _ => Vec::new(),
+                    };
+                    (Some(conn), found, colors)
                 }
-                Err(e) => (None, Err(e)),
+                Err(e) => (None, Err(e), Vec::new()),
             };
             ws.update(cx, |ws, cx| {
                 if ws.linear.seq != seq {
@@ -540,16 +689,25 @@ impl super::HarnessWorkspace {
                 if conn.is_some() {
                     ws.linear.conn = conn;
                 }
+                ws.linear.label_colors.extend(colors);
                 match found {
-                    Ok(tickets) => {
-                        ws.linear.note = tickets.is_empty().then(|| {
-                            if query.is_empty() {
-                                format!("No open tickets labelled “{label}”.")
+                    Ok(found) => {
+                        let tickets = picker_results(&query, found);
+                        ws.linear.note = if tickets.is_empty() {
+                            Some(if query.is_empty() {
+                                format!("No open tickets labelled “{label}”. Search by title, team (MIN) or number (MIN-5).")
                             } else {
                                 "No tickets match.".to_string()
-                            }
-                        });
+                            })
+                        } else if tickets.len() >= LIST_LIMIT as usize {
+                            Some(format!("Showing the first {LIST_LIMIT}. Type to narrow them down."))
+                        } else {
+                            None
+                        };
                         ws.linear.results = tickets;
+                        ws.linear.highlight = 0;
+                        ws.linear.list_scroll.scroll_to_item(0);
+                        ws.linear_enrich(cx);
                     }
                     Err(e) => ws.linear_failed(e, cx),
                 }
@@ -558,6 +716,90 @@ impl super::HarnessWorkspace {
             .ok();
         })
         .detach();
+    }
+
+    /// After a search: look up, in the background, what blocks each listed
+    /// ticket and its assignee's photo, once each; rows fill in as answers
+    /// come. A newer search stops it; a failure leaves a row as it was.
+    fn linear_enrich(&mut self, cx: &mut gpui::Context<Self>) {
+        let Some(conn) = self.linear.conn.clone() else {
+            return;
+        };
+        let seq = self.linear.seq;
+        let tickets: Vec<String> = self
+            .linear
+            .results
+            .iter()
+            .filter(|t| !self.linear.blockers.contains_key(&t.identifier))
+            .map(|t| t.identifier.clone())
+            .collect();
+        let mut users: Vec<String> = Vec::new();
+        for id in self.linear.results.iter().filter_map(|t| t.assignee_id.clone()) {
+            if !self.linear.avatars.contains_key(&id) && !users.contains(&id) {
+                users.push(id);
+            }
+        }
+        if tickets.is_empty() && users.is_empty() {
+            return;
+        }
+        cx.spawn(async move |ws, cx| {
+            let current = |ws: &gpui::WeakEntity<Self>, cx: &mut AsyncApp| {
+                ws.update(cx, |ws, _| ws.linear.seq == seq).unwrap_or(false)
+            };
+            for user in users {
+                if !current(&ws, cx) {
+                    return;
+                }
+                let photo = match conn.avatar_url(&user).await {
+                    Ok(Some(url)) => fetch_avatar(url).await,
+                    Ok(None) => None,
+                    Err(_) => return,
+                };
+                ws.update(cx, |ws, cx| {
+                    ws.linear.avatars.insert(user, photo);
+                    cx.notify();
+                })
+                .ok();
+            }
+            for identifier in tickets {
+                if !current(&ws, cx) {
+                    return;
+                }
+                let open = match conn.relations(&identifier).await {
+                    Ok(listed) if listed.is_empty() => Vec::new(),
+                    Ok(listed) => match conn.open_blockers(&listed).await {
+                        Ok(open) => open,
+                        Err(_) => return,
+                    },
+                    Err(_) => return,
+                };
+                ws.update(cx, |ws, cx| {
+                    ws.linear.blockers.insert(identifier, open);
+                    cx.notify();
+                })
+                .ok();
+            }
+        })
+        .detach();
+    }
+
+    /// ↑/↓ in the ticket box: move the highlight, keeping its row in view.
+    pub(crate) fn linear_step_highlight(&mut self, down: bool, cx: &mut gpui::Context<Self>) {
+        let len = self.linear.results.len();
+        self.linear.highlight = step_highlight(self.linear.highlight, len, down);
+        self.linear.list_scroll.scroll_to_item(self.linear.highlight);
+        cx.notify();
+    }
+
+    /// Enter in the ticket box: pick the highlighted result. `false` when
+    /// there is none, so Enter does what it does elsewhere in the dialog.
+    pub(crate) fn linear_pick_highlighted(&mut self, window: &mut gpui::Window, cx: &mut gpui::Context<Self>) -> bool {
+        let Some(ticket) = self.linear.results.get(self.linear.highlight) else {
+            return false;
+        };
+        let identifier = ticket.identifier.clone();
+        self.linear_pick(identifier, window, cx);
+        true
     }
 
     /// Pick ticket `identifier`: it is fetched in full, then the dialog's
@@ -573,7 +815,18 @@ impl super::HarnessWorkspace {
         cx.spawn_in(window, async move |ws, cx| {
             let (conn, found) = match conn_or_connect(kept, epoch, cx).await {
                 Ok(conn) => {
-                    let found = conn.ticket(&identifier).await;
+                    // Picked, a ticket's `blocked_by` holds only what blocks
+                    // it right now.
+                    let found = match conn.ticket(&identifier).await {
+                        Ok(Some(mut ticket)) => match conn.open_blockers(&ticket.blocked_by).await {
+                            Ok(open) => {
+                                ticket.blocked_by = open;
+                                Ok(Some(ticket))
+                            }
+                            Err(e) => Err(e),
+                        },
+                        other => other,
+                    };
                     (Some(conn), found)
                 }
                 Err(e) => (None, Err(e)),
@@ -587,7 +840,10 @@ impl super::HarnessWorkspace {
                     ws.linear.conn = conn;
                 }
                 match found {
-                    Ok(Some(ticket)) => ws.linear_apply_pick(ticket, window, cx),
+                    Ok(Some(ticket)) => {
+                        ws.linear.blockers.insert(ticket.identifier.clone(), ticket.blocked_by.clone());
+                        ws.linear_apply_pick(ticket, window, cx);
+                    }
                     Ok(None) => ws.linear.note = Some(format!("Linear has no ticket {identifier}.")),
                     Err(e) => ws.linear_failed(e, cx),
                 }
@@ -713,7 +969,7 @@ pub(crate) fn apply_pick(
     ticket: &Ticket,
 ) -> (String, String, PickedTicket) {
     let was_pick_name = |p: &PickedTicket| name == p.ticket.identifier;
-    let was_pick_brief = |p: &PickedTicket| brief == linear::brief_line(&p.ticket.identifier);
+    let was_pick_brief = |p: &PickedTicket| brief == linear::brief_line(&p.ticket);
     let name_free = name.trim().is_empty() || previous.is_some_and(was_pick_name);
     let brief_free = brief.trim().is_empty() || previous.is_some_and(was_pick_brief);
     let picked = PickedTicket {
@@ -729,7 +985,7 @@ pub(crate) fn apply_pick(
     };
     (
         if name_free { ticket.identifier.clone() } else { name.to_string() },
-        if brief_free { linear::brief_line(&ticket.identifier) } else { brief.to_string() },
+        if brief_free { linear::brief_line(ticket) } else { brief.to_string() },
         picked,
     )
 }
@@ -740,7 +996,7 @@ pub(crate) fn drop_pick(name: &str, brief: &str, picked: &PickedTicket) -> (Stri
     let id = &picked.ticket.identifier;
     (
         if name == id { picked.name_was.clone() } else { name.to_string() },
-        if brief == linear::brief_line(id) { picked.brief_was.clone() } else { brief.to_string() },
+        if brief == linear::brief_line(&picked.ticket) { picked.brief_was.clone() } else { brief.to_string() },
     )
 }
 
@@ -801,7 +1057,7 @@ mod tests {
         (LinearConn::new(caller.clone(), tools), caller)
     }
 
-    const ALL: [&str; 3] = ["get_issue", "list_issues", "create_comment"];
+    const ALL: [&str; 3] = ["get_issue", "list_issues", "save_comment"];
 
     #[test]
     fn tools_are_called_with_the_builders_args() {
@@ -814,7 +1070,7 @@ mod tests {
             vec![
                 ("list_issues", text(list)),
                 ("get_issue", text(one)),
-                ("create_comment", text(json!({"success": true}))),
+                ("save_comment", text(json!({"success": true}))),
             ],
             &ALL,
         );
@@ -827,11 +1083,134 @@ mod tests {
         assert_eq!(
             calls,
             [
-                ("list_issues".to_string(), json!({"label": "factory", "limit": 25})),
-                ("get_issue".to_string(), json!({"id": "ENG-1"})),
-                ("create_comment".to_string(), json!({"issueId": "u1", "body": "hi"})),
+                ("list_issues".to_string(), json!({"label": "factory", "limit": 50})),
+                ("get_issue".to_string(), json!({"id": "ENG-1", "includeRelations": true})),
+                ("save_comment".to_string(), json!({"issueId": "u1", "body": "hi"})),
             ]
         );
+    }
+
+    #[test]
+    fn a_team_key_also_lists_the_teams_tickets() {
+        let list = json!({"issues": [{"id": "MIN-5", "uuid": "u5", "title": "Five"}], "hasNextPage": false});
+        let (c, caller) = conn(vec![("list_issues", text(list))], &ALL);
+        let found = futures::executor::block_on(search(&c, "factory", "MIN")).unwrap();
+        // Each ticket once, though both calls found it.
+        assert_eq!(found.iter().map(|t| t.identifier.as_str()).collect::<Vec<_>>(), ["MIN-5"]);
+        let calls = caller.calls.lock().unwrap().clone();
+        assert_eq!(
+            calls,
+            [
+                ("list_issues".to_string(), json!({"team": "MIN", "limit": 50})),
+                ("list_issues".to_string(), json!({"query": "MIN", "limit": 50})),
+            ]
+        );
+        // A ticket number, however typed: the ticket, the team's tickets it
+        // starts (MIN-5 while typing MIN-51), and the text search.
+        let (c, caller) = conn(
+            vec![
+                ("get_issue", Ok(CallResult { structured: None, text: "Issue not found".into(), is_error: true })),
+                ("list_issues", text(json!({"issues": [
+                    {"id": "MIN-51", "uuid": "u51", "title": "Fifty-one"},
+                    {"id": "MIN-6", "uuid": "u6", "title": "Six"}
+                ]}))),
+            ],
+            &ALL,
+        );
+        let found = futures::executor::block_on(search(&c, "factory", "min 5")).unwrap();
+        assert_eq!(found.iter().map(|t| t.identifier.as_str()).collect::<Vec<_>>(), ["MIN-51", "MIN-6"]);
+        let calls = caller.calls.lock().unwrap().clone();
+        assert_eq!(
+            calls,
+            [
+                ("get_issue".to_string(), json!({"id": "MIN-5", "includeRelations": true})),
+                ("list_issues".to_string(), json!({"team": "MIN", "limit": 50})),
+                ("list_issues".to_string(), json!({"query": "min 5", "limit": 50})),
+            ]
+        );
+        // Words with a space are only a text search.
+        let (c, caller) = conn(vec![("list_issues", text(json!({"issues": []})))], &ALL);
+        futures::executor::block_on(search(&c, "factory", "fix login")).unwrap();
+        assert_eq!(caller.calls.lock().unwrap().len(), 1);
+    }
+
+    #[test]
+    fn label_colors_are_read_by_name() {
+        let labels = json!({"labels": [{"name": "Bug", "color": "#EB5757"}], "hasNextPage": false});
+        let (c, caller) = conn(vec![("list_issue_labels", text(labels))], &["list_issue_labels"]);
+        let colors = futures::executor::block_on(c.label_colors()).unwrap();
+        assert_eq!(colors, [("Bug".to_string(), 0xEB5757)]);
+        assert_eq!(caller.calls.lock().unwrap()[0], ("list_issue_labels".to_string(), json!({"limit": 250})));
+    }
+
+    #[test]
+    fn only_open_blockers_block() {
+        let mut t = picked("MIN-5");
+        t.blocked_by = vec![linear::Linked { identifier: "MIN-6".into(), title: "Test 2".into() }];
+        let answer = |state: &str| text(json!({"id": "MIN-6", "title": "Test 2", "statusType": state}));
+        let (c, caller) = conn(vec![("get_issue", answer("completed"))], &ALL);
+        assert!(futures::executor::block_on(c.open_blockers(&t.blocked_by)).unwrap().is_empty());
+        assert_eq!(
+            caller.calls.lock().unwrap()[0],
+            ("get_issue".to_string(), json!({"id": "MIN-6", "fields": ["id", "title", "statusType"]}))
+        );
+        let (c, _) = conn(vec![("get_issue", answer("started"))], &ALL);
+        assert_eq!(futures::executor::block_on(c.open_blockers(&t.blocked_by)).unwrap(), t.blocked_by);
+        // Linear won't say: it still blocks.
+        let refused = Ok(CallResult { structured: None, text: "Could not find referenced Issue.".into(), is_error: true });
+        let (c, _) = conn(vec![("get_issue", refused)], &ALL);
+        assert_eq!(futures::executor::block_on(c.open_blockers(&t.blocked_by)).unwrap(), t.blocked_by);
+    }
+
+    #[test]
+    fn the_label_list_leaves_out_done_tickets() {
+        let with = |id: &str, state: &str| {
+            let mut t = picked(id);
+            t.state_type = Some(state.into());
+            t
+        };
+        let found = vec![with("MIN-1", "started"), with("MIN-2", "completed"), with("MIN-3", "canceled"), picked("MIN-4")];
+        let ids = |ts: Vec<Ticket>| ts.into_iter().map(|t| t.identifier).collect::<Vec<_>>();
+        assert_eq!(ids(picker_results("", found.clone())), ["MIN-1", "MIN-4"]);
+        // A search shows every state.
+        assert_eq!(ids(picker_results("MIN", found)).len(), 4);
+    }
+
+    #[test]
+    fn the_highlight_stops_at_the_ends() {
+        assert_eq!(step_highlight(0, 3, true), 1);
+        assert_eq!(step_highlight(2, 3, true), 2);
+        assert_eq!(step_highlight(0, 3, false), 0);
+        assert_eq!(step_highlight(2, 3, false), 1);
+        assert_eq!(step_highlight(5, 0, true), 0);
+    }
+
+    #[test]
+    fn relations_and_avatars_are_looked_up() {
+        let relations = json!({"id": "MIN-5", "relations": {"blockedBy": [{"id": "MIN-6", "title": "Test 2"}]}});
+        let user = json!({"id": "user-1", "avatarUrl": "https://public.linear.app/a.png"});
+        let (c, caller) = conn(vec![("get_issue", text(relations)), ("get_user", text(user))], &["get_issue", "get_user"]);
+        let blocked = futures::executor::block_on(c.relations("MIN-5")).unwrap();
+        assert_eq!(blocked, [linear::Linked { identifier: "MIN-6".into(), title: "Test 2".into() }]);
+        let url = futures::executor::block_on(c.avatar_url("user-1")).unwrap();
+        assert_eq!(url.as_deref(), Some("https://public.linear.app/a.png"));
+        assert_eq!(
+            caller.calls.lock().unwrap().clone(),
+            [
+                ("get_issue".to_string(), json!({"id": "MIN-5", "fields": ["id", "relations"]})),
+                ("get_user".to_string(), json!({"query": "user-1"})),
+            ]
+        );
+    }
+
+    #[test]
+    fn avatar_formats() {
+        assert_eq!(image_format(Some("image/png"), &[]), Some(gpui::ImageFormat::Png));
+        assert_eq!(image_format(Some("image/jpeg; charset=binary"), &[]), Some(gpui::ImageFormat::Jpeg));
+        assert_eq!(image_format(None, b"\x89PNG\r\n"), Some(gpui::ImageFormat::Png));
+        assert_eq!(image_format(Some("application/octet-stream"), &[0xFF, 0xD8, 0xFF]), Some(gpui::ImageFormat::Jpeg));
+        assert_eq!(image_format(None, b"RIFF0000WEBPVP8 "), Some(gpui::ImageFormat::Webp));
+        assert_eq!(image_format(Some("text/html"), b"<html>"), None);
     }
 
     #[test]
@@ -848,7 +1227,7 @@ mod tests {
     fn a_missing_tool_is_named() {
         let (conn, caller) = conn(vec![], &["get_issue", "list_issues"]);
         match futures::executor::block_on(conn.comment("u1", "hi")) {
-            Err(LinearError::MissingTool(name)) => assert_eq!(name, "create_comment"),
+            Err(LinearError::MissingTool(name)) => assert_eq!(name, "save_comment"),
             other => panic!("{other:?}"),
         }
         assert!(caller.calls.lock().unwrap().is_empty(), "nothing was called");
@@ -875,6 +1254,10 @@ mod tests {
             url: String::new(),
             labels: vec![],
             state: None,
+            state_type: None,
+            blocked_by: vec![],
+            assignee: None,
+            assignee_id: None,
         }
     }
 
@@ -883,14 +1266,14 @@ mod tests {
         // Nothing typed: the ticket fills both.
         let (name, brief, first) = apply_pick("", "  ", None, &picked("ENG-1"));
         assert_eq!(name, "ENG-1");
-        assert_eq!(brief, "Execute the ticket ENG-1 and follow its acceptance criteria.");
+        assert_eq!(brief, "Implement Linear ticket ENG-1: t.\nIts full text is attached as linear-ENG-1.md. Meet its acceptance criteria, and ask if anything is unclear.");
         // Typed text is kept.
         let (name, brief, _) = apply_pick("Login fix", "Do the login fix", None, &picked("ENG-1"));
         assert_eq!((name.as_str(), brief.as_str()), ("Login fix", "Do the login fix"));
         // Picking another replaces only the earlier pick's text.
         let (name, brief, second) = apply_pick(&name_of(&first), &brief_of(&first), Some(&first), &picked("ENG-2"));
         assert_eq!(name, "ENG-2");
-        assert_eq!(brief, "Execute the ticket ENG-2 and follow its acceptance criteria.");
+        assert_eq!(brief, "Implement Linear ticket ENG-2: t.\nIts full text is attached as linear-ENG-2.md. Meet its acceptance criteria, and ask if anything is unclear.");
         // Dropping it gives back what was there before the first pick.
         assert_eq!(drop_pick(&name, &brief, &second), (String::new(), "  ".to_string()));
         // An edit after the pick is kept on drop.
@@ -905,7 +1288,7 @@ mod tests {
     }
 
     fn brief_of(p: &PickedTicket) -> String {
-        linear::brief_line(&p.ticket.identifier)
+        linear::brief_line(&p.ticket)
     }
 
     #[test]

@@ -12,6 +12,28 @@ Unreleased is empty.
 
 ## Unreleased
 
+### Fixed
+
+- New Task's Linear picker shows tickets again. It read none of Linear's current replies, so it always said no tickets matched.
+- New Task's Linear picker finds tickets by team and number: `MIN` lists the team's tickets, and `MIN-5`, `min 5` or `5` find the ticket, with the team's tickets that start with that number shown while you type. It shows every ticket found (up to 50) in a scrolling list, not just the first 8.
+- A factory run started from a Linear ticket comments on it again; Linear renamed the tool the app posted comments with.
+- New Task no longer drops "Run as factory" without a word when you tick a second project. While it's on, Projects picks one project (a pick swaps it).
+
+### Changed
+
+- New Task puts the Linear ticket first when you're signed in to Linear, with the cursor in it, since picking one names the task and fills the brief.
+- New Task's Linear picker lists tickets in a box: each shows its number, in bold, beside its title and a status chip, and its labels below in their Linear colors. ↑/↓ move through them and Enter picks one. With an empty search it lists only the factory label's open tickets.
+- STATS is back at the top of the sidebar, above Factories.
+- Workflows shows a workflow's or stage's settings under the graph instead of in a column beside it, so the graph gets the page's full width. The graph stays put at the top; only the problems and settings under it scroll.
+- New Task is less crowded. Projects, Workflow and Review agent are dropdowns (↑/↓, Space, Enter and Esc work from the keyboard). Review agent shows each agent's icon, and which agent "Other agent" and "Same as the task" come to. The workflow's permission level is a tag on its box. Help that sat under fields moved into an ⓘ beside each label, the stages share one "Ask me before moving on" heading, and Branch now comes before Run as factory.
+
+### Added
+
+- New Task's Linear picker says when a ticket is blocked right now: “Blocked by” with each open blocker's number and title, in the list and on the picked ticket.
+- New Task's Linear picker shows each ticket's assignee: their Linear photo, or their initials until it loads.
+- The Factory view's run list has a **New run** button, like the empty view's **Start a factory run**.
+- Picking a Linear ticket fills the brief with its title and where its text is: “Implement Linear ticket ENG-123: Fix login. Its full text is attached as linear-ENG-123.md. Meet its acceptance criteria, and ask if anything is unclear.”
+
 ## 1.7.1 - 2026-11-30
 
 ### Added

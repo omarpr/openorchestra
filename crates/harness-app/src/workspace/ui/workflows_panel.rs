@@ -1,4 +1,4 @@
-//! The Workflows page's side panel: the selected stage's settings, or the
+//! The Workflows page's details panel, under the graph: the selected stage's settings, or the
 //! workflow's own, editable on your workflow (text boxes and dropdowns
 //! that change it through `workflow_edit`) and values only elsewhere.
 
@@ -16,7 +16,7 @@ use crate::workspace::workflow_edit::{
 };
 use crate::workspace::factory_board::permissions_label;
 
-/// The header's and side panel's text boxes for one of your workflows,
+/// The header's and details panel's text boxes for one of your workflows,
 /// made afresh from the workflow whenever the selection changes or a click
 /// changes it, and never while you type: typing changes the workflow
 /// through them, never the other way round.
@@ -54,7 +54,7 @@ struct Choice {
 }
 
 impl HarnessWorkspace {
-    /// Make the header's and side panel's text boxes afresh from the
+    /// Make the header's and details panel's text boxes afresh from the
     /// workflow being edited and the selection; none for a workflow that
     /// is not yours.
     pub(super) fn workflows_build_panel(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -204,7 +204,7 @@ impl HarnessWorkspace {
         self.workflows_edit(op, cx);
     }
 
-    /// The side panel: the selected stage's settings, or the workflow's
+    /// The details panel: the selected stage's settings, or the workflow's
     /// own (its name and start stage), in labelled sections. Editable on
     /// your workflow; values only on a built-in.
     pub(super) fn render_workflow_panel(
@@ -755,7 +755,7 @@ impl Choice {
     }
 }
 
-/// The height of the side panel's one-line boxes and dropdowns.
+/// The height of the details panel's one-line boxes and dropdowns.
 const INPUT_H: f32 = 32.0;
 /// The room either side of the text in a box.
 const INPUT_PX: f32 = 9.0;
@@ -769,7 +769,7 @@ const ROW_GAP: f32 = 10.0;
 /// editor's own line count decides the height below that.
 const MULTI_MAX_H: f32 = 1600.0;
 
-/// A labelled group of the side panel's settings; a thin line over each
+/// A labelled group of the details panel's settings; a thin line over each
 /// but the first.
 fn panel_section(title: &'static str, first: bool, hx: &HarnessTheme) -> gpui::Div {
     div()
@@ -796,7 +796,7 @@ fn field_label(label: &'static str, hx: &HarnessTheme) -> gpui::Div {
         .child(label)
 }
 
-/// A setting of the side panel: its label over its control.
+/// A setting of the details panel: its label over its control.
 fn panel_row(label: &'static str, control: AnyElement, hx: &HarnessTheme) -> gpui::Div {
     div()
         .flex()
@@ -816,7 +816,7 @@ fn panel_value(value: String, hx: &HarnessTheme) -> gpui::Div {
         .child(if empty { "—".to_string() } else { value })
 }
 
-/// Box `field` at the side panel's size: one line [`INPUT_H`] tall, or as
+/// Box `field` at the details panel's size: one line [`INPUT_H`] tall, or as
 /// many lines as its editor shows ([`box_lines`]). A field's description
 /// wraps over two lines but still holds one (`takes_lines`).
 fn panel_input(
@@ -854,7 +854,7 @@ fn panel_input(
         .capture_action(|_: &editor::actions::NewlineBelow, _, cx| cx.stop_propagation())
 }
 
-/// One of the side panel's buttons (`+ Input`, `Delete stage`), at its
+/// One of the details panel's buttons (`+ Input`, `Delete stage`), at its
 /// text size.
 fn panel_button(button: gpui::Stateful<gpui::Div>) -> gpui::Stateful<gpui::Div> {
     button.flex().items_center().h(px(28.0)).px_2p5().text_sm()

@@ -1205,6 +1205,24 @@ pub(crate) fn factory_offered(projects: usize, kind: Option<&AgentKind>, overrid
     projects == 1 && kind.is_some_and(factory_supported) && !overridden
 }
 
+/// New Task's projects after a click on `name`. With a factory run on
+/// (`single`) the list picks one project, since the factory runs
+/// single-project tasks: the click makes `name` the only one. Otherwise it
+/// ticks or unticks `name`, never unticking the last one.
+pub(crate) fn repos_after_click(repos: &[String], name: &str, single: bool) -> Vec<String> {
+    let included = repos.iter().any(|n| n == name);
+    if single {
+        return vec![name.to_string()];
+    }
+    if !included {
+        return repos.iter().cloned().chain([name.to_string()]).collect();
+    }
+    if repos.len() <= 1 {
+        return repos.to_vec();
+    }
+    repos.iter().filter(|n| *n != name).cloned().collect()
+}
+
 /// `run-` and the stamp's digits (the `T` of an ISO-8601 stamp kept).
 pub(crate) fn new_run_id(stamp: &str) -> String {
     let digits: String = stamp
@@ -10216,6 +10234,19 @@ mod tests {
         assert!(!factory_offered(1, Some(&claude), true));
         assert!(!factory_offered(1, Some(&AgentKind::OpenCode), false));
         assert!(!factory_offered(1, None, false));
+    }
+
+    #[test]
+    fn a_factory_run_picks_one_project_and_a_plain_task_ticks_several() {
+        let v = |names: &[&str]| names.iter().map(|n| n.to_string()).collect::<Vec<_>>();
+        // A factory run: a click swaps the project, and the one picked stays.
+        assert_eq!(repos_after_click(&v(&["a"]), "b", true), v(&["b"]));
+        assert_eq!(repos_after_click(&v(&["a"]), "a", true), v(&["a"]));
+        // A plain task: ticks add and remove, but the last one stays.
+        assert_eq!(repos_after_click(&v(&["a"]), "b", false), v(&["a", "b"]));
+        assert_eq!(repos_after_click(&v(&["a", "b"]), "a", false), v(&["b"]));
+        assert_eq!(repos_after_click(&v(&["a"]), "a", false), v(&["a"]));
+        assert_eq!(repos_after_click(&[], "a", false), v(&["a"]));
     }
 
     #[test]

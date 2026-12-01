@@ -116,8 +116,9 @@ impl HarnessWorkspace {
     /// One sidebar section header: disclosure caret, label, optional trailing
     /// action. The whole strip is the click target.
     ///
-    /// Every section carries a top border so the sidebar reads as stacked
-    /// bands (STATS, at the foot, included).
+    /// STATS is the only section without a top border: it sits directly under
+    /// the window chrome, which already draws that edge. Every other section
+    /// carries one so the sidebar reads as stacked bands.
     ///
     /// Only a collapsed header draws a bottom rule. An open section's content
     /// hangs straight off its header: a rule between them made PROJECTS read
@@ -139,7 +140,7 @@ impl HarnessWorkspace {
             .gap_2()
             .h(px(SECTION_HEADER_H))
             .px_3()
-            .border_t_1()
+            .when(section != SidebarSection::Stats, |d| d.border_t_1())
             .when(collapsed, |d| d.border_b_1())
             .border_color(hx.border)
             .cursor_pointer()
@@ -176,7 +177,7 @@ impl HarnessWorkspace {
             .children(action)
     }
 
-    /// The resource band at the sidebar's foot: openOrchestra's whole CPU/memory
+    /// The resource band atop the sidebar: openOrchestra's whole CPU/memory
     /// footprint as two labelled sparklines, with a per-worktree breakdown on
     /// hover. `base + Σ worktrees` by construction, so the hover rows add up to
     /// the totals shown here.
@@ -540,6 +541,7 @@ impl HarnessWorkspace {
             .border_r_1()
             .border_color(hx.border)
             .overflow_hidden();
+        column = self.with_stats_head(column, hx, cx);
 
         if self.data.repos.is_empty() {
             let action = self.projects_add_button(hx, cx);
@@ -568,7 +570,7 @@ impl HarnessWorkspace {
                 .when(!self.archived_repos.is_empty(), |d| {
                     d.child(self.render_archived(hx, cx))
                 });
-            return self.with_stats_foot(column, hx, cx);
+            return column;
         }
 
         column = column.child(self.render_factory_entry(hx, cx));
@@ -656,12 +658,12 @@ impl HarnessWorkspace {
             .when(!self.archived_repos.is_empty(), |d| {
                 d.child(self.render_archived(hx, cx))
             });
-        self.with_stats_foot(column, hx, cx)
+        column
     }
 
-    /// STATS closes the column, under ARCHIVED: its header and, while open,
+    /// STATS opens the column, above Factories: its header and, while open,
     /// the resource band.
-    fn with_stats_foot(
+    fn with_stats_head(
         &self,
         mut column: gpui::Div,
         hx: &HarnessTheme,

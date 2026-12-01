@@ -484,6 +484,21 @@ struct NewTaskDialog {
     _ticket_sub: gpui::Subscription,
     /// The Linear ticket picked, attached to the task on Create.
     picked: Option<linear::PickedTicket>,
+    /// The dropdown whose list is open (Projects, Workflow, Review agent).
+    menu: Option<NewTaskMenu>,
+    /// Where the last press on a dropdown's box was: the open list's
+    /// click-outside close skips it, so that press toggles the list instead.
+    menu_press: Option<gpui::Point<Pixels>>,
+    /// The row of the open list the keyboard highlight is on.
+    menu_highlight: usize,
+}
+
+/// A dropdown of the New Task dialog.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum NewTaskMenu {
+    Projects,
+    Workflow,
+    ReviewAgent,
 }
 
 /// An image in the New Task Brief, with its thumbnail built once.

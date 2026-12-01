@@ -7,38 +7,124 @@ impl HarnessWorkspace {
     /// Include or exclude a project in the pending new-task membership.
     /// Keeps at least one member; demoting home promotes the first remaining.
     pub(crate) fn toggle_new_task_repo(&mut self, name: &str, cx: &mut Context<Self>) {
-        if let Some(pos) = self.new_task_repos.iter().position(|n| n == name) {
-            if self.new_task_repos.len() <= 1 {
-                // Cannot drop the last included project.
-                return;
-            }
-            self.new_task_repos.remove(pos);
-            if self.new_task_home == name {
-                self.new_task_home = self.new_task_repos[0].clone();
-            }
-        } else {
-            self.new_task_repos.push(name.to_string());
-            if self.new_task_repos.len() == 1 {
-                self.new_task_home = name.to_string();
-            }
+        let repos = crate::workspace::factory::repos_after_click(
+            &self.new_task_repos,
+            name,
+            self.new_task_single_project(),
+        );
+        if repos == self.new_task_repos {
+            return;
         }
-        // Two or more: no Home radio is shown (the coordinator leads), so
-        // record the first checked repo rather than a stale pick.
-        if self.new_task_repos.len() >= 2 {
-            self.new_task_home = self.new_task_repos[0].clone();
-        }
+        self.new_task_repos = repos;
+        // Home is the first ticked project: the only one, or, with two or
+        // more, the one recorded (the coordinator leads, so none is picked).
+        self.new_task_home = self.new_task_repos[0].clone();
         self.new_target_repo = self.new_task_home.clone();
         cx.notify();
     }
 
-    /// Mark an included project as home for the pending new task.
-    pub(crate) fn set_new_task_home(&mut self, name: &str, cx: &mut Context<Self>) {
-        if !self.new_task_repos.iter().any(|n| n == name) {
+    /// Open New Task's dropdown `menu`, or (`None`) close the open one. A
+    /// list opens with its highlight on its first chosen row.
+    pub(crate) fn set_new_task_menu(&mut self, menu: Option<NewTaskMenu>, cx: &mut Context<Self>) {
+        let first = menu.map_or(0, |m| self.new_task_menu_chosen(m));
+        let Some(dialog) = self.new_task.as_mut() else {
+            return;
+        };
+        if dialog.menu == menu {
             return;
         }
-        self.new_task_home = name.to_string();
-        self.new_target_repo = self.new_task_home.clone();
+        dialog.menu = menu;
+        dialog.menu_highlight = first;
         cx.notify();
+    }
+
+    /// The rows of New Task's dropdown `menu`, in order.
+    pub(crate) fn new_task_menu_len(&self, menu: NewTaskMenu) -> usize {
+        match menu {
+            NewTaskMenu::Projects => self.data.repos.len(),
+            NewTaskMenu::Workflow => self.factory.workflows.len(),
+            NewTaskMenu::ReviewAgent => self.new_task_review_choices().len(),
+        }
+    }
+
+    /// The first chosen row of `menu`, else its first.
+    fn new_task_menu_chosen(&self, menu: NewTaskMenu) -> usize {
+        let Some(dialog) = self.new_task.as_ref() else {
+            return 0;
+        };
+        let at = match menu {
+            NewTaskMenu::Projects => self.data.repos.iter().position(|r| self.new_task_repos.contains(&r.name)),
+            NewTaskMenu::Workflow => self.factory.workflows.iter().position(|w| w.name == dialog.workflow),
+            NewTaskMenu::ReviewAgent => self
+                .new_task_review_choices()
+                .iter()
+                .position(|(choice, _)| *choice == dialog.review_agent),
+        };
+        at.unwrap_or(0)
+    }
+
+    /// The Review agent dropdown's choices: who reviews, and its label.
+    pub(crate) fn new_task_review_choices(&self) -> Vec<(Option<String>, String)> {
+        use crate::workspace::factory::{agent_on_path, review_agent_options};
+        let installed: Vec<AgentKind> = AgentKind::known().into_iter().filter(agent_on_path).collect();
+        review_agent_options(&installed)
+    }
+
+    /// ↑/↓ in the open dropdown list: the highlight moves, wrapping round.
+    pub(crate) fn step_new_task_menu(&mut self, down: bool, cx: &mut Context<Self>) {
+        let Some(menu) = self.new_task.as_ref().and_then(|d| d.menu) else {
+            return;
+        };
+        let n = self.new_task_menu_len(menu);
+        if let Some(dialog) = self.new_task.as_mut()
+            && n > 0
+        {
+            let at = dialog.menu_highlight.min(n - 1);
+            dialog.menu_highlight = if down { (at + 1) % n } else { (at + n - 1) % n };
+            cx.notify();
+        }
+    }
+
+    /// A pick in the open dropdown's list, row `index` or (`None`) the
+    /// highlighted one. A project is ticked or unticked and the list stays
+    /// open; anything else is chosen and the list closes (a factory run's
+    /// one project too).
+    pub(crate) fn pick_new_task_menu(&mut self, index: Option<usize>, cx: &mut Context<Self>) {
+        let Some(dialog) = self.new_task.as_mut() else {
+            return;
+        };
+        let Some(menu) = dialog.menu else {
+            return;
+        };
+        let index = index.unwrap_or(dialog.menu_highlight);
+        dialog.menu_highlight = index;
+        let close = match menu {
+            NewTaskMenu::Projects => {
+                let Some(name) = self.data.repos.get(index).map(|r| r.name.clone()) else {
+                    return;
+                };
+                let single = self.new_task_single_project();
+                self.toggle_new_task_repo(&name, cx);
+                single
+            }
+            NewTaskMenu::Workflow => {
+                let Some(name) = self.factory.workflows.get(index).map(|w| w.name.clone()) else {
+                    return;
+                };
+                self.pick_new_task_workflow(&name, cx);
+                true
+            }
+            NewTaskMenu::ReviewAgent => {
+                let Some((choice, _)) = self.new_task_review_choices().into_iter().nth(index) else {
+                    return;
+                };
+                self.pick_new_task_review_agent(choice, cx);
+                true
+            }
+        };
+        if close {
+            self.set_new_task_menu(None, cx);
+        }
     }
 
     /// Open the new-task dialog with only `repo` included and as home — the
@@ -132,7 +218,10 @@ impl HarnessWorkspace {
                 ws.linear_search(cx);
             }
         });
-        window.focus(&name.focus_handle(cx), cx);
+        // Signed in to Linear, the ticket comes first (it names the task and
+        // fills the brief); otherwise the name.
+        let first = if self.linear.signed_in == Some(true) { &ticket_query } else { &name };
+        window.focus(&first.focus_handle(cx), cx);
         let listed: Vec<&str> = self
             .factory
             .workflows
@@ -165,11 +254,16 @@ impl HarnessWorkspace {
             ticket_query,
             _ticket_sub: ticket_sub,
             picked: None,
+            menu: None,
+            menu_press: None,
+            menu_highlight: 0,
         });
         self.edit = None;
         self.menu = None;
         // The tickets with the factory label, listed as the dialog opens.
         self.linear.results.clear();
+        // Blockers may have moved on since the dialog was last open.
+        self.linear.blockers.clear();
         self.linear_search(cx);
         cx.notify();
     }
@@ -198,6 +292,12 @@ impl HarnessWorkspace {
     }
 
     /// Tick or untick "Run as factory".
+    /// Whether New Task's project list picks one project: a factory run is
+    /// on (ticked, and offered), and the factory runs single-project tasks.
+    pub(crate) fn new_task_single_project(&self) -> bool {
+        self.new_task.as_ref().is_some_and(|d| d.factory) && self.new_task_factory_offered()
+    }
+
     pub(crate) fn toggle_new_task_factory(&mut self, cx: &mut Context<Self>) {
         let Some(dialog) = self.new_task.as_mut() else {
             return;
