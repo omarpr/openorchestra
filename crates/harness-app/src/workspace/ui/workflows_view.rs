@@ -30,8 +30,9 @@ const LIST_W: f32 = 220.0;
 /// The space around the graph, and the page's margin either side.
 const GRAPH_PAD: f32 = 16.0;
 
-/// The side panel's width.
-const PANEL_W: f32 = 400.0;
+/// The widest the details under the graph get: their boxes read badly
+/// stretched across a wide window.
+const PANEL_MAX_W: f32 = 640.0;
 
 /// The header's name box and buttons are this tall.
 const HEADER_H: f32 = 34.0;
@@ -299,10 +300,10 @@ pub(crate) struct WorkflowsView {
     pub(super) menu_press: Option<gpui::Point<Pixels>>,
     /// The page's own focus, so keys never reach the hidden tab.
     pub(super) focus: FocusHandle,
-    /// The text boxes of the header and the side panel, while one of your
+    /// The text boxes of the header and the details panel, while one of your
     /// workflows is shown.
     pub(super) panel: Option<Panel>,
-    /// The side panel's open dropdown, by id.
+    /// The details panel's open dropdown, by id.
     pub(super) picker_open: Option<String>,
     /// As `menu_press`, for the open dropdown.
     pub(super) picker_press: Option<gpui::Point<Pixels>>,
@@ -816,26 +817,8 @@ impl HarnessWorkspace {
                     .min_w_0()
                     .h_full()
                     .min_h_0()
-                    .overflow_y_scroll()
                     .child(self.render_workflow(view, hx, window, cx)),
             )
-            .when(view.shown_bp().is_some(), |d| {
-                d.child(
-                    div()
-                        .id("workflows-panel")
-                        .flex()
-                        .flex_col()
-                        .flex_none()
-                        .w(px(PANEL_W))
-                        .h_full()
-                        .min_h_0()
-                        .overflow_y_scroll()
-                        .bg(hx.bg1)
-                        .border_l_1()
-                        .border_color(hx.border)
-                        .child(self.render_workflow_panel(view, hx, cx)),
-                )
-            })
             .into_any_element()
     }
 
@@ -996,22 +979,18 @@ impl HarnessWorkspace {
     }
 
     /// The width the graph may take: the window less the sidebar, the list
-    /// and the graph's margin.
+    /// and the graph's margin (the panel is under the graph, not beside it).
     fn workflows_graph_width(&self, window: &Window) -> f32 {
         let mut w = f32::from(window.viewport_size().width);
         if self.prefs.sidebar_open {
             w -= self.prefs.sidebar_width + SPLITTER_W;
         }
-        let panel = if self.workflows_view.as_ref().is_some_and(|v| v.shown_bp().is_some()) {
-            PANEL_W + 1.0
-        } else {
-            0.0
-        };
-        w - LIST_W - 1.0 - panel - 2.0 * GRAPH_PAD
+        w - LIST_W - 1.0 - 2.0 * GRAPH_PAD
     }
 
-    /// The chosen entry: its header, then its graph with **+ Stage** and
-    /// its problems; a broken file, its error.
+    /// The chosen entry: its header and its graph with **+ Stage**, fixed at
+    /// the top, then its problems and the selection's details, which scroll;
+    /// a broken file, its error.
     fn render_workflow(
         &self,
         view: &WorkflowsView,
@@ -1035,9 +1014,14 @@ impl HarnessWorkspace {
         let mut col = div()
             .flex()
             .flex_col()
-            .w_full()
-            .child(header)
-            .children(view.asking.map(|ask| self.render_workflow_question(view, ask, hx, cx)));
+            .size_full()
+            .min_h_0()
+            // Fixed at their own height: only the details below give way.
+            .child(div().flex_none().child(header))
+            .children(
+                view.asking
+                    .map(|ask| div().flex_none().child(self.render_workflow_question(view, ask, hx, cx))),
+            );
         let (Some(bp), Some(shown)) = (view.shown_bp(), view.shown.as_ref()) else {
             let error = source.workflow.as_ref().err().cloned().unwrap_or_default();
             return col
@@ -1066,7 +1050,7 @@ impl HarnessWorkspace {
         col = col.child(self.render_workflow_graph(view, bp, shown, &geom, height, hx, cx));
         if view.editing.is_some() {
             col = col.child(
-                div().px(px(GRAPH_PAD)).child(
+                div().flex_none().px(px(GRAPH_PAD)).pb_2().child(
                     fv_button("workflows-add-stage", "+ Stage", false, true, hx)
                         .tooltip(tip("Add an agent stage that ends the workflow"))
                         .on_click(cx.listener(|ws, _, window, cx| {
@@ -1079,8 +1063,28 @@ impl HarnessWorkspace {
                 ),
             );
         }
-        col.child(self.render_workflow_problems(&shown.problems, hx, cx))
-            .into_any_element()
+        // The header and graph stay put; the problems and the selection's
+        // details scroll under them, with the page's full width.
+        col.child(
+            div()
+                .id("workflows-details")
+                .flex()
+                .flex_col()
+                .flex_1()
+                .min_h_0()
+                .overflow_y_scroll()
+                .border_t_1()
+                .border_color(hx.border)
+                .child(self.render_workflow_problems(&shown.problems, hx, cx))
+                .child(
+                    div()
+                        .id("workflows-panel")
+                        .border_t_1()
+                        .border_color(hx.border)
+                        .child(div().max_w(px(PANEL_MAX_W)).child(self.render_workflow_panel(view, hx, cx))),
+                ),
+        )
+        .into_any_element()
     }
 
     /// The header: the workflow's name, `unsaved changes` while it has

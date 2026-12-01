@@ -15,6 +15,7 @@ Unreleased is empty.
 ### Changed
 
 - STATS is back at the top of the sidebar, above Factories.
+- Workflows shows a workflow's or stage's settings under the graph instead of in a column beside it, so the graph gets the page's full width. The graph stays put at the top; only the problems and settings under it scroll.
 
 ### Added
 
