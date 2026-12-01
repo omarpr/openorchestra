@@ -12,6 +12,10 @@ Unreleased is empty.
 
 ## Unreleased
 
+### Changed
+
+- STATS is back at the top of the sidebar, above Factories.
+
 ## 1.7.1 - 2026-11-30
 
 ### Added
