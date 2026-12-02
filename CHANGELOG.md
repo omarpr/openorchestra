@@ -12,6 +12,10 @@ Unreleased is empty.
 
 ## Unreleased
 
+### Security
+
+- The phone remote's build tools are updated: terser to 5.51.4 (GHSA-6jpm-p5cq-9q44: source maps could leak the input source) and tar to 8.0.4 (GHSA-25mm-r35j-6hgm: a sync extraction that never completes). Both run only while building or installing the phone client.
+
 ## 1.7.3 - 2026-12-01
 
 ### Changed
