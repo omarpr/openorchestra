@@ -118,7 +118,7 @@ impl ReviewCli {
         }
     }
 
-    fn program(self) -> &'static str {
+    pub(crate) fn program(self) -> &'static str {
         match self {
             Self::Codex => "codex",
             Self::ClaudeCode => "claude",
@@ -213,7 +213,11 @@ impl ReviewCli {
     }
 }
 
-fn codex_mcp_servers(program: &Path, cwd: &Path, run: &RunControl) -> Result<Vec<String>, String> {
+pub(crate) fn codex_mcp_servers(
+    program: &Path,
+    cwd: &Path,
+    run: &RunControl,
+) -> Result<Vec<String>, String> {
     #[derive(Deserialize)]
     struct Server {
         name: String,

@@ -1171,6 +1171,7 @@ mod factory_trust;
 mod factory_screen;
 mod factory_link;
 mod linear;
+mod workflow_chat;
 mod workflow_edit;
 mod workflow_store;
 mod agent_restart;
