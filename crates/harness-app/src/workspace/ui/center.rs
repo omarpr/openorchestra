@@ -597,7 +597,11 @@ impl HarnessWorkspace {
             .gap_2()
             .h(px(26.0))
             .pl_1()
-            .pr_1p5()
+            // The pinned Factory tab has no × after its label: as much room
+            // after the label as before the icon (`pl_1` plus the icon
+            // slot's 5px side), so the tab doesn't end tight on its text.
+            .when(pinned, |d| d.pr(px(9.0)))
+            .when(!pinned, |d| d.pr_1p5())
             .rounded_md()
             // Every tab carries the 1px border, transparent unless active. Only
             // the active one had it, so switching tabs made the newly active
