@@ -1174,6 +1174,7 @@ mod linear;
 mod workflow_chat;
 mod workflow_edit;
 mod workflow_store;
+mod workflows_watch;
 mod agent_restart;
 mod coordinator;
 pub(crate) mod lifecycle;
