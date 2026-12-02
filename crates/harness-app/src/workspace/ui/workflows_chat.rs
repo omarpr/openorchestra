@@ -19,7 +19,7 @@ use super::new_task::task_input;
 use super::review_overview::review_spinner;
 use super::workflows_view::{EntryKind, WorkflowsView, other_names};
 use crate::review_overview::models::ModelCatalog;
-use crate::workspace::factory::Origin;
+use crate::workspace::factory::{Origin, WorkflowSource, load_workflows};
 use crate::workspace::factory_board::link_opens;
 use crate::workspace::workflow_chat::{
     Before, ChatMessage, Checked, Proposal, Speaker, TurnOutcome, TurnReply, TurnRequest,
@@ -714,6 +714,10 @@ impl HarnessWorkspace {
     /// changes now. Its card says how that went; a save gets its "Saved."
     /// notice, with Undo.
     pub(crate) fn workflow_chat_apply(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        // The names other workflows have on disk now, not the page's list,
+        // which the disk watch may not have refreshed yet: one may have
+        // taken the new name while the change waited.
+        let on_disk = load_workflows(&self.data_dir);
         let Some(view) = self.workflows_view.as_mut() else {
             return;
         };
@@ -726,11 +730,7 @@ impl HarnessWorkspace {
             return;
         };
         let dirty_now = view.editing.as_ref().is_some_and(|e| e.dirty);
-        // The names other workflows have now: one may have taken the new name.
-        let names = view
-            .chosen
-            .map(|i| other_names(&view.sources, i))
-            .unwrap_or_default();
+        let names = names_besides(&on_disk, &req.origin);
         let names: Vec<&str> = names.iter().map(String::as_str).collect();
         let outcome = apply_proposal(
             &req.origin,
@@ -1562,8 +1562,39 @@ fn proposal_card(
         .into_any_element()
 }
 
+/// The names the workflows in `sources` other than the one at `origin` use,
+/// as the editor counts them ([`other_names`]). A workflow no longer listed
+/// counts every name.
+fn names_besides(sources: &[WorkflowSource], origin: &Origin) -> Vec<String> {
+    let chosen = sources.iter().position(|s| &s.origin == origin).unwrap_or(usize::MAX);
+    other_names(sources, chosen)
+}
+
 #[cfg(test)]
 mod tests {
+
+    fn folder_source(dir: &str, name: &str) -> WorkflowSource {
+        let mut bp = ::factory::Blueprint::builtin();
+        bp.name = name.to_string();
+        WorkflowSource {
+            origin: Origin::Folder(PathBuf::from(dir)),
+            workflow: Ok(bp),
+            replaces_builtin: false,
+            label: name.to_string(),
+        }
+    }
+
+    #[test]
+    fn names_besides_counts_the_others_on_disk_not_its_own() {
+        let sources = vec![folder_source("/w/mine", "Mine"), folder_source("/w/new", "Taken")];
+        let names = names_besides(&sources, &Origin::Folder(PathBuf::from("/w/mine")));
+        assert!(names.iter().any(|n| n == "Taken"));
+        assert!(!names.iter().any(|n| n == "Mine"));
+        // The chat's workflow gone from disk: every listed name counts.
+        let gone = names_besides(&sources, &Origin::Folder(PathBuf::from("/w/gone")));
+        assert!(gone.iter().any(|n| n == "Mine") && gone.iter().any(|n| n == "Taken"));
+    }
+
     use super::*;
     use crate::workspace::workflow_chat::Before;
     use ::factory::WorkflowFolder;
