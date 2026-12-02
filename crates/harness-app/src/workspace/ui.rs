@@ -15,6 +15,7 @@ mod diff_edit;
 mod factory_graph;
 mod factory_list;
 mod factory_record;
+mod factory_skill;
 pub(crate) mod factory_view;
 mod new_task;
 pub(crate) mod ports_panel;

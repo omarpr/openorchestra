@@ -18,6 +18,10 @@ Unreleased is empty.
 - Mark a stuck factory run as done from its ⋯ menu; it closes the run without counting it as failed.
 - A task started as a factory run has a Factory tab first in its tab strip, showing its run, graph and stage records in place.
 
+### Changed
+
+- A factory run asks you to approve its verification skill when it starts, not when verify begins, and shows the skill (or what changed in it since you last approved) right in the run.
+
 ### Fixed
 
 - The review overview no longer waits past its time limit when an agent leaves a process running.

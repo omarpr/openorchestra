@@ -32,9 +32,9 @@ pub use run::{
     HOLD_NO_PROOF, HOLD_RISK_HIGH, MAX_ATTEMPTS, MAX_ITEMS, REVERIFY_LAP, STOPPED_REASON, ENDED_REASON,
 };
 pub use skills::{
-    approve_skill, approved_snapshot, discard_skill, kept_skill, prepare_skills, repo_key, repo_skill,
-    save_after_verify, skill_diff, skill_fingerprint, skill_to_review, KeptSkill, PreparedSkills,
-    SkillChange, SkillDiff, SkillReview, SkillSource,
+    approve_skill, approved_fingerprint, approved_snapshot, discard_skill, kept_skill, prepare_skills, repo_key, repo_skill,
+    save_after_verify, shown_skill, skill_diff, skill_fingerprint, skill_to_review, KeptSkill, PreparedSkills,
+    ShownSkill, SkillChange, SkillDiff, SkillReview, SkillSource,
 };
 pub use store::{
     keep_prompt, kept_prompt_path, lease_run, load_blueprint_snapshot, load_runs,

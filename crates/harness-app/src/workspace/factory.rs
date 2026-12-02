@@ -77,6 +77,18 @@ pub(crate) struct FactoryState {
     /// Whether the factory last asked to keep this Mac awake, so the
     /// holder is only told when that changes.
     awake: bool,
+    /// The verification skill each run asks the owner to approve, by run
+    /// id: up front while it is under way ([`early_skill_review`]), or the
+    /// one its verify stage is held for. Live state, never saved: worked
+    /// out again on every board read, which follows every save of a run
+    /// (so a run's start, an item's start), and covers the runs this
+    /// instance did not start.
+    pub(crate) skill_asks: HashMap<String, SkillAsk>,
+    /// The skills approved since the board reads in flight began, as
+    /// `(repo key, source, fingerprint)`: such a read drops their asks
+    /// rather than bring the card back until the next read. Cleared once a
+    /// read lands with none left in flight.
+    pub(crate) skills_approved: std::collections::HashSet<(String, String, String)>,
 }
 
 /// The app jobs in flight on each task's worktree, by task id: counted, as
@@ -261,6 +273,8 @@ impl FactoryState {
             worktree_jobs: WorktreeJobs::default(),
             started_at: now.trim().parse().unwrap_or(0),
             awake: false,
+            skill_asks: HashMap::new(),
+            skills_approved: Default::default(),
         };
         (state, warnings)
     }
@@ -954,6 +968,208 @@ pub(crate) fn after_stale_approval(now: std::io::Result<Option<::factory::SkillR
         Ok(Some(review)) => StaleApproval::Hold(review),
         Err(_) => StaleApproval::Stay,
     }
+}
+
+/// Whether run `run` waits for its verification skill's approval
+/// ([`Run::hold_for_skill`]): its verify stage is held, not yet started.
+pub(crate) fn held_for_skill(run: &Run) -> bool {
+    run.skill_review.is_some() && matches!(run.state, RunState::NeedsYou { .. })
+}
+
+/// Whether run `run`, following `bp`, is asked for its verification
+/// skill's approval up front: its workflow verifies, it has not reached
+/// its verify stage yet (a later verify re-run is the hold's), and it is
+/// under way (not a split idea, whose items verify, nor an item still
+/// waiting its turn, whose worktree is on another item's branch).
+pub(crate) fn early_skill_due(bp: &Blueprint, run: &Run) -> bool {
+    let Some(verify) = bp.verify_stage() else {
+        return false;
+    };
+    let waiting_item = run.item.is_some() && matches!(run.state, RunState::Queued { .. } | RunState::Held { .. });
+    // Once verify has been reached, a later verify re-run is the hold's.
+    let verify_reached = run.attempts.iter().any(|a| a.stage == verify);
+    !verify_reached
+        && run.is_active()
+        && !matches!(run.state, RunState::Split { .. })
+        && !waiting_item
+        && !held_for_skill(run)
+}
+
+/// The verification skill run `run` (on `bp`, in `worktree`) would be held
+/// for when its verify stage starts ([`::factory::skill_to_review`] for repo
+/// `key` in `store`), while it is asked up front ([`early_skill_due`]).
+pub(crate) fn early_skill_review(
+    bp: &Blueprint,
+    run: &Run,
+    worktree: &Path,
+    store: &Path,
+    key: &str,
+) -> std::io::Result<Option<::factory::SkillReview>> {
+    if !early_skill_due(bp, run) {
+        return Ok(None);
+    }
+    ::factory::skill_to_review(worktree, store, key)
+}
+
+/// The skill run `run` (on `bp`) asks the owner to approve: the one its
+/// verify stage is held for, else the one it is asked for up front
+/// ([`early_skill_review`]).
+pub(crate) fn run_skill_review(
+    bp: &Blueprint,
+    run: &Run,
+    worktree: &Path,
+    store: &Path,
+    key: &str,
+) -> std::io::Result<Option<::factory::SkillReview>> {
+    if held_for_skill(run) {
+        return Ok(run.skill_review.clone());
+    }
+    early_skill_review(bp, run, worktree, store, key)
+}
+
+/// The most of a skill's `SKILL.md` its approval card reads and shows (the
+/// kept skill stops growing at 64 KB; a repo's own can be longer).
+pub(crate) const SKILL_SHOWN_MAX: usize = 64 * 1024;
+
+/// A verification skill a run asks the owner to approve, up front or held
+/// at verify, with what its approval card shows ([`skill_ask`]). Worked out
+/// off the UI thread as the board is read, and kept, by run id, until the
+/// next read (`FactoryState::skill_asks`).
+#[derive(Debug, Clone, PartialEq)]
+pub(crate) struct SkillAsk {
+    /// The repo key the skill is approved under.
+    pub key: String,
+    /// The run's worktree, where a repo's own skill is looked for.
+    pub worktree: PathBuf,
+    pub review: ::factory::SkillReview,
+    /// The fingerprint approved for the skill's source when `diff` was
+    /// worked out ([`::factory::approved_fingerprint`]): an approval made
+    /// since, anywhere, works the diff out again ([`ask_reusable`]).
+    pub base: Option<String>,
+    /// What changed since the owner last approved this source's skill;
+    /// `None` shows the whole skill (no approval to compare with, or
+    /// nothing to show).
+    pub diff: Option<::factory::SkillDiff>,
+    /// The skill's `SKILL.md`, at most [`SKILL_SHOWN_MAX`] bytes of it.
+    pub text: String,
+    /// `text` is cut short.
+    pub cut: bool,
+    /// For a repo's own skill, the other files in its folder, which its
+    /// approval covers too (relative paths, `/`-separated, sorted).
+    pub files: Vec<String>,
+    /// Why what is shown can't be approved: it could not be read, or it is
+    /// not what `review` covers (it changed while it was read). Such an ask
+    /// is never offered for approval nor kept for the next read.
+    pub problem: Option<String>,
+}
+
+impl SkillAsk {
+    /// Whether **Approve skill** may approve `review` from this ask: what
+    /// it shows is what `review`'s fingerprint covers.
+    pub(crate) fn approvable(&self) -> bool {
+        self.problem.is_none()
+    }
+}
+
+/// What an early **Approve skill** does, given the skill the card showed
+/// (`shown`) and the run's ask now (`current`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum EarlyApproval {
+    /// Approve `shown`, exactly.
+    Approve,
+    /// The ask changed since it was drawn (another skill, or one that can't
+    /// be approved): nothing is approved; the card shows it as it is now.
+    Changed,
+    /// Nothing is asked any more (approved elsewhere, or the run moved on).
+    Gone,
+}
+
+pub(crate) fn early_approval(shown: &::factory::SkillReview, current: Option<&SkillAsk>) -> EarlyApproval {
+    match current {
+        None => EarlyApproval::Gone,
+        Some(ask) if ask.review == *shown && ask.approvable() => EarlyApproval::Approve,
+        Some(_) => EarlyApproval::Changed,
+    }
+}
+
+/// What the approval card shows of `review`'s skill for repo `key` in
+/// `store` (the run working in `worktree`), read in one pass
+/// ([`::factory::shown_skill`]): what changed since the last approval, the
+/// start of its `SKILL.md` and, for a repo's own skill, its folder's other
+/// files; `base` is the fingerprint approved for its source as it is worked
+/// out. A diff that cannot be worked out, or that shows nothing, gives way
+/// to the whole skill. A skill that can't be read, or that is not what
+/// `review` covers any more, gives an ask with a `problem` and nothing to
+/// approve.
+pub(crate) fn skill_ask(
+    store: &Path,
+    key: &str,
+    worktree: &Path,
+    review: ::factory::SkillReview,
+    base: Option<String>,
+) -> SkillAsk {
+    let mut ask = SkillAsk {
+        key: key.to_string(),
+        worktree: worktree.to_path_buf(),
+        review,
+        base,
+        diff: None,
+        text: String::new(),
+        cut: false,
+        files: Vec::new(),
+        problem: None,
+    };
+    // Read in one pass, so what shows is what its fingerprint covers.
+    let shown = match ::factory::shown_skill(store, key, &ask.review) {
+        Ok(shown) => shown,
+        Err(e) => {
+            log::warn!("could not read the verification skill {} ({e})", ask.review.path.display());
+            ask.problem = Some(format!("could not read it ({e})"));
+            return ask;
+        }
+    };
+    if shown.fingerprint != ask.review.fingerprint {
+        ask.problem = Some("it changed while it was read; it is read again shortly".to_string());
+        return ask;
+    }
+    ask.diff = shown
+        .diff
+        .filter(|d| !(d.added.is_empty() && d.removed.is_empty() && d.changed_files.is_empty()));
+    (ask.text, ask.cut) = head_text(&shown.text, SKILL_SHOWN_MAX);
+    ask.files = shown.files;
+    ask
+}
+
+/// Whether `known`, an ask worked out by an earlier board read, still
+/// holds for `review`'s skill for repo `key` in `worktree`, with `base` the
+/// fingerprint approved for its source now: the same skill, no approval
+/// since, and it read as that skill (an ask with a problem is read again).
+pub(crate) fn ask_reusable(
+    known: &SkillAsk,
+    review: &::factory::SkillReview,
+    key: &str,
+    worktree: &Path,
+    base: Option<&str>,
+) -> bool {
+    known.approvable()
+        && known.review == *review
+        && known.key == key
+        && known.worktree == worktree
+        && known.base.as_deref() == base
+}
+
+/// The first `max` bytes of `bytes` as text (a character cut in two left
+/// out), and whether there was more.
+pub(crate) fn head_text(bytes: &[u8], max: usize) -> (String, bool) {
+    let cut = bytes.len() > max;
+    let mut head = &bytes[..bytes.len().min(max)];
+    if cut
+        && let Err(e) = std::str::from_utf8(head)
+        && e.error_len().is_none()
+    {
+        head = &head[..e.valid_up_to()];
+    }
+    (String::from_utf8_lossy(head).into_owned(), cut)
 }
 
 /// Whether `bp` has a review stage: an agent stage whose agent is `other`
@@ -7018,21 +7234,40 @@ impl HarnessWorkspace {
 
     /// **Approve skill** on run `run_id`, held for its verification skill
     /// ([`Self::factory_hold_for_skill`]): the skill is approved for the
-    /// repo as it was shown, and the verify stage starts again. A skill that
+    /// repo as it was shown (`shown`, the review the card drew), and the
+    /// verify stage starts again. A skill that
     /// changed since is not approved: the run is held for it as it is now.
-    pub(crate) fn factory_approve_skill(&mut self, run_id: &str, window: &mut Window, cx: &mut Context<Self>) {
+    pub(crate) fn factory_approve_skill(
+        &mut self,
+        run_id: &str,
+        shown: &::factory::SkillReview,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         if !self.factory_actionable(run_id, cx) {
             return;
         }
         let Some(review) = self.factory.runs.get(run_id).and_then(|l| l.run.skill_review.clone()) else {
             return;
         };
+        // Exactly the skill drawn: the run may be held for another since.
+        if review != *shown {
+            self.set_error_note(format!(
+                "{} changed since it was shown; read it again before approving",
+                shown.path.display()
+            ));
+            return cx.notify();
+        }
         let Some(root) = self.factory_repo_root(run_id) else {
             return self.set_error_note("the task's repository is not known".to_string());
         };
         let store = skill_store(&self.data_dir);
-        match ::factory::approve_skill(&store, &::factory::repo_key(&root), &review) {
-            Ok(true) => self.factory_retry(run_id, window, cx),
+        let key = ::factory::repo_key(&root);
+        match ::factory::approve_skill(&store, &key, &review) {
+            Ok(true) => {
+                self.factory_skill_approved(&key, &review, cx);
+                self.factory_retry(run_id, window, cx)
+            }
             Ok(false) => {
                 let changed = format!(
                     "{} changed since it was shown; read it again before approving",
@@ -7057,6 +7292,79 @@ impl HarnessWorkspace {
             }
             Err(e) => self.set_error_note(format!("could not approve {}: {e}", review.path.display())),
         }
+    }
+
+    /// **Approve skill** on the card that asks for run `run_id`'s
+    /// verification skill up front (`FactoryState::skill_asks`), before its
+    /// verify stage: the skill is approved for the repo exactly as the card
+    /// drew it (`shown`, [`early_approval`]), and that is all: the run keeps going, and its verify starts without
+    /// stopping while the skill stays as it is. Nothing of the run changes,
+    /// so this needs no hold on it. A skill that changed since it was shown
+    /// is not approved: the card asks for it as it is now.
+    pub(crate) fn factory_approve_early_skill(
+        &mut self,
+        run_id: &str,
+        shown: &::factory::SkillReview,
+        cx: &mut Context<Self>,
+    ) {
+        // Exactly the skill drawn: a board read may have replaced the ask
+        // between the frame and the click.
+        let current = self.factory.skill_asks.get(run_id);
+        match early_approval(shown, current) {
+            EarlyApproval::Approve => {}
+            EarlyApproval::Gone => return cx.notify(),
+            EarlyApproval::Changed => {
+                self.set_error_note(format!(
+                    "{} changed since it was shown; read it again before approving",
+                    shown.path.display()
+                ));
+                self.reload_factory_board(cx);
+                return cx.notify();
+            }
+        }
+        let Some(ask) = current.cloned() else {
+            return;
+        };
+        let store = skill_store(&self.data_dir);
+        match ::factory::approve_skill(&store, &ask.key, &ask.review) {
+            Ok(true) => self.factory_skill_approved(&ask.key, &ask.review, cx),
+            Ok(false) => {
+                let changed = format!(
+                    "{} changed since it was shown; read it again before approving",
+                    ask.review.path.display()
+                );
+                match after_stale_approval(::factory::skill_to_review(&ask.worktree, &store, &ask.key)) {
+                    // Approved as it is now: nothing left to ask.
+                    StaleApproval::Retry => {
+                        self.factory.skill_asks.remove(run_id);
+                    }
+                    StaleApproval::Hold(now) => {
+                        self.set_error_note(changed);
+                        let base = ::factory::approved_fingerprint(&store, &ask.key, &now.source).ok().flatten();
+                        let now = skill_ask(&store, &ask.key, &ask.worktree, now, base);
+                        self.factory.skill_asks.insert(run_id.to_string(), now);
+                    }
+                    StaleApproval::Stay => self.set_error_note(changed),
+                }
+                // The run panes show the card as it now is once the board
+                // is read again.
+                self.reload_factory_board(cx);
+            }
+            Err(e) => self.set_error_note(format!("could not approve {}: {e}", ask.review.path.display())),
+        }
+        cx.notify();
+    }
+
+    /// `review`'s skill was just approved for repo `key`: no run of the
+    /// repo asks for it any more (one approval covers the repo), not even
+    /// from a board read begun before it.
+    fn factory_skill_approved(&mut self, key: &str, review: &::factory::SkillReview, cx: &mut App) {
+        let approved = (key.to_string(), review.source.clone(), review.fingerprint.clone());
+        self.factory
+            .skill_asks
+            .retain(|_, a| (a.key.as_str(), &a.review.source, &a.review.fingerprint) != (key, &approved.1, &approved.2));
+        self.factory.skills_approved.insert(approved);
+        self.reload_factory_board(cx);
     }
 
     fn factory_parked_with(&mut self, run_id: &str, body: Option<&str>, cx: &mut App) {
@@ -11397,6 +11705,206 @@ mod tests {
         assert_eq!(after_stale_approval(Ok(Some(review.clone()))), StaleApproval::Hold(review));
         // Unreadable: stays as it is.
         assert_eq!(after_stale_approval(Err(std::io::Error::other("x"))), StaleApproval::Stay);
+    }
+
+    /// A run on the built-in workflow, at its first stage, with a kept
+    /// skill no one approved for repo `repo` in `store`: `(live, key, kept
+    /// SKILL.md)`.
+    fn run_with_kept_skill(wt: &Path, repo: &Path, store: &Path) -> (LiveRun, String, PathBuf) {
+        let live = live_run(wt.to_str().unwrap(), &[3]);
+        let key = ::factory::repo_key(repo);
+        let kept = store.join(&key).join("verify").join("SKILL.md");
+        std::fs::create_dir_all(kept.parent().unwrap()).unwrap();
+        std::fs::write(&kept, "# Verify\n\nStart the app.\n").unwrap();
+        (live, key, kept)
+    }
+
+    /// Run `live` moved on to a verify attempt.
+    fn at_verify(live: &mut LiveRun) {
+        let mut attempt = live.run.attempts[0].clone();
+        attempt.stage = "verify".into();
+        live.run.attempts.push(attempt);
+        live.run.state = RunState::Running { stage: "verify".into() };
+    }
+
+    #[test]
+    fn early_approval_skips_the_verify_hold() {
+        let (wt, repo, data) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+        let store = skill_store(data.path());
+        let (mut live, key, kept) = run_with_kept_skill(wt.path(), repo.path(), &store);
+        // Asked as the run starts, hours before verify.
+        assert!(early_skill_due(&live.blueprint, &live.run));
+        let review = early_skill_review(&live.blueprint, &live.run, wt.path(), &store, &key)
+            .unwrap()
+            .expect("the kept skill to approve up front");
+        assert_eq!((review.source.as_str(), review.path.as_path()), ("kept", kept.as_path()));
+        // Approving it early records the approval only: the run is not held.
+        assert!(::factory::approve_skill(&store, &key, &review).unwrap());
+        assert!(!held_for_skill(&live.run));
+        // Nothing left to ask, and verify starts without stopping.
+        assert_eq!(early_skill_review(&live.blueprint, &live.run, wt.path(), &store, &key).unwrap(), None);
+        at_verify(&mut live);
+        assert_eq!(prepare_verify_launch(&mut live, "verify", &store, Some(repo.path())), Ok(None));
+        assert!(live.run.current().unwrap().inputs.contains_key("skills"), "handed its skills");
+    }
+
+    #[test]
+    fn edited_after_early_approval_still_holds() {
+        let (wt, repo, data) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+        let store = skill_store(data.path());
+        let (mut live, key, kept) = run_with_kept_skill(wt.path(), repo.path(), &store);
+        let review = early_skill_review(&live.blueprint, &live.run, wt.path(), &store, &key)
+            .unwrap()
+            .expect("asked up front");
+        assert!(::factory::approve_skill(&store, &key, &review).unwrap());
+        // Another run's verify adds a gotcha after the early approval.
+        std::fs::write(&kept, "# Verify\n\nStart the app.\n\n- Gotcha: wait for the port.\n").unwrap();
+        // Asked again, for the skill as it is now.
+        let again = early_skill_review(&live.blueprint, &live.run, wt.path(), &store, &key)
+            .unwrap()
+            .expect("asked again for the changed skill");
+        assert_ne!(again.fingerprint, review.fingerprint);
+        // Left unapproved, verify still stops and asks, as today.
+        at_verify(&mut live);
+        let held = prepare_verify_launch(&mut live, "verify", &store, Some(repo.path()))
+            .unwrap()
+            .expect("held for the changed skill");
+        assert_eq!(held, again);
+        live.run.hold_for_skill(held);
+        assert!(held_for_skill(&live.run));
+        // Held: the hold asks, not the early card.
+        assert!(!early_skill_due(&live.blueprint, &live.run));
+    }
+
+    #[test]
+    fn an_ask_read_after_a_change_cannot_be_approved() {
+        let (wt, repo, data) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+        let store = skill_store(data.path());
+        let (_, key, kept) = run_with_kept_skill(wt.path(), repo.path(), &store);
+        let a = ::factory::skill_to_review(wt.path(), &store, &key).unwrap().unwrap();
+        // A at review time, B as the card reads it.
+        std::fs::write(&kept, "# Verify\n\nSomething else.\n").unwrap();
+        let ask = skill_ask(&store, &key, wt.path(), a.clone(), None);
+        assert!(ask.problem.is_some(), "{ask:?}");
+        assert!(!ask.approvable());
+        assert!(!ask_reusable(&ask, &a, &key, wt.path(), None), "read again next time");
+        assert_eq!(early_approval(&a, Some(&ask)), EarlyApproval::Changed);
+        // Back to A: what is shown is A, and may be approved.
+        std::fs::write(&kept, "# Verify\n\nStart the app.\n").unwrap();
+        let ask = skill_ask(&store, &key, wt.path(), a.clone(), None);
+        assert_eq!((ask.problem.as_deref(), ask.text.as_str()), (None, "# Verify\n\nStart the app.\n"));
+        assert!(ask.approvable());
+        assert!(ask_reusable(&ask, &a, &key, wt.path(), None));
+    }
+
+    #[test]
+    fn a_failed_read_gives_an_ask_that_cannot_be_approved() {
+        let (wt, repo, data) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+        let store = skill_store(data.path());
+        let (_, key, kept) = run_with_kept_skill(wt.path(), repo.path(), &store);
+        let review = ::factory::skill_to_review(wt.path(), &store, &key).unwrap().unwrap();
+        std::fs::remove_file(&kept).unwrap();
+        let ask = skill_ask(&store, &key, wt.path(), review.clone(), None);
+        let problem = ask.problem.clone().expect("the read failed");
+        assert!(problem.starts_with("could not read it"), "{problem}");
+        assert!(ask.text.is_empty() && !ask.approvable());
+        assert!(!ask_reusable(&ask, &review, &key, wt.path(), None));
+    }
+
+    #[test]
+    fn early_approve_approves_only_the_skill_drawn() {
+        let review = |fp: &str| ::factory::SkillReview {
+            source: "kept".into(),
+            path: "/s/SKILL.md".into(),
+            fingerprint: fp.into(),
+        };
+        let ask = |fp: &str, problem: Option<&str>| SkillAsk {
+            key: "k".into(),
+            worktree: "/wt".into(),
+            review: review(fp),
+            base: None,
+            diff: None,
+            text: String::new(),
+            cut: false,
+            files: Vec::new(),
+            problem: problem.map(str::to_string),
+        };
+        assert_eq!(early_approval(&review("a"), Some(&ask("a", None))), EarlyApproval::Approve);
+        // A board read replaced it between the frame and the click.
+        assert_eq!(early_approval(&review("a"), Some(&ask("b", None))), EarlyApproval::Changed);
+        assert_eq!(early_approval(&review("a"), Some(&ask("a", Some("x")))), EarlyApproval::Changed);
+        assert_eq!(early_approval(&review("a"), None), EarlyApproval::Gone);
+    }
+
+    #[test]
+    fn a_repo_skills_ask_names_its_other_files() {
+        let (wt, repo, data) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+        let store = skill_store(data.path());
+        let dir = wt.path().join("skills").join("verification");
+        std::fs::create_dir_all(dir.join("lib")).unwrap();
+        std::fs::write(dir.join("SKILL.md"), "# Verify\n").unwrap();
+        std::fs::write(dir.join("start.sh"), "npm start").unwrap();
+        std::fs::write(dir.join("lib").join("a.sh"), "x").unwrap();
+        let key = ::factory::repo_key(repo.path());
+        let review = ::factory::skill_to_review(wt.path(), &store, &key).unwrap().unwrap();
+        let ask = skill_ask(&store, &key, wt.path(), review, None);
+        assert!(ask.approvable(), "{ask:?}");
+        assert_eq!(ask.files, vec!["lib/a.sh".to_string(), "start.sh".to_string()]);
+    }
+
+    #[test]
+    fn a_long_skill_is_shown_cut_at_a_whole_character() {
+        let bytes = "abé".as_bytes();
+        assert_eq!(head_text(bytes, 8), ("abé".to_string(), false));
+        // `é` is two bytes: three bytes would cut it in two.
+        assert_eq!(head_text(bytes, 3), ("ab".to_string(), true));
+        assert_eq!(head_text(bytes, 4), ("abé".to_string(), false));
+    }
+
+    #[test]
+    fn no_early_ask_once_verify_has_started() {
+        let mut live = live_run("/wt", &[3]);
+        assert!(early_skill_due(&live.blueprint, &live.run));
+        // Its verify stage reached: a later verify re-run is the hold's.
+        at_verify(&mut live);
+        assert!(!early_skill_due(&live.blueprint, &live.run));
+        live.run.state = RunState::Running { stage: "implement".into() };
+        let mut back = live.run.attempts[0].clone();
+        back.stage = "implement".into();
+        live.run.attempts.push(back);
+        assert!(!early_skill_due(&live.blueprint, &live.run), "after verify, back at implement");
+    }
+
+    #[test]
+    fn no_early_ask_without_a_verify_stage() {
+        let (wt, repo, data) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+        let store = skill_store(data.path());
+        let (live, key, _) = run_with_kept_skill(wt.path(), repo.path(), &store);
+        // The same run on a workflow that verifies is asked.
+        assert!(early_skill_review(&live.blueprint, &live.run, wt.path(), &store, &key).unwrap().is_some());
+        let mut bp = live.blueprint.clone();
+        for stage in bp.stages.values_mut() {
+            stage.verifies = false;
+        }
+        assert_eq!(bp.verify_stage(), None);
+        assert!(!early_skill_due(&bp, &live.run));
+        assert_eq!(early_skill_review(&bp, &live.run, wt.path(), &store, &key).unwrap(), None);
+        // Nor once the run has ended, nor for a split idea, whose items
+        // verify, nor for an item still waiting its turn.
+        let ask = |state: RunState, item: Option<u32>| {
+            let mut run = live.run.clone();
+            run.state = state;
+            run.item = item;
+            early_skill_due(&live.blueprint, &run)
+        };
+        assert!(ask(RunState::Running { stage: "triage".into() }, None));
+        assert!(ask(RunState::Queued { since: "1".into() }, None), "a run waiting for a slot");
+        assert!(ask(RunState::Running { stage: "triage".into() }, Some(2)), "an item under way");
+        assert!(!ask(RunState::Completed, None));
+        assert!(!ask(RunState::Failed { stage: "triage".into(), reason: "x".into() }, None));
+        assert!(!ask(RunState::Split { items: 2 }, None));
+        assert!(!ask(RunState::Queued { since: "1".into() }, Some(2)));
+        assert!(!ask(RunState::Held { on: 1 }, Some(2)));
     }
 
     #[test]

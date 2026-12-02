@@ -23,6 +23,13 @@ const DOT_GAP: f32 = 8.0;
 /// The most a row's repo name takes before it is cut short.
 const REPO_MAX_W: f32 = 110.0;
 
+/// The badge on run `run`'s row: "Skill to approve" while its
+/// verification skill is asked for up front (`early`); none once verify is
+/// held for it, which its Needs you group already says.
+pub(super) fn skill_badge(run: &Run, early: bool) -> Option<&'static str> {
+    (early && !crate::workspace::factory::held_for_skill(run)).then_some("Skill to approve")
+}
+
 /// The colour of `group`: its row's dot and the run header's state pill.
 pub(super) fn group_color(group: Group, hx: &HarnessTheme) -> Rgba {
     match group {
@@ -642,6 +649,7 @@ impl HarnessWorkspace {
                             .tooltip(tip(e.task_name.clone()))
                             .child(e.task_name.clone()),
                     )
+                    .children(self.render_skill_badge(e, hx))
                     .child(
                         div()
                             .flex_none()
@@ -699,6 +707,25 @@ impl HarnessWorkspace {
                     .child(note)
             }))
             .into_any_element()
+    }
+
+    /// The **Skill to approve** badge on run `e`'s row, while its
+    /// verification skill is asked for up front ([`skill_badge`]).
+    fn render_skill_badge(&self, e: &BoardEntry, hx: &HarnessTheme) -> Option<AnyElement> {
+        let label = skill_badge(&e.run, self.factory.skill_asks.contains_key(&e.run.id))?;
+        Some(
+            div()
+                .id(gpui::SharedString::from(format!("factory-row-skill-{}", e.run.id)))
+                .flex_none()
+                .px_1p5()
+                .rounded_md()
+                .bg(tint(hx.amber, 0.16))
+                .text_xs()
+                .text_color(hx.amber)
+                .tooltip(tip("Its verification skill needs your approval: choose the run to read and approve it"))
+                .child(label)
+                .into_any_element(),
+        )
     }
 
     /// An item's row under its idea's, indented: `<k> · <title> · <state>`
@@ -784,6 +811,7 @@ impl HarnessWorkspace {
                     .min_w_0()
                     .child(line)
                     .child(div().flex_1())
+                    .children(self.render_skill_badge(e, hx))
                     .children(action),
             )
             .children(elsewhere.then(|| {
@@ -851,6 +879,22 @@ mod tests {
     }
 
     const NOW: u64 = 1_800_000_000;
+
+    #[test]
+    fn a_row_says_skill_to_approve_only_for_a_pending_early_review() {
+        let running = run("1", RunState::Running { stage: "spec".into() }, &[None]);
+        assert_eq!(skill_badge(&running, true), Some("Skill to approve"));
+        assert_eq!(skill_badge(&running, false), None);
+        // Held for the skill at verify: Needs you says so, not the badge.
+        let mut held = run("1", RunState::NeedsYou { stage: "verify".into(), question: "q".into() }, &[None]);
+        held.skill_review = Some(::factory::SkillReview {
+            source: "kept".into(),
+            path: "/s/SKILL.md".into(),
+            fingerprint: "f".into(),
+        });
+        assert_eq!(skill_badge(&held, true), None);
+        assert_eq!(skill_badge(&held, false), None);
+    }
 
     #[test]
     fn a_running_row_shows_how_long_the_run_has_gone() {

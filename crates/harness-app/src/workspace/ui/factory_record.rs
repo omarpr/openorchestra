@@ -133,7 +133,7 @@ pub(super) fn record_markdown_style(hx: &HarnessTheme, cx: &App) -> markdown::Ma
 
 /// `markdown` drawn in the record's look. A link clicked in it opens only
 /// when it is a web page ([`link_opens`]); any other is left alone.
-fn record_markdown(
+pub(super) fn record_markdown(
     markdown: &Entity<markdown::Markdown>,
     hx: &HarnessTheme,
     cx: &App,

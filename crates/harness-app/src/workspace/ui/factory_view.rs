@@ -26,8 +26,9 @@ use super::factory_graph::{
 };
 use super::factory_list::{group_color, group_label};
 use super::factory_record::{new_markdown, quiet_button, refresh_markdown};
+use super::factory_skill::SkillCardView;
 use super::toggled;
-use crate::workspace::factory::{run_stage, stage_agent_named, workflow_named};
+use crate::workspace::factory::{run_stage, skill_store, stage_agent_named, workflow_named};
 use crate::workspace::factory_board::{
     BoardEntry, task_runs, CurrentTone, EntryWorkflow, ReviewBrief, RowAction, StageMark, answers_match, display_stamp,
     edge_label,
@@ -38,7 +39,7 @@ use crate::workspace::factory_board::{
     workflow_display_name, RISK_HIGH,
 };
 use crate::workspace::factory_load::{
-    BoardRead, BoardRequest, GraphKey, LoadDone, LoadStart, Memo, graph_layout, read_board,
+    BoardRead, BoardRequest, GraphKey, LoadDone, LoadStart, Memo, SkillRequest, graph_layout, read_board,
 };
 
 /// The running stage box's glow alpha at the peak of its breath.
@@ -409,6 +410,9 @@ pub(crate) struct RunPane {
     /// The run whose **Mark as done** waits on its confirm, under the run
     /// header ([`MARK_DONE_QUESTION`]).
     pub(super) mark_done_asking: Option<String>,
+    /// The chosen run's verification skill card's formatted skill, while
+    /// it shows one ([`HarnessWorkspace::sync_skill_card`]).
+    pub(super) skill_card: Option<SkillCardView>,
     /// A task Factory tab's: the run it was asked to show (the run bar's
     /// **Open in Factory**) before the board listed it, chosen once it
     /// does ([`settle_choice`]).
@@ -569,6 +573,7 @@ impl RunPane {
             menu_open: false,
             menu_press: None,
             mark_done_asking: None,
+            skill_card: None,
             wanted: None,
             follow_newest: true,
             focus: None,
@@ -1188,6 +1193,16 @@ impl HarnessWorkspace {
             archived: std::mem::take(&mut self.factory_archived),
             probe: self.factory_refresh_wanted().then(|| self.factory_loaded_run_ids()),
             run_cwds: self.factory_loaded_run_cwds(),
+            skills: Some(SkillRequest {
+                store: skill_store(&self.data_dir),
+                repo_roots: self
+                    .data
+                    .repos
+                    .iter()
+                    .map(|r| (r.name.clone(), r.repo_root.clone()))
+                    .collect(),
+                known: self.factory.skill_asks.clone(),
+            }),
         };
         let ws = self.factory_handle.clone();
         cx.spawn(async move |cx| {
@@ -1211,6 +1226,7 @@ impl HarnessWorkspace {
             locked_elsewhere,
             snapshots,
             mut archived,
+            skill_asks,
         } = read;
         let done = self.factory_load.finished(generation, &mut archived);
         self.factory_snapshots = snapshots;
@@ -1218,6 +1234,20 @@ impl HarnessWorkspace {
         let LoadDone::Apply { rerun } = done else {
             return;
         };
+        // The skills each run asks to approve, but those approved here since
+        // this read began. With no read left in flight, every later read
+        // began after those approvals, so they need no filtering any more
+        // (and a skill changed back to one approved earlier asks again).
+        if let Some(mut asks) = skill_asks {
+            let approved = &self.factory.skills_approved;
+            asks.retain(|_, a| {
+                !approved.contains(&(a.key.clone(), a.review.source.clone(), a.review.fingerprint.clone()))
+            });
+            self.factory.skill_asks = asks;
+            if rerun.is_none() {
+                self.factory.skills_approved.clear();
+            }
+        }
         let chosen = self.run_pane(&RunPaneKey::Page).and_then(|p| p.chosen.clone());
         let last = chosen
             .as_deref()
@@ -1369,6 +1399,7 @@ impl HarnessWorkspace {
                 pane.review = None;
                 pane.answers = None;
                 pane.verify = None;
+                pane.skill_card = None;
                 pane.menu_open = false;
             }
             return;
@@ -1425,6 +1456,7 @@ impl HarnessWorkspace {
         self.sync_review(key, run_id, attempt, brief, window, cx);
         self.sync_factory_tabs(key, cx);
         self.sync_verify_record(key, cx);
+        self.sync_skill_card(key, cx);
     }
 
     /// Make run pane `key`'s chosen run's cached review brief `brief`,
@@ -1958,7 +1990,7 @@ impl HarnessWorkspace {
 
     /// Whether this instance may act on run `run_id`: no other instance
     /// drives it (a run that is not loaded is loaded by the action).
-    fn factory_acts_here(&self, run_id: &str) -> bool {
+    pub(super) fn factory_acts_here(&self, run_id: &str) -> bool {
         !self.factory_run_elsewhere(run_id)
     }
 
@@ -2223,6 +2255,8 @@ impl HarnessWorkspace {
             .size_full()
             .min_h_0()
             .child(header)
+            // Near the top, so the owner sees it whatever the record shows.
+            .children(self.render_skill_card(pane, key, e, hx, cx))
             .children(self.render_mark_done_question(pane, key, e, hx, cx))
             .child(self.render_factory_graph(pane, key, e, bp, &geom, task_kind.as_ref(), hx, cx))
             .children(
@@ -2519,26 +2553,8 @@ impl HarnessWorkspace {
         };
         let mut controls = header_controls(&e.run, facts);
         controls.mark_done &= mark_done_offered(&e.run, items.len());
-        // Held for its verification skill: approve it as it is now, and
-        // the verify stage starts again.
-        if let Some(review) = e
-            .run
-            .skill_review
-            .as_ref()
-            .filter(|_| matches!(e.run.state, RunState::NeedsYou { .. }))
-        {
-            let id = run_id.clone();
-            let what = format!(
-                "Approve {} (as it is now, for this repository) and start verify again",
-                review.path.display()
-            );
-            out.push(
-                fv_button("factory-approve-skill", "Approve skill", true, true, hx)
-                    .tooltip(tip(what))
-                    .on_click(cx.listener(move |ws, _, window, cx| ws.factory_approve_skill(&id, window, cx)))
-                    .into_any_element(),
-            );
-        }
+        // Held for its verification skill: its card under the header has
+        // **Approve skill** (`render_skill_card`).
         if controls.nudge {
             let id = run_id.clone();
             out.push(
