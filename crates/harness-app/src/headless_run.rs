@@ -1,0 +1,187 @@
+//! Run a child process headlessly with a cancel flag, a deadline and bounded
+//! output. Shared by the review overview and the workflow chat.
+
+use std::io::{self, Read, Seek, Write};
+use std::process::{Command, ExitStatus, Stdio};
+use std::sync::{
+    Arc,
+    atomic::{AtomicBool, Ordering},
+};
+use std::time::{Duration, Instant};
+
+pub(crate) struct RunControl {
+    pub(crate) cancelled: Arc<AtomicBool>,
+    pub(crate) deadline: Instant,
+    /// The error text when `cancelled` is set.
+    pub(crate) cancelled_text: &'static str,
+}
+
+impl RunControl {
+    pub(crate) fn check(&self) -> Result<(), String> {
+        if self.cancelled.load(Ordering::Relaxed) {
+            return Err(self.cancelled_text.to_string());
+        }
+        if Instant::now() >= self.deadline {
+            return Err("The operation timed out.".to_string());
+        }
+        Ok(())
+    }
+
+    pub(crate) fn capture(
+        &self,
+        command: &mut Command,
+        input: Option<&[u8]>,
+        limit: usize,
+    ) -> Result<Capture, String> {
+        self.check()?;
+        let program = command.get_program().to_string_lossy().into_owned();
+        self.capture_process(command, input, limit)
+            .map_err(|err| format!("{program}: {err}"))?
+    }
+
+    fn capture_process(
+        &self,
+        command: &mut Command,
+        input: Option<&[u8]>,
+        limit: usize,
+    ) -> io::Result<Result<Capture, String>> {
+        // Stdin is a file we already sized. Stdout and stderr are pipes drained
+        // while the child runs: a temp file would grow without a limit until
+        // the child exited, and a pipe we stopped reading would stall it.
+        let stdin = match input {
+            Some(input) => {
+                let mut file = tempfile::tempfile()?;
+                file.write_all(input)?;
+                file.rewind()?;
+                Stdio::from(file)
+            }
+            None => Stdio::null(),
+        };
+        command
+            .stdin(stdin)
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped());
+        #[cfg(unix)]
+        {
+            use std::os::unix::process::CommandExt;
+            command.process_group(0);
+        }
+        let mut child = command.spawn()?;
+        let stdout = child
+            .stdout
+            .take()
+            .ok_or_else(|| io::Error::other("missing stdout"))?;
+        let stderr = child
+            .stderr
+            .take()
+            .ok_or_else(|| io::Error::other("missing stderr"))?;
+        let stdout_thread = std::thread::spawn(move || drain_bounded(stdout, limit));
+        let stderr_thread = std::thread::spawn(move || drain_bounded(stderr, 2048));
+        let status = loop {
+            match child.try_wait() {
+                Ok(Some(status)) => break Ok(Ok(status)),
+                Ok(None) => {}
+                Err(err) => {
+                    stop_child(&mut child);
+                    break Err(err);
+                }
+            }
+            if let Err(message) = self.check() {
+                stop_child(&mut child);
+                break Ok(Err(message));
+            }
+            std::thread::sleep(Duration::from_millis(25));
+        };
+        let (bytes, truncated) = stdout_thread.join().unwrap_or((Vec::new(), false));
+        let (stderr, _) = stderr_thread.join().unwrap_or((Vec::new(), false));
+        match status {
+            Err(err) => Err(err),
+            Ok(Err(message)) => Ok(Err(message)),
+            Ok(Ok(status)) => Ok(Ok(Capture {
+                status,
+                bytes,
+                stderr,
+                truncated,
+            })),
+        }
+    }
+}
+
+/// Read `reader` to EOF, keeping at most `limit` bytes. The rest is discarded
+/// so the writer's pipe does not fill.
+fn drain_bounded(mut reader: impl Read, limit: usize) -> (Vec<u8>, bool) {
+    let mut kept = Vec::new();
+    let mut buf = [0u8; 8192];
+    let mut truncated = false;
+    loop {
+        let n = match reader.read(&mut buf) {
+            Ok(0) => break,
+            Ok(n) => n,
+            Err(err) if err.kind() == io::ErrorKind::Interrupted => continue,
+            Err(_) => break,
+        };
+        let room = limit.saturating_sub(kept.len());
+        if n > room {
+            truncated = true;
+        }
+        kept.extend_from_slice(&buf[..n.min(room)]);
+    }
+    (kept, truncated)
+}
+
+fn stop_child(child: &mut std::process::Child) {
+    // Its whole tree, while the child is still there to find it by: on Unix
+    // the process group it leads, on Windows (`taskkill /T`) what a `.cmd`
+    // launcher started, which holds the output pipes the readers wait on.
+    os_compat::process::kill_tree(child.id());
+    let _ = child.kill();
+    let _ = child.wait();
+}
+
+pub(crate) struct Capture {
+    pub(crate) status: ExitStatus,
+    pub(crate) bytes: Vec<u8>,
+    pub(crate) stderr: Vec<u8>,
+    pub(crate) truncated: bool,
+}
+
+impl Capture {
+    pub(crate) fn checked(self, operation: &str, reject_truncated: bool) -> Result<Self, String> {
+        if !self.status.success() {
+            let detail = String::from_utf8_lossy(&self.stderr);
+            let detail = detail.trim();
+            if detail.is_empty() {
+                return Err(format!("{operation} failed ({}).", self.status));
+            }
+            return Err(format!("{operation} failed. {detail}"));
+        }
+        if reject_truncated && self.truncated {
+            return Err(format!("{operation} exceeded the output limit."));
+        }
+        Ok(self)
+    }
+
+    pub(crate) fn text(&self) -> std::borrow::Cow<'_, str> {
+        String::from_utf8_lossy(&self.bytes)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn capture_keeps_a_bounded_prefix_while_the_child_is_still_writing() {
+        let mut command = Command::new("sh");
+        command.args(["-c", "dd if=/dev/zero bs=1024 count=256 2>/dev/null"]);
+        let run = RunControl {
+            cancelled: Arc::new(AtomicBool::new(false)),
+            deadline: Instant::now() + Duration::from_secs(5),
+            cancelled_text: "Cancelled.",
+        };
+        let capture = run.capture(&mut command, None, 100).unwrap();
+        assert!(capture.truncated);
+        assert_eq!(capture.bytes.len(), 100);
+        assert!(capture.status.success());
+    }
+}
