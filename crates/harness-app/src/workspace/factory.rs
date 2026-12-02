@@ -3441,6 +3441,14 @@ pub(crate) fn prepare_item_unless_rebasing<R: worktrees::CommandRunner>(
 /// the job started). A Stop adds no attempt but ends the run; a Stop and
 /// Retry adds one, whose own sync_base waits for the abort
 /// ([`sync_waits_on_jobs`]).
+/// Whether a deliver stage's read, begun when `run` had `attempts`
+/// attempts, goes on to push, open or mark a PR: the same attempt still
+/// runs. Stop and Mark as done add no attempt but end the run, and then
+/// nothing more is pushed.
+pub(crate) fn deliver_goes_on(run: &Run, attempts: usize) -> bool {
+    run.attempts.len() == attempts && matches!(run.state, RunState::Running { .. })
+}
+
 pub(crate) fn kept_conflict_orphaned(run: &Run, outcome: Option<&str>, on_attempts: bool) -> bool {
     outcome == Some(::factory::CONFLICT) && !(on_attempts && matches!(run.state, RunState::Running { .. }))
 }
@@ -7696,7 +7704,13 @@ impl HarnessWorkspace {
                 })
                 .await;
             view.update_in(cx, |ws, window, cx| {
-                if ws.factory_on_attempts(&run_id, attempts) {
+                // Stopped or marked done meanwhile: nothing is pushed.
+                if ws
+                    .factory
+                    .runs
+                    .get(&run_id)
+                    .is_some_and(|l| deliver_goes_on(&l.run, attempts))
+                {
                     let (head, change) = match read {
                         Ok(read) => read,
                         Err(note) => return ws.fail_factory_run(&run_id, &note, window, cx),
@@ -14874,6 +14888,23 @@ mod tests {
         let mut run = run_at_sync_base(&bp);
         run.foreman_failed("the branch conflicts", "2");
         assert!(!may_leave_a_rebase(&bp, &run));
+    }
+
+    #[test]
+    fn a_deliver_read_does_not_go_on_once_the_run_ended() {
+        // The read began on the run's only attempt: it goes on while that
+        // attempt runs. Stop and Mark as done add no attempt, but end it.
+        let bp = Blueprint::builtin();
+        let (run, _) = Run::start("r1", "t1", "x", &bp, BTreeMap::new(), "1");
+        assert!(deliver_goes_on(&run, 1));
+        assert!(!deliver_goes_on(&run, 0), "a later attempt has its own read");
+        let mut marked = run.clone();
+        assert_eq!(marked.mark_done(&bp, "2"), Step::Finish);
+        assert_eq!(marked.attempts.len(), 1);
+        assert!(!deliver_goes_on(&marked, 1));
+        let mut stopped = run.clone();
+        stopped.stop(&bp, "2");
+        assert!(!deliver_goes_on(&stopped, 1));
     }
 
     #[test]
