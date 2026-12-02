@@ -1194,6 +1194,9 @@ impl HarnessWorkspace {
                 self.factory_wanted = Some(id);
             }
         }
+        // A task the other build ended loses its Factory tab's run pane; a
+        // live task pane whose run this read lists first gets the tab.
+        self.ensure_factory_tabs(cx);
         self.sync_factory_view(None, cx);
         cx.notify();
         if let Some(generation) = rerun {

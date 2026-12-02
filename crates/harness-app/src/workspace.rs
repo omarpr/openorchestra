@@ -153,6 +153,11 @@ enum TabContent {
     /// An in-app web page. The pane owns the URL and title; the tab's
     /// `title` mirrors its label (`BrowserPane::label`) for the strip.
     Browser(Entity<crate::browser_pane::BrowserPane>),
+    /// A factory task's run, shown in place: a marker, like `Diff`. The run
+    /// pane it draws lives on the workspace (`task_run_panes`, by task id).
+    /// Pinned first in the strip and never saved: it is derived from the
+    /// task having a run (see `HarnessWorkspace::ensure_factory_tab`).
+    Factory,
 }
 
 #[derive(Default)]
@@ -357,6 +362,9 @@ impl Tab {
     /// tab's URL and title from its pane.
     fn kind_tag(&self, cx: &App) -> Option<crate::panes_state::TabRecordKind> {
         use crate::panes_state::TabRecordKind as K;
+        if !self.persisted() {
+            return None;
+        }
         Some(match &self.content {
             TabContent::Browser(pane) => {
                 let pane = pane.read(cx);
@@ -365,7 +373,8 @@ impl Tab {
                     title: pane.title().map(str::to_string),
                 }
             }
-            TabContent::File { .. } => return None,
+            // Turned away by `persisted` above; listed for the match.
+            TabContent::File { .. } | TabContent::Factory => return None,
             TabContent::ReviewOverview(overview) => K::ReviewOverview(overview.last_report.clone()),
             TabContent::Chat(_) => K::Chat,
             TabContent::Diff => K::Diff,
@@ -375,6 +384,18 @@ impl Tab {
                 None => K::Shell,
             },
         })
+    }
+
+    /// Whether `save_panes` records this tab. File tabs belong to zed's
+    /// service workspace; the Factory tab is derived from the task's run, so
+    /// panes.json never holds a kind older builds sharing it can't read.
+    fn persisted(&self) -> bool {
+        !matches!(self.content, TabContent::File { .. } | TabContent::Factory)
+    }
+
+    /// The pinned Factory tab: first in its strip, never closed or dragged.
+    pub(crate) fn pinned(&self) -> bool {
+        matches!(self.content, TabContent::Factory)
     }
 
     /// This tab as `save_panes` records it; `None` for tabs never saved.
@@ -657,6 +678,61 @@ impl PaneSet {
                 .map_or(0, |tab| tab.id);
         }
     }
+
+    fn has_factory_tab(&self) -> bool {
+        self.tabs.iter().any(Tab::pinned)
+    }
+
+    /// Put a Factory tab with id `id` first, unless the set has one. It
+    /// becomes active only when `activate` says so or the set shows no tab;
+    /// otherwise the tab on screen (a restored one, say) stays. Returns
+    /// whether it added one.
+    fn add_factory_tab(&mut self, id: u64, activate: bool) -> bool {
+        if self.has_factory_tab() {
+            return false;
+        }
+        if activate || self.active_tab().is_none() {
+            self.active = id;
+        }
+        self.tabs.insert(
+            0,
+            Tab {
+                agent: None,
+                id,
+                title: "Factory".to_string(),
+                content: TabContent::Factory,
+            },
+        );
+        true
+    }
+
+    /// The order after dropping tab `dragged` onto tab `onto` (`dragged`
+    /// takes `onto`'s place), with the pinned tabs left first: a pinned tab
+    /// doesn't move, and nothing lands before one.
+    fn dropped_order(&self, dragged: u64, onto: u64) -> Vec<u64> {
+        let ids: Vec<u64> = self.tabs.iter().map(|t| t.id).collect();
+        if self.tabs.iter().any(|t| t.id == dragged && t.pinned()) {
+            return ids;
+        }
+        let mut order = reordered(&ids, dragged, onto);
+        if let Some(at) = order.iter().position(|i| *i == dragged) {
+            let to = clamp_drop_index(self, at);
+            let id = order.remove(at);
+            order.insert(to, id);
+        }
+        order
+    }
+}
+
+/// How many pinned tabs lead `pane`'s strip: 1 with a Factory tab, else 0.
+fn pinned_count(pane: &PaneSet) -> usize {
+    pane.tabs.iter().take_while(|t| t.pinned()).count()
+}
+
+/// Index `to` for a tab moved or inserted into `pane`, kept after its pinned
+/// tabs.
+fn clamp_drop_index(pane: &PaneSet, to: usize) -> usize {
+    to.max(pinned_count(pane))
 }
 
 /// How many worktree pane sets stay live at once.

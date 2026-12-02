@@ -114,6 +114,18 @@ impl HarnessWorkspace {
                 TabContent::ReviewOverview(overview) => {
                     self.render_review_overview(overview, hx, cx)
                 }
+                // The task's run goes here (the run pane in
+                // `task_run_panes`); for now, a placeholder.
+                TabContent::Factory => div()
+                    .flex()
+                    .flex_1()
+                    .size_full()
+                    .items_center()
+                    .justify_center()
+                    .text_xs()
+                    .text_color(hx.tx2)
+                    .child("This task's factory run shows here.")
+                    .into_any_element(),
             },
             None => div().into_any_element(),
         };
@@ -491,10 +503,21 @@ impl HarnessWorkspace {
                     .into_any_element();
                 (icon, tab_label(tab))
             }
+            // The sidebar's Factories mark, drawn like the overview's.
+            (TabContent::Factory, _) => {
+                let icon = svg()
+                    .path("icons/oo/factory.svg")
+                    .size(px(14.0))
+                    .text_color(if active { hx.accent } else { hx.tx2 })
+                    .into_any_element();
+                (icon, tab_label(tab))
+            }
         }
     }
 
-    /// One tab button, with a close affordance.
+    /// One tab button, with a close affordance. The pinned Factory tab has
+    /// none, and can't be dragged; a tab dropped on it lands after it
+    /// ([`Self::move_tab`]).
     pub(crate) fn render_tab(
         &self,
         hx: &HarnessTheme,
@@ -523,6 +546,7 @@ impl HarnessWorkspace {
         let drag_key = key.clone();
         let drop_key = key;
         let onto = tab.id;
+        let pinned = tab.pinned();
         let (icon, label) = self.tab_face(hx, tab, active);
         let ghost_label = label.clone();
         let ghost_theme = hx.clone();
@@ -592,10 +616,12 @@ impl HarnessWorkspace {
             // The ghost that follows the cursor. gpui wants a real view here, so
             // it is a one-off entity rendering this tab's own label — a generic
             // rectangle would not say which tab is moving.
-            .on_drag(DraggedTab { key: drag_key, id }, move |_, _, _, cx| {
-                let label = ghost_label.clone();
-                let hx = ghost_theme.clone();
-                cx.new(|_| DragGhost { label, hx })
+            .when(!pinned, |d| {
+                d.on_drag(DraggedTab { key: drag_key, id }, move |_, _, _, cx| {
+                    let label = ghost_label.clone();
+                    let hx = ghost_theme.clone();
+                    cx.new(|_| DragGhost { label, hx })
+                })
             })
             .drag_over::<DraggedTab>(move |d, _, _, _| d.bg(hover_bg))
             .on_drop(cx.listener(move |ws, dragged: &DraggedTab, _, cx| {
@@ -619,7 +645,7 @@ impl HarnessWorkspace {
                 )
             })
             .child(label)
-            .child(
+            .when(!pinned, |d| d.child(
                 div()
                     .id(("tab-close", tab.id as usize))
                     .px_1()
@@ -640,7 +666,7 @@ impl HarnessWorkspace {
                         // Otherwise the click also selects the tab being closed.
                         cx.stop_propagation();
                     })),
-            )
+            ))
     }
 
     /// The single `+` that opens the new-tab menu (§3.4).

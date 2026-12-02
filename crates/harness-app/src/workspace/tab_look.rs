@@ -133,6 +133,7 @@ pub(crate) fn tab_label(tab: &Tab) -> String {
         (TabContent::Editor(_), _) => "Editor".to_string(),
         (TabContent::Diff, _) => "Diff".to_string(),
         (TabContent::Chat(_), _) => "pi chat".to_string(),
+        (TabContent::Factory, _) => "Factory".to_string(),
         (TabContent::File { .. }, _)
         | (TabContent::ReviewOverview(_), _)
         | (TabContent::Browser(_), _) => tab.title.clone(),
@@ -250,6 +251,22 @@ mod tests {
         assert_eq!(kind_look(LookKind::Editor).color, rgb(0x3d8bfd));
         assert_eq!(kind_look(LookKind::Diff).color, rgb(0xe06c9f));
         assert_eq!(kind_look(LookKind::Browser).color, rgb(0x61afef));
+    }
+
+    #[test]
+    fn factory_tab_not_in_menu() {
+        // Every gate open: the ＋ menu opens no Factory tab (it is pinned
+        // and derived from the task's run; `TabKind` has no Factory).
+        let e = tab_menu_entries(&Prefs::default(), true, true);
+        assert!(!e.is_empty());
+        assert!(e.iter().all(|m| !format!("{m:?}").contains("Factory")), "{e:?}");
+        let factory = Tab {
+            agent: None,
+            id: 1,
+            title: String::new(),
+            content: TabContent::Factory,
+        };
+        assert_eq!(tab_label(&factory), "Factory");
     }
 
     #[test]

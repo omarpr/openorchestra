@@ -274,6 +274,11 @@ impl HarnessWorkspace {
         self.pane_clock = self.pane_clock.wrapping_add(1);
         if let Some(existing) = self.panes.get_mut(&r.key) {
             existing.last_used = self.pane_clock;
+            // A set built some other way (file tabs only, say) gets its
+            // Factory tab too.
+            if let Some(tid) = &r.task_id {
+                self.ensure_factory_tab(tid, cx);
+            }
             return false;
         }
 
@@ -287,6 +292,12 @@ impl HarnessWorkspace {
             log::warn!("could not create coordinator dir {}: {e}", r.path.display());
         }
 
+        // Read before the restore: whether the set was saved on a tab.
+        let saved_active = self
+            .panes_state
+            .worktrees
+            .get(&r.key)
+            .and_then(|w| w.active);
         let restored = self.restore_tabs(&r.key, window, cx);
         if !restored {
             // A multi-project task opens on its coordinator agent, so
@@ -295,6 +306,19 @@ impl HarnessWorkspace {
             match r.agent_kind.clone().filter(|_| is_coordinator) {
                 Some(kind) => self.open_tab(TabKind::Agent(kind), window, cx),
                 None => self.open_tab(TabKind::Shell, window, cx),
+            }
+        }
+        // A task with a factory run shows it first, in its Factory tab
+        // (never saved, so it is added here each time). The restored active
+        // tab stays; a set opened afresh, or saved while on the Factory tab
+        // (saved with no active tab), shows the Factory tab.
+        if let Some(tid) = &r.task_id {
+            self.ensure_factory_tab(tid, cx);
+            if tabs::factory_tab_first_shown(restored, saved_active) {
+                // `open_tab` focused the shell it opened, now hidden.
+                self.activate_factory_tab(&r.key, window, cx);
+                // The restore saved the tab it chose; save this choice instead.
+                self.save_panes(cx);
             }
         }
         true

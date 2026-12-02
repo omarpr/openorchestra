@@ -417,6 +417,7 @@ impl HarnessWorkspace {
     }
 
     /// Move a tab within its own pane set, then persist the new order.
+    /// The pinned Factory tab stays first ([`PaneSet::dropped_order`]).
     ///
     /// Sorts the existing tabs rather than rebuilding them, so the live
     /// entities — a pty and the process on the other end of it — travel with
@@ -426,7 +427,7 @@ impl HarnessWorkspace {
             return;
         };
         let ids: Vec<u64> = pane.tabs.iter().map(|t| t.id).collect();
-        let order = reordered(&ids, dragged, onto);
+        let order = pane.dropped_order(dragged, onto);
         if order == ids {
             return;
         }
@@ -439,6 +440,7 @@ impl HarnessWorkspace {
     /// process, a chat's `pi --mode rpc` sidecar, or a service-Workspace item.
     /// Close a tab from the UI. Closing a task pane's agent tab stops one of
     /// the task's agents, so it asks first; everything else closes directly.
+    /// The pinned Factory tab never closes (its ×-less face, ⌘W).
     pub(crate) fn request_close_tab(
         &mut self,
         id: u64,
@@ -446,6 +448,9 @@ impl HarnessWorkspace {
         cx: &mut Context<Self>,
     ) {
         let Some(r) = self.resolve() else { return };
+        if self.panes.get(&r.key).is_some_and(|p| closes_pinned(p, id)) {
+            return;
+        }
         let agent_label = self
             .panes
             .get(&r.key)
@@ -491,6 +496,9 @@ impl HarnessWorkspace {
         self.tab_context_menu = None;
         let Some(r) = self.resolve() else { return };
         let key = r.key.clone();
+        if self.panes.get(&key).is_some_and(|p| closes_pinned(p, id)) {
+            return;
+        }
         let file_item = self.panes.get(&key).and_then(|p| {
             p.tabs
                 .iter()
@@ -575,7 +583,8 @@ impl HarnessWorkspace {
         // closed on purpose: a task needs every agent, so a closed one shows
         // STOPPED with a Restart like one lost to a computer restart.
         pane.remove_tab_at(ix);
-        // A worktree with no tabs is a dead end; give it a shell back.
+        // A worktree with no tabs is a dead end; give it a shell back. One
+        // left with its Factory tab shows that instead.
         if pane.tabs.is_empty() {
             self.open_tab(TabKind::Shell, window, cx); // saves panes itself
             return;
@@ -1152,7 +1161,7 @@ impl HarnessWorkspace {
                 TabContent::Chat(c) => c.read(cx).focus_handle(cx),
                 TabContent::Browser(page) => page.read(cx).activate_focus(cx),
                 TabContent::Diff => self.diff_surface_focus.clone(),
-                TabContent::ReviewOverview(_) => self.focus_handle.clone(),
+                TabContent::ReviewOverview(_) | TabContent::Factory => self.focus_handle.clone(),
                 TabContent::Editor(ws) => {
                     if ws.read(cx).active_item(cx).is_some() {
                         ws.read(cx).focus_handle(cx)
@@ -1221,11 +1230,7 @@ impl HarnessWorkspace {
             .iter()
             .map(|(key, pane)| {
                 let tabs: Vec<TabRecord> = pane.tabs.iter().filter_map(|t| t.record(cx)).collect();
-                let active = tabs
-                    .iter()
-                    .find(|t| t.id == pane.active)
-                    .map(|t| t.id)
-                    .or_else(|| tabs.first().map(|t| t.id));
+                let active = saved_active(pane, &tabs);
                 // A live agent tab names the pane's agent; with none (it came
                 // back as a shell after a restart) keep the kind on record so
                 // the pane can still show STOPPED and be restarted.
@@ -1519,6 +1524,106 @@ impl HarnessWorkspace {
         }
     }
 
+    /// Give every live pane set of `task_id` its pinned Factory tab, first,
+    /// when the task has a factory run ([`Self::task_has_factory_run`]),
+    /// and the task its run pane (`task_run_panes`). A set that already has
+    /// the tab keeps it; the active tab stays (a set showing none shows the
+    /// new tab). Sets that are not live are left alone: a bare set would stop
+    /// `make_pane_live` restoring the saved tabs, so the tab comes when the
+    /// set is built. The tab is never saved, so this is how it comes back.
+    pub(crate) fn ensure_factory_tab(&mut self, task_id: &str, cx: &mut Context<Self>) {
+        let owned = |key: &str| pane_owner(key) == PaneOwner::Task(task_id);
+        let missing: Vec<String> = self
+            .panes
+            .iter()
+            .filter(|(key, pane)| owned(key) && !pane.has_factory_tab())
+            .map(|(key, _)| key.clone())
+            .collect();
+        // Nothing to add (asked on every select): skip the run lookup, which
+        // may read the task's run files.
+        let has_tab = self
+            .panes
+            .iter()
+            .any(|(key, pane)| owned(key) && pane.has_factory_tab());
+        if missing.is_empty() && (!has_tab || self.task_run_panes.contains_key(task_id)) {
+            return;
+        }
+        if !self.task_has_factory_run(task_id) {
+            return;
+        }
+        for key in &missing {
+            let id = self.next_tab_id();
+            if let Some(pane) = self.panes.get_mut(key) {
+                pane.add_factory_tab(id, false);
+            }
+        }
+        if self
+            .panes
+            .iter()
+            .any(|(key, pane)| owned(key) && pane.has_factory_tab())
+        {
+            self.task_run_panes
+                .entry(task_id.to_string())
+                .or_insert_with(ui::factory_view::RunPane::new);
+        }
+        if !missing.is_empty() {
+            cx.notify();
+        }
+    }
+
+    /// Whether task `task_id` has a factory run to show in a Factory tab:
+    /// one on the board, or one this session has loaded (a run just
+    /// started is loaded before the board lists it), else one in the task's
+    /// run files. The last answers before the first board load lands: at
+    /// startup panes are restored before it, and only resumable runs are
+    /// loaded, so a task whose run is Completed would get its tab late,
+    /// after the restore chose another tab. See [`has_factory_run`].
+    pub(crate) fn task_has_factory_run(&self, task_id: &str) -> bool {
+        let task = self.task_store.get(task_id);
+        has_factory_run(
+            task,
+            &self.factory_board,
+            self.factory_newest_run_id(task_id).is_some(),
+            || task.is_some_and(|t| factory_runs_on_disk(&self.data_dir.join("tasks"), t)),
+        )
+    }
+
+    /// Ensure the Factory tab ([`Self::ensure_factory_tab`]) for each task
+    /// with a live pane set that lacks one while the task has a run: after
+    /// a board load, which may list a run another instance started. First
+    /// drops the run panes of tasks gone or archived (the other build may
+    /// have ended them).
+    pub(crate) fn ensure_factory_tabs(&mut self, cx: &mut Context<Self>) {
+        retain_task_run_panes(&mut self.task_run_panes, self.task_store.tasks());
+        let wanted = factory_tab_wanted(&self.panes, |task_id| self.task_has_factory_run(task_id));
+        for task_id in wanted {
+            self.ensure_factory_tab(&task_id, cx);
+        }
+    }
+
+    /// Make pane set `key`'s Factory tab its active tab, focused when the
+    /// set is the one on screen. Nothing happens for a set without one.
+    pub(crate) fn activate_factory_tab(
+        &mut self,
+        key: &str,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(pane) = self.panes.get_mut(key) else {
+            return;
+        };
+        let Some(id) = pane.tabs.iter().find(|t| t.pinned()).map(|t| t.id) else {
+            return;
+        };
+        pane.active = id;
+        if self.resolve().is_some_and(|r| r.key == key) {
+            // Off a tab that may be a browser page, onto the run.
+            self.sync_browser_views(window, cx);
+            self.focus_active_pane(window, cx);
+        }
+        cx.notify();
+    }
+
     fn attach_tab(&mut self, key: &str, tab: Tab) {
         self.attach_tab_with(key, tab, true);
     }
@@ -1565,6 +1670,88 @@ fn restored_active(
         })
         .filter(|a| tabs.contains(a))
         .or_else(|| agents.iter().copied().min())
+}
+
+/// Whether `task` has a factory run for its Factory tab: one listed on
+/// `board`, or one this session has `loaded`, else one `on_disk` finds
+/// (asked last: it reads files). A task that is gone or archived has none:
+/// its run pane is dropped ([`retain_task_run_panes`]).
+fn has_factory_run(
+    task: Option<&worktrees::Task>,
+    board: &[super::factory_board::BoardEntry],
+    loaded: bool,
+    on_disk: impl FnOnce() -> bool,
+) -> bool {
+    let Some(task) = task.filter(|t| !t.archived) else {
+        return false;
+    };
+    loaded || board.iter().any(|e| e.task_id == task.id) || on_disk()
+}
+
+/// Whether `task`'s run folder under `tasks_root` holds a run the board
+/// would list: the board's own per-task read ([`::factory::load_runs`]),
+/// for this one task's runs only. A task the board doesn't list (more than
+/// one project) has none.
+fn factory_runs_on_disk(tasks_root: &Path, task: &worktrees::Task) -> bool {
+    super::factory_board::on_board(task)
+        && !::factory::load_runs(&::factory::runs_dir(tasks_root, &task.slug)).is_empty()
+}
+
+/// Whether a pane set just built shows its Factory tab rather than the tab
+/// the build chose: when nothing was restored (it opened afresh on a
+/// Shell), or the set was saved with no active tab, as it is while on its
+/// Factory tab ([`saved_active`]).
+pub(super) fn factory_tab_first_shown(restored: bool, saved_active: Option<u64>) -> bool {
+    !restored || saved_active.is_none()
+}
+
+/// The tasks, each once and in key order, with a live pane set in `panes`
+/// that lacks its Factory tab while `has_run` says the task has a run.
+fn factory_tab_wanted(
+    panes: &HashMap<String, PaneSet>,
+    has_run: impl Fn(&str) -> bool,
+) -> Vec<String> {
+    let mut wanted: Vec<String> = panes
+        .iter()
+        .filter(|(_, pane)| !pane.has_factory_tab())
+        .filter_map(|(key, _)| match pane_owner(key) {
+            PaneOwner::Task(task_id) if has_run(task_id) => Some(task_id.to_string()),
+            _ => None,
+        })
+        .collect();
+    wanted.sort();
+    wanted.dedup();
+    wanted
+}
+
+/// Drop the run panes of task Factory tabs whose task is gone from `tasks`
+/// or archived.
+fn retain_task_run_panes(
+    run_panes: &mut HashMap<String, ui::factory_view::RunPane>,
+    tasks: &[worktrees::Task],
+) {
+    run_panes.retain(|task_id, _| tasks.iter().any(|t| &t.id == task_id && !t.archived));
+}
+
+/// The active tab `save_panes` records for `pane`, whose saved tabs are
+/// `saved`: its active tab, else the first saved. `None` while the pinned
+/// Factory tab is active: it is never saved, and a pane restored with no
+/// active tab shows it again (`make_pane_live`).
+fn saved_active(pane: &PaneSet, saved: &[crate::panes_state::TabRecord]) -> Option<u64> {
+    if pane.active_tab().is_some_and(Tab::pinned) {
+        return None;
+    }
+    saved
+        .iter()
+        .find(|t| t.id == pane.active)
+        .map(|t| t.id)
+        .or_else(|| saved.first().map(|t| t.id))
+}
+
+/// Whether closing tab `id` of `pane` would close a pinned tab, which never
+/// closes.
+fn closes_pinned(pane: &PaneSet, id: u64) -> bool {
+    pane.tabs.iter().any(|t| t.id == id && t.pinned())
 }
 
 /// Whether a tab opened into `pane` becomes its active tab: when the opener
@@ -1955,5 +2142,254 @@ mod tests {
         let signal = saved_tab_signal(root, 7, AgentKind::Pi).unwrap();
         assert_eq!(signal.kind, AgentKind::Pi);
         assert_eq!(signal.reason, agent_runtime::WaitReason::TurnComplete);
+    }
+
+    fn tab(id: u64, content: TabContent) -> Tab {
+        Tab {
+            id,
+            title: String::new(),
+            content,
+            agent: None,
+        }
+    }
+
+    /// A pane set of `ids` (Diff tabs, standing in for any kind) with
+    /// `active`.
+    fn pane_of(ids: &[u64], active: u64) -> PaneSet {
+        PaneSet {
+            tabs: ids.iter().map(|&id| tab(id, TabContent::Diff)).collect(),
+            active,
+            last_used: 0,
+        }
+    }
+
+    fn ids(pane: &PaneSet) -> Vec<u64> {
+        pane.tabs.iter().map(|t| t.id).collect()
+    }
+
+    /// A board entry for a run of task `task_id`.
+    fn listed(task_id: &str) -> crate::workspace::factory_board::BoardEntry {
+        let mut run = crate::workspace::factory_board::tests::run(
+            "run-1",
+            "1",
+            ::factory::RunState::Completed,
+        );
+        run.task_id = task_id.into();
+        crate::workspace::factory_board::BoardEntry {
+            run,
+            task_id: task_id.into(),
+            task_name: "T".into(),
+            task_slug: task_id.into(),
+            repo: "r".into(),
+            newest: true,
+            archived: false,
+            workflow: crate::workspace::factory_board::EntryWorkflow::Missing,
+            kept_prompts: HashSet::new(),
+            brief_files: HashMap::new(),
+            verify_words: Vec::new(),
+        }
+    }
+
+    #[test]
+    fn ensure_factory_tab_keeps_restored_active() {
+        // Restored: shell 5 and agent 8, the agent active.
+        let mut pane = pane_of(&[5, 8], 8);
+        assert!(pane.add_factory_tab(20, false));
+        assert_eq!(ids(&pane), [20, 5, 8], "first in the strip");
+        assert!(pane.tabs[0].pinned());
+        assert_eq!(pane.active, 8, "the restored active tab stays");
+        // Already there: nothing added, nothing moved.
+        assert!(!pane.add_factory_tab(21, true));
+        assert_eq!((ids(&pane), pane.active), (vec![20, 5, 8], 8));
+        // Opened afresh (asked), or a set showing no tab: the Factory tab shows.
+        let mut fresh = pane_of(&[5], 5);
+        fresh.add_factory_tab(20, true);
+        assert_eq!(fresh.active, 20);
+        let mut blank = pane_of(&[5], 0);
+        blank.add_factory_tab(20, false);
+        assert_eq!(blank.active, 20);
+    }
+
+    #[test]
+    fn move_tab_never_passes_the_factory_tab() {
+        let mut pane = pane_of(&[2, 3, 4], 3);
+        pane.add_factory_tab(1, false);
+        assert_eq!(pinned_count(&pane), 1);
+        assert_eq!(pinned_count(&pane_of(&[2, 3], 2)), 0);
+        // Dropped on the Factory tab: lands just after it.
+        assert_eq!(pane.dropped_order(4, 1), [1, 4, 2, 3]);
+        assert_eq!(pane.dropped_order(2, 1), [1, 2, 3, 4]);
+        // The Factory tab itself doesn't move.
+        assert_eq!(pane.dropped_order(1, 4), [1, 2, 3, 4]);
+        // Other moves are as before.
+        assert_eq!(pane.dropped_order(4, 2), [1, 4, 2, 3]);
+        assert_eq!(pane.dropped_order(2, 4), [1, 3, 4, 2]);
+        // An insert (a preview's freed slot) is kept after it too.
+        assert_eq!(clamp_drop_index(&pane, 0), 1);
+        assert_eq!(clamp_drop_index(&pane, 3), 3);
+        assert_eq!(clamp_drop_index(&pane_of(&[2], 2), 0), 0);
+    }
+
+    #[test]
+    fn closing_the_last_other_tab_leaves_factory() {
+        let mut pane = pane_of(&[5], 5);
+        pane.add_factory_tab(1, false);
+        pane.remove_tab_at(1);
+        // `close_tab` gives a shell back only to a set with no tabs: this
+        // one shows its Factory tab.
+        assert_eq!(ids(&pane), [1]);
+        assert!(!pane.tabs.is_empty());
+        assert_eq!(pane.active, 1);
+    }
+
+    #[test]
+    fn factory_tab_not_closable() {
+        let mut pane = pane_of(&[5], 5);
+        pane.add_factory_tab(1, false);
+        // The × and ⌘W (`request_close_tab`) and `close_tab` all refuse it.
+        assert!(closes_pinned(&pane, 1));
+        assert!(!closes_pinned(&pane, 5));
+        assert!(!closes_pinned(&pane, 99));
+        assert!(pane.tabs[0].pinned() && !pane.tabs[1].pinned());
+    }
+
+    #[test]
+    fn factory_tab_not_persisted() {
+        // `kind_tag` (and so `record`) gives `None` for an unsaved tab.
+        assert!(!tab(1, TabContent::Factory).persisted());
+        assert!(!tab(2, TabContent::File { item_id: gpui::EntityId::from(1u64), preview: false }).persisted());
+        assert!(tab(3, TabContent::Diff).persisted());
+    }
+
+    #[test]
+    fn a_pane_on_its_factory_tab_is_saved_with_no_active_tab() {
+        let records = |ids: &[u64]| -> Vec<crate::panes_state::TabRecord> {
+            ids.iter()
+                .map(|&id| crate::panes_state::TabRecord {
+                    id,
+                    kind: crate::panes_state::TabRecordKind::Shell,
+                    title: String::new(),
+                })
+                .collect()
+        };
+        let mut pane = pane_of(&[5, 8], 8);
+        pane.add_factory_tab(1, false);
+        // On a saved tab: that one.
+        assert_eq!(saved_active(&pane, &records(&[5, 8])), Some(8));
+        // On the Factory tab: none, so the restore shows it again (not the
+        // first saved tab).
+        pane.active = 1;
+        assert_eq!(saved_active(&pane, &records(&[5, 8])), None);
+        // A set with no Factory tab and an unsaved active tab: the first, as before.
+        assert_eq!(saved_active(&pane_of(&[5, 9], 9), &records(&[5])), Some(5));
+    }
+
+    #[test]
+    fn restart_on_a_completed_run_restores_onto_the_factory_tab() {
+        use crate::workspace::factory_board::tests::{run, task, write_run};
+        // Restart: the board hasn't loaded and a Completed run isn't loaded
+        // (only resumable ones are), but its run file is there.
+        let root = tempfile::tempdir().unwrap();
+        let t = task("t", 1, false);
+        assert!(!factory_runs_on_disk(root.path(), &t), "no runs yet");
+        write_run(root.path(), "t", &run("r1", "1", ::factory::RunState::Completed));
+        let on_disk = || factory_runs_on_disk(root.path(), &t);
+        assert!(has_factory_run(Some(&t), &[], false, on_disk));
+        // A task of two projects is never on the board.
+        let two = task("t", 2, false);
+        assert!(!factory_runs_on_disk(root.path(), &two));
+        // The set was saved on its Factory tab: no active tab. The restore
+        // falls back to the oldest agent...
+        let saved_active = None;
+        let mut pane = pane_of(&[5, 8], 0);
+        pane.active = restored_active(saved_active, &[], &[5, 8], &[8]).unwrap();
+        assert_eq!(pane.active, 8);
+        // ...then `make_pane_live` adds the tab (there is a run) and shows it.
+        pane.add_factory_tab(20, false);
+        assert!(factory_tab_first_shown(true, saved_active));
+        pane.active = 20;
+        assert_eq!(saved_active_of(&pane), None, "saved on it again");
+        // Saved on another tab: that one stays.
+        assert!(!factory_tab_first_shown(true, Some(8)));
+    }
+
+    #[test]
+    fn first_open_of_a_factory_tasks_pane_shows_the_factory_tab() {
+        // Nothing restored: `make_pane_live` opened a Shell (active), then
+        // the Factory tab first, shown whatever was saved.
+        let mut pane = pane_of(&[5], 5);
+        pane.add_factory_tab(20, false);
+        assert_eq!(pane.active, 5, "adding alone keeps the Shell");
+        assert!(factory_tab_first_shown(false, None));
+        assert!(factory_tab_first_shown(false, Some(5)));
+    }
+
+    /// The active tab `save_panes` would record for `pane` (every tab but
+    /// the pinned one saved).
+    fn saved_active_of(pane: &PaneSet) -> Option<u64> {
+        let records: Vec<crate::panes_state::TabRecord> = pane
+            .tabs
+            .iter()
+            .filter(|t| t.persisted())
+            .map(|t| crate::panes_state::TabRecord {
+                id: t.id,
+                kind: crate::panes_state::TabRecordKind::Shell,
+                title: String::new(),
+            })
+            .collect();
+        saved_active(pane, &records)
+    }
+
+    #[test]
+    fn factory_tab_gone_with_its_task() {
+        use crate::workspace::factory_board::tests::task;
+        let mut run_panes: HashMap<String, ui::factory_view::RunPane> = ["live", "archived", "deleted"]
+            .into_iter()
+            .map(|id| (id.to_string(), ui::factory_view::RunPane::new()))
+            .collect();
+        let tasks = [task("live", 1, false), task("archived", 1, true)];
+        retain_task_run_panes(&mut run_panes, &tasks);
+        assert_eq!(run_panes.keys().collect::<Vec<_>>(), ["live"]);
+        // And it gets no tab again.
+        assert!(!has_factory_run(Some(&tasks[1]), &[listed("archived")], true, || true));
+        assert!(!has_factory_run(None, &[listed("deleted")], true, || true));
+    }
+
+    #[test]
+    fn no_factory_tab_without_a_run() {
+        use crate::workspace::factory_board::tests::task;
+        let t = task("t", 1, false);
+        assert!(!has_factory_run(Some(&t), &[], false, || false));
+        assert!(!has_factory_run(Some(&t), &[listed("other")], false, || false));
+        // Listed on the board, or loaded here (a run just started).
+        assert!(has_factory_run(Some(&t), &[listed("t")], false, || false));
+        assert!(has_factory_run(Some(&t), &[], true, || false));
+        // Or in its run files, before the board has loaded.
+        assert!(has_factory_run(Some(&t), &[], false, || true));
+        // A live pane set of a task with no run is not given the tab.
+        let panes = HashMap::from([(a2a_broker::task_member_pane_key("t", "repo/t"), pane_of(&[5], 5))]);
+        assert!(factory_tab_wanted(&panes, |_| false).is_empty());
+    }
+
+    #[test]
+    fn factory_tab_added_when_a_refresh_lists_a_run_for_an_open_task() {
+        use crate::workspace::factory_board::tests::task;
+        let tasks = [task("t", 1, false), task("u", 1, false), task("w", 1, false)];
+        let t_key = a2a_broker::task_member_pane_key("t", "repo/t");
+        let mut panes = HashMap::from([
+            (t_key.clone(), pane_of(&[5], 5)),
+            // `u` has a run but no pane: nothing (its tab comes when the set
+            // is built). `w`'s pane is live but it has no run.
+            (a2a_broker::task_member_pane_key("w", "repo/w"), pane_of(&[6], 6)),
+            ("main:repo".to_string(), pane_of(&[7], 7)),
+        ]);
+        // The read lists a run another instance started for `t` (and `u`).
+        let board = [listed("t"), listed("u")];
+        let has_run = |id: &str| has_factory_run(tasks.iter().find(|t| t.id == id), &board, false, || false);
+        assert_eq!(factory_tab_wanted(&panes, has_run), ["t"]);
+        // Ensured, the next refresh asks for nothing.
+        panes.get_mut(&t_key).unwrap().add_factory_tab(20, false);
+        assert!(factory_tab_wanted(&panes, has_run).is_empty());
+        assert_eq!(panes[&t_key].active, 5);
     }
 }

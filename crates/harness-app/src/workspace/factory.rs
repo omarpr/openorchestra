@@ -5405,6 +5405,12 @@ impl HarnessWorkspace {
                 skills: None,
             },
         );
+        // The task's live pane set shows the run in its Factory tab. New
+        // Task (the only caller) has just selected the new task, so its set
+        // is live on a Shell: it opens on the run instead.
+        self.ensure_factory_tab(&task.id, cx);
+        let member_key = a2a_broker::task_member_pane_key(&task.id, &member.worktree_id);
+        self.activate_factory_tab(&member_key, window, cx);
         // New Task starts on this workflow next time.
         self.prefs.factory_workflow = Some(workflow.to_string());
         self.save_prefs(cx);
