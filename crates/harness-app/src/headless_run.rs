@@ -92,29 +92,31 @@ impl RunControl {
             }
             std::thread::sleep(Duration::from_millis(25));
         };
+        // On an error, a timeout or Stop the readers are not joined: a
+        // process that left the child's group can still hold the pipes, and
+        // the readers end on their own when it lets go.
+        let status = match status {
+            Err(err) => return Err(err),
+            Ok(Err(message)) => return Ok(Err(message)),
+            Ok(Ok(status)) => status,
+        };
         // The child is gone, but a process it started can still hold its
         // pipes: the deadline and Stop still apply while the readers finish.
-        if let Ok(Ok(_)) = status {
-            while !(stdout_thread.is_finished() && stderr_thread.is_finished()) {
-                if let Err(message) = self.check() {
-                    os_compat::process::kill_tree(child.id());
-                    return Ok(Err(message));
-                }
-                std::thread::sleep(Duration::from_millis(25));
+        while !(stdout_thread.is_finished() && stderr_thread.is_finished()) {
+            if let Err(message) = self.check() {
+                os_compat::process::kill_tree(child.id());
+                return Ok(Err(message));
             }
+            std::thread::sleep(Duration::from_millis(25));
         }
         let (bytes, truncated) = stdout_thread.join().unwrap_or((Vec::new(), false));
         let (stderr, _) = stderr_thread.join().unwrap_or((Vec::new(), false));
-        match status {
-            Err(err) => Err(err),
-            Ok(Err(message)) => Ok(Err(message)),
-            Ok(Ok(status)) => Ok(Ok(Capture {
-                status,
-                bytes,
-                stderr,
-                truncated,
-            })),
-        }
+        Ok(Ok(Capture {
+            status,
+            bytes,
+            stderr,
+            truncated,
+        }))
     }
 }
 
@@ -201,6 +203,26 @@ mod tests {
     fn capture_ends_at_the_deadline_when_a_descendant_keeps_the_pipe() {
         let mut command = Command::new("sh");
         command.args(["-c", "sleep 30 & echo hi"]);
+        let run = RunControl {
+            cancelled: Arc::new(AtomicBool::new(false)),
+            deadline: Instant::now() + Duration::from_millis(500),
+            cancelled_text: "Cancelled.",
+        };
+        let started = Instant::now();
+        let result = run.capture(&mut command, None, 100);
+        assert_eq!(result.err().as_deref(), Some("The operation timed out."));
+        assert!(started.elapsed() < Duration::from_secs(3));
+    }
+    /// A process that left the child's group keeps the pipes after the
+    /// group is killed: a timeout must not wait for the readers.
+    #[cfg(unix)]
+    #[test]
+    fn capture_ends_at_the_deadline_when_a_process_leaves_the_group() {
+        let mut command = Command::new("sh");
+        command.args([
+            "-c",
+            "perl -e 'use POSIX; setsid(); sleep 30' & sleep 30",
+        ]);
         let run = RunControl {
             cancelled: Arc::new(AtomicBool::new(false)),
             deadline: Instant::now() + Duration::from_millis(500),
