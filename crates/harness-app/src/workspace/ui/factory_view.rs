@@ -317,8 +317,37 @@ impl FactoryDrafts {
     }
 }
 
-pub(crate) struct FactoryView {
-    /// The run shown on the right, by id.
+/// Which run pane a click or a sync acts on: the Factory page's, or the
+/// Factory tab's of task `task_id`. Handlers capture the key of the pane
+/// they were drawn in and reach it through
+/// [`HarnessWorkspace::run_pane_mut`].
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+pub(crate) enum RunPaneKey {
+    /// The Factory page's ([`FactoryView::pane`]).
+    Page,
+    /// Task `task_id`'s Factory tab's (`HarnessWorkspace::task_run_panes`).
+    Task(String),
+}
+
+/// The run pane `key` names: the page's (`page`, while the page is open)
+/// or a task's from `tasks`. A free function over the two fields, so
+/// callers can hold the board while they change the pane.
+pub(super) fn pane_mut<'a>(
+    page: Option<&'a mut RunPane>,
+    tasks: &'a mut HashMap<String, RunPane>,
+    key: &RunPaneKey,
+) -> Option<&'a mut RunPane> {
+    match key {
+        RunPaneKey::Page => page,
+        RunPaneKey::Task(task_id) => tasks.get_mut(task_id),
+    }
+}
+
+/// The run-scoped part of the Factory page: one run's header, graph and
+/// stage record, with what was chosen and typed there. Held once by the
+/// page ([`FactoryView::pane`]) and once per task Factory tab.
+pub(crate) struct RunPane {
+    /// The run shown, by id.
     pub chosen: Option<String>,
     /// The stage whose record is open under the graph.
     pub open_stage: Option<String>,
@@ -337,10 +366,15 @@ pub(crate) struct FactoryView {
     /// Attempts (by index) opened or collapsed by hand since the run or
     /// stage was chosen; any other follows [`attempt_open`]'s default.
     pub(super) attempts_toggled: HashMap<usize, bool>,
-    /// The feedback box for a stage awaiting approval.
-    pub feedback: Entity<Editor>,
-    /// The answer box for an agent's question.
-    pub answer: Entity<Editor>,
+    /// The feedback box for a stage awaiting approval. `None` until made
+    /// with a window ([`RunPane::make_boxes`]); the page makes its own as
+    /// it opens.
+    pub feedback: Option<Entity<Editor>>,
+    /// The answer box for an agent's question; made with `feedback`.
+    pub answer: Option<Entity<Editor>>,
+    /// The text the feedback and answer boxes start with when they are
+    /// made: a draft restored before they were.
+    box_seeds: (String, String),
     /// The chosen run's workflow.
     pub(super) drawn: Option<DrawnWorkflow>,
     /// The chosen run's graph layout, laid out again only when its run,
@@ -359,7 +393,7 @@ pub(crate) struct FactoryView {
     /// start.
     request_expanded: bool,
     /// The graph shows the routes that skip columns and that the run never
-    /// took (**Show skip routes**). For as long as the view is open.
+    /// took (**Show skip routes**). For as long as the pane is kept.
     pub(super) show_skip_routes: bool,
     /// The graph's sideways scroll: a long workflow is wider than the pane.
     graph_scroll: gpui::ScrollHandle,
@@ -374,6 +408,12 @@ pub(crate) struct FactoryView {
     /// The run whose **Mark as done** waits on its confirm, under the run
     /// header ([`MARK_DONE_QUESTION`]).
     pub(super) mark_done_asking: Option<String>,
+}
+
+pub(crate) struct FactoryView {
+    /// The run shown on the right of the run list: its header, graph and
+    /// stage record.
+    pub pane: RunPane,
     /// Runs on the board, not loaded here, whose lease another
     /// openOrchestra instance holds: they get its note and no action.
     locked_elsewhere: HashSet<String>,
@@ -428,11 +468,85 @@ fn graph_scroll_bar(handle: &gpui::ScrollHandle, content: Pixels, hx: &HarnessTh
     .mb(px(6.0))
 }
 
-impl FactoryView {
-    /// Show run `run_id` (or none) on the right with its current stage's
-    /// record open. Moving to another run empties the feedback and answer
-    /// boxes, so a draft typed for one run is never sent to another, then
-    /// fills them from that run's kept `draft`.
+impl RunPane {
+    /// A pane with no run chosen and its boxes not made yet; made without a
+    /// window, so a task's can be made anywhere.
+    pub(crate) fn new() -> Self {
+        Self {
+            chosen: None,
+            open_stage: None,
+            expanded: HashMap::new(),
+            tabs_for: None,
+            tabs_defaulted: false,
+            attempts_toggled: HashMap::new(),
+            feedback: None,
+            answer: None,
+            box_seeds: (String::new(), String::new()),
+            drawn: None,
+            graph_layout: std::cell::RefCell::new(Memo::new(1)),
+            review: None,
+            answers: None,
+            verify: None,
+            restored_answers: None,
+            request_expanded: false,
+            show_skip_routes: false,
+            graph_scroll: gpui::ScrollHandle::new(),
+            graph_reveal: std::cell::Cell::new(true),
+            menu_open: false,
+            menu_press: None,
+            mark_done_asking: None,
+        }
+    }
+
+    /// Make the feedback and answer boxes, when they are not made yet,
+    /// starting with the text kept for them.
+    pub(super) fn make_boxes(&mut self, window: &mut Window, cx: &mut App) {
+        if self.feedback.is_none() {
+            let text = std::mem::take(&mut self.box_seeds.0);
+            self.feedback = Some(note_editor("What should change before you approve?", &text, window, cx));
+        }
+        if self.answer.is_none() {
+            let text = std::mem::take(&mut self.box_seeds.1);
+            self.answer = Some(note_editor("Your answer…", &text, window, cx));
+        }
+    }
+
+    /// The feedback box's text (what it will start with, until it is made).
+    pub(super) fn feedback_text(&self, cx: &App) -> String {
+        match &self.feedback {
+            Some(editor) => editor.read(cx).text(cx),
+            None => self.box_seeds.0.clone(),
+        }
+    }
+
+    /// The answer box's text (what it will start with, until it is made).
+    pub(super) fn answer_text(&self, cx: &App) -> String {
+        match &self.answer {
+            Some(editor) => editor.read(cx).text(cx),
+            None => self.box_seeds.1.clone(),
+        }
+    }
+
+    /// Make the feedback box's text `text` without a window.
+    pub(super) fn set_feedback(&mut self, text: &str, cx: &mut App) {
+        match &self.feedback {
+            Some(editor) => set_editor_text(editor, text, cx),
+            None => self.box_seeds.0 = text.to_string(),
+        }
+    }
+
+    /// Make the answer box's text `text` without a window.
+    pub(super) fn set_answer(&mut self, text: &str, cx: &mut App) {
+        match &self.answer {
+            Some(editor) => set_editor_text(editor, text, cx),
+            None => self.box_seeds.1 = text.to_string(),
+        }
+    }
+
+    /// Show run `run_id` (or none) with its current stage's record open.
+    /// Moving to another run empties the feedback and answer boxes, so a
+    /// draft typed for one run is never sent to another, then fills them
+    /// from that run's kept `draft`.
     fn choose(
         &mut self,
         board: &[BoardEntry],
@@ -441,15 +555,22 @@ impl FactoryView {
         cx: &mut App,
     ) {
         if self.chosen != run_id {
-            clear_editor(&self.feedback, cx);
-            clear_editor(&self.answer, cx);
+            self.set_feedback("", cx);
+            self.set_answer("", cx);
         }
         self.restored_answers = None;
         if let (Some(draft), Some(id)) = (draft, run_id.as_ref()) {
-            set_editor_text(&self.feedback, &draft.feedback, cx);
-            set_editor_text(&self.answer, &draft.answer, cx);
+            self.set_feedback(&draft.feedback, cx);
+            self.set_answer(&draft.answer, cx);
             self.restored_answers = draft.answers.map(|a| (id.clone(), a));
         }
+        self.select_run(board, run_id);
+    }
+
+    /// [`Self::choose`] without the boxes: show run `run_id` (or none) with
+    /// its current stage's record open, everything shown for the run before
+    /// it reset.
+    fn select_run(&mut self, board: &[BoardEntry], run_id: Option<String>) {
         self.open_stage = run_id
             .as_deref()
             .and_then(|id| board_entry(board, id))
@@ -621,11 +742,6 @@ fn pipeline_label(bp: &Blueprint, run: &Run) -> String {
     }
 }
 
-/// Empty `editor` without a window (its buffer's text is replaced).
-pub(super) fn clear_editor(editor: &Entity<Editor>, cx: &mut App) {
-    set_editor_text(editor, "", cx);
-}
-
 /// Make `editor`'s text `text` without a window (its buffer's text is
 /// replaced).
 pub(super) fn set_editor_text(editor: &Entity<Editor>, text: &str, cx: &mut App) {
@@ -725,15 +841,14 @@ pub(super) fn fv_button(
 }
 
 /// A multi-line box for the view's feedback and answer, made the way the
-/// New Task dialog makes its brief.
-fn note_editor(
-    placeholder: &str,
-    window: &mut Window,
-    cx: &mut Context<HarnessWorkspace>,
-) -> Entity<Editor> {
+/// New Task dialog makes its brief, starting with `text`.
+fn note_editor(placeholder: &str, text: &str, window: &mut Window, cx: &mut App) -> Entity<Editor> {
     cx.new(|cx| {
         let mut e = Editor::auto_height(3, 8, window, cx);
         e.set_placeholder_text(placeholder, window, cx);
+        if !text.is_empty() {
+            e.set_text(text, window, cx);
+        }
         e
     })
 }
@@ -776,8 +891,8 @@ impl HarnessWorkspace {
         // below does), which would overwrite it.
         let last_chosen = self.factory_drafts.last_chosen.clone();
         if opening {
-            let feedback = note_editor("What should change before you approve?", window, cx);
-            let answer = note_editor("Your answer…", window, cx);
+            let mut pane = RunPane::new();
+            pane.make_boxes(window, cx);
             let refresh = cx.spawn(async move |ws, cx| {
                 loop {
                     cx.background_executor().timer(BOARD_REFRESH).await;
@@ -790,27 +905,7 @@ impl HarnessWorkspace {
                 }
             });
             self.factory_view = Some(FactoryView {
-                chosen: None,
-                open_stage: None,
-                expanded: HashMap::new(),
-                tabs_for: None,
-                tabs_defaulted: false,
-                attempts_toggled: HashMap::new(),
-                feedback,
-                answer,
-                drawn: None,
-                graph_layout: std::cell::RefCell::new(Memo::new(1)),
-                review: None,
-                answers: None,
-                verify: None,
-                restored_answers: None,
-                request_expanded: false,
-                show_skip_routes: false,
-                graph_scroll: gpui::ScrollHandle::new(),
-                graph_reveal: std::cell::Cell::new(true),
-                menu_open: false,
-                menu_press: None,
-                mark_done_asking: None,
+                pane,
                 locked_elsewhere: HashSet::new(),
                 focus: cx.focus_handle(),
                 _refresh: refresh,
@@ -826,30 +921,34 @@ impl HarnessWorkspace {
         self.factory_wanted = run_id
             .filter(|_| named.is_none() && self.factory_load.loading())
             .map(str::to_string);
-        let chosen = self.factory_view.as_ref().and_then(|v| v.chosen.clone());
+        let page = RunPaneKey::Page;
+        let chosen = self.run_pane(&page).and_then(|p| p.chosen.clone());
         if let Some(id) = named {
             if chosen.as_deref() != Some(id.as_str()) {
-                self.factory_choose(Some(id), cx);
+                self.factory_choose(&page, Some(id), cx);
             }
         } else if opening {
             // Back where the view was left, else at the top of the list.
             let last = last_chosen.filter(|id| board_entry(board, id).is_some());
             let first = last.or_else(|| first_listed(board));
-            self.factory_choose(first, cx);
+            self.factory_choose(&page, first, cx);
         }
         let board = &self.factory_board;
         let Some(view) = self.factory_view.as_mut() else {
             return;
         };
         if focus_answer {
-            view.open_stage = view
+            let pane = &mut view.pane;
+            pane.open_stage = pane
                 .chosen
                 .as_deref()
                 .and_then(|id| board_entry(board, id))
                 .map(|e| run_stage(&e.run))
                 .filter(|stage| !stage.is_empty());
-            view.graph_reveal.set(true);
-            window.focus(&view.answer.focus_handle(cx), cx);
+            pane.graph_reveal.set(true);
+            if let Some(answer) = &pane.answer {
+                window.focus(&answer.focus_handle(cx), cx);
+            }
         } else if opening {
             window.focus(&view.focus, cx);
         }
@@ -869,13 +968,13 @@ impl HarnessWorkspace {
         self.open_factory_view(Some(run_id), false, window, cx);
         let board = &self.factory_board;
         if let Some(view) = self.factory_view.as_mut()
-            && view.chosen.as_deref() == Some(run_id)
+            && view.pane.chosen.as_deref() == Some(run_id)
         {
-            view.open_stage = board_entry(board, run_id)
+            view.pane.open_stage = board_entry(board, run_id)
                 .map(|e| run_stage(&e.run))
                 .filter(|stage| !stage.is_empty());
-            view.graph_reveal.set(true);
-            self.sync_factory_tabs(cx);
+            view.pane.graph_reveal.set(true);
+            self.sync_factory_tabs(&RunPaneKey::Page, cx);
             cx.notify();
         }
     }
@@ -899,7 +998,7 @@ impl HarnessWorkspace {
         if self.factory_view.is_none() {
             return false;
         }
-        self.stash_factory_draft(cx);
+        self.stash_factory_draft(&RunPaneKey::Page, cx);
         self.factory_view = None;
         self.factory_wanted = None;
         self.factory_note_seen(cx);
@@ -914,20 +1013,20 @@ impl HarnessWorkspace {
         self.save_prefs(cx);
     }
 
-    /// Keep what the open view holds for its chosen run (see
+    /// Keep what run pane `key` holds for its chosen run (see
     /// [`FactoryDrafts`]).
-    fn stash_factory_draft(&mut self, cx: &App) {
-        let Some(view) = &self.factory_view else {
+    fn stash_factory_draft(&mut self, key: &RunPaneKey, cx: &App) {
+        let Some(pane) = self.run_pane(key) else {
             return;
         };
-        let Some(e) = view
+        let Some(e) = pane
             .chosen
             .as_deref()
             .and_then(|id| board_entry(&self.factory_board, id))
         else {
             return;
         };
-        let answers = view
+        let answers = pane
             .answers
             .as_ref()
             .filter(|a| a.run_id == e.run.id)
@@ -948,35 +1047,39 @@ impl HarnessWorkspace {
             .filter(|a| !a.is_default());
         let draft = RunDraft {
             point: draft_point(&e.run),
-            feedback: view.feedback.read(cx).text(cx),
-            answer: view.answer.read(cx).text(cx),
+            feedback: pane.feedback_text(cx),
+            answer: pane.answer_text(cx),
             answers,
         };
         let run_id = e.run.id.clone();
         self.factory_drafts.put(&run_id, draft);
     }
 
-    /// Choose run `run_id` (or none) in the open view: what was typed for
+    /// Choose run `run_id` (or none) in run pane `key`: what was typed for
     /// the run chosen until now is kept, and the new one's kept draft, if
-    /// it is still current, fills its boxes.
-    fn factory_choose(&mut self, run_id: Option<String>, cx: &mut App) {
-        let Some(view) = &self.factory_view else {
+    /// it is still current, fills its boxes. The page's choice is the one
+    /// it comes back to when it opens again.
+    fn factory_choose(&mut self, key: &RunPaneKey, run_id: Option<String>, cx: &mut App) {
+        let Some(pane) = self.run_pane(key) else {
             return;
         };
-        let changing = should_choose(view.chosen.as_deref(), run_id.as_deref());
+        let changing = should_choose(pane.chosen.as_deref(), run_id.as_deref());
         if !changing {
             return;
         }
-        self.stash_factory_draft(cx);
+        self.stash_factory_draft(key, cx);
         let draft = run_id
             .as_deref()
             .and_then(|id| board_entry(&self.factory_board, id))
             .and_then(|e| self.factory_drafts.take(&e.run));
-        let Some(view) = self.factory_view.as_mut() else {
+        let page = self.factory_view.as_mut().map(|v| &mut v.pane);
+        let Some(pane) = pane_mut(page, &mut self.task_run_panes, key) else {
             return;
         };
-        view.choose(&self.factory_board, run_id, draft, cx);
-        self.factory_drafts.last_chosen = view.chosen.clone();
+        pane.choose(&self.factory_board, run_id, draft, cx);
+        if *key == RunPaneKey::Page {
+            self.factory_drafts.last_chosen = pane.chosen.clone();
+        }
     }
 
     /// Run `run_id`'s draft was sent or acted on: nothing of it is kept.
@@ -1040,7 +1143,7 @@ impl HarnessWorkspace {
         let LoadDone::Apply { rerun } = done else {
             return;
         };
-        let chosen = self.factory_view.as_ref().and_then(|v| v.chosen.clone());
+        let chosen = self.run_pane(&RunPaneKey::Page).and_then(|p| p.chosen.clone());
         let last = chosen
             .as_deref()
             .and_then(|id| board_entry(&self.factory_board, id))
@@ -1061,7 +1164,7 @@ impl HarnessWorkspace {
                 (Some(id), None) => board_entry(&self.factory_board, id).is_some(),
             };
             if !keep {
-                self.factory_choose(first_listed(&self.factory_board), cx);
+                self.factory_choose(&RunPaneKey::Page, first_listed(&self.factory_board), cx);
             }
         }
         self.factory_summary.get_mut().clear();
@@ -1086,7 +1189,7 @@ impl HarnessWorkspace {
         }
         if let Some(id) = self.factory_wanted.take() {
             if self.factory_view.is_some() && board_entry(&self.factory_board, &id).is_some() {
-                self.factory_choose(Some(id), cx);
+                self.factory_choose(&RunPaneKey::Page, Some(id), cx);
             } else if rerun.is_some() {
                 self.factory_wanted = Some(id);
             }
@@ -1098,28 +1201,69 @@ impl HarnessWorkspace {
         }
     }
 
-    /// Bring the open view's reads of the disk up to date: which runs
-    /// another instance holds, and for the chosen run, the workflow its
-    /// graph is drawn from (its own, loaded or saved, else the app's current
-    /// one) and which of its attempts kept their prompt.
-    fn sync_factory_view(&mut self, window: Option<&mut Window>, cx: &mut App) {
-        if self.factory_view.is_none() {
-            return;
+    /// Bring every run pane's reads of the disk up to date (see
+    /// [`Self::sync_run_pane`]): the open page's and the task tabs'.
+    fn sync_factory_view(&mut self, mut window: Option<&mut Window>, cx: &mut App) {
+        for key in self.run_pane_keys() {
+            self.sync_run_pane(&key, window.as_deref_mut(), cx);
         }
-        let Some(view) = &self.factory_view else {
+    }
+
+    /// The keys of the run panes there are: the page's while it is open,
+    /// then each task Factory tab's.
+    fn run_pane_keys(&self) -> Vec<RunPaneKey> {
+        self.factory_view
+            .is_some()
+            .then_some(RunPaneKey::Page)
+            .into_iter()
+            .chain(self.task_run_panes.keys().cloned().map(RunPaneKey::Task))
+            .collect()
+    }
+
+    /// Run pane `key`, when it is there: the page's while it is open, or a
+    /// task Factory tab's.
+    pub(crate) fn run_pane(&self, key: &RunPaneKey) -> Option<&RunPane> {
+        match key {
+            RunPaneKey::Page => self.factory_view.as_ref().map(|v| &v.pane),
+            RunPaneKey::Task(task_id) => self.task_run_panes.get(task_id),
+        }
+    }
+
+    /// [`Self::run_pane`], to change it.
+    pub(crate) fn run_pane_mut(&mut self, key: &RunPaneKey) -> Option<&mut RunPane> {
+        let page = self.factory_view.as_mut().map(|v| &mut v.pane);
+        pane_mut(page, &mut self.task_run_panes, key)
+    }
+
+    /// Bring run pane `key`'s reads of the disk up to date: for its chosen
+    /// run, the workflow its graph is drawn from (its own, loaded or saved,
+    /// else the app's current one) and which of its attempts kept their
+    /// prompt. Its feedback and answer boxes are made with `window`, else
+    /// once there is one.
+    fn sync_run_pane(&mut self, key: &RunPaneKey, mut window: Option<&mut Window>, cx: &mut App) {
+        let Some(pane) = self.run_pane_mut(key) else {
             return;
         };
-        let Some(e) = view
+        if pane.feedback.is_none() || pane.answer.is_none() {
+            match window.as_deref_mut() {
+                Some(window) => pane.make_boxes(window, cx),
+                None => defer_factory_sync(cx),
+            }
+        }
+        let Some(pane) = self.run_pane(key) else {
+            return;
+        };
+        let Some(e) = pane
             .chosen
             .as_deref()
             .and_then(|id| board_entry(&self.factory_board, id))
         else {
-            if let Some(view) = self.factory_view.as_mut() {
-                view.drawn = None;
-                view.review = None;
-                view.answers = None;
-                view.verify = None;
-                view.menu_open = false;
+            if let Some(pane) = self.run_pane_mut(key) {
+                pane.drawn = None;
+                pane.review = None;
+                pane.answers = None;
+                pane.verify = None;
+                pane.menu_open = false;
             }
             return;
         };
@@ -1133,7 +1277,7 @@ impl HarnessWorkspace {
         let menu_shown = menu_offered(&e.run, acts);
         // Mark as done's confirm goes once the run no longer offers it.
         let asking_kept = acts && mark_done_offered(&e.run, idea_items(&self.factory_board, e).len());
-        let stale = view
+        let stale = pane
             .drawn
             .as_ref()
             .is_none_or(|d| d.run_id != e.run.id || d.source != WorkflowSource::Own);
@@ -1157,46 +1301,48 @@ impl HarnessWorkspace {
         let brief = drawn
             .as_ref()
             .map(|d| &d.blueprint)
-            .or(view.drawn.as_ref().map(|d| &d.blueprint))
+            .or(pane.drawn.as_ref().map(|d| &d.blueprint))
             .filter(|_| !e.archived)
             .and_then(|bp| review_brief(bp, &e.run, &e.brief_files));
         let run_id = e.run.id.clone();
         let attempt = e.run.attempts.len().saturating_sub(1);
-        if let Some(view) = self.factory_view.as_mut() {
+        let page = self.factory_view.as_mut().map(|v| &mut v.pane);
+        if let Some(pane) = pane_mut(page, &mut self.task_run_panes, key) {
             if drawn.is_some() {
-                view.drawn = drawn;
+                pane.drawn = drawn;
             }
-            view.menu_open &= menu_shown;
-            if !asking_kept || view.mark_done_asking.as_deref() != Some(e.run.id.as_str()) {
-                view.mark_done_asking = None;
+            pane.menu_open &= menu_shown;
+            if !asking_kept || pane.mark_done_asking.as_deref() != Some(e.run.id.as_str()) {
+                pane.mark_done_asking = None;
             }
         }
-        self.sync_review(run_id, attempt, brief, window, cx);
-        self.sync_factory_tabs(cx);
-        self.sync_verify_record(cx);
+        self.sync_review(key, run_id, attempt, brief, window, cx);
+        self.sync_factory_tabs(key, cx);
+        self.sync_verify_record(key, cx);
     }
 
-    /// Make the chosen run's cached review brief `brief`, keeping each
-    /// value's formatted text (and any selection in it) and setting it only
-    /// when the value changed; and keep the answers to its open questions
-    /// while they are for the same `attempt` and questions.
+    /// Make run pane `key`'s chosen run's cached review brief `brief`,
+    /// keeping each value's formatted text (and any selection in it) and
+    /// setting it only when the value changed; and keep the answers to its
+    /// open questions while they are for the same `attempt` and questions.
     fn sync_review(
         &mut self,
+        key: &RunPaneKey,
         run_id: String,
         attempt: usize,
         brief: Option<ReviewBrief>,
         mut window: Option<&mut Window>,
         cx: &mut App,
     ) {
-        let Some(view) = self.factory_view.as_mut() else {
+        let Some(pane) = self.run_pane_mut(key) else {
             return;
         };
         let Some(brief) = brief else {
-            view.review = None;
-            view.answers = None;
+            pane.review = None;
+            pane.answers = None;
             return;
         };
-        let old = view.review.take().filter(|r| r.run_id == run_id);
+        let old = pane.review.take().filter(|r| r.run_id == run_id);
         let mut values = Vec::with_capacity(brief.items.len());
         for (i, item) in brief.items.iter().enumerate() {
             let Some(text) = &item.markdown else {
@@ -1218,16 +1364,16 @@ impl HarnessWorkspace {
             }));
         }
         let mut missing = false;
-        view.answers = match brief.questions.as_ref().filter(|q| !q.is_empty()) {
+        pane.answers = match brief.questions.as_ref().filter(|q| !q.is_empty()) {
             None => None,
             Some(questions) => {
-                let kept = view.answers.take().filter(|a| {
+                let kept = pane.answers.take().filter(|a| {
                     a.run_id == run_id && a.attempt == attempt && a.questions == *questions
                 });
                 let mut answers = kept.unwrap_or_else(|| {
                     // The answers kept from when the view was last left,
                     // while they are for these questions.
-                    let restored = view
+                    let restored = pane
                         .restored_answers
                         .take()
                         .filter(|(id, d)| {
@@ -1260,7 +1406,7 @@ impl HarnessWorkspace {
                 Some(answers)
             }
         };
-        view.review = Some(ReviewView {
+        pane.review = Some(ReviewView {
             run_id,
             brief,
             values,
@@ -1270,32 +1416,35 @@ impl HarnessWorkspace {
         }
     }
 
-    /// Show run `run_id` on the right.
+    /// Show run `run_id` in run pane `key` (the page's: on the right of the
+    /// list).
     pub(crate) fn choose_factory_run(
         &mut self,
+        key: &RunPaneKey,
         run_id: &str,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
         if self
-            .factory_view
-            .as_ref()
-            .is_some_and(|v| v.chosen.as_deref() != Some(run_id))
+            .run_pane(key)
+            .is_some_and(|p| p.chosen.as_deref() != Some(run_id))
         {
-            self.factory_wanted = None;
-            self.factory_choose(Some(run_id.to_string()), cx);
-            self.sync_factory_view(Some(window), cx);
+            if *key == RunPaneKey::Page {
+                self.factory_wanted = None;
+            }
+            self.factory_choose(key, Some(run_id.to_string()), cx);
+            self.sync_run_pane(key, Some(window), cx);
             cx.notify();
         }
     }
 
-    /// Open `stage`'s record under the graph, its attempts' tabs at their
-    /// defaults when it was not open already.
-    fn open_factory_stage(&mut self, stage: &str, cx: &mut Context<Self>) {
-        if let Some(view) = self.factory_view.as_mut() {
-            view.open_stage = Some(stage.to_string());
-            view.graph_reveal.set(true);
-            self.sync_factory_tabs(cx);
+    /// Open `stage`'s record under run pane `key`'s graph, its attempts'
+    /// tabs at their defaults when it was not open already.
+    fn open_factory_stage(&mut self, key: &RunPaneKey, stage: &str, cx: &mut Context<Self>) {
+        if let Some(pane) = self.run_pane_mut(key) {
+            pane.open_stage = Some(stage.to_string());
+            pane.graph_reveal.set(true);
+            self.sync_factory_tabs(key, cx);
             cx.notify();
         }
     }
@@ -1303,7 +1452,7 @@ impl HarnessWorkspace {
     /// Whether the open Factory view's chosen run has a stage running, so
     /// its box breathes and the indicator ticker must keep repainting.
     pub(crate) fn factory_run_running(&self) -> bool {
-        let Some(id) = self.factory_view.as_ref().and_then(|v| v.chosen.as_deref()) else {
+        let Some(id) = self.run_pane(&RunPaneKey::Page).and_then(|p| p.chosen.as_deref()) else {
             return false;
         };
         board_entry(&self.factory_board, id)
@@ -1362,10 +1511,12 @@ impl HarnessWorkspace {
         !self.factory_run_elsewhere(run_id)
     }
 
-    /// Approve run `run_id` from the view; approving the chosen run empties
-    /// its feedback box, whose draft the approval made moot.
+    /// Approve run `run_id` from run pane `key` (the page's for its list);
+    /// approving the pane's chosen run empties its feedback box, whose draft
+    /// the approval made moot.
     pub(super) fn factory_approve_from_view(
         &mut self,
+        key: &RunPaneKey,
         run_id: &str,
         window: &mut Window,
         cx: &mut Context<Self>,
@@ -1374,10 +1525,10 @@ impl HarnessWorkspace {
             return;
         }
         self.factory_draft_taken(run_id);
-        if let Some(view) = &self.factory_view
-            && view.chosen.as_deref() == Some(run_id)
+        if let Some(pane) = self.run_pane_mut(key)
+            && pane.chosen.as_deref() == Some(run_id)
         {
-            clear_editor(&view.feedback.clone(), cx);
+            pane.set_feedback("", cx);
         }
     }
 
@@ -1502,7 +1653,7 @@ impl HarnessWorkspace {
                     .min_w_0()
                     .h_full()
                     .min_h_0()
-                    .child(self.render_factory_run(view, hx, window, cx)),
+                    .child(self.render_factory_run(&view.pane, &RunPaneKey::Page, hx, window, cx)),
             )
             .into_any_element()
     }
@@ -1555,15 +1706,17 @@ impl HarnessWorkspace {
         w - LIST_W - 1.0 - 2.0 * GRAPH_PAD
     }
 
-    /// The chosen run: its header, its graph and the open stage's record.
-    fn render_factory_run(
+    /// Run pane `key`'s (`pane`) chosen run: its header, its graph and the
+    /// open stage's record. Every control in it acts on that pane.
+    pub(crate) fn render_factory_run(
         &self,
-        view: &FactoryView,
+        pane: &RunPane,
+        key: &RunPaneKey,
         hx: &HarnessTheme,
         window: &Window,
         cx: &mut Context<Self>,
     ) -> AnyElement {
-        let Some(e) = view
+        let Some(e) = pane
             .chosen
             .as_deref()
             .and_then(|id| board_entry(&self.factory_board, id))
@@ -1578,7 +1731,7 @@ impl HarnessWorkspace {
                 .child("Choose a run")
                 .into_any_element();
         };
-        let (bp, source) = match view.drawn.as_ref().filter(|d| d.run_id == e.run.id) {
+        let (bp, source) = match pane.drawn.as_ref().filter(|d| d.run_id == e.run.id) {
             Some(d) => (&d.blueprint, d.source),
             None => (
                 workflow_named(&self.factory.workflows, &e.run.blueprint),
@@ -1587,24 +1740,24 @@ impl HarnessWorkspace {
         };
         let note = workflow_note(source, e.run.snapshot_late);
         let task_kind = self.factory_task_kind(&e.task_id);
-        let mut l = graph_layout(&mut view.graph_layout.borrow_mut(), bp, &e.run, |reruns| {
+        let mut l = graph_layout(&mut pane.graph_layout.borrow_mut(), bp, &e.run, |reruns| {
             with_loose_stages(
                 layout(bp, reruns),
                 e.run.attempts.iter().map(|a| a.stage.as_str()),
             )
         });
         let path = e.run.path();
-        if !view.show_skip_routes {
+        if !pane.show_skip_routes {
             hide_untaken_skips(&mut l, &path);
         }
         let geom = graph_geometry(&l, &path, px(self.factory_graph_width(window)), |edge| {
             edge_label(bp, Some(&e.run), edge)
         });
-        let header = self.render_factory_header(view, e, note, hx, cx);
+        let header = self.render_factory_header(pane, key, e, note, hx, cx);
         // The graph is scrolled to the open stage once its pane has a width
         // (see `render_factory_graph`); on the view's first frame it has
         // none yet, so ask for the next one.
-        if view.graph_reveal.get() {
+        if pane.graph_reveal.get() {
             window.request_animation_frame();
         }
         div()
@@ -1613,11 +1766,11 @@ impl HarnessWorkspace {
             .size_full()
             .min_h_0()
             .child(header)
-            .children(self.render_mark_done_question(view, e, hx, cx))
-            .child(self.render_factory_graph(view, e, bp, &geom, task_kind.as_ref(), hx, cx))
+            .children(self.render_mark_done_question(pane, key, e, hx, cx))
+            .child(self.render_factory_graph(pane, key, e, bp, &geom, task_kind.as_ref(), hx, cx))
             .children(
                 (geom.size().width + px(2.0 * GRAPH_PAD) > px(self.factory_graph_width(window) + 2.0 * GRAPH_PAD))
-                    .then(|| graph_scroll_bar(&view.graph_scroll, geom.size().width + px(2.0 * GRAPH_PAD), hx)),
+                    .then(|| graph_scroll_bar(&pane.graph_scroll, geom.size().width + px(2.0 * GRAPH_PAD), hx)),
             )
             .child(
                 div()
@@ -1629,7 +1782,7 @@ impl HarnessWorkspace {
                     .overflow_y_scroll()
                     .border_t_1()
                     .border_color(hx.border)
-                    .child(self.render_factory_record(view, e, bp, task_kind.as_ref(), hx, cx))
+                    .child(self.render_factory_record(pane, key, e, bp, task_kind.as_ref(), hx, cx))
                     // The record ends with Approve / Send answers, at the
                     // bottom right where the conductor stands by default:
                     // leave room to scroll them up above him.
@@ -1648,20 +1801,21 @@ impl HarnessWorkspace {
     /// request**); and `note` under them.
     fn render_factory_header(
         &self,
-        view: &FactoryView,
+        pane: &RunPane,
+        key: &RunPaneKey,
         e: &BoardEntry,
         note: Option<&'static str>,
         hx: &HarnessTheme,
         cx: &mut Context<Self>,
     ) -> impl IntoElement {
         let (preview, longer) = request_preview(&e.run.request);
-        let request = if view.request_expanded {
+        let request = if pane.request_expanded {
             e.run.request.trim().to_string()
         } else {
             preview
         };
         let toggle = longer.then(|| {
-            let label = if view.request_expanded {
+            let label = if pane.request_expanded {
                 "Show less"
             } else {
                 "Show full request"
@@ -1671,15 +1825,18 @@ impl HarnessWorkspace {
                 .id("factory-request-toggle")
                 .role(gpui::Role::Button)
                 .aria_label(label)
-                .aria_expanded(view.request_expanded)
+                .aria_expanded(pane.request_expanded)
                 .text_xs()
                 .text_color(hx.tx2)
                 .cursor_pointer()
                 .hover(move |d| d.text_color(accent))
-                .on_click(cx.listener(|ws, _, _, cx| {
-                    if let Some(view) = ws.factory_view.as_mut() {
-                        view.request_expanded = !view.request_expanded;
-                        cx.notify();
+                .on_click(cx.listener({
+                    let key = key.clone();
+                    move |ws, _, _, cx| {
+                        if let Some(pane) = ws.run_pane_mut(&key) {
+                            pane.request_expanded = !pane.request_expanded;
+                            cx.notify();
+                        }
                     }
                 }))
                 .child(label)
@@ -1706,7 +1863,7 @@ impl HarnessWorkspace {
                         .text_color(hx.tx1)
                         // A long request scrolls in place, so the graph and
                         // Show less stay on screen.
-                        .when(view.request_expanded, |d| {
+                        .when(pane.request_expanded, |d| {
                             d.max_h(px(REQUEST_EXPANDED_MAX_H)).overflow_y_scroll()
                         })
                         .child(request),
@@ -1844,7 +2001,7 @@ impl HarnessWorkspace {
                             .items_center()
                             .gap_1p5()
                             .children(open_task)
-                            .children(self.render_factory_run_controls(view, e, hx, cx)),
+                            .children(self.render_factory_run_controls(pane, key, e, hx, cx)),
                     ),
             )
             .child(meta_row)
@@ -1876,7 +2033,8 @@ impl HarnessWorkspace {
     /// as in the run list and the record.
     fn render_factory_run_controls(
         &self,
-        view: &FactoryView,
+        pane: &RunPane,
+        key: &RunPaneKey,
         e: &BoardEntry,
         hx: &HarnessTheme,
         cx: &mut Context<Self>,
@@ -1968,7 +2126,7 @@ impl HarnessWorkspace {
             );
         }
         if controls.menu() {
-            out.push(self.render_factory_run_menu(view, e, controls, hx, cx));
+            out.push(self.render_factory_run_menu(pane, key, e, controls, hx, cx));
         }
         out
     }
@@ -2008,26 +2166,29 @@ impl HarnessWorkspace {
     }
 
     /// **Mark as done**'s confirm under the run header, while it asks about
-    /// run `e` ([`FactoryView::mark_done_asking`]): [`MARK_DONE_QUESTION`]
+    /// run `e` ([`RunPane::mark_done_asking`]): [`MARK_DONE_QUESTION`]
     /// with **Cancel** and **Mark as done**, drawn as the Workflows page
     /// asks before a Delete.
     fn render_mark_done_question(
         &self,
-        view: &FactoryView,
+        pane: &RunPane,
+        key: &RunPaneKey,
         e: &BoardEntry,
         hx: &HarnessTheme,
         cx: &mut Context<Self>,
     ) -> Option<AnyElement> {
-        if view.mark_done_asking.as_deref() != Some(e.run.id.as_str()) {
+        if pane.mark_done_asking.as_deref() != Some(e.run.id.as_str()) {
             return None;
         }
-        let cancel = |ws: &mut Self, cx: &mut Context<Self>| {
-            if let Some(view) = ws.factory_view.as_mut() {
-                view.mark_done_asking = None;
+        let cancel_key = key.clone();
+        let cancel = move |ws: &mut Self, cx: &mut Context<Self>| {
+            if let Some(pane) = ws.run_pane_mut(&cancel_key) {
+                pane.mark_done_asking = None;
             }
             cx.notify();
         };
         let id = e.run.id.clone();
+        let key = key.clone();
         Some(
             div()
                 .id("factory-mark-done-question")
@@ -2059,9 +2220,8 @@ impl HarnessWorkspace {
                         cx.listener(move |ws, _, window, cx| {
                             // Only while the question is still up.
                             let asked = ws
-                                .factory_view
-                                .as_mut()
-                                .and_then(|v| v.mark_done_asking.take());
+                                .run_pane_mut(&key)
+                                .and_then(|p| p.mark_done_asking.take());
                             if asked.as_deref() == Some(id.as_str()) {
                                 ws.factory_mark_done(&id, window, cx);
                             }
@@ -2080,7 +2240,8 @@ impl HarnessWorkspace {
     /// it. Drawn the way the Ports panel's sort menus are.
     fn render_factory_run_menu(
         &self,
-        view: &FactoryView,
+        pane: &RunPane,
+        key: &RunPaneKey,
         e: &BoardEntry,
         controls: HeaderControls,
         hx: &HarnessTheme,
@@ -2088,22 +2249,28 @@ impl HarnessWorkspace {
     ) -> AnyElement {
         // Only called while the menu has an item; a flag left set from
         // before is cleared on the next sync.
-        let open = view.menu_open && controls.menu();
+        let open = pane.menu_open && controls.menu();
         let button = fv_button("factory-run-menu", "⋯", false, true, hx)
             .aria_label("More run actions")
             .aria_expanded(open)
             .when(open, |d| d.bg(hx.surface2))
             // Capture phase: runs before the open menu's outside handler for
             // this same press, so that handler can leave it to the button.
-            .capture_any_mouse_down(cx.listener(|ws, ev: &MouseDownEvent, _, _| {
-                if let Some(view) = ws.factory_view.as_mut() {
-                    view.menu_press = Some(ev.position);
+            .capture_any_mouse_down(cx.listener({
+                let key = key.clone();
+                move |ws, ev: &MouseDownEvent, _, _| {
+                    if let Some(pane) = ws.run_pane_mut(&key) {
+                        pane.menu_press = Some(ev.position);
+                    }
                 }
             }))
-            .on_click(cx.listener(|ws, _, _, cx| {
-                if let Some(view) = ws.factory_view.as_mut() {
-                    view.menu_open = !view.menu_open;
-                    cx.notify();
+            .on_click(cx.listener({
+                let key = key.clone();
+                move |ws, _, _, cx| {
+                    if let Some(pane) = ws.run_pane_mut(&key) {
+                        pane.menu_open = !pane.menu_open;
+                        cx.notify();
+                    }
                 }
             }));
         let mut col = div().relative().flex_none().child(button);
@@ -2135,23 +2302,27 @@ impl HarnessWorkspace {
             .border_color(hx.border2)
             .flex()
             .flex_col()
-            .on_mouse_down_out(cx.listener(|ws, ev: &MouseDownEvent, _, cx| {
-                if let Some(view) = ws.factory_view.as_mut()
-                    && view.menu_press.take() != Some(ev.position)
-                {
-                    view.menu_open = false;
-                    cx.notify();
+            .on_mouse_down_out(cx.listener({
+                let key = key.clone();
+                move |ws, ev: &MouseDownEvent, _, cx| {
+                    if let Some(pane) = ws.run_pane_mut(&key)
+                        && pane.menu_press.take() != Some(ev.position)
+                    {
+                        pane.menu_open = false;
+                        cx.notify();
+                    }
                 }
             }));
         if controls.retry {
             let id = e.run.id.clone();
+            let key = key.clone();
             let failed = matches!(e.run.state, RunState::Failed { .. });
             list = list.child(
                 item("factory-menu-retry", "Retry stage", hx.tx0)
                     .when(failed, |d| d.tooltip(tip(RETRY_TIP)))
                     .on_click(cx.listener(move |ws, _, window, cx| {
-                        if let Some(view) = ws.factory_view.as_mut() {
-                            view.menu_open = false;
+                        if let Some(pane) = ws.run_pane_mut(&key) {
+                            pane.menu_open = false;
                         }
                         ws.factory_retry(&id, window, cx);
                         cx.notify();
@@ -2160,10 +2331,11 @@ impl HarnessWorkspace {
         }
         if controls.stop {
             let id = e.run.id.clone();
+            let key = key.clone();
             list = list.child(item("factory-menu-stop", "Stop run", hx.red).on_click(cx.listener(
                 move |ws, _, window, cx| {
-                    if let Some(view) = ws.factory_view.as_mut() {
-                        view.menu_open = false;
+                    if let Some(pane) = ws.run_pane_mut(&key) {
+                        pane.menu_open = false;
                     }
                     ws.factory_stop(&id, window, cx);
                     cx.notify();
@@ -2172,11 +2344,12 @@ impl HarnessWorkspace {
         }
         if controls.mark_done {
             let id = e.run.id.clone();
+            let key = key.clone();
             list = list.child(item("factory-menu-mark-done", "Mark as done", hx.tx0).on_click(
                 cx.listener(move |ws, _, _, cx| {
-                    if let Some(view) = ws.factory_view.as_mut() {
-                        view.menu_open = false;
-                        view.mark_done_asking = Some(id.clone());
+                    if let Some(pane) = ws.run_pane_mut(&key) {
+                        pane.menu_open = false;
+                        pane.mark_done_asking = Some(id.clone());
                     }
                     cx.notify();
                 }),
@@ -2203,7 +2376,8 @@ impl HarnessWorkspace {
     #[allow(clippy::too_many_arguments)]
     fn render_factory_graph(
         &self,
-        view: &FactoryView,
+        pane: &RunPane,
+        key: &RunPaneKey,
         e: &BoardEntry,
         bp: &Blueprint,
         geom: &GraphGeometry,
@@ -2213,24 +2387,24 @@ impl HarnessWorkspace {
     ) -> AnyElement {
         let s = geom.scale();
         let size = geom.size();
-        if view.graph_reveal.get() {
-            let open = view.open_stage.as_deref();
+        if pane.graph_reveal.get() {
+            let open = pane.open_stage.as_deref();
             let open_box = geom.boxes.iter().find(|(stage, _)| Some(stage.as_str()) == open);
-            let pane = view.graph_scroll.bounds().size.width;
+            let pane_w = pane.graph_scroll.bounds().size.width;
             // Not laid out yet: the next frame tries again.
-            if pane > px(0.0) {
-                view.graph_reveal.set(false);
+            if pane_w > px(0.0) {
+                pane.graph_reveal.set(false);
                 if let Some((_, b)) = open_box {
-                    let offset = view.graph_scroll.offset();
+                    let offset = pane.graph_scroll.offset();
                     let content = size.width + px(2.0 * GRAPH_PAD);
                     let x = reveal_offset(
                         f32::from(offset.x),
                         f32::from(b.origin.x) + GRAPH_PAD,
                         f32::from(b.size.width),
-                        f32::from(pane),
+                        f32::from(pane_w),
                         f32::from(content),
                     );
-                    view.graph_scroll.set_offset(gpui::point(px(x), offset.y));
+                    pane.graph_scroll.set_offset(gpui::point(px(x), offset.y));
                 }
             }
         }
@@ -2308,7 +2482,7 @@ impl HarnessWorkspace {
             // The open stage is drawn neutral, never in the accent, so being
             // chosen does not look like running; the current stage keeps its
             // 2 px state colour edge over it.
-            let open = view.open_stage.as_deref() == Some(stage.as_str());
+            let open = pane.open_stage.as_deref() == Some(stage.as_str());
             let current = matches!(mark, StageMark::Current(_));
             let (edge, fill) = match (open, current) {
                 (true, true) => (edge, hx.surface2),
@@ -2316,6 +2490,7 @@ impl HarnessWorkspace {
                 (false, _) => (edge, fill),
             };
             let click = stage.clone();
+            let click_key = key.clone();
             let look = BoxLook {
                 edge,
                 fill,
@@ -2343,11 +2518,11 @@ impl HarnessWorkspace {
                     }])
                 })
                 .when_some(about, |d, text| d.tooltip(tip(text)))
-                .on_click(cx.listener(move |ws, _, _, cx| ws.open_factory_stage(&click, cx)))
+                .on_click(cx.listener(move |ws, _, _, cx| ws.open_factory_stage(&click_key, &click, cx)))
         });
         // `PIPELINE · 4 OF 5`, and the toggle for the skip routes the run
         // did not take.
-        let skips = view.show_skip_routes;
+        let skips = pane.show_skip_routes;
         let heading = div()
             .flex()
             .items_center()
@@ -2365,10 +2540,13 @@ impl HarnessWorkspace {
             .child(
                 quiet_button("factory-skip-routes", "Show skip routes", true, skips, hx)
                     .aria_toggled(toggled(skips))
-                    .on_click(cx.listener(|ws, _, _, cx| {
-                        if let Some(view) = ws.factory_view.as_mut() {
-                            view.show_skip_routes = !view.show_skip_routes;
-                            cx.notify();
+                    .on_click(cx.listener({
+                        let key = key.clone();
+                        move |ws, _, _, cx| {
+                            if let Some(pane) = ws.run_pane_mut(&key) {
+                                pane.show_skip_routes = !pane.show_skip_routes;
+                                cx.notify();
+                            }
                         }
                     })),
             );
@@ -2384,7 +2562,7 @@ impl HarnessWorkspace {
                     .flex_none()
                     .w_full()
                     .overflow_x_scroll()
-                    .track_scroll(&view.graph_scroll)
+                    .track_scroll(&pane.graph_scroll)
                     .p(px(GRAPH_PAD))
                     .child(
                         div()
@@ -2529,6 +2707,73 @@ mod tests {
             stage: "triage".into(),
         };
         run
+    }
+
+    /// Run `run` on the board, as task `t`'s.
+    fn on_board(run: Run, newest: bool) -> BoardEntry {
+        BoardEntry {
+            run,
+            task_id: "t".into(),
+            task_name: "T".into(),
+            task_slug: "t".into(),
+            repo: "r".into(),
+            newest,
+            archived: false,
+            workflow: EntryWorkflow::Missing,
+            kept_prompts: HashSet::new(),
+            brief_files: HashMap::new(),
+            verify_words: Vec::new(),
+        }
+    }
+
+    #[test]
+    fn page_and_task_panes_choose_independently() {
+        // Task `t` has two runs; the page and the task's Factory tab each
+        // choose one, through their keys.
+        let mut implementing = waiting("new");
+        implementing.state = running("implement");
+        let board = vec![on_board(waiting("old"), false), on_board(implementing, true)];
+        let (page_key, tab_key) = (RunPaneKey::Page, RunPaneKey::Task("t".into()));
+        let mut page = RunPane::new();
+        let mut tabs = HashMap::from([("t".to_string(), RunPane::new())]);
+        pane_mut(Some(&mut page), &mut tabs, &page_key)
+            .unwrap()
+            .select_run(&board, Some("old".into()));
+        pane_mut(Some(&mut page), &mut tabs, &tab_key)
+            .unwrap()
+            .select_run(&board, Some("new".into()));
+        assert_eq!(page.chosen.as_deref(), Some("old"));
+        assert_eq!(page.open_stage.as_deref(), Some("triage"));
+        assert_eq!(tabs["t"].chosen.as_deref(), Some("new"));
+        assert_eq!(tabs["t"].open_stage.as_deref(), Some("implement"));
+
+        // What the page shows of its run stays while the tab chooses again.
+        page.open_stage = Some("spec".into());
+        page.menu_open = true;
+        page.mark_done_asking = Some("old".into());
+        page.attempts_toggled.insert(0, true);
+        pane_mut(Some(&mut page), &mut tabs, &tab_key)
+            .unwrap()
+            .select_run(&board, Some("old".into()));
+        assert_eq!(tabs["t"].chosen.as_deref(), Some("old"));
+        assert_eq!(tabs["t"].open_stage.as_deref(), Some("triage"));
+        assert_eq!(page.chosen.as_deref(), Some("old"));
+        assert_eq!(page.open_stage.as_deref(), Some("spec"));
+        assert!(page.menu_open);
+        assert_eq!(page.mark_done_asking.as_deref(), Some("old"));
+        assert_eq!(page.attempts_toggled.get(&0), Some(&true));
+
+        // And the tab's while the page does.
+        pane_mut(Some(&mut page), &mut tabs, &page_key)
+            .unwrap()
+            .select_run(&board, Some("new".into()));
+        assert_eq!(page.chosen.as_deref(), Some("new"));
+        assert!(!page.menu_open && page.mark_done_asking.is_none() && page.attempts_toggled.is_empty());
+        assert_eq!(tabs["t"].chosen.as_deref(), Some("old"));
+
+        // A key with no pane reaches none: the page closed, a task with no tab.
+        assert!(pane_mut(None, &mut tabs, &page_key).is_none());
+        assert!(pane_mut(Some(&mut page), &mut tabs, &RunPaneKey::Task("u".into())).is_none());
     }
 
     fn draft(run: &Run, feedback: &str) -> RunDraft {

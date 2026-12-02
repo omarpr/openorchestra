@@ -231,6 +231,7 @@ impl HarnessWorkspace {
             edit: None,
             new_task: None,
             factory_view: None,
+            task_run_panes: HashMap::new(),
             workflows_view: None,
             factory_drafts: Default::default(),
             factory_board: Vec::new(),

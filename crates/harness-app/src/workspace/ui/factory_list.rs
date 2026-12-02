@@ -6,7 +6,7 @@
 use ::factory::{Run, RunState};
 
 use super::super::*;
-use super::factory_view::{FactoryView, RETRY_TIP, fv_button, now_secs};
+use super::factory_view::{FactoryView, RETRY_TIP, RunPaneKey, fv_button, now_secs};
 use crate::workspace::factory::triage_answer;
 use crate::workspace::factory_board::{
     BoardEntry, CurrentTone, Group, ListRow, RowAction, StageMark, chip_marks, display_stamp,
@@ -226,7 +226,7 @@ impl HarnessWorkspace {
                     })
                     .on_click(cx.listener(move |ws, _, window, cx| {
                         if let Some(id) = &first {
-                            ws.choose_factory_run(id, window, cx);
+                            ws.choose_factory_run(&RunPaneKey::Page, id, window, cx);
                         }
                     }))
                     .child(text),
@@ -255,7 +255,7 @@ impl HarnessWorkspace {
             RowAction::Approve => Some(fv_button(id("approve"), "Approve", true, true, hx).on_click(
                 cx.listener(move |ws, _, window, cx| {
                     cx.stop_propagation();
-                    ws.factory_approve_from_view(&act_id, window, cx);
+                    ws.factory_approve_from_view(&RunPaneKey::Page, &act_id, window, cx);
                 }),
             )),
             // The questions are answered in the record, so this shows it.
@@ -373,7 +373,7 @@ impl HarnessWorkspace {
         let e = row.entry;
         let idea = !row.items.is_empty();
         let run_id = e.run.id.clone();
-        let selected = view.chosen.as_deref() == Some(run_id.as_str());
+        let selected = view.pane.chosen.as_deref() == Some(run_id.as_str());
         let group = row_group(row);
         let color = line_color(group, hx);
         let bp = self.factory_entry_blueprint(e);
@@ -474,7 +474,9 @@ impl HarnessWorkspace {
             .cursor_pointer()
             .when(selected, |d| d.bg(selected_row_bg(hx)))
             .hover(move |d| d.bg(hover))
-            .on_click(cx.listener(move |ws, _, window, cx| ws.choose_factory_run(&choose_id, window, cx)))
+            .on_click(cx.listener(move |ws, _, window, cx| {
+                ws.choose_factory_run(&RunPaneKey::Page, &choose_id, window, cx)
+            }))
             .child(
                 div()
                     .flex()
@@ -572,7 +574,7 @@ impl HarnessWorkspace {
         cx: &mut Context<Self>,
     ) -> AnyElement {
         let run_id = e.run.id.clone();
-        let selected = view.chosen.as_deref() == Some(run_id.as_str());
+        let selected = view.pane.chosen.as_deref() == Some(run_id.as_str());
         let bp = self.factory_entry_blueprint(e);
         let text = item_line(bp, &e.run, place, &e.verify_words);
         let color = line_color(group_of(&e.run), hx);
@@ -631,7 +633,9 @@ impl HarnessWorkspace {
             .cursor_pointer()
             .when(selected, |d| d.bg(selected_row_bg(hx)))
             .hover(move |d| d.bg(hover))
-            .on_click(cx.listener(move |ws, _, window, cx| ws.choose_factory_run(&choose_id, window, cx)))
+            .on_click(cx.listener(move |ws, _, window, cx| {
+                ws.choose_factory_run(&RunPaneKey::Page, &choose_id, window, cx)
+            }))
             .child(
                 div()
                     .flex()

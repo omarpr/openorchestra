@@ -827,6 +827,10 @@ pub struct HarnessWorkspace {
     /// The Factory view, drawn in place of the center while set
     /// (`ui/factory_view.rs`). Not persisted.
     factory_view: Option<ui::factory_view::FactoryView>,
+    /// The run panes of tasks' Factory tabs, by task id: each the run-scoped
+    /// state the Factory page holds for its own pane (`ui/factory_view.rs`).
+    /// Not persisted.
+    task_run_panes: HashMap<String, ui::factory_view::RunPane>,
     /// The Workflows page, drawn in place of the center while set
     /// (`ui/workflows_view.rs`); never at the same time as the Factory
     /// view. Not persisted.
