@@ -76,7 +76,7 @@ pub(crate) fn unless_kept(
 /// Whether a path under `factory/` (relative to it) can change what the
 /// page lists or shows: anything under `workflows/`, and the legacy
 /// `blueprint.yaml` and `stages/`. Drafts, deleted workflows, repo skills,
-/// and a save's `.<name>.oo-saving` / `.oo-old` are not.
+/// and a save's dot-named `.<name>.oo-saving` / `.oo-old` are not.
 pub(crate) fn is_workflow_path(rel: &Path) -> bool {
     let mut names = rel.components().map(|c| match c {
         Component::Normal(name) => Some(name.to_string_lossy()),
@@ -94,7 +94,9 @@ pub(crate) fn is_workflow_path(rel: &Path) -> bool {
         && rel.components().all(|c| match c {
             Component::Normal(name) => {
                 let name = name.to_string_lossy();
-                !name.ends_with(".oo-saving") && !name.ends_with(".oo-old")
+                // A save's marker (see workflow_store's `marker`); a folder
+                // merely named `team.oo-old` is a workflow like any other.
+                !(name.starts_with('.') && (name.ends_with(".oo-saving") || name.ends_with(".oo-old")))
             }
             _ => false,
         })
@@ -258,6 +260,8 @@ mod tests {
             "workflows",
             "blueprint.yaml",
             "stages/build.md",
+            "workflows/team.oo-old/blueprint.yaml",
+            "workflows/team.oo-saving",
         ] {
             assert!(is_workflow_path(Path::new(p)), "{p}");
         }
