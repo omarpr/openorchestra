@@ -12,6 +12,8 @@ Unreleased is empty.
 
 ## Unreleased
 
+## 1.7.3 - 2026-12-01
+
 ### Changed
 
 - Workflow stages pick their model from a dropdown of the chosen agent's models.
