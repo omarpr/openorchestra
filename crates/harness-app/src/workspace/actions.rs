@@ -456,7 +456,24 @@ impl HarnessWorkspace {
             e
         });
         window.focus(&editor.focus_handle(cx), cx);
-        self.edit = Some(ActiveEdit { kind, editor });
+        // An avatar holds two characters: a third typed or pasted is not
+        // taken, so the box never shows more than the tile will.
+        let limit = matches!(kind, EditKind::Avatar(_)).then(|| {
+            cx.subscribe_in(&editor, window, |_, editor, event, window, cx| {
+                if !matches!(event, editor::EditorEvent::BufferEdited) {
+                    return;
+                }
+                // Spaces are dropped on save, so only the others count: `a b`
+                // stays whole and saves as `AB`.
+                let text = editor.read(cx).text(cx);
+                let mut kept = text.chars().filter(|c| !c.is_whitespace());
+                if kept.clone().count() > super::ui::sidebar::AVATAR_CHARS {
+                    let kept: String = kept.by_ref().take(super::ui::sidebar::AVATAR_CHARS).collect();
+                    editor.update(cx, |e, cx| e.set_text(kept.as_str(), window, cx));
+                }
+            })
+        });
+        self.edit = Some(ActiveEdit { kind, editor, _limit: limit });
         self.menu = None;
         cx.notify();
     }
@@ -579,6 +596,12 @@ impl HarnessWorkspace {
                 }
                 self.settings_focus.focus(window, cx);
                 cx.notify();
+            }
+            EditKind::Avatar(task_id) => {
+                if let Some(initials) = super::ui::sidebar::avatar_initials(&text) {
+                    self.set_task_avatar(&task_id, |a| a.initials = initials.clone());
+                }
+                self.refresh(window, cx);
             }
             EditKind::LinearLabel => {
                 self.prefs.linear_label = super::prefs::linear_label_or_default(&text);

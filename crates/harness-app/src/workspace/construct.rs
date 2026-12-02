@@ -797,7 +797,17 @@ impl HarnessWorkspace {
                     let Some(panes) = panes else { continue };
                     let missing = crate::tmux::missing_agent_keys(&expected, &panes);
                     if view
-                        .update(cx, |ws, cx| ws.set_missing_agents(missing, cx))
+                        .update(cx, |ws, cx| {
+                            // What tmux showed for a pane as it turns STOPPED,
+                            // so a report of a wrong one says why.
+                            for key in missing.difference(&ws.missing_agents) {
+                                log::info!(
+                                    "agent of {key} marked stopped: {}",
+                                    crate::tmux::describe_panes(key, &panes)
+                                );
+                            }
+                            ws.set_missing_agents(missing, cx)
+                        })
                         .is_err()
                     {
                         break;

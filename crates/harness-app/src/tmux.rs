@@ -497,6 +497,13 @@ pub struct PaneInfo {
     /// Started for an agent: tagged with [`AGENT_OPTION`], or (older,
     /// untagged sessions) a start command naming a known agent program.
     pub agent_session: bool,
+    /// The pane's own process is still the login shell running the launch
+    /// script ([`agent_script`]): it has not reached the script's closing
+    /// `exec "$SHELL" -li`, so the agent it started has not exited. Unlike
+    /// [`Self::current`] this does not depend on the agent leading the
+    /// terminal's foreground process group, which it need not (a launch
+    /// shell without job control, a wrapper that runs the agent as a child).
+    pub launch_running: bool,
 }
 
 /// One entry per tmux pane. `None` when tmux could not be asked (no server, timed out), so callers can
@@ -508,7 +515,7 @@ pub fn pane_commands() -> Option<Vec<PaneInfo>> {
             "list-panes",
             "-a",
             "-F",
-            "#{session_name}\t#{pane_current_command}\t#{@oo_agent}\t#{pane_start_command}",
+            "#{session_name}\t#{pane_current_command}\t#{pane_pid}\t#{@oo_agent}\t#{pane_start_command}",
         ],
         LIST_TIMEOUT,
     )?;
@@ -517,24 +524,106 @@ pub fn pane_commands() -> Option<Vec<PaneInfo>> {
         let err = String::from_utf8_lossy(&out.stderr);
         return (err.contains("no server running") || err.contains("No such file")).then(Vec::new);
     }
+    let rows: Vec<(PaneInfo, Option<u32>)> = String::from_utf8_lossy(&out.stdout)
+        .lines()
+        .filter_map(|l| {
+            let mut it = l.splitn(5, '\t');
+            let session = it.next()?.to_string();
+            let current = it.next()?.to_string();
+            let pid = it.next()?.trim().parse::<u32>().ok();
+            let tag = it.next().unwrap_or("");
+            let start = it.next().unwrap_or("");
+            let agent_session = !tag.is_empty() || agent_from_start_command(start).is_some();
+            let info = PaneInfo {
+                session,
+                current,
+                agent_session,
+                launch_running: false,
+            };
+            Some((info, pid))
+        })
+        .collect();
+    let agent_pids: Vec<u32> = rows
+        .iter()
+        .filter(|(p, _)| p.agent_session && p.session.starts_with("harness_"))
+        .filter_map(|(_, pid)| *pid)
+        .collect();
+    let args = process_args(&agent_pids);
     Some(
-        String::from_utf8_lossy(&out.stdout)
-            .lines()
-            .filter_map(|l| {
-                let mut it = l.splitn(4, '\t');
-                let session = it.next()?.to_string();
-                let current = it.next()?.to_string();
-                let tag = it.next().unwrap_or("");
-                let start = it.next().unwrap_or("");
-                let agent_session = !tag.is_empty() || agent_from_start_command(start).is_some();
-                Some(PaneInfo {
-                    session,
-                    current,
-                    agent_session,
-                })
+        rows.into_iter()
+            .map(|(mut info, pid)| {
+                info.launch_running = pid
+                    .and_then(|pid| args.get(&pid))
+                    .is_some_and(|a| runs_launch_script(a));
+                info
             })
             .collect(),
     )
+}
+
+/// Each of `pids`' command line (`ps -o args`), for [`runs_launch_script`].
+/// Empty when `ps` fails, which leaves only the foreground check.
+#[cfg(not(windows))]
+fn process_args(pids: &[u32]) -> std::collections::HashMap<u32, String> {
+    if pids.is_empty() {
+        return Default::default();
+    }
+    let list = pids.iter().map(u32::to_string).collect::<Vec<_>>().join(",");
+    let mut command = Command::new("ps");
+    command.args(["-ww", "-o", "pid=,args=", "-p", &list]);
+    // `ps -p` exits 1 when one of the pids is gone; what it printed still holds.
+    run_command_bounded(command, LIST_TIMEOUT)
+        .map(|o| parse_process_args(&String::from_utf8_lossy(&o.stdout)))
+        .unwrap_or_default()
+}
+
+/// oo-session's panes are not login shells running [`agent_script`].
+#[cfg(windows)]
+fn process_args(_pids: &[u32]) -> std::collections::HashMap<u32, String> {
+    Default::default()
+}
+
+#[cfg_attr(windows, allow(dead_code))]
+fn parse_process_args(out: &str) -> std::collections::HashMap<u32, String> {
+    out.lines()
+        .filter_map(|l| {
+            let (pid, args) = l.trim_start().split_once(char::is_whitespace)?;
+            Some((pid.parse().ok()?, args.trim().to_string()))
+        })
+        .collect()
+}
+
+/// Whether a pane process's command line `args` is the login shell still
+/// running its launch script (`$SHELL -lic '<agent>; exec "$SHELL" -li'`,
+/// see `interactive_login_command`), not the shell the script ends in
+/// (`$SHELL -li`).
+#[cfg_attr(windows, allow(dead_code))]
+fn runs_launch_script(args: &str) -> bool {
+    args.split_whitespace()
+        .skip(1)
+        .take_while(|a| a.starts_with('-'))
+        .any(|a| a == "-lic" || a == "-lc")
+}
+
+/// What [`missing_agent_keys`] saw of pane key `key`'s sessions, for the log
+/// line that says why a pane was marked stopped.
+pub fn describe_panes(key: &str, panes: &[PaneInfo]) -> String {
+    let prefix = session_prefix(key);
+    let rows: Vec<String> = panes
+        .iter()
+        .filter(|p| p.session.starts_with(&prefix))
+        .map(|p| {
+            format!(
+                "{} current={:?} agent_session={} launch_running={}",
+                p.session, p.current, p.agent_session, p.launch_running
+            )
+        })
+        .collect();
+    if rows.is_empty() {
+        "no session".to_string()
+    } else {
+        rows.join("; ")
+    }
 }
 
 /// A login/interactive shell, i.e. what an agent session drops to when the
@@ -549,7 +638,9 @@ pub fn is_shell(command: &str) -> bool {
 
 /// Which of `expected` pane keys have no agent running. A key has a running
 /// agent when one of its sessions was started with an agent command and is
-/// not back at its shell (the agent quit, leaving the session's shell).
+/// not back at its shell (the agent quit, leaving the session's shell): its
+/// foreground is not a shell, or its launch shell is still waiting on the
+/// agent (see [`PaneInfo::launch_running`]).
 pub fn missing_agent_keys(
     expected: &[String],
     panes: &[PaneInfo],
@@ -562,7 +653,7 @@ pub fn missing_agent_keys(
                 p.session.strip_prefix(&prefix).is_some_and(|rest| {
                     !rest.is_empty() && rest.chars().all(|c| c.is_ascii_digit())
                 }) && p.agent_session
-                    && !is_shell(&p.current)
+                    && (!is_shell(&p.current) || p.launch_running)
             })
         })
         .cloned()
@@ -1236,6 +1327,7 @@ mod tests {
             session: name.to_string(),
             current: cur.to_string(),
             agent_session: agent,
+            launch_running: false,
         };
         let expected = vec![key.clone()];
         // Running: an agent session whose foreground is the agent (Claude
@@ -1287,6 +1379,38 @@ mod tests {
     }
 
     #[test]
+    fn an_agent_under_a_shell_in_the_foreground_is_still_running() {
+        // The launch shell leads the foreground group (the agent is its
+        // child in the same group), so tmux names the shell; the launch
+        // script has not ended, so the agent has not exited.
+        let key = "task:t:member:repo/t".to_string();
+        let pane = |launch_running: bool| PaneInfo {
+            session: "harness_task-t-member-repo-t_7".to_string(),
+            current: "fish".to_string(),
+            agent_session: true,
+            launch_running,
+        };
+        assert!(missing_agent_keys(std::slice::from_ref(&key), &[pane(true)]).is_empty());
+        assert_eq!(missing_agent_keys(&[key], &[pane(false)]).len(), 1);
+    }
+
+    #[test]
+    fn the_launch_script_is_told_from_the_shell_it_ends_in() {
+        let script = "/bin/zsh -lic 'claude' '--' 'go'; exec \"$SHELL\" -li";
+        assert!(runs_launch_script(script));
+        assert!(runs_launch_script("/bin/sh -lc 'pi'; exec \"$SHELL\" -li"));
+        // After the agent exits: the script's closing exec.
+        assert!(!runs_launch_script("/bin/zsh -li"));
+        assert!(!runs_launch_script("-zsh"));
+        // An agent's own `-lc`-looking argument is not the shell's flag.
+        assert!(!runs_launch_script("/opt/bin/claude --model x -lc"));
+        let parsed = parse_process_args("  123 /bin/zsh -lic 'claude'\n 45 /bin/zsh -li\nbad\n");
+        assert_eq!(parsed[&123], "/bin/zsh -lic 'claude'");
+        assert_eq!(parsed[&45], "/bin/zsh -li");
+        assert_eq!(parsed.len(), 2);
+    }
+
+    #[test]
     fn agent_sessions_are_tagged_shell_sessions_are_not() {
         let tagged = |args: &[String]| {
             args.windows(2)
@@ -1314,6 +1438,23 @@ mod tests {
     #[test]
     #[ignore]
     fn live_tmux_missing_agent_round_trip() {
+        live_round_trip(false);
+    }
+
+    /// [`live_tmux_missing_agent_round_trip`] with the agent behind a
+    /// wrapper script that runs it as a child instead of `exec`ing it: tmux
+    /// then names the wrapper's shell as the foreground command the whole
+    /// time the agent runs, which used to show it STOPPED. Run alone:
+    /// `cargo test live_tmux_wrapped -- --ignored`.
+    #[cfg(not(windows))]
+    #[test]
+    #[ignore]
+    fn live_tmux_wrapped_agent_is_not_missing() {
+        live_round_trip(true);
+    }
+
+    #[cfg(not(windows))]
+    fn live_round_trip(wrapped: bool) {
         use std::time::{Duration, Instant};
         let dir = tempfile::tempdir().unwrap();
         // SAFETY: this test runs alone (--ignored), so no other thread reads env.
@@ -1348,6 +1489,16 @@ mod tests {
         .unwrap();
         use os_compat::fs::PermissionsExt;
         std::fs::set_permissions(&fake, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let fake = if wrapped {
+            let real = bin.join("claude-real");
+            std::fs::rename(&fake, &real).unwrap();
+            let wrapper = bin.join("claude");
+            std::fs::write(&wrapper, format!("#!/bin/bash\n{:?}\ntrue\n", real.to_string_lossy())).unwrap();
+            std::fs::set_permissions(&wrapper, std::fs::Permissions::from_mode(0o755)).unwrap();
+            wrapper
+        } else {
+            fake
+        };
 
         let key = "task:t:member:repo/t".to_string();
         let session = session_name(&key, 7);
@@ -1391,6 +1542,16 @@ mod tests {
                 .any(|p| p.session == session && p.agent_session),
             "{running:?}"
         );
+        if wrapped {
+            // Give the wrapper time to start its child, then check again:
+            // the foreground is a shell, yet the agent is running.
+            std::thread::sleep(Duration::from_secs(2));
+            let panes = pane_commands().expect("tmux answered");
+            let pane = panes.iter().find(|p| p.session == session).expect("the session");
+            assert!(is_shell(&pane.current), "{pane:?}");
+            assert!(pane.launch_running, "{pane:?}");
+            assert!(missing_agent_keys(std::slice::from_ref(&key), &panes).is_empty());
+        }
 
         // The agent quits: the session falls back to its login shell.
         std::fs::write(&quit, "").unwrap();

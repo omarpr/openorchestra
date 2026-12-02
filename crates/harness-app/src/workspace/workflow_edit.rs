@@ -97,7 +97,8 @@ pub(crate) enum EditOp {
     About { stage: String, text: String },
     /// `None` = the task's agent.
     Agent { stage: String, agent: Option<String> },
-    Model { stage: String, text: String },
+    /// `None` = the agent's default.
+    Model { stage: String, model: Option<String> },
     /// `None` = the agent's default.
     Effort { stage: String, effort: Option<String> },
     Approval { stage: String, on: bool },
@@ -127,7 +128,6 @@ pub(crate) enum TextField {
     Name,
     StageName,
     About,
-    Model,
     MaxRounds,
     Prompt,
     FieldName(Side, usize),
@@ -149,7 +149,6 @@ pub(crate) fn boxes(bp: &Blueprint, stage: Option<&str>) -> Vec<(TextField, Stri
     out.push((TextField::StageName, st.name.clone()));
     out.push((TextField::About, st.about.clone().unwrap_or_default()));
     if !foreman {
-        out.push((TextField::Model, st.model.clone().unwrap_or_default()));
         out.push((
             TextField::MaxRounds,
             st.max_rounds.map(|n| n.to_string()).unwrap_or_default(),
@@ -171,7 +170,7 @@ pub(crate) fn boxes(bp: &Blueprint, stage: Option<&str>) -> Vec<(TextField, Stri
 }
 
 /// Whether box `field` takes several lines: About and Prompt. The others
-/// hold one line (a name, a model, a field, a condition).
+/// hold one line (a name, a number, a field, a condition).
 pub(crate) fn takes_lines(field: TextField) -> bool {
     matches!(field, TextField::About | TextField::Prompt)
 }
@@ -236,7 +235,6 @@ pub(crate) fn typed(
             EditOp::MaxRounds { stage, rounds }
         }
         (TextField::About, Some(stage)) => EditOp::About { stage, text },
-        (TextField::Model, Some(stage)) => EditOp::Model { stage, text },
         (TextField::Prompt, Some(stage)) => EditOp::Prompt { stage, text },
         (TextField::FieldName(side, index), Some(stage)) => EditOp::FieldName {
             stage,
@@ -350,8 +348,15 @@ pub(crate) fn apply_edit(edit: &mut Edit, op: EditOp) -> bool {
                 EditOp::About { text, .. } => {
                     st.about = (!text.trim().is_empty()).then_some(text);
                 }
-                EditOp::Agent { agent, .. } => st.agent = agent,
-                EditOp::Model { text, .. } => st.model = optional(&text),
+                EditOp::Agent { agent, .. } => {
+                    // A model names one agent's model: another agent would
+                    // be launched with a model it does not have.
+                    if agent != st.agent {
+                        st.model = None;
+                    }
+                    st.agent = agent;
+                }
+                EditOp::Model { model, .. } => st.model = model.as_deref().and_then(optional),
                 EditOp::Effort { effort, .. } => st.effort = effort,
                 EditOp::Approval { on, .. } => st.approval = on,
                 EditOp::MaxRounds { rounds, .. } => st.max_rounds = rounds,
@@ -572,6 +577,49 @@ pub(crate) fn effort_choices(st: &::factory::Stage) -> Vec<Option<String>> {
     choices
 }
 
+/// The CLI whose model catalog lists the models of stage agent `agent`:
+/// the agents the factory hands a model to (see `stage_flags`). `None` for
+/// the task's agent, which a workflow cannot know, and for other agents.
+pub(crate) fn model_cli(agent: Option<&str>) -> Option<crate::review_overview::ReviewCli> {
+    use crate::review_overview::ReviewCli;
+    match agent {
+        Some("claude-code") => Some(ReviewCli::ClaudeCode),
+        Some("codex") => Some(ReviewCli::Codex),
+        Some("pi") => Some(ReviewCli::Pi),
+        _ => None,
+    }
+}
+
+pub(crate) fn model_label(model: Option<&str>) -> String {
+    model.unwrap_or("Default").to_string()
+}
+
+/// The models `st` may pick, as (label, model): Default, then `catalog`
+/// (its agent's models, when known), then its own value when that is none
+/// of them (a hand-written file, or a catalog not loaded yet), kept as it is.
+pub(crate) fn model_choices(
+    st: &::factory::Stage,
+    catalog: &[crate::review_overview::models::ReviewModel],
+) -> Vec<(String, Option<String>)> {
+    let mut choices: Vec<(String, Option<String>)> = vec![(model_label(None), None)];
+    for m in catalog {
+        if choices.iter().all(|(_, id)| id.as_deref() != Some(m.id.as_str())) {
+            let label = if m.label.is_empty() || m.label == m.id {
+                m.id.clone()
+            } else {
+                format!("{} ({})", m.label, m.id)
+            };
+            choices.push((label, Some(m.id.clone())));
+        }
+    }
+    if let Some(own) = &st.model
+        && choices.iter().all(|(_, id)| id.as_ref() != Some(own))
+    {
+        choices.push((own.clone(), Some(own.clone())));
+    }
+    choices
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -671,7 +719,7 @@ mod tests {
             EditOp::RenameStage { from: s("implement"), to: s("implement") },
             EditOp::About { stage: s("implement"), text: about },
             EditOp::About { stage: s("handoff"), text: stage(&e, "handoff").about.clone().unwrap() },
-            EditOp::Model { stage: s("implement"), text: s("  ") },
+            EditOp::Model { stage: s("implement"), model: Some(s("  ")) },
             EditOp::Effort { stage: s("self_review"), effort: Some(s("high")) },
             EditOp::MaxRounds { stage: s("ci_fixes"), rounds: Some(3) },
             EditOp::MaxRounds { stage: s("implement"), rounds: None },
@@ -715,9 +763,9 @@ mod tests {
         // Each field lands where the file keeps it.
         assert!(apply_edit(&mut e, EditOp::Name(s("  Mine 2 "))));
         assert_eq!(e.bp.name, "Mine 2");
-        assert!(apply_edit(&mut e, EditOp::Model { stage: s("implement"), text: s(" opus ") }));
+        assert!(apply_edit(&mut e, EditOp::Model { stage: s("implement"), model: Some(s(" opus ")) }));
         assert_eq!(stage(&e, "implement").model.as_deref(), Some("opus"));
-        assert!(apply_edit(&mut e, EditOp::Model { stage: s("implement"), text: s("") }));
+        assert!(apply_edit(&mut e, EditOp::Model { stage: s("implement"), model: None }));
         assert_eq!(stage(&e, "implement").model, None);
         assert!(apply_edit(&mut e, EditOp::About { stage: s("implement"), text: s(" ") }));
         assert_eq!(stage(&e, "implement").about, None);
@@ -812,14 +860,7 @@ mod tests {
             }
         }
         assert!(!e.dirty);
-        // Applied as typed, the padded model would have changed the file:
-        // only a box's own edits may.
         let st = Some("self_review");
-        let Typed::Change(op) = typed(&e.bp, TextField::Model, st, " opus ", " opus 2") else {
-            panic!("a change");
-        };
-        assert!(apply_edit(&mut e, op));
-        assert_eq!(e.bp.stage("self_review").unwrap().model.as_deref(), Some("opus 2"));
         // What a box refuses, and why.
         assert!(matches!(
             typed(&e.bp, TextField::StageName, st, "self_review", "end"),
@@ -860,7 +901,6 @@ mod tests {
         );
         for field in [
             TextField::StageName,
-            TextField::Model,
             TextField::MaxRounds,
             TextField::FieldName(Side::Inputs, 0),
             TextField::RouteWhen(0),
@@ -1056,6 +1096,49 @@ mod tests {
         assert!(apply_edit(&mut e, EditOp::SetPermissions(Guarded)));
         assert_eq!(e.bp.permissions, Guarded);
         assert!(!apply_edit(&mut e, EditOp::SetPermissions(Guarded)));
+    }
+
+    #[test]
+    fn a_new_agent_drops_the_old_agents_model() {
+        let mut e = Edit { bp: named("Mine"), opened_hash: None, dirty: false, folder_key: "mine".into() };
+        let s = |x: &str| x.to_string();
+        let model = |e: &Edit| e.bp.stage("self_review").unwrap().model.clone();
+        assert!(apply_edit(&mut e, EditOp::Agent { stage: s("self_review"), agent: Some(s("claude-code")) }));
+        assert!(apply_edit(&mut e, EditOp::Model { stage: s("self_review"), model: Some(s("opus")) }));
+        // The same agent picked again keeps it.
+        apply_edit(&mut e, EditOp::Agent { stage: s("self_review"), agent: Some(s("claude-code")) });
+        assert_eq!(model(&e).as_deref(), Some("opus"));
+        assert!(apply_edit(&mut e, EditOp::Agent { stage: s("self_review"), agent: Some(s("codex")) }));
+        assert_eq!(model(&e), None);
+    }
+
+    #[test]
+    fn model_choices_list_the_agents_models_and_keep_a_hand_written_one() {
+        use crate::review_overview::models::ReviewModel;
+        let mut bp = named("Mine");
+        let catalog = [
+            ReviewModel { id: "opus".into(), label: "Opus".into() },
+            ReviewModel { id: "sonnet".into(), label: "sonnet".into() },
+        ];
+        let st = bp.stages.get_mut("self_review").unwrap();
+        st.model = None;
+        let ids = |c: Vec<(String, Option<String>)>| c.into_iter().map(|(_, id)| id).collect::<Vec<_>>();
+        assert_eq!(model_choices(st, &[]), vec![(s_("Default"), None)]);
+        let c = model_choices(st, &catalog);
+        assert_eq!(c[1].0, "Opus (opus)");
+        assert_eq!(c[2].0, "sonnet", "a label that only repeats the id says it once");
+        assert_eq!(ids(c), vec![None, Some(s_("opus")), Some(s_("sonnet"))]);
+        st.model = Some("opus".into());
+        assert_eq!(model_choices(st, &catalog).len(), 3, "a listed model is not repeated");
+        st.model = Some("my-model".into());
+        assert_eq!(ids(model_choices(st, &catalog)).last().unwrap().as_deref(), Some("my-model"));
+        assert_eq!(model_cli(Some("claude-code")), Some(crate::review_overview::ReviewCli::ClaudeCode));
+        assert_eq!(model_cli(Some("other")), None);
+        assert_eq!(model_cli(None), None);
+    }
+
+    fn s_(x: &str) -> String {
+        x.to_string()
     }
 
     #[test]

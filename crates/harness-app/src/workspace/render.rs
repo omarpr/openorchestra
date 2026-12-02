@@ -709,6 +709,26 @@ pub(crate) fn stopped_pill(hx: &HarnessTheme) -> gpui::Div {
         .child("STOPPED")
 }
 
+/// [`stopped_pill`] without its word: the hollow ring alone, for a stopped
+/// agent nothing is waiting on. Its tooltip says what it is.
+pub(crate) fn stopped_ring(hx: &HarnessTheme) -> gpui::Div {
+    div()
+        .flex_none()
+        .flex()
+        .items_center()
+        .justify_center()
+        .size(px(16.0))
+        .rounded_full()
+        .text_color(hx.tx2)
+        .child(
+            div()
+                .size(px(7.0))
+                .rounded_full()
+                .border_1()
+                .border_color(hx.tx2),
+        )
+}
+
 /// The sidebar's row icons, as SVG asset paths. Real icons rather than text
 /// glyphs: a `⌂` sits wherever the font's metrics put it, which was visibly
 /// below the middle of its tile.

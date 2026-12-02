@@ -557,7 +557,11 @@ impl HarnessWorkspace {
             col = col.child(label("Proof")).child(tiles);
         }
         if let Some(report) = &v.report {
-            col = col.child(label("Merge risk")).child(record_markdown(report, hx, cx));
+            // At the record's text size, as the attempts' panels are: on its
+            // own the report took the window's larger size.
+            col = col
+                .child(label("Merge risk"))
+                .child(div().min_w_0().text_xs().child(record_markdown(report, hx, cx)));
         }
         if let Some((path, kept)) = &v.skill {
             let open_path = path.clone();
@@ -844,8 +848,14 @@ impl HarnessWorkspace {
             .child(dot())
             .child(match activity_chip {
                 Some(chip) => chip.into_any_element(),
+                // One line: a failure's whole reason is in Result, and on the
+                // header it ran past the card's edge.
                 None => div()
+                    .id(id("outcome"))
+                    .min_w_0()
+                    .truncate()
                     .text_color(outcome_color)
+                    .tooltip(tip(outcome.clone()))
                     .child(outcome)
                     .into_any_element(),
             });
