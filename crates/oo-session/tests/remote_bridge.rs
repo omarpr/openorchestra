@@ -149,9 +149,12 @@ async fn attach_streams_output_and_types_input() {
     hub.send_input("é_OK\r".as_bytes()).await.unwrap();
     wait_for(&mut rx, "PHONE_é_OK".as_bytes(), 10).await;
 
-    // A quick reply: text, then Enter on its own.
-    hub.send_line(b"echo QUICK_REPLY").await.unwrap();
-    wait_for(&mut rx, b"QUICK_REPLY\r\n", 10).await;
+    // A quick reply: text, then Enter on its own. cmd drops the `^` escape, so
+    // `QUICK_REPLY` only shows up once Enter has run the line; the echoed
+    // input reads `QUICK_^REPLY`. (Matching a trailing `\r\n` instead was
+    // flaky: ConPTY may end the output line with a cursor move.)
+    hub.send_line(b"echo QUICK_^REPLY").await.unwrap();
+    wait_for(&mut rx, b"QUICK_REPLY", 10).await;
     hub.shutdown().await;
 }
 
