@@ -36,4 +36,4 @@
 - [ ] Step 2: Run them; expected FAIL.
 - [ ] Step 3: Implement as the spec says (every exhaustive match on `StageResult` gets the new variant; graph colours it neutral).
 - [ ] Step 4: `cargo test -p factory`; from `crates/harness-app`: `cargo test`, `cargo clippy --all-targets -- -D warnings`. Expected: pass, clean.
-- [ ] Step 5: Commit `feat(app): mark a factory run as done`.
+- [ ] Step 5: The controller reviews and commits `feat(app): mark a factory run as done` (implementers don't commit).

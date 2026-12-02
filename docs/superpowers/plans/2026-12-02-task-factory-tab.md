@@ -44,7 +44,7 @@
 - [ ] **Step 1:** Write `page_and_task_panes_choose_independently` (pure: two `RunPane`s over one board with two runs for a task; choosing on one leaves the other).
 - [ ] **Step 2:** Move the fields and re-point every handler through `run_pane_mut(&key)`. No behaviour change on the page.
 - [ ] **Step 3:** Run `cd crates/harness-app && cargo test` and `cargo clippy --all-targets -- -D warnings`. Expected: all pass, including every existing factory_view/factory_record test unchanged.
-- [ ] **Step 4: Commit** `refactor(app): the factory run pane can live outside the Factory page`
+- [ ] **Step 4:** The controller reviews and commits `refactor(app): the factory run pane can live outside the Factory page` (implementers don't commit).
 
 ---
 
@@ -60,7 +60,7 @@
 - [ ] **Step 2:** Run them. Expected: FAIL.
 - [ ] **Step 3:** Implement: the variant and every exhaustive match; ensure at index 0 in `make_pane_live` (after restore) and when `start_factory_run` creates a run; pinned rules; label "Factory" and the factory icon in `tab_face`; render a placeholder in center.rs (Task 3 fills it).
 - [ ] **Step 4:** Run `cargo test` + clippy. Expected: PASS, clean.
-- [ ] **Step 5: Commit** `feat(app): a pinned Factory tab on factory tasks`
+- [ ] **Step 5:** The controller reviews and commits `feat(app): a pinned Factory tab on factory tasks` (implementers don't commit).
 
 ---
 
@@ -77,4 +77,4 @@
 - [ ] **Step 2:** Run them. Expected: FAIL.
 - [ ] **Step 3:** Implement the tab body (header with run picker when `task_runs` has more than one, graph, record), the shared board refresh while a Factory tab or the page is visible, the bar's "Open in Factory" / "Answer" routing, and the CHANGELOG line.
 - [ ] **Step 4:** Run `cargo test` + clippy, and `cargo build`. Expected: PASS, clean.
-- [ ] **Step 5: Commit** `feat(app): the Factory tab shows the task's run in place`
+- [ ] **Step 5:** The controller reviews and commits `feat(app): the Factory tab shows the task's run in place` (implementers don't commit).
