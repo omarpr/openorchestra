@@ -140,6 +140,28 @@ Undo writes the turn's `before` with `Expect::Opened(<hash this turn
 saved>)`, so it refuses (with a notice) when the files changed since. Only the
 newest saved turn can be undone at a time, stepping back one turn per Undo.
 
+### Ask before applying (owner's request, 2026-12-02)
+
+After the checks and locks, a valid change is not saved straight away. The
+chat shows the agent's reply and a "Proposed change" card listing what would
+change (workflow-level changes; stages added and removed; for each changed
+stage, which parts: prompt, routes, agent, model, effort, inputs, outputs,
+about, max_rounds, split, verifies), plus the lock note if the lock reset
+anything, with "No" and "Yes, apply". Yes saves exactly as a turn did before
+(hash check against the files the turn started from, dirty check at that
+moment, Undo offered). No discards it. While a proposal waits, the input is
+paused: "Apply or discard the proposed change first." Clearing the chat,
+switching workflow or closing the page discards it. There is no auto-apply
+setting.
+
+### Transcript look (owner's request, 2026-12-02)
+
+Your messages are right-aligned accent bubbles in plain text; the agent's are
+left-aligned neutral bubbles rendered as Markdown (zed's `markdown` crate, as
+factory records do). Notices stay small status lines. While a turn runs, an
+agent-side bubble shows a spinner, "<Agent> is thinking…" and the elapsed
+seconds. The transcript scrolls to the newest message.
+
 ### Agent permissions per CLI
 
 The working copy is writable; the project, if chosen, is readable only;
