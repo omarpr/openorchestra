@@ -416,6 +416,11 @@ impl HarnessWorkspace {
     pub(crate) fn open_workflows_view(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.take_factory_view(cx);
         if self.workflows_view.is_none() {
+            // Watched before it is listed: a change made while listing
+            // still comes as an event.
+            let watch = WorkflowsWatch::start(&self.data_dir.join("factory"))
+                .inspect_err(|e| log::warn!("cannot watch the workflows for changes: {e}"))
+                .ok();
             let sources = load_workflows(&self.data_dir);
             let first = list_rows(&sources).first().map(|r| r.index);
             self.workflows_view = Some(WorkflowsView {
@@ -434,9 +439,7 @@ impl HarnessWorkspace {
                 draft_pending: false,
                 draft_written: None,
                 draft_timer: false,
-                watch: WorkflowsWatch::start(&self.data_dir.join("factory"))
-                    .inspect_err(|e| log::warn!("cannot watch the workflows for changes: {e}"))
-                    .ok(),
+                watch,
                 disk_asked: None,
                 disk_kept: None,
                 chat: ChatState::default(),
