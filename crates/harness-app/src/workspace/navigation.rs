@@ -64,7 +64,8 @@ impl HarnessWorkspace {
         }
     }
 
-    /// Every selectable entry in sidebar (PROJECTS) order: each project's main
+    /// Every selectable entry in sidebar (PROJECTS) order, as shown (sorted
+    /// by name when that is chosen): each project's main
     /// checkout, then its worktrees. Paired with the path it resolves to.
     ///
     /// A multi-project task's coordinator agent is a target too (its path is
@@ -88,7 +89,7 @@ impl HarnessWorkspace {
         };
         let mut seen: std::collections::HashSet<String> = std::collections::HashSet::new();
         let mut out = Vec::new();
-        for repo in &self.data.repos {
+        for repo in self.repos_shown() {
             out.push((Selection::Main(repo.name.clone()), repo.repo_root.clone()));
             for wt in &repo.worktrees {
                 let sel = match &wt.task_id {
@@ -117,6 +118,13 @@ impl HarnessWorkspace {
             }
         }
         out
+    }
+
+    /// The projects in the order the sidebar shows them.
+    pub(crate) fn repos_shown(&self) -> Vec<&crate::data::RepoView> {
+        super::sidebar_sort::sorted_by_name(&self.data.repos, self.prefs.projects_sort, |r| {
+            &r.name
+        })
     }
 
     pub(crate) fn cycle_worktree(

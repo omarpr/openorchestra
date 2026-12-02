@@ -254,10 +254,10 @@ fn reorder_base<T: Clone>(disk: Vec<T>, current: &[T]) -> Vec<T> {
 
 /// Reorder panel geometry at the default 16 px rem: its width, a row's
 /// height (text + padding + gap; at least the 22 px grip box), and the
-/// title, Done button and padding around the list.
+/// title, sort choice, its note, Done button and padding around the list.
 const REORDER_PANEL_W: f32 = 240.0;
 const REORDER_ROW_H: f32 = 32.0;
-const REORDER_PANEL_CHROME_H: f32 = 80.0;
+const REORDER_PANEL_CHROME_H: f32 = 136.0;
 const REORDER_PANEL_MARGIN: f32 = 8.0;
 
 /// Where the reorder panel goes for a click-derived `origin` (x, y): moved
@@ -1249,6 +1249,7 @@ mod diff_rows;
 mod navigation;
 mod prefs;
 mod render;
+mod sidebar_sort;
 pub(crate) use agents::*;
 pub(crate) use diff_rows::*;
 pub(crate) use prefs::*;

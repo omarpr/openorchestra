@@ -357,8 +357,13 @@ impl HarnessWorkspace {
         cx.notify();
     }
 
-    /// Whether project `name` can move up / down (it isn't already at that edge).
+    /// Whether project `name` can move up / down: it isn't already at that
+    /// edge, and the projects are in their manual order.
     pub(crate) fn repo_can_shift(&self, name: &str, up: bool) -> bool {
+        // Sorted by name, a move would change only the hidden manual order.
+        if self.prefs.projects_sort != super::sidebar_sort::SidebarSort::Manual {
+            return false;
+        }
         let Some(i) = self.data.repos.iter().position(|r| r.name == name) else {
             return false;
         };
