@@ -3,6 +3,7 @@
 
 use super::*;
 use crate::workspace::remote::worktree_pane_key;
+use crate::workspace::sidebar_sort::{SidebarSort, sorted_by_name};
 
 /// What a project-menu item does when picked.
 type MenuAction = dyn Fn(&mut HarnessWorkspace, &mut Window, &mut Context<HarnessWorkspace>);
@@ -631,9 +632,11 @@ impl HarnessWorkspace {
             )
     }
 
-    /// The "Reorder projects" / "Reorder tasks" panel: every row with a
-    /// four-dot grip on the right; drag a whole row onto another row to move
-    /// it there.
+    /// The "Reorder projects" / "Reorder tasks" panel: the list's sort
+    /// choice (Manual, Name A→Z, Name Z→A), then every row with a four-dot
+    /// grip on the right; drag a whole row onto another row to move it
+    /// there. Sorted by name, the rows are shown in that order and can't be
+    /// dragged; the saved manual order is kept for when Manual is chosen.
     pub(crate) fn render_reorder_panel(
         &self,
         hx: &HarnessTheme,
@@ -653,21 +656,61 @@ impl HarnessWorkspace {
                 .child(div().flex().gap(px(3.0)).child(dot()).child(dot()))
                 .child(div().flex().gap(px(3.0)).child(dot()).child(dot()))
         };
-        // (key used to move it, label shown)
+        let sort = match list_kind {
+            ReorderList::Projects => self.prefs.projects_sort,
+            ReorderList::Tasks => self.prefs.tasks_sort,
+        };
+        let manual = sort == SidebarSort::Manual;
+        // (key used to move it, label shown), in the order the sidebar shows.
         let rows: Vec<(String, String)> = match list_kind {
             ReorderList::Projects => self
-                .data
-                .repos
-                .iter()
+                .repos_shown()
+                .into_iter()
                 .map(|r| (r.name.clone(), r.name.clone()))
                 .collect(),
-            ReorderList::Tasks => self
-                .data
-                .tasks
-                .iter()
+            ReorderList::Tasks => sorted_by_name(&self.data.tasks, sort, |t| &t.name)
+                .into_iter()
                 .map(|t| (t.id.clone(), t.name.clone()))
                 .collect(),
         };
+        let mut choices = div()
+            .mx_1()
+            .p(px(2.0))
+            .flex()
+            .gap(px(2.0))
+            .rounded_md()
+            .bg(hx.surface);
+        for choice in SidebarSort::ALL {
+            let on = choice == sort;
+            choices = choices.child(
+                div()
+                    .id(gpui::SharedString::from(format!("reorder-sort-{}", choice.label())))
+                    .flex_1()
+                    .px_1()
+                    .py(px(3.0))
+                    .rounded_md()
+                    .text_xs()
+                    .text_center()
+                    .whitespace_nowrap()
+                    .text_color(if on { hx.tx0 } else { hx.tx2 })
+                    .when(on, |d| d.bg(hx.surface2))
+                    .cursor_pointer()
+                    .hover(|d| d.text_color(hx.tx0))
+                    .child(choice.label())
+                    .on_click(cx.listener(move |ws, _, _, cx| {
+                        cx.stop_propagation();
+                        let field = match list_kind {
+                            ReorderList::Projects => &mut ws.prefs.projects_sort,
+                            ReorderList::Tasks => &mut ws.prefs.tasks_sort,
+                        };
+                        if *field != choice {
+                            *field = choice;
+                            ws.save_prefs(cx);
+                        }
+                        cx.notify();
+                    })),
+            );
+        }
         let title = match list_kind {
             ReorderList::Projects => "REORDER PROJECTS",
             ReorderList::Tasks => "REORDER TASKS",
@@ -681,6 +724,21 @@ impl HarnessWorkspace {
             .max_h(list_max_h)
             .overflow_y_scroll();
         for (i, (key, label)) in rows.into_iter().enumerate() {
+            if !manual {
+                // Sorted by name: the row only, nothing to drag.
+                list = list.child(
+                    div()
+                        .id(("reorder-row", i))
+                        .flex()
+                        .items_center()
+                        .pl_2()
+                        .pr_1()
+                        .py_1()
+                        .rounded_md()
+                        .child(reorder_row_content(hx, &label, div())),
+                );
+                continue;
+            }
             let drop_key = key.clone();
             let ghost_label = label.clone();
             let ghost_theme = hx.clone();
@@ -766,6 +824,16 @@ impl HarnessWorkspace {
                     .text_color(hx.tx2)
                     .child(title),
             )
+            .child(choices)
+            .when(!manual, |d| {
+                d.child(
+                    div()
+                        .px_2()
+                        .text_xs()
+                        .text_color(hx.tx2)
+                        .child("Sorted by name. Choose Manual to drag."),
+                )
+            })
             .child(list)
             .child(
                 div()

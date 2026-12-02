@@ -12,6 +12,23 @@ Unreleased is empty.
 
 ## Unreleased
 
+### Added
+
+- Workflows: a chat panel changes a custom workflow from a description. The agent edits a working copy and replies in formatted Markdown; the app checks the change, lists what it would change, saves it only when you answer Yes, and each change can be undone; it can't make a workflow unattended or change approval steps. For now the chat is available on macOS, with Codex or Claude Code. The page also reloads when a workflow's files change on disk; with unsaved changes it asks first.
+- Mark a stuck factory run as done from its ⋯ menu; it closes the run without counting it as failed.
+- A task started as a factory run has a Factory tab first in its tab strip, showing its run, graph and stage records in place.
+- The sidebar can sort projects and tasks by name, A→Z or Z→A, from their reorder panels; new ones land in place.
+
+### Changed
+
+- A factory run asks you to approve its verification skill as soon as it starts, so verify doesn't have to stop for it, and shows the skill (or what changed in it since you last approved) right in the run.
+
+### Fixed
+
+- A workflow stage that runs an app job and is marked for approval now waits for your approval, as an agent stage does.
+- The review overview no longer waits past its time limit when an agent leaves a process running.
+- A workflow file that is huge or not a regular file no longer stalls the Workflows page; it shows as unreadable.
+
 ## 1.7.4 - 2026-12-01
 
 ### Security

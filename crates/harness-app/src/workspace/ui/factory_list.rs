@@ -6,12 +6,13 @@
 use ::factory::{Run, RunState};
 
 use super::super::*;
-use super::factory_view::{FactoryView, RETRY_TIP, fv_button, now_secs};
+use super::factory_view::{FactoryView, RETRY_TIP, RunPane, RunPaneKey, fv_button, now_secs};
 use crate::workspace::factory::triage_answer;
 use crate::workspace::factory_board::{
     BoardEntry, CurrentTone, Group, ListRow, RowAction, StageMark, chip_marks, display_stamp,
     elapsed_text, group_header, group_of, grouped, idea_line, item_line, local_offset_secs,
-    morning_summary, pr_number, pr_url, progress_label, queue_places, queued_text, risk_high_range,
+    idea_items, morning_summary, pr_number, pr_url, progress_label, queue_places, queued_text, risk_high_range,
+    workflow_display_name,
     held_retry_offered, row_group, row_line, summary_line, summary_parts, summary_runs, with_verify_words,
 };
 
@@ -21,6 +22,13 @@ const DOT: f32 = 8.0;
 const DOT_GAP: f32 = 8.0;
 /// The most a row's repo name takes before it is cut short.
 const REPO_MAX_W: f32 = 110.0;
+
+/// The badge on run `run`'s row: "Skill to approve" while its
+/// verification skill is asked for up front (`early`); none once verify is
+/// held for it, which its Needs you group already says.
+pub(super) fn skill_badge(run: &Run, early: bool) -> Option<&'static str> {
+    (early && !crate::workspace::factory::held_for_skill(run)).then_some("Skill to approve")
+}
 
 /// The colour of `group`: its row's dot and the run header's state pill.
 pub(super) fn group_color(group: Group, hx: &HarnessTheme) -> Rgba {
@@ -107,6 +115,145 @@ fn warned_text(text: String, hx: &HarnessTheme) -> gpui::StyledText {
     };
     let range = risk_high_range(&text);
     gpui::StyledText::new(text).with_highlights(range.map(|r| (r, style)))
+}
+
+/// A task Factory tab's run picker row's width.
+const PICKER_ROW_W: f32 = 220.0;
+
+/// What a task Factory tab's run picker calls a run: an idea's item by its
+/// number, an idea split into items `Idea`, any other run by its workflow.
+fn picker_label(run: &Run, idea: bool) -> String {
+    match run.item {
+        Some(k) => format!("Item {k}"),
+        None if idea => "Idea".to_string(),
+        None => workflow_display_name(&run.blueprint).to_string(),
+    }
+}
+
+impl HarnessWorkspace {
+    /// A task Factory tab's run picker, over its run while the task has
+    /// more than one: `runs` (newest first) side by side, each drawn as the
+    /// Factory page's run list draws a row (its state dot, its name and
+    /// time, its one line under them), the one `pane` shows selected.
+    /// Clicking one shows it in the tab (`key`).
+    pub(super) fn render_task_run_picker(
+        &self,
+        pane: &RunPane,
+        key: &RunPaneKey,
+        runs: &[&BoardEntry],
+        hx: &HarnessTheme,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let (now, offset) = (now_secs(), local_offset_secs());
+        let places = queue_places(&self.factory_board);
+        let rows = runs.iter().map(|e| {
+            let run_id = e.run.id.clone();
+            let selected = pane.chosen.as_deref() == Some(run_id.as_str());
+            let group = group_of(&e.run);
+            let bp = self.factory_entry_blueprint(e);
+            let idea = !idea_items(&self.factory_board, e).is_empty();
+            let line = with_verify_words(
+                &e.run,
+                list_row_line(bp, &e.run, now, places.get(&run_id).copied()),
+                &e.verify_words,
+            );
+            let hover = if selected {
+                row_hover_bg(hx, true)
+            } else {
+                hx.surface_hover
+            };
+            let choose_key = key.clone();
+            let choose_id = run_id.clone();
+            let label = picker_label(&e.run, idea);
+            div()
+                .id(gpui::SharedString::from(format!("task-run-{run_id}")))
+                .role(gpui::Role::Button)
+                .aria_label(format!("{label}: {line}"))
+                .flex()
+                .flex_col()
+                .flex_none()
+                .w(px(PICKER_ROW_W))
+                .gap_0p5()
+                .pl(px(6.0))
+                .pr_2()
+                .py(px(6.0))
+                .rounded_md()
+                // Every row has the border, so selecting one moves nothing.
+                .border_l(px(2.0))
+                .border_color(if selected {
+                    hx.accent
+                } else {
+                    gpui::transparent_black().into()
+                })
+                .cursor_pointer()
+                .when(selected, |d| d.bg(selected_row_bg(hx)))
+                .hover(move |d| d.bg(hover))
+                .on_click(cx.listener(move |ws, _, window, cx| {
+                    ws.choose_factory_run(&choose_key, &choose_id, window, cx)
+                }))
+                .child(
+                    div()
+                        .flex()
+                        .items_center()
+                        .gap(px(DOT_GAP))
+                        .min_w_0()
+                        .child(div().flex_none().size(px(DOT)).rounded_full().bg(group_color(group, hx)))
+                        .child(
+                            div()
+                                .flex_1()
+                                .min_w_0()
+                                .text_sm()
+                                .font_weight(gpui::FontWeight::SEMIBOLD)
+                                .text_color(hx.tx0)
+                                .truncate()
+                                .child(label),
+                        )
+                        .child(
+                            div()
+                                .flex_none()
+                                .text_xs()
+                                .text_color(hx.tx2)
+                                .child(row_time(&e.run, now, offset)),
+                        ),
+                )
+                .child(
+                    div()
+                        .id(gpui::SharedString::from(format!("task-run-line-{run_id}")))
+                        .min_w_0()
+                        .pl(px(DOT + DOT_GAP))
+                        .text_xs()
+                        .text_color(line_color(group, hx))
+                        .truncate()
+                        .tooltip(tip(line.clone()))
+                        .child(line),
+                )
+        });
+        div()
+            .id("task-run-picker")
+            .flex()
+            .flex_none()
+            .items_center()
+            .gap_1()
+            .w_full()
+            .min_w_0()
+            .px_2()
+            .py_1p5()
+            .bg(hx.bg1)
+            .border_b_1()
+            .border_color(hx.border)
+            .overflow_x_scroll()
+            .child(
+                div()
+                    .flex_none()
+                    .px_1()
+                    .text_xs()
+                    .font_weight(gpui::FontWeight::SEMIBOLD)
+                    .text_color(hx.tx2)
+                    .child(format!("RUNS ({})", runs.len())),
+            )
+            .children(rows)
+            .into_any_element()
+    }
 }
 
 impl HarnessWorkspace {
@@ -226,7 +373,7 @@ impl HarnessWorkspace {
                     })
                     .on_click(cx.listener(move |ws, _, window, cx| {
                         if let Some(id) = &first {
-                            ws.choose_factory_run(id, window, cx);
+                            ws.choose_factory_run(&RunPaneKey::Page, id, window, cx);
                         }
                     }))
                     .child(text),
@@ -255,7 +402,7 @@ impl HarnessWorkspace {
             RowAction::Approve => Some(fv_button(id("approve"), "Approve", true, true, hx).on_click(
                 cx.listener(move |ws, _, window, cx| {
                     cx.stop_propagation();
-                    ws.factory_approve_from_view(&act_id, window, cx);
+                    ws.factory_approve_from_view(&RunPaneKey::Page, &act_id, window, cx);
                 }),
             )),
             // The questions are answered in the record, so this shows it.
@@ -373,7 +520,7 @@ impl HarnessWorkspace {
         let e = row.entry;
         let idea = !row.items.is_empty();
         let run_id = e.run.id.clone();
-        let selected = view.chosen.as_deref() == Some(run_id.as_str());
+        let selected = view.pane.chosen.as_deref() == Some(run_id.as_str());
         let group = row_group(row);
         let color = line_color(group, hx);
         let bp = self.factory_entry_blueprint(e);
@@ -474,7 +621,9 @@ impl HarnessWorkspace {
             .cursor_pointer()
             .when(selected, |d| d.bg(selected_row_bg(hx)))
             .hover(move |d| d.bg(hover))
-            .on_click(cx.listener(move |ws, _, window, cx| ws.choose_factory_run(&choose_id, window, cx)))
+            .on_click(cx.listener(move |ws, _, window, cx| {
+                ws.choose_factory_run(&RunPaneKey::Page, &choose_id, window, cx)
+            }))
             .child(
                 div()
                     .flex()
@@ -500,6 +649,7 @@ impl HarnessWorkspace {
                             .tooltip(tip(e.task_name.clone()))
                             .child(e.task_name.clone()),
                     )
+                    .children(self.render_skill_badge(e, hx))
                     .child(
                         div()
                             .flex_none()
@@ -559,6 +709,25 @@ impl HarnessWorkspace {
             .into_any_element()
     }
 
+    /// The **Skill to approve** badge on run `e`'s row, while its
+    /// verification skill is asked for up front ([`skill_badge`]).
+    fn render_skill_badge(&self, e: &BoardEntry, hx: &HarnessTheme) -> Option<AnyElement> {
+        let label = skill_badge(&e.run, self.factory.skill_asks.contains_key(&e.run.id))?;
+        Some(
+            div()
+                .id(gpui::SharedString::from(format!("factory-row-skill-{}", e.run.id)))
+                .flex_none()
+                .px_1p5()
+                .rounded_md()
+                .bg(tint(hx.amber, 0.16))
+                .text_xs()
+                .text_color(hx.amber)
+                .tooltip(tip("Its verification skill needs your approval: choose the run to read and approve it"))
+                .child(label)
+                .into_any_element(),
+        )
+    }
+
     /// An item's row under its idea's, indented: `<k> · <title> · <state>`
     /// in its group's colour ([`item_line`], at `place` in line while it is
     /// queued), its action, and the note when another instance drives it.
@@ -572,7 +741,7 @@ impl HarnessWorkspace {
         cx: &mut Context<Self>,
     ) -> AnyElement {
         let run_id = e.run.id.clone();
-        let selected = view.chosen.as_deref() == Some(run_id.as_str());
+        let selected = view.pane.chosen.as_deref() == Some(run_id.as_str());
         let bp = self.factory_entry_blueprint(e);
         let text = item_line(bp, &e.run, place, &e.verify_words);
         let color = line_color(group_of(&e.run), hx);
@@ -631,7 +800,9 @@ impl HarnessWorkspace {
             .cursor_pointer()
             .when(selected, |d| d.bg(selected_row_bg(hx)))
             .hover(move |d| d.bg(hover))
-            .on_click(cx.listener(move |ws, _, window, cx| ws.choose_factory_run(&choose_id, window, cx)))
+            .on_click(cx.listener(move |ws, _, window, cx| {
+                ws.choose_factory_run(&RunPaneKey::Page, &choose_id, window, cx)
+            }))
             .child(
                 div()
                     .flex()
@@ -640,6 +811,7 @@ impl HarnessWorkspace {
                     .min_w_0()
                     .child(line)
                     .child(div().flex_1())
+                    .children(self.render_skill_badge(e, hx))
                     .children(action),
             )
             .children(elsewhere.then(|| {
@@ -702,10 +874,27 @@ mod tests {
             held: None,
             skill_review: None,
             linear_posted: Vec::new(),
+            marked_done_at: None,
         }
     }
 
     const NOW: u64 = 1_800_000_000;
+
+    #[test]
+    fn a_row_says_skill_to_approve_only_for_a_pending_early_review() {
+        let running = run("1", RunState::Running { stage: "spec".into() }, &[None]);
+        assert_eq!(skill_badge(&running, true), Some("Skill to approve"));
+        assert_eq!(skill_badge(&running, false), None);
+        // Held for the skill at verify: Needs you says so, not the badge.
+        let mut held = run("1", RunState::NeedsYou { stage: "verify".into(), question: "q".into() }, &[None]);
+        held.skill_review = Some(::factory::SkillReview {
+            source: "kept".into(),
+            path: "/s/SKILL.md".into(),
+            fingerprint: "f".into(),
+        });
+        assert_eq!(skill_badge(&held, true), None);
+        assert_eq!(skill_badge(&held, false), None);
+    }
 
     #[test]
     fn a_running_row_shows_how_long_the_run_has_gone() {

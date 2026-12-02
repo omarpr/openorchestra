@@ -38,6 +38,11 @@ impl Render for HarnessWorkspace {
         // Likewise the Device tab: it streams only while on screen.
         self.sync_device_visibility(window, cx);
 
+        // Which task's Factory tab is on screen: one coming on is brought up
+        // to date (its boxes made with this window) before it is drawn, and
+        // the board refreshes while it, or the Factory page, shows.
+        self.sync_factory_tab_shown(window, cx);
+
         let hx = theme(cx).clone();
         self.ensure_conductor(&hx, cx);
         self.ensure_indicator_ticker(cx);

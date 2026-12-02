@@ -737,23 +737,35 @@ impl Blueprint {
     }
 
     /// Load a blueprint file. `file:` prompts resolve against the
-    /// blueprint's folder and may not escape it.
+    /// blueprint's folder and may not escape it. Every file is read as
+    /// [`crate::read_workflow_file`] reads it: a regular file only (never
+    /// through a link, never blocking on a pipe or device), within the
+    /// per-file and per-workflow size limits, and at most
+    /// [`crate::MAX_PROMPT_FILES`] prompt files.
     pub fn load(path: &Path) -> Result<Blueprint, BlueprintError> {
-        let yaml = std::fs::read_to_string(path)
+        let mut budget = crate::MAX_WORKFLOW_BYTES;
+        let yaml = crate::read_workflow_file(path, &mut budget)
             .map_err(|e| BlueprintError::Yaml(format!("{}: {e}", path.display())))?;
         let dir = blueprint_dir(path);
         let root = dir
             .canonicalize()
             .map_err(|e| BlueprintError::Yaml(format!("{}: {e}", dir.display())))?;
+        let budget = std::cell::Cell::new(budget);
+        let prompt_files = std::cell::Cell::new(0usize);
         Blueprint::parse(&yaml, &|rel| {
-            let full = root.join(rel).canonicalize()?;
-            if !full.starts_with(&root) {
+            prompt_files.set(prompt_files.get() + 1);
+            crate::check_prompt_count(prompt_files.get())?;
+            let file = root.join(rel);
+            if !file.canonicalize()?.starts_with(&root) {
                 return Err(std::io::Error::new(
                     std::io::ErrorKind::PermissionDenied,
                     "path is outside the blueprint folder",
                 ));
             }
-            std::fs::read_to_string(full)
+            let mut left = budget.get();
+            let text = crate::read_workflow_file(&file, &mut left)?;
+            budget.set(left);
+            Ok(text)
         })
     }
 
@@ -1224,6 +1236,97 @@ mod tests {
         assert_eq!(bp.stage("a").unwrap().prompt, "do the thing");
         assert_eq!(bp.name, "custom");
         assert_eq!(bp.worker, "foreman");
+    }
+
+    /// `Blueprint::load(path)` on another thread: `None` when it has not
+    /// returned in 5 s (it blocked).
+    fn load_in_time(path: &Path) -> Option<Result<Blueprint, String>> {
+        let path = path.to_path_buf();
+        let (tx, rx) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            let _ = tx.send(Blueprint::load(&path).map_err(|e| e.to_string()));
+        });
+        rx.recv_timeout(std::time::Duration::from_secs(5)).ok()
+    }
+
+    #[cfg(unix)]
+    fn mkfifo(path: &Path) {
+        use std::os::unix::ffi::OsStrExt as _;
+        let c = std::ffi::CString::new(path.as_os_str().as_bytes()).unwrap();
+        // SAFETY: `c` is a valid NUL-terminated path for the call.
+        assert_eq!(unsafe { libc::mkfifo(c.as_ptr(), 0o600) }, 0);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn load_refuses_a_fifo_without_blocking() {
+        // A FIFO for blueprint.yaml.
+        let dir = tempfile::tempdir().unwrap();
+        let yaml = dir.path().join("blueprint.yaml");
+        mkfifo(&yaml);
+        let err = load_in_time(&yaml).expect("the load blocked on a FIFO").unwrap_err();
+        assert!(err.contains("not a regular file"), "{err}");
+        // A FIFO for a stage's prompt file.
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::create_dir(dir.path().join("stages")).unwrap();
+        mkfifo(&dir.path().join("stages/a.md"));
+        let yaml = dir.path().join("blueprint.yaml");
+        std::fs::write(&yaml, "blueprint:\n  start:\n    to: a\n  stages:\n    a:\n      prompt:\n        file: stages/a.md\n      to: end\n").unwrap();
+        let err = load_in_time(&yaml).expect("the load blocked on a FIFO").unwrap_err();
+        assert!(err.contains("a.md is not a regular file"), "{err}");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn load_refuses_a_linked_prompt_file() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::create_dir(dir.path().join("stages")).unwrap();
+        std::fs::write(dir.path().join("stages/real.md"), "do it").unwrap();
+        std::os::unix::fs::symlink("real.md", dir.path().join("stages/a.md")).unwrap();
+        let yaml = dir.path().join("blueprint.yaml");
+        std::fs::write(&yaml, "blueprint:\n  start:\n    to: a\n  stages:\n    a:\n      prompt:\n        file: stages/a.md\n      to: end\n").unwrap();
+        let err = Blueprint::load(&yaml).unwrap_err().to_string();
+        assert!(err.contains("a.md is not a regular file"), "{err}");
+    }
+
+    #[test]
+    fn load_refuses_an_oversized_workflow() {
+        let one = "blueprint:\n  start:\n    to: a\n  stages:\n    a:\n      prompt:\n        file: stages/a.md\n      to: end\n";
+        // A blueprint.yaml over 256 KB.
+        let dir = tempfile::tempdir().unwrap();
+        let yaml = dir.path().join("blueprint.yaml");
+        std::fs::write(&yaml, format!("{one}#{}\n", "x".repeat(256 * 1024))).unwrap();
+        let err = load_in_time(&yaml).unwrap().unwrap_err();
+        assert!(err.contains("blueprint.yaml is over 256 KB"), "{err}");
+        // A prompt file over 256 KB.
+        std::fs::create_dir(dir.path().join("stages")).unwrap();
+        std::fs::write(&yaml, one).unwrap();
+        std::fs::write(dir.path().join("stages/a.md"), "x".repeat(256 * 1024 + 1)).unwrap();
+        let err = load_in_time(&yaml).unwrap().unwrap_err();
+        assert!(err.contains("a.md is over 256 KB"), "{err}");
+        // Each under the cap, over 2 MB in all.
+        let mut stages = String::new();
+        for i in 0..9 {
+            let to = if i == 8 { "end".to_string() } else { format!("s{}", i + 1) };
+            stages.push_str(&format!(
+                "    s{i}:\n      prompt:\n        file: stages/p{i}.md\n      to: {to}\n"
+            ));
+            std::fs::write(dir.path().join(format!("stages/p{i}.md")), "y".repeat(250 * 1024)).unwrap();
+        }
+        std::fs::write(&yaml, format!("blueprint:\n  start:\n    to: s0\n  stages:\n{stages}")).unwrap();
+        let err = load_in_time(&yaml).unwrap().unwrap_err();
+        assert!(err.contains("over 2 MB in all"), "{err}");
+        // Too many prompt files, each tiny.
+        let mut stages = String::new();
+        for i in 0..=crate::MAX_PROMPT_FILES {
+            stages.push_str(&format!(
+                "    n{i}:\n      prompt:\n        file: stages/a.md\n      to: end\n"
+            ));
+        }
+        std::fs::write(dir.path().join("stages/a.md"), "z").unwrap();
+        std::fs::write(&yaml, format!("blueprint:\n  start:\n    to: n0\n  stages:\n{stages}")).unwrap();
+        let err = load_in_time(&yaml).unwrap().unwrap_err();
+        assert!(err.contains("more than 200 prompt files"), "{err}");
     }
 
     #[test]

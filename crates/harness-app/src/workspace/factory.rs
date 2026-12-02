@@ -77,6 +77,18 @@ pub(crate) struct FactoryState {
     /// Whether the factory last asked to keep this Mac awake, so the
     /// holder is only told when that changes.
     awake: bool,
+    /// The verification skill each run asks the owner to approve, by run
+    /// id: up front while it is under way ([`early_skill_review`]), or the
+    /// one its verify stage is held for. Live state, never saved: worked
+    /// out again on every board read, which follows every save of a run
+    /// (so a run's start, an item's start), and covers the runs this
+    /// instance did not start.
+    pub(crate) skill_asks: HashMap<String, SkillAsk>,
+    /// The skills approved since the board reads in flight began, as
+    /// `(repo key, source, fingerprint)`: such a read drops their asks
+    /// rather than bring the card back until the next read. Cleared once a
+    /// read lands with none left in flight.
+    pub(crate) skills_approved: std::collections::HashSet<(String, String, String)>,
 }
 
 /// The app jobs in flight on each task's worktree, by task id: counted, as
@@ -261,6 +273,8 @@ impl FactoryState {
             worktree_jobs: WorktreeJobs::default(),
             started_at: now.trim().parse().unwrap_or(0),
             awake: false,
+            skill_asks: HashMap::new(),
+            skills_approved: Default::default(),
         };
         (state, warnings)
     }
@@ -747,7 +761,8 @@ pub(crate) fn load_workflows(data_dir: &Path) -> Vec<WorkflowSource> {
         // `.<folder>.oo-saving` and `.<folder>.oo-old` are a save's, not workflows.
         .filter(|entry| !entry.file_name().to_string_lossy().starts_with('.'))
         .map(|entry| entry.path().join("blueprint.yaml"))
-        .filter(|path| path.is_file())
+        // Not followed: a link or special file there is listed, as unreadable.
+        .filter(|path| path.symlink_metadata().is_ok())
         .collect();
     files.sort();
     let mut user: Vec<WorkflowSource> = files
@@ -761,7 +776,7 @@ pub(crate) fn load_workflows(data_dir: &Path) -> Vec<WorkflowSource> {
                 Origin::Legacy(factory_dir.clone()),
                 factory_dir.join("blueprint.yaml"),
             ))
-            .filter(|(_, file)| file.exists()),
+            .filter(|(_, file)| file.symlink_metadata().is_ok()),
         )
         .map(|(origin, file)| {
             let workflow = Blueprint::load(&file).map_err(|e| e.to_string());
@@ -954,6 +969,226 @@ pub(crate) fn after_stale_approval(now: std::io::Result<Option<::factory::SkillR
         Ok(Some(review)) => StaleApproval::Hold(review),
         Err(_) => StaleApproval::Stay,
     }
+}
+
+/// Whether run `run` waits for its verification skill's approval
+/// ([`Run::hold_for_skill`]): its verify stage is held, not yet started.
+pub(crate) fn held_for_skill(run: &Run) -> bool {
+    run.skill_review.is_some() && matches!(run.state, RunState::NeedsYou { .. })
+}
+
+/// Whether run `run`, following `bp`, is asked for its verification
+/// skill's approval up front: its workflow verifies, it has not reached
+/// its verify stage yet (a later verify re-run is the hold's), and it is
+/// under way (not a split idea, whose items verify, nor an item still
+/// waiting its turn, whose worktree is on another item's branch).
+pub(crate) fn early_skill_due(bp: &Blueprint, run: &Run) -> bool {
+    let Some(verify) = bp.verify_stage() else {
+        return false;
+    };
+    let waiting_item = run.item.is_some() && matches!(run.state, RunState::Queued { .. } | RunState::Held { .. });
+    // Once verify has been reached, a later verify re-run is the hold's.
+    let verify_reached = run.attempts.iter().any(|a| a.stage == verify);
+    !verify_reached
+        && run.is_active()
+        && !matches!(run.state, RunState::Split { .. })
+        && !waiting_item
+        && !held_for_skill(run)
+}
+
+/// The verification skill run `run` (on `bp`, in `worktree`) would be held
+/// for when its verify stage starts ([`::factory::skill_to_review`] for repo
+/// `key` in `store`), while it is asked up front ([`early_skill_due`]).
+pub(crate) fn early_skill_review(
+    bp: &Blueprint,
+    run: &Run,
+    worktree: &Path,
+    store: &Path,
+    key: &str,
+) -> std::io::Result<Option<::factory::SkillReview>> {
+    if !early_skill_due(bp, run) {
+        return Ok(None);
+    }
+    ::factory::skill_to_review(worktree, store, key)
+}
+
+/// The skill run `run` (on `bp`) asks the owner to approve: the one its
+/// verify stage is held for, else the one it is asked for up front
+/// ([`early_skill_review`]).
+pub(crate) fn run_skill_review(
+    bp: &Blueprint,
+    run: &Run,
+    worktree: &Path,
+    store: &Path,
+    key: &str,
+) -> std::io::Result<Option<::factory::SkillReview>> {
+    if held_for_skill(run) {
+        return Ok(run.skill_review.clone());
+    }
+    early_skill_review(bp, run, worktree, store, key)
+}
+
+/// The most of a skill's `SKILL.md` its approval card reads and shows (the
+/// kept skill stops growing at 64 KB; a repo's own can be longer).
+pub(crate) const SKILL_SHOWN_MAX: usize = 64 * 1024;
+
+/// A verification skill a run asks the owner to approve, up front or held
+/// at verify, with what its approval card shows ([`skill_ask`]). Worked out
+/// off the UI thread as the board is read, and kept, by run id, until the
+/// next read (`FactoryState::skill_asks`).
+#[derive(Debug, Clone, PartialEq)]
+pub(crate) struct SkillAsk {
+    /// The repo key the skill is approved under.
+    pub key: String,
+    /// The run's worktree, where a repo's own skill is looked for.
+    pub worktree: PathBuf,
+    pub review: ::factory::SkillReview,
+    /// The fingerprint approved for the skill's source when `diff` was
+    /// worked out ([`::factory::approved_fingerprint`]): an approval made
+    /// since, anywhere, works the diff out again ([`ask_reusable`]).
+    pub base: Option<String>,
+    /// What changed since the owner last approved this source's skill;
+    /// `None` shows the whole skill (no approval to compare with, or
+    /// nothing to show).
+    pub diff: Option<::factory::SkillDiff>,
+    /// The skill's `SKILL.md`, at most [`SKILL_SHOWN_MAX`] bytes of it.
+    pub text: String,
+    /// `text` is cut short.
+    pub cut: bool,
+    /// For a repo's own skill, the other files in its folder, which its
+    /// approval covers too (relative paths, `/`-separated, sorted).
+    pub files: Vec<String>,
+    /// Why what is shown can't be approved: it could not be read, or it is
+    /// not what `review` covers (it changed while it was read). Such an ask
+    /// is never offered for approval nor kept for the next read.
+    pub problem: Option<String>,
+}
+
+impl SkillAsk {
+    /// Whether **Approve skill** may approve `review` from this ask: what
+    /// it shows is what `review`'s fingerprint covers.
+    pub(crate) fn approvable(&self) -> bool {
+        self.problem.is_none()
+    }
+}
+
+/// What an early **Approve skill** does, given the skill the card showed
+/// (`shown`) and the run's ask now (`current`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum EarlyApproval {
+    /// Approve `shown`, exactly.
+    Approve,
+    /// The ask changed since it was drawn (another skill, or one that can't
+    /// be approved): nothing is approved; the card shows it as it is now.
+    Changed,
+    /// Nothing is asked any more (approved elsewhere, or the run moved on).
+    Gone,
+}
+
+pub(crate) fn early_approval(shown: &::factory::SkillReview, current: Option<&SkillAsk>) -> EarlyApproval {
+    match current {
+        None => EarlyApproval::Gone,
+        Some(ask) if ask.review == *shown && ask.approvable() => EarlyApproval::Approve,
+        Some(_) => EarlyApproval::Changed,
+    }
+}
+
+/// What the approval card shows of `review`'s skill for repo `key` in
+/// `store` (the run working in `worktree`), read in one pass
+/// ([`::factory::shown_skill`]): what changed since the last approval, the
+/// start of its `SKILL.md` and, for a repo's own skill, its folder's other
+/// files; `base` is the fingerprint approved for its source as it is worked
+/// out. A diff that cannot be worked out, or that shows nothing, gives way
+/// to the whole skill. A skill that can't be read, or that is not what
+/// `review` covers any more, gives an ask with a `problem` and nothing to
+/// approve; so does a `review` that is not the skill verify would use
+/// ([`::factory::verify_skill`]), whatever path it names.
+pub(crate) fn skill_ask(
+    store: &Path,
+    key: &str,
+    worktree: &Path,
+    review: ::factory::SkillReview,
+    base: Option<String>,
+) -> SkillAsk {
+    let mut ask = SkillAsk {
+        key: key.to_string(),
+        worktree: worktree.to_path_buf(),
+        review,
+        base,
+        diff: None,
+        text: String::new(),
+        cut: false,
+        files: Vec::new(),
+        problem: None,
+    };
+    // Only the skill verify would be handed here, found afresh in the
+    // worktree or the store: a review read from a run's record names a
+    // path any process could have written there.
+    match ::factory::verify_skill(worktree, store, key) {
+        Some((source, path)) if source == ask.review.source && path == ask.review.path => {}
+        Some(_) => {
+            ask.problem = Some(format!(
+                "the run names {}, which is not the verification skill its verify stage would use",
+                ask.review.path.display()
+            ));
+            return ask;
+        }
+        None => {
+            ask.problem = Some("no verification skill is there for its verify stage now".to_string());
+            return ask;
+        }
+    }
+    // Read in one pass, so what shows is what its fingerprint covers.
+    let shown = match ::factory::shown_skill(store, key, &ask.review) {
+        Ok(shown) => shown,
+        Err(e) => {
+            log::warn!("could not read the verification skill {} ({e})", ask.review.path.display());
+            ask.problem = Some(format!("could not read it ({e})"));
+            return ask;
+        }
+    };
+    if shown.fingerprint != ask.review.fingerprint {
+        ask.problem = Some("it changed while it was read; it is read again shortly".to_string());
+        return ask;
+    }
+    ask.diff = shown
+        .diff
+        .filter(|d| !(d.added.is_empty() && d.removed.is_empty() && d.changed_files.is_empty()));
+    (ask.text, ask.cut) = head_text(&shown.text, SKILL_SHOWN_MAX);
+    ask.files = shown.files;
+    ask
+}
+
+/// Whether `known`, an ask worked out by an earlier board read, still
+/// holds for `review`'s skill for repo `key` in `worktree`, with `base` the
+/// fingerprint approved for its source now: the same skill, no approval
+/// since, and it read as that skill (an ask with a problem is read again).
+pub(crate) fn ask_reusable(
+    known: &SkillAsk,
+    review: &::factory::SkillReview,
+    key: &str,
+    worktree: &Path,
+    base: Option<&str>,
+) -> bool {
+    known.approvable()
+        && known.review == *review
+        && known.key == key
+        && known.worktree == worktree
+        && known.base.as_deref() == base
+}
+
+/// The first `max` bytes of `bytes` as text (a character cut in two left
+/// out), and whether there was more.
+pub(crate) fn head_text(bytes: &[u8], max: usize) -> (String, bool) {
+    let cut = bytes.len() > max;
+    let mut head = &bytes[..bytes.len().min(max)];
+    if cut
+        && let Err(e) = std::str::from_utf8(head)
+        && e.error_len().is_none()
+    {
+        head = &head[..e.valid_up_to()];
+    }
+    (String::from_utf8_lossy(head).into_owned(), cut)
 }
 
 /// Whether `bp` has a review stage: an agent stage whose agent is `other`
@@ -2886,6 +3121,52 @@ pub(crate) fn stop_run(run: &mut Run, bp: &Blueprint, runs_dir: &Path, now: &str
     run.stop(bp, now)
 }
 
+/// Mark `run` (of workflow `bp`, its runs in `runs_dir`) done as
+/// [`Run::mark_done`] does. An idea marked done on its split stage's
+/// approval is never split, so the items of it on disk go first, as on
+/// [`stop_run`].
+pub(crate) fn mark_done_run(run: &mut Run, bp: &Blueprint, runs_dir: &Path, now: &str) -> Step {
+    if awaits_split_approval(run, bp) {
+        remove_idea_items(runs_dir, &run.id);
+    }
+    run.mark_done(bp, now)
+}
+
+/// Whether item run `run` may be marked done, its idea's items in `items`
+/// (which may hold other ideas'): only in its turn (every item before it
+/// completed, [`first_open_item`]), so the chain never moves past one
+/// still building; and, unless it is the last item, once its branch was
+/// cut (`cut_from`, or an attempt that opened its agent's tab), as the next
+/// item is cut from that branch ([`item_source`]). Any run that is not an
+/// item may be.
+pub(crate) fn chain_allows_mark_done(run: &Run, items: &[Run]) -> bool {
+    let (Some(idea), Some(k)) = (run.parent.as_deref(), run.item) else {
+        return true;
+    };
+    let cut = run.cut_from.is_some() || run.attempts.iter().any(|a| a.tab_id.is_some());
+    let later = items
+        .iter()
+        .any(|r| r.parent.as_deref() == Some(idea) && r.item.is_some_and(|j| j > k));
+    first_open_item(items, idea) == Some(k) && (cut || !later)
+}
+
+/// Why Mark as done refuses an item ([`chain_allows_mark_done`]).
+pub(crate) const ITEM_MARK_DONE_NOTE: &str =
+    "an item can be marked done only once it has started and the items before it are done; stop the plan instead";
+
+/// Whether stopped idea `idea` is left with nothing to build once its
+/// items in `items` (which may hold other ideas') are all completed, the
+/// last of them marked done by hand: it is then marked done too, as no
+/// Retry could resume it ([`Run::retry_idea`] parks) and Mark as done is
+/// not offered on an idea with items.
+pub(crate) fn stopped_chain_done(idea: &Run, items: &[Run]) -> bool {
+    let mut own = items.iter().filter(|r| r.parent.as_deref() == Some(idea.id.as_str())).peekable();
+    idea.parent.is_none()
+        && idea.is_stopped()
+        && own.peek().is_some()
+        && own.all(|r| r.state == RunState::Completed)
+}
+
 /// Whether `run` is an idea waiting for its split stage's approval: a Stop
 /// now leaves it with no items, so any on disk must go
 /// ([`remove_idea_items`]); a stopped idea's items are otherwise kept and
@@ -3201,6 +3482,14 @@ pub(crate) fn prepare_item_unless_rebasing<R: worktrees::CommandRunner>(
 /// the job started). A Stop adds no attempt but ends the run; a Stop and
 /// Retry adds one, whose own sync_base waits for the abort
 /// ([`sync_waits_on_jobs`]).
+/// Whether a deliver stage's read, begun when `run` had `attempts`
+/// attempts, goes on to push, open or mark a PR: the same attempt still
+/// runs. Stop and Mark as done add no attempt but end the run, and then
+/// nothing more is pushed.
+pub(crate) fn deliver_goes_on(run: &Run, attempts: usize) -> bool {
+    run.attempts.len() == attempts && matches!(run.state, RunState::Running { .. })
+}
+
 pub(crate) fn kept_conflict_orphaned(run: &Run, outcome: Option<&str>, on_attempts: bool) -> bool {
     outcome == Some(::factory::CONFLICT) && !(on_attempts && matches!(run.state, RunState::Running { .. }))
 }
@@ -3208,14 +3497,18 @@ pub(crate) fn kept_conflict_orphaned(run: &Run, outcome: Option<&str>, on_attemp
 /// Whether `run`, failed (or stopped), may have left a rebase stopped in
 /// its worktree, for the app to abort: it failed at a catch-up stage that
 /// keeps its conflicts ([`Blueprint::conflict_route`]), or at the stage it
-/// hands them to.
+/// hands them to. A run marked done by hand ([`Run::mark_done`]) counts as
+/// ending at its current attempt's stage, as a Stop there would.
 pub(crate) fn may_leave_a_rebase(bp: &Blueprint, run: &Run) -> bool {
-    match &run.state {
-        RunState::Failed { stage, .. } => {
-            bp.conflict_route(stage).is_some() || bp.conflict_source(stage).is_some()
-        }
-        _ => false,
-    }
+    let stage = match &run.state {
+        RunState::Failed { stage, .. } => stage.as_str(),
+        RunState::Completed if run.marked_done_at.is_some() => match run.current() {
+            Some(a) => a.stage.as_str(),
+            None => return false,
+        },
+        _ => return false,
+    };
+    bp.conflict_route(stage).is_some() || bp.conflict_source(stage).is_some()
 }
 
 /// Whether `run` failed (or was stopped) at a conflict stage of `bp`
@@ -3240,6 +3533,15 @@ pub(crate) fn rebase_left_on_load(bp: &Blueprint, run: &Run) -> bool {
         _ => false,
     };
     interrupted || failed_at_conflict_stage(bp, run)
+}
+
+/// Whether queued run `run` stays in line while an app job on its task's
+/// worktree has not returned (`busy`): a catch-up stage
+/// ([`sync_waits_on_jobs`]), and any item, whose launch first puts the
+/// worktree on its branch: never while a rebase an earlier item left is
+/// being aborted (Mark as done on that item).
+pub(crate) fn queued_waits_on_jobs(run: &Run, bp: &Blueprint, busy: bool) -> bool {
+    sync_waits_on_jobs(run, bp, busy) || (busy && run.item.is_some())
 }
 
 /// Whether `run`'s next launch, its current attempt, is a `sync_base`
@@ -5368,6 +5670,12 @@ impl HarnessWorkspace {
                 skills: None,
             },
         );
+        // The task's live pane set shows the run in its Factory tab. New
+        // Task (the only caller) has just selected the new task, so its set
+        // is live on a Shell: it opens on the run instead.
+        self.ensure_factory_tab(&task.id, cx);
+        let member_key = a2a_broker::task_member_pane_key(&task.id, &member.worktree_id);
+        self.show_factory_tab(&member_key, window, cx);
         // New Task starts on this workflow next time.
         self.prefs.factory_workflow = Some(workflow.to_string());
         self.save_prefs(cx);
@@ -6135,7 +6443,7 @@ impl HarnessWorkspace {
             runs.retain(|(r, bp)| {
                 let busy = self.factory.worktree_jobs.busy(&r.task_id);
                 !(matches!(r.state, RunState::Queued { .. })
-                    && (self.factory.restacking.contains(&r.task_id) || sync_waits_on_jobs(r, bp, busy)))
+                    && (self.factory.restacking.contains(&r.task_id) || queued_waits_on_jobs(r, bp, busy)))
             });
             let agent_of = |r: &Run, bp: &Blueprint| {
                 kinds.get(&r.task_id).and_then(|k| queued_agent(r, bp, k))
@@ -6268,6 +6576,11 @@ impl HarnessWorkspace {
                         && matches!(&l.run.state, RunState::Running { stage: s } if *s == stage)
                 });
                 if !still {
+                    // Stopped or marked done while this held the worktree:
+                    // the abort it skipped then runs now, before the
+                    // chain's next item may take the worktree (it waits on
+                    // the abort's job, [`queued_waits_on_jobs`]).
+                    ws.factory_abort_left_rebase(&run_id, cx);
                     return;
                 }
                 match prepared {
@@ -6975,21 +7288,54 @@ impl HarnessWorkspace {
 
     /// **Approve skill** on run `run_id`, held for its verification skill
     /// ([`Self::factory_hold_for_skill`]): the skill is approved for the
-    /// repo as it was shown, and the verify stage starts again. A skill that
+    /// repo as it was shown (`shown`, the review the card drew), and the
+    /// verify stage starts again. A skill that
     /// changed since is not approved: the run is held for it as it is now.
-    pub(crate) fn factory_approve_skill(&mut self, run_id: &str, window: &mut Window, cx: &mut Context<Self>) {
+    pub(crate) fn factory_approve_skill(
+        &mut self,
+        run_id: &str,
+        shown: &::factory::SkillReview,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         if !self.factory_actionable(run_id, cx) {
             return;
         }
         let Some(review) = self.factory.runs.get(run_id).and_then(|l| l.run.skill_review.clone()) else {
             return;
         };
+        // Exactly the skill drawn: the run may be held for another since.
+        if review != *shown {
+            self.set_error_note(format!(
+                "{} changed since it was shown; read it again before approving",
+                shown.path.display()
+            ));
+            return cx.notify();
+        }
         let Some(root) = self.factory_repo_root(run_id) else {
             return self.set_error_note("the task's repository is not known".to_string());
         };
         let store = skill_store(&self.data_dir);
-        match ::factory::approve_skill(&store, &::factory::repo_key(&root), &review) {
-            Ok(true) => self.factory_retry(run_id, window, cx),
+        let key = ::factory::repo_key(&root);
+        // Only the skill verify would use there, never a path the run's
+        // record names alone.
+        let resolved = self
+            .factory
+            .runs
+            .get(run_id)
+            .and_then(|l| ::factory::verify_skill(&l.cwd, &store, &key));
+        if resolved.is_none_or(|(source, path)| source != review.source || path != review.path) {
+            self.set_error_note(format!(
+                "{} is not the verification skill this run's verify stage would use",
+                review.path.display()
+            ));
+            return cx.notify();
+        }
+        match ::factory::approve_skill(&store, &key, &review) {
+            Ok(true) => {
+                self.factory_skill_approved(&key, &review, cx);
+                self.factory_retry(run_id, window, cx)
+            }
             Ok(false) => {
                 let changed = format!(
                     "{} changed since it was shown; read it again before approving",
@@ -7014,6 +7360,79 @@ impl HarnessWorkspace {
             }
             Err(e) => self.set_error_note(format!("could not approve {}: {e}", review.path.display())),
         }
+    }
+
+    /// **Approve skill** on the card that asks for run `run_id`'s
+    /// verification skill up front (`FactoryState::skill_asks`), before its
+    /// verify stage: the skill is approved for the repo exactly as the card
+    /// drew it (`shown`, [`early_approval`]), and that is all: the run keeps going, and its verify starts without
+    /// stopping while the skill stays as it is. Nothing of the run changes,
+    /// so this needs no hold on it. A skill that changed since it was shown
+    /// is not approved: the card asks for it as it is now.
+    pub(crate) fn factory_approve_early_skill(
+        &mut self,
+        run_id: &str,
+        shown: &::factory::SkillReview,
+        cx: &mut Context<Self>,
+    ) {
+        // Exactly the skill drawn: a board read may have replaced the ask
+        // between the frame and the click.
+        let current = self.factory.skill_asks.get(run_id);
+        match early_approval(shown, current) {
+            EarlyApproval::Approve => {}
+            EarlyApproval::Gone => return cx.notify(),
+            EarlyApproval::Changed => {
+                self.set_error_note(format!(
+                    "{} changed since it was shown; read it again before approving",
+                    shown.path.display()
+                ));
+                self.reload_factory_board(cx);
+                return cx.notify();
+            }
+        }
+        let Some(ask) = current.cloned() else {
+            return;
+        };
+        let store = skill_store(&self.data_dir);
+        match ::factory::approve_skill(&store, &ask.key, &ask.review) {
+            Ok(true) => self.factory_skill_approved(&ask.key, &ask.review, cx),
+            Ok(false) => {
+                let changed = format!(
+                    "{} changed since it was shown; read it again before approving",
+                    ask.review.path.display()
+                );
+                match after_stale_approval(::factory::skill_to_review(&ask.worktree, &store, &ask.key)) {
+                    // Approved as it is now: nothing left to ask.
+                    StaleApproval::Retry => {
+                        self.factory.skill_asks.remove(run_id);
+                    }
+                    StaleApproval::Hold(now) => {
+                        self.set_error_note(changed);
+                        let base = ::factory::approved_fingerprint(&store, &ask.key, &now.source).ok().flatten();
+                        let now = skill_ask(&store, &ask.key, &ask.worktree, now, base);
+                        self.factory.skill_asks.insert(run_id.to_string(), now);
+                    }
+                    StaleApproval::Stay => self.set_error_note(changed),
+                }
+                // The run panes show the card as it now is once the board
+                // is read again.
+                self.reload_factory_board(cx);
+            }
+            Err(e) => self.set_error_note(format!("could not approve {}: {e}", ask.review.path.display())),
+        }
+        cx.notify();
+    }
+
+    /// `review`'s skill was just approved for repo `key`: no run of the
+    /// repo asks for it any more (one approval covers the repo), not even
+    /// from a board read begun before it.
+    fn factory_skill_approved(&mut self, key: &str, review: &::factory::SkillReview, cx: &mut App) {
+        let approved = (key.to_string(), review.source.clone(), review.fingerprint.clone());
+        self.factory
+            .skill_asks
+            .retain(|_, a| (a.key.as_str(), &a.review.source, &a.review.fingerprint) != (key, &approved.1, &approved.2));
+        self.factory.skills_approved.insert(approved);
+        self.reload_factory_board(cx);
     }
 
     fn factory_parked_with(&mut self, run_id: &str, body: Option<&str>, cx: &mut App) {
@@ -7345,7 +7764,13 @@ impl HarnessWorkspace {
                 })
                 .await;
             view.update_in(cx, |ws, window, cx| {
-                if ws.factory_on_attempts(&run_id, attempts) {
+                // Stopped or marked done meanwhile: nothing is pushed.
+                if ws
+                    .factory
+                    .runs
+                    .get(&run_id)
+                    .is_some_and(|l| deliver_goes_on(&l.run, attempts))
+                {
                     let (head, change) = match read {
                         Ok(read) => read,
                         Err(note) => return ws.fail_factory_run(&run_id, &note, window, cx),
@@ -7675,6 +8100,11 @@ impl HarnessWorkspace {
         };
         let cwd = live.cwd.clone();
         let attempts = live.run.attempts.len();
+        let task_id = live.run.task_id.clone();
+        // The push reads the worktree's HEAD: until it returns, the worktree
+        // stays this run's, and a chain's next item (or a Restack) waits
+        // ([`queued_waits_on_jobs`]), even should the run end meanwhile.
+        self.factory.worktree_jobs.begin(&task_id);
         let repo_root = self.factory_repo_root(run_id);
         let hardened = self.factory_hardened(run_id);
         let run_id = run_id.to_string();
@@ -7690,6 +8120,9 @@ impl HarnessWorkspace {
                 })
                 .await;
             view.update_in(cx, |ws, window, cx| {
+                // Returned, whatever became of the run.
+                ws.factory.worktree_jobs.end(&task_id);
+                cx.notify();
                 if let (true, Some(root)) = (result.is_ok(), &repo_root) {
                     ws.refresh_forge_repo(root);
                 }
@@ -9195,6 +9628,92 @@ impl HarnessWorkspace {
         let step = stop_run(&mut live.run, &live.blueprint, &runs_dir, &now);
         self.save_factory_run(run_id, cx);
         self.apply_factory_step(run_id, step, window, cx);
+    }
+
+    /// **Mark as done** on run `run_id`, stuck: close its current attempt's
+    /// tab, so its agent stops working the worktree, and complete the run
+    /// by hand ([`mark_done_run`]), not as a failure. Nothing is pushed, no
+    /// PR is opened or changed and no work of the run's is touched; only a
+    /// rebase it left in progress is aborted, as on Stop. An item
+    /// counts as completed: its chain goes on as after a normal completion
+    /// ([`Self::factory_chain_finished`]), so it is marked only in its turn
+    /// and, unless it is the last, once started ([`chain_allows_mark_done`]),
+    /// else a note says why. Only the run itself is marked, never its whole
+    /// chain; a split idea (its items carry the work) is not marked.
+    pub(crate) fn factory_mark_done(
+        &mut self,
+        run_id: &str,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if !self.factory_actionable(run_id, cx) {
+            return;
+        }
+        // An idea split into items (stopped or not) is moved on by them.
+        if self.factory_chain_of(run_id).as_deref() == Some(run_id) {
+            return;
+        }
+        // An item only in its turn, and once the next item has a branch
+        // to be cut from.
+        if let Some((idea, _)) = self.factory_item_of(run_id) {
+            let items = self.factory_chain_items(&idea);
+            let allowed = self
+                .factory
+                .runs
+                .get(run_id)
+                .is_some_and(|l| chain_allows_mark_done(&l.run, &items));
+            if !allowed {
+                let task = self.factory_task(run_id).map(|(n, _)| n).unwrap_or_default();
+                self.set_error_note(format!("‘{task}’: {ITEM_MARK_DONE_NOTE}"));
+                cx.notify();
+                return;
+            }
+        }
+        let Some(live) = self.factory.runs.get(run_id).filter(|l| {
+            l.held() && !matches!(l.run.state, RunState::Completed | RunState::Split { .. })
+        }) else {
+            return;
+        };
+        if let Some(tab_id) = live.run.current().and_then(|a| a.tab_id) {
+            let key = live.member_key.clone();
+            self.close_tab_in(&key, tab_id, window, cx);
+        }
+        let now = super::now_stamp();
+        let tasks_root = self.data_dir.join("tasks");
+        let Some(live) = self.factory.runs.get_mut(run_id) else {
+            return;
+        };
+        live.typing_answer = None;
+        live.idle_since = None;
+        let runs_dir = ::factory::runs_dir(&tasks_root, &live.task_slug);
+        if mark_done_run(&mut live.run, &live.blueprint, &runs_dir, &now) != Step::Finish {
+            return;
+        }
+        // As a completion's `Step::Finish` does, without its "finished"
+        // notification: the owner just did this.
+        self.save_factory_run(run_id, cx);
+        // Marked at a conflict or catch-up stage: the rebase it may have
+        // left is aborted, as on Stop, before the chain's next item can
+        // put the worktree on its branch (it waits on the abort,
+        // [`queued_waits_on_jobs`]).
+        self.factory_abort_left_rebase(run_id, cx);
+        self.factory_chain_finished(run_id, cx);
+        // The last item of a stopped chain: the idea is done with too.
+        if let Some((idea, _)) = self.factory_item_of(run_id) {
+            let items = self.factory_chain_items(&idea);
+            if let Some(live) = self
+                .factory
+                .runs
+                .get_mut(&idea)
+                .filter(|l| l.held() && stopped_chain_done(&l.run, &items))
+            {
+                live.run.mark_done(&live.blueprint, &now);
+                self.save_factory_run(&idea, cx);
+            }
+        }
+        cx.notify();
+        // Its slot, and its chain's next item, may start.
+        self.factory_drain_queue(window, cx);
     }
 
     /// Stop split idea `idea` ([`Run::stop_idea`]): its current item's tab
@@ -11044,6 +11563,39 @@ mod tests {
         assert!(sources.iter().all(|s| !s.replaces_builtin));
     }
 
+    #[cfg(unix)]
+    #[test]
+    fn a_fifo_or_huge_workflow_is_listed_as_unreadable_without_blocking() {
+        use std::os::unix::ffi::OsStrExt as _;
+        let data = tempfile::tempdir().unwrap();
+        let fifo_dir = data.path().join("factory").join("workflows").join("fifo");
+        std::fs::create_dir_all(&fifo_dir).unwrap();
+        let c = std::ffi::CString::new(fifo_dir.join("blueprint.yaml").as_os_str().as_bytes())
+            .unwrap();
+        // SAFETY: `c` is a valid NUL-terminated path for the call.
+        assert_eq!(unsafe { libc::mkfifo(c.as_ptr(), 0o600) }, 0);
+        write_workflow(data.path(), "huge", &format!("{}#{}\n", named_yaml("Huge"), "x".repeat(256 * 1024)));
+        let path = data.path().to_path_buf();
+        let (tx, rx) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            let _ = tx.send(load_workflows(&path));
+        });
+        let sources = rx
+            .recv_timeout(std::time::Duration::from_secs(5))
+            .expect("loading the workflows blocked on a FIFO");
+        let err = |label: &str| {
+            sources
+                .iter()
+                .find(|s| s.label == label)
+                .unwrap_or_else(|| panic!("{label} is listed"))
+                .workflow
+                .clone()
+                .unwrap_err()
+        };
+        assert!(err("fifo").contains("not a regular file"), "{}", err("fifo"));
+        assert!(err("huge").contains("over 256 KB"), "{}", err("huge"));
+    }
+
     #[test]
     fn a_user_workflow_named_like_a_builtin_replaces_it_and_says_so() {
         let data = tempfile::tempdir().unwrap();
@@ -11285,6 +11837,227 @@ mod tests {
         assert_eq!(after_stale_approval(Ok(Some(review.clone()))), StaleApproval::Hold(review));
         // Unreadable: stays as it is.
         assert_eq!(after_stale_approval(Err(std::io::Error::other("x"))), StaleApproval::Stay);
+    }
+
+    /// A run on the built-in workflow, at its first stage, with a kept
+    /// skill no one approved for repo `repo` in `store`: `(live, key, kept
+    /// SKILL.md)`.
+    fn run_with_kept_skill(wt: &Path, repo: &Path, store: &Path) -> (LiveRun, String, PathBuf) {
+        let live = live_run(wt.to_str().unwrap(), &[3]);
+        let key = ::factory::repo_key(repo);
+        let kept = store.join(&key).join("verify").join("SKILL.md");
+        std::fs::create_dir_all(kept.parent().unwrap()).unwrap();
+        std::fs::write(&kept, "# Verify\n\nStart the app.\n").unwrap();
+        (live, key, kept)
+    }
+
+    /// Run `live` moved on to a verify attempt.
+    fn at_verify(live: &mut LiveRun) {
+        let mut attempt = live.run.attempts[0].clone();
+        attempt.stage = "verify".into();
+        live.run.attempts.push(attempt);
+        live.run.state = RunState::Running { stage: "verify".into() };
+    }
+
+    #[test]
+    fn early_approval_skips_the_verify_hold() {
+        let (wt, repo, data) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+        let store = skill_store(data.path());
+        let (mut live, key, kept) = run_with_kept_skill(wt.path(), repo.path(), &store);
+        // Asked as the run starts, hours before verify.
+        assert!(early_skill_due(&live.blueprint, &live.run));
+        let review = early_skill_review(&live.blueprint, &live.run, wt.path(), &store, &key)
+            .unwrap()
+            .expect("the kept skill to approve up front");
+        assert_eq!((review.source.as_str(), review.path.as_path()), ("kept", kept.as_path()));
+        // Approving it early records the approval only: the run is not held.
+        assert!(::factory::approve_skill(&store, &key, &review).unwrap());
+        assert!(!held_for_skill(&live.run));
+        // Nothing left to ask, and verify starts without stopping.
+        assert_eq!(early_skill_review(&live.blueprint, &live.run, wt.path(), &store, &key).unwrap(), None);
+        at_verify(&mut live);
+        assert_eq!(prepare_verify_launch(&mut live, "verify", &store, Some(repo.path())), Ok(None));
+        assert!(live.run.current().unwrap().inputs.contains_key("skills"), "handed its skills");
+    }
+
+    #[test]
+    fn edited_after_early_approval_still_holds() {
+        let (wt, repo, data) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+        let store = skill_store(data.path());
+        let (mut live, key, kept) = run_with_kept_skill(wt.path(), repo.path(), &store);
+        let review = early_skill_review(&live.blueprint, &live.run, wt.path(), &store, &key)
+            .unwrap()
+            .expect("asked up front");
+        assert!(::factory::approve_skill(&store, &key, &review).unwrap());
+        // Another run's verify adds a gotcha after the early approval.
+        std::fs::write(&kept, "# Verify\n\nStart the app.\n\n- Gotcha: wait for the port.\n").unwrap();
+        // Asked again, for the skill as it is now.
+        let again = early_skill_review(&live.blueprint, &live.run, wt.path(), &store, &key)
+            .unwrap()
+            .expect("asked again for the changed skill");
+        assert_ne!(again.fingerprint, review.fingerprint);
+        // Left unapproved, verify still stops and asks, as today.
+        at_verify(&mut live);
+        let held = prepare_verify_launch(&mut live, "verify", &store, Some(repo.path()))
+            .unwrap()
+            .expect("held for the changed skill");
+        assert_eq!(held, again);
+        live.run.hold_for_skill(held);
+        assert!(held_for_skill(&live.run));
+        // Held: the hold asks, not the early card.
+        assert!(!early_skill_due(&live.blueprint, &live.run));
+    }
+
+    #[test]
+    fn an_ask_read_after_a_change_cannot_be_approved() {
+        let (wt, repo, data) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+        let store = skill_store(data.path());
+        let (_, key, kept) = run_with_kept_skill(wt.path(), repo.path(), &store);
+        let a = ::factory::skill_to_review(wt.path(), &store, &key).unwrap().unwrap();
+        // A at review time, B as the card reads it.
+        std::fs::write(&kept, "# Verify\n\nSomething else.\n").unwrap();
+        let ask = skill_ask(&store, &key, wt.path(), a.clone(), None);
+        assert!(ask.problem.is_some(), "{ask:?}");
+        assert!(!ask.approvable());
+        assert!(!ask_reusable(&ask, &a, &key, wt.path(), None), "read again next time");
+        assert_eq!(early_approval(&a, Some(&ask)), EarlyApproval::Changed);
+        // Back to A: what is shown is A, and may be approved.
+        std::fs::write(&kept, "# Verify\n\nStart the app.\n").unwrap();
+        let ask = skill_ask(&store, &key, wt.path(), a.clone(), None);
+        assert_eq!((ask.problem.as_deref(), ask.text.as_str()), (None, "# Verify\n\nStart the app.\n"));
+        assert!(ask.approvable());
+        assert!(ask_reusable(&ask, &a, &key, wt.path(), None));
+    }
+
+    #[test]
+    fn a_failed_read_gives_an_ask_that_cannot_be_approved() {
+        let (wt, repo, data) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+        let store = skill_store(data.path());
+        let (_, key, kept) = run_with_kept_skill(wt.path(), repo.path(), &store);
+        let review = ::factory::skill_to_review(wt.path(), &store, &key).unwrap().unwrap();
+        std::fs::remove_file(&kept).unwrap();
+        let ask = skill_ask(&store, &key, wt.path(), review.clone(), None);
+        let problem = ask.problem.clone().expect("the skill is gone");
+        assert!(problem.starts_with("no verification skill"), "{problem}");
+        assert!(ask.text.is_empty() && !ask.approvable());
+        assert!(!ask_reusable(&ask, &review, &key, wt.path(), None));
+    }
+
+    #[test]
+    fn a_review_naming_another_file_is_neither_shown_nor_approvable() {
+        // A held run's review comes from its run.json: one pointing at any
+        // file but the skill verify would use is not read at all.
+        let (wt, repo, data) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+        let store = skill_store(data.path());
+        let (_, key, _) = run_with_kept_skill(wt.path(), repo.path(), &store);
+        let mut review = ::factory::skill_to_review(wt.path(), &store, &key).unwrap().unwrap();
+        let other = data.path().join("Other.app");
+        std::fs::write(&other, "#!/bin/sh\necho hi\n").unwrap();
+        review.path = other.clone();
+        let ask = skill_ask(&store, &key, wt.path(), review.clone(), None);
+        let problem = ask.problem.clone().expect("refused");
+        assert!(problem.contains("not the verification skill"), "{problem}");
+        assert!(ask.text.is_empty() && !ask.approvable());
+        // The right path but the other source: refused too.
+        let mut swapped = ::factory::skill_to_review(wt.path(), &store, &key).unwrap().unwrap();
+        swapped.source = "repo".into();
+        assert!(!skill_ask(&store, &key, wt.path(), swapped, None).approvable());
+    }
+
+    #[test]
+    fn early_approve_approves_only_the_skill_drawn() {
+        let review = |fp: &str| ::factory::SkillReview {
+            source: "kept".into(),
+            path: "/s/SKILL.md".into(),
+            fingerprint: fp.into(),
+        };
+        let ask = |fp: &str, problem: Option<&str>| SkillAsk {
+            key: "k".into(),
+            worktree: "/wt".into(),
+            review: review(fp),
+            base: None,
+            diff: None,
+            text: String::new(),
+            cut: false,
+            files: Vec::new(),
+            problem: problem.map(str::to_string),
+        };
+        assert_eq!(early_approval(&review("a"), Some(&ask("a", None))), EarlyApproval::Approve);
+        // A board read replaced it between the frame and the click.
+        assert_eq!(early_approval(&review("a"), Some(&ask("b", None))), EarlyApproval::Changed);
+        assert_eq!(early_approval(&review("a"), Some(&ask("a", Some("x")))), EarlyApproval::Changed);
+        assert_eq!(early_approval(&review("a"), None), EarlyApproval::Gone);
+    }
+
+    #[test]
+    fn a_repo_skills_ask_names_its_other_files() {
+        let (wt, repo, data) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+        let store = skill_store(data.path());
+        let dir = wt.path().join("skills").join("verification");
+        std::fs::create_dir_all(dir.join("lib")).unwrap();
+        std::fs::write(dir.join("SKILL.md"), "# Verify\n").unwrap();
+        std::fs::write(dir.join("start.sh"), "npm start").unwrap();
+        std::fs::write(dir.join("lib").join("a.sh"), "x").unwrap();
+        let key = ::factory::repo_key(repo.path());
+        let review = ::factory::skill_to_review(wt.path(), &store, &key).unwrap().unwrap();
+        let ask = skill_ask(&store, &key, wt.path(), review, None);
+        assert!(ask.approvable(), "{ask:?}");
+        assert_eq!(ask.files, vec!["lib/a.sh".to_string(), "start.sh".to_string()]);
+    }
+
+    #[test]
+    fn a_long_skill_is_shown_cut_at_a_whole_character() {
+        let bytes = "abé".as_bytes();
+        assert_eq!(head_text(bytes, 8), ("abé".to_string(), false));
+        // `é` is two bytes: three bytes would cut it in two.
+        assert_eq!(head_text(bytes, 3), ("ab".to_string(), true));
+        assert_eq!(head_text(bytes, 4), ("abé".to_string(), false));
+    }
+
+    #[test]
+    fn no_early_ask_once_verify_has_started() {
+        let mut live = live_run("/wt", &[3]);
+        assert!(early_skill_due(&live.blueprint, &live.run));
+        // Its verify stage reached: a later verify re-run is the hold's.
+        at_verify(&mut live);
+        assert!(!early_skill_due(&live.blueprint, &live.run));
+        live.run.state = RunState::Running { stage: "implement".into() };
+        let mut back = live.run.attempts[0].clone();
+        back.stage = "implement".into();
+        live.run.attempts.push(back);
+        assert!(!early_skill_due(&live.blueprint, &live.run), "after verify, back at implement");
+    }
+
+    #[test]
+    fn no_early_ask_without_a_verify_stage() {
+        let (wt, repo, data) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+        let store = skill_store(data.path());
+        let (live, key, _) = run_with_kept_skill(wt.path(), repo.path(), &store);
+        // The same run on a workflow that verifies is asked.
+        assert!(early_skill_review(&live.blueprint, &live.run, wt.path(), &store, &key).unwrap().is_some());
+        let mut bp = live.blueprint.clone();
+        for stage in bp.stages.values_mut() {
+            stage.verifies = false;
+        }
+        assert_eq!(bp.verify_stage(), None);
+        assert!(!early_skill_due(&bp, &live.run));
+        assert_eq!(early_skill_review(&bp, &live.run, wt.path(), &store, &key).unwrap(), None);
+        // Nor once the run has ended, nor for a split idea, whose items
+        // verify, nor for an item still waiting its turn.
+        let ask = |state: RunState, item: Option<u32>| {
+            let mut run = live.run.clone();
+            run.state = state;
+            run.item = item;
+            early_skill_due(&live.blueprint, &run)
+        };
+        assert!(ask(RunState::Running { stage: "triage".into() }, None));
+        assert!(ask(RunState::Queued { since: "1".into() }, None), "a run waiting for a slot");
+        assert!(ask(RunState::Running { stage: "triage".into() }, Some(2)), "an item under way");
+        assert!(!ask(RunState::Completed, None));
+        assert!(!ask(RunState::Failed { stage: "triage".into(), reason: "x".into() }, None));
+        assert!(!ask(RunState::Split { items: 2 }, None));
+        assert!(!ask(RunState::Queued { since: "1".into() }, Some(2)));
+        assert!(!ask(RunState::Held { on: 1 }, Some(2)));
     }
 
     #[test]
@@ -14257,6 +15030,23 @@ mod tests {
     }
 
     #[test]
+    fn a_deliver_read_does_not_go_on_once_the_run_ended() {
+        // The read began on the run's only attempt: it goes on while that
+        // attempt runs. Stop and Mark as done add no attempt, but end it.
+        let bp = Blueprint::builtin();
+        let (run, _) = Run::start("r1", "t1", "x", &bp, BTreeMap::new(), "1");
+        assert!(deliver_goes_on(&run, 1));
+        assert!(!deliver_goes_on(&run, 0), "a later attempt has its own read");
+        let mut marked = run.clone();
+        assert_eq!(marked.mark_done(&bp, "2"), Step::Finish);
+        assert_eq!(marked.attempts.len(), 1);
+        assert!(!deliver_goes_on(&marked, 1));
+        let mut stopped = run.clone();
+        stopped.stop(&bp, "2");
+        assert!(!deliver_goes_on(&stopped, 1));
+    }
+
+    #[test]
     fn a_failed_resolve_leaves_no_rebase_in_progress() {
         use super::super::factory_link::tests::{Fixture, git};
         // A task worktree, linked, whose branch conflicts with origin/main.
@@ -14281,6 +15071,11 @@ mod tests {
         assert!(wt.rebase_in_progress(&f.wt).unwrap());
         let mut run = run_at_sync_base(&bp);
         run.foreman_done(&bp, synced.outcome(), synced.outputs("origin/main"), "2");
+        // Marked done by hand while its agent resolves: the rebase is the
+        // app's to abort, as on Stop.
+        let mut marked = run.clone();
+        assert_eq!(marked.mark_done(&bp, "3"), Step::Finish);
+        assert!(may_leave_a_rebase(&bp, &marked));
         // The agent gives up without aborting the rebase.
         run.apply_result(&bp, ::factory::StageResult::Fail { reason: "stuck".into() }, "3");
         assert!(matches!(&run.state, RunState::Failed { stage, .. } if stage == "resolve_conflicts"));
@@ -14333,6 +15128,7 @@ mod tests {
         assert!(!sync_waits_on_jobs(&run, &bp, false));
         let (other, _) = Run::start("r2", "t1", "x", &bp, BTreeMap::new(), "1");
         assert!(!sync_waits_on_jobs(&other, &bp, true));
+        assert!(!queued_waits_on_jobs(&other, &bp, true));
         // A failure at the catch-up stage that keeps its conflicts may
         // have left one too (an item's branch refused mid-rebase); one at
         // any other stage cannot.
@@ -14343,6 +15139,31 @@ mod tests {
         let (mut run, _) = Run::start("r1", "t1", "x", &bp, BTreeMap::new(), "1");
         run.foreman_failed("no", "2");
         assert!(!may_leave_a_rebase(&bp, &run));
+        // Marked done at its catch-up stage too; not at any other, and not
+        // a run that completed on its own.
+        let mut run = run_at_sync_base(&bp);
+        run.mark_done(&bp, "2");
+        assert!(may_leave_a_rebase(&bp, &run));
+        let (mut run, _) = Run::start("r1", "t1", "x", &bp, BTreeMap::new(), "1");
+        run.mark_done(&bp, "2");
+        assert!(!may_leave_a_rebase(&bp, &run));
+        let mut run = run_at_sync_base(&bp);
+        run.state = RunState::Completed;
+        assert!(!may_leave_a_rebase(&bp, &run));
+    }
+
+    #[test]
+    fn a_queued_item_waits_for_the_abort_a_mark_started() {
+        let bp = Blueprint::builtin();
+        let (_, items) = split_chain(2);
+        // Item 1 is queued: it puts the worktree on its branch first, so it
+        // waits while a job (an abort) runs there.
+        assert!(matches!(items[0].state, RunState::Queued { .. }));
+        assert!(queued_waits_on_jobs(&items[0], &bp, true));
+        assert!(!queued_waits_on_jobs(&items[0], &bp, false));
+        // A run that is not an item does not, unless at a catch-up stage.
+        let (run, _) = Run::start("r1", "t1", "x", &bp, BTreeMap::new(), "1");
+        assert!(!queued_waits_on_jobs(&run, &bp, true));
     }
 
     #[test]
@@ -14722,6 +15543,24 @@ esac"#;
         // An end with nothing in flight changes nothing.
         jobs.end("t1");
         assert!(!jobs.busy("t1"));
+    }
+
+    #[test]
+    fn a_push_in_flight_keeps_the_next_item_waiting() {
+        // Item 1 marked done while its push is out: item 2 is queued, but
+        // the push reads the worktree's HEAD, so item 2 waits until it
+        // returns.
+        let bp = Blueprint::builtin();
+        let (_, mut items) = split_chain(2);
+        let task = items[0].task_id.clone();
+        let mut jobs = WorktreeJobs::default();
+        jobs.begin(&task); // the push, as `push_and_open_pr` starts it
+        assert_eq!(items[0].mark_done(&bp, "2"), Step::Finish);
+        assert!(::factory::chain_advance(&mut items, "idea", 1, "3").is_some());
+        assert!(matches!(items[1].state, RunState::Queued { .. }));
+        assert!(queued_waits_on_jobs(&items[1], &bp, jobs.busy(&task)));
+        jobs.end(&task); // the push returned
+        assert!(!queued_waits_on_jobs(&items[1], &bp, jobs.busy(&task)));
     }
 
     #[test]
@@ -16432,6 +17271,108 @@ esac"#;
         let (split, items) = split_chain(1);
         assert!(!awaits_split_approval(&split, &bp));
         assert!(!awaits_split_approval(&items[0], &bp));
+    }
+
+    #[test]
+    fn mark_done_unsplit_idea_drops_items() {
+        let data = tempfile::tempdir().unwrap();
+        let tasks_root = data.path().join("tasks");
+        let bp = Blueprint::builtin();
+        // Items a crashed split left, for an idea still awaiting approval.
+        let (_, items) = split_chain(2);
+        let mut idea = planned_idea(&bp, 2);
+        let runs_dir = ::factory::runs_dir(&tasks_root, "t");
+        save_runs(&tasks_root, "t", &items);
+        assert_eq!(mark_done_run(&mut idea, &bp, &runs_dir, "3"), Step::Finish);
+        assert_eq!(idea.state, RunState::Completed);
+        assert!(idea.marked_done_at.is_some());
+        assert!(idea_item_ids_on_disk(&runs_dir, "idea").is_empty());
+        // Any other run keeps what is on disk.
+        let (_, items) = split_chain(2);
+        save_runs(&tasks_root, "t", &items);
+        let (_, mut more) = split_chain(1);
+        let mut item = more.remove(0);
+        item.state = RunState::Running { stage: "implement".into() };
+        assert_eq!(mark_done_run(&mut item, &bp, &runs_dir, "3"), Step::Finish);
+        assert_eq!(idea_item_ids_on_disk(&runs_dir, "idea").len(), 2);
+    }
+
+    #[test]
+    fn an_item_is_marked_done_only_in_its_turn_and_once_cut() {
+        let (idea, mut items) = split_chain(3);
+        // Item 1, queued and never started: item 2 would be cut from a
+        // branch that was never made.
+        assert!(matches!(items[0].state, RunState::Queued { .. }));
+        assert!(!chain_allows_mark_done(&items[0], &items));
+        // Once its branch is cut, it may be.
+        items[0].cut_from = Some("abc".into());
+        assert!(chain_allows_mark_done(&items[0], &items));
+        // Item 2 while item 1 is still open: never, cut or not.
+        items[1].cut_from = Some("def".into());
+        assert!(!chain_allows_mark_done(&items[1], &items));
+        // An attempt that opened its tab counts as cut too (a run saved
+        // before cut points were kept).
+        items[1].cut_from = None;
+        items[0].state = RunState::Completed;
+        assert!(!chain_allows_mark_done(&items[1], &items));
+        let bp = Blueprint::builtin();
+        items[1].state = RunState::Queued { since: "3".into() };
+        assert!(matches!(items[1].dequeue(&bp, "3"), Step::Start { .. }));
+        items[1].current_mut().unwrap().tab_id = Some(7);
+        assert!(chain_allows_mark_done(&items[1], &items));
+        // The last item, never started, once the ones before it completed:
+        // nothing is cut from it.
+        items[1].state = RunState::Completed;
+        assert!(items[2].attempts.is_empty() && items[2].cut_from.is_none());
+        assert!(chain_allows_mark_done(&items[2], &items));
+        // A run that is not an item: always.
+        assert!(chain_allows_mark_done(&idea, &items));
+    }
+
+    #[test]
+    fn mark_done_item_lets_chain_continue() {
+        let data = tempfile::tempdir().unwrap();
+        let runs_dir = data.path().join("runs");
+        let bp = Blueprint::builtin();
+        let (mut idea, mut items) = split_chain(2);
+        assert!(matches!(items[1].state, RunState::Held { on: 1 }));
+        // Item 1 is stuck waiting on you; marked done, the next item is
+        // released as after a normal completion.
+        items[0].state = RunState::NeedsYou { stage: "implement".into(), question: "?".into() };
+        assert_eq!(mark_done_run(&mut items[0], &bp, &runs_dir, "3"), Step::Finish);
+        assert_eq!(
+            ::factory::chain_advance(&mut items, "idea", 1, "4").as_deref(),
+            Some(items[1].id.as_str())
+        );
+        assert!(matches!(items[1].state, RunState::Queued { .. }));
+        // The last item marked done builds the chain, and a reload finds it
+        // so too.
+        assert_eq!(mark_done_run(&mut items[1], &bp, &runs_dir, "5"), Step::Finish);
+        let refs: Vec<&Run> = items.iter().collect();
+        assert!(chain_built(&idea, &refs));
+        assert!(repair_chain(&mut idea, &mut items, "6"));
+        assert_eq!(idea.state, RunState::Completed);
+        assert!(idea.marked_done_at.is_none(), "the idea itself was built, not marked");
+    }
+
+    #[test]
+    fn a_stopped_chain_whose_items_are_all_marked_done_is_done() {
+        let bp = Blueprint::builtin();
+        let (mut idea, mut items) = split_chain(2);
+        assert!(idea.stop_idea(&mut items, &bp, "3"));
+        assert!(!stopped_chain_done(&idea, &items));
+        // Item 1 marked done: item 2 is still stopped, and Retry resumes it.
+        assert_eq!(items[0].mark_done(&bp, "4"), Step::Finish);
+        assert!(!stopped_chain_done(&idea, &items));
+        // Item 2 too: nothing is left to build, and Retry would park.
+        assert_eq!(items[1].mark_done(&bp, "5"), Step::Finish);
+        assert!(stopped_chain_done(&idea, &items));
+        assert_eq!(idea.clone().retry_idea(&mut items.clone(), &bp, None, "6"), Step::Park);
+        // Only a stopped idea: a split one completes as its chain is built.
+        let (split, mut built) = split_chain(1);
+        built[0].mark_done(&bp, "4");
+        assert!(!stopped_chain_done(&split, &built));
+        assert!(!stopped_chain_done(&items[0], &items), "not an idea");
     }
 
     #[test]

@@ -15,6 +15,7 @@ use super::factory_graph::{
 };
 use super::factory_view::fv_button;
 use super::new_task::task_input;
+use super::workflows_chat::{ChatState, chat_width};
 use super::workflows_panel::Panel;
 use crate::workspace::factory::{Origin, WorkflowSource, load_workflows, loaded_workflows};
 use crate::workspace::factory_board::edge_label;
@@ -22,7 +23,10 @@ use crate::workspace::workflow_edit::{
     Edit, EditOp, OVERWRITE_QUESTION, SaveOutcome, apply_edit, delete_question,
     TextField, discard_draft, draft_wait, keep_draft, open_source, save_edit,
 };
-use crate::workspace::workflow_store::{clear_draft, delete, draft_key, duplicate};
+use crate::workspace::workflow_store::{
+    clear_draft, content_hash, delete, draft_key, duplicate, read_folder,
+};
+use crate::workspace::workflows_watch::{DiskAction, WorkflowsWatch, disk_action, touched, unless_kept};
 
 /// The workflow list's width.
 const LIST_W: f32 = 220.0;
@@ -316,6 +320,17 @@ pub(crate) struct WorkflowsView {
     draft_written: Option<std::time::Instant>,
     /// A timer is on its way to write the pending draft.
     draft_timer: bool,
+    /// The watch on `factory/` that reloads the page when a workflow
+    /// changes on disk; dropped with the page. `None` when it could not
+    /// start.
+    watch: Option<WorkflowsWatch>,
+    /// The hash of the files on disk when "This workflow changed on disk."
+    /// was asked, and of those "Keep mine" was answered for (not asked
+    /// again until they change again, or another workflow is shown).
+    disk_asked: Option<u64>,
+    disk_kept: Option<Option<u64>>,
+    /// The chat about the chosen workflow, in the column right of it.
+    pub chat: ChatState,
 }
 
 /// A question the page asks under its header.
@@ -325,7 +340,17 @@ pub(super) enum Ask {
     Overwrite,
     /// Delete or Cancel.
     Delete,
+    /// The open workflow changed on disk under unsaved changes: Reload
+    /// (dropping them) or Keep mine.
+    ChangedOnDisk,
 }
+
+/// The question [`Ask::ChangedOnDisk`] asks.
+const CHANGED_ON_DISK: &str = "This workflow changed on disk.";
+
+/// How often the page looks for changes on disk, and how long it lets a
+/// burst of them settle before acting.
+const WATCH_TICK: std::time::Duration = std::time::Duration::from_millis(250);
 
 impl WorkflowsView {
     /// Write the pending draft of the workflow being edited, if any.
@@ -391,6 +416,11 @@ impl HarnessWorkspace {
     pub(crate) fn open_workflows_view(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.take_factory_view(cx);
         if self.workflows_view.is_none() {
+            // Watched before it is listed: a change made while listing
+            // still comes as an event.
+            let watch = WorkflowsWatch::start(&self.data_dir.join("factory"))
+                .inspect_err(|e| log::warn!("cannot watch the workflows for changes: {e}"))
+                .ok();
             let sources = load_workflows(&self.data_dir);
             let first = list_rows(&sources).first().map(|r| r.index);
             self.workflows_view = Some(WorkflowsView {
@@ -409,7 +439,12 @@ impl HarnessWorkspace {
                 draft_pending: false,
                 draft_written: None,
                 draft_timer: false,
+                watch,
+                disk_asked: None,
+                disk_kept: None,
+                chat: ChatState::default(),
             });
+            self.workflows_watch_changes(window, cx);
             self.workflows_choose(first, window, cx);
         }
         if let Some(view) = &self.workflows_view {
@@ -449,6 +484,8 @@ impl HarnessWorkspace {
         view.menu_open = false;
         view.picker_open = None;
         view.asking = None;
+        view.disk_asked = None;
+        view.disk_kept = None;
         view.editing = view
             .chosen
             .filter(|i| entry_kind(&view.sources, *i) == EntryKind::Yours)
@@ -464,6 +501,7 @@ impl HarnessWorkspace {
             self.set_error_note(why);
         }
         self.workflows_build_panel(window, cx);
+        self.workflows_chat_follow(window, cx);
         cx.notify();
     }
 
@@ -482,7 +520,7 @@ impl HarnessWorkspace {
     /// List every workflow again as it is on disk (New Task's list too) and
     /// show the one at `origin` (none when `None` or gone), keeping
     /// `selected` when it has it.
-    fn workflows_reload(
+    pub(super) fn workflows_reload(
         &mut self,
         origin: Option<Origin>,
         selected: Selection,
@@ -497,6 +535,177 @@ impl HarnessWorkspace {
         view.sources = sources;
         let index = origin.and_then(|o| view.sources.iter().position(|s| s.origin == o));
         self.workflows_show(index, selected, window, cx);
+    }
+
+    /// Show the chosen workflow as the app just wrote it (a chat turn or
+    /// its undo; never under unsaved changes): a draft left equal to the
+    /// old files would come back as changes over the new ones, so it goes.
+    /// Reloaded now, so the page's own write is what the watch then finds.
+    pub(super) fn workflows_reload_written(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let data_dir = self.data_dir.clone();
+        let Some(view) = self.workflows_view.as_mut() else {
+            return;
+        };
+        let origin = view.chosen.and_then(|i| view.sources.get(i)).map(|s| s.origin.clone());
+        view.draft_pending = false;
+        if let Some(edit) = view.editing.as_ref() {
+            discard_draft(&data_dir, edit);
+        }
+        let selected = view.selected.clone();
+        self.workflows_reload(origin, selected, window, cx);
+    }
+
+    /// List every workflow again as it is on disk, the open one left as it
+    /// is (its edits, the question asked, the text box typed in) while it is
+    /// still listed as the same kind of entry; else as
+    /// [`Self::workflows_reload`] shows it. Except under unsaved changes:
+    /// then the list is left as it was, the workflow still shown, and
+    /// `false` says the page must ask (Reload drops them and lists again;
+    /// Keep mine lets Save write the files back).
+    #[must_use]
+    fn workflows_reload_list(&mut self, window: &mut Window, cx: &mut Context<Self>) -> bool {
+        let sources = load_workflows(&self.data_dir);
+        self.factory.workflows = loaded_workflows(&sources);
+        let Some(view) = self.workflows_view.as_mut() else {
+            return true;
+        };
+        let was = view
+            .chosen
+            .filter(|i| *i < view.sources.len())
+            .map(|i| {
+                let s = &view.sources[i];
+                (s.origin.clone(), s.label.clone(), entry_kind(&view.sources, i))
+            });
+        // A built-in is told from the others by its name.
+        let index = was.as_ref().and_then(|(origin, label, _)| {
+            sources
+                .iter()
+                .position(|s| s.origin == *origin && (*origin != Origin::Builtin || s.label == *label))
+        });
+        let same = match (index, &was) {
+            (Some(i), Some((_, _, kind))) => entry_kind(&sources, i) == *kind,
+            (None, None) => true,
+            _ => false,
+        };
+        if same {
+            view.sources = sources;
+            view.chosen = index;
+            view.refresh();
+            cx.notify();
+        } else if view.editing.as_ref().is_some_and(|e| e.dirty) {
+            return false;
+        } else {
+            view.sources = sources;
+            let selected = view.selected.clone();
+            self.workflows_show(index, selected, window, cx);
+        }
+        true
+    }
+
+    /// Look for changes on disk while the page is open (see
+    /// `workflows_watch`): every `WATCH_TICK`, and a burst that tick to
+    /// settle. Ends when the page closes or is opened anew.
+    fn workflows_watch_changes(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(rx) = self
+            .workflows_view
+            .as_ref()
+            .and_then(|v| v.watch.as_ref())
+            .map(|w| w.rx.clone())
+        else {
+            return;
+        };
+        cx.spawn_in(window, async move |ws, cx| {
+            loop {
+                match rx.try_recv() {
+                    Ok(first) => {
+                        cx.background_executor().timer(WATCH_TICK).await;
+                        let paths: Vec<std::path::PathBuf> =
+                            std::iter::once(first).chain(rx.try_iter()).collect();
+                        if ws
+                            .update_in(cx, |ws, window, cx| ws.workflows_disk_changed(&paths, window, cx))
+                            .is_err()
+                        {
+                            break;
+                        }
+                    }
+                    Err(e) if e.is_empty() => {
+                        cx.background_executor().timer(WATCH_TICK).await;
+                        // Still this page's watch: closing the page drops it.
+                        let ours = ws.update(cx, |ws, _| {
+                            ws.workflows_view
+                                .as_ref()
+                                .and_then(|v| v.watch.as_ref())
+                                .is_some_and(|w| w.rx.same_channel(&rx))
+                        });
+                        if !matches!(ours, Ok(true)) {
+                            break;
+                        }
+                    }
+                    Err(_) => break,
+                }
+            }
+        })
+        .detach();
+    }
+
+    /// Workflow files changed on disk (`paths`, relative to `factory/`):
+    /// the open workflow shown as it is now (asked first when it has
+    /// unsaved changes), the list read again.
+    fn workflows_disk_changed(
+        &mut self,
+        paths: &[std::path::PathBuf],
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let data_dir = self.data_dir.clone();
+        let Some(view) = self.workflows_view.as_ref() else {
+            return;
+        };
+        let origin = view
+            .chosen
+            .and_then(|i| view.sources.get(i))
+            .map(|s| s.origin.clone());
+        let (open_touched, list_touched) = touched(&data_dir.join("factory"), origin.as_ref(), paths);
+        let disk_hash = match &origin {
+            Some(Origin::Folder(dir) | Origin::Legacy(dir)) if open_touched => {
+                read_folder(dir).ok().map(|f| content_hash(&f))
+            }
+            _ => None,
+        };
+        let shown_hash = view.editing.as_ref().and_then(|e| e.opened_hash);
+        let dirty = view.editing.as_ref().is_some_and(|e| e.dirty);
+        let kept = view.disk_kept;
+        let ask = match disk_action(shown_hash, disk_hash, dirty, open_touched, list_touched) {
+            DiskAction::Ignore => false,
+            DiskAction::AskReload => {
+                // The list changed too: read it again, the edit left as it is.
+                if list_touched {
+                    let _ = self.workflows_reload_list(window, cx);
+                }
+                true
+            }
+            DiskAction::Reload => {
+                // Nothing unsaved, so a draft left equal to the old files
+                // would come back as changes over the new ones.
+                if let Some(edit) = view.editing.as_ref() {
+                    discard_draft(&data_dir, edit);
+                }
+                let selected = view.selected.clone();
+                self.workflows_reload(origin, selected, window, cx);
+                false
+            }
+            DiskAction::ReloadList => !self.workflows_reload_list(window, cx),
+        };
+        if ask
+            && unless_kept(DiskAction::AskReload, disk_hash, kept) == DiskAction::AskReload
+            && let Some(view) = self.workflows_view.as_mut()
+            // Save's and Delete's questions are left to their answers.
+            && !matches!(view.asking, Some(Ask::Overwrite | Ask::Delete))
+        {
+            view.asking = Some(Ask::ChangedOnDisk);
+            view.disk_asked = disk_hash;
+            cx.notify();
+        }
     }
 
     /// Apply `op` to the workflow being edited (one of yours only): its
@@ -819,6 +1028,7 @@ impl HarnessWorkspace {
                     .min_h_0()
                     .child(self.render_workflow(view, hx, window, cx)),
             )
+            .children(self.render_workflow_chat(view, hx, cx))
             .into_any_element()
     }
 
@@ -978,12 +1188,16 @@ impl HarnessWorkspace {
             .into_any_element()
     }
 
-    /// The width the graph may take: the window less the sidebar, the list
-    /// and the graph's margin (the panel is under the graph, not beside it).
+    /// The width the graph may take: the window less the sidebar, the list,
+    /// the chat column and the graph's margin (the panel is under the
+    /// graph, not beside it).
     fn workflows_graph_width(&self, window: &Window) -> f32 {
         let mut w = f32::from(window.viewport_size().width);
         if self.prefs.sidebar_open {
             w -= self.prefs.sidebar_width + SPLITTER_W;
+        }
+        if let Some(view) = self.workflows_view.as_ref() {
+            w -= chat_width(view);
         }
         w - LIST_W - 1.0 - 2.0 * GRAPH_PAD
     }
@@ -1454,6 +1668,7 @@ impl HarnessWorkspace {
     ) -> AnyElement {
         let (text, yes) = match ask {
             Ask::Overwrite => (OVERWRITE_QUESTION.to_string(), "Overwrite"),
+            Ask::ChangedOnDisk => (CHANGED_ON_DISK.to_string(), "Reload"),
             Ask::Delete => {
                 let name = view
                     .chosen
@@ -1463,6 +1678,7 @@ impl HarnessWorkspace {
                 (delete_question(&name), "Delete")
             }
         };
+        let no = if ask == Ask::ChangedOnDisk { "Keep mine" } else { "Cancel" };
         div()
             .id("workflows-question")
             .role(gpui::Role::Alert)
@@ -1478,9 +1694,14 @@ impl HarnessWorkspace {
             .border_color(hx.border)
             .child(div().flex_1().min_w_0().text_xs().text_color(hx.tx0).child(text))
             .child(
-                fv_button("workflows-question-cancel", "Cancel", false, true, hx).on_click(cx.listener(
-                    |ws, _, _, cx| {
+                fv_button("workflows-question-cancel", no, false, true, hx).on_click(cx.listener(
+                    move |ws, _, _, cx| {
                         if let Some(view) = ws.workflows_view.as_mut() {
+                            // Keep mine: not asked again about these files;
+                            // Save still asks before overwriting them.
+                            if ask == Ask::ChangedOnDisk && view.asking == Some(ask) {
+                                view.disk_kept = Some(view.disk_asked);
+                            }
                             view.asking = None;
                         }
                         cx.notify();
@@ -1490,6 +1711,7 @@ impl HarnessWorkspace {
             .child(
                 fv_button("workflows-question-yes", yes, true, true, hx)
                     .when(ask == Ask::Delete, |d| d.border_color(hx.red).text_color(hx.red))
+                    .when(ask == Ask::ChangedOnDisk, |d| d.tooltip(tip("Drops your unsaved changes")))
                     .on_click(cx.listener(move |ws, _, window, cx| {
                         // Only while the question is still up.
                         if ws.workflows_view.as_ref().and_then(|v| v.asking) != Some(ask) {
@@ -1498,6 +1720,26 @@ impl HarnessWorkspace {
                         match ask {
                             Ask::Overwrite => ws.workflows_save(true, window, cx),
                             Ask::Delete => ws.workflows_delete(window, cx),
+                            Ask::ChangedOnDisk => {
+                                // Discard reloads; with nothing unsaved
+                                // (saved meanwhile) it does nothing, so
+                                // reload here.
+                                let dirty = ws
+                                    .workflows_view
+                                    .as_ref()
+                                    .and_then(|v| v.editing.as_ref())
+                                    .is_some_and(|e| e.dirty);
+                                if dirty {
+                                    ws.workflows_discard(window, cx);
+                                } else if let Some(view) = ws.workflows_view.as_ref() {
+                                    let origin = view
+                                        .chosen
+                                        .and_then(|i| view.sources.get(i))
+                                        .map(|s| s.origin.clone());
+                                    let selected = view.selected.clone();
+                                    ws.workflows_reload(origin, selected, window, cx);
+                                }
+                            }
                         }
                     })),
             )

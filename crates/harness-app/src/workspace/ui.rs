@@ -15,6 +15,7 @@ mod diff_edit;
 mod factory_graph;
 mod factory_list;
 mod factory_record;
+mod factory_skill;
 pub(crate) mod factory_view;
 mod new_task;
 pub(crate) mod ports_panel;
@@ -31,6 +32,7 @@ pub(crate) mod sidebar;
 mod start_specialists;
 mod tool_panel;
 pub(crate) mod workflows_view;
+mod workflows_chat;
 mod workflows_panel;
 
 use super::*;

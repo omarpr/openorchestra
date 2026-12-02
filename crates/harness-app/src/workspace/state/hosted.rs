@@ -501,7 +501,11 @@ impl HarnessWorkspace {
                 })
                 .map(|(_, ix, _)| ix);
             match replace_at.or(freed) {
-                Some(ix) if ix <= pane.tabs.len() => pane.tabs.insert(ix, tab),
+                // Never before the pinned Factory tab.
+                Some(ix) if ix <= pane.tabs.len() => {
+                    let ix = clamp_drop_index(pane, ix);
+                    pane.tabs.insert(ix, tab)
+                }
                 _ => pane.tabs.push(tab),
             }
             pane.active = new_id;

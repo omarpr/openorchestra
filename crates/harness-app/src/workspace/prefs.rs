@@ -185,6 +185,8 @@ pub(crate) struct Prefs {
     #[serde(default)]
     pub(crate) diff_base: DiffBase,
     pub(crate) review_overview: crate::review_overview::ReviewPreferences,
+    #[serde(default)]
+    pub(crate) workflow_chat: crate::workspace::workflow_chat::ChatPreferences,
     pub(crate) sidebar_width: f32,
     /// Width of the right-hand tools panel (Files / Git / Review).
     /// Kept as `diff_width` in prefs.json so existing installs don't reset.
@@ -211,6 +213,13 @@ pub(crate) struct Prefs {
     /// Row order in the Ports tool tab. Absent in older prefs → port ascending.
     #[serde(default)]
     pub(crate) ports_sort: crate::ports::PortSort,
+    /// How the sidebar's PROJECTS list is ordered (its reorder panel's sort
+    /// choice). Absent or unknown → the manual order; older builds ignore it.
+    #[serde(default, deserialize_with = "super::sidebar_sort::SidebarSort::deserialize_lenient")]
+    pub(crate) projects_sort: super::sidebar_sort::SidebarSort,
+    /// How the sidebar's TASKS list is ordered, as [`Prefs::projects_sort`].
+    #[serde(default, deserialize_with = "super::sidebar_sort::SidebarSort::deserialize_lenient")]
+    pub(crate) tasks_sort: super::sidebar_sort::SidebarSort,
     /// Unified or side-by-side bodies. Absent in older prefs files, which land
     /// on `Unified` — what they were already showing.
     #[serde(default)]
@@ -292,6 +301,7 @@ impl Default for Prefs {
             collapsed_sections: Default::default(),
             diff_base: DiffBase::default(),
             review_overview: Default::default(),
+            workflow_chat: Default::default(),
             sidebar_width: 280.0,
             diff_width: 380.0,
             diff_location: DiffLocation::Dock,
@@ -300,6 +310,8 @@ impl Default for Prefs {
             device_udid: None,
             device_frame: true,
             ports_sort: Default::default(),
+            projects_sort: Default::default(),
+            tasks_sort: Default::default(),
             diff_view: DiffView::default(),
             diff_list_width: 280.0,
             sidebar_open: true,
@@ -712,9 +724,56 @@ mod device_frame_pref_tests {
         // An older prefs file has no label.
         std::fs::write(&path, r#"{"dark": true, "sidebar_width": 260, "diff_width": 420, "review_overview": {}}"#).unwrap();
         assert_eq!(load_prefs(&path).linear_label, "factory");
+        assert_eq!(load_prefs(&path).workflow_chat, Default::default());
         assert_eq!(Prefs::default().linear_label, "factory");
         // A label typed blank is the default again.
         assert_eq!(linear_label_or_default("   "), "factory");
         assert_eq!(linear_label_or_default("  ready-for-ai "), "ready-for-ai");
+    }
+}
+
+#[cfg(test)]
+mod sidebar_sort_prefs_tests {
+    use super::{Prefs, load_prefs, save_prefs_to};
+    use crate::workspace::sidebar_sort::SidebarSort;
+
+    #[test]
+    fn sidebar_sorts_survive_a_disk_round_trip() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("prefs.json");
+        let mut prefs = Prefs::default();
+        assert_eq!((prefs.projects_sort, prefs.tasks_sort), (SidebarSort::Manual, SidebarSort::Manual));
+        prefs.projects_sort = SidebarSort::NameDesc;
+        prefs.tasks_sort = SidebarSort::NameAsc;
+        save_prefs_to(&path, &prefs);
+        let back = load_prefs(&path);
+        assert_eq!(back.projects_sort, SidebarSort::NameDesc);
+        assert_eq!(back.tasks_sort, SidebarSort::NameAsc);
+    }
+
+    #[test]
+    fn prefs_without_the_sorts_or_with_unknown_ones_load_as_manual() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("prefs.json");
+        let prefs = Prefs {
+            sidebar_width: 300.0,
+            ..Default::default()
+        };
+        let mut json: serde_json::Value = serde_json::to_value(&prefs).unwrap();
+        let map = json.as_object_mut().unwrap();
+        // An older build's file: no sort fields at all.
+        map.remove("projects_sort");
+        map.remove("tasks_sort");
+        std::fs::write(&path, serde_json::to_string(&json).unwrap()).unwrap();
+        let back = load_prefs(&path);
+        assert_eq!((back.projects_sort, back.tasks_sort), (SidebarSort::Manual, SidebarSort::Manual));
+        assert_eq!(back.sidebar_width, 300.0, "the rest of the file still loads");
+        // A newer build's choice this one doesn't know.
+        let map = json.as_object_mut().unwrap();
+        map.insert("tasks_sort".into(), "by_colour".into());
+        std::fs::write(&path, serde_json::to_string(&json).unwrap()).unwrap();
+        let back = load_prefs(&path);
+        assert_eq!(back.tasks_sort, SidebarSort::Manual);
+        assert_eq!(back.sidebar_width, 300.0, "the rest of the file still loads");
     }
 }

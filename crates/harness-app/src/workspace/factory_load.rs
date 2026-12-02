@@ -9,8 +9,9 @@ use std::sync::{Mutex, MutexGuard};
 
 use ::factory::{Blueprint, Layout, Rerun, Run, RunState};
 
+use super::factory::{SkillAsk, ask_reusable, held_for_skill, run_skill_review, skill_ask};
 use super::factory_board::{
-    ArchivedCache, BoardEntry, SnapshotCache, brief_files, factory_summary, load_board,
+    ArchivedCache, BoardEntry, EntryWorkflow, SnapshotCache, brief_files, factory_summary, load_board,
 };
 
 /// What [`LoadGate::request`] says to do.
@@ -111,6 +112,22 @@ pub(crate) struct BoardRequest {
     /// The worktree each run this instance has loaded works in; any other
     /// run's is its task's member's.
     pub run_cwds: HashMap<String, PathBuf>,
+    /// What to work out each run's verification skill ask from; `None`
+    /// works out none.
+    pub skills: Option<SkillRequest>,
+}
+
+/// What a board load needs to work out the verification skill each run
+/// asks the owner to approve ([`skill_asks`]).
+pub(crate) struct SkillRequest {
+    /// Where openOrchestra keeps the repos' skills and approvals.
+    pub store: PathBuf,
+    /// Each repo's main worktree, by repo (project) name: its key
+    /// ([`::factory::repo_key`]) is what skills are approved under.
+    pub repo_roots: HashMap<String, PathBuf>,
+    /// The asks the last read found, by run id: one for the same skill as
+    /// it is now is kept, not compared and read again.
+    pub known: HashMap<String, SkillAsk>,
 }
 
 /// A background board load's result, with the caches it took.
@@ -120,6 +137,9 @@ pub(crate) struct BoardRead {
     pub locked_elsewhere: Option<HashSet<String>>,
     pub snapshots: SnapshotCache,
     pub archived: ArchivedCache,
+    /// The verification skill each run asks the owner to approve, by run
+    /// id; `None` when not asked to work them out.
+    pub skill_asks: Option<HashMap<String, SkillAsk>>,
 }
 
 /// The board, read from disk, with the files each waiting run's review
@@ -134,15 +154,12 @@ pub(crate) fn read_board(req: BoardRequest) -> BoardRead {
         mut archived,
         probe,
         run_cwds,
+        skills,
     } = req;
     let mut entries = load_board(&tasks_root, &tasks, &mut snapshots, &mut archived);
     // An archived task's run is never reviewed: it offers no action.
     for e in entries.iter_mut().filter(|e| !e.archived) {
-        let worktree = run_cwds.get(&e.run.id).cloned().or_else(|| {
-            let task = tasks.iter().find(|t| t.id == e.task_id)?;
-            Some(task.members.first()?.path.clone())
-        });
-        if let Some(worktree) = worktree {
+        if let Some(worktree) = run_worktree(e, &tasks, &run_cwds) {
             e.brief_files = brief_files(&e.run, &worktree);
         }
     }
@@ -166,12 +183,84 @@ pub(crate) fn read_board(req: BoardRequest) -> BoardRead {
             .map(|e| e.run.id.clone())
             .collect()
     });
+    let skill_asks = skills.map(|req| skill_asks(&entries, &tasks, &run_cwds, req));
     BoardRead {
         entries,
         locked_elsewhere,
         snapshots,
         archived,
+        skill_asks,
     }
+}
+
+/// The worktree board run `e` works in: `run_cwds`' (the runs this
+/// instance has loaded), else its task's member's.
+fn run_worktree(e: &BoardEntry, tasks: &[worktrees::Task], run_cwds: &HashMap<String, PathBuf>) -> Option<PathBuf> {
+    run_cwds.get(&e.run.id).cloned().or_else(|| {
+        let task = tasks.iter().find(|t| t.id == e.task_id)?;
+        Some(task.members.first()?.path.clone())
+    })
+}
+
+/// The verification skill each of `entries`' runs asks the owner to
+/// approve ([`run_skill_review`]): a task's newest run, not archived, on a
+/// workflow of its own that verifies (or held for its skill, whatever its
+/// workflow), in its worktree (`run_cwds`', else
+/// its task's member's). An ask `req` already knows for the same skill as
+/// it is now is kept as it is.
+fn skill_asks(
+    entries: &[BoardEntry],
+    tasks: &[worktrees::Task],
+    run_cwds: &HashMap<String, PathBuf>,
+    req: SkillRequest,
+) -> HashMap<String, SkillAsk> {
+    let SkillRequest { store, repo_roots, mut known } = req;
+    let mut keys: HashMap<String, String> = HashMap::new();
+    let mut out = HashMap::new();
+    for e in entries.iter().filter(|e| e.newest && !e.archived) {
+        // A run held for its skill needs no workflow to show it: the hold
+        // names it.
+        let bp = match &e.workflow {
+            EntryWorkflow::Own(bp) => Some(bp.as_ref()),
+            _ if held_for_skill(&e.run) => None,
+            _ => continue,
+        };
+        let Some(root) = repo_roots.get(&e.repo) else {
+            continue;
+        };
+        let key = keys
+            .entry(e.repo.clone())
+            .or_insert_with(|| ::factory::repo_key(root))
+            .clone();
+        let key = key.as_str();
+        let Some(worktree) = run_worktree(e, tasks, run_cwds) else {
+            continue;
+        };
+        let review = match bp {
+            Some(bp) => run_skill_review(bp, &e.run, &worktree, &store, key),
+            None => Ok(e.run.skill_review.clone()),
+        };
+        let review = match review {
+            Ok(Some(review)) => review,
+            Ok(None) => continue,
+            Err(err) => {
+                log::warn!("could not check the verification skill of factory run {} ({err})", e.run.id);
+                continue;
+            }
+        };
+        // An approval made since the last read, here or elsewhere, changes
+        // what the diff is against.
+        let base = ::factory::approved_fingerprint(&store, key, &review.source).unwrap_or_else(|err| {
+            log::warn!("could not read the skill approvals of {key} ({err})");
+            None
+        });
+        let ask = match known.remove(&e.run.id) {
+            Some(ask) if ask_reusable(&ask, &review, key, &worktree, base.as_deref()) => ask,
+            _ => skill_ask(&store, key, &worktree, review, base),
+        };
+        out.insert(e.run.id.clone(), ask);
+    }
+    out
 }
 
 /// A few values worked out from a key, kept so they are worked out again
@@ -522,6 +611,89 @@ mod tests {
         assert_eq!(cache.get(&[], noon, 0), (0, String::new()));
     }
 
+    #[test]
+    fn a_board_read_finds_the_skill_each_run_asks_to_approve() {
+        let (dir, repo) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+        let store = dir.path().join("store");
+        let wt = dir.path().join("wt");
+        std::fs::create_dir_all(&wt).unwrap();
+        let key = ::factory::repo_key(repo.path());
+        let kept = store.join(&key).join("verify").join("SKILL.md");
+        std::fs::create_dir_all(kept.parent().unwrap()).unwrap();
+        std::fs::write(&kept, "# Verify\n").unwrap();
+        let entry = |id: &str, archived: bool, own: bool| {
+            let mut e = done_today(id, "1");
+            e.run.state = RunState::Running { stage: "triage".into() };
+            e.archived = archived;
+            if own {
+                e.workflow = super::super::factory_board::EntryWorkflow::Own(std::sync::Arc::new(Blueprint::builtin()));
+            }
+            e
+        };
+        // Under way on a workflow that verifies; archived; with no workflow
+        // of its own (from before runs kept one, so no verify stage).
+        let entries = vec![entry("a", false, true), entry("b", true, true), entry("c", false, false)];
+        let cwds: HashMap<String, PathBuf> =
+            ["a", "b", "c"].iter().map(|id| (id.to_string(), wt.clone())).collect();
+        let request = |known: HashMap<String, SkillAsk>| SkillRequest {
+            store: store.clone(),
+            repo_roots: HashMap::from([("r".to_string(), repo.path().to_path_buf())]),
+            known,
+        };
+        let asks = skill_asks(&entries, &[], &cwds, request(HashMap::new()));
+        assert_eq!(asks.keys().collect::<Vec<_>>(), vec!["a"]);
+        let ask = &asks["a"];
+        assert_eq!((ask.review.path.as_path(), ask.text.as_str(), ask.cut), (kept.as_path(), "# Verify\n", false));
+        assert_eq!(ask.diff, None, "never approved: the whole skill shows");
+        // One known for the same skill is kept, not read again.
+        let mut known = ask.clone();
+        known.text = "as read before".into();
+        let again = skill_asks(&entries, &[], &cwds, request(HashMap::from([("a".to_string(), known.clone())])));
+        assert_eq!(again["a"].text, "as read before");
+        // Unless an approval was made since it was worked out.
+        known.base = Some("approved elsewhere".into());
+        let again = skill_asks(&entries, &[], &cwds, request(HashMap::from([("a".to_string(), known)])));
+        assert_eq!(again["a"].text, "# Verify\n", "worked out again");
+        // Approved: nothing asks.
+        assert!(::factory::approve_skill(&store, &key, &ask.review).unwrap());
+        assert!(skill_asks(&entries, &[], &cwds, request(HashMap::new())).is_empty());
+        // A gotcha added since: what changed shows.
+        std::fs::write(&kept, "# Verify\n- wait for the port\n").unwrap();
+        let changed = skill_asks(&entries, &[], &cwds, request(HashMap::new()));
+        let diff = changed["a"].diff.clone().expect("what changed since the approval");
+        assert_eq!(diff.added, vec!["- wait for the port".to_string()]);
+    }
+
+    #[test]
+    fn a_known_ask_is_kept_only_for_the_same_skill_and_approval() {
+        let review = |fp: &str| ::factory::SkillReview {
+            source: "kept".into(),
+            path: "/s/SKILL.md".into(),
+            fingerprint: fp.into(),
+        };
+        let known = SkillAsk {
+            key: "k".into(),
+            worktree: "/wt".into(),
+            review: review("b"),
+            base: Some("a".into()),
+            diff: None,
+            text: String::new(),
+            cut: false,
+            files: Vec::new(),
+            problem: None,
+        };
+        let wt = Path::new("/wt");
+        assert!(ask_reusable(&known, &review("b"), "k", wt, Some("a")));
+        // The skill changed.
+        assert!(!ask_reusable(&known, &review("c"), "k", wt, Some("a")));
+        // Another approval since: the diff was against the old one.
+        assert!(!ask_reusable(&known, &review("b"), "k", wt, Some("a2")));
+        assert!(!ask_reusable(&known, &review("b"), "k", wt, None));
+        // Another repo, or worktree.
+        assert!(!ask_reusable(&known, &review("b"), "k2", wt, Some("a")));
+        assert!(!ask_reusable(&known, &review("b"), "k", Path::new("/wt2"), Some("a")));
+    }
+
     fn keep_prompt(root: &Path, slug: &str, run_id: &str, stage: &str, n: u32) {
         let dir = ::factory::runs_dir(root, slug);
         ::factory::keep_prompt(&dir, run_id, stage, n, "the prompt").unwrap();
@@ -566,6 +738,7 @@ mod tests {
             archived: ArchivedCache::new(),
             probe,
             run_cwds: HashMap::new(),
+            skills: None,
         };
         let read = read_board(request(Some(HashSet::from(["b-new".to_string()]))));
         let mut ids: Vec<&str> = read.entries.iter().map(|e| e.run.id.as_str()).collect();
@@ -617,6 +790,7 @@ mod tests {
             archived: ArchivedCache::new(),
             probe: None,
             run_cwds: HashMap::from([("b1".to_string(), cwd.clone())]),
+            skills: None,
         });
         let files = |id: &str| {
             read.entries.iter().find(|e| e.run.id == id).unwrap().brief_files.clone()

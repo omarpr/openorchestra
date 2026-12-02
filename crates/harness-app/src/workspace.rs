@@ -153,6 +153,11 @@ enum TabContent {
     /// An in-app web page. The pane owns the URL and title; the tab's
     /// `title` mirrors its label (`BrowserPane::label`) for the strip.
     Browser(Entity<crate::browser_pane::BrowserPane>),
+    /// A factory task's run, shown in place: a marker, like `Diff`. The run
+    /// pane it draws lives on the workspace (`task_run_panes`, by task id).
+    /// Pinned first in the strip and never saved: it is derived from the
+    /// task having a run (see `HarnessWorkspace::ensure_factory_tab`).
+    Factory,
 }
 
 #[derive(Default)]
@@ -249,10 +254,10 @@ fn reorder_base<T: Clone>(disk: Vec<T>, current: &[T]) -> Vec<T> {
 
 /// Reorder panel geometry at the default 16 px rem: its width, a row's
 /// height (text + padding + gap; at least the 22 px grip box), and the
-/// title, Done button and padding around the list.
+/// title, sort choice, its note, Done button and padding around the list.
 const REORDER_PANEL_W: f32 = 240.0;
 const REORDER_ROW_H: f32 = 32.0;
-const REORDER_PANEL_CHROME_H: f32 = 80.0;
+const REORDER_PANEL_CHROME_H: f32 = 136.0;
 const REORDER_PANEL_MARGIN: f32 = 8.0;
 
 /// Where the reorder panel goes for a click-derived `origin` (x, y): moved
@@ -357,6 +362,9 @@ impl Tab {
     /// tab's URL and title from its pane.
     fn kind_tag(&self, cx: &App) -> Option<crate::panes_state::TabRecordKind> {
         use crate::panes_state::TabRecordKind as K;
+        if !self.persisted() {
+            return None;
+        }
         Some(match &self.content {
             TabContent::Browser(pane) => {
                 let pane = pane.read(cx);
@@ -365,7 +373,8 @@ impl Tab {
                     title: pane.title().map(str::to_string),
                 }
             }
-            TabContent::File { .. } => return None,
+            // Turned away by `persisted` above; listed for the match.
+            TabContent::File { .. } | TabContent::Factory => return None,
             TabContent::ReviewOverview(overview) => K::ReviewOverview(overview.last_report.clone()),
             TabContent::Chat(_) => K::Chat,
             TabContent::Diff => K::Diff,
@@ -375,6 +384,18 @@ impl Tab {
                 None => K::Shell,
             },
         })
+    }
+
+    /// Whether `save_panes` records this tab. File tabs belong to zed's
+    /// service workspace; the Factory tab is derived from the task's run, so
+    /// panes.json never holds a kind older builds sharing it can't read.
+    fn persisted(&self) -> bool {
+        !matches!(self.content, TabContent::File { .. } | TabContent::Factory)
+    }
+
+    /// The pinned Factory tab: first in its strip, never closed or dragged.
+    pub(crate) fn pinned(&self) -> bool {
+        matches!(self.content, TabContent::Factory)
     }
 
     /// This tab as `save_panes` records it; `None` for tabs never saved.
@@ -657,6 +678,61 @@ impl PaneSet {
                 .map_or(0, |tab| tab.id);
         }
     }
+
+    fn has_factory_tab(&self) -> bool {
+        self.tabs.iter().any(Tab::pinned)
+    }
+
+    /// Put a Factory tab with id `id` first, unless the set has one. It
+    /// becomes active only when `activate` says so or the set shows no tab;
+    /// otherwise the tab on screen (a restored one, say) stays. Returns
+    /// whether it added one.
+    fn add_factory_tab(&mut self, id: u64, activate: bool) -> bool {
+        if self.has_factory_tab() {
+            return false;
+        }
+        if activate || self.active_tab().is_none() {
+            self.active = id;
+        }
+        self.tabs.insert(
+            0,
+            Tab {
+                agent: None,
+                id,
+                title: "Factory".to_string(),
+                content: TabContent::Factory,
+            },
+        );
+        true
+    }
+
+    /// The order after dropping tab `dragged` onto tab `onto` (`dragged`
+    /// takes `onto`'s place), with the pinned tabs left first: a pinned tab
+    /// doesn't move, and nothing lands before one.
+    fn dropped_order(&self, dragged: u64, onto: u64) -> Vec<u64> {
+        let ids: Vec<u64> = self.tabs.iter().map(|t| t.id).collect();
+        if self.tabs.iter().any(|t| t.id == dragged && t.pinned()) {
+            return ids;
+        }
+        let mut order = reordered(&ids, dragged, onto);
+        if let Some(at) = order.iter().position(|i| *i == dragged) {
+            let to = clamp_drop_index(self, at);
+            let id = order.remove(at);
+            order.insert(to, id);
+        }
+        order
+    }
+}
+
+/// How many pinned tabs lead `pane`'s strip: 1 with a Factory tab, else 0.
+fn pinned_count(pane: &PaneSet) -> usize {
+    pane.tabs.iter().take_while(|t| t.pinned()).count()
+}
+
+/// Index `to` for a tab moved or inserted into `pane`, kept after its pinned
+/// tabs.
+fn clamp_drop_index(pane: &PaneSet, to: usize) -> usize {
+    to.max(pinned_count(pane))
 }
 
 /// How many worktree pane sets stay live at once.
@@ -827,6 +903,22 @@ pub struct HarnessWorkspace {
     /// The Factory view, drawn in place of the center while set
     /// (`ui/factory_view.rs`). Not persisted.
     factory_view: Option<ui::factory_view::FactoryView>,
+    /// The run panes of tasks' Factory tabs, by task id: each the run-scoped
+    /// state the Factory page holds for its own pane (`ui/factory_view.rs`).
+    /// Not persisted.
+    task_run_panes: HashMap<String, ui::factory_view::RunPane>,
+    /// The task whose Factory tab was on screen at the last frame
+    /// (`sync_factory_tab_shown`): its run pane is the one kept up to date,
+    /// and the board refreshes while it is.
+    factory_tab_seen: Option<String>,
+    /// The board's refresh loop (`ensure_factory_refresh`): one, shared by
+    /// the Factory page and the task Factory tab on screen, and none while
+    /// neither is. Dropped, and so stopped, once neither is.
+    factory_refresh: Option<gpui::Task<()>>,
+    /// Runs on the board, not loaded here, whose lease another openOrchestra
+    /// instance held when the board was last read with the Factory page or a
+    /// task's Factory tab on screen: they get its note and no action.
+    factory_locked_elsewhere: std::collections::HashSet<String>,
     /// The Workflows page, drawn in place of the center while set
     /// (`ui/workflows_view.rs`); never at the same time as the Factory
     /// view. Not persisted.
@@ -1157,6 +1249,7 @@ mod diff_rows;
 mod navigation;
 mod prefs;
 mod render;
+mod sidebar_sort;
 pub(crate) use agents::*;
 pub(crate) use diff_rows::*;
 pub(crate) use prefs::*;
@@ -1171,8 +1264,10 @@ mod factory_trust;
 mod factory_screen;
 mod factory_link;
 mod linear;
+mod workflow_chat;
 mod workflow_edit;
 mod workflow_store;
+mod workflows_watch;
 mod agent_restart;
 mod coordinator;
 pub(crate) mod lifecycle;

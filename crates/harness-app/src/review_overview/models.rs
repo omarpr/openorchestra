@@ -1,6 +1,7 @@
 //! The model menus use each CLI's own catalog so model IDs and aliases stay current.
 
-use super::{CLAUDE_REVIEW_ARGS, PI_REVIEW_ARGS, ReviewCli, RunControl};
+use super::{CLAUDE_REVIEW_ARGS, PI_REVIEW_ARGS, ReviewCli};
+use crate::headless_run::RunControl;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::collections::HashSet;
@@ -94,6 +95,7 @@ pub(crate) fn discover(cli: ReviewCli, cwd: &Path) -> Result<Vec<ReviewModel>, S
     let run = RunControl {
         cancelled: Arc::new(AtomicBool::new(false)),
         deadline: Instant::now() + Duration::from_secs(10),
+        cancelled_text: "Overview cancelled.",
     };
     let output = run
         .capture(&mut command, input, CATALOG_BYTES)?

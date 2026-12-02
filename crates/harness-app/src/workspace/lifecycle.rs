@@ -424,6 +424,8 @@ impl HarnessWorkspace {
 
         if let Some(tid) = &plan.task_id {
             self.shutdown_task_broker(tid);
+            // Its Factory tabs go with its panes, and their run pane too.
+            self.task_run_panes.remove(tid);
             for m in &plan.members {
                 let pane_key = a2a_broker::task_member_pane_key(tid, &m.worktree_id);
                 self.teardown_sessions(&pane_key);

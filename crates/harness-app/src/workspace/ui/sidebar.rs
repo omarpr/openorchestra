@@ -604,7 +604,11 @@ impl HarnessWorkspace {
                 .pt(px(4.0));
             // Rows keep their height (`flex_none`): as flex items they would
             // otherwise squash to fit before the body ever scrolled.
-            for task in &self.data.tasks {
+            for task in crate::workspace::sidebar_sort::sorted_by_name(
+                &self.data.tasks,
+                self.prefs.tasks_sort,
+                |t| &t.name,
+            ) {
                 body = body.child(div().flex_none().child(self.render_task_row(hx, task, cx)));
             }
             // An open TASKS with nothing in it read as a stray header; one
@@ -642,7 +646,7 @@ impl HarnessWorkspace {
                 .min_h_0()
                 .overflow_y_scroll()
                 .pt(px(4.0));
-            for repo in &self.data.repos {
+            for repo in self.repos_shown() {
                 body = body.child(
                     div()
                         .flex_none()

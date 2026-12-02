@@ -39,14 +39,21 @@ pub(crate) fn content_hash(folder: &WorkflowFolder) -> u64 {
 /// interrupted save is undone first (see [`recover`]).
 pub(crate) fn read_folder(dir: &Path) -> io::Result<WorkflowFolder> {
     recover(dir)?;
-    let yaml = std::fs::read_to_string(dir.join(YAML))?;
+    let mut budget = MAX_WORKFLOW_BYTES;
+    let yaml = read_workflow_file(&dir.join(YAML), &mut budget)?;
+    let files = prompt_files(dir)?;
+    check_prompt_count(files.len())?;
     let mut prompts = std::collections::BTreeMap::new();
-    for file in prompt_files(dir)? {
-        let text = std::fs::read_to_string(dir.join(STAGES).join(&file))?;
+    for file in files {
+        let text = read_workflow_file(&dir.join(STAGES).join(&file), &mut budget)?;
         prompts.insert(format!("{STAGES}/{file}"), text);
     }
     Ok(WorkflowFolder { yaml, prompts })
 }
+
+// One reader for every workflow file, the factory's own: regular files
+// only, never through a link or blocking, within the size limits.
+pub(crate) use ::factory::{MAX_WORKFLOW_BYTES, check_prompt_count, read_workflow_file};
 
 /// The `*.md` file names in `dir/stages`, none when it is missing.
 fn prompt_files(dir: &Path) -> io::Result<Vec<String>> {
@@ -221,22 +228,26 @@ fn crash_point(point: &'static str) -> io::Result<()> {
     Ok(())
 }
 
+/// The file name of the prompt key `key` when a save can write it: a
+/// `stages/<stem>.md` with a stem of `[A-Za-z0-9_-]`.
+pub(crate) fn prompt_file_name(key: &str) -> Option<&str> {
+    key.strip_prefix("stages/").filter(|f| {
+        f.strip_suffix(".md").is_some_and(|stem| {
+            !stem.is_empty()
+                && stem
+                    .chars()
+                    .all(|c| c.is_ascii_alphanumeric() || c == '_' || c == '-')
+        })
+    })
+}
+
 /// The prompt file names of `folder`, each `stages/<stem>.md` with a stem
 /// of `[A-Za-z0-9_-]`, and no two equal ignoring case (macOS and Windows
 /// would write them as one file).
 fn prompt_file_names(folder: &WorkflowFolder) -> Result<Vec<&str>, SaveError> {
     let mut files: Vec<&str> = Vec::new();
     for key in folder.prompts.keys() {
-        let file = key
-            .strip_prefix("stages/")
-            .filter(|f| {
-                f.strip_suffix(".md").is_some_and(|stem| {
-                    !stem.is_empty()
-                        && stem
-                            .chars()
-                            .all(|c| c.is_ascii_alphanumeric() || c == '_' || c == '-')
-                })
-            })
+        let file = prompt_file_name(key)
             .ok_or_else(|| SaveError::Invalid(format!("{key} is not a stages/<stage>.md file")))?;
         if let Some(twin) = files.iter().find(|f| f.eq_ignore_ascii_case(file)) {
             return Err(SaveError::Invalid(format!(
@@ -1152,6 +1163,62 @@ mod tests {
                 "leftovers cleared after {point}"
             );
         }
+    }
+
+    /// `read_folder(dir)` on another thread: `None` when it has not
+    /// returned in 5 s (it blocked).
+    fn read_folder_in_time(dir: &Path) -> Option<Result<WorkflowFolder, String>> {
+        let dir = dir.to_path_buf();
+        let (tx, rx) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            let _ = tx.send(read_folder(&dir).map_err(|e| e.to_string()));
+        });
+        rx.recv_timeout(std::time::Duration::from_secs(5)).ok()
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_fifo_for_a_workflow_file_is_refused_without_blocking() {
+        use std::os::unix::ffi::OsStrExt as _;
+        let data = tempfile::tempdir().unwrap();
+        let dir = data.path().join("mine");
+        std::fs::create_dir_all(&dir).unwrap();
+        let yaml = dir.join("blueprint.yaml");
+        let c = std::ffi::CString::new(yaml.as_os_str().as_bytes()).unwrap();
+        // SAFETY: `c` is a valid NUL-terminated path for the call.
+        assert_eq!(unsafe { libc::mkfifo(c.as_ptr(), 0o600) }, 0);
+        let read = read_folder_in_time(&dir).expect("the read blocked on a FIFO");
+        let err = read.unwrap_err();
+        assert!(err.contains("not a regular file"), "{err}");
+    }
+
+    #[test]
+    fn an_oversized_workflow_is_refused() {
+        let data = tempfile::tempdir().unwrap();
+        let dir = data.path().join("mine");
+        let origin = Origin::Folder(dir.clone());
+        save_folder(&origin, &ready(), None).unwrap();
+        // One prompt file over 256 KB.
+        let big = dir.join("stages").join("big.md");
+        std::fs::write(&big, "x".repeat(256 * 1024 + 1)).unwrap();
+        let err = read_folder_in_time(&dir).unwrap().unwrap_err();
+        assert!(err.contains("big.md is over 256 KB"), "{err}");
+        // Each under the cap, over 2 MB in all.
+        std::fs::remove_file(&big).unwrap();
+        for i in 0..9 {
+            std::fs::write(dir.join("stages").join(format!("p{i}.md")), "y".repeat(250 * 1024)).unwrap();
+        }
+        let err = read_folder_in_time(&dir).unwrap().unwrap_err();
+        assert!(err.contains("over 2 MB in all"), "{err}");
+        // Too many prompt files, each tiny.
+        for i in 0..9 {
+            std::fs::remove_file(dir.join("stages").join(format!("p{i}.md"))).unwrap();
+        }
+        for i in 0..=::factory::MAX_PROMPT_FILES {
+            std::fs::write(dir.join("stages").join(format!("n{i}.md")), "z").unwrap();
+        }
+        let err = read_folder_in_time(&dir).unwrap().unwrap_err();
+        assert!(err.contains("more than 200 prompt files"), "{err}");
     }
 
     #[test]
