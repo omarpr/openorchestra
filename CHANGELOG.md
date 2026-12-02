@@ -12,6 +12,8 @@ Unreleased is empty.
 
 ## Unreleased
 
+## 1.8.0 - 2026-12-02
+
 ### Added
 
 - Workflows: a chat panel changes a custom workflow from a description. The agent edits a working copy and replies in formatted Markdown; the app checks the change, lists what it would change, saves it only when you answer Yes, and each change can be undone; it can't make a workflow unattended or change approval steps. For now the chat is available on macOS, with Codex or Claude Code. The page also reloads when a workflow's files change on disk; with unsaved changes it asks first.
