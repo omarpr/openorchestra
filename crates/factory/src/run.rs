@@ -26,6 +26,13 @@ pub const MAX_ITEMS: usize = 12;
 /// The reason a run the user stopped carries in its `Failed` state.
 pub const STOPPED_REASON: &str = "stopped by you";
 
+/// The reason the unfinished attempt of a run marked done by hand
+/// ([`Run::mark_done`]) carries in its `Fail` result. Recorded as a `Fail`,
+/// a result shape every build reads (dev and release builds share the run
+/// files); with the run's `marked_done_at` it reads as ended by you, not
+/// as a failure ([`Run::ended_by_you`]).
+pub const ENDED_REASON: &str = "ended by you";
+
 /// The reasons a run is held ([`Run::hold`]): its PR stays a draft and the
 /// run waits for the owner, completed.
 pub const HOLD_RISK_HIGH: &str = "Merge risk high";
@@ -175,6 +182,10 @@ pub struct Run {
     /// posts each once).
     #[serde(default)]
     pub linear_posted: Vec<String>,
+    /// When the owner marked the run done by hand (RFC 3339,
+    /// [`Run::mark_done`]); `None` for a run that finished on its own.
+    #[serde(default)]
+    pub marked_done_at: Option<String>,
 }
 
 /// What a run parked from its agent's screen waits on.
@@ -238,6 +249,28 @@ fn rfc3339_secs(stamp: &str) -> Option<i64> {
     let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
     let days = era * 146_097 + doe - 719_468;
     Some(days * 86_400 + hh * 3600 + mm * 60 + ss - offset)
+}
+
+/// The RFC 3339 stamp, in UTC, of `secs` seconds since the Unix epoch
+/// (`1970-01-01T00:03:20Z` for 200): [`rfc3339_secs`] the other way.
+fn rfc3339_of_secs(secs: i64) -> String {
+    let (days, rem) = (secs.div_euclid(86_400), secs.rem_euclid(86_400));
+    // The civil date of a day count (Howard Hinnant's algorithm).
+    let z = days + 719_468;
+    let era = z.div_euclid(146_097);
+    let doe = z - era * 146_097;
+    let yoe = (doe - doe / 1460 + doe / 36_524 - doe / 146_096) / 365;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let d = doy - (153 * mp + 2) / 5 + 1;
+    let m = if mp < 10 { mp + 3 } else { mp - 9 };
+    let y = yoe + era * 400 + i64::from(m <= 2);
+    format!(
+        "{y:04}-{m:02}-{d:02}T{:02}:{:02}:{:02}Z",
+        rem / 3600,
+        rem % 3600 / 60,
+        rem % 60
+    )
 }
 
 /// The items of a split stage's `outputs`, or why the plan cannot be
@@ -395,6 +428,7 @@ impl Run {
             held: None,
             skill_review: None,
             linear_posted: Vec::new(),
+            marked_done_at: None,
         };
         let step = run.begin(bp, &bp.start.clone(), now);
         (run, step)
@@ -494,6 +528,52 @@ impl Run {
         self.parked_on = None;
         self.skill_review = None;
         self.fail(&stage, STOPPED_REASON.to_string())
+    }
+
+    /// Mark the run done by hand, for a run that is stuck: its current
+    /// attempt, if unfinished, ends at `now` with a `Fail` result of
+    /// [`ENDED_REASON`] (an existing result is kept), the pause, limit, park and skill review
+    /// clear as on [`Run::stop`], and the run is `Completed`, stamped in
+    /// `marked_done_at` (`now`, epoch seconds as the app's stamps are, kept
+    /// as RFC 3339). Not a failure: it is no longer active, and an item
+    /// counts as completed for its chain. `Finish`; `Park`, changing
+    /// nothing, when the run is completed already or a split idea (its
+    /// items carry the work).
+    pub fn mark_done(&mut self, _bp: &Blueprint, now: &str) -> Step {
+        if matches!(self.state, RunState::Completed | RunState::Split { .. }) {
+            return Step::Park;
+        }
+        if let Some(cur) = self.current_mut() {
+            if cur.result.is_none() {
+                cur.result = Some(StageResult::Fail {
+                    reason: ENDED_REASON.to_string(),
+                });
+            }
+            if cur.finished_at.is_none() {
+                cur.finished_at = Some(now.to_string());
+            }
+        }
+        self.paused = false;
+        self.limit_streak = 0;
+        self.limit_continued_at = None;
+        self.parked_on = None;
+        self.skill_review = None;
+        self.marked_done_at = Some(match now.trim().parse::<i64>() {
+            Ok(secs) => rfc3339_of_secs(secs),
+            Err(_) => now.to_string(),
+        });
+        self.state = RunState::Completed;
+        Step::Finish
+    }
+
+    /// Whether attempt `index` was ended by the owner marking the run done
+    /// ([`Run::mark_done`]): its `Fail` result is [`ENDED_REASON`] in a run
+    /// marked done. Not a failure.
+    pub fn ended_by_you(&self, index: usize) -> bool {
+        self.marked_done_at.is_some()
+            && self.attempts.get(index).is_some_and(|a| {
+                matches!(&a.result, Some(StageResult::Fail { reason }) if reason == ENDED_REASON)
+            })
     }
 
     /// Mark the running stage's agent paused. `false`, changing nothing,
@@ -1103,6 +1183,7 @@ impl Run {
                 held: None,
                 skill_review: None,
                 linear_posted: Vec::new(),
+            marked_done_at: None,
             })
             .collect::<Vec<_>>();
         self.paused = false;
@@ -2768,6 +2849,164 @@ mod tests {
         run.pause();
         run.stop(&Blueprint::builtin(), "200");
         assert!(!run.paused);
+    }
+
+    #[test]
+    fn mark_done_running_closes_attempt() {
+        let (bp, mut run) = running();
+        run.pause();
+        run.parked_on = Some(login_park());
+        run.limit_streak = 2;
+        assert_eq!(run.mark_done(&bp, "200"), Step::Finish);
+        assert_eq!(run.state, RunState::Completed);
+        let cur = run.current().unwrap();
+        assert_eq!(
+            cur.result,
+            Some(StageResult::Fail {
+                reason: ENDED_REASON.into()
+            })
+        );
+        assert!(run.ended_by_you(0));
+        assert_eq!(cur.finished_at.as_deref(), Some("200"));
+        // Not a failure, and done with: no slot, no Retry.
+        assert!(!run.is_stopped());
+        assert!(!run.is_active());
+        assert!(!run.paused && run.parked_on.is_none() && run.limit_streak == 0);
+        // The epoch stamp the app passes is kept as RFC 3339.
+        assert_eq!(run.marked_done_at.as_deref(), Some("1970-01-01T00:03:20Z"));
+        assert_eq!(run.held, None);
+    }
+
+    #[test]
+    fn mark_done_keeps_a_finished_attempts_result() {
+        // Waiting on approval: the Done result and its finish are kept.
+        let (bp, mut run) = waiting_spec();
+        assert_eq!(run.mark_done(&bp, "200"), Step::Finish);
+        let cur = run.current().unwrap();
+        assert!(matches!(cur.result, Some(StageResult::Done { .. })));
+        assert_eq!(cur.finished_at.as_deref(), Some(T));
+        assert_eq!(run.state, RunState::Completed);
+        // Failed (stopped included): its Fail result stays.
+        let (bp, mut run) = running();
+        run.stop(&bp, "150");
+        assert_eq!(run.mark_done(&bp, "200"), Step::Finish);
+        assert!(matches!(
+            run.current().unwrap().result,
+            Some(StageResult::Fail { .. })
+        ));
+        assert!(!run.is_stopped());
+        assert!(run.marked_done_at.is_some());
+        assert!(!run.ended_by_you(0), "stopped before it was marked");
+        // Asking, stalled, limited, queued and held runs are marked too.
+        let (bp, mut run) = asking();
+        assert_eq!(run.mark_done(&bp, "200"), Step::Finish);
+        let (bp, mut run) = running();
+        run.stalled(StallCause::Exited, T);
+        assert_eq!(run.mark_done(&bp, "200"), Step::Finish);
+        assert!(run.ended_by_you(0));
+        let (bp, mut run) = running();
+        run.limited("claude-code", T2, T);
+        assert_eq!(run.mark_done(&bp, "200"), Step::Finish);
+        for state in [RunState::Queued { since: T.into() }, RunState::Held { on: 1 }] {
+            let (bp, mut run) = running();
+            run.state = state;
+            assert_eq!(run.mark_done(&bp, "200"), Step::Finish);
+            assert_eq!(run.state, RunState::Completed);
+        }
+    }
+
+    #[test]
+    fn mark_done_not_offered_when_done_or_split() {
+        for state in [RunState::Completed, RunState::Split { items: 2 }] {
+            let (bp, mut run) = running();
+            run.state = state;
+            let before = run.clone();
+            assert_eq!(run.mark_done(&bp, "200"), Step::Park);
+            assert_eq!(run, before);
+        }
+    }
+
+    #[test]
+    fn marked_done_round_trips() {
+        let (bp, mut run) = running();
+        // A run.json from before the field still loads.
+        let mut v = serde_json::to_value(&run).unwrap();
+        v.as_object_mut().unwrap().remove("marked_done_at");
+        let old: Run = serde_json::from_value(v).unwrap();
+        assert_eq!(old.marked_done_at, None);
+        // A marked run reads back with its stamp and its ended attempt.
+        run.mark_done(&bp, "1764670000");
+        let back: Run = serde_json::from_str(&serde_json::to_string(&run).unwrap()).unwrap();
+        assert_eq!(back, run);
+        assert_eq!(back.marked_done_at.as_deref(), Some("2025-12-02T10:06:40Z"));
+        assert!(back.ended_by_you(0));
+    }
+
+    #[test]
+    fn a_marked_run_reads_with_the_result_shapes_older_builds_know() {
+        // The result enum as builds before Mark as done have it: a marked
+        // run's file must hold nothing else, or they would drop the run.
+        #[allow(dead_code)]
+        #[derive(Deserialize)]
+        #[serde(tag = "status", rename_all = "lowercase")]
+        enum OldResult {
+            Done {
+                #[serde(default)]
+                next: Option<String>,
+                #[serde(default)]
+                outputs: BTreeMap<String, serde_json::Value>,
+            },
+            Ask {
+                question: String,
+            },
+            Fail {
+                reason: String,
+            },
+        }
+        let (bp, mut run) = running();
+        run.mark_done(&bp, "200");
+        let v = serde_json::to_value(&run).unwrap();
+        let result = v["attempts"][0]["result"].clone();
+        assert_eq!(result["status"], "fail");
+        assert!(serde_json::from_value::<OldResult>(result).is_ok());
+        // An agent's own failure with the same words, in a run not marked
+        // done, is a failure.
+        let (bp, mut run) = running();
+        run.apply_result(
+            &bp,
+            StageResult::Fail {
+                reason: ENDED_REASON.into(),
+            },
+            T,
+        );
+        assert!(!run.ended_by_you(0));
+    }
+
+    #[test]
+    fn the_mark_stamp_is_rfc3339_of_the_epoch_stamp() {
+        for secs in [0i64, 200, 951_782_400, 1_764_670_000, 4_102_444_799] {
+            let stamp = rfc3339_of_secs(secs);
+            assert_eq!(rfc3339_secs(&stamp), Some(secs), "{stamp}");
+        }
+        assert_eq!(rfc3339_of_secs(951_782_400), "2000-02-29T00:00:00Z");
+        // A stamp that is not epoch seconds is kept as it is.
+        let (bp, mut run) = running();
+        run.mark_done(&bp, T);
+        assert_eq!(run.marked_done_at.as_deref(), Some(T));
+    }
+
+    #[test]
+    fn mark_done_item_lets_chain_continue() {
+        let (bp, _, mut items) = split_into(3);
+        assert!(matches!(items[1].state, RunState::Held { on: 1 }));
+        // Item 1 is stuck, asking; marked done, it counts as completed.
+        items[0].start_queued(&bp, T);
+        items[0].apply_result(&bp, StageResult::Ask { question: "?".into() }, T);
+        assert!(chain_release(&items, "r1", 1).is_none());
+        assert_eq!(items[0].mark_done(&bp, "200"), Step::Finish);
+        assert_eq!(chain_advance(&mut items, "r1", 1, "201").as_deref(), Some("r1-2"));
+        assert!(matches!(items[1].state, RunState::Queued { .. }));
+        assert_eq!(items[2].state, RunState::Held { on: 2 });
     }
 
     #[test]

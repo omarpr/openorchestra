@@ -69,6 +69,14 @@ const REQUEST_EXPANDED_MAX_H: f32 = 240.0;
 pub(super) const RETRY_TIP: &str =
     "Reruns the stage with this run's own prompt. To use a changed prompt, start a new run.";
 
+/// The confirm **Mark as done** asks first, with **Cancel** and **Mark as
+/// done**.
+const MARK_DONE_QUESTION: &str =
+    "Mark this run as done? Its agent is stopped and the run won't continue.";
+
+/// The header's state pill of a run marked done by hand.
+const MARKED_DONE_PILL: &str = "Done · marked by you";
+
 /// A part of an attempt in the stage record, shown as one of its tabs.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub(crate) enum Expand {
@@ -363,6 +371,9 @@ pub(crate) struct FactoryView {
     /// Where the press on the ⋯ button that is being handled landed, so the
     /// open menu's outside-press handler leaves that press to the button.
     menu_press: Option<gpui::Point<Pixels>>,
+    /// The run whose **Mark as done** waits on its confirm, under the run
+    /// header ([`MARK_DONE_QUESTION`]).
+    pub(super) mark_done_asking: Option<String>,
     /// Runs on the board, not loaded here, whose lease another
     /// openOrchestra instance holds: they get its note and no action.
     locked_elsewhere: HashSet<String>,
@@ -454,6 +465,7 @@ impl FactoryView {
         self.verify = None;
         self.request_expanded = false;
         self.menu_open = false;
+        self.mark_done_asking = None;
         self.graph_reveal.set(true);
     }
 }
@@ -480,8 +492,11 @@ fn request_preview(request: &str) -> (String, bool) {
 /// The run header's state pill: `Running · implement`, `Paused ·
 /// implement`, `Needs approval · spec`, `Needs you · implement`, `Failed ·
 /// implement`, `Stopped · implement`, `Queued · implement`, `Done ·
-/// handoff`.
+/// handoff`; `Done · marked by you` for a run marked done by hand.
 fn state_pill(run: &Run) -> String {
+    if run.state == RunState::Completed && run.marked_done_at.is_some() {
+        return MARKED_DONE_PILL.to_string();
+    }
     let word = match &run.state {
         RunState::Running { .. } if run.paused => "Paused",
         RunState::AwaitingApproval { .. } => "Needs approval",
@@ -499,6 +514,9 @@ fn state_pill(run: &Run) -> String {
 /// builds or once built, as its list row says it ([`idea_state_text`]),
 /// else [`state_pill`]'s.
 fn header_pill(run: &Run, items: usize) -> String {
+    if run.state == RunState::Completed && run.marked_done_at.is_some() {
+        return state_pill(run);
+    }
     idea_state_text(run, items).unwrap_or_else(|| state_pill(run))
 }
 
@@ -522,13 +540,24 @@ struct HeaderControls {
     retry: bool,
     /// The ⋯ menu's **Stop run**: while active.
     stop: bool,
+    /// The ⋯ menu's **Mark as done**: until the run completed, except on a
+    /// split idea ([`mark_done_offered`]).
+    mark_done: bool,
 }
 
 impl HeaderControls {
     /// The ⋯ menu has an item.
     fn menu(&self) -> bool {
-        self.retry || self.stop
+        self.retry || self.stop || self.mark_done
     }
+}
+
+/// Whether run `run`, an idea with `items` items when it was split, offers
+/// **Mark as done**: running, waiting on you, failed (stopped too), limited,
+/// queued or held. Not once completed, nor on an idea split into items,
+/// stopped or not: its items carry the work, and each has its own.
+fn mark_done_offered(run: &Run, items: usize) -> bool {
+    items == 0 && !matches!(run.state, RunState::Completed | RunState::Split { .. })
 }
 
 /// What the workspace knows of a run's current attempt beyond its run.json,
@@ -577,6 +606,9 @@ fn header_controls(run: &Run, facts: StageFacts) -> HeaderControls {
         continue_now: matches!(run.state, RunState::Limited { .. }),
         retry: matches!(run.state, RunState::NeedsYou { .. } | RunState::Failed { .. }),
         stop: run.is_active(),
+        // An idea's items are not known here: its header leaves it out
+        // ([`mark_done_offered`]).
+        mark_done: mark_done_offered(run, 0),
     }
 }
 
@@ -778,6 +810,7 @@ impl HarnessWorkspace {
                 graph_reveal: std::cell::Cell::new(true),
                 menu_open: false,
                 menu_press: None,
+                mark_done_asking: None,
                 locked_elsewhere: HashSet::new(),
                 focus: cx.focus_handle(),
                 _refresh: refresh,
@@ -1096,10 +1129,10 @@ impl HarnessWorkspace {
         // A split idea's header has the menu too (see
         // `render_factory_run_controls`).
         let moved_on_here = e.newest || !idea_items(&self.factory_board, e).is_empty();
-        let menu_shown = menu_offered(
-            &e.run,
-            moved_on_here && !e.archived && self.factory_acts_here(&e.run.id),
-        );
+        let acts = moved_on_here && !e.archived && self.factory_acts_here(&e.run.id);
+        let menu_shown = menu_offered(&e.run, acts);
+        // Mark as done's confirm goes once the run no longer offers it.
+        let asking_kept = acts && mark_done_offered(&e.run, idea_items(&self.factory_board, e).len());
         let stale = view
             .drawn
             .as_ref()
@@ -1134,6 +1167,9 @@ impl HarnessWorkspace {
                 view.drawn = drawn;
             }
             view.menu_open &= menu_shown;
+            if !asking_kept || view.mark_done_asking.as_deref() != Some(e.run.id.as_str()) {
+                view.mark_done_asking = None;
+            }
         }
         self.sync_review(run_id, attempt, brief, window, cx);
         self.sync_factory_tabs(cx);
@@ -1577,6 +1613,7 @@ impl HarnessWorkspace {
             .size_full()
             .min_h_0()
             .child(header)
+            .children(self.render_mark_done_question(view, e, hx, cx))
             .child(self.render_factory_graph(view, e, bp, &geom, task_kind.as_ref(), hx, cx))
             .children(
                 (geom.size().width + px(2.0 * GRAPH_PAD) > px(self.factory_graph_width(window) + 2.0 * GRAPH_PAD))
@@ -1833,7 +1870,8 @@ impl HarnessWorkspace {
 
     /// The run header's controls, when this instance may act on run `e` and
     /// its task is not archived: **Nudge**, **Pause**
-    /// or **Resume**, and **⋯** with **Retry stage** and **Stop run**, each
+    /// or **Resume**, and **⋯** with **Retry stage**, **Stop run** and
+    /// **Mark as done**, each
     /// while the run's state takes it. Only a task's newest run is moved on,
     /// as in the run list and the record.
     fn render_factory_run_controls(
@@ -1864,7 +1902,8 @@ impl HarnessWorkspace {
             pause_ready: self.factory_pause_ready(&run_id),
             agent_idle: self.factory_nudge_ready(&run_id),
         };
-        let controls = header_controls(&e.run, facts);
+        let mut controls = header_controls(&e.run, facts);
+        controls.mark_done &= mark_done_offered(&e.run, items.len());
         // Held for its verification skill: approve it as it is now, and
         // the verify stage starts again.
         if let Some(review) = e
@@ -1968,8 +2007,75 @@ impl HarnessWorkspace {
             .into_any_element()
     }
 
+    /// **Mark as done**'s confirm under the run header, while it asks about
+    /// run `e` ([`FactoryView::mark_done_asking`]): [`MARK_DONE_QUESTION`]
+    /// with **Cancel** and **Mark as done**, drawn as the Workflows page
+    /// asks before a Delete.
+    fn render_mark_done_question(
+        &self,
+        view: &FactoryView,
+        e: &BoardEntry,
+        hx: &HarnessTheme,
+        cx: &mut Context<Self>,
+    ) -> Option<AnyElement> {
+        if view.mark_done_asking.as_deref() != Some(e.run.id.as_str()) {
+            return None;
+        }
+        let cancel = |ws: &mut Self, cx: &mut Context<Self>| {
+            if let Some(view) = ws.factory_view.as_mut() {
+                view.mark_done_asking = None;
+            }
+            cx.notify();
+        };
+        let id = e.run.id.clone();
+        Some(
+            div()
+                .id("factory-mark-done-question")
+                .role(gpui::Role::Alert)
+                .aria_label(MARK_DONE_QUESTION)
+                .flex()
+                .flex_none()
+                .items_center()
+                .gap_2()
+                .px_3()
+                .py_2()
+                .bg(tint(hx.amber, 0.10))
+                .border_b_1()
+                .border_color(hx.border)
+                .child(
+                    div()
+                        .flex_1()
+                        .min_w_0()
+                        .text_xs()
+                        .text_color(hx.tx0)
+                        .child(MARK_DONE_QUESTION),
+                )
+                .child(
+                    fv_button("factory-mark-done-cancel", "Cancel", false, true, hx)
+                        .on_click(cx.listener(move |ws, _, _, cx| cancel(ws, cx))),
+                )
+                .child(
+                    fv_button("factory-mark-done-yes", "Mark as done", true, true, hx).on_click(
+                        cx.listener(move |ws, _, window, cx| {
+                            // Only while the question is still up.
+                            let asked = ws
+                                .factory_view
+                                .as_mut()
+                                .and_then(|v| v.mark_done_asking.take());
+                            if asked.as_deref() == Some(id.as_str()) {
+                                ws.factory_mark_done(&id, window, cx);
+                            }
+                            cx.notify();
+                        }),
+                    ),
+                )
+                .into_any_element(),
+        )
+    }
+
     /// The run header's **⋯** and, while it is open, its menu under it:
-    /// **Retry stage** and **Stop run**, each while `controls` has it. A
+    /// **Retry stage**, **Stop run** and **Mark as done**, each while
+    /// `controls` has it. A
     /// press outside the menu, or on an item, closes it; the button toggles
     /// it. Drawn the way the Ports panel's sort menus are.
     fn render_factory_run_menu(
@@ -2063,6 +2169,18 @@ impl HarnessWorkspace {
                     cx.notify();
                 },
             )));
+        }
+        if controls.mark_done {
+            let id = e.run.id.clone();
+            list = list.child(item("factory-menu-mark-done", "Mark as done", hx.tx0).on_click(
+                cx.listener(move |ws, _, _, cx| {
+                    if let Some(view) = ws.factory_view.as_mut() {
+                        view.menu_open = false;
+                        view.mark_done_asking = Some(id.clone());
+                    }
+                    cx.notify();
+                }),
+            ));
         }
         // Deferred + anchored: drawn over the graph instead of pushing it
         // down, its top-right under the button's bottom-right, and kept
@@ -2593,6 +2711,7 @@ mod tests {
                 nudge: true,
                 pause: true,
                 stop: true,
+                mark_done: true,
                 ..none
             }
         );
@@ -2603,6 +2722,7 @@ mod tests {
             HeaderControls {
                 resume: true,
                 stop: true,
+                mark_done: true,
                 ..none
             }
         );
@@ -2614,6 +2734,7 @@ mod tests {
                 nudge: true,
                 retry: true,
                 stop: true,
+                mark_done: true,
                 ..none
             }
         );
@@ -2621,6 +2742,7 @@ mod tests {
             header_controls(&waiting("a"), here),
             HeaderControls {
                 stop: true,
+                mark_done: true,
                 ..none
             }
         );
@@ -2630,6 +2752,7 @@ mod tests {
             header_controls(&stopped, here),
             HeaderControls {
                 retry: true,
+                mark_done: true,
                 ..none
             }
         );
@@ -2645,6 +2768,7 @@ mod tests {
             HeaderControls {
                 continue_now: true,
                 stop: true,
+                mark_done: true,
                 ..none
             }
         );
@@ -2656,6 +2780,7 @@ mod tests {
             header_controls(&tabless, here),
             HeaderControls {
                 stop: true,
+                mark_done: true,
                 ..none
             }
         );
@@ -2727,6 +2852,49 @@ mod tests {
         });
         assert!(menu_offered(&failed, true), "Retry stage");
         assert!(!menu_offered(&in_state(RunState::Completed), true), "nothing to offer");
+    }
+
+    #[test]
+    fn mark_done_not_offered_when_done_or_split() {
+        let here = StageFacts::default();
+        // Offered on every run not done yet: running, waiting, failed,
+        // stopped, limited, queued and held.
+        let mut stopped = in_state(running("implement"));
+        stopped.stop(&Blueprint::builtin(), "2");
+        for run in [
+            in_state(running("implement")),
+            waiting("a"),
+            in_state(RunState::Failed { stage: "implement".into(), reason: "boom".into() }),
+            stopped.clone(),
+            in_state(RunState::Limited {
+                stage: "implement".into(),
+                agent: "codex".into(),
+                until: "2026-11-29T15:20:00Z".into(),
+            }),
+            in_state(RunState::Queued { since: "1".into() }),
+            in_state(RunState::Held { on: 1 }),
+        ] {
+            assert!(header_controls(&run, here).mark_done, "{:?}", run.state);
+            assert!(mark_done_offered(&run, 0), "{:?}", run.state);
+            assert!(menu_offered(&run, true), "{:?}", run.state);
+        }
+        // Not once done, nor on a split idea, whose items carry the work
+        // (each has its own), stopped or not.
+        assert!(!header_controls(&in_state(RunState::Completed), here).mark_done);
+        assert!(!header_controls(&in_state(RunState::Split { items: 2 }), here).mark_done);
+        assert!(!mark_done_offered(&in_state(RunState::Split { items: 2 }), 2));
+        assert!(!mark_done_offered(&stopped, 2), "a stopped idea with its items");
+    }
+
+    #[test]
+    fn a_run_marked_done_says_so() {
+        let mut run = in_state(running("implement"));
+        run.mark_done(&Blueprint::builtin(), "200");
+        assert_eq!(state_pill(&run), "Done · marked by you");
+        assert_eq!(header_pill(&run, 0), "Done · marked by you");
+        assert_eq!(group_of(&run), crate::workspace::factory_board::Group::Done);
+        // A run that finished on its own keeps its stage.
+        assert_eq!(state_pill(&in_state(RunState::Completed)), "Done · triage");
     }
 
     #[test]

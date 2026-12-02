@@ -702,6 +702,7 @@ mod tests {
             held: None,
             skill_review: None,
             linear_posted: Vec::new(),
+            marked_done_at: None,
         }
     }
 

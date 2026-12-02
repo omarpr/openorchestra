@@ -595,6 +595,10 @@ pub(crate) fn row_line(bp: Option<&Blueprint>, run: &Run, now_secs: u64) -> Stri
         RunState::Limited { until, .. } => until_text(until, now_secs, local_offset_secs()),
         RunState::Held { on } => format!("held after item {on}"),
         RunState::Completed if run.held.is_some() => run.held.clone().unwrap_or_default(),
+        // Marked done by hand with no PR: not an answer.
+        RunState::Completed if run.marked_done_at.is_some() && pr_url(bp, run).is_none() => {
+            "marked done by you".to_string()
+        }
         RunState::Completed => match pr_url(bp, run) {
             Some(url) => {
                 let state = if pr_marked_ready(bp, run) { "ready" } else { "draft" };
@@ -1564,6 +1568,11 @@ fn chip_order_in(memo: &mut Memo<Blueprint, Rc<[String]>>, bp: &Blueprint) -> Rc
     )
 }
 
+/// What an attempt the owner ended by marking its run done says it came
+/// to ([`::factory::Run::ended_by_you`]): not a failure, though old builds,
+/// which read it as a `Fail` of [`::factory::ENDED_REASON`], say failed.
+pub(crate) const ENDED_BY_YOU: &str = "Ended by you";
+
 /// What attempt `index` came to, in one line.
 pub(crate) fn attempt_outcome(run: &Run, index: usize) -> String {
     let Some(attempt) = run.attempts.get(index) else {
@@ -1574,6 +1583,7 @@ pub(crate) fn attempt_outcome(run: &Run, index: usize) -> String {
             format!("done → {}", next.as_deref().unwrap_or("?"))
         }
         Some(StageResult::Ask { .. }) => "asked a question".to_string(),
+        Some(StageResult::Fail { .. }) if run.ended_by_you(index) => ENDED_BY_YOU.to_string(),
         Some(StageResult::Fail { reason }) => format!("failed: {}", one_line(reason)),
         None => match &run.state {
             RunState::NeedsYou { question, .. }
@@ -1790,6 +1800,7 @@ pub(crate) fn result_text(run: &Run, index: usize) -> String {
             }
         }
         Some(StageResult::Ask { question }) => format!("question: {question}"),
+        Some(StageResult::Fail { .. }) if run.ended_by_you(index) => ENDED_BY_YOU.to_string(),
         Some(StageResult::Fail { reason }) => format!("failed: {reason}"),
         None => no_result_text(run, index),
     }
@@ -1951,6 +1962,7 @@ pub(crate) fn result_markdown(bp: Option<&Blueprint>, run: &Run, index: usize) -
             }
         }
         Some(StageResult::Ask { question }) => field("question", question),
+        Some(StageResult::Fail { .. }) if run.ended_by_you(index) => ENDED_BY_YOU.to_string(),
         Some(StageResult::Fail { reason }) => field("failed", reason),
         None => no_result_text(run, index),
     }
@@ -2176,6 +2188,7 @@ pub(crate) mod tests {
             held: None,
             skill_review: None,
             linear_posted: Vec::new(),
+            marked_done_at: None,
         }
     }
 
@@ -3352,6 +3365,21 @@ pub(crate) mod tests {
         assert_eq!(attempt_outcome(&r, 3), "stalled: The implement agent exited.");
         r.state = running("implement");
         assert_eq!(attempt_outcome(&r, 3), "running");
+    }
+
+    #[test]
+    fn an_attempt_ended_by_marking_the_run_done_says_so() {
+        let mut r = run("r", "1", running("implement"));
+        r.attempts.push(attempt("implement", "1", None));
+        r.mark_done(&Blueprint::builtin(), "2");
+        assert_eq!(attempt_outcome(&r, 0), "Ended by you");
+        assert_eq!(result_text(&r, 0), "Ended by you");
+        assert_eq!(result_markdown(None, &r, 0), "Ended by you");
+        assert!(attempt_tab_finished(&r, 0));
+        // The stage it ended at shows visited, not failed.
+        assert_eq!(stage_mark(&r, "implement"), StageMark::Visited);
+        // Its row does not read as an answer.
+        assert_eq!(row_line(Some(&Blueprint::builtin()), &r, 0), "marked done by you");
     }
 
     #[test]

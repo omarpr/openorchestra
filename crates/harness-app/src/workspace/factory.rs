@@ -2886,6 +2886,30 @@ pub(crate) fn stop_run(run: &mut Run, bp: &Blueprint, runs_dir: &Path, now: &str
     run.stop(bp, now)
 }
 
+/// Mark `run` (of workflow `bp`, its runs in `runs_dir`) done as
+/// [`Run::mark_done`] does. An idea marked done on its split stage's
+/// approval is never split, so the items of it on disk go first, as on
+/// [`stop_run`].
+pub(crate) fn mark_done_run(run: &mut Run, bp: &Blueprint, runs_dir: &Path, now: &str) -> Step {
+    if awaits_split_approval(run, bp) {
+        remove_idea_items(runs_dir, &run.id);
+    }
+    run.mark_done(bp, now)
+}
+
+/// Whether stopped idea `idea` is left with nothing to build once its
+/// items in `items` (which may hold other ideas') are all completed, the
+/// last of them marked done by hand: it is then marked done too, as no
+/// Retry could resume it ([`Run::retry_idea`] parks) and Mark as done is
+/// not offered on an idea with items.
+pub(crate) fn stopped_chain_done(idea: &Run, items: &[Run]) -> bool {
+    let mut own = items.iter().filter(|r| r.parent.as_deref() == Some(idea.id.as_str())).peekable();
+    idea.parent.is_none()
+        && idea.is_stopped()
+        && own.peek().is_some()
+        && own.all(|r| r.state == RunState::Completed)
+}
+
 /// Whether `run` is an idea waiting for its split stage's approval: a Stop
 /// now leaves it with no items, so any on disk must go
 /// ([`remove_idea_items`]); a stopped idea's items are otherwise kept and
@@ -3208,14 +3232,18 @@ pub(crate) fn kept_conflict_orphaned(run: &Run, outcome: Option<&str>, on_attemp
 /// Whether `run`, failed (or stopped), may have left a rebase stopped in
 /// its worktree, for the app to abort: it failed at a catch-up stage that
 /// keeps its conflicts ([`Blueprint::conflict_route`]), or at the stage it
-/// hands them to.
+/// hands them to. A run marked done by hand ([`Run::mark_done`]) counts as
+/// ending at its current attempt's stage, as a Stop there would.
 pub(crate) fn may_leave_a_rebase(bp: &Blueprint, run: &Run) -> bool {
-    match &run.state {
-        RunState::Failed { stage, .. } => {
-            bp.conflict_route(stage).is_some() || bp.conflict_source(stage).is_some()
-        }
-        _ => false,
-    }
+    let stage = match &run.state {
+        RunState::Failed { stage, .. } => stage.as_str(),
+        RunState::Completed if run.marked_done_at.is_some() => match run.current() {
+            Some(a) => a.stage.as_str(),
+            None => return false,
+        },
+        _ => return false,
+    };
+    bp.conflict_route(stage).is_some() || bp.conflict_source(stage).is_some()
 }
 
 /// Whether `run` failed (or was stopped) at a conflict stage of `bp`
@@ -3240,6 +3268,15 @@ pub(crate) fn rebase_left_on_load(bp: &Blueprint, run: &Run) -> bool {
         _ => false,
     };
     interrupted || failed_at_conflict_stage(bp, run)
+}
+
+/// Whether queued run `run` stays in line while an app job on its task's
+/// worktree has not returned (`busy`): a catch-up stage
+/// ([`sync_waits_on_jobs`]), and any item, whose launch first puts the
+/// worktree on its branch: never while a rebase an earlier item left is
+/// being aborted (Mark as done on that item).
+pub(crate) fn queued_waits_on_jobs(run: &Run, bp: &Blueprint, busy: bool) -> bool {
+    sync_waits_on_jobs(run, bp, busy) || (busy && run.item.is_some())
 }
 
 /// Whether `run`'s next launch, its current attempt, is a `sync_base`
@@ -6135,7 +6172,7 @@ impl HarnessWorkspace {
             runs.retain(|(r, bp)| {
                 let busy = self.factory.worktree_jobs.busy(&r.task_id);
                 !(matches!(r.state, RunState::Queued { .. })
-                    && (self.factory.restacking.contains(&r.task_id) || sync_waits_on_jobs(r, bp, busy)))
+                    && (self.factory.restacking.contains(&r.task_id) || queued_waits_on_jobs(r, bp, busy)))
             });
             let agent_of = |r: &Run, bp: &Blueprint| {
                 kinds.get(&r.task_id).and_then(|k| queued_agent(r, bp, k))
@@ -9195,6 +9232,75 @@ impl HarnessWorkspace {
         let step = stop_run(&mut live.run, &live.blueprint, &runs_dir, &now);
         self.save_factory_run(run_id, cx);
         self.apply_factory_step(run_id, step, window, cx);
+    }
+
+    /// **Mark as done** on run `run_id`, stuck: close its current attempt's
+    /// tab, so its agent stops working the worktree, and complete the run
+    /// by hand ([`mark_done_run`]), not as a failure. Nothing is pushed, no
+    /// PR is opened or changed and no work of the run's is touched; only a
+    /// rebase it left in progress is aborted, as on Stop. An item
+    /// counts as completed: its chain goes on as after a normal completion
+    /// ([`Self::factory_chain_finished`]). Only the run itself is marked,
+    /// never its whole chain; a split idea (its items carry the work) is
+    /// not marked.
+    pub(crate) fn factory_mark_done(
+        &mut self,
+        run_id: &str,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if !self.factory_actionable(run_id, cx) {
+            return;
+        }
+        // An idea split into items (stopped or not) is moved on by them.
+        if self.factory_chain_of(run_id).as_deref() == Some(run_id) {
+            return;
+        }
+        let Some(live) = self.factory.runs.get(run_id).filter(|l| {
+            l.held() && !matches!(l.run.state, RunState::Completed | RunState::Split { .. })
+        }) else {
+            return;
+        };
+        if let Some(tab_id) = live.run.current().and_then(|a| a.tab_id) {
+            let key = live.member_key.clone();
+            self.close_tab_in(&key, tab_id, window, cx);
+        }
+        let now = super::now_stamp();
+        let tasks_root = self.data_dir.join("tasks");
+        let Some(live) = self.factory.runs.get_mut(run_id) else {
+            return;
+        };
+        live.typing_answer = None;
+        live.idle_since = None;
+        let runs_dir = ::factory::runs_dir(&tasks_root, &live.task_slug);
+        if mark_done_run(&mut live.run, &live.blueprint, &runs_dir, &now) != Step::Finish {
+            return;
+        }
+        // As a completion's `Step::Finish` does, without its "finished"
+        // notification: the owner just did this.
+        self.save_factory_run(run_id, cx);
+        // Marked at a conflict or catch-up stage: the rebase it may have
+        // left is aborted, as on Stop, before the chain's next item can
+        // put the worktree on its branch (it waits on the abort,
+        // [`queued_waits_on_jobs`]).
+        self.factory_abort_left_rebase(run_id, cx);
+        self.factory_chain_finished(run_id, cx);
+        // The last item of a stopped chain: the idea is done with too.
+        if let Some((idea, _)) = self.factory_item_of(run_id) {
+            let items = self.factory_chain_items(&idea);
+            if let Some(live) = self
+                .factory
+                .runs
+                .get_mut(&idea)
+                .filter(|l| l.held() && stopped_chain_done(&l.run, &items))
+            {
+                live.run.mark_done(&live.blueprint, &now);
+                self.save_factory_run(&idea, cx);
+            }
+        }
+        cx.notify();
+        // Its slot, and its chain's next item, may start.
+        self.factory_drain_queue(window, cx);
     }
 
     /// Stop split idea `idea` ([`Run::stop_idea`]): its current item's tab
@@ -14281,6 +14387,11 @@ mod tests {
         assert!(wt.rebase_in_progress(&f.wt).unwrap());
         let mut run = run_at_sync_base(&bp);
         run.foreman_done(&bp, synced.outcome(), synced.outputs("origin/main"), "2");
+        // Marked done by hand while its agent resolves: the rebase is the
+        // app's to abort, as on Stop.
+        let mut marked = run.clone();
+        assert_eq!(marked.mark_done(&bp, "3"), Step::Finish);
+        assert!(may_leave_a_rebase(&bp, &marked));
         // The agent gives up without aborting the rebase.
         run.apply_result(&bp, ::factory::StageResult::Fail { reason: "stuck".into() }, "3");
         assert!(matches!(&run.state, RunState::Failed { stage, .. } if stage == "resolve_conflicts"));
@@ -14333,6 +14444,7 @@ mod tests {
         assert!(!sync_waits_on_jobs(&run, &bp, false));
         let (other, _) = Run::start("r2", "t1", "x", &bp, BTreeMap::new(), "1");
         assert!(!sync_waits_on_jobs(&other, &bp, true));
+        assert!(!queued_waits_on_jobs(&other, &bp, true));
         // A failure at the catch-up stage that keeps its conflicts may
         // have left one too (an item's branch refused mid-rebase); one at
         // any other stage cannot.
@@ -14343,6 +14455,31 @@ mod tests {
         let (mut run, _) = Run::start("r1", "t1", "x", &bp, BTreeMap::new(), "1");
         run.foreman_failed("no", "2");
         assert!(!may_leave_a_rebase(&bp, &run));
+        // Marked done at its catch-up stage too; not at any other, and not
+        // a run that completed on its own.
+        let mut run = run_at_sync_base(&bp);
+        run.mark_done(&bp, "2");
+        assert!(may_leave_a_rebase(&bp, &run));
+        let (mut run, _) = Run::start("r1", "t1", "x", &bp, BTreeMap::new(), "1");
+        run.mark_done(&bp, "2");
+        assert!(!may_leave_a_rebase(&bp, &run));
+        let mut run = run_at_sync_base(&bp);
+        run.state = RunState::Completed;
+        assert!(!may_leave_a_rebase(&bp, &run));
+    }
+
+    #[test]
+    fn a_queued_item_waits_for_the_abort_a_mark_started() {
+        let bp = Blueprint::builtin();
+        let (_, items) = split_chain(2);
+        // Item 1 is queued: it puts the worktree on its branch first, so it
+        // waits while a job (an abort) runs there.
+        assert!(matches!(items[0].state, RunState::Queued { .. }));
+        assert!(queued_waits_on_jobs(&items[0], &bp, true));
+        assert!(!queued_waits_on_jobs(&items[0], &bp, false));
+        // A run that is not an item does not, unless at a catch-up stage.
+        let (run, _) = Run::start("r1", "t1", "x", &bp, BTreeMap::new(), "1");
+        assert!(!queued_waits_on_jobs(&run, &bp, true));
     }
 
     #[test]
@@ -16432,6 +16569,76 @@ esac"#;
         let (split, items) = split_chain(1);
         assert!(!awaits_split_approval(&split, &bp));
         assert!(!awaits_split_approval(&items[0], &bp));
+    }
+
+    #[test]
+    fn mark_done_unsplit_idea_drops_items() {
+        let data = tempfile::tempdir().unwrap();
+        let tasks_root = data.path().join("tasks");
+        let bp = Blueprint::builtin();
+        // Items a crashed split left, for an idea still awaiting approval.
+        let (_, items) = split_chain(2);
+        let mut idea = planned_idea(&bp, 2);
+        let runs_dir = ::factory::runs_dir(&tasks_root, "t");
+        save_runs(&tasks_root, "t", &items);
+        assert_eq!(mark_done_run(&mut idea, &bp, &runs_dir, "3"), Step::Finish);
+        assert_eq!(idea.state, RunState::Completed);
+        assert!(idea.marked_done_at.is_some());
+        assert!(idea_item_ids_on_disk(&runs_dir, "idea").is_empty());
+        // Any other run keeps what is on disk.
+        let (_, items) = split_chain(2);
+        save_runs(&tasks_root, "t", &items);
+        let (_, mut more) = split_chain(1);
+        let mut item = more.remove(0);
+        item.state = RunState::Running { stage: "implement".into() };
+        assert_eq!(mark_done_run(&mut item, &bp, &runs_dir, "3"), Step::Finish);
+        assert_eq!(idea_item_ids_on_disk(&runs_dir, "idea").len(), 2);
+    }
+
+    #[test]
+    fn mark_done_item_lets_chain_continue() {
+        let data = tempfile::tempdir().unwrap();
+        let runs_dir = data.path().join("runs");
+        let bp = Blueprint::builtin();
+        let (mut idea, mut items) = split_chain(2);
+        assert!(matches!(items[1].state, RunState::Held { on: 1 }));
+        // Item 1 is stuck waiting on you; marked done, the next item is
+        // released as after a normal completion.
+        items[0].state = RunState::NeedsYou { stage: "implement".into(), question: "?".into() };
+        assert_eq!(mark_done_run(&mut items[0], &bp, &runs_dir, "3"), Step::Finish);
+        assert_eq!(
+            ::factory::chain_advance(&mut items, "idea", 1, "4").as_deref(),
+            Some(items[1].id.as_str())
+        );
+        assert!(matches!(items[1].state, RunState::Queued { .. }));
+        // The last item marked done builds the chain, and a reload finds it
+        // so too.
+        assert_eq!(mark_done_run(&mut items[1], &bp, &runs_dir, "5"), Step::Finish);
+        let refs: Vec<&Run> = items.iter().collect();
+        assert!(chain_built(&idea, &refs));
+        assert!(repair_chain(&mut idea, &mut items, "6"));
+        assert_eq!(idea.state, RunState::Completed);
+        assert!(idea.marked_done_at.is_none(), "the idea itself was built, not marked");
+    }
+
+    #[test]
+    fn a_stopped_chain_whose_items_are_all_marked_done_is_done() {
+        let bp = Blueprint::builtin();
+        let (mut idea, mut items) = split_chain(2);
+        assert!(idea.stop_idea(&mut items, &bp, "3"));
+        assert!(!stopped_chain_done(&idea, &items));
+        // Item 1 marked done: item 2 is still stopped, and Retry resumes it.
+        assert_eq!(items[0].mark_done(&bp, "4"), Step::Finish);
+        assert!(!stopped_chain_done(&idea, &items));
+        // Item 2 too: nothing is left to build, and Retry would park.
+        assert_eq!(items[1].mark_done(&bp, "5"), Step::Finish);
+        assert!(stopped_chain_done(&idea, &items));
+        assert_eq!(idea.clone().retry_idea(&mut items.clone(), &bp, None, "6"), Step::Park);
+        // Only a stopped idea: a split one completes as its chain is built.
+        let (split, mut built) = split_chain(1);
+        built[0].mark_done(&bp, "4");
+        assert!(!stopped_chain_done(&split, &built));
+        assert!(!stopped_chain_done(&items[0], &items), "not an idea");
     }
 
     #[test]
