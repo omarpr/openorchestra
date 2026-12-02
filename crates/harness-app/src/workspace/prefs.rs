@@ -185,6 +185,8 @@ pub(crate) struct Prefs {
     #[serde(default)]
     pub(crate) diff_base: DiffBase,
     pub(crate) review_overview: crate::review_overview::ReviewPreferences,
+    #[serde(default)]
+    pub(crate) workflow_chat: crate::workspace::workflow_chat::ChatPreferences,
     pub(crate) sidebar_width: f32,
     /// Width of the right-hand tools panel (Files / Git / Review).
     /// Kept as `diff_width` in prefs.json so existing installs don't reset.
@@ -292,6 +294,7 @@ impl Default for Prefs {
             collapsed_sections: Default::default(),
             diff_base: DiffBase::default(),
             review_overview: Default::default(),
+            workflow_chat: Default::default(),
             sidebar_width: 280.0,
             diff_width: 380.0,
             diff_location: DiffLocation::Dock,
@@ -712,6 +715,7 @@ mod device_frame_pref_tests {
         // An older prefs file has no label.
         std::fs::write(&path, r#"{"dark": true, "sidebar_width": 260, "diff_width": 420, "review_overview": {}}"#).unwrap();
         assert_eq!(load_prefs(&path).linear_label, "factory");
+        assert_eq!(load_prefs(&path).workflow_chat, Default::default());
         assert_eq!(Prefs::default().linear_label, "factory");
         // A label typed blank is the default again.
         assert_eq!(linear_label_or_default("   "), "factory");
