@@ -236,8 +236,9 @@ pub(crate) const GATE_BYPASSED: &str =
     "The chat can't route around a stage that has an approval step; do that in the editor.";
 
 /// Why a turn that moves a stage with an approval step between an agent and
-/// the app is not saved: an app stage never pauses for approval, so the step
-/// would stop (or start) applying.
+/// the app is not saved: the step would then approve different work (an
+/// app job's outcome instead of an agent's result, or the reverse), and
+/// builds older than this one never pause an app stage at all.
 pub(crate) const GATE_WORKER: &str = "The chat can't switch a stage that has an approval step \
      between an agent and the app; do that in the editor.";
 

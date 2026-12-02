@@ -1657,6 +1657,12 @@ impl Run {
             },
             now,
         );
+        // An app stage marked for approval waits for it after its job, as
+        // an agent stage does after its result.
+        if self.needs_approval(stage) {
+            self.state = RunState::AwaitingApproval { stage: stage_name };
+            return Step::Park;
+        }
         self.route(bp, &next, now)
     }
 
@@ -3134,6 +3140,18 @@ mod tests {
                 stage: "ship".into()
             }
         );
+    }
+
+    #[test]
+    fn a_gated_app_stage_waits_for_approval_after_its_job() {
+        let mut bp = loop_bp();
+        bp.stages.get_mut("ci").unwrap().approval = true;
+        let (mut run, _) = Run::start("r1", "t1", "x", &bp, BTreeMap::new(), T);
+        fix_to_ci(&mut run, &bp);
+        assert_eq!(run.foreman_done(&bp, Some("green"), BTreeMap::new(), T), Step::Park);
+        assert_eq!(run.state, RunState::AwaitingApproval { stage: "ci".into() });
+        // Approved, it follows the route its job took.
+        assert_eq!(run.approve(&bp, T), Step::Foreman { stage: "ship".into() });
     }
 
     #[test]

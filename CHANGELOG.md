@@ -24,6 +24,7 @@ Unreleased is empty.
 
 ### Fixed
 
+- A workflow stage that runs an app job and is marked for approval now waits for your approval, as an agent stage does.
 - The review overview no longer waits past its time limit when an agent leaves a process running.
 
 ## 1.7.4 - 2026-12-01
