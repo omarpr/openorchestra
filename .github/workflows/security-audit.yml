@@ -54,10 +54,9 @@ jobs:
   # a devDependency, such as the Workbox runtime (workbox-precaching,
   # workbox-routing) that vite-plugin-pwa's generateSW bundles into sw.js.
   #
-  # Accepted advisories, each build-time only and with no patched release.
-  # Remove an entry once a fix exists; any other advisory fails the job.
-  #   GHSA-fc5q-39xc-vjpf  picomatch 4.0.7 ReDoS (vite/rollup file matching
-  #                        over our own globs at build time)
+  # No accepted advisories: any advisory fails the job. If one must be
+  # accepted (build-time only, no patched release), pass `--ignore <GHSA>`
+  # and document it here.
   pnpm-audit:
     runs-on: ubuntu-latest
     steps:
@@ -68,4 +67,4 @@ jobs:
       - name: Audit phone client dependencies
         working-directory: web/remote
         # Reads pnpm-lock.yaml; no install needed. Same pnpm as packageManager.
-        run: npx --yes pnpm@12.21.0 audit --ignore GHSA-fc5q-39xc-vjpf
+        run: npx --yes pnpm@12.21.0 audit

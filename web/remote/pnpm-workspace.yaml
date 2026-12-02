@@ -7,3 +7,9 @@ overrides:
   # Build-time only; `pnpm build` exercises it via vite-plugin-pwa's
   # precache globbing. Drop this once workbox-build moves past glob 11.
   "workbox-build>glob": "14.0.6"
+  # @tailwindcss/oxide 4.1.8 asks for tar ^7, which carries
+  # GHSA-25mm-r35j-6hgm (fixed in tar 8.0.0). Install-time only: oxide's
+  # postinstall extracts a fallback binary with tar's async `extract`, which
+  # tar 8 still exports. Drop this once tailwind moves past 4.1.x (oxide 4.3
+  # no longer depends on tar).
+  "@tailwindcss/oxide>tar": "8.0.4"
