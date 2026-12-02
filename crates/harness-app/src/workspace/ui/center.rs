@@ -7,6 +7,39 @@ use crate::workspace::remote::{mark_note, remote_menu_item};
 /// The factory run bar's height, above the tab strip.
 const FACTORY_BAR_H: f32 = 28.0;
 
+/// The run bar's buttons that show the run.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum BarShow {
+    /// **Open in Factory**.
+    Open,
+    /// **Answer**: the agent asked a question.
+    Answer,
+    /// **Review**: the stage awaits approval with open questions.
+    Review,
+}
+
+/// What a click on run bar button `button` does for run `run_id` of task
+/// `task_id`: activate the task's Factory tab on the run
+/// ([`HarnessWorkspace::activate_factory_tab`]), with the answer box focused
+/// for **Answer**, and the waiting stage's record open for **Review**
+/// ([`HarnessWorkspace::review_factory_tab`]).
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct FactoryTabOpen {
+    task_id: String,
+    run_id: String,
+    focus_answer: bool,
+    review: bool,
+}
+
+fn bar_click(button: BarShow, task_id: &str, run_id: &str) -> FactoryTabOpen {
+    FactoryTabOpen {
+        task_id: task_id.to_string(),
+        run_id: run_id.to_string(),
+        focus_answer: button == BarShow::Answer,
+        review: button == BarShow::Review,
+    }
+}
+
 /// The label that follows the cursor while a tab (or project) is being dragged.
 pub(crate) struct DragGhost {
     pub(crate) label: String,
@@ -114,18 +147,11 @@ impl HarnessWorkspace {
                 TabContent::ReviewOverview(overview) => {
                     self.render_review_overview(overview, hx, cx)
                 }
-                // The task's run goes here (the run pane in
-                // `task_run_panes`); for now, a placeholder.
-                TabContent::Factory => div()
-                    .flex()
-                    .flex_1()
-                    .size_full()
-                    .items_center()
-                    .justify_center()
-                    .text_xs()
-                    .text_color(hx.tx2)
-                    .child("This task's factory run shows here.")
-                    .into_any_element(),
+                // The task's run, in its run pane (`task_run_panes`).
+                TabContent::Factory => match r.task_id.as_deref() {
+                    Some(task_id) => self.render_task_factory_tab(task_id, hx, window, cx),
+                    None => div().into_any_element(),
+                },
             },
             None => div().into_any_element(),
         };
@@ -209,7 +235,9 @@ impl HarnessWorkspace {
 
     /// One line above the tab strip while the task's newest factory run is
     /// not completed: where it is, the button that moves it on, and
-    /// **Open in Factory**, rightmost.
+    /// **Open in Factory**, rightmost, which shows the run in the task's
+    /// Factory tab (as **Answer** and **Review** do, with the answer box
+    /// focused or the waiting stage's record open).
     fn render_factory_bar(
         &self,
         task_id: &str,
@@ -245,10 +273,19 @@ impl HarnessWorkspace {
                 .hover(|h| h.bg(hx.surface_hover))
                 .child(label)
         };
-        let open_id = run.id.clone();
-        let open = button("factory-open", "Open in Factory", false).on_click(cx.listener(
-            move |ws, _, window, cx| ws.open_factory_view(Some(&open_id), false, window, cx),
-        ));
+        // Open in Factory, Answer and Review show the run in the task's own
+        // Factory tab, not on the Factory page.
+        let show = |button: BarShow| {
+            let open = bar_click(button, task_id, &run.id);
+            move |ws: &mut Self, _: &gpui::ClickEvent, window: &mut Window, cx: &mut Context<Self>| {
+                if open.review {
+                    ws.review_factory_tab(&open.task_id, &open.run_id, window, cx)
+                } else {
+                    ws.activate_factory_tab(&open.task_id, Some(&open.run_id), open.focus_answer, window, cx)
+                }
+            }
+        };
+        let open = button("factory-open", "Open in Factory", false).on_click(cx.listener(show(BarShow::Open)));
         let run_id = run.id.clone();
         let button = match action {
             FactoryBarAction::None => None,
@@ -257,17 +294,15 @@ impl HarnessWorkspace {
                     ws.factory_approve(&run_id, window, cx);
                 }),
             )),
-            FactoryBarAction::Review => Some(button("factory-review", "Review", true).on_click(
-                cx.listener(move |ws, _, window, cx| ws.open_factory_review(&run_id, window, cx)),
-            )),
+            FactoryBarAction::Review => Some(
+                button("factory-review", "Review", true).on_click(cx.listener(show(BarShow::Review))),
+            ),
             FactoryBarAction::Retry => Some(button("factory-retry", "Retry", false).on_click(
                 cx.listener(move |ws, _, window, cx| ws.factory_retry(&run_id, window, cx)),
             )),
-            FactoryBarAction::Answer => Some(button("factory-answer", "Answer", true).on_click(
-                cx.listener(move |ws, _, window, cx| {
-                    ws.open_factory_view(Some(&run_id), true, window, cx)
-                }),
-            )),
+            FactoryBarAction::Answer => Some(
+                button("factory-answer", "Answer", true).on_click(cx.listener(show(BarShow::Answer))),
+            ),
         };
         Some(
             div()
@@ -1105,3 +1140,42 @@ fn tab_icon_slot(icon: AnyElement) -> gpui::Div {
         .child(icon)
 }
 
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn factory_bar_opens_the_tab() {
+        // Open in Factory: the task's own Factory tab on the bar's run, not
+        // the Factory page.
+        assert_eq!(
+            bar_click(BarShow::Open, "t", "run-1"),
+            FactoryTabOpen {
+                task_id: "t".into(),
+                run_id: "run-1".into(),
+                focus_answer: false,
+                review: false,
+            }
+        );
+        // Answer: the same tab, its answer box focused.
+        assert_eq!(
+            bar_click(BarShow::Answer, "t", "run-1"),
+            FactoryTabOpen {
+                task_id: "t".into(),
+                run_id: "run-1".into(),
+                focus_answer: true,
+                review: false,
+            }
+        );
+        // Review: the same tab, the stage waiting on approval open.
+        assert_eq!(
+            bar_click(BarShow::Review, "t", "run-1"),
+            FactoryTabOpen {
+                task_id: "t".into(),
+                run_id: "run-1".into(),
+                focus_answer: false,
+                review: true,
+            }
+        );
+    }
+}

@@ -16,6 +16,7 @@ Unreleased is empty.
 
 - Workflows: a chat panel changes a custom workflow from a description. The agent edits a working copy and replies in formatted Markdown; the app checks the change, lists what it would change, saves it only when you answer Yes, and each change can be undone; it can't make a workflow unattended or change approval steps. For now the chat is available on macOS, with Codex or Claude Code. The page also reloads when a workflow's files change on disk; with unsaved changes it asks first.
 - Mark a stuck factory run as done from its ⋯ menu; it closes the run without counting it as failed.
+- A task started as a factory run has a Factory tab first in its tab strip, showing its run, graph and stage records in place.
 
 ### Fixed
 

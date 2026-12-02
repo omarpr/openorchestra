@@ -907,6 +907,18 @@ pub struct HarnessWorkspace {
     /// state the Factory page holds for its own pane (`ui/factory_view.rs`).
     /// Not persisted.
     task_run_panes: HashMap<String, ui::factory_view::RunPane>,
+    /// The task whose Factory tab was on screen at the last frame
+    /// (`sync_factory_tab_shown`): its run pane is the one kept up to date,
+    /// and the board refreshes while it is.
+    factory_tab_seen: Option<String>,
+    /// The board's refresh loop (`ensure_factory_refresh`): one, shared by
+    /// the Factory page and the task Factory tab on screen, and none while
+    /// neither is. Dropped, and so stopped, once neither is.
+    factory_refresh: Option<gpui::Task<()>>,
+    /// Runs on the board, not loaded here, whose lease another openOrchestra
+    /// instance held when the board was last read with the Factory page or a
+    /// task's Factory tab on screen: they get its note and no action.
+    factory_locked_elsewhere: std::collections::HashSet<String>,
     /// The Workflows page, drawn in place of the center while set
     /// (`ui/workflows_view.rs`); never at the same time as the Factory
     /// view. Not persisted.

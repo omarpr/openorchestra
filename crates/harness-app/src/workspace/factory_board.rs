@@ -215,6 +215,20 @@ fn acting_run(runs: &[&Run]) -> Option<String> {
     Some(super::factory::chain_current(runs, newest).id.clone())
 }
 
+/// Task `task_id`'s runs on `board`, newest first, for its Factory tab's
+/// run picker: the run that acts for the task first (its `newest`, the rule
+/// of `factory_newest_run_id`: the newest, or the item a split idea is on),
+/// then the others from the newest ([`age_key`]).
+pub(crate) fn task_runs<'a>(board: &'a [BoardEntry], task_id: &str) -> Vec<&'a BoardEntry> {
+    let mut runs: Vec<&BoardEntry> = board.iter().filter(|e| e.task_id == task_id).collect();
+    runs.sort_by(|a, b| {
+        b.newest
+            .cmp(&a.newest)
+            .then_with(|| age_key(&b.run).cmp(&age_key(&a.run)))
+    });
+    runs
+}
+
 /// `(created_at, id)`, the stamp compared as a number when it is one.
 fn age_key(run: &Run) -> (u64, &str, &str) {
     let n = run.created_at.parse().unwrap_or(0);
@@ -2489,6 +2503,45 @@ pub(crate) mod tests {
             brief_files: HashMap::new(),
             verify_words: Vec::new(),
         }
+    }
+
+    #[test]
+    fn task_runs_newest_first_for_the_task_only() {
+        let of = |task: &str, r: Run, newest: bool| BoardEntry {
+            task_id: task.into(),
+            task_slug: task.into(),
+            ..entry(r, newest)
+        };
+        // Task `t` ran three times; `u`'s run is newer than all of them.
+        let board = vec![
+            of("t", run("first", "100", RunState::Completed), false),
+            of("u", run("other", "900", running("implement")), true),
+            of("t", run("third", "300", running("implement")), true),
+            of("t", run("second", "200", RunState::Completed), false),
+        ];
+        let ids = |task: &str| -> Vec<String> {
+            task_runs(&board, task).iter().map(|e| e.run.id.clone()).collect()
+        };
+        assert_eq!(ids("t"), ["third", "second", "first"]);
+        assert_eq!(ids("u"), ["other"]);
+        assert!(ids("gone").is_empty());
+
+        // A split idea: the item it is on acts for the task, so it comes
+        // first, though a later item is newer.
+        let idea = run("idea", "100", RunState::Split { items: 2 });
+        let item = |id: &str, created: &str, state: RunState, k: u32| {
+            let mut r = run(id, created, state);
+            r.parent = Some("idea".into());
+            r.item = Some(k);
+            r
+        };
+        let board = vec![
+            of("t", idea, false),
+            of("t", item("item-1", "110", running("implement"), 1), true),
+            of("t", item("item-2", "120", RunState::Queued { since: "120".into() }, 2), false),
+        ];
+        let ids: Vec<&str> = task_runs(&board, "t").iter().map(|e| e.run.id.as_str()).collect();
+        assert_eq!(ids, ["item-1", "item-2", "idea"]);
     }
 
     pub(crate) fn task(slug: &str, members: usize, archived: bool) -> worktrees::Task {

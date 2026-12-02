@@ -1161,7 +1161,25 @@ impl HarnessWorkspace {
                 TabContent::Chat(c) => c.read(cx).focus_handle(cx),
                 TabContent::Browser(page) => page.read(cx).activate_focus(cx),
                 TabContent::Diff => self.diff_surface_focus.clone(),
-                TabContent::ReviewOverview(_) | TabContent::Factory => self.focus_handle.clone(),
+                TabContent::ReviewOverview(_) => self.focus_handle.clone(),
+                // The tab's own focus once made (with its boxes): the
+                // keyboard stays where it is inside the tab.
+                TabContent::Factory => {
+                    let focus = r
+                        .task_id
+                        .as_deref()
+                        .and_then(|t| self.task_run_panes.get(t))
+                        .and_then(|p| p.focus.clone());
+                    match focus {
+                        Some(focus) => {
+                            if !focus.contains_focused(window, cx) {
+                                window.focus(&focus, cx);
+                            }
+                            return;
+                        }
+                        None => self.focus_handle.clone(),
+                    }
+                }
                 TabContent::Editor(ws) => {
                     if ws.read(cx).active_item(cx).is_some() {
                         ws.read(cx).focus_handle(cx)
@@ -1602,8 +1620,9 @@ impl HarnessWorkspace {
     }
 
     /// Make pane set `key`'s Factory tab its active tab, focused when the
-    /// set is the one on screen. Nothing happens for a set without one.
-    pub(crate) fn activate_factory_tab(
+    /// set is the one on screen. Nothing happens for a set without one. See
+    /// [`Self::activate_factory_tab`] for the run bar's, by task.
+    pub(crate) fn show_factory_tab(
         &mut self,
         key: &str,
         window: &mut Window,

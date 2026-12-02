@@ -316,7 +316,7 @@ impl HarnessWorkspace {
             self.ensure_factory_tab(tid, cx);
             if tabs::factory_tab_first_shown(restored, saved_active) {
                 // `open_tab` focused the shell it opened, now hidden.
-                self.activate_factory_tab(&r.key, window, cx);
+                self.show_factory_tab(&r.key, window, cx);
                 // The restore saved the tab it chose; save this choice instead.
                 self.save_panes(cx);
             }
