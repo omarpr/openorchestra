@@ -1863,8 +1863,14 @@ pub(crate) const AVATAR_CHARS: usize = 2;
 /// case, at most two characters (an emoji is one). `None` for nothing typed,
 /// which keeps the ones it had.
 pub(crate) fn avatar_initials(text: &str) -> Option<String> {
-    let initials: String = text.chars().filter(|c| !c.is_whitespace()).take(AVATAR_CHARS).collect();
-    (!initials.is_empty()).then(|| initials.to_uppercase())
+    // Upper case first: it can make one character several (`ß` is `SS`).
+    let initials: String = text
+        .to_uppercase()
+        .chars()
+        .filter(|c| !c.is_whitespace())
+        .take(AVATAR_CHARS)
+        .collect();
+    (!initials.is_empty()).then_some(initials)
 }
 
 /// Whether `branch` only repeats task `name`: it is the name, or its last
@@ -2023,6 +2029,8 @@ mod tests {
         assert_eq!(avatar_initials("🚀"), Some("🚀".into()));
         assert_eq!(avatar_initials("x"), Some("X".into()));
         assert_eq!(avatar_initials("   "), None);
+        // Upper case that grows a character still gives two.
+        assert_eq!(avatar_initials("ßa"), Some("SS".into()));
     }
 
     #[test]
