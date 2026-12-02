@@ -19,12 +19,17 @@ you" / failed. The owner wants to close it as finished.
   won't continue." Buttons "Cancel" / "Mark as done".
 - What it does:
   - closes the current stage's agent tab, as Stop run does;
-  - an unfinished current attempt ends with a new result kind for "ended by
-    you" (not a failure), finished at now;
+  - an unfinished current attempt ends at now with a `Fail` result whose
+    reason is `ENDED_REASON` ("ended by you"); with the run's
+    `marked_done_at` it reads as ended by you, not as a failure
+    (`Run::ended_by_you`). No new `StageResult` variant: dev and release
+    builds share the run files;
   - the run's state becomes `Completed`; pause/limit/park/skill-review fields
     clear as on stop;
   - a new optional `marked_done_at: Option<String>` (RFC 3339) on `Run`,
-    `#[serde(default)]`, so older builds still read the file;
+    `#[serde(default)]`, so a run.json written before it still loads. Older
+    builds ignore the field and read the attempt as an ordinary `Fail`: they
+    show it as failed, in a Completed run;
   - nothing is pushed, no PR is opened or changed, no worktree is touched.
 - An idea still waiting for its split approval loses its unbuilt items, as
   Stop does (`remove_idea_items`).
@@ -41,7 +46,6 @@ run without counting it as failed."
 
 ## Left to the builder
 
-- The new `StageResult` variant name and how the graph colours it (neutral,
-  not red).
+- How the graph colours an attempt ended by you (neutral, not red).
 - How chain continuation is triggered (reuse the path a normal completion
   takes).

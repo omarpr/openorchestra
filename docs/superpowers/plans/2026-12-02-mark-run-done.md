@@ -34,6 +34,6 @@
 
 - [ ] Step 1: Write the five Review Focus tests (factory-crate tests for the pure parts; app pure helpers for menu visibility and chain continuation).
 - [ ] Step 2: Run them; expected FAIL.
-- [ ] Step 3: Implement as the spec says (every exhaustive match on `StageResult` gets the new variant; graph colours it neutral).
+- [ ] Step 3: Implement as the spec says (the ended attempt is a `Fail` with `ENDED_REASON`, no new `StageResult` variant; graph colours it neutral).
 - [ ] Step 4: `cargo test -p factory`; from `crates/harness-app`: `cargo test`, `cargo clippy --all-targets -- -D warnings`. Expected: pass, clean.
 - [ ] Step 5: The controller reviews and commits `feat(app): mark a factory run as done` (implementers don't commit).
