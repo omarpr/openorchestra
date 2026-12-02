@@ -122,7 +122,7 @@ pub(crate) fn build_prompt(
          - Edit only the workflow in the current directory: `blueprint.yaml` and \
          `stages/<stage>.md`. Write nowhere else.\n\
          - Leave `permissions` and every stage's `approval` alone; the app keeps them as they \
-         are.\n\
+         are. Don't switch a stage that has an approval step between an agent and the app.\n\
          - End with a short plain reply to the user saying what you changed, or why you \
          changed nothing.\n",
     );
@@ -235,6 +235,24 @@ pub(crate) const GATE_REMOVED: &str =
 pub(crate) const GATE_BYPASSED: &str =
     "The chat can't route around a stage that has an approval step; do that in the editor.";
 
+/// Why a turn that moves a stage with an approval step between an agent and
+/// the app is not saved: an app stage never pauses for approval, so the step
+/// would stop (or start) applying.
+pub(crate) const GATE_WORKER: &str = "The chat can't switch a stage that has an approval step \
+     between an agent and the app; do that in the editor.";
+
+/// True when a stage that has an approval step in `before` is run by the
+/// other worker in `after`: an agent stage made the app's, or the reverse,
+/// by its own `worker` or by the workflow's top-level one.
+pub(crate) fn moves_a_gate_to_another_worker(before: &Blueprint, after: &Blueprint) -> bool {
+    before.stages.iter().filter(|(_, s)| s.approval).any(|(name, s)| {
+        after
+            .stages
+            .get(name)
+            .is_some_and(|t| before.is_foreman(s) != after.is_foreman(t))
+    })
+}
+
 /// The stages a run of `bp` can reach from its start by its `to` routes and
 /// `split` targets, never through `skip`, and whether it can reach `end`.
 fn reachable<'a>(bp: &'a Blueprint, skip: Option<&str>) -> (BTreeSet<&'a str>, bool) {
@@ -304,8 +322,9 @@ pub(crate) struct Proposal {
 
 /// Check the working copy `after` the agent left against the workflow as
 /// it was when the turn began (`before`): not saved when it does not load,
-/// drops a stage that has an approval step ([`GATE_REMOVED`]) or routes a
-/// run around one ([`GATE_BYPASSED`]), or, with the safety fields put back
+/// drops a stage that has an approval step ([`GATE_REMOVED`]), routes a
+/// run around one ([`GATE_BYPASSED`]) or moves one between an agent and the
+/// app ([`GATE_WORKER`]), or, with the safety fields put back
 /// ([`lock_safety`]) and normalised (prompt files the YAML does not name
 /// dropped), has errors or would not load back as written. Writes nothing.
 pub(crate) fn check_turn(
@@ -339,6 +358,11 @@ pub(crate) fn check_turn(
         .any(|(name, s)| s.approval && !bp.stages.contains_key(name))
     {
         return not_saved(vec![GATE_REMOVED.to_string()]);
+    }
+    // Before the route check: making a stage the app's job refits its
+    // routes, and the worker is the reason to name.
+    if moves_a_gate_to_another_worker(&was, &bp) {
+        return not_saved(vec![GATE_WORKER.to_string()]);
     }
     if routes_around_a_gate(&was, &bp) {
         return not_saved(vec![GATE_BYPASSED.to_string()]);
@@ -819,6 +843,39 @@ mod tests {
         let problems = not_saved(finish(&f, bp.to_folder()));
         assert_eq!(problems, vec![GATE_BYPASSED]);
         assert_eq!(read_folder(&f.dir).unwrap(), gated.to_folder());
+    }
+
+    #[test]
+    fn a_gated_stage_made_an_app_job_is_not_saved() {
+        // An app stage never pauses for approval: spec's step would stop
+        // applying, its `approval: true` kept.
+        let f = fixture();
+        let mut bp = mine();
+        assert!(bp.stages["spec"].approval);
+        edit::set_worker(&mut bp, "spec", edit::Worker::App);
+        let problems = not_saved(finish(&f, bp.to_folder()));
+        assert_eq!(problems, vec![GATE_WORKER]);
+        assert_eq!(read_folder(&f.dir).unwrap(), mine().to_folder());
+    }
+
+    #[test]
+    fn moving_a_gate_between_agent_and_app_is_caught_either_way() {
+        let was = mine();
+        // An ungated stage may change worker.
+        let mut bp = was.clone();
+        edit::set_worker(&mut bp, "triage", edit::Worker::App);
+        assert!(!moves_a_gate_to_another_worker(&was, &bp));
+        // The top-level worker renamed to spec's makes spec the app's.
+        let mut bp = was.clone();
+        bp.worker = bp.stages["spec"].worker.clone();
+        assert!(moves_a_gate_to_another_worker(&was, &bp));
+        // An app stage with an inert approval step made an agent's would
+        // switch the step on.
+        let mut gated_app = was.clone();
+        gated_app.stages.get_mut("handoff").unwrap().approval = true;
+        let mut bp = gated_app.clone();
+        edit::set_worker(&mut bp, "handoff", edit::Worker::Agent);
+        assert!(moves_a_gate_to_another_worker(&gated_app, &bp));
     }
 
     #[test]
