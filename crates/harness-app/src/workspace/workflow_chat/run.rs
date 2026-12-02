@@ -1,7 +1,8 @@
 //! Run one chat turn: the agent edits a temp working copy of the workflow.
 //! Blocking; the Workflows page calls it on the background executor. It does
-//! not save: the UI thread calls `finish_turn` with the editor's dirty flag
-//! at that moment, so a hand edit made during the turn is never overwritten.
+//! not save: the UI thread calls `apply_proposal` (on the user's Yes) with
+//! the editor's dirty flag at that moment, so a hand edit made during the
+//! turn is never overwritten.
 
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
@@ -46,7 +47,8 @@ impl ChatPreferences {
 }
 
 /// Everything a turn needs; `origin`, `before`, `other_names` and
-/// `folder_name` are for `finish_turn`, which the caller runs afterwards.
+/// `folder_name` are for `check_turn` and `apply_proposal`, which the caller
+/// runs afterwards.
 pub(crate) struct TurnRequest {
     pub origin: Origin,
     pub before: Before,
