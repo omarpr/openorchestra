@@ -1100,7 +1100,8 @@ pub(crate) fn early_approval(shown: &::factory::SkillReview, current: Option<&Sk
 /// out. A diff that cannot be worked out, or that shows nothing, gives way
 /// to the whole skill. A skill that can't be read, or that is not what
 /// `review` covers any more, gives an ask with a `problem` and nothing to
-/// approve.
+/// approve; so does a `review` that is not the skill verify would use
+/// ([`::factory::verify_skill`]), whatever path it names.
 pub(crate) fn skill_ask(
     store: &Path,
     key: &str,
@@ -1119,6 +1120,23 @@ pub(crate) fn skill_ask(
         files: Vec::new(),
         problem: None,
     };
+    // Only the skill verify would be handed here, found afresh in the
+    // worktree or the store: a review read from a run's record names a
+    // path any process could have written there.
+    match ::factory::verify_skill(worktree, store, key) {
+        Some((source, path)) if source == ask.review.source && path == ask.review.path => {}
+        Some(_) => {
+            ask.problem = Some(format!(
+                "the run names {}, which is not the verification skill its verify stage would use",
+                ask.review.path.display()
+            ));
+            return ask;
+        }
+        None => {
+            ask.problem = Some("no verification skill is there for its verify stage now".to_string());
+            return ask;
+        }
+    }
     // Read in one pass, so what shows is what its fingerprint covers.
     let shown = match ::factory::shown_skill(store, key, &ask.review) {
         Ok(shown) => shown,
@@ -7298,6 +7316,20 @@ impl HarnessWorkspace {
         };
         let store = skill_store(&self.data_dir);
         let key = ::factory::repo_key(&root);
+        // Only the skill verify would use there, never a path the run's
+        // record names alone.
+        let resolved = self
+            .factory
+            .runs
+            .get(run_id)
+            .and_then(|l| ::factory::verify_skill(&l.cwd, &store, &key));
+        if resolved.is_none_or(|(source, path)| source != review.source || path != review.path) {
+            self.set_error_note(format!(
+                "{} is not the verification skill this run's verify stage would use",
+                review.path.display()
+            ));
+            return cx.notify();
+        }
         match ::factory::approve_skill(&store, &key, &review) {
             Ok(true) => {
                 self.factory_skill_approved(&key, &review, cx);
@@ -11871,10 +11903,31 @@ mod tests {
         let review = ::factory::skill_to_review(wt.path(), &store, &key).unwrap().unwrap();
         std::fs::remove_file(&kept).unwrap();
         let ask = skill_ask(&store, &key, wt.path(), review.clone(), None);
-        let problem = ask.problem.clone().expect("the read failed");
-        assert!(problem.starts_with("could not read it"), "{problem}");
+        let problem = ask.problem.clone().expect("the skill is gone");
+        assert!(problem.starts_with("no verification skill"), "{problem}");
         assert!(ask.text.is_empty() && !ask.approvable());
         assert!(!ask_reusable(&ask, &review, &key, wt.path(), None));
+    }
+
+    #[test]
+    fn a_review_naming_another_file_is_neither_shown_nor_approvable() {
+        // A held run's review comes from its run.json: one pointing at any
+        // file but the skill verify would use is not read at all.
+        let (wt, repo, data) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+        let store = skill_store(data.path());
+        let (_, key, _) = run_with_kept_skill(wt.path(), repo.path(), &store);
+        let mut review = ::factory::skill_to_review(wt.path(), &store, &key).unwrap().unwrap();
+        let other = data.path().join("Other.app");
+        std::fs::write(&other, "#!/bin/sh\necho hi\n").unwrap();
+        review.path = other.clone();
+        let ask = skill_ask(&store, &key, wt.path(), review.clone(), None);
+        let problem = ask.problem.clone().expect("refused");
+        assert!(problem.contains("not the verification skill"), "{problem}");
+        assert!(ask.text.is_empty() && !ask.approvable());
+        // The right path but the other source: refused too.
+        let mut swapped = ::factory::skill_to_review(wt.path(), &store, &key).unwrap().unwrap();
+        swapped.source = "repo".into();
+        assert!(!skill_ask(&store, &key, wt.path(), swapped, None).approvable());
     }
 
     #[test]

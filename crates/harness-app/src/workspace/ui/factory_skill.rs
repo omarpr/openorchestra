@@ -8,7 +8,7 @@
 use ::factory::Run;
 
 use super::super::*;
-use super::factory_record::{new_markdown, record_markdown, refresh_markdown};
+use super::factory_record::{copy_button, new_markdown, record_markdown, refresh_markdown};
 use super::factory_view::{RunPane, RunPaneKey, board_entry, fv_button, pane_mut};
 use crate::workspace::factory::{SKILL_SHOWN_MAX, SkillAsk, held_for_skill};
 use crate::workspace::factory_board::BoardEntry;
@@ -201,21 +201,17 @@ impl HarnessWorkspace {
                     cx.notify();
                 }))
         });
-        let accent = hx.accent;
-        let open_path = review.path.clone();
+        // The path as text only: a review held in a run's record names it,
+        // so nothing here hands it to the system to open. Copy puts it on
+        // the clipboard (the card's text can't be selected).
+        let path_text = review.path.display().to_string();
         let path = div()
             .id("factory-skill-path")
-            .role(gpui::Role::Link)
-            .aria_label("Open the verification skill")
             .min_w_0()
-            .truncate()
             .font_family(hx.font_mono)
             .text_color(hx.tx1)
-            .cursor_pointer()
-            .hover(move |d| d.text_color(accent))
-            .tooltip(tip("Open the verification skill"))
-            .on_click(move |_, _, cx| cx.open_with_system(&open_path))
-            .child(review.path.display().to_string());
+            .child(path_text.clone());
+        let copy_path = copy_button("factory-skill-path-copy", path_text, hx, cx);
         let body = ask.map(|ask| {
             let whole = show_whole || diff.is_none();
             let (files, more_files) = shown_files(&ask.files, FILES_SHOWN_MAX);
@@ -264,7 +260,7 @@ impl HarnessWorkspace {
             };
             let cut = (ask.cut && whole).then(|| {
                 div().text_xs().text_color(hx.tx2).child(format!(
-                    "Only its first {} KB shows here; open the file to read the rest before you approve it.",
+                    "Only its first {} KB shows here; read the rest in the file above before you approve it.",
                     SKILL_SHOWN_MAX / 1024
                 ))
             });
@@ -333,7 +329,8 @@ impl HarnessWorkspace {
                         .text_xs()
                         .text_color(hx.tx2)
                         .child(div().flex_none().child(format!("{whose}:")))
-                        .child(path),
+                        .child(path)
+                        .child(copy_path),
                 )
                 .child(body)
                 .into_any_element(),

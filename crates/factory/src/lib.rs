@@ -33,7 +33,7 @@ pub use run::{
 };
 pub use skills::{
     approve_skill, approved_fingerprint, approved_snapshot, discard_skill, kept_skill, prepare_skills, repo_key, repo_skill,
-    save_after_verify, shown_skill, skill_diff, skill_fingerprint, skill_to_review, KeptSkill, PreparedSkills,
+    save_after_verify, shown_skill, skill_diff, skill_fingerprint, skill_to_review, verify_skill, KeptSkill, PreparedSkills,
     ShownSkill, SkillChange, SkillDiff, SkillReview, SkillSource,
 };
 pub use store::{

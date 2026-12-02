@@ -294,15 +294,24 @@ impl Approved {
 }
 
 /// The skill a verify attempt in `worktree` would be handed for repo `key`
+/// ([`prepare_skills`] picks it the same way), approved or not: its source
+/// (`repo` or `kept`) and its `SKILL.md`. `None` when it would be the
+/// template. What a review names is shown or approved only when it is
+/// this skill, never a path a run's record holds alone.
+pub fn verify_skill(worktree: &Path, store: &Path, key: &str) -> Option<(&'static str, PathBuf)> {
+    if let Some(path) = repo_skill(worktree) {
+        Some((REVIEW_REPO, path))
+    } else {
+        kept_skill(store, key).map(|kept| (REVIEW_KEPT, kept.path))
+    }
+}
+
+/// The skill a verify attempt in `worktree` would be handed for repo `key`
 /// ([`prepare_skills`] picks it the same way) when the owner has not
 /// approved it as it is now; `None` when it is approved, or it would be the
 /// template.
 pub fn skill_to_review(worktree: &Path, store: &Path, key: &str) -> io::Result<Option<SkillReview>> {
-    let (source, path) = if let Some(path) = repo_skill(worktree) {
-        (REVIEW_REPO, path)
-    } else if let Some(kept) = kept_skill(store, key) {
-        (REVIEW_KEPT, kept.path)
-    } else {
+    let Some((source, path)) = verify_skill(worktree, store, key) else {
         return Ok(None);
     };
     let fingerprint = skill_fingerprint(source, &path)?;

@@ -165,7 +165,7 @@ pub(super) fn refresh_markdown(markdown: &Entity<markdown::Markdown>, text: &str
 
 /// A quiet **Copy** `id` that puts `text` on the clipboard: the formatted
 /// text can be selected, but ⌘C does not reach it.
-fn copy_button(
+pub(super) fn copy_button(
     id: impl Into<gpui::SharedString>,
     text: String,
     hx: &HarnessTheme,
