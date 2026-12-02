@@ -77,10 +77,14 @@ impl RunControl {
             .ok_or_else(|| io::Error::other("missing stderr"))?;
         let stdout_thread = std::thread::spawn(move || drain_bounded(stdout, limit));
         let stderr_thread = std::thread::spawn(move || drain_bounded(stderr, 2048));
+        // The child is not reaped until its tree is dealt with below: until
+        // then its PID (and on Unix the process group it leads) can't be
+        // given to another process, so `kill_tree` never reaches one that
+        // is not ours.
         let status = loop {
-            match child.try_wait() {
-                Ok(Some(status)) => break Ok(Ok(status)),
-                Ok(None) => {}
+            match has_exited(&mut child) {
+                Ok(true) => break Ok(Ok(())),
+                Ok(false) => {}
                 Err(err) => {
                     stop_child(&mut child);
                     break Err(err);
@@ -95,20 +99,24 @@ impl RunControl {
         // On an error, a timeout or Stop the readers are not joined: a
         // process that left the child's group can still hold the pipes, and
         // the readers end on their own when it lets go.
-        let status = match status {
+        match status {
             Err(err) => return Err(err),
             Ok(Err(message)) => return Ok(Err(message)),
-            Ok(Ok(status)) => status,
-        };
-        // The child is gone, but a process it started can still hold its
+            Ok(Ok(())) => {}
+        }
+        // The child has exited, but a process it started can still hold its
         // pipes: the deadline and Stop still apply while the readers finish.
+        // `child` is not reaped yet (Unix) and its handle is still open
+        // (Windows), so `child.id()` is still this child's.
         while !(stdout_thread.is_finished() && stderr_thread.is_finished()) {
             if let Err(message) = self.check() {
                 os_compat::process::kill_tree(child.id());
+                let _ = child.wait();
                 return Ok(Err(message));
             }
             std::thread::sleep(Duration::from_millis(25));
         }
+        let status = child.wait()?;
         let (bytes, truncated) = stdout_thread.join().unwrap_or((Vec::new(), false));
         let (stderr, _) = stderr_thread.join().unwrap_or((Vec::new(), false));
         Ok(Ok(Capture {
@@ -140,6 +148,35 @@ fn drain_bounded(mut reader: impl Read, limit: usize) -> (Vec<u8>, bool) {
         kept.extend_from_slice(&buf[..n.min(room)]);
     }
     (kept, truncated)
+}
+
+/// Whether `child` has exited, without reaping it: the zombie keeps its
+/// PID and the process group it leads reserved until `child.wait()`.
+#[cfg(unix)]
+fn has_exited(child: &mut std::process::Child) -> io::Result<bool> {
+    // SAFETY: `siginfo_t` is plain data, valid zeroed; `waitid` writes it
+    // for our own child's PID and does not reap it (`WNOWAIT`).
+    let mut info: libc::siginfo_t = unsafe { std::mem::zeroed() };
+    let pid = child.id() as libc::id_t;
+    let flags = libc::WEXITED | libc::WNOHANG | libc::WNOWAIT;
+    if unsafe { libc::waitid(libc::P_PID, pid, &mut info, flags) } == -1 {
+        let err = io::Error::last_os_error();
+        return match err.kind() {
+            io::ErrorKind::Interrupted => Ok(false),
+            _ => Err(err),
+        };
+    }
+    // With `WNOHANG`, a child that has not exited leaves `si_pid` zero.
+    // SAFETY: `waitid` succeeded, so `info` is initialised.
+    Ok(unsafe { info.si_pid() } != 0)
+}
+
+/// Whether `child` has exited. Windows gives a PID back only once every
+/// handle to the process is closed, and `child` keeps one open until it is
+/// dropped, after `kill_tree` has run on its tree.
+#[cfg(windows)]
+fn has_exited(child: &mut std::process::Child) -> io::Result<bool> {
+    Ok(child.try_wait()?.is_some())
 }
 
 fn stop_child(child: &mut std::process::Child) {
@@ -182,6 +219,22 @@ impl Capture {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(unix)]
+    #[test]
+    fn an_exited_child_is_seen_but_not_reaped_until_waited() {
+        let mut child = Command::new("sh").args(["-c", "exit 3"]).spawn().unwrap();
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while !has_exited(&mut child).unwrap() {
+            assert!(Instant::now() < deadline, "the child never exited");
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        // Still there as a zombie: its PID is not free for another process.
+        assert!(has_exited(&mut child).unwrap());
+        // SAFETY: signal 0 only checks the PID exists.
+        assert_eq!(unsafe { libc::kill(child.id() as libc::pid_t, 0) }, 0);
+        assert_eq!(child.wait().unwrap().code(), Some(3));
+    }
 
     #[test]
     fn capture_keeps_a_bounded_prefix_while_the_child_is_still_writing() {
