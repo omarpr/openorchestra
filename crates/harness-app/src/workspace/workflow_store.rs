@@ -39,13 +39,86 @@ pub(crate) fn content_hash(folder: &WorkflowFolder) -> u64 {
 /// interrupted save is undone first (see [`recover`]).
 pub(crate) fn read_folder(dir: &Path) -> io::Result<WorkflowFolder> {
     recover(dir)?;
-    let yaml = std::fs::read_to_string(dir.join(YAML))?;
+    let mut budget = MAX_WORKFLOW_BYTES;
+    let yaml = read_workflow_file(&dir.join(YAML), &mut budget)?;
+    let files = prompt_files(dir)?;
+    check_prompt_count(files.len())?;
     let mut prompts = std::collections::BTreeMap::new();
-    for file in prompt_files(dir)? {
-        let text = std::fs::read_to_string(dir.join(STAGES).join(&file))?;
+    for file in files {
+        let text = read_workflow_file(&dir.join(STAGES).join(&file), &mut budget)?;
         prompts.insert(format!("{STAGES}/{file}"), text);
     }
     Ok(WorkflowFolder { yaml, prompts })
+}
+
+/// The most one workflow file may hold.
+pub(crate) const MAX_WORKFLOW_FILE_BYTES: u64 = 256 * 1024;
+/// The most one workflow's files may hold in all.
+pub(crate) const MAX_WORKFLOW_BYTES: u64 = 2 * 1024 * 1024;
+/// The most prompt files one workflow may have.
+pub(crate) const MAX_PROMPT_FILES: usize = 200;
+
+/// `Err` when a workflow has more than [`MAX_PROMPT_FILES`] prompt files.
+pub(crate) fn check_prompt_count(count: usize) -> io::Result<()> {
+    if count > MAX_PROMPT_FILES {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            format!("the workflow has more than {MAX_PROMPT_FILES} prompt files"),
+        ));
+    }
+    Ok(())
+}
+
+/// Read workflow file `path` as text, taking what it holds from `budget`
+/// (the bytes the workflow's files may still hold in all). Only a regular
+/// file: checked without following a link before it is opened, and again
+/// on what was opened (never through a link, and without blocking on a
+/// pipe or device), so a special file can't hang the read. At most
+/// [`MAX_WORKFLOW_FILE_BYTES`] and what `budget` has left are read; past
+/// either, `Err` says so.
+pub(crate) fn read_workflow_file(path: &Path, budget: &mut u64) -> io::Result<String> {
+    use std::io::Read as _;
+    let name = path.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
+    let not_regular = || io::Error::new(io::ErrorKind::InvalidData, format!("{name} is not a regular file"));
+    if !std::fs::symlink_metadata(path)?.is_file() {
+        return Err(not_regular());
+    }
+    let file = open_no_follow(path)?;
+    if !file.metadata()?.is_file() {
+        return Err(not_regular());
+    }
+    let cap = MAX_WORKFLOW_FILE_BYTES.min(*budget);
+    let mut bytes = Vec::new();
+    file.take(cap + 1).read_to_end(&mut bytes)?;
+    if bytes.len() as u64 > cap {
+        let why = if cap < MAX_WORKFLOW_FILE_BYTES {
+            format!("the workflow's files are over {} MB in all", MAX_WORKFLOW_BYTES / (1024 * 1024))
+        } else {
+            format!("{name} is over {} KB", MAX_WORKFLOW_FILE_BYTES / 1024)
+        };
+        return Err(io::Error::new(io::ErrorKind::InvalidData, why));
+    }
+    *budget -= bytes.len() as u64;
+    String::from_utf8(bytes)
+        .map_err(|_| io::Error::new(io::ErrorKind::InvalidData, format!("{name} is not UTF-8 text")))
+}
+
+/// Open `path` to read, never through a link and without waiting on a
+/// pipe or device.
+#[cfg(unix)]
+fn open_no_follow(path: &Path) -> io::Result<std::fs::File> {
+    use std::os::unix::fs::OpenOptionsExt as _;
+    std::fs::OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
+        .open(path)
+}
+
+/// Open `path` to read. A link was refused before (`symlink_metadata`),
+/// and Windows has no FIFO in a folder to block on.
+#[cfg(not(unix))]
+fn open_no_follow(path: &Path) -> io::Result<std::fs::File> {
+    std::fs::File::open(path)
 }
 
 /// The `*.md` file names in `dir/stages`, none when it is missing.
@@ -1156,6 +1229,62 @@ mod tests {
                 "leftovers cleared after {point}"
             );
         }
+    }
+
+    /// `read_folder(dir)` on another thread: `None` when it has not
+    /// returned in 5 s (it blocked).
+    fn read_folder_in_time(dir: &Path) -> Option<Result<WorkflowFolder, String>> {
+        let dir = dir.to_path_buf();
+        let (tx, rx) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            let _ = tx.send(read_folder(&dir).map_err(|e| e.to_string()));
+        });
+        rx.recv_timeout(std::time::Duration::from_secs(5)).ok()
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_fifo_for_a_workflow_file_is_refused_without_blocking() {
+        use std::os::unix::ffi::OsStrExt as _;
+        let data = tempfile::tempdir().unwrap();
+        let dir = data.path().join("mine");
+        std::fs::create_dir_all(&dir).unwrap();
+        let yaml = dir.join("blueprint.yaml");
+        let c = std::ffi::CString::new(yaml.as_os_str().as_bytes()).unwrap();
+        // SAFETY: `c` is a valid NUL-terminated path for the call.
+        assert_eq!(unsafe { libc::mkfifo(c.as_ptr(), 0o600) }, 0);
+        let read = read_folder_in_time(&dir).expect("the read blocked on a FIFO");
+        let err = read.unwrap_err();
+        assert!(err.contains("not a regular file"), "{err}");
+    }
+
+    #[test]
+    fn an_oversized_workflow_is_refused() {
+        let data = tempfile::tempdir().unwrap();
+        let dir = data.path().join("mine");
+        let origin = Origin::Folder(dir.clone());
+        save_folder(&origin, &ready(), None).unwrap();
+        // One prompt file over 256 KB.
+        let big = dir.join("stages").join("big.md");
+        std::fs::write(&big, "x".repeat(256 * 1024 + 1)).unwrap();
+        let err = read_folder_in_time(&dir).unwrap().unwrap_err();
+        assert!(err.contains("big.md is over 256 KB"), "{err}");
+        // Each under the cap, over 2 MB in all.
+        std::fs::remove_file(&big).unwrap();
+        for i in 0..9 {
+            std::fs::write(dir.join("stages").join(format!("p{i}.md")), "y".repeat(250 * 1024)).unwrap();
+        }
+        let err = read_folder_in_time(&dir).unwrap().unwrap_err();
+        assert!(err.contains("over 2 MB in all"), "{err}");
+        // Too many prompt files, each tiny.
+        for i in 0..9 {
+            std::fs::remove_file(dir.join("stages").join(format!("p{i}.md"))).unwrap();
+        }
+        for i in 0..=MAX_PROMPT_FILES {
+            std::fs::write(dir.join("stages").join(format!("n{i}.md")), "z").unwrap();
+        }
+        let err = read_folder_in_time(&dir).unwrap().unwrap_err();
+        assert!(err.contains("more than 200 prompt files"), "{err}");
     }
 
     #[test]

@@ -9,7 +9,9 @@ use std::path::Path;
 use ::factory::{Blueprint, CHAT_REFERENCE, END, WorkflowFolder, edit};
 
 use crate::workspace::factory::Origin;
-use crate::workspace::workflow_store::{Expect, SaveError, prompt_file_name, write_folder};
+use crate::workspace::workflow_store::{
+    Expect, MAX_WORKFLOW_BYTES, SaveError, check_prompt_count, prompt_file_name, read_workflow_file, write_folder,
+};
 
 /// Who said a chat line.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -174,7 +176,9 @@ fn write_fresh(path: &Path, text: &str) -> io::Result<()> {
 /// The workflow the agent left in the working copy `dir`: `blueprint.yaml`
 /// and the regular `stages/*.md` files, keyed `stages/<file>`. Anything else
 /// is ignored, and links are never followed (a linked `blueprint.yaml` is
-/// `NotFound`, a linked `stages/` has no prompts).
+/// `NotFound`, a linked `stages/` has no prompts). A special file, one over
+/// 256 KB, over 2 MB in all or over 200 prompt files fail the read
+/// ([`read_workflow_file`]).
 pub(crate) fn read_copy(dir: &Path) -> io::Result<WorkflowFolder> {
     let yaml_path = dir.join(YAML);
     if !std::fs::symlink_metadata(&yaml_path)?.is_file() {
@@ -183,10 +187,14 @@ pub(crate) fn read_copy(dir: &Path) -> io::Result<WorkflowFolder> {
             "blueprint.yaml is not a plain file",
         ));
     }
-    let yaml = std::fs::read_to_string(&yaml_path)?;
+    // Bounded as the store's reads are: a regular file each, none too big,
+    // not too many ([`read_workflow_file`]).
+    let mut budget = MAX_WORKFLOW_BYTES;
+    let yaml = read_workflow_file(&yaml_path, &mut budget)?;
     let mut prompts = BTreeMap::new();
     let stages = dir.join(STAGES);
     if std::fs::symlink_metadata(&stages).is_ok_and(|m| m.is_dir()) {
+        let mut names = Vec::new();
         for entry in std::fs::read_dir(&stages)? {
             let entry = entry?;
             let Ok(name) = entry.file_name().into_string() else {
@@ -194,9 +202,14 @@ pub(crate) fn read_copy(dir: &Path) -> io::Result<WorkflowFolder> {
             };
             // `DirEntry::file_type` does not follow links.
             if name.ends_with(".md") && entry.file_type()?.is_file() {
-                let text = std::fs::read_to_string(entry.path())?;
-                prompts.insert(format!("{STAGES}/{name}"), text);
+                names.push(name);
+                check_prompt_count(names.len())?;
             }
+        }
+        names.sort();
+        for name in names {
+            let text = read_workflow_file(&stages.join(&name), &mut budget)?;
+            prompts.insert(format!("{STAGES}/{name}"), text);
         }
     }
     Ok(WorkflowFolder { yaml, prompts })
@@ -1065,6 +1078,45 @@ mod tests {
             read_copy(copy.path()).unwrap_err().kind(),
             io::ErrorKind::NotFound
         );
+    }
+
+    #[test]
+    fn an_oversized_copy_is_not_read() {
+        let copy = tempfile::tempdir().unwrap();
+        let folder = mine().to_folder();
+        write_copy(copy.path(), &folder).unwrap();
+        // An unused prompt file the agent left, too big to read in.
+        std::fs::write(copy.path().join("stages/notes.md"), "x".repeat(256 * 1024 + 1)).unwrap();
+        let err = read_copy(copy.path()).unwrap_err();
+        assert!(err.to_string().contains("notes.md is over 256 KB"), "{err}");
+        std::fs::remove_file(copy.path().join("stages/notes.md")).unwrap();
+        for i in 0..201 {
+            std::fs::write(copy.path().join(format!("stages/n{i}.md")), "z").unwrap();
+        }
+        let err = read_copy(copy.path()).unwrap_err();
+        assert!(err.to_string().contains("more than 200 prompt files"), "{err}");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_fifo_in_the_copy_does_not_block_the_read() {
+        use std::os::unix::ffi::OsStrExt as _;
+        let copy = tempfile::tempdir().unwrap();
+        write_copy(copy.path(), &mine().to_folder()).unwrap();
+        let yaml = copy.path().join("blueprint.yaml");
+        std::fs::remove_file(&yaml).unwrap();
+        let c = std::ffi::CString::new(yaml.as_os_str().as_bytes()).unwrap();
+        // SAFETY: `c` is a valid NUL-terminated path for the call.
+        assert_eq!(unsafe { libc::mkfifo(c.as_ptr(), 0o600) }, 0);
+        let dir = copy.path().to_path_buf();
+        let (tx, rx) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            let _ = tx.send(read_copy(&dir).is_err());
+        });
+        let refused = rx
+            .recv_timeout(std::time::Duration::from_secs(5))
+            .expect("the read blocked on a FIFO");
+        assert!(refused);
     }
 
     #[test]
