@@ -3113,6 +3113,28 @@ pub(crate) fn mark_done_run(run: &mut Run, bp: &Blueprint, runs_dir: &Path, now:
     run.mark_done(bp, now)
 }
 
+/// Whether item run `run` may be marked done, its idea's items in `items`
+/// (which may hold other ideas'): only in its turn (every item before it
+/// completed, [`first_open_item`]), so the chain never moves past one
+/// still building; and, unless it is the last item, once its branch was
+/// cut (`cut_from`, or an attempt that opened its agent's tab), as the next
+/// item is cut from that branch ([`item_source`]). Any run that is not an
+/// item may be.
+pub(crate) fn chain_allows_mark_done(run: &Run, items: &[Run]) -> bool {
+    let (Some(idea), Some(k)) = (run.parent.as_deref(), run.item) else {
+        return true;
+    };
+    let cut = run.cut_from.is_some() || run.attempts.iter().any(|a| a.tab_id.is_some());
+    let later = items
+        .iter()
+        .any(|r| r.parent.as_deref() == Some(idea) && r.item.is_some_and(|j| j > k));
+    first_open_item(items, idea) == Some(k) && (cut || !later)
+}
+
+/// Why Mark as done refuses an item ([`chain_allows_mark_done`]).
+pub(crate) const ITEM_MARK_DONE_NOTE: &str =
+    "an item can be marked done only once it has started and the items before it are done; stop the plan instead";
+
 /// Whether stopped idea `idea` is left with nothing to build once its
 /// items in `items` (which may hold other ideas') are all completed, the
 /// last of them marked done by hand: it is then marked done too, as no
@@ -9573,9 +9595,10 @@ impl HarnessWorkspace {
     /// PR is opened or changed and no work of the run's is touched; only a
     /// rebase it left in progress is aborted, as on Stop. An item
     /// counts as completed: its chain goes on as after a normal completion
-    /// ([`Self::factory_chain_finished`]). Only the run itself is marked,
-    /// never its whole chain; a split idea (its items carry the work) is
-    /// not marked.
+    /// ([`Self::factory_chain_finished`]), so it is marked only in its turn
+    /// and, unless it is the last, once started ([`chain_allows_mark_done`]),
+    /// else a note says why. Only the run itself is marked, never its whole
+    /// chain; a split idea (its items carry the work) is not marked.
     pub(crate) fn factory_mark_done(
         &mut self,
         run_id: &str,
@@ -9588,6 +9611,22 @@ impl HarnessWorkspace {
         // An idea split into items (stopped or not) is moved on by them.
         if self.factory_chain_of(run_id).as_deref() == Some(run_id) {
             return;
+        }
+        // An item only in its turn, and once the next item has a branch
+        // to be cut from.
+        if let Some((idea, _)) = self.factory_item_of(run_id) {
+            let items = self.factory_chain_items(&idea);
+            let allowed = self
+                .factory
+                .runs
+                .get(run_id)
+                .is_some_and(|l| chain_allows_mark_done(&l.run, &items));
+            if !allowed {
+                let task = self.factory_task(run_id).map(|(n, _)| n).unwrap_or_default();
+                self.set_error_note(format!("‘{task}’: {ITEM_MARK_DONE_NOTE}"));
+                cx.notify();
+                return;
+            }
         }
         let Some(live) = self.factory.runs.get(run_id).filter(|l| {
             l.held() && !matches!(l.run.state, RunState::Completed | RunState::Split { .. })
@@ -17143,6 +17182,38 @@ esac"#;
         item.state = RunState::Running { stage: "implement".into() };
         assert_eq!(mark_done_run(&mut item, &bp, &runs_dir, "3"), Step::Finish);
         assert_eq!(idea_item_ids_on_disk(&runs_dir, "idea").len(), 2);
+    }
+
+    #[test]
+    fn an_item_is_marked_done_only_in_its_turn_and_once_cut() {
+        let (idea, mut items) = split_chain(3);
+        // Item 1, queued and never started: item 2 would be cut from a
+        // branch that was never made.
+        assert!(matches!(items[0].state, RunState::Queued { .. }));
+        assert!(!chain_allows_mark_done(&items[0], &items));
+        // Once its branch is cut, it may be.
+        items[0].cut_from = Some("abc".into());
+        assert!(chain_allows_mark_done(&items[0], &items));
+        // Item 2 while item 1 is still open: never, cut or not.
+        items[1].cut_from = Some("def".into());
+        assert!(!chain_allows_mark_done(&items[1], &items));
+        // An attempt that opened its tab counts as cut too (a run saved
+        // before cut points were kept).
+        items[1].cut_from = None;
+        items[0].state = RunState::Completed;
+        assert!(!chain_allows_mark_done(&items[1], &items));
+        let bp = Blueprint::builtin();
+        items[1].state = RunState::Queued { since: "3".into() };
+        assert!(matches!(items[1].dequeue(&bp, "3"), Step::Start { .. }));
+        items[1].current_mut().unwrap().tab_id = Some(7);
+        assert!(chain_allows_mark_done(&items[1], &items));
+        // The last item, never started, once the ones before it completed:
+        // nothing is cut from it.
+        items[1].state = RunState::Completed;
+        assert!(items[2].attempts.is_empty() && items[2].cut_from.is_none());
+        assert!(chain_allows_mark_done(&items[2], &items));
+        // A run that is not an item: always.
+        assert!(chain_allows_mark_done(&idea, &items));
     }
 
     #[test]

@@ -14,7 +14,10 @@ you" / failed. The owner wants to close it as finished.
 - **Mark as done**: a new item in the run's ⋯ menu, next to Stop run. Offered
   while the run is not Completed: Running, AwaitingApproval, NeedsYou, Failed
   (stopped included), Limited, Queued, Held. Not offered on a Split idea (its
-  items carry the work); each item has its own.
+  items carry the work); each item has its own. An item is marked only in its
+  turn (every item before it done) and, unless it is the last, once it has
+  started (the next item is cut from its branch); otherwise a note says to
+  stop the plan instead.
 - Confirm first: "Mark this run as done? Its agent is stopped and the run
   won't continue." Buttons "Cancel" / "Mark as done".
 - What it does:
