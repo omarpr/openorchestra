@@ -462,30 +462,35 @@ fn hashes_of(files: &[FolderFile]) -> std::collections::BTreeMap<String, String>
         .collect()
 }
 
-/// Keep what `review`'s skill is as approved. `Ok(())` without writing
-/// (and with any older snapshot removed) when it is over the size cap.
+/// Keep what `review`'s skill is as approved, from one read of it
+/// ([`capture_skill`]).
 fn write_snapshot(store: &Path, key: &str, review: &SkillReview) -> io::Result<()> {
-    let (md, meta_path) = snapshot_paths(store, key, &review.source)?;
     remove_snapshot(store, key, &review.source);
-    let Some(text) = read_small(&review.path)? else {
-        return Ok(());
-    };
-    let files = if review.source == REVIEW_REPO {
-        folder_hashes(&review.path)?
-    } else {
-        Default::default()
-    };
-    // What was read is what was approved, or nothing is kept.
-    if skill_fingerprint(&review.source, &review.path)? != review.fingerprint {
+    let captured = capture_skill(review)?;
+    write_snapshot_of(store, key, review, &captured)
+}
+
+/// Keep `captured` as `review`'s approved skill: its text, its folder's
+/// file hashes and its fingerprint all come from that one read, and it is
+/// kept only when that fingerprint is the approved one, so a snapshot never
+/// holds bytes the owner did not approve. `Ok(())` without writing when it
+/// is not, when the text is over the size cap or not UTF-8.
+fn write_snapshot_of(store: &Path, key: &str, review: &SkillReview, captured: &Captured) -> io::Result<()> {
+    let (md, meta_path) = snapshot_paths(store, key, &review.source)?;
+    if captured.fingerprint != review.fingerprint || captured.text.len() as u64 > MAX_SNAPSHOT_BYTES {
         return Ok(());
     }
+    let Ok(text) = std::str::from_utf8(&captured.text) else {
+        return Ok(());
+    };
+    let files = captured.folder.as_deref().map(hashes_of).unwrap_or_default();
     let meta = SnapshotMeta {
         fingerprint: review.fingerprint.clone(),
         files,
         text: sha_hex(&[text.as_bytes()]),
     };
     let json = serde_json::to_string_pretty(&meta).map_err(io::Error::other)?;
-    write_atomic(&md, &text)?;
+    write_atomic(&md, text)?;
     write_atomic(&meta_path, &format!("{json}\n"))
 }
 
@@ -601,11 +606,20 @@ pub struct ShownSkill {
     pub diff: Option<SkillDiff>,
 }
 
-/// `review`'s skill for repo `key` in `store`, read once for its approval
-/// card ([`ShownSkill`]). Refuses what [`skill_fingerprint`] refuses (a
-/// pipe, a file or folder too big).
-pub fn shown_skill(store: &Path, key: &str, review: &SkillReview) -> io::Result<ShownSkill> {
-    let (fingerprint, text, folder) = if review.source == REVIEW_REPO {
+/// A skill as one read caught it: [`skill_fingerprint`] of exactly these
+/// bytes, its `SKILL.md`, and for a repo's own skill every file in its
+/// folder. What is shown or kept of a skill comes from one of these, so it
+/// is what its fingerprint covers.
+struct Captured {
+    fingerprint: String,
+    text: Vec<u8>,
+    folder: Option<Vec<FolderFile>>,
+}
+
+/// Read `review`'s skill once ([`Captured`]). Refuses what
+/// [`skill_fingerprint`] refuses (a pipe, a file or folder too big).
+fn capture_skill(review: &SkillReview) -> io::Result<Captured> {
+    if review.source == REVIEW_REPO {
         let folder = skill_folder(&review.path)?;
         let own = review
             .path
@@ -617,17 +631,32 @@ pub fn shown_skill(store: &Path, key: &str, review: &SkillReview) -> io::Result<
             .find(|(rel, _, _)| *rel == own)
             .map(|(_, _, bytes)| bytes.clone())
             .ok_or_else(|| io::Error::other(format!("{} is not there", review.path.display())))?;
-        (folder_fingerprint(&folder), text, Some(folder))
+        Ok(Captured {
+            fingerprint: folder_fingerprint(&folder),
+            text,
+            folder: Some(folder),
+        })
     } else if review.source == REVIEW_KEPT {
         let mut budget = MAX_FINGERPRINT_BYTES;
         let text = read_capped(&review.path, &mut budget)?;
-        (kept_fingerprint(&text), text, None)
+        Ok(Captured {
+            fingerprint: kept_fingerprint(&text),
+            text,
+            folder: None,
+        })
     } else {
-        return Err(io::Error::new(
+        Err(io::Error::new(
             io::ErrorKind::InvalidInput,
             format!("‘{}’ is not a skill source", review.source),
-        ));
-    };
+        ))
+    }
+}
+
+/// `review`'s skill for repo `key` in `store`, read once for its approval
+/// card ([`ShownSkill`]). Refuses what [`skill_fingerprint`] refuses (a
+/// pipe, a file or folder too big).
+pub fn shown_skill(store: &Path, key: &str, review: &SkillReview) -> io::Result<ShownSkill> {
+    let Captured { fingerprint, text, folder } = capture_skill(review)?;
     let hashes = folder.as_deref().map(hashes_of).unwrap_or_default();
     let own = review.path.file_name().map(|n| slashed(n.to_string_lossy().into_owned()));
     let files = hashes.keys().filter(|f| Some(*f) != own.as_ref()).cloned().collect();
@@ -1652,6 +1681,31 @@ mod tests {
         assert_eq!(approved_fingerprint(store, "k", "repo").unwrap(), None);
         assert_eq!(approved_fingerprint(store, "k", "other").unwrap(), None);
         assert_eq!(approved_fingerprint(store, "none", "kept").unwrap(), None);
+    }
+
+    #[test]
+    fn a_snapshot_is_kept_only_from_a_read_of_the_approved_skill() {
+        let (store, wt) = (tmp(), tmp());
+        let (store, wt) = (store.path(), wt.path());
+        let review = approved_kept(wt, store);
+        // A read that caught other bytes (an edit between approving and
+        // reading): its fingerprint is not the approved one, so nothing is
+        // kept, not its text nor its file hashes.
+        remove_snapshot(store, "k", REVIEW_KEPT);
+        let other = Captured {
+            fingerprint: kept_fingerprint(b"# Verify\nwipe the disk\n"),
+            text: b"# Verify\nwipe the disk\n".to_vec(),
+            folder: None,
+        };
+        write_snapshot_of(store, "k", &review, &other).unwrap();
+        assert!(!store.join("k/approved-kept.md").exists());
+        assert!(!store.join("k/approved-kept.files.json").exists());
+        assert_eq!(approved_snapshot(store, "k", "kept").unwrap(), None);
+        // One read of the approved bytes is kept.
+        let read = capture_skill(&review).unwrap();
+        assert_eq!(read.fingerprint, review.fingerprint);
+        write_snapshot_of(store, "k", &review, &read).unwrap();
+        assert_eq!(approved_snapshot(store, "k", "kept").unwrap().unwrap(), completed());
     }
 
     #[test]
