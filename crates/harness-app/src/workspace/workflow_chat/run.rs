@@ -3,9 +3,6 @@
 //! not save: the UI thread calls `finish_turn` with the editor's dirty flag
 //! at that moment, so a hand edit made during the turn is never overwritten.
 
-// The Workflows page calls this once it lands; until then only tests do.
-#![allow(dead_code)]
-
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 use std::process::Command;
@@ -109,7 +106,9 @@ fn run_turn_with(
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[cfg(unix)]
     use crate::workspace::workflow_store::content_hash;
+    #[cfg(unix)]
     use ::factory::Blueprint;
 
     #[cfg(target_os = "macos")]
@@ -136,6 +135,7 @@ mod tests {
         assert_eq!(prefs.model(ReviewCli::Pi), None);
     }
 
+    #[cfg(unix)] // the fake agents are shell scripts
     fn request() -> TurnRequest {
         let mut bp = Blueprint::builtins().remove(0);
         bp.name = "Mine".to_string();

@@ -8,10 +8,6 @@
 //! models) against claude 2.1.334, codex 0.172.0 and grok 1.0.92. Rerun it
 //! when a CLI's version changes how these flags behave.
 
-// The turn runner and the Workflows page call into this; until they land,
-// only tests do.
-#![cfg_attr(not(test), allow(dead_code))]
-
 use std::ffi::OsString;
 use std::io::Write as _;
 use std::path::{Component, Path, Prefix};
@@ -22,13 +18,10 @@ use crate::review_overview::{ReviewCli, codex_mcp_servers};
 
 mod run;
 mod turn;
-#[allow(unused_imports)]
 pub(crate) use run::{ChatPreferences, TurnReply, TurnRequest, run_turn};
-// Used by the turn runner and the Workflows page once they land.
-#[allow(unused_imports)]
 pub(crate) use turn::{
-    Before, ChatMessage, Speaker, TurnOutcome, build_prompt, finish_turn, lock_safety, read_copy,
-    undo, write_copy,
+    Before, ChatMessage, Speaker, TurnOutcome, build_prompt, finish_turn, read_copy, undo,
+    write_copy,
 };
 
 /// Claude Code: no shell, web or MCP; reads anywhere, and `--restricted`

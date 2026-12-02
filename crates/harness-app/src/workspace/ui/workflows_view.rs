@@ -15,6 +15,7 @@ use super::factory_graph::{
 };
 use super::factory_view::fv_button;
 use super::new_task::task_input;
+use super::workflows_chat::{ChatState, chat_width};
 use super::workflows_panel::Panel;
 use crate::workspace::factory::{Origin, WorkflowSource, load_workflows, loaded_workflows};
 use crate::workspace::factory_board::edge_label;
@@ -328,6 +329,8 @@ pub(crate) struct WorkflowsView {
     /// again until they change again, or another workflow is shown).
     disk_asked: Option<u64>,
     disk_kept: Option<Option<u64>>,
+    /// The chat about the chosen workflow, in the column right of it.
+    pub chat: ChatState,
 }
 
 /// A question the page asks under its header.
@@ -436,6 +439,7 @@ impl HarnessWorkspace {
                     .ok(),
                 disk_asked: None,
                 disk_kept: None,
+                chat: ChatState::default(),
             });
             self.workflows_watch_changes(window, cx);
             self.workflows_choose(first, window, cx);
@@ -494,6 +498,7 @@ impl HarnessWorkspace {
             self.set_error_note(why);
         }
         self.workflows_build_panel(window, cx);
+        self.workflows_chat_follow(window, cx);
         cx.notify();
     }
 
@@ -527,6 +532,24 @@ impl HarnessWorkspace {
         view.sources = sources;
         let index = origin.and_then(|o| view.sources.iter().position(|s| s.origin == o));
         self.workflows_show(index, selected, window, cx);
+    }
+
+    /// Show the chosen workflow as the app just wrote it (a chat turn or
+    /// its undo; never under unsaved changes): a draft left equal to the
+    /// old files would come back as changes over the new ones, so it goes.
+    /// Reloaded now, so the page's own write is what the watch then finds.
+    pub(super) fn workflows_reload_written(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let data_dir = self.data_dir.clone();
+        let Some(view) = self.workflows_view.as_mut() else {
+            return;
+        };
+        let origin = view.chosen.and_then(|i| view.sources.get(i)).map(|s| s.origin.clone());
+        view.draft_pending = false;
+        if let Some(edit) = view.editing.as_ref() {
+            discard_draft(&data_dir, edit);
+        }
+        let selected = view.selected.clone();
+        self.workflows_reload(origin, selected, window, cx);
     }
 
     /// List every workflow again as it is on disk, the open one left as it
@@ -1002,6 +1025,7 @@ impl HarnessWorkspace {
                     .min_h_0()
                     .child(self.render_workflow(view, hx, window, cx)),
             )
+            .children(self.render_workflow_chat(view, hx, cx))
             .into_any_element()
     }
 
@@ -1161,12 +1185,16 @@ impl HarnessWorkspace {
             .into_any_element()
     }
 
-    /// The width the graph may take: the window less the sidebar, the list
-    /// and the graph's margin (the panel is under the graph, not beside it).
+    /// The width the graph may take: the window less the sidebar, the list,
+    /// the chat column and the graph's margin (the panel is under the
+    /// graph, not beside it).
     fn workflows_graph_width(&self, window: &Window) -> f32 {
         let mut w = f32::from(window.viewport_size().width);
         if self.prefs.sidebar_open {
             w -= self.prefs.sidebar_width + SPLITTER_W;
+        }
+        if let Some(view) = self.workflows_view.as_ref() {
+            w -= chat_width(view);
         }
         w - LIST_W - 1.0 - 2.0 * GRAPH_PAD
     }

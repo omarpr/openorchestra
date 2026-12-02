@@ -12,6 +12,10 @@ Unreleased is empty.
 
 ## Unreleased
 
+### Added
+
+- Workflows: a chat panel changes a custom workflow from a description. The agent edits a working copy, the app checks and saves it, and each change can be undone; it can't make a workflow unattended or change approval steps. The page also reloads when a workflow's files change on disk.
+
 ## 1.7.4 - 2026-12-01
 
 ### Security
