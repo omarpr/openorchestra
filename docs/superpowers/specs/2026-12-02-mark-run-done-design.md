@@ -1,0 +1,47 @@
+# Mark a factory run as done
+
+Date: 2026-12-02. Status: approved by the owner, 2026-12-02 ("build it all").
+
+## Intent
+
+Owner: "allow a factory run to be overriden as done, sometimes it gets stuck
+and we want to know that we are done with it." Today the only way out of a
+stuck run is Stop run, which records it as failed and keeps it under "Needs
+you" / failed. The owner wants to close it as finished.
+
+## Design (approved)
+
+- **Mark as done**: a new item in the run's ⋯ menu, next to Stop run. Offered
+  while the run is not Completed: Running, AwaitingApproval, NeedsYou, Failed
+  (stopped included), Limited, Queued, Held. Not offered on a Split idea (its
+  items carry the work); each item has its own.
+- Confirm first: "Mark this run as done? Its agent is stopped and the run
+  won't continue." Buttons "Cancel" / "Mark as done".
+- What it does:
+  - closes the current stage's agent tab, as Stop run does;
+  - an unfinished current attempt ends with a new result kind for "ended by
+    you" (not a failure), finished at now;
+  - the run's state becomes `Completed`; pause/limit/park/skill-review fields
+    clear as on stop;
+  - a new optional `marked_done_at: Option<String>` (RFC 3339) on `Run`,
+    `#[serde(default)]`, so older builds still read the file;
+  - nothing is pushed, no PR is opened or changed, no worktree is touched.
+- An idea still waiting for its split approval loses its unbuilt items, as
+  Stop does (`remove_idea_items`).
+- An item of a chain marked done counts as that item completing: the chain
+  continues as after a normal completion.
+- Display: the run leaves "Needs you" and the run bar; it lists with finished
+  runs; its header status reads "Done · marked by you"; the ended attempt
+  shows "Ended by you" in the stage record.
+
+## Changelog
+
+**Added**: "Mark a stuck factory run as done from its ⋯ menu; it closes the
+run without counting it as failed."
+
+## Left to the builder
+
+- The new `StageResult` variant name and how the graph colours it (neutral,
+  not red).
+- How chain continuation is triggered (reuse the path a normal completion
+  takes).
