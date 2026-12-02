@@ -87,7 +87,7 @@ fn run_turn_with(
         deadline: Instant::now() + Duration::from_secs(300),
         cancelled_text: "Stopped.",
     };
-    let dir = tempfile::tempdir().map_err(|e| format!("Could not make a working copy. {e}"))?;
+    let dir = working_copy_dir().map_err(|e| format!("Could not make a working copy. {e}"))?;
     write_copy(dir.path(), &req.before.folder)
         .map_err(|e| format!("Could not make a working copy. {e}"))?;
     // Keep Claude's settings file alive until the run ends.
@@ -105,9 +105,37 @@ fn run_turn_with(
     Ok(TurnReply { agent_text, after })
 }
 
+/// A new empty folder for a turn's working copy. On Unix it is made
+/// owner-only (0700) as it is created, before anything is written to it, so
+/// another user on the machine can't read the workflow or swap its files
+/// while the agent works.
+#[cfg(unix)]
+fn working_copy_dir() -> std::io::Result<tempfile::TempDir> {
+    use std::os::unix::fs::PermissionsExt as _;
+    tempfile::Builder::new()
+        .permissions(std::fs::Permissions::from_mode(0o700))
+        .tempdir()
+}
+
+/// A new empty folder for a turn's working copy, in the user's own temp
+/// folder.
+#[cfg(windows)]
+fn working_copy_dir() -> std::io::Result<tempfile::TempDir> {
+    tempfile::Builder::new().tempdir()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(unix)]
+    #[test]
+    fn the_working_copy_is_owner_only() {
+        use std::os::unix::fs::PermissionsExt as _;
+        let dir = working_copy_dir().unwrap();
+        let mode = std::fs::metadata(dir.path()).unwrap().permissions().mode();
+        assert_eq!(mode & 0o777, 0o700);
+    }
     #[cfg(unix)]
     use crate::workspace::workflow_store::content_hash;
     #[cfg(unix)]
