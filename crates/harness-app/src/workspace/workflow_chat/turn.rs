@@ -235,6 +235,30 @@ pub(crate) const GATE_REMOVED: &str =
 pub(crate) const GATE_BYPASSED: &str =
     "The chat can't route around a stage that has an approval step; do that in the editor.";
 
+/// Why a turn that lets a run reach a stage before an approval step it came
+/// after is not saved.
+pub(crate) const GATE_OVERTAKEN: &str =
+    "The chat can't move a stage ahead of an approval step; do that in the editor.";
+
+/// True when `after` lets a run reach, before an approval step it had in
+/// `before`, a stage of `before` it could reach only through that step: a
+/// build or publish stage moved ahead of the approval meant to authorise
+/// it, though every run still passes the approval later. Stages new in
+/// `after` are not counted.
+pub(crate) fn moves_a_stage_ahead_of_a_gate(before: &Blueprint, after: &Blueprint) -> bool {
+    before
+        .stages
+        .iter()
+        .filter(|(name, s)| s.approval && after.stages.contains_key(*name))
+        .any(|(gate, _)| {
+            let (was_ahead, _) = reachable(before, Some(gate));
+            let (now_ahead, _) = reachable(after, Some(gate));
+            now_ahead
+                .iter()
+                .any(|s| before.stages.contains_key(*s) && !was_ahead.contains(s))
+        })
+}
+
 /// Why a turn that moves a stage with an approval step between an agent and
 /// the app is not saved: the step would then approve different work (an
 /// app job's outcome instead of an agent's result, or the reverse), and
@@ -324,8 +348,9 @@ pub(crate) struct Proposal {
 /// Check the working copy `after` the agent left against the workflow as
 /// it was when the turn began (`before`): not saved when it does not load,
 /// drops a stage that has an approval step ([`GATE_REMOVED`]), routes a
-/// run around one ([`GATE_BYPASSED`]) or moves one between an agent and the
-/// app ([`GATE_WORKER`]), or, with the safety fields put back
+/// run around one ([`GATE_BYPASSED`]), moves a stage ahead of one
+/// ([`GATE_OVERTAKEN`]) or moves one between an agent and the app
+/// ([`GATE_WORKER`]), or, with the safety fields put back
 /// ([`lock_safety`]) and normalised (prompt files the YAML does not name
 /// dropped), has errors or would not load back as written. Writes nothing.
 pub(crate) fn check_turn(
@@ -367,6 +392,9 @@ pub(crate) fn check_turn(
     }
     if routes_around_a_gate(&was, &bp) {
         return not_saved(vec![GATE_BYPASSED.to_string()]);
+    }
+    if moves_a_stage_ahead_of_a_gate(&was, &bp) {
+        return not_saved(vec![GATE_OVERTAKEN.to_string()]);
     }
     let locked = lock_safety(&was, &mut bp);
     let folder = bp.to_folder();
@@ -877,6 +905,39 @@ mod tests {
         let mut bp = gated_app.clone();
         edit::set_worker(&mut bp, "handoff", edit::Worker::Agent);
         assert!(moves_a_gate_to_another_worker(&gated_app, &bp));
+    }
+
+    #[test]
+    fn a_stage_moved_ahead_of_an_approval_step_is_not_saved() {
+        // Saved: triage -> spec (approval) -> implement -> verify -> handoff.
+        let f = fixture();
+        let mut gated = mine();
+        gated.stages.get_mut("triage").unwrap().to = vec![route("spec", None)];
+        gated.stages.get_mut("spec").unwrap().to = vec![route("implement", None)];
+        write_folder(&f.origin, &gated.to_folder(), Expect::Anything).unwrap();
+        // implement now runs before spec's approval, though every run still
+        // passes spec afterwards: not a way around it, but ahead of it.
+        let mut bp = gated.clone();
+        bp.stages.get_mut("triage").unwrap().to = vec![route("implement", None)];
+        bp.stages.get_mut("implement").unwrap().to = vec![route("spec", None)];
+        bp.stages.get_mut("spec").unwrap().to = vec![route("verify", None)];
+        assert!(!routes_around_a_gate(&gated, &bp));
+        assert!(moves_a_stage_ahead_of_a_gate(&gated, &bp));
+        let problems = not_saved(finish(&f, bp.to_folder()));
+        assert_eq!(problems, vec![GATE_OVERTAKEN]);
+        assert_eq!(read_folder(&f.dir).unwrap(), gated.to_folder());
+        // A change that leaves what comes before the approval alone saves.
+        let mut bp = gated.clone();
+        bp.stages.get_mut("verify").unwrap().about = Some("Checks it.".into());
+        assert!(!moves_a_stage_ahead_of_a_gate(&gated, &bp));
+        saved(finish(&f, bp.to_folder()));
+        // A stage new in the proposal may sit before it.
+        let mut bp = gated.clone();
+        let added = edit::add_stage(&mut bp, Some("triage"));
+        bp.stages.get_mut(&added).unwrap().prompt = "Look first.".into();
+        bp.stages.get_mut("triage").unwrap().to = vec![route(&added, None)];
+        bp.stages.get_mut(&added).unwrap().to = vec![route("spec", None)];
+        assert!(!moves_a_stage_ahead_of_a_gate(&gated, &bp));
     }
 
     #[test]
