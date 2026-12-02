@@ -6535,6 +6535,11 @@ impl HarnessWorkspace {
                         && matches!(&l.run.state, RunState::Running { stage: s } if *s == stage)
                 });
                 if !still {
+                    // Stopped or marked done while this held the worktree:
+                    // the abort it skipped then runs now, before the
+                    // chain's next item may take the worktree (it waits on
+                    // the abort's job, [`queued_waits_on_jobs`]).
+                    ws.factory_abort_left_rebase(&run_id, cx);
                     return;
                 }
                 match prepared {
