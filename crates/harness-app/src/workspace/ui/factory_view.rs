@@ -815,6 +815,7 @@ impl HarnessWorkspace {
                 .and_then(|id| board_entry(board, id))
                 .map(|e| run_stage(&e.run))
                 .filter(|stage| !stage.is_empty());
+            view.graph_reveal.set(true);
             window.focus(&view.answer.focus_handle(cx), cx);
         } else if opening {
             window.focus(&view.focus, cx);
@@ -840,6 +841,7 @@ impl HarnessWorkspace {
             view.open_stage = board_entry(board, run_id)
                 .map(|e| run_stage(&e.run))
                 .filter(|stage| !stage.is_empty());
+            view.graph_reveal.set(true);
             self.sync_factory_tabs(cx);
             cx.notify();
         }
