@@ -11,6 +11,7 @@ pub mod review;
 pub mod run;
 pub mod skills;
 pub mod store;
+pub mod workflow_file;
 
 /// The workflow format as an agent needs it to edit a workflow's files.
 pub const CHAT_REFERENCE: &str = include_str!("chat_reference.md");
@@ -40,6 +41,10 @@ pub use store::{
     keep_prompt, kept_prompt_path, lease_run, load_blueprint_snapshot, load_runs,
     prepare_stage_dir, run_locked_elsewhere, runs_dir, save_blueprint_snapshot, save_run,
     stage_dir, ResultProbe,
+};
+pub use workflow_file::{
+    check_prompt_count, read_workflow_file, MAX_PROMPT_FILES, MAX_WORKFLOW_BYTES,
+    MAX_WORKFLOW_FILE_BYTES,
 };
 
 #[cfg(test)]

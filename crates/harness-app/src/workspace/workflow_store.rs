@@ -51,75 +51,9 @@ pub(crate) fn read_folder(dir: &Path) -> io::Result<WorkflowFolder> {
     Ok(WorkflowFolder { yaml, prompts })
 }
 
-/// The most one workflow file may hold.
-pub(crate) const MAX_WORKFLOW_FILE_BYTES: u64 = 256 * 1024;
-/// The most one workflow's files may hold in all.
-pub(crate) const MAX_WORKFLOW_BYTES: u64 = 2 * 1024 * 1024;
-/// The most prompt files one workflow may have.
-pub(crate) const MAX_PROMPT_FILES: usize = 200;
-
-/// `Err` when a workflow has more than [`MAX_PROMPT_FILES`] prompt files.
-pub(crate) fn check_prompt_count(count: usize) -> io::Result<()> {
-    if count > MAX_PROMPT_FILES {
-        return Err(io::Error::new(
-            io::ErrorKind::InvalidData,
-            format!("the workflow has more than {MAX_PROMPT_FILES} prompt files"),
-        ));
-    }
-    Ok(())
-}
-
-/// Read workflow file `path` as text, taking what it holds from `budget`
-/// (the bytes the workflow's files may still hold in all). Only a regular
-/// file: checked without following a link before it is opened, and again
-/// on what was opened (never through a link, and without blocking on a
-/// pipe or device), so a special file can't hang the read. At most
-/// [`MAX_WORKFLOW_FILE_BYTES`] and what `budget` has left are read; past
-/// either, `Err` says so.
-pub(crate) fn read_workflow_file(path: &Path, budget: &mut u64) -> io::Result<String> {
-    use std::io::Read as _;
-    let name = path.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
-    let not_regular = || io::Error::new(io::ErrorKind::InvalidData, format!("{name} is not a regular file"));
-    if !std::fs::symlink_metadata(path)?.is_file() {
-        return Err(not_regular());
-    }
-    let file = open_no_follow(path)?;
-    if !file.metadata()?.is_file() {
-        return Err(not_regular());
-    }
-    let cap = MAX_WORKFLOW_FILE_BYTES.min(*budget);
-    let mut bytes = Vec::new();
-    file.take(cap + 1).read_to_end(&mut bytes)?;
-    if bytes.len() as u64 > cap {
-        let why = if cap < MAX_WORKFLOW_FILE_BYTES {
-            format!("the workflow's files are over {} MB in all", MAX_WORKFLOW_BYTES / (1024 * 1024))
-        } else {
-            format!("{name} is over {} KB", MAX_WORKFLOW_FILE_BYTES / 1024)
-        };
-        return Err(io::Error::new(io::ErrorKind::InvalidData, why));
-    }
-    *budget -= bytes.len() as u64;
-    String::from_utf8(bytes)
-        .map_err(|_| io::Error::new(io::ErrorKind::InvalidData, format!("{name} is not UTF-8 text")))
-}
-
-/// Open `path` to read, never through a link and without waiting on a
-/// pipe or device.
-#[cfg(unix)]
-fn open_no_follow(path: &Path) -> io::Result<std::fs::File> {
-    use std::os::unix::fs::OpenOptionsExt as _;
-    std::fs::OpenOptions::new()
-        .read(true)
-        .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
-        .open(path)
-}
-
-/// Open `path` to read. A link was refused before (`symlink_metadata`),
-/// and Windows has no FIFO in a folder to block on.
-#[cfg(not(unix))]
-fn open_no_follow(path: &Path) -> io::Result<std::fs::File> {
-    std::fs::File::open(path)
-}
+// One reader for every workflow file, the factory's own: regular files
+// only, never through a link or blocking, within the size limits.
+pub(crate) use ::factory::{MAX_WORKFLOW_BYTES, check_prompt_count, read_workflow_file};
 
 /// The `*.md` file names in `dir/stages`, none when it is missing.
 fn prompt_files(dir: &Path) -> io::Result<Vec<String>> {
@@ -1280,7 +1214,7 @@ mod tests {
         for i in 0..9 {
             std::fs::remove_file(dir.join("stages").join(format!("p{i}.md"))).unwrap();
         }
-        for i in 0..=MAX_PROMPT_FILES {
+        for i in 0..=::factory::MAX_PROMPT_FILES {
             std::fs::write(dir.join("stages").join(format!("n{i}.md")), "z").unwrap();
         }
         let err = read_folder_in_time(&dir).unwrap().unwrap_err();

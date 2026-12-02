@@ -761,7 +761,8 @@ pub(crate) fn load_workflows(data_dir: &Path) -> Vec<WorkflowSource> {
         // `.<folder>.oo-saving` and `.<folder>.oo-old` are a save's, not workflows.
         .filter(|entry| !entry.file_name().to_string_lossy().starts_with('.'))
         .map(|entry| entry.path().join("blueprint.yaml"))
-        .filter(|path| path.is_file())
+        // Not followed: a link or special file there is listed, as unreadable.
+        .filter(|path| path.symlink_metadata().is_ok())
         .collect();
     files.sort();
     let mut user: Vec<WorkflowSource> = files
@@ -775,7 +776,7 @@ pub(crate) fn load_workflows(data_dir: &Path) -> Vec<WorkflowSource> {
                 Origin::Legacy(factory_dir.clone()),
                 factory_dir.join("blueprint.yaml"),
             ))
-            .filter(|(_, file)| file.exists()),
+            .filter(|(_, file)| file.symlink_metadata().is_ok()),
         )
         .map(|(origin, file)| {
             let workflow = Blueprint::load(&file).map_err(|e| e.to_string());
@@ -11560,6 +11561,39 @@ mod tests {
         assert!(matches!(&sources[4].origin, Origin::Legacy(dir) if *dir == factory_dir));
         assert!(sources[4].workflow.is_err());
         assert!(sources.iter().all(|s| !s.replaces_builtin));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_fifo_or_huge_workflow_is_listed_as_unreadable_without_blocking() {
+        use std::os::unix::ffi::OsStrExt as _;
+        let data = tempfile::tempdir().unwrap();
+        let fifo_dir = data.path().join("factory").join("workflows").join("fifo");
+        std::fs::create_dir_all(&fifo_dir).unwrap();
+        let c = std::ffi::CString::new(fifo_dir.join("blueprint.yaml").as_os_str().as_bytes())
+            .unwrap();
+        // SAFETY: `c` is a valid NUL-terminated path for the call.
+        assert_eq!(unsafe { libc::mkfifo(c.as_ptr(), 0o600) }, 0);
+        write_workflow(data.path(), "huge", &format!("{}#{}\n", named_yaml("Huge"), "x".repeat(256 * 1024)));
+        let path = data.path().to_path_buf();
+        let (tx, rx) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            let _ = tx.send(load_workflows(&path));
+        });
+        let sources = rx
+            .recv_timeout(std::time::Duration::from_secs(5))
+            .expect("loading the workflows blocked on a FIFO");
+        let err = |label: &str| {
+            sources
+                .iter()
+                .find(|s| s.label == label)
+                .unwrap_or_else(|| panic!("{label} is listed"))
+                .workflow
+                .clone()
+                .unwrap_err()
+        };
+        assert!(err("fifo").contains("not a regular file"), "{}", err("fifo"));
+        assert!(err("huge").contains("over 256 KB"), "{}", err("huge"));
     }
 
     #[test]
