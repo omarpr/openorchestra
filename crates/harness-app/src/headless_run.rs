@@ -201,8 +201,13 @@ mod tests {
     #[cfg(unix)]
     #[test]
     fn capture_ends_at_the_deadline_when_a_descendant_keeps_the_pipe() {
+        // The descendant stays in the child's group, saying its pid in a
+        // file: the timeout must not wait for the readers, and must kill it.
+        let dir = tempfile::tempdir().unwrap();
+        let pid_file = dir.path().join("pid");
+        let script = format!("sleep 30 & echo $! > '{}'; echo hi", pid_file.display());
         let mut command = Command::new("sh");
-        command.args(["-c", "sleep 30 & echo hi"]);
+        command.args(["-c", &script]);
         let run = RunControl {
             cancelled: Arc::new(AtomicBool::new(false)),
             deadline: Instant::now() + Duration::from_millis(500),
@@ -210,8 +215,20 @@ mod tests {
         };
         let started = Instant::now();
         let result = run.capture(&mut command, None, 100);
+        let elapsed = started.elapsed();
+        let sleeper: u32 = std::fs::read_to_string(&pid_file).unwrap().trim().parse().unwrap();
+        let wait = Instant::now();
+        while os_compat::process::is_alive(sleeper) && wait.elapsed() < Duration::from_secs(5) {
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        let survived = os_compat::process::is_alive(sleeper);
+        if survived {
+            // Not left running past a failed test.
+            os_compat::process::kill_tree(sleeper);
+        }
         assert_eq!(result.err().as_deref(), Some("The operation timed out."));
-        assert!(started.elapsed() < Duration::from_secs(3));
+        assert!(elapsed < Duration::from_secs(3));
+        assert!(!survived, "the in-group descendant outlived the timeout");
     }
     /// A process that left the child's group keeps the pipes after the
     /// group is killed: a timeout must not wait for the readers.
