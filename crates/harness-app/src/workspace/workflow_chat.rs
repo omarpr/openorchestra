@@ -20,6 +20,14 @@ use std::process::Command;
 use crate::headless_run::RunControl;
 use crate::review_overview::{ReviewCli, codex_mcp_servers};
 
+mod turn;
+// Used by the turn runner and the Workflows page once they land.
+#[allow(unused_imports)]
+pub(crate) use turn::{
+    Before, ChatMessage, Speaker, TurnOutcome, build_prompt, finish_turn, lock_safety, read_copy,
+    undo, write_copy,
+};
+
 /// Claude Code: no shell, web or MCP; reads anywhere, and `--restricted`
 /// confines the file tools to the working directories. `acceptEdits` approves
 /// edits there without asking; anything else would prompt, and

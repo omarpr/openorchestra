@@ -221,22 +221,26 @@ fn crash_point(point: &'static str) -> io::Result<()> {
     Ok(())
 }
 
+/// The file name of the prompt key `key` when a save can write it: a
+/// `stages/<stem>.md` with a stem of `[A-Za-z0-9_-]`.
+pub(crate) fn prompt_file_name(key: &str) -> Option<&str> {
+    key.strip_prefix("stages/").filter(|f| {
+        f.strip_suffix(".md").is_some_and(|stem| {
+            !stem.is_empty()
+                && stem
+                    .chars()
+                    .all(|c| c.is_ascii_alphanumeric() || c == '_' || c == '-')
+        })
+    })
+}
+
 /// The prompt file names of `folder`, each `stages/<stem>.md` with a stem
 /// of `[A-Za-z0-9_-]`, and no two equal ignoring case (macOS and Windows
 /// would write them as one file).
 fn prompt_file_names(folder: &WorkflowFolder) -> Result<Vec<&str>, SaveError> {
     let mut files: Vec<&str> = Vec::new();
     for key in folder.prompts.keys() {
-        let file = key
-            .strip_prefix("stages/")
-            .filter(|f| {
-                f.strip_suffix(".md").is_some_and(|stem| {
-                    !stem.is_empty()
-                        && stem
-                            .chars()
-                            .all(|c| c.is_ascii_alphanumeric() || c == '_' || c == '-')
-                })
-            })
+        let file = prompt_file_name(key)
             .ok_or_else(|| SaveError::Invalid(format!("{key} is not a stages/<stage>.md file")))?;
         if let Some(twin) = files.iter().find(|f| f.eq_ignore_ascii_case(file)) {
             return Err(SaveError::Invalid(format!(
