@@ -367,15 +367,27 @@ pub(crate) fn check_turn(
 
 /// Save `proposal` over the workflow of `origin`, which was `before` when
 /// the turn began: not while the editor has unsaved changes (`dirty_now`),
-/// and only over the files `before` hashed.
+/// not under a name another workflow has now (`other_names`, as
+/// [`check_turn`] takes them), and only over the files `before` hashed.
 pub(crate) fn apply_proposal(
     origin: &Origin,
     before: Before,
     proposal: Proposal,
     dirty_now: bool,
+    other_names: &[&str],
+    folder_name: Option<&str>,
 ) -> TurnOutcome {
     if dirty_now {
         return TurnOutcome::Dirty;
+    }
+    // Against the names other workflows have now, not when the turn began.
+    if let Ok(bp) = Blueprint::from_folder(&proposal.folder) {
+        let errors = edit::problems(&bp, other_names, folder_name).errors;
+        if !errors.is_empty() {
+            return TurnOutcome::NotSaved {
+                problems: errors.into_iter().map(|p| p.text).collect(),
+            };
+        }
     }
     match write_folder(origin, &proposal.folder, Expect::Opened(before.hash)) {
         Ok(saved_hash) => TurnOutcome::Saved {
@@ -407,7 +419,9 @@ pub(crate) fn finish_turn(
     match check_turn(&before, after, other_names, folder_name) {
         Checked::Unchanged { locked } => TurnOutcome::Unchanged { locked },
         Checked::NotSaved { problems } => TurnOutcome::NotSaved { problems },
-        Checked::Proposal(proposal) => apply_proposal(origin, before, proposal, false),
+        Checked::Proposal(proposal) => {
+            apply_proposal(origin, before, proposal, false, other_names, folder_name)
+        }
     }
 }
 
@@ -1165,7 +1179,7 @@ mod tests {
         let mut bp = mine();
         bp.stages.get_mut("triage").unwrap().about = Some("Reads it.".into());
         let p = proposal(check_turn(&b, bp.to_folder(), &[], Some("mine")));
-        let (saved_before, saved_hash, locked) = saved(apply_proposal(&f.origin, b, p, false));
+        let (saved_before, saved_hash, locked) = saved(apply_proposal(&f.origin, b, p, false, &[], Some("mine")));
         assert!(!locked);
         assert_eq!(saved_before, before_of(&mine()));
         let disk = read_folder(&f.dir).unwrap();
@@ -1183,17 +1197,36 @@ mod tests {
         let mut bp = mine();
         bp.stages.get_mut("triage").unwrap().about = Some("Reads it.".into());
         let p = proposal(check_turn(&b, bp.to_folder(), &[], Some("mine")));
-        let dirty = apply_proposal(&f.origin, b.clone(), p.clone(), true);
+        let dirty = apply_proposal(&f.origin, b.clone(), p.clone(), true, &[], Some("mine"));
         assert!(matches!(dirty, TurnOutcome::Dirty), "{dirty:?}");
         assert_eq!(read_folder(&f.dir).unwrap(), mine().to_folder());
         // A hand edit while the proposal waited.
         std::fs::write(f.dir.join("stages/triage.md"), "Edited by hand.").unwrap();
-        let outcome = apply_proposal(&f.origin, b, p, false);
+        let outcome = apply_proposal(&f.origin, b, p, false, &[], Some("mine"));
         assert!(matches!(outcome, TurnOutcome::ChangedOnDisk), "{outcome:?}");
         assert_eq!(
             std::fs::read_to_string(f.dir.join("stages/triage.md")).unwrap(),
             "Edited by hand."
         );
+    }
+
+    #[test]
+    fn apply_proposal_refuses_a_name_taken_since_the_turn() {
+        let f = fixture();
+        let b = before(&f.dir);
+        let mut bp = mine();
+        bp.name = "Taken".into();
+        // Free when the turn began…
+        let p = proposal(check_turn(&b, bp.to_folder(), &[], Some("mine")));
+        // …another workflow has it by the time of Yes.
+        let outcome = apply_proposal(&f.origin, b.clone(), p, false, &["Taken"], Some("mine"));
+        match outcome {
+            TurnOutcome::NotSaved { problems } => {
+                assert_eq!(problems, ["another workflow is called ‘Taken’"]);
+            }
+            other => panic!("expected NotSaved: {other:?}"),
+        }
+        assert_eq!(read_folder(&f.dir).unwrap(), b.folder);
     }
 
     #[test]

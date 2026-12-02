@@ -726,7 +726,20 @@ impl HarnessWorkspace {
             return;
         };
         let dirty_now = view.editing.as_ref().is_some_and(|e| e.dirty);
-        let outcome = apply_proposal(&req.origin, req.before, proposal, dirty_now);
+        // The names other workflows have now: one may have taken the new name.
+        let names = view
+            .chosen
+            .map(|i| other_names(&view.sources, i))
+            .unwrap_or_default();
+        let names: Vec<&str> = names.iter().map(String::as_str).collect();
+        let outcome = apply_proposal(
+            &req.origin,
+            req.before,
+            proposal,
+            dirty_now,
+            &names,
+            req.folder_name.as_deref(),
+        );
         if view.chat.applied(card, outcome) {
             self.workflows_reload_written(window, cx);
         }
