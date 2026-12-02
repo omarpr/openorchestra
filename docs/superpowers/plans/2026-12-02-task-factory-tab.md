@@ -56,9 +56,9 @@
 **Interfaces:**
 - Produces: `TabContent::Factory`; `HarnessWorkspace::ensure_factory_tab(&mut self, task_id: &str, cx)`; pure helpers `pinned_count(&PaneSet) -> usize`, `clamp_drop_index(&PaneSet, to: usize) -> usize`; `task_has_factory_run(&self, task_id: &str) -> bool`.
 
-- [ ] **Step 1: Write failing tests:** `ensure_factory_tab_keeps_restored_active`, `move_tab_never_passes_the_factory_tab`, `closing_the_last_other_tab_leaves_factory`, `factory_tab_not_closable` (request_close_tab / ⌘W on it is a no-op), `factory_tab_not_persisted` (`kind_tag` → None / no record), `factory_tab_not_in_menu`, `factory_tab_gone_with_its_task`, `no_factory_tab_without_a_run`.
+- [ ] **Step 1: Write failing tests:** `ensure_factory_tab_keeps_restored_active`, `move_tab_never_passes_the_factory_tab`, `closing_the_last_other_tab_leaves_factory`, `factory_tab_not_closable` (request_close_tab / ⌘W on it is a no-op), `factory_tab_not_persisted` (`kind_tag` → None / no record), `factory_tab_not_in_menu`, `factory_tab_gone_with_its_task`, `no_factory_tab_without_a_run`, `factory_tab_added_when_a_refresh_lists_a_run_for_an_open_task`.
 - [ ] **Step 2:** Run them. Expected: FAIL.
-- [ ] **Step 3:** Implement: the variant and every exhaustive match; ensure at index 0 in `make_pane_live` (after restore) and when `start_factory_run` creates a run; pinned rules; label "Factory" and the factory icon in `tab_face`; render a placeholder in center.rs (Task 3 fills it).
+- [ ] **Step 3:** Implement: the variant and every exhaustive match; ensure at index 0 in `make_pane_live` (after restore), when `start_factory_run` creates a run, and when a board refresh (`factory_board_loaded`) first lists a run for a task whose pane is live; pinned rules; label "Factory" and the factory icon in `tab_face`; render a placeholder in center.rs (Task 3 fills it).
 - [ ] **Step 4:** Run `cargo test` + clippy. Expected: PASS, clean.
 - [ ] **Step 5:** The controller reviews and commits `feat(app): a pinned Factory tab on factory tasks` (implementers don't commit).
 

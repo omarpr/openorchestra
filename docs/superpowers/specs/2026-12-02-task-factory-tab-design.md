@@ -46,8 +46,9 @@ should be one click away, inside the task, next to its agents.
   ⌘W does nothing on it; it can't be dragged, and nothing can be dropped
   before it; it is not in the "+" menu.
 - **Not persisted:** it is derived. When a factory task's pane becomes live
-  (`make_pane_live`), or a run starts for a task, the tab is ensured at index
-  0. So panes.json and its sidecars are untouched (older builds sharing the
+  (`make_pane_live`), a run starts for a task, or a board refresh first lists
+  a run for a task whose pane is live (a run another instance started: dev
+  and release builds share the run files), the tab is ensured at index 0. So panes.json and its sidecars are untouched (older builds sharing the
   file never see a new kind).
 - The pane's first-open behaviour is unchanged otherwise (restored tabs or a
   Shell come after it). When a task's pane is first shown, the active tab is
