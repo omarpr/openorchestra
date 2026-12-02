@@ -16,7 +16,7 @@
 - No new run.json field.
 - Only runs whose blueprint has a `verifies: true` stage are asked early.
 - `#[cfg]` attributes only; build/test harness-app from `crates/harness-app`; no cargo fmt; implementers don't commit (the controller commits).
-- CHANGELOG **Changed**: "A factory run asks you to approve its verification skill when it starts, not when verify begins, and shows the skill (or what changed in it since you last approved) right in the run."
+- CHANGELOG **Changed**: "A factory run asks you to approve its verification skill as soon as it starts, so verify doesn't have to stop for it, and shows the skill (or what changed in it since you last approved) right in the run."
 
 ## Review Focus
 

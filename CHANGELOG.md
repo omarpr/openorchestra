@@ -20,7 +20,7 @@ Unreleased is empty.
 
 ### Changed
 
-- A factory run asks you to approve its verification skill when it starts, not when verify begins, and shows the skill (or what changed in it since you last approved) right in the run.
+- A factory run asks you to approve its verification skill as soon as it starts, so verify doesn't have to stop for it, and shows the skill (or what changed in it since you last approved) right in the run.
 
 ### Fixed
 

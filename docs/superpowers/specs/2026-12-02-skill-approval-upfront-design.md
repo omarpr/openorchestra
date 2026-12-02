@@ -62,9 +62,9 @@ so the next run usually stops again.
 
 ## Changelog
 
-**Changed**: "A factory run asks you to approve its verification skill when
-it starts, not when verify begins, and shows the skill (or what changed in
-it since you last approved) right in the run."
+**Changed**: "A factory run asks you to approve its verification skill as
+soon as it starts, so verify doesn't have to stop for it, and shows the
+skill (or what changed in it since you last approved) right in the run."
 
 ## Left to the builder
 
