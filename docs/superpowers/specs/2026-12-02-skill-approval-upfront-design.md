@@ -21,7 +21,10 @@ so the next run usually stops again.
    (`approve_skill`, same fingerprint rule); if the skill is still the same
    when verify starts, verify starts without stopping.
 2. **Show the skill in place.** The card (early) and the verify hold (late)
-   show the skill's `SKILL.md` rendered as Markdown, not just a path. When the
+   show the skill's `SKILL.md` as its exact source (monospace, wrapped, in a
+   scrollable box), never rendered as Markdown, so nothing the verifier reads
+   (an HTML comment, say) is hidden; the path is plain text, never opened.
+   Diff lines are shown as written too. When the
    owner approved an earlier version of the same source, show only what
    changed since that approval (added/removed lines), with "Show whole skill"
    to expand. For a repo's own skill with sibling files, list the folder's
