@@ -2,11 +2,11 @@
 //! working copy it edits, and what the app does with the result: lock the
 //! safety fields, validate, save into the real workflow, and undo.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::io::{self, Write as _};
 use std::path::Path;
 
-use ::factory::{Blueprint, CHAT_REFERENCE, WorkflowFolder, edit};
+use ::factory::{Blueprint, CHAT_REFERENCE, END, WorkflowFolder, edit};
 
 use crate::workspace::factory::Origin;
 use crate::workspace::workflow_store::{Expect, SaveError, prompt_file_name, write_folder};
@@ -55,13 +55,14 @@ pub(crate) enum TurnOutcome {
     Dirty,
 }
 
-/// How many You and Agent messages of the transcript the agent sees.
+/// How many turns of the transcript the agent sees: each the user's message
+/// and the agent's reply.
 const TRANSCRIPT_TURNS: usize = 20;
 const YAML: &str = "blueprint.yaml";
 const STAGES: &str = "stages";
 
 /// The agent's prompt for one turn: the format reference, the built-in
-/// workflows as worked examples, the last [`TRANSCRIPT_TURNS`] messages
+/// workflows as worked examples, the last [`TRANSCRIPT_TURNS`] turns' messages
 /// (the app's notices left out), what last turn's result got wrong, the
 /// project to read if one was chosen, the request and the rules.
 pub(crate) fn build_prompt(
@@ -86,7 +87,7 @@ pub(crate) fn build_prompt(
         .iter()
         .filter(|m| m.from != Speaker::Notice)
         .collect();
-    let recent = &said[said.len().saturating_sub(TRANSCRIPT_TURNS)..];
+    let recent = &said[said.len().saturating_sub(2 * TRANSCRIPT_TURNS)..];
     if !recent.is_empty() {
         out.push_str("\n# The conversation so far\n\n");
         for m in recent {
@@ -101,7 +102,8 @@ pub(crate) fn build_prompt(
     if !last_problems.is_empty() {
         out.push_str(
             "\n# Why your last edit was not saved\n\n\
-             The app did not save the workflow you left last turn. It found:\n\n",
+             The files in the current directory are the saved workflow, without your last \
+             edit. Make the change again, avoiding these problems:\n\n",
         );
         for p in last_problems {
             out.push_str(&format!("- {p}\n"));
@@ -228,10 +230,59 @@ pub(crate) fn lock_safety(before: &Blueprint, after: &mut Blueprint) -> bool {
 pub(crate) const GATE_REMOVED: &str =
     "The chat can't remove or rename a stage that has an approval step; do that in the editor.";
 
+/// Why a turn that lets a run go around a stage with an approval step is not
+/// saved.
+pub(crate) const GATE_BYPASSED: &str =
+    "The chat can't route around a stage that has an approval step; do that in the editor.";
+
+/// The stages a run of `bp` can reach from its start by its `to` routes,
+/// never through `skip`, and whether it can reach `end`.
+fn reachable<'a>(bp: &'a Blueprint, skip: Option<&str>) -> (BTreeSet<&'a str>, bool) {
+    let mut seen = BTreeSet::new();
+    let mut ends = false;
+    let mut queue = vec![bp.start.as_str()];
+    while let Some(name) = queue.pop() {
+        if name == END {
+            ends = true;
+            continue;
+        }
+        if Some(name) == skip || seen.contains(name) {
+            continue;
+        }
+        let Some(stage) = bp.stages.get(name) else {
+            continue;
+        };
+        seen.insert(name);
+        queue.extend(stage.to.iter().map(|r| r.stage.as_str()));
+    }
+    (seen, ends)
+}
+
+/// True when `after` lets a run go around a stage that has an approval step
+/// in `before`: one a run could reach that it no longer can, or one every
+/// run that finishes went through that one no longer needs to.
+pub(crate) fn routes_around_a_gate(before: &Blueprint, after: &Blueprint) -> bool {
+    let (was_reached, was_ending) = reachable(before, None);
+    let (now_reached, _) = reachable(after, None);
+    before
+        .stages
+        .iter()
+        .filter(|(_, s)| s.approval)
+        .any(|(gate, _)| {
+            let gate = gate.as_str();
+            if was_reached.contains(gate) && !now_reached.contains(gate) {
+                return true;
+            }
+            let was_on_every_path = was_ending && !reachable(before, Some(gate)).1;
+            was_on_every_path && reachable(after, Some(gate)).1
+        })
+}
+
 /// Save the working copy `after` the agent left over the workflow of
 /// `origin`, which was `before` when the turn began: not while the editor
 /// has unsaved changes (`dirty_now`), nor when it does not load, drops a
-/// stage that has an approval step ([`GATE_REMOVED`]), or, with the safety
+/// stage that has an approval step ([`GATE_REMOVED`]) or routes a run around
+/// one ([`GATE_BYPASSED`]), or, with the safety
 /// fields put back ([`lock_safety`]) and normalised (prompt files the YAML
 /// does not name dropped), has errors or would not load back as written.
 /// The save only goes over the files `before` hashed.
@@ -271,6 +322,9 @@ pub(crate) fn finish_turn(
         .any(|(name, s)| s.approval && !bp.stages.contains_key(name))
     {
         return not_saved(vec![GATE_REMOVED.to_string()]);
+    }
+    if routes_around_a_gate(&was, &bp) {
+        return not_saved(vec![GATE_BYPASSED.to_string()]);
     }
     let locked = lock_safety(&was, &mut bp);
     let folder = bp.to_folder();
@@ -594,6 +648,76 @@ mod tests {
         assert_eq!(read_folder(&f.dir).unwrap(), mine().to_folder());
     }
 
+    fn route(stage: &str, when: Option<&str>) -> ::factory::Route {
+        ::factory::Route {
+            stage: stage.into(),
+            when: when.map(str::to_string),
+        }
+    }
+
+    #[test]
+    fn skipping_an_approval_step_is_not_saved() {
+        // Request to PR: triage goes straight to implement, so a run can no
+        // longer reach spec (nor plan).
+        let f = fixture();
+        let mut bp = mine();
+        bp.stages.get_mut("triage").unwrap().to = vec![route("implement", None)];
+        let problems = not_saved(finish(&f, bp.to_folder()));
+        assert_eq!(
+            problems,
+            vec!["The chat can't route around a stage that has an approval step; \
+                  do that in the editor."]
+        );
+        assert_eq!(read_folder(&f.dir).unwrap(), mine().to_folder());
+    }
+
+    #[test]
+    fn a_path_around_an_approval_step_every_run_takes_is_not_saved() {
+        // Saved: triage always goes to spec, so every run that ends was
+        // approved there. Adding triage -> implement goes around it.
+        let f = fixture();
+        let mut gated = mine();
+        gated.stages.get_mut("triage").unwrap().to = vec![route("spec", None)];
+        write_folder(&f.origin, &gated.to_folder(), Expect::Anything).unwrap();
+        let mut bp = gated.clone();
+        bp.stages.get_mut("triage").unwrap().to = vec![
+            route("spec", Some("A spec is needed.")),
+            route("implement", Some("Otherwise.")),
+        ];
+        assert!(routes_around_a_gate(&gated, &bp));
+        let problems = not_saved(finish(&f, bp.to_folder()));
+        assert_eq!(problems, vec![GATE_BYPASSED]);
+        assert_eq!(read_folder(&f.dir).unwrap(), gated.to_folder());
+    }
+
+    #[test]
+    fn a_route_change_that_keeps_the_approval_steps_is_saved() {
+        // Request to PR has two approval steps; skipping verify passes
+        // neither by.
+        let f = fixture();
+        let mut bp = mine();
+        bp.stages.get_mut("implement").unwrap().to = vec![route("handoff", None)];
+        assert!(!routes_around_a_gate(&mine(), &bp));
+        saved(finish(&f, bp.to_folder()));
+        assert_eq!(on_disk(&f.dir).stages["implement"].to, vec![route("handoff", None)]);
+    }
+
+    #[test]
+    fn a_new_start_past_the_approval_step_is_refused() {
+        let mut before = mine();
+        before.start = "spec".into();
+        let mut after = before.clone();
+        after.start = "implement".into();
+        assert!(routes_around_a_gate(&before, &after));
+        // Runs that never end have no step every finished run takes, so
+        // an unrelated change there is not taken for a way around one.
+        let mut endless = mine();
+        endless.stages.get_mut("handoff").unwrap().to = vec![route("triage", None)];
+        let mut changed = endless.clone();
+        changed.stages.get_mut("handoff").unwrap().about = Some("Hands over.".into());
+        assert!(!routes_around_a_gate(&endless, &changed));
+    }
+
     #[test]
     fn deleting_a_stage_without_approval_is_saved() {
         let f = fixture();
@@ -730,6 +854,32 @@ mod tests {
     }
 
     #[test]
+    fn undo_steps_back_one_saved_turn_at_a_time() {
+        let f = fixture();
+        let mut one = mine();
+        one.stages.get_mut("triage").unwrap().about = Some("Reads it.".into());
+        let (b1, saved1, _) = saved(finish(&f, one.to_folder()));
+        let mut two = one.clone();
+        two.stages.get_mut("verify").unwrap().about = Some("Proves it.".into());
+        let (b2, saved2, _) = saved(finish(&f, two.to_folder()));
+        // The second turn began where the first one saved.
+        assert_eq!(b2.hash, saved1);
+        // The first turn can't be undone over the second's files.
+        let early = undo(&f.origin, &b1, saved1);
+        assert!(matches!(early, Err(SaveError::ChangedOnDisk)), "{early:?}");
+
+        let restored = undo(&f.origin, &b2, saved2).unwrap();
+        assert_eq!(restored, saved1);
+        assert_eq!(read_folder(&f.dir).unwrap(), one.to_folder());
+        let restored = undo(&f.origin, &b1, saved1).unwrap();
+        assert_eq!(restored, b1.hash);
+        assert_eq!(read_folder(&f.dir).unwrap(), mine().to_folder());
+        // Nor undone twice.
+        let again = undo(&f.origin, &b1, saved1);
+        assert!(matches!(again, Err(SaveError::ChangedOnDisk)), "{again:?}");
+    }
+
+    #[test]
     fn undo_is_not_blocked_by_an_odd_prompt_file_name() {
         let f = fixture();
         std::fs::write(f.dir.join("stages/triage.backup.md"), "old").unwrap();
@@ -823,20 +973,21 @@ mod tests {
 
     #[test]
     fn prompt_has_last_20_turns() {
+        // 30 turns: a You and an Agent message each, with notices between.
         let mut transcript = Vec::new();
-        for i in 1..=30 {
+        for i in 1..=60 {
             let from = if i % 2 == 1 { Speaker::You } else { Speaker::Agent };
             transcript.push(says(from, format!("<m{i:02}>")));
             transcript.push(says(Speaker::Notice, format!("<n{i:02}>")));
         }
         let prompt = build_prompt(&transcript, &[], None, "Add a lint stage.");
-        for i in 1..=10 {
+        for i in 1..=20 {
             assert!(!prompt.contains(&format!("<m{i:02}>")), "m{i:02} is too old");
         }
-        for i in 11..=30 {
+        for i in 21..=60 {
             assert!(prompt.contains(&format!("<m{i:02}>")), "m{i:02} is missing");
         }
-        for i in 1..=30 {
+        for i in 1..=60 {
             assert!(!prompt.contains(&format!("<n{i:02}>")), "notice n{i:02} was sent");
         }
         assert!(prompt.starts_with(CHAT_REFERENCE));
@@ -845,17 +996,25 @@ mod tests {
         }
         assert!(prompt.contains("Add a lint stage."));
         let order = |s: &str| prompt.find(s).unwrap();
-        assert!(order("<m11>") < order("<m30>"));
-        assert!(order("<m30>") < order("Add a lint stage."));
+        assert!(order("<m21>") < order("<m60>"));
+        assert!(order("<m60>") < order("Add a lint stage."));
     }
 
     #[test]
     fn prompt_lists_last_problems() {
         let problems = vec!["stage \"x\" has no route".to_string()];
         let prompt = build_prompt(&[], &problems, None, "Fix it.");
-        assert!(prompt.contains("stage \"x\" has no route"));
+        assert!(
+            prompt.contains(
+                "The files in the current directory are the saved workflow, without your last \
+                 edit. Make the change again, avoiding these problems:\n\n\
+                 - stage \"x\" has no route\n"
+            ),
+            "{prompt}"
+        );
         let clean = build_prompt(&[], &[], None, "Fix it.");
         assert!(!clean.contains("has no route"));
+        assert!(!clean.contains("without your last edit"));
     }
 
     #[test]

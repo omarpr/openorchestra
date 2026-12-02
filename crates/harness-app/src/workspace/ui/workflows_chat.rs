@@ -36,8 +36,11 @@ pub(crate) const CHANGED_DURING_TURN: &str =
     "The workflow changed while the agent worked; ask again.";
 /// Undo found the files changed since the turn saved them.
 pub(crate) const CHANGED_SINCE: &str = "The workflow changed since; nothing was undone.";
-/// The notice of a saved turn; the newest carries the Undo link.
+/// The notice of a saved turn; the newest one Undo can put back carries the
+/// Undo link.
 pub(crate) const SAVED: &str = "Saved.";
+/// A turn that changed nothing and said nothing.
+pub(crate) const NO_CHANGES: &str = "No changes.";
 
 /// What the chat column shows for the chosen entry.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -63,13 +66,15 @@ pub(crate) fn panel_state(kind: EntryKind, dirty: bool, permissions: Permissions
     }
 }
 
-/// The app's notices for a turn's outcome, in order.
-pub(crate) fn outcome_notices(outcome: &TurnOutcome) -> Vec<String> {
+/// The app's notices for a turn's outcome, in order; `replied`: the agent's
+/// reply was not empty.
+pub(crate) fn outcome_notices(outcome: &TurnOutcome, replied: bool) -> Vec<String> {
     let lock = |locked: bool| locked.then(|| LOCK_NOTICE.to_string());
     match outcome {
         TurnOutcome::Saved { locked, .. } => {
             std::iter::once(SAVED.to_string()).chain(lock(*locked)).collect()
         }
+        TurnOutcome::Unchanged { locked: false } if !replied => vec![NO_CHANGES.to_string()],
         TurnOutcome::Unchanged { locked } => lock(*locked).into_iter().collect(),
         TurnOutcome::NotSaved { problems } => vec![format!("Not saved: {}", problems.join("; "))],
         TurnOutcome::ChangedOnDisk => vec![CHANGED_DURING_TURN.to_string()],
@@ -77,15 +82,79 @@ pub(crate) fn outcome_notices(outcome: &TurnOutcome) -> Vec<String> {
     }
 }
 
-/// The message that carries the Undo link: the newest "Saved." notice,
-/// while there is a turn to undo.
-pub(crate) fn undo_link_at(messages: &[ChatMessage], can_undo: bool) -> Option<usize> {
-    if !can_undo {
-        return None;
+/// A saved turn that Undo can put back.
+#[derive(Debug)]
+pub(crate) struct Undoable {
+    /// The files the turn saved over.
+    pub before: Before,
+    /// The hash of the files it saved.
+    pub saved_hash: u64,
+    /// Its "Saved." notice in the transcript, which carries the Undo link.
+    pub notice: usize,
+}
+
+/// The saved turns Undo steps back through, one per Undo, newest last. Each
+/// began on the files the one below it saved; when the files changed
+/// between turns, the turns below can no longer be put back, so they go.
+#[derive(Debug, Default)]
+pub(crate) struct UndoStack(Vec<Undoable>);
+
+impl UndoStack {
+    pub(crate) fn push(&mut self, turn: Undoable) {
+        if self.0.last().is_some_and(|top| top.saved_hash != turn.before.hash) {
+            self.0.clear();
+        }
+        self.0.push(turn);
     }
-    messages
-        .iter()
-        .rposition(|m| m.from == Speaker::Notice && m.text == SAVED)
+
+    /// The turn the next Undo puts back.
+    pub(crate) fn newest(&self) -> Option<&Undoable> {
+        self.0.last()
+    }
+
+    /// The newest turn was undone, leaving the files at `restored`; the
+    /// turn below is next, if it saved those files.
+    pub(crate) fn undone(&mut self, restored: u64) {
+        self.0.pop();
+        if self.0.last().is_some_and(|top| top.saved_hash != restored) {
+            self.0.clear();
+        }
+    }
+
+    pub(crate) fn clear(&mut self) {
+        self.0.clear();
+    }
+
+    pub(crate) fn is_empty(&self) -> bool {
+        self.0.is_empty()
+    }
+}
+
+/// The message that carries the Undo link: the "Saved." notice of the turn
+/// the next Undo puts back, while Undo can be used.
+pub(crate) fn undo_link_at(stack: &UndoStack, can_undo: bool) -> Option<usize> {
+    can_undo.then(|| stack.newest().map(|turn| turn.notice)).flatten()
+}
+
+/// The notice for an Undo that failed with `error` (other than the files
+/// having changed since).
+pub(crate) fn undo_failed(error: &SaveError) -> String {
+    format!("Nothing was undone: {}.", error.to_string().trim_end_matches('.'))
+}
+
+/// Why there is no input when no agent is offered at all.
+#[cfg(target_os = "macos")]
+fn no_agent_reason() -> String {
+    chat_availability(ReviewCli::ALL[0])
+        .err()
+        .unwrap_or_default()
+        .to_string()
+}
+
+/// Why there is no input when no agent is offered at all.
+#[cfg(not(target_os = "macos"))]
+fn no_agent_reason() -> String {
+    "The chat isn't available on this system yet.".to_string()
 }
 
 /// The column's width, open and collapsed.
@@ -107,8 +176,8 @@ pub(crate) struct ChatState {
     pub project: Option<PathBuf>,
     /// Why the last turn's result was not saved, for the next prompt.
     pub last_problems: Vec<String>,
-    /// The newest saved turn: what Undo puts back, over the hash it saved.
-    pub undo: Option<(Before, u64)>,
+    /// The saved turns Undo can put back, newest last.
+    pub undo: UndoStack,
     pub collapsed: bool,
     /// The message box; made once the page has a window to make it in.
     pub input: Option<Entity<Editor>>,
@@ -119,12 +188,13 @@ pub(crate) struct ChatState {
 
 impl ChatState {
     /// Forget the conversation (and stop its turn); the project, the
-    /// column's look and what is typed stay.
+    /// column's look and what is typed stay (another workflow resets the
+    /// project and what is typed: `workflows_chat_follow`).
     fn clear_turns(&mut self) {
         self.messages.clear();
         self.running = None;
         self.last_problems.clear();
-        self.undo = None;
+        self.undo.clear();
     }
 
     fn notice(&mut self, text: impl Into<String>) {
@@ -182,7 +252,8 @@ enum ChatAction {
 
 impl HarnessWorkspace {
     /// Keep the chat with the workflow shown: another workflow (or none)
-    /// clears it and stops its turn. Makes the message box the first time.
+    /// clears it, stops its turn and goes back to "No project". Makes the
+    /// message box the first time.
     pub(super) fn workflows_chat_follow(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let Some(view) = self.workflows_view.as_mut() else {
             return;
@@ -190,6 +261,7 @@ impl HarnessWorkspace {
         let origin = view.chat_origin();
         if view.chat.origin != origin {
             view.chat.clear_turns();
+            view.chat.project = None;
             view.chat.origin = origin;
             if let Some(input) = view.chat.input.as_ref() {
                 input.update(cx, |e, cx| e.clear(window, cx));
@@ -318,11 +390,13 @@ impl HarnessWorkspace {
             // Nothing saved; the last problems still stand.
             Err(text) => {
                 view.chat.notice(text);
+                self.workflow_chat_refocus(window, cx);
                 cx.notify();
                 return;
             }
         };
-        if !reply.agent_text.is_empty() {
+        let replied = !reply.agent_text.is_empty();
+        if replied {
             view.chat.messages.push(ChatMessage {
                 from: Speaker::Agent,
                 text: reply.agent_text,
@@ -344,7 +418,9 @@ impl HarnessWorkspace {
                 )
             }
         };
-        for text in outcome_notices(&outcome) {
+        // The turn's "Saved." notice comes first.
+        let notice = view.chat.messages.len();
+        for text in outcome_notices(&outcome, replied) {
             view.chat.notice(text);
         }
         view.chat.last_problems = match &outcome {
@@ -355,10 +431,36 @@ impl HarnessWorkspace {
             before, saved_hash, ..
         } = outcome
         {
-            view.chat.undo = Some((before, saved_hash));
+            view.chat.undo.push(Undoable {
+                before,
+                saved_hash,
+                notice,
+            });
             self.workflows_reload_written(window, cx);
         }
+        self.workflow_chat_refocus(window, cx);
         cx.notify();
+    }
+
+    /// Put the cursor back in the message box, when it is shown and the
+    /// keyboard is not in another field (a turn can take minutes).
+    fn workflow_chat_refocus(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(view) = self.workflows_view.as_ref() else {
+            return;
+        };
+        if view.chat.collapsed || !matches!(view.chat_state(), PanelState::Ready { .. }) {
+            return;
+        }
+        let Some(input) = view.chat.input.clone() else {
+            return;
+        };
+        let handle = input.focus_handle(cx);
+        let elsewhere = window
+            .focused(cx)
+            .is_some_and(|f| f != handle && f != view.focus);
+        if !elsewhere {
+            window.focus(&handle, cx);
+        }
     }
 
     /// **Stop**: the turn's agent is stopped and nothing is saved.
@@ -373,7 +475,8 @@ impl HarnessWorkspace {
     }
 
     /// **Undo**: the newest saved turn's files put back, unless they changed
-    /// since. Not over unsaved hand edits.
+    /// since; the turn before it is next. Not over unsaved hand edits. A
+    /// turn that could not be undone stays, to try again.
     pub(crate) fn workflow_chat_undo(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let Some(view) = self.workflows_view.as_mut() else {
             return;
@@ -389,17 +492,18 @@ impl HarnessWorkspace {
         let Some(origin) = view.chat_origin() else {
             return;
         };
-        let Some((before, saved_hash)) = view.chat.undo.take() else {
+        let Some(newest) = view.chat.undo.newest() else {
             return;
         };
-        match undo(&origin, &before, saved_hash) {
-            Ok(_) => {
+        match undo(&origin, &newest.before, newest.saved_hash) {
+            Ok(restored) => {
+                view.chat.undo.undone(restored);
                 view.chat.notice("Undone.");
                 view.chat.last_problems.clear();
                 self.workflows_reload_written(window, cx);
             }
             Err(SaveError::ChangedOnDisk) => view.chat.notice(CHANGED_SINCE),
-            Err(e) => view.chat.notice(format!("Nothing was undone: {e}.")),
+            Err(e) => view.chat.notice(undo_failed(&e)),
         }
         cx.notify();
     }
@@ -584,8 +688,8 @@ impl HarnessWorkspace {
                     .child(div().flex_1().min_w_0().child(self.chat_model_picker(view, cli, hx, cx))),
             )
             .child(self.chat_project_picker(view, hx, cx));
-        let can_undo = ready && !running && view.chat.undo.is_some();
-        let undo_at = undo_link_at(&view.chat.messages, can_undo);
+        let can_undo = ready && !running && !view.chat.undo.is_empty();
+        let undo_at = undo_link_at(&view.chat.undo, can_undo);
         let messages = view
             .chat
             .messages
@@ -632,10 +736,7 @@ impl HarnessWorkspace {
                     ),
             ),
             (PanelState::Disabled(why), _) => footer.child(quiet(why.to_string())),
-            (_, None) => {
-                let why = chat_availability(ReviewCli::ALL[0]).err().unwrap_or_default();
-                footer.child(quiet(why.to_string()))
-            }
+            (_, None) => footer.child(quiet(no_agent_reason())),
             _ => match view.chat.input.as_ref() {
                 Some(editor) => footer.child(self.chat_input(editor, hx, cx)),
                 None => footer,
@@ -1005,13 +1106,6 @@ mod tests {
         }
     }
 
-    fn notice(text: &str) -> ChatMessage {
-        ChatMessage {
-            from: Speaker::Notice,
-            text: text.to_string(),
-        }
-    }
-
     #[test]
     fn panel_state_for_builtin() {
         assert_eq!(
@@ -1059,38 +1153,97 @@ mod tests {
             saved_hash: 2,
             locked,
         };
-        assert_eq!(super::outcome_notices(&saved(false)), vec!["Saved."]);
-        assert_eq!(super::outcome_notices(&saved(true)), vec!["Saved.", lock]);
-        assert_eq!(
-            super::outcome_notices(&TurnOutcome::Unchanged { locked: true }),
-            vec![lock]
-        );
-        assert!(super::outcome_notices(&TurnOutcome::Unchanged { locked: false }).is_empty());
-        assert_eq!(
-            super::outcome_notices(&TurnOutcome::ChangedOnDisk),
-            vec!["The workflow changed while the agent worked; ask again."]
-        );
-        assert_eq!(
-            super::outcome_notices(&TurnOutcome::Dirty),
-            vec!["Save or discard your changes to chat."]
-        );
-        assert_eq!(
-            super::outcome_notices(&TurnOutcome::NotSaved {
-                problems: vec!["stage ‘x’ routes nowhere".into(), "no start".into()]
-            }),
-            vec!["Not saved: stage ‘x’ routes nowhere; no start"]
-        );
+        for replied in [true, false] {
+            assert_eq!(super::outcome_notices(&saved(false), replied), vec!["Saved."]);
+            assert_eq!(super::outcome_notices(&saved(true), replied), vec!["Saved.", lock]);
+            assert_eq!(
+                super::outcome_notices(&TurnOutcome::Unchanged { locked: true }, replied),
+                vec![lock]
+            );
+            assert_eq!(
+                super::outcome_notices(&TurnOutcome::ChangedOnDisk, replied),
+                vec!["The workflow changed while the agent worked; ask again."]
+            );
+            assert_eq!(
+                super::outcome_notices(&TurnOutcome::Dirty, replied),
+                vec!["Save or discard your changes to chat."]
+            );
+            assert_eq!(
+                super::outcome_notices(
+                    &TurnOutcome::NotSaved {
+                        problems: vec!["stage ‘x’ routes nowhere".into(), "no start".into()]
+                    },
+                    replied
+                ),
+                vec!["Not saved: stage ‘x’ routes nowhere; no start"]
+            );
+        }
+        // Nothing changed: said only when the agent said nothing either.
+        let unchanged = TurnOutcome::Unchanged { locked: false };
+        assert!(super::outcome_notices(&unchanged, true).is_empty());
+        assert_eq!(super::outcome_notices(&unchanged, false), vec!["No changes."]);
+    }
+
+    fn turn(before_hash: u64, saved_hash: u64, notice: usize) -> Undoable {
+        let mut b = before();
+        b.hash = before_hash;
+        Undoable {
+            before: b,
+            saved_hash,
+            notice,
+        }
     }
 
     #[test]
-    fn undo_sits_on_the_newest_saved_notice() {
-        let you = ChatMessage {
-            from: Speaker::You,
-            text: "Saved.".into(),
-        };
-        let messages = vec![notice("Saved."), you, notice("Saved."), notice("Not saved: x")];
-        assert_eq!(undo_link_at(&messages, true), Some(2));
-        assert_eq!(undo_link_at(&messages, false), None);
-        assert_eq!(undo_link_at(&messages[1..2], true), None);
+    fn undo_steps_back_through_the_saved_turns() {
+        // Two saved turns: 1 -> 2, then 2 -> 3; their notices at 1 and 4.
+        let mut stack = UndoStack::default();
+        assert_eq!(undo_link_at(&stack, true), None);
+        stack.push(turn(1, 2, 1));
+        stack.push(turn(2, 3, 4));
+        assert_eq!(undo_link_at(&stack, true), Some(4));
+        assert_eq!(undo_link_at(&stack, false), None);
+        assert_eq!(stack.newest().map(|t| t.saved_hash), Some(3));
+        stack.undone(2);
+        assert_eq!(undo_link_at(&stack, true), Some(1));
+        assert_eq!(stack.newest().map(|t| t.before.hash), Some(1));
+        stack.undone(1);
+        assert!(stack.is_empty());
+        assert_eq!(undo_link_at(&stack, true), None);
+    }
+
+    #[test]
+    fn undo_drops_turns_the_files_moved_on_from() {
+        // A hand save between turns: the second began on 7, not on 2.
+        let mut stack = UndoStack::default();
+        stack.push(turn(1, 2, 1));
+        stack.push(turn(7, 8, 4));
+        assert_eq!(undo_link_at(&stack, true), Some(4));
+        stack.undone(7);
+        assert!(stack.is_empty());
+        // An undo that left other files than the turn below saved.
+        let mut stack = UndoStack::default();
+        stack.push(turn(1, 2, 1));
+        stack.push(turn(2, 3, 4));
+        stack.undone(9);
+        assert!(stack.is_empty());
+    }
+
+    #[test]
+    fn undo_failure_has_one_full_stop() {
+        assert_eq!(
+            undo_failed(&SaveError::Link),
+            "Nothing was undone: This workflow's folder is a link; edit it by hand."
+        );
+        assert_eq!(
+            undo_failed(&SaveError::Invalid("x".into())),
+            "Nothing was undone: the workflow cannot be saved (x)."
+        );
+    }
+
+    #[cfg(not(target_os = "macos"))]
+    #[test]
+    fn no_agent_says_the_chat_is_unavailable() {
+        assert_eq!(no_agent_reason(), "The chat isn't available on this system yet.");
     }
 }

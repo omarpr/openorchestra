@@ -30,10 +30,10 @@ blueprint:
         - stage: end
 ```
 
-Top level: `blueprint.name`, `worker` (default `foreman`), `start.to` (a stage name), `stages` (a map from stage name to stage), and optional `permissions`.
+Top level: `blueprint.name`, `worker` (default `foreman`), `start.to` (the name of an existing stage, never `end`), `stages` (a map from stage name to stage), and optional `permissions`.
 
 Stage keys (no others are accepted; an unknown key is an error):
-- `worker`: the blueprint's `worker` value makes the stage an app (foreman) stage; any other name (for example `builder`) makes it an agent stage.
+- `worker`: the blueprint's `worker` value makes the stage an app (foreman) stage; any other name (for example `builder`) makes it an agent stage. A stage without a `worker` key is an app (foreman) stage, so always write `worker:` on a stage you add, with the name the workflow's agent stages already use (`builder` in the built-in workflows).
 - `approval`: true or false, default false.
 - `about`: short text for people.
 - `inputs`, `outputs`: block text, one field per line, written `name: description`. A field name is lowercase letters, digits and `_`, starting with a letter or `_`. A line that does not start that way continues the previous field's description; the first line must be a field.
@@ -47,7 +47,7 @@ Stage keys (no others are accepted; an unknown key is an error):
 - `model` and `effort` are free text; if present they must not be blank. Effort levels: claude-code takes low, medium, high, xhigh, max; codex takes minimal, low, medium, high, xhigh; pi takes off, minimal, low, medium, high, xhigh, max. An effort outside the agent's levels is only a warning.
 - `max_rounds: N` limits how many attempts the stage may have in one run, and N must be at least 1. Without it there is no limit.
 - `verifies: true` marks the stage that proves the change on the running app. At most one stage in the workflow may verify.
-- `split: <stage>` makes the run fan out: once this stage is approved, one item run starts at `<stage>` for each entry of this stage's `items` output. It needs `approval: true`, an output named `items`, and `<stage>` must be an agent stage.
+- `split: <stage>` makes the run fan out: once this stage is approved, one item run starts at `<stage>` for each entry of this stage's `items` output. It needs `approval: true`, an output named `items`, and `<stage>` must be an agent stage. Since you can't change `approval`, add `split` only to a stage that already has `approval: true`.
 - `does` is not allowed on an agent stage.
 
 ## App stages (foreman jobs)
@@ -62,7 +62,7 @@ Stage keys (no others are accepted; an unknown key is an error):
 
 Errors block saving. Check each of these before you finish.
 - The workflow name must not be blank, and must not be the name of another workflow.
-- `start.to` and every route target must be an existing stage or `end`.
+- `start.to` must be an existing stage, never `end`. Every route target must be an existing stage or `end`.
 - Stage names use only letters, digits, `-` and `_`, and are not `end`. No two stage names may differ only by letter case. A stage name must not be a reserved Windows file name (`con`, `prn`, `aux`, `nul`, `com1` to `com9`, `lpt1` to `lpt9`), because prompt files are named after stages.
 - Every stage has at least one route, and a stage that has a prompt file points at `stages/<stage>.md`, which must exist.
 - A field name in `inputs` or `outputs` must follow the field-name pattern above.
@@ -73,7 +73,7 @@ Warnings do not block saving, but fix them when you can: a stage not reachable f
 
 ## What you must not change
 
-Never edit `permissions` and never change `approval` on an existing stage; the app protects them. A stage you add gets `approval: false`. To add a stage, add its entry to `stages`, route to it from another stage, route it onward (often to `end`), and write its `stages/<stage>.md` file. When you rename or delete a stage, update every route, `start.to` and `split` that mentions it, and the prompt file name.
+Never edit `permissions` and never change `approval` on an existing stage; the app protects them. A stage you add gets `approval: false`. Never rename, delete, or route around a stage that has `approval: true` (by changing routes or `start.to` so a run can skip it, or no longer reach it): the app refuses such a change. To add a stage, add its entry to `stages` with a `worker:` (an agent stage's worker, as above), route to it from another stage, route it onward (often to `end`), and write its `stages/<stage>.md` file. When you rename or delete any other stage, update every route, `start.to` and `split` that mentions it, and the prompt file name.
 
 ## Writing a stage prompt
 
