@@ -463,9 +463,12 @@ impl HarnessWorkspace {
                 if !matches!(event, editor::EditorEvent::BufferEdited) {
                     return;
                 }
+                // Spaces are dropped on save, so only the others count: `a b`
+                // stays whole and saves as `AB`.
                 let text = editor.read(cx).text(cx);
-                if text.chars().count() > super::ui::sidebar::AVATAR_CHARS {
-                    let kept: String = text.chars().take(super::ui::sidebar::AVATAR_CHARS).collect();
+                let mut kept = text.chars().filter(|c| !c.is_whitespace());
+                if kept.clone().count() > super::ui::sidebar::AVATAR_CHARS {
+                    let kept: String = kept.by_ref().take(super::ui::sidebar::AVATAR_CHARS).collect();
                     editor.update(cx, |e, cx| e.set_text(kept.as_str(), window, cx));
                 }
             })
