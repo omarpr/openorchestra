@@ -92,6 +92,17 @@ impl RunControl {
             }
             std::thread::sleep(Duration::from_millis(25));
         };
+        // The child is gone, but a process it started can still hold its
+        // pipes: the deadline and Stop still apply while the readers finish.
+        if let Ok(Ok(_)) = status {
+            while !(stdout_thread.is_finished() && stderr_thread.is_finished()) {
+                if let Err(message) = self.check() {
+                    os_compat::process::kill_tree(child.id());
+                    return Ok(Err(message));
+                }
+                std::thread::sleep(Duration::from_millis(25));
+            }
+        }
         let (bytes, truncated) = stdout_thread.join().unwrap_or((Vec::new(), false));
         let (stderr, _) = stderr_thread.join().unwrap_or((Vec::new(), false));
         match status {
@@ -183,5 +194,21 @@ mod tests {
         assert!(capture.truncated);
         assert_eq!(capture.bytes.len(), 100);
         assert!(capture.status.success());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn capture_ends_at_the_deadline_when_a_descendant_keeps_the_pipe() {
+        let mut command = Command::new("sh");
+        command.args(["-c", "sleep 30 & echo hi"]);
+        let run = RunControl {
+            cancelled: Arc::new(AtomicBool::new(false)),
+            deadline: Instant::now() + Duration::from_millis(500),
+            cancelled_text: "Cancelled.",
+        };
+        let started = Instant::now();
+        let result = run.capture(&mut command, None, 100);
+        assert_eq!(result.err().as_deref(), Some("The operation timed out."));
+        assert!(started.elapsed() < Duration::from_secs(3));
     }
 }

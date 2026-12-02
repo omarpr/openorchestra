@@ -17,6 +17,10 @@ Unreleased is empty.
 - Workflows: a chat panel changes a custom workflow from a description. The agent edits a working copy and replies in formatted Markdown; the app checks the change, lists what it would change, saves it only when you answer Yes, and each change can be undone; it can't make a workflow unattended or change approval steps. For now the chat is available on macOS, with Codex or Claude Code. The page also reloads when a workflow's files change on disk; with unsaved changes it asks first.
 - Mark a stuck factory run as done from its ⋯ menu; it closes the run without counting it as failed.
 
+### Fixed
+
+- The review overview no longer waits past its time limit when an agent leaves a process running.
+
 ## 1.7.4 - 2026-12-01
 
 ### Security
