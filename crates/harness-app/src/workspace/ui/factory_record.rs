@@ -89,7 +89,7 @@ fn value_box(
 /// [`markdown_style`](crate::markdown_preview::markdown_style) at the
 /// record's size, with small headings, lines kept as they were written, and
 /// code in the theme's mono face.
-fn record_markdown_style(hx: &HarnessTheme, cx: &App) -> markdown::MarkdownStyle {
+pub(super) fn record_markdown_style(hx: &HarnessTheme, cx: &App) -> markdown::MarkdownStyle {
     let mut style = crate::markdown_preview::markdown_style(hx, cx);
     style.base_text_style.font_size = px(RECORD_TEXT_PX).into();
     style.inline_code.color = Some(hx.tx1.into());

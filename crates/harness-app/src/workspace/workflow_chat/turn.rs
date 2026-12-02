@@ -235,8 +235,8 @@ pub(crate) const GATE_REMOVED: &str =
 pub(crate) const GATE_BYPASSED: &str =
     "The chat can't route around a stage that has an approval step; do that in the editor.";
 
-/// The stages a run of `bp` can reach from its start by its `to` routes,
-/// never through `skip`, and whether it can reach `end`.
+/// The stages a run of `bp` can reach from its start by its `to` routes and
+/// `split` targets, never through `skip`, and whether it can reach `end`.
 fn reachable<'a>(bp: &'a Blueprint, skip: Option<&str>) -> (BTreeSet<&'a str>, bool) {
     let mut seen = BTreeSet::new();
     let mut ends = false;
@@ -254,6 +254,7 @@ fn reachable<'a>(bp: &'a Blueprint, skip: Option<&str>) -> (BTreeSet<&'a str>, b
         };
         seen.insert(name);
         queue.extend(stage.to.iter().map(|r| r.stage.as_str()));
+        queue.extend(stage.split.as_deref());
     }
     (seen, ends)
 }
@@ -278,29 +279,45 @@ pub(crate) fn routes_around_a_gate(before: &Blueprint, after: &Blueprint) -> boo
         })
 }
 
-/// Save the working copy `after` the agent left over the workflow of
-/// `origin`, which was `before` when the turn began: not while the editor
-/// has unsaved changes (`dirty_now`), nor when it does not load, drops a
-/// stage that has an approval step ([`GATE_REMOVED`]) or routes a run around
-/// one ([`GATE_BYPASSED`]), or, with the safety
-/// fields put back ([`lock_safety`]) and normalised (prompt files the YAML
-/// does not name dropped), has errors or would not load back as written.
-/// The save only goes over the files `before` hashed.
-pub(crate) fn finish_turn(
-    origin: &Origin,
-    before: Before,
+/// What the app makes of a turn's working copy, before anything is saved.
+#[derive(Debug)]
+pub(crate) enum Checked {
+    /// Nothing to save: the agent changed nothing, or nothing but the
+    /// safety fields put back (`locked`) or the YAML's layout.
+    Unchanged { locked: bool },
+    /// It can't be saved, for these reasons.
+    NotSaved { problems: Vec<String> },
+    /// A change that can be saved, once the user says yes.
+    Proposal(Proposal),
+}
+
+/// A checked change waiting for the user's Yes or No.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct Proposal {
+    /// What would be written: the safety fields put back, normalised.
+    pub folder: WorkflowFolder,
+    /// The agent touched `permissions` or an approval step, which was kept.
+    pub locked: bool,
+    /// What would change, one line each ([`change_summary`]); never empty.
+    pub summary: Vec<String>,
+}
+
+/// Check the working copy `after` the agent left against the workflow as
+/// it was when the turn began (`before`): not saved when it does not load,
+/// drops a stage that has an approval step ([`GATE_REMOVED`]) or routes a
+/// run around one ([`GATE_BYPASSED`]), or, with the safety fields put back
+/// ([`lock_safety`]) and normalised (prompt files the YAML does not name
+/// dropped), has errors or would not load back as written. Writes nothing.
+pub(crate) fn check_turn(
+    before: &Before,
     after: WorkflowFolder,
-    dirty_now: bool,
     other_names: &[&str],
     folder_name: Option<&str>,
-) -> TurnOutcome {
-    if dirty_now {
-        return TurnOutcome::Dirty;
-    }
+) -> Checked {
     if after == before.folder {
-        return TurnOutcome::Unchanged { locked: false };
+        return Checked::Unchanged { locked: false };
     }
-    let not_saved = |problems: Vec<String>| TurnOutcome::NotSaved { problems };
+    let not_saved = |problems: Vec<String>| Checked::NotSaved { problems };
     let mut bp = match Blueprint::from_folder(&after) {
         Ok(bp) => bp,
         Err(e) => return not_saved(vec![e.to_string()]),
@@ -329,7 +346,7 @@ pub(crate) fn finish_turn(
     let locked = lock_safety(&was, &mut bp);
     let folder = bp.to_folder();
     if folder == was.to_folder() {
-        return TurnOutcome::Unchanged { locked };
+        return Checked::Unchanged { locked };
     }
     let errors = edit::problems(&bp, other_names, folder_name).errors;
     if !errors.is_empty() {
@@ -341,15 +358,115 @@ pub(crate) fn finish_turn(
             _ => p.text,
         }]);
     }
-    match write_folder(origin, &folder, Expect::Opened(before.hash)) {
+    Checked::Proposal(Proposal {
+        summary: change_summary(&was, &bp),
+        folder,
+        locked,
+    })
+}
+
+/// Save `proposal` over the workflow of `origin`, which was `before` when
+/// the turn began: not while the editor has unsaved changes (`dirty_now`),
+/// and only over the files `before` hashed.
+pub(crate) fn apply_proposal(
+    origin: &Origin,
+    before: Before,
+    proposal: Proposal,
+    dirty_now: bool,
+) -> TurnOutcome {
+    if dirty_now {
+        return TurnOutcome::Dirty;
+    }
+    match write_folder(origin, &proposal.folder, Expect::Opened(before.hash)) {
         Ok(saved_hash) => TurnOutcome::Saved {
             before,
             saved_hash,
-            locked,
+            locked: proposal.locked,
         },
         Err(SaveError::ChangedOnDisk) => TurnOutcome::ChangedOnDisk,
-        Err(e) => not_saved(vec![e.to_string()]),
+        Err(e) => TurnOutcome::NotSaved {
+            problems: vec![e.to_string()],
+        },
     }
+}
+
+/// A turn checked and, when it is a proposal, saved straight away: what a
+/// turn did before it asked first.
+#[cfg(test)]
+pub(crate) fn finish_turn(
+    origin: &Origin,
+    before: Before,
+    after: WorkflowFolder,
+    dirty_now: bool,
+    other_names: &[&str],
+    folder_name: Option<&str>,
+) -> TurnOutcome {
+    if dirty_now {
+        return TurnOutcome::Dirty;
+    }
+    match check_turn(&before, after, other_names, folder_name) {
+        Checked::Unchanged { locked } => TurnOutcome::Unchanged { locked },
+        Checked::NotSaved { problems } => TurnOutcome::NotSaved { problems },
+        Checked::Proposal(proposal) => apply_proposal(origin, before, proposal, false),
+    }
+}
+
+/// What changes from `before` to `after`, one line each: the workflow's
+/// name and start, the stages added, removed and changed (with which of
+/// their parts), stages by name. Never empty when they differ.
+pub(crate) fn change_summary(before: &Blueprint, after: &Blueprint) -> Vec<String> {
+    let mut lines = Vec::new();
+    if after.name != before.name {
+        lines.push(format!("Renamed the workflow to ‘{}’", after.name));
+    }
+    if after.start != before.start {
+        lines.push(format!("Start stage is now ‘{}’", after.start));
+    }
+    for (name, stage) in &after.stages {
+        if !before.stages.contains_key(name) {
+            let kind = if after.is_foreman(stage) {
+                format!("app: {}", stage.does.map_or("none", |job| job.as_str()))
+            } else {
+                "agent".to_string()
+            };
+            lines.push(format!("Added stage ‘{name}’ ({kind})"));
+        }
+    }
+    for name in before.stages.keys() {
+        if !after.stages.contains_key(name) {
+            lines.push(format!("Removed stage ‘{name}’"));
+        }
+    }
+    for (name, now) in &after.stages {
+        let Some(was) = before.stages.get(name) else {
+            continue;
+        };
+        let parts: Vec<&str> = [
+            ("prompt", now.prompt != was.prompt),
+            ("routes", now.to != was.to),
+            ("agent", now.agent != was.agent),
+            ("model", now.model != was.model),
+            ("effort", now.effort != was.effort),
+            ("inputs", now.inputs != was.inputs),
+            ("outputs", now.outputs != was.outputs),
+            ("about", now.about != was.about),
+            ("max_rounds", now.max_rounds != was.max_rounds),
+            ("split", now.split != was.split),
+            ("verifies", now.verifies != was.verifies),
+            // Beyond the parts above: who runs it, and an app stage's job.
+            ("worker", now.worker != was.worker || now.does != was.does),
+        ]
+        .into_iter()
+        .filter_map(|(part, changed)| changed.then_some(part))
+        .collect();
+        if !parts.is_empty() {
+            lines.push(format!("Changed ‘{name}’: {}", parts.join(", ")));
+        }
+    }
+    if lines.is_empty() && after != before {
+        lines.push("Changed the workflow's settings".to_string());
+    }
+    lines
 }
 
 /// Put `before` back over the turn's save, as long as the files are still
@@ -965,6 +1082,197 @@ mod tests {
             std::fs::read_to_string(f.dir.join("stages/triage.md")).unwrap(),
             "Edited by hand."
         );
+    }
+
+    /// Request to PR with an approval step, `check`, that runs reach only
+    /// as `plan`'s split target.
+    fn split_gated() -> Blueprint {
+        let mut bp = mine();
+        let mut check = bp.stages["implement"].clone();
+        check.name = "check".into();
+        check.approval = true;
+        check.verifies = false;
+        check.max_rounds = None;
+        check.to = vec![route("implement", None)];
+        bp.stages.insert("check".into(), check);
+        bp.stages.get_mut("plan").unwrap().split = Some("check".into());
+        bp
+    }
+
+    #[test]
+    fn a_split_into_an_approval_step_counts_as_a_way_there() {
+        let gated = split_gated();
+        let mut bp = gated.clone();
+        bp.stages.get_mut("plan").unwrap().split = Some("implement".into());
+        assert!(routes_around_a_gate(&gated, &bp));
+
+        let f = fixture();
+        write_folder(&f.origin, &gated.to_folder(), Expect::Anything).unwrap();
+        let checked = check_turn(&before(&f.dir), bp.to_folder(), &[], Some("mine"));
+        match checked {
+            Checked::NotSaved { problems } => assert_eq!(problems, vec![GATE_BYPASSED]),
+            other => panic!("expected NotSaved, got {other:?}"),
+        }
+        assert_eq!(read_folder(&f.dir).unwrap(), gated.to_folder());
+    }
+
+    fn proposal(checked: Checked) -> Proposal {
+        match checked {
+            Checked::Proposal(p) => p,
+            other => panic!("expected Proposal, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn check_turn_proposes_without_writing() {
+        let f = fixture();
+        let mut bp = mine();
+        bp.permissions = Permissions::Unattended;
+        bp.stages.get_mut("triage").unwrap().about = Some("Reads it.".into());
+        let p = proposal(check_turn(&before(&f.dir), bp.to_folder(), &[], Some("mine")));
+        assert!(p.locked);
+        assert_eq!(p.summary, vec!["Changed ‘triage’: about"]);
+        // What would be written has the lock applied.
+        let mut want = bp.clone();
+        want.permissions = Permissions::Guarded;
+        assert_eq!(p.folder, want.to_folder());
+        assert_eq!(read_folder(&f.dir).unwrap(), mine().to_folder());
+    }
+
+    #[test]
+    fn check_turn_unchanged_and_not_saved() {
+        let f = fixture();
+        let b = before(&f.dir);
+        assert!(matches!(
+            check_turn(&b, b.folder.clone(), &[], None),
+            Checked::Unchanged { locked: false }
+        ));
+        let mut bp = mine();
+        bp.permissions = Permissions::Unattended;
+        assert!(matches!(
+            check_turn(&b, bp.to_folder(), &[], None),
+            Checked::Unchanged { locked: true }
+        ));
+        let mut broken = b.folder.clone();
+        broken.yaml = "blueprint: [x".into();
+        assert!(matches!(check_turn(&b, broken, &[], None), Checked::NotSaved { .. }));
+    }
+
+    #[test]
+    fn apply_proposal_saves_over_the_files_the_turn_began_on() {
+        let f = fixture();
+        let b = before(&f.dir);
+        let mut bp = mine();
+        bp.stages.get_mut("triage").unwrap().about = Some("Reads it.".into());
+        let p = proposal(check_turn(&b, bp.to_folder(), &[], Some("mine")));
+        let (saved_before, saved_hash, locked) = saved(apply_proposal(&f.origin, b, p, false));
+        assert!(!locked);
+        assert_eq!(saved_before, before_of(&mine()));
+        let disk = read_folder(&f.dir).unwrap();
+        assert_eq!(disk, bp.to_folder());
+        assert_eq!(saved_hash, content_hash(&disk));
+        // Undo works as for a turn saved straight away.
+        undo(&f.origin, &saved_before, saved_hash).unwrap();
+        assert_eq!(read_folder(&f.dir).unwrap(), mine().to_folder());
+    }
+
+    #[test]
+    fn apply_proposal_refuses_changed_files_and_unsaved_edits() {
+        let f = fixture();
+        let b = before(&f.dir);
+        let mut bp = mine();
+        bp.stages.get_mut("triage").unwrap().about = Some("Reads it.".into());
+        let p = proposal(check_turn(&b, bp.to_folder(), &[], Some("mine")));
+        let dirty = apply_proposal(&f.origin, b.clone(), p.clone(), true);
+        assert!(matches!(dirty, TurnOutcome::Dirty), "{dirty:?}");
+        assert_eq!(read_folder(&f.dir).unwrap(), mine().to_folder());
+        // A hand edit while the proposal waited.
+        std::fs::write(f.dir.join("stages/triage.md"), "Edited by hand.").unwrap();
+        let outcome = apply_proposal(&f.origin, b, p, false);
+        assert!(matches!(outcome, TurnOutcome::ChangedOnDisk), "{outcome:?}");
+        assert_eq!(
+            std::fs::read_to_string(f.dir.join("stages/triage.md")).unwrap(),
+            "Edited by hand."
+        );
+    }
+
+    #[test]
+    fn summary_of_workflow_changes() {
+        let was = mine();
+        let mut now = was.clone();
+        now.name = "Ours".into();
+        now.start = "spec".into();
+        assert_eq!(
+            change_summary(&was, &now),
+            vec!["Renamed the workflow to ‘Ours’", "Start stage is now ‘spec’"]
+        );
+        assert!(change_summary(&was, &was).is_empty());
+    }
+
+    #[test]
+    fn summary_of_stages_added_and_removed() {
+        let was = mine();
+        let mut now = was.clone();
+        let agent = edit::add_stage(&mut now, Some("handoff"));
+        let app = edit::add_stage(&mut now, Some(&agent));
+        edit::set_worker(&mut now, &app, edit::Worker::App);
+        edit::delete_stage(&mut now, "verify");
+        let lines = change_summary(&was, &now);
+        assert_eq!(&lines[..2], [
+            format!("Added stage ‘{agent}’ (agent)"),
+            format!("Added stage ‘{app}’ (app: deliver)"),
+        ]);
+        assert!(lines.contains(&"Removed stage ‘verify’".to_string()), "{lines:?}");
+        let removed = lines.iter().position(|l| l.starts_with("Removed")).unwrap();
+        let changed = lines.iter().position(|l| l.starts_with("Changed")).unwrap();
+        assert!(removed < changed, "{lines:?}");
+    }
+
+    #[test]
+    fn summary_names_each_changed_part_in_order() {
+        let was = mine();
+        let mut now = was.clone();
+        let s = now.stages.get_mut("implement").unwrap();
+        s.verifies = true;
+        s.split = Some("verify".into());
+        s.max_rounds = Some(2);
+        s.about = Some("New.".into());
+        s.outputs.clear();
+        s.inputs.clear();
+        s.effort = Some("low".into());
+        s.model = Some("gpt".into());
+        s.agent = Some("codex".into());
+        s.to = vec![route("handoff", None)];
+        s.prompt = "New prompt.".into();
+        now.stages.get_mut("triage").unwrap().prompt = "Other.".into();
+        assert_eq!(
+            change_summary(&was, &now),
+            vec![
+                "Changed ‘implement’: prompt, routes, agent, model, effort, inputs, outputs, \
+                 about, max_rounds, split, verifies",
+                "Changed ‘triage’: prompt",
+            ]
+        );
+    }
+
+    #[test]
+    fn a_proposal_always_says_what_changes() {
+        // A part beyond the listed ones: an agent stage made an app stage.
+        let was = mine();
+        let mut now = was.clone();
+        let added = edit::add_stage(&mut now, Some("handoff"));
+        now.stages.get_mut(&added).unwrap().prompt = "Do it.".into();
+        let f = fixture();
+        write_folder(&f.origin, &now.to_folder(), Expect::Anything).unwrap();
+        let start = now.clone();
+        edit::set_worker(&mut now, &added, edit::Worker::App);
+        let p = proposal(check_turn(&before(&f.dir), now.to_folder(), &[], Some("mine")));
+        assert!(!p.summary.is_empty());
+        assert!(p.summary.iter().any(|l| l.contains("worker")), "{:?}", p.summary);
+        // Nothing listed but a workflow-level field: still a line.
+        let mut other = start.clone();
+        other.permissions = Permissions::Unattended;
+        assert_eq!(change_summary(&start, &other), vec!["Changed the workflow's settings"]);
     }
 
     fn says(from: Speaker, text: String) -> ChatMessage {

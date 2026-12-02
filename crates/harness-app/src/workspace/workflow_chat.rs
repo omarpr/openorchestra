@@ -20,8 +20,8 @@ mod run;
 mod turn;
 pub(crate) use run::{ChatPreferences, TurnReply, TurnRequest, run_turn};
 pub(crate) use turn::{
-    Before, ChatMessage, Speaker, TurnOutcome, build_prompt, finish_turn, read_copy, undo,
-    write_copy,
+    Before, ChatMessage, Checked, Proposal, Speaker, TurnOutcome, apply_proposal, build_prompt,
+    check_turn, read_copy, undo, write_copy,
 };
 
 /// Claude Code: no shell, web or MCP; reads anywhere, and `--restricted`

@@ -1,23 +1,29 @@
 //! The Workflows page's chat column: talk to an agent about the chosen
-//! custom workflow; it edits a working copy, and the app checks and saves
-//! it (`workflow_chat`). The transcript lives in memory only, cleared when
-//! another workflow is shown or the page closes.
+//! custom workflow; it edits a working copy, and the app checks it and,
+//! once the user says yes, saves it (`workflow_chat`). The transcript
+//! lives in memory only, cleared when another workflow is shown or the
+//! page closes.
 
 use std::path::PathBuf;
 use std::sync::Arc;
 use std::sync::atomic::AtomicBool;
+use std::time::{Duration, Instant};
 
 use ::factory::Permissions;
+use ::ui::IconSize;
 
 use super::super::*;
+use super::factory_record::{new_markdown, record_markdown_style};
 use super::factory_view::fv_button;
 use super::new_task::task_input;
+use super::review_overview::review_spinner;
 use super::workflows_view::{EntryKind, WorkflowsView, other_names};
 use crate::review_overview::models::ModelCatalog;
 use crate::workspace::factory::Origin;
+use crate::workspace::factory_board::link_opens;
 use crate::workspace::workflow_chat::{
-    Before, ChatMessage, Speaker, TurnOutcome, TurnReply, TurnRequest, chat_availability,
-    build_prompt, finish_turn, run_turn, undo,
+    Before, ChatMessage, Checked, Proposal, Speaker, TurnOutcome, TurnReply, TurnRequest,
+    apply_proposal, build_prompt, chat_availability, check_turn, run_turn, undo,
 };
 use crate::workspace::workflow_store::{SaveError, content_hash, read_folder};
 
@@ -41,6 +47,18 @@ pub(crate) const CHANGED_SINCE: &str = "The workflow changed since; nothing was 
 pub(crate) const SAVED: &str = "Saved.";
 /// A turn that changed nothing and said nothing.
 pub(crate) const NO_CHANGES: &str = "No changes.";
+/// A turn stopped before it finished.
+pub(crate) const STOPPED: &str = "Stopped.";
+/// The newest saved turn was put back.
+pub(crate) const UNDONE: &str = "Undone.";
+/// What a workflow with a change waiting for Yes or No shows instead of the
+/// input.
+pub(crate) const PENDING: &str = "Apply or discard the proposed change first.";
+/// The title of a change waiting for Yes or No.
+pub(crate) const PROPOSED: &str = "Proposed change";
+/// A proposed change's closing line once saved, and once turned down.
+pub(crate) const APPLIED: &str = "Applied.";
+pub(crate) const DISCARDED: &str = "Discarded.";
 
 /// What the chat column shows for the chosen entry.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -53,12 +71,19 @@ pub(crate) enum PanelState {
     Ready { warning: Option<&'static str> },
 }
 
-/// The column for an entry of `kind`, with unsaved hand edits (`dirty`),
-/// whose workflow runs with `permissions`.
-pub(crate) fn panel_state(kind: EntryKind, dirty: bool, permissions: Permissions) -> PanelState {
+/// The column for an entry of `kind`, with unsaved hand edits (`dirty`)
+/// or a proposed change waiting for Yes or No (`pending`), whose workflow
+/// runs with `permissions`.
+pub(crate) fn panel_state(
+    kind: EntryKind,
+    dirty: bool,
+    pending: bool,
+    permissions: Permissions,
+) -> PanelState {
     match kind {
         EntryKind::Broken | EntryKind::Replaced => PanelState::Hidden,
         EntryKind::Builtin => PanelState::Disabled(DUPLICATE_HINT),
+        EntryKind::Yours if pending => PanelState::Disabled(PENDING),
         EntryKind::Yours if dirty => PanelState::Disabled(DIRTY),
         EntryKind::Yours => PanelState::Ready {
             warning: (permissions == Permissions::Unattended).then_some(UNATTENDED_WARNING),
@@ -89,7 +114,8 @@ pub(crate) struct Undoable {
     pub before: Before,
     /// The hash of the files it saved.
     pub saved_hash: u64,
-    /// Its "Saved." notice in the transcript, which carries the Undo link.
+    /// Its "Saved." notice (an index into `ChatState::items`), which
+    /// carries the Undo link.
     pub notice: usize,
 }
 
@@ -142,6 +168,146 @@ pub(crate) fn undo_failed(error: &SaveError) -> String {
     format!("Nothing was undone: {}.", error.to_string().trim_end_matches('.'))
 }
 
+/// One entry of the transcript.
+pub(crate) enum ChatItem {
+    /// A message; an agent's comes with its Markdown, formatted once.
+    Said {
+        message: ChatMessage,
+        markdown: Option<Entity<markdown::Markdown>>,
+    },
+    /// A change the agent made, waiting for (or past) the user's Yes or No.
+    Proposal(ProposalCard),
+}
+
+impl ChatItem {
+    fn notice(text: String) -> Self {
+        ChatItem::Said {
+            message: ChatMessage {
+                from: Speaker::Notice,
+                text,
+            },
+            markdown: None,
+        }
+    }
+
+    fn is_notice(&self) -> bool {
+        matches!(self, ChatItem::Said { message, .. } if message.from == Speaker::Notice)
+    }
+}
+
+/// A proposed change as the transcript shows it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct ProposalCard {
+    pub summary: Vec<String>,
+    /// The lock put back what the agent may not change.
+    pub locked: bool,
+    pub state: CardState,
+}
+
+/// Where a proposed change stands.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum CardState {
+    /// Waiting for Yes or No.
+    Waiting,
+    Applied,
+    Discarded,
+    /// Yes was clicked, but it could not be saved, for this reason.
+    Failed(String),
+}
+
+impl CardState {
+    /// The card's closing line, once it was answered.
+    pub(crate) fn line(&self) -> Option<&str> {
+        match self {
+            CardState::Waiting => None,
+            CardState::Applied => Some(APPLIED),
+            CardState::Discarded => Some(DISCARDED),
+            CardState::Failed(why) => Some(why),
+        }
+    }
+}
+
+/// The card's state after Yes, from what the save came to.
+pub(crate) fn applied_state(outcome: &TurnOutcome) -> CardState {
+    match outcome {
+        TurnOutcome::Saved { .. } => CardState::Applied,
+        other => CardState::Failed(outcome_notices(other, true).join(" ")),
+    }
+}
+
+/// A change waiting for Yes or No: the turn it came from (its workflow and
+/// the files it began on), the change, and its card in the transcript.
+pub(crate) struct Pending {
+    pub req: TurnRequest,
+    pub proposal: Proposal,
+    pub card: usize,
+}
+
+/// The messages said in the transcript, for the agent's prompt: no cards.
+pub(crate) fn said_messages(items: &[ChatItem]) -> Vec<ChatMessage> {
+    items
+        .iter()
+        .filter_map(|item| match item {
+            ChatItem::Said { message, .. } => Some(message.clone()),
+            ChatItem::Proposal(_) => None,
+        })
+        .collect()
+}
+
+/// Which side of the transcript a speaker's bubble sits on; the app's
+/// notices are lines, not bubbles.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Side {
+    Left,
+    Right,
+}
+
+pub(crate) fn bubble_side(from: Speaker) -> Option<Side> {
+    match from {
+        Speaker::You => Some(Side::Right),
+        Speaker::Agent => Some(Side::Left),
+        Speaker::Notice => None,
+    }
+}
+
+/// How a notice reads: the routine ones quiet, the rest (a lock, a change
+/// not saved, a failure) as a warning.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Tone {
+    Quiet,
+    Warning,
+}
+
+pub(crate) fn notice_tone(text: &str) -> Tone {
+    match text {
+        SAVED | NO_CHANGES | STOPPED | UNDONE => Tone::Quiet,
+        _ => Tone::Warning,
+    }
+}
+
+/// The space above a transcript entry, after `prev`: notices in a row sit
+/// close together.
+pub(crate) fn gap_before(prev: Option<&ChatItem>, item: &ChatItem) -> f32 {
+    match prev {
+        None => 0.0,
+        Some(prev) if prev.is_notice() && item.is_notice() => 4.0,
+        Some(_) => 12.0,
+    }
+}
+
+/// `secs` as the thinking bubble counts them: `12s`, `1m 05s`.
+pub(crate) fn elapsed_text(secs: u64) -> String {
+    match secs {
+        0..60 => format!("{secs}s"),
+        _ => format!("{}m {:02}s", secs / 60, secs % 60),
+    }
+}
+
+/// The thinking bubble's line for `agent`, `secs` into the turn.
+pub(crate) fn thinking_text(agent: &str, secs: u64) -> String {
+    format!("{agent} is thinking… · {}", elapsed_text(secs))
+}
+
 /// Why there is no input when no agent is offered at all.
 #[cfg(target_os = "macos")]
 fn no_agent_reason() -> String {
@@ -169,9 +335,13 @@ const PROJECT_PICKER: &str = "chat-project";
 /// The chat about the chosen workflow, in memory only.
 #[derive(Default)]
 pub(crate) struct ChatState {
-    pub messages: Vec<ChatMessage>,
+    pub items: Vec<ChatItem>,
     /// The turn running; dropping it stops the agent.
     pub running: Option<ReviewRun>,
+    /// The running turn's agent, and when it began.
+    pub thinking: Option<(ReviewCli, Instant)>,
+    /// A change the agent made, waiting for Yes or No.
+    pub pending: Option<Pending>,
     /// The project the agent may read; `None`: "No project".
     pub project: Option<PathBuf>,
     /// Why the last turn's result was not saved, for the next prompt.
@@ -184,6 +354,9 @@ pub(crate) struct ChatState {
     /// The workflow this chat is about: showing another clears it.
     pub origin: Option<Origin>,
     pub scroll: gpui::ScrollHandle,
+    /// Scrolls to the newest reply once its Markdown is formatted (it
+    /// formats in the background, and grows when it is done).
+    follow: Option<gpui::Subscription>,
 }
 
 impl ChatState {
@@ -191,18 +364,85 @@ impl ChatState {
     /// column's look and what is typed stay (another workflow resets the
     /// project and what is typed: `workflows_chat_follow`).
     fn clear_turns(&mut self) {
-        self.messages.clear();
+        self.items.clear();
         self.running = None;
+        self.thinking = None;
+        self.pending = None;
+        self.follow = None;
         self.last_problems.clear();
         self.undo.clear();
     }
 
-    fn notice(&mut self, text: impl Into<String>) {
-        self.messages.push(ChatMessage {
-            from: Speaker::Notice,
-            text: text.into(),
-        });
+    fn push(&mut self, item: ChatItem) {
+        self.items.push(item);
         self.scroll.scroll_to_bottom();
+    }
+
+    fn notice(&mut self, text: impl Into<String>) {
+        self.push(ChatItem::notice(text.into()));
+    }
+
+    /// The running turn is over (finished, stopped or left).
+    fn end_run(&mut self) {
+        self.running = None;
+        self.thinking = None;
+    }
+
+    /// `proposal`, from turn `req`, waits for Yes or No under its card.
+    fn propose(&mut self, req: TurnRequest, proposal: Proposal) {
+        self.last_problems.clear();
+        let card = self.items.len();
+        self.push(ChatItem::Proposal(ProposalCard {
+            summary: proposal.summary.clone(),
+            locked: proposal.locked,
+            state: CardState::Waiting,
+        }));
+        self.pending = Some(Pending {
+            req,
+            proposal,
+            card,
+        });
+    }
+
+    /// Yes on the change of `card` came to `outcome`: the card says how it
+    /// went (its lock note and any failure are on it, said once); a save
+    /// also gets the "Saved." notice that carries Undo. True when it saved.
+    fn applied(&mut self, card: usize, outcome: TurnOutcome) -> bool {
+        if let Some(ChatItem::Proposal(c)) = self.items.get_mut(card) {
+            c.state = applied_state(&outcome);
+        }
+        let notice = self.items.len();
+        if matches!(outcome, TurnOutcome::Saved { .. }) {
+            self.notice(SAVED);
+        }
+        self.last_problems = match &outcome {
+            TurnOutcome::NotSaved { problems } => problems.clone(),
+            _ => Vec::new(),
+        };
+        let TurnOutcome::Saved {
+            before, saved_hash, ..
+        } = outcome
+        else {
+            return false;
+        };
+        self.undo.push(Undoable {
+            before,
+            saved_hash,
+            notice,
+        });
+        true
+    }
+
+    /// No: the waiting change goes, unsaved. False when none was waiting.
+    fn discard_pending(&mut self) -> bool {
+        let Some(pending) = self.pending.take() else {
+            return false;
+        };
+        if let Some(ChatItem::Proposal(c)) = self.items.get_mut(pending.card) {
+            c.state = CardState::Discarded;
+        }
+        self.last_problems.clear();
+        true
     }
 }
 
@@ -222,8 +462,9 @@ impl WorkflowsView {
             return PanelState::Hidden;
         };
         let dirty = self.editing.as_ref().is_some_and(|e| e.dirty);
+        let pending = self.chat.pending.is_some();
         let permissions = self.shown_bp().map(|bp| bp.permissions).unwrap_or_default();
-        panel_state(kind, dirty, permissions)
+        panel_state(kind, dirty, pending, permissions)
     }
 
     /// The chosen entry's origin, when it is one of yours.
@@ -322,16 +563,18 @@ impl HarnessWorkspace {
         let chat = &mut view.chat;
         // The request goes in on its own; the transcript is what came before.
         let prompt = build_prompt(
-            &chat.messages,
+            &said_messages(&chat.items),
             &chat.last_problems,
             chat.project.as_deref(),
             &request,
         );
-        chat.messages.push(ChatMessage {
-            from: Speaker::You,
-            text: request,
+        chat.push(ChatItem::Said {
+            message: ChatMessage {
+                from: Speaker::You,
+                text: request,
+            },
+            markdown: None,
         });
-        chat.scroll.scroll_to_bottom();
         let folder_name = match &origin {
             Origin::Folder(dir) => dir.file_name().map(|n| n.to_string_lossy().into_owned()),
             _ => None,
@@ -348,10 +591,33 @@ impl HarnessWorkspace {
         };
         let run = ReviewRun::new();
         let worker = run.worker_flag();
+        let ticking = run.worker_flag();
         view.chat.running = Some(run);
+        view.chat.thinking = Some((cli, Instant::now()));
         view.picker_open = None;
         input.update(cx, |e, cx| e.clear(window, cx));
         cx.notify();
+        // The thinking bubble's seconds, while this turn runs.
+        cx.spawn(async move |ws, cx| {
+            loop {
+                cx.background_executor().timer(Duration::from_secs(1)).await;
+                let running = ws.update(cx, |ws, cx| {
+                    let running = ws
+                        .workflows_view
+                        .as_ref()
+                        .and_then(|v| v.chat.running.as_ref())
+                        .is_some_and(|run| run.owns(&ticking));
+                    if running {
+                        cx.notify();
+                    }
+                    running
+                });
+                if !matches!(running, Ok(true)) {
+                    break;
+                }
+            }
+        })
+        .detach();
         cx.spawn_in(window, async move |ws, cx| {
             let cancelled = Arc::clone(&worker);
             let (req, result) = cx
@@ -368,8 +634,8 @@ impl HarnessWorkspace {
     }
 
     /// A turn's run came back: unless it was stopped or the chat moved on,
-    /// its reply shows and its working copy is checked and saved (with the
-    /// editor's unsaved changes as they are now).
+    /// its reply shows and its working copy is checked; a change it can save
+    /// waits for the user's Yes or No.
     fn workflow_chat_finish(
         &mut self,
         worker: &Arc<AtomicBool>,
@@ -384,7 +650,7 @@ impl HarnessWorkspace {
         if !view.chat.running.as_ref().is_some_and(|run| run.owns(worker)) {
             return;
         }
-        view.chat.running = None;
+        view.chat.end_run();
         let reply = match result {
             Ok(reply) => reply,
             // Nothing saved; the last problems still stand.
@@ -397,46 +663,84 @@ impl HarnessWorkspace {
         };
         let replied = !reply.agent_text.is_empty();
         if replied {
-            view.chat.messages.push(ChatMessage {
-                from: Speaker::Agent,
-                text: reply.agent_text,
+            let markdown = new_markdown(&reply.agent_text, cx);
+            view.chat.follow = Some(cx.observe(&markdown, |ws, markdown, cx| {
+                if markdown.read(cx).is_parsing() {
+                    return;
+                }
+                if let Some(view) = ws.workflows_view.as_mut() {
+                    view.chat.scroll.scroll_to_bottom();
+                    view.chat.follow = None;
+                    cx.notify();
+                }
+            }));
+            view.chat.push(ChatItem::Said {
+                message: ChatMessage {
+                    from: Speaker::Agent,
+                    text: reply.agent_text,
+                },
+                markdown: Some(markdown),
             });
-            view.chat.scroll.scroll_to_bottom();
         }
-        let outcome = match reply.after {
-            Err(text) => TurnOutcome::NotSaved { problems: vec![text] },
+        let checked = match reply.after {
+            Err(text) => Checked::NotSaved { problems: vec![text] },
             Ok(after) => {
-                let dirty_now = view.editing.as_ref().is_some_and(|e| e.dirty);
                 let names: Vec<&str> = req.other_names.iter().map(String::as_str).collect();
-                finish_turn(
-                    &req.origin,
-                    req.before,
-                    after,
-                    dirty_now,
-                    &names,
-                    req.folder_name.as_deref(),
-                )
+                check_turn(&req.before, after, &names, req.folder_name.as_deref())
             }
         };
-        // The turn's "Saved." notice comes first.
-        let notice = view.chat.messages.len();
+        let outcome = match checked {
+            Checked::Proposal(proposal) => {
+                view.chat.propose(req, proposal);
+                cx.notify();
+                return;
+            }
+            Checked::Unchanged { locked } => TurnOutcome::Unchanged { locked },
+            Checked::NotSaved { problems } => TurnOutcome::NotSaved { problems },
+        };
         for text in outcome_notices(&outcome, replied) {
             view.chat.notice(text);
         }
-        view.chat.last_problems = match &outcome {
-            TurnOutcome::NotSaved { problems } => problems.clone(),
+        view.chat.last_problems = match outcome {
+            TurnOutcome::NotSaved { problems } => problems,
             _ => Vec::new(),
         };
-        if let TurnOutcome::Saved {
-            before, saved_hash, ..
-        } = outcome
-        {
-            view.chat.undo.push(Undoable {
-                before,
-                saved_hash,
-                notice,
-            });
+        self.workflow_chat_refocus(window, cx);
+        cx.notify();
+    }
+
+    /// **Yes, apply**: the waiting change is saved over the files its turn
+    /// began on, unless they changed since or the editor has unsaved
+    /// changes now. Its card says how that went; a save gets its "Saved."
+    /// notice, with Undo.
+    pub(crate) fn workflow_chat_apply(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(view) = self.workflows_view.as_mut() else {
+            return;
+        };
+        let Some(Pending {
+            req,
+            proposal,
+            card,
+        }) = view.chat.pending.take()
+        else {
+            return;
+        };
+        let dirty_now = view.editing.as_ref().is_some_and(|e| e.dirty);
+        let outcome = apply_proposal(&req.origin, req.before, proposal, dirty_now);
+        if view.chat.applied(card, outcome) {
             self.workflows_reload_written(window, cx);
+        }
+        self.workflow_chat_refocus(window, cx);
+        cx.notify();
+    }
+
+    /// **No**: the waiting change is dropped; nothing is saved.
+    pub(crate) fn workflow_chat_discard(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(view) = self.workflows_view.as_mut() else {
+            return;
+        };
+        if !view.chat.discard_pending() {
+            return;
         }
         self.workflow_chat_refocus(window, cx);
         cx.notify();
@@ -468,8 +772,9 @@ impl HarnessWorkspace {
         let Some(view) = self.workflows_view.as_mut() else {
             return;
         };
-        if view.chat.running.take().is_some() {
-            view.chat.notice("Stopped.");
+        if view.chat.running.is_some() {
+            view.chat.end_run();
+            view.chat.notice(STOPPED);
             cx.notify();
         }
     }
@@ -481,7 +786,9 @@ impl HarnessWorkspace {
         let Some(view) = self.workflows_view.as_mut() else {
             return;
         };
-        if view.chat.running.is_some() {
+        // Not under a running turn, nor under a waiting change, which was
+        // made from the files as they are.
+        if view.chat.running.is_some() || view.chat.pending.is_some() {
             return;
         }
         if view.editing.as_ref().is_some_and(|e| e.dirty) {
@@ -498,7 +805,7 @@ impl HarnessWorkspace {
         match undo(&origin, &newest.before, newest.saved_hash) {
             Ok(restored) => {
                 view.chat.undo.undone(restored);
-                view.chat.notice("Undone.");
+                view.chat.notice(UNDONE);
                 view.chat.last_problems.clear();
                 self.workflows_reload_written(window, cx);
             }
@@ -671,7 +978,7 @@ impl HarnessWorkspace {
                             "workflows-chat-clear",
                             "Clear",
                             false,
-                            !view.chat.messages.is_empty(),
+                            !view.chat.items.is_empty(),
                             hx,
                         )
                         .tooltip(tip("Forget this conversation"))
@@ -690,12 +997,23 @@ impl HarnessWorkspace {
             .child(self.chat_project_picker(view, hx, cx));
         let can_undo = ready && !running && !view.chat.undo.is_empty();
         let undo_at = undo_link_at(&view.chat.undo, can_undo);
-        let messages = view
-            .chat
-            .messages
-            .iter()
-            .enumerate()
-            .map(|(i, m)| chat_message(i, m, undo_at == Some(i), hx, cx));
+        let items = &view.chat.items;
+        let entries = items.iter().enumerate().map(|(i, item)| {
+            let gap = gap_before(i.checked_sub(1).map(|p| &items[p]), item);
+            let entry = match item {
+                ChatItem::Said { message, markdown } => {
+                    chat_message(i, message, markdown.as_ref(), undo_at == Some(i), hx, cx)
+                }
+                ChatItem::Proposal(card) => proposal_card(i, card, hx, cx),
+            };
+            div().mt(px(gap)).child(entry)
+        });
+        let thinking = view.chat.thinking.filter(|_| running).map(|(cli, since)| {
+            let secs = since.elapsed().as_secs();
+            div()
+                .when(!items.is_empty(), |d| d.mt(px(12.0)))
+                .child(thinking_bubble(&thinking_text(cli.label(), secs), hx))
+        });
         let transcript = div()
             .id("workflows-chat-transcript")
             .track_scroll(&view.chat.scroll)
@@ -704,10 +1022,10 @@ impl HarnessWorkspace {
             .flex_1()
             .min_h_0()
             .overflow_y_scroll()
-            .gap_3()
             .px_3()
             .py_3()
-            .children(messages);
+            .children(entries)
+            .children(thinking);
         let mut footer = div()
             .flex()
             .flex_col()
@@ -1037,27 +1355,75 @@ impl HarnessWorkspace {
     }
 }
 
-/// One line of the transcript: who said it over what was said; the app's
-/// notices quieter, the newest saved one with its Undo link.
+/// The size of the transcript's text.
+const CHAT_TEXT_PX: f32 = 13.0;
+/// How wide your bubbles may get, as a share of the transcript.
+const MINE_MAX_W: f32 = 0.85;
+/// The room an agent bubble leaves on its right.
+const AGENT_INSET: f32 = 20.0;
+
+/// One entry of the transcript: your message as a right-hand accent bubble
+/// in plain text, the agent's as a left-hand bubble of formatted Markdown,
+/// the app's notices as small lines, the newest saved one with its Undo.
 fn chat_message(
     i: usize,
     m: &ChatMessage,
+    markdown: Option<&Entity<markdown::Markdown>>,
     undo_link: bool,
     hx: &HarnessTheme,
     cx: &mut Context<HarnessWorkspace>,
 ) -> AnyElement {
-    let who = match m.from {
-        Speaker::You => "You",
-        Speaker::Agent => "Agent",
-        Speaker::Notice => {
-            return div()
+    let bubble = || {
+        div()
+            .min_w_0()
+            .px(px(10.0))
+            .py(px(7.0))
+            .rounded_lg()
+            .border_1()
+            .text_size(px(CHAT_TEXT_PX))
+            .text_color(hx.tx0)
+    };
+    match bubble_side(m.from) {
+        Some(Side::Right) => div()
+            .flex()
+            .justify_end()
+            .child(
+                bubble()
+                    .max_w(gpui::relative(MINE_MAX_W))
+                    .bg(tint(hx.accent, 0.18))
+                    .border_color(tint(hx.accent, 0.4))
+                    .child(m.text.clone()),
+            )
+            .into_any_element(),
+        Some(Side::Left) => div()
+            .flex()
+            .pr(px(AGENT_INSET))
+            .child(
+                bubble()
+                    .flex_1()
+                    .bg(hx.bg2)
+                    .border_color(hx.border)
+                    .child(match markdown {
+                        Some(markdown) => chat_markdown(markdown, hx, cx).into_any_element(),
+                        None => div().child(m.text.clone()).into_any_element(),
+                    }),
+            )
+            .into_any_element(),
+        None => {
+            let color = match notice_tone(&m.text) {
+                Tone::Quiet => hx.tx2,
+                Tone::Warning => hx.amber,
+            };
+            div()
                 .flex()
                 .flex_wrap()
+                .justify_center()
                 .items_baseline()
                 .gap_2()
+                .px_2()
                 .text_xs()
-                .text_color(hx.tx1)
-                .child(format!("· {}", m.text))
+                .text_color(color)
+                .child(div().min_w_0().text_center().child(m.text.clone()))
                 .when(undo_link, |d| {
                     d.child(
                         div()
@@ -1072,21 +1438,114 @@ fn chat_message(
                             .child("Undo"),
                     )
                 })
-                .into_any_element();
+                .into_any_element()
         }
+    }
+}
+
+/// An agent's reply formatted: the factory record's look at the chat's
+/// size. A link opens only when it is a web page ([`link_opens`]).
+fn chat_markdown(
+    markdown: &Entity<markdown::Markdown>,
+    hx: &HarnessTheme,
+    cx: &App,
+) -> markdown::MarkdownElement {
+    let mut style = record_markdown_style(hx, cx);
+    style.base_text_style.font_size = px(CHAT_TEXT_PX).into();
+    style.base_text_style.color = hx.tx0.into();
+    markdown::MarkdownElement::new(markdown.clone(), style).on_url_click(|url, _, cx| {
+        if link_opens(&url) {
+            cx.open_url(&url);
+        }
+    })
+}
+
+/// While a turn runs: an agent-side bubble with a spinner and `text`.
+fn thinking_bubble(text: &str, hx: &HarnessTheme) -> AnyElement {
+    div()
+        .flex()
+        .pr(px(AGENT_INSET))
+        .child(
+            div()
+                .flex()
+                .items_center()
+                .gap_2()
+                .px(px(10.0))
+                .py(px(7.0))
+                .rounded_lg()
+                .border_1()
+                .border_color(hx.border)
+                .bg(hx.bg2)
+                .text_size(px(CHAT_TEXT_PX))
+                .text_color(hx.tx1)
+                .child(review_spinner(IconSize::Small))
+                .child(text.to_string()),
+        )
+        .into_any_element()
+}
+
+/// A proposed change (transcript entry `i`): what would change, the lock
+/// note when the lock put something back, and No / Yes, apply while it
+/// waits; once answered, how it went.
+fn proposal_card(
+    i: usize,
+    card: &ProposalCard,
+    hx: &HarnessTheme,
+    cx: &mut Context<HarnessWorkspace>,
+) -> AnyElement {
+    let waiting = card.state == CardState::Waiting;
+    let lines = card.summary.iter().map(|line| {
+        div()
+            .flex()
+            .gap_1p5()
+            .child(div().flex_none().text_color(hx.tx2).child("•"))
+            .child(div().flex_1().min_w_0().child(line.clone()))
+    });
+    let foot = match card.state.line() {
+        None => div()
+            .flex()
+            .justify_end()
+            .gap_2()
+            .pt_1()
+            .child(
+                fv_button(format!("workflows-chat-no-{i}"), "No", false, true, hx)
+                    .tooltip(tip("Drop this change; nothing is saved"))
+                    .on_click(cx.listener(|ws, _, window, cx| ws.workflow_chat_discard(window, cx))),
+            )
+            .child(
+                fv_button(format!("workflows-chat-yes-{i}"), "Yes, apply", true, true, hx)
+                    .tooltip(tip("Save this change to the workflow"))
+                    .on_click(cx.listener(|ws, _, window, cx| ws.workflow_chat_apply(window, cx))),
+            ),
+        Some(line) => div()
+            .pt_0p5()
+            .text_color(match card.state {
+                CardState::Failed(_) => hx.amber,
+                _ => hx.tx2,
+            })
+            .child(line.to_string()),
     };
     div()
         .flex()
         .flex_col()
-        .gap_0p5()
+        .gap_1()
+        .px(px(10.0))
+        .py(px(8.0))
+        .rounded_lg()
+        .border_1()
+        .border_color(if waiting { tint(hx.accent, 0.6) } else { hx.border })
+        .bg(hx.bg2)
+        .text_xs()
+        .text_color(hx.tx1)
         .child(
             div()
-                .text_xs()
                 .font_weight(gpui::FontWeight::SEMIBOLD)
-                .text_color(hx.tx2)
-                .child(who),
+                .text_color(hx.tx0)
+                .child(PROPOSED),
         )
-        .child(div().text_sm().text_color(hx.tx0).child(m.text.clone()))
+        .children(lines)
+        .when(card.locked, |d| d.child(div().text_color(hx.amber).child(LOCK_NOTICE)))
+        .child(foot)
         .into_any_element()
 }
 
@@ -1109,7 +1568,7 @@ mod tests {
     #[test]
     fn panel_state_for_builtin() {
         assert_eq!(
-            panel_state(EntryKind::Builtin, false, Permissions::Guarded),
+            panel_state(EntryKind::Builtin, false, false, Permissions::Guarded),
             PanelState::Disabled("Duplicate this workflow to change it by chat.")
         );
     }
@@ -1117,7 +1576,7 @@ mod tests {
     #[test]
     fn panel_state_when_dirty() {
         assert_eq!(
-            panel_state(EntryKind::Yours, true, Permissions::Unattended),
+            panel_state(EntryKind::Yours, true, false, Permissions::Unattended),
             PanelState::Disabled("Save or discard your changes to chat.")
         );
     }
@@ -1125,7 +1584,7 @@ mod tests {
     #[test]
     fn panel_state_unattended_shows_warning() {
         assert_eq!(
-            panel_state(EntryKind::Yours, false, Permissions::Unattended),
+            panel_state(EntryKind::Yours, false, false, Permissions::Unattended),
             PanelState::Ready {
                 warning: Some(
                     "This workflow is unattended: stage prompts the chat writes will run without asking."
@@ -1133,15 +1592,29 @@ mod tests {
             }
         );
         assert_eq!(
-            panel_state(EntryKind::Yours, false, Permissions::Guarded),
+            panel_state(EntryKind::Yours, false, false, Permissions::Guarded),
             PanelState::Ready { warning: None }
+        );
+    }
+
+    #[test]
+    fn panel_state_while_a_change_waits() {
+        for dirty in [false, true] {
+            assert_eq!(
+                panel_state(EntryKind::Yours, dirty, true, Permissions::Unattended),
+                PanelState::Disabled("Apply or discard the proposed change first.")
+            );
+        }
+        assert_eq!(
+            panel_state(EntryKind::Builtin, false, true, Permissions::Guarded),
+            PanelState::Disabled("Duplicate this workflow to change it by chat.")
         );
     }
 
     #[test]
     fn panel_state_hides_for_broken_and_replaced() {
         for kind in [EntryKind::Broken, EntryKind::Replaced] {
-            assert_eq!(panel_state(kind, false, Permissions::Guarded), PanelState::Hidden);
+            assert_eq!(panel_state(kind, false, true, Permissions::Guarded), PanelState::Hidden);
         }
     }
 
@@ -1238,6 +1711,249 @@ mod tests {
         assert_eq!(
             undo_failed(&SaveError::Invalid("x".into())),
             "Nothing was undone: the workflow cannot be saved (x)."
+        );
+    }
+
+    fn said(from: Speaker, text: &str) -> ChatItem {
+        ChatItem::Said {
+            message: ChatMessage {
+                from,
+                text: text.into(),
+            },
+            markdown: None,
+        }
+    }
+
+    fn request() -> TurnRequest {
+        TurnRequest {
+            origin: Origin::Folder(PathBuf::from("/nowhere/mine")),
+            before: before(),
+            cli: ReviewCli::Codex,
+            model: None,
+            project: None,
+            prompt: String::new(),
+            other_names: Vec::new(),
+            folder_name: None,
+        }
+    }
+
+    fn change(locked: bool) -> Proposal {
+        Proposal {
+            folder: before().folder,
+            locked,
+            summary: vec!["Changed ‘triage’: about".into()],
+        }
+    }
+
+    fn card(chat: &ChatState, i: usize) -> &ProposalCard {
+        match &chat.items[i] {
+            ChatItem::Proposal(card) => card,
+            ChatItem::Said { message, .. } => panic!("expected a card, got {message:?}"),
+        }
+    }
+
+    fn text(chat: &ChatState, i: usize) -> &str {
+        match &chat.items[i] {
+            ChatItem::Said { message, .. } => &message.text,
+            ChatItem::Proposal(_) => panic!("expected a message, got a card"),
+        }
+    }
+
+    /// A turn's request and reply, then its change proposed.
+    fn proposed(chat: &mut ChatState, locked: bool) -> usize {
+        chat.push(said(Speaker::You, "Describe triage."));
+        chat.push(said(Speaker::Agent, "**Done.**"));
+        chat.last_problems = vec!["old".into()];
+        chat.propose(request(), change(locked));
+        chat.items.len() - 1
+    }
+
+    #[test]
+    fn a_proposal_waits_under_its_card() {
+        let mut chat = ChatState::default();
+        let at = proposed(&mut chat, true);
+        assert_eq!(
+            card(&chat, at),
+            &ProposalCard {
+                summary: vec!["Changed ‘triage’: about".into()],
+                locked: true,
+                state: CardState::Waiting,
+            }
+        );
+        assert_eq!(chat.pending.as_ref().map(|p| p.card), Some(at));
+        assert!(chat.last_problems.is_empty());
+        // Clearing the chat drops it.
+        chat.clear_turns();
+        assert!(chat.pending.is_none());
+        assert!(chat.items.is_empty());
+    }
+
+    #[test]
+    fn yes_that_saves_offers_undo_on_its_saved_notice() {
+        let mut chat = ChatState::default();
+        let at = proposed(&mut chat, false);
+        let pending = chat.pending.take().unwrap();
+        assert_eq!(pending.card, at);
+        let saved = TurnOutcome::Saved {
+            before: pending.req.before,
+            saved_hash: 2,
+            locked: false,
+        };
+        assert!(chat.applied(pending.card, saved));
+        assert_eq!(card(&chat, at).state, CardState::Applied);
+        assert_eq!(card(&chat, at).state.line(), Some("Applied."));
+        let link = undo_link_at(&chat.undo, true).unwrap();
+        assert_eq!(link, at + 1);
+        assert_eq!(text(&chat, link), "Saved.");
+        assert_eq!(chat.items.len(), at + 2);
+
+        // A second applied change: Undo moves to its notice, past the card.
+        let next = proposed(&mut chat, false);
+        let pending = chat.pending.take().unwrap();
+        let mut b = before();
+        b.hash = 2;
+        let saved = TurnOutcome::Saved {
+            before: b,
+            saved_hash: 3,
+            locked: false,
+        };
+        assert!(chat.applied(pending.card, saved));
+        let link = undo_link_at(&chat.undo, true).unwrap();
+        assert_eq!(link, next + 1);
+        assert_eq!(text(&chat, link), "Saved.");
+        chat.undo.undone(2);
+        assert_eq!(undo_link_at(&chat.undo, true), Some(at + 1));
+
+        // Locked: the lock text is on the card only; Undo on "Saved.".
+        let mut chat = ChatState::default();
+        let at = proposed(&mut chat, true);
+        let pending = chat.pending.take().unwrap();
+        let saved = TurnOutcome::Saved {
+            before: pending.req.before,
+            saved_hash: 2,
+            locked: true,
+        };
+        assert!(chat.applied(pending.card, saved));
+        assert_eq!(undo_link_at(&chat.undo, true), Some(at + 1));
+        assert_eq!(text(&chat, at + 1), "Saved.");
+        assert_eq!(chat.items.len(), at + 2);
+        assert!(card(&chat, at).locked);
+    }
+
+    #[test]
+    fn yes_that_fails_says_why_on_its_card() {
+        for (outcome, line) in [
+            (
+                TurnOutcome::ChangedOnDisk,
+                "The workflow changed while the agent worked; ask again.",
+            ),
+            (TurnOutcome::Dirty, "Save or discard your changes to chat."),
+        ] {
+            let mut chat = ChatState::default();
+            let at = proposed(&mut chat, false);
+            let pending = chat.pending.take().unwrap();
+            assert!(!chat.applied(pending.card, outcome));
+            assert_eq!(card(&chat, at).state, CardState::Failed(line.into()));
+            assert_eq!(card(&chat, at).state.line(), Some(line));
+            assert!(chat.undo.is_empty());
+            assert_eq!(chat.items.len(), at + 1, "said once, on the card");
+        }
+        let mut chat = ChatState::default();
+        let at = proposed(&mut chat, false);
+        let pending = chat.pending.take().unwrap();
+        let failed = TurnOutcome::NotSaved {
+            problems: vec!["disk full".into()],
+        };
+        assert!(!chat.applied(pending.card, failed));
+        assert_eq!(card(&chat, at).state.line(), Some("Not saved: disk full"));
+        assert_eq!(chat.items.len(), at + 1, "said once, on the card");
+        assert_eq!(chat.last_problems, vec!["disk full"]);
+    }
+
+    #[test]
+    fn no_discards_the_change() {
+        let mut chat = ChatState::default();
+        assert!(!chat.discard_pending());
+        let at = proposed(&mut chat, false);
+        chat.last_problems = vec!["stale".into()];
+        assert!(chat.discard_pending());
+        assert!(chat.pending.is_none());
+        assert_eq!(card(&chat, at).state, CardState::Discarded);
+        assert_eq!(card(&chat, at).state.line(), Some("Discarded."));
+        assert!(chat.last_problems.is_empty());
+        assert!(chat.undo.is_empty());
+        assert_eq!(chat.items.len(), at + 1);
+        assert!(!chat.discard_pending());
+    }
+
+    #[test]
+    fn cards_are_not_sent_to_the_agent() {
+        let mut chat = ChatState::default();
+        proposed(&mut chat, true);
+        chat.notice(SAVED);
+        let sent = said_messages(&chat.items);
+        let texts: Vec<&str> = sent.iter().map(|m| m.text.as_str()).collect();
+        assert_eq!(texts, vec!["Describe triage.", "**Done.**", "Saved."]);
+        let prompt = build_prompt(&sent, &[], None, "Next.");
+        assert!(!prompt.contains("Proposed change"));
+        assert!(!prompt.contains("Changed ‘triage’"));
+        assert!(!prompt.contains("Saved."), "notices stay out");
+    }
+
+    #[test]
+    fn bubbles_sides() {
+        assert_eq!(bubble_side(Speaker::You), Some(Side::Right));
+        assert_eq!(bubble_side(Speaker::Agent), Some(Side::Left));
+        assert_eq!(bubble_side(Speaker::Notice), None);
+    }
+
+    #[test]
+    fn notice_tones() {
+        for quiet in ["Saved.", "No changes.", "Stopped.", "Undone."] {
+            assert_eq!(notice_tone(quiet), Tone::Quiet, "{quiet}");
+        }
+        for warning in [
+            LOCK_NOTICE,
+            DIRTY,
+            CHANGED_DURING_TURN,
+            CHANGED_SINCE,
+            "Not saved: no start",
+            "Could not find `codex` on PATH.",
+        ] {
+            assert_eq!(notice_tone(warning), Tone::Warning, "{warning}");
+        }
+    }
+
+    #[test]
+    fn notices_in_a_row_sit_close() {
+        let you = said(Speaker::You, "Hi.");
+        let agent = said(Speaker::Agent, "Hello.");
+        let notice = said(Speaker::Notice, "Saved.");
+        let card = ChatItem::Proposal(ProposalCard {
+            summary: Vec::new(),
+            locked: false,
+            state: CardState::Waiting,
+        });
+        assert_eq!(gap_before(None, &notice), 0.0);
+        assert_eq!(gap_before(Some(&notice), &notice), 4.0);
+        assert_eq!(gap_before(Some(&agent), &notice), 12.0);
+        assert_eq!(gap_before(Some(&notice), &you), 12.0);
+        assert_eq!(gap_before(Some(&card), &notice), 12.0);
+        assert_eq!(gap_before(Some(&you), &agent), 12.0);
+    }
+
+    #[test]
+    fn thinking_counts_the_seconds() {
+        assert_eq!(elapsed_text(0), "0s");
+        assert_eq!(elapsed_text(12), "12s");
+        assert_eq!(elapsed_text(59), "59s");
+        assert_eq!(elapsed_text(60), "1m 00s");
+        assert_eq!(elapsed_text(65), "1m 05s");
+        assert_eq!(elapsed_text(600), "10m 00s");
+        assert_eq!(thinking_text("Codex", 12), "Codex is thinking… · 12s");
+        assert_eq!(
+            thinking_text(ReviewCli::ClaudeCode.label(), 3),
+            "Claude Code is thinking… · 3s"
         );
     }
 
