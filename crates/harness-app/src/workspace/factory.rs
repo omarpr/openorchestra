@@ -8067,6 +8067,11 @@ impl HarnessWorkspace {
         };
         let cwd = live.cwd.clone();
         let attempts = live.run.attempts.len();
+        let task_id = live.run.task_id.clone();
+        // The push reads the worktree's HEAD: until it returns, the worktree
+        // stays this run's, and a chain's next item (or a Restack) waits
+        // ([`queued_waits_on_jobs`]), even should the run end meanwhile.
+        self.factory.worktree_jobs.begin(&task_id);
         let repo_root = self.factory_repo_root(run_id);
         let hardened = self.factory_hardened(run_id);
         let run_id = run_id.to_string();
@@ -8082,6 +8087,9 @@ impl HarnessWorkspace {
                 })
                 .await;
             view.update_in(cx, |ws, window, cx| {
+                // Returned, whatever became of the run.
+                ws.factory.worktree_jobs.end(&task_id);
+                cx.notify();
                 if let (true, Some(root)) = (result.is_ok(), &repo_root) {
                     ws.refresh_forge_repo(root);
                 }
@@ -15448,6 +15456,24 @@ esac"#;
         // An end with nothing in flight changes nothing.
         jobs.end("t1");
         assert!(!jobs.busy("t1"));
+    }
+
+    #[test]
+    fn a_push_in_flight_keeps_the_next_item_waiting() {
+        // Item 1 marked done while its push is out: item 2 is queued, but
+        // the push reads the worktree's HEAD, so item 2 waits until it
+        // returns.
+        let bp = Blueprint::builtin();
+        let (_, mut items) = split_chain(2);
+        let task = items[0].task_id.clone();
+        let mut jobs = WorktreeJobs::default();
+        jobs.begin(&task); // the push, as `push_and_open_pr` starts it
+        assert_eq!(items[0].mark_done(&bp, "2"), Step::Finish);
+        assert!(::factory::chain_advance(&mut items, "idea", 1, "3").is_some());
+        assert!(matches!(items[1].state, RunState::Queued { .. }));
+        assert!(queued_waits_on_jobs(&items[1], &bp, jobs.busy(&task)));
+        jobs.end(&task); // the push returned
+        assert!(!queued_waits_on_jobs(&items[1], &bp, jobs.busy(&task)));
     }
 
     #[test]
