@@ -156,13 +156,10 @@ mod tests {
 
     #[cfg(unix)]
     fn fake(script: &str) -> impl FnOnce(&Path, &RunControl) -> Result<Made, String> {
-        // Kept for the test process's life; the OS cleans the temp dir.
-        let dir = tempfile::tempdir().unwrap().keep();
-        let path = dir.join("agent.sh");
-        std::fs::write(&path, script).unwrap();
+        let script = script.to_string();
         move |cwd, _| {
             let mut command = Command::new("sh");
-            command.arg(&path).current_dir(cwd);
+            command.arg("-c").arg(script).current_dir(cwd);
             Ok((command, None))
         }
     }
