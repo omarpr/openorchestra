@@ -278,8 +278,19 @@ impl HarnessWorkspace {
                         ws.brief_pending.insert(tid.clone());
                     }
                     let command = resolved.command;
-                    let pane = ws.panes.get_mut(&key)?;
-                    let tab = pane.tabs.iter_mut().find(|t| t.id == tab_id)?;
+                    let tab = ws
+                        .panes
+                        .get_mut(&key)
+                        .and_then(|pane| pane.tabs.iter_mut().find(|t| t.id == tab_id))
+                        .filter(|tab| matches!(tab.content, TabContent::Terminal(_)));
+                    let Some(tab) = tab else {
+                        // Closed while its command resolved: nothing starts
+                        // on the brief here, so the next agent launched takes it.
+                        if let Some(tid) = &brief_task {
+                            ws.brief_pending.insert(tid.clone());
+                        }
+                        return None;
+                    };
                     let TabContent::Terminal(term_pane) = &tab.content else {
                         return None;
                     };
