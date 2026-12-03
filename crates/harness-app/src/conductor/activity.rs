@@ -80,13 +80,20 @@ pub fn classify_tool(name: &str) -> Doing {
 
 /// The current activity: the announced tool while its result hasn't landed in
 /// the transcript, otherwise whatever the transcript's newest step says.
+#[cfg(test)]
 pub fn current(
     tool: Option<&agent_runtime::ToolCall>,
     transcript: Option<&Path>,
 ) -> Option<Activity> {
     let tail = transcript.and_then(read_tail);
+    from_tail(tool, tail.as_deref())
+}
+
+/// [`current`] over a transcript's end already read (`None`: none, or it
+/// couldn't be read).
+pub fn from_tail(tool: Option<&agent_runtime::ToolCall>, tail: Option<&str>) -> Option<Activity> {
     if let Some(tool) = tool {
-        let finished = match (&tool.id, &tail) {
+        let finished = match (&tool.id, tail) {
             (Some(id), Some(tail)) => tail.contains(&format!("\"tool_use_id\":\"{id}\"")),
             _ => false,
         };
@@ -94,11 +101,12 @@ pub fn current(
             return Some(Activity::of_tool(&tool.name, &tool.input));
         }
     }
-    tail.as_deref().and_then(activity_from_tail)
+    tail.and_then(activity_from_tail)
 }
 
-/// The end of a transcript, starting at a line boundary.
-fn read_tail(path: &Path) -> Option<String> {
+/// The end of a transcript, starting at a line boundary. `None` when it
+/// can't be read.
+pub fn read_tail(path: &Path) -> Option<String> {
     let mut file = std::fs::File::open(path).ok()?;
     let len = file.metadata().ok()?.len();
     let start = len.saturating_sub(TAIL_BYTES);

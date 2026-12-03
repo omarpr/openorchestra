@@ -347,12 +347,16 @@ impl Conductor {
             if source.is_some() && self.activity_source.get(target) == source.as_ref() {
                 continue;
             }
+            let tail = t.session_file.as_deref().map(activity::read_tail);
+            // A transcript that couldn't be read this time isn't remembered as
+            // read: the next refresh tries it again, changed or not.
+            let unread = matches!(tail, Some(None));
             // Nothing readable yet (no transcript, or nothing in it this
             // build knows): a working Claude Code agent is thinking.
-            let a = activity::current(t.tool.as_ref(), t.session_file.as_deref())
+            let a = activity::from_tail(t.tool.as_ref(), tail.flatten().as_deref())
                 .unwrap_or_else(|| Activity::new(Doing::Thinking, "Thinking"));
             self.activity.insert(target.clone(), a);
-            match source {
+            match source.filter(|_| !unread) {
                 Some(source) => self.activity_source.insert(target.clone(), source),
                 None => self.activity_source.remove(target),
             };
@@ -897,6 +901,26 @@ mod tests {
         c.observe(&tab(1), AgentKind::ClaudeCode, AgentState::Waiting, WaitReason::PermissionPrompt, None, None, "(app)".into(), t0);
         assert_eq!(c.root_look_where(root, |_| true), Look::Waiting(WaitReason::PermissionPrompt));
         assert_eq!(c.root_look_where(root, |_| false), Look::Rest);
+    }
+
+    #[test]
+    fn a_transcript_that_cannot_be_read_is_tried_again() {
+        // A directory stats like a file but can't be read as one.
+        let dir = tempfile::tempdir().unwrap();
+        let t0 = Instant::now();
+        let target = AgentTarget::new(dir.path(), Some(6));
+        let mut c = Conductor::default();
+        c.observe(&target, AgentKind::ClaudeCode, AgentState::Running, WaitReason::None, Some(dir.path().to_path_buf()), None, "(app)".into(), t0);
+        c.refresh_activity(t0);
+        assert_eq!(c.look(&target), Look::Working(Some(Doing::Thinking)));
+        assert!(!c.activity_source.contains_key(&target));
+
+        // A readable one is remembered, so an unchanged one isn't read again.
+        let file = dir.path().join("t.jsonl");
+        std::fs::write(&file, "").unwrap();
+        c.observe(&target, AgentKind::ClaudeCode, AgentState::Running, WaitReason::None, Some(file), None, "(app)".into(), t0);
+        c.refresh_activity(t0);
+        assert!(c.activity_source.contains_key(&target));
     }
 
     #[test]
