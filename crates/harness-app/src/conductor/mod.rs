@@ -372,15 +372,19 @@ impl Conductor {
         self.activity.get(target).map(|a| a.text.as_str())
     }
 
-    /// The indicator for every agent under `root` that `keep` accepts, picked
-    /// the way [`Self::root_state_where`] picks the state: the most urgent
-    /// agent's, and among equals the one that reported last.
+    /// The indicator for every agent under `root` that `keep` accepts: one
+    /// that needs you first (an open question counts, though its hook says
+    /// "running"), then by state as [`Self::root_state_where`] ranks it, and
+    /// among equals the one that reported last.
     pub fn root_look_where(&self, root: &Path, keep: impl Fn(&AgentTarget) -> bool) -> Look {
         self.agents
             .iter()
             .filter(|(target, _)| target.root == root && keep(target))
-            .max_by_key(|(target, t)| (state_rank(t.state), t.signaled_at, target.tab_id))
-            .map_or(Look::Rest, |(target, t)| self.look_of(target, t))
+            .map(|(target, t)| (self.look_of(target, t), t, target))
+            .max_by_key(|(look, t, target)| {
+                (look.needs_you(), state_rank(t.state), t.signaled_at, target.tab_id)
+            })
+            .map_or(Look::Rest, |(look, _, _)| look)
     }
 
     fn look_of(&self, target: &AgentTarget, t: &Tracked) -> Look {
@@ -883,6 +887,13 @@ mod tests {
             c.root_look_where(root, |t| t.tab_id != Some(2)),
             Look::Working(Some(Doing::Searching))
         );
+        // An open question outranks a sibling that reported later but only
+        // works: both are "running" to their hooks.
+        run(&mut c, 1, "AskUserQuestion", t0 + Duration::from_secs(2));
+        run(&mut c, 2, "Edit", t0 + Duration::from_secs(3));
+        assert_eq!(c.root_look_where(root, |_| true), Look::Asking);
+        // Answered, it works on, then stops for a permission prompt.
+        run(&mut c, 1, "Read", t0 + Duration::from_secs(4));
         c.observe(&tab(1), AgentKind::ClaudeCode, AgentState::Waiting, WaitReason::PermissionPrompt, None, None, "(app)".into(), t0);
         assert_eq!(c.root_look_where(root, |_| true), Look::Waiting(WaitReason::PermissionPrompt));
         assert_eq!(c.root_look_where(root, |_| false), Look::Rest);
