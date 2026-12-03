@@ -47,6 +47,8 @@ fn agent_kind_serializes_as_the_documented_wire_strings() {
         (AgentKind::ClaudeCode, "claude-code"),
         (AgentKind::Kimi, "kimi"),
         (AgentKind::Grok, "grok"),
+        (AgentKind::Muse, "muse"),
+        (AgentKind::Antigravity, "antigravity"),
     ] {
         assert_eq!(serde_json::to_string(&kind).unwrap(), format!("\"{wire}\""));
         assert_eq!(

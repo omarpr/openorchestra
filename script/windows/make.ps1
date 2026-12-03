@@ -164,7 +164,7 @@ function Invoke-Doctor([switch] $Strict) {
 
     Write-Sec "Agents - needed to run agents in worktree terminals (else the terminal is a plain shell)"
     if (Test-Cmd node) { Write-Ok "node       $(& node --version)" } else { Write-Warn "node       winget install --id OpenJS.NodeJS.LTS" }
-    foreach ($agent in @("claude", "codex", "pi", "opencode", "grok")) {
+    foreach ($agent in @("claude", "codex", "pi", "opencode", "grok", "muse", "agy")) {
         $c = Get-Command $agent -ErrorAction SilentlyContinue
         if ($c) { Write-Ok "$($agent.PadRight(10)) $($c.Source)" }
     }

@@ -14,9 +14,15 @@ use crate::{AgentCommand, AgentKind};
 /// Env var pointing at the harness-owned context file (absolute path).
 pub const HARNESS_TASK_CONTEXT: &str = "HARNESS_TASK_CONTEXT";
 
+/// How [`task_context_prompt`] starts, so a continue can tell it apart.
+pub(crate) const TASK_CONTEXT_HEADER: &str = "OpenOrchestra task context (read and follow):";
+
+/// Antigravity's flag for a first prompt that keeps the session open.
+pub(crate) const ANTIGRAVITY_PROMPT_FLAG: &str = "-i";
+
 /// Build the user-facing prompt that forces the agent to load task context.
 pub fn task_context_prompt(contents: &str) -> String {
-    format!("OpenOrchestra task context (read and follow):\n\n{contents}")
+    format!("{TASK_CONTEXT_HEADER}\n\n{contents}")
 }
 
 /// Append task-context injection to a structured [`AgentCommand`].
@@ -64,6 +70,17 @@ pub fn apply_task_context(cmd: &mut AgentCommand, kind: &AgentKind, context_path
         AgentKind::Grok => {
             // `--rules` appends the text to Grok's system prompt.
             cmd.args.push("--rules".to_string());
+            cmd.args.push(prompt);
+        }
+        // No system-prompt flag in `agy` 1.5.23: the context opens the
+        // session as its first prompt (`-i` keeps it interactive).
+        AgentKind::Antigravity => {
+            cmd.args.push(ANTIGRAVITY_PROMPT_FLAG.to_string());
+            cmd.args.push(prompt);
+        }
+        // Muse 1.4.25 has no system-prompt flag either; its first prompt
+        // is positional (`muse [OPTIONS] [PROMPT]`).
+        AgentKind::Muse => {
             cmd.args.push(prompt);
         }
         // OpenCode has no dedicated append flag; Other covers cursor-agent etc.
@@ -247,6 +264,35 @@ mod tests {
             .args
             .windows(2)
             .any(|w| { w[0] == "--rules" && w[1].contains("Home (cwd): jam") }));
+    }
+
+    #[test]
+    fn antigravity_opens_on_the_context_as_an_interactive_prompt() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("agent-context.md");
+        fs::write(&path, "Home (cwd): jam\n").unwrap();
+        let mut cmd = empty_cmd();
+        let before = cmd.args.len();
+        apply_task_context(&mut cmd, &AgentKind::Antigravity, &path);
+        let added = &cmd.args[before..];
+        assert_eq!(added.len(), 2);
+        assert_eq!(added[0], "-i");
+        assert!(added[1].starts_with(TASK_CONTEXT_HEADER));
+        assert!(added[1].contains("Home (cwd): jam"));
+    }
+
+    #[test]
+    fn muse_opens_on_the_context_as_its_positional_prompt() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("agent-context.md");
+        fs::write(&path, "Home (cwd): jam\n").unwrap();
+        let mut cmd = empty_cmd();
+        let before = cmd.args.len();
+        apply_task_context(&mut cmd, &AgentKind::Muse, &path);
+        let added = &cmd.args[before..];
+        assert_eq!(added.len(), 1);
+        assert!(added[0].starts_with(TASK_CONTEXT_HEADER));
+        assert!(added[0].contains("Home (cwd): jam"));
     }
 
     #[test]

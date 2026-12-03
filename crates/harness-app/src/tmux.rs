@@ -463,12 +463,14 @@ pub fn orphan_tab_ids(worktree_key: &str, live: &[String], known: &[u64]) -> Vec
 /// build cannot name; such a session still reattaches, as a shell tab.
 pub fn agent_from_start_command(cmd: &str) -> Option<(AgentKind, &'static str)> {
     use AgentKind as K;
-    const PROGRAMS: [(&str, K); 6] = [
+    const PROGRAMS: [(&str, K); 8] = [
         ("claude", K::ClaudeCode),
         ("codex", K::Codex),
         ("opencode", K::OpenCode),
         ("kimi", K::Kimi),
         ("grok", K::Grok),
+        ("muse", K::Muse),
+        ("agy", K::Antigravity),
         ("pi", K::Pi),
     ];
     use crate::platform::{OS, Os};
@@ -1215,6 +1217,16 @@ mod tests {
         assert_eq!(
             agent_from_start_command(grok).map(|a| a.0),
             Some(AgentKind::Grok)
+        );
+        let muse = r#"/bin/zsh -lic "'/Users/u/.local/bin/muse' '-c' 'hooks={}'; exec \"\$SHELL\" -li""#;
+        assert_eq!(
+            agent_from_start_command(muse).map(|a| a.0),
+            Some(AgentKind::Muse)
+        );
+        let agy = r#"/bin/zsh -lic "'/Users/u/.local/bin/agy' '--mode' 'accept-edits'; exec \"\$SHELL\" -li""#;
+        assert_eq!(
+            agent_from_start_command(agy).map(|a| a.0),
+            Some(AgentKind::Antigravity)
         );
         assert_eq!(agent_from_start_command(""), None);
         // A path that merely contains a program name is not that program.

@@ -37,6 +37,10 @@ pub enum AgentKind {
     ClaudeCode,
     Kimi,
     Grok,
+    /// Meta's Muse Code (`muse`).
+    Muse,
+    /// Google's Antigravity CLI (`agy`).
+    Antigravity,
     /// An agent this build does not know about. Round-trips unchanged.
     Other(String),
 }
@@ -50,12 +54,14 @@ impl AgentKind {
             AgentKind::ClaudeCode => "claude-code",
             AgentKind::Kimi => "kimi",
             AgentKind::Grok => "grok",
+            AgentKind::Muse => "muse",
+            AgentKind::Antigravity => "antigravity",
             AgentKind::Other(s) => s,
         }
     }
 
     /// Every kind this build knows how to drive, in sidebar order.
-    pub fn known() -> [AgentKind; 6] {
+    pub fn known() -> [AgentKind; 8] {
         [
             AgentKind::Pi,
             AgentKind::OpenCode,
@@ -63,6 +69,8 @@ impl AgentKind {
             AgentKind::ClaudeCode,
             AgentKind::Kimi,
             AgentKind::Grok,
+            AgentKind::Muse,
+            AgentKind::Antigravity,
         ]
     }
 }
@@ -76,6 +84,8 @@ impl From<&str> for AgentKind {
             "claude-code" => AgentKind::ClaudeCode,
             "kimi" => AgentKind::Kimi,
             "grok" => AgentKind::Grok,
+            "muse" => AgentKind::Muse,
+            "antigravity" => AgentKind::Antigravity,
             other => AgentKind::Other(other.to_string()),
         }
     }

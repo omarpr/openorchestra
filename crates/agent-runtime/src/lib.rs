@@ -18,18 +18,21 @@
 //! UI-free like `worktrees` / `forge` / `status-watch`, so the same layer can
 //! drive batch evals with no window.
 
+mod antigravity;
 mod bus;
 mod claude_code;
 mod codex;
 mod configurable;
 mod grok;
 mod kimi;
+mod muse;
 mod opencode;
 mod pi;
 pub mod sse;
 mod status_file;
 mod task_context;
 
+pub use antigravity::AntigravityRuntime;
 pub use bus::Bus;
 pub use claude_code::ClaudeCodeRuntime;
 pub use codex::CodexRuntime;
@@ -39,6 +42,7 @@ pub use configurable::{
 };
 pub use grok::GrokRuntime;
 pub use kimi::KimiRuntime;
+pub use muse::MuseRuntime;
 pub use opencode::OpenCodeRuntime;
 pub use pi::PiRuntime;
 pub use status_file::StatusFileSource;
@@ -152,6 +156,7 @@ pub fn fidelity_for(kind: &AgentKind) -> WaitFidelity {
         AgentKind::OpenCode => WaitFidelity::Exact,
         AgentKind::Codex => WaitFidelity::BestEffort,
         AgentKind::ClaudeCode | AgentKind::Grok => WaitFidelity::Exact,
+        AgentKind::Muse | AgentKind::Antigravity => WaitFidelity::BestEffort,
         AgentKind::Kimi | AgentKind::Other(_) => WaitFidelity::TerminalOnly,
     }
 }
@@ -238,6 +243,8 @@ pub fn default_invocation(kind: &AgentKind) -> (&str, &'static [&'static str]) {
         AgentKind::Codex => (codex::PROGRAM, codex::DEFAULT_ARGS),
         AgentKind::Kimi => (kimi::PROGRAM, kimi::DEFAULT_ARGS),
         AgentKind::Grok => (grok::PROGRAM, grok::DEFAULT_ARGS),
+        AgentKind::Muse => (muse::PROGRAM, muse::DEFAULT_ARGS),
+        AgentKind::Antigravity => (antigravity::PROGRAM, antigravity::DEFAULT_ARGS),
         other => (other.as_str(), &[]),
     }
 }
@@ -256,6 +263,8 @@ pub fn unattended_args(kind: &AgentKind) -> Option<Vec<String>> {
         AgentKind::Codex => codex::UNATTENDED_ARGS,
         AgentKind::Kimi => kimi::UNATTENDED_ARGS,
         AgentKind::Grok => grok::UNATTENDED_ARGS,
+        AgentKind::Muse => muse::UNATTENDED_ARGS,
+        AgentKind::Antigravity => antigravity::UNATTENDED_ARGS,
         AgentKind::Other(_) => None,
     }?;
     Some(args.iter().map(|s| s.to_string()).collect())
@@ -282,8 +291,15 @@ pub fn unattended_git_args(kind: &AgentKind, git_dir: &Path, common_dir: &Path) 
 /// - pi `--continue`: "most recent session for the current directory".
 /// - Grok `--continue`: "most recent session for the current working directory".
 /// - Codex `resume --last`: `resume` filters by cwd unless `--all` is given.
+/// - Muse `resume --last`: "the most recent session in this workspace".
+/// - Antigravity `--continue`: its conversations are scoped to the folder it
+///   was launched in.
 /// - OpenCode `--continue` is "the last session" of a *project*, which sibling
 ///   worktrees of one repo can share, so it is not used.
+///
+/// Muse and Antigravity take the task context as their opening prompt (they
+/// have no system-prompt flag), which a continue would send again as a new
+/// turn, so it is dropped: the conversation being continued already has it.
 pub fn continue_args(kind: &AgentKind, args: &[String]) -> Option<Vec<String>> {
     let owned = |xs: &[&str]| xs.iter().map(|s| s.to_string()).collect::<Vec<_>>();
     match kind {
@@ -297,8 +313,40 @@ pub fn continue_args(kind: &AgentKind, args: &[String]) -> Option<Vec<String>> {
             out.extend(args.iter().cloned());
             Some(out)
         }
+        AgentKind::Muse => {
+            let mut out = owned(&["resume", "--last"]);
+            out.extend(without_task_context(kind, args));
+            Some(out)
+        }
+        AgentKind::Antigravity => {
+            let mut out = without_task_context(kind, args);
+            out.push("--continue".into());
+            Some(out)
+        }
         _ => None,
     }
+}
+
+/// `args` without the opening prompt [`apply_task_context`] gave `kind`:
+/// Muse's positional prompt, Antigravity's `-i <prompt>`.
+fn without_task_context(kind: &AgentKind, args: &[String]) -> Vec<String> {
+    let is_context = |a: &String| a.starts_with(task_context::TASK_CONTEXT_HEADER);
+    let mut out = Vec::with_capacity(args.len());
+    let mut i = 0;
+    while i < args.len() {
+        let flag_then_context = *kind == AgentKind::Antigravity
+            && args[i] == task_context::ANTIGRAVITY_PROMPT_FLAG
+            && args.get(i + 1).is_some_and(is_context);
+        if flag_then_context {
+            i += 2;
+            continue;
+        }
+        if !(*kind == AgentKind::Muse && is_context(&args[i])) {
+            out.push(args[i].clone());
+        }
+        i += 1;
+    }
+    out
 }
 
 /// Whether `dir` has a saved conversation for [`continue_args`] to pick up.
@@ -476,6 +524,8 @@ pub fn runtime_for_with_signal(
         AgentKind::Codex => Box::new(CodexRuntime::new(state_dir)),
         AgentKind::Kimi => Box::new(KimiRuntime),
         AgentKind::Grok => Box::new(GrokRuntime::new(state_dir)),
+        AgentKind::Muse => Box::new(MuseRuntime::new(state_dir)),
+        AgentKind::Antigravity => Box::new(AntigravityRuntime::new(state_dir)),
         other => match signal {
             Some(profile) => Box::new(ConfigurableRuntime::new(other.clone(), state_dir, profile)),
             None => Box::new(TerminalOnlyRuntime::new(other.clone())),

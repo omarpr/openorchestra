@@ -72,7 +72,8 @@ impl Check {
 /// `pi` is still one of them — it is what the native chat pane speaks — but it
 /// no longer leads, because nothing here needs *pi* specifically and a screen
 /// that names one vendor reads as a requirement rather than an example.
-pub(crate) const AGENTS: [&str; 6] = ["claude", "codex", "opencode", "kimi", "grok", "pi"];
+pub(crate) const AGENTS: [&str; 8] =
+    ["claude", "codex", "opencode", "kimi", "grok", "muse", "agy", "pi"];
 
 /// Probe every tool. `lookup` returns the version string for a binary on PATH,
 /// or `None` when it is absent.
@@ -199,8 +200,8 @@ pub fn probe_all(
             name: "an agent CLI",
             severity: Severity::Recommended,
             found: agent_found,
-            cost: "agent tabs fall back to a plain shell — Claude Code, Codex, OpenCode, Kimi \
-                   or Grok, any one of them is enough",
+            cost: "agent tabs fall back to a plain shell — Claude Code, Codex, OpenCode, Kimi, \
+                   Grok, Muse Code or Antigravity, any one of them is enough",
             fix: Fix::Advice("install any one of them from the Agents tab"),
             version_flag: "--version",
         },

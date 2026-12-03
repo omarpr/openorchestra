@@ -12,6 +12,10 @@ Unreleased is empty.
 
 ## Unreleased
 
+### Added
+
+- Muse Code (Meta's `muse`) and Google Antigravity (`agy`) run as agents: in agent tabs and as a task's agent, with their logos, install commands in the Agents tab, and on the phone remote. A restart after the agent went missing continues its last conversation in that folder. The sidebar shows when each one is working and what it's doing, and Muse when it is waiting for your approval; Antigravity has no such signal. Muse's status hooks ride on its launch line and write nothing into your project; Antigravity's go in `.agents/hooks.json`, which is excluded from git locally and left alone when your repo tracks it. Like Grok and Kimi, they don't run factory stages, task briefs or reviews yet.
+
 ## 1.8.1 - 2026-12-03
 
 ### Added

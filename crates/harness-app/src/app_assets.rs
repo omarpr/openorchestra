@@ -52,6 +52,14 @@ const OWN: &[(&str, &[u8])] = &[
         include_bytes!("../icons/agents/grok.svg"),
     ),
     (
+        "icons/oo/agents/muse.svg",
+        include_bytes!("../icons/agents/muse.svg"),
+    ),
+    (
+        "icons/oo/agents/antigravity.svg",
+        include_bytes!("../icons/agents/antigravity.svg"),
+    ),
+    (
         "icons/oo/agents/kimi.svg",
         include_bytes!("../icons/agents/kimi.svg"),
     ),

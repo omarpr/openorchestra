@@ -436,6 +436,9 @@ impl HarnessWorkspace {
             tasks_root: self.data_dir.join("tasks"),
             override_cmd,
             continue_next_agent: self.continue_next_agent,
+            session: self
+                .has_tmux
+                .then(|| crate::tmux::session_name(&r.key, tab_id)),
         }
     }
 }
@@ -661,6 +664,9 @@ pub(crate) struct AgentLaunchPrep {
     tasks_root: PathBuf,
     override_cmd: Option<String>,
     continue_next_agent: bool,
+    /// The tab's tmux session, when it has one: an agent whose hooks don't
+    /// inherit the pane's env (Muse) is told it on its command line.
+    session: Option<String>,
 }
 
 impl AgentLaunchPrep {
@@ -724,13 +730,17 @@ impl AgentLaunchPrep {
             crate::platform::refresh_path();
             runtime_cmd = self.runtime.command(&self.path);
         }
-        let tab_env = [
+        let mut tab_env = vec![
             ("HARNESS_AGENT_TAB_ID".to_string(), self.tab_id.to_string()),
             (
                 "HARNESS_AGENT_WORKTREE".to_string(),
                 self.path.to_string_lossy().into_owned(),
             ),
         ];
+        // The same value the terminal gives the tmux session.
+        if let Some(session) = &self.session {
+            tab_env.push(("HARNESS_REMOTE_SESSION".to_string(), session.clone()));
+        }
         if let Some(cmd) = runtime_cmd.as_mut() {
             cmd.env.extend(tab_env.clone());
         }
@@ -769,7 +779,7 @@ impl AgentLaunchPrep {
         let runtime_env = runtime_cmd
             .as_ref()
             .map(|c| c.env.clone())
-            .unwrap_or_else(|| Vec::from(tab_env));
+            .unwrap_or(tab_env);
 
         let context_path = self.task.as_ref().and_then(|task| {
             worktrees::ensure_task_agent_context(task, &self.tasks_root)
@@ -956,6 +966,7 @@ mod launch_prep_tests {
             tasks_root: PathBuf::from("/tmp"),
             override_cmd: None,
             continue_next_agent: false,
+            session: None,
         }
     }
 
@@ -1015,6 +1026,7 @@ mod launch_prep_tests {
             tasks_root: PathBuf::from("/tmp"),
             override_cmd: None,
             continue_next_agent: true,
+            session: None,
         }
     }
 
@@ -1037,7 +1049,24 @@ mod launch_prep_tests {
             tasks_root: PathBuf::from("/tmp"),
             override_cmd: None,
             continue_next_agent: false,
+            session: None,
         }
+    }
+
+    // Muse runs its hooks with a cleared environment, so its adapter puts
+    // the tmux session on the hook's command line: the launch env carries it.
+    #[test]
+    fn a_tmux_tab_hands_its_session_to_the_launch() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut prep = claude_in(dir.path());
+        prep.session = Some("harness_wt_6".into());
+        let cmd = prep.resolve(None).command.expect("installed");
+        assert!(cmd
+            .env
+            .iter()
+            .any(|(k, v)| k == "HARNESS_REMOTE_SESSION" && v == "harness_wt_6"));
+        let cmd = claude_in(dir.path()).resolve(None).command.expect("installed");
+        assert!(!cmd.env.iter().any(|(k, _)| k == "HARNESS_REMOTE_SESSION"));
     }
 
     fn unattended_turn(flags: &[&str], home: &Path) -> FirstTurn {
@@ -1442,6 +1471,7 @@ mod launch_prep_tests {
             tasks_root: tasks_root.path().to_path_buf(),
             override_cmd: None,
             continue_next_agent,
+            session: None,
         };
         let staged = prep(false)
             .resolve(Some(stage_turn(&["-c", "model=\"m\""])))
@@ -1523,6 +1553,8 @@ mod launch_prep_tests {
             AgentKind::OpenCode,
             AgentKind::Kimi,
             AgentKind::Grok,
+            AgentKind::Muse,
+            AgentKind::Antigravity,
             AgentKind::Other("cursor".into()),
         ] {
             assert!(!takes_first_prompt(&kind), "{kind}");

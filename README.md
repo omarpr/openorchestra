@@ -87,8 +87,8 @@ worktrees and agents.
   Multi-repository tasks can run a specialist in each repo and a coordinator
   that delegates over a local A2A broker. Setup and teardown hooks can prepare
   or clean up worktrees.
-- **Agent and shell tabs.** Run OpenCode, Claude Code, Codex, pi, Kimi, Grok, or
-  a custom CLI. tmux keeps sessions running when you quit and lets you reattach
+- **Agent and shell tabs.** Run OpenCode, Claude Code, Codex, pi, Kimi, Grok,
+  Muse Code, Google Antigravity, or a custom CLI. tmux keeps sessions running when you quit and lets you reattach
   when you reopen the app. The sidebar tracks agent activity, Git changes, pull
   requests, and CI. Native notifications take you back to agents that need input.
 - **Embedded Zed editor.** Open the editor with `⌘E`. Browse files, quick-open

@@ -1,9 +1,11 @@
 import { SquareTerminal } from "lucide-react";
+import antigravity from "@/assets/agents/antigravity.svg?url";
 import claudecode from "@/assets/agents/claudecode.svg?url";
 import codex from "@/assets/agents/codex.svg?url";
 import cursor from "@/assets/agents/cursor.svg?url";
 import grok from "@/assets/agents/grok.svg?url";
 import kimi from "@/assets/agents/kimi.svg?url";
+import muse from "@/assets/agents/muse.svg?url";
 import opencode from "@/assets/agents/opencode.svg?url";
 import pi from "@/assets/agents/pi.svg?url";
 
@@ -12,6 +14,8 @@ const ICONS: Record<string, { src: string; color: string; maskSize?: string }> =
   codex: { src: codex, color: "#10a37f" },
   grok: { src: grok, color: "#e6e6e6" },
   kimi: { src: kimi, color: "#4f9cf9" },
+  muse: { src: muse, color: "#0082fb" },
+  antigravity: { src: antigravity, color: "#4285f4" },
   opencode: { src: opencode, color: "#3fb950", maskSize: "1.125rem" },
   pi: { src: pi, color: "#8b7cf6", maskSize: "1rem" },
   cursor: { src: cursor, color: "#9aa3af" },

@@ -15,9 +15,9 @@ static CODEX_ENV_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
 
 use agent_runtime::sse::SseStream;
 use agent_runtime::{
-    AgentKind, AgentRuntime, AgentSignal, AgentState, ClaudeCodeRuntime, CodexRuntime,
-    ConfigurableRuntime, GrokRuntime, HookInstall, KimiRuntime, OpenCodeRuntime, SignalKind,
-    SignalProfile, WaitFidelity, WaitReason,
+    AgentCommand, AgentKind, AgentRuntime, AgentSignal, AgentState, AntigravityRuntime,
+    ClaudeCodeRuntime, CodexRuntime, ConfigurableRuntime, GrokRuntime, HookInstall, KimiRuntime,
+    MuseRuntime, OpenCodeRuntime, SignalKind, SignalProfile, WaitFidelity, WaitReason,
 };
 
 const RECV: Duration = Duration::from_secs(10);
@@ -1219,10 +1219,14 @@ fn shims_are_syntactically_valid_javascript() {
         .unwrap();
     GrokRuntime::new(state.path()).on_spawn(wt.path()).unwrap();
     CodexRuntime::new(state.path()).on_spawn(wt.path()).unwrap();
+    MuseRuntime::new(state.path()).on_spawn(wt.path()).unwrap();
+    AntigravityRuntime::new(state.path()).on_spawn(wt.path()).unwrap();
 
     for shim in [
         ClaudeCodeRuntime::new(state.path()).shim_path(),
         GrokRuntime::new(state.path()).shim_path(),
+        MuseRuntime::new(state.path()).shim_path(),
+        AntigravityRuntime::new(state.path()).shim_path(),
         CodexRuntime::new(state.path()).shim_path(),
         agent_runtime::harness_status_shim_path(state.path()),
         Path::new(env!("CARGO_MANIFEST_DIR")).join("shims/opencode-status.mjs"),
@@ -1784,4 +1788,477 @@ fn claude_idle_reminder_is_idle_but_permission_prompt_waits() {
 /// the agents run hooks through Git Bash (`agent_runtime::node_command`).
 fn hook_spelling(path: &std::path::Path) -> String {
     os_compat::Os::CURRENT.shell_path(path)
+}
+
+// ---- Muse Code -------------------------------------------------------------
+
+/// A Muse launch as the app hands it over: the tab env already set.
+fn muse_launch(program: &str) -> AgentCommand {
+    AgentCommand {
+        program: PathBuf::from(program),
+        args: vec!["resume".into(), "--last".into()],
+        env: vec![
+            ("HARNESS_AGENT_TAB_ID".into(), "41".into()),
+            ("HARNESS_AGENT_WORKTREE".into(), "/w/it's here".into()),
+            ("HARNESS_REMOTE_SESSION".into(), "harness_wt_41".into()),
+        ],
+        label: "muse".into(),
+    }
+}
+
+/// The `hooks=` overlay a prepared launch carries, parsed.
+fn muse_overlay(cmd: &AgentCommand) -> Option<serde_json::Value> {
+    let i = cmd.args.iter().position(|a| a == "-c")?;
+    let value = cmd.args.get(i + 1)?.strip_prefix("hooks=")?;
+    serde_json::from_str(value).ok()
+}
+
+#[test]
+fn muse_reports_through_the_status_file_and_writes_nothing_in_the_checkout() {
+    let state = tempfile::tempdir().unwrap();
+    let wt = tempfile::tempdir().unwrap();
+    let rt = MuseRuntime::new(state.path());
+    assert_eq!(rt.kind(), AgentKind::Muse);
+    assert_eq!(rt.signal_kind(), SignalKind::StatusFile);
+    assert_eq!(rt.fidelity(), WaitFidelity::BestEffort);
+    rt.on_spawn(wt.path()).unwrap();
+    assert!(rt.shim_path().exists());
+    assert!(state.path().join("shims/claude-code-status.mjs").exists());
+    assert!(state.path().join("shims/remote-tab.mjs").exists());
+    assert_eq!(
+        std::fs::read_dir(wt.path()).unwrap().count(),
+        0,
+        "Muse's hooks go on the launch line, not into the checkout"
+    );
+}
+
+#[test]
+fn muse_launch_carries_its_hooks_with_the_tab_in_the_command() {
+    let state = tempfile::tempdir().unwrap();
+    let rt = MuseRuntime::new(state.path());
+    rt.on_spawn(Path::new("/unused")).unwrap();
+    let cmd = rt.prepare_launch_with(muse_launch("/bin/muse"), None);
+    // In front, so `resume --last` and a later `-- <prompt>` keep their places.
+    assert_eq!(cmd.args[0], "-c");
+    assert_eq!(&cmd.args[2..], ["resume", "--last"]);
+    let hooks = muse_overlay(&cmd).expect("a hooks overlay");
+    for event in ["UserPromptSubmit", "PreToolUse", "PostToolUse", "PermissionRequest", "Stop"] {
+        let entries = hooks[event].as_array().unwrap();
+        assert_eq!(entries.len(), 1, "{event}");
+        let command = entries[0]["hooks"][0]["command"].as_str().unwrap();
+        assert!(command.contains(&hook_spelling(&rt.shim_path())), "{command}");
+        assert!(command.contains("--tab") && command.contains("41"), "{command}");
+        assert!(command.contains("--session") && command.contains("harness_wt_41"));
+        if cfg!(unix) {
+            assert!(command.contains(r"--worktree '/w/it'\''s here'"), "{command}");
+        }
+    }
+    assert!(hooks.get("Notification").is_none(), "Notification would pin waiting");
+}
+
+#[test]
+fn muse_launch_keeps_the_users_own_hooks() {
+    let state = tempfile::tempdir().unwrap();
+    let rt = MuseRuntime::new(state.path());
+    rt.on_spawn(Path::new("/unused")).unwrap();
+    let cfg = tempfile::tempdir().unwrap();
+    let settings = cfg.path().join("settings.json");
+    std::fs::write(
+        &settings,
+        r#"{"schema_version":1,"hooks":{"Stop":[{"hooks":[{"type":"command","command":"say done"}]}],"SessionEnd":[{"hooks":[{"type":"command","command":"bye"}]}]}}"#,
+    )
+    .unwrap();
+    let hooks = muse_overlay(&rt.prepare_launch_with(muse_launch("/bin/muse"), Some(&settings)))
+        .expect("a hooks overlay");
+    let stop = hooks["Stop"].as_array().unwrap();
+    assert_eq!(stop.len(), 2);
+    assert_eq!(stop[0]["hooks"][0]["command"], "say done", "theirs first, unchanged");
+    assert_eq!(hooks["SessionEnd"][0]["hooks"][0]["command"], "bye");
+}
+
+#[test]
+fn muse_launch_goes_without_hooks_rather_than_drop_the_users() {
+    let state = tempfile::tempdir().unwrap();
+    let rt = MuseRuntime::new(state.path());
+    rt.on_spawn(Path::new("/unused")).unwrap();
+    let cfg = tempfile::tempdir().unwrap();
+    let settings = cfg.path().join("settings.json");
+    for broken in ["{not json", r#"{"hooks":"oops"}"#] {
+        std::fs::write(&settings, broken).unwrap();
+        let cmd = rt.prepare_launch_with(muse_launch("/bin/muse"), Some(&settings));
+        assert_eq!(cmd.args, ["resume", "--last"], "{broken}");
+    }
+    // Missing settings are fine: nothing of theirs to keep.
+    let cmd = rt.prepare_launch_with(muse_launch("/bin/muse"), Some(&cfg.path().join("none.json")));
+    assert!(muse_overlay(&cmd).is_some());
+}
+
+#[test]
+fn muse_hooks_go_only_on_its_own_launch_from_an_app_tab() {
+    let state = tempfile::tempdir().unwrap();
+    let rt = MuseRuntime::new(state.path());
+    rt.on_spawn(Path::new("/unused")).unwrap();
+    // A user's override line runs through their shell, which takes no `-c`.
+    let cmd = rt.prepare_launch_with(muse_launch("/bin/zsh"), None);
+    assert_eq!(cmd.args, ["resume", "--last"]);
+    // Without the tab env there is no tab to report for.
+    let mut bare = muse_launch("/bin/muse");
+    bare.env.clear();
+    assert_eq!(rt.prepare_launch_with(bare, None).args, ["resume", "--last"]);
+}
+
+/// Run a status shim as its agent would: `payload` on stdin, `args` after
+/// it, no inherited HARNESS_* or tmux env (a suite run inside an app tab
+/// would otherwise report into that tab), plus `env`.
+fn run_shim(
+    shim: &Path,
+    args: &[&str],
+    env: &[(&str, &Path)],
+    cwd: &Path,
+    payload: serde_json::Value,
+) -> Option<()> {
+    let mut cmd = std::process::Command::new("node");
+    cmd.arg(shim)
+        .args(args)
+        .current_dir(cwd)
+        .env_remove("HARNESS_MANAGED")
+        .env_remove("HARNESS_AGENT_TAB_ID")
+        .env_remove("HARNESS_AGENT_WORKTREE")
+        .env_remove("HARNESS_REMOTE_SESSION")
+        .env_remove("TMUX")
+        .env_remove("TMUX_PANE")
+        .env_remove("CLAUDE_PROJECT_DIR")
+        .stdin(std::process::Stdio::piped());
+    for (k, v) in env {
+        cmd.env(k, v);
+    }
+    let mut child = cmd.spawn().ok()?;
+    child
+        .stdin
+        .take()?
+        .write_all(payload.to_string().as_bytes())
+        .ok()?;
+    assert!(child.wait().ok()?.success(), "a status shim must exit 0");
+    Some(())
+}
+
+fn read_status(dir: &Path) -> Option<serde_json::Value> {
+    serde_json::from_str(&std::fs::read_to_string(dir.join(".harness/status.json")).ok()?).ok()
+}
+
+#[test]
+fn muse_shim_reports_for_the_tab_named_in_its_arguments() {
+    let shim = Path::new(env!("CARGO_MANIFEST_DIR")).join("shims/muse-status.mjs");
+    let wt = tempfile::tempdir().unwrap();
+    let elsewhere = tempfile::tempdir().unwrap();
+    let wt_arg = wt.path().to_str().unwrap();
+    let run = |payload: serde_json::Value, args: &[&str]| {
+        run_shim(&shim, args, &[], elsewhere.path(), payload)
+    };
+    let ours = ["--tab", "7", "--worktree", wt_arg];
+    // Payloads as Muse 1.4.25 sends them.
+    if run(
+        serde_json::json!({"hook_event_name":"UserPromptSubmit","prompt":"hi","session_id":"s1","cwd":wt_arg}),
+        &ours,
+    )
+    .is_none()
+    {
+        eprintln!("node not installed — skipping muse shim check");
+        return;
+    }
+    let status = read_status(wt.path()).expect("status in the payload's folder");
+    assert_eq!(status["agent"], "muse");
+    assert_eq!(status["state"], "running");
+    assert_eq!(status["tabId"], 7);
+    assert!(wt.path().join(".harness/status-tab-7.json").exists());
+    assert!(!elsewhere.path().join(".harness").exists());
+
+    run(
+        serde_json::json!({"hook_event_name":"PreToolUse","tool_name":"edit_file","tool_use_id":"t1","tool_input":{"path":"src/main.rs","old_string":"x"},"cwd":wt_arg}),
+        &ours,
+    );
+    let status = read_status(wt.path()).unwrap();
+    assert_eq!(status["state"], "running");
+    assert_eq!(status["tool"]["name"], "Edit");
+    assert_eq!(status["tool"]["id"], "t1");
+    assert_eq!(status["tool"]["input"]["file_path"], "src/main.rs");
+    assert!(status["tool"]["input"].get("old_string").is_none());
+
+    run(serde_json::json!({"hook_event_name":"PermissionRequest","cwd":wt_arg}), &ours);
+    assert_eq!(read_status(wt.path()).unwrap()["state"], "waiting");
+    run(serde_json::json!({"hook_event_name":"PostToolUse","cwd":wt_arg}), &ours);
+    let status = read_status(wt.path()).unwrap();
+    assert_eq!(status["state"], "running");
+    assert!(status["tool"].is_null());
+    run(
+        serde_json::json!({"hook_event_name":"Stop","stop_hook_active":false,"cwd":wt_arg}),
+        &ours,
+    );
+    assert_eq!(read_status(wt.path()).unwrap()["state"], "idle");
+
+    // No `--tab`: not a launch of ours.
+    let other = tempfile::tempdir().unwrap();
+    let other_arg = other.path().to_str().unwrap();
+    run(serde_json::json!({"hook_event_name":"UserPromptSubmit","cwd":other_arg}), &[]);
+    assert!(read_status(other.path()).is_none());
+}
+
+#[test]
+fn muse_shim_names_its_tools_the_way_the_conductor_reads_them() {
+    let shim = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("shims/muse-status.mjs");
+    let check = std::process::Command::new("node")
+        .arg("--input-type=module")
+        .arg("-e")
+        .arg(
+            r#"import { pathToFileURL } from "node:url";
+const { toolFrom, parseArgs } = await import(pathToFileURL(process.env.SHIM).href);
+const pre = (tool_name, tool_input) => toolFrom({ hook_event_name: "PreToolUse", tool_name, tool_input });
+const cases = [
+  [pre("read_file", { path: "a.rs" }), { name: "Read", input: { file_path: "a.rs" } }],
+  [pre("bash", { command: "cargo test" }), { name: "Bash", input: { command: "cargo test" } }],
+  [pre("search", { query: "fn main" }), { name: "Grep", input: { pattern: "fn main" } }],
+  [pre("subagent_spawn", {}), { name: "Task", input: {} }],
+  [pre("mystery", { a: 1 }), { name: "mystery", input: {} }],
+];
+for (const [got, want] of cases) {
+  if (got.name !== want.name || JSON.stringify(got.input) !== JSON.stringify(want.input)) {
+    console.error(JSON.stringify(got), "!=", JSON.stringify(want));
+    process.exit(1);
+  }
+}
+if (toolFrom({ hook_event_name: "Stop", tool_name: "bash" }) !== null) process.exit(2);
+const a = parseArgs(["--tab", "3", "--worktree", "/w", "--session", "harness_x_3", "--other"]);
+if (a.tab !== "3" || a.worktree !== "/w" || a.session !== "harness_x_3") process.exit(3);"#,
+        )
+        .env("SHIM", &shim)
+        .env_remove("HARNESS_AGENT_TAB_ID")
+        .env_remove("HARNESS_AGENT_WORKTREE")
+        .env_remove("HARNESS_REMOTE_SESSION")
+        .output();
+    match check {
+        Ok(out) => assert!(
+            out.status.success(),
+            "{:?}: {}",
+            out.status,
+            String::from_utf8_lossy(&out.stderr)
+        ),
+        Err(_) => eprintln!("node not installed — skipping muse tool check"),
+    }
+}
+
+// ---- Antigravity -----------------------------------------------------------
+
+#[test]
+fn antigravity_adds_its_named_hook_and_keeps_the_others() {
+    let state = tempfile::tempdir().unwrap();
+    let wt = tempfile::tempdir().unwrap();
+    let dir = wt.path().join(".agents");
+    std::fs::create_dir_all(&dir).unwrap();
+    std::fs::write(
+        dir.join("hooks.json"),
+        r#"{"mine":{"Stop":[{"type":"command","command":"say done"}]}}"#,
+    )
+    .unwrap();
+    let rt = AntigravityRuntime::new(state.path());
+    assert_eq!(rt.kind(), AgentKind::Antigravity);
+    assert_eq!(rt.signal_kind(), SignalKind::StatusFile);
+    assert_eq!(rt.fidelity(), WaitFidelity::BestEffort);
+    rt.on_spawn(wt.path()).unwrap();
+    rt.on_spawn(wt.path()).unwrap();
+
+    let file: serde_json::Value =
+        serde_json::from_str(&std::fs::read_to_string(dir.join("hooks.json")).unwrap()).unwrap();
+    assert_eq!(file["mine"]["Stop"][0]["command"], "say done");
+    let ours = &file["openorchestra"];
+    // The shape agy 1.5.23 accepts: tool events behind a matcher, the
+    // others as the command entry itself (a nested `hooks` list there makes
+    // it reject the whole file).
+    for event in ["PreToolUse", "PostToolUse"] {
+        assert_eq!(ours[event].as_array().unwrap().len(), 1, "{event}");
+        assert_eq!(ours[event][0]["matcher"], ".*");
+        assert!(ours[event][0]["hooks"][0]["command"]
+            .as_str()
+            .unwrap()
+            .contains(&hook_spelling(&rt.shim_path())));
+    }
+    for event in ["PreInvocation", "Stop"] {
+        assert_eq!(ours[event].as_array().unwrap().len(), 1, "{event}");
+        assert_eq!(ours[event][0]["type"], "command");
+        assert!(ours[event][0].get("hooks").is_none());
+    }
+    assert!(rt.ignored_paths().contains(&".agents/hooks.json"));
+    assert!(rt.ignored_paths().contains(&".harness/"));
+}
+
+#[test]
+fn antigravity_leaves_a_hooks_file_the_repo_tracks_alone() {
+    let state = tempfile::tempdir().unwrap();
+    let wt = tempfile::tempdir().unwrap();
+    let git = |args: &[&str]| {
+        std::process::Command::new("git")
+            .arg("-C")
+            .arg(wt.path())
+            .args(args)
+            .output()
+            .map(|o| o.status.success())
+            .unwrap_or(false)
+    };
+    if !git(&["init", "-q"]) {
+        eprintln!("git not installed — skipping");
+        return;
+    }
+    let dir = wt.path().join(".agents");
+    std::fs::create_dir_all(&dir).unwrap();
+    let theirs = r#"{"team":{"Stop":[{"type":"command","command":"lint"}]}}"#;
+    std::fs::write(dir.join("hooks.json"), theirs).unwrap();
+    assert!(git(&["add", ".agents/hooks.json"]));
+    AntigravityRuntime::new(state.path()).on_spawn(wt.path()).unwrap();
+    assert_eq!(std::fs::read_to_string(dir.join("hooks.json")).unwrap(), theirs);
+}
+
+#[test]
+fn antigravity_shim_follows_turns_and_ignores_sessions_outside_the_app() {
+    let shim = Path::new(env!("CARGO_MANIFEST_DIR")).join("shims/antigravity-status.mjs");
+    let wt = tempfile::tempdir().unwrap();
+    // agy runs hooks in `.agents/`, not the worktree.
+    let agents = wt.path().join(".agents");
+    std::fs::create_dir_all(&agents).unwrap();
+    let wt_arg = wt.path().to_str().unwrap();
+    let tab: &Path = Path::new("9");
+    let ours: [(&str, &Path); 2] = [("HARNESS_AGENT_TAB_ID", tab), ("HARNESS_AGENT_WORKTREE", wt.path())];
+    let base = |event: &str| {
+        serde_json::json!({
+            "hookEventName": event,
+            "conversationId": "c1",
+            "rootConversationId": "c1",
+            "cwd": wt_arg,
+        })
+    };
+    let run = |payload: serde_json::Value, env: &[(&str, &Path)]| {
+        run_shim(&shim, &[], env, &agents, payload)
+    };
+    // Outside the app: no HARNESS_* env, nothing written.
+    if run(base("PreInvocation"), &[]).is_none() {
+        eprintln!("node not installed — skipping antigravity shim check");
+        return;
+    }
+    assert!(read_status(wt.path()).is_none());
+
+    run(base("PreInvocation"), &ours);
+    let status = read_status(wt.path()).expect("status in the payload's cwd");
+    assert_eq!(status["agent"], "antigravity");
+    assert_eq!(status["state"], "running");
+    assert!(!agents.join(".harness").exists());
+
+    let mut pre = base("PreToolUse");
+    pre["toolCall"] = serde_json::json!({"id":"call_1","name":"run_command","args":{"CommandLine":"cargo test --all"}});
+    run(pre, &ours);
+    let status = read_status(wt.path()).unwrap();
+    assert_eq!(status["tool"]["name"], "Bash");
+    assert_eq!(status["tool"]["input"]["command"], "cargo test --all");
+    assert_eq!(status["tool"]["id"], "call_1");
+
+    // A Stop that hands the turn on is not the end of it.
+    let mut going = base("Stop");
+    going["fullyIdle"] = serde_json::json!(false);
+    run(going, &ours);
+    assert_eq!(read_status(wt.path()).unwrap()["state"], "running");
+    // A sub-agent's conversation does not speak for the tab.
+    let mut sub = base("Stop");
+    sub["conversationId"] = serde_json::json!("c2");
+    sub["fullyIdle"] = serde_json::json!(true);
+    run(sub, &ours);
+    assert_eq!(read_status(wt.path()).unwrap()["state"], "running");
+
+    let mut done = base("Stop");
+    done["fullyIdle"] = serde_json::json!(true);
+    done["terminationReason"] = serde_json::json!("NO_TOOL_CALL");
+    run(done, &ours);
+    let status = read_status(wt.path()).unwrap();
+    assert_eq!(status["state"], "idle");
+    assert!(status["tool"].is_null());
+}
+
+/// Live: the hooks a prepared Muse launch carries, run by the real `muse`
+/// (its offline `echo` provider, no login), write this tab's status. Run
+/// with `cargo test -p agent-runtime --test adapters live_muse -- --ignored`
+/// where `muse` and `node` are installed.
+#[test]
+#[ignore = "needs the muse CLI"]
+fn live_muse_hooks_report_status() {
+    let Some(muse) = agent_runtime::resolve_on_path("muse") else {
+        eprintln!("muse not installed — skipping");
+        return;
+    };
+    let state = tempfile::tempdir().unwrap();
+    let wt = tempfile::tempdir().unwrap();
+    let wt_path = wt.path().canonicalize().unwrap();
+    let rt = MuseRuntime::new(state.path());
+    rt.on_spawn(&wt_path).unwrap();
+    let launch = AgentCommand {
+        program: muse.clone(),
+        args: Vec::new(),
+        env: vec![
+            ("HARNESS_AGENT_TAB_ID".into(), "77".into()),
+            ("HARNESS_AGENT_WORKTREE".into(), wt_path.to_string_lossy().into_owned()),
+        ],
+        label: "muse".into(),
+    };
+    // No settings of the user's: a scratch config dir.
+    let cfg = tempfile::tempdir().unwrap();
+    let cmd = rt.prepare_launch_with(launch, None);
+    // `exec` must come first; the TUI launch takes root options before
+    // `resume` as well.
+    let out = std::process::Command::new(&muse)
+        .arg("exec")
+        .args(&cmd.args)
+        .args(["--provider", "echo", "hello"])
+        .current_dir(&wt_path)
+        .env("XDG_CONFIG_HOME", cfg.path())
+        .env_remove("HARNESS_AGENT_TAB_ID")
+        .env_remove("HARNESS_AGENT_WORKTREE")
+        .env_remove("HARNESS_REMOTE_SESSION")
+        .env_remove("TMUX")
+        .env_remove("TMUX_PANE")
+        .output()
+        .unwrap();
+    assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
+    let status = read_status(&wt_path).expect("the Stop hook wrote status");
+    assert_eq!(status["agent"], "muse");
+    assert_eq!(status["state"], "idle");
+    assert_eq!(status["tabId"], 77);
+}
+
+/// Live: the `.agents/hooks.json` entry Antigravity's adapter writes is
+/// accepted by the real `agy`, and its turn ends with this tab idle. Run with
+/// `cargo test -p agent-runtime --test adapters live_antigravity -- --ignored`
+/// where `agy` (signed in) and `node` are installed. It sends one short prompt.
+#[test]
+#[ignore = "needs the agy CLI, signed in"]
+fn live_antigravity_hooks_report_status() {
+    let Some(agy) = agent_runtime::resolve_on_path("agy") else {
+        eprintln!("agy not installed — skipping");
+        return;
+    };
+    let state = tempfile::tempdir().unwrap();
+    let wt = tempfile::tempdir().unwrap();
+    let wt_path = wt.path().canonicalize().unwrap();
+    AntigravityRuntime::new(state.path()).on_spawn(&wt_path).unwrap();
+    let out = std::process::Command::new(&agy)
+        .args(["-p", "Reply with the single word: ok"])
+        .current_dir(&wt_path)
+        .env("HARNESS_AGENT_TAB_ID", "88")
+        .env("HARNESS_AGENT_WORKTREE", &wt_path)
+        // No tmux session: nothing may reach a real tab's remote record.
+        .env_remove("HARNESS_REMOTE_SESSION")
+        .env_remove("TMUX")
+        .env_remove("TMUX_PANE")
+        .stdin(std::process::Stdio::null())
+        .output()
+        .unwrap();
+    assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
+    let status = read_status(&wt_path).expect("agy's hooks wrote status");
+    assert_eq!(status["agent"], "antigravity");
+    assert_eq!(status["state"], "idle");
+    assert_eq!(status["tabId"], 88);
 }

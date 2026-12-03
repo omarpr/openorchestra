@@ -199,6 +199,28 @@ const GROK: AgentInstall = AgentInstall {
     label: "Grok Build",
     fix: Fix::Run(&["curl -fsSL https://x.ai/cli/install.sh | bash"]),
 };
+const MUSE_SH: AgentInstall = AgentInstall {
+    program: "muse",
+    label: "Muse Code",
+    fix: Fix::Run(&["curl -fsSL https://dev.meta.ai/install.sh | bash"]),
+};
+const MUSE_PS: AgentInstall = AgentInstall {
+    program: "muse",
+    label: "Muse Code",
+    fix: Fix::Run(&["powershell -NoProfile -Command \"irm https://dev.meta.ai/install.ps1 | iex\""]),
+};
+const ANTIGRAVITY_SH: AgentInstall = AgentInstall {
+    program: "agy",
+    label: "Antigravity CLI",
+    fix: Fix::Run(&["curl -fsSL https://antigravity.google/cli/install.sh | bash"]),
+};
+const ANTIGRAVITY_PS: AgentInstall = AgentInstall {
+    program: "agy",
+    label: "Antigravity CLI",
+    fix: Fix::Run(&[
+        "powershell -NoProfile -Command \"irm https://antigravity.google/cli/install.ps1 | iex\"",
+    ]),
+};
 /// Pinned: the version the native chat pane is tested against
 /// (docs/m2-pi-pin.md, `PI_PIN` in script/doctor.sh).
 const PI: AgentInstall = AgentInstall {
@@ -237,7 +259,7 @@ const MAC: Profile = Profile {
         required: true,
         missing_hint: "Install tmux so agent sessions survive app restarts.",
     },
-    agents: &[CLAUDE_SH, CODEX, OPENCODE_SH, KIMI_SH, GROK, PI],
+    agents: &[CLAUDE_SH, CODEX, OPENCODE_SH, KIMI_SH, GROK, MUSE_SH, ANTIGRAVITY_SH, PI],
     install: Install {
         git: Fix::Run(&["xcode-select --install"]),
         sessions: Fix::Run(&["brew install tmux"]),
@@ -273,7 +295,7 @@ const WINDOWS: Profile = Profile {
         missing_hint: "oo-session.exe is missing beside the app: terminals and agents end when \
                        the app quits. Rebuild (make build) or reinstall.",
     },
-    agents: &[CLAUDE_PS, CODEX, OPENCODE_NPM, KIMI_PS, GROK, PI],
+    agents: &[CLAUDE_PS, CODEX, OPENCODE_NPM, KIMI_PS, GROK, MUSE_PS, ANTIGRAVITY_PS, PI],
     install: Install {
         git: Fix::Run(&["winget install --id Git.Git"]),
         sessions: Fix::Advice(
@@ -312,7 +334,7 @@ const LINUX: Profile = Profile {
         required: true,
         missing_hint: "Install tmux so agent sessions survive app restarts.",
     },
-    agents: &[CLAUDE_SH, CODEX, OPENCODE_SH, KIMI_SH, GROK, PI],
+    agents: &[CLAUDE_SH, CODEX, OPENCODE_SH, KIMI_SH, GROK, MUSE_SH, ANTIGRAVITY_SH, PI],
     install: Install {
         git: Fix::Advice("install git with your package manager"),
         sessions: Fix::Advice("install tmux with your package manager"),
