@@ -138,6 +138,8 @@ impl HarnessWorkspace {
             cx.notify();
             return false;
         }
+        // The caption says what each agent is doing.
+        self.refresh_agent_activity(cx);
         let selected = self
             .selected_agent()
             .map(|(target, kind)| self.agent_selection_target(target, kind));

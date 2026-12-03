@@ -873,6 +873,8 @@ pub struct HarnessWorkspace {
     /// phase), and whether the loop that repaints them is running.
     anim_clock: std::time::Instant,
     indicator_ticking: bool,
+    /// A batch of agent transcripts is being read for their activity.
+    activity_reading: bool,
     /// A press on the top bar that becomes a window move once the pointer
     /// moves — deferred so clicks on the bar's own buttons still land.
     titlebar_should_move: bool,

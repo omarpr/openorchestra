@@ -548,6 +548,35 @@ impl HarnessWorkspace {
         self.anim_clock.elapsed().as_secs_f32()
     }
 
+    /// Re-read the working agents' transcripts for what they are doing, on
+    /// the background executor (the conductor throttles the rounds), one
+    /// round at a time.
+    pub(crate) fn refresh_agent_activity(&mut self, cx: &mut Context<Self>) {
+        if self.activity_reading {
+            return;
+        }
+        let jobs = self.conductor.activity_jobs(std::time::Instant::now());
+        if jobs.is_empty() {
+            return;
+        }
+        self.activity_reading = true;
+        cx.spawn(async move |view, cx| {
+            let reads = cx
+                .background_spawn(async move {
+                    jobs.into_iter()
+                        .map(crate::conductor::read_activity)
+                        .collect::<Vec<_>>()
+                })
+                .await;
+            let _ = view.update(cx, |ws, cx| {
+                ws.activity_reading = false;
+                ws.conductor.apply_activity(reads);
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
     /// Keep repainting while a sidebar indicator is animated.
     pub(crate) fn ensure_indicator_ticker(&mut self, cx: &mut Context<Self>) {
         let animating = |ws: &Self| {
@@ -581,8 +610,8 @@ impl HarnessWorkspace {
                 let keep = view
                     .update(cx, |ws, cx| {
                         // The spinners draw what each agent is doing: keep
-                        // that fresh (it throttles itself), conductor or not.
-                        ws.conductor.refresh_activity(std::time::Instant::now());
+                        // that fresh, conductor or not.
+                        ws.refresh_agent_activity(cx);
                         let keep = animating(ws);
                         ws.indicator_ticking = keep;
                         cx.notify();

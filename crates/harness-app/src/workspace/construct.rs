@@ -218,6 +218,7 @@ impl HarnessWorkspace {
             conductor_drag: None,
             anim_clock: std::time::Instant::now(),
             indicator_ticking: false,
+            activity_reading: false,
             titlebar_should_move: false,
             rebinding: None,
             md_preview: None,

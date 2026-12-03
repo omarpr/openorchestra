@@ -198,14 +198,57 @@ struct ActivitySource {
 }
 
 impl ActivitySource {
-    /// `None` without a readable transcript: then there is nothing to skip.
-    fn of(t: &Tracked) -> Option<Self> {
-        let meta = std::fs::metadata(t.session_file.as_deref()?).ok()?;
+    /// `None` without a transcript to stat: then there is nothing to skip.
+    fn of(transcript: Option<&Path>, tool: Option<&agent_runtime::ToolCall>) -> Option<Self> {
+        let meta = std::fs::metadata(transcript?).ok()?;
         Some(Self {
             len: meta.len(),
             modified: meta.modified().ok()?,
-            tool_id: t.tool.as_ref().and_then(|call| call.id.clone()),
+            tool_id: tool.and_then(|call| call.id.clone()),
         })
+    }
+}
+
+/// One working agent's transcript to read for its activity.
+pub struct ActivityJob {
+    target: AgentTarget,
+    tool: Option<agent_runtime::ToolCall>,
+    transcript: Option<PathBuf>,
+    /// What it was last read from.
+    last: Option<ActivitySource>,
+}
+
+/// What [`read_activity`] found for an [`ActivityJob`].
+pub struct ActivityRead {
+    target: AgentTarget,
+    /// The tool announced when the job was made.
+    tool: Option<agent_runtime::ToolCall>,
+    /// `None`: unchanged since its last read. Otherwise the activity, and
+    /// what it was read from (`None` when the read failed, so the next round
+    /// tries again).
+    outcome: Option<(Activity, Option<ActivitySource>)>,
+}
+
+/// Read a job's transcript (file I/O: keep it off the UI thread).
+pub fn read_activity(job: ActivityJob) -> ActivityRead {
+    let source = ActivitySource::of(job.transcript.as_deref(), job.tool.as_ref());
+    let outcome = if source.is_some() && source == job.last {
+        None
+    } else {
+        let tail = job.transcript.as_deref().map(activity::read_tail);
+        // A transcript that couldn't be read this time isn't remembered as
+        // read: the next refresh tries it again, changed or not.
+        let unread = matches!(tail, Some(None));
+        // Nothing readable yet (no transcript, or nothing in it this build
+        // knows): a working Claude Code agent is thinking.
+        let activity = activity::from_tail(job.tool.as_ref(), tail.flatten().as_deref())
+            .unwrap_or_else(|| Activity::new(Doing::Thinking, "Thinking"));
+        Some((activity, source.filter(|_| !unread)))
+    };
+    ActivityRead {
+        target: job.target,
+        tool: job.tool,
+        outcome,
     }
 }
 
@@ -327,40 +370,59 @@ impl Conductor {
         previous
     }
 
-    /// Re-read the working Claude Code agents' transcripts, at most every
-    /// [`ACTIVITY_EVERY`]: the spinners and the caption both follow what they
-    /// say. A transcript that hasn't changed since its last read, with the
-    /// same tool announced, is not read again.
-    pub fn refresh_activity(&mut self, now: Instant) {
+    /// The transcripts to read for the working Claude Code agents' activity,
+    /// at most every [`ACTIVITY_EVERY`]. Read them with [`read_activity`] off
+    /// the UI thread and hand the results to [`Self::apply_activity`]: the
+    /// spinners and the caption both follow what they say.
+    pub fn activity_jobs(&mut self, now: Instant) -> Vec<ActivityJob> {
         if self
             .activity_read
             .is_some_and(|t| now.duration_since(t) < ACTIVITY_EVERY)
         {
-            return;
+            return Vec::new();
         }
         self.activity_read = Some(now);
-        for (target, t) in &self.agents {
-            if t.state != AgentState::Running || t.kind != AgentKind::ClaudeCode {
+        self.agents
+            .iter()
+            .filter(|(_, t)| t.state == AgentState::Running && t.kind == AgentKind::ClaudeCode)
+            .map(|(target, t)| ActivityJob {
+                target: target.clone(),
+                tool: t.tool.clone(),
+                transcript: t.session_file.clone(),
+                last: self.activity_source.get(target).cloned(),
+            })
+            .collect()
+    }
+
+    /// Take in transcript reads from [`Self::activity_jobs`]. A read made for
+    /// an agent that has since stopped, or announced another tool, is
+    /// dropped: the next round reads it afresh.
+    pub fn apply_activity(&mut self, reads: Vec<ActivityRead>) {
+        for read in reads {
+            let current = self.agents.get(&read.target).is_some_and(|t| {
+                t.state == AgentState::Running
+                    && t.kind == AgentKind::ClaudeCode
+                    && t.tool == read.tool
+            });
+            if !current {
                 continue;
             }
-            let source = ActivitySource::of(t);
-            if source.is_some() && self.activity_source.get(target) == source.as_ref() {
+            let Some((activity, source)) = read.outcome else {
                 continue;
-            }
-            let tail = t.session_file.as_deref().map(activity::read_tail);
-            // A transcript that couldn't be read this time isn't remembered as
-            // read: the next refresh tries it again, changed or not.
-            let unread = matches!(tail, Some(None));
-            // Nothing readable yet (no transcript, or nothing in it this
-            // build knows): a working Claude Code agent is thinking.
-            let a = activity::from_tail(t.tool.as_ref(), tail.flatten().as_deref())
-                .unwrap_or_else(|| Activity::new(Doing::Thinking, "Thinking"));
-            self.activity.insert(target.clone(), a);
-            match source.filter(|_| !unread) {
-                Some(source) => self.activity_source.insert(target.clone(), source),
-                None => self.activity_source.remove(target),
+            };
+            self.activity.insert(read.target.clone(), activity);
+            match source {
+                Some(source) => self.activity_source.insert(read.target, source),
+                None => self.activity_source.remove(&read.target),
             };
         }
+    }
+
+    /// [`Self::activity_jobs`], read and applied in place.
+    #[cfg(test)]
+    pub fn refresh_activity(&mut self, now: Instant) {
+        let reads = self.activity_jobs(now).into_iter().map(read_activity).collect();
+        self.apply_activity(reads);
     }
 
     /// What `target`'s indicator shows.
@@ -642,7 +704,6 @@ impl Conductor {
         let room = MAX_LINES.saturating_sub(self.announcements.len().min(MAX_LINES));
         let shown: Vec<AgentTarget> = active.iter().take(room).cloned().collect();
 
-        self.refresh_activity(now);
 
         let bowing = self.bow_started.and_then(|s| {
             let f = (now.duration_since(s).as_millis() / BOW_FRAME.as_millis()) as usize;
@@ -901,6 +962,35 @@ mod tests {
         c.observe(&tab(1), AgentKind::ClaudeCode, AgentState::Waiting, WaitReason::PermissionPrompt, None, None, "(app)".into(), t0);
         assert_eq!(c.root_look_where(root, |_| true), Look::Waiting(WaitReason::PermissionPrompt));
         assert_eq!(c.root_look_where(root, |_| false), Look::Rest);
+    }
+
+    #[test]
+    fn a_read_made_before_a_new_tool_is_dropped() {
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("t.jsonl");
+        std::fs::write(&file, "{\"type\":\"user\",\"message\":{\"content\":[]}}\n").unwrap();
+        let t0 = Instant::now();
+        let target = AgentTarget::new(dir.path(), Some(7));
+        let mut c = Conductor::default();
+        c.observe(&target, AgentKind::ClaudeCode, AgentState::Running, WaitReason::None, Some(file.clone()), None, "(app)".into(), t0);
+        let jobs = c.activity_jobs(t0);
+        assert_eq!(jobs.len(), 1);
+        // The read happens off the UI thread; meanwhile a command starts.
+        let reads: Vec<_> = jobs.into_iter().map(read_activity).collect();
+        let bash = Some(agent_runtime::ToolCall {
+            name: "Bash".into(),
+            id: Some("toolu_2".into()),
+            input: serde_json::json!({ "command": "make" }),
+        });
+        c.observe(&target, AgentKind::ClaudeCode, AgentState::Running, WaitReason::None, Some(file), bash, "(app)".into(), t0);
+        c.apply_activity(reads);
+        assert_eq!(c.look(&target), Look::Working(Some(Doing::RunningCode)));
+        // Stopped agents take no late reads either.
+        let reads: Vec<_> = c.activity_jobs(t0 + ACTIVITY_EVERY).into_iter().map(read_activity).collect();
+        c.observe(&target, AgentKind::ClaudeCode, AgentState::Idle, WaitReason::TurnComplete, None, None, "(app)".into(), t0);
+        c.apply_activity(reads);
+        assert_eq!(c.look(&target), Look::Rest);
+        assert_eq!(c.activity_text(&target), None);
     }
 
     #[test]
