@@ -14,6 +14,11 @@
 //   - Tool names are Muse's own (`read_file`, `bash`, …). They are reported
 //     under Claude Code's names, which the conductor describes.
 //
+// Seen from a real Muse 1.4.25 run: UserPromptSubmit and Stop. The tool and
+// PermissionRequest fields (`tool_name`, `tool_input` and the per-tool
+// argument names) follow Muse's docs and Claude's shape, not a captured
+// payload; a name that doesn't match only leaves the pill without a tool.
+//
 // Never fail loudly. A hook that errors makes the agent look broken, and
 // status is bookkeeping. Every path exits 0.
 

@@ -90,7 +90,10 @@ pub(crate) fn agent_icon(kind: &AgentKind, size: f32) -> AnyElement {
 pub(crate) fn agent_catalog(prefs: &Prefs) -> Vec<AgentKind> {
     let mut base: Vec<AgentKind> = AgentKind::known().to_vec();
     for (key, pref) in &prefs.agents {
-        if pref.custom {
+        // A custom agent made before a release added a built-in of the same
+        // key (`muse`, say) is that built-in now: listed once, and its saved
+        // command still applies as the built-in's override.
+        if pref.custom && matches!(AgentKind::from(key.as_str()), AgentKind::Other(_)) {
             base.push(AgentKind::Other(key.clone()));
         }
     }
@@ -315,6 +318,14 @@ mod agent_prefs_tests {
             ],
             "built-ins and custom agents together, case-insensitive"
         );
+    }
+
+    #[test]
+    fn a_custom_agent_with_a_built_in_key_is_listed_once() {
+        let prefs = with_custom("muse", "muse");
+        let catalog = agent_catalog(&prefs);
+        assert_eq!(catalog.iter().filter(|k| k.as_str() == "muse").count(), 1);
+        assert!(catalog.contains(&AgentKind::Muse));
     }
 
     #[test]

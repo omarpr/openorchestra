@@ -1956,7 +1956,9 @@ fn muse_shim_reports_for_the_tab_named_in_its_arguments() {
         run_shim(&shim, args, &[], elsewhere.path(), payload)
     };
     let ours = ["--tab", "7", "--worktree", wt_arg];
-    // Payloads as Muse 1.4.25 sends them.
+    // UserPromptSubmit and Stop as Muse 1.4.25 sends them (seen with its
+    // echo provider). Tool and permission payloads below are assumed to
+    // follow the same Claude-style shape: no run here has made a tool call.
     if run(
         serde_json::json!({"hook_event_name":"UserPromptSubmit","prompt":"hi","session_id":"s1","cwd":wt_arg}),
         &ours,

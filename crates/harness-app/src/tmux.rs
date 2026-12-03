@@ -950,6 +950,73 @@ mod tests {
         assert!(!session_name("other", 1).starts_with(&prefix));
     }
 
+    // Muse's hooks ride in one `-c hooks=<json>` argument holding both
+    // quote kinds (JSON's `"`, the hook command's `'`). It must reach the
+    // program byte for byte through the pane's shell.
+    #[cfg(unix)]
+    #[test]
+    fn a_muse_launch_reaches_muse_intact_through_the_shell() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = tempfile::tempdir().unwrap();
+        let state = dir.path().join("state");
+        let fake = dir.path().join("bin").join("muse");
+        std::fs::create_dir_all(fake.parent().unwrap()).unwrap();
+        std::fs::write(&fake, "#!/bin/sh\nfor a in \"$@\"; do printf '%s\\0' \"$a\"; done\n").unwrap();
+        std::fs::set_permissions(&fake, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let rt = agent_runtime::MuseRuntime::new(&state);
+        rt.materialize_shim().unwrap();
+        let worktree = dir.path().join("it's a tree");
+        let cmd = rt.prepare_launch_with(
+            AgentCommand {
+                program: fake,
+                args: vec!["--".into(), "fix \"this\" & that's it".into()],
+                env: vec![
+                    ("HARNESS_AGENT_TAB_ID".into(), "12".into()),
+                    ("HARNESS_AGENT_WORKTREE".into(), worktree.to_string_lossy().into_owned()),
+                    ("HARNESS_REMOTE_SESSION".into(), "harness_wt_12".into()),
+                ],
+                label: "muse".into(),
+            },
+            None,
+        );
+        assert_eq!(cmd.args[0], "-c");
+        for shell in ["/bin/sh", "/bin/zsh"] {
+            let out = std::process::Command::new(shell)
+                .args(["-c", &agent_command_line(&cmd)])
+                .output()
+                .unwrap();
+            assert!(out.status.success(), "{shell}");
+            let got: Vec<String> = out
+                .stdout
+                .split(|b| *b == 0)
+                .filter(|a| !a.is_empty())
+                .map(|a| String::from_utf8(a.to_vec()).unwrap())
+                .collect();
+            assert_eq!(got, cmd.args, "{shell}");
+            let hooks: serde_json::Value =
+                serde_json::from_str(got[1].strip_prefix("hooks=").unwrap()).unwrap();
+            let line = hooks["Stop"][0]["hooks"][0]["command"].as_str().unwrap();
+            // The hook command itself is a shell line Muse runs: its words
+            // come back as the tab, worktree and session.
+            let words = std::process::Command::new("/bin/sh")
+                .args(["-c", &format!("printf '%s\\0' {}", line.split_once(" --tab ").unwrap().1)])
+                .output()
+                .unwrap()
+                .stdout;
+            let words: Vec<&[u8]> = words.split(|b| *b == 0).filter(|a| !a.is_empty()).collect();
+            assert_eq!(
+                words,
+                [
+                    b"12".as_slice(),
+                    b"--worktree",
+                    worktree.to_string_lossy().as_bytes(),
+                    b"--session",
+                    b"harness_wt_12"
+                ]
+            );
+        }
+    }
+
     #[test]
     fn shell_quote_escapes_single_quotes_and_spaces() {
         assert_eq!(shell_quote("plain"), "'plain'");
