@@ -14,7 +14,7 @@ Unreleased is empty.
 
 ### Added
 
-- An agent's spinner shows what it is doing: a small animated mark for thinking, searching or reading, writing, running a command, handing work to a helper or using another tool. It shows on its tab, its sidebar row and the conductor's caption. While it waits on you, a question mark means it asked you something and a padlock means it needs your OK. A tab's spinner names the activity on hover. Agents that report no tools keep the plain spinner.
+- An agent's spinner shows what it is doing: a small animated mark for thinking, searching or reading, writing, running a command, handing work to a helper or using another tool, on its tab, its sidebar row and the conductor's caption. A tab's spinner names the activity on hover. When it waits on you, the sidebar row and the caption show a question mark if it asked you something and a padlock if it needs your OK; a tab shows the question mark too, and leaves a permission prompt to the sidebar. Agents that report no tools keep the plain spinner.
 
 ### Changed
 
