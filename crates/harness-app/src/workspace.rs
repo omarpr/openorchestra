@@ -1360,6 +1360,48 @@ pub(crate) fn tip(
     move |_window, cx| cx.new(|_| TextTooltip { text: text.clone() }).into()
 }
 
+/// Which edge of its trigger a [`dropdown`] lines up with.
+#[derive(Clone, Copy)]
+pub(crate) enum DropAlign {
+    Left,
+    Right,
+}
+
+/// A dropdown's list, drawn over everything else: below its trigger, or
+/// above it when below would run off the window (a control near the
+/// window's bottom). A child of the `relative()` box the trigger fills: it
+/// covers that box to learn where the trigger is, without taking its clicks.
+/// The list should have no margin; the gap to the trigger is added here.
+pub(crate) fn dropdown(list: impl IntoElement, align: DropAlign) -> impl IntoElement {
+    let list = list.into_any_element();
+    gpui::canvas(
+        move |trigger, window, cx| {
+            let (corner, anchor) = match align {
+                DropAlign::Left => (gpui::Anchor::BottomLeft, gpui::Anchor::TopLeft),
+                DropAlign::Right => (gpui::Anchor::BottomRight, gpui::Anchor::TopRight),
+            };
+            // `attach` moves the list above the trigger (the gap with it)
+            // when that side fits better; snapping then keeps it inside the
+            // window sideways.
+            let popup = gpui::anchored()
+                .attach(trigger, corner)
+                .anchor(anchor)
+                .offset(gpui::point(px(0.0), px(4.0)))
+                .snap_to_window()
+                .child(list);
+            // A deferred draw is only prepainted and painted, so it is laid
+            // out here, at its own size, as zed's editor popovers are.
+            let mut popup = popup.into_any_element();
+            let content = gpui::size(gpui::AvailableSpace::MaxContent, gpui::AvailableSpace::MaxContent);
+            popup.layout_as_root(content, window, cx);
+            window.defer_draw(popup, window.element_offset(), 0, None);
+        },
+        |_, _, _, _| {},
+    )
+    .absolute()
+    .inset_0()
+}
+
 #[cfg(test)]
 mod slugify_tests {
     use super::task_name_slug;

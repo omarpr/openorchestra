@@ -643,7 +643,6 @@ impl HarnessWorkspace {
         });
         let list = div()
             .id(gpui::SharedString::from(format!("workflows-picker-{id}-list")))
-            .mt_1()
             .min_w(px(200.0))
             .max_h(px(320.0))
             .overflow_y_scroll()
@@ -663,9 +662,7 @@ impl HarnessWorkspace {
                     cx.notify();
                 }
             }));
-        col = col.child(div().absolute().top_full().left_0().child(gpui::deferred(
-            gpui::anchored().anchor(gpui::Anchor::TopLeft).snap_to_window().child(list),
-        )));
+        col = col.child(crate::workspace::dropdown(list, crate::workspace::DropAlign::Left));
         col.into_any_element()
     }
 
