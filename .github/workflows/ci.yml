@@ -22,7 +22,7 @@ jobs:
   headless:
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v5
       - uses: dtolnay/rust-toolchain@stable
         with:
           components: clippy
@@ -43,7 +43,7 @@ jobs:
       run:
         working-directory: crates/harness-app
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v5
       - uses: dtolnay/rust-toolchain@stable
         with:
           components: clippy
@@ -61,7 +61,7 @@ jobs:
   headless-windows:
     runs-on: windows-latest
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v5
       - name: Rust (GNU host)
         run: |
           rustup toolchain install stable-x86_64-pc-windows-gnu --profile minimal -c clippy
@@ -95,7 +95,7 @@ jobs:
       # tests that build agent command lines read it.
       SHELL: C:\Program Files\Git\bin\bash.exe
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v5
       - name: Rust (GNU host)
         run: |
           rustup toolchain install stable-x86_64-pc-windows-gnu --profile minimal -c clippy
@@ -117,8 +117,8 @@ jobs:
       run:
         working-directory: pi-ext
     steps:
-      - uses: actions/checkout@v4
-      - uses: actions/setup-node@v4
+      - uses: actions/checkout@v5
+      - uses: actions/setup-node@v5
         with:
           node-version: 22
       - run: npm ci

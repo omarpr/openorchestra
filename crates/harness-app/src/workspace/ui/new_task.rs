@@ -1016,7 +1016,6 @@ impl HarnessWorkspace {
             .id(("new-task-menu-list", menu as usize))
             .role(gpui::Role::ListBox)
             .aria_label(name)
-            .mt_1()
             .w(list_w)
             .max_h(px(264.0))
             .overflow_y_scroll()
@@ -1067,9 +1066,7 @@ impl HarnessWorkspace {
         }
         // Inside the focused box, so its highlighted row is what a screen
         // reader announces; drawn over the card and not clipped by it.
-        button = button.child(div().absolute().top_full().left_0().child(gpui::deferred(
-            gpui::anchored().anchor(gpui::Anchor::TopLeft).snap_to_window().child(list),
-        )));
+        button = button.child(crate::workspace::dropdown(list, crate::workspace::DropAlign::Left));
         button.into_any_element()
     }
 }

@@ -955,6 +955,30 @@ mod tests {
         assert_eq!(shell_quote("it's"), "'it'\\''s'");
     }
 
+    #[cfg(unix)]
+    #[test]
+    fn a_multi_line_quoted_argument_survives_the_launch_line() {
+        // A task brief rides on the agent's command line as its first turn:
+        // newlines, both quote kinds and `$` must reach the agent untouched.
+        let brief = "Fix the login.\nKeep \"remember me\" and Omar's 'quick' path; $HOME `x`";
+        let line = agent_command_line(&AgentCommand {
+            program: PathBuf::from("/bin/sh"),
+            args: vec![
+                "-c".into(),
+                "printf %s \"$1\"".into(),
+                "sh".into(),
+                brief.into(),
+            ],
+            env: Vec::new(),
+            label: "sh".into(),
+        });
+        let out = std::process::Command::new("/bin/sh")
+            .args(["-c", &line])
+            .output()
+            .unwrap();
+        assert_eq!(String::from_utf8_lossy(&out.stdout), brief);
+    }
+
     #[test]
     fn agent_script_inlines_env_quotes_argv_and_execs_shell() {
         let s = agent_script(&cmd());

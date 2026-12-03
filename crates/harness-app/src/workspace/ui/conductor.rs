@@ -138,6 +138,8 @@ impl HarnessWorkspace {
             cx.notify();
             return false;
         }
+        // The caption says what each agent is doing.
+        self.refresh_agent_activity(cx);
         let selected = self
             .selected_agent()
             .map(|(target, kind)| self.agent_selection_target(target, kind));
@@ -451,8 +453,18 @@ impl HarnessWorkspace {
                         )
                         .child(
                             div()
+                                .flex()
+                                .items_center()
+                                .gap_1p5()
                                 .text_xs()
                                 .text_color(if line.announcement { hx.accent } else { hx.tx0 })
+                                // The same glyph as its tab and sidebar row.
+                                .children(crate::workspace::glyphs::activity_spinner(
+                                    hx,
+                                    line.look,
+                                    10.0,
+                                    self.anim_secs(),
+                                ))
                                 .child(line.text.clone()),
                         )
                         // Each line is its own way in: a still click goes to

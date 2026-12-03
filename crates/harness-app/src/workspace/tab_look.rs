@@ -152,13 +152,20 @@ pub(crate) fn overview_running(tab: &Tab) -> bool {
 }
 
 /// The running spinner a tab shows after its icon, shared by agent tabs and
-/// the Review Overview so the two cannot drift.
-pub(crate) fn tab_running_spinner(hx: &HarnessTheme, tab_id: u64, t: f32) -> impl IntoElement {
+/// the Review Overview so the two cannot drift: the glyph of what its agent is
+/// doing, named in the tooltip ("Editing main.rs"), or the plain arc.
+pub(crate) fn tab_running_spinner(
+    hx: &HarnessTheme,
+    tab_id: u64,
+    look: crate::conductor::Look,
+    caption: Option<String>,
+    t: f32,
+) -> impl IntoElement {
     div()
         .id(("tab-running", tab_id as usize))
         .flex_none()
-        .tooltip(tip("Running"))
-        .child(spin_arc(hx.accent, tint(hx.accent, 0.3), 10.0, t))
+        .tooltip(tip(caption.unwrap_or_else(|| "Running".to_string())))
+        .children(super::glyphs::activity_spinner(hx, look, 10.0, t))
 }
 
 /// One row (or heading) of the ＋ menu, in display order.

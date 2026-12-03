@@ -546,6 +546,16 @@ impl HarnessWorkspace {
             }
             None => self.create_named(&name, &brief, &images, branch.as_deref(), window, cx),
         };
+        // Armed only now, after creation opened the task: a multi-project
+        // task's coordinator gets it when Start agents settles which agent
+        // it runs, and a single project's first agent tab starts on it. A
+        // factory run's stages carry the brief in their own prompts.
+        if !factory
+            && !brief.is_empty()
+            && let Some(tid) = &task_id
+        {
+            self.brief_pending.insert(tid.clone());
+        }
         // The task keeps its ticket (or none: a re-created task of the same
         // name does not inherit one) for the run's comments.
         let mut ticket_lost = None;

@@ -12,6 +12,19 @@ Unreleased is empty.
 
 ## Unreleased
 
+### Added
+
+- An agent's spinner shows what it is doing: a small animated mark for thinking, searching or reading, writing, running a command, handing work to a helper or using another tool, on its tab, its sidebar row and the conductor's caption. A tab's spinner names the activity on hover. When it waits on you, the sidebar row and the caption show a question mark if it asked you something and a padlock if it needs your OK; a tab shows the question mark too, and leaves a permission prompt to the sidebar. Agents that report no tools keep the plain spinner.
+
+### Changed
+
+- The editor and terminal are built on Zed v1.31.0 (from v1.28.1), and the other dependencies of the app and the phone client are updated to their latest compatible releases. On this version the status bar under a file tab shows Zed's file tree and Git buttons again; they have no effect there.
+
+### Fixed
+
+- A dropdown or ⋯ menu near the bottom of the window opens above its button when it doesn't fit below, instead of being cut off or covering the button.
+- A task's brief now starts its main agent: on a multi-project task, the coordinator starts on it once Start agents finishes or is skipped; on a one-project task, the first agent tab you open starts on it. This works with Claude Code, Codex and Pi (a very long brief is pointed to rather than pasted); with other agents, and in factory runs, nothing changes. Before, Claude Code got the brief only as background context and sat waiting.
+
 ## 1.8.0 - 2026-12-02
 
 ### Added

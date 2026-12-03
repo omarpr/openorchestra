@@ -741,10 +741,10 @@ impl HarnessWorkspace {
             self.task_store
                 .get(&task.id)
                 .map(|t| worktrees::task_coordinator_dir(&self.data_dir.join("tasks"), &t.slug))
-                .and_then(|dir| self.agent_status.get(&dir).copied())
-                .unwrap_or(AgentState::Unknown)
+                .map(|dir| self.agent_look(&dir))
+                .unwrap_or(crate::conductor::Look::Rest)
         } else {
-            AgentState::Unknown
+            crate::conductor::Look::Rest
         };
         let a2a_rows = if multi {
             self.a2a_rows_for(&task.id)
@@ -1200,11 +1200,7 @@ impl HarnessWorkspace {
     ) -> Vec<AnyElement> {
         let now = self.anim_secs();
         let pr = self.worktree_pull_request(&m.worktree_id, &m.branch);
-        let agent = self
-            .agent_status
-            .get(&m.path)
-            .copied()
-            .unwrap_or(AgentState::Unknown);
+        let agent = self.agent_look(&m.path);
         let mut out: Vec<AnyElement> = Vec::new();
         out.extend(
             self.remote_dot(

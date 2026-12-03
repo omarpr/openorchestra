@@ -2766,7 +2766,6 @@ impl HarnessWorkspace {
                 .child(label)
         };
         let mut list = div()
-            .mt_1()
             .min_w(px(120.0))
             .p(px(4.0))
             .rounded_md()
@@ -2828,17 +2827,9 @@ impl HarnessWorkspace {
                 }),
             ));
         }
-        // Deferred + anchored: drawn over the graph instead of pushing it
-        // down, its top-right under the button's bottom-right, and kept
-        // inside the window.
-        col = col.child(
-            div().absolute().top_full().right_0().child(gpui::deferred(
-                gpui::anchored()
-                    .anchor(gpui::Anchor::TopRight)
-                    .snap_to_window()
-                    .child(list),
-            )),
-        );
+        // Drawn over the graph instead of pushing it down, its top-right
+        // under the button's bottom-right (above it when below doesn't fit).
+        col = col.child(crate::workspace::dropdown(list, crate::workspace::DropAlign::Right));
         col.into_any_element()
     }
 

@@ -20,27 +20,93 @@ use serde_json::Value;
 /// a big tool result can be tens of KB, so leave room for a few of those.
 const TAIL_BYTES: u64 = 256 * 1024;
 
+/// What kind of thing an agent is doing: picks the glyph its spinner draws.
+/// Deliberately coarse, so a Read → Grep → Glob run keeps one glyph instead
+/// of flickering through three.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum Doing {
+    /// Deciding what to do next: a thinking block, or just after a tool result.
+    Thinking,
+    /// Reading or searching code, files or the web.
+    Searching,
+    /// Editing a file, or writing its reply.
+    Writing,
+    /// A shell command.
+    RunningCode,
+    /// Handing work to a helper agent.
+    Delegating,
+    /// A question or a plan put to you, mid-turn.
+    AskingYou,
+    /// Any other tool (an MCP server's, say).
+    UsingTool,
+}
+
+/// An activity: its kind, and the caption that says it ("Editing main.rs").
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Activity {
+    pub doing: Doing,
+    pub text: String,
+}
+
+impl Activity {
+    pub fn new(doing: Doing, text: impl Into<String>) -> Self {
+        Self { doing, text: text.into() }
+    }
+
+    /// The announced tool, classified and described.
+    pub fn of_tool(name: &str, input: &Value) -> Self {
+        Self::new(classify_tool(name), describe_tool(name, input))
+    }
+}
+
+/// The kind of activity a tool call is. Knows Claude Code's tool names, and the
+/// lower-case ones other agents report (pi's `bash`/`read`, Codex's `shell`).
+pub fn classify_tool(name: &str) -> Doing {
+    match name {
+        "Read" | "Grep" | "Glob" | "LS" | "WebSearch" | "WebFetch" | "Skill" | "ToolSearch"
+        | "read" | "grep" | "find" | "ls" | "glob" | "search" | "web_search" | "fetch" => {
+            Doing::Searching
+        }
+        "Edit" | "MultiEdit" | "Write" | "NotebookEdit" | "edit" | "write" | "apply_patch"
+        | "patch" => Doing::Writing,
+        "Bash" | "BashOutput" | "KillShell" | "bash" | "shell" | "exec" | "exec_command"
+        | "run" => Doing::RunningCode,
+        "Task" | "Agent" => Doing::Delegating,
+        "AskUserQuestion" | "ExitPlanMode" => Doing::AskingYou,
+        "TodoWrite" | "TaskCreate" | "TaskUpdate" | "" => Doing::Thinking,
+        _ => Doing::UsingTool,
+    }
+}
+
 /// The current activity: the announced tool while its result hasn't landed in
 /// the transcript, otherwise whatever the transcript's newest step says.
+#[cfg(test)]
 pub fn current(
     tool: Option<&agent_runtime::ToolCall>,
     transcript: Option<&Path>,
-) -> Option<String> {
+) -> Option<Activity> {
     let tail = transcript.and_then(read_tail);
+    from_tail(tool, tail.as_deref())
+}
+
+/// [`current`] over a transcript's end already read (`None`: none, or it
+/// couldn't be read).
+pub fn from_tail(tool: Option<&agent_runtime::ToolCall>, tail: Option<&str>) -> Option<Activity> {
     if let Some(tool) = tool {
-        let finished = match (&tool.id, &tail) {
+        let finished = match (&tool.id, tail) {
             (Some(id), Some(tail)) => tail.contains(&format!("\"tool_use_id\":\"{id}\"")),
             _ => false,
         };
         if !finished {
-            return Some(describe_tool(&tool.name, &tool.input));
+            return Some(Activity::of_tool(&tool.name, &tool.input));
         }
     }
-    tail.as_deref().and_then(activity_from_tail)
+    tail.and_then(activity_from_tail)
 }
 
-/// The end of a transcript, starting at a line boundary.
-fn read_tail(path: &Path) -> Option<String> {
+/// The end of a transcript, starting at a line boundary. `None` when it
+/// can't be read.
+pub fn read_tail(path: &Path) -> Option<String> {
     let mut file = std::fs::File::open(path).ok()?;
     let len = file.metadata().ok()?.len();
     let start = len.saturating_sub(TAIL_BYTES);
@@ -60,7 +126,7 @@ fn read_tail(path: &Path) -> Option<String> {
 
 /// Pure core of [`read_activity`]: scan JSONL lines from the end for the
 /// newest main-thread step.
-pub fn activity_from_tail(tail: &str) -> Option<String> {
+pub fn activity_from_tail(tail: &str) -> Option<Activity> {
     for line in tail.lines().rev() {
         let line = line.trim();
         if line.is_empty() {
@@ -78,17 +144,17 @@ pub fn activity_from_tail(tail: &str) -> Option<String> {
             Some("assistant") => {
                 let block = content.and_then(Value::as_array).and_then(|b| b.last())?;
                 return Some(match block.get("type").and_then(Value::as_str) {
-                    Some("tool_use") => describe_tool(
+                    Some("tool_use") => Activity::of_tool(
                         block.get("name").and_then(Value::as_str).unwrap_or(""),
                         block.get("input").unwrap_or(&Value::Null),
                     ),
-                    Some("text") => "Writing a reply".to_string(),
-                    _ => "Thinking".to_string(),
+                    Some("text") => Activity::new(Doing::Writing, "Writing a reply"),
+                    _ => Activity::new(Doing::Thinking, "Thinking"),
                 });
             }
             // A tool result or a fresh prompt: the model is deciding what
             // to do next.
-            Some("user") => return Some("Thinking".to_string()),
+            Some("user") => return Some(Activity::new(Doing::Thinking, "Thinking")),
             _ => continue,
         }
     }
@@ -200,7 +266,7 @@ mod tests {
             serde_json::json!({ "file_path": "/a/b/workspace.rs" }),
         );
         assert_eq!(
-            activity_from_tail(&tail).as_deref(),
+            activity_from_tail(&tail).map(|a| a.text).as_deref(),
             Some("Editing workspace.rs")
         );
     }
@@ -212,7 +278,7 @@ mod tests {
                 "type": "user",
                 "message": { "content": [{ "type": "tool_result", "content": "..." }] }
             }));
-        assert_eq!(activity_from_tail(&tail).as_deref(), Some("Thinking"));
+        assert_eq!(activity_from_tail(&tail).map(|a| a.text).as_deref(), Some("Thinking"));
     }
 
     #[test]
@@ -226,7 +292,7 @@ mod tests {
             }))
             + "not json at all\n";
         assert_eq!(
-            activity_from_tail(&tail).as_deref(),
+            activity_from_tail(&tail).map(|a| a.text).as_deref(),
             Some("Searching for “fn main”")
         );
     }
@@ -243,7 +309,7 @@ mod tests {
             serde_json::json!({ "command": "cd /x && make run" }),
         );
         assert_eq!(
-            activity_from_tail(&tail).as_deref(),
+            activity_from_tail(&tail).map(|a| a.text).as_deref(),
             Some("Running make run")
         );
     }
@@ -254,13 +320,13 @@ mod tests {
             "type": "assistant",
             "message": { "content": [{ "type": "thinking", "thinking": "" }] }
         }));
-        assert_eq!(activity_from_tail(&think).as_deref(), Some("Thinking"));
+        assert_eq!(activity_from_tail(&think).map(|a| a.text).as_deref(), Some("Thinking"));
         let text = line(serde_json::json!({
             "type": "assistant",
             "message": { "content": [{ "type": "text", "text": "done" }] }
         }));
         assert_eq!(
-            activity_from_tail(&text).as_deref(),
+            activity_from_tail(&text).map(|a| a.text).as_deref(),
             Some("Writing a reply")
         );
     }
@@ -269,7 +335,7 @@ mod tests {
     fn mcp_tools_name_the_tool() {
         let tail = tool("mcp__github__create_pull_request", serde_json::json!({}));
         assert_eq!(
-            activity_from_tail(&tail).as_deref(),
+            activity_from_tail(&tail).map(|a| a.text).as_deref(),
             Some("Using create pull request")
         );
     }
@@ -289,7 +355,7 @@ mod tests {
         )
         .unwrap();
         assert_eq!(
-            current(Some(&call), Some(&path)).as_deref(),
+            current(Some(&call), Some(&path)).map(|a| a.text).as_deref(),
             Some("Running cargo build")
         );
 
@@ -299,10 +365,41 @@ mod tests {
         }));
         std::fs::write(&path, done).unwrap();
         assert_eq!(
-            current(Some(&call), Some(&path)).as_deref(),
+            current(Some(&call), Some(&path)).map(|a| a.text).as_deref(),
             Some("Thinking")
         );
         assert_eq!(current(None, None), None);
+    }
+
+    #[test]
+    fn tools_sort_into_coarse_kinds() {
+        for name in ["Read", "Grep", "Glob", "WebSearch", "WebFetch", "read", "grep"] {
+            assert_eq!(classify_tool(name), Doing::Searching, "{name}");
+        }
+        for name in ["Edit", "MultiEdit", "Write", "NotebookEdit", "edit", "apply_patch"] {
+            assert_eq!(classify_tool(name), Doing::Writing, "{name}");
+        }
+        for name in ["Bash", "bash", "shell", "exec_command"] {
+            assert_eq!(classify_tool(name), Doing::RunningCode, "{name}");
+        }
+        assert_eq!(classify_tool("Task"), Doing::Delegating);
+        assert_eq!(classify_tool("AskUserQuestion"), Doing::AskingYou);
+        assert_eq!(classify_tool("ExitPlanMode"), Doing::AskingYou);
+        assert_eq!(classify_tool("TodoWrite"), Doing::Thinking);
+        assert_eq!(classify_tool("mcp__github__create_pull_request"), Doing::UsingTool);
+    }
+
+    #[test]
+    fn transcript_steps_carry_their_kind() {
+        let reply = line(serde_json::json!({
+            "type": "assistant",
+            "message": { "content": [{ "type": "text", "text": "done" }] }
+        }));
+        assert_eq!(activity_from_tail(&reply).unwrap().doing, Doing::Writing);
+        let bash = tool("Bash", serde_json::json!({ "command": "ls" }));
+        assert_eq!(activity_from_tail(&bash).unwrap().doing, Doing::RunningCode);
+        let result = line(serde_json::json!({ "type": "user", "message": { "content": [] } }));
+        assert_eq!(activity_from_tail(&result).unwrap().doing, Doing::Thinking);
     }
 
     #[test]

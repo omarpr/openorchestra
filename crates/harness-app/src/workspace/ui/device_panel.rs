@@ -1428,11 +1428,10 @@ impl HarnessWorkspace {
                 ws.device_menu_open = !open;
                 cx.notify();
             }));
-        let mut col = div().flex().flex_col().min_w_0().child(button);
+        let mut col = div().relative().flex().flex_col().min_w_0().child(button);
         if open {
             let mut list = div()
                 .id("device-picker-menu")
-                .mt_1()
                 .min_w(px(180.0))
                 // Many shut-down simulators (one per model and runtime) is
                 // common: scroll rather than run off the window.
@@ -1483,9 +1482,7 @@ impl HarnessWorkspace {
                     );
                 }
             }
-            col = col.child(gpui::deferred(
-                gpui::anchored().snap_to_window().child(list),
-            ));
+            col = col.child(crate::workspace::dropdown(list, crate::workspace::DropAlign::Left));
         }
         Some(
             div()

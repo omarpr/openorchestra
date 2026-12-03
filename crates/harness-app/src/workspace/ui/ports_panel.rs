@@ -174,10 +174,9 @@ impl HarnessWorkspace {
                 ws.ports_sort_menu = (!open).then_some(menu);
                 cx.notify();
             }));
-        let mut col = div().flex().flex_col().child(button);
+        let mut col = div().relative().flex().flex_col().child(button);
         if open {
             let mut list = div()
-                .mt_1()
                 .min_w(px(120.0))
                 .p(px(4.0))
                 .rounded_md()
@@ -218,11 +217,8 @@ impl HarnessWorkspace {
                         })),
                 );
             }
-            // Deferred + anchored: drawn above the lists instead of pushing
-            // them down, and kept inside the window.
-            col = col.child(gpui::deferred(
-                gpui::anchored().snap_to_window().child(list),
-            ));
+            // Drawn over the lists instead of pushing them down.
+            col = col.child(crate::workspace::dropdown(list, crate::workspace::DropAlign::Left));
         }
         col.into_any_element()
     }

@@ -8,8 +8,8 @@
 # Every entry below is transitive through the zed pin; none is a direct
 # dependency of ours, and none has a fixed upgrade reachable from here.
 #
-# VALID ONLY FOR zed rev e8bc16acee5ae1937600d571d441c4b5d7b0d288 (tag v1.28.1),
-# re-verified 2026-11-13. A pin bump rewrites Cargo.lock, which re-triggers the
+# VALID ONLY FOR zed rev d62d34e7670e83f6972ce583a54530bab66e8d9e (tag v1.31.0),
+# re-verified 2026-12-03. A pin bump rewrites Cargo.lock, which re-triggers the
 # workflow — re-verify the reachability notes below at that point rather than
 # carrying them forward blindly. Advisories NOT listed here still fail the job.
 
@@ -17,8 +17,9 @@
 ignore = [
   # RUSTSEC-2026-0194 / RUSTSEC-2026-0195 — quick-xml: quadratic start-tag
   # check, and unbounded namespace allocation in `NsReader`. At this pin the
-  # one runtime path (markdown -> mermaid_render, our markdown preview) is on
-  # quick-xml 0.41.0, which is fixed. What remains is not reachable on macOS:
+  # runtime paths (markdown -> mermaid_render, and mermaid_render -> merman ->
+  # merman-render; our markdown preview) are on quick-xml 0.41.0 and 0.42.0,
+  # both fixed. What remains is not reachable on macOS:
   #   0.37.5  via gpui_linux -> wayland-client -> wayland-scanner, a proc-macro
   #           doing build-time protocol-XML codegen. Linux-only, build-time.
   #   0.39.3  via atspi-common -> zbus-lockstep -> zbus_xml. Linux
@@ -31,7 +32,7 @@ ignore = [
   # RUSTSEC-2026-0459 — libsqlite3-sys 0.30.1 bundles SQLite < 3.54.0
   # (CVE-2026-119375): opening a database together with a crafted `-wal`
   # file of a different page size can return stale process memory. Fixed in
-  # libsqlite3-sys >= 0.39, but zed's workspace pins 0.30.1 (still at v1.28.1)
+  # libsqlite3-sys >= 0.39, but zed's workspace pins 0.30.1 (still at v1.31.0)
   # and a [patch] cannot cross a semver-incompatible 0.x line. Reached via
   # sqlez -> db, i.e. zed's own state database under the user's
   # ~/Library/Application Support/<Zed>/db (paths::database_dir); exploiting
