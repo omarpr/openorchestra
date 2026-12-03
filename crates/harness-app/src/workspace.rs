@@ -957,6 +957,11 @@ pub struct HarnessWorkspace {
     a2a_inbox_tx: crossbeam_channel::Sender<a2a_broker::InboxDelivery>,
     /// Queued inbox messages awaiting a live Agent session (keyed by pane key).
     a2a_pending_inject: HashMap<String, Vec<a2a_broker::InboxMessage>>,
+    /// Tasks whose brief has not yet started their main agent
+    /// ([`state::brief_goes_to`]). Set when New Task creates one with a
+    /// brief and no factory run; the first agent launched there takes it as
+    /// its first turn.
+    brief_pending: std::collections::HashSet<String>,
     /// Task pane keys whose agent should be running but is not (computer
     /// restart, agent quit). Refreshed off-thread every few seconds; drives
     /// the STOPPED pill and its Restart.

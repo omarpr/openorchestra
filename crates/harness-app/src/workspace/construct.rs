@@ -249,6 +249,7 @@ impl HarnessWorkspace {
             a2a_change_tx,
             a2a_inbox_tx,
             a2a_pending_inject: HashMap::new(),
+            brief_pending: std::collections::HashSet::new(),
             missing_agents: Default::default(),
             restart_tried: Default::default(),
             continue_next_agent: false,

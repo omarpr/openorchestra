@@ -98,36 +98,72 @@ impl HarnessWorkspace {
             self.open_tab(TabKind::Agent(kind.clone()), window, cx);
         }
         if coordinated {
-            self.select(
-                Selection::Task {
-                    task_id: task_id.clone(),
-                    member_id: None,
-                },
-                window,
-                cx,
-            );
-            // Task creation already selected the task, which opened the
-            // coordinator's agent with the kind the task had then (the
-            // default), before this pick. End with exactly one agent tab
-            // running the picked kind: two live agents would make A2A inbox
-            // injection ambiguous, and a stale kind ignores the user's pick.
-            // Open first so closing the last wrong tab never falls back to
-            // spawning a shell.
-            let tabs: Vec<(u64, Option<AgentKind>)> = self
-                .panes
-                .get(&a2a_broker::coordinator_pane_key(&task_id))
-                .map(|p| p.tabs.iter().map(|t| (t.id, t.agent.clone())).collect())
-                .unwrap_or_default();
-            let (open, close) = coordinator_agent_fixup(&tabs, &kind);
-            if open {
-                self.open_tab(TabKind::Agent(kind.clone()), window, cx);
-            }
-            // `close_tab` kills each tab's tmux session too.
-            for id in close {
-                self.close_tab(id, window, cx);
-            }
+            self.settle_coordinator_agent(&task_id, &kind, window, cx);
         }
         self.close_start_specialists(cx);
+    }
+
+    /// Skip (or click past) the dialog. Specialists stay as they are, but a
+    /// pending brief still starts the coordinator, on the agent it runs.
+    pub(crate) fn skip_start_specialists(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let pending = self
+            .start_specialists
+            .as_ref()
+            .filter(|d| self.brief_pending.contains(&d.task_id))
+            .and_then(|d| self.task_store.get(&d.task_id))
+            .filter(|task| super::super::coordinator::has_coordinator(task))
+            .map(|task| (task.id.clone(), task.agent_kind.clone()));
+        if let Some((task_id, kind)) = pending {
+            self.settle_coordinator_agent(&task_id, &kind, window, cx);
+        }
+        self.close_start_specialists(cx);
+    }
+
+    /// Land on the coordinator with exactly one `kind` agent, started on the
+    /// task's brief when one is pending.
+    ///
+    /// Task creation already selected the task, which opened the
+    /// coordinator's agent with the kind the task had then (the default),
+    /// before this pick and without the brief. Two live agents would make A2A
+    /// inbox injection ambiguous, and a stale kind ignores the user's pick. A
+    /// pending brief replaces even a matching agent: that one never saw it,
+    /// and has done nothing yet (this dialog was up). Open first so closing
+    /// the last old tab never falls back to spawning a shell.
+    fn settle_coordinator_agent(
+        &mut self,
+        task_id: &str,
+        kind: &AgentKind,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.select(
+            Selection::Task {
+                task_id: task_id.to_string(),
+                member_id: None,
+            },
+            window,
+            cx,
+        );
+        let tabs: Vec<(u64, Option<AgentKind>)> = self
+            .panes
+            .get(&a2a_broker::coordinator_pane_key(task_id))
+            .map(|p| p.tabs.iter().map(|t| (t.id, t.agent.clone())).collect())
+            .unwrap_or_default();
+        // An agent that cannot start on the brief keeps the one running.
+        let fresh = self.brief_pending.contains(task_id)
+            && state::takes_first_prompt(kind)
+            && !self.has_command_override(kind);
+        if !fresh {
+            self.brief_pending.remove(task_id);
+        }
+        let (open, close) = coordinator_agent_fixup(&tabs, kind, fresh);
+        if open {
+            self.open_tab(TabKind::Agent(kind.clone()), window, cx);
+        }
+        // `close_tab` kills each tab's tmux session too.
+        for id in close {
+            self.close_tab(id, window, cx);
+        }
     }
 
     fn apply_task_agent_kind(&mut self, task_id: &str, kind: AgentKind) {
@@ -181,8 +217,8 @@ impl HarnessWorkspace {
             .bg(gpui::hsla(0.0, 0.0, 0.0, 0.45))
             .on_mouse_down(
                 MouseButton::Left,
-                cx.listener(|ws, _: &MouseDownEvent, _, cx| {
-                    ws.close_start_specialists(cx);
+                cx.listener(|ws, _: &MouseDownEvent, window, cx| {
+                    ws.skip_start_specialists(window, cx);
                 }),
             )
             .child(card)
@@ -262,8 +298,8 @@ impl HarnessWorkspace {
                             .text_color(hx.tx0)
                             .cursor_pointer()
                             .child("Skip")
-                            .on_click(cx.listener(|ws, _, _, cx| {
-                                ws.close_start_specialists(cx);
+                            .on_click(cx.listener(|ws, _, window, cx| {
+                                ws.skip_start_specialists(window, cx);
                             })),
                     )
                     .child(
@@ -438,12 +474,16 @@ impl HarnessWorkspace {
 /// Task creation selects the task, which opens the coordinator's agent with
 /// the task's kind at that moment (the default); the dialog's pick comes
 /// later, so a mismatched tab is replaced rather than kept beside the new one.
+/// `fresh` (a brief is pending) replaces every agent tab, a matching one too:
+/// only a newly launched agent starts on the brief.
 fn coordinator_agent_fixup(
     tabs: &[(u64, Option<AgentKind>)],
     picked: &AgentKind,
+    fresh: bool,
 ) -> (bool, Vec<u64>) {
     let keep = tabs
         .iter()
+        .filter(|_| !fresh)
         .find(|(_, k)| k.as_ref() == Some(picked))
         .map(|(id, _)| *id);
     let close = tabs
@@ -462,7 +502,7 @@ mod tests {
     fn matching_coordinator_agent_is_kept() {
         let tabs = [(1, None), (2, Some(AgentKind::ClaudeCode))];
         assert_eq!(
-            coordinator_agent_fixup(&tabs, &AgentKind::ClaudeCode),
+            coordinator_agent_fixup(&tabs, &AgentKind::ClaudeCode, false),
             (false, vec![])
         );
     }
@@ -471,15 +511,30 @@ mod tests {
     fn wrong_kind_is_replaced() {
         let tabs = [(1, None), (2, Some(AgentKind::ClaudeCode))];
         assert_eq!(
-            coordinator_agent_fixup(&tabs, &AgentKind::Codex),
+            coordinator_agent_fixup(&tabs, &AgentKind::Codex, false),
             (true, vec![2])
+        );
+    }
+
+    #[test]
+    fn a_pending_brief_replaces_even_a_matching_agent() {
+        // The agent task creation opened never saw the brief: a fresh one
+        // starts on it, and every older agent tab goes.
+        let tabs = [
+            (1, None),
+            (2, Some(AgentKind::ClaudeCode)),
+            (3, Some(AgentKind::Codex)),
+        ];
+        assert_eq!(
+            coordinator_agent_fixup(&tabs, &AgentKind::ClaudeCode, true),
+            (true, vec![2, 3])
         );
     }
 
     #[test]
     fn no_agent_opens_one() {
         assert_eq!(
-            coordinator_agent_fixup(&[(1, None)], &AgentKind::Codex),
+            coordinator_agent_fixup(&[(1, None)], &AgentKind::Codex, false),
             (true, vec![])
         );
     }
@@ -492,7 +547,7 @@ mod tests {
             (4, Some(AgentKind::Codex)),
         ];
         assert_eq!(
-            coordinator_agent_fixup(&tabs, &AgentKind::Codex),
+            coordinator_agent_fixup(&tabs, &AgentKind::Codex, false),
             (false, vec![2, 4])
         );
     }

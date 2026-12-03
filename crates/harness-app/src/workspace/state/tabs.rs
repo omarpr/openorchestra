@@ -201,6 +201,17 @@ impl HarnessWorkspace {
         {
             return None;
         }
+        // The task's main agent starts on the brief, once: the first one
+        // launched there after New Task takes it.
+        let brief_for = match first {
+            Some(_) => None,
+            None => self.take_pending_brief(&r, &agent),
+        };
+        let first = match &brief_for {
+            Some((_, brief)) => Some(FirstTurn::Brief(brief.clone())),
+            None => first,
+        };
+        let brief_task = brief_for.map(|(tid, _)| tid);
         let tab_id = self.next_tab_id();
         let prep = self.prepare_agent_launch(&agent, &r, tab_id);
         let session = self
@@ -258,6 +269,13 @@ impl HarnessWorkspace {
                             cx,
                         );
                         return None;
+                    }
+                    // No CLI to start on it (a shell opens instead): the
+                    // next agent launched there takes the brief.
+                    if resolved.command.is_none()
+                        && let Some(tid) = &brief_task
+                    {
+                        ws.brief_pending.insert(tid.clone());
                     }
                     let command = resolved.command;
                     let pane = ws.panes.get_mut(&key)?;

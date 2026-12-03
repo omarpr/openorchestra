@@ -324,6 +324,37 @@ impl HarnessWorkspace {
         true
     }
 
+    /// The brief a `kind` agent launching in pane `r` starts on, with its
+    /// task's id, and no longer pending; `None` when the task has no pending
+    /// brief or `r` is not its main agent ([`brief_goes_to`]).
+    ///
+    /// The main agent's first launch settles the brief either way, so a
+    /// later agent there never starts on it a second time. One that cannot
+    /// take a first prompt (OpenCode, a command override) is handed the
+    /// task context its own way ([`agent_runtime::apply_task_context`]).
+    pub(crate) fn take_pending_brief(
+        &mut self,
+        r: &Resolved,
+        kind: &AgentKind,
+    ) -> Option<(String, String)> {
+        let tid = r.task_id.as_ref()?;
+        if !self.brief_pending.contains(tid) {
+            return None;
+        }
+        let task = self.task_store.get(tid)?;
+        if !brief_goes_to(task, &r.key) {
+            return None;
+        }
+        let tasks_root = self.data_dir.join("tasks");
+        let brief = worktrees::read_task_brief(&tasks_root, &task.slug);
+        let path = worktrees::task_brief_path(&tasks_root, &task.slug);
+        self.brief_pending.remove(tid);
+        if !takes_first_prompt(kind) || self.has_command_override(kind) {
+            return None;
+        }
+        Some((tid.clone(), brief_turn(&brief?, &path)))
+    }
+
     /// The user replaced `kind`'s launch command with a line of their own
     /// (Settings → Agents). Such a launch cannot take a first message.
     pub(crate) fn has_command_override(&self, kind: &AgentKind) -> bool {
@@ -441,6 +472,49 @@ pub(crate) enum FirstTurn {
         unattended: Option<Unattended>,
         link: Option<StageLink>,
     },
+    /// The task's brief, given to its main agent (the coordinator, or the
+    /// only project's agent) so it starts working on it. Only for an agent
+    /// that [`takes_first_prompt`].
+    Brief(String),
+}
+
+/// Whether `kind`'s CLI takes a first prompt as `-- <prompt>`. OpenCode's
+/// positional argument is a directory, and the rest have no first-prompt
+/// syntax we rely on: they keep the brief as task context only.
+pub(crate) fn takes_first_prompt(kind: &AgentKind) -> bool {
+    matches!(
+        kind,
+        AgentKind::ClaudeCode | AgentKind::Codex | AgentKind::Pi
+    )
+}
+
+/// Most bytes a brief may take, shell-quoted, to ride on the launch line
+/// whole. tmux refuses a command over ~16 KB, and the line also carries the
+/// agent's env and task-context args.
+const MAX_INLINE_BRIEF: usize = 4096;
+
+/// The first turn that starts an agent on `brief`: the brief itself, or for
+/// one too long for the launch line, a pointer to its file at `path`. Claude
+/// Code, Codex and Pi have the brief in their task context as well.
+pub(crate) fn brief_turn(brief: &str, path: &Path) -> String {
+    if crate::tmux::shell_quote(brief).len() <= MAX_INLINE_BRIEF {
+        return brief.to_string();
+    }
+    format!(
+        "Start on the user brief in your task context (also in {}).",
+        crate::platform::OS.shell_path(path)
+    )
+}
+
+/// Whether the agent of pane `key` is `task`'s main agent, the one its brief
+/// goes to: the coordinator of a multi-project task, and the only project of
+/// a single-project one.
+pub(crate) fn brief_goes_to(task: &worktrees::Task, key: &str) -> bool {
+    if super::coordinator::has_coordinator(task) {
+        return key == a2a_broker::coordinator_pane_key(&task.id);
+    }
+    a2a_broker::parse_task_member_pane_key(key)
+        .is_some_and(|(tid, member)| tid == task.id && member != a2a_broker::COORDINATOR_TENANT)
 }
 
 /// A factory stage's worktree, whose git link ([`super::factory_link::GitLink`])
@@ -572,6 +646,7 @@ impl FirstTurn {
                 command.args.extend(flags);
                 command.args.extend(["--".to_string(), prompt]);
             }
+            FirstTurn::Brief(brief) => command.args.extend(["--".to_string(), brief]),
         }
     }
 }
@@ -777,7 +852,7 @@ impl AgentLaunchPrep {
             None => Vec::new(),
         };
         let images = match first {
-            Some(FirstTurn::Stage { .. }) => attachments,
+            Some(FirstTurn::Stage { .. } | FirstTurn::Brief(_)) => attachments,
             _ => Vec::new(),
         };
         let command = runtime_cmd.map(|cmd| {
@@ -1399,6 +1474,97 @@ mod launch_prep_tests {
             .command
             .expect("installed");
         assert!(!reviewed.args.contains(&image), "{:?}", reviewed.args);
+    }
+
+    #[test]
+    fn a_brief_is_the_agents_first_turn() {
+        let brief = "Fix the login.\nKeep \"remember me\" and Omar's 'quick' path.";
+        let command = continuing_claude()
+            .resolve(Some(FirstTurn::Brief(brief.into())))
+            .command
+            .expect("installed");
+        assert!(
+            command.args.ends_with(&["--".into(), brief.into()]),
+            "{:?}",
+            command.args
+        );
+        // A brief starts the task: it never continues an older conversation.
+        assert!(
+            !command.args.iter().any(|a| a == "--continue"),
+            "{:?}",
+            command.args
+        );
+    }
+
+    #[test]
+    fn a_long_brief_is_pointed_to_not_pasted() {
+        let path = Path::new("/tasks/t/brief.md");
+        let short = "Fix the login.\nKeep 'remember me'.";
+        assert_eq!(brief_turn(short, path), short);
+        // tmux refuses a launch line over ~16 KB, and the line carries the
+        // env and context args too: a long brief goes as a pointer.
+        let long = "Fix the login flow. ".repeat(400);
+        let turn = brief_turn(&long, path);
+        assert!(turn.len() < 300, "{turn}");
+        assert!(turn.contains("/tasks/t/brief.md"), "{turn}");
+        // Quotes count as tmux sees them: each `'` grows to `'\''`.
+        let quoted = "'".repeat(1500);
+        assert_ne!(brief_turn(&quoted, path), quoted);
+    }
+
+    #[test]
+    fn only_some_agents_take_a_brief_as_their_first_turn() {
+        for kind in [AgentKind::ClaudeCode, AgentKind::Codex, AgentKind::Pi] {
+            assert!(takes_first_prompt(&kind), "{kind}");
+        }
+        // OpenCode's positional argument is a directory; the others have no
+        // first-prompt syntax we know. They keep the brief as context.
+        for kind in [
+            AgentKind::OpenCode,
+            AgentKind::Kimi,
+            AgentKind::Grok,
+            AgentKind::Other("cursor".into()),
+        ] {
+            assert!(!takes_first_prompt(&kind), "{kind}");
+        }
+    }
+
+    fn member(repo: &str) -> worktrees::TaskMember {
+        worktrees::TaskMember {
+            repo: repo.into(),
+            worktree_id: format!("{repo}/t"),
+            path: PathBuf::from(format!("/wt/{repo}/t")),
+            branch: "feat/t".into(),
+        }
+    }
+
+    fn task_of(members: Vec<worktrees::TaskMember>) -> worktrees::Task {
+        worktrees::Task {
+            id: "t".into(),
+            name: "t".into(),
+            slug: "t".into(),
+            home_repo: members[0].repo.clone(),
+            members,
+            agent_kind: AgentKind::ClaudeCode,
+            created_at: "0".into(),
+            archived: false,
+        }
+    }
+
+    #[test]
+    fn the_brief_goes_to_the_coordinator_of_a_multi_project_task() {
+        let task = task_of(vec![member("api"), member("web")]);
+        assert!(brief_goes_to(&task, &a2a_broker::coordinator_pane_key("t")));
+        assert!(!brief_goes_to(&task, &a2a_broker::task_member_pane_key("t", "api/t")));
+        assert!(!brief_goes_to(&task, &a2a_broker::coordinator_pane_key("other")));
+    }
+
+    #[test]
+    fn the_brief_goes_to_the_only_project_of_a_single_project_task() {
+        let task = task_of(vec![member("api")]);
+        assert!(brief_goes_to(&task, &a2a_broker::task_member_pane_key("t", "api/t")));
+        assert!(!brief_goes_to(&task, &a2a_broker::task_member_pane_key("other", "api/t")));
+        assert!(!brief_goes_to(&task, "main:api"));
     }
 
     #[test]
