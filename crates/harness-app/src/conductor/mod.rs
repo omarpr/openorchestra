@@ -18,7 +18,32 @@ use std::time::{Duration, Instant};
 
 use agent_runtime::{AgentKind, AgentState, WaitReason};
 
+use activity::{Activity, Doing};
 use scene::{BOW_FRAMES, CONDUCT_FRAMES, Pose};
+
+/// What an agent's indicator shows: its spinner's glyph follows what it is
+/// doing, or what it is waiting on you for.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Look {
+    /// Idle, unknown, or not there: no indicator.
+    Rest,
+    /// Working. `None` when nothing says on what (an agent whose hook
+    /// reports no tools): the plain spinner.
+    Working(Option<Doing>),
+    /// Waiting on your answer to a question or a plan it put to you. Claude
+    /// Code stays "running" while one is open; a wait that follows it (a
+    /// notification about the same dialog) is still that question.
+    Asking,
+    Waiting(WaitReason),
+}
+
+impl Look {
+    /// It needs you: waiting, or asking you something mid-turn (Claude Code
+    /// stays "running" while its question is open).
+    pub fn needs_you(self) -> bool {
+        matches!(self, Look::Waiting(_) | Look::Asking)
+    }
+}
 
 /// One frame of the beat pattern. 24 per bar ≈ 143 bpm in 4/4: brisk, but
 /// slow enough that the arc reads as a gesture rather than a flicker.
@@ -27,7 +52,7 @@ const BOW_FRAME: Duration = Duration::from_millis(85);
 const BLINK: Duration = Duration::from_millis(140);
 /// How many agents the bubble lists before summarizing the rest.
 pub const MAX_LINES: usize = 3;
-/// How often the visible agents' transcripts are re-read.
+/// How often the working agents' transcripts are re-read.
 const ACTIVITY_EVERY: Duration = Duration::from_millis(900);
 /// How long a "finished" / "needs you" announcement holds its line.
 const ANNOUNCE_FOR: Duration = Duration::from_secs(8);
@@ -60,6 +85,9 @@ struct Tracked {
     session_file: Option<PathBuf>,
     /// The tool its hook last said it was about to run.
     tool: Option<agent_runtime::ToolCall>,
+    /// It put a question or a plan to you and you haven't answered: kept
+    /// through a wait that follows, cleared once it works on or stops.
+    asking: bool,
     /// When its status record last changed (state or timestamp): every
     /// observed signal is one, as the watcher drops repeats.
     signaled_at: Instant,
@@ -99,6 +127,8 @@ pub struct Caption {
     /// Worth interrupting you for: an announcement, or an agent waiting on
     /// you. Live "working…" lines are not.
     pub urgent: bool,
+    /// What its spinner draws; [`Look::Rest`] for an announcement.
+    pub look: Look,
 }
 
 impl View {
@@ -117,8 +147,11 @@ pub struct Conductor {
     blink_until: Option<Instant>,
     next_blink: Instant,
     seed: u64,
-    activity: HashMap<AgentTarget, String>,
+    activity: HashMap<AgentTarget, Activity>,
     activity_read: Option<Instant>,
+    /// What each activity was last read from: the transcript's length and
+    /// mtime, and the announced tool. Unchanged means the read is skipped.
+    activity_source: HashMap<AgentTarget, ActivitySource>,
     /// Waiting agents you've already gone to see: they leave the bubble
     /// (and stop his cue) until they wait on you again.
     seen: HashSet<AgentTarget>,
@@ -139,9 +172,40 @@ impl Default for Conductor {
             seed: 0x9E37_79B9_7F4A_7C15,
             activity: HashMap::new(),
             activity_read: None,
+            activity_source: HashMap::new(),
             seen: HashSet::new(),
             last_selected: None,
         }
+    }
+}
+
+/// How urgent a state is, for picking one agent to stand for several.
+fn state_rank(state: AgentState) -> u8 {
+    match state {
+        AgentState::Unknown => 0,
+        AgentState::Idle => 1,
+        AgentState::Running => 2,
+        AgentState::Waiting => 3,
+    }
+}
+
+/// What an activity was read from; see [`Conductor::activity_source`].
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct ActivitySource {
+    len: u64,
+    modified: std::time::SystemTime,
+    tool_id: Option<String>,
+}
+
+impl ActivitySource {
+    /// `None` without a readable transcript: then there is nothing to skip.
+    fn of(t: &Tracked) -> Option<Self> {
+        let meta = std::fs::metadata(t.session_file.as_deref()?).ok()?;
+        Some(Self {
+            len: meta.len(),
+            modified: meta.modified().ok()?,
+            tool_id: t.tool.as_ref().and_then(|call| call.id.clone()),
+        })
     }
 }
 
@@ -199,6 +263,7 @@ impl Conductor {
                 since: legacy_state.and_then(|tracked| tracked.since),
                 session_file: None,
                 tool: None,
+                asking: false,
                 signaled_at: now,
             });
         t.signaled_at = now;
@@ -208,6 +273,31 @@ impl Conductor {
         if session_file.is_some() {
             t.session_file = session_file;
         }
+        // The announced tool is the live answer at once; the transcript, read
+        // on the next refresh, says when it finished. A Claude Code turn with
+        // no tool yet has just been prompted: it is thinking.
+        if state == AgentState::Running {
+            match &tool {
+                Some(call) => {
+                    self.activity
+                        .insert(target.clone(), Activity::of_tool(&call.name, &call.input));
+                }
+                None if t.kind == AgentKind::ClaudeCode => {
+                    self.activity
+                        .insert(target.clone(), Activity::new(Doing::Thinking, "Thinking"));
+                }
+                None => {
+                    self.activity.remove(target);
+                }
+            }
+        }
+        t.asking = match state {
+            AgentState::Running => tool
+                .as_ref()
+                .is_some_and(|call| activity::classify_tool(&call.name) == Doing::AskingYou),
+            AgentState::Waiting => t.asking,
+            AgentState::Idle | AgentState::Unknown => false,
+        };
         t.tool = tool;
         // Re-read promptly: a new tool is news.
         self.activity_read = None;
@@ -222,6 +312,7 @@ impl Conductor {
         };
         if state != AgentState::Running {
             self.activity.remove(target);
+            self.activity_source.remove(target);
         }
         // Seeing a wait only dismisses that wait: a fresh one (or the agent
         // moving on) brings it back. Repeated Waiting refreshes keep it seen.
@@ -234,6 +325,76 @@ impl Conductor {
         }
         t.state = state;
         previous
+    }
+
+    /// Re-read the working Claude Code agents' transcripts, at most every
+    /// [`ACTIVITY_EVERY`]: the spinners and the caption both follow what they
+    /// say. A transcript that hasn't changed since its last read, with the
+    /// same tool announced, is not read again.
+    pub fn refresh_activity(&mut self, now: Instant) {
+        if self
+            .activity_read
+            .is_some_and(|t| now.duration_since(t) < ACTIVITY_EVERY)
+        {
+            return;
+        }
+        self.activity_read = Some(now);
+        for (target, t) in &self.agents {
+            if t.state != AgentState::Running || t.kind != AgentKind::ClaudeCode {
+                continue;
+            }
+            let source = ActivitySource::of(t);
+            if source.is_some() && self.activity_source.get(target) == source.as_ref() {
+                continue;
+            }
+            // Nothing readable yet (no transcript, or nothing in it this
+            // build knows): a working Claude Code agent is thinking.
+            let a = activity::current(t.tool.as_ref(), t.session_file.as_deref())
+                .unwrap_or_else(|| Activity::new(Doing::Thinking, "Thinking"));
+            self.activity.insert(target.clone(), a);
+            match source {
+                Some(source) => self.activity_source.insert(target.clone(), source),
+                None => self.activity_source.remove(target),
+            };
+        }
+    }
+
+    /// What `target`'s indicator shows.
+    pub fn look(&self, target: &AgentTarget) -> Look {
+        self.agents
+            .get(target)
+            .map_or(Look::Rest, |t| self.look_of(target, t))
+    }
+
+    /// The caption for what `target` is doing ("Editing main.rs"), while it
+    /// works.
+    pub fn activity_text(&self, target: &AgentTarget) -> Option<&str> {
+        self.activity.get(target).map(|a| a.text.as_str())
+    }
+
+    /// The indicator for every agent under `root` that `keep` accepts, picked
+    /// the way [`Self::root_state_where`] picks the state: the most urgent
+    /// agent's, and among equals the one that reported last.
+    pub fn root_look_where(&self, root: &Path, keep: impl Fn(&AgentTarget) -> bool) -> Look {
+        self.agents
+            .iter()
+            .filter(|(target, _)| target.root == root && keep(target))
+            .max_by_key(|(target, t)| (state_rank(t.state), t.signaled_at, target.tab_id))
+            .map_or(Look::Rest, |(target, t)| self.look_of(target, t))
+    }
+
+    fn look_of(&self, target: &AgentTarget, t: &Tracked) -> Look {
+        match t.state {
+            // The transcript says when the question was answered: the
+            // activity moves on to thinking, and so does the look.
+            AgentState::Running => match self.activity.get(target).map(|a| a.doing) {
+                Some(Doing::AskingYou) => Look::Asking,
+                doing => Look::Working(doing),
+            },
+            AgentState::Waiting if t.asking => Look::Asking,
+            AgentState::Waiting => Look::Waiting(t.reason),
+            AgentState::Idle | AgentState::Unknown => Look::Rest,
+        }
     }
 
     pub fn state(&self, target: &AgentTarget) -> Option<AgentState> {
@@ -300,12 +461,7 @@ impl Conductor {
             .iter()
             .filter(|(target, _)| target.root == root && keep(target))
             .map(|(_, tracked)| tracked.state)
-            .max_by_key(|state| match state {
-                AgentState::Unknown => 0,
-                AgentState::Idle => 1,
-                AgentState::Running => 2,
-                AgentState::Waiting => 3,
-            })
+            .max_by_key(|state| state_rank(*state))
             .unwrap_or(AgentState::Unknown)
     }
 
@@ -322,6 +478,7 @@ impl Conductor {
 
     fn remove(&mut self, target: &AgentTarget) -> Option<Tracked> {
         self.activity.remove(target);
+        self.activity_source.remove(target);
         self.seen.remove(target);
         self.announcements.retain(|a| &a.target != target);
         self.agents.remove(target)
@@ -425,7 +582,7 @@ impl Conductor {
                 } else {
                     "Working"
                 };
-                let doing = self.activity.get(path).map_or(fallback, String::as_str);
+                let doing = self.activity.get(path).map_or(fallback, |a| a.text.as_str());
                 match (doing, &elapsed) {
                     ("Thinking" | "Working", Some(e)) => format!("{doing} for {e}…"),
                     (_, Some(e)) => format!("{doing}… · {e}"),
@@ -477,22 +634,7 @@ impl Conductor {
         let room = MAX_LINES.saturating_sub(self.announcements.len().min(MAX_LINES));
         let shown: Vec<AgentTarget> = active.iter().take(room).cloned().collect();
 
-        // Keep the visible agents' activity fresh.
-        if self
-            .activity_read
-            .is_none_or(|t| now.duration_since(t) >= ACTIVITY_EVERY)
-        {
-            self.activity_read = Some(now);
-            for path in &shown {
-                let t = &self.agents[path];
-                if t.state == AgentState::Running && t.kind == AgentKind::ClaudeCode {
-                    match activity::current(t.tool.as_ref(), t.session_file.as_deref()) {
-                        Some(a) => self.activity.insert(path.clone(), a),
-                        None => self.activity.remove(path),
-                    };
-                }
-            }
-        }
+        self.refresh_activity(now);
 
         let bowing = self.bow_started.and_then(|s| {
             let f = (now.duration_since(s).as_millis() / BOW_FRAME.as_millis()) as usize;
@@ -531,6 +673,7 @@ impl Conductor {
                 nav: a.nav.clone(),
                 announcement: true,
                 urgent: true,
+                look: Look::Rest,
             })
             .collect();
         for path in &shown {
@@ -541,6 +684,7 @@ impl Conductor {
                 nav: nav_for(path, &t.kind),
                 announcement: false,
                 urgent: t.state == AgentState::Waiting,
+                look: self.look_of(path, t),
             });
         }
 
@@ -657,6 +801,119 @@ mod tests {
         assert_eq!(conductor.waiting_tab_where(root, |t| t.tab_id != Some(8)), Some(9));
         assert_eq!(conductor.waiting_tab_where(root, |_| false), None);
         assert_eq!(conductor.root_state(root), AgentState::Waiting);
+    }
+
+    fn call(name: &str, input: serde_json::Value) -> Option<agent_runtime::ToolCall> {
+        Some(agent_runtime::ToolCall { name: name.into(), id: None, input })
+    }
+
+    #[test]
+    fn the_look_follows_the_announced_tool_and_the_wait() {
+        let now = Instant::now();
+        let target = AgentTarget::new(Path::new("/wt"), Some(3));
+        let mut c = Conductor::default();
+        let observe = |c: &mut Conductor, state, reason, tool| {
+            c.observe(&target, AgentKind::ClaudeCode, state, reason, None, tool, "(app)".into(), now)
+        };
+        assert_eq!(c.look(&target), Look::Rest);
+        // Prompted, no tool yet: thinking, and still so once a refresh finds
+        // no transcript to read.
+        observe(&mut c, AgentState::Running, WaitReason::None, None);
+        assert_eq!(c.look(&target), Look::Working(Some(Doing::Thinking)));
+        c.refresh_activity(now);
+        assert_eq!(c.look(&target), Look::Working(Some(Doing::Thinking)));
+        observe(
+            &mut c,
+            AgentState::Running,
+            WaitReason::None,
+            call("Bash", serde_json::json!({ "command": "cargo test" })),
+        );
+        assert_eq!(c.look(&target), Look::Working(Some(Doing::RunningCode)));
+        assert_eq!(c.activity_text(&target), Some("Running cargo test"));
+        observe(&mut c, AgentState::Running, WaitReason::None, call("AskUserQuestion", serde_json::json!({})));
+        assert_eq!(c.look(&target), Look::Asking);
+        assert!(c.look(&target).needs_you());
+        // A notification about that open question is still the question.
+        observe(&mut c, AgentState::Waiting, WaitReason::PermissionPrompt, None);
+        assert_eq!(c.look(&target), Look::Asking);
+        // Working on, then a real permission prompt: the padlock.
+        observe(&mut c, AgentState::Running, WaitReason::None, call("Edit", serde_json::json!({})));
+        assert_eq!(c.look(&target), Look::Working(Some(Doing::Writing)));
+        observe(&mut c, AgentState::Waiting, WaitReason::PermissionPrompt, None);
+        assert_eq!(c.look(&target), Look::Waiting(WaitReason::PermissionPrompt));
+        assert_eq!(c.activity_text(&target), None);
+        observe(&mut c, AgentState::Idle, WaitReason::TurnComplete, None);
+        assert_eq!(c.look(&target), Look::Rest);
+    }
+
+    #[test]
+    fn an_agent_that_reports_no_tools_gets_the_plain_spinner() {
+        let now = Instant::now();
+        let target = AgentTarget::new(Path::new("/wt"), Some(4));
+        let mut c = Conductor::default();
+        c.observe(&target, AgentKind::Codex, AgentState::Running, WaitReason::None, None, None, "(app)".into(), now);
+        assert_eq!(c.look(&target), Look::Working(None));
+        c.observe(
+            &target,
+            AgentKind::Codex,
+            AgentState::Running,
+            WaitReason::None,
+            None,
+            call("shell", serde_json::json!({})),
+            "(app)".into(),
+            now,
+        );
+        assert_eq!(c.look(&target), Look::Working(Some(Doing::RunningCode)));
+    }
+
+    #[test]
+    fn a_roots_look_is_its_most_urgent_then_latest_agent() {
+        let t0 = Instant::now();
+        let root = Path::new("/wt");
+        let mut c = Conductor::default();
+        let tab = |id| AgentTarget::new(root, Some(id));
+        let run = |c: &mut Conductor, id, tool: &str, at| {
+            c.observe(&tab(id), AgentKind::ClaudeCode, AgentState::Running, WaitReason::None, None, call(tool, serde_json::json!({})), "(app)".into(), at);
+        };
+        run(&mut c, 1, "Read", t0);
+        run(&mut c, 2, "Edit", t0 + Duration::from_secs(1));
+        assert_eq!(c.root_look_where(root, |_| true), Look::Working(Some(Doing::Writing)));
+        // A filtered-out tab doesn't stand for the root.
+        assert_eq!(
+            c.root_look_where(root, |t| t.tab_id != Some(2)),
+            Look::Working(Some(Doing::Searching))
+        );
+        c.observe(&tab(1), AgentKind::ClaudeCode, AgentState::Waiting, WaitReason::PermissionPrompt, None, None, "(app)".into(), t0);
+        assert_eq!(c.root_look_where(root, |_| true), Look::Waiting(WaitReason::PermissionPrompt));
+        assert_eq!(c.root_look_where(root, |_| false), Look::Rest);
+    }
+
+    #[test]
+    fn refreshing_reads_a_finished_tool_as_thinking() {
+        let dir = tempfile::tempdir().unwrap();
+        let transcript = dir.path().join("t.jsonl");
+        std::fs::write(&transcript, "").unwrap();
+        let t0 = Instant::now();
+        let target = AgentTarget::new(dir.path(), Some(5));
+        let mut c = Conductor::default();
+        let bash = agent_runtime::ToolCall {
+            name: "Bash".into(),
+            id: Some("toolu_1".into()),
+            input: serde_json::json!({ "command": "make" }),
+        };
+        c.observe(&target, AgentKind::ClaudeCode, AgentState::Running, WaitReason::None, Some(transcript.clone()), Some(bash), "(app)".into(), t0);
+        c.refresh_activity(t0);
+        assert_eq!(c.look(&target), Look::Working(Some(Doing::RunningCode)));
+        std::fs::write(
+            &transcript,
+            "{\"type\":\"user\",\"message\":{\"content\":[{\"type\":\"tool_result\",\"tool_use_id\":\"toolu_1\"}]}}\n",
+        )
+        .unwrap();
+        // Throttled: too soon to look again.
+        c.refresh_activity(t0 + Duration::from_millis(100));
+        assert_eq!(c.look(&target), Look::Working(Some(Doing::RunningCode)));
+        c.refresh_activity(t0 + ACTIVITY_EVERY);
+        assert_eq!(c.look(&target), Look::Working(Some(Doing::Thinking)));
     }
 
     #[test]

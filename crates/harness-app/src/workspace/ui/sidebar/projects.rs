@@ -334,11 +334,11 @@ impl HarnessWorkspace {
             .iter()
             .flat_map(|t| t.members.iter())
             .find(|m| m.worktree_id == wt.id);
-        let agent = self
-            .agent_status
-            .get(&wt.path)
-            .copied()
-            .unwrap_or(AgentState::Unknown);
+        let look = self.agent_look(&wt.path);
+        let agent = tile_state(
+            self.agent_status.get(&wt.path).copied().unwrap_or(AgentState::Unknown),
+            look,
+        );
         let ending = self.ending_for(wt.task_id.as_deref(), &wt.id);
         // Rename acts on the owning task (that is what the menu keys on), so
         // the field opens here as well as on the TASKS card — before, a rename
@@ -432,7 +432,7 @@ impl HarnessWorkspace {
                             .child(match ending {
                                 Some(kind) => busy_pill(hx, kind.doing_label(), self.anim_secs())
                                     .into_any_element(),
-                                None => agent_pill(hx, agent, self.anim_secs()).into_any_element(),
+                                None => agent_pill(hx, look, self.anim_secs()).into_any_element(),
                             }),
                     )
                     .child(subtitle),
@@ -552,11 +552,11 @@ impl HarnessWorkspace {
         // Live agent state on the main checkout — main is first-class (D8
         // revised), so an agent run on it shows the same pill a worktree does,
         // keyed on the repo root the status watcher now watches.
-        let agent = self
-            .agent_status
-            .get(&repo.repo_root)
-            .copied()
-            .unwrap_or(AgentState::Unknown);
+        let look = self.agent_look(&repo.repo_root);
+        let agent = tile_state(
+            self.agent_status.get(&repo.repo_root).copied().unwrap_or(AgentState::Unknown),
+            look,
+        );
 
         let title = if repo.head_branch.is_empty() {
             "Checkout"
@@ -626,7 +626,7 @@ impl HarnessWorkspace {
                                 format!("remote-dot-main-{}", repo.name),
                                 &format!("main:{}", repo.name),
                             ))
-                            .child(agent_pill(hx, agent, self.anim_secs())),
+                            .child(agent_pill(hx, look, self.anim_secs())),
                     )
                     .child(subtitle),
             )

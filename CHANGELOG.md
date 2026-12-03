@@ -12,6 +12,10 @@ Unreleased is empty.
 
 ## Unreleased
 
+### Added
+
+- An agent's spinner shows what it is doing: a small animated mark for thinking, searching or reading, writing, running a command, handing work to a helper or using another tool. It shows on its tab, its sidebar row and the conductor's caption. While it waits on you, a question mark means it asked you something and a padlock means it needs your OK. A tab's spinner names the activity on hover. Agents that report no tools keep the plain spinner.
+
 ### Changed
 
 - The editor and terminal are built on Zed v1.31.0 (from v1.28.1), and the other dependencies of the app and the phone client are updated to their latest compatible releases. On this version the status bar under a file tab shows Zed's file tree and Git buttons again; they have no effect there.

@@ -1,6 +1,7 @@
 //! Split out of `workspace.rs` (see its module docs). Pure relocation:
 //! `impl HarnessWorkspace` methods for this feature area.
 
+use crate::conductor::Look;
 use super::super::*;
 use crate::workspace::remote::{mark_note, remote_menu_item};
 
@@ -566,13 +567,22 @@ impl HarnessWorkspace {
         // This tab's own agent is working: the sidebar's RUNNING spinner,
         // on the same clock, so with several agents in one task or project
         // you can see which of them is busy.
-        let running = match (&tab.agent, &resolved) {
+        let (look, caption) = match (&tab.agent, &resolved) {
             (Some(kind), Some(r)) => {
-                self.agent_tab_state(&r.path, tab.id, kind) == Some(AgentState::Running)
+                let (look, caption) = self.agent_tab_look(&r.path, tab.id, kind);
+                // A working tab spins, and one whose question is open shows
+                // it; any other wait is the sidebar's to say (and its
+                // notification's).
+                match look {
+                    Look::Working(_) | Look::Asking => (look, caption),
+                    _ => (Look::Rest, None),
+                }
             }
-            _ => false,
+            _ => (Look::Rest, None),
         };
-        let running = tab_running(running, overview_running(tab));
+        let running = tab_running(look != Look::Rest, overview_running(tab));
+        // A generating Review Overview has nothing to report but the arc.
+        let look = if look == Look::Rest { Look::Working(None) } else { look };
         let spin_t = self.anim_secs();
         let key = resolved.map(|r| r.key).unwrap_or_default();
         let remote_on = self.remote_is_marked(&key, tab.id);
@@ -631,7 +641,7 @@ impl HarnessWorkspace {
             // After the icon: the mark says which agent, the spinner that it
             // is working.
             .when(running, |d| {
-                d.child(tab_running_spinner(hx, tab.id, spin_t))
+                d.child(tab_running_spinner(hx, tab.id, look, caption, spin_t))
             })
             .when(remote_menu, |d| {
                 d.on_mouse_down(

@@ -2,6 +2,7 @@
 //! widgets (agent pill, CI summary, tool chips).
 
 use super::ui::sidebar::SidebarSection;
+use crate::conductor::Look;
 use super::*;
 
 impl Focusable for HarnessWorkspace {
@@ -579,6 +580,9 @@ impl HarnessWorkspace {
                 cx.background_executor().timer(INDICATOR_FRAME).await;
                 let keep = view
                     .update(cx, |ws, cx| {
+                        // The spinners draw what each agent is doing: keep
+                        // that fresh (it throttles itself), conductor or not.
+                        ws.conductor.refresh_activity(std::time::Instant::now());
                         let keep = animating(ws);
                         ws.indicator_ticking = keep;
                         cx.notify();
@@ -639,33 +643,19 @@ pub(crate) fn spin_arc(color: gpui::Rgba, track: gpui::Rgba, size: f32, t: f32) 
         )
 }
 
-/// The agent state pill: a spinning accent arc while running, a breathing
-/// amber dot while waiting on you. `t` is the shared animation clock in
-/// seconds.
+/// The agent state pill: RUNNING in accent while it works, WAITING in amber
+/// while it waits on you (or asks you something mid-turn), led by the glyph
+/// of what it is doing or waiting on ([`super::glyphs`]). `t` is the shared
+/// animation clock in seconds.
 ///
 /// Nothing at all at rest. Nearly every row is idle nearly all the time, so an
 /// IDLE pill on each one was noise that also made RUNNING and WAITING — the
 /// states worth a glance — harder to spot.
-pub(crate) fn agent_pill(hx: &HarnessTheme, state: AgentState, t: f32) -> AnyElement {
-    let (color, label) = match state {
-        AgentState::Running => (hx.accent, "RUNNING"),
-        AgentState::Waiting => (hx.amber, "WAITING"),
-        AgentState::Idle | AgentState::Unknown => return div().into_any_element(),
-    };
-    let bg = tint(color, 0.16);
-    let size = px(10.0);
-    let indicator = if state == AgentState::Running {
-        spin_arc(color, tint(color, 0.3), 10.0, t)
-    } else {
-        // Waiting: eased breathing between 35% and 100%.
-        let phase = (t / PULSE_PERIOD).fract() * std::f32::consts::TAU;
-        let level = 0.35 + 0.65 * (0.5 - 0.5 * phase.cos());
-        div()
-            .size(size)
-            .flex()
-            .items_center()
-            .justify_center()
-            .child(div().size(px(7.0)).rounded_full().bg(color).opacity(level))
+pub(crate) fn agent_pill(hx: &HarnessTheme, look: Look, t: f32) -> AnyElement {
+    let (color, label) = match look {
+        Look::Rest => return div().into_any_element(),
+        look if look.needs_you() => (hx.amber, "WAITING"),
+        _ => (hx.accent, "RUNNING"),
     };
     div()
         .flex_none()
@@ -675,18 +665,18 @@ pub(crate) fn agent_pill(hx: &HarnessTheme, state: AgentState, t: f32) -> AnyEle
         .px_1p5()
         .py_0p5()
         .rounded_full()
-        .bg(bg)
+        .bg(tint(color, 0.16))
         .text_xs()
         .text_color(color)
-        .child(indicator)
+        .children(super::glyphs::activity_spinner(hx, look, 10.0, t))
         .child(label)
         .into_any_element()
 }
 
 /// [`agent_pill`] as an optional child: `None` at rest, so a row with a flex
 /// gap doesn't spend one on an empty pill at its end.
-pub(crate) fn agent_pill_opt(hx: &HarnessTheme, state: AgentState, t: f32) -> Option<AnyElement> {
-    matches!(state, AgentState::Running | AgentState::Waiting).then(|| agent_pill(hx, state, t))
+pub(crate) fn agent_pill_opt(hx: &HarnessTheme, look: Look, t: f32) -> Option<AnyElement> {
+    (look != Look::Rest).then(|| agent_pill(hx, look, t))
 }
 
 /// A task agent that should be running but is not. Same shape as
@@ -745,6 +735,17 @@ pub(crate) const ICON_WORKTREE: &str = "icons/git_branch.svg";
 /// glow while it waits on you. Colour only where it says something — at rest
 /// every row is the same quiet grey, so the one that needs you stands out.
 /// The glow breathes on the same clock and period as the WAITING pill's dot.
+/// The state a row's tile shows: its agents' state, except that an agent
+/// asking you something mid-turn (still "running" to its hook) waits on you,
+/// as its pill says.
+pub(crate) fn tile_state(state: AgentState, look: Look) -> AgentState {
+    if look.needs_you() {
+        AgentState::Waiting
+    } else {
+        state
+    }
+}
+
 pub(crate) fn state_tile(
     hx: &HarnessTheme,
     icon: &'static str,

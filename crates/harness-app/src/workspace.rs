@@ -1251,6 +1251,7 @@ mod actions;
 mod agents;
 mod construct;
 mod diff_rows;
+pub(crate) mod glyphs;
 mod navigation;
 mod prefs;
 mod render;

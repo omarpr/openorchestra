@@ -113,6 +113,13 @@ impl HarnessWorkspace {
         self.agent_status.insert(root.to_path_buf(), state);
     }
 
+    /// What the indicator for `root` shows: the agent [`Self::agent_status`]
+    /// stands for, with what it is doing. Leaves out the same tabs.
+    pub(crate) fn agent_look(&self, root: &Path) -> crate::conductor::Look {
+        self.conductor
+            .root_look_where(root, |t| !self.factory_finished_tab(root, t.tab_id))
+    }
+
     /// The pane key for a main checkout, worktree, or task coordinator.
     fn pane_key_for_path(&self, path: &Path) -> Option<String> {
         for repo in &self.data.repos {
@@ -225,6 +232,21 @@ impl HarnessWorkspace {
     ) -> Option<AgentState> {
         let target = self.agent_selection_target(AgentTarget::new(root, Some(tab_id)), kind);
         self.conductor.state(&target)
+    }
+
+    /// What a tab's spinner shows, and the caption for it ("Editing
+    /// main.rs").
+    pub(crate) fn agent_tab_look(
+        &self,
+        root: &Path,
+        tab_id: u64,
+        kind: &AgentKind,
+    ) -> (crate::conductor::Look, Option<String>) {
+        let target = self.agent_selection_target(AgentTarget::new(root, Some(tab_id)), kind);
+        (
+            self.conductor.look(&target),
+            self.conductor.activity_text(&target).map(str::to_owned),
+        )
     }
 
     /// The conductor record for the selected tab. A legacy untagged record is
