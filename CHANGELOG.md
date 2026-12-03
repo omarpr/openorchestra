@@ -12,6 +12,10 @@ Unreleased is empty.
 
 ## Unreleased
 
+### Changed
+
+- The editor and terminal are built on Zed v1.31.0 (from v1.28.1), and the other dependencies of the app and the phone client are updated to their latest compatible releases. On this version the status bar under a file tab shows Zed's file tree and Git buttons again; they have no effect there.
+
 ### Fixed
 
 - A task's brief now starts its main agent: on a multi-project task, the coordinator starts on it once Start agents finishes or is skipped; on a one-project task, the first agent tab you open starts on it. This works with Claude Code, Codex and Pi (a very long brief is pointed to rather than pasted); with other agents, and in factory runs, nothing changes. Before, Claude Code got the brief only as background context and sat waiting.

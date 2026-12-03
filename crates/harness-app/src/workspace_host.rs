@@ -320,20 +320,10 @@ fn build_workspace(
     // The Editor tab is a full IDE: its file tree starts open, as zed's does.
     //
     // Its status bar keeps zed's dock buttons — that bar is how you switch
-    // between the file tree and the Git panel. The service workspace's docks
-    // never open, so its buttons would only toggle hidden docks: remove them
-    // from THIS workspace's status bar. (The panels' `button` setting can't
-    // do this — it is global, and hiding it there emptied the Editor tab's
-    // bar too.)
-    if mode == HostedMode::Service {
-        workspace.update(cx, |ws, cx| {
-            ws.status_bar().update(cx, |bar, cx| {
-                while let Some(ix) = bar.position_of_item::<workspace::dock::PanelButtons>() {
-                    bar.remove_item_at(ix, cx);
-                }
-            });
-        });
-    }
+    // between the file tree and the Git panel. The service workspace's bar
+    // shows them too: zed v1.29 removed the StatusBar calls that took them
+    // out of one workspace's bar, and the panels' `button` setting is global
+    // (hiding it there empties the Editor tab's bar as well).
     dock_panel(
         &workspace,
         "project_panel",

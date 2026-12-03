@@ -76,7 +76,7 @@ Three subsystems, cleanly separable:
 
 GPUI is Zed's GPU-accelerated UI framework, licensed **Apache-2.0** and usable standalone. Not published as a stable crates.io release; we depend on a **pinned git revision** of `zed-industries/zed` and upgrade deliberately, keeping gpui and the editor crates on the same revision.
 
-**Pinned rev:** tag **`v1.28.1`**, commit `e8bc16acee5ae1937600d571d441c4b5d7b0d288` (bumped from `v1.11.3`, the rev Spikes 1/3/4 proved, via `v1.27.0` / `c84af5b9…`). The pin lives in `harness-app/Cargo.toml`, whose header comment names the tag.
+**Pinned rev:** tag **`v1.31.0`**, commit `d62d34e7670e83f6972ce583a54530bab66e8d9e` (bumped from `v1.11.3`, the rev Spikes 1/3/4 proved, via `v1.27.0` / `c84af5b9…` and `v1.28.1` / `e8bc16ac…`). The pin lives in `harness-app/Cargo.toml`, whose header comment names the tag.
 
 Two out-of-tree consumption facts discovered during the spikes, now standing upgrade discipline:
 
