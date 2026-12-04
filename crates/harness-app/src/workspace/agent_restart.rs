@@ -8,11 +8,12 @@
 
 use super::*;
 
-/// What the coordinator is told after a restart: answers to its open `oo`
-/// asks that came while it was gone could not be typed into it, but the hub
-/// keeps them, and `oo wait <id>` returns them.
+/// What the coordinator is told after a restart. The restarted agent runs
+/// in a new tab with a new `oo` identity, so answers to the asks it had
+/// open can't reach it (not even through `oo wait`, which only the asking
+/// tab may use): it asks again whatever it still needs.
 const COORDINATOR_RESTART_NUDGE: &str = "[openOrchestra] You were restarted. Answers to asks you \
-had open may have come while you were away: run oo wait <id> for each one, check oo agents, and \
+had open before can't reach you now: check oo agents, ask again anything you still need, and \
 report to the user anything that finished.";
 
 impl HarnessWorkspace {
@@ -179,7 +180,10 @@ mod tests {
             assert!(!COORDINATOR_RESTART_NUDGE.contains(gone), "{gone}");
         }
         assert!(!COORDINATOR_RESTART_NUDGE.contains("a2a"));
-        assert!(COORDINATOR_RESTART_NUDGE.contains("oo wait <id>"));
+        // Its old asks belong to the tab it had before: `oo wait` on them
+        // is refused, so it isn't told to.
+        assert!(!COORDINATOR_RESTART_NUDGE.contains("oo wait"));
+        assert!(COORDINATOR_RESTART_NUDGE.contains("ask again"));
         assert!(!COORDINATOR_RESTART_NUDGE.contains('\n'));
     }
 }
