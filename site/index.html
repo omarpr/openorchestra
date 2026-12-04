@@ -319,7 +319,7 @@
       <div class="card"><h3>Embedded Zed editor</h3><p>Zed's own editor with language servers, go to definition, <kbd>⌘P</kbd> quick open and project search. No jumping to another IDE.</p></div>
       <div class="card"><h3>Diff review built for agents</h3><p>Split or unified diffs, any comparison base, reviewed checkboxes and line comments you can hand back to the agent.</p></div>
       <div class="card"><h3>Agents keep running</h3><p>Every tab runs in tmux, so agents keep working when you quit or the app crashes. Reopen and they reattach.</p></div>
-      <div class="card"><h3>Multi-repo tasks</h3><p>One specialist agent per repo and a coordinator that delegates to them over a local A2A broker.</p></div>
+      <div class="card"><h3>Multi-repo tasks</h3><p>One specialist agent per repo and a coordinator that hands each one its part. Agents ask each other with the <code>oo</code> command, and can ask you to let a helper agent join, which opens as a new tab once you approve.</p></div>
       <div class="card"><h3>AI review overview</h3><p>Generate a review of the branch with Claude Code, Codex, Grok or pi, and follow its links straight into the code.</p></div>
       <div class="card"><h3>PRs, CI and notifications</h3><p>The sidebar tracks agent activity, Git changes, pull requests and CI. Native notifications take you to agents that need you. A task's pull request is watched for review comments, failing CI and merge conflicts, and you can merge it from the task's menu.</p></div>
       <div class="card"><h3>Phone and tablet access</h3><p>Follow and reply to agents from your phone on your local network. No cloud relay.</p></div>
@@ -349,7 +349,7 @@
           <tr><th>Request → spec → build → agent review → in-app check → draft PR</th><td class="us"><strong>Yes</strong>, the software factory</td><td>Not documented (Routines run a saved prompt from a webhook)</td><td>No</td></tr>
           <tr><th>Editing in the app</th><td class="us"><strong>Embedded Zed</strong>, with language servers and project search</td><td>Diff viewer; open the workspace in your IDE</td><td>Diff tab</td></tr>
           <tr><th>Agents keep running after you quit</th><td class="us">Yes (tmux; a bundled session host on Windows)</td><td>Not documented</td><td>Yes, through tmux</td></tr>
-          <tr><th>One task across several repos, with a coordinator agent</th><td class="us">Yes, over a local A2A broker</td><td>Not documented</td><td>Not documented</td></tr>
+          <tr><th>One task across several repos, with a coordinator agent</th><td class="us">Yes; agents ask each other with the <code>oo</code> command</td><td>Not documented</td><td>Not documented</td></tr>
           <tr><th>Telemetry</th><td class="us"><strong>None</strong></td><td>Usage analytics and crash logs</td><td>Not documented</td></tr>
           <tr><th>License</th><td class="us">GPL-3.0-or-later</td><td>Proprietary</td><td>AGPL-3.0</td></tr>
           <tr><th>Platforms</th><td class="us">macOS, Windows (beta)</td><td>macOS</td><td>Not stated; needs tmux</td></tr>

@@ -47,7 +47,8 @@ pub use opencode::OpenCodeRuntime;
 pub use pi::PiRuntime;
 pub use status_file::StatusFileSource;
 pub use task_context::{
-    apply_task_context, shell_command_with_task_context, task_context_prompt, HARNESS_TASK_CONTEXT,
+    apply_task_context, shell_command_with_task_context, takes_system_prompt, task_context_prompt,
+    HARNESS_TASK_CONTEXT,
 };
 
 use std::path::{Path, PathBuf};

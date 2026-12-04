@@ -25,6 +25,18 @@ pub fn task_context_prompt(contents: &str) -> String {
     format!("{TASK_CONTEXT_HEADER}\n\n{contents}")
 }
 
+/// Whether `kind` takes the task context as extra system-prompt or developer
+/// instructions (see [`apply_task_context`]), rather than as the first
+/// message of its session. Only these hear about `oo` in a plain
+/// single-repo task: for the others the context would open the session
+/// with a turn the user didn't ask for.
+pub fn takes_system_prompt(kind: &AgentKind) -> bool {
+    matches!(
+        kind,
+        AgentKind::ClaudeCode | AgentKind::Codex | AgentKind::Pi | AgentKind::Kimi | AgentKind::Grok
+    )
+}
+
 /// Append task-context injection to a structured [`AgentCommand`].
 ///
 /// Always sets [`HARNESS_TASK_CONTEXT`] in `cmd.env`. Adapter-specific args
@@ -293,6 +305,27 @@ mod tests {
         assert_eq!(added.len(), 1);
         assert!(added[0].starts_with(TASK_CONTEXT_HEADER));
         assert!(added[0].contains("Home (cwd): jam"));
+    }
+
+    #[test]
+    fn system_prompt_agents_are_the_ones_with_a_flag_for_it() {
+        for kind in [
+            AgentKind::ClaudeCode,
+            AgentKind::Codex,
+            AgentKind::Pi,
+            AgentKind::Kimi,
+            AgentKind::Grok,
+        ] {
+            assert!(takes_system_prompt(&kind), "{kind}");
+        }
+        for kind in [
+            AgentKind::Antigravity,
+            AgentKind::Muse,
+            AgentKind::OpenCode,
+            AgentKind::Other("cursor-agent".into()),
+        ] {
+            assert!(!takes_system_prompt(&kind), "{kind}");
+        }
     }
 
     #[test]

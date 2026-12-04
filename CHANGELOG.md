@@ -19,7 +19,11 @@ Unreleased is empty.
 - A task's pull request is watched: new review comments (from anyone but you, bots included), failing CI and merge conflicts show on the task's row and as a notification, and **Send to agent** hands them to the task's agent. Nothing is typed into a terminal unless you press it. The first time a pull request is watched, the comments already on it show once, as unread.
 - Merge a task's pull request from its row menu: the dialog offers the repository's allowed merge methods, squash first, and once the pull request is merged offers to archive the task. In a repository with a merge queue it says the pull request was added to the queue.
 - Archived tasks can be restored: Archived tasks in the sidebar lists them, and Restore brings a task's worktrees back from their kept branches at the same folders (from GitHub if a branch is gone locally), so agents can pick up their earlier conversations. Delete… removes one for good.
-- Agents can work together: an `oo` command in every task agent lists agents, asks one and gets its reply, and asks you to let a helper agent join any task as a new tab.
+- Agents can work together: an `oo` command in every task agent lists agents, asks one and gets its reply, and asks you to let a helper agent join any task as a new tab. A short `openorchestra-oo` skill installed for Claude Code, Codex, Antigravity and agents that read `~/.agents/skills` teaches them to use it; Settings → Agents → Teach agents the oo command turns it off and removes it.
+
+### Changed
+
+- Agents in a multi-repo task hand work to each other with `oo` instead of the `delegate.sh`, `complete.sh`, `status.sh` and `reject.sh` scripts, which are no longer written (old copies are deleted). The task's A2A broker accepts each agent's own `oo` token instead of a per-task key, and the old key file is deleted when the broker starts. Restart a multi-repo task's agents that were started before updating: the scripts they were told about are gone.
 
 ### Fixed
 

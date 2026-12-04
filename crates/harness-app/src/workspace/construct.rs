@@ -21,6 +21,8 @@ impl HarnessWorkspace {
         let prefs_path = data_dir.join("prefs.json");
         let prefs = load_prefs(&prefs_path);
         crate::link_routing::set_routing_enabled(prefs.links_in_browser_tab);
+        // Off the UI thread: it reads and writes in other tools' folders.
+        crate::oo_skill::sync_in_background(prefs.teach_oo);
         crate::browser_pane::set_inspector_placement(prefs.inspector_placement);
         let reg_path = data_dir.join("registry.json");
         let panes_path = data_dir.join("panes.json");
@@ -159,7 +161,6 @@ impl HarnessWorkspace {
         #[cfg(target_os = "macos")]
         let (device_to_ui, mut device_from_stream) = futures::channel::mpsc::unbounded();
 
-        let (a2a_change_tx, a2a_change_rx) = crossbeam_channel::bounded::<()>(1);
         let (a2a_inbox_tx, a2a_inbox_rx) =
             crossbeam_channel::unbounded::<a2a_broker::InboxDelivery>();
 
@@ -251,7 +252,7 @@ impl HarnessWorkspace {
             factory_wanted: None,
             start_specialists: None,
             task_brokers: HashMap::new(),
-            a2a_change_tx,
+            oo_token_slot: Default::default(),
             a2a_inbox_tx,
             a2a_pending_inject: HashMap::new(),
             oo: None,
@@ -391,10 +392,13 @@ impl HarnessWorkspace {
         this.apply_appearance(cx);
         // Before any pane restores (and saves): which agent tabs are helpers.
         this.oo_helpers = oo_hub::helpers_in(&this.panes_state);
+        // The hub first, so an agent the restore launches fresh gets its
+        // `oo` token (a launched process can't take env afterwards).
+        this.oo_start(window, cx);
         this.ensure_pane(window, cx);
         // After the selected pane restored: the hub drops tokens of agent
         // tabs that did not survive, so it needs to know which did.
-        this.oo_start(window, cx);
+        this.oo_after_restore(cx);
         // What this machine can actually do, probed off the UI thread so startup
         // does not stall waiting on up to nine CLI `--version` subprocesses.
         // Opens when something Required is missing (and then it cannot be
@@ -594,34 +598,6 @@ impl HarnessWorkspace {
                             .await
                     }
                     Err(_) => break,
-                }
-            }
-        })
-        .detach();
-
-        // A2A broker task-state changes: the delegation chip in the chrome
-        // and the sidebar's connector lines.
-        cx.spawn(async move |view, cx| {
-            loop {
-                match a2a_change_rx.try_recv() {
-                    Ok(()) => {
-                        while a2a_change_rx.try_recv().is_ok() {}
-                        if view
-                            .update(cx, |ws, cx| {
-                                ws.observe_a2a_links();
-                                cx.notify()
-                            })
-                            .is_err()
-                        {
-                            break;
-                        }
-                    }
-                    Err(crossbeam_channel::TryRecvError::Empty) => {
-                        cx.background_executor()
-                            .timer(Duration::from_millis(250))
-                            .await;
-                    }
-                    Err(crossbeam_channel::TryRecvError::Disconnected) => break,
                 }
             }
         })

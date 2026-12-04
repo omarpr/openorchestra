@@ -51,10 +51,6 @@ impl BrokerHandle {
     pub fn base_url(&self) -> String {
         format!("http://{}", self.addr)
     }
-
-    pub fn api_key(&self) -> &str {
-        &self.state.config.api_key
-    }
 }
 
 impl Drop for BrokerHandle {
@@ -69,6 +65,8 @@ impl BrokerServer {
     /// Bind and serve on a background thread. Use port `0` in `config.bind`
     /// to let the OS assign an ephemeral port.
     pub fn start(mut state: BrokerState) -> std::io::Result<BrokerHandle> {
+        // The per-task key is gone: endpoints take the agent's own token.
+        crate::credentials::remove_legacy_key(&state.config.a2a_dir);
         let listener = TcpListener::bind(state.config.bind)?;
         let addr = listener.local_addr()?;
         state.config.bind = addr;
@@ -375,8 +373,8 @@ fn handle_connection(mut stream: TcpStream, state: Arc<BrokerState>) -> std::io:
     // Only the bare health check is open. This used to match any path
     // *ending* in "/health", which let an unauthenticated request reach
     // routing for paths it had no business reaching.
-    if !authorized(&auth, &state.config.api_key) && path != "/health" {
-        // Agent card discovery still requires auth in v1 (localhost key).
+    if !authorized(&auth, &state.token_check) && path != "/health" {
+        // Agent card discovery requires auth too (an agent's `oo` token).
         write_response(&mut stream, 401, "text/plain", b"unauthorized")?;
         return Ok(());
     }
@@ -615,26 +613,15 @@ fn percent_decode(s: &str) -> String {
     String::from_utf8_lossy(&out).into_owned()
 }
 
-fn authorized(auth_header: &str, api_key: &str) -> bool {
-    // No key configured means nobody is authorized, not everybody: the port
-    // is reachable by every process (and every user) on the machine.
-    if api_key.is_empty() {
-        return false;
-    }
+/// Whether the request's bearer token passes `check`. An empty token never
+/// does: the port is reachable by every process (and every user) on the
+/// machine. The check (the `oo` hub's) compares in constant time.
+fn authorized(auth_header: &str, check: &crate::TokenCheck) -> bool {
     let token = auth_header
         .strip_prefix("Bearer ")
         .or_else(|| auth_header.strip_prefix("bearer "))
         .unwrap_or(auth_header.trim());
-    constant_time_eq(token.as_bytes(), api_key.as_bytes())
-}
-
-/// Compare without stopping at the first differing byte, so response timing
-/// does not reveal how much of a guessed key was right.
-fn constant_time_eq(a: &[u8], b: &[u8]) -> bool {
-    if a.len() != b.len() {
-        return false;
-    }
-    a.iter().zip(b).fold(0u8, |acc, (x, y)| acc | (x ^ y)) == 0
+    !token.is_empty() && check(token)
 }
 
 /// Extract tenant from `/t/<tenant>/.well-known/agent-card.json` (or `agent.json`).
@@ -955,7 +942,7 @@ fn write_response(
 mod tests {
     use super::*;
     use crate::bridge::FileBridge;
-    use crate::{generate_api_key, BrokerConfig, MemberEndpoint};
+    use crate::{BrokerConfig, MemberEndpoint};
     use std::net::SocketAddr;
     use std::path::PathBuf;
     use std::time::Duration;
@@ -995,12 +982,16 @@ mod tests {
                     is_coordinator: false,
                 },
             ],
-            api_key: "test-key".into(),
             a2a_dir: a2a,
             bind: "127.0.0.1:0".parse().unwrap(),
         };
-        BrokerState::new_with_notify(config, bridge, on_change).unwrap()
+        BrokerState::new_with_notify(config, bridge, on_change)
+            .unwrap()
+            .with_token_check(Arc::new(|t: &str| t == TEST_TOKEN))
     }
+
+    /// The one token [`test_state`]'s broker takes.
+    pub(super) const TEST_TOKEN: &str = "test-key";
 
     #[test]
     fn send_message_enqueues_and_completes() {
@@ -1008,7 +999,7 @@ mod tests {
         let state = test_state(dir.path());
         let handle = BrokerServer::start(state).unwrap();
         let base = handle.base_url();
-        let key = handle.api_key().to_string();
+        let key = TEST_TOKEN.to_string();
 
         // Discover specialist card (encoded path — matches Agent Card URLs)
         let card_url = format!("{base}/t/api%2Fauth/.well-known/agent-card.json");
@@ -1084,7 +1075,7 @@ mod tests {
     fn send_without_tenant_targets_the_coordinator() {
         let dir = tempfile::tempdir().unwrap();
         let handle = BrokerServer::start(test_state(dir.path())).unwrap();
-        let key = handle.api_key().to_string();
+        let key = TEST_TOKEN.to_string();
         let resp = http_post(
             &format!("{}/jsonrpc", handle.base_url()),
             &key,
@@ -1102,7 +1093,7 @@ mod tests {
     fn former_home_repo_is_a_delegation_target() {
         let dir = tempfile::tempdir().unwrap();
         let handle = BrokerServer::start(test_state(dir.path())).unwrap();
-        let key = handle.api_key().to_string();
+        let key = TEST_TOKEN.to_string();
         let resp = http_post(
             &format!("{}/t/jam%2Fauth/jsonrpc", handle.base_url()),
             &key,
@@ -1128,7 +1119,7 @@ mod tests {
     fn root_card_lists_every_repo_as_specialist() {
         let dir = tempfile::tempdir().unwrap();
         let handle = BrokerServer::start(test_state(dir.path())).unwrap();
-        let key = handle.api_key().to_string();
+        let key = TEST_TOKEN.to_string();
         let card = http_get(
             &format!("{}/.well-known/agent-card.json", handle.base_url()),
             &key,
@@ -1152,7 +1143,7 @@ mod tests {
     fn unknown_tenant_is_rejected() {
         let dir = tempfile::tempdir().unwrap();
         let handle = BrokerServer::start(test_state(dir.path())).unwrap();
-        let key = handle.api_key().to_string();
+        let key = TEST_TOKEN.to_string();
         let resp = http_post(
             &format!("{}/t/nope%2Fx/jsonrpc", handle.base_url()),
             &key,
@@ -1168,7 +1159,7 @@ mod tests {
         let state = test_state(dir.path());
         let handle = BrokerServer::start(state).unwrap();
         let rpc = format!("{}/jsonrpc", handle.base_url());
-        let key = handle.api_key().to_string();
+        let key = TEST_TOKEN.to_string();
         let body = serde_json::json!({
             "jsonrpc": "2.0",
             "id": 1,
@@ -1198,7 +1189,7 @@ mod tests {
         handle.shutdown();
     }
 
-    fn http_get(url: &str, key: &str) -> String {
+    pub(super) fn http_get(url: &str, key: &str) -> String {
         raw_http("GET", url, key, None)
     }
 
@@ -1245,11 +1236,6 @@ mod tests {
     }
 
     #[test]
-    fn generate_key_is_unique() {
-        assert_ne!(generate_api_key(), generate_api_key());
-    }
-
-    #[test]
     fn tenant_path_parsers() {
         assert_eq!(
             tenant_from_card_path("/t/api%2Fauth/.well-known/agent-card.json").as_deref(),
@@ -1277,7 +1263,7 @@ mod tests {
         let state = test_state_with_notify(dir.path(), Some(tx));
         let handle = BrokerServer::start(state).unwrap();
         let rpc = format!("{}/t/api%2Fauth/jsonrpc", handle.base_url());
-        let key = handle.api_key().to_string();
+        let key = TEST_TOKEN.to_string();
         let body = serde_json::json!({
             "jsonrpc": "2.0",
             "id": 1,
@@ -1665,17 +1651,86 @@ mod hardening_tests {
     }
 
     #[test]
-    fn an_empty_key_authorizes_nobody() {
-        assert!(!authorized("", ""));
-        assert!(!authorized("Bearer anything", ""));
+    fn an_empty_token_authorizes_nobody() {
+        let anything: crate::TokenCheck = Arc::new(|_: &str| true);
+        assert!(!authorized("", &anything));
+        assert!(!authorized("Bearer ", &anything));
+        assert!(!authorized("Bearer anything", &crate::deny_all_tokens()));
     }
 
     #[test]
-    fn the_key_must_match_exactly() {
-        assert!(authorized("Bearer oo-abc", "oo-abc"));
-        assert!(!authorized("Bearer oo-abd", "oo-abc"));
-        assert!(!authorized("Bearer oo-ab", "oo-abc"));
-        assert!(constant_time_eq(b"x", b"x"));
-        assert!(!constant_time_eq(b"x", b"xy"));
+    fn the_check_sees_the_bare_token() {
+        let check: crate::TokenCheck = Arc::new(|t: &str| t == "oo-abc");
+        assert!(authorized("Bearer oo-abc", &check));
+        assert!(authorized("bearer oo-abc", &check));
+        assert!(!authorized("Bearer oo-abd", &check));
+        assert!(!authorized("Bearer oo-ab", &check));
+    }
+}
+
+#[cfg(test)]
+mod token_auth_tests {
+    use super::tests::{status_of, test_state};
+    use super::*;
+
+    fn card_status(handle: &BrokerHandle, token: &str) -> String {
+        status_of(
+            handle.addr,
+            &format!(
+                "GET /.well-known/agent-card.json HTTP/1.1\r\nAuthorization: Bearer {token}\r\n\r\n"
+            ),
+        )
+    }
+
+    #[test]
+    fn broker_rejects_old_task_key_and_accepts_hub_token() {
+        let dir = tempfile::tempdir().unwrap();
+        let state = test_state(dir.path());
+        // A key file an older build wrote for this task.
+        let a2a = state.config.a2a_dir.clone();
+        std::fs::write(
+            a2a.join("credentials.json"),
+            r#"{"api_key":"oo-old-task-key","port":41234}"#,
+        )
+        .unwrap();
+        let check: crate::TokenCheck = Arc::new(|t: &str| t == "hub-token-for-auth");
+        let handle = BrokerServer::start(state.with_token_check(check)).unwrap();
+        assert!(card_status(&handle, "oo-old-task-key").contains(" 401 "));
+        assert!(card_status(&handle, "").contains(" 401 "));
+        assert!(card_status(&handle, "hub-token-for-auth").contains(" 200 "));
+        // The card names how to authenticate, never a key.
+        let card = super::tests::http_get(
+            &format!("{}/.well-known/agent-card.json", handle.base_url()),
+            "hub-token-for-auth",
+        );
+        assert!(!card.contains("apiKey"), "{card}");
+        assert!(!card.contains("oo-old-task-key"), "{card}");
+        handle.shutdown();
+    }
+
+    #[test]
+    fn existing_credentials_file_is_removed() {
+        let dir = tempfile::tempdir().unwrap();
+        let state = test_state(dir.path());
+        let key_file = state.config.a2a_dir.join("credentials.json");
+        std::fs::write(&key_file, r#"{"api_key":"oo-old"}"#).unwrap();
+        let handle = BrokerServer::start(state).unwrap();
+        assert!(
+            !key_file.exists(),
+            "the old per-task key is deleted on start"
+        );
+        // Nothing writes a new one.
+        handle.shutdown();
+        assert!(!key_file.exists());
+    }
+
+    #[test]
+    fn without_a_token_check_nobody_is_authorized() {
+        let dir = tempfile::tempdir().unwrap();
+        let handle =
+            BrokerServer::start(test_state(dir.path()).with_token_check(crate::deny_all_tokens()))
+                .unwrap();
+        assert!(card_status(&handle, "test-key").contains(" 401 "));
+        handle.shutdown();
     }
 }

@@ -824,7 +824,7 @@ impl HarnessWorkspace {
             crate::conductor::Look::Rest
         };
         let a2a_rows = if multi {
-            self.a2a_rows_for(&task.id)
+            self.oo_link_rows_for(&task.id)
         } else {
             Vec::new()
         };
@@ -1116,7 +1116,7 @@ impl HarnessWorkspace {
                                         .border_1()
                                         .border_color(hx.amber)
                                         .text_color(hx.amber)
-                                        .child(format!("{a2a_active} A2A")),
+                                        .child(format!("{a2a_active} asking")),
                                 )
                             })
                             .when(multi, |d| d.children(git_counts(hx, 0, 0, task.dirty)))

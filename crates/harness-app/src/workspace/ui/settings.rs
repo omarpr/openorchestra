@@ -1077,6 +1077,24 @@ impl HarnessWorkspace {
                 reset = reset.text_color(hx.tx2);
             }
             body = body.child(div().flex().child(reset));
+            body = body.child(section_title("Working together")).child(
+                toggle_row(
+                    focus,
+                    "teach-oo-toggle",
+                    "Teach agents the oo command",
+                    "Installs a short openorchestra-oo skill for Claude Code, Codex, Antigravity and agents that read ~/.agents/skills, so agents in a task know how to ask each other and request helpers. Turn off to remove it.",
+                    self.prefs.teach_oo,
+                    hx,
+                    cx,
+                )
+                .on_click(cx.listener(|ws, _, _, cx| {
+                    cx.stop_propagation();
+                    ws.prefs.teach_oo = !ws.prefs.teach_oo;
+                    crate::oo_skill::sync_in_background(ws.prefs.teach_oo);
+                    save_prefs_to(&ws.prefs_path, &ws.prefs);
+                    cx.notify();
+                })),
+            );
         }
 
         if sec == S::Remote {

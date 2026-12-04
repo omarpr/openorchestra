@@ -156,7 +156,7 @@ function Invoke-Doctor([switch] $Strict) {
     if (Test-Cmd git) { Write-Ok "git        $((& git --version) -replace 'git version ', '')" }
     else { Write-Bad "git        winget install --id Git.Git"; $missing = $true }
     $bash = Get-GitBash
-    if ($bash) { Write-Ok "git bash   $bash  (agent launches, hooks and A2A scripts run here)" }
+    if ($bash) { Write-Ok "git bash   $bash  (agent launches and hooks run here)" }
     else { Write-Bad "git bash   comes with Git for Windows: winget install --id Git.Git"; $missing = $true }
     $wv2 = Get-WebView2Version
     if ($wv2) { Write-Ok "WebView2   $wv2  (browser tabs)" }

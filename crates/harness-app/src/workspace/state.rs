@@ -199,14 +199,6 @@ impl HarnessWorkspace {
                     path.to_string_lossy().into_owned(),
                 ));
             }
-            if let Some(info) = self.task_brokers.get(task_id) {
-                pairs.push(("HARNESS_A2A_URL".into(), info.base_url.clone()));
-                pairs.push(("HARNESS_A2A_KEY".into(), info.api_key.clone()));
-                pairs.push((
-                    "HARNESS_A2A_TENANT".into(),
-                    a2a_broker::COORDINATOR_TENANT.to_string(),
-                ));
-            }
             return pairs;
         }
         let member = match task
@@ -236,12 +228,6 @@ impl HarnessWorkspace {
                 path.to_string_lossy().into_owned(),
             ));
         }
-        // A2A broker endpoint for multi-member orchestration (when running).
-        if let Some(info) = self.task_brokers.get(task_id) {
-            pairs.push(("HARNESS_A2A_URL".into(), info.base_url.clone()));
-            pairs.push(("HARNESS_A2A_KEY".into(), info.api_key.clone()));
-            pairs.push(("HARNESS_A2A_TENANT".into(), member.worktree_id.clone()));
-        }
         pairs
     }
 
@@ -265,10 +251,9 @@ impl HarnessWorkspace {
         cx: &mut Context<Self>,
     ) -> bool {
         // Every path that can spawn a task pane (select, startup restore,
-        // notification click) goes through here, so start the broker first:
-        // a coordinator spawned before it would bake a tmux env with no
-        // HARNESS_A2A_* and nothing would put them back. Idempotent, and a
-        // no-op for single-member tasks.
+        // notification click) goes through here, so the task's broker is up
+        // before its agents are. Idempotent, and a no-op for single-member
+        // tasks.
         if let Some(tid) = &r.task_id {
             self.ensure_task_broker(tid);
         }
@@ -799,20 +784,30 @@ impl AgentLaunchPrep {
             .map(|c| c.env.clone())
             .unwrap_or(tab_env);
 
-        let context_path = self.task.as_ref().and_then(|task| {
-            worktrees::ensure_task_agent_context(task, &self.tasks_root)
-                .ok()
-                .flatten()
-        });
-
         // Review follow-ups use the same installed CLI and model as the
         // report, and any first turn needs the structured command to carry
         // it. Free-form interactive overrides may select another model or
         // consume the initial prompt themselves.
-        if let Some(cmd) = self
+        let override_cmd = self
             .override_cmd
-            .filter(|_| first.as_ref().is_none_or(FirstTurn::keeps_command_override))
-        {
+            .filter(|_| first.as_ref().is_none_or(FirstTurn::keeps_command_override));
+
+        // A task with several repos or a brief gives every agent its
+        // context file. In a plain single-repo task the file (then only
+        // about `oo`) goes just to agents that take it as a system prompt
+        // and that `oo` covers (not a factory stage or a review chat), and
+        // never through a command override, which could only pass it as a
+        // first message.
+        let oo_only = override_cmd.is_none()
+            && agent_runtime::takes_system_prompt(&self.kind)
+            && !super::oo_hub::first_turn_excludes_oo(first.as_ref());
+        let context_path = self.task.as_ref().and_then(|task| {
+            worktrees::ensure_task_agent_context_for(task, &self.tasks_root, oo_only)
+                .ok()
+                .flatten()
+        });
+
+        if let Some(cmd) = override_cmd {
             // Login + interactive: an override is a line the user typed, so it
             // has to resolve the way it would in their terminal — including
             // aliases and shell functions, which only exist once `.zshrc` runs.

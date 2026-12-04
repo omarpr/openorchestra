@@ -550,8 +550,6 @@ struct StartSpecialistsDialog {
 
 /// Live A2A broker for one openOrchestra task (multi-member only).
 struct TaskBrokerInfo {
-    base_url: String,
-    api_key: String,
     handle: a2a_broker::BrokerHandle,
 }
 
@@ -992,8 +990,9 @@ pub struct HarnessWorkspace {
     start_specialists: Option<StartSpecialistsDialog>,
     /// Localhost A2A brokers keyed by openOrchestra task id.
     task_brokers: HashMap<String, TaskBrokerInfo>,
-    /// Coalesced wake-ups when any task broker's A2A task state changes.
-    a2a_change_tx: crossbeam_channel::Sender<()>,
+    /// The `oo` hub's token check, shared with every broker (which
+    /// authenticates agents by their `oo` token); empty until the hub runs.
+    oo_token_slot: a2a::OoTokenSlot,
     /// Inbox deliveries for tmux inject into specialist agents.
     a2a_inbox_tx: crossbeam_channel::Sender<a2a_broker::InboxDelivery>,
     /// Queued inbox messages awaiting a live Agent session (keyed by pane key).

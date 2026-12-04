@@ -42,6 +42,29 @@ pub(crate) fn hub_dir(data_dir: &Path) -> PathBuf {
     data_dir.join("oo-hub").join(flavour)
 }
 
+/// The sidebar's connector-line rows for one task's requests
+/// ([`::oo_hub::Hub::requests_in`]): those its own agents sent each other,
+/// as `(request id, target worktree, state)` in the states the lines know —
+/// open ones are `working`, an answer is `completed`, and one that went
+/// unanswered (idle, expired, denied) is `failed`.
+pub(crate) fn oo_link_rows(
+    requests: &[::oo_hub::Request],
+) -> Vec<crate::workspace::ui::sidebar::links::A2aRow> {
+    use ::oo_hub::RequestState as S;
+    requests
+        .iter()
+        .filter(|r| r.from.task_id == r.task_id)
+        .map(|r| {
+            let state = match r.state {
+                S::Pending | S::Queued | S::AwaitingApproval => "working",
+                S::Answered => "completed",
+                S::IdleNoReply | S::Denied | S::Expired => "failed",
+            };
+            (r.id.clone(), r.worktree_id.clone(), state.to_string())
+        })
+        .collect()
+}
+
 /// `(task_id, worktree_id)` an agent launched in pane `key` acts for, or
 /// `None` when it gets no `oo` identity: not a task pane (a plain worktree,
 /// a main checkout), or `excluded` ([`first_turn_excludes_oo`]). The
@@ -77,7 +100,8 @@ pub(crate) fn place_oo_env(has_session: bool, env: EnvPairs) -> (EnvPairs, EnvPa
 
 /// The launch environment that gives an agent its `oo` identity: the hub's
 /// folder, its token, and `exe_dir` (where `oo` ships, beside the app) put
-/// first on `path`.
+/// first on `path`, with `HARNESS_OO_BIN` naming `oo` there by absolute path
+/// for a login shell that rebuilds PATH without it.
 pub(crate) fn oo_env(
     dir: &Path,
     token: &str,
@@ -92,6 +116,13 @@ pub(crate) fn oo_env(
         ("HARNESS_OO_TOKEN".to_string(), token.to_string()),
     ];
     if let Some(exe_dir) = exe_dir {
+        env.push((
+            "HARNESS_OO_BIN".to_string(),
+            exe_dir
+                .join(format!("oo{}", std::env::consts::EXE_SUFFIX))
+                .to_string_lossy()
+                .into_owned(),
+        ));
         let rest = path
             .map(|p| std::env::split_paths(p).collect::<Vec<_>>())
             .unwrap_or_default();
@@ -748,10 +779,11 @@ impl HarnessWorkspace {
         self.oo.as_ref().map(|o| &o.handle)
     }
 
-    /// Start the hub (once, at launch, after the selected pane restored),
-    /// then: show cards still waiting from before a restart, drop tokens of
-    /// tabs that died while the app was down, and keep the hub's view and
-    /// its clock going.
+    /// Start the hub (once, at launch, before the selected pane restores, so
+    /// an agent that restore launches fresh gets its token), show cards
+    /// still waiting from before a restart, and keep the hub's view and its
+    /// clock going. [`Self::oo_after_restore`] then drops the tokens of tabs
+    /// that died while the app was down.
     pub(crate) fn oo_start(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let dir = hub_dir(&self.data_dir);
         let (spawn_tx, spawn_rx) = crossbeam_channel::unbounded::<SpawnRequest>();
@@ -765,6 +797,11 @@ impl HarnessWorkspace {
             }
         };
         log::info!("oo hub serving at {} ({})", handle.url(), dir.display());
+        // Brokers already running pick the check up from the slot.
+        match self.oo_token_slot.write() {
+            Ok(mut slot) => *slot = Some(handle.resolver()),
+            Err(poisoned) => *poisoned.into_inner() = Some(handle.resolver()),
+        }
         self.oo_spawn_requests = handle.pending_spawns();
         self.oo = Some(OoRuntime {
             handle,
@@ -775,9 +812,6 @@ impl HarnessWorkspace {
             helper_prompts: HashMap::new(),
             helper_replies: HashMap::new(),
         });
-        self.oo_refresh();
-        self.oo_retain_after_restart(cx);
-
         // Helpers the hub allowed, opened on this thread as they come (the
         // hub thread that asked waits for the answer).
         cx.spawn_in(window, async move |view, cx| {
@@ -811,6 +845,10 @@ impl HarnessWorkspace {
                 };
                 let work = view.update(cx, |ws, cx| {
                     ws.oo_take_cards(cards, cx);
+                    // The sidebar's connector lines and the chrome's chip.
+                    if ws.observe_oo_links() {
+                        cx.notify();
+                    }
                     if sweep && let Some(o) = ws.oo.as_mut() {
                         o.live = live;
                         o.opened.retain(|_, at| at.elapsed() < FRESH_WINDOW);
@@ -858,6 +896,14 @@ impl HarnessWorkspace {
     /// keep the tabs open now and every tab with a live `harness_*` tmux
     /// session. Skipped when tmux can't be asked: an empty answer would
     /// revoke all.
+    /// After the selected pane restored: refresh the hub's view and drop
+    /// the tokens of agent tabs that did not survive (the hub must know
+    /// which did, so this runs after the restore, not with the start).
+    pub(crate) fn oo_after_restore(&mut self, cx: &mut Context<Self>) {
+        self.oo_refresh();
+        self.oo_retain_after_restart(cx);
+    }
+
     fn oo_retain_after_restart(&mut self, cx: &mut Context<Self>) {
         let has_tmux = self.has_tmux;
         cx.spawn(async move |view, cx| {
@@ -886,6 +932,48 @@ impl HarnessWorkspace {
             });
         })
         .detach();
+    }
+
+    /// `oo_link_rows` for task `tid`; empty without a hub.
+    pub(crate) fn oo_link_rows_for(
+        &self,
+        tid: &str,
+    ) -> Vec<crate::workspace::ui::sidebar::links::A2aRow> {
+        self.oo_hub()
+            .map(|hub| oo_link_rows(&hub.requests_in(tid)))
+            .unwrap_or_default()
+    }
+
+    /// The selected task's connector rows (the chrome's chip).
+    pub(crate) fn oo_link_summary(&self) -> Vec<crate::workspace::ui::sidebar::links::A2aRow> {
+        match self.resolve().and_then(|r| r.task_id) {
+            Some(tid) => self.oo_link_rows_for(&tid),
+            None => Vec::new(),
+        }
+    }
+
+    /// Feed each active multi-repo task's requests to the connector-line
+    /// tracker, and forget tasks that ended. Whether anything changed (the
+    /// caller redraws).
+    pub(crate) fn observe_oo_links(&mut self) -> bool {
+        let multi: Vec<String> = self
+            .task_store
+            .active()
+            .filter(|t| t.members.len() > 1 && !self.ending.contains_key(&t.id))
+            .map(|t| t.id.clone())
+            .collect();
+        let snapshots: Vec<(String, Vec<_>)> = multi
+            .iter()
+            .map(|tid| (tid.clone(), self.oo_link_rows_for(tid)))
+            .collect();
+        let now = self.anim_secs();
+        self.a2a_links
+            .retain_tasks(|tid| multi.iter().any(|m| m == tid));
+        let mut changed = false;
+        for (tid, rows) in snapshots {
+            changed |= self.a2a_links.observe(&tid, rows, now);
+        }
+        changed
     }
 
     /// App ids of every agent tab in a live pane set.
@@ -2104,6 +2192,10 @@ mod tests {
             .collect();
         assert_eq!(env["HARNESS_OO_DIR"], dir.to_string_lossy());
         assert_eq!(env["HARNESS_OO_TOKEN"], "oo_tok");
+        assert_eq!(
+            PathBuf::from(&env["HARNESS_OO_BIN"]),
+            exe.join(format!("oo{}", std::env::consts::EXE_SUFFIX))
+        );
         let parts: Vec<PathBuf> = std::env::split_paths(&env["PATH"]).collect();
         assert_eq!(
             parts,
@@ -2158,6 +2250,152 @@ mod tests {
         // The other tab's token still works.
         let (s, _) = post(&r.hub, &web, "/v1/agents", serde_json::json!({}));
         assert_eq!(s, 200);
+    }
+
+    fn request(
+        id: &str,
+        from_task: &str,
+        to_task: &str,
+        to_wt: &str,
+        state: ::oo_hub::RequestState,
+    ) -> ::oo_hub::Request {
+        ::oo_hub::Request {
+            id: id.into(),
+            kind: ::oo_hub::RequestKind::Ask,
+            from: agent_id(from_task, a2a_broker::COORDINATOR_TENANT, "1"),
+            from_name: "coordinator".into(),
+            from_task_name: "Alpha".into(),
+            task_id: to_task.into(),
+            task_name: "Alpha".into(),
+            worktree_id: to_wt.into(),
+            repo: "api".into(),
+            tab_id: None,
+            to_name: "api".into(),
+            text: "do it".into(),
+            agent_kind: None,
+            created_ms: 0,
+            expires_ms: 0,
+            state,
+            reply: None,
+            reason: None,
+            idle_since_ms: None,
+            finished_ms: None,
+        }
+    }
+
+    #[test]
+    fn connector_rows_come_from_the_tasks_own_requests() {
+        use ::oo_hub::RequestState as S;
+        let reqs = vec![
+            request("q1", "task-a", "task-a", "wt-api", S::Pending),
+            request("q2", "task-a", "task-a", "wt-web", S::Queued),
+            request("q3", "task-a", "task-a", "wt-api", S::Answered),
+            request("q4", "task-a", "task-a", "wt-web", S::IdleNoReply),
+            request("q5", "task-a", "task-a", "wt-web", S::Expired),
+            request("q6", "task-a", "task-a", "wt-web", S::AwaitingApproval),
+            // Another task's agent spawning a helper here: not between this
+            // task's agents.
+            request("q7", "task-b", "task-a", "wt-api", S::Pending),
+        ];
+        let rows = oo_link_rows(&reqs);
+        let row = |id: &str, wt: &str, st: &str| (id.to_string(), wt.to_string(), st.to_string());
+        assert_eq!(
+            rows,
+            vec![
+                row("q1", "wt-api", "working"),
+                row("q2", "wt-web", "working"),
+                row("q3", "wt-api", "completed"),
+                row("q4", "wt-web", "failed"),
+                row("q5", "wt-web", "failed"),
+                row("q6", "wt-web", "working"),
+            ]
+        );
+        // The sidebar's rules then hold: in flight counts, an answer
+        // travels back up.
+        use crate::workspace::ui::sidebar::links;
+        assert_eq!(
+            rows.iter()
+                .filter(|(_, t, s)| links::is_in_flight_delegation(t, s))
+                .count(),
+            3
+        );
+    }
+
+    #[test]
+    fn a_hub_token_opens_its_tasks_broker_until_its_tab_closes() {
+        use super::super::a2a::{OoTokenSlot, broker_token_check, start_task_broker};
+        let r = rig();
+        let mine = r.hub.mint(agent_id("task-a", "wt-api", "3")).unwrap();
+        let other = r.hub.mint(agent_id("task-b", "wt-api", "9")).unwrap();
+        let tmp = tempfile::tempdir().unwrap();
+        let member = |repo: &str| worktrees::TaskMember {
+            repo: repo.into(),
+            worktree_id: format!("wt-{repo}"),
+            path: PathBuf::from(format!("/wt/{repo}")),
+            branch: "feat/x".into(),
+        };
+        let task = worktrees::Task {
+            id: "task-a".into(),
+            name: "alpha".into(),
+            slug: "alpha".into(),
+            home_repo: "api".into(),
+            members: vec![member("api"), member("web")],
+            agent_kind: Default::default(),
+            created_at: "t".into(),
+            archived: false,
+            archived_at: None,
+        };
+        let slot = OoTokenSlot::default();
+        let (inbox_tx, _inbox_rx) = crossbeam_channel::unbounded();
+        let broker = start_task_broker(
+            &task,
+            tmp.path(),
+            broker_token_check(&slot, "task-a"),
+            inbox_tx,
+        )
+        .unwrap();
+        let card = |token: &str| {
+            use std::io::{BufRead, BufReader, Write};
+            let mut s = std::net::TcpStream::connect(broker.addr).unwrap();
+            write!(
+                s,
+                "GET /.well-known/agent-card.json HTTP/1.1\r\nAuthorization: Bearer {token}\r\n\r\n"
+            )
+            .unwrap();
+            let mut line = String::new();
+            BufReader::new(s).read_line(&mut line).unwrap();
+            line
+        };
+        // Started before the hub: nobody gets in.
+        assert!(card(&mine).contains(" 401 "));
+        // The hub's own check, as `oo_start` sets it.
+        *slot.write().unwrap() = Some(r.hub.resolver());
+        assert!(card(&mine).contains(" 200 "));
+        assert!(card(&other).contains(" 401 "), "another task's token");
+        revoke_closed_tab(&r.hub, "3");
+        assert!(card(&mine).contains(" 401 "), "a closed tab's token");
+        broker.shutdown();
+    }
+
+    #[test]
+    fn a_token_minted_while_panes_restore_survives_the_retain() {
+        // The hub starts before the restore: an agent the restore launches
+        // fresh (tab 5) is minted then; the retain that follows keeps it
+        // because it is open, keeps a live session's (8), and drops a tab
+        // that died while the app was down (6).
+        let r = rig();
+        let fresh = r.hub.mint(agent_id("task-a", "wt-api", "5")).unwrap();
+        let live = r.hub.mint(agent_id("task-a", "wt-web", "8")).unwrap();
+        let dead = r.hub.mint(agent_id("task-a", "wt-web", "6")).unwrap();
+        let sessions = [crate::tmux::session_name(&member_key("wt-web"), 8)];
+        let keep: Vec<String> = tabs_to_keep(&sessions, &[5])
+            .into_iter()
+            .map(|id| id.to_string())
+            .collect();
+        r.hub.retain_tabs(&keep);
+        assert!(r.hub.resolve(&fresh).is_some());
+        assert!(r.hub.resolve(&live).is_some());
+        assert!(r.hub.resolve(&dead).is_none());
     }
 
     #[test]

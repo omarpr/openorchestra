@@ -58,7 +58,7 @@ review it in.
 | Request → spec → build → agent review → in-app check → draft PR | **Yes, the software factory** | Not documented (Routines run a saved prompt from a webhook) | No |
 | Editing in the app | **Embedded Zed, with language servers and project search** | Diff viewer; open the workspace in your IDE | Diff tab |
 | Agents keep running after you quit | Yes (tmux; a bundled session host on Windows) | Not documented | Yes, through tmux |
-| One task across several repos, with a coordinator agent | Yes, over a local A2A broker | Not documented | Not documented |
+| One task across several repos, with a coordinator agent | Yes; agents ask each other with the `oo` command | Not documented | Not documented |
 | Telemetry | **None** | Usage analytics and crash logs | Not documented |
 | License | GPL-3.0-or-later | Proprietary | AGPL-3.0 |
 | Platforms | macOS, Windows (beta) | macOS | Not stated; needs tmux |
@@ -88,9 +88,16 @@ worktrees and agents.
   issue is closed by the PR when it merges. The factory is in preview.
 - **Parallel tasks.** Press `⌘N` to start a task on its own branch and worktree.
   Multi-repository tasks can run a specialist in each repo and a coordinator
-  that delegates over a local A2A broker. Setup and teardown hooks can prepare
+  that hands each repo its part with `oo`. Setup and teardown hooks can prepare
   or clean up worktrees. Archived tasks keep their branches and can be
   restored from Archived tasks in the sidebar.
+- **Agents work together.** Every task agent you open gets an `oo` command: it
+  lists the task's agents, asks one a question and gets the answer typed into
+  its terminal, and can ask you to let a helper agent join any task. A helper
+  opens as a new tab only once you approve it. The task's menu has an Agent
+  activity view of who asked whom. A short `openorchestra-oo` skill teaches
+  Claude Code, Codex, Antigravity and other agents that read `~/.agents/skills`
+  how to use it; Settings → Agents turns it off.
 - **Agent and shell tabs.** Run Claude Code, Codex, Google Antigravity, Grok, Kimi,
   Muse Code, OpenCode, pi or a custom CLI. tmux keeps sessions running when you quit and lets you reattach
   when you reopen the app. The sidebar tracks agent activity, Git changes, pull

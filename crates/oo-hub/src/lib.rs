@@ -714,6 +714,20 @@ impl Hub {
         lock(&self.policy).always_allowed(task_id)
     }
 
+    /// Every request sent into `task_id` that the hub still keeps (open
+    /// ones, and finished ones until they are pruned), oldest first: what
+    /// the app's connector lines between a task's agents draw.
+    pub fn requests_in(&self, task_id: &str) -> Vec<Request> {
+        let reqs = lock(&self.requests);
+        let mut out: Vec<Request> = reqs
+            .values()
+            .filter(|r| r.task_id == task_id)
+            .cloned()
+            .collect();
+        out.sort_by(|a, b| (a.created_ms, &a.id).cmp(&(b.created_ms, &b.id)));
+        out
+    }
+
     /// A request's current state (for the app's card and activity view).
     pub fn request(&self, id: &str) -> Option<Request> {
         lock(&self.requests).get(id).cloned()

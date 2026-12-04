@@ -26,9 +26,13 @@ A change that breaks one of these will not merge:
   existing surface rather than reinventing it — see the pane-toolbar notes in
   `crates/harness-app/src/workspace_host.rs` for what "hosting" actually entails.
 - **Backend crates stay UI-free.** `worktrees`, `forge`, `status-watch`,
-  `agent-runtime`, `agent-schema`, `training`, `pi-client`, `a2a-broker` and
-  `remote` (`oo-remote`) are headless and fully tested without a window. The
-  app crate renders; it does not own protocol or git logic.
+  `agent-runtime`, `agent-schema`, `training`, `pi-client`, `a2a-broker`,
+  `oo-hub` (the hub behind agents' `oo` command), `oo-cli` (the command
+  itself) and `remote` (`oo-remote`) are headless and fully
+  tested without a window. The app crate renders; it does not own protocol or
+  git logic. Besides the app, `crates/harness-app` builds two small binaries
+  that ship beside it: `oo-session` (the Windows stand-in for tmux) and `oo`
+  (from `oo-cli`; the app puts its folder first on each task agent's PATH).
 - **Agent-agnostic.** pi, Claude Code, Codex, OpenCode, Kimi, Grok, Muse Code and
   Antigravity are peers. Don't privilege one in shared paths; agent-specific
   behavior belongs behind `AgentKind` or in that agent's own module.

@@ -118,6 +118,12 @@ pub(crate) struct Prefs {
     /// prefs files load it as `None`, and older builds ignore the key.
     #[serde(default)]
     pub(crate) default_agent: Option<String>,
+    /// Install the `openorchestra-oo` skill into the agent CLIs' user skill
+    /// folders, so agents learn how to use `oo` (Settings → Agents → Teach
+    /// agents the oo command). On by default, including for prefs files from
+    /// before it; turning it off removes the folders it installed.
+    #[serde(default = "default_true")]
+    pub(crate) teach_oo: bool,
     /// Last agent chosen when starting agents for a new multi-member task.
     /// Used as the default in the start-agents picker when still enabled.
     #[serde(default)]
@@ -286,6 +292,7 @@ impl Default for Prefs {
             agents: Default::default(),
             agent_order: Vec::new(),
             default_agent: None,
+            teach_oo: true,
             last_task_agent: None,
             font_size: None,
             conductor_always_on: true,

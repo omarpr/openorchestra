@@ -8,11 +8,12 @@
 
 use super::*;
 
-/// What the coordinator is told after a restart, so completions that arrived
-/// while it was gone (queued A2A lines live only in memory) are not lost.
-const COORDINATOR_RESTART_NUDGE: &str = "[openOrchestra] You were restarted. Check the status of every \
-delegation you have open (./a2a/status.sh <a2a_task_id>) and report anything that finished while you \
-were away.";
+/// What the coordinator is told after a restart: answers to its open `oo`
+/// asks that came while it was gone could not be typed into it, but the hub
+/// keeps them, and `oo wait <id>` returns them.
+const COORDINATOR_RESTART_NUDGE: &str = "[openOrchestra] You were restarted. Answers to asks you \
+had open may have come while you were away: run oo wait <id> for each one, check oo agents, and \
+report to the user anything that finished.";
 
 impl HarnessWorkspace {
     /// Pane keys of active tasks whose pane is meant to run an agent. Ended or
@@ -166,4 +167,19 @@ fn nudge_when_running(session: &str) {
         }
     }
     log::warn!("restarted coordinator in {session} never came up; not sending the re-check");
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn no_nudge_names_a_retired_script() {
+        for gone in super::super::a2a::RETIRED_HELPERS {
+            assert!(!COORDINATOR_RESTART_NUDGE.contains(gone), "{gone}");
+        }
+        assert!(!COORDINATOR_RESTART_NUDGE.contains("a2a"));
+        assert!(COORDINATOR_RESTART_NUDGE.contains("oo wait <id>"));
+        assert!(!COORDINATOR_RESTART_NUDGE.contains('\n'));
+    }
 }

@@ -2194,3 +2194,30 @@ fn a_queued_ask_is_never_flushed_into_its_asker() {
         .unwrap();
     assert_eq!(r.hub.flush_queued("task-a", "wt-a-web", "tab-web-1"), 1);
 }
+
+#[test]
+fn requests_in_lists_a_tasks_requests_oldest_first() {
+    let r = rig();
+    // Two asks inside task A; none in task B.
+    let (_, v) = post(
+        &r.hub,
+        &r.a_api,
+        "/v1/ask",
+        json!({"to": "cli", "text": "one"}),
+    );
+    let first = v["id"].as_str().unwrap().to_string();
+    r.clock.0.fetch_add(1_000, Ordering::SeqCst);
+    let (_, v) = post(
+        &r.hub,
+        &r.a_cli,
+        "/v1/ask",
+        json!({"to": "web", "text": "two"}),
+    );
+    let second = v["id"].as_str().unwrap().to_string();
+    let in_a = r.hub.requests_in("task-a");
+    let ids: Vec<&str> = in_a.iter().map(|q| q.id.as_str()).collect();
+    assert_eq!(ids, [first.as_str(), second.as_str()]);
+    assert_eq!(in_a[0].worktree_id, "wt-a-cli");
+    assert_eq!(in_a[1].state, oo_hub::RequestState::Queued);
+    assert!(r.hub.requests_in("task-b").is_empty());
+}
