@@ -21,8 +21,9 @@ draft pull request with screenshots and a merge-risk rating. You can also run
 Claude Code, Codex, OpenCode, pi, Grok and other coding agents yourself in parallel
 Git worktrees, then review their changes in an embedded Zed editor. Everything
 runs on your machine: there's no openOrchestra account and no telemetry. The one
-exception is opt-in: once you sign in to Linear, picking a ticket and commenting
-on it call Linear's servers.
+exceptions are opt-in: once you sign in to Linear, picking a ticket and commenting
+on it call Linear's servers, and with `gh` signed in, New Task lists and comments
+on GitHub issues through it, as it already reads pull requests and CI.
 
 ![A pi agent in the Trail Notes worktree with Git changes visible in the tools panel](docs/screenshots/running-agent.png)
 
@@ -80,9 +81,10 @@ worktrees and agents.
   stage, and can run unattended. A verify stage tests the change in the running
   app and attaches screenshots to the PR with a merge-risk rating. High-risk or
   unproven PRs stay drafts until you decide. Edit or duplicate workflows in the
-  Workflows view. Start a task from a Linear ticket: New Task lists tickets with
-  your factory label or finds one by search, attaches its text, and the run
-  comments the PR link back on the ticket. The factory is in preview.
+  Workflows view. Start a task from a Linear ticket or a GitHub issue: New Task
+  lists the ones with your factory label or finds one by search or number,
+  attaches its text, and the run comments the PR link back on it. A GitHub
+  issue is closed by the PR when it merges. The factory is in preview.
 - **Parallel tasks.** Press `⌘N` to start a task on its own branch and worktree.
   Multi-repository tasks can run a specialist in each repo and a coordinator
   that delegates over a local A2A broker. Setup and teardown hooks can prepare
