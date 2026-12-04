@@ -256,6 +256,10 @@ impl HarnessWorkspace {
             a2a_pending_inject: HashMap::new(),
             oo: None,
             oo_spawn_requests: Vec::new(),
+            oo_spawn_card: None,
+            oo_spawn_answering: Default::default(),
+            oo_helpers: HashMap::new(),
+            agent_activity: None,
             brief_pending: std::collections::HashSet::new(),
             missing_agents: Default::default(),
             restart_tried: Default::default(),
@@ -385,10 +389,12 @@ impl HarnessWorkspace {
         // reloads GlobalTheme from ThemeSettings. Sync ThemeSettings first so
         // that reload cannot swap the editor to One Light while chrome is dark.
         this.apply_appearance(cx);
+        // Before any pane restores (and saves): which agent tabs are helpers.
+        this.oo_helpers = oo_hub::helpers_in(&this.panes_state);
         this.ensure_pane(window, cx);
         // After the selected pane restored: the hub drops tokens of agent
         // tabs that did not survive, so it needs to know which did.
-        this.oo_start(cx);
+        this.oo_start(window, cx);
         // What this machine can actually do, probed off the UI thread so startup
         // does not stall waiting on up to nine CLI `--version` subprocesses.
         // Opens when something Required is missing (and then it cannot be
@@ -831,8 +837,11 @@ impl HarnessWorkspace {
             cx.spawn(async move |view, cx| {
                 loop {
                     cx.background_executor().timer(Duration::from_secs(3)).await;
-                    let Ok(expected) = view.update(cx, |ws, _| ws.task_panes_expecting_agents())
-                    else {
+                    // Helpers' sessions aside: a running helper is not its
+                    // pane's agent, and must not hide a dead one.
+                    let Ok((expected, helpers)) = view.update(cx, |ws, _| {
+                        (ws.task_panes_expecting_agents(), ws.oo_helpers.clone())
+                    }) else {
                         break;
                     };
                     if expected.is_empty() {
@@ -842,7 +851,10 @@ impl HarnessWorkspace {
                         .background_spawn(async move { crate::tmux::pane_commands() })
                         .await;
                     let Some(panes) = panes else { continue };
-                    let missing = crate::tmux::missing_agent_keys(&expected, &panes);
+                    let missing = crate::tmux::missing_agent_keys(
+                        &expected,
+                        &oo_hub::without_helper_sessions(panes.clone(), &helpers),
+                    );
                     if view
                         .update(cx, |ws, cx| {
                             // What tmux showed for a pane as it turns STOPPED,

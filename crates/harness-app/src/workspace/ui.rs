@@ -2,6 +2,7 @@
 //! an `impl HarnessWorkspace` block (see `workspace.rs` for the split rationale
 //! and the shared types/struct they render).
 
+pub(crate) mod agent_activity;
 pub(crate) mod archived_tasks;
 mod center;
 mod chrome;
@@ -24,6 +25,7 @@ mod new_task;
 pub(crate) mod ports_panel;
 mod preflight;
 mod pr_news;
+pub(crate) mod spawn_card;
 mod project_search;
 mod review_overview;
 mod settings;

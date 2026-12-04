@@ -1298,6 +1298,8 @@ impl HarnessWorkspace {
         out.extend(pr.map(|pr| pr_badge(hx, pr).into_any_element()));
         // What is new on the PR: reviews, failed CI, a conflict.
         out.extend(self.pr_news_chip(hx, &task.id, &m.worktree_id, cx));
+        // An agent asks for a helper here (`oo spawn`): the approval card.
+        out.extend(self.spawn_request_chip(hx, &task.id, &m.worktree_id, cx));
         // The factory rated the PR's change high: said beside it.
         out.extend(
             pr.and_then(|pr| self.factory_tile_risk(&task.id, pr.number))
@@ -1538,6 +1540,22 @@ impl HarnessWorkspace {
                     }),
                 ))
             })
+            // What the task's agents said to each other (`oo`).
+            .when_some(
+                menu.id.clone().filter(|id| self.task_store.get(id).is_some()),
+                |d, task_id| {
+                    d.child(self.menu_item(
+                        hx,
+                        "Agent activity",
+                        false,
+                        cx.listener(move |ws, _, _, cx| {
+                            cx.stop_propagation();
+                            ws.menu = None;
+                            ws.open_agent_activity(&task_id, cx);
+                        }),
+                    ))
+                },
+            )
             .when_some(menu.id.clone(), |d, rename_id| {
                 let archive_id = rename_id.clone();
                 let del_id = rename_id.clone();

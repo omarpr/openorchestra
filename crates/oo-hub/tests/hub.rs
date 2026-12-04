@@ -1987,6 +1987,89 @@ fn a_panicking_open_helper_denies_the_spawn() {
 }
 
 #[test]
+fn a_failed_open_revokes_the_helper_token() {
+    /// Mints the helper's token, as the app does before its tab opens,
+    /// then fails to open it.
+    struct MintThenFail {
+        fake: Arc<FakeHost>,
+        hub: Mutex<Weak<Hub>>,
+        minted: Mutex<Option<(String, String)>>,
+    }
+    impl HubHost for MintThenFail {
+        fn agents(&self, t: &str) -> Vec<AgentInfo> {
+            self.fake.agents(t)
+        }
+        fn tasks(&self) -> Vec<TaskInfo> {
+            self.fake.tasks()
+        }
+        fn deliver(&self, to: &Target, line: &str) -> Delivery {
+            self.fake.deliver(to, line)
+        }
+        fn request_spawn(&self, r: &SpawnRequest) {
+            self.fake.request_spawn(r)
+        }
+        fn open_helper(&self, r: &SpawnRequest, t: &str) -> Result<(), String> {
+            let hub = self.hub.lock().unwrap().upgrade().unwrap();
+            let token = hub
+                .mint(Identity {
+                    task_id: r.task_id.clone(),
+                    worktree_id: r.worktree_id.clone(),
+                    tab_id: t.to_string(),
+                    role: Role::Helper {
+                        of_tab: r.from.tab_id.clone(),
+                        of_task: r.from.task_id.clone(),
+                    },
+                })
+                .unwrap();
+            *self.minted.lock().unwrap() = Some((t.to_string(), token));
+            Err("its CLI is not installed".into())
+        }
+        fn live_helpers(&self, t: &str) -> usize {
+            self.fake.live_helpers(t)
+        }
+        fn agent_idle(&self, t: &str) -> bool {
+            self.fake.agent_idle(t)
+        }
+    }
+    let dir = tempfile::tempdir().unwrap();
+    let host = Arc::new(MintThenFail {
+        fake: fake_host(),
+        hub: Mutex::new(Weak::new()),
+        minted: Mutex::new(None),
+    });
+    let hub = Hub::start_with(
+        &dir.path().join("oo"),
+        &dir.path().join("data"),
+        host.clone(),
+        HubConfig {
+            long_poll: Duration::from_millis(10),
+            ..HubConfig::default()
+        },
+    )
+    .unwrap();
+    *host.hub.lock().unwrap() = Arc::downgrade(&hub.hub());
+    let api = hub.mint(ident("task-a", "wt-a-api", "tab-a-api")).unwrap();
+    let (_, v) = post(
+        &hub,
+        &api,
+        "/v1/spawn",
+        json!({"kind": "codex", "text": "x"}),
+    );
+    let id = v["id"].as_str().unwrap().to_string();
+    hub.answer_spawn(&id, SpawnAnswer::AllowOnce).unwrap();
+    assert_eq!(
+        hub.request(&id).unwrap().state,
+        oo_hub::RequestState::Denied
+    );
+    let (tab, token) = host.minted.lock().unwrap().clone().unwrap();
+    assert!(
+        !hub.has_tab(&tab),
+        "a helper that never opened keeps no token"
+    );
+    assert!(hub.resolve(&token).is_none());
+}
+
+#[test]
 fn queued_asks_flush_in_order_into_the_tab_that_opens() {
     let r = rig_with(Duration::from_millis(10));
     let mut ids = Vec::new();

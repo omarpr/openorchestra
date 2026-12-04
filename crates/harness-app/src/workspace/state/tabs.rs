@@ -219,10 +219,13 @@ impl HarnessWorkspace {
         let prep = self.prepare_agent_launch(&agent, &r, tab_id);
         // A task agent's `oo` identity, minted for this tab: on the tmux
         // session, or, with no tmux, on the agent's own command line.
-        let (oo_session_env, oo_command_env) = crate::workspace::oo_hub::place_oo_env(
-            self.has_tmux,
-            self.oo_launch_env(&r, tab_id, no_oo),
-        );
+        // A helper carries the identity minted for it (`Role::Helper`).
+        let oo_env = match &first {
+            Some(FirstTurn::Helper(helper)) => self.oo_helper_tab_opening(tab_id, helper),
+            _ => self.oo_launch_env(&r, tab_id, no_oo),
+        };
+        let (oo_session_env, oo_command_env) =
+            crate::workspace::oo_hub::place_oo_env(self.has_tmux, oo_env);
         let session = self
             .has_tmux
             .then(|| crate::terminal_pane::TerminalSession {
@@ -283,6 +286,13 @@ impl HarnessWorkspace {
                         );
                         return None;
                     }
+                    // A helper with no CLI to start: no shell instead (the
+                    // caller must not hear it joined).
+                    if resolved.command.is_none() && ws.oo_helper_waiting(tab_id) {
+                        let why = format!("{} is not installed", resolved.kind_label);
+                        ws.oo_helper_failed(&key, tab_id, &why, window, cx);
+                        return None;
+                    }
                     // No CLI to start on it (a shell opens instead): the
                     // next agent launched there takes the brief.
                     if resolved.command.is_none()
@@ -336,12 +346,14 @@ impl HarnessWorkspace {
                     .spawn(async move { crate::tmux::wait_for_session(&name) })
                     .await;
             }
-            let _ = view.update(cx, |ws, cx| {
+            let _ = view.update_in(cx, |ws, window, cx| {
                 ws.pending_agent_launches.remove(&tab_id);
                 if started {
                     ws.flush_a2a_inbox_for_pane(&key);
                     ws.oo_agent_opened(&key, tab_id, cx);
                 }
+                // A helper's hub thread hears how its launch went.
+                ws.oo_helper_launched(&key, tab_id, started, window, cx);
                 let active = ws.resolve().map(|r| r.key).unwrap_or_default();
                 ws.evict_stale_panes(&active, cx);
                 cx.notify();
@@ -1304,18 +1316,39 @@ impl HarnessWorkspace {
                 // A live agent tab names the pane's agent; with none (it came
                 // back as a shell after a restart) keep the kind on record so
                 // the pane can still show STOPPED and be restarted.
-                let agent = pane.tabs.iter().find_map(|t| t.agent.clone()).or_else(|| {
+                // Never a helper's: it is not the pane's own agent.
+                let agent = crate::workspace::oo_hub::agent_of_record(
+                    &pane
+                        .tabs
+                        .iter()
+                        .map(|t| (t.id, t.agent.clone()))
+                        .collect::<Vec<_>>(),
+                    &self.oo_helpers,
                     self.panes_state
                         .worktrees
                         .get(key)
-                        .and_then(|w| w.agent.clone())
-                });
+                        .and_then(|w| w.agent.clone()),
+                );
+                // Helpers among this pane's agent tabs: the ones marked now,
+                // and any the record had that are still here (a helper that
+                // came back as a shell is one no longer).
+                let helpers = crate::workspace::oo_hub::pane_helpers(
+                    &pane
+                        .tabs
+                        .iter()
+                        .filter(|t| t.agent.is_some())
+                        .map(|t| t.id)
+                        .collect::<Vec<_>>(),
+                    &self.oo_helpers,
+                    self.panes_state.worktrees.get(key).map(|w| &w.helpers),
+                );
                 (
                     key.clone(),
                     WorktreePanes {
                         active,
                         tabs,
                         agent,
+                        helpers,
                     },
                 )
             })

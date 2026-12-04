@@ -1293,7 +1293,11 @@ impl Hub {
                 self.host.deliver(&target_of(&req.from), &line);
                 self.audit_request(&req, "oo.helper", "opened", None);
             }
-            Err(e) => self.deny_claimed(id, &format!("the helper could not open: {e}")),
+            Err(e) => {
+                // The app may have minted its token before failing.
+                lock(&self.tokens).revoke_tab(&helper_tab);
+                self.deny_claimed(id, &format!("the helper could not open: {e}"));
+            }
         }
     }
 

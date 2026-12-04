@@ -593,6 +593,11 @@ impl HarnessWorkspace {
         let onto = tab.id;
         let pinned = tab.pinned();
         let (icon, label) = self.tab_face(hx, tab, active);
+        // An `oo` helper: "helper of <caller>".
+        let helper_of = tab
+            .agent
+            .as_ref()
+            .and_then(|_| self.oo_helper_tooltip(tab.id));
         let ghost_label = label.clone();
         let ghost_theme = hx.clone();
         let hover_bg = hx.surface_hover;
@@ -694,6 +699,7 @@ impl HarnessWorkspace {
                 )
             })
             .child(label)
+            .when_some(helper_of, |d, of| d.tooltip(tip(of)))
             .when(!pinned, |d| d.child(
                 div()
                     .id(("tab-close", tab.id as usize))

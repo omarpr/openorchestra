@@ -480,6 +480,10 @@ pub(crate) enum FirstTurn {
     /// only project's agent) so it starts working on it. Only for an agent
     /// that [`takes_first_prompt`].
     Brief(String),
+    /// An `oo` helper agent the user allowed: its opening prompt, on the
+    /// command line when the launch can take it, else typed in once the
+    /// agent is up (see [`super::oo_hub::HelperLaunch`]).
+    Helper(super::oo_hub::HelperLaunch),
 }
 
 /// Whether `kind`'s CLI takes a first prompt as `-- <prompt>`. OpenCode's
@@ -651,7 +655,20 @@ impl FirstTurn {
                 command.args.extend(["--".to_string(), prompt]);
             }
             FirstTurn::Brief(brief) => command.args.extend(["--".to_string(), brief]),
+            // Typed in once the agent is up when it can't ride the launch.
+            FirstTurn::Helper(helper) => {
+                if helper.inline {
+                    command.args.extend(["--".to_string(), helper.prompt]);
+                }
+            }
         }
+    }
+
+    /// The user's own launch command (Settings → Agents) still runs: a
+    /// helper whose prompt is typed in rather than passed on the command
+    /// line launches exactly as the user configured the agent.
+    fn keeps_command_override(&self) -> bool {
+        matches!(self, FirstTurn::Helper(helper) if !helper.inline)
     }
 }
 
@@ -792,7 +809,10 @@ impl AgentLaunchPrep {
         // report, and any first turn needs the structured command to carry
         // it. Free-form interactive overrides may select another model or
         // consume the initial prompt themselves.
-        if let Some(cmd) = self.override_cmd.filter(|_| first.is_none()) {
+        if let Some(cmd) = self
+            .override_cmd
+            .filter(|_| first.as_ref().is_none_or(FirstTurn::keeps_command_override))
+        {
             // Login + interactive: an override is a line the user typed, so it
             // has to resolve the way it would in their terminal — including
             // aliases and shell functions, which only exist once `.zshrc` runs.
@@ -1526,6 +1546,59 @@ mod launch_prep_tests {
             "{:?}",
             command.args
         );
+    }
+
+    #[test]
+    fn a_helper_launches_as_configured_with_its_prompt() {
+        let helper = |inline: bool| {
+            FirstTurn::Helper(super::super::oo_hub::HelperLaunch {
+                prompt: "You are a helper agent for api.".into(),
+                inline,
+                mark: crate::panes_state::HelperMark {
+                    hub_tab: "oo-helper-1".into(),
+                    label: "claude helper".into(),
+                    helper_of: ("t".into(), "3".into()),
+                    of_name: "api".into(),
+                    prompt_file: None,
+                },
+                env: Vec::new(),
+            })
+        };
+        // On the command line: the default launch plus `-- <prompt>`, and
+        // never a continued conversation.
+        let command = continuing_claude()
+            .resolve(Some(helper(true)))
+            .command
+            .expect("installed");
+        assert!(
+            command
+                .args
+                .ends_with(&["--".into(), "You are a helper agent for api.".into()]),
+            "{:?}",
+            command.args
+        );
+        assert!(!command.args.iter().any(|a| a == "--continue"), "{:?}", command.args);
+        // Typed in later (an agent with no first-prompt syntax): not on
+        // the command line.
+        let command = continuing_claude()
+            .resolve(Some(helper(false)))
+            .command
+            .expect("installed");
+        assert!(!command.args.iter().any(|a| a.contains("helper agent")), "{:?}", command.args);
+        // Typed in later: the user's own command runs as they set it, with
+        // no prompt and nothing added.
+        let configured = AgentLaunchPrep {
+            override_cmd: Some("my-claude --fast".into()),
+            ..continuing_claude()
+        };
+        let command = configured
+            .resolve(Some(helper(false)))
+            .command
+            .expect("override");
+        let line = command.args.join(" ");
+        assert!(line.contains("my-claude --fast"), "{line}");
+        assert!(!line.contains("helper agent"), "{line}");
+        assert!(!line.contains("--continue"), "{line}");
     }
 
     #[test]

@@ -1000,9 +1000,19 @@ pub struct HarnessWorkspace {
     a2a_pending_inject: HashMap<String, Vec<a2a_broker::InboxMessage>>,
     /// The `oo` hub this app hosts and its host (`oo_hub.rs`), once started.
     oo: Option<oo_hub::OoRuntime>,
-    /// Helper spawns waiting for the user's answer, oldest first (the
-    /// approval cards; Task 4 draws them and answers via `Hub::answer_spawn`).
+    /// Helper spawns waiting for the user's answer, oldest first: the
+    /// approval cards (`ui/spawn_card.rs`).
     oo_spawn_requests: Vec<::oo_hub::SpawnRequest>,
+    /// The approval card open under its chip: `(task_id, worktree_id)` of
+    /// the member row it sits on.
+    oo_spawn_card: Option<(String, String)>,
+    /// Spawn requests whose answer is on its way to the hub.
+    oo_spawn_answering: std::collections::HashSet<String>,
+    /// `oo` helper agent tabs, by app tab id (global): the source of
+    /// [`Self::oo_hub_tab_id`] for them, saved with their pane's tabs.
+    oo_helpers: HashMap<u64, crate::panes_state::HelperMark>,
+    /// The Agent activity dialog, when open (`ui/agent_activity.rs`).
+    agent_activity: Option<ui::agent_activity::AgentActivity>,
     /// Tasks whose brief has not yet started their main agent
     /// ([`state::brief_goes_to`]). Set when New Task creates one with a
     /// brief and no factory run; the first agent launched there takes it as

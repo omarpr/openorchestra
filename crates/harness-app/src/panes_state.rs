@@ -58,6 +58,30 @@ pub struct WorktreePanes {
     /// agent shows STOPPED with a Restart.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub agent: Option<AgentKind>,
+    /// This pane's `oo` helper agent tabs, by tab id: which agent asked for
+    /// each and what the hub knows it as. A map beside the tabs, not a tab
+    /// kind, so a build that predates helpers still reads the file (it sees
+    /// a helper as a plain agent tab).
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub helpers: BTreeMap<u64, HelperMark>,
+}
+
+/// What makes an agent tab an `oo` helper: its label, its id in the hub,
+/// and the agent that asked for it.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct HelperMark {
+    /// The hub's id for the tab (`oo-helper-…`), its token's `tab_id`.
+    pub hub_tab: String,
+    /// How other agents address it, and the tab's title.
+    pub label: String,
+    /// `(task_id, hub tab id)` of the agent that asked for it.
+    pub helper_of: (String, String),
+    /// That agent's name when it asked, for "helper of <caller>".
+    pub of_name: String,
+    /// Where its request was saved when too long for its launch line;
+    /// removed when the tab closes.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub prompt_file: Option<std::path::PathBuf>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
@@ -185,6 +209,7 @@ fn split_sidecars(state: &PanesState) -> (BTreeMap<String, WorktreePanes>, [Side
                 active,
                 tabs,
                 agent: wp.agent.clone(),
+                helpers: wp.helpers.clone(),
             },
         );
         for (i, tabs) in placed.into_iter().enumerate() {
@@ -323,6 +348,7 @@ mod tests {
                     },
                 ],
                 agent: None,
+                helpers: Default::default(),
             },
         );
 
@@ -352,6 +378,7 @@ mod tests {
                     title: "⑂ diff".into(),
                 }],
                 agent: None,
+                helpers: Default::default(),
             },
         );
         save(&path, &mut state);
@@ -400,6 +427,7 @@ mod tests {
                     },
                 ],
                 agent: None,
+                helpers: Default::default(),
             },
         );
         save(&path, &mut state);
@@ -472,6 +500,7 @@ mod tests {
                     },
                 ],
                 agent: Some(AgentKind::Codex),
+                helpers: Default::default(),
             },
         );
         save(&path, &mut state);
@@ -541,6 +570,7 @@ mod tests {
                 active,
                 tabs,
                 agent: None,
+                helpers: Default::default(),
             },
         );
         state
@@ -652,6 +682,7 @@ mod tests {
                     title: "shell".into(),
                 }],
                 agent: None,
+                helpers: Default::default(),
             },
         );
         let n = migrate_task_pane_keys(&mut state, &[("auth".into(), "jam/auth".into())]);
@@ -669,6 +700,7 @@ mod tests {
                 title: "shell".into(),
             }],
             agent: None,
+            helpers: Default::default(),
         }
     }
 
@@ -732,5 +764,51 @@ mod tests {
         let got = load(Path::new("/no/such/panes.json"));
         assert_eq!(got, PanesState::default());
         assert_eq!(got.next_tab_id, 0);
+    }
+
+    #[test]
+    fn helper_marker_round_trips_through_panes_json() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("panes.json");
+        let mark = HelperMark {
+            hub_tab: "oo-helper-abc".into(),
+            label: "codex helper".into(),
+            helper_of: ("task-a".into(), "12".into()),
+            of_name: "api".into(),
+            prompt_file: None,
+        };
+        let mut state = PanesState::default();
+        let mut wp = rec(7);
+        wp.tabs = vec![
+            TabRecord {
+                id: 7,
+                kind: TabRecordKind::Agent(AgentKind::Codex),
+                title: "codex helper".into(),
+            },
+            TabRecord {
+                id: 8,
+                kind: TabRecordKind::Agent(AgentKind::Pi),
+                title: "pi".into(),
+            },
+        ];
+        wp.helpers.insert(7, mark.clone());
+        state.worktrees.insert("k".into(), wp);
+        state.worktrees.insert("plain".into(), rec(9));
+        save(&path, &mut state);
+
+        let back = load(&path);
+        assert_eq!(back.worktrees["k"].helpers.get(&7), Some(&mark));
+        assert!(!back.worktrees["k"].helpers.contains_key(&8));
+        // The helper is still an ordinary agent tab to a build without helpers.
+        assert_eq!(back.worktrees["k"].tabs[0].kind, TabRecordKind::Agent(AgentKind::Codex));
+        // A pane without helpers writes no key, and a file without it loads.
+        let text = std::fs::read_to_string(&path).unwrap();
+        let json: serde_json::Value = serde_json::from_str(&text).unwrap();
+        assert!(json["worktrees"]["plain"].get("helpers").is_none());
+        assert!(json["worktrees"]["k"].get("helpers").is_some());
+        let old: PanesState =
+            serde_json::from_str(r#"{"next_tab_id":3,"worktrees":{"k":{"active":1,"tabs":[]}}}"#)
+                .unwrap();
+        assert!(old.worktrees["k"].helpers.is_empty());
     }
 }
