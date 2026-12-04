@@ -31,7 +31,7 @@ Unreleased is empty.
 
 ### Fixed
 
-- In the Factory view, scrolling inside a stage's result, prompt or a value to review no longer scrolls the whole record with it; a box that fits leaves the wheel to the page. The same goes for the Workflows page's pickers.
+- In the Factory view, scrolling inside a stage's result, prompt or a value to review no longer scrolls the whole record with it; a box that fits leaves the wheel to the page. An open picker on the Workflows page keeps the wheel too, so the page under it stays put.
 - Settings → Agents shows Google Antigravity's full name, off switches are visible in dark themes, and a custom agent's status options fold under one line.
 - In New Task's Ticket box, Enter no longer picks a ticket from the previous search while the new one is still loading; it waits for the results.
 - A project's `+` makes a plain worktree again, listed under that project, instead of a one-project task under Tasks, and it stays there after a restart. Its row shows its ahead/behind/changed counts. An archived one is listed in Archived (the sidebar entry is now just **Archived**) by when it was archived, to restore or delete, and a new worktree can't take its name meanwhile: the form says so and stays open. Restore is turned off, saying why, while the project isn't in the sidebar.

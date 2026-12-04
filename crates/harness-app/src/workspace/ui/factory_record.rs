@@ -67,12 +67,23 @@ pub(super) struct VerifyRecord {
     pub(super) gotchas: Vec<String>,
 }
 
-/// The most a tab's panel grows to in a window `viewport_h` tall before it
-/// scrolls: [`PANEL_WINDOW_SHARE`] of it, and never less than
-/// [`EXPANDED_MAX_LINES`] lines.
-pub(super) fn panel_max_h(viewport_h: f32) -> f32 {
+/// What a tab's panel leaves of the record's visible height, so there is
+/// always record outside it to scroll the record with the pointer over.
+const RECORD_MARGIN: f32 = 48.0;
+
+/// The most a tab's panel grows to before it scrolls: [`PANEL_WINDOW_SHARE`]
+/// of the window's height `viewport_h`, but no more than the record's
+/// visible height `record_h` less [`RECORD_MARGIN`] (the record sits under
+/// the header and graph, and in a split a task's Factory tab is shorter
+/// still), and never less than [`EXPANDED_MAX_LINES`] lines. `record_h` is
+/// the last frame's: `None` (or zero) before the record was laid out.
+pub(super) fn panel_max_h(record_h: Option<f32>, viewport_h: f32) -> f32 {
     let lines = EXPANDED_MAX_LINES as f32 * EDITOR_LINE_H + 2.0 * PANEL_PAD + 2.0;
-    (viewport_h * PANEL_WINDOW_SHARE).max(lines)
+    let mut most = viewport_h * PANEL_WINDOW_SHARE;
+    if let Some(record_h) = record_h.filter(|h| *h > 0.0) {
+        most = most.min(record_h - RECORD_MARGIN);
+    }
+    most.max(lines)
 }
 
 /// Whether a scroll box that can scroll `max_offset_y` down keeps the
@@ -419,23 +430,31 @@ fn part_content(
     hx: &HarnessTheme,
     cx: &mut App,
 ) -> (AnyElement, String) {
-    let raw = match part {
-        Expand::Prompt => markdown.read(cx).source().to_string(),
-        Expand::Inputs => {
-            refresh_markdown(markdown, &inputs_markdown(run, index), cx);
-            inputs_text(&run.attempts[index])
-        }
-        Expand::Result => {
-            refresh_markdown(markdown, &result_markdown(bp, run, index), cx);
-            result_text(run, index)
-        }
-    };
+    match part {
+        Expand::Prompt => {}
+        Expand::Inputs => refresh_markdown(markdown, &inputs_markdown(run, index), cx),
+        Expand::Result => refresh_markdown(markdown, &result_markdown(bp, run, index), cx),
+    }
+    let raw = plain_part(run, index, part).unwrap_or_else(|| markdown.read(cx).source().to_string());
     (record_markdown(markdown, hx, cx).into_any_element(), raw)
+}
+
+/// The plain text of part `part` of attempt `index` of `run`, what its
+/// Copy copies; `None` for the prompt, whose text is its formatted text's
+/// own, and for no such attempt.
+fn plain_part(run: &::factory::Run, index: usize, part: Expand) -> Option<String> {
+    let a = run.attempts.get(index)?;
+    match part {
+        Expand::Prompt => None,
+        Expand::Inputs => Some(inputs_text(a)),
+        Expand::Result => Some(result_text(run, index)),
+    }
 }
 
 impl HarnessWorkspace {
     /// The open stage's record for run `e`, drawn from `bp`, on a task of
-    /// `task_kind`, in a window `viewport_h` tall.
+    /// `task_kind`, an attempt's panel up to `panel_h` tall
+    /// ([`panel_max_h`]).
     #[allow(clippy::too_many_arguments)]
     pub(super) fn render_factory_record(
         &self,
@@ -444,7 +463,7 @@ impl HarnessWorkspace {
         e: &BoardEntry,
         bp: &Blueprint,
         task_kind: Option<&AgentKind>,
-        viewport_h: f32,
+        panel_h: f32,
         hx: &HarnessTheme,
         cx: &mut Context<Self>,
     ) -> AnyElement {
@@ -531,7 +550,7 @@ impl HarnessWorkspace {
             .flatten();
         let rows: Vec<AnyElement> = indexes
             .iter()
-            .map(|&i| self.render_factory_attempt(pane, key, e, i, indexes[0], viewport_h, hx, cx))
+            .map(|&i| self.render_factory_attempt(pane, key, e, i, indexes[0], panel_h, hx, cx))
             .collect();
         let attempts_card = (!rows.is_empty() || answer.is_some())
             .then(|| card(hx).gap_0().children(answer).children(rows));
@@ -782,7 +801,7 @@ impl HarnessWorkspace {
     /// strip of tabs with the selected one's panel under it, and its
     /// exchanges, while it is open ([`attempt_open`]). `newest` is the open
     /// stage's newest attempt, the first in its card, with no rule above it.
-    /// The panel grows with the window's height, `viewport_h`.
+    /// The panel grows up to `panel_h` ([`panel_max_h`]).
     #[allow(clippy::too_many_arguments)]
     fn render_factory_attempt(
         &self,
@@ -791,7 +810,7 @@ impl HarnessWorkspace {
         e: &BoardEntry,
         index: usize,
         newest: usize,
-        viewport_h: f32,
+        panel_h: f32,
         hx: &HarnessTheme,
         cx: &mut Context<Self>,
     ) -> AnyElement {
@@ -954,17 +973,21 @@ impl HarnessWorkspace {
             Some((part, markdown)) => {
                 let bp = self.factory_entry_blueprint(e);
                 let (content, raw) = part_content(markdown, *part, bp, run, index, hx, cx);
-                let source = markdown.read(cx).source().to_string();
-                let expand = reader_opens(&source).then(|| {
+                let expand = reader_opens(markdown.read(cx).source()).then(|| {
                     let title = reader_title(&a.stage, Some(a.attempt), part_label(*part));
-                    expand_button(id("expand"), title, raw.clone(), source, hx, cx)
+                    let (run_id, part) = (run.id.clone(), *part);
+                    // Read on the click, not on every frame.
+                    let raw = move |ws: &Self, _: &App| {
+                        board_entry(&ws.factory_board, &run_id).and_then(|e| plain_part(&e.run, index, part))
+                    };
+                    expand_button(id("expand"), title, markdown.clone(), raw, hx, cx)
                 });
                 let copy = copy_button(id("copy"), raw, hx, cx);
                 // Keyed on the text's entity, made afresh for each tab picked,
                 // so a new tab or run does not open at the old one's scroll.
                 let panel_id = id(&format!("panel-{}", markdown.entity_id().as_u64()));
                 let scroll = pane.scroll(&panel_id);
-                let panel = tab_panel(panel_id, content, panel_max_h(viewport_h), &scroll, hx).mt_1();
+                let panel = tab_panel(panel_id, content, panel_h, &scroll, hx).mt_1();
                 (Some(panel), Some(copy), expand)
             }
             None => (None, None, None),
@@ -1198,13 +1221,16 @@ impl HarnessWorkspace {
             // A value in formatted text reads in the reader, too.
             let expand = markdown
                 .as_ref()
-                .filter(|_| item.coverage.is_none())
-                .map(|m| m.read(cx).source().to_string())
-                .filter(|source| reader_opens(source))
-                .map(|source| {
+                .filter(|m| item.coverage.is_none() && reader_opens(m.read(cx).source()))
+                .map(|m| {
                     let title = reader_title(&run_stage(&e.run), None, &item.name);
-                    let raw = item.value.clone().unwrap_or_else(|| source.clone());
-                    expand_button(format!("factory-review-expand-{i}"), title, raw, source, hx, cx)
+                    let key = key.clone();
+                    // Read on the click, not on every frame.
+                    let raw = move |ws: &Self, _: &App| {
+                        let review = ws.run_pane(&key)?.review.as_ref()?;
+                        review.brief.items.get(i)?.value.clone()
+                    };
+                    expand_button(format!("factory-review-expand-{i}"), title, m.clone(), raw, hx, cx)
                 });
             let copy = item.value.clone().map(|raw| {
                 copy_button(format!("factory-review-copy-{i}"), raw, hx, cx)
@@ -1669,17 +1695,35 @@ mod tests {
     use super::*;
 
     #[test]
-    fn a_panel_takes_most_of_a_tall_window() {
+    fn a_panel_takes_most_of_a_tall_window_when_the_record_has_room() {
         let near = |a: f32, b: f32| (a - b).abs() < 0.01;
-        assert!(near(panel_max_h(1000.0), 600.0));
-        assert!(near(panel_max_h(1500.0), 900.0));
+        assert!(near(panel_max_h(Some(900.0), 1000.0), 600.0));
+        assert!(near(panel_max_h(Some(1400.0), 1500.0), 900.0));
+    }
+
+    #[test]
+    fn a_panel_stays_shorter_than_the_record_it_scrolls_in() {
+        // The record under the header and graph is shorter than 60 % of
+        // the window: the panel leaves room above or below it to scroll
+        // the record with the pointer.
+        assert_eq!(panel_max_h(Some(500.0), 1000.0), 500.0 - RECORD_MARGIN);
+        // A task's Factory tab in a split: less still.
+        assert_eq!(panel_max_h(Some(400.0), 1000.0), 400.0 - RECORD_MARGIN);
+    }
+
+    #[test]
+    fn before_the_record_is_measured_the_window_decides() {
+        let near = |a: f32, b: f32| (a - b).abs() < 0.01;
+        assert!(near(panel_max_h(None, 1000.0), 600.0));
+        assert!(near(panel_max_h(Some(0.0), 1000.0), 600.0), "an unlaid record has no height");
     }
 
     #[test]
     fn a_panel_never_shrinks_below_its_old_ten_lines() {
         let ten_lines = 10.0 * EDITOR_LINE_H + 2.0 * PANEL_PAD + 2.0;
-        assert_eq!(panel_max_h(300.0), ten_lines);
-        assert_eq!(panel_max_h(0.0), ten_lines);
+        assert_eq!(panel_max_h(None, 300.0), ten_lines);
+        assert_eq!(panel_max_h(None, 0.0), ten_lines);
+        assert_eq!(panel_max_h(Some(200.0), 1000.0), ten_lines);
     }
 
     #[test]

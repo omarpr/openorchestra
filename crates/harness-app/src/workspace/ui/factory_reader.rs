@@ -23,20 +23,23 @@ pub(crate) struct FactoryReader {
     focus: FocusHandle,
 }
 
-/// A quiet **Expand** `id` that opens the reader on formatted text `source`
-/// titled `title`, its Copy copying `raw`.
+/// A quiet **Expand** `id` that opens the reader titled `title` on
+/// `markdown`'s formatted text, its Copy copying what `raw` gives (the
+/// formatted text's own when `None`). Both are read on the click.
 pub(super) fn expand_button(
     id: impl Into<gpui::SharedString>,
     title: String,
-    raw: String,
-    source: String,
+    markdown: Entity<markdown::Markdown>,
+    raw: impl Fn(&HarnessWorkspace, &App) -> Option<String> + 'static,
     hx: &HarnessTheme,
     cx: &mut Context<HarnessWorkspace>,
 ) -> gpui::Stateful<gpui::Div> {
     quiet_button(id, "Expand", true, false, hx)
         .tooltip(tip("Read this in a larger view"))
         .on_click(cx.listener(move |ws, _, window, cx| {
-            ws.open_factory_reader(title.clone(), raw.clone(), &source, window, cx)
+            let source = markdown.read(cx).source().to_string();
+            let raw = raw(ws, cx).unwrap_or_else(|| source.clone());
+            ws.open_factory_reader(title.clone(), raw, &source, window, cx)
         }))
 }
 

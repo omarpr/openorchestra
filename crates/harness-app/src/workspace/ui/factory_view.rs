@@ -475,9 +475,15 @@ pub(crate) struct RunPane {
     /// tab's panel, a review value, the request), by its element id: kept
     /// across frames so a box stays where it was scrolled to as the run
     /// ticks, and read to keep the wheel to a box that has more to show
-    /// ([`super::factory_record::contain_scroll`]). Emptied when another
-    /// run is chosen.
-    scrolls: std::cell::RefCell<HashMap<gpui::SharedString, gpui::ScrollHandle>>,
+    /// ([`super::factory_record::contain_scroll`]). With each, whether this
+    /// frame drew it: one the last frame did not draw (a tab picked away
+    /// from, a value gone) is dropped ([`Self::prune_scrolls`]). Emptied
+    /// when another run is chosen.
+    scrolls: std::cell::RefCell<HashMap<gpui::SharedString, (gpui::ScrollHandle, bool)>>,
+    /// The record's scroll (under the header and graph), read for its
+    /// visible height: a tab's panel stays shorter than it
+    /// ([`super::factory_record::panel_max_h`]).
+    record_scroll: gpui::ScrollHandle,
     /// The next frame scrolls the graph to the open stage's box (a run or a
     /// stage was just chosen), once the graph has been laid out.
     graph_reveal: std::cell::Cell<bool>,
@@ -649,6 +655,7 @@ impl RunPane {
             show_skip_routes: false,
             graph_scroll: gpui::ScrollHandle::new(),
             scrolls: std::cell::RefCell::new(HashMap::new()),
+            record_scroll: gpui::ScrollHandle::new(),
             graph_reveal: std::cell::Cell::new(true),
             menu_open: false,
             menu_press: None,
@@ -757,9 +764,19 @@ impl RunPane {
     }
 
     /// The scroll of the scroll box with element id `id`
-    /// ([`Self::scrolls`]), made the first time it is asked for.
+    /// ([`Self::scrolls`]), made the first time it is asked for, and marked
+    /// drawn this frame.
     pub(super) fn scroll(&self, id: &gpui::SharedString) -> gpui::ScrollHandle {
-        self.scrolls.borrow_mut().entry(id.clone()).or_default().clone()
+        let mut scrolls = self.scrolls.borrow_mut();
+        let (handle, drawn) = scrolls.entry(id.clone()).or_default();
+        *drawn = true;
+        handle.clone()
+    }
+
+    /// Before a frame draws the pane: drop the scrolls the last frame did
+    /// not draw, and mark the rest undrawn for this one.
+    pub(super) fn prune_scrolls(&self) {
+        self.scrolls.borrow_mut().retain(|_, (_, drawn)| std::mem::take(drawn));
     }
 }
 
@@ -2363,6 +2380,7 @@ impl HarnessWorkspace {
                 .child("Choose a run")
                 .into_any_element();
         };
+        pane.prune_scrolls();
         let (bp, source) = match pane.drawn.as_ref().filter(|d| d.run_id == e.run.id) {
             Some(d) => (&d.blueprint, d.source),
             None => (
@@ -2409,6 +2427,7 @@ impl HarnessWorkspace {
             .child(
                 div()
                     .id("factory-record")
+                    .track_scroll(&pane.record_scroll)
                     .flex()
                     .flex_col()
                     .flex_1()
@@ -2422,7 +2441,10 @@ impl HarnessWorkspace {
                         e,
                         bp,
                         task_kind.as_ref(),
-                        f32::from(window.viewport_size().height),
+                        super::factory_record::panel_max_h(
+                            Some(f32::from(pane.record_scroll.bounds().size.height)),
+                            f32::from(window.viewport_size().height),
+                        ),
                         hx,
                         cx,
                     ))
@@ -3213,6 +3235,30 @@ impl HarnessWorkspace {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_scroll_box_keeps_its_scroll_while_it_is_drawn() {
+        let pane = RunPane::new();
+        let id = gpui::SharedString::from("factory-attempt-0-panel-7");
+        let first = pane.scroll(&id);
+        first.set_offset(gpui::point(px(0.0), px(-40.0)));
+        pane.prune_scrolls();
+        assert_eq!(pane.scroll(&id).offset(), first.offset(), "drawn last frame: kept");
+    }
+
+    #[test]
+    fn a_scroll_box_no_longer_drawn_is_forgotten() {
+        let pane = RunPane::new();
+        let old = gpui::SharedString::from("factory-attempt-0-panel-7");
+        pane.scroll(&old);
+        pane.prune_scrolls();
+        // The next frame draws another tab's panel instead.
+        pane.scroll(&gpui::SharedString::from("factory-attempt-0-panel-8"));
+        pane.prune_scrolls();
+        let scrolls = pane.scrolls.borrow();
+        assert!(!scrolls.contains_key(&old));
+        assert_eq!(scrolls.len(), 1);
+    }
     use std::collections::HashSet;
 
     #[test]
