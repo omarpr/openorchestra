@@ -679,7 +679,7 @@ impl super::HarnessWorkspace {
         let label = self.prefs.linear_label.clone();
         self.linear.seq += 1;
         let seq = self.linear.seq;
-        if !super::github_issues::query_targets(&query).linear {
+        if !super::github_issues::query_targets(&query, true).linear {
             // `#123` is GitHub's: no stale Linear rows, and any search in
             // flight is dropped by the seq bump above.
             self.linear.results.clear();
@@ -935,9 +935,10 @@ impl super::HarnessWorkspace {
         self.linear.none_found = false;
     }
 
-    /// Tell run `run_id`'s Linear ticket about `event`, once: queued here
-    /// (any context will do) and posted on the next factory tick
-    /// ([`Self::linear_flush`]). Nothing for a task without a ticket.
+    /// Tell run `run_id`'s Linear ticket or GitHub issue about `event`, once:
+    /// queued here (any context will do) and posted on the next factory
+    /// tick ([`Self::linear_flush`]). Nothing for a task without a ticket
+    /// or issue.
     pub(crate) fn linear_queue(&mut self, run_id: &str, event: linear::Event) {
         self.linear.pending.push((run_id.to_string(), event));
     }
@@ -961,7 +962,9 @@ impl super::HarnessWorkspace {
                         let posted = cx
                             .background_executor().spawn(async move {
                                 let gh = forge::GhCli::new();
-                                gh.issue_comment(&issue.repo_dir, issue.number, &body)
+                                // Named, not read from the folder's remotes,
+                                // which may have changed since the pick.
+                                gh.issue_comment(&issue.repo_dir, Some(&issue.repo), issue.number, &body)
                             })
                             .await;
                         if let Err(e) = posted {

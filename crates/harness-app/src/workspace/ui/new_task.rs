@@ -720,11 +720,16 @@ impl HarnessWorkspace {
         }
         let above = self.linear.results.len();
         for (j, issue) in self.github.results.iter().enumerate() {
+            // By URL, not index: a search may replace the rows between this
+            // frame and the click.
+            let url = issue.url.clone();
             list = list.child(
                 row(above + j, format!("GitHub issue {}#{}: {}", issue.repo, issue.number, issue.title))
                     .on_click(cx.listener(move |ws, _, window, cx| {
                         cx.stop_propagation();
-                        ws.github_pick(j, window, cx);
+                        if let Some(i) = ws.github.results.iter().position(|i| i.url == url) {
+                            ws.github_pick(i, window, cx);
+                        }
                     }))
                     .child(source_tag("GitHub", hx))
                     .child(issue_summary(issue, full_repo, hx).flex_1().min_w_0()),
@@ -739,7 +744,11 @@ impl HarnessWorkspace {
             .note
             .clone()
             .filter(|_| !(self.linear.none_found && !self.github.results.is_empty()));
-        let github_note = self.github.shown_note(&self.prefs.linear_label, !self.linear.results.is_empty());
+        let github_note = self.github.shown_note(
+            &self.prefs.linear_label,
+            !self.linear.results.is_empty(),
+            self.linear.signed_in == Some(true),
+        );
         for note in linear_note.into_iter().chain(github_note) {
             col = col.child(div().text_xs().text_color(hx.tx2).child(note));
         }

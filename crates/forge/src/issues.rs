@@ -19,14 +19,22 @@ pub struct Issue {
 }
 
 /// `owner/name` of the repository an issue URL (`https://github.com/o/r/issues/5`)
-/// belongs to.
+/// belongs to; `None` for any other URL. `gh issue view` answers a pull
+/// request's number too (exit 0, a `/pull/` URL), so this is what keeps a PR
+/// from being picked as an issue.
 pub fn repo_of_url(url: &str) -> Option<String> {
     let rest = url
         .strip_prefix("https://github.com/")
         .or_else(|| url.strip_prefix("http://github.com/"))?;
-    let mut parts = rest.split('/');
-    let (owner, name) = (parts.next()?, parts.next()?);
-    if owner.is_empty() || name.is_empty() {
+    let parts: Vec<&str> = rest.split('/').collect();
+    let [owner, name, "issues", number] = parts.as_slice() else {
+        return None;
+    };
+    if owner.is_empty()
+        || name.is_empty()
+        || number.is_empty()
+        || !number.bytes().all(|b| b.is_ascii_digit())
+    {
         return None;
     }
     Some(format!("{owner}/{name}"))
@@ -87,6 +95,17 @@ pub fn issue_number_query(q: &str) -> Option<u64> {
     q.trim().strip_prefix('#')?.parse().ok()
 }
 
+/// The number in an all-digit search query like `123`. Unlike `#123` it may
+/// also be words to search for, so it is looked up as an issue number in
+/// addition to the text search, not instead of it.
+pub fn bare_number_query(q: &str) -> Option<u64> {
+    let q = q.trim();
+    if q.is_empty() || !q.bytes().all(|b| b.is_ascii_digit()) {
+        return None;
+    }
+    q.parse().ok()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -111,6 +130,16 @@ mod tests {
             Some("o/r")
         );
         assert_eq!(repo_of_url("https://example.com/x"), None);
+    }
+
+    #[test]
+    fn repo_of_url_refuses_what_is_not_an_issue() {
+        assert_eq!(repo_of_url("https://github.com/cli/cli/pull/15223"), None);
+        assert_eq!(repo_of_url("https://github.com/o/r"), None);
+        assert_eq!(repo_of_url("https://github.com/o/r/issues/"), None);
+        assert_eq!(repo_of_url("https://github.com/o/r/issues/5/x"), None);
+        assert_eq!(repo_of_url("https://github.com/o/r/issues/x5"), None);
+        assert_eq!(repo_of_url("https://ghe.example.com/o/r/issues/5"), None);
     }
 
     #[test]
@@ -142,5 +171,14 @@ mod tests {
         assert_eq!(issue_number_query("#123 "), Some(123));
         assert_eq!(issue_number_query("12"), None);
         assert_eq!(issue_number_query("#x"), None);
+    }
+
+    #[test]
+    fn bare_number_query_reads_only_digits() {
+        assert_eq!(bare_number_query(" 123 "), Some(123));
+        assert_eq!(bare_number_query("#12"), None);
+        assert_eq!(bare_number_query("12a"), None);
+        assert_eq!(bare_number_query("1 2"), None);
+        assert_eq!(bare_number_query(""), None);
     }
 }

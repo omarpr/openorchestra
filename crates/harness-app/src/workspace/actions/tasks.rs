@@ -277,6 +277,9 @@ impl HarnessWorkspace {
         self.github.reset();
         self.linear_search(cx);
         self.github_search(cx);
+        // gh may have been offline at launch or signed in since; once it
+        // reads as ready, the check searches the dialog itself.
+        self.github_check_ready(cx);
         cx.notify();
     }
 

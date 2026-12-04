@@ -152,13 +152,20 @@ impl<R: CommandRunner> GhCli<R> {
         ))
     }
 
-    /// Whether gh is signed in (`gh auth status` exits 0); false when gh is
-    /// missing.
+    /// Whether gh is signed in to github.com: it has a token for it. Not
+    /// `gh auth status`, which checks every account on every host over the
+    /// network and fails when any one of them does (offline, or a stale
+    /// Enterprise sign-in), while this reads only gh's own config. False
+    /// when gh is missing.
     pub fn authenticated(&self) -> bool {
+        // The token itself is only looked at, never kept or logged.
         self.available
             && self
-                .run_gh(Path::new("."), &["auth", "status"])
-                .is_ok_and(|out| out.success())
+                .run_gh(
+                    Path::new("."),
+                    &["auth", "token", "--hostname", "github.com"],
+                )
+                .is_ok_and(|out| out.success() && !out.stdout.trim().is_empty())
     }
 
     /// Issues of the repo at `repo_dir`: the open ones with `label`, else
@@ -198,7 +205,8 @@ impl<R: CommandRunner> GhCli<R> {
     }
 
     /// Issue `number` with its body, or `None` when the repo has no such
-    /// issue (gh also refuses a number that is a pull request).
+    /// issue or the number is a pull request's (which gh may refuse, or
+    /// answer with the PR's `/pull/` URL).
     pub fn issue_view(&self, repo_dir: &Path, number: u64) -> Result<Option<Issue>, ForgeError> {
         self.ensure_available()?;
         let number = number.to_string();
@@ -228,16 +236,32 @@ impl<R: CommandRunner> GhCli<R> {
         Ok(issue.into_issue())
     }
 
-    /// Comment on issue `number`.
+    /// Comment on issue `number` of `repo` (`owner/name`), or, without
+    /// one, of the repo at `repo_dir`. Naming the repo means the comment
+    /// lands on the issue even after the folder's remotes changed; the
+    /// folder is then only where gh runs, and not needed to exist.
     pub fn issue_comment(
         &self,
         repo_dir: &Path,
+        repo: Option<&str>,
         number: u64,
         body: &str,
     ) -> Result<(), ForgeError> {
         self.ensure_available()?;
         let number = number.to_string();
-        let out = self.run_gh(repo_dir, &["issue", "comment", &number, "--body", body])?;
+        let mut args = vec!["issue", "comment", &number];
+        if let Some(repo) = repo {
+            args.extend_from_slice(&["-R", repo]);
+        }
+        args.extend_from_slice(&["--body", body]);
+        // Spawning in a folder that's gone fails before gh even runs.
+        let cwd = Some(repo_dir).filter(|d| repo.is_none() || d.is_dir());
+        let out = self
+            .runner
+            .run(cwd, "gh", &args)
+            .map_err(|e| ForgeError::CommandFailed {
+                message: format!("failed to spawn gh: {e}"),
+            })?;
         if out.success() {
             return Ok(());
         }

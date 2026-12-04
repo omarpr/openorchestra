@@ -1106,6 +1106,27 @@ fn issue_view_other_failure_is_command_failed() {
 }
 
 #[test]
+fn issue_view_of_a_pull_request_answered_as_one_is_none() {
+    // Real gh 2.106: `gh issue view <PR#>` exits 0 with the PR's own URL.
+    let json = r#"{"number":5,"title":"A PR","body":"","url":"https://github.com/o/r/pull/5","labels":[],"state":"MERGED","assignees":[]}"#;
+    let gh = GhCli::with_runner(FakeRunner::new(true).ok(
+        "issue view 5 --json number,title,body,url,labels,state,assignees",
+        0,
+        json,
+        "",
+    ));
+    assert_eq!(gh.issue_view(repo(), 5).unwrap(), None);
+}
+
+#[test]
+fn issue_list_drops_pull_requests() {
+    let json = r#"[{"number":5,"title":"A PR","url":"https://github.com/o/r/pull/5","labels":[],"state":"OPEN","assignees":[]},{"number":6,"title":"An issue","url":"https://github.com/o/r/issues/6","labels":[],"state":"OPEN","assignees":[]}]"#;
+    let gh = GhCli::with_runner(FakeRunner::new(true).ok(ISSUE_LIST_PLAIN_ARGS, 0, json, ""));
+    let issues = gh.issue_list(repo(), None, None, 30).unwrap();
+    assert_eq!(issues.iter().map(|i| i.number).collect::<Vec<_>>(), [6]);
+}
+
+#[test]
 fn issue_comment_passes_body() {
     let gh = GhCli::with_runner(FakeRunner::new(true).ok(
         "issue comment 12 --body Started work.",
@@ -1113,14 +1134,65 @@ fn issue_comment_passes_body() {
         "https://github.com/example/openorchestra/issues/12#issuecomment-1\n",
         "",
     ));
-    gh.issue_comment(repo(), 12, "Started work.").unwrap();
+    gh.issue_comment(repo(), None, 12, "Started work.").unwrap();
 }
 
 #[test]
-fn authenticated_reads_exit_status() {
-    let yes = GhCli::with_runner(FakeRunner::new(true).ok("auth status", 0, "", ""));
+fn issue_comment_names_the_repo() {
+    let gh = GhCli::with_runner(FakeRunner::new(true).ok(
+        "issue comment 12 -R o/r --body Started work.",
+        0,
+        "",
+        "",
+    ));
+    gh.issue_comment(repo(), Some("o/r"), 12, "Started work.")
+        .unwrap();
+}
+
+/// Records the folder each gh call (other than `--version`) runs in.
+struct CwdRunner(Mutex<Vec<Option<std::path::PathBuf>>>);
+
+impl CommandRunner for CwdRunner {
+    fn run(&self, cwd: Option<&Path>, _program: &str, args: &[&str]) -> io::Result<CommandOutput> {
+        if args != ["--version"] {
+            self.0.lock().unwrap().push(cwd.map(Path::to_path_buf));
+        }
+        Ok(CommandOutput {
+            status: Some(0),
+            stdout: String::new(),
+            stderr: String::new(),
+        })
+    }
+}
+
+#[test]
+fn issue_comment_with_a_repo_runs_without_a_folder_that_is_gone() {
+    let gone = Path::new("/no/such/openorchestra-folder");
+    let here = std::env::temp_dir();
+    let gh = GhCli::with_runner(CwdRunner(Mutex::new(Vec::new())));
+    gh.issue_comment(gone, Some("o/r"), 1, "b").unwrap();
+    gh.issue_comment(&here, Some("o/r"), 1, "b").unwrap();
+    // Without a repo the folder is what names it, so it's kept.
+    gh.issue_comment(gone, None, 1, "b").unwrap();
+    assert_eq!(
+        *gh.runner().0.lock().unwrap(),
+        [None, Some(here.clone()), Some(gone.to_path_buf())]
+    );
+}
+
+#[test]
+fn authenticated_reads_the_github_com_token() {
+    const ARGS: &str = "auth token --hostname github.com";
+    let yes = GhCli::with_runner(FakeRunner::new(true).ok(ARGS, 0, "gho_x\n", ""));
     assert!(yes.authenticated());
-    let no = GhCli::with_runner(FakeRunner::new(true).ok("auth status", 1, "", "not logged in"));
+    let no = GhCli::with_runner(FakeRunner::new(true).ok(
+        ARGS,
+        1,
+        "",
+        "no oauth token found for github.com",
+    ));
     assert!(!no.authenticated());
+    let blank = GhCli::with_runner(FakeRunner::new(true).ok(ARGS, 0, "\n", ""));
+    assert!(!blank.authenticated());
     assert!(!GhCli::with_runner(FakeRunner::new(false)).authenticated());
 }

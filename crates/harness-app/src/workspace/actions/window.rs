@@ -217,6 +217,9 @@ impl HarnessWorkspace {
             return;
         }
         self.settings_open = true;
+        // Its GitHub issues line says what gh is now: installed or signed
+        // in since the last look.
+        self.github_check_ready(cx);
         self.remote_setup_refocus.set(false);
         self.settings_section = section;
         self.settings_focus.reset_scroll();

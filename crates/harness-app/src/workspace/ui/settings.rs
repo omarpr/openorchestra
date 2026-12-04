@@ -695,10 +695,11 @@ impl HarnessWorkspace {
                 );
             }
             // GitHub issues need no sign-in of their own: gh's is used.
-            let github = match self.github.ready {
-                Some(true) => Some("GitHub issues: through gh (signed in)"),
-                Some(false) => Some("GitHub issues: run gh auth login to pick them in New Task"),
-                None => None,
+            let github = match (self.github.installed, self.github.ready) {
+                (_, Some(true)) => Some("GitHub issues: through gh (signed in)"),
+                (Some(false), _) => Some("GitHub issues: install GitHub's gh CLI to pick them in New Task"),
+                (_, Some(false)) => Some("GitHub issues: run gh auth login to pick them in New Task"),
+                _ => None,
             };
             body = body
                 .child(section_title("Linear"))

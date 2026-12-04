@@ -2857,12 +2857,15 @@ pub(crate) struct ItemPart {
 }
 
 /// The GitHub issue a PR closes: a stack item's PR is one part of the work,
-/// so only the PR of a run that is not an item closes the issue.
+/// so only the PR of a run that is not an item closes the issue. Nor does
+/// a task that also has a Linear ticket (`linear`): Linear wins, as for its
+/// comments, so the issue isn't closed by work it isn't told about.
 pub(crate) fn closes_for<'a>(
     part: Option<&ItemPart>,
+    linear: bool,
     issue: Option<&'a worktrees::GithubIssueRef>,
 ) -> Option<&'a worktrees::GithubIssueRef> {
-    issue.filter(|_| part.is_none())
+    issue.filter(|_| part.is_none() && !linear)
 }
 
 /// `req` with a `Closes owner/name#N` line, so merging it closes the issue:
@@ -6225,10 +6228,6 @@ impl HarnessWorkspace {
         self.close_tab_in(&key, tab_id, window, cx);
     }
 
-    /// Write `run_id`'s `run.json`. Called after every change to a run,
-    /// before the UI hears of it. The Factory board is re-read with it, so
-    /// the sidebar entry and an open view show the change; the caller's own
-    /// notify repaints them.
     /// For [`Self::linear_flush`]: mark `event` posted on run `run_id` and
     /// save the run, giving the ticket or issue of its task to post it on;
     /// `None` when the task has neither or the run already posted it.
@@ -6251,6 +6250,10 @@ impl HarnessWorkspace {
         Some(target)
     }
 
+    /// Write `run_id`'s `run.json`. Called after every change to a run,
+    /// before the UI hears of it. The Factory board is re-read with it, so
+    /// the sidebar entry and an open view show the change; the caller's own
+    /// notify repaints them.
     fn save_factory_run(&mut self, run_id: &str, cx: &mut App) {
         let Some(live) = self.factory.runs.get_mut(run_id).filter(|l| l.held()) else {
             return;
@@ -7690,8 +7693,10 @@ impl HarnessWorkspace {
         let member = self.factory_member(run_id);
         let proof = PrProof::of(&live.run, &live.blueprint, &live.cwd);
         let part = self.factory_item_part(run_id);
-        let issue = worktrees::read_task_github(&self.data_dir.join("tasks"), &live.task_slug);
-        let closes = closes_for(part.as_ref().map(|(p, _)| p), issue.as_ref());
+        let tasks_root = self.data_dir.join("tasks");
+        let issue = worktrees::read_task_github(&tasks_root, &live.task_slug);
+        let linear = worktrees::read_task_linear(&tasks_root, &live.task_slug).is_some();
+        let closes = closes_for(part.as_ref().map(|(p, _)| p), linear, issue.as_ref());
         let build = |proof: Option<&PrProof>| -> Result<Option<forge::CreatePrRequest>, String> {
             let req = handoff_request_with(&live.run, member, proof)?;
             Ok(match (req, &part) {
@@ -10024,9 +10029,15 @@ mod tests {
     fn stack_items_do_not_close_the_issue() {
         let issue = gh_issue();
         let part = ItemPart { k: 1, n: 2, idea: "i".into(), below: None, plan_path: None };
-        assert_eq!(closes_for(Some(&part), Some(&issue)), None);
-        assert_eq!(closes_for(None, Some(&issue)), Some(&issue));
-        assert_eq!(closes_for(None, None), None);
+        assert_eq!(closes_for(Some(&part), false, Some(&issue)), None);
+        assert_eq!(closes_for(None, false, Some(&issue)), Some(&issue));
+        assert_eq!(closes_for(None, false, None), None);
+    }
+
+    #[test]
+    fn a_task_with_a_linear_ticket_does_not_close_its_issue() {
+        // Linear wins, as for comments.
+        assert_eq!(closes_for(None, true, Some(&gh_issue())), None);
     }
 
     #[test]

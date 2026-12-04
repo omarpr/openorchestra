@@ -11,11 +11,15 @@ const SEARCH_DEBOUNCE: Duration = Duration::from_millis(300);
 /// The most issues asked of one repo.
 const LIST_LIMIT: u32 = 50;
 
-/// The app's GitHub-issues state: whether `gh` is signed in (unknown until
-/// read) and New Task's picker results.
+/// The app's GitHub-issues state: whether `gh` is installed and signed in
+/// (unknown until read) and New Task's picker results.
 #[derive(Default)]
 pub(crate) struct GithubState {
     pub(crate) ready: Option<bool>,
+    pub(crate) installed: Option<bool>,
+    /// A readiness check is under way: opening New Task again doesn't start
+    /// another.
+    checking: bool,
     /// The picker's last results; `dirs[i]` is the repo directory
     /// `results[i]` came from, which reading that issue again must use.
     pub(crate) results: Vec<forge::Issue>,
@@ -53,13 +57,25 @@ impl GithubState {
 
     /// The note under the picker: why a pick failed, else why the search
     /// found nothing, unless `linear_listed` (Linear's rows are answer
-    /// enough).
-    pub(crate) fn shown_note(&self, label: &str, linear_listed: bool) -> Option<String> {
+    /// enough). With `linear_signed_in`, Linear is searched for the query
+    /// too unless it is a `#123`.
+    pub(crate) fn shown_note(&self, label: &str, linear_listed: bool, linear_signed_in: bool) -> Option<String> {
         if let Some(note) = &self.note {
             return Some(note.clone());
         }
         let s = self.searched.as_ref()?;
-        github_note(&s.query, self.results.len(), s.failed, s.repos, label, linear_listed)
+        let linear_source = linear_signed_in && query_targets(&s.query, true).linear;
+        github_note(&s.query, self.results.len(), s.failed, s.repos, label, linear_listed, linear_source)
+    }
+
+    /// A readiness check came back; true when gh has just become ready (it
+    /// wasn't before), which is when an open New Task should search it.
+    fn checked(&mut self, installed: bool, ready: bool) -> bool {
+        self.checking = false;
+        let became = ready && self.ready != Some(true);
+        self.installed = Some(installed);
+        self.ready = Some(ready);
+        became
     }
 }
 
@@ -70,8 +86,10 @@ pub(crate) struct Targets {
 }
 
 /// `#123` can only be a GitHub issue and `ENG-5` only a Linear ticket;
-/// anything else may be either.
-pub(crate) fn query_targets(q: &str) -> Targets {
+/// anything else may be either. Without `linear_signed_in`, an `ENG-5`
+/// (or `bug 5`, which reads as `BUG-5`) is searched for as GitHub text:
+/// sent to a Linear that isn't searched, it would just find nothing.
+pub(crate) fn query_targets(q: &str, linear_signed_in: bool) -> Targets {
     let q = q.trim();
     if q.is_empty() {
         return Targets { linear: true, github: true };
@@ -79,15 +97,17 @@ pub(crate) fn query_targets(q: &str) -> Targets {
     if forge::issue_number_query(q).is_some() {
         return Targets { linear: false, github: true };
     }
-    if linear::as_identifier(q).is_some() {
+    if linear_signed_in && linear::as_identifier(q).is_some() {
         return Targets { linear: true, github: false };
     }
     Targets { linear: true, github: true }
 }
 
 /// Why GitHub lists nothing: `None` when it listed something, or when
-/// Linear did (its rows are answer enough; a project without a GitHub
-/// remote fails every time, which isn't worth saying under them).
+/// Linear did (its rows are answer enough). That GitHub didn't answer is
+/// only said when Linear isn't searched too (`linear_source`): a project
+/// without a GitHub remote fails every time, which isn't worth saying
+/// beside Linear's rows or its own "nothing found".
 pub(crate) fn github_note(
     query: &str,
     found: usize,
@@ -95,13 +115,15 @@ pub(crate) fn github_note(
     repos: usize,
     label: &str,
     linear_listed: bool,
+    linear_source: bool,
 ) -> Option<String> {
     if found > 0 || linear_listed {
         return None;
     }
     // With no repos to ask, none failed.
     if repos > 0 && failed == repos {
-        return Some("GitHub didn't answer for these projects (is gh signed in?).".to_string());
+        // Not "nothing matches" either: no search answered to say so.
+        return (!linear_source).then(|| "GitHub didn't answer for these projects.".to_string());
     }
     Some(if let Some(n) = forge::issue_number_query(query) {
         format!("No GitHub issue #{n}.")
@@ -131,6 +153,25 @@ fn merge_results(query: &str, answers: Vec<(PathBuf, Vec<forge::Issue>)>) -> (Ve
     (issues, dirs)
 }
 
+/// The answers to merge, in order: every repo's first call, then every
+/// repo's second (for a bare number, the issue it names ahead of the text
+/// search's); and how many repos failed, those whose every call did (a
+/// number looked up is an answer even with the search down).
+fn gather(answers: Vec<(PathBuf, Vec<Option<Vec<forge::Issue>>>)>) -> (Vec<(PathBuf, Vec<forge::Issue>)>, usize) {
+    let failed = answers.iter().filter(|(_, calls)| calls.iter().all(Option::is_none)).count();
+    let rounds = answers.iter().map(|(_, calls)| calls.len()).max().unwrap_or(0);
+    let mut answers: Vec<_> = answers.into_iter().map(|(dir, calls)| (dir, calls.into_iter())).collect();
+    let mut merged = Vec::new();
+    for _ in 0..rounds {
+        for (dir, calls) in &mut answers {
+            if let Some(Some(found)) = calls.next() {
+                merged.push((dir.clone(), found));
+            }
+        }
+    }
+    (merged, failed)
+}
+
 /// The projects whose issues are searched: a worktree dialog's one project,
 /// else the ones ticked.
 fn search_repos(worktree_for: Option<&str>, chosen: &[String]) -> Vec<String> {
@@ -141,12 +182,27 @@ fn search_repos(worktree_for: Option<&str>, chosen: &[String]) -> Vec<String> {
 }
 
 impl super::HarnessWorkspace {
-    /// Read whether `gh` is signed in, off the UI thread.
+    /// Read whether `gh` is installed and signed in, off the UI thread;
+    /// nothing once it is. Called again as New Task or Settings opens, so
+    /// a launch while offline, or a `gh auth login` since, is caught up on.
     pub(crate) fn github_check_ready(&mut self, cx: &mut gpui::Context<Self>) {
+        if self.github.checking || self.github.ready == Some(true) {
+            return;
+        }
+        self.github.checking = true;
         cx.spawn(async move |ws, cx| {
-            let ready = cx.background_executor().spawn(async { forge::GhCli::new().authenticated() }).await;
+            let (installed, ready) = cx
+                .background_executor()
+                .spawn(async {
+                    let gh = forge::GhCli::new();
+                    (forge::Forge::available(&gh), gh.authenticated())
+                })
+                .await;
             ws.update(cx, |ws, cx| {
-                ws.github.ready = Some(ready);
+                // The dialog opened before gh was ready lists no issues yet.
+                if ws.github.checked(installed, ready) && ws.new_task.is_some() {
+                    ws.github_search(cx);
+                }
                 cx.notify();
             })
             .ok();
@@ -181,7 +237,7 @@ impl super::HarnessWorkspace {
         let seq = self.github.seq;
         self.github.note = None;
         self.github.searched = None;
-        if !query_targets(&query).github {
+        if !query_targets(&query, self.linear.signed_in == Some(true)).github {
             // An identifier like ENG-5 is Linear's: no stale GitHub rows.
             self.github.results.clear();
             self.github.dirs.clear();
@@ -203,23 +259,27 @@ impl super::HarnessWorkspace {
                 .background_executor()
                 .spawn(async move {
                     let gh = forge::GhCli::new();
+                    let view = |dir: &PathBuf, n| gh.issue_view(dir, n).map(|i| i.into_iter().collect()).ok();
+                    let search = |dir: &PathBuf| gh.issue_list(dir, None, Some(&q), LIST_LIMIT).ok();
                     dirs.into_iter()
                         .map(|dir| {
-                            let found = if q.is_empty() {
-                                gh.issue_list(&dir, Some(&l), None, LIST_LIMIT)
+                            let calls = if q.is_empty() {
+                                vec![gh.issue_list(&dir, Some(&l), None, LIST_LIMIT).ok()]
                             } else if let Some(n) = forge::issue_number_query(&q) {
-                                gh.issue_view(&dir, n).map(|i| i.into_iter().collect())
+                                vec![view(&dir, n)]
+                            } else if let Some(n) = forge::bare_number_query(&q) {
+                                // `123` may be an issue's number or text in one.
+                                vec![view(&dir, n), search(&dir)]
                             } else {
-                                gh.issue_list(&dir, None, Some(&q), LIST_LIMIT)
+                                vec![search(&dir)]
                             };
-                            (dir, found.ok())
+                            (dir, calls)
                         })
                         .collect::<Vec<_>>()
                 })
                 .await;
-            // A repo whose call failed is skipped.
-            let failed = answers.iter().filter(|(_, found)| found.is_none()).count();
-            let answers: Vec<_> = answers.into_iter().filter_map(|(dir, found)| Some((dir, found?))).collect();
+            // A call that failed is skipped.
+            let (answers, failed) = gather(answers);
             ws.update(cx, |ws, cx| {
                 if ws.github.seq != seq {
                     return;
@@ -309,42 +369,64 @@ mod tests {
 
     #[test]
     fn targets_route_numbers_and_identifiers() {
-        let t = query_targets("");
+        let t = query_targets("", true);
         assert!(t.linear && t.github);
-        let t = query_targets("#5");
+        let t = query_targets("#5", true);
         assert!(!t.linear && t.github);
-        let t = query_targets("ENG-5");
+        let t = query_targets("ENG-5", true);
         assert!(t.linear && !t.github);
-        let t = query_targets("login bug");
+        let t = query_targets("login bug", true);
+        assert!(t.linear && t.github);
+        // A bare number is GitHub's issue number and Linear's text alike.
+        let t = query_targets("123", true);
         assert!(t.linear && t.github);
     }
 
     #[test]
+    fn identifiers_go_to_github_text_while_linear_is_signed_out() {
+        for q in ["ENG-5", "bug 5"] {
+            let t = query_targets(q, false);
+            assert!(t.github, "{q}");
+        }
+        let t = query_targets("#5", false);
+        assert!(!t.linear && t.github);
+    }
+
+    #[test]
     fn github_note_only_when_nothing_else_listed() {
-        assert_eq!(github_note("x", 0, 0, 1, "factory", true), None);
-        assert_eq!(github_note("x", 2, 0, 1, "factory", false), None);
+        assert_eq!(github_note("x", 0, 0, 1, "factory", true, true), None);
+        assert_eq!(github_note("x", 2, 0, 1, "factory", false, false), None);
         assert_eq!(
-            github_note("x", 0, 2, 2, "factory", false).as_deref(),
-            Some("GitHub didn't answer for these projects (is gh signed in?).")
+            github_note("x", 0, 2, 2, "factory", false, false).as_deref(),
+            Some("GitHub didn't answer for these projects.")
         );
-        assert_eq!(github_note("#9", 0, 0, 1, "factory", false).as_deref(), Some("No GitHub issue #9."));
+        assert_eq!(github_note("#9", 0, 0, 1, "factory", false, false).as_deref(), Some("No GitHub issue #9."));
         assert_eq!(
-            github_note("", 0, 0, 1, "factory", false).as_deref(),
+            github_note("", 0, 0, 1, "factory", false, false).as_deref(),
             Some("No open GitHub issues labelled “factory”.")
         );
-        assert_eq!(github_note("bug", 0, 0, 1, "factory", false).as_deref(), Some("No GitHub issues match."));
+        assert_eq!(github_note("bug", 0, 0, 1, "factory", false, false).as_deref(), Some("No GitHub issues match."));
+        assert_eq!(github_note("123", 0, 0, 1, "factory", false, false).as_deref(), Some("No GitHub issues match."));
     }
 
     #[test]
     fn no_repos_is_not_gh_failing() {
         // Nothing was asked, so gh can't be blamed.
-        assert_eq!(github_note("bug", 0, 0, 0, "factory", false).as_deref(), Some("No GitHub issues match."));
+        assert_eq!(github_note("bug", 0, 0, 0, "factory", false, false).as_deref(), Some("No GitHub issues match."));
     }
 
     #[test]
     fn gh_failing_is_not_said_beside_linear_rows() {
         // A project without a GitHub remote always fails; Linear's rows stand alone.
-        assert_eq!(github_note("bug", 0, 1, 1, "factory", true), None);
+        assert_eq!(github_note("bug", 0, 1, 1, "factory", true, true), None);
+    }
+
+    #[test]
+    fn gh_failing_is_not_said_while_linear_is_searched() {
+        // Linear found nothing and says so; GitHub failing adds nothing,
+        // and "nothing matches" would claim a search that never answered.
+        assert_eq!(github_note("bug", 0, 1, 1, "factory", false, true), None);
+        assert_eq!(github_note("", 0, 1, 1, "factory", false, true), None);
     }
 
     #[test]
@@ -353,14 +435,67 @@ mod tests {
             searched: Some(Searched { query: "bug".into(), failed: 0, repos: 1 }),
             ..Default::default()
         };
-        assert_eq!(gh.shown_note("factory", false).as_deref(), Some("No GitHub issues match."));
+        assert_eq!(gh.shown_note("factory", false, true).as_deref(), Some("No GitHub issues match."));
         // Linear's rows, whenever they land, make it moot.
-        assert_eq!(gh.shown_note("factory", true), None);
+        assert_eq!(gh.shown_note("factory", true, true), None);
         // A failed pick is always said.
         gh.note = Some("No GitHub issue #5.".into());
-        assert_eq!(gh.shown_note("factory", true).as_deref(), Some("No GitHub issue #5."));
+        assert_eq!(gh.shown_note("factory", true, true).as_deref(), Some("No GitHub issue #5."));
         gh.reset();
-        assert_eq!(gh.shown_note("factory", false), None);
+        assert_eq!(gh.shown_note("factory", false, true), None);
+    }
+
+    #[test]
+    fn gh_failing_is_said_when_linear_is_not_searched() {
+        let failing = |query: &str| GithubState {
+            searched: Some(Searched { query: query.into(), failed: 1, repos: 1 }),
+            ..Default::default()
+        };
+        let said = Some("GitHub didn't answer for these projects.");
+        assert_eq!(failing("bug").shown_note("factory", false, true), None);
+        assert_eq!(failing("bug").shown_note("factory", false, false).as_deref(), said);
+        // `#5` isn't Linear's to search, so nothing else would be said.
+        assert_eq!(failing("#5").shown_note("factory", false, true).as_deref(), said);
+    }
+
+    #[test]
+    fn a_check_says_when_gh_became_ready() {
+        let mut gh = GithubState::default();
+        gh.checking = true;
+        assert!(!gh.checked(true, false));
+        assert_eq!((gh.installed, gh.ready, gh.checking), (Some(true), Some(false), false));
+        assert!(gh.checked(true, true));
+        assert!(!gh.checked(true, true));
+        let mut missing = GithubState::default();
+        assert!(!missing.checked(false, false));
+        assert_eq!(missing.installed, Some(false));
+        // Closing New Task forgets results, not what gh is.
+        gh.reset();
+        assert_eq!((gh.installed, gh.ready), (Some(true), Some(true)));
+    }
+
+    #[test]
+    fn gather_puts_numbers_first_and_fails_only_a_repo_that_never_answered() {
+        let (a, b, c) = (PathBuf::from("/a"), PathBuf::from("/b"), PathBuf::from("/c"));
+        let (answers, failed) = gather(vec![
+            (a.clone(), vec![None, Some(vec![issue("a-search", true)])]),
+            (b.clone(), vec![Some(vec![issue("b-123", true)]), None]),
+            (c.clone(), vec![None, None]),
+        ]);
+        assert_eq!(failed, 1);
+        let urls: Vec<_> = answers.iter().map(|(d, f)| (d.clone(), f[0].url.clone())).collect();
+        assert_eq!(urls, [(b, "b-123".to_string()), (a, "a-search".to_string())]);
+        let (answers, failed) = gather(vec![(PathBuf::from("/a"), vec![None])]);
+        assert!(answers.is_empty());
+        assert_eq!(failed, 1);
+    }
+
+    #[test]
+    fn a_number_found_in_the_search_too_is_listed_once_first() {
+        let n = issue("u123", true);
+        let (answers, _) = gather(vec![(PathBuf::from("/a"), vec![Some(vec![n.clone()]), Some(vec![issue("u1", true), n])])]);
+        let (issues, _) = merge_results("123", answers);
+        assert_eq!(issues.iter().map(|i| i.url.as_str()).collect::<Vec<_>>(), ["u123", "u1"]);
     }
 
     #[test]
