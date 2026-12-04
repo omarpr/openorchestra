@@ -85,7 +85,9 @@ worktrees and agents.
   Workflows view. Start a task from a Linear ticket or a GitHub issue: New Task
   lists the ones with your factory label or finds one by search or number,
   attaches its text, and the run comments the PR link back on it. A GitHub
-  issue is closed by the PR when it merges. The factory is in preview.
+  issue is closed by the PR when it merges, except when the run is split into
+  stacked PRs or the task also has a Linear ticket: then close the issue
+  yourself. The factory is in preview.
 - **Parallel tasks.** Press `⌘N` to start a task on its own branch and worktree.
   Multi-repository tasks can run a specialist in each repo and a coordinator
   that hands each repo its part with `oo`. Setup and teardown hooks can prepare
