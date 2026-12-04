@@ -20,6 +20,8 @@ impl HarnessWorkspace {
         // more, the one recorded (the coordinator leads, so none is picked).
         self.new_task_home = self.new_task_repos[0].clone();
         self.new_target_repo = self.new_task_home.clone();
+        // GitHub issues are the chosen projects'.
+        self.github_search(cx);
         cx.notify();
     }
 
@@ -149,6 +151,9 @@ impl HarnessWorkspace {
                 e.set_placeholder_text("What should the agent work on?", window, cx)
             });
         }
+        // open_new_task searched before the worktree's project was set; this
+        // search supersedes it.
+        self.github_search(cx);
     }
 
     /// Open the centered new-task dialog (TASKS `+`).
@@ -216,6 +221,7 @@ impl HarnessWorkspace {
         let ticket_sub = cx.subscribe(&ticket_query, |ws, _, event, cx| {
             if matches!(event, editor::EditorEvent::BufferEdited) {
                 ws.linear_search(cx);
+                ws.github_search(cx);
             }
         });
         // Signed in to Linear, the ticket comes first (it names the task and
@@ -265,6 +271,7 @@ impl HarnessWorkspace {
         // Blockers may have moved on since the dialog was last open.
         self.linear.blockers.clear();
         self.linear_search(cx);
+        self.github_search(cx);
         cx.notify();
     }
 

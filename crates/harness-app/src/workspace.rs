@@ -1211,6 +1211,7 @@ pub struct HarnessWorkspace {
     factory: factory::FactoryState,
     /// The Linear sign-in and New Task's ticket picker.
     linear: linear::LinearState,
+    github: github_issues::GithubState,
 }
 
 /// Hooks that need approval before setup runs: a repo's committed ones or
@@ -1272,6 +1273,7 @@ mod factory_trust;
 mod factory_screen;
 mod factory_link;
 mod linear;
+mod github_issues;
 mod workflow_chat;
 mod workflow_edit;
 mod workflow_store;

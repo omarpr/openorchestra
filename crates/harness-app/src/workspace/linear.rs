@@ -658,6 +658,15 @@ impl super::HarnessWorkspace {
         let label = self.prefs.linear_label.clone();
         self.linear.seq += 1;
         let seq = self.linear.seq;
+        if !super::github_issues::query_targets(&query).linear {
+            // `#123` is GitHub's: no stale Linear rows, and any search in
+            // flight is dropped by the seq bump above.
+            self.linear.results.clear();
+            self.linear.note = None;
+            self.linear.loading = false;
+            cx.notify();
+            return;
+        }
         self.linear.loading = true;
         self.linear.note = None;
         let kept = self.linear.conn.clone();
