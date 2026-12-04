@@ -381,6 +381,15 @@ pub(crate) fn tracks(state: &MemberWatch, url: &str) -> bool {
     state.pr_url.is_empty() || state.pr_url == url
 }
 
+/// The news a row shows whose branch's PR is at `row_pr_url` (`None`: not
+/// known): what is pending, while the state tracks that PR. Until a new
+/// PR's first report resets the state, the old PR's news is kept but not
+/// shown, so it can't be sent to the agent as the new PR's.
+pub(crate) fn news_for_row<'a>(state: &'a MemberWatch, row_pr_url: Option<&str>) -> Option<&'a PrNews> {
+    let news = &state.pending;
+    (!news.is_empty() && row_pr_url.is_none_or(|url| tracks(state, url))).then_some(news)
+}
+
 /// The state after the PR at `pr_url` is seen merged or closed, when that
 /// changes it. Only a known `Merged`/`Closed` of the PR the state tracks
 /// ([`tracks`]) clears; no status (`None`), an open PR, or another PR (the
@@ -853,6 +862,21 @@ mod tests {
         assert!(!tracks(&s, "https://github.com/o/r/pull/11"));
         // Not tied to a PR yet (state saved before it was kept): any.
         assert!(tracks(&MemberWatch::default(), "https://github.com/o/r/pull/11"));
+    }
+
+    /// The branch's PR is #11 now, while the news is still #10's (until
+    /// #11's first report): the row shows none of it, and it's kept.
+    #[test]
+    fn a_row_shows_only_its_own_prs_news() {
+        let s = MemberWatch {
+            pr_url: "https://github.com/o/r/pull/10".into(),
+            ..with_pending()
+        };
+        assert_eq!(news_for_row(&s, Some("https://github.com/o/r/pull/10")), Some(&s.pending));
+        assert_eq!(news_for_row(&s, Some("https://github.com/o/r/pull/11")), None);
+        // The row's PR isn't known (yet): as before.
+        assert_eq!(news_for_row(&s, None), Some(&s.pending));
+        assert_eq!(news_for_row(&MemberWatch::default(), None), None);
     }
 
     #[test]

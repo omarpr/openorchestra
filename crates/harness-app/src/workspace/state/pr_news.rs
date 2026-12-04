@@ -325,9 +325,30 @@ impl HarnessWorkspace {
             .map_or_else(|| task_id.to_string(), |t| t.slug.clone())
     }
 
-    /// [`pr_news`](Self::pr_news) by task id.
+    /// What is pending on a member's PR, by task id (or a plain worktree's
+    /// scope), when there is something, and only while it is the news of
+    /// the PR the row's branch has now ([`watch::news_for_row`]).
     pub(crate) fn pr_news_of_task(&self, task_id: &str, worktree_id: &str) -> Option<&PrNews> {
-        self.pr_news(&self.task_slug(task_id), worktree_id)
+        let state = self.pr_watch.get(&self.task_slug(task_id))?.get(worktree_id)?;
+        let row_pr = self.member_pull_request(task_id, worktree_id);
+        watch::news_for_row(state, row_pr.and_then(|pr| pr.url.as_deref()))
+    }
+
+    /// The PR of the member's branch, from the forge status its row shows:
+    /// a task member's, or (by its scope) a project's plain worktree's.
+    pub(crate) fn member_pull_request(&self, task_id: &str, worktree_id: &str) -> Option<&forge::PrInfo> {
+        let branch = match self.plain_worktree_of_scope(task_id) {
+            Some(entry) => self.plain_worktree_branch(entry),
+            None => self
+                .task_store
+                .get(task_id)?
+                .members
+                .iter()
+                .find(|m| m.worktree_id == worktree_id)?
+                .branch
+                .clone(),
+        };
+        self.worktree_pull_request(worktree_id, &branch)
     }
 
     /// Task `task` is deleted: its members' watch state goes, in memory and
@@ -479,12 +500,6 @@ impl HarnessWorkspace {
         cx.notify();
     }
 
-    /// What is pending on a member's PR, when there is something.
-    pub(crate) fn pr_news(&self, slug: &str, worktree_id: &str) -> Option<&PrNews> {
-        let news = &self.pr_watch.get(slug)?.get(worktree_id)?.pending;
-        (!news.is_empty()).then_some(news)
-    }
-
     /// The user dismissed the chip: what it showed is seen for good.
     pub(crate) fn dismiss_pr_news(&mut self, slug: &str, worktree_id: &str, cx: &mut Context<Self>) {
         let Some(members) = self.pr_watch.get_mut(slug) else {
@@ -580,7 +595,8 @@ impl HarnessWorkspace {
             None if self.plain_worktree_of_scope(task_id).is_some() => task_id.to_string(),
             None => return,
         };
-        let Some(news) = self.pr_news(&slug, worktree_id).cloned() else {
+        // Only the news the row shows: not another PR's.
+        let Some(news) = self.pr_news_of_task(task_id, worktree_id).cloned() else {
             return;
         };
         let (root, tab_id) = match self.send_target(task_id, worktree_id) {

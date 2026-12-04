@@ -130,19 +130,8 @@ impl HarnessWorkspace {
     /// The PR's title, from the forge status the row showed, while it is
     /// still known and still this PR's.
     fn merge_dialog_pr_title(&self, dialog: &MergeDialog) -> Option<String> {
-        let branch = match self.plain_worktree_of_scope(&dialog.task_id) {
-            Some(entry) => self.plain_worktree_branch(entry),
-            None => self
-                .task_store
-                .get(&dialog.task_id)?
-                .members
-                .iter()
-                .find(|m| m.worktree_id == dialog.worktree_id)?
-                .branch
-                .clone(),
-        };
         merge_dialog_title(
-            self.worktree_pull_request(&dialog.worktree_id, &branch),
+            self.member_pull_request(&dialog.task_id, &dialog.worktree_id),
             &dialog.url,
         )
     }
