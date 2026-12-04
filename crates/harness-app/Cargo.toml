@@ -31,6 +31,9 @@ crossbeam-channel = "0.5"
 # The `oo` command task agents run to work together (src/bin/oo.rs), built
 # beside the app so packaging ships it in the same folder.
 oo-cli = { path = "../oo-cli" }
+# The hub behind `oo`: the app hosts one, mints each task agent's token and
+# types messages into agent tabs (workspace/oo_hub.rs).
+oo-hub = { path = "../oo-hub" }
 # The browser tab's web view callbacks → gpui bridge (an unbounded channel the
 # pane awaits). Already in the lockfile through gpui; was dev-only.
 futures = "0.3"

@@ -357,6 +357,24 @@ pub fn live_sessions() -> Vec<String> {
     }
 }
 
+/// [`live_sessions`], telling a failed listing apart from no sessions:
+/// `Some(empty)` when no server is running, `None` when tmux could not be
+/// asked (timed out, other error). For callers that would act on absence,
+/// such as revoking what a listing doesn't show. Blocking: run off-thread.
+pub fn try_live_sessions() -> Option<Vec<String>> {
+    let out = run_bounded(&["ls", "-F", "#{session_name}"], LIST_TIMEOUT)?;
+    if out.status.success() {
+        return Some(parse_sessions(&String::from_utf8_lossy(&out.stdout)));
+    }
+    no_server(&String::from_utf8_lossy(&out.stderr)).then(Vec::new)
+}
+
+/// Whether `stderr` from a failed listing says no server is running (so
+/// there are no sessions), rather than some other failure.
+fn no_server(stderr: &str) -> bool {
+    stderr.contains("no server running") || stderr.contains("error connecting to")
+}
+
 /// Give a freshly spawned client time to create its session before eviction can detach it.
 pub(crate) fn wait_for_session(name: &str) {
     let target = format!("={name}");

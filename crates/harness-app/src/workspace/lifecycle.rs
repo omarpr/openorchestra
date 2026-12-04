@@ -439,6 +439,8 @@ impl HarnessWorkspace {
 
         if let Some(tid) = &plan.task_id {
             self.shutdown_task_broker(tid);
+            // Its agents' `oo` tokens and open requests end with it.
+            self.oo_task_ended(tid, cx);
             // Its Factory tabs go with its panes, and their run pane too.
             self.task_run_panes.remove(tid);
             for m in &plan.members {

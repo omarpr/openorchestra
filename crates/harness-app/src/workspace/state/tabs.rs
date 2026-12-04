@@ -201,6 +201,9 @@ impl HarnessWorkspace {
         {
             return None;
         }
+        // Factory stages and review chats get no `oo` identity (read before
+        // the brief replaces `first`).
+        let no_oo = crate::workspace::oo_hub::first_turn_excludes_oo(first.as_ref());
         // The task's main agent starts on the brief, once: the first one
         // launched there after New Task takes it.
         let brief_for = match first {
@@ -214,12 +217,22 @@ impl HarnessWorkspace {
         let brief_task = brief_for.map(|(tid, _)| tid);
         let tab_id = self.next_tab_id();
         let prep = self.prepare_agent_launch(&agent, &r, tab_id);
+        // A task agent's `oo` identity, minted for this tab: on the tmux
+        // session, or, with no tmux, on the agent's own command line.
+        let (oo_session_env, oo_command_env) = crate::workspace::oo_hub::place_oo_env(
+            self.has_tmux,
+            self.oo_launch_env(&r, tab_id, no_oo),
+        );
         let session = self
             .has_tmux
             .then(|| crate::terminal_pane::TerminalSession {
                 name: crate::tmux::session_name(&r.key, tab_id),
                 attach_only: false,
-                env: self.pane_env(&r),
+                env: {
+                    let mut env = self.pane_env(&r);
+                    env.extend(oo_session_env);
+                    env
+                },
             });
         let label = agent.as_str().to_string();
         let term_pane = cx.new(|cx| {
@@ -277,7 +290,10 @@ impl HarnessWorkspace {
                     {
                         ws.brief_pending.insert(tid.clone());
                     }
-                    let command = resolved.command;
+                    let mut command = resolved.command;
+                    if let Some(cmd) = command.as_mut() {
+                        cmd.env.extend(oo_command_env);
+                    }
                     let tab = ws
                         .panes
                         .get_mut(&key)
@@ -324,6 +340,7 @@ impl HarnessWorkspace {
                 ws.pending_agent_launches.remove(&tab_id);
                 if started {
                     ws.flush_a2a_inbox_for_pane(&key);
+                    ws.oo_agent_opened(&key, tab_id, cx);
                 }
                 let active = ws.resolve().map(|r| r.key).unwrap_or_default();
                 ws.evict_stale_panes(&active, cx);
@@ -587,6 +604,7 @@ impl HarnessWorkspace {
             self.remote.forget_session(&r.path, a.as_str());
         }
         if was_agent {
+            self.oo_tab_closed(id);
             self.stop_agent(&crate::conductor::AgentTarget::new(&r.path, Some(id)));
             agent_runtime::remove_status_file(&r.path, Some(id));
             if !self.panes[&key]
@@ -695,6 +713,9 @@ impl HarnessWorkspace {
                     })
             }),
         };
+        if agent.is_some() {
+            self.oo_tab_closed(tab_id);
+        }
         if let (Some(agent), Some(path)) = (&agent, &path) {
             self.remote.forget_session(path, agent.as_str());
             self.stop_agent(&crate::conductor::AgentTarget::new(path, Some(tab_id)));
@@ -1495,6 +1516,7 @@ impl HarnessWorkspace {
         {
             pane.remove_tab_at(ix);
         }
+        self.oo_tab_closed(tab_id);
         self.pending_agent_launches.remove(&tab_id);
         self.set_note(format!(
             "{kind_label} is not on PATH. The review was not opened in a terminal. The report is still in Review Overview."

@@ -4299,6 +4299,7 @@ dependencies = [
  "objc2-video-toolbox",
  "objc2-web-kit",
  "oo-cli",
+ "oo-hub",
  "oo-remote",
  "oo-session",
  "os-compat",
@@ -7148,6 +7149,16 @@ dependencies = [
  "libc",
  "serde_json",
  "sha2",
+]
+
+[[package]]
+name = "oo-hub"
+version = "0.1.0"
+dependencies = [
+ "serde",
+ "serde_json",
+ "sha2",
+ "uuid",
 ]
 
 [[package]]

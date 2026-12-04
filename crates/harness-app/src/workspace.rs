@@ -998,6 +998,11 @@ pub struct HarnessWorkspace {
     a2a_inbox_tx: crossbeam_channel::Sender<a2a_broker::InboxDelivery>,
     /// Queued inbox messages awaiting a live Agent session (keyed by pane key).
     a2a_pending_inject: HashMap<String, Vec<a2a_broker::InboxMessage>>,
+    /// The `oo` hub this app hosts and its host (`oo_hub.rs`), once started.
+    oo: Option<oo_hub::OoRuntime>,
+    /// Helper spawns waiting for the user's answer, oldest first (the
+    /// approval cards; Task 4 draws them and answers via `Hub::answer_spawn`).
+    oo_spawn_requests: Vec<::oo_hub::SpawnRequest>,
     /// Tasks whose brief has not yet started their main agent
     /// ([`state::brief_goes_to`]). Set when New Task creates one with a
     /// brief and no factory run; the first agent launched there takes it as
@@ -1341,6 +1346,7 @@ mod workflows_watch;
 mod agent_restart;
 mod coordinator;
 mod pr_watch;
+mod oo_hub;
 pub(crate) mod lifecycle;
 pub(crate) mod remote;
 mod state;

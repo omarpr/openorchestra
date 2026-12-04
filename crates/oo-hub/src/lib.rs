@@ -460,6 +460,8 @@ pub struct Hub {
     spawn_lock: Mutex<()>,
     /// Orders `requests.json` writes, so the newest snapshot lands last.
     persist_lock: Mutex<()>,
+    /// One [`Hub::flush_queued`] at a time, so a queued ask is typed once.
+    flush_lock: Mutex<()>,
     shutting_down: AtomicBool,
     /// The hub's folder (`tokens.json`, `requests.json`, `hub.json`).
     dir: PathBuf,
@@ -514,6 +516,7 @@ impl Hub {
             audit_lock: Mutex::new(()),
             spawn_lock: Mutex::new(()),
             persist_lock: Mutex::new(()),
+            flush_lock: Mutex::new(()),
             shutting_down: AtomicBool::new(false),
             dir: dir.to_path_buf(),
             nonce: format!(
@@ -631,6 +634,62 @@ impl Hub {
         }
         self.touched();
         true
+    }
+
+    /// An agent opened (or is running) as `tab_id` in a task folder: type
+    /// the asks queued for that folder into it, oldest first, framed as a
+    /// live ask, and mark each [`delivered`](Self::delivered) to that tab.
+    /// Stops at the first one the host could not type (the rest stay
+    /// queued for a later try). Returns how many were delivered.
+    ///
+    /// Calls [`HubHost::deliver`]: run it where blocking on the host is fine.
+    /// Concurrent flushes are serialised, so a line is never typed twice.
+    pub fn flush_queued(&self, task_id: &str, worktree_id: &str, tab_id: &str) -> usize {
+        let _one = lock(&self.flush_lock);
+        let mut queued: Vec<Request> = lock(&self.requests)
+            .values()
+            .filter(|r| r.kind == RequestKind::Ask && r.state == RequestState::Queued)
+            .filter(|r| r.task_id == task_id && r.worktree_id == worktree_id)
+            // Never into its own asker (an agent in that folder asked it).
+            .filter(|r| r.from.tab_id != tab_id)
+            .cloned()
+            .collect();
+        if queued.is_empty() {
+            return 0;
+        }
+        queued.sort_by_key(|r| (r.created_ms, r.id.clone()));
+        let target = Target {
+            task_id: task_id.to_string(),
+            worktree_id: worktree_id.to_string(),
+            tab_id: Some(tab_id.to_string()),
+        };
+        let mut sent = 0;
+        for r in queued {
+            // Answered or expired since the list was taken.
+            let still = self
+                .request(&r.id)
+                .is_some_and(|x| x.state == RequestState::Queued);
+            if !still {
+                continue;
+            }
+            let line = ask_line(&r.from_name, &r.task_name, &r.text, &r.id);
+            match self.host.deliver(&target, &line) {
+                Delivery::Delivered => {
+                    if self.delivered(&r.id, tab_id) {
+                        sent += 1;
+                        self.audit_request(&r, "oo.ask", "delivered", None);
+                    }
+                }
+                Delivery::Queued | Delivery::Unavailable(_) => break,
+            }
+        }
+        sent
+    }
+
+    /// Some live token belongs to this tab (it was launched as a task agent
+    /// and hasn't closed).
+    pub fn has_tab(&self, tab_id: &str) -> bool {
+        lock(&self.tokens).has_tab(tab_id)
     }
 
     /// Spawn cards still waiting for the user (to show again after a

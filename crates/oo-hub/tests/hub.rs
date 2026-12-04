@@ -1985,3 +1985,129 @@ fn a_panicking_open_helper_denies_the_spawn() {
     );
     assert!(fake.lines_to("tab-a-api")[0].contains("could not open"));
 }
+
+#[test]
+fn queued_asks_flush_in_order_into_the_tab_that_opens() {
+    let r = rig_with(Duration::from_millis(10));
+    let mut ids = Vec::new();
+    for text in ["first\nline", "second"] {
+        let (_, v) = post(
+            &r.hub,
+            &r.a_api,
+            "/v1/ask",
+            json!({"to": "web", "text": text}),
+        );
+        assert_eq!(v["state"], "queued");
+        ids.push(v["id"].as_str().unwrap().to_string());
+        r.clock.advance(Duration::from_millis(5));
+    }
+    // Nothing queued for cli: nothing typed, nothing flushed.
+    let before = r.host.delivered.lock().unwrap().len();
+    assert_eq!(r.hub.flush_queued("task-a", "wt-a-cli", "tab-a-cli"), 0);
+    assert_eq!(r.host.delivered.lock().unwrap().len(), before);
+
+    let web = r
+        .hub
+        .mint(ident("task-a", "wt-a-web", "tab-web-1"))
+        .unwrap();
+    assert!(r.hub.has_tab("tab-web-1"));
+    assert!(!r.hub.has_tab("tab-nobody"));
+    assert_eq!(r.hub.flush_queued("task-a", "wt-a-web", "tab-web-1"), 2);
+    // Typed oldest first, framed exactly as a live ask, into that tab.
+    let lines = r.host.lines_to("tab-web-1");
+    assert_eq!(
+        lines,
+        vec![
+            format!(
+                "[oo] from api (Alpha): first line — reply with: oo reply {} \"<answer>\"",
+                ids[0]
+            ),
+            format!(
+                "[oo] from api (Alpha): second — reply with: oo reply {} \"<answer>\"",
+                ids[1]
+            ),
+        ]
+    );
+    // Pending on that tab now: the asker waits on it, and it may answer.
+    let (_, v) = post(&r.hub, &r.a_api, "/v1/wait", json!({"id": ids[0]}));
+    assert_eq!(v["state"], "pending");
+    let (s, _) = post(
+        &r.hub,
+        &web,
+        "/v1/reply",
+        json!({"id": ids[0], "text": "ok"}),
+    );
+    assert_eq!(s, 200);
+    // A second flush types nothing again.
+    assert_eq!(r.hub.flush_queued("task-a", "wt-a-web", "tab-web-1"), 0);
+    assert_eq!(r.host.lines_to("tab-web-1").len(), 2);
+}
+
+#[test]
+fn a_failed_flush_leaves_the_ask_queued() {
+    struct Refuse(Arc<FakeHost>);
+    impl HubHost for Refuse {
+        fn agents(&self, t: &str) -> Vec<AgentInfo> {
+            self.0.agents(t)
+        }
+        fn tasks(&self) -> Vec<TaskInfo> {
+            self.0.tasks()
+        }
+        fn deliver(&self, to: &Target, line: &str) -> Delivery {
+            self.0.deliver(to, line);
+            match to.tab_id {
+                Some(_) if line.starts_with("[oo] from") => {
+                    Delivery::Unavailable("not running".into())
+                }
+                Some(_) => Delivery::Delivered,
+                None => Delivery::Queued,
+            }
+        }
+        fn request_spawn(&self, r: &SpawnRequest) {
+            self.0.request_spawn(r)
+        }
+        fn open_helper(&self, r: &SpawnRequest, t: &str) -> Result<(), String> {
+            self.0.open_helper(r, t)
+        }
+        fn live_helpers(&self, t: &str) -> usize {
+            self.0.live_helpers(t)
+        }
+        fn agent_idle(&self, t: &str) -> bool {
+            self.0.agent_idle(t)
+        }
+    }
+    let dir = tempfile::tempdir().unwrap();
+    let fake = fake_host();
+    let hub = Hub::start(
+        &dir.path().join("oo"),
+        &dir.path().join("data"),
+        Arc::new(Refuse(fake.clone())),
+    )
+    .unwrap();
+    let api = hub.mint(ident("task-a", "wt-a-api", "tab-a-api")).unwrap();
+    let (_, v) = post(&hub, &api, "/v1/ask", json!({"to": "web", "text": "q"}));
+    let id = v["id"].as_str().unwrap().to_string();
+    assert_eq!(hub.flush_queued("task-a", "wt-a-web", "tab-web-1"), 0);
+    assert_eq!(
+        hub.request(&id).unwrap().state,
+        oo_hub::RequestState::Queued
+    );
+}
+
+#[test]
+fn a_queued_ask_is_never_flushed_into_its_asker() {
+    let r = rig_with(Duration::from_millis(10));
+    // An agent in the web folder that nobody lists asks its own repo.
+    let asker = r
+        .hub
+        .mint(ident("task-a", "wt-a-web", "tab-web-0"))
+        .unwrap();
+    let (_, v) = post(&r.hub, &asker, "/v1/ask", json!({"to": "web", "text": "q"}));
+    assert_eq!(v["state"], "queued");
+    assert_eq!(r.hub.flush_queued("task-a", "wt-a-web", "tab-web-0"), 0);
+    assert!(r.host.lines_to("tab-web-0").is_empty());
+    r.hub
+        .mint(ident("task-a", "wt-a-web", "tab-web-1"))
+        .unwrap();
+    assert_eq!(r.hub.flush_queued("task-a", "wt-a-web", "tab-web-1"), 1);
+}

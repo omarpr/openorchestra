@@ -254,6 +254,8 @@ impl HarnessWorkspace {
             a2a_change_tx,
             a2a_inbox_tx,
             a2a_pending_inject: HashMap::new(),
+            oo: None,
+            oo_spawn_requests: Vec::new(),
             brief_pending: std::collections::HashSet::new(),
             missing_agents: Default::default(),
             restart_tried: Default::default(),
@@ -384,6 +386,9 @@ impl HarnessWorkspace {
         // that reload cannot swap the editor to One Light while chrome is dark.
         this.apply_appearance(cx);
         this.ensure_pane(window, cx);
+        // After the selected pane restored: the hub drops tokens of agent
+        // tabs that did not survive, so it needs to know which did.
+        this.oo_start(cx);
         // What this machine can actually do, probed off the UI thread so startup
         // does not stall waiting on up to nine CLI `--version` subprocesses.
         // Opens when something Required is missing (and then it cannot be
