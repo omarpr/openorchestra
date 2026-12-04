@@ -23,6 +23,7 @@
 mod gh;
 mod issues;
 mod poller;
+mod review;
 mod runner;
 
 pub use gh::GhCli;
@@ -31,6 +32,9 @@ pub use issues::{
     issue_task_name, repo_of_url, Issue,
 };
 pub use poller::{BranchKey, BranchStatus, ForgeUpdate, Poller, PollerConfig};
+pub use review::{
+    repo_of_pr_url, MergeMethod, MergeMethods, PrReview, PrWatch, ReviewComment,
+};
 pub use runner::{CommandOutput, CommandRunner, SystemRunner};
 
 use std::path::{Path, PathBuf};

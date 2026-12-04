@@ -1,0 +1,2 @@
+[{"id":4737601742,"user":{"login":"Copilot","type":"Bot"},"body":"This helper ignores the error.","path":"pkg/cmd/issue/list/http.go","line":88,"original_line":88,"html_url":"https://github.com/cli/cli/pull/15192#discussion_r4737601742","in_reply_to_id":null}]
+[{"id":4737601743,"user":{"login":"Copilot","type":"Bot"},"body":"Assert the order too.","path":"pkg/cmd/issue/list/http_test.go","line":null,"original_line":347,"html_url":"https://github.com/cli/cli/pull/15192#discussion_r4737601743","in_reply_to_id":null}]

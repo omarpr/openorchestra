@@ -9,7 +9,7 @@ use crate::issues::{repo_of_url, Issue};
 use crate::runner::{CommandOutput, CommandRunner, SystemRunner};
 use crate::{
     Attachment, CheckDetail, CheckRun, CheckStatus, CreatePrRequest, Forge, ForgeError, HeadChecks,
-    PrInfo, PrState, MAX_ATTACHMENTS,
+    MergeMethod, MergeMethods, PrInfo, PrReview, PrState, PrWatch, ReviewComment, MAX_ATTACHMENTS,
 };
 
 /// `gh`-CLI-backed [`Forge`]. Reuses the user's `gh auth login` — zero auth
@@ -268,6 +268,147 @@ impl<R: CommandRunner> GhCli<R> {
         Err(command_failed("gh issue comment", &out))
     }
 
+    /// The PR at `pr_url` with its head, checks, mergeability and reviews;
+    /// `None` when it is gone.
+    pub fn pr_watch(&self, repo_dir: &Path, pr_url: &str) -> Result<Option<PrWatch>, ForgeError> {
+        self.ensure_available()?;
+        let out = self.run_gh(
+            repo_dir,
+            &[
+                "pr",
+                "view",
+                "--json",
+                "number,url,headRefOid,baseRefName,state,isDraft,mergeable,statusCheckRollup,reviews",
+                "--",
+                pr_url,
+            ],
+        )?;
+        if !out.success() {
+            if is_no_pr_error(&out.stderr) || out.stderr.contains("Could not resolve to") {
+                return Ok(None);
+            }
+            return Err(command_failed("gh pr view", &out));
+        }
+        let view: GhPrWatch = serde_json::from_str(&out.stdout).map_err(|e| ForgeError::Parse {
+            message: format!("gh pr view output: {e}"),
+        })?;
+        Ok(Some(PrWatch {
+            number: view.number,
+            url: view.url,
+            head: view.head_ref_oid,
+            base: view.base_ref_name,
+            state: map_pr_state(&view.state, view.is_draft)?,
+            mergeable: view.mergeable.filter(|m| !m.is_empty()),
+            checks: view
+                .status_check_rollup
+                .iter()
+                .map(map_rollup_entry)
+                .collect(),
+            reviews: view
+                .reviews
+                .into_iter()
+                .map(|r| PrReview {
+                    id: r.id,
+                    author: r.author.map(|a| a.login).unwrap_or_default(),
+                    body: r.body,
+                    state: r.state,
+                })
+                .collect(),
+        }))
+    }
+
+    /// Every line comment on PR `number` of `repo` (`owner/name`).
+    pub fn pr_review_comments(
+        &self,
+        repo_dir: &Path,
+        repo: &str,
+        number: u64,
+    ) -> Result<Vec<ReviewComment>, ForgeError> {
+        self.ensure_available()?;
+        let path = format!("repos/{repo}/pulls/{number}/comments?per_page=100");
+        let out = self.run_gh(repo_dir, &["api", "--paginate", &path])?;
+        if !out.success() {
+            return Err(command_failed("gh api", &out));
+        }
+        // `--paginate` writes one JSON array per page, back to back.
+        let mut comments = Vec::new();
+        for page in serde_json::Deserializer::from_str(&out.stdout).into_iter::<Vec<GhReviewComment>>()
+        {
+            let page = page.map_err(|e| ForgeError::Parse {
+                message: format!("gh api output: {e}"),
+            })?;
+            comments.extend(page.into_iter().map(|c| ReviewComment {
+                id: c.id,
+                author: c.user.map(|u| u.login).unwrap_or_default(),
+                body: c.body,
+                path: c.path,
+                line: c.line.or(c.original_line),
+                url: c.html_url,
+            }));
+        }
+        Ok(comments)
+    }
+
+    /// The login of the signed-in user.
+    pub fn viewer_login(&self, repo_dir: &Path) -> Result<String, ForgeError> {
+        self.ensure_available()?;
+        let out = self.run_gh(repo_dir, &["api", "user", "--jq", ".login"])?;
+        if !out.success() {
+            return Err(command_failed("gh api user", &out));
+        }
+        let login = out.stdout.trim();
+        if login.is_empty() {
+            return Err(ForgeError::Parse {
+                message: "gh api user printed no login".into(),
+            });
+        }
+        Ok(login.to_string())
+    }
+
+    /// The merge methods `repo` (`owner/name`) allows.
+    pub fn merge_methods(&self, repo_dir: &Path, repo: &str) -> Result<MergeMethods, ForgeError> {
+        self.ensure_available()?;
+        let out = self.run_gh(
+            repo_dir,
+            &[
+                "repo",
+                "view",
+                repo,
+                "--json",
+                "squashMergeAllowed,mergeCommitAllowed,rebaseMergeAllowed",
+            ],
+        )?;
+        if !out.success() {
+            return Err(command_failed("gh repo view", &out));
+        }
+        let m: GhMergeMethods = serde_json::from_str(&out.stdout).map_err(|e| ForgeError::Parse {
+            message: format!("gh repo view output: {e}"),
+        })?;
+        Ok(MergeMethods {
+            squash: m.squash_merge_allowed,
+            merge: m.merge_commit_allowed,
+            rebase: m.rebase_merge_allowed,
+        })
+    }
+
+    /// Merge the PR at `pr_url`. A failure carries gh's own words, which
+    /// the app shows as they are.
+    pub fn merge_pr(
+        &self,
+        repo_dir: &Path,
+        pr_url: &str,
+        method: MergeMethod,
+    ) -> Result<(), ForgeError> {
+        self.ensure_available()?;
+        let out = self.run_gh(repo_dir, &["pr", "merge", method.flag(), "--", pr_url])?;
+        if out.success() {
+            return Ok(());
+        }
+        Err(ForgeError::CommandFailed {
+            message: out.stderr.trim().to_string(),
+        })
+    }
+
     fn run_gh(&self, repo_dir: &Path, args: &[&str]) -> Result<CommandOutput, ForgeError> {
         self.runner
             .run(Some(repo_dir), "gh", args)
@@ -393,6 +534,76 @@ struct GhHeadChecks {
     mergeable: Option<String>,
     #[serde(default)]
     status_check_rollup: Vec<GhRollupEntry>,
+}
+
+/// Wire shape of `gh pr view --json number,url,headRefOid,...,reviews`.
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct GhPrWatch {
+    number: u64,
+    #[serde(default)]
+    url: String,
+    #[serde(default)]
+    head_ref_oid: String,
+    #[serde(default)]
+    base_ref_name: String,
+    state: String,
+    #[serde(default)]
+    is_draft: bool,
+    #[serde(default)]
+    mergeable: Option<String>,
+    #[serde(default)]
+    status_check_rollup: Vec<GhRollupEntry>,
+    #[serde(default)]
+    reviews: Vec<GhReview>,
+}
+
+#[derive(Deserialize)]
+struct GhReview {
+    #[serde(default)]
+    id: String,
+    #[serde(default)]
+    author: Option<GhLogin>,
+    #[serde(default)]
+    body: String,
+    #[serde(default)]
+    state: String,
+}
+
+#[derive(Deserialize)]
+struct GhLogin {
+    #[serde(default)]
+    login: String,
+}
+
+/// One entry of `GET repos/{repo}/pulls/{n}/comments`.
+#[derive(Deserialize)]
+struct GhReviewComment {
+    id: u64,
+    #[serde(default)]
+    user: Option<GhLogin>,
+    #[serde(default)]
+    body: String,
+    #[serde(default)]
+    path: String,
+    /// Null once the commented line is outdated.
+    #[serde(default)]
+    line: Option<u64>,
+    #[serde(default)]
+    original_line: Option<u64>,
+    #[serde(default)]
+    html_url: String,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct GhMergeMethods {
+    #[serde(default)]
+    squash_merge_allowed: bool,
+    #[serde(default)]
+    merge_commit_allowed: bool,
+    #[serde(default)]
+    rebase_merge_allowed: bool,
 }
 
 /// One `statusCheckRollup` entry: a `CheckRun` or a `StatusContext`. Fields
