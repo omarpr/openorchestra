@@ -37,7 +37,7 @@ pub use registry::{
 };
 pub use runner::{CommandOutput, CommandRunner, SystemRunner};
 pub use tasks::{
-    archive_task, attached_images_section, create_task, delete_task, ensure_task_agent_context,
+    archive_task, restore_block, restore_task, attached_images_section, create_task, delete_task, ensure_task_agent_context,
     migrate_worktrees_to_tasks, mirror_attachments, read_task_attachments, read_task_brief,
     replace_attachments, save_attachments, task_agent_context, task_agent_context_path,
     task_agent_context_with_a2a, task_attachments_dir, task_brief_path, task_coordinator_dir,
@@ -73,6 +73,28 @@ pub enum WorktreeError {
     Io(std::io::Error),
     /// The referenced worktree id is not in the registry.
     NotFound(String),
+    /// A restore that would refuse before touching anything.
+    Restore(RestoreBlock),
+}
+
+/// Why an archived worktree cannot be restored.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum RestoreBlock {
+    /// Something already lives at the worktree's old path.
+    PathExists(PathBuf),
+    /// The branch is neither local nor on origin.
+    BranchGone(String),
+}
+
+impl std::fmt::Display for RestoreBlock {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            RestoreBlock::PathExists(path) => {
+                write!(f, "Its folder {} already exists", path.display())
+            }
+            RestoreBlock::BranchGone(branch) => write!(f, "Its branch {branch} is gone"),
+        }
+    }
 }
 
 impl std::fmt::Display for WorktreeError {
@@ -82,6 +104,7 @@ impl std::fmt::Display for WorktreeError {
             WorktreeError::Registry(e) => write!(f, "{e}"),
             WorktreeError::Io(e) => write!(f, "{e}"),
             WorktreeError::NotFound(id) => write!(f, "worktree {id:?} not found"),
+            WorktreeError::Restore(block) => write!(f, "{block}"),
         }
     }
 }
@@ -188,6 +211,34 @@ impl<R: CommandRunner> Manager<R> {
         let (repo_root, path) = self.entry_paths(id)?;
         self.git.remove_worktree(&repo_root, &path)?;
         self.registry.mark_archived(id)?;
+        self.registry.save()?;
+        Ok(())
+    }
+
+    /// Restore an archived worktree at its recorded path on its recorded
+    /// branch: the local branch if it exists, else `origin/<branch>`. Never
+    /// overwrites an existing path.
+    pub fn restore(&mut self, id: &str) -> Result<(), WorktreeError> {
+        let entry = self
+            .registry
+            .get(id)
+            .ok_or_else(|| WorktreeError::NotFound(id.to_string()))?
+            .clone();
+        if entry.path.exists() {
+            return Err(WorktreeError::Restore(RestoreBlock::PathExists(entry.path)));
+        }
+        if self.git.local_branch_exists(&entry.repo_root, &entry.branch) {
+            self.git
+                .add_existing_worktree(&entry.repo_root, &entry.path, &entry.branch)?;
+        } else if self.git.remote_has_branch(&entry.repo_root, &entry.branch)? {
+            self.git
+                .add_worktree_from_remote(&entry.repo_root, &entry.path, &entry.branch)?;
+        } else {
+            return Err(WorktreeError::Restore(RestoreBlock::BranchGone(
+                entry.branch,
+            )));
+        }
+        self.registry.mark_active(id)?;
         self.registry.save()?;
         Ok(())
     }

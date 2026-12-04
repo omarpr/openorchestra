@@ -285,6 +285,75 @@ impl<R: CommandRunner> GitWorktrees<R> {
         self.git_ok(repo_root, &args).map(|_| ())
     }
 
+    /// `git worktree add -- <path> <branch>`: check an existing local branch
+    /// out at `path` (the Restore flow). Never creates or resets the branch.
+    pub fn add_existing_worktree(
+        &self,
+        repo_root: &Path,
+        path: &Path,
+        branch: &str,
+    ) -> Result<(), GitError> {
+        let path_str = path.to_string_lossy();
+        self.git_ok(repo_root, &["worktree", "add", "--", &path_str, branch])
+            .map(|_| ())
+    }
+
+    /// `git fetch origin -- <branch>` then
+    /// `git worktree add --no-track -b <branch> -- <path> origin/<branch>`:
+    /// re-create a branch that only exists on origin (the Restore flow).
+    pub fn add_worktree_from_remote(
+        &self,
+        repo_root: &Path,
+        path: &Path,
+        branch: &str,
+    ) -> Result<(), GitError> {
+        let path_str = path.to_string_lossy();
+        let remote_ref = format!("origin/{branch}");
+        self.git_ok(repo_root, &["fetch", "origin", "--", branch])?;
+        self.git_ok(
+            repo_root,
+            &[
+                "worktree",
+                "add",
+                "--no-track",
+                "-b",
+                branch,
+                "--",
+                &path_str,
+                &remote_ref,
+            ],
+        )
+        .map(|_| ())
+    }
+
+    /// Whether origin has `branch`: `Ok(false)` when origin is absent or
+    /// answers that no such branch exists, `Err` when it could not be asked
+    /// (offline, auth, locked repo) so callers never mistake that for "gone".
+    pub fn remote_has_branch(&self, repo_root: &Path, branch: &str) -> Result<bool, GitError> {
+        if self
+            .git_ro(repo_root, &["config", "--get", "remote.origin.url"])
+            .is_err()
+        {
+            return Ok(false);
+        }
+        match self.git_ro(
+            repo_root,
+            &["ls-remote", "--exit-code", "--heads", "origin", "--", branch],
+        ) {
+            Ok(_) => Ok(true),
+            // `--exit-code`: 2 means "reachable, no matching ref".
+            Err(GitError::Failed { code: Some(2), .. }) => Ok(false),
+            Err(e) => Err(e),
+        }
+    }
+
+    /// Whether `refs/heads/<branch>` exists in this repo.
+    pub fn local_branch_exists(&self, repo_root: &Path, branch: &str) -> bool {
+        let full = format!("refs/heads/{branch}");
+        self.git_ro(repo_root, &["rev-parse", "--verify", "--quiet", &full])
+            .is_ok()
+    }
+
     /// `git worktree remove --force <path>` — removes the worktree dir, leaving
     /// the branch intact (the Archive flow keeps the branch; Delete follows up
     /// with [`delete_branch`]).

@@ -272,6 +272,14 @@ impl Registry {
         Ok(())
     }
 
+    /// Mark an entry active again (Restore flow).
+    pub fn mark_active(&mut self, id: &str) -> Result<(), RegistryError> {
+        self.get_mut(id)
+            .ok_or_else(|| RegistryError::NotFound(id.to_string()))?
+            .archived = false;
+        Ok(())
+    }
+
     /// Registry-only rename (never touches git — §6.1).
     pub fn rename(&mut self, id: &str, name: impl Into<String>) -> Result<(), RegistryError> {
         self.get_mut(id)

@@ -1454,6 +1454,7 @@ mod launch_prep_tests {
         let image = copy.to_string_lossy().into_owned();
         assert_ne!(saved[0], copy);
         let task = worktrees::Task {
+            archived_at: None,
             id: "t".into(),
             name: "t".into(),
             slug: "t".into(),
@@ -1573,6 +1574,7 @@ mod launch_prep_tests {
 
     fn task_of(members: Vec<worktrees::TaskMember>) -> worktrees::Task {
         worktrees::Task {
+            archived_at: None,
             id: "t".into(),
             name: "t".into(),
             slug: "t".into(),

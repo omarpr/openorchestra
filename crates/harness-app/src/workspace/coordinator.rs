@@ -73,6 +73,7 @@ mod tests {
 
     fn task(members: Vec<worktrees::TaskMember>) -> worktrees::Task {
         worktrees::Task {
+            archived_at: None,
             id: "t1".into(),
             name: "Ship it".into(),
             slug: "ship-it".into(),

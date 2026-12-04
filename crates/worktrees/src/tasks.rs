@@ -10,7 +10,7 @@ use std::path::{Path, PathBuf};
 use serde::{Deserialize, Serialize};
 
 use crate::registry::{AgentKind, Registry, WorktreeEntry};
-use crate::{CommandRunner, CreateRequest, Manager, WorktreeError};
+use crate::{CommandRunner, CreateRequest, Manager, RestoreBlock, WorktreeError};
 
 /// One member project inside a task.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -35,6 +35,10 @@ pub struct Task {
     pub created_at: String,
     #[serde(default)]
     pub archived: bool,
+    /// When the task was archived (ISO-8601); `None` for tasks archived
+    /// before this was recorded, and for active tasks.
+    #[serde(default)]
+    pub archived_at: Option<String>,
 }
 
 impl Task {
@@ -199,6 +203,20 @@ impl TaskStore {
         self.get_mut(id)
             .ok_or_else(|| TaskError::NotFound(id.to_string()))?
             .archived = true;
+        Ok(())
+    }
+
+    pub fn mark_active(&mut self, id: &str) -> Result<(), TaskError> {
+        self.get_mut(id)
+            .ok_or_else(|| TaskError::NotFound(id.to_string()))?
+            .archived = false;
+        Ok(())
+    }
+
+    pub fn set_archived_at(&mut self, id: &str, at: Option<String>) -> Result<(), TaskError> {
+        self.get_mut(id)
+            .ok_or_else(|| TaskError::NotFound(id.to_string()))?
+            .archived_at = at;
         Ok(())
     }
 
@@ -367,6 +385,7 @@ pub fn create_task<R: CommandRunner>(
             agent_kind: req.agent_kind,
             created_at: req.created_at,
             archived: false,
+            archived_at: None,
         })?;
         if let Err(error) = store.save() {
             store.remove(&task_id);
@@ -408,6 +427,7 @@ pub fn archive_task<R: CommandRunner>(
     manager: &mut Manager<R>,
     store: &mut TaskStore,
     task_id: &str,
+    archived_at: &str,
 ) -> Result<(), TaskError> {
     let task = store
         .get(task_id)
@@ -420,8 +440,94 @@ pub fn archive_task<R: CommandRunner>(
         }
     }
     store.mark_archived(task_id)?;
+    store.set_archived_at(task_id, Some(archived_at.to_string()))?;
     store.save()?;
     Ok(())
+}
+
+/// Restore every archived member worktree of a task, then mark it active.
+/// All-or-nothing: if a member fails, the ones already restored are archived
+/// again and the first error is returned.
+pub fn restore_task<R: CommandRunner>(
+    manager: &mut Manager<R>,
+    store: &mut TaskStore,
+    task_id: &str,
+) -> Result<(), TaskError> {
+    let task = store
+        .get(task_id)
+        .ok_or_else(|| TaskError::NotFound(task_id.to_string()))?
+        .clone();
+    let mut restored: Vec<&str> = Vec::new();
+    let mut result: Result<(), TaskError> = Ok(());
+    for m in &task.members {
+        if manager.registry.get(&m.worktree_id).map(|e| e.archived) != Some(true) {
+            continue;
+        }
+        match manager.restore(&m.worktree_id) {
+            Ok(()) => restored.push(&m.worktree_id),
+            Err(e) => {
+                result = Err(e.into());
+                break;
+            }
+        }
+    }
+    if result.is_ok() {
+        result = (|| {
+            store.mark_active(task_id)?;
+            store.set_archived_at(task_id, None)?;
+            store.save()?;
+            Ok(())
+        })();
+        if result.is_err() {
+            // Put the in-memory task back as it was before rolling back.
+            if let Some(t) = store.get_mut(task_id) {
+                t.archived = task.archived;
+                t.archived_at = task.archived_at.clone();
+            }
+        }
+    }
+    if let Err(error) = result {
+        let failures: Vec<String> = restored
+            .iter()
+            .rev()
+            .filter_map(|id| {
+                manager
+                    .archive(id)
+                    .err()
+                    .map(|e| format!("rollback of {id} failed: {e}"))
+            })
+            .collect();
+        return if failures.is_empty() {
+            Err(error)
+        } else {
+            Err(TaskError::Worktree(format!("{error}; {}", failures.join("; "))))
+        };
+    }
+    Ok(())
+}
+
+/// The first reason restoring `task` would refuse, found without touching
+/// anything (no fetch: origin is only known through its local remote refs).
+pub fn restore_block<R: CommandRunner>(manager: &Manager<R>, task: &Task) -> Option<RestoreBlock> {
+    for m in &task.members {
+        let Some(entry) = manager.registry.get(&m.worktree_id) else {
+            continue;
+        };
+        if !entry.archived {
+            continue;
+        }
+        if entry.path.exists() {
+            return Some(RestoreBlock::PathExists(entry.path.clone()));
+        }
+        let git = manager.git();
+        let remote = format!("refs/remotes/origin/{}", entry.branch);
+        if !git.local_branch_exists(&entry.repo_root, &entry.branch)
+            && !git.ref_exists(&entry.repo_root, &remote)
+        {
+            return Some(RestoreBlock::BranchGone(entry.branch.clone()));
+        }
+    }
+    None
 }
 
 /// Delete every member worktree and remove the task.
@@ -482,6 +588,7 @@ pub fn migrate_worktrees_to_tasks(
             agent_kind: entry.agent_kind.clone(),
             created_at: entry.created_at.clone(),
             archived: entry.archived,
+            archived_at: None,
         };
         store.add(task)?;
         if let Some(e) = registry.get_mut(&entry.id) {
@@ -1096,6 +1203,7 @@ mod tests {
             agent_kind: AgentKind::default(),
             created_at: "2026-11-16T00:00:00Z".into(),
             archived: false,
+            archived_at: None,
         }
     }
 
@@ -1181,6 +1289,7 @@ mod tests {
             agent_kind: AgentKind::OpenCode,
             created_at: "t".into(),
             archived: false,
+            archived_at: None,
         };
         let md = task_agent_context(&task);
         assert!(!md.contains("Home / orchestrator"));
@@ -1213,6 +1322,7 @@ mod tests {
             agent_kind: AgentKind::default(),
             created_at: "t".into(),
             archived: false,
+            archived_at: None,
         }
     }
 
@@ -1284,6 +1394,7 @@ mod tests {
             agent_kind: AgentKind::default(),
             created_at: "t".into(),
             archived: false,
+            archived_at: None,
         };
         let md = task_agent_context_with_a2a(&task, None, Some("Wire JWT across jam + api"));
         assert!(md.contains("## User brief"));
@@ -1322,6 +1433,7 @@ mod tests {
             agent_kind: AgentKind::default(),
             created_at: "t".into(),
             archived: false,
+            archived_at: None,
         };
         assert!(write_task_agent_context(&task, dir.path())
             .unwrap()
@@ -1347,6 +1459,7 @@ mod tests {
             agent_kind: AgentKind::default(),
             created_at: "t".into(),
             archived: false,
+            archived_at: None,
         };
         let path = write_task_agent_context(&task, dir.path())
             .unwrap()
@@ -1621,6 +1734,7 @@ mod tests {
             agent_kind: AgentKind::default(),
             created_at: "t".into(),
             archived: false,
+            archived_at: None,
         };
         let path = write_task_agent_context(&task, dir.path())
             .unwrap()

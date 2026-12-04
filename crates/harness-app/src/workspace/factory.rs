@@ -12364,6 +12364,7 @@ mod tests {
 
     fn task(slug: &str, members: usize, archived: bool) -> worktrees::Task {
         worktrees::Task {
+            archived_at: None,
             id: slug.to_string(),
             name: slug.to_string(),
             slug: slug.to_string(),

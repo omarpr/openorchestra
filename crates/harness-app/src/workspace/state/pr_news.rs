@@ -716,6 +716,7 @@ mod tests {
 
     fn task(slug: &str, archived: bool, ids: &[&str]) -> worktrees::Task {
         worktrees::Task {
+            archived_at: None,
             id: slug.into(),
             name: slug.into(),
             slug: slug.into(),
