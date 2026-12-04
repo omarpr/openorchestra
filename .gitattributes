@@ -8,3 +8,7 @@ web/remote/** text=auto eol=lf
 # the tests that read it, are the same on Windows.
 crates/factory/assets/** text eol=lf
 crates/factory/blueprints/** text eol=lf
+
+# The oo agent skill is compiled in with include_str! and written into
+# agents' skill folders; LF everywhere, as above.
+crates/harness-app/resources/openorchestra-oo/** text eol=lf
