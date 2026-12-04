@@ -241,7 +241,14 @@ impl<R: CommandRunner> Manager<R> {
             )));
         }
         self.registry.mark_active(id)?;
-        self.registry.save()?;
+        if let Err(error) = self.registry.save() {
+            // Undo this restore, or its folder would block the next one
+            // (a caller rolls back only the members that succeeded).
+            let _ = self.git.remove_worktree(&entry.repo_root, &entry.path);
+            let _ = self.registry.mark_archived(id);
+            let _ = self.registry.set_archived_at(id, entry.archived_at);
+            return Err(error.into());
+        }
         Ok(())
     }
 

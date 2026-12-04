@@ -1789,6 +1789,32 @@ fn a_failed_member_rolls_back_the_restored_ones() {
 }
 
 #[test]
+fn a_failed_registry_save_removes_the_restored_worktree() {
+    let tmp = tempfile::tempdir().unwrap();
+    let (mut manager, mut store, roots, id) = archived_task(tmp.path(), &["a"]);
+    // The registry can't be written: its file is now a folder.
+    let registry = tmp.path().join("registry.json");
+    fs::remove_file(&registry).unwrap();
+    fs::create_dir_all(registry.join("in-the-way")).unwrap();
+    let path = tmp.path().join(format!("worktrees/a/{id}"));
+    let wt = format!("a/{id}");
+    manager
+        .registry
+        .set_archived_at(&wt, Some("1796292000".into()))
+        .unwrap();
+
+    assert!(restore_task(&mut manager, &mut store, &id).is_err());
+
+    assert!(!path.exists(), "its own worktree is removed again");
+    let entry = manager.registry.get(&wt).unwrap();
+    assert!(entry.archived);
+    assert_eq!(entry.archived_at.as_deref(), Some("1796292000"));
+    assert!(store.get(&id).unwrap().archived);
+    assert!(!git_out(&roots[0], &["worktree", "list"]).contains(&id));
+    assert_eq!(restore_block(&manager, store.get(&id).unwrap()), None);
+}
+
+#[test]
 fn archive_stamps_archived_at_and_restore_clears_it() {
     let tmp = tempfile::tempdir().unwrap();
     let (mut manager, mut store, _roots, id) = archived_task(tmp.path(), &["a"]);
