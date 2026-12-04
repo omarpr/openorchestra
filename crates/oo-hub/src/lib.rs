@@ -13,11 +13,15 @@
 //! # Threading contract for [`HubHost`]
 //!
 //! The hub calls the host from its HTTP threads *and* from whichever thread
-//! calls [`Hub::answer_spawn`] or [`Hub::tick`], never while holding a hub
-//! lock. The host may call back into the hub from inside any method (an
-//! approval card answered at once is fine). A host whose methods block on
-//! the UI thread must not be driven by `answer_spawn`/`tick` *from* the UI
-//! thread, or it deadlocks.
+//! calls [`Hub::answer_spawn`], [`Hub::tick`] or [`Hub::flush_queued`],
+//! never while holding a hub lock, with two exceptions: [`Hub::flush_queued`]
+//! holds its flush lock across [`HubHost::deliver`], and a spawn holds the
+//! spawn lock across [`HubHost::open_helper`]. Otherwise the host may call
+//! back into the hub from inside any method (an approval card answered at
+//! once is fine), but `deliver` must not call `flush_queued` and
+//! `open_helper` must not answer a spawn card. A host whose methods block
+//! on the UI thread must not be driven by `answer_spawn`/`tick` *from* the
+//! UI thread, or it deadlocks.
 
 mod http;
 mod policy;
@@ -132,6 +136,9 @@ pub trait HubHost: Send + Sync {
     /// Active (not archived) tasks.
     fn tasks(&self) -> Vec<TaskInfo>;
     /// Type one line into an agent tab.
+    ///
+    /// Must not call [`Hub::flush_queued`] (a flush holds its lock across
+    /// this call).
     fn deliver(&self, to: &Target, line: &str) -> Delivery;
     /// Show the approval card; the answer comes back via [`Hub::answer_spawn`].
     fn request_spawn(&self, req: &SpawnRequest);
