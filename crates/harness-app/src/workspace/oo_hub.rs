@@ -1490,6 +1490,12 @@ impl HarnessWorkspace {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Result<(String, u64), String> {
+        // Archived or deleted meanwhile: its tokens are being revoked and
+        // its panes are gone. Checked on this (the UI) thread, as
+        // `start_end` marks it, so the two can't race.
+        if scope_is_ending(&self.ending, &req.task_id) {
+            return Err(format!("{} is ending", req.task_name));
+        }
         if !self.has_tmux {
             return Err(NEEDS_TMUX.to_string());
         }
@@ -1692,6 +1698,13 @@ impl HarnessWorkspace {
         })
         .detach();
     }
+}
+
+/// Whether hub scope `scope` (a task id, or a plain worktree's
+/// `worktree:` scope) is being archived or deleted.
+fn scope_is_ending(ending: &HashMap<String, super::lifecycle::EndKind>, scope: &str) -> bool {
+    let id = crate::workspace::plain_scope::scope_worktree_id(scope).unwrap_or(scope);
+    ending.contains_key(id)
 }
 
 /// Answer spawn card `id` on a thread of its own; the result arrives on
@@ -2577,6 +2590,19 @@ mod tests {
             }),
             ..tab(id, Some(AgentState::Running))
         }
+    }
+
+    #[test]
+    fn no_helper_opens_in_a_task_or_worktree_being_ended() {
+        use super::super::lifecycle::EndKind;
+        let mut ending = HashMap::new();
+        assert!(!scope_is_ending(&ending, "task-a"));
+        ending.insert("task-a".to_string(), EndKind::Archive);
+        ending.insert("app/x".to_string(), EndKind::Delete);
+        assert!(scope_is_ending(&ending, "task-a"));
+        assert!(scope_is_ending(&ending, "worktree:app/x"));
+        assert!(!scope_is_ending(&ending, "task-b"));
+        assert!(!scope_is_ending(&ending, "worktree:app/y"));
     }
 
     #[test]
