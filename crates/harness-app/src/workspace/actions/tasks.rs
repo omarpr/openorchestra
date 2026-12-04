@@ -1074,14 +1074,6 @@ impl HarnessWorkspace {
         let Some(task) = self.task_store.get(&task_id).filter(|t| t.archived).cloned() else {
             return;
         };
-        // Its project is gone from the sidebar: it would come back under
-        // nothing. Archived says so on its row.
-        let kind = crate::workspace::ui::archived_tasks::ArchivedKind::Task;
-        if let Some(why) = self.restore_missing_project(kind, &task_id) {
-            self.set_error_note(why);
-            cx.notify();
-            return;
-        }
         let entries: Vec<worktrees::WorktreeEntry> = task
             .members
             .iter()

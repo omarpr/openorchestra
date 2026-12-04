@@ -326,9 +326,16 @@ fn framed_lines_are_exact_and_one_line() {
         "[oo] reply from cli to ab12cd34: done all good"
     );
     assert_eq!(
-        oo_hub::helper_opening_prompt("api", "Alpha", "/w/api", "ab12cd34", "write\ntests"),
+        oo_hub::helper_opening_prompt("api", "task-a", "Alpha", "/w/api", "ab12cd34", "write\ntests"),
         "You are a helper agent for api in task Alpha, working in /w/api. Another agent is working in this folder too: change only what you are asked to. When done, answer with: oo reply ab12cd34 \"<answer>\". Request: write tests"
     );
+    // A helper in a project's plain worktree is told it is in a worktree.
+    assert_eq!(
+        oo_hub::helper_opening_prompt("app", "worktree:app/x", "fix x", "/w/x", "ab12cd34", "t"),
+        "You are a helper agent for app in worktree fix x, working in /w/x. Another agent is working in this folder too: change only what you are asked to. When done, answer with: oo reply ab12cd34 \"<answer>\". Request: t"
+    );
+    assert_eq!(oo_hub::scope_noun("task-a"), "task");
+    assert_eq!(oo_hub::scope_noun("worktree:app/x"), "worktree");
     assert_eq!(
         oo_hub::helper_joined_line("reviewer", "codex", "Alpha", "api"),
         "[oo] reviewer (codex) joined Alpha/api and shares the folder; reply comes to this terminal"

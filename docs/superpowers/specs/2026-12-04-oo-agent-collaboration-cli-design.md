@@ -63,7 +63,9 @@ in a task that ability, inside a fence the user controls.
 - Use from the user's own terminal, scripts or CI (no identity outside an
   agent launch; `oo` without one says so).
 - Factory runs: their stage agents don't get `oo`.
-- Plain worktrees that aren't tasks.
+- (Plain worktrees that aren't tasks were a non-goal here; a project's plain
+  worktrees were added later, 2026-12-04, at the user's decision, as their
+  own one-member scope `worktree:<registry id>`.)
 
 ## Anti-goals
 

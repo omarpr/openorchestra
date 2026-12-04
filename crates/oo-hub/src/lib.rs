@@ -42,7 +42,8 @@ pub use http::{on_accept_error, AcceptFlow};
 pub use policy::{SpawnAnswer, SpawnDecision};
 pub use requests::{Request, RequestKind, RequestState};
 pub use scope::{
-    audit_path, scope_worktree_id, worktree_scope_id, worktree_state_dir, WORKTREE_SCOPE_PREFIX,
+    audit_path, scope_noun, scope_worktree_id, worktree_scope_id, worktree_state_dir,
+    WORKTREE_SCOPE_PREFIX,
 };
 pub use tokens::{Identity, Role, TokenStore};
 
@@ -303,16 +304,20 @@ pub fn reply_line(sender: &str, id: &str, text: &str) -> String {
 
 /// A helper's opening prompt. `folder` is where it works (the app knows the
 /// path; the hub doesn't).
+/// `task_id` is the hub task it joins (a task's, or a plain worktree's
+/// scope, which it is told is a worktree), `task` its name.
 pub fn helper_opening_prompt(
     caller: &str,
+    task_id: &str,
     task: &str,
     folder: &str,
     id: &str,
     text: &str,
 ) -> String {
     format!(
-        "You are a helper agent for {} in task {}, working in {}. Another agent is working in this folder too: change only what you are asked to. When done, answer with: oo reply {} \"<answer>\". Request: {}",
+        "You are a helper agent for {} in {} {}, working in {}. Another agent is working in this folder too: change only what you are asked to. When done, answer with: oo reply {} \"<answer>\". Request: {}",
         one_line(caller),
+        scope_noun(task_id),
         one_line(task),
         one_line(folder),
         one_line(id),

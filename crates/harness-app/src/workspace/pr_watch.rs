@@ -693,7 +693,7 @@ mod tests {
         );
         assert_eq!(
             pr_watch_path(data, "worktree:app/fix-login"),
-            PathBuf::from("/data/worktree-state/app--fix-login/pr-watch.json")
+            ::oo_hub::worktree_state_dir(data, "app/fix-login").join("pr-watch.json")
         );
     }
 

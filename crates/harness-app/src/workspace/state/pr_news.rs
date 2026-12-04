@@ -349,9 +349,11 @@ impl HarnessWorkspace {
     }
 
     /// A project's plain worktree `id` is deleted: its watch state goes, in
-    /// memory and on disk (off the UI thread), so a worktree made again
-    /// under its name starts from nothing.
-    pub(crate) fn forget_plain_pr_watch(&mut self, id: &str, cx: &mut Context<Self>) {
+    /// memory and on disk, and then its whole state folder (audit, helper
+    /// requests; off the UI thread), so a worktree made again under its
+    /// name starts from nothing. The watch file is removed first, through
+    /// its generation, so a save still queued can't bring the folder back.
+    pub(crate) fn forget_plain_worktree_state(&mut self, id: &str, cx: &mut Context<Self>) {
         let scope = worktree_scope_id(id);
         if self.pr_news_card.as_ref().is_some_and(|(t, _)| *t == scope) {
             self.pr_news_card = None;
@@ -359,9 +361,13 @@ impl HarnessWorkspace {
         self.pr_watch.remove(&scope);
         let path = watch::pr_watch_path(&self.data_dir, &scope);
         let generation = watch::next_generation();
+        let (data_dir, id) = (self.data_dir.clone(), id.to_string());
         cx.background_spawn(async move {
             if let Err(e) = watch::remove_if_newer(&path, generation) {
                 log::warn!("could not remove {}: {e}", path.display());
+            }
+            if let Err(e) = crate::workspace::lifecycle::remove_worktree_state(&data_dir, &id) {
+                log::warn!("could not remove {id}'s state folder: {e}");
             }
         })
         .detach();
@@ -1249,7 +1255,7 @@ mod tests {
         // and not in its checkout.
         assert_eq!(
             pr_feedback_path(Path::new("/data"), "worktree:app/x", "app/x"),
-            PathBuf::from("/data/worktree-state/app--x/pr-feedback.md")
+            ::oo_hub::worktree_state_dir(Path::new("/data"), "app/x").join("pr-feedback.md")
         );
     }
 

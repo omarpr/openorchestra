@@ -532,11 +532,11 @@ impl HarnessWorkspace {
                     .map_err(|e| e.to_string()),
                 EndKind::Delete => {
                     self.manager.registry.remove(wid);
-                    // A plain worktree's PR watch state goes with it, as a
-                    // task's does: one made again under its name starts
-                    // from nothing.
-                    if plan.task_id.is_none() {
-                        self.forget_plain_pr_watch(wid, cx);
+                    // A plain worktree's state folder (PR watch, audit,
+                    // helper requests) goes with it: one made again under
+                    // its name starts from nothing. Archive keeps it.
+                    if removes_plain_state(&plan) {
+                        self.forget_plain_worktree_state(wid, cx);
                     }
                     Ok(())
                 }
@@ -616,6 +616,22 @@ impl HarnessWorkspace {
             }
         }
         self.run_visible_setup_hooks(window, cx);
+    }
+}
+
+/// Whether ending `plan` removes its plain worktree's state folder (audit,
+/// PR watch, helper requests): only a Delete of a plain worktree; an
+/// archived one keeps it for its restore, and a task's lives under
+/// `tasks/`.
+pub(crate) fn removes_plain_state(plan: &EndPlan) -> bool {
+    plan.kind == EndKind::Delete && plan.task_id.is_none()
+}
+
+/// Remove plain worktree `id`'s state folder; one already gone is fine.
+pub(crate) fn remove_worktree_state(data_dir: &Path, id: &str) -> std::io::Result<()> {
+    match std::fs::remove_dir_all(::oo_hub::worktree_state_dir(data_dir, id)) {
+        Err(e) if e.kind() != std::io::ErrorKind::NotFound => Err(e),
+        _ => Ok(()),
     }
 }
 
@@ -1036,5 +1052,35 @@ mod tests {
             };
             assert_eq!(ended_oo_scope(&plain), "worktree:app/x");
         }
+    }
+    /// Deleting a plain worktree removes its state folder; archiving keeps
+    /// it, and a task's delete has none.
+    #[test]
+    fn deleting_a_plain_worktree_removes_its_state_folder() {
+        let tmp = tempfile::tempdir().unwrap();
+        let base = delete_plan(archived_member(tmp.path(), tmp.path().join("wt")));
+        let plain = |kind| EndPlan {
+            kind,
+            id: "app/x".into(),
+            task_id: None,
+            task_slug: None,
+            ..base.clone()
+        };
+        assert!(removes_plain_state(&plain(EndKind::Delete)));
+        assert!(!removes_plain_state(&plain(EndKind::Archive)));
+        assert!(!removes_plain_state(&base));
+
+        let data = tmp.path().join("data");
+        let dir = ::oo_hub::worktree_state_dir(&data, "app/x");
+        std::fs::create_dir_all(dir.join("helpers")).unwrap();
+        std::fs::write(dir.join("audit.jsonl"), "{}\n").unwrap();
+        std::fs::write(dir.join("helpers").join("r.md"), "x").unwrap();
+        let other = ::oo_hub::worktree_state_dir(&data, "app/y");
+        std::fs::create_dir_all(&other).unwrap();
+        remove_worktree_state(&data, "app/x").unwrap();
+        assert!(!dir.exists());
+        assert!(other.exists(), "only its own folder goes");
+        // Already gone: fine.
+        remove_worktree_state(&data, "app/x").unwrap();
     }
 }

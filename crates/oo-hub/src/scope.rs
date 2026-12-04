@@ -24,11 +24,25 @@ pub fn scope_worktree_id(task_id: &str) -> Option<&str> {
         .filter(|id| !id.is_empty())
 }
 
+/// What to call hub task `task_id` to an agent or the user: `worktree`
+/// for a plain worktree's scope, else `task`.
+pub fn scope_noun(task_id: &str) -> &'static str {
+    if scope_worktree_id(task_id).is_some() {
+        "worktree"
+    } else {
+        "task"
+    }
+}
+
 /// The folder a plain worktree's own files live in (its agents' audit
 /// trail, its PR watch state, a helper's long request), apart from its
-/// checkout: `<data_dir>/worktree-state/<repo>--<slug>`. One path segment,
-/// with no `:` or separator in it, on every platform.
+/// checkout: `<data_dir>/worktree-state/<repo>--<slug>-<hash>`. One path
+/// segment, with no `:` or separator in it, on every platform. The readable
+/// part can read alike for two ids (`my app` and `my_app`, or a `--` that a
+/// `/` also becomes), so the first 8 hex digits of the whole id's SHA-256
+/// keep each worktree's folder its own.
 pub fn worktree_state_dir(data_dir: &Path, registry_id: &str) -> PathBuf {
+    use sha2::{Digest, Sha256};
     let mut name = String::new();
     for c in registry_id.chars() {
         match c {
@@ -37,9 +51,15 @@ pub fn worktree_state_dir(data_dir: &Path, registry_id: &str) -> PathBuf {
             _ => name.push('_'),
         }
     }
-    if name.trim_matches('.').is_empty() {
-        name = "_".to_string();
-    }
+    // Never a dot file, `.` or `..`.
+    let name = name.trim_start_matches('.');
+    let digest = Sha256::digest(registry_id.as_bytes());
+    let hash: String = digest[..4].iter().map(|b| format!("{b:02x}")).collect();
+    let name = if name.is_empty() {
+        hash
+    } else {
+        format!("{name}-{hash}")
+    };
     data_dir.join("worktree-state").join(name)
 }
 
@@ -74,19 +94,41 @@ mod tests {
     #[test]
     fn a_worktree_state_dir_is_one_safe_segment() {
         let data = Path::new("/data");
-        assert_eq!(
-            worktree_state_dir(data, "app/fix-login"),
-            PathBuf::from("/data/worktree-state/app--fix-login")
-        );
+        let dir = worktree_state_dir(data, "app/fix-login");
+        assert_eq!(dir.parent(), Some(Path::new("/data/worktree-state")));
+        let name = dir.file_name().unwrap().to_string_lossy().into_owned();
+        // Readable, then a short hash of the whole id.
+        let (readable, hash) = name.rsplit_once('-').unwrap();
+        assert_eq!(readable, "app--fix-login");
+        assert_eq!(hash.len(), 8);
+        assert!(hash.chars().all(|c| c.is_ascii_hexdigit()));
+        // Stable.
+        assert_eq!(worktree_state_dir(data, "app/fix-login"), dir);
         // Nothing a folder name holds escapes the one segment.
-        let odd = worktree_state_dir(data, "a:b\\c/..");
-        assert_eq!(odd.parent(), Some(Path::new("/data/worktree-state")));
-        let name = odd.file_name().unwrap().to_string_lossy().into_owned();
-        assert!(!name.contains(':') && !name.contains('/') && !name.contains('\\'));
-        assert_eq!(
-            worktree_state_dir(data, ".."),
-            PathBuf::from("/data/worktree-state/_")
-        );
+        for odd in ["a:b\\c/..", "..", ""] {
+            let d = worktree_state_dir(data, odd);
+            assert_eq!(d.parent(), Some(Path::new("/data/worktree-state")), "{odd:?}");
+            let name = d.file_name().unwrap().to_string_lossy().into_owned();
+            assert!(
+                !name.contains(':') && !name.contains('/') && !name.contains('\\'),
+                "{name:?}"
+            );
+            assert!(!name.starts_with('.'), "{name:?}");
+        }
+    }
+
+    /// Ids that read the same once sanitized (`my app` / `my_app`, or a
+    /// `--` that a `/` also becomes) still get folders of their own.
+    #[test]
+    fn ids_that_sanitize_alike_get_different_folders() {
+        let data = Path::new("/data");
+        for (a, b) in [
+            ("my app/x", "my_app/x"),
+            ("a--b/c", "a/b--c"),
+            ("a/b", "a\\b"),
+        ] {
+            assert_ne!(worktree_state_dir(data, a), worktree_state_dir(data, b), "{a} vs {b}");
+        }
     }
 
     #[test]
@@ -98,7 +140,8 @@ mod tests {
         );
         assert_eq!(
             audit_path(data, "worktree:app/fix-login", "worktree:app/fix-login"),
-            PathBuf::from("/data/worktree-state/app--fix-login/audit.jsonl")
+            worktree_state_dir(data, "app/fix-login").join("audit.jsonl")
         );
+        assert!(!audit_path(data, "worktree:app/fix-login", "x").starts_with("/data/tasks"));
     }
 }

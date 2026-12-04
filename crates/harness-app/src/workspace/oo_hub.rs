@@ -1523,6 +1523,7 @@ impl HarnessWorkspace {
         .ok_or_else(|| format!("{} is no longer active", req.task_name))?;
         let prompt = ::oo_hub::helper_opening_prompt(
             &req.from_name,
+            &req.task_id,
             &req.task_name,
             &crate::platform::OS.shell_path(&target.path),
             &req.id,

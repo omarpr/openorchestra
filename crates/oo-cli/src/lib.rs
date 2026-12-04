@@ -946,7 +946,8 @@ Usage: oo tasks [--json]
 List the user's active tasks: name, slug and repos (main repo first). A
 project's worktree outside any task is listed too, with one repo and a slug
 starting with worktree:. Use a name or slug with oo spawn --task to bring a
-helper into another task or worktree.
+helper into another task or worktree. A name shared by a task and a worktree
+(or two worktrees) picks the task (or the first one): use the slug to be exact.
 ";
 
 const HELP_ASK: &str = "\

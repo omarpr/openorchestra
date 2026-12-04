@@ -30,13 +30,17 @@ pub(crate) fn notification_body(req: &SpawnRequest) -> String {
     }
 }
 
-/// The card's buttons, in order. "Always allow for this task" only when
-/// the helper would join the caller's own task: a spawn into another task
-/// always asks.
+/// The card's buttons, in order. "Always allow for this task" ("…this
+/// worktree" in a project's plain worktree) only when the helper would join
+/// the caller's own task: a spawn into another task always asks.
 pub(crate) fn card_buttons(req: &SpawnRequest) -> Vec<(&'static str, SpawnAnswer)> {
     let mut out = vec![("Allow once", SpawnAnswer::AllowOnce)];
     if req.task_id == req.from.task_id {
-        out.push(("Always allow for this task", SpawnAnswer::AlwaysForTask));
+        let always = match ::oo_hub::scope_noun(&req.task_id) {
+            "worktree" => "Always allow for this worktree",
+            _ => "Always allow for this task",
+        };
+        out.push((always, SpawnAnswer::AlwaysForTask));
     }
     out.push(("Deny", SpawnAnswer::Deny));
     out
@@ -300,6 +304,12 @@ mod tests {
                 SpawnAnswer::AlwaysForTask,
                 SpawnAnswer::Deny
             ]
+        );
+        // A project's plain worktree's own agent: "this worktree".
+        let plain = req("worktree:app/x", "worktree:app/x");
+        assert_eq!(
+            labels(&plain),
+            ["Allow once", "Always allow for this worktree", "Deny"]
         );
         // Into another task: always asks, so no "always".
         let other = req("task-a", "task-b");

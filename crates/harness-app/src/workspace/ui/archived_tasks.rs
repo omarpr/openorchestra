@@ -56,6 +56,21 @@ pub(crate) fn missing_project<'a>(
         .map(|(repo, _)| format!("Its project {repo} isn't in the sidebar"))
 }
 
+/// Why Restore of an archived `kind` is off for want of a sidebar project
+/// ([`missing_project`]): a plain worktree's row lives under its project,
+/// so it would come back under nothing. A task is listed under TASKS
+/// whatever its projects, so it never is.
+pub(crate) fn restore_blocked_by_project<'a>(
+    kind: ArchivedKind,
+    needed: impl IntoIterator<Item = (&'a str, &'a Path)>,
+    listed: &[PathBuf],
+) -> Option<String> {
+    match kind {
+        ArchivedKind::Task => None,
+        ArchivedKind::Worktree => missing_project(needed, listed),
+    }
+}
+
 /// What an Archived row is: a task, or a project's plain worktree (no task).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum ArchivedKind {
@@ -184,23 +199,16 @@ fn row_button(
 }
 
 impl HarnessWorkspace {
-    /// Why archived task or plain worktree `id` (`kind`) can't be restored
-    /// now: a project it needs is not in the sidebar ([`missing_project`]).
+    /// Why archived plain worktree `id` can't be restored now: its project
+    /// is not in the sidebar ([`restore_blocked_by_project`]; never for a
+    /// task).
     pub(crate) fn restore_missing_project(&self, kind: ArchivedKind, id: &str) -> Option<String> {
         let entries: Vec<&WorktreeEntry> = match kind {
-            ArchivedKind::Task => self
-                .task_store
-                .get(id)
-                .map(|t| {
-                    t.members
-                        .iter()
-                        .filter_map(|m| self.manager.registry.get(&m.worktree_id))
-                        .collect()
-                })
-                .unwrap_or_default(),
+            ArchivedKind::Task => Vec::new(),
             ArchivedKind::Worktree => self.manager.registry.get(id).into_iter().collect(),
         };
-        missing_project(
+        restore_blocked_by_project(
+            kind,
             entries.iter().map(|e| (e.repo.as_str(), e.repo_root.as_path())),
             &self.repo_roots,
         )
@@ -619,6 +627,17 @@ mod tests {
         );
         assert_eq!(
             missing_project([web], &[]),
+            Some("Its project web isn't in the sidebar".to_string())
+        );
+    }
+    /// Only a plain worktree's Restore waits for its project: a task's rows
+    /// are under TASKS, listed or not.
+    #[test]
+    fn a_tasks_restore_is_not_blocked_by_a_missing_project() {
+        let gone = [("web", Path::new("/r/web"))];
+        assert_eq!(restore_blocked_by_project(ArchivedKind::Task, gone, &[]), None);
+        assert_eq!(
+            restore_blocked_by_project(ArchivedKind::Worktree, gone, &[]),
             Some("Its project web isn't in the sidebar".to_string())
         );
     }
