@@ -474,7 +474,9 @@ pub(crate) fn build_snapshot(
                 wanted
             };
             names.push(name.clone());
-            let alive = live(t);
+            // A helper runs on its own: a pane shown STOPPED for its main
+            // agent doesn't stop it.
+            let alive = if t.helper.is_some() { t.live } else { live(t) };
             let idle = !alive || t.state == Some(AgentState::Idle);
             let busy = alive && matches!(t.state, Some(AgentState::Running | AgentState::Waiting));
             snap.agents
@@ -2566,6 +2568,33 @@ mod tests {
             }),
             ..tab(id, Some(AgentState::Running))
         }
+    }
+
+    #[test]
+    fn a_running_helper_in_a_stopped_pane_is_busy_not_idle() {
+        let mut web = pane(
+            "wt-web",
+            "web",
+            Some(8),
+            vec![
+                tab(8, Some(AgentState::Running)),
+                helper_tab(20, "oo-helper-1", "codex helper"),
+            ],
+        );
+        web.stopped = true;
+        let snap = build_snapshot(true, vec![alpha()], &[web], &|_| true);
+        let busy = |tab: &str| {
+            snap.agents["task-a"]
+                .iter()
+                .find(|a| a.tab_id == tab)
+                .unwrap()
+                .busy
+        };
+        // The main agent is gone; its helper keeps working.
+        assert!(!busy("8"));
+        assert!(snap.tabs["8"].idle);
+        assert!(busy("oo-helper-1"));
+        assert!(!snap.tabs["oo-helper-1"].idle);
     }
 
     #[test]
