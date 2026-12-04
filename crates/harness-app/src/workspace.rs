@@ -1280,6 +1280,7 @@ mod workflow_store;
 mod workflows_watch;
 mod agent_restart;
 mod coordinator;
+mod pr_watch;
 pub(crate) mod lifecycle;
 pub(crate) mod remote;
 mod state;
