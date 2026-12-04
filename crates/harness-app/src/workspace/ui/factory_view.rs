@@ -65,6 +65,17 @@ const REQUEST_CHARS: usize = 180;
 /// The height a run's whole request takes in its header before it scrolls:
 /// about twelve lines.
 const REQUEST_EXPANDED_MAX_H: f32 = 240.0;
+/// The open stage's ring in a run's graph: its width (before scaling) and
+/// how strongly it shows the text colour.
+const SELECTED_RING_W: f32 = 2.0;
+const SELECTED_RING_ALPHA: f32 = 0.85;
+
+/// The edge and fill of a stage box in a run's graph, given whether it is
+/// the open stage: it keeps its state colour edge (the ring marks it) and
+/// takes the raised fill.
+fn open_stage_colors(open: bool, edge: Rgba, fill: Rgba, raised: Rgba) -> (Rgba, Rgba) {
+    if open { (edge, raised) } else { (edge, fill) }
+}
 
 /// A failed run's Retry tooltip.
 pub(super) const RETRY_TIP: &str =
@@ -3125,16 +3136,12 @@ impl HarnessWorkspace {
             let breathing = mark == StageMark::Current(CurrentTone::Running);
             let breath = border_breath_opacity(self.anim_secs());
             let edge = if breathing { tint(hx.accent, breath) } else { edge };
-            // The open stage is drawn neutral, never in the accent, so being
-            // chosen does not look like running; the current stage keeps its
-            // 2 px state colour edge over it.
+            // The open stage keeps its state colour (a done stage stays
+            // green) and gets a ring around it, never the accent, so being
+            // chosen doesn't look like running and still reads at a glance.
             let open = pane.open_stage.as_deref() == Some(stage.as_str());
             let current = matches!(mark, StageMark::Current(_));
-            let (edge, fill) = match (open, current) {
-                (true, true) => (edge, hx.surface2),
-                (true, false) => (hx.border2, hx.surface2),
-                (false, _) => (edge, fill),
-            };
+            let (edge, fill) = open_stage_colors(open, edge, fill, hx.surface2);
             let click = stage.clone();
             let click_key = key.clone();
             let look = BoxLook {
@@ -3153,16 +3160,29 @@ impl HarnessWorkspace {
                 selected: open,
                 hover: (!open).then_some(hx.surface),
             };
+            let mut shadows = Vec::new();
+            if breathing {
+                shadows.push(gpui::BoxShadow {
+                    color: tint(hx.accent, GLOW_ALPHA * (breath - BORDER_BREATH_DIM)).into(),
+                    offset: gpui::point(px(0.0), px(0.0)),
+                    blur_radius: px(10.0 * s),
+                    spread_radius: px(0.0),
+                    inset: false,
+                });
+            }
+            if open {
+                // The selection ring: a solid band just outside the edge, in
+                // the text colour, so it shows on every state colour.
+                shadows.push(gpui::BoxShadow {
+                    color: tint(hx.tx0, SELECTED_RING_ALPHA).into(),
+                    offset: gpui::point(px(0.0), px(0.0)),
+                    blur_radius: px(0.0),
+                    spread_radius: px(SELECTED_RING_W * s),
+                    inset: false,
+                });
+            }
             stage_box(format!("factory-stage-{stage}"), stage, *b, s, look)
-                .when(breathing, |d| {
-                    d.shadow(vec![gpui::BoxShadow {
-                        color: tint(hx.accent, GLOW_ALPHA * (breath - BORDER_BREATH_DIM)).into(),
-                        offset: gpui::point(px(0.0), px(0.0)),
-                        blur_radius: px(10.0 * s),
-                        spread_radius: px(0.0),
-                        inset: false,
-                    }])
-                })
+                .when(!shadows.is_empty(), |d| d.shadow(shadows))
                 .when_some(about, |d, text| d.tooltip(tip(text)))
                 .on_click(cx.listener(move |ws, ev: &gpui::ClickEvent, window, cx| {
                     if ev.click_count() >= 2 {
@@ -3235,6 +3255,15 @@ impl HarnessWorkspace {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_open_stage_keeps_its_state_colour() {
+        let green = gpui::rgba(0x22aa55ff);
+        let fill = gpui::rgba(0x111111ff);
+        let raised = gpui::rgba(0x222222ff);
+        assert_eq!(open_stage_colors(true, green, fill, raised), (green, raised));
+        assert_eq!(open_stage_colors(false, green, fill, raised), (green, fill));
+    }
 
     #[test]
     fn a_scroll_box_keeps_its_scroll_while_it_is_drawn() {
