@@ -5,9 +5,12 @@
 // fields), so the shared classifier reads them. What differs:
 //
 //   - Muse clears the environment its hooks run in, so the tab, worktree and
-//     tmux session come in as arguments (`--tab`, `--worktree`, `--session`)
-//     rather than the HARNESS_* variables. The adapter adds these hooks to
-//     the launches openOrchestra makes only, so a hook without `--tab` is
+//     tmux session come in as arguments (`--tab-hex`, `--worktree-hex`,
+//     `--session-hex`) rather than the HARNESS_* variables. Each value is
+//     the hex of its UTF-8 bytes: Muse runs the hook through a shell, and a
+//     folder name may hold anything a shell would expand (`$(…)`, `%VAR%`),
+//     where hex holds nothing any shell reads. The adapter adds these hooks
+//     to the launches openOrchestra makes only, so a hook without a tab is
 //     not ours to report.
 //   - `PermissionRequest` is Muse's "blocked on you" event, and `PostToolUse`
 //     ends a tool call (the pill keeps running, the tool clears).
@@ -47,15 +50,18 @@ const eventOf = (payload) =>
 	String(pick(payload, "hook_event_name", "hookEventName", "event") ?? "").toLowerCase();
 
 /**
- * `--name value` pairs from the hook's command line.
+ * `--name-hex value` pairs from the hook's command line, decoded. A value
+ * that isn't lowercase hex is dropped, not guessed at.
  *
  * Exported for the test harness.
  */
 export function parseArgs(argv) {
 	const out = {};
 	for (let i = 0; i < argv.length; i++) {
-		const m = /^--(tab|worktree|session)$/.exec(argv[i]);
-		if (m && i + 1 < argv.length) out[m[1]] = argv[++i];
+		const m = /^--(tab|worktree|session)-hex$/.exec(argv[i]);
+		if (!m || i + 1 >= argv.length) continue;
+		const v = argv[++i];
+		if (/^(?:[0-9a-f]{2})*$/.test(v)) out[m[1]] = Buffer.from(v, "hex").toString("utf8");
 	}
 	return out;
 }
@@ -106,7 +112,8 @@ export function toolFrom(payload) {
 	if (eventOf(payload) !== "pretooluse") return null;
 	const raw = pick(payload, "tool_name", "toolName", "tool.name");
 	if (typeof raw !== "string") return null;
-	const [name, field] = TOOLS[raw] ?? [raw, null];
+	// Own keys only: `constructor` and friends are on every plain object.
+	const [name, field] = Object.hasOwn(TOOLS, raw) ? TOOLS[raw] : [raw, null];
 	const args = pick(payload, "tool_input", "toolInput", "tool.input", "arguments") ?? {};
 	const input = {};
 	if (field && typeof args === "object") {
@@ -141,19 +148,25 @@ export function writeStatus(cwd, state, tool, sessionId) {
 // functions above without side effects.
 if (process.argv[1] && fs.existsSync(process.argv[1]) &&
 	import.meta.url === pathToFileURL(fs.realpathSync(process.argv[1])).href) {
-	const args = parseArgs(process.argv.slice(2));
-	if (!args.tab || !args.worktree) process.exit(0);
-	// What remote-tab.mjs reads, put back from the arguments.
-	process.env.HARNESS_AGENT_TAB_ID = args.tab;
-	process.env.HARNESS_AGENT_WORKTREE = args.worktree;
-	if (args.session) process.env.HARNESS_REMOTE_SESSION = args.session;
-	let payload = {};
 	try {
-		payload = JSON.parse(readStdin() || "{}");
+		const args = parseArgs(process.argv.slice(2));
+		if (!args.tab || !args.worktree) process.exit(0);
+		// What remote-tab.mjs reads, put back from the arguments.
+		process.env.HARNESS_AGENT_TAB_ID = args.tab;
+		process.env.HARNESS_AGENT_WORKTREE = args.worktree;
+		if (args.session) process.env.HARNESS_REMOTE_SESSION = args.session;
+		let payload = {};
+		try {
+			payload = JSON.parse(readStdin() || "{}");
+		} catch {
+			/* unparseable payload — still record that something happened */
+		}
+		// `null`, a list or a bare value says nothing more than no payload.
+		if (!payload || typeof payload !== "object" || Array.isArray(payload)) payload = {};
+		const cwd = typeof payload.cwd === "string" && payload.cwd ? payload.cwd : process.cwd();
+		writeStatus(cwd, classify(payload), toolFrom(payload), payload.session_id);
 	} catch {
-		/* unparseable payload — still record that something happened */
+		// Never fail loudly (see the top of this file).
 	}
-	const cwd = typeof payload.cwd === "string" && payload.cwd ? payload.cwd : process.cwd();
-	writeStatus(cwd, classify(payload), toolFrom(payload), payload.session_id);
 	process.exit(0);
 }

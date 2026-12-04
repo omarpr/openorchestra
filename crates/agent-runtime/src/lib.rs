@@ -391,6 +391,10 @@ fn install_remote_tab_helper(state_dir: &Path) -> std::io::Result<()> {
     install_shim(&state_dir.join("shims/remote-tab.mjs"), HELPER)
 }
 
+/// Write `contents` to `target` atomically, unless it already holds them.
+/// The temp file beside it gets a fresh random name, created exclusively, so
+/// a link planted at a guessable name in someone's checkout is never
+/// written through; the rename then replaces `target` itself.
 fn install_shim(target: &Path, contents: &str) -> std::io::Result<()> {
     use std::io::Write as _;
 
@@ -402,6 +406,92 @@ fn install_shim(target: &Path, contents: &str) -> std::io::Result<()> {
     let mut tmp = tempfile::NamedTempFile::new_in(dir)?;
     tmp.write_all(contents.as_bytes())?;
     persist_shim(tmp, target, contents)
+}
+
+/// What the app learned of the `XDG_CONFIG_HOME` the user's login shell
+/// exports. Agents run in that shell, so it can point them at config this
+/// process's environment doesn't name: an app started from Finder inherits
+/// no shell profile.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub enum LoginShellConfigHome {
+    /// The shell wasn't asked: the app was started from it, so its own
+    /// environment already says.
+    #[default]
+    NotAsked,
+    /// The shell sets this.
+    Set(PathBuf),
+    /// The shell sets none.
+    Unset,
+    /// The shell was asked and gave no usable answer: it may set one this
+    /// process can't see, so config that matters is treated as unknown.
+    Unknown,
+}
+
+static LOGIN_SHELL_CONFIG_HOME: std::sync::RwLock<LoginShellConfigHome> =
+    std::sync::RwLock::new(LoginShellConfigHome::NotAsked);
+
+/// Record what the user's login shell said of `XDG_CONFIG_HOME`. Kept here
+/// rather than set on the process, whose own `XDG_CONFIG_HOME` the app's UI
+/// reads.
+pub fn set_login_shell_config_home(value: LoginShellConfigHome) {
+    *LOGIN_SHELL_CONFIG_HOME
+        .write()
+        .unwrap_or_else(|poisoned| poisoned.into_inner()) = value;
+}
+
+pub(crate) fn login_shell_config_home() -> LoginShellConfigHome {
+    LOGIN_SHELL_CONFIG_HOME
+        .read()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+        .clone()
+}
+
+/// Whether writing hook files under `root` (a checkout: the repo's content,
+/// not the user's) could land outside it: one of `dirs` (relative to `root`)
+/// exists but is not a real folder, a link to one included, or one of
+/// `files` is a link (it would be read, and its target copied into the
+/// checkout). Missing ones are fine: we create them. `symlink_metadata`, so
+/// a dangling link counts too.
+pub(crate) fn checkout_path_is_unsafe(root: &Path, dirs: &[&str], files: &[&str]) -> bool {
+    let meta = |rel: &str| std::fs::symlink_metadata(root.join(rel)).ok();
+    dirs.iter().any(|rel| meta(rel).is_some_and(|m| !m.is_dir()))
+        || files
+            .iter()
+            .any(|rel| meta(rel).is_some_and(|m| m.file_type().is_symlink()))
+}
+
+/// Remove a tab's status file (`None`: the worktree-wide one) from the
+/// checkout at `worktree_root`, as closing the tab does. Nothing is removed
+/// when `.harness` there is a link: the checkout is the repo's content, and
+/// the delete would land in the folder it points at. A status file that is
+/// itself a link is removed as a link, never followed. Best-effort: a file
+/// already gone is fine.
+pub fn remove_status_file(worktree_root: &Path, tab_id: Option<u64>) {
+    if checkout_path_is_unsafe(worktree_root, &[".harness"], &[]) {
+        return;
+    }
+    let _ = std::fs::remove_file(status_path(worktree_root, tab_id));
+}
+
+/// The JSON object in a checkout settings file we merge our hooks into:
+/// empty when there is no file (or only whitespace), `None` when it can't be
+/// read or isn't a JSON object. Such a file is the repo's or the user's, so
+/// it is neither overwritten with ours nor allowed to fail the spawn.
+pub(crate) fn read_checkout_settings(
+    path: &Path,
+) -> Option<serde_json::Map<String, serde_json::Value>> {
+    let text = match std::fs::read_to_string(path) {
+        Ok(text) => text,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Some(Default::default()),
+        Err(_) => return None,
+    };
+    if text.trim().is_empty() {
+        return Some(Default::default());
+    }
+    match serde_json::from_str(&text) {
+        Ok(serde_json::Value::Object(root)) => Some(root),
+        _ => None,
+    }
 }
 
 /// Update a user hooks file atomically, keeping concurrent launches from
@@ -594,23 +684,36 @@ pub(crate) fn mentions(haystack: &str, marker: &str) -> bool {
 
 /// The hook command that runs a status shim with node.
 ///
-/// On Windows the agents run hook commands through Git Bash, where an
-/// unquoted `C:\Users\…\shim.mjs` loses its backslashes (`C:Users…`) and node
-/// finds nothing: there it is `node "C:/Users/…/shim.mjs"`, which bash and
-/// cmd both read as one path. Elsewhere it is unchanged.
+/// The agents run hook commands through a shell, and the shim lives under
+/// the state dir, so a space or `$` in the user's home must stay part of the
+/// path. On Mac and Linux it is single-quoted. On Windows the agents use Git
+/// Bash, where an unquoted `C:\Users\…\shim.mjs` loses its backslashes
+/// (`C:Users…`) and node finds nothing: there it is
+/// `node "C:/Users/…/shim.mjs"`, which Git Bash and cmd both read as one
+/// path. Double quotes suffice there because the path is under the user's
+/// own profile dir, never anything a repo controls.
 pub(crate) fn node_command(shim: &Path) -> String {
     use os_compat::Os;
     match Os::CURRENT {
         Os::Windows => format!("node \"{}\"", Os::Windows.shell_path(shim)),
-        Os::Mac | Os::Linux => format!("node {}", shim.display()),
+        Os::Mac | Os::Linux => format!("node '{}'", sh_single_quoted(&shim.display().to_string())),
     }
 }
 
+/// `text` as it reads inside POSIX single quotes: each `'` closes the
+/// quote, adds an escaped `'` and reopens it.
+fn sh_single_quoted(text: &str) -> String {
+    text.replace('\'', r"'\''")
+}
+
 /// [`mentions`] for a shim path (`marker`, as `display()` writes it), in
-/// either spelling [`node_command`] has used, so hooks written before the
-/// forward-slash form are replaced rather than kept beside it.
+/// every spelling [`node_command`] has used: bare, single-quoted (where a
+/// `'` in the path reads `'\''`) and with forward slashes, so hooks written
+/// before are replaced rather than kept beside the new one.
 pub(crate) fn mentions_shim(haystack: &str, marker: &str) -> bool {
-    mentions(haystack, marker) || (marker.contains('\\') && haystack.contains(&marker.replace('\\', "/")))
+    mentions(haystack, marker)
+        || (marker.contains('\\') && haystack.contains(&marker.replace('\\', "/")))
+        || (marker.contains('\'') && mentions(haystack, &sh_single_quoted(marker)))
 }
 
 /// `tmp.persist(target)`, tolerant of concurrent launches installing the same

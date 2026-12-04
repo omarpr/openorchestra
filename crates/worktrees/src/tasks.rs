@@ -714,6 +714,10 @@ pub fn worktree_attachment_paths(images: &[PathBuf]) -> Vec<PathBuf> {
         .collect()
 }
 
+fn refused(path: &Path, what: &str) -> io::Error {
+    io::Error::new(io::ErrorKind::InvalidInput, format!("{} {what}", path.display()))
+}
+
 /// Copy the task's images into `worktree`'s [`worktree_attachments_dir`]
 /// (an image already there with the same size is left alone) and return
 /// the copies' absolute paths, sorted; empty when the task has none.
@@ -727,8 +731,22 @@ pub fn mirror_attachments(
         return Ok(Vec::new());
     }
     let dir = worktree.join(worktree_attachments_dir());
+    // The worktree is the repo's content: a link committed at `.harness`,
+    // `.harness/attachments` or a name in it would take these copies out of
+    // it, or overwrite the file it points at. Refused, not followed.
+    let link = |path: &Path| {
+        fs::symlink_metadata(path).is_ok_and(|m| m.file_type().is_symlink())
+    };
+    for folder in [worktree.join(".harness"), dir.clone()] {
+        if fs::symlink_metadata(&folder).is_ok_and(|m| !m.is_dir()) {
+            return Err(refused(&folder, "is not a plain folder"));
+        }
+    }
     fs::create_dir_all(&dir)?;
     let ignore = dir.join(".gitignore");
+    if link(&ignore) {
+        return Err(refused(&ignore, "is a link"));
+    }
     if !ignore.exists() {
         fs::write(&ignore, "*\n")?;
     }
@@ -738,6 +756,9 @@ pub fn mirror_attachments(
             continue;
         };
         let copy = dir.join(name);
+        if link(&copy) {
+            return Err(refused(&copy, "is a link"));
+        }
         let same = match (fs::metadata(image), fs::metadata(&copy)) {
             (Ok(a), Ok(b)) => a.len() == b.len(),
             _ => false,
@@ -983,6 +1004,51 @@ pub fn ensure_task_agent_context(
 mod tests {
     use super::*;
     use crate::registry::Avatar;
+
+    // The worktree is the repo's content: a link committed in
+    // `.harness/attachments` must not take the copies (or the `.gitignore`)
+    // out of it, or overwrite what it points at.
+    #[cfg(unix)]
+    #[test]
+    fn attachments_are_not_copied_through_a_link_in_the_worktree() {
+        use std::os::unix::fs::symlink;
+        let tmp = tempfile::tempdir().unwrap();
+        let tasks = tmp.path().join("tasks");
+        let src = tmp.path().join("bug.png");
+        fs::write(&src, b"png").unwrap();
+        save_attachments(&tasks, "t", &[Attachment::File(src)]).unwrap();
+        let elsewhere = tmp.path().join("elsewhere");
+        fs::create_dir_all(&elsewhere).unwrap();
+        let victim = elsewhere.join("victim");
+        fs::write(&victim, "keep").unwrap();
+        let names = |dir: &Path| fs::read_dir(dir).unwrap().count();
+
+        for (i, link) in [".harness", ".harness/attachments"].iter().enumerate() {
+            let wt = tmp.path().join(format!("wt{i}"));
+            fs::create_dir_all(wt.join(link).parent().unwrap()).unwrap();
+            let target = tmp.path().join(format!("dir{i}"));
+            fs::create_dir_all(&target).unwrap();
+            symlink(&target, wt.join(link)).unwrap();
+            assert!(mirror_attachments(&tasks, "t", &wt).is_err(), "{link}");
+            assert_eq!(names(&target), 0, "{link}: copied through");
+        }
+        for (i, name) in [".gitignore", "bug.png"].iter().enumerate() {
+            let wt = tmp.path().join(format!("wt-file{i}"));
+            let dir = wt.join(".harness").join("attachments");
+            fs::create_dir_all(&dir).unwrap();
+            symlink(&victim, dir.join(name)).unwrap();
+            assert!(mirror_attachments(&tasks, "t", &wt).is_err(), "{name}");
+            assert_eq!(fs::read_to_string(&victim).unwrap(), "keep", "{name}");
+        }
+        // Dangling: `exists()` says no, and the write would create the target.
+        let wt = tmp.path().join("wt-dangling");
+        let dir = wt.join(".harness").join("attachments");
+        fs::create_dir_all(&dir).unwrap();
+        let planted = elsewhere.join("planted-ignore");
+        symlink(&planted, dir.join(".gitignore")).unwrap();
+        assert!(mirror_attachments(&tasks, "t", &wt).is_err());
+        assert!(!planted.exists(), "a dangling .gitignore link created its target");
+    }
 
     #[test]
     fn worktrees_get_ignored_copies_of_the_images() {

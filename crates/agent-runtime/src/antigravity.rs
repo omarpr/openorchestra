@@ -7,7 +7,10 @@
 //! every other name alone. The command embeds an absolute shim path, so the
 //! file is added to the repo's local excludes, the same treatment as Grok's
 //! hook file. A checkout that tracks `.agents/hooks.json` is not touched:
-//! our machine-local entry would show up as a change to their file.
+//! our machine-local entry would show up as a change to their file. Nor is
+//! one where `.agents`, its `hooks.json` or our lock is a symlink: the
+//! checkout's content is the repo's, and a link there would lead our write
+//! out of it (`.agents -> ~/.cursor`) or copy another file into it.
 //!
 //! The hooks see the agent's environment, so the shim keeps the usual rule
 //! (only a tab openOrchestra launched reports). They run in `.agents/`, not
@@ -43,7 +46,9 @@ pub(crate) const UNATTENDED_ARGS: Option<&[&str]> = Some(&["--dangerously-skip-p
 
 /// Our name in `.agents/hooks.json`.
 const HOOK_NAME: &str = "openorchestra";
+const HOOK_DIR: &str = ".agents";
 const HOOK_FILE: &str = ".agents/hooks.json";
+const LOCK_FILE: &str = ".agents/.openorchestra-hooks.lock";
 
 pub struct AntigravityRuntime {
     state_dir: PathBuf,
@@ -81,18 +86,25 @@ impl AntigravityRuntime {
     }
 }
 
-/// Whether git tracks `.agents/hooks.json` in `worktree_root`. Unknown (no
-/// git, not a checkout) counts as not tracked.
+/// Whether git tracks `.agents/hooks.json` in `worktree_root`, in any case:
+/// on a case-insensitive disk a tracked `.agents/Hooks.json` is the same
+/// file. Unknown (no git, not a checkout) counts as not tracked.
+///
+/// The checkout may be anyone's, so its `.git/config` gets no say: the
+/// read-only hardening keeps it from running an fsmonitor or hooks.
 fn hook_file_is_tracked(worktree_root: &Path) -> bool {
     os_compat::process::command("git")
+        .args(worktrees::READ_ONLY_HARDENING)
         .arg("-C")
         .arg(worktree_root)
-        .args(["ls-files", "--error-unmatch", "--", HOOK_FILE])
+        .args(["ls-files", "--error-unmatch", "--"])
+        .arg(format!(":(icase){HOOK_FILE}"))
         .stdout(std::process::Stdio::null())
         .stderr(std::process::Stdio::null())
         .status()
         .is_ok_and(|s| s.success())
 }
+
 
 impl AgentRuntime for AntigravityRuntime {
     fn kind(&self) -> AgentKind {
@@ -108,10 +120,14 @@ impl AgentRuntime for AntigravityRuntime {
     }
 
     fn ignored_paths(&self) -> &'static [&'static str] {
-        &[".harness/", HOOK_FILE, ".agents/.openorchestra-hooks.lock"]
+        &[".harness/", HOOK_FILE, LOCK_FILE]
     }
 
     fn on_spawn(&self, worktree_root: &Path) -> io::Result<()> {
+        // Refused quietly: the tab still runs, it just has no status pill.
+        if crate::checkout_path_is_unsafe(worktree_root, &[HOOK_DIR], &[HOOK_FILE, LOCK_FILE]) {
+            return Ok(());
+        }
         let shim = self.materialize_shim()?;
         if hook_file_is_tracked(worktree_root) {
             return Ok(());

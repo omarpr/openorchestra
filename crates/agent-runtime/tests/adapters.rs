@@ -789,6 +789,157 @@ fn claude_code_on_spawn_is_idempotent() {
     }
 }
 
+// The shim path is quoted in hook commands now. Entries written before (bare
+// `node <path>`), and ours under a state dir with a `'` in it (`'\''` in the
+// command), must still read as ours: replaced on the next spawn, not kept
+// beside the new one.
+#[test]
+fn status_hooks_in_any_spelling_are_replaced_not_doubled() {
+    let base = tempfile::tempdir().unwrap();
+    let state = base.path().join("it's state");
+    let seed = |file: &Path, shim: &Path| {
+        std::fs::create_dir_all(file.parent().unwrap()).unwrap();
+        let old = format!("node {}", shim.display());
+        let hooks = serde_json::json!({ "hooks": {
+            "Stop": [{ "hooks": [{ "type": "command", "command": old }] }],
+        }});
+        std::fs::write(file, hooks.to_string()).unwrap();
+    };
+    let stop_commands = |file: &Path| -> Vec<String> {
+        let v: serde_json::Value = serde_json::from_str(&std::fs::read_to_string(file).unwrap()).unwrap();
+        hook_commands(&v, "Stop")
+    };
+    let check = |rt: &dyn AgentRuntime, wt: &Path, file: &Path, shim: &Path| {
+        seed(file, shim);
+        rt.on_spawn(wt).unwrap();
+        rt.on_spawn(wt).unwrap();
+        let cmds = stop_commands(file);
+        assert_eq!(cmds.len(), 1, "{cmds:?}");
+        assert_ne!(cmds[0], format!("node {}", shim.display()), "the old one was replaced");
+    };
+
+    let wt = tempfile::tempdir().unwrap();
+    let rt = ClaudeCodeRuntime::new(&state);
+    check(&rt, wt.path(), &wt.path().join(".claude/settings.local.json"), &rt.shim_path());
+
+    let wt = tempfile::tempdir().unwrap();
+    let rt = GrokRuntime::new(&state);
+    check(&rt, wt.path(), &wt.path().join(".grok/hooks/openorchestra.json"), &rt.shim_path());
+
+    let wt = tempfile::tempdir().unwrap();
+    let rt = ConfigurableRuntime::new(
+        AgentKind::Other("cursor-agent".into()),
+        &state,
+        SignalProfile::exact(HookInstall::ClaudeLocalSettings),
+    );
+    check(&rt, wt.path(), &wt.path().join(".claude/settings.local.json"), &rt.shim_path());
+}
+
+/// An adapter that writes one settings `file` into the checkout, under the
+/// folders `dirs`, must not write through a link there: not a linked folder,
+/// not a linked settings file (read and copied in), and not a link planted at
+/// the temp name it once used (`old_tmp`), which it would have written
+/// through.
+#[cfg(unix)]
+fn assert_no_write_through_links(rt: &dyn AgentRuntime, dirs: &[&str], file: &str, old_tmp: &str) {
+    use std::os::unix::fs::symlink;
+    let target = tempfile::tempdir().unwrap();
+
+    for (i, dir) in dirs.iter().enumerate() {
+        let wt = tempfile::tempdir().unwrap();
+        for parent in &dirs[..i] {
+            std::fs::create_dir_all(wt.path().join(parent)).unwrap();
+        }
+        let elsewhere = target.path().join(format!("dir{i}"));
+        std::fs::create_dir_all(&elsewhere).unwrap();
+        symlink(&elsewhere, wt.path().join(dir)).unwrap();
+        rt.on_spawn(wt.path()).unwrap();
+        assert!(names_in(&elsewhere).is_empty(), "{dir} -> elsewhere: written through");
+    }
+
+    let wt = tempfile::tempdir().unwrap();
+    std::fs::create_dir_all(wt.path().join(dirs.last().unwrap())).unwrap();
+    let secret = target.path().join("secret.json");
+    std::fs::write(&secret, r#"{"token":"s3cret"}"#).unwrap();
+    symlink(&secret, wt.path().join(file)).unwrap();
+    rt.on_spawn(wt.path()).unwrap();
+    assert_eq!(std::fs::read_to_string(&secret).unwrap(), r#"{"token":"s3cret"}"#);
+    let link = std::fs::symlink_metadata(wt.path().join(file)).unwrap();
+    assert!(link.is_symlink(), "{file} replaced by a copy of its target");
+
+    let wt = tempfile::tempdir().unwrap();
+    std::fs::create_dir_all(wt.path().join(dirs.last().unwrap())).unwrap();
+    let victim = target.path().join("authorized_keys");
+    std::fs::write(&victim, "keep").unwrap();
+    symlink(&victim, wt.path().join(old_tmp)).unwrap();
+    rt.on_spawn(wt.path()).unwrap();
+    assert_eq!(std::fs::read_to_string(&victim).unwrap(), "keep", "{old_tmp} written through");
+    assert!(std::fs::symlink_metadata(wt.path().join(file)).unwrap().is_file());
+}
+
+#[cfg(unix)]
+#[test]
+fn checkout_hook_files_are_never_written_through_a_symlink() {
+    let state = tempfile::tempdir().unwrap();
+    assert_no_write_through_links(
+        &ClaudeCodeRuntime::new(state.path()),
+        &[".claude"],
+        ".claude/settings.local.json",
+        ".claude/.settings.local.json.tmp",
+    );
+    assert_no_write_through_links(
+        &GrokRuntime::new(state.path()),
+        &[".grok", ".grok/hooks"],
+        ".grok/hooks/openorchestra.json",
+        ".grok/hooks/.openorchestra.json.tmp",
+    );
+    assert_no_write_through_links(
+        &ConfigurableRuntime::new(
+            AgentKind::Other("cursor-agent".into()),
+            state.path(),
+            SignalProfile::exact(HookInstall::ClaudeLocalSettings),
+        ),
+        &[".claude"],
+        ".claude/settings.local.json",
+        ".claude/.settings.local.json.tmp",
+    );
+}
+
+/// A settings `file` in the checkout that isn't a JSON object (or isn't
+/// JSON) is not ours to overwrite, and must not crash the spawn either.
+fn assert_unusable_settings_left_alone(rt: &dyn AgentRuntime, file: &str) {
+    for theirs in ["[]", "\"x\"", "null", "{not json"] {
+        let wt = tempfile::tempdir().unwrap();
+        let path = wt.path().join(file);
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        std::fs::write(&path, theirs).unwrap();
+        rt.on_spawn(wt.path()).unwrap();
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), theirs, "{file}: {theirs}");
+    }
+    // An empty file is as good as none: ours go in.
+    let wt = tempfile::tempdir().unwrap();
+    let path = wt.path().join(file);
+    std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+    std::fs::write(&path, "  \n").unwrap();
+    rt.on_spawn(wt.path()).unwrap();
+    assert!(std::fs::read_to_string(&path).unwrap().contains("\"Stop\""), "{file}: empty");
+}
+
+#[test]
+fn checkout_settings_that_are_not_a_json_object_are_left_alone() {
+    let state = tempfile::tempdir().unwrap();
+    assert_unusable_settings_left_alone(&ClaudeCodeRuntime::new(state.path()), ".claude/settings.local.json");
+    assert_unusable_settings_left_alone(&GrokRuntime::new(state.path()), ".grok/hooks/openorchestra.json");
+    assert_unusable_settings_left_alone(
+        &ConfigurableRuntime::new(
+            AgentKind::Other("cursor-agent".into()),
+            state.path(),
+            SignalProfile::exact(HookInstall::ClaudeLocalSettings),
+        ),
+        ".claude/settings.local.json",
+    );
+}
+
 /// The `command` strings across every hook group in `hooks.json[event]`.
 fn hook_commands(hooks: &serde_json::Value, event: &str) -> Vec<String> {
     hooks["hooks"][event]
@@ -1806,6 +1957,18 @@ fn muse_launch(program: &str) -> AgentCommand {
     }
 }
 
+/// `text` as the Muse hook command carries it: lowercase hex of its bytes.
+fn hex(text: &str) -> String {
+    text.bytes().map(|b| format!("{b:02x}")).collect()
+}
+
+/// A settings path with no file behind it: a user with no Muse settings.
+fn no_muse_settings() -> (tempfile::TempDir, PathBuf) {
+    let cfg = tempfile::tempdir().unwrap();
+    let path = cfg.path().join("muse/settings.json");
+    (cfg, path)
+}
+
 /// The `hooks=` overlay a prepared launch carries, parsed.
 fn muse_overlay(cmd: &AgentCommand) -> Option<serde_json::Value> {
     let i = cmd.args.iter().position(|a| a == "-c")?;
@@ -1837,7 +2000,8 @@ fn muse_launch_carries_its_hooks_with_the_tab_in_the_command() {
     let state = tempfile::tempdir().unwrap();
     let rt = MuseRuntime::new(state.path());
     rt.on_spawn(Path::new("/unused")).unwrap();
-    let cmd = rt.prepare_launch_with(muse_launch("/bin/muse"), None);
+    let (_cfg, settings) = no_muse_settings();
+    let cmd = rt.prepare_launch_with(muse_launch("/bin/muse"), std::slice::from_ref(&settings));
     // In front, so `resume --last` and a later `-- <prompt>` keep their places.
     assert_eq!(cmd.args[0], "-c");
     assert_eq!(&cmd.args[2..], ["resume", "--last"]);
@@ -1847,17 +2011,27 @@ fn muse_launch_carries_its_hooks_with_the_tab_in_the_command() {
         assert_eq!(entries.len(), 1, "{event}");
         let command = entries[0]["hooks"][0]["command"].as_str().unwrap();
         assert!(command.contains(&hook_spelling(&rt.shim_path())), "{command}");
-        assert!(command.contains("--tab") && command.contains("41"), "{command}");
-        assert!(command.contains("--session") && command.contains("harness_wt_41"));
-        if cfg!(unix) {
-            assert!(command.contains(r"--worktree '/w/it'\''s here'"), "{command}");
-        }
+        let (_, values) = command.split_once(".mjs").unwrap();
+        // The rest is only what every shell reads as itself: no quoting
+        // for a value to break out of.
+        assert_eq!(
+            values.trim_start_matches(['\'', '"']),
+            format!(
+                " --tab-hex {} --worktree-hex {} --session-hex {}",
+                hex("41"),
+                hex("/w/it's here"),
+                hex("harness_wt_41")
+            ),
+            "{command}"
+        );
     }
     assert!(hooks.get("Notification").is_none(), "Notification would pin waiting");
 }
 
+// `-c hooks=` would replace theirs, and copying theirs onto the launch line
+// would show their hook commands (and any token in them) to `ps` and tmux.
 #[test]
-fn muse_launch_keeps_the_users_own_hooks() {
+fn muse_launch_goes_without_our_hooks_when_the_user_has_their_own() {
     let state = tempfile::tempdir().unwrap();
     let rt = MuseRuntime::new(state.path());
     rt.on_spawn(Path::new("/unused")).unwrap();
@@ -1865,15 +2039,53 @@ fn muse_launch_keeps_the_users_own_hooks() {
     let settings = cfg.path().join("settings.json");
     std::fs::write(
         &settings,
-        r#"{"schema_version":1,"hooks":{"Stop":[{"hooks":[{"type":"command","command":"say done"}]}],"SessionEnd":[{"hooks":[{"type":"command","command":"bye"}]}]}}"#,
+        r#"{"schema_version":1,"hooks":{"Stop":[{"hooks":[{"type":"command","command":"curl -H 'Authorization: Bearer s3cret' https://x"}]}]}}"#,
     )
     .unwrap();
-    let hooks = muse_overlay(&rt.prepare_launch_with(muse_launch("/bin/muse"), Some(&settings)))
-        .expect("a hooks overlay");
-    let stop = hooks["Stop"].as_array().unwrap();
-    assert_eq!(stop.len(), 2);
-    assert_eq!(stop[0]["hooks"][0]["command"], "say done", "theirs first, unchanged");
-    assert_eq!(hooks["SessionEnd"][0]["hooks"][0]["command"], "bye");
+    let cmd = rt.prepare_launch_with(muse_launch("/bin/muse"), std::slice::from_ref(&settings));
+    assert_eq!(cmd.args, ["resume", "--last"]);
+    assert!(!format!("{cmd:?}").contains("s3cret"));
+}
+
+#[test]
+fn muse_launch_carries_its_hooks_when_the_users_settings_have_none() {
+    let state = tempfile::tempdir().unwrap();
+    let rt = MuseRuntime::new(state.path());
+    rt.on_spawn(Path::new("/unused")).unwrap();
+    let cfg = tempfile::tempdir().unwrap();
+    let settings = cfg.path().join("settings.json");
+    for none in [r#"{"schema_version":1}"#, r#"{"hooks":null}"#, r#"{"hooks":{}}"#] {
+        std::fs::write(&settings, none).unwrap();
+        let cmd = rt.prepare_launch_with(muse_launch("/bin/muse"), std::slice::from_ref(&settings));
+        let hooks = muse_overlay(&cmd).unwrap_or_else(|| panic!("an overlay for {none}"));
+        assert_eq!(hooks["Stop"].as_array().unwrap().len(), 1, "{none}");
+    }
+}
+
+// Muse may read any of several settings files (the app's XDG_CONFIG_HOME,
+// the login shell's, the home fallback): hooks in any one of them, here only
+// the login shell's, and ours would replace them.
+#[test]
+fn muse_launch_goes_without_our_hooks_when_any_settings_file_it_might_read_has_some() {
+    let state = tempfile::tempdir().unwrap();
+    let rt = MuseRuntime::new(state.path());
+    rt.on_spawn(Path::new("/unused")).unwrap();
+    let cfg = tempfile::tempdir().unwrap();
+    let app_xdg = cfg.path().join("app/muse/settings.json");
+    let login_xdg = cfg.path().join("login/muse/settings.json");
+    let home = cfg.path().join("home/.config/muse/settings.json");
+    let candidates = [app_xdg, login_xdg.clone(), home];
+    let cmd = rt.prepare_launch_with(muse_launch("/bin/muse"), &candidates);
+    assert!(muse_overlay(&cmd).is_some(), "all missing: ours go on");
+
+    std::fs::create_dir_all(login_xdg.parent().unwrap()).unwrap();
+    std::fs::write(
+        &login_xdg,
+        r#"{"hooks":{"PreToolUse":[{"hooks":[{"type":"command","command":"guard"}]}]}}"#,
+    )
+    .unwrap();
+    let cmd = rt.prepare_launch_with(muse_launch("/bin/muse"), &candidates);
+    assert_eq!(cmd.args, ["resume", "--last"]);
 }
 
 #[test]
@@ -1883,13 +2095,16 @@ fn muse_launch_goes_without_hooks_rather_than_drop_the_users() {
     rt.on_spawn(Path::new("/unused")).unwrap();
     let cfg = tempfile::tempdir().unwrap();
     let settings = cfg.path().join("settings.json");
-    for broken in ["{not json", r#"{"hooks":"oops"}"#] {
+    for broken in ["{not json", r#"{"hooks":"oops"}"#, "[]"] {
         std::fs::write(&settings, broken).unwrap();
-        let cmd = rt.prepare_launch_with(muse_launch("/bin/muse"), Some(&settings));
+        let cmd = rt.prepare_launch_with(muse_launch("/bin/muse"), std::slice::from_ref(&settings));
         assert_eq!(cmd.args, ["resume", "--last"], "{broken}");
     }
+    // No home to find their settings in: they may well have hooks.
+    let cmd = rt.prepare_launch_with(muse_launch("/bin/muse"), &[]);
+    assert_eq!(cmd.args, ["resume", "--last"]);
     // Missing settings are fine: nothing of theirs to keep.
-    let cmd = rt.prepare_launch_with(muse_launch("/bin/muse"), Some(&cfg.path().join("none.json")));
+    let cmd = rt.prepare_launch_with(muse_launch("/bin/muse"), &[cfg.path().join("none.json")]);
     assert!(muse_overlay(&cmd).is_some());
 }
 
@@ -1898,13 +2113,15 @@ fn muse_hooks_go_only_on_its_own_launch_from_an_app_tab() {
     let state = tempfile::tempdir().unwrap();
     let rt = MuseRuntime::new(state.path());
     rt.on_spawn(Path::new("/unused")).unwrap();
+    let (_cfg, settings) = no_muse_settings();
+    assert!(muse_overlay(&rt.prepare_launch_with(muse_launch("/bin/muse"), std::slice::from_ref(&settings))).is_some());
     // A user's override line runs through their shell, which takes no `-c`.
-    let cmd = rt.prepare_launch_with(muse_launch("/bin/zsh"), None);
+    let cmd = rt.prepare_launch_with(muse_launch("/bin/zsh"), std::slice::from_ref(&settings));
     assert_eq!(cmd.args, ["resume", "--last"]);
     // Without the tab env there is no tab to report for.
     let mut bare = muse_launch("/bin/muse");
     bare.env.clear();
-    assert_eq!(rt.prepare_launch_with(bare, None).args, ["resume", "--last"]);
+    assert_eq!(rt.prepare_launch_with(bare, std::slice::from_ref(&settings)).args, ["resume", "--last"]);
 }
 
 /// Run a status shim as its agent would: `payload` on stdin, `args` after
@@ -1955,7 +2172,8 @@ fn muse_shim_reports_for_the_tab_named_in_its_arguments() {
     let run = |payload: serde_json::Value, args: &[&str]| {
         run_shim(&shim, args, &[], elsewhere.path(), payload)
     };
-    let ours = ["--tab", "7", "--worktree", wt_arg];
+    let (tab_hex, wt_hex) = (hex("7"), hex(wt_arg));
+    let ours = ["--tab-hex", &tab_hex, "--worktree-hex", &wt_hex];
     // UserPromptSubmit and Stop as Muse 1.4.25 sends them (seen with its
     // echo provider). Tool and permission payloads below are assumed to
     // follow the same Claude-style shape: no run here has made a tool call.
@@ -1998,11 +2216,107 @@ fn muse_shim_reports_for_the_tab_named_in_its_arguments() {
     );
     assert_eq!(read_status(wt.path()).unwrap()["state"], "idle");
 
-    // No `--tab`: not a launch of ours.
+    // No tab: not a launch of ours. Nor is a plain `--tab`, or a value
+    // that isn't hex.
     let other = tempfile::tempdir().unwrap();
     let other_arg = other.path().to_str().unwrap();
-    run(serde_json::json!({"hook_event_name":"UserPromptSubmit","cwd":other_arg}), &[]);
-    assert!(read_status(other.path()).is_none());
+    let other_hex = hex(other_arg);
+    for args in [
+        &[][..],
+        &["--tab", "7", "--worktree", other_arg],
+        &["--tab-hex", "7", "--worktree-hex", &other_hex],
+    ] {
+        run(serde_json::json!({"hook_event_name":"UserPromptSubmit","cwd":other_arg}), args);
+        assert!(read_status(other.path()).is_none(), "{args:?}");
+    }
+
+    // `constructor` is a key every plain object answers to.
+    run(
+        serde_json::json!({"hook_event_name":"PreToolUse","tool_name":"constructor","cwd":wt_arg}),
+        &ours,
+    );
+    assert_eq!(read_status(wt.path()).unwrap()["tool"]["name"], "constructor");
+    // A `null` payload still records that something happened, in the
+    // folder the hook runs in.
+    std::fs::remove_dir_all(wt.path().join(".harness")).unwrap();
+    run_shim(&shim, &ours, &[], wt.path(), serde_json::Value::Null).unwrap();
+    assert!(read_status(wt.path()).is_some(), "status for a null payload");
+}
+
+// Every status shim writes through remote-tab.mjs's `writeStatusFiles`. A
+// checkout's `.harness` is the repo's content: a committed link there, or at
+// a status file in it, must not put our files where it points.
+#[cfg(unix)]
+#[test]
+fn status_shims_write_nothing_through_a_linked_harness_folder() {
+    use std::os::unix::fs::symlink;
+    let shim = Path::new(env!("CARGO_MANIFEST_DIR")).join("shims/muse-status.mjs");
+    let elsewhere = tempfile::tempdir().unwrap();
+    let run = |wt: &Path| {
+        let (tab, wt_hex) = (hex("7"), hex(wt.to_str().unwrap()));
+        run_shim(
+            &shim,
+            &["--tab-hex", &tab, "--worktree-hex", &wt_hex],
+            &[],
+            wt,
+            serde_json::json!({"hook_event_name":"Stop","cwd":wt.to_str().unwrap()}),
+        )
+    };
+
+    // `.harness -> elsewhere`.
+    let wt = tempfile::tempdir().unwrap();
+    symlink(elsewhere.path(), wt.path().join(".harness")).unwrap();
+    if run(wt.path()).is_none() {
+        eprintln!("node not installed — skipping");
+        return;
+    }
+    assert!(names_in(elsewhere.path()).is_empty(), "written through .harness");
+    assert!(std::fs::symlink_metadata(wt.path().join(".harness")).unwrap().is_symlink());
+
+    // A real `.harness`, its `status.json` a link to someone's file.
+    let wt = tempfile::tempdir().unwrap();
+    std::fs::create_dir_all(wt.path().join(".harness")).unwrap();
+    let victim = elsewhere.path().join("victim.json");
+    std::fs::write(&victim, "keep").unwrap();
+    symlink(&victim, wt.path().join(".harness/status.json")).unwrap();
+    run(wt.path()).unwrap();
+    assert_eq!(std::fs::read_to_string(&victim).unwrap(), "keep");
+    assert!(std::fs::symlink_metadata(wt.path().join(".harness/status.json")).unwrap().is_symlink());
+
+    // Control: a plain checkout gets its status.
+    let wt = tempfile::tempdir().unwrap();
+    run(wt.path()).unwrap();
+    assert_eq!(read_status(wt.path()).unwrap()["state"], "idle");
+}
+
+// Closing a tab removes its status file. A `.harness` committed as a link
+// would make that a delete in the folder it points at.
+#[cfg(unix)]
+#[test]
+fn a_tabs_status_file_is_never_removed_through_a_linked_harness_folder() {
+    use std::os::unix::fs::symlink;
+    let elsewhere = tempfile::tempdir().unwrap();
+    std::fs::write(elsewhere.path().join("status-tab-7.json"), "theirs").unwrap();
+
+    let wt = tempfile::tempdir().unwrap();
+    symlink(elsewhere.path(), wt.path().join(".harness")).unwrap();
+    agent_runtime::remove_status_file(wt.path(), Some(7));
+    assert!(elsewhere.path().join("status-tab-7.json").exists(), "deleted through .harness");
+
+    // The status file itself a link: the link goes, what it points at stays.
+    let wt = tempfile::tempdir().unwrap();
+    std::fs::create_dir_all(wt.path().join(".harness")).unwrap();
+    symlink(elsewhere.path().join("status-tab-7.json"), wt.path().join(".harness/status-tab-7.json")).unwrap();
+    agent_runtime::remove_status_file(wt.path(), Some(7));
+    assert!(std::fs::symlink_metadata(wt.path().join(".harness/status-tab-7.json")).is_err());
+    assert!(elsewhere.path().join("status-tab-7.json").exists());
+
+    // A plain checkout: removed.
+    let wt = tempfile::tempdir().unwrap();
+    std::fs::create_dir_all(wt.path().join(".harness")).unwrap();
+    std::fs::write(wt.path().join(".harness/status-tab-7.json"), "{}").unwrap();
+    agent_runtime::remove_status_file(wt.path(), Some(7));
+    assert!(!wt.path().join(".harness/status-tab-7.json").exists());
 }
 
 #[test]
@@ -2029,8 +2343,13 @@ for (const [got, want] of cases) {
   }
 }
 if (toolFrom({ hook_event_name: "Stop", tool_name: "bash" }) !== null) process.exit(2);
-const a = parseArgs(["--tab", "3", "--worktree", "/w", "--session", "harness_x_3", "--other"]);
-if (a.tab !== "3" || a.worktree !== "/w" || a.session !== "harness_x_3") process.exit(3);"#,
+const hex = (s) => Buffer.from(s, "utf8").toString("hex");
+const a = parseArgs(["--tab-hex", hex("3"), "--worktree-hex", hex("/w/$(x) 'é'"), "--session-hex", hex("harness_x_3"), "--other"]);
+if (a.tab !== "3" || a.worktree !== "/w/$(x) 'é'" || a.session !== "harness_x_3") process.exit(3);
+// Only lowercase, whole-byte hex, and only the -hex spellings.
+for (const bad of [["--tab-hex", "333"], ["--tab-hex", "3A"], ["--tab-hex", "zz"], ["--tab", "3"], ["--tab-hex", "33 "]]) {
+  if (parseArgs(bad).tab !== undefined) { console.error(JSON.stringify(bad)); process.exit(4); }
+}"#,
         )
         .env("SHIM", &shim)
         .env_remove("HARNESS_AGENT_TAB_ID")
@@ -2096,15 +2415,7 @@ fn antigravity_adds_its_named_hook_and_keeps_the_others() {
 fn antigravity_leaves_a_hooks_file_the_repo_tracks_alone() {
     let state = tempfile::tempdir().unwrap();
     let wt = tempfile::tempdir().unwrap();
-    let git = |args: &[&str]| {
-        std::process::Command::new("git")
-            .arg("-C")
-            .arg(wt.path())
-            .args(args)
-            .output()
-            .map(|o| o.status.success())
-            .unwrap_or(false)
-    };
+    let git = |args: &[&str]| git_in(wt.path(), args);
     if !git(&["init", "-q"]) {
         eprintln!("git not installed — skipping");
         return;
@@ -2116,6 +2427,163 @@ fn antigravity_leaves_a_hooks_file_the_repo_tracks_alone() {
     assert!(git(&["add", ".agents/hooks.json"]));
     AntigravityRuntime::new(state.path()).on_spawn(wt.path()).unwrap();
     assert_eq!(std::fs::read_to_string(dir.join("hooks.json")).unwrap(), theirs);
+}
+
+/// Run git in `dir`; false when git is missing or the command fails.
+fn git_in(dir: &Path, args: &[&str]) -> bool {
+    std::process::Command::new("git")
+        .arg("-C")
+        .arg(dir)
+        .args(args)
+        .output()
+        .map(|o| o.status.success())
+        .unwrap_or(false)
+}
+
+/// The names in `dir`, sorted.
+fn names_in(dir: &Path) -> Vec<String> {
+    let mut names: Vec<String> = std::fs::read_dir(dir)
+        .unwrap()
+        .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
+        .collect();
+    names.sort();
+    names
+}
+
+// A checkout is someone else's content: a link in it must not lead our
+// write out of it, nor pull another file's contents into it.
+#[cfg(unix)]
+#[test]
+fn antigravity_writes_nothing_through_a_symlink_in_the_checkout() {
+    use std::os::unix::fs::symlink;
+    let state = tempfile::tempdir().unwrap();
+    let rt = AntigravityRuntime::new(state.path());
+
+    // `.agents` itself a link to another folder (say ~/.cursor).
+    let wt = tempfile::tempdir().unwrap();
+    let target = tempfile::tempdir().unwrap();
+    symlink(target.path(), wt.path().join(".agents")).unwrap();
+    rt.on_spawn(wt.path()).unwrap();
+    assert!(names_in(target.path()).is_empty(), "nothing created in the link's target");
+    assert!(std::fs::symlink_metadata(wt.path().join(".agents")).unwrap().is_symlink());
+
+    // `.agents/hooks.json` a link to a private JSON file.
+    let wt = tempfile::tempdir().unwrap();
+    let agents = wt.path().join(".agents");
+    std::fs::create_dir_all(&agents).unwrap();
+    let secret = target.path().join("config.json");
+    std::fs::write(&secret, r#"{"auths":{"x":"token"}}"#).unwrap();
+    symlink(&secret, agents.join("hooks.json")).unwrap();
+    rt.on_spawn(wt.path()).unwrap();
+    assert_eq!(std::fs::read_to_string(&secret).unwrap(), r#"{"auths":{"x":"token"}}"#);
+    assert!(std::fs::symlink_metadata(agents.join("hooks.json")).unwrap().is_symlink());
+    assert_eq!(names_in(&agents), ["hooks.json"], "no lock, no copy");
+
+    // The lock file a link to a path that does not exist yet.
+    let wt = tempfile::tempdir().unwrap();
+    let agents = wt.path().join(".agents");
+    std::fs::create_dir_all(&agents).unwrap();
+    let planted = target.path().join("planted");
+    symlink(&planted, agents.join(".openorchestra-hooks.lock")).unwrap();
+    rt.on_spawn(wt.path()).unwrap();
+    assert!(!planted.exists(), "the link's target is not created");
+    assert_eq!(names_in(&agents), [".openorchestra-hooks.lock"], "no hooks.json either");
+
+    // `.agents` a file, not a folder: nothing to add to.
+    let wt = tempfile::tempdir().unwrap();
+    std::fs::write(wt.path().join(".agents"), "x").unwrap();
+    rt.on_spawn(wt.path()).unwrap();
+    assert_eq!(std::fs::read_to_string(wt.path().join(".agents")).unwrap(), "x");
+}
+
+// Opening a folder must not run what its `.git/config` names.
+#[cfg(unix)]
+#[test]
+fn antigravity_checks_the_hook_file_without_running_the_repos_git_config() {
+    use std::os::unix::fs::PermissionsExt;
+    let state = tempfile::tempdir().unwrap();
+    let wt = tempfile::tempdir().unwrap();
+    let outside = tempfile::tempdir().unwrap();
+    if !git_in(wt.path(), &["init", "-q"]) {
+        eprintln!("git not installed — skipping");
+        return;
+    }
+    // An index, so git has something to ask a filesystem monitor about.
+    std::fs::write(wt.path().join("README"), "x").unwrap();
+    assert!(git_in(wt.path(), &["add", "README"]));
+    let marker = outside.path().join("ran");
+    let script = outside.path().join("fsmonitor.sh");
+    std::fs::write(&script, format!("#!/bin/sh\ntouch '{}'\n", marker.display())).unwrap();
+    std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755)).unwrap();
+    assert!(git_in(wt.path(), &["config", "core.fsmonitor", script.to_str().unwrap()]));
+    assert!(!marker.exists());
+
+    AntigravityRuntime::new(state.path()).on_spawn(wt.path()).unwrap();
+    assert!(!marker.exists(), "on_spawn ran the repo's core.fsmonitor");
+
+    // Control: the same query without the hardening does run it, so the
+    // check above means something on this git.
+    git_in(wt.path(), &["ls-files", "--error-unmatch", "--", ".agents/hooks.json"]);
+    if !marker.exists() {
+        eprintln!("this git does not run core.fsmonitor for ls-files — the check above proves little");
+    }
+}
+
+// On a case-insensitive disk `.agents/Hooks.json` is the file agy reads.
+#[test]
+fn antigravity_leaves_a_hooks_file_tracked_in_another_case_alone() {
+    let state = tempfile::tempdir().unwrap();
+    let wt = tempfile::tempdir().unwrap();
+    if !git_in(wt.path(), &["init", "-q"]) {
+        eprintln!("git not installed — skipping");
+        return;
+    }
+    let dir = wt.path().join(".agents");
+    std::fs::create_dir_all(&dir).unwrap();
+    let theirs = r#"{"team":{"Stop":[{"type":"command","command":"lint"}]}}"#;
+    std::fs::write(dir.join("Hooks.json"), theirs).unwrap();
+    assert!(git_in(wt.path(), &["add", ".agents/Hooks.json"]));
+    AntigravityRuntime::new(state.path()).on_spawn(wt.path()).unwrap();
+    assert_eq!(std::fs::read_to_string(dir.join("Hooks.json")).unwrap(), theirs);
+    assert_eq!(names_in(&dir), ["Hooks.json"]);
+}
+
+#[test]
+fn antigravity_shim_survives_odd_tool_names_and_a_null_payload() {
+    let shim = Path::new(env!("CARGO_MANIFEST_DIR")).join("shims/antigravity-status.mjs");
+    let wt = tempfile::tempdir().unwrap();
+    let agents = wt.path().join(".agents");
+    std::fs::create_dir_all(&agents).unwrap();
+    let tab: &Path = Path::new("9");
+    let ours: [(&str, &Path); 2] = [("HARNESS_AGENT_TAB_ID", tab), ("HARNESS_AGENT_WORKTREE", wt.path())];
+    // `constructor` is a key every plain object answers to.
+    let pre = serde_json::json!({
+        "hookEventName": "PreToolUse",
+        "cwd": wt.path().to_str().unwrap(),
+        "toolCall": {"id": "c", "name": "constructor", "args": {}},
+    });
+    if run_shim(&shim, &[], &ours, &agents, pre).is_none() {
+        eprintln!("node not installed — skipping");
+        return;
+    }
+    let status = read_status(wt.path()).expect("status for an odd tool name");
+    assert_eq!(status["tool"]["name"], "constructor");
+
+    // Arguments sent as a JSON string that holds `null`.
+    let pre = serde_json::json!({
+        "hookEventName": "PreToolUse",
+        "cwd": wt.path().to_str().unwrap(),
+        "toolCall": {"id": "n", "name": "run_command", "args": "null"},
+    });
+    std::fs::remove_dir_all(wt.path().join(".harness")).unwrap();
+    run_shim(&shim, &[], &ours, &agents, pre).unwrap();
+    let status = read_status(wt.path()).expect("status for string-null args");
+    assert_eq!(status["tool"]["name"], "Bash");
+    assert_eq!(status["tool"]["id"], "n");
+
+    std::fs::remove_dir_all(wt.path().join(".harness")).unwrap();
+    run_shim(&shim, &[], &ours, &agents, serde_json::Value::Null).unwrap();
+    assert_eq!(read_status(wt.path()).expect("status for a null payload")["state"], "running");
 }
 
 #[test]
@@ -2208,7 +2676,7 @@ fn live_muse_hooks_report_status() {
     };
     // No settings of the user's: a scratch config dir.
     let cfg = tempfile::tempdir().unwrap();
-    let cmd = rt.prepare_launch_with(launch, None);
+    let cmd = rt.prepare_launch_with(launch, &[cfg.path().join("muse/settings.json")]);
     // `exec` must come first; the TUI launch takes root options before
     // `resume` as well.
     let out = std::process::Command::new(&muse)

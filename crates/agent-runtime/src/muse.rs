@@ -9,13 +9,20 @@
 //!   `PATH`, `MUSE_SESSION_ID`, …), so the `HARNESS_*` variables that tell a
 //!   shim which tab it reports for never reach it, and neither does
 //!   `TMUX_PANE`. The tab id, worktree and tmux session ride in the hook's
-//!   own command line instead.
+//!   own command line instead, hex-encoded: Muse runs that line through a
+//!   shell (sh, or on Windows whichever it picks), and a folder name may
+//!   hold anything one of them expands. Hex is plain in all of them.
 //! - **The hooks are this launch's alone.** `muse -c hooks=<json>` sets the
 //!   user-level `hooks` setting for one run, which needs no workspace trust
 //!   and writes nothing into the checkout. It replaces the user's own
-//!   `hooks` block for that run, so their entries are copied into it first.
-//!   When their settings can't be read, the launch goes without ours: losing
-//!   the status pill is better than losing their hooks.
+//!   `hooks` block for that run, so ours go on only when they have none.
+//!   Their hooks are not copied in beside ours: the launch line is visible
+//!   to every process on the machine (`ps`) and kept in tmux's
+//!   `pane_start_command`, and a hook command can carry a token. When their
+//!   settings can't be read, or there is no home to find them in, the launch
+//!   goes without ours too: losing the status pill is better than losing
+//!   their hooks. "Their settings" is every file Muse might read, the login
+//!   shell's `XDG_CONFIG_HOME` included (see `settings_candidates`).
 //!
 //! **Licensing:** Muse Code is the user's own installed CLI, resolved from
 //! `$PATH` and spawned as a separate process. Nothing is bundled or linked.
@@ -92,77 +99,97 @@ impl MuseRuntime {
     }
 }
 
-/// The user's Muse settings file: `$XDG_CONFIG_HOME/muse/settings.json`,
-/// else `~/.config/muse/settings.json` (Muse 1.4.25 reads it there).
-fn settings_path() -> Option<PathBuf> {
-    let config = std::env::var_os("XDG_CONFIG_HOME")
-        .filter(|v| !v.is_empty())
-        .map(PathBuf::from)
-        .or_else(|| std::env::var_os("HOME").map(|h| PathBuf::from(h).join(".config")))?;
-    Some(config.join("muse").join("settings.json"))
+/// Every settings file the Muse in a tab might read. Muse 1.4.25 takes its
+/// config dir from `XDG_CONFIG_HOME`, else `<home>/.config` (its own errors
+/// read "no usable config directory from XDG_CONFIG_HOME or HOME" and
+/// "neither HOME nor USERPROFILE is set"), and reads `muse/settings.json`
+/// there. It runs in the user's login shell, whose `XDG_CONFIG_HOME` can
+/// differ from this process's (an app started from Finder inherits none), so
+/// both are candidates, and so is the home fallback either way. Empty when
+/// there is nowhere to look, or the shell was asked and didn't say.
+fn settings_candidates() -> Vec<PathBuf> {
+    settings_candidates_from(|name| std::env::var_os(name), &crate::login_shell_config_home())
 }
 
-/// The `hooks` block a run starts from: the user's own, or empty. `None`
-/// when their settings exist but can't be read as JSON with an object (or
-/// no) `hooks`: then no overlay is added at all.
-fn user_hooks(settings: Option<&Path>) -> Option<serde_json::Map<String, serde_json::Value>> {
-    let Some(path) = settings else {
-        return Some(Default::default());
+/// [`settings_candidates`] over an environment lookup and what the login
+/// shell said of `XDG_CONFIG_HOME`, so tests need not change the process's
+/// own. That Muse on Windows keeps its settings under `USERPROFILE\.config`
+/// is assumed, not verified.
+fn settings_candidates_from(
+    var: impl Fn(&str) -> Option<std::ffi::OsString>,
+    login_config_home: &crate::LoginShellConfigHome,
+) -> Vec<PathBuf> {
+    use crate::LoginShellConfigHome as Login;
+    let login = match login_config_home {
+        Login::Unknown => return Vec::new(),
+        Login::Set(dir) if !dir.as_os_str().is_empty() => Some(dir.clone()),
+        Login::Set(_) | Login::Unset | Login::NotAsked => None,
     };
-    let text = match std::fs::read_to_string(path) {
-        Ok(text) => text,
-        Err(e) if e.kind() == io::ErrorKind::NotFound => return Some(Default::default()),
-        Err(_) => return None,
-    };
-    let root: serde_json::Value = serde_json::from_str(&text).ok()?;
-    match root.get("hooks") {
-        None | Some(serde_json::Value::Null) => Some(Default::default()),
-        Some(serde_json::Value::Object(hooks)) => Some(hooks.clone()),
-        Some(_) => None,
-    }
-}
-
-/// A shell word for the hook command line, which Muse runs through a shell.
-fn quote(word: &str) -> String {
-    use os_compat::Os;
-    match Os::CURRENT {
-        Os::Windows => format!("\"{}\"", word.replace('"', "\\\"")),
-        Os::Mac | Os::Linux => format!("'{}'", word.replace('\'', r"'\''")),
-    }
-}
-
-/// The value of `muse -c hooks=<value>` for one launch: `base` (the user's
-/// own hooks) with an entry for our shim added under each of [`EVENTS`].
-/// The shim learns the tab, worktree and tmux session from its arguments,
-/// since Muse clears the environment its hooks run in.
-fn hooks_overlay(
-    base: serde_json::Map<String, serde_json::Value>,
-    shim: &Path,
-    tab: &str,
-    worktree: &str,
-    session: Option<&str>,
-) -> serde_json::Value {
-    let mut command = format!(
-        "{} --tab {} --worktree {}",
-        crate::node_command(shim),
-        quote(tab),
-        quote(worktree)
-    );
-    if let Some(session) = session {
-        command.push_str(&format!(" --session {}", quote(session)));
-    }
-    let mut hooks = base;
-    for event in EVENTS {
-        let entry = serde_json::json!({ "hooks": [{ "type": "command", "command": command }] });
-        // Not a list: theirs is left as it is, and this event goes unheard.
-        if let serde_json::Value::Array(list) = hooks
-            .entry(event.to_string())
-            .or_insert_with(|| serde_json::json!([]))
-        {
-            list.push(entry);
+    let set = |name: &str| var(name).filter(|v| !v.is_empty()).map(PathBuf::from);
+    let dirs = [
+        set("XDG_CONFIG_HOME"),
+        login,
+        set("HOME").map(|h| h.join(".config")),
+        set("USERPROFILE").map(|h| h.join(".config")),
+    ];
+    let mut out: Vec<PathBuf> = Vec::new();
+    for file in dirs.into_iter().flatten().map(|d| d.join("muse").join("settings.json")) {
+        if !out.contains(&file) {
+            out.push(file);
         }
     }
-    serde_json::Value::Object(hooks)
+    out
+}
+
+/// Whether our overlay may replace the user's `hooks` setting for a run:
+/// only when every file Muse might read holds none (missing, no `hooks`,
+/// `null` or `{}`). Hooks in any of them, one that can't be read as a JSON
+/// object, or nowhere to look at all: no.
+fn overlay_allowed(candidates: &[PathBuf]) -> bool {
+    !candidates.is_empty() && candidates.iter().all(|path| has_no_hooks(path))
+}
+
+fn has_no_hooks(settings: &Path) -> bool {
+    let text = match std::fs::read_to_string(settings) {
+        Ok(text) => text,
+        Err(e) => return e.kind() == io::ErrorKind::NotFound,
+    };
+    let Ok(serde_json::Value::Object(root)) = serde_json::from_str(&text) else {
+        return false;
+    };
+    match root.get("hooks") {
+        None | Some(serde_json::Value::Null) => true,
+        Some(serde_json::Value::Object(hooks)) => hooks.is_empty(),
+        Some(_) => false,
+    }
+}
+
+/// `text` as lowercase hex of its UTF-8 bytes: the shim decodes it back.
+fn hex(text: &str) -> String {
+    text.bytes().map(|b| format!("{b:02x}")).collect()
+}
+
+/// The value of `muse -c hooks=<value>` for one launch: an entry for our
+/// shim under each of [`EVENTS`]. The shim learns the tab, worktree and tmux
+/// session from its arguments, since Muse clears the environment its hooks
+/// run in.
+fn hooks_overlay(shim: &Path, tab: &str, worktree: &str, session: Option<&str>) -> serde_json::Value {
+    let mut command = format!(
+        "{} --tab-hex {} --worktree-hex {}",
+        crate::node_command(shim),
+        hex(tab),
+        hex(worktree)
+    );
+    if let Some(session) = session {
+        command.push_str(&format!(" --session-hex {}", hex(session)));
+    }
+    let entry = serde_json::json!([{ "hooks": [{ "type": "command", "command": command }] }]);
+    serde_json::Value::Object(
+        EVENTS
+            .iter()
+            .map(|event| (event.to_string(), entry.clone()))
+            .collect(),
+    )
 }
 
 /// Whether `program` is the `muse` launcher, not a shell running a user's
@@ -175,8 +202,9 @@ fn is_muse(program: &Path) -> bool {
 }
 
 impl MuseRuntime {
-    /// [`AgentRuntime::prepare_launch`] with the settings file given, for tests.
-    pub fn prepare_launch_with(&self, mut command: AgentCommand, settings: Option<&Path>) -> AgentCommand {
+    /// [`AgentRuntime::prepare_launch`] with the settings files Muse might
+    /// read given, for tests. None given: nowhere known, so no overlay.
+    pub fn prepare_launch_with(&self, mut command: AgentCommand, settings: &[PathBuf]) -> AgentCommand {
         if !is_muse(&command.program) {
             return command;
         }
@@ -197,11 +225,11 @@ impl MuseRuntime {
         if !shim.is_file() {
             return command;
         }
-        // Their settings can't be read: no status pill this run.
-        let Some(base) = user_hooks(settings) else {
+        // Theirs would be replaced (or can't be read): no status pill this run.
+        if !overlay_allowed(settings) {
             return command;
-        };
-        let overlay = hooks_overlay(base, &shim, &tab, &worktree, session.as_deref()).to_string();
+        }
+        let overlay = hooks_overlay(&shim, &tab, &worktree, session.as_deref()).to_string();
         if overlay.len() > MAX_OVERLAY {
             return command;
         }
@@ -247,6 +275,69 @@ impl AgentRuntime for MuseRuntime {
     }
 
     fn prepare_launch(&self, command: AgentCommand) -> AgentCommand {
-        self.prepare_launch_with(command, settings_path().as_deref())
+        self.prepare_launch_with(command, &settings_candidates())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::ffi::OsString;
+
+    fn env<'a>(vars: &'a [(&str, &str)]) -> impl Fn(&str) -> Option<OsString> + 'a {
+        move |name| {
+            vars.iter()
+                .find(|(k, _)| *k == name)
+                .map(|(_, v)| OsString::from(v))
+        }
+    }
+
+    #[test]
+    fn settings_are_looked_for_everywhere_muse_might_read_them() {
+        let at = |vars: &[(&str, &str)], login: Option<&str>| {
+            let login = login.map_or(crate::LoginShellConfigHome::NotAsked, |d| {
+                crate::LoginShellConfigHome::Set(PathBuf::from(d))
+            });
+            settings_candidates_from(env(vars), &login)
+        };
+        let file = |base: &str| Path::new(base).join("muse").join("settings.json");
+        assert_eq!(
+            at(&[("XDG_CONFIG_HOME", "/x"), ("HOME", "/h"), ("USERPROFILE", "/u")], Some("/l")),
+            [file("/x"), file("/l"), file("/h/.config"), file("/u/.config")]
+        );
+        // The login shell's XDG_CONFIG_HOME, when the app has none of its own.
+        assert_eq!(at(&[("HOME", "/h")], Some("/l")), [file("/l"), file("/h/.config")]);
+        // Empty means unset; the same folder twice is looked at once.
+        assert_eq!(
+            at(&[("XDG_CONFIG_HOME", ""), ("HOME", "/h")], Some("/h/.config")),
+            [file("/h/.config")]
+        );
+        assert_eq!(at(&[("HOME", ""), ("USERPROFILE", "/u")], None), [file("/u/.config")]);
+        assert!(at(&[], None).is_empty(), "no home: nowhere to look");
+        // Asked, and the shell gave no answer: it may set one we can't see.
+        let home = env(&[("HOME", "/h")]);
+        assert!(settings_candidates_from(&home, &crate::LoginShellConfigHome::Unknown).is_empty());
+        assert_eq!(
+            settings_candidates_from(&home, &crate::LoginShellConfigHome::Unset),
+            [file("/h/.config")]
+        );
+    }
+
+    // The only test that sets it: what the app records from the login
+    // shell is where a real launch looks.
+    #[test]
+    fn a_launch_looks_in_the_login_shells_config_dir() {
+        let login = Path::new("/from-login-shell");
+        crate::set_login_shell_config_home(crate::LoginShellConfigHome::Set(login.to_path_buf()));
+        let candidates = settings_candidates();
+        crate::set_login_shell_config_home(crate::LoginShellConfigHome::NotAsked);
+        assert!(candidates.contains(&login.join("muse").join("settings.json")));
+    }
+
+    #[test]
+    fn hex_is_the_utf8_bytes_in_lowercase() {
+        assert_eq!(hex(""), "");
+        assert_eq!(hex("a'$(x)"), "612724287829");
+        assert_eq!(hex("é"), "c3a9");
     }
 }

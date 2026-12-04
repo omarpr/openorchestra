@@ -951,21 +951,23 @@ mod tests {
     }
 
     // Muse's hooks ride in one `-c hooks=<json>` argument holding both
-    // quote kinds (JSON's `"`, the hook command's `'`). It must reach the
-    // program byte for byte through the pane's shell.
+    // quote kinds (JSON's `"`, the quoted shim path's `'`). It must reach the
+    // program byte for byte through the pane's shell, and the hook command
+    // in it must give the shim back its path and the tab's values.
     #[cfg(unix)]
     #[test]
     fn a_muse_launch_reaches_muse_intact_through_the_shell() {
         use std::os::unix::fs::PermissionsExt;
         let dir = tempfile::tempdir().unwrap();
-        let state = dir.path().join("state");
+        let state = dir.path().join("it's state");
         let fake = dir.path().join("bin").join("muse");
         std::fs::create_dir_all(fake.parent().unwrap()).unwrap();
         std::fs::write(&fake, "#!/bin/sh\nfor a in \"$@\"; do printf '%s\\0' \"$a\"; done\n").unwrap();
         std::fs::set_permissions(&fake, std::fs::Permissions::from_mode(0o755)).unwrap();
         let rt = agent_runtime::MuseRuntime::new(&state);
         rt.materialize_shim().unwrap();
-        let worktree = dir.path().join("it's a tree");
+        let worktree = dir.path().join("it's a $(tree)");
+        let no_settings = dir.path().join("config/muse/settings.json");
         let cmd = rt.prepare_launch_with(
             AgentCommand {
                 program: fake,
@@ -977,7 +979,7 @@ mod tests {
                 ],
                 label: "muse".into(),
             },
-            None,
+            std::slice::from_ref(&no_settings),
         );
         assert_eq!(cmd.args[0], "-c");
         for shell in ["/bin/sh", "/bin/zsh"] {
@@ -997,21 +999,26 @@ mod tests {
                 serde_json::from_str(got[1].strip_prefix("hooks=").unwrap()).unwrap();
             let line = hooks["Stop"][0]["hooks"][0]["command"].as_str().unwrap();
             // The hook command itself is a shell line Muse runs: its words
-            // come back as the tab, worktree and session.
+            // come back as the shim's path and the hex-encoded tab,
+            // worktree and session.
             let words = std::process::Command::new("/bin/sh")
-                .args(["-c", &format!("printf '%s\\0' {}", line.split_once(" --tab ").unwrap().1)])
+                .args(["-c", &format!("printf '%s\\0' {}", line.strip_prefix("node ").unwrap())])
                 .output()
                 .unwrap()
                 .stdout;
             let words: Vec<&[u8]> = words.split(|b| *b == 0).filter(|a| !a.is_empty()).collect();
+            let hex = |s: &str| s.bytes().map(|b| format!("{b:02x}")).collect::<String>();
+            let (tab, wt, session) = (hex("12"), hex(&worktree.to_string_lossy()), hex("harness_wt_12"));
             assert_eq!(
                 words,
                 [
-                    b"12".as_slice(),
-                    b"--worktree",
-                    worktree.to_string_lossy().as_bytes(),
-                    b"--session",
-                    b"harness_wt_12"
+                    rt.shim_path().to_string_lossy().as_bytes(),
+                    b"--tab-hex",
+                    tab.as_bytes(),
+                    b"--worktree-hex",
+                    wt.as_bytes(),
+                    b"--session-hex",
+                    session.as_bytes(),
                 ]
             );
         }

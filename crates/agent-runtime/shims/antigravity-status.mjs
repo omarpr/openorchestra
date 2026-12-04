@@ -85,7 +85,9 @@ function argsOf(toolCall) {
 	const args = toolCall?.args;
 	if (typeof args === "string") {
 		try {
-			return JSON.parse(args);
+			// `"null"` parses too, to something with no fields to read.
+			const v = JSON.parse(args);
+			return v && typeof v === "object" ? v : {};
 		} catch {
 			return {};
 		}
@@ -103,7 +105,8 @@ export function toolFrom(payload) {
 	if (eventOf(payload) !== "pretooluse") return null;
 	const call = payload.toolCall;
 	if (typeof call?.name !== "string") return null;
-	const [name, field] = TOOLS[call.name] ?? [call.name, null];
+	// Own keys only: `constructor` and friends are on every plain object.
+	const [name, field] = Object.hasOwn(TOOLS, call.name) ? TOOLS[call.name] : [call.name, null];
 	const args = argsOf(call);
 	const input = {};
 	if (field) {
@@ -137,25 +140,31 @@ export function writeStatus(cwd, state, tool, sessionId) {
 // functions above without side effects.
 if (process.argv[1] && fs.existsSync(process.argv[1]) &&
 	import.meta.url === pathToFileURL(fs.realpathSync(process.argv[1])).href) {
-	// Only a tab openOrchestra launched reports: an `agy` session started
-	// elsewhere in this worktree runs the same hooks.
-	if (!process.env.HARNESS_AGENT_TAB_ID && !process.env.HARNESS_AGENT_WORKTREE &&
-		!process.env.HARNESS_REMOTE_SESSION) {
-		process.exit(0);
-	}
-	let payload = {};
 	try {
-		payload = JSON.parse(readStdin() || "{}");
+		// Only a tab openOrchestra launched reports: an `agy` session started
+		// elsewhere in this worktree runs the same hooks.
+		if (!process.env.HARNESS_AGENT_TAB_ID && !process.env.HARNESS_AGENT_WORKTREE &&
+			!process.env.HARNESS_REMOTE_SESSION) {
+			process.exit(0);
+		}
+		let payload = {};
+		try {
+			payload = JSON.parse(readStdin() || "{}");
+		} catch {
+			/* unparseable payload — still record that something happened */
+		}
+		// `null`, a list or a bare value says nothing more than no payload.
+		if (!payload || typeof payload !== "object" || Array.isArray(payload)) payload = {};
+		if (!isRoot(payload)) process.exit(0);
+		const state = classify(payload);
+		if (state) {
+			const cwd = typeof payload.cwd === "string" && payload.cwd
+				? payload.cwd
+				: process.env.HARNESS_AGENT_WORKTREE || process.cwd();
+			writeStatus(cwd, state, toolFrom(payload), payload.conversationId);
+		}
 	} catch {
-		/* unparseable payload — still record that something happened */
-	}
-	if (!isRoot(payload)) process.exit(0);
-	const state = classify(payload);
-	if (state) {
-		const cwd = typeof payload.cwd === "string" && payload.cwd
-			? payload.cwd
-			: process.env.HARNESS_AGENT_WORKTREE || process.cwd();
-		writeStatus(cwd, state, toolFrom(payload), payload.conversationId);
+		// Never fail loudly (see the top of this file).
 	}
 	process.exit(0);
 }

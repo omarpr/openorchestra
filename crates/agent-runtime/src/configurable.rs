@@ -6,7 +6,6 @@
 //! `.harness/status.json`. Any terminal agent that can invoke a command on
 //! lifecycle edges can participate.
 
-use std::fs;
 use std::io;
 use std::path::{Path, PathBuf};
 
@@ -152,18 +151,20 @@ impl ConfigurableRuntime {
     }
 
     fn install_claude_local(&self, worktree_root: &Path, shim: &Path) -> io::Result<()> {
-        let dir = worktree_root.join(".claude");
-        let path = dir.join("settings.local.json");
+        const SETTINGS: &str = ".claude/settings.local.json";
+        // A link in the checkout could lead the write out of it: no status
+        // pill rather than that.
+        if crate::checkout_path_is_unsafe(worktree_root, &[".claude"], &[SETTINGS]) {
+            return Ok(());
+        }
+        let path = worktree_root.join(SETTINGS);
 
-        let mut root: Value = fs::read_to_string(&path)
-            .ok()
-            .and_then(|text| serde_json::from_str(&text).ok())
-            .unwrap_or_else(|| json!({}));
+        let Some(mut root) = crate::read_checkout_settings(&path) else {
+            return Ok(());
+        };
 
         let ours = Self::claude_settings_for(shim);
         let hooks = root
-            .as_object_mut()
-            .expect("settings root is an object")
             .entry("hooks")
             .or_insert_with(|| json!({}));
 
@@ -183,10 +184,7 @@ impl ConfigurableRuntime {
             }
         }
 
-        fs::create_dir_all(&dir)?;
-        let tmp = dir.join(".settings.local.json.tmp");
-        fs::write(&tmp, serde_json::to_string_pretty(&root)?)?;
-        fs::rename(&tmp, &path)
+        crate::install_shim(&path, &serde_json::to_string_pretty(&root)?)
     }
 
     fn codex_home() -> PathBuf {

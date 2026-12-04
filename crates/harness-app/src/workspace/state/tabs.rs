@@ -588,7 +588,7 @@ impl HarnessWorkspace {
         }
         if was_agent {
             self.stop_agent(&crate::conductor::AgentTarget::new(&r.path, Some(id)));
-            let _ = std::fs::remove_file(agent_runtime::status_path(&r.path, Some(id)));
+            agent_runtime::remove_status_file(&r.path, Some(id));
             if !self.panes[&key]
                 .tabs
                 .iter()
@@ -698,7 +698,7 @@ impl HarnessWorkspace {
         if let (Some(agent), Some(path)) = (&agent, &path) {
             self.remote.forget_session(path, agent.as_str());
             self.stop_agent(&crate::conductor::AgentTarget::new(path, Some(tab_id)));
-            let _ = std::fs::remove_file(agent_runtime::status_path(path, Some(tab_id)));
+            agent_runtime::remove_status_file(path, Some(tab_id));
         }
         let Some(pane) = self.panes.get_mut(key) else {
             if let Some(w) = self.panes_state.worktrees.get_mut(key) {

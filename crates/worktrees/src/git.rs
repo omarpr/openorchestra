@@ -14,7 +14,9 @@ use std::path::{Path, PathBuf};
 use crate::runner::{CommandOutput, CommandRunner};
 
 /// Global options for background, read-only git queries (see `git_ro`).
-const READ_ONLY_HARDENING: &[&str] = &[
+/// Public because other crates' read-only git calls on a checkout run the
+/// same way: a repo's own config must not get to run its fsmonitor or hooks.
+pub const READ_ONLY_HARDENING: &[&str] = &[
     "--no-optional-locks",
     "-c",
     "core.fsmonitor=false",
