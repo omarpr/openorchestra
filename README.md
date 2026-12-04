@@ -10,7 +10,7 @@
   <a href="LICENSE"><img src="https://img.shields.io/badge/license-GPL--3.0--or--later-blue" alt="License GPL-3.0-or-later"></a>
 </p>
 
-<p align="center"><b>A native, local-only agentic development environment (ADE) for running Claude Code, Codex, OpenCode, pi, Kimi, Grok, Muse Code and Google Antigravity in parallel, with a software factory that turns a request into a reviewed draft pull request.</b></p>
+<p align="center"><b>A native, local-only agentic development environment (ADE) for running Claude Code, Codex, Google Antigravity, Grok, Kimi, Muse Code, OpenCode and pi in parallel, with a software factory that turns a request into a reviewed draft pull request.</b></p>
 
 <p align="center"><a href="https://omarpr.github.io/openorchestra/">Website</a> · <a href="https://github.com/omarpr/openorchestra/releases/latest">Download</a> · <a href="#openorchestra-vs-conductor-and-claude-squad">Compare</a></p>
 
@@ -18,7 +18,7 @@ openOrchestra is a native macOS app, with Windows in beta. Give its **software
 factory** a request and it takes it through spec, implementation, review by a
 second agent and a check of the change in your running app. You get back a
 draft pull request with screenshots and a merge-risk rating. You can also run
-Claude Code, Codex, OpenCode, pi, Kimi, Grok, Muse Code, Google Antigravity or a
+Claude Code, Codex, Google Antigravity, Grok, Kimi, Muse Code, OpenCode, pi or a
 custom CLI yourself in parallel Git worktrees, then review their
 changes in an embedded Zed editor. Everything runs on your machine: there's no
 openOrchestra account and no telemetry. The exceptions are opt-in: once you sign
@@ -90,8 +90,8 @@ worktrees and agents.
   Multi-repository tasks can run a specialist in each repo and a coordinator
   that delegates over a local A2A broker. Setup and teardown hooks can prepare
   or clean up worktrees.
-- **Agent and shell tabs.** Run OpenCode, Claude Code, Codex, pi, Kimi, Grok,
-  Muse Code, Google Antigravity, or a custom CLI. tmux keeps sessions running when you quit and lets you reattach
+- **Agent and shell tabs.** Run Claude Code, Codex, Google Antigravity, Grok, Kimi,
+  Muse Code, OpenCode, pi or a custom CLI. tmux keeps sessions running when you quit and lets you reattach
   when you reopen the app. The sidebar tracks agent activity, Git changes, pull
   requests, and CI. Native notifications take you back to agents that need input.
 - **Embedded Zed editor.** Open the editor with `⌘E`. Browse files, quick-open
@@ -100,8 +100,8 @@ worktrees and agents.
 - **Diff review.** Choose a comparison base, switch between unified and split
   diffs, mark files reviewed, and leave line comments. Copy comments into an
   agent prompt or save them as Markdown.
-- **Review Overview.** Generate a branch and working-tree review with Codex,
-  Claude Code, pi, or Grok. Follow the report’s links into the editor and open
+- **Review Overview.** Generate a branch and working-tree review with Claude
+  Code, Codex, Grok or pi. Follow the report’s links into the editor and open
   a follow-up chat with supported agents.
 - **Local development servers.** The Ports panel finds listening services,
   including Docker-published ports, and lets you open or copy their URLs.
