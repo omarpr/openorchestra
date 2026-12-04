@@ -588,6 +588,29 @@ pub(crate) fn row_at(linear_len: usize, i: usize) -> Row {
     }
 }
 
+/// What Enter in the ticket box does.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum TicketEnter {
+    /// A search or pick is under way: nothing, not even the form's submit.
+    Wait,
+    Pick(Row),
+    /// No row there: Enter does what it does elsewhere in the dialog.
+    Pass,
+}
+
+/// Enter in the ticket box, with `linear_len` and `github_len` rows listed
+/// and `highlight` on one. While `loading` the rows may be the previous
+/// query's (a search answers after its debounce), so none is picked.
+pub(crate) fn ticket_enter(loading: bool, linear_len: usize, github_len: usize, highlight: usize) -> TicketEnter {
+    if loading {
+        return TicketEnter::Wait;
+    }
+    match row_at(linear_len, highlight) {
+        Row::GitHub(i) if i >= github_len => TicketEnter::Pass,
+        row => TicketEnter::Pick(row),
+    }
+}
+
 /// The highlight after ↑ (`down` false) or ↓ among `len` results: it stops
 /// at either end.
 pub(crate) fn step_highlight(current: usize, len: usize, down: bool) -> usize {
@@ -838,16 +861,19 @@ impl super::HarnessWorkspace {
     }
 
     /// Enter in the ticket box: pick the highlighted row, Linear's or
-    /// GitHub's. `false` when there is none, so Enter does what it does
-    /// elsewhere in the dialog.
+    /// GitHub's, once no search or pick is under way ([`ticket_enter`]).
+    /// `false` when there is no row, so Enter does what it does elsewhere
+    /// in the dialog.
     pub(crate) fn ticket_pick_highlighted(&mut self, window: &mut gpui::Window, cx: &mut gpui::Context<Self>) -> bool {
-        match row_at(self.linear.results.len(), self.linear.highlight) {
-            Row::Linear(i) => {
+        let loading = self.linear.loading || self.github.loading;
+        match ticket_enter(loading, self.linear.results.len(), self.github.results.len(), self.linear.highlight) {
+            TicketEnter::Wait => {}
+            TicketEnter::Pick(Row::Linear(i)) => {
                 let identifier = self.linear.results[i].identifier.clone();
                 self.linear_pick(identifier, window, cx);
             }
-            Row::GitHub(i) if i < self.github.results.len() => self.github_pick(i, window, cx),
-            Row::GitHub(_) => return false,
+            TicketEnter::Pick(Row::GitHub(i)) => self.github_pick(i, window, cx),
+            TicketEnter::Pass => return false,
         }
         true
     }
@@ -1496,6 +1522,19 @@ mod tests {
         assert_eq!(row_at(2, 2), Row::GitHub(0));
         assert_eq!(row_at(2, 3), Row::GitHub(1));
         assert_eq!(row_at(0, 0), Row::GitHub(0));
+    }
+
+    #[test]
+    fn enter_waits_while_a_search_or_pick_is_under_way() {
+        // The rows are the previous query's until the search answers: Enter
+        // picks none of them, and doesn't submit the form either.
+        assert_eq!(ticket_enter(true, 2, 1, 0), TicketEnter::Wait);
+        assert_eq!(ticket_enter(true, 0, 0, 0), TicketEnter::Wait);
+        assert_eq!(ticket_enter(false, 2, 1, 1), TicketEnter::Pick(Row::Linear(1)));
+        assert_eq!(ticket_enter(false, 2, 1, 2), TicketEnter::Pick(Row::GitHub(0)));
+        // No row there: Enter does what it does elsewhere in the dialog.
+        assert_eq!(ticket_enter(false, 2, 1, 3), TicketEnter::Pass);
+        assert_eq!(ticket_enter(false, 0, 0, 0), TicketEnter::Pass);
     }
 
     #[test]
