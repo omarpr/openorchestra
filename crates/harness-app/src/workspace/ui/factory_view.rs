@@ -345,6 +345,78 @@ pub(super) fn pane_mut<'a>(
     }
 }
 
+/// The terminal a double-click on a stage's box goes to: tab `tab_id` in
+/// the pane set of task `task_id`'s member `worktree_id`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct StageTerminal {
+    pub task_id: String,
+    pub worktree_id: String,
+    pub tab_id: u64,
+}
+
+/// Why a double-clicked stage has no terminal to go to.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum StageTerminalMiss {
+    /// No attempt of the stage opened a tab yet.
+    NotStarted,
+    /// The app runs the stage itself: no agent ever gets a tab for it.
+    AppRun,
+    /// Its newest tab was closed (or its member is gone).
+    Closed,
+}
+
+impl StageTerminalMiss {
+    /// The note a double-click on `stage` shows instead.
+    pub(crate) fn note(self, stage: &str) -> String {
+        match self {
+            Self::NotStarted => format!("The {stage} stage hasn't started."),
+            Self::AppRun => format!("The {stage} stage is run by the app; it has no terminal."),
+            Self::Closed => format!("The {stage} stage's terminal is closed."),
+        }
+    }
+}
+
+/// Where a double-click on `stage`'s box in `run`'s graph goes: the tab of
+/// the stage's newest attempt that opened one, in pane set `member_key`
+/// (the member the run started on; `None` when it is gone). `tab_open`
+/// says whether a tab is still in a pane set. The newest tab decides: when
+/// it is closed, an older attempt's that is still open is not gone to. A
+/// stage with no tab that the app runs itself in `bp` (the run's workflow,
+/// when it reads) never gets one.
+pub(crate) fn stage_terminal(
+    run: &Run,
+    bp: Option<&Blueprint>,
+    stage: &str,
+    member_key: Option<&str>,
+    tab_open: impl Fn(&str, u64) -> bool,
+) -> Result<StageTerminal, StageTerminalMiss> {
+    let tab_id = run
+        .attempts
+        .iter()
+        .rev()
+        .filter(|a| a.stage == stage)
+        .find_map(|a| a.tab_id)
+        .ok_or_else(|| {
+            let app_run = bp.is_some_and(|bp| bp.stage(stage).is_some_and(|st| bp.is_foreman(st)));
+            if app_run {
+                StageTerminalMiss::AppRun
+            } else {
+                StageTerminalMiss::NotStarted
+            }
+        })?;
+    let key = member_key.ok_or(StageTerminalMiss::Closed)?;
+    let (task_id, worktree_id) =
+        a2a_broker::parse_task_member_pane_key(key).ok_or(StageTerminalMiss::Closed)?;
+    if !tab_open(key, tab_id) {
+        return Err(StageTerminalMiss::Closed);
+    }
+    Ok(StageTerminal {
+        task_id: task_id.to_string(),
+        worktree_id: worktree_id.to_string(),
+        tab_id,
+    })
+}
+
 /// The run-scoped part of the Factory page: one run's header, graph and
 /// stage record, with what was chosen and typed there. Held once by the
 /// page ([`FactoryView::pane`]) and once per task Factory tab.
@@ -1595,6 +1667,62 @@ impl HarnessWorkspace {
             pane.open_stage = Some(stage.to_string());
             pane.graph_reveal.set(true);
             self.sync_factory_tabs(key, cx);
+            cx.notify();
+        }
+    }
+
+    /// Double-click on `stage`'s box in run pane `key`'s graph: select the
+    /// member the run works in (leaving the Factory page) and bring the tab
+    /// of the stage's newest attempt to the front. When it has none, or it
+    /// was closed, a note says so and nothing else changes.
+    fn open_factory_stage_terminal(
+        &mut self,
+        key: &RunPaneKey,
+        stage: &str,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(e) = self
+            .run_pane(key)
+            .and_then(|p| p.chosen.as_deref())
+            .and_then(|id| board_entry(&self.factory_board, id))
+        else {
+            return;
+        };
+        let member_key = self.factory_run_member_key(&e.run.id, &e.task_id);
+        let bp = self.factory_entry_blueprint(e);
+        let found = stage_terminal(&e.run, bp, stage, member_key.as_deref(), |k, t| {
+            self.factory_tab_open(k, t)
+        });
+        // A stale member resolves to the home member or the coordinator, so
+        // the selection must land on exactly the run's member.
+        let found = found.and_then(|t| {
+            let sel = Selection::Task {
+                task_id: t.task_id.clone(),
+                member_id: Some(t.worktree_id.clone()),
+            };
+            self.resolve_selection(&sel)
+                .filter(|r| Some(&r.key) == member_key.as_ref())
+                .map(|_| (sel, t.tab_id))
+                .ok_or(StageTerminalMiss::Closed)
+        });
+        let (sel, tab_id) = match found {
+            Ok(found) => found,
+            Err(miss) => {
+                self.set_note(miss.note(stage));
+                cx.notify();
+                return;
+            }
+        };
+        self.select(sel, window, cx);
+        let shown = self
+            .resolve()
+            .and_then(|r| self.panes.get(&r.key))
+            .is_some_and(|p| p.tabs.iter().any(|t| t.id == tab_id));
+        if shown {
+            self.activate_tab(tab_id, window, cx);
+        } else {
+            self.set_note(StageTerminalMiss::Closed.note(stage));
             cx.notify();
         }
     }
@@ -2939,7 +3067,12 @@ impl HarnessWorkspace {
                 Some(kind) => format!("{stage} stage, {}", agent_display(kind)),
                 None => format!("{stage} stage"),
             };
-            let about = stage_about(bp, stage);
+            // An agent stage's tooltip also says a double-click goes to its
+            // terminal.
+            let about = stage_about(bp, stage).map(|text| match &kind {
+                Some(_) => format!("{text}\nDouble-click to open its terminal."),
+                None => text,
+            });
             let breathing = mark == StageMark::Current(CurrentTone::Running);
             let breath = border_breath_opacity(self.anim_secs());
             let edge = if breathing { tint(hx.accent, breath) } else { edge };
@@ -2982,7 +3115,13 @@ impl HarnessWorkspace {
                     }])
                 })
                 .when_some(about, |d, text| d.tooltip(tip(text)))
-                .on_click(cx.listener(move |ws, _, _, cx| ws.open_factory_stage(&click_key, &click, cx)))
+                .on_click(cx.listener(move |ws, ev: &gpui::ClickEvent, window, cx| {
+                    if ev.click_count() >= 2 {
+                        ws.open_factory_stage_terminal(&click_key, &click, window, cx);
+                    } else {
+                        ws.open_factory_stage(&click_key, &click, cx);
+                    }
+                }))
         });
         // `PIPELINE · 4 OF 5`, and the toggle for the skip routes the run
         // did not take.
@@ -3695,5 +3834,129 @@ mod tests {
         drafts.put("a", draft(&run, "from the page"));
         drafts.put("a", draft(&run, ""));
         assert_eq!(drafts.take(&run).map(|d| d.feedback), Some("from the page".into()));
+    }
+
+    /// A run of task `t` with attempts of `(stage, tab)`, oldest first.
+    fn with_tabs(attempts: &[(&str, Option<u64>)]) -> Run {
+        use crate::workspace::factory_board::tests::{attempt, run};
+        let mut r = run("a", "1", RunState::Completed);
+        r.attempts = attempts
+            .iter()
+            .map(|(stage, tab)| {
+                let mut a = attempt(stage, "1", None);
+                a.tab_id = *tab;
+                a
+            })
+            .collect();
+        r
+    }
+
+    const MEMBER: &str = "task:t:member:w1";
+
+    #[test]
+    fn a_stage_double_click_goes_to_its_newest_attempts_tab() {
+        let run = with_tabs(&[("spec", Some(1)), ("implement", Some(2)), ("spec", Some(3))]);
+        let found = stage_terminal(&run, None, "spec", Some(MEMBER), |_, _| true);
+        assert_eq!(
+            found,
+            Ok(StageTerminal {
+                task_id: "t".into(),
+                worktree_id: "w1".into(),
+                tab_id: 3,
+            })
+        );
+        // The pane set asked about is the run's member's.
+        let asked = std::cell::RefCell::new(Vec::new());
+        let _ = stage_terminal(&run, None, "implement", Some(MEMBER), |key, tab| {
+            asked.borrow_mut().push((key.to_string(), tab));
+            true
+        });
+        assert_eq!(asked.into_inner(), vec![(MEMBER.to_string(), 2)]);
+    }
+
+    #[test]
+    fn a_stage_with_no_attempt_has_not_started() {
+        let run = with_tabs(&[("spec", Some(1))]);
+        assert_eq!(
+            stage_terminal(&run, None, "implement", Some(MEMBER), |_, _| true),
+            Err(StageTerminalMiss::NotStarted)
+        );
+        assert_eq!(
+            StageTerminalMiss::NotStarted.note("implement"),
+            "The implement stage hasn't started."
+        );
+    }
+
+    #[test]
+    fn attempts_without_a_tab_are_skipped() {
+        // The newest attempt never got its tab: the one before it did.
+        let run = with_tabs(&[("spec", Some(4)), ("spec", None)]);
+        assert_eq!(
+            stage_terminal(&run, None, "spec", Some(MEMBER), |_, _| true).map(|t| t.tab_id),
+            Ok(4)
+        );
+        // No attempt of it has one: it has not started, as far as a
+        // terminal goes.
+        let run = with_tabs(&[("spec", None)]);
+        assert_eq!(
+            stage_terminal(&run, None, "spec", Some(MEMBER), |_, _| true),
+            Err(StageTerminalMiss::NotStarted)
+        );
+    }
+
+    #[test]
+    fn a_tab_gone_from_the_pane_is_closed() {
+        // The newest attempt's tab is closed: an older one's still open is
+        // not gone to instead.
+        let run = with_tabs(&[("spec", Some(1)), ("spec", Some(2))]);
+        assert_eq!(
+            stage_terminal(&run, None, "spec", Some(MEMBER), |_, tab| tab == 1),
+            Err(StageTerminalMiss::Closed)
+        );
+        assert_eq!(
+            StageTerminalMiss::Closed.note("spec"),
+            "The spec stage's terminal is closed."
+        );
+        // The member is gone, or its key is not a member's.
+        assert_eq!(
+            stage_terminal(&run, None, "spec", None, |_, _| true),
+            Err(StageTerminalMiss::Closed)
+        );
+        assert_eq!(
+            stage_terminal(&run, None, "spec", Some("main:repo"), |_, _| true),
+            Err(StageTerminalMiss::Closed)
+        );
+    }
+
+    #[test]
+    fn a_stage_the_app_runs_has_no_terminal() {
+        let bp = Blueprint::builtin();
+        assert!(bp.stage("handoff").is_some_and(|st| bp.is_foreman(st)));
+        // It ran, but no agent ever got a tab for it.
+        let run = with_tabs(&[("spec", Some(1)), ("handoff", None)]);
+        assert_eq!(
+            stage_terminal(&run, Some(&bp), "handoff", Some(MEMBER), |_, _| true),
+            Err(StageTerminalMiss::AppRun)
+        );
+        // Nor before it ran.
+        let run = with_tabs(&[("spec", Some(1))]);
+        assert_eq!(
+            stage_terminal(&run, Some(&bp), "handoff", Some(MEMBER), |_, _| true),
+            Err(StageTerminalMiss::AppRun)
+        );
+        assert_eq!(
+            StageTerminalMiss::AppRun.note("handoff"),
+            "The handoff stage is run by the app; it has no terminal."
+        );
+        // An agent stage of the same workflow still goes to its tab, or has
+        // not started.
+        assert_eq!(
+            stage_terminal(&run, Some(&bp), "spec", Some(MEMBER), |_, _| true).map(|t| t.tab_id),
+            Ok(1)
+        );
+        assert_eq!(
+            stage_terminal(&run, Some(&bp), "implement", Some(MEMBER), |_, _| true),
+            Err(StageTerminalMiss::NotStarted)
+        );
     }
 }

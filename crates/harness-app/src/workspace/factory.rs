@@ -7696,6 +7696,17 @@ impl HarnessWorkspace {
         member_for_key(&task.members, &live.member_key)
     }
 
+    /// The pane key of the member run `run_id` (of task `task_id`) started
+    /// on: a live run's own, else the task's first member's, as a load
+    /// adopts it. `None` when the task or its members are gone.
+    pub(crate) fn factory_run_member_key(&self, run_id: &str, task_id: &str) -> Option<String> {
+        if let Some(live) = self.factory.runs.get(run_id) {
+            return Some(live.member_key.clone());
+        }
+        let member = self.task_store.get(task_id)?.members.first()?;
+        Some(a2a_broker::task_member_pane_key(task_id, &member.worktree_id))
+    }
+
     /// The repository root of the member `run_id` started on.
     /// Whether `run_id`'s own git jobs run [`DeadlineRunner::hardened`]:
     /// those of an `unattended` workflow's run, which nobody watches.
