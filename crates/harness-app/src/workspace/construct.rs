@@ -285,6 +285,8 @@ impl HarnessWorkspace {
             _poller: Some(poller),
             pr_watcher: Some(pr_watcher),
             pr_watch: HashMap::new(),
+            pr_news_card: None,
+            pr_news_sending: Default::default(),
             status_source,
             diff_watch,
             git_watch,

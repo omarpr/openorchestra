@@ -1211,6 +1211,8 @@ impl HarnessWorkspace {
             .map(IntoElement::into_any_element),
         );
         out.extend(pr.map(|pr| pr_badge(hx, pr).into_any_element()));
+        // What is new on the PR: reviews, failed CI, a conflict.
+        out.extend(self.pr_news_chip(hx, &task.id, &m.worktree_id, cx));
         // The factory rated the PR's change high: said beside it.
         out.extend(
             pr.and_then(|pr| self.factory_tile_risk(&task.id, pr.number))

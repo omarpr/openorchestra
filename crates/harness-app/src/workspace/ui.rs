@@ -20,6 +20,7 @@ pub(crate) mod factory_view;
 mod new_task;
 pub(crate) mod ports_panel;
 mod preflight;
+mod pr_news;
 mod project_search;
 mod review_overview;
 mod settings;

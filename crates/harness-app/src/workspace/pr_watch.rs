@@ -198,7 +198,6 @@ pub(crate) fn news_label(news: &PrNews) -> Option<String> {
 }
 
 /// The file the agent is pointed at.
-#[allow(dead_code)] // sent by a later task
 pub(crate) fn feedback_markdown(
     news: &PrNews,
     ci_text: Option<&str>,
@@ -255,7 +254,6 @@ pub(crate) fn feedback_markdown(
 }
 
 /// The one line typed into the agent's terminal.
-#[allow(dead_code)] // sent by a later task
 pub(crate) fn feedback_line(news: &PrNews, path: &Path) -> String {
     let what = news_label(news)
         .unwrap_or_default()

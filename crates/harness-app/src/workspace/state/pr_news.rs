@@ -3,7 +3,8 @@
 
 use super::*;
 use crate::workspace::pr_watch::{self as watch, MemberWatch, PrNews};
-use forge::{PrState, WatchReport, WatchTarget};
+use forge::{Forge, PrState, WatchReport, WatchTarget};
+use futures::future::Either;
 
 /// The PRs to watch: those of the members of the tasks given (the active
 /// ones) whose PR is open or draft and has a URL, minus members `owned`
@@ -64,6 +65,86 @@ fn fold_report(
     }
 }
 
+/// Why **Send to agent** is off: the member has no agent to hand its news to.
+pub(crate) const NO_AGENT: &str = "No agent is running in this task";
+
+/// Why **Send to agent** is off: an active factory run owns the member, and
+/// its stages' agents are not to be typed into.
+pub(crate) const FACTORY_RUNNING: &str = "The factory is running this task";
+
+/// Why **Send to agent** is off: without tmux there is no session to type
+/// into and no way to confirm a line arrived.
+pub(crate) const NEEDS_TMUX: &str = "Sending to an agent needs tmux";
+
+/// The tab Send types into, under the member's worktree `root` (`None`: not
+/// a member of the task): the active tab when it runs an agent, else the
+/// newest agent tab (the highest id; a pane keeps no order of use). `tabs`
+/// are the pane's `(tab id, runs an agent)`. Nothing while an active factory
+/// run owns the member (`factory_owned`, checked first), without tmux
+/// (`has_tmux`), when the member's agent is known to have exited
+/// (`agent_missing`), or when no tab runs one.
+fn send_target_from(
+    factory_owned: bool,
+    has_tmux: bool,
+    root: Option<PathBuf>,
+    agent_missing: bool,
+    tabs: &[(u64, bool)],
+    active: Option<u64>,
+) -> Result<(PathBuf, u64), &'static str> {
+    if factory_owned {
+        return Err(FACTORY_RUNNING);
+    }
+    if !has_tmux {
+        return Err(NEEDS_TMUX);
+    }
+    let root = root.ok_or(NO_AGENT)?;
+    if agent_missing {
+        return Err(NO_AGENT);
+    }
+    let is_agent = |id: u64| tabs.iter().any(|&(t, agent)| t == id && agent);
+    let tab = active
+        .filter(|&id| is_agent(id))
+        .or_else(|| tabs.iter().filter(|(_, agent)| *agent).map(|(id, _)| *id).max())
+        .ok_or(NO_AGENT)?;
+    Ok((root, tab))
+}
+
+/// The file Send writes a member's news to, for its agent to read.
+pub(crate) fn pr_feedback_path(data_dir: &Path, slug: &str, worktree_id: &str) -> PathBuf {
+    let name = worktree_id.replace(['/', '\\'], "-");
+    data_dir
+        .join("tasks")
+        .join(slug)
+        .join(format!("pr-feedback-{name}.md"))
+}
+
+/// What stays pending once `sent` reached the agent: only what arrived
+/// while it was being sent.
+fn unsent(pending: &PrNews, sent: &PrNews) -> PrNews {
+    let comments: Vec<_> = pending
+        .comments
+        .iter()
+        .filter(|c| !sent.comments.contains(c))
+        .cloned()
+        .collect();
+    let (ci_failed_head, ci_failed) = if pending.ci_failed_head == sent.ci_failed_head {
+        (None, Vec::new())
+    } else {
+        (pending.ci_failed_head.clone(), pending.ci_failed.clone())
+    };
+    PrNews {
+        pr_url: pending.pr_url.clone(),
+        unread: pending.unread && !sent.unread && !comments.is_empty(),
+        comments,
+        ci_failed_head,
+        ci_failed,
+        conflict_base: pending
+            .conflict_base
+            .clone()
+            .filter(|_| pending.conflict_base != sent.conflict_base),
+    }
+}
+
 /// Write a slug's states off the UI thread; the generation is taken here,
 /// so an older snapshot cannot overwrite a newer one.
 fn queue_save(
@@ -113,6 +194,17 @@ impl HarnessWorkspace {
         for (slug, snapshot) in changed {
             queue_save(watch::pr_watch_path(&self.data_dir, &slug), snapshot, cx);
         }
+        self.close_stale_pr_news_card();
+    }
+
+    /// The open card's news is gone (merged, closed, cleared): close it, so
+    /// it does not pop open again with the next news.
+    fn close_stale_pr_news_card(&mut self) {
+        if let Some((task_id, worktree_id)) = &self.pr_news_card
+            && self.pr_news(task_id, worktree_id).is_none()
+        {
+            self.pr_news_card = None;
+        }
     }
 
     /// The PRs the watcher should look at now.
@@ -158,6 +250,7 @@ impl HarnessWorkspace {
         }
         let snapshot = members.clone();
         queue_save(path, snapshot, cx);
+        self.close_stale_pr_news_card();
         if let Some(label) = watch::news_label(&added) {
             let task = self.task_store.get(&slug);
             let name = task.map_or(slug.clone(), |t| t.name.clone());
@@ -176,15 +269,12 @@ impl HarnessWorkspace {
         cx.notify();
     }
 
-    // Read by the chip (a later task).
-    #[allow(dead_code)]
     /// What is pending on a member's PR, when there is something.
     pub(crate) fn pr_news(&self, slug: &str, worktree_id: &str) -> Option<&PrNews> {
         let news = &self.pr_watch.get(slug)?.get(worktree_id)?.pending;
         (!news.is_empty()).then_some(news)
     }
 
-    #[allow(dead_code)]
     /// The user dismissed the chip: what it showed is seen for good.
     pub(crate) fn dismiss_pr_news(&mut self, slug: &str, worktree_id: &str, cx: &mut Context<Self>) {
         let Some(members) = self.pr_watch.get_mut(slug) else {
@@ -198,9 +288,223 @@ impl HarnessWorkspace {
         let snapshot = members.clone();
         let path = watch::pr_watch_path(&self.data_dir, slug);
         queue_save(path, snapshot, cx);
+        if self.pr_news_card.as_ref().is_some_and(|(_, w)| w == worktree_id) {
+            self.pr_news_card = None;
+        }
+        cx.notify();
+    }
+
+    /// The member's worktree and the agent tab Send would type into, or why
+    /// there is none.
+    pub(crate) fn send_target(
+        &self,
+        task_id: &str,
+        worktree_id: &str,
+    ) -> Result<(PathBuf, u64), &'static str> {
+        let root = self
+            .task_store
+            .get(task_id)
+            .and_then(|t| t.members.iter().find(|m| m.worktree_id == worktree_id))
+            .map(|m| m.path.clone());
+        let key = a2a_broker::task_member_pane_key(task_id, worktree_id);
+        let (tabs, active): (Vec<(u64, bool)>, Option<u64>) =
+            if let Some(pane) = self.panes.get(&key) {
+                let tabs = pane.tabs.iter().map(|t| (t.id, t.agent.is_some())).collect();
+                (tabs, Some(pane.active))
+            } else if self.has_tmux {
+                // An evicted pane's tmux tabs live on: its record lists them.
+                self.panes_state
+                    .worktrees
+                    .get(&key)
+                    .map(|w| {
+                        let tabs = w
+                            .tabs
+                            .iter()
+                            .map(|t| {
+                                let agent =
+                                    matches!(t.kind, crate::panes_state::TabRecordKind::Agent(_));
+                                (t.id, agent)
+                            })
+                            .collect();
+                        (tabs, w.active)
+                    })
+                    .unwrap_or_default()
+            } else {
+                (Vec::new(), None)
+            };
+        // The same notion of "owned" that keeps the watcher off the member.
+        let factory_owned = root
+            .as_deref()
+            .is_some_and(|path| self.factory_run_owns_member(task_id, path));
+        send_target_from(
+            factory_owned,
+            self.has_tmux,
+            root,
+            self.agent_missing(task_id, Some(worktree_id)),
+            &tabs,
+            active,
+        )
+    }
+
+    /// Whether Send is handing this member's news to its agent right now.
+    pub(crate) fn pr_news_sending(&self, task_id: &str, worktree_id: &str) -> bool {
+        self.pr_news_sending
+            .contains(&format!("{task_id}/{worktree_id}"))
+    }
+
+    /// **Send to agent**: write the member's news (with the failed CI
+    /// logs' tails, when CI failed) to a file and type one line pointing at
+    /// it into the member's agent, only if that agent is running. Only a
+    /// send that went through marks the news seen; a failed one leaves it
+    /// pending and says why.
+    pub(crate) fn send_pr_news(
+        &mut self,
+        task_id: &str,
+        worktree_id: &str,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self.pr_news_sending(task_id, worktree_id) {
+            return;
+        }
+        let Some(slug) = self.task_store.get(task_id).map(|t| t.slug.clone()) else {
+            return;
+        };
+        let Some(news) = self.pr_news(&slug, worktree_id).cloned() else {
+            return;
+        };
+        let (root, tab_id) = match self.send_target(task_id, worktree_id) {
+            Ok(target) => target,
+            Err(why) => {
+                self.set_error_note(why.to_string());
+                cx.notify();
+                return;
+            }
+        };
+        let key = a2a_broker::task_member_pane_key(task_id, worktree_id);
+        let session = crate::tmux::session_name(&key, tab_id);
+        let repo_dir = self
+            .manager
+            .registry
+            .get(worktree_id)
+            .map(|w| w.repo_root.clone())
+            .unwrap_or_else(|| root.clone());
+        let file = pr_feedback_path(&self.data_dir, &slug, worktree_id);
+        let sending = format!("{task_id}/{worktree_id}");
+        self.pr_news_sending.insert(sending.clone());
+        cx.notify();
+        let worktree_id = worktree_id.to_string();
+        cx.spawn_in(window, async move |view, cx| {
+            let ci_text = if news.ci_failed_head.is_some() && !news.ci_failed.is_empty() {
+                let checks: Vec<forge::CheckDetail> = news
+                    .ci_failed
+                    .iter()
+                    .map(|f| forge::CheckDetail {
+                        name: f.name.clone(),
+                        status: forge::CheckStatus::Fail,
+                        url: f.url.clone(),
+                    })
+                    .collect();
+                let logs = cx.background_spawn(async move {
+                    let gh = forge::GhCli::new();
+                    crate::workspace::factory_ci::ci_failures_text(&checks, |id| {
+                        gh.failed_log(&repo_dir, id)
+                    })
+                });
+                let timer = cx
+                    .background_executor()
+                    .timer(crate::workspace::factory_ci::CI_LOGS_TIMEOUT);
+                // Out of time: the file lists the failed checks' links.
+                match futures::future::select(logs, timer).await {
+                    Either::Left((text, _)) => Some(
+                        text.strip_prefix("# CI failures\n")
+                            .unwrap_or(&text)
+                            .trim_start()
+                            .to_string(),
+                    ),
+                    Either::Right(_) => None,
+                }
+            } else {
+                None
+            };
+            let markdown = watch::feedback_markdown(&news, ci_text.as_deref(), 10);
+            let line = watch::feedback_line(&news, &file);
+            let at = file.clone();
+            let written = cx
+                .background_spawn(async move {
+                    if let Some(dir) = at.parent() {
+                        std::fs::create_dir_all(dir)?;
+                    }
+                    std::fs::write(&at, markdown)
+                })
+                .await;
+            let result = match written {
+                // Never point the agent at a file that is not there.
+                Err(e) => Err(format!("Could not write {}: {e}", file.display())),
+                // Only tmux gets here (`send_target`): typed only into an
+                // agent it says is running, and sent only once it took the
+                // keys.
+                Ok(()) => {
+                    let target = crate::conductor::AgentTarget::new(&root, Some(tab_id));
+                    cx.background_spawn(async move {
+                        match super::tmux_agent_alive(&target, &key) {
+                            Some(true) if crate::tmux::send_keys(&session, &line) => Ok(()),
+                            Some(true) => Err(SEND_FAILED.to_string()),
+                            _ => Err(NOT_RUNNING.to_string()),
+                        }
+                    })
+                    .await
+                }
+            };
+            let _ = view.update(cx, |ws, cx| {
+                ws.pr_news_sent(&sending, &slug, &worktree_id, &news, result, cx)
+            });
+        })
+        .detach();
+    }
+
+    /// Send's answer. Sent: what was sent is seen for good, and what came
+    /// in meanwhile stays. Not sent: the news stays pending and the note
+    /// says why.
+    fn pr_news_sent(
+        &mut self,
+        sending: &str,
+        slug: &str,
+        worktree_id: &str,
+        sent: &PrNews,
+        result: Result<(), String>,
+        cx: &mut Context<Self>,
+    ) {
+        self.pr_news_sending.remove(sending);
+        match result {
+            Err(why) => self.set_error_note(why),
+            Ok(()) => {
+                if let Some(members) = self.pr_watch.get_mut(slug)
+                    && let Some(state) = members.get(worktree_id)
+                {
+                    let next = MemberWatch {
+                        pending: unsent(&state.pending, sent),
+                        ..watch::dismissed(state)
+                    };
+                    let left = !next.pending.is_empty();
+                    members.insert(worktree_id.to_string(), next);
+                    let snapshot = members.clone();
+                    queue_save(watch::pr_watch_path(&self.data_dir, slug), snapshot, cx);
+                    if !left && self.pr_news_card.as_ref().is_some_and(|(_, w)| w == worktree_id) {
+                        self.pr_news_card = None;
+                    }
+                }
+                self.set_note("Sent the pull request's news to the agent".to_string());
+            }
+        }
         cx.notify();
     }
 }
+
+/// Send found the agent running but its keys were not taken.
+const SEND_FAILED: &str = "Could not type into the agent: nothing was sent";
+/// Send found no running agent to type into.
+const NOT_RUNNING: &str = "The agent is not running: nothing was sent";
 
 #[cfg(test)]
 mod tests {
@@ -291,6 +595,145 @@ mod tests {
         );
         assert!(added.is_empty());
         assert_eq!(members, before);
+    }
+
+    #[test]
+    fn send_target_prefers_active_agent_tab() {
+        let root = PathBuf::from("/w/a");
+        let tabs = [(1, true), (2, false), (5, true)];
+        // The active tab runs an agent: it is the one, though 5 is newer.
+        assert_eq!(
+            send_target_from(false, true, Some(root.clone()), false, &tabs, Some(1)),
+            Ok((root.clone(), 1))
+        );
+        // The active tab is a shell: the newest agent tab.
+        assert_eq!(
+            send_target_from(false, true, Some(root.clone()), false, &tabs, Some(2)),
+            Ok((root.clone(), 5))
+        );
+        assert_eq!(
+            send_target_from(false, true, Some(root.clone()), false, &tabs, None),
+            Ok((root, 5))
+        );
+    }
+
+    #[test]
+    fn send_target_none_without_agent() {
+        let root = PathBuf::from("/w/a");
+        let none = Err("No agent is running in this task");
+        assert_eq!(NO_AGENT, "No agent is running in this task");
+        // Only shells.
+        assert_eq!(
+            send_target_from(false, true, Some(root.clone()), false, &[(1, false), (2, false)], Some(1)),
+            none
+        );
+        // No pane at all.
+        assert_eq!(send_target_from(false, true, Some(root.clone()), false, &[], None), none);
+        // An agent tab whose agent is known to have exited.
+        assert_eq!(
+            send_target_from(false, true, Some(root), true, &[(1, true)], Some(1)),
+            none
+        );
+        // Not a member of the task.
+        assert_eq!(send_target_from(false, true, None, false, &[(1, true)], Some(1)), none);
+    }
+
+    #[test]
+    fn send_target_off_while_factory_runs() {
+        let root = PathBuf::from("/w/a");
+        assert_eq!(FACTORY_RUNNING, "The factory is running this task");
+        // A live agent tab does not matter: the factory's run owns it.
+        assert_eq!(
+            send_target_from(true, true, Some(root.clone()), false, &[(1, true)], Some(1)),
+            Err("The factory is running this task")
+        );
+        // Checked first, before the other reasons.
+        assert_eq!(
+            send_target_from(true, false, None, true, &[], None),
+            Err(FACTORY_RUNNING)
+        );
+        assert_eq!(
+            send_target_from(false, true, Some(root.clone()), false, &[(1, true)], Some(1)),
+            Ok((root, 1))
+        );
+    }
+
+    #[test]
+    fn send_target_off_without_tmux() {
+        let root = PathBuf::from("/w/a");
+        assert_eq!(NEEDS_TMUX, "Sending to an agent needs tmux");
+        // A live agent tab does not matter: nothing could confirm the send.
+        assert_eq!(
+            send_target_from(false, false, Some(root.clone()), false, &[(1, true)], Some(1)),
+            Err("Sending to an agent needs tmux")
+        );
+        // Right after the factory rule, before the agent's own reasons.
+        assert_eq!(
+            send_target_from(false, false, None, true, &[], None),
+            Err(NEEDS_TMUX)
+        );
+        assert_eq!(
+            send_target_from(true, false, Some(root), false, &[(1, true)], Some(1)),
+            Err(FACTORY_RUNNING)
+        );
+    }
+
+    #[test]
+    fn pr_feedback_path_is_per_member_and_safe() {
+        let p = pr_feedback_path(Path::new("/data"), "fix-login", "org/repo-1");
+        assert_eq!(
+            p,
+            PathBuf::from("/data/tasks/fix-login/pr-feedback-org-repo-1.md")
+        );
+        assert_eq!(
+            pr_feedback_path(Path::new("/data"), "t", "wt-1"),
+            PathBuf::from("/data/tasks/t/pr-feedback-wt-1.md")
+        );
+    }
+
+    fn news_comment(author: &str) -> watch::NewsComment {
+        watch::NewsComment {
+            author: author.into(),
+            body: format!("from {author}"),
+            path: Some("a.rs".into()),
+            line: Some(1),
+            url: None,
+        }
+    }
+
+    #[test]
+    fn unsent_keeps_what_arrived_during_the_send() {
+        let sent = PrNews {
+            pr_url: "u".into(),
+            comments: vec![news_comment("bob")],
+            unread: true,
+            ci_failed_head: Some("h1".into()),
+            ci_failed: vec![watch::FailedCheck {
+                name: "ci".into(),
+                url: None,
+            }],
+            conflict_base: None,
+        };
+        // Nothing new: all of it was sent.
+        assert!(unsent(&sent, &sent).is_empty());
+        // A comment and a conflict came in while the logs were fetched.
+        let mut now = sent.clone();
+        now.comments.push(news_comment("ann"));
+        now.conflict_base = Some("main".into());
+        let left = unsent(&now, &sent);
+        assert_eq!(left.comments, vec![news_comment("ann")]);
+        assert!(!left.unread);
+        assert_eq!(left.ci_failed_head, None);
+        assert!(left.ci_failed.is_empty());
+        assert_eq!(left.conflict_base.as_deref(), Some("main"));
+        assert_eq!(left.pr_url, "u");
+        // CI went red again on a new head: that is new.
+        let mut now = sent.clone();
+        now.ci_failed_head = Some("h2".into());
+        let left = unsent(&now, &sent);
+        assert_eq!(left.ci_failed_head.as_deref(), Some("h2"));
+        assert_eq!(left.ci_failed.len(), 1);
+        assert!(left.comments.is_empty());
     }
 
     #[test]

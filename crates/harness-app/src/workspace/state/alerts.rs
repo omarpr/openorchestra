@@ -496,8 +496,20 @@ impl HarnessWorkspace {
                 None => Selection::Worktree(target.to_string()),
             }
         };
+        // A member whose PR has news gets its card opened too.
+        let card = match &sel {
+            Selection::Task {
+                task_id,
+                member_id: Some(member),
+            } if self.pr_news(task_id, member).is_some() => Some((task_id.clone(), member.clone())),
+            _ => None,
+        };
         self.select(sel, window, cx);
         self.focus_agent_tab(agent, tab_id, window, cx);
+        if card.is_some() {
+            self.pr_news_card = card;
+            cx.notify();
+        }
     }
 
     /// Make an agent tab active in the selected worktree's pane: the one

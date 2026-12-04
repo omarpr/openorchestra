@@ -1029,6 +1029,12 @@ pub struct HarnessWorkspace {
     /// What the watcher remembers, by task slug then member worktree id. A
     /// slug is present once its file on disk was read.
     pr_watch: HashMap<String, HashMap<String, pr_watch::MemberWatch>>,
+    /// The PR news card open in the sidebar, under its chip: `(task id,
+    /// member worktree id)`.
+    pr_news_card: Option<(String, String)>,
+    /// Members (`task id/worktree id`) whose news Send is handing to their
+    /// agent: the button waits, so a second press cannot type it twice.
+    pr_news_sending: std::collections::HashSet<String>,
     /// One watcher for every StatusFile-signalled worktree (pi, Claude Code).
     status_source: Option<StatusFileSource>,
     /// Watches the selected root's files so the diff panel keeps up with an
