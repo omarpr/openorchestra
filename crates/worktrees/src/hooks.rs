@@ -172,6 +172,14 @@ pub fn local_hooks_path(data_dir: &Path, repo: &str) -> PathBuf {
     data_dir.join("hooks").join(format!("{repo}.toml"))
 }
 
+/// Whether the project has a hooks file of its own
+/// (`<data_dir>/hooks/<repo>.toml`). Any entry there counts, a dangling
+/// symlink included, so the repo's old scripts never come back into use
+/// because of one; loading it then fails, saying why.
+pub fn has_home_hooks(data_dir: &Path, repo: &str) -> bool {
+    fs::symlink_metadata(local_hooks_path(data_dir, repo)).is_ok()
+}
+
 /// Directory holding a project's scripts: `<data_dir>/hooks/<repo>/`.
 pub fn local_hooks_base(data_dir: &Path, repo: &str) -> PathBuf {
     data_dir.join("hooks").join(repo)
@@ -366,10 +374,10 @@ pub fn ensure_hook_script(
 /// Stop running any hooks for a project: its scripts go and its hooks file
 /// is left with both lists empty. The file stays (rather than being deleted)
 /// so scripts an older version left in the repo never come back into use.
-/// What a move kept for reference (`from-repo/`, and the marker that makes a
-/// second move a no-op) stays too. Does not touch the repo checkout.
+/// What a move kept for reference (`from-repo/`, `from-repo-2/`…, and the
+/// marker that makes a second move a no-op) stays too. Does not touch the repo checkout.
 pub fn clear_hooks(data_dir: &Path, repo: &str) -> Result<(), HooksError> {
-    use crate::hooks_move::{FROM_REPO_DIR, MOVED_MARKER};
+    use crate::hooks_move::{is_reference_dir, MOVED_MARKER};
     let base = local_hooks_base(data_dir, repo);
     // A symlink is removed as a link, never followed.
     match fs::symlink_metadata(&base) {
@@ -377,7 +385,7 @@ pub fn clear_hooks(data_dir: &Path, repo: &str) -> Result<(), HooksError> {
             for entry in fs::read_dir(&base)? {
                 let entry = entry?;
                 let name = entry.file_name();
-                if name == FROM_REPO_DIR || name == MOVED_MARKER {
+                if name == MOVED_MARKER || name.to_str().is_some_and(is_reference_dir) {
                     continue;
                 }
                 let path = entry.path();
@@ -415,25 +423,24 @@ impl HooksConfig {
     /// `<data_dir>/hooks/<repo>/`. Only without one is the repo's legacy
     /// `.openorchestra/hooks.toml` read, its scripts confined to that folder.
     pub fn load(repo_root: &Path, data_dir: &Path, repo: &str) -> Result<Self, HooksError> {
+        if has_home_hooks(data_dir, repo) {
+            // The repo's copy is never read here: a broken or newer one in
+            // someone's commit can't break a project with hooks of its own.
+            let path = local_hooks_path(data_dir, repo);
+            let file = load_file(&path)?.ok_or_else(|| {
+                HooksError::Parse(format!("{} is a broken symlink", path.display()))
+            })?;
+            let base = local_hooks_base(data_dir, repo);
+            return Ok(HooksConfig {
+                setup: resolve_scripts(&base, &file.setup.scripts),
+                teardown: resolve_scripts(&base, &file.teardown.scripts),
+            });
+        }
         let committed = load_file(&committed_hooks_path(repo_root))?.unwrap_or_default();
-        let local = load_file(&local_hooks_path(data_dir, repo))?;
-        let using_local = local.is_some();
-        let merged = merge_hooks_replace(&committed, local.as_ref());
-        let base = if using_local {
-            local_hooks_base(data_dir, repo)
-        } else {
-            repo_hooks_base(repo_root)
-        };
-        let resolve = |scripts: &[String]| {
-            if using_local {
-                Ok(resolve_scripts(&base, scripts))
-            } else {
-                resolve_contained_scripts(&base, scripts)
-            }
-        };
+        let base = repo_hooks_base(repo_root);
         Ok(HooksConfig {
-            setup: resolve(&merged.setup.scripts)?,
-            teardown: resolve(&merged.teardown.scripts)?,
+            setup: resolve_contained_scripts(&base, &committed.setup.scripts)?,
+            teardown: resolve_contained_scripts(&base, &committed.teardown.scripts)?,
         })
     }
 
@@ -451,7 +458,7 @@ impl HooksConfig {
             return Ok(cfg);
         }
         let local = local_hooks_path(data_dir, repo);
-        let (key, file) = if local.is_file() {
+        let (key, file) = if has_home_hooks(data_dir, repo) {
             (format!("local:{}", local.display()), local)
         } else {
             (HookTrust::key(repo_root), committed_hooks_path(repo_root))
@@ -1183,6 +1190,48 @@ mod tests {
             load_file(&local_hooks_path(&data, "p")).unwrap(),
             Some(HooksFile::default())
         );
+    }
+
+    /// With a hooks file of its own, a project's repo copy is never read:
+    /// a broken, newer or odd one in a teammate's commit can't break it.
+    #[test]
+    fn a_broken_repo_file_never_breaks_a_project_with_its_own() {
+        for broken in ["file", "dir"] {
+            let tmp = tempfile::tempdir().unwrap();
+            let repo = tmp.path().join("repo");
+            let data = tmp.path().join("data");
+            fs::create_dir_all(repo.join(".openorchestra")).unwrap();
+            if broken == "file" {
+                fs::write(committed_hooks_path(&repo), "[[[ not toml").unwrap();
+            } else {
+                fs::create_dir_all(committed_hooks_path(&repo)).unwrap();
+            }
+            assert!(HooksConfig::load(&repo, &data, "p").is_err(), "legacy read still reports it");
+            let script = ensure_hook_script(HookScriptPhase::Setup, &data, "p").unwrap();
+            let cfg = HooksConfig::load(&repo, &data, "p").unwrap();
+            assert_eq!(cfg.setup, vec![script], "{broken}");
+            assert!(matches!(
+                HooksConfig::load_trusted(&repo, &data, "p"),
+                Err(HooksError::Untrusted { ref key, .. }) if key.starts_with("local:")
+            ));
+        }
+    }
+
+    /// Clear keeps every reference folder a move made.
+    #[test]
+    fn clear_hooks_keeps_every_reference_folder() {
+        let tmp = tempfile::tempdir().unwrap();
+        let data = tmp.path().join("data");
+        let base = local_hooks_base(&data, "p");
+        for dir in ["from-repo-2", "from-repo-10", "from-repo-x", "scripts"] {
+            fs::create_dir_all(base.join(dir)).unwrap();
+            fs::write(base.join(dir).join("f"), "x").unwrap();
+        }
+        clear_hooks(&data, "p").unwrap();
+        assert!(base.join("from-repo-2/f").is_file());
+        assert!(base.join("from-repo-10/f").is_file());
+        assert!(!base.join("from-repo-x").exists());
+        assert!(!base.join("scripts").exists());
     }
 
     /// The repo's old hooks are read, with the trust prompt, only while the

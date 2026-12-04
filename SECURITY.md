@@ -25,10 +25,11 @@ openOrchestra runs entirely on your Mac. The parts most worth a look:
   device tokens, the local certificate authority, and the LAN-only peer filter.
 - **The A2A broker** (`crates/a2a-broker`): the localhost agent-to-agent
   channel.
-- **Setup and teardown scripts**: committed `.openorchestra/hooks.toml` scripts
-  from a cloned repository, your machine-local overrides and a task's own
-  `setup.sh`/`teardown.sh` run only after you approve them, and ask again when
-  they change.
+- **Setup and teardown scripts**: a project's scripts (in
+  `~/.openorchestra/hooks/`, never in the repository), scripts an older version
+  left in a repository's `.openorchestra/` (read only until they're moved) and
+  a task's own `setup.sh`/`teardown.sh` run only after you approve them, and
+  ask again when they change.
 - **The software factory** (`crates/factory` and the `factory_*` modules in
   `crates/harness-app`): see the next section.
 - **The Linear sign-in** (`crates/linear`, `crates/harness-app/src/linear_http.rs`

@@ -17,8 +17,8 @@ use std::fs;
 use std::path::{Component, Path, PathBuf};
 
 use crate::hooks::{
-    committed_hooks_path, load_file, local_hooks_base, local_hooks_path, print_of,
-    repo_hooks_base, write_hooks_toml, HookPhase, HooksFile,
+    committed_hooks_path, has_home_hooks, load_file, local_hooks_base, local_hooks_path,
+    print_of, repo_hooks_base, write_hooks_toml, HooksFile,
 };
 use crate::runner::CommandRunner;
 
@@ -26,9 +26,20 @@ use crate::runner::CommandRunner;
 /// behind (a print of them), so running it again changes nothing.
 pub(crate) const MOVED_MARKER: &str = ".moved-from-repo";
 
-/// Where a second move puts the repo's copies when the project already has
-/// hooks of its own: `<data_dir>/hooks/<repo>/from-repo/`.
+/// Where a move puts the repo's copies when the project already has hooks
+/// of its own: `<data_dir>/hooks/<repo>/from-repo/`, then `from-repo-2/`,
+/// `from-repo-3/`… so an earlier copy is never overwritten.
 pub const FROM_REPO_DIR: &str = "from-repo";
+
+/// Whether `name` is one of the reference folders a move makes
+/// ([`FROM_REPO_DIR`], `from-repo-<n>`).
+pub(crate) fn is_reference_dir(name: &str) -> bool {
+    name == FROM_REPO_DIR
+        || name
+            .strip_prefix(FROM_REPO_DIR)
+            .and_then(|n| n.strip_prefix('-'))
+            .is_some_and(|n| !n.is_empty() && n.bytes().all(|b| b.is_ascii_digit()))
+}
 
 /// One file a move takes from a repo's `.openorchestra/` folder.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -63,10 +74,6 @@ pub struct MoveReport {
     pub left_in_repo: Vec<PathBuf>,
     /// Repo files (relative to its root) removed after being copied.
     pub removed: Vec<PathBuf>,
-    /// Entries that name a file in the project's checkout rather than in its
-    /// `.openorchestra/` folder: written as absolute paths into the main
-    /// checkout, so they still run from there.
-    pub points_into_repo: Vec<String>,
 }
 
 impl MoveReport {
@@ -75,7 +82,6 @@ impl MoveReport {
             outcome,
             left_in_repo: Vec::new(),
             removed: Vec::new(),
-            points_into_repo: Vec::new(),
         }
     }
 }
@@ -85,10 +91,37 @@ impl MoveReport {
 /// project has no hooks file of its own (which would make them unused).
 /// Only looks; reads no file contents.
 pub fn legacy_repo_hooks(repo_root: &Path, data_dir: &Path, repo: &str) -> bool {
+    !has_home_hooks(data_dir, repo) && repo_has_hooks(repo_root)
+}
+
+/// The repo has `.openorchestra/hooks.toml` or `.openorchestra/scripts`.
+fn repo_has_hooks(repo_root: &Path) -> bool {
     let present = |p: PathBuf| fs::symlink_metadata(p).is_ok();
-    !present(local_hooks_path(data_dir, repo))
-        && (present(committed_hooks_path(repo_root))
-            || present(repo_hooks_base(repo_root).join("scripts")))
+    present(committed_hooks_path(repo_root)) || present(repo_hooks_base(repo_root).join("scripts"))
+}
+
+/// Whether a move has something to do for the project: its scripts are
+/// still in its folder and in use ([`legacy_repo_hooks`]), or it has hooks of
+/// its own but its folder still holds copies git doesn't track (a move keeps
+/// them for reference and removes them). Copies git tracks, alone, are
+/// left be. Asks git, so call it off the UI thread.
+pub fn repo_hooks_need_move<R: CommandRunner>(
+    repo_root: &Path,
+    data_dir: &Path,
+    repo: &str,
+    runner: &R,
+) -> bool {
+    if !repo_has_hooks(repo_root) {
+        return false;
+    }
+    if !has_home_hooks(data_dir, repo) {
+        return true;
+    }
+    plan(repo_root).is_ok_and(|plan| {
+        plan.files
+            .iter()
+            .any(|rel| !tracked(runner, repo_root, &Path::new(".openorchestra").join(rel)))
+    })
 }
 
 /// What a move would take from a repo, read but not yet copied.
@@ -98,24 +131,6 @@ struct Plan {
     toml: Option<HooksFile>,
     /// Files to copy, relative to `.openorchestra/` (`hooks.toml` included).
     files: BTreeSet<PathBuf>,
-    /// The repo's hooks file as it reads from the project's hooks folder.
-    rewritten: HooksFile,
-    points_into_repo: Vec<String>,
-}
-
-/// `path` with `.` and `..` resolved by name only (no filesystem access).
-fn normalize(path: &Path) -> PathBuf {
-    let mut out = PathBuf::new();
-    for c in path.components() {
-        match c {
-            Component::CurDir => {}
-            Component::ParentDir => {
-                out.pop();
-            }
-            other => out.push(other),
-        }
-    }
-    out
 }
 
 /// Refuse when `base/rel`, or any folder on the way to it, is a symlink.
@@ -188,46 +203,35 @@ fn plan(repo_root: &Path) -> Result<Plan, String> {
         return Ok(plan);
     };
     plan.files.insert(PathBuf::from("hooks.toml"));
-    let root = normalize(repo_root);
-    let mut rewrite = |entries: &[String]| -> Result<Vec<String>, String> {
-        entries
-            .iter()
-            .map(|entry| {
-                let p = Path::new(entry);
-                let full = normalize(&if p.is_absolute() { p.to_path_buf() } else { base.join(p) });
-                if let Ok(rel) = full.strip_prefix(normalize(&base)) {
-                    if rel.as_os_str().is_empty() {
-                        return Err(format!("hooks.toml lists {entry:?}, which is not a script"));
-                    }
-                    no_symlink_below(&base, rel)?;
-                    let target = base.join(rel);
-                    if target.is_dir() {
-                        return Err(format!("hooks.toml lists {entry:?}, which is a folder"));
-                    }
-                    if target.is_file() {
-                        plan.files.insert(rel.to_path_buf());
-                    }
-                    // Copied to the same place under the project's hooks
-                    // folder, so it resolves the same from there.
-                    Ok(rel.to_string_lossy().replace('\\', "/"))
-                } else if full.starts_with(&root) {
-                    let abs = full.to_string_lossy().into_owned();
-                    plan.points_into_repo.push(abs.clone());
-                    Ok(abs)
-                } else {
-                    Err(format!(
-                        "hooks.toml lists {entry:?}, outside the project folder; remove that entry, then move"
-                    ))
-                }
-            })
-            .collect()
-    };
-    let setup = rewrite(&toml.setup.scripts)?;
-    let teardown = rewrite(&toml.teardown.scripts)?;
-    plan.rewritten = HooksFile {
-        setup: HookPhase { scripts: setup },
-        teardown: HookPhase { scripts: teardown },
-    };
+    // The old loader ran only plain relative paths inside `.openorchestra/`
+    // and refused the whole file otherwise, so any other entry never ran:
+    // moving it would make it run now.
+    for entry in toml.setup.scripts.iter().chain(&toml.teardown.scripts) {
+        let p = Path::new(entry);
+        let rel: PathBuf = p
+            .components()
+            .filter(|c| matches!(c, Component::Normal(_)))
+            .collect();
+        let plain = p
+            .components()
+            .all(|c| matches!(c, Component::Normal(_) | Component::CurDir))
+            && !rel.as_os_str().is_empty();
+        if !plain {
+            return Err(format!(
+                "hooks.toml lists {entry:?}, which isn't a path inside .openorchestra/, so it never ran; remove that entry, then move"
+            ));
+        }
+        no_symlink_below(&base, &rel)?;
+        let target = base.join(&rel);
+        if target.is_dir() {
+            return Err(format!("hooks.toml lists {entry:?}, which is a folder"));
+        }
+        // Copied to the same place under the project's hooks folder, so the
+        // entry resolves the same from there, unchanged.
+        if target.is_file() {
+            plan.files.insert(rel);
+        }
+    }
     Ok(plan)
 }
 
@@ -309,11 +313,12 @@ fn copy_file(from: &Path, to: &Path) -> std::io::Result<()> {
 /// - With no hooks file of its own yet, the project's `hooks.toml` and its
 ///   scripts (those it lists under `.openorchestra/`, and everything under
 ///   `.openorchestra/scripts/`) are copied to the same relative places under
-///   `<data_dir>/hooks/<repo>/`, executable bits kept. An entry naming a file
-///   elsewhere in the checkout becomes an absolute path to it, listed in
-///   [`MoveReport::points_into_repo`].
+///   `<data_dir>/hooks/<repo>/`, executable bits kept. A hooks file with an
+///   entry that never ran (outside `.openorchestra/`, `..`, absolute)
+///   refuses the move.
 /// - With one, that one wins: the repo's are copied to
-///   `<data_dir>/hooks/<repo>/from-repo/` for reference.
+///   `<data_dir>/hooks/<repo>/from-repo/` (or `from-repo-2/`…, never over an
+///   earlier copy) for reference.
 ///
 /// Then each repo copy git tracks is left in place, and the others are
 /// removed, along with `.openorchestra/scripts` and `.openorchestra` once
@@ -341,13 +346,19 @@ pub fn move_repo_hooks_home<R: CommandRunner>(
     let home_toml = local_hooks_path(data_dir, repo);
     let home_base = local_hooks_base(data_dir, repo);
     let marker = home_base.join(MOVED_MARKER);
-    let has_home = fs::symlink_metadata(&home_toml).is_ok();
+    let has_home = has_home_hooks(data_dir, repo);
     if has_home && fs::read_to_string(&marker).ok() == Some(files_print(&base, &plan.files)) {
         return MoveReport::with(MoveOutcome::NothingToMove);
     }
 
     let copied = if has_home {
-        let dest = home_base.join(FROM_REPO_DIR);
+        let dest = (1..)
+            .map(|n| match n {
+                1 => home_base.join(FROM_REPO_DIR),
+                n => home_base.join(format!("{FROM_REPO_DIR}-{n}")),
+            })
+            .find(|d| fs::symlink_metadata(d).is_err())
+            .expect("an unused folder name");
         plan.files
             .iter()
             .try_for_each(|rel| copy_file(&base.join(rel), &dest.join(rel)))
@@ -362,7 +373,7 @@ pub fn move_repo_hooks_home<R: CommandRunner>(
             // Last, and whole: a failure before this leaves no hooks file, so
             // the repo's scripts keep running and the move can be retried.
             .and_then(|()| {
-                let file = if plan.toml.is_some() { plan.rewritten.clone() } else { HooksFile::default() };
+                let file = plan.toml.clone().unwrap_or_default();
                 write_hooks_toml(&home_toml, &file).map_err(|e| e.to_string())
             })
             .map(|()| MoveOutcome::Moved)
@@ -375,7 +386,6 @@ pub fn move_repo_hooks_home<R: CommandRunner>(
     };
 
     let mut report = MoveReport::with(outcome);
-    report.points_into_repo = plan.points_into_repo.clone();
     let mut left = BTreeSet::new();
     let mut emptied = BTreeSet::new();
     for rel in &plan.files {
@@ -402,9 +412,14 @@ mod tests {
     use super::*;
 
     #[test]
-    fn normalize_resolves_dots_by_name() {
-        assert_eq!(normalize(Path::new("/r/.openorchestra/scripts/../x.sh")), PathBuf::from("/r/.openorchestra/x.sh"));
-        assert_eq!(normalize(Path::new("/r/.openorchestra/./a")), PathBuf::from("/r/.openorchestra/a"));
+    fn reference_folders_are_from_repo_and_numbered_ones() {
+        assert!(is_reference_dir("from-repo"));
+        assert!(is_reference_dir("from-repo-2"));
+        assert!(is_reference_dir("from-repo-17"));
+        assert!(!is_reference_dir("from-repo-"));
+        assert!(!is_reference_dir("from-repo-x"));
+        assert!(!is_reference_dir("from-repos"));
+        assert!(!is_reference_dir("scripts"));
     }
 
     #[test]

@@ -123,24 +123,41 @@ impl HarnessWorkspace {
         cx.notify();
     }
 
-    /// Stop running any scripts for `repo`: its hooks file is left empty
-    /// (so scripts still in its folder stay unused) and its scripts go.
+    /// Stop running any scripts for `repo` (after its confirm): its hooks
+    /// file is left empty (so scripts still in its folder stay unused) and
+    /// its scripts go, off the UI thread.
     pub(crate) fn clear_project_hooks(
         &mut self,
         repo: &str,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        match clear_hooks(&self.data_dir, repo) {
-            Ok(()) => {
-                self.note_legacy_hooks(repo, false);
-                self.set_note(format!("cleared setup scripts for ‘{repo}’"));
-                self.exit_hooks_edit(window, cx);
-            }
-            Err(e) => {
-                self.set_error_note(format!("clear setup scripts: {e}"));
-                cx.notify();
-            }
-        }
+        let data_dir = self.data_dir.clone();
+        let repo = repo.to_string();
+        cx.spawn_in(window, async move |this, cx| {
+            let result = cx
+                .background_spawn({
+                    let repo = repo.clone();
+                    async move { clear_hooks(&data_dir, &repo) }
+                })
+                .await;
+            this.update_in(cx, |ws, window, cx| match result {
+                Ok(()) => {
+                    ws.note_legacy_hooks(&repo, false);
+                    ws.set_note(format!("cleared setup scripts for ‘{repo}’"));
+                    if ws.hooks_edit.as_ref().is_some_and(|e| e.repo == repo) {
+                        ws.exit_hooks_edit(window, cx);
+                    }
+                    ws.check_legacy_hooks(cx);
+                    cx.notify();
+                }
+                Err(e) => {
+                    ws.set_error_note(format!("clear setup scripts: {e}"));
+                    cx.notify();
+                }
+            })
+            .ok();
+        })
+        .detach();
     }
 }

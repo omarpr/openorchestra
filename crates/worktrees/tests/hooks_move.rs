@@ -7,8 +7,8 @@ use std::process::Command;
 
 use worktrees::{
     committed_hooks_path, legacy_repo_hooks, local_hooks_base, local_hooks_path,
-    move_repo_hooks_home, scan_repo_hooks, HooksConfig, MoveOutcome, RepoHookFile,
-    SystemRunner,
+    move_repo_hooks_home, repo_hooks_need_move, scan_repo_hooks, CommandOutput, CommandRunner,
+    HooksConfig, MoveOutcome, RepoHookFile, SystemRunner,
 };
 
 fn git(dir: &Path, args: &[&str]) {
@@ -96,7 +96,6 @@ fn moving_copies_home_removes_untracked_and_leaves_tracked() {
         ]
     );
     assert_eq!(report.removed, vec![PathBuf::from(".openorchestra/scripts/teardown.sh")]);
-    assert!(report.points_into_repo.is_empty());
 
     let home = local_hooks_base(&data, "proj");
     assert_eq!(fs::read_to_string(home.join("scripts/setup.sh")).unwrap(), "#!/bin/sh\necho up\n");
@@ -201,39 +200,125 @@ fn an_existing_home_file_wins_and_the_repo_copy_is_kept_for_reference() {
     );
 }
 
-/// An entry naming a file elsewhere in the checkout keeps naming it, now by
-/// its absolute path, and the report says so.
+/// Entries the old loader refused (so they never ran) refuse the move:
+/// anything but a plain relative path inside `.openorchestra/`.
 #[test]
-fn an_entry_pointing_into_the_checkout_becomes_absolute() {
+fn entries_that_never_ran_refuse_the_move() {
+    for entry in ["../bin/boot.sh", "scripts/../setup.sh", "/etc/x.sh", "../../x.sh"] {
+        let (_tmp, repo, data) = setup();
+        write(
+            &committed_hooks_path(&repo),
+            &format!("[setup]\nscripts = [\"scripts/setup.sh\", {entry:?}]\n"),
+        );
+        write(&repo.join(".openorchestra/scripts/setup.sh"), "echo up\n");
+        write(&repo.join("bin/boot.sh"), "echo boot\n");
+        let report = move_repo_hooks_home(&repo, &data, "proj", &SystemRunner);
+        assert!(
+            matches!(report.outcome, MoveOutcome::Refused(ref why) if why.contains("never ran")),
+            "{entry}: {report:?}"
+        );
+        assert!(scan_repo_hooks(&repo, &SystemRunner).is_err(), "{entry}");
+        assert!(!local_hooks_path(&data, "proj").exists(), "{entry}");
+        assert!(repo.join(".openorchestra/scripts/setup.sh").is_file(), "{entry}");
+        assert!(repo.join("bin/boot.sh").is_file(), "{entry}");
+    }
+    // `./` is still a plain path inside.
     let (_tmp, repo, data) = setup();
-    write(
-        &committed_hooks_path(&repo),
-        "[setup]\nscripts = [\"scripts/setup.sh\", \"../bin/boot.sh\"]\n",
-    );
+    write(&committed_hooks_path(&repo), "[setup]\nscripts = [\"./scripts/setup.sh\"]\n");
     write(&repo.join(".openorchestra/scripts/setup.sh"), "echo up\n");
-    write(&repo.join("bin/boot.sh"), "echo boot\n");
-
-    let report = move_repo_hooks_home(&repo, &data, "proj", &SystemRunner);
-    assert_eq!(report.outcome, MoveOutcome::Moved);
-    let boot = repo.join("bin/boot.sh");
-    let points: Vec<PathBuf> = report.points_into_repo.iter().map(PathBuf::from).collect();
-    assert_eq!(points, vec![boot.clone()]);
-    assert!(boot.is_file(), "a file in the checkout is never moved or removed");
-    let cfg = HooksConfig::load(&repo, &data, "proj").unwrap();
+    assert_eq!(move_repo_hooks_home(&repo, &data, "proj", &SystemRunner).outcome, MoveOutcome::Moved);
     assert_eq!(
-        cfg.setup,
-        vec![local_hooks_base(&data, "proj").join("scripts/setup.sh"), boot]
+        HooksConfig::load(&repo, &data, "proj").unwrap().setup,
+        vec![local_hooks_base(&data, "proj").join("./scripts/setup.sh")]
     );
 }
 
+/// git that can't run (missing) or can't answer (not a repo): every copy
+/// counts as tracked, so nothing is removed from the folder.
 #[test]
-fn an_entry_outside_the_project_refuses_the_move() {
+fn without_a_git_answer_nothing_is_removed() {
+    struct NoGit;
+    impl CommandRunner for NoGit {
+        fn run(&self, _: Option<&Path>, _: &str, _: &[&str]) -> std::io::Result<CommandOutput> {
+            Err(std::io::Error::new(std::io::ErrorKind::NotFound, "no git"))
+        }
+    }
+    let tmp = tempfile::tempdir().unwrap();
+    let plain = tmp.path().join("plain");
+    write(&committed_hooks_path(&plain), "[setup]\nscripts = [\"scripts/setup.sh\"]\n");
+    write(&plain.join(".openorchestra/scripts/setup.sh"), "echo up\n");
+    let report = move_repo_hooks_home(&plain, &tmp.path().join("d1"), "plain", &SystemRunner);
+    assert_eq!(report.outcome, MoveOutcome::Moved);
+    assert!(report.removed.is_empty() && report.left_in_repo.len() == 2, "{report:?}");
+    assert!(committed_hooks_path(&plain).is_file());
+
     let (_tmp, repo, data) = setup();
-    write(&committed_hooks_path(&repo), "[setup]\nscripts = [\"/etc/x.sh\"]\n");
+    write(&committed_hooks_path(&repo), "[setup]\nscripts = [\"scripts/setup.sh\"]\n");
+    write(&repo.join(".openorchestra/scripts/setup.sh"), "echo up\n");
+    let report = move_repo_hooks_home(&repo, &data, "proj", &NoGit);
+    assert_eq!(report.outcome, MoveOutcome::Moved);
+    assert!(report.removed.is_empty(), "{report:?}");
+    assert!(repo.join(".openorchestra/scripts/setup.sh").is_file());
+    assert!(scan_repo_hooks(&repo, &NoGit).unwrap().iter().all(|f| f.tracked));
+}
+
+/// A later keep-for-reference copy never overwrites an earlier one.
+#[test]
+fn a_second_reference_copy_goes_to_a_new_folder() {
+    let (_tmp, repo, data) = setup();
+    write(&local_hooks_path(&data, "proj"), "[setup]\nscripts = []\n");
+    write(&committed_hooks_path(&repo), "[setup]\nscripts = [\"scripts/setup.sh\"]\n");
+    write(&repo.join(".openorchestra/scripts/setup.sh"), "echo one\n");
+    git(&repo, &["add", ".openorchestra/hooks.toml"]);
+    git(&repo, &["commit", "-m", "toml"]);
+    let base = local_hooks_base(&data, "proj");
+    assert_eq!(
+        move_repo_hooks_home(&repo, &data, "proj", &SystemRunner).outcome,
+        MoveOutcome::KeptForReference(base.join("from-repo"))
+    );
+    // A new untracked script shows up later.
+    write(&repo.join(".openorchestra/scripts/setup.sh"), "echo two\n");
+    assert_eq!(
+        move_repo_hooks_home(&repo, &data, "proj", &SystemRunner).outcome,
+        MoveOutcome::KeptForReference(base.join("from-repo-2"))
+    );
+    assert_eq!(fs::read_to_string(base.join("from-repo/scripts/setup.sh")).unwrap(), "echo one\n");
+    assert_eq!(fs::read_to_string(base.join("from-repo-2/scripts/setup.sh")).unwrap(), "echo two\n");
+}
+
+/// A project with scripts of its own is listed only while its folder still
+/// holds untracked copies (which a move clears); committed leftovers alone
+/// aren't listed.
+#[test]
+fn a_moved_project_is_listed_only_for_untracked_leftovers() {
+    let (_tmp, repo, data) = setup();
+    legacy_layout(&repo);
+    assert!(repo_hooks_need_move(&repo, &data, "proj", &SystemRunner), "legacy");
+    move_repo_hooks_home(&repo, &data, "proj", &SystemRunner);
+    assert!(!repo_hooks_need_move(&repo, &data, "proj", &SystemRunner), "tracked leftovers only");
+
+    write(&repo.join(".openorchestra/scripts/new.sh"), "echo new\n");
+    assert!(!legacy_repo_hooks(&repo, &data, "proj"));
+    assert!(repo_hooks_need_move(&repo, &data, "proj", &SystemRunner), "untracked copy");
     let report = move_repo_hooks_home(&repo, &data, "proj", &SystemRunner);
-    assert!(matches!(report.outcome, MoveOutcome::Refused(ref why) if why.contains("outside the project")), "{report:?}");
-    assert!(!local_hooks_path(&data, "proj").exists());
-    assert!(committed_hooks_path(&repo).is_file());
+    assert!(matches!(report.outcome, MoveOutcome::KeptForReference(_)), "{report:?}");
+    assert!(!repo.join(".openorchestra/scripts/new.sh").exists());
+    assert!(!repo_hooks_need_move(&repo, &data, "proj", &SystemRunner));
+}
+
+/// A home hooks file that is a dangling symlink still counts as the
+/// project's own: the repo's scripts stay unused, and loading says why.
+#[cfg(unix)]
+#[test]
+fn a_dangling_home_file_still_counts_as_the_projects_own() {
+    let (tmp, repo, data) = setup();
+    legacy_layout(&repo);
+    fs::create_dir_all(data.join("hooks")).unwrap();
+    std::os::unix::fs::symlink(tmp.path().join("gone.toml"), local_hooks_path(&data, "proj")).unwrap();
+    assert!(!legacy_repo_hooks(&repo, &data, "proj"));
+    let err = HooksConfig::load(&repo, &data, "proj").unwrap_err();
+    assert!(err.to_string().contains("broken symlink"), "{err}");
+    assert!(HooksConfig::load_trusted(&repo, &data, "proj").is_err());
 }
 
 #[cfg(unix)]

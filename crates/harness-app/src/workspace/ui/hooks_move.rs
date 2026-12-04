@@ -5,7 +5,9 @@
 //! `~/.openorchestra/hooks/<project>/`. Projects whose scripts are still in
 //! their folder (and in use) get a quiet sidebar notice that opens the
 //! **Move setup scripts** dialog, and the hooks editor shows a bar offering
-//! the same move for its project. The move is
+//! the same move for its project. A project that already has scripts of its
+//! own is listed too while its folder still holds copies git doesn't track
+//! ([`worktrees::repo_hooks_need_move`]); moving keeps those for reference. The move is
 //! [`worktrees::move_repo_hooks_home`]; what the dialog lists is
 //! [`worktrees::scan_repo_hooks`], read the same way. Both run off the UI
 //! thread, as does the check for which projects need it.
@@ -56,7 +58,9 @@ pub(crate) fn hooks_editor_target(
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) enum RowScan {
     Checking,
-    Found(Vec<RepoHookFile>),
+    /// The files a move takes. `has_home`: the project already has scripts
+    /// of its own, so these are only kept for reference.
+    Found { files: Vec<RepoHookFile>, has_home: bool },
     /// It can't be moved, for this reason.
     Refused(String),
 }
@@ -83,6 +87,12 @@ pub(crate) fn legacy_notice_text(projects: usize) -> String {
     } else {
         format!("Setup scripts found in {projects} project folders.")
     }
+}
+
+/// The line the dialog shows above a project's files when it already has
+/// scripts of its own.
+pub(crate) fn found_note(has_home: bool) -> Option<&'static str> {
+    has_home.then_some("It already has scripts of its own, which stay. These are kept for reference only.")
 }
 
 /// What a move does with a file the dialog lists.
@@ -128,15 +138,12 @@ pub(crate) fn move_result_lines(report: &MoveReport) -> Vec<(String, bool)> {
             false,
         ));
     }
-    for path in &report.points_into_repo {
-        lines.push((format!("Still points into the repo: {path}"), true));
-    }
     lines
 }
 
 /// The one-line toast for a move of project `name`.
 pub(crate) fn move_note(name: &str, report: &MoveReport) -> String {
-    let mut note = match &report.outcome {
+    match &report.outcome {
         MoveOutcome::Moved => format!("moved ‘{name}’ setup scripts to openOrchestra"),
         MoveOutcome::KeptForReference(dir) => format!(
             "‘{name}’ already had its own setup scripts; its folder's were kept in {}",
@@ -144,15 +151,7 @@ pub(crate) fn move_note(name: &str, report: &MoveReport) -> String {
         ),
         MoveOutcome::NothingToMove => format!("‘{name}’: no setup scripts left to move"),
         MoveOutcome::Refused(why) => format!("couldn't move ‘{name}’ setup scripts: {why}"),
-    };
-    if !report.points_into_repo.is_empty() {
-        note.push_str(&format!(
-            "; {} still point{} into the repo",
-            report.points_into_repo.len(),
-            if report.points_into_repo.len() == 1 { "s" } else { "" }
-        ));
     }
-    note
 }
 
 /// A row's small button; a disabled one neither hovers nor clicks.
@@ -204,7 +203,9 @@ impl HarnessWorkspace {
                 .background_spawn(async move {
                     projects
                         .into_iter()
-                        .filter(|(name, root)| worktrees::legacy_repo_hooks(root, &data_dir, name))
+                        .filter(|(name, root)| {
+                            worktrees::repo_hooks_need_move(root, &data_dir, name, &SystemRunner)
+                        })
                         .map(|(name, _)| name)
                         .collect::<Vec<_>>()
                 })
@@ -251,6 +252,7 @@ impl HarnessWorkspace {
         let targets: Vec<(String, PathBuf)> =
             rows.iter().map(|r| (r.name.clone(), r.root.clone())).collect();
         self.hooks_move = Some(HooksMoveDialog { rows, focus });
+        let data_dir = self.data_dir.clone();
         cx.spawn(async move |this, cx| {
             let scans = cx
                 .background_spawn(async move {
@@ -258,7 +260,10 @@ impl HarnessWorkspace {
                         .into_iter()
                         .map(|(name, root)| {
                             let scan = match worktrees::scan_repo_hooks(&root, &SystemRunner) {
-                                Ok(files) => RowScan::Found(files),
+                                Ok(files) => RowScan::Found {
+                                    files,
+                                    has_home: worktrees::has_home_hooks(&data_dir, &name),
+                                },
                                 Err(why) => RowScan::Refused(why),
                             };
                             (name, scan)
@@ -385,7 +390,7 @@ impl HarnessWorkspace {
             .hooks_move
             .iter()
             .flat_map(|d| &d.rows)
-            .filter(|r| matches!(r.scan, RowScan::Found(_)) && r.result.is_none())
+            .filter(|r| matches!(r.scan, RowScan::Found { .. }) && r.result.is_none())
             .map(|r| r.name.clone())
             .collect();
         for name in names {
@@ -555,7 +560,7 @@ impl HarnessWorkspace {
         for (ix, row) in dialog.rows.iter().enumerate() {
             let moving = self.hooks_moving.contains(&row.name);
             let can_move =
-                matches!(row.scan, RowScan::Found(_)) && row.result.is_none() && !moving;
+                matches!(row.scan, RowScan::Found { .. }) && row.result.is_none() && !moving;
             let mut body = div().flex_1().min_w_0().flex().flex_col().gap_0p5().child(
                 div()
                     .text_sm()
@@ -574,7 +579,10 @@ impl HarnessWorkspace {
                     RowScan::Refused(why) => {
                         body = body.child(line(format!("Can't move: {why}"), hx.amber))
                     }
-                    RowScan::Found(files) => {
+                    RowScan::Found { files, has_home } => {
+                        if let Some(note) = found_note(*has_home) {
+                            body = body.child(line(note.into(), hx.tx1));
+                        }
                         for f in files {
                             body = body.child(
                                 div()
@@ -630,7 +638,7 @@ impl HarnessWorkspace {
         let any_movable = dialog
             .rows
             .iter()
-            .any(|r| matches!(r.scan, RowScan::Found(_)) && r.result.is_none());
+            .any(|r| matches!(r.scan, RowScan::Found { .. }) && r.result.is_none());
         let any_done = dialog.rows.iter().any(|r| r.result.is_some());
         let close_tone = if any_movable { Tone::Neutral } else { Tone::Primary };
         let close = if any_done {
@@ -686,7 +694,6 @@ mod tests {
             outcome,
             left_in_repo: Vec::new(),
             removed: Vec::new(),
-            points_into_repo: Vec::new(),
         }
     }
 
@@ -739,19 +746,26 @@ mod tests {
         let mut r = report(MoveOutcome::Moved);
         r.left_in_repo = vec![".openorchestra/hooks.toml".into()];
         r.removed = vec!["a".into(), "b".into()];
-        r.points_into_repo = vec!["/repo/bin/boot.sh".into()];
         assert_eq!(
             move_result_lines(&r),
             vec![
                 ("Moved to openOrchestra.".to_string(), false),
                 ("1 file committed, left in the repo and no longer used.".to_string(), false),
                 ("2 files removed from the project folder.".to_string(), false),
-                ("Still points into the repo: /repo/bin/boot.sh".to_string(), true),
             ]
         );
+        assert_eq!(move_note("p", &r), "moved ‘p’ setup scripts to openOrchestra");
+    }
+
+    /// A project that already has scripts of its own is listed for the
+    /// untracked copies left in its folder; the dialog says they're only
+    /// kept for reference.
+    #[test]
+    fn a_project_with_its_own_scripts_says_the_copies_are_for_reference() {
+        assert_eq!(found_note(false), None);
         assert_eq!(
-            move_note("p", &r),
-            "moved ‘p’ setup scripts to openOrchestra; 1 still points into the repo"
+            found_note(true),
+            Some("It already has scripts of its own, which stay. These are kept for reference only.")
         );
     }
 
