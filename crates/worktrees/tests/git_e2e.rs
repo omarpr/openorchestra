@@ -1715,7 +1715,9 @@ fn restore_refuses_when_the_branch_is_gone_everywhere() {
 fn restore_refuses_an_existing_path() {
     let tmp = tempfile::tempdir().unwrap();
     let (mut manager, mut store, _roots, id) = archived_task(tmp.path(), &["a"]);
-    let path = tmp.path().join(format!("worktrees/a/{id}"));
+    // Joined part by part: the message shows the path with the platform's
+    // own separators.
+    let path = tmp.path().join("worktrees").join("a").join(&id);
     fs::create_dir_all(&path).unwrap();
     fs::write(path.join("mine.txt"), "keep\n").unwrap();
 
