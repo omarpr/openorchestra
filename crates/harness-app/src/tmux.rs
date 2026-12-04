@@ -764,25 +764,56 @@ const SEND_KEYS_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(3)
 /// in its input box.
 const ENTER_AFTER_TEXT: std::time::Duration = std::time::Duration::from_millis(300);
 
+/// Run `f` while holding `session`'s typing lock: one line (text, pause,
+/// Enter) at a time per session, whichever thread types it, so two writers
+/// (the hub, the A2A worker, a helper's prompt, PR news, the factory) can't
+/// merge their lines in one input box. Other sessions don't wait.
+fn with_typing_lock<T>(session: &str, f: impl FnOnce() -> T) -> T {
+    use std::collections::HashMap;
+    use std::sync::{Arc, Mutex, OnceLock, Weak};
+    static LOCKS: OnceLock<Mutex<HashMap<String, Weak<Mutex<()>>>>> = OnceLock::new();
+    let lock = {
+        let mut locks = LOCKS
+            .get_or_init(Default::default)
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        // Only sessions being typed into keep an entry.
+        locks.retain(|_, l| l.strong_count() > 0);
+        match locks.get(session).and_then(Weak::upgrade) {
+            Some(l) => l,
+            None => {
+                let l = Arc::new(Mutex::new(()));
+                locks.insert(session.to_string(), Arc::downgrade(&l));
+                l
+            }
+        }
+    };
+    let _one = lock.lock().unwrap_or_else(|e| e.into_inner());
+    f()
+}
+
 /// Send a command line to a live session and press Enter. Best-effort and
 /// bounded; callers on the UI thread should still run it off-thread. Enter is
 /// skipped if the text did not go through, so a half-delivered line is never
-/// submitted (and Enter alone never submits what the user was typing).
+/// submitted (and Enter alone never submits what the user was typing). Lines
+/// to one session never interleave ([`with_typing_lock`]).
 pub fn send_keys(session: &str, command: &str) -> bool {
-    // `--`: a line starting with `-` is text, not more flags (tmux and
-    // oo-session both stop parsing flags there).
-    let typed = run_bounded(
-        &["send-keys", "-t", session, "-l", "--", command],
-        SEND_KEYS_TIMEOUT,
-    )
-    .is_some_and(|o| o.status.success());
-    if !typed {
-        log::warn!("send-keys to {session} failed or timed out; not pressing Enter");
-        return false;
-    }
-    std::thread::sleep(ENTER_AFTER_TEXT);
-    run_bounded(&["send-keys", "-t", session, "Enter"], SEND_KEYS_TIMEOUT)
-        .is_some_and(|o| o.status.success())
+    with_typing_lock(session, || {
+        // `--`: a line starting with `-` is text, not more flags (tmux and
+        // oo-session both stop parsing flags there).
+        let typed = run_bounded(
+            &["send-keys", "-t", session, "-l", "--", command],
+            SEND_KEYS_TIMEOUT,
+        )
+        .is_some_and(|o| o.status.success());
+        if !typed {
+            log::warn!("send-keys to {session} failed or timed out; not pressing Enter");
+            return false;
+        }
+        std::thread::sleep(ENTER_AFTER_TEXT);
+        run_bounded(&["send-keys", "-t", session, "Enter"], SEND_KEYS_TIMEOUT)
+            .is_some_and(|o| o.status.success())
+    })
 }
 
 /// Press one key, by its tmux name (`Escape`, `Enter`), in a live session.
@@ -1411,6 +1442,47 @@ mod tests {
     }
 
     // Needs real tmux (`wait-for`); oo-session has no such command.
+    #[test]
+    fn lines_to_one_session_never_interleave() {
+        use std::sync::{Arc, Mutex};
+        let log = Arc::new(Mutex::new(Vec::new()));
+        let writers: Vec<_> = (0..4)
+            .map(|i| {
+                let log = log.clone();
+                std::thread::spawn(move || {
+                    with_typing_lock("typing-test-one", || {
+                        log.lock().unwrap().push(format!("text {i}"));
+                        std::thread::sleep(std::time::Duration::from_millis(20));
+                        log.lock().unwrap().push(format!("enter {i}"));
+                    })
+                })
+            })
+            .collect();
+        for w in writers {
+            w.join().unwrap();
+        }
+        let log = log.lock().unwrap();
+        assert_eq!(log.len(), 8);
+        for pair in log.chunks(2) {
+            let i = pair[0].strip_prefix("text ").expect("text first");
+            assert_eq!(pair[1], format!("enter {i}"), "{log:?}");
+        }
+    }
+
+    #[test]
+    fn another_session_does_not_wait() {
+        let (tx, rx) = std::sync::mpsc::channel();
+        with_typing_lock("typing-test-a", || {
+            // Typing into another session while this one is held.
+            let other = std::thread::spawn(move || {
+                with_typing_lock("typing-test-b", || tx.send(()).unwrap())
+            });
+            rx.recv_timeout(std::time::Duration::from_secs(5))
+                .expect("the other session waited");
+            other.join().unwrap();
+        });
+    }
+
     #[cfg(not(windows))]
     #[cfg(unix)]
     #[test]
