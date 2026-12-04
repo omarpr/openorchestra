@@ -858,8 +858,9 @@ impl HarnessWorkspace {
         .detach();
     }
 
-    /// `gh pr merge` answered. Merged: the member's news is dismissed.
-    /// Queued or unconfirmed: the news stays. Either way the repo's PR
+    /// `gh pr merge` answered. Merged: the member's news is dismissed, if
+    /// it is still this PR's (a report for a new PR may have come in during
+    /// the merge). Queued or unconfirmed: the news stays. Either way the repo's PR
     /// status is re-read, and the dialog, if still open on this PR, says
     /// what happened; closed, a note does. Failed: gh's error, as is, in
     /// the dialog (closed: as a note).
@@ -877,8 +878,13 @@ impl HarnessWorkspace {
                     Some(dialog) => dialog.done = Some(outcome),
                     None => self.set_note(merge_note(outcome, pr.number)),
                 }
-                if outcome == forge::MergeOutcome::Merged {
-                    let slug = self.task_slug(pr.task_id);
+                let slug = self.task_slug(pr.task_id);
+                let this_prs = self
+                    .pr_watch
+                    .get(&slug)
+                    .and_then(|members| members.get(pr.worktree_id))
+                    .is_some_and(|state| watch::tracks(state, pr.url));
+                if outcome == forge::MergeOutcome::Merged && this_prs {
                     self.dismiss_pr_news(&slug, pr.worktree_id, cx);
                 }
                 self.refresh_forge_repo(pr.repo_dir);
