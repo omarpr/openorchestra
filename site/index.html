@@ -4,7 +4,7 @@
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <title>openOrchestra: native app to run Claude Code, Codex and other coding agents in parallel</title>
-<meta name="description" content="openOrchestra is a free, open-source, native macOS app (Windows in beta) for running Claude Code, Codex, OpenCode, pi and Grok in parallel Git worktrees. Its software factory takes a request through spec, build, review and in-app verification to a draft pull request. Embedded Zed editor. No account, no telemetry.">
+<meta name="description" content="openOrchestra is a free, open-source, native macOS app (Windows in beta) for running Claude Code, Codex, OpenCode, pi, Grok and other coding agents in parallel Git worktrees. Its software factory takes a request through spec, build, review and in-app verification to a draft pull request. Embedded Zed editor. No account, no telemetry.">
 <link rel="canonical" href="https://omarpr.github.io/openorchestra/">
 <link rel="icon" type="image/png" href="img/favicon.png">
 <link rel="apple-touch-icon" href="img/apple-touch-icon.png">
@@ -50,7 +50,7 @@
     { "@type": "Question", "name": "Which coding agents does openOrchestra support?",
       "acceptedAnswer": { "@type": "Answer", "text": "Claude Code, Codex, OpenCode, pi, Kimi, Grok, Muse Code and Google Antigravity, plus any custom command-line agent. Each one runs as the vendor's own CLI with your own login." } },
     { "@type": "Question", "name": "Does openOrchestra send my code anywhere?",
-      "acceptedAnswer": { "@type": "Answer", "text": "No. There is no openOrchestra account, no cloud service and no telemetry. Your agents talk to their own providers, exactly as they would in a terminal." } },
+      "acceptedAnswer": { "@type": "Answer", "text": "No. There is no openOrchestra account, no cloud service and no telemetry. Your agents talk to their own providers, exactly as they would in a terminal. If you sign in to Linear, or have gh signed in, the app also calls Linear or GitHub to list tickets and issues, read pull requests and CI, and post the factory's comments." } },
     { "@type": "Question", "name": "Is openOrchestra the same as Open Orchestrator?",
       "acceptedAnswer": { "@type": "Answer", "text": "No. Open Orchestrator is a separate, unrelated Python CLI. openOrchestra is a native desktop app built in Rust." } },
     { "@type": "Question", "name": "Does openOrchestra run on Windows or Linux?",
@@ -314,6 +314,7 @@
     <p class="sub">One native window for your agents, their branches and a real IDE, so you never lose track of which worktree you're in.</p>
     <div class="grid">
       <div class="card"><h3>Parallel tasks in Git worktrees</h3><p>Press <kbd>⌘N</kbd> to start a task on its own branch and worktree. Setup and teardown hooks prepare each one.</p></div>
+      <div class="card"><h3>Start from a ticket</h3><p>New Task finds a Linear ticket or a GitHub issue by search or number and attaches its text. The factory comments its PR back, and the PR closes a GitHub issue when it merges.</p></div>
       <div class="card"><h3>Bring any agent</h3><p>Claude Code, Codex, OpenCode, pi, Kimi, Grok, Muse Code, Google Antigravity or a custom CLI, each with your own login.</p></div>
       <div class="card"><h3>Embedded Zed editor</h3><p>Zed's own editor with language servers, go to definition, <kbd>⌘P</kbd> quick open and project search. No jumping to another IDE.</p></div>
       <div class="card"><h3>Diff review built for agents</h3><p>Split or unified diffs, any comparison base, reviewed checkboxes and line comments you can hand back to the agent.</p></div>
@@ -363,10 +364,10 @@
     <h2>Questions</h2>
     <details><summary>Is openOrchestra free?</summary><p>Yes. openOrchestra is free and open source under GPL-3.0-or-later. You bring your own agent CLIs and their subscriptions or API keys.</p></details>
     <details><summary>Which coding agents does it support?</summary><p>Claude Code, Codex, OpenCode, pi, Kimi, Grok, Muse Code and Google Antigravity, plus any custom command-line agent. Each one runs as the vendor's own CLI with your own login.</p></details>
-    <details><summary>Does it send my code anywhere?</summary><p>No. There's no openOrchestra account, no cloud service and no telemetry. Your agents talk to their own providers, exactly as they would in a terminal.</p></details>
+    <details><summary>Does it send my code anywhere?</summary><p>No. There's no openOrchestra account, no cloud service and no telemetry. Your agents talk to their own providers, exactly as they would in a terminal. If you sign in to Linear, or have gh signed in, the app also calls Linear or GitHub to list tickets and issues, read pull requests and CI, and post the factory's comments.</p></details>
     <details><summary>Is openOrchestra the same as Open Orchestrator?</summary><p>No. Open Orchestrator is a separate, unrelated Python CLI. openOrchestra is a native desktop app built in Rust.</p></details>
     <details><summary>Does it run on Windows or Linux?</summary><p>macOS 12 or later is fully supported. Windows 10/11 is in beta and is <a href="https://github.com/omarpr/openorchestra#windows-beta">built from source</a> for now. Linux isn't supported yet.</p></details>
-    <details><summary>What do I need to install?</summary><p>Git, tmux (Homebrew installs it with the app) and the agent CLI you want to use. Install and sign in to <code>gh</code> to see pull request and CI status.</p></details>
+    <details><summary>What do I need to install?</summary><p>Git, tmux (Homebrew installs it with the app) and the agent CLI you want to use. Install and sign in to <code>gh</code> to see pull request and CI status and to pick GitHub issues.</p></details>
   </section>
 
   <section class="closing wrap">

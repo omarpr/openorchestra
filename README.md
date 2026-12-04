@@ -18,12 +18,13 @@ openOrchestra is a native macOS app, with Windows in beta. Give its **software
 factory** a request and it takes it through spec, implementation, review by a
 second agent and a check of the change in your running app. You get back a
 draft pull request with screenshots and a merge-risk rating. You can also run
-Claude Code, Codex, OpenCode, pi, Grok and other coding agents yourself in parallel
-Git worktrees, then review their changes in an embedded Zed editor. Everything
-runs on your machine: there's no openOrchestra account and no telemetry. The one
-exceptions are opt-in: once you sign in to Linear, picking a ticket and commenting
-on it call Linear's servers, and with `gh` signed in, New Task lists and comments
-on GitHub issues through it, as it already reads pull requests and CI.
+Claude Code, Codex, OpenCode, pi, Kimi, Grok, Muse Code, Google Antigravity or any
+other command-line agent yourself in parallel Git worktrees, then review their
+changes in an embedded Zed editor. Everything runs on your machine: there's no
+openOrchestra account and no telemetry. The exceptions are opt-in: once you sign
+in to Linear, picking a ticket and commenting on it call Linear's servers, and
+with `gh` signed in, New Task lists GitHub issues and the factory comments on
+them through it, as the app already reads pull requests and CI.
 
 ![A pi agent in the Trail Notes worktree with Git changes visible in the tools panel](docs/screenshots/running-agent.png)
 
@@ -38,7 +39,7 @@ Or download the signed, notarized universal DMG for Apple Silicon and Intel.
 
 Requires **macOS 12 or later**, **Git**, and **tmux**. Homebrew installs tmux with
 the app. Install and sign in to the agent CLI you want to use. Install and
-authenticate `gh` to show pull request and CI status.
+authenticate `gh` to show pull request and CI status and to pick GitHub issues.
 
 **Windows 10/11 (beta):** there is no download yet; build and install it from
 source as described in [Windows (beta)](#windows-beta). It needs
