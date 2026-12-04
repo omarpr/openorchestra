@@ -37,6 +37,17 @@ impl SidebarSection {
         }
     }
 
+    /// What the header shows: the label, except where the label alone
+    /// would be ambiguous. ARCHIVED lists removed projects, while the
+    /// sidebar's "Archived tasks & worktrees" entry is a different list, so
+    /// its header says which. The label stays the persistence key.
+    pub(crate) fn title(self) -> &'static str {
+        match self {
+            Self::Archived => "ARCHIVED PROJECTS",
+            other => other.label(),
+        }
+    }
+
     /// Whether the section starts collapsed. ARCHIVED does: it is a list you
     /// reach into now and then, and open by default it grows with every
     /// archive and eats the height PROJECTS scrolls in.
@@ -172,7 +183,7 @@ impl HarnessWorkspace {
                     .text_xs()
                     .font_weight(gpui::FontWeight::SEMIBOLD)
                     .text_color(hx.tx2)
-                    .child(label),
+                    .child(section.title()),
             )
             .children(action)
     }
@@ -526,7 +537,7 @@ impl HarnessWorkspace {
             .into_any_element()
     }
 
-    /// The sidebar's **Archived (N)** entry, at its foot in the Workflows
+    /// The sidebar's **Archived tasks & worktrees (N)** entry, at its foot in the Workflows
     /// entry's row style: opens the Archived list. N counts archived tasks
     /// and projects' plain worktrees; `None` when there are none.
     fn render_archived_tasks_entry(
@@ -539,7 +550,7 @@ impl HarnessWorkspace {
             return None;
         }
         let selected = self.archived_tasks.is_some();
-        let label = format!("Archived ({n})");
+        let label = archived_entry_label(n);
         Some(
             div()
                 .flex_none()
@@ -1669,6 +1680,12 @@ impl HarnessWorkspace {
     }
 }
 
+/// The sidebar entry that opens the archived tasks and plain worktrees,
+/// named so it can't be mistaken for the ARCHIVED PROJECTS section.
+fn archived_entry_label(n: usize) -> String {
+    format!("Archived tasks & worktrees ({n})")
+}
+
 fn pr_menu_target(pr: Option<&forge::PrInfo>) -> Option<(u64, String)> {
     let pr = pr?;
     Some((pr.number, pr.url.clone()?))
@@ -2128,6 +2145,16 @@ impl Render for ResourceTooltip {
 
 #[cfg(test)]
 mod tests {
+
+    #[test]
+    fn the_two_archived_lists_are_named_apart() {
+        use super::{SidebarSection, archived_entry_label};
+        assert_eq!(archived_entry_label(14), "Archived tasks & worktrees (14)");
+        assert_eq!(SidebarSection::Archived.title(), "ARCHIVED PROJECTS");
+        // The label stays the saved collapse key, so nobody's choice resets.
+        assert_eq!(SidebarSection::Archived.label(), "ARCHIVED");
+        assert_eq!(SidebarSection::Projects.title(), "PROJECTS");
+    }
 
     #[test]
     fn a_usage_limit_wait_is_not_waiting_for_you() {

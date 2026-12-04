@@ -1,4 +1,4 @@
-//! Archived: the sidebar's **Archived (N)** opens this list of the tasks
+//! Archived tasks & worktrees: the sidebar's **Archived tasks & worktrees (N)** opens this list of the tasks
 //! and projects' plain worktrees that were archived (their branches and
 //! records kept), with a search box. Each row restores its task or worktree
 //! or deletes it for good.
@@ -448,7 +448,7 @@ impl HarnessWorkspace {
         }
 
         let card = self
-            .dialog_card(hx, "Archived", cx)
+            .dialog_card(hx, "Archived tasks & worktrees", cx)
             .w(px(560.0))
             .key_context("HarnessModal")
             .on_action(cx.listener(|ws, _: &menu::Cancel, window, cx| {

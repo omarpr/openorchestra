@@ -456,7 +456,7 @@ impl HarnessWorkspace {
             )
     }
 
-    /// The restorable "ARCHIVED" list at the foot of the sidebar. Each row
+    /// The restorable ARCHIVED PROJECTS list at the foot of the sidebar. Each row
     /// restores its project on click. Rendered only when something is archived.
     /// The ARCHIVED section: collapsed by default to one header line with a
     /// count; open, newest first, at most [`ARCHIVED_VISIBLE_ROWS`] tall before
