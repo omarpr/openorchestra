@@ -10,7 +10,7 @@
   <a href="LICENSE"><img src="https://img.shields.io/badge/license-GPL--3.0--or--later-blue" alt="License GPL-3.0-or-later"></a>
 </p>
 
-<p align="center"><b>A native, local-only agentic development environment (ADE) for running Claude Code, Codex and other coding agents in parallel, with a software factory that turns a request into a reviewed draft pull request.</b></p>
+<p align="center"><b>A native, local-only agentic development environment (ADE) for running Claude Code, Codex, OpenCode, pi, Kimi, Grok, Muse Code and Google Antigravity in parallel, with a software factory that turns a request into a reviewed draft pull request.</b></p>
 
 <p align="center"><a href="https://omarpr.github.io/openorchestra/">Website</a> · <a href="https://github.com/omarpr/openorchestra/releases/latest">Download</a> · <a href="#openorchestra-vs-conductor-and-claude-squad">Compare</a></p>
 
@@ -18,8 +18,8 @@ openOrchestra is a native macOS app, with Windows in beta. Give its **software
 factory** a request and it takes it through spec, implementation, review by a
 second agent and a check of the change in your running app. You get back a
 draft pull request with screenshots and a merge-risk rating. You can also run
-Claude Code, Codex, OpenCode, pi, Kimi, Grok, Muse Code, Google Antigravity or any
-other command-line agent yourself in parallel Git worktrees, then review their
+Claude Code, Codex, OpenCode, pi, Kimi, Grok, Muse Code, Google Antigravity or a
+custom CLI yourself in parallel Git worktrees, then review their
 changes in an embedded Zed editor. Everything runs on your machine: there's no
 openOrchestra account and no telemetry. The exceptions are opt-in: once you sign
 in to Linear, picking a ticket and commenting on it call Linear's servers, and
