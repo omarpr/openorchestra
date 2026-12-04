@@ -209,6 +209,21 @@ fn unsent(pending: &PrNews, sent: &PrNews) -> PrNews {
     }
 }
 
+/// The state once Send handed `sent` to the agent: what was sent is seen,
+/// and what came in meanwhile stays. `None` when the state moved on to
+/// another PR meanwhile (a report for a new PR resets it): that PR's news
+/// is not what was sent, even where it looks alike. News saved before its
+/// URL was kept is taken as the state's PR's.
+fn after_send(state: &MemberWatch, sent: &PrNews) -> Option<MemberWatch> {
+    if !sent.pr_url.is_empty() && state.pr_url != sent.pr_url {
+        return None;
+    }
+    Some(MemberWatch {
+        pending: unsent(&state.pending, sent),
+        ..watch::dismissed(state)
+    })
+}
+
 /// Write a slug's states off the UI thread; the generation is taken here,
 /// so an older snapshot cannot overwrite a newer one.
 fn queue_save(
@@ -659,8 +674,9 @@ impl HarnessWorkspace {
     }
 
     /// Send's answer. Sent: what was sent is seen for good, and what came
-    /// in meanwhile stays. Not sent: the news stays pending and the note
-    /// says why.
+    /// in meanwhile stays ([`after_send`]; nothing changes once the state
+    /// is another PR's). Not sent: the news stays pending and the note says
+    /// why.
     fn pr_news_sent(
         &mut self,
         sending: &str,
@@ -675,12 +691,8 @@ impl HarnessWorkspace {
             Err(why) => self.set_error_note(why),
             Ok(()) => {
                 if let Some(members) = self.pr_watch.get_mut(slug)
-                    && let Some(state) = members.get(worktree_id)
+                    && let Some(next) = members.get(worktree_id).and_then(|state| after_send(state, sent))
                 {
-                    let next = MemberWatch {
-                        pending: unsent(&state.pending, sent),
-                        ..watch::dismissed(state)
-                    };
                     let left = !next.pending.is_empty();
                     members.insert(worktree_id.to_string(), next);
                     let snapshot = members.clone();
@@ -1305,6 +1317,34 @@ mod tests {
         assert_eq!(left.ci_failed_head.as_deref(), Some("h2"));
         assert_eq!(left.ci_failed.len(), 1);
         assert!(left.comments.is_empty());
+    }
+
+    /// A report for another PR reset the state while Send fetched CI logs:
+    /// the new PR's news is not what was sent, even where it looks alike
+    /// (the same base in conflict).
+    #[test]
+    fn a_send_for_one_pr_leaves_anothers_news() {
+        let sent = PrNews {
+            pr_url: "https://github.com/o/r/pull/10".into(),
+            conflict_base: Some("main".into()),
+            ..PrNews::default()
+        };
+        let now = MemberWatch {
+            pr_url: "https://github.com/o/r/pull/11".into(),
+            pending: PrNews {
+                pr_url: "https://github.com/o/r/pull/11".into(),
+                ..sent.clone()
+            },
+            ..MemberWatch::default()
+        };
+        assert_eq!(after_send(&now, &sent), None);
+        // Still the same PR: what was sent is seen.
+        let same_pr = PrNews { pr_url: now.pr_url.clone(), ..sent.clone() };
+        let same = after_send(&now, &same_pr).unwrap();
+        assert!(same.pending.is_empty());
+        // News saved before its URL was kept: taken as this PR's.
+        let legacy = PrNews { pr_url: String::new(), ..sent };
+        assert!(after_send(&now, &legacy).is_some());
     }
 
     #[test]
