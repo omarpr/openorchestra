@@ -84,6 +84,13 @@ fn merge_pr_line(number: u64, title: Option<&str>) -> String {
     }
 }
 
+/// The dialog's PR title: the branch's PR's, only while that is still the
+/// PR being merged (`url`). After a branch switch it is another PR's.
+fn merge_dialog_title(pr: Option<&forge::PrInfo>, url: &str) -> Option<String> {
+    pr.filter(|pr| pr.url.as_deref() == Some(url))
+        .map(|pr| pr.title.clone())
+}
+
 /// What the dialog says once `gh` accepted the merge: its title, its line,
 /// and whether to offer **Archive task** (only once merged). `members`: how
 /// many worktrees the task has, all of which archiving removes; `None` for
@@ -121,7 +128,7 @@ fn merge_done_copy(
 
 impl HarnessWorkspace {
     /// The PR's title, from the forge status the row showed, while it is
-    /// still known.
+    /// still known and still this PR's.
     fn merge_dialog_pr_title(&self, dialog: &MergeDialog) -> Option<String> {
         let branch = match self.plain_worktree_of_scope(&dialog.task_id) {
             Some(entry) => self.plain_worktree_branch(entry),
@@ -134,8 +141,10 @@ impl HarnessWorkspace {
                 .branch
                 .clone(),
         };
-        self.worktree_pull_request(&dialog.worktree_id, &branch)
-            .map(|pr| pr.title.clone())
+        merge_dialog_title(
+            self.worktree_pull_request(&dialog.worktree_id, &branch),
+            &dialog.url,
+        )
     }
 
     /// One merge method, as a radio choice.
@@ -384,6 +393,19 @@ mod tests {
         assert_eq!(merge_pr_line(42, Some("Add a thing")), "#42 · Add a thing");
         assert_eq!(merge_pr_line(42, None), "#42");
         assert_eq!(merge_pr_line(42, Some("  ")), "#42");
+    }
+
+    #[test]
+    fn the_title_is_only_the_merged_prs_own() {
+        let url = "https://github.com/o/r/pull/42";
+        let same = pr(PrState::Open, Some(url));
+        assert_eq!(merge_dialog_title(Some(&same), url).as_deref(), Some("Add a thing"));
+        // The branch's PR is another one now (#11 after a branch switch):
+        // its title is not this dialog's.
+        let other = pr(PrState::Open, Some("https://github.com/o/r/pull/11"));
+        assert_eq!(merge_dialog_title(Some(&other), url), None);
+        assert_eq!(merge_dialog_title(Some(&pr(PrState::Open, None)), url), None);
+        assert_eq!(merge_dialog_title(None, url), None);
     }
 
     #[test]
