@@ -20,6 +20,7 @@ Unreleased is empty.
 - Merge a task's or a project's worktree's pull request from its row menu: the dialog offers the repository's allowed merge methods, squash first, and once the pull request is merged offers to archive the task or worktree. In a repository with a merge queue it says the pull request was added to the queue.
 - Archived tasks can be restored: Archived in the sidebar lists them, and Restore brings a task's worktrees back from their kept branches at the same folders (from GitHub if a branch is gone locally), so agents can pick up their earlier conversations. Delete… removes one for good.
 - Agents can work together: an `oo` command in every task agent (and every agent in a project's worktree) lists agents, asks one and gets its reply, and asks you to let a helper agent join any task or worktree as a new tab. A short `openorchestra-oo` skill installed for Claude Code, Codex, Antigravity and agents that read `~/.agents/skills` teaches them to use it; Settings → Agents → Teach agents the oo command turns it off and removes it.
+- **Agent activity** in a task's or a project's worktree's menu lists what its agents did with `oo`, newest first: who asked whom, what, and how it ended (answered, denied, expired…), including helper requests and your approvals.
 - Double-click a stage in a factory run's graph to jump to the terminal of the agent running it.
 
 ### Changed
