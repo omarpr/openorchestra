@@ -1776,8 +1776,9 @@ mod tests {
         s.write_all(head.as_bytes()).unwrap();
         s.write_all(&body).unwrap();
         // As `oo` reads it: the headers, then exactly Content-Length bytes,
-        // never waiting for EOF.
-        let mut r = std::io::BufReader::new(s);
+        // never waiting for EOF; bounded like `oo`'s reader (4 MiB).
+        const MAX_ANSWER: u64 = 4 * 1024 * 1024;
+        let mut r = std::io::BufReader::new(s.take(MAX_ANSWER));
         let mut line = String::new();
         r.read_line(&mut line).unwrap();
         let status: u16 = line.split_whitespace().nth(1).unwrap().parse().unwrap();
@@ -1795,7 +1796,7 @@ mod tests {
                 length = v.trim().parse().unwrap();
             }
         }
-        let mut body = vec![0u8; length];
+        let mut body = vec![0u8; length.min(MAX_ANSWER as usize)];
         r.read_exact(&mut body).unwrap();
         (
             status,
