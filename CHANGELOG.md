@@ -20,6 +20,10 @@ Unreleased is empty.
 - Merge a task's pull request from its row menu: the dialog offers the repository's allowed merge methods, squash first, and once the pull request is merged offers to archive the task. In a repository with a merge queue it says the pull request was added to the queue.
 - Archived tasks can be restored: Archived tasks in the sidebar lists them, and Restore brings a task's worktrees back from their kept branches at the same folders (from GitHub if a branch is gone locally), so agents can pick up their earlier conversations. Delete… removes one for good.
 
+### Fixed
+
+- Settings → Agents shows Google Antigravity's full name, off switches are visible in dark themes, and a custom agent's status options fold under one line.
+
 ### Security
 
 - A repository can no longer make openOrchestra write, overwrite or delete files outside it through symlinks in `.claude`, `.grok`, `.agents` or `.harness`, run its own git fsmonitor when an Antigravity tab opens, or crash it with a malformed `.claude/settings.local.json`.

@@ -855,6 +855,9 @@ pub struct HarnessWorkspace {
     /// Active project-hooks editor context (repo name, layer, phase). Drives
     /// the Repo/Local · Setup/Teardown chrome above the hosted editor.
     hooks_edit: Option<(String, HookLayer, HookScriptPhase)>,
+    /// Custom agents whose Status/Hooks options are unfolded in Settings →
+    /// Agents, by agent key. In memory only: closed on every launch.
+    agent_signal_open: std::collections::HashSet<String>,
     /// Selected diff rows: which file, and an inclusive row range within that
     /// file's body. Scoped per file because indices restart in each body.
     diff_selection: Option<(String, usize, usize)>,

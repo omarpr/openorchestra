@@ -191,6 +191,7 @@ impl HarnessWorkspace {
             expanded: std::collections::HashSet::new(),
             diff_focus: None,
             hooks_edit: None,
+            agent_signal_open: Default::default(),
             diff_selection: None,
             diff_selecting: false,
             review: crate::diff_review::ReviewNotes::load(
