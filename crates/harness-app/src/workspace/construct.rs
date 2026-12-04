@@ -79,6 +79,9 @@ impl HarnessWorkspace {
             PollerConfig::default(),
         );
 
+        let (pr_watcher, pr_watch_rx) =
+            forge::PrWatcher::spawn(GhCli::new(), Duration::from_secs(120));
+
         // One bus for every adapter's signal (§4.6). The sidebar pill, the
         // status bar, and the notifier each take their own subscription, so it
         // must fan out rather than work-steal.
@@ -280,6 +283,8 @@ impl HarnessWorkspace {
             agent_status: HashMap::new(),
             remote: super::remote::RemoteRuntime::new(&data_dir),
             _poller: Some(poller),
+            pr_watcher: Some(pr_watcher),
+            pr_watch: HashMap::new(),
             status_source,
             diff_watch,
             git_watch,
@@ -538,6 +543,28 @@ impl HarnessWorkspace {
                     Ok(update) => {
                         if view
                             .update(cx, |ws, cx| ws.apply_forge(update, cx))
+                            .is_err()
+                        {
+                            break;
+                        }
+                    }
+                    Err(e) if e.is_empty() => {
+                        cx.background_executor()
+                            .timer(Duration::from_millis(400))
+                            .await
+                    }
+                    Err(_) => break,
+                }
+            }
+        })
+        .detach();
+
+        cx.spawn(async move |view, cx| {
+            loop {
+                match pr_watch_rx.try_recv() {
+                    Ok(report) => {
+                        if view
+                            .update(cx, |ws, cx| ws.apply_pr_watch(report, cx))
                             .is_err()
                         {
                             break;

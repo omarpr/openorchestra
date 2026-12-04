@@ -20,6 +20,8 @@ impl HarnessWorkspace {
                 }
             }
         }
+        self.clear_closed_pr_news(cx);
+        self.sync_pr_watch();
         cx.notify();
     }
 
@@ -31,6 +33,7 @@ impl HarnessWorkspace {
         if let Some(poller) = &self._poller {
             poller.set_branches(self.data.forge_branches());
         }
+        self.sync_pr_watch();
     }
 
     pub(crate) fn refresh_forge_repo(&mut self, repo: &Path) {

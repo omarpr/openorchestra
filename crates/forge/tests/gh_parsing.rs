@@ -1239,6 +1239,17 @@ fn pr_watch_missing_pr_is_none() {
 }
 
 #[test]
+fn pr_watch_unresolvable_repository_is_an_error() {
+    let gh = GhCli::with_runner(FakeRunner::new(true).ok(
+        WATCH_ARGS,
+        1,
+        "",
+        "GraphQL: Could not resolve to a Repository with the name 'o/r'.",
+    ));
+    assert!(gh.pr_watch(repo(), WATCH_URL).is_err());
+}
+
+#[test]
 fn review_comments_concatenate_pages_and_fall_back_to_original_line() {
     let gh = GhCli::with_runner(FakeRunner::new(true).ok(
         "api --paginate repos/o/r/pulls/42/comments?per_page=100",

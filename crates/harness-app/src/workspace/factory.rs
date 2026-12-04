@@ -8747,6 +8747,15 @@ impl HarnessWorkspace {
         owns_tab(self.factory.runs.values(), root, tab_id)
     }
 
+    /// Whether an active factory run of task `task_id` works in `path`: its
+    /// member's PR is the run's business, not the PR watcher's.
+    pub(crate) fn factory_run_owns_member(&self, task_id: &str, path: &Path) -> bool {
+        self.factory
+            .runs
+            .values()
+            .any(|l| l.run.is_active() && l.run.task_id == task_id && l.cwd == path)
+    }
+
     /// Whether tab `tab_id` under `root` ran a factory attempt that is
     /// finished: it no longer holds the task's waiting pill.
     pub(crate) fn factory_finished_tab(&self, root: &Path, tab_id: Option<u64>) -> bool {

@@ -6,6 +6,7 @@ use super::*;
 mod alerts;
 mod git_status;
 mod hosted;
+mod pr_news;
 mod review;
 mod tabs;
 pub(crate) use alerts::*;

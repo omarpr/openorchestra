@@ -25,6 +25,7 @@ mod issues;
 mod poller;
 mod review;
 mod runner;
+mod watcher;
 
 pub use gh::GhCli;
 pub use issues::{
@@ -36,6 +37,7 @@ pub use review::{
     repo_of_pr_url, MergeMethod, MergeMethods, PrReview, PrWatch, ReviewComment,
 };
 pub use runner::{CommandOutput, CommandRunner, SystemRunner};
+pub use watcher::{PrWatcher, WatchReport, WatchTarget};
 
 use std::path::{Path, PathBuf};
 

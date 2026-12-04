@@ -284,7 +284,7 @@ impl<R: CommandRunner> GhCli<R> {
             ],
         )?;
         if !out.success() {
-            if is_no_pr_error(&out.stderr) || out.stderr.contains("Could not resolve to") {
+            if is_no_pr_error(&out.stderr) || out.stderr.contains("Could not resolve to a PullRequest") {
                 return Ok(None);
             }
             return Err(command_failed("gh pr view", &out));

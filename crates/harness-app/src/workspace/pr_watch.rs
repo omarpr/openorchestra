@@ -2,12 +2,11 @@
 //! what the chip says, what the agent is told, and the state kept on disk.
 //! No GPUI and no I/O except `load` / `save`.
 
-// Wired into the app by later tasks.
-#![allow(dead_code)]
-
-use std::collections::{BTreeSet, HashMap};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::io;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::Mutex;
 
 use serde::{Deserialize, Serialize};
 
@@ -199,6 +198,7 @@ pub(crate) fn news_label(news: &PrNews) -> Option<String> {
 }
 
 /// The file the agent is pointed at.
+#[allow(dead_code)] // sent by a later task
 pub(crate) fn feedback_markdown(
     news: &PrNews,
     ci_text: Option<&str>,
@@ -255,6 +255,7 @@ pub(crate) fn feedback_markdown(
 }
 
 /// The one line typed into the agent's terminal.
+#[allow(dead_code)] // sent by a later task
 pub(crate) fn feedback_line(news: &PrNews, path: &Path) -> String {
     let what = news_label(news)
         .unwrap_or_default()
@@ -291,14 +292,60 @@ pub(crate) fn load(path: &Path) -> HashMap<String, MemberWatch> {
         .unwrap_or_default()
 }
 
-/// Temp file in the same directory, then rename.
+/// Temp file (a name no other save uses) in the same directory, then rename.
 pub(crate) fn save(path: &Path, map: &HashMap<String, MemberWatch>) -> io::Result<()> {
+    static TMP: AtomicU64 = AtomicU64::new(0);
     let dir = path.parent().unwrap_or_else(|| Path::new("."));
     std::fs::create_dir_all(dir)?;
-    let tmp = path.with_extension("json.tmp");
+    let tmp = path.with_extension(format!(
+        "json.{}.{}.tmp",
+        std::process::id(),
+        TMP.fetch_add(1, Ordering::Relaxed)
+    ));
     let json = serde_json::to_vec_pretty(map).map_err(io::Error::other)?;
     std::fs::write(&tmp, json)?;
-    std::fs::rename(&tmp, path)
+    std::fs::rename(&tmp, path).inspect_err(|_| {
+        let _ = std::fs::remove_file(&tmp);
+    })
+}
+
+/// A number for a save, taken on the UI thread when it is queued: later
+/// saves get larger ones.
+pub(crate) fn next_generation() -> u64 {
+    static GENERATION: AtomicU64 = AtomicU64::new(1);
+    GENERATION.fetch_add(1, Ordering::Relaxed)
+}
+
+/// [`save`], unless a save with a newer `generation` already wrote `path`:
+/// an older snapshot never replaces a newer one, whatever order the
+/// background threads run in.
+pub(crate) fn save_if_newer(
+    path: &Path,
+    generation: u64,
+    map: &HashMap<String, MemberWatch>,
+) -> io::Result<()> {
+    static WRITTEN: Mutex<BTreeMap<PathBuf, u64>> = Mutex::new(BTreeMap::new());
+    let mut written = WRITTEN.lock().unwrap_or_else(|e| e.into_inner());
+    if written.get(path).is_some_and(|&g| g >= generation) {
+        return Ok(());
+    }
+    save(path, map)?;
+    written.insert(path.to_path_buf(), generation);
+    Ok(())
+}
+
+/// The state after the PR is seen merged or closed, when that changes it.
+/// Only a known `Merged`/`Closed` clears; no status (`None`) or an open
+/// PR changes nothing.
+pub(crate) fn cleared_when_closed(
+    state: &MemberWatch,
+    pr_state: Option<forge::PrState>,
+) -> Option<MemberWatch> {
+    let closed = matches!(
+        pr_state,
+        Some(forge::PrState::Merged | forge::PrState::Closed)
+    );
+    (closed && !state.pending.is_empty()).then(|| dismissed(state))
 }
 
 #[cfg(test)]
@@ -629,5 +676,78 @@ mod tests {
         assert!(md.contains("rebase onto origin/main, resolve the conflicts, and push."));
         let md = feedback_markdown(&n, Some("log tail"), 2);
         assert!(md.contains("log tail") && !md.contains("- build"));
+    }
+    fn with_pending() -> MemberWatch {
+        MemberWatch {
+            ci_announced_head: Some("h".into()),
+            pending: PrNews {
+                conflict_base: Some("master".into()),
+                ..PrNews::default()
+            },
+            ..MemberWatch::default()
+        }
+    }
+
+    #[test]
+    fn only_a_known_merged_or_closed_pr_clears_pending() {
+        let s = with_pending();
+        for st in [forge::PrState::Merged, forge::PrState::Closed] {
+            let c = cleared_when_closed(&s, Some(st)).unwrap();
+            assert!(c.pending.is_empty());
+            assert_eq!(c.ci_announced_head, s.ci_announced_head);
+        }
+        assert!(cleared_when_closed(&s, Some(forge::PrState::Open)).is_none());
+        assert!(cleared_when_closed(&s, Some(forge::PrState::Draft)).is_none());
+        assert!(cleared_when_closed(&s, None).is_none());
+        assert!(cleared_when_closed(&MemberWatch::default(), Some(forge::PrState::Merged)).is_none());
+    }
+
+    #[test]
+    fn an_older_save_never_replaces_a_newer_one() {
+        let dir = std::env::temp_dir().join(format!("oo-prwatch-{}", std::process::id()));
+        let path = dir.join("pr-watch.json");
+        let mk = |head: &str| {
+            let mut m = HashMap::new();
+            m.insert(
+                "w".to_string(),
+                MemberWatch {
+                    ci_announced_head: Some(head.into()),
+                    ..MemberWatch::default()
+                },
+            );
+            m
+        };
+        save_if_newer(&path, 2, &mk("two")).unwrap();
+        save_if_newer(&path, 1, &mk("one")).unwrap();
+        assert_eq!(load(&path)["w"].ci_announced_head.as_deref(), Some("two"));
+        save_if_newer(&path, 3, &mk("three")).unwrap();
+        assert_eq!(load(&path)["w"].ci_announced_head.as_deref(), Some("three"));
+        assert!(next_generation() < next_generation());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn concurrent_saves_leave_valid_json_and_no_temp_files() {
+        let dir = std::env::temp_dir().join(format!("oo-prwatch-c-{}", std::process::id()));
+        let path = dir.join("pr-watch.json");
+        let handles: Vec<_> = (0..8)
+            .map(|i| {
+                let path = path.clone();
+                std::thread::spawn(move || {
+                    let mut m = HashMap::new();
+                    m.insert(format!("w{i}"), with_pending());
+                    for _ in 0..20 {
+                        save(&path, &m).unwrap();
+                    }
+                })
+            })
+            .collect();
+        for h in handles {
+            h.join().unwrap();
+        }
+        assert_eq!(load(&path).len(), 1);
+        let leftovers = std::fs::read_dir(&dir).unwrap().count();
+        assert_eq!(leftovers, 1);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

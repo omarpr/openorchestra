@@ -1024,6 +1024,11 @@ pub struct HarnessWorkspace {
     /// oo-remote: marks cache, phone server lifecycle, keep-awake.
     remote: remote::RemoteRuntime,
     _poller: Option<Poller>,
+    /// Watches the PRs of task members for reviews, failed CI and conflicts.
+    pr_watcher: Option<forge::PrWatcher>,
+    /// What the watcher remembers, by task slug then member worktree id. A
+    /// slug is present once its file on disk was read.
+    pr_watch: HashMap<String, HashMap<String, pr_watch::MemberWatch>>,
     /// One watcher for every StatusFile-signalled worktree (pi, Claude Code).
     status_source: Option<StatusFileSource>,
     /// Watches the selected root's files so the diff panel keeps up with an
