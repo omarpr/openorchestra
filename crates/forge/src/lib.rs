@@ -34,7 +34,7 @@ pub use issues::{
 };
 pub use poller::{BranchKey, BranchStatus, ForgeUpdate, Poller, PollerConfig};
 pub use review::{
-    repo_of_pr_url, MergeMethod, MergeMethods, PrReview, PrWatch, ReviewComment,
+    repo_of_pr_url, MergeMethod, MergeMethods, MergeOutcome, PrReview, PrWatch, ReviewComment,
 };
 pub use runner::{CommandOutput, CommandRunner, SystemRunner};
 pub use watcher::{PrWatcher, WatchReport, WatchTarget};

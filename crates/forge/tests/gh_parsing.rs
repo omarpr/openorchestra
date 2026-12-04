@@ -16,7 +16,7 @@ use std::sync::Mutex;
 
 use forge::{
     repo_of_pr_url, CheckStatus, CommandOutput, CommandRunner, CreatePrRequest, Forge, ForgeError,
-    GhCli, MergeMethod, PrState,
+    GhCli, MergeMethod, MergeOutcome, PrState,
 };
 
 const PR_OPEN: &str = include_str!("../fixtures/pr_open.json");
@@ -1321,6 +1321,55 @@ fn merge_pr_error_carries_stderr() {
             message: "X Pull request is not mergeable".into()
         }
     );
+}
+
+#[test]
+fn merge_and_confirm_reads_the_pr_back() {
+    let merge = "pr merge --squash -- https://github.com/o/r/pull/42";
+    let merged = PR_WATCH.replace("\"OPEN\"", "\"MERGED\"");
+    let gh = GhCli::with_runner(
+        FakeRunner::new(true)
+            .ok(merge, 0, "", "")
+            .ok(WATCH_ARGS, 0, &merged, ""),
+    );
+    assert_eq!(
+        gh.merge_and_confirm(repo(), WATCH_URL, MergeMethod::Squash),
+        Ok(MergeOutcome::Merged)
+    );
+    // A merge queue took it: gh exited 0, the PR is still open.
+    let gh = GhCli::with_runner(
+        FakeRunner::new(true)
+            .ok(merge, 0, "", "")
+            .ok(WATCH_ARGS, 0, PR_WATCH, ""),
+    );
+    assert_eq!(
+        gh.merge_and_confirm(repo(), WATCH_URL, MergeMethod::Squash),
+        Ok(MergeOutcome::Queued)
+    );
+    // The read-back failed: nothing is assumed.
+    let gh = GhCli::with_runner(
+        FakeRunner::new(true)
+            .ok(merge, 0, "", "")
+            .ok(WATCH_ARGS, 1, "", "HTTP 502"),
+    );
+    assert_eq!(
+        gh.merge_and_confirm(repo(), WATCH_URL, MergeMethod::Squash),
+        Ok(MergeOutcome::Unconfirmed)
+    );
+    // The merge itself failed: gh's words, and no read-back.
+    let gh = GhCli::with_runner(FakeRunner::new(true).ok(merge, 1, "", "not mergeable\n"));
+    assert!(gh
+        .merge_and_confirm(repo(), WATCH_URL, MergeMethod::Squash)
+        .is_err());
+}
+
+#[test]
+fn merge_outcome_from_state() {
+    assert_eq!(MergeOutcome::from_state(Some(PrState::Merged)), MergeOutcome::Merged);
+    assert_eq!(MergeOutcome::from_state(Some(PrState::Open)), MergeOutcome::Queued);
+    assert_eq!(MergeOutcome::from_state(Some(PrState::Draft)), MergeOutcome::Queued);
+    assert_eq!(MergeOutcome::from_state(Some(PrState::Closed)), MergeOutcome::Unconfirmed);
+    assert_eq!(MergeOutcome::from_state(None), MergeOutcome::Unconfirmed);
 }
 
 #[test]

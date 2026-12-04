@@ -77,6 +77,30 @@ impl MergeMethod {
     }
 }
 
+/// What a merge that `gh` accepted turned out to be, read back from the PR.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum MergeOutcome {
+    /// The PR is merged.
+    Merged,
+    /// The PR is still open: the repository's merge queue took it.
+    Queued,
+    /// The PR's state could not be read back (or was not what a merge
+    /// leaves); nothing is assumed.
+    Unconfirmed,
+}
+
+impl MergeOutcome {
+    /// The outcome for the PR's state as read after the merge (`None`:
+    /// unreadable).
+    pub fn from_state(state: Option<crate::PrState>) -> Self {
+        match state {
+            Some(crate::PrState::Merged) => MergeOutcome::Merged,
+            Some(crate::PrState::Open | crate::PrState::Draft) => MergeOutcome::Queued,
+            Some(crate::PrState::Closed) | None => MergeOutcome::Unconfirmed,
+        }
+    }
+}
+
 /// `owner/repo` of a `https://github.com/owner/repo/pull/N` URL; anything
 /// else (an issue, another host, garbage) is `None`.
 pub fn repo_of_pr_url(url: &str) -> Option<String> {

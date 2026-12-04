@@ -653,10 +653,12 @@ pub(crate) struct MergeDialog {
     /// it could not).
     methods: Option<Result<forge::MergeMethods, String>>,
     chosen: Option<forge::MergeMethod>,
-    merging: bool,
     /// `gh`'s error from the last merge, shown as is.
     error: Option<String>,
-    merged: bool,
+    /// What the merge `gh` accepted turned out to be. Whether one is
+    /// running is `HarnessWorkspace::merging_prs`, which outlives the
+    /// dialog.
+    done: Option<forge::MergeOutcome>,
 }
 
 /// A pending "you tried to edit a diff line — where should it open?" question.
@@ -1071,6 +1073,9 @@ pub struct HarnessWorkspace {
     /// Members (`task id/worktree id`) whose news Send is handing to their
     /// agent: the button waits, so a second press cannot type it twice.
     pr_news_sending: std::collections::HashSet<String>,
+    /// The URLs of the PRs a merge is running for, so a reopened dialog
+    /// cannot start a second one.
+    merging_prs: std::collections::HashSet<String>,
     /// One watcher for every StatusFile-signalled worktree (pi, Claude Code).
     status_source: Option<StatusFileSource>,
     /// Watches the selected root's files so the diff panel keeps up with an

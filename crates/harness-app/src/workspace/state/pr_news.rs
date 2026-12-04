@@ -9,8 +9,9 @@ use crate::workspace::{MergeDialog, MergeTarget};
 use futures::future::Either;
 
 /// The PRs to watch: those of the members of the tasks given (the active
-/// ones) whose PR is open or draft and has a URL, minus members `owned`
-/// says a factory run has. `pr_of(member)` is the member's PR, by whatever
+/// ones) whose PR is open or draft and has a github.com URL (the watcher
+/// cannot read another host's comments), minus members `owned` says a
+/// factory run has. `pr_of(member)` is the member's PR, by whatever
 /// the caller knows.
 fn watch_targets_from<'a>(
     tasks: impl IntoIterator<Item = &'a worktrees::Task>,
@@ -24,6 +25,9 @@ fn watch_targets_from<'a>(
             let Some((PrState::Open | PrState::Draft, Some(url))) = pr_of(member) else {
                 continue;
             };
+            if forge::repo_of_pr_url(&url).is_none() {
+                continue;
+            }
             let Some(repo_dir) = repo_root(member) else {
                 continue;
             };
@@ -40,9 +44,25 @@ fn watch_targets_from<'a>(
     targets
 }
 
+/// The `(slug, worktree id)` a report is for, when it is still one of the
+/// PRs being watched (`targets`: an active task's member, the same PR).
+/// A report that was in flight while its task was deleted or archived, or
+/// while the member moved to another PR, is for nothing.
+fn report_member<'a>(
+    key: &'a str,
+    pr_url: &str,
+    targets: &[WatchTarget],
+) -> Option<(&'a str, &'a str)> {
+    if !targets.iter().any(|t| t.key == key && t.pr_url == pr_url) {
+        return None;
+    }
+    key.split_once('/')
+}
+
 /// Fold a watcher result into one task's member states. Returns what was
 /// added (empty for a failed look, a gone PR, or nothing new). A failed look
-/// leaves the state untouched; a gone PR clears what is pending.
+/// leaves the state untouched; a gone PR clears what is pending; another PR
+/// than the state's starts from nothing (`watch::step`).
 fn fold_report(
     members: &mut HashMap<String, MemberWatch>,
     worktree_id: &str,
@@ -203,10 +223,60 @@ impl HarnessWorkspace {
     /// it does not pop open again with the next news.
     fn close_stale_pr_news_card(&mut self) {
         if let Some((task_id, worktree_id)) = &self.pr_news_card
-            && self.pr_news(task_id, worktree_id).is_none()
+            && self.pr_news_of_task(task_id, worktree_id).is_none()
         {
             self.pr_news_card = None;
         }
+    }
+
+    /// The slug of task `task_id`, which the watcher's state is keyed by
+    /// (a legacy task's id can differ from it). An unknown id is taken as
+    /// its own slug.
+    pub(crate) fn task_slug(&self, task_id: &str) -> String {
+        self.task_store
+            .get(task_id)
+            .map_or_else(|| task_id.to_string(), |t| t.slug.clone())
+    }
+
+    /// [`pr_news`](Self::pr_news) by task id.
+    pub(crate) fn pr_news_of_task(&self, task_id: &str, worktree_id: &str) -> Option<&PrNews> {
+        self.pr_news(&self.task_slug(task_id), worktree_id)
+    }
+
+    /// Task `task` is deleted: its members' watch state goes, in memory and
+    /// on disk (off the UI thread), so a task recreated under its slug
+    /// starts from nothing. A legacy task can share its slug with another;
+    /// then only this task's members are dropped from the file.
+    pub(crate) fn forget_pr_watch(&mut self, task: &worktrees::Task, cx: &mut Context<Self>) {
+        let path = watch::pr_watch_path(&self.data_dir, &task.slug);
+        if self
+            .pr_news_card
+            .as_ref()
+            .is_some_and(|(t, _)| *t == task.id)
+        {
+            self.pr_news_card = None;
+        }
+        let shared = self.task_store.tasks().iter().any(|t| t.slug == task.slug);
+        if shared {
+            let members = self
+                .pr_watch
+                .entry(task.slug.clone())
+                .or_insert_with(|| watch::load(&path));
+            for m in &task.members {
+                members.remove(&m.worktree_id);
+            }
+            let snapshot = members.clone();
+            queue_save(path, snapshot, cx);
+            return;
+        }
+        self.pr_watch.remove(&task.slug);
+        let generation = watch::next_generation();
+        cx.background_spawn(async move {
+            if let Err(e) = watch::remove_if_newer(&path, generation) {
+                log::warn!("could not remove {}: {e}", path.display());
+            }
+        })
+        .detach();
     }
 
     /// The PRs the watcher should look at now.
@@ -235,7 +305,11 @@ impl HarnessWorkspace {
     }
 
     pub(crate) fn apply_pr_watch(&mut self, report: WatchReport, cx: &mut Context<Self>) {
-        let Some((slug, worktree_id)) = report.key.split_once('/') else {
+        // Checked before the state is loaded: a stale report must not bring
+        // back what a deleted task dropped.
+        let targets = self.watch_targets();
+        let Some((slug, worktree_id)) = report_member(&report.key, &report.pr_url, &targets)
+        else {
             return;
         };
         let (slug, worktree_id) = (slug.to_string(), worktree_id.to_string());
@@ -254,7 +328,12 @@ impl HarnessWorkspace {
         queue_save(path, snapshot, cx);
         self.close_stale_pr_news_card();
         if let Some(label) = watch::news_label(&added) {
-            let task = self.task_store.get(&slug);
+            // By slug and member: a legacy task's id is not its slug, and
+            // two legacy tasks can share one.
+            let task = self
+                .task_store
+                .active()
+                .find(|t| t.slug == slug && t.members.iter().any(|m| m.worktree_id == worktree_id));
             let name = task.map_or(slug.clone(), |t| t.name.clone());
             let repo = task
                 .and_then(|t| t.members.iter().find(|m| m.worktree_id == worktree_id))
@@ -506,6 +585,26 @@ impl HarnessWorkspace {
 /// What the dialog says when `gh pr merge` failed without a word.
 const MERGE_FAILED: &str = "The merge failed";
 
+/// The PR a merge was started for, handed to its answer.
+struct MergedPr<'a> {
+    task_id: &'a str,
+    worktree_id: &'a str,
+    repo_dir: &'a Path,
+    url: &'a str,
+    number: u64,
+}
+
+/// The note for a merge's answer that came after its dialog closed.
+fn merge_note(outcome: forge::MergeOutcome, number: u64) -> String {
+    match outcome {
+        forge::MergeOutcome::Merged => format!("Merged #{number}"),
+        forge::MergeOutcome::Queued => format!("Added #{number} to the merge queue"),
+        forge::MergeOutcome::Unconfirmed => {
+            format!("Asked GitHub to merge #{number}; it has not confirmed the merge yet")
+        }
+    }
+}
+
 impl HarnessWorkspace {
     /// **Merge pull request…**: open the dialog for `target` and ask `gh`
     /// for the repository's merge methods off the UI thread. A conflict is
@@ -521,12 +620,8 @@ impl HarnessWorkspace {
             cx.notify();
             return;
         };
-        let slug = self
-            .task_store
-            .get(&target.task_id)
-            .map_or_else(|| target.task_id.clone(), |t| t.slug.clone());
         let conflicting = self
-            .pr_news(&slug, &target.worktree_id)
+            .pr_news_of_task(&target.task_id, &target.worktree_id)
             .is_some_and(|news| news.conflict_base.is_some());
         let MergeTarget {
             task_id,
@@ -545,9 +640,8 @@ impl HarnessWorkspace {
             conflicting,
             methods: None,
             chosen: None,
-            merging: false,
             error: None,
-            merged: false,
+            done: None,
         });
         cx.notify();
         let pr_url = url.clone();
@@ -576,25 +670,33 @@ impl HarnessWorkspace {
         .detach();
     }
 
+    /// Whether a merge of the PR at `url` is running: the dialog says so,
+    /// even reopened, and offers no second merge.
+    pub(crate) fn merging_pr(&self, url: &str) -> bool {
+        self.merging_prs.contains(url)
+    }
+
     /// Pick the merge method the dialog will use.
     pub(crate) fn choose_merge_method(&mut self, method: forge::MergeMethod, cx: &mut Context<Self>) {
         if let Some(dialog) = self.merge_dialog.as_mut()
-            && !dialog.merging
-            && !dialog.merged
+            && !self.merging_prs.contains(&dialog.url)
+            && dialog.done.is_none()
         {
             dialog.chosen = Some(method);
             cx.notify();
         }
     }
 
-    /// The dialog's **Merge**: `gh pr merge` with the chosen method, off the
-    /// UI thread. Never deletes the branch; never archives.
+    /// The dialog's **Merge**: `gh pr merge` with the chosen method, then
+    /// the PR read back (a merge queue may only have taken it), off the UI
+    /// thread. Never deletes the branch; never archives. One merge per PR
+    /// at a time, however often the dialog is closed and reopened.
     pub(crate) fn confirm_merge(&mut self, cx: &mut Context<Self>) {
         let Some(dialog) = self.merge_dialog.as_mut() else {
             return;
         };
-        if dialog.merging
-            || dialog.merged
+        if self.merging_prs.contains(&dialog.url)
+            || dialog.done.is_some()
             || merge_blocked_reason(dialog.draft, dialog.conflicting).is_some()
         {
             return;
@@ -602,51 +704,58 @@ impl HarnessWorkspace {
         let Some(method) = dialog.chosen else {
             return;
         };
-        dialog.merging = true;
         dialog.error = None;
         let (repo_dir, url) = (dialog.repo_dir.clone(), dialog.url.clone());
         let (task_id, worktree_id) = (dialog.task_id.clone(), dialog.worktree_id.clone());
+        let number = dialog.number;
+        self.merging_prs.insert(url.clone());
         cx.notify();
         let (dir, pr_url) = (repo_dir.clone(), url.clone());
         let merged = cx.background_spawn(async move {
             forge::GhCli::new()
-                .merge_pr(&dir, &pr_url, method)
+                .merge_and_confirm(&dir, &pr_url, method)
                 .map_err(|e| e.to_string())
         });
         cx.spawn(async move |view, cx| {
             let result = merged.await;
             let _ = view.update(cx, |ws, cx| {
-                ws.merge_finished(&task_id, &worktree_id, &repo_dir, &url, result, cx)
+                let pr = MergedPr {
+                    task_id: &task_id,
+                    worktree_id: &worktree_id,
+                    repo_dir: &repo_dir,
+                    url: &url,
+                    number,
+                };
+                ws.merge_finished(pr, result, cx)
             });
         })
         .detach();
     }
 
-    /// `gh pr merge` answered. Merged: the member's news is dismissed and
-    /// the repo's PR status re-read, whether or not the dialog is still
-    /// open. Failed: gh's error, as is, in the dialog.
+    /// `gh pr merge` answered. Merged: the member's news is dismissed.
+    /// Queued or unconfirmed: the news stays. Either way the repo's PR
+    /// status is re-read, and the dialog, if still open on this PR, says
+    /// what happened; closed, a note does. Failed: gh's error, as is, in
+    /// the dialog (closed: as a note).
     fn merge_finished(
         &mut self,
-        task_id: &str,
-        worktree_id: &str,
-        repo_dir: &Path,
-        url: &str,
-        result: Result<(), String>,
+        pr: MergedPr<'_>,
+        result: Result<forge::MergeOutcome, String>,
         cx: &mut Context<Self>,
     ) {
-        let dialog = self.merge_dialog.as_mut().filter(|d| d.url == url);
+        self.merging_prs.remove(pr.url);
+        let dialog = self.merge_dialog.as_mut().filter(|d| d.url == pr.url);
         match result {
-            Ok(()) => {
-                if let Some(dialog) = dialog {
-                    dialog.merging = false;
-                    dialog.merged = true;
+            Ok(outcome) => {
+                match dialog {
+                    Some(dialog) => dialog.done = Some(outcome),
+                    None => self.set_note(merge_note(outcome, pr.number)),
                 }
-                let slug = self
-                    .task_store
-                    .get(task_id)
-                    .map_or_else(|| task_id.to_string(), |t| t.slug.clone());
-                self.dismiss_pr_news(&slug, worktree_id, cx);
-                self.refresh_forge_repo(repo_dir);
+                if outcome == forge::MergeOutcome::Merged {
+                    let slug = self.task_slug(pr.task_id);
+                    self.dismiss_pr_news(&slug, pr.worktree_id, cx);
+                }
+                self.refresh_forge_repo(pr.repo_dir);
             }
             Err(why) => {
                 let why = if why.trim().is_empty() {
@@ -655,10 +764,7 @@ impl HarnessWorkspace {
                     why
                 };
                 match dialog {
-                    Some(dialog) => {
-                        dialog.merging = false;
-                        dialog.error = Some(why);
-                    }
+                    Some(dialog) => dialog.error = Some(why),
                     None => self.set_error_note(why),
                 }
             }
@@ -666,12 +772,9 @@ impl HarnessWorkspace {
         cx.notify();
     }
 
-    /// Cancel / Close / a click outside. Not while a merge is running: its
-    /// answer is to be seen.
+    /// Cancel / Close / a click outside, at any time: a running merge goes
+    /// on, and its answer comes as a note.
     pub(crate) fn close_merge_dialog(&mut self, cx: &mut Context<Self>) {
-        if self.merge_dialog.as_ref().is_some_and(|d| d.merging) {
-            return;
-        }
         self.merge_dialog = None;
         cx.notify();
     }
@@ -679,7 +782,11 @@ impl HarnessWorkspace {
     /// **Archive task**, offered once merged: the usual archive, with its
     /// confirmation. Only ever on the user's click.
     pub(crate) fn archive_merged_task(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        if !self.merge_dialog.as_ref().is_some_and(|d| d.merged) {
+        if !self
+            .merge_dialog
+            .as_ref()
+            .is_some_and(|d| d.done == Some(forge::MergeOutcome::Merged))
+        {
             return;
         }
         let Some(dialog) = self.merge_dialog.take() else {
@@ -770,6 +877,89 @@ mod tests {
             reviews: vec![],
         };
         (pr, vec![])
+    }
+
+    #[test]
+    fn watch_targets_skip_non_github_prs() {
+        let tasks = vec![task("live", false, &["gh", "ghe"])];
+        let targets = watch_targets_from(
+            &tasks,
+            |_| Some(PathBuf::from("/repo")),
+            |m| match m.worktree_id.as_str() {
+                "gh" => Some((PrState::Open, Some("https://github.com/o/r/pull/1".into()))),
+                _ => Some((PrState::Open, Some("https://ghe.example.com/o/r/pull/2".into()))),
+            },
+            |_, _| false,
+        );
+        let keys: Vec<_> = targets.iter().map(|t| t.key.as_str()).collect();
+        assert_eq!(keys, ["live/gh"]);
+    }
+
+    #[test]
+    fn report_for_a_non_target_is_ignored() {
+        let targets = vec![WatchTarget {
+            key: "live/org/repo-1".into(),
+            repo_dir: PathBuf::from("/repo"),
+            pr_url: "https://github.com/o/r/pull/1".into(),
+        }];
+        assert_eq!(
+            report_member("live/org/repo-1", "https://github.com/o/r/pull/1", &targets),
+            Some(("live", "org/repo-1"))
+        );
+        // A deleted or archived task's member: no longer a target.
+        assert_eq!(
+            report_member("gone/w", "https://github.com/o/r/pull/1", &targets),
+            None
+        );
+        // The member moved to another PR while this look was in flight.
+        assert_eq!(
+            report_member("live/org/repo-1", "https://github.com/o/r/pull/9", &targets),
+            None
+        );
+        assert_eq!(report_member("live/org/repo-1", "https://github.com/o/r/pull/1", &[]), None);
+    }
+
+    #[test]
+    fn fold_with_another_pr_url_starts_over() {
+        let (mut pr, _) = pr_with_comment_state();
+        pr.checks.clear();
+        pr.mergeable = Some("CONFLICTING".into());
+        let comment = ReviewComment {
+            id: 5,
+            author: "bob".into(),
+            body: "fix".into(),
+            path: "a.rs".into(),
+            line: Some(1),
+            url: "https://github.com/o/r/pull/1#c5".into(),
+        };
+        let mut members = HashMap::new();
+        let first = fold_report(&mut members, "w", "me", Ok(Some((pr.clone(), vec![comment.clone()]))));
+        assert!(first.unread && first.conflict_base.is_some());
+        members.insert("w".into(), watch::dismissed(&members["w"]));
+        // The same PR: nothing new.
+        let again = fold_report(&mut members, "w", "me", Ok(Some((pr.clone(), vec![comment.clone()]))));
+        assert!(again.is_empty());
+        // A new PR on the member (or a task recreated under the slug).
+        let mut other = pr.clone();
+        other.url = "https://github.com/o/r/pull/2".into();
+        let added = fold_report(&mut members, "w", "me", Ok(Some((other, vec![comment]))));
+        assert!(added.unread);
+        assert_eq!(added.comments.len(), 1);
+        assert_eq!(added.conflict_base.as_deref(), Some("master"));
+        assert_eq!(members["w"].pr_url, "https://github.com/o/r/pull/2");
+    }
+
+    #[test]
+    fn merge_notes() {
+        assert_eq!(merge_note(forge::MergeOutcome::Merged, 42), "Merged #42");
+        assert_eq!(
+            merge_note(forge::MergeOutcome::Queued, 42),
+            "Added #42 to the merge queue"
+        );
+        assert_eq!(
+            merge_note(forge::MergeOutcome::Unconfirmed, 42),
+            "Asked GitHub to merge #42; it has not confirmed the merge yet"
+        );
     }
 
     #[test]

@@ -9,7 +9,8 @@ use crate::issues::{repo_of_url, Issue};
 use crate::runner::{CommandOutput, CommandRunner, SystemRunner};
 use crate::{
     Attachment, CheckDetail, CheckRun, CheckStatus, CreatePrRequest, Forge, ForgeError, HeadChecks,
-    MergeMethod, MergeMethods, PrInfo, PrReview, PrState, PrWatch, ReviewComment, MAX_ATTACHMENTS,
+    MergeMethod, MergeMethods, MergeOutcome, PrInfo, PrReview, PrState, PrWatch, ReviewComment,
+    MAX_ATTACHMENTS,
 };
 
 /// `gh`-CLI-backed [`Forge`]. Reuses the user's `gh auth login` — zero auth
@@ -407,6 +408,23 @@ impl<R: CommandRunner> GhCli<R> {
         Err(ForgeError::CommandFailed {
             message: out.stderr.trim().to_string(),
         })
+    }
+
+    /// [`merge_pr`](Self::merge_pr), then read the PR back: in a repository
+    /// with a merge queue, `gh pr merge` succeeding may only have queued it.
+    pub fn merge_and_confirm(
+        &self,
+        repo_dir: &Path,
+        pr_url: &str,
+        method: MergeMethod,
+    ) -> Result<MergeOutcome, ForgeError> {
+        self.merge_pr(repo_dir, pr_url, method)?;
+        let state = self
+            .pr_watch(repo_dir, pr_url)
+            .ok()
+            .flatten()
+            .map(|w| w.state);
+        Ok(MergeOutcome::from_state(state))
     }
 
     fn run_gh(&self, repo_dir: &Path, args: &[&str]) -> Result<CommandOutput, ForgeError> {

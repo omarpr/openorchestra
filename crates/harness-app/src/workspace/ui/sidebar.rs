@@ -732,7 +732,12 @@ impl HarnessWorkspace {
             .and_then(|member| self.worktree_pull_request(&member.worktree_id, &member.branch));
         let menu_pr = pr_menu_target(task_pr);
         let menu_merge = task.members.first().filter(|_| !multi).and_then(|member| {
-            super::merge_dialog::merge_target(Some(&task.id), &member.worktree_id, task_pr)
+            super::merge_dialog::merge_target(
+                Some(&task.id),
+                &member.worktree_id,
+                task_pr,
+                self.factory_run_owns_member(&task.id, &member.path),
+            )
         });
         let coord_focused = multi
             && !self.center_covered()
@@ -1098,8 +1103,12 @@ impl HarnessWorkspace {
             let label = m.repo.clone();
             let pr = self.worktree_pull_request(&m.worktree_id, &m.branch);
             let pr_for_menu = pr_menu_target(pr);
-            let merge_for_menu =
-                super::merge_dialog::merge_target(Some(&task.id), &m.worktree_id, pr);
+            let merge_for_menu = super::merge_dialog::merge_target(
+                Some(&task.id),
+                &m.worktree_id,
+                pr,
+                self.factory_run_owns_member(&task.id, &m.path),
+            );
             let member_menu_id = tid.clone();
             members = members.child(
                 div()

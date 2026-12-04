@@ -288,6 +288,7 @@ impl HarnessWorkspace {
             pr_watch: HashMap::new(),
             pr_news_card: None,
             pr_news_sending: Default::default(),
+            merging_prs: Default::default(),
             status_source,
             diff_watch,
             git_watch,

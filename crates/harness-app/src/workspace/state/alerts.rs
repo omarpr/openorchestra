@@ -501,7 +501,9 @@ impl HarnessWorkspace {
             Selection::Task {
                 task_id,
                 member_id: Some(member),
-            } if self.pr_news(task_id, member).is_some() => Some((task_id.clone(), member.clone())),
+            } if self.pr_news_of_task(task_id, member).is_some() => {
+                Some((task_id.clone(), member.clone()))
+            }
             _ => None,
         };
         self.select(sel, window, cx);

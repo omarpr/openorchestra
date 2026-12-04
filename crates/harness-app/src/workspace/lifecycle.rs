@@ -526,7 +526,11 @@ impl HarnessWorkspace {
                     .mark_archived(tid)
                     .map_err(|e| e.to_string()),
                 EndKind::Delete => {
-                    self.task_store.remove(tid);
+                    // Its PR watch state goes with it: a task recreated
+                    // under the slug starts from nothing.
+                    if let Some(task) = self.task_store.remove(tid) {
+                        self.forget_pr_watch(&task, cx);
+                    }
                     Ok(())
                 }
             };

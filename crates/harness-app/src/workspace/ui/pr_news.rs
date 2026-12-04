@@ -44,8 +44,9 @@ impl HarnessWorkspace {
         worktree_id: &str,
         cx: &mut Context<Self>,
     ) -> Option<AnyElement> {
-        // A task's id is its slug, which the watcher's state is keyed by.
-        let news = self.pr_news(task_id, worktree_id)?;
+        // The watcher's state is keyed by the task's slug, which a legacy
+        // task's id is not.
+        let news = self.pr_news_of_task(task_id, worktree_id)?;
         let label = watch::news_label(news)?;
         let color = if news.ci_failed_head.is_some() || news.conflict_base.is_some() {
             hx.red
@@ -167,7 +168,8 @@ impl HarnessWorkspace {
                 .tooltip(tip("Mark this as seen without sending it"))
                 .on_click(cx.listener(move |ws, _, _, cx| {
                     cx.stop_propagation();
-                    ws.dismiss_pr_news(&tid, &wid, cx);
+                    let slug = ws.task_slug(&tid);
+                    ws.dismiss_pr_news(&slug, &wid, cx);
                 }))
                 .child("Dismiss")
         };
