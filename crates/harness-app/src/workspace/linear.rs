@@ -947,10 +947,35 @@ impl super::HarnessWorkspace {
     /// failure is a note; the run never waits on Linear.
     pub(crate) fn linear_flush(&mut self, cx: &mut gpui::Context<Self>) {
         for (run_id, event) in std::mem::take(&mut self.linear.pending) {
-            let Some(ticket) = self.factory_take_linear_event(&run_id, &event, cx) else {
+            let Some(target) = self.factory_take_ticket_event(&run_id, &event, cx) else {
                 continue;
             };
             let body = event.comment();
+            let ticket = match target {
+                super::factory::TicketTarget::Linear(ticket) => ticket,
+                super::factory::TicketTarget::GitHub(issue) => {
+                    // gh may block on the network or the keychain, so even
+                    // finding it runs off the UI thread.
+                    cx.spawn(async move |ws, cx| {
+                        let (repo, number) = (issue.repo.clone(), issue.number);
+                        let posted = cx
+                            .background_executor().spawn(async move {
+                                let gh = forge::GhCli::new();
+                                gh.issue_comment(&issue.repo_dir, issue.number, &body)
+                            })
+                            .await;
+                        if let Err(e) = posted {
+                            ws.update(cx, |ws, cx| {
+                                ws.set_error_note(format!("Couldn't comment on {repo}#{number} on GitHub ({e})."));
+                                cx.notify();
+                            })
+                            .ok();
+                        }
+                    })
+                    .detach();
+                    continue;
+                }
+            };
             let kept = self.linear.conn.clone();
             let epoch = self.linear.epoch.clone();
             cx.spawn(async move |ws, cx| {

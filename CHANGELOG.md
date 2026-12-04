@@ -15,7 +15,7 @@ Unreleased is empty.
 ### Added
 
 - Muse Code (Meta's `muse`) and Google Antigravity (`agy`) run as agents: in agent tabs and as a task's agent, with their logos, install commands in the Agents tab, and on the phone remote. A restart after the agent went missing continues its last conversation in that folder. The sidebar shows when each one is working and when its turn ends; Muse also reports what it's doing and when it waits for your approval, from its documented hooks (only the turn signals have been seen from a real run so far). Antigravity has no waiting signal. Muse's status hooks ride on its launch line and write nothing into your project; Antigravity's go in `.agents/hooks.json`, which is excluded from git locally and left alone when your repo tracks it. Like Kimi, they don't run factory stages, task briefs or reviews yet.
-- New Task picks GitHub issues as well as Linear tickets: one box searches both (#123 finds an issue), and a picked issue names the task, fills the brief and is attached for every agent. GitHub goes through gh, so there's nothing new to sign in to.
+- New Task picks GitHub issues as well as Linear tickets: one box searches both (#123 finds an issue), and a picked issue names the task, fills the brief and is attached for every agent. GitHub goes through gh, so there's nothing new to sign in to. The factory comments its PR on the issue, and the PR closes it when merged.
 
 ## 1.8.1 - 2026-12-03
 

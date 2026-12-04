@@ -2837,6 +2837,13 @@ pub(crate) fn sync_cut<'a>(item: Option<u32>, cut_from: Option<&'a str>, onto: &
     cut_from.filter(|_| item.is_some_and(|k| k > 1)).map(|c| (c, onto))
 }
 
+/// Where a task's run reports: the Linear ticket or GitHub issue it came from.
+#[derive(Debug, Clone, PartialEq)]
+pub(crate) enum TicketTarget {
+    Linear(worktrees::LinearTicketRef),
+    GitHub(worktrees::GithubIssueRef),
+}
+
 /// Where an item's PR sits in its stack, for its body: part `k` of `n` of
 /// the idea named `idea`, over the PR `below` (none for item 1), built to
 /// the plan document at `plan_path`.
@@ -2847,6 +2854,26 @@ pub(crate) struct ItemPart {
     pub(crate) idea: String,
     pub(crate) below: Option<String>,
     pub(crate) plan_path: Option<String>,
+}
+
+/// The GitHub issue a PR closes: a stack item's PR is one part of the work,
+/// so only the PR of a run that is not an item closes the issue.
+pub(crate) fn closes_for<'a>(
+    part: Option<&ItemPart>,
+    issue: Option<&'a worktrees::GithubIssueRef>,
+) -> Option<&'a worktrees::GithubIssueRef> {
+    issue.filter(|_| part.is_none())
+}
+
+/// `req` with a `Closes owner/name#N` line, so merging it closes the issue:
+/// before the factory footer's separator, or at the end without one.
+pub(crate) fn with_closes(mut req: forge::CreatePrRequest, issue: &worktrees::GithubIssueRef) -> forge::CreatePrRequest {
+    let line = format!("\n\nCloses {}#{}", issue.repo, issue.number);
+    match req.body.rfind("\n\n---\n") {
+        Some(at) => req.body.insert_str(at, &line),
+        None => req.body.push_str(&line),
+    }
+    req
 }
 
 /// How many items idea `idea`'s plan was split into, for its items' PR
@@ -6203,22 +6230,25 @@ impl HarnessWorkspace {
     /// the sidebar entry and an open view show the change; the caller's own
     /// notify repaints them.
     /// For [`Self::linear_flush`]: mark `event` posted on run `run_id` and
-    /// save the run, giving the ticket of its task to post it on; `None`
-    /// when the task has no ticket or the run already posted it.
-    pub(super) fn factory_take_linear_event(
+    /// save the run, giving the ticket or issue of its task to post it on;
+    /// `None` when the task has neither or the run already posted it.
+    pub(super) fn factory_take_ticket_event(
         &mut self,
         run_id: &str,
         event: &::linear::Event,
         cx: &mut App,
-    ) -> Option<worktrees::LinearTicketRef> {
+    ) -> Option<TicketTarget> {
         let tasks_root = self.data_dir.join("tasks");
         let live = self.factory.runs.get_mut(run_id)?;
-        let ticket = worktrees::read_task_linear(&tasks_root, &live.task_slug)?;
+        // Linear wins for a task that somehow has both.
+        let target = worktrees::read_task_linear(&tasks_root, &live.task_slug)
+            .map(TicketTarget::Linear)
+            .or_else(|| worktrees::read_task_github(&tasks_root, &live.task_slug).map(TicketTarget::GitHub))?;
         if !super::linear::take_event(&mut live.run.linear_posted, event) {
             return None;
         }
         self.save_factory_run(run_id, cx);
-        Some(ticket)
+        Some(target)
     }
 
     fn save_factory_run(&mut self, run_id: &str, cx: &mut App) {
@@ -7660,11 +7690,17 @@ impl HarnessWorkspace {
         let member = self.factory_member(run_id);
         let proof = PrProof::of(&live.run, &live.blueprint, &live.cwd);
         let part = self.factory_item_part(run_id);
+        let issue = worktrees::read_task_github(&self.data_dir.join("tasks"), &live.task_slug);
+        let closes = closes_for(part.as_ref().map(|(p, _)| p), issue.as_ref());
         let build = |proof: Option<&PrProof>| -> Result<Option<forge::CreatePrRequest>, String> {
             let req = handoff_request_with(&live.run, member, proof)?;
             Ok(match (req, &part) {
                 (Some(req), Some((part, base))) => Some(stack_pr(req, part, base.clone())),
-                (req, _) => req,
+                (Some(req), None) => Some(match closes {
+                    Some(issue) => with_closes(req, issue),
+                    None => req,
+                }),
+                (None, _) => None,
             })
         };
         pr_plan(proof, build)
@@ -9952,6 +9988,54 @@ impl HarnessWorkspace {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn gh_issue() -> worktrees::GithubIssueRef {
+        worktrees::GithubIssueRef {
+            repo: "o/r".into(),
+            number: 5,
+            url: "https://github.com/o/r/issues/5".into(),
+            repo_dir: "/w/r".into(),
+        }
+    }
+
+    fn pr_with(body: &str) -> forge::CreatePrRequest {
+        forge::CreatePrRequest {
+            branch: "feat".into(),
+            title: "t".into(),
+            body: body.into(),
+            base: None,
+            draft: true,
+            attach: Vec::new(),
+        }
+    }
+
+    #[test]
+    fn closes_goes_before_the_footer() {
+        let req = with_closes(pr_with("b\n\n---\nOpened as a draft…"), &gh_issue());
+        assert_eq!(req.body, "b\n\nCloses o/r#5\n\n---\nOpened as a draft…");
+        // The last separator is the footer's, not one inside the body.
+        let req = with_closes(pr_with("a\n\n---\nb\n\n---\nfoot"), &gh_issue());
+        assert_eq!(req.body, "a\n\n---\nb\n\nCloses o/r#5\n\n---\nfoot");
+        // No footer: appended.
+        assert_eq!(with_closes(pr_with("b"), &gh_issue()).body, "b\n\nCloses o/r#5");
+    }
+
+    #[test]
+    fn stack_items_do_not_close_the_issue() {
+        let issue = gh_issue();
+        let part = ItemPart { k: 1, n: 2, idea: "i".into(), below: None, plan_path: None };
+        assert_eq!(closes_for(Some(&part), Some(&issue)), None);
+        assert_eq!(closes_for(None, Some(&issue)), Some(&issue));
+        assert_eq!(closes_for(None, None), None);
+    }
+
+    #[test]
+    fn github_event_is_taken_once() {
+        let mut posted = Vec::new();
+        let event = ::linear::Event::PrOpened("https://github.com/o/r/pull/1".into());
+        assert!(super::super::linear::take_event(&mut posted, &event));
+        assert!(!super::super::linear::take_event(&mut posted, &event));
+    }
 
     // R7: a factory job runs nothing in a worktree whose `commondir` was
     // pointed at a planted repository, and says so with the fixed note.
