@@ -4298,6 +4298,7 @@ dependencies = [
  "objc2-user-notifications",
  "objc2-video-toolbox",
  "objc2-web-kit",
+ "oo-cli",
  "oo-remote",
  "oo-session",
  "os-compat",
@@ -7138,6 +7139,16 @@ name = "once_cell_polyfill"
 version = "1.70.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "a4895175b425cb1f87721b59f0f286c2092bd4af812243672510e1ac53e2e0ad"
+
+[[package]]
+name = "oo-cli"
+version = "0.1.0"
+dependencies = [
+ "getrandom 0.4.1",
+ "libc",
+ "serde_json",
+ "sha2",
+]
 
 [[package]]
 name = "oo-remote"

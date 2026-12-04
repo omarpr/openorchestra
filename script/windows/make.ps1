@@ -365,6 +365,10 @@ function Invoke-Dist {
     # The tmux stand-in agent sessions run in; the app looks for it beside itself.
     Copy-Item (Join-Path $bin "oo-session.exe") $out
     if (Test-Path $strip) { Invoke-Native $strip @("--strip-all", (Join-Path $out "oo-session.exe")) }
+    # `oo`, the command task agents use to work together; the app puts its
+    # own folder on their PATH.
+    Copy-Item (Join-Path $bin "oo.exe") $out
+    if (Test-Path $strip) { Invoke-Native $strip @("--strip-all", (Join-Path $out "oo.exe")) }
     Copy-Item (Join-Path $bin "WebView2Loader.dll") $out
     # Windows Terminal's ConPTY (see Use-ConPty), which build.rs put there.
     Copy-Item (Join-Path $bin "conpty.dll"), (Join-Path $bin "OpenConsole.exe") $out

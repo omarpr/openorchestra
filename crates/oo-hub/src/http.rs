@@ -4,9 +4,10 @@
 //!
 //! All API endpoints are `POST` with a JSON body and `Authorization: Bearer
 //! <token>`: `/v1/agents`, `/v1/tasks`, `/v1/ask`, `/v1/reply`, `/v1/spawn`,
-//! `/v1/wait`. `GET /v1/hello` needs no token and returns only
-//! `{"nonce": …}` (the value in `hub.json`), so the CLI can check it reached
-//! this hub before it sends a token. Errors are `{"error": <message>,
+//! `/v1/wait`. `GET /v1/hello?c=<64 hex>` needs no token and returns
+//! `{"hash": hex(sha256(nonce || c))}`, where `nonce` is the value in
+//! `hub.json`: the CLI checks it reached the hub that wrote that file before
+//! it sends a token, and the nonce itself is never sent. Errors are `{"error": <message>,
 //! "code": <code>}` with the status of [`ApiError`](crate::ApiError).
 //!
 //! Requests carrying an `Origin` header, or a `Host` other than
@@ -258,8 +259,15 @@ fn read_request(
         return write_error(stream, &ApiError::bad_request("bad Content-Length"));
     };
 
+    let (path, query) = path.split_once('?').unwrap_or((path, ""));
     if method == "GET" && path == "/v1/hello" {
-        return write_json(stream, 200, &json!({ "nonce": hub.nonce }));
+        return match hello_challenge(query) {
+            Some(c) => write_json(stream, 200, &json!({ "hash": hello_hash(&hub.nonce, c) })),
+            None => write_error(
+                stream,
+                &ApiError::bad_request("send a challenge: /v1/hello?c=<64 hex characters>"),
+            ),
+        };
     }
 
     // The token is checked before the body is read or anything is routed.
@@ -309,6 +317,27 @@ fn read_request(
         Ok(v) => write_json(stream, 200, &v),
         Err(e) => write_error(stream, &e),
     }
+}
+
+/// The `c` query parameter of `/v1/hello`: exactly 64 hex characters (32
+/// random bytes, chosen fresh by the client for each check).
+fn hello_challenge(query: &str) -> Option<&str> {
+    let c = query.split('&').find_map(|kv| kv.strip_prefix("c="))?;
+    (c.len() == 64 && c.bytes().all(|b| b.is_ascii_hexdigit())).then_some(c)
+}
+
+/// What `/v1/hello?c=<challenge>` answers: lowercase hex of
+/// `sha256(nonce || challenge)`, hashing the ASCII nonce string from
+/// `hub.json` followed by the ASCII challenge exactly as sent (no hex
+/// decoding). Only a process that knows the nonce can produce it, and a
+/// fresh challenge means an old answer can't be replayed; the nonce itself
+/// never goes over the wire. `oo-cli` computes the same thing.
+fn hello_hash(nonce: &str, challenge: &str) -> String {
+    use sha2::{Digest, Sha256};
+    let mut h = Sha256::new();
+    h.update(nonce.as_bytes());
+    h.update(challenge.as_bytes());
+    h.finalize().iter().map(|b| format!("{b:02x}")).collect()
 }
 
 /// Answer, then read and drop the unread body (bounded, nothing kept).

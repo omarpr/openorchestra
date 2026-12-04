@@ -463,7 +463,8 @@ pub struct Hub {
     shutting_down: AtomicBool,
     /// The hub's folder (`tokens.json`, `requests.json`, `hub.json`).
     dir: PathBuf,
-    /// Random per start; in `hub.json` and `GET /v1/hello`.
+    /// Random per start; in `hub.json`. `GET /v1/hello` proves knowledge of
+    /// it (a hash with the client's challenge) without sending it.
     nonce: String,
 }
 

@@ -1298,6 +1298,14 @@ fn raw(addr: &str, bytes: &[u8]) -> String {
     resp
 }
 
+fn sha256_hex(bytes: &[u8]) -> String {
+    use sha2::Digest;
+    sha2::Sha256::digest(bytes)
+        .iter()
+        .map(|b| format!("{b:02x}"))
+        .collect()
+}
+
 fn status_of(resp: &str) -> u16 {
     resp.split_whitespace()
         .nth(1)
@@ -1462,7 +1470,7 @@ fn open_asks_and_cards_are_capped_per_tab() {
 }
 
 #[test]
-fn hub_json_carries_a_nonce_that_hello_confirms() {
+fn hello_proves_the_nonce_without_sending_it() {
     let r = rig();
     let hub_json: Value =
         serde_json::from_str(&std::fs::read_to_string(r.hub_dir.join("hub.json")).unwrap())
@@ -1470,14 +1478,42 @@ fn hub_json_carries_a_nonce_that_hello_confirms() {
     assert_eq!(hub_json["pid"], std::process::id());
     let nonce = hub_json["nonce"].as_str().unwrap().to_string();
     assert!(nonce.len() >= 32);
-    // No token needed; only the nonce comes back.
-    let resp = raw(
-        &r.hub.addr().to_string(),
-        format!("GET /v1/hello HTTP/1.1\r\nHost: {}\r\n\r\n", r.hub.addr()).as_bytes(),
-    );
+    // No token needed. The client sends a fresh challenge and gets back
+    // sha256(nonce || challenge) as hex; the nonce itself is never sent.
+    let hello = |query: &str| {
+        raw(
+            &r.hub.addr().to_string(),
+            format!(
+                "GET /v1/hello{query} HTTP/1.1\r\nHost: {}\r\n\r\n",
+                r.hub.addr()
+            )
+            .as_bytes(),
+        )
+    };
+    let challenge = "ab".repeat(32);
+    let resp = hello(&format!("?c={challenge}"));
     assert_eq!(status_of(&resp), 200, "{resp}");
     let body: Value = serde_json::from_str(resp.split_once("\r\n\r\n").unwrap().1).unwrap();
-    assert_eq!(body, json!({ "nonce": nonce }));
+    let want = sha256_hex(format!("{nonce}{challenge}").as_bytes());
+    assert_eq!(body, json!({ "hash": want }));
+    // Another challenge, another hash.
+    let other = hello(&format!("?c={}", "cd".repeat(32)));
+    assert_ne!(
+        other.split_once("\r\n\r\n").unwrap().1,
+        resp.split_once("\r\n\r\n").unwrap().1
+    );
+    // No challenge, or a malformed one, is 400; the nonce never appears.
+    for q in [
+        "",
+        "?c=",
+        "?c=xyz",
+        &format!("?c={}", "ab".repeat(31)),
+        &format!("?c={}", "g".repeat(64)),
+    ] {
+        let resp = hello(q);
+        assert_eq!(status_of(&resp), 400, "{q}: {resp}");
+        assert!(!resp.contains(&nonce), "{q}: {resp}");
+    }
     // A new start gets a new nonce; stopping removes the file.
     let r = restart(r);
     let again: Value =

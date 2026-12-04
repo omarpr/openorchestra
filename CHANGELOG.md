@@ -19,6 +19,7 @@ Unreleased is empty.
 - A task's pull request is watched: new review comments (from anyone but you, bots included), failing CI and merge conflicts show on the task's row and as a notification, and **Send to agent** hands them to the task's agent. Nothing is typed into a terminal unless you press it. The first time a pull request is watched, the comments already on it show once, as unread.
 - Merge a task's pull request from its row menu: the dialog offers the repository's allowed merge methods, squash first, and once the pull request is merged offers to archive the task. In a repository with a merge queue it says the pull request was added to the queue.
 - Archived tasks can be restored: Archived tasks in the sidebar lists them, and Restore brings a task's worktrees back from their kept branches at the same folders (from GitHub if a branch is gone locally), so agents can pick up their earlier conversations. Delete… removes one for good.
+- Agents can work together: an `oo` command in every task agent lists agents, asks one and gets its reply, and asks you to let a helper agent join any task as a new tab.
 
 ### Fixed
 
