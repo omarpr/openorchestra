@@ -9,6 +9,7 @@
 use ::factory::{Blueprint, RunState, StageAttempt};
 
 use super::super::*;
+use super::factory_reader::expand_button;
 use super::factory_view::{
     Expand, RETRY_TIP, ReviewAnswers, RunPane, RunPaneKey, attempt_open, board_entry, default_tab, fv_button,
     next_tab, now_secs, pane_mut, worker_label,
@@ -23,8 +24,12 @@ use crate::workspace::factory_board::{
     quiet_count, result_markdown, result_text, stage_about,
 };
 
-/// The lines a tab's panel shows before it scrolls.
+/// The lines a tab's panel shows at least before it scrolls, in a short
+/// window.
 const EXPANDED_MAX_LINES: usize = 10;
+/// The share of the window's height a tab's panel grows to before it
+/// scrolls.
+const PANEL_WINDOW_SHARE: f32 = 0.6;
 /// A tab's panel's padding (each side).
 const PANEL_PAD: f32 = 10.0;
 /// The height of an attempt's tab strip.
@@ -62,17 +67,75 @@ pub(super) struct VerifyRecord {
     pub(super) gotchas: Vec<String>,
 }
 
+/// The most a tab's panel grows to in a window `viewport_h` tall before it
+/// scrolls: [`PANEL_WINDOW_SHARE`] of it, and never less than
+/// [`EXPANDED_MAX_LINES`] lines.
+pub(super) fn panel_max_h(viewport_h: f32) -> f32 {
+    let lines = EXPANDED_MAX_LINES as f32 * EDITOR_LINE_H + 2.0 * PANEL_PAD + 2.0;
+    (viewport_h * PANEL_WINDOW_SHARE).max(lines)
+}
+
+/// Whether a scroll box that can scroll `max_offset_y` down keeps the
+/// wheel to itself: only one with more to show than fits. One that fits
+/// leaves the wheel to the page around it.
+pub(super) fn keeps_wheel(max_offset_y: f32) -> bool {
+    max_offset_y > 0.0
+}
+
+/// Scroll box `el`, its scroll kept in `handle`: a wheel over it scrolls it
+/// and not the page it sits in, while it has more to show ([`keeps_wheel`]).
+///
+/// gpui scrolls every scroll box under the pointer by the whole wheel, inner
+/// and outer alike, and none stops the event. A box's own scroll runs before
+/// its `on_scroll` listeners (they are registered first, and the bubble phase
+/// runs listeners last-registered first), and both before those of the boxes
+/// around it, so stopping the event here lets the box scroll and keeps the
+/// page still. `occlude()` would block the wheel too, but also every click
+/// and hover behind the box.
+pub(super) fn contain_scroll(el: gpui::Stateful<gpui::Div>, handle: &gpui::ScrollHandle) -> gpui::Stateful<gpui::Div> {
+    let kept = handle.clone();
+    el.track_scroll(handle).on_scroll(move |_, _, cx| {
+        if keeps_wheel(f32::from(kept.max_offset().y)) {
+            cx.stop_propagation();
+        }
+    })
+}
+
+/// The label of part `part`'s tab.
+pub(super) fn part_label(part: Expand) -> &'static str {
+    match part {
+        Expand::Prompt => "Prompt",
+        Expand::Inputs => "Inputs",
+        Expand::Result => "Result",
+    }
+}
+
+/// The reader's title for `part` of `stage`'s attempt `attempt` (its number
+/// within the stage), or, with no attempt, for review output `part`.
+pub(super) fn reader_title(stage: &str, attempt: Option<u32>, part: &str) -> String {
+    match attempt {
+        Some(n) => format!("{stage} · attempt {n} · {part}"),
+        None => format!("{stage} · {part}"),
+    }
+}
+
+/// Whether formatted text `source` gets an **Expand** to the reader: any
+/// with something in it.
+pub(super) fn reader_opens(source: &str) -> bool {
+    !source.trim().is_empty()
+}
+
 /// A bordered box `id` for review value `markdown`, tall enough for `lines`
-/// lines before it scrolls.
+/// lines before it scrolls, its scroll kept in `scroll`.
 fn value_box(
     id: impl Into<gpui::SharedString>,
     markdown: &Entity<markdown::Markdown>,
     lines: usize,
+    scroll: &gpui::ScrollHandle,
     hx: &HarnessTheme,
     cx: &App,
 ) -> gpui::Stateful<gpui::Div> {
-    div()
-        .id(id.into())
+    contain_scroll(div().id(id.into()), scroll)
         .max_h(px(lines as f32 * EDITOR_LINE_H + VALUE_BOX_CHROME_H))
         .overflow_y_scroll()
         .px_2()
@@ -182,8 +245,13 @@ pub(super) fn copy_button(
 
 /// A plan's coverage as a table in a value box (review item `i`): each
 /// requirement and the items that deliver it, a requirement no item of
-/// the plan delivers in the warning colour.
-fn coverage_table(i: usize, rows: &[CoverageRow], hx: &HarnessTheme) -> gpui::Stateful<gpui::Div> {
+/// the plan delivers in the warning colour. Its scroll is kept in `scroll`.
+fn coverage_table(
+    i: usize,
+    rows: &[CoverageRow],
+    scroll: &gpui::ScrollHandle,
+    hx: &HarnessTheme,
+) -> gpui::Stateful<gpui::Div> {
     let cell = |text: String, color: Rgba| div().text_xs().text_color(color).child(text);
     let head = div()
         .flex()
@@ -202,8 +270,7 @@ fn coverage_table(i: usize, rows: &[CoverageRow], hx: &HarnessTheme) -> gpui::St
             .child(cell(row.requirement.clone(), color).flex_1().min_w_0())
             .child(cell(row.items.clone(), color).flex_none())
     });
-    div()
-        .id(gpui::SharedString::from(format!("factory-review-coverage-{i}")))
+    contain_scroll(div().id(coverage_id(i)), scroll)
         .flex()
         .flex_col()
         .gap_0p5()
@@ -294,17 +361,24 @@ fn part_tab(
         .child(label)
 }
 
+/// The element id of review item `i`'s coverage table.
+fn coverage_id(i: usize) -> gpui::SharedString {
+    gpui::SharedString::from(format!("factory-review-coverage-{i}"))
+}
+
 /// The one panel `id` under an attempt's tabs, around the selected part's
-/// `content`: darker than its card, and tall enough for
-/// [`EXPANDED_MAX_LINES`] lines before the content scrolls.
+/// `content`: darker than its card, and up to `max_h` tall
+/// ([`panel_max_h`]) before the content scrolls, its scroll kept in
+/// `scroll`.
 fn tab_panel(
     id: impl Into<gpui::SharedString>,
     content: impl IntoElement,
+    max_h: f32,
+    scroll: &gpui::ScrollHandle,
     hx: &HarnessTheme,
 ) -> gpui::Stateful<gpui::Div> {
-    div()
-        .id(id.into())
-        .max_h(px(EXPANDED_MAX_LINES as f32 * EDITOR_LINE_H + 2.0 * PANEL_PAD + 2.0))
+    contain_scroll(div().id(id.into()), scroll)
+        .max_h(px(max_h))
         .overflow_y_scroll()
         .p(px(PANEL_PAD))
         .rounded_lg()
@@ -361,7 +435,7 @@ fn part_content(
 
 impl HarnessWorkspace {
     /// The open stage's record for run `e`, drawn from `bp`, on a task of
-    /// `task_kind`.
+    /// `task_kind`, in a window `viewport_h` tall.
     #[allow(clippy::too_many_arguments)]
     pub(super) fn render_factory_record(
         &self,
@@ -370,6 +444,7 @@ impl HarnessWorkspace {
         e: &BoardEntry,
         bp: &Blueprint,
         task_kind: Option<&AgentKind>,
+        viewport_h: f32,
         hx: &HarnessTheme,
         cx: &mut Context<Self>,
     ) -> AnyElement {
@@ -456,7 +531,7 @@ impl HarnessWorkspace {
             .flatten();
         let rows: Vec<AnyElement> = indexes
             .iter()
-            .map(|&i| self.render_factory_attempt(pane, key, e, i, indexes[0], hx, cx))
+            .map(|&i| self.render_factory_attempt(pane, key, e, i, indexes[0], viewport_h, hx, cx))
             .collect();
         let attempts_card = (!rows.is_empty() || answer.is_some())
             .then(|| card(hx).gap_0().children(answer).children(rows));
@@ -707,6 +782,7 @@ impl HarnessWorkspace {
     /// strip of tabs with the selected one's panel under it, and its
     /// exchanges, while it is open ([`attempt_open`]). `newest` is the open
     /// stage's newest attempt, the first in its card, with no rule above it.
+    /// The panel grows with the window's height, `viewport_h`.
     #[allow(clippy::too_many_arguments)]
     fn render_factory_attempt(
         &self,
@@ -715,6 +791,7 @@ impl HarnessWorkspace {
         e: &BoardEntry,
         index: usize,
         newest: usize,
+        viewport_h: f32,
         hx: &HarnessTheme,
         cx: &mut Context<Self>,
     ) -> AnyElement {
@@ -775,7 +852,7 @@ impl HarnessWorkspace {
                 )
         };
         let prompt_tab = if e.kept_prompts.contains(&index) {
-            tab(Expand::Prompt, "Prompt", cx)
+            tab(Expand::Prompt, part_label(Expand::Prompt), cx)
         } else {
             part_tab(id("prompt"), "prompt not kept", false, false, hx)
         };
@@ -873,17 +950,24 @@ impl HarnessWorkspace {
                     .child(outcome)
                     .into_any_element(),
             });
-        let (panel, copy) = match selected {
+        let (panel, copy, expand) = match selected {
             Some((part, markdown)) => {
                 let bp = self.factory_entry_blueprint(e);
                 let (content, raw) = part_content(markdown, *part, bp, run, index, hx, cx);
+                let source = markdown.read(cx).source().to_string();
+                let expand = reader_opens(&source).then(|| {
+                    let title = reader_title(&a.stage, Some(a.attempt), part_label(*part));
+                    expand_button(id("expand"), title, raw.clone(), source, hx, cx)
+                });
                 let copy = copy_button(id("copy"), raw, hx, cx);
                 // Keyed on the text's entity, made afresh for each tab picked,
                 // so a new tab or run does not open at the old one's scroll.
                 let panel_id = id(&format!("panel-{}", markdown.entity_id().as_u64()));
-                (Some(tab_panel(panel_id, content, hx).mt_1()), Some(copy))
+                let scroll = pane.scroll(&panel_id);
+                let panel = tab_panel(panel_id, content, panel_max_h(viewport_h), &scroll, hx).mt_1();
+                (Some(panel), Some(copy), expand)
             }
-            None => (None, None),
+            None => (None, None, None),
         };
         let strip = div()
             .flex()
@@ -892,10 +976,18 @@ impl HarnessWorkspace {
             .border_b_1()
             .border_color(hx.border)
             .child(prompt_tab)
-            .child(tab(Expand::Inputs, "Inputs", cx))
-            .child(tab(Expand::Result, "Result", cx))
+            .child(tab(Expand::Inputs, part_label(Expand::Inputs), cx))
+            .child(tab(Expand::Result, part_label(Expand::Result), cx))
             .child(div().flex_1())
-            .child(div().flex().flex_none().gap_1().children(copy).children(tab_button));
+            .child(
+                div()
+                    .flex()
+                    .flex_none()
+                    .gap_1()
+                    .children(expand)
+                    .children(copy)
+                    .children(tab_button),
+            );
         let exchanges = a.exchanges.iter().map(|x| {
             div()
                 .flex()
@@ -1069,9 +1161,9 @@ impl HarnessWorkspace {
     }
 
     /// What to review before approving run `e`'s stage: the heading, what
-    /// each button does, every output with its value as formatted text (a
-    /// Copy button for its raw text, and an Open button for a file), and
-    /// when the run moves on.
+    /// each button does, every output with its value as formatted text (an
+    /// Expand to the reader, a Copy button for its raw text, and an Open
+    /// button for a file), and when the run moves on.
     fn render_factory_review(
         &self,
         pane: &RunPane,
@@ -1102,19 +1194,31 @@ impl HarnessWorkspace {
                     ws.open_factory_review_file(&task_id, &worktree_id, &path, window, cx)
                 }))
             });
+            let markdown = review.values.get(i).cloned().flatten();
+            // A value in formatted text reads in the reader, too.
+            let expand = markdown
+                .as_ref()
+                .filter(|_| item.coverage.is_none())
+                .map(|m| m.read(cx).source().to_string())
+                .filter(|source| reader_opens(source))
+                .map(|source| {
+                    let title = reader_title(&run_stage(&e.run), None, &item.name);
+                    let raw = item.value.clone().unwrap_or_else(|| source.clone());
+                    expand_button(format!("factory-review-expand-{i}"), title, raw, source, hx, cx)
+                });
             let copy = item.value.clone().map(|raw| {
                 copy_button(format!("factory-review-copy-{i}"), raw, hx, cx)
             });
-            let value = match (&item.coverage, review.values.get(i).cloned().flatten()) {
-                (Some(rows), _) => coverage_table(i, rows, hx).into_any_element(),
-                (None, Some(markdown)) => value_box(
-                    format!("factory-review-value-{i}-{}", markdown.entity_id().as_u64()),
-                    &markdown,
-                    REVIEW_MAX_LINES,
-                    hx,
-                    cx,
-                )
-                .into_any_element(),
+            let value = match (&item.coverage, markdown) {
+                (Some(rows), _) => coverage_table(i, rows, &pane.scroll(&coverage_id(i)), hx).into_any_element(),
+                (None, Some(markdown)) => {
+                    let id = gpui::SharedString::from(format!(
+                        "factory-review-value-{i}-{}",
+                        markdown.entity_id().as_u64()
+                    ));
+                    let scroll = pane.scroll(&id);
+                    value_box(id, &markdown, REVIEW_MAX_LINES, &scroll, hx, cx).into_any_element()
+                }
                 (None, None) => div()
                     .px_2()
                     .py_1()
@@ -1147,6 +1251,7 @@ impl HarnessWorkspace {
                                 .text_color(hx.tx2)
                                 .child(item.description.clone()),
                         )
+                        .children(expand)
                         .children(copy)
                         .children(open),
                 )
@@ -1557,4 +1662,49 @@ impl HarnessWorkspace {
 fn kept_prompt(runs_dir: &std::path::Path, run_id: &str, a: &StageAttempt) -> String {
     let path = ::factory::kept_prompt_path(runs_dir, run_id, &a.stage, a.attempt);
     std::fs::read_to_string(&path).unwrap_or_else(|e| format!("prompt not kept ({e})"))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_panel_takes_most_of_a_tall_window() {
+        let near = |a: f32, b: f32| (a - b).abs() < 0.01;
+        assert!(near(panel_max_h(1000.0), 600.0));
+        assert!(near(panel_max_h(1500.0), 900.0));
+    }
+
+    #[test]
+    fn a_panel_never_shrinks_below_its_old_ten_lines() {
+        let ten_lines = 10.0 * EDITOR_LINE_H + 2.0 * PANEL_PAD + 2.0;
+        assert_eq!(panel_max_h(300.0), ten_lines);
+        assert_eq!(panel_max_h(0.0), ten_lines);
+    }
+
+    #[test]
+    fn only_a_box_with_more_to_show_keeps_the_wheel() {
+        assert!(!keeps_wheel(0.0), "a box that fits leaves the wheel to the page");
+        assert!(keeps_wheel(0.5));
+        assert!(keeps_wheel(400.0));
+    }
+
+    #[test]
+    fn the_reader_names_the_stage_attempt_and_part() {
+        assert_eq!(reader_title("spec", Some(2), part_label(Expand::Result)), "spec · attempt 2 · Result");
+        assert_eq!(reader_title("plan", Some(1), part_label(Expand::Prompt)), "plan · attempt 1 · Prompt");
+        assert_eq!(reader_title("spec", Some(3), part_label(Expand::Inputs)), "spec · attempt 3 · Inputs");
+    }
+
+    #[test]
+    fn a_review_value_in_the_reader_is_named_by_its_stage_and_output() {
+        assert_eq!(reader_title("spec", None, "decisions"), "spec · decisions");
+    }
+
+    #[test]
+    fn only_text_with_something_in_it_opens_in_the_reader() {
+        assert!(!reader_opens(""));
+        assert!(!reader_opens("  \n\t"));
+        assert!(reader_opens("**decisions**\n\n- one"));
+    }
 }

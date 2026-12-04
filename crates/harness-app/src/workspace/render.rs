@@ -509,6 +509,9 @@ impl Render for HarnessWorkspace {
         if let Some(dialog) = self.render_agent_activity(&hx, cx) {
             root = root.child(dialog);
         }
+        if let Some(dialog) = self.render_factory_reader(&hx, cx) {
+            root = root.child(dialog);
+        }
         // Under the end confirmation: its Delete… asks on top of the list.
         if let Some(dialog) = self.render_archived_tasks(&hx, cx) {
             root = root.child(dialog);

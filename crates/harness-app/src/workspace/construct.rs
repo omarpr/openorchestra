@@ -249,6 +249,7 @@ impl HarnessWorkspace {
             oo_spawn_answering: Default::default(),
             oo_helpers: HashMap::new(),
             agent_activity: None,
+            factory_reader: None,
             agent_activity_opens: 0,
             archived_restore_checks: 0,
             brief_pending: std::collections::HashSet::new(),

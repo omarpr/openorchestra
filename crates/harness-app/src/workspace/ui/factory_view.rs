@@ -471,6 +471,13 @@ pub(crate) struct RunPane {
     pub(super) show_skip_routes: bool,
     /// The graph's sideways scroll: a long workflow is wider than the pane.
     graph_scroll: gpui::ScrollHandle,
+    /// The scroll of each scroll box in the run's header and record (a
+    /// tab's panel, a review value, the request), by its element id: kept
+    /// across frames so a box stays where it was scrolled to as the run
+    /// ticks, and read to keep the wheel to a box that has more to show
+    /// ([`super::factory_record::contain_scroll`]). Emptied when another
+    /// run is chosen.
+    scrolls: std::cell::RefCell<HashMap<gpui::SharedString, gpui::ScrollHandle>>,
     /// The next frame scrolls the graph to the open stage's box (a run or a
     /// stage was just chosen), once the graph has been laid out.
     graph_reveal: std::cell::Cell<bool>,
@@ -641,6 +648,7 @@ impl RunPane {
             request_expanded: false,
             show_skip_routes: false,
             graph_scroll: gpui::ScrollHandle::new(),
+            scrolls: std::cell::RefCell::new(HashMap::new()),
             graph_reveal: std::cell::Cell::new(true),
             menu_open: false,
             menu_press: None,
@@ -744,7 +752,14 @@ impl RunPane {
         self.request_expanded = false;
         self.menu_open = false;
         self.mark_done_asking = None;
+        self.scrolls.borrow_mut().clear();
         self.graph_reveal.set(true);
+    }
+
+    /// The scroll of the scroll box with element id `id`
+    /// ([`Self::scrolls`]), made the first time it is asked for.
+    pub(super) fn scroll(&self, id: &gpui::SharedString) -> gpui::ScrollHandle {
+        self.scrolls.borrow_mut().entry(id.clone()).or_default().clone()
     }
 }
 
@@ -2401,7 +2416,16 @@ impl HarnessWorkspace {
                     .overflow_y_scroll()
                     .border_t_1()
                     .border_color(hx.border)
-                    .child(self.render_factory_record(pane, key, e, bp, task_kind.as_ref(), hx, cx))
+                    .child(self.render_factory_record(
+                        pane,
+                        key,
+                        e,
+                        bp,
+                        task_kind.as_ref(),
+                        f32::from(window.viewport_size().height),
+                        hx,
+                        cx,
+                    ))
                     // The record ends with Approve / Send answers, at the
                     // bottom right where the conductor stands by default:
                     // leave room to scroll them up above him.
@@ -2474,19 +2498,22 @@ impl HarnessWorkspace {
                         .text_color(hx.tx2)
                         .child("REQUEST"),
                 )
-                .child(
+                .child({
+                    let id = gpui::SharedString::from("factory-request");
                     div()
-                        .id("factory-request")
+                        .id(id.clone())
                         .min_w_0()
                         .text_sm()
                         .text_color(hx.tx1)
                         // A long request scrolls in place, so the graph and
                         // Show less stay on screen.
                         .when(pane.request_expanded, |d| {
-                            d.max_h(px(REQUEST_EXPANDED_MAX_H)).overflow_y_scroll()
+                            super::factory_record::contain_scroll(d, &pane.scroll(&id))
+                                .max_h(px(REQUEST_EXPANDED_MAX_H))
+                                .overflow_y_scroll()
                         })
-                        .child(request),
-                )
+                        .child(request)
+                })
                 .children(toggle)
         });
         let color = group_color(group_of(&e.run), hx);

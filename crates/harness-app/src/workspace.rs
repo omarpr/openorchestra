@@ -1018,6 +1018,9 @@ pub struct HarnessWorkspace {
     oo_helpers: HashMap<u64, crate::panes_state::HelperMark>,
     /// The Agent activity dialog, when open (`ui/agent_activity.rs`).
     agent_activity: Option<ui::agent_activity::AgentActivity>,
+    /// The Factory reader, when open: a stage's text at full height
+    /// (`ui/factory_reader.rs`).
+    factory_reader: Option<ui::factory_reader::FactoryReader>,
     /// Numbers each Agent activity open, so a read from an earlier open of
     /// the same task never fills a later one.
     agent_activity_opens: u64,

@@ -1026,6 +1026,7 @@ impl HarnessWorkspace {
             || self.confirm_removal.is_some()
             || self.merge_dialog.is_some()
             || self.agent_activity.is_some()
+            || self.factory_reader.is_some()
             || self.archived_tasks.is_some()
             // Drawn once its loss check is in (`render_end_confirm`).
             || self.end_confirm.as_ref().is_some_and(|c| c.losses.is_some())
@@ -1184,9 +1185,10 @@ impl HarnessWorkspace {
             }
             return;
         }
-        // The Factory view or the Workflows page covers the panes: the
-        // keyboard stays in it.
-        if self.focus_factory_view(window, cx) || self.focus_workflows_view(window, cx) {
+        // The Factory reader covers the window, and the Factory view or the
+        // Workflows page the panes: the keyboard stays in it.
+        if self.focus_factory_reader(window, cx)
+            || self.focus_factory_view(window, cx) || self.focus_workflows_view(window, cx) {
             return;
         }
         let Some(r) = self.resolve() else {
