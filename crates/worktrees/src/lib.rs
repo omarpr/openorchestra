@@ -43,7 +43,7 @@ pub use tasks::{
     task_agent_context_with_a2a, task_attachments_dir, task_brief_path, task_coordinator_dir,
     task_name_slug, task_needs_agent_context, worktree_attachment_paths, worktree_attachments_dir,
     write_task_agent_context, write_task_agent_context_with_a2a, write_task_brief, read_task_linear,
-    write_task_linear, A2aContextInfo, Attachment, LinearTicketRef, CreateTaskMember, CreateTaskRequest, Task, TaskError, TaskMember, TaskStore,
+    write_task_linear, read_task_github, write_task_github, GithubIssueRef, A2aContextInfo, Attachment, LinearTicketRef, CreateTaskMember, CreateTaskRequest, Task, TaskError, TaskMember, TaskStore,
 };
 
 use std::path::{Path, PathBuf};
