@@ -1352,14 +1352,22 @@ pub(crate) fn plain_worktree_request(
 
 /// Why a plain worktree named `name` can't be made in project `repo`: a
 /// registered worktree of the project already has its name (its slug),
-/// live or archived. Needs no git, so the New worktree form can say it
-/// before it closes.
+/// live or archived: as its id, or as its display name after a rename.
+/// Needs no git, so the New worktree form can say it before it closes.
 pub(crate) fn plain_worktree_name_refusal(
     registry: &Registry,
     repo: &str,
     name: &str,
 ) -> Option<String> {
-    let taken = registry.get(&worktrees::WorktreeEntry::id_for(repo, &task_name_slug(name)))?;
+    let slug = task_name_slug(name);
+    let taken = registry
+        .get(&worktrees::WorktreeEntry::id_for(repo, &slug))
+        .or_else(|| {
+            registry
+                .entries()
+                .iter()
+                .find(|e| e.repo == repo && task_name_slug(&e.name) == slug)
+        })?;
     Some(if taken.archived {
         format!(
             "An archived worktree is already named ‘{}’: restore or delete it from Archived first.",
@@ -1593,6 +1601,16 @@ mod plain_worktree_tests {
         );
         assert_eq!(plain_worktree_name_refusal(&registry, "app", "other"), None);
         assert_eq!(plain_worktree_name_refusal(&registry, "web", "Login spike"), None);
+        // Renamed: only its display name changed, so its id is no guide.
+        let mut renamed = live.clone();
+        renamed.id = worktrees::WorktreeEntry::id_for("app", "x");
+        renamed.name = "Login".into();
+        registry.add(renamed).unwrap();
+        assert_eq!(
+            plain_worktree_name_refusal(&registry, "app", "login"),
+            Some("A worktree named ‘Login’ already exists in app.".to_string())
+        );
+        assert_eq!(plain_worktree_name_refusal(&registry, "web", "Login"), None);
         live.id = worktrees::WorktreeEntry::id_for("app", "old");
         live.name = "Old".into();
         live.archived = true;
