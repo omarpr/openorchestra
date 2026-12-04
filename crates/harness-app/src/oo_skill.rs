@@ -194,10 +194,15 @@ fn sync_one(tool: &Path, skills: &Path, dir: &Path, enabled: bool) -> io::Result
             fs::remove_file(&skill)?;
         }
         fs::remove_file(&marker)?;
-        // Not recursive: anything the user added keeps the folder.
+        // Not recursive: anything the user added keeps the folder, and the
+        // marker goes back so it stays ours (turning the skill on again
+        // reinstalls it there).
         return Ok(match fs::remove_dir(dir) {
             Ok(()) => Outcome::Removed,
-            Err(_) => refused(dir, "holds other files; kept them"),
+            Err(_) => {
+                write_new(&marker, MARKER_TEXT)?;
+                refused(dir, "holds other files; kept them")
+            }
         });
     }
     if current.as_deref() == Some(SKILL_MD) {
@@ -340,6 +345,22 @@ mod tests {
         let home = home_with(&[".claude"]);
         symlink(home.path().join("gone"), home.path().join(".claude/skills")).unwrap();
         assert!(matches!(sync(home.path(), true)[0].1, Outcome::Refused(_)));
+    }
+
+    #[test]
+    fn a_folder_kept_for_the_users_files_is_still_ours() {
+        let home = home_with(&[".claude"]);
+        sync(home.path(), true);
+        let dir = skill_in(home.path(), ".claude");
+        fs::write(dir.join("notes.txt"), "mine").unwrap();
+        // Off: the skill goes, the user's file and the folder stay.
+        assert!(matches!(sync(home.path(), false)[0].1, Outcome::Refused(_)));
+        assert!(!dir.join("SKILL.md").exists());
+        assert!(dir.join("notes.txt").exists());
+        // On again: reinstalled, not refused as someone else's folder.
+        assert_eq!(sync(home.path(), true)[0].1, Outcome::Updated);
+        assert_eq!(fs::read_to_string(dir.join("SKILL.md")).unwrap(), SKILL_MD);
+        assert_eq!(fs::read_to_string(dir.join("notes.txt")).unwrap(), "mine");
     }
 
     #[test]
