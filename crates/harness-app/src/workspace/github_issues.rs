@@ -460,8 +460,10 @@ mod tests {
 
     #[test]
     fn a_check_says_when_gh_became_ready() {
-        let mut gh = GithubState::default();
-        gh.checking = true;
+        let mut gh = GithubState {
+            checking: true,
+            ..GithubState::default()
+        };
         assert!(!gh.checked(true, false));
         assert_eq!((gh.installed, gh.ready, gh.checking), (Some(true), Some(false), false));
         assert!(gh.checked(true, true));
