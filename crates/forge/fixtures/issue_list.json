@@ -1,0 +1,18 @@
+[
+  {
+    "number": 12,
+    "title": "Sidebar flickers on resize",
+    "url": "https://github.com/example/openorchestra/issues/12",
+    "labels": [{"name": "bug", "color": "d73a4a"}, {"name": "ui", "color": "ededed"}],
+    "state": "OPEN",
+    "assignees": [{"login": "omarpr"}]
+  },
+  {
+    "number": 9,
+    "title": "Add a dark theme",
+    "url": "https://github.com/example/openorchestra/issues/9",
+    "labels": [],
+    "state": "CLOSED",
+    "assignees": []
+  }
+]

@@ -25,6 +25,8 @@ const PR_CLOSED: &str = include_str!("../fixtures/pr_closed.json");
 const CHECKS_MIXED: &str = include_str!("../fixtures/checks_mixed.json");
 const CHECKS_PASS: &str = include_str!("../fixtures/checks_pass.json");
 const CHECKS_UNKNOWN_BUCKET: &str = include_str!("../fixtures/checks_unknown_bucket.json");
+const ISSUE_LIST: &str = include_str!("../fixtures/issue_list.json");
+const ISSUE_VIEW: &str = include_str!("../fixtures/issue_view.json");
 const GARBAGE: &str = include_str!("../fixtures/garbage.txt");
 
 /// Plays back recorded outputs keyed by the joined argument list.
@@ -1007,4 +1009,118 @@ fn pr_body_reads_the_prs_body() {
         GhCli::with_runner(FakeRunner::new(false)).pr_body(repo(), PR_URL),
         Err(ForgeError::Unavailable)
     );
+}
+
+// ---- issues ----------------------------------------------------------------
+
+const ISSUE_LIST_LABEL_ARGS: &str = "issue list --limit 30 --json number,title,url,labels,state,assignees --state open --label bug";
+const ISSUE_LIST_SEARCH_ARGS: &str = "issue list --limit 30 --json number,title,url,labels,state,assignees --state all --search dark theme";
+const ISSUE_LIST_PLAIN_ARGS: &str =
+    "issue list --limit 30 --json number,title,url,labels,state,assignees --state open";
+const ISSUE_VIEW_ARGS: &str = "issue view 12 --json number,title,body,url,labels,state,assignees";
+
+#[test]
+fn issue_list_by_label_parses_fixture() {
+    let gh = GhCli::with_runner(FakeRunner::new(true).ok(ISSUE_LIST_LABEL_ARGS, 0, ISSUE_LIST, ""));
+    let issues = gh.issue_list(repo(), Some("bug"), None, 30).unwrap();
+    assert_eq!(issues.len(), 2);
+    assert_eq!(issues[0].repo, "example/openorchestra");
+    assert_eq!(issues[0].number, 12);
+    assert_eq!(issues[0].labels, vec!["bug", "ui"]);
+    assert!(issues[0].open);
+    assert_eq!(issues[0].assignee.as_deref(), Some("omarpr"));
+    assert!(issues[0].body.is_empty());
+    assert!(!issues[1].open);
+    assert_eq!(issues[1].assignee, None);
+}
+
+#[test]
+fn issue_list_search_uses_state_all() {
+    let gh = GhCli::with_runner(FakeRunner::new(true).ok(ISSUE_LIST_SEARCH_ARGS, 0, "[]", ""));
+    assert!(gh
+        .issue_list(repo(), None, Some("dark theme"), 30)
+        .unwrap()
+        .is_empty());
+}
+
+#[test]
+fn issue_list_without_filters_is_open_only() {
+    let gh = GhCli::with_runner(FakeRunner::new(true).ok(ISSUE_LIST_PLAIN_ARGS, 0, "[]", ""));
+    assert!(gh.issue_list(repo(), None, None, 30).unwrap().is_empty());
+}
+
+#[test]
+fn issue_list_drops_an_issue_whose_url_does_not_parse() {
+    let json = r#"[{"number":1,"title":"x","url":"https://example.com/x","labels":[],"state":"OPEN","assignees":[]}]"#;
+    let gh = GhCli::with_runner(FakeRunner::new(true).ok(ISSUE_LIST_PLAIN_ARGS, 0, json, ""));
+    assert!(gh.issue_list(repo(), None, None, 30).unwrap().is_empty());
+}
+
+#[test]
+fn issue_list_failure_is_command_failed() {
+    let gh = GhCli::with_runner(FakeRunner::new(true).ok(ISSUE_LIST_PLAIN_ARGS, 1, "", "boom"));
+    assert!(matches!(
+        gh.issue_list(repo(), None, None, 30),
+        Err(ForgeError::CommandFailed { .. })
+    ));
+}
+
+#[test]
+fn issue_view_parses_body() {
+    let gh = GhCli::with_runner(FakeRunner::new(true).ok(ISSUE_VIEW_ARGS, 0, ISSUE_VIEW, ""));
+    let issue = gh.issue_view(repo(), 12).unwrap().unwrap();
+    assert_eq!(issue.body, "Resize the window quickly.\n\n- [ ] no flicker");
+    assert_eq!(issue.repo, "example/openorchestra");
+    assert_eq!(issue.labels, vec!["bug"]);
+}
+
+#[test]
+fn issue_view_of_a_missing_number_is_none() {
+    let gh = GhCli::with_runner(FakeRunner::new(true).ok(
+        "issue view 99 --json number,title,body,url,labels,state,assignees",
+        1,
+        "",
+        "GraphQL: Could not resolve to an issue or pull request with the number of 99.",
+    ));
+    assert_eq!(gh.issue_view(repo(), 99).unwrap(), None);
+}
+
+#[test]
+fn issue_view_of_a_pull_request_is_none() {
+    let gh = GhCli::with_runner(FakeRunner::new(true).ok(
+        "issue view 5 --json number,title,body,url,labels,state,assignees",
+        1,
+        "",
+        "#5 is a pull request: https://github.com/o/r/pull/5",
+    ));
+    assert_eq!(gh.issue_view(repo(), 5).unwrap(), None);
+}
+
+#[test]
+fn issue_view_other_failure_is_command_failed() {
+    let gh = GhCli::with_runner(FakeRunner::new(true).ok(ISSUE_VIEW_ARGS, 1, "", "network down"));
+    assert!(matches!(
+        gh.issue_view(repo(), 12),
+        Err(ForgeError::CommandFailed { .. })
+    ));
+}
+
+#[test]
+fn issue_comment_passes_body() {
+    let gh = GhCli::with_runner(FakeRunner::new(true).ok(
+        "issue comment 12 --body Started work.",
+        0,
+        "https://github.com/example/openorchestra/issues/12#issuecomment-1\n",
+        "",
+    ));
+    gh.issue_comment(repo(), 12, "Started work.").unwrap();
+}
+
+#[test]
+fn authenticated_reads_exit_status() {
+    let yes = GhCli::with_runner(FakeRunner::new(true).ok("auth status", 0, "", ""));
+    assert!(yes.authenticated());
+    let no = GhCli::with_runner(FakeRunner::new(true).ok("auth status", 1, "", "not logged in"));
+    assert!(!no.authenticated());
+    assert!(!GhCli::with_runner(FakeRunner::new(false)).authenticated());
 }

@@ -5,6 +5,7 @@ use std::sync::OnceLock;
 
 use serde::Deserialize;
 
+use crate::issues::{repo_of_url, Issue};
 use crate::runner::{CommandOutput, CommandRunner, SystemRunner};
 use crate::{
     Attachment, CheckDetail, CheckRun, CheckStatus, CreatePrRequest, Forge, ForgeError, HeadChecks,
@@ -151,12 +152,160 @@ impl<R: CommandRunner> GhCli<R> {
         ))
     }
 
+    /// Whether gh is signed in (`gh auth status` exits 0); false when gh is
+    /// missing.
+    pub fn authenticated(&self) -> bool {
+        self.available
+            && self
+                .run_gh(Path::new("."), &["auth", "status"])
+                .is_ok_and(|out| out.success())
+    }
+
+    /// Issues of the repo at `repo_dir`: the open ones with `label`, else
+    /// those (open or closed) matching `query`, else just the open ones.
+    /// Bodies are left empty; [`Self::issue_view`] reads one.
+    pub fn issue_list(
+        &self,
+        repo_dir: &Path,
+        label: Option<&str>,
+        query: Option<&str>,
+        limit: u32,
+    ) -> Result<Vec<Issue>, ForgeError> {
+        self.ensure_available()?;
+        let limit = limit.to_string();
+        let mut args = vec![
+            "issue",
+            "list",
+            "--limit",
+            &limit,
+            "--json",
+            "number,title,url,labels,state,assignees",
+        ];
+        match (label, query) {
+            (Some(label), _) => args.extend_from_slice(&["--state", "open", "--label", label]),
+            (None, Some(query)) => args.extend_from_slice(&["--state", "all", "--search", query]),
+            (None, None) => args.extend_from_slice(&["--state", "open"]),
+        }
+        let out = self.run_gh(repo_dir, &args)?;
+        if !out.success() {
+            return Err(command_failed("gh issue list", &out));
+        }
+        let issues: Vec<GhIssue> =
+            serde_json::from_str(&out.stdout).map_err(|e| ForgeError::Parse {
+                message: format!("gh issue list output: {e}"),
+            })?;
+        Ok(issues.into_iter().filter_map(GhIssue::into_issue).collect())
+    }
+
+    /// Issue `number` with its body, or `None` when the repo has no such
+    /// issue (gh also refuses a number that is a pull request).
+    pub fn issue_view(&self, repo_dir: &Path, number: u64) -> Result<Option<Issue>, ForgeError> {
+        self.ensure_available()?;
+        let number = number.to_string();
+        let out = self.run_gh(
+            repo_dir,
+            &[
+                "issue",
+                "view",
+                &number,
+                "--json",
+                "number,title,body,url,labels,state,assignees",
+            ],
+        )?;
+        if !out.success() {
+            let stderr = &out.stderr;
+            if stderr.contains("Could not resolve to an issue")
+                || stderr.contains("not found")
+                || stderr.contains("pull request")
+            {
+                return Ok(None);
+            }
+            return Err(command_failed("gh issue view", &out));
+        }
+        let issue: GhIssue = serde_json::from_str(&out.stdout).map_err(|e| ForgeError::Parse {
+            message: format!("gh issue view output: {e}"),
+        })?;
+        Ok(issue.into_issue())
+    }
+
+    /// Comment on issue `number`.
+    pub fn issue_comment(
+        &self,
+        repo_dir: &Path,
+        number: u64,
+        body: &str,
+    ) -> Result<(), ForgeError> {
+        self.ensure_available()?;
+        let number = number.to_string();
+        let out = self.run_gh(repo_dir, &["issue", "comment", &number, "--body", body])?;
+        if out.success() {
+            return Ok(());
+        }
+        Err(command_failed("gh issue comment", &out))
+    }
+
     fn run_gh(&self, repo_dir: &Path, args: &[&str]) -> Result<CommandOutput, ForgeError> {
         self.runner
             .run(Some(repo_dir), "gh", args)
             .map_err(|e| ForgeError::CommandFailed {
                 message: format!("failed to spawn gh: {e}"),
             })
+    }
+}
+
+fn command_failed(what: &str, out: &CommandOutput) -> ForgeError {
+    ForgeError::CommandFailed {
+        message: format!(
+            "{what} failed ({}): {}",
+            os_compat::process::exit_text(out.status),
+            out.stderr.trim()
+        ),
+    }
+}
+
+/// Wire shape of `gh issue list|view --json number,title,body,url,labels,state,assignees`
+/// (`body` only from `view`).
+#[derive(Deserialize)]
+struct GhIssue {
+    number: u64,
+    #[serde(default)]
+    title: String,
+    #[serde(default)]
+    body: String,
+    url: String,
+    #[serde(default)]
+    labels: Vec<GhIssueLabel>,
+    /// `OPEN` | `CLOSED`
+    #[serde(default)]
+    state: String,
+    #[serde(default)]
+    assignees: Vec<GhIssueAssignee>,
+}
+
+#[derive(Deserialize)]
+struct GhIssueLabel {
+    name: String,
+}
+
+#[derive(Deserialize)]
+struct GhIssueAssignee {
+    login: String,
+}
+
+impl GhIssue {
+    /// `None` when the URL names no repository: such an issue cannot be
+    /// told apart from another repo's, so it is dropped.
+    fn into_issue(self) -> Option<Issue> {
+        Some(Issue {
+            repo: repo_of_url(&self.url)?,
+            number: self.number,
+            title: self.title,
+            body: self.body,
+            url: self.url,
+            labels: self.labels.into_iter().map(|l| l.name).collect(),
+            open: self.state == "OPEN",
+            assignee: self.assignees.into_iter().next().map(|a| a.login),
+        })
     }
 }
 
