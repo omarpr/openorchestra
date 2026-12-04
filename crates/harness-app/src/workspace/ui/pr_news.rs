@@ -62,13 +62,11 @@ impl HarnessWorkspace {
             sidebar_chip(hx, color)
                 .id(gpui::SharedString::from(format!("pr-news-{task_id}-{worktree_id}")))
                 .relative()
-                // A long label ends in an ellipsis; the tooltip has it
-                // whole.
-                .flex_shrink_1()
-                .min_w_0()
-                // Capped, so a multi-repo row's repo name (which grows from
-                // nothing) keeps the rest of the row.
-                .max_w(gpui::relative(0.45))
+                // Never shrinks: the branch name and the repo name beside it
+                // give way first, so the label reads in full. Only a very
+                // long one stops at an ellipsis (the tooltip has it whole).
+                .flex_none()
+                .max_w(gpui::relative(0.7))
                 .cursor_pointer()
                 .hover(move |d| d.bg(tint(color, 0.25)))
                 .tooltip(tip(label.clone()))

@@ -20,9 +20,23 @@ pub(crate) struct ArchivedTasksDialog {
     /// Why each archived task can't be restored (`None`: it can), by task
     /// id, as the last check found. A task not in here is still being
     /// checked, and its Restore waits for the answer.
-    blocks: HashMap<String, Option<String>>,
+    blocks: HashMap<String, Option<(String, Option<String>)>>,
     /// Bumped by every check, so an older check's answer is dropped.
     check: u64,
+}
+
+/// What a blocked Restore says under its row, and the tooltip for it (the
+/// full path, when the text shows only the folder's name).
+pub(crate) fn restore_block_text(block: &worktrees::RestoreBlock) -> (String, Option<String>) {
+    match block {
+        worktrees::RestoreBlock::PathExists(path) => {
+            let name = path
+                .file_name()
+                .map_or_else(|| path.display().to_string(), |n| n.to_string_lossy().into_owned());
+            (format!("Its folder {name} already exists"), Some(path.display().to_string()))
+        }
+        other => (other.to_string(), None),
+    }
 }
 
 /// One archived task as the list shows it.
@@ -175,7 +189,7 @@ impl HarnessWorkspace {
                     tasks
                         .iter()
                         .map(|t| {
-                            let block = worktrees::restore_block(&manager, t).map(|b| b.to_string());
+                            let block = worktrees::restore_block(&manager, t).map(|b| restore_block_text(&b));
                             (t.id.clone(), block)
                         })
                         .collect::<HashMap<_, _>>()
@@ -279,7 +293,16 @@ impl HarnessWorkspace {
                                     .child(format!("{} · {}", row.repos, row.when)),
                             )
                             .when_some(reason, |d, reason| {
-                                d.child(div().text_xs().text_color(hx.amber).child(reason))
+                                let (text, full) = reason;
+                                let line = div()
+                                    .id(("archived-task-block", ix))
+                                    .text_xs()
+                                    .text_color(hx.amber)
+                                    .child(text);
+                                d.child(match full {
+                                    Some(full) => line.tooltip(tip(full)),
+                                    None => line,
+                                })
                             }),
                     )
                     .child(
@@ -369,6 +392,20 @@ mod tests {
             archived: true,
             archived_at: archived_at.map(Into::into),
         }
+    }
+
+    #[test]
+    fn restore_block_text_shows_the_folder_name_and_tips_the_path() {
+        let block = worktrees::RestoreBlock::PathExists(PathBuf::from("/wt/repo/my-task"));
+        assert_eq!(
+            restore_block_text(&block),
+            (
+                "Its folder my-task already exists".to_string(),
+                Some("/wt/repo/my-task".to_string())
+            )
+        );
+        let gone = worktrees::RestoreBlock::BranchGone("feat/x".into());
+        assert_eq!(restore_block_text(&gone), (gone.to_string(), None));
     }
 
     fn ids(rows: &[ArchivedRow]) -> Vec<&str> {
