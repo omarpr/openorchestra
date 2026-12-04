@@ -731,6 +731,9 @@ impl HarnessWorkspace {
             .filter(|_| !multi)
             .and_then(|member| self.worktree_pull_request(&member.worktree_id, &member.branch));
         let menu_pr = pr_menu_target(task_pr);
+        let menu_merge = task.members.first().filter(|_| !multi).and_then(|member| {
+            super::merge_dialog::merge_target(Some(&task.id), &member.worktree_id, task_pr)
+        });
         let coord_focused = multi
             && !self.center_covered()
             && self.focused_coordinator_task().as_deref() == Some(task.id.as_str());
@@ -873,6 +876,7 @@ impl HarnessWorkspace {
                     ws.menu = Some(CardMenu {
                         id: Some(menu_id.clone()),
                         pr: menu_pr.clone(),
+                        merge: menu_merge.clone(),
                         x: pos.x,
                         y: pos.y,
                     });
@@ -1094,6 +1098,8 @@ impl HarnessWorkspace {
             let label = m.repo.clone();
             let pr = self.worktree_pull_request(&m.worktree_id, &m.branch);
             let pr_for_menu = pr_menu_target(pr);
+            let merge_for_menu =
+                super::merge_dialog::merge_target(Some(&task.id), &m.worktree_id, pr);
             let member_menu_id = tid.clone();
             members = members.child(
                 div()
@@ -1141,6 +1147,7 @@ impl HarnessWorkspace {
                             ws.menu = Some(CardMenu {
                                 id: Some(member_menu_id.clone()),
                                 pr: pr_for_menu.clone(),
+                                merge: merge_for_menu.clone(),
                                 x: ev.position.x,
                                 y: ev.position.y,
                             });
@@ -1439,6 +1446,20 @@ impl HarnessWorkspace {
                     }),
                 ))
             })
+            // Under Open: a task's open or draft PR only (`merge_target`).
+            .when_some(menu.merge.clone(), |d, target| {
+                let number = target.number;
+                d.child(self.menu_item(
+                    hx,
+                    &format!("Merge pull request #{number}…"),
+                    false,
+                    cx.listener(move |ws, _, _, cx| {
+                        cx.stop_propagation();
+                        ws.menu = None;
+                        ws.open_merge_dialog(target.clone(), cx);
+                    }),
+                ))
+            })
             .when_some(menu.id.clone(), |d, rename_id| {
                 let archive_id = rename_id.clone();
                 let del_id = rename_id.clone();
@@ -1506,7 +1527,11 @@ impl HarnessWorkspace {
             })
     }
 
-    fn worktree_pull_request(&self, worktree_id: &str, branch: &str) -> Option<&forge::PrInfo> {
+    pub(crate) fn worktree_pull_request(
+        &self,
+        worktree_id: &str,
+        branch: &str,
+    ) -> Option<&forge::PrInfo> {
         let worktree = self.manager.registry.get(worktree_id)?;
         self.branch_status(&worktree.repo_root, branch)?.pr.as_ref()
     }

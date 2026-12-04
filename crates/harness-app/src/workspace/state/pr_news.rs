@@ -4,6 +4,8 @@
 use super::*;
 use crate::workspace::pr_watch::{self as watch, MemberWatch, PrNews};
 use forge::{Forge, PrState, WatchReport, WatchTarget};
+use crate::workspace::ui::merge_dialog::{merge_blocked_reason, method_order};
+use crate::workspace::{MergeDialog, MergeTarget};
 use futures::future::Either;
 
 /// The PRs to watch: those of the members of the tasks given (the active
@@ -497,6 +499,198 @@ impl HarnessWorkspace {
                 self.set_note("Sent the pull request's news to the agent".to_string());
             }
         }
+        cx.notify();
+    }
+}
+
+/// What the dialog says when `gh pr merge` failed without a word.
+const MERGE_FAILED: &str = "The merge failed";
+
+impl HarnessWorkspace {
+    /// **Merge pull request…**: open the dialog for `target` and ask `gh`
+    /// for the repository's merge methods off the UI thread. A conflict is
+    /// known only from the watcher's pending news; `gh` says so otherwise.
+    pub(crate) fn open_merge_dialog(&mut self, target: MergeTarget, cx: &mut Context<Self>) {
+        let Some(repo_dir) = self
+            .manager
+            .registry
+            .get(&target.worktree_id)
+            .map(|w| w.repo_root.clone())
+        else {
+            self.set_error_note("This task's worktree is gone: nothing to merge from".to_string());
+            cx.notify();
+            return;
+        };
+        let slug = self
+            .task_store
+            .get(&target.task_id)
+            .map_or_else(|| target.task_id.clone(), |t| t.slug.clone());
+        let conflicting = self
+            .pr_news(&slug, &target.worktree_id)
+            .is_some_and(|news| news.conflict_base.is_some());
+        let MergeTarget {
+            task_id,
+            worktree_id,
+            number,
+            url,
+            draft,
+        } = target;
+        self.merge_dialog = Some(MergeDialog {
+            task_id,
+            worktree_id,
+            repo_dir: repo_dir.clone(),
+            number,
+            url: url.clone(),
+            draft,
+            conflicting,
+            methods: None,
+            chosen: None,
+            merging: false,
+            error: None,
+            merged: false,
+        });
+        cx.notify();
+        let pr_url = url.clone();
+        let methods = cx.background_spawn(async move {
+            let repo = forge::repo_of_pr_url(&pr_url)
+                .ok_or_else(|| format!("Not a GitHub pull request: {pr_url}"))?;
+            forge::GhCli::new()
+                .merge_methods(&repo_dir, &repo)
+                .map_err(|e| e.to_string())
+        });
+        cx.spawn(async move |view, cx| {
+            let methods = methods.await;
+            let _ = view.update(cx, |ws, cx| {
+                // The dialog may have closed, or another opened, meanwhile.
+                let Some(dialog) = ws.merge_dialog.as_mut().filter(|d| d.url == url) else {
+                    return;
+                };
+                dialog.chosen = methods
+                    .as_ref()
+                    .ok()
+                    .and_then(|m| method_order(m).first().copied());
+                dialog.methods = Some(methods);
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    /// Pick the merge method the dialog will use.
+    pub(crate) fn choose_merge_method(&mut self, method: forge::MergeMethod, cx: &mut Context<Self>) {
+        if let Some(dialog) = self.merge_dialog.as_mut()
+            && !dialog.merging
+            && !dialog.merged
+        {
+            dialog.chosen = Some(method);
+            cx.notify();
+        }
+    }
+
+    /// The dialog's **Merge**: `gh pr merge` with the chosen method, off the
+    /// UI thread. Never deletes the branch; never archives.
+    pub(crate) fn confirm_merge(&mut self, cx: &mut Context<Self>) {
+        let Some(dialog) = self.merge_dialog.as_mut() else {
+            return;
+        };
+        if dialog.merging
+            || dialog.merged
+            || merge_blocked_reason(dialog.draft, dialog.conflicting).is_some()
+        {
+            return;
+        }
+        let Some(method) = dialog.chosen else {
+            return;
+        };
+        dialog.merging = true;
+        dialog.error = None;
+        let (repo_dir, url) = (dialog.repo_dir.clone(), dialog.url.clone());
+        let (task_id, worktree_id) = (dialog.task_id.clone(), dialog.worktree_id.clone());
+        cx.notify();
+        let (dir, pr_url) = (repo_dir.clone(), url.clone());
+        let merged = cx.background_spawn(async move {
+            forge::GhCli::new()
+                .merge_pr(&dir, &pr_url, method)
+                .map_err(|e| e.to_string())
+        });
+        cx.spawn(async move |view, cx| {
+            let result = merged.await;
+            let _ = view.update(cx, |ws, cx| {
+                ws.merge_finished(&task_id, &worktree_id, &repo_dir, &url, result, cx)
+            });
+        })
+        .detach();
+    }
+
+    /// `gh pr merge` answered. Merged: the member's news is dismissed and
+    /// the repo's PR status re-read, whether or not the dialog is still
+    /// open. Failed: gh's error, as is, in the dialog.
+    fn merge_finished(
+        &mut self,
+        task_id: &str,
+        worktree_id: &str,
+        repo_dir: &Path,
+        url: &str,
+        result: Result<(), String>,
+        cx: &mut Context<Self>,
+    ) {
+        let dialog = self.merge_dialog.as_mut().filter(|d| d.url == url);
+        match result {
+            Ok(()) => {
+                if let Some(dialog) = dialog {
+                    dialog.merging = false;
+                    dialog.merged = true;
+                }
+                let slug = self
+                    .task_store
+                    .get(task_id)
+                    .map_or_else(|| task_id.to_string(), |t| t.slug.clone());
+                self.dismiss_pr_news(&slug, worktree_id, cx);
+                self.refresh_forge_repo(repo_dir);
+            }
+            Err(why) => {
+                let why = if why.trim().is_empty() {
+                    MERGE_FAILED.to_string()
+                } else {
+                    why
+                };
+                match dialog {
+                    Some(dialog) => {
+                        dialog.merging = false;
+                        dialog.error = Some(why);
+                    }
+                    None => self.set_error_note(why),
+                }
+            }
+        }
+        cx.notify();
+    }
+
+    /// Cancel / Close / a click outside. Not while a merge is running: its
+    /// answer is to be seen.
+    pub(crate) fn close_merge_dialog(&mut self, cx: &mut Context<Self>) {
+        if self.merge_dialog.as_ref().is_some_and(|d| d.merging) {
+            return;
+        }
+        self.merge_dialog = None;
+        cx.notify();
+    }
+
+    /// **Archive task**, offered once merged: the usual archive, with its
+    /// confirmation. Only ever on the user's click.
+    pub(crate) fn archive_merged_task(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if !self.merge_dialog.as_ref().is_some_and(|d| d.merged) {
+            return;
+        }
+        let Some(dialog) = self.merge_dialog.take() else {
+            return;
+        };
+        self.request_end(
+            dialog.task_id,
+            crate::workspace::lifecycle::EndKind::Archive,
+            window,
+            cx,
+        );
         cx.notify();
     }
 }

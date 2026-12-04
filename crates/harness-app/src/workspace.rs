@@ -621,8 +621,42 @@ impl DiffBase {
 pub(crate) struct CardMenu {
     id: Option<String>,
     pr: Option<(u64, String)>,
+    /// What **Merge pull request** acts on: set only on a task's row or a
+    /// task member's row whose PR is open or draft.
+    merge: Option<MergeTarget>,
     x: Pixels,
     y: Pixels,
+}
+
+/// The task member a row menu's **Merge pull request** would merge.
+#[derive(Clone, Debug, PartialEq)]
+pub(crate) struct MergeTarget {
+    task_id: String,
+    worktree_id: String,
+    number: u64,
+    url: String,
+    draft: bool,
+}
+
+/// The open "merge this pull request?" dialog.
+pub(crate) struct MergeDialog {
+    task_id: String,
+    worktree_id: String,
+    /// The member's repo root, where `gh` runs.
+    repo_dir: PathBuf,
+    number: u64,
+    url: String,
+    draft: bool,
+    /// The watcher's pending news says the PR conflicts with its base.
+    conflicting: bool,
+    /// The repository's allowed merge methods, once `gh` answered (or why
+    /// it could not).
+    methods: Option<Result<forge::MergeMethods, String>>,
+    chosen: Option<forge::MergeMethod>,
+    merging: bool,
+    /// `gh`'s error from the last merge, shown as is.
+    error: Option<String>,
+    merged: bool,
 }
 
 /// A pending "you tried to edit a diff line — where should it open?" question.
@@ -1010,6 +1044,8 @@ pub struct HarnessWorkspace {
     ending: HashMap<String, lifecycle::EndKind>,
     /// An archive/delete waiting on its loss check or the user's answer.
     end_confirm: Option<lifecycle::EndConfirm>,
+    /// The merge-pull-request dialog, opened from a task row's menu.
+    merge_dialog: Option<MergeDialog>,
     /// Setup paused until the user approves these repos' committed hooks.
     hook_trust: Option<HookTrustPrompt>,
     /// The latest status message ("archived ‘x’", "push failed: …"), shown

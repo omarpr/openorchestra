@@ -991,6 +991,7 @@ impl HarnessWorkspace {
             || self.start_specialists.is_some()
             || self.close_prompt.is_some()
             || self.confirm_removal.is_some()
+            || self.merge_dialog.is_some()
             // Drawn once its loss check is in (`render_end_confirm`).
             || self.end_confirm.as_ref().is_some_and(|c| c.losses.is_some())
             || self.hook_trust.is_some()

@@ -11,7 +11,7 @@ use gpui::{Div, SharedString, relative};
 
 /// How a dialog button reads.
 #[derive(Clone, Copy, PartialEq)]
-enum Tone {
+pub(super) enum Tone {
     /// The safe, highlighted choice (usually Cancel).
     Primary,
     /// A plain alternative.
@@ -23,7 +23,7 @@ enum Tone {
     Danger,
 }
 
-fn dialog_button(
+pub(super) fn dialog_button(
     hx: &HarnessTheme,
     id: &'static str,
     label: impl Into<SharedString>,
@@ -56,7 +56,7 @@ fn dialog_button(
 impl HarnessWorkspace {
     /// The card every dialog sits in. Clicks inside it never reach the
     /// backdrop's dismiss handler.
-    fn dialog_card(
+    pub(super) fn dialog_card(
         &self,
         hx: &HarnessTheme,
         title: impl Into<SharedString>,
@@ -88,7 +88,7 @@ impl HarnessWorkspace {
     }
 
     /// Dim the window behind `card`; a click outside it runs `dismiss`.
-    fn dialog_backdrop(
+    pub(super) fn dialog_backdrop(
         &self,
         id: &'static str,
         card: Div,

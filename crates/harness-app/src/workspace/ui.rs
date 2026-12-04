@@ -17,6 +17,8 @@ mod factory_list;
 mod factory_record;
 mod factory_skill;
 pub(crate) mod factory_view;
+/// `pub(crate)` for `method_order`, which the merge action uses.
+pub(crate) mod merge_dialog;
 mod new_task;
 pub(crate) mod ports_panel;
 mod preflight;

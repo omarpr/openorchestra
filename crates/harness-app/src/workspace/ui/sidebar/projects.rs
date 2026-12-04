@@ -394,6 +394,7 @@ impl HarnessWorkspace {
                     ws.menu = Some(CardMenu {
                         id: Some(menu_id.clone()),
                         pr: pr.clone(),
+                        merge: None,
                         x: ev.position.x,
                         y: ev.position.y,
                     });
@@ -595,6 +596,7 @@ impl HarnessWorkspace {
                         ws.menu = Some(CardMenu {
                             id: None,
                             pr: Some(pr.clone()),
+                            merge: None,
                             x: ev.position.x,
                             y: ev.position.y,
                         });
