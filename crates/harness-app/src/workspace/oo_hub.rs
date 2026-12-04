@@ -1667,16 +1667,25 @@ impl HarnessWorkspace {
         // Its own thread, not the background pool (see `answer_off_pool`).
         let answered = answer_off_pool(hub, id.clone(), answer);
         cx.spawn(async move |view, cx| {
-            let res = answered
-                .await
-                .unwrap_or_else(|_| Err("the answer could not be sent".to_string()));
+            let res = answered.await;
             let _ = view.update(cx, |ws, cx| {
-                if let Err(e) = res {
-                    log::warn!("oo: answering spawn {id}: {e}");
-                    ws.set_note(format!("That helper request was already settled: {e}"));
+                match res {
+                    Ok(Ok(())) => {}
+                    Ok(Err(e)) => {
+                        log::warn!("oo: answering spawn {id}: {e}");
+                        ws.set_note(format!("That helper request was already settled: {e}"));
+                    }
+                    // The answer never reached the hub: the card stays
+                    // (the request still awaits approval) to answer again.
+                    Err(_) => {
+                        ws.set_note(
+                            "Couldn't send your answer to that helper request; try again."
+                                .to_string(),
+                        );
+                    }
                 }
-                ws.oo_spawn_requests.retain(|r| r.id != id);
                 ws.oo_spawn_answering.remove(&id);
+                // Keeps only cards the hub still awaits an answer for.
                 ws.oo_take_cards(Vec::new(), cx);
                 cx.notify();
             });
