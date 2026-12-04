@@ -291,42 +291,59 @@ impl HarnessWorkspace {
     }
 
     /// Prefer a live Agent-tab tmux session for this pane key: its name and
-    /// tab id.
+    /// tab id. Never a helper's tab: a message for the member is not the
+    /// helper's to answer.
     fn agent_tmux_session_for(&self, pane_key: &str) -> Option<(String, u64)> {
         let live = crate::tmux::live_sessions();
-        let is_live = |name: &str| live.iter().any(|s| s == name);
+        let is_live = |id: u64| {
+            let name = crate::tmux::session_name(pane_key, id);
+            live.contains(&name)
+        };
+        let persisted = self.panes_state.worktrees.get(pane_key);
+        let is_helper = |id: u64| {
+            self.oo_helpers.contains_key(&id)
+                || persisted.is_some_and(|wp| wp.helpers.contains_key(&id))
+        };
 
+        let mut candidates: Vec<u64> = Vec::new();
         if let Some(pane) = self.panes.get(pane_key) {
             if let Some(tab) = pane.active_tab()
                 && tab.agent.is_some()
             {
-                let name = crate::tmux::session_name(pane_key, tab.id);
-                if is_live(&name) {
-                    return Some((name, tab.id));
-                }
+                candidates.push(tab.id);
             }
-            for tab in pane.tabs.iter().rev() {
-                if tab.agent.is_some() {
-                    let name = crate::tmux::session_name(pane_key, tab.id);
-                    if is_live(&name) {
-                        return Some((name, tab.id));
-                    }
-                }
-            }
+            candidates.extend(
+                pane.tabs
+                    .iter()
+                    .rev()
+                    .filter(|t| t.agent.is_some())
+                    .map(|t| t.id),
+            );
         }
-
-        if let Some(wp) = self.panes_state.worktrees.get(pane_key) {
-            for t in wp.tabs.iter().rev() {
-                if matches!(t.kind, crate::panes_state::TabRecordKind::Agent(_)) {
-                    let name = crate::tmux::session_name(pane_key, t.id);
-                    if is_live(&name) {
-                        return Some((name, t.id));
-                    }
-                }
-            }
+        if let Some(wp) = persisted {
+            candidates.extend(
+                wp.tabs
+                    .iter()
+                    .rev()
+                    .filter(|t| matches!(t.kind, crate::panes_state::TabRecordKind::Agent(_)))
+                    .map(|t| t.id),
+            );
         }
-        None
+        member_agent_tab(candidates, is_helper, is_live)
+            .map(|id| (crate::tmux::session_name(pane_key, id), id))
     }
+}
+
+/// The first of `candidates` (in preference order) that is not a helper and
+/// has a live session.
+fn member_agent_tab(
+    candidates: impl IntoIterator<Item = u64>,
+    is_helper: impl Fn(u64) -> bool,
+    is_live: impl Fn(u64) -> bool,
+) -> Option<u64> {
+    candidates
+        .into_iter()
+        .find(|&id| !is_helper(id) && is_live(id))
 }
 
 /// The line typed into an agent for a message that came in over A2A, framed
@@ -479,6 +496,19 @@ mod tests {
         // The old key opens nothing.
         assert!(status_of(handle.addr, "oo-old").contains(" 401 "));
         handle.shutdown();
+    }
+
+    #[test]
+    fn a_members_message_never_goes_to_a_helper() {
+        // The member's selected tab (9) is a live helper: its own agent tab
+        // (3) gets the message.
+        let helper = |id: u64| id == 9;
+        let live = |id: u64| id == 9 || id == 3;
+        assert_eq!(member_agent_tab([9, 9, 3], helper, live), Some(3));
+        // Only a helper is live: nobody (the message waits).
+        assert_eq!(member_agent_tab([9, 3], helper, |id| id == 9), None);
+        // No helpers: the first live tab, as before.
+        assert_eq!(member_agent_tab([4, 3], |_| false, live), Some(3));
     }
 
     #[cfg(unix)]
