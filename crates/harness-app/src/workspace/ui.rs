@@ -2,6 +2,7 @@
 //! an `impl HarnessWorkspace` block (see `workspace.rs` for the split rationale
 //! and the shared types/struct they render).
 
+pub(crate) mod archived_tasks;
 mod center;
 mod chrome;
 pub(crate) use chrome::app_menu_open;

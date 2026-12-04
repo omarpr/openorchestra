@@ -3713,6 +3713,23 @@ fn harden_git(cmd: &mut std::process::Command) {
     cmd.env("GIT_ASKPASS", "");
 }
 
+/// The git subcommand in `args`, past git's own options (a read-only
+/// query's `--no-optional-locks -c core.pager=cat …` first).
+fn git_subcommand<'a>(args: &[&'a str]) -> Option<&'a str> {
+    let mut args = args.iter();
+    while let Some(arg) = args.next() {
+        match *arg {
+            // Options whose value is the next argument.
+            "-c" | "-C" => {
+                args.next();
+            }
+            a if a.starts_with('-') => {}
+            a => return Some(a),
+        }
+    }
+    None
+}
+
 type MakeCommand = std::sync::Arc<dyn Fn(&str, &[&str]) -> std::process::Command + Send + Sync>;
 
 /// Runs network commands (git and gh, prompts off) with a deadline:
@@ -3781,6 +3798,22 @@ impl DeadlineRunner {
         runner
     }
 
+    /// Archived tasks' Restore's: [`Self::network_only`] (its `ls-remote`
+    /// and fetch of a branch only origin has are bounded, its `worktree add`
+    /// is not), with no askpass either, so a remote wanting credentials
+    /// fails instead of waiting on a prompt nobody sees. The user's own
+    /// hooks still run, as for a new task's `worktree add`.
+    pub(crate) fn restore() -> Self {
+        let mut runner = Self::network_only();
+        let make = runner.make.clone();
+        runner.make = std::sync::Arc::new(move |program, args| {
+            let mut cmd = make(program, args);
+            cmd.env("GIT_ASKPASS", "");
+            cmd
+        });
+        runner
+    }
+
     /// This runner, with git's hooks, fsmonitor and askpass off when `on`
     /// ([`GIT_JOB_HARDENING`]), for git and for the git gh runs. For an `unattended` run's jobs: a
     /// repository's own config and hooks can be written by its agent or
@@ -3819,7 +3852,8 @@ impl DeadlineRunner {
     /// network one has none.
     fn limit_for(&self, program: &str, args: &[&str]) -> Option<Duration> {
         let git = program == "git";
-        if git && args.first() == Some(&"push") {
+        let sub = if git { git_subcommand(args) } else { None };
+        if sub == Some("push") {
             return Some(self.push_limit);
         }
         // A PR create or edit that uploads attachments may take as long as
@@ -3831,7 +3865,7 @@ impl DeadlineRunner {
         if attaching {
             return Some(self.push_limit);
         }
-        let network = program == "gh" || (git && matches!(args.first(), Some(&"fetch" | &"ls-remote")));
+        let network = program == "gh" || matches!(sub, Some("fetch" | "ls-remote"));
         (!self.network_only || network).then_some(self.limit)
     }
 
@@ -15530,6 +15564,30 @@ mod tests {
         for local in [&["rebase", "origin/main"][..], &["switch", "-q", "x"], &["merge", "--ff-only"], &["rebase", "--abort"]] {
             assert_eq!(jobs.limit_for("git", local), None, "{local:?}");
         }
+    }
+
+    /// Archived tasks' Restore asks origin with a read-only `ls-remote`
+    /// (git's options first) and may fetch: both are bounded, its local git
+    /// is not, and no git it runs can wait on a prompt.
+    #[test]
+    fn the_restore_runner_bounds_its_network_git_and_never_prompts() {
+        let runner = DeadlineRunner::restore();
+        let mut ls_remote: Vec<&str> = worktrees::READ_ONLY_HARDENING.to_vec();
+        ls_remote.extend(["ls-remote", "--exit-code", "--heads", "origin", "--", "feat/x"]);
+        assert_eq!(runner.limit_for("git", &ls_remote), Some(RESTACK_STEP_TIMEOUT));
+        assert_eq!(runner.limit_for("git", &["fetch", "origin", "--", "feat/x"]), Some(RESTACK_STEP_TIMEOUT));
+        let mut rev_parse: Vec<&str> = worktrees::READ_ONLY_HARDENING.to_vec();
+        rev_parse.extend(["rev-parse", "--verify", "--quiet", "refs/heads/feat/x"]);
+        assert_eq!(runner.limit_for("git", &rev_parse), None);
+        assert_eq!(runner.limit_for("git", &["worktree", "add", "--", "/wt", "feat/x"]), None);
+        assert_eq!(runner.limit_for("git", &["-c", "x.y=fetch", "status"]), None);
+        let cmd = (runner.make)("git", &["fetch"]);
+        let env: HashMap<String, String> = cmd
+            .get_envs()
+            .filter_map(|(k, v)| Some((k.to_string_lossy().into_owned(), v?.to_string_lossy().into_owned())))
+            .collect();
+        assert_eq!(env.get("GIT_TERMINAL_PROMPT").map(String::as_str), Some("0"));
+        assert_eq!(env.get("GIT_ASKPASS").map(String::as_str), Some(""));
     }
 
     /// A stand-in for gh: answers `--version`, `pr list` (no PR), `pr

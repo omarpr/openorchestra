@@ -1623,7 +1623,7 @@ fn archived_task(
         },
     )
     .unwrap();
-    archive_task(&mut manager, &mut store, &id, "2026-12-03T10:00:00Z").unwrap();
+    archive_task(&mut manager, &mut store, &id, "1796292000").unwrap();
     (manager, store, roots, id)
 }
 
@@ -1757,7 +1757,7 @@ fn archive_stamps_archived_at_and_restore_clears_it() {
     let (mut manager, mut store, _roots, id) = archived_task(tmp.path(), &["a"]);
     assert_eq!(
         store.get(&id).unwrap().archived_at.as_deref(),
-        Some("2026-12-03T10:00:00Z")
+        Some("1796292000")
     );
     restore_task(&mut manager, &mut store, &id).unwrap();
     assert_eq!(store.get(&id).unwrap().archived_at, None);

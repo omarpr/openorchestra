@@ -1048,6 +1048,11 @@ pub struct HarnessWorkspace {
     end_confirm: Option<lifecycle::EndConfirm>,
     /// The merge-pull-request dialog, opened from a task row's menu.
     merge_dialog: Option<MergeDialog>,
+    /// The Archived tasks list, opened from the sidebar.
+    archived_tasks: Option<ui::archived_tasks::ArchivedTasksDialog>,
+    /// The archived task whose restore is running off-thread. Kept here,
+    /// not on the list, so closing and reopening it can't start a second.
+    restoring_task: Option<String>,
     /// Setup paused until the user approves these repos' committed hooks.
     hook_trust: Option<HookTrustPrompt>,
     /// The latest status message ("archived ‘x’", "push failed: …"), shown

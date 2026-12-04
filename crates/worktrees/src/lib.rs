@@ -59,7 +59,8 @@ pub struct CreateRequest {
     pub branch: String,
     /// Base ref to branch from (e.g. `origin/main`); `None` = current HEAD.
     pub base_ref: Option<String>,
-    /// ISO-8601 timestamp (caller-supplied — no clock in this crate).
+    /// Creation time in epoch seconds, as the app writes it (caller-supplied
+    /// — no clock in this crate).
     pub created_at: String,
     /// Which agent CLI this worktree will run (§4.5). Defaults to pi.
     pub agent_kind: AgentKind,

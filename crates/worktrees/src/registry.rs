@@ -149,8 +149,9 @@ pub struct WorktreeEntry {
     pub avatar: Avatar,
     #[serde(default)]
     pub pr_number: Option<u64>,
-    /// ISO-8601 creation timestamp (supplied by the caller so the core stays
-    /// deterministic and testable — no clock in this crate).
+    /// Creation time in epoch seconds, as the app writes it (supplied by the
+    /// caller so the core stays deterministic and testable — no clock in
+    /// this crate).
     pub created_at: String,
     /// Archived worktrees keep their branch + session but have no live dir
     /// (§6.1). Kept in the registry as training-data provenance (§6.4).

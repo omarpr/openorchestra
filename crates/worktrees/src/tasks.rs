@@ -35,8 +35,9 @@ pub struct Task {
     pub created_at: String,
     #[serde(default)]
     pub archived: bool,
-    /// When the task was archived (ISO-8601); `None` for tasks archived
-    /// before this was recorded, and for active tasks.
+    /// When the task was archived, in epoch seconds as the app writes it
+    /// (`created_at`'s format); `None` for tasks archived before this was
+    /// recorded, and for active tasks.
     #[serde(default)]
     pub archived_at: Option<String>,
 }

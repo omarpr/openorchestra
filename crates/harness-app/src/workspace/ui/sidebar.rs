@@ -526,6 +526,73 @@ impl HarnessWorkspace {
             .into_any_element()
     }
 
+    /// The sidebar's **Archived tasks (N)** entry, at its foot in the
+    /// Workflows entry's row style: opens the Archived tasks list. `None`
+    /// when no task is archived.
+    fn render_archived_tasks_entry(
+        &self,
+        hx: &HarnessTheme,
+        cx: &mut Context<Self>,
+    ) -> Option<AnyElement> {
+        let n = self.archived_task_count();
+        if n == 0 {
+            return None;
+        }
+        let selected = self.archived_tasks.is_some();
+        let label = format!("Archived tasks ({n})");
+        Some(
+            div()
+                .flex_none()
+                .border_t_1()
+                .border_color(hx.border)
+                .py_1()
+                .child(
+                    div()
+                        .id("sidebar-archived-tasks")
+                        .role(gpui::Role::Button)
+                        .aria_label(label.clone())
+                        .flex()
+                        .items_center()
+                        .gap_2()
+                        .mx_1()
+                        .px_2()
+                        .py_1()
+                        .rounded_md()
+                        .when(selected, |d| {
+                            d.bg(selected_row_bg(hx))
+                                .border_l_2()
+                                .border_color(hx.accent)
+                                .pl(px(6.0))
+                        })
+                        .cursor_pointer()
+                        .hover({
+                            let bg = row_hover_bg(hx, selected);
+                            move |d| d.bg(bg)
+                        })
+                        .on_click(
+                            cx.listener(|ws, _, window, cx| ws.open_archived_tasks(window, cx)),
+                        )
+                        .child(
+                            svg()
+                                .path("icons/archive.svg")
+                                .size(px(14.0))
+                                .flex_none()
+                                .text_color(if selected { hx.accent } else { hx.tx1 }),
+                        )
+                        .child(
+                            div()
+                                .flex_1()
+                                .min_w_0()
+                                .text_sm()
+                                .font_weight(gpui::FontWeight::SEMIBOLD)
+                                .text_color(hx.tx0)
+                                .child(label),
+                        ),
+                )
+                .into_any_element(),
+        )
+    }
+
     pub(crate) fn render_sidebar(
         &self,
         hx: &HarnessTheme,
@@ -567,6 +634,7 @@ impl HarnessWorkspace {
             }
             column = column
                 .child(div().flex_1())
+                .children(self.render_archived_tasks_entry(hx, cx))
                 .when(!self.archived_repos.is_empty(), |d| {
                     d.child(self.render_archived(hx, cx))
                 });
@@ -659,6 +727,7 @@ impl HarnessWorkspace {
         column = column
             .child(tasks_col)
             .child(projects)
+            .children(self.render_archived_tasks_entry(hx, cx))
             .when(!self.archived_repos.is_empty(), |d| {
                 d.child(self.render_archived(hx, cx))
             });

@@ -952,4 +952,262 @@ impl HarnessWorkspace {
         })
         .detach();
     }
+
+    /// Archived tasks' Restore: bring `task_id`'s worktrees back from their
+    /// kept branches at their old folders, off the UI thread, then pick the
+    /// task up as a new one is: selected, its setup run in the shell.
+    ///
+    /// The git work runs through `worktrees::restore_task` (all or nothing)
+    /// on copies of the task's records kept in a throwaway folder, so its
+    /// saves never race the workspace's; the live records are marked active
+    /// here once it succeeds.
+    pub(crate) fn restore_task_action(
+        &mut self,
+        task_id: String,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let asking = self.end_confirm.as_ref().is_some_and(|c| c.plan.id == task_id);
+        if self.restoring_task.is_some() || self.ending.contains_key(&task_id) || asking {
+            return;
+        }
+        let Some(task) = self.task_store.get(&task_id).filter(|t| t.archived).cloned() else {
+            return;
+        };
+        let entries: Vec<worktrees::WorktreeEntry> = task
+            .members
+            .iter()
+            .filter_map(|m| self.manager.registry.get(&m.worktree_id).cloned())
+            .collect();
+        let root = self.data_dir.join("worktrees");
+        self.restoring_task = Some(task_id.clone());
+        self.set_note(format!("restoring ‘{}’…", task.name));
+        cx.notify();
+        cx.spawn_in(window, async move |view, cx| {
+            let outcome = cx
+                .background_spawn(async move { restore_in_scratch(task, entries, root) })
+                .await;
+            let _ = view.update_in(cx, |ws, window, cx| {
+                ws.finish_restore(task_id, outcome, window, cx)
+            });
+        })
+        .detach();
+    }
+
+    fn finish_restore(
+        &mut self,
+        task_id: String,
+        outcome: Result<(), String>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.restoring_task = None;
+        let name = self
+            .task_store
+            .get(&task_id)
+            .map(|t| t.name.clone())
+            .unwrap_or_else(|| task_id.clone());
+        // `restore_task` failed: it rolled its members back, so the task
+        // stays archived; the list says again why it can't be restored.
+        let marked = outcome.and_then(|()| {
+            mark_task_active(&mut self.manager.registry, &mut self.task_store, &task_id)
+        });
+        if let Err(e) = marked {
+            self.set_error_note(format!("restore ‘{name}’ failed: {e}"));
+            self.check_restore_blocks(cx);
+            cx.notify();
+            return;
+        }
+        // Its folders are back and it is active in memory: it goes on as
+        // restored even if saving that fails, which is said in its note.
+        let saved = self
+            .manager
+            .registry
+            .save()
+            .map_err(|e| format!("registry: {e}"))
+            .and_then(|()| self.task_store.save().map_err(|e| format!("tasks: {e}")));
+        let multi = self.task_store.get(&task_id).is_some_and(|t| t.members.len() >= 2);
+        if multi {
+            self.ensure_task_broker(&task_id);
+        }
+        match saved {
+            Ok(()) => self.set_note(format!("restored ‘{name}’")),
+            Err(e) => self.set_error_note(format!("restored ‘{name}’, but couldn't save: {e}")),
+        }
+        // The restored task takes the screen.
+        self.archived_tasks = None;
+        // Its PR watch picks up again through refresh.
+        self.refresh(window, cx);
+        self.select(
+            Selection::Task {
+                task_id: task_id.clone(),
+                member_id: None,
+            },
+            window,
+            cx,
+        );
+        self.run_visible_setup_hooks(window, cx);
+        // Its factory runs were kept as history; the board shows them live.
+        self.reload_factory_board(cx);
+    }
+}
+
+/// Restore `task` (archived, with its members' registry `entries`) through
+/// `worktrees::restore_task`, on copies of its records in a throwaway folder:
+/// the git work is real (worktrees at their old paths, rolled back on a
+/// failure), the saves are not. Its git runs with prompts off and its
+/// network git (`ls-remote`, fetch) bounded ([`DeadlineRunner::restore`]),
+/// so a dead remote fails instead of holding the restore forever.
+/// Blocking: run off-thread.
+///
+/// [`DeadlineRunner::restore`]: crate::workspace::factory::DeadlineRunner::restore
+fn restore_in_scratch(
+    task: worktrees::Task,
+    entries: Vec<worktrees::WorktreeEntry>,
+    worktrees_root: PathBuf,
+) -> Result<(), String> {
+    let scratch = tempfile::tempdir().map_err(|e| e.to_string())?;
+    let mut registry = Registry::new_at(scratch.path().join("worktrees.json"));
+    for entry in entries {
+        registry.add(entry).map_err(|e| e.to_string())?;
+    }
+    let mut store = TaskStore::new_at(scratch.path().join("tasks.json"));
+    let task_id = task.id.clone();
+    store.add(task).map_err(|e| e.to_string())?;
+    let runner = crate::workspace::factory::DeadlineRunner::restore();
+    let mut manager = Manager::new(registry, GitWorktrees::new(runner), worktrees_root);
+    worktrees::restore_task(&mut manager, &mut store, &task_id).map_err(|e| e.to_string())
+}
+
+/// Record a restored task as active in memory: its archived members, and
+/// the task, no longer stamped archived. The caller saves both.
+fn mark_task_active(
+    registry: &mut Registry,
+    store: &mut TaskStore,
+    task_id: &str,
+) -> Result<(), String> {
+    let task = store
+        .get(task_id)
+        .cloned()
+        .ok_or_else(|| format!("task {task_id} is gone"))?;
+    for m in &task.members {
+        if registry.get(&m.worktree_id).is_some_and(|e| e.archived) {
+            registry.mark_active(&m.worktree_id).map_err(|e| e.to_string())?;
+        }
+    }
+    store.mark_active(task_id).map_err(|e| e.to_string())?;
+    store.set_archived_at(task_id, None).map_err(|e| e.to_string())
+}
+
+#[cfg(test)]
+mod restore_tests {
+    use super::*;
+    use worktrees::{Avatar, Task, TaskMember, WorktreeEntry};
+
+    fn git_in(dir: &Path, args: &[&str]) {
+        let ok = std::process::Command::new("git")
+            .args(["-c", "user.name=t", "-c", "user.email=t@t", "-c", "commit.gpgsign=false"])
+            .args(args)
+            .current_dir(dir)
+            .output()
+            .unwrap()
+            .status
+            .success();
+        assert!(ok, "git {args:?}");
+    }
+
+    /// A repo with `main` and `feat/x` (one commit ahead), an archived
+    /// registry entry for `feat/x` at `<tmp>/wt/app/x`, and its task.
+    fn archived_task(tmp: &Path) -> (PathBuf, WorktreeEntry, Task) {
+        let repo = tmp.join("repo");
+        std::fs::create_dir_all(&repo).unwrap();
+        git_in(&repo, &["init", "-q", "-b", "main"]);
+        std::fs::write(repo.join("a"), "1").unwrap();
+        git_in(&repo, &["add", "a"]);
+        git_in(&repo, &["commit", "-qm", "base"]);
+        git_in(&repo, &["switch", "-qc", "feat/x"]);
+        std::fs::write(repo.join("b"), "2").unwrap();
+        git_in(&repo, &["add", "b"]);
+        git_in(&repo, &["commit", "-qm", "work"]);
+        git_in(&repo, &["switch", "-q", "main"]);
+        let path = tmp.join("wt").join("app").join("x");
+        let entry = WorktreeEntry {
+            id: "app/x".into(),
+            repo: "app".into(),
+            repo_root: repo.clone(),
+            branch: "feat/x".into(),
+            avatar: Avatar::from_slug("x"),
+            name: "x".into(),
+            task_slug: "x".into(),
+            path: path.clone(),
+            session_file: None,
+            pr_number: None,
+            created_at: "100".into(),
+            archived: true,
+            agent_kind: AgentKind::default(),
+            task_id: Some("x".into()),
+        };
+        let task = Task {
+            id: "x".into(),
+            name: "Ship x".into(),
+            slug: "x".into(),
+            home_repo: "app".into(),
+            members: vec![TaskMember {
+                repo: "app".into(),
+                worktree_id: "app/x".into(),
+                path,
+                branch: "feat/x".into(),
+            }],
+            agent_kind: AgentKind::default(),
+            created_at: "100".into(),
+            archived: true,
+            archived_at: Some("200".into()),
+        };
+        (repo, entry, task)
+    }
+
+    /// The worktree comes back at its old folder on its branch, and nothing
+    /// is written to the live records' files.
+    #[test]
+    fn a_scratch_restore_brings_the_worktree_back_and_saves_nothing_live() {
+        let tmp = tempfile::tempdir().unwrap();
+        let (_repo, entry, task) = archived_task(tmp.path());
+        let path = entry.path.clone();
+        let root = tmp.path().join("wt");
+        restore_in_scratch(task, vec![entry], root.clone()).unwrap();
+        assert!(path.join(".git").exists(), "worktree re-created at its path");
+        assert!(path.join("b").exists(), "on its branch's commit");
+        assert!(!tmp.path().join("worktrees.json").exists());
+        assert!(!tmp.path().join("tasks.json").exists());
+    }
+
+    /// A branch gone everywhere (no origin either) fails, and creates no folder.
+    #[test]
+    fn a_scratch_restore_of_a_gone_branch_fails_and_creates_nothing() {
+        let tmp = tempfile::tempdir().unwrap();
+        let (repo, entry, task) = archived_task(tmp.path());
+        git_in(&repo, &["branch", "-D", "feat/x"]);
+        let path = entry.path.clone();
+        assert!(restore_in_scratch(task, vec![entry], tmp.path().join("wt")).is_err());
+        assert!(!path.exists());
+    }
+
+    /// The live records turn active and unstamped.
+    #[test]
+    fn restoring_marks_the_live_records_active() {
+        let tmp = tempfile::tempdir().unwrap();
+        let (_repo, entry, task) = archived_task(tmp.path());
+        let reg_path = tmp.path().join("worktrees.json");
+        let tasks_path = tmp.path().join("tasks.json");
+        let mut registry = Registry::new_at(&reg_path);
+        registry.add(entry).unwrap();
+        let mut store = TaskStore::new_at(&tasks_path);
+        store.add(task).unwrap();
+        mark_task_active(&mut registry, &mut store, "x").unwrap();
+        assert!(!registry.get("app/x").unwrap().archived);
+        let t = store.get("x").unwrap();
+        assert!(!t.archived);
+        assert_eq!(t.archived_at, None);
+        assert!(mark_task_active(&mut registry, &mut store, "gone").is_err());
+    }
 }

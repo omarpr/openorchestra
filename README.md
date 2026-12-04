@@ -89,7 +89,8 @@ worktrees and agents.
 - **Parallel tasks.** Press `⌘N` to start a task on its own branch and worktree.
   Multi-repository tasks can run a specialist in each repo and a coordinator
   that delegates over a local A2A broker. Setup and teardown hooks can prepare
-  or clean up worktrees.
+  or clean up worktrees. Archived tasks keep their branches and can be
+  restored from Archived tasks in the sidebar.
 - **Agent and shell tabs.** Run Claude Code, Codex, Google Antigravity, Grok, Kimi,
   Muse Code, OpenCode, pi or a custom CLI. tmux keeps sessions running when you quit and lets you reattach
   when you reopen the app. The sidebar tracks agent activity, Git changes, pull

@@ -506,6 +506,10 @@ impl Render for HarnessWorkspace {
         if let Some(dialog) = self.render_merge_dialog(&hx, cx) {
             root = root.child(dialog);
         }
+        // Under the end confirmation: its Delete… asks on top of the list.
+        if let Some(dialog) = self.render_archived_tasks(&hx, cx) {
+            root = root.child(dialog);
+        }
         if let Some(dialog) = self.render_end_confirm(&hx, cx) {
             root = root.child(dialog);
         }

@@ -276,6 +276,8 @@ impl HarnessWorkspace {
             ending: HashMap::new(),
             end_confirm: None,
             merge_dialog: None,
+            archived_tasks: None,
+            restoring_task: None,
             hook_trust: None,
             note: String::new(),
             note_at: None,
