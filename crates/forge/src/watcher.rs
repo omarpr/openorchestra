@@ -46,6 +46,16 @@ impl PrWatcher {
         gh: GhCli<R>,
         interval: Duration,
     ) -> (PrWatcher, Receiver<WatchReport>) {
+        Self::spawn_with(move || gh, interval)
+    }
+
+    /// [`PrWatcher::spawn`], building the `GhCli` on the watcher's own
+    /// thread: `GhCli::new` runs `gh --version`, which must not block the
+    /// caller (the UI thread at startup).
+    pub fn spawn_with<R: CommandRunner + Send + Sync + 'static>(
+        make_gh: impl FnOnce() -> GhCli<R> + Send + 'static,
+        interval: Duration,
+    ) -> (PrWatcher, Receiver<WatchReport>) {
         let (tx, rx) = unbounded();
         let stop = Arc::new(AtomicBool::new(false));
         let targets = Arc::new(Mutex::new(Vec::new()));
@@ -53,7 +63,7 @@ impl PrWatcher {
         let thread_targets = Arc::clone(&targets);
         let handle = std::thread::Builder::new()
             .name("pr-watcher".into())
-            .spawn(move || watch_loop(gh, interval, thread_targets, thread_stop, tx))
+            .spawn(move || watch_loop(make_gh(), interval, thread_targets, thread_stop, tx))
             .expect("failed to spawn pr-watcher thread");
         (
             PrWatcher {

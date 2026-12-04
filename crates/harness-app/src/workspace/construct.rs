@@ -67,8 +67,10 @@ impl HarnessWorkspace {
             PollerConfig::default(),
         );
 
+        // `GhCli::new` probes `gh --version`: on the watcher's thread, not
+        // this one.
         let (pr_watcher, pr_watch_rx) =
-            forge::PrWatcher::spawn(GhCli::new(), Duration::from_secs(120));
+            forge::PrWatcher::spawn_with(GhCli::new, Duration::from_secs(120));
 
         // One bus for every adapter's signal (§4.6). The sidebar pill, the
         // status bar, and the notifier each take their own subscription, so it

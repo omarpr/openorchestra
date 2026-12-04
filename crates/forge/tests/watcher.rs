@@ -24,6 +24,8 @@ struct Gh {
     calls: Arc<Mutex<Vec<String>>>,
     view: Arc<Mutex<(i32, String, String)>>,
     login_ok: Arc<AtomicBool>,
+    /// The thread that ran `gh --version`.
+    probed_on: Arc<Mutex<Option<String>>>,
 }
 
 impl Gh {
@@ -32,6 +34,7 @@ impl Gh {
             calls: Arc::default(),
             view: Arc::new(Mutex::new((0, PR_WATCH.into(), String::new()))),
             login_ok: Arc::new(AtomicBool::new(true)),
+            probed_on: Arc::default(),
         }
     }
     fn count(&self, args: &str) -> usize {
@@ -50,6 +53,7 @@ impl CommandRunner for Gh {
             })
         };
         if key == "--version" {
+            *self.probed_on.lock().unwrap() = std::thread::current().name().map(str::to_string);
             return out(0, "gh version 2.62.0\n", "");
         }
         self.calls.lock().unwrap().push(key.clone());
@@ -86,6 +90,20 @@ fn new_target_reports_at_once() {
     let (pr, comments) = report.result.unwrap().unwrap();
     assert_eq!(pr.number, 42);
     assert_eq!(comments.len(), 2);
+    w.stop();
+}
+
+#[test]
+fn spawn_with_probes_gh_on_the_watcher_thread() {
+    let gh = Gh::new();
+    let runner = gh.clone();
+    let (w, rx) = PrWatcher::spawn_with(
+        move || GhCli::with_runner(runner),
+        Duration::from_secs(3600),
+    );
+    w.set_targets(vec![target()]);
+    rx.recv_timeout(RECV).unwrap();
+    assert_eq!(gh.probed_on.lock().unwrap().as_deref(), Some("pr-watcher"));
     w.stop();
 }
 
