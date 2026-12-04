@@ -53,6 +53,29 @@ pub(super) fn dialog_button(
         .child(label.into())
 }
 
+/// The removal confirmation's title and text for `removal`.
+pub(crate) fn removal_prompt_text(removal: &Removal) -> (String, &'static str) {
+    match removal {
+        Removal::Project(name) => (
+            format!("Remove ‘{name}’?"),
+            "It leaves the sidebar. Its files, branches and worktrees stay on disk — add the folder again to bring it back.",
+        ),
+        Removal::Archived(root) => (
+            format!(
+                "Remove ‘{}’?",
+                root.file_name()
+                    .map(|s| s.to_string_lossy().into_owned())
+                    .unwrap_or_default()
+            ),
+            "It leaves the archived list. Its files stay on disk — add the folder again to bring it back.",
+        ),
+        Removal::HookScripts(repo) => (
+            format!("Remove {repo}'s setup and teardown scripts?"),
+            "This deletes them from openOrchestra's folder; it can't be undone.",
+        ),
+    }
+}
+
 impl HarnessWorkspace {
     /// The card every dialog sits in. Clicks inside it never reach the
     /// backdrop's dismiss handler.
@@ -199,20 +222,9 @@ impl HarnessWorkspace {
         removal: Removal,
         cx: &mut Context<Self>,
     ) -> AnyElement {
-        let (name, body) = match &removal {
-            Removal::Project(name) => (
-                name.clone(),
-                "It leaves the sidebar. Its files, branches and worktrees stay on disk — add the folder again to bring it back.",
-            ),
-            Removal::Archived(root) => (
-                root.file_name()
-                    .map(|s| s.to_string_lossy().into_owned())
-                    .unwrap_or_default(),
-                "It leaves the archived list. Its files stay on disk — add the folder again to bring it back.",
-            ),
-        };
+        let (title, body) = removal_prompt_text(&removal);
         let card = self
-            .dialog_card(hx, format!("Remove ‘{name}’?"), cx)
+            .dialog_card(hx, title, cx)
             .child(div().text_sm().text_color(hx.tx1).child(body))
             .child(
                 div()
@@ -236,6 +248,9 @@ impl HarnessWorkspace {
                                         ws.remove_repo(name.clone(), window, cx)
                                     }
                                     Removal::Archived(root) => ws.forget_archived(root, cx),
+                                    Removal::HookScripts(repo) => {
+                                        ws.clear_project_hooks(repo, window, cx)
+                                    }
                                 }
                             }),
                         ),
@@ -494,5 +509,26 @@ impl HarnessWorkspace {
             },
             cx,
         ))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn clearing_a_projects_scripts_asks_first_and_says_it_cant_be_undone() {
+        assert_eq!(
+            removal_prompt_text(&Removal::HookScripts("web".into())),
+            (
+                "Remove web's setup and teardown scripts?".to_string(),
+                "This deletes them from openOrchestra's folder; it can't be undone."
+            )
+        );
+        assert_eq!(removal_prompt_text(&Removal::Project("web".into())).0, "Remove ‘web’?");
+        assert_eq!(
+            removal_prompt_text(&Removal::Archived(PathBuf::from("/x/old"))).0,
+            "Remove ‘old’?"
+        );
     }
 }

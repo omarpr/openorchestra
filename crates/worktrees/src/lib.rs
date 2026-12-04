@@ -15,6 +15,7 @@
 
 mod git;
 mod hooks;
+mod hooks_move;
 mod login_shell;
 mod registry;
 mod runner;
@@ -25,11 +26,15 @@ pub use git::{
     RebaseOutcome, WorktreeListEntry, MAX_UNTRACKED_FILES, READ_ONLY_HARDENING,
 };
 pub use hooks::{
-    classify_hook_script, clear_local_hooks, committed_hooks_path, ensure_hook_script,
+    classify_hook_script, clear_hooks, committed_hooks_path, ensure_hook_script,
     format_visible_setup_runner, hook_script_path, local_hooks_base, local_hooks_path,
     local_scripts_dir, merge_hooks_replace, repo_hooks_base, repo_scripts_dir, shell_export_line,
-    visible_setup_shell_line, write_visible_setup_runner, HookEnv, HookLayer, HookPhase,
-    HookScriptPhase, HookTrust, HooksConfig, HooksError, HooksFile, TaskHooks,
+    visible_setup_shell_line, write_visible_setup_runner, HookEnv, HookPhase, HookScriptPhase,
+    HookTrust, HooksConfig, HooksError, HooksFile, TaskHooks,
+};
+pub use hooks_move::{
+    legacy_repo_hooks, move_repo_hooks_home, scan_repo_hooks, MoveOutcome, MoveReport,
+    RepoHookFile, FROM_REPO_DIR,
 };
 pub use login_shell::interactive_login_command;
 pub use registry::{

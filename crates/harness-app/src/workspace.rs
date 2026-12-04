@@ -26,8 +26,8 @@ use editor::Editor;
 use agent_runtime::{AgentKind, AgentSignal, AgentState, Bus, StatusFileSource, WaitFidelity};
 use forge::{BranchStatus, CheckStatus, ForgeUpdate, GhCli, Poller, PollerConfig};
 use worktrees::{
-    Change, CreateTaskMember, CreateTaskRequest, GitWorktrees, HookEnv, HookLayer, HookScriptPhase,
-    HooksConfig, Manager, Registry, SystemRunner, TaskHooks, TaskStore, clear_local_hooks,
+    Change, CreateTaskMember, CreateTaskRequest, GitWorktrees, HookEnv, HookScriptPhase,
+    HooksConfig, Manager, Registry, SystemRunner, TaskHooks, TaskStore, clear_hooks,
     create_task, ensure_hook_script, local_hooks_base, task_name_slug,
     visible_setup_shell_line, write_task_agent_context, write_task_brief,
     write_visible_setup_runner,
@@ -856,9 +856,24 @@ pub struct HarnessWorkspace {
     /// field would have cost the accordion its multi-expand; keeping both means
     /// neither layout has to be reconciled when the other is in use.
     diff_focus: Option<String>,
-    /// Active project-hooks editor context (repo name, layer, phase). Drives
-    /// the Repo/Local · Setup/Teardown chrome above the hosted editor.
-    hooks_edit: Option<(String, HookLayer, HookScriptPhase)>,
+    /// Active project-hooks editor context. Drives the Setup/Teardown chrome
+    /// above the hosted editor, or the move bar for a project whose scripts
+    /// are still in its folder.
+    hooks_edit: Option<ui::hooks_move::HooksEdit>,
+    /// Projects (by name) whose setup scripts are still in their folder and
+    /// in use ([`worktrees::legacy_repo_hooks`]), as the last background
+    /// check found. Drives the sidebar notice.
+    legacy_hooks: Vec<String>,
+    /// Numbers each legacy-scripts check, so an older one's answer is dropped.
+    legacy_hooks_check: u64,
+    /// **Not now** on the sidebar's move-scripts notice: hidden until the
+    /// next launch.
+    legacy_notice_hidden: bool,
+    /// The Move setup scripts dialog, when open (`ui/hooks_move.rs`).
+    hooks_move: Option<ui::hooks_move::HooksMoveDialog>,
+    /// Projects (by name) whose scripts are being moved off-thread, from
+    /// the dialog or the editor's bar, so neither starts a second move.
+    hooks_moving: std::collections::HashSet<String>,
     /// Custom agents whose Status/Hooks options are unfolded in Settings →
     /// Agents, by agent key. In memory only: closed on every launch.
     agent_signal_open: std::collections::HashSet<String>,
@@ -1331,6 +1346,9 @@ pub(crate) enum Removal {
     Project(String),
     /// An entry in the archived list, by root.
     Archived(PathBuf),
+    /// A project's setup and teardown scripts (hooks editor's **Clear**),
+    /// by project name.
+    HookScripts(String),
 }
 
 /// How many samples the sidebar sparkline retains (≈2 min at the 2 s cadence).

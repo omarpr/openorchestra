@@ -727,6 +727,7 @@ impl HarnessWorkspace {
         column = column
             .child(tasks_col)
             .child(projects)
+            .children(self.render_legacy_hooks_notice(hx, cx))
             .children(self.render_archived_tasks_entry(hx, cx))
             .when(!self.archived_repos.is_empty(), |d| {
                 d.child(self.render_archived(hx, cx))

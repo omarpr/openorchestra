@@ -5,16 +5,19 @@ use super::*;
 impl HarnessWorkspace {
     /// Leave hooks-edit mode and restore a normal project editor on Main.
     ///
-    /// Opening a Local script used to call `open_abs_path` on a path under
+    /// Opening a script used to call `open_abs_path` on a path under
     /// `~/.openorchestra/hooks/…`, which poisons the hosted zed Project (empty
     /// file tree). Exiting always rebuilds the Main editor against the repo
-    /// root so the project panel works again.
+    /// root so the project panel works again. The move bar (a project whose
+    /// scripts are still in its folder) never replaced it, so it has nothing
+    /// to rebuild.
     pub(crate) fn exit_hooks_edit(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let Some((repo, _, _)) = self.hooks_edit.take() else {
+        let Some(edit) = self.hooks_edit.take() else {
             return;
         };
-        if matches!(&self.selection, Selection::Main(n) if n == &repo)
-            && let Some(repo_root) = self.repo_root_for_name(&repo)
+        if !edit.legacy
+            && matches!(&self.selection, Selection::Main(n) if n == &edit.repo)
+            && let Some(repo_root) = self.repo_root_for_name(&edit.repo)
         {
             let _ = self.replace_editor_workspace(&repo_root, window, cx);
         }
@@ -54,79 +57,88 @@ impl HarnessWorkspace {
         }
     }
 
-    /// Ensure a project hooks script exists and open it in the editor.
+    /// Ensure a project's hooks script exists and open it in the editor.
     ///
-    /// Generates the layer's TOML if needed; the user only edits the shell
-    /// script. Repo scripts open in a workspace rooted at the main checkout;
-    /// Local scripts open in a workspace rooted at the local hooks dir so the
-    /// project panel is not pointed at an out-of-tree abs path.
+    /// Scripts live in `~/.openorchestra/hooks/<repo>/`, never in the repo;
+    /// the TOML beside them is generated. They open in a workspace rooted at
+    /// that folder so the project panel is not pointed at an out-of-tree abs
+    /// path.
+    ///
+    /// A project whose scripts are still in its folder gets the move bar
+    /// instead, and nothing is written: making a script would give it a
+    /// hooks file of its own, and its folder's scripts would silently stop
+    /// running.
     pub(crate) fn open_project_hooks(
         &mut self,
         repo: &str,
         phase: HookScriptPhase,
-        layer: HookLayer,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        use super::super::ui::hooks_move::{HooksEdit, HooksOpen, hooks_editor_target};
         let Some(repo_root) = self.repo_root_for_name(repo) else {
             self.set_note(format!("project ‘{repo}’ not found"));
             cx.notify();
             return;
         };
-        let script = match ensure_hook_script(layer, phase, &repo_root, &self.data_dir, repo) {
-            Ok(p) => p,
+        let target = match hooks_editor_target(&repo_root, &self.data_dir, repo, phase) {
+            Ok(t) => t,
             Err(e) => {
                 self.set_error_note(format!("hooks: {e}"));
                 cx.notify();
                 return;
             }
         };
-        self.hooks_edit = Some((repo.to_string(), layer, phase));
+        let legacy = target == HooksOpen::MoveBar;
+        self.note_legacy_hooks(repo, legacy);
+        let edit = HooksEdit {
+            repo: repo.to_string(),
+            phase,
+            legacy,
+        };
+        let HooksOpen::Script(script) = target else {
+            if !matches!(&self.selection, Selection::Main(n) if n == repo) {
+                self.select(Selection::Main(repo.to_string()), window, cx);
+            }
+            self.hooks_edit = Some(edit);
+            cx.notify();
+            return;
+        };
+        self.hooks_edit = Some(edit.clone());
         if !matches!(&self.selection, Selection::Main(n) if n == repo) {
             // select() clears hooks_edit — restore after.
             self.select(Selection::Main(repo.to_string()), window, cx);
-            self.hooks_edit = Some((repo.to_string(), layer, phase));
+            self.hooks_edit = Some(edit);
         }
-        let editor_root = match layer {
-            HookLayer::Repo => repo_root.clone(),
-            HookLayer::Local => local_hooks_base(&self.data_dir, repo),
-        };
-        let rel = match layer {
-            HookLayer::Repo => format!(".openorchestra/scripts/{}", phase.file_name()),
-            HookLayer::Local => format!("scripts/{}", phase.file_name()),
-        };
+        let editor_root = local_hooks_base(&self.data_dir, repo);
+        let rel = script
+            .strip_prefix(&editor_root)
+            .map(|p| p.to_string_lossy().into_owned())
+            .unwrap_or_else(|_| format!("scripts/{}", phase.file_name()));
         let Some(hosted) = self.replace_editor_workspace(&editor_root, window, cx) else {
             return;
         };
         crate::workspace_host::open_file_at(&hosted, &editor_root, &rel, None, false, window, cx);
-        let layer_label = match layer {
-            HookLayer::Repo => "repo",
-            HookLayer::Local => "local",
-        };
-        self.set_note(format!(
-            "editing {} {} ({})",
-            phase.label(),
-            layer_label,
-            script.display()
-        ));
+        self.set_note(format!("editing {} script ({})", phase.label(), script.display()));
         cx.notify();
     }
 
-    /// Drop the machine-local hooks override for `repo` and reopen the repo
-    /// setup script (committed layer) so editing continues without local files.
-    pub(crate) fn clear_project_local_hooks(
+    /// Stop running any scripts for `repo`: its hooks file is left empty
+    /// (so scripts still in its folder stay unused) and its scripts go.
+    pub(crate) fn clear_project_hooks(
         &mut self,
         repo: &str,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        match clear_local_hooks(&self.data_dir, repo) {
+        match clear_hooks(&self.data_dir, repo) {
             Ok(()) => {
-                self.set_note(format!("cleared local hooks for ‘{repo}’"));
-                self.open_project_hooks(repo, HookScriptPhase::Setup, HookLayer::Repo, window, cx);
+                self.note_legacy_hooks(repo, false);
+                self.set_note(format!("cleared setup scripts for ‘{repo}’"));
+                self.exit_hooks_edit(window, cx);
             }
             Err(e) => {
-                self.set_error_note(format!("clear local hooks: {e}"));
+                self.set_error_note(format!("clear setup scripts: {e}"));
                 cx.notify();
             }
         }

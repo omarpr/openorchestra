@@ -934,7 +934,7 @@ impl HarnessWorkspace {
                 "Edit setup scripts…",
                 false,
                 Box::new(move |ws, w, cx| {
-                    ws.open_project_hooks(&r2, HookScriptPhase::Setup, HookLayer::Repo, w, cx)
+                    ws.open_project_hooks(&r2, HookScriptPhase::Setup, w, cx)
                 }),
             ))
             .when(up, |d| {

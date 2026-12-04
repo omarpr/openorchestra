@@ -180,6 +180,11 @@ impl HarnessWorkspace {
             expanded: std::collections::HashSet::new(),
             diff_focus: None,
             hooks_edit: None,
+            legacy_hooks: Vec::new(),
+            legacy_hooks_check: 0,
+            legacy_notice_hidden: false,
+            hooks_move: None,
+            hooks_moving: Default::default(),
             agent_signal_open: Default::default(),
             diff_selection: None,
             diff_selecting: false,
@@ -433,6 +438,9 @@ impl HarnessWorkspace {
         // The cards were built without `git status` (see `WorkspaceData::build`);
         // fill their badges in off-thread.
         this.refresh_status_live(cx);
+        // Projects whose setup scripts are still in their folder: the
+        // sidebar offers to move them.
+        this.check_legacy_hooks(cx);
         if this.prefs.diff_open
             && matches!(this.prefs.tool_tab, ToolTab::Files | ToolTab::Git)
             && this.files_sub_tab != FilesSubTab::Search

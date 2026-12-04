@@ -106,6 +106,7 @@ impl HarnessWorkspace {
 
         self.ensure_pane(window, cx);
         self.recompute_diff(cx);
+        self.check_legacy_hooks(cx);
         cx.notify();
     }
 
@@ -179,7 +180,7 @@ impl HarnessWorkspace {
         self.refresh(window, cx);
         self.select(Selection::Main(name.clone()), window, cx);
         // Offer setup-script editing right after add — TOML stays hidden.
-        self.open_project_hooks(&name, HookScriptPhase::Setup, HookLayer::Repo, window, cx);
+        self.open_project_hooks(&name, HookScriptPhase::Setup, window, cx);
     }
 
     /// The tracked git root for a repo group, by its display name.

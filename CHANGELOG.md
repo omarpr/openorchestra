@@ -26,6 +26,7 @@ Unreleased is empty.
 
 ### Changed
 
+- A project's setup and teardown scripts now live in `~/.openorchestra/hooks/<project>/`, never in the repo, so they can't end up in a commit. Projects with scripts in their folder (`.openorchestra/`) get a one-click move, from a notice in the sidebar or the scripts editor. Copies already committed are left alone and stop being used once moved; other copies are removed from the project folder. The editor no longer has a Repo | Local switch, and **Clear** (after asking) removes all of a project's scripts.
 - Agents in a multi-repo task hand work to each other with `oo` instead of the `delegate.sh`, `complete.sh`, `status.sh` and `reject.sh` scripts, which are no longer written (old copies are deleted). The task's A2A broker accepts each agent's own `oo` token instead of a per-task key, and the old key file is deleted when the broker starts. Agents started before updating don't have `oo`: restart them to use it.
 
 ### Fixed

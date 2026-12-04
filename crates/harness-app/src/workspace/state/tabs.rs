@@ -1031,6 +1031,7 @@ impl HarnessWorkspace {
             // Drawn once its loss check is in (`render_end_confirm`).
             || self.end_confirm.as_ref().is_some_and(|c| c.losses.is_some())
             || self.hook_trust.is_some()
+            || self.hooks_move.is_some()
             || self.device_shutdown_confirm.is_some()
             || self.failure_toast_showing()
             || self.zed_modal_open(cx)
@@ -1188,6 +1189,7 @@ impl HarnessWorkspace {
         // The Factory reader covers the window, and the Factory view or the
         // Workflows page the panes: the keyboard stays in it.
         if self.focus_factory_reader(window, cx)
+            || self.focus_hooks_move(window, cx)
             || self.focus_factory_view(window, cx) || self.focus_workflows_view(window, cx) {
             return;
         }
