@@ -20,12 +20,47 @@ pub(crate) struct GithubState {
     /// `results[i]` came from, which reading that issue again must use.
     pub(crate) results: Vec<forge::Issue>,
     pub(crate) dirs: Vec<PathBuf>,
-    /// Why there are none.
+    /// Why a pick failed.
     pub(crate) note: Option<String>,
-    /// A search is under way.
+    /// What the last search was asked and how it went, for the note saying
+    /// why it found nothing ([`github_note`]): that note depends on whether
+    /// Linear lists rows by the time it is drawn.
+    pub(crate) searched: Option<Searched>,
+    /// A search or pick is under way.
     pub(crate) loading: bool,
-    /// The latest search: an answer to an older one is dropped.
+    /// The latest search or pick: an answer to an older one is dropped.
     seq: u64,
+}
+
+/// A finished search: its query, and how many of the repos asked failed.
+pub(crate) struct Searched {
+    pub(crate) query: String,
+    pub(crate) failed: usize,
+    pub(crate) repos: usize,
+}
+
+impl GithubState {
+    /// New Task opened or closed: nothing listed, and an answer still on its
+    /// way is dropped.
+    pub(crate) fn reset(&mut self) {
+        self.seq += 1;
+        self.results.clear();
+        self.dirs.clear();
+        self.note = None;
+        self.searched = None;
+        self.loading = false;
+    }
+
+    /// The note under the picker: why a pick failed, else why the search
+    /// found nothing, unless `linear_listed` (Linear's rows are answer
+    /// enough).
+    pub(crate) fn shown_note(&self, label: &str, linear_listed: bool) -> Option<String> {
+        if let Some(note) = &self.note {
+            return Some(note.clone());
+        }
+        let s = self.searched.as_ref()?;
+        github_note(&s.query, self.results.len(), s.failed, s.repos, label, linear_listed)
+    }
 }
 
 /// Which sources a query is meant for.
@@ -51,7 +86,8 @@ pub(crate) fn query_targets(q: &str) -> Targets {
 }
 
 /// Why GitHub lists nothing: `None` when it listed something, or when
-/// Linear did (its rows are answer enough).
+/// Linear did (its rows are answer enough; a project without a GitHub
+/// remote fails every time, which isn't worth saying under them).
 pub(crate) fn github_note(
     query: &str,
     found: usize,
@@ -63,9 +99,11 @@ pub(crate) fn github_note(
     if found > 0 || linear_listed {
         return None;
     }
-    Some(if failed == repos {
-        "GitHub didn't answer for these projects (is gh signed in?).".to_string()
-    } else if let Some(n) = forge::issue_number_query(query) {
+    // With no repos to ask, none failed.
+    if repos > 0 && failed == repos {
+        return Some("GitHub didn't answer for these projects (is gh signed in?).".to_string());
+    }
+    Some(if let Some(n) = forge::issue_number_query(query) {
         format!("No GitHub issue #{n}.")
     } else if query.is_empty() {
         format!("No open GitHub issues labelled “{label}”.")
@@ -117,7 +155,7 @@ impl super::HarnessWorkspace {
     }
 
     /// The directories of the projects the dialog will create its task in.
-    fn github_repo_dirs(&self) -> Vec<PathBuf> {
+    pub(crate) fn github_repo_dirs(&self) -> Vec<PathBuf> {
         let worktree_for = self.new_task.as_ref().and_then(|d| d.worktree_for.as_deref());
         search_repos(worktree_for, &self.new_task_repos)
             .into_iter()
@@ -142,11 +180,13 @@ impl super::HarnessWorkspace {
         self.github.seq += 1;
         let seq = self.github.seq;
         self.github.note = None;
+        self.github.searched = None;
         if !query_targets(&query).github {
             // An identifier like ENG-5 is Linear's: no stale GitHub rows.
             self.github.results.clear();
             self.github.dirs.clear();
             self.github.loading = false;
+            self.github_rows_replaced();
             cx.notify();
             return;
         }
@@ -158,7 +198,7 @@ impl super::HarnessWorkspace {
                 return;
             }
             let repos = dirs.len();
-            let (q, l) = (query.clone(), label.clone());
+            let (q, l) = (query.clone(), label);
             let answers = cx
                 .background_executor()
                 .spawn(async move {
@@ -185,16 +225,63 @@ impl super::HarnessWorkspace {
                     return;
                 }
                 let (issues, dirs) = merge_results(&query, answers);
-                // Linear answers on its own clock; its rows only count once
-                // it has them.
-                let linear_listed = ws.linear.signed_in == Some(true)
-                    && query_targets(&query).linear
-                    && !ws.linear.loading
-                    && !ws.linear.results.is_empty();
-                ws.github.note = github_note(&query, issues.len(), failed, repos, &label, linear_listed);
+                ws.github.searched = Some(Searched { query, failed, repos });
                 ws.github.results = issues;
                 ws.github.dirs = dirs;
                 ws.github.loading = false;
+                ws.github_rows_replaced();
+                cx.notify();
+            })
+            .ok();
+        })
+        .detach();
+    }
+
+    /// Whether New Task offers its ticket picker: Linear is signed in or gh
+    /// is.
+    pub(crate) fn ticket_sources(&self) -> bool {
+        self.linear.signed_in == Some(true) || self.github.ready == Some(true)
+    }
+
+    /// GitHub's rows were replaced: a highlight on one of them goes back to
+    /// the top (one on a Linear row stays), so Enter picks a row that is
+    /// there and a new list starts at its first.
+    fn github_rows_replaced(&mut self) {
+        if self.linear.highlight >= self.linear.results.len() {
+            self.linear.highlight = 0;
+            self.linear.list_scroll.scroll_to_item(0);
+        }
+    }
+
+    /// Pick GitHub result `i`: the issue is read in full (a listed one has
+    /// no body) from the repo it came from, off the UI thread, then the
+    /// dialog's name and brief take it ([`Self::apply_picked`]).
+    pub(crate) fn github_pick(&mut self, i: usize, window: &mut gpui::Window, cx: &mut gpui::Context<Self>) {
+        let (Some(issue), Some(dir)) = (self.github.results.get(i), self.github.dirs.get(i)) else {
+            return;
+        };
+        let (number, dir) = (issue.number, dir.clone());
+        self.github.seq += 1;
+        let seq = self.github.seq;
+        self.github.loading = true;
+        self.github.note = None;
+        cx.notify();
+        cx.spawn_in(window, async move |ws, cx| {
+            let at = dir.clone();
+            let found = cx
+                .background_executor()
+                .spawn(async move { forge::GhCli::new().issue_view(&at, number) })
+                .await;
+            ws.update_in(cx, |ws, window, cx| {
+                if ws.github.seq != seq {
+                    return;
+                }
+                ws.github.loading = false;
+                match found {
+                    Ok(Some(issue)) => ws.apply_picked(super::linear::Picked::GitHub { issue, repo_dir: dir }, window, cx),
+                    Ok(None) => ws.github.note = Some(format!("No GitHub issue #{number}.")),
+                    Err(e) => ws.github.note = Some(e.to_string()),
+                }
                 cx.notify();
             })
             .ok();
@@ -246,6 +333,34 @@ mod tests {
             Some("No open GitHub issues labelled “factory”.")
         );
         assert_eq!(github_note("bug", 0, 0, 1, "factory", false).as_deref(), Some("No GitHub issues match."));
+    }
+
+    #[test]
+    fn no_repos_is_not_gh_failing() {
+        // Nothing was asked, so gh can't be blamed.
+        assert_eq!(github_note("bug", 0, 0, 0, "factory", false).as_deref(), Some("No GitHub issues match."));
+    }
+
+    #[test]
+    fn gh_failing_is_not_said_beside_linear_rows() {
+        // A project without a GitHub remote always fails; Linear's rows stand alone.
+        assert_eq!(github_note("bug", 0, 1, 1, "factory", true), None);
+    }
+
+    #[test]
+    fn the_nothing_found_note_waits_on_linear() {
+        let mut gh = GithubState {
+            searched: Some(Searched { query: "bug".into(), failed: 0, repos: 1 }),
+            ..Default::default()
+        };
+        assert_eq!(gh.shown_note("factory", false).as_deref(), Some("No GitHub issues match."));
+        // Linear's rows, whenever they land, make it moot.
+        assert_eq!(gh.shown_note("factory", true), None);
+        // A failed pick is always said.
+        gh.note = Some("No GitHub issue #5.".into());
+        assert_eq!(gh.shown_note("factory", true).as_deref(), Some("No GitHub issue #5."));
+        gh.reset();
+        assert_eq!(gh.shown_note("factory", false), None);
     }
 
     #[test]

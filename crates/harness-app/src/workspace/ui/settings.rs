@@ -694,6 +694,12 @@ impl HarnessWorkspace {
                         })),
                 );
             }
+            // GitHub issues need no sign-in of their own: gh's is used.
+            let github = match self.github.ready {
+                Some(true) => Some("GitHub issues: through gh (signed in)"),
+                Some(false) => Some("GitHub issues: run gh auth login to pick them in New Task"),
+                None => None,
+            };
             body = body
                 .child(section_title("Linear"))
                 .child(row)
@@ -701,9 +707,10 @@ impl HarnessWorkspace {
                     "Picking tickets in New Task and commenting on them calls Linear's servers. Nothing is sent until you sign in.",
                     hx,
                 ))
+                .children(github.map(|status| div().pb_1().text_sm().text_color(hx.tx0).child(status)))
                 .child(label_row)
                 .child(hint(
-                    "New Task's ticket picker lists open tickets with this label first.",
+                    "New Task's ticket picker lists open Linear tickets and GitHub issues with this label first.",
                     hx,
                 ));
         }

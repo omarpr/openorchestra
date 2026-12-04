@@ -215,7 +215,7 @@ impl HarnessWorkspace {
         });
         let ticket_query = cx.new(|cx| {
             let mut e = Editor::single_line(window, cx);
-            e.set_placeholder_text("Search tickets, or ENG-123", window, cx);
+            e.set_placeholder_text("Search tickets, ENG-123 or #123", window, cx);
             e
         });
         let ticket_sub = cx.subscribe(&ticket_query, |ws, _, event, cx| {
@@ -224,9 +224,9 @@ impl HarnessWorkspace {
                 ws.github_search(cx);
             }
         });
-        // Signed in to Linear, the ticket comes first (it names the task and
+        // With a ticket source, the ticket comes first (it names the task and
         // fills the brief); otherwise the name.
-        let first = if self.linear.signed_in == Some(true) { &ticket_query } else { &name };
+        let first = if self.ticket_sources() { &ticket_query } else { &name };
         window.focus(&first.focus_handle(cx), cx);
         let listed: Vec<&str> = self
             .factory
@@ -266,10 +266,15 @@ impl HarnessWorkspace {
         });
         self.edit = None;
         self.menu = None;
-        // The tickets with the factory label, listed as the dialog opens.
+        // The tickets with the factory label, listed as the dialog opens;
+        // nothing from the last time, as a signed-out Linear doesn't search.
         self.linear.results.clear();
+        self.linear.note = None;
+        self.linear.highlight = 0;
         // Blockers may have moved on since the dialog was last open.
         self.linear.blockers.clear();
+        // Cleared here too, as the search skips it while gh is signed out.
+        self.github.reset();
         self.linear_search(cx);
         self.github_search(cx);
         cx.notify();
@@ -277,6 +282,7 @@ impl HarnessWorkspace {
 
     pub(crate) fn close_new_task(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.new_task = None;
+        self.github.reset();
         self.focus_active_pane(window, cx);
         cx.notify();
     }
@@ -526,12 +532,13 @@ impl HarnessWorkspace {
             .into_iter()
             .map(|image| image.attachment)
             .collect();
-        // A picked Linear ticket's text goes with the task like an image.
-        let ticket = dialog.picked.take().map(|p| p.ticket);
-        if let Some(t) = &ticket {
-            images.push(crate::workspace::linear::ticket_attachment(t));
+        // A picked ticket's or issue's text goes with the task like an image.
+        let picked = dialog.picked.take().map(|p| p.ticket);
+        if let Some(p) = &picked {
+            images.push(p.attachment());
         }
         self.new_task = None;
+        self.github.reset();
         let task_id = match worktree_for {
             // A project's worktree is exactly that one project. Swapped in for
             // the create only, so the TASKS dialog's own project selection is
@@ -563,20 +570,44 @@ impl HarnessWorkspace {
         {
             self.brief_pending.insert(tid.clone());
         }
-        // The task keeps its ticket (or none: a re-created task of the same
-        // name does not inherit one) for the run's comments.
+        // The task keeps its ticket or issue, and none from the other source
+        // (a re-created task of the same name does not inherit one), for the
+        // run's comments.
         let mut ticket_lost = None;
         if let Some(slug) = task_id.as_ref().and_then(|id| self.task_store.get(id)).map(|t| t.slug.clone()) {
-            let kept = ticket.as_ref().map(crate::workspace::linear::ticket_ref);
-            if let Err(e) = worktrees::write_task_linear(&self.data_dir.join("tasks"), &slug, kept.as_ref()) {
-                log::warn!("could not keep the task's Linear ticket: {e}");
-                // Said after the run starts, so its own note doesn't hide it.
-                ticket_lost = ticket.as_ref().map(|t| {
-                    format!(
-                        "Created ‘{name}’, but couldn't keep its Linear ticket ({e}): {} won't get the run's comments.",
-                        t.identifier
-                    )
-                });
+            use crate::workspace::linear::Picked;
+            let tasks_root = self.data_dir.join("tasks");
+            let linear = match &picked {
+                Some(Picked::Linear(t)) => Some(crate::workspace::linear::ticket_ref(t)),
+                _ => None,
+            };
+            let github = match &picked {
+                Some(Picked::GitHub { issue, repo_dir }) => Some(worktrees::GithubIssueRef {
+                    repo: issue.repo.clone(),
+                    number: issue.number,
+                    url: issue.url.clone(),
+                    repo_dir: repo_dir.clone(),
+                }),
+                _ => None,
+            };
+            // Each written on its own: one failing doesn't keep the other's
+            // stale file.
+            let written = [
+                (linear.is_some(), "Linear ticket", worktrees::write_task_linear(&tasks_root, &slug, linear.as_ref())),
+                (github.is_some(), "GitHub issue", worktrees::write_task_github(&tasks_root, &slug, github.as_ref())),
+            ];
+            for (was_picked, what, result) in written {
+                if let Err(e) = result {
+                    log::warn!("could not keep the task's {what}: {e}");
+                    // Said after the run starts, so its own note doesn't hide
+                    // it; only the picked one's loss is worth saying.
+                    if was_picked && let Some(p) = &picked {
+                        ticket_lost = Some(format!(
+                            "Created ‘{name}’, but couldn't keep its {what} ({e}): {} won't get the run's comments.",
+                            p.label()
+                        ));
+                    }
+                }
             }
         }
         if factory && let Some(task_id) = task_id {
