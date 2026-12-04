@@ -375,18 +375,27 @@ pub(crate) fn remove_if_newer(path: &Path, generation: u64) -> io::Result<()> {
     }
 }
 
-/// The state after the PR is seen merged or closed, when that changes it.
-/// Only a known `Merged`/`Closed` clears; no status (`None`) or an open
-/// PR changes nothing.
+/// Whether `state` is about the PR at `url`: that PR, or none yet (state
+/// saved before the URL was kept).
+pub(crate) fn tracks(state: &MemberWatch, url: &str) -> bool {
+    state.pr_url.is_empty() || state.pr_url == url
+}
+
+/// The state after the PR at `pr_url` is seen merged or closed, when that
+/// changes it. Only a known `Merged`/`Closed` of the PR the state tracks
+/// ([`tracks`]) clears; no status (`None`), an open PR, or another PR (the
+/// branch's PR changed) changes nothing.
 pub(crate) fn cleared_when_closed(
     state: &MemberWatch,
     pr_state: Option<forge::PrState>,
+    pr_url: Option<&str>,
 ) -> Option<MemberWatch> {
     let closed = matches!(
         pr_state,
         Some(forge::PrState::Merged | forge::PrState::Closed)
     );
-    (closed && !state.pending.is_empty()).then(|| dismissed(state))
+    let this_pr = pr_url.map_or(state.pr_url.is_empty(), |url| tracks(state, url));
+    (closed && this_pr && !state.pending.is_empty()).then(|| dismissed(state))
 }
 
 #[cfg(test)]
@@ -815,16 +824,35 @@ mod tests {
 
     #[test]
     fn only_a_known_merged_or_closed_pr_clears_pending() {
+        const U: Option<&str> = Some("https://github.com/o/r/pull/10");
         let s = with_pending();
         for st in [forge::PrState::Merged, forge::PrState::Closed] {
-            let c = cleared_when_closed(&s, Some(st)).unwrap();
+            let c = cleared_when_closed(&s, Some(st), U).unwrap();
             assert!(c.pending.is_empty());
             assert_eq!(c.ci_announced_head, s.ci_announced_head);
         }
-        assert!(cleared_when_closed(&s, Some(forge::PrState::Open)).is_none());
-        assert!(cleared_when_closed(&s, Some(forge::PrState::Draft)).is_none());
-        assert!(cleared_when_closed(&s, None).is_none());
-        assert!(cleared_when_closed(&MemberWatch::default(), Some(forge::PrState::Merged)).is_none());
+        assert!(cleared_when_closed(&s, Some(forge::PrState::Open), U).is_none());
+        assert!(cleared_when_closed(&s, Some(forge::PrState::Draft), U).is_none());
+        assert!(cleared_when_closed(&s, None, U).is_none());
+        assert!(cleared_when_closed(&MemberWatch::default(), Some(forge::PrState::Merged), U).is_none());
+    }
+
+    /// The branch's PR is #11 now (merged), while the news is #10's: it
+    /// stays, or switching back would never bring it again.
+    #[test]
+    fn another_prs_merge_leaves_this_prs_news() {
+        let s = MemberWatch {
+            pr_url: "https://github.com/o/r/pull/10".into(),
+            ..with_pending()
+        };
+        let merged = Some(forge::PrState::Merged);
+        assert!(cleared_when_closed(&s, merged, Some("https://github.com/o/r/pull/11")).is_none());
+        assert!(cleared_when_closed(&s, merged, None).is_none());
+        assert!(cleared_when_closed(&s, merged, Some("https://github.com/o/r/pull/10")).is_some());
+        assert!(tracks(&s, "https://github.com/o/r/pull/10"));
+        assert!(!tracks(&s, "https://github.com/o/r/pull/11"));
+        // Not tied to a PR yet (state saved before it was kept): any.
+        assert!(tracks(&MemberWatch::default(), "https://github.com/o/r/pull/11"));
     }
 
     #[test]

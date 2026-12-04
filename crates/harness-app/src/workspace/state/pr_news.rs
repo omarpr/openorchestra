@@ -227,7 +227,8 @@ fn queue_save(
 
 impl HarnessWorkspace {
     /// A PR seen merged or closed (by the forge poller, ahead of the
-    /// watcher) clears its member's pending news. No status changes nothing.
+    /// watcher) clears its member's pending news, when the news is that
+    /// PR's. No status changes nothing.
     pub(crate) fn clear_closed_pr_news(&mut self, cx: &mut Context<Self>) {
         let mut changed = Vec::new();
         for task in self.task_store.active() {
@@ -236,16 +237,15 @@ impl HarnessWorkspace {
             };
             let mut touched = false;
             for m in &task.members {
-                let pr_state = self
+                let pr = self
                     .manager
                     .registry
                     .get(&m.worktree_id)
                     .and_then(|w| self.forge_status.get(&w.repo_root)?.get(&m.branch))
-                    .and_then(|s| s.pr.as_ref())
-                    .map(|pr| pr.state);
-                let cleared = members
-                    .get(&m.worktree_id)
-                    .and_then(|s| watch::cleared_when_closed(s, pr_state));
+                    .and_then(|s| s.pr.as_ref());
+                let cleared = members.get(&m.worktree_id).and_then(|s| {
+                    watch::cleared_when_closed(s, pr.map(|pr| pr.state), pr.and_then(|pr| pr.url.as_deref()))
+                });
                 if let Some(c) = cleared {
                     members.insert(m.worktree_id.clone(), c);
                     touched = true;
@@ -256,27 +256,30 @@ impl HarnessWorkspace {
             }
         }
         // Projects' plain worktrees, by their scope.
-        let plain: Vec<(String, String, Option<PrState>)> = self
+        let plain: Vec<(String, String, Option<forge::PrInfo>)> = self
             .data
             .repos
             .iter()
             .flat_map(|r| r.worktrees.iter().map(move |w| (r, w)))
             .filter(|(_, w)| w.task_id.is_none())
             .map(|(r, w)| {
-                let pr_state = self
+                let pr = self
                     .branch_status(&r.repo_root, &w.branch)
-                    .and_then(|s| s.pr.as_ref())
-                    .map(|pr| pr.state);
-                (worktree_scope_id(&w.id), w.id.clone(), pr_state)
+                    .and_then(|s| s.pr.clone());
+                (worktree_scope_id(&w.id), w.id.clone(), pr)
             })
             .collect();
-        for (scope, id, pr_state) in plain {
+        for (scope, id, pr) in plain {
             let Some(members) = self.pr_watch.get_mut(&scope) else {
                 continue;
             };
-            let cleared = members
-                .get(&id)
-                .and_then(|s| watch::cleared_when_closed(s, pr_state));
+            let cleared = members.get(&id).and_then(|s| {
+                watch::cleared_when_closed(
+                    s,
+                    pr.as_ref().map(|pr| pr.state),
+                    pr.as_ref().and_then(|pr| pr.url.as_deref()),
+                )
+            });
             if let Some(c) = cleared {
                 members.insert(id, c);
                 changed.push((scope, members.clone()));
