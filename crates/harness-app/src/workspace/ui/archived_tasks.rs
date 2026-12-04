@@ -24,7 +24,9 @@ pub(crate) struct ArchivedTasksDialog {
     /// has a `/`), as the last check found. One not in here is still being
     /// checked, and its Restore waits for the answer.
     blocks: HashMap<String, Option<(String, Option<String>)>>,
-    /// Bumped by every check, so an older check's answer is dropped.
+    /// The last check's number (`archived_restore_checks`, which outlives
+    /// the list), so an older check's answer is dropped, even one from an
+    /// earlier open.
     check: u64,
 }
 
@@ -269,8 +271,9 @@ impl HarnessWorkspace {
         let Some(dialog) = self.archived_tasks.as_mut() else {
             return;
         };
-        dialog.check = dialog.check.wrapping_add(1);
-        let check = dialog.check;
+        self.archived_restore_checks += 1;
+        let check = self.archived_restore_checks;
+        dialog.check = check;
         let tasks: Vec<Task> = self.task_store.archived().cloned().collect();
         let plain: Vec<WorktreeEntry> =
             archived_plain_worktrees(self.manager.registry.entries()).cloned().collect();
