@@ -464,6 +464,15 @@ pub(crate) struct LinearState {
     epoch: SignInEpoch,
 }
 
+impl LinearState {
+    /// A GitHub issue was picked: drop the search or pick in flight, so its
+    /// late answer can't replace that pick, and stop its spinner.
+    pub(crate) fn cancel(&mut self) {
+        self.seq += 1;
+        self.loading = false;
+    }
+}
+
 /// Mark `event` posted in `posted`: `true` the first time, so it is posted;
 /// `false` once it was, so it never is again.
 pub(crate) fn take_event(posted: &mut Vec<String>, event: &linear::Event) -> bool {
@@ -846,6 +855,8 @@ impl super::HarnessWorkspace {
     /// Pick ticket `identifier`: it is fetched in full, then the dialog's
     /// name and brief take it ([`HarnessWorkspace::apply_picked`]).
     pub(crate) fn linear_pick(&mut self, identifier: String, window: &mut gpui::Window, cx: &mut gpui::Context<Self>) {
+        // One pick at a time across both sources: the later click wins.
+        self.github.cancel();
         self.linear.seq += 1;
         let seq = self.linear.seq;
         self.linear.loading = true;
@@ -1152,6 +1163,17 @@ mod tests {
     use super::*;
     use serde_json::{json, Value};
     use std::sync::Mutex;
+
+    /// A GitHub pick cancels Linear's search or pick: its answer is dropped
+    /// and its spinner stops.
+    #[test]
+    fn cancel_drops_the_answer_in_flight() {
+        let mut linear = LinearState { loading: true, ..Default::default() };
+        let seq = linear.seq;
+        linear.cancel();
+        assert_ne!(linear.seq, seq);
+        assert!(!linear.loading);
+    }
 
     /// Answers each tool from `answers`, recording every call.
     struct FakeCaller {

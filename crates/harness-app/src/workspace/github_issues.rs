@@ -55,6 +55,14 @@ impl GithubState {
         self.loading = false;
     }
 
+    /// A Linear ticket was picked: drop the search or pick in flight, so its
+    /// late answer can't replace that pick, and stop its spinner. The rows
+    /// stay.
+    pub(crate) fn cancel(&mut self) {
+        self.seq += 1;
+        self.loading = false;
+    }
+
     /// The note under the picker: why a pick failed, else why the search
     /// found nothing, unless `linear_listed` (Linear's rows are answer
     /// enough). With `linear_signed_in`, Linear is searched for the query
@@ -322,6 +330,8 @@ impl super::HarnessWorkspace {
             return;
         };
         let (number, dir) = (issue.number, dir.clone());
+        // One pick at a time across both sources: the later click wins.
+        self.linear.cancel();
         self.github.seq += 1;
         let seq = self.github.seq;
         self.github.loading = true;
@@ -354,6 +364,18 @@ impl super::HarnessWorkspace {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A Linear pick cancels GitHub's search or pick: its answer is dropped
+    /// and its spinner stops, while its rows stay.
+    #[test]
+    fn cancel_drops_the_answer_in_flight() {
+        let mut github = GithubState { loading: true, results: vec![issue("u", true)], ..Default::default() };
+        let seq = github.seq;
+        github.cancel();
+        assert_ne!(github.seq, seq);
+        assert!(!github.loading);
+        assert_eq!(github.results.len(), 1);
+    }
 
     fn issue(url: &str, open: bool) -> forge::Issue {
         forge::Issue {
