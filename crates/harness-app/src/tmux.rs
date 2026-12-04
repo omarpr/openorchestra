@@ -1001,6 +1001,10 @@ mod tests {
         );
         assert_eq!(cmd.args[0], "-c");
         for shell in ["/bin/sh", "/bin/zsh"] {
+            // sh is always there; zsh isn't on every Unix.
+            if shell != "/bin/sh" && !std::path::Path::new(shell).exists() {
+                continue;
+            }
             let out = std::process::Command::new(shell)
                 .args(["-c", &agent_command_line(&cmd)])
                 .output()
