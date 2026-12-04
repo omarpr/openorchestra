@@ -527,18 +527,21 @@ impl Hub {
         });
         hub.persist();
         let (addr, join) = http::serve(Arc::clone(&hub))?;
-        let body = serde_json::to_vec_pretty(&json!({
-            "url": format!("http://{addr}"),
-            "pid": std::process::id(),
-            "nonce": hub.nonce,
-        }))
-        .map_err(io::Error::other)?;
-        tokens::write_private(&dir.join(HUB_FILE), &body)?;
-        Ok(HubHandle {
+        // The handle first: if writing hub.json fails, dropping it stops the
+        // accept thread that is already serving.
+        let handle = HubHandle {
             hub,
             addr,
             join: Some(join),
-        })
+        };
+        let body = serde_json::to_vec_pretty(&json!({
+            "url": format!("http://{addr}"),
+            "pid": std::process::id(),
+            "nonce": handle.hub.nonce,
+        }))
+        .map_err(io::Error::other)?;
+        tokens::write_private(&dir.join(HUB_FILE), &body)?;
+        Ok(handle)
     }
 
     /// Mint (and persist) a token for an agent being launched.

@@ -14,6 +14,60 @@ use std::sync::{Arc, RwLock};
 /// the slot, not the check, and refuses every token until it is filled.
 pub(crate) type OoTokenSlot = Arc<RwLock<Option<::oo_hub::TokenResolver>>>;
 
+/// How many times, a second apart, an inbox message waits for an agent to
+/// be running in its tab before it goes back in the queue.
+const A2A_INJECT_TRIES: u32 = 10;
+
+/// One inbox message to type: `done` hears whether it was.
+struct InjectJob {
+    target: crate::conductor::AgentTarget,
+    key: String,
+    session: String,
+    line: String,
+    done: futures::channel::oneshot::Sender<bool>,
+}
+
+/// The one thread that types inbox messages, in the order they came:
+/// typing is two tmux calls (text, then Enter), so two at once could
+/// interleave into one garbled line. Its own thread, not the background
+/// pool: an agent just launched (the flush after Open Agent) may take a few
+/// seconds to show up, and that wait must not hold a pool thread. A message
+/// is typed only once an agent, not a shell, runs in its tab, as the hub's
+/// typer does: a shell would run a peer's text as a command.
+fn inject_worker() -> Result<std::sync::mpsc::Sender<InjectJob>, String> {
+    use std::sync::{Mutex, OnceLock, mpsc};
+    static WORKER: OnceLock<Result<Mutex<mpsc::Sender<InjectJob>>, String>> = OnceLock::new();
+    let worker = WORKER.get_or_init(|| {
+        let (tx, rx) = mpsc::channel::<InjectJob>();
+        std::thread::Builder::new()
+            .name("a2a-inject".into())
+            .spawn(move || {
+                for job in rx {
+                    let mut typed = false;
+                    for attempt in 0..A2A_INJECT_TRIES {
+                        if attempt > 0 {
+                            std::thread::sleep(Duration::from_secs(1));
+                        }
+                        if super::state::tmux_agent_alive(&job.target, &job.key) == Some(true) {
+                            typed = crate::tmux::send_keys(&job.session, &job.line);
+                            break;
+                        }
+                    }
+                    let _ = job.done.send(typed);
+                }
+            })
+            .map(|_| Mutex::new(tx))
+            .map_err(|e| e.to_string())
+    });
+    match worker {
+        Ok(tx) => Ok(match tx.lock() {
+            Ok(g) => g.clone(),
+            Err(poisoned) => poisoned.into_inner().clone(),
+        }),
+        Err(e) => Err(e.clone()),
+    }
+}
+
 /// The helper files older builds wrote into a task's `a2a` folder. Their
 /// curl lines carried the task's key; agents now use `oo`.
 pub(crate) const RETIRED_HELPERS: [&str; 5] = [
@@ -136,9 +190,9 @@ impl HarnessWorkspace {
 
     /// Deliver an A2A inbox message into the specialist's agent tmux session,
     /// or queue it until an Agent tab is available.
-    pub(crate) fn deliver_a2a_inbox(&mut self, delivery: InboxDelivery) {
+    pub(crate) fn deliver_a2a_inbox(&mut self, delivery: InboxDelivery, cx: &mut Context<Self>) {
         let pane_key = a2a_broker::task_member_pane_key(&delivery.oo_task_id, &delivery.tenant);
-        if self.try_inject_a2a_message(&pane_key, &delivery.message) {
+        if self.try_inject_a2a_message(&pane_key, &delivery.message, cx) {
             return;
         }
         self.a2a_pending_inject
@@ -152,13 +206,13 @@ impl HarnessWorkspace {
     }
 
     /// Flush any queued A2A inbox lines for a member pane (e.g. after Open Agent).
-    pub(crate) fn flush_a2a_inbox_for_pane(&mut self, pane_key: &str) {
+    pub(crate) fn flush_a2a_inbox_for_pane(&mut self, pane_key: &str, cx: &mut Context<Self>) {
         let Some(pending) = self.a2a_pending_inject.remove(pane_key) else {
             return;
         };
         let mut still = Vec::new();
         for msg in pending {
-            if !self.try_inject_a2a_message(pane_key, &msg) {
+            if !self.try_inject_a2a_message(pane_key, &msg, cx) {
                 still.push(msg);
             }
         }
@@ -167,21 +221,77 @@ impl HarnessWorkspace {
         }
     }
 
-    fn try_inject_a2a_message(&self, pane_key: &str, msg: &InboxMessage) -> bool {
+    /// `false` when there is no agent session to type into (the caller
+    /// queues `msg`). Otherwise it is taken: [`inject_worker`] types it
+    /// only if an agent, not a shell, is running in that tab; if not, it
+    /// goes back in the queue for the next agent to open there.
+    fn try_inject_a2a_message(
+        &self,
+        pane_key: &str,
+        msg: &InboxMessage,
+        cx: &mut Context<Self>,
+    ) -> bool {
         if !self.has_tmux {
             return false;
         }
-        let Some(session) = self.agent_tmux_session_for(pane_key) else {
+        let Some((session, tab)) = self.agent_tmux_session_for(pane_key) else {
             return false;
         };
-        let line = format_a2a_inject(msg);
-        crate::tmux::send_keys_async(&session, &line);
-        log::info!("a2a inbox queued for injection into session {session}");
+        let target = crate::conductor::AgentTarget::new(
+            &self.a2a_agent_root(pane_key).unwrap_or_default(),
+            Some(tab),
+        );
+        let (done, rx) = futures::channel::oneshot::channel::<bool>();
+        let job = InjectJob {
+            target,
+            key: pane_key.to_string(),
+            session,
+            line: format_a2a_inject(msg),
+            done,
+        };
+        if let Err(e) = inject_worker().and_then(|w| w.send(job).map_err(|e| e.to_string())) {
+            log::warn!("a2a: could not hand an inbox message to its typing thread: {e}");
+            return false;
+        }
+        let key = pane_key.to_string();
+        let msg = msg.clone();
+        cx.spawn(async move |view, cx| {
+            if rx.await.unwrap_or(false) {
+                log::info!("a2a inbox message typed into {key}");
+                return;
+            }
+            let _ = view.update(cx, |ws, _| {
+                // Not for a task archived (or a pane torn down) meanwhile.
+                if ws.a2a_agent_root(&key).is_none() {
+                    return;
+                }
+                log::info!("a2a inbox message for {key} kept: no agent running there to take it");
+                ws.a2a_pending_inject.entry(key).or_default().push(msg);
+            });
+        })
+        .detach();
         true
     }
 
-    /// Prefer a live Agent-tab tmux session for this pane key.
-    fn agent_tmux_session_for(&self, pane_key: &str) -> Option<String> {
+    /// The agents' folder for a task pane key: the member's worktree, or
+    /// the task's coordinator folder.
+    fn a2a_agent_root(&self, pane_key: &str) -> Option<std::path::PathBuf> {
+        let tasks_root = self.data_dir.join("tasks");
+        self.task_store.active().find_map(|task| {
+            task.members
+                .iter()
+                .find(|m| a2a_broker::task_member_pane_key(&task.id, &m.worktree_id) == pane_key)
+                .map(|m| m.path.clone())
+                .or_else(|| {
+                    (a2a_broker::coordinator_pane_key(&task.id) == pane_key)
+                        .then(|| worktrees::task_coordinator_dir(&tasks_root, &task.slug))
+                })
+        })
+    }
+
+    /// Prefer a live Agent-tab tmux session for this pane key: its name and
+    /// tab id.
+    fn agent_tmux_session_for(&self, pane_key: &str) -> Option<(String, u64)> {
         let live = crate::tmux::live_sessions();
         let is_live = |name: &str| live.iter().any(|s| s == name);
 
@@ -191,14 +301,14 @@ impl HarnessWorkspace {
             {
                 let name = crate::tmux::session_name(pane_key, tab.id);
                 if is_live(&name) {
-                    return Some(name);
+                    return Some((name, tab.id));
                 }
             }
             for tab in pane.tabs.iter().rev() {
                 if tab.agent.is_some() {
                     let name = crate::tmux::session_name(pane_key, tab.id);
                     if is_live(&name) {
-                        return Some(name);
+                        return Some((name, tab.id));
                     }
                 }
             }
@@ -209,7 +319,7 @@ impl HarnessWorkspace {
                 if matches!(t.kind, crate::panes_state::TabRecordKind::Agent(_)) {
                     let name = crate::tmux::session_name(pane_key, t.id);
                     if is_live(&name) {
-                        return Some(name);
+                        return Some((name, t.id));
                     }
                 }
             }
@@ -223,19 +333,18 @@ impl HarnessWorkspace {
 /// are not `oo` request ids, and the scripts the hint used to name are
 /// gone. Agents answer each other with `oo`.
 fn format_a2a_inject(msg: &InboxMessage) -> String {
-    // Flatten newlines so tmux send-keys -l + Enter does not submit mid-message.
-    let text = msg
-        .text
-        .chars()
-        .map(|c| if c == '\n' || c == '\r' { ' ' } else { c })
-        .collect::<String>();
+    // One line, sanitized as the hub's lines are (`oo_hub::one_line`): a
+    // line break would submit mid-message, and control or invisible
+    // characters must not reach the terminal.
+    let flat = ::oo_hub::one_line;
     let from = match msg.from_tenant.as_deref() {
-        Some(tenant) => format!("from {tenant}, another agent in this task"),
+        Some(tenant) => format!("from {}, another agent in this task", flat(tenant)),
         None => "from an A2A client of this task".to_string(),
     };
     format!(
-        "[openOrchestra A2A] task_id={} {from} (not the user): {text}",
-        msg.a2a_task_id
+        "[openOrchestra A2A] task_id={} {from} (not the user): {}",
+        flat(&msg.a2a_task_id),
+        flat(&msg.text)
     )
 }
 
@@ -263,6 +372,27 @@ mod tests {
             "[openOrchestra A2A] task_id=a2a-1 from wt-api, another agent in this task \
              (not the user): completed by api: shipped"
         );
+    }
+
+    /// The same sanitizer as the hub's lines: no escape sequences, bidi
+    /// overrides or other line breaks reach the terminal.
+    #[test]
+    fn inject_text_is_flattened_like_the_hubs_lines() {
+        let raw = "a\u{2028}b\x1b[2Jc\r\n\r\nd\u{202e}e\tf";
+        let line = format_a2a_inject(&msg(raw, false));
+        assert!(
+            line.ends_with(&format!("(not the user): {}", ::oo_hub::one_line(raw))),
+            "{line:?}"
+        );
+        assert!(
+            !line.contains(['\x1b', '\u{2028}', '\u{202e}', '\t', '\n', '\r']),
+            "{line:?}"
+        );
+        let mut odd = msg("hi", false);
+        odd.from_tenant = Some("wt\napi\x07".into());
+        odd.a2a_task_id = "a2a\r-1".into();
+        let line = format_a2a_inject(&odd);
+        assert!(!line.contains(['\n', '\r', '\x07']), "{line:?}");
     }
 
     #[test]

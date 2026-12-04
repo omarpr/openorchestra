@@ -31,7 +31,8 @@ oo spawn codex "Write the migration" --repo api --label migrator
 oo wait 3f9c21ab                # wait again for an earlier ask or spawn
 ```
 
-`--json` prints one JSON object; `--timeout <min>` sets when an unanswered
+`--json` prints one JSON object (give it before the message: after, it is
+part of the message, like `-h`); `--timeout <min>` sets when an unanswered
 ask or spawn expires (default 30). Put `--` before a message that starts with
 `-`: `oo ask api -- "--force is ignored"`.
 
@@ -51,8 +52,10 @@ to say you can't). Each request takes one answer.
 
 ## Exit codes
 
-0 done · 1 failed (unknown agent or id, already answered, expired) · 2 usage ·
-3 refused or denied (policy, the user said no, helper limit) · 4 still
+0 done · 1 failed (unknown agent or id, already answered, expired; or the
+connection dropped after sending: it may have gone through, so check before
+sending again) · 2 usage (also asking yourself) · 3 refused or denied
+(policy, the user said no, helper limit, too many open asks) · 4 still
 waiting (id printed, the answer will be typed in) · 5 not available (no
 identity, openOrchestra not running, no tmux).
 

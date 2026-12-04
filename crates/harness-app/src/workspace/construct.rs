@@ -609,7 +609,7 @@ impl HarnessWorkspace {
                 match a2a_inbox_rx.try_recv() {
                     Ok(delivery) => {
                         if view
-                            .update(cx, |ws, _cx| ws.deliver_a2a_inbox(delivery))
+                            .update(cx, |ws, cx| ws.deliver_a2a_inbox(delivery, cx))
                             .is_err()
                         {
                             break;

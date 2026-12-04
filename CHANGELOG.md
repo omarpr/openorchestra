@@ -23,7 +23,7 @@ Unreleased is empty.
 
 ### Changed
 
-- Agents in a multi-repo task hand work to each other with `oo` instead of the `delegate.sh`, `complete.sh`, `status.sh` and `reject.sh` scripts, which are no longer written (old copies are deleted). The task's A2A broker accepts each agent's own `oo` token instead of a per-task key, and the old key file is deleted when the broker starts. Restart a multi-repo task's agents that were started before updating: the scripts they were told about are gone.
+- Agents in a multi-repo task hand work to each other with `oo` instead of the `delegate.sh`, `complete.sh`, `status.sh` and `reject.sh` scripts, which are no longer written (old copies are deleted). The task's A2A broker accepts each agent's own `oo` token instead of a per-task key, and the old key file is deleted when the broker starts. Agents started before updating don't have `oo`: restart them to use it.
 
 ### Fixed
 

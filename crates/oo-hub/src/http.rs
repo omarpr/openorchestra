@@ -36,6 +36,9 @@ const MAX_BODY: usize = 256 * 1024;
 const MAX_REJECTING: usize = 8;
 /// Pause after a failed `accept` (e.g. out of file descriptors).
 const ACCEPT_RETRY: Duration = Duration::from_millis(50);
+/// How long a finished connection waits for the client to close after the
+/// answer was sent, reading (and dropping) what it still sends.
+const CLOSE_LINGER: Duration = Duration::from_millis(200);
 
 /// What the accept loop does after `accept` fails.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -91,6 +94,9 @@ pub(crate) fn serve(hub: Arc<Hub>) -> std::io::Result<(SocketAddr, JoinHandle<()
                         }
                     },
                 };
+                // First, before anything can spawn a child process that
+                // would inherit it (see `no_inherit`).
+                no_inherit(&stream);
                 if live.load(Ordering::SeqCst) >= hub.config.max_connections {
                     reject_busy(stream, &rejecting);
                     continue;
@@ -98,8 +104,10 @@ pub(crate) fn serve(hub: Arc<Hub>) -> std::io::Result<(SocketAddr, JoinHandle<()
                 live.fetch_add(1, Ordering::SeqCst);
                 let slot = Slot(Arc::clone(&live));
                 let hub = Arc::clone(&hub);
-                // If the spawn fails the closure (and the slot) is dropped.
-                let _ = thread::Builder::new()
+                // If the spawn fails the closure (and the slot) is dropped,
+                // closing the connection unanswered: answering 503 would take
+                // a clone of every stream and a thread we just failed to get.
+                let spawned = thread::Builder::new()
                     .name("oo-hub-conn".into())
                     .spawn(move || {
                         let _slot = slot;
@@ -110,6 +118,9 @@ pub(crate) fn serve(hub: Arc<Hub>) -> std::io::Result<(SocketAddr, JoinHandle<()
                             }
                         }
                     });
+                if let Err(e) = spawned {
+                    eprintln!("[oo-hub] could not start a connection thread: {e}");
+                }
             }
         })?;
     Ok((addr, join))
@@ -134,9 +145,54 @@ fn reject_busy(stream: TcpStream, rejecting: &Arc<AtomicUsize>) {
                 &mut stream,
                 &ApiError::new(503, "unavailable", "the hub is busy; try again"),
             );
-            let _ = stream.shutdown(Shutdown::Write);
-            let _ = std::io::copy(&mut (&stream).take(MAX_BODY as u64), &mut std::io::sink());
+            close_gracefully(&stream);
         });
+}
+
+/// Keep `stream` out of child processes. On Windows an accepted socket is
+/// inheritable (std's `accept` doesn't clear the flag) and `Command` lets
+/// children inherit handles, so an agent or tmux started while a request is
+/// in flight holds a copy of the client's connection; when that child
+/// exits, the client sees a reset. A no-op elsewhere (std accepts with
+/// close-on-exec). A failure is logged and the connection still served.
+#[cfg(windows)]
+pub(crate) fn no_inherit(stream: &TcpStream) {
+    use std::os::windows::io::AsRawSocket;
+    use windows_sys::Win32::Foundation::{SetHandleInformation, HANDLE, HANDLE_FLAG_INHERIT};
+    let handle = stream.as_raw_socket() as usize as HANDLE;
+    // SAFETY: the socket is open for the duration of the call; this only
+    // clears its inherit flag.
+    if unsafe { SetHandleInformation(handle, HANDLE_FLAG_INHERIT, 0) } == 0 {
+        eprintln!(
+            "[oo-hub] could not keep a connection out of child processes: {}",
+            std::io::Error::last_os_error()
+        );
+    }
+}
+
+#[cfg(not(windows))]
+pub(crate) fn no_inherit(_stream: &TcpStream) {}
+
+/// End a connection after its answer was written: say we're done writing,
+/// then read and drop what the client still sends until it closes, for at
+/// most [`CLOSE_LINGER`] and [`MAX_BODY`] bytes. Closing a socket with
+/// unread input makes the OS send a reset, which can destroy the answer
+/// before the client reads it.
+fn close_gracefully(stream: &TcpStream) {
+    let _ = stream.shutdown(Shutdown::Write);
+    let deadline = Instant::now() + CLOSE_LINGER;
+    let mut left = MAX_BODY;
+    let mut buf = [0u8; 8 * 1024];
+    while left > 0 {
+        let wait = deadline.saturating_duration_since(Instant::now());
+        if wait.is_zero() || stream.set_read_timeout(Some(wait)).is_err() {
+            return;
+        }
+        match (&*stream).read(&mut buf[..left.min(8 * 1024)]) {
+            Ok(0) | Err(_) => return,
+            Ok(n) => left -= n,
+        }
+    }
 }
 
 /// Reads from the socket, but never past one deadline for the whole
@@ -173,15 +229,23 @@ fn too_slow(e: &std::io::Error) -> bool {
     matches!(e.kind(), ErrorKind::TimedOut | ErrorKind::WouldBlock)
 }
 
+/// Serve one request, then close gracefully whatever happened (answers,
+/// refusals, long-polls and the 408 alike).
 fn handle_connection(mut stream: TcpStream, hub: &Hub) -> std::io::Result<()> {
+    let result = serve_request(&mut stream, hub);
+    close_gracefully(&stream);
+    result
+}
+
+fn serve_request(stream: &mut TcpStream, hub: &Hub) -> std::io::Result<()> {
     let mut reader = BufReader::new(DeadlineReader {
         stream: stream.try_clone()?,
         deadline: Instant::now() + hub.config.request_deadline,
     });
-    match read_request(&mut reader, &mut stream, hub) {
+    match read_request(&mut reader, stream, hub) {
         Err(e) if too_slow(&e) => {
             let _ = write_error(
-                &mut stream,
+                stream,
                 &ApiError::new(408, "bad_request", "request too slow"),
             );
             Err(e)
@@ -465,6 +529,24 @@ fn write_json(stream: &mut TcpStream, status: u16, body: &Value) -> std::io::Res
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Windows only (CI): an accepted connection is not inherited by child
+    /// processes once `no_inherit` ran, as the accept loop does.
+    #[cfg(windows)]
+    #[test]
+    fn accepted_connections_are_not_inherited() {
+        use std::os::windows::io::AsRawSocket;
+        use windows_sys::Win32::Foundation::{GetHandleInformation, HANDLE, HANDLE_FLAG_INHERIT};
+        let l = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
+        let _c = TcpStream::connect(l.local_addr().unwrap()).unwrap();
+        let (s, _) = l.accept().unwrap();
+        no_inherit(&s);
+        let mut flags = 0u32;
+        let handle = s.as_raw_socket() as usize as HANDLE;
+        // SAFETY: `s` is open; this only reads its handle flags.
+        assert_ne!(unsafe { GetHandleInformation(handle, &mut flags) }, 0);
+        assert_eq!(flags & HANDLE_FLAG_INHERIT, 0, "flags {flags:#x}");
+    }
 
     #[test]
     fn deadline_reader_refuses_after_the_deadline() {

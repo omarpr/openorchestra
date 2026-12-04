@@ -263,11 +263,34 @@ fn post_addr(addr: &str, token: &str, path: &str, body: Value) -> (u16, Value) {
     );
     s.write_all(head.as_bytes()).unwrap();
     s.write_all(&body).unwrap();
-    let mut resp = String::new();
-    s.read_to_string(&mut resp).unwrap();
-    let status: u16 = resp.split_whitespace().nth(1).unwrap().parse().unwrap();
-    let body = resp.split_once("\r\n\r\n").map(|(_, b)| b).unwrap_or("");
-    (status, serde_json::from_str(body).unwrap_or(Value::Null))
+    read_answer(s)
+}
+
+/// Status and JSON body of one answer, read as `oo` reads it: the headers,
+/// then exactly Content-Length bytes (never waiting for EOF).
+fn read_answer(s: TcpStream) -> (u16, Value) {
+    use std::io::BufRead;
+    let mut r = std::io::BufReader::new(s);
+    let mut line = String::new();
+    r.read_line(&mut line).unwrap();
+    let status: u16 = line.split_whitespace().nth(1).unwrap().parse().unwrap();
+    let mut length = 0usize;
+    loop {
+        line.clear();
+        r.read_line(&mut line).unwrap();
+        let l = line.trim_end();
+        if l.is_empty() {
+            break;
+        }
+        if let Some((k, v)) = l.split_once(':') {
+            if k.trim().eq_ignore_ascii_case("content-length") {
+                length = v.trim().parse().unwrap();
+            }
+        }
+    }
+    let mut body = vec![0u8; length];
+    r.read_exact(&mut body).unwrap();
+    (status, serde_json::from_slice(&body).unwrap_or(Value::Null))
 }
 
 /// The request id typed into `tab` by the last framed ask.
@@ -2220,4 +2243,50 @@ fn requests_in_lists_a_tasks_requests_oldest_first() {
     assert_eq!(in_a[0].worktree_id, "wt-a-cli");
     assert_eq!(in_a[1].state, oo_hub::RequestState::Queued);
     assert!(r.hub.requests_in("task-b").is_empty());
+}
+
+// ---------------------------------------------------------------- final fix wave
+
+/// Input the hub never reads (here, bytes past the declared body) must not
+/// turn the close into a reset that destroys the answer before the client
+/// reads it: every answer closes gracefully.
+#[test]
+fn an_answer_survives_unread_input() {
+    let r = rig();
+    let addr = r.hub.addr().to_string();
+    let mut s = TcpStream::connect(&addr).unwrap();
+    let head = format!(
+        "POST /v1/agents HTTP/1.1\r\nHost: {addr}\r\nAuthorization: Bearer {}\r\nContent-Type: application/json\r\nContent-Length: 2\r\n\r\n{{}}",
+        r.a_api
+    );
+    // One write: the padding must be there before the hub closes.
+    let mut bytes = head.into_bytes();
+    bytes.extend_from_slice(&[b'x'; 64 * 1024]);
+    s.write_all(&bytes).unwrap();
+    // Let the hub answer and close before the answer is read.
+    std::thread::sleep(Duration::from_millis(300));
+    let (status, v) = read_answer(s);
+    assert_eq!(status, 200);
+    assert!(v["agents"].is_array(), "{v}");
+}
+
+/// A hub that fails to start after it began serving (here, `hub.json`
+/// can't be written) stops its accept thread: nothing keeps the hub, or
+/// its host, alive.
+#[test]
+fn a_failed_start_stops_serving() {
+    let dir = tempfile::tempdir().unwrap();
+    let hub_dir = dir.path().join("oo");
+    std::fs::create_dir_all(hub_dir.join("hub.json").join("in-the-way")).unwrap();
+    let host = fake_host();
+    let as_host: Arc<dyn HubHost> = host.clone();
+    let started = Hub::start_with(
+        &hub_dir,
+        &dir.path().join("data"),
+        as_host,
+        HubConfig::default(),
+    );
+    assert!(started.is_err());
+    // The accept thread held the hub (and through it the host) forever.
+    wait_until(|| Arc::strong_count(&host) == 1);
 }

@@ -35,6 +35,9 @@ struct Stub {
     nonce: String,
     seen: Arc<Mutex<Vec<Seen>>>,
     answers: Arc<Mutex<HashMap<String, (u16, Value)>>>,
+    /// How many more requests to each path are read in full and then hung
+    /// up on without an answer (a connection lost after sending).
+    drops: Arc<Mutex<HashMap<String, usize>>>,
 }
 
 impl Stub {
@@ -44,12 +47,14 @@ impl Stub {
         let nonce = format!("{:064x}", addr.port() as u128 * 7919);
         let seen = Arc::new(Mutex::new(Vec::new()));
         let answers: Arc<Mutex<HashMap<String, (u16, Value)>>> = Arc::default();
+        let drops: Arc<Mutex<HashMap<String, usize>>> = Arc::default();
         {
-            let (seen, answers, nonce) = (seen.clone(), answers.clone(), nonce.clone());
+            let (seen, answers, drops, nonce) =
+                (seen.clone(), answers.clone(), drops.clone(), nonce.clone());
             std::thread::spawn(move || {
                 for stream in listener.incoming() {
                     let Ok(stream) = stream else { continue };
-                    serve_one(stream, hello, &nonce, &seen, &answers);
+                    serve_one(stream, hello, &nonce, &seen, &answers, &drops);
                 }
             });
         }
@@ -58,7 +63,13 @@ impl Stub {
             nonce,
             seen,
             answers,
+            drops,
         }
+    }
+
+    /// Hang up on the next `n` requests to `path` once they were read.
+    fn drop_next(&self, path: &str, n: usize) {
+        self.drops.lock().unwrap().insert(path.to_string(), n);
     }
 
     fn answer(&self, path: &str, status: u16, body: Value) {
@@ -98,6 +109,7 @@ fn serve_one(
     nonce: &str,
     seen: &Mutex<Vec<Seen>>,
     answers: &Mutex<HashMap<String, (u16, Value)>>,
+    drops: &Mutex<HashMap<String, usize>>,
 ) {
     let mut reader = BufReader::new(stream.try_clone().unwrap());
     let mut line = String::new();
@@ -132,6 +144,11 @@ fn serve_one(
         headers: headers.clone(),
         body,
     });
+    if let Some(n) = drops.lock().unwrap().get_mut(&path).filter(|n| **n > 0) {
+        *n -= 1;
+        // The whole request was read: closing now sends no answer at all.
+        return;
+    }
 
     let (status, reply) = if let Some(c) = path.strip_prefix("/v1/hello?c=") {
         let n = match hello {
@@ -450,7 +467,7 @@ fn json_output_is_one_object() {
     // Pending: one object carrying the id, exit 4.
     r.stub
         .answer("/v1/ask", 200, json!({"id": "req-3", "state": "pending"}));
-    let (code, out, _) = oo(&r.env, &["ask", "web", "hi", "--json"]);
+    let (code, out, _) = oo(&r.env, &["ask", "--json", "web", "hi"]);
     assert_eq!(code, 4);
     assert_eq!(one_object(&out)["id"], "req-3");
 
@@ -460,7 +477,7 @@ fn json_output_is_one_object() {
         409,
         json!({"error": "req-3 was already answered", "code": "conflict"}),
     );
-    let (code, out, err) = oo(&r.env, &["reply", "req-3", "ok", "--json"]);
+    let (code, out, err) = oo(&r.env, &["reply", "--json", "req-3", "ok"]);
     assert_eq!(code, 1);
     let v = one_object(&out);
     assert_eq!(v["code"], "conflict");
@@ -477,7 +494,7 @@ fn json_output_is_one_object() {
         200,
         json!({"id": "req-4", "state": "answered", "reply": "done"}),
     );
-    let (code, out, _) = oo(&r.env, &["reply", "req-4", "done", "--json"]);
+    let (code, out, _) = oo(&r.env, &["reply", "--json", "req-4", "done"]);
     assert_eq!(code, 0);
     assert_eq!(one_object(&out)["state"], "answered");
     assert_eq!(
@@ -684,4 +701,127 @@ fn help_says_what_each_command_does() {
     assert!(ask.contains("typed into your terminal"), "{ask}");
     let (_, reply, _) = oo(&Env::default(), &["reply", "--help"]);
     assert!(reply.contains("[oo] from"), "{reply}");
+}
+
+#[test]
+fn a_connection_lost_after_sending_is_exit_1_not_not_running() {
+    let r = rig();
+    r.stub.answer(
+        "/v1/ask",
+        200,
+        json!({"id": "r", "state": "answered", "reply": "ok"}),
+    );
+    r.stub.drop_next("/v1/ask", 1);
+    let (code, _, err) = oo(&r.env, &["ask", "api", "hi"]);
+    assert_eq!(code, 1, "{err}");
+    assert!(!err.contains("isn't running"), "{err}");
+    assert!(err.contains("may have gone through"), "{err}");
+    assert!(err.contains("oo agents"), "{err}");
+    // An ask is never sent twice.
+    assert_eq!(r.stub.calls().len(), 1);
+
+    r.stub.drop_next("/v1/reply", 1);
+    let (code, out, _) = oo(&r.env, &["reply", "--json", "req-1", "done"]);
+    assert_eq!(code, 1);
+    assert_eq!(one_object(&out)["code"], "connection_lost");
+    assert_eq!(r.stub.calls().len(), 2);
+}
+
+#[test]
+fn read_only_commands_retry_a_lost_connection_once() {
+    let r = rig();
+    r.stub.answer("/v1/agents", 200, json!({"agents": []}));
+    r.stub.drop_next("/v1/agents", 1);
+    let (code, _, err) = oo(&r.env, &["agents"]);
+    assert_eq!(code, 0, "{err}");
+    assert_eq!(r.stub.calls().len(), 2);
+
+    r.stub.answer(
+        "/v1/wait",
+        200,
+        json!({"id": "req-1", "state": "answered", "reply": "yes"}),
+    );
+    r.stub.drop_next("/v1/wait", 1);
+    let (code, out, err) = oo(&r.env, &["wait", "req-1"]);
+    assert_eq!((code, out.trim()), (0, "yes"), "{err}");
+
+    // Only once.
+    r.stub.answer("/v1/tasks", 200, json!({"tasks": []}));
+    r.stub.drop_next("/v1/tasks", 2);
+    let before = r.stub.calls().len();
+    let (code, out, _) = oo(&r.env, &["--json", "tasks"]);
+    assert_eq!(code, 1);
+    assert_eq!(one_object(&out)["code"], "connection_lost");
+    assert_eq!(r.stub.calls().len(), before + 2);
+}
+
+#[test]
+fn help_and_json_inside_a_message_are_text() {
+    let r = rig();
+    r.stub.answer(
+        "/v1/reply",
+        200,
+        json!({"id": "req-1", "state": "answered", "reply": "x"}),
+    );
+    let (code, out, err) = oo(&r.env, &["reply", "req-1", "see", "-h", "output"]);
+    assert_eq!(code, 0, "{out} {err}");
+    assert_eq!(
+        r.stub.calls().pop().unwrap().body,
+        json!({"id": "req-1", "text": "see -h output"})
+    );
+    let (code, _, _) = oo(&r.env, &["reply", "req-1", "read", "--help", "first"]);
+    assert_eq!(code, 0);
+    assert_eq!(
+        r.stub.calls().pop().unwrap().body["text"],
+        "read --help first"
+    );
+
+    r.stub.answer(
+        "/v1/ask",
+        200,
+        json!({"id": "r", "state": "answered", "reply": "added"}),
+    );
+    let (code, out, err) = oo(&r.env, &["ask", "api", "add", "a", "--json", "flag"]);
+    assert_eq!(code, 0, "{err}");
+    // Plain output, not JSON.
+    assert_eq!(out.trim(), "added");
+    assert_eq!(
+        r.stub.calls().pop().unwrap().body,
+        json!({"to": "api", "text": "add a --json flag"})
+    );
+    // The value options still work after the message.
+    let (code, _, _) = oo(&r.env, &["ask", "api", "hi", "-h", "--timeout", "5"]);
+    assert_eq!(code, 0);
+    assert_eq!(
+        r.stub.calls().pop().unwrap().body,
+        json!({"to": "api", "text": "hi -h", "timeout_min": 5})
+    );
+    // Before the message starts they are still options.
+    let (code, out, _) = oo(&r.env, &["ask", "--json", "api", "hi"]);
+    assert_eq!(code, 0);
+    assert_eq!(one_object(&out)["reply"], "added");
+    let (code, out, _) = oo(&r.env, &["ask", "api", "--json", "hi"]);
+    assert_eq!(code, 0);
+    assert_eq!(one_object(&out)["reply"], "added");
+    let calls = r.stub.calls().len();
+    let (code, help, _) = oo(&r.env, &["ask", "api", "--help"]);
+    assert_eq!(code, 0);
+    assert!(help.contains("Usage: oo ask"), "{help}");
+    assert_eq!(r.stub.calls().len(), calls, "help sends nothing");
+}
+
+#[test]
+fn per_command_help_lists_every_exit_code() {
+    let (_, ask, _) = oo(&Env::default(), &["ask", "--help"]);
+    let codes = ask.split("Exit codes:").nth(1).unwrap();
+    for c in ["0 ", "1 ", "2 ", "3 ", "4 ", "5 "] {
+        assert!(codes.contains(c), "ask: {c}: {codes}");
+    }
+    assert!(codes.contains("yourself"), "{codes}");
+    assert!(codes.contains("too many"), "{codes}");
+    let (_, spawn, _) = oo(&Env::default(), &["spawn", "--help"]);
+    let codes = spawn.split("Exit codes:").nth(1).unwrap();
+    for c in ["0 ", "1 ", "2 ", "3 ", "4 ", "5 "] {
+        assert!(codes.contains(c), "spawn: {c}: {codes}");
+    }
 }

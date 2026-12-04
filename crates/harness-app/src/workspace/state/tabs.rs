@@ -349,8 +349,8 @@ impl HarnessWorkspace {
             let _ = view.update_in(cx, |ws, window, cx| {
                 ws.pending_agent_launches.remove(&tab_id);
                 if started {
-                    ws.flush_a2a_inbox_for_pane(&key);
-                    ws.oo_agent_opened(&key, tab_id, cx);
+                    ws.flush_a2a_inbox_for_pane(&key, cx);
+                    ws.oo_agent_opened(&key, tab_id);
                 }
                 // A helper's hub thread hears how its launch went.
                 ws.oo_helper_launched(&key, tab_id, started, window, cx);

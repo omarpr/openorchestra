@@ -793,6 +793,8 @@ impl HarnessWorkspace {
             Ok(h) => h,
             Err(e) => {
                 log::warn!("oo hub did not start in {}: {e}", dir.display());
+                self.set_error_note(oo_hub_failed_note(&e));
+                cx.notify();
                 return;
             }
         };
@@ -1170,7 +1172,7 @@ impl HarnessWorkspace {
     /// An agent tab started in pane `key`: refresh the hub's view, then,
     /// once its CLI is in the foreground and has settled, type in the asks
     /// queued for its folder. The sweep leaves the tab alone meanwhile.
-    pub(crate) fn oo_agent_opened(&mut self, key: &str, tab: u64, cx: &mut Context<Self>) {
+    pub(crate) fn oo_agent_opened(&mut self, key: &str, tab: u64) {
         let hub_tab = self.oo_hub_tab_id(tab);
         let has_tmux = self.has_tmux;
         let Some(o) = self.oo.as_mut() else { return };
@@ -1212,14 +1214,23 @@ impl HarnessWorkspace {
             return;
         };
         let session = crate::tmux::session_name(key, tab);
-        cx.background_spawn(async move {
-            if wait_until_agent_ready(&session) {
-                hub.flush_queued(&task_id, &worktree_id, &hub_tab);
-            } else {
-                log::info!("oo: {session} never showed its agent; the sweep will try later");
-            }
-        })
-        .detach();
+        // Its own thread, not the background pool: the wait sleeps up to
+        // ~33 s, and several agents opening at once (a restore, a
+        // multi-repo task) would hold pool threads that their own launches
+        // and the helper opens `answer_off_pool` waits for need. The thread
+        // flushes into the hub itself; nothing comes back to the UI.
+        let flushing = std::thread::Builder::new()
+            .name("oo-agent-ready".into())
+            .spawn(move || {
+                if wait_until_agent_ready(&session) {
+                    hub.flush_queued(&task_id, &worktree_id, &hub_tab);
+                } else {
+                    log::info!("oo: {session} never showed its agent; the sweep will try later");
+                }
+            });
+        if let Err(e) = flushing {
+            log::warn!("oo: could not start waiting for an agent to type its queued asks: {e}");
+        }
     }
 
     /// Tab `tab` closed: its token stops working.
@@ -1617,6 +1628,14 @@ pub(crate) fn answer_off_pool(
     rx
 }
 
+/// The toast when the hub could not start: agents launched in this run get
+/// no `oo`.
+pub(crate) fn oo_hub_failed_note(e: &std::io::Error) -> String {
+    format!(
+        "Agents can't work together with oo in this run: its hub didn't start ({e}). Restart openOrchestra to try again."
+    )
+}
+
 /// The folder whose queued asks a new agent in pane `key` takes: a member
 /// folder's (the coordinator has none queued to it).
 pub(crate) fn flush_target(key: &str) -> Option<(String, String)> {
@@ -1631,7 +1650,7 @@ pub(crate) fn revoke_closed_tab(hub: &Hub, hub_tab: &str) {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::io::{Read, Write};
+    use std::io::{BufRead, Read, Write};
     use std::net::TcpStream;
 
     fn post(
@@ -1649,13 +1668,31 @@ mod tests {
         );
         s.write_all(head.as_bytes()).unwrap();
         s.write_all(&body).unwrap();
-        let mut resp = String::new();
-        s.read_to_string(&mut resp).unwrap();
-        let status: u16 = resp.split_whitespace().nth(1).unwrap().parse().unwrap();
-        let body = resp.split_once("\r\n\r\n").map(|(_, b)| b).unwrap_or("");
+        // As `oo` reads it: the headers, then exactly Content-Length bytes,
+        // never waiting for EOF.
+        let mut r = std::io::BufReader::new(s);
+        let mut line = String::new();
+        r.read_line(&mut line).unwrap();
+        let status: u16 = line.split_whitespace().nth(1).unwrap().parse().unwrap();
+        let mut length = 0usize;
+        loop {
+            line.clear();
+            r.read_line(&mut line).unwrap();
+            let l = line.trim_end();
+            if l.is_empty() {
+                break;
+            }
+            if let Some((k, v)) = l.split_once(':')
+                && k.trim().eq_ignore_ascii_case("content-length")
+            {
+                length = v.trim().parse().unwrap();
+            }
+        }
+        let mut body = vec![0u8; length];
+        r.read_exact(&mut body).unwrap();
         (
             status,
-            serde_json::from_str(body).unwrap_or(serde_json::Value::Null),
+            serde_json::from_slice(&body).unwrap_or(serde_json::Value::Null),
         )
     }
 

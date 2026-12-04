@@ -1,11 +1,11 @@
 //! Blocking localhost HTTP server for Agent Cards + JSON-RPC (+ SSE subscribe).
 
 use std::io::{BufRead, BufReader, Read, Write};
-use std::net::{SocketAddr, TcpListener, TcpStream};
+use std::net::{Shutdown, SocketAddr, TcpListener, TcpStream};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use std::thread::{self, JoinHandle};
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use crate::audit::AuditEvent;
 use crate::bridge::{BridgeEvent, InboxDelivery, InboxMessage};
@@ -89,6 +89,9 @@ impl BrokerServer {
                     }
                     match stream {
                         Ok(stream) => {
+                            // First, before anything can spawn a child
+                            // process that would inherit it.
+                            no_inherit(&stream);
                             if live.load(Ordering::SeqCst) >= MAX_CONNECTIONS {
                                 drop(stream);
                                 continue;
@@ -105,8 +108,9 @@ impl BrokerServer {
                                         }
                                         live_conn.fetch_sub(1, Ordering::SeqCst);
                                     });
-                            if spawned.is_err() {
+                            if let Err(e) = spawned {
                                 live.fetch_sub(1, Ordering::SeqCst);
+                                log_warn(&format!("could not start a connection thread: {e}"));
                             }
                         }
                         Err(_) => break,
@@ -322,7 +326,65 @@ fn read_line_capped<R: BufRead>(reader: &mut R) -> std::io::Result<Option<String
     Ok(Some(String::from_utf8_lossy(&buf).into_owned()))
 }
 
+/// How long a finished connection waits for the client to close after the
+/// answer was sent, reading (and dropping) what it still sends.
+const CLOSE_LINGER: Duration = Duration::from_millis(200);
+
+/// Keep `stream` out of child processes. On Windows an accepted socket is
+/// inheritable (std's `accept` doesn't clear the flag) and `Command` lets
+/// children inherit handles, so an agent or tmux started while a request is
+/// in flight holds a copy of the client's connection; when that child
+/// exits, the client sees a reset. A no-op elsewhere (std accepts with
+/// close-on-exec). A failure is logged and the connection still served.
+#[cfg(windows)]
+fn no_inherit(stream: &TcpStream) {
+    use std::os::windows::io::AsRawSocket;
+    use windows_sys::Win32::Foundation::{SetHandleInformation, HANDLE, HANDLE_FLAG_INHERIT};
+    let handle = stream.as_raw_socket() as usize as HANDLE;
+    // SAFETY: the socket is open for the duration of the call; this only
+    // clears its inherit flag.
+    if unsafe { SetHandleInformation(handle, HANDLE_FLAG_INHERIT, 0) } == 0 {
+        log_warn(&format!(
+            "could not keep a connection out of child processes: {}",
+            std::io::Error::last_os_error()
+        ));
+    }
+}
+
+#[cfg(not(windows))]
+fn no_inherit(_stream: &TcpStream) {}
+
+/// End a connection after its answer was written: say we're done writing,
+/// then read and drop what the client still sends until it closes, for at
+/// most [`CLOSE_LINGER`] and [`MAX_BODY`] bytes. Closing a socket with
+/// unread input makes the OS send a reset, which can destroy the answer
+/// before the client reads it.
+fn close_gracefully(stream: &TcpStream) {
+    let _ = stream.shutdown(Shutdown::Write);
+    let deadline = Instant::now() + CLOSE_LINGER;
+    let mut left = MAX_BODY;
+    let mut buf = [0u8; 8 * 1024];
+    while left > 0 {
+        let wait = deadline.saturating_duration_since(Instant::now());
+        if wait.is_zero() || stream.set_read_timeout(Some(wait)).is_err() {
+            return;
+        }
+        match (&*stream).read(&mut buf[..left.min(8 * 1024)]) {
+            Ok(0) | Err(_) => return,
+            Ok(n) => left -= n,
+        }
+    }
+}
+
+/// Serve one request, then close gracefully whatever happened (answers,
+/// refusals and event streams alike).
 fn handle_connection(mut stream: TcpStream, state: Arc<BrokerState>) -> std::io::Result<()> {
+    let result = serve_request(&mut stream, state);
+    close_gracefully(&stream);
+    result
+}
+
+fn serve_request(stream: &mut TcpStream, state: Arc<BrokerState>) -> std::io::Result<()> {
     // Everything up to the key check is reachable by any local process, so
     // every read before it is bounded: line length, header count, body size,
     // and time. The body is read only after the key has been checked — the
@@ -331,7 +393,7 @@ fn handle_connection(mut stream: TcpStream, state: Arc<BrokerState>) -> std::io:
     stream.set_read_timeout(Some(READ_TIMEOUT))?;
     let mut reader = BufReader::new(stream.try_clone()?);
     let Some(request_line) = read_line_capped(&mut reader)? else {
-        write_response(&mut stream, 414, "text/plain", b"request line too long")?;
+        write_response(stream, 414, "text/plain", b"request line too long")?;
         return Ok(());
     };
     let mut content_length = 0usize;
@@ -340,7 +402,7 @@ fn handle_connection(mut stream: TcpStream, state: Arc<BrokerState>) -> std::io:
     let mut header_count = 0usize;
     loop {
         let Some(line) = read_line_capped(&mut reader)? else {
-            write_response(&mut stream, 431, "text/plain", b"header too long")?;
+            write_response(stream, 431, "text/plain", b"header too long")?;
             return Ok(());
         };
         if line == "\r\n" || line == "\n" || line.is_empty() {
@@ -348,7 +410,7 @@ fn handle_connection(mut stream: TcpStream, state: Arc<BrokerState>) -> std::io:
         }
         header_count += 1;
         if header_count > MAX_HEADERS {
-            write_response(&mut stream, 431, "text/plain", b"too many headers")?;
+            write_response(stream, 431, "text/plain", b"too many headers")?;
             return Ok(());
         }
         if let Some((name, value)) = line.split_once(':') {
@@ -364,7 +426,7 @@ fn handle_connection(mut stream: TcpStream, state: Arc<BrokerState>) -> std::io:
 
     let parts: Vec<&str> = request_line.split_whitespace().collect();
     if parts.len() < 2 {
-        write_response(&mut stream, 400, "text/plain", b"bad request")?;
+        write_response(stream, 400, "text/plain", b"bad request")?;
         return Ok(());
     }
     let method = parts[0];
@@ -375,12 +437,12 @@ fn handle_connection(mut stream: TcpStream, state: Arc<BrokerState>) -> std::io:
     // routing for paths it had no business reaching.
     if !authorized(&auth, &state.token_check) && path != "/health" {
         // Agent card discovery requires auth too (an agent's `oo` token).
-        write_response(&mut stream, 401, "text/plain", b"unauthorized")?;
+        write_response(stream, 401, "text/plain", b"unauthorized")?;
         return Ok(());
     }
 
     if content_length > MAX_BODY {
-        write_response(&mut stream, 413, "text/plain", b"body too large")?;
+        write_response(stream, 413, "text/plain", b"body too large")?;
         return Ok(());
     }
     let mut body = vec![0u8; content_length];
@@ -392,7 +454,7 @@ fn handle_connection(mut stream: TcpStream, state: Arc<BrokerState>) -> std::io:
     stream.set_read_timeout(None)?;
 
     if method == "GET" && path == "/health" {
-        write_response(&mut stream, 200, "text/plain", b"ok")?;
+        write_response(stream, 200, "text/plain", b"ok")?;
         return Ok(());
     }
 
@@ -407,7 +469,7 @@ fn handle_connection(mut stream: TcpStream, state: Arc<BrokerState>) -> std::io:
             .find(|m| m.is_coordinator)
             .or_else(|| state.config.members.first());
         let Some(home) = home else {
-            write_response(&mut stream, 404, "text/plain", b"no coordinator")?;
+            write_response(stream, 404, "text/plain", b"no coordinator")?;
             return Ok(());
         };
         let siblings: Vec<_> = state
@@ -425,7 +487,7 @@ fn handle_connection(mut stream: TcpStream, state: Arc<BrokerState>) -> std::io:
             &siblings,
         );
         let body = serde_json::to_vec_pretty(&card).unwrap_or_default();
-        write_response(&mut stream, 200, "application/json", &body)?;
+        write_response(stream, 200, "application/json", &body)?;
         return Ok(());
     }
 
@@ -441,7 +503,7 @@ fn handle_connection(mut stream: TcpStream, state: Arc<BrokerState>) -> std::io:
                     member,
                 );
                 let body = serde_json::to_vec_pretty(&card).unwrap_or_default();
-                write_response(&mut stream, 200, "application/json", &body)?;
+                write_response(stream, 200, "application/json", &body)?;
                 return Ok(());
             }
         }
@@ -455,7 +517,7 @@ fn handle_connection(mut stream: TcpStream, state: Arc<BrokerState>) -> std::io:
             Err(e) => {
                 let resp = JsonRpcResponse::err(None, -32700, format!("parse error: {e}"));
                 let b = serde_json::to_vec(&resp).unwrap_or_default();
-                write_response(&mut stream, 200, "application/json", &b)?;
+                write_response(stream, 200, "application/json", &b)?;
                 return Ok(());
             }
         };
@@ -466,12 +528,12 @@ fn handle_connection(mut stream: TcpStream, state: Arc<BrokerState>) -> std::io:
             || req.method == "message/stream"
             || req.method == "SendStreamingMessage"
         {
-            return handle_stream(&mut stream, &state, &req, tenant.as_deref());
+            return handle_stream(stream, &state, &req, tenant.as_deref());
         }
 
         let resp = dispatch_rpc(&state, &req, tenant.as_deref());
         let b = serde_json::to_vec(&resp).unwrap_or_default();
-        write_response(&mut stream, 200, "application/json", &b)?;
+        write_response(stream, 200, "application/json", &b)?;
         return Ok(());
     }
 
@@ -498,7 +560,7 @@ fn handle_connection(mut stream: TcpStream, state: Arc<BrokerState>) -> std::io:
                 Err(e) => JsonRpcResponse::err(None, -32000, e),
             };
             let b = serde_json::to_vec(&resp).unwrap_or_default();
-            write_response(&mut stream, 200, "application/json", &b)?;
+            write_response(stream, 200, "application/json", &b)?;
             return Ok(());
         }
         if path == "/v1/status" {
@@ -508,7 +570,7 @@ fn handle_connection(mut stream: TcpStream, state: Arc<BrokerState>) -> std::io:
                 Err(e) => JsonRpcResponse::err(None, -32000, e),
             };
             let b = serde_json::to_vec(&resp).unwrap_or_default();
-            write_response(&mut stream, 200, "application/json", &b)?;
+            write_response(stream, 200, "application/json", &b)?;
             return Ok(());
         }
     }
@@ -549,7 +611,7 @@ fn handle_connection(mut stream: TcpStream, state: Arc<BrokerState>) -> std::io:
             })
         };
         if parsed.a2a_task_id.is_empty() {
-            write_response(&mut stream, 400, "text/plain", b"a2a_task_id required")?;
+            write_response(stream, 400, "text/plain", b"a2a_task_id required")?;
             return Ok(());
         }
         let ev = if parsed.rejected {
@@ -569,11 +631,11 @@ fn handle_connection(mut stream: TcpStream, state: Arc<BrokerState>) -> std::io:
             }
         };
         crate::FileBridge::write_completion(&state.config.a2a_dir, &ev)?;
-        write_response(&mut stream, 200, "application/json", br#"{"ok":true}"#)?;
+        write_response(stream, 200, "application/json", br#"{"ok":true}"#)?;
         return Ok(());
     }
 
-    write_response(&mut stream, 404, "text/plain", b"not found")?;
+    write_response(stream, 404, "text/plain", b"not found")?;
     Ok(())
 }
 
@@ -1327,6 +1389,54 @@ mod tests {
         let st = status_of(addr, "GET /health HTTP/1.1\r\n\r\n");
         assert!(st.contains(" 200 "), "{st}");
         handle.shutdown();
+    }
+
+    /// Input the broker never reads (bytes past the declared body) must not
+    /// turn the close into a reset that destroys the answer before the
+    /// client reads it.
+    #[test]
+    fn an_answer_survives_unread_input() {
+        let dir = tempfile::tempdir().unwrap();
+        let handle = BrokerServer::start(test_state(dir.path())).unwrap();
+        let mut s = TcpStream::connect(handle.addr).unwrap();
+        // One write: the padding must be there before the broker closes.
+        let mut bytes = b"GET /health HTTP/1.1\r\nContent-Length: 0\r\n\r\n".to_vec();
+        bytes.extend_from_slice(&[b'x'; 64 * 1024]);
+        s.write_all(&bytes).unwrap();
+        std::thread::sleep(Duration::from_millis(300));
+        let mut reader = BufReader::new(s);
+        let mut status = String::new();
+        reader.read_line(&mut status).unwrap();
+        assert!(status.contains(" 200 "), "{status}");
+        let mut rest = String::new();
+        loop {
+            let mut line = String::new();
+            reader.read_line(&mut line).unwrap();
+            if line.trim().is_empty() {
+                break;
+            }
+        }
+        reader.by_ref().take(2).read_to_string(&mut rest).unwrap();
+        assert_eq!(rest, "ok");
+        handle.shutdown();
+    }
+
+    /// Windows only (CI): an accepted connection is not inherited by child
+    /// processes once `no_inherit` ran, as the accept loop does.
+    #[cfg(windows)]
+    #[test]
+    fn accepted_connections_are_not_inherited() {
+        use std::os::windows::io::AsRawSocket;
+        use windows_sys::Win32::Foundation::{GetHandleInformation, HANDLE, HANDLE_FLAG_INHERIT};
+        let l = TcpListener::bind("127.0.0.1:0").unwrap();
+        let _c = TcpStream::connect(l.local_addr().unwrap()).unwrap();
+        let (s, _) = l.accept().unwrap();
+        no_inherit(&s);
+        let mut flags = 0u32;
+        let handle = s.as_raw_socket() as usize as HANDLE;
+        // SAFETY: `s` is open; this only reads its handle flags.
+        assert_ne!(unsafe { GetHandleInformation(handle, &mut flags) }, 0);
+        assert_eq!(flags & HANDLE_FLAG_INHERIT, 0, "flags {flags:#x}");
     }
 
     #[test]

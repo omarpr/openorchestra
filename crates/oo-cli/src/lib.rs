@@ -13,9 +13,11 @@
 //! `hex(sha256(nonce || challenge))` (the ASCII nonce string followed by the
 //! ASCII challenge, exactly as `oo-hub` computes it). Otherwise it exits 5.
 //!
-//! Exit codes: 0 ok; 1 other failure; 2 usage; 3 refused or denied; 4 still
-//! waiting (the id is printed); 5 not available (no identity, app not
-//! running, hub busy, no tmux).
+//! Exit codes: 0 ok; 1 other failure (including `connection_lost`: the
+//! connection broke after the request was sent, so it may have gone
+//! through); 2 usage; 3 refused or denied; 4 still waiting (the id is
+//! printed); 5 not available (no identity, app not running, hub busy, no
+//! tmux).
 
 use std::ffi::OsString;
 use std::io::{BufRead, BufReader, Read, Write};
@@ -39,6 +41,10 @@ pub const EXIT_UNAVAILABLE: i32 = 5;
 const NOT_RUNNING: &str = "openOrchestra isn't running (or isn't the app that started this agent)";
 const NO_IDENTITY: &str = "no agent identity: oo works only in an agent that openOrchestra started in a task (HARNESS_OO_TOKEN and HARNESS_OO_DIR are not set)";
 const TYPED: &str = "the reply will be typed into your terminal";
+/// The code, and what `oo` says, when the connection broke after the whole
+/// request was sent: the hub may have acted on it.
+const CONNECTION_LOST: &str = "connection_lost";
+const LOST: &str = "the connection to openOrchestra dropped after the request was sent; it may have gone through: check oo agents, or watch your terminal for a reply, before sending it again";
 
 /// Connecting to a loopback port either works at once or not at all.
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(3);
@@ -96,11 +102,8 @@ where
         .skip(1)
         .map(|a| a.into().to_string_lossy().into_owned())
         .collect();
-    let json_mode = args
-        .iter()
-        .take_while(|a| a.as_str() != "--")
-        .any(|a| a == "--json");
-    let outcome = match parse(&args) {
+    let mut json_mode = false;
+    let outcome = match parse(&args, &mut json_mode) {
         Ok(Parsed::Help(text)) => {
             let _ = out.write_all(text.as_bytes());
             return EXIT_OK;
@@ -193,7 +196,9 @@ enum Parsed {
     Run(Command),
 }
 
-fn parse(args: &[String]) -> Result<Parsed, String> {
+/// Parse `oo`'s arguments; `json` is set when `--json` was given as an
+/// option (also when parsing then fails, so the usage error is JSON too).
+fn parse(args: &[String], json: &mut bool) -> Result<Parsed, String> {
     let mut verb = None::<Verb>;
     let mut help = false;
     let mut positional = Vec::new();
@@ -202,16 +207,23 @@ fn parse(args: &[String]) -> Result<Parsed, String> {
     let mut only_text = false;
     let mut pending_opts: Vec<(String, String)> = Vec::new();
     while let Some(a) = it.next() {
-        // Once a command's message has begun, a dash word that isn't one of
-        // oo's options is part of it (`oo reply <id> "- done"`).
-        let in_message = verb.is_some_and(|v| {
+        // Where the message goes (its positionals are given), a dash word
+        // that isn't one of oo's options is part of it
+        // (`oo reply <id> "- done"`). Once its first word is in, `-h`,
+        // `--help` and `--json` are words of it too (`oo ask api add a
+        // --json flag`); only `--` and the value options stay options.
+        let (at_message, in_message) = verb.map_or((false, false), |v| {
             let (fixed, wants_text) = v.shape();
-            wants_text && positional.len() >= fixed.len()
+            (
+                wants_text && positional.len() >= fixed.len(),
+                wants_text && positional.len() > fixed.len(),
+            )
         });
         let option_name = a.split_once('=').map_or(a.as_str(), |(n, _)| n);
-        let known = matches!(a.as_str(), "--" | "--json" | "-h" | "--help")
+        let known = a == "--"
+            || (!in_message && matches!(a.as_str(), "--json" | "-h" | "--help"))
             || matches!(option_name, "--timeout" | "--task" | "--repo" | "--label");
-        if only_text || !a.starts_with('-') || a == "-" || (in_message && !known) {
+        if only_text || !a.starts_with('-') || a == "-" || (at_message && !known) {
             if verb.is_none() && !only_text {
                 if a == "help" {
                     help = true;
@@ -225,7 +237,7 @@ fn parse(args: &[String]) -> Result<Parsed, String> {
         }
         match a.as_str() {
             "--" => only_text = true,
-            "--json" => {}
+            "--json" => *json = true,
             "-h" | "--help" => help = true,
             _ => {
                 let (name, inline) = match a.split_once('=') {
@@ -360,7 +372,15 @@ fn execute(cmd: &Command, env: &Env) -> Outcome {
         Err(f) => return Outcome::Fail(f),
     };
     let (path, body) = request_for(cmd);
-    match post(addr, token, path, &body) {
+    let mut answer = post(addr, token, path, &body);
+    // Reading again changes nothing, so a read whose connection was lost is
+    // sent once more; an ask, reply or spawn never is (it may have gone
+    // through).
+    let read_only = matches!(cmd.verb, Verb::Agents | Verb::Tasks | Verb::Wait);
+    if read_only && matches!(&answer, Err(f) if f.code == CONNECTION_LOST) {
+        answer = post(addr, token, path, &body);
+    }
+    match answer {
         Ok(v) => Outcome::Done(cmd.verb, v),
         Err(f) => Outcome::Fail(f),
     }
@@ -525,20 +545,8 @@ fn constant_time_eq(a: &[u8], b: &[u8]) -> bool {
 /// POST to the hub and map its answer: 200 is the body, anything else a
 /// [`Failure`] with the exit code its status means.
 fn post(addr: SocketAddr, token: &str, path: &str, body: &Value) -> Result<Value, Failure> {
-    let resp = http(addr, "POST", path, Some(token), Some(body), READ_TIMEOUT).map_err(|e| {
-        if matches!(
-            e.kind(),
-            std::io::ErrorKind::ConnectionRefused | std::io::ErrorKind::ConnectionReset
-        ) {
-            unavailable(NOT_RUNNING)
-        } else {
-            Failure {
-                exit: EXIT_FAILED,
-                code: "error".into(),
-                message: format!("talking to openOrchestra failed: {e}"),
-            }
-        }
-    })?;
+    let resp = http(addr, "POST", path, Some(token), Some(body), READ_TIMEOUT)
+        .map_err(transport_failure)?;
     if resp.status == 200 && resp.body.is_object() {
         return Ok(resp.body);
     }
@@ -583,9 +591,60 @@ struct Response {
     body: Value,
 }
 
+/// Where an exchange with the hub broke.
+#[derive(Debug)]
+enum HttpError {
+    /// Nothing reached the hub: it isn't listening (or didn't answer the
+    /// connect in time).
+    Connect,
+    /// Sending the request failed part way.
+    Send(std::io::Error),
+    /// The whole request was sent; reading the answer failed.
+    Answer(std::io::Error),
+}
+
+/// The connection broke after the request was sent: reset, aborted, or
+/// closed before a whole answer came.
+fn answer_lost(e: &std::io::Error) -> bool {
+    use std::io::ErrorKind as K;
+    matches!(
+        e.kind(),
+        K::ConnectionReset | K::ConnectionAborted | K::UnexpectedEof | K::BrokenPipe
+    )
+}
+
+/// What a failed exchange means to the agent. Only a connection lost after
+/// the request was sent is not "not running": the hub may have acted on it,
+/// so the agent must not assume it didn't.
+fn transport_failure(e: HttpError) -> Failure {
+    let failed = |e: std::io::Error| Failure {
+        exit: EXIT_FAILED,
+        code: "error".into(),
+        message: format!("talking to openOrchestra failed: {e}"),
+    };
+    match e {
+        HttpError::Connect => unavailable(NOT_RUNNING),
+        HttpError::Send(e)
+            if matches!(
+                e.kind(),
+                std::io::ErrorKind::ConnectionRefused | std::io::ErrorKind::ConnectionReset
+            ) =>
+        {
+            unavailable(NOT_RUNNING)
+        }
+        HttpError::Send(e) => failed(e),
+        HttpError::Answer(e) if answer_lost(&e) => Failure {
+            exit: EXIT_FAILED,
+            code: CONNECTION_LOST.into(),
+            message: LOST.into(),
+        },
+        HttpError::Answer(e) => failed(e),
+    }
+}
+
 /// One HTTP/1.1 exchange with `Connection: close`. The write side is never
 /// half-closed: the hub reads that as the client leaving and ends a
-/// long-poll early.
+/// long-poll early. The answer is read by its Content-Length, not to EOF.
 fn http(
     addr: SocketAddr,
     method: &str,
@@ -593,9 +652,21 @@ fn http(
     token: Option<&str>,
     body: Option<&Value>,
     read_timeout: Duration,
-) -> std::io::Result<Response> {
-    let mut stream = TcpStream::connect_timeout(&addr, CONNECT_TIMEOUT)?;
-    stream.set_read_timeout(Some(read_timeout))?;
+) -> Result<Response, HttpError> {
+    let stream =
+        TcpStream::connect_timeout(&addr, CONNECT_TIMEOUT).map_err(|_| HttpError::Connect)?;
+    send(&stream, addr, method, path, token, body).map_err(HttpError::Send)?;
+    read_answer(stream, read_timeout).map_err(HttpError::Answer)
+}
+
+fn send(
+    mut stream: &TcpStream,
+    addr: SocketAddr,
+    method: &str,
+    path: &str,
+    token: Option<&str>,
+    body: Option<&Value>,
+) -> std::io::Result<()> {
     stream.set_write_timeout(Some(WRITE_TIMEOUT))?;
     let body = body.map(|b| serde_json::to_vec(b).unwrap_or_default());
     let mut head = format!(
@@ -615,11 +686,17 @@ fn http(
     let mut msg = head.into_bytes();
     msg.extend_from_slice(body.as_deref().unwrap_or_default());
     stream.write_all(&msg)?;
-    stream.flush()?;
+    stream.flush()
+}
 
+fn read_answer(stream: TcpStream, read_timeout: Duration) -> std::io::Result<Response> {
+    let eof = || std::io::Error::new(std::io::ErrorKind::UnexpectedEof, "no answer");
+    stream.set_read_timeout(Some(read_timeout))?;
     let mut reader = BufReader::new(stream.take(MAX_RESPONSE));
     let mut line = String::new();
-    reader.read_line(&mut line)?;
+    if reader.read_line(&mut line)? == 0 {
+        return Err(eof());
+    }
     let status: u16 = line
         .split_whitespace()
         .nth(1)
@@ -629,7 +706,7 @@ fn http(
     loop {
         line.clear();
         if reader.read_line(&mut line)? == 0 {
-            break;
+            return Err(eof());
         }
         let l = line.trim_end();
         if l.is_empty() {
@@ -835,13 +912,19 @@ Options:
                      minutes (1-1440, default 30).
   -h, --help         Help for oo, or for one command: oo <command> --help
   --                 Everything after it is the message, even words like
-                     --json or --help.
+                     --timeout or --repo.
+  Give --json and --help before the message: once it has begun, they (and
+  any other word starting with -) are part of it. Only --, --timeout,
+  --task, --repo and --label are still read as options after it.
 
 Exit codes:
   0  done (the reply, if any, is printed)
-  1  failed (unknown agent or request, already answered, expired, ...)
-  2  usage error
-  3  refused or denied (policy, the user said no, helper limit)
+  1  failed (unknown agent or request, already answered, expired, the
+     connection dropped after the request was sent: it may have gone
+     through, so check before sending it again, ...)
+  2  usage error (also asking yourself, an empty or too long message)
+  3  refused or denied (policy, the user said no, helper limit, too many
+     open asks)
   4  still waiting: the id is printed and the reply will be typed into your
      terminal
   5  not available: no agent identity, openOrchestra not running or busy,
@@ -864,7 +947,7 @@ name or slug with oo spawn --task to bring a helper into another task.
 ";
 
 const HELP_ASK: &str = "\
-Usage: oo ask <agent> <message> [--timeout <min>] [--json]
+Usage: oo ask [--json] <agent> <message> [--timeout <min>]
 
 Ask another agent in your task. <agent> is a name from oo agents: a repo name
 (reaches that repo's agent) or a helper's label. The message is typed into
@@ -880,25 +963,29 @@ are told so in your terminal.
   --timeout <min>  The request expires after this many minutes without a
                    reply (1-1440, default 30).
   --json           Print one JSON object: {id, state, reply?, notice?}.
+                   Give it before the message: after, it is message text.
 
-Exit codes: 0 answered, 4 still waiting (id printed), 1 unknown agent or
-expired, 5 openOrchestra not available or no tmux.
+Exit codes: 0 answered, 1 unknown agent or expired, 2 usage (e.g. asking
+yourself, an empty or too long message), 3 refused (e.g. too many open
+asks), 4 still waiting (id printed), 5 openOrchestra not available or no
+tmux.
 ";
 
 const HELP_REPLY: &str = "\
-Usage: oo reply <id> <message> [--json]
+Usage: oo reply [--json] <id> <message>
 
 Answer a request typed into your terminal, which looks like:
   [oo] from <sender> (<task>): <text> — reply with: oo reply <id> \"<answer>\"
 Your answer is typed into the asker's terminal. Each request takes one
 answer; a helper answers the request it was started with this way too.
 
-Exit codes: 0 sent, 1 unknown or already answered, 5 not available.
+Exit codes: 0 sent, 1 unknown or already answered, 2 usage, 5 not
+available.
 ";
 
 const HELP_SPAWN: &str = "\
-Usage: oo spawn <kind> <message> [--task <task>] [--repo <repo>]
-                [--label <name>] [--timeout <min>] [--json]
+Usage: oo spawn [--json] <kind> <message> [--task <task>] [--repo <repo>]
+                [--label <name>] [--timeout <min>]
 
 Ask the user to let a helper agent join a task. <kind> is the agent to start
 (claude, codex, ...; one the user has set up). The user sees a card in
@@ -922,10 +1009,13 @@ oo ask <label>; one in another task only sends its answer back to you.
   --timeout <min>  Give up after this many minutes without an answer
                    (1-1440, default 30).
   --json           Print one JSON object: {id, state, reply?, reason?}.
+                   Give it before the message: after, it is message text.
 
 Helpers can't spawn helpers, and a task has at most 3 live helpers.
-Exit codes: 0 answered, 3 refused or denied, 4 waiting (approval or answer;
-id printed), 5 not available.
+Exit codes: 0 answered, 1 unknown task or repo, or expired, 2 usage (e.g.
+not an agent kind, a --label already taken), 3 refused or denied (policy,
+the user said no, helper limit), 4 waiting (approval or answer; id
+printed), 5 not available.
 ";
 
 const HELP_WAIT: &str = "\
@@ -970,6 +1060,38 @@ mod tests {
         assert!(constant_time_eq(b"abc", b"abc"));
         assert!(!constant_time_eq(b"abc", b"abd"));
         assert!(!constant_time_eq(b"abc", b"ab"));
+    }
+
+    #[test]
+    fn only_a_connection_lost_after_sending_is_connection_lost() {
+        use std::io::{Error, ErrorKind as K};
+        for k in [
+            K::ConnectionReset,
+            K::ConnectionAborted,
+            K::UnexpectedEof,
+            K::BrokenPipe,
+        ] {
+            let f = transport_failure(HttpError::Answer(Error::from(k)));
+            assert_eq!(
+                (f.exit, f.code.as_str()),
+                (EXIT_FAILED, CONNECTION_LOST),
+                "{k:?}"
+            );
+            assert!(f.message.contains("may have gone through"), "{k:?}");
+        }
+        // A slow answer is a failure, but not a lost connection.
+        let f = transport_failure(HttpError::Answer(Error::from(K::TimedOut)));
+        assert_eq!((f.exit, f.code.as_str()), (EXIT_FAILED, "error"));
+        // Nothing reached the hub: not running.
+        let f = transport_failure(HttpError::Connect);
+        assert_eq!(
+            (f.exit, f.message.as_str()),
+            (EXIT_UNAVAILABLE, NOT_RUNNING)
+        );
+        for k in [K::ConnectionRefused, K::ConnectionReset] {
+            let f = transport_failure(HttpError::Send(Error::from(k)));
+            assert_eq!(f.exit, EXIT_UNAVAILABLE, "{k:?}");
+        }
     }
 
     #[test]
