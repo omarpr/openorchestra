@@ -370,9 +370,12 @@ pub fn try_live_sessions() -> Option<Vec<String>> {
 }
 
 /// Whether `stderr` from a failed listing says no server is running (so
-/// there are no sessions), rather than some other failure.
+/// there are no sessions), rather than some other failure. A socket that
+/// can't be reached for another reason (permission denied, say) may still
+/// have a server behind it, so that is "don't know".
 fn no_server(stderr: &str) -> bool {
-    stderr.contains("no server running") || stderr.contains("error connecting to")
+    stderr.contains("no server running")
+        || (stderr.contains("error connecting to") && stderr.contains("No such file or directory"))
 }
 
 /// Give a freshly spawned client time to create its session before eviction can detach it.
@@ -897,6 +900,22 @@ pub fn cancel_copy_mode(session: &str) {
 mod tests {
     use super::*;
     use std::path::PathBuf;
+
+    #[test]
+    fn only_a_missing_server_reads_as_no_sessions() {
+        // tmux 3.x's wording for a stale socket and for a missing one.
+        assert!(no_server("no server running on /tmp/tmux-501/default\n"));
+        assert!(no_server(
+            "error connecting to /tmp/tmux-501/default (No such file or directory)\n"
+        ));
+        // A server that may be running but can't be reached is "don't
+        // know", or every token outside an open tab would be revoked.
+        assert!(!no_server(
+            "error connecting to /tmp/tmux-501/default (Permission denied)\n"
+        ));
+        assert!(!no_server("error connecting to /tmp/tmux-501/default (Too many open files)\n"));
+        assert!(!no_server("lost server\n"));
+    }
 
     #[test]
     fn enter_waits_past_a_paste_burst() {
