@@ -41,20 +41,28 @@ const PROBE_TIMEOUT: Duration = Duration::from_secs(5);
 
 /// The shell snippet that reports PATH and `XDG_CONFIG_HOME` between their
 /// markers.
+///
+/// `XDG_CONFIG_HOME` comes from `printenv`, not an expansion: a profile that
+/// turns on nounset (`set -u`, `setopt nounset`) aborts a command that
+/// expands an unset variable, and `${VAR-}` is a syntax error in fish. It
+/// has its own commands, after the PATH's, so nothing it does can cost the
+/// PATH; `printenv` prints nothing for an unset variable.
 fn probe_script() -> String {
     format!(
-        "printf '\\n%s%s%s\\n%s%s%s\\n' '{BEGIN}' \"$PATH\" '{END}' '{XDG_BEGIN}' \"$XDG_CONFIG_HOME\" '{XDG_END}'"
+        "printf '\\n%s%s%s\\n' '{BEGIN}' \"$PATH\" '{END}'; \
+         printf '%s' '{XDG_BEGIN}'; printenv XDG_CONFIG_HOME; printf '%s\\n' '{XDG_END}'"
     )
 }
 
 /// The same, for Git Bash on Windows: its PATH is POSIX-spelled
 /// (`/c/Users/me/.grok/bin:/usr/bin`); `cygpath -w -p` turns it into the
 /// `C:\…;C:\…` list Windows APIs read, and `XDG_CONFIG_HOME`, when set,
-/// gets the same treatment.
+/// gets the same treatment (`${VAR-}`, which is bash, so a `set -u` in
+/// `.bashrc` can't abort it).
 fn windows_probe_script() -> String {
     format!(
         "printf '\\n%s%s%s\\n%s%s%s\\n' '{BEGIN}' \"$(cygpath -w -p \"$PATH\")\" '{END}' \
-         '{XDG_BEGIN}' \"$([ -n \"$XDG_CONFIG_HOME\" ] && cygpath -w \"$XDG_CONFIG_HOME\")\" '{XDG_END}'"
+         '{XDG_BEGIN}' \"$([ -n \"${{XDG_CONFIG_HOME-}}\" ] && cygpath -w \"${{XDG_CONFIG_HOME-}}\")\" '{XDG_END}'"
     )
 }
 
@@ -353,8 +361,13 @@ mod tests {
         let raw = format!("{BEGIN}/usr/bin{END}\n");
         assert_eq!(extract_config_home(Some(&raw)), LoginShellConfigHome::Unknown);
         assert_eq!(extract_config_home(None), LoginShellConfigHome::Unknown);
+        let script = probe_script();
+        assert!(script.contains("printenv XDG_CONFIG_HOME"), "{script}");
+        assert!(!script.contains("$XDG_CONFIG_HOME"), "nounset-safe: {script}");
+        let script = windows_probe_script();
+        assert!(script.contains("\"${XDG_CONFIG_HOME-}\""), "{script}");
+        assert!(!script.contains("$XDG_CONFIG_HOME"), "nounset-safe: {script}");
         for script in [probe_script(), windows_probe_script()] {
-            assert!(script.contains("\"$XDG_CONFIG_HOME\""), "{script}");
             assert!(script.contains(&format!("'{XDG_BEGIN}'")), "{script}");
         }
     }
@@ -390,6 +403,37 @@ mod tests {
             LoginShellConfigHome::Set("/tmp/it's cfg".into())
         );
         assert!(extract(&raw).is_some());
+    }
+
+    /// A profile that turns on nounset (`set -u`, `setopt nounset`) must
+    /// not cost the PATH when `XDG_CONFIG_HOME` is unset: the unset
+    /// expansion used to abort the whole report.
+    #[cfg(unix)]
+    #[test]
+    fn the_probe_survives_nounset_with_no_config_home() {
+        let shells: [(&str, &[&str]); 2] = [
+            ("/bin/bash", &["-u", "-c"]),
+            ("/bin/zsh", &["-f", "-o", "nounset", "-c"]),
+        ];
+        for (shell, flags) in shells {
+            if !std::path::Path::new(shell).exists() {
+                continue;
+            }
+            let out = std::process::Command::new(shell)
+                .args(flags)
+                .arg(probe_script())
+                .env_remove("XDG_CONFIG_HOME")
+                .env_remove("ZDOTDIR")
+                .output()
+                .unwrap();
+            let raw = String::from_utf8_lossy(&out.stdout);
+            assert!(extract(&raw).is_some(), "{shell}: no PATH in {raw:?}");
+            assert_eq!(
+                extract_config_home(Some(&raw)),
+                LoginShellConfigHome::Unset,
+                "{shell}: {raw:?}"
+            );
+        }
     }
 
     #[test]
