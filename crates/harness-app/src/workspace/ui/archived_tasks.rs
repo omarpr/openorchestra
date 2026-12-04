@@ -1,17 +1,19 @@
-//! Archived tasks: the sidebar's **Archived tasks (N)** opens this list of
-//! the tasks that were archived (their branches and records kept), with a
-//! search box. Each row restores its task or deletes it for good.
+//! Archived: the sidebar's **Archived (N)** opens this list of the tasks
+//! and projects' plain worktrees that were archived (their branches and
+//! records kept), with a search box. Each row restores its task or worktree
+//! or deletes it for good.
 //!
-//! Whether a task can be restored is asked of git (`restore_block`), so it is
-//! checked off the UI thread when the list opens, and again after a restore
-//! fails or a task is deleted; render only reads the answers.
+//! Whether one can be restored is asked of git (`restore_block`,
+//! `worktree_restore_block`), so it is checked off the UI thread when the
+//! list opens, and again after a restore fails or one is deleted; render
+//! only reads the answers.
 
 use super::super::factory_board::{display_stamp, local_offset_secs};
 use super::super::lifecycle::EndKind;
 use super::super::*;
 use super::factory_view::now_secs;
 use gpui::{ElementId, SharedString};
-use worktrees::Task;
+use worktrees::{Task, WorktreeEntry};
 
 /// The open Archived tasks list.
 pub(crate) struct ArchivedTasksDialog {
@@ -39,9 +41,18 @@ pub(crate) fn restore_block_text(block: &worktrees::RestoreBlock) -> (String, Op
     }
 }
 
-/// One archived task as the list shows it.
+/// What an Archived row is: a task, or a project's plain worktree (no task).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum ArchivedKind {
+    Task,
+    Worktree,
+}
+
+/// One archived task or plain worktree as the list shows it.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct ArchivedRow {
+    pub(crate) kind: ArchivedKind,
+    /// The task's id, or the worktree's registry id.
     pub(crate) id: String,
     pub(crate) name: String,
     /// Its projects, comma-separated.
@@ -51,15 +62,27 @@ pub(crate) struct ArchivedRow {
     pub(crate) when: String,
 }
 
-/// The archived tasks in `tasks` whose name or project contains `query`
-/// (any case), most recently archived first.
-pub(crate) fn archived_rows(tasks: &[Task], query: &str) -> Vec<ArchivedRow> {
-    archived_rows_at(tasks, query, now_secs(), local_offset_secs())
+/// The archived plain worktrees in `entries`: archived, and no task's.
+pub(crate) fn archived_plain_worktrees(entries: &[WorktreeEntry]) -> impl Iterator<Item = &WorktreeEntry> {
+    entries.iter().filter(|e| e.archived && e.task_id.is_none())
+}
+
+/// The archived tasks in `tasks` and archived plain worktrees in `entries`
+/// whose name or project contains `query` (any case), most recently
+/// archived first.
+pub(crate) fn archived_rows(tasks: &[Task], entries: &[WorktreeEntry], query: &str) -> Vec<ArchivedRow> {
+    archived_rows_at(tasks, entries, query, now_secs(), local_offset_secs())
 }
 
 /// [`archived_rows`] at `now` (epoch seconds) in a zone `offset` seconds
 /// from UTC.
-fn archived_rows_at(tasks: &[Task], query: &str, now: u64, offset: i32) -> Vec<ArchivedRow> {
+fn archived_rows_at(
+    tasks: &[Task],
+    entries: &[WorktreeEntry],
+    query: &str,
+    now: u64,
+    offset: i32,
+) -> Vec<ArchivedRow> {
     let query = query.trim().to_lowercase();
     let mut found: Vec<(u64, ArchivedRow)> = tasks
         .iter()
@@ -72,6 +95,7 @@ fn archived_rows_at(tasks: &[Task], query: &str, now: u64, offset: i32) -> Vec<A
         .map(|t| {
             let stamp = t.archived_at.as_deref().unwrap_or(&t.created_at);
             let row = ArchivedRow {
+                kind: ArchivedKind::Task,
                 id: t.id.clone(),
                 name: t.name.clone(),
                 repos: t
@@ -86,6 +110,25 @@ fn archived_rows_at(tasks: &[Task], query: &str, now: u64, offset: i32) -> Vec<A
             (stamp.trim().parse().unwrap_or(0), row)
         })
         .collect();
+    // Nothing stamps when a worktree was archived: it goes by its creation.
+    found.extend(
+        archived_plain_worktrees(entries)
+            .filter(|e| {
+                query.is_empty()
+                    || e.name.to_lowercase().contains(&query)
+                    || e.repo.to_lowercase().contains(&query)
+            })
+            .map(|e| {
+                let row = ArchivedRow {
+                    kind: ArchivedKind::Worktree,
+                    id: e.id.clone(),
+                    name: e.name.clone(),
+                    repos: e.repo.clone(),
+                    when: display_stamp(&e.created_at, now, offset),
+                };
+                (e.created_at.trim().parse().unwrap_or(0), row)
+            }),
+    );
     found.sort_by_key(|(at, _)| std::cmp::Reverse(*at));
     found.into_iter().map(|(_, row)| row).collect()
 }
@@ -124,9 +167,10 @@ fn row_button(
 }
 
 impl HarnessWorkspace {
-    /// How many archived tasks the sidebar entry counts.
-    pub(crate) fn archived_task_count(&self) -> usize {
+    /// How many archived tasks and plain worktrees the sidebar entry counts.
+    pub(crate) fn archived_count(&self) -> usize {
         self.task_store.archived().count()
+            + archived_plain_worktrees(self.manager.registry.entries()).count()
     }
 
     /// Open the Archived tasks list, its search box focused, and check what
@@ -170,7 +214,8 @@ impl HarnessWorkspace {
         }
     }
 
-    /// Ask git, off the UI thread, why each archived task can't be restored;
+    /// Ask git, off the UI thread, why each archived task or plain worktree
+    /// can't be restored;
     /// the open list shows the answers. Reads only: the copies it checks are
     /// never saved.
     pub(crate) fn check_restore_blocks(&mut self, cx: &mut Context<Self>) {
@@ -180,19 +225,24 @@ impl HarnessWorkspace {
         dialog.check = dialog.check.wrapping_add(1);
         let check = dialog.check;
         let tasks: Vec<Task> = self.task_store.archived().cloned().collect();
+        let plain: Vec<WorktreeEntry> =
+            archived_plain_worktrees(self.manager.registry.entries()).cloned().collect();
         let registry = self.manager.registry.clone();
         let root = self.data_dir.join("worktrees");
         cx.spawn(async move |this, cx| {
             let blocks = cx
                 .background_spawn(async move {
                     let manager = Manager::new(registry, GitWorktrees::new(SystemRunner), root);
-                    tasks
-                        .iter()
-                        .map(|t| {
-                            let block = worktrees::restore_block(&manager, t).map(|b| restore_block_text(&b));
-                            (t.id.clone(), block)
-                        })
-                        .collect::<HashMap<_, _>>()
+                    let tasks = tasks.iter().map(|t| {
+                        let block = worktrees::restore_block(&manager, t).map(|b| restore_block_text(&b));
+                        (t.id.clone(), block)
+                    });
+                    let plain = plain.iter().map(|e| {
+                        let block =
+                            worktrees::worktree_restore_block(&manager, e).map(|b| restore_block_text(&b));
+                        (e.id.clone(), block)
+                    });
+                    tasks.chain(plain).collect::<HashMap<_, _>>()
                 })
                 .await;
             this.update(cx, |ws, cx| {
@@ -206,7 +256,7 @@ impl HarnessWorkspace {
         .detach();
     }
 
-    /// The Archived tasks dialog, when it is open.
+    /// The Archived dialog, when it is open.
     pub(crate) fn render_archived_tasks(
         &self,
         hx: &HarnessTheme,
@@ -214,7 +264,7 @@ impl HarnessWorkspace {
     ) -> Option<AnyElement> {
         let dialog = self.archived_tasks.as_ref()?;
         let query_text = dialog.query.read(cx).text(cx);
-        let rows = archived_rows(self.task_store.tasks(), &query_text);
+        let rows = archived_rows(self.task_store.tasks(), self.manager.registry.entries(), &query_text);
 
         let search = div()
             .key_context("HarnessInput")
@@ -238,9 +288,9 @@ impl HarnessWorkspace {
             .overflow_y_scroll();
         if rows.is_empty() {
             let empty = if query_text.trim().is_empty() {
-                "No archived tasks."
+                "Nothing archived."
             } else {
-                "No archived task matches."
+                "Nothing archived matches."
             };
             list = list.child(div().py_2().text_sm().text_color(hx.tx2).child(empty));
         }
@@ -257,6 +307,7 @@ impl HarnessWorkspace {
             let can_delete = !restoring && !self.ending.contains_key(&row.id);
             let restore_id = row.id.clone();
             let delete_id = row.id.clone();
+            let kind = row.kind;
             list = list.child(
                 div()
                     .flex()
@@ -314,8 +365,11 @@ impl HarnessWorkspace {
                             false,
                         )
                         .when(can_restore, |d| {
-                            d.on_click(cx.listener(move |ws, _, window, cx| {
-                                ws.restore_task_action(restore_id.clone(), window, cx)
+                            d.on_click(cx.listener(move |ws, _, window, cx| match kind {
+                                ArchivedKind::Task => ws.restore_task_action(restore_id.clone(), window, cx),
+                                ArchivedKind::Worktree => {
+                                    ws.restore_worktree_action(restore_id.clone(), window, cx)
+                                }
                             }))
                         }),
                     )
@@ -337,7 +391,7 @@ impl HarnessWorkspace {
         }
 
         let card = self
-            .dialog_card(hx, "Archived tasks", cx)
+            .dialog_card(hx, "Archived", cx)
             .w(px(560.0))
             .key_context("HarnessModal")
             .on_action(cx.listener(|ws, _: &menu::Cancel, window, cx| {
@@ -429,7 +483,7 @@ mod tests {
             // In 2001: after 1_7… as text, before it as a number.
             task("Ancient", &["app"], "900", Some("999999999")),
         ];
-        let rows = archived_rows_at(&tasks, "", now, 0);
+        let rows = archived_rows_at(&tasks, &[], "", now, 0);
         assert_eq!(ids(&rows), ["Fresh", "Legacy", "Old", "Ancient"], "live tasks are left out");
         assert_eq!(rows[0].when, "9:00am");
         assert_eq!(rows[1].repos, "Api, web");
@@ -437,10 +491,57 @@ mod tests {
         assert_eq!(rows[2].when, "Nov 14 2023, 10:13pm");
 
         // By name or by project, any case; surrounding spaces ignored.
-        assert_eq!(ids(&archived_rows_at(&tasks, "  oLD ", now, 0)), ["Old"]);
-        assert_eq!(ids(&archived_rows_at(&tasks, "API", now, 0)), ["Legacy"]);
-        assert_eq!(ids(&archived_rows_at(&tasks, "web", now, 0)), ["Fresh", "Legacy"]);
-        assert!(archived_rows_at(&tasks, "live", now, 0).is_empty());
-        assert!(archived_rows_at(&tasks, "nothing", now, 0).is_empty());
+        assert_eq!(ids(&archived_rows_at(&tasks, &[], "  oLD ", now, 0)), ["Old"]);
+        assert_eq!(ids(&archived_rows_at(&tasks, &[], "API", now, 0)), ["Legacy"]);
+        assert_eq!(ids(&archived_rows_at(&tasks, &[], "web", now, 0)), ["Fresh", "Legacy"]);
+        assert!(archived_rows_at(&tasks, &[], "live", now, 0).is_empty());
+        assert!(archived_rows_at(&tasks, &[], "nothing", now, 0).is_empty());
+    }
+
+    fn entry(id: &str, name: &str, created: &str, archived: bool, task_id: Option<&str>) -> WorktreeEntry {
+        let (repo, slug) = id.split_once('/').unwrap();
+        WorktreeEntry {
+            id: id.into(),
+            repo: repo.into(),
+            repo_root: PathBuf::from(format!("/r/{repo}")),
+            branch: format!("feat/{slug}"),
+            avatar: worktrees::Avatar::from_slug(slug),
+            name: name.into(),
+            task_slug: slug.into(),
+            path: PathBuf::from(format!("/wt/{id}")),
+            session_file: None,
+            pr_number: None,
+            created_at: created.into(),
+            archived,
+            agent_kind: AgentKind::default(),
+            task_id: task_id.map(Into::into),
+        }
+    }
+
+    /// Archived plain worktrees are listed with the tasks, by when they were
+    /// created (nothing stamps a worktree's archiving), and found by name
+    /// or project. Live ones and a task's members are not rows.
+    #[test]
+    fn archived_plain_worktrees_are_listed_with_the_tasks() {
+        let now = 1_764_151_200;
+        let tasks = vec![
+            task("Old", &["app"], "1764140000", Some("1700000000")),
+            task("Fresh", &["web"], "900", Some("1764147600")),
+        ];
+        let entries = vec![
+            entry("app/spike", "Login spike", "1764000000", true, None),
+            entry("api/live", "Live", "1764150000", false, None),
+            entry("app/old-app-feat-old", "Old", "1764140000", true, Some("Old")),
+        ];
+        let rows = archived_rows_at(&tasks, &entries, "", now, 0);
+        assert_eq!(ids(&rows), ["Fresh", "app/spike", "Old"]);
+        let spike = &rows[1];
+        assert_eq!(spike.kind, ArchivedKind::Worktree);
+        assert_eq!(spike.name, "Login spike");
+        assert_eq!(spike.repos, "app");
+        assert_eq!(rows[0].kind, ArchivedKind::Task);
+        assert_eq!(ids(&archived_rows_at(&tasks, &entries, "LOGIN", now, 0)), ["app/spike"]);
+        assert_eq!(ids(&archived_rows_at(&tasks, &entries, "app", now, 0)), ["app/spike", "Old"]);
+        assert_eq!(archived_plain_worktrees(&entries).count(), 1);
     }
 }

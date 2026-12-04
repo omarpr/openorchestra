@@ -24,7 +24,6 @@ impl HarnessWorkspace {
         // Off the UI thread: it reads and writes in other tools' folders.
         crate::oo_skill::sync_in_background(prefs.teach_oo);
         crate::browser_pane::set_inspector_placement(prefs.inspector_placement);
-        let reg_path = data_dir.join("registry.json");
         let panes_path = data_dir.join("panes.json");
         let mut panes_state = crate::panes_state::load(&panes_path);
         let has_tmux = crate::tmux::has_tmux();
@@ -38,20 +37,7 @@ impl HarnessWorkspace {
             save_repos(&repos_path, &repo_roots);
         }
 
-        let mut registry = Registry::load(&reg_path).unwrap_or_else(|e| {
-            log::warn!("registry load failed ({e}); starting empty");
-            Registry::new_at(&reg_path)
-        });
-        let tasks_path = data_dir.join("tasks.json");
-        let mut task_store = TaskStore::load(&tasks_path).unwrap_or_else(|e| {
-            log::warn!("tasks load failed ({e}); starting empty");
-            TaskStore::new_at(&tasks_path)
-        });
-        match migrate_worktrees_to_tasks(&mut registry, &mut task_store) {
-            Ok(n) if n > 0 => log::info!("migrated {n} worktrees to single-member tasks"),
-            Ok(_) => {}
-            Err(e) => log::warn!("worktree→task migration failed: {e}"),
-        }
+        let (registry, task_store) = load_records(&data_dir);
         {
             let homes: Vec<(String, String)> = task_store
                 .active()
@@ -998,5 +984,64 @@ impl HarnessWorkspace {
         .detach();
 
         this
+    }
+}
+
+/// The worktree registry and task store under `data_dir`, each empty when it
+/// can't be read.
+///
+/// Read as saved. Launches used to turn every worktree no task owns into a
+/// one-project task (`worktrees::migrate_worktrees_to_tasks`, for registries
+/// from before tasks); now such a worktree is a project's plain worktree (a
+/// PROJECTS row's `+`) and stays one, listed under its project.
+fn load_records(data_dir: &Path) -> (Registry, TaskStore) {
+    let reg_path = data_dir.join("registry.json");
+    let registry = Registry::load(&reg_path).unwrap_or_else(|e| {
+        log::warn!("registry load failed ({e}); starting empty");
+        Registry::new_at(&reg_path)
+    });
+    let tasks_path = data_dir.join("tasks.json");
+    let task_store = TaskStore::load(&tasks_path).unwrap_or_else(|e| {
+        log::warn!("tasks load failed ({e}); starting empty");
+        TaskStore::new_at(&tasks_path)
+    });
+    (registry, task_store)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use worktrees::{Avatar, WorktreeEntry};
+
+    /// A project's plain worktree is still one after a relaunch: not turned
+    /// into a one-project task under TASKS.
+    #[test]
+    fn a_plain_worktree_stays_task_less_across_launches() {
+        let tmp = tempfile::tempdir().unwrap();
+        let mut registry = Registry::new_at(tmp.path().join("registry.json"));
+        registry
+            .add(WorktreeEntry {
+                id: "app/x".into(),
+                repo: "app".into(),
+                repo_root: tmp.path().join("app"),
+                branch: "feat/x".into(),
+                avatar: Avatar::from_slug("x"),
+                name: "x".into(),
+                task_slug: "x".into(),
+                path: tmp.path().join("wt/app/x"),
+                session_file: None,
+                pr_number: None,
+                created_at: "100".into(),
+                archived: false,
+                agent_kind: AgentKind::default(),
+                task_id: None,
+            })
+            .unwrap();
+        registry.save().unwrap();
+
+        let (registry, task_store) = load_records(tmp.path());
+        assert_eq!(registry.get("app/x").unwrap().task_id, None);
+        assert!(task_store.tasks().is_empty());
+        assert!(!tmp.path().join("tasks.json").exists());
     }
 }

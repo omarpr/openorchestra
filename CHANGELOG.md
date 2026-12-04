@@ -18,7 +18,7 @@ Unreleased is empty.
 - New Task picks GitHub issues as well as Linear tickets: one box searches both (#123 or 123 finds an issue by number), and a picked issue names the task, fills the brief and is attached for every agent. GitHub goes through gh, so there's nothing new to sign in to. The factory comments its PR on the issue, and the PR closes it when merged.
 - A task's pull request is watched: new review comments (from anyone but you, bots included), failing CI and merge conflicts show on the task's row and as a notification, and **Send to agent** hands them to the task's agent. Nothing is typed into a terminal unless you press it. The first time a pull request is watched, the comments already on it show once, as unread.
 - Merge a task's pull request from its row menu: the dialog offers the repository's allowed merge methods, squash first, and once the pull request is merged offers to archive the task. In a repository with a merge queue it says the pull request was added to the queue.
-- Archived tasks can be restored: Archived tasks in the sidebar lists them, and Restore brings a task's worktrees back from their kept branches at the same folders (from GitHub if a branch is gone locally), so agents can pick up their earlier conversations. Delete… removes one for good.
+- Archived tasks can be restored: Archived in the sidebar lists them, and Restore brings a task's worktrees back from their kept branches at the same folders (from GitHub if a branch is gone locally), so agents can pick up their earlier conversations. Delete… removes one for good.
 - Agents can work together: an `oo` command in every task agent lists agents, asks one and gets its reply, and asks you to let a helper agent join any task as a new tab. A short `openorchestra-oo` skill installed for Claude Code, Codex, Antigravity and agents that read `~/.agents/skills` teaches them to use it; Settings → Agents → Teach agents the oo command turns it off and removes it.
 
 ### Changed
@@ -28,6 +28,7 @@ Unreleased is empty.
 ### Fixed
 
 - Settings → Agents shows Google Antigravity's full name, off switches are visible in dark themes, and a custom agent's status options fold under one line.
+- A project's `+` makes a plain worktree again, listed under that project, instead of a one-project task under Tasks, and it stays there after a restart. An archived one is listed in Archived (the sidebar entry is now just **Archived**) to restore or delete, and a new worktree can't take its name meanwhile.
 
 ### Security
 

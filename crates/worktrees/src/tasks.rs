@@ -507,28 +507,36 @@ pub fn restore_task<R: CommandRunner>(
     Ok(())
 }
 
+/// Why archived worktree `entry` (a task's member, or a plain worktree no
+/// task owns) can't be restored, as [`restore_block`] checks each member:
+/// `None` when it can, or when it isn't archived.
+pub fn worktree_restore_block<R: CommandRunner>(
+    manager: &Manager<R>,
+    entry: &WorktreeEntry,
+) -> Option<RestoreBlock> {
+    if !entry.archived {
+        return None;
+    }
+    if entry.path.exists() {
+        return Some(RestoreBlock::PathExists(entry.path.clone()));
+    }
+    let git = manager.git();
+    let remote = format!("refs/remotes/origin/{}", entry.branch);
+    if !git.local_branch_exists(&entry.repo_root, &entry.branch)
+        && !git.ref_exists(&entry.repo_root, &remote)
+    {
+        return Some(RestoreBlock::BranchGone(entry.branch.clone()));
+    }
+    None
+}
+
 /// The first reason restoring `task` would refuse, found without touching
 /// anything (no fetch: origin is only known through its local remote refs).
 pub fn restore_block<R: CommandRunner>(manager: &Manager<R>, task: &Task) -> Option<RestoreBlock> {
-    for m in &task.members {
-        let Some(entry) = manager.registry.get(&m.worktree_id) else {
-            continue;
-        };
-        if !entry.archived {
-            continue;
-        }
-        if entry.path.exists() {
-            return Some(RestoreBlock::PathExists(entry.path.clone()));
-        }
-        let git = manager.git();
-        let remote = format!("refs/remotes/origin/{}", entry.branch);
-        if !git.local_branch_exists(&entry.repo_root, &entry.branch)
-            && !git.ref_exists(&entry.repo_root, &remote)
-        {
-            return Some(RestoreBlock::BranchGone(entry.branch.clone()));
-        }
-    }
-    None
+    task.members.iter().find_map(|m| {
+        let entry = manager.registry.get(&m.worktree_id)?;
+        worktree_restore_block(manager, entry)
+    })
 }
 
 /// Delete every member worktree and remove the task.

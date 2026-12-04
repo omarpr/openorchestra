@@ -291,8 +291,8 @@ impl HarnessWorkspace {
         } else {
             card
                     // The ticket first: picking one names the task and fills
-                    // the brief.
-                    .children(self.render_new_task_ticket(hx, cx))
+                    // the brief. A project's plain worktree has neither.
+                    .when(!is_worktree, |d| d.children(self.render_new_task_ticket(hx, cx)))
                     .child(
                         div()
                             .flex()
@@ -312,24 +312,18 @@ impl HarnessWorkspace {
                                 )
                             }),
                     )
-                    .child(
+                    // The brief and its images are a task's: a project's plain
+                    // worktree takes a name and branch only.
+                    .when(!is_worktree, |d| d.child(
                         div()
                             .flex()
                             .flex_col()
                             .gap_1()
                             // A factory run needs its request in the brief.
                             .child(field_label_info(
-                                if is_worktree && !(factory_offered && factory_on) {
-                                    "Brief (optional)"
-                                } else {
-                                    "Brief"
-                                },
+                                "Brief",
                                 "new-task-brief-info",
-                                if is_worktree {
-                                    "Given to the agent as its starting prompt. Drop or paste images to add them."
-                                } else {
-                                    "Shared with every agent as the starting prompt. Drop or paste images to add them."
-                                },
+                                "Shared with every agent as the starting prompt. Drop or paste images to add them.",
                                 hx,
                             ))
                             .child(
@@ -370,7 +364,7 @@ impl HarnessWorkspace {
                                         .child(error),
                                 )
                             }),
-                    )
+                    ))
                     .child(
                         div()
                             .flex()
@@ -379,7 +373,11 @@ impl HarnessWorkspace {
                             .child(field_label_info(
                                 "Branch",
                                 "new-task-branch-info",
-                                "Leave it empty to use the name shown in the box, made from the task's name.",
+                                if is_worktree {
+                                    "Leave it empty to use the name shown in the box, made from the worktree's name."
+                                } else {
+                                    "Leave it empty to use the name shown in the box, made from the task's name."
+                                },
                                 hx,
                             ))
                             .child(dialog_input(task_input("Branch", &dialog.branch, false, None, hx, cx))),
@@ -516,7 +514,7 @@ impl HarnessWorkspace {
             .cursor_default()
             .hover(|d| d.bg(hx.surface).text_color(hx.tx0))
             .tooltip(tip(if is_worktree {
-                "Creates a git worktree of this project on its own branch, with an agent and the project's setup scripts. It is listed under the project and under TASKS."
+                "Creates a git worktree of this project on its own branch and runs the project's setup scripts. It is listed under the project, not under TASKS."
             } else {
                 "Name labels the effort. Brief is the starting prompt injected into agents. Multi-project tasks get a coordinator agent that delegates to each project's agent over A2A — project AGENTS.md is never overwritten."
             }))

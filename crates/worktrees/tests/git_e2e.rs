@@ -7,7 +7,7 @@ use std::path::Path;
 use std::process::Command;
 
 use worktrees::{
-    archive_task, create_task, restore_block, restore_task, RestoreBlock, read_task_brief, write_task_brief, Change, CreateRequest, CreateTaskMember,
+    archive_task, create_task, restore_block, restore_task, worktree_restore_block, RestoreBlock, read_task_brief, write_task_brief, Change, CreateRequest, CreateTaskMember,
     CreateTaskRequest, GitError, GitWorktrees, Manager, RebaseOutcome, Registry, SystemRunner,
     TaskStore,
 };
@@ -1857,4 +1857,52 @@ fn a_reachable_origin_without_the_branch_is_a_gone_branch() {
 
     let err = restore_task(&mut manager, &mut store, &id).unwrap_err();
     assert_eq!(err.to_string(), "Its branch feat/settings is gone");
+}
+
+/// A plain worktree (no task), archived: the same restore checks as a task's
+/// member, then `Manager::restore` brings it back.
+#[test]
+fn an_archived_plain_worktree_has_the_same_restore_checks() {
+    let tmp = tempfile::tempdir().unwrap();
+    let repo = tmp.path().join("app");
+    init_repo(&repo);
+    let mut manager = Manager::new(
+        Registry::new_at(tmp.path().join("registry.json")),
+        GitWorktrees::new(SystemRunner),
+        tmp.path().join("worktrees"),
+    );
+    let id = manager
+        .create(CreateRequest {
+            repo: "app".into(),
+            repo_root: repo.clone(),
+            task_slug: "x".into(),
+            branch: "feat/x".into(),
+            base_ref: Some("main".into()),
+            created_at: "100".into(),
+            agent_kind: Default::default(),
+        })
+        .unwrap();
+    let entry = |m: &Manager<SystemRunner>| m.registry.get(&id).unwrap().clone();
+    assert_eq!(worktree_restore_block(&manager, &entry(&manager)), None, "active: nothing to restore");
+    manager.archive(&id).unwrap();
+    assert_eq!(worktree_restore_block(&manager, &entry(&manager)), None);
+
+    let path = entry(&manager).path;
+    fs::create_dir_all(&path).unwrap();
+    assert_eq!(
+        worktree_restore_block(&manager, &entry(&manager)),
+        Some(RestoreBlock::PathExists(path.clone()))
+    );
+    fs::remove_dir(&path).unwrap();
+
+    git(&repo, &["branch", "-m", "feat/x", "feat/y"]);
+    assert_eq!(
+        worktree_restore_block(&manager, &entry(&manager)),
+        Some(RestoreBlock::BranchGone("feat/x".into()))
+    );
+    git(&repo, &["branch", "-m", "feat/y", "feat/x"]);
+
+    manager.restore(&id).unwrap();
+    assert!(path.join("README.md").exists());
+    assert!(!entry(&manager).archived);
 }

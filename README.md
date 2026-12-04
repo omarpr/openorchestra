@@ -90,7 +90,7 @@ worktrees and agents.
   Multi-repository tasks can run a specialist in each repo and a coordinator
   that hands each repo its part with `oo`. Setup and teardown hooks can prepare
   or clean up worktrees. Archived tasks keep their branches and can be
-  restored from Archived tasks in the sidebar.
+  restored from Archived in the sidebar.
 - **Agents work together.** Every task agent you open gets an `oo` command: it
   lists the task's agents, asks one a question and gets the answer typed into
   its terminal, and can ask you to let a helper agent join any task. A helper

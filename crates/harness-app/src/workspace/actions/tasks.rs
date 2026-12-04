@@ -129,9 +129,11 @@ impl HarnessWorkspace {
         }
     }
 
-    /// Open the new-task dialog with only `repo` included and as home — the
-    /// PROJECTS row's `+`. A one-member task is how a plain worktree is made:
-    /// same branch, agent and setup-hook path as any task.
+    /// Open the dialog as a "New worktree" form for `repo` — the PROJECTS
+    /// row's `+`. It makes a plain worktree of that project, no task
+    /// ([`Self::create_plain_worktree_named`]), so it is listed under the
+    /// project; the form asks only for a name and a branch (no brief,
+    /// ticket or factory run: those are a task's).
     pub(crate) fn open_new_task_for_repo(
         &mut self,
         repo: &str,
@@ -147,13 +149,9 @@ impl HarnessWorkspace {
             dialog.name.update(cx, |e, cx| {
                 e.set_placeholder_text("worktree name…", window, cx)
             });
-            dialog.brief.update(cx, |e, cx| {
-                e.set_placeholder_text("What should the agent work on?", window, cx)
-            });
+            // The ticket field open_new_task may have focused is hidden here.
+            window.focus(&dialog.name.focus_handle(cx), cx);
         }
-        // open_new_task searched before the worktree's project was set; this
-        // search supersedes it.
-        self.github_search(cx);
     }
 
     /// Open the centered new-task dialog (TASKS `+`).
@@ -291,20 +289,19 @@ impl HarnessWorkspace {
     }
 
     /// Whether the open New Task dialog offers "Run as factory": exactly one
-    /// project (the worktree form's, or one ticked in the picker) and a
-    /// default agent the factory can drive — the kind `create_named` uses.
+    /// project ticked in the picker and a default agent the factory can
+    /// drive — the kind `create_named` uses. Never on a project's plain
+    /// worktree form: a factory run is a task's.
     pub(crate) fn new_task_factory_offered(&self) -> bool {
         let Some(dialog) = self.new_task.as_ref() else {
             return false;
         };
-        let projects = if dialog.worktree_for.is_some() {
-            1
-        } else {
-            self.new_task_repos.len()
-        };
+        if dialog.worktree_for.is_some() {
+            return false;
+        }
         let kind = default_enabled_agent(&self.prefs);
         let overridden = kind.as_ref().is_some_and(|k| self.has_command_override(k));
-        crate::workspace::factory::factory_offered(projects, kind.as_ref(), overridden)
+        crate::workspace::factory::factory_offered(self.new_task_repos.len(), kind.as_ref(), overridden)
     }
 
     /// Tick or untick "Run as factory".
@@ -531,38 +528,37 @@ impl HarnessWorkspace {
                 Some(t.to_string())
             }
         };
-        let mut images: Vec<worktrees::Attachment> = std::mem::take(&mut dialog.brief_images)
-            .into_iter()
-            .map(|image| image.attachment)
-            .collect();
+        // A project's plain worktree takes only its name and branch: a brief,
+        // images, ticket or factory run left from a hidden field is dropped.
+        let TaskExtras {
+            brief,
+            mut images,
+            picked,
+            factory,
+        } = submitted_extras(
+            worktree_for.is_some(),
+            TaskExtras {
+                brief,
+                images: std::mem::take(&mut dialog.brief_images)
+                    .into_iter()
+                    .map(|image| image.attachment)
+                    .collect(),
+                picked: dialog.picked.take().map(|p| p.ticket),
+                factory,
+            },
+        );
         // A picked ticket's or issue's text goes with the task like an image.
-        let picked = dialog.picked.take().map(|p| p.ticket);
         if let Some(p) = &picked {
             images.push(p.attachment());
         }
         self.new_task = None;
         self.github.reset();
-        let task_id = match worktree_for {
-            // A project's worktree is exactly that one project. Swapped in for
-            // the create only, so the TASKS dialog's own project selection is
-            // still there the next time it opens.
-            Some(repo) => {
-                let saved = (
-                    std::mem::replace(&mut self.new_task_repos, vec![repo.clone()]),
-                    std::mem::replace(&mut self.new_task_home, repo.clone()),
-                    std::mem::replace(&mut self.new_target_repo, repo),
-                );
-                let task_id =
-                    self.create_named(&name, &brief, &images, branch.as_deref(), window, cx);
-                (
-                    self.new_task_repos,
-                    self.new_task_home,
-                    self.new_target_repo,
-                ) = saved;
-                task_id
-            }
-            None => self.create_named(&name, &brief, &images, branch.as_deref(), window, cx),
-        };
+        // A PROJECTS row's `+`: a plain worktree of that project, no task.
+        if let Some(repo) = worktree_for {
+            self.create_plain_worktree_named(&repo, &name, branch.as_deref(), window, cx);
+            return;
+        }
+        let task_id = self.create_named(&name, &brief, &images, branch.as_deref(), window, cx);
         // Armed only now, after creation opened the task: a multi-project
         // task's coordinator gets it when Start agents settles which agent
         // it runs, and a single project's first agent tab starts on it. A
@@ -619,6 +615,52 @@ impl HarnessWorkspace {
         if let Some(note) = ticket_lost {
             self.set_error_note(note);
             cx.notify();
+        }
+    }
+
+    /// Create a plain worktree of project `repo` (a PROJECTS row's `+`): no
+    /// task, so it is listed under the project, not TASKS. Named, branched
+    /// and based as `create_named` would a one-project task's member, with
+    /// the same default agent; then selected (its pane opens as any
+    /// worktree's does) and its setup hooks run in the shell. Returns the
+    /// worktree's id, or `None` when nothing was created.
+    pub(crate) fn create_plain_worktree_named(
+        &mut self,
+        repo: &str,
+        name: &str,
+        branch: Option<&str>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Option<String> {
+        let Some(project) = self.data.repos.iter().find(|r| r.name == repo) else {
+            self.set_error_note(format!("create failed: project {repo} is gone"));
+            cx.notify();
+            return None;
+        };
+        // Prefer an enabled local agent; never invent OpenCode when it's off.
+        let agent_kind = default_enabled_agent(&self.prefs).unwrap_or(AgentKind::OpenCode);
+        let req = plain_worktree_request(
+            &project.name,
+            &project.repo_root,
+            &project.compare_ref,
+            name,
+            branch,
+            now_stamp(),
+            agent_kind,
+        );
+        match create_plain_worktree(&mut self.manager, req, name) {
+            Ok(id) => {
+                self.set_note(format!("created worktree {name}"));
+                self.refresh(window, cx);
+                self.select(Selection::Worktree(id.clone()), window, cx);
+                self.run_visible_setup_hooks(window, cx);
+                Some(id)
+            }
+            Err(note) => {
+                self.set_error_note(note);
+                cx.notify();
+                None
+            }
         }
     }
 
@@ -752,62 +794,106 @@ impl HarnessWorkspace {
         }
     }
 
-    /// Run task + per-member setup hooks in the visible shell tab.
+    /// Run the selection's setup hooks in the visible shell tab: a task's own
+    /// setup and each member's project scripts, or, for a project's plain
+    /// worktree (no task), that project's scripts.
     ///
     /// Waits for the tmux session (the shell tab is created async by select)
     /// then sends each command so stdout/stderr appear in the terminal. Without
     /// tmux, falls back to a silent runner and surfaces the result in the note.
     pub(crate) fn run_visible_setup_hooks(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let Some(r) = self.resolve() else { return };
-        let Some(task_id) = r.task_id.clone() else {
-            return;
-        };
-        let Some(task) = self.task_store.get(&task_id).cloned() else {
-            return;
+        let mut untrusted: Vec<super::HookApproval> = Vec::new();
+        // The task's folder (its setup script's cwd) and own hooks, the
+        // runner file, and each worktree's repo with its hook env.
+        let (task_dir, task_hooks, member_paths, runner_path, targets) = match r.task_id.clone() {
+            Some(task_id) => {
+                let Some(task) = self.task_store.get(&task_id).cloned() else {
+                    return;
+                };
+                let task_hooks = match TaskHooks::load_trusted(&self.data_dir, &task.slug) {
+                    Ok(hooks) => hooks,
+                    Err(worktrees::HooksError::Untrusted { repo_root, scripts, key, print }) => {
+                        untrusted.push(super::HookApproval {
+                            name: format!("task {}", task.slug),
+                            root: repo_root,
+                            scripts,
+                            key,
+                            print,
+                        });
+                        TaskHooks::default()
+                    }
+                    Err(e) => {
+                        self.set_error_note(format!("task hooks: {e}"));
+                        cx.notify();
+                        return;
+                    }
+                };
+                let targets: Vec<(String, HookEnv)> = task
+                    .members
+                    .iter()
+                    .filter_map(|m| {
+                        let entry = self.manager.registry.get(&m.worktree_id)?;
+                        Some((
+                            m.repo.clone(),
+                            HookEnv {
+                                repo_root: entry.repo_root.clone(),
+                                worktree: m.path.clone(),
+                                branch: m.branch.clone(),
+                                task_slug: task.slug.clone(),
+                                task_id: Some(task_id.clone()),
+                                home_worktree: task.home_path().map(|p| p.to_path_buf()),
+                            },
+                        ))
+                    })
+                    .collect();
+                let task_dir = self.data_dir.join("tasks").join(&task.slug);
+                let runner_path = task_dir.join(".setup-run.sh");
+                (Some(task_dir), task_hooks, task.member_paths(), runner_path, targets)
+            }
+            // A project's plain worktree: no task hooks, no task folder. Its
+            // env is the one its teardown gets (lifecycle's task-less plan).
+            None => {
+                let Selection::Worktree(id) = &self.selection else {
+                    return;
+                };
+                let Some(entry) = self
+                    .manager
+                    .registry
+                    .get(id)
+                    .filter(|e| e.task_id.is_none() && r.key == *id)
+                else {
+                    return;
+                };
+                let env = HookEnv {
+                    repo_root: entry.repo_root.clone(),
+                    worktree: entry.path.clone(),
+                    branch: entry.branch.clone(),
+                    task_slug: entry.task_slug.clone(),
+                    task_id: None,
+                    home_worktree: None,
+                };
+                // Outside the worktree (it would dirty git) and outside
+                // `tasks/` (it is no task's).
+                let runner_path = self
+                    .data_dir
+                    .join("worktree-setup")
+                    .join(format!("{}.sh", id.replace('/', "--")));
+                (None, TaskHooks::default(), Vec::new(), runner_path, vec![(entry.repo.clone(), env)])
+            }
         };
 
-        let member_paths = task.member_paths();
         let mut members: Vec<(HookEnv, Vec<PathBuf>)> = Vec::new();
-        let mut untrusted: Vec<super::HookApproval> = Vec::new();
-        let task_hooks = match TaskHooks::load_trusted(&self.data_dir, &task.slug) {
-            Ok(hooks) => hooks,
-            Err(worktrees::HooksError::Untrusted { repo_root, scripts, key, print }) => {
-                untrusted.push(super::HookApproval {
-                    name: format!("task {}", task.slug),
-                    root: repo_root,
-                    scripts,
-                    key,
-                    print,
-                });
-                TaskHooks::default()
-            }
-            Err(e) => {
-                self.set_error_note(format!("task hooks: {e}"));
-                cx.notify();
-                return;
-            }
-        };
-        for m in &task.members {
-            let Some(entry) = self.manager.registry.get(&m.worktree_id) else {
-                continue;
-            };
-            let env = HookEnv {
-                repo_root: entry.repo_root.clone(),
-                worktree: m.path.clone(),
-                branch: m.branch.clone(),
-                task_slug: task.slug.clone(),
-                task_id: Some(task_id.clone()),
-                home_worktree: task.home_path().map(|p| p.to_path_buf()),
-            };
-            match HooksConfig::load_trusted(&entry.repo_root, &self.data_dir, &m.repo) {
+        for (repo, env) in &targets {
+            match HooksConfig::load_trusted(&env.repo_root, &self.data_dir, repo) {
                 Ok(hooks) => {
                     if !hooks.setup.is_empty() {
-                        members.push((env, hooks.setup));
+                        members.push((env.clone(), hooks.setup));
                     }
                 }
                 Err(worktrees::HooksError::Untrusted { repo_root, scripts, key, print }) => {
                     untrusted.push(super::HookApproval {
-                        name: m.repo.clone(),
+                        name: repo.clone(),
                         root: repo_root,
                         scripts,
                         key,
@@ -815,7 +901,7 @@ impl HarnessWorkspace {
                     });
                 }
                 Err(e) => {
-                    self.set_error_note(format!("hooks load {}: {e}", m.repo));
+                    self.set_error_note(format!("hooks load {repo}: {e}"));
                     cx.notify();
                 }
             }
@@ -879,30 +965,19 @@ impl HarnessWorkspace {
         if !self.has_tmux {
             // No visible session to drive — run once and report.
             let mut errors = Vec::new();
-            let task_dir = self.data_dir.join("tasks").join(&task.slug);
-            let _ = std::fs::create_dir_all(&task_dir);
-            if let Err(e) =
-                task_hooks.run_setup(self.manager.git().runner(), &task_dir, &member_paths)
-            {
-                errors.push(format!("task setup: {e}"));
-            }
-            for m in &task.members {
-                let Some(entry) = self.manager.registry.get(&m.worktree_id) else {
-                    continue;
-                };
-                let env = HookEnv {
-                    repo_root: entry.repo_root.clone(),
-                    worktree: m.path.clone(),
-                    branch: m.branch.clone(),
-                    task_slug: task.slug.clone(),
-                    task_id: Some(task_id.clone()),
-                    home_worktree: task.home_path().map(|p| p.to_path_buf()),
-                };
-                if let Ok(hooks) =
-                    HooksConfig::load_trusted(&entry.repo_root, &self.data_dir, &m.repo)
-                    && let Err(e) = hooks.run_setup(self.manager.git().runner(), &env)
+            if let Some(task_dir) = &task_dir {
+                let _ = std::fs::create_dir_all(task_dir);
+                if let Err(e) =
+                    task_hooks.run_setup(self.manager.git().runner(), task_dir, &member_paths)
                 {
-                    errors.push(format!("setup {}: {e}", m.repo));
+                    errors.push(format!("task setup: {e}"));
+                }
+            }
+            for (repo, env) in &targets {
+                if let Ok(hooks) = HooksConfig::load_trusted(&env.repo_root, &self.data_dir, repo)
+                    && let Err(e) = hooks.run_setup(self.manager.git().runner(), env)
+                {
+                    errors.push(format!("setup {repo}: {e}"));
                 }
             }
             let failed = !errors.is_empty();
@@ -914,11 +989,6 @@ impl HarnessWorkspace {
             return;
         }
 
-        let runner_path = self
-            .data_dir
-            .join("tasks")
-            .join(&task.slug)
-            .join(".setup-run.sh");
         if let Err(e) = write_visible_setup_runner(
             &runner_path,
             task_hooks.setup.as_deref(),
@@ -992,6 +1062,79 @@ impl HarnessWorkspace {
             });
         })
         .detach();
+    }
+
+    /// Archived's Restore for a project's plain worktree: bring `id` back
+    /// from its kept branch at its old folder, off the UI thread, then pick
+    /// it up as a new one is: selected, its setup run in the shell.
+    pub(crate) fn restore_worktree_action(
+        &mut self,
+        id: String,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let asking = self.end_confirm.as_ref().is_some_and(|c| c.plan.id == id);
+        if self.restoring_task.is_some() || self.ending.contains_key(&id) || asking {
+            return;
+        }
+        let Some(entry) = self
+            .manager
+            .registry
+            .get(&id)
+            .filter(|e| e.archived && e.task_id.is_none())
+            .cloned()
+        else {
+            return;
+        };
+        let root = self.data_dir.join("worktrees");
+        self.restoring_task = Some(id.clone());
+        self.set_note(format!("restoring ‘{}’…", entry.name));
+        cx.notify();
+        cx.spawn_in(window, async move |view, cx| {
+            let outcome = cx
+                .background_spawn(async move { restore_worktree_in_scratch(entry, root) })
+                .await;
+            let _ = view.update_in(cx, |ws, window, cx| {
+                ws.finish_worktree_restore(id, outcome, window, cx)
+            });
+        })
+        .detach();
+    }
+
+    fn finish_worktree_restore(
+        &mut self,
+        id: String,
+        outcome: Result<(), String>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.restoring_task = None;
+        let name = self
+            .manager
+            .registry
+            .get(&id)
+            .map(|e| e.name.clone())
+            .unwrap_or_else(|| id.clone());
+        let marked = outcome.and_then(|()| {
+            self.manager
+                .registry
+                .mark_active(&id)
+                .map_err(|e| e.to_string())
+        });
+        if let Err(e) = marked {
+            self.set_error_note(format!("restore ‘{name}’ failed: {e}"));
+            self.check_restore_blocks(cx);
+            cx.notify();
+            return;
+        }
+        match self.manager.registry.save() {
+            Ok(()) => self.set_note(format!("restored ‘{name}’")),
+            Err(e) => self.set_error_note(format!("restored ‘{name}’, but couldn't save: {e}")),
+        }
+        self.archived_tasks = None;
+        self.refresh(window, cx);
+        self.select(Selection::Worktree(id), window, cx);
+        self.run_visible_setup_hooks(window, cx);
     }
 
     fn finish_restore(
@@ -1079,6 +1222,22 @@ fn restore_in_scratch(
     worktrees::restore_task(&mut manager, &mut store, &task_id).map_err(|e| e.to_string())
 }
 
+/// Restore archived plain worktree `entry` through `Manager::restore`, on a
+/// copy of its record in a throwaway folder, as [`restore_in_scratch`] does a
+/// task's: the git work is real, the save is not. Blocking: run off-thread.
+fn restore_worktree_in_scratch(
+    entry: worktrees::WorktreeEntry,
+    worktrees_root: PathBuf,
+) -> Result<(), String> {
+    let scratch = tempfile::tempdir().map_err(|e| e.to_string())?;
+    let id = entry.id.clone();
+    let mut registry = Registry::new_at(scratch.path().join("worktrees.json"));
+    registry.add(entry).map_err(|e| e.to_string())?;
+    let runner = crate::workspace::factory::DeadlineRunner::restore();
+    let mut manager = Manager::new(registry, GitWorktrees::new(runner), worktrees_root);
+    manager.restore(&id).map_err(|e| e.to_string())
+}
+
 /// Record a restored task as active in memory: its archived members, and
 /// the task, no longer stamped archived. The caller saves both.
 fn mark_task_active(
@@ -1097,6 +1256,284 @@ fn mark_task_active(
     }
     store.mark_active(task_id).map_err(|e| e.to_string())?;
     store.set_archived_at(task_id, None).map_err(|e| e.to_string())
+}
+
+/// What a submitted New Task form carries besides its name and branch: the
+/// brief, its images, a picked ticket or issue, and "Run as factory".
+#[derive(Debug)]
+pub(crate) struct TaskExtras<T> {
+    pub(crate) brief: String,
+    pub(crate) images: Vec<worktrees::Attachment>,
+    pub(crate) picked: Option<T>,
+    pub(crate) factory: bool,
+}
+
+/// The extras a submit acts on. A task keeps them all. A project's plain
+/// worktree (the form opened from a PROJECTS row's `+`) keeps none: its form
+/// shows only the name and branch, so nothing typed, dropped or picked while
+/// those fields were hidden rides along.
+pub(crate) fn submitted_extras<T>(worktree_mode: bool, extras: TaskExtras<T>) -> TaskExtras<T> {
+    if worktree_mode {
+        TaskExtras {
+            brief: String::new(),
+            images: Vec::new(),
+            picked: None,
+            factory: false,
+        }
+    } else {
+        extras
+    }
+}
+
+/// The [`worktrees::CreateRequest`] for a project's plain worktree named
+/// `name`: the slug, default branch (`feat/{slug}`) and base ref
+/// `create_named` gives a one-project task's member.
+pub(crate) fn plain_worktree_request(
+    repo: &str,
+    repo_root: &Path,
+    compare_ref: &str,
+    name: &str,
+    branch: Option<&str>,
+    created_at: String,
+    agent_kind: AgentKind,
+) -> worktrees::CreateRequest {
+    let task_slug = task_name_slug(name);
+    let branch = branch
+        .map(str::trim)
+        .filter(|b| !b.is_empty())
+        .map(str::to_string)
+        .unwrap_or_else(|| format!("feat/{task_slug}"));
+    worktrees::CreateRequest {
+        repo: repo.to_string(),
+        repo_root: repo_root.to_path_buf(),
+        task_slug,
+        branch,
+        base_ref: Some(compare_ref.to_string()),
+        created_at,
+        agent_kind,
+    }
+}
+
+/// Create a project's plain worktree: no task. Refuses a name a registered
+/// worktree of the project already has (live or archived) and a branch that
+/// already exists (as task creation does), then registers it under the typed
+/// `name` and saves the registry. Returns the new worktree's id, or the
+/// note to show.
+pub(crate) fn create_plain_worktree<R: worktrees::CommandRunner>(
+    manager: &mut Manager<R>,
+    req: worktrees::CreateRequest,
+    name: &str,
+) -> Result<String, String> {
+    // The same name (its slug) as one already registered: said plainly, and
+    // before git, rather than as the registry's duplicate-id error after it.
+    if let Some(taken) = manager
+        .registry
+        .get(&worktrees::WorktreeEntry::id_for(&req.repo, &req.task_slug))
+    {
+        return Err(if taken.archived {
+            format!(
+                "An archived worktree is already named ‘{}’: restore or delete it from Archived first.",
+                taken.name
+            )
+        } else {
+            format!("A worktree named ‘{}’ already exists in {}.", taken.name, taken.repo)
+        });
+    }
+    if manager
+        .git()
+        .ref_exists(&req.repo_root, &format!("refs/heads/{}", req.branch))
+    {
+        return Err(format!(
+            "create failed: branch {:?} already exists in {}",
+            req.branch, req.repo
+        ));
+    }
+    let id = manager
+        .create(req)
+        .map_err(|e| format!("create failed: {e}"))?;
+    // The worktree is made and saved; a name that doesn't stick leaves it
+    // listed under its slug.
+    let named = manager
+        .registry
+        .rename(&id, name)
+        .map_err(|e| e.to_string())
+        .and_then(|()| manager.registry.save().map_err(|e| e.to_string()));
+    if let Err(e) = named {
+        log::warn!("could not name worktree {id} {name:?}: {e}");
+    }
+    Ok(id)
+}
+
+#[cfg(test)]
+mod plain_worktree_tests {
+    use super::*;
+
+    fn git_in(dir: &Path, args: &[&str]) {
+        let ok = std::process::Command::new("git")
+            .args(["-c", "user.name=t", "-c", "user.email=t@t", "-c", "commit.gpgsign=false"])
+            .args(args)
+            .current_dir(dir)
+            .output()
+            .unwrap()
+            .status
+            .success();
+        assert!(ok, "git {args:?}");
+    }
+
+    /// A repo on `main` with one commit, and a manager whose registry saves
+    /// to `<tmp>/registry.json` and whose worktrees go under `<tmp>/wt`.
+    fn repo_and_manager(tmp: &Path) -> (PathBuf, Manager<SystemRunner>) {
+        let repo = tmp.join("app");
+        std::fs::create_dir_all(&repo).unwrap();
+        git_in(&repo, &["init", "-q", "-b", "main"]);
+        std::fs::write(repo.join("a"), "1").unwrap();
+        git_in(&repo, &["add", "a"]);
+        git_in(&repo, &["commit", "-qm", "base"]);
+        let manager = Manager::new(
+            Registry::new_at(tmp.join("registry.json")),
+            GitWorktrees::new(SystemRunner),
+            tmp.join("wt"),
+        );
+        (repo, manager)
+    }
+
+    fn extras() -> TaskExtras<&'static str> {
+        TaskExtras {
+            brief: "do the thing".into(),
+            images: vec![worktrees::Attachment::File(PathBuf::from("/tmp/shot.png"))],
+            picked: Some("ENG-1"),
+            factory: true,
+        }
+    }
+
+    #[test]
+    fn a_plain_worktree_submits_no_brief_images_ticket_or_factory() {
+        let kept = submitted_extras(true, extras());
+        assert_eq!(kept.brief, "");
+        assert!(kept.images.is_empty());
+        assert_eq!(kept.picked, None);
+        assert!(!kept.factory);
+    }
+
+    #[test]
+    fn a_task_submits_all_its_extras() {
+        let kept = submitted_extras(false, extras());
+        assert_eq!(kept.brief, "do the thing");
+        assert_eq!(kept.images.len(), 1);
+        assert_eq!(kept.picked, Some("ENG-1"));
+        assert!(kept.factory);
+    }
+
+    #[test]
+    fn the_request_uses_the_names_slug_and_the_default_branch() {
+        let req = plain_worktree_request(
+            "app",
+            Path::new("/r/app"),
+            "origin/main",
+            "Fix the Login!",
+            None,
+            "100".into(),
+            AgentKind::ClaudeCode,
+        );
+        assert_eq!(req.repo, "app");
+        assert_eq!(req.repo_root, PathBuf::from("/r/app"));
+        assert_eq!(req.task_slug, "fix-the-login");
+        assert_eq!(req.branch, "feat/fix-the-login");
+        assert_eq!(req.base_ref.as_deref(), Some("origin/main"));
+        assert_eq!(req.created_at, "100");
+        assert_eq!(req.agent_kind, AgentKind::ClaudeCode);
+        // A typed branch wins; blank is the default.
+        let typed = |b| {
+            plain_worktree_request("app", Path::new("/r"), "main", "x", Some(b), "1".into(), AgentKind::default()).branch
+        };
+        assert_eq!(typed(" fix/it "), "fix/it");
+        assert_eq!(typed("  "), "feat/x");
+    }
+
+    /// The bug: a project's `+` made a one-project task. Now it is a
+    /// registry entry no task owns, saved, under the typed name.
+    #[test]
+    fn a_plain_worktree_is_registered_with_no_task() {
+        let tmp = tempfile::tempdir().unwrap();
+        let (repo, mut manager) = repo_and_manager(tmp.path());
+        let req = plain_worktree_request("app", &repo, "main", "Fix login", None, "100".into(), AgentKind::default());
+        let id = create_plain_worktree(&mut manager, req, "Fix login").unwrap();
+        assert_eq!(id, "app/fix-login");
+        let entry = manager.registry.get(&id).unwrap();
+        assert_eq!(entry.task_id, None);
+        assert_eq!(entry.name, "Fix login");
+        assert_eq!(entry.branch, "feat/fix-login");
+        assert!(entry.path.join("a").exists(), "worktree checked out");
+        // Saved: the registry on disk has it, still task-less, and no task
+        // store was written.
+        let saved = Registry::load(tmp.path().join("registry.json")).unwrap();
+        assert_eq!(saved.get(&id).unwrap().task_id, None);
+        assert!(!tmp.path().join("tasks.json").exists());
+    }
+
+    #[test]
+    fn a_taken_branch_is_refused_and_nothing_is_created() {
+        let tmp = tempfile::tempdir().unwrap();
+        let (repo, mut manager) = repo_and_manager(tmp.path());
+        git_in(&repo, &["branch", "feat/x"]);
+        let req = plain_worktree_request("app", &repo, "main", "x", None, "100".into(), AgentKind::default());
+        let path = manager.worktree_path("app", "x");
+        let err = create_plain_worktree(&mut manager, req, "x").unwrap_err();
+        assert_eq!(err, "create failed: branch \"feat/x\" already exists in app");
+        assert!(manager.registry.get("app/x").is_none());
+        assert!(!path.exists());
+    }
+
+    /// Same name as an archived plain worktree: refused before git, with
+    /// where to go instead; its branch and record are left alone.
+    #[test]
+    fn a_name_an_archived_worktree_holds_is_refused_with_where_to_find_it() {
+        let tmp = tempfile::tempdir().unwrap();
+        let (repo, mut manager) = repo_and_manager(tmp.path());
+        let req = plain_worktree_request("app", &repo, "main", "Login spike", None, "1".into(), AgentKind::default());
+        let id = create_plain_worktree(&mut manager, req, "Login spike").unwrap();
+        manager.archive(&id).unwrap();
+        let again = plain_worktree_request("app", &repo, "main", "login spike", Some("other"), "2".into(), AgentKind::default());
+        let err = create_plain_worktree(&mut manager, again, "login spike").unwrap_err();
+        assert_eq!(
+            err,
+            "An archived worktree is already named ‘Login spike’: restore or delete it from Archived first."
+        );
+        assert!(manager.registry.get(&id).unwrap().archived);
+        assert!(!manager.git().local_branch_exists(&repo, "other"), "git untouched");
+    }
+
+    /// Same name as a live one: a plain note, not the registry's raw
+    /// duplicate-id error.
+    #[test]
+    fn a_name_a_live_worktree_holds_is_refused_plainly() {
+        let tmp = tempfile::tempdir().unwrap();
+        let (repo, mut manager) = repo_and_manager(tmp.path());
+        let req = plain_worktree_request("app", &repo, "main", "Login spike", None, "1".into(), AgentKind::default());
+        create_plain_worktree(&mut manager, req, "Login spike").unwrap();
+        let again = plain_worktree_request("app", &repo, "main", "Login Spike!", Some("other"), "2".into(), AgentKind::default());
+        let err = create_plain_worktree(&mut manager, again, "Login Spike!").unwrap_err();
+        assert_eq!(err, "A worktree named ‘Login spike’ already exists in app.");
+        assert!(!manager.git().local_branch_exists(&repo, "other"));
+    }
+
+    /// An archived plain worktree comes back at its folder on its branch,
+    /// through copies: nothing is written to the live records.
+    #[test]
+    fn a_scratch_restore_brings_a_plain_worktree_back() {
+        let tmp = tempfile::tempdir().unwrap();
+        let (repo, mut manager) = repo_and_manager(tmp.path());
+        let req = plain_worktree_request("app", &repo, "main", "x", None, "1".into(), AgentKind::default());
+        let id = create_plain_worktree(&mut manager, req, "x").unwrap();
+        manager.archive(&id).unwrap();
+        let entry = manager.registry.get(&id).unwrap().clone();
+        let saved = std::fs::read_to_string(tmp.path().join("registry.json")).unwrap();
+        restore_worktree_in_scratch(entry.clone(), tmp.path().join("wt")).unwrap();
+        assert!(entry.path.join("a").exists(), "worktree re-created at its path");
+        assert_eq!(std::fs::read_to_string(tmp.path().join("registry.json")).unwrap(), saved);
+        // Its folder there now: a second restore refuses.
+        assert!(restore_worktree_in_scratch(entry, tmp.path().join("wt")).is_err());
+    }
 }
 
 #[cfg(test)]

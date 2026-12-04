@@ -526,20 +526,20 @@ impl HarnessWorkspace {
             .into_any_element()
     }
 
-    /// The sidebar's **Archived tasks (N)** entry, at its foot in the
-    /// Workflows entry's row style: opens the Archived tasks list. `None`
-    /// when no task is archived.
+    /// The sidebar's **Archived (N)** entry, at its foot in the Workflows
+    /// entry's row style: opens the Archived list. N counts archived tasks
+    /// and projects' plain worktrees; `None` when there are none.
     fn render_archived_tasks_entry(
         &self,
         hx: &HarnessTheme,
         cx: &mut Context<Self>,
     ) -> Option<AnyElement> {
-        let n = self.archived_task_count();
+        let n = self.archived_count();
         if n == 0 {
             return None;
         }
         let selected = self.archived_tasks.is_some();
-        let label = format!("Archived tasks ({n})");
+        let label = format!("Archived ({n})");
         Some(
             div()
                 .flex_none()

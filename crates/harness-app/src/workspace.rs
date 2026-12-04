@@ -28,7 +28,7 @@ use forge::{BranchStatus, CheckStatus, ForgeUpdate, GhCli, Poller, PollerConfig}
 use worktrees::{
     Change, CreateTaskMember, CreateTaskRequest, GitWorktrees, HookEnv, HookLayer, HookScriptPhase,
     HooksConfig, Manager, Registry, SystemRunner, TaskHooks, TaskStore, clear_local_hooks,
-    create_task, ensure_hook_script, local_hooks_base, migrate_worktrees_to_tasks, task_name_slug,
+    create_task, ensure_hook_script, local_hooks_base, task_name_slug,
     visible_setup_shell_line, write_task_agent_context, write_task_brief,
     write_visible_setup_runner,
 };
@@ -472,9 +472,9 @@ struct NewTaskDialog {
     /// Refreshes the form's accessible values and auto-branch placeholder.
     _field_subs: [gpui::Subscription; 3],
     /// `Some(repo)` when opened from a PROJECTS row's `+`: the dialog is a
-    /// "New worktree" form for that one project — no member picker, no Home,
-    /// worktree wording. Under the hood it is still a one-member task, so the
-    /// agent, branch and setup hooks behave exactly as for any task.
+    /// "New worktree" form for that one project — name and branch only (no
+    /// member picker, brief, ticket or factory run), worktree wording. It
+    /// makes a plain worktree with no task, listed under the project.
     worktree_for: Option<String>,
     /// "Run as factory" is ticked: the new task starts a factory run on its
     /// brief. Only acted on while the dialog offers it (one project, a
@@ -1065,10 +1065,11 @@ pub struct HarnessWorkspace {
     end_confirm: Option<lifecycle::EndConfirm>,
     /// The merge-pull-request dialog, opened from a task row's menu.
     merge_dialog: Option<MergeDialog>,
-    /// The Archived tasks list, opened from the sidebar.
+    /// The Archived list (tasks and plain worktrees), opened from the sidebar.
     archived_tasks: Option<ui::archived_tasks::ArchivedTasksDialog>,
-    /// The archived task whose restore is running off-thread. Kept here,
-    /// not on the list, so closing and reopening it can't start a second.
+    /// The archived task (its id) or plain worktree (its registry id) whose
+    /// restore is running off-thread. Kept here, not on the list, so
+    /// closing and reopening it can't start a second.
     restoring_task: Option<String>,
     /// Setup paused until the user approves these repos' committed hooks.
     hook_trust: Option<HookTrustPrompt>,

@@ -223,11 +223,10 @@ impl HarnessWorkspace {
             )
             // New worktree, then the ⋯ menu (setup scripts, archive, remove).
             //
-            // `+` is the classic per-project entry point that the task-centric
-            // rework (#3) dropped: it opens the same new-task dialog TASKS' `+`
-            // does, scoped to this one project, so the worktree it makes gets
-            // the agent, branch and setup hooks every task does — and is
-            // listed both here and under TASKS.
+            // `+` is the classic per-project entry point: it opens the new-task
+            // dialog as a "New worktree" form (name and branch) for this one
+            // project, which makes a plain worktree with no task — listed
+            // here, under its project, not under TASKS.
             .child(
                 header_icon(ID_NEW_WT, text("+"), "New worktree in this project").on_click({
                     let new_wt_repo = repo.name.clone();

@@ -474,13 +474,13 @@ impl HarnessWorkspace {
         }
 
         // Stay in the project you were working in rather than jumping to
-        // whichever project happens to be listed first. An archived task
-        // (deleted from Archived tasks) was not on screen: stay where you are.
-        let archived = plan
-            .task_id
-            .as_deref()
-            .and_then(|tid| self.task_store.get(tid))
-            .is_some_and(|t| t.archived);
+        // whichever project happens to be listed first. An archived task or
+        // plain worktree (deleted from Archived) was not on screen: stay
+        // where you are.
+        let archived = match plan.task_id.as_deref() {
+            Some(tid) => self.task_store.get(tid).is_some_and(|t| t.archived),
+            None => self.manager.registry.get(&plan.id).is_some_and(|e| e.archived),
+        };
         if !archived
             && let Some(repo) = plan
             .members
@@ -581,7 +581,7 @@ impl HarnessWorkspace {
             )
         }, failed);
         self.refresh(window, cx);
-        // An open Archived tasks list checks what it now holds.
+        // An open Archived list checks what it now holds.
         self.check_restore_blocks(cx);
     }
 
