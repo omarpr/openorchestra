@@ -116,7 +116,8 @@ pub(crate) fn start_task_broker(
     on_inbox: crossbeam_channel::Sender<InboxDelivery>,
 ) -> std::io::Result<a2a_broker::BrokerHandle> {
     let a2a_dir = tasks_root.join(&task.slug).join("a2a");
-    std::fs::create_dir_all(&a2a_dir)?;
+    // Owner-only: inter-agent messages and the audit trail live here.
+    crate::state_files::secure_dir(&a2a_dir)?;
     retire_a2a_helpers(&a2a_dir);
     // The coordinator is its own endpoint, cwd the task folder; every
     // repo, the former home included, is a specialist.
@@ -477,6 +478,30 @@ mod tests {
         assert!(left.is_empty(), "{left:?}");
         // The old key opens nothing.
         assert!(status_of(handle.addr, "oo-old").contains(" 401 "));
+        handle.shutdown();
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn the_a2a_folder_is_owner_only() {
+        use std::os::unix::fs::PermissionsExt;
+        let tmp = tempfile::tempdir().unwrap();
+        let tasks_root = tmp.path().join("tasks");
+        let a2a_dir = tasks_root.join("auth").join("a2a");
+        // An older build's folder, open to everyone.
+        std::fs::create_dir_all(&a2a_dir).unwrap();
+        std::fs::set_permissions(&a2a_dir, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let (inbox_tx, _inbox_rx) = crossbeam_channel::unbounded();
+        let slot = OoTokenSlot::default();
+        let handle = start_task_broker(
+            &two_repo_task(),
+            &tasks_root,
+            broker_token_check(&slot, "task-a"),
+            inbox_tx,
+        )
+        .unwrap();
+        let mode = std::fs::metadata(&a2a_dir).unwrap().permissions().mode();
+        assert_eq!(mode & 0o777, 0o700);
         handle.shutdown();
     }
 
