@@ -1680,6 +1680,41 @@ fn restore_uses_origin_when_the_local_branch_is_gone() {
 }
 
 #[test]
+fn restore_takes_origins_tip_under_a_narrowed_fetch_refspec() {
+    let tmp = tempfile::tempdir().unwrap();
+    let (mut manager, mut store, roots, id) = archived_task(tmp.path(), &["a"]);
+    let repo = &roots[0];
+    let origin = tmp.path().join("origin.git");
+    fs::create_dir_all(&origin).unwrap();
+    git(&origin, &["init", "--bare", "-b", "main"]);
+    git(repo, &["remote", "add", "origin", origin.to_str().unwrap()]);
+    git(repo, &["push", "origin", "feat/settings"]);
+    let stale = git_out(repo, &["rev-parse", "refs/remotes/origin/feat/settings"]);
+    // A single-branch clone's refspec: a fetch of feat/settings no longer
+    // moves origin/feat/settings.
+    git(
+        repo,
+        &["config", "remote.origin.fetch", "+refs/heads/main:refs/remotes/origin/main"],
+    );
+    // Origin's branch moves on (pushed from elsewhere).
+    git(repo, &["checkout", "-b", "elsewhere", "feat/settings"]);
+    commit_file(repo, "later.txt", "later\n", "later");
+    git(repo, &["push", "origin", "elsewhere:refs/heads/feat/settings"]);
+    let tip = git_out(repo, &["rev-parse", "HEAD"]);
+    git(repo, &["checkout", "main"]);
+    git(repo, &["branch", "-D", "elsewhere", "feat/settings"]);
+    assert_eq!(
+        git_out(repo, &["rev-parse", "refs/remotes/origin/feat/settings"]),
+        stale
+    );
+
+    restore_task(&mut manager, &mut store, &id).unwrap();
+
+    let path = tmp.path().join(format!("worktrees/a/{id}"));
+    assert_eq!(git_out(&path, &["rev-parse", "HEAD"]), tip);
+}
+
+#[test]
 fn restore_block_accepts_a_branch_known_only_as_a_remote_ref() {
     let tmp = tempfile::tempdir().unwrap();
     let (manager, store, roots, id) = archived_task(tmp.path(), &["a"]);

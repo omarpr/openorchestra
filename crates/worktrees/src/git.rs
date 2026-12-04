@@ -298,9 +298,13 @@ impl<R: CommandRunner> GitWorktrees<R> {
             .map(|_| ())
     }
 
-    /// `git fetch origin -- <branch>` then
-    /// `git worktree add --no-track -b <branch> -- <path> origin/<branch>`:
-    /// re-create a branch that only exists on origin (the Restore flow).
+    /// `git fetch origin -- +refs/heads/<branch>:refs/remotes/origin/<branch>`
+    /// then `git worktree add --no-track -b <branch> -- <path>
+    /// refs/remotes/origin/<branch>`: re-create a branch that only exists on
+    /// origin (the Restore flow). The explicit destination updates the
+    /// remote-tracking ref even when `remote.origin.fetch` doesn't cover the
+    /// branch (a single-branch clone), so the worktree never starts from a
+    /// stale `origin/<branch>`.
     pub fn add_worktree_from_remote(
         &self,
         repo_root: &Path,
@@ -308,8 +312,9 @@ impl<R: CommandRunner> GitWorktrees<R> {
         branch: &str,
     ) -> Result<(), GitError> {
         let path_str = path.to_string_lossy();
-        let remote_ref = format!("origin/{branch}");
-        self.git_ok(repo_root, &["fetch", "origin", "--", branch])?;
+        let remote_ref = format!("refs/remotes/origin/{branch}");
+        let refspec = format!("+refs/heads/{branch}:{remote_ref}");
+        self.git_ok(repo_root, &["fetch", "origin", "--", &refspec])?;
         self.git_ok(
             repo_root,
             &[
