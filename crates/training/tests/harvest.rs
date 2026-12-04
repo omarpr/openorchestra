@@ -35,6 +35,7 @@ fn entry() -> WorktreeEntry {
         archived: true,
         agent_kind: AgentKind::Pi,
         task_id: None,
+        archived_at: None,
     }
 }
 

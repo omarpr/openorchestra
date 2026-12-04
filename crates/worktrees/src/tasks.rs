@@ -993,13 +993,13 @@ const OO_SECTION: &str = "\n## Working with other agents: `oo`\n\
 When `HARNESS_OO_TOKEN` is set in your environment you can use the `oo` \
 command (if `oo` isn't on PATH, run `\"$HARNESS_OO_BIN\"`):\n\
 - `oo agents` lists the agents in this task (a repo's name reaches that repo's agent).\n\
-- `oo tasks` lists the user's active tasks.\n\
+- `oo tasks` lists the user's active tasks (and projects' worktrees outside any task).\n\
 - `oo ask <agent> \"question\"` asks another agent in this task and waits up to 90 s for its \
 answer. A later answer is typed into your terminal as `[oo] reply from <agent> to <id>: …`, \
 and `oo wait <id>` also returns it: keep working meanwhile.\n\
 - `oo reply <id> \"answer\"` answers a request typed into your terminal as \
 `[oo] from <sender> (<task>): … — reply with: oo reply <id> \"<answer>\"`.\n\
-- `oo spawn <kind> \"request\"` asks the user to let a helper agent (claude, codex, …) join. \
+- `oo spawn <kind> \"request\"` asks the user to let a helper agent (claude, codex, …) join (`--task` for another task or worktree). \
 It needs the user's approval (unless they chose \"Always allow for this task\" for your own \
 task), then opens as a new tab in the app, shares the folder, and its answer comes back to you.\n\
 - `oo wait <id>` waits again for an earlier ask or spawn.\n\
@@ -1247,6 +1247,7 @@ mod tests {
             archived: false,
             agent_kind: AgentKind::default(),
             task_id: None,
+            archived_at: None,
         }
     }
 

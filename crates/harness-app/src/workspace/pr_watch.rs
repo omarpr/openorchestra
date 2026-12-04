@@ -298,8 +298,14 @@ pub(crate) fn feedback_line(news: &PrNews, path: &Path) -> String {
     )
 }
 
+/// Where the watch state of `slug` is kept: a task's in its folder under
+/// `tasks/`; a project's plain worktree's (`slug` is its scope,
+/// `worktree:<id>`) in its own state folder, apart from its checkout.
 pub(crate) fn pr_watch_path(data_dir: &Path, slug: &str) -> PathBuf {
-    data_dir.join("tasks").join(slug).join("pr-watch.json")
+    match ::oo_hub::scope_worktree_id(slug) {
+        Some(id) => ::oo_hub::worktree_state_dir(data_dir, id).join("pr-watch.json"),
+        None => data_dir.join("tasks").join(slug).join("pr-watch.json"),
+    }
 }
 
 /// Missing or unparsable → empty.
@@ -676,6 +682,19 @@ mod tests {
         assert!(load(&path).is_empty());
         std::fs::write(&path, "{ not json").unwrap();
         assert!(load(&path).is_empty());
+    }
+
+    #[test]
+    fn a_plain_worktrees_watch_state_is_kept_apart_from_tasks() {
+        let data = Path::new("/data");
+        assert_eq!(
+            pr_watch_path(data, "fix-login"),
+            PathBuf::from("/data/tasks/fix-login/pr-watch.json")
+        );
+        assert_eq!(
+            pr_watch_path(data, "worktree:app/fix-login"),
+            PathBuf::from("/data/worktree-state/app--fix-login/pr-watch.json")
+        );
     }
 
     #[test]

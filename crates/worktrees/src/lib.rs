@@ -192,6 +192,7 @@ impl<R: CommandRunner> Manager<R> {
             archived: false,
             agent_kind: req.agent_kind,
             task_id: None,
+            archived_at: None,
         };
         self.registry.add(entry)?;
         Ok(id)

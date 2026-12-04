@@ -161,10 +161,16 @@ pub struct WorktreeEntry {
     /// before this field existed load as [`AgentKind::Pi`].
     #[serde(default)]
     pub agent_kind: AgentKind,
-    /// Owning task id when this worktree is a task member. Absent on legacy
-    /// entries until migration backfills it.
+    /// Owning task id when this worktree is a task member; `None` for a
+    /// project's plain worktree (and on entries from before tasks, which
+    /// the app now lists as plain worktrees too).
     #[serde(default)]
     pub task_id: Option<String>,
+    /// When a plain worktree was archived, in `created_at`'s format, as the
+    /// app stamps it ([`Registry::set_archived_at`]); cleared on restore.
+    /// `None` for an active one and one archived before this was recorded.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub archived_at: Option<String>,
 }
 
 impl WorktreeEntry {
@@ -273,11 +279,23 @@ impl Registry {
         Ok(())
     }
 
-    /// Mark an entry active again (Restore flow).
+    /// Mark an entry active again (Restore flow); it is no longer stamped
+    /// archived.
     pub fn mark_active(&mut self, id: &str) -> Result<(), RegistryError> {
+        let entry = self
+            .get_mut(id)
+            .ok_or_else(|| RegistryError::NotFound(id.to_string()))?;
+        entry.archived = false;
+        entry.archived_at = None;
+        Ok(())
+    }
+
+    /// Record when an entry was archived (`None`: clear it). The caller
+    /// supplies the time: this crate keeps no clock.
+    pub fn set_archived_at(&mut self, id: &str, at: Option<String>) -> Result<(), RegistryError> {
         self.get_mut(id)
             .ok_or_else(|| RegistryError::NotFound(id.to_string()))?
-            .archived = false;
+            .archived_at = at;
         Ok(())
     }
 

@@ -1,6 +1,6 @@
 ---
 name: openorchestra-oo
-description: Work with the other agents in an openOrchestra task through the `oo` command — list the task's agents, ask one a question and get its reply, answer a request typed into your terminal, or ask the user to let a helper agent join. Use only when the HARNESS_OO_TOKEN environment variable is set.
+description: Work with the other agents in an openOrchestra task or worktree through the `oo` command — list its agents, ask one a question and get its reply, answer a request typed into your terminal, or ask the user to let a helper agent join. Use only when the HARNESS_OO_TOKEN environment variable is set.
 ---
 
 # Working with other agents: `oo`
@@ -9,7 +9,8 @@ If `HARNESS_OO_TOKEN` isn't set, `oo` isn't available here: ignore this skill.
 If `oo` isn't on PATH, run `"$HARNESS_OO_BIN"` instead.
 
 openOrchestra runs one agent per repo of a task (plus a coordinator on
-multi-repo tasks). `oo` lets you reach them. `oo --help` is the full reference.
+multi-repo tasks); a project's worktree outside any task is a one-repo scope
+of its own. `oo` lets you reach them. `oo --help` is the full reference.
 
 ## Ask or spawn?
 
@@ -22,8 +23,8 @@ multi-repo tasks). `oo` lets you reach them. `oo --help` is the full reference.
 ## Commands
 
 ```sh
-oo agents                       # who is in this task; a repo name reaches its agent
-oo tasks                        # the user's active tasks (for spawn --task)
+oo agents                       # who is in this task or worktree; a repo name reaches its agent
+oo tasks                        # the user's active tasks and worktrees (for spawn --task)
 oo ask api "Which status does POST /login return on a bad password?"
 oo reply 3f9c21ab "401, with {\"error\":\"bad_credentials\"}"
 oo spawn claude "Review the auth change in this folder for missed cases"

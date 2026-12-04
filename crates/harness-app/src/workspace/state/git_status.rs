@@ -395,10 +395,13 @@ pub(crate) fn apply_live_status(
                 }
             }
             for wt in &mut repo.worktrees {
-                if wt.path == st.path
-                    && let Some(b) = &st.branch
-                {
-                    set(&mut wt.branch, b.clone(), &mut changed);
+                if wt.path == st.path {
+                    set(&mut wt.ahead, st.ahead, &mut changed);
+                    set(&mut wt.behind, st.behind, &mut changed);
+                    set(&mut wt.dirty, st.dirty, &mut changed);
+                    if let Some(b) = &st.branch {
+                        set(&mut wt.branch, b.clone(), &mut changed);
+                    }
                 }
             }
         }
@@ -441,6 +444,9 @@ mod live_status_tests {
                     branch: "feat/old".into(),
                     path: PathBuf::from("/r/app-wt1"),
                     task_id: Some("t1".into()),
+                    ahead: 0,
+                    behind: 0,
+                    dirty: 0,
                 }],
             }],
             tasks: vec![TaskView {
@@ -536,6 +542,34 @@ mod live_status_tests {
         let mut d = data();
         apply_live_status(&mut d, vec![st("/r/app-wt1", None, 0)]);
         assert_eq!(d.tasks[0].members[0].branch, "feat/old");
+    }
+
+    /// A project's plain worktree row shows ahead / behind / dirty as a
+    /// task member's does: the live pass fills them in.
+    #[test]
+    fn a_plain_worktrees_counts_are_filled_in() {
+        let mut d = data();
+        d.repos[0].worktrees.push(WorktreeView {
+            id: "app/plain".into(),
+            name: "plain".into(),
+            branch: "feat/plain".into(),
+            path: PathBuf::from("/r/app-plain"),
+            task_id: None,
+            ahead: 0,
+            behind: 0,
+            dirty: 0,
+        });
+        let status = LiveStatus {
+            path: PathBuf::from("/r/app-plain"),
+            branch: Some("feat/plain".into()),
+            ahead: 3,
+            behind: 2,
+            dirty: 5,
+        };
+        assert!(apply_live_status(&mut d, vec![status.clone()]));
+        let wt = &d.repos[0].worktrees[1];
+        assert_eq!((wt.ahead, wt.behind, wt.dirty), (3, 2, 5));
+        assert!(!apply_live_status(&mut d, vec![status]));
     }
 
     #[test]

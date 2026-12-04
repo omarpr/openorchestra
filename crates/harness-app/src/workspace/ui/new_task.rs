@@ -207,7 +207,10 @@ impl HarnessWorkspace {
         } else {
             "New task"
         };
-        let name_error = dialog.name_required.then_some("Enter a name.");
+        let name_error: Option<SharedString> = dialog
+            .name_required
+            .then_some(SharedString::from("Enter a name."))
+            .or_else(|| dialog.name_refusal.clone().map(SharedString::from));
         let factory_offered = self.new_task_factory_offered();
         let factory_on = dialog.factory;
         let brief_error = (factory_offered && dialog.factory_brief_required)
@@ -299,13 +302,20 @@ impl HarnessWorkspace {
                             .flex_col()
                             .gap_1()
                             .child(field_label("Name", hx))
-                            .child(dialog_input(task_input("Name", &dialog.name, false, name_error, hx, cx)))
+                            .child(dialog_input(task_input(
+                                "Name",
+                                &dialog.name,
+                                false,
+                                name_error.as_deref(),
+                                hx,
+                                cx,
+                            )))
                             .when_some(name_error, |d, error| {
                                 d.child(
                                     div()
                                         .id("new-task-name-error")
                                         .role(gpui::Role::Alert)
-                                        .aria_label(error)
+                                        .aria_label(error.clone())
                                         .text_xs()
                                         .text_color(hx.red)
                                         .child(error),

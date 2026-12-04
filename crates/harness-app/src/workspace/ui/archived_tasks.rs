@@ -15,12 +15,13 @@ use super::factory_view::now_secs;
 use gpui::{ElementId, SharedString};
 use worktrees::{Task, WorktreeEntry};
 
-/// The open Archived tasks list.
+/// The open Archived list (archived tasks and plain worktrees).
 pub(crate) struct ArchivedTasksDialog {
     query: Entity<Editor>,
     _query_sub: gpui::Subscription,
-    /// Why each archived task can't be restored (`None`: it can), by task
-    /// id, as the last check found. A task not in here is still being
+    /// Why each archived task or plain worktree can't be restored (`None`:
+    /// it can), by task id or worktree id (they never clash: a worktree's
+    /// has a `/`), as the last check found. One not in here is still being
     /// checked, and its Restore waits for the answer.
     blocks: HashMap<String, Option<(String, Option<String>)>>,
     /// Bumped by every check, so an older check's answer is dropped.
@@ -39,6 +40,20 @@ pub(crate) fn restore_block_text(block: &worktrees::RestoreBlock) -> (String, Op
         }
         other => (other.to_string(), None),
     }
+}
+
+/// Why an archived task or plain worktree can't be restored now, without
+/// asking git: a project it needs (`needed`: `(repo name, repo root)`) is
+/// not one of the sidebar's (`listed`), so it would come back under
+/// nothing. `None`: every one is listed.
+pub(crate) fn missing_project<'a>(
+    needed: impl IntoIterator<Item = (&'a str, &'a Path)>,
+    listed: &[PathBuf],
+) -> Option<String> {
+    needed
+        .into_iter()
+        .find(|(_, root)| !listed.iter().any(|l| l == root))
+        .map(|(repo, _)| format!("Its project {repo} isn't in the sidebar"))
 }
 
 /// What an Archived row is: a task, or a project's plain worktree (no task).
@@ -110,7 +125,8 @@ fn archived_rows_at(
             (stamp.trim().parse().unwrap_or(0), row)
         })
         .collect();
-    // Nothing stamps when a worktree was archived: it goes by its creation.
+    // A plain worktree goes by when it was archived, or (archived before
+    // that was stamped) by its creation, as a task does.
     found.extend(
         archived_plain_worktrees(entries)
             .filter(|e| {
@@ -119,14 +135,15 @@ fn archived_rows_at(
                     || e.repo.to_lowercase().contains(&query)
             })
             .map(|e| {
+                let stamp = e.archived_at.as_deref().unwrap_or(&e.created_at);
                 let row = ArchivedRow {
                     kind: ArchivedKind::Worktree,
                     id: e.id.clone(),
                     name: e.name.clone(),
                     repos: e.repo.clone(),
-                    when: display_stamp(&e.created_at, now, offset),
+                    when: display_stamp(stamp, now, offset),
                 };
-                (e.created_at.trim().parse().unwrap_or(0), row)
+                (stamp.trim().parse().unwrap_or(0), row)
             }),
     );
     found.sort_by_key(|(at, _)| std::cmp::Reverse(*at));
@@ -167,13 +184,35 @@ fn row_button(
 }
 
 impl HarnessWorkspace {
+    /// Why archived task or plain worktree `id` (`kind`) can't be restored
+    /// now: a project it needs is not in the sidebar ([`missing_project`]).
+    pub(crate) fn restore_missing_project(&self, kind: ArchivedKind, id: &str) -> Option<String> {
+        let entries: Vec<&WorktreeEntry> = match kind {
+            ArchivedKind::Task => self
+                .task_store
+                .get(id)
+                .map(|t| {
+                    t.members
+                        .iter()
+                        .filter_map(|m| self.manager.registry.get(&m.worktree_id))
+                        .collect()
+                })
+                .unwrap_or_default(),
+            ArchivedKind::Worktree => self.manager.registry.get(id).into_iter().collect(),
+        };
+        missing_project(
+            entries.iter().map(|e| (e.repo.as_str(), e.repo_root.as_path())),
+            &self.repo_roots,
+        )
+    }
+
     /// How many archived tasks and plain worktrees the sidebar entry counts.
     pub(crate) fn archived_count(&self) -> usize {
         self.task_store.archived().count()
             + archived_plain_worktrees(self.manager.registry.entries()).count()
     }
 
-    /// Open the Archived tasks list, its search box focused, and check what
+    /// Open the Archived list, its search box focused, and check what
     /// can be restored.
     pub(crate) fn open_archived_tasks(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.menu = None;
@@ -295,12 +334,19 @@ impl HarnessWorkspace {
             list = list.child(div().py_2().text_sm().text_color(hx.tx2).child(empty));
         }
         for (ix, row) in rows.into_iter().enumerate() {
+            // A project it needs gone from the sidebar blocks it before git
+            // is asked anything.
+            let missing = self.restore_missing_project(row.kind, &row.id);
             let checked = dialog.blocks.get(&row.id);
-            let reason = checked.cloned().flatten();
+            let reason = missing
+                .clone()
+                .map(|why| (why, None))
+                .or_else(|| checked.cloned().flatten());
             let restoring = self.restoring_task.as_deref() == Some(row.id.as_str());
             let deleting = self.ending.get(&row.id) == Some(&EndKind::Delete);
             let asking = self.end_confirm.as_ref().is_some_and(|c| c.plan.id == row.id);
-            let can_restore = checked.is_some_and(Option::is_none)
+            let can_restore = missing.is_none()
+                && checked.is_some_and(Option::is_none)
                 && self.restoring_task.is_none()
                 && !self.ending.contains_key(&row.id)
                 && !asking;
@@ -515,12 +561,13 @@ mod tests {
             archived,
             agent_kind: AgentKind::default(),
             task_id: task_id.map(Into::into),
+            archived_at: None,
         }
     }
 
-    /// Archived plain worktrees are listed with the tasks, by when they were
-    /// created (nothing stamps a worktree's archiving), and found by name
-    /// or project. Live ones and a task's members are not rows.
+    /// Archived plain worktrees are listed with the tasks (one archived
+    /// before its archive time was stamped by its creation), and found by
+    /// name or project. Live ones and a task's members are not rows.
     #[test]
     fn archived_plain_worktrees_are_listed_with_the_tasks() {
         let now = 1_764_151_200;
@@ -543,5 +590,36 @@ mod tests {
         assert_eq!(ids(&archived_rows_at(&tasks, &entries, "LOGIN", now, 0)), ["app/spike"]);
         assert_eq!(ids(&archived_rows_at(&tasks, &entries, "app", now, 0)), ["app/spike", "Old"]);
         assert_eq!(archived_plain_worktrees(&entries).count(), 1);
+    }
+    /// A plain worktree stamped when it was archived sorts by that, as a
+    /// task does; one from before the stamp by its creation.
+    #[test]
+    fn a_plain_worktree_sorts_by_when_it_was_archived() {
+        let now = 1_764_151_200;
+        let tasks = vec![task("Mid", &["web"], "900", Some("1764100000"))];
+        let mut stamped = entry("app/new", "New", "1700000000", true, None);
+        stamped.archived_at = Some("1764147600".into());
+        let legacy = entry("app/legacy", "Legacy", "1764000000", true, None);
+        let rows = archived_rows_at(&tasks, &[legacy, stamped], "", now, 0);
+        assert_eq!(ids(&rows), ["app/new", "Mid", "app/legacy"]);
+        assert_eq!(rows[0].when, "9:00am");
+    }
+
+    /// Restore is refused, saying why, while a project it needs is no
+    /// longer in the sidebar (it would come back under nothing).
+    #[test]
+    fn restore_is_blocked_while_its_project_is_not_listed() {
+        let listed = vec![PathBuf::from("/r/app")];
+        let app = ("app", Path::new("/r/app"));
+        let web = ("web", Path::new("/r/web"));
+        assert_eq!(missing_project([app], &listed), None);
+        assert_eq!(
+            missing_project([app, web], &listed),
+            Some("Its project web isn't in the sidebar".to_string())
+        );
+        assert_eq!(
+            missing_project([web], &[]),
+            Some("Its project web isn't in the sidebar".to_string())
+        );
     }
 }

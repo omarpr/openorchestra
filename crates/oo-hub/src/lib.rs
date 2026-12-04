@@ -22,6 +22,7 @@
 mod http;
 mod policy;
 mod requests;
+mod scope;
 mod tokens;
 
 use std::collections::HashMap;
@@ -40,6 +41,9 @@ use serde_json::{json, Value};
 pub use http::{on_accept_error, AcceptFlow};
 pub use policy::{SpawnAnswer, SpawnDecision};
 pub use requests::{Request, RequestKind, RequestState};
+pub use scope::{
+    audit_path, scope_worktree_id, worktree_scope_id, worktree_state_dir, WORKTREE_SCOPE_PREFIX,
+};
 pub use tokens::{Identity, Role, TokenStore};
 
 use policy::Policy;
@@ -492,7 +496,8 @@ fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
 impl Hub {
     /// Load tokens from `dir`, bind `127.0.0.1:0`, write `<dir>/hub.json`
     /// (`{"url": "http://127.0.0.1:<port>"}`) and serve. Audit lines go to
-    /// `<data_dir>/tasks/<slug>/a2a/audit.jsonl`.
+    /// [`audit_path`]: `<data_dir>/tasks/<slug>/a2a/audit.jsonl` for a task,
+    /// the worktree's state folder for a plain worktree.
     pub fn start(dir: &Path, data_dir: &Path, host: Arc<dyn HubHost>) -> io::Result<HubHandle> {
         Self::start_with(dir, data_dir, host, HubConfig::default())
     }
@@ -1451,8 +1456,8 @@ impl Hub {
         }
     }
 
-    /// Append `{"ts","kind","oo_task_id","detail"}` to the task's
-    /// `a2a/audit.jsonl` (the broker's line shape). One `write_all` per line
+    /// Append `{"ts","kind","oo_task_id","detail"}` to the task's audit
+    /// file ([`audit_path`]; the broker's line shape). One `write_all` per line
     /// under a lock, so lines never interleave within this process.
     fn audit_with(&self, tasks: &[TaskInfo], task_id: &str, kind: &str, detail: Value) {
         let Some(task) = find_task(tasks, task_id) else {
@@ -1469,15 +1474,18 @@ impl Hub {
             Err(_) => return,
         };
         buf.push(b'\n');
-        let dir = self.data_dir.join("tasks").join(&task.slug).join("a2a");
+        let path = audit_path(&self.data_dir, &task.task_id, &task.slug);
         let _g = lock(&self.audit_lock);
-        let res = std::fs::create_dir_all(&dir).and_then(|()| {
-            OpenOptions::new()
-                .create(true)
-                .append(true)
-                .open(dir.join("audit.jsonl"))?
-                .write_all(&buf)
-        });
+        let res = path
+            .parent()
+            .map_or(Ok(()), std::fs::create_dir_all)
+            .and_then(|()| {
+                OpenOptions::new()
+                    .create(true)
+                    .append(true)
+                    .open(&path)?
+                    .write_all(&buf)
+            });
         if let Err(e) = res {
             eprintln!("[oo-hub] audit {}: {e}", task.slug);
         }

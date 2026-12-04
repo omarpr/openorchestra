@@ -672,7 +672,11 @@ impl super::HarnessWorkspace {
         if self.linear.signed_in != Some(true) {
             return;
         }
-        let Some(dialog) = self.new_task.as_ref() else {
+        let Some(dialog) = self
+            .new_task
+            .as_ref()
+            .filter(|d| super::github_issues::tickets_searched(d.worktree_for.as_deref()))
+        else {
             return;
         };
         let query = dialog.ticket_query.read(cx).text(cx).trim().to_string();

@@ -72,11 +72,9 @@ impl HarnessWorkspace {
                 .tooltip(tip(label.clone()))
                 .on_click(cx.listener(move |ws, _, window, cx| {
                     cx.stop_propagation();
+                    // A task's member, or a project's plain worktree.
                     ws.select(
-                        Selection::Task {
-                            task_id: tid.clone(),
-                            member_id: Some(wid.clone()),
-                        },
+                        crate::workspace::plain_scope::scope_selection(&tid, &wid),
                         window,
                         cx,
                     );

@@ -463,6 +463,10 @@ struct NewTaskDialog {
     focus: ui::ModalFocus,
     name: Entity<Editor>,
     name_required: bool,
+    /// Why the typed name was refused (a worktree of the project already has
+    /// it), shown under the Name field of the still-open form; cleared as
+    /// the name is edited.
+    name_refusal: Option<String>,
     /// Multi-line initial prompt injected into agent context on launch.
     brief: Entity<Editor>,
     branch: Entity<Editor>,
@@ -619,14 +623,16 @@ impl DiffBase {
 pub(crate) struct CardMenu {
     id: Option<String>,
     pr: Option<(u64, String)>,
-    /// What **Merge pull request** acts on: set only on a task's row or a
-    /// task member's row whose PR is open or draft.
+    /// What **Merge pull request** acts on: set only on a task's row, a
+    /// task member's row, or a project's plain worktree's row whose PR is
+    /// open or draft.
     merge: Option<MergeTarget>,
     x: Pixels,
     y: Pixels,
 }
 
-/// The task member a row menu's **Merge pull request** would merge.
+/// The task member (or plain worktree: `task_id` is its scope) a row
+/// menu's **Merge pull request** would merge.
 #[derive(Clone, Debug, PartialEq)]
 pub(crate) struct MergeTarget {
     task_id: String,
@@ -1357,6 +1363,7 @@ mod agent_restart;
 mod coordinator;
 mod pr_watch;
 mod oo_hub;
+pub(crate) mod plain_scope;
 pub(crate) mod lifecycle;
 pub(crate) mod remote;
 mod state;

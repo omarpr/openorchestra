@@ -1,7 +1,13 @@
 //! The PR watcher's side of the workspace: which PRs to watch, and what a
 //! report from the watcher thread does to a member's state.
+//!
+//! A task's state is keyed by its slug and member; a project's plain
+//! worktree's by its scope (`worktree:<id>`, see
+//! [`crate::workspace::plain_scope`]) and its own id, so every `task_id`
+//! here may be a plain worktree's scope too.
 
 use super::*;
+use crate::workspace::plain_scope::{scope_pane_key, scope_worktree_id, worktree_scope_id};
 use crate::workspace::pr_watch::{self as watch, MemberWatch, PrNews};
 use forge::{Forge, PrState, WatchReport, WatchTarget};
 use crate::workspace::ui::merge_dialog::{merge_blocked_reason, method_order};
@@ -44,10 +50,39 @@ fn watch_targets_from<'a>(
     targets
 }
 
+/// The PRs to watch of the projects' plain worktrees (`entries`: the
+/// registry's): active ones with no task, of a project in the sidebar
+/// (`listed`: their row shows the news), whose PR is open or draft and has
+/// a github.com URL, keyed by the worktree's scope (`worktree:<id>`), which
+/// no task's `<slug>/<worktree id>` key can be.
+fn plain_watch_targets_from<'a>(
+    entries: impl IntoIterator<Item = &'a worktrees::WorktreeEntry>,
+    listed: impl Fn(&Path) -> bool,
+    pr_of: impl Fn(&worktrees::WorktreeEntry) -> Option<(PrState, Option<String>)>,
+) -> Vec<WatchTarget> {
+    entries
+        .into_iter()
+        .filter(|e| !e.archived && e.task_id.is_none() && listed(&e.repo_root))
+        .filter_map(|e| {
+            let Some((PrState::Open | PrState::Draft, Some(url))) = pr_of(e) else {
+                return None;
+            };
+            forge::repo_of_pr_url(&url)?;
+            Some(WatchTarget {
+                key: worktree_scope_id(&e.id),
+                repo_dir: e.repo_root.clone(),
+                pr_url: url,
+            })
+        })
+        .collect()
+}
+
 /// The `(slug, worktree id)` a report is for, when it is still one of the
-/// PRs being watched (`targets`: an active task's member, the same PR).
-/// A report that was in flight while its task was deleted or archived, or
-/// while the member moved to another PR, is for nothing.
+/// PRs being watched (`targets`: an active task's member or plain worktree,
+/// the same PR). A plain worktree's key is its scope, which is also its
+/// "slug" here. A report that was in flight while its task or worktree was
+/// deleted or archived, or while the member moved to another PR, is for
+/// nothing.
 fn report_member<'a>(
     key: &'a str,
     pr_url: &str,
@@ -56,7 +91,10 @@ fn report_member<'a>(
     if !targets.iter().any(|t| t.key == key && t.pr_url == pr_url) {
         return None;
     }
-    key.split_once('/')
+    match scope_worktree_id(key) {
+        Some(id) => Some((key, id)),
+        None => key.split_once('/'),
+    }
 }
 
 /// Fold a watcher result into one task's member states. Returns what was
@@ -88,7 +126,7 @@ fn fold_report(
 }
 
 /// Why **Send to agent** is off: the member has no agent to hand its news to.
-pub(crate) const NO_AGENT: &str = "No agent is running in this task";
+pub(crate) const NO_AGENT: &str = "No agent is running here";
 
 /// Why **Send to agent** is off: an active factory run owns the member, and
 /// its stages' agents are not to be typed into.
@@ -131,8 +169,12 @@ fn send_target_from(
     Ok((root, tab))
 }
 
-/// The file Send writes a member's news to, for its agent to read.
+/// The file Send writes a member's news to, for its agent to read. A plain
+/// worktree's (`slug` is its scope) goes in its own state folder.
 pub(crate) fn pr_feedback_path(data_dir: &Path, slug: &str, worktree_id: &str) -> PathBuf {
+    if let Some(id) = scope_worktree_id(slug) {
+        return ::oo_hub::worktree_state_dir(data_dir, id).join("pr-feedback.md");
+    }
     let name = worktree_id.replace(['/', '\\'], "-");
     data_dir
         .join("tasks")
@@ -213,6 +255,33 @@ impl HarnessWorkspace {
                 changed.push((task.slug.clone(), members.clone()));
             }
         }
+        // Projects' plain worktrees, by their scope.
+        let plain: Vec<(String, String, Option<PrState>)> = self
+            .data
+            .repos
+            .iter()
+            .flat_map(|r| r.worktrees.iter().map(move |w| (r, w)))
+            .filter(|(_, w)| w.task_id.is_none())
+            .map(|(r, w)| {
+                let pr_state = self
+                    .branch_status(&r.repo_root, &w.branch)
+                    .and_then(|s| s.pr.as_ref())
+                    .map(|pr| pr.state);
+                (worktree_scope_id(&w.id), w.id.clone(), pr_state)
+            })
+            .collect();
+        for (scope, id, pr_state) in plain {
+            let Some(members) = self.pr_watch.get_mut(&scope) else {
+                continue;
+            };
+            let cleared = members
+                .get(&id)
+                .and_then(|s| watch::cleared_when_closed(s, pr_state));
+            if let Some(c) = cleared {
+                members.insert(id, c);
+                changed.push((scope, members.clone()));
+            }
+        }
         for (slug, snapshot) in changed {
             queue_save(watch::pr_watch_path(&self.data_dir, &slug), snapshot, cx);
         }
@@ -279,9 +348,29 @@ impl HarnessWorkspace {
         .detach();
     }
 
-    /// The PRs the watcher should look at now.
+    /// A project's plain worktree `id` is deleted: its watch state goes, in
+    /// memory and on disk (off the UI thread), so a worktree made again
+    /// under its name starts from nothing.
+    pub(crate) fn forget_plain_pr_watch(&mut self, id: &str, cx: &mut Context<Self>) {
+        let scope = worktree_scope_id(id);
+        if self.pr_news_card.as_ref().is_some_and(|(t, _)| *t == scope) {
+            self.pr_news_card = None;
+        }
+        self.pr_watch.remove(&scope);
+        let path = watch::pr_watch_path(&self.data_dir, &scope);
+        let generation = watch::next_generation();
+        cx.background_spawn(async move {
+            if let Err(e) = watch::remove_if_newer(&path, generation) {
+                log::warn!("could not remove {}: {e}", path.display());
+            }
+        })
+        .detach();
+    }
+
+    /// The PRs the watcher should look at now: active tasks' members' and
+    /// projects' plain worktrees'.
     pub(crate) fn watch_targets(&self) -> Vec<WatchTarget> {
-        watch_targets_from(
+        let mut targets = watch_targets_from(
             self.task_store.active(),
             |m| {
                 self.manager
@@ -295,7 +384,17 @@ impl HarnessWorkspace {
                 Some((pr.state, pr.url.clone()))
             },
             |t, m| self.factory_run_owns_member(&t.id, &m.path),
-        )
+        );
+        targets.extend(plain_watch_targets_from(
+            self.manager.registry.entries(),
+            |root| self.repo_roots.iter().any(|r| r == root),
+            |e| {
+                let branch = self.plain_worktree_branch(e);
+                let pr = self.branch_status(&e.repo_root, &branch)?.pr.as_ref()?;
+                Some((pr.state, pr.url.clone()))
+            },
+        ));
+        targets
     }
 
     pub(crate) fn sync_pr_watch(&self) {
@@ -329,15 +428,21 @@ impl HarnessWorkspace {
         self.close_stale_pr_news_card();
         if let Some(label) = watch::news_label(&added) {
             // By slug and member: a legacy task's id is not its slug, and
-            // two legacy tasks can share one.
+            // two legacy tasks can share one. A plain worktree by its scope.
             let task = self
                 .task_store
                 .active()
                 .find(|t| t.slug == slug && t.members.iter().any(|m| m.worktree_id == worktree_id));
-            let name = task.map_or(slug.clone(), |t| t.name.clone());
+            let plain = self.plain_worktree_of_scope(&slug);
+            let name = match (task, plain) {
+                (Some(t), _) => t.name.clone(),
+                (None, Some(e)) => e.name.clone(),
+                (None, None) => slug.clone(),
+            };
             let repo = task
                 .and_then(|t| t.members.iter().find(|m| m.worktree_id == worktree_id))
                 .map(|m| m.repo.clone())
+                .or_else(|| plain.map(|e| e.repo.clone()))
                 .unwrap_or_default();
             crate::notifier::notify_pr_news(
                 &name,
@@ -382,12 +487,8 @@ impl HarnessWorkspace {
         task_id: &str,
         worktree_id: &str,
     ) -> Result<(PathBuf, u64), &'static str> {
-        let root = self
-            .task_store
-            .get(task_id)
-            .and_then(|t| t.members.iter().find(|m| m.worktree_id == worktree_id))
-            .map(|m| m.path.clone());
-        let key = a2a_broker::task_member_pane_key(task_id, worktree_id);
+        let root = self.scope_member_root(task_id, worktree_id);
+        let key = scope_pane_key(task_id, worktree_id);
         let (tabs, active): (Vec<(u64, bool)>, Option<u64>) =
             if let Some(pane) = self.panes.get(&key) {
                 let tabs = pane.tabs.iter().map(|t| (t.id, t.agent.is_some())).collect();
@@ -421,7 +522,8 @@ impl HarnessWorkspace {
             factory_owned,
             self.has_tmux,
             root,
-            self.agent_missing(task_id, Some(worktree_id)),
+            // STOPPED: the same key `agent_missing` reads for a task member.
+            self.missing_agents.contains(&key),
             &tabs,
             active,
         )
@@ -448,8 +550,11 @@ impl HarnessWorkspace {
         if self.pr_news_sending(task_id, worktree_id) {
             return;
         }
-        let Some(slug) = self.task_store.get(task_id).map(|t| t.slug.clone()) else {
-            return;
+        let slug = match self.task_store.get(task_id) {
+            Some(t) => t.slug.clone(),
+            // A plain worktree's state is keyed by its scope.
+            None if self.plain_worktree_of_scope(task_id).is_some() => task_id.to_string(),
+            None => return,
         };
         let Some(news) = self.pr_news(&slug, worktree_id).cloned() else {
             return;
@@ -462,7 +567,7 @@ impl HarnessWorkspace {
                 return;
             }
         };
-        let key = a2a_broker::task_member_pane_key(task_id, worktree_id);
+        let key = scope_pane_key(task_id, worktree_id);
         let session = crate::tmux::session_name(&key, tab_id);
         let repo_dir = self
             .manager
@@ -616,7 +721,7 @@ impl HarnessWorkspace {
             .get(&target.worktree_id)
             .map(|w| w.repo_root.clone())
         else {
-            self.set_error_note("This task's worktree is gone: nothing to merge from".to_string());
+            self.set_error_note("The worktree is gone: nothing to merge from".to_string());
             cx.notify();
             return;
         };
@@ -779,8 +884,9 @@ impl HarnessWorkspace {
         cx.notify();
     }
 
-    /// **Archive task**, offered once merged: the usual archive, with its
-    /// confirmation. Only ever on the user's click.
+    /// **Archive task** (a plain worktree's: **Archive worktree**), offered
+    /// once merged: the usual archive, with its confirmation. Only ever on
+    /// the user's click.
     pub(crate) fn archive_merged_task(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if !self
             .merge_dialog
@@ -793,7 +899,7 @@ impl HarnessWorkspace {
             return;
         };
         self.request_end(
-            dialog.task_id,
+            crate::workspace::plain_scope::scope_end_id(&dialog.task_id),
             crate::workspace::lifecycle::EndKind::Archive,
             window,
             cx,
@@ -859,6 +965,71 @@ mod tests {
         let keys: Vec<_> = targets.iter().map(|t| t.key.as_str()).collect();
         assert_eq!(keys, ["live/open", "live/draft"]);
         assert_eq!(targets[0].repo_dir, PathBuf::from("/repo"));
+    }
+
+    fn plain(id: &str, archived: bool, task: Option<&str>) -> worktrees::WorktreeEntry {
+        let (repo, slug) = id.split_once('/').unwrap();
+        worktrees::WorktreeEntry {
+            id: id.into(),
+            repo: repo.into(),
+            repo_root: PathBuf::from(format!("/repos/{repo}")),
+            branch: format!("feat/{slug}"),
+            task_slug: slug.into(),
+            name: slug.into(),
+            path: PathBuf::from(format!("/wt/{id}")),
+            session_file: None,
+            avatar: worktrees::Avatar::from_slug(slug),
+            pr_number: None,
+            created_at: String::new(),
+            archived,
+            agent_kind: Default::default(),
+            task_id: task.map(Into::into),
+            archived_at: None,
+        }
+    }
+
+    /// A project's plain worktree with an open PR is watched too, keyed by
+    /// its scope (never a task's `slug/worktree` key); archived ones, task
+    /// members (watched through their task) and closed PRs are not.
+    #[test]
+    fn watch_targets_include_plain_worktrees() {
+        let entries = vec![
+            plain("app/open", false, None),
+            plain("app/draft", false, None),
+            plain("app/old", true, None),
+            plain("app/member", false, Some("t")),
+            plain("app/merged", false, None),
+            plain("app/ghe", false, None),
+            // Its project was archived from the sidebar: no row to show it.
+            plain("gone/open", false, None),
+        ];
+        let listed = |root: &Path| root != Path::new("/repos/gone");
+        let targets = plain_watch_targets_from(&entries, listed, |e| match e.id.as_str() {
+            "app/draft" => Some((PrState::Draft, url(&e.id))),
+            "app/merged" => Some((PrState::Merged, url(&e.id))),
+            "app/ghe" => Some((PrState::Open, Some("https://ghe.example.com/o/r/pull/2".into()))),
+            _ => Some((PrState::Open, url(&e.id))),
+        });
+        let keys: Vec<_> = targets.iter().map(|t| t.key.as_str()).collect();
+        assert_eq!(keys, ["worktree:app/open", "worktree:app/draft"]);
+        assert_eq!(targets[0].repo_dir, PathBuf::from("/repos/app"));
+        // Its report lands on the worktree, whole id and all.
+        assert_eq!(
+            report_member("worktree:app/open", &url("app/open").unwrap(), &targets),
+            Some(("worktree:app/open", "app/open"))
+        );
+        // A task whose slug looks like a repo can't take a plain key.
+        let tasks = vec![task("app", false, &["open"])];
+        let task_keys: Vec<_> = watch_targets_from(
+            &tasks,
+            |_| Some(PathBuf::from("/repo")),
+            |m| Some((PrState::Open, url(&m.worktree_id))),
+            |_, _| false,
+        )
+        .into_iter()
+        .map(|t| t.key)
+        .collect();
+        assert!(task_keys.iter().all(|k| !keys.contains(&k.as_str())));
     }
 
     fn pr_with_comment_state() -> (PrWatch, Vec<ReviewComment>) {
@@ -1005,8 +1176,8 @@ mod tests {
     #[test]
     fn send_target_none_without_agent() {
         let root = PathBuf::from("/w/a");
-        let none = Err("No agent is running in this task");
-        assert_eq!(NO_AGENT, "No agent is running in this task");
+        let none = Err("No agent is running here");
+        assert_eq!(NO_AGENT, "No agent is running here");
         // Only shells.
         assert_eq!(
             send_target_from(false, true, Some(root.clone()), false, &[(1, false), (2, false)], Some(1)),
@@ -1073,6 +1244,12 @@ mod tests {
         assert_eq!(
             pr_feedback_path(Path::new("/data"), "t", "wt-1"),
             PathBuf::from("/data/tasks/t/pr-feedback-wt-1.md")
+        );
+        // A plain worktree's goes in its own state folder, not under tasks/
+        // and not in its checkout.
+        assert_eq!(
+            pr_feedback_path(Path::new("/data"), "worktree:app/x", "app/x"),
+            PathBuf::from("/data/worktree-state/app--x/pr-feedback.md")
         );
     }
 

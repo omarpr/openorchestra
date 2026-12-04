@@ -143,19 +143,30 @@ impl HarnessWorkspace {
         if !self.data.repos.iter().any(|r| r.name == repo) {
             return;
         }
-        self.open_new_task(window, cx);
+        self.open_new_task_with(Some(repo.to_string()), window, cx);
         if let Some(dialog) = self.new_task.as_mut() {
-            dialog.worktree_for = Some(repo.to_string());
             dialog.name.update(cx, |e, cx| {
                 e.set_placeholder_text("worktree name…", window, cx)
             });
-            // The ticket field open_new_task may have focused is hidden here.
+            // The name first: the form has no ticket field.
             window.focus(&dialog.name.focus_handle(cx), cx);
         }
     }
 
     /// Open the centered new-task dialog (TASKS `+`).
     pub(crate) fn open_new_task(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.open_new_task_with(None, window, cx);
+    }
+
+    /// Open the dialog as New Task, or (`worktree_for`) as a project's New
+    /// worktree form, which searches no tickets or issues: it shows no
+    /// picker ([`super::github_issues::tickets_searched`]).
+    fn open_new_task_with(
+        &mut self,
+        worktree_for: Option<String>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         if self.data.repos.is_empty() {
             self.set_note("add a project first".to_string());
             cx.notify();
@@ -179,9 +190,12 @@ impl HarnessWorkspace {
             if matches!(event, editor::EditorEvent::BufferEdited) {
                 if let Some(dialog) = ws.new_task.as_mut()
                     && dialog.name == editor
-                    && !editor.read(cx).text(cx).trim().is_empty()
                 {
-                    dialog.name_required = false;
+                    // A refused name is said until it changes.
+                    dialog.name_refusal = None;
+                    if !editor.read(cx).text(cx).trim().is_empty() {
+                        dialog.name_required = false;
+                    }
                 }
                 cx.notify();
             }
@@ -223,8 +237,12 @@ impl HarnessWorkspace {
             }
         });
         // With a ticket source, the ticket comes first (it names the task and
-        // fills the brief); otherwise the name.
-        let first = if self.ticket_sources() { &ticket_query } else { &name };
+        // fills the brief); otherwise, and in a worktree form, the name.
+        let first = if self.ticket_sources() && worktree_for.is_none() {
+            &ticket_query
+        } else {
+            &name
+        };
         window.focus(&first.focus_handle(cx), cx);
         let listed: Vec<&str> = self
             .factory
@@ -240,11 +258,12 @@ impl HarnessWorkspace {
             focus: ui::ModalFocus::new(cx),
             name,
             name_required: false,
+            name_refusal: None,
             brief,
             branch,
             auto_branch_shown: auto,
             _field_subs: [name_sub, brief_sub, branch_sub],
-            worktree_for: None,
+            worktree_for,
             factory: false,
             factory_brief_required: false,
             workflow,
@@ -494,6 +513,17 @@ impl HarnessWorkspace {
         if name.is_empty() {
             dialog.name_required = true;
             dialog.step = crate::workspace::factory::new_task_step_back(dialog.step);
+            window.focus(&dialog.name.focus_handle(cx), cx);
+            cx.notify();
+            return;
+        }
+        // A project's worktree whose name one of its worktrees already has:
+        // said under the Name field, the form left open with what was typed
+        // (the registry alone knows, so nothing is created or closed).
+        if let Some(repo) = &worktree_for
+            && let Some(why) = plain_worktree_name_refusal(&self.manager.registry, repo, &name)
+        {
+            dialog.name_refusal = Some(why);
             window.focus(&dialog.name.focus_handle(cx), cx);
             cx.notify();
             return;
@@ -1044,6 +1074,14 @@ impl HarnessWorkspace {
         let Some(task) = self.task_store.get(&task_id).filter(|t| t.archived).cloned() else {
             return;
         };
+        // Its project is gone from the sidebar: it would come back under
+        // nothing. Archived says so on its row.
+        let kind = crate::workspace::ui::archived_tasks::ArchivedKind::Task;
+        if let Some(why) = self.restore_missing_project(kind, &task_id) {
+            self.set_error_note(why);
+            cx.notify();
+            return;
+        }
         let entries: Vec<worktrees::WorktreeEntry> = task
             .members
             .iter()
@@ -1086,6 +1124,12 @@ impl HarnessWorkspace {
         else {
             return;
         };
+        let kind = crate::workspace::ui::archived_tasks::ArchivedKind::Worktree;
+        if let Some(why) = self.restore_missing_project(kind, &id) {
+            self.set_error_note(why);
+            cx.notify();
+            return;
+        }
         let root = self.data_dir.join("worktrees");
         self.restoring_task = Some(id.clone());
         self.set_note(format!("restoring ‘{}’…", entry.name));
@@ -1314,6 +1358,26 @@ pub(crate) fn plain_worktree_request(
     }
 }
 
+/// Why a plain worktree named `name` can't be made in project `repo`: a
+/// registered worktree of the project already has its name (its slug),
+/// live or archived. Needs no git, so the New worktree form can say it
+/// before it closes.
+pub(crate) fn plain_worktree_name_refusal(
+    registry: &Registry,
+    repo: &str,
+    name: &str,
+) -> Option<String> {
+    let taken = registry.get(&worktrees::WorktreeEntry::id_for(repo, &task_name_slug(name)))?;
+    Some(if taken.archived {
+        format!(
+            "An archived worktree is already named ‘{}’: restore or delete it from Archived first.",
+            taken.name
+        )
+    } else {
+        format!("A worktree named ‘{}’ already exists in {}.", taken.name, taken.repo)
+    })
+}
+
 /// Create a project's plain worktree: no task. Refuses a name a registered
 /// worktree of the project already has (live or archived) and a branch that
 /// already exists (as task creation does), then registers it under the typed
@@ -1326,18 +1390,8 @@ pub(crate) fn create_plain_worktree<R: worktrees::CommandRunner>(
 ) -> Result<String, String> {
     // The same name (its slug) as one already registered: said plainly, and
     // before git, rather than as the registry's duplicate-id error after it.
-    if let Some(taken) = manager
-        .registry
-        .get(&worktrees::WorktreeEntry::id_for(&req.repo, &req.task_slug))
-    {
-        return Err(if taken.archived {
-            format!(
-                "An archived worktree is already named ‘{}’: restore or delete it from Archived first.",
-                taken.name
-            )
-        } else {
-            format!("A worktree named ‘{}’ already exists in {}.", taken.name, taken.repo)
-        });
+    if let Some(refusal) = plain_worktree_name_refusal(&manager.registry, &req.repo, name) {
+        return Err(refusal);
     }
     if manager
         .git()
@@ -1517,6 +1571,49 @@ mod plain_worktree_tests {
         assert!(!manager.git().local_branch_exists(&repo, "other"));
     }
 
+    /// The New worktree form's same-name refusal needs only the registry,
+    /// so the submit can say it in the still-open form, before anything is
+    /// created or closed. A free name (or another project's) is no refusal.
+    #[test]
+    fn a_same_name_refusal_is_known_before_the_form_closes() {
+        let mut registry = Registry::new_at("/nonexistent/registry.json");
+        let mut live = worktrees::WorktreeEntry {
+            id: worktrees::WorktreeEntry::id_for("app", "login-spike"),
+            repo: "app".into(),
+            repo_root: PathBuf::from("/r/app"),
+            branch: "feat/login-spike".into(),
+            task_slug: "login-spike".into(),
+            name: "Login spike".into(),
+            path: PathBuf::from("/wt/app/login-spike"),
+            session_file: None,
+            avatar: worktrees::Avatar::from_slug("login-spike"),
+            pr_number: None,
+            created_at: "1".into(),
+            archived: false,
+            agent_kind: AgentKind::default(),
+            task_id: None,
+            archived_at: None,
+        };
+        registry.add(live.clone()).unwrap();
+        assert_eq!(
+            plain_worktree_name_refusal(&registry, "app", "login SPIKE"),
+            Some("A worktree named ‘Login spike’ already exists in app.".to_string())
+        );
+        assert_eq!(plain_worktree_name_refusal(&registry, "app", "other"), None);
+        assert_eq!(plain_worktree_name_refusal(&registry, "web", "Login spike"), None);
+        live.id = worktrees::WorktreeEntry::id_for("app", "old");
+        live.name = "Old".into();
+        live.archived = true;
+        registry.add(live).unwrap();
+        assert_eq!(
+            plain_worktree_name_refusal(&registry, "app", "old"),
+            Some(
+                "An archived worktree is already named ‘Old’: restore or delete it from Archived first."
+                    .to_string()
+            )
+        );
+    }
+
     /// An archived plain worktree comes back at its folder on its branch,
     /// through copies: nothing is written to the live records.
     #[test]
@@ -1583,6 +1680,7 @@ mod restore_tests {
             archived: true,
             agent_kind: AgentKind::default(),
             task_id: Some("x".into()),
+            archived_at: None,
         };
         let task = Task {
             id: "x".into(),

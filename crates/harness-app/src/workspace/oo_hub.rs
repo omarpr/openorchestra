@@ -8,10 +8,13 @@
 //! thread refreshes (a reader holds the lock only to copy out), types into
 //! tmux itself, and hands spawn requests to the UI through a channel.
 //!
-//! Who is an `oo` agent: an agent tab launched in a task's member folder or
-//! its coordinator pane, not a factory stage, which got a token at launch.
-//! A tab with no live token (a factory stage, an agent from before `oo`, a
-//! plain worktree) is not listed and gets nothing typed into it.
+//! Who is an `oo` agent: an agent tab launched in a task's member folder,
+//! its coordinator pane, or a project's plain worktree, not a factory
+//! stage, which got a token at launch. A plain worktree is its own
+//! one-member scope, hub task id `worktree:<registry id>`
+//! ([`crate::workspace::plain_scope`]). A tab with no live token (a factory
+//! stage, an agent from before `oo`, a main checkout) is not listed and gets
+//! nothing typed into it.
 
 use super::*;
 
@@ -63,17 +66,6 @@ pub(crate) fn oo_link_rows(
             (r.id.clone(), r.worktree_id.clone(), state.to_string())
         })
         .collect()
-}
-
-/// `(task_id, worktree_id)` an agent launched in pane `key` acts for, or
-/// `None` when it gets no `oo` identity: not a task pane (a plain worktree,
-/// a main checkout), or `excluded` ([`first_turn_excludes_oo`]). The
-/// coordinator's worktree id is [`a2a_broker::COORDINATOR_TENANT`].
-pub(crate) fn oo_scope(key: &str, excluded: bool) -> Option<(String, String)> {
-    if excluded {
-        return None;
-    }
-    a2a_broker::parse_task_member_pane_key(key).map(|(t, w)| (t.to_string(), w.to_string()))
 }
 
 /// An agent started on this first turn gets no `oo` identity: a factory
@@ -946,9 +938,16 @@ impl HarnessWorkspace {
             .unwrap_or_default()
     }
 
-    /// The selected task's connector rows (the chrome's chip).
+    /// The selected task's (or plain worktree's) connector rows (the
+    /// chrome's chip).
     pub(crate) fn oo_link_summary(&self) -> Vec<crate::workspace::ui::sidebar::links::A2aRow> {
-        match self.resolve().and_then(|r| r.task_id) {
+        let scope = self.resolve().and_then(|r| match r.task_id {
+            Some(tid) => Some(tid),
+            None => self
+                .plain_worktree(&r.key)
+                .map(|e| crate::workspace::plain_scope::worktree_scope_id(&e.id)),
+        });
+        match scope {
             Some(tid) => self.oo_link_rows_for(&tid),
             None => Vec::new(),
         }
@@ -1021,14 +1020,15 @@ impl HarnessWorkspace {
     }
 
     /// The `oo` part of an agent tab's launch environment: its identity when
-    /// it is a task agent ([`oo_scope`]), else nothing.
+    /// it is a task's agent or a plain worktree's ([`Self::oo_scope_of`]),
+    /// else nothing. Only agent tabs launch through here: a shell gets none.
     pub(crate) fn oo_launch_env(
         &self,
         r: &Resolved,
         tab_id: u64,
         excluded: bool,
     ) -> Vec<(String, String)> {
-        let Some((task_id, worktree_id)) = oo_scope(&r.key, excluded) else {
+        let Some((task_id, worktree_id)) = self.oo_scope_of(r, excluded) else {
             return Vec::new();
         };
         self.oo_mint_env(Identity {
@@ -1038,6 +1038,22 @@ impl HarnessWorkspace {
             role: Role::Agent,
         })
         .unwrap_or_default()
+    }
+
+    /// The `oo` scope an agent launched in pane `r` acts for: a task pane's
+    /// task and member, or for an active plain worktree's own pane (no task
+    /// resolved, its key its registry id) the worktree's scope.
+    pub(crate) fn oo_scope_of(&self, r: &Resolved, excluded: bool) -> Option<(String, String)> {
+        let task_less = r.task_id.is_none();
+        crate::workspace::plain_scope::oo_scope_for(&r.key, excluded, |key| {
+            task_less && self.plain_worktree(key).is_some()
+        })
+    }
+
+    /// The folder whose queued asks a new agent in pane `key` takes: a task
+    /// member's or a plain worktree's (the coordinator has none queued).
+    fn oo_flush_target(&self, key: &str) -> Option<(String, String)> {
+        flush_target(key, |k| self.plain_worktree(k).is_some())
     }
 
     /// Rebuild the hub's view of tasks and agent tabs.
@@ -1050,10 +1066,21 @@ impl HarnessWorkspace {
         o.host.set_snapshot(snap);
     }
 
-    /// Active tasks, home repo first, `members` in the order of `repos`.
+    /// Active tasks, home repo first, `members` in the order of `repos`;
+    /// then each project's active plain worktree as a one-member scope of
+    /// its own (named as its row is, slug = its scope id), so `oo spawn
+    /// --task` finds a task first when a name is both.
     fn oo_task_infos(&self) -> Vec<TaskInfo> {
-        self.task_store
+        let mut infos: Vec<TaskInfo> = self
+            .task_store
             .active()
+            .filter(|t| {
+                let ok = crate::workspace::plain_scope::task_id_listable(&t.id);
+                if !ok {
+                    log::warn!("oo: task id {:?} is in the plain worktrees' namespace; not listed", t.id);
+                }
+                ok
+            })
             .map(|t| {
                 let home = t.home_member().map(|m| m.worktree_id.clone());
                 let members: Vec<TaskMember> = t
@@ -1078,7 +1105,31 @@ impl HarnessWorkspace {
                     members,
                 }
             })
-            .collect()
+            .collect();
+        infos.extend(self.oo_plain_worktrees().map(|e| {
+            let scope = crate::workspace::plain_scope::worktree_scope_id(&e.id);
+            TaskInfo {
+                name: e.name.clone(),
+                slug: scope.clone(),
+                task_id: scope,
+                repos: vec![e.repo.clone()],
+                members: vec![TaskMember {
+                    repo: e.repo.clone(),
+                    worktree_id: e.id.clone(),
+                }],
+            }
+        }));
+        infos
+    }
+
+    /// The projects' plain worktrees `oo` lists: active, no task's, of a
+    /// project in the sidebar (a spawn card needs its row), and not being
+    /// archived or deleted.
+    fn oo_plain_worktrees(&self) -> impl Iterator<Item = &worktrees::WorktreeEntry> {
+        self.manager
+            .registry
+            .active()
+            .filter(|e| self.is_listed_plain_worktree(e) && !self.ending.contains_key(&e.id))
     }
 
     /// Every active task's panes (members, and the coordinator when it has
@@ -1089,7 +1140,14 @@ impl HarnessWorkspace {
         let tasks_root = self.data_dir.join("tasks");
         let live_sessions = self.oo.as_ref().and_then(|o| o.live.as_ref());
         let mut out = Vec::new();
-        for task in self.task_store.active() {
+        // Each scope's panes: `(scope, [(worktree id, repo, root, key)])`.
+        type ScopePanes = (String, Vec<(String, String, PathBuf, String)>);
+        let mut scopes: Vec<ScopePanes> = Vec::new();
+        for task in self
+            .task_store
+            .active()
+            .filter(|t| crate::workspace::plain_scope::task_id_listable(&t.id))
+        {
             let mut panes: Vec<(String, String, PathBuf)> = task
                 .members
                 .iter()
@@ -1102,8 +1160,24 @@ impl HarnessWorkspace {
                     worktrees::task_coordinator_dir(&tasks_root, &task.slug),
                 ));
             }
-            for (worktree_id, repo, root) in panes {
-                let key = a2a_broker::task_member_pane_key(&task.id, &worktree_id);
+            let panes = panes
+                .into_iter()
+                .map(|(w, repo, root)| {
+                    let key = a2a_broker::task_member_pane_key(&task.id, &w);
+                    (w, repo, root, key)
+                })
+                .collect();
+            scopes.push((task.id.clone(), panes));
+        }
+        // A plain worktree: its one pane, keyed by its registry id.
+        for e in self.oo_plain_worktrees() {
+            scopes.push((
+                crate::workspace::plain_scope::worktree_scope_id(&e.id),
+                vec![(e.id.clone(), e.repo.clone(), e.path.clone(), e.id.clone())],
+            ));
+        }
+        for (scope, panes) in scopes {
+            for (worktree_id, repo, root, key) in panes {
                 let (tabs, active): (Vec<(u64, AgentKind)>, Option<u64>) =
                     if let Some(pane) = self.panes.get(&key) {
                         let tabs = pane
@@ -1155,7 +1229,7 @@ impl HarnessWorkspace {
                     })
                     .collect();
                 out.push(PaneFacts {
-                    task_id: task.id.clone(),
+                    task_id: scope.clone(),
                     stopped: self.missing_agents.contains(&key),
                     worktree_id,
                     repo,
@@ -1210,7 +1284,7 @@ impl HarnessWorkspace {
         }
         // Without tmux nothing can be typed in; the coordinator has nothing
         // queued to it.
-        let (true, Some((task_id, worktree_id))) = (has_tmux, flush_target(key)) else {
+        let (true, Some((task_id, worktree_id))) = (has_tmux, self.oo_flush_target(key)) else {
             return;
         };
         let session = crate::tmux::session_name(key, tab);
@@ -1421,20 +1495,32 @@ impl HarnessWorkspace {
             .into_iter()
             .find(|k| k.as_str().eq_ignore_ascii_case(req.kind.trim()))
             .ok_or_else(|| format!("{} is not one of your agents", req.kind))?;
-        let key = a2a_broker::task_member_pane_key(&req.task_id, &req.worktree_id);
+        // A task's member, or a project's plain worktree (its own scope).
+        let key = crate::workspace::plain_scope::scope_pane_key(&req.task_id, &req.worktree_id);
+        let plain = crate::workspace::plain_scope::scope_worktree_id(&req.task_id).is_some();
         // A member that left the task resolves to the task's home: refuse.
         let target = self
-            .resolve_selection(&Selection::Task {
-                task_id: req.task_id.clone(),
-                member_id: Some(req.worktree_id.clone()),
-            })
-            .filter(|r| r.key == key)
+            .resolve_selection(&crate::workspace::plain_scope::scope_selection(
+                &req.task_id,
+                &req.worktree_id,
+            ))
+            .filter(|r| r.key == key && (!plain || r.task_id.is_none()))
             .ok_or_else(|| format!("{} is no longer in {}", req.repo, req.task_name))?;
-        let slug = self
-            .task_store
-            .get(&req.task_id)
-            .map(|t| t.slug.clone())
-            .ok_or_else(|| format!("{} is no longer active", req.task_name))?;
+        // Where a prompt too long for the launch line is saved: the task's
+        // `a2a/helpers`, or the plain worktree's state folder.
+        let helpers_dir = if plain {
+            self.plain_worktree_of_scope(&req.task_id)
+                .map(|e| ::oo_hub::worktree_state_dir(&self.data_dir, &e.id).join("helpers"))
+        } else {
+            self.task_store.get(&req.task_id).map(|t| {
+                self.data_dir
+                    .join("tasks")
+                    .join(&t.slug)
+                    .join("a2a")
+                    .join("helpers")
+            })
+        }
+        .ok_or_else(|| format!("{} is no longer active", req.task_name))?;
         let prompt = ::oo_hub::helper_opening_prompt(
             &req.from_name,
             &req.task_name,
@@ -1442,13 +1528,7 @@ impl HarnessWorkspace {
             &req.id,
             &req.message,
         );
-        let file = self
-            .data_dir
-            .join("tasks")
-            .join(&slug)
-            .join("a2a")
-            .join("helpers")
-            .join(format!("{}.md", req.id));
+        let file = helpers_dir.join(format!("{}.md", req.id));
         let (turn, to_file) = helper_turn(&prompt, &file);
         let prompt_file = if to_file {
             let written = file
@@ -1637,9 +1717,11 @@ pub(crate) fn oo_hub_failed_note(e: &std::io::Error) -> String {
 }
 
 /// The folder whose queued asks a new agent in pane `key` takes: a member
-/// folder's (the coordinator has none queued to it).
-pub(crate) fn flush_target(key: &str) -> Option<(String, String)> {
-    oo_scope(key, false).filter(|(_, w)| w != a2a_broker::COORDINATOR_TENANT)
+/// folder's, or a plain worktree's (`plain(key)`: `key` is an active plain
+/// worktree's registry id). The coordinator has none queued to it.
+pub(crate) fn flush_target(key: &str, plain: impl Fn(&str) -> bool) -> Option<(String, String)> {
+    crate::workspace::plain_scope::oo_scope_for(key, false, plain)
+        .filter(|(_, w)| w != a2a_broker::COORDINATOR_TENANT)
 }
 
 /// The tab closed: whatever token it had is refused from now on.
@@ -2108,7 +2190,7 @@ mod tests {
             ),
         ]);
         let key = member_key("wt-web");
-        let (task, wt) = flush_target(&key).unwrap();
+        let (task, wt) = flush_target(&key, |_| false).unwrap();
         assert_eq!(r.hub.flush_queued(&task, &wt, "12"), 1);
         let typed = r.term.typed.lock().unwrap().clone();
         assert_eq!(
@@ -2127,9 +2209,15 @@ mod tests {
         assert_eq!(r.hub.request(&id).unwrap().tab_id.as_deref(), Some("12"));
         // The coordinator pane takes nothing queued for a folder.
         assert_eq!(
-            flush_target(&a2a_broker::coordinator_pane_key("task-a")),
+            flush_target(&a2a_broker::coordinator_pane_key("task-a"), |_| true),
             None
         );
+        // A plain worktree's agent takes what was queued for its folder.
+        assert_eq!(
+            flush_target("app/x", |k| k == "app/x"),
+            Some(("worktree:app/x".to_string(), "app/x".to_string()))
+        );
+        assert_eq!(flush_target("main:app", |_| false), None);
     }
 
     #[test]
@@ -2189,8 +2277,11 @@ mod tests {
     }
 
     #[test]
-    fn launch_env_has_oo_vars_for_task_agents_only() {
+    fn launch_env_has_oo_vars_for_task_and_plain_worktree_agents_only() {
         // A task member's agent and the coordinator get an identity.
+        let oo_scope = |key: &str, excluded: bool| {
+            crate::workspace::plain_scope::oo_scope_for(key, excluded, |k| k == "app/plain")
+        };
         assert_eq!(
             oo_scope(&member_key("wt-api"), false),
             Some(("task-a".into(), "wt-api".into()))
@@ -2199,8 +2290,7 @@ mod tests {
             oo_scope(&a2a_broker::coordinator_pane_key("task-a"), false),
             Some(("task-a".into(), a2a_broker::COORDINATOR_TENANT.into()))
         );
-        // A factory stage agent does not, nor a review chat, nor a plain
-        // worktree or main.
+        // A factory stage agent does not, nor a review chat, nor main.
         assert_eq!(oo_scope(&member_key("wt-api"), true), None);
         let stage = FirstTurn::Stage {
             prompt: "p".into(),
@@ -2220,6 +2310,12 @@ mod tests {
         assert!(!first_turn_excludes_oo(None));
         assert_eq!(oo_scope("wt-plain-123", false), None);
         assert_eq!(oo_scope("main:api", false), None);
+        // An active plain worktree's agent acts for the worktree's own scope.
+        assert_eq!(
+            oo_scope("app/plain", false),
+            Some(("worktree:app/plain".into(), "app/plain".into()))
+        );
+        assert_eq!(oo_scope("app/plain", true), None);
 
         let dir = Path::new("/data/oo-hub/dev");
         let exe = Path::new("/Apps/openOrchestra.app/Contents/MacOS");

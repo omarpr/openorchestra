@@ -871,15 +871,16 @@ fn print_text(verb: Verb, v: &Value, out: &mut dyn Write, err: &mut dyn Write) {
 // ------------------------------------------------------------------- help
 
 const HELP: &str = "\
-oo: work with the other agents in this openOrchestra task.
+oo: work with the other agents in this openOrchestra task (or worktree: a
+project's worktree outside any task is a one-repo task of its own here).
 
 Usage: oo <command> [arguments] [options]
 
 Commands:
   oo agents                  List the agents in your task: name, agent kind,
                              repo, busy or idle, and which one is you.
-  oo tasks                   List the user's active tasks and their repos
-                             (for oo spawn --task).
+  oo tasks                   List the user's active tasks and worktrees and
+                             their repos (for oo spawn --task).
   oo ask <agent> <message>   Ask another agent in your task and wait for its
                              answer. <agent> is a name from oo agents: a repo
                              name or a helper's label.
@@ -942,8 +943,10 @@ pass to oo ask. You can only see and ask agents in your own task.
 const HELP_TASKS: &str = "\
 Usage: oo tasks [--json]
 
-List the user's active tasks: name, slug and repos (main repo first). Use a
-name or slug with oo spawn --task to bring a helper into another task.
+List the user's active tasks: name, slug and repos (main repo first). A
+project's worktree outside any task is listed too, with one repo and a slug
+starting with worktree:. Use a name or slug with oo spawn --task to bring a
+helper into another task or worktree.
 ";
 
 const HELP_ASK: &str = "\

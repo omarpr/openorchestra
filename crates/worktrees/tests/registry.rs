@@ -20,6 +20,7 @@ fn entry(repo: &str, slug: &str) -> WorktreeEntry {
         archived: false,
         agent_kind: AgentKind::default(),
         task_id: None,
+        archived_at: None,
     }
 }
 
@@ -189,4 +190,29 @@ fn avatar_initials_are_derived_and_stable() {
         Avatar::from_slug("nav-rework").color,
         Avatar::from_slug("nav-rework").color
     );
+}
+
+// ---- archived_at (additive field) -----------------------------------------
+
+#[test]
+fn archived_at_defaults_to_none_when_absent() {
+    let json = r#"{"id":"a/x","repo":"a","repo_root":"/r","branch":"b","task_slug":"x","name":"x","path":"/p","avatar":{"initials":"X","color":0},"created_at":"1"}"#;
+    let e: WorktreeEntry = serde_json::from_str(json).unwrap();
+    assert_eq!(e.archived_at, None);
+}
+
+#[test]
+fn archive_time_is_stamped_and_cleared_on_restore() {
+    let mut reg = Registry::new_at("/nonexistent/worktrees.json");
+    reg.add(entry("app", "x")).unwrap();
+    let id = WorktreeEntry::id_for("app", "x");
+    reg.mark_archived(&id).unwrap();
+    reg.set_archived_at(&id, Some("1800000000".into())).unwrap();
+    assert_eq!(reg.get(&id).unwrap().archived_at.as_deref(), Some("1800000000"));
+    // Restored: active again, and no longer stamped.
+    reg.mark_active(&id).unwrap();
+    let e = reg.get(&id).unwrap();
+    assert!(!e.archived);
+    assert_eq!(e.archived_at, None);
+    assert!(reg.set_archived_at("app/none", None).is_err());
 }

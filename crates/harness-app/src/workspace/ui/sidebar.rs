@@ -802,7 +802,7 @@ impl HarnessWorkspace {
         let menu_pr = pr_menu_target(task_pr);
         let menu_merge = task.members.first().filter(|_| !multi).and_then(|member| {
             super::merge_dialog::merge_target(
-                Some(&task.id),
+                &task.id,
                 &member.worktree_id,
                 task_pr,
                 self.factory_run_owns_member(&task.id, &member.path),
@@ -1173,7 +1173,7 @@ impl HarnessWorkspace {
             let pr = self.worktree_pull_request(&m.worktree_id, &m.branch);
             let pr_for_menu = pr_menu_target(pr);
             let merge_for_menu = super::merge_dialog::merge_target(
-                Some(&task.id),
+                &task.id,
                 &m.worktree_id,
                 pr,
                 self.factory_run_owns_member(&task.id, &m.path),
@@ -1540,9 +1540,17 @@ impl HarnessWorkspace {
                     }),
                 ))
             })
-            // What the task's agents said to each other (`oo`).
+            // What the task's (or a plain worktree's) agents said to each
+            // other (`oo`), by the scope they act for.
             .when_some(
-                menu.id.clone().filter(|id| self.task_store.get(id).is_some()),
+                menu.id.as_deref().and_then(|id| {
+                    if self.task_store.get(id).is_some() {
+                        Some(id.to_string())
+                    } else {
+                        self.plain_worktree(id)
+                            .map(|e| crate::workspace::plain_scope::worktree_scope_id(&e.id))
+                    }
+                }),
                 |d, task_id| {
                     d.child(self.menu_item(
                         hx,

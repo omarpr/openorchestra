@@ -172,13 +172,11 @@ fn gather(answers: Vec<(PathBuf, Vec<Option<Vec<forge::Issue>>>)>) -> (Vec<(Path
     (merged, failed)
 }
 
-/// The projects whose issues are searched: a worktree dialog's one project,
-/// else the ones ticked.
-fn search_repos(worktree_for: Option<&str>, chosen: &[String]) -> Vec<String> {
-    match worktree_for {
-        Some(one) => vec![one.to_string()],
-        None => chosen.to_vec(),
-    }
+/// Whether the dialog searches tickets and issues at all: New Task does;
+/// a project's New worktree form (`worktree_for`) shows no ticket picker,
+/// so it searches nothing.
+pub(crate) fn tickets_searched(worktree_for: Option<&str>) -> bool {
+    worktree_for.is_none()
 }
 
 impl super::HarnessWorkspace {
@@ -212,10 +210,9 @@ impl super::HarnessWorkspace {
 
     /// The directories of the projects the dialog will create its task in.
     pub(crate) fn github_repo_dirs(&self) -> Vec<PathBuf> {
-        let worktree_for = self.new_task.as_ref().and_then(|d| d.worktree_for.as_deref());
-        search_repos(worktree_for, &self.new_task_repos)
-            .into_iter()
-            .filter_map(|n| self.data.repos.iter().find(|r| r.name == n))
+        self.new_task_repos
+            .iter()
+            .filter_map(|n| self.data.repos.iter().find(|r| &r.name == n))
             .map(|r| r.repo_root.clone())
             .collect()
     }
@@ -227,7 +224,11 @@ impl super::HarnessWorkspace {
         if self.github.ready != Some(true) {
             return;
         }
-        let Some(dialog) = self.new_task.as_ref() else {
+        let Some(dialog) = self
+            .new_task
+            .as_ref()
+            .filter(|d| tickets_searched(d.worktree_for.as_deref()))
+        else {
             return;
         };
         let query = dialog.ticket_query.read(cx).text(cx).trim().to_string();
@@ -501,10 +502,9 @@ mod tests {
     }
 
     #[test]
-    fn a_worktree_dialog_searches_only_its_project() {
-        let chosen = vec!["a".to_string(), "b".to_string()];
-        assert_eq!(search_repos(Some("c"), &chosen), ["c"]);
-        assert_eq!(search_repos(None, &chosen), ["a", "b"]);
+    fn a_worktree_form_searches_no_tickets() {
+        assert!(!tickets_searched(Some("app")));
+        assert!(tickets_searched(None));
     }
 
     #[test]

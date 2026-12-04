@@ -2290,3 +2290,72 @@ fn a_failed_start_stops_serving() {
     // The accept thread held the hub (and through it the host) forever.
     wait_until(|| Arc::strong_count(&host) == 1);
 }
+
+// ---------------------------------------------------------------- plain worktrees
+
+/// A plain worktree is its own one-member scope: listed by `oo tasks` under
+/// its `worktree:<id>`, a spawn target by its name, its audit in its own
+/// state folder (never under `tasks/`), and revoked as a whole.
+#[test]
+fn a_plain_worktree_is_its_own_scope() {
+    let r = rig();
+    let scope = oo_hub::worktree_scope_id("app/fix-login");
+    r.host.tasks.lock().unwrap().push(TaskInfo {
+        name: "fix login".into(),
+        slug: scope.clone(),
+        task_id: scope.clone(),
+        repos: vec!["app".into()],
+        members: vec![member("app", "app/fix-login")],
+    });
+    r.host.agents.lock().unwrap().insert(
+        scope.clone(),
+        vec![agent("app", "app", "tab-w-app", "app/fix-login")],
+    );
+    let w_app = r
+        .hub
+        .mint(ident(&scope, "app/fix-login", "tab-w-app"))
+        .unwrap();
+
+    let (s, v) = post(&r.hub, &w_app, "/v1/tasks", json!({}));
+    assert_eq!(s, 200);
+    let listed = v["tasks"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|t| t["name"] == "fix login")
+        .cloned()
+        .expect("the worktree is listed");
+    assert_eq!(listed["slug"], scope.as_str());
+    assert_eq!(listed["repos"], json!(["app"]));
+    let (s, v) = post(&r.hub, &w_app, "/v1/agents", json!({}));
+    assert_eq!(s, 200, "{v}");
+
+    // Another task's agent can bring a helper into it by its name.
+    let (s, v) = post(
+        &r.hub,
+        &r.a_api,
+        "/v1/spawn",
+        json!({"kind": "codex", "task": "fix login", "text": "x"}),
+    );
+    assert!(s == 200 || s == 202, "{s} {v}");
+    let req = r.host.spawn_requests.lock().unwrap().last().cloned().unwrap();
+    assert_eq!(req.task_id, scope);
+    assert_eq!(req.worktree_id, "app/fix-login");
+
+    let audit = oo_hub::audit_path(&r.data_dir, &scope, &scope);
+    assert_eq!(
+        audit,
+        oo_hub::worktree_state_dir(&r.data_dir, "app/fix-login").join("audit.jsonl")
+    );
+    let text = std::fs::read_to_string(&audit).unwrap();
+    assert!(text.contains("\"oo.tasks\""), "{text}");
+    assert!(!r.data_dir.join("tasks").join(&scope).exists());
+
+    // Archived or deleted: its tokens stop working.
+    r.hub.hub().revoke_task(&scope);
+    let (s, _) = post(&r.hub, &w_app, "/v1/agents", json!({}));
+    assert_eq!(s, 401);
+    // Other tasks' agents are untouched.
+    let (s, _) = post(&r.hub, &r.a_api, "/v1/agents", json!({}));
+    assert_eq!(s, 200);
+}

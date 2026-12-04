@@ -169,11 +169,16 @@ impl HarnessWorkspace {
     ///
     /// This is the same context hook scripts get, handed to the tmux session so
     /// the pane's shell inherits it instead of having `export` lines typed into
-    /// it after setup runs. Empty for a target with no task: the vars describe a
-    /// task's worktree layout and mean nothing on a bare `main` checkout.
+    /// it after setup runs. A project's plain worktree gets what its setup
+    /// scripts get ([`plain_pane_env`]); a bare `main` checkout nothing. An
+    /// agent tab's `oo` identity is not in here: it is minted per agent tab
+    /// ([`Self::oo_launch_env`]).
     pub(crate) fn pane_env(&self, r: &Resolved) -> Vec<(String, String)> {
         let Some(task_id) = &r.task_id else {
-            return Vec::new();
+            return self
+                .plain_worktree(&r.key)
+                .map(plain_pane_env)
+                .unwrap_or_default();
         };
         let Some(task) = self.task_store.get(task_id) else {
             return Vec::new();
@@ -907,6 +912,57 @@ pub(crate) struct ResolvedLaunch {
     /// run there. The caller must not open a shell, and fails the stage.
     pub(crate) link_refused: Option<String>,
     pub(crate) kind_label: String,
+}
+
+/// `HARNESS_*` for a project's plain worktree `entry`: the context its
+/// setup scripts get (no task id, no home), for every tab of its pane.
+/// Never its `oo` identity: that is minted per agent tab, at launch
+/// ([`HarnessWorkspace::oo_launch_env`]), so a shell gets none.
+pub(crate) fn plain_pane_env(entry: &worktrees::WorktreeEntry) -> Vec<(String, String)> {
+    worktrees::HookEnv {
+        repo_root: entry.repo_root.clone(),
+        worktree: entry.path.clone(),
+        branch: entry.branch.clone(),
+        task_slug: entry.task_slug.clone(),
+        task_id: None,
+        home_worktree: None,
+    }
+    .to_map()
+    .into_iter()
+    .collect()
+}
+
+#[cfg(test)]
+mod plain_pane_env_tests {
+    use super::plain_pane_env;
+    use std::path::PathBuf;
+
+    #[test]
+    fn a_plain_worktree_pane_gets_its_context_but_no_oo_identity() {
+        let entry = worktrees::WorktreeEntry {
+            id: "app/x".into(),
+            repo: "app".into(),
+            repo_root: PathBuf::from("/r/app"),
+            branch: "feat/x".into(),
+            task_slug: "x".into(),
+            name: "X".into(),
+            path: PathBuf::from("/wt/app/x"),
+            session_file: None,
+            avatar: worktrees::Avatar::from_slug("x"),
+            pr_number: None,
+            created_at: "1".into(),
+            archived: false,
+            agent_kind: Default::default(),
+            task_id: None,
+            archived_at: None,
+        };
+        let env: std::collections::HashMap<_, _> = plain_pane_env(&entry).into_iter().collect();
+        assert_eq!(env["HARNESS_WORKTREE"], "/wt/app/x");
+        assert_eq!(env["HARNESS_REPO_ROOT"], "/r/app");
+        assert_eq!(env["HARNESS_BRANCH"], "feat/x");
+        assert!(!env.contains_key("HARNESS_TASK_ID"));
+        assert!(env.keys().all(|k| !k.starts_with("HARNESS_OO")), "{env:?}");
+    }
 }
 
 #[cfg(test)]

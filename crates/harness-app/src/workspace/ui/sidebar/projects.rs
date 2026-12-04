@@ -2,7 +2,9 @@
 //! rows, and the ARCHIVED list.
 
 use super::*;
+use crate::workspace::plain_scope::row_scope;
 use crate::workspace::remote::worktree_pane_key;
+use crate::workspace::ui::merge_dialog::plain_row_merge_target;
 use crate::workspace::sidebar_sort::{SidebarSort, sorted_by_name};
 
 /// What a project-menu item does when picked.
@@ -325,14 +327,17 @@ impl HarnessWorkspace {
         // Only a worktree no task owns gets a row here (see `project_rows`).
         let selected = !self.center_covered()
             && self.resolve().is_some_and(|r| r.path == wt.path);
-        // Counts live on the task member (the live status pass keeps them
-        // current); a worktree with no task has none to show.
+        // The live status pass keeps the counts current: a task member's on
+        // the member, a plain worktree's on its own row.
         let member = self
             .data
             .tasks
             .iter()
             .flat_map(|t| t.members.iter())
             .find(|m| m.worktree_id == wt.id);
+        // What the PR watcher, Merge and `oo` know this row by: its task, or
+        // for a plain worktree its own scope.
+        let scope = row_scope(wt.task_id.as_deref(), &wt.id);
         let look = self.agent_look(&wt.path);
         let agent = tile_state(
             self.agent_status.get(&wt.path).copied().unwrap_or(AgentState::Unknown),
@@ -365,9 +370,16 @@ impl HarnessWorkspace {
                 .child(wt.name.clone())
                 .into_any_element(),
         };
-        let counts = member.and_then(|m| git_counts(hx, m.ahead, m.behind, m.dirty));
+        let counts = match member {
+            Some(m) => git_counts(hx, m.ahead, m.behind, m.dirty),
+            None => git_counts(hx, wt.ahead, wt.behind, wt.dirty),
+        };
         let subtitle = project_card_details()
             .children(pr.map(|pr| pr_badge(hx, pr)))
+            // What is new on the PR, and helper requests waiting here, as a
+            // task member's row shows them.
+            .children(self.pr_news_chip(hx, &scope, &wt.id, cx))
+            .children(self.spawn_request_chip(hx, &scope, &wt.id, cx))
             .children(counts.map(|chip| chip.flex_shrink(1.0).min_w_0().overflow_hidden()))
             .children(status.and_then(|status| ci_badge(hx, status, self.anim_secs())));
         project_card()
@@ -387,13 +399,18 @@ impl HarnessWorkspace {
             // keyed on the owning task, since that is what those act on.
             .on_mouse_down(MouseButton::Right, {
                 let menu_id = wt.task_id.clone().unwrap_or_else(|| wt.id.clone());
+                let merge = match &wt.task_id {
+                    // A task's member merges from its task's row.
+                    Some(_) => None,
+                    None => plain_row_merge_target(None, &wt.id, pr),
+                };
                 let pr = pr_menu_target(pr);
                 cx.listener(move |ws, ev: &MouseDownEvent, _, cx| {
                     cx.stop_propagation();
                     ws.menu = Some(CardMenu {
                         id: Some(menu_id.clone()),
                         pr: pr.clone(),
-                        merge: None,
+                        merge: merge.clone(),
                         x: ev.position.x,
                         y: ev.position.y,
                     });

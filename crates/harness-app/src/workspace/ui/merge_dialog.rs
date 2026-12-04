@@ -1,9 +1,11 @@
-//! **Merge pull request**, from a task row's menu: the dialog that offers
-//! the repository's allowed merge methods, says why a merge is blocked, shows
-//! `gh`'s error as is, and once merged offers to archive the task.
+//! **Merge pull request**, from a task row's menu (or a project's plain
+//! worktree's): the dialog that offers the repository's allowed merge
+//! methods, says why a merge is blocked, shows `gh`'s error as is, and once
+//! merged offers to archive the task (or the worktree).
 
 use super::super::*;
 use super::dialogs::{Tone, dialog_button};
+use crate::workspace::plain_scope::{row_scope, scope_worktree_id};
 use forge::{MergeMethod, MergeMethods, MergeOutcome, PrState};
 
 /// Why the PR cannot be merged yet, or `None` when nothing we know of stops
@@ -30,12 +32,13 @@ pub(crate) fn method_order(m: &MergeMethods) -> Vec<MergeMethod> {
     .collect()
 }
 
-/// What a row's menu would merge: the member's PR, when the row is a task's
-/// (`task_id`) and the PR is open or draft with a URL. Plain worktrees,
-/// merged or closed PRs, and members an active factory run owns
-/// (`factory_owned`: the PR is the run's business) get no item.
+/// What a row's menu would merge: the member's PR, when it is open or
+/// draft with a URL. `scope` is the row's task, or for a project's plain
+/// worktree its own scope ([`crate::workspace::plain_scope`]). Merged or
+/// closed PRs, and members an active factory run owns (`factory_owned`: the
+/// PR is the run's business) get no item.
 pub(crate) fn merge_target(
-    task_id: Option<&str>,
+    scope: &str,
     worktree_id: &str,
     pr: Option<&forge::PrInfo>,
     factory_owned: bool,
@@ -45,12 +48,31 @@ pub(crate) fn merge_target(
         return None;
     }
     Some(MergeTarget {
-        task_id: task_id?.to_string(),
+        task_id: scope.to_string(),
         worktree_id: worktree_id.to_string(),
         number: pr.number,
         url: pr.url.clone()?,
         draft: pr.state == PrState::Draft,
     })
+}
+
+/// What a PROJECTS worktree row's menu would merge: its PR, under the
+/// row's scope ([`row_scope`]: the worktree's own when it has no task).
+pub(crate) fn plain_row_merge_target(
+    task_id: Option<&str>,
+    worktree_id: &str,
+    pr: Option<&forge::PrInfo>,
+) -> Option<MergeTarget> {
+    merge_target(&row_scope(task_id, worktree_id), worktree_id, pr, false)
+}
+
+/// The once-merged dialog's archive button: a task's, or (`members:
+/// None`) a plain worktree's.
+pub(crate) fn archive_button_label(members: Option<usize>) -> &'static str {
+    match members {
+        Some(_) => "Archive task",
+        None => "Archive worktree",
+    }
 }
 
 /// The dialog's PR line: number and title, or the number alone when the
@@ -64,11 +86,18 @@ fn merge_pr_line(number: u64, title: Option<&str>) -> String {
 
 /// What the dialog says once `gh` accepted the merge: its title, its line,
 /// and whether to offer **Archive task** (only once merged). `members`: how
-/// many worktrees the task has, all of which archiving removes.
-fn merge_done_copy(outcome: MergeOutcome, number: u64, members: usize) -> (String, String, bool) {
+/// many worktrees the task has, all of which archiving removes; `None` for
+/// a project's plain worktree, whose archive removes just it.
+fn merge_done_copy(
+    outcome: MergeOutcome,
+    number: u64,
+    members: Option<usize>,
+) -> (String, String, bool) {
     match outcome {
         MergeOutcome::Merged => {
-            let line = if members > 1 {
+            let line = if members.is_none() {
+                "The branch is kept. Archive the worktree to remove it.".to_string()
+            } else if let Some(members) = members.filter(|n| *n > 1) {
                 format!(
                     "The branch is kept. Archiving the task removes all {members} of its worktrees, not just this one."
                 )
@@ -94,14 +123,17 @@ impl HarnessWorkspace {
     /// The PR's title, from the forge status the row showed, while it is
     /// still known.
     fn merge_dialog_pr_title(&self, dialog: &MergeDialog) -> Option<String> {
-        let branch = self
-            .task_store
-            .get(&dialog.task_id)?
-            .members
-            .iter()
-            .find(|m| m.worktree_id == dialog.worktree_id)?
-            .branch
-            .clone();
+        let branch = match self.plain_worktree_of_scope(&dialog.task_id) {
+            Some(entry) => self.plain_worktree_branch(entry),
+            None => self
+                .task_store
+                .get(&dialog.task_id)?
+                .members
+                .iter()
+                .find(|m| m.worktree_id == dialog.worktree_id)?
+                .branch
+                .clone(),
+        };
         self.worktree_pull_request(&dialog.worktree_id, &branch)
             .map(|pr| pr.title.clone())
     }
@@ -156,7 +188,8 @@ impl HarnessWorkspace {
 
     /// The merge dialog: the PR, the repository's allowed methods (squash
     /// first, preselected), why a merge is blocked, gh's error as is, and
-    /// **Merge** / **Cancel**. Once merged: **Archive task** and **Close**.
+    /// **Merge** / **Cancel**. Once merged: **Archive task** (a plain
+    /// worktree's: **Archive worktree**) and **Close**.
     pub(crate) fn render_merge_dialog(
         &self,
         hx: &HarnessTheme,
@@ -171,10 +204,15 @@ impl HarnessWorkspace {
             .child(merge_pr_line(number, title.as_deref()));
 
         if let Some(outcome) = dialog.done {
-            let members = self
-                .task_store
-                .get(&dialog.task_id)
-                .map_or(1, |t| t.members.len());
+            // `None`: a project's plain worktree, archived on its own.
+            let members = match scope_worktree_id(&dialog.task_id) {
+                Some(_) => None,
+                None => Some(
+                    self.task_store
+                        .get(&dialog.task_id)
+                        .map_or(1, |t| t.members.len()),
+                ),
+            };
             let (heading, line, offer_archive) = merge_done_copy(outcome, number, members);
             let close_tone = if offer_archive { Tone::Neutral } else { Tone::Primary };
             let card = self
@@ -199,7 +237,12 @@ impl HarnessWorkspace {
                         )
                         .when(offer_archive, |d| {
                             d.child(
-                                dialog_button(hx, "merge-archive", "Archive task", Tone::Primary)
+                                dialog_button(
+                                    hx,
+                                    "merge-archive",
+                                    archive_button_label(members),
+                                    Tone::Primary,
+                                )
                                     .on_click(cx.listener(|ws, _, window, cx| {
                                         ws.archive_merged_task(window, cx)
                                     })),
@@ -345,31 +388,45 @@ mod tests {
 
     #[test]
     fn done_copy_offers_archive_only_once_merged() {
-        let (h, line, archive) = merge_done_copy(MergeOutcome::Merged, 42, 1);
+        let (h, line, archive) = merge_done_copy(MergeOutcome::Merged, 42, Some(1));
         assert_eq!(h, "Merged #42");
         assert_eq!(line, "The branch is kept. Archive the task to remove its worktree.");
         assert!(archive);
-        let (_, line, archive) = merge_done_copy(MergeOutcome::Merged, 42, 3);
+        let (_, line, archive) = merge_done_copy(MergeOutcome::Merged, 42, Some(3));
         assert_eq!(
             line,
             "The branch is kept. Archiving the task removes all 3 of its worktrees, not just this one."
         );
         assert!(archive);
-        let (h, line, archive) = merge_done_copy(MergeOutcome::Queued, 42, 1);
+        let (h, line, archive) = merge_done_copy(MergeOutcome::Queued, 42, Some(1));
         assert_eq!(h, "Added to the merge queue");
         assert_eq!(line, "GitHub merges #42 once the queue's checks pass.");
         assert!(!archive);
-        let (h, _, archive) = merge_done_copy(MergeOutcome::Unconfirmed, 42, 1);
+        let (h, _, archive) = merge_done_copy(MergeOutcome::Unconfirmed, 42, Some(1));
         assert_eq!(h, "Asked GitHub to merge #42");
         assert!(!archive);
     }
 
+    /// A plain worktree's merge offers to archive the worktree, as a task's
+    /// offers to archive the task.
     #[test]
-    fn merge_item_only_for_open_task_prs() {
+    fn a_plain_worktrees_merge_offers_to_archive_the_worktree() {
+        let (h, line, archive) = merge_done_copy(MergeOutcome::Merged, 42, None);
+        assert_eq!(h, "Merged #42");
+        assert_eq!(line, "The branch is kept. Archive the worktree to remove it.");
+        assert!(archive);
+        assert_eq!(archive_button_label(None), "Archive worktree");
+        assert_eq!(archive_button_label(Some(1)), "Archive task");
+        let (_, _, archive) = merge_done_copy(MergeOutcome::Queued, 42, None);
+        assert!(!archive);
+    }
+
+    #[test]
+    fn merge_item_only_for_open_prs() {
         let url = "https://github.com/o/r/pull/42";
         let open = pr(PrState::Open, Some(url));
         assert_eq!(
-            merge_target(Some("t"), "w", Some(&open), false),
+            merge_target("t", "w", Some(&open), false),
             Some(MergeTarget {
                 task_id: "t".into(),
                 worktree_id: "w".into(),
@@ -379,15 +436,28 @@ mod tests {
             })
         );
         let draft = pr(PrState::Draft, Some(url));
-        assert!(merge_target(Some("t"), "w", Some(&draft), false).is_some_and(|t| t.draft));
-        // A plain worktree (no task) never offers it.
-        assert_eq!(merge_target(None, "w", Some(&open), false), None);
+        assert!(merge_target("t", "w", Some(&draft), false).is_some_and(|t| t.draft));
         // Nothing to merge: merged, closed, no PR, or no URL to merge by.
-        assert_eq!(merge_target(Some("t"), "w", Some(&pr(PrState::Merged, Some(url))), false), None);
-        assert_eq!(merge_target(Some("t"), "w", Some(&pr(PrState::Closed, Some(url))), false), None);
-        assert_eq!(merge_target(Some("t"), "w", None, false), None);
-        assert_eq!(merge_target(Some("t"), "w", Some(&pr(PrState::Open, None)), false), None);
+        assert_eq!(merge_target("t", "w", Some(&pr(PrState::Merged, Some(url))), false), None);
+        assert_eq!(merge_target("t", "w", Some(&pr(PrState::Closed, Some(url))), false), None);
+        assert_eq!(merge_target("t", "w", None, false), None);
+        assert_eq!(merge_target("t", "w", Some(&pr(PrState::Open, None)), false), None);
         // A member an active factory run owns: the run merges it.
-        assert_eq!(merge_target(Some("t"), "w", Some(&open), true), None);
+        assert_eq!(merge_target("t", "w", Some(&open), true), None);
+    }
+
+    /// A project's plain worktree row offers Merge too, under the
+    /// worktree's own scope (its PR news and archive go by it).
+    #[test]
+    fn merge_is_offered_on_a_plain_worktrees_row() {
+        let url = "https://github.com/o/r/pull/7";
+        let open = pr(PrState::Open, Some(url));
+        let target = plain_row_merge_target(None, "app/x", Some(&open)).unwrap();
+        assert_eq!(target.task_id, "worktree:app/x");
+        assert_eq!(target.worktree_id, "app/x");
+        assert_eq!(target.number, 42);
+        assert_eq!(plain_row_merge_target(None, "app/x", None), None);
+        let merged = pr(PrState::Merged, Some(url));
+        assert_eq!(plain_row_merge_target(None, "app/x", Some(&merged)), None);
     }
 }

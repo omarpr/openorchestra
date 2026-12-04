@@ -91,19 +91,19 @@ worktrees and agents.
   that hands each repo its part with `oo`. Setup and teardown hooks can prepare
   or clean up worktrees. Archived tasks keep their branches and can be
   restored from Archived in the sidebar.
-- **Agents work together.** Every task agent you open gets an `oo` command: it
-  lists the task's agents, asks one a question and gets the answer typed into
-  its terminal, and can ask you to let a helper agent join any task. A helper
-  opens as a new tab only once you approve it. The task's menu has an Agent
-  activity view of who asked whom. A short `openorchestra-oo` skill teaches
+- **Agents work together.** Every agent you open in a task or a project's
+  worktree gets an `oo` command: it lists the agents there, asks one a question
+  and gets the answer typed into its terminal, and can ask you to let a helper
+  agent join any task or worktree. A helper opens as a new tab only once you
+  approve it. The row's menu has an Agent activity view of who asked whom. A short `openorchestra-oo` skill teaches
   Claude Code, Codex, Antigravity and other agents that read `~/.agents/skills`
   how to use it; Settings → Agents turns it off.
 - **Agent and shell tabs.** Run Claude Code, Codex, Google Antigravity, Grok, Kimi,
   Muse Code, OpenCode, pi or a custom CLI. tmux keeps sessions running when you quit and lets you reattach
   when you reopen the app. The sidebar tracks agent activity, Git changes, pull
   requests, and CI. Native notifications take you back to agents that need input.
-  A task's pull request is watched for review comments, failing CI and merge
-  conflicts, and you can merge it from the task's menu.
+  A task's or worktree's pull request is watched for review comments, failing
+  CI and merge conflicts, and you can merge it from its row's menu.
 - **Embedded Zed editor.** Open the editor with `⌘E`. Browse files, quick-open
   with `⌘P`, search the project, preview Markdown, and use syntax highlighting
   and language-server support.

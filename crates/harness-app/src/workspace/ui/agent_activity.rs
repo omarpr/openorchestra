@@ -1,6 +1,7 @@
 //! Agent activity: a task menu's **Agent activity** lists what the task's
 //! agents did through `oo` (asks, replies, helper requests and answers),
-//! newest first, from the task's `a2a/audit.jsonl`. Read off the UI thread
+//! newest first, from the task's `a2a/audit.jsonl` (a plain worktree's menu: its own,
+//! `::oo_hub::audit_path`). Read off the UI thread
 //! when the dialog opens; render only reads the rows.
 
 use super::super::factory_board::local_offset_secs;
@@ -146,21 +147,22 @@ fn row_of(line: &str, offset_secs: i32) -> Option<(Option<i64>, ActivityRow)> {
 }
 
 impl HarnessWorkspace {
-    /// Open the Agent activity dialog for task `task_id`, reading its audit
-    /// log off the UI thread.
+    /// Open the Agent activity dialog for task `task_id` (or a plain
+    /// worktree's scope), reading its audit log off the UI thread, where
+    /// the hub writes it ([`::oo_hub::audit_path`]).
     pub(crate) fn open_agent_activity(&mut self, task_id: &str, cx: &mut Context<Self>) {
-        let Some(task) = self.task_store.get(task_id) else {
-            return;
+        let (slug, name) = match self.task_store.get(task_id) {
+            Some(task) => (task.slug.clone(), task.name.clone()),
+            None => match self.plain_worktree_of_scope(task_id) {
+                // A plain worktree's slug in the hub is its scope.
+                Some(e) => (task_id.to_string(), e.name.clone()),
+                None => return,
+            },
         };
-        let path = self
-            .data_dir
-            .join("tasks")
-            .join(&task.slug)
-            .join("a2a")
-            .join("audit.jsonl");
+        let path = ::oo_hub::audit_path(&self.data_dir, task_id, &slug);
         self.agent_activity = Some(AgentActivity {
             task_id: task_id.to_string(),
-            task_name: task.name.clone(),
+            task_name: name,
             rows: None,
         });
         cx.notify();

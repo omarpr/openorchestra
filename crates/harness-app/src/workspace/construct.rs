@@ -1035,6 +1035,7 @@ mod tests {
                 archived: false,
                 agent_kind: AgentKind::default(),
                 task_id: None,
+                archived_at: None,
             })
             .unwrap();
         registry.save().unwrap();

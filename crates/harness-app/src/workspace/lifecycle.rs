@@ -436,11 +436,12 @@ impl HarnessWorkspace {
     pub(crate) fn start_end(&mut self, plan: EndPlan, window: &mut Window, cx: &mut Context<Self>) {
         self.end_confirm = None;
         self.ending.insert(plan.id.clone(), plan.kind);
+        // Its agents' `oo` tokens and open requests end with it: a task's,
+        // or a plain worktree's own scope.
+        self.oo_task_ended(&ended_oo_scope(&plan), cx);
 
         if let Some(tid) = &plan.task_id {
             self.shutdown_task_broker(tid);
-            // Its agents' `oo` tokens and open requests end with it.
-            self.oo_task_ended(tid, cx);
             // Its Factory tabs go with its panes, and their run pane too.
             self.task_run_panes.remove(tid);
             for m in &plan.members {
@@ -518,13 +519,25 @@ impl HarnessWorkspace {
         let mut errors = outcome.errors;
         for wid in &outcome.done {
             let r = match plan.kind {
+                // A plain worktree is stamped, so Archived lists it by when
+                // it went (a task's record carries its own stamp).
                 EndKind::Archive => self
                     .manager
                     .registry
                     .mark_archived(wid)
+                    .and_then(|()| match plan.task_id {
+                        None => self.manager.registry.set_archived_at(wid, Some(now_stamp())),
+                        Some(_) => Ok(()),
+                    })
                     .map_err(|e| e.to_string()),
                 EndKind::Delete => {
                     self.manager.registry.remove(wid);
+                    // A plain worktree's PR watch state goes with it, as a
+                    // task's does: one made again under its name starts
+                    // from nothing.
+                    if plan.task_id.is_none() {
+                        self.forget_plain_pr_watch(wid, cx);
+                    }
                     Ok(())
                 }
             };
@@ -603,6 +616,15 @@ impl HarnessWorkspace {
             }
         }
         self.run_visible_setup_hooks(window, cx);
+    }
+}
+
+/// The `oo` scope whose tokens and requests end with `plan`: its task's
+/// id, or a plain worktree's own scope.
+pub(crate) fn ended_oo_scope(plan: &EndPlan) -> String {
+    match &plan.task_id {
+        Some(tid) => tid.clone(),
+        None => crate::workspace::plain_scope::worktree_scope_id(&plan.id),
     }
 }
 
@@ -996,5 +1018,23 @@ mod tests {
         let out = run_end(&plan, &data_dir);
         assert_eq!(out.done, vec!["app/x".to_string()], "{:?}", out.errors);
         assert!(out.errors.is_empty(), "{:?}", out.errors);
+    }
+    /// Archiving or deleting revokes the `oo` scope its agents hold: a
+    /// task's id, or a plain worktree's own scope.
+    #[test]
+    fn ending_revokes_the_task_or_the_plain_worktrees_scope() {
+        let tmp = tempfile::tempdir().unwrap();
+        let task = delete_plan(archived_member(tmp.path(), tmp.path().join("wt")));
+        assert_eq!(ended_oo_scope(&task), "x");
+        for kind in [EndKind::Archive, EndKind::Delete] {
+            let plain = EndPlan {
+                kind,
+                id: "app/x".into(),
+                task_id: None,
+                task_slug: None,
+                ..delete_plan(archived_member(tmp.path(), tmp.path().join("wt")))
+            };
+            assert_eq!(ended_oo_scope(&plain), "worktree:app/x");
+        }
     }
 }
