@@ -915,6 +915,29 @@ fn queued_ask_to_a_dead_tab_is_answered_by_the_folder() {
 }
 
 #[test]
+fn asker_cannot_answer_its_own_queued_ask() {
+    let r = rig();
+    // An agent in the web folder that holds no "web" name asks web: queued
+    // for the folder, which it sits in itself.
+    let me = r
+        .hub
+        .mint(ident("task-a", "wt-a-web", "tab-a-web-x"))
+        .unwrap();
+    let (_, v) = post(&r.hub, &me, "/v1/ask", json!({"to": "web", "text": "q"}));
+    assert_eq!(v["state"], "queued", "{v}");
+    let id = v["id"].as_str().unwrap().to_string();
+    let (s, _) = post(&r.hub, &me, "/v1/reply", json!({"id": id, "text": "self"}));
+    assert_eq!(s, 404);
+    // Another agent that opens in the folder still answers it.
+    let web = r
+        .hub
+        .mint(ident("task-a", "wt-a-web", "tab-a-web"))
+        .unwrap();
+    let (s, _) = post(&r.hub, &web, "/v1/reply", json!({"id": id, "text": "pong"}));
+    assert_eq!(s, 200);
+}
+
+#[test]
 fn cross_task_spawn_always_asks() {
     let r = rig();
     // "Always allow" on for the caller's own task...

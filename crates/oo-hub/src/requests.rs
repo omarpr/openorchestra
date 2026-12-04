@@ -102,14 +102,17 @@ pub struct Request {
 impl Request {
     /// The asked agent (or helper, or an agent that opened in a queued
     /// request's folder) may reply. A queued ask never learns which tab got
-    /// it, so the folder is the address.
+    /// it, so the folder is the address, minus the asker itself (it may sit
+    /// in the folder it asked).
     pub fn may_reply(&self, who: &Identity) -> bool {
         if who.task_id != self.task_id {
             return false;
         }
         match (&self.tab_id, self.kind, self.state) {
             (Some(tab), _, _) => &who.tab_id == tab,
-            (None, RequestKind::Ask, _) => who.worktree_id == self.worktree_id,
+            (None, RequestKind::Ask, _) => {
+                who.worktree_id == self.worktree_id && who.tab_id != self.from.tab_id
+            }
             (None, RequestKind::Spawn, _) => false,
         }
     }
