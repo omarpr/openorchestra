@@ -22,7 +22,10 @@
 //!   settings can't be read, or there is no home to find them in, the launch
 //!   goes without ours too: losing the status pill is better than losing
 //!   their hooks. "Their settings" is every file Muse might read, the login
-//!   shell's `XDG_CONFIG_HOME` included (see `settings_candidates`).
+//!   shell's `XDG_CONFIG_HOME` included (see `settings_candidates`). The app
+//!   asks that shell once, at startup: a probe that times out leaves Muse
+//!   without status until the app restarts, which is intended (it fails
+//!   closed).
 //!
 //! **Licensing:** Muse Code is the user's own installed CLI, resolved from
 //! `$PATH` and spawned as a separate process. Nothing is bundled or linked.
@@ -122,12 +125,15 @@ fn settings_candidates_from(
     use crate::LoginShellConfigHome as Login;
     let login = match login_config_home {
         Login::Unknown => return Vec::new(),
-        Login::Set(dir) if !dir.as_os_str().is_empty() => Some(dir.clone()),
-        Login::Set(_) | Login::Unset | Login::NotAsked => None,
+        // Relative: no telling where the pane's shell resolves it from.
+        Login::Set(dir) if !dir.is_absolute() => return Vec::new(),
+        Login::Set(dir) => Some(dir.clone()),
+        Login::Unset | Login::NotAsked => None,
     };
     let set = |name: &str| var(name).filter(|v| !v.is_empty()).map(PathBuf::from);
     let dirs = [
-        set("XDG_CONFIG_HOME"),
+        // A relative one is invalid (the XDG spec has it ignored).
+        set("XDG_CONFIG_HOME").filter(|d| d.is_absolute()),
         login,
         set("HOME").map(|h| h.join(".config")),
         set("USERPROFILE").map(|h| h.join(".config")),
@@ -294,6 +300,9 @@ mod tests {
 
     #[test]
     fn settings_are_looked_for_everywhere_muse_might_read_them() {
+        // Absolute on every platform (`/x` isn't on Windows).
+        let root = std::env::temp_dir();
+        let [x, l, h, u] = ["x", "l", "h", "u"].map(|d| root.join(d).to_string_lossy().into_owned());
         let at = |vars: &[(&str, &str)], login: Option<&str>| {
             let login = login.map_or(crate::LoginShellConfigHome::NotAsked, |d| {
                 crate::LoginShellConfigHome::Set(PathBuf::from(d))
@@ -301,33 +310,49 @@ mod tests {
             settings_candidates_from(env(vars), &login)
         };
         let file = |base: &str| Path::new(base).join("muse").join("settings.json");
+        let config = |base: &str| file(&Path::new(base).join(".config").to_string_lossy());
         assert_eq!(
-            at(&[("XDG_CONFIG_HOME", "/x"), ("HOME", "/h"), ("USERPROFILE", "/u")], Some("/l")),
-            [file("/x"), file("/l"), file("/h/.config"), file("/u/.config")]
+            at(&[("XDG_CONFIG_HOME", &x), ("HOME", &h), ("USERPROFILE", &u)], Some(&l)),
+            [file(&x), file(&l), config(&h), config(&u)]
         );
         // The login shell's XDG_CONFIG_HOME, when the app has none of its own.
-        assert_eq!(at(&[("HOME", "/h")], Some("/l")), [file("/l"), file("/h/.config")]);
+        assert_eq!(at(&[("HOME", &h)], Some(&l)), [file(&l), config(&h)]);
         // Empty means unset; the same folder twice is looked at once.
-        assert_eq!(
-            at(&[("XDG_CONFIG_HOME", ""), ("HOME", "/h")], Some("/h/.config")),
-            [file("/h/.config")]
-        );
-        assert_eq!(at(&[("HOME", ""), ("USERPROFILE", "/u")], None), [file("/u/.config")]);
+        let h_config = Path::new(&h).join(".config").to_string_lossy().into_owned();
+        assert_eq!(at(&[("XDG_CONFIG_HOME", ""), ("HOME", &h)], Some(&h_config)), [config(&h)]);
+        assert_eq!(at(&[("HOME", ""), ("USERPROFILE", &u)], None), [config(&u)]);
         assert!(at(&[], None).is_empty(), "no home: nowhere to look");
         // Asked, and the shell gave no answer: it may set one we can't see.
-        let home = env(&[("HOME", "/h")]);
+        let home_vars = [("HOME", h.as_str())];
+        let home = env(&home_vars);
         assert!(settings_candidates_from(&home, &crate::LoginShellConfigHome::Unknown).is_empty());
         assert_eq!(
             settings_candidates_from(&home, &crate::LoginShellConfigHome::Unset),
-            [file("/h/.config")]
+            [config(&h)]
         );
+    }
+
+    // A relative XDG_CONFIG_HOME names no folder Muse would settle on (the
+    // XDG spec has it ignored). The app's own is skipped; the login shell's
+    // makes where Muse looks unknown.
+    #[test]
+    fn a_relative_config_home_is_not_taken_as_a_place_to_look() {
+        let h = std::env::temp_dir().join("h").to_string_lossy().into_owned();
+        let config = Path::new(&h).join(".config").join("muse").join("settings.json");
+        let vars = [("XDG_CONFIG_HOME", "rel/cfg"), ("HOME", h.as_str())];
+        assert_eq!(
+            settings_candidates_from(env(&vars), &crate::LoginShellConfigHome::NotAsked),
+            [config]
+        );
+        let login = crate::LoginShellConfigHome::Set(PathBuf::from("rel/cfg"));
+        assert!(settings_candidates_from(env(&vars), &login).is_empty());
     }
 
     // The only test that sets it: what the app records from the login
     // shell is where a real launch looks.
     #[test]
     fn a_launch_looks_in_the_login_shells_config_dir() {
-        let login = Path::new("/from-login-shell");
+        let login = &std::env::temp_dir().join("from-login-shell");
         crate::set_login_shell_config_home(crate::LoginShellConfigHome::Set(login.to_path_buf()));
         let candidates = settings_candidates();
         crate::set_login_shell_config_home(crate::LoginShellConfigHome::NotAsked);

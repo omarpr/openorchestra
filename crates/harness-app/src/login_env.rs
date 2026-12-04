@@ -65,11 +65,14 @@ fn extract(raw: &str) -> Option<String> {
 
 /// What the shell's answer (`None`: it gave none) says of its
 /// `XDG_CONFIG_HOME`. No markers is no answer, not "unset": Muse's hooks
-/// stay off rather than replace hooks in a config dir we can't see.
+/// stay off rather than replace hooks in a config dir we can't see. Nor is
+/// a relative value a place: where the agent's shell resolves it from is
+/// anyone's guess.
 fn extract_config_home(raw: Option<&str>) -> LoginShellConfigHome {
     match raw.and_then(|raw| fenced(raw, XDG_BEGIN, XDG_END)) {
         None => LoginShellConfigHome::Unknown,
         Some("") => LoginShellConfigHome::Unset,
+        Some(dir) if !std::path::Path::new(dir).is_absolute() => LoginShellConfigHome::Unknown,
         Some(dir) => LoginShellConfigHome::Set(dir.into()),
     }
 }
@@ -174,12 +177,30 @@ fn launched_without_a_shell() -> bool {
     !std::io::stdout().is_terminal() && !std::io::stdin().is_terminal()
 }
 
+/// What is known of the login shell's `XDG_CONFIG_HOME` when it won't be
+/// asked; `None` when it will. Started from a shell, this process already has
+/// that shell's environment. Started from Finder with the probe turned off
+/// (`HARNESS_NO_LOGIN_PATH`), nothing is known, and treating this process's
+/// own environment as the shell's would let Muse's hooks replace the user's.
+fn config_home_without_probe(
+    probe_off: bool,
+    launched_without_a_shell: bool,
+) -> Option<LoginShellConfigHome> {
+    match (probe_off, launched_without_a_shell) {
+        (_, false) => Some(LoginShellConfigHome::NotAsked),
+        (true, true) => Some(LoginShellConfigHome::Unknown),
+        (false, true) => None,
+    }
+}
+
 /// Repair `PATH` in place when this process was launched without a shell.
 ///
 /// Call once, first thing in `main`, before any thread exists: setting an
 /// environment variable races with any other thread reading one.
 pub fn hydrate_path() {
-    if std::env::var_os("HARNESS_NO_LOGIN_PATH").is_some() || !launched_without_a_shell() {
+    let skip = std::env::var_os("HARNESS_NO_LOGIN_PATH").is_some();
+    if let Some(known) = config_home_without_probe(skip, launched_without_a_shell()) {
+        agent_runtime::set_login_shell_config_home(known);
         return;
     }
     let raw = ask_login_shell(&probe_script());
@@ -314,14 +335,17 @@ mod tests {
 
     #[test]
     fn the_shells_config_home_comes_back_when_it_sets_one() {
+        // Absolute on every platform (`/x` isn't on Windows).
+        let cfg = std::env::temp_dir().join(".cfg");
         let raw = format!(
-            "banner\n{BEGIN}/usr/bin{END}\n{XDG_BEGIN}/Users/x/.cfg{XDG_END}\n"
+            "banner\n{BEGIN}/usr/bin{END}\n{XDG_BEGIN}{}{XDG_END}\n",
+            cfg.display()
         );
         assert_eq!(extract(&raw).as_deref(), Some("/usr/bin"));
-        assert_eq!(
-            extract_config_home(Some(&raw)),
-            LoginShellConfigHome::Set("/Users/x/.cfg".into())
-        );
+        assert_eq!(extract_config_home(Some(&raw)), LoginShellConfigHome::Set(cfg));
+        // Relative: no place we can name.
+        let raw = format!("{BEGIN}/usr/bin{END}\n{XDG_BEGIN}rel/cfg{XDG_END}\n");
+        assert_eq!(extract_config_home(Some(&raw)), LoginShellConfigHome::Unknown);
         // Unset in the shell: an empty value between the markers.
         let raw = format!("{BEGIN}/usr/bin{END}\n{XDG_BEGIN}{XDG_END}\n");
         assert_eq!(extract_config_home(Some(&raw)), LoginShellConfigHome::Unset);
@@ -333,6 +357,22 @@ mod tests {
             assert!(script.contains("\"$XDG_CONFIG_HOME\""), "{script}");
             assert!(script.contains(&format!("'{XDG_BEGIN}'")), "{script}");
         }
+    }
+
+    #[test]
+    fn a_finder_launch_with_the_probe_off_knows_nothing_of_the_shells_config() {
+        assert_eq!(
+            config_home_without_probe(true, true),
+            Some(LoginShellConfigHome::Unknown)
+        );
+        // Started from a shell: this process's environment is the shell's.
+        for probe_off in [true, false] {
+            assert_eq!(
+                config_home_without_probe(probe_off, false),
+                Some(LoginShellConfigHome::NotAsked)
+            );
+        }
+        assert_eq!(config_home_without_probe(false, true), None, "the shell is asked");
     }
 
     /// The probe as the app runs it reports the shell's own value.
