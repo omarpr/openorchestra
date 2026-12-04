@@ -1018,6 +1018,9 @@ pub struct HarnessWorkspace {
     oo_helpers: HashMap<u64, crate::panes_state::HelperMark>,
     /// The Agent activity dialog, when open (`ui/agent_activity.rs`).
     agent_activity: Option<ui::agent_activity::AgentActivity>,
+    /// Numbers each Agent activity open, so a read from an earlier open of
+    /// the same task never fills a later one.
+    agent_activity_opens: u64,
     /// Tasks whose brief has not yet started their main agent
     /// ([`state::brief_goes_to`]). Set when New Task creates one with a
     /// brief and no factory run; the first agent launched there takes it as

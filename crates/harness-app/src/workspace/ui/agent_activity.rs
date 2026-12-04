@@ -28,7 +28,9 @@ pub(crate) struct ActivityRow {
 
 /// The open dialog.
 pub(crate) struct AgentActivity {
-    task_id: String,
+    /// Which open this is (`agent_activity_opens`): only its own read
+    /// fills it.
+    open_id: u64,
     task_name: String,
     /// `None` while the file is being read.
     rows: Option<Vec<ActivityRow>>,
@@ -160,13 +162,14 @@ impl HarnessWorkspace {
             },
         };
         let path = ::oo_hub::audit_path(&self.data_dir, task_id, &slug);
+        self.agent_activity_opens += 1;
+        let open_id = self.agent_activity_opens;
         self.agent_activity = Some(AgentActivity {
-            task_id: task_id.to_string(),
+            open_id,
             task_name: name,
             rows: None,
         });
         cx.notify();
-        let task_id = task_id.to_string();
         let offset = local_offset_secs();
         cx.spawn(async move |view, cx| {
             let rows = cx
@@ -175,7 +178,7 @@ impl HarnessWorkspace {
                 })
                 .await;
             let _ = view.update(cx, |ws, cx| {
-                if let Some(open) = ws.agent_activity.as_mut().filter(|a| a.task_id == task_id) {
+                if let Some(open) = ws.agent_activity.as_mut().filter(|a| a.open_id == open_id) {
                     open.rows = Some(rows);
                     cx.notify();
                 }
