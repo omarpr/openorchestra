@@ -65,3 +65,10 @@ cursor.com before use.
 
 Names, test layout, exact tooltip text, the disclosure's look (match the
 existing small links in Settings).
+
+## Outcome (2026-12-04)
+
+The Settings polish shipped (6fdaf82). Cursor as a built-in agent was built
+and reviewed, then dropped by the user's decision: Cursor's CLI docs now
+redirect to Grok Build ("Cursor is now Grok Build"), and Grok is already a
+built-in agent. A custom agent named `cursor` stays custom, as before.
