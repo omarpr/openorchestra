@@ -164,11 +164,12 @@ function Invoke-Doctor([switch] $Strict) {
 
     Write-Sec "Agents - needed to run agents in worktree terminals (else the terminal is a plain shell)"
     if (Test-Cmd node) { Write-Ok "node       $(& node --version)" } else { Write-Warn "node       winget install --id OpenJS.NodeJS.LTS" }
+    $anyAgent = $false
     foreach ($agent in @("claude", "codex", "pi", "opencode", "grok", "muse", "agy")) {
         $c = Get-Command $agent -ErrorAction SilentlyContinue
-        if ($c) { Write-Ok "$($agent.PadRight(10)) $($c.Source)" }
+        if ($c) { Write-Ok "$($agent.PadRight(10)) $($c.Source)"; $anyAgent = $true }
     }
-    if (-not (Test-Cmd claude) -and -not (Test-Cmd codex) -and -not (Test-Cmd pi)) {
+    if (-not $anyAgent) {
         Write-Warn "agent CLI  none found: npm install -g @anthropic-ai/claude-code  (or codex, pi ...)"
     }
     Write-Ok "tmux       none needed: the app's own oo-session.exe keeps agents running across tabs and restarts"
