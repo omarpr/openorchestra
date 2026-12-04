@@ -34,13 +34,20 @@ pub fn scope_noun(task_id: &str) -> &'static str {
     }
 }
 
+/// Longest readable part of a [`worktree_state_dir`] name, in bytes: with
+/// `-` and 8 hex digits the name is at most 255 bytes, the usual file-name
+/// limit, so every name that fit before keeps its folder.
+const READABLE_MAX: usize = 255 - 9;
+
 /// The folder a plain worktree's own files live in (its agents' audit
 /// trail, its PR watch state, a helper's long request), apart from its
 /// checkout: `<data_dir>/worktree-state/<repo>--<slug>-<hash>`. One path
 /// segment, with no `:` or separator in it, on every platform. The readable
 /// part can read alike for two ids (`my app` and `my_app`, or a `--` that a
 /// `/` also becomes), so the first 8 hex digits of the whole id's SHA-256
-/// keep each worktree's folder its own.
+/// keep each worktree's folder its own. The readable part is cut short
+/// enough that the name fits the usual 255-byte file-name limit however
+/// long the repo's folder name is.
 pub fn worktree_state_dir(data_dir: &Path, registry_id: &str) -> PathBuf {
     use sha2::{Digest, Sha256};
     let mut name = String::new();
@@ -51,8 +58,10 @@ pub fn worktree_state_dir(data_dir: &Path, registry_id: &str) -> PathBuf {
             _ => name.push('_'),
         }
     }
-    // Never a dot file, `.` or `..`.
+    // Never a dot file, `.` or `..`. All ASCII by now, so any byte index
+    // is a char boundary.
     let name = name.trim_start_matches('.');
+    let name = &name[..name.len().min(READABLE_MAX)];
     let digest = Sha256::digest(registry_id.as_bytes());
     let hash: String = digest[..4].iter().map(|b| format!("{b:02x}")).collect();
     let name = if name.is_empty() {
@@ -115,6 +124,31 @@ mod tests {
             );
             assert!(!name.starts_with('.'), "{name:?}");
         }
+    }
+
+    /// A very long repo folder name still gives a name a file system takes;
+    /// ids that differ only past the cut keep their own folders.
+    #[test]
+    fn a_long_id_gives_a_bounded_name() {
+        let data = Path::new("/data");
+        let readable = |id: &str| {
+            let name = worktree_state_dir(data, id)
+                .file_name()
+                .unwrap()
+                .to_string_lossy()
+                .into_owned();
+            name.rsplit_once('-').unwrap().0.to_string()
+        };
+        // At the limit: kept whole.
+        let at = format!("{}/x", "r".repeat(READABLE_MAX - 3));
+        assert_eq!(readable(&at), format!("{}--x", "r".repeat(READABLE_MAX - 3)));
+        // Past it: cut to the limit.
+        let long = format!("{}/fix", "r".repeat(300));
+        assert_eq!(readable(&long), "r".repeat(READABLE_MAX));
+        let name = worktree_state_dir(data, &long);
+        assert_eq!(name.file_name().unwrap().len(), 255);
+        let other = format!("{}/fiy", "r".repeat(300));
+        assert_ne!(name, worktree_state_dir(data, &other));
     }
 
     /// Ids that read the same once sanitized (`my app` / `my_app`, or a
