@@ -121,12 +121,18 @@ value into the named header of outbound requests to that exact host. Example:
   `$HARNESS_WORKTREE/.env` (surrounding single or double quotes removed).
 - **Checked before anything is created**: every name must have a value, every
   host must be a plain DNS name (no IP, no wildcard, no scheme or path: cloud
-  takes exact names only), and no name may be defined in a file listed in
-  `SYNC_ALSO`. Otherwise start fails with a note before `create`, so the
-  environment shows Failed with nothing to clean up:
+  takes exact names only), and no name may be defined in a file that will be
+  sent: a file listed in `SYNC_ALSO`, or `$HARNESS_WORKTREE/.env` when git
+  does not ignore it (sync sends every file git does not ignore, so a
+  non-ignored `.env` leaves the Mac even outside `SYNC_ALSO`). Otherwise
+  start fails with a note before `create`, so the environment shows Failed
+  with nothing to clean up:
   `note=set CF_API_TOKEN in .env or the environment (SBX_SECRETS)`,
   `note=SBX_SECRETS host must be a DNS name: <entry>`,
   `note=CF_API_TOKEN is in SBX_SECRETS and in synced .env; remove one`.
+  `.env` is not dropped from the sync to make room: a project that commits a
+  `.env` of public values still needs it sent. "Not ignored" is
+  `git check-ignore -q .env` failing in the worktree.
 - **Stored after `create`, before the project runs**, on every start (so a
   changed value takes effect on Redeploy):
   `printf '%s' "$value" | sbx [--cloud] --no-input secret set-custom
@@ -379,6 +385,13 @@ done.
    - Note where `ssh-connect` keeps its certificates (`~/.ssh/sandboxes/<id>/`
      in the spike). That folder is `sbx`'s own and acceptable; the user's
      `~/.ssh/config` is not touched.
+   - Note where `sbx` keeps its sign-in (a file under `HOME`, or the
+     Keychain). The real-service Validation runs in a scratch app with its
+     own `HOME`, which hides Keychain logins; find how scripts run by that
+     app reach the owner's `sbx` sign-in (for example by keeping the real
+     `HOME` for the script while the app's state stays isolated, or by
+     linking `sbx`'s config folder as is done for `gh`), and write it in the
+     PR.
 2. **How `create` prints the `sbx_...` ID.** Parse it from the output, or fall
    back to `ls --json` by name.
 3. **The `ttl --json` field names** (`stopped`, `expires_at`,
@@ -410,16 +423,34 @@ throwaway sandbox, removed after; never a real secret, never unscoped):
 8. **Secret name rules**: what characters `--name` accepts; derive
    `<env-name>-<NAME>` to fit (lowercase, `-` for anything else).
 
-The check project (Decision 21; waits until the owner names it):
+The check project (Decision 21: this repo, its `web/remote` Vite app):
 
-9. **Can the cloud `shell` image run the chosen project?** For a compose
-   project: does it run Docker, and reach Docker Hub and the registries the
-   project needs under the account's cloud network policy? For a Node project
-   such as `web/remote`: is `node` there, can `pnpm` be enabled with
-   `corepack`, and which `RUN_CMD` (with `cd web/remote` and
-   `--host 0.0.0.0 --port <APP_PORT> --strictPort`) and `APP_PORT` work? If
-   the policy blocks something, the header comment points to
-   `sbx --cloud policy`, and the PR says what the owner must allow.
+9. **Can the cloud `shell` image run `web/remote`?** In a throwaway sandbox
+   with a synced copy of this worktree:
+   - Is `node` in the `shell` image, and does `corepack` give the pinned
+     `pnpm@12.21.0` (`packageManager` in `web/remote/package.json`)? If not,
+     what is the smallest install step (it goes in `RUN_CMD`, not in the
+     shipped scripts).
+   - Does `pnpm install --frozen-lockfile` in `web/remote` finish under the
+     account's cloud network policy, including the build steps
+     `pnpm-workspace.yaml` allows (`esbuild`, `@tailwindcss/oxide`)?
+     `node_modules/` is git-ignored, so the sandbox keeps its own between
+     syncs.
+   - Expected values, to confirm or correct:
+     `RUN_CMD='cd web/remote && corepack enable && pnpm install
+     --frozen-lockfile && pnpm dev --host 0.0.0.0 --port 5173 --strictPort'`
+     and `APP_PORT=5173`. `--host 0.0.0.0` so the forward to `localhost`
+     reaches Vite whether it resolves to `127.0.0.1` or `::1`. Each task has
+     its own sandbox, so both use 5173 inside; the Mac side is each
+     environment's own `$HARNESS_ENV_PORT`.
+   - The whole worktree is sent (about 21 MB of tracked files; `target/`,
+     `node_modules/` and `.harness/` are git-ignored), not only
+     `web/remote`.
+   - If the policy blocks something, the header comment points to
+     `sbx --cloud policy`, and the PR says what the owner must allow.
+   - Docker inside a cloud sandbox (the compose default) is not exercised by
+     this project; check 7's throwaway compose container is the only
+     real-service run of it.
 
 ## Decisions
 
@@ -484,44 +515,44 @@ Assumptions (not decided by the requester):
     "Replace", "Cancel", "sbx scripts written. Set RUN_CMD and APP_PORT at
     the top of start.sh", "save or discard your edits to start.sh first".
 
-Waiting for the requester:
+Decided by the requester (answer to the third draft's question):
 
-21. **The project for the real-service check is not chosen.** The ticket's
-    "Done when" needs a real project of the owner's running in two tasks at
-    once on `sbx` cloud. Any project works; it is only the test subject. The
-    check is not tied to `hoy-en-pr`, which an earlier draft suggested only
-    because it is registered in openOrchestra and has a compose file. What
-    the check does to the chosen project:
-    - Two temporary tasks, so two worktrees and branches in its git repo,
-      removed when the tasks are archived.
+21. **The real-service check runs on this repo** (`omarpr/openorchestra`),
+    its `web/remote` Vite app, as the test subject for the ticket's "Done
+    when". The repo is already public, so sending it to Docker's cloud
+    exposes nothing new. `RUN_CMD` and `APP_PORT` are settled by implementer
+    check 9 (expected: pnpm dev on 5173). What the check does to the repo:
+    - Two temporary tasks, so two worktrees and branches, removed when the
+      tasks are archived.
     - A copy of its files (minus git-ignored ones) sent to Docker's cloud on
       the owner's Docker account, in two small sandboxes billed by the hour
       (cents in total) and deleted at the end.
-    - Its repo is not edited: the scripts live in openOrchestra's data folder
-      (`~/.openorchestra/hooks/<repo>/`), and a scratch app keeps even that
-      out of the owner's own data folder.
+    - No edit to tracked files or to `.git/info/exclude` (shared with the
+      owner's main checkout): the scripts and their settings live in the
+      scratch app's data folder (`<scratch HOME>/.openorchestra/hooks/<repo>/`),
+      never in the owner's own.
 
-    Candidates: this repo (`omarpr/openorchestra`, already public, so sending
-    it to the cloud exposes nothing new; its `web/remote` Vite app is the
-    runnable part, with `RUN_CMD` and `APP_PORT` settled by implementer check
-    9, and no compose, so "no containers on the laptop" is trivially true),
-    or `hoy-en-pr` (private; its `docker-compose.yml` runs Postgres, the API
-    and a worker, so it exercises the compose default with `RUN_CMD` empty
-    and `APP_PORT=3000`, `/health` answering; needs no `.env`), or another
-    project the owner names with its run command and port.
+Assumptions that follow from Decision 21:
 
-    Until the owner names one, the build, the stub tests and implementer
-    checks 1 to 8 go ahead (they use throwaway sandboxes, dummy values and no
-    project code). Check 9 and the real-service Validation items wait for the
-    owner's choice; no project's code is sent to the cloud before then.
+22. **A non-ignored `.env` counts as synced** for Decision 9's refusal. Sync
+    sends every file git does not ignore, so a secret's value in a `.env`
+    git tracks or does not ignore would reach the sandbox even outside
+    `SYNC_ALSO`; start refuses it the same way. Found while applying
+    Decision 21: this repo's `.gitignore` does not ignore `.env`.
+23. **The compose default is not proven on the real service** by the check
+    project, which has no compose file (so "no containers on the laptop" is
+    trivially true there). It is covered by stub tests (compose detection
+    with an empty `RUN_CMD`) and by implementer check 7's throwaway compose
+    container. The PR says so, so the compose path is not taken as verified
+    end to end.
 
 ## Validation
 
 Real service, in an isolated scratch app (never the owner's running app), on
-the project the owner names (Decision 21; nothing here runs before that), with
-its `RUN_CMD` and `APP_PORT` from implementer check 9, and `sbx` signed in to
-the owner's account. This creates small billed sandboxes on the owner's Docker
-account; all are removed at the end:
+this repo's `web/remote` app (Decision 21), with `RUN_CMD` and `APP_PORT` from
+implementer check 9, and `sbx` signed in to the owner's account (reached as
+found in implementer check 1). This creates small billed sandboxes on the
+owner's Docker account; all are removed at the end:
 
 - [ ] The project runs for **two tasks at once** on `sbx` cloud from the
       ready-made pair (`http://localhost:<port>` answers for each),
@@ -549,12 +580,20 @@ account; all are removed at the end:
       `localhost`, and Stop leaves `sbx ls` empty.
 - [ ] `~/.ssh/config` is unchanged by running the scripts.
 - [ ] **Secrets**, with a dummy value (`SBX_SECRETS="OO_CHECK_TOKEN=<an
-      allowed host that echoes request headers>"`, value in the worktree's
-      `.env`, `.env` not in `SYNC_ALSO`): inside the sandbox `OO_CHECK_TOKEN`
-      is a placeholder and the real value is in no file there
-      (`grep -r` of the synced folder); a request to that host shows the real
-      value in the echoed header; the Start tab's output and the report file
-      never contain the value.
+      allowed host that echoes request headers>"`). This repo does not ignore
+      `.env`, so the value comes from the environment: exported in the
+      scratch app's launch wrapper, which its own tmux server and the start
+      runner inherit (if it does not reach the script, set it with
+      `tmux set-environment -g` on the scratch server). Inside the sandbox
+      `OO_CHECK_TOKEN` is a placeholder and the real value is in no file
+      there (`grep -r` of the synced folder); a request to that host shows
+      the real value in the echoed header; the Start tab's output and the
+      report file never contain the value.
+- [ ] **A secret in a non-ignored `.env` is refused**: with
+      `OO_CHECK_TOKEN=<dummy>` in the task worktree's `.env` (untracked, not
+      committed, deleted after) and the variable not in the environment,
+      Start fails with `note=OO_CHECK_TOKEN is in SBX_SECRETS and in synced
+      .env; remove one`, and `sbx --cloud ls` shows no new sandbox.
 - [ ] **After archiving both tasks, `sbx --cloud secret ls --json` lists no
       secret for either environment**, and the owner's global secrets (if
       any) are unchanged.
@@ -587,14 +626,20 @@ Tests and repo rules:
       it; start reuses an orphan found by name; start reports `gone=1` and
       exits 0 when `ttl` says not found; start exits non-zero with a note and
       no `gone=1` when `ttl` says stopped; start fails with a note before
-      creating anything when `APP_PORT` is empty.
+      creating anything when `APP_PORT` is empty; with `RUN_CMD` empty, start
+      runs `docker compose up --build --remove-orphans` in the sandbox when
+      the worktree has a compose file, and fails with
+      `note=set RUN_CMD in start.sh` before creating anything when it has
+      none (the real-service check does not cover compose, Decision 23).
 - [ ] Secret stub tests: start stores each `SBX_SECRETS` entry with
       `--sandbox <id>`, an explicit `--name` and `--value-stdin` (the stub
       records its `argv` and stdin: the value is on stdin only, and appears
       in no `argv`, report line or output); the value is read from the
       environment first, then `.env` (quotes removed); a missing value, a
-      wildcard or IP host, or a name also defined in a `SYNC_ALSO` file fails
-      with its note before `create` is called; `sbx-secrets` holds names and
+      wildcard or IP host, a name also defined in a `SYNC_ALSO` file, or a
+      name defined in a `.env` git does not ignore (not in `SYNC_ALSO`) fails
+      with its note before `create` is called, while the same `.env` when
+      git-ignored is read without complaint; `sbx-secrets` holds names and
       hosts and no values; stop calls `secret rm --sandbox <id> <name> -f`
       for each line and never without `--sandbox`; a failing `secret rm`
       still lets stop report `gone=1` once the sandbox is not found.
