@@ -2440,6 +2440,14 @@ pub(crate) enum FactoryBarAction {
     Review,
 }
 
+/// Whether `run` is running a stage, as the Factory view says: `Running`
+/// and not paused. An agent stage between turns, a foreman stage and a CI
+/// watch all count; a run that is paused, waits out a usage limit, waits
+/// on you, is queued or is over does not.
+pub(crate) fn shows_running(run: &Run) -> bool {
+    matches!(run.state, RunState::Running { .. }) && !run.paused
+}
+
 /// The run bar's one line and its button; `None` for a completed run,
 /// which gets no bar. A run another instance drives (`held` false) is shown
 /// with no button.
@@ -5935,6 +5943,14 @@ impl HarnessWorkspace {
             return Vec::new();
         }
         factory_board::chip_marks(&live.blueprint, &live.run)
+    }
+
+    /// Whether `task_id`'s newest run is running a stage ([`shows_running`]):
+    /// its row says RUNNING while it does.
+    pub(crate) fn factory_task_running(&self, task_id: &str) -> bool {
+        self.factory_newest_run_id(task_id)
+            .and_then(|id| self.factory.runs.get(&id))
+            .is_some_and(|l| shows_running(&l.run))
     }
 
     /// Whether `task_id`'s newest run waits out its agent's usage limit.
