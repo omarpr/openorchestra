@@ -1065,6 +1065,10 @@ pub struct HarnessWorkspace {
     project_menu: Option<(String, Pixels, Pixels)>,
     /// The open reorder panel (PROJECTS or TASKS header ⇅), and where it opened.
     reorder_panel: Option<(ReorderList, Pixels, Pixels)>,
+    /// The top-bar CPU/memory chip's popover (the resource band) is open.
+    stats_popover: bool,
+    /// Focus target for that popover, so escape reaches it.
+    stats_focus: FocusHandle,
     /// Open "new tab" menu, anchored under the `+` in the tab strip.
     tab_menu: Option<Pixels>,
     /// Right-click menu on a Shell/Agent tab: the tab id and where it opened.

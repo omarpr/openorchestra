@@ -266,6 +266,8 @@ impl HarnessWorkspace {
             menu: None,
             project_menu: None,
             reorder_panel: None,
+            stats_popover: false,
+            stats_focus: cx.focus_handle(),
             tab_menu: None,
             tab_context_menu: None,
             diff_base_menu: None,

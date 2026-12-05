@@ -330,6 +330,24 @@ impl Render for HarnessWorkspace {
             root = root.child(self.render_context_menu(&hx, &menu, cx));
         }
 
+        if self.stats_popover {
+            root = root
+                .child(
+                    div()
+                        .id("stats-popover-backdrop")
+                        .occlude()
+                        .absolute()
+                        .top(px(0.0))
+                        .left(px(0.0))
+                        .size_full()
+                        .on_mouse_down(
+                            MouseButton::Left,
+                            cx.listener(|ws, _, window, cx| ws.close_stats_popover(window, cx)),
+                        ),
+                )
+                .child(self.render_stats_popover(&hx, cx));
+        }
+
         if let Some((list, x, y)) = self.reorder_panel {
             root = root
                 .child(

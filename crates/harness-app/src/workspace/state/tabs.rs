@@ -1017,6 +1017,7 @@ impl HarnessWorkspace {
             || self.menu.is_some()
             || self.project_menu.is_some()
             || self.reorder_panel.is_some()
+            || self.stats_popover
             || self.diff_base_menu.is_some()
             || self.ports_sort_menu.is_some()
             || self.edit_prompt.is_some()

@@ -140,8 +140,6 @@ impl HarnessWorkspace {
     /// labelled sparklines, with a per-worktree breakdown on hover. `base + Σ
     /// worktrees` by construction, so the hover rows add up to the totals
     /// shown here.
-    // used again by the top-bar chip (Task 6)
-    #[allow(dead_code)]
     pub(crate) fn render_resource_band(
         &self,
         hx: &HarnessTheme,
@@ -151,10 +149,10 @@ impl HarnessWorkspace {
         let snap = self.resource.as_ref();
         let cpu_label = snap
             .map(|s| fmt_cores(s.total.cpu_pct))
-            .unwrap_or_else(|| "—".into());
+            .unwrap_or_else(|| "\u{2026}".into());
         let mem_label = snap
             .map(|s| fmt_mem(s.total.rss_bytes))
-            .unwrap_or_else(|| "—".into());
+            .unwrap_or_else(|| "\u{2026}".into());
         let cpu_hist: Vec<f32> = self.resource_history.iter().map(|u| u.cpu_pct).collect();
         let mem_hist: Vec<f32> = self
             .resource_history
@@ -229,27 +227,6 @@ impl HarnessWorkspace {
             .tooltip(move |_window, cx| cx.new(|_| ResourceTooltip { rows: rows.clone() }).into())
             .child(series("CPU", cpu_label, cpu_hist, hx.accent))
             .child(series("MEM", mem_label, mem_hist, hx.green))
-    }
-
-    /// openOrchestra's CPU and memory totals on one line ("0.3 cores · 618
-    /// MB"). `None` before the first sample.
-    // used again by the top-bar chip (Task 6)
-    #[allow(dead_code)]
-    fn stats_summary(&self, hx: &HarnessTheme) -> Option<AnyElement> {
-        use crate::resource_monitor::{fmt_cores, fmt_mem};
-        let total = self.resource.as_ref()?.total;
-        Some(
-            div()
-                .flex_none()
-                .text_xs()
-                .text_color(hx.tx1)
-                .child(format!(
-                    "{} · {}",
-                    fmt_cores(total.cpu_pct),
-                    fmt_mem(total.rss_bytes)
-                ))
-                .into_any_element(),
-        )
     }
 
     /// The Projects panel's `+`, adding a git repository, with its sort
@@ -1941,7 +1918,7 @@ fn member_branch<'a>(
 /// its height the value relative to the visible window's own peak — so the
 /// shape reads even as the absolute scale (a few % vs. a whole core) shifts.
 /// A floor of 1px keeps a baseline visible when everything is near zero.
-fn sparkline(values: &[f32], color: gpui::Rgba) -> impl IntoElement {
+pub(crate) fn sparkline(values: &[f32], color: gpui::Rgba) -> impl IntoElement {
     const H: f32 = 13.0;
     const BAR_W: f32 = 2.0;
     const MAX_BARS: usize = 48;
