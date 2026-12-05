@@ -496,7 +496,8 @@ pub(crate) fn delete_question(name: &str) -> String {
 }
 
 /// The agent choices, as the file writes them: `None` = the task's agent.
-pub(crate) const AGENT_CHOICES: [Option<&str>; 5] = [None, Some("claude-code"), Some("codex"), Some("pi"), Some("other")];
+pub(crate) const AGENT_CHOICES: [Option<&str>; 6] =
+    [None, Some("claude-code"), Some("codex"), Some("pi"), Some("antigravity"), Some("other")];
 
 pub(crate) fn agent_label(agent: Option<&str>) -> String {
     match agent {
@@ -504,6 +505,10 @@ pub(crate) fn agent_label(agent: Option<&str>) -> String {
         Some("claude-code") => "Claude Code".into(),
         Some("codex") => "Codex".into(),
         Some("pi") => "Pi".into(),
+        Some("antigravity") => "Antigravity".into(),
+        Some("muse") => "Muse".into(),
+        Some("opencode") => "OpenCode".into(),
+        Some("kimi") => "Kimi".into(),
         Some("other") => "Other agent".into(),
         Some(other) => other.to_string(),
     }
@@ -1161,6 +1166,21 @@ mod tests {
         assert_eq!(agent_label(Some("other")), "Other agent");
         assert_eq!(agent_label(None), "Task's agent");
         assert_eq!(agent_label(Some("claude-code")), "Claude Code");
+        assert_eq!(agent_label(Some("antigravity")), "Antigravity");
+        assert_eq!(agent_label(Some("muse")), "Muse");
+        assert_eq!(agent_label(Some("opencode")), "OpenCode");
+        assert_eq!(agent_label(Some("kimi")), "Kimi");
         assert_eq!(job_label(ForemanJob::WatchCi), "Watch CI");
+    }
+
+    // The editor offers each agent the factory can run, and only those.
+    #[test]
+    fn the_agent_picker_offers_the_factory_s_agents() {
+        for choice in AGENT_CHOICES.into_iter().flatten().filter(|a| *a != "other") {
+            let kind = worktrees::AgentKind::from(choice);
+            assert!(crate::workspace::factory::factory_supported(&kind), "{choice}");
+            assert!(::factory::STAGE_AGENTS.contains(&choice), "{choice}");
+        }
+        assert!(AGENT_CHOICES.contains(&Some("antigravity")));
     }
 }

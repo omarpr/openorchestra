@@ -11,6 +11,10 @@ use crate::blueprint::{
 const CLAUDE_EFFORTS: [&str; 5] = ["low", "medium", "high", "xhigh", "max"];
 const CODEX_EFFORTS: [&str; 5] = ["minimal", "low", "medium", "high", "xhigh"];
 const PI_EFFORTS: [&str; 7] = ["off", "minimal", "low", "medium", "high", "xhigh", "max"];
+/// `agy --effort` (1.5.25).
+const AGY_EFFORTS: [&str; 5] = ["low", "medium", "high", "xhigh", "max"];
+/// `muse --reasoning-effort` (1.4.25).
+const MUSE_EFFORTS: [&str; 8] = ["none", "minimal", "low", "medium", "high", "xhigh", "max", "ultra"];
 
 /// Who runs a stage: an agent, or the app itself (a foreman job).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -232,12 +236,17 @@ pub fn set_split(bp: &mut Blueprint, stage: &str, target: Option<&str>) {
     }
 }
 
-/// The effort levels an agent accepts; `None` and `other` take the union.
+/// The effort levels an agent accepts; `None` and `other` take the union
+/// of Claude Code's, Codex's and pi's (the agents those can be). OpenCode
+/// and Kimi have no effort flag: none.
 pub fn effort_levels(agent: Option<&str>) -> Vec<&'static str> {
     match agent {
         Some("claude-code") => CLAUDE_EFFORTS.to_vec(),
         Some("codex") => CODEX_EFFORTS.to_vec(),
         Some("pi") => PI_EFFORTS.to_vec(),
+        Some("antigravity") => AGY_EFFORTS.to_vec(),
+        Some("muse") => MUSE_EFFORTS.to_vec(),
+        Some("opencode" | "kimi") => Vec::new(),
         _ => {
             let mut all: Vec<&'static str> = Vec::new();
             for e in CLAUDE_EFFORTS
@@ -781,6 +790,16 @@ mod tests {
             effort_levels(Some("pi")),
             ["off", "minimal", "low", "medium", "high", "xhigh", "max"]
         );
+        assert_eq!(
+            effort_levels(Some("antigravity")),
+            ["low", "medium", "high", "xhigh", "max"]
+        );
+        assert_eq!(
+            effort_levels(Some("muse")),
+            ["none", "minimal", "low", "medium", "high", "xhigh", "max", "ultra"]
+        );
+        assert!(effort_levels(Some("opencode")).is_empty());
+        assert!(effort_levels(Some("kimi")).is_empty());
         let union = ["low", "medium", "high", "xhigh", "max", "minimal", "off"];
         assert_eq!(effort_levels(None), union);
         assert_eq!(effort_levels(Some("other")), union);
