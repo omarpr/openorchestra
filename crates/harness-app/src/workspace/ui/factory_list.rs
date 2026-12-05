@@ -6,7 +6,7 @@
 use ::factory::{Run, RunState};
 
 use super::super::*;
-use super::factory_view::{FactoryView, RETRY_TIP, RunPane, RunPaneKey, fv_button, now_secs};
+use super::factory_view::{FactoryView, RETRY_TIP, RunPane, RunPaneKey, fv_button, now_secs, start_run_blocked};
 use crate::workspace::factory::triage_answer;
 use crate::workspace::factory_board::{
     BoardEntry, CurrentTone, Group, ListRow, RowAction, StageMark, chip_marks, display_stamp,
@@ -319,9 +319,16 @@ impl HarnessWorkspace {
                     )
                     // What the empty view's "Start a factory run" does, once
                     // there are runs.
-                    .child(fv_button("factory-new-run", "New run", true, true, hx).on_click(
-                        cx.listener(|ws, _, window, cx| ws.start_factory_run_from_view(window, cx)),
-                    )),
+                    .child({
+                        let blocked = start_run_blocked(!self.data.repos.is_empty());
+                        fv_button("factory-new-run", "New run", true, blocked.is_none(), hx)
+                            .when_some(blocked, |d, why| d.tooltip(tip(why)))
+                            .when(blocked.is_none(), |d| {
+                                d.on_click(cx.listener(|ws, _, window, cx| {
+                                    ws.start_factory_run_from_view(window, cx)
+                                }))
+                            })
+                    }),
             )
             .children(self.render_factory_summary(hx, cx))
             .child(list)

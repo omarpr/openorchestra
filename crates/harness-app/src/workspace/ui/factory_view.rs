@@ -1018,6 +1018,13 @@ pub(super) fn worker_label(bp: &Blueprint, stage: &str, task_kind: Option<&Agent
 
 /// The view's small buttons, in the run bar's look. A disabled one is
 /// dimmed; the caller leaves its click out.
+/// Why a factory run can't be started now, shown by the Factories list's
+/// **New run** and the empty view's **Start a factory run**: a run works in
+/// a project, so with none there is nothing to start (`None`: it can be).
+pub(super) fn start_run_blocked(has_projects: bool) -> Option<&'static str> {
+    (!has_projects).then_some("Add a project to start a factory run")
+}
+
 pub(super) fn fv_button(
     id: impl Into<gpui::SharedString>,
     label: impl Into<gpui::SharedString>,
@@ -2329,6 +2336,7 @@ impl HarnessWorkspace {
     }
 
     fn render_factory_empty(&self, hx: &HarnessTheme, cx: &mut Context<Self>) -> impl IntoElement {
+        let blocked = start_run_blocked(!self.data.repos.is_empty());
         div()
             .flex()
             .flex_col()
@@ -2353,16 +2361,20 @@ impl HarnessWorkspace {
                     .px_3()
                     .py_1()
                     .rounded_md()
-                    .bg(tint(hx.accent, 0.16))
                     .text_sm()
-                    .text_color(hx.accent)
-                    .cursor_pointer()
-                    .hover(|d| d.bg(tint(hx.accent, 0.24)))
-                    .on_click(
-                        cx.listener(|ws, _, window, cx| ws.start_factory_run_from_view(window, cx)),
-                    )
+                    .when(blocked.is_none(), |d| {
+                        d.bg(tint(hx.accent, 0.16))
+                            .text_color(hx.accent)
+                            .cursor_pointer()
+                            .hover(|d| d.bg(tint(hx.accent, 0.24)))
+                            .on_click(cx.listener(|ws, _, window, cx| {
+                                ws.start_factory_run_from_view(window, cx)
+                            }))
+                    })
+                    .when(blocked.is_some(), |d| d.bg(hx.surface).text_color(hx.tx2))
                     .child("Start a factory run"),
             )
+            .children(blocked.map(|why| div().text_xs().text_color(hx.tx2).child(why)))
     }
 
     /// The width run pane `key`'s graph may take ([`graph_width`]): on the
@@ -3274,6 +3286,13 @@ impl HarnessWorkspace {
 
 #[cfg(test)]
 mod tests {
+
+    #[test]
+    fn a_factory_run_needs_a_project() {
+        assert_eq!(super::start_run_blocked(true), None);
+        assert_eq!(super::start_run_blocked(false), Some("Add a project to start a factory run"));
+    }
+
     use super::*;
 
     #[test]
