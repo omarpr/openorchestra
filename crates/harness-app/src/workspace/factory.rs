@@ -10952,23 +10952,28 @@ mod tests {
         }
     }
 
-    // A run that picked Antigravity to review keeps that choice in its
-    // saved workflow, which every load parses again.
+    // A run that picked Antigravity, Muse or OpenCode to review keeps that
+    // choice in its saved workflow, which every load parses again.
     #[test]
     fn a_run_reviewed_by_antigravity_reloads_its_workflow() {
         let dir = tempfile::tempdir().unwrap();
         let ready = ready_pr();
-        for (task_kind, review) in [
-            (AgentKind::ClaudeCode, "antigravity"),
-            (AgentKind::Antigravity, "same"),
+        for (task_kind, review, reviewer) in [
+            (AgentKind::ClaudeCode, "antigravity", AgentKind::Antigravity),
+            (AgentKind::Antigravity, "same", AgentKind::Antigravity),
+            (AgentKind::ClaudeCode, "muse", AgentKind::Muse),
+            (AgentKind::Muse, "same", AgentKind::Muse),
+            (AgentKind::ClaudeCode, "opencode", AgentKind::OpenCode),
+            (AgentKind::OpenCode, "same", AgentKind::OpenCode),
         ] {
+            let name = reviewer.as_str();
             let bp = with_review_agent(&ready, &task_kind, Some(review));
-            assert!(bp.stages.values().any(|s| s.agent.as_deref() == Some("antigravity")));
+            assert!(bp.stages.values().any(|s| s.agent.as_deref() == Some(name)), "{name}");
             ::factory::save_blueprint_snapshot(dir.path(), "run-1", &bp).unwrap();
             let loaded = ::factory::load_blueprint_snapshot(dir.path(), "run-1").unwrap();
-            assert_eq!(loaded, Some(bp.clone()));
-            let review_stage = bp.stages.values().find(|s| s.agent.as_deref() == Some("antigravity")).unwrap();
-            assert_eq!(stage_agent(review_stage, &task_kind), AgentKind::Antigravity);
+            assert_eq!(loaded, Some(bp.clone()), "{name}");
+            let review_stage = bp.stages.values().find(|s| s.agent.as_deref() == Some(name)).unwrap();
+            assert_eq!(stage_agent(review_stage, &task_kind), reviewer);
         }
     }
 
