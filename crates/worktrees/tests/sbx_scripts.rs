@@ -579,6 +579,32 @@ fn stop_out_of_time_keeps_the_secrets_it_did_not_start_on() {
     );
 }
 
+// Start and Stop can both clean up at once: the one without the lock
+// leaves the record to the other. A holder that died is taken over.
+#[test]
+fn stop_leaves_the_secrets_to_a_live_lock_holder_and_takes_over_a_dead_one() {
+    let env = env(&[]);
+    stop_with_secrets(&env);
+    let mut holder = Command::new("sleep").arg("30").spawn().unwrap();
+    let lock = env.state.join("sbx-secrets.lock");
+    fs::create_dir_all(&lock).unwrap();
+    fs::write(lock.join("pid"), holder.id().to_string()).unwrap();
+    let (code, out) = env.run(&env.stop, &[("OO_SBX_STOP_BUDGET", "3")]);
+    let _ = holder.kill();
+    let _ = holder.wait();
+    assert_eq!(code, 0, "{out}");
+    assert!(out.contains("being removed elsewhere"), "{out}");
+    assert!(!env.stub_file("calls").contains("secret rm"), "{}", env.stub_file("calls"));
+    assert!(env.state.join("sbx-secrets").is_file());
+    assert!(env.state.join("sbx-mode").is_file(), "kept while secrets are on record");
+    // Its holder is gone now: the next Stop takes the lock and cleans up.
+    let (code, out) = env.run(&env.stop, &[]);
+    assert_eq!(code, 0, "{out}");
+    assert_eq!(env.stub_file("calls").matches("secret rm").count(), 2, "{out}");
+    assert!(!env.state.join("sbx-secrets").exists());
+    assert!(!lock.exists(), "the lock is let go");
+}
+
 #[test]
 fn a_secret_stop_cannot_remove_is_retried_and_stays_on_record_without_holding_back_gone() {
     let env = env(&[]);

@@ -126,13 +126,44 @@ id_by_name() {
 			sed -nE "s/.*\"$field\": *\"([^\"]*)\".*/\1/p" | head -n 1
 	fi
 }
+# Holds $STATE/sbx-secrets.lock while the secrets record is read and
+# rewritten: Stop runs before the app ends Start's tab, and Start cleans up
+# too when it sees the sandbox gone. A lock whose holder is gone (kill -9)
+# is taken over. Returns 1 after $1 seconds without it.
+lock_secrets() {
+	local lock="$STATE/sbx-secrets.lock" end holder blank=0
+	end=$(($(date +%s) + $1))
+	while ! mkdir "$lock" 2>/dev/null; do
+		holder=$(cat "$lock/pid" 2>/dev/null)
+		if [ -z "$holder" ]; then
+			# Made but not yet written, unless that lasts.
+			blank=$((blank + 1))
+			[ $blank -lt 10 ] || holder=0
+		fi
+		if [ -n "$holder" ] && ! kill -0 "$holder" 2>/dev/null; then
+			rm -rf "$lock"
+			blank=0
+			continue
+		fi
+		[ "$(date +%s)" -lt "$end" ] || return 1
+		sleep 0.2
+	done
+	printf '%s\n' "$$" >"$lock/pid"
+}
+unlock_secrets() { rm -rf "$STATE/sbx-secrets.lock"; }
 # Removes the secrets start stored, always scoped to this sandbox, once the
 # sandbox is gone. Each is tried 3 times. One that still cannot be removed is
 # printed and stays on record for the next Start or Stop, but does not hold
 # back gone=1: it is scoped to a sandbox that no longer exists.
 remove_secrets() {
-	local rec="$STATE/sbx-secrets" sname host ph try
+	local rec="$STATE/sbx-secrets" sname host ph try patience
 	[ -f "$rec" ] || return 0
+	patience=$(left)
+	[ "$patience" -ge 2 ] || patience=2
+	if ! lock_secrets "$patience"; then
+		say "the secrets are being removed elsewhere (Start); leaving them to it" >&2
+		return 0
+	fi
 	: >"$rec.left"
 	while read -r sname host ph; do
 		[ -n "$sname" ] || continue
@@ -163,6 +194,7 @@ remove_secrets() {
 	else
 		rm -f "$rec" "$rec.left"
 	fi
+	unlock_secrets
 }
 
 if [ -z "$ID" ]; then

@@ -381,12 +381,41 @@ store_secrets() {
 		done
 	done
 }
+# Holds $STATE/sbx-secrets.lock while the secrets record is read and
+# rewritten: Stop runs before the app ends Start's tab, and Start cleans up
+# too when it sees the sandbox gone. A lock whose holder is gone (kill -9)
+# is taken over. Returns 1 after $1 seconds without it.
+lock_secrets() {
+	local lock="$STATE/sbx-secrets.lock" end holder blank=0
+	end=$(($(date +%s) + $1))
+	while ! mkdir "$lock" 2>/dev/null; do
+		holder=$(cat "$lock/pid" 2>/dev/null)
+		if [ -z "$holder" ]; then
+			# Made but not yet written, unless that lasts.
+			blank=$((blank + 1))
+			[ $blank -lt 10 ] || holder=0
+		fi
+		if [ -n "$holder" ] && ! kill -0 "$holder" 2>/dev/null; then
+			rm -rf "$lock"
+			blank=0
+			continue
+		fi
+		[ "$(date +%s)" -lt "$end" ] || return 1
+		sleep 0.2
+	done
+	printf '%s\n' "$SCRIPT_PID" >"$lock/pid"
+}
+unlock_secrets() { rm -rf "$STATE/sbx-secrets.lock"; }
 # Removes the recorded secrets from sbx's store: when no sandbox came of them,
 # when the sandbox is gone, and leftovers before a new sandbox's are stored.
 # One it cannot remove stays on record, so the next Start or Stop tries again.
 drop_secrets() {
 	local rec="$STATE/sbx-secrets" err="$STATE/sbx-secrets.err" sname host ph scope try
 	[ -f "$rec" ] || return 0
+	if ! lock_secrets 30; then
+		say "the secrets are being removed elsewhere (Stop); leaving them to it" >&2
+		return 0
+	fi
 	: >"$rec.left"
 	while read -r sname host ph; do
 		[ -n "$sname" ] || continue
@@ -411,6 +440,7 @@ drop_secrets() {
 	else
 		rm -f "$rec" "$rec.left"
 	fi
+	unlock_secrets
 }
 
 ID=''
