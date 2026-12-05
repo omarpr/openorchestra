@@ -1,0 +1,160 @@
+#!/usr/bin/env bash
+# Sends only delete requests for this environment's sandbox and its secrets
+# to Docker Sandboxes. Sends no code.
+#
+# openOrchestra's ready-made stop script for Docker Sandboxes (sbx, tested
+# with v0.55.0), the pair of the ready-made start script. It has no settings:
+# it reads what start recorded in $HARNESS_ENV_DIR (cloud or local, and the
+# secrets it stored) and the sandbox id, the last id= line of
+# $HARNESS_ENV_FILE.
+#
+# It reports gone=1 only once sbx says the sandbox is not found. Otherwise it
+# exits 1 within its time budget, the environment stays Left running with its
+# id, and another Stop can try again.
+set -o pipefail
+
+# For tests: the time budget and how often things are retried, in seconds.
+BUDGET=${OO_SBX_STOP_BUDGET:-100}
+RETRY=${OO_SBX_STOP_RETRY:-5}
+CHECK=${OO_SBX_STOP_POLL:-3}
+
+ENV_FILE=$HARNESS_ENV_FILE
+STATE=$HARNESS_ENV_DIR
+NAME=$HARNESS_ENV_NAME
+DEADLINE=$(($(date +%s) + BUDGET))
+
+report() { printf '%s\n' "$1" >>"$ENV_FILE"; }
+say() { printf 'sbx: %s\n' "$1"; }
+left() { echo $((DEADLINE - $(date +%s))); }
+first_line() {
+	local line
+	line=$(sed -n '/[^[:space:]]/{p;q;}' "$1" 2>/dev/null)
+	printf '%s' "${line:-$2}"
+}
+
+command -v sbx >/dev/null 2>&1 || {
+	say "sbx not found on PATH" >&2
+	exit 1
+}
+OUT=$(mktemp "${TMPDIR:-/tmp}/oo-sbx-out.XXXXXX") || exit 1
+ERR=$(mktemp "${TMPDIR:-/tmp}/oo-sbx-err.XXXXXX") || exit 1
+trap 'rm -f "$OUT" "$ERR"' EXIT
+
+MODE=$(cat "$STATE/sbx-mode" 2>/dev/null)
+if [ "$MODE" = local ]; then
+	SBX=(sbx --no-input)
+else
+	MODE=cloud
+	SBX=(sbx --no-input --cloud)
+fi
+
+# Runs "$@" with its output in $OUT and $ERR, killed 5 s past the deadline
+# (the app allows 20 s more): the loops below start nothing after it.
+bounded() {
+	local p
+	"$@" >"$OUT" 2>"$ERR" &
+	p=$!
+	while kill -0 "$p" 2>/dev/null; do
+		if [ "$(left)" -le -5 ]; then
+			kill "$p" 2>/dev/null
+			wait "$p" 2>/dev/null
+			echo "timed out" >>"$ERR"
+			return 124
+		fi
+		sleep 0.2
+	done
+	wait "$p"
+}
+# 0 when sbx says the sandbox is not found, 1 when it is there, 2 when its
+# state could not be read.
+probe() {
+	if [ "$MODE" = cloud ]; then
+		bounded "${SBX[@]}" ttl --json "$ID" && return 1
+	else
+		bounded "${SBX[@]}" inspect "$ID" --json && return 1
+	fi
+	grep -qF "sandbox '$ID' not found" "$ERR" && return 0
+	return 2
+}
+id_by_name() {
+	if command -v jq >/dev/null 2>&1; then
+		if [ "$MODE" = cloud ]; then
+			jq -r --arg n "$1" '.[]? | select(.name == $n) | .id // empty' 2>/dev/null | head -n 1
+		else
+			jq -r --arg n "$1" '.[]? | select(.name == $n) | .name' 2>/dev/null | head -n 1
+		fi
+	else
+		local field=id
+		[ "$MODE" = cloud ] || field=name
+		tr '{' '\n' | tr '}' '\n' | grep -E "\"name\": *\"$1\"" |
+			sed -nE "s/.*\"$field\": *\"([^\"]*)\".*/\1/p" | head -n 1
+	fi
+}
+# Removes the secrets start stored, always scoped to this sandbox. One that
+# cannot be removed is printed but does not hold back gone=1: it is scoped
+# to a sandbox that no longer exists.
+remove_secrets() {
+	local rec="$STATE/sbx-secrets" sname host ph
+	[ -f "$rec" ] || return 0
+	while read -r sname host ph; do
+		[ -n "$sname" ] || continue
+		local scope=("$sname")
+		[ "$MODE" = cloud ] || scope=(--placeholder "$ph")
+		if bounded "${SBX[@]}" secret rm --sandbox "$NAME" "${scope[@]}" -f ||
+			grep -qi "not found" "$ERR"; then
+			say "removed secret $sname ($host)"
+		else
+			say "could not remove secret $sname ($host): $(first_line "$ERR" "no message")" >&2
+		fi
+	done <"$rec"
+}
+
+ID=$(sed -n 's/^id=//p' "$ENV_FILE" 2>/dev/null | tail -n 1 | tr -d '[:space:]')
+if [ -z "$ID" ]; then
+	# Start may have been killed between create and reporting the id.
+	if ! bounded "${SBX[@]}" ls --json; then
+		say "could not list sandboxes: $(first_line "$ERR" "sbx ls failed")" >&2
+		exit 1
+	fi
+	ID=$(id_by_name "$NAME" <"$OUT")
+	if [ -z "$ID" ]; then
+		say "no sandbox named $NAME; nothing to remove"
+		remove_secrets
+		report "gone=1"
+		exit 0
+	fi
+fi
+
+say "removing sandbox $ID"
+while :; do
+	bounded "${SBX[@]}" rm --force "$ID" && break
+	grep -qF "sandbox '$ID' not found" "$ERR" && break
+	why=$(first_line "$ERR" "sbx rm failed")
+	probe && break
+	if [ "$(left)" -le "$RETRY" ]; then
+		say "could not remove $ID: $why" >&2
+		break
+	fi
+	say "rm failed ($why); trying again in ${RETRY}s" >&2
+	sleep "$RETRY"
+done
+remove_secrets
+
+# An exit 0 from rm does not prove the sandbox is gone.
+while :; do
+	probe
+	case $? in
+	0)
+		say "sandbox $ID is gone"
+		report "gone=1"
+		exit 0
+		;;
+	1) why="sandbox $ID is still there" ;;
+	*) why="could not check sandbox $ID: $(first_line "$ERR" "no answer from sbx")" ;;
+	esac
+	if [ "$(left)" -le "$CHECK" ]; then
+		say "$why; giving up after ${BUDGET}s. Stop again to retry." >&2
+		exit 1
+	fi
+	sleep "$CHECK"
+done

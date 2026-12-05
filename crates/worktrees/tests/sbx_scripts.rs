@@ -1,0 +1,798 @@
+//! The ready-made sbx start and stop scripts, run against stub `sbx`, `ssh`,
+//! `rsync` and `docker` on a temporary PATH. The "sandbox" is a folder: what
+//! the scripts run inside it over SSH runs locally with HOME set to it.
+//!
+//! The real service is not used here (see the spec's Validation).
+#![cfg(unix)]
+
+use std::fs;
+use std::os::unix::fs::PermissionsExt;
+use std::os::unix::process::CommandExt;
+use std::path::{Path, PathBuf};
+use std::process::{Child, Command, Stdio};
+use std::time::{Duration, Instant};
+
+use worktrees::SBX;
+
+const STUB_SBX: &str = r#"#!/bin/bash
+S="$OO_STUB"
+args=()
+for a in "$@"; do case "$a" in --no-input|--cloud) ;; *) args+=("$a") ;; esac; done
+printf '%s\n' "$*" >> "$S/calls"
+state() { cat "$S/state" 2>/dev/null || echo running; }
+case "${args[0]}" in
+ls)
+  [ -f "$S/ls.fail" ] && { echo "error: not signed in to Docker" >&2; echo "  try: sbx login" >&2; exit 1; }
+  cat "$S/ls.json" 2>/dev/null || echo '[]' ;;
+create)
+  echo "mode-at-create=$(cat "$HARNESS_ENV_DIR/sbx-mode" 2>/dev/null) ids-before=$(cat "$HARNESS_ENV_FILE" 2>/dev/null | grep -c '^id=')" >> "$S/events"
+  [ -f "$S/create.fail" ] && { echo "error: create broke" >&2; exit 1; }
+  echo running > "$S/state"
+  echo "warning: could not fetch cloud secrets" >&2
+  echo "Created sandbox ${STUB_ID:-sbx_test123}" ;;
+ttl)
+  id="${args[2]}"
+  case "$(state)" in
+  running) printf '{"id":"%s","expires_at":"2030-01-01T00:00:00Z","max_remaining_seconds":3600,"stopped":false}\n' "$id" ;;
+  stopped) printf '{"id":"%s","expires_at":"","max_remaining_seconds":3000,"stopped":true}\n' "$id" ;;
+  gone) echo "Error: sandbox '$id' not found" >&2; echo "  try: sbx --cloud ls" >&2; exit 1 ;;
+  *) echo "error: dial tcp: i/o timeout" >&2; exit 1 ;;
+  esac ;;
+inspect)
+  id="${args[1]}"
+  case "$(state)" in
+  running) printf '{"name":"%s","status":"running"}\n' "$id" ;;
+  stopped) printf '{"name":"%s","status":"stopped"}\n' "$id" ;;
+  gone) echo "error: sandbox '$id' not found" >&2; exit 1 ;;
+  *) echo "error: daemon not answering" >&2; exit 1 ;;
+  esac ;;
+rm)
+  [ -f "$S/rm.fail" ] && { echo "error: sandbox is busy" >&2; exit 1; }
+  [ -f "$S/rm.keeps" ] || echo gone > "$S/state"
+  exit 0 ;;
+secret)
+  if [ "${args[1]}" = set-custom ]; then
+    n=$(ls "$S" | grep -c '^secret-stdin')
+    cat > "$S/secret-stdin.$n"
+  fi
+  if [ "${args[1]}" = rm ] && [ -f "$S/secret-rm.fail" ]; then echo "error: secret store down" >&2; exit 1; fi
+  exit 0 ;;
+exec)
+  mkdir -p "$S/remote-home"
+  HOME="$S/remote-home" exec bash -s ;;
+*) echo "stub sbx: unknown $*" >&2; exit 2 ;;
+esac
+"#;
+
+const STUB_SSH: &str = r#"#!/bin/bash
+S="$OO_STUB"
+printf '%s\n' "$*" >> "$S/ssh.calls"
+case " $* " in
+*" -O check "*) [ -f "$S/master.pid" ] && kill -0 "$(cat "$S/master.pid")" 2>/dev/null && exit 0; exit 255 ;;
+*" -O exit "*) p=$(cat "$S/master.pid" 2>/dev/null); [ -n "$p" ] && kill "$p" 2>/dev/null; rm -f "$S/master.pid"; exit 0 ;;
+*" -M "*)
+  [ -f "$S/ssh.fail" ] && { echo "ssh: dial gateway: i/o timeout" >&2; exit 255; }
+  echo $$ > "$S/master.pid"
+  trap 'rm -f "$S/master.pid"; exit 0' TERM HUP INT
+  while :; do sleep 0.1; done ;;
+esac
+mkdir -p "$S/remote-home"
+cd "$S/remote-home" || exit 255
+HOME="$S/remote-home" exec bash -c "${@: -1}"
+"#;
+
+const STUB_RSYNC: &str = r#"#!/bin/bash
+S="$OO_STUB"
+# The receiving side the real rsync starts from PATH.
+[ "$1" = --server ] && exec "$OO_REAL_RSYNC" "$@"
+printf '%s\n' "$*" >> "$S/rsync.calls"
+[ -f "$S/rsync.fail" ] && { echo "rsync: connection unexpectedly closed" >&2; exit 12; }
+src="${@: -2:1}"
+dest="${@: -1}"
+dest="$S/remote-home/${dest#*:}"
+excl=''
+for a in "$@"; do case "$a" in --exclude-from=*) excl="${a#--exclude-from=}" ;; esac; done
+mkdir -p "$dest"
+[ -n "$OO_REAL_RSYNC" ] && exec "$OO_REAL_RSYNC" -a --delete --exclude-from="$excl" "$src" "$dest"
+exit 0
+"#;
+
+const STUB_DOCKER: &str = r#"#!/bin/bash
+printf '%s\n' "$*" >> "$OO_STUB/docker.calls"
+echo "compose is up"
+exec sleep 5
+"#;
+
+/// Like a remote sandbox, the project outlives the start that launched it.
+const STUB_SETSID: &str = r#"#!/bin/bash
+exec perl -e 'use POSIX; POSIX::setsid(); exec @ARGV or die "exec: $!"' -- "$@"
+"#;
+
+struct Env {
+    _tmp: tempfile::TempDir,
+    wt: PathBuf,
+    stub: PathBuf,
+    state: PathBuf,
+    report: PathBuf,
+    start: PathBuf,
+    stop: PathBuf,
+    out: PathBuf,
+    port: u16,
+}
+
+fn write_exe(path: &Path, body: &str) {
+    fs::write(path, body).unwrap();
+    fs::set_permissions(path, fs::Permissions::from_mode(0o755)).unwrap();
+}
+
+fn git(wt: &Path, args: &[&str]) {
+    let ok = Command::new("git")
+        .args(args)
+        .current_dir(wt)
+        .env("GIT_CONFIG_GLOBAL", "/dev/null")
+        .output()
+        .unwrap()
+        .status
+        .success();
+    assert!(ok, "git {args:?}");
+}
+
+fn real_rsync() -> Option<String> {
+    ["/usr/bin/rsync", "/bin/rsync"]
+        .into_iter()
+        .find(|p| Path::new(p).is_file())
+        .map(str::to_string)
+}
+
+/// A worktree (a git repo with an ignored file and folder), the stubs, and
+/// the start script with `settings` replacing its defaults (`APP_PORT=8080`
+/// and a RUN_CMD that stays up unless given).
+fn env(settings: &[(&str, &str)]) -> Env {
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path().to_path_buf();
+    let wt = root.join("wt");
+    let stub = root.join("stub");
+    let bin = stub.join("bin");
+    let state = root.join("env").join("state");
+    fs::create_dir_all(&wt).unwrap();
+    fs::create_dir_all(&bin).unwrap();
+    fs::create_dir_all(&state).unwrap();
+    write_exe(&bin.join("sbx"), STUB_SBX);
+    write_exe(&bin.join("ssh"), STUB_SSH);
+    write_exe(&bin.join("rsync"), STUB_RSYNC);
+    write_exe(&bin.join("docker"), STUB_DOCKER);
+    write_exe(&bin.join("setsid"), STUB_SETSID);
+    git(&wt, &["init", "-q"]);
+    fs::write(wt.join(".gitignore"), "ignored.txt\nnode_modules/\n.env.local\n").unwrap();
+    fs::write(wt.join("app.txt"), "v1\n").unwrap();
+    fs::write(wt.join("ignored.txt"), "local only\n").unwrap();
+    fs::create_dir_all(wt.join("node_modules/pkg")).unwrap();
+    fs::write(wt.join("node_modules/pkg/index.js"), "x\n").unwrap();
+
+    let mut start = SBX.start.to_string();
+    let mut settings: Vec<(String, String)> = settings
+        .iter()
+        .map(|(k, v)| (k.to_string(), v.to_string()))
+        .collect();
+    if !settings.iter().any(|(k, _)| k == "APP_PORT") {
+        settings.push(("APP_PORT".into(), "8080".into()));
+    }
+    if !settings.iter().any(|(k, _)| k == "RUN_CMD") {
+        settings.push(("RUN_CMD".into(), "'echo project-up; sleep 20'".into()));
+    }
+    for (key, value) in &settings {
+        let line = start
+            .lines()
+            .find(|l| l.starts_with(&format!("{key}=")))
+            .unwrap_or_else(|| panic!("no {key}= line"))
+            .to_string();
+        start = start.replacen(&line, &format!("{key}={value}"), 1);
+    }
+    let start_path = root.join("start.sh");
+    let stop_path = root.join("stop.sh");
+    write_exe(&start_path, &start);
+    write_exe(&stop_path, SBX.stop);
+    let port = std::net::TcpListener::bind("127.0.0.1:0")
+        .unwrap()
+        .local_addr()
+        .unwrap()
+        .port();
+    Env {
+        wt,
+        report: root.join("env").join("report"),
+        out: root.join("out.txt"),
+        start: start_path,
+        stop: stop_path,
+        stub,
+        state,
+        port,
+        _tmp: tmp,
+    }
+}
+
+impl Env {
+    fn command(&self, script: &Path, extra: &[(&str, &str)]) -> Command {
+        let mut cmd = Command::new(script);
+        cmd.current_dir(&self.wt)
+            .env_clear()
+            .env("PATH", format!("{}:/usr/bin:/bin", self.stub.join("bin").display()))
+            .env("HOME", self.stub.join("home"))
+            .env("TMPDIR", std::env::temp_dir())
+            .env("OO_STUB", &self.stub)
+            .env("OO_REAL_RSYNC", real_rsync().unwrap_or_default())
+            .env("HARNESS_WORKTREE", &self.wt)
+            .env("HARNESS_ENV_NAME", "oo-t-web")
+            .env("HARNESS_ENV_PORT", self.port.to_string())
+            .env("HARNESS_ENV_FILE", &self.report)
+            .env("HARNESS_ENV_DIR", &self.state)
+            .env("OO_SBX_POLL", "1")
+            .env("OO_SBX_TICK", "0.2")
+            .env("OO_SBX_STALE_AFTER", "1")
+            .env("OO_SBX_BACKOFF_MAX", "1")
+            .env("OO_SBX_CONNECT_WAIT", "3")
+            .env("OO_SBX_STOP_BUDGET", "10")
+            .env("OO_SBX_STOP_RETRY", "1")
+            .env("OO_SBX_STOP_POLL", "1");
+        for (k, v) in extra {
+            cmd.env(k, v);
+        }
+        cmd
+    }
+
+    /// Start in the background, in its own process group like a tab.
+    fn spawn_start(&self, extra: &[(&str, &str)]) -> Child {
+        let out = fs::File::create(&self.out).unwrap();
+        self.command(&self.start, extra)
+            .stdout(out.try_clone().unwrap())
+            .stderr(out)
+            .process_group(0)
+            .spawn()
+            .unwrap()
+    }
+
+    /// Run a script to the end: (exit code, output).
+    fn run(&self, script: &Path, extra: &[(&str, &str)]) -> (i32, String) {
+        let out = self.command(script, extra).stdin(Stdio::null()).output().unwrap();
+        let text = format!(
+            "{}{}",
+            String::from_utf8_lossy(&out.stdout),
+            String::from_utf8_lossy(&out.stderr)
+        );
+        (out.status.code().unwrap_or(-1), text)
+    }
+
+    fn report(&self) -> String {
+        fs::read_to_string(&self.report).unwrap_or_default()
+    }
+    fn stub_file(&self, name: &str) -> String {
+        fs::read_to_string(self.stub.join(name)).unwrap_or_default()
+    }
+    fn set(&self, name: &str, body: &str) {
+        fs::write(self.stub.join(name), body).unwrap();
+    }
+    fn output(&self) -> String {
+        fs::read_to_string(&self.out).unwrap_or_default()
+    }
+    fn remote(&self, rel: &str) -> PathBuf {
+        self.stub.join("remote-home").join(rel)
+    }
+    fn created(&self) -> bool {
+        self.stub_file("calls").lines().any(|l| l.contains(" create "))
+    }
+}
+
+fn wait_for(secs: u64, mut cond: impl FnMut() -> bool) -> bool {
+    let end = Instant::now() + Duration::from_secs(secs);
+    while Instant::now() < end {
+        if cond() {
+            return true;
+        }
+        std::thread::sleep(Duration::from_millis(100));
+    }
+    cond()
+}
+
+fn wait_exit(child: &mut Child, secs: u64) -> Option<i32> {
+    let end = Instant::now() + Duration::from_secs(secs);
+    while Instant::now() < end {
+        if let Some(status) = child.try_wait().unwrap() {
+            return Some(status.code().unwrap_or(128));
+        }
+        std::thread::sleep(Duration::from_millis(100));
+    }
+    None
+}
+
+/// End a start like closing its tab (HUP to its group), and whatever it
+/// left running in the fake sandbox.
+fn end(env: &Env, child: &mut Child) {
+    let group = format!("-{}", child.id());
+    let _ = Command::new("kill").args(["-HUP", "--", &group]).status();
+    if wait_exit(child, 5).is_none() {
+        let _ = Command::new("kill").args(["-KILL", "--", &group]).status();
+        let _ = child.wait();
+    }
+    if let Ok(pid) = fs::read_to_string(env.remote(".oo-env/run.pid")) {
+        let pid = pid.trim();
+        let _ = Command::new("kill").args(["-KILL", "--", &format!("-{pid}")]).output();
+        let _ = Command::new("kill").args(["-KILL", pid]).output();
+    }
+}
+
+fn running(env: &Env, child: &mut Child) {
+    let up = wait_for(15, || env.output().lines().any(|l| l.starts_with("project-up")));
+    if !up {
+        end(env, child);
+        panic!("start never ran the project:\n{}\nreport:\n{}", env.output(), env.report());
+    }
+}
+
+// ---- stop -------------------------------------------------------------------
+
+#[test]
+fn stop_removes_then_reports_gone_once_not_found() {
+    let env = env(&[]);
+    fs::write(&env.report, "id=sbx_test123\n").unwrap();
+    let (code, out) = env.run(&env.stop, &[]);
+    assert_eq!(code, 0, "{out}");
+    assert!(env.report().ends_with("gone=1\n"), "{}", env.report());
+    let calls = env.stub_file("calls");
+    let lines: Vec<&str> = calls.lines().collect();
+    let rm = lines.iter().position(|l| l.contains("rm --force sbx_test123")).expect("rm");
+    let ttl = lines.iter().rposition(|l| l.contains("ttl --json sbx_test123")).expect("ttl");
+    assert!(rm < ttl, "{calls}");
+}
+
+#[test]
+fn stop_gives_up_without_gone_while_the_sandbox_is_still_there() {
+    let env = env(&[]);
+    fs::write(&env.report, "id=sbx_test123\n").unwrap();
+    env.set("rm.keeps", "");
+    let (code, out) = env.run(&env.stop, &[("OO_SBX_STOP_BUDGET", "2")]);
+    assert_ne!(code, 0, "{out}");
+    assert!(!env.report().contains("gone=1"), "{}", env.report());
+    assert!(out.contains("still there"), "{out}");
+}
+
+#[test]
+fn stop_never_reports_gone_when_the_state_cannot_be_read() {
+    let env = env(&[]);
+    fs::write(&env.report, "id=sbx_test123\n").unwrap();
+    env.set("state", "error");
+    env.set("rm.fail", "");
+    let (code, out) = env.run(&env.stop, &[("OO_SBX_STOP_BUDGET", "3")]);
+    assert_ne!(code, 0, "{out}");
+    assert!(!env.report().contains("gone=1"), "{}", env.report());
+}
+
+#[test]
+fn stop_with_no_id_and_no_sandbox_of_that_name_is_gone() {
+    let env = env(&[]);
+    let (code, out) = env.run(&env.stop, &[]);
+    assert_eq!(code, 0, "{out}");
+    assert_eq!(env.report(), "gone=1\n");
+    assert!(!env.stub_file("calls").contains(" rm "), "nothing to remove");
+}
+
+#[test]
+fn stop_with_no_id_finds_the_sandbox_by_name() {
+    let env = env(&[]);
+    env.set("ls.json", r#"[{"id":"sbx_orphan1","name":"oo-t-web","status":"running"}]"#);
+    let (code, out) = env.run(&env.stop, &[]);
+    assert_eq!(code, 0, "{out}");
+    assert!(env.stub_file("calls").contains("rm --force sbx_orphan1"));
+    assert!(env.report().ends_with("gone=1\n"));
+}
+
+#[test]
+fn stop_with_no_id_and_a_failing_list_exits_without_gone() {
+    let env = env(&[]);
+    env.set("ls.fail", "");
+    let (code, out) = env.run(&env.stop, &[]);
+    assert_ne!(code, 0, "{out}");
+    assert!(!env.report().contains("gone=1"));
+}
+
+#[test]
+fn stop_removes_each_secret_scoped_to_the_sandbox_and_a_failure_does_not_hold_back_gone() {
+    let env = env(&[]);
+    fs::write(&env.report, "id=sbx_test123\n").unwrap();
+    fs::write(env.state.join("sbx-mode"), "cloud\n").unwrap();
+    fs::write(
+        env.state.join("sbx-secrets"),
+        "oo-t-web-cf-api-token api.cloudflare.com sbx-oo-aa\noo-t-web-gh-token api.github.com sbx-oo-bb\n",
+    )
+    .unwrap();
+    env.set("secret-rm.fail", "");
+    let (code, out) = env.run(&env.stop, &[]);
+    assert_eq!(code, 0, "{out}");
+    assert!(env.report().ends_with("gone=1\n"));
+    let calls = env.stub_file("calls");
+    let rms: Vec<&str> = calls.lines().filter(|l| l.contains("secret rm")).collect();
+    assert_eq!(
+        rms,
+        [
+            "--no-input --cloud secret rm --sandbox oo-t-web oo-t-web-cf-api-token -f",
+            "--no-input --cloud secret rm --sandbox oo-t-web oo-t-web-gh-token -f"
+        ]
+    );
+    assert!(out.contains("could not remove secret"), "{out}");
+}
+
+// ---- start: checks before anything is created ------------------------------
+
+#[test]
+fn start_without_app_port_fails_before_creating_anything() {
+    let env = env(&[("APP_PORT", "''")]);
+    let (code, _) = env.run(&env.start, &[]);
+    assert_eq!(code, 1);
+    assert_eq!(env.report(), "note=set APP_PORT in start.sh\n");
+    assert!(!env.created());
+}
+
+#[test]
+fn start_without_run_cmd_or_compose_file_fails_before_creating_anything() {
+    let env = env(&[("RUN_CMD", "''")]);
+    let (code, _) = env.run(&env.start, &[]);
+    assert_eq!(code, 1);
+    assert_eq!(env.report(), "note=set RUN_CMD in start.sh\n");
+    assert!(!env.created());
+}
+
+#[test]
+fn start_when_sbx_is_not_signed_in_says_so_before_creating_anything() {
+    let env = env(&[]);
+    env.set("ls.fail", "");
+    let (code, _) = env.run(&env.start, &[]);
+    assert_eq!(code, 1);
+    assert_eq!(env.report(), "note=error: not signed in to Docker\n");
+    assert!(!env.created());
+}
+
+#[test]
+fn start_without_sbx_on_path_says_so() {
+    let env = env(&[]);
+    fs::remove_file(env.stub.join("bin/sbx")).unwrap();
+    let (code, _) = env.run(&env.start, &[]);
+    assert_eq!(code, 1);
+    assert_eq!(env.report(), "note=sbx not found on PATH\n");
+}
+
+// ---- start: the sandbox ----------------------------------------------------
+
+#[test]
+fn start_records_the_mode_before_create_and_the_id_right_after() {
+    let env = env(&[]);
+    let mut child = env.spawn_start(&[]);
+    running(&env, &mut child);
+    end(&env, &mut child);
+    assert_eq!(env.stub_file("events"), "mode-at-create=cloud ids-before=0\n");
+    assert_eq!(fs::read_to_string(env.state.join("sbx-mode")).unwrap(), "cloud\n");
+    let report = env.report();
+    assert_eq!(report.lines().next(), Some("id=sbx_test123"), "{report}");
+    let calls = env.stub_file("calls");
+    assert!(
+        calls.contains("--no-input --cloud create --name oo-t-web --cpus 2 --memory 4g --ttl 30m --on-timeout delete shell"),
+        "{calls}"
+    );
+    // The link is a local forward over the one SSH connection.
+    let ssh = env.stub_file("ssh.calls");
+    assert!(ssh.contains(&format!("-L {}:localhost:8080", env.port)), "{ssh}");
+    assert!(!report.contains("gone=1"));
+}
+
+#[test]
+fn start_reuses_a_sandbox_left_under_its_name() {
+    let env = env(&[]);
+    env.set("ls.json", r#"[{"id":"sbx_orphan1","name":"oo-t-web","status":"running"}]"#);
+    let mut child = env.spawn_start(&[]);
+    running(&env, &mut child);
+    end(&env, &mut child);
+    assert!(!env.created());
+    assert!(env.report().starts_with("id=sbx_orphan1\n"), "{}", env.report());
+}
+
+#[test]
+fn redeploy_reuses_the_carried_id_and_restarts_the_project_once() {
+    let env = env(&[]);
+    fs::write(&env.report, "id=sbx_kept\n").unwrap();
+    let mut child = env.spawn_start(&[]);
+    running(&env, &mut child);
+    // A Redeploy: the tab ends, start runs again with the carried id.
+    let group = format!("-{}", child.id());
+    let _ = Command::new("kill").args(["-HUP", "--", &group]).status();
+    wait_exit(&mut child, 5).expect("start ends on HUP");
+    assert!(!env.stub.join("master.pid").exists(), "the trap closed SSH");
+    let first = fs::read_to_string(env.remote(".oo-env/run.pid")).unwrap();
+    let mut child = env.spawn_start(&[]);
+    running(&env, &mut child);
+    end(&env, &mut child);
+    assert!(!env.created(), "{}", env.stub_file("calls"));
+    assert!(env.output().contains("ending the copy of the project"), "{}", env.output());
+    let first_alive = Command::new("kill").args(["-0", first.trim()]).status().unwrap().success();
+    assert!(!first_alive, "the first copy was ended");
+}
+
+#[test]
+fn start_reports_gone_and_exits_0_when_the_sandbox_is_not_found() {
+    let env = env(&[]);
+    let mut child = env.spawn_start(&[]);
+    running(&env, &mut child);
+    env.set("state", "gone");
+    let code = wait_exit(&mut child, 10);
+    end(&env, &mut child);
+    assert_eq!(code, Some(0), "{}", env.output());
+    assert!(env.report().ends_with("gone=1\n"), "{}", env.report());
+    assert!(!env.stub.join("master.pid").exists());
+}
+
+#[test]
+fn start_exits_1_with_a_note_when_the_sandbox_was_stopped() {
+    let env = env(&[]);
+    let mut child = env.spawn_start(&[]);
+    running(&env, &mut child);
+    env.set("state", "stopped");
+    let code = wait_exit(&mut child, 10);
+    end(&env, &mut child);
+    assert_eq!(code, Some(1));
+    let report = env.report();
+    assert!(!report.contains("gone=1"), "{report}");
+    assert!(report.contains("note=sandbox was stopped outside openOrchestra; Stop removes it"), "{report}");
+}
+
+#[test]
+fn an_unreadable_ttl_never_reports_gone() {
+    let env = env(&[]);
+    let mut child = env.spawn_start(&[]);
+    running(&env, &mut child);
+    env.set("state", "error");
+    std::thread::sleep(Duration::from_secs(3));
+    let still_running = child.try_wait().unwrap().is_none();
+    end(&env, &mut child);
+    assert!(still_running, "{}", env.output());
+    assert!(!env.report().contains("gone=1"));
+}
+
+#[test]
+fn start_reports_the_ceiling_while_connected() {
+    let env = env(&[]);
+    let mut child = env.spawn_start(&[]);
+    running(&env, &mut child);
+    assert!(wait_for(5, || env.report().contains("expires=")), "{}", env.report());
+    end(&env, &mut child);
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_secs();
+    let at: u64 = env
+        .report()
+        .lines()
+        .rev()
+        .find_map(|l| l.strip_prefix("expires="))
+        .unwrap()
+        .parse()
+        .unwrap();
+    assert!(at > now + 3500 && at <= now + 3600, "{at} vs {now}");
+}
+
+#[test]
+fn the_project_exiting_ends_start_with_a_note() {
+    let env = env(&[("RUN_CMD", "'echo project-up; sleep 1; exit 3'")]);
+    let mut child = env.spawn_start(&[]);
+    running(&env, &mut child);
+    let code = wait_exit(&mut child, 10);
+    end(&env, &mut child);
+    assert_eq!(code, Some(1), "{}", env.output());
+    assert!(env.report().contains("note=the project exited (status 3)"), "{}", env.report());
+    assert!(!env.report().contains("gone=1"));
+}
+
+#[test]
+fn an_empty_run_cmd_runs_compose_when_there_is_a_compose_file() {
+    let env = env(&[("RUN_CMD", "''")]);
+    fs::write(env.wt.join("compose.yaml"), "services: {}\n").unwrap();
+    let mut child = env.spawn_start(&[]);
+    let ran = wait_for(15, || !env.stub_file("docker.calls").is_empty());
+    end(&env, &mut child);
+    assert!(ran, "{}\n{}", env.output(), env.report());
+    assert_eq!(env.stub_file("docker.calls"), "compose up --build --remove-orphans\n");
+}
+
+#[test]
+fn kill_9_of_start_closes_the_connection() {
+    let env = env(&[]);
+    let mut child = env.spawn_start(&[]);
+    running(&env, &mut child);
+    assert!(env.stub.join("master.pid").exists());
+    let _ = Command::new("kill").args(["-KILL", &child.id().to_string()]).status();
+    let _ = child.wait();
+    let closed = wait_for(5, || !env.stub.join("master.pid").exists());
+    end(&env, &mut child);
+    assert!(closed, "the watchdog closed the SSH master");
+}
+
+// ---- sync ----------------------------------------------------------------------
+
+#[test]
+fn edits_and_deletions_reach_the_sandbox_and_ignored_files_stay() {
+    if real_rsync().is_none() {
+        eprintln!("no rsync here; skipped");
+        return;
+    }
+    let env = env(&[("SYNC_ALSO", "'.env.local'")]);
+    fs::write(env.wt.join(".env.local"), "LOCAL=1\n").unwrap();
+    fs::write(env.wt.join("gone.txt"), "bye\n").unwrap();
+    let mut child = env.spawn_start(&[]);
+    running(&env, &mut child);
+    let ws = |p: &str| env.remote(&format!("workspace/{p}"));
+    let first = ws("app.txt").is_file()
+        && ws("gone.txt").is_file()
+        && ws(".env.local").is_file()
+        && !ws("ignored.txt").exists()
+        && !ws("node_modules").exists()
+        && !ws(".git").exists();
+    // The sandbox's own node_modules survive syncs.
+    fs::create_dir_all(ws("node_modules")).unwrap();
+    fs::write(ws("node_modules/theirs.js"), "x\n").unwrap();
+    std::thread::sleep(Duration::from_millis(1100));
+    fs::write(env.wt.join("app.txt"), "v2\n").unwrap();
+    fs::remove_file(env.wt.join("gone.txt")).unwrap();
+    let synced = wait_for(10, || {
+        fs::read_to_string(ws("app.txt")).ok().as_deref() == Some("v2\n") && !ws("gone.txt").exists()
+    });
+    end(&env, &mut child);
+    assert!(first, "first sync: {:?}", fs::read_dir(env.remote("workspace")).map(|d| d.count()));
+    assert!(synced, "{}", env.output());
+    assert!(ws("node_modules/theirs.js").is_file());
+    assert!(!env.report().contains("stale=1"), "{}", env.report());
+}
+
+#[test]
+fn a_change_that_cannot_be_sent_shows_stale_until_it_is() {
+    let env = env(&[]);
+    let mut child = env.spawn_start(&[]);
+    running(&env, &mut child);
+    env.set("rsync.fail", "");
+    std::thread::sleep(Duration::from_millis(1100));
+    fs::write(env.wt.join("app.txt"), "v3\n").unwrap();
+    let stale = wait_for(10, || env.report().contains("stale=1"));
+    fs::remove_file(env.stub.join("rsync.fail")).unwrap();
+    let fresh = wait_for(10, || env.report().ends_with("stale=0\n") || env.report().contains("stale=0"));
+    end(&env, &mut child);
+    assert!(stale, "{}", env.report());
+    assert!(fresh, "{}", env.report());
+}
+
+// ---- secrets ---------------------------------------------------------------------
+
+const VALUE: &str = "oo-check-value-7f3a";
+
+#[test]
+fn secrets_go_on_stdin_scoped_to_the_sandbox_and_nowhere_else() {
+    let env = env(&[(
+        "SBX_SECRETS",
+        "'CF_API_TOKEN=api.cloudflare.com OTHER_KEY=api.example.com:X-Api-Key'",
+    )]);
+    // OTHER_KEY comes from a git-ignored .env, quotes removed.
+    fs::write(env.wt.join(".gitignore"), "ignored.txt\nnode_modules/\n.env\n").unwrap();
+    fs::write(env.wt.join(".env"), "OTHER_KEY=\"from-dotenv\"\n").unwrap();
+    let mut child = env.spawn_start(&[("CF_API_TOKEN", VALUE)]);
+    running(&env, &mut child);
+    end(&env, &mut child);
+    let calls = env.stub_file("calls");
+    let sets: Vec<&str> = calls.lines().filter(|l| l.contains("set-custom")).collect();
+    assert_eq!(sets.len(), 2, "{calls}");
+    for set in &sets {
+        assert!(set.starts_with("--no-input --cloud secret set-custom --sandbox oo-t-web "), "{set}");
+        assert!(set.contains(" --value-stdin"), "{set}");
+        assert!(!set.contains(VALUE) && !set.contains("from-dotenv"), "{set}");
+    }
+    assert!(sets[0].contains("--host api.cloudflare.com --env CF_API_TOKEN"), "{}", sets[0]);
+    assert!(sets[0].contains("--name oo-t-web-cf-api-token"), "{}", sets[0]);
+    assert!(sets[1].contains("--name oo-t-web-other-key") && sets[1].contains("--header X-Api-Key"));
+    assert_eq!(env.stub_file("secret-stdin.0"), VALUE);
+    assert_eq!(env.stub_file("secret-stdin.1"), "from-dotenv");
+    // Recorded for stop: names, hosts and placeholders, no values.
+    let rec = fs::read_to_string(env.state.join("sbx-secrets")).unwrap();
+    assert_eq!(rec.lines().count(), 2, "{rec}");
+    assert!(rec.starts_with("oo-t-web-cf-api-token api.cloudflare.com sbx-oo-"), "{rec}");
+    for text in [rec.as_str(), &env.report(), &env.output(), &env.stub_file("ssh.calls")] {
+        assert!(!text.contains(VALUE) && !text.contains("from-dotenv"), "{text}");
+    }
+    // The project sees the placeholder.
+    let ph = rec.lines().next().unwrap().split(' ').nth(2).unwrap();
+    assert!(sets[0].contains(&format!("--placeholder {ph}")), "{}", sets[0]);
+}
+
+#[test]
+fn the_project_sees_placeholders_not_values() {
+    let env = env(&[
+        ("SBX_SECRETS", "'CF_API_TOKEN=api.cloudflare.com'"),
+        ("RUN_CMD", "'echo \"project-up token=$CF_API_TOKEN\"; sleep 20'"),
+    ]);
+    let mut child = env.spawn_start(&[("CF_API_TOKEN", VALUE)]);
+    running(&env, &mut child);
+    end(&env, &mut child);
+    assert!(env.output().contains("token=sbx-oo-"), "{}", env.output());
+    assert!(!env.output().contains(VALUE));
+}
+
+fn refused(settings: &[(&str, &str)], prep: impl FnOnce(&Env), extra: &[(&str, &str)], note: &str) {
+    let env = env(settings);
+    prep(&env);
+    let (code, out) = env.run(&env.start, extra);
+    assert_eq!(code, 1, "{out}");
+    assert_eq!(env.report(), format!("note={note}\n"));
+    assert!(!env.created(), "nothing created");
+    assert!(!env.stub_file("calls").contains("set-custom"));
+    assert!(!out.contains(VALUE), "{out}");
+}
+
+#[test]
+fn a_secret_without_a_value_is_refused_before_create() {
+    refused(
+        &[("SBX_SECRETS", "'CF_API_TOKEN=api.cloudflare.com'")],
+        |_| {},
+        &[],
+        "set CF_API_TOKEN in .env or the environment (SBX_SECRETS)",
+    );
+}
+
+#[test]
+fn a_wildcard_or_ip_host_is_refused_before_create() {
+    for host in ["*.cloudflare.com", "10.0.0.1", "https://api.cloudflare.com"] {
+        let entry = format!("'CF_API_TOKEN={host}'");
+        refused(
+            &[("SBX_SECRETS", &entry)],
+            |_| {},
+            &[("CF_API_TOKEN", VALUE)],
+            &format!("SBX_SECRETS host must be a DNS name: CF_API_TOKEN={host}"),
+        );
+    }
+}
+
+#[test]
+fn a_secret_also_in_a_sync_also_file_is_refused_before_create() {
+    refused(
+        &[("SBX_SECRETS", "'CF_API_TOKEN=api.cloudflare.com'"), ("SYNC_ALSO", "'.env.local'")],
+        |env| fs::write(env.wt.join(".env.local"), format!("CF_API_TOKEN={VALUE}\n")).unwrap(),
+        &[("CF_API_TOKEN", VALUE)],
+        "CF_API_TOKEN is in SBX_SECRETS and in synced .env.local; remove one",
+    );
+}
+
+#[test]
+fn a_secret_in_a_dotenv_git_does_not_ignore_is_refused_before_create() {
+    refused(
+        &[("SBX_SECRETS", "'CF_API_TOKEN=api.cloudflare.com'")],
+        |env| fs::write(env.wt.join(".env"), format!("export CF_API_TOKEN='{VALUE}'\n")).unwrap(),
+        &[],
+        "CF_API_TOKEN is in SBX_SECRETS and in synced .env; remove one",
+    );
+}
+
+// ---- local ---------------------------------------------------------------------
+
+#[test]
+fn local_mode_publishes_the_port_and_stop_removes_by_name() {
+    let env = env(&[("SBX_CLOUD", "0")]);
+    let mut child = env.spawn_start(&[]);
+    running(&env, &mut child);
+    end(&env, &mut child);
+    let calls = env.stub_file("calls");
+    let wt = env.wt.display();
+    assert!(
+        calls.contains(&format!(
+            "--no-input create --name oo-t-web --cpus 2 --memory 4g -p 127.0.0.1:{}:8080 shell {wt}",
+            env.port
+        )),
+        "{calls}"
+    );
+    assert!(!calls.contains("--cloud"), "{calls}");
+    assert!(env.report().starts_with("id=oo-t-web\n"), "{}", env.report());
+    assert!(!env.stub_file("ssh.calls").contains(" -M "), "no SSH locally");
+    let (code, out) = env.run(&env.stop, &[]);
+    assert_eq!(code, 0, "{out}");
+    assert!(env.stub_file("calls").contains("--no-input rm --force oo-t-web"));
+    assert!(env.report().ends_with("gone=1\n"));
+}
