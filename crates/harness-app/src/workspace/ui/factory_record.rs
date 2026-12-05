@@ -19,9 +19,9 @@ use crate::workspace::factory::{
     skill_store, triage_answer,
 };
 use crate::workspace::factory_board::{
-    Activity, BoardEntry, CoverageRow, RowAction, activity, activity_text, attempt_outcome, attempt_times,
-    display_stamp, inputs_markdown, inputs_text, link_opens, local_offset_secs, pr_url,
-    quiet_count, result_markdown, result_text, stage_about,
+    Activity, BoardEntry, CoverageRow, PlanChoice, RowAction, SplitSummary, activity, activity_text,
+    attempt_outcome, attempt_times, display_stamp, inputs_markdown, inputs_text, link_opens,
+    local_offset_secs, pr_url, quiet_count, result_markdown, result_text, stage_about,
 };
 
 /// The lines a tab's panel shows at least before it scrolls, in a short
@@ -295,6 +295,36 @@ fn coverage_table(
         .bg(hx.bg0)
         .child(head)
         .children(body)
+}
+
+/// The box above a plan of several items on its card: how many pull
+/// requests it builds as, why (when the plan said) and how to keep one.
+fn split_summary_box(summary: &SplitSummary, hx: &HarnessTheme) -> AnyElement {
+    div()
+        .id("factory-review-split")
+        .flex()
+        .flex_col()
+        .gap_1()
+        .p_2()
+        .rounded_md()
+        .border_1()
+        .border_color(hx.accent)
+        .bg(hx.bg0)
+        .child(
+            div()
+                .text_xs()
+                .font_weight(gpui::FontWeight::SEMIBOLD)
+                .text_color(hx.tx0)
+                .child(summary.title.clone()),
+        )
+        .children(
+            summary
+                .reason
+                .clone()
+                .map(|reason| div().text_xs().text_color(hx.tx0).child(reason)),
+        )
+        .child(div().text_xs().text_color(hx.tx1).child(summary.note.clone()))
+        .into_any_element()
 }
 
 /// One of the record's cards, in the look of the app's dialogs.
@@ -1098,6 +1128,21 @@ impl HarnessWorkspace {
         let controls = match (&e.run.state, action) {
             (RunState::AwaitingApproval { .. }, RowAction::Approve | RowAction::Review) => {
                 let note = !pane.feedback_text(cx).trim().is_empty();
+                // An idea's plan: split it or build it as one.
+                let plan = pane
+                    .review
+                    .as_ref()
+                    .filter(|r| r.run_id() == run_id)
+                    .and_then(|r| r.brief.plan.clone());
+                let approve_label = match &plan {
+                    Some(PlanChoice::Split(summary)) => format!("Split into {} PRs", summary.items),
+                    Some(PlanChoice::One) => "Build as one PR".to_string(),
+                    None => "Approve".to_string(),
+                };
+                let approve_id = match &plan {
+                    Some(PlanChoice::One) => "factory-record-build-as-one",
+                    _ => "factory-record-approve",
+                };
                 let answers = pane.answers.as_ref().filter(|a| a.run_id() == run_id);
                 let matched = answers.is_none_or(|a| a.matched(cx));
                 let any_answer = answers.is_some_and(|a| !a.review_answers(cx).is_empty());
@@ -1109,21 +1154,37 @@ impl HarnessWorkspace {
                             ws.factory_send_from_view(&send_key, &send_id, false, window, cx)
                         }))
                     });
+                // A plan of several items is also offered as one PR, a
+                // secondary choice before the split.
+                let split = matches!(plan, Some(PlanChoice::Split(_)));
+                let as_one = |enabled: bool, cx: &mut Context<Self>| {
+                    let key = key.clone();
+                    let run_id = run_id.clone();
+                    fv_button("factory-record-build-as-one", "Build as one PR", false, enabled, hx)
+                        .tooltip(tip("Build the whole plan in one pull request"))
+                        .when(enabled, |d| {
+                            d.on_click(cx.listener(move |ws, _, window, cx| {
+                                ws.factory_approve_as_one_from_view(&key, &run_id, window, cx)
+                            }))
+                        })
+                };
                 let key = key.clone();
                 let row = if matched {
-                    buttons.child(send_feedback).child(
-                        fv_button("factory-record-approve", "Approve", true, true, hx).on_click(
+                    buttons
+                        .child(send_feedback)
+                        .when(split, |d| d.child(as_one(true, cx)))
+                        .child(fv_button(approve_id, approve_label, true, true, hx).on_click(
                             cx.listener(move |ws, _, window, cx| {
                                 ws.factory_approve_review_from_view(&key, &run_id, window, cx)
                             }),
-                        ),
-                    )
+                        ))
                 } else {
                     let can_send = any_answer || note;
                     buttons
                         .child(send_feedback)
+                        .when(split, |d| d.child(as_one(false, cx).tooltip(tip(CHANGED_ANSWER_TIP))))
                         .child(
-                            fv_button("factory-record-approve", "Approve", false, false, hx)
+                            fv_button(approve_id, approve_label, false, false, hx)
                                 .tooltip(tip(CHANGED_ANSWER_TIP)),
                         )
                         .child(
@@ -1295,6 +1356,10 @@ impl HarnessWorkspace {
                         .text_color(hx.tx0)
                         .child(brief.heading.clone()),
                 )
+                .children(match &brief.plan {
+                    Some(PlanChoice::Split(summary)) => Some(split_summary_box(summary, hx)),
+                    _ => None,
+                })
                 .child(
                     div()
                         .text_xs()
@@ -1471,6 +1536,28 @@ impl HarnessWorkspace {
             self.factory_review_taken(key, run_id, cx);
         }
         cx.notify();
+    }
+
+    /// The record's **Build as one PR** in run pane `key`: the idea's plan
+    /// is built in one pull request, not split. Refused, as Approve is,
+    /// while an answer to an open question is not the recommendation.
+    fn factory_approve_as_one_from_view(
+        &mut self,
+        key: &RunPaneKey,
+        run_id: &str,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let answers = self
+            .run_pane(key)
+            .and_then(|p| p.answers.as_ref())
+            .filter(|a| a.run_id() == run_id);
+        if answers.is_some_and(|a| !a.matched(cx)) {
+            return;
+        }
+        if self.factory_approve_as_one(run_id, window, cx) {
+            self.factory_review_taken(key, run_id, cx);
+        }
     }
 
     /// Run `run_id`'s review was acted on from run pane `key`: its feedback

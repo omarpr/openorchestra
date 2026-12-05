@@ -12,6 +12,10 @@ Unreleased is empty.
 
 ## Unreleased
 
+### Changed
+
+- A factory plan that would split an idea into several pull requests now says so on its card, with the plan's reason, and offers **Build as one PR** beside **Split into N PRs**. The sidebar row and the task bar show Review for a plan instead of approving it from there. A plan of one item is built as one pull request, never split. Split ideas read "split into N PRs, one at a time" and their waiting items read "waits for K".
+
 ## 1.10.1 - 2026-12-05
 
 ### Fixed

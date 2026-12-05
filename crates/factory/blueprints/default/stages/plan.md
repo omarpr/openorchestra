@@ -37,5 +37,9 @@ one after another. You research and write the plan; you change no code.
      does.
    - `plan_path`: the path of the committed plan file, relative to the
      repository root.
+   - `split_reason`: why this work is several pull requests and not one,
+     in one or two plain sentences for the requester, who decides whether
+     to split it or build it as one pull request. When the work fits one
+     pull request, return one item and say so here.
 9. If a decision is too important to assume, finish with `ask` and the
    question instead of guessing.

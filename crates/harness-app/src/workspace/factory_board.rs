@@ -426,7 +426,7 @@ pub(crate) fn queued_text(place: Option<usize>) -> String {
 
 /// An item's row under its idea: `<k> · <title> · <state>`, the title the
 /// first line of its request, its state such as `PR #12 ready`, `running
-/// implement`, `held after item 2` or `queued, 1st in line` (at `place`).
+/// implement`, `waits for 2` or `queued, 1st in line` (at `place`).
 pub(crate) fn item_line(
     bp: Option<&Blueprint>,
     run: &Run,
@@ -451,8 +451,8 @@ pub(crate) fn item_line(
     format!("{} · {title} · {state}", run.item.unwrap_or_default())
 }
 
-/// An idea row's one line: [`idea_state_text`]'s (`split into 3 items`,
-/// `built in 3 items`), else [`row_line`]'s. Any other row's is
+/// An idea row's one line: [`idea_state_text`]'s (`split into 3 PRs, one
+/// at a time`, `built in 3 PRs`), else [`row_line`]'s. Any other row's is
 /// [`row_line`]'s.
 pub(crate) fn idea_line(bp: Option<&Blueprint>, row: &ListRow, now_secs: u64) -> String {
     idea_state_text(&row.entry.run, row.items.len())
@@ -460,15 +460,47 @@ pub(crate) fn idea_line(bp: Option<&Blueprint>, row: &ListRow, now_secs: u64) ->
 }
 
 /// An idea's state in words, the same on its list row and in its header:
-/// `split into 3 items` while it builds, `built in 3 items` once every
-/// item is (`items`: how many it has, [`idea_items`]). `None` for any
-/// other run or state: a stopped idea keeps its Failed wording.
+/// `split into 3 PRs, one at a time` while it builds, `built in 3 PRs`
+/// once every item is (`items`: how many it has, [`idea_items`]). `None`
+/// for any other run or state: a stopped idea keeps its Failed wording.
 pub(crate) fn idea_state_text(run: &Run, items: usize) -> Option<String> {
     match &run.state {
-        RunState::Split { items } => Some(format!("split into {items} items")),
-        RunState::Completed if items > 0 => Some(format!("built in {items} items")),
+        RunState::Split { items } => Some(split_text(*items)),
+        RunState::Completed if items > 0 => Some(format!("built in {items} PRs")),
         _ => None,
     }
+}
+
+/// A split idea's words while it builds: `split into 3 PRs, one at a time`.
+fn split_text(items: u32) -> String {
+    format!("split into {items} PRs, one at a time")
+}
+
+/// Whether `run` is an idea waiting for approval of its plan (a split
+/// stage of `bp`): it is reviewed on its card, where it is split or built
+/// as one pull request, never approved from a row or the task bar.
+pub(crate) fn awaits_plan_review(bp: Option<&Blueprint>, run: &Run) -> bool {
+    bp.is_some_and(|bp| run.awaits_split_approval(bp))
+}
+
+/// The choice an idea waiting on its plan offers, in words after the stage:
+/// `4 PRs or one`, or `one PR` for a plan of one item. `None` for any other
+/// run, or a plan whose items do not read.
+pub(crate) fn plan_choice_text(bp: Option<&Blueprint>, run: &Run) -> Option<String> {
+    let items = run.awaiting_plan_items(bp?)?;
+    Some(match items.len() {
+        1 => "one PR".to_string(),
+        n => format!("{n} PRs or one"),
+    })
+}
+
+/// The `Why several: <reason>` line of an idea whose plan gave a
+/// `split_reason` ([`Run::split_reason`]); `None` for any other run.
+pub(crate) fn why_several(bp: Option<&Blueprint>, run: &Run) -> Option<String> {
+    if run.parent.is_some() {
+        return None;
+    }
+    run.split_reason(bp?).map(|reason| format!("Why several: {reason}"))
 }
 
 /// An idea's header duration (`items`: its items, [`idea_items`]): once
@@ -592,7 +624,10 @@ pub(crate) fn workflow_display_name(name: &str) -> &str {
 /// [`pr_url`]).
 pub(crate) fn row_line(bp: Option<&Blueprint>, run: &Run, now_secs: u64) -> String {
     match &run.state {
-        RunState::AwaitingApproval { stage } => format!("{stage} ready for approval"),
+        RunState::AwaitingApproval { stage } => match plan_choice_text(bp, run) {
+            Some(choice) => format!("{stage} ready: {choice}"),
+            None => format!("{stage} ready for approval"),
+        },
         RunState::NeedsYou { question, .. } => one_line(question),
         RunState::Running { stage } => {
             let started = run
@@ -604,10 +639,10 @@ pub(crate) fn row_line(bp: Option<&Blueprint>, run: &Run, now_secs: u64) -> Stri
             }
         }
         RunState::Failed { stage, reason } => format!("{stage} failed: {}", one_line(reason)),
-        RunState::Split { items } => format!("split into {items} items"),
+        RunState::Split { items } => split_text(*items),
         RunState::Queued { .. } => "queued".to_string(),
         RunState::Limited { until, .. } => until_text(until, now_secs, local_offset_secs()),
-        RunState::Held { on } => format!("held after item {on}"),
+        RunState::Held { on } => format!("waits for {on}"),
         RunState::Completed if run.held.is_some() => run.held.clone().unwrap_or_default(),
         // Marked done by hand with no PR: not an answer.
         RunState::Completed if run.marked_done_at.is_some() && pr_url(bp, run).is_none() => {
@@ -941,7 +976,35 @@ pub(crate) struct ReviewBrief {
     pub questions: Option<Vec<OpenQuestion>>,
     /// When the blueprint moves the run on to the next stage.
     pub moves_on_when: Option<String>,
+    /// For an idea's plan whose items read: split it or build it as one.
+    pub plan: Option<PlanChoice>,
 }
+
+/// What an idea's plan card offers ([`ReviewBrief::plan`]).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum PlanChoice {
+    /// Several items: **Split into N PRs** or **Build as one PR**, under a
+    /// summary box.
+    Split(SplitSummary),
+    /// One item: only **Build as one PR**; it is never split.
+    One,
+}
+
+/// The summary box above a plan of several items.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct SplitSummary {
+    /// How many pull requests the plan splits into.
+    pub items: usize,
+    /// `Builds as 4 pull requests, one after another`.
+    pub title: String,
+    /// `Why several: <reason>`, from the plan's `split_reason` when given.
+    pub reason: Option<String>,
+    /// What happens after a split, and the way to keep one pull request.
+    pub note: String,
+}
+
+/// The output a plan hands its reason for several pull requests in.
+const SPLIT_REASON: &str = "split_reason";
 
 /// The output a stage hands its open questions in.
 const OPEN_QUESTIONS: &str = "open_questions";
@@ -998,10 +1061,24 @@ pub(crate) fn review_brief(
         .is_some()
         .then(|| outputs?.get("items").and_then(::factory::parse_items))
         .flatten();
+    // An idea's plan is split or built as one; its reason is in the box.
+    let choice = run.awaiting_plan_items(bp).map(|items| match items.len() {
+        1 => PlanChoice::One,
+        n => PlanChoice::Split(SplitSummary {
+            items: n,
+            title: format!("Builds as {n} pull requests, one after another"),
+            reason: why_several(Some(bp), run),
+            note: "Each PR starts once the one before it is open. Prefer one PR? \
+                   Build as one PR builds the whole plan in a single pull request."
+                .to_string(),
+        }),
+    });
+    let reason_in_box = matches!(choice, Some(PlanChoice::Split(_)));
     let items = stage
         .outputs
         .iter()
         .filter(|field| !(field.name == OPEN_QUESTIONS && questions.is_some()))
+        .filter(|field| !(field.name == SPLIT_REASON && reason_in_box))
         .map(|field| {
             let raw = outputs.and_then(|o| o.get(&field.name)).filter(|v| !v.is_null());
             let value = raw
@@ -1033,14 +1110,28 @@ pub(crate) fn review_brief(
             .find(|r| r.stage == next)
             .and_then(|r| r.when.clone())
     });
-    Some(ReviewBrief {
-        heading: format!("{name} is waiting for your approval"),
-        actions: format!(
+    let actions = match &choice {
+        Some(PlanChoice::Split(summary)) => format!(
+            "Review the plan below. Split into {n} PRs builds the items one after another; \
+             Build as one PR builds the whole plan in one pull request; \
+             Send feedback runs {name} again with your note.",
+            n = summary.items
+        ),
+        Some(PlanChoice::One) => format!(
+            "Review the plan below. Build as one PR builds the plan in one pull request; \
+             Send feedback runs {name} again with your note."
+        ),
+        None => format!(
             "Review what it produced below. {approve}; Send feedback runs {name} again with your note."
         ),
+    };
+    Some(ReviewBrief {
+        heading: format!("{name} is waiting for your approval"),
+        actions,
         items,
         questions,
         moves_on_when,
+        plan: choice,
     })
 }
 
@@ -1095,8 +1186,9 @@ pub(crate) enum RowAction {
     Approve,
     Retry,
     Answer,
-    /// The stage awaits approval with open questions: show its record,
-    /// where they are answered.
+    /// The stage awaits approval with open questions, or is an idea's
+    /// plan: show its record, where they are answered or the plan is split
+    /// or built as one.
     Review,
     /// The run completed held at its handoff: **Mark ready**, **Dismiss**
     /// and **Retry**.
@@ -1144,7 +1236,11 @@ pub(crate) fn row_action(
         return RowAction::None;
     }
     match &run.state {
-        RunState::AwaitingApproval { .. } if has_open_questions(bp, run) => RowAction::Review,
+        RunState::AwaitingApproval { .. }
+            if has_open_questions(bp, run) || awaits_plan_review(bp, run) =>
+        {
+            RowAction::Review
+        }
         RunState::AwaitingApproval { .. } => RowAction::Approve,
         RunState::NeedsYou { .. } if run.is_asking() => RowAction::Answer,
         RunState::NeedsYou { .. } | RunState::Failed { .. } => RowAction::Retry,
@@ -2634,10 +2730,10 @@ pub(crate) mod tests {
             [
                 "1 · Item 1 title · PR #12 ready",
                 "2 · Item 2 title · running implement",
-                "3 · Item 3 title · held after item 2",
+                "3 · Item 3 title · waits for 2",
             ]
         );
-        assert_eq!(idea_line(Some(&bp), idea, 0), "split into 3 items");
+        assert_eq!(idea_line(Some(&bp), idea, 0), "split into 3 PRs, one at a time");
         assert_eq!((g[1].0, row_ids(&g[1].1)), (Group::Done, vec!["other"]));
 
         // An idea whose item waits on you is under Needs you; once every
@@ -2651,7 +2747,7 @@ pub(crate) mod tests {
         entries[1].run.state = RunState::Completed;
         let g = grouped(&entries);
         assert_eq!((g[0].0, row_ids(&g[0].1)), (Group::Done, vec!["idea", "other"]));
-        assert_eq!(idea_line(Some(&bp), &g[0].1[0], 0), "built in 3 items");
+        assert_eq!(idea_line(Some(&bp), &g[0].1[0], 0), "built in 3 PRs");
 
         // Items left over from a split that never finished are no rows.
         let leftover = vec![
@@ -2763,6 +2859,107 @@ pub(crate) mod tests {
         let spec = waiting_spec(&[("spec_path", "s.md")]);
         let brief = review_brief(&Blueprint::builtin(), &spec, &HashMap::new()).unwrap();
         assert!(brief.items.iter().all(|i| i.coverage.is_none()));
+    }
+
+    /// An idea of Request to PR waiting on a plan of `n` items, with
+    /// `reason` as its `split_reason` when given.
+    fn waiting_plan(n: usize, reason: Option<&str>) -> Run {
+        let items: Vec<serde_json::Value> = (1..=n)
+            .map(|k| serde_json::json!({"title": format!("Part {k}"), "goal": "g", "done_when": "d"}))
+            .collect();
+        let items = serde_json::Value::Array(items).to_string();
+        let mut outputs = vec![("items", items.as_str()), ("coverage", "[]"), ("plan_path", "docs/plan.md")];
+        outputs.extend(reason.map(|r| ("split_reason", r)));
+        let mut r = run("r", "1", RunState::AwaitingApproval { stage: "plan".into() });
+        r.attempts.push(attempt("plan", "1", done("implement", &outputs)));
+        r
+    }
+
+    #[test]
+    fn a_plan_of_several_items_offers_a_split_or_one_pr() {
+        let bp = Blueprint::builtin();
+        let r = waiting_plan(4, Some("The launch must land first."));
+        let brief = review_brief(&bp, &r, &HashMap::new()).unwrap();
+        assert_eq!(brief.heading, "plan is waiting for your approval");
+        assert_eq!(
+            brief.actions,
+            "Review the plan below. Split into 4 PRs builds the items one after another; \
+             Build as one PR builds the whole plan in one pull request; \
+             Send feedback runs plan again with your note."
+        );
+        assert_eq!(
+            brief.plan,
+            Some(PlanChoice::Split(SplitSummary {
+                items: 4,
+                title: "Builds as 4 pull requests, one after another".into(),
+                reason: Some("Why several: The launch must land first.".into()),
+                note: "Each PR starts once the one before it is open. Prefer one PR? \
+                       Build as one PR builds the whole plan in a single pull request."
+                    .into(),
+            }))
+        );
+        // The reason is in the box, not an output row.
+        let names: Vec<_> = brief.items.iter().map(|i| i.name.as_str()).collect();
+        assert_eq!(names, ["items", "coverage", "plan_path"]);
+        // The row and the task bar send you to the card.
+        assert!(awaits_plan_review(Some(&bp), &r));
+        assert_eq!(row_action(Some(&bp), &r, true, true, false), RowAction::Review);
+        assert_eq!(row_line(Some(&bp), &r, 0), "plan ready: 4 PRs or one");
+        assert_eq!(why_several(Some(&bp), &r).as_deref(), Some("Why several: The launch must land first."));
+    }
+
+    #[test]
+    fn a_plan_with_no_reason_still_offers_both() {
+        // A run from before split_reason, or a blank one: no Why line.
+        let bp = Blueprint::builtin();
+        for r in [waiting_plan(2, None), waiting_plan(2, Some("  "))] {
+            let brief = review_brief(&bp, &r, &HashMap::new()).unwrap();
+            let Some(PlanChoice::Split(summary)) = &brief.plan else {
+                panic!("{:?}", brief.plan);
+            };
+            assert_eq!(summary.items, 2);
+            assert_eq!(summary.reason, None);
+            assert!(brief.actions.starts_with("Review the plan below. Split into 2 PRs"));
+            assert_eq!(why_several(Some(&bp), &r), None);
+        }
+    }
+
+    #[test]
+    fn a_plan_of_one_item_is_built_as_one_pr() {
+        let bp = Blueprint::builtin();
+        let r = waiting_plan(1, Some("It fits one pull request."));
+        let brief = review_brief(&bp, &r, &HashMap::new()).unwrap();
+        assert_eq!(brief.plan, Some(PlanChoice::One));
+        assert_eq!(
+            brief.actions,
+            "Review the plan below. Build as one PR builds the plan in one pull request; \
+             Send feedback runs plan again with your note."
+        );
+        // With no box, the reason stays an output row.
+        assert!(brief.items.iter().any(|i| i.name == "split_reason"));
+        assert_eq!(row_line(Some(&bp), &r, 0), "plan ready: one PR");
+        assert_eq!(row_action(Some(&bp), &r, true, true, false), RowAction::Review);
+    }
+
+    #[test]
+    fn only_an_ideas_plan_offers_the_choice() {
+        let bp = Blueprint::builtin();
+        // An item never waits on a plan's choice.
+        let mut item = waiting_plan(3, Some("r"));
+        item.parent = Some("idea".into());
+        item.item = Some(1);
+        assert!(!awaits_plan_review(Some(&bp), &item));
+        assert_eq!(review_brief(&bp, &item, &HashMap::new()).unwrap().plan, None);
+        assert_eq!(row_line(Some(&bp), &item, 0), "plan ready for approval");
+        assert_eq!(why_several(Some(&bp), &item), None);
+        // Without its workflow, the row says what it can.
+        let idea = waiting_plan(3, None);
+        assert!(!awaits_plan_review(None, &idea));
+        assert_eq!(row_line(None, &idea, 0), "plan ready for approval");
+        // A spec waiting for approval is approved from the row as before.
+        let spec = waiting_spec(&[("spec_path", "s.md")]);
+        assert_eq!(review_brief(&bp, &spec, &HashMap::new()).unwrap().plan, None);
+        assert_eq!(row_action(Some(&bp), &spec, true, true, false), RowAction::Approve);
     }
 
     #[test]
@@ -3257,9 +3454,9 @@ pub(crate) mod tests {
         // States in words: split and built; a stopped idea has none.
         assert_eq!(idea_state_text(&idea, 2), None);
         idea.state = RunState::Split { items: 2 };
-        assert_eq!(idea_state_text(&idea, 2).as_deref(), Some("split into 2 items"));
+        assert_eq!(idea_state_text(&idea, 2).as_deref(), Some("split into 2 PRs, one at a time"));
         idea.state = RunState::Completed;
-        assert_eq!(idea_state_text(&idea, 2).as_deref(), Some("built in 2 items"));
+        assert_eq!(idea_state_text(&idea, 2).as_deref(), Some("built in 2 PRs"));
         assert_eq!(idea_state_text(&idea, 0), None);
     }
 
