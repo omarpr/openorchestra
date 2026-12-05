@@ -31,6 +31,15 @@ impl Render for HarnessWorkspace {
             self.tab_context_menu = None;
         }
 
+        // The stats popover gives way to any menu, dialog or screen that
+        // opens while it shows (⌘, Settings, ⌘N, ⌘P's finder): it would
+        // otherwise paint over Settings and the screens drawn before it.
+        // Only the flag: the one opening has the keyboard, which closing
+        // through `close_stats_popover` would pull back to the pane.
+        if self.stats_popover && self.modal_open(cx) {
+            self.stats_popover = false;
+        }
+
         // Catch-all for every other way the visible tab changes (opening,
         // restoring, closing, file-tab sync, tools maximized, an overlay
         // opening or closing): the native page view must match what this
@@ -275,9 +284,9 @@ impl Render for HarnessWorkspace {
                     cx.stop_propagation();
                     ws.open_new_task(w, cx);
                 }))
-                .on_action(cx.listener(|ws, _: &crate::ToggleSidebar, _, cx| {
+                .on_action(cx.listener(|ws, _: &crate::ToggleSidebar, w, cx| {
                     cx.stop_propagation();
-                    ws.toggle_sidebar(cx);
+                    ws.toggle_sidebar(w, cx);
                 }))
                 .on_action(cx.listener(|ws, _: &crate::ToggleTools, w, cx| {
                     cx.stop_propagation();

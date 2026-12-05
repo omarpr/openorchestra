@@ -406,10 +406,16 @@ impl HarnessWorkspace {
     }
 
     /// Close whichever page covers the center (⌘W, or a tab shortcut);
-    /// nothing happens when none does.
+    /// nothing happens when none does. The rail leaves Factories with it
+    /// ([`Self::rail_after_page_close`]); a rail click has set its own
+    /// section by then, which stays.
     pub(crate) fn close_center_page(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let was_open = self.center_covered();
         self.close_factory_view(window, cx);
         self.close_workflows_view(window, cx);
+        if was_open {
+            self.rail_after_page_close(cx);
+        }
     }
 
     /// The rail moves to the section that owns the center pages, its panel

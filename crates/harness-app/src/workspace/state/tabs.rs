@@ -1009,6 +1009,14 @@ impl HarnessWorkspace {
     /// the pane hides its page for it itself, in the same frame
     /// (`BrowserPane::page_visible`).
     pub(crate) fn overlay_open(&self, cx: &App) -> bool {
+        self.stats_popover || self.failure_toast_showing() || self.modal_open(cx)
+    }
+
+    /// The overlays of [`Self::overlay_open`] that take the window over: a
+    /// menu, dialog or screen, not the stats popover or a failure toast.
+    /// The stats popover closes when one opens (at the top of `render`), so
+    /// it never paints over Settings or the like.
+    pub(crate) fn modal_open(&self, cx: &App) -> bool {
         self.tab_menu.is_some()
             || self.tab_context_menu.is_some()
             || self.comment_draft.is_some()
@@ -1017,7 +1025,6 @@ impl HarnessWorkspace {
             || self.menu.is_some()
             || self.project_menu.is_some()
             || self.reorder_panel.is_some()
-            || self.stats_popover
             || self.diff_base_menu.is_some()
             || self.ports_sort_menu.is_some()
             || self.edit_prompt.is_some()
@@ -1035,7 +1042,6 @@ impl HarnessWorkspace {
             || self.hook_trust.is_some()
             || self.hooks_move.is_some()
             || self.device_shutdown_confirm.is_some()
-            || self.failure_toast_showing()
             || self.zed_modal_open(cx)
             || super::super::ui::app_menu_open()
     }

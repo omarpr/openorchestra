@@ -22,7 +22,7 @@ Unreleased is empty.
 - Factories and Workflows are one rail entry: its panel switches between Runs and Workflows, and the run or workflow you pick gets the full width.
 - The tools panel's tabs are an icon rail on the right edge, with counts on Git, Review and Ports; click a tool again to fold the panel. The Device tab is called Devices.
 - CPU and memory moved from the sidebar to the top bar, so they show on every screen; click them for each worktree's share. The top bar's sidebar and tools toggles are gone: the rails do that now.
-- Archived projects are now an **Archived projects (N)** entry at the foot of the sidebar, under **Archived tasks & worktrees** and styled like it, instead of a collapsible ARCHIVED PROJECTS section. It opens a searchable list where each project can be restored or removed from the list (its files stay on disk).
+- Archived projects get their own searchable list, like archived tasks and worktrees, where each one can be restored or removed from the list (its files stay on disk). Both lists open from the rail's Archived panel.
 - The Archived tasks & worktrees and Archived projects lists close with **Close** instead of **Cancel**.
 - App text reads more plainly: em-dashes and serial commas are gone from labels, tips, notes, notifications, the phone remote and `oo`. A request typed into an agent's terminal now ends `(reply with: oo reply <id> "<answer>")`.
 - Google Antigravity is called **Antigravity** in the agent menus and Settings. Claude Code now stays first in the agent list out of the box, whatever the other agents are named.

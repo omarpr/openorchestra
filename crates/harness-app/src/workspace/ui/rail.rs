@@ -82,6 +82,20 @@ pub(crate) fn opens_factory_page(section_after: RailSection, open_after: bool, p
     open_after && section_after == RailSection::Factories && !page_open
 }
 
+/// Where the rail goes once a center page has closed by any way but a rail
+/// click (selecting a task, ⌘W, a tab shortcut, a run bar's **Open in
+/// Factory**): Factories with no page would show an empty panel, so it
+/// becomes Tasks; any other section stays. Also applied at launch, when no
+/// page is open. A rail click sets its own section before closing the page,
+/// so this never overrides it.
+pub(crate) fn section_after_page_close(section: RailSection) -> RailSection {
+    if section == RailSection::Factories {
+        RailSection::Tasks
+    } else {
+        section
+    }
+}
+
 /// What a rail badge's colour says.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum BadgeTone {
@@ -105,7 +119,11 @@ pub(crate) fn tasks_badge(working: usize, needs_you: usize) -> Option<(usize, Ba
 pub(crate) fn rail_tip(title: &str, working: usize, needs_you: usize) -> String {
     let mut parts = Vec::new();
     if needs_you > 0 {
-        parts.push(format!("{needs_you} needs you"));
+        parts.push(if needs_you == 1 {
+            "1 needs you".to_string()
+        } else {
+            format!("{needs_you} need you")
+        });
     }
     if working > 0 {
         parts.push(format!("{working} working"));
@@ -441,6 +459,9 @@ mod tests {
         assert_eq!(rail_tip("Tasks", 2, 0), "Tasks \u{b7} 2 working");
         assert_eq!(rail_tip("Tasks", 0, 1), "Tasks \u{b7} 1 needs you");
         assert_eq!(rail_tip("Tasks", 2, 1), "Tasks \u{b7} 1 needs you, 2 working");
+        assert_eq!(rail_tip("Tasks", 0, 3), "Tasks \u{b7} 3 need you");
+        assert_eq!(rail_tip("Tasks", 1, 2), "Tasks \u{b7} 2 need you, 1 working");
+        assert_eq!(rail_tip("Factories", 0, 1), "Factories \u{b7} 1 needs you");
     }
     #[test]
     fn clicking_the_shown_tool_folds_the_tools_panel() {
@@ -473,6 +494,14 @@ mod tests {
         assert!(leaves_center_page(RailSection::Factories, RailSection::Projects));
         assert!(!leaves_center_page(RailSection::Factories, RailSection::Factories));
         assert!(!leaves_center_page(RailSection::Tasks, RailSection::Projects));
+    }
+    #[test]
+    fn a_closed_page_leaves_factories_for_tasks() {
+        assert_eq!(section_after_page_close(RailSection::Factories), RailSection::Tasks);
+        // Any other section (a rail click already moved there) stays.
+        assert_eq!(section_after_page_close(RailSection::Tasks), RailSection::Tasks);
+        assert_eq!(section_after_page_close(RailSection::Projects), RailSection::Projects);
+        assert_eq!(section_after_page_close(RailSection::Archived), RailSection::Archived);
     }
     #[test]
     fn only_opening_the_panel_onto_factories_opens_the_factory_page() {

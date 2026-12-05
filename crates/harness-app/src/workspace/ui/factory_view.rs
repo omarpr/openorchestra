@@ -568,6 +568,16 @@ pub(super) fn graph_width(viewport: f32, sidebar: Option<f32>, list: bool, tool_
     w - 2.0 * GRAPH_PAD
 }
 
+/// The width a task's Factory tab gives its run's graph in a
+/// `window_w`-wide window ([`graph_width`] with no run list): the tab is a
+/// center tab, not a page, so both rails are there (the left one always,
+/// the tools rail whenever no page covers the center), with the sidebar and
+/// the tool panel (`tool_panel`) while they show.
+pub(super) fn task_tab_graph_width(window_w: f32, sidebar: Option<f32>, tool_panel: Option<f32>) -> f32 {
+    use super::rail::{LEFT_RAIL_W, TOOL_RAIL_W};
+    graph_width(window_w - LEFT_RAIL_W - TOOL_RAIL_W, sidebar, false, tool_panel)
+}
+
 /// After a board load, or as its Factory tab comes on screen, the run a
 /// task's pane shows, from the task's `runs` (newest first, see
 /// [`task_runs`]), the run it shows (`chosen`), the one it was asked to
@@ -2357,21 +2367,21 @@ impl HarnessWorkspace {
 
     /// The width run pane `key`'s graph may take ([`graph_width`]): on the
     /// page, the window less the left rail, the sidebar and the page's own run
-    /// list unless the sidebar shows it (the tool panel is hidden while the
-    /// page is open); in a task's Factory tab, the tab's width: the window
-    /// less the left rail, the sidebar and the tool panel while it shows.
+    /// list unless the sidebar shows it (the tool panel and the tools rail
+    /// are hidden while the page is open); in a task's Factory tab, the
+    /// tab's width ([`task_tab_graph_width`]).
     fn factory_graph_width(&self, key: &RunPaneKey, window: &Window) -> f32 {
-        let viewport = f32::from(window.viewport_size().width) - super::rail::LEFT_RAIL_W;
+        let window_w = f32::from(window.viewport_size().width);
         let sidebar = self.prefs.sidebar_open.then_some(self.prefs.sidebar_width);
         match key {
             RunPaneKey::Page => {
                 let list = !factory_list_in_panel(self.prefs.sidebar_open, self.prefs.rail_section);
-                graph_width(viewport, sidebar, list, None)
+                graph_width(window_w - super::rail::LEFT_RAIL_W, sidebar, list, None)
             }
             RunPaneKey::Task(_) => {
                 let panel = (self.prefs.diff_open && !self.tools_maximized)
                     .then_some(self.prefs.diff_width + SPLITTER_W);
-                graph_width(viewport, sidebar, false, panel)
+                task_tab_graph_width(window_w, sidebar, panel)
             }
         }
     }
@@ -3888,6 +3898,21 @@ mod tests {
         assert_eq!(
             graph_width(1400.0, None, false, Some(380.0 + SPLITTER_W)),
             1400.0 - 380.0 - SPLITTER_W - 2.0 * GRAPH_PAD
+        );
+    }
+
+    #[test]
+    fn a_task_tab_graph_leaves_room_for_both_rails() {
+        use crate::workspace::ui::rail::{LEFT_RAIL_W, TOOL_RAIL_W};
+        // The sidebar open, no tool panel: the tools rail is still there.
+        assert_eq!(
+            task_tab_graph_width(1400.0, Some(260.0), None),
+            1400.0 - LEFT_RAIL_W - TOOL_RAIL_W - 260.0 - SPLITTER_W - 2.0 * GRAPH_PAD
+        );
+        // The tool panel beside the tab, the sidebar folded.
+        assert_eq!(
+            task_tab_graph_width(1400.0, None, Some(380.0 + SPLITTER_W)),
+            1400.0 - LEFT_RAIL_W - TOOL_RAIL_W - 380.0 - SPLITTER_W - 2.0 * GRAPH_PAD
         );
     }
 

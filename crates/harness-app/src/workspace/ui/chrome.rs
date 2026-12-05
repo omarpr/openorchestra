@@ -2,7 +2,7 @@
 //! `impl HarnessWorkspace` methods for this feature area.
 
 use super::super::*;
-use super::sidebar::sparkline;
+use super::sidebar::{resource_rows, render_resource_rows, sparkline};
 
 /// The top bar's height. The traffic lights' y offset in `main.rs` (12px)
 /// centres their 14px row on it.
@@ -18,6 +18,8 @@ const BAR: &crate::platform::TitleBar = &crate::platform::CURRENT.title_bar;
 
 /// Width of each sparkline in the top-bar chip.
 const CHIP_SPARK_W: f32 = 56.0;
+/// Height of the chip's sparklines: its bars are drawn to this.
+const CHIP_SPARK_H: f32 = 12.0;
 /// Bars that fit it (the sparkline draws 2px bars with a 1px gap).
 const CHIP_BARS: usize = 18;
 
@@ -28,6 +30,39 @@ fn chip_values(total: Option<crate::resource_monitor::Usage>) -> (String, String
     match total {
         Some(t) => (fmt_cores(t.cpu_pct), fmt_mem(t.rss_bytes)),
         None => ("\u{2026}".into(), "\u{2026}".into()),
+    }
+}
+
+/// The chip's accessible name: what it is, then its values once sampled.
+fn chip_label(total: Option<crate::resource_monitor::Usage>) -> String {
+    match total {
+        Some(_) => {
+            let (cpu, mem) = chip_values(total);
+            format!("CPU and memory \u{b7} {cpu}, {mem}")
+        }
+        None => "CPU and memory".to_string(),
+    }
+}
+
+/// One of the bar's own caption buttons (Windows): minimize, maximize and
+/// close are this wide each.
+const CAPTION_BUTTON_W: f32 = 46.0;
+/// How many caption buttons the bar draws.
+const CAPTION_BUTTONS: f32 = 3.0;
+/// The gap between the chip and the caption buttons.
+const CAPTION_GAP: f32 = 8.0;
+/// The bar's right padding when the OS draws no caption buttons in it.
+const BAR_END_PAD: f32 = 12.0;
+
+/// How far the chip's right edge sits from the window's: past the caption
+/// buttons and their gap when the bar draws them (`caption_buttons`), else
+/// the bar's right padding. The stats popover lines its right edge up with
+/// it, so it opens under the chip.
+fn stats_chip_right(caption_buttons: bool) -> f32 {
+    if caption_buttons {
+        CAPTION_BUTTONS * CAPTION_BUTTON_W + CAPTION_GAP
+    } else {
+        BAR_END_PAD
     }
 }
 
@@ -69,7 +104,7 @@ impl HarnessWorkspace {
             .items_center()
             .h(px(TOP_BAR_H))
             .pl(px(traffic_light_room))
-            .when(!BAR.caption_buttons, |d| d.pr_3())
+            .when(!BAR.caption_buttons, |d| d.pr(px(BAR_END_PAD)))
             .bg(hx.bg0)
             .border_b_1()
             .border_color(hx.border)
@@ -182,9 +217,11 @@ impl HarnessWorkspace {
 
     /// CPU and memory at the right end of the bar, on every screen: a label,
     /// a short sparkline and the value for each. A click opens the full
-    /// resource band under it ([`Self::render_stats_popover`]).
+    /// resource band and each worktree's share under it
+    /// ([`Self::render_stats_popover`]).
     pub(crate) fn render_stats_chip(&self, hx: &HarnessTheme, cx: &mut Context<Self>) -> AnyElement {
-        let (cpu, mem) = chip_values(self.resource.as_ref().map(|s| s.total));
+        let total = self.resource.as_ref().map(|s| s.total);
+        let (cpu, mem) = chip_values(total);
         let cpu_hist: Vec<f32> = self.resource_history.iter().map(|u| u.cpu_pct).collect();
         let mem_hist: Vec<f32> = self.resource_history.iter().map(|u| u.rss_bytes as f32).collect();
         let part = |label: &'static str, hist: &[f32], value: String, color: gpui::Rgba| {
@@ -197,17 +234,19 @@ impl HarnessWorkspace {
                 .child(
                     div()
                         .w(px(CHIP_SPARK_W))
-                        .h(px(12.0))
+                        .h(px(CHIP_SPARK_H))
                         .flex_none()
                         .flex()
                         .items_end()
                         .overflow_hidden()
-                        .child(sparkline(chip_tail(hist), color)),
+                        .child(sparkline(chip_tail(hist), color, CHIP_SPARK_H)),
                 )
                 .child(div().text_xs().text_color(hx.tx1).child(value))
         };
         div()
             .id("stats-chip")
+            .role(gpui::Role::Button)
+            .aria_label(chip_label(total))
             // Windows: the bar is the window's drag area, which takes the
             // click unless this blocks it, as the caption buttons do.
             .when(BAR.drag_area_takes_clicks, |d| d.occlude())
@@ -232,14 +271,17 @@ impl HarnessWorkspace {
             .into_any_element()
     }
 
-    /// The chip's popover: the resource band in a card under the chip. A
-    /// press outside closes it (the backdrop in `render`), and so does escape.
+    /// The chip's popover: the resource band in a card under the chip, its
+    /// right edge on the chip's, with each worktree's share listed under
+    /// the band. A press outside closes it (the backdrop in `render`), and
+    /// so does escape.
     pub(crate) fn render_stats_popover(&self, hx: &HarnessTheme, cx: &mut Context<Self>) -> AnyElement {
+        let rows = resource_rows(self.resource.as_ref());
         div()
             .id("stats-popover")
             .absolute()
             .top(px(TOP_BAR_H))
-            .right(px(8.0))
+            .right(px(stats_chip_right(BAR.caption_buttons)))
             .w(px(260.0))
             .pt_2()
             .flex()
@@ -256,6 +298,15 @@ impl HarnessWorkspace {
             }))
             .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
             .child(self.render_resource_band(hx, cx))
+            .child(
+                div()
+                    .px_3()
+                    .pt_1p5()
+                    .pb_2()
+                    .border_t_1()
+                    .border_color(hx.border)
+                    .child(render_resource_rows(hx, &rows)),
+            )
             .into_any_element()
     }
 
@@ -547,7 +598,7 @@ fn caption_buttons(hx: &HarnessTheme, window: &Window) -> Option<gpui::AnyElemen
             .items_center()
             .justify_center()
             .occlude()
-            .w(px(46.0))
+            .w(px(CAPTION_BUTTON_W))
             .h_full()
             .text_size(px(10.0))
             .text_color(hx.tx1)
@@ -562,7 +613,7 @@ fn caption_buttons(hx: &HarnessTheme, window: &Window) -> Option<gpui::AnyElemen
             .flex()
             .flex_none()
             .h_full()
-            .ml_2()
+            .ml(px(CAPTION_GAP))
             .child(button("caption-min", "\u{e921}", gpui::WindowControlArea::Min))
             .child(if window.is_maximized() {
                 button("caption-max", "\u{e923}", gpui::WindowControlArea::Max)
@@ -588,6 +639,21 @@ mod tests {
     fn chip_formats_like_the_resource_band() {
         let u = Usage { cpu_pct: 30.0, rss_bytes: 512 * (1 << 20) };
         assert_eq!(chip_values(Some(u)), ("0.3 cores".to_string(), "512 MB".to_string()));
+    }
+
+    #[test]
+    fn chip_names_its_values() {
+        assert_eq!(chip_label(None), "CPU and memory");
+        let u = Usage { cpu_pct: 30.0, rss_bytes: 512 * (1 << 20) };
+        assert_eq!(chip_label(Some(u)), "CPU and memory \u{b7} 0.3 cores, 512 MB");
+    }
+
+    #[test]
+    fn the_popover_opens_under_the_chip() {
+        // macOS and Linux: the bar's right padding only.
+        assert_eq!(stats_chip_right(false), BAR_END_PAD);
+        // Windows: past the three caption buttons and their gap.
+        assert_eq!(stats_chip_right(true), 3.0 * 46.0 + 8.0);
     }
 
     #[test]

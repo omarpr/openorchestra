@@ -2,7 +2,9 @@
 //! order, and jumping to the next agent that is waiting on you.
 
 use super::*;
-use super::ui::rail::{RailSection, leaves_center_page, opens_factory_page, rail_click};
+use super::ui::rail::{
+    RailSection, leaves_center_page, opens_factory_page, rail_click, section_after_page_close,
+};
 
 impl HarnessWorkspace {
     /// Make `id` the active tab of the selected worktree and focus it — what a
@@ -193,10 +195,26 @@ impl HarnessWorkspace {
         self.dismiss_selected_agent();
     }
 
-    pub(crate) fn toggle_sidebar(&mut self, cx: &mut Context<Self>) {
+    /// ⌘B: fold or open the list panel. Opening it onto Factories with no
+    /// page open opens the Factory view, as a rail click does.
+    pub(crate) fn toggle_sidebar(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.prefs.sidebar_open = !self.prefs.sidebar_open;
+        if opens_factory_page(self.prefs.rail_section, self.prefs.sidebar_open, self.center_covered()) {
+            self.open_factory_view(None, false, window, cx);
+        }
         self.save_prefs(cx);
         cx.notify();
+    }
+
+    /// A center page closed by any way but a rail click (selecting a task,
+    /// ⌘W, a tab shortcut, **Open in Factory**): the rail leaves Factories,
+    /// whose panel would be empty with no page ([`section_after_page_close`]).
+    pub(crate) fn rail_after_page_close(&mut self, cx: &mut Context<Self>) {
+        let next = section_after_page_close(self.prefs.rail_section);
+        if next != self.prefs.rail_section {
+            self.prefs.rail_section = next;
+            self.save_prefs(cx);
+        }
     }
 
     /// A click on left rail icon `clicked`: shows its section in the list
@@ -213,7 +231,8 @@ impl HarnessWorkspace {
         self.prefs.sidebar_open = open;
         // The center pages belong to Factories: leaving it closes the one
         // open, and opening the panel on it opens the Factory view if none
-        // is. Folding the panel opens nothing.
+        // is. Folding the panel opens nothing. The section is set first, so
+        // the close's own move off Factories leaves the clicked one alone.
         if leaves_center_page(from, section) {
             self.close_center_page(window, cx);
         } else if opens_factory_page(section, open, self.center_covered()) {

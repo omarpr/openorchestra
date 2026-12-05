@@ -137,15 +137,15 @@ impl HarnessWorkspace {
     }
 
     /// The resource band: openOrchestra's whole CPU/memory footprint as two
-    /// labelled sparklines, with a per-worktree breakdown on hover. `base + Σ
-    /// worktrees` by construction, so the hover rows add up to the totals
-    /// shown here.
+    /// labelled sparklines. The stats popover lists each worktree's share
+    /// under it ([`resource_rows`]): `base + Σ worktrees` by construction,
+    /// so those rows add up to the totals shown here.
     pub(crate) fn render_resource_band(
         &self,
         hx: &HarnessTheme,
         _cx: &mut Context<Self>,
     ) -> impl IntoElement {
-        use crate::resource_monitor::{fmt_cores, fmt_cpu, fmt_mem};
+        use crate::resource_monitor::{fmt_cores, fmt_mem};
         let snap = self.resource.as_ref();
         let cpu_label = snap
             .map(|s| fmt_cores(s.total.cpu_pct))
@@ -159,35 +159,6 @@ impl HarnessWorkspace {
             .iter()
             .map(|u| u.rss_bytes as f32)
             .collect();
-
-        // Hover breakdown: worktrees with any usage, most-CPU first, then the
-        // shared base-app row (muted) so the rows sum to the total.
-        let mut rows: Vec<ResourceRow> = Vec::new();
-        if let Some(s) = snap {
-            let mut wts: Vec<&crate::resource_monitor::WorktreeUsage> = s
-                .per_worktree
-                .iter()
-                .filter(|w| w.usage.cpu_pct >= 0.5 || w.usage.rss_bytes > 0)
-                .collect();
-            wts.sort_by(|a, b| {
-                b.usage
-                    .cpu_pct
-                    .partial_cmp(&a.usage.cpu_pct)
-                    .unwrap_or(std::cmp::Ordering::Equal)
-            });
-            rows.extend(wts.iter().map(|w| ResourceRow {
-                label: w.label.clone(),
-                cpu: fmt_cpu(w.usage.cpu_pct),
-                mem: fmt_mem(w.usage.rss_bytes),
-                muted: false,
-            }));
-            rows.push(ResourceRow {
-                label: "App (base)".into(),
-                cpu: fmt_cpu(s.base.cpu_pct),
-                mem: fmt_mem(s.base.rss_bytes),
-                muted: true,
-            });
-        }
 
         let series = |label: &'static str, value: String, hist: Vec<f32>, color: gpui::Rgba| {
             div()
@@ -203,7 +174,7 @@ impl HarnessWorkspace {
                         .text_color(hx.tx2)
                         .child(label),
                 )
-                .child(sparkline(&hist, color))
+                .child(sparkline(&hist, color, BAND_SPARK_H))
                 .child(div().flex_1())
                 .child(
                     div()
@@ -224,7 +195,6 @@ impl HarnessWorkspace {
             .pt_0p5()
             .pb_2()
             .gap_0p5()
-            .tooltip(move |_window, cx| cx.new(|_| ResourceTooltip { rows: rows.clone() }).into())
             .child(series("CPU", cpu_label, cpu_hist, hx.accent))
             .child(series("MEM", mem_label, mem_hist, hx.green))
     }
@@ -431,7 +401,11 @@ impl HarnessWorkspace {
             .overflow_hidden()
             .child(self.panel_header(hx, section.title(), actions, cx));
         match section {
-            RailSection::Tasks => column.child(self.render_tasks_list(hx, cx)),
+            // The legacy hooks notice sits at the foot of Tasks, the panel
+            // most often open, as well as of Projects.
+            RailSection::Tasks => column
+                .child(self.render_tasks_list(hx, cx))
+                .children(self.render_legacy_hooks_notice(hx, cx)),
             RailSection::Projects => self.with_projects_list(column, hx, cx),
             RailSection::Factories => column
                 .child(self.factories_switch(hx, cx))
@@ -520,7 +494,7 @@ impl HarnessWorkspace {
             body = body.child(div().flex_none().child(self.render_task_row(hx, task, cx)));
         }
         if self.data.tasks.is_empty() {
-            body = body.child(panel_empty_line(hx, "No tasks. Click + to start one"));
+            body = body.child(panel_empty_line(hx, tasks_empty_line(!self.data.repos.is_empty())));
         }
         body.into_any_element()
     }
@@ -1915,12 +1889,15 @@ fn member_branch<'a>(
     (task_branch(task) != Some(branch)).then_some(branch)
 }
 
-/// A bar sparkline for the resource band. Each sample is a thin vertical bar,
-/// its height the value relative to the visible window's own peak — so the
-/// shape reads even as the absolute scale (a few % vs. a whole core) shifts.
-/// A floor of 1px keeps a baseline visible when everything is near zero.
-pub(crate) fn sparkline(values: &[f32], color: gpui::Rgba) -> impl IntoElement {
-    const H: f32 = 13.0;
+/// The resource band's sparklines' height.
+const BAND_SPARK_H: f32 = 13.0;
+
+/// A bar sparkline `h` px tall, for the resource band and the top bar's
+/// chip. Each sample is a thin vertical bar, its height the value relative
+/// to the visible window's own peak — so the shape reads even as the
+/// absolute scale (a few % vs. a whole core) shifts. A floor of 1px keeps a
+/// baseline visible when everything is near zero.
+pub(crate) fn sparkline(values: &[f32], color: gpui::Rgba, h: f32) -> impl IntoElement {
     const BAR_W: f32 = 2.0;
     const MAX_BARS: usize = 48;
 
@@ -1937,19 +1914,65 @@ pub(crate) fn sparkline(values: &[f32], color: gpui::Rgba) -> impl IntoElement {
         .flex_row()
         .items_end()
         .flex_none()
-        .h(px(H))
+        .h(px(h))
         .gap(px(1.0));
     for &v in visible {
         let ratio = (v / peak).clamp(0.0, 1.0);
-        let bar_h = (ratio * H).max(1.0);
+        let bar_h = (ratio * h).max(1.0);
         row = row.child(div().w(px(BAR_W)).h(px(bar_h)).rounded_sm().bg(color));
     }
     row
 }
 
-/// One row of the resource band's hover breakdown.
-#[derive(Clone)]
-struct ResourceRow {
+/// The Tasks panel's line while it has no task: with no project yet there
+/// is nothing to start one in, so it says to add a project first.
+fn tasks_empty_line(has_projects: bool) -> &'static str {
+    if has_projects {
+        "No tasks. Click + to start one"
+    } else {
+        "Add a project to start a task"
+    }
+}
+
+/// The per-worktree breakdown under the resource band: worktrees with any
+/// usage, most CPU first, then the shared base app's row (muted), so the
+/// rows add up to the totals. Empty before the first sample.
+pub(crate) fn resource_rows(snap: Option<&crate::resource_monitor::Snapshot>) -> Vec<ResourceRow> {
+    use crate::resource_monitor::{fmt_cpu, fmt_mem};
+    let Some(s) = snap else {
+        return Vec::new();
+    };
+    let mut wts: Vec<&crate::resource_monitor::WorktreeUsage> = s
+        .per_worktree
+        .iter()
+        .filter(|w| w.usage.cpu_pct >= 0.5 || w.usage.rss_bytes > 0)
+        .collect();
+    wts.sort_by(|a, b| {
+        b.usage
+            .cpu_pct
+            .partial_cmp(&a.usage.cpu_pct)
+            .unwrap_or(std::cmp::Ordering::Equal)
+    });
+    let mut rows: Vec<ResourceRow> = wts
+        .iter()
+        .map(|w| ResourceRow {
+            label: w.label.clone(),
+            cpu: fmt_cpu(w.usage.cpu_pct),
+            mem: fmt_mem(w.usage.rss_bytes),
+            muted: false,
+        })
+        .collect();
+    rows.push(ResourceRow {
+        label: "App (base)".into(),
+        cpu: fmt_cpu(s.base.cpu_pct),
+        mem: fmt_mem(s.base.rss_bytes),
+        muted: true,
+    });
+    rows
+}
+
+/// One row of the per-worktree breakdown.
+pub(crate) struct ResourceRow {
     label: String,
     cpu: String,
     mem: String,
@@ -1957,67 +1980,87 @@ struct ResourceRow {
     muted: bool,
 }
 
-/// The hover popover listing per-worktree usage plus the base-app row.
-struct ResourceTooltip {
-    rows: Vec<ResourceRow>,
-}
-
-impl Render for ResourceTooltip {
-    fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        let hx = theme(cx);
-        let mut col = div()
-            .flex()
-            .flex_col()
-            .gap_1()
-            .p_2()
-            .min_w(px(190.0))
-            .bg(hx.surface2)
-            .border_1()
-            .border_color(hx.border2)
-            .rounded_md()
-            .shadow_lg();
-
-        if self.rows.is_empty() {
-            return col.child(div().text_xs().text_color(hx.tx2).child("Measuring usage…"));
-        }
-
-        for r in &self.rows {
-            col = col.child(
-                div()
-                    .flex()
-                    .items_center()
-                    .gap_3()
-                    .child(
-                        div()
-                            .flex_1()
-                            .text_xs()
-                            .text_color(if r.muted { hx.tx2 } else { hx.tx0 })
-                            .child(r.label.clone()),
-                    )
-                    .child(
-                        div()
-                            .w(px(40.0))
-                            .flex_none()
-                            .text_xs()
-                            .text_color(hx.tx1)
-                            .child(r.cpu.clone()),
-                    )
-                    .child(
-                        div()
-                            .w(px(56.0))
-                            .flex_none()
-                            .text_xs()
-                            .text_color(hx.tx1)
-                            .child(r.mem.clone()),
-                    ),
-            );
-        }
-        col
+/// The per-worktree breakdown's rows ([`resource_rows`]): each label with
+/// its CPU and memory, or a muted line before the first sample.
+pub(crate) fn render_resource_rows(hx: &HarnessTheme, rows: &[ResourceRow]) -> AnyElement {
+    let mut col = div().flex().flex_col().gap_1();
+    if rows.is_empty() {
+        return col
+            .child(div().text_xs().text_color(hx.tx2).child("Measuring usage\u{2026}"))
+            .into_any_element();
     }
+    for r in rows {
+        col = col.child(
+            div()
+                .flex()
+                .items_center()
+                .gap_3()
+                .child(
+                    div()
+                        .flex_1()
+                        .min_w_0()
+                        .truncate()
+                        .text_xs()
+                        .text_color(if r.muted { hx.tx2 } else { hx.tx0 })
+                        .child(r.label.clone()),
+                )
+                .child(
+                    div()
+                        .w(px(40.0))
+                        .flex_none()
+                        .text_xs()
+                        .text_color(hx.tx1)
+                        .child(r.cpu.clone()),
+                )
+                .child(
+                    div()
+                        .w(px(56.0))
+                        .flex_none()
+                        .text_xs()
+                        .text_color(hx.tx1)
+                        .child(r.mem.clone()),
+                ),
+        );
+    }
+    col.into_any_element()
 }
 
 #[cfg(test)]
 mod tests {
+
+    #[test]
+    fn with_no_project_the_tasks_panel_says_to_add_one() {
+        use super::tasks_empty_line;
+        assert_eq!(tasks_empty_line(false), "Add a project to start a task");
+        assert_eq!(tasks_empty_line(true), "No tasks. Click + to start one");
+    }
+
+    #[test]
+    fn resource_rows_list_busy_worktrees_then_the_base_app() {
+        use super::resource_rows;
+        use crate::resource_monitor::{Snapshot, Usage, WorktreeUsage};
+        assert!(resource_rows(None).is_empty());
+        let wt = |label: &str, cpu_pct: f32, rss_bytes: u64| WorktreeUsage {
+            label: label.into(),
+            usage: Usage { cpu_pct, rss_bytes },
+        };
+        let snap = Snapshot {
+            total: Usage::default(),
+            base: Usage { cpu_pct: 4.0, rss_bytes: 1 << 20 },
+            per_worktree: vec![
+                wt("idle", 0.0, 0),
+                wt("light", 10.0, 1 << 20),
+                wt("busy", 90.0, 1 << 20),
+            ],
+        };
+        let rows = resource_rows(Some(&snap));
+        let labels: Vec<&str> = rows.iter().map(|r| r.label.as_str()).collect();
+        // The idle worktree is left out; the busiest comes first; the base
+        // app's row is last and muted.
+        assert_eq!(labels, ["busy", "light", "App (base)"]);
+        assert!(rows.last().unwrap().muted);
+        assert!(!rows[0].muted);
+    }
 
     #[test]
     fn the_two_archived_lists_are_named_apart() {
