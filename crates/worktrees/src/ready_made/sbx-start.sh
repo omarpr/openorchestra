@@ -852,11 +852,19 @@ make_lists() {
 		if [ -d "$WT/$p" ] && [ ! -L "$WT/$p" ]; then
 			# A folder git lists whole (a submodule, a repo inside this
 			# one) or a SYNC_ALSO folder: rsync is given its files.
-			(cd "$WT" && find "$p" \( -type f -o -type l \) -print)
+			(cd "$WT" && find "$p" \( -type f -o -type l \) -print0)
 		elif [ -e "$WT/$p" ] || [ -L "$WT/$p" ]; then
 			# Tracked files deleted from the worktree are still listed.
-			printf '%s\n' "$p"
+			printf '%s\0' "$p"
 		fi
+	done | while IFS= read -r -d '' p; do
+		# The lists are one path a line: a name with a line break in it
+		# would read as other paths (visible<newline>.env as .env), so it
+		# is not sent.
+		case "$p" in
+		*$'\n'*) printf 'sbx: not sending %q: its name has a line break\n' "$p" >&2 ;;
+		*) printf '%s\n' "$p" ;;
+		esac
 	done | LC_ALL=C sort -u >"$MANIFEST.next" || return 1
 	# rsync reads a line starting with # or ; as a comment: ./ keeps it a path.
 	sed 's|^|./|' "$MANIFEST.next" >"$CTL_DIR/files" || return 1

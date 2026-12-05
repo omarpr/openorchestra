@@ -1048,6 +1048,31 @@ fn comment_like_names_and_a_nested_repo_folder_are_sent() {
     assert!(sent.lines().any(|l| l == "vendored/lib/code.js"), "{sent}");
 }
 
+// The lists are one path a line: a file named "visible\n.env" must not
+// stand for the git-ignored .env, which stays on the Mac.
+#[test]
+fn a_name_with_a_line_break_is_not_sent_and_does_not_send_an_ignored_file() {
+    if real_rsync().is_none() {
+        eprintln!("no rsync here; skipped");
+        return;
+    }
+    let env = env(&[]);
+    fs::write(env.wt.join(".gitignore"), "ignored.txt\nnode_modules/\n.env\n").unwrap();
+    fs::write(env.wt.join(".env"), "SECRET=1\n").unwrap();
+    fs::write(env.wt.join("visible\n.env"), "x\n").unwrap();
+    let mut child = env.spawn_start(&[]);
+    running(&env, &mut child);
+    end(&env, &mut child);
+    let ws = |p: &str| env.remote(&format!("workspace/{p}"));
+    assert!(ws("app.txt").is_file(), "{}", env.output());
+    assert!(!ws(".env").exists(), "the ignored .env stays on the Mac");
+    assert!(!ws("visible").exists());
+    assert!(!ws("visible\n.env").exists());
+    assert!(env.output().contains("its name has a line break"), "{}", env.output());
+    let sent = fs::read_to_string(env.state.join("sbx-sent")).unwrap();
+    assert!(!sent.lines().any(|l| l == ".env" || l == "visible"), "{sent}");
+}
+
 // A SYNC_ALSO file inside an ignored folder is sent, and its edits too; the
 // folder's other files are not.
 #[test]
