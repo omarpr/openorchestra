@@ -323,6 +323,9 @@ pub(crate) struct Envs {
     pub pending: Vec<PendingAutoStart>,
     /// The last [`PendingAutoStart::attempt`] handed out.
     attempts: u64,
+    /// Tasks whose archive or removal ended but whose ending mark could
+    /// not be cleared: retried each tick until it is.
+    unclear_ending: Vec<String>,
     /// Rows whose Show output is expanded, with the text shown.
     pub output: HashMap<String, String>,
     /// A per-row note the app adds (a busy port), until the next Start.
@@ -363,6 +366,7 @@ impl Envs {
             store_error: None,
             pending: Vec::new(),
             attempts: 0,
+            unclear_ending: Vec::new(),
             output: HashMap::new(),
             notes: HashMap::new(),
             has_start: HashMap::new(),
@@ -1513,13 +1517,28 @@ impl HarnessWorkspace {
     /// may be published again, and its closed records go now if it was
     /// removed, not at the next poll.
     pub(crate) fn env_task_ended(&mut self, task_id: &str) {
-        let cleared = self.envs.store.update(|s| {
-            s.ending.remove(task_id);
-        });
-        if let Err(e) = cleared {
-            log::warn!("could not save environments: {e}");
-        }
+        self.envs.unclear_ending.retain(|t| t != task_id);
+        self.envs.unclear_ending.push(task_id.to_string());
+        self.env_clear_ending();
         self.env_forget_closed();
+    }
+
+    /// Clear this instance's ending marks of the tasks whose end is over.
+    /// One that cannot be saved now is tried again at the next tick, so a
+    /// restored task can start its environments once the store recovers.
+    /// Only this instance's mark goes, never another's.
+    fn env_clear_ending(&mut self) {
+        if self.envs.unclear_ending.is_empty() {
+            return;
+        }
+        let tasks = self.envs.unclear_ending.clone();
+        let cleared = self.envs.store.update(|s| {
+            s.ending.retain(|t, e| !(tasks.contains(t) && e.is_mine()));
+        });
+        match cleared {
+            Ok(()) => self.envs.unclear_ending.clear(),
+            Err(e) => log::warn!("could not clear the end of {}: {e}", tasks.join(", ")),
+        }
     }
 
     /// Closed records whose task was removed go, with their folder and port.
@@ -1697,6 +1716,8 @@ impl HarnessWorkspace {
             return Ok(Vec::new());
         }
         let recs = end_snapshot(&mut self.envs.store, task_id).map_err(|e| e.to_string())?;
+        // A new end of the task: an earlier one's clear must not undo its mark.
+        self.envs.unclear_ending.retain(|t| t != task_id);
         self.env_drop_pending(task_id);
         let mut jobs = Vec::new();
         for rec in recs {
@@ -1738,6 +1759,7 @@ impl HarnessWorkspace {
         if self.envs.polling {
             return;
         }
+        self.env_clear_ending();
         let changed = self.envs.watcher.as_ref().is_some_and(|w| w.changed());
         let due = self.envs.last_poll.is_none_or(|t| t.elapsed() >= POLL_EVERY);
         let idle_due = self.envs.last_poll.is_none_or(|t| t.elapsed() >= IDLE_POLL_EVERY);

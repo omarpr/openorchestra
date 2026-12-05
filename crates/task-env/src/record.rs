@@ -93,6 +93,11 @@ impl Ending {
         }
     }
 
+    /// Whether this instance wrote it.
+    pub fn is_mine(&self) -> bool {
+        self.pid == std::process::id() && self.instance == instance()
+    }
+
     /// Whether the instance that wrote it still runs: this one, or another
     /// process that is alive. A mark with this process's pid from an
     /// earlier run of it is not.
@@ -515,6 +520,10 @@ mod tests {
             })
             .unwrap();
         assert!(!store.is_ending("t2"));
+        // Only this run's own mark is its own to clear.
+        assert!(Ending::mine().is_mine());
+        assert!(!Ending { pid: std::process::id(), instance: 0 }.is_mine());
+        assert!(!Ending { pid: u32::MAX - 1, instance: instance() }.is_mine());
         // One that died, its pid now this process's: not taken for ours.
         for instance in [0, instance().wrapping_add(1)] {
             let stale = Ending { pid: std::process::id(), instance };
