@@ -148,6 +148,25 @@ pub(crate) enum RailButtonSize {
 /// One rail icon: `label` is its tooltip and accessible name. Selected, it
 /// takes the selected row's wash and an accent icon. `badge` is a count in
 /// its colour on the icon's top right corner. The caller adds the click.
+/// Whether `section`'s rail icon carries the "on screen" marker: it holds
+/// what the center shows (`showing`) and its list isn't the one in the panel
+/// now. Picking a section only changes the list, so without this nothing
+/// would say where the open task or checkout lives.
+pub(crate) fn marks_showing(
+    section: RailSection,
+    showing: RailSection,
+    sidebar_open: bool,
+    rail_section: RailSection,
+) -> bool {
+    section == showing && !(sidebar_open && rail_section == showing)
+}
+
+/// A marked icon's name: its usual one (`tip`, counts included) and what it
+/// holds that is on screen.
+pub(crate) fn showing_tip(tip: &str, name: &str) -> String {
+    format!("{tip} \u{b7} showing {name}")
+}
+
 pub(crate) fn rail_button(
     hx: &HarnessTheme,
     id: &'static str,
@@ -252,9 +271,33 @@ impl HarnessWorkspace {
     /// The left rail, always drawn: Tasks and Factories on top, Projects and
     /// Archived at the foot. An icon is selected while the list panel shows
     /// its section.
+    /// The rail section holding what the center shows, and its name there:
+    /// a run or workflow page belongs to Factories, a task to Tasks, a
+    /// project's checkout or plain worktree to Projects. `None` with nothing
+    /// open.
+    pub(crate) fn rail_showing(&self) -> Option<(RailSection, String)> {
+        if self.factory_view.is_some() {
+            return Some((RailSection::Factories, "a factory run".into()));
+        }
+        if self.workflows_view.is_some() {
+            return Some((RailSection::Factories, "the workflows".into()));
+        }
+        match &self.selection {
+            Selection::Task { task_id, .. } => {
+                self.task_store.get(task_id).map(|t| (RailSection::Tasks, t.name.clone()))
+            }
+            Selection::Main(repo) if !repo.is_empty() => Some((RailSection::Projects, repo.clone())),
+            Selection::Main(_) => None,
+            Selection::Worktree(id) => {
+                self.manager.registry.get(id).map(|e| (RailSection::Projects, e.name.clone()))
+            }
+        }
+    }
+
     pub(crate) fn render_left_rail(&self, hx: &HarnessTheme, cx: &mut Context<Self>) -> AnyElement {
         let (working, task_need_you) = self.task_activity();
         let (factory_need_you, _) = self.factory_entry_summary();
+        let showing = self.rail_showing();
         let button = |section: RailSection| {
             let selected = self.prefs.sidebar_open && self.prefs.rail_section == section;
             let (tip, badge) = match section {
@@ -270,6 +313,13 @@ impl HarnessWorkspace {
                 ),
                 _ => (section.title().to_string(), None),
             };
+            let marked = showing.as_ref().filter(|(owner, _)| {
+                marks_showing(section, *owner, self.prefs.sidebar_open, self.prefs.rail_section)
+            });
+            let tip = match marked {
+                Some((_, name)) => showing_tip(&tip, name),
+                None => tip,
+            };
             rail_button(
                 hx,
                 section.rail_id(),
@@ -279,6 +329,18 @@ impl HarnessWorkspace {
                 badge,
                 RailButtonSize::Section,
             )
+            // A small accent dot at the icon's foot: what's on screen lives here.
+            .when(marked.is_some(), |d| {
+                d.child(
+                    div()
+                        .absolute()
+                        .bottom(px(4.0))
+                        .left(px(17.0))
+                        .size(px(6.0))
+                        .rounded_full()
+                        .bg(hx.accent),
+                )
+            })
             .on_click(cx.listener(move |ws, _, window, cx| ws.pick_rail_section(section, window, cx)))
         };
         div()
@@ -433,6 +495,24 @@ impl HarnessWorkspace {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_section_holding_what_is_on_screen_is_marked_unless_its_list_shows() {
+        // A project's checkout on screen while the panel lists Tasks: Projects is marked.
+        assert!(marks_showing(RailSection::Projects, RailSection::Projects, true, RailSection::Tasks));
+        // Its own list showing: no marker, the selected icon already says it.
+        assert!(!marks_showing(RailSection::Projects, RailSection::Projects, true, RailSection::Projects));
+        // Panel folded: the marker shows where it lives.
+        assert!(marks_showing(RailSection::Tasks, RailSection::Tasks, false, RailSection::Tasks));
+        // Only the section that holds it.
+        assert!(!marks_showing(RailSection::Tasks, RailSection::Projects, true, RailSection::Archived));
+    }
+
+    #[test]
+    fn a_marked_icon_names_what_it_shows() {
+        assert_eq!(showing_tip("Projects", "pretzelito-pr"), "Projects · showing pretzelito-pr");
+        assert_eq!(showing_tip("Tasks · 2 working", "trail-difficulty"), "Tasks · 2 working · showing trail-difficulty");
+    }
 
     #[test]
     fn clicking_the_open_section_folds_the_panel() {
