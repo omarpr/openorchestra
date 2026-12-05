@@ -429,6 +429,11 @@ drop_secrets() {
 		say "the secrets are being removed elsewhere (Stop); leaving them to it" >&2
 		return 0
 	fi
+	# The other one may have finished with them while this one waited.
+	if [ ! -f "$rec" ]; then
+		unlock_secrets
+		return 0
+	fi
 	: >"$rec.left"
 	while read -r sname host ph; do
 		[ -n "$sname" ] || continue

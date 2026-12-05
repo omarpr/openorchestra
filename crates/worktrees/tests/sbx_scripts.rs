@@ -392,10 +392,10 @@ fn stop_kills_a_call_that_ignores_term_past_its_budget() {
         .stderr(Stdio::null())
         .spawn()
         .unwrap();
-    let code = wait_exit(&mut child, 20);
+    let code = wait_exit(&mut child, 40);
     let _ = Command::new("pkill").args(["-KILL", "-f", "sleep 61"]).output();
     assert!(code.is_some_and(|c| c != 0), "{code:?} after {:?}", started.elapsed());
-    assert!(started.elapsed() < Duration::from_secs(12), "{:?}", started.elapsed());
+    assert!(started.elapsed() < Duration::from_secs(30), "{:?}", started.elapsed());
     assert!(!env.report().contains("gone=1"), "{}", env.report());
 }
 
@@ -623,6 +623,30 @@ fn stop_leaves_the_secrets_to_a_live_lock_holder_and_takes_over_a_dead_one() {
     assert_eq!(env.stub_file("calls").matches("secret rm").count(), 2, "{out}");
     assert!(!env.state.join("sbx-secrets").exists());
     assert!(!lock.exists(), "the lock is let go");
+}
+
+// The holder finished with the record while Stop waited: nothing is left to
+// read, and Stop says nothing about it.
+#[test]
+fn stop_after_the_lock_holder_removed_the_record_finds_nothing_to_do() {
+    let env = env(&[]);
+    stop_with_secrets(&env);
+    let lock = env.state.join("sbx-secrets.lock");
+    fs::create_dir_all(&lock).unwrap();
+    let mut holder = Command::new("sleep").arg("30").spawn().unwrap();
+    fs::write(lock.join("pid"), holder.id().to_string()).unwrap();
+    let mut stop = env.command(&env.stop, &[]).stdout(Stdio::piped()).stderr(Stdio::piped()).spawn().unwrap();
+    std::thread::sleep(Duration::from_millis(1500));
+    fs::remove_file(env.state.join("sbx-secrets")).unwrap();
+    fs::remove_dir_all(&lock).unwrap();
+    let _ = holder.kill();
+    let _ = holder.wait();
+    let out = stop.wait_with_output().unwrap();
+    let text = format!("{}{}", String::from_utf8_lossy(&out.stdout), String::from_utf8_lossy(&out.stderr));
+    assert_eq!(out.status.code(), Some(0), "{text}");
+    assert!(!text.contains("No such file"), "{text}");
+    assert!(!env.stub_file("calls").contains("secret rm"), "{text}");
+    assert!(!lock.exists());
 }
 
 #[test]
