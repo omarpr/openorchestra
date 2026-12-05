@@ -595,7 +595,9 @@ Decided by the requester (answers to the second draft's questions):
 
 9. **A name in both `SBX_SECRETS` and a synced file is refused**: start
    fails with a note before `create`, so nothing is created. The synced file
-   is not rewritten to hold the placeholder.
+   is not rewritten to hold the placeholder. Each sync checks again (a
+   branch switch can stop git ignoring `.env`) and sends nothing while a
+   synced file defines the name.
 
 Assumptions (not decided by the requester):
 

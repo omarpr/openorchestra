@@ -733,6 +733,14 @@ make_lists() {
 		printf 'git could not list the files: %s\n' "$(first_line "$CTL_DIR/sync.err" "no message")" >"$CTL_DIR/sync.err"
 		return 1
 	fi
+	# Start checked this too, but a branch switch can stop git ignoring .env,
+	# and a SYNC_ALSO file can gain the name: nothing is sent then.
+	for ((p = 0; p < SEC_N; p++)); do
+		if q=$(synced_definer "${SEC_VAR[p]}"); then
+			printf '%s is in SBX_SECRETS and in synced %s; nothing is sent until one is removed\n' "${SEC_VAR[p]}" "$q" >"$CTL_DIR/sync.err"
+			return 1
+		fi
+	done
 	{
 		cat "$listed"
 		for also in ${ALSO[@]+"${ALSO[@]}"}; do

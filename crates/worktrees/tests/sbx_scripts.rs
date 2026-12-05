@@ -1127,6 +1127,30 @@ fn a_secret_in_a_file_of_a_sync_also_folder_is_refused_before_create() {
     );
 }
 
+// A branch switch that stops git ignoring .env must not send the secret in
+// it: each sync checks again, and sends nothing while it clashes.
+#[test]
+fn a_dotenv_that_git_stops_ignoring_is_not_sent_with_a_secret() {
+    let env = env(&[("SBX_SECRETS", "'CF_API_TOKEN=api.cloudflare.com'")]);
+    fs::write(env.wt.join(".gitignore"), "ignored.txt\nnode_modules/\n.env\n").unwrap();
+    fs::write(env.wt.join(".env"), format!("CF_API_TOKEN={VALUE}\n")).unwrap();
+    let mut child = env.spawn_start(&[]);
+    running(&env, &mut child);
+    let ws = |p: &str| env.remote(&format!("workspace/{p}"));
+    let first = ws("app.txt").is_file() && !ws(".env").exists();
+    std::thread::sleep(Duration::from_millis(1100));
+    fs::write(env.wt.join(".gitignore"), "ignored.txt\nnode_modules/\n").unwrap();
+    let said = wait_for(10, || {
+        env.output().contains("CF_API_TOKEN is in SBX_SECRETS and in synced .env; nothing is sent")
+    });
+    let stale = wait_for(5, || env.report().contains("stale=1"));
+    end(&env, &mut child);
+    assert!(first, "{}", env.output());
+    assert!(said, "{}", env.output());
+    assert!(stale, "{}", env.report());
+    assert!(!ws(".env").exists(), "the .env stays on the Mac");
+}
+
 #[test]
 fn a_sync_also_folder_without_the_secret_is_fine() {
     let env = env(&[("SBX_SECRETS", "'CF_API_TOKEN=api.cloudflare.com'"), ("SYNC_ALSO", "'config'")]);
