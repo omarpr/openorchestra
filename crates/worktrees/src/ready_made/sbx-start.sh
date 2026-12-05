@@ -808,13 +808,27 @@ rsync_now() {
 	fi
 	mv -f "$MANIFEST.next" "$MANIFEST"
 }
+# Ends the sync running in subshell $1 and waits for it. Its rsync (or ssh)
+# would outlive the subshell and keep writing, so that goes first; the
+# subshell then ends on its own.
+end_sync() {
+	local i=0
+	pkill -TERM -P "$1" 2>/dev/null
+	while kill -0 "$1" 2>/dev/null && [ $i -lt 50 ]; do
+		sleep 0.1
+		i=$((i + 1))
+	done
+	pkill -KILL -P "$1" 2>/dev/null
+	kill -KILL "$1" 2>/dev/null
+	wait "$1" 2>/dev/null
+}
 # Polls for changes and sends them. Reports stale=1 when a change has waited
 # more than STALE_AFTER seconds, and stale=0 once a sync that started after
 # the latest change succeeds.
 sync_loop() {
-	local pending=0 since=0 stale=0 started rpid
+	local pending=0 since=0 stale=0 started rpid=''
 	trap - EXIT
-	trap 'kill $rpid 2>/dev/null; exit 0' HUP INT TERM
+	trap '[ -n "$rpid" ] && end_sync "$rpid"; exit 0' HUP INT TERM
 	while kill -0 "$SCRIPT_PID" 2>/dev/null; do
 		if [ $pending = 0 ] && changed; then
 			pending=1
@@ -834,8 +848,11 @@ sync_loop() {
 					report "stale=1"
 					stale=1
 				fi
-				[ $(($(now) - started)) -gt "$SYNC_TIMEOUT" ] && kill "$rpid" 2>/dev/null
-				kill -0 "$SCRIPT_PID" 2>/dev/null || kill "$rpid" 2>/dev/null
+				if [ $(($(now) - started)) -gt "$SYNC_TIMEOUT" ]; then
+					end_sync "$rpid"
+					printf 'timed out after %ss\n' "$SYNC_TIMEOUT" >"$CTL_DIR/sync.err"
+				fi
+				kill -0 "$SCRIPT_PID" 2>/dev/null || end_sync "$rpid"
 				sleep 1
 			done
 			if wait "$rpid"; then

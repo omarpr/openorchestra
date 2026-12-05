@@ -92,6 +92,7 @@ S="$OO_STUB"
 [ "$1" = --server ] && exec "$OO_REAL_RSYNC" "$@"
 printf '%s\n' "$*" >> "$S/rsync.calls"
 [ -f "$S/rsync.fail" ] && { echo "rsync: connection unexpectedly closed" >&2; exit 12; }
+[ -f "$S/rsync.hang" ] && { echo $$ >> "$S/rsync.hung"; exec sleep 60; }
 # The script's own flags, without -e and with host:dest made a local path.
 flags=()
 while [ $# -gt 2 ]; do
@@ -950,6 +951,36 @@ fn a_synced_folder_that_becomes_a_file_is_replaced_in_the_sandbox() {
     assert!(first, "{}", env.output());
     assert!(synced, "{}\nreport:\n{}", env.output(), env.report());
     assert!(!env.report().contains("stale=1"), "{}", env.report());
+}
+
+// A sync past OO_SBX_SYNC_TIMEOUT ends its rsync, not only the shell that
+// ran it, before the next one starts: two would write the same files.
+#[test]
+fn a_timed_out_sync_ends_its_rsync_before_the_next() {
+    let env = env(&[]);
+    let mut child = env.spawn_start(&[("OO_SBX_SYNC_TIMEOUT", "1")]);
+    running(&env, &mut child);
+    env.set("rsync.hang", "");
+    std::thread::sleep(Duration::from_millis(1100));
+    fs::write(env.wt.join("app.txt"), "v2\n").unwrap();
+    let hung = wait_for(10, || !env.stub_file("rsync.hung").is_empty());
+    let pid = env.stub_file("rsync.hung").lines().next().unwrap_or("").to_string();
+    let alive = |pid: &str| {
+        Command::new("ps").args(["-o", "stat=", "-p", pid]).output().ok().is_some_and(|o| {
+            let st = String::from_utf8_lossy(&o.stdout).trim().to_string();
+            !st.is_empty() && !st.starts_with('Z')
+        })
+    };
+    let ended = wait_for(10, || !alive(&pid));
+    let said = wait_for(5, || env.output().contains("sync failed: timed out after 1s"));
+    fs::remove_file(env.stub.join("rsync.hang")).unwrap();
+    end(&env, &mut child);
+    for p in env.stub_file("rsync.hung").lines() {
+        let _ = Command::new("kill").args(["-KILL", p]).output();
+    }
+    assert!(hung, "{}", env.output());
+    assert!(ended, "the hung rsync {pid} was ended: {}", env.output());
+    assert!(said, "{}", env.output());
 }
 
 #[test]
