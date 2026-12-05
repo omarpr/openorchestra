@@ -162,6 +162,9 @@ impl HarnessWorkspace {
         // panel — the last tabs, and `+`, became unreachable. It now shrinks
         // (`min_w_0`) but never grows: `+` sits directly after the last tab,
         // and once the tabs overflow they scroll while `+` stays in view.
+        // The pinned Factory tab sits before the scrolling row, so it stays
+        // in view however far the other tabs scroll.
+        let mut pinned = Vec::new();
         let mut tabs = div()
             .id("tab-strip")
             .flex()
@@ -172,7 +175,19 @@ impl HarnessWorkspace {
             .overflow_x_scroll()
             .track_scroll(&self.tab_scroll);
         if let Some(p) = pane {
-            for tab in &p.tabs {
+            // Pinned tabs lead the strip (`PaneSet::dropped_order` keeps
+            // them first), so they split off the front.
+            let lead = p.tabs.iter().take_while(|t| t.pinned()).count();
+            let (fixed, scrolled) = p.tabs.split_at(lead);
+            for tab in fixed {
+                pinned.push(div().flex_none().child(self.render_tab(
+                    hx,
+                    tab,
+                    tab.id == p.active,
+                    cx,
+                )));
+            }
+            for tab in scrolled {
                 tabs = tabs.child(div().flex_none().child(self.render_tab(
                     hx,
                     tab,
@@ -180,11 +195,13 @@ impl HarnessWorkspace {
                     cx,
                 )));
             }
-            // Bring a newly active tab into view (only on change).
-            if p.active != self.tab_scrolled_to.get()
-                && let Some(ix) = p.tabs.iter().position(|t| t.id == p.active)
-            {
-                self.tab_scroll.scroll_to_item(ix);
+            // Bring a newly active tab into view (only on change). A pinned
+            // tab is always in view; the others are indexed among the
+            // scrolling row's children.
+            if p.active != self.tab_scrolled_to.get() {
+                if let Some(ix) = scrolled.iter().position(|t| t.id == p.active) {
+                    self.tab_scroll.scroll_to_item(ix);
+                }
                 self.tab_scrolled_to.set(p.active);
             }
         }
@@ -200,6 +217,7 @@ impl HarnessWorkspace {
             .bg(hx.bg1)
             .border_b_1()
             .border_color(hx.border)
+            .children(pinned)
             .child(tabs)
             .child(div().flex_none().child(self.render_new_tab_button(hx, cx)));
 
