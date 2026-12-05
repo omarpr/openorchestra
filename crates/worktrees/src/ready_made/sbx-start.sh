@@ -148,6 +148,16 @@ id_by_name() {
 			sed -nE "s/.*\"$field\": *\"([^\"]*)\".*/\1/p" | head -n 1
 	fi
 }
+# Whether stdin is a whole JSON list, as `ls --json` prints: a cut-off one
+# finds no sandbox, which must not count as "none".
+valid_list() {
+	if [ $HAVE_JQ = 1 ]; then
+		jq -e 'type == "array"' >/dev/null 2>&1
+	else
+		case "$(tr -d ' \t\r\n')" in \[*\]) return 0 ;; esac
+		return 1
+	fi
+}
 # Top-level field $1 of the JSON object on stdin, as text.
 json_field() {
 	if [ $HAVE_JQ = 1 ]; then
@@ -284,6 +294,7 @@ fi
 if ! LS=$("${SBX[@]}" ls --json 2>"$ERR"); then
 	fail "$(first_line "$ERR" "sbx ls failed")"
 fi
+printf '%s' "$LS" | valid_list || fail "sbx ls gave a list that could not be read"
 # Recorded before anything is created, so stop knows where to look.
 printf '%s\n' "$MODE" >"$STATE/sbx-mode" || fail "cannot write $STATE/sbx-mode"
 

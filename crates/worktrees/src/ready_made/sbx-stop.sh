@@ -95,6 +95,16 @@ probe() {
 	grep -qF "sandbox '$ID' not found" "$ERR" && return 0
 	return 2
 }
+# Whether stdin is a whole JSON list, as `ls --json` prints: a cut-off one
+# finds no sandbox, which must not count as "none".
+valid_list() {
+	if command -v jq >/dev/null 2>&1; then
+		jq -e 'type == "array"' >/dev/null 2>&1
+	else
+		case "$(tr -d ' \t\r\n')" in \[*\]) return 0 ;; esac
+		return 1
+	fi
+}
 id_by_name() {
 	if command -v jq >/dev/null 2>&1; then
 		if [ "$MODE" = cloud ]; then
@@ -146,6 +156,10 @@ if [ -z "$ID" ]; then
 	# Start may have been killed between create and reporting the id.
 	if ! bounded "${SBX[@]}" ls --json; then
 		say "could not list sandboxes: $(first_line "$ERR" "sbx ls failed")" >&2
+		exit 1
+	fi
+	if ! valid_list <"$OUT"; then
+		say "could not read the list of sandboxes: $(head -c 200 "$OUT")" >&2
 		exit 1
 	fi
 	ID=$(id_by_name "$NAME" <"$OUT")

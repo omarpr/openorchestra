@@ -413,6 +413,29 @@ fn stop_with_no_id_and_a_failing_list_exits_without_gone() {
     assert!(!env.report().contains("gone=1"));
 }
 
+// A list cut off mid-way (exit 0) finds no sandbox, but proves nothing.
+#[test]
+fn stop_with_no_id_and_an_unreadable_list_exits_without_gone() {
+    let env = env(&[]);
+    env.started_once();
+    env.set("ls.json", r#"[{"id":"sbx_orphan1","name":"oo-t-"#);
+    let (code, out) = env.run(&env.stop, &[]);
+    assert_ne!(code, 0, "{out}");
+    assert!(out.contains("could not read the list of sandboxes"), "{out}");
+    assert!(!env.report().contains("gone=1"), "{}", env.report());
+    assert!(env.state.join("sbx-mode").is_file(), "the mode stays");
+}
+
+#[test]
+fn start_with_an_unreadable_list_creates_nothing() {
+    let env = env(&[]);
+    env.set("ls.json", r#"[{"id":"sbx_orphan1","name":"oo-t-"#);
+    let (code, out) = env.run(&env.start, &[]);
+    assert_eq!(code, 1, "{out}");
+    assert!(!env.created(), "{out}");
+    assert!(env.report().contains("note=sbx ls gave a list that could not be read"), "{}", env.report());
+}
+
 // Start failed before it made anything (sbx missing or signed out): Stop
 // must not leave the environment Left running for a sandbox never made.
 #[test]
