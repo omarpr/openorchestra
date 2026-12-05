@@ -10,6 +10,8 @@ use super::archived_tasks::{row_action_id, row_button};
 pub(crate) struct ArchivedProjectsDialog {
     query: Entity<Editor>,
     _query_sub: gpui::Subscription,
+    /// Tab order and focus for the rows' buttons.
+    focus: super::ModalFocus,
 }
 
 /// One archived project as the list shows it.
@@ -53,7 +55,11 @@ impl HarnessWorkspace {
             }
         });
         window.focus(&query.focus_handle(cx), cx);
-        self.archived_projects = Some(ArchivedProjectsDialog { query, _query_sub });
+        self.archived_projects = Some(ArchivedProjectsDialog {
+            query,
+            _query_sub,
+            focus: super::ModalFocus::new(cx),
+        });
         cx.notify();
     }
 
@@ -153,13 +159,27 @@ impl HarnessWorkspace {
                             ),
                     )
                     .child(
-                        row_button(hx, row_action_id("archived-project-restore", &key), "Restore", true, false)
+                        row_button(
+                            hx,
+                            row_action_id("archived-project-restore", &key),
+                            "Restore",
+                            true,
+                            false,
+                            Some(dialog.focus.control_focus(row_action_id("archived-project-restore", &key), cx)),
+                        )
                             .on_click(cx.listener(move |ws, _, window, cx| {
                                 ws.restore_repo(restore_root.clone(), window, cx)
                             })),
                     )
                     .child(
-                        row_button(hx, row_action_id("archived-project-remove", &key), "Remove…", true, true)
+                        row_button(
+                            hx,
+                            row_action_id("archived-project-remove", &key),
+                            "Remove…",
+                            true,
+                            true,
+                            Some(dialog.focus.control_focus(row_action_id("archived-project-remove", &key), cx)),
+                        )
                             .tooltip(tip("Remove from this list (files stay on disk)"))
                             .on_click(cx.listener(move |ws, _, _, cx| {
                                 ws.request_removal(Removal::Archived(remove_root.clone()), cx)
@@ -168,10 +188,11 @@ impl HarnessWorkspace {
             );
         }
 
-        let card = self
-            .dialog_card(hx, "Archived projects", cx)
+        let title = "Archived projects";
+        let card = dialog
+            .focus
+            .card(self.dialog_card(hx, title, cx).id("archived-projects-card"), title)
             .w(px(560.0))
-            .key_context("HarnessModal")
             .on_action(cx.listener(|ws, _: &menu::Cancel, window, cx| {
                 ws.dismiss_archived_projects(window, cx)
             }))
@@ -189,7 +210,8 @@ impl HarnessWorkspace {
                     .px_4()
                     .on_click(cx.listener(|ws, _, window, cx| ws.close_archived_projects(window, cx))),
                 ),
-            );
+            )
+            .child(dialog.focus.end());
         Some(self.dialog_backdrop(
             "archived-projects-backdrop",
             card,

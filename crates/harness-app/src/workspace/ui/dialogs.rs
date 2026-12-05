@@ -114,7 +114,7 @@ impl HarnessWorkspace {
     pub(super) fn dialog_backdrop(
         &self,
         id: &'static str,
-        card: Div,
+        card: impl IntoElement,
         dismiss: impl Fn(&mut Self, &mut Window, &mut Context<Self>) + 'static,
         cx: &mut Context<Self>,
     ) -> AnyElement {
