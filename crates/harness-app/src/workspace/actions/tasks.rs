@@ -947,6 +947,14 @@ impl HarnessWorkspace {
                     }
                 }
                 Err(worktrees::HooksError::Untrusted { repo_root, scripts, key, print }) => {
+                    // Only start or stop scripts and none starting with the
+                    // task: nothing runs now or at archive, and Start asks
+                    // for itself.
+                    let no_setup = HooksConfig::load(&env.repo_root, &self.data_dir, repo)
+                        .is_ok_and(|c| c.setup.is_empty() && c.teardown.is_empty());
+                    if no_setup && !auto.contains(repo) {
+                        continue;
+                    }
                     untrusted.push(super::HookApproval {
                         name: repo.clone(),
                         root: repo_root,

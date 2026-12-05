@@ -697,10 +697,24 @@ pub fn exact_target(name: &str) -> String {
 }
 
 /// Whether session `name` exists (exact match); `None` when tmux did not
-/// answer. No server running counts as not existing.
+/// answer or failed for another reason (a socket it may not reach, say),
+/// so the session may still be there. No server running counts as not
+/// existing.
 pub fn session_exists(name: &str) -> Option<bool> {
-    run_bounded(&["has-session", "-t", &exact_target(name)], LIST_TIMEOUT)
-        .map(|out| out.status.success())
+    let out = run_bounded(&["has-session", "-t", &exact_target(name)], LIST_TIMEOUT)?;
+    has_session_answer(out.status.success(), &String::from_utf8_lossy(&out.stderr))
+}
+
+/// What `has-session` said: there, gone (no such session, or no server),
+/// or `None` for any other failure.
+fn has_session_answer(success: bool, stderr: &str) -> Option<bool> {
+    if success {
+        Some(true)
+    } else if stderr.contains("can't find session") || stderr.contains("session not found") || no_server(stderr) {
+        Some(false)
+    } else {
+        None
+    }
 }
 
 /// End session `name` (exact match) and confirm it is gone: an error when
@@ -1530,6 +1544,24 @@ mod tests {
 
     #[cfg(not(windows))]
     #[cfg(unix)]
+    #[test]
+    fn only_a_clear_answer_says_a_session_is_gone() {
+        // As tmux 3.8 prints them.
+        assert_eq!(has_session_answer(true, ""), Some(true));
+        assert_eq!(has_session_answer(false, "can't find session: nope\n"), Some(false));
+        assert_eq!(
+            has_session_answer(false, "error connecting to /private/tmp/tmux-501/x (No such file or directory)\n"),
+            Some(false)
+        );
+        assert_eq!(has_session_answer(false, "no server running on /tmp/tmux-501/default\n"), Some(false));
+        // A server it cannot reach may still be running the session.
+        assert_eq!(
+            has_session_answer(false, "error connecting to /tmp/tmux-501/default (Permission denied)\n"),
+            None
+        );
+        assert_eq!(has_session_answer(false, "something else\n"), None);
+    }
+
     #[test]
     fn run_bounded_reads_output_bigger_than_the_pipe() {
         // 1 MiB, far past any pipe buffer: the client must not stall on it.

@@ -23,12 +23,24 @@ pub fn env_root(data_dir: &Path) -> PathBuf {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct EnvFiles {
     pub dir: PathBuf,
+    /// `<data_dir>/environments/`.
+    root: PathBuf,
+    /// The name was a [`crate::valid_name`]. An invalid one (a damaged
+    /// record) gets a folder no valid name can have, and is never removed.
+    valid: bool,
 }
+
+/// The folder an invalid name gets: never a valid name, never removed.
+const INVALID_DIR: &str = ".invalid-name";
 
 impl EnvFiles {
     pub fn new(data_dir: &Path, name: &str) -> Self {
+        let root = env_root(data_dir);
+        let valid = crate::valid_name(name);
         EnvFiles {
-            dir: env_root(data_dir).join(name),
+            dir: root.join(if valid { name } else { INVALID_DIR }),
+            root,
+            valid,
         }
     }
     /// `HARNESS_ENV_FILE`.
@@ -43,9 +55,20 @@ impl EnvFiles {
     pub fn stop_script(&self) -> PathBuf {
         self.dir.join("stop.sh")
     }
-    /// Copies of each stop script when the phase lists several.
-    pub fn stop_parts(&self) -> PathBuf {
-        self.dir.join("stop.d")
+    /// Copies of each stop script, when the phase lists several, taken by
+    /// the launch of Start tab `tab_id`.
+    pub fn stop_parts(&self, tab_id: u64) -> PathBuf {
+        self.dir.join(format!("stop.d.{tab_id}"))
+    }
+    /// The next launch's stop copy, until that launch is committed
+    /// ([`Self::commit_launch`]): the current copy stays for the backend
+    /// the current launch made.
+    pub fn stop_staged(&self) -> PathBuf {
+        self.dir.join("stop.next")
+    }
+    /// The current stop copy while [`Self::commit_launch`] replaces it.
+    fn stop_backup(&self) -> PathBuf {
+        self.dir.join("stop.prev")
     }
     /// Copies of the start scripts the runner runs.
     pub fn start_parts(&self) -> PathBuf {
@@ -107,8 +130,66 @@ impl EnvFiles {
         fs::create_dir_all(self.state_dir())
     }
 
-    /// Delete the folder (the record closed after its task went).
+    /// Commit the launch of Start tab `tab_id`, whose stop copy was staged
+    /// ([`stage_stop_script`], `staged` says whether there is one): the
+    /// staged copy becomes `stop.sh` (or, with none, `stop.sh` goes), then
+    /// [`Self::prepare_launch`]. Until this returns `Ok`, the last launch's
+    /// stop copy and report are what is there: on an error both are put
+    /// back, so a Start that fails leaves the old backend its own cleanup.
+    /// Once committed, the older launches' stop parts go.
+    pub fn commit_launch(&self, tab_id: u64, staged: bool) -> io::Result<()> {
+        let report = fs::read(self.report()).ok();
+        let stop = self.stop_script();
+        let backup = self.stop_backup();
+        remove_file(&backup)?;
+        let had_copy = stop.exists();
+        if had_copy {
+            fs::rename(&stop, &backup)?;
+        }
+        let committed = (|| {
+            if staged {
+                fs::rename(self.stop_staged(), &stop)?;
+            }
+            self.prepare_launch(tab_id)
+        })();
+        if let Err(e) = committed {
+            // Put the last launch's copy and report back.
+            let _ = remove_file(&stop);
+            if had_copy {
+                let _ = fs::rename(&backup, &stop);
+            }
+            match &report {
+                Some(bytes) => {
+                    let _ = crate::write_atomic(&self.report(), bytes);
+                }
+                None => {
+                    let _ = remove_file(&self.report());
+                }
+            }
+            let _ = remove_file(&self.stop_staged());
+            let _ = remove_dir(&self.stop_parts(tab_id));
+            return Err(e);
+        }
+        remove_file(&backup)?;
+        let keep = format!("stop.d.{tab_id}");
+        for entry in fs::read_dir(&self.dir)?.flatten() {
+            let name = entry.file_name().to_string_lossy().into_owned();
+            if (name == "stop.d" || name.starts_with("stop.d.")) && name != keep {
+                remove_dir(&entry.path())?;
+            }
+        }
+        Ok(())
+    }
+
+    /// Delete the folder (the record closed after its task went). Only a
+    /// valid name's folder, directly under `environments/`, is removed.
     pub fn remove(&self) -> io::Result<()> {
+        if !self.valid || self.dir.parent() != Some(self.root.as_path()) {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                format!("{} is not an environment folder", self.dir.display()),
+            ));
+        }
         match fs::remove_dir_all(&self.dir) {
             Err(e) if e.kind() != io::ErrorKind::NotFound => Err(e),
             _ => Ok(()),
@@ -153,30 +234,38 @@ fn write_part(dir: &Path, i: usize, script: &Script) -> io::Result<PathBuf> {
     Ok(part)
 }
 
-/// Take the stop copy: the approved stop scripts' bytes, written into the
-/// environment's folder with mode 755, so Stop runs what was approved at
-/// Start whatever happens to the project's scripts later. One script
-/// becomes `stop.sh`; several are copied to `stop.d/` and `stop.sh` runs
-/// each in order, stopping at the first failure. With none, any old copy is
-/// removed. Returns whether there is a copy.
-pub fn copy_stop_script(src: &[Script], files: &EnvFiles) -> io::Result<bool> {
-    fs::create_dir_all(&files.dir)?;
-    let stop = files.stop_script();
-    let parts = files.stop_parts();
-    if parts.exists() {
-        fs::remove_dir_all(&parts)?;
+fn remove_file(path: &Path) -> io::Result<()> {
+    match fs::remove_file(path) {
+        Err(e) if e.kind() != io::ErrorKind::NotFound => Err(e),
+        _ => Ok(()),
     }
+}
+
+fn remove_dir(path: &Path) -> io::Result<()> {
+    match fs::remove_dir_all(path) {
+        Err(e) if e.kind() != io::ErrorKind::NotFound => Err(e),
+        _ => Ok(()),
+    }
+}
+
+/// Stage the stop copy of the launch of Start tab `tab_id`: the approved
+/// stop scripts' bytes, mode 755, so Stop runs what was approved at Start
+/// whatever happens to the project's scripts later. One script is staged
+/// byte for byte; several are copied to `stop.d.<tab_id>/` and the staged
+/// script runs each in order, stopping at the first failure. Nothing of
+/// the current copy changes until [`EnvFiles::commit_launch`]. Returns
+/// whether there is a copy.
+pub fn stage_stop_script(src: &[Script], files: &EnvFiles, tab_id: u64) -> io::Result<bool> {
+    fs::create_dir_all(&files.dir)?;
+    let staged = files.stop_staged();
+    let parts = files.stop_parts(tab_id);
+    remove_dir(&parts)?;
+    remove_file(&staged)?;
     match src {
-        [] => {
-            match fs::remove_file(&stop) {
-                Err(e) if e.kind() != io::ErrorKind::NotFound => return Err(e),
-                _ => {}
-            }
-            Ok(false)
-        }
+        [] => Ok(false),
         [one] => {
-            fs::write(&stop, &one.bytes)?;
-            make_executable(&stop)?;
+            fs::write(&staged, &one.bytes)?;
+            make_executable(&staged)?;
             Ok(true)
         }
         many => {
@@ -189,11 +278,24 @@ pub fn copy_stop_script(src: &[Script], files: &EnvFiles) -> io::Result<bool> {
                     crate::shell_quote(&part.to_string_lossy())
                 ));
             }
-            fs::write(&stop, body)?;
-            make_executable(&stop)?;
+            fs::write(&staged, body)?;
+            make_executable(&staged)?;
             Ok(true)
         }
     }
+}
+
+/// Take the stop copy at once, outside a launch: [`stage_stop_script`] and
+/// install it as `stop.sh` (with none, `stop.sh` goes). Returns whether
+/// there is a copy.
+pub fn copy_stop_script(src: &[Script], files: &EnvFiles) -> io::Result<bool> {
+    let staged = stage_stop_script(src, files, 0)?;
+    if staged {
+        fs::rename(files.stop_staged(), files.stop_script())?;
+    } else {
+        remove_file(&files.stop_script())?;
+    }
+    Ok(staged)
 }
 
 /// Copy the approved start scripts' bytes to `start.d/` (mode 755), for the
@@ -351,6 +453,56 @@ mod tests {
         let report = crate::parse(&files.read_report());
         assert!(!report.gone, "gone=1 does not carry over");
         assert_eq!(report.id.as_deref(), Some("vm-1"), "the id does");
+    }
+
+    #[test]
+    fn a_failed_launch_keeps_the_last_launchs_stop_copy_and_report() {
+        let tmp = tempfile::tempdir().unwrap();
+        let files = EnvFiles::new(tmp.path(), "e");
+        // Launch 3 committed with stop A and reported its VM.
+        assert!(stage_stop_script(&[script("stop.sh", b"A")], &files, 3).unwrap());
+        files.commit_launch(3, true).unwrap();
+        fs::write(files.report(), "id=vm-1\nurl=https://a\n").unwrap();
+        // Launch 7 stages a different stop script: nothing changes yet.
+        assert!(stage_stop_script(&[script("stop.sh", b"B")], &files, 7).unwrap());
+        assert_eq!(fs::read(files.stop_script()).unwrap(), b"A");
+        // Its commit fails (the start log cannot be written).
+        fs::remove_file(files.start_log()).unwrap();
+        fs::create_dir(files.start_log()).unwrap();
+        assert!(files.commit_launch(7, true).is_err());
+        assert_eq!(fs::read(files.stop_script()).unwrap(), b"A", "Stop runs the original bytes");
+        assert_eq!(files.read_report(), "id=vm-1\nurl=https://a\n");
+        assert!(files.is_launch(3) && !files.is_launch(7));
+        assert!(!files.stop_staged().exists());
+        // A later launch commits: its copy, the old parts gone.
+        fs::remove_dir(files.start_log()).unwrap();
+        let two = [script("a.sh", b"x"), script("b.sh", b"y")];
+        assert!(stage_stop_script(&two, &files, 9).unwrap());
+        files.commit_launch(9, true).unwrap();
+        assert!(files.is_launch(9));
+        assert!(files.stop_parts(9).is_dir());
+        assert!(fs::read_to_string(files.stop_script()).unwrap().contains("stop.d.9"));
+        // And one with no stop script removes the copy.
+        assert!(!stage_stop_script(&[], &files, 11).unwrap());
+        files.commit_launch(11, false).unwrap();
+        assert!(!files.stop_script().exists());
+        assert!(!files.stop_parts(9).exists());
+    }
+
+    #[test]
+    fn a_damaged_name_never_reaches_outside_the_environments_folder() {
+        let tmp = tempfile::tempdir().unwrap();
+        let neighbor = tmp.path().join("neighbor");
+        fs::create_dir_all(neighbor.join("keep")).unwrap();
+        fs::create_dir_all(env_root(tmp.path())).unwrap();
+        let abs = neighbor.to_string_lossy().into_owned();
+        for bad in ["", "..", "../neighbor", "a/b", abs.as_str()] {
+            let files = EnvFiles::new(tmp.path(), bad);
+            assert_eq!(files.dir.parent(), Some(env_root(tmp.path()).as_path()), "{bad:?}");
+            assert!(files.remove().is_err(), "{bad:?}");
+        }
+        assert!(neighbor.join("keep").is_dir());
+        assert!(env_root(tmp.path()).is_dir());
     }
 
     #[test]

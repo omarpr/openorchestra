@@ -31,6 +31,20 @@ pub fn env_name(task_slug: &str, repo: &str, taken: &[String]) -> String {
         .expect("an unused suffix")
 }
 
+/// Whether `name` is one [`env_name`] could have handed out: non-empty, at
+/// most [`MAX_LEN`] characters of `[a-z0-9-]`, not starting or ending with
+/// `-`. A record's name becomes a folder under `environments/` (and is
+/// removed with it), so a damaged record never names a path outside it.
+pub fn valid_name(name: &str) -> bool {
+    !name.is_empty()
+        && name.len() <= MAX_LEN
+        && !name.starts_with('-')
+        && !name.ends_with('-')
+        && name
+            .chars()
+            .all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == '-')
+}
+
 fn sanitize(raw: &str) -> String {
     let mut out = String::with_capacity(raw.len());
     for c in raw.chars().flat_map(char::to_lowercase) {
@@ -63,6 +77,16 @@ mod tests {
         assert_eq!(name, env_name(slug, "web", &[]), "stable");
         assert_ne!(name, env_name(slug, "api", &[]), "the hash tells repos apart");
         assert!(name.chars().all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == '-'));
+    }
+
+    #[test]
+    fn only_a_name_env_name_could_give_is_valid() {
+        assert!(valid_name("oo-t-web"));
+        assert!(valid_name(&env_name("a-very-long-task-slug-that-goes-on-and-on-forever", "web", &[])));
+        for bad in ["", ".", "..", "../x", "a/b", "/abs", "-a", "a-", "A", "a b", "a\\b"] {
+            assert!(!valid_name(bad), "{bad:?}");
+        }
+        assert!(!valid_name(&"a".repeat(MAX_LEN + 1)));
     }
 
     #[test]

@@ -24,11 +24,13 @@ pub mod stop;
 pub mod watch;
 
 pub use autostart::{autostart_decision, parse_setup_exit, AutoStart, SetupOutcome};
-pub use files::{copy_start_scripts, copy_stop_script, env_root, tail_lines, EnvFiles, Script};
-pub use gate::{Gate, GateHold};
-pub use name::env_name;
+pub use files::{
+    copy_start_scripts, copy_stop_script, env_root, stage_stop_script, tail_lines, EnvFiles, Script,
+};
+pub use gate::{gate_path, Gate, GateHold};
+pub use name::{env_name, valid_name};
 pub use ports::{release, reserve, PORT_RANGE};
-pub use record::{EnvRecord, EnvStore, Outcome};
+pub use record::{Ending, EnvRecord, EnvStore, Outcome};
 pub use report::{carry_over, parse, Report};
 pub use runner::{env_vars, format_runner, pid_alive, write_runner};
 pub use settings::EnvSettings;

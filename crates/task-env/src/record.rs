@@ -42,6 +42,12 @@ pub struct EnvRecord {
     /// `session_name(pane_key, tab_id)`).
     pub pane_key: String,
     pub tab_id: u64,
+    /// Start tab sessions of earlier launches that a Start or Redeploy has
+    /// replaced but not yet confirmed ended. Saved with the new `tab_id`,
+    /// so an app that quits mid-Redeploy still knows to end them: Stop ends
+    /// them with the current one, and the next Start does too.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub retiring: Vec<String>,
     pub port: u16,
     /// Epoch seconds of the first Start of this record.
     pub opened_at: u64,
@@ -66,6 +72,13 @@ pub struct EnvRecord {
     pub updated: u64,
 }
 
+/// A task being archived or removed, by the instance with `pid`: no Start
+/// of its environments is published until it is done.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Ending {
+    pub pid: u32,
+}
+
 #[derive(Debug, Default, Serialize, Deserialize)]
 struct OnDisk {
     #[serde(default)]
@@ -73,6 +86,9 @@ struct OnDisk {
     /// Environment name → its reserved port.
     #[serde(default)]
     ports: BTreeMap<String, u16>,
+    /// Task id → the instance archiving or removing it.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    ending: BTreeMap<String, Ending>,
 }
 
 /// Every environment record and port reservation.
@@ -81,6 +97,11 @@ pub struct EnvStore {
     path: PathBuf,
     pub records: Vec<EnvRecord>,
     pub ports: BTreeMap<String, u16>,
+    /// Tasks being archived or removed ([`Self::is_ending`]).
+    pub ending: BTreeMap<String, Ending>,
+    /// Why the file could not be read at the last load or reload: the
+    /// records shown are then none, and every change fails until it can.
+    pub error: Option<String>,
     data_dir: PathBuf,
 }
 
@@ -96,16 +117,53 @@ impl EnvStore {
         env_root(data_dir).join("environments.json")
     }
 
-    /// The store at `data_dir`; empty when the file is missing or unreadable.
+    /// The store at `data_dir`; empty when the file is missing or
+    /// unreadable (then [`Self::error`] says why).
     pub fn load(data_dir: &Path) -> Self {
-        let path = Self::path(data_dir);
-        let disk = read(&path);
+        let mut store = Self::empty(data_dir);
+        store.reload();
+        store
+    }
+
+    /// The store at `data_dir` as it is on disk now; an error when the file
+    /// is there but unreadable. For decisions that must not take an
+    /// unreadable store for an empty one.
+    pub fn load_strict(data_dir: &Path) -> io::Result<Self> {
+        let mut store = Self::empty(data_dir);
+        let disk = read_strict(&store.path)?;
+        store.set(disk);
+        Ok(store)
+    }
+
+    fn empty(data_dir: &Path) -> Self {
         EnvStore {
-            path,
-            records: disk.records,
-            ports: disk.ports,
+            path: Self::path(data_dir),
+            records: Vec::new(),
+            ports: BTreeMap::new(),
+            ending: BTreeMap::new(),
+            error: None,
             data_dir: data_dir.to_path_buf(),
         }
+    }
+
+    fn set(&mut self, disk: OnDisk) {
+        self.records = disk.records;
+        self.ports = disk.ports;
+        self.ending = disk.ending;
+        self.error = None;
+    }
+
+    /// Whether `task_id` is being archived or removed by a live instance.
+    pub fn is_ending(&self, task_id: &str) -> bool {
+        self.ending
+            .get(task_id)
+            .is_some_and(|e| e.pid == std::process::id() || crate::pid_alive(e.pid))
+    }
+
+    /// Mark `task_id` as being archived or removed by this instance.
+    /// Inside [`Self::update`] only.
+    pub fn mark_ending(&mut self, task_id: &str) {
+        self.ending.insert(task_id.to_string(), Ending { pid: std::process::id() });
     }
 
     /// `name`'s record, to change inside [`Self::update`].
@@ -150,11 +208,16 @@ impl EnvStore {
         self.ports.remove(name);
     }
 
-    /// Re-read the file: what this and other instances last saved.
+    /// Re-read the file: what this and other instances last saved. An
+    /// unreadable file leaves no records and sets [`Self::error`].
     pub fn reload(&mut self) {
-        let disk = read(&self.path);
-        self.records = disk.records;
-        self.ports = disk.ports;
+        match read_strict(&self.path) {
+            Ok(disk) => self.set(disk),
+            Err(e) => {
+                self.set(OnDisk::default());
+                self.error = Some(e.to_string());
+            }
+        }
     }
 
     /// One change, as a transaction: under the environments lock, re-read
@@ -167,17 +230,22 @@ impl EnvStore {
     /// it would lose every open record in it.
     pub fn update<T>(&mut self, change: impl FnOnce(&mut EnvStore) -> T) -> io::Result<T> {
         let _lock = crate::lock(&self.data_dir)?;
-        let disk = read_strict(&self.path)?;
-        let mut fresh = EnvStore {
-            path: self.path.clone(),
-            records: disk.records,
-            ports: disk.ports,
-            data_dir: self.data_dir.clone(),
+        let disk = match read_strict(&self.path) {
+            Ok(disk) => disk,
+            Err(e) => {
+                self.reload();
+                return Err(e);
+            }
         };
+        let mut fresh = Self::empty(&self.data_dir);
+        fresh.set(disk);
         let out = change(&mut fresh);
+        // Ending marks of instances that are gone (quit mid-archive) go.
+        fresh.ending.retain(|_, e| e.pid == std::process::id() || crate::pid_alive(e.pid));
         let disk = OnDisk {
             records: fresh.records.clone(),
             ports: fresh.ports.clone(),
+            ending: fresh.ending.clone(),
         };
         let written = serde_json::to_vec_pretty(&disk)
             .map_err(io::Error::other)
@@ -195,20 +263,25 @@ impl EnvStore {
     }
 }
 
-fn read(path: &Path) -> OnDisk {
-    read_strict(path).unwrap_or_default()
-}
-
 /// The file's contents: empty when it is missing, an error when it is there
-/// but unreadable or not a store.
+/// but unreadable or not a store. A record whose name is not a valid
+/// environment name (a damaged file) makes it unreadable: its name would be
+/// a path.
 fn read_strict(path: &Path) -> io::Result<OnDisk> {
+    let invalid = |what: String| {
+        io::Error::new(
+            io::ErrorKind::InvalidData,
+            format!("{} is not readable: {what}", path.display()),
+        )
+    };
     match std::fs::read(path) {
-        Ok(bytes) => serde_json::from_slice(&bytes).map_err(|e| {
-            io::Error::new(
-                io::ErrorKind::InvalidData,
-                format!("{} is not readable: {e}", path.display()),
-            )
-        }),
+        Ok(bytes) => {
+            let disk: OnDisk = serde_json::from_slice(&bytes).map_err(|e| invalid(e.to_string()))?;
+            if let Some(bad) = disk.records.iter().find(|r| !crate::valid_name(&r.name)) {
+                return Err(invalid(format!("{:?} is not an environment name", bad.name)));
+            }
+            Ok(disk)
+        }
         Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(OnDisk::default()),
         Err(e) => Err(e),
     }
@@ -225,6 +298,7 @@ pub(crate) fn sample(name: &str, task_id: &str, repo: &str) -> EnvRecord {
         worktree: PathBuf::from("/wt"),
         pane_key: "task:t:member:w".into(),
         tab_id: 7,
+        retiring: Vec::new(),
         port: 41000,
         opened_at: 1,
         open: true,
@@ -367,8 +441,43 @@ mod tests {
     fn a_missing_or_broken_file_is_an_empty_store() {
         let tmp = tempfile::tempdir().unwrap();
         assert!(EnvStore::load(tmp.path()).records.is_empty());
+        assert!(EnvStore::load(tmp.path()).error.is_none());
         std::fs::create_dir_all(env_root(tmp.path())).unwrap();
         std::fs::write(EnvStore::path(tmp.path()), "{ not json").unwrap();
-        assert!(EnvStore::load(tmp.path()).records.is_empty());
+        let broken = EnvStore::load(tmp.path());
+        assert!(broken.records.is_empty());
+        assert!(broken.error.is_some(), "and says it could not read it");
+        assert!(EnvStore::load_strict(tmp.path()).is_err());
+    }
+
+    #[test]
+    fn a_record_named_like_a_path_makes_the_store_unreadable() {
+        let tmp = tempfile::tempdir().unwrap();
+        let mut store = EnvStore::load(tmp.path());
+        store.update(|s| s.upsert(sample("oo-a-web", "t1", "web"))).unwrap();
+        let text = std::fs::read_to_string(EnvStore::path(tmp.path())).unwrap();
+        std::fs::write(EnvStore::path(tmp.path()), text.replace("oo-a-web", "../neighbor")).unwrap();
+        assert!(EnvStore::load_strict(tmp.path()).is_err());
+        assert!(store.update(|_| ()).is_err());
+        assert!(store.records.is_empty() && store.error.is_some());
+    }
+
+    #[test]
+    fn an_ending_mark_holds_only_while_its_instance_lives() {
+        let tmp = tempfile::tempdir().unwrap();
+        let mut store = EnvStore::load(tmp.path());
+        store.update(|s| s.mark_ending("t1")).unwrap();
+        let other = EnvStore::load(tmp.path());
+        assert!(other.is_ending("t1"), "another instance sees it");
+        assert!(!other.is_ending("t2"));
+        // An instance that quit mid-archive: its mark is ignored, then goes.
+        store
+            .update(|s| {
+                s.ending.insert("t2".into(), Ending { pid: u32::MAX - 1 });
+            })
+            .unwrap();
+        assert!(!store.is_ending("t2"));
+        store.update(|s| s.ending.remove("t1")).unwrap();
+        assert!(EnvStore::load(tmp.path()).ending.is_empty());
     }
 }

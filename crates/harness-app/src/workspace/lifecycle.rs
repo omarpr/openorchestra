@@ -159,8 +159,8 @@ struct EndOutcome {
     /// Members whose worktree (and, for delete, branch) is gone.
     done: Vec<String>,
     errors: Vec<String>,
-    /// Each environment stopped first, by name, and how its stop went.
-    envs: Vec<(String, Result<(), String>)>,
+    /// Each environment stopped first (which launch), and how its stop went.
+    envs: Vec<(super::environments::StopKey, Result<(), String>)>,
 }
 
 /// The repo's hooks if it has teardown scripts to run, `None` if it has none,
@@ -203,11 +203,11 @@ fn teardown_hooks(
 fn run_end(plan: &EndPlan, data_dir: &Path) -> EndOutcome {
     let git = GitWorktrees::new(SystemRunner);
     let mut errors = Vec::new();
-    let envs: Vec<(String, Result<(), String>)> =
-        plan.envs.iter().map(|job| (job.name.clone(), job.run())).collect();
-    for (name, result) in &envs {
+    let envs: Vec<(super::environments::StopKey, Result<(), String>)> =
+        plan.envs.iter().map(|job| (job.key.clone(), job.run())).collect();
+    for (key, result) in &envs {
         if result.is_err() {
-            errors.push(format!("environment {name} left running"));
+            errors.push(format!("environment {} left running", key.name));
         }
     }
 
@@ -459,8 +459,24 @@ impl HarnessWorkspace {
         // Its environments stop first, whatever their state. Their Start
         // tabs leave the panes now, so the teardown below leaves their
         // sessions to the stops, which end them after the stop scripts.
+        // Their records are read as they are on disk now: one that cannot
+        // be read ends nothing, so no environment is left without a stop.
         if let Some(tid) = &plan.task_id {
-            plan.envs = self.env_jobs_for_end(tid, plan.task_archived, cx);
+            match self.env_jobs_for_end(tid, plan.task_archived, cx) {
+                Ok(jobs) => plan.envs = jobs,
+                Err(e) => {
+                    self.set_error_note(format!(
+                        "‘{}’ was not {}: its environments could not be read ({e})",
+                        plan.title,
+                        match plan.kind {
+                            EndKind::Archive => "archived",
+                            EndKind::Delete => "deleted",
+                        }
+                    ));
+                    cx.notify();
+                    return;
+                }
+            }
         }
         self.ending.insert(plan.id.clone(), plan.kind);
         // Its agents' `oo` tokens and open requests end with it: a task's,
@@ -604,10 +620,12 @@ impl HarnessWorkspace {
             // counts); archived, they stay there as history.
             self.reload_factory_board(cx);
         }
-        for (name, result) in env_results {
-            self.env_stop_done(&name, result, false, cx);
+        for (key, result) in env_results {
+            self.env_stop_done(&key, result, false, cx);
         }
-        self.env_task_removed();
+        if let Some(tid) = &plan.task_id {
+            self.env_task_ended(tid);
+        }
         let past = match plan.kind {
             EndKind::Archive => "archived",
             EndKind::Delete => "deleted",
