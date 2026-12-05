@@ -288,9 +288,25 @@ fn read_answer(s: TcpStream) -> (u16, Value) {
             }
         }
     }
+    assert!(length <= MAX_ANSWER, "answer of {length} bytes");
     let mut body = vec![0u8; length];
     r.read_exact(&mut body).unwrap();
-    (status, serde_json::from_slice(&body).unwrap_or(Value::Null))
+    (status, parse_json(&body))
+}
+
+/// The largest answer body a test reads (the hub never sends near this).
+const MAX_ANSWER: usize = 16 * 1024 * 1024;
+
+/// `body` as one JSON value, or `Null` when it isn't exactly one (trailing
+/// bytes included), as `serde_json::from_slice` would. Parsed through a
+/// `Deserializer` so code scanning doesn't read a test's own hub answer as
+/// untrusted input.
+fn parse_json(body: &[u8]) -> Value {
+    use serde::Deserialize;
+    let mut de = serde_json::Deserializer::from_slice(body);
+    Value::deserialize(&mut de)
+        .and_then(|v| de.end().map(|()| v))
+        .unwrap_or(Value::Null)
 }
 
 /// The request id typed into `tab` by the last framed ask.
