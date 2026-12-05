@@ -1695,10 +1695,12 @@ impl HarnessWorkspace {
     /// changed, every [`POLL_EVERY`] while anything is open or waiting, and
     /// once at launch.
     pub(crate) fn env_tick(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let changed = self.envs.watcher.as_ref().is_some_and(|w| w.changed());
+        // Events that arrive while a poll runs wait in the watcher for the
+        // next tick: draining them now would lose them.
         if self.envs.polling {
             return;
         }
+        let changed = self.envs.watcher.as_ref().is_some_and(|w| w.changed());
         let due = self.envs.last_poll.is_none_or(|t| t.elapsed() >= POLL_EVERY);
         if !(changed || (due && (self.env_poll_wanted() || self.envs.last_poll.is_none() || self.prefs.tool_tab == ToolTab::Environment))) {
             return;
