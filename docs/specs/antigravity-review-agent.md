@@ -22,7 +22,7 @@ questions).
    the list reads: Other agent, Same as the task, then each installed agent
    the factory can drive, now including **Antigravity**, in the existing
    order of `installed`. Picking it makes every `agent: other` stage of the
-   run (the Ready PR workflow's `review`) run on Antigravity.
+   run (the Ready PR workflow's `self_review`) run on Antigravity.
 2. **The review stage opens an Antigravity tab** titled like any stage tab.
    It starts on the stage's instructions at once, without the user typing
    anything:
@@ -40,17 +40,26 @@ questions).
    "The task's context is in `<path>`." follow. No second `-i` is sent: the
    task-context opener that a plain Antigravity tab gets is not added to a
    stage launch. `HARNESS_TASK_CONTEXT` is still set in the env.
-4. **Model and effort.** A stage's `model` goes as `--model <value>` and
-   its `effort` as `--effort <value>`, both passed as written. agy's
-   models are ids such as `gemini-4-neon-high` (`agy models`). An effort
-   agy does not know (for example Codex's `minimal`) does not stop the
-   launch: agy warns and uses its default.
+4. **Model and effort.** agy's model ids already carry an effort tier
+   (`gemini-4-neon-high`, `claude-opus-5-5-low`: see `agy models`), and
+   agy drops **both** flags and uses its default model when `--model` and
+   `--effort` disagree. So:
+   - A stage with a `model` gets `--model <value>` only. Its `effort`, if
+     any, is not passed: the model id decides the tier.
+   - A stage with only an `effort` gets `--effort <value>`. The Ready PR
+     workflow's `self_review` sets `effort: high`, so this is the
+     common case.
+   - Values pass as written. An unknown effort (for example Codex's
+     `minimal`) or model does not stop the launch: agy prints a warning
+     in its tab and uses its default model.
 5. **The run proceeds as with any agent.** The stage ends when it writes
    `result.json`. Idle, stall and nudge handling use Antigravity's
    best-effort status hook. If the hook could not be installed (the repo
    tracks `.agents/hooks.json`, or `.agents` is a symlink), the stage still
    runs. The factory then relies on the result file and its quiet clocks,
-   with no pill.
+   with no pill. agy's hooks have no "waiting on you" event, so a guarded
+   stage sitting at a permission prompt looks quiet, not Waiting, and is
+   handled by the same quiet-clock and screen rules as any quiet agent.
 6. **An Antigravity task can itself run as factory.** "Run as factory" is
    offered when the task's agent is Antigravity, and every stage then runs
    on agy. The default "Other agent" for such a task stays Codex. This
@@ -76,9 +85,16 @@ Edge cases:
   sharing `~/.openorchestra`: the older parser rejects
   `agent: antigravity` in the run's blueprint snapshot and fails the run.
   This is accepted; Dev and release builds share state already.
-- An app restart while an Antigravity stage tab is open: it restarts the
-  way Antigravity tabs do today (`--continue`). The stage prompt is not
-  sent again, since a continue launch carries no first turn.
+- A relaunch of an Antigravity stage tab without a stage turn (the
+  restart path's `--continue`, see `continue_next_agent` in
+  `agent_restart.rs`) carries neither the unattended args nor the
+  `--settings` trust. agy then shows its trust prompt again in that
+  worktree, and the run waits on the user. That is the cost of writing no
+  trust to disk. The implementer must read the factory's own relaunch
+  paths (reload, stall recovery, Retry) and confirm which of them go
+  through a `FirstTurn::Stage` (and so get the args) and which do not.
+  The finding goes in the PR description; changing the restart path is not
+  in scope.
 
 ## Approach
 
@@ -97,7 +113,9 @@ values are already in it.
 - `factory_supported`: add `AgentKind::Antigravity`. Rewrite its doc
   comment: it no longer means "takes `-- <prompt>`" but "the factory can
   hand it a stage turn" (see `first_prompt_args` below).
-- `stage_flags`: `AgentKind::Antigravity => (--model m, --effort e)`.
+- `stage_flags`: for `AgentKind::Antigravity`, `--model m` when a model
+  is set (and no `--effort`), else `--effort e` when an effort is set
+  (Behavior 4). Say why in a comment.
 - The start refusal string (~line 5631) as in Behavior 8.
 - `review_agent_options`, `refusal_with`, `factory_offered` and
   `stage_agent` need no change beyond the predicate.
@@ -133,7 +151,7 @@ values are already in it.
   Antigravity's trust check compares real paths: `/tmp/x` showed as
   `/private/tmp/x`.
 - Argument order for an unattended Antigravity stage: `[--dangerously-skip-permissions,
-  --settings, <json>, --model, m, --effort, e, -i, <turn>]`. agy uses Go
+  --settings, <json>, --model, m | --effort, e, -i, <turn>]`. agy uses Go
   flag parsing, so every flag must come before the end of options.
 
 **`crates/harness-app/src/workspace/workflow_edit.rs`**:
@@ -171,6 +189,12 @@ review a factory run: pick it as the Review agent in New Task."
   *Decided from evidence* (`agy` rejects positional prompts; see below).
 - **Effort values pass through unvalidated**, as for the other agents. agy
   tolerates unknown ones. *Decided from evidence.*
+- **A model beats an effort on Antigravity:** only `--model` is passed
+  when both are set, because agy discards a conflicting pair. *Decided
+  from evidence.*
+- **No persisted trust:** a relaunch without a stage turn meets the trust
+  prompt again (Behavior, edge cases). This is accepted over writing to the
+  owner's agy settings with a ledger and sweep. *Assumption.*
 - **No Antigravity model catalog** in the workflow editor. *Assumption.*
 
 Evidence gathered for this spec (agy 1.5.24/1.5.25, macOS, in throwaway
@@ -184,10 +208,18 @@ git folders on a private tmux socket):
   with `--dangerously-skip-permissions`.
 - `--settings '{"trustedWorkspaces":["<real path>"]}'` skips that prompt.
   The owner's `settings.json` `trustedWorkspaces` was unchanged afterwards.
-- `--model gemini-4-carbon-medium` and `--effort low` both took effect
-  (shown in the status bar). `--effort minimal` printed `invalid --effort
-  "minimal" (valid: low, medium, high, xhigh, max)` and went on with the
-  default.
+- `--model gemini-4-carbon-medium` alone and `--effort low` alone each
+  took effect (shown in the status bar). `--effort minimal` printed
+  `invalid --effort "minimal" (valid: low, medium, high, xhigh, max)` and
+  went on with the default.
+- `--model gemini-4-carbon-medium --effort low` printed `--model
+  gemini-4-carbon-medium conflicts with --effort=low. Using "Gemini 4 Neon
+  (High)" instead.` `--model no-such-model --effort low` printed
+  `--effort is not supported for model "no-such-model". Using …` and also
+  fell back to the default.
+- The guarded path (answering Yes to the trust prompt, then the `-i`
+  turn) was not run here: answering Yes would save the folder into the
+  owner's agy settings.
 
 ## Validation
 
@@ -202,8 +234,9 @@ git folders on a private tmux socket):
       `load_blueprint_snapshot` (test).
 - [ ] `effort_levels(Some("antigravity"))` returns the five agy levels.
       The edit.rs effort tests are updated.
-- [ ] `stage_flags(&AgentKind::Antigravity, Some("m"), Some("high"))`
-      returns `["--model", "m", "--effort", "high"]`.
+- [ ] `stage_flags` for Antigravity returns `["--model", "m"]` for
+      (`Some("m")`, `Some("high")`) and for (`Some("m")`, `None`), and
+      `["--effort", "high"]` for (`None`, `Some("high")`).
 - [ ] `first_prompt_args` returns `--` for Claude Code, Codex and pi, `-i`
       for Antigravity and `None` for the rest.
 - [ ] The resolved argv of an Antigravity stage launch has exactly one `-i`,
@@ -216,6 +249,13 @@ git folders on a private tmux socket):
       `--dangerously-skip-permissions --settings {"trustedWorkspaces":[…]}`
       on the real path, has no `--mode accept-edits` and JSON-escapes a path
       containing `"` or `\` (test). Guarded launches carry no `--settings`.
+- [ ] Guarded manual check: in a scratch folder the user agrees can be
+      saved as trusted in agy's settings (or with the entry removed
+      afterwards), a guarded stage argv shows the trust prompt. After
+      answering Yes, agy runs the `-i` turn without retyping.
+- [ ] The relaunch paths for a stage tab are listed in the PR description,
+      with whether each carries the stage args and trust (Behavior, edge
+      cases).
 - [ ] Claude Code, Codex and pi stage launches are byte-for-byte unchanged
       (existing tests pass).
 - [ ] The start refusal reads "Use Claude Code, Codex, pi or Antigravity."
