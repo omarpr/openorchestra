@@ -83,6 +83,10 @@ pub(crate) struct EnvStopJob {
     data_dir: PathBuf,
     files: EnvFiles,
     gate: Gate,
+    /// An archive's or removal's stop: it stops whatever launch is open
+    /// when it runs, as a Start that failed may have put the one before
+    /// back. Else only its own launch.
+    any_launch: bool,
     launcher: fn(&str) -> (String, Vec<String>),
     end_session: fn(&str) -> Result<(), String>,
     result: Arc<OnceLock<StopResult>>,
@@ -93,8 +97,9 @@ pub(crate) struct EnvStopJob {
 pub(crate) type StopResult = Result<bool, String>;
 
 impl EnvStopJob {
-    /// A stop of `rec`'s current launch.
-    fn new(data_dir: &Path, rec: &EnvRecord, gate: Gate) -> Self {
+    /// A stop of `rec`'s current launch (with `any_launch`, of the one
+    /// open when it runs).
+    fn new(data_dir: &Path, rec: &EnvRecord, gate: Gate, any_launch: bool) -> Self {
         EnvStopJob {
             key: StopKey {
                 name: rec.name.clone(),
@@ -104,6 +109,7 @@ impl EnvStopJob {
             data_dir: data_dir.to_path_buf(),
             files: EnvFiles::new(data_dir, &rec.name),
             gate,
+            any_launch,
             launcher: worktrees::interactive_login_command,
             end_session: crate::tmux::kill_session_exact,
             result: Arc::default(),
@@ -131,7 +137,7 @@ impl EnvStopJob {
                     .map_err(|e| format!("its record could not be read: {e}"))?;
                 let Some(rec) = store
                     .get(&self.key.name)
-                    .filter(|r| r.open && r.tab_id == self.key.tab_id)
+                    .filter(|r| r.open && (self.any_launch || r.tab_id == self.key.tab_id))
                     .cloned()
                 else {
                     return Ok(false);
@@ -1275,7 +1281,7 @@ impl HarnessWorkspace {
     /// Start tab; close the record on success, else leave it running. A
     /// Start still setting up its session is waited for.
     pub(crate) fn env_stop(&mut self, name: &str, cx: &mut Context<Self>) {
-        let Some(job) = self.env_stop_job(name) else {
+        let Some(job) = self.env_stop_job(name, false) else {
             return;
         };
         self.envs.launching.remove(name);
@@ -1290,14 +1296,16 @@ impl HarnessWorkspace {
         .detach();
     }
 
-    /// A new stop of `name`'s current launch, recorded as in flight, when
-    /// its record is open and no stop of it is in flight.
-    fn env_stop_job(&mut self, name: &str) -> Option<EnvStopJob> {
+    /// A new stop of `name`'s current launch (see [`EnvStopJob::new`]),
+    /// recorded as in flight, when its record is open and no stop of it is
+    /// in flight.
+    fn env_stop_job(&mut self, name: &str, any_launch: bool) -> Option<EnvStopJob> {
         if self.envs.stops.contains_key(name) {
             return None;
         }
         let rec = self.envs.store.get(name).filter(|r| r.open)?.clone();
-        let job = EnvStopJob::new(&self.data_dir, &rec, self.envs.gate(name));
+        let gate = self.envs.gate(name);
+        let job = EnvStopJob::new(&self.data_dir, &rec, gate, any_launch);
         self.envs.stops.insert(name.to_string(), job.clone());
         Some(job)
     }
@@ -1565,8 +1573,8 @@ impl HarnessWorkspace {
             let job = match self.envs.stops.get(&rec.name) {
                 Some(job) if job.key.tab_id == rec.tab_id => job.clone(),
                 // In flight for an older launch: this one waits for it.
-                Some(_) => EnvStopJob::new(&self.data_dir, &rec, self.envs.gate(&rec.name)),
-                None => match self.env_stop_job(&rec.name) {
+                Some(_) => EnvStopJob::new(&self.data_dir, &rec, self.envs.gate(&rec.name), true),
+                None => match self.env_stop_job(&rec.name, true) {
                     Some(job) => job,
                     None => continue,
                 },
@@ -1900,7 +1908,7 @@ mod tests {
 
         /// A stop job of `r`'s current launch.
         fn job(tmp: &Path, r: &EnvRecord, gate: Gate) -> EnvStopJob {
-            let mut job = EnvStopJob::new(tmp, r, gate);
+            let mut job = EnvStopJob::new(tmp, r, gate, false);
             job.launcher = sh;
             job.end_session = ended;
             job
@@ -2019,6 +2027,27 @@ mod tests {
             save(tmp.path(), &r);
             assert_eq!(job(tmp.path(), &r, Gate::new()).run(), Ok(false));
             assert!(!runs.exists());
+        }
+
+        #[test]
+        fn an_archive_stops_the_launch_a_failed_start_put_back() {
+            let tmp = tempfile::tempdir().unwrap();
+            let pane = "task:j:member:w";
+            let runs = tmp.path().join("runs");
+            let stop = format!("#!/bin/sh\necho ran >> '{}'\n", runs.display());
+            let mut r = saved(tmp.path(), pane, Some(&stop));
+            // The archive saw launch 9 open, a Start whose launch then never
+            // ran: its record went back to launch 3, still serving.
+            let mut seen = r.clone();
+            seen.tab_id = 9;
+            let mut archive = job(tmp.path(), &seen, Gate::new());
+            archive.any_launch = true;
+            r.tab_id = 3;
+            save(tmp.path(), &r);
+            assert_eq!(archive.run(), Ok(true));
+            assert_eq!(fs::read_to_string(&runs).unwrap(), "ran\n");
+            assert!(ended_here(pane).contains(&crate::tmux::session_name(pane, 3)));
+            assert!(!EnvStore::load(tmp.path()).get("e").unwrap().open);
         }
 
         #[test]
