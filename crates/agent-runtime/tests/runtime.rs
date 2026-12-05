@@ -814,14 +814,14 @@ fn codex_unattended_can_commit_in_a_linked_worktree() {
 fn stage_openers_per_agent() {
     use agent_runtime::{stage_opener, AgentKind, Opener};
     let args = |flag: &str| Some(Opener::Args(vec![flag.to_string(), "Do X.".to_string()]));
-    for kind in [AgentKind::ClaudeCode, AgentKind::Codex, AgentKind::Pi] {
+    for kind in [AgentKind::ClaudeCode, AgentKind::Codex, AgentKind::Pi, AgentKind::Muse] {
         assert_eq!(stage_opener(&kind, "Do X."), args("--"), "{kind}");
     }
     // `agy` refuses a positional prompt; `-i` keeps the session open.
     assert_eq!(stage_opener(&AgentKind::Antigravity, "Do X."), args("-i"));
+    // OpenCode submits `--prompt` and stays open.
+    assert_eq!(stage_opener(&AgentKind::OpenCode, "Do X."), args("--prompt"));
     for kind in [
-        AgentKind::Muse,
-        AgentKind::OpenCode,
         AgentKind::Kimi,
         AgentKind::Grok,
         AgentKind::Other("aider".into()),

@@ -284,13 +284,16 @@ pub enum Opener {
 /// How a factory stage gives `kind` its first turn, `prompt`: `None` for a
 /// kind the factory cannot hand a turn to (and so cannot run).
 ///
-/// - Claude Code, Codex and pi: `-- <prompt>`.
+/// - Claude Code, Codex, pi and Muse: `-- <prompt>` (Muse's hooks overlay
+///   stays in front of it).
 /// - Antigravity: `-i <prompt>`; `agy` refuses a positional prompt.
+/// - OpenCode: `--prompt <prompt>`, which submits it and keeps the TUI open.
 pub fn stage_opener(kind: &AgentKind, prompt: &str) -> Option<Opener> {
     let args = |flag: &str| Some(Opener::Args(vec![flag.to_string(), prompt.to_string()]));
     match kind {
-        AgentKind::ClaudeCode | AgentKind::Codex | AgentKind::Pi => args("--"),
+        AgentKind::ClaudeCode | AgentKind::Codex | AgentKind::Pi | AgentKind::Muse => args("--"),
         AgentKind::Antigravity => args(antigravity::PROMPT_FLAG),
+        AgentKind::OpenCode => args(opencode::PROMPT_FLAG),
         _ => None,
     }
 }
