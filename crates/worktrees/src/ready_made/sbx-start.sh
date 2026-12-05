@@ -622,7 +622,6 @@ case "$old" in /tmp/oo-sbx.*) rm -rf "$old" ;; esac
 CTL_DIR=$(mktemp -d /tmp/oo-sbx.XXXXXX) || fail "mktemp failed"
 printf '%s\n' "$CTL_DIR" >"$STATE/sbx-ctl"
 STAMP=$CTL_DIR/synced
-EXCLUDES=$CTL_DIR/excludes
 MANIFEST=$STATE/sbx-sent
 SSH_HOME=$HOME/.ssh/sandboxes
 # The same block `sbx --cloud setup ssh` writes, in a file of this script's
@@ -702,16 +701,21 @@ connect() {
 }
 
 # What is sent: every file git does not ignore, and SYNC_ALSO; never .git
-# or .harness. That list is kept ($MANIFEST), and a deletion is mirrored only
-# for a file on it, so what the sandbox makes itself (node_modules, build
-# output) is never deleted, even when it does not exist on this Mac.
+# or .harness. rsync sends exactly that list of files ($MANIFEST.next, made
+# here), so a git-ignored path is never read as a pattern. The list is kept
+# ($MANIFEST), and a deletion is mirrored only for a file on it, so what the
+# sandbox makes itself (node_modules, build output) is never deleted, even
+# when it does not exist on this Mac.
 # Returns 1, with the reason in sync.err and the lists untouched, when git
 # cannot list the files: an empty list would delete everything sent before.
 PRUNE=()
 ALSO=()
 for also in $SYNC_ALSO; do ALSO+=("$(plain_path "$also")"); done
-make_excludes() {
-	local p q also keep listed=$CTL_DIR/listed ignored=$CTL_DIR/ignored
+# $1 as a find -path pattern that matches only itself.
+find_literal() { printf '%s' "$1" | sed 's/[][*?\\]/\\&/g'; }
+WT_FIND=$(find_literal "$WT")
+make_lists() {
+	local p q also prune listed=$CTL_DIR/listed ignored=$CTL_DIR/ignored
 	if ! git -C "$WT" ls-files -z -co --exclude-standard >"$listed" 2>"$CTL_DIR/sync.err" ||
 		! git -C "$WT" ls-files -z -o -i --exclude-standard --directory >"$ignored" 2>"$CTL_DIR/sync.err"; then
 		printf 'git could not list the files: %s\n' "$(first_line "$CTL_DIR/sync.err" "no message")" >"$CTL_DIR/sync.err"
@@ -731,39 +735,33 @@ make_excludes() {
 		# Tracked files deleted from the worktree are still listed.
 		if [ -e "$WT/$p" ] || [ -L "$WT/$p" ]; then printf '%s\n' "$p"; fi
 	done | LC_ALL=C sort -u >"$MANIFEST.next" || return 1
-	{
-		echo '/.git'
-		echo '/.harness'
-		while IFS= read -r -d '' p; do
-			q=${p#./}
-			q=${q%/}
-			keep=1
-			for also in ${ALSO[@]+"${ALSO[@]}"}; do
-				[ "$q" = "$also" ] && keep=0
-			done
-			if [ $keep = 1 ]; then printf '/%s\n' "$p"; fi
-		done <"$ignored"
-	} >"$EXCLUDES.tmp" || return 1
-	mv -f "$EXCLUDES.tmp" "$EXCLUDES" || return 1
-	# Ignored files and folders (SYNC_ALSO aside) are left out of the change
-	# check too, so a log written every second starts no sync.
+	# Ignored files and folders are left out of the change check, so a log
+	# written every second starts no sync; not one that is or holds a
+	# SYNC_ALSO path.
 	PRUNE=()
-	while IFS= read -r p; do
-		PRUNE+=(-o -path "$WT${p%/}")
-	done <"$EXCLUDES"
+	while IFS= read -r -d '' p; do
+		q=${p#./}
+		q=${q%/}
+		prune=1
+		for also in ${ALSO[@]+"${ALSO[@]}"}; do
+			case "$also" in "$q" | "$q"/*) prune=0 ;; esac
+		done
+		[ $prune = 0 ] || PRUNE+=(-o -path "$WT_FIND/$(find_literal "$q")")
+	done <"$ignored"
 }
 # Whether a file changed since the last sync started. Directory times catch
 # deletions.
 changed() {
 	[ -e "$STAMP" ] || return 0
-	[ -n "$(find "$WT" \( -path "$WT/.git" -o -path "$WT/.harness" ${PRUNE[@]+"${PRUNE[@]}"} \) -prune \
+	[ -n "$(find "$WT" \( -path "$WT_FIND/.git" -o -path "$WT_FIND/.harness" ${PRUNE[@]+"${PRUNE[@]}"} \) -prune \
 		-o -newer "$STAMP" -print 2>/dev/null | head -n 1)" ]
 }
-# Sends the worktree, then deletes in the sandbox the files that left the
-# list since the last sync; make_excludes first. --force lets a file replace
-# a folder of the same name (it removes a folder only then).
+# Sends the files on the list, then deletes in the sandbox the files that
+# left it since the last sync; make_lists first. --force lets a file replace
+# a folder of the same name (it removes a folder only then). A file deleted
+# after the list was made fails this sync; the next one lists afresh.
 rsync_now() {
-	rsync -a --force --exclude-from="$EXCLUDES" -e "ssh -F $CTL_DIR/config" \
+	rsync -a --force --files-from="$MANIFEST.next" -e "ssh -F $CTL_DIR/config" \
 		"$WT/" "$HOST_ALIAS:$REMOTE_DIR/" || return 1
 	if [ -f "$MANIFEST" ]; then
 		LC_ALL=C comm -23 "$MANIFEST" "$MANIFEST.next" >"$CTL_DIR/deleted"
@@ -797,7 +795,7 @@ sync_loop() {
 		if [ $pending = 1 ] && "${SSH[@]}" -O check "$HOST_ALIAS" >/dev/null 2>&1; then
 			started=$(now)
 			touch "$STAMP.next"
-			if make_excludes; then
+			if make_lists; then
 				rsync_now >/dev/null 2>"$CTL_DIR/sync.err" &
 			else
 				false &
@@ -867,7 +865,7 @@ say "sending the worktree"
 synced=0
 for _ in 1 2 3; do
 	touch "$STAMP.next"
-	if make_excludes && rsync_now 2>"$CTL_DIR/sync.err"; then
+	if make_lists && rsync_now 2>"$CTL_DIR/sync.err"; then
 		mv -f "$STAMP.next" "$STAMP"
 		synced=1
 		break

@@ -792,6 +792,81 @@ fn a_sync_also_path_listed_last_among_ignored_files_still_syncs() {
     assert!(!ws("ignored.txt").exists(), "an ignored file stays on the Mac");
 }
 
+// Git's ignored paths are literal: one in a Next.js-style [slug] folder must
+// stay on the Mac, and must not stand for a tracked neighbour (app/s/...).
+#[test]
+fn an_ignored_path_with_brackets_stays_and_its_tracked_neighbour_syncs() {
+    if real_rsync().is_none() {
+        eprintln!("no rsync here; skipped");
+        return;
+    }
+    let env = env(&[]);
+    fs::write(env.wt.join(".gitignore"), "ignored.txt\nnode_modules/\n/app/\\[slug\\]/debug.log\n").unwrap();
+    fs::create_dir_all(env.wt.join("app/[slug]")).unwrap();
+    fs::create_dir_all(env.wt.join("app/s")).unwrap();
+    fs::write(env.wt.join("app/[slug]/debug.log"), "local log\n").unwrap();
+    fs::write(env.wt.join("app/[slug]/page.js"), "page\n").unwrap();
+    fs::write(env.wt.join("app/s/debug.log"), "tracked v1\n").unwrap();
+    let mut child = env.spawn_start(&[]);
+    running(&env, &mut child);
+    let ws = |p: &str| env.remote(&format!("workspace/{p}"));
+    let first = ws("app/[slug]/page.js").is_file()
+        && !ws("app/[slug]/debug.log").exists()
+        && fs::read_to_string(ws("app/s/debug.log")).ok().as_deref() == Some("tracked v1\n");
+    std::thread::sleep(Duration::from_millis(1100));
+    fs::write(env.wt.join("app/s/debug.log"), "tracked v2\n").unwrap();
+    let synced = wait_for(10, || {
+        fs::read_to_string(ws("app/s/debug.log")).ok().as_deref() == Some("tracked v2\n")
+    });
+    end(&env, &mut child);
+    assert!(first, "{}", env.output());
+    assert!(synced, "a tracked neighbour's edit syncs: {}", env.output());
+    assert!(!ws("app/[slug]/debug.log").exists(), "the ignored log stays on the Mac");
+}
+
+// A SYNC_ALSO file inside an ignored folder is sent, and its edits too; the
+// folder's other files are not.
+#[test]
+fn a_sync_also_file_inside_an_ignored_folder_syncs_alone() {
+    if real_rsync().is_none() {
+        eprintln!("no rsync here; skipped");
+        return;
+    }
+    let env = env(&[("SYNC_ALSO", "'private/example.env'")]);
+    fs::write(env.wt.join(".gitignore"), "ignored.txt\nnode_modules/\nprivate/\n").unwrap();
+    fs::create_dir_all(env.wt.join("private")).unwrap();
+    fs::write(env.wt.join("private/example.env"), "A=1\n").unwrap();
+    fs::write(env.wt.join("private/other.txt"), "stays\n").unwrap();
+    let mut child = env.spawn_start(&[]);
+    running(&env, &mut child);
+    let ws = |p: &str| env.remote(&format!("workspace/{p}"));
+    let first = fs::read_to_string(ws("private/example.env")).ok().as_deref() == Some("A=1\n");
+    std::thread::sleep(Duration::from_millis(1100));
+    fs::write(env.wt.join("private/example.env"), "A=2\n").unwrap();
+    let synced = wait_for(10, || {
+        fs::read_to_string(ws("private/example.env")).ok().as_deref() == Some("A=2\n")
+    });
+    end(&env, &mut child);
+    assert!(first, "{}", env.output());
+    assert!(synced, "{}", env.output());
+    assert!(!ws("private/other.txt").exists(), "its ignored neighbour stays on the Mac");
+}
+
+// rsync is given the list it records: a file the list does not hold (made
+// after it, say) is never sent untracked.
+#[test]
+fn rsync_sends_exactly_the_recorded_list() {
+    let env = env(&[]);
+    let mut child = env.spawn_start(&[]);
+    running(&env, &mut child);
+    end(&env, &mut child);
+    let calls = env.stub_file("rsync.calls");
+    assert!(calls.contains("--files-from="), "{calls}");
+    assert!(!calls.contains("--exclude-from"), "{calls}");
+    let sent = fs::read_to_string(env.state.join("sbx-sent")).unwrap();
+    assert_eq!(sent, ".gitignore\napp.txt\n");
+}
+
 // After a branch switch, say, a synced folder can become a file of the same
 // name: the sandbox's folder must give way, not fail every sync.
 #[test]

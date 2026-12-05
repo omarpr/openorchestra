@@ -199,7 +199,10 @@ value into the named header of outbound requests to that exact host. Example:
 ### Sync
 
 - **What is sent**: the worktree minus `.git/`, `.harness/` and everything git
-  ignores, plus the paths in `SYNC_ALSO`. Deletions are mirrored for files
+  ignores, plus the paths in `SYNC_ALSO` (a file inside an ignored folder
+  too). rsync gets that list of files (`--files-from`), so a git-ignored path
+  is never read as a pattern, and the list it records is the list it sent.
+  Empty folders are not sent. Deletions are mirrored for files
   start sent before (it keeps their list in `$HARNESS_ENV_DIR/sbx-sent`), so
   what the sandbox makes itself (`node_modules`, `dist/`) survives a sync
   even when the Mac has no such folder (finding 8).
@@ -377,14 +380,14 @@ ports on `127.0.0.1`, so there is no SSH, no `rsync` and no staleness.
 
 The scripts are Bash and must run on macOS's `/bin/bash` 3.2 (no associative
 arrays, no `mapfile`, no `${var,,}`) and on Linux. Mac `rsync` is
-`openrsync` (protocol 29); use only flags it accepts (`-a`, `--delete`,
-`--exclude-from`, `-e`). macOS has no `fswatch` by default, so change
+`openrsync` (protocol 29); use only flags it accepts (`-a`, `--force`,
+`--files-from`, `-e`). macOS has no `fswatch` by default, so change
 detection is the 2 s poll, for example a `find` for files newer than a stamp
 file touched at the start of each sync, pruning `.git`, `.harness` and the
-ignored directories (directory mtimes catch deletions). Exclusions come from
-`git ls-files -o -i --exclude-standard --directory`, written as anchored
-patterns into an exclude file each sync, with `SYNC_ALSO` paths removed from
-it. JSON from `sbx` is read with `jq` when it is on `PATH` (`/usr/bin/jq` on
+ignored directories (directory mtimes catch deletions). The ignored paths
+come from `git ls-files -o -i --exclude-standard --directory`, each escaped
+for `find -path`, and a folder that is or holds a `SYNC_ALSO` path is not
+pruned. JSON from `sbx` is read with `jq` when it is on `PATH` (`/usr/bin/jq` on
 current macOS), else a `sed` fallback for the few fields used.
 
 ### Checks the implementer does first (unknowns in the plan)
