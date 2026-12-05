@@ -591,6 +591,7 @@ pub(crate) fn model_cli(agent: Option<&str>) -> Option<crate::review_overview::R
         Some("claude-code") => Some(ReviewCli::ClaudeCode),
         Some("codex") => Some(ReviewCli::Codex),
         Some("pi") => Some(ReviewCli::Pi),
+        Some("antigravity") => Some(ReviewCli::Antigravity),
         _ => None,
     }
 }
@@ -1138,6 +1139,7 @@ mod tests {
         st.model = Some("my-model".into());
         assert_eq!(ids(model_choices(st, &catalog)).last().unwrap().as_deref(), Some("my-model"));
         assert_eq!(model_cli(Some("claude-code")), Some(crate::review_overview::ReviewCli::ClaudeCode));
+        assert_eq!(model_cli(Some("antigravity")), Some(crate::review_overview::ReviewCli::Antigravity));
         assert_eq!(model_cli(Some("other")), None);
         assert_eq!(model_cli(None), None);
     }

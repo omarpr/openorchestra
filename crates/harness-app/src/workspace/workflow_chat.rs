@@ -118,6 +118,8 @@ pub(crate) fn chat_availability(cli: ReviewCli) -> Result<(), &'static str> {
         // working copy lives in; a `minimal`-based profile leaves its file
         // tools unusable; `--add-dir` is refused headless.
         ReviewCli::Grok => Err("Grok can't limit its edits to the workflow."),
+        // No agy rule is known to confine its writes to one folder.
+        ReviewCli::Antigravity => Err("Antigravity can't limit its edits to the workflow."),
     }
 }
 
@@ -183,7 +185,7 @@ fn chat_args(
             }
             args.extend(CODEX_CHAT_ARGS.iter().map(OsString::from));
         }
-        ReviewCli::Pi | ReviewCli::Grok => unreachable!("not offered"),
+        ReviewCli::Pi | ReviewCli::Grok | ReviewCli::Antigravity => unreachable!("not offered"),
     }
     if let Some(model) = model {
         args.push("--model".into());
@@ -446,6 +448,14 @@ mod tests {
         );
     }
 
+    #[test]
+    fn antigravity_is_unavailable() {
+        assert_eq!(
+            chat_availability(ReviewCli::Antigravity),
+            Err("Antigravity can't limit its edits to the workflow.")
+        );
+    }
+
     #[cfg(target_os = "macos")]
     #[test]
     fn codex_and_claude_are_available() {
@@ -486,7 +496,7 @@ mod tests {
             deadline: std::time::Instant::now() + std::time::Duration::from_secs(5),
             cancelled_text: "Stopped.",
         };
-        for cli in [ReviewCli::Pi, ReviewCli::Grok] {
+        for cli in [ReviewCli::Pi, ReviewCli::Grok, ReviewCli::Antigravity] {
             let error = chat_command(cli, Path::new("."), None, None, &run).unwrap_err();
             assert_eq!(error, chat_availability(cli).unwrap_err());
         }
