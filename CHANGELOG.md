@@ -12,6 +12,10 @@ Unreleased is empty.
 
 ## Unreleased
 
+### Fixed
+
+- A task no longer shows STOPPED while its agent is running when the app was opened from Finder or the Dock. Opened that way the app has no language setting, and tmux then answered in a form the app read as "no agents". For the same reason, an agent tab the app had lost track of came back as a plain shell tab.
+
 ## 1.10.0 - 2026-12-05
 
 ### Added

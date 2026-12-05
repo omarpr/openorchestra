@@ -347,6 +347,19 @@ fn no_window(command: &mut Command) {
     let _ = command;
 }
 
+/// Says the client is UTF-8 whatever the locale (`tmux -u`). Started from
+/// Finder or the Dock the app has no `LANG`; tmux takes such a client for
+/// non-UTF-8 and writes every control character of its output as `_`, the
+/// tabs our listings are split on included, so [`pane_commands`] read no
+/// rows and every task agent showed STOPPED while it ran. Not for
+/// oo-session, which reads its first word as the command.
+fn utf8_client(command: &mut Command) {
+    #[cfg(not(windows))]
+    command.arg("-u");
+    #[cfg(windows)]
+    let _ = command;
+}
+
 /// Names of currently-live tmux sessions. Empty on any error (no server yet,
 /// tmux missing) — callers treat "unknown" as "not live", which restores fresh.
 pub fn live_sessions() -> Vec<String> {
@@ -695,6 +708,7 @@ pub fn kill_session(name: &str) {
 /// timeout the client is killed and `None` returned.
 pub fn run_bounded(args: &[&str], timeout: std::time::Duration) -> Option<std::process::Output> {
     let mut command = Command::new(program());
+    utf8_client(&mut command);
     command.args(args);
     no_window(&mut command);
     let out = run_command_bounded(command, timeout);
@@ -1674,6 +1688,54 @@ mod tests {
     #[ignore]
     fn live_tmux_wrapped_agent_is_not_missing() {
         live_round_trip(true);
+    }
+
+    /// Started from Finder or the Dock the app has no `LANG`. tmux takes
+    /// such a client for non-UTF-8 and writes every control character of a
+    /// listing as `_`, the tabs between fields included: parsed on tabs, the
+    /// listing came back empty and every task agent showed STOPPED while it
+    /// ran. Run alone:
+    /// `cargo test live_tmux_listing_without_a_locale -- --ignored`.
+    #[cfg(not(windows))]
+    #[test]
+    #[ignore]
+    fn live_tmux_listing_without_a_locale_keeps_its_rows() {
+        use std::time::Duration;
+        let dir = tempfile::tempdir().unwrap();
+        // SAFETY: this test runs alone (--ignored), so no other thread reads env.
+        unsafe {
+            std::env::remove_var("TMUX");
+            std::env::set_var("TMUX_TMPDIR", dir.path());
+            for var in ["LC_ALL", "LC_CTYPE", "LANG"] {
+                std::env::remove_var(var);
+            }
+        }
+        let pre = run_bounded(&["ls"], Duration::from_secs(2)).expect("tmux answered");
+        assert!(
+            !pre.status.success() && pre.stdout.is_empty(),
+            "not isolated from the user's tmux server: {}",
+            String::from_utf8_lossy(&pre.stdout)
+        );
+        let session = session_name("task:t:member:repo/t", 7);
+        let made = run_bounded(
+            &["new-session", "-d", "-s", &session, "sleep", "30"],
+            Duration::from_secs(5),
+        )
+        .expect("tmux ran");
+        assert!(made.status.success(), "{}", String::from_utf8_lossy(&made.stderr));
+
+        let panes = pane_commands().expect("tmux answered");
+        let starts = session_start_commands();
+        let _ = run_bounded(&["kill-server"], Duration::from_secs(2));
+
+        assert!(
+            panes.iter().any(|p| p.session == session),
+            "the listing lost its rows: {panes:?}"
+        );
+        assert!(
+            starts.iter().any(|(name, start)| *name == session && start.contains("sleep")),
+            "the start commands lost their rows: {starts:?}"
+        );
     }
 
     #[cfg(not(windows))]
