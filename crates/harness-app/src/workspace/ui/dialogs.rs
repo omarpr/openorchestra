@@ -512,7 +512,15 @@ impl HarnessWorkspace {
 /// goes on to do and the projects asked about.
 pub(crate) fn hook_trust_words(then: &AfterTrust, names: &str) -> (String, &'static str, &'static str) {
     match then {
-        AfterTrust::Setup { .. } => (format!("Run setup scripts from {names}?"), "Don't run", "Trust and run"),
+        AfterTrust::Setup { starts: false, .. } => {
+            (format!("Run setup scripts from {names}?"), "Don't run", "Trust and run")
+        }
+        // Approving also starts the task's environments after setup.
+        AfterTrust::Setup { starts: true, .. } => (
+            format!("Run setup scripts from {names} and start the task's environments?"),
+            "Don't run",
+            "Trust and run",
+        ),
         AfterTrust::Start { repos, .. } => (
             if repos.len() > 1 {
                 format!("Start the environments with scripts from {names}?")
@@ -531,8 +539,11 @@ mod tests {
 
     #[test]
     fn the_approval_prompt_is_worded_for_what_it_runs() {
-        let setup = hook_trust_words(&AfterTrust::Setup { autostart: false }, "web");
+        let setup = hook_trust_words(&AfterTrust::Setup { autostart: false, starts: false }, "web");
         assert_eq!(setup, ("Run setup scripts from web?".to_string(), "Don't run", "Trust and run"));
+        // A new task whose environments start with it: the prompt says so.
+        let starts = hook_trust_words(&AfterTrust::Setup { autostart: true, starts: true }, "web");
+        assert_eq!(starts.0, "Run setup scripts from web and start the task's environments?");
         let start = AfterTrust::Start { task_id: "t".into(), repos: vec!["web".into()], redeploy: false, auto: false };
         assert_eq!(
             hook_trust_words(&start, "web"),

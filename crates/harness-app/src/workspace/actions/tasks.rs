@@ -979,7 +979,10 @@ impl HarnessWorkspace {
         if !untrusted.is_empty() {
             self.hook_trust = Some(super::HookTrustPrompt {
                 repos: untrusted,
-                then: super::AfterTrust::Setup { autostart },
+                then: super::AfterTrust::Setup {
+                    autostart,
+                    starts: auto_task.is_some(),
+                },
             });
             self.set_note("setup is waiting for you to approve the project's hooks".into());
             cx.notify();

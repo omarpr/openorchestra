@@ -1341,8 +1341,9 @@ pub(crate) struct HookTrustPrompt {
 #[derive(Clone, Debug, PartialEq)]
 pub(crate) enum AfterTrust {
     /// Run the selection's setup; `autostart` as `run_visible_setup_hooks`
-    /// was given it.
-    Setup { autostart: bool },
+    /// was given it. `starts`: environments start with the task once it
+    /// succeeds, which the prompt says.
+    Setup { autostart: bool, starts: bool },
     /// Start (or redeploy) each of `repos`' environments on `task_id`,
     /// without running setup.
     Start {
