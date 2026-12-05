@@ -765,6 +765,13 @@ struct LaunchJob {
     old_pid: Option<u32>,
     tab_id: u64,
     session: String,
+    /// Where the record is, to roll it back to `previous` should nothing
+    /// of this launch run.
+    data_dir: PathBuf,
+    name: String,
+    /// The record before this Start (open or closed); `None` when it made
+    /// the record.
+    previous: Option<EnvRecord>,
     _hold: GateHold,
 }
 
@@ -785,8 +792,41 @@ enum Launched {
 ///
 /// The last launch's stop copy and report stay until this launch is
 /// committed ([`EnvFiles::commit_launch`]): a launch that fails before
-/// leaves the old backend its own cleanup.
+/// leaves the old backend its own cleanup. When nothing of it ran, its
+/// record goes back to what it was before letting go of the gate too, so
+/// a stop that runs next sees the launch before with its own files.
 fn launch(job: LaunchJob) -> Launched {
+    match launch_runner(&job) {
+        Launched::NotRun(e) => match roll_back(&job) {
+            Ok(()) => Launched::NotRun(e),
+            Err(save) => Launched::NotRun(format!("{e} (and could not be saved: {save})")),
+        },
+        launched => launched,
+    }
+}
+
+/// Nothing of `job`'s launch ran: its record, while still this launch's
+/// and open, goes back to what it was, and one this Start made closes.
+fn roll_back(job: &LaunchJob) -> Result<(), String> {
+    let mut store = EnvStore::load_strict(&job.data_dir).map_err(|e| e.to_string())?;
+    store
+        .update(|s| {
+            let Some(r) = s.get_mut(&job.name).filter(|r| r.open && r.tab_id == job.tab_id) else {
+                return;
+            };
+            match &job.previous {
+                Some(prev) => *r = prev.clone(),
+                None => {
+                    r.open = false;
+                    r.outcome = Some(Outcome::Stopped);
+                }
+            }
+        })
+        .map_err(|e| e.to_string())
+}
+
+/// [`launch`] up to its result, the gate held throughout.
+fn launch_runner(job: &LaunchJob) -> Launched {
     for old in &job.old_sessions {
         if let Err(e) = crate::tmux::kill_session_exact(old) {
             return Launched::NotRun(format!("the old Start tab did not end: {e}"));
@@ -1277,6 +1317,9 @@ impl HarnessWorkspace {
             old_pid,
             tab_id,
             session: session.clone(),
+            data_dir: self.data_dir.clone(),
+            name: name.clone(),
+            previous,
             _hold: hold,
         };
         let port = rec.port;
@@ -1290,7 +1333,7 @@ impl HarnessWorkspace {
         cx.spawn_in(window, async move |view, cx| {
             let launched = cx.background_spawn(async move { launch(job) }).await;
             let _ = view.update_in(cx, |ws, window, cx| {
-                if ws.env_launched(&name, tab_id, previous, launched, port) {
+                if ws.env_launched(&name, tab_id, launched, port) {
                     ws.env_attach_tab(&pane_key, tab_id, &session, &title, &worktree, window, cx);
                 }
                 cx.notify();
@@ -1307,7 +1350,6 @@ impl HarnessWorkspace {
         &mut self,
         name: &str,
         tab_id: u64,
-        previous: Option<EnvRecord>,
         launched: Launched,
         port: u16,
     ) -> bool {
@@ -1336,31 +1378,11 @@ impl HarnessWorkspace {
         }
         match launched {
             Launched::NotRun(e) => {
+                // Nothing of this Start ran, and the launch put its record
+                // back under the gate ([`launch`]): show it as it is now.
                 self.envs.launching.remove(name);
-                // Nothing of this Start ran: the record goes back to what it
-                // was, and one this Start made closes again.
-                let saved = if this_start {
-                    self.envs.store.update(|s| {
-                        let Some(r) = s.get_mut(name).filter(|r| r.tab_id == tab_id) else {
-                            return;
-                        };
-                        match previous {
-                            Some(prev) => *r = prev,
-                            None => {
-                                r.open = false;
-                                r.outcome = Some(Outcome::Stopped);
-                            }
-                        }
-                    })
-                } else {
-                    Ok(())
-                };
-                match saved {
-                    Ok(()) => self.set_error_note(format!("environment {name} did not start: {e}")),
-                    Err(save) => self.set_error_note(format!(
-                        "environment {name} did not start: {e} (and could not be saved: {save})"
-                    )),
-                }
+                self.envs.store.reload();
+                self.set_error_note(format!("environment {name} did not start: {e}"));
                 false
             }
             _ if !this_start || stopping => {
@@ -2406,6 +2428,51 @@ mod tests {
             assert_eq!(fs::read_to_string(&runs).unwrap(), "ran\n");
             assert!(ended_here(pane).contains(&crate::tmux::session_name(pane, 3)));
             assert!(!EnvStore::load(tmp.path()).get("e").unwrap().open);
+        }
+
+        /// A launch job of record `name` for launch `tab_id`, its gate held.
+        fn launch_job(tmp: &Path, tab_id: u64, previous: Option<EnvRecord>) -> LaunchJob {
+            LaunchJob {
+                files: EnvFiles::new(tmp, "e"),
+                env: Vec::new(),
+                worktree: tmp.join("wt"),
+                start: Vec::new(),
+                stop: Vec::new(),
+                port: 0,
+                warn_busy: false,
+                old_sessions: Vec::new(),
+                old_pid: None,
+                tab_id,
+                session: "s".into(),
+                data_dir: tmp.to_path_buf(),
+                name: "e".into(),
+                previous,
+                _hold: Gate::new().hold(GATE_WAIT).unwrap(),
+            }
+        }
+
+        #[test]
+        fn a_launch_that_never_ran_puts_its_record_back_itself() {
+            let tmp = tempfile::tempdir().unwrap();
+            let pane = "task:m:member:w";
+            // Redeploy of launch 3 as launch 9, which never ran.
+            let before = saved(tmp.path(), pane, None);
+            let mut next = before.clone();
+            next.tab_id = 9;
+            save(tmp.path(), &next);
+            roll_back(&launch_job(tmp.path(), 9, Some(before.clone()))).unwrap();
+            let r = EnvStore::load(tmp.path()).get("e").cloned().unwrap();
+            assert!(r.open && r.tab_id == before.tab_id, "launch 3 is back, open");
+            // A record another launch (or a stop) has since is left alone.
+            roll_back(&launch_job(tmp.path(), 9, None)).unwrap();
+            assert_eq!(EnvStore::load(tmp.path()).get("e").unwrap().tab_id, before.tab_id);
+            // A record this Start made closes again.
+            let mut fresh = before.clone();
+            fresh.tab_id = 11;
+            save(tmp.path(), &fresh);
+            roll_back(&launch_job(tmp.path(), 11, None)).unwrap();
+            let r = EnvStore::load(tmp.path()).get("e").cloned().unwrap();
+            assert!(!r.open && r.outcome == Some(Outcome::Stopped));
         }
 
         #[test]
