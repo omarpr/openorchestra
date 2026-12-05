@@ -1370,27 +1370,35 @@ fn refusal_with(
 }
 
 /// What the typing step does with a stage agent's pane, read as `screen`
-/// (`None` when it could not be read).
+/// (`None` when it could not be read) a second after it read `before`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum TurnStep {
     /// Type the turn now.
     Type,
     /// The agent asks to trust its folder: typing would answer that menu.
     /// Look again in a second; the user answers it (guarded), or the run
-    /// waits on them (an unattended pre-trust that did not take).
+    /// waits on them (an unattended trust that did not take).
     Wait,
+    /// The screen is blank or still changing: the agent may not have drawn
+    /// its question or its input box yet. Look again in a second.
+    Settle,
     /// The pane is gone (its tab closed): type nothing.
     Stop,
 }
 
-/// [`TurnStep`] for a pane showing `screen`.
-pub(crate) fn turn_step(screen: Option<&str>) -> TurnStep {
+/// [`TurnStep`] for a pane showing `screen`, a second after `before`.
+pub(crate) fn turn_step(screen: Option<&str>, before: Option<&str>) -> TurnStep {
     match screen {
         None => TurnStep::Stop,
         Some(screen) if agent_runtime::kimi_asks_to_trust(screen) => TurnStep::Wait,
+        Some(screen) if screen.trim().is_empty() || before != Some(screen) => TurnStep::Settle,
         Some(_) => TurnStep::Type,
     }
 }
+
+/// How many reads in a row [`TurnStep::Settle`] may ask for before the
+/// turn is typed anyway (a screen that never stops changing).
+const MAX_SETTLE_READS: u32 = 20;
 
 /// Type a factory stage's `turn` into `session` once its agent is up and
 /// no longer asks to trust its folder ([`turn_step`]), on a named thread of
@@ -1410,23 +1418,25 @@ pub(crate) fn type_stage_turn(session: Option<String>, turn: String) {
                 log::warn!("factory: {session} never showed its agent; its turn was not typed");
                 return;
             }
-            let mut waited = false;
+            let mut before: Option<String> = None;
+            let mut settling = 0;
             loop {
-                match turn_step(crate::tmux::capture_pane(&session).as_deref()) {
+                let screen = crate::tmux::capture_pane(&session);
+                match turn_step(screen.as_deref(), before.as_deref()) {
                     TurnStep::Type => break,
                     TurnStep::Stop => {
                         log::info!("factory: {session} closed before its turn was typed");
                         return;
                     }
-                    TurnStep::Wait => {
-                        waited = true;
-                        std::thread::sleep(std::time::Duration::from_secs(1));
+                    TurnStep::Settle if settling >= MAX_SETTLE_READS => {
+                        log::info!("factory: {session} kept changing; typing its turn anyway");
+                        break;
                     }
+                    TurnStep::Settle => settling += 1,
+                    TurnStep::Wait => settling = 0,
                 }
-            }
-            // Answered just now: let the agent draw its input box.
-            if waited {
-                std::thread::sleep(std::time::Duration::from_millis(1500));
+                before = screen;
+                std::thread::sleep(std::time::Duration::from_secs(1));
             }
             if !crate::tmux::send_keys(&session, &turn) {
                 log::warn!("factory: could not type the stage's turn into {session}");
@@ -1876,6 +1886,28 @@ fn screen_stop(v: &TickView) -> Option<StopKind> {
             .is_none_or(|since| since >= UNREPORTED_READ_AFTER),
     };
     v.screen.filter(|&kind| readable && kind != StopKind::Unknown)
+}
+
+/// The `(state, reported)` the tick goes on for a stage agent of `kind`
+/// whose own record says `state` and `reported`. An agent with no status
+/// signal at all (Kimi's TUI) never reports: while its tab is open it is
+/// taken as at work in an unknown state, so it is not parked as never
+/// started, and the quiet clocks (no screen change) tell when it stopped.
+/// Its stage still ends on its result file.
+pub(crate) fn unsignalled_agent(
+    kind: Option<&AgentKind>,
+    state: Option<AgentState>,
+    reported: bool,
+    tab_open: bool,
+) -> (Option<AgentState>, bool) {
+    match kind {
+        Some(kind)
+            if tab_open && agent_runtime::fidelity_for(kind) == agent_runtime::WaitFidelity::TerminalOnly =>
+        {
+            (state.or(Some(AgentState::Unknown)), true)
+        }
+        _ => (state, reported),
+    }
 }
 
 /// Whether a stalled stage's agent is back at work, so its run is running
@@ -9080,6 +9112,7 @@ impl HarnessWorkspace {
             .conductor
             .state(&crate::conductor::AgentTarget::new(&cwd, Some(tab_id)))
             .is_some();
+        let (state, reported) = unsignalled_agent(kind.as_ref(), state, reported, tab_open);
         // The same record as `state`: its last change is its hook activity.
         let signal_at = kind.as_ref().and_then(|kind| {
             let target = self.agent_selection_target(
@@ -11252,6 +11285,37 @@ mod tests {
         ));
     }
 
+    // Kimi has no status signal: its stage runs on the quiet clocks, not
+    // the 90 seconds a hooked agent gets to report.
+    #[test]
+    fn an_agent_with_no_signal_is_taken_as_at_work() {
+        let kimi = AgentKind::Kimi;
+        assert_eq!(unsignalled_agent(Some(&kimi), None, false, true), (Some(AgentState::Unknown), true));
+        // Its tab closed: nothing is made up.
+        assert_eq!(unsignalled_agent(Some(&kimi), None, false, false), (None, false));
+        // A hooked agent's record is its own.
+        for kind in [AgentKind::ClaudeCode, AgentKind::Antigravity, AgentKind::OpenCode] {
+            assert_eq!(unsignalled_agent(Some(&kind), None, false, true), (None, false), "{kind}");
+        }
+        // So it is never parked as not started, waits while its screen
+        // moves, and parks once it has sat still past the quiet clocks.
+        let (signal, reported) = unsignalled_agent(Some(&kimi), None, false, true);
+        let started = TickView {
+            tab_open: true,
+            reported,
+            launched_for: Some(Duration::from_secs(600)),
+            signal,
+            still_for: Some(Duration::ZERO),
+            ..TickView::default()
+        };
+        assert_eq!(tick_decision(&started), TickDecision::Wait);
+        let quiet = TickView {
+            quiet_for: Some(QUIET_AFTER + UNKNOWN_WAIT_PARK),
+            ..started
+        };
+        assert_eq!(tick_decision(&quiet), TickDecision::Stopped(StopKind::Unknown));
+    }
+
     #[test]
     fn a_stage_agent_that_never_reports_is_stalled_after_90_seconds() {
         assert!(!startup_action(Duration::from_secs(89), false));
@@ -13064,12 +13128,18 @@ mod tests {
     #[test]
     fn the_typed_turn_waits_out_the_trust_question() {
         // Kimi 2.7.2's title, and Kimi 2.9.0's pane as captured under tmux.
-        assert_eq!(turn_step(Some("  Trust this folder?\n   1. Yes\n")), TurnStep::Wait);
+        let folder = "  Trust this folder?\n   1. Yes\n";
+        assert_eq!(turn_step(Some(folder), Some(folder)), TurnStep::Wait);
         let asking = "  Trust this project?\n  \u{2191}\u{2193} navigate \u{b7} Enter select \u{b7} Esc exit\n   \u{276f} Trust and continue\n     Exit\n";
-        assert_eq!(turn_step(Some(asking)), TurnStep::Wait);
+        assert_eq!(turn_step(Some(asking), Some(asking)), TurnStep::Wait);
         let ready = " \u{2502}  Directory: /wt/app\n \u{2502} >\n Never Ask  kimi\n";
-        assert_eq!(turn_step(Some(ready)), TurnStep::Type);
-        assert_eq!(turn_step(None), TurnStep::Stop);
+        // Typed once the screen has held still for a read.
+        assert_eq!(turn_step(Some(ready), Some(ready)), TurnStep::Type);
+        assert_eq!(turn_step(Some(ready), None), TurnStep::Settle);
+        assert_eq!(turn_step(Some(ready), Some(asking)), TurnStep::Settle);
+        // A blank pane may be about to draw the question.
+        assert_eq!(turn_step(Some("\n\n"), Some("\n\n")), TurnStep::Settle);
+        assert_eq!(turn_step(None, Some(ready)), TurnStep::Stop);
     }
 
     #[test]
