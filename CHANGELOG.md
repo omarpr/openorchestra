@@ -15,6 +15,7 @@ Unreleased is empty.
 ### Added
 
 - Antigravity can run a factory and review its work: pick it as the Review agent in New Task, run an Antigravity task as a factory or name `agent: antigravity` in a workflow. Workflow files also accept `muse`, `opencode` and `kimi`, which the factory will run in a later release.
+- Antigravity can write Review overviews (Settings → Review). It reviews read-only with web search off, and Chat about this opens an Antigravity tab on the report.
 
 ## 1.10.1 - 2026-12-05
 

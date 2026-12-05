@@ -641,7 +641,7 @@ impl FirstTurn {
     /// through the kind's [`agent_runtime::stage_opener`], after its flags.
     pub(crate) fn apply(self, kind: &AgentKind, command: &mut agent_runtime::AgentCommand) {
         match self {
-            FirstTurn::Review(review) => review.apply(command),
+            FirstTurn::Review(review) => review.apply(kind, command),
             FirstTurn::Stage { prompt, flags, .. } => {
                 command.args.extend(flags);
                 match agent_runtime::stage_opener(kind, &prompt) {

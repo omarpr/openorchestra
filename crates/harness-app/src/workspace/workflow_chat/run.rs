@@ -15,16 +15,52 @@ use serde::{Deserialize, Serialize};
 
 use super::{Before, chat_availability, chat_command, chat_prompt_on_stdin, read_copy, write_copy};
 use crate::headless_run::RunControl;
-use crate::review_overview::{ReviewCli, ReviewPreferences};
+use crate::review_overview::{ReviewCli, ReviewPreferences, compat};
 use crate::workspace::factory::Origin;
 
 /// The chat's remembered agent and model per agent.
 #[derive(Debug, Clone, Default, PartialEq, Deserialize, Serialize)]
-#[serde(default)]
+#[serde(from = "ChatPreferencesFile", into = "ChatPreferencesFile")]
 pub(crate) struct ChatPreferences {
     /// `None`: follow the review overview's choice.
     pub cli: Option<ReviewCli>,
     pub models: BTreeMap<ReviewCli, String>,
+}
+
+/// [`ChatPreferences`] as stored, readable by older builds
+/// ([`crate::review_overview::compat`]). A CLI they don't know is written as
+/// no choice (follow the review overview's) plus `cli_next`.
+#[derive(Default, Deserialize, Serialize)]
+#[serde(default)]
+struct ChatPreferencesFile {
+    cli: Option<ReviewCli>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    cli_next: Option<String>,
+    models: BTreeMap<ReviewCli, String>,
+    #[serde(skip_serializing_if = "BTreeMap::is_empty")]
+    models_next: BTreeMap<String, String>,
+}
+
+impl From<ChatPreferencesFile> for ChatPreferences {
+    fn from(file: ChatPreferencesFile) -> Self {
+        Self {
+            cli: compat::join_cli(file.cli, file.cli_next.as_deref()),
+            models: compat::join_models(file.models, file.models_next),
+        }
+    }
+}
+
+impl From<ChatPreferences> for ChatPreferencesFile {
+    fn from(prefs: ChatPreferences) -> Self {
+        let (cli, cli_next) = prefs.cli.map(compat::split_cli).unwrap_or_default();
+        let (models, models_next) = compat::split_models(&prefs.models);
+        Self {
+            cli,
+            cli_next,
+            models,
+            models_next,
+        }
+    }
 }
 
 impl ChatPreferences {
@@ -153,6 +189,37 @@ mod tests {
         assert_eq!(own.chosen(&review(ReviewCli::Codex)), Some(ReviewCli::ClaudeCode));
         let unavailable = ChatPreferences { cli: Some(ReviewCli::Grok), ..Default::default() };
         assert_eq!(unavailable.chosen(&review(ReviewCli::ClaudeCode)), Some(ReviewCli::ClaudeCode));
+    }
+
+    #[test]
+    fn prefs_keep_a_cli_older_builds_dont_know_beside_the_old_fields() {
+        let prefs = ChatPreferences {
+            cli: Some(ReviewCli::Antigravity),
+            models: BTreeMap::from([
+                (ReviewCli::Antigravity, "a".to_string()),
+                (ReviewCli::ClaudeCode, "opus".to_string()),
+            ]),
+        };
+        let json = serde_json::to_value(&prefs).unwrap();
+        assert_eq!(
+            json,
+            serde_json::json!({
+                "cli": null,
+                "cli_next": "antigravity",
+                "models": {"claude_code": "opus"},
+                "models_next": {"antigravity": "a"},
+            })
+        );
+        assert_eq!(serde_json::from_value::<ChatPreferences>(json).unwrap(), prefs);
+        let older = ChatPreferences { cli: Some(ReviewCli::Codex), ..Default::default() };
+        assert_eq!(
+            serde_json::to_value(&older).unwrap(),
+            serde_json::json!({"cli": "codex", "models": {}})
+        );
+        assert_eq!(
+            serde_json::from_value::<ChatPreferences>(serde_json::json!({})).unwrap(),
+            ChatPreferences::default()
+        );
     }
 
     #[test]

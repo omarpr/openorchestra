@@ -26,6 +26,7 @@ pub(crate) fn cache_path(state_dir: &Path, cli: ReviewCli) -> PathBuf {
         ReviewCli::ClaudeCode => "review-models-claude-code.json",
         ReviewCli::Pi => "review-models-pi.json",
         ReviewCli::Grok => "review-models-grok.json",
+        ReviewCli::Antigravity => "review-models-antigravity.json",
     };
     state_dir.join(name)
 }
@@ -86,7 +87,7 @@ pub(crate) fn discover(cli: ReviewCli, cwd: &Path) -> Result<Vec<ReviewModel>, S
             command.args(PI_REVIEW_ARGS).args(["--mode", "rpc"]);
             Some(PI_GET_MODELS)
         }
-        ReviewCli::Grok => {
+        ReviewCli::Grok | ReviewCli::Antigravity => {
             command.arg("models");
             None
         }
@@ -137,6 +138,7 @@ fn decode(cli: ReviewCli, output: &[u8]) -> Result<Vec<ReviewModel>, String> {
             (response.pointer("/data/models"), "id", "name")
         }
         ReviewCli::Grok => return decode_grok_models(output),
+        ReviewCli::Antigravity => return decode_agy_models(output),
     };
     let rows = rows
         .and_then(Value::as_array)
@@ -211,6 +213,33 @@ fn decode_grok_models(output: &[u8]) -> Result<Vec<ReviewModel>, String> {
         .collect();
     if options.is_empty() {
         return Err("Grok returned an unreadable model catalog.".to_string());
+    }
+    Ok(options)
+}
+
+/// `agy models`: one `<id>\t<label>` line per model. Other lines (agy
+/// 1.5.25 prints "Fetching available models..." first) are skipped. No
+/// line marks the default.
+fn decode_agy_models(output: &[u8]) -> Result<Vec<ReviewModel>, String> {
+    let text = String::from_utf8_lossy(output);
+    let mut seen = HashSet::new();
+    let options: Vec<_> = text
+        .lines()
+        .filter_map(|line| {
+            let (id, label) = line.split_once('\t')?;
+            let id = id.trim();
+            if id.is_empty() || !seen.insert(id.to_string()) {
+                return None;
+            }
+            let label = label.trim();
+            Some(ReviewModel {
+                id: id.to_string(),
+                label: if label.is_empty() { id } else { label }.to_string(),
+            })
+        })
+        .collect();
+    if options.is_empty() {
+        return Err("Antigravity returned an unreadable model catalog.".to_string());
     }
     Ok(options)
 }
@@ -313,5 +342,39 @@ mod tests {
             ]
         );
         assert!(decode(ReviewCli::Grok, b"Default model: grok-4.7\n").is_err());
+    }
+
+    /// `agy models` of agy 1.5.25 (trimmed), with the line it prints first.
+    #[test]
+    fn antigravity_catalog_reads_tab_separated_lines() {
+        let models = decode(
+            ReviewCli::Antigravity,
+            b"Fetching available models...\n\
+gemini-4-neon-high\tGemini 4 Neon (High)\n\
+gemini-4-carbon-low\tGemini 4 Carbon (Low)\n\
+gemini-pro-orchestrator\tOrchestrator (Carbon)\n\
+claude-opus-5-5-high\tClaude Opus 5.5 (High)\n\
+gemini-4-neon-high\tGemini 4 Neon (High)\n\
+bare-id\t\n",
+        )
+        .unwrap();
+        assert_eq!(
+            models
+                .iter()
+                .map(|model| (model.id.as_str(), model.label.as_str()))
+                .collect::<Vec<_>>(),
+            [
+                ("gemini-4-neon-high", "Gemini 4 Neon (High)"),
+                ("gemini-4-carbon-low", "Gemini 4 Carbon (Low)"),
+                ("gemini-pro-orchestrator", "Orchestrator (Carbon)"),
+                ("claude-opus-5-5-high", "Claude Opus 5.5 (High)"),
+                ("bare-id", "bare-id"),
+            ]
+        );
+        assert!(decode(ReviewCli::Antigravity, b"Fetching available models...\n").is_err());
+        assert_eq!(
+            cache_path(Path::new("/state"), ReviewCli::Antigravity),
+            Path::new("/state/review-models-antigravity.json")
+        );
     }
 }
