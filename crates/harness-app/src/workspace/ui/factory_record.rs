@@ -123,16 +123,23 @@ pub(super) fn keeps_wheel(before_y: f32, delta_y: f32, max_offset_y: f32) -> boo
 /// runs listeners last-registered first), and both before those of the boxes
 /// around it, so stopping the event here lets the box scroll and keeps the
 /// page still. By then the box's offset already holds this event's delta
-/// (unclamped until the next layout), so its offset before the event is that
-/// less the delta, worked out the way gpui works it out for a box that
-/// scrolls only up and down. `occlude()` would block the wheel too, but also
+/// (unclamped until the next layout), so for a trackpad its offset before
+/// the event is that less the delta, worked out the way gpui works it out
+/// for a box that scrolls only up and down. For a mouse wheel the offset
+/// after the event stands in for it (see the listener): a notch that would
+/// run past the end goes to the page, the box still scrolling to its end. `occlude()` would block the wheel too, but also
 /// every click and hover behind the box.
 pub(super) fn contain_scroll(el: gpui::Stateful<gpui::Div>, handle: &gpui::ScrollHandle) -> gpui::Stateful<gpui::Div> {
     let kept = handle.clone();
     el.track_scroll(handle).on_scroll(move |event, window, cx| {
         let delta = event.delta.pixel_delta(window.line_height());
         let delta_y = f32::from(if delta.y == px(0.0) { delta.x } else { delta.y });
-        let before_y = f32::from(kept.offset().y) - delta_y;
+        // A trackpad's delta is in pixels, the same as gpui added. A mouse
+        // wheel's is in lines, which gpui turned into pixels with the box's
+        // own line height, unknown here: take the offset after the event,
+        // past the end once the box is at its end.
+        let after_y = f32::from(kept.offset().y);
+        let before_y = if event.delta.precise() { after_y - delta_y } else { after_y };
         if keeps_wheel(before_y, delta_y, f32::from(kept.max_offset().y)) {
             cx.stop_propagation();
         }
