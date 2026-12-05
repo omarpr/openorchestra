@@ -62,8 +62,8 @@ Validation): `--no-public-ips` together with `--flycast` and an
 `<app>.flycast` reaches the service and wakes a stopped Machine; `-c` with a
 config file outside the build folder builds the given folder; the maximum
 length of a Fly app name; what `fly apps create` prints when a name is taken
-by another account; whether `--depot=true` works on the owner's
-organization; who runs the build when it does.
+by another account; which builder flyctl's default uses on the owner's
+organization.
 
 ## Behavior
 
@@ -92,7 +92,7 @@ organization; who runs the build when it does.
 Line 1 is the shebang. Line 2, the first line a reader sees:
 
 ```
-# Sends this worktree folder (uncommitted edits and untracked files included, minus what .dockerignore leaves out) to Fly.io's builder (run by Depot, a build company Fly uses) and runs it as a private app in your Fly organization.
+# Sends this worktree folder (uncommitted edits and untracked files included, minus what .dockerignore leaves out) to Fly.io's builder (flyctl's default: Depot, a build company Fly uses, or Fly's own builder when Depot is not available) and runs it as a private app in your Fly organization.
 ```
 
 Then a short header: what the script needs (`fly` installed and signed in,
@@ -145,7 +145,7 @@ What it does, in order:
    size and memory. The worktree is not touched.
 5. **Fingerprint** the worktree (see Staleness), then **deploy**:
    `fly deploy "$HARNESS_WORKTREE" -c <config> -a $APP --dockerfile <path>
-   --no-public-ips --flycast --ha=false --depot=true --yes`, with `--ignorefile` pointing at
+   --no-public-ips --flycast --ha=false --yes` (flyctl's default builder), with `--ignorefile` pointing at
    the worktree's `.dockerignore` when there is one. A failed deploy: note
    "deploy failed (see output)" and exit 1, which shows Left running because
    an `id` was reported. Stop destroys it.
@@ -289,7 +289,7 @@ The whole stop stays under M1's 120 s stop timeout.
     carried-over `id=` of another shape does not change the app name; a
     missing Dockerfile exits 1 before any
     `fly` call; `--no-public-ips`, `--flycast` and `--ha=false` are passed to
-    deploy with `--depot=true`; an edit under `.harness/` does not write
+    deploy, and no `--depot`; an edit under `.harness/` does not write
     `stale=1`; a status that turns to `Could not find App` gives `gone=1` and
     exit 0; another status error does not; an edit to a tracked file after
     deploy writes `stale=1`; the proxy is gone once the script is killed
@@ -364,11 +364,11 @@ matter most):
    Fly accounts and Redeploy reuses the app.
 6. **Staleness**: the start script detects it with a git fingerprint every
    5 s; no app code. App-side detection stays unbuilt.
-7. **Builder**: pinned with `--depot=true` so the first line stays true,
-   and Depot named in it. If the real check shows Depot refuses the owner's
-   organization, switch to `--depot=false`, rewrite the first line for
-   Fly's own remote builder, and note the `fly-builder-*` app it keeps in
-   the organization (not one of the environment apps).
+7. **Builder**: flyctl's default (`--depot auto`), as the requester
+   answered ("flyctl's default, named in the first line"). The first line
+   names both builders that default can use: Depot, and Fly's own builder
+   when Depot is not available. (An earlier draft of this spec pinned
+   `--depot=true`; the requester's answer replaced it.)
 8. **Gone**: only flyctl's exact not-found messages count as gone, in both
    scripts.
 9. **Destroy guard**: stop destroys only a name of the start script's own
@@ -395,9 +395,9 @@ Confirm first (record the answers in the plan's Fly section):
       default to `off`, per Decision 4).
 - [ ] `-c` with a config in `HARNESS_ENV_DIR` builds the worktree folder.
 - [ ] Fly's app name length limit, and that the name rule trims to it.
-- [ ] `--depot=true` builds on the owner's organization, no
-      `fly-builder-*` app appears after a deploy, and who runs the build
-      matches the first line.
+- [ ] Which builder flyctl's default uses on the owner's organization
+      (the deploy output names it), that it matches the first line, and
+      whether a `fly-builder-*` app appears after a deploy.
 
 Done when, in an isolated scratch app (never the running Dev app):
 

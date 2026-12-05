@@ -299,7 +299,17 @@ take load off the laptop, so it is a variant and not the goal.
 - `fly deploy --no-public-ips` allocates no public address, and
   `fly proxy <local>:<remote>` forwards a local port over WireGuard.
 - `fly apps destroy <name> --yes` removes it.
-- The pages read do not name a non-interactive way to create the app.
+- `fly apps create <name> --org <org>` creates the app without prompts
+  (flyctl v0.5.27, from its help). Without a terminal a name and `--org` (or
+  `FLY_ORG`) are required.
+- A missing app: `fly status -a <name> --json` exits 1 with
+  `Could not find App "<name>"`, and `fly apps destroy <name> --yes` exits 1
+  with `app not found` (both checked against the real service).
+- Not yet checked with a real deploy: that `--no-public-ips --flycast` leaves
+  only a private address, that `fly proxy` to `<app>.flycast` wakes an
+  auto-stopped Machine, that `-c` with a config outside the build folder
+  builds that folder, that a 55 character app name is taken, and which
+  builder flyctl's default (`--depot auto`) uses on the owner's organization.
 
 ## `sbx` spike results (milestone 2)
 
@@ -595,6 +605,11 @@ Each one is its own design, plan and PR.
    SSH connection is open), which the script's poll then reports.
 4. **Fly scripts** (optional; the owner decides whether it is wanted). The
    same as milestone 3 for Fly, as a snapshot backend.
+   Built as `docs/specs/task-environments-m4-fly-scripts.md`: a **Ready-made**
+   menu in the scripts editor writes the pair. Start deploys a snapshot to a
+   private app (`--no-public-ips --flycast`, auto-stop), forwards the port
+   with `fly proxy` to `<app>.flycast` and marks itself stale when the
+   worktree's code changes. Stop destroys only an app of its own naming.
    *Done when* the same two-task check passes on Fly and `fly apps list`
    shows nothing left after archiving.
 5. **Built-in remote Docker machine.** A machine registered in Settings. The
