@@ -60,6 +60,8 @@ impl HarnessWorkspace {
             }
             ToolTab::Ports => self.refresh_ports(cx),
             ToolTab::Device => self.refresh_devices(cx),
+            // The poll fills it; it runs while the tab is open.
+            ToolTab::Environment => {}
         }
         // Showing or leaving the Device tab starts or stops its stream.
         self.sync_device_visibility(window, cx);
@@ -159,7 +161,7 @@ impl HarnessWorkspace {
                     });
                 }
             }
-            ToolTab::Review | ToolTab::Ports | ToolTab::Device => {}
+            ToolTab::Review | ToolTab::Ports | ToolTab::Device | ToolTab::Environment => {}
         }
     }
 

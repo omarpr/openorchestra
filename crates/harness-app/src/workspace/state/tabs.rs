@@ -1754,6 +1754,13 @@ impl HarnessWorkspace {
         self.attach_tab_with(key, tab, true);
     }
 
+    /// Add `tab` to pane `key` without bringing it to the front (an
+    /// environment's Start tab).
+    pub(crate) fn attach_tab_inactive(&mut self, key: &str, tab: Tab) {
+        let had = self.panes.get(key).is_some_and(|p| !p.tabs.is_empty());
+        self.attach_tab_with(key, tab, !had);
+    }
+
     /// [`Self::attach_tab`], making `tab` the pane's active tab only when
     /// `activate` says so.
     fn attach_tab_with(&mut self, key: &str, tab: Tab, activate: bool) {

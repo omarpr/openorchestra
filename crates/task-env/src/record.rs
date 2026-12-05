@@ -55,6 +55,10 @@ pub struct EnvRecord {
     /// The last stop's error and output tail, while it is left running.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub last_stop_error: Option<String>,
+    /// The values the last Start gave the scripts (`HARNESS_*`), so Stop
+    /// runs with the same ones after the task is gone.
+    #[serde(default)]
+    pub env: Vec<(String, String)>,
     /// When this record last changed (epoch milliseconds), for merging.
     #[serde(default)]
     pub updated: u64,
@@ -205,6 +209,7 @@ pub(crate) fn sample(name: &str, task_id: &str, repo: &str) -> EnvRecord {
         has_stop_copy: false,
         last_report: Report::default(),
         last_stop_error: None,
+        env: vec![("HARNESS_ENV_NAME".into(), name.into())],
         updated: 0,
     }
 }
@@ -223,6 +228,7 @@ mod tests {
         let back = EnvStore::load(tmp.path());
         assert_eq!(back.records.len(), 1);
         assert_eq!(back.get("oo-a-web").unwrap().repo, "web");
+        assert_eq!(back.get("oo-a-web").unwrap().env, sample("oo-a-web", "t1", "web").env);
         assert_eq!(back.ports.get("oo-a-web"), Some(&41000));
         assert_eq!(back.find("t1", "web").unwrap().name, "oo-a-web");
         assert_eq!(back.open_for_task("t1").count(), 1);

@@ -13,6 +13,7 @@ pub(crate) mod device_controls;
 pub(crate) mod device_input;
 pub(crate) mod device_panel;
 mod dialogs;
+pub(crate) mod environment_panel;
 mod diff;
 mod diff_edit;
 mod factory_graph;

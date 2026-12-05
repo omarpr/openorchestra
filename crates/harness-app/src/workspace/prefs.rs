@@ -41,6 +41,9 @@ pub(crate) enum ToolTab {
     /// disk: older builds reject unknown enum values and would reset every
     /// pref, so it is stored as `tool_tab: "review"` plus `device_tab: true`.
     Device,
+    /// The task's environments. Stored as `tool_tab: "review"` plus
+    /// `env_tab: true`, as `Device` is, for builds that predate it.
+    Environment,
 }
 
 impl ToolTab {
@@ -214,6 +217,9 @@ pub(crate) struct Prefs {
     /// back into `tool_tab`, so in memory it is always false.
     #[serde(default)]
     pub(crate) device_tab: bool,
+    /// On-disk stand-in for `tool_tab == Environment`, as `device_tab` is.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub(crate) env_tab: bool,
     /// The simulator the Device tab last watched.
     #[serde(default)]
     pub(crate) device_udid: Option<String>,
@@ -321,6 +327,7 @@ impl Default for Prefs {
             tool_tab: ToolTab::default(),
             rail_section: RailSection::default(),
             device_tab: false,
+            env_tab: false,
             device_udid: None,
             device_frame: true,
             ports_sort: Default::default(),
@@ -358,6 +365,9 @@ impl Prefs {
         self.diff_list_width = self.diff_list_width.clamp(160.0, 560.0);
         // A cap of 0 would queue every factory run for good.
         self.factory_max_active = self.factory_max_active.max(1);
+        if std::mem::take(&mut self.env_tab) {
+            self.tool_tab = ToolTab::Environment;
+        }
         // The Device tab is macOS-only; elsewhere the file's flag means Review.
         let device_tab = std::mem::take(&mut self.device_tab);
         #[cfg(target_os = "macos")]
@@ -413,6 +423,10 @@ pub(crate) fn save_prefs_to(path: &Path, prefs: &Prefs) {
     if on_disk.tool_tab == ToolTab::Device {
         on_disk.tool_tab = ToolTab::Review;
         on_disk.device_tab = true;
+    }
+    if on_disk.tool_tab == ToolTab::Environment {
+        on_disk.tool_tab = ToolTab::Review;
+        on_disk.env_tab = true;
     }
     if let Ok(json) = serde_json::to_string_pretty(&on_disk) {
         // Private and atomic: prefs carry the agent launch overrides.

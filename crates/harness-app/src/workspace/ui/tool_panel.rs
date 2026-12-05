@@ -250,6 +250,7 @@ impl HarnessWorkspace {
             }
             ToolTab::Ports => self.render_ports_panel(hx, cx),
             ToolTab::Device => self.render_device_panel(hx, cx),
+            ToolTab::Environment => self.render_environment_panel(hx, cx),
             ToolTab::Files if self.files_sub_tab == FilesSubTab::Search => {
                 self.render_project_search_panel(hx, cx)
             }

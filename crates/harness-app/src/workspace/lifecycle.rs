@@ -77,6 +77,9 @@ pub(crate) struct EndPlan {
     pub member_paths: Vec<(String, PathBuf)>,
     /// The task is archived already: its teardown ran when it was archived.
     pub task_archived: bool,
+    /// The task's open environments, stopped before anything else. Filled
+    /// in by `start_end` (they may change while a confirmation waits).
+    pub envs: Vec<super::environments::EnvStopJob>,
 }
 
 /// What ending one member would throw away.
@@ -156,6 +159,8 @@ struct EndOutcome {
     /// Members whose worktree (and, for delete, branch) is gone.
     done: Vec<String>,
     errors: Vec<String>,
+    /// Each environment stopped first, by name, and how its stop went.
+    envs: Vec<(String, Result<(), String>)>,
 }
 
 /// The repo's hooks if it has teardown scripts to run, `None` if it has none,
@@ -187,10 +192,22 @@ fn teardown_hooks(
     }
 }
 
-/// Teardown hooks, then git. Blocking: run off-thread.
+/// The task's environments' stop copies, then teardown hooks, then git.
+/// Blocking: run off-thread.
+///
+/// A stop runs whatever its approval: it is the copy approved at Start
+/// (teardown's skip rule never applies to it). A failed one does not stop
+/// the archive or removal; its environment is left running.
 fn run_end(plan: &EndPlan, data_dir: &Path) -> EndOutcome {
     let git = GitWorktrees::new(SystemRunner);
     let mut errors = Vec::new();
+    let envs: Vec<(String, Result<(), String>)> =
+        plan.envs.iter().map(|job| (job.name.clone(), job.run())).collect();
+    for (name, result) in &envs {
+        if result.is_err() {
+            errors.push(format!("environment {name} left running"));
+        }
+    }
 
     // An archived task's teardown ran when it was archived: deleting it
     // later doesn't run it again.
@@ -274,7 +291,7 @@ fn run_end(plan: &EndPlan, data_dir: &Path) -> EndOutcome {
         }
         done.push(m.worktree_id.clone());
     }
-    EndOutcome { done, errors }
+    EndOutcome { done, errors, envs }
 }
 
 impl HarnessWorkspace {
@@ -339,6 +356,7 @@ impl HarnessWorkspace {
                 task_slug: Some(task.slug.clone()),
                 member_paths: task.member_paths(),
                 task_archived: task.archived,
+                envs: Vec::new(),
             })
         } else {
             let m = member(id)?;
@@ -357,6 +375,7 @@ impl HarnessWorkspace {
                 task_slug: None,
                 member_paths: Vec::new(),
                 task_archived: false,
+                envs: Vec::new(),
             })
         }
     }
@@ -433,8 +452,12 @@ impl HarnessWorkspace {
 
     /// Tear down the UI side now, run hooks and git off-thread, then let go
     /// of the registry entries that actually went.
-    pub(crate) fn start_end(&mut self, plan: EndPlan, window: &mut Window, cx: &mut Context<Self>) {
+    pub(crate) fn start_end(&mut self, mut plan: EndPlan, window: &mut Window, cx: &mut Context<Self>) {
         self.end_confirm = None;
+        // Its environments stop first, whatever their state.
+        if let Some(tid) = &plan.task_id {
+            plan.envs = self.env_jobs_for_end(tid, plan.task_archived);
+        }
         self.ending.insert(plan.id.clone(), plan.kind);
         // Its agents' `oo` tokens and open requests end with it: a task's,
         // or a plain worktree's own scope.
@@ -517,6 +540,7 @@ impl HarnessWorkspace {
     ) {
         self.ending.remove(&plan.id);
         let mut errors = outcome.errors;
+        let env_results = outcome.envs;
         for wid in &outcome.done {
             let r = match plan.kind {
                 // A plain worktree is stamped, so Archived lists it by when
@@ -576,6 +600,9 @@ impl HarnessWorkspace {
             // counts); archived, they stay there as history.
             self.reload_factory_board(cx);
         }
+        for (name, result) in env_results {
+            self.env_stop_done(&name, result, false, cx);
+        }
         let past = match plan.kind {
             EndKind::Archive => "archived",
             EndKind::Delete => "deleted",
@@ -604,6 +631,7 @@ impl HarnessWorkspace {
     pub(crate) fn trust_hooks_and_run(
         &mut self,
         approvals: Vec<(String, String)>,
+        then: AfterTrust,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
@@ -615,7 +643,30 @@ impl HarnessWorkspace {
                 return;
             }
         }
-        self.run_visible_setup_hooks(window, cx);
+        match then {
+            AfterTrust::Setup { autostart } => self.run_visible_setup_hooks(autostart, window, cx),
+            // Approving from Start starts; it does not re-run setup.
+            AfterTrust::Start { task_id, repo, redeploy } => {
+                self.env_start(&task_id, &repo, redeploy, window, cx)
+            }
+        }
+    }
+
+    /// The approval prompt was answered Don't run (or dismissed): nothing
+    /// runs, and a task waiting to start its environments starts none.
+    pub(crate) fn decline_hooks(&mut self, cx: &mut Context<Self>) {
+        let Some(prompt) = self.hook_trust.take() else {
+            return;
+        };
+        match prompt.then {
+            AfterTrust::Setup { .. } => {
+                self.set_error_note("setup skipped: hooks not approved".into());
+            }
+            AfterTrust::Start { .. } => {
+                self.set_error_note("start skipped: scripts not approved".into());
+            }
+        }
+        cx.notify();
     }
 }
 
@@ -1000,6 +1051,7 @@ mod tests {
             home_worktree: None,
             task_slug: Some("x".into()),
             task_archived: true,
+            envs: Vec::new(),
         }
     }
 

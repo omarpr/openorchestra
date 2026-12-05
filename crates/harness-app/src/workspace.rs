@@ -1109,6 +1109,8 @@ pub struct HarnessWorkspace {
     restoring_task: Option<String>,
     /// Setup paused until the user approves these repos' committed hooks.
     hook_trust: Option<HookTrustPrompt>,
+    /// Task environments: records, what the poll saw, pending auto-starts.
+    envs: environments::Envs,
     /// The latest status message ("archived ‘x’", "push failed: …"), shown
     /// as a toast until [`NOTE_TTL`] after `note_at`. Set it with `set_note`.
     note: String,
@@ -1326,10 +1328,28 @@ pub struct HarnessWorkspace {
 }
 
 /// Hooks that need approval before setup runs: a repo's committed ones or
-/// machine-local override, or the task's own scripts.
+/// machine-local override, or the task's own scripts. Or, from an
+/// environment's Start, its project's scripts.
 #[derive(Clone, Debug)]
 pub(crate) struct HookTrustPrompt {
     pub repos: Vec<HookApproval>,
+    /// What approving goes on to do.
+    pub then: AfterTrust,
+}
+
+/// What [`HookTrustPrompt`]'s Trust goes on to do.
+#[derive(Clone, Debug, PartialEq)]
+pub(crate) enum AfterTrust {
+    /// Run the selection's setup; `autostart` as `run_visible_setup_hooks`
+    /// was given it.
+    Setup { autostart: bool },
+    /// Start (or redeploy) `repo`'s environment on `task_id`, without
+    /// running setup.
+    Start {
+        task_id: String,
+        repo: String,
+        redeploy: bool,
+    },
 }
 
 /// One set of hooks [`HookTrustPrompt`] asks about, as it was read.
@@ -1368,6 +1388,7 @@ mod actions;
 mod agents;
 mod construct;
 mod diff_rows;
+mod environments;
 pub(crate) mod glyphs;
 mod navigation;
 mod prefs;

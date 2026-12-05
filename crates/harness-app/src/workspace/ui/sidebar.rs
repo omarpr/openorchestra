@@ -708,15 +708,31 @@ impl HarnessWorkspace {
             if let Some(editor) = renaming.then(|| self.edit_editor()).flatten() {
                 self.render_input(hx, editor, cx).into_any_element()
             } else {
+                // The task's environments, as one dot (worst state wins).
+                let env_dot = self.env_task_mark(&task.id).map(|mark| {
+                    div()
+                        .flex_none()
+                        .size(px(6.0))
+                        .rounded_full()
+                        .bg(super::rail::mark_color(hx, Some(mark)))
+                });
                 div()
+                    .flex()
+                    .items_center()
+                    .gap_1p5()
                     .w_full()
                     .min_w_0()
-                    .text_sm()
-                    .text_color(hx.tx0)
-                    .whitespace_nowrap()
-                    .overflow_hidden()
-                    .text_ellipsis()
-                    .child(task.name.clone())
+                    .child(
+                        div()
+                            .min_w_0()
+                            .text_sm()
+                            .text_color(hx.tx0)
+                            .whitespace_nowrap()
+                            .overflow_hidden()
+                            .text_ellipsis()
+                            .child(task.name.clone()),
+                    )
+                    .children(env_dot)
                     .into_any_element()
             };
 
