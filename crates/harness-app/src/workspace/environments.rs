@@ -82,13 +82,15 @@ pub(crate) struct EnvStopJob {
     pub key: StopKey,
     data_dir: PathBuf,
     files: EnvFiles,
-    cwd: PathBuf,
-    env: Vec<(String, String)>,
     gate: Gate,
     launcher: fn(&str) -> (String, Vec<String>),
     end_session: fn(&str) -> Result<(), String>,
-    result: Arc<OnceLock<Result<(), String>>>,
+    result: Arc<OnceLock<StopResult>>,
 }
+
+/// How a stop went: `Ok(true)` when it stopped a launch and closed its
+/// record, `Ok(false)` when there was nothing of its launch left to stop.
+pub(crate) type StopResult = Result<bool, String>;
 
 impl EnvStopJob {
     /// A stop of `rec`'s current launch.
@@ -101,8 +103,6 @@ impl EnvStopJob {
             },
             data_dir: data_dir.to_path_buf(),
             files: EnvFiles::new(data_dir, &rec.name),
-            cwd: rec.worktree.clone(),
-            env: rec.env.clone(),
             gate,
             launcher: worktrees::interactive_login_command,
             end_session: crate::tmux::kill_session_exact,
@@ -115,21 +115,26 @@ impl EnvStopJob {
     /// (in this instance or the other), then checks, holding the gate, that
     /// the record is still open on this launch. One closed meanwhile, or
     /// taken over by a newer launch (which ended this one's session as it
-    /// started), leaves nothing of this launch to stop: `Ok`, and the
-    /// completion changes nothing.
-    pub(crate) fn run(&self) -> Result<(), String> {
+    /// started), leaves nothing of this launch to stop: `Ok(false)`, and
+    /// the completion changes nothing.
+    ///
+    /// A stop that succeeds closes the record before it lets go of the
+    /// gate, so a stop of the same launch the other instance was waiting
+    /// to run finds it closed and runs nothing again.
+    pub(crate) fn run(&self) -> StopResult {
         self.result
             .get_or_init(|| {
                 let Some(_hold) = self.gate.hold(GATE_WAIT) else {
                     return Err("another Start or stop of it is still running".into());
                 };
-                let store = EnvStore::load_strict(&self.data_dir)
+                let mut store = EnvStore::load_strict(&self.data_dir)
                     .map_err(|e| format!("its record could not be read: {e}"))?;
                 let Some(rec) = store
                     .get(&self.key.name)
                     .filter(|r| r.open && r.tab_id == self.key.tab_id)
+                    .cloned()
                 else {
-                    return Ok(());
+                    return Ok(false);
                 };
                 // The copy there is this launch's once it is committed; until
                 // then it is the launch before's, for the backend that made.
@@ -138,27 +143,44 @@ impl EnvStopJob {
                 let stopped = task_env::run_stop(
                     &self.files,
                     has_copy,
-                    &self.cwd,
-                    &self.env,
+                    &rec.worktree,
+                    &rec.env,
                     task_env::STOP_TIMEOUT,
                     self.launcher,
                 );
                 // The Start tabs end either way. Without a stop script that
                 // is the whole cleanup, so each must be gone to count.
                 let mut errors: Vec<String> = stopped.err().into_iter().collect();
-                for session in record_sessions(rec) {
+                for session in record_sessions(&rec) {
                     if let Err(e) = (self.end_session)(&session) {
                         errors.push(e);
                     }
                 }
-                if errors.is_empty() {
-                    Ok(())
-                } else {
-                    Err(errors.join("\n"))
+                if !errors.is_empty() {
+                    return Err(errors.join("\n"));
                 }
+                // Closed while the gate is held. Should the save fail, the
+                // completion closes it ([`HarnessWorkspace::env_stop_done`]).
+                let closed = store.update(|s| {
+                    if let Some(r) = s.get_mut(&rec.name).filter(|r| r.open && r.tab_id == rec.tab_id) {
+                        close_stopped(r);
+                    }
+                });
+                if let Err(e) = closed {
+                    log::warn!("environment {}: could not save its stop yet: {e}", rec.name);
+                }
+                Ok(true)
             })
             .clone()
     }
+}
+
+/// Close `r` after a stop that succeeded.
+fn close_stopped(r: &mut EnvRecord) {
+    r.open = false;
+    r.outcome = Some(Outcome::Stopped);
+    r.last_stop_error = None;
+    r.retiring.clear();
 }
 
 /// Every Start tab session `rec` may still have: its current one and those
@@ -1289,7 +1311,7 @@ impl HarnessWorkspace {
     pub(crate) fn env_stop_done(
         &mut self,
         key: &StopKey,
-        result: Result<(), String>,
+        result: StopResult,
         note: bool,
         cx: &mut Context<Self>,
     ) {
@@ -1297,12 +1319,20 @@ impl HarnessWorkspace {
         if self.envs.stops.get(name).is_some_and(|j| j.key == *key) {
             self.envs.stops.remove(name);
         }
+        // The stop found its launch closed or replaced: nothing of it changes.
+        if matches!(result, Ok(false)) {
+            cx.notify();
+            return;
+        }
+        let ok = result.is_ok();
+        // A stop that succeeded closed the record itself, which a poll may
+        // have seen already.
         let Some(rec) = self
             .envs
             .store
             .get(name)
             .cloned()
-            .filter(|r| r.open && r.tab_id == key.tab_id)
+            .filter(|r| r.tab_id == key.tab_id && (r.open || ok))
         else {
             cx.notify();
             return;
@@ -1314,22 +1344,19 @@ impl HarnessWorkspace {
             live.runner_alive = false;
         }
         let report = self.envs.report(&rec).clone();
-        let ok = result.is_ok();
-        // Whether the record on disk was still this launch's: with a stale
-        // cache, the stop may have found it closed or replaced and done
-        // nothing, which is not news.
+        // Whether the record on disk is still this launch's: open, or (after
+        // a stop that succeeded) closed by it. The stop closes it as it
+        // ends; this closes it too should that save have failed.
         let saved = self.envs.store.update(|s| {
-            let Some(r) = s.get_mut(name).filter(|r| r.open && r.tab_id == key.tab_id) else {
+            let Some(r) = s
+                .get_mut(name)
+                .filter(|r| r.tab_id == key.tab_id && (r.open || ok))
+            else {
                 return false;
             };
             r.last_report = report;
             match result {
-                Ok(()) => {
-                    r.open = false;
-                    r.outcome = Some(Outcome::Stopped);
-                    r.last_stop_error = None;
-                    r.retiring.clear();
-                }
+                Ok(_) => close_stopped(r),
                 Err(e) => r.last_stop_error = Some(e),
             }
             true
@@ -1902,8 +1929,8 @@ mod tests {
             // then would teardown and git remove the worktree.
             let archive = job.run();
             fs::remove_dir_all(&wt).unwrap();
-            assert_eq!(archive, Ok(()), "the stop read the worktree before it went");
-            assert_eq!(manual.join().unwrap(), Ok(()));
+            assert_eq!(archive, Ok(true), "the stop read the worktree before it went");
+            assert_eq!(manual.join().unwrap(), Ok(true));
             assert_eq!(fs::read_to_string(&runs).unwrap(), "run\n", "the stop ran once");
         }
 
@@ -1922,7 +1949,7 @@ mod tests {
             // The launch writes what the stop needs, then lets go.
             fs::write(job.files.dir.join("stop.sh.from-launch"), "ok\n").unwrap();
             drop(launch);
-            assert_eq!(stop.join().unwrap(), Ok(()));
+            assert_eq!(stop.join().unwrap(), Ok(true));
         }
 
         #[test]
@@ -1965,7 +1992,7 @@ mod tests {
             r.retiring = vec![old.clone()];
             save(tmp.path(), &r);
             // After relaunch, Stop ends both and runs launch 3's own stop.
-            assert_eq!(job(tmp.path(), &r, Gate::new()).run(), Ok(()));
+            assert_eq!(job(tmp.path(), &r, Gate::new()).run(), Ok(true));
             assert_eq!(fs::read_to_string(&runs).unwrap(), "A\n");
             let ended = ended_here(pane);
             assert!(ended.contains(&old), "{ended:?}");
@@ -1984,14 +2011,33 @@ mod tests {
             // gate: the stop is for launch 3, which that ended.
             r.tab_id = 9;
             save(tmp.path(), &r);
-            assert_eq!(stale.run(), Ok(()));
+            assert_eq!(stale.run(), Ok(false));
             assert!(!runs.exists(), "no stop script ran");
             assert!(ended_here(pane).is_empty(), "no session was ended");
             // Closed meanwhile: likewise.
             r.open = false;
             save(tmp.path(), &r);
-            assert_eq!(job(tmp.path(), &r, Gate::new()).run(), Ok(()));
+            assert_eq!(job(tmp.path(), &r, Gate::new()).run(), Ok(false));
             assert!(!runs.exists());
+        }
+
+        #[test]
+        fn a_stop_closes_its_record_before_another_can_run_it_again() {
+            let tmp = tempfile::tempdir().unwrap();
+            let pane = "task:i:member:w";
+            let runs = tmp.path().join("runs");
+            let stop = format!("#!/bin/sh\necho ran >> '{}'\n", runs.display());
+            let r = saved(tmp.path(), pane, Some(&stop));
+            // Two instances each make a stop of the same launch: separate
+            // jobs, one shared gate (as the gate's lock file shares it).
+            let gate = Gate::new();
+            let here = job(tmp.path(), &r, gate.clone());
+            let there = job(tmp.path(), &r, gate);
+            assert_eq!(here.run(), Ok(true));
+            let rec = EnvStore::load(tmp.path()).get("e").cloned().unwrap();
+            assert!(!rec.open && rec.outcome == Some(Outcome::Stopped), "closed by the stop itself");
+            assert_eq!(there.run(), Ok(false), "the second finds it closed");
+            assert_eq!(fs::read_to_string(&runs).unwrap(), "ran\n", "the stop script ran once");
         }
 
         #[test]

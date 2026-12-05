@@ -160,7 +160,7 @@ struct EndOutcome {
     done: Vec<String>,
     errors: Vec<String>,
     /// Each environment stopped first (which launch), and how its stop went.
-    envs: Vec<(super::environments::StopKey, Result<(), String>)>,
+    envs: Vec<(super::environments::StopKey, super::environments::StopResult)>,
 }
 
 /// The repo's hooks if it has teardown scripts to run, `None` if it has none,
@@ -203,7 +203,7 @@ fn teardown_hooks(
 fn run_end(plan: &EndPlan, data_dir: &Path) -> EndOutcome {
     let git = GitWorktrees::new(SystemRunner);
     let mut errors = Vec::new();
-    let envs: Vec<(super::environments::StopKey, Result<(), String>)> =
+    let envs: Vec<(super::environments::StopKey, super::environments::StopResult)> =
         plan.envs.iter().map(|job| (job.key.clone(), job.run())).collect();
     for (key, result) in &envs {
         if result.is_err() {
