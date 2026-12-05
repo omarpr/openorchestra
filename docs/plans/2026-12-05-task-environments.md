@@ -374,9 +374,12 @@ runs each, not a benchmark.
      `sbx --cloud ttl` or `sbx --cloud ls` does not. So a start script
      that holds the tunnel keeps its sandbox alive until it lets go, or
      until the 24-hour ceiling (`max_remaining_seconds`; not tested).
-   - **With nothing connected, `--on-timeout stop`** (also what you get
-     when the flag is left out): about 40 s after the deadline the sandbox
-     went to `stopping`, and 30 s later to `stopped`.
+   - **With nothing connected, `--on-timeout stop`**: about 40 s after the
+     deadline the sandbox went to `stopping`, and 30 s later to `stopped`.
+     Leaving the flag out is not always the same: `create --help` says the
+     server then stops a sandbox that can be started again and deletes one
+     that cannot. Only the `shell` sandboxes here were seen, and they were
+     stoppable.
      `sbx --cloud ttl --json` then shows `"stopped":true` and
      `"expires_at":""`. A stop is a hibernation: on resume, uptime, files,
      a background Python server and the running compose containers were
@@ -405,7 +408,9 @@ runs each, not a benchmark.
    second while running. An 8-hour day on a small sandbox is $1.12, so two
    tasks with an environment each all day is about $2.24, or about $45 for
    a month of 20 working days. A sandbox left behind by a crash costs at
-   most its idle TTL more if it deletes on timeout. These are list prices,
+   most its idle TTL more if it deletes on timeout, counted from when the
+   last connection to it closes. A connection that outlives its script,
+   such as a background SSH master, keeps the sandbox alive and billed. These are list prices,
    not a measured bill: the CLI has no usage command, and the account's
    billing page was not read. The whole spike, about 50 sandbox-minutes,
    comes to roughly $0.10 at these prices.
@@ -442,7 +447,10 @@ runs each, not a benchmark.
   Its help says `--force` also removes a sandbox with an open SSH
   connection; that was not tried. It took about 1 s per sandbox. One
   `rm --force` sent while a sandbox was still `stopping` failed (exit 1,
-  message not captured). The same command worked a minute later.
+  message not captured). The same command worked a minute later. Its help
+  also says `rm` waits up to 60 s for the deletion and exits 0 if it is
+  still in progress after that, so exit 0 does not prove the sandbox is
+  gone.
 - **The `shell` image** is Debian 13 (Docker Hardened Images) on arm64,
   with Python 3, git, curl, Docker and a 20 GB disk. `create --help` lists
   `--platform linux/amd64`, which was not tried.
@@ -498,10 +506,18 @@ Each one is its own design, plan and PR.
      not the name, from then on.
    - **The TTL works as an idle timeout.** The start script's open SSH
      connection keeps moving the deadline, so the sandbox lives while the
-     script runs. If the script dies or the Mac crashes, the sandbox
-     should delete itself about 30 minutes later (a sleeping Mac was not
-     tried). That bounds the
-     "paid environment nobody knows is running" anti-goal. Use `delete`,
+     script runs. The idle 30 minutes start when the last connection to
+     the sandbox closes, not when the script dies. In the spike the SSH
+     master ran in the background, and a master that survives its script
+     keeps the sandbox alive and billed. So the script must tie the
+     master's life to its own: for example a trap that runs
+     `ssh -O exit` on exit, and a master that also ends when the script's
+     pipe to it closes, which covers `kill -9`. With that, if the script
+     dies or the Mac crashes, the sandbox should delete itself about 30
+     minutes later (a sleeping Mac was not tried). That bounds the
+     "paid environment nobody knows is running" anti-goal. Check it by
+     killing only the script (`kill -9`) while the tunnel is idle and
+     seeing the sandbox leave `sbx --cloud ls` within the TTL. Use `delete`,
      not `stop`: a stopped sandbox wakes on any SSH or `exec`, so a retry
      loop would quietly resume it and its billing. The docs say a sandbox
      cannot pass 24 hours from creation (not tested). If so, the
@@ -521,8 +537,13 @@ Each one is its own design, plan and PR.
      found` means the sandbox is gone: report `gone=1` and exit, which shows
      Ended. Report `expires=` from `expires_at`.
    - **Stop** runs `sbx --no-input --cloud rm --force <id>`, retrying for a
-     minute or two, treats `not found` as success too, and reports `gone=1`
-     on success.
+     minute or two, and treats `not found` as success too. A 0 exit from
+     `rm` is not enough: it can exit 0 while the deletion is still going
+     on. So Stop then polls `sbx --cloud ttl --json <id>` (or `inspect`)
+     until it says `not found`, and only then reports `gone=1`. If the ID
+     is still there, or its state cannot be read, when the retries run
+     out, Stop exits non-zero without `gone=1`, so the environment shows
+     Left running and keeps its ID for another Stop.
    - **Fallback, not in the first version:** if the SSH gateway stays
      unreachable, `sbx --cloud exec -i` can still carry a `tar` stream for
      sync, but there is no private link without SSH.
@@ -536,7 +557,8 @@ Each one is its own design, plan and PR.
    an expired sandbox shows as Ended, and archiving both tasks leaves
    `sbx --cloud ls` empty. A sandbox with its script attached does not
    expire, so the Ended check removes the sandbox from outside with
-   `sbx --cloud rm`, which the script's poll then reports.
+   `sbx --no-input --cloud rm --force <id>` (`--force` because the script's
+   SSH connection is open), which the script's poll then reports.
 4. **Fly scripts** (optional; the owner decides whether it is wanted). The
    same as milestone 3 for Fly, as a snapshot backend.
    *Done when* the same two-task check passes on Fly and `fly apps list`
