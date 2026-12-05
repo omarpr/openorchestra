@@ -303,8 +303,8 @@ with the owner's Docker account and subscription. Every sandbox used the
 `shell` agent. Cloud sandboxes were micro (1 vCPU / 2 GB) or small
 (2 vCPU / 4 GB), each with a short `--ttl`. All were removed at the end, and
 `sbx --cloud ls`, `sbx ls` and `sbx --cloud volume ls` were empty. The
-spike was one afternoon, so its numbers are a few runs each, not a
-benchmark.
+spike used the cloud for about half an hour, so its numbers are a few
+runs each, not a benchmark.
 
 ### The answers
 
@@ -323,13 +323,15 @@ benchmark.
      connection, and 0.9 s when it shared one already-open connection
      (`ControlMaster`) that also carried the `-L` forward.
    - **The gateway was flaky.** `ssh.sandboxes-cloud.docker.com` resolves
-     to three addresses. After about 20 minutes of the spike, two of them
-     stopped answering on port 22 from the development Mac, and new
+     to three addresses. One SSH session hung 3 minutes into the spike.
+     From about 12 minutes in, two of the addresses stopped answering on
+     port 22 from the development Mac, and new
      connections failed after about 20 s with `dial gateway
      ssh.sandboxes-cloud.docker.com:22: ... i/o timeout`. The third
      address kept working, so retries got through. Connect time went from
      1 s to about 8 s in the same period. `sbx --cloud exec` kept working
-     the whole time, because it does not use that gateway.
+     the whole time, so it seems not to go through that gateway (not
+     checked).
    - **An open forward does not notice a stopped sandbox.** After
      `sbx --cloud stop`, the service answered for about 15 s more. Then
      each forwarded connection was closed with no response (curl got HTTP
@@ -342,9 +344,10 @@ benchmark.
    was printed on stdout. EOF on stdin ended the command, and exit status 42
    came back as 42. It is a usable second route for sync (a `tar` stream)
    but not a good tunnel: each `exec` takes about 2 s to start, which is
-   too slow to open one per browser connection. Two traps: an `exec` whose
-   client is killed exits 0, and an `exec` cut off by the sandbox stopping
-   prints `sandbox is not running (state: hibernating)` and also exits 0.
+   too slow to open one per browser connection. An `exec` whose client is
+   killed exits 1 (`stream error: cloud request cancelled`). An `exec` cut
+   off by the sandbox stopping exits 125 and prints `sandbox is not running
+   (state: hibernating)`.
 3. **Create to a reachable service: about 12 s when the gateway behaves.**
    `create` took 4.8 to 6 s (three runs). Starting a server with one `exec`
    took 2.5 s. The first `-L` forward then answered in 5 s, for 12.3 s in
@@ -364,7 +367,10 @@ benchmark.
 5. **What a client sees when a sandbox expires.**
    - **While any client is connected, it does not expire.** An attached
      `exec` or an idle `ssh -N -L` with no traffic moves the deadline to
-     about now plus the TTL, about once a minute. Polling
+     about now plus the TTL, about once a minute. This was seen with both
+     `--on-timeout stop` and `delete`: a 2-minute `delete` sandbox with an
+     attached `exec` was still running 3 minutes past its first deadline.
+     Polling
      `sbx --cloud ttl` or `sbx --cloud ls` does not. So a start script
      that holds the tunnel keeps its sandbox alive until it lets go, or
      until the 24-hour ceiling (`max_remaining_seconds`; not tested).
@@ -387,7 +393,8 @@ benchmark.
    - **A client connected through a stop** (tested with
      `sbx --cloud stop`, which `--on-timeout stop` does too) sees what
      answer 1 describes: the forward keeps listening but the service stops
-     answering, and an attached `exec` ends with exit 0.
+     answering. An attached `exec` ends about 13 s after the stop, with
+     exit 125.
 6. **`--ttl none`: not available on this account.** `create` refuses with
    `--ttl none is not available: this account or its cloud server does not
    allow sandboxes with no deadline`. The account allows a TTL from 15 s to
@@ -432,8 +439,10 @@ benchmark.
   the same message. Commands given an `sbx_...` ID did not hit this.
 - **`sbx --cloud rm` needs `--force` in a script.** With `--no-input` and
   without `--force` it refuses, because removal asks for confirmation.
-  `--force` also removes a sandbox with an open SSH connection. It took
-  about 1 s per sandbox.
+  Its help says `--force` also removes a sandbox with an open SSH
+  connection; that was not tried. It took about 1 s per sandbox. One
+  `rm --force` sent while a sandbox was still `stopping` failed (exit 1,
+  message not captured). The same command worked a minute later.
 - **The `shell` image** is Debian 13 (Docker Hardened Images) on arm64,
   with Python 3, git, curl, Docker and a 20 GB disk. `create --help` lists
   `--platform linux/amd64`, which was not tried.
@@ -494,8 +503,9 @@ Each one is its own design, plan and PR.
      tried). That bounds the
      "paid environment nobody knows is running" anti-goal. Use `delete`,
      not `stop`: a stopped sandbox wakes on any SSH or `exec`, so a retry
-     loop would quietly resume it and its billing. An environment still
-     cannot pass 24 hours. After that it ends, and Start makes a new one.
+     loop would quietly resume it and its billing. The docs say a sandbox
+     cannot pass 24 hours from creation (not tested). If so, the
+     environment then ends, and Start makes a new one.
    - **One SSH connection** through the script's own `ssh -F` file (not
      `sbx --cloud setup ssh`, which edits `~/.ssh/config`), as a
      `ControlMaster`. It carries `-L $HARNESS_ENV_PORT:localhost:<port>`
@@ -506,12 +516,13 @@ Each one is its own design, plan and PR.
      sandbox at start (13 s), or use a template that has it.
    - **Retry and watch.** Reconnect SSH with backoff, because the gateway
      dropped connections during the spike. An open forward does not notice
-     that the sandbox has gone, and `exec`'s exit status cannot be trusted
-     for this, so the script polls `sbx --cloud ttl --json <id>`. `not
+     that the sandbox has stopped or gone, so the script polls
+     `sbx --cloud ttl --json <id>`. `not
      found` means the sandbox is gone: report `gone=1` and exit, which shows
      Ended. Report `expires=` from `expires_at`.
-   - **Stop** runs `sbx --no-input --cloud rm --force <id>`, treats `not
-     found` as success too, and reports `gone=1` on success.
+   - **Stop** runs `sbx --no-input --cloud rm --force <id>`, retrying for a
+     minute or two, treats `not found` as success too, and reports `gone=1`
+     on success.
    - **Fallback, not in the first version:** if the SSH gateway stays
      unreachable, `sbx --cloud exec -i` can still carry a `tar` stream for
      sync, but there is no private link without SSH.
@@ -563,7 +574,7 @@ Each one is its own design, plan and PR.
 - ~~**Whether SSH into a cloud sandbox carries forwarding and `rsync`.**~~
   Answered by milestone 2: it does.
 - **How reliable the `sbx` SSH gateway is.** Two of its three addresses
-  stopped answering during the spike. One afternoon is not enough to say
+  stopped answering during the spike. Half an hour is not enough to say
   whether that is normal. Milestone 3 retries, and the owner's real use
   will tell.
 - **The live-sync shape for milestone 3** is the spike author's
