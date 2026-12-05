@@ -70,7 +70,7 @@ pub(crate) fn removal_prompt_text(removal: &Removal) -> (String, &'static str) {
             "It leaves the archived list. Its files stay on disk. Add the folder again to bring it back.",
         ),
         Removal::HookScripts(repo) => (
-            format!("Remove {repo}'s setup and teardown scripts?"),
+            format!("Remove {repo}'s scripts?"),
             "This deletes them from openOrchestra's folder; it can't be undone.",
         ),
     }
@@ -475,8 +475,10 @@ impl HarnessWorkspace {
             }
         }
 
+        let then = prompt.then.clone();
+        let (title, skip, run) = hook_trust_words(&then, &names.join(", "));
         let card = self
-            .dialog_card(hx, format!("Run setup scripts from {}?", names.join(", ")), cx)
+            .dialog_card(hx, title, cx)
             .child(div().text_sm().text_color(hx.tx1).child(
                 "These scripts run on your machine with your permissions. A project's committed scripts arrive with the repository; \
                  your own local and task scripts can be changed by any program running as you, agents included. \
@@ -488,27 +490,46 @@ impl HarnessWorkspace {
                     .flex()
                     .gap_2()
                     .mt_1()
-                    .child(dialog_button(hx, "trust-skip", "Don't run", Tone::Primary).on_click(cx.listener(
-                        |ws, _, _, cx| {
-                            ws.hook_trust = None;
-                            ws.set_error_note("setup skipped: hooks not approved".into());
-                            cx.notify();
-                        },
+                    .child(dialog_button(hx, "trust-skip", skip, Tone::Primary).on_click(cx.listener(
+                        |ws, _, _, cx| ws.decline_hooks(cx),
                     )))
-                    .child(dialog_button(hx, "trust-run", "Trust and run", Tone::Plain).on_click(cx.listener(
-                        move |ws, _, window, cx| ws.trust_hooks_and_run(approvals.clone(), window, cx),
+                    .child(dialog_button(hx, "trust-run", run, Tone::Plain).on_click(cx.listener(
+                        move |ws, _, window, cx| {
+                            ws.trust_hooks_and_run(approvals.clone(), then.clone(), window, cx)
+                        },
                     ))),
             );
         Some(self.dialog_backdrop(
             "trust-backdrop",
             card,
-            |ws, _, cx| {
-                ws.hook_trust = None;
-                ws.set_error_note("setup skipped: hooks not approved".into());
-                cx.notify();
-            },
+            |ws, _, cx| ws.decline_hooks(cx),
             cx,
         ))
+    }
+}
+
+/// The approval prompt's title and its two buttons, for what approving
+/// goes on to do and the projects asked about.
+pub(crate) fn hook_trust_words(then: &AfterTrust, names: &str) -> (String, &'static str, &'static str) {
+    match then {
+        AfterTrust::Setup { starts: false, .. } => {
+            (format!("Run setup scripts from {names}?"), "Don't run", "Trust and run")
+        }
+        // Approving also starts the task's environments after setup.
+        AfterTrust::Setup { starts: true, .. } => (
+            format!("Run setup scripts from {names} and start the task's environments?"),
+            "Don't run",
+            "Trust and run",
+        ),
+        AfterTrust::Start { repos, .. } => (
+            if repos.len() > 1 {
+                format!("Start the environments with scripts from {names}?")
+            } else {
+                format!("Start the environment with scripts from {names}?")
+            },
+            "Don't start",
+            "Trust and start",
+        ),
     }
 }
 
@@ -517,11 +538,43 @@ mod tests {
     use super::*;
 
     #[test]
+    fn the_approval_prompt_is_worded_for_what_it_runs() {
+        let setup = hook_trust_words(&AfterTrust::Setup { autostart: false, starts: false }, "web");
+        assert_eq!(setup, ("Run setup scripts from web?".to_string(), "Don't run", "Trust and run"));
+        // A new task whose environments start with it: the prompt says so.
+        let starts = hook_trust_words(&AfterTrust::Setup { autostart: true, starts: true }, "web");
+        assert_eq!(starts.0, "Run setup scripts from web and start the task's environments?");
+        let start = AfterTrust::Start { task_id: "t".into(), repos: vec!["web".into()], redeploy: false, auto: false };
+        assert_eq!(
+            hook_trust_words(&start, "web"),
+            (
+                "Start the environment with scripts from web?".to_string(),
+                "Don't start",
+                "Trust and start"
+            )
+        );
+    }
+
+    #[test]
+    fn a_prompt_for_several_starts_names_them_all() {
+        let both = AfterTrust::Start {
+            task_id: "t".into(),
+            repos: vec!["web".into(), "api".into()],
+            redeploy: false,
+            auto: true,
+        };
+        assert_eq!(
+            hook_trust_words(&both, "web, api").0,
+            "Start the environments with scripts from web, api?"
+        );
+    }
+
+    #[test]
     fn clearing_a_projects_scripts_asks_first_and_says_it_cant_be_undone() {
         assert_eq!(
             removal_prompt_text(&Removal::HookScripts("web".into())),
             (
-                "Remove web's setup and teardown scripts?".to_string(),
+                "Remove web's scripts?".to_string(),
                 "This deletes them from openOrchestra's folder; it can't be undone."
             )
         );

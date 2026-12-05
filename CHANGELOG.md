@@ -14,12 +14,18 @@ Unreleased is empty.
 
 ### Added
 
+- Task environments: a project can have start and stop scripts beside setup and teardown, in the same editor and under the same approval. Start runs the start script in an Environment tab on the task, with its own port, and the new Environment tool tab shows each environment's state and link with Start, Stop, Redeploy and Show output. Archiving or removing a task stops its environments first; one whose stop fails is listed as left running until a Retry stops it. A dot on the task's row shows the state, and a project's Start with the task switch starts its environment once a new or restored task's setup succeeds. Needs tmux.
 - Antigravity can run a factory and review its work: pick it as the Review agent in New Task, run an Antigravity task as a factory or name `agent: antigravity` in a workflow. Workflow files also accept `muse`, `opencode` and `kimi`, which the factory will run in a later release.
 - The Tasks panel groups tasks by project: each project is a card with its name, task count and a + for a new task in it, and its rows no longer repeat the project name. Click a card's header to fold it; a folded card shows how many of its tasks need you or are working. Tasks spanning several projects stay above the cards. Turn it off with Group by project in the ⇅ panel.
 
 ### Changed
 
 - A factory plan that would split an idea into several pull requests now says so on its card, with the plan's reason, and offers **Build as one PR** beside **Split into N PRs**. The sidebar row and the task bar show Review for a plan instead of approving it from there. A plan of one item is built as one pull request, never split. Split ideas read "split into N PRs, one at a time" and their waiting items read "waits for K".
+
+### Fixed
+
+- Closing a tab whose session had already ended could end another tab's session whose name started the same way (tab 1 and tab 12, say). Sessions are now ended by their exact name.
+- A factory stage whose agent hit a usage limit that resets more than 30 minutes away, or shows no reset, waited for hours or days. It now starts over on another installed agent, such as Claude Code instead of Codex, and says so. A short limit is still waited out, and if no other agent can take over the run waits and then parks as before.
 
 ## 1.10.1 - 2026-12-05
 

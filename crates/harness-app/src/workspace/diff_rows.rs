@@ -1272,6 +1272,54 @@ diff --git a/y.rs b/y.rs\n@@ -1,1 +1,2 @@\n other\n+new\n",
     }
 
     #[test]
+    fn the_environment_tool_tab_survives_a_save_load_cycle() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("prefs.json");
+        let prefs = Prefs {
+            tool_tab: ToolTab::Environment,
+            ..Prefs::default()
+        };
+        save_prefs_to(&path, &prefs);
+        let json = std::fs::read_to_string(&path).unwrap();
+        assert!(json.contains(r#""tool_tab": "review""#), "{json}");
+        assert!(json.contains(r#""env_tab": true"#), "{json}");
+        assert_eq!(load_prefs(&path).tool_tab, ToolTab::Environment);
+        // Saved again on another tab, the flag goes.
+        save_prefs_to(&path, &Prefs { tool_tab: ToolTab::Ports, ..Prefs::default() });
+        assert_eq!(load_prefs(&path).tool_tab, ToolTab::Ports);
+    }
+
+    #[test]
+    fn a_build_without_the_environment_tab_still_reads_the_file() {
+        #[derive(Debug, serde::Deserialize)]
+        #[serde(rename_all = "lowercase")]
+        enum OldToolTab {
+            Files,
+            Git,
+            Review,
+            Ports,
+        }
+        #[allow(dead_code)]
+        #[derive(Debug, serde::Deserialize)]
+        struct OldPrefs {
+            tool_tab: OldToolTab,
+            sidebar_width: f32,
+        }
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("prefs.json");
+        let prefs = Prefs {
+            tool_tab: ToolTab::Environment,
+            sidebar_width: 333.0,
+            ..Prefs::default()
+        };
+        save_prefs_to(&path, &prefs);
+        let old: OldPrefs =
+            serde_json::from_str(&std::fs::read_to_string(&path).unwrap()).unwrap();
+        assert_eq!(old.sidebar_width, 333.0);
+        assert!(matches!(old.tool_tab, OldToolTab::Review));
+    }
+
+    #[test]
     fn a_build_without_the_device_tab_still_reads_the_file() {
         // Dev and release builds share prefs.json; an older build must not
         // choke on (and so reset) a file written with the Device tab active.

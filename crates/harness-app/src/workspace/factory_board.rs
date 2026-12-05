@@ -1683,11 +1683,31 @@ fn chip_order_in(memo: &mut Memo<Blueprint, Rc<[String]>>, bp: &Blueprint) -> Rc
 /// which read it as a `Fail` of [`::factory::ENDED_REASON`], say failed.
 pub(crate) const ENDED_BY_YOU: &str = "Ended by you";
 
-/// What attempt `index` came to, in one line.
+/// What a stage says when its attempt moved off an agent at its usage
+/// limit ([`::factory::Run::switch_agent`]): `switched to Claude Code: Codex
+/// is at its usage limit`.
+pub(crate) fn switch_text(switch: &::factory::AgentSwitch) -> String {
+    let name = |kind: &str| super::agents::agent_display(&super::AgentKind::from(kind));
+    format!("switched to {}: {} is at its usage limit", name(&switch.to), name(&switch.from))
+}
+
+/// What attempt `index` came to, in one line. One left without a result
+/// for an attempt on another agent says it switched ([`switch_text`]); not
+/// one whose next attempt only stayed on the agent it had moved to.
 pub(crate) fn attempt_outcome(run: &Run, index: usize) -> String {
     let Some(attempt) = run.attempts.get(index) else {
         return String::new();
     };
+    if attempt.result.is_none()
+        && let Some(switch) = run
+            .attempts
+            .get(index + 1)
+            .filter(|next| next.stage == attempt.stage)
+            .and_then(|next| next.switch.as_ref())
+            .filter(|next| attempt.switch.as_ref().is_none_or(|own| own.to == next.from))
+    {
+        return switch_text(switch);
+    }
     match &attempt.result {
         Some(StageResult::Done { next, .. }) => {
             format!("done → {}", next.as_deref().unwrap_or("?"))
@@ -2316,6 +2336,7 @@ pub(crate) mod tests {
             exchanges: Vec::new(),
             review_answers: Vec::new(),
             verified_change: None,
+            switch: None,
         }
     }
 
@@ -3640,6 +3661,37 @@ pub(crate) mod tests {
         r.attempts.push(attempt("implement", "2", None));
         assert_eq!(attempt_outcome(&r, 0), "stopped");
         assert_eq!(attempt_outcome(&r, 1), "running");
+    }
+
+    #[test]
+    fn an_attempt_left_at_a_usage_limit_says_it_switched() {
+        let switch = |from: &str, to: &str| {
+            Some(::factory::AgentSwitch {
+                from: from.into(),
+                to: to.into(),
+            })
+        };
+        let mut r = run("r", "1", running("self_review"));
+        r.attempts.push(attempt("self_review", "1", None));
+        let mut moved = attempt("self_review", "2", None);
+        moved.switch = switch("codex", "claude-code");
+        r.attempts.push(moved.clone());
+        let line = "switched to Claude Code: Codex is at its usage limit";
+        assert_eq!(attempt_outcome(&r, 0), line);
+        assert_eq!(result_text(&r, 0), format!("no result ({line})"));
+        assert_eq!(attempt_outcome(&r, 1), "running");
+        // Started over on the agent it moved to (its tab was gone at its
+        // own limit's reset): stopped, not switched.
+        r.attempts.push(attempt("self_review", "3", None));
+        r.attempts[2].switch = switch("codex", "claude-code");
+        assert_eq!(attempt_outcome(&r, 0), line);
+        assert_eq!(attempt_outcome(&r, 1), "stopped");
+        // Moved on again, off the agent it had moved to.
+        r.attempts[2].switch = switch("claude-code", "pi");
+        assert_eq!(
+            attempt_outcome(&r, 1),
+            "switched to pi: Claude Code is at its usage limit"
+        );
     }
 
     #[test]

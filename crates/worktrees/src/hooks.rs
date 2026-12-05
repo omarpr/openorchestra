@@ -22,18 +22,31 @@ use serde::{Deserialize, Serialize};
 
 use crate::runner::{CommandOutput, CommandRunner};
 
-/// Setup or teardown phase.
+/// A phase of a project's scripts: setup and teardown run with its
+/// worktrees; start and stop run its task environments.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum HookScriptPhase {
     Setup,
     Teardown,
+    Start,
+    Stop,
 }
 
 impl HookScriptPhase {
+    /// Every phase, in the editor's order.
+    pub const ALL: [HookScriptPhase; 4] = [
+        HookScriptPhase::Setup,
+        HookScriptPhase::Teardown,
+        HookScriptPhase::Start,
+        HookScriptPhase::Stop,
+    ];
+
     pub fn file_name(self) -> &'static str {
         match self {
             HookScriptPhase::Setup => "setup.sh",
             HookScriptPhase::Teardown => "teardown.sh",
+            HookScriptPhase::Start => "start.sh",
+            HookScriptPhase::Stop => "stop.sh",
         }
     }
 
@@ -41,6 +54,8 @@ impl HookScriptPhase {
         match self {
             HookScriptPhase::Setup => "setup",
             HookScriptPhase::Teardown => "teardown",
+            HookScriptPhase::Start => "start",
+            HookScriptPhase::Stop => "stop",
         }
     }
 }
@@ -52,6 +67,15 @@ pub struct HookPhase {
     pub scripts: Vec<String>,
 }
 
+impl HookPhase {
+    /// No scripts: a start or stop phase like this is left out of the
+    /// file, so a project without them writes the TOML it always did (and
+    /// its approval, which hashes those bytes, holds).
+    pub fn is_empty(&self) -> bool {
+        self.scripts.is_empty()
+    }
+}
+
 /// Parsed hooks.toml contents.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct HooksFile {
@@ -59,6 +83,33 @@ pub struct HooksFile {
     pub setup: HookPhase,
     #[serde(default)]
     pub teardown: HookPhase,
+    /// Starts the task's environment ([`HookScriptPhase::Start`]).
+    #[serde(default, skip_serializing_if = "HookPhase::is_empty")]
+    pub start: HookPhase,
+    /// Stops it; a copy is taken at each start.
+    #[serde(default, skip_serializing_if = "HookPhase::is_empty")]
+    pub stop: HookPhase,
+}
+
+impl HooksFile {
+    fn phase_mut(&mut self, phase: HookScriptPhase) -> &mut HookPhase {
+        match phase {
+            HookScriptPhase::Setup => &mut self.setup,
+            HookScriptPhase::Teardown => &mut self.teardown,
+            HookScriptPhase::Start => &mut self.start,
+            HookScriptPhase::Stop => &mut self.stop,
+        }
+    }
+
+    /// Every listed script, phase by phase in [`HookScriptPhase::ALL`] order.
+    pub fn all_scripts(&self) -> impl Iterator<Item = &String> {
+        self.setup
+            .scripts
+            .iter()
+            .chain(&self.teardown.scripts)
+            .chain(&self.start.scripts)
+            .chain(&self.stop.scripts)
+    }
 }
 
 /// Effective hooks after merge, with scripts resolved to absolute paths.
@@ -66,6 +117,35 @@ pub struct HooksFile {
 pub struct HooksConfig {
     pub setup: Vec<PathBuf>,
     pub teardown: Vec<PathBuf>,
+    pub start: Vec<PathBuf>,
+    pub stop: Vec<PathBuf>,
+}
+
+impl HooksConfig {
+    /// Every script, phase by phase in [`HookScriptPhase::ALL`] order.
+    pub fn all_scripts(&self) -> impl Iterator<Item = &PathBuf> {
+        self.setup
+            .iter()
+            .chain(&self.teardown)
+            .chain(&self.start)
+            .chain(&self.stop)
+    }
+
+    fn is_empty(&self) -> bool {
+        self.all_scripts().next().is_none()
+    }
+
+    fn resolve_with(
+        file: &HooksFile,
+        mut f: impl FnMut(&[String]) -> Result<Vec<PathBuf>, HooksError>,
+    ) -> Result<Self, HooksError> {
+        Ok(HooksConfig {
+            setup: f(&file.setup.scripts)?,
+            teardown: f(&file.teardown.scripts)?,
+            start: f(&file.start.scripts)?,
+            stop: f(&file.stop.scripts)?,
+        })
+    }
 }
 
 /// Context passed into hook scripts via the environment.
@@ -206,6 +286,11 @@ fn canonical_rel(phase: HookScriptPhase) -> String {
 }
 
 fn script_template(phase: HookScriptPhase) -> String {
+    match phase {
+        HookScriptPhase::Start => return START_TEMPLATE.to_string(),
+        HookScriptPhase::Stop => return STOP_TEMPLATE.to_string(),
+        HookScriptPhase::Setup | HookScriptPhase::Teardown => {}
+    }
     format!(
         r#"#!/usr/bin/env bash
 # openOrchestra {phase} hook. Runs with cwd = the member worktree.
@@ -224,6 +309,70 @@ set -euo pipefail
         phase = phase.label()
     )
 }
+
+const ENV_VALUES: &str = r#"#   HARNESS_ENV_NAME       stable name for this environment (safe as a
+#                          remote resource name)
+#   HARNESS_ENV_PORT       a local port reserved for it, the same on every start
+#   HARNESS_ENV_FILE       the report file (see below)
+#   HARNESS_ENV_DIR        a folder for this script's own state; it is kept
+#                          across starts and deleted when the environment is
+#                          gone for good
+"#;
+
+const START_TEMPLATE_HEAD: &str = r#"#!/usr/bin/env bash
+# openOrchestra start script. Starts this task's environment and runs in the
+# foreground in the task's Environment tab: the environment is running for as
+# long as this script runs. Runs with cwd = the member worktree.
+#
+# It may be run again on an environment that already exists (Redeploy runs
+# it without running stop first), so make each step safe to run again.
+#
+# Anything it creates outside this Mac (a cloud machine, a container on
+# another host) needs a stop script, or Stop has nothing to remove it with.
+#
+# Env (set by the harness), with everything setup gets:
+#   HARNESS_WORKTREE       member worktree path (also cwd)
+#   HARNESS_BRANCH         member branch
+#   HARNESS_TASK_SLUG      task slug
+"#;
+
+const START_TEMPLATE_TAIL: &str = r#"#
+# Report back by appending key=value lines to "$HARNESS_ENV_FILE" (the last
+# value of a key wins):
+#   url=      the link to show (default http://localhost:$HARNESS_ENV_PORT
+#             once something answers on that port)
+#   id=       the backend's id for what was created, shown if it is left running
+#   note=     one line shown beside the state
+#   stale=1   it shows older code than the worktree (stale=0 clears it)
+#   expires=  epoch seconds when the backend ends it
+#   gone=1    nothing is left on the backend
+set -euo pipefail
+
+# Example: serve the worktree on the reserved port.
+# echo "url=http://localhost:$HARNESS_ENV_PORT" >> "$HARNESS_ENV_FILE"
+# exec python3 -m http.server "$HARNESS_ENV_PORT" --bind 127.0.0.1
+"#;
+
+const STOP_TEMPLATE_HEAD: &str = r#"#!/usr/bin/env bash
+# openOrchestra stop script. Removes what the start script created. A copy
+# of it is taken when the environment starts, and Stop runs that copy.
+# Exit 0 only once nothing is left running.
+#
+# Env (set by the harness), with everything setup gets:
+"#;
+
+const STOP_TEMPLATE_TAIL: &str = r#"# The id start reported is the last id= line of "$HARNESS_ENV_FILE".
+set -euo pipefail
+
+# Add your stop steps below.
+"#;
+
+static START_TEMPLATE: std::sync::LazyLock<String> = std::sync::LazyLock::new(|| {
+    format!("{START_TEMPLATE_HEAD}{ENV_VALUES}{START_TEMPLATE_TAIL}")
+});
+static STOP_TEMPLATE: std::sync::LazyLock<String> = std::sync::LazyLock::new(|| {
+    format!("{STOP_TEMPLATE_HEAD}{ENV_VALUES}{STOP_TEMPLATE_TAIL}")
+});
 
 pub(crate) fn load_file(path: &Path) -> Result<Option<HooksFile>, HooksError> {
     match fs::read_to_string(path) {
@@ -307,10 +456,7 @@ fn resolve_contained_scripts(base: &Path, scripts: &[String]) -> Result<Vec<Path
 pub fn merge_hooks_replace(committed: &HooksFile, local: Option<&HooksFile>) -> HooksFile {
     match local {
         None => committed.clone(),
-        Some(local) => HooksFile {
-            setup: local.setup.clone(),
-            teardown: local.teardown.clone(),
-        },
+        Some(local) => local.clone(),
     }
 }
 
@@ -333,10 +479,7 @@ pub fn ensure_hook_script(
     let existing = load_file(&toml_path)?;
     let mut file = existing.clone().unwrap_or_default();
     let rel = canonical_rel(phase);
-    let list = match phase {
-        HookScriptPhase::Setup => &mut file.setup.scripts,
-        HookScriptPhase::Teardown => &mut file.teardown.scripts,
-    };
+    let list = &mut file.phase_mut(phase).scripts;
     if !list.iter().any(|s| s == &rel) {
         let listed = list.iter().find_map(|s| {
             let p = Path::new(s);
@@ -407,7 +550,7 @@ pub fn clear_hooks(data_dir: &Path, repo: &str) -> Result<(), HooksError> {
 /// Which phase's canonical script `path` is, for this project.
 pub fn classify_hook_script(path: &Path, data_dir: &Path, repo: &str) -> Option<HookScriptPhase> {
     let path = path.canonicalize().unwrap_or_else(|_| path.to_path_buf());
-    [HookScriptPhase::Setup, HookScriptPhase::Teardown]
+    HookScriptPhase::ALL
         .into_iter()
         .find(|&phase| {
             let p = hook_script_path(phase, data_dir, repo);
@@ -431,17 +574,11 @@ impl HooksConfig {
                 HooksError::Parse(format!("{} is a broken symlink", path.display()))
             })?;
             let base = local_hooks_base(data_dir, repo);
-            return Ok(HooksConfig {
-                setup: resolve_scripts(&base, &file.setup.scripts),
-                teardown: resolve_scripts(&base, &file.teardown.scripts),
-            });
+            return HooksConfig::resolve_with(&file, |s| Ok(resolve_scripts(&base, s)));
         }
         let committed = load_file(&committed_hooks_path(repo_root))?.unwrap_or_default();
         let base = repo_hooks_base(repo_root);
-        Ok(HooksConfig {
-            setup: resolve_contained_scripts(&base, &committed.setup.scripts)?,
-            teardown: resolve_contained_scripts(&base, &committed.teardown.scripts)?,
-        })
+        HooksConfig::resolve_with(&committed, |s| resolve_contained_scripts(&base, s))
     }
 
     /// [`Self::load`], refusing hooks that haven't been approved.
@@ -453,9 +590,21 @@ impl HooksConfig {
     /// included) can write it. Either runs only once its exact content has
     /// been approved ([`HookTrust::approve`]), and stops again if it changes.
     pub fn load_trusted(repo_root: &Path, data_dir: &Path, repo: &str) -> Result<Self, HooksError> {
+        Self::load_trusted_bytes(repo_root, data_dir, repo).map(|(cfg, _)| cfg)
+    }
+
+    /// [`Self::load_trusted`], with the bytes of each script exactly as the
+    /// approval check hashed them (`None` for a missing one). Run those
+    /// bytes, not the files: a script edited after the check would otherwise
+    /// run unapproved.
+    pub fn load_trusted_bytes(
+        repo_root: &Path,
+        data_dir: &Path,
+        repo: &str,
+    ) -> Result<(Self, ScriptBytes), HooksError> {
         let cfg = Self::load(repo_root, data_dir, repo)?;
-        if cfg.setup.is_empty() && cfg.teardown.is_empty() {
-            return Ok(cfg);
+        if cfg.is_empty() {
+            return Ok((cfg, ScriptBytes::default()));
         }
         let local = local_hooks_path(data_dir, repo);
         let (key, file) = if has_home_hooks(data_dir, repo) {
@@ -463,12 +612,11 @@ impl HooksConfig {
         } else {
             (HookTrust::key(repo_root), committed_hooks_path(repo_root))
         };
-        let print = fingerprint(&file, &cfg);
+        let (print, bytes) = fingerprint_read(&file, &cfg);
         if HookTrust::load(data_dir).repos.get(&key) == Some(&print) {
-            return Ok(cfg);
+            return Ok((cfg, bytes));
         }
-        let mut scripts = cfg.setup.clone();
-        scripts.extend(cfg.teardown.iter().cloned());
+        let mut scripts: Vec<PathBuf> = cfg.all_scripts().cloned().collect();
         scripts.dedup();
         Err(HooksError::Untrusted {
             repo_root: repo_root.to_path_buf(),
@@ -563,10 +711,14 @@ pub fn shell_export_line(env: &HookEnv) -> String {
 ///
 /// Designed to be written to disk and invoked with a single interactive
 /// `sh '<path>'` so tmux send-keys cannot interleave with the prompt.
+///
+/// With `done_file`, the runner writes its exit status there (temp file plus
+/// `mv`) just before it exits, so the app can tell when setup ended and how.
 pub fn format_visible_setup_runner(
     task_setup: Option<&Path>,
     member_paths: &[(String, PathBuf)],
     members: &[(HookEnv, Vec<PathBuf>)],
+    done_file: Option<&Path>,
 ) -> String {
     // Leading blank line: the invoking command wraps over several terminal
     // rows, so the banner needs air to read as the start of the block.
@@ -609,8 +761,17 @@ pub fn format_visible_setup_runner(
     }
     // Exit code only when it carries information — a bare 0 is noise.
     out.push_str(
-        "if [ \"$status\" -eq 0 ]; then\n  echo '=== setup finished ==='\nelse\n  echo \"=== setup FAILED (exit $status) ===\"\nfi\nexit \"$status\"\n",
+        "if [ \"$status\" -eq 0 ]; then\n  echo '=== setup finished ==='\nelse\n  echo \"=== setup FAILED (exit $status) ===\"\nfi\n",
     );
+    if let Some(done) = done_file {
+        let done = done.to_string_lossy();
+        let tmp = shell_quote(&format!("{done}.tmp"));
+        let done = shell_quote(&done);
+        out.push_str(&format!(
+            "mkdir -p \"$(dirname {done})\" && echo \"$status\" > {tmp} && mv -f {tmp} {done}\n"
+        ));
+    }
+    out.push_str("exit \"$status\"\n");
     out
 }
 
@@ -620,11 +781,12 @@ pub fn write_visible_setup_runner(
     task_setup: Option<&Path>,
     member_paths: &[(String, PathBuf)],
     members: &[(HookEnv, Vec<PathBuf>)],
+    done_file: Option<&Path>,
 ) -> Result<(), HooksError> {
     if let Some(parent) = out.parent() {
         fs::create_dir_all(parent)?;
     }
-    let body = format_visible_setup_runner(task_setup, member_paths, members);
+    let body = format_visible_setup_runner(task_setup, member_paths, members, done_file);
     fs::write(out, body)?;
     #[cfg(unix)]
     {
@@ -868,12 +1030,14 @@ mod tests {
             teardown: HookPhase {
                 scripts: vec!["t.sh".into()],
             },
+            ..Default::default()
         };
         let local = HooksFile {
             setup: HookPhase {
                 scripts: vec!["local-setup.sh".into()],
             },
             teardown: HookPhase { scripts: vec![] },
+            ..Default::default()
         };
         let merged = merge_hooks_replace(&committed, Some(&local));
         assert_eq!(merged.setup.scripts, vec!["local-setup.sh"]);
@@ -887,6 +1051,7 @@ mod tests {
                 scripts: vec!["a.sh".into()],
             },
             teardown: HookPhase::default(),
+            ..Default::default()
         };
         let merged = merge_hooks_replace(&committed, None);
         assert_eq!(merged.setup.scripts, vec!["a.sh"]);
@@ -1068,7 +1233,7 @@ mod tests {
             home_worktree: Some(tmp.path().to_path_buf()),
         };
         let runner = tmp.path().join("run.sh");
-        write_visible_setup_runner(&runner, None, &[], &[(env.clone(), vec![script])]).unwrap();
+        write_visible_setup_runner(&runner, None, &[], &[(env.clone(), vec![script])], None).unwrap();
         let body = fs::read_to_string(&runner).unwrap();
         assert!(body.contains("=== openOrchestra setup ==="));
         assert!(body.contains("hi-from-setup") || body.contains("setup.sh"));
@@ -1124,7 +1289,7 @@ mod tests {
             home_worktree: None,
         };
         let runner = tmp.path().join("run.sh");
-        write_visible_setup_runner(&runner, None, &[], &[(env, vec![script])]).unwrap();
+        write_visible_setup_runner(&runner, None, &[], &[(env, vec![script])], None).unwrap();
 
         let out = std::process::Command::new("sh")
             .arg(&runner)
@@ -1324,10 +1489,7 @@ impl HookTrust {
     pub fn trust(data_dir: &Path, repo_root: &Path) -> Result<(), HooksError> {
         let committed = load_file(&committed_hooks_path(repo_root))?.unwrap_or_default();
         let base = repo_hooks_base(repo_root);
-        let cfg = HooksConfig {
-            setup: resolve_contained_scripts(&base, &committed.setup.scripts)?,
-            teardown: resolve_contained_scripts(&base, &committed.teardown.scripts)?,
-        };
+        let cfg = HooksConfig::resolve_with(&committed, |s| resolve_contained_scripts(&base, s))?;
         let mut trust = Self::load(data_dir);
         trust.repos.insert(
             Self::key(repo_root),
@@ -1339,16 +1501,40 @@ impl HookTrust {
 
 /// SHA-256 over the hooks file `file` (labelled `hooks.toml`, as approvals
 /// made before the local layer was approved too were) and each script it
-/// names, in order. A missing script hashes as missing, so creating it later
-/// changes the print.
+/// names, in order (setup, teardown, start, stop). A missing script hashes as
+/// missing, so creating it later changes the print. Without start or stop
+/// scripts the parts are the ones builds before them hashed.
 fn fingerprint(file: &Path, cfg: &HooksConfig) -> String {
+    fingerprint_read(file, cfg).0
+}
+
+/// [`fingerprint`], with each script's bytes as it read them.
+fn fingerprint_read(file: &Path, cfg: &HooksConfig) -> (String, ScriptBytes) {
+    let scripts: Vec<(PathBuf, Option<Vec<u8>>)> = cfg
+        .all_scripts()
+        .map(|script| (script.clone(), fs::read(script).ok()))
+        .collect();
     let parts = std::iter::once(("hooks.toml".to_string(), fs::read(file).ok())).chain(
-        cfg.setup
+        scripts
             .iter()
-            .chain(&cfg.teardown)
-            .map(|script| (script.to_string_lossy().into_owned(), fs::read(script).ok())),
+            .map(|(script, bytes)| (script.to_string_lossy().into_owned(), bytes.clone())),
     );
-    print_of(parts)
+    (print_of(parts), ScriptBytes(scripts))
+}
+
+/// Each script an approval check read, with its bytes (`None` when it was
+/// missing), from [`HooksConfig::load_trusted_bytes`].
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct ScriptBytes(pub Vec<(PathBuf, Option<Vec<u8>>)>);
+
+impl ScriptBytes {
+    /// The bytes read for `script`.
+    pub fn get(&self, script: &Path) -> Option<&Vec<u8>> {
+        self.0
+            .iter()
+            .find(|(p, _)| p == script)
+            .and_then(|(_, b)| b.as_ref())
+    }
 }
 
 /// SHA-256 over labelled parts, each a missing file or its bytes.
@@ -1385,6 +1571,22 @@ mod trust_tests {
         .unwrap();
         fs::write(repo_scripts_dir(&repo).join("setup.sh"), body).unwrap();
         (tmp, repo, data)
+    }
+
+    #[test]
+    fn approved_bytes_are_what_was_checked_not_a_later_edit() {
+        let (_tmp, repo, data) = repo_with_setup("echo approved\n");
+        HookTrust::trust(&data, &repo).unwrap();
+        let (cfg, bytes) = HooksConfig::load_trusted_bytes(&repo, &data, "repo").unwrap();
+        let script = &cfg.setup[0];
+        // Edited after the check: the bytes to run are still the approved ones.
+        fs::write(script, "echo edited\n").unwrap();
+        assert_eq!(bytes.get(script).map(Vec::as_slice), Some(&b"echo approved\n"[..]));
+        // And the edit is asked about again.
+        assert!(matches!(
+            HooksConfig::load_trusted_bytes(&repo, &data, "repo"),
+            Err(HooksError::Untrusted { .. })
+        ));
     }
 
     #[test]
@@ -1473,5 +1675,187 @@ mod trust_tests {
         assert_eq!(hooks.setup, Some(dir.join("setup.sh")));
         fs::write(dir.join("teardown.sh"), "rm -rf ~\n").unwrap();
         assert!(TaskHooks::load_trusted(data, "t").is_err());
+    }
+}
+
+#[cfg(test)]
+mod env_phase_tests {
+    use super::*;
+
+    fn dirs() -> (tempfile::TempDir, PathBuf, PathBuf) {
+        let tmp = tempfile::tempdir().unwrap();
+        let repo = tmp.path().join("repo");
+        let data = tmp.path().join("data");
+        fs::create_dir_all(&repo).unwrap();
+        (tmp, repo, data)
+    }
+
+    #[test]
+    fn start_and_stop_are_phases_with_their_own_scripts() {
+        assert_eq!(HookScriptPhase::Start.file_name(), "start.sh");
+        assert_eq!(HookScriptPhase::Stop.file_name(), "stop.sh");
+        assert_eq!(HookScriptPhase::Start.label(), "start");
+        assert_eq!(HookScriptPhase::Stop.label(), "stop");
+        assert_eq!(HookScriptPhase::ALL.len(), 4);
+    }
+
+    #[test]
+    fn ensure_load_and_classify_cover_start_and_stop() {
+        let (_tmp, repo, data) = dirs();
+        let start = ensure_hook_script(HookScriptPhase::Start, &data, "p").unwrap();
+        let stop = ensure_hook_script(HookScriptPhase::Stop, &data, "p").unwrap();
+        assert_eq!(start, local_scripts_dir(&data, "p").join("start.sh"));
+        assert_eq!(stop, local_scripts_dir(&data, "p").join("stop.sh"));
+        let cfg = HooksConfig::load(&repo, &data, "p").unwrap();
+        assert_eq!(cfg.start, vec![start.clone()]);
+        assert_eq!(cfg.stop, vec![stop.clone()]);
+        assert!(cfg.setup.is_empty() && cfg.teardown.is_empty());
+        assert_eq!(classify_hook_script(&start, &data, "p"), Some(HookScriptPhase::Start));
+        assert_eq!(classify_hook_script(&stop, &data, "p"), Some(HookScriptPhase::Stop));
+        let toml = fs::read_to_string(local_hooks_path(&data, "p")).unwrap();
+        assert!(toml.contains("[start]") && toml.contains("[stop]"), "{toml}");
+    }
+
+    #[test]
+    fn the_start_template_explains_the_report_file() {
+        let t = script_template(HookScriptPhase::Start);
+        for key in ["HARNESS_ENV_NAME", "HARNESS_ENV_PORT", "HARNESS_ENV_FILE", "HARNESS_ENV_DIR"] {
+            assert!(t.contains(key), "{key} missing");
+        }
+        for key in ["url=", "id=", "note=", "stale=", "expires=", "gone="] {
+            assert!(t.contains(key), "{key} missing");
+        }
+        assert!(t.contains("run again"), "{t}");
+        assert!(t.contains("stop script"), "{t}");
+        assert!(script_template(HookScriptPhase::Stop).contains("HARNESS_ENV_DIR"));
+    }
+
+    #[test]
+    fn the_repo_layer_reads_start_and_stop_too() {
+        let (_tmp, repo, data) = dirs();
+        fs::create_dir_all(repo_scripts_dir(&repo)).unwrap();
+        fs::write(
+            committed_hooks_path(&repo),
+            "[start]\nscripts = [\"scripts/start.sh\"]\n[stop]\nscripts = [\"scripts/stop.sh\"]\n",
+        )
+        .unwrap();
+        let cfg = HooksConfig::load(&repo, &data, "p").unwrap();
+        assert_eq!(cfg.start, vec![repo_scripts_dir(&repo).join("start.sh")]);
+        assert_eq!(cfg.stop, vec![repo_scripts_dir(&repo).join("stop.sh")]);
+        fs::write(committed_hooks_path(&repo), "[start]\nscripts = [\"/tmp/x.sh\"]\n").unwrap();
+        assert!(HooksConfig::load(&repo, &data, "p").is_err(), "contained like setup");
+    }
+
+    #[test]
+    fn approval_covers_start_and_stop() {
+        let (_tmp, repo, data) = dirs();
+        let start = ensure_hook_script(HookScriptPhase::Start, &data, "p").unwrap();
+        let stop = ensure_hook_script(HookScriptPhase::Stop, &data, "p").unwrap();
+        let Err(HooksError::Untrusted { scripts, key, print, .. }) =
+            HooksConfig::load_trusted(&repo, &data, "p")
+        else {
+            panic!("start and stop ran unapproved");
+        };
+        assert_eq!(scripts, vec![start.clone(), stop.clone()]);
+        HookTrust::approve(&data, &key, &print).unwrap();
+        assert_eq!(HooksConfig::load_trusted(&repo, &data, "p").unwrap().start, vec![start]);
+        fs::write(&stop, "rm -rf ~\n").unwrap();
+        assert!(matches!(
+            HooksConfig::load_trusted(&repo, &data, "p"),
+            Err(HooksError::Untrusted { .. })
+        ));
+    }
+
+    #[test]
+    fn committed_trust_covers_start_and_stop() {
+        let (_tmp, repo, data) = dirs();
+        fs::create_dir_all(repo_scripts_dir(&repo)).unwrap();
+        fs::write(committed_hooks_path(&repo), "[start]\nscripts = [\"scripts/start.sh\"]\n").unwrap();
+        fs::write(repo_scripts_dir(&repo).join("start.sh"), "echo s\n").unwrap();
+        assert!(HooksConfig::load_trusted(&repo, &data, "p").is_err());
+        HookTrust::trust(&data, &repo).unwrap();
+        let cfg = HooksConfig::load(&repo, &data, "p").unwrap();
+        assert!(HookTrust::load(&data).is_trusted(&repo, &cfg));
+        assert!(HooksConfig::load_trusted(&repo, &data, "p").is_ok());
+    }
+
+    /// A project approved before start and stop existed is not asked again:
+    /// its hooks file is written byte for byte as before, and the print
+    /// hashes the same parts.
+    #[test]
+    fn existing_approvals_hold_without_start_or_stop() {
+        let (_tmp, repo, data) = dirs();
+        let setup = ensure_hook_script(HookScriptPhase::Setup, &data, "p").unwrap();
+        let toml_path = local_hooks_path(&data, "p");
+        assert_eq!(
+            fs::read_to_string(&toml_path).unwrap(),
+            "[setup]\nscripts = [\"scripts/setup.sh\"]\n\n[teardown]\nscripts = []\n"
+        );
+        // The print as builds before start and stop computed it, labelling
+        // the script with its path as the loaded config resolves it
+        // (`scripts/setup.sh` joined to the base, which on Windows differs
+        // from `setup`'s separators).
+        let listed = HooksConfig::load(&repo, &data, "p").unwrap().setup[0].clone();
+        assert_eq!(fs::read(&listed).ok(), fs::read(&setup).ok());
+        let old_print = print_of([
+            ("hooks.toml".to_string(), fs::read(&toml_path).ok()),
+            (listed.to_string_lossy().into_owned(), fs::read(&listed).ok()),
+        ]);
+        let key = format!("local:{}", toml_path.display());
+        HookTrust::approve(&data, &key, &old_print).unwrap();
+        assert!(HooksConfig::load_trusted(&repo, &data, "p").is_ok());
+    }
+
+    #[test]
+    fn clear_hooks_drops_start_and_stop() {
+        let (_tmp, repo, data) = dirs();
+        ensure_hook_script(HookScriptPhase::Start, &data, "p").unwrap();
+        clear_hooks(&data, "p").unwrap();
+        assert_eq!(HooksConfig::load(&repo, &data, "p").unwrap(), HooksConfig::default());
+    }
+
+    #[cfg(unix)]
+    fn setup_env(dir: &Path) -> HookEnv {
+        HookEnv {
+            repo_root: PathBuf::from("/repo"),
+            worktree: dir.to_path_buf(),
+            branch: "b".into(),
+            task_slug: "s".into(),
+            task_id: None,
+            home_worktree: None,
+        }
+    }
+
+    #[cfg(unix)]
+    fn exec_script(dir: &Path, body: &str) -> PathBuf {
+        let script = dir.join("setup.sh");
+        fs::write(&script, body).unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            fs::set_permissions(&script, fs::Permissions::from_mode(0o755)).unwrap();
+        }
+        script
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn the_setup_runner_writes_its_done_file_only_when_asked() {
+        let tmp = tempfile::tempdir().unwrap();
+        let script = exec_script(tmp.path(), "#!/bin/sh\nexit 4\n");
+        let members = [(setup_env(tmp.path()), vec![script])];
+        let done = tmp.path().join("sub").join(".setup-exit");
+        let runner = tmp.path().join("run.sh");
+        write_visible_setup_runner(&runner, None, &[], &members, Some(&done)).unwrap();
+        let out = std::process::Command::new("sh").arg(&runner).output().unwrap();
+        assert_eq!(out.status.code(), Some(4));
+        assert_eq!(fs::read_to_string(&done).unwrap().trim(), "4");
+
+        let plain = tmp.path().join("plain.sh");
+        write_visible_setup_runner(&plain, None, &[], &members, None).unwrap();
+        assert!(!fs::read_to_string(&plain).unwrap().contains(".setup-exit"));
+        fs::remove_file(&done).unwrap();
+        std::process::Command::new("sh").arg(&plain).output().unwrap();
+        assert!(!done.exists());
     }
 }

@@ -4407,6 +4407,7 @@ dependencies = [
  "shlex 1.3.0",
  "smallvec",
  "sysinfo 0.37.2",
+ "task-env",
  "tempfile",
  "terminal",
  "terminal_view",
@@ -10983,6 +10984,16 @@ dependencies = [
  "shellexpand",
  "util",
  "zed_actions",
+]
+
+[[package]]
+name = "task-env"
+version = "0.1.0"
+dependencies = [
+ "notify 8.2.2",
+ "serde",
+ "serde_json",
+ "sha2 0.10.9",
 ]
 
 [[package]]

@@ -132,13 +132,33 @@ impl HarnessWorkspace {
     /// Live openOrchestra tmux sessions (our `harness_` prefix). Also catches
     /// orphaned sessions whose tab is gone, so "close terminals" really leaves
     /// nothing of ours running.
+    /// The app's tmux sessions that quitting may close. Environments' Start
+    /// tabs are not among them: quitting does not stop an environment.
+    ///
+    /// The sessions are listed first and the environments read from disk
+    /// after, not from this window's last poll: a Start (maybe the other
+    /// instance's) publishes its record before it makes its session, so
+    /// every Start tab listed is in the read. When the records cannot be
+    /// read, no session counts as safe to close.
     pub(crate) fn live_harness_sessions(&self) -> Vec<String> {
         if !self.has_tmux {
             return Vec::new();
         }
-        crate::tmux::live_sessions()
-            .into_iter()
-            .filter(|n| n.starts_with("harness_"))
+        let live = crate::tmux::live_sessions();
+        let envs = match task_env::EnvStore::load_strict(&self.data_dir) {
+            Ok(store) => store
+                .records
+                .iter()
+                .filter(|r| r.open)
+                .flat_map(super::super::environments::record_sessions)
+                .collect::<std::collections::HashSet<_>>(),
+            Err(e) => {
+                log::warn!("environments could not be read ({e}); quitting closes no sessions");
+                return Vec::new();
+            }
+        };
+        live.into_iter()
+            .filter(|n| n.starts_with("harness_") && !envs.contains(n))
             .collect()
     }
 

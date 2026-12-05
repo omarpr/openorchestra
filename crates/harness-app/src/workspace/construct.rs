@@ -55,6 +55,19 @@ impl HarnessWorkspace {
                 log::info!("migrated {n} legacy task pane keys to per-member keys");
             }
         }
+        // Environments: a Start tab whose session died with tmux (a reboot)
+        // must not come back as a plain shell titled Environment.
+        let envs = super::environments::Envs::new(&data_dir);
+        if has_tmux
+            && !envs.store.records.is_empty()
+            && super::environments::prune_dead_start_tabs(
+                &mut panes_state,
+                &envs.store,
+                crate::tmux::try_live_sessions().as_deref(),
+            )
+        {
+            crate::panes_state::save(&panes_path, &mut panes_state);
+        }
         let manager = Manager::new(registry, git, data_dir.join("worktrees"));
         let data = WorkspaceData::build(
             manager.git(),
@@ -289,6 +302,8 @@ impl HarnessWorkspace {
             archived_projects: None,
             restoring_task: None,
             hook_trust: None,
+            hook_trust_waiting: Vec::new(),
+            envs,
             note: String::new(),
             note_at: None,
             note_failed: false,
@@ -856,6 +871,21 @@ impl HarnessWorkspace {
             })
             .detach();
         }
+
+        // Task environments: states, report files and pending auto-starts.
+        // Cheap when nothing is open (`env_tick` returns at once).
+        cx.spawn_in(window, async move |view, cx| {
+            loop {
+                cx.background_executor().timer(Duration::from_millis(500)).await;
+                if view
+                    .update_in(cx, |ws, window, cx| ws.env_tick(window, cx))
+                    .is_err()
+                {
+                    break;
+                }
+            }
+        })
+        .detach();
 
         // Unstick agent pills. A status file left on waiting/running by a
         // process that died without writing "idle" (killed mid-dialog, crashed)

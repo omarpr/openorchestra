@@ -410,6 +410,7 @@ const TOOLS: &[ToolTab] = &[
     ToolTab::Git,
     ToolTab::Review,
     ToolTab::Ports,
+    ToolTab::Environment,
     // iOS simulators exist only on macOS.
     #[cfg(target_os = "macos")]
     ToolTab::Device,
@@ -424,6 +425,7 @@ impl ToolTab {
             ToolTab::Review => "Review",
             ToolTab::Ports => "Ports",
             ToolTab::Device => "Devices",
+            ToolTab::Environment => "Environment",
         }
     }
 
@@ -434,6 +436,7 @@ impl ToolTab {
             ToolTab::Review => "icons/chat.svg",
             ToolTab::Ports => "icons/server.svg",
             ToolTab::Device => "icons/oo/devices.svg",
+            ToolTab::Environment => "icons/oo/environment.svg",
         }
     }
 
@@ -444,7 +447,18 @@ impl ToolTab {
             ToolTab::Review => "tool-rail-review",
             ToolTab::Ports => "tool-rail-ports",
             ToolTab::Device => "tool-rail-devices",
+            ToolTab::Environment => "tool-rail-environment",
         }
+    }
+}
+
+/// The color of an environment mark (sidebar dot, rail badge).
+pub(crate) fn mark_color(hx: &HarnessTheme, mark: Option<task_env::Mark>) -> gpui::Rgba {
+    match mark {
+        Some(task_env::Mark::Red) => hx.red,
+        Some(task_env::Mark::Amber) => hx.amber,
+        Some(task_env::Mark::Green) => hx.green,
+        None => hx.tx2,
     }
 }
 
@@ -474,6 +488,9 @@ impl HarnessWorkspace {
         // Ports samples only while its panel shows (`ports_task_count`), so
         // its count is there only then.
         let ports = self.ports_task_count();
+        // The selected task's open environments, plus any left running from
+        // removed tasks, so that list is findable from any selection.
+        let (envs, env_mark, env_tip) = self.env_badge();
         let mut rail = div()
             .flex()
             .flex_col()
@@ -491,15 +508,17 @@ impl HarnessWorkspace {
                 ToolTab::Git => (dirty, hx.amber),
                 ToolTab::Review => (comments, hx.accent),
                 ToolTab::Ports => (ports, hx.green),
+                ToolTab::Environment => (envs, mark_color(hx, env_mark)),
                 ToolTab::Files | ToolTab::Device => (0, hx.accent),
             };
+            let tip = if tab == ToolTab::Environment { env_tip.clone() } else { tool_tip(tab, count) };
             let selected = self.prefs.diff_open && self.prefs.tool_tab == tab;
             rail = rail.child(
                 rail_button(
                     hx,
                     tab.rail_id(),
                     tab.icon(),
-                    tool_tip(tab, count).into(),
+                    tip.into(),
                     selected,
                     (count > 0).then_some((count, color)),
                     RailButtonSize::Tool,
@@ -604,6 +623,7 @@ mod tests {
         assert_eq!(tool_tip(ToolTab::Ports, 0), "Ports");
         assert_eq!(tool_tip(ToolTab::Ports, 3), "Ports \u{b7} 3 listening");
         assert_eq!(tool_tip(ToolTab::Device, 0), "Devices");
+        assert_eq!(tool_tip(ToolTab::Environment, 0), "Environment");
     }
     #[test]
     fn the_panel_hosts_the_factory_lists_only_while_it_shows_factories() {

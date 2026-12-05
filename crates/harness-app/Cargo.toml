@@ -106,6 +106,8 @@ tree-sitter-regex = "=0.24.3"
 # Spike 4: the headless worktree manager + registry (git worktree lifecycle,
 # status, merge-base diff). Path dep — light (serde only), no zed cone.
 worktrees = { path = "../worktrees" }
+# Task environments (OO-1): records, states, report file, ports, stop copy.
+task-env = { path = "../task-env" }
 # Live sidebar data: forge poller (PR/CI badges via `gh`). Path dep; degrades
 # gracefully when gh is absent. (The agent pill's status watcher arrives
 # through agent-runtime.)

@@ -702,7 +702,8 @@ impl HarnessWorkspace {
                 self.set_note(format!("created worktree {name}"));
                 self.refresh(window, cx);
                 self.select(Selection::Worktree(id.clone()), window, cx);
-                self.run_visible_setup_hooks(window, cx);
+                // Plain worktrees get no environments.
+                self.run_visible_setup_hooks(false, window, cx);
                 Some(id)
             }
             Err(note) => {
@@ -829,7 +830,9 @@ impl HarnessWorkspace {
                     window,
                     cx,
                 );
-                self.run_visible_setup_hooks(window, cx);
+                // With its projects' Start with the task switches on, its
+                // environments start once setup succeeds.
+                self.run_visible_setup_hooks(true, window, cx);
                 if multi {
                     self.open_start_specialists(task_id.clone(), cx);
                 }
@@ -850,8 +853,27 @@ impl HarnessWorkspace {
     /// Waits for the tmux session (the shell tab is created async by select)
     /// then sends each command so stdout/stderr appear in the terminal. Without
     /// tmux, falls back to a silent runner and surfaces the result in the note.
-    pub(crate) fn run_visible_setup_hooks(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+    ///
+    /// With `autostart` (a task just created or restored), the members whose
+    /// project has Start with the task on start their environments once
+    /// setup exits 0 (`task_env::autostart_decision`).
+    pub(crate) fn run_visible_setup_hooks(
+        &mut self,
+        autostart: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         let Some(r) = self.resolve() else { return };
+        let auto: Vec<String> = match (&r.task_id, autostart) {
+            (Some(tid), true) => self
+                .task_store
+                .get(tid)
+                .cloned()
+                .map(|t| self.env_autostart_members(&t))
+                .unwrap_or_default(),
+            _ => Vec::new(),
+        };
+        let mut auto_task = r.task_id.clone().filter(|_| !auto.is_empty());
         let mut untrusted: Vec<super::HookApproval> = Vec::new();
         // The task's folder (its setup script's cwd) and own hooks, the
         // runner file, and each worktree's repo with its hook env.
@@ -933,6 +955,9 @@ impl HarnessWorkspace {
         };
 
         let mut members: Vec<(HookEnv, Vec<PathBuf>)> = Vec::new();
+        // A member whose hooks did not load: the task's setup is not known
+        // whole, so no environment starts with it.
+        let mut config_failed = false;
         for (repo, env) in &targets {
             match HooksConfig::load_trusted(&env.repo_root, &self.data_dir, repo) {
                 Ok(hooks) => {
@@ -941,6 +966,14 @@ impl HarnessWorkspace {
                     }
                 }
                 Err(worktrees::HooksError::Untrusted { repo_root, scripts, key, print }) => {
+                    // Only start or stop scripts and none starting with the
+                    // task: nothing runs now or at archive, and Start asks
+                    // for itself.
+                    let no_setup = HooksConfig::load(&env.repo_root, &self.data_dir, repo)
+                        .is_ok_and(|c| c.setup.is_empty() && c.teardown.is_empty());
+                    if no_setup && !auto.contains(repo) {
+                        continue;
+                    }
                     untrusted.push(super::HookApproval {
                         name: repo.clone(),
                         root: repo_root,
@@ -950,22 +983,36 @@ impl HarnessWorkspace {
                     });
                 }
                 Err(e) => {
+                    config_failed = true;
                     self.set_error_note(format!("hooks load {repo}: {e}"));
                     cx.notify();
                 }
             }
         }
+        if config_failed && let Some(tid) = auto_task.take() {
+            self.env_autostart(&tid, auto.clone(), task_env::SetupOutcome::ConfigError, None, window, cx);
+        }
         // No hook runs unapproved (a repo's committed ones, its local
         // override, the task's own scripts): hold everything until the user
         // has seen what they are (`render_hook_trust`).
         if !untrusted.is_empty() {
-            self.hook_trust = Some(super::HookTrustPrompt { repos: untrusted });
+            let setup = super::HookTrustPrompt {
+                repos: untrusted,
+                then: super::AfterTrust::Setup {
+                    autostart,
+                    starts: auto_task.is_some(),
+                },
+            };
+            super::environments::ask_for_setup(&mut self.hook_trust, &mut self.hook_trust_waiting, setup);
             self.set_note("setup is waiting for you to approve the project's hooks".into());
             cx.notify();
             return;
         }
         let has_task_setup = task_hooks.setup.is_some();
         if !has_task_setup && members.is_empty() {
+            if let Some(tid) = &auto_task {
+                self.env_autostart(tid, auto, task_env::SetupOutcome::NoSetup, None, window, cx);
+            }
             return;
         }
         // Prefer a plain shell tab so setup output isn't mixed into an agent.
@@ -1034,21 +1081,45 @@ impl HarnessWorkspace {
                 if failed { errors.join("; ") } else { "setup finished".into() },
                 failed,
             );
+            // Environments need tmux: the switch starts nothing here.
+            if let Some(tid) = &auto_task {
+                let setup = task_env::SetupOutcome::Exited(i32::from(failed));
+                self.env_autostart(tid, auto, setup, None, window, cx);
+            }
             cx.notify();
             return;
         }
 
+        // Setup's exit status, for the environments waiting on it.
+        let mut done_file = auto_task.as_ref().and(task_dir.as_ref()).map(|d| d.join(".setup-exit"));
+        // A status left by an earlier setup must never end this one's wait:
+        // one that cannot be cleared starts nothing with the task.
+        if let Some(done) = &done_file
+            && let Err(e) = std::fs::remove_file(done)
+            && e.kind() != std::io::ErrorKind::NotFound
+        {
+            self.set_error_note(format!(
+                "environments not started with the task: the last setup status could not be cleared ({e})"
+            ));
+            auto_task = None;
+            done_file = None;
+        }
         if let Err(e) = write_visible_setup_runner(
             &runner_path,
             task_hooks.setup.as_deref(),
             &member_paths,
             &members,
+            done_file.as_deref(),
         ) {
             self.set_error_note(format!("write setup runner: {e}"));
             cx.notify();
             return;
         }
         let invoke = visible_setup_shell_line(&runner_path);
+        if let (Some(tid), Some(done)) = (&auto_task, done_file) {
+            self.env_autostart(tid, auto, task_env::SetupOutcome::Running, Some(done), window, cx);
+        }
+        let typed_task = auto_task.clone();
 
         let session = crate::tmux::session_name(&pane_key, tab);
         self.set_note("running setup… (see shell)".into());
@@ -1065,6 +1136,9 @@ impl HarnessWorkspace {
                     ws.set_note("setup finished (see shell)".into());
                 } else {
                     ws.set_error_note("setup didn't start: couldn't type into its shell tab".into());
+                    if let Some(tid) = &typed_task {
+                        ws.env_drop_pending(tid);
+                    }
                 }
                 cx.notify();
             });
@@ -1189,7 +1263,7 @@ impl HarnessWorkspace {
         self.archived_tasks = None;
         self.refresh(window, cx);
         self.select(Selection::Worktree(id), window, cx);
-        self.run_visible_setup_hooks(window, cx);
+        self.run_visible_setup_hooks(false, window, cx);
     }
 
     fn finish_restore(
@@ -1244,7 +1318,8 @@ impl HarnessWorkspace {
             window,
             cx,
         );
-        self.run_visible_setup_hooks(window, cx);
+        // Restored, it starts its environments as a new task does.
+        self.run_visible_setup_hooks(true, window, cx);
         // Its factory runs were kept as history; the board shows them live.
         self.reload_factory_board(cx);
     }

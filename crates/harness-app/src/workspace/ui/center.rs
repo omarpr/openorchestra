@@ -343,7 +343,8 @@ impl HarnessWorkspace {
     }
 
     /// Chrome above the editor when editing a project hook script: pick
-    /// Setup vs Teardown without exposing TOML.
+    /// Setup, Teardown, Start or Stop without exposing TOML. On Start, the
+    /// project's Start with the task switch.
     fn render_hooks_bar(&self, hx: &HarnessTheme, cx: &mut Context<Self>) -> impl IntoElement {
         let Some(edit) = self.hooks_edit.clone() else {
             return div();
@@ -388,7 +389,7 @@ impl HarnessWorkspace {
                     .text_xs()
                     .font_family(hx.font_mono)
                     .text_color(hx.tx2)
-                    .child(format!("{repo} setup scripts")),
+                    .child(format!("{repo} scripts")),
             )
             .child(div().flex_1())
             .child(chip(
@@ -405,6 +406,48 @@ impl HarnessWorkspace {
                 repo.clone(),
                 HookScriptPhase::Teardown,
             ))
+            .child(chip(
+                "hooks-start",
+                "Start",
+                phase == HookScriptPhase::Start,
+                repo.clone(),
+                HookScriptPhase::Start,
+            ))
+            .child(chip(
+                "hooks-stop",
+                "Stop",
+                phase == HookScriptPhase::Stop,
+                repo.clone(),
+                HookScriptPhase::Stop,
+            ))
+            .when(phase == HookScriptPhase::Start, |d| {
+                let on = self.envs.settings.start_with_task(&repo);
+                let toggle_repo = repo.clone();
+                d.child(
+                    div()
+                        .id("hooks-start-with-task")
+                        .flex()
+                        .items_center()
+                        .gap_1()
+                        .px_1p5()
+                        .py_0p5()
+                        .rounded_md()
+                        .text_xs()
+                        .text_color(if on { hx.tx0 } else { hx.tx2 })
+                        .bg(if on { hx.surface } else { hx.bg1 })
+                        .border_1()
+                        .border_color(if on { hx.green } else { hx.border })
+                        .cursor_pointer()
+                        .hover(|d| d.bg(hx.surface_hover))
+                        .tooltip(tip(
+                            "Start this project's environment when a task is created or restored, once its setup succeeds",
+                        ))
+                        .child(if on { "\u{2713} Start with the task" } else { "Start with the task" })
+                        .on_click(cx.listener(move |ws, _, _, cx| {
+                            ws.env_toggle_start_with_task(&toggle_repo, cx);
+                        })),
+                )
+            })
             .child(
                 div()
                     .id("hooks-clear")
@@ -416,7 +459,7 @@ impl HarnessWorkspace {
                     .border_1()
                     .border_color(hx.border)
                     .cursor_pointer()
-                    .tooltip(tip("Remove this project's setup and teardown scripts"))
+                    .tooltip(tip("Remove this project's scripts"))
                     .hover(|h| h.bg(hx.surface_hover))
                     .child("Clear")
                     .on_click(cx.listener(move |ws, _, _, cx| {

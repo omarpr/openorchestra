@@ -403,6 +403,7 @@ mod tests {
             exchanges: Vec::new(),
             review_answers: Vec::new(),
             verified_change: None,
+            switch: None,
         }
     }
 
