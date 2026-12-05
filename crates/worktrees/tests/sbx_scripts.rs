@@ -373,18 +373,28 @@ fn stop_never_reports_gone_when_the_state_cannot_be_read() {
     assert!(!env.report().contains("gone=1"), "{}", env.report());
 }
 
+impl Env {
+    /// What start records before it stores or creates anything.
+    fn started_once(&self) {
+        fs::write(self.state.join("sbx-mode"), "cloud\n").unwrap();
+    }
+}
+
 #[test]
 fn stop_with_no_id_and_no_sandbox_of_that_name_is_gone() {
     let env = env(&[]);
+    env.started_once();
     let (code, out) = env.run(&env.stop, &[]);
     assert_eq!(code, 0, "{out}");
     assert_eq!(env.report(), "gone=1\n");
+    assert!(env.stub_file("calls").contains("ls --json"), "looked by name");
     assert!(!env.stub_file("calls").contains(" rm "), "nothing to remove");
 }
 
 #[test]
 fn stop_with_no_id_finds_the_sandbox_by_name() {
     let env = env(&[]);
+    env.started_once();
     env.set("ls.json", r#"[{"id":"sbx_orphan1","name":"oo-t-web","status":"running"}]"#);
     let (code, out) = env.run(&env.stop, &[]);
     assert_eq!(code, 0, "{out}");
@@ -395,23 +405,49 @@ fn stop_with_no_id_finds_the_sandbox_by_name() {
 #[test]
 fn stop_with_no_id_and_a_failing_list_exits_without_gone() {
     let env = env(&[]);
+    env.started_once();
     env.set("ls.fail", "");
     let (code, out) = env.run(&env.stop, &[]);
     assert_ne!(code, 0, "{out}");
     assert!(!env.report().contains("gone=1"));
 }
 
+// Start failed before it made anything (sbx missing or signed out): Stop
+// must not leave the environment Left running for a sandbox never made.
 #[test]
-fn stop_removes_each_secret_scoped_to_the_sandbox_and_a_failure_does_not_hold_back_gone() {
+fn stop_after_a_start_that_made_nothing_is_gone_without_sbx() {
     let env = env(&[]);
+    fs::remove_file(env.stub.join("bin/sbx")).unwrap();
+    let (code, out) = env.run(&env.stop, &[]);
+    assert_eq!(code, 0, "{out}");
+    assert_eq!(env.report(), "gone=1\n");
+    assert!(out.contains("nothing to remove"), "{out}");
+}
+
+#[test]
+fn stop_after_a_start_that_made_nothing_is_gone_when_signed_out() {
+    let env = env(&[]);
+    env.set("ls.fail", "");
+    let (code, out) = env.run(&env.stop, &[]);
+    assert_eq!(code, 0, "{out}");
+    assert_eq!(env.report(), "gone=1\n");
+    assert_eq!(env.stub_file("calls"), "", "sbx is not called");
+}
+
+fn stop_with_secrets(env: &Env) {
     fs::write(&env.report, "id=sbx_test123\n").unwrap();
-    fs::write(env.state.join("sbx-mode"), "cloud\n").unwrap();
+    env.started_once();
     fs::write(
         env.state.join("sbx-secrets"),
         "oo-t-web-cf-api-token api.cloudflare.com sbx-oo-aa\noo-t-web-gh-token api.github.com sbx-oo-bb\n",
     )
     .unwrap();
-    env.set("secret-rm.fail", "");
+}
+
+#[test]
+fn stop_removes_each_secret_scoped_to_the_sandbox_once_it_is_gone() {
+    let env = env(&[]);
+    stop_with_secrets(&env);
     let (code, out) = env.run(&env.stop, &[]);
     assert_eq!(code, 0, "{out}");
     assert!(env.report().ends_with("gone=1\n"));
@@ -424,7 +460,38 @@ fn stop_removes_each_secret_scoped_to_the_sandbox_and_a_failure_does_not_hold_ba
             "--no-input --cloud secret rm --sandbox oo-t-web oo-t-web-gh-token -f"
         ]
     );
+    let rm = calls.find("rm --force sbx_test123").expect("rm");
+    assert!(rm < calls.find("secret rm").unwrap(), "{calls}");
+    assert!(!env.state.join("sbx-secrets").exists(), "record goes once all are removed");
+}
+
+#[test]
+fn a_secret_stop_cannot_remove_is_retried_and_stays_on_record_without_holding_back_gone() {
+    let env = env(&[]);
+    stop_with_secrets(&env);
+    env.set("secret-rm.fail", "");
+    let (code, out) = env.run(&env.stop, &[("OO_SBX_STOP_BUDGET", "30")]);
+    assert_eq!(code, 0, "{out}");
+    assert!(env.report().ends_with("gone=1\n"));
+    let calls = env.stub_file("calls");
+    assert_eq!(calls.matches("secret rm --sandbox oo-t-web oo-t-web-cf-api-token -f").count(), 3, "{calls}");
+    assert_eq!(calls.matches("secret rm --sandbox oo-t-web oo-t-web-gh-token -f").count(), 3, "{calls}");
     assert!(out.contains("could not remove secret"), "{out}");
+    assert_eq!(
+        fs::read_to_string(env.state.join("sbx-secrets")).unwrap(),
+        "oo-t-web-cf-api-token api.cloudflare.com sbx-oo-aa\noo-t-web-gh-token api.github.com sbx-oo-bb\n"
+    );
+}
+
+#[test]
+fn stop_keeps_the_secrets_while_the_sandbox_is_still_there() {
+    let env = env(&[]);
+    stop_with_secrets(&env);
+    env.set("rm.keeps", "");
+    let (code, out) = env.run(&env.stop, &[("OO_SBX_STOP_BUDGET", "2")]);
+    assert_ne!(code, 0, "{out}");
+    assert!(!env.stub_file("calls").contains("secret rm"), "{}", env.stub_file("calls"));
+    assert!(env.state.join("sbx-secrets").is_file());
 }
 
 // ---- start: checks before anything is created ------------------------------
@@ -699,6 +766,31 @@ fn a_sync_also_path_listed_last_among_ignored_files_still_syncs() {
     assert!(first, "{}", env.output());
     assert!(synced, "{}", env.output());
     assert!(!ws("ignored.txt").exists(), "an ignored file stays on the Mac");
+}
+
+// After a branch switch, say, a synced folder can become a file of the same
+// name: the sandbox's folder must give way, not fail every sync.
+#[test]
+fn a_synced_folder_that_becomes_a_file_is_replaced_in_the_sandbox() {
+    if real_rsync().is_none() {
+        eprintln!("no rsync here; skipped");
+        return;
+    }
+    let env = env(&[]);
+    fs::create_dir_all(env.wt.join("thing")).unwrap();
+    fs::write(env.wt.join("thing/inner.txt"), "in\n").unwrap();
+    let mut child = env.spawn_start(&[]);
+    running(&env, &mut child);
+    let ws = |p: &str| env.remote(&format!("workspace/{p}"));
+    let first = ws("thing/inner.txt").is_file();
+    std::thread::sleep(Duration::from_millis(1100));
+    fs::remove_dir_all(env.wt.join("thing")).unwrap();
+    fs::write(env.wt.join("thing"), "now a file\n").unwrap();
+    let synced = wait_for(10, || fs::read_to_string(ws("thing")).ok().as_deref() == Some("now a file\n"));
+    end(&env, &mut child);
+    assert!(first, "{}", env.output());
+    assert!(synced, "{}\nreport:\n{}", env.output(), env.report());
+    assert!(!env.report().contains("stale=1"), "{}", env.report());
 }
 
 #[test]

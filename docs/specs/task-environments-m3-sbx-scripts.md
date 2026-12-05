@@ -204,7 +204,8 @@ value into the named header of outbound requests to that exact host. Example:
   what the sandbox makes itself (`node_modules`, `dist/`) survives a sync
   even when the Mac has no such folder (finding 8).
 - **When**: a poll every 2 s looks for files changed since the last sync
-  started. On a change, `rsync -a` runs over the SSH connection, then one
+  started. On a change, `rsync -a --force` runs over the SSH connection (`--force`
+  so a file can replace a folder of the same name), then one
   `rm` in the sandbox for files that left the list (a few seconds). An edit made while a sync runs is picked up by the next poll.
 - **Stale**: when a change has waited more than 5 s without a successful sync
   (sync failed, hangs on the gateway, or SSH is reconnecting), append
@@ -257,21 +258,26 @@ the note. If the sandbox idles out while the script cannot reach it, the next
 ### Stop
 
 1. Read the mode from `$HARNESS_ENV_DIR/sbx-mode` (absent: cloud) and the ID
-   from the last `id=` line of `$HARNESS_ENV_FILE`. With no ID, look up
+   from the last `id=` line of `$HARNESS_ENV_FILE`. With no ID and no
+   `sbx-mode`, start ended before it stored or created anything (sbx missing
+   or signed out, say): print that, append `gone=1` and exit 0 without
+   calling `sbx`. With no ID, look up
    `$HARNESS_ENV_NAME` in `sbx --cloud ls --json`. If the lookup succeeds and
    finds nothing, nothing was created: append `gone=1` and exit 0. If the
    lookup fails, exit 1 without `gone=1`.
 2. Run `sbx --no-input --cloud rm --force <id>` (`--force` because the start
    script's SSH connection may be open). A "not found" counts as success.
-   Retry other failures every 5 s. Then, for each line of
-   `$HARNESS_ENV_DIR/sbx-secrets`, remove that secret with
+   Retry other failures every 5 s. Once step 3 finds the sandbox gone, for
+   each line of `$HARNESS_ENV_DIR/sbx-secrets`, remove that secret with
    `sbx --no-input [--cloud] secret rm --sandbox <env-name> <name> -f`
    (`--placeholder <ph>` in place of `<name>` locally), always scoped with
    `--sandbox` (never touching a global secret), and treat "not found" as
    success. Sandbox secrets do not go with the sandbox (finding 5), so this
-   step is required. A secret that cannot be
-   removed within the budget is printed in the Stop tab but does not hold back
-   `gone=1`: it is scoped to a sandbox that no longer exists.
+   step is required. Each is tried 3 times. A secret that still cannot be
+   removed is printed in the Stop tab and stays on record for the next Start
+   or Stop, but does not hold back `gone=1`: it is scoped to a sandbox that no
+   longer exists. The record goes once all are removed. While the sandbox is
+   still there, its secrets stay on record.
 3. Poll `sbx --cloud ttl --json <id>` every 3 s until it says "not found". An
    exit 0 from `rm` does not prove deletion.
 4. Only then append `gone=1` and exit 0.

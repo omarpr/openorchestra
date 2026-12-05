@@ -32,6 +32,16 @@ first_line() {
 	printf '%s' "${line:-$2}"
 }
 
+ID=$(sed -n 's/^id=//p' "$ENV_FILE" 2>/dev/null | tail -n 1 | tr -d '[:space:]')
+# Start records the mode before it stores or creates anything. With neither
+# that nor an id, start ended before it made anything (sbx missing or signed
+# out, say): there is nothing to remove, and sbx is not needed to say so.
+if [ -z "$ID" ] && [ ! -f "$STATE/sbx-mode" ]; then
+	say "start made no sandbox; nothing to remove"
+	report "gone=1"
+	exit 0
+fi
+
 command -v sbx >/dev/null 2>&1 || {
 	say "sbx not found on PATH" >&2
 	exit 1
@@ -90,26 +100,39 @@ id_by_name() {
 			sed -nE "s/.*\"$field\": *\"([^\"]*)\".*/\1/p" | head -n 1
 	fi
 }
-# Removes the secrets start stored, always scoped to this sandbox. One that
-# cannot be removed is printed but does not hold back gone=1: it is scoped
-# to a sandbox that no longer exists.
+# Removes the secrets start stored, always scoped to this sandbox, once the
+# sandbox is gone. Each is tried 3 times. One that still cannot be removed is
+# printed and stays on record for the next Start or Stop, but does not hold
+# back gone=1: it is scoped to a sandbox that no longer exists.
 remove_secrets() {
-	local rec="$STATE/sbx-secrets" sname host ph
+	local rec="$STATE/sbx-secrets" sname host ph try
 	[ -f "$rec" ] || return 0
+	: >"$rec.left"
 	while read -r sname host ph; do
 		[ -n "$sname" ] || continue
 		local scope=("$sname")
 		[ "$MODE" = cloud ] || scope=(--placeholder "$ph")
-		if bounded "${SBX[@]}" secret rm --sandbox "$NAME" "${scope[@]}" -f ||
-			grep -qi "not found" "$ERR"; then
-			say "removed secret $sname ($host)"
-		else
-			say "could not remove secret $sname ($host): $(first_line "$ERR" "no message")" >&2
-		fi
+		for try in 1 2 3; do
+			if bounded "${SBX[@]}" secret rm --sandbox "$NAME" "${scope[@]}" -f ||
+				grep -qi "not found" "$ERR"; then
+				say "removed secret $sname ($host)"
+				break
+			fi
+			if [ $try = 3 ] || [ "$(left)" -le "$try" ]; then
+				say "could not remove secret $sname ($host): $(first_line "$ERR" "no message"). The next Start or Stop tries again." >&2
+				printf '%s %s %s\n' "$sname" "$host" "$ph" >>"$rec.left"
+				break
+			fi
+			sleep "$try"
+		done
 	done <"$rec"
+	if [ -s "$rec.left" ]; then
+		mv -f "$rec.left" "$rec"
+	else
+		rm -f "$rec" "$rec.left"
+	fi
 }
 
-ID=$(sed -n 's/^id=//p' "$ENV_FILE" 2>/dev/null | tail -n 1 | tr -d '[:space:]')
 if [ -z "$ID" ]; then
 	# Start may have been killed between create and reporting the id.
 	if ! bounded "${SBX[@]}" ls --json; then
@@ -138,7 +161,6 @@ while :; do
 	say "rm failed ($why); trying again in ${RETRY}s" >&2
 	sleep "$RETRY"
 done
-remove_secrets
 
 # An exit 0 from rm does not prove the sandbox is gone.
 while :; do
@@ -146,6 +168,7 @@ while :; do
 	case $? in
 	0)
 		say "sandbox $ID is gone"
+		remove_secrets
 		report "gone=1"
 		exit 0
 		;;
