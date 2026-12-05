@@ -4,7 +4,7 @@
 //! or removes it from the list (its files stay on disk).
 
 use super::super::*;
-use super::archived_tasks::row_button;
+use super::archived_tasks::{row_action_id, row_button};
 
 /// The open Archived projects list.
 pub(crate) struct ArchivedProjectsDialog {
@@ -112,7 +112,8 @@ impl HarnessWorkspace {
             };
             list = list.child(div().py_2().text_sm().text_color(hx.tx2).child(empty));
         }
-        for (ix, row) in rows.into_iter().enumerate() {
+        for row in rows {
+            let key = row.root.to_string_lossy().into_owned();
             let restore_root = row.root.clone();
             let remove_root = row.root.clone();
             list = list.child(
@@ -152,13 +153,13 @@ impl HarnessWorkspace {
                             ),
                     )
                     .child(
-                        row_button(hx, ("archived-project-restore", ix).into(), "Restore", true, false)
+                        row_button(hx, row_action_id("archived-project-restore", &key), "Restore", true, false)
                             .on_click(cx.listener(move |ws, _, window, cx| {
                                 ws.restore_repo(restore_root.clone(), window, cx)
                             })),
                     )
                     .child(
-                        row_button(hx, ("archived-project-remove", ix).into(), "Remove…", true, true)
+                        row_button(hx, row_action_id("archived-project-remove", &key), "Remove…", true, true)
                             .tooltip(tip("Remove from this list (files stay on disk)"))
                             .on_click(cx.listener(move |ws, _, _, cx| {
                                 ws.request_removal(Removal::Archived(remove_root.clone()), cx)

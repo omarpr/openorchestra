@@ -168,6 +168,14 @@ fn archived_rows_at(
 }
 
 /// A row's small button; a disabled one neither hovers nor clicks.
+/// A row action's element id, keyed by what the row is (`key`: a task id,
+/// a worktree id or a project's folder), not by its place in the filtered
+/// list. A filter edit while the mouse is down then can't move the release
+/// onto a different row's button.
+pub(super) fn row_action_id(action: &'static str, key: &str) -> ElementId {
+    ElementId::Name(format!("{action}:{key}").into())
+}
+
 pub(super) fn row_button(
     hx: &HarnessTheme,
     id: ElementId,
@@ -344,7 +352,7 @@ impl HarnessWorkspace {
             };
             list = list.child(div().py_2().text_sm().text_color(hx.tx2).child(empty));
         }
-        for (ix, row) in rows.into_iter().enumerate() {
+        for row in rows {
             // A project it needs gone from the sidebar blocks it before git
             // is asked anything.
             let missing = self.restore_missing_project(row.kind, &row.id);
@@ -403,7 +411,7 @@ impl HarnessWorkspace {
                             .when_some(reason, |d, reason| {
                                 let (text, full) = reason;
                                 let line = div()
-                                    .id(("archived-task-block", ix))
+                                    .id(row_action_id("archived-task-block", &row.id))
                                     .text_xs()
                                     .text_color(hx.amber)
                                     .child(text);
@@ -416,7 +424,7 @@ impl HarnessWorkspace {
                     .child(
                         row_button(
                             hx,
-                            ("archived-task-restore", ix).into(),
+                            row_action_id("archived-task-restore", &row.id),
                             if restoring { "Restoring…" } else { "Restore" },
                             can_restore,
                             false,
@@ -433,7 +441,7 @@ impl HarnessWorkspace {
                     .child(
                         row_button(
                             hx,
-                            ("archived-task-delete", ix).into(),
+                            row_action_id("archived-task-delete", &row.id),
                             if deleting { "Deleting…" } else { "Delete…" },
                             can_delete,
                             true,
@@ -481,6 +489,14 @@ impl HarnessWorkspace {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_row_action_is_keyed_by_its_row_not_its_place() {
+        // The same row keeps its id wherever a filter puts it; two rows never share one.
+        assert_eq!(row_action_id("archived-task-restore", "app/spike"), row_action_id("archived-task-restore", "app/spike"));
+        assert_ne!(row_action_id("archived-task-restore", "app/spike"), row_action_id("archived-task-restore", "web/x"));
+        assert_ne!(row_action_id("archived-task-restore", "app/spike"), row_action_id("archived-task-delete", "app/spike"));
+    }
     use worktrees::TaskMember;
 
     fn task(id: &str, repos: &[&str], created: &str, archived_at: Option<&str>) -> Task {
