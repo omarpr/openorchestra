@@ -25,7 +25,7 @@ Unreleased is empty.
 - Archived projects get their own searchable list, like archived tasks and worktrees, where each one can be restored or removed from the list (its files stay on disk). Both lists open from the rail's Archived panel.
 - The Archived tasks & worktrees and Archived projects lists close with **Close** instead of **Cancel**.
 - App text reads more plainly: em-dashes and serial commas are gone from labels, tips, notes, notifications, the phone remote and `oo`. A request typed into an agent's terminal now ends `(reply with: oo reply <id> "<answer>")`.
-- Google Antigravity is called **Antigravity** in the agent menus and Settings. Claude Code now stays first in the agent list out of the box, whatever the other agents are named.
+- Google Antigravity is called **Antigravity** in the agent menus, Settings and the phone remote. Claude Code now stays first in the agent list out of the box, whatever the other agents are named.
 
 ### Security
 
