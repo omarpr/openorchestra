@@ -386,7 +386,7 @@ fn stop_with_no_id_and_no_sandbox_of_that_name_is_gone() {
     env.started_once();
     let (code, out) = env.run(&env.stop, &[]);
     assert_eq!(code, 0, "{out}");
-    assert_eq!(env.report(), "gone=1\n");
+    assert_eq!(env.report(), "id=\ngone=1\n");
     assert!(env.stub_file("calls").contains("ls --json"), "looked by name");
     assert!(!env.stub_file("calls").contains(" rm "), "nothing to remove");
 }
@@ -420,7 +420,7 @@ fn stop_after_a_start_that_made_nothing_is_gone_without_sbx() {
     fs::remove_file(env.stub.join("bin/sbx")).unwrap();
     let (code, out) = env.run(&env.stop, &[]);
     assert_eq!(code, 0, "{out}");
-    assert_eq!(env.report(), "gone=1\n");
+    assert_eq!(env.report(), "id=\ngone=1\n");
     assert!(out.contains("nothing to remove"), "{out}");
 }
 
@@ -430,8 +430,31 @@ fn stop_after_a_start_that_made_nothing_is_gone_when_signed_out() {
     env.set("ls.fail", "");
     let (code, out) = env.run(&env.stop, &[]);
     assert_eq!(code, 0, "{out}");
-    assert_eq!(env.report(), "gone=1\n");
+    assert_eq!(env.report(), "id=\ngone=1\n");
     assert_eq!(env.stub_file("calls"), "", "sbx is not called");
+}
+
+// The app carries the last id= into the next launch and keeps
+// HARNESS_ENV_DIR. After an environment went, a later Start that fails
+// before making anything must still leave Stop nothing to do.
+#[test]
+fn stop_after_a_later_start_that_made_nothing_is_gone() {
+    let env = env(&[]);
+    fs::write(&env.report, "id=sbx_test123\n").unwrap();
+    env.started_once();
+    let (code, out) = env.run(&env.stop, &[]);
+    assert_eq!(code, 0, "{out}");
+    let last_id = env.report().lines().filter_map(|l| l.strip_prefix("id=")).next_back().map(str::to_string);
+    assert_eq!(last_id.as_deref(), Some(""), "the id is cleared: {}", env.report());
+    assert!(!env.state.join("sbx-mode").exists(), "the mode is forgotten");
+    // The next launch: the carried report has no id, and start fails at ls.
+    fs::write(&env.report, "").unwrap();
+    env.set("ls.fail", "");
+    let (code, out) = env.run(&env.start, &[]);
+    assert_eq!(code, 1, "{out}");
+    let (code, out) = env.run(&env.stop, &[]);
+    assert_eq!(code, 0, "{out}");
+    assert!(env.report().ends_with("gone=1\n"), "{}", env.report());
 }
 
 fn stop_with_secrets(env: &Env) {
@@ -606,7 +629,8 @@ fn start_reports_gone_and_exits_0_when_the_sandbox_is_not_found() {
     let code = wait_exit(&mut child, 10);
     end(&env, &mut child);
     assert_eq!(code, Some(0), "{}", env.output());
-    assert!(env.report().ends_with("gone=1\n"), "{}", env.report());
+    assert!(env.report().ends_with("id=\ngone=1\n"), "{}", env.report());
+    assert!(!env.state.join("sbx-mode").exists(), "the mode goes with the sandbox");
     assert!(!env.stub.join("master.pid").exists());
 }
 
@@ -926,6 +950,7 @@ fn a_secret_that_cannot_be_removed_on_expiry_stays_on_record_and_start_says_so()
     );
     let rec = fs::read_to_string(env.state.join("sbx-secrets")).unwrap();
     assert!(rec.starts_with("oo-t-web-cf-api-token api.cloudflare.com sbx-oo-"), "{rec}");
+    assert!(env.state.join("sbx-mode").is_file(), "kept while secrets are on record");
 }
 
 #[test]

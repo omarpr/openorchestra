@@ -467,6 +467,11 @@ on_gone() {
 	say "the sandbox is gone"
 	# Its secrets outlive it in sbx's store; Stop does not run for Ended.
 	drop_secrets
+	# Forget the id (an empty id= clears it, so the next Start does not carry
+	# it) and, unless secrets are still on record, the mode: a later Start
+	# that fails before making anything then leaves stop nothing to do.
+	report "id="
+	[ -f "$STATE/sbx-secrets" ] || rm -f "$STATE/sbx-mode"
 	report "gone=1"
 	exit 0
 }

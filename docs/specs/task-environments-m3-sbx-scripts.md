@@ -218,8 +218,9 @@ While connected, every 30 s the script reads `sbx --cloud ttl --json <id>`
 (this does not move the deadline):
 
 - **`not found`** (the literal "not found" message): the sandbox is gone.
-  Append `gone=1`, close the SSH connection and exit 0. The task shows
-  **Ended**.
+  Remove its secrets, append an empty `id=` and `gone=1` (and remove
+  `sbx-mode` unless a secrets record is left, as Stop step 5 does), close the
+  SSH connection and exit 0. The task shows **Ended**.
 - **Stopped** (`"stopped":true`): something outside stopped it. Do not
   reconnect (that would wake it and its billing). Append `note=sandbox was
   stopped outside openOrchestra; Stop removes it`, close the SSH connection
@@ -267,10 +268,12 @@ the note. If the sandbox idles out while the script cannot reach it, the next
    lookup fails, exit 1 without `gone=1`.
 2. Run `sbx --no-input --cloud rm --force <id>` (`--force` because the start
    script's SSH connection may be open). A "not found" counts as success.
-   Retry other failures every 5 s. Once step 3 finds the sandbox gone, for
-   each line of `$HARNESS_ENV_DIR/sbx-secrets`, remove that secret with
-   `sbx --no-input [--cloud] secret rm --sandbox <env-name> <name> -f`
-   (`--placeholder <ph>` in place of `<name>` locally), always scoped with
+   Retry other failures every 5 s.
+3. Poll `sbx --cloud ttl --json <id>` every 3 s until it says "not found". An
+   exit 0 from `rm` does not prove deletion.
+4. Only then, for each line of `$HARNESS_ENV_DIR/sbx-secrets`, remove that
+   secret with `sbx --no-input [--cloud] secret rm --sandbox <env-name> <name>
+   -f` (`--placeholder <ph>` in place of `<name>` locally), always scoped with
    `--sandbox` (never touching a global secret), and treat "not found" as
    success. Sandbox secrets do not go with the sandbox (finding 5), so this
    step is required. Each is tried 3 times. A secret that still cannot be
@@ -278,10 +281,13 @@ the note. If the sandbox idles out while the script cannot reach it, the next
    or Stop, but does not hold back `gone=1`: it is scoped to a sandbox that no
    longer exists. The record goes once all are removed. While the sandbox is
    still there, its secrets stay on record.
-3. Poll `sbx --cloud ttl --json <id>` every 3 s until it says "not found". An
-   exit 0 from `rm` does not prove deletion.
-4. Only then append `gone=1` and exit 0.
-5. The whole stop has a 100 s budget, under the app's 120 s `STOP_TIMEOUT`
+5. Then append an empty `id=` and `gone=1`, remove `sbx-mode` unless a
+   secrets record is left, and exit 0. The app carries the last `id=` into
+   the next launch and keeps `$HARNESS_ENV_DIR`; the empty `id=` clears the
+   ID, so a later Start that fails before making anything shows Failed (not
+   Left running) and leaves step 1 nothing to do. Every `gone=1` stop reports
+   (step 1 too) works this way.
+6. The whole stop has a 100 s budget, under the app's 120 s `STOP_TIMEOUT`
    (`crates/task-env/src/stop.rs`), and `rm` alone may wait 60 s. When the
    budget runs out with the sandbox still found, or its state unreadable, stop
    prints why and exits 1 without `gone=1`. The environment stays Left running

@@ -24,6 +24,15 @@ NAME=$HARNESS_ENV_NAME
 DEADLINE=$(($(date +%s) + BUDGET))
 
 report() { printf '%s\n' "$1" >>"$ENV_FILE"; }
+# The sandbox is gone: forget its id (an empty id= clears it, so the next
+# Start does not carry it) and, unless secrets are still on record, the
+# mode. A later Start that fails before making anything then leaves stop
+# nothing to do. Then report gone=1.
+gone() {
+	report "id="
+	[ -f "$STATE/sbx-secrets" ] || rm -f "$STATE/sbx-mode"
+	report "gone=1"
+}
 say() { printf 'sbx: %s\n' "$1"; }
 left() { echo $((DEADLINE - $(date +%s))); }
 first_line() {
@@ -38,7 +47,7 @@ ID=$(sed -n 's/^id=//p' "$ENV_FILE" 2>/dev/null | tail -n 1 | tr -d '[:space:]')
 # out, say): there is nothing to remove, and sbx is not needed to say so.
 if [ -z "$ID" ] && [ ! -f "$STATE/sbx-mode" ]; then
 	say "start made no sandbox; nothing to remove"
-	report "gone=1"
+	gone
 	exit 0
 fi
 
@@ -143,7 +152,7 @@ if [ -z "$ID" ]; then
 	if [ -z "$ID" ]; then
 		say "no sandbox named $NAME; nothing to remove"
 		remove_secrets
-		report "gone=1"
+		gone
 		exit 0
 	fi
 fi
@@ -169,7 +178,7 @@ while :; do
 	0)
 		say "sandbox $ID is gone"
 		remove_secrets
-		report "gone=1"
+		gone
 		exit 0
 		;;
 	1) why="sandbox $ID is still there" ;;
