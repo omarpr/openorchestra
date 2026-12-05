@@ -153,6 +153,15 @@ Details per agent:
       implementer looks for a setting that does (see Approach). If none
       exists, the Settings → Review hint for Antigravity says "Antigravity
       may search the web while it reviews."
+    - **As built (PR 2):** no setting exists, but a project agent's
+      `tools` list is its whole tool set. The overview runs as
+      `--agent openorchestra-review` (only `read_file`), from a temp folder
+      that holds the agent file and is trusted for that launch only. This
+      removes `search_web` (probed on agy 1.5.25), so there is no hint. The
+      temp folder also keeps the saved headless conversation out of a later
+      `agy --continue` in the task folder, which resumes the last
+      conversation in its own folder. No `--add-dir`: an added repo's
+      `.agents/agents` can replace the agent by name.
 11. **"Chat about this"** on an Antigravity overview opens an Antigravity
     tab whose first turn is the report, sent as `-i "<turn>"` with the
     review's model. The task context opener is not sent beside it.
