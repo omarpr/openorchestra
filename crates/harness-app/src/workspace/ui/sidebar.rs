@@ -3,22 +3,16 @@
 
 use super::super::*;
 use crate::workspace::remote::worktree_pane_key;
+use crate::workspace::ui::rail::RailSection;
 
 pub(crate) mod links;
 mod projects;
 
-/// The sidebar's top-level sections, in render order.
-///
-/// They exist as one type so every header goes through
-/// [`HarnessWorkspace::section_header`] — height, separators, disclosure and
-/// collapse state cannot drift apart the way three hand-rolled headers did.
+/// The collapsible sections drawn with [`HarnessWorkspace::section_header`]:
+/// the Ports tool tab's two lists. One type so their headers' height,
+/// separators, disclosure and collapse state cannot drift apart.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub(crate) enum SidebarSection {
-    Stats,
-    Tasks,
-    Projects,
-    /// The Ports tool tab's two lists. Not sidebar sections, but they use the
-    /// same header so collapsing looks and persists the same everywhere.
     PortsTask,
     PortsOther,
 }
@@ -27,9 +21,6 @@ impl SidebarSection {
     /// Also the persistence key in `Prefs::collapsed_sections`.
     pub(crate) fn label(self) -> &'static str {
         match self {
-            Self::Stats => "STATS",
-            Self::Tasks => "TASKS",
-            Self::Projects => "PROJECTS",
             Self::PortsTask => "THIS TASK",
             Self::PortsOther => crate::platform::CURRENT.ports_elsewhere,
         }
@@ -42,35 +33,11 @@ impl SidebarSection {
     }
 }
 
-/// The most of the sidebar's height TASKS takes before scrolling inside
-/// itself, leaving PROJECTS room however many tasks there are.
-const TASKS_MAX_SHARE: f32 = 0.3;
-
-/// The Factories entry's accessible label: its name, how many runs need the
-/// user, and the one-line summary, each only when there is something to say.
-fn factory_entry_label(need_you: usize, line: &str) -> String {
-    match (need_you, line.is_empty()) {
-        (0, true) => "Factories".to_string(),
-        (0, false) => format!("Factories, {line}"),
-        (n, true) => format!("Factories, {n} need you"),
-        (n, false) => format!("Factories, {n} need you, {line}"),
-    }
-}
-
-/// The share of the sidebar TASKS is capped at, or `None` for no cap. With
-/// PROJECTS collapsed there is nothing to leave room for, so TASKS may use
-/// the free space (it still shrinks and scrolls to what is actually left).
-fn tasks_max_share(projects_collapsed: bool) -> Option<f32> {
-    (!projects_collapsed).then_some(TASKS_MAX_SHARE)
-}
-
-/// Every section header is this tall — the value TASKS was missing, which is
-/// why it read as cramped next to STATS and PROJECTS.
+/// Every section header is this tall, and the list panel's header too.
 const SECTION_HEADER_H: f32 = 34.0;
 
 impl HarnessWorkspace {
-    /// A section's trailing `+` button. Stops propagation so adding a task or
-    /// project never also toggles the section it lives in.
+    /// A panel header's `+` button.
     fn section_add_button(
         &self,
         hx: &HarnessTheme,
@@ -106,16 +73,15 @@ impl HarnessWorkspace {
         self.prefs.collapsed_sections.contains(section.label()) != section.collapsed_by_default()
     }
 
-    /// One sidebar section header: disclosure caret, label, optional trailing
+    /// One section header: disclosure caret, label, optional trailing
     /// action. The whole strip is the click target.
     ///
-    /// STATS is the only section without a top border: it sits directly under
-    /// the window chrome, which already draws that edge. Every other section
-    /// carries one so the sidebar reads as stacked bands.
+    /// Every section carries a top border so the sections read as stacked
+    /// bands.
     ///
     /// Only a collapsed header draws a bottom rule. An open section's content
-    /// hangs straight off its header: a rule between them made PROJECTS read
-    /// as an empty band with the projects in some unlabelled section below.
+    /// hangs straight off its header: a rule between them made a section read
+    /// as an empty band with its rows in some unlabelled section below.
     pub(crate) fn section_header(
         &self,
         hx: &HarnessTheme,
@@ -133,7 +99,7 @@ impl HarnessWorkspace {
             .gap_2()
             .h(px(SECTION_HEADER_H))
             .px_3()
-            .when(section != SidebarSection::Stats, |d| d.border_t_1())
+            .border_t_1()
             .when(collapsed, |d| d.border_b_1())
             .border_color(hx.border)
             .cursor_pointer()
@@ -170,10 +136,12 @@ impl HarnessWorkspace {
             .children(action)
     }
 
-    /// The resource band atop the sidebar: openOrchestra's whole CPU/memory
-    /// footprint as two labelled sparklines, with a per-worktree breakdown on
-    /// hover. `base + Σ worktrees` by construction, so the hover rows add up to
-    /// the totals shown here.
+    /// The resource band: openOrchestra's whole CPU/memory footprint as two
+    /// labelled sparklines, with a per-worktree breakdown on hover. `base + Σ
+    /// worktrees` by construction, so the hover rows add up to the totals
+    /// shown here.
+    // used again by the top-bar chip (Task 6)
+    #[allow(dead_code)]
     pub(crate) fn render_resource_band(
         &self,
         hx: &HarnessTheme,
@@ -263,14 +231,12 @@ impl HarnessWorkspace {
             .child(series("MEM", mem_label, mem_hist, hx.green))
     }
 
-    /// While STATS is collapsed, its totals ride on the header line
-    /// ("0.3 cores · 618 MB") so collapsing it hides the sparklines, not the numbers.
-    /// `None` while open (the band below shows them) or before the first sample.
+    /// openOrchestra's CPU and memory totals on one line ("0.3 cores · 618
+    /// MB"). `None` before the first sample.
+    // used again by the top-bar chip (Task 6)
+    #[allow(dead_code)]
     fn stats_summary(&self, hx: &HarnessTheme) -> Option<AnyElement> {
         use crate::resource_monitor::{fmt_cores, fmt_mem};
-        if !self.section_collapsed(SidebarSection::Stats) {
-            return None;
-        }
         let total = self.resource.as_ref()?.total;
         Some(
             div()
@@ -286,7 +252,8 @@ impl HarnessWorkspace {
         )
     }
 
-    /// PROJECTS' trailing `+` — adds a git repository.
+    /// The Projects panel's `+`, adding a git repository, with its sort
+    /// button.
     fn projects_add_button(&self, hx: &HarnessTheme, cx: &mut Context<Self>) -> AnyElement {
         let add = self
             .section_add_button(
@@ -341,7 +308,7 @@ impl HarnessWorkspace {
                     cx.notify();
                 }),
             )
-            // The header strip toggles collapse on click; keep that click here.
+            // Keep the click here rather than on whatever holds the button.
             .on_click(|_, _, cx| cx.stop_propagation());
         div()
             .flex()
@@ -352,177 +319,24 @@ impl HarnessWorkspace {
             .into_any_element()
     }
 
-    /// TASKS' trailing `+` — opens the inline new-task editor, expanding the
-    /// section first so the editor it reveals is actually on screen.
+    /// The Tasks panel's `+`, opening the new-task dialog, with its sort
+    /// button.
     fn tasks_add_button(&self, hx: &HarnessTheme, cx: &mut Context<Self>) -> AnyElement {
         let add = self
             .section_add_button(
                 hx,
                 "task-plus",
                 "New task",
-                |ws, window, cx| {
-                    if ws
-                        .prefs
-                        .collapsed_sections
-                        .remove(SidebarSection::Tasks.label())
-                    {
-                        ws.save_prefs(cx);
-                    }
-                    ws.open_new_task(window, cx);
-                },
+                |ws, window, cx| ws.open_new_task(window, cx),
                 cx,
             )
             .into_any_element();
         self.with_reorder_button(hx, ReorderList::Tasks, self.data.tasks.len(), add, cx)
     }
 
-    /// The sidebar's Factories entry: opens the Factory view, and is drawn
-    /// selected while it is open. An amber "N need you" pill when any run
-    /// waits on you, and a second line such as "1 running · 4 done today".
-    /// The Workflows entry sits directly under it.
-    fn render_factory_entry(&self, hx: &HarnessTheme, cx: &mut Context<Self>) -> impl IntoElement {
-        let selected = self.factory_view.is_some();
-        let (need_you, line) = self.factory_entry_summary();
-        let label = factory_entry_label(need_you, &line);
-        let workflows = self.render_workflows_entry(hx, cx);
-        div().flex_none().border_t_1().border_color(hx.border).py_1().child(
-            div()
-                .id("sidebar-factory")
-                .role(gpui::Role::Button)
-                .aria_label(label)
-                .flex()
-                .flex_col()
-                .gap_0p5()
-                .mx_1()
-                .px_2()
-                .py_1()
-                .rounded_md()
-                // An accent edge marks the open view; the padding gives back
-                // its 2 px so the text does not move.
-                .when(selected, |d| {
-                    d.bg(selected_row_bg(hx))
-                        .border_l_2()
-                        .border_color(hx.accent)
-                        .pl(px(6.0))
-                })
-                .cursor_pointer()
-                .hover({
-                    let bg = row_hover_bg(hx, selected);
-                    move |d| d.bg(bg)
-                })
-                .on_click(
-                    cx.listener(|ws, _, window, cx| ws.open_factory_view(None, false, window, cx)),
-                )
-                .child(
-                    div()
-                        .flex()
-                        .items_center()
-                        .gap_2()
-                        .child(
-                            svg()
-                                .path("icons/oo/factory.svg")
-                                .size(px(14.0))
-                                .flex_none()
-                                .text_color(if selected { hx.accent } else { hx.tx1 }),
-                        )
-                        .child(
-                            div()
-                                .flex_1()
-                                .min_w_0()
-                                .text_sm()
-                                .font_weight(gpui::FontWeight::SEMIBOLD)
-                                .text_color(hx.tx0)
-                                .child("Factories"),
-                        )
-                        .when(need_you > 0, |d| {
-                            d.child(
-                                div()
-                                    .flex_none()
-                                    .flex()
-                                    .items_center()
-                                    .gap_1()
-                                    .px_1p5()
-                                    .py_0p5()
-                                    .rounded_full()
-                                    .bg(tint(hx.amber, 0.16))
-                                    .text_xs()
-                                    .text_color(hx.amber)
-                                    .child(div().size(px(7.0)).rounded_full().bg(hx.amber))
-                                    .child(format!("{need_you} need you")),
-                            )
-                        }),
-                )
-                .when(!line.is_empty(), |d| {
-                    // 14 px icon + the row's gap_2 (8 px): lines up under the text.
-                    d.child(
-                        div()
-                            .pl(px(22.0))
-                            .text_xs()
-                            .text_color(hx.tx2)
-                            .whitespace_nowrap()
-                            .overflow_hidden()
-                            .text_ellipsis()
-                            .child(line),
-                    )
-                }),
-        )
-        .child(workflows)
-    }
-
-    /// The sidebar's Workflows entry, in the Factories entry's row style
-    /// with no count: opens the Workflows page, and is drawn selected while
-    /// it is open.
-    fn render_workflows_entry(&self, hx: &HarnessTheme, cx: &mut Context<Self>) -> AnyElement {
-        let selected = self.workflows_view.is_some();
-        div()
-            .id("sidebar-workflows")
-            .role(gpui::Role::Button)
-            .aria_label("Workflows")
-            .aria_selected(selected)
-            .flex()
-            .items_center()
-            .gap_2()
-            .mx_1()
-            .px_2()
-            .py_1()
-            .rounded_md()
-            // An accent edge marks the open page; the padding gives back its
-            // 2 px so the text does not move.
-            .when(selected, |d| {
-                d.bg(selected_row_bg(hx))
-                    .border_l_2()
-                    .border_color(hx.accent)
-                    .pl(px(6.0))
-            })
-            .cursor_pointer()
-            .hover({
-                let bg = row_hover_bg(hx, selected);
-                move |d| d.bg(bg)
-            })
-            .on_click(cx.listener(|ws, _, window, cx| ws.open_workflows_view(window, cx)))
-            .child(
-                svg()
-                    .path("icons/list_tree.svg")
-                    .size(px(14.0))
-                    .flex_none()
-                    .text_color(if selected { hx.accent } else { hx.tx1 }),
-            )
-            .child(
-                div()
-                    .flex_1()
-                    .min_w_0()
-                    .text_sm()
-                    .font_weight(gpui::FontWeight::SEMIBOLD)
-                    .text_color(hx.tx0)
-                    .child("Workflows"),
-            )
-            .into_any_element()
-    }
-
-    /// The sidebar's foot: **Archived tasks & worktrees (N)** and
-    /// **Archived projects (N)**, one row each in the Workflows entry's row
-    /// style, each opening its list in a dialog. A row whose list is empty
-    /// is left out, and the foot with it when both are.
+    /// The Archived panel's rows: **Archived tasks & worktrees (N)** and
+    /// **Archived projects (N)**, each opening its list in a dialog. A row
+    /// whose list is empty is left out; `None` when both are.
     fn render_archived_entries(
         &self,
         hx: &HarnessTheme,
@@ -538,9 +352,7 @@ impl HarnessWorkspace {
                 .flex_none()
                 .flex()
                 .flex_col()
-                .border_t_1()
-                .border_color(hx.border)
-                .py_1()
+                .pt(px(4.0))
                 .when(tasks > 0, |d| {
                     d.child(archived_entry_row(
                         hx,
@@ -563,12 +375,74 @@ impl HarnessWorkspace {
         )
     }
 
+    /// The list panel's header: the section's `title`, its `actions`, then
+    /// « to fold the panel.
+    pub(crate) fn panel_header(
+        &self,
+        hx: &HarnessTheme,
+        title: &'static str,
+        actions: Vec<AnyElement>,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let fold = div()
+            .id("panel-fold")
+            .role(gpui::Role::Button)
+            .aria_label("Fold the panel")
+            .size(px(20.0))
+            .flex()
+            .flex_none()
+            .items_center()
+            .justify_center()
+            .rounded_md()
+            .text_color(hx.tx1)
+            .cursor_pointer()
+            .tooltip(tip(format!(
+                "Fold the panel ({})",
+                crate::shortcuts::global_label("cmd-b")
+            )))
+            .hover(|d| d.bg(hx.surface).text_color(hx.tx0))
+            .child("«")
+            .on_click(cx.listener(|ws, _, _, cx| {
+                ws.prefs.sidebar_open = false;
+                ws.save_prefs(cx);
+                cx.notify();
+            }));
+        div()
+            .flex()
+            .flex_none()
+            .items_center()
+            .gap_1()
+            .h(px(SECTION_HEADER_H))
+            .px_3()
+            .child(
+                div()
+                    .flex_1()
+                    .min_w_0()
+                    .text_sm()
+                    .font_weight(gpui::FontWeight::SEMIBOLD)
+                    .text_color(hx.tx0)
+                    .truncate()
+                    .child(title),
+            )
+            .children(actions)
+            .child(fold)
+            .into_any_element()
+    }
+
+    /// The list panel beside the left rail: the header of the section the
+    /// rail picked, then that section's list.
     pub(crate) fn render_sidebar(
         &self,
         hx: &HarnessTheme,
         cx: &mut Context<Self>,
     ) -> impl IntoElement {
-        let mut column = div()
+        let section = self.prefs.rail_section;
+        let actions = match section {
+            RailSection::Tasks => vec![self.tasks_add_button(hx, cx)],
+            RailSection::Projects => vec![self.projects_add_button(hx, cx)],
+            RailSection::Factories | RailSection::Archived => Vec::new(),
+        };
+        let column = div()
             .flex()
             .flex_col()
             .flex_none()
@@ -577,146 +451,93 @@ impl HarnessWorkspace {
             .bg(hx.bg1)
             .border_r_1()
             .border_color(hx.border)
-            .overflow_hidden();
-        column = self.with_stats_head(column, hx, cx);
-
-        if self.data.repos.is_empty() {
-            let action = self.projects_add_button(hx, cx);
-            column =
-                column.child(self.section_header(hx, SidebarSection::Projects, Some(action), cx));
-            if !self.section_collapsed(SidebarSection::Projects) {
-                column = column.child(
-                    div()
-                        .flex()
-                        .flex_col()
-                        .items_center()
-                        .gap_2()
-                        .mt(px(40.0))
-                        .px_3()
-                        .child(div().text_sm().text_color(hx.tx1).child("No projects yet"))
-                        .child(
-                            div()
-                                .text_xs()
-                                .text_color(hx.tx2)
-                                .child("Open a git repository to begin."),
-                        ),
-                );
-            }
-            column = column
-                .child(div().flex_1())
-                .children(self.render_archived_entries(hx, cx));
-            return column;
+            .overflow_hidden()
+            .child(self.panel_header(hx, section.title(), actions, cx));
+        match section {
+            RailSection::Tasks => column.child(self.render_tasks_list(hx, cx)),
+            RailSection::Projects => self.with_projects_list(column, hx, cx),
+            RailSection::Factories => column.child(panel_empty_line(
+                hx,
+                "Factory runs and workflows will be listed here.",
+            )),
+            RailSection::Archived => match self.render_archived_entries(hx, cx) {
+                Some(rows) => column.child(rows),
+                None => column.child(panel_empty_line(hx, "Nothing archived.")),
+            },
         }
+    }
 
-        column = column.child(self.render_factory_entry(hx, cx));
-
-        // Every section header stays put; each body scrolls inside its own
-        // section. TASKS takes what it needs up to a share of the sidebar, so
-        // a long task list can't push PROJECTS out of view; PROJECTS takes
-        // the rest, and being `flex_1` even when short keeps the archived
-        // entries at the bottom.
-        let tasks_action = self.tasks_add_button(hx, cx);
-        let projects_collapsed = self.section_collapsed(SidebarSection::Projects);
-        let tasks_share = tasks_max_share(projects_collapsed);
-        let mut tasks_col = div()
-            .flex()
-            .flex_col()
-            // Uncapped, TASKS must be able to shrink below its content so the
-            // PROJECTS header below it is never pushed out of view.
-            .when(tasks_share.is_some(), |d| d.flex_none())
-            .when(tasks_share.is_none(), |d| d.flex_initial().min_h_0())
-            .when_some(tasks_share, |d, share| d.max_h(gpui::relative(share)))
-            .child(self.section_header(hx, SidebarSection::Tasks, Some(tasks_action), cx));
-        if !self.section_collapsed(SidebarSection::Tasks) {
-            // Body gets its own top padding now that the header owns the rule.
-            let mut body = div()
-                .id("tasks-scroll")
-                .flex()
-                .flex_col()
-                .flex_initial()
-                .min_h_0()
-                .overflow_y_scroll()
-                .pt(px(4.0));
-            // Rows keep their height (`flex_none`): as flex items they would
-            // otherwise squash to fit before the body ever scrolled.
-            for task in crate::workspace::sidebar_sort::sorted_by_name(
-                &self.data.tasks,
-                self.prefs.tasks_sort,
-                |t| &t.name,
-            ) {
-                body = body.child(div().flex_none().child(self.render_task_row(hx, task, cx)));
-            }
-            // An open TASKS with nothing in it read as a stray header; one
-            // muted line says what the section is for and how to fill it.
-            if self.data.tasks.is_empty() {
-                body = body.child(
-                    div()
-                        .flex_none()
-                        .px_3()
-                        .pb_2()
-                        .text_xs()
-                        .text_color(hx.tx2)
-                        .child("No tasks. Click + to start one"),
-                );
-            }
-            tasks_col = tasks_col.child(body);
-        }
-
-        let projects_action = self.projects_add_button(hx, cx);
-        let mut projects = div()
+    /// The Tasks panel's list, scrolling inside the panel, or one muted line
+    /// saying how to start a task when there is none.
+    fn render_tasks_list(&self, hx: &HarnessTheme, cx: &mut Context<Self>) -> AnyElement {
+        let mut body = div()
+            .id("tasks-scroll")
             .flex()
             .flex_col()
             .flex_1()
             .min_h_0()
-            // Collapsed, PROJECTS is just its header: keep that much even
-            // when a tall TASKS list wants the whole column.
-            .when(projects_collapsed, |d| d.min_h(px(SECTION_HEADER_H)))
-            .child(self.section_header(hx, SidebarSection::Projects, Some(projects_action), cx));
-        if !projects_collapsed {
-            let mut body = div()
-                .id("projects-scroll")
-                .flex()
-                .flex_col()
-                .flex_1()
-                .min_h_0()
-                .overflow_y_scroll()
-                .pt(px(4.0));
-            for repo in self.repos_shown() {
-                body = body.child(
-                    div()
-                        .flex_none()
-                        .child(self.render_repo_group(hx, repo, cx)),
-                );
-            }
-            projects = projects.child(body);
+            .overflow_y_scroll()
+            .pt(px(4.0));
+        // Rows keep their height (`flex_none`): as flex items they would
+        // otherwise squash to fit before the body ever scrolled.
+        for task in crate::workspace::sidebar_sort::sorted_by_name(
+            &self.data.tasks,
+            self.prefs.tasks_sort,
+            |t| &t.name,
+        ) {
+            body = body.child(div().flex_none().child(self.render_task_row(hx, task, cx)));
         }
-
-        column = column
-            .child(tasks_col)
-            .child(projects)
-            .children(self.render_legacy_hooks_notice(hx, cx))
-            .children(self.render_archived_entries(hx, cx));
-        column
+        if self.data.tasks.is_empty() {
+            body = body.child(panel_empty_line(hx, "No tasks. Click + to start one"));
+        }
+        body.into_any_element()
     }
 
-    /// STATS opens the column, above Factories: its header and, while open,
-    /// the resource band.
-    fn with_stats_head(
+    /// The Projects panel's repo groups, scrolling inside the panel, with
+    /// the legacy hooks notice at its foot; with no projects, what to do
+    /// first.
+    fn with_projects_list(
         &self,
-        mut column: gpui::Div,
+        column: gpui::Div,
         hx: &HarnessTheme,
         cx: &mut Context<Self>,
     ) -> gpui::Div {
-        column = column.child(self.section_header(
-            hx,
-            SidebarSection::Stats,
-            self.stats_summary(hx),
-            cx,
-        ));
-        if !self.section_collapsed(SidebarSection::Stats) {
-            column = column.child(self.render_resource_band(hx, cx));
+        if self.data.repos.is_empty() {
+            return column.child(
+                div()
+                    .flex()
+                    .flex_col()
+                    .items_center()
+                    .gap_2()
+                    .mt(px(40.0))
+                    .px_3()
+                    .child(div().text_sm().text_color(hx.tx1).child("No projects yet"))
+                    .child(
+                        div()
+                            .text_xs()
+                            .text_color(hx.tx2)
+                            .child("Open a git repository to begin."),
+                    ),
+            );
+        }
+        let mut body = div()
+            .id("projects-scroll")
+            .flex()
+            .flex_col()
+            .flex_1()
+            .min_h_0()
+            .overflow_y_scroll()
+            .pt(px(4.0));
+        for repo in self.repos_shown() {
+            body = body.child(
+                div()
+                    .flex_none()
+                    .child(self.render_repo_group(hx, repo, cx)),
+            );
         }
         column
+            .child(body)
+            .children(self.render_legacy_hooks_notice(hx, cx))
     }
 
     /// The small accent dot on a sidebar row whose worktree (pane `key`) has
@@ -1633,6 +1454,17 @@ impl HarnessWorkspace {
     }
 }
 
+/// A list panel's one muted line, when its list is empty.
+fn panel_empty_line(hx: &HarnessTheme, text: &'static str) -> impl IntoElement {
+    div()
+        .flex_none()
+        .px_3()
+        .py_2()
+        .text_xs()
+        .text_color(hx.tx2)
+        .child(text)
+}
+
 /// The sidebar entry that opens the archived tasks and plain worktrees,
 /// named so it can't be mistaken for the archived projects' entry.
 fn archived_entry_label(n: usize) -> String {
@@ -2176,17 +2008,6 @@ mod tests {
     use super::*;
 
     #[test]
-    fn factory_entry_label_names_the_entry_in_the_plural() {
-        assert_eq!(factory_entry_label(0, ""), "Factories");
-        assert_eq!(factory_entry_label(0, "1 running"), "Factories, 1 running");
-        assert_eq!(factory_entry_label(2, ""), "Factories, 2 need you");
-        assert_eq!(
-            factory_entry_label(1, "1 running"),
-            "Factories, 1 need you, 1 running"
-        );
-    }
-
-    #[test]
     fn avatar_initials_are_two_characters_in_upper_case() {
         assert_eq!(avatar_initials(" pos "), Some("PO".into()));
         assert_eq!(avatar_initials("a b"), Some("AB".into()));
@@ -2209,11 +2030,6 @@ mod tests {
         assert!(!branch_repeats_name("omar/other-work", "POS-3797"));
     }
 
-    #[test]
-    fn tasks_cap_only_applies_while_projects_is_open() {
-        assert_eq!(tasks_max_share(false), Some(TASKS_MAX_SHARE));
-        assert_eq!(tasks_max_share(true), None);
-    }
     use crate::data::{TaskMemberView, TaskView};
     use std::path::PathBuf;
 

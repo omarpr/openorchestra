@@ -291,13 +291,14 @@ impl HarnessWorkspace {
     }
 
     /// The width the tools panel is drawn at. Maximized it is whatever the
-    /// sidebar leaves; derived from the viewport rather than measured, the same
-    /// way `use_two_pane` decides from widths it already owns.
+    /// left rail and the sidebar leave; derived from the viewport rather than
+    /// measured, the same way `use_two_pane` decides from widths it already
+    /// owns.
     pub(crate) fn tools_panel_width(&self, window: &Window) -> f32 {
         if !self.tools_maximized {
             return self.prefs.diff_width;
         }
-        let viewport = f32::from(window.viewport_size().width);
+        let viewport = f32::from(window.viewport_size().width) - super::rail::LEFT_RAIL_W;
         let sidebar = if self.prefs.sidebar_open {
             self.prefs.sidebar_width + SPLITTER_W
         } else {

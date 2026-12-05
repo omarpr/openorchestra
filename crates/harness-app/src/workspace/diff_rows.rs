@@ -332,11 +332,12 @@ pub(crate) const MIN_CENTER_W: f32 = 240.0;
 /// The widest the diff dock may be dragged in a window this wide.
 ///
 /// The dock is right-anchored, so dragging left widens it: without this the
-/// drag runs until the center pane is gone. Floors at the dock's own minimum so
-/// a very narrow window still yields a draggable (if cramped) dock rather than
-/// an inverted range.
+/// drag runs until the center pane is gone. The left rail is always there and
+/// the sidebar while open. Floors at the dock's own minimum so a very narrow
+/// window still yields a draggable (if cramped) dock rather than an inverted
+/// range.
 pub(crate) fn max_diff_width(viewport_w: f32, sidebar_w: f32, sidebar_open: bool) -> f32 {
-    let taken = if sidebar_open { sidebar_w } else { 0.0 };
+    let taken = super::ui::rail::LEFT_RAIL_W + if sidebar_open { sidebar_w } else { 0.0 };
     (viewport_w - taken - MIN_CENTER_W).max(220.0)
 }
 
@@ -894,6 +895,7 @@ diff --git a/b.rs b/b.rs\nindex 3..4 100644\n--- a/b.rs\n+++ b/b.rs\n@@ -1 +1 @@
 
     #[test]
     fn the_diff_dock_is_capped_by_the_window_not_by_a_constant() {
+        use crate::workspace::ui::rail::LEFT_RAIL_W;
         // The point of issue #8: on a large display the dock must be
         // draggable far past the old 800 px cap.
         let wide = max_diff_width(3840.0, 280.0, true);
@@ -901,16 +903,21 @@ diff --git a/b.rs b/b.rs\nindex 3..4 100644\n--- a/b.rs\n+++ b/b.rs\n@@ -1 +1 @@
             wide > 800.0,
             "a 4K window must allow a dock wider than 800px"
         );
-        assert_eq!(wide, 3840.0 - 280.0 - MIN_CENTER_W);
+        assert_eq!(wide, 3840.0 - LEFT_RAIL_W - 280.0 - MIN_CENTER_W);
 
         // ...but never so wide that the center pane disappears.
         assert_eq!(
             max_diff_width(1440.0, 280.0, true),
-            1440.0 - 280.0 - MIN_CENTER_W
+            1440.0 - LEFT_RAIL_W - 280.0 - MIN_CENTER_W
         );
 
         // A closed sidebar gives its width back to the dock.
         assert!(max_diff_width(1440.0, 280.0, false) > max_diff_width(1440.0, 280.0, true));
+        // The left rail does not: it is there with the sidebar folded too.
+        assert_eq!(
+            max_diff_width(1440.0, 280.0, false),
+            1440.0 - LEFT_RAIL_W - MIN_CENTER_W
+        );
 
         // A window too small to satisfy everyone still yields a usable range
         // rather than an inverted one.

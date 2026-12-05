@@ -1,6 +1,13 @@
-//! The left icon rail's sections and the click rules for both rails.
+//! The left icon rail: its sections, its view and the click rules for both
+//! rails.
 
+use super::super::*;
 use crate::workspace::ToolTab;
+use gpui::{Div, SharedString, Stateful};
+
+/// The left rail's width. Anything that works out the main area's width
+/// from the window's takes this off too: the rail is always there.
+pub(crate) const LEFT_RAIL_W: f32 = 56.0;
 
 /// Which list the left rail's panel shows. Persisted as `rail_section` in
 /// `prefs.json`.
@@ -15,8 +22,6 @@ pub(crate) enum RailSection {
 }
 
 impl RailSection {
-    // Task 2 (the rail view) uses the title.
-    #[allow(dead_code)]
     pub(crate) fn title(self) -> &'static str {
         match self {
             RailSection::Tasks => "Tasks",
@@ -41,13 +46,142 @@ impl RailSection {
 /// What a click on a rail icon does: the same section while its panel is open
 /// folds the panel; anything else shows the clicked section with the panel
 /// open. Returns the new section and whether the panel is open.
-// Task 2 (the rail view) calls this.
-#[allow(dead_code)]
 pub(crate) fn rail_click(current: RailSection, open: bool, clicked: RailSection) -> (RailSection, bool) {
     if open && current == clicked {
         (current, false)
     } else {
         (clicked, true)
+    }
+}
+
+/// A rail button's size: the left rail's sections, or the tools rail's
+/// tools.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum RailButtonSize {
+    /// 40 px with a 20 px icon.
+    Section,
+    /// 36 px with an 18 px icon.
+    // Task 5 (the tools rail) uses it.
+    #[allow(dead_code)]
+    Tool,
+}
+
+/// One rail icon: `label` is its tooltip and accessible name. Selected, it
+/// takes the selected row's wash and an accent icon. `badge` is a count in
+/// its colour on the icon's top right corner. The caller adds the click.
+pub(crate) fn rail_button(
+    hx: &HarnessTheme,
+    id: &'static str,
+    icon: &'static str,
+    label: SharedString,
+    selected: bool,
+    badge: Option<(usize, Rgba)>,
+    size: RailButtonSize,
+) -> Stateful<Div> {
+    let (button, glyph) = match size {
+        RailButtonSize::Section => (40.0, 20.0),
+        RailButtonSize::Tool => (36.0, 18.0),
+    };
+    let hover_bg = row_hover_bg(hx, selected);
+    div()
+        .id(id)
+        .role(gpui::Role::Button)
+        .aria_label(label.clone())
+        .aria_selected(selected)
+        .relative()
+        .flex()
+        .flex_none()
+        .items_center()
+        .justify_center()
+        .size(px(button))
+        .rounded_md()
+        .when(selected, |d| d.bg(selected_row_bg(hx)))
+        .cursor_pointer()
+        .hover(move |d| d.bg(hover_bg))
+        .tooltip(tip(label))
+        .child(
+            svg()
+                .path(icon)
+                .size(px(glyph))
+                .flex_none()
+                .text_color(if selected { hx.accent } else { hx.tx1 }),
+        )
+        .children(badge.map(|(count, color)| {
+            div()
+                .absolute()
+                .top(px(2.0))
+                .right(px(2.0))
+                .min_w(px(16.0))
+                .h(px(16.0))
+                .px_1()
+                .flex()
+                .items_center()
+                .justify_center()
+                .rounded_full()
+                .bg(color)
+                .text_size(px(10.0))
+                .font_weight(gpui::FontWeight::SEMIBOLD)
+                .text_color(hx.bg0)
+                .child(if count > 99 { "99+".to_string() } else { count.to_string() })
+        }))
+}
+
+impl RailSection {
+    fn icon(self) -> &'static str {
+        match self {
+            RailSection::Tasks => "icons/list_todo.svg",
+            RailSection::Factories => "icons/oo/factory.svg",
+            RailSection::Projects => "icons/folder.svg",
+            RailSection::Archived => "icons/archive.svg",
+        }
+    }
+
+    fn rail_id(self) -> &'static str {
+        match self {
+            RailSection::Tasks => "rail-tasks",
+            RailSection::Factories => "rail-factories",
+            RailSection::Projects => "rail-projects",
+            RailSection::Archived => "rail-archived",
+        }
+    }
+}
+
+impl HarnessWorkspace {
+    /// The left rail, always drawn: Tasks and Factories on top, Projects and
+    /// Archived at the foot. An icon is selected while the list panel shows
+    /// its section.
+    pub(crate) fn render_left_rail(&self, hx: &HarnessTheme, cx: &mut Context<Self>) -> AnyElement {
+        let button = |section: RailSection| {
+            let selected = self.prefs.sidebar_open && self.prefs.rail_section == section;
+            rail_button(
+                hx,
+                section.rail_id(),
+                section.icon(),
+                section.title().into(),
+                selected,
+                None,
+                RailButtonSize::Section,
+            )
+            .on_click(cx.listener(move |ws, _, window, cx| ws.pick_rail_section(section, window, cx)))
+        };
+        div()
+            .flex()
+            .flex_col()
+            .flex_none()
+            .items_center()
+            .gap_1()
+            .w(px(LEFT_RAIL_W))
+            .h_full()
+            .py_2()
+            .bg(hx.bg1)
+            .border_r_1()
+            .border_color(hx.border)
+            .child(button(RailSection::Tasks))
+            .child(button(RailSection::Factories))
+            .child(div().flex_1())
+            .child(button(RailSection::Projects))
+            .child(button(RailSection::Archived))
+            .into_any_element()
     }
 }
 

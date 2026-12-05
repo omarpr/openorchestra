@@ -593,15 +593,8 @@ mod collapsed_prefs_tests {
         // This pins the keys the file format depends on.
         use crate::workspace::ui::sidebar::SidebarSection::*;
         assert_eq!(
-            [Stats.label(), Tasks.label(), Projects.label()],
-            ["STATS", "TASKS", "PROJECTS"]
-        );
-        // None starts collapsed: a stored key means "collapsed", so existing
-        // prefs files keep their meaning.
-        assert!(
-            ![Stats, Tasks, Projects]
-                .iter()
-                .any(|s| s.collapsed_by_default())
+            [PortsTask.label(), PortsOther.label()],
+            ["THIS TASK", crate::platform::CURRENT.ports_elsewhere]
         );
     }
 

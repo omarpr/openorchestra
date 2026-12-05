@@ -2127,8 +2127,10 @@ impl HarnessWorkspace {
         true
     }
 
-    /// The sidebar Factory entry's need-you count and second line, from the
-    /// board the view shows.
+    /// The Factories need-you count and a one-line summary, from the board
+    /// the view shows.
+    // Task 4 (the rail's badges) calls this again.
+    #[allow(dead_code)]
     pub(crate) fn factory_entry_summary(&self) -> (usize, String) {
         self.factory_summary
             .borrow_mut()
@@ -2350,11 +2352,12 @@ impl HarnessWorkspace {
     }
 
     /// The width run pane `key`'s graph may take ([`graph_width`]): on the
-    /// page, the window less the sidebar and the run list (the tool panel is
-    /// hidden while the page is open); in a task's Factory tab, the tab's
-    /// width: the window less the sidebar and the tool panel while it shows.
+    /// page, the window less the left rail, the sidebar and the run list (the
+    /// tool panel is hidden while the page is open); in a task's Factory tab,
+    /// the tab's width: the window less the left rail, the sidebar and the
+    /// tool panel while it shows.
     fn factory_graph_width(&self, key: &RunPaneKey, window: &Window) -> f32 {
-        let viewport = f32::from(window.viewport_size().width);
+        let viewport = f32::from(window.viewport_size().width) - super::rail::LEFT_RAIL_W;
         let sidebar = self.prefs.sidebar_open.then_some(self.prefs.sidebar_width);
         match key {
             RunPaneKey::Page => graph_width(viewport, sidebar, true, None),

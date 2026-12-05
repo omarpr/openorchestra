@@ -2,6 +2,7 @@
 //! order, and jumping to the next agent that is waiting on you.
 
 use super::*;
+use super::ui::rail::{RailSection, rail_click};
 
 impl HarnessWorkspace {
     /// Make `id` the active tab of the selected worktree and focus it — what a
@@ -194,6 +195,21 @@ impl HarnessWorkspace {
 
     pub(crate) fn toggle_sidebar(&mut self, cx: &mut Context<Self>) {
         self.prefs.sidebar_open = !self.prefs.sidebar_open;
+        self.save_prefs(cx);
+        cx.notify();
+    }
+
+    /// A click on left rail icon `clicked`: shows its section in the list
+    /// panel, or folds the panel when it already shows it ([`rail_click`]).
+    pub(crate) fn pick_rail_section(
+        &mut self,
+        clicked: RailSection,
+        _window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let (section, open) = rail_click(self.prefs.rail_section, self.prefs.sidebar_open, clicked);
+        self.prefs.rail_section = section;
+        self.prefs.sidebar_open = open;
         self.save_prefs(cx);
         cx.notify();
     }

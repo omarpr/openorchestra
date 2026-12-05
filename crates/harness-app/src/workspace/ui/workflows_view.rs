@@ -413,6 +413,9 @@ impl HarnessWorkspace {
 
     /// Open the Workflows page (closing the Factory view), listing every
     /// workflow as it is on disk now and showing the first.
+    // Its sidebar entry is gone; Task 3 (Factories in the list panel) calls
+    // it again.
+    #[allow(dead_code)]
     pub(crate) fn open_workflows_view(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.take_factory_view(cx);
         if self.workflows_view.is_none() {
@@ -1188,11 +1191,11 @@ impl HarnessWorkspace {
             .into_any_element()
     }
 
-    /// The width the graph may take: the window less the sidebar, the list,
-    /// the chat column and the graph's margin (the panel is under the
-    /// graph, not beside it).
+    /// The width the graph may take: the window less the left rail, the
+    /// sidebar, the list, the chat column and the graph's margin (the panel
+    /// is under the graph, not beside it).
     fn workflows_graph_width(&self, window: &Window) -> f32 {
-        let mut w = f32::from(window.viewport_size().width);
+        let mut w = f32::from(window.viewport_size().width) - super::rail::LEFT_RAIL_W;
         if self.prefs.sidebar_open {
             w -= self.prefs.sidebar_width + SPLITTER_W;
         }

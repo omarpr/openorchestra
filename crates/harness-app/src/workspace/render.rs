@@ -1,7 +1,7 @@
 //! The root `Render` impl that lays out the window, plus small shared
 //! widgets (agent pill, CI summary, tool chips).
 
-use super::ui::sidebar::SidebarSection;
+use super::ui::rail::RailSection;
 use crate::conductor::Look;
 use super::*;
 
@@ -93,8 +93,11 @@ impl Render for HarnessWorkspace {
                         // healthy. min_h_0 still allows shrinking.
                         .h_full()
                         .min_h_0()
-                        // Collapsing hides the splitter too — a resize handle for
-                        // a panel that isn't there is just a dead strip of chrome.
+                        // The left rail is always there; the list panel beside
+                        // it folds. Folding hides the splitter too — a resize
+                        // handle for a panel that isn't there is just a dead
+                        // strip of chrome.
+                        .child(self.render_left_rail(&hx, cx))
                         .when(self.prefs.sidebar_open, |d| {
                             d.child(self.render_sidebar(&hx, cx)).child(self.splitter(
                                 &hx,
@@ -605,7 +608,7 @@ impl HarnessWorkspace {
                 // A Review Overview tab spins while its review generates.
                 || ws.panes.values().any(|pane| pane.tabs.iter().any(overview_running))
                 || (ws.prefs.sidebar_open
-                    && !ws.section_collapsed(SidebarSection::Projects)
+                    && ws.prefs.rail_section == RailSection::Projects
                     && ws.data.repos.iter().any(|repo| {
                         !ws.prefs.collapsed.contains(&repo.name)
                             && std::iter::once(&repo.head_branch)
