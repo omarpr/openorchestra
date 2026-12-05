@@ -175,10 +175,16 @@ value into the named header of outbound requests to that exact host. Example:
    - Else, if `sbx --cloud ls --json` lists a sandbox named
      `$HARNESS_ENV_NAME`, reuse its ID and report it. This closes the gap of
      a start killed between `create` and writing `id=`.
-   - Else create it: `sbx --no-input --cloud create --name "$HARNESS_ENV_NAME"
-     --cpus "$SBX_CPUS" --memory "$SBX_MEMORY" --ttl "$SBX_TTL" --on-timeout
-     delete shell`, and append `id=<sbx_...>` to `$HARNESS_ENV_FILE` at once.
-     From then on, use only the ID, never the name.
+   - Else store the `SBX_SECRETS` first (see Secrets; their checks ran
+     before step 1), because sbx applies them only when a sandbox starts:
+     `sbx secret set-custom --sandbox "$HARNESS_ENV_NAME"` with the value on
+     stdin. Cloud passes an explicit `--name <env>-<var>`; local mode omits
+     it. Then create it: `sbx --no-input --cloud create --name
+     "$HARNESS_ENV_NAME" --cpus "$SBX_CPUS" --memory "$SBX_MEMORY" --ttl
+     "$SBX_TTL" --on-timeout delete shell`, and append `id=<sbx_...>` to
+     `$HARNESS_ENV_FILE` at once. From then on, use only the ID, never the
+     name. A reused sandbox gets no secrets: start says a name added since
+     needs Stop, then Start.
 3. **Open one SSH connection** as a `ControlMaster`, through the script's own
    `ssh -F` config (never `sbx --cloud setup ssh`, which edits
    `~/.ssh/config`). Its `ProxyCommand` is `sbx --cloud ssh-connect '%r' %h
@@ -186,8 +192,7 @@ value into the named header of outbound requests to that exact host. Example:
    `rsync` and remote command goes through it. The link is
    `http://localhost:$HARNESS_ENV_PORT`, private to the Mac.
 4. **Prepare the sandbox**: install `rsync` with `sudo apt-get install -y
-   rsync` when missing (about 13 s on a new sandbox). Store the
-   `SBX_SECRETS` (see Secrets; their checks ran before step 2).
+   rsync` when missing (about 13 s on a new sandbox).
 5. **First sync**, then **run the project**: end any copy of the project a
    previous start left running in the sandbox, then run `RUN_CMD` in the
    synced folder over the SSH connection, with its output in the Start tab.
