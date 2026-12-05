@@ -232,6 +232,17 @@ pub(crate) struct Prefs {
     /// How the sidebar's TASKS list is ordered, as [`Prefs::projects_sort`].
     #[serde(default, deserialize_with = "super::sidebar_sort::SidebarSort::deserialize_lenient")]
     pub(crate) tasks_sort: super::sidebar_sort::SidebarSort,
+    /// Whether the Tasks panel groups single-project tasks into a card per
+    /// project (the reorder panel's Group by project switch). On by
+    /// default, including for prefs files written before it existed; older
+    /// builds ignore the key.
+    #[serde(default = "default_true")]
+    pub(crate) tasks_grouped: bool,
+    /// Project cards folded in the Tasks panel, keyed by project (repo)
+    /// name. Set-not-map like [`Prefs::collapsed`], and separate from it:
+    /// folding a project's card in Tasks leaves its group in Projects alone.
+    #[serde(default)]
+    pub(crate) collapsed_task_groups: std::collections::BTreeSet<String>,
     /// Unified or side-by-side bodies. Absent in older prefs files, which land
     /// on `Unified` — what they were already showing.
     #[serde(default)]
@@ -326,6 +337,8 @@ impl Default for Prefs {
             ports_sort: Default::default(),
             projects_sort: Default::default(),
             tasks_sort: Default::default(),
+            tasks_grouped: true,
+            collapsed_task_groups: Default::default(),
             diff_view: DiffView::default(),
             diff_list_width: 280.0,
             sidebar_open: true,
@@ -784,6 +797,44 @@ mod sidebar_sort_prefs_tests {
         std::fs::write(&path, serde_json::to_string(&json).unwrap()).unwrap();
         let back = load_prefs(&path);
         assert_eq!(back.tasks_sort, SidebarSort::Manual);
+        assert_eq!(back.sidebar_width, 300.0, "the rest of the file still loads");
+    }
+
+    #[test]
+    fn task_grouping_and_folded_cards_survive_a_disk_round_trip() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("prefs.json");
+        let mut prefs = Prefs::default();
+        assert!(prefs.tasks_grouped, "grouped by default");
+        assert!(prefs.collapsed_task_groups.is_empty());
+        prefs.tasks_grouped = false;
+        prefs.collapsed_task_groups.insert("website".to_string());
+        save_prefs_to(&path, &prefs);
+        let back = load_prefs(&path);
+        assert!(!back.tasks_grouped);
+        assert!(back.collapsed_task_groups.contains("website"));
+        assert!(back.collapsed.is_empty(), "the Projects panel's set is untouched");
+        prefs.collapsed_task_groups.remove("website");
+        save_prefs_to(&path, &prefs);
+        assert!(load_prefs(&path).collapsed_task_groups.is_empty());
+    }
+
+    #[test]
+    fn prefs_without_the_grouping_keys_load_grouped_with_nothing_folded() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("prefs.json");
+        let prefs = Prefs {
+            sidebar_width: 300.0,
+            ..Default::default()
+        };
+        let mut json: serde_json::Value = serde_json::to_value(&prefs).unwrap();
+        let map = json.as_object_mut().unwrap();
+        map.remove("tasks_grouped");
+        map.remove("collapsed_task_groups");
+        std::fs::write(&path, serde_json::to_string(&json).unwrap()).unwrap();
+        let back = load_prefs(&path);
+        assert!(back.tasks_grouped, "absent = grouped");
+        assert!(back.collapsed_task_groups.is_empty(), "absent = nothing folded");
         assert_eq!(back.sidebar_width, 300.0, "the rest of the file still loads");
     }
 }

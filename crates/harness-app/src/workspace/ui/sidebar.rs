@@ -3,6 +3,7 @@
 
 use super::super::*;
 use crate::workspace::remote::worktree_pane_key;
+use crate::workspace::task_groups::GroupKey;
 use crate::workspace::ui::rail::RailSection;
 
 pub(crate) mod links;
@@ -486,12 +487,34 @@ impl HarnessWorkspace {
             .pt(px(4.0));
         // Rows keep their height (`flex_none`): as flex items they would
         // otherwise squash to fit before the body ever scrolled.
-        for task in crate::workspace::sidebar_sort::sorted_by_name(
-            &self.data.tasks,
-            self.prefs.tasks_sort,
-            |t| &t.name,
-        ) {
-            body = body.child(div().flex_none().child(self.render_task_row(hx, task, cx)));
+        if self.prefs.tasks_grouped {
+            let repo_order: Vec<&str> =
+                self.repos_shown().into_iter().map(|r| r.name.as_str()).collect();
+            for group in crate::workspace::task_groups::group_tasks(
+                &self.data.tasks,
+                &repo_order,
+                self.prefs.tasks_sort,
+            ) {
+                match &group.key {
+                    GroupKey::Multi => {
+                        for task in &group.tasks {
+                            body = body
+                                .child(div().flex_none().child(self.render_task_row(hx, task, false, cx)));
+                        }
+                    }
+                    GroupKey::Project(repo) => {
+                        body = body.child(self.render_task_card(hx, repo, &group.tasks, cx));
+                    }
+                }
+            }
+        } else {
+            for task in crate::workspace::sidebar_sort::sorted_by_name(
+                &self.data.tasks,
+                self.prefs.tasks_sort,
+                |t| &t.name,
+            ) {
+                body = body.child(div().flex_none().child(self.render_task_row(hx, task, false, cx)));
+            }
         }
         if self.data.tasks.is_empty() {
             let (line, action) = tasks_empty_state(!self.data.repos.is_empty());
@@ -514,6 +537,166 @@ impl HarnessWorkspace {
             );
         }
         body.into_any_element()
+    }
+
+    /// A project's card in the grouped Tasks panel: a 1px rounded frame
+    /// around its header and, unless folded, its tasks' rows (which leave
+    /// out the project name the header already says).
+    fn render_task_card(
+        &self,
+        hx: &HarnessTheme,
+        repo: &str,
+        tasks: &[&crate::data::TaskView],
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let folded = self.prefs.collapsed_task_groups.contains(repo);
+        let mut card = div()
+            .id(repo_element_id("task-card", repo))
+            .flex_none()
+            .flex()
+            .flex_col()
+            .mx_2()
+            .mb(px(6.0))
+            .rounded(px(9.0))
+            .border_1()
+            .border_color(hx.border)
+            .overflow_hidden()
+            .child(self.render_task_card_header(hx, repo, tasks, folded, cx));
+        if !folded {
+            for task in tasks {
+                card = card.child(div().flex_none().child(self.render_task_row(hx, task, true, cx)));
+            }
+        }
+        card.into_any_element()
+    }
+
+    /// A project card's header: fold caret, monogram, name, (folded) the
+    /// needs-you or working badge, task count and, for a project the app
+    /// still has, a `+` for a new task in it. A click anywhere but the `+`
+    /// folds or unfolds the card.
+    fn render_task_card_header(
+        &self,
+        hx: &HarnessTheme,
+        repo: &str,
+        tasks: &[&crate::data::TaskView],
+        folded: bool,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let known = self.data.repos.iter().any(|r| r.name == repo);
+        // Counted on every render from the agents' looks, as the rail's
+        // Tasks badge is, so it moves whenever the agent watcher repaints.
+        let badge = folded
+            .then(|| {
+                let (working, needs_you) = crate::workspace::ui::rail::activity_counts(
+                    tasks.iter().map(|t| self.task_activity_of(t)),
+                );
+                let tone = crate::workspace::ui::rail::tasks_badge(working, needs_you)?.1;
+                let text = crate::workspace::ui::rail::fold_badge_text(working, needs_you)?;
+                let color = if tone == crate::workspace::ui::rail::BadgeTone::NeedsYou {
+                    hx.amber
+                } else {
+                    hx.accent
+                };
+                Some(
+                    div()
+                        .flex_none()
+                        .px_1()
+                        .rounded_sm()
+                        .border_1()
+                        .border_color(color)
+                        .text_size(px(10.0))
+                        .text_color(color)
+                        .whitespace_nowrap()
+                        .child(text),
+                )
+            })
+            .flatten();
+        let fold_key = repo.to_string();
+        let add = known.then(|| {
+            let repo = repo.to_string();
+            div()
+                .id(repo_element_id("task-card-plus", &repo))
+                .size(px(20.0))
+                .flex()
+                .flex_none()
+                .items_center()
+                .justify_center()
+                .rounded_md()
+                .text_color(hx.tx1)
+                .cursor_pointer()
+                .tooltip(tip(format!("New task in {repo}")))
+                // A step above the header's own hover, so it shows on it.
+                .hover(|d| d.bg(hx.surface_hover).text_color(hx.tx0))
+                .child("+")
+                .on_click(cx.listener(move |ws, _, window, cx| {
+                    // Its own click only: the header under it must not fold.
+                    cx.stop_propagation();
+                    ws.open_new_task_in_project(&repo, window, cx);
+                }))
+        });
+        div()
+            .id(repo_element_id("task-card-head", repo))
+            .flex()
+            .flex_none()
+            .items_center()
+            .gap_2()
+            .h(px(28.0))
+            .pl_2()
+            .pr_1()
+            .cursor_pointer()
+            .hover(|d| d.bg(hx.surface))
+            .tooltip(tip(if folded { "Expand group" } else { "Collapse group" }))
+            .on_click(cx.listener(move |ws, _, _, cx| {
+                // Set-not-map, as the Projects panel's `collapsed`: only
+                // folded cards are recorded.
+                if !ws.prefs.collapsed_task_groups.remove(&fold_key) {
+                    ws.prefs.collapsed_task_groups.insert(fold_key.clone());
+                }
+                ws.save_prefs(cx);
+                cx.notify();
+            }))
+            .child(
+                div()
+                    .flex_none()
+                    .text_xs()
+                    .text_color(hx.tx2)
+                    .child(if folded { "▸" } else { "▾" }),
+            )
+            .child(
+                div()
+                    .flex_none()
+                    .size(px(16.0))
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .rounded(px(4.0))
+                    .bg(hx.surface2)
+                    .line_height(px(16.0))
+                    .text_size(px(9.0))
+                    .font_weight(gpui::FontWeight::BOLD)
+                    .text_color(hx.tx1)
+                    .child(crate::workspace::task_groups::project_monogram(repo)),
+            )
+            .child(
+                div()
+                    .min_w_0()
+                    .text_xs()
+                    .font_weight(gpui::FontWeight::SEMIBOLD)
+                    .text_color(hx.tx1)
+                    .truncate()
+                    .child(repo.to_string()),
+            )
+            .children(badge)
+            .child(div().flex_1())
+            .child(
+                div()
+                    .flex_none()
+                    .text_xs()
+                    .text_color(hx.tx2)
+                    .child(tasks.len().to_string()),
+            )
+            .children(add)
+            .into_any_element()
     }
 
     /// The Projects panel's repo groups, scrolling inside the panel, with
@@ -587,6 +770,7 @@ impl HarnessWorkspace {
         &self,
         hx: &HarnessTheme,
         task: &crate::data::TaskView,
+        in_card: bool,
         cx: &mut Context<Self>,
     ) -> impl IntoElement {
         let task_id = task.id.clone();
@@ -679,16 +863,19 @@ impl HarnessWorkspace {
                 .mt(px(2.0))
                 // The repo keeps its name and a branch beside it gives way,
                 // down to an ellipsis; a very long repo name still stops at
-                // two thirds of the line.
-                .child(
-                    div()
-                        .flex_shrink_0()
-                        .max_w(gpui::relative(0.66))
-                        .text_xs()
-                        .text_color(hx.tx1)
-                        .truncate()
-                        .child(m.repo.clone()),
-                )
+                // two thirds of the line. In a project card the header says
+                // the project, so the line leaves it out.
+                .when(!in_card, |d| {
+                    d.child(
+                        div()
+                            .flex_shrink_0()
+                            .max_w(gpui::relative(0.66))
+                            .text_xs()
+                            .text_color(hx.tx1)
+                            .truncate()
+                            .child(m.repo.clone()),
+                    )
+                })
                 .when_some(branch, |d, branch| {
                     d.child(
                         div()
@@ -700,7 +887,10 @@ impl HarnessWorkspace {
                             .child(branch.to_string()),
                     )
                 })
-                .child(div().flex_1())
+                // The spacer holds a zero-width space in the repo name's
+                // size, so a card row with only its pill left (or nothing)
+                // keeps the line's height and stays two lines.
+                .child(div().flex_1().text_xs().child("\u{200b}"))
                 .children(self.member_badges(hx, task, m, loud_stop, cx))
         });
 

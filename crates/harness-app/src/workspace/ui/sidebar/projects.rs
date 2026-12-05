@@ -6,6 +6,7 @@ use crate::workspace::plain_scope::row_scope;
 use crate::workspace::remote::worktree_pane_key;
 use crate::workspace::ui::merge_dialog::plain_row_merge_target;
 use crate::workspace::sidebar_sort::{SidebarSort, sorted_by_name};
+use crate::workspace::task_groups::group_tasks;
 
 /// What a project-menu item does when picked.
 type MenuAction = dyn Fn(&mut HarnessWorkspace, &mut Window, &mut Context<HarnessWorkspace>);
@@ -105,6 +106,17 @@ impl Render for ReorderRowGhost {
             .cursor(gpui::CursorStyle::ClosedHand)
             .child(reorder_row_content(hx, &self.name, grip))
     }
+}
+
+/// A row of a reorder panel: a grouped Tasks list's project label, or a
+/// row to move (its key, its label and, grouped, its group).
+enum ReorderPanelRow {
+    Label(String),
+    Item {
+        key: String,
+        label: String,
+        group: Option<GroupKey>,
+    },
 }
 
 /// The worktrees PROJECTS lists under a project, and how many it leaves to
@@ -579,16 +591,42 @@ impl HarnessWorkspace {
             ReorderList::Tasks => self.prefs.tasks_sort,
         };
         let manual = sort == SidebarSort::Manual;
-        // (key used to move it, label shown), in the order the sidebar shows.
-        let rows: Vec<(String, String)> = match list_kind {
+        let grouped = list_kind == ReorderList::Tasks && self.prefs.tasks_grouped;
+        // In the order the sidebar shows: label rows naming a grouped Tasks
+        // list's projects, and the rows to move.
+        let rows: Vec<ReorderPanelRow> = match list_kind {
             ReorderList::Projects => self
                 .repos_shown()
                 .into_iter()
-                .map(|r| (r.name.clone(), r.name.clone()))
+                .map(|r| ReorderPanelRow::Item {
+                    key: r.name.clone(),
+                    label: r.name.clone(),
+                    group: None,
+                })
                 .collect(),
+            ReorderList::Tasks if grouped => {
+                let repo_order: Vec<&str> =
+                    self.repos_shown().into_iter().map(|r| r.name.as_str()).collect();
+                let mut rows = Vec::new();
+                for group in group_tasks(&self.data.tasks, &repo_order, sort) {
+                    if let GroupKey::Project(name) = &group.key {
+                        rows.push(ReorderPanelRow::Label(name.to_uppercase()));
+                    }
+                    rows.extend(group.tasks.iter().map(|t| ReorderPanelRow::Item {
+                        key: t.id.clone(),
+                        label: t.name.clone(),
+                        group: Some(group.key.clone()),
+                    }));
+                }
+                rows
+            }
             ReorderList::Tasks => sorted_by_name(&self.data.tasks, sort, |t| &t.name)
                 .into_iter()
-                .map(|t| (t.id.clone(), t.name.clone()))
+                .map(|t| ReorderPanelRow::Item {
+                    key: t.id.clone(),
+                    label: t.name.clone(),
+                    group: None,
+                })
                 .collect(),
         };
         let mut choices = div()
@@ -641,7 +679,26 @@ impl HarnessWorkspace {
             .min_h_0()
             .max_h(list_max_h)
             .overflow_y_scroll();
-        for (i, (key, label)) in rows.into_iter().enumerate() {
+        for (i, row) in rows.into_iter().enumerate() {
+            let (key, label, group) = match row {
+                ReorderPanelRow::Label(text) => {
+                    list = list.child(
+                        div()
+                            .id(("reorder-row", i))
+                            .px_2()
+                            .pt_1()
+                            .text_xs()
+                            .font_weight(gpui::FontWeight::SEMIBOLD)
+                            .text_color(hx.tx2)
+                            .whitespace_nowrap()
+                            .overflow_hidden()
+                            .text_ellipsis()
+                            .child(text),
+                    );
+                    continue;
+                }
+                ReorderPanelRow::Item { key, label, group } => (key, label, group),
+            };
             if !manual {
                 // Sorted by name: the row only, nothing to drag.
                 list = list.child(
@@ -658,6 +715,8 @@ impl HarnessWorkspace {
                 continue;
             }
             let drop_key = key.clone();
+            let drop_group = group.clone();
+            let over_group = group.clone();
             let ghost_label = label.clone();
             let ghost_theme = hx.clone();
             let drop_bg = tint(hx.accent, 0.16);
@@ -681,6 +740,7 @@ impl HarnessWorkspace {
                         DraggedReorderRow {
                             list: list_kind,
                             key,
+                            group,
                         },
                         move |_, _, _, cx| {
                             let name = ghost_label.clone();
@@ -689,9 +749,10 @@ impl HarnessWorkspace {
                         },
                     )
                     // The row under the cursor while dragging is where the
-                    // dragged row will land (same list only).
+                    // dragged row will land (same list, and same group
+                    // in the grouped Tasks list, only).
                     .drag_over::<DraggedReorderRow>(move |d, dragged, _, _| {
-                        if dragged.list == list_kind {
+                        if dragged.list == list_kind && dragged.group == over_group {
                             d.bg(drop_bg)
                         } else {
                             d
@@ -699,7 +760,9 @@ impl HarnessWorkspace {
                     })
                     .on_drop(
                         cx.listener(move |ws, dragged: &DraggedReorderRow, window, cx| {
-                            if dragged.list != list_kind {
+                            // Across groups a move would have to change a
+                            // task's project, which it cannot.
+                            if dragged.list != list_kind || dragged.group != drop_group {
                                 return;
                             }
                             match list_kind {
@@ -743,6 +806,39 @@ impl HarnessWorkspace {
                     .child(title),
             )
             .child(choices)
+            .when(list_kind == ReorderList::Tasks, |d| {
+                d.child(
+                    div()
+                        .id("reorder-group-by-project")
+                        .role(gpui::Role::Switch)
+                        .aria_label("Group by project")
+                        .aria_toggled(if grouped { gpui::Toggled::True } else { gpui::Toggled::False })
+                        .mx_1()
+                        .px_1()
+                        .py_1()
+                        .flex()
+                        .items_center()
+                        .gap_2()
+                        .rounded_md()
+                        .cursor_pointer()
+                        .hover(|d| d.bg(hx.surface))
+                        .child(
+                            div()
+                                .flex_1()
+                                .min_w_0()
+                                .text_xs()
+                                .text_color(hx.tx0)
+                                .child("Group by project"),
+                        )
+                        .child(crate::workspace::ui::settings::switch(grouped, hx))
+                        .on_click(cx.listener(|ws, _, _, cx| {
+                            cx.stop_propagation();
+                            ws.prefs.tasks_grouped = !ws.prefs.tasks_grouped;
+                            ws.save_prefs(cx);
+                            cx.notify();
+                        })),
+                )
+            })
             .when(!manual, |d| {
                 d.child(
                     div()

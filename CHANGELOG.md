@@ -15,6 +15,7 @@ Unreleased is empty.
 ### Added
 
 - Antigravity can run a factory and review its work: pick it as the Review agent in New Task, run an Antigravity task as a factory or name `agent: antigravity` in a workflow. Workflow files also accept `muse`, `opencode` and `kimi`, which the factory will run in a later release.
+- The Tasks panel groups tasks by project: each project is a card with its name, task count and a + for a new task in it, and its rows no longer repeat the project name. Click a card's header to fold it; a folded card shows how many of its tasks need you or are working. Tasks spanning several projects stay above the cards. Turn it off with Group by project in the ⇅ panel.
 
 ### Changed
 

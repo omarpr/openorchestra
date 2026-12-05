@@ -158,6 +158,25 @@ impl HarnessWorkspace {
         self.open_new_task_with(None, window, cx);
     }
 
+    /// Open New Task with `repo` the one project chosen: a Tasks panel
+    /// project card's `+`. Not the New worktree form of
+    /// [`Self::open_new_task_for_repo`]. Nothing for a repo the app doesn't
+    /// have (archived or removed).
+    pub(crate) fn open_new_task_in_project(
+        &mut self,
+        repo: &str,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if !self.data.repos.iter().any(|r| r.name == repo) {
+            return;
+        }
+        self.new_task_repos = vec![repo.to_string()];
+        self.new_task_home = repo.to_string();
+        self.new_target_repo = repo.to_string();
+        self.open_new_task(window, cx);
+    }
+
     /// Open the dialog as New Task, or (`worktree_for`) as a project's New
     /// worktree form, which searches no tickets or issues: it shows no
     /// picker ([`super::github_issues::tickets_searched`]).
