@@ -78,7 +78,8 @@ worktrees and agents.
 - **Software factory.** Hand openOrchestra a request and a workflow carries it
   from triage through spec, implementation and a review by a second agent to a
   draft pull request, then watches CI until it's green. A plan stage can split a
-  big idea into stacked PRs. Each workflow sets the agent, model and effort per
+  big idea into stacked PRs: its card says why, and you split it or build it as
+  one PR. Each workflow sets the agent, model and effort per
   stage, and can run unattended. A verify stage tests the change in the running
   app and attaches screenshots to the PR with a merge-risk rating. High-risk or
   unproven PRs stay drafts until you decide. Edit or duplicate workflows in the

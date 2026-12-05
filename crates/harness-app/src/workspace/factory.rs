@@ -15,8 +15,8 @@ use super::factory_ci::{
     pr_stacked, stacked_decision,
 };
 use super::factory_board::{
-    AgentWatch, ItemBranch, RestackItem, RestackOnto, RestackStep, attempt_tab_finished, has_open_questions,
-    restack_plan, stage_tab_title,
+    AgentWatch, ItemBranch, RestackItem, RestackOnto, RestackStep, attempt_tab_finished, awaits_plan_review,
+    has_open_questions, plan_choice_text, restack_plan, stage_tab_title,
 };
 use super::factory_link::{GitLink, Linked};
 use super::factory_screen::{
@@ -2372,8 +2372,9 @@ pub(crate) enum FactoryBarAction {
     /// The agent asked a question: open the Factory view on the run, its
     /// answer box focused.
     Answer,
-    /// The stage awaits approval with open questions: open the Factory view
-    /// on the run's stage record, where they are answered.
+    /// The stage awaits approval with open questions, or is an idea's plan:
+    /// open the Factory view on the run's stage record, where they are
+    /// answered or the plan is split or built as one.
     Review,
 }
 
@@ -2411,8 +2412,13 @@ fn factory_bar_state(bp: Option<&Blueprint>, run: &Run) -> Option<(String, Facto
             FactoryBarAction::None,
         ),
         RunState::AwaitingApproval { stage } => (
-            format!("Factory: {stage} is ready for approval"),
-            if has_open_questions(bp, run) {
+            match plan_choice_text(bp, run) {
+                Some(choice) => format!("Factory: {stage} is ready for approval: {choice}"),
+                None => format!("Factory: {stage} is ready for approval"),
+            },
+            // An idea's plan is split or built as one on its card, never
+            // approved from the bar.
+            if has_open_questions(bp, run) || awaits_plan_review(bp, run) {
                 FactoryBarAction::Review
             } else {
                 FactoryBarAction::Approve
@@ -6045,6 +6051,34 @@ impl HarnessWorkspace {
         taken
     }
 
+    /// Build the plan idea `run_id` is waiting on as one pull request: the
+    /// idea goes on to the plan's next stage as one run, never split.
+    /// `true` when it went on; `false` when the run could not be acted on
+    /// here or is not an idea waiting on its plan.
+    pub(crate) fn factory_approve_as_one(
+        &mut self,
+        run_id: &str,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        if !self.factory_actionable(run_id, cx) {
+            return false;
+        }
+        let now = super::now_stamp();
+        let Some(live) = self.factory.runs.get_mut(run_id).filter(|l| l.held()) else {
+            return false;
+        };
+        let step = live.run.approve_as_one(&live.blueprint, &now);
+        if step == Step::Park {
+            return false;
+        }
+        let task = self.factory_task(run_id).map(|(n, _)| n).unwrap_or_default();
+        self.save_factory_run(run_id, cx);
+        self.set_note(format!("‘{task}’: the plan is built as one pull request."));
+        self.apply_factory_step(run_id, step, window, cx);
+        true
+    }
+
     /// Run the stage run `run_id` stopped at again, in a new attempt.
     pub(crate) fn factory_retry(
         &mut self,
@@ -6813,7 +6847,7 @@ impl HarnessWorkspace {
         }
         self.save_factory_run(run_id, cx);
         self.set_note(format!(
-            "‘{task}’: the plan is split into {count} items, built one after another."
+            "‘{task}’: the plan is split into {count} PRs, built one after another."
         ));
         cx.notify();
         self.factory_drain_queue(window, cx);
@@ -14747,6 +14781,36 @@ mod tests {
     }
 
     #[test]
+    fn an_ideas_plan_is_reviewed_from_the_bar_never_approved() {
+        let bp = Blueprint::builtin();
+        assert_eq!(
+            factory_bar_text(Some(&bp), &planned_idea(&bp, 4), true),
+            Some((
+                "Factory: plan is ready for approval: 4 PRs or one".to_string(),
+                FactoryBarAction::Review
+            ))
+        );
+        assert_eq!(
+            factory_bar_text(Some(&bp), &planned_idea(&bp, 1), true),
+            Some((
+                "Factory: plan is ready for approval: one PR".to_string(),
+                FactoryBarAction::Review
+            ))
+        );
+        // An item's stage awaiting approval keeps the plain line.
+        let mut item = planned_idea(&bp, 4);
+        item.parent = Some("idea".into());
+        item.item = Some(1);
+        assert_eq!(
+            factory_bar_text(Some(&bp), &item, true),
+            Some((
+                "Factory: plan is ready for approval".to_string(),
+                FactoryBarAction::Approve
+            ))
+        );
+    }
+
+    #[test]
     fn split_saves_items_with_snapshots() {
         let bp = ready_pr();
         let mut idea = planned_idea(&bp, 3);
@@ -14792,6 +14856,7 @@ mod tests {
                 ("items".to_string(), serde_json::json!([])),
                 ("coverage".to_string(), serde_json::json!([])),
                 ("plan_path".to_string(), serde_json::json!("docs/plan.md")),
+                ("split_reason".to_string(), serde_json::json!("")),
             ]),
         };
         assert!(matches!(idea.apply_result(&bp, empty(), "2"), Step::Correct { .. }));
@@ -17423,8 +17488,9 @@ esac"#;
     /// state (item 1 queued, the rest held).
     fn split_chain(n: usize) -> (Run, Vec<Run>) {
         let bp = Blueprint::builtin();
+        // Split as approving does, even a plan of one item (approving
+        // that builds it as one run).
         let mut idea = planned_idea(&bp, n);
-        idea.approve(&bp, "2");
         let items = split_idea(&mut idea, &bp, "2", "feat/big", "origin/main").unwrap();
         (idea, items)
     }

@@ -1972,8 +1972,9 @@ mod tests {
                 assert!(inputs.contains(&name), "{} {name}", bp.name);
             }
             let outputs: Vec<&str> = plan.outputs.iter().map(|f| f.name.as_str()).collect();
-            assert_eq!(outputs, ["items", "coverage", "plan_path"], "{}", bp.name);
+            assert_eq!(outputs, ["items", "coverage", "plan_path", "split_reason"], "{}", bp.name);
             assert!(plan.prompt.contains("`coverage`") && plan.prompt.contains("1-based"));
+            assert!(plan.prompt.contains("`split_reason`"), "{}", bp.name);
             assert_eq!(
                 routes_of(&bp, "spec"),
                 [

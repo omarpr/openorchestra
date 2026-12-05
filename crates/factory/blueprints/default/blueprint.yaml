@@ -52,7 +52,7 @@ blueprint:
           when: The spec needs several pull requests.
     plan:
       about: |-
-        Breaks an approved spec into a build-ordered list of small pull requests, each leaving the code working, and checks that every requirement of the spec is covered. Waits for your approval, then builds the items one after another.
+        Breaks an approved spec into a build-ordered list of small pull requests, each leaving the code working, and checks that every requirement of the spec is covered. Waits for you to split it into those pull requests, built one after another, or to build it as one pull request.
       worker: builder
       approval: true
       split: implement
@@ -65,6 +65,7 @@ blueprint:
         items: a JSON list, in build order, of the pull requests to make, each {"title", "goal", "done_when", "files" (optional list of paths)}. Each one is small, testable on its own, and leaves the code working.
         coverage: a JSON list with one entry per requirement of the spec, each {"requirement", "items"}, where items are the 1-based numbers of the entries in `items` that deliver it; a requirement no item delivers has "items": [].
         plan_path: the path of the committed plan document, relative to the repository root.
+        split_reason: why this work is several pull requests and not one, in one or two sentences for the requester.
       prompt:
         file: stages/plan.md
       to: implement

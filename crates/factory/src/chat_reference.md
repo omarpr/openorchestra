@@ -47,7 +47,7 @@ Stage keys (no others are accepted; an unknown key is an error):
 - `model` and `effort` are free text; if present they must not be blank. Effort levels: claude-code takes low, medium, high, xhigh, max; codex takes minimal, low, medium, high, xhigh; pi takes off, minimal, low, medium, high, xhigh, max; antigravity takes low, medium, high, xhigh, max, and ignores the effort when a model is set (its model names carry one). An effort outside the agent's levels is only a warning.
 - `max_rounds: N` limits how many attempts the stage may have in one run, and N must be at least 1. Without it there is no limit.
 - `verifies: true` marks the stage that proves the change on the running app. At most one stage in the workflow may verify.
-- `split: <stage>` makes the run fan out: once this stage is approved, one item run starts at `<stage>` for each entry of this stage's `items` output. It needs `approval: true`, an output named `items`, and `<stage>` must be an agent stage. Since you can't change `approval`, add `split` only to a stage that already has `approval: true`.
+- `split: <stage>` makes the run fan out: once this stage is approved, one item run starts at `<stage>` for each entry of this stage's `items` output. The requester can instead build the whole plan as one pull request, and a plan of one item is never split. An output named `split_reason` (optional) is shown on the approval card as why the work is several pull requests. It needs `approval: true`, an output named `items`, and `<stage>` must be an agent stage. Since you can't change `approval`, add `split` only to a stage that already has `approval: true`.
 - `does` is not allowed on an agent stage.
 
 ## App stages (foreman jobs)
