@@ -655,9 +655,9 @@ impl Run {
     /// How many attempts `stage` may have: its `max_rounds` plus the rounds
     /// a Retry granted it; `None` when it has no cap.
     fn round_limit(&self, stage: &Stage) -> Option<u32> {
-        stage
-            .max_rounds
-            .map(|cap| cap + self.extra_rounds.get(&stage.name).copied().unwrap_or(0))
+        // Saturating: a workflow may cap a stage at u32::MAX rounds.
+        let extra = self.extra_rounds.get(&stage.name).copied().unwrap_or(0);
+        stage.max_rounds.map(|cap| cap.saturating_add(extra))
     }
 
     /// The `outcome` output of the latest Done attempt of `stage`.
@@ -1037,7 +1037,8 @@ impl Run {
         // The attempt left did no round's work: a capped stage is granted
         // one more, so the switch costs it none.
         if bp.stage(&stage).is_some_and(|s| s.max_rounds.is_some()) {
-            *self.extra_rounds.entry(stage.clone()).or_insert(0) += 1;
+            let extra = self.extra_rounds.entry(stage.clone()).or_insert(0);
+            *extra = extra.saturating_add(1);
         }
         self.limit_streak = 0;
         self.limit_continued_at = None;
@@ -1604,7 +1605,8 @@ impl Run {
                 .round_limit(s)
                 .is_some_and(|limit| self.attempts_of(&stage) >= limit)
             {
-                *self.extra_rounds.entry(stage.clone()).or_insert(0) += 1;
+                let extra = self.extra_rounds.entry(stage.clone()).or_insert(0);
+                *extra = extra.saturating_add(1);
             }
         }
         // A failed (or stopped) conflict stage left no rebase behind, the
@@ -4390,6 +4392,20 @@ mod tests {
         assert_eq!(carried_note(&bp, &a).as_deref(), Some("Put it in View"));
         a.inputs.insert("feedback".into(), "(none)".into());
         assert_eq!(carried_note(&bp, &a).as_deref(), Some("Use View"));
+    }
+
+    #[test]
+    fn a_switch_at_the_largest_round_cap_still_starts() {
+        let (mut bp, mut run) = fix_on_codex();
+        for s in bp.stages.values_mut() {
+            s.max_rounds = Some(u32::MAX);
+        }
+        assert!(matches!(
+            run.switch_agent(&bp, "codex", "claude-code", "3"),
+            Step::Start { .. }
+        ));
+        let fix = bp.stage("fix").unwrap();
+        assert_eq!(run.round_limit(fix), Some(u32::MAX));
     }
 
     #[test]
