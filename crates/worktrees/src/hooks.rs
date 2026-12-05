@@ -1791,10 +1791,15 @@ mod env_phase_tests {
             fs::read_to_string(&toml_path).unwrap(),
             "[setup]\nscripts = [\"scripts/setup.sh\"]\n\n[teardown]\nscripts = []\n"
         );
-        // The print as builds before start and stop computed it.
+        // The print as builds before start and stop computed it, labelling
+        // the script with its path as the loaded config resolves it
+        // (`scripts/setup.sh` joined to the base, which on Windows differs
+        // from `setup`'s separators).
+        let listed = HooksConfig::load(&repo, &data, "p").unwrap().setup[0].clone();
+        assert_eq!(fs::read(&listed).ok(), fs::read(&setup).ok());
         let old_print = print_of([
             ("hooks.toml".to_string(), fs::read(&toml_path).ok()),
-            (setup.to_string_lossy().into_owned(), fs::read(&setup).ok()),
+            (listed.to_string_lossy().into_owned(), fs::read(&listed).ok()),
         ]);
         let key = format!("local:{}", toml_path.display());
         HookTrust::approve(&data, &key, &old_print).unwrap();
