@@ -1216,6 +1216,21 @@ fn a_wildcard_or_ip_host_is_refused_before_create() {
     }
 }
 
+// API_KEY, API__KEY and api_key all become sbx's secret <env>-api-key: the
+// second would replace the first's value.
+#[test]
+fn secret_names_that_share_a_store_name_are_refused_before_create() {
+    for second in ["API__KEY", "api_key"] {
+        let entries = format!("'API_KEY=api.example.com {second}=api.other.com'");
+        refused(
+            &[("SBX_SECRETS", &entries)],
+            |_| {},
+            &[("API_KEY", VALUE), (second, VALUE)],
+            &format!("SBX_SECRETS API_KEY and {second} would share sbx's secret oo-t-web-api-key; rename one"),
+        );
+    }
+}
+
 #[test]
 fn a_secret_also_in_a_sync_also_file_is_refused_before_create() {
     refused(

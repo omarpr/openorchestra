@@ -225,6 +225,16 @@ synced_definer() {
 	fi
 	return 1
 }
+# The name sbx's store keeps secret $1 under: lowercase, at most 63 bytes.
+store_name() {
+	local n
+	n=$(printf '%s-%s' "$NAME" "$1" | tr '[:upper:]' '[:lower:]' |
+		sed -E 's/[^a-z0-9]+/-/g; s/^-+//; s/-+$//')
+	if [ ${#n} -gt 63 ]; then
+		n="${n:0:56}-$(printf '%s' "$n" | cksum | cut -c1-6)"
+	fi
+	printf '%s' "$n"
+}
 SEC_N=0
 for entry in $SBX_SECRETS; do
 	var=${entry%%=*}
@@ -244,6 +254,13 @@ for entry in $SBX_SECRETS; do
 		value=$(dotenv_value "$var")
 	fi
 	[ -n "$value" ] || fail "set $var in .env or the environment (SBX_SECRETS)"
+	sname=$(store_name "$var")
+	for ((j = 0; j < SEC_N; j++)); do
+		if [ "${SEC_NAME[j]}" = "$sname" ]; then
+			fail "SBX_SECRETS ${SEC_VAR[j]} and $var would share sbx's secret $sname; rename one"
+		fi
+	done
+	SEC_NAME[SEC_N]=$sname
 	SEC_VAR[SEC_N]=$var
 	SEC_HOST[SEC_N]=$host
 	SEC_HEADER[SEC_N]=$header
@@ -320,14 +337,9 @@ prepare_secrets() {
 	touch "$rec"
 	SEC_NEW=()
 	for ((i = 0; i < SEC_N; i++)); do
-		sname=$(printf '%s-%s' "$NAME" "${SEC_VAR[i]}" | tr '[:upper:]' '[:lower:]' |
-			sed -E 's/[^a-z0-9]+/-/g; s/^-+//; s/-+$//')
-		if [ ${#sname} -gt 63 ]; then
-			sname="${sname:0:56}-$(printf '%s' "$sname" | cksum | cut -c1-6)"
-		fi
+		sname=${SEC_NAME[i]}
 		ph=$(awk -v n="$sname" '$1 == n { print $3 }' "$rec" | tail -n 1)
 		[ -n "$ph" ] || ph="sbx-oo-$(rand_hex)"
-		SEC_NAME[i]=$sname
 		SEC_PH[i]=$ph
 		line="$sname ${SEC_HOST[i]} $ph"
 		if ! grep -qxF "$line" "$rec"; then
