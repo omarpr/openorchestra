@@ -259,9 +259,14 @@ returning "unsupported" where a process is needed). Modules:
   sidebar dot and rail badge color (red over amber over green over none).
 - `record.rs`: `EnvRecord` and `EnvStore` at
   `<data_dir>/environments/environments.json`, written atomically (temp file
-  plus rename), merged with the copy on disk before save the way
-  `PanesState::merge_from` is, since the Dev and release apps share
-  `<data_dir>`. Fields: `name`, `task_id`, `task_slug`, `task_name`, `repo`,
+  plus rename). The Dev and release apps share `<data_dir>`, so every change
+  is a transaction, `EnvStore::update(|store| …)`: under the lock file
+  `<data_dir>/environments/.lock` (never renamed over) it re-reads the file,
+  applies the change to that copy and writes it back, and the in-memory
+  store becomes the result only once the write succeeded. Start allocates
+  the name and port and writes the open record in one transaction, and runs
+  nothing unless it was saved. An instance never writes its own older copy
+  back, so a removed record stays removed. Fields: `name`, `task_id`, `task_slug`, `task_name`, `repo`,
   `worktree`, `pane_key`, `tab_id`, `port`, `opened_at`, `open: bool`,
   `outcome` (`stopped` or `ended`, for a closed record), `has_stop_copy`,
   `last_report` (the last parsed report, so a gone task's row still has its
@@ -269,17 +274,26 @@ returning "unsupported" where a process is needed). Modules:
   `name -> port`.
 - `settings.rs`: `EnvSettings` at `<data_dir>/environments/settings.json`,
   `{ "start_with_task": ["<repo>", …] }`, atomic write, with
-  `start_with_task(repo) -> bool` and `set_start_with_task(repo, on)`. Kept
+  `start_with_task(repo) -> bool` and `set_start_with_task(repo, on)`. A
+  toggle is `set_saved(data_dir, repo, on)`, which sets that one project in
+  the file under the same lock; auto-start reads the file again when it
+  decides. Kept
   out of the hooks TOML because the approval fingerprint hashes that file's
   bytes (toggling would ask for approval again), and out of `prefs.json`
   because an older build rewriting prefs from its own struct would drop it.
 - `files.rs`: the per-environment folder `<data_dir>/environments/<name>/`:
   `report` (`HARNESS_ENV_FILE`), `state/` (`HARNESS_ENV_DIR`), `stop.sh` (the
-  copy), `run.sh` (the runner), `runner.pid`, `exit`, `start.log`,
-  `stop.log`. `copy_stop_script(src: &[PathBuf], dir)` copies the approved
-  stop script byte for byte with mode 755, or removes a stale copy when there
-  is none. With several stop scripts listed in the phase, they are written as
-  one `stop.sh` that embeds each in order, each run with `|| exit $?`.
+  copy), `start.d/` (the start copies), `run.sh` (the runner), `runner.pid`,
+  `exit`, `start.log`, `stop.log`. Start reads the scripts once, through
+  `HooksConfig::load_trusted_bytes`, which returns the bytes the approval
+  check hashed; only those bytes are written and run, so a script edited
+  between approval and launch never runs. `copy_stop_script` writes the
+  approved stop bytes with mode 755, or removes a stale copy when there is
+  none; `copy_start_scripts` writes the start bytes to `start.d/NN-<file>`
+  and the runner runs those copies. A start script therefore sees `$0` in
+  the environment's folder, not the project. With several stop scripts
+  listed in the phase, they are copied to `stop.d/` and `stop.sh` runs each
+  in order with `|| exit $?`.
 - `runner.rs`: `format_runner(hook_env_map, env_vars, worktree, start_scripts)`
   returns the POSIX sh body of `run.sh`: write `$$` to `runner.pid`, remove
   `exit`, export every value (sorted), `cd` to the worktree, run each start
@@ -295,7 +309,14 @@ returning "unsupported" where a process is needed). Modules:
   timeout)`: runs `stop.sh` in the user's interactive login shell (as
   `run_in_login_shell` in `hooks.rs` does), cwd the worktree when it still
   exists, else the environment folder, with the same values as start. Output
-  goes to `stop.log`. Returns ok or the error with the log tail. It depends
+  goes to `stop.log`. Returns ok or the error with the log tail. A record
+  started without a stop script stops ok; one whose copy is missing or
+  unreadable fails, so it stays open. The app's stop then ends the Start
+  tab's session with an exact tmux target (`=name`) and confirms it is gone;
+  if it is not, the stop fails too. Start and stop of one environment never
+  overlap: a per-environment gate is held by Start until its session exists
+  and by the stop while it runs, and a Stop pressed before an archive is the
+  archive's stop too, waited for before teardown. It depends
   on `worktrees` for `CommandRunner`, `HookEnv` and the login shell helper
   (made `pub` if needed).
 
@@ -508,7 +529,7 @@ Also:
 - [ ] A project that had approved setup or teardown scripts before this change is not asked to approve again.
 - [ ] Choosing the Environment tool tab survives a relaunch, and a prefs file written with it open is still read by a build without it (round-trip tests beside the Device ones in `diff_rows.rs`).
 - [ ] Without tmux, Start is disabled with the note, and the switch starts nothing.
-- [ ] Unit tests in `crates/task-env` for the name, port reservation (stable per name, skips taken and busy ports), report parsing (each key, last key wins, junk lines, `carry_over`), every state rule row and `worst`, the auto-start rule (each outcome row) and `parse_setup_exit`, the settings file, the stop-script copy (byte for byte, survives the source being edited or deleted, none when absent), the runner body, and the store's atomic save and merge.
+- [ ] Unit tests in `crates/task-env` for the name, port reservation (stable per name, skips taken and busy ports), report parsing (each key, last key wins, junk lines, `carry_over`), every state rule row and `worst`, the auto-start rule (each outcome row) and `parse_setup_exit`, the settings file, the stop-script copy (byte for byte, survives the source being edited or deleted, none when absent), the runner body, the store's atomic save and its transactions (two instances from one snapshot, a removal a stale instance does not undo), the settings lock and the gate.
 - [ ] Unit tests in `crates/worktrees` for the start and stop phases: load, approval covering them, unchanged fingerprint without them, `ensure_hook_script` and `classify_hook_script`, and the setup runner writing its done file only when asked.
 - [ ] `cargo test` passes in the repo root and, separately, in `crates/harness-app`.
 - [ ] `crates/task-env` builds for Windows (`cargo clippy --target x86_64-pc-windows-gnu -p task-env` from the Mac, or CI).

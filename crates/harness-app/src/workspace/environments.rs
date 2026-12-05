@@ -9,15 +9,24 @@
 //! headless and then attached like any restored tab.
 //!
 //! Nothing here blocks the UI thread on a script or tmux: those run in
-//! background tasks, and render reads what the poll last saw.
+//! background tasks, and render reads what the poll last saw. Each
+//! environment has a gate ([`task_env::Gate`]): a Start holds it while it
+//! sets up its session and a stop holds it while it runs, so the two never
+//! overlap. Every record change is a store transaction
+//! ([`EnvStore::update`]), so the Dev and release apps never undo each
+//! other's.
 
 use super::*;
 
-use std::collections::{HashMap, HashSet};
+use std::collections::HashMap;
+use std::sync::{Arc, OnceLock};
 use std::time::{Duration, Instant};
 
-use task_env::{EnvFiles, EnvRecord, EnvSettings, EnvState, EnvStore, Mark, Outcome, Report};
-use worktrees::{HookEnv, HooksConfig, HooksError};
+use task_env::{
+    EnvFiles, EnvRecord, EnvSettings, EnvState, EnvStore, Gate, GateHold, Mark, Outcome, Report,
+    Script,
+};
+use worktrees::{HookEnv, HooksConfig, HooksError, ScriptBytes};
 
 /// How many log lines Show output shows when the Start tab is gone.
 const OUTPUT_LINES: usize = 40;
@@ -26,6 +35,8 @@ const OUTPUT_LINES: usize = 40;
 const LAUNCH_GRACE: Duration = Duration::from_secs(15);
 /// How often the poll runs while anything is open or waiting.
 const POLL_EVERY: Duration = Duration::from_secs(2);
+/// How long a stop waits for a Start still setting up its session.
+const GATE_WAIT: Duration = Duration::from_secs(60);
 
 /// What the poll last saw of one open record's start script.
 #[derive(Debug, Clone, Default)]
@@ -44,26 +55,55 @@ pub(crate) struct PendingAutoStart {
     pub done_file: PathBuf,
 }
 
-/// One environment to stop as its task is archived or removed: captured up
-/// front, so the background half never touches the workspace.
+/// One environment's stop: its stop copy, then its Start tab's session,
+/// ended exactly and confirmed gone. Captured up front, so the background
+/// half never touches the workspace.
+///
+/// Clones share one run: the first [`Self::run`] runs it and any other
+/// waits for that result. A Stop pressed before an archive is the archive's
+/// stop too, so the archive goes on only once it has ended.
 #[derive(Debug, Clone)]
 pub(crate) struct EnvStopJob {
     pub name: String,
-    pub files: EnvFiles,
-    pub cwd: PathBuf,
-    pub env: Vec<(String, String)>,
+    files: EnvFiles,
+    has_stop_copy: bool,
+    cwd: PathBuf,
+    env: Vec<(String, String)>,
+    session: String,
+    gate: Gate,
+    launcher: fn(&str) -> (String, Vec<String>),
+    end_session: fn(&str) -> Result<(), String>,
+    result: Arc<OnceLock<Result<(), String>>>,
 }
 
 impl EnvStopJob {
-    /// Run the stop copy. Blocking: run off-thread.
+    /// Run the stop, or wait for the run a clone started. Blocking: run
+    /// off-thread. It first waits for a Start still setting up the session.
     pub(crate) fn run(&self) -> Result<(), String> {
-        task_env::run_stop(
-            &self.files,
-            &self.cwd,
-            &self.env,
-            task_env::STOP_TIMEOUT,
-            worktrees::interactive_login_command,
-        )
+        self.result
+            .get_or_init(|| {
+                let Some(_hold) = self.gate.hold(GATE_WAIT) else {
+                    return Err("its start was still being set up".into());
+                };
+                let stopped = task_env::run_stop(
+                    &self.files,
+                    self.has_stop_copy,
+                    &self.cwd,
+                    &self.env,
+                    task_env::STOP_TIMEOUT,
+                    self.launcher,
+                );
+                // The Start tab ends either way. Without a stop script that
+                // is the whole cleanup, so it must be gone to count.
+                let ended = (self.end_session)(&self.session);
+                match (stopped, ended) {
+                    (Ok(()), Ok(())) => Ok(()),
+                    (Ok(()), Err(e)) => Err(e),
+                    (Err(e), Ok(())) => Err(e),
+                    (Err(e), Err(end)) => Err(format!("{e}\n{end}")),
+                }
+            })
+            .clone()
     }
 }
 
@@ -71,9 +111,15 @@ impl EnvStopJob {
 pub(crate) struct Envs {
     pub store: EnvStore,
     pub settings: EnvSettings,
+    /// Bumped by each switch toggle: a poll that read the settings before
+    /// it does not put the old value back on screen.
+    settings_gen: u64,
     watcher: Option<task_env::EnvWatcher>,
     pub live: HashMap<String, Live>,
-    pub stopping: HashSet<String>,
+    /// Stops in flight, by name (the record shows Stopping).
+    pub stops: HashMap<String, EnvStopJob>,
+    /// Each environment's gate, by name.
+    gates: HashMap<String, Gate>,
     pub launching: HashMap<String, Instant>,
     pub pending: Vec<PendingAutoStart>,
     /// Rows whose Show output is expanded, with the text shown.
@@ -105,9 +151,11 @@ impl Envs {
         Envs {
             store,
             settings: EnvSettings::load(data_dir),
+            settings_gen: 0,
             watcher,
             live: HashMap::new(),
-            stopping: HashSet::new(),
+            stops: HashMap::new(),
+            gates: HashMap::new(),
             launching,
             pending: Vec::new(),
             output: HashMap::new(),
@@ -119,13 +167,23 @@ impl Envs {
         }
     }
 
+    /// `name`'s gate.
+    fn gate(&mut self, name: &str) -> Gate {
+        self.gates.entry(name.to_string()).or_default().clone()
+    }
+
+    /// Whether a Start or a stop of `name` is in flight.
+    pub(crate) fn busy(&self, name: &str) -> bool {
+        self.stops.contains_key(name) || self.gates.get(name).is_some_and(Gate::is_held)
+    }
+
     /// The state `rec` shows now.
     pub(crate) fn state(&self, rec: &EnvRecord) -> EnvState {
         let live = self.live.get(&rec.name);
         task_env::state(&task_env::StateInput {
             open: rec.open,
             outcome: rec.outcome,
-            stopping: self.stopping.contains(&rec.name),
+            stopping: self.stops.contains_key(&rec.name),
             launching: self.launching.contains_key(&rec.name),
             runner_alive: live.is_some_and(|l| l.runner_alive),
             exit: live.and_then(|l| l.exit),
@@ -141,7 +199,7 @@ impl Envs {
     }
 
     /// The Start tab sessions of open records: quitting leaves them running.
-    pub(crate) fn sessions(&self) -> HashSet<String> {
+    pub(crate) fn sessions(&self) -> std::collections::HashSet<String> {
         self.store
             .records
             .iter()
@@ -175,14 +233,19 @@ pub(crate) fn expires_text(expires: u64, now: u64) -> String {
     }
 }
 
-/// The Environment rail icon's tooltip, for `open` open records of the
-/// selection and `left` entries left running from removed tasks.
-pub(crate) fn rail_tip(running: usize, left: usize) -> String {
-    match (running, left) {
-        (0, 0) => "Environment".into(),
-        (n, 0) => format!("Environment \u{b7} {n} running"),
-        (0, l) => format!("Environment \u{b7} {l} left running"),
-        (n, l) => format!("Environment \u{b7} {n} running, {l} left running"),
+/// The Environment rail icon's tooltip: how many of the selection's
+/// environments are running or failed, and how many are left running
+/// (the selection's and those from removed tasks).
+pub(crate) fn rail_tip(running: usize, failed: usize, left: usize) -> String {
+    let parts: Vec<String> = [(running, "running"), (failed, "failed"), (left, "left running")]
+        .into_iter()
+        .filter(|(n, _)| *n > 0)
+        .map(|(n, what)| format!("{n} {what}"))
+        .collect();
+    if parts.is_empty() {
+        "Environment".into()
+    } else {
+        format!("Environment \u{b7} {}", parts.join(", "))
     }
 }
 
@@ -199,6 +262,26 @@ pub(crate) fn start_tab_title(repo: &str, members: usize) -> String {
     } else {
         "Environment".into()
     }
+}
+
+/// The approved bytes of each script in `paths`, as the approval check
+/// read them; an error naming the first one that was missing.
+fn approved_scripts(paths: &[PathBuf], bytes: &ScriptBytes) -> Result<Vec<Script>, String> {
+    paths
+        .iter()
+        .map(|p| {
+            let bytes = bytes
+                .get(p)
+                .ok_or_else(|| format!("{} is missing", p.display()))?;
+            Ok(Script {
+                file_name: p
+                    .file_name()
+                    .map(|n| n.to_string_lossy().into_owned())
+                    .unwrap_or_else(|| "script".into()),
+                bytes: bytes.clone(),
+            })
+        })
+        .collect()
 }
 
 fn now_secs() -> u64 {
@@ -257,10 +340,11 @@ struct PollJob {
 /// What one poll found, off the UI thread.
 struct PollResult {
     sessions: Option<Vec<String>>,
-    /// name → (pid alive, exit, report, port answers)
+    /// name → (pid alive, exit, report, port answers, has pid)
     records: Vec<(String, bool, Option<i32>, Report, bool, bool)>,
     done: Vec<(String, Option<i32>)>,
     has_start: Vec<(String, bool)>,
+    settings: EnvSettings,
 }
 
 fn run_poll(job: PollJob) -> PollResult {
@@ -301,29 +385,45 @@ fn run_poll(job: PollJob) -> PollResult {
         records,
         done,
         has_start,
+        settings: EnvSettings::load(&job.data_dir),
     }
 }
 
-/// What a Start does off the UI thread, captured up front.
+/// What a Start does off the UI thread, captured up front. It holds the
+/// environment's gate until it is dropped, when the launch has ended.
 struct LaunchJob {
-    name: String,
     files: EnvFiles,
     env: Vec<(String, String)>,
     worktree: PathBuf,
-    start: Vec<PathBuf>,
-    stop: Vec<PathBuf>,
+    start: Vec<Script>,
+    stop: Vec<Script>,
     port: u16,
     warn_busy: bool,
     old_session: Option<String>,
     old_pid: Option<u32>,
     session: String,
+    _hold: GateHold,
+}
+
+/// How a launch went.
+#[derive(Debug)]
+enum Launched {
+    /// The runner's session is there; whether the port was busy.
+    Started { busy: bool },
+    /// It failed before the start script could run.
+    NotRun(String),
+    /// tmux failed or did not answer after it was asked to start the
+    /// runner: the script may be running. The record stays open.
+    Uncertain { error: String, session_alive: bool },
 }
 
 /// Ready the environment's folder and start its runner in a headless tmux
-/// session. Returns whether the port was busy. Blocking: run off-thread.
-fn launch(job: &LaunchJob) -> Result<bool, String> {
-    if let Some(old) = &job.old_session {
-        crate::tmux::kill_session(old);
+/// session. Blocking: run off-thread. Lets go of the gate as it returns.
+fn launch(job: LaunchJob) -> Launched {
+    if let Some(old) = &job.old_session
+        && let Err(e) = crate::tmux::kill_session_exact(old)
+    {
+        return Launched::NotRun(format!("the old Start tab did not end: {e}"));
     }
     // The old runner must be gone before its files are replaced (sh reads a
     // script as it runs) and before a plain server binds the port again.
@@ -334,16 +434,26 @@ fn launch(job: &LaunchJob) -> Result<bool, String> {
         }
     }
     let files = &job.files;
-    let io = |e: std::io::Error| e.to_string();
-    files.create().map_err(io)?;
-    let carried = task_env::carry_over(&files.read_report());
-    std::fs::write(files.report(), carried).map_err(io)?;
-    for stale in [files.exit(), files.pid()] {
-        let _ = std::fs::remove_file(stale);
+    let prepared = (|| -> Result<(), String> {
+        let io = |e: std::io::Error| e.to_string();
+        files.create().map_err(io)?;
+        let carried = task_env::carry_over(&files.read_report());
+        std::fs::write(files.report(), carried).map_err(io)?;
+        for stale in [files.exit(), files.pid()] {
+            match std::fs::remove_file(&stale) {
+                Err(e) if e.kind() != std::io::ErrorKind::NotFound => return Err(e.to_string()),
+                _ => {}
+            }
+        }
+        std::fs::write(files.start_log(), "").map_err(io)?;
+        task_env::copy_stop_script(&job.stop, files).map_err(|e| format!("stop copy: {e}"))?;
+        let start = task_env::copy_start_scripts(&job.start, files)
+            .map_err(|e| format!("start copy: {e}"))?;
+        task_env::write_runner(&job.env, &job.worktree, &start, files).map_err(io)
+    })();
+    if let Err(e) = prepared {
+        return Launched::NotRun(e);
     }
-    std::fs::write(files.start_log(), "").map_err(io)?;
-    task_env::copy_stop_script(&job.stop, files).map_err(|e| format!("stop copy: {e}"))?;
-    task_env::write_runner(&job.env, &job.worktree, &job.start, files).map_err(io)?;
     let busy = job.warn_busy && !port_free(job.port);
 
     let runner = files.runner().to_string_lossy().into_owned();
@@ -354,6 +464,8 @@ fn launch(job: &LaunchJob) -> Result<bool, String> {
         crate::tmux::shell_quote(&files.start_log().to_string_lossy())
     );
     let worktree = job.worktree.to_string_lossy().into_owned();
+    // Its one window, exactly: a bare name also matches longer ones.
+    let window = format!("{}:", crate::tmux::exact_target(&job.session));
     let mut argv: Vec<String> = vec![
         "new-session".into(),
         "-d".into(),
@@ -368,16 +480,32 @@ fn launch(job: &LaunchJob) -> Result<bool, String> {
     // exit, so even a start that fails at once keeps its output.
     argv.extend(
         [
-            ";", "set-option", "-w", "-t", &job.session, "remain-on-exit", "on", ";",
-            "pipe-pane", "-t", &job.session, "-o", &log,
+            ";", "set-option", "-w", "-t", &window, "remain-on-exit", "on", ";",
+            "pipe-pane", "-t", &window, "-o", &log,
         ]
         .map(String::from),
     );
     let argv: Vec<&str> = argv.iter().map(String::as_str).collect();
-    match crate::tmux::run_bounded(&argv, Duration::from_secs(5)) {
-        Some(out) if out.status.success() => Ok(busy),
-        Some(out) => Err(String::from_utf8_lossy(&out.stderr).trim().to_string()),
-        None => Err("tmux did not answer".into()),
+    let out = crate::tmux::run_bounded(&argv, Duration::from_secs(5));
+    if out.as_ref().is_some_and(|o| o.status.success()) {
+        return Launched::Started { busy };
+    }
+    let error = match &out {
+        Some(o) => String::from_utf8_lossy(&o.stderr).trim().to_string(),
+        None => "tmux did not answer".into(),
+    };
+    // new-session may have started the runner before a later step failed.
+    // Only a clear tmux error with no session and no sign of the runner
+    // means nothing ran.
+    let alive = crate::tmux::session_exists(&job.session);
+    let ran = files.read_pid().is_some() || files.read_exit().is_some();
+    if out.is_some() && alive == Some(false) && !ran {
+        Launched::NotRun(error)
+    } else {
+        Launched::Uncertain {
+            error,
+            session_alive: alive != Some(false),
+        }
     }
 }
 
@@ -449,18 +577,24 @@ impl HarnessWorkspace {
             })
             .unwrap_or_default();
         let left = self.env_left_from_removed().len();
-        let running = open.iter().filter(|s| **s == EnvState::Running).count();
+        let count = |state: EnvState| open.iter().filter(|s| **s == state).count();
         let mut mark = task_env::worst(open.iter().copied());
         if left > 0 {
             mark = Some(Mark::Red);
         }
-        let tip = rail_tip(running, left + open.iter().filter(|s| task_env::mark(**s) == Some(Mark::Red)).count());
+        let tip = rail_tip(
+            count(EnvState::Running),
+            count(EnvState::Failed),
+            left + count(EnvState::LeftRunning),
+        );
         (open.len() + left, mark, tip)
     }
 
     /// The members of `task` whose project's switch is on and that have a
-    /// start script: what starts with the task.
-    pub(crate) fn env_autostart_members(&self, task: &worktrees::Task) -> Vec<String> {
+    /// start script: what starts with the task. The switches are read from
+    /// disk, as another instance may have changed them.
+    pub(crate) fn env_autostart_members(&mut self, task: &worktrees::Task) -> Vec<String> {
+        self.envs.settings = EnvSettings::load(&self.data_dir);
         task.members
             .iter()
             .filter(|m| self.envs.settings.start_with_task(&m.repo))
@@ -491,8 +625,13 @@ impl HarnessWorkspace {
         }
         match task_env::autostart_decision(setup, self.envs_supported()) {
             task_env::AutoStart::StartNow => {
+                // A switch turned off (here or in another instance) while
+                // setup ran starts nothing.
+                self.envs.settings = EnvSettings::load(&self.data_dir);
                 for repo in repos {
-                    self.env_start(task_id, &repo, false, window, cx);
+                    if self.envs.settings.start_with_task(&repo) {
+                        self.env_start(task_id, &repo, false, window, cx);
+                    }
                 }
             }
             task_env::AutoStart::Wait => {
@@ -533,6 +672,10 @@ impl HarnessWorkspace {
             cx.notify();
             return;
         }
+        // A task being archived or removed starts nothing new.
+        if self.ending.contains_key(task_id) {
+            return;
+        }
         let Some(task) = self.task_store.get(task_id).cloned() else {
             return;
         };
@@ -547,8 +690,8 @@ impl HarnessWorkspace {
         else {
             return;
         };
-        let cfg = match HooksConfig::load_trusted(&repo_root, &self.data_dir, repo) {
-            Ok(cfg) => cfg,
+        let (cfg, bytes) = match HooksConfig::load_trusted_bytes(&repo_root, &self.data_dir, repo) {
+            Ok(loaded) => loaded,
             Err(HooksError::Untrusted {
                 repo_root,
                 scripts,
@@ -584,22 +727,22 @@ impl HarnessWorkspace {
             cx.notify();
             return;
         }
-        let existing = self.envs.store.find(task_id, repo).cloned();
-        if let Some(rec) = &existing
-            && (self.envs.stopping.contains(&rec.name) || self.envs.launching.contains_key(&rec.name))
+        // Only the bytes the approval check read run, never the files again.
+        let scripts = approved_scripts(&cfg.start, &bytes)
+            .and_then(|start| approved_scripts(&cfg.stop, &bytes).map(|stop| (start, stop)));
+        let (start, stop) = match scripts {
+            Ok(s) => s,
+            Err(e) => {
+                self.set_error_note(format!("environment {repo}: {e}"));
+                cx.notify();
+                return;
+            }
+        };
+        if let Some(rec) = self.envs.store.find(task_id, repo)
+            && (self.envs.busy(&rec.name) || self.envs.launching.contains_key(&rec.name))
         {
             return;
         }
-        let name = match &existing {
-            Some(rec) => rec.name.clone(),
-            None => task_env::env_name(&task.slug, repo, &self.envs.store.names()),
-        };
-        let Some(port) = task_env::reserve(&mut self.envs.store.ports, &name, port_free) else {
-            self.set_error_note(format!("environment {name}: no free port left"));
-            cx.notify();
-            return;
-        };
-        let files = EnvFiles::new(&self.data_dir, &name);
         let hook_env = HookEnv {
             repo_root,
             worktree: member.path.clone(),
@@ -608,68 +751,105 @@ impl HarnessWorkspace {
             task_id: Some(task_id.to_string()),
             home_worktree: task.home_path().map(Path::to_path_buf),
         };
-        let mut env: Vec<(String, String)> = hook_env.to_map().into_iter().collect();
-        env.extend(task_env::env_vars(&name, port, &files));
-        env.sort();
-
-        // The old Start tab closes; its session ends off-thread.
-        let old_session = existing
-            .as_ref()
-            .filter(|r| r.tab_id != 0)
-            .map(|r| {
-                self.env_remove_tab(&r.pane_key, r.tab_id, cx);
-                crate::tmux::session_name(&r.pane_key, r.tab_id)
-            });
-        let old_pid = files.read_pid();
         let pane_key = a2a_broker::task_member_pane_key(task_id, &member.worktree_id);
         let tab_id = self.next_tab_id();
         let session = crate::tmux::session_name(&pane_key, tab_id);
-        let was_open = existing.as_ref().is_some_and(|r| r.open);
-        // As the report file: only the id carries over.
-        let last_report = Report {
-            id: existing.as_ref().and_then(|r| r.last_report.id.clone()),
-            ..Report::default()
-        };
-        self.envs.store.upsert(EnvRecord {
-            name: name.clone(),
-            task_id: task_id.to_string(),
-            task_slug: task.slug.clone(),
-            task_name: task.name.clone(),
-            repo: repo.to_string(),
-            worktree: member.path.clone(),
-            pane_key: pane_key.clone(),
-            tab_id,
-            port,
-            opened_at: existing
-                .as_ref()
-                .filter(|r| r.open)
-                .map_or_else(now_secs, |r| r.opened_at),
-            open: true,
-            outcome: None,
-            has_stop_copy: !cfg.stop.is_empty(),
-            last_report,
-            last_stop_error: None,
-            env: env.clone(),
-            updated: 0,
+        let data_dir = self.data_dir.clone();
+        let has_stop_copy = !stop.is_empty();
+
+        // The name, its port and the open record are one transaction, so
+        // another instance can neither take the same port nor lose the
+        // record. Nothing runs unless it was saved.
+        let saved = self.envs.store.update(|s| {
+            let previous = s.find(task_id, repo).cloned();
+            let name = match &previous {
+                Some(rec) => rec.name.clone(),
+                None => task_env::env_name(&task.slug, repo, &s.names()),
+            };
+            let port = task_env::reserve(&mut s.ports, &name, port_free)
+                .ok_or_else(|| format!("environment {name}: no free port left"))?;
+            let files = EnvFiles::new(&data_dir, &name);
+            let mut env: Vec<(String, String)> = hook_env.to_map().into_iter().collect();
+            env.extend(task_env::env_vars(&name, port, &files));
+            env.sort();
+            let rec = EnvRecord {
+                name: name.clone(),
+                task_id: task_id.to_string(),
+                task_slug: task.slug.clone(),
+                task_name: task.name.clone(),
+                repo: repo.to_string(),
+                worktree: member.path.clone(),
+                pane_key: pane_key.clone(),
+                tab_id,
+                port,
+                opened_at: previous
+                    .as_ref()
+                    .filter(|r| r.open)
+                    .map_or_else(now_secs, |r| r.opened_at),
+                open: true,
+                outcome: None,
+                has_stop_copy,
+                // As the report file: only the id carries over.
+                last_report: Report {
+                    id: previous.as_ref().and_then(|r| r.last_report.id.clone()),
+                    ..Report::default()
+                },
+                last_stop_error: None,
+                env,
+                updated: 0,
+            };
+            s.upsert(rec.clone());
+            Ok::<_, String>((rec, previous))
         });
-        self.env_save();
+        // `previous` is what the record was before this Start (open or
+        // closed), to put back if nothing of this Start runs.
+        let (rec, previous) = match saved {
+            Ok(Ok(saved)) => saved,
+            Ok(Err(e)) => {
+                self.set_error_note(e);
+                cx.notify();
+                return;
+            }
+            Err(e) => {
+                self.set_error_note(format!("environment {repo} did not start: could not save it: {e}"));
+                cx.notify();
+                return;
+            }
+        };
+        let name = rec.name.clone();
+        let Some(hold) = self.envs.gate(&name).try_hold() else {
+            // Not reached: the UI thread checked it above.
+            return;
+        };
+        let files = EnvFiles::new(&self.data_dir, &name);
+
+        // The old Start tab closes; its session ends off-thread.
+        let old_session = match previous.as_ref().map(|r| (r.pane_key.clone(), r.tab_id)) {
+            Some((key, id)) if id != 0 => {
+                self.env_remove_tab(&key, id, cx);
+                Some(crate::tmux::session_name(&key, id))
+            }
+            _ => None,
+        };
+        let old_pid = files.read_pid();
         self.envs.launching.insert(name.clone(), Instant::now());
         self.envs.live.remove(&name);
         self.envs.notes.remove(&name);
         self.envs.output.remove(&name);
         let job = LaunchJob {
-            name: name.clone(),
             files,
-            env,
+            env: rec.env.clone(),
             worktree: member.path.clone(),
-            start: cfg.start.clone(),
-            stop: cfg.stop.clone(),
-            port,
+            start,
+            stop,
+            port: rec.port,
             warn_busy: !redeploy,
             old_session,
             old_pid,
             session: session.clone(),
+            _hold: hold,
         };
+        let port = rec.port;
         let title = start_tab_title(repo, task.members.len());
         let worktree = member.path.clone();
         self.set_note(format!(
@@ -678,34 +858,97 @@ impl HarnessWorkspace {
         ));
         cx.notify();
         cx.spawn_in(window, async move |view, cx| {
-            let result = cx.background_spawn(async move { launch(&job).map(|busy| (job, busy)) }).await;
-            let _ = view.update_in(cx, |ws, window, cx| match result {
-                Ok((job, busy)) => {
-                    if busy {
-                        ws.envs.notes.insert(
-                            job.name.clone(),
-                            format!("port {} is in use by another program", job.port),
-                        );
-                    }
+            let launched = cx.background_spawn(async move { launch(job) }).await;
+            let _ = view.update_in(cx, |ws, window, cx| {
+                if ws.env_launched(&name, tab_id, previous, launched, port) {
                     ws.env_attach_tab(&pane_key, tab_id, &session, &title, &worktree, window, cx);
-                    ws.set_note(format!("started environment {}", job.name));
-                    cx.notify();
                 }
-                Err(e) => {
-                    ws.envs.launching.remove(&name);
-                    // Nothing ran: a record this Start opened closes again.
-                    if !was_open && let Some(mut rec) = ws.envs.store.get(&name).cloned() {
-                        rec.open = false;
-                        rec.outcome = Some(Outcome::Stopped);
-                        ws.envs.store.upsert(rec);
-                        ws.env_save();
-                    }
-                    ws.set_error_note(format!("environment {name} did not start: {e}"));
-                    cx.notify();
-                }
+                cx.notify();
             });
         })
         .detach();
+    }
+
+    /// A launch ended: keep, roll back or close the record it opened, and
+    /// say how it went. Returns whether to attach its tab: only while this
+    /// Start is still the record's, no stop is ending it (a Stop or an
+    /// archive pressed meanwhile) and its session is there.
+    fn env_launched(
+        &mut self,
+        name: &str,
+        tab_id: u64,
+        previous: Option<EnvRecord>,
+        launched: Launched,
+        port: u16,
+    ) -> bool {
+        let this_start = self
+            .envs
+            .store
+            .get(name)
+            .is_some_and(|r| r.open && r.tab_id == tab_id);
+        let stopping = self.envs.stops.contains_key(name);
+        match launched {
+            Launched::NotRun(e) => {
+                self.envs.launching.remove(name);
+                // Nothing of this Start ran: the record goes back to what it
+                // was, and one this Start made closes again.
+                let saved = if this_start {
+                    self.envs.store.update(|s| {
+                        let Some(r) = s.get_mut(name).filter(|r| r.tab_id == tab_id) else {
+                            return;
+                        };
+                        match previous {
+                            Some(prev) => *r = prev,
+                            None => {
+                                r.open = false;
+                                r.outcome = Some(Outcome::Stopped);
+                            }
+                        }
+                    })
+                } else {
+                    Ok(())
+                };
+                match saved {
+                    Ok(()) => self.set_error_note(format!("environment {name} did not start: {e}")),
+                    Err(save) => self.set_error_note(format!(
+                        "environment {name} did not start: {e} (and could not be saved: {save})"
+                    )),
+                }
+                false
+            }
+            _ if !this_start || stopping => {
+                // A stop (or a later Start) has it now.
+                self.envs.launching.remove(name);
+                false
+            }
+            Launched::Started { busy } => {
+                if busy {
+                    self.envs
+                        .notes
+                        .insert(name.to_string(), format!("port {port} is in use by another program"));
+                }
+                // The grace for its pid starts now that the runner exists.
+                self.envs.launching.insert(name.to_string(), Instant::now());
+                self.set_note(format!("started environment {name}"));
+                true
+            }
+            Launched::Uncertain {
+                error,
+                session_alive,
+            } => {
+                // It may be running: the record stays open, so Stop and
+                // archive still run its stop copy.
+                if session_alive {
+                    self.envs.launching.insert(name.to_string(), Instant::now());
+                } else {
+                    self.envs.launching.remove(name);
+                }
+                self.set_error_note(format!(
+                    "environment {name} may have started ({error}); stop it to be sure"
+                ));
+                session_alive
+            }
+        }
     }
 
     /// Attach the Start tab for the session just made: into the pane when it
@@ -789,23 +1032,6 @@ impl HarnessWorkspace {
         }
     }
 
-    /// End `rec`'s Start tab: its session (off-thread) and its tab.
-    fn env_end_tab(&mut self, rec: &EnvRecord, cx: &mut Context<Self>) {
-        let session = crate::tmux::session_name(&rec.pane_key, rec.tab_id);
-        cx.background_spawn(async move { crate::tmux::kill_session(&session) })
-            .detach();
-        self.env_remove_tab(&rec.pane_key, rec.tab_id, cx);
-        if let Some(live) = self.envs.live.get_mut(&rec.name) {
-            live.runner_alive = false;
-        }
-    }
-
-    fn env_save(&mut self) {
-        if let Err(e) = self.envs.store.save() {
-            log::warn!("could not save environments: {e}");
-        }
-    }
-
     /// Redeploy `name`: end its start script and run start again, without
     /// stop, keeping the record and its id.
     pub(crate) fn env_redeploy(&mut self, name: &str, window: &mut Window, cx: &mut Context<Self>) {
@@ -816,12 +1042,12 @@ impl HarnessWorkspace {
     }
 
     /// Stop `name` (Retry too): run its stop copy off-thread, then end its
-    /// Start tab; close the record on success, else leave it running.
+    /// Start tab; close the record on success, else leave it running. A
+    /// Start still setting up its session is waited for.
     pub(crate) fn env_stop(&mut self, name: &str, cx: &mut Context<Self>) {
         let Some(job) = self.env_stop_job(name) else {
             return;
         };
-        self.envs.stopping.insert(name.to_string());
         self.envs.launching.remove(name);
         self.envs.output.remove(name);
         self.set_note(format!("stopping environment {name}…"));
@@ -834,24 +1060,33 @@ impl HarnessWorkspace {
         .detach();
     }
 
-    /// What stopping `name` needs, when its record is open and not
-    /// stopping already.
-    fn env_stop_job(&self, name: &str) -> Option<EnvStopJob> {
-        let rec = self.envs.store.get(name)?;
-        if !rec.open || self.envs.stopping.contains(name) {
+    /// A new stop of `name`, recorded as in flight, when its record is open
+    /// and no stop of it is in flight.
+    fn env_stop_job(&mut self, name: &str) -> Option<EnvStopJob> {
+        if self.envs.stops.contains_key(name) {
             return None;
         }
-        Some(EnvStopJob {
+        let rec = self.envs.store.get(name).filter(|r| r.open)?.clone();
+        let job = EnvStopJob {
             name: name.to_string(),
             files: EnvFiles::new(&self.data_dir, name),
+            has_stop_copy: rec.has_stop_copy,
             cwd: rec.worktree.clone(),
             env: rec.env.clone(),
-        })
+            session: crate::tmux::session_name(&rec.pane_key, rec.tab_id),
+            gate: self.envs.gate(name),
+            launcher: worktrees::interactive_login_command,
+            end_session: crate::tmux::kill_session_exact,
+            result: Arc::default(),
+        };
+        self.envs.stops.insert(name.to_string(), job.clone());
+        Some(job)
     }
 
     /// A stop finished: close the record, or leave it running with the
     /// error. `note` says so in the toast (archive and remove fold it into
-    /// their own note).
+    /// their own note). A Stop and the archive after it share one result,
+    /// so the second call finds the record closed and changes nothing.
     pub(crate) fn env_stop_done(
         &mut self,
         name: &str,
@@ -859,42 +1094,50 @@ impl HarnessWorkspace {
         note: bool,
         cx: &mut Context<Self>,
     ) {
-        self.envs.stopping.remove(name);
-        let Some(mut rec) = self.envs.store.get(name).cloned() else {
+        self.envs.stops.remove(name);
+        self.envs.launching.remove(name);
+        let Some(rec) = self.envs.store.get(name).cloned().filter(|r| r.open) else {
+            cx.notify();
             return;
         };
-        self.env_end_tab(&rec, cx);
-        rec.last_report = self.envs.report(&rec).clone();
-        match result {
-            Ok(()) => {
-                rec.open = false;
-                rec.outcome = Some(Outcome::Stopped);
-                rec.last_stop_error = None;
-                self.envs.live.remove(name);
-                if note {
-                    self.set_note(format!("stopped environment {name}"));
-                }
-            }
-            Err(e) => {
-                rec.last_stop_error = Some(e);
-                if note {
-                    self.set_error_note(format!("environment {name} left running"));
-                }
-            }
+        // Its session was ended by the stop: only the tab is left.
+        self.env_remove_tab(&rec.pane_key, rec.tab_id, cx);
+        if let Some(live) = self.envs.live.get_mut(name) {
+            live.runner_alive = false;
         }
-        self.envs.store.upsert(rec);
+        let report = self.envs.report(&rec).clone();
+        let ok = result.is_ok();
+        let saved = self.envs.store.update(|s| {
+            let Some(r) = s.get_mut(name).filter(|r| r.open && r.tab_id == rec.tab_id) else {
+                return;
+            };
+            r.last_report = report;
+            match result {
+                Ok(()) => {
+                    r.open = false;
+                    r.outcome = Some(Outcome::Stopped);
+                    r.last_stop_error = None;
+                }
+                Err(e) => r.last_stop_error = Some(e),
+            }
+        });
+        if let Err(e) = saved {
+            self.set_error_note(format!("environment {name}: could not save its stop: {e}"));
+        } else if ok {
+            self.envs.live.remove(name);
+            if note {
+                self.set_note(format!("stopped environment {name}"));
+            }
+        } else if note {
+            self.set_error_note(format!("environment {name} left running"));
+        }
         self.env_forget_closed();
-        self.env_save();
         cx.notify();
     }
 
     /// A task was removed: its closed records go now, not at the next poll.
     pub(crate) fn env_task_removed(&mut self) {
-        let before = self.envs.store.records.len();
         self.env_forget_closed();
-        if before != self.envs.store.records.len() {
-            self.env_save();
-        }
     }
 
     /// Closed records whose task was removed go, with their folder and port.
@@ -907,9 +1150,31 @@ impl HarnessWorkspace {
             .filter(|r| !r.open && self.task_store.get(&r.task_id).is_none())
             .map(|r| r.name.clone())
             .collect();
-        for name in gone {
-            self.envs.store.remove(&name);
+        if gone.is_empty() {
+            return;
+        }
+        let removed = self.envs.store.update(|s| {
+            // Only what is still closed in the latest copy.
+            let names: Vec<String> = gone
+                .iter()
+                .filter(|n| s.get(n).is_some_and(|r| !r.open))
+                .cloned()
+                .collect();
+            for name in &names {
+                s.remove(name);
+            }
+            names
+        });
+        let names = match removed {
+            Ok(names) => names,
+            Err(e) => {
+                log::warn!("could not save environments: {e}");
+                return;
+            }
+        };
+        for name in names {
             self.envs.live.remove(&name);
+            self.envs.gates.remove(&name);
             if let Err(e) = EnvFiles::new(&self.data_dir, &name).remove() {
                 log::warn!("could not remove environment folder {name}: {e}");
             }
@@ -920,20 +1185,28 @@ impl HarnessWorkspace {
     /// confirmation).
     pub(crate) fn env_dismiss(&mut self, name: &str, cx: &mut Context<Self>) {
         self.envs.confirm_dismiss = None;
-        if let Some(mut rec) = self.envs.store.get(name).cloned() {
-            rec.open = false;
-            rec.outcome = Some(Outcome::Stopped);
-            rec.last_stop_error = None;
-            self.envs.store.upsert(rec);
-            self.env_forget_closed();
-            self.env_save();
+        if self.envs.busy(name) {
+            return;
         }
-        self.set_note(format!("dismissed environment {name}"));
+        let saved = self.envs.store.update(|s| {
+            if let Some(r) = s.get_mut(name) {
+                r.open = false;
+                r.outcome = Some(Outcome::Stopped);
+                r.last_stop_error = None;
+            }
+        });
+        match saved {
+            Ok(()) => {
+                self.env_forget_closed();
+                self.set_note(format!("dismissed environment {name}"));
+            }
+            Err(e) => self.set_error_note(format!("environment {name}: could not save it: {e}")),
+        }
         cx.notify();
     }
 
     /// Show output: the Start tab when it is live, else the log's tail in
-    /// the row (toggled).
+    /// the row (toggled), read off the UI thread.
     pub(crate) fn env_show_output(&mut self, name: &str, window: &mut Window, cx: &mut Context<Self>) {
         let Some(rec) = self.envs.store.get(name).cloned() else {
             return;
@@ -964,19 +1237,27 @@ impl HarnessWorkspace {
             return;
         }
         let files = EnvFiles::new(&self.data_dir, name);
-        // After a stop, its log; else the start's.
-        let stopped = files.stop_log().is_file()
-            && std::fs::metadata(files.stop_log())
-                .and_then(|m| m.modified())
-                .ok()
-                > std::fs::metadata(files.start_log()).and_then(|m| m.modified()).ok();
-        let log = if stopped { files.stop_log() } else { files.start_log() };
-        let text = task_env::tail_lines(&log, OUTPUT_LINES);
-        self.envs.output.insert(
-            name.to_string(),
-            if text.trim().is_empty() { "(no output)".into() } else { text },
-        );
-        cx.notify();
+        let name = name.to_string();
+        cx.spawn(async move |view, cx| {
+            let text = cx
+                .background_spawn(async move {
+                    // After a stop, its log; else the start's.
+                    let modified = |p: PathBuf| std::fs::metadata(p).and_then(|m| m.modified()).ok();
+                    let stopped = modified(files.stop_log()).is_some()
+                        && modified(files.stop_log()) > modified(files.start_log());
+                    let log = if stopped { files.stop_log() } else { files.start_log() };
+                    task_env::tail_lines(&log, OUTPUT_LINES)
+                })
+                .await;
+            let _ = view.update(cx, |ws, cx| {
+                ws.envs.output.insert(
+                    name,
+                    if text.trim().is_empty() { "(no output)".into() } else { text },
+                );
+                cx.notify();
+            });
+        })
+        .detach();
     }
 
     pub(crate) fn env_open(&mut self, url: &str, cx: &mut Context<Self>) {
@@ -990,34 +1271,48 @@ impl HarnessWorkspace {
     }
 
     /// Toggle project `repo`'s Start with the task switch. Not part of the
-    /// hooks file, so it asks for no approval.
+    /// hooks file, so it asks for no approval. Set in the settings on disk,
+    /// so another instance's switches are kept.
     pub(crate) fn env_toggle_start_with_task(&mut self, repo: &str, cx: &mut Context<Self>) {
         let on = !self.envs.settings.start_with_task(repo);
-        self.envs.settings.set_start_with_task(repo, on);
-        if let Err(e) = self.envs.settings.save(&self.data_dir) {
-            self.set_error_note(format!("could not save the switch: {e}"));
+        self.envs.settings_gen += 1;
+        match EnvSettings::set_saved(&self.data_dir, repo, on) {
+            Ok(fresh) => self.envs.settings = fresh,
+            Err(e) => self.set_error_note(format!("could not save the switch: {e}")),
         }
         cx.notify();
     }
 
     /// The task is being archived or removed: what to stop first, marked
-    /// Stopping. Its pending auto-start goes. An archived task's records
-    /// were stopped when it was archived, so removing it stops nothing new.
-    pub(crate) fn env_jobs_for_end(&mut self, task_id: &str, archived: bool) -> Vec<EnvStopJob> {
+    /// Stopping. A stop already in flight is shared, so the end waits for
+    /// it. Each Start tab is taken out of its pane now, so the pane
+    /// teardown leaves its session for the stop, which ends it after the
+    /// stop script ran. Its pending auto-start goes. An archived task's
+    /// records were stopped when it was archived, so removing it stops
+    /// nothing new.
+    pub(crate) fn env_jobs_for_end(
+        &mut self,
+        task_id: &str,
+        archived: bool,
+        cx: &mut Context<Self>,
+    ) -> Vec<EnvStopJob> {
         self.env_drop_pending(task_id);
         if archived {
             return Vec::new();
         }
-        let names: Vec<String> = self
-            .envs
-            .store
-            .open_for_task(task_id)
-            .map(|r| r.name.clone())
-            .collect();
-        let jobs: Vec<EnvStopJob> = names.iter().filter_map(|n| self.env_stop_job(n)).collect();
-        for job in &jobs {
-            self.envs.stopping.insert(job.name.clone());
-            self.envs.launching.remove(&job.name);
+        let recs: Vec<EnvRecord> = self.envs.store.open_for_task(task_id).cloned().collect();
+        let mut jobs = Vec::new();
+        for rec in recs {
+            let job = match self.envs.stops.get(&rec.name) {
+                Some(job) => job.clone(),
+                None => match self.env_stop_job(&rec.name) {
+                    Some(job) => job,
+                    None => continue,
+                },
+            };
+            self.envs.launching.remove(&rec.name);
+            self.env_remove_tab(&rec.pane_key, rec.tab_id, cx);
+            jobs.push(job);
         }
         jobs
     }
@@ -1043,6 +1338,8 @@ impl HarnessWorkspace {
         self.envs.last_poll = Some(Instant::now());
         // Another instance's starts and stops.
         self.envs.store.reload();
+        // A record whose Start is still setting up its session is left out:
+        // its files are about to be replaced, so they say nothing yet.
         let job = PollJob {
             data_dir: self.data_dir.clone(),
             records: self
@@ -1050,7 +1347,7 @@ impl HarnessWorkspace {
                 .store
                 .records
                 .iter()
-                .filter(|r| r.open)
+                .filter(|r| r.open && !self.envs.gates.get(&r.name).is_some_and(Gate::is_held))
                 .map(|r| {
                     (
                         r.name.clone(),
@@ -1078,11 +1375,12 @@ impl HarnessWorkspace {
             .iter()
             .map(|(n, _, s, _)| (n.clone(), s.clone()))
             .collect();
+        let settings_gen = self.envs.settings_gen;
         cx.spawn_in(window, async move |view, cx| {
             let result = cx.background_spawn(async move { run_poll(job) }).await;
             let _ = view.update_in(cx, |ws, window, cx| {
                 ws.envs.polling = false;
-                ws.env_apply_poll(result, sessions, window, cx);
+                ws.env_apply_poll(result, sessions, settings_gen, window, cx);
             });
         })
         .detach();
@@ -1092,19 +1390,28 @@ impl HarnessWorkspace {
         &mut self,
         result: PollResult,
         sessions: HashMap<String, String>,
+        settings_gen: u64,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
         self.envs.has_start = result.has_start.into_iter().collect();
-        let mut dirty = false;
+        if settings_gen == self.envs.settings_gen {
+            self.envs.settings = result.settings;
+        }
+        // Report changes and records that ended, saved together below:
+        // (name, tab, report, ended).
+        let mut changes: Vec<(String, u64, Report, bool)> = Vec::new();
         for (name, pid_alive, exit, report, answers, has_pid) in result.records {
-            let Some(mut rec) = self.envs.store.get(&name).cloned() else {
+            let Some(rec) = self.envs.store.get(&name).cloned() else {
                 continue;
             };
             let session = sessions.get(&name).cloned().unwrap_or_default();
             // A Start or Redeploy since the poll began: its files and tab
             // are new, so this result is not about them.
-            if crate::tmux::session_name(&rec.pane_key, rec.tab_id) != session {
+            if crate::tmux::session_name(&rec.pane_key, rec.tab_id) != session
+                || !rec.open
+                || self.envs.gates.get(&name).is_some_and(Gate::is_held)
+            {
                 continue;
             }
             let previous = self.envs.live.get(&name).map(|l| l.runner_alive);
@@ -1125,33 +1432,38 @@ impl HarnessWorkspace {
             {
                 self.env_remove_tab(&rec.pane_key, rec.tab_id, cx);
             }
-            if rec.last_report != report {
-                rec.last_report = report.clone();
-                self.envs.store.upsert(rec.clone());
-                dirty = true;
-            }
             self.envs.live.insert(
                 name.clone(),
                 Live {
                     runner_alive,
                     exit,
-                    report,
+                    report: report.clone(),
                     port_answers: answers,
                 },
             );
-            if self.envs.state(&rec) == EnvState::Ended {
-                rec.open = false;
-                rec.outcome = Some(Outcome::Ended);
-                self.envs.store.upsert(rec);
-                dirty = true;
+            let ended = self.envs.state(&rec) == EnvState::Ended;
+            if ended || rec.last_report != report {
+                changes.push((name, rec.tab_id, report, ended));
             }
         }
-        let before = self.envs.store.records.len();
-        self.env_forget_closed();
-        dirty |= before != self.envs.store.records.len();
-        if dirty {
-            self.env_save();
+        if !changes.is_empty() {
+            let saved = self.envs.store.update(|s| {
+                for (name, tab_id, report, ended) in changes {
+                    let Some(r) = s.get_mut(&name).filter(|r| r.open && r.tab_id == tab_id) else {
+                        continue;
+                    };
+                    r.last_report = report;
+                    if ended {
+                        r.open = false;
+                        r.outcome = Some(Outcome::Ended);
+                    }
+                }
+            });
+            if let Err(e) = saved {
+                log::warn!("could not save environments: {e}");
+            }
         }
+        self.env_forget_closed();
         for (task_id, code) in result.done {
             let Some(code) = code else { continue };
             let Some(pending) = self.envs.pending.iter().find(|p| p.task_id == task_id).cloned() else {
@@ -1220,11 +1532,125 @@ mod tests {
     }
 
     #[test]
-    fn the_rail_tip_counts_running_and_left_running() {
-        assert_eq!(rail_tip(0, 0), "Environment");
-        assert_eq!(rail_tip(2, 0), "Environment \u{b7} 2 running");
-        assert_eq!(rail_tip(0, 1), "Environment \u{b7} 1 left running");
-        assert_eq!(rail_tip(1, 1), "Environment \u{b7} 1 running, 1 left running");
+    fn the_rail_tip_counts_running_failed_and_left_running() {
+        assert_eq!(rail_tip(0, 0, 0), "Environment");
+        assert_eq!(rail_tip(2, 0, 0), "Environment \u{b7} 2 running");
+        assert_eq!(rail_tip(0, 0, 1), "Environment \u{b7} 1 left running");
+        assert_eq!(rail_tip(1, 0, 1), "Environment \u{b7} 1 running, 1 left running");
+        assert_eq!(rail_tip(0, 1, 0), "Environment \u{b7} 1 failed", "failed is not left running");
+        assert_eq!(rail_tip(1, 1, 2), "Environment \u{b7} 1 running, 1 failed, 2 left running");
+    }
+
+    #[test]
+    fn only_the_approved_bytes_are_handed_to_a_start() {
+        let a = PathBuf::from("/repo/hooks/start.sh");
+        let missing = PathBuf::from("/repo/hooks/gone.sh");
+        let bytes = ScriptBytes(vec![(a.clone(), Some(b"approved".to_vec())), (missing.clone(), None)]);
+        let scripts = approved_scripts(std::slice::from_ref(&a), &bytes).unwrap();
+        assert_eq!(scripts, vec![Script { file_name: "start.sh".into(), bytes: b"approved".to_vec() }]);
+        let err = approved_scripts(&[a, missing], &bytes).unwrap_err();
+        assert!(err.contains("gone.sh is missing"), "{err}");
+    }
+
+    #[cfg(unix)]
+    mod stop_job {
+        use super::*;
+        use std::fs;
+
+        fn sh(line: &str) -> (String, Vec<String>) {
+            ("sh".into(), vec!["-c".into(), line.into()])
+        }
+        fn ended(_: &str) -> Result<(), String> {
+            Ok(())
+        }
+        fn still_there(name: &str) -> Result<(), String> {
+            Err(format!("its tmux session {name} is still running"))
+        }
+
+        /// A stop job for environment `e` under `tmp`, with `stop` as its
+        /// stop copy (none when `None`).
+        fn job(tmp: &Path, stop: Option<&str>, gate: Gate) -> EnvStopJob {
+            let files = EnvFiles::new(tmp, "e");
+            let src: Vec<Script> = stop
+                .map(|b| Script { file_name: "stop.sh".into(), bytes: b.as_bytes().to_vec() })
+                .into_iter()
+                .collect();
+            task_env::copy_stop_script(&src, &files).unwrap();
+            EnvStopJob {
+                name: "e".into(),
+                files,
+                has_stop_copy: stop.is_some(),
+                cwd: tmp.join("wt"),
+                env: vec![("WT".into(), tmp.join("wt").to_string_lossy().into_owned())],
+                session: "harness_x_1".into(),
+                gate,
+                launcher: sh,
+                end_session: ended,
+                result: Arc::default(),
+            }
+        }
+
+        #[test]
+        fn an_archive_waits_for_a_stop_in_flight_and_shares_its_result() {
+            let tmp = tempfile::tempdir().unwrap();
+            let wt = tmp.path().join("wt");
+            fs::create_dir_all(&wt).unwrap();
+            fs::write(wt.join("marker"), "still here\n").unwrap();
+            let runs = tmp.path().join("runs");
+            let stop = format!(
+                "#!/bin/sh\nsleep 0.4\necho run >> '{}'\ncat \"$WT/marker\"\n",
+                runs.display()
+            );
+            let job = job(tmp.path(), Some(&stop), Gate::new());
+            // Stop is pressed: its run starts.
+            let manual = {
+                let job = job.clone();
+                std::thread::spawn(move || job.run())
+            };
+            std::thread::sleep(Duration::from_millis(100));
+            // The archive gets the same job: it waits for that run, and only
+            // then would teardown and git remove the worktree.
+            let archive = job.run();
+            fs::remove_dir_all(&wt).unwrap();
+            assert_eq!(archive, Ok(()), "the stop read the worktree before it went");
+            assert_eq!(manual.join().unwrap(), Ok(()));
+            assert_eq!(fs::read_to_string(&runs).unwrap(), "run\n", "the stop ran once");
+        }
+
+        #[test]
+        fn a_stop_waits_for_a_launch_still_setting_up() {
+            let tmp = tempfile::tempdir().unwrap();
+            let gate = Gate::new();
+            let launch = gate.try_hold().unwrap();
+            let job = job(tmp.path(), Some("#!/bin/sh\ncat \"$0.from-launch\"\n"), gate);
+            let stop = {
+                let job = job.clone();
+                std::thread::spawn(move || job.run())
+            };
+            std::thread::sleep(Duration::from_millis(150));
+            // The launch writes what the stop needs, then lets go.
+            fs::write(job.files.dir.join("stop.sh.from-launch"), "ok\n").unwrap();
+            drop(launch);
+            assert_eq!(stop.join().unwrap(), Ok(()));
+        }
+
+        #[test]
+        fn a_start_tab_that_does_not_end_keeps_the_record_open() {
+            let tmp = tempfile::tempdir().unwrap();
+            // No stop script: ending the session is the whole cleanup.
+            let mut job = job(tmp.path(), None, Gate::new());
+            job.end_session = still_there;
+            let err = job.run().unwrap_err();
+            assert!(err.contains("still running"), "{err}");
+        }
+
+        #[test]
+        fn a_lost_stop_copy_keeps_the_record_open() {
+            let tmp = tempfile::tempdir().unwrap();
+            let job = job(tmp.path(), Some("#!/bin/sh\n"), Gate::new());
+            fs::remove_file(job.files.stop_script()).unwrap();
+            assert!(job.run().is_err());
+        }
     }
 
     #[test]

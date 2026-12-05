@@ -18,18 +18,26 @@ pub const STOP_TIMEOUT: Duration = Duration::from_secs(120);
 /// shell as setup does. `cwd` is the worktree when it still exists, else the
 /// environment's folder. `env` is what start got. Output goes to `stop.log`.
 ///
-/// `Ok` when it exited 0, or when there is no stop copy. Otherwise the
-/// error, with the log's last lines; after `timeout` the stop is killed.
+/// `has_copy` is the record's `has_stop_copy`: a copy was taken at Start.
+///
+/// `Ok` when it exited 0, or when the record was started without a stop
+/// script. A copy the record expects but that is missing or unreadable is
+/// a failed stop, so the record stays open. Otherwise the error, with the
+/// log's last lines; after `timeout` the stop is killed.
 pub fn run_stop(
     files: &EnvFiles,
+    has_copy: bool,
     cwd: &Path,
     env: &[(String, String)],
     timeout: Duration,
     launcher: impl Fn(&str) -> (String, Vec<String>),
 ) -> Result<(), String> {
     let script = files.stop_script();
-    if !script.is_file() {
+    if !has_copy {
         return Ok(());
+    }
+    if let Err(e) = fs::File::open(&script) {
+        return Err(format!("the stop copy {} could not be read: {e}", script.display()));
     }
     let cwd = if cwd.is_dir() { cwd } else { files.dir.as_path() };
     let log = fs::File::create(files.stop_log()).map_err(|e| format!("stop log: {e}"))?;
@@ -94,9 +102,8 @@ mod tests {
 
     fn with_stop(body: &str) -> (tempfile::TempDir, EnvFiles) {
         let tmp = tempfile::tempdir().unwrap();
-        let src = tmp.path().join("stop-src.sh");
-        fs::write(&src, body).unwrap();
         let files = EnvFiles::new(tmp.path(), "e");
+        let src = crate::Script { file_name: "stop.sh".into(), bytes: body.as_bytes().to_vec() };
         crate::copy_stop_script(&[src], &files).unwrap();
         (tmp, files)
     }
@@ -105,7 +112,7 @@ mod tests {
     fn a_passing_stop_is_ok_and_gets_the_values() {
         let (tmp, files) = with_stop("#!/bin/sh\necho \"stopping $HARNESS_ENV_NAME in $(pwd)\"\n");
         let env = vec![("HARNESS_ENV_NAME".to_string(), "oo-x".to_string())];
-        run_stop(&files, tmp.path(), &env, STOP_TIMEOUT, sh).unwrap();
+        run_stop(&files, true, tmp.path(), &env, STOP_TIMEOUT, sh).unwrap();
         let log = fs::read_to_string(files.stop_log()).unwrap();
         assert!(log.contains("stopping oo-x in"), "{log}");
     }
@@ -113,22 +120,30 @@ mod tests {
     #[test]
     fn a_failing_stop_returns_its_output() {
         let (tmp, files) = with_stop("#!/bin/sh\necho 'vm-1 still there' >&2\nexit 4\n");
-        let err = run_stop(&files, tmp.path(), &[], STOP_TIMEOUT, sh).unwrap_err();
+        let err = run_stop(&files, true, tmp.path(), &[], STOP_TIMEOUT, sh).unwrap_err();
         assert!(err.starts_with("stop exited with status 4"), "{err}");
         assert!(err.contains("vm-1 still there"), "{err}");
     }
 
     #[test]
-    fn no_stop_copy_is_ok() {
+    fn a_record_started_without_a_stop_script_stops_ok() {
         let tmp = tempfile::tempdir().unwrap();
         let files = EnvFiles::new(tmp.path(), "e");
-        assert!(run_stop(&files, tmp.path(), &[], STOP_TIMEOUT, sh).is_ok());
+        assert!(run_stop(&files, false, tmp.path(), &[], STOP_TIMEOUT, sh).is_ok());
+    }
+
+    #[test]
+    fn a_lost_stop_copy_is_a_failed_stop() {
+        let (tmp, files) = with_stop("#!/bin/sh\n");
+        fs::remove_file(files.stop_script()).unwrap();
+        let err = run_stop(&files, true, tmp.path(), &[], STOP_TIMEOUT, sh).unwrap_err();
+        assert!(err.contains("could not be read"), "{err}");
     }
 
     #[test]
     fn a_gone_worktree_runs_stop_in_the_environment_folder() {
         let (tmp, files) = with_stop("#!/bin/sh\npwd\n");
-        run_stop(&files, &tmp.path().join("gone"), &[], STOP_TIMEOUT, sh).unwrap();
+        run_stop(&files, true, &tmp.path().join("gone"), &[], STOP_TIMEOUT, sh).unwrap();
         let log = fs::read_to_string(files.stop_log()).unwrap();
         assert!(log.trim().ends_with("/environments/e"), "{log}");
     }
@@ -137,7 +152,7 @@ mod tests {
     fn a_slow_stop_times_out() {
         let (tmp, files) = with_stop("#!/bin/sh\nsleep 30\n");
         let started = Instant::now();
-        let err = run_stop(&files, tmp.path(), &[], Duration::from_millis(300), sh).unwrap_err();
+        let err = run_stop(&files, true, tmp.path(), &[], Duration::from_millis(300), sh).unwrap_err();
         assert!(err.starts_with("stop timed out"), "{err}");
         assert!(started.elapsed() < Duration::from_secs(10));
     }

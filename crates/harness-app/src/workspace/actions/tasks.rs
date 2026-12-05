@@ -854,7 +854,7 @@ impl HarnessWorkspace {
                 .unwrap_or_default(),
             _ => Vec::new(),
         };
-        let auto_task = r.task_id.clone().filter(|_| !auto.is_empty());
+        let mut auto_task = r.task_id.clone().filter(|_| !auto.is_empty());
         let mut untrusted: Vec<super::HookApproval> = Vec::new();
         // The task's folder (its setup script's cwd) and own hooks, the
         // runner file, and each worktree's repo with its hook env.
@@ -936,6 +936,9 @@ impl HarnessWorkspace {
         };
 
         let mut members: Vec<(HookEnv, Vec<PathBuf>)> = Vec::new();
+        // A member whose hooks did not load: the task's setup is not known
+        // whole, so no environment starts with it.
+        let mut config_failed = false;
         for (repo, env) in &targets {
             match HooksConfig::load_trusted(&env.repo_root, &self.data_dir, repo) {
                 Ok(hooks) => {
@@ -953,10 +956,14 @@ impl HarnessWorkspace {
                     });
                 }
                 Err(e) => {
+                    config_failed = true;
                     self.set_error_note(format!("hooks load {repo}: {e}"));
                     cx.notify();
                 }
             }
+        }
+        if config_failed && let Some(tid) = auto_task.take() {
+            self.env_autostart(&tid, auto.clone(), task_env::SetupOutcome::ConfigError, None, window, cx);
         }
         // No hook runs unapproved (a repo's committed ones, its local
         // override, the task's own scripts): hold everything until the user

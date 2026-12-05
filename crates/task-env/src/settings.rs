@@ -36,6 +36,17 @@ impl EnvSettings {
         crate::write_atomic(&Self::path(data_dir), &json)
     }
 
+    /// Set project `repo`'s switch in the settings on disk, under the
+    /// environments lock, and return them: another instance's switches are
+    /// kept as it last saved them.
+    pub fn set_saved(data_dir: &Path, repo: &str, on: bool) -> io::Result<Self> {
+        let _lock = crate::lock(data_dir)?;
+        let mut fresh = Self::load(data_dir);
+        fresh.set_start_with_task(repo, on);
+        fresh.save(data_dir)?;
+        Ok(fresh)
+    }
+
     /// Whether project `repo`'s switch is on.
     pub fn start_with_task(&self, repo: &str) -> bool {
         self.start_with_task.iter().any(|r| r == repo)
@@ -68,6 +79,21 @@ mod tests {
         back.set_start_with_task("web", false);
         back.save(tmp.path()).unwrap();
         assert!(!EnvSettings::load(tmp.path()).start_with_task("web"));
+    }
+
+    #[test]
+    fn a_switch_set_in_one_instance_is_not_undone_by_another() {
+        let tmp = tempfile::tempdir().unwrap();
+        // Both instances loaded "web" on.
+        EnvSettings::set_saved(tmp.path(), "web", true).unwrap();
+        let release = EnvSettings::load(tmp.path());
+        assert!(release.start_with_task("web"));
+        // Dev turns it off; release then turns on an unrelated project.
+        EnvSettings::set_saved(tmp.path(), "web", false).unwrap();
+        let after = EnvSettings::set_saved(tmp.path(), "api", true).unwrap();
+        assert!(!after.start_with_task("web"), "the old value is not saved again");
+        assert!(after.start_with_task("api"));
+        assert_eq!(EnvSettings::load(tmp.path()), after);
     }
 
     #[test]

@@ -14,6 +14,9 @@ pub enum SetupOutcome {
     Declined,
     /// Setup could not be typed into its shell tab.
     TypingFailed,
+    /// A member's hooks could not be loaded, so the task's whole setup is
+    /// not known (the load error is already on screen).
+    ConfigError,
 }
 
 /// What to do about the switched-on members' environments.
@@ -42,7 +45,9 @@ pub fn autostart_decision(setup: SetupOutcome, has_tmux: bool) -> AutoStart {
         SetupOutcome::NoSetup | SetupOutcome::Exited(0) => AutoStart::StartNow,
         SetupOutcome::Running => AutoStart::Wait,
         SetupOutcome::Exited(_) => AutoStart::Skip(Some(SETUP_FAILED)),
-        SetupOutcome::Declined | SetupOutcome::TypingFailed => AutoStart::Skip(None),
+        SetupOutcome::Declined | SetupOutcome::TypingFailed | SetupOutcome::ConfigError => {
+            AutoStart::Skip(None)
+        }
     }
 }
 
@@ -78,6 +83,10 @@ mod tests {
     #[test]
     fn a_setup_that_could_not_be_typed_starts_nothing() {
         assert_eq!(autostart_decision(SetupOutcome::TypingFailed, true), AutoStart::Skip(None));
+    }
+    #[test]
+    fn a_member_whose_hooks_did_not_load_starts_nothing() {
+        assert_eq!(autostart_decision(SetupOutcome::ConfigError, true), AutoStart::Skip(None));
     }
     #[test]
     fn without_tmux_nothing_starts() {

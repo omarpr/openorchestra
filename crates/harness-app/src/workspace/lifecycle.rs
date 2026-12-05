@@ -192,12 +192,14 @@ fn teardown_hooks(
     }
 }
 
-/// The task's environments' stop copies, then teardown hooks, then git.
+/// The task's environments' stops, then teardown hooks, then git.
 /// Blocking: run off-thread.
 ///
 /// A stop runs whatever its approval: it is the copy approved at Start
-/// (teardown's skip rule never applies to it). A failed one does not stop
-/// the archive or removal; its environment is left running.
+/// (teardown's skip rule never applies to it). It runs while its Start tab
+/// is still there, then ends that tab's session; a Stop already in flight
+/// is waited for. A failed one does not stop the archive or removal; its
+/// environment is left running.
 fn run_end(plan: &EndPlan, data_dir: &Path) -> EndOutcome {
     let git = GitWorktrees::new(SystemRunner);
     let mut errors = Vec::new();
@@ -454,9 +456,11 @@ impl HarnessWorkspace {
     /// of the registry entries that actually went.
     pub(crate) fn start_end(&mut self, mut plan: EndPlan, window: &mut Window, cx: &mut Context<Self>) {
         self.end_confirm = None;
-        // Its environments stop first, whatever their state.
+        // Its environments stop first, whatever their state. Their Start
+        // tabs leave the panes now, so the teardown below leaves their
+        // sessions to the stops, which end them after the stop scripts.
         if let Some(tid) = &plan.task_id {
-            plan.envs = self.env_jobs_for_end(tid, plan.task_archived);
+            plan.envs = self.env_jobs_for_end(tid, plan.task_archived, cx);
         }
         self.ending.insert(plan.id.clone(), plan.kind);
         // Its agents' `oo` tokens and open requests end with it: a task's,

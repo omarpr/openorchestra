@@ -590,9 +590,21 @@ impl HooksConfig {
     /// included) can write it. Either runs only once its exact content has
     /// been approved ([`HookTrust::approve`]), and stops again if it changes.
     pub fn load_trusted(repo_root: &Path, data_dir: &Path, repo: &str) -> Result<Self, HooksError> {
+        Self::load_trusted_bytes(repo_root, data_dir, repo).map(|(cfg, _)| cfg)
+    }
+
+    /// [`Self::load_trusted`], with the bytes of each script exactly as the
+    /// approval check hashed them (`None` for a missing one). Run those
+    /// bytes, not the files: a script edited after the check would otherwise
+    /// run unapproved.
+    pub fn load_trusted_bytes(
+        repo_root: &Path,
+        data_dir: &Path,
+        repo: &str,
+    ) -> Result<(Self, ScriptBytes), HooksError> {
         let cfg = Self::load(repo_root, data_dir, repo)?;
         if cfg.is_empty() {
-            return Ok(cfg);
+            return Ok((cfg, ScriptBytes::default()));
         }
         let local = local_hooks_path(data_dir, repo);
         let (key, file) = if has_home_hooks(data_dir, repo) {
@@ -600,9 +612,9 @@ impl HooksConfig {
         } else {
             (HookTrust::key(repo_root), committed_hooks_path(repo_root))
         };
-        let print = fingerprint(&file, &cfg);
+        let (print, bytes) = fingerprint_read(&file, &cfg);
         if HookTrust::load(data_dir).repos.get(&key) == Some(&print) {
-            return Ok(cfg);
+            return Ok((cfg, bytes));
         }
         let mut scripts: Vec<PathBuf> = cfg.all_scripts().cloned().collect();
         scripts.dedup();
@@ -1493,11 +1505,36 @@ impl HookTrust {
 /// missing, so creating it later changes the print. Without start or stop
 /// scripts the parts are the ones builds before them hashed.
 fn fingerprint(file: &Path, cfg: &HooksConfig) -> String {
+    fingerprint_read(file, cfg).0
+}
+
+/// [`fingerprint`], with each script's bytes as it read them.
+fn fingerprint_read(file: &Path, cfg: &HooksConfig) -> (String, ScriptBytes) {
+    let scripts: Vec<(PathBuf, Option<Vec<u8>>)> = cfg
+        .all_scripts()
+        .map(|script| (script.clone(), fs::read(script).ok()))
+        .collect();
     let parts = std::iter::once(("hooks.toml".to_string(), fs::read(file).ok())).chain(
-        cfg.all_scripts()
-            .map(|script| (script.to_string_lossy().into_owned(), fs::read(script).ok())),
+        scripts
+            .iter()
+            .map(|(script, bytes)| (script.to_string_lossy().into_owned(), bytes.clone())),
     );
-    print_of(parts)
+    (print_of(parts), ScriptBytes(scripts))
+}
+
+/// Each script an approval check read, with its bytes (`None` when it was
+/// missing), from [`HooksConfig::load_trusted_bytes`].
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct ScriptBytes(pub Vec<(PathBuf, Option<Vec<u8>>)>);
+
+impl ScriptBytes {
+    /// The bytes read for `script`.
+    pub fn get(&self, script: &Path) -> Option<&Vec<u8>> {
+        self.0
+            .iter()
+            .find(|(p, _)| p == script)
+            .and_then(|(_, b)| b.as_ref())
+    }
 }
 
 /// SHA-256 over labelled parts, each a missing file or its bytes.
@@ -1534,6 +1571,22 @@ mod trust_tests {
         .unwrap();
         fs::write(repo_scripts_dir(&repo).join("setup.sh"), body).unwrap();
         (tmp, repo, data)
+    }
+
+    #[test]
+    fn approved_bytes_are_what_was_checked_not_a_later_edit() {
+        let (_tmp, repo, data) = repo_with_setup("echo approved\n");
+        HookTrust::trust(&data, &repo).unwrap();
+        let (cfg, bytes) = HooksConfig::load_trusted_bytes(&repo, &data, "repo").unwrap();
+        let script = &cfg.setup[0];
+        // Edited after the check: the bytes to run are still the approved ones.
+        fs::write(script, "echo edited\n").unwrap();
+        assert_eq!(bytes.get(script).map(Vec::as_slice), Some(&b"echo approved\n"[..]));
+        // And the edit is asked about again.
+        assert!(matches!(
+            HooksConfig::load_trusted_bytes(&repo, &data, "repo"),
+            Err(HooksError::Untrusted { .. })
+        ));
     }
 
     #[test]

@@ -683,9 +683,35 @@ pub fn missing_agent_keys(
         .collect()
 }
 
-/// Tear down a session (used on explicit tab close). Best-effort.
+/// Tear down a session (used on explicit tab close). Best-effort. The
+/// target is exact: a bare `harness_x_1` would end `harness_x_12` when
+/// `harness_x_1` is already gone.
 pub fn kill_session(name: &str) {
-    let _ = run_bounded(&["kill-session", "-t", name], LIST_TIMEOUT);
+    let _ = run_bounded(&["kill-session", "-t", &exact_target(name)], LIST_TIMEOUT);
+}
+
+/// `name` as an exact session target: a bare name also matches any session
+/// it is a prefix of.
+pub fn exact_target(name: &str) -> String {
+    format!("={name}")
+}
+
+/// Whether session `name` exists (exact match); `None` when tmux did not
+/// answer. No server running counts as not existing.
+pub fn session_exists(name: &str) -> Option<bool> {
+    run_bounded(&["has-session", "-t", &exact_target(name)], LIST_TIMEOUT)
+        .map(|out| out.status.success())
+}
+
+/// End session `name` (exact match) and confirm it is gone: an error when
+/// it is still there or tmux did not answer. Blocking: run off-thread.
+pub fn kill_session_exact(name: &str) -> Result<(), String> {
+    let _ = run_bounded(&["kill-session", "-t", &exact_target(name)], LIST_TIMEOUT);
+    match session_exists(name) {
+        Some(false) => Ok(()),
+        Some(true) => Err(format!("its tmux session {name} is still running")),
+        None => Err(format!("tmux did not answer, so its session {name} may still be running")),
+    }
 }
 
 /// Run `tmux <args>` and wait at most `timeout` for it. A tmux client can

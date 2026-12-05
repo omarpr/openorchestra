@@ -3,10 +3,12 @@
 //!
 //! A record opens at Start and closes only when a stop succeeds or the
 //! script reported `gone=1`, so an environment nobody is looking at is
-//! never forgotten. The Dev and release apps share `<data_dir>`, so a save
-//! merges with the copy on disk first, as `PanesState::merge_from` does.
+//! never forgotten. The Dev and release apps share `<data_dir>`, so every
+//! change is a transaction ([`EnvStore::update`]): under the environments
+//! lock it re-reads the file, applies the change to that copy and writes it
+//! back. An instance never writes its own older copy over another's.
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::BTreeMap;
 use std::io;
 use std::path::{Path, PathBuf};
 
@@ -59,7 +61,7 @@ pub struct EnvRecord {
     /// runs with the same ones after the task is gone.
     #[serde(default)]
     pub env: Vec<(String, String)>,
-    /// When this record last changed (epoch milliseconds), for merging.
+    /// When this record last changed (epoch milliseconds).
     #[serde(default)]
     pub updated: u64,
 }
@@ -79,9 +81,7 @@ pub struct EnvStore {
     path: PathBuf,
     pub records: Vec<EnvRecord>,
     pub ports: BTreeMap<String, u16>,
-    /// Names this instance removed since it loaded: a merge must not bring
-    /// them back from the copy on disk.
-    removed: BTreeSet<String>,
+    data_dir: PathBuf,
 }
 
 fn now_ms() -> u64 {
@@ -104,8 +104,13 @@ impl EnvStore {
             path,
             records: disk.records,
             ports: disk.ports,
-            removed: BTreeSet::new(),
+            data_dir: data_dir.to_path_buf(),
         }
+    }
+
+    /// `name`'s record, to change inside [`Self::update`].
+    pub fn get_mut(&mut self, name: &str) -> Option<&mut EnvRecord> {
+        self.records.iter_mut().find(|r| r.name == name)
     }
 
     pub fn get(&self, name: &str) -> Option<&EnvRecord> {
@@ -130,57 +135,53 @@ impl EnvStore {
     }
 
     /// Add `rec`, or replace the record of its name, stamping it now.
+    /// Inside [`Self::update`] only.
     pub fn upsert(&mut self, mut rec: EnvRecord) {
         rec.updated = now_ms().max(self.get(&rec.name).map_or(0, |r| r.updated + 1));
-        self.removed.remove(&rec.name);
         match self.records.iter_mut().find(|r| r.name == rec.name) {
             Some(slot) => *slot = rec,
             None => self.records.push(rec),
         }
     }
 
-    /// Forget `name`: its record and its port.
+    /// Forget `name`: its record and its port. Inside [`Self::update`] only.
     pub fn remove(&mut self, name: &str) {
         self.records.retain(|r| r.name != name);
         self.ports.remove(name);
-        self.removed.insert(name.to_string());
     }
 
-    /// Take in what another instance saved: per name the newer record wins
-    /// (ours on a tie); names only on disk are kept unless we removed them.
-    fn merge_from(&mut self, disk: OnDisk) {
-        for theirs in disk.records {
-            if self.removed.contains(&theirs.name) {
-                continue;
-            }
-            match self.records.iter_mut().find(|r| r.name == theirs.name) {
-                Some(ours) if theirs.updated > ours.updated => *ours = theirs,
-                Some(_) => {}
-                None => self.records.push(theirs),
-            }
-        }
-        for (name, port) in disk.ports {
-            if !self.removed.contains(&name) {
-                self.ports.entry(name).or_insert(port);
-            }
-        }
-    }
-
-    /// Re-read the file and merge it in (another instance's changes).
+    /// Re-read the file: what this and other instances last saved.
     pub fn reload(&mut self) {
         let disk = read(&self.path);
-        self.merge_from(disk);
+        self.records = disk.records;
+        self.ports = disk.ports;
     }
 
-    /// Merge with the copy on disk, then write the result whole.
-    pub fn save(&mut self) -> io::Result<()> {
-        self.reload();
+    /// One change, as a transaction: under the environments lock, re-read
+    /// the file, apply `change` to that copy and write it back whole. Only
+    /// once the write succeeded does this store become the result; on an
+    /// error it is the file's copy and the change is not made.
+    pub fn update<T>(&mut self, change: impl FnOnce(&mut EnvStore) -> T) -> io::Result<T> {
+        let _lock = crate::lock(&self.data_dir)?;
+        let mut fresh = EnvStore::load(&self.data_dir);
+        let out = change(&mut fresh);
         let disk = OnDisk {
-            records: self.records.clone(),
-            ports: self.ports.clone(),
+            records: fresh.records.clone(),
+            ports: fresh.ports.clone(),
         };
-        let json = serde_json::to_vec_pretty(&disk).map_err(io::Error::other)?;
-        crate::write_atomic(&self.path, &json)
+        let written = serde_json::to_vec_pretty(&disk)
+            .map_err(io::Error::other)
+            .and_then(|json| crate::write_atomic(&self.path, &json));
+        match written {
+            Ok(()) => {
+                *self = fresh;
+                Ok(out)
+            }
+            Err(e) => {
+                self.reload();
+                Err(e)
+            }
+        }
     }
 }
 
@@ -222,9 +223,12 @@ mod tests {
     fn a_saved_store_loads_back() {
         let tmp = tempfile::tempdir().unwrap();
         let mut store = EnvStore::load(tmp.path());
-        store.upsert(sample("oo-a-web", "t1", "web"));
-        store.ports.insert("oo-a-web".into(), 41000);
-        store.save().unwrap();
+        store
+            .update(|s| {
+                s.upsert(sample("oo-a-web", "t1", "web"));
+                s.ports.insert("oo-a-web".into(), 41000);
+            })
+            .unwrap();
         let back = EnvStore::load(tmp.path());
         assert_eq!(back.records.len(), 1);
         assert_eq!(back.get("oo-a-web").unwrap().repo, "web");
@@ -232,48 +236,95 @@ mod tests {
         assert_eq!(back.ports.get("oo-a-web"), Some(&41000));
         assert_eq!(back.find("t1", "web").unwrap().name, "oo-a-web");
         assert_eq!(back.open_for_task("t1").count(), 1);
-        // Written whole: no temp file left beside it.
-        let names: Vec<_> = std::fs::read_dir(env_root(tmp.path()))
+        assert_eq!(store.records, back.records, "the store is what was written");
+        // Written whole: no temp file left beside it (the lock file stays).
+        let mut names: Vec<_> = std::fs::read_dir(env_root(tmp.path()))
             .unwrap()
             .map(|e| e.unwrap().file_name().into_string().unwrap())
             .collect();
-        assert_eq!(names, vec!["environments.json"]);
+        names.sort();
+        assert_eq!(names, vec![".lock", "environments.json"]);
     }
 
     #[test]
-    fn a_save_keeps_what_another_instance_saved() {
+    fn two_instances_from_the_same_snapshot_keep_both_records_and_ports() {
         let tmp = tempfile::tempdir().unwrap();
         let mut dev = EnvStore::load(tmp.path());
         let mut release = EnvStore::load(tmp.path());
-        dev.upsert(sample("a", "t1", "web"));
-        dev.save().unwrap();
-        release.upsert(sample("b", "t2", "api"));
-        release.ports.insert("b".into(), 41001);
-        release.save().unwrap();
+        // Both reserve from what they loaded: the second sees the first's.
+        let reserve = |s: &mut EnvStore, name: &str, task: &str| {
+            let port = crate::reserve(&mut s.ports, name, |_| true).unwrap();
+            let mut rec = sample(name, task, "web");
+            rec.port = port;
+            s.upsert(rec);
+            port
+        };
+        let a = dev.update(|s| reserve(s, "a", "t1")).unwrap();
+        let b = release.update(|s| reserve(s, "b", "t2")).unwrap();
+        assert_ne!(a, b, "one port is never handed out twice");
         let back = EnvStore::load(tmp.path());
         assert!(back.get("a").is_some() && back.get("b").is_some());
-        assert_eq!(back.ports.get("b"), Some(&41001));
+        assert_eq!(back.ports.get("a"), Some(&a));
+        assert_eq!(back.ports.get("b"), Some(&b));
     }
 
     #[test]
-    fn the_newer_record_wins_a_merge_and_a_removed_one_stays_removed() {
+    fn a_removed_record_is_not_written_back_by_a_stale_instance() {
         let tmp = tempfile::tempdir().unwrap();
         let mut one = EnvStore::load(tmp.path());
-        one.upsert(sample("a", "t1", "web"));
-        one.upsert(sample("gone", "t1", "api"));
-        one.save().unwrap();
+        one.update(|s| {
+            s.upsert(sample("gone", "t1", "api"));
+            s.ports.insert("gone".into(), 41000);
+        })
+        .unwrap();
+        // Both loaded the open record.
         let mut two = EnvStore::load(tmp.path());
-        std::thread::sleep(std::time::Duration::from_millis(5));
-        let mut closed = sample("a", "t1", "web");
-        closed.open = false;
-        two.upsert(closed);
-        two.save().unwrap();
-        // `one` still holds the older open copy; saving keeps the newer.
-        one.remove("gone");
-        one.save().unwrap();
+        one.update(|s| s.remove("gone")).unwrap();
+        // `two` still holds it; an unrelated change does not bring it back.
+        assert!(two.get("gone").is_some());
+        two.update(|s| s.upsert(sample("other", "t2", "web"))).unwrap();
         let back = EnvStore::load(tmp.path());
-        assert!(!back.get("a").unwrap().open, "the newer close wins");
-        assert!(back.get("gone").is_none(), "a removed record is not merged back");
+        assert!(back.get("gone").is_none(), "a removed record stays removed");
+        assert!(!back.ports.contains_key("gone"));
+        assert!(back.get("other").is_some());
+        assert!(two.get("gone").is_none(), "and the stale copy is gone");
+    }
+
+    #[test]
+    fn a_change_applies_to_the_latest_copy() {
+        let tmp = tempfile::tempdir().unwrap();
+        let mut one = EnvStore::load(tmp.path());
+        one.update(|s| s.upsert(sample("a", "t1", "web"))).unwrap();
+        let mut two = EnvStore::load(tmp.path());
+        two.update(|s| s.get_mut("a").unwrap().open = false).unwrap();
+        // `one` never saw the close; its change to another field keeps it.
+        one.update(|s| {
+            if let Some(r) = s.get_mut("a") {
+                r.last_stop_error = Some("x".into());
+            }
+        })
+        .unwrap();
+        let back = EnvStore::load(tmp.path());
+        let a = back.get("a").unwrap();
+        assert!(!a.open, "the other instance's close holds");
+        assert_eq!(a.last_stop_error.as_deref(), Some("x"));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_failed_write_changes_nothing() {
+        use std::os::unix::fs::PermissionsExt;
+        let tmp = tempfile::tempdir().unwrap();
+        let mut store = EnvStore::load(tmp.path());
+        store.update(|s| s.upsert(sample("a", "t1", "web"))).unwrap();
+        let root = env_root(tmp.path());
+        std::fs::set_permissions(&root, std::fs::Permissions::from_mode(0o555)).unwrap();
+        let result = store.update(|s| s.upsert(sample("b", "t2", "api")));
+        std::fs::set_permissions(&root, std::fs::Permissions::from_mode(0o755)).unwrap();
+        assert!(result.is_err());
+        assert!(store.get("b").is_none(), "the change is rolled back");
+        assert!(store.get("a").is_some());
+        assert!(EnvStore::load(tmp.path()).get("b").is_none());
     }
 
     #[test]
