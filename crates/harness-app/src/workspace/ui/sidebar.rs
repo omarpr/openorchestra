@@ -1323,9 +1323,15 @@ impl HarnessWorkspace {
         out.extend(git_counts(hx, m.ahead, m.behind, m.dirty).map(IntoElement::into_any_element));
         // No pill at rest adds no child: an empty one still took a gap, which
         // left the badges a gap short of the tile's right padding.
-        out.extend(match self.ending.get(&task.id).copied() {
-            Some(kind) => Some(busy_pill(hx, kind.doing_label(), now).into_any_element()),
-            None if self.agent_missing(&task.id, Some(&m.worktree_id)) => Some(
+        let pill = row_pill(
+            self.ending.get(&task.id).copied(),
+            self.agent_missing(&task.id, Some(&m.worktree_id)),
+            agent,
+            self.factory_task_running(&task.id),
+        );
+        out.extend(match pill {
+            RowPill::Busy(kind) => Some(busy_pill(hx, kind.doing_label(), now).into_any_element()),
+            RowPill::Stopped => Some(
                 restart_pill(
                     hx,
                     self.restart_is_fresh(&task.id, Some(&m.worktree_id)),
@@ -1336,7 +1342,7 @@ impl HarnessWorkspace {
                 )
                 .into_any_element(),
             ),
-            None => agent_pill_opt(hx, agent, now),
+            RowPill::Look(look) => agent_pill_opt(hx, look, now),
         });
         out
     }
@@ -2265,8 +2271,124 @@ pub(crate) fn render_resource_rows(hx: &HarnessTheme, rows: &[ResourceRow]) -> A
     col.into_any_element()
 }
 
+/// The pill a task row ends with.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum RowPill {
+    /// Its worktree is being archived or deleted: the grey busy pill.
+    Busy(crate::workspace::lifecycle::EndKind),
+    /// Its agent is missing: STOPPED, or the quiet ring.
+    Stopped,
+    /// The agent pill of this look; none at rest.
+    Look(crate::conductor::Look),
+}
+
+/// Which pill a task row shows, first match wins: busy while its worktree
+/// is being archived or deleted (`ending`), STOPPED while its agent is
+/// missing, else [`row_look`].
+pub(crate) fn row_pill(
+    ending: Option<crate::workspace::lifecycle::EndKind>,
+    agent_missing: bool,
+    agent: crate::conductor::Look,
+    factory_running: bool,
+) -> RowPill {
+    match ending {
+        Some(kind) => RowPill::Busy(kind),
+        None if agent_missing => RowPill::Stopped,
+        None => RowPill::Look(row_look(agent, factory_running)),
+    }
+}
+
+/// What a task row's pill shows: its agent's own look while it is not at
+/// rest (a wait on you, or what it is working on), else RUNNING with the
+/// plain spinner while the task's factory run is running a stage
+/// (`factory_running`), even with its stage agent idle between turns, its
+/// result not read yet, or in a tab another instance opened.
+pub(crate) fn row_look(agent: crate::conductor::Look, factory_running: bool) -> crate::conductor::Look {
+    use crate::conductor::Look;
+    match agent {
+        Look::Rest if factory_running => Look::Working(None),
+        look => look,
+    }
+}
+
 #[cfg(test)]
 mod tests {
+
+    /// A run of the built-in workflow in `state`.
+    fn run_in(state: ::factory::RunState) -> ::factory::Run {
+        let bp = ::factory::Blueprint::builtin();
+        let (mut run, _) = ::factory::Run::start("run-1", "t1", "Fix it", &bp, Default::default(), "1");
+        run.state = state;
+        run
+    }
+
+    #[test]
+    fn a_running_self_review_with_its_agent_idle_shows_running() {
+        use super::{RowPill, row_pill};
+        use crate::conductor::Look;
+        use crate::workspace::factory::shows_running;
+        use crate::workspace::render::agent_pill_label;
+        // The screenshot: the stage is running, its agent idle with its
+        // result written and not read yet.
+        let run = run_in(::factory::RunState::Running { stage: "self_review".into() });
+        assert!(shows_running(&run));
+        let pill = row_pill(None, false, Look::Rest, shows_running(&run));
+        assert_eq!(pill, RowPill::Look(Look::Working(None)));
+        assert_eq!(agent_pill_label(Look::Working(None)), Some("RUNNING"));
+        assert_eq!(agent_pill_label(Look::Rest), None);
+    }
+
+    #[test]
+    fn only_a_running_unpaused_stage_counts_as_the_factory_running() {
+        use crate::workspace::factory::shows_running;
+        use ::factory::RunState;
+        let stage = || "implement".to_string();
+        assert!(shows_running(&run_in(RunState::Running { stage: "create_pr".into() })));
+        let mut paused = run_in(RunState::Running { stage: stage() });
+        paused.paused = true;
+        assert!(!shows_running(&paused));
+        for state in [
+            RunState::Limited { stage: stage(), agent: "codex".into(), until: "2026-12-05T12:00:00Z".into() },
+            RunState::AwaitingApproval { stage: stage() },
+            RunState::NeedsYou { stage: stage(), question: "Which one?".into() },
+            RunState::Failed { stage: stage(), reason: "no".into() },
+            RunState::Failed { stage: stage(), reason: ::factory::STOPPED_REASON.into() },
+            RunState::Completed,
+        ] {
+            assert!(!shows_running(&run_in(state.clone())), "{state:?}");
+        }
+    }
+
+    #[test]
+    fn the_row_look_prefers_the_agent_then_the_factory() {
+        use super::row_look;
+        use crate::conductor::{activity::Doing, Look};
+        use agent_runtime::WaitReason;
+        let waiting = Look::Waiting(WaitReason::PermissionPrompt);
+        // An agent that needs you, or works on something, keeps its look.
+        assert_eq!(row_look(waiting, true), waiting);
+        assert_eq!(row_look(Look::Asking, true), Look::Asking);
+        let writing = Look::Working(Some(Doing::Writing));
+        assert_eq!(row_look(writing, true), writing);
+        assert_eq!(row_look(writing, false), writing);
+        // At rest: RUNNING with the plain spinner while the factory runs.
+        assert_eq!(row_look(Look::Rest, true), Look::Working(None));
+        assert_eq!(row_look(Look::Rest, false), Look::Rest);
+    }
+
+    #[test]
+    fn busy_and_stopped_win_over_the_factory() {
+        use super::{RowPill, row_pill};
+        use crate::conductor::Look;
+        use crate::workspace::lifecycle::EndKind;
+        for running in [false, true] {
+            for agent in [Look::Rest, Look::Asking] {
+                assert_eq!(row_pill(Some(EndKind::Archive), true, agent, running), RowPill::Busy(EndKind::Archive));
+                assert_eq!(row_pill(Some(EndKind::Delete), false, agent, running), RowPill::Busy(EndKind::Delete));
+                assert_eq!(row_pill(None, true, agent, running), RowPill::Stopped);
+            }
+        }
+    }
 
     #[test]
     fn with_no_project_the_tasks_panel_says_to_add_one() {

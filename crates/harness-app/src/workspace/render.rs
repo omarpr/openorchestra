@@ -682,6 +682,8 @@ impl HarnessWorkspace {
                 || ws.a2a_links.any_active()
                 // The Factory view's running stage breathes its border.
                 || ws.factory_run_running()
+                // A task row's RUNNING pill for its factory stage spins.
+                || ws.factory_any_running()
         };
         if self.indicator_ticking || !animating(self) {
             return;
@@ -764,11 +766,10 @@ pub(crate) fn spin_arc(color: gpui::Rgba, track: gpui::Rgba, size: f32, t: f32) 
 /// IDLE pill on each one was noise that also made RUNNING and WAITING — the
 /// states worth a glance — harder to spot.
 pub(crate) fn agent_pill(hx: &HarnessTheme, look: Look, t: f32) -> AnyElement {
-    let (color, label) = match look {
-        Look::Rest => return div().into_any_element(),
-        look if look.needs_you() => (hx.amber, "WAITING"),
-        _ => (hx.accent, "RUNNING"),
+    let Some(label) = agent_pill_label(look) else {
+        return div().into_any_element();
     };
+    let color = if look.needs_you() { hx.amber } else { hx.accent };
     div()
         .flex_none()
         .flex()
@@ -783,6 +784,15 @@ pub(crate) fn agent_pill(hx: &HarnessTheme, look: Look, t: f32) -> AnyElement {
         .children(super::glyphs::activity_spinner(hx, look, 10.0, t))
         .child(label)
         .into_any_element()
+}
+
+/// The word on [`agent_pill`] for `look`; `None` at rest, which shows none.
+pub(crate) fn agent_pill_label(look: Look) -> Option<&'static str> {
+    match look {
+        Look::Rest => None,
+        look if look.needs_you() => Some("WAITING"),
+        _ => Some("RUNNING"),
+    }
 }
 
 /// [`agent_pill`] as an optional child: `None` at rest, so a row with a flex
