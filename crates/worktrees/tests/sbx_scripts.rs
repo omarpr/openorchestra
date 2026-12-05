@@ -33,6 +33,7 @@ create)
   echo "Created sandbox ${STUB_ID:-sbx_test123}" ;;
 ttl)
   id="${args[2]}"
+  [ -f "$S/ttl.deaf" ] && { echo "Error: sandbox '$id' not found" >&2; trap '' TERM; exec sleep 62; }
   case "$(state)" in
   running) printf '{"id":"%s","expires_at":"2030-01-01T00:00:00Z","max_remaining_seconds":3600,"stopped":false}\n' "$id" ;;
   stopped) printf '{"id":"%s","expires_at":"","max_remaining_seconds":3000,"stopped":true}\n' "$id" ;;
@@ -396,6 +397,26 @@ fn stop_kills_a_call_that_ignores_term_past_its_budget() {
     let _ = Command::new("pkill").args(["-KILL", "-f", "sleep 61"]).output();
     assert!(code.is_some_and(|c| c != 0), "{code:?} after {:?}", started.elapsed());
     assert!(started.elapsed() < Duration::from_secs(30), "{:?}", started.elapsed());
+    assert!(!env.report().contains("gone=1"), "{}", env.report());
+}
+
+// A check cut off at the deadline proves nothing, even when it printed
+// "not found" before it hung.
+#[test]
+fn stop_never_reports_gone_from_a_timed_out_check() {
+    let env = env(&[]);
+    fs::write(&env.report, "id=sbx_test123\n").unwrap();
+    env.set("ttl.deaf", "");
+    let mut child = env
+        .command(&env.stop, &[("OO_SBX_STOP_BUDGET", "0")])
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn()
+        .unwrap();
+    let code = wait_exit(&mut child, 40);
+    let _ = Command::new("pkill").args(["-KILL", "-f", "sleep 62"]).output();
+    assert!(code.is_some_and(|c| c != 0), "{code:?}");
     assert!(!env.report().contains("gone=1"), "{}", env.report());
 }
 

@@ -69,7 +69,8 @@ fi
 
 # Runs "$@" with its output in $OUT and $ERR, ended 5 s past the deadline
 # (TERM, then KILL 2 s later; the app allows 20 s more): the loops below
-# start nothing after it. A command ended so proves nothing.
+# start nothing after it. A command ended so proves nothing: what it printed
+# is replaced, so no "not found" it printed first counts as an answer.
 bounded() {
 	local p i
 	"$@" >"$OUT" 2>"$ERR" &
@@ -84,7 +85,7 @@ bounded() {
 			done
 			kill -KILL "$p" 2>/dev/null
 			wait "$p" 2>/dev/null
-			echo "timed out" >>"$ERR"
+			echo "timed out" >"$ERR"
 			return 124
 		fi
 		sleep 0.2
