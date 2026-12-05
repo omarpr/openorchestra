@@ -131,31 +131,46 @@ id_by_name() {
 			sed -nE "s/.*\"$field\": *\"([^\"]*)\".*/\1/p" | head -n 1
 	fi
 }
-# Holds $STATE/sbx-secrets.lock while the secrets record is read and
-# rewritten: Stop runs before the app ends Start's tab, and Start cleans up
-# too when it sees the sandbox gone. A lock whose holder is gone (kill -9)
-# is taken over. Returns 1 after $1 seconds without it.
+# The pid holding the secrets lock, or nothing when it names none.
+lock_holder() {
+	local t
+	t=$(readlink "$STATE/sbx-secrets.lock" 2>/dev/null) || return 0
+	printf '%s' "${t#oo-}"
+}
+holder_alive() {
+	case "$1" in '' | *[!0-9]*) return 1 ;; esac
+	[ "$1" -gt 0 ] && kill -0 "$1" 2>/dev/null
+}
+# Holds the lock on the secrets record while it is read and rewritten:
+# Stop runs before the app ends Start's tab, and Start cleans up too when
+# it sees the sandbox gone. The lock is a symbolic link naming its holder's
+# pid, made in one step. A lock whose holder is gone (kill -9) is taken
+# over by one contender at a time (under sbx-secrets.lock.takeover), which
+# removes it only if it still names that holder. Returns 1 after $1
+# seconds without it.
 lock_secrets() {
-	local lock="$STATE/sbx-secrets.lock" end holder blank=0
+	local lock="$STATE/sbx-secrets.lock" take="$STATE/sbx-secrets.lock.takeover" end holder
 	end=$(($(date +%s) + $1))
-	while ! mkdir "$lock" 2>/dev/null; do
-		holder=$(cat "$lock/pid" 2>/dev/null)
-		if [ -z "$holder" ]; then
-			# Made but not yet written, unless that lasts.
-			blank=$((blank + 1))
-			[ $blank -lt 10 ] || holder=0
-		fi
-		if [ -n "$holder" ] && ! kill -0 "$holder" 2>/dev/null; then
-			rm -rf "$lock"
-			blank=0
-			continue
+	# ln into a folder would make a link inside it and succeed: a folder
+	# there is no lock of ours, and is taken over below.
+	until { [ -L "$lock" ] || [ ! -e "$lock" ]; } && ln -sn "oo-$$" "$lock" 2>/dev/null; do
+		holder=$(lock_holder)
+		if ! holder_alive "$holder"; then
+			if mkdir "$take" 2>/dev/null; then
+				if { [ -L "$lock" ] || [ -e "$lock" ]; } && [ "$(lock_holder)" = "$holder" ]; then
+					rm -rf "$lock"
+				fi
+				rmdir "$take"
+				continue
+			fi
+			# A taker that died in there: its claim lapses after a minute.
+			[ -n "$(find "$take" -maxdepth 0 -mmin +1 2>/dev/null)" ] && rmdir "$take" 2>/dev/null
 		fi
 		[ "$(date +%s)" -lt "$end" ] || return 1
 		sleep 0.2
 	done
-	printf '%s\n' "$$" >"$lock/pid"
 }
-unlock_secrets() { rm -rf "$STATE/sbx-secrets.lock"; }
+unlock_secrets() { [ "$(lock_holder)" = "$$" ] && rm -f "$STATE/sbx-secrets.lock"; }
 # What to run to remove secret $1 (placeholder $2) by hand: the record goes
 # with the task once it is archived, and then nothing tries again.
 rm_hint() {

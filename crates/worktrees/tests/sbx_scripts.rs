@@ -635,8 +635,7 @@ fn stop_leaves_the_secrets_to_a_live_lock_holder_and_takes_over_a_dead_one() {
     stop_with_secrets(&env);
     let mut holder = Command::new("sleep").arg("30").spawn().unwrap();
     let lock = env.state.join("sbx-secrets.lock");
-    fs::create_dir_all(&lock).unwrap();
-    fs::write(lock.join("pid"), holder.id().to_string()).unwrap();
+    std::os::unix::fs::symlink(format!("oo-{}", holder.id()), &lock).unwrap();
     let (code, out) = env.run(&env.stop, &[("OO_SBX_STOP_BUDGET", "3")]);
     let _ = holder.kill();
     let _ = holder.wait();
@@ -650,7 +649,7 @@ fn stop_leaves_the_secrets_to_a_live_lock_holder_and_takes_over_a_dead_one() {
     assert_eq!(code, 0, "{out}");
     assert_eq!(env.stub_file("calls").matches("secret rm").count(), 2, "{out}");
     assert!(!env.state.join("sbx-secrets").exists());
-    assert!(!lock.exists(), "the lock is let go");
+    assert!(lock.symlink_metadata().is_err(), "the lock is let go");
 }
 
 // The holder finished with the record while Stop waited: nothing is left to
@@ -660,13 +659,12 @@ fn stop_after_the_lock_holder_removed_the_record_finds_nothing_to_do() {
     let env = env(&[]);
     stop_with_secrets(&env);
     let lock = env.state.join("sbx-secrets.lock");
-    fs::create_dir_all(&lock).unwrap();
     let mut holder = Command::new("sleep").arg("30").spawn().unwrap();
-    fs::write(lock.join("pid"), holder.id().to_string()).unwrap();
+    std::os::unix::fs::symlink(format!("oo-{}", holder.id()), &lock).unwrap();
     let stop = env.command(&env.stop, &[]).stdout(Stdio::piped()).stderr(Stdio::piped()).spawn().unwrap();
     std::thread::sleep(Duration::from_millis(1500));
     fs::remove_file(env.state.join("sbx-secrets")).unwrap();
-    fs::remove_dir_all(&lock).unwrap();
+    fs::remove_file(&lock).unwrap();
     let _ = holder.kill();
     let _ = holder.wait();
     let out = stop.wait_with_output().unwrap();
@@ -674,7 +672,71 @@ fn stop_after_the_lock_holder_removed_the_record_finds_nothing_to_do() {
     assert_eq!(out.status.code(), Some(0), "{text}");
     assert!(!text.contains("No such file"), "{text}");
     assert!(!env.stub_file("calls").contains("secret rm"), "{text}");
-    assert!(!lock.exists());
+    assert!(lock.symlink_metadata().is_err());
+}
+
+/// The lock functions of the stop script (the start script has the same),
+/// run by `contenders` processes at once in `state`, each holding the lock
+/// for 0.2 s. The log has "in <pid>" and "out <pid>" lines.
+fn contend_for_the_lock(state: &Path, contenders: usize) -> String {
+    let stop = SBX.stop;
+    let from = stop.find("# The pid holding the secrets lock").unwrap();
+    let to = stop[from..].find("\nunlock_secrets()").unwrap() + from;
+    let to = stop[to + 1..].find('\n').unwrap() + to + 2;
+    let script = state.join("contender.sh");
+    fs::write(
+        &script,
+        format!(
+            "STATE=\"$1\"\nLOCK_PID=$$\n{}\nlock_secrets 30 || {{ echo \"fail $$\" >>\"$STATE/log\"; exit 1; }}\necho \"in $$\" >>\"$STATE/log\"\nsleep 0.2\necho \"out $$\" >>\"$STATE/log\"\nunlock_secrets\n",
+            &stop[from..to]
+        ),
+    )
+    .unwrap();
+    let kids: Vec<Child> = (0..contenders)
+        .map(|_| Command::new("bash").arg(&script).arg(state).spawn().unwrap())
+        .collect();
+    for mut k in kids {
+        k.wait().unwrap();
+    }
+    fs::read_to_string(state.join("log")).unwrap_or_default()
+}
+
+fn one_at_a_time(log: &str, contenders: usize) {
+    let lines: Vec<&str> = log.lines().collect();
+    assert_eq!(lines.len(), contenders * 2, "{log}");
+    for pair in lines.chunks(2) {
+        let pid = pair[0].strip_prefix("in ").expect(log);
+        assert_eq!(pair[1], format!("out {pid}"), "two held the lock at once:\n{log}");
+    }
+}
+
+// Several contenders see the same dead holder: only one takes the lock
+// over, and they hold it one at a time.
+#[test]
+fn contenders_for_a_dead_holders_lock_hold_it_one_at_a_time() {
+    let tmp = tempfile::tempdir().unwrap();
+    let mut dead = Command::new("true").spawn().unwrap();
+    let pid = dead.id();
+    dead.wait().unwrap();
+    std::os::unix::fs::symlink(format!("oo-{pid}"), tmp.path().join("sbx-secrets.lock")).unwrap();
+    let log = contend_for_the_lock(tmp.path(), 6);
+    one_at_a_time(&log, 6);
+    assert!(tmp.path().join("sbx-secrets.lock").symlink_metadata().is_err());
+}
+
+// A lock that names no pid (left in an old form, or cut short) is taken
+// over too, never waited on for good.
+#[test]
+fn a_lock_naming_no_pid_is_taken_over() {
+    for junk in ["oo-", "oo-0", "nonsense"] {
+        let tmp = tempfile::tempdir().unwrap();
+        std::os::unix::fs::symlink(junk, tmp.path().join("sbx-secrets.lock")).unwrap();
+        let log = contend_for_the_lock(tmp.path(), 3);
+        one_at_a_time(&log, 3);
+    }
+    let tmp = tempfile::tempdir().unwrap();
+    fs::create_dir_all(tmp.path().join("sbx-secrets.lock")).unwrap();
+    one_at_a_time(&contend_for_the_lock(tmp.path(), 2), 2);
 }
 
 #[test]
