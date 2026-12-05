@@ -611,12 +611,15 @@ fn run_poll(job: PollJob) -> PollResult {
         .records
         .into_iter()
         .map(|(name, files, _session, tab_id, port)| {
-            // Before the files: a launch writes it last.
+            // Before the files: a launch writes it last. And again after
+            // them: a Start (maybe the other instance's) that replaced them
+            // meanwhile leaves a mix that is no launch's.
             let current = files.is_launch(tab_id);
             let pid = files.read_pid();
             let pid_alive = pid.is_some_and(task_env::pid_alive);
             let exit = files.read_exit();
             let report = task_env::parse(&files.read_report());
+            let current = current && files.is_launch(tab_id);
             let answers =
                 current && pid_alive && exit.is_none() && report.url.is_none() && port_answers(port);
             Polled {
