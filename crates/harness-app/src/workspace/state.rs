@@ -1724,6 +1724,221 @@ mod launch_prep_tests {
         assert_eq!(guarded.args[..2], ["--mode", "accept-edits"]);
     }
 
+    /// An installed Muse whose hooks overlay is built as its adapter builds
+    /// it: the shim materialized under `state`, and no settings file of the
+    /// owner's read (`settings` names one that does not exist).
+    struct InstalledMuse {
+        inner: agent_runtime::MuseRuntime,
+        settings: PathBuf,
+    }
+
+    impl agent_runtime::AgentRuntime for InstalledMuse {
+        fn kind(&self) -> AgentKind {
+            AgentKind::Muse
+        }
+        fn fidelity(&self) -> agent_runtime::WaitFidelity {
+            agent_runtime::WaitFidelity::BestEffort
+        }
+        fn signal_kind(&self) -> agent_runtime::SignalKind {
+            agent_runtime::SignalKind::StatusFile
+        }
+        fn on_spawn(&self, _: &Path) -> std::io::Result<()> {
+            self.inner.materialize_shim().map(|_| ())
+        }
+        fn command(&self, _: &Path) -> Option<agent_runtime::AgentCommand> {
+            Some(agent_runtime::AgentCommand {
+                program: PathBuf::from("/usr/local/bin/muse"),
+                args: Vec::new(),
+                env: Vec::new(),
+                label: "muse".into(),
+            })
+        }
+        fn prepare_launch(&self, command: agent_runtime::AgentCommand) -> agent_runtime::AgentCommand {
+            self.inner.prepare_launch_with(command, std::slice::from_ref(&self.settings))
+        }
+    }
+
+    /// An installed OpenCode, put behind its launcher as its adapter does
+    /// (when `node` is on PATH), with its shims under `state`.
+    struct InstalledOpenCode {
+        inner: agent_runtime::OpenCodeRuntime,
+    }
+
+    impl agent_runtime::AgentRuntime for InstalledOpenCode {
+        fn kind(&self) -> AgentKind {
+            AgentKind::OpenCode
+        }
+        fn fidelity(&self) -> agent_runtime::WaitFidelity {
+            agent_runtime::WaitFidelity::Exact
+        }
+        fn signal_kind(&self) -> agent_runtime::SignalKind {
+            agent_runtime::SignalKind::StatusFile
+        }
+        fn on_spawn(&self, worktree: &Path) -> std::io::Result<()> {
+            self.inner.on_spawn(worktree)
+        }
+        fn command(&self, _: &Path) -> Option<agent_runtime::AgentCommand> {
+            Some(agent_runtime::AgentCommand {
+                program: PathBuf::from("/usr/local/bin/opencode"),
+                args: Vec::new(),
+                env: Vec::new(),
+                label: "opencode".into(),
+            })
+        }
+        fn prepare_launch(&self, command: agent_runtime::AgentCommand) -> agent_runtime::AgentCommand {
+            self.inner.prepare_launch(command)
+        }
+    }
+
+    /// A launch of `kind` through `runtime` in `path`, for task `t`.
+    fn prep_of(
+        kind: AgentKind,
+        runtime: Box<dyn agent_runtime::AgentRuntime>,
+        path: &Path,
+        tasks_root: &Path,
+        brief: bool,
+    ) -> AgentLaunchPrep {
+        AgentLaunchPrep {
+            tab_id: 8,
+            task: Some(task_with_brief(kind.clone(), tasks_root, brief)),
+            kind,
+            path: path.to_path_buf(),
+            runtime,
+            tasks_root: tasks_root.to_path_buf(),
+            override_cmd: None,
+            continue_next_agent: false,
+            session: None,
+        }
+    }
+
+    fn muse_in(path: &Path, tasks_root: &Path, brief: bool, state: &Path) -> AgentLaunchPrep {
+        let runtime = InstalledMuse {
+            inner: agent_runtime::MuseRuntime::new(state),
+            settings: state.join("no-muse-settings.json"),
+        };
+        prep_of(AgentKind::Muse, Box::new(runtime), path, tasks_root, brief)
+    }
+
+    fn opencode_in(path: &Path, tasks_root: &Path, brief: bool, state: &Path) -> AgentLaunchPrep {
+        let runtime = InstalledOpenCode {
+            inner: agent_runtime::OpenCodeRuntime::with_endpoint(path, "127.0.0.1", 4096).with_state_dir(state),
+        };
+        prep_of(AgentKind::OpenCode, Box::new(runtime), path, tasks_root, brief)
+    }
+
+    /// A stage turn with the flags the factory gives `kind` for model `m`
+    /// and effort `high`, unattended when `home` is given.
+    fn stage_turn_for(kind: &AgentKind, home: Option<&Path>) -> FirstTurn {
+        let flags = crate::workspace::factory::stage_flags(kind, Some("m"), Some("high"));
+        let flags: Vec<&str> = flags.iter().map(String::as_str).collect();
+        match home {
+            Some(home) => unattended_turn(&flags, home),
+            None => stage_turn(&flags),
+        }
+    }
+
+    // Muse takes one opening prompt, `-- <turn>`, last: its hooks overlay
+    // stays in front, then its own args and the stage's flags. The task
+    // context, which a plain Muse tab opens on, is pointed to from the turn.
+    #[test]
+    fn a_muse_stage_opens_on_one_turn_after_its_overlay_and_flags() {
+        let worktree = tempfile::tempdir().unwrap();
+        let tasks_root = tempfile::tempdir().unwrap();
+        let state = tempfile::tempdir().unwrap();
+        let home = tempfile::tempdir().unwrap();
+        let header = "OpenOrchestra task context";
+        let command = muse_in(worktree.path(), tasks_root.path(), true, state.path())
+            .resolve(Some(stage_turn_for(&AgentKind::Muse, Some(home.path()))))
+            .command
+            .expect("installed");
+        let context = context_env(&command).expect("the env names the context file").to_string();
+        assert_eq!(command.args[0], "-c", "{:?}", command.args);
+        assert!(command.args[1].starts_with("hooks="), "{:?}", command.args);
+        assert_eq!(
+            command.args[2..],
+            [
+                "--disable-approval".to_string(),
+                "--disable-sandbox".to_string(),
+                "--trust-workspace".to_string(),
+                "--model".to_string(),
+                "m".to_string(),
+                "--reasoning-effort".to_string(),
+                "high".to_string(),
+                "--".to_string(),
+                format!("Read and follow X.\n\nThe task's context is in {context}."),
+            ]
+        );
+        assert!(!command.args.iter().any(|a| a.starts_with(header)), "{:?}", command.args);
+        // Muse's trust rides its args: nothing is written for it.
+        assert_eq!(std::fs::read_dir(home.path()).unwrap().count(), 0);
+        // Guarded, no context file: Muse's own defaults (none), the flags,
+        // then the turn.
+        let no_brief = tempfile::tempdir().unwrap();
+        let guarded = muse_in(worktree.path(), no_brief.path(), false, state.path())
+            .resolve(Some(stage_turn_for(&AgentKind::Muse, None)))
+            .command
+            .expect("installed");
+        assert_eq!(
+            guarded.args[2..],
+            ["--model", "m", "--reasoning-effort", "high", "--", "Read and follow X."]
+        );
+        // Control: a plain Muse tab still opens on the context.
+        let plain = muse_in(worktree.path(), tasks_root.path(), true, state.path())
+            .resolve(None)
+            .command
+            .expect("installed");
+        assert!(plain.args.last().unwrap().starts_with(header), "{:?}", plain.args);
+    }
+
+    // OpenCode's positional argument is a folder: its stage turn is
+    // `--prompt <turn>`, after the launcher and `--auto`, with no model or
+    // effort, and the context only pointed to.
+    #[test]
+    fn an_opencode_stage_opens_on_its_prompt_flag() {
+        let worktree = tempfile::tempdir().unwrap();
+        let tasks_root = tempfile::tempdir().unwrap();
+        let state = tempfile::tempdir().unwrap();
+        let home = tempfile::tempdir().unwrap();
+        let header = "OpenOrchestra task context";
+        // After the launcher, when `node` runs it.
+        let own_args = |command: &agent_runtime::AgentCommand| -> Vec<String> {
+            if command.program.ends_with("opencode") {
+                return command.args.clone();
+            }
+            assert!(command.args[0].ends_with("opencode-remote-launch.mjs"), "{:?}", command.args);
+            assert!(command.args[1].ends_with("opencode"), "{:?}", command.args);
+            command.args[2..].to_vec()
+        };
+        let command = opencode_in(worktree.path(), tasks_root.path(), true, state.path())
+            .resolve(Some(stage_turn_for(&AgentKind::OpenCode, Some(home.path()))))
+            .command
+            .expect("installed");
+        let context = context_env(&command).expect("the env names the context file").to_string();
+        assert_eq!(
+            own_args(&command),
+            [
+                "--auto".to_string(),
+                "--prompt".to_string(),
+                format!("Read and follow X.\n\nThe task's context is in {context}."),
+            ]
+        );
+        assert!(!command.args.iter().any(|a| a.starts_with(header)), "{:?}", command.args);
+        assert_eq!(std::fs::read_dir(home.path()).unwrap().count(), 0);
+        // Guarded, no context file: the turn alone.
+        let no_brief = tempfile::tempdir().unwrap();
+        let guarded = opencode_in(worktree.path(), no_brief.path(), false, state.path())
+            .resolve(Some(stage_turn_for(&AgentKind::OpenCode, None)))
+            .command
+            .expect("installed");
+        assert_eq!(own_args(&guarded), ["--prompt", "Read and follow X."]);
+        // Control: a plain OpenCode tab still gets the context as before.
+        let plain = opencode_in(worktree.path(), tasks_root.path(), true, state.path())
+            .resolve(None)
+            .command
+            .expect("installed");
+        assert!(plain.args.last().unwrap().starts_with(header), "{:?}", plain.args);
+    }
+
     #[test]
     fn a_task_s_images_reach_codex_only_with_a_first_prompt() {
         let tasks_root = tempfile::tempdir().unwrap();

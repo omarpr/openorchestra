@@ -1273,6 +1273,12 @@ pub(crate) fn stage_flags(
             Some(m) => (Some(pair("--model", m.to_string())), None),
             None => (None, effort.map(|e| pair("--effort", e.to_string()))),
         },
+        AgentKind::Muse => (
+            model.map(|m| pair("--model", m.to_string())),
+            effort.map(|e| pair("--reasoning-effort", e.to_string())),
+        ),
+        // OpenCode's TUI has no flag for either: it refuses `--model`.
+        AgentKind::OpenCode => (None, None),
         _ => (None, None),
     };
     model.into_iter().chain(effort).flatten().collect()
@@ -1356,7 +1362,12 @@ fn refusal_with(
 pub(crate) fn factory_supported(kind: &AgentKind) -> bool {
     matches!(
         kind,
-        AgentKind::ClaudeCode | AgentKind::Codex | AgentKind::Pi | AgentKind::Antigravity
+        AgentKind::ClaudeCode
+            | AgentKind::Codex
+            | AgentKind::Pi
+            | AgentKind::Antigravity
+            | AgentKind::Muse
+            | AgentKind::OpenCode
     )
 }
 
@@ -10900,9 +10911,9 @@ mod tests {
         assert!(factory_supported(&AgentKind::Codex));
         assert!(factory_supported(&AgentKind::Pi));
         assert!(factory_supported(&AgentKind::Antigravity));
-        assert!(!factory_supported(&AgentKind::OpenCode));
+        assert!(factory_supported(&AgentKind::Muse));
+        assert!(factory_supported(&AgentKind::OpenCode));
         assert!(!factory_supported(&AgentKind::Kimi));
-        assert!(!factory_supported(&AgentKind::Muse));
         assert!(!factory_supported(&AgentKind::Grok));
         assert!(!factory_supported(&AgentKind::Other("aider".into())));
     }
@@ -10941,23 +10952,28 @@ mod tests {
         }
     }
 
-    // A run that picked Antigravity to review keeps that choice in its
-    // saved workflow, which every load parses again.
+    // A run that picked Antigravity, Muse or OpenCode to review keeps that
+    // choice in its saved workflow, which every load parses again.
     #[test]
     fn a_run_reviewed_by_antigravity_reloads_its_workflow() {
         let dir = tempfile::tempdir().unwrap();
         let ready = ready_pr();
-        for (task_kind, review) in [
-            (AgentKind::ClaudeCode, "antigravity"),
-            (AgentKind::Antigravity, "same"),
+        for (task_kind, review, reviewer) in [
+            (AgentKind::ClaudeCode, "antigravity", AgentKind::Antigravity),
+            (AgentKind::Antigravity, "same", AgentKind::Antigravity),
+            (AgentKind::ClaudeCode, "muse", AgentKind::Muse),
+            (AgentKind::Muse, "same", AgentKind::Muse),
+            (AgentKind::ClaudeCode, "opencode", AgentKind::OpenCode),
+            (AgentKind::OpenCode, "same", AgentKind::OpenCode),
         ] {
+            let name = reviewer.as_str();
             let bp = with_review_agent(&ready, &task_kind, Some(review));
-            assert!(bp.stages.values().any(|s| s.agent.as_deref() == Some("antigravity")));
+            assert!(bp.stages.values().any(|s| s.agent.as_deref() == Some(name)), "{name}");
             ::factory::save_blueprint_snapshot(dir.path(), "run-1", &bp).unwrap();
             let loaded = ::factory::load_blueprint_snapshot(dir.path(), "run-1").unwrap();
-            assert_eq!(loaded, Some(bp.clone()));
-            let review_stage = bp.stages.values().find(|s| s.agent.as_deref() == Some("antigravity")).unwrap();
-            assert_eq!(stage_agent(review_stage, &task_kind), AgentKind::Antigravity);
+            assert_eq!(loaded, Some(bp.clone()), "{name}");
+            let review_stage = bp.stages.values().find(|s| s.agent.as_deref() == Some(name)).unwrap();
+            assert_eq!(stage_agent(review_stage, &task_kind), reviewer);
         }
     }
 
@@ -10967,7 +10983,9 @@ mod tests {
         assert!(factory_offered(1, Some(&claude), false));
         assert!(!factory_offered(2, Some(&claude), false));
         assert!(!factory_offered(1, Some(&claude), true));
-        assert!(!factory_offered(1, Some(&AgentKind::OpenCode), false));
+        assert!(factory_offered(1, Some(&AgentKind::OpenCode), false));
+        assert!(factory_offered(1, Some(&AgentKind::Muse), false));
+        assert!(!factory_offered(1, Some(&AgentKind::Grok), false));
         assert!(!factory_offered(1, None, false));
     }
 
@@ -12456,6 +12474,7 @@ mod tests {
             AgentKind::Codex,
             AgentKind::Grok,
             AgentKind::Antigravity,
+            AgentKind::Muse,
         ];
         assert_eq!(
             review_agent_options(&installed),
@@ -12463,13 +12482,17 @@ mod tests {
                 (None, "Other agent".to_string()),
                 (Some("same".to_string()), "Same as the task".to_string()),
                 (Some("claude-code".to_string()), agent_display(&AgentKind::ClaudeCode)),
+                (Some("opencode".to_string()), agent_display(&AgentKind::OpenCode)),
                 (Some("codex".to_string()), agent_display(&AgentKind::Codex)),
                 (Some("antigravity".to_string()), agent_display(&AgentKind::Antigravity)),
+                (Some("muse".to_string()), agent_display(&AgentKind::Muse)),
             ]
         );
         // Not installed: not listed.
         let options = review_agent_options(&[AgentKind::ClaudeCode]);
-        assert!(!options.iter().any(|(choice, _)| choice.as_deref() == Some("antigravity")));
+        for name in ["antigravity", "muse", "opencode"] {
+            assert!(!options.iter().any(|(choice, _)| choice.as_deref() == Some(name)), "{name}");
+        }
     }
 
     #[test]
@@ -12898,7 +12921,15 @@ mod tests {
         for kind in [AgentKind::ClaudeCode, AgentKind::Codex, AgentKind::Pi] {
             assert!(flags(&kind, None, None).is_empty(), "{kind}: none set");
         }
+        // OpenCode's TUI takes neither.
         assert!(flags(&AgentKind::OpenCode, Some("m"), Some("high")).is_empty());
+        // Muse: both, as its own flags.
+        assert_eq!(
+            flags(&AgentKind::Muse, Some("m"), Some("high")),
+            ["--model", "m", "--reasoning-effort", "high"]
+        );
+        assert_eq!(flags(&AgentKind::Muse, None, Some("max")), ["--reasoning-effort", "max"]);
+        assert!(flags(&AgentKind::Muse, None, None).is_empty());
         // Antigravity: a model alone, else the effort alone.
         let agy = AgentKind::Antigravity;
         assert_eq!(flags(&agy, Some("m"), Some("high")), ["--model", "m"]);

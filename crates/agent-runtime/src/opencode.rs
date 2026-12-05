@@ -91,6 +91,9 @@ pub(crate) const DEFAULT_ARGS: &[&str] = &[];
 /// The no-prompt launch of an `unattended` run: `--auto` "auto-approve[s]
 /// permissions that are not explicitly denied" (`opencode --help`, 2.4.2).
 pub(crate) const UNATTENDED_ARGS: Option<&[&str]> = Some(&["--auto"]);
+/// The flag of a first prompt that is submitted at once and keeps the TUI
+/// open (`opencode --help`, 2.4.3).
+pub(crate) const PROMPT_FLAG: &str = "--prompt";
 const LAUNCHER: &str = include_str!("../shims/opencode-remote-launch.mjs");
 const TUI_PLUGIN: &str = include_str!("../shims/opencode-remote-tui.js");
 const TUI_PACKAGE: &str = r#"{"name":"openorchestra-remote","private":true,"type":"module","exports":{"./tui":"./tui.js"}}"#;
