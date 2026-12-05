@@ -1019,6 +1019,7 @@ impl HarnessWorkspace {
     pub(crate) fn modal_open(&self, cx: &App) -> bool {
         self.tab_menu.is_some()
             || self.tab_context_menu.is_some()
+            || self.factory_row_menu.is_some()
             || self.comment_draft.is_some()
             || self.settings_open
             || self.preflight_open

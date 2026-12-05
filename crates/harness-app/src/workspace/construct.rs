@@ -286,6 +286,7 @@ impl HarnessWorkspace {
             stats_focus: cx.focus_handle(),
             tab_menu: None,
             tab_context_menu: None,
+            factory_row_menu: None,
             diff_base_menu: None,
             browser_window_hidden: false,
             browser_save: None,

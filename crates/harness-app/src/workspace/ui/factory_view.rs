@@ -29,9 +29,10 @@ use super::factory_record::{new_markdown, quiet_button, refresh_markdown};
 use super::factory_skill::SkillCardView;
 use super::rail::factory_list_in_panel;
 use super::toggled;
-use crate::workspace::factory::{run_stage, skill_store, stage_agent_named, workflow_named};
+use crate::workspace::factory::{chain_allows_mark_done, run_stage, skill_store, stage_agent_named, workflow_named};
 use crate::workspace::factory_board::{
-    BoardEntry, task_runs, CurrentTone, EntryWorkflow, ReviewBrief, RowAction, StageMark, answers_match, display_stamp,
+    BoardEntry, task_runs, CurrentTone, EntryWorkflow, ReviewBrief, RowAction, RowMarkDone, StageMark, answers_match,
+    display_stamp, row_mark_done,
     edge_label,
     group_of, grouped, idea_duration, idea_items, idea_state_text, keep_chosen, local_offset_secs,
     newest_waiting, permissions_label, pr_url,
@@ -2226,6 +2227,34 @@ impl HarnessWorkspace {
         )
     }
 
+    /// What `e`'s row offers in its right-click menu ([`row_mark_done`]).
+    /// Cheap for every row but a failed one, as it runs per row per frame.
+    pub(crate) fn factory_row_mark_done(&self, e: &BoardEntry) -> RowMarkDone {
+        if !matches!(e.run.state, RunState::Failed { .. }) {
+            return RowMarkDone::None;
+        }
+        let in_turn = match e.run.parent.as_deref() {
+            None => true,
+            Some(idea) => {
+                let items: Vec<Run> = self
+                    .factory_board
+                    .iter()
+                    .filter(|o| o.task_slug == e.task_slug && o.run.parent.as_deref() == Some(idea))
+                    .map(|o| o.run.clone())
+                    .collect();
+                chain_allows_mark_done(&e.run, &items)
+            }
+        };
+        row_mark_done(
+            &e.run,
+            idea_items(&self.factory_board, e).len(),
+            in_turn,
+            e.newest,
+            e.archived,
+            self.factory_run_elsewhere(&e.run.id),
+        )
+    }
+
     /// What task `task_id`'s tile shows beside its PR badge for PR number
     /// `pr`: `risk high` when the factory run that recorded that PR was
     /// rated high ([`tile_risk`]), else nothing.
@@ -2242,7 +2271,7 @@ impl HarnessWorkspace {
     /// The workflow board run `e` follows: the loaded run's own, else its
     /// saved snapshot, else (a run from before snapshots) the app's
     /// current one. `None` when its saved workflow could not be read.
-    pub(super) fn factory_entry_blueprint<'a>(&'a self, e: &'a BoardEntry) -> Option<&'a Blueprint> {
+    pub(crate) fn factory_entry_blueprint<'a>(&'a self, e: &'a BoardEntry) -> Option<&'a Blueprint> {
         if let Some(bp) = self.factory_run_blueprint(&e.run.id) {
             return Some(bp);
         }

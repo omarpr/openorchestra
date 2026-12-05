@@ -633,6 +633,15 @@ pub(crate) struct CardMenu {
     y: Pixels,
 }
 
+/// The right-click menu on a failed run's row in the Factory page list
+/// (`ui/factory_list.rs`): the run and where it opened.
+#[derive(Clone)]
+pub(crate) struct FactoryRowMenu {
+    run_id: String,
+    x: Pixels,
+    y: Pixels,
+}
+
 /// The task member (or plain worktree: `task_id` is its scope) a row
 /// menu's **Merge pull request** would merge.
 #[derive(Clone, Debug, PartialEq)]
@@ -1075,6 +1084,8 @@ pub struct HarnessWorkspace {
     tab_menu: Option<Pixels>,
     /// Right-click menu on a Shell/Agent tab: the tab id and where it opened.
     tab_context_menu: Option<(u64, Pixels)>,
+    /// Right-click menu on a failed run's row in the Factory page list.
+    factory_row_menu: Option<FactoryRowMenu>,
     /// Open diff-base menu, anchored under its button in the diff header.
     diff_base_menu: Option<gpui::Point<Pixels>>,
     /// The window is minimized or the app hidden: no browser tab keeps its
