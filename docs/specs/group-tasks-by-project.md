@@ -207,10 +207,16 @@ All in `crates/harness-app`.
    needs_you) -> Option<String>` ("1 needs you", "2 need you", "3 working",
    `None` for idle; needs-you wins, so only one phrase shows), unit tested
    like `rail_tip`.
-5. **Unfold on select** (`select` in `src/workspace/actions.rs`): for a
-   `Selection::Task` whose task has exactly one member, remove that member's
-   repo from `prefs.collapsed_task_groups` and `save_prefs` when it was there.
-   Every way of selecting a task already comes through `select`.
+5. **Unfold on select** (`select` in `src/workspace/actions.rs`): every way
+   of selecting a task comes through `select`, but some callers re-select the
+   task already selected (`agent_restart.rs` restarting its agent,
+   `start_specialists.rs` opening each member then the coordinator). So
+   before `self.selection = sel`, note the old selection's task id; then,
+   only when `prefs.tasks_grouped` is on, the new selection is a
+   `Selection::Task` whose `task_id` differs from the old one (switching
+   between members of one task does not count), and that task has exactly one
+   member, remove the member's repo from `prefs.collapsed_task_groups` and
+   `save_prefs` if it was there.
 6. **New task in a project**: add `open_new_task_in_project(repo, window, cx)`
    in `src/workspace/actions/tasks.rs`: set `new_task_repos = [repo]`,
    `new_task_home = repo`, `new_target_repo = repo`, then `open_new_task`
@@ -251,7 +257,7 @@ Assumptions:
   Projects panel's `collapsed`.** The two panels answer different questions;
   sharing the set would fold one when you fold the other.
 - **Folding the selected task's card is allowed** and leaves the selection
-  alone; only a new selection unfolds.
+  alone; only selecting a different task unfolds, and only while grouped.
 - **Multi-project tasks do not fold**: they have no card or header.
 - **The reorder panel ignores folding** and lists every row.
 - **Fold states are kept while grouping is off**, and stale keys (a project
@@ -292,7 +298,10 @@ Assumptions:
 - [ ] Selecting a task in a folded card by keyboard cycling, a notification or
       the card's `+` unfolds the card and saves it unfolded.
 - [ ] Folding the card holding the selected task hides the row and keeps the
-      task selected and shown in the center.
+      task selected and shown in the center; it stays folded after restarting
+      that task's agent and after an app restart.
+- [ ] With grouping off, selecting a task leaves its saved fold alone: turning
+      grouping back on shows the card still folded.
 - [ ] Clicking a card's `+` does not fold or unfold it.
 - [ ] The card `+` opens New task with that project chosen (not the New
       worktree form).
