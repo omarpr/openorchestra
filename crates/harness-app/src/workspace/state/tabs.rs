@@ -266,10 +266,12 @@ impl HarnessWorkspace {
         let key = r.key.clone();
         let session_name = session.as_ref().map(|session| session.name.clone());
         cx.spawn_in(window, async move |view, cx| {
-            let resolved = cx
+            let mut resolved = cx
                 .background_executor()
                 .spawn(async move { prep.resolve(first) })
                 .await;
+            let typed_turn = resolved.typed_turn.take();
+            let typed_session = session_name.clone();
             let launch = view
                 .update_in(cx, |ws, window, cx| {
                     if let Some(note) = &resolved.link_refused {
@@ -351,6 +353,10 @@ impl HarnessWorkspace {
                 if started {
                     ws.flush_a2a_inbox_for_pane(&key, cx);
                     ws.oo_agent_opened(&key, tab_id);
+                    // A factory stage whose agent takes its turn typed in.
+                    if let Some(turn) = typed_turn {
+                        crate::workspace::factory::type_stage_turn(typed_session, turn);
+                    }
                 }
                 // A helper's hub thread hears how its launch went.
                 ws.oo_helper_launched(&key, tab_id, started, window, cx);

@@ -41,7 +41,10 @@ pub use configurable::{
     ConfigurableRuntime, HookInstall, SignalProfile,
 };
 pub use grok::GrokRuntime;
-pub use kimi::KimiRuntime;
+pub use kimi::{
+    asks_to_trust as kimi_asks_to_trust, trust_file_name as kimi_trust_file_name, KimiRuntime,
+    HOME_ENV as KIMI_HOME_ENV,
+};
 pub use muse::MuseRuntime;
 pub use opencode::OpenCodeRuntime;
 pub use pi::PiRuntime;
@@ -288,12 +291,15 @@ pub enum Opener {
 ///   stays in front of it).
 /// - Antigravity: `-i <prompt>`; `agy` refuses a positional prompt.
 /// - OpenCode: `--prompt <prompt>`, which submits it and keeps the TUI open.
+/// - Kimi: typed in. Its TUI takes no opening prompt (`-p` runs one prompt
+///   and exits).
 pub fn stage_opener(kind: &AgentKind, prompt: &str) -> Option<Opener> {
     let args = |flag: &str| Some(Opener::Args(vec![flag.to_string(), prompt.to_string()]));
     match kind {
         AgentKind::ClaudeCode | AgentKind::Codex | AgentKind::Pi | AgentKind::Muse => args("--"),
         AgentKind::Antigravity => args(antigravity::PROMPT_FLAG),
         AgentKind::OpenCode => args(opencode::PROMPT_FLAG),
+        AgentKind::Kimi => Some(Opener::Typed),
         _ => None,
     }
 }
@@ -305,6 +311,16 @@ pub fn stage_opener(kind: &AgentKind, prompt: &str) -> Option<Opener> {
 pub fn unattended_trust_args(kind: &AgentKind, folder: &Path) -> Vec<String> {
     match kind {
         AgentKind::Antigravity => antigravity::trusted_folder_args(folder),
+        _ => Vec::new(),
+    }
+}
+
+/// The env that lets an unattended `kind` start without asking to trust
+/// its folder, for this launch only: Kimi's `KIMI_CODE_TRUST_WORKSPACE=1`.
+/// Empty for every other kind.
+pub fn unattended_trust_env(kind: &AgentKind) -> Vec<(String, String)> {
+    match kind {
+        AgentKind::Kimi => vec![(kimi::TRUST_ENV.to_string(), "1".to_string())],
         _ => Vec::new(),
     }
 }

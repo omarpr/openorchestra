@@ -910,6 +910,52 @@ pub fn cancel_copy_mode(session: &str) {
     );
 }
 
+/// The longest [`wait_until_agent_ready`] waits for a new agent's CLI to
+/// take the terminal's foreground, and how long it then lets it settle
+/// (draw its input box) before anything is typed, as the coordinator's
+/// restart nudge does.
+pub(crate) const READY_WAIT: std::time::Duration = std::time::Duration::from_secs(30);
+const READY_SETTLE: std::time::Duration = std::time::Duration::from_millis(3500);
+
+/// A pane's foreground command is the agent, not a shell.
+pub(crate) fn foreground_is_agent(command: &str) -> bool {
+    let command = command.trim();
+    !command.is_empty() && !is_shell(command)
+}
+
+/// Wait (blocking) until `session`'s foreground is no longer a shell, then
+/// [`READY_SETTLE`]. False when the agent never came up within
+/// [`READY_WAIT`]. Run it on a thread of its own: it sleeps.
+pub(crate) fn wait_until_agent_ready(session: &str) -> bool {
+    use std::time::{Duration, Instant};
+    let deadline = Instant::now() + READY_WAIT;
+    while Instant::now() < deadline {
+        std::thread::sleep(Duration::from_millis(500));
+        let up = run_bounded(
+            &["display-message", "-p", "-t", session, "#{pane_current_command}"],
+            Duration::from_secs(1),
+        )
+        .filter(|o| o.status.success())
+        .is_some_and(|o| foreground_is_agent(&String::from_utf8_lossy(&o.stdout)));
+        if up {
+            std::thread::sleep(READY_SETTLE);
+            return true;
+        }
+    }
+    false
+}
+
+/// The visible text of `session`'s pane; `None` when it cannot be read
+/// (the session is gone, say).
+pub(crate) fn capture_pane(session: &str) -> Option<String> {
+    run_bounded(
+        &["capture-pane", "-p", "-t", session],
+        std::time::Duration::from_secs(1),
+    )
+    .filter(|o| o.status.success())
+    .map(|o| String::from_utf8_lossy(&o.stdout).into_owned())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

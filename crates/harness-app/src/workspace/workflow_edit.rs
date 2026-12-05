@@ -496,7 +496,7 @@ pub(crate) fn delete_question(name: &str) -> String {
 }
 
 /// The agent choices, as the file writes them: `None` = the task's agent.
-pub(crate) const AGENT_CHOICES: [Option<&str>; 8] = [
+pub(crate) const AGENT_CHOICES: [Option<&str>; 9] = [
     None,
     Some("claude-code"),
     Some("codex"),
@@ -504,6 +504,7 @@ pub(crate) const AGENT_CHOICES: [Option<&str>; 8] = [
     Some("antigravity"),
     Some("muse"),
     Some("opencode"),
+    Some("kimi"),
     Some("other"),
 ];
 
@@ -1191,7 +1192,7 @@ mod tests {
             assert!(crate::workspace::factory::factory_supported(&kind), "{choice}");
             assert!(::factory::STAGE_AGENTS.contains(&choice), "{choice}");
         }
-        for agent in ["antigravity", "muse", "opencode"] {
+        for agent in ["antigravity", "muse", "opencode", "kimi"] {
             assert!(AGENT_CHOICES.contains(&Some(agent)), "{agent}");
         }
     }

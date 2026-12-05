@@ -78,7 +78,7 @@ instead of the blank line for Kimi, whose turn is typed as one line).
 | Antigravity | `-i <turn>` | `--model m` | `--effort e`, only when no model is set | `--settings '{"trustedWorkspaces":["<real path>"]}'` per launch | agy asks; the user answers |
 | Muse | `-- <turn>` | `--model m` | `--reasoning-effort e` | `--trust-workspace` (already in its unattended args) | Muse asks; the user answers |
 | OpenCode | `--prompt <turn>` | not passed | not passed | none needed | none needed |
-| Kimi | typed in once Kimi is up | `-m m` | not passed | pre-trusted in Kimi's own trust store, taken back later | Kimi asks; the user answers, then the turn is typed |
+| Kimi | typed in once Kimi is up | `-m m` | not passed | `KIMI_CODE_TRUST_WORKSPACE=1` per launch, and pre-trusted in Kimi's own trust store, taken back later | Kimi asks; the user answers, then the turn is typed |
 
 Details per agent:
 
@@ -111,12 +111,17 @@ Details per agent:
      foreground and has settled, the app types the turn as one line and
      presses Enter, as it already does for `oo` helpers.
    - Before typing, the app reads the pane. While it shows Kimi's "Trust
-     this folder?" question, it does not type. It checks again every second
+     this folder?" question (2.9.0: "Trust this project?" with "Trust and
+     continue"), it does not type, and it types only once the screen is
+     drawn and has held still for a read. It checks again every second
      until the question is gone or the tab closes. Under guarded the user
      answers it. Under unattended the folder was pre-trusted (below), so
      the question shows only if that failed, and the run then visibly waits
      on the user instead of typing into a menu.
-   - Unattended pre-trust: before launch the app writes
+   - Unattended, the launch sets `KIMI_CODE_TRUST_WORKSPACE=1`, which
+     trusts the project for that launch and writes nothing (Kimi 2.9.0;
+     needed there, since 2.9.0 keys a linked worktree by its main checkout).
+   - Unattended pre-trust: before launch the app also writes
      `~/.kimi-code/workspace-trust/wd_<folder name>_<first 12 hex of
      sha256(real path)>` containing `{"root":"<real path>","trustedAt":<ms>}`,
      unless that file already exists. It lists the file in the pre-trust
@@ -124,7 +129,9 @@ Details per agent:
      Claude Code and Codex.
    - Kimi has no status hook (terminal-only), so the factory sees the
      stage only through `result.json`, its quiet clocks and the screen
-     rules.
+     rules. While its tab is open the tick takes it as at work in an
+     unknown state: it is never parked as "not started", and it parks once
+     its screen has sat still past the quiet clocks.
    - Without tmux nothing can be typed in, so a Kimi stage is refused at
      start (Behavior 4).
 9. **The run proceeds as with any agent.** The stage ends when it writes
@@ -434,6 +441,27 @@ private tmux socket):
   then Enter after a pause was submitted (Enter sent at once added a new
   line instead). Kimi is not logged in on this Mac ("LLM not set"), so a
   full turn was not seen. `--system-prompt` is an unknown option.
+- **Kimi 2.9.0** (auto-updated before PR 4; probed with `KIMI_CODE_HOME`
+  pointed at scratch folders, so the owner's store was not touched).
+  - The question is now titled "Trust this project?", with a "Trust and
+    continue" / "Exit" menu. The screen check holds off on either title and
+    on "Trust and continue".
+  - Trust is keyed by the project root, which for a **linked worktree is
+    its main checkout**. A trust file for the worktree's own path does not
+    stop the question there (it does in a plain folder). So for a factory
+    worktree the pre-trust file trusts nothing on 2.9.0.
+  - `KIMI_CODE_TRUST_WORKSPACE=1` in the env trusts the project for that
+    launch and writes nothing. Unattended Kimi stages set it (PR 4), the
+    same per-launch posture as agy's `--settings`. The pre-trust file, its
+    ledger entry and the sweep stay for a Kimi that keys the folder itself.
+  - The file name is Kimi's `encodeWorkDirKey`: the folder name in lower
+    case, each run of characters other than `a-z0-9._-` made one `-`,
+    dashes trimmed, at most 40 characters (`workspace` if nothing is left);
+    then the first 12 hex of sha256 of the path. Kimi wrote
+    `wd_n-repo.v2-x_b95b0d970bcd` for a folder named `Ünï @+Repo.V2 x`.
+  - A line typed with `send-keys -l`, then Enter after a pause, was
+    submitted. `--system-prompt` is still unknown. Kimi is still not logged
+    in on this Mac, so a full stage turn was not seen.
 - Probe side effects: Kimi's project and trust entries for the scratch
   folders were removed, but the Kimi probes looked like its first run on
   this Mac (`config.toml`, `device_id`, `tui.toml` and `sessions/` were

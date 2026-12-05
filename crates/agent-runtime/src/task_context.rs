@@ -30,19 +30,24 @@ pub fn task_context_prompt(contents: &str) -> String {
 pub fn takes_system_prompt(kind: &AgentKind) -> bool {
     matches!(
         kind,
-        AgentKind::ClaudeCode | AgentKind::Codex | AgentKind::Pi | AgentKind::Kimi | AgentKind::Grok
+        AgentKind::ClaudeCode | AgentKind::Codex | AgentKind::Pi | AgentKind::Grok
     )
 }
 
-/// Whether [`apply_task_context`] opens `kind`'s session on the task
-/// context, as its first prompt (it has no system-prompt flag). A launch
-/// that has a first turn of its own (a factory stage) then gives it only
-/// [`set_task_context_env`], and points at the file in that turn: a CLI
+/// Whether `kind` hears the task context only in its session's first turn:
+/// [`apply_task_context`] opens its session on the context as its first
+/// prompt (it has no system-prompt flag), or (Kimi) gives it no flag at all.
+/// A launch that has a first turn of its own (a factory stage) then gives it
+/// only [`set_task_context_env`], and points at the file in that turn: a CLI
 /// takes one opening prompt.
 pub fn context_rides_opener(kind: &AgentKind) -> bool {
     matches!(
         kind,
-        AgentKind::Antigravity | AgentKind::Muse | AgentKind::OpenCode | AgentKind::Other(_)
+        AgentKind::Antigravity
+            | AgentKind::Muse
+            | AgentKind::OpenCode
+            | AgentKind::Kimi
+            | AgentKind::Other(_)
     )
 }
 
@@ -92,10 +97,9 @@ pub fn apply_task_context(cmd: &mut AgentCommand, kind: &AgentKind, context_path
                 ))
             ));
         }
-        AgentKind::Kimi => {
-            cmd.args.push("--system-prompt".to_string());
-            cmd.args.push(prompt);
-        }
+        // Kimi has no system-prompt flag (2.7.2 refuses `--system-prompt`)
+        // and its TUI takes no opening prompt: the env alone names the file.
+        AgentKind::Kimi => {}
         AgentKind::Grok => {
             // `--rules` appends the text to Grok's system prompt.
             cmd.args.push("--rules".to_string());
@@ -269,17 +273,21 @@ mod tests {
         }));
     }
 
+    // Kimi refuses `--system-prompt` ("error: unknown option"), so a Kimi
+    // tab in a task with a context file failed to launch.
     #[test]
-    fn kimi_gets_system_prompt_with_contents() {
+    fn kimi_gets_only_the_env() {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("agent-context.md");
         fs::write(&path, "Home (cwd): jam\n").unwrap();
         let mut cmd = empty_cmd();
+        let before = cmd.args.clone();
         apply_task_context(&mut cmd, &AgentKind::Kimi, &path);
+        assert_eq!(cmd.args, before);
         assert!(cmd
-            .args
-            .windows(2)
-            .any(|w| { w[0] == "--system-prompt" && w[1].contains("Home (cwd): jam") }));
+            .env
+            .iter()
+            .any(|(k, v)| k == HARNESS_TASK_CONTEXT && v == &path.to_string_lossy()));
     }
 
     #[test]
@@ -330,12 +338,12 @@ mod tests {
             AgentKind::ClaudeCode,
             AgentKind::Codex,
             AgentKind::Pi,
-            AgentKind::Kimi,
             AgentKind::Grok,
         ] {
             assert!(takes_system_prompt(&kind), "{kind}");
         }
         for kind in [
+            AgentKind::Kimi,
             AgentKind::Antigravity,
             AgentKind::Muse,
             AgentKind::OpenCode,
@@ -346,7 +354,8 @@ mod tests {
     }
 
     // The kinds whose context is an opening prompt are exactly the ones
-    // `apply_task_context` gives a prompt-shaped arg.
+    // `apply_task_context` gives a prompt-shaped arg, and Kimi, which it
+    // gives no arg at all.
     #[test]
     fn context_rides_the_opener_of_the_agents_without_a_system_prompt() {
         let dir = tempfile::tempdir().unwrap();
@@ -366,10 +375,12 @@ mod tests {
             let mut cmd = empty_cmd();
             let before = cmd.args.len();
             apply_task_context(&mut cmd, &kind, &path);
-            let opens_on_it = cmd.args[before..]
-                .iter()
-                .any(|a| a.starts_with(TASK_CONTEXT_HEADER))
+            let added = &cmd.args[before..];
+            let opens_on_it = added.iter().any(|a| a.starts_with(TASK_CONTEXT_HEADER))
                 && !takes_system_prompt(&kind);
+            let no_flag = added.is_empty() && !takes_system_prompt(&kind);
+            assert_eq!(no_flag, kind == AgentKind::Kimi, "{kind}");
+            let opens_on_it = opens_on_it || no_flag;
             assert_eq!(context_rides_opener(&kind), opens_on_it, "{kind}");
         }
     }
