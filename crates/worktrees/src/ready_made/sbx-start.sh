@@ -406,6 +406,15 @@ lock_secrets() {
 	printf '%s\n' "$SCRIPT_PID" >"$lock/pid"
 }
 unlock_secrets() { rm -rf "$STATE/sbx-secrets.lock"; }
+# What to run to remove secret $1 (placeholder $2) by hand: the record goes
+# with the task once it is archived, and then nothing tries again.
+rm_hint() {
+	if [ "$MODE" = cloud ]; then
+		printf 'sbx --cloud secret rm --sandbox %s %s -f' "$NAME" "$1"
+	else
+		printf 'sbx secret rm --sandbox %s --placeholder %s -f' "$NAME" "$2"
+	fi
+}
 # Removes the recorded secrets from sbx's store: when no sandbox came of them,
 # when the sandbox is gone, and leftovers before a new sandbox's are stored.
 # One it cannot remove stays on record, so the next Start or Stop tries again.
@@ -427,7 +436,7 @@ drop_secrets() {
 				break
 			fi
 			if [ $try = 3 ]; then
-				say "could not remove secret $sname ($host) from sbx's store: $(first_line "$err" "no message"). The next Start or Stop tries again." >&2
+				say "could not remove secret $sname ($host) from sbx's store: $(first_line "$err" "no message"). The next Start or Stop of this environment tries again; to remove it yourself: $(rm_hint "$sname" "$ph")" >&2
 				printf '%s %s %s\n' "$sname" "$host" "$ph" >>"$rec.left"
 			else
 				pause "$try"

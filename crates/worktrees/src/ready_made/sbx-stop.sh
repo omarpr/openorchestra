@@ -151,6 +151,15 @@ lock_secrets() {
 	printf '%s\n' "$$" >"$lock/pid"
 }
 unlock_secrets() { rm -rf "$STATE/sbx-secrets.lock"; }
+# What to run to remove secret $1 (placeholder $2) by hand: the record goes
+# with the task once it is archived, and then nothing tries again.
+rm_hint() {
+	if [ "$MODE" = cloud ]; then
+		printf 'sbx --cloud secret rm --sandbox %s %s -f' "$NAME" "$1"
+	else
+		printf 'sbx secret rm --sandbox %s --placeholder %s -f' "$NAME" "$2"
+	fi
+}
 # Removes the secrets start stored, always scoped to this sandbox, once the
 # sandbox is gone. Each is tried 3 times. One that still cannot be removed is
 # printed and stays on record for the next Start or Stop, but does not hold
@@ -171,7 +180,7 @@ remove_secrets() {
 		[ "$MODE" = cloud ] || scope=(--placeholder "$ph")
 		# Out of time: the rest are not started, and stay on record.
 		if [ "$(left)" -le 0 ]; then
-			say "no time left to remove secret $sname ($host). The next Start or Stop tries again." >&2
+			say "no time left to remove secret $sname ($host). The next Start or Stop of this environment tries again; to remove it yourself: $(rm_hint "$sname" "$ph")" >&2
 			printf '%s %s %s\n' "$sname" "$host" "$ph" >>"$rec.left"
 			continue
 		fi
@@ -182,7 +191,7 @@ remove_secrets() {
 				break
 			fi
 			if [ $try = 3 ] || [ "$(left)" -le "$try" ]; then
-				say "could not remove secret $sname ($host): $(first_line "$ERR" "no message"). The next Start or Stop tries again." >&2
+				say "could not remove secret $sname ($host): $(first_line "$ERR" "no message"). The next Start or Stop of this environment tries again; to remove it yourself: $(rm_hint "$sname" "$ph")" >&2
 				printf '%s %s %s\n' "$sname" "$host" "$ph" >>"$rec.left"
 				break
 			fi

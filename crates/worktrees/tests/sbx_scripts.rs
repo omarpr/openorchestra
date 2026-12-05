@@ -617,6 +617,10 @@ fn a_secret_stop_cannot_remove_is_retried_and_stays_on_record_without_holding_ba
     assert_eq!(calls.matches("secret rm --sandbox oo-t-web oo-t-web-cf-api-token -f").count(), 3, "{calls}");
     assert_eq!(calls.matches("secret rm --sandbox oo-t-web oo-t-web-gh-token -f").count(), 3, "{calls}");
     assert!(out.contains("could not remove secret"), "{out}");
+    assert!(
+        out.contains("to remove it yourself: sbx --cloud secret rm --sandbox oo-t-web oo-t-web-gh-token -f"),
+        "{out}"
+    );
     assert_eq!(
         fs::read_to_string(env.state.join("sbx-secrets")).unwrap(),
         "oo-t-web-cf-api-token api.cloudflare.com sbx-oo-aa\noo-t-web-gh-token api.github.com sbx-oo-bb\n"
