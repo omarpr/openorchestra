@@ -144,6 +144,7 @@ dependencies = [
  "os-compat",
  "serde",
  "serde_json",
+ "sha2 0.10.9",
  "status-watch",
  "tempfile",
  "toml_edit 0.25.21+spec-1.1.0",

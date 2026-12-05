@@ -12,6 +12,12 @@
 //! - Codex: `[projects."<worktree>"] trust_level = "trusted"` in
 //!   `config.toml` (in `$CODEX_HOME`, else `~/.codex`). A folder the owner
 //!   marked `untrusted` stays so: the prompt then parks the run.
+//! - Kimi: a file `workspace-trust/wd_<name>_<hash>` holding
+//!   `{"root":…,"trustedAt":…}` (in `$KIMI_CODE_HOME`, else `~/.kimi-code`),
+//!   named as Kimi names it ([`agent_runtime::kimi_trust_file_name`]),
+//!   written only when absent. Kimi 2.9.0 keys a linked worktree by its main
+//!   checkout instead, so there the launch's `KIMI_CODE_TRUST_WORKSPACE`
+//!   does the work; the file covers a Kimi that keys the folder itself.
 //!
 //! What the app adds is taken back: each entry it wrote (not one the owner
 //! already had) is listed in a ledger ([`pretrust_ledger`]), and once that
@@ -50,6 +56,8 @@ pub(crate) struct AgentHomes {
     claude: PathBuf,
     /// Codex's home, holding its `config.toml`.
     codex: PathBuf,
+    /// Kimi's home, holding its `workspace-trust/` store.
+    kimi: PathBuf,
 }
 
 impl AgentHomes {
@@ -58,11 +66,12 @@ impl AgentHomes {
         AgentHomes {
             claude: home.to_path_buf(),
             codex: home.join(".codex"),
+            kimi: home.join(".kimi-code"),
         }
     }
 
-    /// The folders the agents themselves use: `$CLAUDE_CONFIG_DIR` and
-    /// `$CODEX_HOME` when set, else the defaults under the home folder
+    /// The folders the agents themselves use: `$CLAUDE_CONFIG_DIR`,
+    /// `$CODEX_HOME` and `$KIMI_CODE_HOME` when set, else the defaults under the home folder
     /// ([`crate::platform::home_vars`]: `%USERPROFILE%` first on Windows,
     /// `$HOME` elsewhere). `None` when one cannot be found.
     pub(crate) fn from_env() -> Option<Self> {
@@ -83,7 +92,8 @@ impl AgentHomes {
         Some(AgentHomes {
             claude: set("CLAUDE_CONFIG_DIR")
                 .or_else(|| defaults.as_ref().map(|d| d.claude.clone()))?,
-            codex: set("CODEX_HOME").or_else(|| defaults.map(|d| d.codex))?,
+            codex: set("CODEX_HOME").or_else(|| defaults.as_ref().map(|d| d.codex.clone()))?,
+            kimi: set(agent_runtime::KIMI_HOME_ENV).or_else(|| defaults.map(|d| d.kimi))?,
         })
     }
 }
@@ -144,6 +154,18 @@ fn trust_worktree_with(
             &|text| noting(trust_in_codex(text.unwrap_or(""), &key)),
             before_rename,
         ),
+        AgentKind::Kimi => {
+            let file = kimi_trust_file(homes, &key);
+            make_private_dir(file.parent().expect("a trust file is in a folder"))
+                .map_err(|e| format!("could not create {}: {e}", file.display()))?;
+            // A file already there (the owner's own trust) is left as it is.
+            let record = kimi_trust_record(&key);
+            edit_config(
+                &file,
+                &|text| noting(if text.is_some() { Some(None) } else { Some(Some(record.clone())) }),
+                before_rename,
+            )
+        }
         _ => return Ok(true),
     }?;
     if let (true, true, Some(ledger), Some(agent)) = (done, wrote.get(), ledger, ledger_agent(kind)) {
@@ -188,8 +210,38 @@ fn ledger_agent(kind: &AgentKind) -> Option<&'static str> {
     match kind {
         AgentKind::ClaudeCode => Some("claude"),
         AgentKind::Codex => Some("codex"),
+        AgentKind::Kimi => Some("kimi"),
         _ => None,
     }
+}
+
+/// The file in Kimi's trust store under `homes` that trusts `folder`.
+fn kimi_trust_file(homes: &AgentHomes, folder: &str) -> PathBuf {
+    homes
+        .kimi
+        .join("workspace-trust")
+        .join(agent_runtime::kimi_trust_file_name(folder))
+}
+
+/// What Kimi writes in a trust file: the folder and when, in ms.
+fn kimi_trust_record(folder: &str) -> String {
+    let now_ms = SystemTime::now()
+        .duration_since(SystemTime::UNIX_EPOCH)
+        .map_or(0, |d| d.as_millis() as u64);
+    serde_json::json!({ "root": folder, "trustedAt": now_ms }).to_string()
+}
+
+/// Create `dir` (and its parents) if missing, readable by the owner only
+/// on Unix, as Kimi creates its own.
+fn make_private_dir(dir: &Path) -> io::Result<()> {
+    let mut builder = fs::DirBuilder::new();
+    builder.recursive(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::DirBuilderExt;
+        builder.mode(0o700);
+    }
+    builder.create(dir)
 }
 
 /// The ledger's entries; none when it is missing. One that will not parse
@@ -258,7 +310,7 @@ fn undo_error(e: &str, undone: Result<bool, String>) -> String {
     }
 }
 
-/// Take back `agent`'s (`claude`, `codex`) trust in `folder` from its
+/// Take back `agent`'s (`claude`, `codex`, `kimi`) trust in `folder` from its
 /// config under `homes`, as [`edit_config`] answers; the caller holds
 /// [`TRUST_WRITES`].
 fn untrust(homes: &AgentHomes, agent: &str, folder: &str) -> Result<bool, String> {
@@ -279,6 +331,16 @@ fn untrust(homes: &AgentHomes, agent: &str, folder: &str) -> Result<bool, String
             },
             &mut || {},
         ),
+        // The file is named from the folder's path alone, so it is found
+        // with the worktree gone.
+        "kimi" => {
+            let file = kimi_trust_file(homes, folder);
+            match fs::remove_file(&file) {
+                Ok(()) => Ok(true),
+                Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(true),
+                Err(e) => Err(format!("could not remove {}: {e}", file.display())),
+            }
+        }
         _ => Ok(true),
     }
 }
@@ -963,13 +1025,16 @@ notifications = true
             homes(&[
                 ("HOME", "/h"),
                 ("CLAUDE_CONFIG_DIR", "/c"),
-                ("CODEX_HOME", "/x")
+                ("CODEX_HOME", "/x"),
+                ("KIMI_CODE_HOME", "/k")
             ]),
             Some(AgentHomes {
                 claude: "/c".into(),
-                codex: "/x".into()
+                codex: "/x".into(),
+                kimi: "/k".into()
             })
         );
+        assert_eq!(AgentHomes::under(Path::new("/h")).kimi, Path::new("/h/.kimi-code"));
         // An empty override is no override.
         assert_eq!(
             homes(&[("HOME", "/h"), ("CLAUDE_CONFIG_DIR", " ")]),
@@ -984,12 +1049,88 @@ notifications = true
         let homes = AgentHomes {
             claude: dirs.path().join("claude"),
             codex: dirs.path().join("codex"),
+            kimi: dirs.path().join("kimi"),
         };
-        for kind in [AgentKind::ClaudeCode, AgentKind::Codex] {
+        for kind in [AgentKind::ClaudeCode, AgentKind::Codex, AgentKind::Kimi] {
             assert_eq!(trust_worktree(&kind, &homes, Path::new(&key), None), Ok(true));
         }
         assert!(dirs.path().join("claude").join(".claude.json").exists());
         assert!(dirs.path().join("codex").join("config.toml").exists());
+        assert!(dirs.path().join("kimi").join("workspace-trust").is_dir());
+    }
+
+    /// Kimi's trust file for `key` under `home`.
+    fn kimi_file(home: &Path, key: &str) -> PathBuf {
+        home.join(".kimi-code")
+            .join("workspace-trust")
+            .join(agent_runtime::kimi_trust_file_name(key))
+    }
+
+    // Kimi trusts a folder by a file in its store, named for the folder:
+    // the app writes one in Kimi's form when there is none.
+    #[test]
+    fn kimi_is_pre_trusted_by_a_file_in_its_store() {
+        let home = tempfile::tempdir().unwrap();
+        let (_wt, key) = worktree();
+        assert_eq!(trust(AgentKind::Kimi, home.path(), &key), Ok(true));
+        let file = kimi_file(home.path(), &key);
+        let record: serde_json::Value = serde_json::from_str(&read(&file)).unwrap();
+        assert_eq!(record["root"], key.as_str());
+        assert!(record["trustedAt"].as_u64().unwrap() > 1_700_000_000_000, "{record}");
+        assert_eq!(record.as_object().unwrap().len(), 2, "{record}");
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mode = |p: &Path| fs::metadata(p).unwrap().permissions().mode();
+            assert_eq!(mode(&file) & 0o077, 0, "{:o}", mode(&file));
+            assert_eq!(mode(file.parent().unwrap()) & 0o077, 0);
+        }
+        // Again: already in place, so nothing changes.
+        let before = read(&file);
+        assert_eq!(trust(AgentKind::Kimi, home.path(), &key), Ok(true));
+        assert_eq!(read(&file), before);
+        // Nothing else of Kimi's is touched.
+        assert_eq!(fs::read_dir(home.path().join(".kimi-code")).unwrap().count(), 1);
+    }
+
+    /// The app's Kimi trust is listed and taken back once its worktree is
+    /// gone; a file the owner already had is neither.
+    #[test]
+    fn kimi_pretrust_of_a_gone_worktree_is_taken_back() {
+        let home = tempfile::tempdir().unwrap();
+        let homes = AgentHomes::under(home.path());
+        let ledger_dir = tempfile::tempdir().unwrap();
+        let ledger = pretrust_ledger(ledger_dir.path());
+        let (gone_wt, gone) = worktree();
+        let (_kept_wt, kept) = worktree();
+        let (owners_wt, owners) = worktree();
+        let owners_file = kimi_file(home.path(), &owners);
+        let mine = format!("{{\"root\":{},\"trustedAt\":1}}", serde_json::to_string(&owners).unwrap());
+        write(&owners_file, &mine);
+        for key in [&gone, &kept, &owners] {
+            assert_eq!(trust_worktree(&AgentKind::Kimi, &homes, Path::new(key), Some(&ledger)), Ok(true));
+        }
+        assert_eq!(read(&owners_file), mine, "the owner's file is left as it is");
+        assert_eq!(
+            read_ledger(&ledger).unwrap(),
+            [
+                Granted { agent: "kimi".into(), folder: gone.clone() },
+                Granted { agent: "kimi".into(), folder: kept.clone() },
+            ]
+        );
+
+        drop(gone_wt);
+        drop(owners_wt);
+        let gone_folder = |folder: &str| !Path::new(folder).exists();
+        assert_eq!(revoke_where(&homes, &ledger, &gone_folder), Ok(1));
+        assert!(!kimi_file(home.path(), &gone).exists());
+        assert!(kimi_file(home.path(), &kept).exists());
+        assert_eq!(read(&owners_file), mine, "the owner's file is kept");
+        assert_eq!(read_ledger(&ledger).unwrap(), [Granted { agent: "kimi".into(), folder: kept.clone() }]);
+        // A file already gone is taken back all the same.
+        fs::remove_file(kimi_file(home.path(), &kept)).unwrap();
+        assert_eq!(revoke_where(&homes, &ledger, &|_| true), Ok(1));
+        assert!(read_ledger(&ledger).unwrap().is_empty());
     }
 
     // Review Focus 3: a config the app cannot read safely is never written.

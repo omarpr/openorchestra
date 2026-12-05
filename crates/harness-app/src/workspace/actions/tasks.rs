@@ -390,6 +390,7 @@ impl HarnessWorkspace {
             review.as_deref(),
             &crate::workspace::factory::agent_on_path,
             &|k| self.has_command_override(k),
+            self.has_tmux,
         )
     }
 
@@ -469,6 +470,7 @@ impl HarnessWorkspace {
                 dialog.review_agent.as_deref(),
                 &crate::workspace::factory::agent_on_path,
                 &|k| self.has_command_override(k),
+                self.has_tmux,
             )
         });
         let Some(dialog) = self.new_task.as_mut() else {

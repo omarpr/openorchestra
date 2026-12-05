@@ -15,8 +15,13 @@ Unreleased is empty.
 ### Added
 
 - Antigravity can run a factory and review its work: pick it as the Review agent in New Task, run an Antigravity task as a factory or name `agent: antigravity` in a workflow. Workflow files also accept `muse`, `opencode` and `kimi`.
-- Muse and OpenCode can run a factory too: pick either as the Review agent in New Task, run a Muse or OpenCode task as a factory or name `agent: muse` or `agent: opencode` in a workflow. OpenCode stages run on OpenCode's own model and effort, since its CLI takes neither. Kimi follows in a later release.
+- Muse and OpenCode can run a factory too: pick either as the Review agent in New Task, run a Muse or OpenCode task as a factory or name `agent: muse` or `agent: opencode` in a workflow. OpenCode stages run on OpenCode's own model and effort, since its CLI takes neither.
 - Antigravity can write Review overviews (Settings → Review). It reviews read-only with web search off, and Chat about this opens an Antigravity tab on the report.
+- Kimi can run a factory too: pick it as the Review agent in New Task, run a Kimi task as a factory or name `agent: kimi` in a workflow. Its stage instructions are typed in once Kimi is up and has stopped asking to trust the folder, so a Kimi stage needs tmux. A stage's `model` is passed as `-m`; Kimi has no effort setting.
+
+### Fixed
+
+- A Kimi tab in a task with a context file starts again. The app passed Kimi a `--system-prompt` option it does not have, so Kimi quit at once. Kimi now finds the context file through `HARNESS_TASK_CONTEXT` only.
 
 ## 1.10.1 - 2026-12-05
 

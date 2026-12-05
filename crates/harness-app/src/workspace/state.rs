@@ -639,15 +639,17 @@ fn verified_git_dirs(found: Option<(PathBuf, PathBuf)>, verified: Option<&Path>)
 impl FirstTurn {
     /// Put this turn on `command`, a launch of `kind`. A stage's turn goes
     /// through the kind's [`agent_runtime::stage_opener`], after its flags.
-    pub(crate) fn apply(self, kind: &AgentKind, command: &mut agent_runtime::AgentCommand) {
+    /// The turn to type in once the agent is up, as one line, when the
+    /// opener is [`agent_runtime::Opener::Typed`].
+    pub(crate) fn apply(self, kind: &AgentKind, command: &mut agent_runtime::AgentCommand) -> Option<String> {
         match self {
             FirstTurn::Review(review) => review.apply(kind, command),
             FirstTurn::Stage { prompt, flags, .. } => {
                 command.args.extend(flags);
                 match agent_runtime::stage_opener(kind, &prompt) {
                     Some(agent_runtime::Opener::Args(args)) => command.args.extend(args),
-                    // Typed in once the agent is up.
-                    Some(agent_runtime::Opener::Typed) => {}
+                    // A line break would press Enter part way.
+                    Some(agent_runtime::Opener::Typed) => return Some(prompt.replace(['\r', '\n'], " ")),
                     // A run refuses such a stage at start.
                     None => {
                         log::warn!("the factory cannot give {kind} a stage turn");
@@ -663,6 +665,7 @@ impl FirstTurn {
                 }
             }
         }
+        None
     }
 
     /// The turn of a factory stage or a review follow-up: the session
@@ -684,7 +687,8 @@ impl FirstTurn {
 /// ([`agent_runtime::context_rides_opener`]) and opens on a stage's or a
 /// review's turn gets only [`agent_runtime::HARNESS_TASK_CONTEXT`]: a CLI
 /// takes one opening prompt, and the turn is the one that matters. A
-/// stage's turn then names the file. Every other launch gets the context
+/// stage's turn then names the file, after a blank line, or a space for a
+/// turn that is typed in as one line. Every other launch gets the context
 /// as [`agent_runtime::apply_task_context`] gives it.
 fn give_task_context(
     cmd: &mut agent_runtime::AgentCommand,
@@ -696,7 +700,9 @@ fn give_task_context(
         Some(first) if first.opens_the_session() && agent_runtime::context_rides_opener(kind) => {
             agent_runtime::set_task_context_env(cmd, path);
             if let FirstTurn::Stage { prompt, .. } = first {
-                *prompt = format!("{prompt}\n\nThe task's context is in {}.", path.display());
+                let typed = agent_runtime::stage_opener(kind, "") == Some(agent_runtime::Opener::Typed);
+                let gap = if typed { " " } else { "\n\n" };
+                *prompt = format!("{prompt}{gap}The task's context is in {}.", path.display());
             }
         }
         _ => agent_runtime::apply_task_context(cmd, kind, path),
@@ -743,6 +749,7 @@ impl AgentLaunchPrep {
                         review_cli_missing: false,
                         link_refused: Some(note),
                         kind_label,
+                        typed_turn: None,
                     };
                 }
             },
@@ -823,9 +830,11 @@ impl AgentLaunchPrep {
                     _ => None,
                 };
                 cmd.args = unattended_launch_args(&self.kind, &cmd.args, git_dirs.as_ref());
-                // Antigravity trusts the folder for this launch only.
+                // Antigravity (by flag) and Kimi (by env) trust the folder
+                // for this launch only.
                 let folder = super::factory_trust::real_path(&self.path);
                 cmd.args.extend(agent_runtime::unattended_trust_args(&self.kind, &folder));
+                cmd.env.extend(agent_runtime::unattended_trust_env(&self.kind));
             }
         }
         let runtime_env = runtime_cmd
@@ -883,6 +892,7 @@ impl AgentLaunchPrep {
                 review_cli_missing: false,
                 link_refused: None,
                 kind_label,
+                typed_turn: None,
             };
         }
         let review_cli_missing =
@@ -931,11 +941,12 @@ impl AgentLaunchPrep {
             Some(FirstTurn::Stage { .. } | FirstTurn::Brief(_)) => attachments,
             _ => Vec::new(),
         };
+        let mut typed_turn = None;
         let command = runtime_cmd.map(|cmd| {
             let mut cmd = self.runtime.prepare_launch(cmd);
             cmd.args.extend(attach_flags(&self.kind, &images));
             if let Some(first) = first {
-                first.apply(&self.kind, &mut cmd);
+                typed_turn = first.apply(&self.kind, &mut cmd);
             }
             cmd
         });
@@ -944,6 +955,7 @@ impl AgentLaunchPrep {
             review_cli_missing,
             link_refused: None,
             kind_label,
+            typed_turn,
         }
     }
 }
@@ -957,6 +969,9 @@ pub(crate) struct ResolvedLaunch {
     /// run there. The caller must not open a shell, and fails the stage.
     pub(crate) link_refused: Option<String>,
     pub(crate) kind_label: String,
+    /// A factory stage's turn for an agent that takes it typed in
+    /// ([`agent_runtime::Opener::Typed`]), as one line, once it is up.
+    pub(crate) typed_turn: Option<String>,
 }
 
 /// `HARNESS_*` for a project's plain worktree `entry`: the context its
@@ -1937,6 +1952,108 @@ mod launch_prep_tests {
             .command
             .expect("installed");
         assert!(plain.args.last().unwrap().starts_with(header), "{:?}", plain.args);
+    }
+
+    /// An installed Kimi, launched as `kimi`.
+    struct InstalledKimi;
+
+    impl agent_runtime::AgentRuntime for InstalledKimi {
+        fn kind(&self) -> AgentKind {
+            AgentKind::Kimi
+        }
+        fn fidelity(&self) -> agent_runtime::WaitFidelity {
+            agent_runtime::WaitFidelity::TerminalOnly
+        }
+        fn signal_kind(&self) -> agent_runtime::SignalKind {
+            agent_runtime::SignalKind::None
+        }
+        fn on_spawn(&self, _: &Path) -> std::io::Result<()> {
+            Ok(())
+        }
+        fn command(&self, _: &Path) -> Option<agent_runtime::AgentCommand> {
+            Some(agent_runtime::AgentCommand {
+                program: PathBuf::from("/usr/local/bin/kimi"),
+                args: Vec::new(),
+                env: Vec::new(),
+                label: "kimi".into(),
+            })
+        }
+    }
+
+    fn kimi_in(path: &Path, tasks_root: &Path, brief: bool) -> AgentLaunchPrep {
+        prep_of(AgentKind::Kimi, Box::new(InstalledKimi), path, tasks_root, brief)
+    }
+
+    fn trust_env(command: &agent_runtime::AgentCommand) -> Option<&str> {
+        command
+            .env
+            .iter()
+            .find(|(k, _)| k == "KIMI_CODE_TRUST_WORKSPACE")
+            .map(|(_, v)| v.as_str())
+    }
+
+    // Kimi's TUI takes no opening prompt: a stage launches it with its
+    // flags only, and its turn, one line naming the context file, is typed
+    // in once it is up. Unattended, it trusts its folder for this launch
+    // (by env) and in its own store.
+    #[test]
+    fn a_kimi_stage_launches_bare_and_types_its_turn() {
+        let worktree = tempfile::tempdir().unwrap();
+        let tasks_root = tempfile::tempdir().unwrap();
+        let home = tempfile::tempdir().unwrap();
+        let resolved = kimi_in(worktree.path(), tasks_root.path(), true)
+            .resolve(Some(stage_turn_for(&AgentKind::Kimi, Some(home.path()))));
+        let command = resolved.command.expect("installed");
+        let context = context_env(&command).expect("the env names the context file").to_string();
+        assert_eq!(command.args, ["--auto", "-m", "m"]);
+        assert_eq!(trust_env(&command), Some("1"));
+        assert_eq!(
+            resolved.typed_turn,
+            Some(format!("Read and follow X. The task's context is in {context}."))
+        );
+        let folder = crate::workspace::factory_trust::real_path(worktree.path());
+        let trust_file = home
+            .path()
+            .join(".kimi-code")
+            .join("workspace-trust")
+            .join(agent_runtime::kimi_trust_file_name(&folder.to_string_lossy()));
+        assert!(trust_file.exists(), "{}", trust_file.display());
+        // Guarded, no context file: the turn alone, and no trust of ours.
+        let no_brief = tempfile::tempdir().unwrap();
+        let guarded = kimi_in(worktree.path(), no_brief.path(), false)
+            .resolve(Some(stage_turn_for(&AgentKind::Kimi, None)));
+        let command = guarded.command.expect("installed");
+        assert_eq!(command.args, ["-m", "m"]);
+        assert_eq!(trust_env(&command), None);
+        assert_eq!(guarded.typed_turn.as_deref(), Some("Read and follow X."));
+        // A turn with line breaks is typed as one line: Enter would send it
+        // part way.
+        let turn = FirstTurn::Stage {
+            prompt: "Read\nand\r\nfollow X.".into(),
+            flags: Vec::new(),
+            unattended: None,
+            link: None,
+        };
+        let typed = kimi_in(worktree.path(), no_brief.path(), false).resolve(Some(turn)).typed_turn;
+        assert_eq!(typed.as_deref(), Some("Read and  follow X."));
+        // Every other agent's turn rides its launch line.
+        let claude = claude_in(worktree.path()).resolve(Some(stage_turn(&[])));
+        assert_eq!(claude.typed_turn, None);
+    }
+
+    // Kimi refuses `--system-prompt`: a Kimi tab in a task with a context
+    // file launched nothing. It now gets the context file in the env only.
+    #[test]
+    fn a_kimi_tab_with_a_context_file_launches() {
+        let worktree = tempfile::tempdir().unwrap();
+        let tasks_root = tempfile::tempdir().unwrap();
+        let resolved = kimi_in(worktree.path(), tasks_root.path(), true).resolve(None);
+        let command = resolved.command.expect("installed");
+        assert!(command.args.is_empty(), "{:?}", command.args);
+        let context = context_env(&command).expect("the env names the context file");
+        assert!(context.ends_with("agent-context.md"), "{context}");
+        assert_eq!(trust_env(&command), None);
+        assert_eq!(resolved.typed_turn, None);
     }
 
     #[test]

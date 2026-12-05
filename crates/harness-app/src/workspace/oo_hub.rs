@@ -156,7 +156,7 @@ pub(crate) fn route_order(agent_tabs: &[(u64, bool)], active: Option<u64>) -> Ve
 }
 
 /// How long after an agent tab opens the sweep leaves it alone: the open
-/// path waits (up to [`READY_WAIT`]) for its CLI to come up and settle,
+/// path waits (up to [`crate::tmux::READY_WAIT`]) for its CLI to come up and settle,
 /// and types its queued asks itself.
 pub(crate) const FRESH_WINDOW: Duration = Duration::from_secs(40);
 
@@ -184,45 +184,6 @@ pub(crate) fn settled_routes(
         })
         .filter(|(_, _, tabs)| !tabs.is_empty())
         .collect()
-}
-
-/// The longest the open path waits for a new agent's CLI to take the
-/// terminal's foreground, and how long it then lets it settle (draw its
-/// input box) before typing, as the coordinator's restart nudge does.
-const READY_WAIT: Duration = Duration::from_secs(30);
-const READY_SETTLE: Duration = Duration::from_millis(3500);
-
-/// A pane's foreground command is the agent, not a shell.
-pub(crate) fn foreground_is_agent(command: &str) -> bool {
-    let command = command.trim();
-    !command.is_empty() && !crate::tmux::is_shell(command)
-}
-
-/// Wait (blocking) until `session`'s foreground is no longer a shell, then
-/// [`READY_SETTLE`]. False when the agent never came up within
-/// [`READY_WAIT`].
-fn wait_until_agent_ready(session: &str) -> bool {
-    let deadline = std::time::Instant::now() + READY_WAIT;
-    while std::time::Instant::now() < deadline {
-        std::thread::sleep(Duration::from_millis(500));
-        let up = crate::tmux::run_bounded(
-            &[
-                "display-message",
-                "-p",
-                "-t",
-                session,
-                "#{pane_current_command}",
-            ],
-            Duration::from_secs(1),
-        )
-        .filter(|o| o.status.success())
-        .is_some_and(|o| foreground_is_agent(&String::from_utf8_lossy(&o.stdout)));
-        if up {
-            std::thread::sleep(READY_SETTLE);
-            return true;
-        }
-    }
-    false
 }
 
 /// Sessions whose agent is running, from one `tmux list-panes` (the same
@@ -1272,7 +1233,7 @@ impl HarnessWorkspace {
                 let typed = std::thread::Builder::new()
                     .name("oo-helper-prompt".into())
                     .spawn(move || {
-                        if !(wait_until_agent_ready(&session)
+                        if !(crate::tmux::wait_until_agent_ready(&session)
                             && crate::tmux::send_keys(&session, &prompt))
                         {
                             log::warn!("oo: could not type the helper's prompt into {session}");
@@ -1298,7 +1259,7 @@ impl HarnessWorkspace {
         let flushing = std::thread::Builder::new()
             .name("oo-agent-ready".into())
             .spawn(move || {
-                if wait_until_agent_ready(&session) {
+                if crate::tmux::wait_until_agent_ready(&session) {
                     hub.flush_queued(&task_id, &worktree_id, &hub_tab);
                 } else {
                     log::info!("oo: {session} never showed its agent; the sweep will try later");
@@ -2078,6 +2039,7 @@ mod tests {
         let later = now + FRESH_WINDOW;
         assert_eq!(settled_routes(&routes, &opened, later), routes);
         // Ready means the agent, not a shell, has the foreground.
+        use crate::tmux::foreground_is_agent;
         assert!(foreground_is_agent("claude\n"));
         assert!(foreground_is_agent("node"));
         assert!(!foreground_is_agent("zsh"));

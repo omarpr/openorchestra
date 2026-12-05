@@ -821,8 +821,9 @@ fn stage_openers_per_agent() {
     assert_eq!(stage_opener(&AgentKind::Antigravity, "Do X."), args("-i"));
     // OpenCode submits `--prompt` and stays open.
     assert_eq!(stage_opener(&AgentKind::OpenCode, "Do X."), args("--prompt"));
+    // Kimi's TUI takes no opening prompt: the turn is typed in.
+    assert_eq!(stage_opener(&AgentKind::Kimi, "Do X."), Some(Opener::Typed));
     for kind in [
-        AgentKind::Kimi,
         AgentKind::Grok,
         AgentKind::Other("aider".into()),
     ] {
@@ -844,7 +845,32 @@ fn only_antigravity_is_trusted_per_launch() {
     assert_eq!(args[1], r#"{"trustedWorkspaces":["/wt/say \"hi\"\\there"]}"#);
     let parsed: serde_json::Value = serde_json::from_str(&args[1]).unwrap();
     assert_eq!(parsed["trustedWorkspaces"][0], odd.to_string_lossy().as_ref());
-    for kind in [AgentKind::ClaudeCode, AgentKind::Codex, AgentKind::Pi, AgentKind::Muse] {
+    for kind in [
+        AgentKind::ClaudeCode,
+        AgentKind::Codex,
+        AgentKind::Pi,
+        AgentKind::Muse,
+        AgentKind::Kimi,
+    ] {
         assert!(unattended_trust_args(&kind, Path::new("/wt")).is_empty(), "{kind}");
+    }
+}
+
+#[test]
+fn only_kimi_is_trusted_per_launch_by_env() {
+    use agent_runtime::{unattended_trust_env, AgentKind};
+    assert_eq!(
+        unattended_trust_env(&AgentKind::Kimi),
+        [("KIMI_CODE_TRUST_WORKSPACE".to_string(), "1".to_string())]
+    );
+    for kind in [
+        AgentKind::ClaudeCode,
+        AgentKind::Codex,
+        AgentKind::Pi,
+        AgentKind::Muse,
+        AgentKind::Antigravity,
+        AgentKind::OpenCode,
+    ] {
+        assert!(unattended_trust_env(&kind).is_empty(), "{kind}");
     }
 }

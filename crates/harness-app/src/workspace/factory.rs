@@ -895,12 +895,13 @@ pub(crate) fn factory_start_refusal(
     review_agent: Option<&str>,
     installed: &dyn Fn(&AgentKind) -> bool,
     overridden: &dyn Fn(&AgentKind) -> bool,
+    has_tmux: bool,
 ) -> Option<String> {
     match workflows.iter().find(|w| w.name == workflow) {
         None => Some(unlisted_workflow_note(workflow)),
         Some(bp) => {
             let bp = with_review_agent(bp, task_kind, review_agent);
-            workflow_refusal(&bp, task_kind, installed, overridden)
+            workflow_refusal(&bp, task_kind, installed, overridden, has_tmux)
         }
     }
 }
@@ -915,9 +916,12 @@ pub(crate) fn factory_next_refusal(
     review_agent: Option<&str>,
     installed: &dyn Fn(&AgentKind) -> bool,
     overridden: &dyn Fn(&AgentKind) -> bool,
+    has_tmux: bool,
 ) -> Option<String> {
-    let refusal = factory_start_refusal(workflows, workflow, task_kind, review_agent, installed, overridden)?;
-    factory_start_refusal(workflows, workflow, task_kind, Some("same"), installed, overridden).map(|_| refusal)
+    let refusal =
+        factory_start_refusal(workflows, workflow, task_kind, review_agent, installed, overridden, has_tmux)?;
+    factory_start_refusal(workflows, workflow, task_kind, Some("same"), installed, overridden, has_tmux)
+        .map(|_| refusal)
 }
 
 /// New Task's choices for a run's review agent: the other agent (the
@@ -1279,6 +1283,8 @@ pub(crate) fn stage_flags(
         ),
         // OpenCode's TUI has no flag for either: it refuses `--model`.
         AgentKind::OpenCode => (None, None),
+        // Kimi has `-m` (a model alias from its config) and no effort flag.
+        AgentKind::Kimi => (model.map(|m| pair("-m", m.to_string())), None),
         _ => (None, None),
     };
     model.into_iter().chain(effort).flatten().collect()
@@ -1311,16 +1317,18 @@ pub(crate) fn factory_request(brief: &str, images: &[PathBuf]) -> String {
 
 /// Why `bp` cannot run on a task of `task_kind`: the first agent stage, in
 /// running order, whose agent the factory cannot drive, cannot run
-/// unattended (for an `unattended` workflow), is not `installed`, or has a
-/// custom launch command (`overridden`). `None` when every one can.
+/// unattended (for an `unattended` workflow), is not `installed`, has a
+/// custom launch command (`overridden`), or takes its turn typed in while
+/// the app has no tmux (`has_tmux`). `None` when every one can.
 pub(crate) fn workflow_refusal(
     bp: &Blueprint,
     task_kind: &AgentKind,
     installed: &dyn Fn(&AgentKind) -> bool,
     overridden: &dyn Fn(&AgentKind) -> bool,
+    has_tmux: bool,
 ) -> Option<String> {
     let unattended = |kind: &AgentKind| agent_runtime::unattended_args(kind).is_some();
-    refusal_with(bp, task_kind, installed, overridden, &unattended)
+    refusal_with(bp, task_kind, installed, overridden, &unattended, has_tmux)
 }
 
 /// [`workflow_refusal`], with whether a kind has an unattended mode given.
@@ -1330,6 +1338,7 @@ fn refusal_with(
     installed: &dyn Fn(&AgentKind) -> bool,
     overridden: &dyn Fn(&AgentKind) -> bool,
     has_unattended: &dyn Fn(&AgentKind) -> bool,
+    has_tmux: bool,
 ) -> Option<String> {
     bp.stage_order()
         .into_iter()
@@ -1351,10 +1360,81 @@ fn refusal_with(
                 Some(format!(
                     "{name} needs {agent}, which the factory can't run with a custom launch command (Settings → Agents)"
                 ))
+            } else if !has_tmux && agent_runtime::stage_opener(&kind, "") == Some(agent_runtime::Opener::Typed) {
+                // Its turn is typed into its tmux session.
+                Some(format!("{name} needs {agent}, which the factory can only start in a tmux session"))
             } else {
                 None
             }
         })
+}
+
+/// What the typing step does with a stage agent's pane, read as `screen`
+/// (`None` when it could not be read).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum TurnStep {
+    /// Type the turn now.
+    Type,
+    /// The agent asks to trust its folder: typing would answer that menu.
+    /// Look again in a second; the user answers it (guarded), or the run
+    /// waits on them (an unattended pre-trust that did not take).
+    Wait,
+    /// The pane is gone (its tab closed): type nothing.
+    Stop,
+}
+
+/// [`TurnStep`] for a pane showing `screen`.
+pub(crate) fn turn_step(screen: Option<&str>) -> TurnStep {
+    match screen {
+        None => TurnStep::Stop,
+        Some(screen) if agent_runtime::kimi_asks_to_trust(screen) => TurnStep::Wait,
+        Some(_) => TurnStep::Type,
+    }
+}
+
+/// Type a factory stage's `turn` into `session` once its agent is up and
+/// no longer asks to trust its folder ([`turn_step`]), on a named thread of
+/// its own (the waits sleep). A failure is logged: the stage then looks
+/// quiet, and the run's stall handling takes over. Without tmux
+/// (`session` none) nothing can be typed; a run refuses such a stage at
+/// start.
+pub(crate) fn type_stage_turn(session: Option<String>, turn: String) {
+    let Some(session) = session else {
+        log::warn!("factory: a stage's turn can only be typed in a tmux session");
+        return;
+    };
+    let typing = std::thread::Builder::new()
+        .name("factory-typed-turn".into())
+        .spawn(move || {
+            if !crate::tmux::wait_until_agent_ready(&session) {
+                log::warn!("factory: {session} never showed its agent; its turn was not typed");
+                return;
+            }
+            let mut waited = false;
+            loop {
+                match turn_step(crate::tmux::capture_pane(&session).as_deref()) {
+                    TurnStep::Type => break,
+                    TurnStep::Stop => {
+                        log::info!("factory: {session} closed before its turn was typed");
+                        return;
+                    }
+                    TurnStep::Wait => {
+                        waited = true;
+                        std::thread::sleep(std::time::Duration::from_secs(1));
+                    }
+                }
+            }
+            // Answered just now: let the agent draw its input box.
+            if waited {
+                std::thread::sleep(std::time::Duration::from_millis(1500));
+            }
+            if !crate::tmux::send_keys(&session, &turn) {
+                log::warn!("factory: could not type the stage's turn into {session}");
+            }
+        });
+    if let Err(e) = typing {
+        log::warn!("factory: could not start typing a stage's turn: {e}");
+    }
 }
 
 /// The agent kinds the factory can give a stage turn
@@ -1368,6 +1448,7 @@ pub(crate) fn factory_supported(kind: &AgentKind) -> bool {
             | AgentKind::Antigravity
             | AgentKind::Muse
             | AgentKind::OpenCode
+            | AgentKind::Kimi
     )
 }
 
@@ -5672,9 +5753,13 @@ impl HarnessWorkspace {
         // A backstop: New Task checks the workflow before it creates the
         // task.
         let refusal = refusal.or_else(|| {
-            workflow_refusal(&blueprint, &task.agent_kind, &agent_on_path, &|kind| {
-                self.has_command_override(kind)
-            })
+            workflow_refusal(
+                &blueprint,
+                &task.agent_kind,
+                &agent_on_path,
+                &|kind| self.has_command_override(kind),
+                self.has_tmux,
+            )
         });
         if let Some(refusal) = refusal {
             self.set_error_note(refusal);
@@ -10913,7 +10998,7 @@ mod tests {
         assert!(factory_supported(&AgentKind::Antigravity));
         assert!(factory_supported(&AgentKind::Muse));
         assert!(factory_supported(&AgentKind::OpenCode));
-        assert!(!factory_supported(&AgentKind::Kimi));
+        assert!(factory_supported(&AgentKind::Kimi));
         assert!(!factory_supported(&AgentKind::Grok));
         assert!(!factory_supported(&AgentKind::Other("aider".into())));
     }
@@ -12327,10 +12412,10 @@ mod tests {
         let never = |_: &AgentKind| false;
         let claude = AgentKind::ClaudeCode;
         let other = with_review_agent(&ready_pr(), &claude, None);
-        let refused = workflow_refusal(&other, &claude, &no_codex, &never).expect("refused");
+        let refused = workflow_refusal(&other, &claude, &no_codex, &never, true).expect("refused");
         assert!(refused.contains("self_review"), "{refused}");
         let same = with_review_agent(&ready_pr(), &claude, Some("same"));
-        assert_eq!(workflow_refusal(&same, &claude, &no_codex, &never), None);
+        assert_eq!(workflow_refusal(&same, &claude, &no_codex, &never, true), None);
     }
 
     #[test]
@@ -12338,12 +12423,12 @@ mod tests {
         let no_codex = |k: &AgentKind| *k != AgentKind::Codex;
         let never = |_: &AgentKind| false;
         assert_eq!(
-            workflow_refusal(&ready_pr(), &AgentKind::ClaudeCode, &no_codex, &never),
+            workflow_refusal(&ready_pr(), &AgentKind::ClaudeCode, &no_codex, &never, true),
             Some("self_review needs Codex, which isn't installed".to_string())
         );
         let all = |_: &AgentKind| true;
         assert_eq!(
-            workflow_refusal(&ready_pr(), &AgentKind::ClaudeCode, &all, &never),
+            workflow_refusal(&ready_pr(), &AgentKind::ClaudeCode, &all, &never, true),
             None
         );
         // Request to PR names no agent: the task's own agent was checked
@@ -12353,7 +12438,7 @@ mod tests {
                 &Blueprint::builtin(),
                 &AgentKind::ClaudeCode,
                 &no_codex,
-                &never
+                &never, true
             ),
             None
         );
@@ -12367,26 +12452,26 @@ mod tests {
         let no_codex = |k: &AgentKind| *k != AgentKind::Codex;
         let mut bp = ready_pr();
         assert_eq!(
-            refusal_with(&bp, &AgentKind::ClaudeCode, &all, &never, &no_codex),
+            refusal_with(&bp, &AgentKind::ClaudeCode, &all, &never, &no_codex, true),
             None,
             "a guarded run needs no unattended mode"
         );
         ::factory::edit::set_permissions(&mut bp, ::factory::Permissions::Unattended);
         assert_eq!(
-            refusal_with(&bp, &AgentKind::ClaudeCode, &all, &never, &no_codex),
+            refusal_with(&bp, &AgentKind::ClaudeCode, &all, &never, &no_codex, true),
             Some("self_review needs Codex, which can't run unattended".to_string())
         );
         // An agent the factory cannot drive at all says so first.
         bp.stages.get_mut("implement").unwrap().agent = Some("aider".into());
         assert_eq!(
-            workflow_refusal(&bp, &AgentKind::ClaudeCode, &all, &never),
+            workflow_refusal(&bp, &AgentKind::ClaudeCode, &all, &never, true),
             Some("implement needs aider, which the factory cannot run yet".to_string())
         );
         // Every agent the factory runs has an unattended mode.
         for kind in [AgentKind::ClaudeCode, AgentKind::Codex, AgentKind::Pi] {
             let mut ready = ready_pr();
             ::factory::edit::set_permissions(&mut ready, ::factory::Permissions::Unattended);
-            assert_eq!(workflow_refusal(&ready, &kind, &all, &never), None, "{kind}");
+            assert_eq!(workflow_refusal(&ready, &kind, &all, &never, true), None, "{kind}");
         }
     }
 
@@ -12395,7 +12480,7 @@ mod tests {
         let all = |_: &AgentKind| true;
         let claude_overridden = |k: &AgentKind| *k == AgentKind::ClaudeCode;
         assert_eq!(
-            workflow_refusal(&ready_pr(), &AgentKind::Codex, &all, &claude_overridden),
+            workflow_refusal(&ready_pr(), &AgentKind::Codex, &all, &claude_overridden, true),
             Some(
                 "self_review needs Claude Code, which the factory can't run with a custom launch command (Settings → Agents)"
                     .to_string()
@@ -12404,7 +12489,7 @@ mod tests {
         // On a Claude Code task the review runs on Codex.
         let codex_overridden = |k: &AgentKind| *k == AgentKind::Codex;
         assert_eq!(
-            workflow_refusal(&ready_pr(), &AgentKind::ClaudeCode, &all, &codex_overridden),
+            workflow_refusal(&ready_pr(), &AgentKind::ClaudeCode, &all, &codex_overridden, true),
             Some(
                 "self_review needs Codex, which the factory can't run with a custom launch command (Settings → Agents)"
                     .to_string()
@@ -12426,25 +12511,25 @@ mod tests {
                 &claude,
                 None,
                 &no_codex,
-                &never
+                &never, true
             ),
             Some("self_review needs Codex, which isn't installed".to_string())
         );
         // Reviewing with the task's own agent needs no Codex.
         assert_eq!(
-            factory_start_refusal(&workflows, "Request to Ready PR", &claude, Some("same"), &no_codex, &never),
+            factory_start_refusal(&workflows, "Request to Ready PR", &claude, Some("same"), &no_codex, &never, true),
             None
         );
         assert_eq!(
-            factory_start_refusal(&workflows, "Request to Ready PR", &claude, None, &all, &never),
+            factory_start_refusal(&workflows, "Request to Ready PR", &claude, None, &all, &never, true),
             None
         );
         assert_eq!(
-            factory_start_refusal(&workflows, "Request to PR", &claude, None, &no_codex, &never),
+            factory_start_refusal(&workflows, "Request to PR", &claude, None, &no_codex, &never, true),
             None
         );
         assert_eq!(
-            factory_start_refusal(&workflows, "Gone", &claude, None, &all, &never),
+            factory_start_refusal(&workflows, "Gone", &claude, None, &all, &never, true),
             Some("The factory workflow ‘Gone’ is not listed any more.".to_string())
         );
     }
@@ -12458,12 +12543,12 @@ mod tests {
         let claude = AgentKind::ClaudeCode;
         // The reviewer (Codex) is missing, but "Same as the task", picked on
         // the next step, clears it: Next goes on.
-        assert_eq!(factory_next_refusal(&workflows, "Request to Ready PR", &claude, None, &no_codex, &never), None);
+        assert_eq!(factory_next_refusal(&workflows, "Request to Ready PR", &claude, None, &no_codex, &never, true), None);
         // The task's own agent is missing: no review choice helps.
-        let refused = factory_next_refusal(&workflows, "Request to Ready PR", &claude, None, &no_claude, &never);
+        let refused = factory_next_refusal(&workflows, "Request to Ready PR", &claude, None, &no_claude, &never, true);
         assert!(refused.is_some(), "{refused:?}");
         // Create still refuses the run the choice left refused.
-        assert!(factory_start_refusal(&workflows, "Request to Ready PR", &claude, None, &no_codex, &never).is_some());
+        assert!(factory_start_refusal(&workflows, "Request to Ready PR", &claude, None, &no_codex, &never, true).is_some());
     }
 
     #[test]
@@ -12475,6 +12560,7 @@ mod tests {
             AgentKind::Grok,
             AgentKind::Antigravity,
             AgentKind::Muse,
+            AgentKind::Kimi,
         ];
         assert_eq!(
             review_agent_options(&installed),
@@ -12486,11 +12572,12 @@ mod tests {
                 (Some("codex".to_string()), agent_display(&AgentKind::Codex)),
                 (Some("antigravity".to_string()), agent_display(&AgentKind::Antigravity)),
                 (Some("muse".to_string()), agent_display(&AgentKind::Muse)),
+                (Some("kimi".to_string()), agent_display(&AgentKind::Kimi)),
             ]
         );
         // Not installed: not listed.
         let options = review_agent_options(&[AgentKind::ClaudeCode]);
-        for name in ["antigravity", "muse", "opencode"] {
+        for name in ["antigravity", "muse", "opencode", "kimi"] {
             assert!(!options.iter().any(|(choice, _)| choice.as_deref() == Some(name)), "{name}");
         }
     }
@@ -12936,6 +13023,53 @@ mod tests {
         assert_eq!(flags(&agy, Some("m"), None), ["--model", "m"]);
         assert_eq!(flags(&agy, None, Some("high")), ["--effort", "high"]);
         assert!(flags(&agy, None, None).is_empty());
+        // Kimi: a model alias alone; it has no effort flag.
+        assert_eq!(flags(&AgentKind::Kimi, Some("m"), Some("high")), ["-m", "m"]);
+        assert!(flags(&AgentKind::Kimi, None, Some("high")).is_empty());
+    }
+
+    // Kimi's turn is typed into its tmux session: without tmux it could
+    // never get it.
+    #[test]
+    fn a_typed_turn_stage_needs_tmux() {
+        let all = |_: &AgentKind| true;
+        let never = |_: &AgentKind| false;
+        let mut bp = ready_pr();
+        bp.stages.get_mut("self_review").unwrap().agent = Some("kimi".into());
+        assert_eq!(
+            workflow_refusal(&bp, &AgentKind::ClaudeCode, &all, &never, false),
+            Some("self_review needs Kimi, which the factory can only start in a tmux session".to_string())
+        );
+        assert_eq!(workflow_refusal(&bp, &AgentKind::ClaudeCode, &all, &never, true), None);
+        // A Kimi task's own stages too; every other agent starts without tmux.
+        let first = ready_pr().stage_order()[0].to_string();
+        assert_eq!(
+            workflow_refusal(&ready_pr(), &AgentKind::Kimi, &all, &never, false),
+            Some(format!("{first} needs Kimi, which the factory can only start in a tmux session"))
+        );
+        for kind in [AgentKind::ClaudeCode, AgentKind::Antigravity, AgentKind::OpenCode] {
+            assert_eq!(workflow_refusal(&ready_pr(), &kind, &all, &never, false), None, "{kind}");
+        }
+        // New Task says so too, for the review agent picked.
+        let workflows = [ready_pr()];
+        let name = workflows[0].name.clone();
+        assert_eq!(
+            factory_start_refusal(&workflows, &name, &AgentKind::ClaudeCode, Some("kimi"), &all, &never, false),
+            Some("self_review needs Kimi, which the factory can only start in a tmux session".to_string())
+        );
+    }
+
+    // The typed turn waits while Kimi asks to trust its folder (typing
+    // would answer that menu), and stops once the pane is gone.
+    #[test]
+    fn the_typed_turn_waits_out_the_trust_question() {
+        // Kimi 2.7.2's title, and Kimi 2.9.0's pane as captured under tmux.
+        assert_eq!(turn_step(Some("  Trust this folder?\n   1. Yes\n")), TurnStep::Wait);
+        let asking = "  Trust this project?\n  \u{2191}\u{2193} navigate \u{b7} Enter select \u{b7} Esc exit\n   \u{276f} Trust and continue\n     Exit\n";
+        assert_eq!(turn_step(Some(asking)), TurnStep::Wait);
+        let ready = " \u{2502}  Directory: /wt/app\n \u{2502} >\n Never Ask  kimi\n";
+        assert_eq!(turn_step(Some(ready)), TurnStep::Type);
+        assert_eq!(turn_step(None), TurnStep::Stop);
     }
 
     #[test]
