@@ -1194,6 +1194,14 @@ impl HarnessWorkspace {
             }
             return;
         }
+        // The CPU/memory popover keeps the keyboard while it is open, so its
+        // Escape still closes it when something else (a review launch
+        // finding its CLI missing, say) asks for the pane's focus. Closing it
+        // clears the flag first, so the pane gets its focus back then.
+        if self.stats_popover {
+            window.focus(&self.stats_focus, cx);
+            return;
+        }
         // The Factory reader covers the window, and the Factory view or the
         // Workflows page the panes: the keyboard stays in it.
         if self.focus_factory_reader(window, cx)
