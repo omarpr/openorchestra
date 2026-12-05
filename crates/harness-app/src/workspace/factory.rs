@@ -497,6 +497,9 @@ fn unheld_refresh_due(reading: bool, last: Option<Instant>, now: Instant) -> boo
 #[derive(Debug, Default)]
 struct UnheldRequest {
     dirs: BTreeMap<PathBuf, Vec<UnheldAsk>>,
+    /// Stage agents run in tmux on this Mac. Without it they ran in the
+    /// app that opened them, and are gone with it.
+    has_tmux: bool,
 }
 
 /// One run [`UnheldRequest`] asks about: its id, its worktree and the pane
@@ -530,15 +533,20 @@ fn running_tab(run: &Run) -> Option<u64> {
 
 /// What [`StageSeen`] says of `run` (read from disk) in worktree `cwd`,
 /// whose tabs are in pane set `member_key`; `None` when no tab is running
-/// a stage. Asks tmux, so runs off the UI thread.
-fn see_stage(run: &Run, cwd: &Path, member_key: &str) -> Option<StageSeen> {
+/// a stage. Asks tmux (when `has_tmux`), so runs off the UI thread.
+fn see_stage(run: &Run, cwd: &Path, member_key: &str, has_tmux: bool) -> Option<StageSeen> {
     let tab_id = running_tab(run)?;
     let cur = run.current()?;
     let dir = ::factory::stage_dir(cwd, &run.id, &cur.stage, cur.attempt);
     let result_written = has_content(&dir.join("result.json"));
-    let session = (!result_written)
-        .then(|| crate::tmux::session_exists(&crate::tmux::session_name(member_key, tab_id)))
-        .flatten();
+    let session = match (result_written, has_tmux) {
+        (true, _) => None,
+        // An agent run without tmux ended with the app that ran it.
+        (false, false) => Some(false),
+        (false, true) => {
+            crate::tmux::session_exists(&crate::tmux::session_name(member_key, tab_id))
+        }
+    };
     Some(StageSeen {
         tab_id,
         attempts: run.attempts.len(),
@@ -565,8 +573,15 @@ fn may_take_over(run: &Run, seen: Option<&StageSeen>, tab_open: bool) -> bool {
 /// The [`UnheldRequest`] for `runs`: every one this instance does not hold,
 /// by its runs folder under `tasks_root`. `None` when it holds them all, so
 /// no read starts.
-fn unheld_request(runs: &HashMap<String, LiveRun>, tasks_root: &Path) -> Option<UnheldRequest> {
-    let mut req = UnheldRequest::default();
+fn unheld_request(
+    runs: &HashMap<String, LiveRun>,
+    tasks_root: &Path,
+    has_tmux: bool,
+) -> Option<UnheldRequest> {
+    let mut req = UnheldRequest {
+        has_tmux,
+        ..Default::default()
+    };
     for live in runs.values().filter(|l| !l.held()) {
         req.dirs
             .entry(::factory::runs_dir(tasks_root, &live.task_slug))
@@ -597,6 +612,7 @@ struct UnheldRead {
 /// background thread.
 fn read_unheld(req: UnheldRequest) -> UnheldRead {
     let mut read = UnheldRead::default();
+    let has_tmux = req.has_tmux;
     for (dir, asks) in req.dirs {
         let on_disk = ::factory::load_runs(&dir);
         for ask in asks {
@@ -616,7 +632,7 @@ fn read_unheld(req: UnheldRequest) -> UnheldRead {
                     if let Some(seen) = on_disk
                         .iter()
                         .find(|r| r.id == id)
-                        .and_then(|r| see_stage(r, &ask.cwd, &ask.member_key))
+                        .and_then(|r| see_stage(r, &ask.cwd, &ask.member_key, has_tmux))
                     {
                         read.seen.insert(id.clone(), seen);
                     }
@@ -6348,6 +6364,12 @@ impl HarnessWorkspace {
         factory_board::chip_marks(&live.blueprint, &live.run)
     }
 
+    /// Whether any run this instance shows is running a stage: a task row's
+    /// RUNNING pill may be spinning.
+    pub(crate) fn factory_any_running(&self) -> bool {
+        self.factory.runs.values().any(|l| shows_running(&l.run))
+    }
+
     /// Whether `task_id`'s newest run is running a stage ([`shows_running`]):
     /// its row says RUNNING while it does.
     pub(crate) fn factory_task_running(&self, task_id: &str) -> bool {
@@ -6464,7 +6486,8 @@ impl HarnessWorkspace {
         if !unheld_refresh_due(self.factory.unheld_reading, self.factory.unheld_read_at, now) {
             return;
         }
-        let Some(req) = unheld_request(&self.factory.runs, &self.data_dir.join("tasks")) else {
+        let Some(req) = unheld_request(&self.factory.runs, &self.data_dir.join("tasks"), self.has_tmux)
+        else {
             return;
         };
         self.factory.unheld_reading = true;
@@ -18319,7 +18342,7 @@ esac"#;
 
     /// Read the runs `state` does not hold from disk and land the read.
     fn refresh(state: &mut FactoryState, tasks_root: &Path) -> UnheldApplied {
-        let read = unheld_request(&state.runs, tasks_root).map(read_unheld).unwrap_or_default();
+        let read = unheld_request(&state.runs, tasks_root, true).map(read_unheld).unwrap_or_default();
         apply_unheld_read(&mut state.runs, tasks_root, read)
     }
 
@@ -18365,6 +18388,8 @@ esac"#;
         let applied = refresh(&mut state, &tasks_root);
         assert!(applied.changed);
         assert!(applied.free.is_empty());
+        // Its worktree's agent status is counted again.
+        assert_eq!(applied.cwds, vec![state.runs["run-1"].cwd.clone()]);
         let live = &state.runs["run-1"];
         assert_eq!(live.run, run);
         assert!(!live.held());
@@ -18531,6 +18556,19 @@ esac"#;
     }
 
     #[test]
+    fn without_tmux_a_stage_agent_ends_with_the_app_that_ran_it() {
+        let wt = tempfile::tempdir().unwrap();
+        let mut run = m1_run();
+        run.current_mut().unwrap().tab_id = Some(3);
+        let seen = see_stage(&run, wt.path(), "k", false).unwrap();
+        assert_eq!((seen.result_written, seen.session), (false, Some(false)));
+        assert!(may_take_over(&run, Some(&seen), false));
+        // No tab running a stage: nothing to see.
+        run.state = RunState::Completed;
+        assert_eq!(see_stage(&run, wt.path(), "k", false), None);
+    }
+
+    #[test]
     fn a_chain_is_taken_over_once_and_not_while_an_item_works_elsewhere() {
         let dir = tempfile::tempdir().unwrap();
         let (idea, items) = split_chain(2);
@@ -18591,9 +18629,9 @@ esac"#;
         let dir = tempfile::tempdir().unwrap();
         let mine = leased(dir.path(), "t1", RunState::Running { stage: "triage".into() });
         let mut runs = HashMap::from([(mine.run.id.clone(), mine)]);
-        assert!(unheld_request(&runs, dir.path()).is_none());
+        assert!(unheld_request(&runs, dir.path(), true).is_none());
         runs.get_mut("run-1").unwrap().lease = None;
-        let req = unheld_request(&runs, dir.path()).unwrap();
+        let req = unheld_request(&runs, dir.path(), true).unwrap();
         assert_eq!(req.dirs.values().flatten().map(|a| a.id.as_str()).collect::<Vec<_>>(), ["run-1"]);
     }
 

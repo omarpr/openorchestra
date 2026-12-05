@@ -682,6 +682,8 @@ impl HarnessWorkspace {
                 || ws.a2a_links.any_active()
                 // The Factory view's running stage breathes its border.
                 || ws.factory_run_running()
+                // A task row's RUNNING pill for its factory stage spins.
+                || ws.factory_any_running()
         };
         if self.indicator_ticking || !animating(self) {
             return;
