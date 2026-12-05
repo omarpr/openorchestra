@@ -225,6 +225,51 @@ pub(crate) fn launch_grace(
     false
 }
 
+/// Ask to approve `approval` before starting `repo` on `task_id`. A Start
+/// prompt already open for the same task (and the same kind of start) asks
+/// about this repo too, rather than being replaced: approving it starts
+/// each, after checking each one's approval again.
+pub(crate) fn ask_to_start(
+    prompt: &mut Option<HookTrustPrompt>,
+    approval: HookApproval,
+    task_id: &str,
+    repo: &str,
+    redeploy: bool,
+    auto: bool,
+) {
+    if let Some(HookTrustPrompt {
+        repos,
+        then:
+            AfterTrust::Start {
+                task_id: t,
+                repos: starts,
+                redeploy: r,
+                auto: a,
+            },
+    }) = prompt.as_mut()
+        && t == task_id
+        && *r == redeploy
+        && *a == auto
+    {
+        if !starts.iter().any(|s| s == repo) {
+            starts.push(repo.to_string());
+        }
+        if !repos.iter().any(|x| x.key == approval.key) {
+            repos.push(approval);
+        }
+        return;
+    }
+    *prompt = Some(HookTrustPrompt {
+        repos: vec![approval],
+        then: AfterTrust::Start {
+            task_id: task_id.to_string(),
+            repos: vec![repo.to_string()],
+            redeploy,
+            auto,
+        },
+    });
+}
+
 /// Whether a Start is refused for the record as the store has it now: an
 /// auto-start never starts over an open one (a Redeploy nobody asked for).
 pub(crate) fn auto_start_refused(auto: bool, current: Option<&EnvRecord>) -> bool {
@@ -920,21 +965,14 @@ impl HarnessWorkspace {
                 key,
                 print,
             }) => {
-                self.hook_trust = Some(HookTrustPrompt {
-                    repos: vec![HookApproval {
-                        name: repo.to_string(),
-                        root: repo_root,
-                        scripts,
-                        key,
-                        print,
-                    }],
-                    then: AfterTrust::Start {
-                        task_id: task_id.to_string(),
-                        repo: repo.to_string(),
-                        redeploy,
-                        auto,
-                    },
-                });
+                let approval = HookApproval {
+                    name: repo.to_string(),
+                    root: repo_root,
+                    scripts,
+                    key,
+                    print,
+                };
+                ask_to_start(&mut self.hook_trust, approval, task_id, repo, redeploy, auto);
                 self.set_note("start is waiting for you to approve the project's scripts".into());
                 cx.notify();
                 return;
@@ -1869,6 +1907,30 @@ mod tests {
         );
         report.url = Some("https://x.dev".into());
         assert_eq!(env_link(&r, &report, EnvState::LeftRunning).as_deref(), Some("https://x.dev"));
+    }
+
+    #[test]
+    fn approvals_for_several_starts_share_one_prompt() {
+        let approval = |name: &str| HookApproval {
+            name: name.into(),
+            root: PathBuf::from("/r"),
+            scripts: Vec::new(),
+            key: format!("local:{name}"),
+            print: "p".into(),
+        };
+        let mut prompt = None;
+        ask_to_start(&mut prompt, approval("web"), "t", "web", false, true);
+        ask_to_start(&mut prompt, approval("api"), "t", "api", false, true);
+        let p = prompt.clone().unwrap();
+        let names: Vec<&str> = p.repos.iter().map(|a| a.name.as_str()).collect();
+        assert_eq!(names, ["web", "api"]);
+        assert!(matches!(&p.then, AfterTrust::Start { repos, .. } if repos == &["web", "api"]));
+        // Asked again for one already in it: no duplicate.
+        ask_to_start(&mut prompt, approval("api"), "t", "api", false, true);
+        assert_eq!(prompt.as_ref().unwrap().repos.len(), 2);
+        // Another task's Start is a prompt of its own.
+        ask_to_start(&mut prompt, approval("web"), "u", "web", false, false);
+        assert!(matches!(&prompt.unwrap().then, AfterTrust::Start { task_id, repos, .. } if task_id == "u" && repos == &["web"]));
     }
 
     #[test]

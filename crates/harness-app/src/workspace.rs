@@ -1343,11 +1343,11 @@ pub(crate) enum AfterTrust {
     /// Run the selection's setup; `autostart` as `run_visible_setup_hooks`
     /// was given it.
     Setup { autostart: bool },
-    /// Start (or redeploy) `repo`'s environment on `task_id`, without
-    /// running setup.
+    /// Start (or redeploy) each of `repos`' environments on `task_id`,
+    /// without running setup.
     Start {
         task_id: String,
-        repo: String,
+        repos: Vec<String>,
         redeploy: bool,
         /// Started by the Start with the task switch.
         auto: bool,

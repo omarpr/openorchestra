@@ -669,8 +669,10 @@ impl HarnessWorkspace {
         match then {
             AfterTrust::Setup { autostart } => self.run_visible_setup_hooks(autostart, window, cx),
             // Approving from Start starts; it does not re-run setup.
-            AfterTrust::Start { task_id, repo, redeploy, auto } => {
-                self.env_start(&task_id, &repo, redeploy, auto, window, cx)
+            AfterTrust::Start { task_id, repos, redeploy, auto } => {
+                for repo in repos {
+                    self.env_start(&task_id, &repo, redeploy, auto, window, cx);
+                }
             }
         }
     }
