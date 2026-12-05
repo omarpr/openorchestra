@@ -1068,9 +1068,18 @@ impl HarnessWorkspace {
         }
 
         // Setup's exit status, for the environments waiting on it.
-        let done_file = auto_task.as_ref().and(task_dir.as_ref()).map(|d| d.join(".setup-exit"));
-        if let Some(done) = &done_file {
-            let _ = std::fs::remove_file(done);
+        let mut done_file = auto_task.as_ref().and(task_dir.as_ref()).map(|d| d.join(".setup-exit"));
+        // A status left by an earlier setup must never end this one's wait:
+        // one that cannot be cleared starts nothing with the task.
+        if let Some(done) = &done_file
+            && let Err(e) = std::fs::remove_file(done)
+            && e.kind() != std::io::ErrorKind::NotFound
+        {
+            self.set_error_note(format!(
+                "environments not started with the task: the last setup status could not be cleared ({e})"
+            ));
+            auto_task = None;
+            done_file = None;
         }
         if let Err(e) = write_visible_setup_runner(
             &runner_path,
