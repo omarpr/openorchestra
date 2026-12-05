@@ -625,7 +625,8 @@ impl HarnessWorkspace {
                 .text_color(hx.tx1)
                 .cursor_pointer()
                 .tooltip(tip(format!("New task in {repo}")))
-                .hover(|d| d.bg(hx.surface).text_color(hx.tx0))
+                // A step above the header's own hover, so it shows on it.
+                .hover(|d| d.bg(hx.surface_hover).text_color(hx.tx0))
                 .child("+")
                 .on_click(cx.listener(move |ws, _, window, cx| {
                     // Its own click only: the header under it must not fold.

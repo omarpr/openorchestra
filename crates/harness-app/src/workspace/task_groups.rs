@@ -87,6 +87,27 @@ impl TaskGroup<'_> {
     }
 }
 
+/// The project whose card to unfold when task `new_task` is selected after
+/// `old_task`: its one project, only while `grouped`, and only when it is a
+/// different task. Re-selecting the same task (restarting its agent,
+/// opening its members) or moving between its members unfolds nothing, so
+/// a card folded over the selected task stays folded. `None` for a
+/// multi-project task (no card) or one not in `tasks`.
+pub(crate) fn card_to_unfold(
+    tasks: &[TaskView],
+    old_task: Option<&str>,
+    new_task: &str,
+    grouped: bool,
+) -> Option<String> {
+    if !grouped || old_task == Some(new_task) {
+        return None;
+    }
+    match GroupKey::of(tasks.iter().find(|t| t.id == new_task)?) {
+        GroupKey::Project(repo) => Some(repo),
+        GroupKey::Multi => None,
+    }
+}
+
 /// A project card's two-letter mark: the first letters of the name's first
 /// two words (split on `-`, `_`, `.` and spaces), or a one-word name's first
 /// two letters, upper-cased. `omar-harness` → `OH`, `website` → `WE`.
@@ -220,6 +241,21 @@ mod tests {
         );
         let desc = group_tasks(&tasks, &["web"], SidebarSort::NameDesc);
         assert_eq!(desc[1].tasks[0].name, "task 10");
+    }
+
+    #[test]
+    fn selecting_a_different_task_unfolds_its_card_only_while_grouped() {
+        let tasks = [task("a", &["web"]), task("b", &["api"]), task("m", &["web", "api"])];
+        // Another task, by any route (a click, cycling, a notification).
+        assert_eq!(card_to_unfold(&tasks, Some("id-b"), "id-a", true).as_deref(), Some("web"));
+        assert_eq!(card_to_unfold(&tasks, None, "id-a", true).as_deref(), Some("web"));
+        // The same task again (restarting its agent): its card stays folded.
+        assert_eq!(card_to_unfold(&tasks, Some("id-a"), "id-a", true), None);
+        // Grouping off: the saved fold is left alone.
+        assert_eq!(card_to_unfold(&tasks, Some("id-b"), "id-a", false), None);
+        // A multi-project task has no card; an unknown task has nothing.
+        assert_eq!(card_to_unfold(&tasks, Some("id-a"), "id-m", true), None);
+        assert_eq!(card_to_unfold(&tasks, Some("id-a"), "id-gone", true), None);
     }
 
     #[test]

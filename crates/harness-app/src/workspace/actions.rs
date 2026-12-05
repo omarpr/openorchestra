@@ -75,15 +75,12 @@ impl HarnessWorkspace {
         let Selection::Task { task_id, .. } = &self.selection else {
             return;
         };
-        if !self.prefs.tasks_grouped || old_task == Some(task_id.as_str()) {
-            return;
-        }
-        let Some(task) = self.data.tasks.iter().find(|t| &t.id == task_id) else {
-            return;
-        };
-        if let crate::workspace::task_groups::GroupKey::Project(repo) =
-            crate::workspace::task_groups::GroupKey::of(task)
-            && self.prefs.collapsed_task_groups.remove(&repo)
+        if let Some(repo) = crate::workspace::task_groups::card_to_unfold(
+            &self.data.tasks,
+            old_task,
+            task_id,
+            self.prefs.tasks_grouped,
+        ) && self.prefs.collapsed_task_groups.remove(&repo)
         {
             self.save_prefs(cx);
         }
