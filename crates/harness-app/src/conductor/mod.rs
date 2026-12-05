@@ -120,6 +120,11 @@ pub struct Caption {
     /// "(repo)" / "(repo · worktree)".
     pub label: String,
     pub text: String,
+    /// How long a named activity has run ("4m 51s"), drawn after `text` as
+    /// " · 4m 51s". Kept apart so cutting a long `text` to fit never hides it.
+    /// `None` when there is no time or `text` already says it ("Thinking
+    /// for 37s…").
+    pub elapsed: Option<String>,
     /// Where clicking the line goes (an alert nav id); empty for nowhere.
     pub nav: String,
     /// A "finished" / "needs you" event rather than a live status.
@@ -638,13 +643,15 @@ impl Conductor {
         self.seed
     }
 
-    fn status_text(&self, path: &AgentTarget, now: Instant) -> String {
+    /// What the line says, and the elapsed time to draw after it; see
+    /// [`Caption::elapsed`].
+    fn status_text(&self, path: &AgentTarget, now: Instant) -> (String, Option<String>) {
         let t = &self.agents[path];
         let elapsed = t.since.map(|s| format_elapsed(now.duration_since(s)));
         match t.state {
             AgentState::Waiting => match t.reason {
-                WaitReason::PermissionPrompt => "Needs your OK".to_string(),
-                _ => "Waiting on you".to_string(),
+                WaitReason::PermissionPrompt => ("Needs your OK".to_string(), None),
+                _ => ("Waiting on you".to_string(), None),
             },
             _ => {
                 let fallback = if t.kind == AgentKind::ClaudeCode {
@@ -653,10 +660,9 @@ impl Conductor {
                     "Working"
                 };
                 let doing = self.activity.get(path).map_or(fallback, |a| a.text.as_str());
-                match (doing, &elapsed) {
-                    ("Thinking" | "Working", Some(e)) => format!("{doing} for {e}…"),
-                    (_, Some(e)) => format!("{doing}… · {e}"),
-                    (_, None) => format!("{doing}…"),
+                match (doing, elapsed) {
+                    ("Thinking" | "Working", Some(e)) => (format!("{doing} for {e}…"), None),
+                    (_, e) => (format!("{doing}…"), e),
                 }
             }
         }
@@ -739,6 +745,7 @@ impl Conductor {
             .map(|a| Caption {
                 label: a.label.clone(),
                 text: a.text.clone(),
+                elapsed: None,
                 nav: a.nav.clone(),
                 announcement: true,
                 urgent: true,
@@ -747,9 +754,11 @@ impl Conductor {
             .collect();
         for path in &shown {
             let t = &self.agents[path];
+            let (text, elapsed) = self.status_text(path, now);
             lines.push(Caption {
                 label: t.label.clone(),
-                text: self.status_text(path, now),
+                text,
+                elapsed,
                 nav: nav_for(path, &t.kind),
                 announcement: false,
                 urgent: t.state == AgentState::Waiting,
@@ -816,6 +825,7 @@ mod tests {
         let cap = v.lines[0].clone();
         assert_eq!(cap.label, "(app)");
         assert_eq!(cap.text, "Working for 1m 23s…");
+        assert_eq!(cap.elapsed, None, "a bare working line keeps its time in its text");
         assert_eq!(v.running, 1);
         assert!(v.frame < CONDUCT_FRAMES * 2, "conducting frames come first");
     }
@@ -874,6 +884,31 @@ mod tests {
 
     fn call(name: &str, input: serde_json::Value) -> Option<agent_runtime::ToolCall> {
         Some(agent_runtime::ToolCall { name: name.into(), id: None, input })
+    }
+
+    #[test]
+    fn a_long_activity_keeps_its_elapsed_time_apart() {
+        // The bubble cuts a long activity short to fit; the time it has run
+        // is its own part, so the cut never takes it.
+        let t0 = Instant::now();
+        let target = AgentTarget::new(Path::new("/wt"), None);
+        let mut c = Conductor::default();
+        c.observe(
+            &target,
+            AgentKind::ClaudeCode,
+            AgentState::Running,
+            WaitReason::None,
+            None,
+            call("Bash", serde_json::json!({ "command": "python3 <<'EOF'\nprint(1)\nEOF" })),
+            "(app)".into(),
+            t0,
+        );
+        let v = c.tick(t0 + Duration::from_secs(291), None, |_, _| String::new());
+        let cap = &v.lines[0];
+        assert!(cap.text.starts_with("Running python3"), "{}", cap.text);
+        assert!(cap.text.ends_with('…'), "{}", cap.text);
+        assert!(!cap.text.contains("4m 51s"), "{}", cap.text);
+        assert_eq!(cap.elapsed.as_deref(), Some("4m 51s"));
     }
 
     #[test]
