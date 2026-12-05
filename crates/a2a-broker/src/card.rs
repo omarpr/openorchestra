@@ -41,19 +41,20 @@ pub struct Capabilities {
     pub streaming: bool,
 }
 
+/// How to authenticate: each agent's own `oo` token (`HARNESS_OO_TOKEN`) as
+/// a bearer token. There is no shared task key to publish.
 fn security_schemes() -> serde_json::Value {
     serde_json::json!({
-        "apiKey": {
-            "type": "apiKey",
-            "in": "header",
-            "name": "Authorization",
-            "description": "Bearer token (Authorization: Bearer <key>)"
+        "ooToken": {
+            "type": "http",
+            "scheme": "bearer",
+            "description": "The calling agent's own openOrchestra token (HARNESS_OO_TOKEN)"
         }
     })
 }
 
 fn security() -> serde_json::Value {
-    serde_json::json!([{ "apiKey": [] }])
+    serde_json::json!([{ "ooToken": [] }])
 }
 
 pub fn agent_card_for_member(
@@ -117,7 +118,7 @@ pub fn orchestrator_card(
     card.skills[0].id = "orchestrate".into();
     card.skills[0].name = format!("Orchestrate task {task_slug}");
     card.skills[0].description =
-        "Delegate work to sibling specialist agents via A2A; do not edit sibling trees directly."
+        "Hand each repo's part to its agent with `oo ask <repo>`; do not edit sibling trees directly."
             .into();
     card.skills[0].tags = vec![format!("repo:{}", home.repo), "role:orchestrator".into()];
     let sibling_urls: Vec<String> = siblings

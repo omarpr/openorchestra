@@ -5,6 +5,7 @@ use super::super::*;
 use super::{modal_button, modal_control, toggled};
 use gpui::SharedString;
 use crate::workspace::factory::{NewTaskPrimary, NewTaskStep, new_task_primary, shown_new_task_step};
+use crate::workspace::linear::Picked;
 
 impl HarnessWorkspace {
     /// Push `feat/{slug}` into the branch field placeholder when the name changes.
@@ -206,7 +207,10 @@ impl HarnessWorkspace {
         } else {
             "New task"
         };
-        let name_error = dialog.name_required.then_some("Enter a name.");
+        let name_error: Option<SharedString> = dialog
+            .name_required
+            .then_some(SharedString::from("Enter a name."))
+            .or_else(|| dialog.name_refusal.clone().map(SharedString::from));
         let factory_offered = self.new_task_factory_offered();
         let factory_on = dialog.factory;
         let brief_error = (factory_offered && dialog.factory_brief_required)
@@ -290,45 +294,46 @@ impl HarnessWorkspace {
         } else {
             card
                     // The ticket first: picking one names the task and fills
-                    // the brief.
-                    .children(self.render_new_task_ticket(hx, cx))
+                    // the brief. A project's plain worktree has neither.
+                    .when(!is_worktree, |d| d.children(self.render_new_task_ticket(hx, cx)))
                     .child(
                         div()
                             .flex()
                             .flex_col()
                             .gap_1()
                             .child(field_label("Name", hx))
-                            .child(dialog_input(task_input("Name", &dialog.name, false, name_error, hx, cx)))
+                            .child(dialog_input(task_input(
+                                "Name",
+                                &dialog.name,
+                                false,
+                                name_error.as_deref(),
+                                hx,
+                                cx,
+                            )))
                             .when_some(name_error, |d, error| {
                                 d.child(
                                     div()
                                         .id("new-task-name-error")
                                         .role(gpui::Role::Alert)
-                                        .aria_label(error)
+                                        .aria_label(error.clone())
                                         .text_xs()
                                         .text_color(hx.red)
                                         .child(error),
                                 )
                             }),
                     )
-                    .child(
+                    // The brief and its images are a task's: a project's plain
+                    // worktree takes a name and branch only.
+                    .when(!is_worktree, |d| d.child(
                         div()
                             .flex()
                             .flex_col()
                             .gap_1()
                             // A factory run needs its request in the brief.
                             .child(field_label_info(
-                                if is_worktree && !(factory_offered && factory_on) {
-                                    "Brief (optional)"
-                                } else {
-                                    "Brief"
-                                },
+                                "Brief",
                                 "new-task-brief-info",
-                                if is_worktree {
-                                    "Given to the agent as its starting prompt. Drop or paste images to add them."
-                                } else {
-                                    "Shared with every agent as the starting prompt. Drop or paste images to add them."
-                                },
+                                "Shared with every agent as the starting prompt. Drop or paste images to add them.",
                                 hx,
                             ))
                             .child(
@@ -369,7 +374,7 @@ impl HarnessWorkspace {
                                         .child(error),
                                 )
                             }),
-                    )
+                    ))
                     .child(
                         div()
                             .flex()
@@ -378,7 +383,11 @@ impl HarnessWorkspace {
                             .child(field_label_info(
                                 "Branch",
                                 "new-task-branch-info",
-                                "Leave it empty to use the name shown in the box, made from the task's name.",
+                                if is_worktree {
+                                    "Leave it empty to use the name shown in the box, made from the worktree's name."
+                                } else {
+                                    "Leave it empty to use the name shown in the box, made from the task's name."
+                                },
                                 hx,
                             ))
                             .child(dialog_input(task_input("Branch", &dialog.branch, false, None, hx, cx))),
@@ -515,7 +524,7 @@ impl HarnessWorkspace {
             .cursor_default()
             .hover(|d| d.bg(hx.surface).text_color(hx.tx0))
             .tooltip(tip(if is_worktree {
-                "Creates a git worktree of this project on its own branch, with an agent and the project's setup scripts. It is listed under the project and under TASKS."
+                "Creates a git worktree of this project on its own branch and runs the project's setup scripts. It is listed under the project, not under TASKS."
             } else {
                 "Name labels the effort. Brief is the starting prompt injected into agents. Multi-project tasks get a coordinator agent that delegates to each project's agent over A2A — project AGENTS.md is never overwritten."
             }))
@@ -603,31 +612,38 @@ impl HarnessWorkspace {
             .children(self.render_new_task_review_agent(list_w, hx, cx))
     }
 
-    /// "Linear ticket", while signed in to Linear: the picked ticket with
-    /// ✕ and what blocks it, else a search box and the tickets it found (the
-    /// factory label's open ones when it is empty). ↑/↓ move through them and
-    /// Enter picks one.
+    /// "Ticket", while signed in to Linear or gh: the picked ticket or issue
+    /// with ✕ (and what blocks a Linear one), else a search box and what both
+    /// sources found, Linear's first (with nothing typed, the open ones with
+    /// the factory label). ↑/↓ move through them and Enter picks one.
     fn render_new_task_ticket(&self, hx: &HarnessTheme, cx: &mut Context<Self>) -> Option<AnyElement> {
-        if self.linear.signed_in != Some(true) {
+        if !self.ticket_sources() {
             return None;
         }
         let dialog = self.new_task.as_ref()?;
+        let loading = self.linear.loading || self.github.loading;
         let label = div()
             .flex()
             .items_center()
             .gap_2()
             .child(field_label_info(
-                "Linear ticket",
+                "Ticket",
                 "new-task-ticket-info",
-                "Search by words, a team key (MIN) or a ticket number (MIN-5). With nothing typed, it lists the open \
-                 tickets with the factory label. ↑↓ move, Enter picks. Picking one names the task and \
-                 fills the brief.",
+                "Searches Linear tickets and the chosen projects' GitHub issues: by words, a team key (MIN), a \
+                 ticket number (MIN-5) or an issue number (#123 finds a GitHub issue). With nothing typed, it \
+                 lists the open ones with the factory label. ↑↓ move, Enter picks. Picking one names the task \
+                 and fills the brief.",
                 hx,
             ))
-            .when(self.linear.loading, |d| d.child(div().text_xs().text_color(hx.tx2).child("Loading…")));
+            .when(loading, |d| d.child(div().text_xs().text_color(hx.tx2).child("Loading…")));
         let mut col = div().flex().flex_col().gap_1().child(label);
+        // `owner/` only tells issues apart when they come from several repos.
+        let full_repo = self.github_repo_dirs().len() > 1;
         if let Some(picked) = &dialog.picked {
-            let t = &picked.ticket;
+            let summary = match &picked.ticket {
+                Picked::Linear(t) => self.ticket_summary(t, &t.blocked_by, hx),
+                Picked::GitHub { issue, .. } => issue_summary(issue, full_repo, hx),
+            };
             let card = div()
                 .flex()
                 .flex_col()
@@ -642,32 +658,33 @@ impl HarnessWorkspace {
                         .flex()
                         .items_start()
                         .gap_2()
-                        .child(self.ticket_summary(t, &t.blocked_by, hx).flex_1().min_w_0())
+                        .child(summary.flex_1().min_w_0())
                         .child(
-                            modal_button("new-task-ticket-drop", format!("Drop {}", t.identifier), hx)
+                            modal_button("new-task-ticket-drop", format!("Drop {}", picked.ticket.label()), hx)
                                 .flex_none()
                                 .child("✕")
                                 .on_click(cx.listener(|ws, _, window, cx| {
                                     cx.stop_propagation();
-                                    ws.linear_drop_pick(window, cx);
+                                    ws.drop_picked(window, cx);
                                 })),
                         ),
                 );
             return Some(col.child(card).into_any_element());
         }
         let input = div()
-            .on_action(cx.listener(|ws, _: &zed_actions::editor::MoveUp, _, cx| ws.linear_step_highlight(false, cx)))
-            .on_action(cx.listener(|ws, _: &zed_actions::editor::MoveDown, _, cx| ws.linear_step_highlight(true, cx)))
+            .on_action(cx.listener(|ws, _: &zed_actions::editor::MoveUp, _, cx| ws.ticket_step_highlight(false, cx)))
+            .on_action(cx.listener(|ws, _: &zed_actions::editor::MoveDown, _, cx| ws.ticket_step_highlight(true, cx)))
             .on_action(cx.listener(|ws, _: &::menu::Confirm, window, cx| {
                 // With no result, Enter submits the dialog as anywhere else.
-                if !ws.linear_pick_highlighted(window, cx) {
+                if !ws.ticket_pick_highlighted(window, cx) {
                     cx.propagate();
                 }
             }))
-            .child(dialog_input(task_input("Linear ticket", &dialog.ticket_query, false, None, hx, cx)));
+            .child(dialog_input(task_input("Ticket", &dialog.ticket_query, false, None, hx, cx)));
         col = col.child(input);
-        // Every ticket found, in a box about five rows high, the rest a
-        // scroll away.
+        // Every row found, in a box about five rows high, the rest a scroll
+        // away. Rows are the list's only children, in highlight order, so
+        // ↑/↓ can scroll to one by its index.
         let mut list = div()
             .id("new-task-tickets")
             .track_scroll(&self.linear.list_scroll)
@@ -681,34 +698,67 @@ impl HarnessWorkspace {
             .border_1()
             .border_color(hx.border)
             .bg(hx.bg0);
-        for (i, t) in self.linear.results.iter().enumerate() {
-            let pick = t.identifier.clone();
-            let highlighted = i == self.linear.highlight;
-            list = list.child(
-                modal_control(
-                    ("new-task-ticket", i),
-                    format!("Ticket {}: {}", t.identifier, t.title),
-                    gpui::Role::Button,
-                    hx,
-                )
+        let row = |i: usize, aria: String| {
+            modal_control(("new-task-ticket", i), aria, gpui::Role::Button, hx)
+                .flex()
+                .items_start()
+                .gap_2()
                 .px_2()
                 .py_1p5()
                 .rounded_sm()
                 .cursor_pointer()
-                .when(highlighted, |d| d.bg(hx.surface_hover))
+                .when(i == self.linear.highlight, |d| d.bg(hx.surface_hover))
                 .hover(|d| d.bg(hx.surface_hover))
-                .on_click(cx.listener(move |ws, _, window, cx| {
-                    cx.stop_propagation();
-                    ws.linear_pick(pick.clone(), window, cx);
-                }))
-                .child(self.ticket_summary(t, self.linear.blockers.get(&t.identifier).map_or(&[], Vec::as_slice), hx)),
+        };
+        for (i, t) in self.linear.results.iter().enumerate() {
+            let pick = t.identifier.clone();
+            list = list.child(
+                row(i, format!("Linear ticket {}: {}", t.identifier, t.title))
+                    .on_click(cx.listener(move |ws, _, window, cx| {
+                        cx.stop_propagation();
+                        ws.linear_pick(pick.clone(), window, cx);
+                    }))
+                    .child(source_tag("Linear", hx))
+                    .child(
+                        self.ticket_summary(t, self.linear.blockers.get(&t.identifier).map_or(&[], Vec::as_slice), hx)
+                            .flex_1()
+                            .min_w_0(),
+                    ),
             );
         }
-        if !self.linear.results.is_empty() {
+        let above = self.linear.results.len();
+        for (j, issue) in self.github.results.iter().enumerate() {
+            // By URL, not index: a search may replace the rows between this
+            // frame and the click.
+            let url = issue.url.clone();
+            list = list.child(
+                row(above + j, format!("GitHub issue {}#{}: {}", issue.repo, issue.number, issue.title))
+                    .on_click(cx.listener(move |ws, _, window, cx| {
+                        cx.stop_propagation();
+                        if let Some(i) = ws.github.results.iter().position(|i| i.url == url) {
+                            ws.github_pick(i, window, cx);
+                        }
+                    }))
+                    .child(source_tag("GitHub", hx))
+                    .child(issue_summary(issue, full_repo, hx).flex_1().min_w_0()),
+            );
+        }
+        if above + self.github.results.len() > 0 {
             col = col.child(list);
         }
-        if let Some(note) = &self.linear.note {
-            col = col.child(div().text_xs().text_color(hx.tx2).child(note.clone()));
+        // A source's "nothing found" says nothing while the other lists rows.
+        let linear_note = self
+            .linear
+            .note
+            .clone()
+            .filter(|_| !(self.linear.none_found && !self.github.results.is_empty()));
+        let github_note = self.github.shown_note(
+            &self.prefs.linear_label,
+            !self.linear.results.is_empty(),
+            self.linear.signed_in == Some(true),
+        );
+        for note in linear_note.into_iter().chain(github_note) {
+            col = col.child(div().text_xs().text_color(hx.tx2).child(note));
         }
         Some(col.into_any_element())
     }
@@ -1457,6 +1507,76 @@ fn chip(text: String, color: gpui::Rgba, hx: &HarnessTheme) -> gpui::Div {
         .text_color(hx.tx1)
         .child(div().flex_none().size(px(7.0)).rounded_full().bg(color))
         .child(text)
+}
+
+/// Where a picker row came from: `Linear` or `GitHub`, small and muted.
+fn source_tag(source: &'static str, hx: &HarnessTheme) -> gpui::Div {
+    div()
+        .flex_none()
+        .w(px(44.0))
+        .text_size(px(10.0))
+        .line_height(px(18.0))
+        .text_color(hx.tx2)
+        .child(source)
+}
+
+/// A GitHub issue as the picker shows it: `repo#n` (`owner/repo#n` with
+/// `full_repo`, when issues come from several repos) and its title with its
+/// state and assignee's login, then its labels (GitHub's colors aren't read,
+/// so plain).
+fn issue_summary(issue: &::forge::Issue, full_repo: bool, hx: &HarnessTheme) -> gpui::Div {
+    let line_h = px(18.0);
+    let repo = if full_repo { issue.repo.as_str() } else { issue.repo.rsplit('/').next().unwrap_or(&issue.repo) };
+    let (state, color) = if issue.open { ("Open", hx.green) } else { ("Closed", hx.tx2) };
+    let top = div()
+        .flex()
+        .items_center()
+        .gap_2()
+        .child(
+            div()
+                .flex_none()
+                .text_sm()
+                .line_height(line_h)
+                .font_family(hx.font_mono)
+                .font_weight(gpui::FontWeight::SEMIBOLD)
+                .text_color(hx.accent)
+                .child(format!("{repo}#{}", issue.number)),
+        )
+        .child(
+            div()
+                .flex_1()
+                .min_w_0()
+                .text_sm()
+                .line_height(line_h)
+                .text_color(hx.tx0)
+                .whitespace_nowrap()
+                .overflow_hidden()
+                .text_ellipsis()
+                .child(issue.title.clone()),
+        )
+        .child(chip(state.to_string(), color, hx).bg(tint(color, 0.12)))
+        .when_some(issue.assignee.clone(), |d, login| {
+            d.child(div().flex_none().text_xs().text_color(hx.tx1).child(format!("@{login}")))
+        });
+    let mut summary = div().flex().flex_col().gap_1().child(top);
+    if !issue.labels.is_empty() {
+        let mut labels = div().flex().flex_wrap().gap_1();
+        for name in &issue.labels {
+            labels = labels.child(
+                div()
+                    .flex_none()
+                    .px_1p5()
+                    .rounded_full()
+                    .border_1()
+                    .border_color(hx.border)
+                    .text_xs()
+                    .text_color(hx.tx1)
+                    .child(name.clone()),
+            );
+        }
+        summary = summary.child(labels);
+    }
+    summary
 }
 
 /// A ticket label: a dot in its Linear color, then its name. No border or

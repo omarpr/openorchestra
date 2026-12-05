@@ -8,11 +8,13 @@
 
 use super::*;
 
-/// What the coordinator is told after a restart, so completions that arrived
-/// while it was gone (queued A2A lines live only in memory) are not lost.
-const COORDINATOR_RESTART_NUDGE: &str = "[openOrchestra] You were restarted. Check the status of every \
-delegation you have open (./a2a/status.sh <a2a_task_id>) and report anything that finished while you \
-were away.";
+/// What the coordinator is told after a restart. The restarted agent runs
+/// in a new tab with a new `oo` identity, so answers to the asks it had
+/// open can't reach it (not even through `oo wait`, which only the asking
+/// tab may use): it asks again whatever it still needs.
+const COORDINATOR_RESTART_NUDGE: &str = "[openOrchestra] You were restarted. Answers to asks you \
+had open before can't reach you now: check oo agents, ask again anything you still need, and \
+report to the user anything that finished.";
 
 impl HarnessWorkspace {
     /// Pane keys of active tasks whose pane is meant to run an agent. Ended or
@@ -166,4 +168,22 @@ fn nudge_when_running(session: &str) {
         }
     }
     log::warn!("restarted coordinator in {session} never came up; not sending the re-check");
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn no_nudge_names_a_retired_script() {
+        for gone in super::super::a2a::RETIRED_HELPERS {
+            assert!(!COORDINATOR_RESTART_NUDGE.contains(gone), "{gone}");
+        }
+        assert!(!COORDINATOR_RESTART_NUDGE.contains("a2a"));
+        // Its old asks belong to the tab it had before: `oo wait` on them
+        // is refused, so it isn't told to.
+        assert!(!COORDINATOR_RESTART_NUDGE.contains("oo wait"));
+        assert!(COORDINATOR_RESTART_NUDGE.contains("ask again"));
+        assert!(!COORDINATOR_RESTART_NUDGE.contains('\n'));
+    }
 }

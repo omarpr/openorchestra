@@ -15,7 +15,8 @@ use std::path::Path;
 use std::sync::Mutex;
 
 use forge::{
-    CheckStatus, CommandOutput, CommandRunner, CreatePrRequest, Forge, ForgeError, GhCli, PrState,
+    repo_of_pr_url, CheckStatus, CommandOutput, CommandRunner, CreatePrRequest, Forge, ForgeError,
+    GhCli, MergeMethod, MergeOutcome, PrState,
 };
 
 const PR_OPEN: &str = include_str!("../fixtures/pr_open.json");
@@ -25,6 +26,11 @@ const PR_CLOSED: &str = include_str!("../fixtures/pr_closed.json");
 const CHECKS_MIXED: &str = include_str!("../fixtures/checks_mixed.json");
 const CHECKS_PASS: &str = include_str!("../fixtures/checks_pass.json");
 const CHECKS_UNKNOWN_BUCKET: &str = include_str!("../fixtures/checks_unknown_bucket.json");
+const ISSUE_LIST: &str = include_str!("../fixtures/issue_list.json");
+const ISSUE_VIEW: &str = include_str!("../fixtures/issue_view.json");
+const PR_WATCH: &str = include_str!("../fixtures/pr_watch.json");
+const PR_REVIEW_COMMENTS: &str = include_str!("../fixtures/pr_review_comments.json");
+const REPO_MERGE_METHODS: &str = include_str!("../fixtures/repo_merge_methods.json");
 const GARBAGE: &str = include_str!("../fixtures/garbage.txt");
 
 /// Plays back recorded outputs keyed by the joined argument list.
@@ -1007,4 +1013,383 @@ fn pr_body_reads_the_prs_body() {
         GhCli::with_runner(FakeRunner::new(false)).pr_body(repo(), PR_URL),
         Err(ForgeError::Unavailable)
     );
+}
+
+// ---- issues ----------------------------------------------------------------
+
+const ISSUE_LIST_LABEL_ARGS: &str = "issue list --limit 30 --json number,title,url,labels,state,assignees --state open --label bug";
+const ISSUE_LIST_SEARCH_ARGS: &str = "issue list --limit 30 --json number,title,url,labels,state,assignees --state all --search dark theme";
+const ISSUE_LIST_PLAIN_ARGS: &str =
+    "issue list --limit 30 --json number,title,url,labels,state,assignees --state open";
+const ISSUE_VIEW_ARGS: &str = "issue view 12 --json number,title,body,url,labels,state,assignees";
+
+#[test]
+fn issue_list_by_label_parses_fixture() {
+    let gh = GhCli::with_runner(FakeRunner::new(true).ok(ISSUE_LIST_LABEL_ARGS, 0, ISSUE_LIST, ""));
+    let issues = gh.issue_list(repo(), Some("bug"), None, 30).unwrap();
+    assert_eq!(issues.len(), 2);
+    assert_eq!(issues[0].repo, "example/openorchestra");
+    assert_eq!(issues[0].number, 12);
+    assert_eq!(issues[0].labels, vec!["bug", "ui"]);
+    assert!(issues[0].open);
+    assert_eq!(issues[0].assignee.as_deref(), Some("omarpr"));
+    assert!(issues[0].body.is_empty());
+    assert!(!issues[1].open);
+    assert_eq!(issues[1].assignee, None);
+}
+
+#[test]
+fn issue_list_search_uses_state_all() {
+    let gh = GhCli::with_runner(FakeRunner::new(true).ok(ISSUE_LIST_SEARCH_ARGS, 0, "[]", ""));
+    assert!(gh
+        .issue_list(repo(), None, Some("dark theme"), 30)
+        .unwrap()
+        .is_empty());
+}
+
+#[test]
+fn issue_list_without_filters_is_open_only() {
+    let gh = GhCli::with_runner(FakeRunner::new(true).ok(ISSUE_LIST_PLAIN_ARGS, 0, "[]", ""));
+    assert!(gh.issue_list(repo(), None, None, 30).unwrap().is_empty());
+}
+
+#[test]
+fn issue_list_drops_an_issue_whose_url_does_not_parse() {
+    let json = r#"[{"number":1,"title":"x","url":"https://example.com/x","labels":[],"state":"OPEN","assignees":[]}]"#;
+    let gh = GhCli::with_runner(FakeRunner::new(true).ok(ISSUE_LIST_PLAIN_ARGS, 0, json, ""));
+    assert!(gh.issue_list(repo(), None, None, 30).unwrap().is_empty());
+}
+
+#[test]
+fn issue_list_failure_is_command_failed() {
+    let gh = GhCli::with_runner(FakeRunner::new(true).ok(ISSUE_LIST_PLAIN_ARGS, 1, "", "boom"));
+    assert!(matches!(
+        gh.issue_list(repo(), None, None, 30),
+        Err(ForgeError::CommandFailed { .. })
+    ));
+}
+
+#[test]
+fn issue_view_parses_body() {
+    let gh = GhCli::with_runner(FakeRunner::new(true).ok(ISSUE_VIEW_ARGS, 0, ISSUE_VIEW, ""));
+    let issue = gh.issue_view(repo(), 12).unwrap().unwrap();
+    assert_eq!(issue.body, "Resize the window quickly.\n\n- [ ] no flicker");
+    assert_eq!(issue.repo, "example/openorchestra");
+    assert_eq!(issue.labels, vec!["bug"]);
+}
+
+#[test]
+fn issue_view_of_a_missing_number_is_none() {
+    let gh = GhCli::with_runner(FakeRunner::new(true).ok(
+        "issue view 99 --json number,title,body,url,labels,state,assignees",
+        1,
+        "",
+        "GraphQL: Could not resolve to an issue or pull request with the number of 99.",
+    ));
+    assert_eq!(gh.issue_view(repo(), 99).unwrap(), None);
+}
+
+#[test]
+fn issue_view_of_a_pull_request_is_none() {
+    let gh = GhCli::with_runner(FakeRunner::new(true).ok(
+        "issue view 5 --json number,title,body,url,labels,state,assignees",
+        1,
+        "",
+        "#5 is a pull request: https://github.com/o/r/pull/5",
+    ));
+    assert_eq!(gh.issue_view(repo(), 5).unwrap(), None);
+}
+
+#[test]
+fn issue_view_other_failure_is_command_failed() {
+    let gh = GhCli::with_runner(FakeRunner::new(true).ok(ISSUE_VIEW_ARGS, 1, "", "network down"));
+    assert!(matches!(
+        gh.issue_view(repo(), 12),
+        Err(ForgeError::CommandFailed { .. })
+    ));
+}
+
+#[test]
+fn issue_view_of_a_pull_request_answered_as_one_is_none() {
+    // Real gh 2.106: `gh issue view <PR#>` exits 0 with the PR's own URL.
+    let json = r#"{"number":5,"title":"A PR","body":"","url":"https://github.com/o/r/pull/5","labels":[],"state":"MERGED","assignees":[]}"#;
+    let gh = GhCli::with_runner(FakeRunner::new(true).ok(
+        "issue view 5 --json number,title,body,url,labels,state,assignees",
+        0,
+        json,
+        "",
+    ));
+    assert_eq!(gh.issue_view(repo(), 5).unwrap(), None);
+}
+
+#[test]
+fn issue_list_drops_pull_requests() {
+    let json = r#"[{"number":5,"title":"A PR","url":"https://github.com/o/r/pull/5","labels":[],"state":"OPEN","assignees":[]},{"number":6,"title":"An issue","url":"https://github.com/o/r/issues/6","labels":[],"state":"OPEN","assignees":[]}]"#;
+    let gh = GhCli::with_runner(FakeRunner::new(true).ok(ISSUE_LIST_PLAIN_ARGS, 0, json, ""));
+    let issues = gh.issue_list(repo(), None, None, 30).unwrap();
+    assert_eq!(issues.iter().map(|i| i.number).collect::<Vec<_>>(), [6]);
+}
+
+#[test]
+fn issue_comment_passes_body() {
+    let gh = GhCli::with_runner(FakeRunner::new(true).ok(
+        "issue comment 12 --body Started work.",
+        0,
+        "https://github.com/example/openorchestra/issues/12#issuecomment-1\n",
+        "",
+    ));
+    gh.issue_comment(repo(), None, 12, "Started work.").unwrap();
+}
+
+#[test]
+fn issue_comment_names_the_repo() {
+    let gh = GhCli::with_runner(FakeRunner::new(true).ok(
+        "issue comment 12 -R o/r --body Started work.",
+        0,
+        "",
+        "",
+    ));
+    gh.issue_comment(repo(), Some("o/r"), 12, "Started work.")
+        .unwrap();
+}
+
+/// Records the folder each gh call (other than `--version`) runs in.
+struct CwdRunner(Mutex<Vec<Option<std::path::PathBuf>>>);
+
+impl CommandRunner for CwdRunner {
+    fn run(&self, cwd: Option<&Path>, _program: &str, args: &[&str]) -> io::Result<CommandOutput> {
+        if args != ["--version"] {
+            self.0.lock().unwrap().push(cwd.map(Path::to_path_buf));
+        }
+        Ok(CommandOutput {
+            status: Some(0),
+            stdout: String::new(),
+            stderr: String::new(),
+        })
+    }
+}
+
+#[test]
+fn issue_comment_with_a_repo_runs_without_a_folder_that_is_gone() {
+    let gone = Path::new("/no/such/openorchestra-folder");
+    let here = std::env::temp_dir();
+    let gh = GhCli::with_runner(CwdRunner(Mutex::new(Vec::new())));
+    gh.issue_comment(gone, Some("o/r"), 1, "b").unwrap();
+    gh.issue_comment(&here, Some("o/r"), 1, "b").unwrap();
+    // Without a repo the folder is what names it, so it's kept.
+    gh.issue_comment(gone, None, 1, "b").unwrap();
+    assert_eq!(
+        *gh.runner().0.lock().unwrap(),
+        [None, Some(here.clone()), Some(gone.to_path_buf())]
+    );
+}
+
+#[test]
+fn authenticated_reads_the_github_com_token() {
+    const ARGS: &str = "auth token --hostname github.com";
+    let yes = GhCli::with_runner(FakeRunner::new(true).ok(ARGS, 0, "gho_x\n", ""));
+    assert!(yes.authenticated());
+    let no = GhCli::with_runner(FakeRunner::new(true).ok(
+        ARGS,
+        1,
+        "",
+        "no oauth token found for github.com",
+    ));
+    assert!(!no.authenticated());
+    let blank = GhCli::with_runner(FakeRunner::new(true).ok(ARGS, 0, "\n", ""));
+    assert!(!blank.authenticated());
+    assert!(!GhCli::with_runner(FakeRunner::new(false)).authenticated());
+}
+
+// ---- PR watch and merge ----------------------------------------------------
+
+const WATCH_ARGS: &str = "pr view --json number,url,headRefOid,baseRefName,state,isDraft,mergeable,statusCheckRollup,reviews -- https://github.com/o/r/pull/42";
+const WATCH_URL: &str = "https://github.com/o/r/pull/42";
+
+#[test]
+fn pr_watch_parses_reviews_checks_and_mergeable() {
+    let gh = GhCli::with_runner(FakeRunner::new(true).ok(WATCH_ARGS, 0, PR_WATCH, ""));
+    let w = gh.pr_watch(repo(), WATCH_URL).unwrap().unwrap();
+    assert_eq!(w.number, 42);
+    assert_eq!(w.url, WATCH_URL);
+    assert_eq!(w.head, "9f3c2a1b7d");
+    assert_eq!(w.base, "master");
+    assert_eq!(w.state, PrState::Open);
+    assert_eq!(w.mergeable.as_deref(), Some("CONFLICTING"));
+    assert_eq!(w.checks.len(), 2);
+    assert_eq!(w.checks[0].status, CheckStatus::Fail);
+    assert_eq!(w.checks[1].status, CheckStatus::Running);
+    assert_eq!(w.reviews.len(), 2);
+    assert_eq!(w.reviews[0].id, "PRR_kwDODKw3uc8AAAABbDJVfQ");
+    assert_eq!(w.reviews[0].author, "copilot-pull-request-reviewer");
+    assert_eq!(w.reviews[0].state, "COMMENTED");
+    assert_eq!(w.reviews[1].body, "");
+    assert_eq!(w.reviews[1].state, "APPROVED");
+}
+
+#[test]
+fn pr_watch_missing_pr_is_none() {
+    let gh = GhCli::with_runner(FakeRunner::new(true).ok(
+        WATCH_ARGS,
+        1,
+        "",
+        "GraphQL: Could not resolve to a PullRequest with the number of 42.",
+    ));
+    assert_eq!(gh.pr_watch(repo(), WATCH_URL).unwrap(), None);
+}
+
+#[test]
+fn pr_watch_unresolvable_repository_is_an_error() {
+    let gh = GhCli::with_runner(FakeRunner::new(true).ok(
+        WATCH_ARGS,
+        1,
+        "",
+        "GraphQL: Could not resolve to a Repository with the name 'o/r'.",
+    ));
+    assert!(gh.pr_watch(repo(), WATCH_URL).is_err());
+}
+
+#[test]
+fn review_comments_concatenate_pages_and_fall_back_to_original_line() {
+    let gh = GhCli::with_runner(FakeRunner::new(true).ok(
+        "api --paginate repos/o/r/pulls/42/comments?per_page=100",
+        0,
+        PR_REVIEW_COMMENTS,
+        "",
+    ));
+    let c = gh.pr_review_comments(repo(), "o/r", 42).unwrap();
+    assert_eq!(c.len(), 2);
+    assert_eq!(c[0].id, 4737601742);
+    assert_eq!(c[0].author, "Copilot");
+    assert_eq!(c[0].line, Some(88));
+    assert_eq!(c[1].id, 4737601743);
+    assert_eq!(c[1].line, Some(347));
+    assert_eq!(c[1].path, "pkg/cmd/issue/list/http_test.go");
+    assert_eq!(
+        c[1].url,
+        "https://github.com/cli/cli/pull/15192#discussion_r4737601743"
+    );
+}
+
+#[test]
+fn viewer_login_trims() {
+    let gh = GhCli::with_runner(FakeRunner::new(true).ok("api user --jq .login", 0, "omarpr\n", ""));
+    assert_eq!(gh.viewer_login(repo()).unwrap(), "omarpr");
+}
+
+#[test]
+fn viewer_login_empty_is_error() {
+    let gh = GhCli::with_runner(FakeRunner::new(true).ok("api user --jq .login", 0, "\n", ""));
+    assert!(gh.viewer_login(repo()).is_err());
+}
+
+#[test]
+fn merge_methods_parse() {
+    let gh = GhCli::with_runner(FakeRunner::new(true).ok(
+        "repo view o/r --json squashMergeAllowed,mergeCommitAllowed,rebaseMergeAllowed",
+        0,
+        REPO_MERGE_METHODS,
+        "",
+    ));
+    let m = gh.merge_methods(repo(), "o/r").unwrap();
+    assert!(m.squash && m.merge && m.rebase);
+}
+
+#[test]
+fn merge_pr_passes_flag_after_double_dash() {
+    let gh = GhCli::with_runner(FakeRunner::new(true).ok(
+        "pr merge --squash -- https://github.com/o/r/pull/42",
+        0,
+        "",
+        "hint: agent noise\n",
+    ));
+    gh.merge_pr(repo(), WATCH_URL, MergeMethod::Squash).unwrap();
+}
+
+#[test]
+fn merge_pr_error_carries_stderr() {
+    let gh = GhCli::with_runner(FakeRunner::new(true).ok(
+        "pr merge --rebase -- https://github.com/o/r/pull/42",
+        1,
+        "",
+        " X Pull request is not mergeable\n",
+    ));
+    let err = gh.merge_pr(repo(), WATCH_URL, MergeMethod::Rebase).unwrap_err();
+    assert_eq!(
+        err,
+        ForgeError::CommandFailed {
+            message: "X Pull request is not mergeable".into()
+        }
+    );
+}
+
+#[test]
+fn merge_and_confirm_reads_the_pr_back() {
+    let merge = "pr merge --squash -- https://github.com/o/r/pull/42";
+    let merged = PR_WATCH.replace("\"OPEN\"", "\"MERGED\"");
+    let gh = GhCli::with_runner(
+        FakeRunner::new(true)
+            .ok(merge, 0, "", "")
+            .ok(WATCH_ARGS, 0, &merged, ""),
+    );
+    assert_eq!(
+        gh.merge_and_confirm(repo(), WATCH_URL, MergeMethod::Squash),
+        Ok(MergeOutcome::Merged)
+    );
+    // A merge queue took it: gh exited 0, the PR is still open.
+    let gh = GhCli::with_runner(
+        FakeRunner::new(true)
+            .ok(merge, 0, "", "")
+            .ok(WATCH_ARGS, 0, PR_WATCH, ""),
+    );
+    assert_eq!(
+        gh.merge_and_confirm(repo(), WATCH_URL, MergeMethod::Squash),
+        Ok(MergeOutcome::Queued)
+    );
+    // The read-back failed: nothing is assumed.
+    let gh = GhCli::with_runner(
+        FakeRunner::new(true)
+            .ok(merge, 0, "", "")
+            .ok(WATCH_ARGS, 1, "", "HTTP 502"),
+    );
+    assert_eq!(
+        gh.merge_and_confirm(repo(), WATCH_URL, MergeMethod::Squash),
+        Ok(MergeOutcome::Unconfirmed)
+    );
+    // The merge itself failed: gh's words, and no read-back.
+    let gh = GhCli::with_runner(FakeRunner::new(true).ok(merge, 1, "", "not mergeable\n"));
+    assert!(gh
+        .merge_and_confirm(repo(), WATCH_URL, MergeMethod::Squash)
+        .is_err());
+}
+
+#[test]
+fn merge_outcome_from_state() {
+    assert_eq!(MergeOutcome::from_state(Some(PrState::Merged)), MergeOutcome::Merged);
+    assert_eq!(MergeOutcome::from_state(Some(PrState::Open)), MergeOutcome::Queued);
+    assert_eq!(MergeOutcome::from_state(Some(PrState::Draft)), MergeOutcome::Queued);
+    assert_eq!(MergeOutcome::from_state(Some(PrState::Closed)), MergeOutcome::Unconfirmed);
+    assert_eq!(MergeOutcome::from_state(None), MergeOutcome::Unconfirmed);
+}
+
+#[test]
+fn merge_method_flags_and_labels() {
+    assert_eq!(MergeMethod::Squash.flag(), "--squash");
+    assert_eq!(MergeMethod::Merge.flag(), "--merge");
+    assert_eq!(MergeMethod::Rebase.flag(), "--rebase");
+    assert_eq!(MergeMethod::Squash.label(), "Squash and merge");
+    assert_eq!(MergeMethod::Merge.label(), "Create a merge commit");
+    assert_eq!(MergeMethod::Rebase.label(), "Rebase and merge");
+}
+
+#[test]
+fn repo_of_pr_url_only_pull_urls() {
+    assert_eq!(
+        repo_of_pr_url("https://github.com/o/r/pull/42").as_deref(),
+        Some("o/r")
+    );
+    assert_eq!(repo_of_pr_url("https://github.com/o/r/issues/42"), None);
+    assert_eq!(repo_of_pr_url("https://ghe.example.com/o/r/pull/42"), None);
+    assert_eq!(repo_of_pr_url("garbage"), None);
+    assert_eq!(repo_of_pr_url("https://github.com/o/r/pull/x"), None);
 }

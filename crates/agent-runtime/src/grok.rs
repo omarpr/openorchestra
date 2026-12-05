@@ -98,18 +98,19 @@ impl GrokRuntime {
     /// The file is ours, but a person may have added other events to it.
     /// Replace only entries that point at this shim.
     fn write_hooks(&self, worktree_root: &Path, shim: &Path) -> io::Result<()> {
-        let dir = worktree_root.join(".grok").join("hooks");
-        let path = dir.join("openorchestra.json");
+        // A link in the checkout could lead the write out of it: no status
+        // pill rather than that.
+        if crate::checkout_path_is_unsafe(worktree_root, &[".grok", ".grok/hooks"], &[HOOK_EXCLUDE]) {
+            return Ok(());
+        }
+        let path = worktree_root.join(HOOK_EXCLUDE);
 
-        let mut root: serde_json::Value = fs::read_to_string(&path)
-            .ok()
-            .and_then(|text| serde_json::from_str(&text).ok())
-            .unwrap_or_else(|| serde_json::json!({}));
+        let Some(mut root) = crate::read_checkout_settings(&path) else {
+            return Ok(());
+        };
 
         let ours = Self::hooks_for(shim);
         let hooks = root
-            .as_object_mut()
-            .expect("hook file root is an object")
             .entry("hooks")
             .or_insert_with(|| serde_json::json!({}));
 
@@ -131,10 +132,7 @@ impl GrokRuntime {
             }
         }
 
-        fs::create_dir_all(&dir)?;
-        let tmp = dir.join(".openorchestra.json.tmp");
-        fs::write(&tmp, serde_json::to_string_pretty(&root)?)?;
-        fs::rename(&tmp, &path)
+        crate::install_shim(&path, &serde_json::to_string_pretty(&root)?)
     }
 }
 

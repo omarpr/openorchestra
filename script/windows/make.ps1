@@ -156,7 +156,7 @@ function Invoke-Doctor([switch] $Strict) {
     if (Test-Cmd git) { Write-Ok "git        $((& git --version) -replace 'git version ', '')" }
     else { Write-Bad "git        winget install --id Git.Git"; $missing = $true }
     $bash = Get-GitBash
-    if ($bash) { Write-Ok "git bash   $bash  (agent launches, hooks and A2A scripts run here)" }
+    if ($bash) { Write-Ok "git bash   $bash  (agent launches and hooks run here)" }
     else { Write-Bad "git bash   comes with Git for Windows: winget install --id Git.Git"; $missing = $true }
     $wv2 = Get-WebView2Version
     if ($wv2) { Write-Ok "WebView2   $wv2  (browser tabs)" }
@@ -164,11 +164,12 @@ function Invoke-Doctor([switch] $Strict) {
 
     Write-Sec "Agents - needed to run agents in worktree terminals (else the terminal is a plain shell)"
     if (Test-Cmd node) { Write-Ok "node       $(& node --version)" } else { Write-Warn "node       winget install --id OpenJS.NodeJS.LTS" }
-    foreach ($agent in @("claude", "codex", "pi", "opencode", "grok")) {
+    $anyAgent = $false
+    foreach ($agent in @("claude", "codex", "pi", "opencode", "grok", "muse", "agy")) {
         $c = Get-Command $agent -ErrorAction SilentlyContinue
-        if ($c) { Write-Ok "$($agent.PadRight(10)) $($c.Source)" }
+        if ($c) { Write-Ok "$($agent.PadRight(10)) $($c.Source)"; $anyAgent = $true }
     }
-    if (-not (Test-Cmd claude) -and -not (Test-Cmd codex) -and -not (Test-Cmd pi)) {
+    if (-not $anyAgent) {
         Write-Warn "agent CLI  none found: npm install -g @anthropic-ai/claude-code  (or codex, pi ...)"
     }
     Write-Ok "tmux       none needed: the app's own oo-session.exe keeps agents running across tabs and restarts"
@@ -365,6 +366,10 @@ function Invoke-Dist {
     # The tmux stand-in agent sessions run in; the app looks for it beside itself.
     Copy-Item (Join-Path $bin "oo-session.exe") $out
     if (Test-Path $strip) { Invoke-Native $strip @("--strip-all", (Join-Path $out "oo-session.exe")) }
+    # `oo`, the command task agents use to work together; the app puts its
+    # own folder on their PATH.
+    Copy-Item (Join-Path $bin "oo.exe") $out
+    if (Test-Path $strip) { Invoke-Native $strip @("--strip-all", (Join-Path $out "oo.exe")) }
     Copy-Item (Join-Path $bin "WebView2Loader.dll") $out
     # Windows Terminal's ConPTY (see Use-ConPty), which build.rs put there.
     Copy-Item (Join-Path $bin "conpty.dll"), (Join-Path $bin "OpenConsole.exe") $out

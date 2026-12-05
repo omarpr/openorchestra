@@ -503,10 +503,26 @@ impl Render for HarnessWorkspace {
         if let Some(removal) = self.confirm_removal.clone() {
             root = root.child(self.render_removal_prompt(&hx, removal, cx));
         }
+        if let Some(dialog) = self.render_merge_dialog(&hx, cx) {
+            root = root.child(dialog);
+        }
+        if let Some(dialog) = self.render_agent_activity(&hx, cx) {
+            root = root.child(dialog);
+        }
+        if let Some(dialog) = self.render_factory_reader(&hx, cx) {
+            root = root.child(dialog);
+        }
+        // Under the end confirmation: its Delete… asks on top of the list.
+        if let Some(dialog) = self.render_archived_tasks(&hx, cx) {
+            root = root.child(dialog);
+        }
         if let Some(dialog) = self.render_end_confirm(&hx, cx) {
             root = root.child(dialog);
         }
         if let Some(dialog) = self.render_hook_trust(&hx, cx) {
+            root = root.child(dialog);
+        }
+        if let Some(dialog) = self.render_hooks_move(&hx, cx) {
             root = root.child(dialog);
         }
         if let Some(dialog) = self.render_device_shutdown_prompt(&hx, cx) {

@@ -357,6 +357,27 @@ pub fn live_sessions() -> Vec<String> {
     }
 }
 
+/// [`live_sessions`], telling a failed listing apart from no sessions:
+/// `Some(empty)` when no server is running, `None` when tmux could not be
+/// asked (timed out, other error). For callers that would act on absence,
+/// such as revoking what a listing doesn't show. Blocking: run off-thread.
+pub fn try_live_sessions() -> Option<Vec<String>> {
+    let out = run_bounded(&["ls", "-F", "#{session_name}"], LIST_TIMEOUT)?;
+    if out.status.success() {
+        return Some(parse_sessions(&String::from_utf8_lossy(&out.stdout)));
+    }
+    no_server(&String::from_utf8_lossy(&out.stderr)).then(Vec::new)
+}
+
+/// Whether `stderr` from a failed listing says no server is running (so
+/// there are no sessions), rather than some other failure. A socket that
+/// can't be reached for another reason (permission denied, say) may still
+/// have a server behind it, so that is "don't know".
+fn no_server(stderr: &str) -> bool {
+    stderr.contains("no server running")
+        || (stderr.contains("error connecting to") && stderr.contains("No such file or directory"))
+}
+
 /// Give a freshly spawned client time to create its session before eviction can detach it.
 pub(crate) fn wait_for_session(name: &str) {
     let target = format!("={name}");
@@ -463,12 +484,14 @@ pub fn orphan_tab_ids(worktree_key: &str, live: &[String], known: &[u64]) -> Vec
 /// build cannot name; such a session still reattaches, as a shell tab.
 pub fn agent_from_start_command(cmd: &str) -> Option<(AgentKind, &'static str)> {
     use AgentKind as K;
-    const PROGRAMS: [(&str, K); 6] = [
+    const PROGRAMS: [(&str, K); 8] = [
         ("claude", K::ClaudeCode),
         ("codex", K::Codex),
         ("opencode", K::OpenCode),
         ("kimi", K::Kimi),
         ("grok", K::Grok),
+        ("muse", K::Muse),
+        ("agy", K::Antigravity),
         ("pi", K::Pi),
     ];
     use crate::platform::{OS, Os};
@@ -744,25 +767,56 @@ const SEND_KEYS_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(3)
 /// in its input box.
 const ENTER_AFTER_TEXT: std::time::Duration = std::time::Duration::from_millis(300);
 
+/// Run `f` while holding `session`'s typing lock: one line (text, pause,
+/// Enter) at a time per session, whichever thread types it, so two writers
+/// (the hub, the A2A worker, a helper's prompt, PR news, the factory) can't
+/// merge their lines in one input box. Other sessions don't wait.
+fn with_typing_lock<T>(session: &str, f: impl FnOnce() -> T) -> T {
+    use std::collections::HashMap;
+    use std::sync::{Arc, Mutex, OnceLock, Weak};
+    static LOCKS: OnceLock<Mutex<HashMap<String, Weak<Mutex<()>>>>> = OnceLock::new();
+    let lock = {
+        let mut locks = LOCKS
+            .get_or_init(Default::default)
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        // Only sessions being typed into keep an entry.
+        locks.retain(|_, l| l.strong_count() > 0);
+        match locks.get(session).and_then(Weak::upgrade) {
+            Some(l) => l,
+            None => {
+                let l = Arc::new(Mutex::new(()));
+                locks.insert(session.to_string(), Arc::downgrade(&l));
+                l
+            }
+        }
+    };
+    let _one = lock.lock().unwrap_or_else(|e| e.into_inner());
+    f()
+}
+
 /// Send a command line to a live session and press Enter. Best-effort and
 /// bounded; callers on the UI thread should still run it off-thread. Enter is
 /// skipped if the text did not go through, so a half-delivered line is never
-/// submitted (and Enter alone never submits what the user was typing).
+/// submitted (and Enter alone never submits what the user was typing). Lines
+/// to one session never interleave ([`with_typing_lock`]).
 pub fn send_keys(session: &str, command: &str) -> bool {
-    // `--`: a line starting with `-` is text, not more flags (tmux and
-    // oo-session both stop parsing flags there).
-    let typed = run_bounded(
-        &["send-keys", "-t", session, "-l", "--", command],
-        SEND_KEYS_TIMEOUT,
-    )
-    .is_some_and(|o| o.status.success());
-    if !typed {
-        log::warn!("send-keys to {session} failed or timed out; not pressing Enter");
-        return false;
-    }
-    std::thread::sleep(ENTER_AFTER_TEXT);
-    run_bounded(&["send-keys", "-t", session, "Enter"], SEND_KEYS_TIMEOUT)
-        .is_some_and(|o| o.status.success())
+    with_typing_lock(session, || {
+        // `--`: a line starting with `-` is text, not more flags (tmux and
+        // oo-session both stop parsing flags there).
+        let typed = run_bounded(
+            &["send-keys", "-t", session, "-l", "--", command],
+            SEND_KEYS_TIMEOUT,
+        )
+        .is_some_and(|o| o.status.success());
+        if !typed {
+            log::warn!("send-keys to {session} failed or timed out; not pressing Enter");
+            return false;
+        }
+        std::thread::sleep(ENTER_AFTER_TEXT);
+        run_bounded(&["send-keys", "-t", session, "Enter"], SEND_KEYS_TIMEOUT)
+            .is_some_and(|o| o.status.success())
+    })
 }
 
 /// Press one key, by its tmux name (`Escape`, `Enter`), in a live session.
@@ -846,6 +900,22 @@ pub fn cancel_copy_mode(session: &str) {
 mod tests {
     use super::*;
     use std::path::PathBuf;
+
+    #[test]
+    fn only_a_missing_server_reads_as_no_sessions() {
+        // tmux 3.x's wording for a stale socket and for a missing one.
+        assert!(no_server("no server running on /tmp/tmux-501/default\n"));
+        assert!(no_server(
+            "error connecting to /tmp/tmux-501/default (No such file or directory)\n"
+        ));
+        // A server that may be running but can't be reached is "don't
+        // know", or every token outside an open tab would be revoked.
+        assert!(!no_server(
+            "error connecting to /tmp/tmux-501/default (Permission denied)\n"
+        ));
+        assert!(!no_server("error connecting to /tmp/tmux-501/default (Too many open files)\n"));
+        assert!(!no_server("lost server\n"));
+    }
 
     #[test]
     fn enter_waits_past_a_paste_burst() {
@@ -946,6 +1016,84 @@ mod tests {
         // A different key must not share the prefix, or two worktrees' usage
         // would merge.
         assert!(!session_name("other", 1).starts_with(&prefix));
+    }
+
+    // Muse's hooks ride in one `-c hooks=<json>` argument holding both
+    // quote kinds (JSON's `"`, the quoted shim path's `'`). It must reach the
+    // program byte for byte through the pane's shell, and the hook command
+    // in it must give the shim back its path and the tab's values.
+    #[cfg(unix)]
+    #[test]
+    fn a_muse_launch_reaches_muse_intact_through_the_shell() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = tempfile::tempdir().unwrap();
+        let state = dir.path().join("it's state");
+        let fake = dir.path().join("bin").join("muse");
+        std::fs::create_dir_all(fake.parent().unwrap()).unwrap();
+        std::fs::write(&fake, "#!/bin/sh\nfor a in \"$@\"; do printf '%s\\0' \"$a\"; done\n").unwrap();
+        std::fs::set_permissions(&fake, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let rt = agent_runtime::MuseRuntime::new(&state);
+        rt.materialize_shim().unwrap();
+        let worktree = dir.path().join("it's a $(tree)");
+        let no_settings = dir.path().join("config/muse/settings.json");
+        let cmd = rt.prepare_launch_with(
+            AgentCommand {
+                program: fake,
+                args: vec!["--".into(), "fix \"this\" & that's it".into()],
+                env: vec![
+                    ("HARNESS_AGENT_TAB_ID".into(), "12".into()),
+                    ("HARNESS_AGENT_WORKTREE".into(), worktree.to_string_lossy().into_owned()),
+                    ("HARNESS_REMOTE_SESSION".into(), "harness_wt_12".into()),
+                ],
+                label: "muse".into(),
+            },
+            std::slice::from_ref(&no_settings),
+        );
+        assert_eq!(cmd.args[0], "-c");
+        for shell in ["/bin/sh", "/bin/zsh"] {
+            // sh is always there; zsh isn't on every Unix.
+            if shell != "/bin/sh" && !std::path::Path::new(shell).exists() {
+                continue;
+            }
+            let out = std::process::Command::new(shell)
+                .args(["-c", &agent_command_line(&cmd)])
+                .output()
+                .unwrap();
+            assert!(out.status.success(), "{shell}");
+            let got: Vec<String> = out
+                .stdout
+                .split(|b| *b == 0)
+                .filter(|a| !a.is_empty())
+                .map(|a| String::from_utf8(a.to_vec()).unwrap())
+                .collect();
+            assert_eq!(got, cmd.args, "{shell}");
+            let hooks: serde_json::Value =
+                serde_json::from_str(got[1].strip_prefix("hooks=").unwrap()).unwrap();
+            let line = hooks["Stop"][0]["hooks"][0]["command"].as_str().unwrap();
+            // The hook command itself is a shell line Muse runs: its words
+            // come back as the shim's path and the hex-encoded tab,
+            // worktree and session.
+            let words = std::process::Command::new("/bin/sh")
+                .args(["-c", &format!("printf '%s\\0' {}", line.strip_prefix("node ").unwrap())])
+                .output()
+                .unwrap()
+                .stdout;
+            let words: Vec<&[u8]> = words.split(|b| *b == 0).filter(|a| !a.is_empty()).collect();
+            let hex = |s: &str| s.bytes().map(|b| format!("{b:02x}")).collect::<String>();
+            let (tab, wt, session) = (hex("12"), hex(&worktree.to_string_lossy()), hex("harness_wt_12"));
+            assert_eq!(
+                words,
+                [
+                    rt.shim_path().to_string_lossy().as_bytes(),
+                    b"--tab-hex",
+                    tab.as_bytes(),
+                    b"--worktree-hex",
+                    wt.as_bytes(),
+                    b"--session-hex",
+                    session.as_bytes(),
+                ]
+            );
+        }
     }
 
     #[test]
@@ -1216,6 +1364,16 @@ mod tests {
             agent_from_start_command(grok).map(|a| a.0),
             Some(AgentKind::Grok)
         );
+        let muse = r#"/bin/zsh -lic "'/Users/u/.local/bin/muse' '-c' 'hooks={}'; exec \"\$SHELL\" -li""#;
+        assert_eq!(
+            agent_from_start_command(muse).map(|a| a.0),
+            Some(AgentKind::Muse)
+        );
+        let agy = r#"/bin/zsh -lic "'/Users/u/.local/bin/agy' '--mode' 'accept-edits'; exec \"\$SHELL\" -li""#;
+        assert_eq!(
+            agent_from_start_command(agy).map(|a| a.0),
+            Some(AgentKind::Antigravity)
+        );
         assert_eq!(agent_from_start_command(""), None);
         // A path that merely contains a program name is not that program.
         assert_eq!(agent_from_start_command("'/home/pilot/run.sh'"), None);
@@ -1303,6 +1461,47 @@ mod tests {
     }
 
     // Needs real tmux (`wait-for`); oo-session has no such command.
+    #[test]
+    fn lines_to_one_session_never_interleave() {
+        use std::sync::{Arc, Mutex};
+        let log = Arc::new(Mutex::new(Vec::new()));
+        let writers: Vec<_> = (0..4)
+            .map(|i| {
+                let log = log.clone();
+                std::thread::spawn(move || {
+                    with_typing_lock("typing-test-one", || {
+                        log.lock().unwrap().push(format!("text {i}"));
+                        std::thread::sleep(std::time::Duration::from_millis(20));
+                        log.lock().unwrap().push(format!("enter {i}"));
+                    })
+                })
+            })
+            .collect();
+        for w in writers {
+            w.join().unwrap();
+        }
+        let log = log.lock().unwrap();
+        assert_eq!(log.len(), 8);
+        for pair in log.chunks(2) {
+            let i = pair[0].strip_prefix("text ").expect("text first");
+            assert_eq!(pair[1], format!("enter {i}"), "{log:?}");
+        }
+    }
+
+    #[test]
+    fn another_session_does_not_wait() {
+        let (tx, rx) = std::sync::mpsc::channel();
+        with_typing_lock("typing-test-a", || {
+            // Typing into another session while this one is held.
+            let other = std::thread::spawn(move || {
+                with_typing_lock("typing-test-b", || tx.send(()).unwrap())
+            });
+            rx.recv_timeout(std::time::Duration::from_secs(5))
+                .expect("the other session waited");
+            other.join().unwrap();
+        });
+    }
+
     #[cfg(not(windows))]
     #[cfg(unix)]
     #[test]

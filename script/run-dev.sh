@@ -27,6 +27,10 @@ mkdir -p "$APP/Contents/MacOS" "$APP/Contents/Resources"
 # Re-link every run: cargo writes a new inode on each build, so a link made
 # last time points at the previous binary.
 ln -f "$CRATE/target/debug/harness-app" "$APP/Contents/MacOS/$EXE_NAME"
+# `oo`, the command task agents use to work together, sits beside the app:
+# the app puts its own folder on each task agent's PATH.
+ln -f "$CRATE/target/debug/oo" "$APP/Contents/MacOS/oo"
+codesign --force --sign - "$APP/Contents/MacOS/oo" >/dev/null 2>&1 || true
 cp "$ROOT/assets/openOrchestra.icns" "$APP/Contents/Resources/openOrchestra.icns"
 cp "$CRATE"/sounds/*.wav "$APP/Contents/Resources/"
 VOICE_HELPER="$APP/Contents/Helpers/oo-voice"

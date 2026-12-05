@@ -1,0 +1,19 @@
+[package]
+name = "oo-hub"
+version = "0.1.0"
+edition = "2021"
+description = "Localhost hub behind the `oo` command: per-agent tokens, ask/reply/spawn requests, spawn policy, audit"
+license = "GPL-3.0-or-later"
+publish = false
+
+[dependencies]
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+uuid = { version = "1", features = ["v4"] }
+sha2 = "0.10"
+
+[target.'cfg(windows)'.dependencies]
+windows-sys = { version = "0.61", features = ["Win32_Foundation"] }
+
+[dev-dependencies]
+tempfile = "3"

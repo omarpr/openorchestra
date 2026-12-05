@@ -5,10 +5,12 @@ use std::sync::OnceLock;
 
 use serde::Deserialize;
 
+use crate::issues::{repo_of_url, Issue};
 use crate::runner::{CommandOutput, CommandRunner, SystemRunner};
 use crate::{
     Attachment, CheckDetail, CheckRun, CheckStatus, CreatePrRequest, Forge, ForgeError, HeadChecks,
-    PrInfo, PrState, MAX_ATTACHMENTS,
+    MergeMethod, MergeMethods, MergeOutcome, PrInfo, PrReview, PrState, PrWatch, ReviewComment,
+    MAX_ATTACHMENTS,
 };
 
 /// `gh`-CLI-backed [`Forge`]. Reuses the user's `gh auth login` — zero auth
@@ -151,12 +153,342 @@ impl<R: CommandRunner> GhCli<R> {
         ))
     }
 
+    /// Whether gh is signed in to github.com: it has a token for it. Not
+    /// `gh auth status`, which checks every account on every host over the
+    /// network and fails when any one of them does (offline, or a stale
+    /// Enterprise sign-in), while this reads only gh's own config. False
+    /// when gh is missing.
+    pub fn authenticated(&self) -> bool {
+        // The token itself is only looked at, never kept or logged.
+        self.available
+            && self
+                .run_gh(
+                    Path::new("."),
+                    &["auth", "token", "--hostname", "github.com"],
+                )
+                .is_ok_and(|out| out.success() && !out.stdout.trim().is_empty())
+    }
+
+    /// Issues of the repo at `repo_dir`: the open ones with `label`, else
+    /// those (open or closed) matching `query`, else just the open ones.
+    /// Bodies are left empty; [`Self::issue_view`] reads one.
+    pub fn issue_list(
+        &self,
+        repo_dir: &Path,
+        label: Option<&str>,
+        query: Option<&str>,
+        limit: u32,
+    ) -> Result<Vec<Issue>, ForgeError> {
+        self.ensure_available()?;
+        let limit = limit.to_string();
+        let mut args = vec![
+            "issue",
+            "list",
+            "--limit",
+            &limit,
+            "--json",
+            "number,title,url,labels,state,assignees",
+        ];
+        match (label, query) {
+            (Some(label), _) => args.extend_from_slice(&["--state", "open", "--label", label]),
+            (None, Some(query)) => args.extend_from_slice(&["--state", "all", "--search", query]),
+            (None, None) => args.extend_from_slice(&["--state", "open"]),
+        }
+        let out = self.run_gh(repo_dir, &args)?;
+        if !out.success() {
+            return Err(command_failed("gh issue list", &out));
+        }
+        let issues: Vec<GhIssue> =
+            serde_json::from_str(&out.stdout).map_err(|e| ForgeError::Parse {
+                message: format!("gh issue list output: {e}"),
+            })?;
+        Ok(issues.into_iter().filter_map(GhIssue::into_issue).collect())
+    }
+
+    /// Issue `number` with its body, or `None` when the repo has no such
+    /// issue or the number is a pull request's (which gh may refuse, or
+    /// answer with the PR's `/pull/` URL).
+    pub fn issue_view(&self, repo_dir: &Path, number: u64) -> Result<Option<Issue>, ForgeError> {
+        self.ensure_available()?;
+        let number = number.to_string();
+        let out = self.run_gh(
+            repo_dir,
+            &[
+                "issue",
+                "view",
+                &number,
+                "--json",
+                "number,title,body,url,labels,state,assignees",
+            ],
+        )?;
+        if !out.success() {
+            let stderr = &out.stderr;
+            if stderr.contains("Could not resolve to an issue")
+                || stderr.contains("not found")
+                || stderr.contains("pull request")
+            {
+                return Ok(None);
+            }
+            return Err(command_failed("gh issue view", &out));
+        }
+        let issue: GhIssue = serde_json::from_str(&out.stdout).map_err(|e| ForgeError::Parse {
+            message: format!("gh issue view output: {e}"),
+        })?;
+        Ok(issue.into_issue())
+    }
+
+    /// Comment on issue `number` of `repo` (`owner/name`), or, without
+    /// one, of the repo at `repo_dir`. Naming the repo means the comment
+    /// lands on the issue even after the folder's remotes changed; the
+    /// folder is then only where gh runs, and not needed to exist.
+    pub fn issue_comment(
+        &self,
+        repo_dir: &Path,
+        repo: Option<&str>,
+        number: u64,
+        body: &str,
+    ) -> Result<(), ForgeError> {
+        self.ensure_available()?;
+        let number = number.to_string();
+        let mut args = vec!["issue", "comment", &number];
+        if let Some(repo) = repo {
+            args.extend_from_slice(&["-R", repo]);
+        }
+        args.extend_from_slice(&["--body", body]);
+        // Spawning in a folder that's gone fails before gh even runs.
+        let cwd = Some(repo_dir).filter(|d| repo.is_none() || d.is_dir());
+        let out = self
+            .runner
+            .run(cwd, "gh", &args)
+            .map_err(|e| ForgeError::CommandFailed {
+                message: format!("failed to spawn gh: {e}"),
+            })?;
+        if out.success() {
+            return Ok(());
+        }
+        Err(command_failed("gh issue comment", &out))
+    }
+
+    /// The PR at `pr_url` with its head, checks, mergeability and reviews;
+    /// `None` when it is gone.
+    pub fn pr_watch(&self, repo_dir: &Path, pr_url: &str) -> Result<Option<PrWatch>, ForgeError> {
+        self.ensure_available()?;
+        let out = self.run_gh(
+            repo_dir,
+            &[
+                "pr",
+                "view",
+                "--json",
+                "number,url,headRefOid,baseRefName,state,isDraft,mergeable,statusCheckRollup,reviews",
+                "--",
+                pr_url,
+            ],
+        )?;
+        if !out.success() {
+            if is_no_pr_error(&out.stderr) || out.stderr.contains("Could not resolve to a PullRequest") {
+                return Ok(None);
+            }
+            return Err(command_failed("gh pr view", &out));
+        }
+        let view: GhPrWatch = serde_json::from_str(&out.stdout).map_err(|e| ForgeError::Parse {
+            message: format!("gh pr view output: {e}"),
+        })?;
+        Ok(Some(PrWatch {
+            number: view.number,
+            url: view.url,
+            head: view.head_ref_oid,
+            base: view.base_ref_name,
+            state: map_pr_state(&view.state, view.is_draft)?,
+            mergeable: view.mergeable.filter(|m| !m.is_empty()),
+            checks: view
+                .status_check_rollup
+                .iter()
+                .map(map_rollup_entry)
+                .collect(),
+            reviews: view
+                .reviews
+                .into_iter()
+                .map(|r| PrReview {
+                    id: r.id,
+                    author: r.author.map(|a| a.login).unwrap_or_default(),
+                    body: r.body,
+                    state: r.state,
+                })
+                .collect(),
+        }))
+    }
+
+    /// Every line comment on PR `number` of `repo` (`owner/name`).
+    pub fn pr_review_comments(
+        &self,
+        repo_dir: &Path,
+        repo: &str,
+        number: u64,
+    ) -> Result<Vec<ReviewComment>, ForgeError> {
+        self.ensure_available()?;
+        let path = format!("repos/{repo}/pulls/{number}/comments?per_page=100");
+        let out = self.run_gh(repo_dir, &["api", "--paginate", &path])?;
+        if !out.success() {
+            return Err(command_failed("gh api", &out));
+        }
+        // `--paginate` writes one JSON array per page, back to back.
+        let mut comments = Vec::new();
+        for page in serde_json::Deserializer::from_str(&out.stdout).into_iter::<Vec<GhReviewComment>>()
+        {
+            let page = page.map_err(|e| ForgeError::Parse {
+                message: format!("gh api output: {e}"),
+            })?;
+            comments.extend(page.into_iter().map(|c| ReviewComment {
+                id: c.id,
+                author: c.user.map(|u| u.login).unwrap_or_default(),
+                body: c.body,
+                path: c.path,
+                line: c.line.or(c.original_line),
+                url: c.html_url,
+            }));
+        }
+        Ok(comments)
+    }
+
+    /// The login of the signed-in user.
+    pub fn viewer_login(&self, repo_dir: &Path) -> Result<String, ForgeError> {
+        self.ensure_available()?;
+        let out = self.run_gh(repo_dir, &["api", "user", "--jq", ".login"])?;
+        if !out.success() {
+            return Err(command_failed("gh api user", &out));
+        }
+        let login = out.stdout.trim();
+        if login.is_empty() {
+            return Err(ForgeError::Parse {
+                message: "gh api user printed no login".into(),
+            });
+        }
+        Ok(login.to_string())
+    }
+
+    /// The merge methods `repo` (`owner/name`) allows.
+    pub fn merge_methods(&self, repo_dir: &Path, repo: &str) -> Result<MergeMethods, ForgeError> {
+        self.ensure_available()?;
+        let out = self.run_gh(
+            repo_dir,
+            &[
+                "repo",
+                "view",
+                repo,
+                "--json",
+                "squashMergeAllowed,mergeCommitAllowed,rebaseMergeAllowed",
+            ],
+        )?;
+        if !out.success() {
+            return Err(command_failed("gh repo view", &out));
+        }
+        let m: GhMergeMethods = serde_json::from_str(&out.stdout).map_err(|e| ForgeError::Parse {
+            message: format!("gh repo view output: {e}"),
+        })?;
+        Ok(MergeMethods {
+            squash: m.squash_merge_allowed,
+            merge: m.merge_commit_allowed,
+            rebase: m.rebase_merge_allowed,
+        })
+    }
+
+    /// Merge the PR at `pr_url`. A failure carries gh's own words, which
+    /// the app shows as they are.
+    pub fn merge_pr(
+        &self,
+        repo_dir: &Path,
+        pr_url: &str,
+        method: MergeMethod,
+    ) -> Result<(), ForgeError> {
+        self.ensure_available()?;
+        let out = self.run_gh(repo_dir, &["pr", "merge", method.flag(), "--", pr_url])?;
+        if out.success() {
+            return Ok(());
+        }
+        Err(ForgeError::CommandFailed {
+            message: out.stderr.trim().to_string(),
+        })
+    }
+
+    /// [`merge_pr`](Self::merge_pr), then read the PR back: in a repository
+    /// with a merge queue, `gh pr merge` succeeding may only have queued it.
+    pub fn merge_and_confirm(
+        &self,
+        repo_dir: &Path,
+        pr_url: &str,
+        method: MergeMethod,
+    ) -> Result<MergeOutcome, ForgeError> {
+        self.merge_pr(repo_dir, pr_url, method)?;
+        let state = self
+            .pr_watch(repo_dir, pr_url)
+            .ok()
+            .flatten()
+            .map(|w| w.state);
+        Ok(MergeOutcome::from_state(state))
+    }
+
     fn run_gh(&self, repo_dir: &Path, args: &[&str]) -> Result<CommandOutput, ForgeError> {
         self.runner
             .run(Some(repo_dir), "gh", args)
             .map_err(|e| ForgeError::CommandFailed {
                 message: format!("failed to spawn gh: {e}"),
             })
+    }
+}
+
+fn command_failed(what: &str, out: &CommandOutput) -> ForgeError {
+    ForgeError::CommandFailed {
+        message: format!(
+            "{what} failed ({}): {}",
+            os_compat::process::exit_text(out.status),
+            out.stderr.trim()
+        ),
+    }
+}
+
+/// Wire shape of `gh issue list|view --json number,title,body,url,labels,state,assignees`
+/// (`body` only from `view`).
+#[derive(Deserialize)]
+struct GhIssue {
+    number: u64,
+    #[serde(default)]
+    title: String,
+    #[serde(default)]
+    body: String,
+    url: String,
+    #[serde(default)]
+    labels: Vec<GhIssueLabel>,
+    /// `OPEN` | `CLOSED`
+    #[serde(default)]
+    state: String,
+    #[serde(default)]
+    assignees: Vec<GhIssueAssignee>,
+}
+
+#[derive(Deserialize)]
+struct GhIssueLabel {
+    name: String,
+}
+
+#[derive(Deserialize)]
+struct GhIssueAssignee {
+    login: String,
+}
+
+impl GhIssue {
+    /// `None` when the URL names no repository: such an issue cannot be
+    /// told apart from another repo's, so it is dropped.
+    fn into_issue(self) -> Option<Issue> {
+        Some(Issue {
+            repo: repo_of_url(&self.url)?,
+            number: self.number,
+            title: self.title,
+            body: self.body,
+            url: self.url,
+            labels: self.labels.into_iter().map(|l| l.name).collect(),
+            open: self.state == "OPEN",
+            assignee: self.assignees.into_iter().next().map(|a| a.login),
+        })
     }
 }
 
@@ -220,6 +552,76 @@ struct GhHeadChecks {
     mergeable: Option<String>,
     #[serde(default)]
     status_check_rollup: Vec<GhRollupEntry>,
+}
+
+/// Wire shape of `gh pr view --json number,url,headRefOid,...,reviews`.
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct GhPrWatch {
+    number: u64,
+    #[serde(default)]
+    url: String,
+    #[serde(default)]
+    head_ref_oid: String,
+    #[serde(default)]
+    base_ref_name: String,
+    state: String,
+    #[serde(default)]
+    is_draft: bool,
+    #[serde(default)]
+    mergeable: Option<String>,
+    #[serde(default)]
+    status_check_rollup: Vec<GhRollupEntry>,
+    #[serde(default)]
+    reviews: Vec<GhReview>,
+}
+
+#[derive(Deserialize)]
+struct GhReview {
+    #[serde(default)]
+    id: String,
+    #[serde(default)]
+    author: Option<GhLogin>,
+    #[serde(default)]
+    body: String,
+    #[serde(default)]
+    state: String,
+}
+
+#[derive(Deserialize)]
+struct GhLogin {
+    #[serde(default)]
+    login: String,
+}
+
+/// One entry of `GET repos/{repo}/pulls/{n}/comments`.
+#[derive(Deserialize)]
+struct GhReviewComment {
+    id: u64,
+    #[serde(default)]
+    user: Option<GhLogin>,
+    #[serde(default)]
+    body: String,
+    #[serde(default)]
+    path: String,
+    /// Null once the commented line is outdated.
+    #[serde(default)]
+    line: Option<u64>,
+    #[serde(default)]
+    original_line: Option<u64>,
+    #[serde(default)]
+    html_url: String,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct GhMergeMethods {
+    #[serde(default)]
+    squash_merge_allowed: bool,
+    #[serde(default)]
+    merge_commit_allowed: bool,
+    #[serde(default)]
+    rebase_merge_allowed: bool,
 }
 
 /// One `statusCheckRollup` entry: a `CheckRun` or a `StatusContext`. Fields

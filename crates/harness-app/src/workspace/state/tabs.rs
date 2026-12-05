@@ -201,6 +201,9 @@ impl HarnessWorkspace {
         {
             return None;
         }
+        // Factory stages and review chats get no `oo` identity (read before
+        // the brief replaces `first`).
+        let no_oo = crate::workspace::oo_hub::first_turn_excludes_oo(first.as_ref());
         // The task's main agent starts on the brief, once: the first one
         // launched there after New Task takes it.
         let brief_for = match first {
@@ -214,12 +217,25 @@ impl HarnessWorkspace {
         let brief_task = brief_for.map(|(tid, _)| tid);
         let tab_id = self.next_tab_id();
         let prep = self.prepare_agent_launch(&agent, &r, tab_id);
+        // A task agent's `oo` identity, minted for this tab: on the tmux
+        // session, or, with no tmux, on the agent's own command line.
+        // A helper carries the identity minted for it (`Role::Helper`).
+        let oo_env = match &first {
+            Some(FirstTurn::Helper(helper)) => self.oo_helper_tab_opening(tab_id, helper),
+            _ => self.oo_launch_env(&r, tab_id, no_oo),
+        };
+        let (oo_session_env, oo_command_env) =
+            crate::workspace::oo_hub::place_oo_env(self.has_tmux, oo_env);
         let session = self
             .has_tmux
             .then(|| crate::terminal_pane::TerminalSession {
                 name: crate::tmux::session_name(&r.key, tab_id),
                 attach_only: false,
-                env: self.pane_env(&r),
+                env: {
+                    let mut env = self.pane_env(&r);
+                    env.extend(oo_session_env);
+                    env
+                },
             });
         let label = agent.as_str().to_string();
         let term_pane = cx.new(|cx| {
@@ -270,6 +286,13 @@ impl HarnessWorkspace {
                         );
                         return None;
                     }
+                    // A helper with no CLI to start: no shell instead (the
+                    // caller must not hear it joined).
+                    if resolved.command.is_none() && ws.oo_helper_waiting(tab_id) {
+                        let why = format!("{} is not installed", resolved.kind_label);
+                        ws.oo_helper_failed(&key, tab_id, &why, window, cx);
+                        return None;
+                    }
                     // No CLI to start on it (a shell opens instead): the
                     // next agent launched there takes the brief.
                     if resolved.command.is_none()
@@ -277,7 +300,10 @@ impl HarnessWorkspace {
                     {
                         ws.brief_pending.insert(tid.clone());
                     }
-                    let command = resolved.command;
+                    let mut command = resolved.command;
+                    if let Some(cmd) = command.as_mut() {
+                        cmd.env.extend(oo_command_env);
+                    }
                     let tab = ws
                         .panes
                         .get_mut(&key)
@@ -320,11 +346,14 @@ impl HarnessWorkspace {
                     .spawn(async move { crate::tmux::wait_for_session(&name) })
                     .await;
             }
-            let _ = view.update(cx, |ws, cx| {
+            let _ = view.update_in(cx, |ws, window, cx| {
                 ws.pending_agent_launches.remove(&tab_id);
                 if started {
-                    ws.flush_a2a_inbox_for_pane(&key);
+                    ws.flush_a2a_inbox_for_pane(&key, cx);
+                    ws.oo_agent_opened(&key, tab_id);
                 }
+                // A helper's hub thread hears how its launch went.
+                ws.oo_helper_launched(&key, tab_id, started, window, cx);
                 let active = ws.resolve().map(|r| r.key).unwrap_or_default();
                 ws.evict_stale_panes(&active, cx);
                 cx.notify();
@@ -587,8 +616,9 @@ impl HarnessWorkspace {
             self.remote.forget_session(&r.path, a.as_str());
         }
         if was_agent {
+            self.oo_tab_closed(id);
             self.stop_agent(&crate::conductor::AgentTarget::new(&r.path, Some(id)));
-            let _ = std::fs::remove_file(agent_runtime::status_path(&r.path, Some(id)));
+            agent_runtime::remove_status_file(&r.path, Some(id));
             if !self.panes[&key]
                 .tabs
                 .iter()
@@ -695,10 +725,13 @@ impl HarnessWorkspace {
                     })
             }),
         };
+        if agent.is_some() {
+            self.oo_tab_closed(tab_id);
+        }
         if let (Some(agent), Some(path)) = (&agent, &path) {
             self.remote.forget_session(path, agent.as_str());
             self.stop_agent(&crate::conductor::AgentTarget::new(path, Some(tab_id)));
-            let _ = std::fs::remove_file(agent_runtime::status_path(path, Some(tab_id)));
+            agent_runtime::remove_status_file(path, Some(tab_id));
         }
         let Some(pane) = self.panes.get_mut(key) else {
             if let Some(w) = self.panes_state.worktrees.get_mut(key) {
@@ -991,9 +1024,14 @@ impl HarnessWorkspace {
             || self.start_specialists.is_some()
             || self.close_prompt.is_some()
             || self.confirm_removal.is_some()
+            || self.merge_dialog.is_some()
+            || self.agent_activity.is_some()
+            || self.factory_reader.is_some()
+            || self.archived_tasks.is_some()
             // Drawn once its loss check is in (`render_end_confirm`).
             || self.end_confirm.as_ref().is_some_and(|c| c.losses.is_some())
             || self.hook_trust.is_some()
+            || self.hooks_move.is_some()
             || self.device_shutdown_confirm.is_some()
             || self.failure_toast_showing()
             || self.zed_modal_open(cx)
@@ -1148,9 +1186,11 @@ impl HarnessWorkspace {
             }
             return;
         }
-        // The Factory view or the Workflows page covers the panes: the
-        // keyboard stays in it.
-        if self.focus_factory_view(window, cx) || self.focus_workflows_view(window, cx) {
+        // The Factory reader covers the window, and the Factory view or the
+        // Workflows page the panes: the keyboard stays in it.
+        if self.focus_factory_reader(window, cx)
+            || self.focus_hooks_move(window, cx)
+            || self.focus_factory_view(window, cx) || self.focus_workflows_view(window, cx) {
             return;
         }
         let Some(r) = self.resolve() else {
@@ -1281,18 +1321,39 @@ impl HarnessWorkspace {
                 // A live agent tab names the pane's agent; with none (it came
                 // back as a shell after a restart) keep the kind on record so
                 // the pane can still show STOPPED and be restarted.
-                let agent = pane.tabs.iter().find_map(|t| t.agent.clone()).or_else(|| {
+                // Never a helper's: it is not the pane's own agent.
+                let agent = crate::workspace::oo_hub::agent_of_record(
+                    &pane
+                        .tabs
+                        .iter()
+                        .map(|t| (t.id, t.agent.clone()))
+                        .collect::<Vec<_>>(),
+                    &self.oo_helpers,
                     self.panes_state
                         .worktrees
                         .get(key)
-                        .and_then(|w| w.agent.clone())
-                });
+                        .and_then(|w| w.agent.clone()),
+                );
+                // Helpers among this pane's agent tabs: the ones marked now,
+                // and any the record had that are still here (a helper that
+                // came back as a shell is one no longer).
+                let helpers = crate::workspace::oo_hub::pane_helpers(
+                    &pane
+                        .tabs
+                        .iter()
+                        .filter(|t| t.agent.is_some())
+                        .map(|t| t.id)
+                        .collect::<Vec<_>>(),
+                    &self.oo_helpers,
+                    self.panes_state.worktrees.get(key).map(|w| &w.helpers),
+                );
                 (
                     key.clone(),
                     WorktreePanes {
                         active,
                         tabs,
                         agent,
+                        helpers,
                     },
                 )
             })
@@ -1493,6 +1554,7 @@ impl HarnessWorkspace {
         {
             pane.remove_tab_at(ix);
         }
+        self.oo_tab_closed(tab_id);
         self.pending_agent_launches.remove(&tab_id);
         self.set_note(format!(
             "{kind_label} is not on PATH. The review was not opened in a terminal. The report is still in Review Overview."

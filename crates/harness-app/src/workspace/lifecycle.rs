@@ -75,6 +75,8 @@ pub(crate) struct EndPlan {
     pub home_worktree: Option<PathBuf>,
     pub task_slug: Option<String>,
     pub member_paths: Vec<(String, PathBuf)>,
+    /// The task is archived already: its teardown ran when it was archived.
+    pub task_archived: bool,
 }
 
 /// What ending one member would throw away.
@@ -190,7 +192,9 @@ fn run_end(plan: &EndPlan, data_dir: &Path) -> EndOutcome {
     let git = GitWorktrees::new(SystemRunner);
     let mut errors = Vec::new();
 
-    if let Some(slug) = &plan.task_slug {
+    // An archived task's teardown ran when it was archived: deleting it
+    // later doesn't run it again.
+    if let Some(slug) = plan.task_slug.as_ref().filter(|_| !plan.task_archived) {
         let task_dir = data_dir.join("tasks").join(slug);
         // Never approved (or changed since): skip the script, not the removal.
         let hooks = match TaskHooks::load_trusted(data_dir, slug) {
@@ -215,6 +219,11 @@ fn run_end(plan: &EndPlan, data_dir: &Path) -> EndOutcome {
         }
     }
     for m in &plan.members {
+        // An archived member's folder is gone, and its teardown ran when it
+        // was archived: nothing is left for the scripts to tear down.
+        if on_disk(&m.path) == OnDisk::Gone {
+            continue;
+        }
         let env = HookEnv {
             repo_root: m.repo_root.clone(),
             worktree: m.path.clone(),
@@ -254,8 +263,11 @@ fn run_end(plan: &EndPlan, data_dir: &Path) -> EndOutcome {
             errors.push(format!("{}: {e}", m.repo));
             continue;
         }
+        // A branch already gone (deleted by hand: an archived task Restore
+        // can't bring back) leaves nothing to delete.
         if plan.kind == EndKind::Delete
             && let Err(e) = git.delete_branch(&m.repo_root, &m.branch)
+            && git.local_branch_exists(&m.repo_root, &m.branch)
         {
             errors.push(format!("{}: branch {}: {e}", m.repo, m.branch));
             continue;
@@ -326,6 +338,7 @@ impl HarnessWorkspace {
                 home_worktree: task.home_path().map(Path::to_path_buf),
                 task_slug: Some(task.slug.clone()),
                 member_paths: task.member_paths(),
+                task_archived: task.archived,
             })
         } else {
             let m = member(id)?;
@@ -343,6 +356,7 @@ impl HarnessWorkspace {
                 home_worktree: None,
                 task_slug: None,
                 member_paths: Vec::new(),
+                task_archived: false,
             })
         }
     }
@@ -357,7 +371,8 @@ impl HarnessWorkspace {
         cx: &mut Context<Self>,
     ) {
         self.menu = None;
-        if self.ending.contains_key(&id) {
+        // A task being restored is not ended under it.
+        if self.ending.contains_key(&id) || self.restoring_task.as_deref() == Some(id.as_str()) {
             return;
         }
         let Some(plan) = self.end_plan(&id, kind) else {
@@ -421,6 +436,9 @@ impl HarnessWorkspace {
     pub(crate) fn start_end(&mut self, plan: EndPlan, window: &mut Window, cx: &mut Context<Self>) {
         self.end_confirm = None;
         self.ending.insert(plan.id.clone(), plan.kind);
+        // Its agents' `oo` tokens and open requests end with it: a task's,
+        // or a plain worktree's own scope.
+        self.oo_task_ended(&ended_oo_scope(&plan), cx);
 
         if let Some(tid) = &plan.task_id {
             self.shutdown_task_broker(tid);
@@ -457,8 +475,15 @@ impl HarnessWorkspace {
         }
 
         // Stay in the project you were working in rather than jumping to
-        // whichever project happens to be listed first.
-        if let Some(repo) = plan
+        // whichever project happens to be listed first. An archived task or
+        // plain worktree (deleted from Archived) was not on screen: stay
+        // where you are.
+        let archived = match plan.task_id.as_deref() {
+            Some(tid) => self.task_store.get(tid).is_some_and(|t| t.archived),
+            None => self.manager.registry.get(&plan.id).is_some_and(|e| e.archived),
+        };
+        if !archived
+            && let Some(repo) = plan
             .members
             .first()
             .and_then(|m| self.data.repos.iter().find(|r| r.repo_root == m.repo_root))
@@ -494,13 +519,25 @@ impl HarnessWorkspace {
         let mut errors = outcome.errors;
         for wid in &outcome.done {
             let r = match plan.kind {
+                // A plain worktree is stamped, so Archived lists it by when
+                // it went (a task's record carries its own stamp).
                 EndKind::Archive => self
                     .manager
                     .registry
                     .mark_archived(wid)
+                    .and_then(|()| match plan.task_id {
+                        None => self.manager.registry.set_archived_at(wid, Some(now_stamp())),
+                        Some(_) => Ok(()),
+                    })
                     .map_err(|e| e.to_string()),
                 EndKind::Delete => {
                     self.manager.registry.remove(wid);
+                    // A plain worktree's state folder (PR watch, audit,
+                    // helper requests) goes with it: one made again under
+                    // its name starts from nothing. Archive keeps it.
+                    if removes_plain_state(&plan) {
+                        self.forget_plain_worktree_state(wid, cx);
+                    }
                     Ok(())
                 }
             };
@@ -521,16 +558,18 @@ impl HarnessWorkspace {
         let all_done = outcome.done.len() == plan.members.len();
         if all_done && let Some(tid) = &plan.task_id {
             let r = match plan.kind {
-                EndKind::Archive => self
-                    .task_store
-                    .mark_archived(tid)
-                    .map_err(|e| e.to_string()),
+                // Stamped, so Archived tasks can list it by when it went.
+                EndKind::Archive => archive_task_record(&mut self.task_store, tid, now_stamp()),
                 EndKind::Delete => {
-                    self.task_store.remove(tid);
-                    Ok(())
+                    // Its PR watch state goes with it: a task recreated
+                    // under the slug starts from nothing.
+                    if let Some(task) = self.task_store.remove(tid) {
+                        self.forget_pr_watch(&task, cx);
+                    }
+                    self.task_store.save().map_err(|e| e.to_string())
                 }
             };
-            if let Err(e) = r.and_then(|_| self.task_store.save().map_err(|e| e.to_string())) {
+            if let Err(e) = r {
                 errors.push(e);
             }
             // Deleted, its runs leave the Factory board (and the sidebar's
@@ -555,6 +594,8 @@ impl HarnessWorkspace {
             )
         }, failed);
         self.refresh(window, cx);
+        // An open Archived list checks what it now holds.
+        self.check_restore_blocks(cx);
     }
 
     /// Approve hooks as they were shown (`(key, print)` each, from
@@ -576,6 +617,39 @@ impl HarnessWorkspace {
         }
         self.run_visible_setup_hooks(window, cx);
     }
+}
+
+/// Whether ending `plan` removes its plain worktree's state folder (audit,
+/// PR watch, helper requests): only a Delete of a plain worktree; an
+/// archived one keeps it for its restore, and a task's lives under
+/// `tasks/`.
+pub(crate) fn removes_plain_state(plan: &EndPlan) -> bool {
+    plan.kind == EndKind::Delete && plan.task_id.is_none()
+}
+
+/// Remove plain worktree `id`'s state folder; one already gone is fine.
+pub(crate) fn remove_worktree_state(data_dir: &Path, id: &str) -> std::io::Result<()> {
+    match std::fs::remove_dir_all(::oo_hub::worktree_state_dir(data_dir, id)) {
+        Err(e) if e.kind() != std::io::ErrorKind::NotFound => Err(e),
+        _ => Ok(()),
+    }
+}
+
+/// The `oo` scope whose tokens and requests end with `plan`: its task's
+/// id, or a plain worktree's own scope.
+pub(crate) fn ended_oo_scope(plan: &EndPlan) -> String {
+    match &plan.task_id {
+        Some(tid) => tid.clone(),
+        None => crate::workspace::plain_scope::worktree_scope_id(&plan.id),
+    }
+}
+
+/// Mark a whole task archived, recording when (`at`, in `created_at`'s
+/// format), and save the store.
+fn archive_task_record(store: &mut TaskStore, tid: &str, at: String) -> Result<(), String> {
+    store.mark_archived(tid).map_err(|e| e.to_string())?;
+    store.set_archived_at(tid, Some(at)).map_err(|e| e.to_string())?;
+    store.save().map_err(|e| e.to_string())
 }
 
 /// What is at a member's worktree path.
@@ -847,5 +921,166 @@ mod tests {
                 unpushed: 1
             }]
         );
+    }
+
+    fn record(id: &str) -> worktrees::Task {
+        worktrees::Task {
+            id: id.into(),
+            name: id.into(),
+            slug: id.into(),
+            home_repo: "app".into(),
+            members: Vec::new(),
+            agent_kind: AgentKind::default(),
+            created_at: "100".into(),
+            archived: false,
+            archived_at: None,
+        }
+    }
+
+    /// Archiving a whole task records when, in `created_at`'s format, and
+    /// keeps it on disk.
+    #[test]
+    fn archive_stamps_archived_at() {
+        let tmp = tempfile::tempdir().unwrap();
+        let path = tmp.path().join("tasks.json");
+        let mut store = TaskStore::new_at(&path);
+        store.add(record("ship-it")).unwrap();
+        archive_task_record(&mut store, "ship-it", "1764000000".into()).unwrap();
+        let t = store.get("ship-it").unwrap();
+        assert!(t.archived);
+        assert_eq!(t.archived_at.as_deref(), Some("1764000000"));
+        let saved = TaskStore::load(&path).unwrap();
+        assert_eq!(saved.get("ship-it").unwrap().archived_at.as_deref(), Some("1764000000"));
+        assert!(archive_task_record(&mut store, "gone", "1".into()).is_err());
+    }
+
+    /// A git repo at `repo` with `main` and a `feat/x` branch, and a runner
+    /// for more git in it.
+    fn repo_with_branch(repo: &Path) -> impl Fn(&[&str]) + '_ {
+        let git = move |args: &[&str]| {
+            let ok = std::process::Command::new("git")
+                .args(["-c", "user.name=t", "-c", "user.email=t@t", "-c", "commit.gpgsign=false"])
+                .args(args)
+                .current_dir(repo)
+                .output()
+                .unwrap()
+                .status
+                .success();
+            assert!(ok, "git {args:?}");
+        };
+        git(&["init", "-q", "-b", "main"]);
+        std::fs::write(repo.join("a"), "1").unwrap();
+        git(&["add", "a"]);
+        git(&["commit", "-qm", "base"]);
+        git(&["branch", "feat/x"]);
+        git
+    }
+
+    fn archived_member(repo: &Path, path: PathBuf) -> EndingMember {
+        EndingMember {
+            worktree_id: "app/x".into(),
+            repo: "app".into(),
+            repo_root: repo.to_path_buf(),
+            path,
+            branch: "feat/x".into(),
+            task_slug: "x".into(),
+            task_id: Some("x".into()),
+            fallback_ref: "main".into(),
+        }
+    }
+
+    fn delete_plan(member: EndingMember) -> EndPlan {
+        EndPlan {
+            kind: EndKind::Delete,
+            id: "x".into(),
+            task_id: Some("x".into()),
+            title: "x".into(),
+            member_paths: vec![("app".into(), member.path.clone())],
+            members: vec![member],
+            home_worktree: None,
+            task_slug: Some("x".into()),
+            task_archived: true,
+        }
+    }
+
+    /// Deleting an archived task (its folder already gone) removes its
+    /// branch and lets go of the member.
+    #[test]
+    fn deleting_an_archived_task_deletes_its_branch() {
+        let tmp = tempfile::tempdir().unwrap();
+        let repo = tmp.path().join("repo");
+        std::fs::create_dir_all(&repo).unwrap();
+        let _git = repo_with_branch(&repo);
+        let data_dir = tmp.path().join("data");
+        let plan = delete_plan(archived_member(&repo, tmp.path().join("wt-gone")));
+        let out = run_end(&plan, &data_dir);
+        assert_eq!(out.done, vec!["app/x".to_string()], "{:?}", out.errors);
+        assert!(out.errors.is_empty(), "{:?}", out.errors);
+        let git = GitWorktrees::new(SystemRunner);
+        assert!(!git.local_branch_exists(&repo, "feat/x"));
+    }
+
+    /// An archived task whose branch is gone too (the one Restore can't
+    /// bring back) still deletes: there is nothing left to remove.
+    #[test]
+    fn deleting_an_archived_task_whose_branch_is_gone_finishes() {
+        let tmp = tempfile::tempdir().unwrap();
+        let repo = tmp.path().join("repo");
+        std::fs::create_dir_all(&repo).unwrap();
+        let git = repo_with_branch(&repo);
+        git(&["branch", "-D", "feat/x"]);
+        let data_dir = tmp.path().join("data");
+        let plan = delete_plan(archived_member(&repo, tmp.path().join("wt-gone")));
+        let out = run_end(&plan, &data_dir);
+        assert_eq!(out.done, vec!["app/x".to_string()], "{:?}", out.errors);
+        assert!(out.errors.is_empty(), "{:?}", out.errors);
+    }
+    /// Archiving or deleting revokes the `oo` scope its agents hold: a
+    /// task's id, or a plain worktree's own scope.
+    #[test]
+    fn ending_revokes_the_task_or_the_plain_worktrees_scope() {
+        let tmp = tempfile::tempdir().unwrap();
+        let task = delete_plan(archived_member(tmp.path(), tmp.path().join("wt")));
+        assert_eq!(ended_oo_scope(&task), "x");
+        for kind in [EndKind::Archive, EndKind::Delete] {
+            let plain = EndPlan {
+                kind,
+                id: "app/x".into(),
+                task_id: None,
+                task_slug: None,
+                ..delete_plan(archived_member(tmp.path(), tmp.path().join("wt")))
+            };
+            assert_eq!(ended_oo_scope(&plain), "worktree:app/x");
+        }
+    }
+    /// Deleting a plain worktree removes its state folder; archiving keeps
+    /// it, and a task's delete has none.
+    #[test]
+    fn deleting_a_plain_worktree_removes_its_state_folder() {
+        let tmp = tempfile::tempdir().unwrap();
+        let base = delete_plan(archived_member(tmp.path(), tmp.path().join("wt")));
+        let plain = |kind| EndPlan {
+            kind,
+            id: "app/x".into(),
+            task_id: None,
+            task_slug: None,
+            ..base.clone()
+        };
+        assert!(removes_plain_state(&plain(EndKind::Delete)));
+        assert!(!removes_plain_state(&plain(EndKind::Archive)));
+        assert!(!removes_plain_state(&base));
+
+        let data = tmp.path().join("data");
+        let dir = ::oo_hub::worktree_state_dir(&data, "app/x");
+        std::fs::create_dir_all(dir.join("helpers")).unwrap();
+        std::fs::write(dir.join("audit.jsonl"), "{}\n").unwrap();
+        std::fs::write(dir.join("helpers").join("r.md"), "x").unwrap();
+        let other = ::oo_hub::worktree_state_dir(&data, "app/y");
+        std::fs::create_dir_all(&other).unwrap();
+        remove_worktree_state(&data, "app/x").unwrap();
+        assert!(!dir.exists());
+        assert!(other.exists(), "only its own folder goes");
+        // Already gone: fine.
+        remove_worktree_state(&data, "app/x").unwrap();
     }
 }

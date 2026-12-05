@@ -37,6 +37,10 @@ pub enum AgentKind {
     ClaudeCode,
     Kimi,
     Grok,
+    /// Meta's Muse Code (`muse`).
+    Muse,
+    /// Google's Antigravity CLI (`agy`).
+    Antigravity,
     /// An agent this build does not know about. Round-trips unchanged.
     Other(String),
 }
@@ -50,12 +54,14 @@ impl AgentKind {
             AgentKind::ClaudeCode => "claude-code",
             AgentKind::Kimi => "kimi",
             AgentKind::Grok => "grok",
+            AgentKind::Muse => "muse",
+            AgentKind::Antigravity => "antigravity",
             AgentKind::Other(s) => s,
         }
     }
 
     /// Every kind this build knows how to drive, in sidebar order.
-    pub fn known() -> [AgentKind; 6] {
+    pub fn known() -> [AgentKind; 8] {
         [
             AgentKind::Pi,
             AgentKind::OpenCode,
@@ -63,6 +69,8 @@ impl AgentKind {
             AgentKind::ClaudeCode,
             AgentKind::Kimi,
             AgentKind::Grok,
+            AgentKind::Muse,
+            AgentKind::Antigravity,
         ]
     }
 }
@@ -76,6 +84,8 @@ impl From<&str> for AgentKind {
             "claude-code" => AgentKind::ClaudeCode,
             "kimi" => AgentKind::Kimi,
             "grok" => AgentKind::Grok,
+            "muse" => AgentKind::Muse,
+            "antigravity" => AgentKind::Antigravity,
             other => AgentKind::Other(other.to_string()),
         }
     }
@@ -139,8 +149,9 @@ pub struct WorktreeEntry {
     pub avatar: Avatar,
     #[serde(default)]
     pub pr_number: Option<u64>,
-    /// ISO-8601 creation timestamp (supplied by the caller so the core stays
-    /// deterministic and testable — no clock in this crate).
+    /// Creation time in epoch seconds, as the app writes it (supplied by the
+    /// caller so the core stays deterministic and testable — no clock in
+    /// this crate).
     pub created_at: String,
     /// Archived worktrees keep their branch + session but have no live dir
     /// (§6.1). Kept in the registry as training-data provenance (§6.4).
@@ -150,10 +161,16 @@ pub struct WorktreeEntry {
     /// before this field existed load as [`AgentKind::Pi`].
     #[serde(default)]
     pub agent_kind: AgentKind,
-    /// Owning task id when this worktree is a task member. Absent on legacy
-    /// entries until migration backfills it.
+    /// Owning task id when this worktree is a task member; `None` for a
+    /// project's plain worktree (and on entries from before tasks, which
+    /// the app now lists as plain worktrees too).
     #[serde(default)]
     pub task_id: Option<String>,
+    /// When a plain worktree was archived, in `created_at`'s format, as the
+    /// app stamps it ([`Registry::set_archived_at`]); cleared on restore.
+    /// `None` for an active one and one archived before this was recorded.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub archived_at: Option<String>,
 }
 
 impl WorktreeEntry {
@@ -259,6 +276,26 @@ impl Registry {
         self.get_mut(id)
             .ok_or_else(|| RegistryError::NotFound(id.to_string()))?
             .archived = true;
+        Ok(())
+    }
+
+    /// Mark an entry active again (Restore flow); it is no longer stamped
+    /// archived.
+    pub fn mark_active(&mut self, id: &str) -> Result<(), RegistryError> {
+        let entry = self
+            .get_mut(id)
+            .ok_or_else(|| RegistryError::NotFound(id.to_string()))?;
+        entry.archived = false;
+        entry.archived_at = None;
+        Ok(())
+    }
+
+    /// Record when an entry was archived (`None`: clear it). The caller
+    /// supplies the time: this crate keeps no clock.
+    pub fn set_archived_at(&mut self, id: &str, at: Option<String>) -> Result<(), RegistryError> {
+        self.get_mut(id)
+            .ok_or_else(|| RegistryError::NotFound(id.to_string()))?
+            .archived_at = at;
         Ok(())
     }
 

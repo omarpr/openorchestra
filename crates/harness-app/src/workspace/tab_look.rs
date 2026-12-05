@@ -84,6 +84,8 @@ pub(crate) fn agent_short_name(kind: &AgentKind) -> String {
         AgentKind::Kimi => "Kimi".to_string(),
         AgentKind::OpenCode => "OpenCode".to_string(),
         AgentKind::Grok => "Grok".to_string(),
+        AgentKind::Muse => "Muse".to_string(),
+        AgentKind::Antigravity => "Antigravity".to_string(),
         AgentKind::Other(s) => s.clone(),
     }
 }
@@ -296,7 +298,9 @@ mod tests {
                 MenuEntry::Separator("Agents"),
                 MenuEntry::Agent(AgentKind::ClaudeCode),
                 MenuEntry::Agent(AgentKind::Codex),
+                MenuEntry::Agent(AgentKind::Antigravity),
                 MenuEntry::Agent(AgentKind::Grok),
+                MenuEntry::Agent(AgentKind::Muse),
                 MenuEntry::PiChat,
             ]
         );

@@ -1,0 +1,9 @@
+{
+  "number": 12,
+  "title": "Sidebar flickers on resize",
+  "body": "Resize the window quickly.\n\n- [ ] no flicker",
+  "url": "https://github.com/example/openorchestra/issues/12",
+  "labels": [{"name": "bug", "color": "d73a4a"}],
+  "state": "OPEN",
+  "assignees": [{"login": "omarpr"}]
+}

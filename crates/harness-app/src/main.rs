@@ -39,6 +39,7 @@ mod login_env;
 mod markdown_preview;
 mod markdown_preview_button;
 mod notifier;
+mod oo_skill;
 mod panes_state;
 mod platform;
 mod ports;

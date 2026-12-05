@@ -14,7 +14,9 @@ use std::path::{Path, PathBuf};
 use crate::runner::{CommandOutput, CommandRunner};
 
 /// Global options for background, read-only git queries (see `git_ro`).
-const READ_ONLY_HARDENING: &[&str] = &[
+/// Public because other crates' read-only git calls on a checkout run the
+/// same way: a repo's own config must not get to run its fsmonitor or hooks.
+pub const READ_ONLY_HARDENING: &[&str] = &[
     "--no-optional-locks",
     "-c",
     "core.fsmonitor=false",
@@ -281,6 +283,80 @@ impl<R: CommandRunner> GitWorktrees<R> {
             args.push(base);
         }
         self.git_ok(repo_root, &args).map(|_| ())
+    }
+
+    /// `git worktree add -- <path> <branch>`: check an existing local branch
+    /// out at `path` (the Restore flow). Never creates or resets the branch.
+    pub fn add_existing_worktree(
+        &self,
+        repo_root: &Path,
+        path: &Path,
+        branch: &str,
+    ) -> Result<(), GitError> {
+        let path_str = path.to_string_lossy();
+        self.git_ok(repo_root, &["worktree", "add", "--", &path_str, branch])
+            .map(|_| ())
+    }
+
+    /// `git fetch origin -- +refs/heads/<branch>:refs/remotes/origin/<branch>`
+    /// then `git worktree add --no-track -b <branch> -- <path>
+    /// refs/remotes/origin/<branch>`: re-create a branch that only exists on
+    /// origin (the Restore flow). The explicit destination updates the
+    /// remote-tracking ref even when `remote.origin.fetch` doesn't cover the
+    /// branch (a single-branch clone), so the worktree never starts from a
+    /// stale `origin/<branch>`.
+    pub fn add_worktree_from_remote(
+        &self,
+        repo_root: &Path,
+        path: &Path,
+        branch: &str,
+    ) -> Result<(), GitError> {
+        let path_str = path.to_string_lossy();
+        let remote_ref = format!("refs/remotes/origin/{branch}");
+        let refspec = format!("+refs/heads/{branch}:{remote_ref}");
+        self.git_ok(repo_root, &["fetch", "origin", "--", &refspec])?;
+        self.git_ok(
+            repo_root,
+            &[
+                "worktree",
+                "add",
+                "--no-track",
+                "-b",
+                branch,
+                "--",
+                &path_str,
+                &remote_ref,
+            ],
+        )
+        .map(|_| ())
+    }
+
+    /// Whether origin has `branch`: `Ok(false)` when origin is absent or
+    /// answers that no such branch exists, `Err` when it could not be asked
+    /// (offline, auth, locked repo) so callers never mistake that for "gone".
+    pub fn remote_has_branch(&self, repo_root: &Path, branch: &str) -> Result<bool, GitError> {
+        if self
+            .git_ro(repo_root, &["config", "--get", "remote.origin.url"])
+            .is_err()
+        {
+            return Ok(false);
+        }
+        match self.git_ro(
+            repo_root,
+            &["ls-remote", "--exit-code", "--heads", "origin", "--", branch],
+        ) {
+            Ok(_) => Ok(true),
+            // `--exit-code`: 2 means "reachable, no matching ref".
+            Err(GitError::Failed { code: Some(2), .. }) => Ok(false),
+            Err(e) => Err(e),
+        }
+    }
+
+    /// Whether `refs/heads/<branch>` exists in this repo.
+    pub fn local_branch_exists(&self, repo_root: &Path, branch: &str) -> bool {
+        let full = format!("refs/heads/{branch}");
+        self.git_ro(repo_root, &["rev-parse", "--verify", "--quiet", &full])
+            .is_ok()
     }
 
     /// `git worktree remove --force <path>` — removes the worktree dir, leaving

@@ -5,6 +5,8 @@ describe("agents", () => {
   it("names agent kinds, and nothing for a shell", () => {
     expect(agentName("claude-code")).toBe("Claude Code");
     expect(agentName("grok")).toBe("Grok");
+    expect(agentName("muse")).toBe("Muse Code");
+    expect(agentName("antigravity")).toBe("Google Antigravity");
     expect(agentName("weird")).toBe("weird");
     expect(agentName(null)).toBe("");
   });

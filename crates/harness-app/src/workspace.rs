@@ -26,9 +26,9 @@ use editor::Editor;
 use agent_runtime::{AgentKind, AgentSignal, AgentState, Bus, StatusFileSource, WaitFidelity};
 use forge::{BranchStatus, CheckStatus, ForgeUpdate, GhCli, Poller, PollerConfig};
 use worktrees::{
-    Change, CreateTaskMember, CreateTaskRequest, GitWorktrees, HookEnv, HookLayer, HookScriptPhase,
-    HooksConfig, Manager, Registry, SystemRunner, TaskHooks, TaskStore, clear_local_hooks,
-    create_task, ensure_hook_script, local_hooks_base, migrate_worktrees_to_tasks, task_name_slug,
+    Change, CreateTaskMember, CreateTaskRequest, GitWorktrees, HookEnv, HookScriptPhase,
+    HooksConfig, Manager, Registry, SystemRunner, TaskHooks, TaskStore, clear_hooks,
+    create_task, ensure_hook_script, local_hooks_base, task_name_slug,
     visible_setup_shell_line, write_task_agent_context, write_task_brief,
     write_visible_setup_runner,
 };
@@ -463,6 +463,10 @@ struct NewTaskDialog {
     focus: ui::ModalFocus,
     name: Entity<Editor>,
     name_required: bool,
+    /// Why the typed name was refused (a worktree of the project already has
+    /// it), shown under the Name field of the still-open form; cleared as
+    /// the name is edited.
+    name_refusal: Option<String>,
     /// Multi-line initial prompt injected into agent context on launch.
     brief: Entity<Editor>,
     branch: Entity<Editor>,
@@ -472,9 +476,9 @@ struct NewTaskDialog {
     /// Refreshes the form's accessible values and auto-branch placeholder.
     _field_subs: [gpui::Subscription; 3],
     /// `Some(repo)` when opened from a PROJECTS row's `+`: the dialog is a
-    /// "New worktree" form for that one project — no member picker, no Home,
-    /// worktree wording. Under the hood it is still a one-member task, so the
-    /// agent, branch and setup hooks behave exactly as for any task.
+    /// "New worktree" form for that one project — name and branch only (no
+    /// member picker, brief, ticket or factory run), worktree wording. It
+    /// makes a plain worktree with no task, listed under the project.
     worktree_for: Option<String>,
     /// "Run as factory" is ticked: the new task starts a factory run on its
     /// brief. Only acted on while the dialog offers it (one project, a
@@ -550,8 +554,6 @@ struct StartSpecialistsDialog {
 
 /// Live A2A broker for one openOrchestra task (multi-member only).
 struct TaskBrokerInfo {
-    base_url: String,
-    api_key: String,
     handle: a2a_broker::BrokerHandle,
 }
 
@@ -621,8 +623,46 @@ impl DiffBase {
 pub(crate) struct CardMenu {
     id: Option<String>,
     pr: Option<(u64, String)>,
+    /// What **Merge pull request** acts on: set only on a task's row, a
+    /// task member's row, or a project's plain worktree's row whose PR is
+    /// open or draft.
+    merge: Option<MergeTarget>,
     x: Pixels,
     y: Pixels,
+}
+
+/// The task member (or plain worktree: `task_id` is its scope) a row
+/// menu's **Merge pull request** would merge.
+#[derive(Clone, Debug, PartialEq)]
+pub(crate) struct MergeTarget {
+    task_id: String,
+    worktree_id: String,
+    number: u64,
+    url: String,
+    draft: bool,
+}
+
+/// The open "merge this pull request?" dialog.
+pub(crate) struct MergeDialog {
+    task_id: String,
+    worktree_id: String,
+    /// The member's repo root, where `gh` runs.
+    repo_dir: PathBuf,
+    number: u64,
+    url: String,
+    draft: bool,
+    /// The watcher's pending news says the PR conflicts with its base.
+    conflicting: bool,
+    /// The repository's allowed merge methods, once `gh` answered (or why
+    /// it could not).
+    methods: Option<Result<forge::MergeMethods, String>>,
+    chosen: Option<forge::MergeMethod>,
+    /// `gh`'s error from the last merge, shown as is.
+    error: Option<String>,
+    /// What the merge `gh` accepted turned out to be. Whether one is
+    /// running is `HarnessWorkspace::merging_prs`, which outlives the
+    /// dialog.
+    done: Option<forge::MergeOutcome>,
 }
 
 /// A pending "you tried to edit a diff line — where should it open?" question.
@@ -816,9 +856,27 @@ pub struct HarnessWorkspace {
     /// field would have cost the accordion its multi-expand; keeping both means
     /// neither layout has to be reconciled when the other is in use.
     diff_focus: Option<String>,
-    /// Active project-hooks editor context (repo name, layer, phase). Drives
-    /// the Repo/Local · Setup/Teardown chrome above the hosted editor.
-    hooks_edit: Option<(String, HookLayer, HookScriptPhase)>,
+    /// Active project-hooks editor context. Drives the Setup/Teardown chrome
+    /// above the hosted editor, or the move bar for a project whose scripts
+    /// are still in its folder.
+    hooks_edit: Option<ui::hooks_move::HooksEdit>,
+    /// Projects (by name) whose setup scripts are still in their folder and
+    /// in use ([`worktrees::legacy_repo_hooks`]), as the last background
+    /// check found. Drives the sidebar notice.
+    legacy_hooks: Vec<String>,
+    /// Numbers each legacy-scripts check, so an older one's answer is dropped.
+    legacy_hooks_check: u64,
+    /// **Not now** on the sidebar's move-scripts notice: hidden until the
+    /// next launch.
+    legacy_notice_hidden: bool,
+    /// The Move setup scripts dialog, when open (`ui/hooks_move.rs`).
+    hooks_move: Option<ui::hooks_move::HooksMoveDialog>,
+    /// Projects (by name) whose scripts are being moved off-thread, from
+    /// the dialog or the editor's bar, so neither starts a second move.
+    hooks_moving: std::collections::HashSet<String>,
+    /// Custom agents whose Status/Hooks options are unfolded in Settings →
+    /// Agents, by agent key. In memory only: closed on every launch.
+    agent_signal_open: std::collections::HashSet<String>,
     /// Selected diff rows: which file, and an inclusive row range within that
     /// file's body. Scoped per file because indices restart in each body.
     diff_selection: Option<(String, usize, usize)>,
@@ -953,12 +1011,37 @@ pub struct HarnessWorkspace {
     start_specialists: Option<StartSpecialistsDialog>,
     /// Localhost A2A brokers keyed by openOrchestra task id.
     task_brokers: HashMap<String, TaskBrokerInfo>,
-    /// Coalesced wake-ups when any task broker's A2A task state changes.
-    a2a_change_tx: crossbeam_channel::Sender<()>,
+    /// The `oo` hub's token check, shared with every broker (which
+    /// authenticates agents by their `oo` token); empty until the hub runs.
+    oo_token_slot: a2a::OoTokenSlot,
     /// Inbox deliveries for tmux inject into specialist agents.
     a2a_inbox_tx: crossbeam_channel::Sender<a2a_broker::InboxDelivery>,
     /// Queued inbox messages awaiting a live Agent session (keyed by pane key).
     a2a_pending_inject: HashMap<String, Vec<a2a_broker::InboxMessage>>,
+    /// The `oo` hub this app hosts and its host (`oo_hub.rs`), once started.
+    oo: Option<oo_hub::OoRuntime>,
+    /// Helper spawns waiting for the user's answer, oldest first: the
+    /// approval cards (`ui/spawn_card.rs`).
+    oo_spawn_requests: Vec<::oo_hub::SpawnRequest>,
+    /// The approval card open under its chip: `(task_id, worktree_id)` of
+    /// the member row it sits on.
+    oo_spawn_card: Option<(String, String)>,
+    /// Spawn requests whose answer is on its way to the hub.
+    oo_spawn_answering: std::collections::HashSet<String>,
+    /// `oo` helper agent tabs, by app tab id (global): the source of
+    /// [`Self::oo_hub_tab_id`] for them, saved with their pane's tabs.
+    oo_helpers: HashMap<u64, crate::panes_state::HelperMark>,
+    /// The Agent activity dialog, when open (`ui/agent_activity.rs`).
+    agent_activity: Option<ui::agent_activity::AgentActivity>,
+    /// The Factory reader, when open: a stage's text at full height
+    /// (`ui/factory_reader.rs`).
+    factory_reader: Option<ui::factory_reader::FactoryReader>,
+    /// Numbers each Agent activity open, so a read from an earlier open of
+    /// the same task never fills a later one.
+    agent_activity_opens: u64,
+    /// Numbers each Archived list restore check, across opens of the list,
+    /// so a check from an earlier open never fills a later one.
+    archived_restore_checks: u64,
     /// Tasks whose brief has not yet started their main agent
     /// ([`state::brief_goes_to`]). Set when New Task creates one with a
     /// brief and no factory run; the first agent launched there takes it as
@@ -1010,6 +1093,14 @@ pub struct HarnessWorkspace {
     ending: HashMap<String, lifecycle::EndKind>,
     /// An archive/delete waiting on its loss check or the user's answer.
     end_confirm: Option<lifecycle::EndConfirm>,
+    /// The merge-pull-request dialog, opened from a task row's menu.
+    merge_dialog: Option<MergeDialog>,
+    /// The Archived list (tasks and plain worktrees), opened from the sidebar.
+    archived_tasks: Option<ui::archived_tasks::ArchivedTasksDialog>,
+    /// The archived task (its id) or plain worktree (its registry id) whose
+    /// restore is running off-thread. Kept here, not on the list, so
+    /// closing and reopening it can't start a second.
+    restoring_task: Option<String>,
     /// Setup paused until the user approves these repos' committed hooks.
     hook_trust: Option<HookTrustPrompt>,
     /// The latest status message ("archived ‘x’", "push failed: …"), shown
@@ -1024,6 +1115,20 @@ pub struct HarnessWorkspace {
     /// oo-remote: marks cache, phone server lifecycle, keep-awake.
     remote: remote::RemoteRuntime,
     _poller: Option<Poller>,
+    /// Watches the PRs of task members for reviews, failed CI and conflicts.
+    pr_watcher: Option<forge::PrWatcher>,
+    /// What the watcher remembers, by task slug then member worktree id. A
+    /// slug is present once its file on disk was read.
+    pr_watch: HashMap<String, HashMap<String, pr_watch::MemberWatch>>,
+    /// The PR news card open in the sidebar, under its chip: `(task id,
+    /// member worktree id)`.
+    pr_news_card: Option<(String, String)>,
+    /// Members (`task id/worktree id`) whose news Send is handing to their
+    /// agent: the button waits, so a second press cannot type it twice.
+    pr_news_sending: std::collections::HashSet<String>,
+    /// The URLs of the PRs a merge is running for, so a reopened dialog
+    /// cannot start a second one.
+    merging_prs: std::collections::HashSet<String>,
     /// One watcher for every StatusFile-signalled worktree (pi, Claude Code).
     status_source: Option<StatusFileSource>,
     /// Watches the selected root's files so the diff panel keeps up with an
@@ -1211,6 +1316,7 @@ pub struct HarnessWorkspace {
     factory: factory::FactoryState,
     /// The Linear sign-in and New Task's ticket picker.
     linear: linear::LinearState,
+    github: github_issues::GithubState,
 }
 
 /// Hooks that need approval before setup runs: a repo's committed ones or
@@ -1240,6 +1346,9 @@ pub(crate) enum Removal {
     Project(String),
     /// An entry in the archived list, by root.
     Archived(PathBuf),
+    /// A project's setup and teardown scripts (hooks editor's **Clear**),
+    /// by project name.
+    HookScripts(String),
 }
 
 /// How many samples the sidebar sparkline retains (≈2 min at the 2 s cadence).
@@ -1272,12 +1381,16 @@ mod factory_trust;
 mod factory_screen;
 mod factory_link;
 mod linear;
+mod github_issues;
 mod workflow_chat;
 mod workflow_edit;
 mod workflow_store;
 mod workflows_watch;
 mod agent_restart;
 mod coordinator;
+mod pr_watch;
+mod oo_hub;
+pub(crate) mod plain_scope;
 pub(crate) mod lifecycle;
 pub(crate) mod remote;
 mod state;

@@ -6,6 +6,7 @@ use super::*;
 mod alerts;
 mod git_status;
 mod hosted;
+mod pr_news;
 mod review;
 mod tabs;
 pub(crate) use alerts::*;
@@ -168,11 +169,16 @@ impl HarnessWorkspace {
     ///
     /// This is the same context hook scripts get, handed to the tmux session so
     /// the pane's shell inherits it instead of having `export` lines typed into
-    /// it after setup runs. Empty for a target with no task: the vars describe a
-    /// task's worktree layout and mean nothing on a bare `main` checkout.
+    /// it after setup runs. A project's plain worktree gets what its setup
+    /// scripts get ([`plain_pane_env`]); a bare `main` checkout nothing. An
+    /// agent tab's `oo` identity is not in here: it is minted per agent tab
+    /// ([`Self::oo_launch_env`]).
     pub(crate) fn pane_env(&self, r: &Resolved) -> Vec<(String, String)> {
         let Some(task_id) = &r.task_id else {
-            return Vec::new();
+            return self
+                .plain_worktree(&r.key)
+                .map(plain_pane_env)
+                .unwrap_or_default();
         };
         let Some(task) = self.task_store.get(task_id) else {
             return Vec::new();
@@ -196,14 +202,6 @@ impl HarnessWorkspace {
                 pairs.push((
                     agent_runtime::HARNESS_TASK_CONTEXT.to_string(),
                     path.to_string_lossy().into_owned(),
-                ));
-            }
-            if let Some(info) = self.task_brokers.get(task_id) {
-                pairs.push(("HARNESS_A2A_URL".into(), info.base_url.clone()));
-                pairs.push(("HARNESS_A2A_KEY".into(), info.api_key.clone()));
-                pairs.push((
-                    "HARNESS_A2A_TENANT".into(),
-                    a2a_broker::COORDINATOR_TENANT.to_string(),
                 ));
             }
             return pairs;
@@ -235,12 +233,6 @@ impl HarnessWorkspace {
                 path.to_string_lossy().into_owned(),
             ));
         }
-        // A2A broker endpoint for multi-member orchestration (when running).
-        if let Some(info) = self.task_brokers.get(task_id) {
-            pairs.push(("HARNESS_A2A_URL".into(), info.base_url.clone()));
-            pairs.push(("HARNESS_A2A_KEY".into(), info.api_key.clone()));
-            pairs.push(("HARNESS_A2A_TENANT".into(), member.worktree_id.clone()));
-        }
         pairs
     }
 
@@ -264,10 +256,9 @@ impl HarnessWorkspace {
         cx: &mut Context<Self>,
     ) -> bool {
         // Every path that can spawn a task pane (select, startup restore,
-        // notification click) goes through here, so start the broker first:
-        // a coordinator spawned before it would bake a tmux env with no
-        // HARNESS_A2A_* and nothing would put them back. Idempotent, and a
-        // no-op for single-member tasks.
+        // notification click) goes through here, so the task's broker is up
+        // before its agents are. Idempotent, and a no-op for single-member
+        // tasks.
         if let Some(tid) = &r.task_id {
             self.ensure_task_broker(tid);
         }
@@ -436,6 +427,9 @@ impl HarnessWorkspace {
             tasks_root: self.data_dir.join("tasks"),
             override_cmd,
             continue_next_agent: self.continue_next_agent,
+            session: self
+                .has_tmux
+                .then(|| crate::tmux::session_name(&r.key, tab_id)),
         }
     }
 }
@@ -476,6 +470,10 @@ pub(crate) enum FirstTurn {
     /// only project's agent) so it starts working on it. Only for an agent
     /// that [`takes_first_prompt`].
     Brief(String),
+    /// An `oo` helper agent the user allowed: its opening prompt, on the
+    /// command line when the launch can take it, else typed in once the
+    /// agent is up (see [`super::oo_hub::HelperLaunch`]).
+    Helper(super::oo_hub::HelperLaunch),
 }
 
 /// Whether `kind`'s CLI takes a first prompt as `-- <prompt>`. OpenCode's
@@ -647,7 +645,20 @@ impl FirstTurn {
                 command.args.extend(["--".to_string(), prompt]);
             }
             FirstTurn::Brief(brief) => command.args.extend(["--".to_string(), brief]),
+            // Typed in once the agent is up when it can't ride the launch.
+            FirstTurn::Helper(helper) => {
+                if helper.inline {
+                    command.args.extend(["--".to_string(), helper.prompt]);
+                }
+            }
         }
+    }
+
+    /// The user's own launch command (Settings → Agents) still runs: a
+    /// helper whose prompt is typed in rather than passed on the command
+    /// line launches exactly as the user configured the agent.
+    fn keeps_command_override(&self) -> bool {
+        matches!(self, FirstTurn::Helper(helper) if !helper.inline)
     }
 }
 
@@ -661,6 +672,9 @@ pub(crate) struct AgentLaunchPrep {
     tasks_root: PathBuf,
     override_cmd: Option<String>,
     continue_next_agent: bool,
+    /// The tab's tmux session, when it has one: an agent whose hooks don't
+    /// inherit the pane's env (Muse) is told it on its command line.
+    session: Option<String>,
 }
 
 impl AgentLaunchPrep {
@@ -724,13 +738,17 @@ impl AgentLaunchPrep {
             crate::platform::refresh_path();
             runtime_cmd = self.runtime.command(&self.path);
         }
-        let tab_env = [
+        let mut tab_env = vec![
             ("HARNESS_AGENT_TAB_ID".to_string(), self.tab_id.to_string()),
             (
                 "HARNESS_AGENT_WORKTREE".to_string(),
                 self.path.to_string_lossy().into_owned(),
             ),
         ];
+        // The same value the terminal gives the tmux session.
+        if let Some(session) = &self.session {
+            tab_env.push(("HARNESS_REMOTE_SESSION".to_string(), session.clone()));
+        }
         if let Some(cmd) = runtime_cmd.as_mut() {
             cmd.env.extend(tab_env.clone());
         }
@@ -769,19 +787,32 @@ impl AgentLaunchPrep {
         let runtime_env = runtime_cmd
             .as_ref()
             .map(|c| c.env.clone())
-            .unwrap_or_else(|| Vec::from(tab_env));
-
-        let context_path = self.task.as_ref().and_then(|task| {
-            worktrees::ensure_task_agent_context(task, &self.tasks_root)
-                .ok()
-                .flatten()
-        });
+            .unwrap_or(tab_env);
 
         // Review follow-ups use the same installed CLI and model as the
         // report, and any first turn needs the structured command to carry
         // it. Free-form interactive overrides may select another model or
         // consume the initial prompt themselves.
-        if let Some(cmd) = self.override_cmd.filter(|_| first.is_none()) {
+        let override_cmd = self
+            .override_cmd
+            .filter(|_| first.as_ref().is_none_or(FirstTurn::keeps_command_override));
+
+        // A task with several repos or a brief gives every agent its
+        // context file. In a plain single-repo task the file (then only
+        // about `oo`) goes just to agents that take it as a system prompt
+        // and that `oo` covers (not a factory stage or a review chat), and
+        // never through a command override, which could only pass it as a
+        // first message.
+        let oo_only = override_cmd.is_none()
+            && agent_runtime::takes_system_prompt(&self.kind)
+            && !super::oo_hub::first_turn_excludes_oo(first.as_ref());
+        let context_path = self.task.as_ref().and_then(|task| {
+            worktrees::ensure_task_agent_context_for(task, &self.tasks_root, oo_only)
+                .ok()
+                .flatten()
+        });
+
+        if let Some(cmd) = override_cmd {
             // Login + interactive: an override is a line the user typed, so it
             // has to resolve the way it would in their terminal — including
             // aliases and shell functions, which only exist once `.zshrc` runs.
@@ -883,6 +914,57 @@ pub(crate) struct ResolvedLaunch {
     pub(crate) kind_label: String,
 }
 
+/// `HARNESS_*` for a project's plain worktree `entry`: the context its
+/// setup scripts get (no task id, no home), for every tab of its pane.
+/// Never its `oo` identity: that is minted per agent tab, at launch
+/// ([`HarnessWorkspace::oo_launch_env`]), so a shell gets none.
+pub(crate) fn plain_pane_env(entry: &worktrees::WorktreeEntry) -> Vec<(String, String)> {
+    worktrees::HookEnv {
+        repo_root: entry.repo_root.clone(),
+        worktree: entry.path.clone(),
+        branch: entry.branch.clone(),
+        task_slug: entry.task_slug.clone(),
+        task_id: None,
+        home_worktree: None,
+    }
+    .to_map()
+    .into_iter()
+    .collect()
+}
+
+#[cfg(test)]
+mod plain_pane_env_tests {
+    use super::plain_pane_env;
+    use std::path::PathBuf;
+
+    #[test]
+    fn a_plain_worktree_pane_gets_its_context_but_no_oo_identity() {
+        let entry = worktrees::WorktreeEntry {
+            id: "app/x".into(),
+            repo: "app".into(),
+            repo_root: PathBuf::from("/r/app"),
+            branch: "feat/x".into(),
+            task_slug: "x".into(),
+            name: "X".into(),
+            path: PathBuf::from("/wt/app/x"),
+            session_file: None,
+            avatar: worktrees::Avatar::from_slug("x"),
+            pr_number: None,
+            created_at: "1".into(),
+            archived: false,
+            agent_kind: Default::default(),
+            task_id: None,
+            archived_at: None,
+        };
+        let env: std::collections::HashMap<_, _> = plain_pane_env(&entry).into_iter().collect();
+        assert_eq!(env["HARNESS_WORKTREE"], "/wt/app/x");
+        assert_eq!(env["HARNESS_REPO_ROOT"], "/r/app");
+        assert_eq!(env["HARNESS_BRANCH"], "feat/x");
+        assert!(!env.contains_key("HARNESS_TASK_ID"));
+        assert!(env.keys().all(|k| !k.starts_with("HARNESS_OO")), "{env:?}");
+    }
+}
+
 #[cfg(test)]
 mod main_resolve_tests {
     use super::{diff_base_ref, main_resolved};
@@ -956,6 +1038,7 @@ mod launch_prep_tests {
             tasks_root: PathBuf::from("/tmp"),
             override_cmd: None,
             continue_next_agent: false,
+            session: None,
         }
     }
 
@@ -1015,6 +1098,7 @@ mod launch_prep_tests {
             tasks_root: PathBuf::from("/tmp"),
             override_cmd: None,
             continue_next_agent: true,
+            session: None,
         }
     }
 
@@ -1037,7 +1121,24 @@ mod launch_prep_tests {
             tasks_root: PathBuf::from("/tmp"),
             override_cmd: None,
             continue_next_agent: false,
+            session: None,
         }
+    }
+
+    // Muse runs its hooks with a cleared environment, so its adapter puts
+    // the tmux session on the hook's command line: the launch env carries it.
+    #[test]
+    fn a_tmux_tab_hands_its_session_to_the_launch() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut prep = claude_in(dir.path());
+        prep.session = Some("harness_wt_6".into());
+        let cmd = prep.resolve(None).command.expect("installed");
+        assert!(cmd
+            .env
+            .iter()
+            .any(|(k, v)| k == "HARNESS_REMOTE_SESSION" && v == "harness_wt_6"));
+        let cmd = claude_in(dir.path()).resolve(None).command.expect("installed");
+        assert!(!cmd.env.iter().any(|(k, _)| k == "HARNESS_REMOTE_SESSION"));
     }
 
     fn unattended_turn(flags: &[&str], home: &Path) -> FirstTurn {
@@ -1424,6 +1525,7 @@ mod launch_prep_tests {
         let image = copy.to_string_lossy().into_owned();
         assert_ne!(saved[0], copy);
         let task = worktrees::Task {
+            archived_at: None,
             id: "t".into(),
             name: "t".into(),
             slug: "t".into(),
@@ -1442,6 +1544,7 @@ mod launch_prep_tests {
             tasks_root: tasks_root.path().to_path_buf(),
             override_cmd: None,
             continue_next_agent,
+            session: None,
         };
         let staged = prep(false)
             .resolve(Some(stage_turn(&["-c", "model=\"m\""])))
@@ -1497,6 +1600,59 @@ mod launch_prep_tests {
     }
 
     #[test]
+    fn a_helper_launches_as_configured_with_its_prompt() {
+        let helper = |inline: bool| {
+            FirstTurn::Helper(super::super::oo_hub::HelperLaunch {
+                prompt: "You are a helper agent for api.".into(),
+                inline,
+                mark: crate::panes_state::HelperMark {
+                    hub_tab: "oo-helper-1".into(),
+                    label: "claude helper".into(),
+                    helper_of: ("t".into(), "3".into()),
+                    of_name: "api".into(),
+                    prompt_file: None,
+                },
+                env: Vec::new(),
+            })
+        };
+        // On the command line: the default launch plus `-- <prompt>`, and
+        // never a continued conversation.
+        let command = continuing_claude()
+            .resolve(Some(helper(true)))
+            .command
+            .expect("installed");
+        assert!(
+            command
+                .args
+                .ends_with(&["--".into(), "You are a helper agent for api.".into()]),
+            "{:?}",
+            command.args
+        );
+        assert!(!command.args.iter().any(|a| a == "--continue"), "{:?}", command.args);
+        // Typed in later (an agent with no first-prompt syntax): not on
+        // the command line.
+        let command = continuing_claude()
+            .resolve(Some(helper(false)))
+            .command
+            .expect("installed");
+        assert!(!command.args.iter().any(|a| a.contains("helper agent")), "{:?}", command.args);
+        // Typed in later: the user's own command runs as they set it, with
+        // no prompt and nothing added.
+        let configured = AgentLaunchPrep {
+            override_cmd: Some("my-claude --fast".into()),
+            ..continuing_claude()
+        };
+        let command = configured
+            .resolve(Some(helper(false)))
+            .command
+            .expect("override");
+        let line = command.args.join(" ");
+        assert!(line.contains("my-claude --fast"), "{line}");
+        assert!(!line.contains("helper agent"), "{line}");
+        assert!(!line.contains("--continue"), "{line}");
+    }
+
+    #[test]
     fn a_long_brief_is_pointed_to_not_pasted() {
         let path = Path::new("/tasks/t/brief.md");
         let short = "Fix the login.\nKeep 'remember me'.";
@@ -1523,6 +1679,8 @@ mod launch_prep_tests {
             AgentKind::OpenCode,
             AgentKind::Kimi,
             AgentKind::Grok,
+            AgentKind::Muse,
+            AgentKind::Antigravity,
             AgentKind::Other("cursor".into()),
         ] {
             assert!(!takes_first_prompt(&kind), "{kind}");
@@ -1540,6 +1698,7 @@ mod launch_prep_tests {
 
     fn task_of(members: Vec<worktrees::TaskMember>) -> worktrees::Task {
         worktrees::Task {
+            archived_at: None,
             id: "t".into(),
             name: "t".into(),
             slug: "t".into(),

@@ -437,6 +437,8 @@ pub(crate) struct LinearState {
     /// The picker's last results, and why there are none.
     pub(crate) results: Vec<Ticket>,
     pub(crate) note: Option<String>,
+    /// `note` only says the search found nothing: GitHub's rows make it moot.
+    pub(crate) none_found: bool,
     /// Label colors (`0xRRGGBB` by name), read with the first search of a
     /// sign-in; a label missing here is drawn without its color.
     pub(crate) label_colors: std::collections::HashMap<String, u32>,
@@ -447,7 +449,8 @@ pub(crate) struct LinearState {
     /// Assignee photos by Linear user id: `None` once looked up without one,
     /// so the initials stay.
     pub(crate) avatars: std::collections::HashMap<String, Option<Arc<gpui::Image>>>,
-    /// The result ↑/↓ moves to and Enter picks.
+    /// The row ↑/↓ moves to and Enter picks, counting these results and
+    /// then GitHub's ([`row_at`]).
     pub(crate) highlight: usize,
     /// The result list's scroll, kept so ↑/↓ can bring a row into view.
     pub(crate) list_scroll: gpui::ScrollHandle,
@@ -459,6 +462,15 @@ pub(crate) struct LinearState {
     pending: Vec<(String, linear::Event)>,
     /// The current sign-in ([`SignInEpoch`]).
     epoch: SignInEpoch,
+}
+
+impl LinearState {
+    /// A GitHub issue was picked: drop the search or pick in flight, so its
+    /// late answer can't replace that pick, and stop its spinner.
+    pub(crate) fn cancel(&mut self) {
+        self.seq += 1;
+        self.loading = false;
+    }
 }
 
 /// Mark `event` posted in `posted`: `true` the first time, so it is posted;
@@ -558,6 +570,47 @@ pub(crate) fn picker_results(query: &str, found: Vec<Ticket>) -> Vec<Ticket> {
     }
 }
 
+/// One of the picker's rows: Linear's results are listed first, then
+/// GitHub's.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Row {
+    Linear(usize),
+    GitHub(usize),
+}
+
+/// The row at index `i` of the picker, with `linear_len` Linear results above
+/// GitHub's.
+pub(crate) fn row_at(linear_len: usize, i: usize) -> Row {
+    if i < linear_len {
+        Row::Linear(i)
+    } else {
+        Row::GitHub(i - linear_len)
+    }
+}
+
+/// What Enter in the ticket box does.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum TicketEnter {
+    /// A search or pick is under way: nothing, not even the form's submit.
+    Wait,
+    Pick(Row),
+    /// No row there: Enter does what it does elsewhere in the dialog.
+    Pass,
+}
+
+/// Enter in the ticket box, with `linear_len` and `github_len` rows listed
+/// and `highlight` on one. While `loading` the rows may be the previous
+/// query's (a search answers after its debounce), so none is picked.
+pub(crate) fn ticket_enter(loading: bool, linear_len: usize, github_len: usize, highlight: usize) -> TicketEnter {
+    if loading {
+        return TicketEnter::Wait;
+    }
+    match row_at(linear_len, highlight) {
+        Row::GitHub(i) if i >= github_len => TicketEnter::Pass,
+        row => TicketEnter::Pick(row),
+    }
+}
+
 /// The highlight after ↑ (`down` false) or ↓ among `len` results: it stops
 /// at either end.
 pub(crate) fn step_highlight(current: usize, len: usize, down: bool) -> usize {
@@ -651,13 +704,27 @@ impl super::HarnessWorkspace {
         if self.linear.signed_in != Some(true) {
             return;
         }
-        let Some(dialog) = self.new_task.as_ref() else {
+        let Some(dialog) = self
+            .new_task
+            .as_ref()
+            .filter(|d| super::github_issues::tickets_searched(d.worktree_for.as_deref()))
+        else {
             return;
         };
         let query = dialog.ticket_query.read(cx).text(cx).trim().to_string();
         let label = self.prefs.linear_label.clone();
         self.linear.seq += 1;
         let seq = self.linear.seq;
+        if !super::github_issues::query_targets(&query, true).linear {
+            // `#123` is GitHub's: no stale Linear rows, and any search in
+            // flight is dropped by the seq bump above.
+            self.linear.results.clear();
+            self.linear.note = None;
+            self.linear.loading = false;
+            self.linear.highlight = 0;
+            cx.notify();
+            return;
+        }
         self.linear.loading = true;
         self.linear.note = None;
         let kept = self.linear.conn.clone();
@@ -693,6 +760,7 @@ impl super::HarnessWorkspace {
                 match found {
                     Ok(found) => {
                         let tickets = picker_results(&query, found);
+                        ws.linear.none_found = tickets.is_empty();
                         ws.linear.note = if tickets.is_empty() {
                             Some(if query.is_empty() {
                                 format!("No open tickets labelled “{label}”. Search by title, team (MIN) or number (MIN-5).")
@@ -783,28 +851,38 @@ impl super::HarnessWorkspace {
         .detach();
     }
 
-    /// ↑/↓ in the ticket box: move the highlight, keeping its row in view.
-    pub(crate) fn linear_step_highlight(&mut self, down: bool, cx: &mut gpui::Context<Self>) {
-        let len = self.linear.results.len();
+    /// ↑/↓ in the ticket box: move the highlight through both sources' rows,
+    /// keeping its row in view.
+    pub(crate) fn ticket_step_highlight(&mut self, down: bool, cx: &mut gpui::Context<Self>) {
+        let len = self.linear.results.len() + self.github.results.len();
         self.linear.highlight = step_highlight(self.linear.highlight, len, down);
         self.linear.list_scroll.scroll_to_item(self.linear.highlight);
         cx.notify();
     }
 
-    /// Enter in the ticket box: pick the highlighted result. `false` when
-    /// there is none, so Enter does what it does elsewhere in the dialog.
-    pub(crate) fn linear_pick_highlighted(&mut self, window: &mut gpui::Window, cx: &mut gpui::Context<Self>) -> bool {
-        let Some(ticket) = self.linear.results.get(self.linear.highlight) else {
-            return false;
-        };
-        let identifier = ticket.identifier.clone();
-        self.linear_pick(identifier, window, cx);
+    /// Enter in the ticket box: pick the highlighted row, Linear's or
+    /// GitHub's, once no search or pick is under way ([`ticket_enter`]).
+    /// `false` when there is no row, so Enter does what it does elsewhere
+    /// in the dialog.
+    pub(crate) fn ticket_pick_highlighted(&mut self, window: &mut gpui::Window, cx: &mut gpui::Context<Self>) -> bool {
+        let loading = self.linear.loading || self.github.loading;
+        match ticket_enter(loading, self.linear.results.len(), self.github.results.len(), self.linear.highlight) {
+            TicketEnter::Wait => {}
+            TicketEnter::Pick(Row::Linear(i)) => {
+                let identifier = self.linear.results[i].identifier.clone();
+                self.linear_pick(identifier, window, cx);
+            }
+            TicketEnter::Pick(Row::GitHub(i)) => self.github_pick(i, window, cx),
+            TicketEnter::Pass => return false,
+        }
         true
     }
 
     /// Pick ticket `identifier`: it is fetched in full, then the dialog's
-    /// name and brief take it ([`apply_pick`]).
+    /// name and brief take it ([`HarnessWorkspace::apply_picked`]).
     pub(crate) fn linear_pick(&mut self, identifier: String, window: &mut gpui::Window, cx: &mut gpui::Context<Self>) {
+        // One pick at a time across both sources: the later click wins.
+        self.github.cancel();
         self.linear.seq += 1;
         let seq = self.linear.seq;
         self.linear.loading = true;
@@ -842,9 +920,12 @@ impl super::HarnessWorkspace {
                 match found {
                     Ok(Some(ticket)) => {
                         ws.linear.blockers.insert(ticket.identifier.clone(), ticket.blocked_by.clone());
-                        ws.linear_apply_pick(ticket, window, cx);
+                        ws.apply_picked(Picked::Linear(ticket), window, cx);
                     }
-                    Ok(None) => ws.linear.note = Some(format!("Linear has no ticket {identifier}.")),
+                    Ok(None) => {
+                        ws.linear.note = Some(format!("Linear has no ticket {identifier}."));
+                        ws.linear.none_found = false;
+                    }
                     Err(e) => ws.linear_failed(e, cx),
                 }
                 cx.notify();
@@ -854,7 +935,9 @@ impl super::HarnessWorkspace {
         .detach();
     }
 
-    fn linear_apply_pick(&mut self, ticket: Ticket, window: &mut gpui::Window, cx: &mut gpui::Context<Self>) {
+    /// A ticket or issue, fetched in full, is picked: the dialog's name and
+    /// brief take it ([`apply_pick`]).
+    pub(crate) fn apply_picked(&mut self, ticket: Picked, window: &mut gpui::Window, cx: &mut gpui::Context<Self>) {
         let Some(dialog) = self.new_task.as_mut() else {
             return;
         };
@@ -866,8 +949,9 @@ impl super::HarnessWorkspace {
         dialog.picked = Some(picked);
     }
 
-    /// ✕ on the picked ticket: the name and brief go back ([`drop_pick`]).
-    pub(crate) fn linear_drop_pick(&mut self, window: &mut gpui::Window, cx: &mut gpui::Context<Self>) {
+    /// ✕ on the picked ticket or issue: the name and brief go back
+    /// ([`drop_pick`]).
+    pub(crate) fn drop_picked(&mut self, window: &mut gpui::Window, cx: &mut gpui::Context<Self>) {
         let Some(dialog) = self.new_task.as_mut() else {
             return;
         };
@@ -889,11 +973,13 @@ impl super::HarnessWorkspace {
         }
         self.linear.conn = None;
         self.linear.note = Some(e.to_string());
+        self.linear.none_found = false;
     }
 
-    /// Tell run `run_id`'s Linear ticket about `event`, once: queued here
-    /// (any context will do) and posted on the next factory tick
-    /// ([`Self::linear_flush`]). Nothing for a task without a ticket.
+    /// Tell run `run_id`'s Linear ticket or GitHub issue about `event`, once:
+    /// queued here (any context will do) and posted on the next factory
+    /// tick ([`Self::linear_flush`]). Nothing for a task without a ticket
+    /// or issue.
     pub(crate) fn linear_queue(&mut self, run_id: &str, event: linear::Event) {
         self.linear.pending.push((run_id.to_string(), event));
     }
@@ -903,10 +989,37 @@ impl super::HarnessWorkspace {
     /// failure is a note; the run never waits on Linear.
     pub(crate) fn linear_flush(&mut self, cx: &mut gpui::Context<Self>) {
         for (run_id, event) in std::mem::take(&mut self.linear.pending) {
-            let Some(ticket) = self.factory_take_linear_event(&run_id, &event, cx) else {
+            let Some(target) = self.factory_take_ticket_event(&run_id, &event, cx) else {
                 continue;
             };
             let body = event.comment();
+            let ticket = match target {
+                super::factory::TicketTarget::Linear(ticket) => ticket,
+                super::factory::TicketTarget::GitHub(issue) => {
+                    // gh may block on the network or the keychain, so even
+                    // finding it runs off the UI thread.
+                    cx.spawn(async move |ws, cx| {
+                        let (repo, number) = (issue.repo.clone(), issue.number);
+                        let posted = cx
+                            .background_executor().spawn(async move {
+                                let gh = forge::GhCli::new();
+                                // Named, not read from the folder's remotes,
+                                // which may have changed since the pick.
+                                gh.issue_comment(&issue.repo_dir, Some(&issue.repo), issue.number, &body)
+                            })
+                            .await;
+                        if let Err(e) = posted {
+                            ws.update(cx, |ws, cx| {
+                                ws.set_error_note(format!("Couldn't comment on {repo}#{number} on GitHub ({e})."));
+                                cx.notify();
+                            })
+                            .ok();
+                        }
+                    })
+                    .detach();
+                    continue;
+                }
+            };
             let kept = self.linear.conn.clone();
             let epoch = self.linear.epoch.clone();
             cx.spawn(async move |ws, cx| {
@@ -940,6 +1053,9 @@ impl super::HarnessWorkspace {
         self.linear.signed_in = Some(false);
         self.linear.epoch.end();
         self.linear.conn = None;
+        // gh may keep the picker open: its Linear rows can't be picked now.
+        self.linear.results.clear();
+        self.linear.highlight = 0;
         cx.spawn(async move |_, cx| {
             if let Err(e) = delete_session(cx).await {
                 log::warn!("could not forget the Linear sign-in: {e:#}");
@@ -949,27 +1065,74 @@ impl super::HarnessWorkspace {
     }
 }
 
-/// The ticket picked in New Task, with the name and brief the dialog had
-/// before the first pick (to give back when it is dropped).
+/// What New Task's picker picked: a Linear ticket, or a GitHub issue with
+/// the checkout `gh` reached it from (the task keeps it to reach the issue
+/// again).
+#[derive(Debug, Clone, PartialEq)]
+pub(crate) enum Picked {
+    Linear(Ticket),
+    GitHub { issue: forge::Issue, repo_dir: std::path::PathBuf },
+}
+
+impl Picked {
+    /// The task name it gives.
+    pub(crate) fn name(&self) -> String {
+        match self {
+            Picked::Linear(t) => t.identifier.clone(),
+            Picked::GitHub { issue, .. } => forge::issue_task_name(issue),
+        }
+    }
+
+    /// The brief it gives.
+    pub(crate) fn brief(&self) -> String {
+        match self {
+            Picked::Linear(t) => linear::brief_line(t),
+            Picked::GitHub { issue, .. } => forge::issue_brief_line(issue),
+        }
+    }
+
+    /// Its text as a task attachment: saved with the task, copied into its
+    /// worktree and listed for every agent.
+    pub(crate) fn attachment(&self) -> worktrees::Attachment {
+        match self {
+            Picked::Linear(t) => ticket_attachment(t),
+            Picked::GitHub { issue, .. } => worktrees::Attachment::Bytes {
+                name: forge::issue_file_name(issue),
+                data: forge::issue_markdown(issue).into_bytes(),
+            },
+        }
+    }
+
+    /// How it is named to the owner: `ENG-5`, `owner/repo#5`.
+    pub(crate) fn label(&self) -> String {
+        match self {
+            Picked::Linear(t) => t.identifier.clone(),
+            Picked::GitHub { issue, .. } => format!("{}#{}", issue.repo, issue.number),
+        }
+    }
+}
+
+/// The ticket or issue picked in New Task, with the name and brief the
+/// dialog had before the first pick (to give back when it is dropped).
 #[derive(Debug, Clone, PartialEq)]
 pub(crate) struct PickedTicket {
-    pub(crate) ticket: Ticket,
+    pub(crate) ticket: Picked,
     pub(crate) name_was: String,
     pub(crate) brief_was: String,
 }
 
 /// The dialog's name and brief once `ticket` is picked (`previous` the pick
-/// it replaces): each becomes the ticket's (its identifier; the brief line)
-/// only when it is blank or still the previous pick's, so text the owner
-/// typed is never overwritten.
+/// it replaces): each becomes the ticket's ([`Picked::name`],
+/// [`Picked::brief`]) only when it is blank or still the previous pick's,
+/// so text the owner typed is never overwritten.
 pub(crate) fn apply_pick(
     name: &str,
     brief: &str,
     previous: Option<&PickedTicket>,
-    ticket: &Ticket,
+    ticket: &Picked,
 ) -> (String, String, PickedTicket) {
-    let was_pick_name = |p: &PickedTicket| name == p.ticket.identifier;
-    let was_pick_brief = |p: &PickedTicket| brief == linear::brief_line(&p.ticket);
+    let was_pick_name = |p: &PickedTicket| name == p.ticket.name();
+    let was_pick_brief = |p: &PickedTicket| brief == p.ticket.brief();
     let name_free = name.trim().is_empty() || previous.is_some_and(was_pick_name);
     let brief_free = brief.trim().is_empty() || previous.is_some_and(was_pick_brief);
     let picked = PickedTicket {
@@ -984,8 +1147,8 @@ pub(crate) fn apply_pick(
         },
     };
     (
-        if name_free { ticket.identifier.clone() } else { name.to_string() },
-        if brief_free { linear::brief_line(ticket) } else { brief.to_string() },
+        if name_free { ticket.name() } else { name.to_string() },
+        if brief_free { ticket.brief() } else { brief.to_string() },
         picked,
     )
 }
@@ -993,10 +1156,9 @@ pub(crate) fn apply_pick(
 /// The dialog's name and brief once `picked` is dropped: each that is still
 /// the ticket's goes back to what it was before the pick.
 pub(crate) fn drop_pick(name: &str, brief: &str, picked: &PickedTicket) -> (String, String) {
-    let id = &picked.ticket.identifier;
     (
-        if name == id { picked.name_was.clone() } else { name.to_string() },
-        if brief == linear::brief_line(&picked.ticket) { picked.brief_was.clone() } else { brief.to_string() },
+        if name == picked.ticket.name() { picked.name_was.clone() } else { name.to_string() },
+        if brief == picked.ticket.brief() { picked.brief_was.clone() } else { brief.to_string() },
     )
 }
 
@@ -1027,6 +1189,17 @@ mod tests {
     use super::*;
     use serde_json::{json, Value};
     use std::sync::Mutex;
+
+    /// A GitHub pick cancels Linear's search or pick: its answer is dropped
+    /// and its spinner stops.
+    #[test]
+    fn cancel_drops_the_answer_in_flight() {
+        let mut linear = LinearState { loading: true, ..Default::default() };
+        let seq = linear.seq;
+        linear.cancel();
+        assert_ne!(linear.seq, seq);
+        assert!(!linear.loading);
+    }
 
     /// Answers each tool from `answers`, recording every call.
     struct FakeCaller {
@@ -1264,14 +1437,15 @@ mod tests {
     #[test]
     fn picking_keeps_what_the_owner_typed() {
         // Nothing typed: the ticket fills both.
-        let (name, brief, first) = apply_pick("", "  ", None, &picked("ENG-1"));
+        let (name, brief, first) = apply_pick("", "  ", None, &Picked::Linear(picked("ENG-1")));
         assert_eq!(name, "ENG-1");
         assert_eq!(brief, "Implement Linear ticket ENG-1: t.\nIts full text is attached as linear-ENG-1.md. Meet its acceptance criteria, and ask if anything is unclear.");
         // Typed text is kept.
-        let (name, brief, _) = apply_pick("Login fix", "Do the login fix", None, &picked("ENG-1"));
+        let (name, brief, _) = apply_pick("Login fix", "Do the login fix", None, &Picked::Linear(picked("ENG-1")));
         assert_eq!((name.as_str(), brief.as_str()), ("Login fix", "Do the login fix"));
         // Picking another replaces only the earlier pick's text.
-        let (name, brief, second) = apply_pick(&name_of(&first), &brief_of(&first), Some(&first), &picked("ENG-2"));
+        let (name, brief, second) =
+            apply_pick(&name_of(&first), &brief_of(&first), Some(&first), &Picked::Linear(picked("ENG-2")));
         assert_eq!(name, "ENG-2");
         assert_eq!(brief, "Implement Linear ticket ENG-2: t.\nIts full text is attached as linear-ENG-2.md. Meet its acceptance criteria, and ask if anything is unclear.");
         // Dropping it gives back what was there before the first pick.
@@ -1279,16 +1453,88 @@ mod tests {
         // An edit after the pick is kept on drop.
         let edited = format!("{brief} Also the logout bug.");
         assert_eq!(drop_pick("ENG-2", &edited, &second), (String::new(), edited.clone()));
-        let (name, _, kept) = apply_pick("Mine", "", None, &picked("ENG-3"));
+        let (name, _, kept) = apply_pick("Mine", "", None, &Picked::Linear(picked("ENG-3")));
         assert_eq!(drop_pick(&name, "", &kept).0, "Mine");
     }
 
     fn name_of(p: &PickedTicket) -> String {
-        p.ticket.identifier.clone()
+        p.ticket.name()
     }
 
     fn brief_of(p: &PickedTicket) -> String {
-        linear::brief_line(&p.ticket)
+        p.ticket.brief()
+    }
+
+    fn github(n: u64) -> Picked {
+        Picked::GitHub {
+            issue: forge::Issue {
+                repo: "o/r".into(),
+                number: n,
+                title: "Fix it".into(),
+                body: "- [ ] It works".into(),
+                url: format!("https://github.com/o/r/issues/{n}"),
+                labels: vec![],
+                open: true,
+                assignee: None,
+            },
+            repo_dir: std::path::PathBuf::from("/src/r"),
+        }
+    }
+
+    #[test]
+    fn apply_pick_with_a_github_issue_names_and_briefs_the_task() {
+        let gh = github(5);
+        let Picked::GitHub { issue, .. } = &gh else { unreachable!() };
+        let (name, brief, picked) = apply_pick("", "", None, &gh);
+        assert_eq!(name, "r-5");
+        assert_eq!(brief, forge::issue_brief_line(issue));
+        assert_eq!(gh.label(), "o/r#5");
+        let worktrees::Attachment::Bytes { name: file, data } = gh.attachment() else {
+            panic!("bytes, not a file");
+        };
+        assert_eq!(file, "github-r-5.md");
+        assert_eq!(String::from_utf8(data).unwrap(), forge::issue_markdown(issue));
+        // Typed text is kept, and dropping the issue gives back the blanks.
+        let (kept, _, _) = apply_pick("Login fix", "", None, &gh);
+        assert_eq!(kept, "Login fix");
+        assert_eq!(drop_pick(&name, &brief, &picked), (String::new(), String::new()));
+    }
+
+    #[test]
+    fn picking_github_after_linear_replaces_both_fields() {
+        let (name, brief, first) = apply_pick("", "", None, &Picked::Linear(picked("ENG-1")));
+        let gh = github(5);
+        let (name, brief, second) = apply_pick(&name, &brief, Some(&first), &gh);
+        assert_eq!((name.as_str(), brief.as_str()), ("r-5", gh.brief().as_str()));
+        assert_eq!(second.ticket, gh);
+        // And back: the Linear ticket replaces the issue's text.
+        let (name, brief, third) = apply_pick(&name, &brief, Some(&second), &Picked::Linear(picked("ENG-2")));
+        assert_eq!(name, "ENG-2");
+        assert!(brief.starts_with("Implement Linear ticket ENG-2"), "{brief}");
+        // What was there before the first pick still comes back.
+        assert_eq!(drop_pick(&name, &brief, &third), (String::new(), String::new()));
+    }
+
+    #[test]
+    fn highlight_spans_both_lists() {
+        assert_eq!(row_at(2, 0), Row::Linear(0));
+        assert_eq!(row_at(2, 1), Row::Linear(1));
+        assert_eq!(row_at(2, 2), Row::GitHub(0));
+        assert_eq!(row_at(2, 3), Row::GitHub(1));
+        assert_eq!(row_at(0, 0), Row::GitHub(0));
+    }
+
+    #[test]
+    fn enter_waits_while_a_search_or_pick_is_under_way() {
+        // The rows are the previous query's until the search answers: Enter
+        // picks none of them, and doesn't submit the form either.
+        assert_eq!(ticket_enter(true, 2, 1, 0), TicketEnter::Wait);
+        assert_eq!(ticket_enter(true, 0, 0, 0), TicketEnter::Wait);
+        assert_eq!(ticket_enter(false, 2, 1, 1), TicketEnter::Pick(Row::Linear(1)));
+        assert_eq!(ticket_enter(false, 2, 1, 2), TicketEnter::Pick(Row::GitHub(0)));
+        // No row there: Enter does what it does elsewhere in the dialog.
+        assert_eq!(ticket_enter(false, 2, 1, 3), TicketEnter::Pass);
+        assert_eq!(ticket_enter(false, 0, 0, 0), TicketEnter::Pass);
     }
 
     #[test]

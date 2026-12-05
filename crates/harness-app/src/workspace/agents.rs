@@ -15,6 +15,11 @@ pub(crate) fn agent_display(kind: &AgentKind) -> String {
         AgentKind::Kimi => "Kimi".to_string(),
         AgentKind::OpenCode => "OpenCode".to_string(),
         AgentKind::Grok => "Grok".to_string(),
+        AgentKind::Muse => "Muse Code".to_string(),
+        // Google's own name for it, which also keeps it below Claude Code
+        // and Codex in the alphabetical catalog (out of the box, the top
+        // enabled agent is the new-task default).
+        AgentKind::Antigravity => "Google Antigravity".to_string(),
         AgentKind::Other(s) => s.clone(),
     }
 }
@@ -29,6 +34,8 @@ pub(crate) fn agent_mark(kind: &AgentKind) -> (&'static str, Rgba) {
         AgentKind::Kimi => ("K", rgb(0x4f9cf9)),
         AgentKind::OpenCode => ("⟡", rgb(0x3fb950)),
         AgentKind::Grok => ("G", rgb(0xe6e6e6)),
+        AgentKind::Muse => ("M", rgb(0x0082fb)),
+        AgentKind::Antigravity => ("A", rgb(0x4285f4)),
         AgentKind::Other(_) => ("◇", rgb(0x9aa3af)),
     }
 }
@@ -44,6 +51,8 @@ pub(crate) fn agent_icon(kind: &AgentKind, size: f32) -> AnyElement {
         AgentKind::Kimi => Some("kimi"),
         AgentKind::OpenCode => Some("opencode"),
         AgentKind::Grok => Some("grok"),
+        AgentKind::Muse => Some("muse"),
+        AgentKind::Antigravity => Some("antigravity"),
         AgentKind::Other(slug) if matches!(slug.as_str(), "cursor" | "cursor-agent") => {
             Some("cursor")
         }
@@ -81,7 +90,10 @@ pub(crate) fn agent_icon(kind: &AgentKind, size: f32) -> AnyElement {
 pub(crate) fn agent_catalog(prefs: &Prefs) -> Vec<AgentKind> {
     let mut base: Vec<AgentKind> = AgentKind::known().to_vec();
     for (key, pref) in &prefs.agents {
-        if pref.custom {
+        // A custom agent made before a release added a built-in of the same
+        // key (`muse`, say) is that built-in now: listed once, and its saved
+        // command still applies as the built-in's override.
+        if pref.custom && matches!(AgentKind::from(key.as_str()), AgentKind::Other(_)) {
             base.push(AgentKind::Other(key.clone()));
         }
     }
@@ -296,14 +308,24 @@ mod agent_prefs_tests {
                 "Claude Code",
                 "Codex",
                 "cursor-agent",
+                "Google Antigravity",
                 "Grok",
                 "Kimi",
+                "Muse Code",
                 "OpenCode",
                 "pi",
                 "Zed"
             ],
             "built-ins and custom agents together, case-insensitive"
         );
+    }
+
+    #[test]
+    fn a_custom_agent_with_a_built_in_key_is_listed_once() {
+        let prefs = with_custom("muse", "muse");
+        let catalog = agent_catalog(&prefs);
+        assert_eq!(catalog.iter().filter(|k| k.as_str() == "muse").count(), 1);
+        assert!(catalog.contains(&AgentKind::Muse));
     }
 
     #[test]
@@ -314,7 +336,16 @@ mod agent_prefs_tests {
             .collect();
         assert_eq!(
             names,
-            ["Claude Code", "Codex", "Grok", "Kimi", "OpenCode", "pi"]
+            [
+                "Claude Code",
+                "Codex",
+                "Google Antigravity",
+                "Grok",
+                "Kimi",
+                "Muse Code",
+                "OpenCode",
+                "pi"
+            ]
         );
     }
 
@@ -334,7 +365,9 @@ mod agent_prefs_tests {
                 "claude-code",
                 "codex",
                 "cursor-agent",
+                "antigravity",
                 "grok",
+                "muse",
                 "opencode"
             ]
         );

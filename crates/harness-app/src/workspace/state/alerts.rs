@@ -20,6 +20,8 @@ impl HarnessWorkspace {
                 }
             }
         }
+        self.clear_closed_pr_news(cx);
+        self.sync_pr_watch();
         cx.notify();
     }
 
@@ -31,6 +33,7 @@ impl HarnessWorkspace {
         if let Some(poller) = &self._poller {
             poller.set_branches(self.data.forge_branches());
         }
+        self.sync_pr_watch();
     }
 
     pub(crate) fn refresh_forge_repo(&mut self, repo: &Path) {
@@ -493,8 +496,15 @@ impl HarnessWorkspace {
                 None => Selection::Worktree(target.to_string()),
             }
         };
+        // A member (or plain worktree) whose PR has news gets its card
+        // opened too.
+        let card = news_card_for(&sel, |scope, wt| self.pr_news_of_task(scope, wt).is_some());
         self.select(sel, window, cx);
         self.focus_agent_tab(agent, tab_id, window, cx);
+        if card.is_some() {
+            self.pr_news_card = card;
+            cx.notify();
+        }
     }
 
     /// Make an agent tab active in the selected worktree's pane: the one
@@ -756,6 +766,51 @@ pub(crate) fn alert_nav_id(target: &str, kind: &AgentKind, tab_id: Option<u64>) 
 /// state isn't the tab's and must not be announced under the tab.
 fn tab_owns_signal(tab: Option<&AgentKind>, signal: &AgentKind) -> bool {
     tab == Some(signal)
+}
+
+/// The PR-news card a notification click opens with selection `sel`: a
+/// task member's, or a project's plain worktree's (under its scope), when
+/// `has_news(scope, worktree id)`.
+fn news_card_for(sel: &Selection, has_news: impl Fn(&str, &str) -> bool) -> Option<(String, String)> {
+    let (scope, worktree_id) = match sel {
+        Selection::Task {
+            task_id,
+            member_id: Some(member),
+        } => (task_id.clone(), member.clone()),
+        Selection::Worktree(id) => (crate::workspace::plain_scope::worktree_scope_id(id), id.clone()),
+        _ => return None,
+    };
+    has_news(&scope, &worktree_id).then_some((scope, worktree_id))
+}
+
+#[cfg(test)]
+mod news_card_tests {
+    use super::{Selection, news_card_for};
+
+    #[test]
+    fn a_pr_news_click_opens_the_card_of_a_task_member_or_a_plain_worktree() {
+        let news = |scope: &str, wt: &str| {
+            (scope == "fix" && wt == "app/a") || (scope == "worktree:app/x" && wt == "app/x")
+        };
+        let member = Selection::Task {
+            task_id: "fix".into(),
+            member_id: Some("app/a".into()),
+        };
+        assert_eq!(news_card_for(&member, news), Some(("fix".into(), "app/a".into())));
+        let plain = Selection::Worktree("app/x".into());
+        assert_eq!(
+            news_card_for(&plain, news),
+            Some(("worktree:app/x".into(), "app/x".into()))
+        );
+        // Nothing pending, the coordinator, or a main checkout: no card.
+        assert_eq!(news_card_for(&Selection::Worktree("app/y".into()), news), None);
+        let coordinator = Selection::Task {
+            task_id: "fix".into(),
+            member_id: None,
+        };
+        assert_eq!(news_card_for(&coordinator, news), None);
+        assert_eq!(news_card_for(&Selection::Main("app".into()), news), None);
+    }
 }
 
 #[cfg(test)]

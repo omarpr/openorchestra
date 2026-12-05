@@ -2837,6 +2837,13 @@ pub(crate) fn sync_cut<'a>(item: Option<u32>, cut_from: Option<&'a str>, onto: &
     cut_from.filter(|_| item.is_some_and(|k| k > 1)).map(|c| (c, onto))
 }
 
+/// Where a task's run reports: the Linear ticket or GitHub issue it came from.
+#[derive(Debug, Clone, PartialEq)]
+pub(crate) enum TicketTarget {
+    Linear(worktrees::LinearTicketRef),
+    GitHub(worktrees::GithubIssueRef),
+}
+
 /// Where an item's PR sits in its stack, for its body: part `k` of `n` of
 /// the idea named `idea`, over the PR `below` (none for item 1), built to
 /// the plan document at `plan_path`.
@@ -2847,6 +2854,29 @@ pub(crate) struct ItemPart {
     pub(crate) idea: String,
     pub(crate) below: Option<String>,
     pub(crate) plan_path: Option<String>,
+}
+
+/// The GitHub issue a PR closes: a stack item's PR is one part of the work,
+/// so only the PR of a run that is not an item closes the issue. Nor does
+/// a task that also has a Linear ticket (`linear`): Linear wins, as for its
+/// comments, so the issue isn't closed by work it isn't told about.
+pub(crate) fn closes_for<'a>(
+    part: Option<&ItemPart>,
+    linear: bool,
+    issue: Option<&'a worktrees::GithubIssueRef>,
+) -> Option<&'a worktrees::GithubIssueRef> {
+    issue.filter(|_| part.is_none() && !linear)
+}
+
+/// `req` with a `Closes owner/name#N` line, so merging it closes the issue:
+/// before the factory footer's separator, or at the end without one.
+pub(crate) fn with_closes(mut req: forge::CreatePrRequest, issue: &worktrees::GithubIssueRef) -> forge::CreatePrRequest {
+    let line = format!("\n\nCloses {}#{}", issue.repo, issue.number);
+    match req.body.rfind("\n\n---\n") {
+        Some(at) => req.body.insert_str(at, &line),
+        None => req.body.push_str(&line),
+    }
+    req
 }
 
 /// How many items idea `idea`'s plan was split into, for its items' PR
@@ -3683,6 +3713,23 @@ fn harden_git(cmd: &mut std::process::Command) {
     cmd.env("GIT_ASKPASS", "");
 }
 
+/// The git subcommand in `args`, past git's own options (a read-only
+/// query's `--no-optional-locks -c core.pager=cat …` first).
+fn git_subcommand<'a>(args: &[&'a str]) -> Option<&'a str> {
+    let mut args = args.iter();
+    while let Some(arg) = args.next() {
+        match *arg {
+            // Options whose value is the next argument.
+            "-c" | "-C" => {
+                args.next();
+            }
+            a if a.starts_with('-') => {}
+            a => return Some(a),
+        }
+    }
+    None
+}
+
 type MakeCommand = std::sync::Arc<dyn Fn(&str, &[&str]) -> std::process::Command + Send + Sync>;
 
 /// Runs network commands (git and gh, prompts off) with a deadline:
@@ -3751,6 +3798,22 @@ impl DeadlineRunner {
         runner
     }
 
+    /// Archived tasks' Restore's: [`Self::network_only`] (its `ls-remote`
+    /// and fetch of a branch only origin has are bounded, its `worktree add`
+    /// is not), with no askpass either, so a remote wanting credentials
+    /// fails instead of waiting on a prompt nobody sees. The user's own
+    /// hooks still run, as for a new task's `worktree add`.
+    pub(crate) fn restore() -> Self {
+        let mut runner = Self::network_only();
+        let make = runner.make.clone();
+        runner.make = std::sync::Arc::new(move |program, args| {
+            let mut cmd = make(program, args);
+            cmd.env("GIT_ASKPASS", "");
+            cmd
+        });
+        runner
+    }
+
     /// This runner, with git's hooks, fsmonitor and askpass off when `on`
     /// ([`GIT_JOB_HARDENING`]), for git and for the git gh runs. For an `unattended` run's jobs: a
     /// repository's own config and hooks can be written by its agent or
@@ -3789,7 +3852,8 @@ impl DeadlineRunner {
     /// network one has none.
     fn limit_for(&self, program: &str, args: &[&str]) -> Option<Duration> {
         let git = program == "git";
-        if git && args.first() == Some(&"push") {
+        let sub = if git { git_subcommand(args) } else { None };
+        if sub == Some("push") {
             return Some(self.push_limit);
         }
         // A PR create or edit that uploads attachments may take as long as
@@ -3801,7 +3865,7 @@ impl DeadlineRunner {
         if attaching {
             return Some(self.push_limit);
         }
-        let network = program == "gh" || (git && matches!(args.first(), Some(&"fetch" | &"ls-remote")));
+        let network = program == "gh" || matches!(sub, Some("fetch" | "ls-remote"));
         (!self.network_only || network).then_some(self.limit)
     }
 
@@ -6198,29 +6262,32 @@ impl HarnessWorkspace {
         self.close_tab_in(&key, tab_id, window, cx);
     }
 
-    /// Write `run_id`'s `run.json`. Called after every change to a run,
-    /// before the UI hears of it. The Factory board is re-read with it, so
-    /// the sidebar entry and an open view show the change; the caller's own
-    /// notify repaints them.
     /// For [`Self::linear_flush`]: mark `event` posted on run `run_id` and
-    /// save the run, giving the ticket of its task to post it on; `None`
-    /// when the task has no ticket or the run already posted it.
-    pub(super) fn factory_take_linear_event(
+    /// save the run, giving the ticket or issue of its task to post it on;
+    /// `None` when the task has neither or the run already posted it.
+    pub(super) fn factory_take_ticket_event(
         &mut self,
         run_id: &str,
         event: &::linear::Event,
         cx: &mut App,
-    ) -> Option<worktrees::LinearTicketRef> {
+    ) -> Option<TicketTarget> {
         let tasks_root = self.data_dir.join("tasks");
         let live = self.factory.runs.get_mut(run_id)?;
-        let ticket = worktrees::read_task_linear(&tasks_root, &live.task_slug)?;
+        // Linear wins for a task that somehow has both.
+        let target = worktrees::read_task_linear(&tasks_root, &live.task_slug)
+            .map(TicketTarget::Linear)
+            .or_else(|| worktrees::read_task_github(&tasks_root, &live.task_slug).map(TicketTarget::GitHub))?;
         if !super::linear::take_event(&mut live.run.linear_posted, event) {
             return None;
         }
         self.save_factory_run(run_id, cx);
-        Some(ticket)
+        Some(target)
     }
 
+    /// Write `run_id`'s `run.json`. Called after every change to a run,
+    /// before the UI hears of it. The Factory board is re-read with it, so
+    /// the sidebar entry and an open view show the change; the caller's own
+    /// notify repaints them.
     fn save_factory_run(&mut self, run_id: &str, cx: &mut App) {
         let Some(live) = self.factory.runs.get_mut(run_id).filter(|l| l.held()) else {
             return;
@@ -7629,6 +7696,17 @@ impl HarnessWorkspace {
         member_for_key(&task.members, &live.member_key)
     }
 
+    /// The pane key of the member run `run_id` (of task `task_id`) started
+    /// on: a live run's own, else the task's first member's, as a load
+    /// adopts it. `None` when the task or its members are gone.
+    pub(crate) fn factory_run_member_key(&self, run_id: &str, task_id: &str) -> Option<String> {
+        if let Some(live) = self.factory.runs.get(run_id) {
+            return Some(live.member_key.clone());
+        }
+        let member = self.task_store.get(task_id)?.members.first()?;
+        Some(a2a_broker::task_member_pane_key(task_id, &member.worktree_id))
+    }
+
     /// The repository root of the member `run_id` started on.
     /// Whether `run_id`'s own git jobs run [`DeadlineRunner::hardened`]:
     /// those of an `unattended` workflow's run, which nobody watches.
@@ -7660,11 +7738,19 @@ impl HarnessWorkspace {
         let member = self.factory_member(run_id);
         let proof = PrProof::of(&live.run, &live.blueprint, &live.cwd);
         let part = self.factory_item_part(run_id);
+        let tasks_root = self.data_dir.join("tasks");
+        let issue = worktrees::read_task_github(&tasks_root, &live.task_slug);
+        let linear = worktrees::read_task_linear(&tasks_root, &live.task_slug).is_some();
+        let closes = closes_for(part.as_ref().map(|(p, _)| p), linear, issue.as_ref());
         let build = |proof: Option<&PrProof>| -> Result<Option<forge::CreatePrRequest>, String> {
             let req = handoff_request_with(&live.run, member, proof)?;
             Ok(match (req, &part) {
                 (Some(req), Some((part, base))) => Some(stack_pr(req, part, base.clone())),
-                (req, _) => req,
+                (Some(req), None) => Some(match closes {
+                    Some(issue) => with_closes(req, issue),
+                    None => req,
+                }),
+                (None, _) => None,
             })
         };
         pr_plan(proof, build)
@@ -8704,6 +8790,15 @@ impl HarnessWorkspace {
     /// business, not a "your turn" alert.
     pub(crate) fn factory_active_owns_tab(&self, root: &Path, tab_id: Option<u64>) -> bool {
         owns_tab(self.factory.runs.values(), root, tab_id)
+    }
+
+    /// Whether an active factory run of task `task_id` works in `path`: its
+    /// member's PR is the run's business, not the PR watcher's.
+    pub(crate) fn factory_run_owns_member(&self, task_id: &str, path: &Path) -> bool {
+        self.factory
+            .runs
+            .values()
+            .any(|l| l.run.is_active() && l.run.task_id == task_id && l.cwd == path)
     }
 
     /// Whether tab `tab_id` under `root` ran a factory attempt that is
@@ -9952,6 +10047,60 @@ impl HarnessWorkspace {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn gh_issue() -> worktrees::GithubIssueRef {
+        worktrees::GithubIssueRef {
+            repo: "o/r".into(),
+            number: 5,
+            url: "https://github.com/o/r/issues/5".into(),
+            repo_dir: "/w/r".into(),
+        }
+    }
+
+    fn pr_with(body: &str) -> forge::CreatePrRequest {
+        forge::CreatePrRequest {
+            branch: "feat".into(),
+            title: "t".into(),
+            body: body.into(),
+            base: None,
+            draft: true,
+            attach: Vec::new(),
+        }
+    }
+
+    #[test]
+    fn closes_goes_before_the_footer() {
+        let req = with_closes(pr_with("b\n\n---\nOpened as a draft…"), &gh_issue());
+        assert_eq!(req.body, "b\n\nCloses o/r#5\n\n---\nOpened as a draft…");
+        // The last separator is the footer's, not one inside the body.
+        let req = with_closes(pr_with("a\n\n---\nb\n\n---\nfoot"), &gh_issue());
+        assert_eq!(req.body, "a\n\n---\nb\n\nCloses o/r#5\n\n---\nfoot");
+        // No footer: appended.
+        assert_eq!(with_closes(pr_with("b"), &gh_issue()).body, "b\n\nCloses o/r#5");
+    }
+
+    #[test]
+    fn stack_items_do_not_close_the_issue() {
+        let issue = gh_issue();
+        let part = ItemPart { k: 1, n: 2, idea: "i".into(), below: None, plan_path: None };
+        assert_eq!(closes_for(Some(&part), false, Some(&issue)), None);
+        assert_eq!(closes_for(None, false, Some(&issue)), Some(&issue));
+        assert_eq!(closes_for(None, false, None), None);
+    }
+
+    #[test]
+    fn a_task_with_a_linear_ticket_does_not_close_its_issue() {
+        // Linear wins, as for comments.
+        assert_eq!(closes_for(None, true, Some(&gh_issue())), None);
+    }
+
+    #[test]
+    fn github_event_is_taken_once() {
+        let mut posted = Vec::new();
+        let event = ::linear::Event::PrOpened("https://github.com/o/r/pull/1".into());
+        assert!(super::super::linear::take_event(&mut posted, &event));
+        assert!(!super::super::linear::take_event(&mut posted, &event));
+    }
 
     // R7: a factory job runs nothing in a worktree whose `commondir` was
     // pointed at a planted repository, and says so with the fixed note.
@@ -12260,6 +12409,7 @@ mod tests {
 
     fn task(slug: &str, members: usize, archived: bool) -> worktrees::Task {
         worktrees::Task {
+            archived_at: None,
             id: slug.to_string(),
             name: slug.to_string(),
             slug: slug.to_string(),
@@ -15425,6 +15575,30 @@ mod tests {
         for local in [&["rebase", "origin/main"][..], &["switch", "-q", "x"], &["merge", "--ff-only"], &["rebase", "--abort"]] {
             assert_eq!(jobs.limit_for("git", local), None, "{local:?}");
         }
+    }
+
+    /// Archived tasks' Restore asks origin with a read-only `ls-remote`
+    /// (git's options first) and may fetch: both are bounded, its local git
+    /// is not, and no git it runs can wait on a prompt.
+    #[test]
+    fn the_restore_runner_bounds_its_network_git_and_never_prompts() {
+        let runner = DeadlineRunner::restore();
+        let mut ls_remote: Vec<&str> = worktrees::READ_ONLY_HARDENING.to_vec();
+        ls_remote.extend(["ls-remote", "--exit-code", "--heads", "origin", "--", "feat/x"]);
+        assert_eq!(runner.limit_for("git", &ls_remote), Some(RESTACK_STEP_TIMEOUT));
+        assert_eq!(runner.limit_for("git", &["fetch", "origin", "--", "feat/x"]), Some(RESTACK_STEP_TIMEOUT));
+        let mut rev_parse: Vec<&str> = worktrees::READ_ONLY_HARDENING.to_vec();
+        rev_parse.extend(["rev-parse", "--verify", "--quiet", "refs/heads/feat/x"]);
+        assert_eq!(runner.limit_for("git", &rev_parse), None);
+        assert_eq!(runner.limit_for("git", &["worktree", "add", "--", "/wt", "feat/x"]), None);
+        assert_eq!(runner.limit_for("git", &["-c", "x.y=fetch", "status"]), None);
+        let cmd = (runner.make)("git", &["fetch"]);
+        let env: HashMap<String, String> = cmd
+            .get_envs()
+            .filter_map(|(k, v)| Some((k.to_string_lossy().into_owned(), v?.to_string_lossy().into_owned())))
+            .collect();
+        assert_eq!(env.get("GIT_TERMINAL_PROMPT").map(String::as_str), Some("0"));
+        assert_eq!(env.get("GIT_ASKPASS").map(String::as_str), Some(""));
     }
 
     /// A stand-in for gh: answers `--version`, `pr list` (no PR), `pr

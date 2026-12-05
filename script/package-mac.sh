@@ -140,6 +140,10 @@ make -C "$ROOT" web
 # genuinely cold.
 # ---------------------------------------------------------------------------
 BIN="$CRATE/target/release/harness-app"
+# `oo`, the command task agents use to work together. The same cargo builds
+# produce it; it ships beside the app binary (the folder the app puts on each
+# task agent's PATH), lipo'd and stripped the same way.
+OO_BIN="$CRATE/target/release/oo"
 
 if ((universal)); then
   if ! rustup target list --installed | grep -qx x86_64-apple-darwin; then
@@ -154,18 +158,25 @@ if ((universal)); then
   ( cd "$CRATE" && cargo build --release --target x86_64-apple-darwin )
 
   X86_BIN="$CRATE/target/x86_64-apple-darwin/release/harness-app"
+  X86_OO_BIN="$CRATE/target/x86_64-apple-darwin/release/oo"
   [ -f "$BIN" ]     || die "native binary not found at $BIN"
   [ -f "$X86_BIN" ] || die "x86_64 binary not found at $X86_BIN"
+  [ -f "$OO_BIN" ]     || die "native oo not found at $OO_BIN"
+  [ -f "$X86_OO_BIN" ] || die "x86_64 oo not found at $X86_OO_BIN"
 
   say "lipo → universal binary"
   UNIVERSAL_BIN="$CRATE/target/harness-app-universal"
   lipo -create -output "$UNIVERSAL_BIN" "$BIN" "$X86_BIN"
   BIN="$UNIVERSAL_BIN"
+  UNIVERSAL_OO_BIN="$CRATE/target/oo-universal"
+  lipo -create -output "$UNIVERSAL_OO_BIN" "$OO_BIN" "$X86_OO_BIN"
+  OO_BIN="$UNIVERSAL_OO_BIN"
   ARCH_TAG="universal"
 else
   say "building release binary (this takes a few minutes cold)"
   ( cd "$CRATE" && cargo build --release )
   [ -f "$BIN" ] || die "binary not found at $BIN"
+  [ -f "$OO_BIN" ] || die "oo not found at $OO_BIN"
   ARCH_TAG="$(uname -m)"
 fi
 
@@ -182,6 +193,9 @@ chmod +x "$APP/Contents/MacOS/$APP_NAME"
 # Strip the bundled copy, never the cargo artifact — stripping in target/ would
 # make the next incremental build think it needs to relink.
 strip -x "$APP/Contents/MacOS/$APP_NAME"
+cp "$OO_BIN" "$APP/Contents/MacOS/oo"
+chmod +x "$APP/Contents/MacOS/oo"
+strip -x "$APP/Contents/MacOS/oo"
 
 cp "$ROOT/assets/openOrchestra.icns" "$APP/Contents/Resources/$APP_NAME.icns"
 # Notification sounds (UNNotificationSound resolves bundle resources by name).
@@ -242,6 +256,7 @@ elif command -v codesign >/dev/null 2>&1; then
   if [ -f "$DEVICE_INPUT_HELPER" ]; then
     codesign --force --sign - "$DEVICE_INPUT_HELPER"
   fi
+  codesign --force --sign - "$APP/Contents/MacOS/oo"
   say "ad-hoc signing"
   codesign --force --sign - "$APP" || echo "(codesign failed; app still runnable via right-click → Open)"
 fi

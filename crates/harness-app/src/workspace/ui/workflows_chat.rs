@@ -1344,6 +1344,9 @@ impl HarnessWorkspace {
             .min_w(px(200.0))
             .max_h(px(320.0))
             .overflow_y_scroll()
+            // The page under the open list would scroll with it (gpui
+            // scrolls every box under the pointer): keep the wheel here.
+            .on_scroll(|_, _, cx| cx.stop_propagation())
             .p(px(4.0))
             .rounded_md()
             .bg(hx.surface2)

@@ -21,8 +21,9 @@ impl HarnessWorkspace {
         let prefs_path = data_dir.join("prefs.json");
         let prefs = load_prefs(&prefs_path);
         crate::link_routing::set_routing_enabled(prefs.links_in_browser_tab);
+        // Off the UI thread: it reads and writes in other tools' folders.
+        crate::oo_skill::sync_in_background(prefs.teach_oo);
         crate::browser_pane::set_inspector_placement(prefs.inspector_placement);
-        let reg_path = data_dir.join("registry.json");
         let panes_path = data_dir.join("panes.json");
         let mut panes_state = crate::panes_state::load(&panes_path);
         let has_tmux = crate::tmux::has_tmux();
@@ -36,20 +37,7 @@ impl HarnessWorkspace {
             save_repos(&repos_path, &repo_roots);
         }
 
-        let mut registry = Registry::load(&reg_path).unwrap_or_else(|e| {
-            log::warn!("registry load failed ({e}); starting empty");
-            Registry::new_at(&reg_path)
-        });
-        let tasks_path = data_dir.join("tasks.json");
-        let mut task_store = TaskStore::load(&tasks_path).unwrap_or_else(|e| {
-            log::warn!("tasks load failed ({e}); starting empty");
-            TaskStore::new_at(&tasks_path)
-        });
-        match migrate_worktrees_to_tasks(&mut registry, &mut task_store) {
-            Ok(n) if n > 0 => log::info!("migrated {n} worktrees to single-member tasks"),
-            Ok(_) => {}
-            Err(e) => log::warn!("worktree→task migration failed: {e}"),
-        }
+        let (registry, task_store) = load_records(&data_dir);
         {
             let homes: Vec<(String, String)> = task_store
                 .active()
@@ -78,6 +66,11 @@ impl HarnessWorkspace {
             data.forge_branches(),
             PollerConfig::default(),
         );
+
+        // `GhCli::new` probes `gh --version`: on the watcher's thread, not
+        // this one.
+        let (pr_watcher, pr_watch_rx) =
+            forge::PrWatcher::spawn_with(GhCli::new, Duration::from_secs(120));
 
         // One bus for every adapter's signal (§4.6). The sidebar pill, the
         // status bar, and the notifier each take their own subscription, so it
@@ -156,7 +149,6 @@ impl HarnessWorkspace {
         #[cfg(target_os = "macos")]
         let (device_to_ui, mut device_from_stream) = futures::channel::mpsc::unbounded();
 
-        let (a2a_change_tx, a2a_change_rx) = crossbeam_channel::bounded::<()>(1);
         let (a2a_inbox_tx, a2a_inbox_rx) =
             crossbeam_channel::unbounded::<a2a_broker::InboxDelivery>();
 
@@ -188,6 +180,12 @@ impl HarnessWorkspace {
             expanded: std::collections::HashSet::new(),
             diff_focus: None,
             hooks_edit: None,
+            legacy_hooks: Vec::new(),
+            legacy_hooks_check: 0,
+            legacy_notice_hidden: false,
+            hooks_move: None,
+            hooks_moving: Default::default(),
+            agent_signal_open: Default::default(),
             diff_selection: None,
             diff_selecting: false,
             review: crate::diff_review::ReviewNotes::load(
@@ -247,9 +245,18 @@ impl HarnessWorkspace {
             factory_wanted: None,
             start_specialists: None,
             task_brokers: HashMap::new(),
-            a2a_change_tx,
+            oo_token_slot: Default::default(),
             a2a_inbox_tx,
             a2a_pending_inject: HashMap::new(),
+            oo: None,
+            oo_spawn_requests: Vec::new(),
+            oo_spawn_card: None,
+            oo_spawn_answering: Default::default(),
+            oo_helpers: HashMap::new(),
+            agent_activity: None,
+            factory_reader: None,
+            agent_activity_opens: 0,
+            archived_restore_checks: 0,
             brief_pending: std::collections::HashSet::new(),
             missing_agents: Default::default(),
             restart_tried: Default::default(),
@@ -272,6 +279,9 @@ impl HarnessWorkspace {
             edit_prompt: None,
             ending: HashMap::new(),
             end_confirm: None,
+            merge_dialog: None,
+            archived_tasks: None,
+            restoring_task: None,
             hook_trust: None,
             note: String::new(),
             note_at: None,
@@ -280,6 +290,11 @@ impl HarnessWorkspace {
             agent_status: HashMap::new(),
             remote: super::remote::RemoteRuntime::new(&data_dir),
             _poller: Some(poller),
+            pr_watcher: Some(pr_watcher),
+            pr_watch: HashMap::new(),
+            pr_news_card: None,
+            pr_news_sending: Default::default(),
+            merging_prs: Default::default(),
             status_source,
             diff_watch,
             git_watch,
@@ -350,6 +365,7 @@ impl HarnessWorkspace {
             confirm_removal: None,
             factory,
             linear: Default::default(),
+            github: Default::default(),
         };
         // Before the warnings, so a broken workflow file is the note left
         // on screen; each stall still raises its own alert.
@@ -357,6 +373,7 @@ impl HarnessWorkspace {
         this.factory_abort_rebases_left_on_load(cx);
         this.factory_sweep_pretrust(cx);
         this.linear_check_signed_in(cx);
+        this.github_check_ready(cx);
         this.reload_factory_board(cx);
         if !factory_warnings.is_empty() {
             for warning in &factory_warnings {
@@ -369,7 +386,15 @@ impl HarnessWorkspace {
         // reloads GlobalTheme from ThemeSettings. Sync ThemeSettings first so
         // that reload cannot swap the editor to One Light while chrome is dark.
         this.apply_appearance(cx);
+        // Before any pane restores (and saves): which agent tabs are helpers.
+        this.oo_helpers = oo_hub::helpers_in(&this.panes_state);
+        // The hub first, so an agent the restore launches fresh gets its
+        // `oo` token (a launched process can't take env afterwards).
+        this.oo_start(window, cx);
         this.ensure_pane(window, cx);
+        // After the selected pane restored: the hub drops tokens of agent
+        // tabs that did not survive, so it needs to know which did.
+        this.oo_after_restore(cx);
         // What this machine can actually do, probed off the UI thread so startup
         // does not stall waiting on up to nine CLI `--version` subprocesses.
         // Opens when something Required is missing (and then it cannot be
@@ -413,6 +438,9 @@ impl HarnessWorkspace {
         // The cards were built without `git status` (see `WorkspaceData::build`);
         // fill their badges in off-thread.
         this.refresh_status_live(cx);
+        // Projects whose setup scripts are still in their folder: the
+        // sidebar offers to move them.
+        this.check_legacy_hooks(cx);
         if this.prefs.diff_open
             && matches!(this.prefs.tool_tab, ToolTab::Files | ToolTab::Git)
             && this.files_sub_tab != FilesSubTab::Search
@@ -552,29 +580,23 @@ impl HarnessWorkspace {
         })
         .detach();
 
-        // A2A broker task-state changes: the delegation chip in the chrome
-        // and the sidebar's connector lines.
         cx.spawn(async move |view, cx| {
             loop {
-                match a2a_change_rx.try_recv() {
-                    Ok(()) => {
-                        while a2a_change_rx.try_recv().is_ok() {}
+                match pr_watch_rx.try_recv() {
+                    Ok(report) => {
                         if view
-                            .update(cx, |ws, cx| {
-                                ws.observe_a2a_links();
-                                cx.notify()
-                            })
+                            .update(cx, |ws, cx| ws.apply_pr_watch(report, cx))
                             .is_err()
                         {
                             break;
                         }
                     }
-                    Err(crossbeam_channel::TryRecvError::Empty) => {
+                    Err(e) if e.is_empty() => {
                         cx.background_executor()
-                            .timer(Duration::from_millis(250))
-                            .await;
+                            .timer(Duration::from_millis(400))
+                            .await
                     }
-                    Err(crossbeam_channel::TryRecvError::Disconnected) => break,
+                    Err(_) => break,
                 }
             }
         })
@@ -586,7 +608,7 @@ impl HarnessWorkspace {
                 match a2a_inbox_rx.try_recv() {
                     Ok(delivery) => {
                         if view
-                            .update(cx, |ws, _cx| ws.deliver_a2a_inbox(delivery))
+                            .update(cx, |ws, cx| ws.deliver_a2a_inbox(delivery, cx))
                             .is_err()
                         {
                             break;
@@ -790,8 +812,11 @@ impl HarnessWorkspace {
             cx.spawn(async move |view, cx| {
                 loop {
                     cx.background_executor().timer(Duration::from_secs(3)).await;
-                    let Ok(expected) = view.update(cx, |ws, _| ws.task_panes_expecting_agents())
-                    else {
+                    // Helpers' sessions aside: a running helper is not its
+                    // pane's agent, and must not hide a dead one.
+                    let Ok((expected, helpers)) = view.update(cx, |ws, _| {
+                        (ws.task_panes_expecting_agents(), ws.oo_helpers.clone())
+                    }) else {
                         break;
                     };
                     if expected.is_empty() {
@@ -801,7 +826,10 @@ impl HarnessWorkspace {
                         .background_spawn(async move { crate::tmux::pane_commands() })
                         .await;
                     let Some(panes) = panes else { continue };
-                    let missing = crate::tmux::missing_agent_keys(&expected, &panes);
+                    let missing = crate::tmux::missing_agent_keys(
+                        &expected,
+                        &oo_hub::without_helper_sessions(panes.clone(), &helpers),
+                    );
                     if view
                         .update(cx, |ws, cx| {
                             // What tmux showed for a pane as it turns STOPPED,
@@ -969,5 +997,65 @@ impl HarnessWorkspace {
         .detach();
 
         this
+    }
+}
+
+/// The worktree registry and task store under `data_dir`, each empty when it
+/// can't be read.
+///
+/// Read as saved. Launches used to turn every worktree no task owns into a
+/// one-project task (`worktrees::migrate_worktrees_to_tasks`, for registries
+/// from before tasks); now such a worktree is a project's plain worktree (a
+/// PROJECTS row's `+`) and stays one, listed under its project.
+fn load_records(data_dir: &Path) -> (Registry, TaskStore) {
+    let reg_path = data_dir.join("registry.json");
+    let registry = Registry::load(&reg_path).unwrap_or_else(|e| {
+        log::warn!("registry load failed ({e}); starting empty");
+        Registry::new_at(&reg_path)
+    });
+    let tasks_path = data_dir.join("tasks.json");
+    let task_store = TaskStore::load(&tasks_path).unwrap_or_else(|e| {
+        log::warn!("tasks load failed ({e}); starting empty");
+        TaskStore::new_at(&tasks_path)
+    });
+    (registry, task_store)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use worktrees::{Avatar, WorktreeEntry};
+
+    /// A project's plain worktree is still one after a relaunch: not turned
+    /// into a one-project task under TASKS.
+    #[test]
+    fn a_plain_worktree_stays_task_less_across_launches() {
+        let tmp = tempfile::tempdir().unwrap();
+        let mut registry = Registry::new_at(tmp.path().join("registry.json"));
+        registry
+            .add(WorktreeEntry {
+                id: "app/x".into(),
+                repo: "app".into(),
+                repo_root: tmp.path().join("app"),
+                branch: "feat/x".into(),
+                avatar: Avatar::from_slug("x"),
+                name: "x".into(),
+                task_slug: "x".into(),
+                path: tmp.path().join("wt/app/x"),
+                session_file: None,
+                pr_number: None,
+                created_at: "100".into(),
+                archived: false,
+                agent_kind: AgentKind::default(),
+                task_id: None,
+                archived_at: None,
+            })
+            .unwrap();
+        registry.save().unwrap();
+
+        let (registry, task_store) = load_records(tmp.path());
+        assert_eq!(registry.get("app/x").unwrap().task_id, None);
+        assert!(task_store.tasks().is_empty());
+        assert!(!tmp.path().join("tasks.json").exists());
     }
 }

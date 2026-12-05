@@ -15,6 +15,7 @@
 
 mod git;
 mod hooks;
+mod hooks_move;
 mod login_shell;
 mod registry;
 mod runner;
@@ -22,14 +23,19 @@ mod tasks;
 
 pub use git::{
     is_safe_ref, Change, Diff, DiffFile, GitError, GitStatus, GitWorktrees, PushState,
-    RebaseOutcome, WorktreeListEntry, MAX_UNTRACKED_FILES,
+    RebaseOutcome, WorktreeListEntry, MAX_UNTRACKED_FILES, READ_ONLY_HARDENING,
 };
 pub use hooks::{
-    classify_hook_script, clear_local_hooks, committed_hooks_path, ensure_hook_script,
+    classify_hook_script, clear_hooks, committed_hooks_path, ensure_hook_script, has_home_hooks,
     format_visible_setup_runner, hook_script_path, local_hooks_base, local_hooks_path,
     local_scripts_dir, merge_hooks_replace, repo_hooks_base, repo_scripts_dir, shell_export_line,
-    visible_setup_shell_line, write_visible_setup_runner, HookEnv, HookLayer, HookPhase,
-    HookScriptPhase, HookTrust, HooksConfig, HooksError, HooksFile, TaskHooks,
+    visible_setup_shell_line, write_visible_setup_runner, HookEnv, HookPhase, HookScriptPhase,
+    HookTrust, HooksConfig, HooksError, HooksFile, TaskHooks,
+};
+pub use hooks_move::{
+    legacy_repo_hooks, move_repo_hooks_home, repo_hooks_need_move, scan_repo_hooks, MoveOutcome,
+    MoveReport,
+    RepoHookFile, FROM_REPO_DIR,
 };
 pub use login_shell::interactive_login_command;
 pub use registry::{
@@ -37,13 +43,13 @@ pub use registry::{
 };
 pub use runner::{CommandOutput, CommandRunner, SystemRunner};
 pub use tasks::{
-    archive_task, attached_images_section, create_task, delete_task, ensure_task_agent_context,
+    archive_task, restore_block, restore_task, worktree_restore_block, attached_images_section, create_task, delete_task, ensure_task_agent_context, ensure_task_agent_context_for,
     migrate_worktrees_to_tasks, mirror_attachments, read_task_attachments, read_task_brief,
     replace_attachments, save_attachments, task_agent_context, task_agent_context_path,
-    task_agent_context_with_a2a, task_attachments_dir, task_brief_path, task_coordinator_dir,
+    task_agent_context_md, task_attachments_dir, task_brief_path, task_coordinator_dir,
     task_name_slug, task_needs_agent_context, worktree_attachment_paths, worktree_attachments_dir,
-    write_task_agent_context, write_task_agent_context_with_a2a, write_task_brief, read_task_linear,
-    write_task_linear, A2aContextInfo, Attachment, LinearTicketRef, CreateTaskMember, CreateTaskRequest, Task, TaskError, TaskMember, TaskStore,
+    write_task_agent_context, write_task_brief, read_task_linear,
+    write_task_linear, read_task_github, write_task_github, GithubIssueRef, Attachment, LinearTicketRef, CreateTaskMember, CreateTaskRequest, Task, TaskError, TaskMember, TaskStore,
 };
 
 use std::path::{Path, PathBuf};
@@ -59,7 +65,8 @@ pub struct CreateRequest {
     pub branch: String,
     /// Base ref to branch from (e.g. `origin/main`); `None` = current HEAD.
     pub base_ref: Option<String>,
-    /// ISO-8601 timestamp (caller-supplied — no clock in this crate).
+    /// Creation time in epoch seconds, as the app writes it (caller-supplied
+    /// — no clock in this crate).
     pub created_at: String,
     /// Which agent CLI this worktree will run (§4.5). Defaults to pi.
     pub agent_kind: AgentKind,
@@ -73,6 +80,28 @@ pub enum WorktreeError {
     Io(std::io::Error),
     /// The referenced worktree id is not in the registry.
     NotFound(String),
+    /// A restore that would refuse before touching anything.
+    Restore(RestoreBlock),
+}
+
+/// Why an archived worktree cannot be restored.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum RestoreBlock {
+    /// Something already lives at the worktree's old path.
+    PathExists(PathBuf),
+    /// The branch is neither local nor on origin.
+    BranchGone(String),
+}
+
+impl std::fmt::Display for RestoreBlock {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            RestoreBlock::PathExists(path) => {
+                write!(f, "Its folder {} already exists", path.display())
+            }
+            RestoreBlock::BranchGone(branch) => write!(f, "Its branch {branch} is gone"),
+        }
+    }
 }
 
 impl std::fmt::Display for WorktreeError {
@@ -82,6 +111,7 @@ impl std::fmt::Display for WorktreeError {
             WorktreeError::Registry(e) => write!(f, "{e}"),
             WorktreeError::Io(e) => write!(f, "{e}"),
             WorktreeError::NotFound(id) => write!(f, "worktree {id:?} not found"),
+            WorktreeError::Restore(block) => write!(f, "{block}"),
         }
     }
 }
@@ -168,6 +198,7 @@ impl<R: CommandRunner> Manager<R> {
             archived: false,
             agent_kind: req.agent_kind,
             task_id: None,
+            archived_at: None,
         };
         self.registry.add(entry)?;
         Ok(id)
@@ -189,6 +220,41 @@ impl<R: CommandRunner> Manager<R> {
         self.git.remove_worktree(&repo_root, &path)?;
         self.registry.mark_archived(id)?;
         self.registry.save()?;
+        Ok(())
+    }
+
+    /// Restore an archived worktree at its recorded path on its recorded
+    /// branch: the local branch if it exists, else `origin/<branch>`. Never
+    /// overwrites an existing path.
+    pub fn restore(&mut self, id: &str) -> Result<(), WorktreeError> {
+        let entry = self
+            .registry
+            .get(id)
+            .ok_or_else(|| WorktreeError::NotFound(id.to_string()))?
+            .clone();
+        if entry.path.exists() {
+            return Err(WorktreeError::Restore(RestoreBlock::PathExists(entry.path)));
+        }
+        if self.git.local_branch_exists(&entry.repo_root, &entry.branch) {
+            self.git
+                .add_existing_worktree(&entry.repo_root, &entry.path, &entry.branch)?;
+        } else if self.git.remote_has_branch(&entry.repo_root, &entry.branch)? {
+            self.git
+                .add_worktree_from_remote(&entry.repo_root, &entry.path, &entry.branch)?;
+        } else {
+            return Err(WorktreeError::Restore(RestoreBlock::BranchGone(
+                entry.branch,
+            )));
+        }
+        self.registry.mark_active(id)?;
+        if let Err(error) = self.registry.save() {
+            // Undo this restore, or its folder would block the next one
+            // (a caller rolls back only the members that succeeded).
+            let _ = self.git.remove_worktree(&entry.repo_root, &entry.path);
+            let _ = self.registry.mark_archived(id);
+            let _ = self.registry.set_archived_at(id, entry.archived_at);
+            return Err(error.into());
+        }
         Ok(())
     }
 

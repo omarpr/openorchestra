@@ -130,7 +130,7 @@ impl HarnessWorkspace {
                         .flex()
                         .size_full()
                         .child(ws.clone());
-                    if self.hooks_edit.is_some() {
+                    if self.hooks_edit.as_ref().is_some_and(|h| !h.legacy) {
                         div()
                             .flex()
                             .flex_col()
@@ -211,6 +211,7 @@ impl HarnessWorkspace {
             .min_w_0()
             .bg(hx.bg0)
             .children(r.task_id.as_deref().and_then(|t| self.render_factory_bar(t, hx, cx)))
+            .children(self.render_hooks_legacy_bar(hx, cx))
             .child(strip)
             .child(div().flex_1().h_full().min_h_0().child(content))
             .into_any_element()
@@ -229,9 +230,11 @@ impl HarnessWorkspace {
     }
 
     /// Where the tab strip's menus drop down from: below the top bar, the
-    /// factory run bar when it shows, and the strip.
+    /// factory run bar and the move-scripts bar when they show, and the strip.
     fn tab_menu_top(&self) -> Pixels {
-        px(72.0 + if self.factory_bar_shown() { FACTORY_BAR_H } else { 0.0 })
+        px(72.0
+            + if self.factory_bar_shown() { FACTORY_BAR_H } else { 0.0 }
+            + if self.hooks_legacy_bar_shown() { super::hooks_move::LEGACY_BAR_H } else { 0.0 })
     }
 
     /// One line above the tab strip while the task's newest factory run is
@@ -340,17 +343,17 @@ impl HarnessWorkspace {
     }
 
     /// Chrome above the editor when editing a project hook script: pick
-    /// Repo vs Local and Setup vs Teardown without exposing TOML.
+    /// Setup vs Teardown without exposing TOML.
     fn render_hooks_bar(&self, hx: &HarnessTheme, cx: &mut Context<Self>) -> impl IntoElement {
-        let Some((repo, layer, phase)) = self.hooks_edit.clone() else {
+        let Some(edit) = self.hooks_edit.clone() else {
             return div();
         };
+        let (repo, phase) = (edit.repo, edit.phase);
         let chip = |id: &'static str,
                     label: &'static str,
                     active: bool,
                     repo: String,
-                    next_phase: HookScriptPhase,
-                    next_layer: HookLayer| {
+                    next_phase: HookScriptPhase| {
             div()
                 .id(id)
                 .px_1p5()
@@ -365,9 +368,10 @@ impl HarnessWorkspace {
                 .hover(|d| d.bg(hx.surface_hover))
                 .child(label)
                 .on_click(cx.listener(move |ws, _, window, cx| {
-                    ws.open_project_hooks(&repo, next_phase, next_layer, window, cx);
+                    ws.open_project_hooks(&repo, next_phase, window, cx);
                 }))
         };
+        let clear_repo = repo.clone();
 
         div()
             .flex()
@@ -384,33 +388,15 @@ impl HarnessWorkspace {
                     .text_xs()
                     .font_family(hx.font_mono)
                     .text_color(hx.tx2)
-                    .child(format!("{repo} hooks")),
+                    .child(format!("{repo} setup scripts")),
             )
             .child(div().flex_1())
-            .child(chip(
-                "hooks-repo",
-                "Repo",
-                layer == HookLayer::Repo,
-                repo.clone(),
-                phase,
-                HookLayer::Repo,
-            ))
-            .child(chip(
-                "hooks-local",
-                "Local",
-                layer == HookLayer::Local,
-                repo.clone(),
-                phase,
-                HookLayer::Local,
-            ))
-            .child(div().w(px(1.0)).h(px(14.0)).bg(hx.border))
             .child(chip(
                 "hooks-setup",
                 "Setup",
                 phase == HookScriptPhase::Setup,
                 repo.clone(),
                 HookScriptPhase::Setup,
-                layer,
             ))
             .child(chip(
                 "hooks-teardown",
@@ -418,29 +404,25 @@ impl HarnessWorkspace {
                 phase == HookScriptPhase::Teardown,
                 repo.clone(),
                 HookScriptPhase::Teardown,
-                layer,
             ))
-            .when(layer == HookLayer::Local, |d| {
-                let clear_repo = repo.clone();
-                d.child(
-                    div()
-                        .id("hooks-clear-local")
-                        .px_1p5()
-                        .py_0p5()
-                        .rounded_md()
-                        .text_xs()
-                        .text_color(hx.red)
-                        .border_1()
-                        .border_color(hx.border)
-                        .cursor_pointer()
-                        .tooltip(tip("Remove local override (back to repo scripts)"))
-                        .hover(|h| h.bg(hx.surface_hover))
-                        .child("Clear local")
-                        .on_click(cx.listener(move |ws, _, window, cx| {
-                            ws.clear_project_local_hooks(&clear_repo, window, cx);
-                        })),
-                )
-            })
+            .child(
+                div()
+                    .id("hooks-clear")
+                    .px_1p5()
+                    .py_0p5()
+                    .rounded_md()
+                    .text_xs()
+                    .text_color(hx.red)
+                    .border_1()
+                    .border_color(hx.border)
+                    .cursor_pointer()
+                    .tooltip(tip("Remove this project's setup and teardown scripts"))
+                    .hover(|h| h.bg(hx.surface_hover))
+                    .child("Clear")
+                    .on_click(cx.listener(move |ws, _, _, cx| {
+                        ws.request_removal(Removal::HookScripts(clear_repo.clone()), cx);
+                    })),
+            )
             .child(
                 div()
                     .id("hooks-done")
@@ -593,6 +575,11 @@ impl HarnessWorkspace {
         let onto = tab.id;
         let pinned = tab.pinned();
         let (icon, label) = self.tab_face(hx, tab, active);
+        // An `oo` helper: "helper of <caller>".
+        let helper_of = tab
+            .agent
+            .as_ref()
+            .and_then(|_| self.oo_helper_tooltip(tab.id));
         let ghost_label = label.clone();
         let ghost_theme = hx.clone();
         let hover_bg = hx.surface_hover;
@@ -694,6 +681,7 @@ impl HarnessWorkspace {
                 )
             })
             .child(label)
+            .when_some(helper_of, |d, of| d.tooltip(tip(of)))
             .when(!pinned, |d| d.child(
                 div()
                     .id(("tab-close", tab.id as usize))

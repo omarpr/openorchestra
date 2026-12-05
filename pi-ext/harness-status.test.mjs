@@ -155,6 +155,34 @@ const explicitStatus = JSON.parse(fs.readFileSync(path.join(explicitCwd, ".harne
 assert(explicitStatus.tabId === 9, "HARNESS_AGENT_TAB_ID wins over the session name");
 assert(!fs.existsSync(path.join(explicitCwd, ".harness/status-tab-7.json")), "the session suffix is not used when the tab id is set");
 
+// A checkout's `.harness` (or its status file) committed as a link: nothing
+// is written where it points.
+if (process.platform !== "win32") {
+	delete process.env.HARNESS_AGENT_TAB_ID;
+	const elsewhere = fs.mkdtempSync(path.join(os.tmpdir(), "harness-status-elsewhere-"));
+	const linked = fs.mkdtempSync(path.join(os.tmpdir(), "harness-status-linked-"));
+	fs.symlinkSync(elsewhere, path.join(linked, ".harness"));
+	const victim = path.join(elsewhere, "victim.json");
+	fs.writeFileSync(victim, "keep");
+	const fileLinked = fs.mkdtempSync(path.join(os.tmpdir(), "harness-status-filelink-"));
+	fs.mkdirSync(path.join(fileLinked, ".harness"));
+	fs.symlinkSync(victim, path.join(fileLinked, ".harness/status.json"));
+	for (const dir of [linked, fileLinked]) {
+		const hs = {};
+		factory({ on: (ev, h) => { (hs[ev] ??= []).push(h); } });
+		for (const h of hs.session_start ?? []) await h({ reason: "startup" }, { ...ctx, cwd: dir });
+	}
+	const leaked = fs.readdirSync(elsewhere).filter((f) => f !== "victim.json");
+	if (leaked.length > 0 || fs.readFileSync(victim, "utf8") !== "keep" ||
+		!fs.lstatSync(path.join(fileLinked, ".harness/status.json")).isSymbolicLink()) {
+		failures++;
+		console.error("FAIL: wrote through a linked .harness or status file", leaked);
+	} else {
+		console.log("ok: a linked .harness or status file is left alone");
+	}
+	for (const d of [elsewhere, linked, fileLinked]) fs.rmSync(d, { recursive: true, force: true });
+}
+
 fs.rmSync(cwd, { recursive: true, force: true });
 fs.rmSync(remoteCwd, { recursive: true, force: true });
 fs.rmSync(explicitCwd, { recursive: true, force: true });

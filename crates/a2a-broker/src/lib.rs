@@ -18,7 +18,6 @@ mod store;
 pub use audit::AuditLog;
 pub use bridge::{Bridge, BridgeEvent, FileBridge, InboxDelivery, InboxMessage};
 pub use card::{agent_card_for_member, orchestrator_card, AgentCard, AgentSkill};
-pub use credentials::BrokerCredentials;
 pub use http::{BrokerHandle, BrokerServer};
 pub use protocol::{
     Artifact, Message, MessagePart, Role, SendMessageParams, Task, TaskState, TaskStatus,
@@ -44,8 +43,6 @@ pub struct BrokerConfig {
     /// Tenant that receives un-addressed messages (the coordinator).
     pub coordinator_tenant: String,
     pub members: Vec<MemberEndpoint>,
-    /// Bearer token required on JSON-RPC and card endpoints.
-    pub api_key: String,
     /// Directory for audit + inbox/outbox (`…/tasks/<slug>/a2a`).
     pub a2a_dir: PathBuf,
     /// Bind address; must be loopback for v1.
@@ -60,9 +57,21 @@ pub struct MemberEndpoint {
     pub is_coordinator: bool,
 }
 
+/// Decides whether a bearer token may use a task's broker. The app passes
+/// the `oo` hub's check (a live agent token of this task); there is no
+/// per-task key any more.
+pub type TokenCheck = Arc<dyn Fn(&str) -> bool + Send + Sync>;
+
+/// A check that refuses every token: what a broker has until it is given one.
+pub fn deny_all_tokens() -> TokenCheck {
+    Arc::new(|_: &str| false)
+}
+
 /// Shared broker state behind the HTTP server.
 pub struct BrokerState {
     pub config: BrokerConfig,
+    /// Authenticates every endpoint but `/health`.
+    pub token_check: TokenCheck,
     pub tasks: Mutex<TaskStore>,
     pub bridge: Arc<dyn Bridge>,
     pub audit: Mutex<AuditLog>,
@@ -95,12 +104,19 @@ impl BrokerState {
         let audit = AuditLog::open(config.a2a_dir.join("audit.jsonl"))?;
         Ok(BrokerState {
             config,
+            token_check: deny_all_tokens(),
             tasks: Mutex::new(TaskStore::default()),
             bridge,
             audit: Mutex::new(audit),
             on_change,
             on_inbox,
         })
+    }
+
+    /// Authenticate with `check` instead of refusing everyone.
+    pub fn with_token_check(mut self, check: TokenCheck) -> Self {
+        self.token_check = check;
+        self
     }
 
     pub fn notify_change(&self) {
@@ -125,11 +141,6 @@ impl BrokerState {
     pub fn base_url(&self) -> String {
         format!("http://{}", self.config.bind)
     }
-}
-
-/// Generate a random API key for a task broker.
-pub fn generate_api_key() -> String {
-    format!("oo-{}", uuid::Uuid::new_v4())
 }
 
 /// Encode a worktree id for use as a single URL path segment (`/` → `%2F`).

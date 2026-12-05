@@ -37,6 +37,17 @@ impl SidebarSection {
         }
     }
 
+    /// What the header shows: the label, except where the label alone
+    /// would be ambiguous. ARCHIVED lists removed projects, while the
+    /// sidebar's "Archived tasks & worktrees" entry is a different list, so
+    /// its header says which. The label stays the persistence key.
+    pub(crate) fn title(self) -> &'static str {
+        match self {
+            Self::Archived => "ARCHIVED PROJECTS",
+            other => other.label(),
+        }
+    }
+
     /// Whether the section starts collapsed. ARCHIVED does: it is a list you
     /// reach into now and then, and open by default it grows with every
     /// archive and eats the height PROJECTS scrolls in.
@@ -172,7 +183,7 @@ impl HarnessWorkspace {
                     .text_xs()
                     .font_weight(gpui::FontWeight::SEMIBOLD)
                     .text_color(hx.tx2)
-                    .child(label),
+                    .child(section.title()),
             )
             .children(action)
     }
@@ -526,6 +537,73 @@ impl HarnessWorkspace {
             .into_any_element()
     }
 
+    /// The sidebar's **Archived tasks & worktrees (N)** entry, at its foot in the Workflows
+    /// entry's row style: opens the Archived list. N counts archived tasks
+    /// and projects' plain worktrees; `None` when there are none.
+    fn render_archived_tasks_entry(
+        &self,
+        hx: &HarnessTheme,
+        cx: &mut Context<Self>,
+    ) -> Option<AnyElement> {
+        let n = self.archived_count();
+        if n == 0 {
+            return None;
+        }
+        let selected = self.archived_tasks.is_some();
+        let label = archived_entry_label(n);
+        Some(
+            div()
+                .flex_none()
+                .border_t_1()
+                .border_color(hx.border)
+                .py_1()
+                .child(
+                    div()
+                        .id("sidebar-archived-tasks")
+                        .role(gpui::Role::Button)
+                        .aria_label(label.clone())
+                        .flex()
+                        .items_center()
+                        .gap_2()
+                        .mx_1()
+                        .px_2()
+                        .py_1()
+                        .rounded_md()
+                        .when(selected, |d| {
+                            d.bg(selected_row_bg(hx))
+                                .border_l_2()
+                                .border_color(hx.accent)
+                                .pl(px(6.0))
+                        })
+                        .cursor_pointer()
+                        .hover({
+                            let bg = row_hover_bg(hx, selected);
+                            move |d| d.bg(bg)
+                        })
+                        .on_click(
+                            cx.listener(|ws, _, window, cx| ws.open_archived_tasks(window, cx)),
+                        )
+                        .child(
+                            svg()
+                                .path("icons/archive.svg")
+                                .size(px(14.0))
+                                .flex_none()
+                                .text_color(if selected { hx.accent } else { hx.tx1 }),
+                        )
+                        .child(
+                            div()
+                                .flex_1()
+                                .min_w_0()
+                                .text_sm()
+                                .font_weight(gpui::FontWeight::SEMIBOLD)
+                                .text_color(hx.tx0)
+                                .child(label),
+                        ),
+                )
+                .into_any_element(),
+        )
+    }
+
     pub(crate) fn render_sidebar(
         &self,
         hx: &HarnessTheme,
@@ -567,6 +645,7 @@ impl HarnessWorkspace {
             }
             column = column
                 .child(div().flex_1())
+                .children(self.render_archived_tasks_entry(hx, cx))
                 .when(!self.archived_repos.is_empty(), |d| {
                     d.child(self.render_archived(hx, cx))
                 });
@@ -659,6 +738,8 @@ impl HarnessWorkspace {
         column = column
             .child(tasks_col)
             .child(projects)
+            .children(self.render_legacy_hooks_notice(hx, cx))
+            .children(self.render_archived_tasks_entry(hx, cx))
             .when(!self.archived_repos.is_empty(), |d| {
                 d.child(self.render_archived(hx, cx))
             });
@@ -731,6 +812,14 @@ impl HarnessWorkspace {
             .filter(|_| !multi)
             .and_then(|member| self.worktree_pull_request(&member.worktree_id, &member.branch));
         let menu_pr = pr_menu_target(task_pr);
+        let menu_merge = task.members.first().filter(|_| !multi).and_then(|member| {
+            super::merge_dialog::merge_target(
+                &task.id,
+                &member.worktree_id,
+                task_pr,
+                self.factory_run_owns_member(&task.id, &member.path),
+            )
+        });
         let coord_focused = multi
             && !self.center_covered()
             && self.focused_coordinator_task().as_deref() == Some(task.id.as_str());
@@ -747,7 +836,7 @@ impl HarnessWorkspace {
             crate::conductor::Look::Rest
         };
         let a2a_rows = if multi {
-            self.a2a_rows_for(&task.id)
+            self.oo_link_rows_for(&task.id)
         } else {
             Vec::new()
         };
@@ -873,6 +962,7 @@ impl HarnessWorkspace {
                     ws.menu = Some(CardMenu {
                         id: Some(menu_id.clone()),
                         pr: menu_pr.clone(),
+                        merge: menu_merge.clone(),
                         x: pos.x,
                         y: pos.y,
                     });
@@ -1038,7 +1128,7 @@ impl HarnessWorkspace {
                                         .border_1()
                                         .border_color(hx.amber)
                                         .text_color(hx.amber)
-                                        .child(format!("{a2a_active} A2A")),
+                                        .child(format!("{a2a_active} asking")),
                                 )
                             })
                             .when(multi, |d| d.children(git_counts(hx, 0, 0, task.dirty)))
@@ -1094,6 +1184,12 @@ impl HarnessWorkspace {
             let label = m.repo.clone();
             let pr = self.worktree_pull_request(&m.worktree_id, &m.branch);
             let pr_for_menu = pr_menu_target(pr);
+            let merge_for_menu = super::merge_dialog::merge_target(
+                &task.id,
+                &m.worktree_id,
+                pr,
+                self.factory_run_owns_member(&task.id, &m.path),
+            );
             let member_menu_id = tid.clone();
             members = members.child(
                 div()
@@ -1141,6 +1237,7 @@ impl HarnessWorkspace {
                             ws.menu = Some(CardMenu {
                                 id: Some(member_menu_id.clone()),
                                 pr: pr_for_menu.clone(),
+                                merge: merge_for_menu.clone(),
                                 x: ev.position.x,
                                 y: ev.position.y,
                             });
@@ -1211,6 +1308,10 @@ impl HarnessWorkspace {
             .map(IntoElement::into_any_element),
         );
         out.extend(pr.map(|pr| pr_badge(hx, pr).into_any_element()));
+        // What is new on the PR: reviews, failed CI, a conflict.
+        out.extend(self.pr_news_chip(hx, &task.id, &m.worktree_id, cx));
+        // An agent asks for a helper here (`oo spawn`): the approval card.
+        out.extend(self.spawn_request_chip(hx, &task.id, &m.worktree_id, cx));
         // The factory rated the PR's change high: said beside it.
         out.extend(
             pr.and_then(|pr| self.factory_tile_risk(&task.id, pr.number))
@@ -1437,6 +1538,44 @@ impl HarnessWorkspace {
                     }),
                 ))
             })
+            // Under Open: a task's open or draft PR only (`merge_target`).
+            .when_some(menu.merge.clone(), |d, target| {
+                let number = target.number;
+                d.child(self.menu_item(
+                    hx,
+                    &format!("Merge pull request #{number}…"),
+                    false,
+                    cx.listener(move |ws, _, _, cx| {
+                        cx.stop_propagation();
+                        ws.menu = None;
+                        ws.open_merge_dialog(target.clone(), cx);
+                    }),
+                ))
+            })
+            // What the task's (or a plain worktree's) agents said to each
+            // other (`oo`), by the scope they act for.
+            .when_some(
+                menu.id.as_deref().and_then(|id| {
+                    if self.task_store.get(id).is_some() {
+                        Some(id.to_string())
+                    } else {
+                        self.plain_worktree(id)
+                            .map(|e| crate::workspace::plain_scope::worktree_scope_id(&e.id))
+                    }
+                }),
+                |d, task_id| {
+                    d.child(self.menu_item(
+                        hx,
+                        "Agent activity",
+                        false,
+                        cx.listener(move |ws, _, _, cx| {
+                            cx.stop_propagation();
+                            ws.menu = None;
+                            ws.open_agent_activity(&task_id, cx);
+                        }),
+                    ))
+                },
+            )
             .when_some(menu.id.clone(), |d, rename_id| {
                 let archive_id = rename_id.clone();
                 let del_id = rename_id.clone();
@@ -1504,7 +1643,11 @@ impl HarnessWorkspace {
             })
     }
 
-    fn worktree_pull_request(&self, worktree_id: &str, branch: &str) -> Option<&forge::PrInfo> {
+    pub(crate) fn worktree_pull_request(
+        &self,
+        worktree_id: &str,
+        branch: &str,
+    ) -> Option<&forge::PrInfo> {
         let worktree = self.manager.registry.get(worktree_id)?;
         self.branch_status(&worktree.repo_root, branch)?.pr.as_ref()
     }
@@ -1535,6 +1678,12 @@ impl HarnessWorkspace {
             .on_click(handler)
             .child(label.to_string())
     }
+}
+
+/// The sidebar entry that opens the archived tasks and plain worktrees,
+/// named so it can't be mistaken for the ARCHIVED PROJECTS section.
+fn archived_entry_label(n: usize) -> String {
+    format!("Archived tasks & worktrees ({n})")
 }
 
 fn pr_menu_target(pr: Option<&forge::PrInfo>) -> Option<(u64, String)> {
@@ -1996,6 +2145,16 @@ impl Render for ResourceTooltip {
 
 #[cfg(test)]
 mod tests {
+
+    #[test]
+    fn the_two_archived_lists_are_named_apart() {
+        use super::{SidebarSection, archived_entry_label};
+        assert_eq!(archived_entry_label(14), "Archived tasks & worktrees (14)");
+        assert_eq!(SidebarSection::Archived.title(), "ARCHIVED PROJECTS");
+        // The label stays the saved collapse key, so nobody's choice resets.
+        assert_eq!(SidebarSection::Archived.label(), "ARCHIVED");
+        assert_eq!(SidebarSection::Projects.title(), "PROJECTS");
+    }
 
     #[test]
     fn a_usage_limit_wait_is_not_waiting_for_you() {

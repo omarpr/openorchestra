@@ -7,7 +7,7 @@ use std::path::Path;
 use std::process::Command;
 
 use worktrees::{
-    create_task, read_task_brief, write_task_brief, Change, CreateRequest, CreateTaskMember,
+    archive_task, create_task, restore_block, restore_task, worktree_restore_block, RestoreBlock, read_task_brief, write_task_brief, Change, CreateRequest, CreateTaskMember,
     CreateTaskRequest, GitError, GitWorktrees, Manager, RebaseOutcome, Registry, SystemRunner,
     TaskStore,
 };
@@ -1581,4 +1581,389 @@ fn reflog_has_entry_tells_a_tip_the_branch_held_from_an_older_commit() {
     assert!(!wt.reflog_has_entry(repo.path(), "main", &a).unwrap());
     assert!(wt.reflog_holds(repo.path(), "main", &a).unwrap());
     assert!(wt.reflog_has_entry(repo.path(), "-x", &b).is_err());
+}
+
+// ---- restoring an archived task ------------------------------------------
+
+/// A task "settings" with one member per repo name, on branch `feat/settings`,
+/// created then archived. Returns the manager, store and repo roots.
+fn archived_task(
+    root: &Path,
+    repos: &[&str],
+) -> (Manager<SystemRunner>, TaskStore, Vec<std::path::PathBuf>, String) {
+    let roots: Vec<_> = repos.iter().map(|r| root.join(r)).collect();
+    for r in &roots {
+        init_repo(r);
+    }
+    let mut manager = Manager::new(
+        Registry::new_at(root.join("registry.json")),
+        GitWorktrees::new(SystemRunner),
+        root.join("worktrees"),
+    );
+    let mut store = TaskStore::new_at(root.join("tasks.json"));
+    let id = create_task(
+        &mut manager,
+        &mut store,
+        CreateTaskRequest {
+            name: "Settings".into(),
+            slug: "settings".into(),
+            home_repo: repos[0].into(),
+            members: repos
+                .iter()
+                .zip(&roots)
+                .map(|(repo, path)| CreateTaskMember {
+                    repo: (*repo).into(),
+                    repo_root: path.clone(),
+                    branch: "feat/settings".into(),
+                    base_ref: Some("main".into()),
+                })
+                .collect(),
+            created_at: String::new(),
+            agent_kind: Default::default(),
+        },
+    )
+    .unwrap();
+    archive_task(&mut manager, &mut store, &id, "1796292000").unwrap();
+    (manager, store, roots, id)
+}
+
+#[test]
+fn restore_recreates_the_worktree_at_its_path_on_its_branch() {
+    let tmp = tempfile::tempdir().unwrap();
+    let (mut manager, mut store, roots, id) = archived_task(tmp.path(), &["a"]);
+    let path = tmp.path().join(format!("worktrees/a/{id}"));
+    assert!(!path.exists());
+    let tip = git_out(&roots[0], &["rev-parse", "feat/settings"]);
+
+    restore_task(&mut manager, &mut store, &id).unwrap();
+
+    assert!(path.join("README.md").exists());
+    assert_eq!(git_out(&path, &["rev-parse", "HEAD"]), tip);
+    assert_eq!(
+        git_out(&path, &["rev-parse", "--abbrev-ref", "HEAD"]).trim(),
+        "feat/settings"
+    );
+    assert!(!manager.registry.get(&format!("a/{id}")).unwrap().archived);
+    assert!(!store.get(&id).unwrap().archived);
+    let reloaded = Registry::load(tmp.path().join("registry.json")).unwrap();
+    assert!(!reloaded.get(&format!("a/{id}")).unwrap().archived);
+    assert!(!TaskStore::load(tmp.path().join("tasks.json"))
+        .unwrap()
+        .get(&id)
+        .unwrap()
+        .archived);
+}
+
+#[test]
+fn restore_uses_origin_when_the_local_branch_is_gone() {
+    let tmp = tempfile::tempdir().unwrap();
+    let (mut manager, mut store, roots, id) = archived_task(tmp.path(), &["a"]);
+    let origin = tmp.path().join("origin.git");
+    fs::create_dir_all(&origin).unwrap();
+    git(&origin, &["init", "--bare", "-b", "main"]);
+    git(&roots[0], &["remote", "add", "origin", origin.to_str().unwrap()]);
+    git(&roots[0], &["push", "origin", "feat/settings"]);
+    let tip = git_out(&roots[0], &["rev-parse", "feat/settings"]);
+    git(&roots[0], &["branch", "-D", "feat/settings"]);
+    git(&roots[0], &["update-ref", "-d", "refs/remotes/origin/feat/settings"]);
+
+    assert_eq!(
+        restore_block(&manager, store.get(&id).unwrap()),
+        Some(RestoreBlock::BranchGone("feat/settings".into())),
+        "unknown locally until a fetch, so the preflight (no fetch) refuses"
+    );
+    restore_task(&mut manager, &mut store, &id).unwrap();
+
+    let path = tmp.path().join(format!("worktrees/a/{id}"));
+    assert_eq!(git_out(&path, &["rev-parse", "HEAD"]), tip);
+    assert!(!store.get(&id).unwrap().archived);
+}
+
+#[test]
+fn restore_takes_origins_tip_under_a_narrowed_fetch_refspec() {
+    let tmp = tempfile::tempdir().unwrap();
+    let (mut manager, mut store, roots, id) = archived_task(tmp.path(), &["a"]);
+    let repo = &roots[0];
+    let origin = tmp.path().join("origin.git");
+    fs::create_dir_all(&origin).unwrap();
+    git(&origin, &["init", "--bare", "-b", "main"]);
+    git(repo, &["remote", "add", "origin", origin.to_str().unwrap()]);
+    git(repo, &["push", "origin", "feat/settings"]);
+    let stale = git_out(repo, &["rev-parse", "refs/remotes/origin/feat/settings"]);
+    // A single-branch clone's refspec: a fetch of feat/settings no longer
+    // moves origin/feat/settings.
+    git(
+        repo,
+        &["config", "remote.origin.fetch", "+refs/heads/main:refs/remotes/origin/main"],
+    );
+    // Origin's branch moves on (pushed from elsewhere).
+    git(repo, &["checkout", "-b", "elsewhere", "feat/settings"]);
+    commit_file(repo, "later.txt", "later\n", "later");
+    git(repo, &["push", "origin", "elsewhere:refs/heads/feat/settings"]);
+    let tip = git_out(repo, &["rev-parse", "HEAD"]);
+    git(repo, &["checkout", "main"]);
+    git(repo, &["branch", "-D", "elsewhere", "feat/settings"]);
+    assert_eq!(
+        git_out(repo, &["rev-parse", "refs/remotes/origin/feat/settings"]),
+        stale
+    );
+
+    restore_task(&mut manager, &mut store, &id).unwrap();
+
+    let path = tmp.path().join(format!("worktrees/a/{id}"));
+    assert_eq!(git_out(&path, &["rev-parse", "HEAD"]), tip);
+}
+
+#[test]
+fn restore_block_accepts_a_branch_known_only_as_a_remote_ref() {
+    let tmp = tempfile::tempdir().unwrap();
+    let (manager, store, roots, id) = archived_task(tmp.path(), &["a"]);
+    let origin = tmp.path().join("origin.git");
+    fs::create_dir_all(&origin).unwrap();
+    git(&origin, &["init", "--bare", "-b", "main"]);
+    git(&roots[0], &["remote", "add", "origin", origin.to_str().unwrap()]);
+    git(&roots[0], &["push", "origin", "feat/settings"]);
+    git(&roots[0], &["branch", "-D", "feat/settings"]);
+    assert_eq!(restore_block(&manager, store.get(&id).unwrap()), None);
+}
+
+#[test]
+fn restore_refuses_when_the_branch_is_gone_everywhere() {
+    let tmp = tempfile::tempdir().unwrap();
+    let (mut manager, mut store, roots, id) = archived_task(tmp.path(), &["a"]);
+    git(&roots[0], &["branch", "-D", "feat/settings"]);
+    let path = tmp.path().join(format!("worktrees/a/{id}"));
+
+    let block = restore_block(&manager, store.get(&id).unwrap());
+    assert_eq!(block, Some(RestoreBlock::BranchGone("feat/settings".into())));
+    assert_eq!(block.unwrap().to_string(), "Its branch feat/settings is gone");
+
+    let err = restore_task(&mut manager, &mut store, &id).unwrap_err();
+    assert_eq!(err.to_string(), "Its branch feat/settings is gone");
+    assert!(!path.exists());
+    assert!(manager.registry.get(&format!("a/{id}")).unwrap().archived);
+    assert!(store.get(&id).unwrap().archived);
+    assert!(!manager.git().local_branch_exists(&roots[0], "feat/settings"));
+}
+
+#[test]
+fn restore_refuses_an_existing_path() {
+    let tmp = tempfile::tempdir().unwrap();
+    let (mut manager, mut store, _roots, id) = archived_task(tmp.path(), &["a"]);
+    // Joined part by part: the message shows the path with the platform's
+    // own separators.
+    let path = tmp.path().join("worktrees").join("a").join(&id);
+    fs::create_dir_all(&path).unwrap();
+    fs::write(path.join("mine.txt"), "keep\n").unwrap();
+
+    let block = restore_block(&manager, store.get(&id).unwrap()).unwrap();
+    assert_eq!(block, RestoreBlock::PathExists(path.clone()));
+    assert_eq!(
+        block.to_string(),
+        format!("Its folder {} already exists", path.display())
+    );
+    assert!(restore_task(&mut manager, &mut store, &id).is_err());
+    assert_eq!(fs::read_to_string(path.join("mine.txt")).unwrap(), "keep\n");
+    assert_eq!(fs::read_dir(&path).unwrap().count(), 1);
+    assert!(store.get(&id).unwrap().archived);
+}
+
+#[test]
+fn a_failed_member_rolls_back_the_restored_ones() {
+    let tmp = tempfile::tempdir().unwrap();
+    let (mut manager, mut store, roots, id) = archived_task(tmp.path(), &["a", "b"]);
+    git(&roots[1], &["branch", "-D", "feat/settings"]);
+    let first = tmp.path().join(format!("worktrees/a/{id}"));
+    let second = tmp.path().join(format!("worktrees/b/{id}"));
+
+    assert!(restore_task(&mut manager, &mut store, &id).is_err());
+
+    assert!(!first.exists(), "the restored member is removed again");
+    assert!(!second.exists());
+    assert!(manager.registry.get(&format!("a/{id}")).unwrap().archived);
+    assert!(manager.registry.get(&format!("b/{id}")).unwrap().archived);
+    assert!(store.get(&id).unwrap().archived);
+    assert!(manager.git().local_branch_exists(&roots[0], "feat/settings"));
+    let reloaded = Registry::load(tmp.path().join("registry.json")).unwrap();
+    assert!(reloaded.get(&format!("a/{id}")).unwrap().archived);
+}
+
+#[test]
+fn a_failed_registry_save_removes_the_restored_worktree() {
+    let tmp = tempfile::tempdir().unwrap();
+    let (mut manager, mut store, roots, id) = archived_task(tmp.path(), &["a"]);
+    // The registry can't be written: its file is now a folder.
+    let registry = tmp.path().join("registry.json");
+    fs::remove_file(&registry).unwrap();
+    fs::create_dir_all(registry.join("in-the-way")).unwrap();
+    let path = tmp.path().join(format!("worktrees/a/{id}"));
+    let wt = format!("a/{id}");
+    manager
+        .registry
+        .set_archived_at(&wt, Some("1796292000".into()))
+        .unwrap();
+
+    assert!(restore_task(&mut manager, &mut store, &id).is_err());
+
+    assert!(!path.exists(), "its own worktree is removed again");
+    let entry = manager.registry.get(&wt).unwrap();
+    assert!(entry.archived);
+    assert_eq!(entry.archived_at.as_deref(), Some("1796292000"));
+    assert!(store.get(&id).unwrap().archived);
+    assert!(!git_out(&roots[0], &["worktree", "list"]).contains(&id));
+    assert_eq!(restore_block(&manager, store.get(&id).unwrap()), None);
+}
+
+#[test]
+fn archive_stamps_archived_at_and_restore_clears_it() {
+    let tmp = tempfile::tempdir().unwrap();
+    let (mut manager, mut store, _roots, id) = archived_task(tmp.path(), &["a"]);
+    assert_eq!(
+        store.get(&id).unwrap().archived_at.as_deref(),
+        Some("1796292000")
+    );
+    restore_task(&mut manager, &mut store, &id).unwrap();
+    assert_eq!(store.get(&id).unwrap().archived_at, None);
+    let reloaded = TaskStore::load(tmp.path().join("tasks.json")).unwrap();
+    assert_eq!(reloaded.get(&id).unwrap().archived_at, None);
+}
+
+#[test]
+fn old_task_files_load_without_archived_at() {
+    let tmp = tempfile::tempdir().unwrap();
+    let (_manager, store, _roots, id) = archived_task(tmp.path(), &["a"]);
+    let path = tmp.path().join("tasks.json");
+    let mut json: serde_json::Value =
+        serde_json::from_str(&fs::read_to_string(&path).unwrap()).unwrap();
+    let removed = json["tasks"][0].as_object_mut().unwrap().remove("archived_at");
+    assert!(removed.is_some(), "the field is written");
+    fs::write(&path, json.to_string()).unwrap();
+    let loaded = TaskStore::load(&path).unwrap();
+    let task = loaded.get(&id).unwrap();
+    assert!(task.archived);
+    assert_eq!(task.archived_at, None);
+    drop(store);
+}
+
+/// Runs git for real but fails every `worktree remove`, to break a rollback.
+struct FailRemove;
+
+impl worktrees::CommandRunner for FailRemove {
+    fn run(
+        &self,
+        cwd: Option<&Path>,
+        program: &str,
+        args: &[&str],
+    ) -> std::io::Result<worktrees::CommandOutput> {
+        if args.starts_with(&["worktree", "remove"]) {
+            return Ok(worktrees::CommandOutput {
+                status: Some(1),
+                stdout: String::new(),
+                stderr: "simulated remove failure".into(),
+            });
+        }
+        SystemRunner.run(cwd, program, args)
+    }
+}
+
+#[test]
+fn a_failed_rollback_is_reported_with_the_first_error() {
+    let tmp = tempfile::tempdir().unwrap();
+    let (_m, mut store, roots, id) = archived_task(tmp.path(), &["a", "b"]);
+    git(&roots[1], &["branch", "-D", "feat/settings"]);
+    let mut manager = Manager::new(
+        Registry::load(tmp.path().join("registry.json")).unwrap(),
+        GitWorktrees::new(FailRemove),
+        tmp.path().join("worktrees"),
+    );
+
+    let err = restore_task(&mut manager, &mut store, &id)
+        .unwrap_err()
+        .to_string();
+
+    assert!(err.starts_with("Its branch feat/settings is gone"), "{err}");
+    assert!(
+        err.contains(&format!("rollback of a/{id} failed")) && err.contains("simulated remove"),
+        "{err}"
+    );
+    assert!(store.get(&id).unwrap().archived);
+}
+
+#[test]
+fn an_unreachable_origin_is_not_reported_as_a_gone_branch() {
+    let tmp = tempfile::tempdir().unwrap();
+    let (mut manager, mut store, roots, id) = archived_task(tmp.path(), &["a"]);
+    git(&roots[0], &["branch", "-D", "feat/settings"]);
+    let missing = tmp.path().join("nowhere.git");
+    git(&roots[0], &["remote", "add", "origin", missing.to_str().unwrap()]);
+
+    let err = restore_task(&mut manager, &mut store, &id)
+        .unwrap_err()
+        .to_string();
+
+    assert!(!err.contains("is gone"), "{err}");
+    assert!(store.get(&id).unwrap().archived);
+    assert!(!tmp.path().join(format!("worktrees/a/{id}")).exists());
+}
+
+#[test]
+fn a_reachable_origin_without_the_branch_is_a_gone_branch() {
+    let tmp = tempfile::tempdir().unwrap();
+    let (mut manager, mut store, roots, id) = archived_task(tmp.path(), &["a"]);
+    git(&roots[0], &["branch", "-D", "feat/settings"]);
+    let origin = tmp.path().join("origin.git");
+    fs::create_dir_all(&origin).unwrap();
+    git(&origin, &["init", "--bare", "-b", "main"]);
+    git(&roots[0], &["remote", "add", "origin", origin.to_str().unwrap()]);
+
+    let err = restore_task(&mut manager, &mut store, &id).unwrap_err();
+    assert_eq!(err.to_string(), "Its branch feat/settings is gone");
+}
+
+/// A plain worktree (no task), archived: the same restore checks as a task's
+/// member, then `Manager::restore` brings it back.
+#[test]
+fn an_archived_plain_worktree_has_the_same_restore_checks() {
+    let tmp = tempfile::tempdir().unwrap();
+    let repo = tmp.path().join("app");
+    init_repo(&repo);
+    let mut manager = Manager::new(
+        Registry::new_at(tmp.path().join("registry.json")),
+        GitWorktrees::new(SystemRunner),
+        tmp.path().join("worktrees"),
+    );
+    let id = manager
+        .create(CreateRequest {
+            repo: "app".into(),
+            repo_root: repo.clone(),
+            task_slug: "x".into(),
+            branch: "feat/x".into(),
+            base_ref: Some("main".into()),
+            created_at: "100".into(),
+            agent_kind: Default::default(),
+        })
+        .unwrap();
+    let entry = |m: &Manager<SystemRunner>| m.registry.get(&id).unwrap().clone();
+    assert_eq!(worktree_restore_block(&manager, &entry(&manager)), None, "active: nothing to restore");
+    manager.archive(&id).unwrap();
+    assert_eq!(worktree_restore_block(&manager, &entry(&manager)), None);
+
+    let path = entry(&manager).path;
+    fs::create_dir_all(&path).unwrap();
+    assert_eq!(
+        worktree_restore_block(&manager, &entry(&manager)),
+        Some(RestoreBlock::PathExists(path.clone()))
+    );
+    fs::remove_dir(&path).unwrap();
+
+    git(&repo, &["branch", "-m", "feat/x", "feat/y"]);
+    assert_eq!(
+        worktree_restore_block(&manager, &entry(&manager)),
+        Some(RestoreBlock::BranchGone("feat/x".into()))
+    );
+    git(&repo, &["branch", "-m", "feat/y", "feat/x"]);
+
+    manager.restore(&id).unwrap();
+    assert!(path.join("README.md").exists());
+    assert!(!entry(&manager).archived);
 }

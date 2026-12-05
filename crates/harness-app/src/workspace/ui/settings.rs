@@ -54,8 +54,10 @@ pub(super) fn switch(on: bool, hx: &HarnessTheme) -> gpui::Div {
         .px(px(2.0))
         .rounded_full()
         .border_1()
-        .border_color(if on { hx.accent } else { hx.border })
-        .bg(if on { hx.accent } else { hx.surface_hover })
+        // Off needs a track you can see in a dark theme: the stronger border
+        // and a fill that isn't the dialog's own surface.
+        .border_color(if on { hx.accent } else { hx.border2 })
+        .bg(if on { hx.accent } else { hx.bg0 })
         .cursor_pointer()
         .child(div().size(px(10.0)).rounded_full().bg(if on {
             gpui::white()
@@ -694,6 +696,13 @@ impl HarnessWorkspace {
                         })),
                 );
             }
+            // GitHub issues need no sign-in of their own: gh's is used.
+            let github = match (self.github.installed, self.github.ready) {
+                (_, Some(true)) => Some("GitHub issues: through gh (signed in)"),
+                (Some(false), _) => Some("GitHub issues: install GitHub's gh CLI to pick them in New Task"),
+                (_, Some(false)) => Some("GitHub issues: run gh auth login to pick them in New Task"),
+                _ => None,
+            };
             body = body
                 .child(section_title("Linear"))
                 .child(row)
@@ -701,9 +710,10 @@ impl HarnessWorkspace {
                     "Picking tickets in New Task and commenting on them calls Linear's servers. Nothing is sent until you sign in.",
                     hx,
                 ))
+                .children(github.map(|status| div().pb_1().text_sm().text_color(hx.tx0).child(status)))
                 .child(label_row)
                 .child(hint(
-                    "New Task's ticket picker lists open tickets with this label first.",
+                    "New Task's ticket picker lists open Linear tickets and GitHub issues with this label first.",
                     hx,
                 ));
         }
@@ -1067,6 +1077,24 @@ impl HarnessWorkspace {
                 reset = reset.text_color(hx.tx2);
             }
             body = body.child(div().flex().child(reset));
+            body = body.child(section_title("Working together")).child(
+                toggle_row(
+                    focus,
+                    "teach-oo-toggle",
+                    "Teach agents the oo command",
+                    "Installs a short openorchestra-oo skill for Claude Code, Codex, Antigravity and agents that read ~/.agents/skills, so agents in a task know how to ask each other and request helpers. Turn off to remove it.",
+                    self.prefs.teach_oo,
+                    hx,
+                    cx,
+                )
+                .on_click(cx.listener(|ws, _, _, cx| {
+                    cx.stop_propagation();
+                    ws.prefs.teach_oo = !ws.prefs.teach_oo;
+                    crate::oo_skill::sync_in_background(ws.prefs.teach_oo);
+                    save_prefs_to(&ws.prefs_path, &ws.prefs);
+                    cx.notify();
+                })),
+            );
         }
 
         if sec == S::Remote {
@@ -1356,7 +1384,7 @@ impl HarnessWorkspace {
             let name = div()
                 .id(gpui::SharedString::from(format!("agent-name-{key}")))
                 .flex_none()
-                .w(px(150.0))
+                .w(px(176.0))
                 .min_w_0()
                 .flex()
                 .items_center()
@@ -1386,9 +1414,12 @@ impl HarnessWorkspace {
                                 .child(display_name.clone()),
                         )
                 )
-                .when(is_custom, |d| d.tooltip(tip(display_name.clone())))
-                // The one thing worth knowing about Codex status, where it is
-                // asked about rather than in a paragraph over every agent.
+                // Every agent's tooltip is its full name, except Codex, which
+                // carries the one thing worth knowing about its status, where
+                // it is asked about rather than in a paragraph over every agent.
+                .when(!matches!(kind, AgentKind::Codex), |d| {
+                    d.tooltip(tip(display_name.clone()))
+                })
                 .when(matches!(kind, AgentKind::Codex), |d| {
                     d.tooltip(tip(
                         "Running and Idle come from Codex hooks. \
@@ -1774,6 +1805,32 @@ impl HarnessWorkspace {
             );
         }
 
+        // The one-line fold: closed, a custom agent shows only its current
+        // status; the click opens the Status/Hooks choices below it.
+        let open = self.agent_signal_open.contains(key);
+        let toggle_key = key.to_string();
+        let toggle = self
+            .settings_focus
+            .scroll_button(
+                format!("agent-sig-fold-{key}"),
+                format!("{key} status options"),
+                hx,
+                cx,
+            )
+            .aria_expanded(open)
+            .text_xs()
+            .text_color(hx.tx2)
+            .cursor_pointer()
+            .hover(|d| d.text_color(hx.accent))
+            .child(agent_status_summary(fidelity, open))
+            .on_click(cx.listener(move |ws, _, _, cx| {
+                cx.stop_propagation();
+                if !ws.agent_signal_open.remove(&toggle_key) {
+                    ws.agent_signal_open.insert(toggle_key.clone());
+                }
+                cx.notify();
+            }));
+
         // Indented past the grip and icon, so it reads as part of the agent.
         let mut col = div()
             .flex()
@@ -1781,7 +1838,11 @@ impl HarnessWorkspace {
             .gap_1()
             .pl(px(46.0))
             .pb_1p5()
-            .child(status);
+            .child(div().flex().child(toggle));
+        if !open {
+            return col;
+        }
+        col = col.child(status);
 
         if signal_on {
             let mut hooks = div()
@@ -1873,6 +1934,18 @@ impl HarnessWorkspace {
     }
 }
 
+/// The fold line over a custom agent's status options: `Status: Best effort`
+/// plus `▸` closed or `▾` open.
+fn agent_status_summary(fidelity: Option<agent_runtime::WaitFidelity>, open: bool) -> String {
+    use agent_runtime::WaitFidelity;
+    let state = match fidelity {
+        None | Some(WaitFidelity::TerminalOnly) => "Off",
+        Some(WaitFidelity::BestEffort) => "Best effort",
+        Some(WaitFidelity::Exact) => "Exact",
+    };
+    format!("Status: {state} {}", if open { "▾" } else { "▸" })
+}
+
 /// The 2×2 dots a drag handle shows.
 fn grip_dots(color: Rgba) -> gpui::Div {
     let dot = || div().size(px(3.0)).rounded_full().bg(color);
@@ -1913,5 +1986,28 @@ impl Render for AgentRowGhost {
                     .text_color(hx.tx0)
                     .child(self.kind.to_string()),
             )
+    }
+}
+
+#[cfg(test)]
+mod agent_status_tests {
+    use super::agent_status_summary;
+    use agent_runtime::WaitFidelity;
+
+    #[test]
+    fn summary_names_the_state_and_the_fold() {
+        assert_eq!(agent_status_summary(None, false), "Status: Off ▸");
+        assert_eq!(
+            agent_status_summary(Some(WaitFidelity::TerminalOnly), false),
+            "Status: Off ▸"
+        );
+        assert_eq!(
+            agent_status_summary(Some(WaitFidelity::BestEffort), false),
+            "Status: Best effort ▸"
+        );
+        assert_eq!(
+            agent_status_summary(Some(WaitFidelity::Exact), true),
+            "Status: Exact ▾"
+        );
     }
 }

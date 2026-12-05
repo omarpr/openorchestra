@@ -2546,6 +2546,7 @@ pub(crate) mod tests {
 
     pub(crate) fn task(slug: &str, members: usize, archived: bool) -> worktrees::Task {
         worktrees::Task {
+            archived_at: None,
             id: slug.into(),
             name: format!("Task {slug}"),
             slug: slug.into(),

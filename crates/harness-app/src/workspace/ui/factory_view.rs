@@ -65,6 +65,17 @@ const REQUEST_CHARS: usize = 180;
 /// The height a run's whole request takes in its header before it scrolls:
 /// about twelve lines.
 const REQUEST_EXPANDED_MAX_H: f32 = 240.0;
+/// The open stage's ring in a run's graph: its width (before scaling) and
+/// how strongly it shows the text colour.
+const SELECTED_RING_W: f32 = 2.0;
+const SELECTED_RING_ALPHA: f32 = 0.85;
+
+/// The edge and fill of a stage box in a run's graph, given whether it is
+/// the open stage: it keeps its state colour edge (the ring marks it) and
+/// takes the raised fill.
+fn open_stage_colors(open: bool, edge: Rgba, fill: Rgba, raised: Rgba) -> (Rgba, Rgba) {
+    if open { (edge, raised) } else { (edge, fill) }
+}
 
 /// A failed run's Retry tooltip.
 pub(super) const RETRY_TIP: &str =
@@ -345,6 +356,78 @@ pub(super) fn pane_mut<'a>(
     }
 }
 
+/// The terminal a double-click on a stage's box goes to: tab `tab_id` in
+/// the pane set of task `task_id`'s member `worktree_id`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct StageTerminal {
+    pub task_id: String,
+    pub worktree_id: String,
+    pub tab_id: u64,
+}
+
+/// Why a double-clicked stage has no terminal to go to.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum StageTerminalMiss {
+    /// No attempt of the stage opened a tab yet.
+    NotStarted,
+    /// The app runs the stage itself: no agent ever gets a tab for it.
+    AppRun,
+    /// Its newest tab was closed (or its member is gone).
+    Closed,
+}
+
+impl StageTerminalMiss {
+    /// The note a double-click on `stage` shows instead.
+    pub(crate) fn note(self, stage: &str) -> String {
+        match self {
+            Self::NotStarted => format!("The {stage} stage hasn't started."),
+            Self::AppRun => format!("The {stage} stage is run by the app; it has no terminal."),
+            Self::Closed => format!("The {stage} stage's terminal is closed."),
+        }
+    }
+}
+
+/// Where a double-click on `stage`'s box in `run`'s graph goes: the tab of
+/// the stage's newest attempt that opened one, in pane set `member_key`
+/// (the member the run started on; `None` when it is gone). `tab_open`
+/// says whether a tab is still in a pane set. The newest tab decides: when
+/// it is closed, an older attempt's that is still open is not gone to. A
+/// stage with no tab that the app runs itself in `bp` (the run's workflow,
+/// when it reads) never gets one.
+pub(crate) fn stage_terminal(
+    run: &Run,
+    bp: Option<&Blueprint>,
+    stage: &str,
+    member_key: Option<&str>,
+    tab_open: impl Fn(&str, u64) -> bool,
+) -> Result<StageTerminal, StageTerminalMiss> {
+    let tab_id = run
+        .attempts
+        .iter()
+        .rev()
+        .filter(|a| a.stage == stage)
+        .find_map(|a| a.tab_id)
+        .ok_or_else(|| {
+            let app_run = bp.is_some_and(|bp| bp.stage(stage).is_some_and(|st| bp.is_foreman(st)));
+            if app_run {
+                StageTerminalMiss::AppRun
+            } else {
+                StageTerminalMiss::NotStarted
+            }
+        })?;
+    let key = member_key.ok_or(StageTerminalMiss::Closed)?;
+    let (task_id, worktree_id) =
+        a2a_broker::parse_task_member_pane_key(key).ok_or(StageTerminalMiss::Closed)?;
+    if !tab_open(key, tab_id) {
+        return Err(StageTerminalMiss::Closed);
+    }
+    Ok(StageTerminal {
+        task_id: task_id.to_string(),
+        worktree_id: worktree_id.to_string(),
+        tab_id,
+    })
+}
+
 /// The run-scoped part of the Factory page: one run's header, graph and
 /// stage record, with what was chosen and typed there. Held once by the
 /// page ([`FactoryView::pane`]) and once per task Factory tab.
@@ -399,6 +482,19 @@ pub(crate) struct RunPane {
     pub(super) show_skip_routes: bool,
     /// The graph's sideways scroll: a long workflow is wider than the pane.
     graph_scroll: gpui::ScrollHandle,
+    /// The scroll of each scroll box in the run's header and record (a
+    /// tab's panel, a review value, the request), by its element id: kept
+    /// across frames so a box stays where it was scrolled to as the run
+    /// ticks, and read to keep the wheel to a box that has more to show
+    /// ([`super::factory_record::contain_scroll`]). With each, whether this
+    /// frame drew it: one the last frame did not draw (a tab picked away
+    /// from, a value gone) is dropped ([`Self::prune_scrolls`]). Emptied
+    /// when another run is chosen.
+    scrolls: std::cell::RefCell<HashMap<gpui::SharedString, (gpui::ScrollHandle, bool)>>,
+    /// The record's scroll (under the header and graph), read for its
+    /// visible height: a tab's panel stays shorter than it
+    /// ([`super::factory_record::panel_max_h`]).
+    record_scroll: gpui::ScrollHandle,
     /// The next frame scrolls the graph to the open stage's box (a run or a
     /// stage was just chosen), once the graph has been laid out.
     graph_reveal: std::cell::Cell<bool>,
@@ -569,6 +665,8 @@ impl RunPane {
             request_expanded: false,
             show_skip_routes: false,
             graph_scroll: gpui::ScrollHandle::new(),
+            scrolls: std::cell::RefCell::new(HashMap::new()),
+            record_scroll: gpui::ScrollHandle::new(),
             graph_reveal: std::cell::Cell::new(true),
             menu_open: false,
             menu_press: None,
@@ -672,7 +770,24 @@ impl RunPane {
         self.request_expanded = false;
         self.menu_open = false;
         self.mark_done_asking = None;
+        self.scrolls.borrow_mut().clear();
         self.graph_reveal.set(true);
+    }
+
+    /// The scroll of the scroll box with element id `id`
+    /// ([`Self::scrolls`]), made the first time it is asked for, and marked
+    /// drawn this frame.
+    pub(super) fn scroll(&self, id: &gpui::SharedString) -> gpui::ScrollHandle {
+        let mut scrolls = self.scrolls.borrow_mut();
+        let (handle, drawn) = scrolls.entry(id.clone()).or_default();
+        *drawn = true;
+        handle.clone()
+    }
+
+    /// Before a frame draws the pane: drop the scrolls the last frame did
+    /// not draw, and mark the rest undrawn for this one.
+    pub(super) fn prune_scrolls(&self) {
+        self.scrolls.borrow_mut().retain(|_, (_, drawn)| std::mem::take(drawn));
     }
 }
 
@@ -1599,6 +1714,62 @@ impl HarnessWorkspace {
         }
     }
 
+    /// Double-click on `stage`'s box in run pane `key`'s graph: select the
+    /// member the run works in (leaving the Factory page) and bring the tab
+    /// of the stage's newest attempt to the front. When it has none, or it
+    /// was closed, a note says so and nothing else changes.
+    fn open_factory_stage_terminal(
+        &mut self,
+        key: &RunPaneKey,
+        stage: &str,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(e) = self
+            .run_pane(key)
+            .and_then(|p| p.chosen.as_deref())
+            .and_then(|id| board_entry(&self.factory_board, id))
+        else {
+            return;
+        };
+        let member_key = self.factory_run_member_key(&e.run.id, &e.task_id);
+        let bp = self.factory_entry_blueprint(e);
+        let found = stage_terminal(&e.run, bp, stage, member_key.as_deref(), |k, t| {
+            self.factory_tab_open(k, t)
+        });
+        // A stale member resolves to the home member or the coordinator, so
+        // the selection must land on exactly the run's member.
+        let found = found.and_then(|t| {
+            let sel = Selection::Task {
+                task_id: t.task_id.clone(),
+                member_id: Some(t.worktree_id.clone()),
+            };
+            self.resolve_selection(&sel)
+                .filter(|r| Some(&r.key) == member_key.as_ref())
+                .map(|_| (sel, t.tab_id))
+                .ok_or(StageTerminalMiss::Closed)
+        });
+        let (sel, tab_id) = match found {
+            Ok(found) => found,
+            Err(miss) => {
+                self.set_note(miss.note(stage));
+                cx.notify();
+                return;
+            }
+        };
+        self.select(sel, window, cx);
+        let shown = self
+            .resolve()
+            .and_then(|r| self.panes.get(&r.key))
+            .is_some_and(|p| p.tabs.iter().any(|t| t.id == tab_id));
+        if shown {
+            self.activate_tab(tab_id, window, cx);
+        } else {
+            self.set_note(StageTerminalMiss::Closed.note(stage));
+            cx.notify();
+        }
+    }
+
     /// Whether the run shown by the open Factory view, or by the task
     /// Factory tab on screen, has a stage running, so its box breathes and
     /// the indicator ticker must keep repainting.
@@ -2220,6 +2391,7 @@ impl HarnessWorkspace {
                 .child("Choose a run")
                 .into_any_element();
         };
+        pane.prune_scrolls();
         let (bp, source) = match pane.drawn.as_ref().filter(|d| d.run_id == e.run.id) {
             Some(d) => (&d.blueprint, d.source),
             None => (
@@ -2266,6 +2438,7 @@ impl HarnessWorkspace {
             .child(
                 div()
                     .id("factory-record")
+                    .track_scroll(&pane.record_scroll)
                     .flex()
                     .flex_col()
                     .flex_1()
@@ -2273,7 +2446,19 @@ impl HarnessWorkspace {
                     .overflow_y_scroll()
                     .border_t_1()
                     .border_color(hx.border)
-                    .child(self.render_factory_record(pane, key, e, bp, task_kind.as_ref(), hx, cx))
+                    .child(self.render_factory_record(
+                        pane,
+                        key,
+                        e,
+                        bp,
+                        task_kind.as_ref(),
+                        super::factory_record::panel_max_h(
+                            Some(f32::from(pane.record_scroll.bounds().size.height)),
+                            f32::from(window.viewport_size().height),
+                        ),
+                        hx,
+                        cx,
+                    ))
                     // The record ends with Approve / Send answers, at the
                     // bottom right where the conductor stands by default:
                     // leave room to scroll them up above him.
@@ -2346,19 +2531,22 @@ impl HarnessWorkspace {
                         .text_color(hx.tx2)
                         .child("REQUEST"),
                 )
-                .child(
+                .child({
+                    let id = gpui::SharedString::from("factory-request");
                     div()
-                        .id("factory-request")
+                        .id(id.clone())
                         .min_w_0()
                         .text_sm()
                         .text_color(hx.tx1)
                         // A long request scrolls in place, so the graph and
                         // Show less stay on screen.
                         .when(pane.request_expanded, |d| {
-                            d.max_h(px(REQUEST_EXPANDED_MAX_H)).overflow_y_scroll()
+                            super::factory_record::contain_scroll(d, &pane.scroll(&id))
+                                .max_h(px(REQUEST_EXPANDED_MAX_H))
+                                .overflow_y_scroll()
                         })
-                        .child(request),
-                )
+                        .child(request)
+                })
                 .children(toggle)
         });
         let color = group_color(group_of(&e.run), hx);
@@ -2939,20 +3127,21 @@ impl HarnessWorkspace {
                 Some(kind) => format!("{stage} stage, {}", agent_display(kind)),
                 None => format!("{stage} stage"),
             };
-            let about = stage_about(bp, stage);
+            // An agent stage's tooltip also says a double-click goes to its
+            // terminal.
+            let about = stage_about(bp, stage).map(|text| match &kind {
+                Some(_) => format!("{text}\nDouble-click to open its terminal."),
+                None => text,
+            });
             let breathing = mark == StageMark::Current(CurrentTone::Running);
             let breath = border_breath_opacity(self.anim_secs());
             let edge = if breathing { tint(hx.accent, breath) } else { edge };
-            // The open stage is drawn neutral, never in the accent, so being
-            // chosen does not look like running; the current stage keeps its
-            // 2 px state colour edge over it.
+            // The open stage keeps its state colour (a done stage stays
+            // green) and gets a ring around it, never the accent, so being
+            // chosen doesn't look like running and still reads at a glance.
             let open = pane.open_stage.as_deref() == Some(stage.as_str());
             let current = matches!(mark, StageMark::Current(_));
-            let (edge, fill) = match (open, current) {
-                (true, true) => (edge, hx.surface2),
-                (true, false) => (hx.border2, hx.surface2),
-                (false, _) => (edge, fill),
-            };
+            let (edge, fill) = open_stage_colors(open, edge, fill, hx.surface2);
             let click = stage.clone();
             let click_key = key.clone();
             let look = BoxLook {
@@ -2971,18 +3160,37 @@ impl HarnessWorkspace {
                 selected: open,
                 hover: (!open).then_some(hx.surface),
             };
+            let mut shadows = Vec::new();
+            if breathing {
+                shadows.push(gpui::BoxShadow {
+                    color: tint(hx.accent, GLOW_ALPHA * (breath - BORDER_BREATH_DIM)).into(),
+                    offset: gpui::point(px(0.0), px(0.0)),
+                    blur_radius: px(10.0 * s),
+                    spread_radius: px(0.0),
+                    inset: false,
+                });
+            }
+            if open {
+                // The selection ring: a solid band just outside the edge, in
+                // the text colour, so it shows on every state colour.
+                shadows.push(gpui::BoxShadow {
+                    color: tint(hx.tx0, SELECTED_RING_ALPHA).into(),
+                    offset: gpui::point(px(0.0), px(0.0)),
+                    blur_radius: px(0.0),
+                    spread_radius: px(SELECTED_RING_W * s),
+                    inset: false,
+                });
+            }
             stage_box(format!("factory-stage-{stage}"), stage, *b, s, look)
-                .when(breathing, |d| {
-                    d.shadow(vec![gpui::BoxShadow {
-                        color: tint(hx.accent, GLOW_ALPHA * (breath - BORDER_BREATH_DIM)).into(),
-                        offset: gpui::point(px(0.0), px(0.0)),
-                        blur_radius: px(10.0 * s),
-                        spread_radius: px(0.0),
-                        inset: false,
-                    }])
-                })
+                .when(!shadows.is_empty(), |d| d.shadow(shadows))
                 .when_some(about, |d, text| d.tooltip(tip(text)))
-                .on_click(cx.listener(move |ws, _, _, cx| ws.open_factory_stage(&click_key, &click, cx)))
+                .on_click(cx.listener(move |ws, ev: &gpui::ClickEvent, window, cx| {
+                    if ev.click_count() >= 2 {
+                        ws.open_factory_stage_terminal(&click_key, &click, window, cx);
+                    } else {
+                        ws.open_factory_stage(&click_key, &click, cx);
+                    }
+                }))
         });
         // `PIPELINE · 4 OF 5`, and the toggle for the skip routes the run
         // did not take.
@@ -3047,6 +3255,39 @@ impl HarnessWorkspace {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_open_stage_keeps_its_state_colour() {
+        let green = gpui::rgba(0x22aa55ff);
+        let fill = gpui::rgba(0x111111ff);
+        let raised = gpui::rgba(0x222222ff);
+        assert_eq!(open_stage_colors(true, green, fill, raised), (green, raised));
+        assert_eq!(open_stage_colors(false, green, fill, raised), (green, fill));
+    }
+
+    #[test]
+    fn a_scroll_box_keeps_its_scroll_while_it_is_drawn() {
+        let pane = RunPane::new();
+        let id = gpui::SharedString::from("factory-attempt-0-panel-7");
+        let first = pane.scroll(&id);
+        first.set_offset(gpui::point(px(0.0), px(-40.0)));
+        pane.prune_scrolls();
+        assert_eq!(pane.scroll(&id).offset(), first.offset(), "drawn last frame: kept");
+    }
+
+    #[test]
+    fn a_scroll_box_no_longer_drawn_is_forgotten() {
+        let pane = RunPane::new();
+        let old = gpui::SharedString::from("factory-attempt-0-panel-7");
+        pane.scroll(&old);
+        pane.prune_scrolls();
+        // The next frame draws another tab's panel instead.
+        pane.scroll(&gpui::SharedString::from("factory-attempt-0-panel-8"));
+        pane.prune_scrolls();
+        let scrolls = pane.scrolls.borrow();
+        assert!(!scrolls.contains_key(&old));
+        assert_eq!(scrolls.len(), 1);
+    }
     use std::collections::HashSet;
 
     #[test]
@@ -3695,5 +3936,129 @@ mod tests {
         drafts.put("a", draft(&run, "from the page"));
         drafts.put("a", draft(&run, ""));
         assert_eq!(drafts.take(&run).map(|d| d.feedback), Some("from the page".into()));
+    }
+
+    /// A run of task `t` with attempts of `(stage, tab)`, oldest first.
+    fn with_tabs(attempts: &[(&str, Option<u64>)]) -> Run {
+        use crate::workspace::factory_board::tests::{attempt, run};
+        let mut r = run("a", "1", RunState::Completed);
+        r.attempts = attempts
+            .iter()
+            .map(|(stage, tab)| {
+                let mut a = attempt(stage, "1", None);
+                a.tab_id = *tab;
+                a
+            })
+            .collect();
+        r
+    }
+
+    const MEMBER: &str = "task:t:member:w1";
+
+    #[test]
+    fn a_stage_double_click_goes_to_its_newest_attempts_tab() {
+        let run = with_tabs(&[("spec", Some(1)), ("implement", Some(2)), ("spec", Some(3))]);
+        let found = stage_terminal(&run, None, "spec", Some(MEMBER), |_, _| true);
+        assert_eq!(
+            found,
+            Ok(StageTerminal {
+                task_id: "t".into(),
+                worktree_id: "w1".into(),
+                tab_id: 3,
+            })
+        );
+        // The pane set asked about is the run's member's.
+        let asked = std::cell::RefCell::new(Vec::new());
+        let _ = stage_terminal(&run, None, "implement", Some(MEMBER), |key, tab| {
+            asked.borrow_mut().push((key.to_string(), tab));
+            true
+        });
+        assert_eq!(asked.into_inner(), vec![(MEMBER.to_string(), 2)]);
+    }
+
+    #[test]
+    fn a_stage_with_no_attempt_has_not_started() {
+        let run = with_tabs(&[("spec", Some(1))]);
+        assert_eq!(
+            stage_terminal(&run, None, "implement", Some(MEMBER), |_, _| true),
+            Err(StageTerminalMiss::NotStarted)
+        );
+        assert_eq!(
+            StageTerminalMiss::NotStarted.note("implement"),
+            "The implement stage hasn't started."
+        );
+    }
+
+    #[test]
+    fn attempts_without_a_tab_are_skipped() {
+        // The newest attempt never got its tab: the one before it did.
+        let run = with_tabs(&[("spec", Some(4)), ("spec", None)]);
+        assert_eq!(
+            stage_terminal(&run, None, "spec", Some(MEMBER), |_, _| true).map(|t| t.tab_id),
+            Ok(4)
+        );
+        // No attempt of it has one: it has not started, as far as a
+        // terminal goes.
+        let run = with_tabs(&[("spec", None)]);
+        assert_eq!(
+            stage_terminal(&run, None, "spec", Some(MEMBER), |_, _| true),
+            Err(StageTerminalMiss::NotStarted)
+        );
+    }
+
+    #[test]
+    fn a_tab_gone_from_the_pane_is_closed() {
+        // The newest attempt's tab is closed: an older one's still open is
+        // not gone to instead.
+        let run = with_tabs(&[("spec", Some(1)), ("spec", Some(2))]);
+        assert_eq!(
+            stage_terminal(&run, None, "spec", Some(MEMBER), |_, tab| tab == 1),
+            Err(StageTerminalMiss::Closed)
+        );
+        assert_eq!(
+            StageTerminalMiss::Closed.note("spec"),
+            "The spec stage's terminal is closed."
+        );
+        // The member is gone, or its key is not a member's.
+        assert_eq!(
+            stage_terminal(&run, None, "spec", None, |_, _| true),
+            Err(StageTerminalMiss::Closed)
+        );
+        assert_eq!(
+            stage_terminal(&run, None, "spec", Some("main:repo"), |_, _| true),
+            Err(StageTerminalMiss::Closed)
+        );
+    }
+
+    #[test]
+    fn a_stage_the_app_runs_has_no_terminal() {
+        let bp = Blueprint::builtin();
+        assert!(bp.stage("handoff").is_some_and(|st| bp.is_foreman(st)));
+        // It ran, but no agent ever got a tab for it.
+        let run = with_tabs(&[("spec", Some(1)), ("handoff", None)]);
+        assert_eq!(
+            stage_terminal(&run, Some(&bp), "handoff", Some(MEMBER), |_, _| true),
+            Err(StageTerminalMiss::AppRun)
+        );
+        // Nor before it ran.
+        let run = with_tabs(&[("spec", Some(1))]);
+        assert_eq!(
+            stage_terminal(&run, Some(&bp), "handoff", Some(MEMBER), |_, _| true),
+            Err(StageTerminalMiss::AppRun)
+        );
+        assert_eq!(
+            StageTerminalMiss::AppRun.note("handoff"),
+            "The handoff stage is run by the app; it has no terminal."
+        );
+        // An agent stage of the same workflow still goes to its tab, or has
+        // not started.
+        assert_eq!(
+            stage_terminal(&run, Some(&bp), "spec", Some(MEMBER), |_, _| true).map(|t| t.tab_id),
+            Ok(1)
+        );
+        assert_eq!(
+            stage_terminal(&run, Some(&bp), "implement", Some(MEMBER), |_, _| true),
+            Err(StageTerminalMiss::NotStarted)
+        );
     }
 }

@@ -12,6 +12,37 @@ Unreleased is empty.
 
 ## Unreleased
 
+### Added
+
+- Muse Code (Meta's `muse`) and Google Antigravity (`agy`) run as agents: in agent tabs and as a task's agent, with their logos, install commands in the Agents tab, and on the phone remote. A restart after the agent went missing continues its last conversation in that folder. The sidebar shows when each one is working and when its turn ends; Muse also reports what it's doing and when it waits for your approval, from its documented hooks (only the turn signals have been seen from a real run so far). Antigravity has no waiting signal. Muse's status hooks ride on its launch line and write nothing into your project; they would replace any hooks in your own Muse settings for that run, so if you have some, Muse goes without the sidebar status. Antigravity's go in `.agents/hooks.json`, which is excluded from git locally. When your repo tracks that file, or `.agents` or a file of ours in it is a symlink, it's left alone and Antigravity shows no status in the sidebar. Like Kimi, they don't run factory stages, task briefs or reviews yet.
+- New Task picks GitHub issues as well as Linear tickets: one box searches both (#123 or 123 finds an issue by number), and a picked issue names the task, fills the brief and is attached for every agent. GitHub goes through gh, so there's nothing new to sign in to. The factory comments its PR on the issue, and the PR closes it when merged, except when the run is split into stacked PRs or the task also has a Linear ticket: then close the issue yourself.
+- A task's (or a project's worktree's) pull request is watched: new review comments (from anyone but you, bots included), failing CI and merge conflicts show on the task's or worktree's row and as a notification, and **Send to agent** hands them to its agent. Nothing is typed into a terminal unless you press it. The first time a pull request is watched, the comments already on it show once, as unread.
+- Merge a task's or a project's worktree's pull request from its row menu: the dialog offers the repository's allowed merge methods, squash first, and once the pull request is merged offers to archive the task or worktree. In a repository with a merge queue it says the pull request was added to the queue.
+- Archived tasks can be restored: **Archived tasks & worktrees** in the sidebar lists them, and Restore brings a task's worktrees back from their kept branches at the same folders (from GitHub if a branch is gone locally), so agents can pick up their earlier conversations. Delete… removes one for good.
+- Agents can work together: an `oo` command in every task agent (and every agent in a project's worktree) lists agents, asks one and gets its reply, and asks you to let a helper agent join any task or worktree as a new tab. A short `openorchestra-oo` skill installed for Claude Code, Codex, Antigravity and agents that read `~/.agents/skills` teaches them to use it; Settings → Agents → Teach agents the oo command turns it off and removes it.
+- **Agent activity** in a task's or a project's worktree's menu lists what its agents did with `oo`, newest first: who asked whom, what, and how it ended (answered, denied, expired…), including helper requests and your approvals.
+- Double-click a stage in a factory run's graph to jump to the terminal of the agent running it.
+- In the Factory view, **Expand** on a stage attempt's prompt, inputs or result, and on a value to review, opens it in a reader over the window at full height, with Copy; Esc or × closes it. An attempt's panel also grows with the window, up to most of its height, instead of stopping at ten lines.
+
+### Changed
+
+- In a factory run's graph, the stage you've opened keeps its colour (a finished stage stays green) and gets a ring around it, instead of turning grey.
+- The sidebar's section of removed projects is now titled **ARCHIVED PROJECTS**, so it isn't confused with **Archived tasks & worktrees** above it.
+- A project's setup and teardown scripts now live in `~/.openorchestra/hooks/<project>/`, never in the repo, so they can't end up in a commit. Projects with scripts in their folder (`.openorchestra/`) get a one-click move, from a notice in the sidebar or the scripts editor. Copies already committed are left alone and stop being used once moved; other copies are removed from the project folder. The editor no longer has a Repo | Local switch, and **Clear** (after asking) removes all of a project's scripts.
+- Agents in a multi-repo task hand work to each other with `oo` instead of the `delegate.sh`, `complete.sh`, `status.sh` and `reject.sh` scripts, which are no longer written (old copies are deleted). The task's A2A broker accepts each agent's own `oo` token instead of a per-task key, and the old key file is deleted when the broker starts. Agents started before updating don't have `oo`: restart them to use it.
+
+### Fixed
+
+- In the Factory view, scrolling inside a stage's result, prompt or a value to review no longer scrolls the whole record with it; a box that fits leaves the wheel to the page. An open picker on the Workflows page keeps the wheel too, so the page under it stays put.
+- Settings → Agents shows Google Antigravity's full name, off switches are visible in dark themes, and a custom agent's status options fold under one line.
+- In New Task's Ticket box, Enter no longer picks a ticket from the previous search while the new one is still loading; it waits for the results.
+- A project's `+` makes a plain worktree again, listed under that project, instead of a one-project task under Tasks, and it stays there after a restart. Its row shows its ahead/behind/changed counts. An archived one is listed in **Archived tasks & worktrees** in the sidebar by when it was archived, to restore or delete, and a new worktree can't take its name meanwhile: the form says so and stays open. Restore is turned off, saying why, while the project isn't in the sidebar.
+
+### Security
+
+- A repository can no longer make openOrchestra write, overwrite or delete files outside it through symlinks in `.claude`, `.grok`, `.agents` or `.harness`, run its own git fsmonitor when an Antigravity tab opens, or crash it with a malformed `.claude/settings.local.json`.
+- The app's WebAssembly runtime (wasmtime, which runs editor language grammars) is updated from 48.0.9 to 48.0.11 for RUSTSEC-2026-0633 to -0643 and -0646 to -0648, two of them critical.
+
 ## 1.8.1 - 2026-12-03
 
 ### Added

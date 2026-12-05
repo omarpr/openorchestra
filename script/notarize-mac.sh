@@ -196,7 +196,8 @@ fi
 # Sign.
 #
 # No --deep: Apple deprecated it and it pushes our entitlements onto nested
-# code. Sign the helpers (voice, Device input) before the outer app bundle.
+# code. Sign the helpers (voice, Device input) and `oo` before the outer app
+# bundle.
 # --timestamp is required for notarization; without it Apple rejects the
 # submission after the upload rather than before it.
 # ---------------------------------------------------------------------------
@@ -209,6 +210,12 @@ if [ "$kind" = app ]; then
   device_input_helper="$target/Contents/Helpers/oo-device-input"
   if [ -f "$device_input_helper" ]; then
     codesign --force --options runtime --timestamp --sign "$IDENTITY" "$device_input_helper"
+  fi
+  # `oo`, the command task agents run, beside the app binary. Like the
+  # helpers: its own signature, no app entitlements.
+  oo_cli="$target/Contents/MacOS/oo"
+  if [ -f "$oo_cli" ]; then
+    codesign --force --options runtime --timestamp --sign "$IDENTITY" "$oo_cli"
   fi
   say "signing $(basename "$target") (hardened runtime)"
   codesign --force --options runtime --timestamp \

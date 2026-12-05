@@ -14,8 +14,9 @@ name = "harness-app"
 version = "1.8.1"
 edition = "2024"
 publish = false
-# `src/bin/oo-session.rs` is a second binary (Windows' tmux stand-in);
-# `cargo run` still means the app.
+# `src/bin/oo-session.rs` (Windows' tmux stand-in) and `src/bin/oo.rs` (the
+# command agents use to work together) are extra binaries; `cargo run` still
+# means the app.
 default-run = "harness-app"
 # GPL because we link zed's `terminal` crate (GPL-3.0-or-later). Accepted in
 # docs/architecture.md §3.2. gpui itself is Apache-2.0.
@@ -27,6 +28,12 @@ license = "GPL-3.0-or-later"
 
 [dependencies]
 crossbeam-channel = "0.5"
+# The `oo` command task agents run to work together (src/bin/oo.rs), built
+# beside the app so packaging ships it in the same folder.
+oo-cli = { path = "../oo-cli" }
+# The hub behind `oo`: the app hosts one, mints each task agent's token and
+# types messages into agent tabs (workspace/oo_hub.rs).
+oo-hub = { path = "../oo-hub" }
 # The browser tab's web view callbacks → gpui bridge (an unbounded channel the
 # pane awaits). Already in the lockfile through gpui; was dev-only.
 futures = "0.3"

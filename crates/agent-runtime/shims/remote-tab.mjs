@@ -16,11 +16,28 @@ function ownsCwd(worktree, cwd) {
 	return rel === "" || (!rel.startsWith("..") && !path.isAbsolute(rel));
 }
 
+// Whether writing at `p` could leave the checkout: it is a symlink, or (with
+// `mustBeFolder`) anything but a real folder. A missing one is fine.
+function isUnsafe(p, mustBeFolder) {
+	let st;
+	try {
+		st = fs.lstatSync(p);
+	} catch (e) {
+		if (e.code === "ENOENT") return false;
+		throw e;
+	}
+	return st.isSymbolicLink() || (mustBeFolder && !st.isDirectory());
+}
+
 // Throws on I/O failure; callers must catch so status never breaks the agent.
 export function writeStatusFiles(cwd, status) {
 	const worktree = process.env.HARNESS_AGENT_WORKTREE;
 	const inTab = !worktree || ownsCwd(worktree, cwd);
 	const dir = path.join(worktree && inTab ? worktree : cwd, ".harness");
+	// `.harness` sits in the checkout, which is the repo's content: a link
+	// committed there would put these files wherever it points. Refused (the
+	// pill stays quiet) rather than followed.
+	if (isUnsafe(dir, true)) throw new Error(`${dir} is not a plain folder`);
 	fs.mkdirSync(dir, { recursive: true });
 	// Older tmux tabs already have HARNESS_REMOTE_SESSION from their launch.
 	const id = !inTab ? undefined : process.env.HARNESS_AGENT_TAB_ID ??
@@ -29,9 +46,12 @@ export function writeStatusFiles(cwd, status) {
 	const tagged = Number.isSafeInteger(tabId) && tabId > 0;
 	const payload = JSON.stringify(tagged ? { ...status, tabId } : status, null, "\t") + "\n";
 	const write = (file) => {
+		const target = path.join(dir, file);
+		if (isUnsafe(target, false)) throw new Error(`${target} is a link`);
 		const tmp = path.join(dir, `.status-${process.pid}-${randomBytes(4).toString("hex")}.tmp`);
-		fs.writeFileSync(tmp, payload, "utf8");
-		fs.renameSync(tmp, path.join(dir, file));
+		// `wx`: never through anything already at the temp name.
+		fs.writeFileSync(tmp, payload, { encoding: "utf8", flag: "wx" });
+		fs.renameSync(tmp, target);
 	};
 	if (tagged) write(`status-tab-${tabId}.json`);
 	write("status.json");

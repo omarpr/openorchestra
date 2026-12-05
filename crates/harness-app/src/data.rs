@@ -11,6 +11,12 @@ pub struct WorktreeView {
     pub branch: String,
     pub path: PathBuf,
     pub task_id: Option<String>,
+    /// Commits ahead of / behind the repo's compare ref, and changed files:
+    /// shown on a plain worktree's row (a task's member shows its own,
+    /// [`TaskMemberView`]); kept current by the live status pass.
+    pub ahead: usize,
+    pub behind: usize,
+    pub dirty: usize,
 }
 
 /// A member project under a task.
@@ -99,6 +105,9 @@ impl WorkspaceData {
         if let Some(prev) = previous {
             for r in &prev.repos {
                 known.insert(r.repo_root.clone(), (r.ahead, r.behind, r.dirty));
+                for wt in &r.worktrees {
+                    known.insert(wt.path.clone(), (wt.ahead, wt.behind, wt.dirty));
+                }
             }
             for t in &prev.tasks {
                 for m in &t.members {
@@ -132,6 +141,7 @@ impl WorkspaceData {
                 .unwrap_or_else(|| root.display().to_string());
             let mut rv = new_repo_view(git, &name, root, counts(root));
             for entry in registry.active().filter(|e| &e.repo_root == root) {
+                let (ahead, behind, dirty) = counts(&entry.path);
                 rv.worktrees.push(WorktreeView {
                     id: entry.id.clone(),
                     name: entry.name.clone(),
@@ -142,6 +152,9 @@ impl WorkspaceData {
                         .to_owned(),
                     path: entry.path.clone(),
                     task_id: entry.task_id.clone(),
+                    ahead,
+                    behind,
+                    dirty,
                 });
             }
             repos.push(rv);

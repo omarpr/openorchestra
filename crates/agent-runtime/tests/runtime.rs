@@ -273,6 +273,14 @@ fn settings_default_display_matches_what_the_spawn_actually_runs() {
             AgentKind::OpenCode,
             Box::new(agent_runtime::OpenCodeRuntime::new("/tmp/wt")),
         ),
+        (
+            AgentKind::Muse,
+            Box::new(agent_runtime::MuseRuntime::new(dir.path())),
+        ),
+        (
+            AgentKind::Antigravity,
+            Box::new(agent_runtime::AntigravityRuntime::new(dir.path())),
+        ),
     ];
     for (kind, rt) in kinds {
         let display = agent_runtime::default_command_display(&kind);
@@ -298,6 +306,11 @@ fn settings_default_display_matches_what_the_spawn_actually_runs() {
     assert_eq!(
         agent_runtime::default_command_display(&AgentKind::Grok),
         "grok --permission-mode auto"
+    );
+    assert_eq!(agent_runtime::default_command_display(&AgentKind::Muse), "muse");
+    assert_eq!(
+        agent_runtime::default_command_display(&AgentKind::Antigravity),
+        "agy --mode accept-edits"
     );
     assert_eq!(
         agent_runtime::default_command_display(&AgentKind::Codex),
@@ -466,9 +479,57 @@ fn continue_args_only_for_directory_scoped_resume() {
             "never".into()
         ])
     );
+    // Muse: `resume --last` first, like Codex.
+    assert_eq!(
+        continue_args(&AgentKind::Muse, &[]),
+        Some(vec!["resume".into(), "--last".into()])
+    );
+    assert_eq!(
+        continue_args(&AgentKind::Antigravity, &["--mode".into(), "accept-edits".into()]),
+        Some(vec!["--mode".into(), "accept-edits".into(), "--continue".into()])
+    );
     assert_eq!(continue_args(&AgentKind::OpenCode, &[]), None);
     assert_eq!(continue_args(&AgentKind::Kimi, &[]), None);
     assert_eq!(continue_args(&AgentKind::Other("x".into()), &[]), None);
+}
+
+// Muse and Antigravity get the task context as their opening prompt; a
+// continue must not send it again as a new turn (and after Muse's `resume
+// --last`, a positional would be read as a session ref).
+#[test]
+fn continue_drops_the_task_context_opener() {
+    use agent_runtime::{apply_task_context, continue_args, AgentCommand, AgentKind};
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("agent-context.md");
+    std::fs::write(&path, "Home (cwd): jam\n").unwrap();
+    let cmd = |kind: &AgentKind, args: &[&str]| {
+        let mut cmd = AgentCommand {
+            program: "x".into(),
+            args: args.iter().map(|s| s.to_string()).collect(),
+            env: Vec::new(),
+            label: "x".into(),
+        };
+        apply_task_context(&mut cmd, kind, &path);
+        cmd.args
+    };
+    let muse = cmd(&AgentKind::Muse, &[]);
+    assert_eq!(muse.len(), 1, "the context rides as a positional");
+    assert_eq!(
+        continue_args(&AgentKind::Muse, &muse),
+        Some(vec!["resume".into(), "--last".into()])
+    );
+    let agy = cmd(&AgentKind::Antigravity, &["--mode", "accept-edits"]);
+    assert_eq!(agy.len(), 4, "the context rides as `-i <prompt>`");
+    assert_eq!(
+        continue_args(&AgentKind::Antigravity, &agy),
+        Some(vec!["--mode".into(), "accept-edits".into(), "--continue".into()])
+    );
+    // An `-i` that is not the task context stays.
+    let own = vec!["-i".to_string(), "hello".to_string()];
+    assert_eq!(
+        continue_args(&AgentKind::Antigravity, &own),
+        Some(vec!["-i".into(), "hello".into(), "--continue".into()])
+    );
 }
 
 // Restart skips a continue that cannot succeed: Claude Code keeps a folder's
@@ -539,6 +600,17 @@ fn unattended_args_per_agent() {
     assert_eq!(args(AgentKind::Pi), owned(&["--approve"]));
     assert_eq!(args(AgentKind::OpenCode), owned(&["--auto"]));
     assert_eq!(args(AgentKind::Kimi), owned(&["--auto"]));
+    // `muse --help` 1.4.25: no approvals, no sandbox, workspace trusted for
+    // this run (what `--yolo` does, without its async questions).
+    assert_eq!(
+        args(AgentKind::Muse),
+        owned(&["--disable-approval", "--disable-sandbox", "--trust-workspace"])
+    );
+    // `agy --help` 1.5.23.
+    assert_eq!(
+        args(AgentKind::Antigravity),
+        owned(&["--dangerously-skip-permissions"])
+    );
     assert_eq!(args(AgentKind::Other("aider".into())), None);
 }
 

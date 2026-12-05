@@ -359,36 +359,19 @@ impl HarnessWorkspace {
         (r.key == a2a_broker::coordinator_pane_key(&tid)).then_some(tid)
     }
 
-    /// Compact A2A delegation status for the active multi-member task.
+    /// Compact status of the selected task's `oo` requests between its
+    /// agents; nothing while there are none.
     fn render_a2a_delegation_chip(&self, hx: &HarnessTheme) -> Option<AnyElement> {
-        let rows = self.a2a_delegation_summary();
+        let rows = self.oo_link_summary();
         if rows.is_empty() {
-            let r = self.resolve()?;
-            let tid = r.task_id.as_ref()?;
-            if !self.task_brokers.contains_key(tid) {
-                return None;
-            }
-            return Some(
-                div()
-                    .flex()
-                    .items_center()
-                    .gap_1()
-                    .px_1p5()
-                    .py_0p5()
-                    .rounded_md()
-                    .bg(hx.surface)
-                    .text_xs()
-                    .text_color(hx.tx2)
-                    .child("A2A")
-                    .into_any_element(),
-            );
+            return None;
         }
         let working = rows
             .iter()
             .filter(|(_, _, s)| *s == "working" || *s == "submitted")
             .count();
         let done = rows.iter().filter(|(_, _, s)| *s == "completed").count();
-        let label = format!("A2A {working} active · {done} done");
+        let label = format!("oo {working} active · {done} done");
         Some(
             div()
                 .flex()

@@ -52,6 +52,19 @@ pub fn notify_agent_note(
     post_alert(&title, note, worktree_id, sound);
 }
 
+/// A task member's PR has news: `body` says what. Clicking View selects
+/// the member's worktree.
+pub fn notify_pr_news(task_name: &str, repo: &str, worktree_id: &str, body: &str, sound: &str) {
+    post_alert(&format!("{task_name} · {repo}"), body, worktree_id, sound);
+}
+
+/// An agent asks for a helper (`oo spawn`): `title` names who, `body` what
+/// and where. Clicking View selects the target member's worktree, where the
+/// approval card waits on its row.
+pub fn notify_spawn_request(title: &str, body: &str, worktree_id: &str, sound: &str) {
+    post_alert(title, body, worktree_id, sound);
+}
+
 /// Post an alert's `title` and `body` (see [`notify_agent`]).
 fn post_alert(title: &str, body: &str, worktree_id: &str, sound: &str) {
     log::info!("NOTIFY posting: {title}: {body}");

@@ -1,13 +1,16 @@
-//! Live A2A connector lines between a task's coordinator tile and its repo
-//! rows: which link is busy, and the short "message travelling" animation
-//! when a delegation goes out (down) or its result comes back (up).
+//! Live connector lines between a task's coordinator tile and its repo rows:
+//! which link is busy, and the short "message travelling" animation when a
+//! request goes out to a repo's agent (down) or its answer comes back (up).
+//! The rows come from the `oo` hub's requests between the task's agents
+//! (`oo_hub::oo_link_rows`).
 //!
 //! Pure state and timing, so the rules are testable without a window. The
 //! sidebar turns a [`LinkVisual`] into colour, opacity and a dot position.
 
 use std::collections::HashMap;
 
-/// One A2A row as the broker reports it: `(a2a_task_id, tenant, state)`.
+/// One request: `(request id, target worktree id, state)`, the state one of
+/// `working`, `completed` or `failed`.
 pub(crate) type A2aRow = (String, String, String);
 
 /// How long a message dot takes to travel the connector.
@@ -212,12 +215,15 @@ impl LinkTracker {
     /// Record `rows` as `task_id`'s current snapshot, turning the difference
     /// from the last one into events. A task seen for the first time diffs
     /// against nothing: brokers start empty, so its rows are all new.
-    pub(crate) fn observe(&mut self, task_id: &str, rows: Vec<A2aRow>, now: f32) {
+    /// Returns whether the snapshot changed.
+    pub(crate) fn observe(&mut self, task_id: &str, rows: Vec<A2aRow>, now: f32) -> bool {
         self.prune(now);
         let prev = self.prev.get(task_id).map(Vec::as_slice).unwrap_or(&[]);
+        let changed = prev != rows.as_slice();
         let new_events = diff_snapshots(task_id, prev, &rows, now);
         self.events.extend(new_events);
         self.prev.insert(task_id.to_string(), rows);
+        changed
     }
 
     /// Forget tasks whose broker is gone, so a delegation left "working"

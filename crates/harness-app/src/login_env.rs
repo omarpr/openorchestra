@@ -16,8 +16,15 @@
 //! The repair is to ask the user's own login shell what PATH it exports —
 //! the same answer they would get in a terminal, including whatever their
 //! `.zprofile`/`.zshrc` builds up — and merge it over what launchd gave us.
+//!
+//! The same probe reports the shell's `XDG_CONFIG_HOME`, for agents (Muse)
+//! whose config lives there: they start in that shell, so it is where they
+//! look. It goes to `agent_runtime`, not into this process's environment,
+//! whose `XDG_CONFIG_HOME` the UI reads for its own config.
 
 use std::ffi::{OsStr, OsString};
+
+use agent_runtime::LoginShellConfigHome;
 use std::time::{Duration, Instant};
 
 /// Markers around the PATH in the probe's output, so a shell profile that
@@ -25,30 +32,73 @@ use std::time::{Duration, Instant};
 /// answer.
 const BEGIN: &str = "__OPENORCHESTRA_PATH_BEGIN__";
 const END: &str = "__OPENORCHESTRA_PATH_END__";
+const XDG_BEGIN: &str = "__OPENORCHESTRA_XDG_CONFIG_HOME_BEGIN__";
+const XDG_END: &str = "__OPENORCHESTRA_XDG_CONFIG_HOME_END__";
 
 /// How long the login shell gets before we give up and keep launchd's PATH. A
 /// profile that blocks forever must not take the app down with it.
 const PROBE_TIMEOUT: Duration = Duration::from_secs(5);
 
-/// The shell snippet that reports PATH between the markers.
+/// The shell snippet that reports PATH and `XDG_CONFIG_HOME` between their
+/// markers.
+///
+/// `XDG_CONFIG_HOME` comes from `printenv`, not an expansion: a profile that
+/// turns on nounset (`set -u`, `setopt nounset`) aborts a command that
+/// expands an unset variable, and `${VAR-}` is a syntax error in fish. It
+/// has its own commands, after the PATH's, so nothing it does can cost the
+/// PATH; `printenv` prints nothing for an unset variable.
 fn probe_script() -> String {
-    format!("printf '\\n%s%s%s\\n' '{BEGIN}' \"$PATH\" '{END}'")
+    format!(
+        "printf '\\n%s%s%s\\n' '{BEGIN}' \"$PATH\" '{END}'; \
+         printf '%s' '{XDG_BEGIN}'; printenv XDG_CONFIG_HOME; printf '%s\\n' '{XDG_END}'"
+    )
 }
 
 /// The same, for Git Bash on Windows: its PATH is POSIX-spelled
 /// (`/c/Users/me/.grok/bin:/usr/bin`); `cygpath -w -p` turns it into the
-/// `C:\…;C:\…` list Windows APIs read.
+/// `C:\…;C:\…` list Windows APIs read, and `XDG_CONFIG_HOME`, when set,
+/// gets the same treatment (`${VAR-}`, which is bash, so a `set -u` in
+/// `.bashrc` can't abort it).
 fn windows_probe_script() -> String {
-    format!("printf '\\n%s%s%s\\n' '{BEGIN}' \"$(cygpath -w -p \"$PATH\")\" '{END}'")
+    format!(
+        "printf '\\n%s%s%s\\n%s%s%s\\n' '{BEGIN}' \"$(cygpath -w -p \"$PATH\")\" '{END}' \
+         '{XDG_BEGIN}' \"$([ -n \"${{XDG_CONFIG_HOME-}}\" ] && cygpath -w \"${{XDG_CONFIG_HOME-}}\")\" '{XDG_END}'"
+    )
 }
 
 /// Pull the PATH back out of whatever the shell printed.
 fn extract(raw: &str) -> Option<String> {
-    let start = raw.find(BEGIN)? + BEGIN.len();
+    between(raw, BEGIN, END)
+}
+
+/// What the shell's answer (`None`: it gave none) says of its
+/// `XDG_CONFIG_HOME`. No markers is no answer, not "unset": Muse's hooks
+/// stay off rather than replace hooks in a config dir we can't see. Nor is
+/// a relative value a place: where the agent's shell resolves it from is
+/// anyone's guess.
+fn extract_config_home(raw: Option<&str>) -> LoginShellConfigHome {
+    match raw.and_then(|raw| fenced(raw, XDG_BEGIN, XDG_END)) {
+        None => LoginShellConfigHome::Unknown,
+        Some("") => LoginShellConfigHome::Unset,
+        Some(dir) if !std::path::Path::new(dir).is_absolute() => LoginShellConfigHome::Unknown,
+        Some(dir) => LoginShellConfigHome::Set(dir.into()),
+    }
+}
+
+/// The non-empty text between `begin` and `end` in `raw`.
+fn between(raw: &str, begin: &str, end: &str) -> Option<String> {
+    fenced(raw, begin, end)
+        .filter(|value| !value.is_empty())
+        .map(str::to_string)
+}
+
+/// The text between `begin` and `end` in `raw`, trimmed; `None` without
+/// both markers.
+fn fenced<'a>(raw: &'a str, begin: &str, end: &str) -> Option<&'a str> {
+    let start = raw.find(begin)? + begin.len();
     let rest = &raw[start..];
-    let end = rest.find(END)?;
-    let path = rest[..end].trim();
-    (!path.is_empty()).then(|| path.to_string())
+    let stop = rest.find(end)?;
+    Some(rest[..stop].trim())
 }
 
 /// Merge the login shell's PATH over the inherited one.
@@ -77,7 +127,7 @@ fn merge(inherited: Option<&OsStr>, from_shell: &str) -> Option<OsString> {
     std::env::join_paths(dirs).ok()
 }
 
-/// Ask the user's login shell for its PATH.
+/// Run `script` in the user's login shell and return what it printed.
 ///
 /// `-l -i` because PATH is as often built in `.zshrc` (interactive) as in
 /// `.zprofile` (login), and a probe that reads only one of them reports a PATH
@@ -121,11 +171,7 @@ fn ask_login_shell(script: &str) -> Option<String> {
     };
 
     let raw = std::fs::read_to_string(out.path()).ok();
-    finished
-        .then_some(raw)
-        .flatten()
-        .as_deref()
-        .and_then(extract)
+    finished.then_some(raw).flatten()
 }
 
 /// Whether this process needs the repair at all.
@@ -139,15 +185,35 @@ fn launched_without_a_shell() -> bool {
     !std::io::stdout().is_terminal() && !std::io::stdin().is_terminal()
 }
 
+/// What is known of the login shell's `XDG_CONFIG_HOME` when it won't be
+/// asked; `None` when it will. Started from a shell, this process already has
+/// that shell's environment. Started from Finder with the probe turned off
+/// (`HARNESS_NO_LOGIN_PATH`), nothing is known, and treating this process's
+/// own environment as the shell's would let Muse's hooks replace the user's.
+fn config_home_without_probe(
+    probe_off: bool,
+    launched_without_a_shell: bool,
+) -> Option<LoginShellConfigHome> {
+    match (probe_off, launched_without_a_shell) {
+        (_, false) => Some(LoginShellConfigHome::NotAsked),
+        (true, true) => Some(LoginShellConfigHome::Unknown),
+        (false, true) => None,
+    }
+}
+
 /// Repair `PATH` in place when this process was launched without a shell.
 ///
 /// Call once, first thing in `main`, before any thread exists: setting an
 /// environment variable races with any other thread reading one.
 pub fn hydrate_path() {
-    if std::env::var_os("HARNESS_NO_LOGIN_PATH").is_some() || !launched_without_a_shell() {
+    let skip = std::env::var_os("HARNESS_NO_LOGIN_PATH").is_some();
+    if let Some(known) = config_home_without_probe(skip, launched_without_a_shell()) {
+        agent_runtime::set_login_shell_config_home(known);
         return;
     }
-    let Some(from_shell) = ask_login_shell(&probe_script()) else {
+    let raw = ask_login_shell(&probe_script());
+    agent_runtime::set_login_shell_config_home(extract_config_home(raw.as_deref()));
+    let Some(from_shell) = raw.as_deref().and_then(extract) else {
         return;
     };
     let Some(merged) = merge(std::env::var_os("PATH").as_deref(), &from_shell) else {
@@ -172,7 +238,9 @@ pub fn hydrate_path() {
 /// Safe to call while threads run on Windows, where the environment block
 /// is locked (`std::env` and the OS both).
 pub fn add_login_shell_dirs() -> bool {
-    let Some(from_shell) = ask_login_shell(&windows_probe_script()) else {
+    let raw = ask_login_shell(&windows_probe_script());
+    agent_runtime::set_login_shell_config_home(extract_config_home(raw.as_deref()));
+    let Some(from_shell) = raw.as_deref().and_then(extract) else {
         return false;
     };
     let git_root = std::env::var_os("SHELL")
@@ -243,7 +311,8 @@ mod tests {
             .map(|_| std::thread::spawn(|| ask_login_shell(&probe_script())))
             .collect();
         for probe in probes {
-            let path = probe.join().unwrap().expect("the login shell reported its PATH");
+            let raw = probe.join().unwrap().expect("the login shell answered");
+            let path = extract(&raw).expect("the login shell reported its PATH");
             assert!(!path.is_empty());
         }
     }
@@ -270,6 +339,101 @@ mod tests {
             "unterminated"
         );
         assert_eq!(extract(&format!("{BEGIN}   {END}")), None, "empty PATH");
+    }
+
+    #[test]
+    fn the_shells_config_home_comes_back_when_it_sets_one() {
+        // Absolute on every platform (`/x` isn't on Windows).
+        let cfg = std::env::temp_dir().join(".cfg");
+        let raw = format!(
+            "banner\n{BEGIN}/usr/bin{END}\n{XDG_BEGIN}{}{XDG_END}\n",
+            cfg.display()
+        );
+        assert_eq!(extract(&raw).as_deref(), Some("/usr/bin"));
+        assert_eq!(extract_config_home(Some(&raw)), LoginShellConfigHome::Set(cfg));
+        // Relative: no place we can name.
+        let raw = format!("{BEGIN}/usr/bin{END}\n{XDG_BEGIN}rel/cfg{XDG_END}\n");
+        assert_eq!(extract_config_home(Some(&raw)), LoginShellConfigHome::Unknown);
+        // Unset in the shell: an empty value between the markers.
+        let raw = format!("{BEGIN}/usr/bin{END}\n{XDG_BEGIN}{XDG_END}\n");
+        assert_eq!(extract_config_home(Some(&raw)), LoginShellConfigHome::Unset);
+        // No markers, or no answer at all: unknown, not unset.
+        let raw = format!("{BEGIN}/usr/bin{END}\n");
+        assert_eq!(extract_config_home(Some(&raw)), LoginShellConfigHome::Unknown);
+        assert_eq!(extract_config_home(None), LoginShellConfigHome::Unknown);
+        let script = probe_script();
+        assert!(script.contains("printenv XDG_CONFIG_HOME"), "{script}");
+        assert!(!script.contains("$XDG_CONFIG_HOME"), "nounset-safe: {script}");
+        let script = windows_probe_script();
+        assert!(script.contains("\"${XDG_CONFIG_HOME-}\""), "{script}");
+        assert!(!script.contains("$XDG_CONFIG_HOME"), "nounset-safe: {script}");
+        for script in [probe_script(), windows_probe_script()] {
+            assert!(script.contains(&format!("'{XDG_BEGIN}'")), "{script}");
+        }
+    }
+
+    #[test]
+    fn a_finder_launch_with_the_probe_off_knows_nothing_of_the_shells_config() {
+        assert_eq!(
+            config_home_without_probe(true, true),
+            Some(LoginShellConfigHome::Unknown)
+        );
+        // Started from a shell: this process's environment is the shell's.
+        for probe_off in [true, false] {
+            assert_eq!(
+                config_home_without_probe(probe_off, false),
+                Some(LoginShellConfigHome::NotAsked)
+            );
+        }
+        assert_eq!(config_home_without_probe(false, true), None, "the shell is asked");
+    }
+
+    /// The probe as the app runs it reports the shell's own value.
+    #[cfg(unix)]
+    #[test]
+    fn the_probe_reports_the_shells_config_home() {
+        let out = std::process::Command::new("/bin/sh")
+            .args(["-c", &probe_script()])
+            .env("XDG_CONFIG_HOME", "/tmp/it's cfg")
+            .output()
+            .unwrap();
+        let raw = String::from_utf8_lossy(&out.stdout);
+        assert_eq!(
+            extract_config_home(Some(&raw)),
+            LoginShellConfigHome::Set("/tmp/it's cfg".into())
+        );
+        assert!(extract(&raw).is_some());
+    }
+
+    /// A profile that turns on nounset (`set -u`, `setopt nounset`) must
+    /// not cost the PATH when `XDG_CONFIG_HOME` is unset: the unset
+    /// expansion used to abort the whole report.
+    #[cfg(unix)]
+    #[test]
+    fn the_probe_survives_nounset_with_no_config_home() {
+        let shells: [(&str, &[&str]); 2] = [
+            ("/bin/bash", &["-u", "-c"]),
+            ("/bin/zsh", &["-f", "-o", "nounset", "-c"]),
+        ];
+        for (shell, flags) in shells {
+            if !std::path::Path::new(shell).exists() {
+                continue;
+            }
+            let out = std::process::Command::new(shell)
+                .args(flags)
+                .arg(probe_script())
+                .env_remove("XDG_CONFIG_HOME")
+                .env_remove("ZDOTDIR")
+                .output()
+                .unwrap();
+            let raw = String::from_utf8_lossy(&out.stdout);
+            assert!(extract(&raw).is_some(), "{shell}: no PATH in {raw:?}");
+            assert_eq!(
+                extract_config_home(Some(&raw)),
+                LoginShellConfigHome::Unset,
+                "{shell}: {raw:?}"
+            );
+        }
     }
 
     #[test]

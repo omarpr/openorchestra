@@ -21,12 +21,23 @@
 //! never panics; [`Poller`] polls with jitter and per-branch backoff.
 
 mod gh;
+mod issues;
 mod poller;
+mod review;
 mod runner;
+mod watcher;
 
 pub use gh::GhCli;
+pub use issues::{
+    bare_number_query, issue_brief_line, issue_file_name, issue_markdown, issue_number_query,
+    issue_task_name, repo_of_url, Issue,
+};
 pub use poller::{BranchKey, BranchStatus, ForgeUpdate, Poller, PollerConfig};
+pub use review::{
+    repo_of_pr_url, MergeMethod, MergeMethods, MergeOutcome, PrReview, PrWatch, ReviewComment,
+};
 pub use runner::{CommandOutput, CommandRunner, SystemRunner};
+pub use watcher::{PrWatcher, WatchReport, WatchTarget};
 
 use std::path::{Path, PathBuf};
 

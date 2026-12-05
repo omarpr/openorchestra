@@ -52,6 +52,21 @@ interface HarnessStatus {
 	pid: number;
 }
 
+/**
+ * Whether writing at `p` could leave the checkout: it is a symlink, or (with
+ * `mustBeFolder`) anything but a real folder. A missing one is fine.
+ */
+function isUnsafe(p: string, mustBeFolder: boolean): boolean {
+	let st: fs.Stats;
+	try {
+		st = fs.lstatSync(p);
+	} catch (e) {
+		if ((e as { code?: string }).code === "ENOENT") return false;
+		throw e;
+	}
+	return st.isSymbolicLink() || (mustBeFolder && !st.isDirectory());
+}
+
 export default function (pi: ExtensionAPI) {
 	// ---- state machine -------------------------------------------------------
 	let agentActive = false;
@@ -88,6 +103,9 @@ export default function (pi: ExtensionAPI) {
 		if (Number.isSafeInteger(tabId) && tabId > 0) status.tabId = tabId;
 		try {
 			const dir = path.join(process.env.HARNESS_AGENT_WORKTREE || cwd, ".harness");
+			// `.harness` sits in the checkout, which is the repo's content: a
+			// link committed there would put these files wherever it points.
+			if (isUnsafe(dir, true)) return;
 			fs.mkdirSync(dir, { recursive: true });
 			const payload = JSON.stringify(status, null, "\t") + "\n";
 			// Skip redundant writes (ignoring the timestamp) so the file watcher
@@ -95,9 +113,12 @@ export default function (pi: ExtensionAPI) {
 			const key = `${status.state}|${status.sessionFile ?? ""}`;
 			if (key === lastWritten) return;
 			const write = (file: string) => {
+				const target = path.join(dir, file);
+				if (isUnsafe(target, false)) throw new Error(`${target} is a link`);
 				const tmp = path.join(dir, `.status-${process.pid}-${crypto.randomBytes(4).toString("hex")}.tmp`);
-				fs.writeFileSync(tmp, payload, "utf8");
-				fs.renameSync(tmp, path.join(dir, file));
+				// `wx`: never through anything already at the temp name.
+				fs.writeFileSync(tmp, payload, { encoding: "utf8", flag: "wx" });
+				fs.renameSync(tmp, target);
 			};
 			if (status.tabId !== undefined) write(`status-tab-${status.tabId}.json`);
 			write("status.json");
