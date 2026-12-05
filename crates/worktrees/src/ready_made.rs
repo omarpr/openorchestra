@@ -130,26 +130,46 @@ pub fn pair_drops_listed_scripts(data_dir: &Path, repo: &str) -> Result<bool, Ho
 /// listed, so they never run. Both scripts get mode 755, and the hooks file's
 /// start and stop lists become exactly the canonical scripts. Setup and
 /// teardown are left as they are.
+///
+/// Both new scripts are written beside their targets, and the edited ones
+/// copied to `.prev`, before either target is replaced: a failure there
+/// leaves the current pair and hooks file as they were, never a new start
+/// with an old stop. What is left after that is two renames in one folder.
 pub fn write_script_pair(data_dir: &Path, repo: &str, pair: &ScriptPair) -> Result<(), HooksError> {
-    for phase in PAIR_PHASES {
-        let path = hook_script_path(phase, data_dir, repo);
-        if let Some(parent) = path.parent() {
-            fs::create_dir_all(parent)?;
+    let mut staged: Vec<(std::path::PathBuf, std::path::PathBuf)> = Vec::new();
+    let prepared = (|| -> Result<(), HooksError> {
+        for phase in PAIR_PHASES {
+            let path = hook_script_path(phase, data_dir, repo);
+            if let Some(parent) = path.parent() {
+                fs::create_dir_all(parent)?;
+            }
+            let mut tmp = path.as_os_str().to_owned();
+            tmp.push(".tmp");
+            let tmp = std::path::PathBuf::from(tmp);
+            staged.push((tmp.clone(), path.clone()));
+            fs::write(&tmp, pair.script(phase).unwrap_or_default())?;
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::PermissionsExt;
+                fs::set_permissions(&tmp, fs::Permissions::from_mode(0o755))?;
+            }
         }
-        if current(data_dir, repo, phase, pair)? == Current::Edited {
-            fs::copy(&path, prev_path(&path))?;
+        for phase in PAIR_PHASES {
+            if current(data_dir, repo, phase, pair)? == Current::Edited {
+                let path = hook_script_path(phase, data_dir, repo);
+                fs::copy(&path, prev_path(&path))?;
+            }
         }
-        let body = pair.script(phase).unwrap_or_default();
-        let mut tmp = path.as_os_str().to_owned();
-        tmp.push(".tmp");
-        let tmp = std::path::PathBuf::from(tmp);
-        fs::write(&tmp, body)?;
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::PermissionsExt;
-            fs::set_permissions(&tmp, fs::Permissions::from_mode(0o755))?;
+        Ok(())
+    })();
+    if let Err(e) = prepared {
+        for (tmp, _) in &staged {
+            let _ = fs::remove_file(tmp);
         }
-        fs::rename(&tmp, &path)?;
+        return Err(e);
+    }
+    for (tmp, path) in &staged {
+        fs::rename(tmp, path)?;
     }
     let toml_path = local_hooks_path(data_dir, repo);
     let mut file = load_file(&toml_path)?.unwrap_or_default();
@@ -280,6 +300,28 @@ mod tests {
         assert!(local_hooks_base(&data, "p")
             .join("scripts/start.sh.prev")
             .is_file());
+    }
+
+    #[test]
+    fn a_failed_write_leaves_the_current_pair_as_it_was() {
+        let (_tmp, _repo, data) = dirs();
+        let start = ensure_hook_script(HookScriptPhase::Start, &data, "p").unwrap();
+        let stop = ensure_hook_script(HookScriptPhase::Stop, &data, "p").unwrap();
+        fs::write(&start, "#!/bin/sh\necho my start\n").unwrap();
+        fs::write(&stop, "#!/bin/sh\necho my stop\n").unwrap();
+        let toml = local_hooks_path(&data, "p");
+        fs::write(&toml, "[start]\nscripts = [\"scripts/start.sh\", \"scripts/more.sh\"]\n").unwrap();
+        // stop.sh.tmp cannot be written: a folder is in its way.
+        let mut blocker = stop.as_os_str().to_owned();
+        blocker.push(".tmp");
+        fs::create_dir_all(std::path::PathBuf::from(blocker)).unwrap();
+        assert!(write_script_pair(&data, "p", &SBX).is_err());
+        assert_eq!(fs::read_to_string(&start).unwrap(), "#!/bin/sh\necho my start\n");
+        assert_eq!(fs::read_to_string(&stop).unwrap(), "#!/bin/sh\necho my stop\n");
+        assert!(fs::read_to_string(&toml).unwrap().contains("scripts/more.sh"));
+        let mut start_tmp = start.as_os_str().to_owned();
+        start_tmp.push(".tmp");
+        assert!(!std::path::PathBuf::from(start_tmp).exists(), "its staged copy is cleaned up");
     }
 
     #[test]
