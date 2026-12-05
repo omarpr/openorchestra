@@ -458,6 +458,28 @@ fn stop_after_a_later_start_that_made_nothing_is_gone() {
     assert!(env.report().ends_with("gone=1\n"), "{}", env.report());
 }
 
+// A cloud start killed between create and id= leaves only the mode to say
+// where its sandbox is. A local start then must not take that over, or Stop
+// would look locally and miss the cloud sandbox.
+#[test]
+fn a_mode_change_with_no_id_yet_is_refused_until_stop_cleans_up() {
+    let env = env(&[("SBX_CLOUD", "0")]);
+    env.started_once();
+    env.set("ls.json", r#"[{"id":"sbx_orphan1","name":"oo-t-web","status":"running"}]"#);
+    let (code, out) = env.run(&env.start, &[]);
+    assert_eq!(code, 1, "{out}");
+    assert_eq!(
+        env.report(),
+        "note=SBX_CLOUD changed since the last Start; Stop (it cleans up in cloud mode), then Start\n"
+    );
+    assert!(!env.created());
+    assert_eq!(fs::read_to_string(env.state.join("sbx-mode")).unwrap(), "cloud\n");
+    let (code, out) = env.run(&env.stop, &[]);
+    assert_eq!(code, 0, "{out}");
+    assert!(env.stub_file("calls").contains("rm --force sbx_orphan1"), "stop looked in the cloud");
+    assert!(!env.state.join("sbx-mode").exists());
+}
+
 fn stop_with_secrets(env: &Env) {
     fs::write(&env.report, "id=sbx_test123\n").unwrap();
     env.started_once();

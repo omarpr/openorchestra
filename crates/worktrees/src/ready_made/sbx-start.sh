@@ -255,8 +255,12 @@ unset value
 # ---- Which sandbox ----------------------------------------------------------
 CARRIED_ID=$(sed -n 's/^id=//p' "$ENV_FILE" 2>/dev/null | tail -n 1 | tr -d '[:space:]')
 PREV_MODE=$(cat "$STATE/sbx-mode" 2>/dev/null)
-if [ -n "$CARRIED_ID" ] && [ -n "$PREV_MODE" ] && [ "$PREV_MODE" != "$MODE" ]; then
-	fail "SBX_CLOUD changed while sandbox $CARRIED_ID is open; Stop it, then Start"
+# The recorded mode is where Stop looks, also with no id yet (a start killed
+# between create and id=, or secrets still on record): it must not change
+# until Stop has cleaned up there.
+if [ -n "$PREV_MODE" ] && [ "$PREV_MODE" != "$MODE" ]; then
+	[ -n "$CARRIED_ID" ] && fail "SBX_CLOUD changed while sandbox $CARRIED_ID is open; Stop it, then Start"
+	fail "SBX_CLOUD changed since the last Start; Stop (it cleans up in $PREV_MODE mode), then Start"
 fi
 
 if ! LS=$("${SBX[@]}" ls --json 2>"$ERR"); then
