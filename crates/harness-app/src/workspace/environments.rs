@@ -1750,9 +1750,9 @@ impl HarnessWorkspace {
     /// the end waits for it, then stops the launch open should that stop
     /// have found its own gone ([`EnvStopJob::for_end`]). Each Start tab is taken out of its pane now,
     /// so the pane teardown leaves its session for the stop, which ends it
-    /// after the stop script ran. Its pending auto-start goes. An archived
-    /// task's records were stopped when it was archived, so removing it
-    /// stops nothing new.
+    /// after the stop script ran. Its pending auto-start goes. Removing an
+    /// archived task reads its records too: one whose stop failed when it
+    /// was archived is still open, and gets another stop.
     ///
     /// The records are read from the file as it is now, in the transaction
     /// that marks the task ending: a Start the other instance published
@@ -1763,13 +1763,8 @@ impl HarnessWorkspace {
     pub(crate) fn env_jobs_for_end(
         &mut self,
         task_id: &str,
-        archived: bool,
         cx: &mut Context<Self>,
     ) -> Result<Vec<EnvStopJob>, String> {
-        if archived {
-            self.env_drop_pending(task_id);
-            return Ok(Vec::new());
-        }
         let recs = end_snapshot(&mut self.envs.store, task_id).map_err(|e| e.to_string())?;
         // A new end of the task: an earlier one's clear must not undo its mark.
         self.envs.unclear_ending.retain(|t| t != task_id);

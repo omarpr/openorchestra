@@ -469,7 +469,7 @@ impl HarnessWorkspace {
         // Their records are read as they are on disk now: one that cannot
         // be read ends nothing, so no environment is left without a stop.
         if let Some(tid) = &plan.task_id {
-            match self.env_jobs_for_end(tid, plan.task_archived, cx) {
+            match self.env_jobs_for_end(tid, cx) {
                 Ok(jobs) => plan.envs = jobs,
                 Err(e) => {
                     self.set_error_note(format!(
