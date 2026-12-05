@@ -535,10 +535,14 @@ Each one is its own design, plan and PR.
      Ports tab's Tailscale share applies as planned.
    - **Live sync** by running `rsync -a --delete` over that connection when
      the worktree changes, about 1 s per change. Install `rsync` in the
-     sandbox at start (13 s), or use a template that has it. If a sync
-     fails (a gateway drop or an `rsync` error), report `stale=1` and
-     keep retrying. Report `stale=0` only after a sync that started after
-     the latest change has succeeded.
+     sandbox at start (13 s), or use a template that has it. If a change
+     has not synced within a few seconds (the sync failed, is hanging on
+     the gateway, which took about 20 s to time out in the spike, or is
+     waiting for a reconnect), report `stale=1` and keep retrying. Report
+     `stale=0` only after a sync that started after the latest change has
+     succeeded. Waiting a few seconds, instead of marking every edit,
+     keeps the marker from flashing on each save, since a sync normally
+     takes about 1 s.
    - **Retry and watch.** Reconnect SSH with backoff, because the gateway
      dropped connections during the spike. An open forward does not notice
      that the sandbox has stopped or gone, so the script polls
