@@ -1,0 +1,441 @@
+# Task environments M3: `sbx` scripts
+
+Linear OO-3. Milestone 3 of `docs/plans/2026-12-05-task-environments.md`.
+Builds on the M1 contract (OO-1, #41): `crates/task-env`, the start and stop
+phases in `crates/worktrees/src/hooks.rs`, the Environment tool tab.
+
+## Problem
+
+The owner wants a task's environment to run on Docker Sandboxes cloud
+(`sbx --cloud`), so several tasks can each have a running copy of the project
+without filling the laptop with containers. M1 built a generic contract: a
+project's start and stop scripts run the environment, and the app tracks it.
+M1 shipped no real scripts, so today every user must write their own.
+
+This milestone ships a ready-made start and stop pair for `sbx --cloud`, with
+a switch for local `sbx`, and lets the scripts editor write it into a project
+as a starting point. The user then edits a few values at the top (how to run
+the project, which port) and approves the scripts like any other.
+
+The ticket made the shape conditional on the spike: if SSH into a cloud
+sandbox carries port forwarding and `rsync`, sync live with a private
+`localhost` link. The spike (plan, "`sbx` spike results") found that both
+work, so this spec builds **live sync with a private link**. Snapshot with
+`sbx cp` and Redeploy, and public links, are not built.
+
+## Behavior
+
+### Offering the pair in the scripts editor
+
+When the scripts editor is open on the **Start** or **Stop** phase, the bar
+gains one chip, **Use sbx scripts**, before Clear:
+
+```
+omar-harness scripts   [Setup] [Teardown] [Start] [Stop]  [Start with the task]  [Use sbx scripts]  [Clear]  [Done]
+```
+
+Tooltip: "Replace start and stop with a ready-made pair that runs the
+environment on Docker Sandboxes".
+
+Pressing it:
+
+- **Both scripts untouched.** A phase is untouched when its canonical script
+  (`scripts/start.sh` or `scripts/stop.sh`) is missing or is byte-for-byte the
+  M1 template (`script_template(phase)`). Opening a phase in the editor writes
+  the template at once, so "has content" alone would always be true. When
+  both are untouched, the pair is written with no prompt.
+- **Either script edited, or a phase lists other scripts.** A confirmation
+  opens. Title "Replace start and stop scripts?". Body: "This replaces
+  <repo>'s start and stop scripts with the ready-made sbx pair. The current
+  ones are kept as start.sh.prev and stop.sh.prev and no longer run." When a
+  phase lists scripts other than the canonical one, the body adds "Other
+  scripts listed for start or stop no longer run." Buttons **Cancel** and
+  **Replace**.
+- **Unsaved edits** to `start.sh` or `stop.sh` in the open editor: nothing is
+  written, and the note says "save or discard your edits to start.sh first"
+  (or `stop.sh`).
+- **Legacy projects** (scripts still in the repo folder; the editor shows the
+  move bar): the chip is not shown.
+
+Writing the pair:
+
+- Writes `scripts/start.sh` and `scripts/stop.sh` (mode 755) from the shipped
+  files. A previous edited body is first copied to `start.sh.prev` /
+  `stop.sh.prev` beside it (overwriting an older `.prev`). A `.prev` file is
+  not listed in the TOML, so it never runs.
+- Sets the hooks TOML's start list to exactly `["scripts/start.sh"]` and the
+  stop list to exactly `["scripts/stop.sh"]`. Setup and teardown are not
+  touched.
+- Reopens the editor on the Start phase so the user sees the new script, with
+  the note "sbx scripts written. Set RUN_CMD and APP_PORT at the top of
+  start.sh".
+- Changes the approval fingerprint, so the next Start asks for approval
+  again. That is wanted: the user approves the scripts that send code off the
+  Mac.
+- Does not touch open environment records. A running environment keeps
+  running, and its Stop still runs the copy taken at its Start.
+
+### What the scripts do
+
+Each script's first comment line, right after the shebang (the shebang must
+stay on line 1), says what it sends where:
+
+- `start.sh` line 2: `# Sends a copy of this worktree (except git-ignored
+  files) to a Docker Sandboxes sandbox and runs the project there: in Docker's
+  cloud on your Docker account by default, or in a VM on this Mac with
+  SBX_CLOUD=0.` (wrapped over the following comment lines as needed; the
+  sentence starts on line 2).
+- `stop.sh` line 2: `# Sends only a delete request for this environment's
+  sandbox to Docker Sandboxes. Sends no code.`
+
+Then a short block of settings the user edits, all with defaults:
+
+| Variable | Default | Meaning |
+| --- | --- | --- |
+| `SBX_CLOUD` | `1` | `1`: cloud sandbox. `0`: local `sbx` VM on this Mac. |
+| `RUN_CMD` | empty | Command that runs the project, in the synced folder inside the sandbox. Empty: `docker compose up --build --remove-orphans` when the worktree has `compose.yaml`, `compose.yml`, `docker-compose.yaml` or `docker-compose.yml`; otherwise start fails with `note=set RUN_CMD in start.sh`. |
+| `APP_PORT` | empty | The port the project listens on inside the sandbox. Required: empty fails with `note=set APP_PORT in start.sh`. |
+| `SBX_CPUS` / `SBX_MEMORY` | `2` / `4g` | Sandbox size. 2 vCPU / 4 GB is the "small" shape, $0.14 an hour at list price. |
+| `SBX_TTL` | `30m` | Idle lifetime of a cloud sandbox (`--on-timeout delete`). |
+| `SYNC_ALSO` | empty | Space-separated git-ignored paths to send anyway, such as `.env`. |
+
+The stop script has no settings: it reads what start recorded.
+
+### Start, cloud (`SBX_CLOUD=1`)
+
+1. **Record the mode** in `$HARNESS_ENV_DIR/sbx-mode` (`cloud`) before
+   anything is created, so stop knows where to look.
+2. **Find or create the sandbox.**
+   - If `$HARNESS_ENV_FILE` has an `id=` (Redeploy, or Start on a Failed or
+     Left running record, which keep it) and `sbx --cloud ttl --json <id>`
+     finds it, reuse it. A stopped one is reused too (connecting wakes it):
+     the user pressed Start.
+   - Else, if `sbx --cloud ls --json` lists a sandbox named
+     `$HARNESS_ENV_NAME`, reuse its ID and report it. This closes the gap of
+     a start killed between `create` and writing `id=`.
+   - Else create it: `sbx --no-input --cloud create --name "$HARNESS_ENV_NAME"
+     --cpus "$SBX_CPUS" --memory "$SBX_MEMORY" --ttl "$SBX_TTL" --on-timeout
+     delete shell`, and append `id=<sbx_...>` to `$HARNESS_ENV_FILE` at once.
+     From then on, use only the ID, never the name.
+3. **Open one SSH connection** as a `ControlMaster`, through the script's own
+   `ssh -F` config (never `sbx --cloud setup ssh`, which edits
+   `~/.ssh/config`). Its `ProxyCommand` is `sbx --cloud ssh-connect '%r' %h
+   %p`. It carries `-L $HARNESS_ENV_PORT:localhost:$APP_PORT`, and every
+   `rsync` and remote command goes through it. The link is
+   `http://localhost:$HARNESS_ENV_PORT`, private to the Mac.
+4. **Prepare the sandbox**: install `rsync` with `sudo apt-get install -y
+   rsync` when missing (about 13 s on a new sandbox).
+5. **First sync**, then **run the project**: end any copy of the project a
+   previous start left running in the sandbox, then run `RUN_CMD` in the
+   synced folder over the SSH connection, with its output in the Start tab.
+   A Redeploy never leaves two copies running (the inner port would be
+   taken).
+6. **Live sync** until the script ends (see Sync below).
+7. **Watch the sandbox** while running (see Expiry and failures).
+
+### Sync
+
+- **What is sent**: the worktree minus `.git/`, `.harness/` and everything git
+  ignores, plus the paths in `SYNC_ALSO`. Deletions are mirrored, except in
+  paths that are excluded (so the sandbox's own `node_modules` or build output
+  survive a sync).
+- **When**: a poll every 2 s looks for files changed since the last sync
+  started. On a change, `rsync -a --delete` runs over the SSH connection
+  (about 1 s). An edit made while a sync runs is picked up by the next poll.
+- **Stale**: when a change has waited more than 5 s without a successful sync
+  (sync failed, hangs on the gateway, or SSH is reconnecting), append
+  `stale=1`. Append `stale=0` only after a sync that started after the latest
+  change succeeded. A sync that normally takes 1 s never flashes the marker.
+
+### Expiry and failures (cloud)
+
+While connected, every 30 s the script reads `sbx --cloud ttl --json <id>`
+(this does not move the deadline):
+
+- **`not found`** (the literal "not found" message): the sandbox is gone.
+  Append `gone=1`, close the SSH connection and exit 0. The task shows
+  **Ended**.
+- **Stopped** (`"stopped":true`): something outside stopped it. Do not
+  reconnect (that would wake it and its billing). Append `note=sandbox was
+  stopped outside openOrchestra; Stop removes it`, close the SSH connection
+  and exit 1. The task shows **Left running** with the ID, and Stop deletes
+  it.
+- **Running**: append `expires=<now + max_remaining_seconds>`, the 24-hour
+  ceiling. While a client is connected the TTL keeps sliding, so
+  `expires_at` is not when the sandbox ends.
+- **Any other failure** (network, sign-in, a message that is not "not
+  found"): unknown. Never `gone=1`. Keep going and try again next poll.
+
+When the SSH connection drops, the script reconnects with backoff (2, 4, 8,
+16, then every 30 s), with `note=reconnecting to the sandbox (attempt N)`.
+Before each attempt it reads `ttl --json`: `not found` and stopped go to the
+handling above. While disconnected it reports the real `expires=` from
+`expires_at` (the deadline no longer slides), or an empty `expires=` when
+`ttl` cannot be read. On reconnect it switches back to the ceiling and clears
+the note. If the sandbox idles out while the script cannot reach it, the next
+`ttl` says `not found` and the environment shows Ended.
+
+### Ending the script
+
+- The script traps `EXIT`, `HUP`, `INT` and `TERM`. Ending the Start tab
+  (Stop, Redeploy, archive) sends `HUP`. The trap closes the SSH master
+  (`ssh -O exit`) and kills it and the sync loop. It does not delete the
+  sandbox: Stop does that, and Redeploy reuses it.
+- **`kill -9` of the script** cannot run a trap. A small watchdog started
+  beside the master checks every 2 s that the script's PID is alive, and when
+  it is not, it closes the master and exits. With no client left, the
+  sandbox's TTL stops sliding and it deletes itself `SBX_TTL` later. This
+  bounds a paid sandbox that nobody knows is running.
+- The `ControlPath` is a short path made with `mktemp` under `/tmp` (macOS
+  socket paths are limited to 104 bytes; `$HARNESS_ENV_DIR` is too long). A
+  stale socket left from a killed run is removed before the master starts.
+
+### Stop
+
+1. Read the mode from `$HARNESS_ENV_DIR/sbx-mode` (absent: cloud) and the ID
+   from the last `id=` line of `$HARNESS_ENV_FILE`. With no ID, look up
+   `$HARNESS_ENV_NAME` in `sbx --cloud ls --json`. If the lookup succeeds and
+   finds nothing, nothing was created: append `gone=1` and exit 0. If the
+   lookup fails, exit 1 without `gone=1`.
+2. Run `sbx --no-input --cloud rm --force <id>` (`--force` because the start
+   script's SSH connection may be open). A "not found" counts as success.
+   Retry other failures every 5 s.
+3. Poll `sbx --cloud ttl --json <id>` every 3 s until it says "not found". An
+   exit 0 from `rm` does not prove deletion.
+4. Only then append `gone=1` and exit 0.
+5. The whole stop has a 100 s budget, under the app's 120 s `STOP_TIMEOUT`
+   (`crates/task-env/src/stop.rs`), and `rm` alone may wait 60 s. When the
+   budget runs out with the sandbox still found, or its state unreadable, stop
+   prints why and exits 1 without `gone=1`. The environment stays Left running
+   with its ID, and another Stop can retry. The budget can be shortened for
+   tests through an environment variable (`OO_SBX_STOP_BUDGET`).
+
+The start script, if still running, notices the deletion at its next poll and
+exits; the app ends the Start tab either way.
+
+### Local (`SBX_CLOUD=0`)
+
+The local `sbx` VM mounts the worktree live at the same path and publishes
+ports on `127.0.0.1`, so there is no SSH, no `rsync` and no staleness.
+
+- Start records `local` in `sbx-mode`, then reuses the sandbox named
+  `$HARNESS_ENV_NAME` if `sbx ls --json` lists it, else creates it with
+  `sbx --no-input create --name "$HARNESS_ENV_NAME" --cpus "$SBX_CPUS"
+  --memory "$SBX_MEMORY" -p "127.0.0.1:$HARNESS_ENV_PORT:$APP_PORT" shell
+  "$HARNESS_WORKTREE"`, and reports `id=<name>` (local commands take the name).
+- It runs `RUN_CMD` in the worktree path with `sbx exec` in the foreground,
+  after ending any copy a previous start left running.
+- Every 30 s it checks `sbx inspect` (local sandboxes have no TTL, so no
+  `expires=`): "not found" gives `gone=1`, exit 0; stopped gives a note and
+  exit 1.
+- Stop: `sbx --no-input rm --force <name>`, then poll `sbx inspect` until "not
+  found", within the same budget.
+- This takes no load off the laptop. It is a variant for trying the scripts
+  without the cloud, not the goal.
+
+### Edge cases
+
+- **Redeploy**: the tab ends (trap closes SSH), start runs again with the
+  carried `id=`, reuses the sandbox, syncs and restarts the project.
+- **Start after Ended or Stopped**: the report file has no ID (the record
+  was closed), so a new sandbox is created.
+- **Sandbox hit the 24-hour ceiling**: `ttl` says not found, so Ended. The
+  next Start makes a new one.
+- **Gateway flaky**: handled by reconnect with backoff; the link fails while
+  disconnected and `stale=1` shows if edits wait.
+- **`sbx` not installed or not signed in**: start fails with `note=` naming
+  the cause (`sbx not found on PATH` / the `sbx` error's first line) before
+  creating anything, so the environment shows Failed, not Left running.
+- **`RUN_CMD` exits**: the script treats it as the project stopping, appends
+  `note=the project exited (status N)`, and exits 1 (Left running, with the
+  ID, so Stop removes the sandbox).
+- **Two tasks of one project**: each environment has its own name, port,
+  sandbox, control socket and state folder. Nothing is shared.
+
+## Approach
+
+### Files
+
+- `crates/worktrees/src/ready_made/sbx-start.sh` and
+  `crates/worktrees/src/ready_made/sbx-stop.sh` (new): the scripts, as real
+  files, included with `include_str!` so `bash -n` and `shellcheck` can check
+  them.
+- `crates/worktrees/src/ready_made.rs` (new):
+  - `pub struct ScriptPair { pub key: &'static str, pub label: &'static str,
+    pub start: &'static str, pub stop: &'static str }` and
+    `pub const READY_MADE: &[ScriptPair]` with the one `sbx` entry. Fly
+    (milestone 4) adds an entry, and the bar renders one chip per entry.
+  - `pub fn pair_needs_confirm(data_dir, repo) -> Result<bool, HooksError>`:
+    false only when both canonical scripts are missing or equal to their
+    template and each phase lists nothing but the canonical script.
+  - `pub fn write_script_pair(data_dir, repo, pair) -> Result<(), HooksError>`:
+    the `.prev` copies, the two scripts at mode 755, and the TOML lists, as
+    described above. Only writes under `data_dir`.
+- `crates/worktrees/src/hooks.rs`: make `script_template` reachable from
+  `ready_made.rs` (`pub(crate)`), and expose whatever small TOML helper the
+  writer needs. No change to the templates, phases or fingerprint.
+- `crates/worktrees/src/lib.rs`: `mod ready_made` and its exports.
+- `crates/harness-app/src/workspace/ui/center.rs` (`render_hooks_bar`): the
+  chip on Start and Stop, not on legacy projects.
+- `crates/harness-app/src/workspace/actions/hooks_edit.rs`: the action
+  (unsaved-edits check, confirm or write, reopen on Start, the note).
+- The confirmation: reuse the existing confirm dialog pattern
+  (`Removal`/`request_removal` in `src/workspace.rs` and `ui/dialogs.rs`), as
+  a new variant or a sibling prompt, whichever fits the code.
+- `CHANGELOG.md`: an Unreleased line under Added.
+
+The scripts are Bash and must run on macOS's `/bin/bash` 3.2 (no associative
+arrays, no `mapfile`, no `${var,,}`) and on Linux. Mac `rsync` is
+`openrsync` (protocol 29); use only flags it accepts (`-a`, `--delete`,
+`--exclude-from`, `-e`). macOS has no `fswatch` by default, so change
+detection is the 2 s poll, for example a `find` for files newer than a stamp
+file touched at the start of each sync, pruning `.git`, `.harness` and the
+ignored directories (directory mtimes catch deletions). Exclusions come from
+`git ls-files -o -i --exclude-standard --directory`, written as anchored
+patterns into an exclude file each sync, with `SYNC_ALSO` paths removed from
+it. JSON from `sbx` is read with `jq` when it is on `PATH` (`/usr/bin/jq` on
+current macOS), else a `sed` fallback for the few fields used.
+
+### Checks the implementer does first (unknowns in the plan)
+
+Read-only where possible. Creating cloud sandboxes during the build is fine
+(small, short `--ttl`, removed after), and `sbx --cloud ls` must be empty when
+done.
+
+1. **The SSH config block and gateway host key.** `~/.ssh/sandboxes/` does
+   not exist on this Mac now. Find what `sbx --cloud setup ssh` writes by
+   running it with `HOME` set to a scratch folder. If it needs the real
+   `HOME` (sign-in hidden), ask the owner before running it there, since it
+   edits `~/.ssh/config`. Then:
+   - If it writes a known gateway key or `@cert-authority` line, ship that in
+     the script's config (or the way to fetch it).
+   - Otherwise, find out whether `sbx --cloud ssh-connect` already
+     authenticates the gateway (for example over TLS to the API). If it does,
+     use `StrictHostKeyChecking=accept-new` with a `UserKnownHostsFile` in
+     `$HARNESS_ENV_DIR` and a fixed `HostKeyAlias`. If neither holds, this is
+     trust on first use per environment: write it in the script's header
+     comment and in the PR description, so the owner sees it.
+   - Note where `ssh-connect` keeps its certificates (`~/.ssh/sandboxes/<id>/`
+     in the spike). That folder is `sbx`'s own and acceptable; the user's
+     `~/.ssh/config` is not touched.
+2. **How `create` prints the `sbx_...` ID.** Parse it from the output, or fall
+   back to `ls --json` by name.
+3. **The `ttl --json` field names** (`stopped`, `expires_at`,
+   `max_remaining_seconds` in the spike). The not-found path was checked
+   during this spec: exit 1, stderr `error: sandbox '<id>' not found`.
+   `sbx --cloud ls --json` with nothing returns `[]`.
+4. **The local `sbx ls --json` / `inspect` outputs** for the local switch.
+
+## Decisions
+
+Decided by the ticket and the spike:
+
+1. **Live sync with a private `localhost` link.** The ticket's own condition
+   (SSH carries forwarding and `rsync`) was met by the spike. The owner may
+   still overrule it.
+2. **No public link** (`sbx port publish`) and no snapshot mode.
+3. **Delete on timeout**, not stop: a stopped sandbox wakes on any connection,
+   so a retry would quietly resume billing.
+4. **IDs, not names**, after create (names sometimes failed to resolve right
+   after create). The name is used only to find an orphan.
+5. **Stop treats only "not found" as gone**, after `rm --force`.
+
+Assumptions (not decided by the requester):
+
+6. The spec lives in `docs/specs/`, as the factory asks (M1's is in
+   `docs/superpowers/specs/`).
+7. One pull request.
+8. **Placement of the offer**: one chip on the editor bar while Start or Stop
+   is open, writing both scripts as a pair. No menu until a second pair
+   (Fly) exists, though the code is a list.
+9. **Existing content**: untouched (missing or byte-equal to the template)
+   is replaced silently; anything else asks, and keeps `.prev` copies. Other
+   scripts listed in the start or stop phase are dropped from the list.
+10. **The local switch is a variable** (`SBX_CLOUD=1`) at the top of
+    `start.sh`, not a second pair or an editor choice. Stop needs no switch:
+    it reads the mode start recorded.
+11. **Project-specific values** are variables at the top of `start.sh`:
+    `RUN_CMD` (with compose detection as the default), `APP_PORT`
+    (required), `SBX_CPUS=2`, `SBX_MEMORY=4g`, `SBX_TTL=30m`, `SYNC_ALSO`.
+12. **Sync**: a 2 s poll (no `fswatch` dependency), git-ignored files and
+    `.git`/`.harness` excluded, `SYNC_ALSO` for exceptions such as `.env`.
+13. **Secrets**: no app support. `SYNC_ALSO=.env` (or the project's own
+    mechanism) is the way; the header comment says that a synced `.env`
+    leaves the Mac.
+14. **"First line"** means the first line after the shebang.
+15. **Timings**: poll `ttl` every 30 s while connected, reconnect backoff 2 s
+    to 30 s, stale after 5 s, stop budget 100 s, watchdog every 2 s.
+16. **`RUN_CMD` exiting** ends the start script with exit 1 (Left running),
+    so a crashed project does not leave a silent sandbox.
+17. **Gateway host key**: settled by implementer check 1; trust on first use
+    per environment is the fallback, flagged in the PR.
+18. App text: "Use sbx scripts", "Replace start and stop scripts?",
+    "Replace", "Cancel", "sbx scripts written. Set RUN_CMD and APP_PORT at
+    the top of start.sh", "save or discard your edits to start.sh first".
+
+## Validation
+
+Real service, in an isolated scratch app (never the owner's running app), on
+a project the owner names, with `sbx` signed in to the owner's account:
+
+- [ ] The owner's project runs for **two tasks at once** on `sbx` cloud from
+      the ready-made pair, and `docker ps` / `sbx ls` on the Mac show no new
+      containers or local sandboxes.
+- [ ] **Each link opens privately**: `http://localhost:<port>` works on the
+      Mac, and no public URL was created (`sbx --cloud port ls <id>` shows
+      nothing published).
+- [ ] **An expired sandbox shows as Ended**: removing one from outside with
+      `sbx --no-input --cloud rm --force <id>` (an attached sandbox does not
+      expire on its own) makes its start script report `gone=1` and the task
+      show Ended within about a minute.
+- [ ] **Archiving both tasks leaves `sbx --cloud ls` empty.**
+- [ ] An edit in the worktree reaches the sandbox within a few seconds, and a
+      deleted file is deleted there. A git-ignored file is not sent unless it
+      is in `SYNC_ALSO`.
+- [ ] Redeploy reuses the same sandbox ID and restarts the project without a
+      port clash.
+- [ ] `kill -9` of only the start script, with `SBX_TTL=3m` and the tunnel
+      idle: the SSH master ends and `sbx --cloud ttl --json <id>` says not
+      found within the TTL plus 2 minutes of the kill.
+- [ ] Stop on a running environment ends with `gone=1` only after `ttl` says
+      not found; the environment shows Stopped.
+- [ ] `SBX_CLOUD=0` runs the same project in a local `sbx` VM with the link on
+      `localhost`, and Stop leaves `sbx ls` empty.
+- [ ] `~/.ssh/config` is unchanged by running the scripts.
+
+Editor:
+
+- [ ] On a project with untouched start and stop scripts, **Use sbx scripts**
+      writes both without asking and opens start.sh with the note.
+- [ ] With an edited start or stop script, it asks; Cancel writes nothing;
+      Replace writes the pair and keeps `.prev` copies that are not listed in
+      the TOML.
+- [ ] With unsaved edits open in the editor, nothing is written and the note
+      says so.
+- [ ] The chip is absent on Setup and Teardown, and on legacy projects.
+- [ ] After writing, the next Start asks for approval again.
+
+Tests and repo rules:
+
+- [ ] Unit tests in `crates/worktrees` for `ready_made`: the untouched rule
+      (missing, template, edited, extra listed script), `write_script_pair`
+      (fresh, replace with `.prev`, TOML lists exact, mode 755, nothing
+      written outside `data_dir`), approval asked again after writing, and
+      each script's line 2 starting with `# Sends`.
+- [ ] Unix-only script tests with stub `sbx` (and `ssh`/`rsync` where needed)
+      on a temp `PATH`: stop with `rm` then not found reports `gone=1`, exit 0;
+      stop with the sandbox still found past a short `OO_SBX_STOP_BUDGET`
+      exits non-zero with no `gone=1`; stop with an unreadable state never
+      reports `gone=1`; stop with no ID and no sandbox of that name reports
+      `gone=1`; start writes `sbx-mode` before `create` and `id=` right after
+      it; start reuses an orphan found by name; start reports `gone=1` and
+      exits 0 when `ttl` says not found; start exits non-zero with a note and
+      no `gone=1` when `ttl` says stopped; start fails with a note before
+      creating anything when `APP_PORT` is empty.
+- [ ] `bash -n` passes on both scripts in a test; `shellcheck` is clean when
+      run locally.
+- [ ] `cargo test` passes in the repo root and, separately, from
+      `crates/harness-app` (the root build skips it).
+- [ ] No `cargo fmt` in `crates/harness-app`.
+- [ ] App text has no em-dashes and no Oxford commas.
+- [ ] `CHANGELOG.md` has an Unreleased line under Added.
