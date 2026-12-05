@@ -1,0 +1,52 @@
+//! task-env: the contract between the app and a project's start and stop
+//! scripts (task environments, milestone 1).
+//!
+//! A task can have an **environment**: a running copy of a member project,
+//! started by that project's start script in the foreground of a tab on the
+//! task. The app keeps an [`EnvRecord`] for it that outlives the script, and
+//! stopping runs the copy of the stop script taken at start.
+//!
+//! Everything here is headless: no GPUI and no tmux. The app owns the tab;
+//! this crate owns the names, ports, report file, state rule, record store,
+//! settings, the start runner's body and running the stop copy.
+
+pub mod autostart;
+pub mod files;
+pub mod name;
+pub mod ports;
+pub mod record;
+pub mod report;
+pub mod runner;
+pub mod settings;
+pub mod state;
+pub mod stop;
+pub mod watch;
+
+pub use autostart::{autostart_decision, parse_setup_exit, AutoStart, SetupOutcome};
+pub use files::{copy_stop_script, env_root, tail_lines, EnvFiles};
+pub use name::env_name;
+pub use ports::{release, reserve, PORT_RANGE};
+pub use record::{EnvRecord, EnvStore, Outcome};
+pub use report::{carry_over, parse, Report};
+pub use runner::{env_vars, format_runner, pid_alive, write_runner};
+pub use settings::EnvSettings;
+pub use state::{mark, state, worst, EnvState, Mark, StateInput};
+pub use stop::{run_stop, STOP_TIMEOUT};
+pub use watch::EnvWatcher;
+
+/// Single-quote `s` for POSIX `sh`.
+pub(crate) fn shell_quote(s: &str) -> String {
+    format!("'{}'", s.replace('\'', r"'\''"))
+}
+
+/// Write `bytes` to `path` whole or not at all (temp file plus rename).
+pub(crate) fn write_atomic(path: &std::path::Path, bytes: &[u8]) -> std::io::Result<()> {
+    if let Some(parent) = path.parent() {
+        std::fs::create_dir_all(parent)?;
+    }
+    let mut tmp = path.as_os_str().to_owned();
+    tmp.push(format!(".{}.tmp", std::process::id()));
+    let tmp = std::path::PathBuf::from(tmp);
+    std::fs::write(&tmp, bytes)?;
+    std::fs::rename(&tmp, path)
+}

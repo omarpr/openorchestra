@@ -1024,6 +1024,7 @@ impl HarnessWorkspace {
             task_hooks.setup.as_deref(),
             &member_paths,
             &members,
+            None,
         ) {
             self.set_error_note(format!("write setup runner: {e}"));
             cx.notify();

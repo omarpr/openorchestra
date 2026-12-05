@@ -206,7 +206,7 @@ fn plan(repo_root: &Path) -> Result<Plan, String> {
     // The old loader ran only plain relative paths inside `.openorchestra/`
     // and refused the whole file otherwise, so any other entry never ran:
     // moving it would make it run now.
-    for entry in toml.setup.scripts.iter().chain(&toml.teardown.scripts) {
+    for entry in toml.all_scripts() {
         let p = Path::new(entry);
         let rel: PathBuf = p
             .components()
