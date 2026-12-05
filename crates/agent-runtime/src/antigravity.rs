@@ -43,6 +43,18 @@ pub(crate) const DEFAULT_ARGS: &[&str] = &["--mode", "accept-edits"];
 /// "Auto-approve all tool permission requests without prompting"
 /// (`agy --help`, 1.5.23).
 pub(crate) const UNATTENDED_ARGS: Option<&[&str]> = Some(&["--dangerously-skip-permissions"]);
+/// The flag of a first prompt that keeps the session open
+/// (`-i/--prompt-interactive`). `agy` refuses a positional prompt.
+pub(crate) const PROMPT_FLAG: &str = "-i";
+
+/// `--settings` that trust `folder` for this launch only:
+/// `--dangerously-skip-permissions` still asks to trust a new folder, and
+/// this skips that question without writing the owner's `settings.json`
+/// (checked on `agy` 1.5.25). `folder` is the real path, as `agy` sees it.
+pub(crate) fn trusted_folder_args(folder: &Path) -> Vec<String> {
+    let settings = serde_json::json!({ "trustedWorkspaces": [folder.to_string_lossy()] });
+    vec!["--settings".to_string(), settings.to_string()]
+}
 
 /// Our name in `.agents/hooks.json`.
 const HOOK_NAME: &str = "openorchestra";

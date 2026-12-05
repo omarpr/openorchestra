@@ -637,12 +637,23 @@ fn verified_git_dirs(found: Option<(PathBuf, PathBuf)>, verified: Option<&Path>)
 }
 
 impl FirstTurn {
-    pub(crate) fn apply(self, command: &mut agent_runtime::AgentCommand) {
+    /// Put this turn on `command`, a launch of `kind`. A stage's turn goes
+    /// through the kind's [`agent_runtime::stage_opener`], after its flags.
+    pub(crate) fn apply(self, kind: &AgentKind, command: &mut agent_runtime::AgentCommand) {
         match self {
             FirstTurn::Review(review) => review.apply(command),
             FirstTurn::Stage { prompt, flags, .. } => {
                 command.args.extend(flags);
-                command.args.extend(["--".to_string(), prompt]);
+                match agent_runtime::stage_opener(kind, &prompt) {
+                    Some(agent_runtime::Opener::Args(args)) => command.args.extend(args),
+                    // Typed in once the agent is up.
+                    Some(agent_runtime::Opener::Typed) => {}
+                    // A run refuses such a stage at start.
+                    None => {
+                        log::warn!("the factory cannot give {kind} a stage turn");
+                        command.args.extend(["--".to_string(), prompt]);
+                    }
+                }
             }
             FirstTurn::Brief(brief) => command.args.extend(["--".to_string(), brief]),
             // Typed in once the agent is up when it can't ride the launch.
@@ -654,11 +665,41 @@ impl FirstTurn {
         }
     }
 
+    /// The turn of a factory stage or a review follow-up: the session
+    /// opens on it.
+    fn opens_the_session(&self) -> bool {
+        matches!(self, FirstTurn::Stage { .. } | FirstTurn::Review(_))
+    }
+
     /// The user's own launch command (Settings → Agents) still runs: a
     /// helper whose prompt is typed in rather than passed on the command
     /// line launches exactly as the user configured the agent.
     fn keeps_command_override(&self) -> bool {
         matches!(self, FirstTurn::Helper(helper) if !helper.inline)
+    }
+}
+
+/// Give `cmd`, a launch of `kind` that opens on `first`, the task context
+/// at `path`. A kind that would take the context as its opening prompt
+/// ([`agent_runtime::context_rides_opener`]) and opens on a stage's or a
+/// review's turn gets only [`agent_runtime::HARNESS_TASK_CONTEXT`]: a CLI
+/// takes one opening prompt, and the turn is the one that matters. A
+/// stage's turn then names the file. Every other launch gets the context
+/// as [`agent_runtime::apply_task_context`] gives it.
+fn give_task_context(
+    cmd: &mut agent_runtime::AgentCommand,
+    kind: &AgentKind,
+    first: Option<&mut FirstTurn>,
+    path: &Path,
+) {
+    match first {
+        Some(first) if first.opens_the_session() && agent_runtime::context_rides_opener(kind) => {
+            agent_runtime::set_task_context_env(cmd, path);
+            if let FirstTurn::Stage { prompt, .. } = first {
+                *prompt = format!("{prompt}\n\nThe task's context is in {}.", path.display());
+            }
+        }
+        _ => agent_runtime::apply_task_context(cmd, kind, path),
     }
 }
 
@@ -782,6 +823,9 @@ impl AgentLaunchPrep {
                     _ => None,
                 };
                 cmd.args = unattended_launch_args(&self.kind, &cmd.args, git_dirs.as_ref());
+                // Antigravity trusts the folder for this launch only.
+                let folder = super::factory_trust::real_path(&self.path);
+                cmd.args.extend(agent_runtime::unattended_trust_args(&self.kind, &folder));
             }
         }
         let runtime_env = runtime_cmd
@@ -851,8 +895,9 @@ impl AgentLaunchPrep {
         } else if runtime_cmd.is_none() {
             log::info!("{} not on PATH; falling back to a plain shell", self.kind);
         }
+        let mut first = first;
         if let (Some(cmd), Some(path)) = (runtime_cmd.as_mut(), context_path.as_ref()) {
-            agent_runtime::apply_task_context(cmd, &self.kind, path);
+            give_task_context(cmd, &self.kind, first.as_mut(), path);
         }
         // A restart of a missing agent continues its last conversation in this
         // folder, where the CLI can scope that to the folder (see
@@ -890,7 +935,7 @@ impl AgentLaunchPrep {
             let mut cmd = self.runtime.prepare_launch(cmd);
             cmd.args.extend(attach_flags(&self.kind, &images));
             if let Some(first) = first {
-                first.apply(&mut cmd);
+                first.apply(&self.kind, &mut cmd);
             }
             cmd
         });
@@ -1422,7 +1467,7 @@ mod launch_prep_tests {
     #[test]
     fn first_turn_prompt_is_appended_after_a_double_dash() {
         let mut command = permission_mode_command();
-        stage_turn(&[]).apply(&mut command);
+        stage_turn(&[]).apply(&AgentKind::ClaudeCode, &mut command);
         assert_eq!(
             command.args,
             ["--permission-mode", "auto", "--", "Read and follow X."]
@@ -1432,7 +1477,7 @@ mod launch_prep_tests {
     #[test]
     fn a_stage_turn_puts_flags_before_the_prompt() {
         let mut command = permission_mode_command();
-        stage_turn(&["--model", "m", "--effort", "high"]).apply(&mut command);
+        stage_turn(&["--model", "m", "--effort", "high"]).apply(&AgentKind::ClaudeCode, &mut command);
         assert_eq!(
             command.args,
             [
@@ -1501,6 +1546,182 @@ mod launch_prep_tests {
                 label: "codex".into(),
             })
         }
+    }
+
+    /// An installed Antigravity launched as `agy --mode accept-edits`.
+    struct InstalledAgy;
+
+    impl agent_runtime::AgentRuntime for InstalledAgy {
+        fn kind(&self) -> AgentKind {
+            AgentKind::Antigravity
+        }
+        fn fidelity(&self) -> agent_runtime::WaitFidelity {
+            agent_runtime::WaitFidelity::BestEffort
+        }
+        fn signal_kind(&self) -> agent_runtime::SignalKind {
+            agent_runtime::SignalKind::None
+        }
+        fn on_spawn(&self, _: &Path) -> std::io::Result<()> {
+            Ok(())
+        }
+        fn command(&self, _: &Path) -> Option<agent_runtime::AgentCommand> {
+            let (_, defaults) = agent_runtime::default_invocation(&AgentKind::Antigravity);
+            Some(agent_runtime::AgentCommand {
+                program: PathBuf::from("/usr/local/bin/agy"),
+                args: defaults.iter().map(|s| s.to_string()).collect(),
+                env: Vec::new(),
+                label: "agy".into(),
+            })
+        }
+    }
+
+    /// A one-project task `t` of `kind` under `tasks_root`, with a brief
+    /// when `brief` (so its agents get a context file).
+    fn task_with_brief(kind: AgentKind, tasks_root: &Path, brief: bool) -> worktrees::Task {
+        if brief {
+            worktrees::write_task_brief(tasks_root, "t", "Fix the login.", &[]).unwrap();
+        }
+        worktrees::Task {
+            archived_at: None,
+            id: "t".into(),
+            name: "t".into(),
+            slug: "t".into(),
+            home_repo: "app".into(),
+            members: vec![member("app")],
+            agent_kind: kind,
+            created_at: "0".into(),
+            archived: false,
+        }
+    }
+
+    fn agy_in(path: &Path, tasks_root: &Path, brief: bool) -> AgentLaunchPrep {
+        AgentLaunchPrep {
+            tab_id: 7,
+            kind: AgentKind::Antigravity,
+            path: path.to_path_buf(),
+            runtime: Box::new(InstalledAgy),
+            task: Some(task_with_brief(AgentKind::Antigravity, tasks_root, brief)),
+            tasks_root: tasks_root.to_path_buf(),
+            override_cmd: None,
+            continue_next_agent: false,
+            session: None,
+        }
+    }
+
+    fn context_env(command: &agent_runtime::AgentCommand) -> Option<&str> {
+        command
+            .env
+            .iter()
+            .find(|(k, _)| k == agent_runtime::HARNESS_TASK_CONTEXT)
+            .map(|(_, v)| v.as_str())
+    }
+
+    // `agy` takes one opening prompt: a stage's turn is it, and the task
+    // context, which a plain tab opens on, is pointed to from the turn.
+    #[test]
+    fn an_antigravity_stage_opens_on_one_turn() {
+        let worktree = tempfile::tempdir().unwrap();
+        let tasks_root = tempfile::tempdir().unwrap();
+        let header = "OpenOrchestra task context";
+        let opens = |args: &[String]| args.iter().filter(|a| *a == "-i").count();
+        // No context file: the launch line alone.
+        let command = agy_in(worktree.path(), tasks_root.path(), false)
+            .resolve(Some(stage_turn(&["--effort", "high"])))
+            .command
+            .expect("installed");
+        assert_eq!(
+            command.args,
+            ["--mode", "accept-edits", "--effort", "high", "-i", "Read and follow X."]
+        );
+        assert_eq!(context_env(&command), None);
+        // With one: still one `-i`, its text the launch line and a pointer.
+        let command = agy_in(worktree.path(), tasks_root.path(), true)
+            .resolve(Some(stage_turn(&["--effort", "high"])))
+            .command
+            .expect("installed");
+        let context = context_env(&command).expect("the env names the context file").to_string();
+        assert!(context.ends_with("agent-context.md"), "{context}");
+        assert_eq!(opens(&command.args), 1, "{:?}", command.args);
+        assert_eq!(
+            command.args,
+            [
+                "--mode".to_string(),
+                "accept-edits".to_string(),
+                "--effort".to_string(),
+                "high".to_string(),
+                "-i".to_string(),
+                format!("Read and follow X.\n\nThe task's context is in {context}."),
+            ]
+        );
+        assert!(!command.args.iter().any(|a| a.starts_with(header)), "{:?}", command.args);
+        // Control: a plain Antigravity tab still opens on the context.
+        let plain = agy_in(worktree.path(), tasks_root.path(), true)
+            .resolve(None)
+            .command
+            .expect("installed");
+        assert_eq!(opens(&plain.args), 1, "{:?}", plain.args);
+        assert!(plain.args.last().unwrap().starts_with(header), "{:?}", plain.args);
+    }
+
+    // Claude Code takes the context as a system prompt: its stage turn is
+    // the launch line alone, as before.
+    #[test]
+    fn a_claude_stage_keeps_its_context_flag_and_turn() {
+        let worktree = tempfile::tempdir().unwrap();
+        let tasks_root = tempfile::tempdir().unwrap();
+        let prep = AgentLaunchPrep {
+            task: Some(task_with_brief(AgentKind::ClaudeCode, tasks_root.path(), true)),
+            tasks_root: tasks_root.path().to_path_buf(),
+            ..claude_in(worktree.path())
+        };
+        let command = prep.resolve(Some(stage_turn(&[]))).command.expect("installed");
+        let context = context_env(&command).expect("context file").to_string();
+        assert_eq!(
+            command.args,
+            [
+                "--permission-mode",
+                "auto",
+                "--append-system-prompt-file",
+                context.as_str(),
+                "--",
+                "Read and follow X."
+            ]
+        );
+    }
+
+    #[test]
+    fn an_unattended_antigravity_stage_trusts_its_folder_for_the_launch() {
+        let home = tempfile::tempdir().unwrap();
+        let worktree = tempfile::tempdir().unwrap();
+        let tasks_root = tempfile::tempdir().unwrap();
+        let command = agy_in(worktree.path(), tasks_root.path(), false)
+            .resolve(Some(unattended_turn(&["--model", "m"], home.path())))
+            .command
+            .expect("installed");
+        let real = crate::workspace::factory_trust::real_path(worktree.path());
+        let settings = serde_json::json!({ "trustedWorkspaces": [real.to_string_lossy()] }).to_string();
+        assert_eq!(
+            command.args,
+            [
+                "--dangerously-skip-permissions",
+                "--settings",
+                settings.as_str(),
+                "--model",
+                "m",
+                "-i",
+                "Read and follow X."
+            ]
+        );
+        assert!(!command.args.iter().any(|a| a == "accept-edits"), "{:?}", command.args);
+        // Nothing is written to any agent's config for it.
+        assert_eq!(std::fs::read_dir(home.path()).unwrap().count(), 0);
+        // Guarded asks: no `--settings`.
+        let guarded = agy_in(worktree.path(), tasks_root.path(), false)
+            .resolve(Some(stage_turn(&["--model", "m"])))
+            .command
+            .expect("installed");
+        assert!(!guarded.args.iter().any(|a| a == "--settings"), "{:?}", guarded.args);
+        assert_eq!(guarded.args[..2], ["--mode", "accept-edits"]);
     }
 
     #[test]
