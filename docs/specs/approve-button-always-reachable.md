@@ -70,9 +70,9 @@ scrolls above it.
   and Send answers shows) as it does today.
 - The question (`NeedsYou`) and the hold reason are free text. In the
   footer each shows up to 4 lines, then scrolls inside its own box.
-- The Feedback and Answer boxes are shorter in the footer than the shared
-  multiline input: at least 2 lines (44px) and up to 5 lines (110px), then
-  they scroll. Typing a long note does not push the record off the pane.
+- The Feedback and Answer boxes are shorter than today's 3 to 8 lines: at
+  least 2 lines and up to 5 lines, then the text scrolls inside the box.
+  Typing a long note does not push the record off the pane.
 - The footer has a top border and the view's background, so it reads as
   part of the view and not as a card inside the record.
 - When no stage is open, or the open stage has nothing to act on, there is
@@ -80,10 +80,21 @@ scrolls above it.
 
 ### Short panes
 
-- The footer never shrinks; the record gives up the height. On a very short
-  pane (small window, split, request expanded, skill card showing) the
-  record may get little or no room, but the buttons stay on screen. This is
-  the point of the change.
+Today the header, skill card and graph keep their full height (about 500px
+in the screenshot) and only the record shrinks. With a footer that is not
+enough: on a short pane the footer would be pushed past the bottom and
+clipped. Height now gives way in this order:
+
+1. The record shrinks, down to 120px.
+2. Then the block above it (header, skill card, mark-done question, graph
+   and its scroll bar) shrinks and scrolls vertically inside itself.
+3. The footer never shrinks. Its buttons stay on screen on any pane tall
+   enough to hold the footer itself (about 140px).
+
+On a pane of normal height nothing changes above the record: the top block
+only scrolls when the pane is too short to hold it, a 120px record and the
+footer.
+
 - `panel_max_h` keeps measuring the record's own box, which is now shorter
   by the footer, so panels shrink with it. No change to its rules.
 
@@ -112,10 +123,10 @@ out from under him.
 ### The wheel reaches the record
 
 A wheel over an inner scroll box (an attempt's tab panel, a review value
-box, a coverage table) scrolls that box while it can move. Once the box
-did not move on a wheel event (it is at its top scrolling up or at its
-bottom scrolling down, or it has nothing to scroll), that event scrolls the
-record instead.
+box, a coverage table, the expanded request) scrolls that box while it can
+move. A wheel event that the box cannot use (it is already at its top and
+the wheel goes up, already at its bottom and the wheel goes down, or it has
+nothing to scroll) scrolls the record instead.
 
 - A trackpad fling that reaches the end of a panel carries on into the
   record. Accepted: the record is what the user wants to reach.
@@ -128,7 +139,8 @@ record instead.
   without scrolling, so no auto-scroll is added.
 - The task's factory bar keeps its one-click Approve / Review. It does not
   gain a feedback box.
-- The header and graph keep their size while a stage waits.
+- The header and graph keep their size while a stage waits, unless the
+  pane is too short to hold them (see Short panes).
 
 ## Approach
 
@@ -141,15 +153,28 @@ All in `crates/harness-app/src/workspace/ui/`.
      Option<AnyElement>`) that returns `render_factory_controls`'s element
      for the open stage, or `None`. The review card keeps using the same
      test to decide whether it shows.
-   - `render_factory_controls` builds the footer contents. Its Feedback and
-     Answer boxes override the shared input's height (`task_input` returns a
-     `Stateful<Div>`; set `.min_h(px(44.0)).max_h(px(110.0))` after it). The
-     question and the hold reason go in a box capped at 4 lines with
-     `contain_scroll` and its own `pane.scroll(..)` handle.
+   - `render_factory_controls` builds the footer contents. The question
+     and the hold reason go in a box capped at 4 lines with `contain_scroll`
+     and its own `pane.scroll(..)` handle.
+   - Box height: the editor sets it, not the wrapper. `note_editor`
+     (`factory_view.rs`, used only for this Feedback and Answer) makes
+     `Editor::auto_height(3, 8, ..)`; make it `auto_height(2, 5, ..)`. The
+     `task_input` wrapper's `min_h(72px)` / `max_h(160px)` would then hold
+     the box taller than its text, so override them on the returned
+     `Stateful<Div>` to fit 2 to 5 editor lines plus the wrapper's padding.
+     Do not change `task_input` itself (the New Task dialog uses it).
 2. **Pin the footer** (`factory_view.rs` `render_factory_run`).
    - After the `#factory-record` child, add the footer as a `flex_none`
      sibling: `border_t_1`, `p_3`, the view's background, the right
      padding from the conductor rule below, and the controls element.
+   - Wrap the header, skill card, mark-done question, graph and graph
+     scroll bar in one top block with an id, `flex_shrink` (basis auto),
+     `min_h_0` and `overflow_y_scroll` with its own `ScrollHandle` on the
+     pane. Give `#factory-record` `min_h(px(120.0))` in place of `min_h_0`.
+     With the record's basis at 0 (`flex_1`), flex layout then shrinks the
+     record first down to 120px, then the top block, never the footer.
+     Check that the graph's horizontal scroll, `graph_reveal` and the
+     header's own scroll boxes still behave inside the new block.
    - Add the `conductor_scroll_clearance` spacer inside the record only when
      there is no footer.
 3. **Conductor room** (`conductor.rs`).
@@ -160,15 +185,25 @@ All in `crates/harness-app/src/workspace/ui/`.
      8.0`. Expose it through a `conductor_footer_clearance(&self, window)`
      method like `conductor_scroll_clearance`.
 4. **Wheel chaining** (`factory_record.rs` `contain_scroll`, `keeps_wheel`).
-   - gpui applies a box's own scroll before its `on_scroll` listener runs,
-     so the listener cannot read the offset from before the event. Keep the
-     box's last seen offset in an `Rc<Cell<f32>>` captured by the listener:
-     on each event compare it with the offset now, store the new one, and
-     stop propagation only when it moved.
-   - Change `keeps_wheel` to `keeps_wheel(before_y: f32, after_y: f32) ->
-     bool` (true when they differ by more than half a pixel) and update the
-     test `only_a_box_with_more_to_show_keeps_the_wheel`. A box with no
-     overflow never moves, so it never keeps the wheel, as today.
+   - How gpui scrolls (`gpui/src/elements/div.rs`, the `ScrollWheelEvent`
+     handler of a scroll box): in the bubble phase it adds the wheel's pixel
+     delta (`event.delta.pixel_delta(window.line_height())`) to the offset,
+     unclamped, and the next layout clamps it. That runs before the box's
+     `on_scroll` listeners. So in the listener the offset already includes
+     this event's delta and may sit past the end; comparing it with an
+     earlier offset always says "moved". Read the position before the
+     event as `handle.offset().y - delta_y` instead. No state has to be
+     kept between frames, which matters because `contain_scroll` runs in
+     render code and its listener is rebuilt every frame.
+   - Change `keeps_wheel` to a pure `keeps_wheel(before_y: f32, delta_y:
+     f32, max_offset_y: f32) -> bool`: true when the box can move the
+     wheel's way from `before_y`. gpui offsets run from 0 (top) to
+     `-max_offset_y` (bottom), and a positive `delta_y` scrolls toward the
+     top; confirm both signs against gpui before relying on them. A box
+     with `max_offset_y <= 0` never keeps the wheel, as today. Treat a
+     difference under half a pixel as no room. Replace the test
+     `only_a_box_with_more_to_show_keeps_the_wheel` with cases for top,
+     middle and bottom in both directions, and a box that fits.
    - Every user of `contain_scroll` (tab panels, value boxes, coverage
      tables, the new footer text box) gets the new behavior.
 
@@ -192,8 +227,11 @@ All in `crates/harness-app/src/workspace/ui/`.
 - **Wheel chaining is in scope**, because the footer makes the record
   shorter and the questions that gate Send answers sit under value boxes
   and coverage tables. *Assumption.*
-- **No change to the factory bar, the Review entry points, or the header and
-  graph sizes.** *Assumption.*
+- **Short panes: the record yields down to 120px, then the top block
+  scrolls, the footer never shrinks.** *Assumption.*
+- **No change to the factory bar or the Review entry points**, and the
+  header and graph keep their size whenever the pane can hold them.
+  *Assumption.*
 
 ## Validation
 
@@ -217,7 +255,10 @@ All in `crates/harness-app/src/workspace/ui/`.
 - [ ] A long note in the Feedback box grows it to 5 lines, then it scrolls;
       the footer does not grow further.
 - [ ] On a short pane (window about 600px tall, or the task tab in a split
-      with the request expanded) the footer's buttons stay fully visible.
+      with the request expanded) the footer's buttons stay fully visible,
+      the record keeps at least 120px while the top block can still give
+      way, and the top block scrolls to show its hidden part. On a tall
+      window the header and graph look as they do today.
 - [ ] With the conductor at his default spot, no footer button or box is
       under him. Dragged to the upper half or the left half, the footer uses
       its full width. With him hidden, no room is left.
