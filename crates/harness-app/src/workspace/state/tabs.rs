@@ -1596,6 +1596,10 @@ impl HarnessWorkspace {
         let Some(r) = self.resolve() else { return };
         let name = crate::tmux::session_name(key, id);
         let alive = self.has_tmux && crate::tmux::is_live(&name, live);
+        // An environment's Start tab is only ever attached: made again as a
+        // plain shell under its session name, it would pass for the
+        // environment. `live` may be empty because tmux could not be asked.
+        let start_tab = self.envs.is_start_session(&name);
         // Keep the agent mark only when we actually reattached a live agent
         // session; a dead agent comes back as a plain shell.
         let mark = if alive { agent } else { None };
@@ -1603,7 +1607,7 @@ impl HarnessWorkspace {
             .has_tmux
             .then(|| crate::terminal_pane::TerminalSession {
                 name,
-                attach_only: alive,
+                attach_only: alive || start_tab,
                 // Ignored when reattaching; a dead session is recreated here and
                 // should come back with the same environment a fresh tab gets.
                 env: self.pane_env(&r),

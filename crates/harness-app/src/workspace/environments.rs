@@ -398,6 +398,14 @@ impl Envs {
         })
     }
 
+    /// Whether tmux session `name` is (or was) an environment's Start tab.
+    pub(crate) fn is_start_session(&self, name: &str) -> bool {
+        self.store
+            .records
+            .iter()
+            .any(|r| record_sessions(r).iter().any(|s| s == name))
+    }
+
     /// The report `rec` shows: the poll's, or the last one saved.
     pub(crate) fn report<'a>(&'a self, rec: &'a EnvRecord) -> &'a Report {
         self.live.get(&rec.name).map_or(&rec.last_report, |l| &l.report)
