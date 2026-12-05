@@ -24,7 +24,10 @@ changes in an embedded Zed editor. Everything runs on your machine: there's no
 openOrchestra account and no telemetry. The exceptions are opt-in: once you sign
 in to Linear, picking a ticket and commenting on it call Linear's servers, and
 with `gh` signed in, New Task lists GitHub issues and the factory comments on
-them through it, as the app already reads pull requests and CI.
+them through it, as the app already reads pull requests and CI. A copy of your
+code leaves your machine only through a project script you approved. Task
+environments, which are on the way, add ready-made scripts that run a project
+on a machine you choose, under the same rule.
 
 ![The page-updated task selected in Tasks, with its pi terminal showing commit output and Git history open on the right](docs/screenshots/running-agent.png)
 
