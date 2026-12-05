@@ -1671,7 +1671,9 @@ impl HarnessWorkspace {
         }
         let tasks = self.envs.unclear_ending.clone();
         let cleared = self.envs.store.update(|s| {
-            s.ending.retain(|t, e| !(tasks.contains(t) && e.is_mine()));
+            for task in &tasks {
+                s.clear_ending(task);
+            }
         });
         match cleared {
             Ok(()) => self.envs.unclear_ending.clear(),

@@ -129,9 +129,35 @@ struct OnDisk {
     /// Environment name → its reserved port.
     #[serde(default)]
     ports: BTreeMap<String, u16>,
-    /// Task id → the instance archiving or removing it.
-    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
-    ending: BTreeMap<String, Ending>,
+    /// Task id → the instances archiving or removing it.
+    #[serde(
+        default,
+        skip_serializing_if = "BTreeMap::is_empty",
+        deserialize_with = "ending_marks"
+    )]
+    ending: BTreeMap<String, Vec<Ending>>,
+}
+
+/// The ending marks as written: a list per task, or one mark as builds
+/// before took them.
+fn ending_marks<'de, D>(d: D) -> Result<BTreeMap<String, Vec<Ending>>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    #[derive(Deserialize)]
+    #[serde(untagged)]
+    enum Marks {
+        Many(Vec<Ending>),
+        One(Ending),
+    }
+    let marks = BTreeMap::<String, Marks>::deserialize(d)?;
+    Ok(marks
+        .into_iter()
+        .map(|(task, m)| match m {
+            Marks::Many(v) => (task, v),
+            Marks::One(e) => (task, vec![e]),
+        })
+        .collect())
 }
 
 /// Every environment record and port reservation.
@@ -140,8 +166,9 @@ pub struct EnvStore {
     path: PathBuf,
     pub records: Vec<EnvRecord>,
     pub ports: BTreeMap<String, u16>,
-    /// Tasks being archived or removed ([`Self::is_ending`]).
-    pub ending: BTreeMap<String, Ending>,
+    /// Tasks being archived or removed ([`Self::is_ending`]): a mark per
+    /// instance ending each, so one end's finish never clears another's.
+    pub ending: BTreeMap<String, Vec<Ending>>,
     /// Why the file could not be read at the last load or reload: the
     /// records shown are then none, and every change fails until it can.
     pub error: Option<String>,
@@ -200,13 +227,27 @@ impl EnvStore {
     pub fn is_ending(&self, task_id: &str) -> bool {
         self.ending
             .get(task_id)
-            .is_some_and(Ending::live)
+            .is_some_and(|marks| marks.iter().any(Ending::live))
     }
 
-    /// Mark `task_id` as being archived or removed by this instance.
-    /// Inside [`Self::update`] only.
+    /// Mark `task_id` as being archived or removed by this instance, beside
+    /// any other instance's mark. Inside [`Self::update`] only.
     pub fn mark_ending(&mut self, task_id: &str) {
-        self.ending.insert(task_id.to_string(), Ending::mine());
+        let marks = self.ending.entry(task_id.to_string()).or_default();
+        if !marks.iter().any(Ending::is_mine) {
+            marks.push(Ending::mine());
+        }
+    }
+
+    /// This instance's end of `task_id` is over: its mark goes, and only
+    /// its own. Inside [`Self::update`] only.
+    pub fn clear_ending(&mut self, task_id: &str) {
+        if let Some(marks) = self.ending.get_mut(task_id) {
+            marks.retain(|e| !e.is_mine());
+            if marks.is_empty() {
+                self.ending.remove(task_id);
+            }
+        }
     }
 
     /// `name`'s record, to change inside [`Self::update`].
@@ -284,7 +325,10 @@ impl EnvStore {
         fresh.set(disk);
         let out = change(&mut fresh);
         // Ending marks of instances that are gone (quit mid-archive) go.
-        fresh.ending.retain(|_, e| e.live());
+        for marks in fresh.ending.values_mut() {
+            marks.retain(Ending::live);
+        }
+        fresh.ending.retain(|_, marks| !marks.is_empty());
         let disk = OnDisk {
             records: fresh.records.clone(),
             ports: fresh.ports.clone(),
@@ -516,7 +560,7 @@ mod tests {
         // An instance that quit mid-archive: its mark is ignored, then goes.
         store
             .update(|s| {
-                s.ending.insert("t2".into(), Ending { pid: u32::MAX - 1, instance: 7 });
+                s.ending.insert("t2".into(), vec![Ending { pid: u32::MAX - 1, instance: 7 }]);
             })
             .unwrap();
         assert!(!store.is_ending("t2"));
@@ -527,11 +571,43 @@ mod tests {
         // One that died, its pid now this process's: not taken for ours.
         for instance in [0, instance().wrapping_add(1)] {
             let stale = Ending { pid: std::process::id(), instance };
-            store.update(|s| s.ending.insert("t3".into(), stale)).unwrap();
+            store.update(|s| s.ending.insert("t3".into(), vec![stale])).unwrap();
             assert!(!store.is_ending("t3"), "instance {instance}");
             assert!(!EnvStore::load(tmp.path()).ending.contains_key("t3"), "and it goes");
         }
         store.update(|s| s.ending.remove("t1")).unwrap();
         assert!(EnvStore::load(tmp.path()).ending.is_empty());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn one_end_of_a_task_never_clears_another_instances() {
+        let tmp = tempfile::tempdir().unwrap();
+        let mut store = EnvStore::load(tmp.path());
+        // Another live instance (this test's parent process) ends it too.
+        let other = Ending { pid: std::os::unix::process::parent_id(), instance: 7 };
+        store.update(|s| s.ending.insert("t".into(), vec![other])).unwrap();
+        store.update(|s| s.mark_ending("t")).unwrap();
+        store.update(|s| s.mark_ending("t")).unwrap();
+        assert_eq!(EnvStore::load(tmp.path()).ending["t"].len(), 2, "one mark each");
+        // This end is over: the other's still holds Start off.
+        store.update(|s| s.clear_ending("t")).unwrap();
+        let after = EnvStore::load(tmp.path());
+        assert!(after.is_ending("t"));
+        assert_eq!(after.ending["t"], vec![other]);
+        // Its own clear leaves the task free.
+        store.update(|s| s.ending.get_mut("t").unwrap().clear()).unwrap();
+        assert!(EnvStore::load(tmp.path()).ending.is_empty());
+    }
+
+    #[test]
+    fn an_ending_mark_older_builds_wrote_still_loads() {
+        let tmp = tempfile::tempdir().unwrap();
+        std::fs::create_dir_all(EnvStore::path(tmp.path()).parent().unwrap()).unwrap();
+        let pid = std::process::id();
+        let json = format!(r#"{{"records":[],"ports":{{}},"ending":{{"t":{{"pid":{pid}}}}}}}"#);
+        std::fs::write(EnvStore::path(tmp.path()), json).unwrap();
+        let store = EnvStore::load_strict(tmp.path()).unwrap();
+        assert_eq!(store.ending["t"], vec![Ending { pid, instance: 0 }]);
     }
 }
