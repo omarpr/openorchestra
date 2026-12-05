@@ -494,7 +494,24 @@ impl HarnessWorkspace {
             body = body.child(div().flex_none().child(self.render_task_row(hx, task, cx)));
         }
         if self.data.tasks.is_empty() {
-            body = body.child(panel_empty_line(hx, tasks_empty_line(!self.data.repos.is_empty())));
+            let (line, action) = tasks_empty_state(!self.data.repos.is_empty());
+            body = body.child(
+                div()
+                    .flex()
+                    .flex_col()
+                    .items_start()
+                    .gap_2()
+                    .child(panel_empty_line(hx, line))
+                    .child(
+                        div().px_3().child(
+                            super::factory_view::fv_button("tasks-empty-action", action.label(), true, true, hx)
+                                .on_click(cx.listener(move |ws, _, window, cx| match action {
+                                    EmptyAction::NewTask => ws.open_new_task(window, cx),
+                                    EmptyAction::AddProject => ws.add_project(window, cx),
+                                })),
+                        ),
+                    ),
+            );
         }
         body.into_any_element()
     }
@@ -1924,13 +1941,30 @@ pub(crate) fn sparkline(values: &[f32], color: gpui::Rgba, h: f32) -> impl IntoE
     row
 }
 
-/// The Tasks panel's line while it has no task: with no project yet there
-/// is nothing to start one in, so it says to add a project first.
-fn tasks_empty_line(has_projects: bool) -> &'static str {
+/// The button under the empty Tasks panel's line.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum EmptyAction {
+    NewTask,
+    AddProject,
+}
+
+impl EmptyAction {
+    fn label(self) -> &'static str {
+        match self {
+            Self::NewTask => "New task",
+            Self::AddProject => "Add project",
+        }
+    }
+}
+
+/// The Tasks panel while it has no task: a line and the one action that
+/// gets you going. With no project yet there is nothing to start a task
+/// in, so it offers to add a project first.
+fn tasks_empty_state(has_projects: bool) -> (&'static str, EmptyAction) {
     if has_projects {
-        "No tasks. Click + to start one"
+        ("No tasks yet", EmptyAction::NewTask)
     } else {
-        "Add a project to start a task"
+        ("Add a project to start a task", EmptyAction::AddProject)
     }
 }
 
@@ -2030,9 +2064,14 @@ mod tests {
 
     #[test]
     fn with_no_project_the_tasks_panel_says_to_add_one() {
-        use super::tasks_empty_line;
-        assert_eq!(tasks_empty_line(false), "Add a project to start a task");
-        assert_eq!(tasks_empty_line(true), "No tasks. Click + to start one");
+        use super::{EmptyAction, tasks_empty_state};
+        assert_eq!(
+            tasks_empty_state(false),
+            ("Add a project to start a task", EmptyAction::AddProject)
+        );
+        assert_eq!(tasks_empty_state(true), ("No tasks yet", EmptyAction::NewTask));
+        assert_eq!(EmptyAction::AddProject.label(), "Add project");
+        assert_eq!(EmptyAction::NewTask.label(), "New task");
     }
 
     #[test]
