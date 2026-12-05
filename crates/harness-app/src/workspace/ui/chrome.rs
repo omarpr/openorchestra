@@ -19,6 +19,9 @@ const BAR: &crate::platform::TitleBar = &crate::platform::CURRENT.title_bar;
 /// Width of each sparkline in the top-bar chip.
 const CHIP_SPARK_W: f32 = 56.0;
 /// Height of the chip's sparklines: its bars are drawn to this.
+/// The tallest the popover's per-worktree rows get before they scroll.
+const STATS_ROWS_MAX_H: f32 = 360.0;
+
 const CHIP_SPARK_H: f32 = 12.0;
 /// Bars that fit it (the sparkline draws 2px bars with a 1px gap).
 const CHIP_BARS: usize = 18;
@@ -312,7 +315,15 @@ impl HarnessWorkspace {
                     .pb_2()
                     .border_t_1()
                     .border_color(hx.border)
-                    .child(render_resource_rows(hx, &rows)),
+                    .child(
+                        // Many busy worktrees would run the list past the
+                        // window's bottom: it scrolls inside the card.
+                        div()
+                            .id("stats-popover-rows")
+                            .max_h(px(STATS_ROWS_MAX_H))
+                            .overflow_y_scroll()
+                            .child(render_resource_rows(hx, &rows)),
+                    ),
             )
             .into_any_element()
     }
