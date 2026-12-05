@@ -38,9 +38,10 @@ read-only commands. Nothing was deployed.
   `--dockerfile`, `--ignorefile`, `--no-public-ips`, `--flycast` (allocate a
   private IPv6 address), `--ha` (default true: spare Machines), `--yes`,
   `--vm-size`, `--vm-memory`. Remote builds are the default.
-  `--depot` defaults to `auto`, so the build may run on Depot, the build
-  service Fly uses. The owner's account lists no `fly-builder-*` app, which
-  fits Depot doing its builds.
+  `--depot` defaults to `auto`, so which builder runs is not fixed: Depot
+  (a separate build company Fly works with) or a Fly remote builder app in
+  the organization. The owner's account lists no `fly-builder-*` app, which
+  suggests Depot did its past builds (not checked).
 - `fly proxy <local:remote> [host] -a <app>` forwards over WireGuard, binds
   `127.0.0.1` by default, starts the local Fly agent if needed, and has
   `--watch-stdin` (exit when stdin closes). The default host is
@@ -49,7 +50,11 @@ read-only commands. Nothing was deployed.
   `Could not find App "<name>"`; `fly apps destroy <name> --yes` exits 1 with
   `app not found`.
 - The owner's account already has 13 apps of its own, so "nothing in
-  `fly apps list`" means none of the environment apps.
+  `fly apps list`" can only mean none of the environment apps (Decisions).
+- M1 runs each start copy and the stop copy by path (`run.sh` calls the
+  start copy directly; stop goes through the login shell with the copy's
+  path), so the shebang decides the interpreter. `#!/usr/bin/env bash` may
+  find macOS's `/bin/bash` 3.2.
 
 Not checked, needs a real deploy (the implementer confirms each, see
 Validation): `--no-public-ips` together with `--flycast` and an
@@ -57,7 +62,8 @@ Validation): `--no-public-ips` together with `--flycast` and an
 `<app>.flycast` reaches the service and wakes a stopped Machine; `-c` with a
 config file outside the build folder builds the given folder; the maximum
 length of a Fly app name; what `fly apps create` prints when a name is taken
-by another account.
+by another account; whether `--depot=true` works on the owner's
+organization; who runs the build when it does.
 
 ## Behavior
 
@@ -86,7 +92,7 @@ by another account.
 Line 1 is the shebang. Line 2, the first line a reader sees:
 
 ```
-# Sends this worktree folder (uncommitted edits and untracked files included, minus what .dockerignore leaves out) to Fly.io, which builds it (on Depot, Fly's build service) and runs it as a private app in your Fly organization.
+# Sends this worktree folder (uncommitted edits and untracked files included, minus what .dockerignore leaves out) to Fly.io's builder (run by Depot, a build company Fly uses) and runs it as a private app in your Fly organization.
 ```
 
 Then a short header: what the script needs (`fly` installed and signed in,
@@ -107,7 +113,10 @@ Variables at the top, each overridable from the environment:
 | `VM_SIZE` | `shared-cpu-1x` | Machine size. |
 | `VM_MEMORY` | `1024` | Machine memory in MB. |
 | `AUTO_STOP` | `stop` | `stop`, `suspend` or `off`: what Fly does with an idle Machine. |
-| `FLY_CONFIG` | empty | A `fly.toml` to use instead of the generated one. |
+
+Both scripts are bash and must run under macOS's `/bin/bash` 3.2: no
+`coproc`, no `{var}>` file descriptors, no associative arrays. Process
+substitution (`exec 3> >(…)`) is fine.
 
 What it does, in order:
 
@@ -121,22 +130,22 @@ What it does, in order:
    `$HARNESS_ENV_NAME-<6 random hex>` (lowercase), trimmed from the end of the
    environment name if longer than Fly allows, and save it there before
    creating anything. The suffix keeps two Fly accounts from fighting over
-   one name.
+   one name. The reported `id` is never used as the name: an `id` left by an
+   earlier, different start script must not steer a deploy or a destroy.
 3. **Create if missing.** `fly status -a $APP --json`: exit 0 means it exists
    (Redeploy, or a Start after Left running), so skip. A `Could not find App`
    message means create it with `fly apps create $APP --org $FLY_ORG`. Any
    other failure: note "cannot reach Fly: <first line>" and exit 1. A create
-   that fails: note with flyctl's first error line and exit 1. Right after
-   create succeeds, append `id=$APP`.
-4. **Config.** Unless `FLY_CONFIG` is set, write
-   `$HARNESS_ENV_DIR/fly.toml`: `app`, `primary_region` when set, `[build]`
+   that fails: note with flyctl's first error line and exit 1. Once the app
+   exists, by either branch, append `id=$APP`.
+4. **Config.** Write `$HARNESS_ENV_DIR/fly.toml`: `app`, `primary_region` when set, `[build]`
    with the Dockerfile, `[http_service]` with `internal_port`,
    `force_https = false`, `auto_stop_machines = $AUTO_STOP`,
    `auto_start_machines = true`, `min_machines_running = 0`, and `[[vm]]` with
    size and memory. The worktree is not touched.
 5. **Fingerprint** the worktree (see Staleness), then **deploy**:
    `fly deploy "$HARNESS_WORKTREE" -c <config> -a $APP --dockerfile <path>
-   --no-public-ips --flycast --ha=false --yes`, with `--ignorefile` pointing at
+   --no-public-ips --flycast --ha=false --depot=true --yes`, with `--ignorefile` pointing at
    the worktree's `.dockerignore` when there is one. A failed deploy: note
    "deploy failed (see output)" and exit 1, which shows Left running because
    an `id` was reported. Stop destroys it.
@@ -165,6 +174,8 @@ The start script marks itself stale; the app does not detect it.
 - The fingerprint is a `git hash-object --stdin` of: `git rev-parse HEAD`,
   `git diff HEAD --binary`, and for each untracked, not ignored file
   (`git ls-files -o --exclude-standard -z`) its path and `git hash-object`.
+  Every git call excludes `.harness/` (pathspec `:(exclude).harness`), where
+  agents and the app write while a task runs, so the marker does not flap.
   Read-only: it writes nothing to the repo. Portable to Linux (no `shasum`).
 - Taken just before `fly deploy`. After a successful deploy, the script
   writes `stale=0` if the fingerprint is unchanged, otherwise `stale=1`.
@@ -182,14 +193,20 @@ Line 2:
 # Sends nothing from your code: it asks Fly.io to destroy this environment's app.
 ```
 
-1. The app name is the last `id=` in `$HARNESS_ENV_FILE`, else
-   `$HARNESS_ENV_DIR/app-name`. Neither: exit 0 (nothing was created).
+1. The app name is `$HARNESS_ENV_DIR/app-name`, else the last `id=` in
+   `$HARNESS_ENV_FILE`. Either way it is used only if it is
+   `$HARNESS_ENV_NAME-` (or the trimmed form) followed by 6 hex characters,
+   the shape the start script makes. Anything else is never destroyed: with
+   no such name, exit 0 (this pair created nothing). This keeps Stop from
+   destroying an app the account holds for other reasons.
 2. `fly` missing or not signed in: print why and exit 1 (Left running, so
    the record stays open).
 3. `fly apps destroy $APP --yes`, up to 3 tries 10 s apart. Exit 0 or an
    `app not found` message count as done.
 4. Confirm: poll `fly status -a $APP --json` every 5 s for up to 30 s until
-   it prints `Could not find App`. Then append `gone=1` and exit 0.
+   it prints `Could not find App`. Then append `gone=1`, delete
+   `$HARNESS_ENV_DIR/app-name` (so the next Start makes a fresh name rather
+   than reusing one Fly may still hold) and exit 0.
 5. Otherwise print the last error and exit 1, with no `gone=1`: the
    environment stays Left running with its `id`, and Retry or Stop tries
    again.
@@ -200,8 +217,14 @@ The whole stop stays under M1's 120 s stop timeout.
 
 - **Redeploy** runs start again: the app exists, so no create; the old
   proxy died with the old tab, so the port is free; a new deploy and proxy.
-- **Start after Left running or a reboot** reuses `app-name` and the
-  reported `id`, so it never makes a second app.
+- **Start after Left running or a reboot** reuses `app-name`, so it never
+  makes a second app.
+- **Stop, then Start** in the same task: Stop deleted `app-name`, so Start
+  creates a new app with a new suffix.
+- **A project switches to the Fly pair while an older start script's `id`
+  is carried over** (M1 keeps `id` on an open record): the Fly scripts
+  ignore that `id` for naming and refuse it for destroying unless it has
+  their own shape.
 - **The Mac crashes or the script is killed**: the app stays on Fly and the
   task shows Left running (M1). With `AUTO_STOP=stop` the Machine stops once
   no traffic reaches it, so only storage is billed until Stop. With
@@ -216,9 +239,11 @@ The whole stop stays under M1's 120 s stop timeout.
 - **The app is destroyed from outside** (`fly apps destroy` by hand, the
   dashboard): the loop sees not-found within 30 s and the environment shows
   Ended.
-- **The project has its own `fly.toml`** for production: not used unless
-  `FLY_CONFIG` names it, because it names the production app and may carry a
-  `release_command` or mounts. `-a` still overrides its app name.
+- **The project has its own `fly.toml`** for production: never used. It
+  names the production app and may carry a `release_command` or mounts, and
+  a deploy that picked it up by mistake would reach production. A project
+  that needs more config edits the generated block in its copy of the
+  script.
 - **A multi-repo task**: each member with these scripts gets its own app.
 - **The local Fly agent** (`fly agent`) keeps running after the script ends.
   It is flyctl's own helper, not a container.
@@ -242,8 +267,10 @@ The whole stop stays under M1's 120 s stop timeout.
     writes `start.sh` and `stop.sh` (temp file plus rename, mode 755 on
     unix), then sets the hooks TOML's start and stop lists to the canonical
     files only, keeping setup and teardown, with `write_hooks_toml`.
+  - `pub(crate)` on `script_template` and `write_hooks_toml` if needed.
 - Tests: the pair's scripts start with a shebang and a second line that
-  begins `# Sends`; `bash -n` passes on each (cfg(unix)); `write_ready_pair`
+  begins `# Sends`; `bash -n` passes on each, and `/bin/bash -n` too where
+  it exists (cfg(unix)); `write_ready_pair`
   writes both files byte for byte, mode 755, keeps setup and teardown, and
   replaces extra start or stop entries; `env_phases_untouched` is true for a
   new project and for the blank templates, false after an edit; the
@@ -253,12 +280,17 @@ The whole stop stays under M1's 120 s stop timeout.
   its arguments and answers from a scenario file) and temp
   `HARNESS_ENV_*` values:
   - stop: `app not found` on destroy and `Could not find App` on status
-    give `gone=1` and exit 0; a network error on status gives exit 1 and no
-    `gone=1`; no `id` and no `app-name` exits 0 without calling `fly`.
+    give `gone=1`, delete `app-name` and exit 0; a network error on status
+    gives exit 1 and no `gone=1`; no `id` and no `app-name` exits 0 without
+    calling `fly`; an `id` not shaped `$HARNESS_ENV_NAME-<6 hex>` (for
+    example `prod-api`) is never passed to `fly apps destroy`.
   - start: an existing app skips `apps create`; a missing app is created
-    and `id=` is written right after; a missing Dockerfile exits 1 before any
+    and `id=` is written right after; an existing app also writes `id=`; a
+    carried-over `id=` of another shape does not change the app name; a
+    missing Dockerfile exits 1 before any
     `fly` call; `--no-public-ips`, `--flycast` and `--ha=false` are passed to
-    deploy; a status that turns to `Could not find App` gives `gone=1` and
+    deploy with `--depot=true`; an edit under `.harness/` does not write
+    `stale=1`; a status that turns to `Could not find App` gives `gone=1` and
     exit 0; another status error does not; an edit to a tracked file after
     deploy writes `stale=1`; the proxy is gone once the script is killed
     with `kill -9` (the stub proxy exits on stdin EOF, as `--watch-stdin`
@@ -316,8 +348,8 @@ matter most):
    as data.
 2. **Config**: a minimal `fly.toml` generated in `HARNESS_ENV_DIR` from
    variables at the top of the script, built from the project's
-   `Dockerfile`. The project's own `fly.toml` only when `FLY_CONFIG` names
-   it. No compose stacks.
+   `Dockerfile`. The project's own `fly.toml` is never used (no
+   `FLY_CONFIG` in v1). No compose stacks.
 3. **Private path**: `--no-public-ips --flycast`, and `fly proxy` to
    `<app>.flycast` port 80. Flycast goes through Fly's proxy, so an app that
    listens on `0.0.0.0` works (`.internal` needs it to listen on IPv6) and
@@ -332,14 +364,21 @@ matter most):
    Fly accounts and Redeploy reuses the app.
 6. **Staleness**: the start script detects it with a git fingerprint every
    5 s; no app code. App-side detection stays unbuilt.
-7. **Builder**: flyctl's default (`--depot auto`), named in the first line,
-   because it leaves no builder app in `fly apps list`.
+7. **Builder**: pinned with `--depot=true` so the first line stays true,
+   and Depot named in it. If the real check shows Depot refuses the owner's
+   organization, switch to `--depot=false`, rewrite the first line for
+   Fly's own remote builder, and note the `fly-builder-*` app it keeps in
+   the organization (not one of the environment apps).
 8. **Gone**: only flyctl's exact not-found messages count as gone, in both
    scripts.
-9. **Org and region**: `FLY_ORG` default `personal`, region left to flyctl.
-10. **Spec location**: `docs/specs/`, as the factory stage asks (M1's is in
+9. **Destroy guard**: stop destroys only a name of the start script's own
+   shape, read from `app-name` first.
+10. **"Nothing in `fly apps list`"** means neither environment's app name
+   is listed. The account's other apps are out of scope and never touched.
+11. **Org and region**: `FLY_ORG` default `personal`, region left to flyctl.
+12. **Spec location**: `docs/specs/`, as the factory stage asks (M1's is in
     `docs/superpowers/specs/`).
-11. **One pull request.**
+13. **One pull request.**
 
 ## Validation
 
@@ -356,7 +395,9 @@ Confirm first (record the answers in the plan's Fly section):
       default to `off`, per Decision 4).
 - [ ] `-c` with a config in `HARNESS_ENV_DIR` builds the worktree folder.
 - [ ] Fly's app name length limit, and that the name rule trims to it.
-- [ ] No `fly-builder-*` app appears after a deploy.
+- [ ] `--depot=true` builds on the owner's organization, no
+      `fly-builder-*` app appears after a deploy, and who runs the build
+      matches the first line.
 
 Done when, in an isolated scratch app (never the running Dev app):
 
@@ -368,6 +409,7 @@ Done when, in an isolated scratch app (never the running Dev app):
       does not answer).
 - [ ] Editing a tracked file shows "stale" within about 5 s; Redeploy
       clears it and the link shows the edit.
+- [ ] Stop, then Start, on one task makes a new app and works.
 - [ ] Destroying one app by hand shows that environment as Ended within
       about 30 s.
 - [ ] Archiving both tasks leaves neither app name in `fly apps list`.
