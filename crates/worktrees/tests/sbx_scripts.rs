@@ -656,7 +656,7 @@ fn stop_after_the_lock_holder_removed_the_record_finds_nothing_to_do() {
     fs::create_dir_all(&lock).unwrap();
     let mut holder = Command::new("sleep").arg("30").spawn().unwrap();
     fs::write(lock.join("pid"), holder.id().to_string()).unwrap();
-    let mut stop = env.command(&env.stop, &[]).stdout(Stdio::piped()).stderr(Stdio::piped()).spawn().unwrap();
+    let stop = env.command(&env.stop, &[]).stdout(Stdio::piped()).stderr(Stdio::piped()).spawn().unwrap();
     std::thread::sleep(Duration::from_millis(1500));
     fs::remove_file(env.state.join("sbx-secrets")).unwrap();
     fs::remove_dir_all(&lock).unwrap();
