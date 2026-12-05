@@ -546,10 +546,11 @@ fn port_answers(port: u16) -> bool {
     .is_ok()
 }
 
-/// Open records whose Start tab session is gone (the tmux server was
-/// killed, or the computer restarted): their saved tabs would come back as
-/// plain shells titled Environment, so they are dropped from `panes` before
-/// any pane restores. `live` is `None` when tmux could not be asked.
+/// Records whose Start tab session is gone (the tmux server was killed, or
+/// the computer restarted): their saved tabs would come back as plain
+/// shells titled Environment, so they are dropped from `panes` before any
+/// pane restores. Closed records count too: an Ended one keeps its tab
+/// until the next Start. `live` is `None` when tmux could not be asked.
 pub(crate) fn prune_dead_start_tabs(
     panes: &mut crate::panes_state::PanesState,
     store: &EnvStore,
@@ -557,7 +558,7 @@ pub(crate) fn prune_dead_start_tabs(
 ) -> bool {
     let Some(live) = live else { return false };
     let mut changed = false;
-    for rec in store.records.iter().filter(|r| r.open) {
+    for rec in &store.records {
         let session = crate::tmux::session_name(&rec.pane_key, rec.tab_id);
         if live.contains(&session) {
             continue;
@@ -2369,5 +2370,14 @@ mod tests {
         assert!(prune_dead_start_tabs(&mut panes, &store, Some(&[])));
         let ids: Vec<u64> = panes.worktrees["task:t:member:w"].tabs.iter().map(|t| t.id).collect();
         assert_eq!(ids, vec![1]);
+        // An Ended (closed) record's tab is dropped the same way.
+        let mut ended = rec();
+        ended.open = false;
+        ended.outcome = Some(Outcome::Ended);
+        store.upsert(ended);
+        let wp = panes.worktrees.get_mut("task:t:member:w").unwrap();
+        wp.tabs.push(TabRecord { id: 3, kind: TabRecordKind::Shell, title: "Environment".into() });
+        assert!(prune_dead_start_tabs(&mut panes, &store, Some(&[])));
+        assert_eq!(panes.worktrees["task:t:member:w"].tabs.len(), 1);
     }
 }

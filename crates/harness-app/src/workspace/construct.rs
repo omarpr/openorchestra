@@ -59,7 +59,7 @@ impl HarnessWorkspace {
         // must not come back as a plain shell titled Environment.
         let envs = super::environments::Envs::new(&data_dir);
         if has_tmux
-            && envs.store.records.iter().any(|r| r.open)
+            && !envs.store.records.is_empty()
             && super::environments::prune_dead_start_tabs(
                 &mut panes_state,
                 &envs.store,
