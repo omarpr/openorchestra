@@ -493,10 +493,73 @@ fn unheld_refresh_due(reading: bool, last: Option<Instant>, now: Instant) -> boo
 }
 
 /// What a background read of the runs another instance drives needs: each
-/// runs folder holding one, with the ids of those runs.
+/// runs folder holding one, with those runs.
 #[derive(Debug, Default)]
 struct UnheldRequest {
-    dirs: BTreeMap<PathBuf, Vec<String>>,
+    dirs: BTreeMap<PathBuf, Vec<UnheldAsk>>,
+}
+
+/// One run [`UnheldRequest`] asks about: its id, its worktree and the pane
+/// key of its stage tabs, to look for its stage's result and tmux session.
+#[derive(Debug)]
+struct UnheldAsk {
+    id: String,
+    cwd: PathBuf,
+    member_key: String,
+}
+
+/// What the read saw of a free run's current stage, `Running` in tab
+/// `tab_id` on attempt number `attempts`: whether its result file has
+/// content, and, when it has none, whether the tab's tmux session is there
+/// (`None`: not asked, or tmux did not answer).
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct StageSeen {
+    tab_id: u64,
+    attempts: usize,
+    result_written: bool,
+    session: Option<bool>,
+}
+
+/// The tab of `run`'s current stage while it is `Running` in one; `None`
+/// for any other state, and for a foreman stage or CI watch, which has none.
+fn running_tab(run: &Run) -> Option<u64> {
+    matches!(run.state, RunState::Running { .. })
+        .then(|| run.current()?.tab_id)
+        .flatten()
+}
+
+/// What [`StageSeen`] says of `run` (read from disk) in worktree `cwd`,
+/// whose tabs are in pane set `member_key`; `None` when no tab is running
+/// a stage. Asks tmux, so runs off the UI thread.
+fn see_stage(run: &Run, cwd: &Path, member_key: &str) -> Option<StageSeen> {
+    let tab_id = running_tab(run)?;
+    let cur = run.current()?;
+    let dir = ::factory::stage_dir(cwd, &run.id, &cur.stage, cur.attempt);
+    let result_written = has_content(&dir.join("result.json"));
+    let session = (!result_written)
+        .then(|| crate::tmux::session_exists(&crate::tmux::session_name(member_key, tab_id)))
+        .flatten();
+    Some(StageSeen {
+        tab_id,
+        attempts: run.attempts.len(),
+        result_written,
+        session,
+    })
+}
+
+/// Whether a free run may be taken over, as far as its current stage's
+/// agent goes: not while that agent may still be working in a tab this
+/// instance does not have, since the tick would park the run as tab closed
+/// and a Retry start a second agent beside it. A stage running in a tab is
+/// taken over once its result is written, its tab is open here
+/// (`tab_open`) or its tmux session is known to be gone, as `seen` (from
+/// this run as it is now) says. Any other run is taken over at once.
+fn may_take_over(run: &Run, seen: Option<&StageSeen>, tab_open: bool) -> bool {
+    let Some(tab_id) = running_tab(run) else {
+        return true;
+    };
+    seen.filter(|s| s.tab_id == tab_id && s.attempts == run.attempts.len())
+        .is_some_and(|s| s.result_written || tab_open || s.session == Some(false))
 }
 
 /// The [`UnheldRequest`] for `runs`: every one this instance does not hold,
@@ -508,7 +571,11 @@ fn unheld_request(runs: &HashMap<String, LiveRun>, tasks_root: &Path) -> Option<
         req.dirs
             .entry(::factory::runs_dir(tasks_root, &live.task_slug))
             .or_default()
-            .push(live.run.id.clone());
+            .push(UnheldAsk {
+                id: live.run.id.clone(),
+                cwd: live.cwd.clone(),
+                member_key: live.member_key.clone(),
+            });
     }
     (!req.dirs.is_empty()).then_some(req)
 }
@@ -522,24 +589,37 @@ struct UnheldRead {
     gone: std::collections::HashSet<String>,
     /// The runs asked about whose lease no one holds: their holder quit.
     free: std::collections::HashSet<String>,
+    /// What was seen of each free run's stage running in a tab.
+    seen: HashMap<String, StageSeen>,
 }
 
 /// Read the runs of `req` from disk, and probe their leases. Runs on a
 /// background thread.
 fn read_unheld(req: UnheldRequest) -> UnheldRead {
     let mut read = UnheldRead::default();
-    for (dir, ids) in req.dirs {
+    for (dir, asks) in req.dirs {
         let on_disk = ::factory::load_runs(&dir);
-        for id in ids {
+        for ask in asks {
+            let id = ask.id;
             // Only a missing file drops a run: `load_runs` also leaves out a
             // run it could not read this time.
             if !dir.join(&id).join("run.json").exists() {
                 read.gone.insert(id);
                 continue;
             }
-            let _gate = super::factory_load::lease_gate();
-            match ::factory::run_locked_elsewhere(&dir, &id) {
+            let free = {
+                let _gate = super::factory_load::lease_gate();
+                ::factory::run_locked_elsewhere(&dir, &id)
+            };
+            match free {
                 Ok(false) => {
+                    if let Some(seen) = on_disk
+                        .iter()
+                        .find(|r| r.id == id)
+                        .and_then(|r| see_stage(r, &ask.cwd, &ask.member_key))
+                    {
+                        read.seen.insert(id.clone(), seen);
+                    }
                     read.free.insert(id);
                 }
                 Ok(true) => {}
@@ -560,8 +640,10 @@ struct UnheldApplied {
     /// counted again (a finished run's tabs no longer count).
     cwds: Vec<PathBuf>,
     /// Loaded runs this instance still does not hold whose lease is free,
-    /// to take over.
+    /// to take over once [`takeover_ready`] says so.
     free: Vec<String>,
+    /// What the read saw of their stages ([`UnheldRead::seen`]).
+    seen: HashMap<String, StageSeen>,
 }
 
 /// Land `read` on `runs`, never saving one: each run this instance does not
@@ -640,7 +722,38 @@ fn apply_unheld_read(
         .filter(|id| runs.get(id).is_some_and(|l| !l.held()))
         .collect();
     out.free.sort();
+    out.seen = read.seen;
     out
+}
+
+/// Which of the free runs `applied` found to take over: one per chain (the
+/// takeover adopts the whole chain), and none of a chain a run of which
+/// [`may_take_over`] refuses (a stage whose agent may still be working in a
+/// tab this instance does not have). `tab_open` says whether pane set
+/// `key` here has tab `tab_id`.
+fn takeover_ready(
+    runs: &HashMap<String, LiveRun>,
+    applied: &UnheldApplied,
+    tab_open: impl Fn(&str, u64) -> bool,
+) -> Vec<String> {
+    let free: Vec<&LiveRun> = applied.free.iter().filter_map(|id| runs.get(id)).collect();
+    // Every run of each chain this instance shows but does not hold: one
+    // held elsewhere still, or found since the read, blocks it as well.
+    let blocked: std::collections::HashSet<&str> = runs
+        .values()
+        .filter(|l| !l.held())
+        .filter(|l| {
+            let open = running_tab(&l.run).is_some_and(|tab| tab_open(&l.member_key, tab));
+            !may_take_over(&l.run, applied.seen.get(&l.run.id), open)
+        })
+        .map(|l| chain_root(&l.run))
+        .collect();
+    let mut roots = std::collections::HashSet::new();
+    free.into_iter()
+        .filter(|l| !blocked.contains(chain_root(&l.run)))
+        .filter(|l| roots.insert(chain_root(&l.run).to_string()))
+        .map(|l| l.run.id.clone())
+        .collect()
 }
 
 /// Whether a run of `task` may be taken over: the task is known, not
@@ -6373,7 +6486,10 @@ impl HarnessWorkspace {
         for cwd in &applied.cwds {
             self.refresh_agent_status(cwd);
         }
-        for run_id in &applied.free {
+        let ready = takeover_ready(&self.factory.runs, &applied, |key, tab| {
+            self.factory_tab_open(key, tab)
+        });
+        for run_id in &ready {
             self.factory_take_over(run_id, cx);
         }
         if applied.changed {
@@ -18350,15 +18466,20 @@ esac"#;
         drop(theirs);
         // A process another test forks meanwhile shares the lock until it
         // execs: the next read finds it free, as the app's would 5 s on.
-        let free = (0..100).find_map(|_| {
-            let free = refresh(&mut state, &tasks_root).free;
-            if free.is_empty() {
-                std::thread::sleep(Duration::from_millis(20));
-                return None;
-            }
-            Some(free)
-        });
-        assert_eq!(free, Some(vec!["run-1".to_string()]));
+        let applied = (0..100)
+            .find_map(|_| {
+                let applied = refresh(&mut state, &tasks_root);
+                if applied.free.is_empty() {
+                    std::thread::sleep(Duration::from_millis(20));
+                    return None;
+                }
+                Some(applied)
+            })
+            .unwrap();
+        assert_eq!(applied.free, vec!["run-1".to_string()]);
+        assert!(applied.seen["run-1"].result_written);
+        // Its tab is not open here, but its result is written: taken over.
+        assert_eq!(takeover_ready(&state.runs, &applied, |_, _| false), vec!["run-1".to_string()]);
         let parked = take_over_chain(&mut state.runs, &state.workflows, &runs_dir, "t1", wt.path(), "", "run-1", "5");
         assert_eq!(parked, Some(Vec::new()));
         let live = state.runs.get_mut("run-1").unwrap();
@@ -18370,6 +18491,84 @@ esac"#;
         assert!(matches!(live.probe.poll(&result), Some(Ok(_))));
         // Another instance can no longer take it.
         assert!(::factory::lease_run(&runs_dir, "run-1").unwrap().is_none());
+    }
+
+    #[test]
+    fn a_stage_still_working_in_another_instances_tab_is_not_taken_over() {
+        let mut run = m1_run();
+        run.current_mut().unwrap().tab_id = Some(3);
+        let seen = |result_written, session| StageSeen {
+            tab_id: 3,
+            attempts: 1,
+            result_written,
+            session,
+        };
+        // Its agent alive, or tmux could not tell, in a tab not open here.
+        assert!(!may_take_over(&run, Some(&seen(false, Some(true))), false));
+        assert!(!may_take_over(&run, Some(&seen(false, None)), false));
+        // Not seen, or seen on another tab or attempt: not yet.
+        assert!(!may_take_over(&run, None, false));
+        let other_tab = StageSeen { tab_id: 4, ..seen(true, None) };
+        assert!(!may_take_over(&run, Some(&other_tab), false));
+        let older = StageSeen { attempts: 0, ..seen(true, None) };
+        assert!(!may_take_over(&run, Some(&older), false));
+        // Its result written, its tab open here or its session gone.
+        assert!(may_take_over(&run, Some(&seen(true, None)), false));
+        assert!(may_take_over(&run, Some(&seen(false, Some(true))), true));
+        assert!(may_take_over(&run, Some(&seen(false, Some(false))), false));
+        // No tab to wait on: a foreman stage, a CI watch, any other state.
+        let mut foreman = m1_run();
+        foreman.state = RunState::Running { stage: "create_pr".into() };
+        assert!(may_take_over(&foreman, None, false));
+        for state in [
+            RunState::AwaitingApproval { stage: "triage".into() },
+            RunState::Failed { stage: "triage".into(), reason: "no".into() },
+            RunState::Completed,
+        ] {
+            run.state = state;
+            assert!(may_take_over(&run, None, false));
+        }
+    }
+
+    #[test]
+    fn a_chain_is_taken_over_once_and_not_while_an_item_works_elsewhere() {
+        let dir = tempfile::tempdir().unwrap();
+        let (idea, items) = split_chain(2);
+        let unheld = |run: Run| {
+            let mut live = leased(dir.path(), "t1", RunState::Completed);
+            live.lease = None;
+            live.run = run;
+            live
+        };
+        // Item 1 under way, as a run with an attempt.
+        let mut working = m1_run();
+        working.id = items[0].id.clone();
+        working.parent = items[0].parent.clone();
+        working.item = items[0].item;
+        working.state = RunState::Running { stage: "implement".into() };
+        working.current_mut().unwrap().tab_id = Some(7);
+        let runs: HashMap<String, LiveRun> = [idea.clone(), working.clone(), items[1].clone()]
+            .into_iter()
+            .map(|r| (r.id.clone(), unheld(r)))
+            .collect();
+        let mut applied = UnheldApplied {
+            free: vec![idea.id.clone(), working.id.clone(), items[1].id.clone()],
+            ..Default::default()
+        };
+        let alive = StageSeen {
+            tab_id: 7,
+            attempts: working.attempts.len(),
+            result_written: false,
+            session: Some(true),
+        };
+        applied.seen.insert(working.id.clone(), alive.clone());
+        // Item 1's agent still works: the idea is not taken over either.
+        assert!(takeover_ready(&runs, &applied, |_, _| false).is_empty());
+        // Its tab open here: one takeover for the whole chain.
+        assert_eq!(takeover_ready(&runs, &applied, |_, tab| tab == 7).len(), 1);
+        // Its result written: the same.
+        applied.seen.insert(working.id.clone(), StageSeen { result_written: true, ..alive });
+        assert_eq!(takeover_ready(&runs, &applied, |_, _| false).len(), 1);
     }
 
     #[test]
@@ -18395,7 +18594,7 @@ esac"#;
         assert!(unheld_request(&runs, dir.path()).is_none());
         runs.get_mut("run-1").unwrap().lease = None;
         let req = unheld_request(&runs, dir.path()).unwrap();
-        assert_eq!(req.dirs.values().flatten().collect::<Vec<_>>(), ["run-1"]);
+        assert_eq!(req.dirs.values().flatten().map(|a| a.id.as_str()).collect::<Vec<_>>(), ["run-1"]);
     }
 
     #[test]
