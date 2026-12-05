@@ -410,11 +410,15 @@ throwaway sandbox, removed after; never a real secret, never unscoped):
 8. **Secret name rules**: what characters `--name` accepts; derive
    `<env-name>-<NAME>` to fit (lowercase, `-` for anything else).
 
-The check project (see Decisions 19):
+The check project (Decision 21; waits until the owner names it):
 
-9. **Does the cloud `shell` image run Docker** (for compose) and reach Docker
-   Hub and the npm or Bun registries under the account's cloud network
-   policy? If the policy blocks them, the header comment points to
+9. **Can the cloud `shell` image run the chosen project?** For a compose
+   project: does it run Docker, and reach Docker Hub and the registries the
+   project needs under the account's cloud network policy? For a Node project
+   such as `web/remote`: is `node` there, can `pnpm` be enabled with
+   `corepack`, and which `RUN_CMD` (with `cd web/remote` and
+   `--host 0.0.0.0 --port <APP_PORT> --strictPort`) and `APP_PORT` work? If
+   the policy blocks something, the header comment points to
    `sbx --cloud policy`, and the PR says what the owner must allow.
 
 ## Decisions
@@ -444,63 +448,83 @@ Decided by the requester (answers to the first draft's questions):
    to the sandbox, and stop removes them. `SYNC_ALSO` stays for values the
    proxy cannot cover.
 
+Decided by the requester (answers to the second draft's questions):
+
+9. **A name in both `SBX_SECRETS` and a synced file is refused**: start
+   fails with a note before `create`, so nothing is created. The synced file
+   is not rewritten to hold the placeholder.
+
 Assumptions (not decided by the requester):
 
-9. The spec lives in `docs/specs/`, as the factory asks (M1's is in
-   `docs/superpowers/specs/`).
-10. One pull request.
-11. **Placement of the offer**: one chip on the editor bar while Start or
+10. The spec lives in `docs/specs/`, as the factory asks (M1's is in
+    `docs/superpowers/specs/`).
+11. One pull request.
+12. **Placement of the offer**: one chip on the editor bar while Start or
     Stop is open, writing both scripts as a pair. No menu until a second pair
     (Fly) exists, though the code is a list. Other scripts listed in the
     start or stop phase are dropped from the list on replace.
-12. **Project-specific values** are variables at the top of `start.sh`:
+13. **Project-specific values** are variables at the top of `start.sh`:
     `RUN_CMD` (with compose detection as the default), `APP_PORT`
     (required), `SBX_CPUS=2`, `SBX_MEMORY=4g`, `SBX_TTL=30m`, `SYNC_ALSO`,
     `SBX_SECRETS`.
-13. **Sync**: a 2 s poll (no `fswatch` dependency), git-ignored files and
+14. **Sync**: a 2 s poll (no `fswatch` dependency), git-ignored files and
     `.git`/`.harness` excluded, `SYNC_ALSO` for exceptions such as `.env`.
-14. **Secret details**: `NAME=host[:Header]` entries; value from the script's
+15. **Secret details**: `NAME=host[:Header]` entries; value from the script's
     environment, else `$HARNESS_WORKTREE/.env`; always `--sandbox`, an
     explicit `--name` and `--value-stdin`; checked before `create`; stored on
     every start; recorded without values for stop.
-15. **A name in both `SBX_SECRETS` and a synced file is refused** (start
-    fails before `create` with a note), rather than rewriting the file to
-    hold the placeholder. It keeps line 2 true with the least code. Open
-    question 2 in the stage result; the owner may prefer the rewrite.
 16. **"First line"** means the first line after the shebang.
 17. **Timings**: poll `ttl` every 30 s while connected, reconnect backoff 2 s
     to 30 s, stale after 5 s, stop budget 100 s, watchdog every 2 s.
 18. **`RUN_CMD` exiting** ends the start script with exit 1 (Left running),
     so a crashed project does not leave a silent sandbox.
-19. **The real-service check project is `hoy-en-pr`** (registered in
-    openOrchestra, `/Users/omar/projects/hoy-en-pr`): its
-    `docker-compose.yml` runs Postgres, the API and a worker, so the check
-    exercises the compose default (`RUN_CMD` empty) and makes "no containers
-    on the laptop" meaningful. `APP_PORT=3000` (the API; `/health` answers).
-    It needs no `.env` to run: its only entry, `ADMIN_API_KEY`, defaults to
-    empty, and is a key the API checks on incoming requests, so it could not
-    be an `SBX_SECRETS` entry anyway. The worker expects Ollama on the Mac and
-    may log errors in the cloud; the check needs only the API. The owner
-    named no project (open question 1); the fallback is `sototorres.com`
-    (Vite, `RUN_CMD="npm ci && npm run dev -- --host 0.0.0.0 --port 5173
-    --strictPort"`, `APP_PORT=5173`, no `.env`), which does not exercise
-    compose.
-20. **Gateway host key**: settled by implementer check 1; trust on first use
+19. **Gateway host key**: settled by implementer check 1; trust on first use
     per environment is the fallback, flagged in the PR.
-21. App text: "Use sbx scripts", "Replace start and stop scripts?",
+20. App text: "Use sbx scripts", "Replace start and stop scripts?",
     "Replace", "Cancel", "sbx scripts written. Set RUN_CMD and APP_PORT at
     the top of start.sh", "save or discard your edits to start.sh first".
+
+Waiting for the requester:
+
+21. **The project for the real-service check is not chosen.** The ticket's
+    "Done when" needs a real project of the owner's running in two tasks at
+    once on `sbx` cloud. Any project works; it is only the test subject. The
+    check is not tied to `hoy-en-pr`, which an earlier draft suggested only
+    because it is registered in openOrchestra and has a compose file. What
+    the check does to the chosen project:
+    - Two temporary tasks, so two worktrees and branches in its git repo,
+      removed when the tasks are archived.
+    - A copy of its files (minus git-ignored ones) sent to Docker's cloud on
+      the owner's Docker account, in two small sandboxes billed by the hour
+      (cents in total) and deleted at the end.
+    - Its repo is not edited: the scripts live in openOrchestra's data folder
+      (`~/.openorchestra/hooks/<repo>/`), and a scratch app keeps even that
+      out of the owner's own data folder.
+
+    Candidates: this repo (`omarpr/openorchestra`, already public, so sending
+    it to the cloud exposes nothing new; its `web/remote` Vite app is the
+    runnable part, with `RUN_CMD` and `APP_PORT` settled by implementer check
+    9, and no compose, so "no containers on the laptop" is trivially true),
+    or `hoy-en-pr` (private; its `docker-compose.yml` runs Postgres, the API
+    and a worker, so it exercises the compose default with `RUN_CMD` empty
+    and `APP_PORT=3000`, `/health` answering; needs no `.env`), or another
+    project the owner names with its run command and port.
+
+    Until the owner names one, the build, the stub tests and implementer
+    checks 1 to 8 go ahead (they use throwaway sandboxes, dummy values and no
+    project code). Check 9 and the real-service Validation items wait for the
+    owner's choice; no project's code is sent to the cloud before then.
 
 ## Validation
 
 Real service, in an isolated scratch app (never the owner's running app), on
-`hoy-en-pr` (Decisions 19, or the project the owner names instead) with
-`APP_PORT=3000` and `RUN_CMD` empty, with `sbx` signed in to the owner's
-account. This creates small billed sandboxes on the owner's Docker account;
-all are removed at the end:
+the project the owner names (Decision 21; nothing here runs before that), with
+its `RUN_CMD` and `APP_PORT` from implementer check 9, and `sbx` signed in to
+the owner's account. This creates small billed sandboxes on the owner's Docker
+account; all are removed at the end:
 
 - [ ] The project runs for **two tasks at once** on `sbx` cloud from the
-      ready-made pair (`http://localhost:<port>/health` answers for each),
+      ready-made pair (`http://localhost:<port>` answers for each),
       and `docker ps` / `sbx ls` on the Mac show no new containers or local
       sandboxes.
 - [ ] **Each link opens privately**: `http://localhost:<port>` works on the
