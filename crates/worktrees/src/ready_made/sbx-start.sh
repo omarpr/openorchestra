@@ -69,8 +69,8 @@ SYNC_ALSO=''
 # CF_API_TOKEN=api.cloudflare.com. NAME's value comes from this script's
 # environment, else from a NAME=value line in the worktree's .env. Without a
 # Header the proxy sends "Authorization: Bearer <value>". host is an exact DNS
-# name. A NAME also defined in a SYNC_ALSO file, or in a .env that git does
-# not ignore, is refused.
+# name. A NAME also defined in a SYNC_ALSO file or a file in a SYNC_ALSO
+# folder, or in a .env that git does not ignore, is refused.
 SBX_SECRETS=''
 # ---- End of settings --------------------------------------------------------
 
@@ -202,11 +202,29 @@ plain_path() {
 	printf '%s' "${p%/}"
 }
 
-# A .env that git does not ignore is sent like any other file.
-DOTENV_SENT=0
-if [ -f "$WT/.env" ] && ! git -C "$WT" check-ignore -q .env 2>/dev/null; then
-	DOTENV_SENT=1
-fi
+# The synced file that defines variable $1, if any: a SYNC_ALSO file or a
+# file in a SYNC_ALSO folder, or a .env that git does not ignore (it is sent
+# like any other file).
+synced_definer() {
+	local p f
+	for p in $SYNC_ALSO; do
+		p=$(plain_path "$p")
+		if [ -d "$WT/$p" ]; then
+			f=$(cd "$WT" && find "$p" -type f -exec grep -lE "^[[:space:]]*(export[[:space:]]+)?$1[[:space:]]*=" {} + 2>/dev/null | head -n 1)
+		elif [ -f "$WT/$p" ] && defines "$1" "$WT/$p"; then
+			f=$p
+		fi
+		if [ -n "$f" ]; then
+			printf '%s' "$f"
+			return 0
+		fi
+	done
+	if [ -f "$WT/.env" ] && ! git -C "$WT" check-ignore -q .env 2>/dev/null && defines "$1" "$WT/.env"; then
+		printf '.env'
+		return 0
+	fi
+	return 1
+}
 SEC_N=0
 for entry in $SBX_SECRETS; do
 	var=${entry%%=*}
@@ -218,14 +236,8 @@ for entry in $SBX_SECRETS; do
 	header=''
 	[ "$host" = "$rest" ] || header=${rest#*:}
 	is_dns_name "$host" || fail "SBX_SECRETS host must be a DNS name: $entry"
-	for p in $SYNC_ALSO; do
-		p=$(plain_path "$p")
-		if [ -f "$WT/$p" ] && defines "$var" "$WT/$p"; then
-			fail "$var is in SBX_SECRETS and in synced $p; remove one"
-		fi
-	done
-	if [ $DOTENV_SENT = 1 ] && defines "$var" "$WT/.env"; then
-		fail "$var is in SBX_SECRETS and in synced .env; remove one"
+	if clash=$(synced_definer "$var"); then
+		fail "$var is in SBX_SECRETS and in synced $clash; remove one"
 	fi
 	eval "value=\${$var-}"
 	if [ -z "$value" ] && [ -f "$WT/.env" ] && defines "$var" "$WT/.env"; then

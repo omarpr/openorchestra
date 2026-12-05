@@ -1114,6 +1114,31 @@ fn a_secret_also_in_a_sync_also_file_is_refused_before_create() {
 }
 
 #[test]
+fn a_secret_in_a_file_of_a_sync_also_folder_is_refused_before_create() {
+    refused(
+        &[("SBX_SECRETS", "'CF_API_TOKEN=api.cloudflare.com'"), ("SYNC_ALSO", "'config/'")],
+        |env| {
+            fs::create_dir_all(env.wt.join("config/deep")).unwrap();
+            fs::write(env.wt.join("config/plain.txt"), "nothing here\n").unwrap();
+            fs::write(env.wt.join("config/deep/dev.env"), format!("CF_API_TOKEN={VALUE}\n")).unwrap();
+        },
+        &[("CF_API_TOKEN", VALUE)],
+        "CF_API_TOKEN is in SBX_SECRETS and in synced config/deep/dev.env; remove one",
+    );
+}
+
+#[test]
+fn a_sync_also_folder_without_the_secret_is_fine() {
+    let env = env(&[("SBX_SECRETS", "'CF_API_TOKEN=api.cloudflare.com'"), ("SYNC_ALSO", "'config'")]);
+    fs::create_dir_all(env.wt.join("config")).unwrap();
+    fs::write(env.wt.join("config/dev.env"), "OTHER=1\n").unwrap();
+    let mut child = env.spawn_start(&[("CF_API_TOKEN", VALUE)]);
+    running(&env, &mut child);
+    end(&env, &mut child);
+    assert!(env.created());
+}
+
+#[test]
 fn a_secret_in_a_dotenv_git_does_not_ignore_is_refused_before_create() {
     refused(
         &[("SBX_SECRETS", "'CF_API_TOKEN=api.cloudflare.com'")],
