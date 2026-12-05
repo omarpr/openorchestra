@@ -96,6 +96,9 @@ pub(crate) struct EnvStopJob {
     launcher: fn(&str) -> (String, Vec<String>),
     end_session: fn(&str) -> Result<(), String>,
     result: Arc<OnceLock<StopResult>>,
+    /// The launch (tab id) the run found open and stopped, or tried to:
+    /// with `any_launch`, not always `key`'s.
+    stopped: Arc<OnceLock<u64>>,
 }
 
 /// How a stop went: `Ok(true)` when it stopped a launch and closed its
@@ -119,7 +122,14 @@ impl EnvStopJob {
             launcher: worktrees::interactive_login_command,
             end_session: crate::tmux::kill_session_exact,
             result: Arc::default(),
+            stopped: Arc::default(),
         }
+    }
+
+    /// The launch its result is about: the one the run found open, else
+    /// its own (it never got to read the record, or found nothing).
+    pub(crate) fn launch(&self) -> u64 {
+        self.stopped.get().copied().unwrap_or(self.key.tab_id)
     }
 
     /// Run the stop, or wait for the run a clone started. Blocking: run
@@ -148,6 +158,7 @@ impl EnvStopJob {
                 else {
                     return Ok(false);
                 };
+                let _ = self.stopped.set(rec.tab_id);
                 // The copy there is this launch's once it is committed; until
                 // then it is the launch before's, for the backend that made.
                 let has_copy = self.files.stop_script().exists()
@@ -1406,9 +1417,14 @@ impl HarnessWorkspace {
         cx.notify();
         cx.spawn(async move |view, cx| {
             let key = job.key.clone();
-            let result = cx.background_spawn(async move { job.run() }).await;
+            let (launch, result) = cx
+                .background_spawn(async move {
+                    let result = job.run();
+                    (job.launch(), result)
+                })
+                .await;
             let _ = view.update(cx, |ws, cx| {
-                ws.env_stop_done(&key, result, true, cx);
+                ws.env_stop_done(&key, launch, result, true, cx);
             });
         })
         .detach();
@@ -1433,11 +1449,14 @@ impl HarnessWorkspace {
     /// their own note). A Stop and the archive after it share one result,
     /// so the second call finds the record closed and changes nothing. A
     /// stop of a launch the record has since moved past changes nothing
-    /// either: not the newer launch's tab, state or record. Returns the
-    /// error when the record could not be saved.
+    /// either: not the newer launch's tab, state or record. `launch` is the
+    /// one the stop acted on ([`EnvStopJob::launch`]), which for an
+    /// archive's stop may not be `key`'s; `key` only clears the stop in
+    /// flight. Returns the error when the record could not be saved.
     pub(crate) fn env_stop_done(
         &mut self,
         key: &StopKey,
+        launch: u64,
         result: StopResult,
         note: bool,
         cx: &mut Context<Self>,
@@ -1459,7 +1478,7 @@ impl HarnessWorkspace {
             .store
             .get(name)
             .cloned()
-            .filter(|r| r.tab_id == key.tab_id && (r.open || ok))
+            .filter(|r| r.tab_id == launch && (r.open || ok))
         else {
             cx.notify();
             return None;
@@ -1470,7 +1489,7 @@ impl HarnessWorkspace {
         // could not be had), so the tab stays until the poll sees the
         // session gone.
         if ok {
-            self.env_remove_tab(&key.pane_key, key.tab_id, cx);
+            self.env_remove_tab(&key.pane_key, launch, cx);
             if let Some(live) = self.envs.live.get_mut(name) {
                 live.runner_alive = false;
             }
@@ -1482,7 +1501,7 @@ impl HarnessWorkspace {
         let saved = self.envs.store.update(|s| {
             let Some(r) = s
                 .get_mut(name)
-                .filter(|r| r.tab_id == key.tab_id && (r.open || ok))
+                .filter(|r| r.tab_id == launch && (r.open || ok))
             else {
                 return false;
             };
@@ -2262,7 +2281,11 @@ mod tests {
             archive.any_launch = true;
             r.tab_id = 3;
             save(tmp.path(), &r);
+            assert_eq!(archive.launch(), 9, "before it runs: its own");
             assert_eq!(archive.run(), Ok(true));
+            // Its result is about launch 3, the one it stopped.
+            assert_eq!(archive.launch(), 3);
+            assert_eq!(archive.clone().launch(), 3, "clones share it");
             assert_eq!(fs::read_to_string(&runs).unwrap(), "ran\n");
             assert!(ended_here(pane).contains(&crate::tmux::session_name(pane, 3)));
             assert!(!EnvStore::load(tmp.path()).get("e").unwrap().open);

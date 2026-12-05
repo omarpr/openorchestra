@@ -159,8 +159,9 @@ struct EndOutcome {
     /// Members whose worktree (and, for delete, branch) is gone.
     done: Vec<String>,
     errors: Vec<String>,
-    /// Each environment stopped first (which launch), and how its stop went.
-    envs: Vec<(super::environments::StopKey, super::environments::StopResult)>,
+    /// Each environment stopped first: its job's key, the launch it
+    /// stopped (an archive's stop may find another open), and how it went.
+    envs: Vec<(super::environments::StopKey, u64, super::environments::StopResult)>,
 }
 
 /// The repo's hooks if it has teardown scripts to run, `None` if it has none,
@@ -203,9 +204,15 @@ fn teardown_hooks(
 fn run_end(plan: &EndPlan, data_dir: &Path) -> EndOutcome {
     let git = GitWorktrees::new(SystemRunner);
     let mut errors = Vec::new();
-    let envs: Vec<(super::environments::StopKey, super::environments::StopResult)> =
-        plan.envs.iter().map(|job| (job.key.clone(), job.run())).collect();
-    for (key, result) in &envs {
+    let envs: Vec<(super::environments::StopKey, u64, super::environments::StopResult)> = plan
+        .envs
+        .iter()
+        .map(|job| {
+            let result = job.run();
+            (job.key.clone(), job.launch(), result)
+        })
+        .collect();
+    for (key, _, result) in &envs {
         if result.is_err() {
             errors.push(format!("environment {} left running", key.name));
         }
@@ -622,8 +629,8 @@ impl HarnessWorkspace {
         }
         // A stop that ran but whose record could not be closed is part of
         // the result: the record stays open on disk, offering a Stop again.
-        for (key, result) in env_results {
-            if let Some(e) = self.env_stop_done(&key, result, false, cx) {
+        for (key, launch, result) in env_results {
+            if let Some(e) = self.env_stop_done(&key, launch, result, false, cx) {
                 errors.push(e);
             }
         }
