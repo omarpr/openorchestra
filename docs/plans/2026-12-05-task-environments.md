@@ -521,11 +521,12 @@ Each one is its own design, plan and PR.
      polling `sbx --cloud ttl --json <id>` until it says `not found`, the
      same signal Stop waits for, within the TTL plus a couple of minutes,
      counted from the kill. Polling does not move the deadline. The
-     margin covers the deadline only moving about once a minute while
-     connected and the deletion landing about 10 s after the deadline.
-     Use `delete`, not `stop`: a stopped sandbox wakes on any SSH or
-     `exec`, so a retry loop would quietly resume it and its billing. The docs say a sandbox
-     cannot pass 24 hours from creation (not tested). If so, the
+     deadline in force at the kill is at most the TTL away, so the margin
+     covers the deletion landing about 10 s after it and the SSH master
+     taking a moment to end. Use `delete`, not `stop`: a stopped sandbox
+     wakes on any SSH or `exec`, so a retry loop would quietly resume it
+     and its billing. The docs say a sandbox cannot pass 24 hours from
+     creation (not tested). If so, the
      environment then ends, and Start makes a new one.
    - **One SSH connection** through the script's own `ssh -F` file (not
      `sbx --cloud setup ssh`, which edits `~/.ssh/config`), as a
