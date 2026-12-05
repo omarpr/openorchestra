@@ -552,6 +552,17 @@ fn start_without_app_port_fails_before_creating_anything() {
 }
 
 #[test]
+fn start_with_an_app_port_out_of_range_fails_before_creating_anything() {
+    for port in ["0", "65536", "08080", "123456789012345678901", "80a"] {
+        let env = env(&[("APP_PORT", port)]);
+        let (code, out) = env.run(&env.start, &[]);
+        assert_eq!(code, 1, "{port}: {out}");
+        assert_eq!(env.report(), "note=APP_PORT must be a port number from 1 to 65535\n", "{port}");
+        assert!(env.stub_file("calls").is_empty(), "{port}: sbx not called");
+    }
+}
+
+#[test]
 fn start_with_an_sbx_cloud_other_than_0_or_1_fails_before_creating_anything() {
     let env = env(&[("SBX_CLOUD", "yes")]);
     let (code, _) = env.run(&env.start, &[]);

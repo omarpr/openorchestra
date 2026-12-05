@@ -165,8 +165,9 @@ to_epoch() {
 # ---- Settings checks: nothing is created when one fails ----------------------
 case "$APP_PORT" in
 '') fail "set APP_PORT in start.sh" ;;
-*[!0-9]*) fail "APP_PORT must be a port number" ;;
+*[!0-9]* | 0* | ??????*) fail "APP_PORT must be a port number from 1 to 65535" ;;
 esac
+[ "$APP_PORT" -le 65535 ] || fail "APP_PORT must be a port number from 1 to 65535"
 if [ -z "$RUN_CMD" ]; then
 	for f in compose.yaml compose.yml docker-compose.yaml docker-compose.yml; do
 		if [ -f "$WT/$f" ]; then
