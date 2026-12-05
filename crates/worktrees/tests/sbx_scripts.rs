@@ -1202,6 +1202,19 @@ fn a_reused_sandbox_is_not_sent_new_secrets_and_start_says_so() {
     // Recorded all the same, so stop removes it if it is there.
     let rec = fs::read_to_string(env.state.join("sbx-secrets")).unwrap();
     assert!(rec.starts_with("oo-t-web-cf-api-token "), "{rec}");
+    // The next Redeploy still says so: the record does not make it applied.
+    let mut child = env.spawn_start(&[("CF_API_TOKEN", VALUE)]);
+    running(&env, &mut child);
+    end(&env, &mut child);
+    let out = env.output();
+    assert!(out.contains("CF_API_TOKEN not in sandbox sbx_kept"), "second Redeploy: {out}");
+    // A new sandbox gets it, and the warning goes.
+    env.set("state", "gone");
+    let mut child = env.spawn_start(&[("CF_API_TOKEN", VALUE)]);
+    running(&env, &mut child);
+    end(&env, &mut child);
+    assert!(!env.output().contains("not in sandbox"), "{}", env.output());
+    assert!(!env.state.join("sbx-secrets.pending").exists());
 }
 
 // The carried sandbox is gone and no new one could be made: the report must

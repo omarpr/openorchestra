@@ -477,10 +477,23 @@ if [ -z "$ID" ]; then
 fi
 if [ -n "$ID" ]; then
 	prepare_secrets
-	if [ ${#SEC_NEW[@]} -gt 0 ]; then
-		say "${SEC_NEW[*]} not in sandbox $ID: sbx applies secrets when a sandbox is made. Stop, then Start for a new one." >&2
+	# Names added since the sandbox was made stay pending (sbx-secrets.pending)
+	# until a new one is: the record alone would hide them from the next start.
+	PENDING=()
+	for ((i = 0; i < SEC_N; i++)); do
+		if [[ " ${SEC_NEW[*]-} " = *" ${SEC_VAR[i]} "* ]] ||
+			grep -qxF "${SEC_VAR[i]}" "$STATE/sbx-secrets.pending" 2>/dev/null; then
+			PENDING+=("${SEC_VAR[i]}")
+		fi
+	done
+	if [ ${#PENDING[@]} -gt 0 ]; then
+		printf '%s\n' "${PENDING[@]}" >"$STATE/sbx-secrets.pending"
+		say "${PENDING[*]} not in sandbox $ID: sbx applies secrets when a sandbox is made. Stop, then Start for a new one." >&2
+	else
+		rm -f "$STATE/sbx-secrets.pending"
 	fi
 else
+	rm -f "$STATE/sbx-secrets.pending"
 	drop_secrets
 	prepare_secrets
 	store_secrets
