@@ -603,6 +603,7 @@ impl HarnessWorkspace {
         for (name, result) in env_results {
             self.env_stop_done(&name, result, false, cx);
         }
+        self.env_task_removed();
         let past = match plan.kind {
             EndKind::Archive => "archived",
             EndKind::Delete => "deleted",

@@ -70,13 +70,20 @@ mod tests {
     fn a_report_write_is_seen() {
         let tmp = tempfile::tempdir().unwrap();
         let root = tmp.path().join("environments");
-        let w = EnvWatcher::new(&root).unwrap();
+        // The folder first: inotify watches a new subfolder only once it
+        // has seen it created, so a write right after could be missed.
         std::fs::create_dir_all(root.join("e")).unwrap();
-        std::fs::write(root.join("e").join("report"), "url=x\n").unwrap();
+        let w = EnvWatcher::new(&root).unwrap();
         let deadline = Instant::now() + Duration::from_secs(5);
-        while !w.changed() {
+        let mut n = 0;
+        loop {
+            n += 1;
+            std::fs::write(root.join("e").join("report"), format!("url=x{n}\n")).unwrap();
+            std::thread::sleep(Duration::from_millis(100));
+            if w.changed() {
+                break;
+            }
             assert!(Instant::now() < deadline, "no event");
-            std::thread::sleep(Duration::from_millis(50));
         }
     }
 }

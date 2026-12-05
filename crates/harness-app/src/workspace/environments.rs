@@ -93,13 +93,22 @@ impl Envs {
         let watcher = task_env::EnvWatcher::new(&task_env::env_root(data_dir))
             .map_err(|e| log::warn!("environments: no file watch ({e}); polling only"))
             .ok();
+        let store = EnvStore::load(data_dir);
+        // Until the first poll has looked, an open record is not known to
+        // be left running: it shows Starting, not a red flash.
+        let launching = store
+            .records
+            .iter()
+            .filter(|r| r.open)
+            .map(|r| (r.name.clone(), Instant::now()))
+            .collect();
         Envs {
-            store: EnvStore::load(data_dir),
+            store,
             settings: EnvSettings::load(data_dir),
             watcher,
             live: HashMap::new(),
             stopping: HashSet::new(),
-            launching: HashMap::new(),
+            launching,
             pending: Vec::new(),
             output: HashMap::new(),
             notes: HashMap::new(),
@@ -373,10 +382,18 @@ fn launch(job: &LaunchJob) -> Result<bool, String> {
 }
 
 impl HarnessWorkspace {
-    /// Whether this build can run environments here: tmux is there (and
-    /// never on Windows, which has none).
+    /// Whether this build can run environments here: tmux is there, and
+    /// never on Windows (out of milestone 1, whatever tmux it has).
     pub(crate) fn envs_supported(&self) -> bool {
-        self.has_tmux
+        #[cfg(windows)]
+        {
+            let _ = self;
+            false
+        }
+        #[cfg(not(windows))]
+        {
+            self.has_tmux
+        }
     }
 
     /// The task's environments' worst mark, for its sidebar dot.
@@ -726,11 +743,27 @@ impl HarnessWorkspace {
             );
             self.save_panes(cx);
         } else {
+            // A pane never opened gets its shell too: a restore that finds
+            // only this tab would open no shell of its own.
+            let shell = self
+                .panes_state
+                .worktrees
+                .get(pane_key)
+                .is_none_or(|w| w.tabs.is_empty())
+                .then(|| self.next_tab_id());
             let wp = self
                 .panes_state
                 .worktrees
                 .entry(pane_key.to_string())
                 .or_default();
+            if let Some(id) = shell {
+                wp.tabs.push(crate::panes_state::TabRecord {
+                    id,
+                    kind: crate::panes_state::TabRecordKind::Shell,
+                    title: "\u{276f}_ shell".to_string(),
+                });
+                wp.active = Some(id);
+            }
             wp.tabs.push(crate::panes_state::TabRecord {
                 id: tab_id,
                 kind: crate::panes_state::TabRecordKind::Shell,
@@ -853,6 +886,15 @@ impl HarnessWorkspace {
         self.env_forget_closed();
         self.env_save();
         cx.notify();
+    }
+
+    /// A task was removed: its closed records go now, not at the next poll.
+    pub(crate) fn env_task_removed(&mut self) {
+        let before = self.envs.store.records.len();
+        self.env_forget_closed();
+        if before != self.envs.store.records.len() {
+            self.env_save();
+        }
     }
 
     /// Closed records whose task was removed go, with their folder and port.
@@ -1060,6 +1102,11 @@ impl HarnessWorkspace {
                 continue;
             };
             let session = sessions.get(&name).cloned().unwrap_or_default();
+            // A Start or Redeploy since the poll began: its files and tab
+            // are new, so this result is not about them.
+            if crate::tmux::session_name(&rec.pane_key, rec.tab_id) != session {
+                continue;
+            }
             let previous = self.envs.live.get(&name).map(|l| l.runner_alive);
             let runner_alive = match &result.sessions {
                 // tmux could not be asked: keep what was last seen.
