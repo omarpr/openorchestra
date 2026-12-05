@@ -17,9 +17,6 @@ pub const HARNESS_TASK_CONTEXT: &str = "HARNESS_TASK_CONTEXT";
 /// How [`task_context_prompt`] starts, so a continue can tell it apart.
 pub(crate) const TASK_CONTEXT_HEADER: &str = "OpenOrchestra task context (read and follow):";
 
-/// Antigravity's flag for a first prompt that keeps the session open.
-pub(crate) const ANTIGRAVITY_PROMPT_FLAG: &str = "-i";
-
 /// Build the user-facing prompt that forces the agent to load task context.
 pub fn task_context_prompt(contents: &str) -> String {
     format!("{TASK_CONTEXT_HEADER}\n\n{contents}")
@@ -37,15 +34,35 @@ pub fn takes_system_prompt(kind: &AgentKind) -> bool {
     )
 }
 
+/// Whether [`apply_task_context`] opens `kind`'s session on the task
+/// context, as its first prompt (it has no system-prompt flag). A launch
+/// that has a first turn of its own (a factory stage) then gives it only
+/// [`set_task_context_env`], and points at the file in that turn: a CLI
+/// takes one opening prompt.
+pub fn context_rides_opener(kind: &AgentKind) -> bool {
+    matches!(
+        kind,
+        AgentKind::Antigravity | AgentKind::Muse | AgentKind::OpenCode | AgentKind::Other(_)
+    )
+}
+
+/// Point [`HARNESS_TASK_CONTEXT`] in `cmd.env` at `context_path`, replacing
+/// any earlier value.
+pub fn set_task_context_env(cmd: &mut AgentCommand, context_path: &Path) {
+    cmd.env.retain(|(k, _)| k != HARNESS_TASK_CONTEXT);
+    cmd.env.push((
+        HARNESS_TASK_CONTEXT.to_string(),
+        context_path.to_string_lossy().into_owned(),
+    ));
+}
+
 /// Append task-context injection to a structured [`AgentCommand`].
 ///
 /// Always sets [`HARNESS_TASK_CONTEXT`] in `cmd.env`. Adapter-specific args
 /// follow what each CLI actually supports for extra instructions.
 pub fn apply_task_context(cmd: &mut AgentCommand, kind: &AgentKind, context_path: &Path) {
     let path_str = context_path.to_string_lossy().into_owned();
-    cmd.env.retain(|(k, _)| k != HARNESS_TASK_CONTEXT);
-    cmd.env
-        .push((HARNESS_TASK_CONTEXT.to_string(), path_str.clone()));
+    set_task_context_env(cmd, context_path);
 
     let contents = match fs::read_to_string(context_path) {
         Ok(c) if !c.trim().is_empty() => c,
@@ -87,7 +104,7 @@ pub fn apply_task_context(cmd: &mut AgentCommand, kind: &AgentKind, context_path
         // No system-prompt flag in `agy` 1.5.23: the context opens the
         // session as its first prompt (`-i` keeps it interactive).
         AgentKind::Antigravity => {
-            cmd.args.push(ANTIGRAVITY_PROMPT_FLAG.to_string());
+            cmd.args.push(crate::antigravity::PROMPT_FLAG.to_string());
             cmd.args.push(prompt);
         }
         // Muse 1.4.25 has no system-prompt flag either; its first prompt
@@ -326,6 +343,48 @@ mod tests {
         ] {
             assert!(!takes_system_prompt(&kind), "{kind}");
         }
+    }
+
+    // The kinds whose context is an opening prompt are exactly the ones
+    // `apply_task_context` gives a prompt-shaped arg.
+    #[test]
+    fn context_rides_the_opener_of_the_agents_without_a_system_prompt() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("agent-context.md");
+        fs::write(&path, "Home (cwd): jam\n").unwrap();
+        for kind in [
+            AgentKind::ClaudeCode,
+            AgentKind::Codex,
+            AgentKind::Pi,
+            AgentKind::Kimi,
+            AgentKind::Grok,
+            AgentKind::Antigravity,
+            AgentKind::Muse,
+            AgentKind::OpenCode,
+            AgentKind::Other("cursor-agent".into()),
+        ] {
+            let mut cmd = empty_cmd();
+            let before = cmd.args.len();
+            apply_task_context(&mut cmd, &kind, &path);
+            let opens_on_it = cmd.args[before..]
+                .iter()
+                .any(|a| a.starts_with(TASK_CONTEXT_HEADER))
+                && !takes_system_prompt(&kind);
+            assert_eq!(context_rides_opener(&kind), opens_on_it, "{kind}");
+        }
+    }
+
+    #[test]
+    fn the_env_alone_names_the_file() {
+        let mut cmd = empty_cmd();
+        cmd.env.push((HARNESS_TASK_CONTEXT.into(), "/old".into()));
+        let before = cmd.args.clone();
+        set_task_context_env(&mut cmd, Path::new("/tasks/t/agent-context.md"));
+        assert_eq!(cmd.args, before);
+        assert_eq!(
+            cmd.env,
+            [(HARNESS_TASK_CONTEXT.to_string(), "/tasks/t/agent-context.md".to_string())]
+        );
     }
 
     #[test]

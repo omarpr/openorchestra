@@ -15,8 +15,8 @@ use super::factory_ci::{
     pr_stacked, stacked_decision,
 };
 use super::factory_board::{
-    AgentWatch, ItemBranch, RestackItem, RestackOnto, RestackStep, attempt_tab_finished, has_open_questions,
-    restack_plan, stage_tab_title,
+    AgentWatch, ItemBranch, RestackItem, RestackOnto, RestackStep, attempt_tab_finished, awaits_plan_review,
+    has_open_questions, plan_choice_text, restack_plan, stage_tab_title,
 };
 use super::factory_link::{GitLink, Linked};
 use super::factory_screen::{
@@ -874,6 +874,12 @@ fn unlisted_workflow_note(workflow: &str) -> String {
     format!("The factory workflow ‘{workflow}’ is not listed any more.")
 }
 
+/// What a start on a task whose agent (`agent`, as shown) the factory
+/// cannot run says.
+fn unsupported_task_agent_note(agent: &str) -> String {
+    format!("The factory cannot run {agent} yet. Pick another agent for this task.")
+}
+
 /// Whether `kind`'s launch program is found on PATH.
 pub(crate) fn agent_on_path(kind: &AgentKind) -> bool {
     agent_runtime::resolve_on_path(agent_runtime::default_invocation(kind).0).is_some()
@@ -1313,6 +1319,12 @@ pub(crate) fn stage_flags(
             model.map(|m| pair("--model", m.to_string())),
             effort.map(|e| pair("--thinking", e.to_string())),
         ),
+        // `agy`'s model ids carry their effort, and it drops both flags
+        // when they disagree: a model wins, the effort goes only alone.
+        AgentKind::Antigravity => match model {
+            Some(m) => (Some(pair("--model", m.to_string())), None),
+            None => (None, effort.map(|e| pair("--effort", e.to_string()))),
+        },
         _ => (None, None),
     };
     model.into_iter().chain(effort).flatten().collect()
@@ -1391,11 +1403,12 @@ fn refusal_with(
         })
 }
 
-/// The agent kinds whose first user turn is a positional `-- <prompt>`.
+/// The agent kinds the factory can give a stage turn
+/// ([`agent_runtime::stage_opener`] is `Some` for exactly these).
 pub(crate) fn factory_supported(kind: &AgentKind) -> bool {
     matches!(
         kind,
-        AgentKind::ClaudeCode | AgentKind::Codex | AgentKind::Pi
+        AgentKind::ClaudeCode | AgentKind::Codex | AgentKind::Pi | AgentKind::Antigravity
     )
 }
 
@@ -2421,8 +2434,9 @@ pub(crate) enum FactoryBarAction {
     /// The agent asked a question: open the Factory view on the run, its
     /// answer box focused.
     Answer,
-    /// The stage awaits approval with open questions: open the Factory view
-    /// on the run's stage record, where they are answered.
+    /// The stage awaits approval with open questions, or is an idea's plan:
+    /// open the Factory view on the run's stage record, where they are
+    /// answered or the plan is split or built as one.
     Review,
 }
 
@@ -2460,8 +2474,13 @@ fn factory_bar_state(bp: Option<&Blueprint>, run: &Run) -> Option<(String, Facto
             FactoryBarAction::None,
         ),
         RunState::AwaitingApproval { stage } => (
-            format!("Factory: {stage} is ready for approval"),
-            if has_open_questions(bp, run) {
+            match plan_choice_text(bp, run) {
+                Some(choice) => format!("Factory: {stage} is ready for approval: {choice}"),
+                None => format!("Factory: {stage} is ready for approval"),
+            },
+            // An idea's plan is split or built as one on its card, never
+            // approved from the bar.
+            if has_open_questions(bp, run) || awaits_plan_review(bp, run) {
                 FactoryBarAction::Review
             } else {
                 FactoryBarAction::Approve
@@ -5689,9 +5708,7 @@ impl HarnessWorkspace {
                 task.members.len()
             ))
         } else if !factory_supported(&task.agent_kind) {
-            Some(format!(
-                "The factory cannot run {agent} yet. Use Claude Code, Codex or pi."
-            ))
+            Some(unsupported_task_agent_note(&agent))
         } else if self.has_command_override(&task.agent_kind) {
             Some(format!(
                 "The factory cannot run {agent} with a custom launch command (Settings → Agents)."
@@ -6094,6 +6111,34 @@ impl HarnessWorkspace {
         self.save_factory_run(run_id, cx);
         self.apply_factory_step(run_id, step, window, cx);
         taken
+    }
+
+    /// Build the plan idea `run_id` is waiting on as one pull request: the
+    /// idea goes on to the plan's next stage as one run, never split.
+    /// `true` when it went on; `false` when the run could not be acted on
+    /// here or is not an idea waiting on its plan.
+    pub(crate) fn factory_approve_as_one(
+        &mut self,
+        run_id: &str,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        if !self.factory_actionable(run_id, cx) {
+            return false;
+        }
+        let now = super::now_stamp();
+        let Some(live) = self.factory.runs.get_mut(run_id).filter(|l| l.held()) else {
+            return false;
+        };
+        let step = live.run.approve_as_one(&live.blueprint, &now);
+        if step == Step::Park {
+            return false;
+        }
+        let task = self.factory_task(run_id).map(|(n, _)| n).unwrap_or_default();
+        self.save_factory_run(run_id, cx);
+        self.set_note(format!("‘{task}’: the plan is built as one pull request."));
+        self.apply_factory_step(run_id, step, window, cx);
+        true
     }
 
     /// Run the stage run `run_id` stopped at again, in a new attempt.
@@ -6864,7 +6909,7 @@ impl HarnessWorkspace {
         }
         self.save_factory_run(run_id, cx);
         self.set_note(format!(
-            "‘{task}’: the plan is split into {count} items, built one after another."
+            "‘{task}’: the plan is split into {count} PRs, built one after another."
         ));
         cx.notify();
         self.factory_drain_queue(window, cx);
@@ -11112,14 +11157,70 @@ mod tests {
     }
 
     #[test]
-    fn only_claude_codex_and_pi_are_supported() {
+    fn the_factory_runs_the_agents_it_can_give_a_turn() {
         assert!(factory_supported(&AgentKind::ClaudeCode));
         assert!(factory_supported(&AgentKind::Codex));
         assert!(factory_supported(&AgentKind::Pi));
+        assert!(factory_supported(&AgentKind::Antigravity));
         assert!(!factory_supported(&AgentKind::OpenCode));
         assert!(!factory_supported(&AgentKind::Kimi));
+        assert!(!factory_supported(&AgentKind::Muse));
         assert!(!factory_supported(&AgentKind::Grok));
         assert!(!factory_supported(&AgentKind::Other("aider".into())));
+    }
+
+    #[test]
+    fn an_unsupported_task_agent_is_told_to_pick_another() {
+        assert_eq!(
+            unsupported_task_agent_note(&agent_display(&AgentKind::Grok)),
+            format!(
+                "The factory cannot run {} yet. Pick another agent for this task.",
+                agent_display(&AgentKind::Grok)
+            )
+        );
+    }
+
+    // The predicate and the launch rule never drift apart: a supported
+    // kind always has a stage opener, and only those have one.
+    #[test]
+    fn factory_supported_is_having_a_stage_opener() {
+        for kind in [
+            AgentKind::ClaudeCode,
+            AgentKind::Codex,
+            AgentKind::Pi,
+            AgentKind::OpenCode,
+            AgentKind::Kimi,
+            AgentKind::Grok,
+            AgentKind::Muse,
+            AgentKind::Antigravity,
+            AgentKind::Other("aider".into()),
+        ] {
+            assert_eq!(
+                factory_supported(&kind),
+                agent_runtime::stage_opener(&kind, "x").is_some(),
+                "{kind}"
+            );
+        }
+    }
+
+    // A run that picked Antigravity to review keeps that choice in its
+    // saved workflow, which every load parses again.
+    #[test]
+    fn a_run_reviewed_by_antigravity_reloads_its_workflow() {
+        let dir = tempfile::tempdir().unwrap();
+        let ready = ready_pr();
+        for (task_kind, review) in [
+            (AgentKind::ClaudeCode, "antigravity"),
+            (AgentKind::Antigravity, "same"),
+        ] {
+            let bp = with_review_agent(&ready, &task_kind, Some(review));
+            assert!(bp.stages.values().any(|s| s.agent.as_deref() == Some("antigravity")));
+            ::factory::save_blueprint_snapshot(dir.path(), "run-1", &bp).unwrap();
+            let loaded = ::factory::load_blueprint_snapshot(dir.path(), "run-1").unwrap();
+            assert_eq!(loaded, Some(bp.clone()));
+            let review_stage = bp.stages.values().find(|s| s.agent.as_deref() == Some("antigravity")).unwrap();
+            assert_eq!(stage_agent(review_stage, &task_kind), AgentKind::Antigravity);
+        }
     }
 
     #[test]
@@ -12611,7 +12712,13 @@ mod tests {
 
     #[test]
     fn review_agent_options_lead_with_other_and_same() {
-        let installed = [AgentKind::ClaudeCode, AgentKind::OpenCode, AgentKind::Codex];
+        let installed = [
+            AgentKind::ClaudeCode,
+            AgentKind::OpenCode,
+            AgentKind::Codex,
+            AgentKind::Grok,
+            AgentKind::Antigravity,
+        ];
         assert_eq!(
             review_agent_options(&installed),
             vec![
@@ -12619,8 +12726,12 @@ mod tests {
                 (Some("same".to_string()), "Same as the task".to_string()),
                 (Some("claude-code".to_string()), agent_display(&AgentKind::ClaudeCode)),
                 (Some("codex".to_string()), agent_display(&AgentKind::Codex)),
+                (Some("antigravity".to_string()), agent_display(&AgentKind::Antigravity)),
             ]
         );
+        // Not installed: not listed.
+        let options = review_agent_options(&[AgentKind::ClaudeCode]);
+        assert!(!options.iter().any(|(choice, _)| choice.as_deref() == Some("antigravity")));
     }
 
     #[test]
@@ -13050,6 +13161,12 @@ mod tests {
             assert!(flags(&kind, None, None).is_empty(), "{kind}: none set");
         }
         assert!(flags(&AgentKind::OpenCode, Some("m"), Some("high")).is_empty());
+        // Antigravity: a model alone, else the effort alone.
+        let agy = AgentKind::Antigravity;
+        assert_eq!(flags(&agy, Some("m"), Some("high")), ["--model", "m"]);
+        assert_eq!(flags(&agy, Some("m"), None), ["--model", "m"]);
+        assert_eq!(flags(&agy, None, Some("high")), ["--effort", "high"]);
+        assert!(flags(&agy, None, None).is_empty());
     }
 
     #[test]
@@ -14892,6 +15009,36 @@ mod tests {
     }
 
     #[test]
+    fn an_ideas_plan_is_reviewed_from_the_bar_never_approved() {
+        let bp = Blueprint::builtin();
+        assert_eq!(
+            factory_bar_text(Some(&bp), &planned_idea(&bp, 4), true),
+            Some((
+                "Factory: plan is ready for approval: 4 PRs or one".to_string(),
+                FactoryBarAction::Review
+            ))
+        );
+        assert_eq!(
+            factory_bar_text(Some(&bp), &planned_idea(&bp, 1), true),
+            Some((
+                "Factory: plan is ready for approval: one PR".to_string(),
+                FactoryBarAction::Review
+            ))
+        );
+        // An item's stage awaiting approval keeps the plain line.
+        let mut item = planned_idea(&bp, 4);
+        item.parent = Some("idea".into());
+        item.item = Some(1);
+        assert_eq!(
+            factory_bar_text(Some(&bp), &item, true),
+            Some((
+                "Factory: plan is ready for approval".to_string(),
+                FactoryBarAction::Approve
+            ))
+        );
+    }
+
+    #[test]
     fn split_saves_items_with_snapshots() {
         let bp = ready_pr();
         let mut idea = planned_idea(&bp, 3);
@@ -14937,6 +15084,7 @@ mod tests {
                 ("items".to_string(), serde_json::json!([])),
                 ("coverage".to_string(), serde_json::json!([])),
                 ("plan_path".to_string(), serde_json::json!("docs/plan.md")),
+                ("split_reason".to_string(), serde_json::json!("")),
             ]),
         };
         assert!(matches!(idea.apply_result(&bp, empty(), "2"), Step::Correct { .. }));
@@ -17568,8 +17716,9 @@ esac"#;
     /// state (item 1 queued, the rest held).
     fn split_chain(n: usize) -> (Run, Vec<Run>) {
         let bp = Blueprint::builtin();
+        // Split as approving does, even a plan of one item (approving
+        // that builds it as one run).
         let mut idea = planned_idea(&bp, n);
-        idea.approve(&bp, "2");
         let items = split_idea(&mut idea, &bp, "2", "feat/big", "origin/main").unwrap();
         (idea, items)
     }

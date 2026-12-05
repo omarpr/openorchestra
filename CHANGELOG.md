@@ -15,6 +15,11 @@ Unreleased is empty.
 ### Added
 
 - Task environments: a project can have start and stop scripts beside setup and teardown, in the same editor and under the same approval. Start runs the start script in an Environment tab on the task, with its own port, and the new Environment tool tab shows each environment's state and link with Start, Stop, Redeploy and Show output. Archiving or removing a task stops its environments first; one whose stop fails is listed as left running until a Retry stops it. A dot on the task's row shows the state, and a project's Start with the task switch starts its environment once a new or restored task's setup succeeds. Needs tmux.
+- Antigravity can run a factory and review its work: pick it as the Review agent in New Task, run an Antigravity task as a factory or name `agent: antigravity` in a workflow. Workflow files also accept `muse`, `opencode` and `kimi`, which the factory will run in a later release.
+
+### Changed
+
+- A factory plan that would split an idea into several pull requests now says so on its card, with the plan's reason, and offers **Build as one PR** beside **Split into N PRs**. The sidebar row and the task bar show Review for a plan instead of approving it from there. A plan of one item is built as one pull request, never split. Split ideas read "split into N PRs, one at a time" and their waiting items read "waits for K".
 
 ### Fixed
 

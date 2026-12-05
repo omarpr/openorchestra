@@ -809,3 +809,42 @@ fn codex_unattended_can_commit_in_a_linked_worktree() {
         "commondir changed"
     );
 }
+
+#[test]
+fn stage_openers_per_agent() {
+    use agent_runtime::{stage_opener, AgentKind, Opener};
+    let args = |flag: &str| Some(Opener::Args(vec![flag.to_string(), "Do X.".to_string()]));
+    for kind in [AgentKind::ClaudeCode, AgentKind::Codex, AgentKind::Pi] {
+        assert_eq!(stage_opener(&kind, "Do X."), args("--"), "{kind}");
+    }
+    // `agy` refuses a positional prompt; `-i` keeps the session open.
+    assert_eq!(stage_opener(&AgentKind::Antigravity, "Do X."), args("-i"));
+    for kind in [
+        AgentKind::Muse,
+        AgentKind::OpenCode,
+        AgentKind::Kimi,
+        AgentKind::Grok,
+        AgentKind::Other("aider".into()),
+    ] {
+        assert_eq!(stage_opener(&kind, "Do X."), None, "{kind}");
+    }
+}
+
+#[test]
+fn only_antigravity_is_trusted_per_launch() {
+    use agent_runtime::{unattended_trust_args, AgentKind};
+    use std::path::Path;
+    assert_eq!(
+        unattended_trust_args(&AgentKind::Antigravity, Path::new("/wt/app/t")),
+        ["--settings", r#"{"trustedWorkspaces":["/wt/app/t"]}"#]
+    );
+    // A path's quotes and backslashes are escaped, so it stays one string.
+    let odd = Path::new(r#"/wt/say "hi"\there"#);
+    let args = unattended_trust_args(&AgentKind::Antigravity, odd);
+    assert_eq!(args[1], r#"{"trustedWorkspaces":["/wt/say \"hi\"\\there"]}"#);
+    let parsed: serde_json::Value = serde_json::from_str(&args[1]).unwrap();
+    assert_eq!(parsed["trustedWorkspaces"][0], odd.to_string_lossy().as_ref());
+    for kind in [AgentKind::ClaudeCode, AgentKind::Codex, AgentKind::Pi, AgentKind::Muse] {
+        assert!(unattended_trust_args(&kind, Path::new("/wt")).is_empty(), "{kind}");
+    }
+}

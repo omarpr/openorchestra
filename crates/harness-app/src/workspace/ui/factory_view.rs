@@ -3676,8 +3676,8 @@ mod tests {
 
     #[test]
     fn an_ideas_pill_says_it_is_split_or_built() {
-        assert_eq!(header_pill(&in_state(RunState::Split { items: 3 }), 0), "split into 3 items");
-        assert_eq!(header_pill(&in_state(RunState::Completed), 3), "built in 3 items");
+        assert_eq!(header_pill(&in_state(RunState::Split { items: 3 }), 0), "split into 3 PRs, one at a time");
+        assert_eq!(header_pill(&in_state(RunState::Completed), 3), "built in 3 PRs");
         // A run with no items, and a stopped idea, keep the state's words.
         assert_eq!(header_pill(&in_state(RunState::Completed), 0), "Done · triage");
         let mut stopped = in_state(running("plan"));

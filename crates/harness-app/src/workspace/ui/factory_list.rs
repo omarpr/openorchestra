@@ -10,7 +10,7 @@ use super::factory_view::{FactoryView, RETRY_TIP, RunPane, RunPaneKey, fv_button
 use crate::workspace::factory::triage_answer;
 use crate::workspace::factory_board::{
     BoardEntry, CurrentTone, Group, ListRow, RowAction, StageMark, chip_marks, display_stamp,
-    elapsed_text, group_header, group_of, grouped, idea_line, item_line, local_offset_secs,
+    elapsed_text, group_header, group_of, grouped, idea_line, item_line, local_offset_secs, why_several,
     idea_items, morning_summary, pr_number, pr_url, progress_label, queue_places, queued_text, risk_high_range,
     workflow_display_name,
     held_retry_offered, row_group, row_line, summary_line, summary_parts, summary_runs, with_verify_words,
@@ -565,7 +565,11 @@ impl HarnessWorkspace {
             }
             None => match triage_answer(&e.run).filter(|_| completed && !idea) {
                 Some(answer) => line.tooltip(tip(answer)),
-                None => line.tooltip(tip(text.clone())),
+                // A split idea's line also says why it is several PRs.
+                None => match why_several(bp, &e.run).filter(|_| idea) {
+                    Some(why) => line.tooltip(tip(format!("{text}\n{why}"))),
+                    None => line.tooltip(tip(text.clone())),
+                },
             },
         }
         .child(warned_text(text, hx));

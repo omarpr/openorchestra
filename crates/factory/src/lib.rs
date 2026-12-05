@@ -18,7 +18,7 @@ pub const CHAT_REFERENCE: &str = include_str!("chat_reference.md");
 
 pub use blueprint::{
     Blueprint, BlueprintError, Field, ForemanJob, Permissions, Route, Stage, WorkflowFolder,
-    CONFLICT, END,
+    CONFLICT, END, STAGE_AGENTS,
 };
 pub use layout::{layout, reruns_for, Edge, EdgeKind, Layout, NodePos, Rerun};
 pub use prompt::{launch_line, render_stage_prompt};

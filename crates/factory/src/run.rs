@@ -1203,10 +1203,68 @@ impl Run {
             Some(StageResult::Done { next: Some(n), .. }) => n.clone(),
             _ => return Step::Park,
         };
-        if self.parent.is_none() && self.awaiting_split(bp).is_some() {
+        // A plan of one item is built as one pull request, never split into
+        // a single item. One that does not read still splits, which fails
+        // the stage and tells the planner why.
+        if self.awaits_split_approval(bp)
+            && self.awaiting_plan_items(bp).is_none_or(|i| i.len() > 1)
+        {
             return Step::Split;
         }
         self.route(bp, &next, now)
+    }
+
+    /// Approve an idea's plan without splitting it: the idea goes on to the
+    /// plan's next stage as one run, with the plan as context, and ends in
+    /// one pull request. `Park`, changing nothing, unless an idea awaits
+    /// approval of a split stage.
+    pub fn approve_as_one(&mut self, bp: &Blueprint, now: &str) -> Step {
+        if !self.awaits_split_approval(bp) {
+            return Step::Park;
+        }
+        let next = match self.current().and_then(|a| a.result.as_ref()) {
+            Some(StageResult::Done { next: Some(n), .. }) => n.clone(),
+            _ => return Step::Park,
+        };
+        self.route(bp, &next, now)
+    }
+
+    /// Whether this run is an idea (not an item) waiting for approval of a
+    /// split stage: its plan, which approving splits into item runs.
+    pub fn awaits_split_approval(&self, bp: &Blueprint) -> bool {
+        self.parent.is_none() && self.awaiting_split(bp).is_some()
+    }
+
+    /// The items of the plan an idea waits on ([`Run::awaits_split_approval`]),
+    /// when they read; `None` otherwise.
+    pub fn awaiting_plan_items(&self, bp: &Blueprint) -> Option<Vec<PlanItem>> {
+        if !self.awaits_split_approval(bp) {
+            return None;
+        }
+        match self.current().and_then(|a| a.result.as_ref()) {
+            Some(StageResult::Done { outputs, .. }) => split_items(outputs).ok(),
+            _ => None,
+        }
+    }
+
+    /// Why the plan is several pull requests and not one: the trimmed
+    /// `split_reason` output of the latest Done attempt of a split stage,
+    /// when it is given and not blank. A workflow that does not ask for it,
+    /// or a run saved before it existed, has none.
+    pub fn split_reason(&self, bp: &Blueprint) -> Option<String> {
+        self.attempts
+            .iter()
+            .rev()
+            .filter(|a| bp.stage(&a.stage).is_some_and(|s| s.split.is_some()))
+            .find_map(|a| match &a.result {
+                Some(StageResult::Done { outputs, .. }) => Some(outputs),
+                _ => None,
+            })?
+            .get("split_reason")
+            .filter(|v| !v.is_null())
+            .map(value_text)
+            .map(|v| v.trim().to_string())
+            .filter(|v| !v.is_empty())
     }
 
     /// The stage awaiting approval and its split target, when it splits.
@@ -3563,6 +3621,112 @@ mod tests {
         let before = idea.clone();
         assert!(idea.split(&bp, now, &ids).is_err());
         assert_eq!(idea, before);
+    }
+
+    #[test]
+    fn build_as_one_routes_the_idea_on_with_the_plan_and_no_items() {
+        let (bp, mut idea) = planned(3);
+        assert!(idea.awaits_split_approval(&bp));
+        assert_eq!(idea.awaiting_plan_items(&bp).map(|i| i.len()), Some(3));
+        assert_eq!(
+            idea.approve_as_one(&bp, T),
+            Step::Start {
+                stage: "build".into(),
+                attempt: 1
+            }
+        );
+        assert_eq!(
+            idea.state,
+            RunState::Running {
+                stage: "build".into()
+            }
+        );
+        assert!(!idea.awaits_split_approval(&bp));
+        assert_eq!(idea.parent, None);
+        assert_eq!(idea.item, None);
+        // The one build gets the whole plan as context, and no item.
+        let build = idea.current().unwrap();
+        assert!(build.inputs["plan"].contains("Part 1"), "{:?}", build.inputs);
+        assert!(build.inputs["plan"].contains("Part 3"), "{:?}", build.inputs);
+        assert!(!build.inputs.contains_key("item"));
+        // It is never split after that.
+        let before = idea.clone();
+        assert!(idea.split(&bp, T, &ids).is_err());
+        assert_eq!(idea, before);
+    }
+
+    #[test]
+    fn build_as_one_parks_unless_an_idea_awaits_its_plan() {
+        // Before the plan: a spec awaiting approval does not split.
+        let bp = split_bp();
+        let approvals = BTreeMap::from([("spec".to_string(), true)]);
+        let (mut run, _) = Run::start("r1", "t1", "Big idea", &bp, approvals, T);
+        run.apply_result(&bp, done("", &[("spec_path", "docs/s.md")]), T);
+        assert_eq!(run.state, RunState::AwaitingApproval { stage: "spec".into() });
+        let before = run.clone();
+        assert_eq!(run.approve_as_one(&bp, T), Step::Park);
+        assert_eq!(run, before);
+        // A running idea.
+        let (mut running, _) = Run::start("r1", "t1", "Big idea", &bp, BTreeMap::new(), T);
+        let before = running.clone();
+        assert_eq!(running.approve_as_one(&bp, T), Step::Park);
+        assert_eq!(running, before);
+        // An item, even one waiting on a split stage.
+        let (_, mut item) = planned(2);
+        item.parent = Some("idea".into());
+        item.item = Some(1);
+        let before = item.clone();
+        assert!(!item.awaits_split_approval(&bp));
+        assert_eq!(item.approve_as_one(&bp, T), Step::Park);
+        assert_eq!(item, before);
+        // A split idea.
+        let (_, mut split, _) = split_into(2);
+        let before = split.clone();
+        assert_eq!(split.approve_as_one(&bp, T), Step::Park);
+        assert_eq!(split, before);
+    }
+
+    #[test]
+    fn approving_a_one_item_plan_builds_it_as_one_run() {
+        let (bp, mut idea) = planned(1);
+        assert_eq!(
+            idea.approve(&bp, T),
+            Step::Start {
+                stage: "build".into(),
+                attempt: 1
+            }
+        );
+        assert_eq!(idea.parent, None);
+        assert!(!idea.current().unwrap().inputs.contains_key("item"));
+        // Several items still split.
+        let (bp, mut idea) = planned(2);
+        assert_eq!(idea.approve(&bp, T), Step::Split);
+    }
+
+    #[test]
+    fn split_reason_is_the_plans_and_blank_means_none() {
+        let bp = split_bp();
+        let plan = |reason: Option<&str>| {
+            let (mut run, _) = Run::start("r1", "t1", "Big idea", &bp, BTreeMap::new(), T);
+            run.apply_result(&bp, done("", &[("spec_path", "docs/s.md")]), T);
+            let items = plan_items(2);
+            let mut outputs = vec![("items", items.as_str())];
+            outputs.extend(reason.map(|r| ("split_reason", r)));
+            run.apply_result(&bp, done("", &outputs), T);
+            run
+        };
+        let run = plan(Some("  The launch lands first.  "));
+        assert_eq!(run.split_reason(&bp).as_deref(), Some("The launch lands first."));
+        assert_eq!(plan(Some("   ")).split_reason(&bp), None);
+        assert_eq!(plan(None).split_reason(&bp), None);
+        // It stays the idea's once split.
+        let mut idea = run;
+        idea.split(&bp, T, &ids).unwrap();
+        assert_eq!(idea.split_reason(&bp).as_deref(), Some("The launch lands first."));
+        // A run that never planned has none.
+        let builtin = Blueprint::builtin();
+        let (other, _) = Run::start("r2", "t1", "x", &builtin, BTreeMap::new(), T);
+        assert_eq!(other.split_reason(&builtin), None);
     }
 
     /// An idea awaiting approval of a plan whose `items` output is `items`,
