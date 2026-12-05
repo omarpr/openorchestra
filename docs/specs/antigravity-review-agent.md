@@ -434,6 +434,27 @@ private tmux socket):
   then Enter after a pause was submitted (Enter sent at once added a new
   line instead). Kimi is not logged in on this Mac ("LLM not set"), so a
   full turn was not seen. `--system-prompt` is an unknown option.
+- **Kimi 2.9.0** (auto-updated before PR 4; probed with `KIMI_CODE_HOME`
+  pointed at scratch folders, so the owner's store was not touched).
+  - The question is now titled "Trust this project?", with a "Trust and
+    continue" / "Exit" menu. The screen check holds off on either title and
+    on "Trust and continue".
+  - Trust is keyed by the project root, which for a **linked worktree is
+    its main checkout**. A trust file for the worktree's own path does not
+    stop the question there (it does in a plain folder). So for a factory
+    worktree the pre-trust file trusts nothing on 2.9.0.
+  - `KIMI_CODE_TRUST_WORKSPACE=1` in the env trusts the project for that
+    launch and writes nothing. Unattended Kimi stages set it (PR 4), the
+    same per-launch posture as agy's `--settings`. The pre-trust file, its
+    ledger entry and the sweep stay for a Kimi that keys the folder itself.
+  - The file name is Kimi's `encodeWorkDirKey`: the folder name in lower
+    case, each run of characters other than `a-z0-9._-` made one `-`,
+    dashes trimmed, at most 40 characters (`workspace` if nothing is left);
+    then the first 12 hex of sha256 of the path. Kimi wrote
+    `wd_n-repo.v2-x_b95b0d970bcd` for a folder named `Ünï @+Repo.V2 x`.
+  - A line typed with `send-keys -l`, then Enter after a pause, was
+    submitted. `--system-prompt` is still unknown. Kimi is still not logged
+    in on this Mac, so a full stage turn was not seen.
 - Probe side effects: Kimi's project and trust entries for the scratch
   folders were removed, but the Kimi probes looked like its first run on
   this Mac (`config.toml`, `device_id`, `tui.toml` and `sessions/` were
