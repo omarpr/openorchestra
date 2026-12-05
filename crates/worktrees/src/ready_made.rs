@@ -3,8 +3,10 @@
 //!
 //! Each pair is two real shell files under `ready_made/`, so `bash -n` and
 //! `shellcheck` can check them. Writing one replaces the project's start and
-//! stop scripts and lists exactly them in its hooks file, which changes the
-//! approval print, so the next Start asks again.
+//! stop scripts and lists exactly them in its hooks file. Approval follows
+//! content: when that changes the scripts or lists, the approval print
+//! changes and the next Start asks again; writing the identical pair over
+//! an approved copy keeps its approval.
 
 use std::fs;
 use std::path::Path;
@@ -297,6 +299,23 @@ mod tests {
             HooksConfig::load_trusted(&repo, &data, "p"),
             Err(HooksError::Untrusted { .. })
         ));
+    }
+
+    #[test]
+    fn writing_the_identical_pair_again_keeps_its_approval() {
+        let (_tmp, repo, data) = dirs();
+        write_script_pair(&data, "p", &SBX).unwrap();
+        let Err(HooksError::Untrusted { key, print, .. }) =
+            HooksConfig::load_trusted(&repo, &data, "p")
+        else {
+            panic!("the new pair is not approved yet");
+        };
+        HookTrust::approve(&data, &key, &print).unwrap();
+        write_script_pair(&data, "p", &SBX).unwrap();
+        assert!(
+            HooksConfig::load_trusted(&repo, &data, "p").is_ok(),
+            "same bytes, same lists: no new prompt"
+        );
     }
 
     #[test]

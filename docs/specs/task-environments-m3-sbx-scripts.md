@@ -70,9 +70,11 @@ Writing the pair:
 - Reopens the editor on the Start phase so the user sees the new script, with
   the note "sbx scripts written. Set RUN_CMD and APP_PORT at the top of
   start.sh".
-- Changes the approval fingerprint, so the next Start asks for approval
-  again. That is wanted: the user approves the scripts that send code off the
-  Mac.
+- Changes the approval fingerprint whenever the scripts or the start and
+  stop lists change, so the next Start asks for approval again. That is
+  wanted: the user approves the scripts that send code off the Mac.
+  Approval follows content: writing the identical pair over an approved
+  copy of it changes nothing, and keeps the approval.
 - Does not touch open environment records. A running environment keeps
   running, and its Stop still runs the copy taken at its Start.
 
@@ -730,14 +732,16 @@ Editor:
 - [ ] With unsaved edits open in the editor, nothing is written and the note
       says so.
 - [ ] The chip is absent on Setup and Teardown, and on legacy projects.
-- [ ] After writing, the next Start asks for approval again.
+- [ ] After writing over other scripts, the next Start asks for approval
+      again; writing the identical pair over an approved copy does not.
 
 Tests and repo rules:
 
 - [ ] Unit tests in `crates/worktrees` for `ready_made`: the untouched rule
       (missing, template, edited, extra listed script), `write_script_pair`
       (fresh, replace with `.prev`, TOML lists exact, mode 755, nothing
-      written outside `data_dir`), approval asked again after writing, and
+      written outside `data_dir`), approval asked again after writing over
+      other scripts and kept when the identical pair is written again, and
       each script's line 2 starting with `# Sends`.
 - [ ] Unix-only script tests with stub `sbx` (and `ssh`/`rsync` where needed)
       on a temp `PATH`: stop with `rm` then not found reports `gone=1`, exit 0;
