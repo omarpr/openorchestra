@@ -1346,6 +1346,9 @@ pub struct HarnessWorkspace {
     /// A ready-made start and stop pair about to replace the user's own
     /// scripts, waiting on its confirm dialog.
     confirm_script_pair: Option<ScriptPairConfirm>,
+    /// A ready-made pair's files are being checked or written, off the UI
+    /// thread: another choice waits until they are.
+    script_pair_busy: bool,
     /// Software factory runs and their blueprint (`factory.rs`).
     factory: factory::FactoryState,
     /// The Linear sign-in and New Task's ticket picker.

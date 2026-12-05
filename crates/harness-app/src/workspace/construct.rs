@@ -389,6 +389,7 @@ impl HarnessWorkspace {
             ready_menu_press: None,
             ready_confirm: None,
             confirm_script_pair: None,
+            script_pair_busy: false,
             factory,
             linear: Default::default(),
             github: Default::default(),

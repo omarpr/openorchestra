@@ -155,7 +155,8 @@ impl HarnessWorkspace {
     /// The bar's **Use sbx scripts**: write `pair` as `repo`'s start and stop
     /// scripts. It asks first when that replaces scripts the user edited
     /// (or drops other listed ones), and writes nothing while the editor
-    /// holds unsaved edits to either.
+    /// holds unsaved edits to either. The files are read and written off the
+    /// UI thread, one choice at a time.
     pub(crate) fn use_script_pair(
         &mut self,
         repo: &str,
@@ -163,30 +164,51 @@ impl HarnessWorkspace {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        if self.note_unsaved_pair_script(repo, cx) {
+        if self.script_pair_busy || self.note_unsaved_pair_script(repo, cx) {
             return;
         }
-        match worktrees::pair_needs_confirm(&self.data_dir, repo, pair) {
-            Ok(true) => {
-                let drops_listed =
-                    worktrees::pair_drops_listed_scripts(&self.data_dir, repo).unwrap_or(false);
-                self.confirm_script_pair = Some(super::super::ScriptPairConfirm {
-                    repo: repo.to_string(),
-                    pair,
-                    drops_listed,
-                });
-                cx.notify();
-            }
-            Ok(false) => self.write_script_pair(repo, pair, window, cx),
-            Err(e) => {
-                self.set_error_note(format!("{} scripts: {e}", pair.label));
-                cx.notify();
-            }
-        }
+        self.script_pair_busy = true;
+        let data_dir = self.data_dir.clone();
+        let repo = repo.to_string();
+        cx.spawn_in(window, async move |this, cx| {
+            let checked = cx
+                .background_spawn({
+                    let repo = repo.clone();
+                    async move {
+                        if !worktrees::pair_needs_confirm(&data_dir, &repo, pair)? {
+                            return Ok(None);
+                        }
+                        let drops = worktrees::pair_drops_listed_scripts(&data_dir, &repo)
+                            .unwrap_or(false);
+                        Ok::<_, worktrees::HooksError>(Some(drops))
+                    }
+                })
+                .await;
+            this.update_in(cx, |ws, window, cx| {
+                ws.script_pair_busy = false;
+                match checked {
+                    Ok(Some(drops_listed)) => {
+                        ws.confirm_script_pair = Some(super::super::ScriptPairConfirm {
+                            repo,
+                            pair,
+                            drops_listed,
+                        });
+                        cx.notify();
+                    }
+                    Ok(None) => ws.write_script_pair(&repo, pair, window, cx),
+                    Err(e) => {
+                        ws.set_error_note(format!("{} scripts: {e}", pair.label));
+                        cx.notify();
+                    }
+                }
+            })
+            .ok();
+        })
+        .detach();
     }
 
-    /// Write `pair` (after its confirm, if it needed one) and show the new
-    /// start script.
+    /// Write `pair` (after its confirm, if it needed one) off the UI thread,
+    /// then show the new start script.
     pub(crate) fn write_script_pair(
         &mut self,
         repo: &str,
@@ -194,20 +216,36 @@ impl HarnessWorkspace {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        if self.note_unsaved_pair_script(repo, cx) {
+        if self.script_pair_busy || self.note_unsaved_pair_script(repo, cx) {
             return;
         }
-        match worktrees::write_script_pair(&self.data_dir, repo, pair) {
-            Ok(()) => {
-                self.open_project_hooks(repo, HookScriptPhase::Start, window, cx);
-                self.set_note(format!(
-                    "{} scripts written. Set RUN_CMD and APP_PORT at the top of start.sh",
-                    pair.label
-                ));
-            }
-            Err(e) => self.set_error_note(format!("{} scripts: {e}", pair.label)),
-        }
-        cx.notify();
+        self.script_pair_busy = true;
+        let data_dir = self.data_dir.clone();
+        let repo = repo.to_string();
+        cx.spawn_in(window, async move |this, cx| {
+            let written = cx
+                .background_spawn({
+                    let repo = repo.clone();
+                    async move { worktrees::write_script_pair(&data_dir, &repo, pair) }
+                })
+                .await;
+            this.update_in(cx, |ws, window, cx| {
+                ws.script_pair_busy = false;
+                match written {
+                    Ok(()) => {
+                        ws.open_project_hooks(&repo, HookScriptPhase::Start, window, cx);
+                        ws.set_note(format!(
+                            "{} scripts written. Set RUN_CMD and APP_PORT at the top of start.sh",
+                            pair.label
+                        ));
+                    }
+                    Err(e) => ws.set_error_note(format!("{} scripts: {e}", pair.label)),
+                }
+                cx.notify();
+            })
+            .ok();
+        })
+        .detach();
     }
 
     /// Whether the open editor holds unsaved edits to `repo`'s start or stop
