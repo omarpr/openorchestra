@@ -69,7 +69,8 @@ SYNC_ALSO=''
 # CF_API_TOKEN=api.cloudflare.com. NAME's value comes from this script's
 # environment, else from a NAME=value line in the worktree's .env. Without a
 # Header the proxy sends "Authorization: Bearer <value>". host is an exact DNS
-# name. A NAME also defined in a file that is sent is refused.
+# name. A NAME also defined in a SYNC_ALSO file, or in a .env that git does
+# not ignore, is refused.
 SBX_SECRETS=''
 # ---- End of settings --------------------------------------------------------
 
@@ -754,9 +755,10 @@ changed() {
 		-o -newer "$STAMP" -print 2>/dev/null | head -n 1)" ]
 }
 # Sends the worktree, then deletes in the sandbox the files that left the
-# list since the last sync; make_excludes first.
+# list since the last sync; make_excludes first. --force lets a file replace
+# a folder of the same name (it removes a folder only then).
 rsync_now() {
-	rsync -a --exclude-from="$EXCLUDES" -e "ssh -F $CTL_DIR/config" \
+	rsync -a --force --exclude-from="$EXCLUDES" -e "ssh -F $CTL_DIR/config" \
 		"$WT/" "$HOST_ALIAS:$REMOTE_DIR/" || return 1
 	if [ -f "$MANIFEST" ]; then
 		LC_ALL=C comm -23 "$MANIFEST" "$MANIFEST.next" >"$CTL_DIR/deleted"
