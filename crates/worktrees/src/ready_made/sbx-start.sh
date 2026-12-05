@@ -840,18 +840,21 @@ make_lists() {
 	done
 	{
 		cat "$listed"
-		for also in ${ALSO[@]+"${ALSO[@]}"}; do
-			if [ -d "$WT/$also" ]; then
-				(cd "$WT" && find "$also" -type f -print0)
-			elif [ -e "$WT/$also" ]; then
-				printf '%s\0' "$also"
-			fi
-		done
+		for also in ${ALSO[@]+"${ALSO[@]}"}; do printf '%s\0' "$also"; done
 	} | while IFS= read -r -d '' p; do
-		case "$p" in .git/* | .harness/*) continue ;; esac
-		# Tracked files deleted from the worktree are still listed.
-		if [ -e "$WT/$p" ] || [ -L "$WT/$p" ]; then printf '%s\n' "$p"; fi
+		p=${p%/}
+		case "$p" in .git | .git/* | .harness | .harness/*) continue ;; esac
+		if [ -d "$WT/$p" ] && [ ! -L "$WT/$p" ]; then
+			# A folder git lists whole (a submodule, a repo inside this
+			# one) or a SYNC_ALSO folder: rsync is given its files.
+			(cd "$WT" && find "$p" \( -type f -o -type l \) -print)
+		elif [ -e "$WT/$p" ] || [ -L "$WT/$p" ]; then
+			# Tracked files deleted from the worktree are still listed.
+			printf '%s\n' "$p"
+		fi
 	done | LC_ALL=C sort -u >"$MANIFEST.next" || return 1
+	# rsync reads a line starting with # or ; as a comment: ./ keeps it a path.
+	sed 's|^|./|' "$MANIFEST.next" >"$CTL_DIR/files" || return 1
 	# Ignored files and folders are left out of the change check, so a log
 	# written every second starts no sync; not one that is or holds a
 	# SYNC_ALSO path.
@@ -878,7 +881,7 @@ changed() {
 # a folder of the same name (it removes a folder only then). A file deleted
 # after the list was made fails this sync; the next one lists afresh.
 rsync_now() {
-	rsync -a --force --files-from="$MANIFEST.next" -e "ssh -F $CTL_DIR/config" \
+	rsync -a --force --files-from="$CTL_DIR/files" -e "ssh -F $CTL_DIR/config" \
 		"$WT/" "$HOST_ALIAS:$REMOTE_DIR/" || return 1
 	if [ -f "$MANIFEST" ]; then
 		LC_ALL=C comm -23 "$MANIFEST" "$MANIFEST.next" >"$CTL_DIR/deleted"

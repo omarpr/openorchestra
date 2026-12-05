@@ -976,6 +976,33 @@ fn an_ignored_path_with_brackets_stays_and_its_tracked_neighbour_syncs() {
     assert!(!ws("app/[slug]/debug.log").exists(), "the ignored log stays on the Mac");
 }
 
+// rsync's file list must hold every file: a name rsync would read as a
+// comment (# or ;), and the files of a folder git lists whole (a repo
+// inside this one).
+#[test]
+fn comment_like_names_and_a_nested_repo_folder_are_sent() {
+    if real_rsync().is_none() {
+        eprintln!("no rsync here; skipped");
+        return;
+    }
+    let env = env(&[]);
+    fs::write(env.wt.join("#notes.md"), "n\n").unwrap();
+    fs::write(env.wt.join(";semi.txt"), "s\n").unwrap();
+    fs::create_dir_all(env.wt.join("vendored/lib")).unwrap();
+    git(&env.wt.join("vendored"), &["init", "-q"]);
+    fs::write(env.wt.join("vendored/lib/code.js"), "c\n").unwrap();
+    let mut child = env.spawn_start(&[]);
+    running(&env, &mut child);
+    end(&env, &mut child);
+    let ws = |p: &str| env.remote(&format!("workspace/{p}"));
+    assert!(ws("#notes.md").is_file(), "{}", env.output());
+    assert!(ws(";semi.txt").is_file());
+    assert!(ws("vendored/lib/code.js").is_file());
+    let sent = fs::read_to_string(env.state.join("sbx-sent")).unwrap();
+    assert!(sent.lines().any(|l| l == "#notes.md"), "{sent}");
+    assert!(sent.lines().any(|l| l == "vendored/lib/code.js"), "{sent}");
+}
+
 // A SYNC_ALSO file inside an ignored folder is sent, and its edits too; the
 // folder's other files are not.
 #[test]
