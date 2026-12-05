@@ -138,6 +138,12 @@ remove_secrets() {
 		[ -n "$sname" ] || continue
 		local scope=("$sname")
 		[ "$MODE" = cloud ] || scope=(--placeholder "$ph")
+		# Out of time: the rest are not started, and stay on record.
+		if [ "$(left)" -le 0 ]; then
+			say "no time left to remove secret $sname ($host). The next Start or Stop tries again." >&2
+			printf '%s %s %s\n' "$sname" "$host" "$ph" >>"$rec.left"
+			continue
+		fi
 		for try in 1 2 3; do
 			if bounded "${SBX[@]}" secret rm --sandbox "$NAME" "${scope[@]}" -f ||
 				grep -qi "not found" "$ERR"; then

@@ -62,6 +62,7 @@ secret)
     n=$(ls "$S" | grep -c '^secret-stdin')
     cat > "$S/secret-stdin.$n"
   fi
+  [ "${args[1]}" = rm ] && [ -f "$S/secret-rm.slow" ] && [[ " $* " = *cf-api-token* ]] && sleep 4
   if [ "${args[1]}" = rm ] && [ -f "$S/secret-rm.fail" ]; then echo "error: secret store down" >&2; exit 1; fi
   exit 0 ;;
 exec)
@@ -556,6 +557,26 @@ fn stop_removes_each_secret_scoped_to_the_sandbox_once_it_is_gone() {
     let rm = calls.find("rm --force sbx_test123").expect("rm");
     assert!(rm < calls.find("secret rm").unwrap(), "{calls}");
     assert!(!env.state.join("sbx-secrets").exists(), "record goes once all are removed");
+}
+
+// One removal used up the budget: the next is not started, stays on
+// record, and gone=1 is still reported.
+#[test]
+fn stop_out_of_time_keeps_the_secrets_it_did_not_start_on() {
+    let env = env(&[]);
+    stop_with_secrets(&env);
+    env.set("secret-rm.slow", "");
+    let (code, out) = env.run(&env.stop, &[("OO_SBX_STOP_BUDGET", "3")]);
+    assert_eq!(code, 0, "{out}");
+    assert!(env.report().ends_with("gone=1\n"), "{}", env.report());
+    let calls = env.stub_file("calls");
+    assert_eq!(calls.matches("secret rm").count(), 1, "{calls}");
+    assert!(calls.contains("secret rm --sandbox oo-t-web oo-t-web-cf-api-token -f"), "{calls}");
+    assert!(out.contains("no time left to remove secret oo-t-web-gh-token"), "{out}");
+    assert_eq!(
+        fs::read_to_string(env.state.join("sbx-secrets")).unwrap(),
+        "oo-t-web-gh-token api.github.com sbx-oo-bb\n"
+    );
 }
 
 #[test]
