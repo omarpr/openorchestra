@@ -70,6 +70,17 @@ impl EnvFiles {
     fn stop_backup(&self) -> PathBuf {
         self.dir.join("stop.prev")
     }
+
+    /// The last launch's report while a launch's result is not known.
+    fn report_backup(&self) -> PathBuf {
+        self.dir.join("report.prev")
+    }
+
+    /// The last launch's number (empty: none) while a launch's result is
+    /// not known; present only once all of its backups are.
+    fn launch_backup(&self) -> PathBuf {
+        self.dir.join("launch.prev")
+    }
     /// Copies of the start scripts the runner runs.
     pub fn start_parts(&self) -> PathBuf {
         self.dir.join("start.d")
@@ -136,18 +147,32 @@ impl EnvFiles {
     /// [`Self::prepare_launch`]. Until this returns `Ok`, the last launch's
     /// stop copy and report are what is there: on an error both are put
     /// back, so a Start that fails leaves the old backend its own cleanup.
-    /// Once committed, the older launches' stop parts go.
+    ///
+    /// The last launch's copy, report and launch number are kept aside
+    /// until the launch's result is known: [`Self::undo_launch`] puts them
+    /// back when its runner never ran, [`Self::finish_launch`] lets them go
+    /// (with the older launches' stop parts) when it ran or may have.
     pub fn commit_launch(&self, tab_id: u64, staged: bool) -> io::Result<()> {
+        // Leftovers of a launch whose result was never known (the app
+        // quit): its commit is the one there now, so they are stale.
+        self.discard_backups()?;
         let report = fs::read(self.report()).ok();
         let stop = self.stop_script();
-        let backup = self.stop_backup();
-        remove_file(&backup)?;
         // A copy, not a move: `stop.sh` is never missing while the last
         // launch is still the one on record.
-        let had_copy = stop.exists();
-        if had_copy {
-            fs::copy(&stop, &backup)?;
+        if stop.exists() {
+            fs::copy(&stop, self.stop_backup())?;
         }
+        if let Some(bytes) = &report {
+            crate::write_atomic(&self.report_backup(), bytes)?;
+        }
+        let last = match fs::read_to_string(self.launch()) {
+            Ok(text) => text,
+            Err(e) if e.kind() == io::ErrorKind::NotFound => String::new(),
+            Err(e) => return Err(e),
+        };
+        // Written last: its presence says the backups are complete.
+        crate::write_atomic(&self.launch_backup(), last.as_bytes())?;
         let committed = (|| {
             if staged {
                 fs::rename(self.stop_staged(), &stop)?;
@@ -157,26 +182,48 @@ impl EnvFiles {
             self.prepare_launch(tab_id)
         })();
         if let Err(e) = committed {
-            // Put the last launch's copy and report back.
-            if had_copy {
-                let _ = fs::rename(&backup, &stop);
-            } else {
-                let _ = remove_file(&stop);
-            }
-            match &report {
-                Some(bytes) => {
-                    let _ = crate::write_atomic(&self.report(), bytes);
-                }
-                None => {
-                    let _ = remove_file(&self.report());
-                }
-            }
+            let _ = self.undo_launch(tab_id);
             let _ = remove_file(&self.stop_staged());
-            let _ = remove_dir(&self.stop_parts(tab_id));
             return Err(e);
         }
-        // Committed: what is left is tidying, which never undoes it.
-        let _ = remove_file(&backup);
+        Ok(())
+    }
+
+    /// The launch of Start tab `tab_id` was committed but its runner never
+    /// ran: put the last launch's stop copy, report and number back, so its
+    /// backend keeps its own cleanup. Nothing happens when no committed
+    /// launch is waiting for its result.
+    pub fn undo_launch(&self, tab_id: u64) -> io::Result<()> {
+        let last = match fs::read_to_string(self.launch_backup()) {
+            Ok(text) => text,
+            Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(()),
+            Err(e) => return Err(e),
+        };
+        let stop = self.stop_script();
+        if self.stop_backup().exists() {
+            fs::rename(self.stop_backup(), &stop)?;
+        } else {
+            remove_file(&stop)?;
+        }
+        if self.report_backup().exists() {
+            fs::rename(self.report_backup(), self.report())?;
+        } else {
+            remove_file(&self.report())?;
+        }
+        if last.trim().is_empty() {
+            remove_file(&self.launch())?;
+        } else {
+            crate::write_atomic(&self.launch(), last.as_bytes())?;
+        }
+        remove_dir(&self.stop_parts(tab_id))?;
+        remove_file(&self.launch_backup())
+    }
+
+    /// The launch of Start tab `tab_id` ran (or may have): the last
+    /// launch's kept files and the older launches' stop parts go. Tidying
+    /// only: it never undoes the launch.
+    pub fn finish_launch(&self, tab_id: u64) {
+        let _ = self.discard_backups();
         let keep = format!("stop.d.{tab_id}");
         if let Ok(entries) = fs::read_dir(&self.dir) {
             for entry in entries.flatten() {
@@ -186,7 +233,13 @@ impl EnvFiles {
                 }
             }
         }
-        Ok(())
+    }
+
+    /// Drop what [`Self::commit_launch`] kept aside, the marker first.
+    fn discard_backups(&self) -> io::Result<()> {
+        remove_file(&self.launch_backup())?;
+        remove_file(&self.stop_backup())?;
+        remove_file(&self.report_backup())
     }
 
     /// Delete the folder (the record closed after its task went). Only a
@@ -487,6 +540,7 @@ mod tests {
         let two = [script("a.sh", b"x"), script("b.sh", b"y")];
         assert!(stage_stop_script(&two, &files, 9).unwrap());
         files.commit_launch(9, true).unwrap();
+        files.finish_launch(9);
         assert!(files.is_launch(9));
         assert!(files.stop_parts(9).is_dir());
         assert!(fs::read_to_string(files.stop_script()).unwrap().contains("stop.d.9"));
@@ -494,7 +548,40 @@ mod tests {
         assert!(!stage_stop_script(&[], &files, 11).unwrap());
         files.commit_launch(11, false).unwrap();
         assert!(!files.stop_script().exists());
+        assert!(files.stop_parts(9).exists(), "kept until launch 11's result is known");
+        files.finish_launch(11);
         assert!(!files.stop_parts(9).exists());
+    }
+
+    #[test]
+    fn a_committed_launch_that_never_ran_puts_the_last_one_back() {
+        let tmp = tempfile::tempdir().unwrap();
+        let files = EnvFiles::new(tmp.path(), "e");
+        // Launch 3 ran with two stop scripts and reported its VM.
+        let two = [script("a.sh", b"x"), script("b.sh", b"y")];
+        assert!(stage_stop_script(&two, &files, 3).unwrap());
+        files.commit_launch(3, true).unwrap();
+        files.finish_launch(3);
+        fs::write(files.report(), "id=vm-1\nurl=https://a\n").unwrap();
+        let copy = fs::read(files.stop_script()).unwrap();
+        // Launch 7 has no stop script; it commits, then tmux never ran it.
+        assert!(!stage_stop_script(&[], &files, 7).unwrap());
+        files.commit_launch(7, false).unwrap();
+        assert!(files.is_launch(7) && !files.stop_script().exists());
+        files.undo_launch(7).unwrap();
+        assert_eq!(fs::read(files.stop_script()).unwrap(), copy, "launch 3's copy is back");
+        assert!(files.stop_parts(3).is_dir(), "with the parts it runs");
+        assert_eq!(files.read_report(), "id=vm-1\nurl=https://a\n");
+        assert!(files.is_launch(3) && !files.is_launch(7));
+        // Undone once, a second undo changes nothing.
+        files.undo_launch(7).unwrap();
+        assert!(files.is_launch(3));
+        // A first launch that never ran leaves no launch number behind.
+        let fresh = EnvFiles::new(tmp.path(), "f");
+        assert!(stage_stop_script(&[script("stop.sh", b"S")], &fresh, 2).unwrap());
+        fresh.commit_launch(2, true).unwrap();
+        fresh.undo_launch(2).unwrap();
+        assert!(!fresh.stop_script().exists() && !fresh.launch().exists());
     }
 
     #[test]

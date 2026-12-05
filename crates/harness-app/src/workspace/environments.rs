@@ -666,6 +666,7 @@ fn launch(job: LaunchJob) -> Launched {
     let argv: Vec<&str> = argv.iter().map(String::as_str).collect();
     let out = crate::tmux::run_bounded(&argv, Duration::from_secs(5));
     if out.as_ref().is_some_and(|o| o.status.success()) {
+        files.finish_launch(job.tab_id);
         return Launched::Started { busy };
     }
     let error = match &out {
@@ -678,8 +679,14 @@ fn launch(job: LaunchJob) -> Launched {
     let alive = crate::tmux::session_exists(&job.session);
     let ran = files.read_pid().is_some() || files.read_exit().is_some();
     if out.is_some() && alive == Some(false) && !ran {
+        // Nothing ran: the last launch's stop copy and report come back
+        // with its record, for the backend it may have made.
+        if let Err(e) = files.undo_launch(job.tab_id) {
+            return Launched::NotRun(format!("{error} (and its last stop copy could not be put back: {e})"));
+        }
         Launched::NotRun(error)
     } else {
+        files.finish_launch(job.tab_id);
         Launched::Uncertain {
             error,
             session_alive: alive != Some(false),
