@@ -926,19 +926,37 @@ rsync_now() {
 	fi
 	mv -f "$MANIFEST.next" "$MANIFEST"
 }
-# Ends the sync running in subshell $1 and waits for it. Its rsync (or ssh)
-# would outlive the subshell and keep writing, so that goes first; the
-# subshell then ends on its own.
+# Whether process $1 still runs (a zombie has exited).
+alive() {
+	local st
+	st=$(ps -o stat= -p "$1" 2>/dev/null) || return 1
+	case "$st" in '' | Z*) return 1 ;; esac
+}
+# Ends the sync running in subshell $1 and waits for it. Its rsync (or ssh),
+# and rsync's own ssh, would outlive the subshell and keep writing, so they
+# go first (TERM, then KILL 5 s on), and nothing returns until each has
+# exited: the next sync never overlaps them.
 end_sync() {
-	local i=0
-	pkill -TERM -P "$1" 2>/dev/null
+	local i=0 kids k
+	kids=$(pgrep -P "$1" 2>/dev/null)
+	for k in $kids; do kids="$kids $(pgrep -P "$k" 2>/dev/null)"; done
+	# shellcheck disable=SC2086 # a list of pids
+	[ -n "$kids" ] && kill -TERM $kids 2>/dev/null
 	while kill -0 "$1" 2>/dev/null && [ $i -lt 50 ]; do
 		sleep 0.1
 		i=$((i + 1))
 	done
-	pkill -KILL -P "$1" 2>/dev/null
+	# shellcheck disable=SC2086
+	[ -n "$kids" ] && kill -KILL $kids 2>/dev/null
 	kill -KILL "$1" 2>/dev/null
 	wait "$1" 2>/dev/null
+	i=0
+	for k in $kids; do
+		while alive "$k" && [ $i -lt 50 ]; do
+			sleep 0.1
+			i=$((i + 1))
+		done
+	done
 }
 # Polls for changes and sends them. Reports stale=1 when a change has waited
 # more than STALE_AFTER seconds, and stale=0 once a sync that started after

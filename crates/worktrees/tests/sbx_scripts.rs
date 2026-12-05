@@ -96,7 +96,14 @@ S="$OO_STUB"
 [ "$1" = --server ] && exec "$OO_REAL_RSYNC" "$@"
 printf '%s\n' "$*" >> "$S/rsync.calls"
 [ -f "$S/rsync.fail" ] && { echo "rsync: connection unexpectedly closed" >&2; exit 12; }
+# An rsync still running from an earlier call: two would write at once.
+for h in $(cat "$S/rsync.hung" 2>/dev/null); do
+  st=$(ps -o stat= -p "$h" 2>/dev/null)
+  [ -n "$st" ] && [ "${st#Z}" = "$st" ] && echo "$h" >> "$S/rsync.overlap"
+done
 [ -f "$S/rsync.hang" ] && { echo $$ >> "$S/rsync.hung"; exec sleep 60; }
+# Once: hang and ignore TERM, so only KILL ends it.
+[ -f "$S/rsync.deaf" ] && { rm -f "$S/rsync.deaf"; echo $$ >> "$S/rsync.hung"; trap '' TERM; exec sleep 63; }
 # The script's own flags, without -e and with host:dest made a local path.
 flags=()
 while [ $# -gt 2 ]; do
@@ -1238,6 +1245,27 @@ fn a_timed_out_sync_ends_its_rsync_before_the_next() {
     assert!(hung, "{}", env.output());
     assert!(ended, "the hung rsync {pid} was ended: {}", env.output());
     assert!(said, "{}", env.output());
+}
+
+// An rsync that ignores TERM is killed, and has exited before the retry
+// starts.
+#[test]
+fn a_timed_out_rsync_that_ignores_term_is_gone_before_the_retry() {
+    let env = env(&[]);
+    let mut child = env.spawn_start(&[("OO_SBX_SYNC_TIMEOUT", "1")]);
+    running(&env, &mut child);
+    let calls_before = env.stub_file("rsync.calls").lines().count();
+    env.set("rsync.deaf", "");
+    std::thread::sleep(Duration::from_millis(1100));
+    fs::write(env.wt.join("app.txt"), "v2\n").unwrap();
+    let hung = wait_for(10, || !env.stub_file("rsync.hung").is_empty());
+    // The hang, then the retry after it.
+    let retried = wait_for(20, || env.stub_file("rsync.calls").lines().count() >= calls_before + 2);
+    end(&env, &mut child);
+    let _ = Command::new("pkill").args(["-KILL", "-f", "sleep 63"]).output();
+    assert!(hung, "{}", env.output());
+    assert!(retried, "{}", env.output());
+    assert_eq!(env.stub_file("rsync.overlap"), "", "a retry ran beside the killed rsync");
 }
 
 #[test]
