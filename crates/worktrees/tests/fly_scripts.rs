@@ -121,6 +121,7 @@ impl Env {
             .env("DESTROY_RETRY_SECS", "0")
             .env("GONE_POLL_SECS", "1")
             .env("GONE_WAIT_SECS", "2")
+            .env("LINK_WAIT_SECS", "0")
             .env_remove("FLY_ORG")
             .stdin(Stdio::null())
             .stdout(Stdio::piped())
@@ -254,6 +255,16 @@ fn stop_whose_destroy_keeps_failing_fails() {
 }
 
 #[test]
+fn stop_tries_no_more_past_its_time_budget() {
+    let e = env();
+    fs::write(e.env_dir.join("app-name"), format!("{NAME}-0a1b2c\n")).unwrap();
+    e.set("destroy", "server");
+    let out = e.command("stop.sh").env("STOP_BUDGET_SECS", "0").output().unwrap();
+    assert_eq!(out.status.code(), Some(1));
+    assert_eq!(e.log().matches("apps destroy").count(), 1, "{}", e.log());
+}
+
+#[test]
 fn stop_with_nothing_created_does_not_call_fly() {
     let e = env();
     let out = e.run("stop.sh");
@@ -335,6 +346,13 @@ fn start_creates_a_missing_app_reports_it_and_deploys_privately() {
     assert!(toml.contains("internal_port = 8080"), "{toml}");
     assert!(toml.contains("auto_stop_machines = \"stop\""), "{toml}");
     assert!(toml.contains("min_machines_running = 0"), "{toml}");
+    // flyctl joins [build] dockerfile to the config's folder even when it is
+    // absolute, and the config lives outside the worktree.
+    assert!(!toml.contains("[build]") && !toml.contains("dockerfile"), "{toml}");
+    assert!(
+        deploy_line.contains(&format!("--dockerfile {}", e.worktree.join("Dockerfile").display())),
+        "{deploy_line}"
+    );
     let proxy = log.lines().find(|l| l.starts_with("proxy ")).expect(&log);
     assert!(proxy.contains(&format!("41999:80 {app}.flycast -a {app}")), "{proxy}");
     assert!(proxy.contains("--watch-stdin"), "{proxy}");
@@ -377,6 +395,7 @@ fn a_failed_create_or_deploy_fails_the_start() {
     assert_eq!(out.status.code(), Some(1));
     assert!(e.report().contains("note=Error: Name has already been taken"), "{}", e.report());
     assert!(!e.report().contains("id="));
+    assert_eq!(e.app_name(), None, "a refused name is forgotten");
 
     let e = env();
     e.set("deploy_fail", "");
@@ -430,6 +449,7 @@ fn an_app_destroyed_elsewhere_ends_the_start_as_gone() {
     assert_eq!(wait_exit(&mut child), Some(0));
     assert!(e.report().contains("gone=1"));
     assert!(e.report().contains("note=the Fly app is gone"));
+    assert_eq!(e.app_name(), None, "the next Start draws a new name");
 }
 
 #[test]
@@ -480,5 +500,60 @@ fn a_proxy_that_ends_is_started_again() {
             .is_some_and(|p| p != first && is_alive(p))
     });
     assert!(e.report().contains("note=reconnecting to Fly"));
+    kill(&mut child);
+}
+
+#[test]
+fn the_deployed_note_waits_for_the_link_to_answer() {
+    use std::io::{Read, Write};
+    use std::net::TcpListener;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::sync::Arc;
+
+    // Stands in for the proxy's port: the first connection gets nothing
+    // back, as a new Machine's first request did on real Fly; later ones get
+    // a page.
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let seen = Arc::new(AtomicUsize::new(0));
+    let counter = seen.clone();
+    std::thread::spawn(move || {
+        for conn in listener.incoming() {
+            let Ok(mut conn) = conn else { break };
+            let n = counter.fetch_add(1, Ordering::SeqCst);
+            let mut buf = [0u8; 1024];
+            let _ = conn.read(&mut buf);
+            if n > 0 {
+                let _ = conn.write_all(b"HTTP/1.0 200 OK\r\nContent-Length: 2\r\n\r\nok");
+            }
+        }
+    });
+
+    let e = env();
+    let mut child = e
+        .command("start.sh")
+        .env("HARNESS_ENV_PORT", port.to_string())
+        .env("LINK_WAIT_SECS", "20")
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn()
+        .unwrap();
+    e.wait_deployed();
+    kill(&mut child);
+    assert!(seen.load(Ordering::SeqCst) >= 2, "the note came before the link answered");
+}
+
+#[test]
+fn a_link_that_never_answers_still_gets_the_deployed_note() {
+    let e = env();
+    let mut child = e
+        .command("start.sh")
+        .env("HARNESS_ENV_PORT", "1")
+        .env("LINK_WAIT_SECS", "1")
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn()
+        .unwrap();
+    e.wait_deployed();
     kill(&mut child);
 }

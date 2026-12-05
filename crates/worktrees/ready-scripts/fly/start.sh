@@ -43,6 +43,8 @@ AUTO_STOP="${AUTO_STOP:-stop}"
 # Loop intervals in seconds.
 STALE_POLL_SECS="${STALE_POLL_SECS:-5}"
 FLY_POLL_SECS="${FLY_POLL_SECS:-30}"
+# How long to wait for the link to answer before saying it is deployed.
+LINK_WAIT_SECS="${LINK_WAIT_SECS:-60}"
 
 set -uo pipefail
 
@@ -138,6 +140,9 @@ elif printf '%s' "$out" | grep -qF "Could not find App \"$APP\""; then
     echo "fly start: creating app $APP in $FLY_ORG"
     if ! out="$(fly apps create "$APP" --org "$FLY_ORG" 2>&1)"; then
         printf '%s\n' "$out" >&2
+        # Forget the name, so the next Start draws a new one.
+        rm -f "$NAME_FILE"
+        echo "fly start: Fly refused $APP; it may refuse some words in a task name" >&2
         fail "$(first_line "$out")"
     fi
 else
@@ -146,13 +151,12 @@ else
 fi
 report "id=$APP"
 
-# 4. The app's config, outside the worktree.
+# 4. The app's config, outside the worktree. No [build] dockerfile: flyctl
+# joins it to the config's folder even when it is absolute, and then ignores
+# --dockerfile. The deploy passes the Dockerfile with --dockerfile instead.
 {
     echo "app = $(toml_str "$APP")"
     [ -n "$FLY_REGION" ] && echo "primary_region = $(toml_str "$FLY_REGION")"
-    echo
-    echo "[build]"
-    echo "  dockerfile = $(toml_str "$DOCKERFILE_PATH")"
     echo
     echo "[http_service]"
     echo "  internal_port = $INTERNAL_PORT"
@@ -197,12 +201,27 @@ start_proxy() {
     exec 3>"$FIFO"
     rm -f "$FIFO"
 }
+# Whether the link answers HTTP (any status). A new Machine or proxy can
+# accept a connection and still send nothing back for a few seconds.
+link_answers() {
+    curl -s -o /dev/null -m 5 "http://127.0.0.1:$HARNESS_ENV_PORT/" 3>&-
+}
 trap 'stop_proxy' EXIT
 trap 'exit 129' HUP
 trap 'exit 130' INT
 trap 'exit 143' TERM
 
 start_proxy
+if [ "$LINK_WAIT_SECS" -gt 0 ] && command -v curl >/dev/null 2>&1; then
+    LINK_DEADLINE=$((SECONDS + LINK_WAIT_SECS))
+    until link_answers; do
+        if [ "$SECONDS" -ge "$LINK_DEADLINE" ]; then
+            echo "fly start: the link did not answer within ${LINK_WAIT_SECS}s; it may need a moment more" >&2
+            break
+        fi
+        sleep 1 3>&-
+    done
+fi
 DEPLOYED_NOTE="Fly app $APP, deployed $(date +%H:%M)"
 report "note=$DEPLOYED_NOTE"
 echo "fly start: $DEPLOYED_NOTE, on http://localhost:$HARNESS_ENV_PORT"
@@ -246,6 +265,8 @@ while :; do
                 report "note=$DEPLOYED_NOTE"
             fi
         elif printf '%s' "$out" | grep -qF "Could not find App \"$APP\""; then
+            # Forget the name, so the next Start draws a new one.
+            rm -f "$NAME_FILE"
             report "gone=1"
             report "note=the Fly app is gone"
             echo "fly start: the Fly app $APP is gone"

@@ -13,6 +13,9 @@
 DESTROY_RETRY_SECS="${DESTROY_RETRY_SECS:-10}"
 GONE_POLL_SECS="${GONE_POLL_SECS:-5}"
 GONE_WAIT_SECS="${GONE_WAIT_SECS:-30}"
+# No new try or check starts after this many seconds, so Stop ends within
+# openOrchestra's 120 s limit even when Fly is slow.
+STOP_BUDGET_SECS="${STOP_BUDGET_SECS:-100}"
 
 set -uo pipefail
 
@@ -77,7 +80,11 @@ for try in 1 2 3; do
     fi
     last="$out"
     printf '%s\n' "$out" >&2
-    [ "$try" -lt 3 ] && sleep "$DESTROY_RETRY_SECS"
+    [ "$try" -lt 3 ] || break
+    if [ $((SECONDS + DESTROY_RETRY_SECS)) -ge "$STOP_BUDGET_SECS" ]; then
+        break
+    fi
+    sleep "$DESTROY_RETRY_SECS"
 done
 
 # 4. Confirm Fly no longer has it.
@@ -97,6 +104,7 @@ if [ "$destroyed" = 1 ]; then
             last="$out"
         fi
         [ "$waited" -ge "$GONE_WAIT_SECS" ] && break
+        [ $((SECONDS + GONE_POLL_SECS)) -ge "$STOP_BUDGET_SECS" ] && break
         sleep "$GONE_POLL_SECS"
         waited=$((waited + GONE_POLL_SECS))
     done

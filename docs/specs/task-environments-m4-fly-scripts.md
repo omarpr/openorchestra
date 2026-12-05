@@ -136,13 +136,19 @@ What it does, in order:
    (Redeploy, or a Start after Left running), so skip. A `Could not find App`
    message means create it with `fly apps create $APP --org $FLY_ORG`. Any
    other failure: note "cannot reach Fly: <first line>" and exit 1. A create
-   that fails: note with flyctl's first error line and exit 1. Once the app
+   that fails: note with flyctl's first error line, forget the saved name (so
+   the next Start draws a new suffix) and exit 1. Fly's filter refuses some
+   words in a name, for example "verify". Once the app
    exists, by either branch, append `id=$APP`.
-4. **Config.** Write `$HARNESS_ENV_DIR/fly.toml`: `app`, `primary_region` when set, `[build]`
-   with the Dockerfile, `[http_service]` with `internal_port`,
+4. **Config.** Write `$HARNESS_ENV_DIR/fly.toml`: `app`, `primary_region` when set,
+   `[http_service]` with `internal_port`,
    `force_https = false`, `auto_stop_machines = $AUTO_STOP`,
    `auto_start_machines = true`, `min_machines_running = 0`, and `[[vm]]` with
-   size and memory. The worktree is not touched.
+   size and memory. The worktree is not touched. No `[build] dockerfile`:
+   flyctl v0.5.27 joins it to the config's folder even when it is absolute
+   and then ignores `--dockerfile`, so every deploy failed with "dockerfile
+   ... not found" (seen on real Fly). The Dockerfile goes in `--dockerfile`
+   only.
 5. **Fingerprint** the worktree (see Staleness), then **deploy**:
    `fly deploy "$HARNESS_WORKTREE" -c <config> -a $APP --dockerfile <path>
    --no-public-ips --flycast --ha=false --yes` (flyctl's default builder), with `--ignorefile` pointing at
@@ -153,15 +159,18 @@ What it does, in order:
    --quiet --watch-stdin` with its stdin a pipe the script holds open, so it
    ends when the script ends for any reason, `kill -9` included. A `trap` on
    EXIT, HUP, INT and TERM also kills it. The link is the M1 default,
-   `http://localhost:$HARNESS_ENV_PORT`, once the port answers. Note:
+   `http://localhost:$HARNESS_ENV_PORT`, once the port answers: the script
+   waits up to `LINK_WAIT_SECS` (60) for an HTTP answer through the proxy
+   before the note, since on real Fly the first request right after a deploy
+   came back empty. Note:
    "Fly app $APP, deployed HH:MM".
 7. **Foreground loop**, until the script is ended:
    - every 5 s, the staleness check;
    - if the proxy has exited, start it again (backoff 2, 4, 8 … up to 30 s),
      note "reconnecting to Fly";
    - every 30 s, `fly status -a $APP --json`. Exit 0: nothing to do. A
-     `Could not find App` message: append `gone=1`, note "the Fly app is
-     gone", exit 0 (state Ended). Any other failure: note "cannot reach Fly",
+     `Could not find App` message: delete `app-name`, append `gone=1`, note
+     "the Fly app is gone", exit 0 (state Ended). Any other failure: note "cannot reach Fly",
      keep going. Only that exact not-found message counts as gone, so a
      network failure never closes the record while the app still bills.
 
@@ -202,7 +211,8 @@ Line 2:
 2. `fly` missing or not signed in: print why and exit 1 (Left running, so
    the record stays open).
 3. `fly apps destroy $APP --yes`, up to 3 tries 10 s apart. Exit 0 or an
-   `app not found` message count as done.
+   `app not found` message count as done. No try or check starts past
+   `STOP_BUDGET_SECS` (100), so the whole stop stays under M1's 120 s.
 4. Confirm: poll `fly status -a $APP --json` every 5 s for up to 30 s until
    it prints `Could not find App`. Then append `gone=1`, delete
    `$HARNESS_ENV_DIR/app-name` (so the next Start makes a fresh name rather
