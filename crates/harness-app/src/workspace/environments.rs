@@ -378,8 +378,10 @@ pub(crate) struct Envs {
     pub notes: HashMap<String, String>,
     /// Which projects have a start script (refreshed by the poll).
     pub has_start: HashMap<String, bool>,
-    /// The Left running entry whose Dismiss is being confirmed.
-    pub confirm_dismiss: Option<String>,
+    /// The Left running entry whose Dismiss is being confirmed: its name
+    /// and the launch (tab id) shown when Dismiss was first clicked. A row
+    /// that has since moved to another launch is no longer confirming.
+    pub confirm_dismiss: Option<(String, u64)>,
     polling: bool,
     last_poll: Option<Instant>,
 }

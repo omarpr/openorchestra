@@ -323,12 +323,18 @@ impl HarnessWorkspace {
         if let Some(link) = &link {
             detail.push(link.clone());
         }
-        let confirming = self.envs.confirm_dismiss.as_deref() == Some(rec.name.as_str());
+        // Only for the launch Dismiss was first clicked on: a row a poll has
+        // moved to another launch since asks again.
+        let confirming = self
+            .envs
+            .confirm_dismiss
+            .as_ref()
+            .is_some_and(|(n, tab)| *n == rec.name && *tab == rec.tab_id);
         let name = rec.name.clone();
         let mut buttons = div().flex().gap_1().mt_1();
         if confirming {
             let (n1, n2) = (name.clone(), name.clone());
-            // The launch the confirmation was shown for.
+            // The launch the first click was on.
             let tab_id = rec.tab_id;
             buttons = buttons
                 .child(
@@ -346,6 +352,7 @@ impl HarnessWorkspace {
                 );
         } else {
             let (n1, n2, n3) = (name.clone(), name.clone(), name.clone());
+            let tab_id = rec.tab_id;
             buttons = buttons
                 .child(
                     button(hx, format!("env-retry-{name}"), "Retry", !stopping).when(!stopping, |b| {
@@ -360,7 +367,7 @@ impl HarnessWorkspace {
                 .child(
                     button(hx, format!("env-dismiss-{name}"), "Dismiss", !stopping).when(!stopping, |b| {
                         b.on_click(cx.listener(move |ws, _, _, cx| {
-                            ws.envs.confirm_dismiss = Some(n3.clone());
+                            ws.envs.confirm_dismiss = Some((n3.clone(), tab_id));
                             cx.notify();
                         }))
                     }),
