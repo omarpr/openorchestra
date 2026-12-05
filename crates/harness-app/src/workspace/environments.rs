@@ -948,6 +948,30 @@ impl HarnessWorkspace {
             .collect()
     }
 
+    /// The Start prompt was approved: start each of `repos`. An auto-start
+    /// whose Start with the task switch was turned off while the prompt
+    /// was open (here or in another instance) starts nothing; a Start or
+    /// Redeploy pressed by hand does not depend on the switch.
+    pub(crate) fn env_start_approved(
+        &mut self,
+        task_id: &str,
+        repos: Vec<String>,
+        redeploy: bool,
+        auto: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if auto {
+            self.envs.settings = EnvSettings::load(&self.data_dir);
+        }
+        for repo in repos {
+            if auto && !self.envs.settings.start_with_task(&repo) {
+                continue;
+            }
+            self.env_start(task_id, &repo, redeploy, auto, window, cx);
+        }
+    }
+
     /// Apply the auto-start rule for `task_id`'s `repos`.
     pub(crate) fn env_autostart(
         &mut self,
