@@ -21,7 +21,12 @@ impl HarnessWorkspace {
         if factory_closed || workflows_closed {
             self.rail_after_page_close(cx);
         }
+        let old_task = match &self.selection {
+            Selection::Task { task_id, .. } => Some(task_id.clone()),
+            _ => None,
+        };
         self.selection = sel;
+        self.unfold_selected_task_card(old_task.as_deref(), cx);
         self.menu = None;
         self.tab_context_menu = None;
         self.edit = None;
@@ -59,6 +64,29 @@ impl HarnessWorkspace {
             window.set_window_title(&name.to_string_lossy());
         }
         cx.notify();
+    }
+
+    /// Unfold the Tasks panel card holding the newly selected task, so its
+    /// row is on screen, and save that. Only while grouped, and only when a
+    /// different task than `old_task` was selected: re-selecting the same
+    /// task (restarting its agent, opening its members) or moving between
+    /// its members leaves a card the user folded alone.
+    fn unfold_selected_task_card(&mut self, old_task: Option<&str>, cx: &mut Context<Self>) {
+        let Selection::Task { task_id, .. } = &self.selection else {
+            return;
+        };
+        if !self.prefs.tasks_grouped || old_task == Some(task_id.as_str()) {
+            return;
+        }
+        let Some(task) = self.data.tasks.iter().find(|t| &t.id == task_id) else {
+            return;
+        };
+        if let crate::workspace::task_groups::GroupKey::Project(repo) =
+            crate::workspace::task_groups::GroupKey::of(task)
+            && self.prefs.collapsed_task_groups.remove(&repo)
+        {
+            self.save_prefs(cx);
+        }
     }
 
     pub(crate) fn refresh(&mut self, window: &mut Window, cx: &mut Context<Self>) {

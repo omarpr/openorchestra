@@ -380,16 +380,40 @@ impl Render for HarnessWorkspace {
                     // off the window, and the whole panel stays on screen.
                     let win = window.viewport_size();
                     let list_max_h = (f32::from(win.height) * 0.6).min(420.0);
+                    // Grouped, the Tasks list has a label row per project
+                    // (shorter than a row, so counting it as one
+                    // overestimates, which is safe).
                     let rows = match list {
                         ReorderList::Projects => self.data.repos.len(),
+                        ReorderList::Tasks if self.prefs.tasks_grouped => {
+                            let mut repos: Vec<&str> = self
+                                .data
+                                .tasks
+                                .iter()
+                                .filter(|t| t.members.len() == 1)
+                                .map(|t| t.members[0].repo.as_str())
+                                .collect();
+                            repos.sort_unstable();
+                            repos.dedup();
+                            self.data.tasks.len() + repos.len()
+                        }
                         ReorderList::Tasks => self.data.tasks.len(),
+                    };
+                    // The Tasks panel's Group by project switch is a row
+                    // outside the scrolling list: one more row, past its cap.
+                    let rem = f32::from(window.rem_size());
+                    let (rows, fit_max_h) = match list {
+                        ReorderList::Tasks => {
+                            (rows + 1, list_max_h + REORDER_ROW_H * (rem / 16.0).max(1.0))
+                        }
+                        ReorderList::Projects => (rows, list_max_h),
                     };
                     let (x, y) = reorder_panel_origin(
                         (f32::from(x), f32::from(y)),
                         (f32::from(win.width), f32::from(win.height)),
                         rows,
-                        list_max_h,
-                        f32::from(window.rem_size()),
+                        fit_max_h,
+                        rem,
                     );
                     self.render_reorder_panel(&hx, list, px(x), px(y), px(list_max_h), cx)
                 });

@@ -12,6 +12,10 @@ Unreleased is empty.
 
 ## Unreleased
 
+### Added
+
+- The Tasks panel groups tasks by project: each project is a card with its name, task count and a + for a new task in it, and its rows no longer repeat the project name. Click a card's header to fold it; a folded card shows how many of its tasks need you or are working. Tasks spanning several projects stay above the cards. Turn it off with Group by project in the ⇅ panel.
+
 ## 1.10.1 - 2026-12-05
 
 ### Fixed

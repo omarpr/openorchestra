@@ -115,6 +115,25 @@ pub(crate) fn tasks_badge(working: usize, needs_you: usize) -> Option<(usize, Ba
     }
 }
 
+/// `(working, needs_you)` from each task's [`BadgeTone`].
+pub(crate) fn activity_counts(tones: impl IntoIterator<Item = Option<BadgeTone>>) -> (usize, usize) {
+    tones.into_iter().fold((0, 0), |(working, needs_you), tone| match tone {
+        Some(BadgeTone::NeedsYou) => (working, needs_you + 1),
+        Some(BadgeTone::Working) => (working + 1, needs_you),
+        None => (working, needs_you),
+    })
+}
+
+/// A folded project card's badge text, in the rail tooltip's words: needs
+/// you wins, so only one phrase shows; `None` when all its tasks are idle.
+pub(crate) fn fold_badge_text(working: usize, needs_you: usize) -> Option<String> {
+    match tasks_badge(working, needs_you)? {
+        (1, BadgeTone::NeedsYou) => Some("1 needs you".to_string()),
+        (n, BadgeTone::NeedsYou) => Some(format!("{n} need you")),
+        (n, BadgeTone::Working) => Some(format!("{n} working")),
+    }
+}
+
 /// A rail icon's tooltip and accessible name: its title with its counts.
 pub(crate) fn rail_tip(title: &str, working: usize, needs_you: usize) -> String {
     let mut parts = Vec::new();
@@ -249,23 +268,28 @@ impl HarnessWorkspace {
     /// as needs-you if any of its members' or its coordinator's agents needs
     /// you, else working if any is working.
     fn task_activity(&self) -> (usize, usize) {
-        let (mut working, mut needs_you) = (0, 0);
-        for task in &self.data.tasks {
-            let mut looks: Vec<crate::conductor::Look> =
-                task.members.iter().map(|m| self.agent_look(&m.path)).collect();
-            if task.members.len() >= 2
-                && let Some(t) = self.task_store.get(&task.id)
-            {
-                let dir = worktrees::task_coordinator_dir(&self.data_dir.join("tasks"), &t.slug);
-                looks.push(self.agent_look(&dir));
-            }
-            if looks.iter().any(|l| l.needs_you()) {
-                needs_you += 1;
-            } else if looks.iter().any(|l| matches!(l, crate::conductor::Look::Working(_))) {
-                working += 1;
-            }
+        activity_counts(self.data.tasks.iter().map(|t| self.task_activity_of(t)))
+    }
+
+    /// One task's part in the Tasks badge: needs you if any of its members'
+    /// or (multi-project) its coordinator's agents needs you, else working
+    /// if any is working, else `None`.
+    pub(crate) fn task_activity_of(&self, task: &crate::data::TaskView) -> Option<BadgeTone> {
+        let mut looks: Vec<crate::conductor::Look> =
+            task.members.iter().map(|m| self.agent_look(&m.path)).collect();
+        if task.members.len() >= 2
+            && let Some(t) = self.task_store.get(&task.id)
+        {
+            let dir = worktrees::task_coordinator_dir(&self.data_dir.join("tasks"), &t.slug);
+            looks.push(self.agent_look(&dir));
         }
-        (working, needs_you)
+        if looks.iter().any(|l| l.needs_you()) {
+            Some(BadgeTone::NeedsYou)
+        } else if looks.iter().any(|l| matches!(l, crate::conductor::Look::Working(_))) {
+            Some(BadgeTone::Working)
+        } else {
+            None
+        }
     }
 
     /// The left rail, always drawn: Tasks and Factories on top, Projects and
@@ -532,6 +556,25 @@ mod tests {
         assert_eq!(tasks_badge(2, 1), Some((1, BadgeTone::NeedsYou)));
         assert_eq!(tasks_badge(2, 0), Some((2, BadgeTone::Working)));
         assert_eq!(tasks_badge(0, 0), None);
+    }
+    #[test]
+    fn a_folded_card_says_who_needs_you_before_who_is_working() {
+        assert_eq!(fold_badge_text(0, 0), None);
+        assert_eq!(fold_badge_text(3, 0).as_deref(), Some("3 working"));
+        assert_eq!(fold_badge_text(1, 0).as_deref(), Some("1 working"));
+        assert_eq!(fold_badge_text(2, 1).as_deref(), Some("1 needs you"));
+        assert_eq!(fold_badge_text(0, 2).as_deref(), Some("2 need you"));
+    }
+    #[test]
+    fn activity_counts_count_each_task_once_by_its_tone() {
+        let tones = [
+            Some(BadgeTone::NeedsYou),
+            None,
+            Some(BadgeTone::Working),
+            Some(BadgeTone::Working),
+        ];
+        assert_eq!(activity_counts(tones), (2, 1));
+        assert_eq!(activity_counts([]), (0, 0));
     }
     #[test]
     fn the_rail_name_says_its_counts() {

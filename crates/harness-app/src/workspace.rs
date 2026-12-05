@@ -319,11 +319,13 @@ pub(crate) struct DraggedAgentRow {
     key: String,
 }
 
-/// A row being dragged in a reorder panel: its list, and the project name or
-/// task id that identifies it.
+/// A row being dragged in a reorder panel: its list, the project name or
+/// task id that identifies it and, in the grouped Tasks list, its group
+/// (a row drops only onto a row of its own group).
 pub(crate) struct DraggedReorderRow {
     list: ReorderList,
     key: String,
+    group: Option<task_groups::GroupKey>,
 }
 
 /// `items` with `item` swapped with its neighbour above (`up`) or below.
@@ -1373,6 +1375,7 @@ mod navigation;
 mod prefs;
 mod render;
 mod sidebar_sort;
+mod task_groups;
 pub(crate) use agents::*;
 pub(crate) use diff_rows::*;
 pub(crate) use prefs::*;
