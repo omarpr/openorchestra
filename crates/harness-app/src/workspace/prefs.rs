@@ -1,6 +1,7 @@
 //! Persisted preferences (`prefs.json`) and the repo lists, with the enums
 //! they store.
 
+use super::ui::rail::RailSection;
 use super::*;
 
 /// User-interface preferences persisted across launches (§12 cross-cutting).
@@ -28,7 +29,7 @@ pub(crate) enum DiffLocation {
 /// Files and Git host Zed's `ProjectPanel` / `GitPanel` outside the editor
 /// docks; Review is the harness diff surface. Persisted so relaunch restores
 /// the last tool rather than always bouncing back to Review.
-#[derive(Debug, Clone, Copy, PartialEq, Default, serde::Serialize, serde::Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, serde::Serialize, serde::Deserialize)]
 #[serde(rename_all = "lowercase")]
 pub(crate) enum ToolTab {
     Files,
@@ -203,6 +204,10 @@ pub(crate) struct Prefs {
     /// Active tab inside the tools panel. Absent in older prefs → Review.
     #[serde(default, deserialize_with = "ToolTab::deserialize_lenient")]
     pub(crate) tool_tab: ToolTab,
+    /// Which list the left rail's panel is showing. Absent or unknown in the
+    /// file → Tasks.
+    #[serde(default, deserialize_with = "RailSection::deserialize_lenient")]
+    pub(crate) rail_section: RailSection,
     /// On-disk stand-in for `tool_tab == Device` (see `ToolTab::Device`). Only
     /// meaningful in the file: `save_prefs_to` sets it and `sanitized` folds it
     /// back into `tool_tab`, so in memory it is always false.
@@ -313,6 +318,7 @@ impl Default for Prefs {
             diff_width: 380.0,
             diff_location: DiffLocation::Dock,
             tool_tab: ToolTab::default(),
+            rail_section: RailSection::default(),
             device_tab: false,
             device_udid: None,
             device_frame: true,
@@ -730,6 +736,26 @@ mod device_frame_pref_tests {
         // A label typed blank is the default again.
         assert_eq!(linear_label_or_default("   "), "factory");
         assert_eq!(linear_label_or_default("  ready-for-ai "), "ready-for-ai");
+    }
+}
+
+#[cfg(test)]
+mod rail_section_prefs_tests {
+    use super::load_prefs;
+    use crate::workspace::ui::rail::RailSection;
+
+    #[test]
+    fn rail_section_reads_leniently() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("prefs.json");
+        for (json, want) in [
+            (r#"{"rail_section":"inbox"}"#, RailSection::Tasks),
+            (r#"{}"#, RailSection::Tasks),
+            (r#"{"rail_section":"factories"}"#, RailSection::Factories),
+        ] {
+            std::fs::write(&path, json).unwrap();
+            assert_eq!(load_prefs(&path).rail_section, want, "{json}");
+        }
     }
 }
 
