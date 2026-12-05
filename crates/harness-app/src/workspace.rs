@@ -1109,6 +1109,9 @@ pub struct HarnessWorkspace {
     restoring_task: Option<String>,
     /// Setup paused until the user approves these repos' committed hooks.
     hook_trust: Option<HookTrustPrompt>,
+    /// Environment Starts for other tasks waiting for their approval, shown
+    /// one by one once `hook_trust` is answered.
+    hook_trust_waiting: Vec<HookTrustPrompt>,
     /// Task environments: records, what the poll saw, pending auto-starts.
     envs: environments::Envs,
     /// The latest status message ("archived ‘x’", "push failed: …"), shown

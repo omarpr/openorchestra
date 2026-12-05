@@ -673,6 +673,7 @@ impl HarnessWorkspace {
         for (key, print) in &approvals {
             if let Err(e) = HookTrust::approve(&self.data_dir, key, print) {
                 self.set_error_note(format!("could not trust hooks ({key}): {e}"));
+                environments::next_prompt(&mut self.hook_trust, &mut self.hook_trust_waiting);
                 cx.notify();
                 return;
             }
@@ -684,6 +685,10 @@ impl HarnessWorkspace {
                 self.env_start_approved(&task_id, repos, redeploy, auto, window, cx);
             }
         }
+        // Scripts that changed since are asked about first; then a Start
+        // waiting behind this prompt.
+        environments::next_prompt(&mut self.hook_trust, &mut self.hook_trust_waiting);
+        cx.notify();
     }
 
     /// The approval prompt was answered Don't run (or dismissed): nothing
@@ -700,6 +705,7 @@ impl HarnessWorkspace {
                 self.set_error_note("start skipped: scripts not approved".into());
             }
         }
+        environments::next_prompt(&mut self.hook_trust, &mut self.hook_trust_waiting);
         cx.notify();
     }
 }

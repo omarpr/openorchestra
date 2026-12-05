@@ -977,13 +977,14 @@ impl HarnessWorkspace {
         // override, the task's own scripts): hold everything until the user
         // has seen what they are (`render_hook_trust`).
         if !untrusted.is_empty() {
-            self.hook_trust = Some(super::HookTrustPrompt {
+            let setup = super::HookTrustPrompt {
                 repos: untrusted,
                 then: super::AfterTrust::Setup {
                     autostart,
                     starts: auto_task.is_some(),
                 },
-            });
+            };
+            super::environments::ask_for_setup(&mut self.hook_trust, &mut self.hook_trust_waiting, setup);
             self.set_note("setup is waiting for you to approve the project's hooks".into());
             cx.notify();
             return;

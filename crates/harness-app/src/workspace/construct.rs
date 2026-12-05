@@ -302,6 +302,7 @@ impl HarnessWorkspace {
             archived_projects: None,
             restoring_task: None,
             hook_trust: None,
+            hook_trust_waiting: Vec::new(),
             envs,
             note: String::new(),
             note_at: None,

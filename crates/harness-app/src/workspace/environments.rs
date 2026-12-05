@@ -278,30 +278,32 @@ pub(crate) fn launch_grace(
 }
 
 /// Ask to approve `approval` before starting `repo` on `task_id`. A Start
-/// prompt already open for the same task (and the same kind of start) asks
-/// about this repo too, rather than being replaced: approving it starts
-/// each, after checking each one's approval again.
+/// prompt for the same task (and the same kind of start), open or
+/// `waiting`, asks about this repo too: approving it starts each, after
+/// checking each one's approval again. Any other Start waits behind the
+/// prompt open, rather than replacing it, and is shown once that one is
+/// answered ([`next_prompt`]).
 pub(crate) fn ask_to_start(
     prompt: &mut Option<HookTrustPrompt>,
+    waiting: &mut Vec<HookTrustPrompt>,
     approval: HookApproval,
     task_id: &str,
     repo: &str,
     redeploy: bool,
     auto: bool,
 ) {
+    let joins = |p: &HookTrustPrompt| {
+        matches!(&p.then, AfterTrust::Start { task_id: t, redeploy: r, auto: a, .. }
+            if t == task_id && *r == redeploy && *a == auto)
+    };
+    let same = match prompt.as_mut().filter(|p| joins(p)) {
+        Some(p) => Some(p),
+        None => waiting.iter_mut().find(|p| joins(p)),
+    };
     if let Some(HookTrustPrompt {
         repos,
-        then:
-            AfterTrust::Start {
-                task_id: t,
-                repos: starts,
-                redeploy: r,
-                auto: a,
-            },
-    }) = prompt.as_mut()
-        && t == task_id
-        && *r == redeploy
-        && *a == auto
+        then: AfterTrust::Start { repos: starts, .. },
+    }) = same
     {
         if !starts.iter().any(|s| s == repo) {
             starts.push(repo.to_string());
@@ -311,7 +313,7 @@ pub(crate) fn ask_to_start(
         }
         return;
     }
-    *prompt = Some(HookTrustPrompt {
+    let new = HookTrustPrompt {
         repos: vec![approval],
         then: AfterTrust::Start {
             task_id: task_id.to_string(),
@@ -319,7 +321,33 @@ pub(crate) fn ask_to_start(
             redeploy,
             auto,
         },
-    });
+    };
+    match prompt {
+        Some(_) => waiting.push(new),
+        None => *prompt = Some(new),
+    }
+}
+
+/// The prompt answered: the next Start waiting for approval, if any.
+pub(crate) fn next_prompt(prompt: &mut Option<HookTrustPrompt>, waiting: &mut Vec<HookTrustPrompt>) {
+    if prompt.is_none() && !waiting.is_empty() {
+        *prompt = Some(waiting.remove(0));
+    }
+}
+
+/// Show a setup's approval `setup` now: it replaces an older setup's, as
+/// the selection's setup is what it runs, but a Start waiting on the
+/// prompt it covers is shown after it.
+pub(crate) fn ask_for_setup(
+    prompt: &mut Option<HookTrustPrompt>,
+    waiting: &mut Vec<HookTrustPrompt>,
+    setup: HookTrustPrompt,
+) {
+    if let Some(old) = prompt.replace(setup)
+        && matches!(old.then, AfterTrust::Start { .. })
+    {
+        waiting.insert(0, old);
+    }
 }
 
 /// Whether a Start is refused for the record as the store has it now: an
@@ -1082,7 +1110,15 @@ impl HarnessWorkspace {
                     key,
                     print,
                 };
-                ask_to_start(&mut self.hook_trust, approval, task_id, repo, redeploy, auto);
+                ask_to_start(
+                    &mut self.hook_trust,
+                    &mut self.hook_trust_waiting,
+                    approval,
+                    task_id,
+                    repo,
+                    redeploy,
+                    auto,
+                );
                 self.set_note("start is waiting for you to approve the project's scripts".into());
                 cx.notify();
                 return;
@@ -2081,19 +2117,43 @@ mod tests {
             key: format!("local:{name}"),
             print: "p".into(),
         };
-        let mut prompt = None;
-        ask_to_start(&mut prompt, approval("web"), "t", "web", false, true);
-        ask_to_start(&mut prompt, approval("api"), "t", "api", false, true);
-        let p = prompt.clone().unwrap();
+        let (mut prompt, mut waiting) = (None, Vec::new());
+        let mut ask = |a, t: &str, repo: &str, auto| {
+            ask_to_start(&mut prompt, &mut waiting, a, t, repo, false, auto);
+            (prompt.clone(), waiting.clone())
+        };
+        ask(approval("web"), "t", "web", true);
+        let (p, _) = ask(approval("api"), "t", "api", true);
+        let p = p.unwrap();
         let names: Vec<&str> = p.repos.iter().map(|a| a.name.as_str()).collect();
         assert_eq!(names, ["web", "api"]);
         assert!(matches!(&p.then, AfterTrust::Start { repos, .. } if repos == &["web", "api"]));
         // Asked again for one already in it: no duplicate.
-        ask_to_start(&mut prompt, approval("api"), "t", "api", false, true);
-        assert_eq!(prompt.as_ref().unwrap().repos.len(), 2);
-        // Another task's Start is a prompt of its own.
-        ask_to_start(&mut prompt, approval("web"), "u", "web", false, false);
-        assert!(matches!(&prompt.unwrap().then, AfterTrust::Start { task_id, repos, .. } if task_id == "u" && repos == &["web"]));
+        let (p, _) = ask(approval("api"), "t", "api", true);
+        assert_eq!(p.unwrap().repos.len(), 2);
+        // Another task's Start waits behind it, a prompt of its own, and
+        // joins its own task's waiting prompt.
+        ask(approval("web"), "u", "web", false);
+        let (p, w) = ask(approval("api"), "u", "api", false);
+        assert!(matches!(&p.unwrap().then, AfterTrust::Start { task_id, .. } if task_id == "t"));
+        assert_eq!(w.len(), 1);
+        assert!(matches!(&w[0].then, AfterTrust::Start { task_id, repos, .. } if task_id == "u" && repos == &["web", "api"]));
+        // Answered: the waiting one is shown.
+        prompt = None;
+        next_prompt(&mut prompt, &mut waiting);
+        assert!(matches!(&prompt.as_ref().unwrap().then, AfterTrust::Start { task_id, .. } if task_id == "u"));
+        assert!(waiting.is_empty());
+        // A setup's prompt goes first; the Start it covered waits for it.
+        let setup = HookTrustPrompt {
+            repos: vec![approval("web")],
+            then: AfterTrust::Setup { autostart: false, starts: false },
+        };
+        ask_for_setup(&mut prompt, &mut waiting, setup.clone());
+        assert!(matches!(prompt.as_ref().unwrap().then, AfterTrust::Setup { .. }));
+        assert_eq!(waiting.len(), 1);
+        // A newer setup replaces it outright.
+        ask_for_setup(&mut prompt, &mut waiting, setup);
+        assert_eq!(waiting.len(), 1);
     }
 
     #[test]
