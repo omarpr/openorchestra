@@ -52,6 +52,11 @@ rm)
   exit 0 ;;
 secret)
   if [ "${args[1]}" = set-custom ]; then
+    if [ -f "$S/set-custom.fail-once" ]; then
+      rm -f "$S/set-custom.fail-once"
+      echo "error: Cloud sandboxes require a Docker Agentic Platform subscription" >&2
+      exit 1
+    fi
     n=$(ls "$S" | grep -c '^secret-stdin')
     cat > "$S/secret-stdin.$n"
   fi
@@ -702,6 +707,19 @@ fn secrets_go_on_stdin_scoped_to_the_sandbox_and_nowhere_else() {
     // The project sees the placeholder.
     let ph = rec.lines().next().unwrap().split(' ').nth(2).unwrap();
     assert!(sets[0].contains(&format!("--placeholder {ph}")), "{}", sets[0]);
+}
+
+#[test]
+fn storing_a_secret_is_retried_once_it_fails() {
+    let env = env(&[("SBX_SECRETS", "'CF_API_TOKEN=api.cloudflare.com'")]);
+    env.set("set-custom.fail-once", "");
+    let mut child = env.spawn_start(&[("CF_API_TOKEN", VALUE)]);
+    running(&env, &mut child);
+    end(&env, &mut child);
+    let calls = env.stub_file("calls");
+    assert_eq!(calls.lines().filter(|l| l.contains("set-custom")).count(), 2, "{calls}");
+    assert_eq!(env.stub_file("secret-stdin.0"), VALUE);
+    assert!(!env.report().contains("note=could not store"), "{}", env.report());
 }
 
 #[test]

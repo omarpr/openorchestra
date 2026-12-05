@@ -393,7 +393,7 @@ report_deadline() {
 # ---- Secrets: stored after create, before the project runs -------------------
 store_secrets() {
 	[ $SEC_N -gt 0 ] || return 0
-	local rec="$STATE/sbx-secrets" i sname ph line args
+	local rec="$STATE/sbx-secrets" i sname ph line args try
 	touch "$rec"
 	# One "name host placeholder" line per secret, no values, written before
 	# the first set-custom so stop can remove them.
@@ -416,9 +416,13 @@ store_secrets() {
 		[ "$MODE" = cloud ] && args+=(--name "${SEC_NAME[i]}")
 		[ -n "${SEC_HEADER[i]}" ] && args+=(--header "${SEC_HEADER[i]}")
 		say "storing ${SEC_VAR[i]} for ${SEC_HOST[i]} in sbx's secret store"
-		if ! printf '%s' "${SEC_VALUE[i]}" | "${SBX[@]}" "${args[@]}" >/dev/null 2>"$ERR"; then
-			fail "could not store ${SEC_VAR[i]}: $(first_line "$ERR" "sbx secret set-custom failed")"
-		fi
+		# A name may not resolve for a moment right after create: retry.
+		for try in 1 2 3 4; do
+			printf '%s' "${SEC_VALUE[i]}" | "${SBX[@]}" "${args[@]}" >/dev/null 2>"$ERR" && break
+			[ $try = 4 ] && fail "could not store ${SEC_VAR[i]}: $(first_line "$ERR" "sbx secret set-custom failed")"
+			say "storing ${SEC_VAR[i]} failed ($(first_line "$ERR" "no message")); trying again"
+			pause $((try * 2))
+		done
 	done
 }
 
@@ -723,8 +727,9 @@ say "preparing the sandbox"
 remote <<'EOF' || fail "could not install rsync in the sandbox"
 if ! command -v rsync >/dev/null 2>&1; then
   echo "sbx: installing rsync in the sandbox"
-  sudo apt-get install -y -qq rsync >/dev/null 2>&1 ||
-    { sudo apt-get update -qq >/dev/null 2>&1 && sudo apt-get install -y -qq rsync >/dev/null; }
+  sudo apt-get install -y -qq rsync </dev/null >/dev/null 2>&1 ||
+    { sudo apt-get update -qq </dev/null >/dev/null 2>&1 &&
+      sudo apt-get install -y -qq rsync </dev/null >/dev/null; }
 fi
 command -v rsync >/dev/null 2>&1
 EOF
