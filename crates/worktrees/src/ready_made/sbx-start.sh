@@ -457,16 +457,27 @@ else
 		[ $rc -eq 0 ] && ID=$NAME
 	fi
 	[ -s "$ERR" ] && cat "$ERR" >&2
+	# Whether a list of sandboxes was read that shows none under the name.
+	none_made=0
 	if [ -z "$ID" ]; then
 		# The id was not printed, or create failed after making it.
 		for _ in 1 2 3; do
-			ID=$("${SBX[@]}" ls --json 2>/dev/null | id_by_name "$NAME")
-			[ -n "$ID" ] && break
+			if LS=$("${SBX[@]}" ls --json 2>/dev/null) && printf '%s' "$LS" | valid_list; then
+				ID=$(printf '%s' "$LS" | id_by_name "$NAME")
+				[ -n "$ID" ] && break
+				none_made=1
+			fi
 			sleep 2
 		done
 	fi
 	if [ -z "$ID" ]; then
-		drop_secrets
+		# With no list read, a sandbox may exist: its secrets and the mode
+		# stay on record, and Stop looks it up by name.
+		if [ $none_made = 1 ]; then
+			drop_secrets
+		else
+			say "could not tell whether a sandbox was made; Stop looks for it" >&2
+		fi
 		[ $rc -ne 0 ] && fail "create failed: $(first_line "$ERR" "no message")"
 		fail "create printed no sandbox id"
 	fi

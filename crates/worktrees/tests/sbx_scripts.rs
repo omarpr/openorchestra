@@ -26,6 +26,7 @@ ls)
   cat "$S/ls.json" 2>/dev/null || echo '[]' ;;
 create)
   echo "mode-at-create=$(cat "$HARNESS_ENV_DIR/sbx-mode" 2>/dev/null) ids-before=$(cat "$HARNESS_ENV_FILE" 2>/dev/null | grep -c '^id=')" >> "$S/events"
+  [ -f "$S/create.breaks-ls" ] && touch "$S/ls.fail"
   [ -f "$S/create.fail" ] && { echo "error: create broke" >&2; exit 1; }
   echo running > "$S/state"
   echo "warning: could not fetch cloud secrets" >&2
@@ -1139,6 +1140,21 @@ fn a_failed_create_removes_the_secrets_it_stored() {
     let calls = env.stub_file("calls");
     assert!(calls.contains("secret rm --sandbox oo-t-web oo-t-web-cf-api-token -f"), "{calls}");
     assert!(!env.state.join("sbx-secrets").exists());
+}
+
+// create failed and no list could be read after it: a sandbox may exist,
+// so its secrets stay on record for Stop, which finds it by name.
+#[test]
+fn an_unconfirmed_create_keeps_the_secrets_for_stop() {
+    let env = env(&[("SBX_SECRETS", "'CF_API_TOKEN=api.cloudflare.com'")]);
+    env.set("create.fail", "");
+    env.set("create.breaks-ls", "");
+    let (code, out) = env.run(&env.start, &[("CF_API_TOKEN", VALUE)]);
+    assert_eq!(code, 1, "{out}");
+    assert!(out.contains("could not tell whether a sandbox was made"), "{out}");
+    assert!(!env.stub_file("calls").contains("secret rm"), "{}", env.stub_file("calls"));
+    assert!(env.state.join("sbx-secrets").is_file());
+    assert!(env.state.join("sbx-mode").is_file());
 }
 
 #[test]
