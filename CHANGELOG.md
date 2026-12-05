@@ -20,6 +20,12 @@ Unreleased is empty.
 
 - Closing a tab whose session had already ended could end another tab's session whose name started the same way (tab 1 and tab 12, say). Sessions are now ended by their exact name.
 
+## 1.10.1 - 2026-12-05
+
+### Fixed
+
+- A task no longer shows STOPPED while its agent is running when the app was opened from Finder or the Dock. Opened that way the app has no language setting, and tmux then answered in a form the app read as "no agents". For the same reason, an agent tab the app had lost track of came back as a plain shell tab.
+
 ## 1.10.0 - 2026-12-05
 
 ### Added
