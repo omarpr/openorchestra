@@ -1116,10 +1116,20 @@ fn rsync_sends_exactly_the_recorded_list() {
     assert_eq!(sent, ".gitignore\napp.txt\n");
 }
 
-// A deletion the sandbox refuses stays on the sent list, so a later sync
-// deletes the file once it can.
+// A deletion the sandbox refuses stays on the sent list, and is tried again
+// on its own (no edit needed) until it works: a folder it cannot write to,
+// or one it cannot even look into (the file then seems absent).
 #[test]
 fn a_deletion_the_sandbox_refuses_is_tried_again() {
+    refused_deletion_is_retried(0o555);
+}
+
+#[test]
+fn a_deletion_under_a_folder_without_search_permission_is_tried_again() {
+    refused_deletion_is_retried(0o644);
+}
+
+fn refused_deletion_is_retried(locked_mode: u32) {
     if real_rsync().is_none() {
         eprintln!("no rsync here; skipped");
         return;
@@ -1132,14 +1142,13 @@ fn a_deletion_the_sandbox_refuses_is_tried_again() {
     let ws = |p: &str| env.remote(&format!("workspace/{p}"));
     let first = ws("locked/x.txt").is_file();
     let mode = |m: u32| fs::set_permissions(ws("locked"), fs::Permissions::from_mode(m)).unwrap();
-    mode(0o555);
+    mode(locked_mode);
     std::thread::sleep(Duration::from_millis(1100));
     fs::remove_dir_all(env.wt.join("locked")).unwrap();
     let said = wait_for(10, || env.output().contains("could not delete locked/x.txt in the sandbox"));
     let kept = fs::read_to_string(env.state.join("sbx-sent")).unwrap_or_default();
+    // No worktree edit from here on: the retry starts by itself.
     mode(0o755);
-    std::thread::sleep(Duration::from_millis(1100));
-    fs::write(env.wt.join("app.txt"), "v2\n").unwrap();
     let deleted = wait_for(10, || !ws("locked").exists());
     end(&env, &mut child);
     assert!(first, "{}", env.output());

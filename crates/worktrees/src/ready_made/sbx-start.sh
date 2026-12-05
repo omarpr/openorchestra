@@ -894,6 +894,7 @@ changed() {
 # a folder of the same name (it removes a folder only then). A file deleted
 # after the list was made fails this sync; the next one lists afresh.
 rsync_now() {
+	: >"$CTL_DIR/undeleted"
 	rsync -a --force --files-from="$CTL_DIR/files" -e "ssh -F $CTL_DIR/config" \
 		"$WT/" "$HOST_ALIAS:$REMOTE_DIR/" || return 1
 	if [ -f "$MANIFEST" ]; then
@@ -902,11 +903,15 @@ rsync_now() {
 			{
 				printf 'cd %q || exit 1\n' "$REMOTE_DIR"
 				# shellcheck disable=SC2016 # expanded inside the sandbox
-				# A file that is still there (not a folder that took its
-				# place) is printed, and stays on the list to try again.
+				# A file rm could not delete is printed, and stays on the
+				# list to try again: rm -f says nothing for one already
+				# gone, and a folder that took its place (or its parent's)
+				# is no file to retry. Any other failure (no write or
+				# search permission, say) proves nothing about it.
 				printf '%s\n' 'while IFS= read -r f; do' \
-					'  rm -f -- "$f" 2>/dev/null' \
-					'  if [ -L "$f" ] || { [ -e "$f" ] && [ ! -d "$f" ]; }; then printf "%s\n" "$f"; continue; fi' \
+					'  if ! e=$(LC_ALL=C rm -f -- "$f" 2>&1); then' \
+					'    case "$e" in *[Ii]"s a directory"* | *[Nn]"ot a directory"*) ;; *) printf "%s\n" "$f"; continue ;; esac' \
+					'  fi' \
 					'  d=${f%/*}' \
 					'  while [ "$d" != "$f" ] && rmdir -- "$d" 2>/dev/null; do f=$d; d=${d%/*}; done' \
 					"done <<'OO_SBX_LIST'"
@@ -914,7 +919,7 @@ rsync_now() {
 				echo 'OO_SBX_LIST'
 			} | ssh -F "$CTL_DIR/config" "$HOST_ALIAS" 'bash -s' >"$CTL_DIR/undeleted" || return 1
 			if [ -s "$CTL_DIR/undeleted" ]; then
-				say "could not delete $(sed -n 1p "$CTL_DIR/undeleted") in the sandbox ($(wc -l <"$CTL_DIR/undeleted" | tr -d ' ') in all); the next sync tries again" >&2
+				say "could not delete $(sed -n 1p "$CTL_DIR/undeleted") in the sandbox ($(wc -l <"$CTL_DIR/undeleted" | tr -d ' ') in all); trying again in ${POLL}s" >&2
 				LC_ALL=C sort -u "$MANIFEST.next" "$CTL_DIR/undeleted" -o "$MANIFEST.next" || return 1
 			fi
 		fi
@@ -939,10 +944,18 @@ end_sync() {
 # more than STALE_AFTER seconds, and stale=0 once a sync that started after
 # the latest change succeeds.
 sync_loop() {
-	local pending=0 since=0 stale=0 started rpid=''
+	local pending=0 since=0 stale=0 started rpid='' retry_at=''
 	trap - EXIT
 	trap '[ -n "$rpid" ] && end_sync "$rpid"; exit 0' HUP INT TERM
+	# Deletions the sandbox refused are tried again POLL seconds on, with no
+	# edit needed to start that sync.
+	[ -s "$CTL_DIR/undeleted" ] && retry_at=$(($(now) + POLL))
 	while kill -0 "$SCRIPT_PID" 2>/dev/null; do
+		if [ $pending = 0 ] && [ -n "$retry_at" ] && [ "$(now)" -ge "$retry_at" ]; then
+			pending=1
+			since=$(now)
+			retry_at=''
+		fi
 		if [ $pending = 0 ] && changed; then
 			pending=1
 			since=$(now)
@@ -971,6 +984,8 @@ sync_loop() {
 			if wait "$rpid"; then
 				[ -s "$CTL_DIR/sync.err" ] && cat "$CTL_DIR/sync.err" >&2
 				mv -f "$STAMP.next" "$STAMP"
+				retry_at=''
+				[ -s "$CTL_DIR/undeleted" ] && retry_at=$(($(now) + POLL))
 				if changed; then
 					since=$started
 				else
