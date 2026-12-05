@@ -77,12 +77,15 @@ RUNNING for as long as the Factory view says Running, including:
 It does **not** show the factory RUNNING pill when the run is:
 
 - `paused` (the Factory view says Paused);
-- `Limited` (the row already shows its usage-limit state);
+- `Limited` (waiting out a usage limit, which the stage count's tooltip
+  says);
 - `AwaitingApproval`, `NeedsYou`, `Failed`, `Completed`, `Split` or
   stopped. The progress line and the agent look say those, as today.
 
 A task with several repos (multi-member) has no factory run, so its rows
-are unchanged.
+are unchanged. The legacy Projects panel's worktree rows
+(`ui/sidebar/projects.rs`) and the coordinator row are unchanged too:
+factory runs live on tasks.
 
 ### A run another instance drives stays current here
 
@@ -112,14 +115,37 @@ found the run on disk:
 
 - It re-reads the whole chain (the idea and its items) from disk and adopts
   each run with its lease, as `factory_load_run` does.
-- A stage still `Running` gets `RELOAD_GRACE` (30 s) for its agent's status
-  record to show up, as after a restart. A stage whose result is already
-  written (the screenshot's case) is consumed on the next tick, and the run
-  moves on.
+- A stage whose result is already written (the screenshot's case) is
+  consumed on the next tick, and the run moves on.
 - A stage interrupted before it got its tab parks for Retry and is
   announced, as startup does (`factory_parked`).
 - The run bar loses the "(another openOrchestra instance is running it)"
   suffix and gets its buttons.
+
+**Not while its agent is alive in a tab this instance does not have.** The
+tick parks a `Running` stage whose tab is not open here
+(`tick_decision`: `!tab_open` gives `Park(StallCause::TabClosed)`), and
+`factory_tab_open` only knows this instance's panes and its loaded
+`panes_state`. A stage the old holder launched is usually in neither
+(tab 1302 was in neither). Taking it over mid-turn would park a working
+run, and a Retry would then start a second agent in the same worktree
+beside the live one. So a `Running` stage with a tab is taken over only
+when one of these holds:
+
+- its result file has content (the tick applies it before looking at the
+  tab);
+- its tab is open here (`factory_tab_open(member_key, tab_id)`);
+- its tmux session is gone (`tmux::session_exists` on
+  `tmux::session_name(..)` for that tab returns `Some(false)`): nothing can
+  finish the stage, and parking it as tab closed is right, as a restart
+  would do today.
+
+Otherwise the run stays unheld and refreshed, still shows RUNNING, and the
+check runs again on the next refresh, so the run is taken over once the
+agent writes its result. A `Running` stage with no tab (a foreman stage or
+CI watch) and every non-running state are taken over at once, as startup
+would. When `session_exists` cannot tell (`None`: tmux timed out), wait for
+the next refresh.
 
 Runs whose task is archived or missing in this instance's task store are not
 taken over.
@@ -162,6 +188,9 @@ All paths are under `crates/harness-app/src/workspace/`.
     (`adopt_run` with `lease: None`);
   - drop a run whose `run.json` is gone;
   - then run the takeover (section 3) for each run whose lease was free.
+- When any run of a worktree changed, call `refresh_agent_status` for that
+  worktree: `agent_status` is a cache, and `factory_finished_tab` (which
+  it leaves out) now answers from the refreshed runs.
 - `cx.notify()` when anything changed, so the sidebar and bar repaint.
 
 The refresh is driven by the tick, not by `ensure_factory_refresh`, which
@@ -173,6 +202,10 @@ on screen.
 - Add `factory_take_over(&mut self, run_id, cx)`. Like `factory_load_run`,
   but for a run that is already loaded unheld:
   - return if the task is missing or archived;
+  - return (try again next refresh) if the run's current stage is
+    `Running` with a `tab_id`, its result file is empty, its tab is not
+    open here and its tmux session is not known to be gone (see Behavior).
+    The tmux check runs on the background read, not the UI thread;
   - `lease_run` the run (through the gated wrapper). `Ok(None)`: another
     instance got it first, stay unheld;
   - re-read the runs dir and, for each run of the chain (`chain_root`),
@@ -223,6 +256,14 @@ drives, saves or keeps the Mac awake for a run it does not hold.
   screenshot's 11:40 to 11:45 gap). If the requester answers no, drop
   section 3 and its validation items. The refresh then still keeps the row
   and bar current, and the bar keeps its "another instance" suffix.
+  Trade-off with Dev and release both open: once both builds have this
+  change, quitting one hands its runs to the other within about 5 s, and
+  the relaunched one then shows them as driven elsewhere. Runs keep going
+  instead of stalling, but which app drives them follows who stayed open.
+- **No mid-turn takeover** (assumption). A stage whose agent is still
+  alive in a tab this instance does not have is left to finish; this
+  instance takes over once its result is written or its tmux session is
+  gone. Taking it over earlier parks the working run as tab closed.
 - **Stage tabs another instance opened are not adopted into this
   instance's pane** (assumption, listed in `open_questions`). The pill
   rule covers the row without it, and the factory already reads a stage's
@@ -262,15 +303,24 @@ drives, saves or keeps the Mac awake for a run it does not hold.
       consumes the result and moves the run to its next stage.
 - [ ] Unit test (takeover): a lease that another holder still has is not
       taken, and the run stays unheld and is not saved.
+- [ ] Unit test (takeover guard, as a pure decision function): a free
+      lease on a `Running` stage with a tab, an empty result, the tab not
+      open here and its tmux session alive or unknown is **not** taken
+      over. The same with the result written, the tab open here, or the
+      session gone **is** taken over. A foreman stage and a non-running
+      state are taken over.
+- [ ] After a refresh changes a run, the worktree's `agent_status` is
+      recounted (`refresh_agent_status`).
 - [ ] A run of an archived task is never taken over.
 - [ ] No refresh work is started when every loaded run is held, and at most
       one refresh is in flight.
 - [ ] Manual check, in an isolated scratch app per the repo's notes (never
       the user's running Dev app): start a factory run in instance A, open
       instance B on the same data. B's row shows RUNNING and follows A's
-      stage changes within about 5 s. Quit A while a stage runs: within
-      about 5 s B drops the "another openOrchestra instance" suffix and
-      drives the run on.
+      stage changes within about 5 s. Quit A while a stage's agent works:
+      B keeps showing RUNNING, does not park the run, and takes it over
+      within about 5 s of the agent writing its result (the suffix goes,
+      the run moves on). No second agent is started in the worktree.
 - [ ] Any new app text has no em-dashes and no Oxford commas.
 - [ ] A `CHANGELOG.md` Unreleased line describes the fix.
 - [ ] `cargo clippy` and `cargo test`, run from `crates/harness-app`
