@@ -517,12 +517,13 @@ Each one is its own design, plan and PR.
      minutes later (a sleeping Mac was not tried). That bounds the
      "paid environment nobody knows is running" anti-goal. Check it by
      killing only the script (`kill -9`) while the tunnel is idle and
-     seeing the sandbox leave `sbx --cloud ls` within the TTL plus a
-     couple of minutes, counted from the kill. The margin covers the
-     deadline only moving about once a minute while connected and the
-     deletion landing about 10 s after the deadline. Use `delete`,
-     not `stop`: a stopped sandbox wakes on any SSH or `exec`, so a retry
-     loop would quietly resume it and its billing. The docs say a sandbox
+     polling `sbx --cloud ttl --json <id>` until it says `not found`, the
+     same signal Stop waits for, within the TTL plus a couple of minutes,
+     counted from the kill. Polling does not move the deadline. The
+     margin covers the deadline only moving about once a minute while
+     connected and the deletion landing about 10 s after the deadline.
+     Use `delete`, not `stop`: a stopped sandbox wakes on any SSH or
+     `exec`, so a retry loop would quietly resume it and its billing. The docs say a sandbox
      cannot pass 24 hours from creation (not tested). If so, the
      environment then ends, and Start makes a new one.
    - **One SSH connection** through the script's own `ssh -F` file (not
