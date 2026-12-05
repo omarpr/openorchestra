@@ -1190,22 +1190,27 @@ impl HarnessWorkspace {
         launched: Launched,
         port: u16,
     ) -> bool {
-        let this_start = self
+        let mut this_start = self
             .envs
             .store
             .get(name)
             .is_some_and(|r| r.open && r.tab_id == tab_id);
         let stopping = self.envs.stops.contains_key(name);
         // Past NotRun, the launches it replaced were confirmed ended: they
-        // are retired only now.
+        // are retired only now. The same transaction says whether the
+        // record is still this launch's as the file has it, which the
+        // cache may not know yet (the other instance's Start or stop).
         if !matches!(launched, Launched::NotRun(_)) {
-            let retired = self.envs.store.update(|s| {
-                if let Some(r) = s.get_mut(name).filter(|r| r.tab_id == tab_id) {
+            let retired = self.envs.store.update(|s| match s.get_mut(name).filter(|r| r.tab_id == tab_id) {
+                Some(r) => {
                     r.retiring.clear();
+                    r.open
                 }
+                None => false,
             });
-            if let Err(e) = retired {
-                log::warn!("environment {name}: could not save its launch: {e}");
+            match retired {
+                Ok(fresh) => this_start = fresh,
+                Err(e) => log::warn!("environment {name}: could not save its launch: {e}"),
             }
         }
         match launched {
