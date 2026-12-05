@@ -1,6 +1,7 @@
 # Task environments
 
-Status: proposed on 2026-12-05. Nothing implemented yet. This is the umbrella
+Status: proposed on 2026-12-05. Nothing implemented yet. Milestone 2 (the
+`sbx` spike) is done; its answers are below. This is the umbrella
 plan; each milestone below gets its own design in `docs/superpowers/specs/`
 before it is built.
 
@@ -13,8 +14,11 @@ Docker Sandboxes (`sbx`) as the backend they prefer. That the environment
 runs off the Mac is the author's reading of the owner's words (see Intent),
 shown to the owner and not corrected.
 
-Facts about `sbx` and Fly below come from their documentation as read on
-2026-12-05. Nothing was run: `sbx` is not installed on the development Mac.
+Facts about Fly below come from its documentation as read on 2026-12-05.
+Facts about `sbx` were first read from its documentation, then tested by the
+milestone 2 spike on 2026-12-05 with `sbx` v0.55.0 on the development Mac.
+See [`sbx` spike results](#sbx-spike-results-milestone-2). Where the two
+disagree, the spike wins.
 
 ## Intent
 
@@ -252,10 +256,11 @@ first lines what it sends where. Planned: `sbx`, then Fly.
 
 - **Fit.** One sandbox per environment, sized from 1 vCPU / 2 GB to
   16 vCPU / 32 GB, created and removed from the CLI without prompts.
-- **Private access is possible but unconfirmed.** `sbx --cloud setup ssh`
-  writes an SSH alias so `ssh sbx_ID@sbx_cloud` connects. It is marked
-  experimental. The docs do not say whether port forwarding or `rsync` work
-  over it. If they do, `sbx` gets a private `localhost` link and live sync.
+- **Private access works (tested).** `sbx --cloud setup ssh` writes an SSH
+  alias so `ssh sbx_ID@sbx_cloud` connects. It is marked experimental. The
+  docs do not say whether port forwarding or `rsync` work over it. The spike
+  found that both do, so `sbx` gets a private `localhost` link and live
+  sync. The SSH gateway was not fully reliable during the spike.
 - **Published links are public.** `sbx --cloud port publish` returns a public
   HTTPS URL. The docs say: "Treat an exposed URL as a public endpoint."
 - **No sync of its own.** `sbx cp` is a point-in-time copy that does not keep
@@ -263,13 +268,16 @@ first lines what it sends where. Planned: `sbx`, then Fly.
 - **It expires.** The default lifetime is 1 hour. `--ttl` accepts up to the
   account's maximum or `none`. Extending an existing sandbox cannot pass 24
   hours from creation. `--on-timeout` is `stop`, `restart` or `delete`.
-  Compute is not billed while stopped.
+  Compute is not billed while stopped. The spike found that the deadline
+  slides while a client is connected, and that this account refuses `none`.
 - **Compose caveat.** Inside a cloud sandbox, Docker healthchecks can read
   the wrong filesystem, so services waiting on `service_healthy` can block.
+  The spike did not hit this with the images it tried.
 - **Cost and account.** It needs a Docker sign-in and a Docker Agentic
-  Platform subscription. A 2 vCPU / 4 GB sandbox is listed at $0.14 an hour.
-- **The CLI is before version 1** (v0.53 on the product page), with breaking
-  flag changes noted at v0.48.
+  Platform subscription. A 2 vCPU / 4 GB sandbox is listed at $0.14 an hour,
+  billed by the second.
+- **The CLI is before version 1** (v0.53 on the product page, v0.55.0 used
+  by the spike), with breaking flag changes noted at v0.48.
 
 ### Docker Sandboxes local (`sbx`)
 
@@ -287,6 +295,148 @@ take load off the laptop, so it is a variant and not the goal.
   `fly proxy <local>:<remote>` forwards a local port over WireGuard.
 - `fly apps destroy <name> --yes` removes it.
 - The pages read do not name a non-interactive way to create the app.
+
+## `sbx` spike results (milestone 2)
+
+Run on 2026-12-05 from the development Mac with `sbx` v0.55.0, signed in
+with the owner's Docker account and subscription. Every sandbox used the
+`shell` agent. Cloud sandboxes were micro (1 vCPU / 2 GB) or small
+(2 vCPU / 4 GB), each with a short `--ttl`. All were removed at the end, and
+`sbx --cloud ls`, `sbx ls` and `sbx --cloud volume ls` were empty. The
+spike was one afternoon, so its numbers are a few runs each, not a
+benchmark.
+
+### The answers
+
+1. **Port forwarding and `rsync` over `ssh sbx_ID@sbx_cloud`: yes, both
+   work.**
+   - `ssh -N -L <local>:localhost:<port>` reached a Python server inside
+     the sandbox and a port published by a compose stack inside it. Four
+     SSH sessions to one sandbox at once all worked.
+   - The `shell` image has no `rsync`. `sudo apt-get install -y rsync`
+     added it in 13 s (the `agent` user has passwordless `sudo`). After
+     that, `rsync -a --delete` from the Mac's built-in `openrsync`
+     (protocol 29) to `rsync` 3.5.0 worked. It kept file modes and mtimes,
+     handled deletions and symlinks, and the second run sent only the
+     changes. A 5 MB file plus 500 small files took 4 s the first time.
+   - An incremental `rsync` took 2 to 5 s when it opened its own SSH
+     connection, and 0.9 s when it shared one already-open connection
+     (`ControlMaster`) that also carried the `-L` forward.
+   - **The gateway was flaky.** `ssh.sandboxes-cloud.docker.com` resolves
+     to three addresses. After about 20 minutes of the spike, two of them
+     stopped answering on port 22 from the development Mac, and new
+     connections failed after about 20 s with `dial gateway
+     ssh.sandboxes-cloud.docker.com:22: ... i/o timeout`. The third
+     address kept working, so retries got through. Connect time went from
+     1 s to about 8 s in the same period. `sbx --cloud exec` kept working
+     the whole time, because it does not use that gateway.
+   - **An open forward does not notice a stopped sandbox.** After
+     `sbx --cloud stop`, the service answered for about 15 s more. Then
+     each forwarded connection was closed with no response (curl got HTTP
+     code 000), but the `ssh -N -L` process stayed up for the two minutes
+     it was watched, even with `ServerAliveInterval=5`. The gateway keeps
+     the SSH session open.
+2. **`sbx --cloud exec -i` byte stream: clean.** 4 MB holding every byte
+   value plus random data went through `cat` and back with matching
+   SHA-256 hashes. Upload only and download only also matched. Nothing else
+   was printed on stdout. EOF on stdin ended the command, and exit status 42
+   came back as 42. It is a usable second route for sync (a `tar` stream)
+   but not a good tunnel: each `exec` takes about 2 s to start, which is
+   too slow to open one per browser connection. Two traps: an `exec` whose
+   client is killed exits 0, and an `exec` cut off by the sandbox stopping
+   prints `sandbox is not running (state: hibernating)` and also exits 0.
+3. **Create to a reachable service: about 12 s when the gateway behaves.**
+   `create` took 4.8 to 6 s (three runs). Starting a server with one `exec`
+   took 2.5 s. The first `-L` forward then answered in 5 s, for 12.3 s in
+   all. In the other timed run, SSH needed three tries because of the
+   gateway, and the total was 65.5 s. On another sandbox, the first forward
+   took about 19 s to answer. Restarting a stopped sandbox took 11 s.
+4. **A compose stack with healthchecks: it came up.** The stack had a
+   busybox service whose healthcheck tests for a file it writes after 5 s,
+   `postgres:16-alpine` checked with `pg_isready`, and a web service that
+   waits on both with `condition: service_healthy`. `docker compose up -d
+   --wait` finished in 12 s including image pulls (Docker 29.10.1, Compose
+   v5.8.1). A negative check confirmed that the healthchecks really ran:
+   a container checking for a missing file stayed `unhealthy` until the
+   file was created inside it, then turned `healthy`. The documented
+   healthcheck problem did not show up, but only these two images were
+   tried.
+5. **What a client sees when a sandbox expires.**
+   - **While any client is connected, it does not expire.** An attached
+     `exec` or an idle `ssh -N -L` with no traffic moves the deadline to
+     about now plus the TTL, about once a minute. Polling
+     `sbx --cloud ttl` or `sbx --cloud ls` does not. So a start script
+     that holds the tunnel keeps its sandbox alive until it lets go, or
+     until the 24-hour ceiling (`max_remaining_seconds`; not tested).
+   - **With nothing connected, `--on-timeout stop`** (also what you get
+     when the flag is left out): about 40 s after the deadline the sandbox
+     went to `stopping`, and 30 s later to `stopped`.
+     `sbx --cloud ttl --json` then shows `"stopped":true` and
+     `"expires_at":""`. A stop is a hibernation: on resume, uptime, files,
+     a background Python server and the running compose containers were
+     all still there. `inspect` shows `Auto-resume: enabled`. **Any new
+     SSH connection or `exec` wakes the sandbox in about 6 s** and starts
+     a new TTL. While it is still stopping, SSH says `channel 0: open
+     failed: administratively prohibited: sandbox is hibernating; reconnect
+     shortly`.
+   - **With nothing connected, `--on-timeout delete`**: the sandbox left
+     `sbx --cloud ls` within about 10 s of its deadline. After that,
+     `ttl` and `inspect` say `sandbox '<id>' not found` (exit 1), `exec`
+     says the same (exit 125), and SSH says `runtime not found` (exit
+     255).
+   - **A client connected through a stop** (tested with
+     `sbx --cloud stop`, which `--on-timeout stop` does too) sees what
+     answer 1 describes: the forward keeps listening but the service stops
+     answering, and an attached `exec` ends with exit 0.
+6. **`--ttl none`: not available on this account.** `create` refuses with
+   `--ttl none is not available: this account or its cloud server does not
+   allow sandboxes with no deadline`. The account allows a TTL from 15 s to
+   24 h, with either `--on-timeout stop` or `delete`.
+7. **What a working session costs: about $1 for a day of one task, at list
+   price.** Docker lists micro at $0.07 an hour, small (2 vCPU / 4 GB) at
+   $0.14, medium at $0.28, large at $0.56 and xl at $1.12, billed by the
+   second while running. An 8-hour day on a small sandbox is $1.12, so two
+   tasks with an environment each all day is about $2.24, or about $45 for
+   a month of 20 working days. A sandbox left behind by a crash costs at
+   most its idle TTL more if it deletes on timeout. These are list prices,
+   not a measured bill: the CLI has no usage command, and the account's
+   billing page was not read. The whole spike, about 50 sandbox-minutes,
+   comes to roughly $0.10 at these prices.
+8. **`sbx` beside OrbStack: no trouble seen.** `sbx diagnose` passed with
+   OrbStack running. A local sandbox (`--memory 2g --cpus 2`) was created
+   in 19 s. Its workspace was mounted live at the same path, so an edit on
+   the Mac showed up at once. Its port was published on `127.0.0.1`, and
+   Docker worked inside it. The Docker context stayed `orbstack`, no
+   context was added, and OrbStack's own 13 containers were running before
+   and after. `sbx` uses its own VM, not OrbStack's engine.
+
+### Other findings for milestone 3
+
+- **`sbx --cloud setup ssh` edits `~/.ssh/config`.** It adds
+  `Include ~/.ssh/sandboxes/config` at the top. That file holds a `Match`
+  block whose `ProxyCommand` is `sbx --cloud ssh-connect '%r' %h %p`, which
+  mints a short-lived certificate per sandbox under
+  `~/.ssh/sandboxes/<id>/`. The same block in a script's own file, used
+  with `ssh -F`, also worked, so a script does not need to touch the
+  user's SSH config. That test ran after `setup ssh` had written
+  `~/.ssh/sandboxes/known_hosts`. How a script gets the gateway's host key
+  without running `setup ssh` first was not checked.
+- **`ControlMaster` needs care.** The form that worked was a short
+  `ControlPath` under `/tmp` with the master run in the background without
+  `ssh -f`. Earlier tries with a long path and `-f` failed, and which of
+  the two caused it was not isolated.
+- **Use sandbox IDs, not names.** Right after a `create`, resolving a name
+  sometimes failed with the subscription error (`Cloud sandboxes require a
+  Docker Agentic Platform subscription`), although the account has one.
+  Every `create` also warned that it could not fetch cloud secrets, with
+  the same message. Commands given an `sbx_...` ID did not hit this.
+- **`sbx --cloud rm` needs `--force` in a script.** With `--no-input` and
+  without `--force` it refuses, because removal asks for confirmation.
+  `--force` also removes a sandbox with an open SSH connection. It took
+  about 1 s per sandbox.
+- **The `shell` image** is Debian 13 (Docker Hardened Images) on arm64,
+  with Python 3, git, curl, Docker and a 20 GB disk. `create --help` lists
+  `--platform linux/amd64`, which was not tried.
 
 ## Milestones
 
@@ -318,17 +468,64 @@ Each one is its own design, plan and PR.
    - What does a client see when a sandbox expires?
    - Is `--ttl none` available on the account?
    - What does a typical working session cost?
+   - Does `sbx` run alongside OrbStack without trouble?
    *Done when* the answers are written into this plan and the shape of
    milestone 3 is chosen. Milestone 1 does not wait for it.
+   **Done on 2026-12-05.** The answers are in
+   [`sbx` spike results](#sbx-spike-results-milestone-2), and the shape is
+   the recommendation under milestone 3.
 3. **`sbx` scripts.** A ready-made start and stop pair for `sbx --cloud`,
-   with a switch for local `sbx`. If the spike confirms SSH forwarding and
-   `rsync`, it syncs live and the link is private. If not, it copies a
-   snapshot with `sbx cp`, relies on Redeploy, and the owner decides whether
-   a public link behind an explicit per-environment action is acceptable.
+   with a switch for local `sbx`. Before the spike this said: if SSH
+   forwarding and `rsync` work, sync live with a private link; if not, copy
+   a snapshot with `sbx cp` and rely on Redeploy. The spike found that both
+   work.
+
+   **Recommended shape: live sync with a private link (my call, from the
+   spike; the owner may overrule it).** In outline:
+
+   - **Create** with `sbx --no-input --cloud create --name
+     $HARNESS_ENV_NAME --on-timeout delete --ttl 30m shell` (size from the
+     project), and report its `sbx_...` ID as `id=` at once. Use the ID,
+     not the name, from then on.
+   - **The TTL works as an idle timeout.** The start script's open SSH
+     connection keeps moving the deadline, so the sandbox lives while the
+     script runs. If the script dies or the Mac crashes, the sandbox
+     should delete itself about 30 minutes later (a sleeping Mac was not
+     tried). That bounds the
+     "paid environment nobody knows is running" anti-goal. Use `delete`,
+     not `stop`: a stopped sandbox wakes on any SSH or `exec`, so a retry
+     loop would quietly resume it and its billing. An environment still
+     cannot pass 24 hours. After that it ends, and Start makes a new one.
+   - **One SSH connection** through the script's own `ssh -F` file (not
+     `sbx --cloud setup ssh`, which edits `~/.ssh/config`), as a
+     `ControlMaster`. It carries `-L $HARNESS_ENV_PORT:localhost:<port>`
+     and every `rsync`. The link is `localhost`, so it is private, and the
+     Ports tab's Tailscale share applies as planned.
+   - **Live sync** by running `rsync -a --delete` over that connection when
+     the worktree changes, about 1 s per change. Install `rsync` in the
+     sandbox at start (13 s), or use a template that has it.
+   - **Retry and watch.** Reconnect SSH with backoff, because the gateway
+     dropped connections during the spike. An open forward does not notice
+     that the sandbox has gone, and `exec`'s exit status cannot be trusted
+     for this, so the script polls `sbx --cloud ttl --json <id>`. `not
+     found` means the sandbox is gone: report `gone=1` and exit, which shows
+     Ended. Report `expires=` from `expires_at`.
+   - **Stop** runs `sbx --no-input --cloud rm --force <id>`, treats `not
+     found` as success too, and reports `gone=1` on success.
+   - **Fallback, not in the first version:** if the SSH gateway stays
+     unreachable, `sbx --cloud exec -i` can still carry a `tar` stream for
+     sync, but there is no private link without SSH.
+
+   Snapshot with Redeploy, and a public link behind a per-environment
+   action, are not needed for `sbx`. Fly (milestone 4) stays a snapshot
+   backend.
+
    *Done when* a real project of the owner's runs for two tasks at once on
    `sbx` cloud with no containers on the laptop, each link opens privately,
    an expired sandbox shows as Ended, and archiving both tasks leaves
-   `sbx --cloud ls` empty.
+   `sbx --cloud ls` empty. A sandbox with its script attached does not
+   expire, so the Ended check removes the sandbox from outside with
+   `sbx --cloud rm`, which the script's poll then reports.
 4. **Fly scripts** (optional; the owner decides whether it is wanted). The
    same as milestone 3 for Fly, as a snapshot backend.
    *Done when* the same two-task check passes on Fly and `fly apps list`
@@ -363,8 +560,14 @@ Each one is its own design, plan and PR.
   milestone 3.
 - **The unconfirmed design.** Start on demand, the foreground rule, Redeploy,
   one environment per member repo and the Ports tab placement are proposals.
-- **Whether SSH into a cloud sandbox carries forwarding and `rsync`.**
-  Milestone 2.
+- ~~**Whether SSH into a cloud sandbox carries forwarding and `rsync`.**~~
+  Answered by milestone 2: it does.
+- **How reliable the `sbx` SSH gateway is.** Two of its three addresses
+  stopped answering during the spike. One afternoon is not enough to say
+  whether that is normal. Milestone 3 retries, and the owner's real use
+  will tell.
+- **The live-sync shape for milestone 3** is the spike author's
+  recommendation. The owner may still choose snapshot with Redeploy.
 - **Secrets.** A running project usually needs environment values. This plan
   leaves them to the script and the backend's own store. Whether the app
   should help is undecided.
