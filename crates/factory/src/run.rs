@@ -1030,19 +1030,10 @@ impl Run {
         }
         // The note the attempt left began with, then the answers it was
         // given in place: the fresh attempt's note.
-        let carried: Vec<String> = match self.current().filter(|a| a.stage == stage) {
-            Some(a) => a
-                .inputs
-                .get("feedback")
-                .filter(|f| *f != "(none)")
-                .or_else(|| a.inputs.get("note"))
-                .cloned()
-                .into_iter()
-                .chain(a.exchanges.iter().map(|x| exchange_note(&x.question, &x.answer)))
-                .collect(),
-            None => Vec::new(),
-        };
-        self.pending_note = (!carried.is_empty()).then(|| carried.join("\n\n"));
+        self.pending_note = self
+            .current()
+            .filter(|a| a.stage == stage)
+            .and_then(|a| carried_note(bp, a));
         // The attempt left did no round's work: a capped stage is granted
         // one more, so the switch costs it none.
         if bp.stage(&stage).is_some_and(|s| s.max_rounds.is_some()) {
@@ -1876,6 +1867,24 @@ pub fn chain_hold(items: &mut [Run], idea: &str, failed: u32) {
 
 /// The note a new attempt gets for a question its stage asked and the
 /// answer given.
+/// What `a` was told: the owner's note it began with, then the answers it
+/// was given in place, for a fresh attempt that takes its place. The note
+/// is the `feedback` input when that is a field rather than another stage's
+/// outputs (a stage may be named `feedback`), else the `note` input.
+fn carried_note(bp: &Blueprint, a: &StageAttempt) -> Option<String> {
+    let feedback = a
+        .inputs
+        .get("feedback")
+        .filter(|f| *f != "(none)" && !bp.stages.contains_key("feedback"));
+    let carried: Vec<String> = feedback
+        .or_else(|| a.inputs.get("note"))
+        .cloned()
+        .into_iter()
+        .chain(a.exchanges.iter().map(|x| exchange_note(&x.question, &x.answer)))
+        .collect();
+    (!carried.is_empty()).then(|| carried.join("\n\n"))
+}
+
 fn exchange_note(question: &str, answer: &str) -> String {
     format!("You asked: {question}\nThe answer: {answer}")
 }
@@ -4355,6 +4364,25 @@ mod tests {
         let before = limited.clone();
         assert_eq!(limited.switch_agent(&bp, "claude-code", "codex", "4"), Step::Park);
         assert_eq!(limited, before);
+    }
+
+    #[test]
+    fn the_owner_note_is_carried_even_with_a_stage_named_feedback() {
+        let (bp, run) = fix_on_codex();
+        let mut a = run.current().unwrap().clone();
+        a.inputs.insert("note".into(), "Use View".into());
+        a.inputs.insert("feedback".into(), "the review stage's findings".into());
+        // A stage named feedback: that input is its outputs, the note is
+        // the owner's.
+        let mut named = bp.clone();
+        let any = named.stages.values().next().unwrap().clone();
+        named.stages.insert("feedback".into(), any);
+        assert_eq!(carried_note(&named, &a).as_deref(), Some("Use View"));
+        // A feedback field: it holds the owner's note.
+        a.inputs.insert("feedback".into(), "Put it in View".into());
+        assert_eq!(carried_note(&bp, &a).as_deref(), Some("Put it in View"));
+        a.inputs.insert("feedback".into(), "(none)".into());
+        assert_eq!(carried_note(&bp, &a).as_deref(), Some("Use View"));
     }
 
     #[test]
