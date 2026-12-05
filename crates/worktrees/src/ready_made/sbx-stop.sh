@@ -181,7 +181,10 @@ lock_secrets() {
 		sleep 0.2
 	done
 }
-unlock_secrets() { [ "$(lock_holder)" = "$$" ] && rm -f "$STATE/sbx-secrets.lock"; }
+unlock_secrets() {
+	[ "$(lock_holder)" = "$$" ] && rm -f "$STATE/sbx-secrets.lock"
+	return 0
+}
 # What to run to remove secret $1 (placeholder $2) by hand: the record goes
 # with the task once it is archived, and then nothing tries again.
 rm_hint() {

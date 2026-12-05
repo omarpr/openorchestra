@@ -749,20 +749,31 @@ fn stop_after_the_lock_holder_removed_the_record_finds_nothing_to_do() {
     assert!(lock.symlink_metadata().is_err());
 }
 
+/// The lock code of a script: from lock_holder through unlock_secrets.
+fn lock_code(script: &str) -> &str {
+    let from = script.find("# The pid holding the secrets lock").unwrap();
+    let to = script[from..].find("\nunlock_secrets()").unwrap() + from;
+    let to = script[to..].find("\n}\n").unwrap() + to + 3;
+    &script[from..to]
+}
+
+// The contention tests run Stop's copy: Start's must be the same but for
+// the pid it holds the lock as.
+#[test]
+fn start_and_stop_share_the_lock_code() {
+    assert_eq!(lock_code(SBX.start).replace("$SCRIPT_PID", "$$"), lock_code(SBX.stop));
+}
+
 /// The lock functions of the stop script (the start script has the same),
 /// run by `contenders` processes at once in `state`, each holding the lock
 /// for 0.2 s. The log has "in <pid>" and "out <pid>" lines.
 fn contend_for_the_lock(state: &Path, contenders: usize) -> String {
-    let stop = SBX.stop;
-    let from = stop.find("# The pid holding the secrets lock").unwrap();
-    let to = stop[from..].find("\nunlock_secrets()").unwrap() + from;
-    let to = stop[to + 1..].find('\n').unwrap() + to + 2;
     let script = state.join("contender.sh");
     fs::write(
         &script,
         format!(
             "STATE=\"$1\"\nLOCK_PID=$$\n{}\nlock_secrets 30 || {{ echo \"fail $$\" >>\"$STATE/log\"; exit 1; }}\necho \"in $$\" >>\"$STATE/log\"\nsleep 0.2\necho \"out $$\" >>\"$STATE/log\"\nunlock_secrets\n",
-            &stop[from..to]
+            lock_code(SBX.stop)
         ),
     )
     .unwrap();
