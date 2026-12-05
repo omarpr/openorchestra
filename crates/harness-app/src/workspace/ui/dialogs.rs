@@ -529,7 +529,7 @@ mod tests {
     fn the_approval_prompt_is_worded_for_what_it_runs() {
         let setup = hook_trust_words(&AfterTrust::Setup { autostart: false }, "web");
         assert_eq!(setup, ("Run setup scripts from web?".to_string(), "Don't run", "Trust and run"));
-        let start = AfterTrust::Start { task_id: "t".into(), repo: "web".into(), redeploy: false };
+        let start = AfterTrust::Start { task_id: "t".into(), repo: "web".into(), redeploy: false, auto: false };
         assert_eq!(
             hook_trust_words(&start, "web"),
             (

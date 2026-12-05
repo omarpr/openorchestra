@@ -219,7 +219,7 @@ impl HarnessWorkspace {
                 b = b.on_click(cx.listener(move |ws, _, window, cx| {
                     cx.stop_propagation();
                     match action {
-                        EnvAction::Start => ws.env_start(&task_id, &repo, false, window, cx),
+                        EnvAction::Start => ws.env_start(&task_id, &repo, false, false, window, cx),
                         EnvAction::Redeploy => {
                             if let Some(n) = &name {
                                 ws.env_redeploy(n, window, cx)

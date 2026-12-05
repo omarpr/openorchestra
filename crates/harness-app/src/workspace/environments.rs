@@ -225,6 +225,12 @@ pub(crate) fn launch_grace(
     false
 }
 
+/// Whether a Start is refused for the record as the store has it now: an
+/// auto-start never starts over an open one (a Redeploy nobody asked for).
+pub(crate) fn auto_start_refused(auto: bool, current: Option<&EnvRecord>) -> bool {
+    auto && current.is_some_and(|r| r.open)
+}
+
 /// A Start pressed for `repo` on `task_id`: it no longer waits for setup to
 /// start with the task.
 pub(crate) fn consume_pending(pending: &mut Vec<PendingAutoStart>, task_id: &str, repo: &str) {
@@ -835,9 +841,11 @@ impl HarnessWorkspace {
                 for repo in repos {
                     // One started on demand while setup ran is not started
                     // again: that would be a Redeploy nobody asked for.
+                    // The store's own check, in the Start's transaction, also
+                    // sees one the other instance started since this read.
                     let open = self.envs.store.find(task_id, &repo).is_some_and(|r| r.open);
                     if self.envs.settings.start_with_task(&repo) && !open {
-                        self.env_start(task_id, &repo, false, window, cx);
+                        self.env_start(task_id, &repo, false, true, window, cx);
                     }
                 }
             }
@@ -865,12 +873,15 @@ impl HarnessWorkspace {
     }
 
     /// Start (or, with `redeploy`, restart without stop) `repo`'s
-    /// environment on `task_id`.
+    /// environment on `task_id`. An `auto` start (by the Start with the
+    /// task switch) starts nothing over an open record: that would be a
+    /// Redeploy nobody asked for.
     pub(crate) fn env_start(
         &mut self,
         task_id: &str,
         repo: &str,
         redeploy: bool,
+        auto: bool,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
@@ -921,6 +932,7 @@ impl HarnessWorkspace {
                         task_id: task_id.to_string(),
                         repo: repo.to_string(),
                         redeploy,
+                        auto,
                     },
                 });
                 self.set_note("start is waiting for you to approve the project's scripts".into());
@@ -981,6 +993,11 @@ impl HarnessWorkspace {
                 return Err(format!("environment {repo}: its task is being archived or removed"));
             }
             let previous = s.find(task_id, repo).cloned();
+            // Open as the file is now (maybe by the other instance): an
+            // auto-start leaves it be.
+            if auto_start_refused(auto, previous.as_ref()) {
+                return Err(String::new());
+            }
             let name = match &previous {
                 Some(rec) => rec.name.clone(),
                 None => task_env::env_name(&task.slug, repo, &s.names()),
@@ -1033,6 +1050,11 @@ impl HarnessWorkspace {
         // closed), to put back if nothing of this Start runs.
         let (rec, previous, hold) = match saved {
             Ok(Ok(saved)) => saved,
+            // An auto-start of an environment already open: nothing to say.
+            Ok(Err(e)) if e.is_empty() => {
+                cx.notify();
+                return;
+            }
             Ok(Err(e)) => {
                 self.set_error_note(e);
                 cx.notify();
@@ -1287,7 +1309,7 @@ impl HarnessWorkspace {
         let Some(rec) = self.envs.store.get(name).cloned() else {
             return;
         };
-        self.env_start(&rec.task_id, &rec.repo, true, window, cx);
+        self.env_start(&rec.task_id, &rec.repo, true, false, window, cx);
     }
 
     /// Stop `name` (Retry too): run its stop copy off-thread, then end its
@@ -1847,6 +1869,16 @@ mod tests {
         );
         report.url = Some("https://x.dev".into());
         assert_eq!(env_link(&r, &report, EnvState::LeftRunning).as_deref(), Some("https://x.dev"));
+    }
+
+    #[test]
+    fn an_auto_start_never_starts_over_an_open_record() {
+        let mut r = rec();
+        assert!(auto_start_refused(true, Some(&r)), "open, maybe by the other instance");
+        assert!(!auto_start_refused(false, Some(&r)), "Start on Failed or Left running, and Redeploy");
+        r.open = false;
+        assert!(!auto_start_refused(true, Some(&r)));
+        assert!(!auto_start_refused(true, None));
     }
 
     #[test]

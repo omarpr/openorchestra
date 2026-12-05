@@ -1349,6 +1349,8 @@ pub(crate) enum AfterTrust {
         task_id: String,
         repo: String,
         redeploy: bool,
+        /// Started by the Start with the task switch.
+        auto: bool,
     },
 }
 
