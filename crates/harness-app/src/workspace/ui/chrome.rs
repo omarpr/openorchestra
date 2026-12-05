@@ -262,8 +262,15 @@ impl HarnessWorkspace {
             .tooltip(tip("CPU and memory, with each worktree's share"))
             .child(part("CPU", &cpu_hist, cpu, hx.accent))
             .child(part("MEM", &mem_hist, mem, hx.green))
-            // Stop here so a double-click on the chip doesn't also zoom the
-            // window through the bar's title-bar handler.
+            // Stop the press here, as the remote chip does: reaching the bar
+            // it would arm the window drag, and moving before release would
+            // move the window instead of clicking the chip.
+            .on_mouse_down(
+                MouseButton::Left,
+                cx.listener(|_, _: &MouseDownEvent, _, cx| cx.stop_propagation()),
+            )
+            // And the click, so a double-click on the chip doesn't also zoom
+            // the window through the bar's title-bar handler.
             .on_click(cx.listener(|ws, _, window, cx| {
                 cx.stop_propagation();
                 ws.toggle_stats_popover(window, cx);
