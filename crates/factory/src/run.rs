@@ -1868,6 +1868,30 @@ impl Run {
         );
         self.fail(&stage_name, reason.to_string())
     }
+
+    /// End the run from its running app stage, whatever the stage's routes:
+    /// its attempt is Done, routed to the end with `outputs`, and the run is
+    /// `Completed` (not held), so an item's chain goes on past it. For work
+    /// that finished outside the run, such as its PR merged by hand while
+    /// CI was watched. `Park`, changing nothing, unless running.
+    pub fn foreman_end(&mut self, outputs: BTreeMap<String, serde_json::Value>, now: &str) -> Step {
+        if self.running_stage().is_none() {
+            return Step::Park;
+        }
+        self.finish_current(
+            StageResult::Done {
+                next: Some(END.to_string()),
+                outputs,
+            },
+            now,
+        );
+        self.paused = false;
+        self.limit_streak = 0;
+        self.parked_on = None;
+        self.skill_review = None;
+        self.state = RunState::Completed;
+        Step::Finish
+    }
 }
 
 /// The branch item `k` (1-based) of an idea on `task_branch` works on:
@@ -5236,6 +5260,45 @@ mod tests {
         assert_eq!(HOLD_COULD_NOT_RUN, "The app could not run for verification");
         assert_eq!(HOLD_NOT_ATTACHED, "Proof could not be attached");
         assert_eq!(HOLD_CHANGED, "Changed after verification");
+    }
+
+    #[test]
+    fn a_run_ended_at_its_ci_watch_is_completed_and_releases_the_chain() {
+        let bp = Blueprint::builtin_named("Request to Ready PR").unwrap();
+        let (_, _, mut a) = split_into(3);
+        a[0].start_queued(&bp, T);
+        // Only a running run can be ended.
+        let mut waiting = a[0].clone();
+        waiting.state = RunState::NeedsYou {
+            stage: "implement".into(),
+            question: "q".into(),
+        };
+        assert_eq!(waiting.foreman_end(BTreeMap::new(), T), Step::Park);
+        assert!(matches!(waiting.state, RunState::NeedsYou { .. }));
+        // monitor_ci has no route to the end, yet the run ends there.
+        a[0].state = RunState::Running {
+            stage: "monitor_ci".into(),
+        };
+        a[0].current_mut().unwrap().stage = "monitor_ci".into();
+        let outputs = BTreeMap::from([("outcome".to_string(), serde_json::json!("merged"))]);
+        let later = "2026-11-26T12:00:00Z";
+        assert_eq!(a[0].foreman_end(outputs.clone(), later), Step::Finish);
+        assert_eq!(a[0].state, RunState::Completed);
+        assert_eq!(a[0].held, None);
+        assert_eq!(a[0].marked_done_at, None);
+        let cur = a[0].current().unwrap();
+        assert_eq!(cur.finished_at.as_deref(), Some(later));
+        assert_eq!(
+            cur.result,
+            Some(StageResult::Done {
+                next: Some(END.into()),
+                outputs,
+            })
+        );
+        // Completed: ending it again changes nothing, and item 2 is queued.
+        assert_eq!(a[0].foreman_end(BTreeMap::new(), T), Step::Park);
+        assert_eq!(chain_advance(&mut a, "r1", 1, later).as_deref(), Some("r1-2"));
+        assert_eq!(a[1].state, RunState::Queued { since: later.into() });
     }
 
     #[test]

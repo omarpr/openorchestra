@@ -541,21 +541,27 @@ pub(crate) fn pr_url(bp: Option<&Blueprint>, run: &Run) -> Option<String> {
         })
 }
 
-/// Whether the latest foreman (app) stage attempt that recorded a `pr` output says the
-/// PR was marked ready; runs from before the output existed read as draft.
-fn pr_marked_ready(bp: Option<&Blueprint>, run: &Run) -> bool {
-    let Some(bp) = bp else { return false };
+/// What the latest foreman (app) stage attempt that recorded a `pr` output
+/// says of the PR: `ready` (marked ready), `merged` (merged by hand while
+/// CI was watched) or `draft`. Runs from before the output existed read as
+/// draft.
+fn pr_state_word(bp: Option<&Blueprint>, run: &Run) -> &'static str {
+    let Some(bp) = bp else { return "draft" };
     run.attempts
         .iter()
         .rev()
         .filter(|a| bp.stage(&a.stage).is_some_and(|s| bp.is_foreman(s)))
         .find_map(|a| match &a.result {
             Some(StageResult::Done { outputs, .. }) => outputs.get("pr").map(|v| {
-                ::factory::value_text(v).trim() == "ready"
+                match ::factory::value_text(v).trim() {
+                    "ready" => "ready",
+                    "merged" => "merged",
+                    _ => "draft",
+                }
             }),
             _ => None,
         })
-        .unwrap_or(false)
+        .unwrap_or("draft")
 }
 
 /// Whether `url` is an `https://` or `http://` URL (the scheme in any
@@ -650,7 +656,7 @@ pub(crate) fn row_line(bp: Option<&Blueprint>, run: &Run, now_secs: u64) -> Stri
         }
         RunState::Completed => match pr_url(bp, run) {
             Some(url) => {
-                let state = if pr_marked_ready(bp, run) { "ready" } else { "draft" };
+                let state = pr_state_word(bp, run);
                 match pr_number(&url) {
                     Some(n) => format!("PR #{n} {state}"),
                     None => format!("PR {state}"),
@@ -3268,7 +3274,16 @@ pub(crate) mod tests {
         };
         assert_eq!(pr_line(Some("ready")), "PR #2 ready");
         assert_eq!(pr_line(Some("draft")), "PR #2 draft");
+        assert_eq!(pr_line(Some("merged")), "PR #2 merged");
         assert_eq!(pr_line(None), "PR #2 draft");
+        // Merged by hand while CI was watched: the run ended at monitor_ci.
+        let mut r = run("r", "1", RunState::Completed);
+        r.attempts.push(attempt(
+            "monitor_ci",
+            "1",
+            done("end", &[("pr_url", "https://github.com/o/r/pull/3"), ("pr", "merged")]),
+        ));
+        assert_eq!(row_line(Some(&Blueprint::builtin_named("Request to Ready PR").unwrap()), &r, 0), "PR #3 merged");
         let mut r = run("r", "1", RunState::Completed);
         r.attempts.push(attempt("handoff", "1", done("end", &[])));
         assert_eq!(row_line(Some(&Blueprint::builtin()), &r, 0), "answered, no change");

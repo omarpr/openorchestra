@@ -11,8 +11,8 @@ use ::factory::{
 };
 use super::factory_ci::{
     CI_LOGS_TIMEOUT, CI_POLL, CI_READ_TIMEOUT, CiDecision, NO_CI_STACKED_NOTE, ci_failures_text,
-    ci_logs_timed_out, ci_outputs, ci_read, has_workflow_files, no_ci_stacked_outputs,
-    pr_stacked, stacked_decision,
+    PR_MERGED_NOTE, ci_logs_timed_out, ci_outputs, ci_read, has_workflow_files, merged_outputs,
+    no_ci_stacked_outputs, pr_merged, pr_stacked, stacked_decision,
 };
 use super::factory_board::{
     AgentWatch, ItemBranch, RestackItem, RestackOnto, RestackStep, attempt_tab_finished, awaits_plan_review,
@@ -4992,6 +4992,22 @@ fn push_for_watch<R: worktrees::CommandRunner + Clone>(
     Ok(commit)
 }
 
+/// How a `watch_ci` stage's start went, off the UI thread.
+enum WatchStart {
+    /// The branch is pushed at `commit`; `has_workflows`, the repository's
+    /// `default` branch and the git `link` guard the polls.
+    Pushed {
+        commit: String,
+        has_workflows: bool,
+        default: Option<String>,
+        link: std::sync::Arc<GitLink>,
+    },
+    /// The PR was already merged ([`pr_merged`]): nothing was pushed.
+    Merged,
+    /// The link or the push failed, with the note.
+    Failed(String),
+}
+
 /// The runner for a factory job's git and gh in a worktree whose link must
 /// be `link`: [`DeadlineRunner::network_only`]'s (prompts off; a push killed
 /// at 300 s, a fetch or `gh` call at 60 s, local git unbounded), refusing
@@ -8677,34 +8693,60 @@ impl HarnessWorkspace {
         let run_id = run_id.to_string();
         cx.spawn_in(window, async move |view, cx| {
             let push_cwd = cwd.clone();
+            let read_url = pr_url.clone();
             // Whether the repo has CI, and its default branch (which an
             // item's PR is not stacked on), are read once, with the push.
             // The link found here guards every read of the watch.
-            let (pushed, has_workflows, default, link) = cx
+            let start = cx
                 .background_spawn(async move {
                     let link = match expect_link(repo_root.as_deref(), &push_cwd) {
                         Ok(link) => link,
-                        Err(note) => return (Err(note), false, None, None),
+                        Err(note) => return WatchStart::Failed(note),
                     };
                     let runner = linked(&link, hardened);
-                    let pushed = link.guard(|| push_for_watch(&runner, runner.inner(), &push_cwd, &branch));
-                    if pushed.is_err() {
-                        return (pushed, false, None, None);
+                    // A PR merged by hand (before a Retry of the watch, or
+                    // during a round of CI fixes) is not pushed to.
+                    let read = link.guard(|| {
+                        Ok(GhCli::with_runner(runner.clone()).pr_head_checks(&push_cwd, &read_url))
+                    });
+                    if read.is_ok_and(|read| pr_merged(&read)) {
+                        return WatchStart::Merged;
                     }
+                    let commit = match link.guard(|| push_for_watch(&runner, runner.inner(), &push_cwd, &branch)) {
+                        Ok(commit) => commit,
+                        Err(note) => return WatchStart::Failed(note),
+                    };
                     let default = GitWorktrees::new(runner).default_branch(&push_cwd).ok();
-                    (pushed, has_workflow_files(&push_cwd), default, Some(link))
+                    WatchStart::Pushed {
+                        commit,
+                        has_workflows: has_workflow_files(&push_cwd),
+                        default,
+                        link,
+                    }
                 })
                 .await;
-            let Some(link) = link else {
-                view.update_in(cx, |ws, window, cx| {
-                    ws.factory_ci_pushed(&run_id, attempt, pushed, window, cx)
-                })
-                .ok();
-                return;
+            let (pushed, has_workflows, default, link) = match start {
+                WatchStart::Pushed { commit, has_workflows, default, link } => {
+                    (commit, has_workflows, default, link)
+                }
+                WatchStart::Merged => {
+                    view.update_in(cx, |ws, window, cx| {
+                        ws.factory_ci_merged(&run_id, attempt, None, Vec::new(), window, cx)
+                    })
+                    .ok();
+                    return;
+                }
+                WatchStart::Failed(note) => {
+                    view.update_in(cx, |ws, window, cx| {
+                        ws.factory_ci_pushed(&run_id, attempt, Err(note), window, cx)
+                    })
+                    .ok();
+                    return;
+                }
             };
             let started = view
                 .update_in(cx, |ws, window, cx| {
-                    ws.factory_ci_pushed(&run_id, attempt, pushed, window, cx)
+                    ws.factory_ci_pushed(&run_id, attempt, Ok(pushed), window, cx)
                 })
                 .unwrap_or(false);
             if !started {
@@ -8880,6 +8922,16 @@ impl HarnessWorkspace {
                 return false;
             }
             CiDecision::Red => ("red", false),
+            CiDecision::Merged => {
+                let commit = self
+                    .factory
+                    .runs
+                    .get(run_id)
+                    .and_then(|l| l.ci_watch.as_ref())
+                    .map(|w| w.pushed.clone());
+                self.factory_ci_merged(run_id, attempt, commit, checks, window, cx);
+                return false;
+            }
             CiDecision::Stop(reason) => {
                 if let Some(live) = self.factory.runs.get_mut(run_id) {
                     live.ci_watch = None;
@@ -8899,6 +8951,37 @@ impl HarnessWorkspace {
         let outputs = ci_outputs(outcome, &watch.pushed, &checks, failures.as_deref(), no_ci);
         self.finish_factory_job(run_id, Some(outcome), Ok(outputs), window, cx);
         false
+    }
+
+    /// A live watch found its PR merged (by hand), at a poll or before its
+    /// push (`commit`: what it pushed, `None` then): the run ends here,
+    /// completed ([`::factory::Run::foreman_end`]), with the PR recorded as
+    /// merged and `checks` as last read. Nothing is pushed or marked ready,
+    /// and an item's next item starts.
+    fn factory_ci_merged(
+        &mut self,
+        run_id: &str,
+        attempt: usize,
+        commit: Option<String>,
+        checks: Vec<forge::CheckDetail>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if !self.factory_ci_live(run_id, attempt) {
+            return;
+        }
+        let task = self.factory_task(run_id).map(|(name, _)| name).unwrap_or_default();
+        let now = super::now_stamp();
+        let Some(live) = self.factory.runs.get_mut(run_id) else {
+            return;
+        };
+        live.ci_watch = None;
+        let url = open_pr_url(&live.run, &live.blueprint).unwrap_or_default();
+        let outputs = merged_outputs(&url, commit.as_deref(), &checks);
+        let step = live.run.foreman_end(outputs, &now);
+        self.save_factory_run(run_id, cx);
+        self.set_note(format!("‘{task}’: {PR_MERGED_NOTE}, so the run ends here: {url}"));
+        self.apply_factory_step(run_id, step, window, cx);
     }
 
     /// Whether tab `tab_id` under `root` is a stage tab of a factory run
