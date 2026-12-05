@@ -1757,51 +1757,16 @@ pub(crate) fn revoke_closed_tab(hub: &Hub, hub_tab: &str) {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::io::{BufRead, Read, Write};
-    use std::net::TcpStream;
 
+    /// A POST to the hub through `oo`'s own client, so these tests see
+    /// the answer exactly as an agent's `oo` does.
     fn post(
         hub: &HubHandle,
         token: &str,
         path: &str,
         body: serde_json::Value,
     ) -> (u16, serde_json::Value) {
-        let addr = hub.addr().to_string();
-        let mut s = TcpStream::connect(&addr).unwrap();
-        let body = serde_json::to_vec(&body).unwrap();
-        let head = format!(
-            "POST {path} HTTP/1.1\r\nHost: {addr}\r\nAuthorization: Bearer {token}\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n",
-            body.len()
-        );
-        s.write_all(head.as_bytes()).unwrap();
-        s.write_all(&body).unwrap();
-        // As `oo` reads it: the headers, then exactly Content-Length bytes,
-        // never waiting for EOF; bounded like `oo`'s reader (4 MiB).
-        const MAX_ANSWER: u64 = 4 * 1024 * 1024;
-        let mut r = std::io::BufReader::new(s.take(MAX_ANSWER));
-        let mut line = String::new();
-        r.read_line(&mut line).unwrap();
-        let status: u16 = line.split_whitespace().nth(1).unwrap().parse().unwrap();
-        let mut length = 0usize;
-        loop {
-            line.clear();
-            r.read_line(&mut line).unwrap();
-            let l = line.trim_end();
-            if l.is_empty() {
-                break;
-            }
-            if let Some((k, v)) = l.split_once(':')
-                && k.trim().eq_ignore_ascii_case("content-length")
-            {
-                length = v.trim().parse().unwrap();
-            }
-        }
-        let mut body = vec![0u8; length.min(MAX_ANSWER as usize)];
-        r.read_exact(&mut body).unwrap();
-        (
-            status,
-            serde_json::from_slice(&body).unwrap_or(serde_json::Value::Null),
-        )
+        oo_cli::exchange(hub.addr(), token, path, &body).unwrap()
     }
 
     fn member_key(wt: &str) -> String {

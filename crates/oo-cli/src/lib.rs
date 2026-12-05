@@ -542,6 +542,23 @@ fn constant_time_eq(a: &[u8], b: &[u8]) -> bool {
     a.iter().zip(b).fold(0u8, |acc, (x, y)| acc | (x ^ y)) == 0
 }
 
+/// One POST to the hub exactly as `oo` sends it and reads the answer, with
+/// the answer's HTTP status and JSON body unmapped. For the app's tests,
+/// which check statuses `oo` turns into exit codes.
+#[doc(hidden)]
+pub fn exchange(
+    addr: SocketAddr,
+    token: &str,
+    path: &str,
+    body: &Value,
+) -> std::io::Result<(u16, Value)> {
+    match http(addr, "POST", path, Some(token), Some(body), READ_TIMEOUT) {
+        Ok(resp) => Ok((resp.status, resp.body)),
+        Err(HttpError::Connect) => Err(std::io::ErrorKind::ConnectionRefused.into()),
+        Err(HttpError::Send(e) | HttpError::Answer(e)) => Err(e),
+    }
+}
+
 /// POST to the hub and map its answer: 200 is the body, anything else a
 /// [`Failure`] with the exit code its status means.
 fn post(addr: SocketAddr, token: &str, path: &str, body: &Value) -> Result<Value, Failure> {
