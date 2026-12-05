@@ -14,7 +14,7 @@ use std::time::Duration;
 
 use ::factory::{Blueprint, OpenQuestion, Run, RunState, Stage, StageAttempt, StageResult};
 
-use super::factory::{STALL_AFTER, one_line, run_stage};
+use super::factory::{ITEM_MARK_DONE_NOTE, STALL_AFTER, one_line, run_stage};
 use super::factory_load::Memo;
 
 /// One run on the board with the task it belongs to.
@@ -29,8 +29,9 @@ pub(crate) struct BoardEntry {
     /// The task's newest run (for a split idea, the item it is on): the
     /// only one that offers an action.
     pub newest: bool,
-    /// The task is archived: its runs are history, and none offers an
-    /// action.
+    /// The task is archived: its runs are history. The one action one
+    /// offers is **Mark as done** on a failed run, from its row's menu
+    /// ([`row_mark_done`]).
     pub archived: bool,
     /// The workflow the run follows, as far as the board could read it.
     pub workflow: EntryWorkflow,
@@ -64,9 +65,11 @@ pub(crate) enum EntryWorkflow {
 pub(crate) type SnapshotCache = HashMap<(String, String), Arc<Blueprint>>;
 
 /// Archived tasks' board entries, by task slug, read once. The app never
-/// loads or moves on an archived task's runs, so they do not change while
-/// it stays archived; [`load_board`] drops a task's entries once it is
-/// unarchived or gone, and a save of one of its runs drops them too.
+/// loads or moves on an archived task's runs, but for writing a failed one
+/// marked done from its row ([`row_mark_done`]), so they do not change
+/// otherwise while it stays archived; [`load_board`] drops a task's
+/// entries once it is unarchived or gone, and a save of one of its runs
+/// (that mark included) drops them too.
 pub(crate) type ArchivedCache = HashMap<String, Vec<BoardEntry>>;
 
 /// Every run of every single-member task, archived ones included (their
@@ -1218,7 +1221,8 @@ pub(crate) fn has_open_questions(bp: Option<&Blueprint>, run: &Run) -> bool {
 }
 
 /// The row's one action; `bp` is the run's workflow; none for a run of an
-/// `archived` task, which is history. `held`: this instance holds the
+/// `archived` task, which is history (a failed one offers only **Mark as
+/// done** from its row's menu, [`row_mark_done`]). `held`: this instance holds the
 /// run's lease, or the run is not loaded here (acting on it then goes
 /// through `factory_load_run`, which refuses when another instance holds
 /// it).
@@ -1256,6 +1260,70 @@ pub(crate) fn row_action(
         | RunState::Queued { .. }
         | RunState::Limited { .. }
         | RunState::Held { .. } => RowAction::None,
+    }
+}
+
+/// What a run's row offers in its right-click menu ([`row_mark_done`]).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum RowMarkDone {
+    /// No menu on this row.
+    None,
+    /// **Mark as done**, through the run's own Mark as done
+    /// (`factory_mark_done`): its tab, rebase, chain and queue as from the
+    /// run header.
+    Live,
+    /// **Mark as done** on disk only (`factory_mark_done_history`): the run
+    /// is history (its task is archived, or a later run replaced it), so
+    /// nothing in a worktree, tab, chain or queue is touched.
+    History,
+    /// **Mark as done**, shown disabled with this reason.
+    Refused(&'static str),
+}
+
+/// Why a row's **Mark as done** is refused for a run another openOrchestra
+/// instance drives.
+pub(crate) const ELSEWHERE_MARK_DONE_NOTE: &str = "Another openOrchestra instance is running it";
+
+/// What failed run `run`'s row offers in its right-click menu: only
+/// **Mark as done**, only on a failed run (one stopped by you too). None
+/// on a split idea (`items` items: they carry the work) or on an item of
+/// an `archived` task (its idea's bookkeeping is not done there). Refused
+/// while another instance drives it (`elsewhere`), and on an item out of
+/// its turn (`item_in_turn`, [`super::factory::chain_allows_mark_done`]).
+/// An archived task's run, or one a later run replaced (not `newest`, not
+/// an item), is history; any other goes as from the run header.
+pub(crate) fn row_mark_done(
+    run: &Run,
+    items: usize,
+    item_in_turn: bool,
+    newest: bool,
+    archived: bool,
+    elsewhere: bool,
+) -> RowMarkDone {
+    if !matches!(run.state, RunState::Failed { .. }) || items > 0 {
+        return RowMarkDone::None;
+    }
+    let item = run.parent.is_some();
+    if item && archived {
+        return RowMarkDone::None;
+    }
+    if elsewhere {
+        return RowMarkDone::Refused(ELSEWHERE_MARK_DONE_NOTE);
+    }
+    if archived {
+        return RowMarkDone::History;
+    }
+    if item {
+        return if item_in_turn {
+            RowMarkDone::Live
+        } else {
+            RowMarkDone::Refused(ITEM_MARK_DONE_NOTE)
+        };
+    }
+    if newest {
+        RowMarkDone::Live
+    } else {
+        RowMarkDone::History
     }
 }
 
@@ -3321,6 +3389,75 @@ pub(crate) mod tests {
         );
         assert_eq!(row_action(Some(&Blueprint::builtin()), &failed, true, true, false), RowAction::Retry);
         assert_eq!(row_action(Some(&Blueprint::builtin()), &run("r", "1", running("spec")), true, true, false), RowAction::None);
+    }
+
+    #[test]
+    fn row_mark_done_is_offered_on_failed_rows_only() {
+        let failed = || {
+            run(
+                "r",
+                "1",
+                RunState::Failed {
+                    stage: "spec".into(),
+                    reason: "x".into(),
+                },
+            )
+        };
+        let item = || {
+            let mut r = failed();
+            r.parent = Some("idea".into());
+            r.item = Some(1);
+            r
+        };
+        // A live task's newest run, driven here: as from the header.
+        assert_eq!(row_mark_done(&failed(), 0, true, true, false, false), RowMarkDone::Live);
+        // An archived task's run, newest or not: history.
+        assert_eq!(row_mark_done(&failed(), 0, true, true, true, false), RowMarkDone::History);
+        assert_eq!(row_mark_done(&failed(), 0, true, false, true, false), RowMarkDone::History);
+        // Replaced by a later run: history.
+        assert_eq!(row_mark_done(&failed(), 0, true, false, false, false), RowMarkDone::History);
+        // An item in its turn, newest or not: as from the header.
+        assert_eq!(row_mark_done(&item(), 0, true, true, false, false), RowMarkDone::Live);
+        assert_eq!(row_mark_done(&item(), 0, true, false, false, false), RowMarkDone::Live);
+        // An item out of turn: refused with the chain's reason.
+        assert_eq!(
+            row_mark_done(&item(), 0, false, true, false, false),
+            RowMarkDone::Refused(ITEM_MARK_DONE_NOTE)
+        );
+        // An archived task's item: no menu.
+        assert_eq!(row_mark_done(&item(), 0, true, true, true, false), RowMarkDone::None);
+        // A split idea: no menu, its items carry the work.
+        assert_eq!(row_mark_done(&failed(), 2, true, true, false, false), RowMarkDone::None);
+        assert_eq!(row_mark_done(&failed(), 2, true, true, true, false), RowMarkDone::None);
+        // Driven by another instance: refused with the reason.
+        assert_eq!(
+            row_mark_done(&failed(), 0, true, true, false, true),
+            RowMarkDone::Refused(ELSEWHERE_MARK_DONE_NOTE)
+        );
+        assert_eq!(
+            row_mark_done(&failed(), 0, true, true, true, true),
+            RowMarkDone::Refused(ELSEWHERE_MARK_DONE_NOTE)
+        );
+        // Every other state: no menu.
+        for state in [
+            running("spec"),
+            RunState::AwaitingApproval { stage: "spec".into() },
+            RunState::NeedsYou {
+                stage: "spec".into(),
+                question: "q".into(),
+            },
+            RunState::Queued { since: "1".into() },
+            RunState::Limited {
+                stage: "spec".into(),
+                agent: "claude".into(),
+                until: "2026-01-01T00:00:00Z".into(),
+            },
+            RunState::Completed,
+        ] {
+            let r = run("r", "1", state);
+            assert_eq!(row_mark_done(&r, 0, true, true, false, false), RowMarkDone::None);
+            assert_eq!(row_mark_done(&r, 0, true, true, true, false), RowMarkDone::None);
+        }
     }
 
     #[test]
