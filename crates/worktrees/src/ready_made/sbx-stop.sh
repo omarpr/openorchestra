@@ -102,13 +102,17 @@ probe() {
 	grep -qF "sandbox '$ID' not found" "$ERR" && return 0
 	return 2
 }
-# Whether stdin is a whole JSON list, as `ls --json` prints: a cut-off one
-# finds no sandbox, which must not count as "none".
+# Whether stdin is a whole JSON list, as `ls --json` prints ([] when there
+# are none; null or nothing counts as none too): a cut-off one finds no
+# sandbox, which must not count as "none".
 valid_list() {
+	local s
+	s=$(tr -d ' \t\r\n')
+	case "$s" in '' | null) return 0 ;; esac
 	if command -v jq >/dev/null 2>&1; then
-		jq -e 'type == "array"' >/dev/null 2>&1
+		printf '%s' "$s" | jq -e 'type == "array"' >/dev/null 2>&1
 	else
-		case "$(tr -d ' \t\r\n')" in \[*\]) return 0 ;; esac
+		case "$s" in \[*\]) return 0 ;; esac
 		return 1
 	fi
 }

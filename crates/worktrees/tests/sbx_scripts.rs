@@ -451,6 +451,26 @@ fn stop_with_no_id_and_an_unreadable_list_exits_without_gone() {
     assert!(env.state.join("sbx-mode").is_file(), "the mode stays");
 }
 
+// null or no output at all still means no sandboxes (only [] was seen on
+// the real service, in cloud mode).
+#[test]
+fn an_empty_list_in_any_form_means_none() {
+    for list in ["null", "", " [ ]\n"] {
+        let stopping = env(&[]);
+        stopping.started_once();
+        stopping.set("ls.json", list);
+        let (code, out) = stopping.run(&stopping.stop, &[]);
+        assert_eq!(code, 0, "{list:?}: {out}");
+        assert_eq!(stopping.report(), "id=\ngone=1\n", "{list:?}");
+        let starting = env(&[]);
+        starting.set("ls.json", list);
+        let mut child = starting.spawn_start(&[]);
+        running(&starting, &mut child);
+        end(&starting, &mut child);
+        assert!(starting.created(), "{list:?}");
+    }
+}
+
 #[test]
 fn start_with_an_unreadable_list_creates_nothing() {
     let env = env(&[]);
