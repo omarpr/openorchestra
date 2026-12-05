@@ -398,7 +398,9 @@ pruned. JSON from `sbx` is read with `jq` when it is on `PATH` (`/usr/bin/jq` on
 current macOS), else a `sed` fallback for the few fields used. That fallback
 cannot check JSON, so without `jq` only an empty list (`[]`, `null` or
 nothing) proves no sandbox is left under the name: Stop then asks for `jq`
-rather than report Ended, and Start keeps the secrets after a failed create.
+rather than report Ended, and Start makes no sandbox (whose first step
+removes the secrets an earlier one under the name uses) and keeps the secrets
+after a failed create.
 
 ### Checks the implementer does first (unknowns in the plan)
 

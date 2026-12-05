@@ -505,6 +505,10 @@ if [ -z "$ID" ]; then
 	if [ -n "$ID" ]; then
 		say "found sandbox $ID named $NAME"
 		report "id=$ID"
+	elif [ $HAVE_JQ = 0 ] && ! printf '%s' "$LS" | empty_list; then
+		# One may be there all the same: making a new one would first
+		# remove the secrets it uses.
+		fail "without jq, the list of sandboxes cannot show whether $NAME is there; install jq, then Start again"
 	fi
 fi
 if [ -n "$ID" ]; then

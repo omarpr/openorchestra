@@ -27,6 +27,7 @@ ls)
 create)
   echo "mode-at-create=$(cat "$HARNESS_ENV_DIR/sbx-mode" 2>/dev/null) ids-before=$(cat "$HARNESS_ENV_FILE" 2>/dev/null | grep -c '^id=')" >> "$S/events"
   [ -f "$S/create.breaks-ls" ] && touch "$S/ls.fail"
+  [ -f "$S/ls.after-create" ] && mv -f "$S/ls.after-create" "$S/ls.json"
   [ -f "$S/create.fail" ] && { echo "error: create broke" >&2; exit 1; }
   echo running > "$S/state"
   echo "warning: could not fetch cloud secrets" >&2
@@ -529,13 +530,35 @@ fn stop_without_jq_takes_only_an_empty_list_as_none() {
     assert!(named.stub_file("calls").contains("rm --force sbx_orphan1"));
 }
 
+// Without jq, a list Start cannot read for its name may still hold a
+// sandbox left under it: Start makes none, and removes no secrets.
+#[test]
+fn start_without_jq_makes_nothing_from_a_list_it_cannot_read() {
+    let unsure = env(&[("SBX_SECRETS", "'CF_API_TOKEN=api.cloudflare.com'")]);
+    fs::write(unsure.state.join("sbx-secrets"), "oo-t-web-cf-api-token api.cloudflare.com sbx-oo-1\n").unwrap();
+    unsure.set("ls.json", r#"[{"id":"sbx_orphan1","name":}]"#);
+    let (code, out) = unsure.run(&unsure.start, &[("CF_API_TOKEN", VALUE), ("OO_SBX_NO_JQ", "1")]);
+    assert_eq!(code, 1, "{out}");
+    assert!(out.contains("install jq, then Start again"), "{out}");
+    let calls = unsure.stub_file("calls");
+    assert!(!calls.contains("create") && !calls.contains("secret"), "{calls}");
+    assert!(unsure.state.join("sbx-secrets").is_file());
+    // An empty list still lets it start.
+    let fresh = env(&[]);
+    fresh.set("ls.json", "[]");
+    let mut child = fresh.spawn_start(&[("OO_SBX_NO_JQ", "1")]);
+    running(&fresh, &mut child);
+    end(&fresh, &mut child);
+    assert!(fresh.stub_file("calls").contains("create"), "{}", fresh.output());
+}
+
 // After a failed create, a malformed list read without jq does not prove
 // no sandbox was made: the secrets stay for Stop.
 #[test]
 fn an_unconfirmed_create_without_jq_keeps_the_secrets() {
     let env = env(&[("SBX_SECRETS", "'CF_API_TOKEN=api.cloudflare.com'")]);
     env.set("create.fail", "");
-    env.set("ls.json", r#"[{"id":"sbx_x","name":}]"#);
+    env.set("ls.after-create", r#"[{"id":"sbx_x","name":}]"#);
     let (code, out) = env.run(&env.start, &[("CF_API_TOKEN", VALUE), ("OO_SBX_NO_JQ", "1")]);
     assert_eq!(code, 1, "{out}");
     assert!(!env.stub_file("calls").contains("secret rm"), "{}", env.stub_file("calls"));
