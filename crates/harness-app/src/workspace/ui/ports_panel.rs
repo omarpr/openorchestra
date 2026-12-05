@@ -223,11 +223,11 @@ impl HarnessWorkspace {
         col.into_any_element()
     }
 
-    /// Count for the tab label: ports in this task.
+    /// Count for the tools rail's Ports badge and tooltip: ports in this task.
     pub(crate) fn ports_task_count(&self) -> usize {
-        // The label shows a count only while Ports is visible (`tab_label`);
-        // don't classify and sort on every Files/Git/Review render for a
-        // number that would be thrown away.
+        // Ports samples only while its panel is visible, so a count while it
+        // isn't would be stale; don't classify and sort on every
+        // Files/Git/Review render for a number that would be wrong.
         // An old sample's count would read as current: none until a scan lands.
         if !self.ports_visible() || !self.ports_current() {
             return 0;

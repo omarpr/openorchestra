@@ -125,6 +125,12 @@ impl Render for HarnessWorkspace {
                                 d.child(self.splitter(&hx, Drag::DiffPanel, cx))
                             })
                             .child(self.render_tool_panel(&hx, window, cx))
+                        })
+                        // The tools rail is the row's last child, at the
+                        // window's right edge; a center page hides it with
+                        // the tools panel.
+                        .when(!self.center_covered(), |d| {
+                            d.child(self.render_tool_rail(&hx, cx))
                         }),
                 )
                 .children(self.render_zed_modal(cx))

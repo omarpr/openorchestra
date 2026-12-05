@@ -1,4 +1,5 @@
-//! Right-hand tools panel: Files / Git / Review as tabs.
+//! Right-hand tools panel: Files, Git, Review, Ports and Devices, picked
+//! from the tools rail beside it.
 //!
 //! Files hosts Explorer (Zed `ProjectPanel`) and Search (harness project
 //! find-in-files). Git hosts Zed's `GitPanel`. Review is the harness diff
@@ -7,7 +8,7 @@
 use super::super::*;
 
 impl HarnessWorkspace {
-    /// The docked tools column: tab strip + active surface.
+    /// The docked tools column: header + active surface.
     pub(crate) fn render_tool_panel(
         &self,
         hx: &HarnessTheme,
@@ -26,7 +27,7 @@ impl HarnessWorkspace {
             .bg(hx.bg1)
             .border_l_1()
             .border_color(hx.border)
-            .child(self.render_tool_tab_strip(hx, cx))
+            .child(self.render_tool_header(hx, cx))
             .when(self.prefs.tool_tab == ToolTab::Files, |d| {
                 d.child(self.render_files_sub_tab_strip(hx, cx))
             })
@@ -34,110 +35,87 @@ impl HarnessWorkspace {
             .into_any_element()
     }
 
-    fn render_tool_tab_strip(&self, hx: &HarnessTheme, cx: &mut Context<Self>) -> impl IntoElement {
+    /// The tools panel's header: the tool's name, the review actions while
+    /// on Review with comments, maximize, then » to fold the panel. The
+    /// tools rail picks the tool.
+    fn render_tool_header(&self, hx: &HarnessTheme, cx: &mut Context<Self>) -> impl IntoElement {
         let active = self.prefs.tool_tab;
-        let review_count = self
-            .resolve()
-            .map(|r| self.review.count(&r.key))
-            .unwrap_or(0);
-        let dirty = self.selection_dirty_count();
-        let ports = self.ports_task_count();
+        let review_count = if active == ToolTab::Review {
+            self.resolve().map(|r| self.review.count(&r.key)).unwrap_or(0)
+        } else {
+            0
+        };
+        let maximized = self.tools_maximized;
+        let maximize = div()
+            .id("tools-maximize")
+            .flex()
+            .flex_none()
+            .items_center()
+            .justify_center()
+            .size(px(22.0))
+            .rounded_md()
+            .text_sm()
+            .text_color(if maximized { hx.accent } else { hx.tx2 })
+            .cursor_pointer()
+            .hover(|d| d.bg(hx.surface).text_color(hx.tx0))
+            .tooltip(tip(if maximized {
+                "Restore the tools panel"
+            } else {
+                "Maximize the tools panel"
+            }))
+            .child(if maximized { "⤡" } else { "⤢" })
+            .on_click(cx.listener(|ws, _, _, cx| {
+                cx.stop_propagation();
+                ws.toggle_tools_maximized(cx);
+            }));
+        let fold = div()
+            .id("tools-fold")
+            .role(gpui::Role::Button)
+            .aria_label("Fold the tools panel")
+            .size(px(22.0))
+            .flex()
+            .flex_none()
+            .items_center()
+            .justify_center()
+            .rounded_md()
+            .text_color(hx.tx1)
+            .cursor_pointer()
+            .tooltip(tip(format!(
+                "Fold the tools panel ({})",
+                crate::shortcuts::global_label("cmd-shift-b")
+            )))
+            .hover(|d| d.bg(hx.surface).text_color(hx.tx0))
+            .child("»")
+            .on_click(cx.listener(|ws, _, window, cx| {
+                cx.stop_propagation();
+                ws.toggle_diff(window, cx);
+            }));
 
-        let mut strip = div()
+        div()
             .flex()
             .flex_none()
             .items_center()
             .gap_1()
             .h(px(34.0))
-            .px_2()
+            .px_3()
             .border_b_1()
-            .border_color(hx.border);
-
-        for tab in [
-            ToolTab::Files,
-            ToolTab::Git,
-            ToolTab::Review,
-            ToolTab::Ports,
-            // iOS simulators exist only on macOS.
-            #[cfg(target_os = "macos")]
-            ToolTab::Device,
-        ] {
-            let selected = active == tab;
-            let label = match tab {
-                ToolTab::Files => "Files".to_string(),
-                ToolTab::Git if dirty == 1 => "Git · 1 file".to_string(),
-                ToolTab::Git if dirty > 1 => format!("Git · {dirty} files"),
-                ToolTab::Git => "Git".to_string(),
-                ToolTab::Review => "Review".to_string(),
-                ToolTab::Ports => crate::ports::tab_label(ports, self.ports_visible()),
-                ToolTab::Device => "Device".to_string(),
-            };
-            strip = strip.child(
+            .border_color(hx.border)
+            .child(
                 div()
-                    .id(gpui::SharedString::from(format!(
-                        "tool-tab-{}",
-                        tab.as_str()
-                    )))
-                    .flex()
-                    .items_center()
-                    .h(px(24.0))
-                    .px_2()
-                    .rounded_md()
-                    .text_xs()
+                    .flex_1()
+                    .min_w_0()
+                    .text_sm()
                     .font_weight(gpui::FontWeight::SEMIBOLD)
-                    .cursor_pointer()
-                    .when(selected, |d| d.bg(hx.surface2).text_color(hx.tx0))
-                    .when(!selected, |d| {
-                        d.text_color(hx.tx2)
-                            .hover(|h| h.bg(hx.surface).text_color(hx.tx1))
-                    })
-                    .when(tab == ToolTab::Review && review_count > 0, |d| {
-                        let noun = if review_count == 1 {
-                            "comment"
-                        } else {
-                            "comments"
-                        };
-                        d.tooltip(tip(format!("{review_count} review {noun}")))
-                    })
-                    .child(label)
-                    .on_click(cx.listener(move |ws, _, window, cx| {
-                        ws.set_tool_tab(tab, window, cx);
-                    })),
-            );
-        }
-
-        strip = strip.child(div().flex_1());
-
-        // Review actions live in the tab strip so they don't fight the tabs.
-        if active == ToolTab::Review && review_count > 0 {
-            strip = strip.child(self.render_review_bar(hx, review_count, cx));
-        }
-
-        let maximized = self.tools_maximized;
-        strip.child(
-            div()
-                .id("tools-maximize")
-                .flex()
-                .flex_none()
-                .items_center()
-                .justify_center()
-                .size(px(22.0))
-                .rounded_md()
-                .text_sm()
-                .text_color(if maximized { hx.accent } else { hx.tx2 })
-                .cursor_pointer()
-                .hover(|d| d.bg(hx.surface).text_color(hx.tx0))
-                .tooltip(tip(if maximized {
-                    "Restore the tools panel"
-                } else {
-                    "Maximize the tools panel"
-                }))
-                .child(if maximized { "⤡" } else { "⤢" })
-                .on_click(cx.listener(|ws, _, _, cx| {
-                    cx.stop_propagation();
-                    ws.toggle_tools_maximized(cx);
-                })),
-        )
+                    .text_color(hx.tx0)
+                    .truncate()
+                    .child(active.title()),
+            )
+            // Review's actions sit in the header so they don't take a row.
+            .when(review_count > 0, |d| {
+                d.child(self.render_review_bar(hx, review_count, cx))
+            })
+            .child(maximize)
+            .child(fold)
     }
 
     /// Explorer | Search under the Files tool tab.
@@ -266,7 +244,7 @@ impl HarnessWorkspace {
                 .child(self.review_overview_button(hx, cx))
                 .into_any_element(),
             ToolTab::Review => {
-                // Skip the inner review bar — actions are in the tab strip.
+                // Skip the inner review bar — actions are in the header.
                 let width = self.tools_panel_width(window);
                 self.render_diff_surface(hx, Some(width), false, cx)
             }
@@ -291,14 +269,16 @@ impl HarnessWorkspace {
     }
 
     /// The width the tools panel is drawn at. Maximized it is whatever the
-    /// left rail and the sidebar leave; derived from the viewport rather than
+    /// two rails and the sidebar leave; derived from the viewport rather than
     /// measured, the same way `use_two_pane` decides from widths it already
     /// owns.
     pub(crate) fn tools_panel_width(&self, window: &Window) -> f32 {
         if !self.tools_maximized {
             return self.prefs.diff_width;
         }
-        let viewport = f32::from(window.viewport_size().width) - super::rail::LEFT_RAIL_W;
+        let viewport = f32::from(window.viewport_size().width)
+            - super::rail::LEFT_RAIL_W
+            - super::rail::TOOL_RAIL_W;
         let sidebar = if self.prefs.sidebar_open {
             self.prefs.sidebar_width + SPLITTER_W
         } else {
@@ -406,7 +386,7 @@ impl HarnessWorkspace {
     }
 
     /// Dirty-file count for the current selection (sidebar git watch).
-    fn selection_dirty_count(&self) -> usize {
+    pub(crate) fn selection_dirty_count(&self) -> usize {
         match &self.selection {
             Selection::Main(name) => self
                 .data
@@ -437,18 +417,6 @@ impl HarnessWorkspace {
                     task.dirty
                 }
             }
-        }
-    }
-}
-
-impl ToolTab {
-    fn as_str(self) -> &'static str {
-        match self {
-            ToolTab::Files => "files",
-            ToolTab::Git => "git",
-            ToolTab::Review => "review",
-            ToolTab::Ports => "ports",
-            ToolTab::Device => "device",
         }
     }
 }

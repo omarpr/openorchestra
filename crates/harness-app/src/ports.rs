@@ -651,16 +651,6 @@ impl ScanGate {
     }
 }
 
-/// The tab label: the count only while the tab is visible, since sampling
-/// stops when it isn't and a hidden tab's count would be stale.
-pub fn tab_label(task_count: usize, visible: bool) -> String {
-    if visible && task_count > 0 {
-        format!("Ports · {task_count}")
-    } else {
-        "Ports".to_string()
-    }
-}
-
 /// The browser URL for a row. `localhost` when the server accepts loopback
 /// (bound to every interface or to a loopback address); otherwise the one
 /// address it is bound to, since `localhost` would miss it or reach a
@@ -1720,17 +1710,6 @@ quiet-1\tbusybox\t\t\t\t\n";
             !is_current(Duration::from_secs(11)),
             "kept from before the tab was hidden, or scans failing"
         );
-    }
-
-    #[test]
-    fn tab_label_counts_only_while_visible() {
-        assert_eq!(tab_label(2, true), "Ports · 2");
-        assert_eq!(
-            tab_label(2, false),
-            "Ports",
-            "a hidden tab's sample is stale"
-        );
-        assert_eq!(tab_label(0, true), "Ports");
     }
 
     #[test]

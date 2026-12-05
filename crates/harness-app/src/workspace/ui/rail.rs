@@ -1,5 +1,5 @@
-//! The left icon rail: its sections, its view and the click rules for both
-//! rails.
+//! The two icon rails: the left rail's sections and the tools rail at the
+//! window's right edge, their views and their click rules.
 
 use super::super::*;
 use crate::workspace::ToolTab;
@@ -8,6 +8,11 @@ use gpui::{Div, SharedString, Stateful};
 /// The left rail's width. Anything that works out the main area's width
 /// from the window's takes this off too: the rail is always there.
 pub(crate) const LEFT_RAIL_W: f32 = 56.0;
+
+/// The tools rail's width. It is there whenever the tools area is (no page
+/// covers the center), so the tools panel's and the diff dock's widths take
+/// it off too.
+pub(crate) const TOOL_RAIL_W: f32 = 48.0;
 
 /// Which list the left rail's panel shows. Persisted as `rail_section` in
 /// `prefs.json`.
@@ -119,8 +124,6 @@ pub(crate) enum RailButtonSize {
     /// 40 px with a 20 px icon.
     Section,
     /// 36 px with an 18 px icon.
-    // Task 5 (the tools rail) uses it.
-    #[allow(dead_code)]
     Tool,
 }
 
@@ -289,13 +292,123 @@ pub(crate) enum ToolClick {
 }
 
 /// The shown tool's icon folds the tools panel; any other icon shows its tool.
-// Task 5 (the tools rail) calls this.
-#[allow(dead_code)]
 pub(crate) fn tool_click(open: bool, current: ToolTab, clicked: ToolTab) -> ToolClick {
     if open && current == clicked {
         ToolClick::Fold
     } else {
         ToolClick::Show(clicked)
+    }
+}
+
+/// The tools on the rail, top to bottom.
+const TOOLS: &[ToolTab] = &[
+    ToolTab::Files,
+    ToolTab::Git,
+    ToolTab::Review,
+    ToolTab::Ports,
+    // iOS simulators exist only on macOS.
+    #[cfg(target_os = "macos")]
+    ToolTab::Device,
+];
+
+impl ToolTab {
+    /// The tool's name, on its rail icon and in the tools panel's header.
+    pub(crate) fn title(self) -> &'static str {
+        match self {
+            ToolTab::Files => "Files",
+            ToolTab::Git => "Git",
+            ToolTab::Review => "Review",
+            ToolTab::Ports => "Ports",
+            ToolTab::Device => "Devices",
+        }
+    }
+
+    fn icon(self) -> &'static str {
+        match self {
+            ToolTab::Files => "icons/file_tree.svg",
+            ToolTab::Git => "icons/git_branch.svg",
+            ToolTab::Review => "icons/chat.svg",
+            ToolTab::Ports => "icons/server.svg",
+            ToolTab::Device => "icons/oo/devices.svg",
+        }
+    }
+
+    fn rail_id(self) -> &'static str {
+        match self {
+            ToolTab::Files => "tool-rail-files",
+            ToolTab::Git => "tool-rail-git",
+            ToolTab::Review => "tool-rail-review",
+            ToolTab::Ports => "tool-rail-ports",
+            ToolTab::Device => "tool-rail-devices",
+        }
+    }
+}
+
+/// A tools rail icon's tooltip and accessible name: the tool's name with its
+/// count (changed files, review comments or listening ports), if any.
+pub(crate) fn tool_tip(tab: ToolTab, count: usize) -> String {
+    let title = tab.title();
+    let detail = match tab {
+        ToolTab::Git if count == 1 => "1 file changed".to_string(),
+        ToolTab::Git if count > 1 => format!("{count} files changed"),
+        ToolTab::Review if count == 1 => "1 comment".to_string(),
+        ToolTab::Review if count > 1 => format!("{count} comments"),
+        ToolTab::Ports if count > 0 => format!("{count} listening"),
+        _ => return title.to_string(),
+    };
+    format!("{title} \u{b7} {detail}")
+}
+
+impl HarnessWorkspace {
+    /// The tools rail at the window's right edge, drawn whenever no page
+    /// covers the center. A tool's icon is selected while the tools panel
+    /// is open on it; clicking it then folds the panel. Git, Review and
+    /// Ports carry their counts.
+    pub(crate) fn render_tool_rail(&self, hx: &HarnessTheme, cx: &mut Context<Self>) -> AnyElement {
+        let dirty = self.selection_dirty_count();
+        let comments = self.resolve().map(|r| self.review.count(&r.key)).unwrap_or(0);
+        // Ports samples only while its panel shows (`ports_task_count`), so
+        // its count is there only then.
+        let ports = self.ports_task_count();
+        let mut rail = div()
+            .flex()
+            .flex_col()
+            .flex_none()
+            .items_center()
+            .gap_1()
+            .w(px(TOOL_RAIL_W))
+            .h_full()
+            .py_2()
+            .bg(hx.bg1)
+            .border_l_1()
+            .border_color(hx.border);
+        for &tab in TOOLS {
+            let (count, color) = match tab {
+                ToolTab::Git => (dirty, hx.amber),
+                ToolTab::Review => (comments, hx.accent),
+                ToolTab::Ports => (ports, hx.green),
+                ToolTab::Files | ToolTab::Device => (0, hx.accent),
+            };
+            let selected = self.prefs.diff_open && self.prefs.tool_tab == tab;
+            rail = rail.child(
+                rail_button(
+                    hx,
+                    tab.rail_id(),
+                    tab.icon(),
+                    tool_tip(tab, count).into(),
+                    selected,
+                    (count > 0).then_some((count, color)),
+                    RailButtonSize::Tool,
+                )
+                .on_click(cx.listener(move |ws, _, window, cx| {
+                    match tool_click(ws.prefs.diff_open, ws.prefs.tool_tab, tab) {
+                        ToolClick::Fold => ws.toggle_diff(window, cx),
+                        ToolClick::Show(t) => ws.set_tool_tab(t, window, cx),
+                    }
+                })),
+            );
+        }
+        rail.into_any_element()
     }
 }
 
@@ -334,6 +447,19 @@ mod tests {
         assert_eq!(tool_click(true, ToolTab::Git, ToolTab::Git), ToolClick::Fold);
         assert_eq!(tool_click(false, ToolTab::Git, ToolTab::Git), ToolClick::Show(ToolTab::Git));
         assert_eq!(tool_click(true, ToolTab::Git, ToolTab::Ports), ToolClick::Show(ToolTab::Ports));
+    }
+    #[test]
+    fn a_tool_name_says_its_count() {
+        assert_eq!(tool_tip(ToolTab::Files, 0), "Files");
+        assert_eq!(tool_tip(ToolTab::Git, 0), "Git");
+        assert_eq!(tool_tip(ToolTab::Git, 1), "Git \u{b7} 1 file changed");
+        assert_eq!(tool_tip(ToolTab::Git, 15), "Git \u{b7} 15 files changed");
+        assert_eq!(tool_tip(ToolTab::Review, 0), "Review");
+        assert_eq!(tool_tip(ToolTab::Review, 1), "Review \u{b7} 1 comment");
+        assert_eq!(tool_tip(ToolTab::Review, 2), "Review \u{b7} 2 comments");
+        assert_eq!(tool_tip(ToolTab::Ports, 0), "Ports");
+        assert_eq!(tool_tip(ToolTab::Ports, 3), "Ports \u{b7} 3 listening");
+        assert_eq!(tool_tip(ToolTab::Device, 0), "Devices");
     }
     #[test]
     fn the_panel_hosts_the_factory_lists_only_while_it_shows_factories() {

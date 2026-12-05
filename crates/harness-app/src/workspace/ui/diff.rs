@@ -38,9 +38,9 @@ impl HarnessWorkspace {
     /// click on a line's gutter number in the diff itself, so this bar is
     /// purely about what to do with the comments you already have.
     ///
-    /// In the tools panel tab strip the trailing chips sit after a `flex_1`
-    /// spacer already owned by the strip; skip the internal spacers so the
-    /// chips pack tightly on the right.
+    /// In the tools panel's header the chips sit after the tool's name,
+    /// which already takes the spare width; skip the internal spacers so
+    /// the chips pack tightly on the right.
     pub(crate) fn render_review_bar(
         &self,
         hx: &HarnessTheme,

@@ -1150,7 +1150,7 @@ pub struct HarnessWorkspace {
     /// itself landed mid-flight. Set instead of dropped, and run once more when
     /// the current pass lands.
     status_rerun: bool,
-    /// The tools panel fills the center's space (⤢ in its tab strip, or a
+    /// The tools panel fills the center's space (⤢ in its header, or a
     /// double-click on its splitter). Session-only on purpose: launching into
     /// a window with the terminals hidden would read as the app having lost
     /// them. The center is not rendered meanwhile, so terminals keep their
