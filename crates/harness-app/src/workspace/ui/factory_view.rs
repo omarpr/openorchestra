@@ -66,6 +66,9 @@ const REQUEST_CHARS: usize = 180;
 /// The height a run's whole request takes in its header before it scrolls:
 /// about twelve lines.
 const REQUEST_EXPANDED_MAX_H: f32 = 240.0;
+/// The least height of a run's record: on a short pane it gives way down
+/// to this, then the header and graph above it scroll.
+const RECORD_MIN_H: f32 = 120.0;
 /// The open stage's ring in a run's graph: its width (before scaling) and
 /// how strongly it shows the text colour.
 const SELECTED_RING_W: f32 = 2.0;
@@ -483,11 +486,11 @@ pub(crate) struct RunPane {
     pub(super) show_skip_routes: bool,
     /// The graph's sideways scroll: a long workflow is wider than the pane.
     graph_scroll: gpui::ScrollHandle,
-    /// The scroll of each scroll box in the run's header and record (a
-    /// tab's panel, a review value, the request), by its element id: kept
-    /// across frames so a box stays where it was scrolled to as the run
-    /// ticks, and read to keep the wheel to a box that has more to show
-    /// ([`super::factory_record::contain_scroll`]). With each, whether this
+    /// The scroll of each scroll box in the run's header, record and footer
+    /// (a tab's panel, a review value, the request, a question), by its
+    /// element id: kept across frames so a box stays where it was scrolled
+    /// to as the run ticks, and read to keep the wheel to a box while it can
+    /// still move ([`super::factory_record::contain_scroll`]). With each, whether this
     /// frame drew it: one the last frame did not draw (a tab picked away
     /// from, a value gone) is dropped ([`Self::prune_scrolls`]). Emptied
     /// when another run is chosen.
@@ -496,6 +499,10 @@ pub(crate) struct RunPane {
     /// visible height: a tab's panel stays shorter than it
     /// ([`super::factory_record::panel_max_h`]).
     record_scroll: gpui::ScrollHandle,
+    /// The scroll of the block above the record (the header, the skill
+    /// card and the graph), which scrolls only on a pane too short for it,
+    /// the record's least height and the footer.
+    top_scroll: gpui::ScrollHandle,
     /// The next frame scrolls the graph to the open stage's box (a run or a
     /// stage was just chosen), once the graph has been laid out.
     graph_reveal: std::cell::Cell<bool>,
@@ -678,6 +685,7 @@ impl RunPane {
             graph_scroll: gpui::ScrollHandle::new(),
             scrolls: std::cell::RefCell::new(HashMap::new()),
             record_scroll: gpui::ScrollHandle::new(),
+            top_scroll: gpui::ScrollHandle::new(),
             graph_reveal: std::cell::Cell::new(true),
             menu_open: false,
             menu_press: None,
@@ -1059,10 +1067,12 @@ pub(super) fn fv_button(
 }
 
 /// A multi-line box for the view's feedback and answer, made the way the
-/// New Task dialog makes its brief, starting with `text`.
+/// New Task dialog makes its brief but shorter (2 to
+/// [`super::factory_record::NOTE_MAX_LINES`] lines, then it scrolls), as it
+/// sits in the footer pinned under the record, starting with `text`.
 fn note_editor(placeholder: &str, text: &str, window: &mut Window, cx: &mut App) -> Entity<Editor> {
     cx.new(|cx| {
-        let mut e = Editor::auto_height(3, 8, window, cx);
+        let mut e = Editor::auto_height(2, super::factory_record::NOTE_MAX_LINES as usize, window, cx);
         e.set_placeholder_text(placeholder, window, cx);
         if !text.is_empty() {
             e.set_text(text, window, cx);
@@ -2446,6 +2456,11 @@ impl HarnessWorkspace {
         let geom = graph_geometry(&l, &path, px(self.factory_graph_width(key, window)), |edge| {
             edge_label(bp, Some(&e.run), edge)
         });
+        // The open stage's controls, while the run waits on it: pinned
+        // under the record so they are on screen however long the review
+        // and the attempts above them are.
+        let footer = self.render_factory_footer(pane, key, e, hx, cx);
+        let has_footer = footer.is_some();
         let header = self.render_factory_header(pane, key, e, note, hx, cx);
         // The graph is scrolled to the open stage once its pane has a width
         // (see `render_factory_graph`); on the view's first frame it has
@@ -2453,20 +2468,39 @@ impl HarnessWorkspace {
         if pane.graph_reveal.get() {
             window.request_animation_frame();
         }
+        // Height gives way in this order: the record down to its least,
+        // then this block (it scrolls), never the footer. Its children sit
+        // in a column that never shrinks, so they keep their own heights.
+        let top = div()
+            .id("factory-run-top")
+            .track_scroll(&pane.top_scroll)
+            .flex()
+            .flex_col()
+            .flex_shrink_1()
+            .min_h_0()
+            .overflow_y_scroll()
+            .child(
+                div()
+                    .flex()
+                    .flex_col()
+                    .flex_none()
+                    .child(header)
+                    // Near the top, so the owner sees it whatever the record shows.
+                    .children(self.render_skill_card(pane, key, e, hx, cx))
+                    .children(self.render_mark_done_question(pane, key, e, hx, cx))
+                    .child(self.render_factory_graph(pane, key, e, bp, &geom, task_kind.as_ref(), hx, cx))
+                    .children(
+                        (geom.size().width + px(2.0 * GRAPH_PAD)
+                            > px(self.factory_graph_width(key, window) + 2.0 * GRAPH_PAD))
+                        .then(|| graph_scroll_bar(&pane.graph_scroll, geom.size().width + px(2.0 * GRAPH_PAD), hx)),
+                    ),
+            );
         div()
             .flex()
             .flex_col()
             .size_full()
             .min_h_0()
-            .child(header)
-            // Near the top, so the owner sees it whatever the record shows.
-            .children(self.render_skill_card(pane, key, e, hx, cx))
-            .children(self.render_mark_done_question(pane, key, e, hx, cx))
-            .child(self.render_factory_graph(pane, key, e, bp, &geom, task_kind.as_ref(), hx, cx))
-            .children(
-                (geom.size().width + px(2.0 * GRAPH_PAD) > px(self.factory_graph_width(key, window) + 2.0 * GRAPH_PAD))
-                    .then(|| graph_scroll_bar(&pane.graph_scroll, geom.size().width + px(2.0 * GRAPH_PAD), hx)),
-            )
+            .child(top)
             .child(
                 div()
                     .id("factory-record")
@@ -2474,7 +2508,7 @@ impl HarnessWorkspace {
                     .flex()
                     .flex_col()
                     .flex_1()
-                    .min_h_0()
+                    .min_h(px(RECORD_MIN_H))
                     .overflow_y_scroll()
                     .border_t_1()
                     .border_color(hx.border)
@@ -2491,15 +2525,31 @@ impl HarnessWorkspace {
                         hx,
                         cx,
                     ))
-                    // The record ends with Approve / Send answers, at the
-                    // bottom right where the conductor stands by default:
-                    // leave room to scroll them up above him.
-                    .child(
-                        div()
-                            .flex_shrink_0()
-                            .h(px(self.conductor_scroll_clearance(window))),
-                    ),
+                    // Without a footer the record's last attempt can sit at
+                    // the bottom right, where the conductor stands by
+                    // default: leave room to scroll it up above him.
+                    .when(!has_footer, |d| {
+                        d.child(
+                            div()
+                                .flex_shrink_0()
+                                .h(px(self.conductor_scroll_clearance(window))),
+                        )
+                    }),
             )
+            .children(footer.map(|controls| {
+                // It cannot scroll out from under the conductor, so it
+                // leaves him room on its right while he stands on it.
+                let clearance = self.conductor_footer_clearance(window);
+                div()
+                    .id("factory-footer")
+                    .flex_none()
+                    .border_t_1()
+                    .border_color(hx.border)
+                    .bg(hx.bg0)
+                    .p_3()
+                    .pr(px(clearance.max(12.0)))
+                    .child(controls)
+            }))
             .into_any_element()
     }
 

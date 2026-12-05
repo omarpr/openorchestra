@@ -38,6 +38,14 @@ const TAB_H: f32 = 28.0;
 const REVIEW_MAX_LINES: usize = 12;
 /// A line of the panels' text, as tall as the editor's line they replaced.
 const EDITOR_LINE_H: f32 = 22.0;
+/// The lines the pinned footer's feedback and answer boxes grow to before
+/// their text scrolls (they start at 2).
+pub(super) const NOTE_MAX_LINES: u32 = 5;
+/// The lines of a question or a hold's reason the footer shows before it
+/// scrolls.
+const FOOTER_TEXT_MAX_LINES: usize = 4;
+/// A line of the footer's question or hold reason.
+const FOOTER_TEXT_LINE_H: f32 = 20.0;
 /// A value box's padding and border around its text.
 const VALUE_BOX_CHROME_H: f32 = 10.0;
 /// The panels' text size: the record's `text_xs`.
@@ -86,27 +94,46 @@ pub(super) fn panel_max_h(record_h: Option<f32>, viewport_h: f32) -> f32 {
     most.max(lines)
 }
 
-/// Whether a scroll box that can scroll `max_offset_y` down keeps the
-/// wheel to itself: only one with more to show than fits. One that fits
-/// leaves the wheel to the page around it.
-pub(super) fn keeps_wheel(max_offset_y: f32) -> bool {
-    max_offset_y > 0.0
+/// Whether a scroll box keeps a wheel event to itself: only one that can
+/// still move the wheel's way. `before_y` is its offset before the event
+/// (gpui offsets run from 0 at the top to `-max_offset_y` at the bottom),
+/// `delta_y` the wheel's (positive scrolls toward the top) and
+/// `max_offset_y` how far it scrolls. One that fits, or that is already at
+/// its end that way, leaves the wheel to the page around it. Less than half
+/// a pixel of room counts as none.
+pub(super) fn keeps_wheel(before_y: f32, delta_y: f32, max_offset_y: f32) -> bool {
+    if max_offset_y <= 0.0 || delta_y == 0.0 {
+        return false;
+    }
+    // Several wheel events can land between two layouts, and gpui only
+    // clamps the offset at layout: read it where it will be drawn.
+    let before_y = before_y.clamp(-max_offset_y, 0.0);
+    let room = if delta_y > 0.0 { -before_y } else { before_y + max_offset_y };
+    room >= 0.5
 }
 
 /// Scroll box `el`, its scroll kept in `handle`: a wheel over it scrolls it
-/// and not the page it sits in, while it has more to show ([`keeps_wheel`]).
+/// and not the page it sits in, while it can move the wheel's way
+/// ([`keeps_wheel`]). Once it is at its end, or when it fits, the wheel
+/// scrolls the page around it.
 ///
 /// gpui scrolls every scroll box under the pointer by the whole wheel, inner
 /// and outer alike, and none stops the event. A box's own scroll runs before
 /// its `on_scroll` listeners (they are registered first, and the bubble phase
 /// runs listeners last-registered first), and both before those of the boxes
 /// around it, so stopping the event here lets the box scroll and keeps the
-/// page still. `occlude()` would block the wheel too, but also every click
-/// and hover behind the box.
+/// page still. By then the box's offset already holds this event's delta
+/// (unclamped until the next layout), so its offset before the event is that
+/// less the delta, worked out the way gpui works it out for a box that
+/// scrolls only up and down. `occlude()` would block the wheel too, but also
+/// every click and hover behind the box.
 pub(super) fn contain_scroll(el: gpui::Stateful<gpui::Div>, handle: &gpui::ScrollHandle) -> gpui::Stateful<gpui::Div> {
     let kept = handle.clone();
-    el.track_scroll(handle).on_scroll(move |_, _, cx| {
-        if keeps_wheel(f32::from(kept.max_offset().y)) {
+    el.track_scroll(handle).on_scroll(move |event, window, cx| {
+        let delta = event.delta.pixel_delta(window.line_height());
+        let delta_y = f32::from(if delta.y == px(0.0) { delta.x } else { delta.y });
+        let before_y = f32::from(kept.offset().y) - delta_y;
+        if keeps_wheel(before_y, delta_y, f32::from(kept.max_offset().y)) {
             cx.stop_propagation();
         }
     })
@@ -566,18 +593,16 @@ impl HarnessWorkspace {
                 .text_color(hx.tx1)
                 .child(format!("answer: {answer}"))
         });
-        // The controls and the review are for the stage the run stopped at,
-        // while this instance can act on it.
-        let action = self.factory_row_action(e);
-        let stopped_here = action != RowAction::None && run_stage(run) == stage;
-        let review = (stopped_here
-            && matches!(run.state, RunState::AwaitingApproval { .. })
-            && matches!(action, RowAction::Approve | RowAction::Review))
-        .then(|| self.render_factory_review(pane, key, e, hx, cx))
-        .flatten();
-        let controls = stopped_here
-            .then(|| self.render_factory_controls(pane, key, e, action, hx, cx))
-            .flatten();
+        // The review is for the stage the run stopped at, while this
+        // instance can act on it; its controls are pinned under the record
+        // ([`Self::render_factory_footer`]).
+        let review = self
+            .factory_stopped_action(e, &stage)
+            .filter(|action| {
+                matches!(run.state, RunState::AwaitingApproval { .. })
+                    && matches!(action, RowAction::Approve | RowAction::Review)
+            })
+            .and_then(|_| self.render_factory_review(pane, key, e, hx, cx));
         let rows: Vec<AnyElement> = indexes
             .iter()
             .map(|&i| self.render_factory_attempt(pane, key, e, i, indexes[0], panel_h, hx, cx))
@@ -600,8 +625,32 @@ impl HarnessWorkspace {
             .children(review.map(|r| card(hx).child(r)))
             .children(verify)
             .children(attempts_card)
-            .children(controls.map(|c| card(hx).child(c)))
             .into_any_element()
+    }
+
+    /// What this instance can do about run `e` from stage `stage`'s record:
+    /// its action, when `stage` is the stage the run stopped at and the
+    /// action is not `None`. Any other stage has nothing to act on.
+    fn factory_stopped_action(&self, e: &BoardEntry, stage: &str) -> Option<RowAction> {
+        let action = self.factory_row_action(e);
+        (action != RowAction::None && run_stage(&e.run) == stage).then_some(action)
+    }
+
+    /// The controls pinned under run pane `pane`'s record
+    /// ([`Self::render_factory_controls`]), while its open stage is the one
+    /// run `e` stopped at and this instance can act on it; `None` otherwise,
+    /// and the record runs to the bottom.
+    pub(super) fn render_factory_footer(
+        &self,
+        pane: &RunPane,
+        key: &RunPaneKey,
+        e: &BoardEntry,
+        hx: &HarnessTheme,
+        cx: &mut Context<Self>,
+    ) -> Option<AnyElement> {
+        let stage = pane.open_stage.as_deref()?;
+        let action = self.factory_stopped_action(e, stage)?;
+        self.render_factory_controls(pane, key, e, action, hx, cx)
     }
 
     /// What the chosen run's latest verify found ([`VerifyRecord`]): each
@@ -1104,9 +1153,12 @@ impl HarnessWorkspace {
     }
 
     /// The controls of the stage run `e` stopped at, for its `action` (not
-    /// `None`; the caller checks the record is that stage's): feedback and
-    /// Approve for an approval, the answer box for a question, Retry for a
-    /// stall or a failure.
+    /// `None`; the caller checks the record is that stage's), pinned under
+    /// the record: feedback and Approve for an approval, the question and
+    /// the answer box for a question, the reason and its actions for a hold,
+    /// Retry for a stall or a failure. The feedback and answer boxes grow to
+    /// [`NOTE_MAX_LINES`] lines, the question and the reason to
+    /// [`FOOTER_TEXT_MAX_LINES`], then scroll, so the footer stays short.
     fn render_factory_controls(
         &self,
         pane: &RunPane,
@@ -1119,12 +1171,27 @@ impl HarnessWorkspace {
         let run_id = e.run.id.clone();
         // A box not made yet (a pane made without a window) is left out
         // until the next sync makes it.
+        // The editor sets the box's height ([`NOTE_MAX_LINES`]): the New
+        // Task dialog's floor would hold it taller than its text.
         let box_for = |label: &'static str, editor: &Option<Entity<Editor>>, cx: &mut Context<Self>| {
             editor
                 .as_ref()
-                .map(|editor| super::new_task::task_input(label, editor, true, None, hx, cx))
+                .map(|editor| super::new_task::task_input(label, editor, true, None, hx, cx).min_h(px(0.0)))
         };
-        let buttons = div().flex().justify_end().gap_2();
+        // Free text (a question, a hold's reason): up to a few lines, then
+        // it scrolls in place.
+        let text_box = |id: &'static str, text: String| {
+            let id = gpui::SharedString::from(id);
+            contain_scroll(div().id(id.clone()), &pane.scroll(&id))
+                .max_h(px(FOOTER_TEXT_MAX_LINES as f32 * FOOTER_TEXT_LINE_H))
+                .overflow_y_scroll()
+                .text_sm()
+                .line_height(px(FOOTER_TEXT_LINE_H))
+                .text_color(hx.tx0)
+                .child(text)
+        };
+        // A narrow pane wraps the buttons rather than clipping them.
+        let buttons = div().flex().flex_wrap().justify_end().gap_2();
         let controls = match (&e.run.state, action) {
             (RunState::AwaitingApproval { .. }, RowAction::Approve | RowAction::Review) => {
                 let note = !pane.feedback_text(cx).trim().is_empty();
@@ -1210,7 +1277,7 @@ impl HarnessWorkspace {
                     .flex()
                     .flex_col()
                     .gap_1p5()
-                    .child(div().text_sm().text_color(hx.tx0).child(question.clone()))
+                    .child(text_box("factory-footer-question", question.clone()))
                     .children(box_for("Answer", &pane.answer, cx))
                     .child(buttons.child(
                         fv_button("factory-send-answer", "Send answer", true, can_send, hx).when(
@@ -1227,7 +1294,7 @@ impl HarnessWorkspace {
                 .flex()
                 .flex_col()
                 .gap_1p5()
-                .children(e.run.held.clone().map(|reason| div().text_sm().text_color(hx.tx0).child(reason)))
+                .children(e.run.held.clone().map(|reason| text_box("factory-footer-held", reason)))
                 .child(buttons.child(self.render_held_actions(e, "factory-record", hx, cx))),
             (state, RowAction::Retry) => {
                 let failed = matches!(state, RunState::Failed { .. });
@@ -1814,10 +1881,44 @@ mod tests {
     }
 
     #[test]
-    fn only_a_box_with_more_to_show_keeps_the_wheel() {
-        assert!(!keeps_wheel(0.0), "a box that fits leaves the wheel to the page");
-        assert!(keeps_wheel(0.5));
-        assert!(keeps_wheel(400.0));
+    fn a_box_keeps_the_wheel_only_while_it_can_move_its_way() {
+        // Up is a positive delta; offsets run from 0 (top) to -400 (bottom).
+        // At the top: up passes on, down scrolls the box.
+        assert!(!keeps_wheel(0.0, 20.0, 400.0), "at the top, up goes to the page");
+        assert!(keeps_wheel(0.0, -20.0, 400.0));
+        // In the middle: the box takes both ways.
+        assert!(keeps_wheel(-200.0, 20.0, 400.0));
+        assert!(keeps_wheel(-200.0, -20.0, 400.0));
+        // At the bottom: down passes on, up scrolls the box.
+        assert!(!keeps_wheel(-400.0, -20.0, 400.0), "at the bottom, down goes to the page");
+        assert!(keeps_wheel(-400.0, 20.0, 400.0));
+        // A few pixels short of an end still moves.
+        assert!(keeps_wheel(-3.0, 20.0, 400.0));
+        assert!(keeps_wheel(-397.0, -20.0, 400.0));
+        // Under half a pixel of room is none.
+        assert!(!keeps_wheel(-0.2, 20.0, 400.0));
+        assert!(!keeps_wheel(-399.8, -20.0, 400.0));
+    }
+
+    #[test]
+    fn a_box_that_fits_never_keeps_the_wheel() {
+        assert!(!keeps_wheel(0.0, 20.0, 0.0));
+        assert!(!keeps_wheel(0.0, -20.0, 0.0));
+        assert!(!keeps_wheel(0.0, -20.0, -5.0));
+    }
+
+    #[test]
+    fn a_wheel_that_moves_nothing_is_not_kept() {
+        assert!(!keeps_wheel(-200.0, 0.0, 400.0));
+    }
+
+    #[test]
+    fn an_offset_past_the_end_counts_as_the_end() {
+        // Wheel events between two layouts leave the offset unclamped.
+        assert!(!keeps_wheel(-450.0, -20.0, 400.0));
+        assert!(keeps_wheel(-450.0, 20.0, 400.0));
+        assert!(!keeps_wheel(30.0, 20.0, 400.0));
+        assert!(keeps_wheel(30.0, -20.0, 400.0));
     }
 
     #[test]

@@ -33,6 +33,30 @@ fn scroll_clearance(shown: bool, bottom: f32, window_height: f32) -> f32 {
     }
 }
 
+/// How far up from the window's bottom a pinned footer reaches, for
+/// [`footer_clearance`].
+const FOOTER_BAND: f32 = 160.0;
+
+/// Room a footer pinned at the bottom of a pane leaves on its right for the
+/// conductor (`offset`: his distance from the window's right and bottom
+/// edges): his distance from the right edge plus his width and a small gap,
+/// while he is shown, stands low enough to be in the footer's band and in
+/// the right half of the window `window_w` wide. A footer cannot scroll out
+/// from under him. Elsewhere, or hidden, he covers nothing of it: 0.
+fn footer_clearance(shown: bool, offset: [f32; 2], window_w: f32) -> f32 {
+    if !shown {
+        return 0.0;
+    }
+    // Clamped as when he is drawn.
+    let right = offset[0].clamp(0.0, (window_w - FIGURE).max(0.0));
+    let left = window_w - right - FIGURE;
+    if offset[1] < FOOTER_BAND && left > window_w / 2.0 {
+        right + FIGURE + 8.0
+    } else {
+        0.0
+    }
+}
+
 /// A press on the conductor, which becomes a drag once it moves.
 pub(crate) struct ConductorDrag {
     mouse: gpui::Point<Pixels>,
@@ -263,6 +287,13 @@ impl HarnessWorkspace {
         let shown = self.prefs.conductor_always_on && self.conductor_view.is_some();
         let [_, bottom] = self.prefs.conductor_offset.unwrap_or(DEFAULT_OFFSET);
         scroll_clearance(shown, bottom, f32::from(window.viewport_size().height))
+    }
+
+    /// [`footer_clearance`] for where he is now in this window.
+    pub(crate) fn conductor_footer_clearance(&self, window: &Window) -> f32 {
+        let shown = self.prefs.conductor_always_on && self.conductor_view.is_some();
+        let offset = self.prefs.conductor_offset.unwrap_or(DEFAULT_OFFSET);
+        footer_clearance(shown, offset, f32::from(window.viewport_size().width))
     }
 
     pub(crate) fn render_conductor(
@@ -553,7 +584,7 @@ impl HarnessWorkspace {
 mod tests {
     use gpui::{Bounds, point, px, size};
 
-    use super::{FIGURE, conductor_holes, conductor_label, scroll_clearance};
+    use super::{DEFAULT_OFFSET, FIGURE, conductor_holes, conductor_label, footer_clearance, scroll_clearance};
     use crate::browser_pane::Hole;
 
     #[test]
@@ -569,6 +600,26 @@ mod tests {
         assert_eq!(
             scroll_clearance(true, -20.0, 800.0),
             scroll_clearance(true, 0.0, 800.0)
+        );
+    }
+
+    #[test]
+    fn a_pinned_footer_leaves_room_for_him_only_where_he_stands_on_it() {
+        // Hidden: the footer uses its full width.
+        assert_eq!(footer_clearance(false, DEFAULT_OFFSET, 1200.0), 0.0);
+        // At the default spot: his distance from the edge, his width and a gap.
+        assert_eq!(footer_clearance(true, DEFAULT_OFFSET, 1200.0), 16.0 + FIGURE + 8.0);
+        assert_eq!(footer_clearance(true, DEFAULT_OFFSET, 1200.0), 112.0);
+        // Dragged up out of the footer's band: nothing to leave.
+        assert_eq!(footer_clearance(true, [16.0, 300.0], 1200.0), 0.0);
+        // Dragged to the left half: nothing to leave either.
+        assert_eq!(footer_clearance(true, [900.0, 36.0], 1200.0), 0.0);
+        // Still in the right half, further in: more room.
+        assert_eq!(footer_clearance(true, [200.0, 36.0], 1200.0), 200.0 + FIGURE + 8.0);
+        // His offset is clamped to the window, as when he is drawn.
+        assert_eq!(
+            footer_clearance(true, [-20.0, 36.0], 1200.0),
+            footer_clearance(true, [0.0, 36.0], 1200.0)
         );
     }
 

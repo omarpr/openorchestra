@@ -25,6 +25,7 @@ Unreleased is empty.
 
 ### Fixed
 
+- A factory stage waiting for you kept Approve, Feedback and Send answers at the bottom of its record, under the review and the attempt's result, so they took scrolling to reach. They now sit in a bar pinned under the record on the Factory page and a task's Factory tab, along with a question's Answer box, a held run's actions and Retry. The Feedback and Answer boxes are shorter, the bar leaves room for the conductor at his usual spot, and on a short pane the header and graph scroll before the bar is squeezed. Scrolling past the end of a result, a review value or a coverage table now carries on into the record instead of stopping.
 - Closing a tab whose session had already ended could end another tab's session whose name started the same way (tab 1 and tab 12, say). Sessions are now ended by their exact name.
 - A factory stage whose agent hit a usage limit that resets more than 30 minutes away, or shows no reset, waited for hours or days. It now starts over on another installed agent, such as Claude Code instead of Codex, and says so. A short limit is still waited out, and if no other agent can take over the run waits and then parks as before.
 
