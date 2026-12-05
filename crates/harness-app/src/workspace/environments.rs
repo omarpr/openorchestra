@@ -1444,10 +1444,15 @@ impl HarnessWorkspace {
             return;
         };
         self.envs.launching.remove(name);
-        // Its session was ended by the stop: only the tab is left.
-        self.env_remove_tab(&key.pane_key, key.tab_id, cx);
-        if let Some(live) = self.envs.live.get_mut(name) {
-            live.runner_alive = false;
+        // A stop that succeeded ended its session: only the tab is left. A
+        // failed one may never have reached it (the gate or the record
+        // could not be had), so the tab stays until the poll sees the
+        // session gone.
+        if ok {
+            self.env_remove_tab(&key.pane_key, key.tab_id, cx);
+            if let Some(live) = self.envs.live.get_mut(name) {
+                live.runner_alive = false;
+            }
         }
         let report = self.envs.report(&rec).clone();
         // Whether the record on disk is still this launch's: open, or (after
