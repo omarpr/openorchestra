@@ -19,7 +19,7 @@ use crate::workspace::factory::{
     skill_store, triage_answer,
 };
 use crate::workspace::factory_board::{
-    Activity, BoardEntry, CoverageRow, PlanChoice, RowAction, SplitSummary, activity, activity_text,
+    Activity, BoardEntry, CoverageRow, PlanChoice, RowAction, SplitSummary, activity, activity_text, awaits_plan_review,
     attempt_outcome, attempt_times, display_stamp, inputs_markdown, inputs_text, link_opens,
     local_offset_secs, pr_url, quiet_count, result_markdown, result_text, stage_about,
 };
@@ -1128,19 +1128,18 @@ impl HarnessWorkspace {
         let controls = match (&e.run.state, action) {
             (RunState::AwaitingApproval { .. }, RowAction::Approve | RowAction::Review) => {
                 let note = !pane.feedback_text(cx).trim().is_empty();
-                // An idea's plan: split it or build it as one.
-                let plan = pane
-                    .review
-                    .as_ref()
-                    .filter(|r| r.run_id() == run_id)
-                    .and_then(|r| r.brief.plan.clone());
-                let approve_label = match &plan {
-                    Some(PlanChoice::Split(summary)) => format!("Split into {} PRs", summary.items),
-                    Some(PlanChoice::One) => "Build as one PR".to_string(),
+                // An idea's plan: split it or build it as one. Read from the
+                // run itself, so a plan never shows a plain Approve.
+                let bp = self.factory_entry_blueprint(e);
+                let awaits_plan = awaits_plan_review(bp, &e.run);
+                let plan_items = bp.and_then(|bp| e.run.awaiting_plan_items(bp)).map(|i| i.len());
+                let approve_label = match plan_items {
+                    Some(1) => "Build as one PR".to_string(),
+                    Some(n) => format!("Split into {n} PRs"),
                     None => "Approve".to_string(),
                 };
-                let approve_id = match &plan {
-                    Some(PlanChoice::One) => "factory-record-build-as-one",
+                let approve_id = match plan_items {
+                    Some(1) => "factory-record-build-as-one",
                     _ => "factory-record-approve",
                 };
                 let answers = pane.answers.as_ref().filter(|a| a.run_id() == run_id);
@@ -1154,14 +1153,15 @@ impl HarnessWorkspace {
                             ws.factory_send_from_view(&send_key, &send_id, false, window, cx)
                         }))
                     });
-                // A plan of several items is also offered as one PR, a
-                // secondary choice before the split.
-                let split = matches!(plan, Some(PlanChoice::Split(_)));
+                // A plan of several items (or whose items do not read) is
+                // also offered as one PR, a secondary choice before the split.
+                let split = awaits_plan && plan_items != Some(1);
                 let as_one = |enabled: bool, cx: &mut Context<Self>| {
                     let key = key.clone();
                     let run_id = run_id.clone();
+                    let why = if enabled { "Build the whole plan in one pull request" } else { CHANGED_ANSWER_TIP };
                     fv_button("factory-record-build-as-one", "Build as one PR", false, enabled, hx)
-                        .tooltip(tip("Build the whole plan in one pull request"))
+                        .tooltip(tip(why))
                         .when(enabled, |d| {
                             d.on_click(cx.listener(move |ws, _, window, cx| {
                                 ws.factory_approve_as_one_from_view(&key, &run_id, window, cx)
@@ -1182,7 +1182,7 @@ impl HarnessWorkspace {
                     let can_send = any_answer || note;
                     buttons
                         .child(send_feedback)
-                        .when(split, |d| d.child(as_one(false, cx).tooltip(tip(CHANGED_ANSWER_TIP))))
+                        .when(split, |d| d.child(as_one(false, cx)))
                         .child(
                             fv_button(approve_id, approve_label, false, false, hx)
                                 .tooltip(tip(CHANGED_ANSWER_TIP)),
