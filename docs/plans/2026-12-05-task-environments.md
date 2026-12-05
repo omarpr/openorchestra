@@ -557,11 +557,13 @@ Each one is its own design, plan and PR.
      The sandbox still exists, so do not report `gone=1`, and do not
      reconnect, because a new connection wakes it. Report a `note=`, end
      the SSH master and exit non-zero, so the environment shows Left
-     running with its ID and Stop deletes it. Do not report `expires_at`
-     as `expires=`: while the script is connected it moves forward about
-     once a minute, so it is not when the sandbox will end. Report the
-     24-hour ceiling instead, now plus `max_remaining_seconds` from the
-     same `ttl --json` (the ceiling was not tested).
+     running with its ID and Stop deletes it. What `expires=` should say
+     depends on the SSH master. While it is connected, `expires_at` moves
+     forward about once a minute and is not when the sandbox will end, so
+     report the 24-hour ceiling, now plus `max_remaining_seconds` from the
+     same `ttl --json` (the ceiling was not tested). While it is down and
+     the script is retrying, `expires_at` stops moving and is the real
+     end, so report that, and switch back to the ceiling on reconnect.
    - **Stop** runs `sbx --no-input --cloud rm --force <id>`, retrying for a
      minute or two, and treats `not found` as success too. A 0 exit from
      `rm` is not enough: it can exit 0 while the deletion is still going
