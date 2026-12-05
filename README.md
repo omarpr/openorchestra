@@ -27,7 +27,7 @@ with `gh` signed in, New Task lists GitHub issues and the factory comments on
 them through it, as the app already reads pull requests and CI. A copy of your
 code leaves your machine only through a project script you approved. Task
 environments add ready-made scripts that run a project on a machine you
-choose (Fly.io for now), under the same rule.
+choose (Fly.io or Docker Sandboxes for now), under the same rule.
 
 ![The page-updated task selected in Tasks, with its pi terminal showing commit output and Git history open on the right](docs/screenshots/running-agent.png)
 

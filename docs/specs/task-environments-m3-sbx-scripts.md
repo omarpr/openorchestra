@@ -452,6 +452,60 @@ The check project (Decision 21: this repo, its `web/remote` Vite app):
      this project; check 7's throwaway compose container is the only
      real-service run of it.
 
+## What the implementer found
+
+Checked on 2026-12-05 with `sbx` v0.55.0, read-only. Creating a cloud
+sandbox from the build session was refused by its permission policy, so
+checks 2, 3 and 5 to 9 did not run against the real service; the scripts
+use the fallbacks below and the verify stage checks them.
+
+1. **SSH and the host key.** `sbx --cloud setup ssh` (run with a scratch
+   `HOME`) writes only `Include ~/.ssh/sandboxes/config` into
+   `~/.ssh/config` and a `Match` block with `HostName sbx_gateway`,
+   `HostKeyAlias sbx_gateway`, per-sandbox key and certificate files under
+   `~/.ssh/sandboxes/%r/`, `UserKnownHostsFile ~/.ssh/sandboxes/known_hosts`
+   and `ProxyCommand sbx --cloud ssh-connect '%r' %h %p`. It writes no
+   known host key or `@cert-authority` line. So start trusts the gateway's
+   key the first time an environment connects (`StrictHostKeyChecking
+   accept-new`, `UserKnownHostsFile $HARNESS_ENV_DIR/known_hosts`) and pins
+   it after that; its header comment says so. Its config uses absolute
+   `$HOME/.ssh/sandboxes/...` paths, because ssh expands `~` from the
+   account while `sbx` uses `$HOME`.
+2. **Sign-in lives in the Keychain.** With a scratch `HOME`, `sbx` says
+   `error: not signed in to Docker` (exit 1). Linking the scratch
+   `HOME`'s `Library/Keychains` to the real one is enough for `sbx --cloud
+   ls` to work. A scratch app for Validation needs that link.
+3. **JSON fields** (from the `sbx` binary's tags): `ttl --json` has
+   `expires_at`, `max_remaining_seconds` and `stopped`; `ls --json` entries
+   have `id` and `name`; `ls --json` with nothing is `[]`. `ttl` and
+   `inspect` of a missing sandbox print `sandbox '<id>' not found` (exit 1).
+   `create`'s ID is parsed as the first `sbx_...` in its output, else read
+   from `ls --json` by name.
+4. **Cloud `secret` commands take the sandbox's name, not its ID**:
+   `secret rm --sandbox sbx_...` fails with `sandbox name cannot contain
+   underscores`. Start and stop pass `--sandbox "$HARNESS_ENV_NAME"` (the
+   name start created it with) instead of `--sandbox <id>`. A cloud secret
+   rm that finds nothing says `secret "<sandbox>:<name>": sbxcloud: not
+   found` (exit 1), counted as removed.
+5. **Placeholders.** Start passes its own `--placeholder sbx-oo-<random>`,
+   kept per secret in `sbx-secrets` (`name host placeholder`, no values) so
+   it is stable across starts, and exports `NAME=<placeholder>` for
+   `RUN_CMD` itself. That does not depend on the SSH session's
+   environment or on `secret ls --json`'s shape. Whether cloud accepts a
+   fixed placeholder, whether a secret stored after the sandbox started
+   takes effect, whether sandbox secrets go with the sandbox, and whether
+   compose containers' traffic is covered were not checked (checks 5 to 7).
+6. **The project runs detached** in the sandbox (`setsid`, output in
+   `~/.oo-env/run.log`, status in `~/.oo-env/run.status`), and the Start tab
+   follows its log. A dropped SSH connection therefore does not end it, and
+   start can end a copy a previous start left. Not checked on the real
+   service: that a detached process outlives the `exec` or SSH session
+   that started it.
+7. **Test hooks.** Besides `OO_SBX_STOP_BUDGET`, start reads `OO_SBX_POLL`,
+   `OO_SBX_TICK`, `OO_SBX_STALE_AFTER`, `OO_SBX_BACKOFF_MAX`,
+   `OO_SBX_CONNECT_WAIT` and `OO_SBX_SYNC_TIMEOUT`, and stop reads
+   `OO_SBX_STOP_RETRY` and `OO_SBX_STOP_POLL`.
+
 ## Decisions
 
 Decided by the ticket and the spike:
