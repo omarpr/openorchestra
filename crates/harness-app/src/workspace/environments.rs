@@ -56,6 +56,9 @@ pub(crate) struct Live {
 #[derive(Debug, Clone)]
 pub(crate) struct PendingAutoStart {
     pub task_id: String,
+    /// This wait's number: a poll result is applied only to the wait it
+    /// read the file for, never to a later setup of the same task.
+    pub attempt: u64,
     pub repos: Vec<String>,
     pub done_file: PathBuf,
 }
@@ -276,6 +279,15 @@ pub(crate) fn auto_start_refused(auto: bool, current: Option<&EnvRecord>) -> boo
     auto && current.is_some_and(|r| r.open)
 }
 
+/// The wait `attempt` of `task_id`, if it is still waiting.
+pub(crate) fn pending_attempt<'a>(
+    pending: &'a [PendingAutoStart],
+    task_id: &str,
+    attempt: u64,
+) -> Option<&'a PendingAutoStart> {
+    pending.iter().find(|p| p.task_id == task_id && p.attempt == attempt)
+}
+
 /// A Start pressed for `repo` on `task_id`: it no longer waits for setup to
 /// start with the task.
 pub(crate) fn consume_pending(pending: &mut Vec<PendingAutoStart>, task_id: &str, repo: &str) {
@@ -306,6 +318,8 @@ pub(crate) struct Envs {
     /// The store read error last shown, so it is shown once.
     store_error: Option<String>,
     pub pending: Vec<PendingAutoStart>,
+    /// The last [`PendingAutoStart::attempt`] handed out.
+    attempts: u64,
     /// Rows whose Show output is expanded, with the text shown.
     pub output: HashMap<String, String>,
     /// A per-row note the app adds (a busy port), until the next Start.
@@ -345,6 +359,7 @@ impl Envs {
             grace_spent: HashMap::new(),
             store_error: None,
             pending: Vec::new(),
+            attempts: 0,
             output: HashMap::new(),
             notes: HashMap::new(),
             has_start: HashMap::new(),
@@ -558,7 +573,8 @@ struct PollJob {
     data_dir: PathBuf,
     /// name, files, Start tab session, its tab id, port
     records: Vec<(String, EnvFiles, String, u64, u16)>,
-    done_files: Vec<(String, PathBuf)>,
+    /// task id, attempt, setup's done file
+    done_files: Vec<(String, u64, PathBuf)>,
     repos: Vec<(String, PathBuf)>,
 }
 
@@ -580,7 +596,8 @@ struct Polled {
 struct PollResult {
     sessions: Option<Vec<String>>,
     records: Vec<Polled>,
-    done: Vec<(String, Option<i32>)>,
+    /// task id, attempt, setup's exit status once written
+    done: Vec<(String, u64, Option<i32>)>,
     has_start: Vec<(String, bool)>,
     settings: EnvSettings,
 }
@@ -613,11 +630,11 @@ fn run_poll(job: PollJob) -> PollResult {
     let done = job
         .done_files
         .into_iter()
-        .map(|(task_id, path)| {
+        .map(|(task_id, attempt, path)| {
             let code = std::fs::read_to_string(&path)
                 .ok()
                 .and_then(|t| task_env::parse_setup_exit(&t));
-            (task_id, code)
+            (task_id, attempt, code)
         })
         .collect();
     let has_start = job
@@ -896,8 +913,10 @@ impl HarnessWorkspace {
             }
             task_env::AutoStart::Wait => {
                 if let Some(done_file) = done_file {
+                    self.envs.attempts += 1;
                     self.envs.pending.push(PendingAutoStart {
                         task_id: task_id.to_string(),
+                        attempt: self.envs.attempts,
                         repos,
                         done_file,
                     });
@@ -1719,7 +1738,7 @@ impl HarnessWorkspace {
                 .envs
                 .pending
                 .iter()
-                .map(|p| (p.task_id.clone(), p.done_file.clone()))
+                .map(|p| (p.task_id.clone(), p.attempt, p.done_file.clone()))
                 .collect(),
             repos: self
                 .data
@@ -1850,9 +1869,11 @@ impl HarnessWorkspace {
             }
         }
         self.env_forget_closed();
-        for (task_id, code) in result.done {
+        for (task_id, attempt, code) in result.done {
             let Some(code) = code else { continue };
-            let Some(pending) = self.envs.pending.iter().find(|p| p.task_id == task_id).cloned() else {
+            // Only the wait this was read for: a setup since (the task
+            // archived and restored meanwhile) has a wait of its own.
+            let Some(pending) = pending_attempt(&self.envs.pending, &task_id, attempt).cloned() else {
                 continue;
             };
             let _ = std::fs::remove_file(&pending.done_file);
@@ -1931,6 +1952,22 @@ mod tests {
         // Another task's Start is a prompt of its own.
         ask_to_start(&mut prompt, approval("web"), "u", "web", false, false);
         assert!(matches!(&prompt.unwrap().then, AfterTrust::Start { task_id, repos, .. } if task_id == "u" && repos == &["web"]));
+    }
+
+    #[test]
+    fn a_setup_status_ends_only_the_wait_it_was_read_for() {
+        let wait = |attempt| PendingAutoStart {
+            task_id: "t".into(),
+            attempt,
+            repos: vec!["web".into()],
+            done_file: "d".into(),
+        };
+        // Setup 1's status was read; the task was archived and restored
+        // since, and setup 2 waits on the same file.
+        let pending = vec![wait(2)];
+        assert!(pending_attempt(&pending, "t", 1).is_none(), "setup 1's 0 does not start setup 2's");
+        assert!(pending_attempt(&pending, "t", 2).is_some());
+        assert!(pending_attempt(&pending, "u", 2).is_none());
     }
 
     #[test]
@@ -2232,8 +2269,8 @@ mod tests {
     #[test]
     fn a_start_on_demand_is_not_started_again_by_setup() {
         let mut pending = vec![
-            PendingAutoStart { task_id: "t".into(), repos: vec!["web".into(), "api".into()], done_file: "d".into() },
-            PendingAutoStart { task_id: "u".into(), repos: vec!["web".into()], done_file: "e".into() },
+            PendingAutoStart { task_id: "t".into(), attempt: 1, repos: vec!["web".into(), "api".into()], done_file: "d".into() },
+            PendingAutoStart { task_id: "u".into(), attempt: 2, repos: vec!["web".into()], done_file: "e".into() },
         ];
         consume_pending(&mut pending, "t", "web");
         assert_eq!(pending[0].repos, vec!["api".to_string()]);
