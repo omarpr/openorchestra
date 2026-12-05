@@ -1204,6 +1204,20 @@ fn a_reused_sandbox_is_not_sent_new_secrets_and_start_says_so() {
     assert!(rec.starts_with("oo-t-web-cf-api-token "), "{rec}");
 }
 
+// The carried sandbox is gone and no new one could be made: the report must
+// not keep the old id, or the task shows Left running for nothing.
+#[test]
+fn a_gone_carried_sandbox_is_forgotten_even_when_create_fails() {
+    let env = env(&[]);
+    fs::write(&env.report, "id=sbx_old1\n").unwrap();
+    env.set("state", "gone");
+    env.set("create.fail", "");
+    let (code, out) = env.run(&env.start, &[]);
+    assert_eq!(code, 1, "{out}");
+    let last_id = env.report().lines().filter_map(|l| l.strip_prefix("id=")).next_back().map(str::to_string);
+    assert_eq!(last_id.as_deref(), Some(""), "{}", env.report());
+}
+
 #[test]
 fn a_failed_create_removes_the_secrets_it_stored() {
     let env = env(&[("SBX_SECRETS", "'CF_API_TOKEN=api.cloudflare.com'")]);

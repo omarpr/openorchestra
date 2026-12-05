@@ -459,6 +459,8 @@ if [ -n "$CARRIED_ID" ]; then
 	case $TTL_STATE in
 	gone)
 		say "sandbox $ID is gone; making a new one"
+		# Should no new one come of it, the app must not show the old one.
+		report "id="
 		ID=''
 		;;
 	unknown) fail "could not check sandbox $ID: $(first_line "$ERR" "no answer from sbx")" ;;
