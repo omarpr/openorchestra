@@ -12,7 +12,7 @@
 
 <p align="center"><b>A native, local-only agentic development environment (ADE) for running Claude Code, Codex, Google Antigravity, Grok, Kimi, Muse Code, OpenCode and pi in parallel, with a software factory that turns a request into a reviewed draft pull request.</b></p>
 
-<p align="center"><a href="https://omarpr.github.io/openorchestra/">Website</a> · <a href="https://github.com/omarpr/openorchestra/releases/latest">Download</a> · <a href="#openorchestra-vs-conductor-and-claude-squad">Compare</a></p>
+<p align="center"><a href="https://omarpr.github.io/openorchestra/">Website</a> · <a href="https://github.com/omarpr/openorchestra/releases/latest">Download</a></p>
 
 openOrchestra is a native macOS app, with Windows in beta. Give its **software
 factory** a request and it takes it through spec, implementation, review by a
@@ -48,31 +48,6 @@ authenticate `gh` to show pull request and CI status and to pick GitHub issues.
 source as described in [Windows (beta)](#windows-beta). It needs
 [Git for Windows](https://git-scm.com/download/win) (agents run through Git
 Bash) and no tmux.
-
-## openOrchestra vs Conductor and Claude Squad
-
-Many tools run coding agents in parallel worktrees. openOrchestra also takes
-work from a request to a verified pull request and gives you a real editor to
-review it in.
-
-| | openOrchestra | Conductor | Claude Squad |
-|---|---|---|---|
-| Form | Native desktop app (Rust + GPUI) | Mac app | Terminal UI (Go) |
-| Request → spec → build → agent review → in-app check → draft PR | **Yes, the software factory** | Not documented (Routines run a saved prompt from a webhook) | No |
-| Editing in the app | **Embedded Zed, with language servers and project search** | Diff viewer; open the workspace in your IDE | Diff tab |
-| Agents keep running after you quit | Yes (tmux; a bundled session host on Windows) | Not documented | Yes, through tmux |
-| One task across several repos, with a coordinator agent | Yes; agents ask each other with the `oo` command | Not documented | Not documented |
-| Telemetry | **None** | Usage analytics and crash logs | Not documented |
-| License | GPL-3.0-or-later | Proprietary | AGPL-3.0 |
-| Platforms | macOS, Windows (beta) | macOS | Not stated; needs tmux |
-
-Checked against each project's own docs and README on 2026-11-30. "Not
-documented" means we couldn't find it in their docs, not that it's missing.
-Claude Squad is a good fit if you'd rather stay in the terminal, and Conductor
-offers cloud workspaces for teams, which openOrchestra doesn't.
-
-openOrchestra isn't related to Open Orchestrator, a separate Python CLI for
-worktrees and agents.
 
 ## Features
 
