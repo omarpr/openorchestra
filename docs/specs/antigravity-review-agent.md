@@ -17,7 +17,7 @@ offer only a few agents:
 The requester decided:
 - Antigravity (`agy`) is added to **both** surfaces.
 - "More agents" also means **Muse, Kimi and OpenCode** as factory agents.
-  Grok is not part of this change.
+  (Grok stays out: see Decisions.)
 - An Antigravity task can itself **Run as factory**, not only review.
 
 Each of these agents already exists in the app as a full agent kind
@@ -179,9 +179,19 @@ Details per agent:
   get the args, the trust and, for Kimi, a typed turn) and lists them in the
   PR description. Changing the restart path is not in scope.
 - A worktree folder whose name holds characters Kimi rewrites in its trust
-  file name: if the pre-trust file name does not match Kimi's, Kimi asks
-  and the run waits on the user (Behavior 8). The implementer checks one
-  folder name with a space and a dot.
+  file name: a space becomes `-` and a dot stays (verified). For any other
+  character the implementer checks Kimi's rule (one folder with `@`, `+`
+  and a non-ASCII letter). If the pre-trust file name does not match
+  Kimi's, Kimi asks and the run waits on the user (Behavior 8).
+- **Older builds and the review preferences.** `prefs.json`
+  (`review_overview`, `workflow_chat`) and `review-tabs.json` (each stored
+  overview's preferences) hold `ReviewCli` values as the CLI and as
+  `models` keys. Both loaders fall back to defaults when parsing fails, so an
+  older build that met `"antigravity"` there would reset **all** prefs (and
+  drop every stored review tab), then save over the newer build's files.
+  So a `ReviewCli` an older build does not know is never written where it
+  reads one (PR 2, Approach). An older build then shows Codex as the review
+  CLI, and its next save drops the Antigravity choice. That is accepted.
 
 ## Approach
 
@@ -200,10 +210,12 @@ union for `other`/`None` is unchanged.
 
 **`crates/agent-runtime`** (launch rules live with each agent):
 - `lib.rs`: `pub enum Opener { Args(Vec<String>), Typed }` and
-  `pub fn stage_opener(kind, prompt) -> Option<Opener>`:
-  `Args(["--", p])` for Claude Code, Codex, pi and Muse; `Args(["-i", p])`
-  for Antigravity; `Args(["--prompt", p])` for OpenCode; `Typed` for Kimi;
-  `None` for Grok and `Other`. Each module keeps its flag as a const
+  `pub fn stage_opener(kind, prompt) -> Option<Opener>`. When all four PRs
+  are in: `Args(["--", p])` for Claude Code, Codex, pi and Muse;
+  `Args(["-i", p])` for Antigravity; `Args(["--prompt", p])` for OpenCode;
+  `Typed` for Kimi; `None` for Grok and `Other`. Each arm lands in the PR
+  that makes its kind supported, so after PR 1 Muse, OpenCode and Kimi
+  still return `None`. Each module keeps its flag as a const
   (`antigravity::PROMPT_FLAG = "-i"` replaces
   `task_context::ANTIGRAVITY_PROMPT_FLAG`; `opencode::PROMPT_FLAG =
   "--prompt"`).
@@ -284,6 +296,17 @@ tab (agy prints "Fetching available models..." first) and marks no default.
 The Settings → Review UI and every other exhaustive `match` on `ReviewCli`
 gain the arm (the compiler lists them).
 
+**Compatibility with older builds** (Edge cases). `ReviewPreferences` and
+`ChatPreferences` get a custom serde shape, in one shared helper:
+- `cli`: written as `codex` when the choice is a CLI older builds don't know
+  (Antigravity), with the real choice in a new `cli_next` string field.
+  Read: `cli_next` when it names a known CLI, else `cli`.
+- `models`: only keys older builds know. Models of new CLIs go in a new
+  `models_next` map (`"antigravity" → "<id>"`). Read: both merged.
+- New fields use `#[serde(default)]`; neither struct denies unknown
+  fields, so older builds ignore them.
+Every later `ReviewCli` addition goes through the same fields.
+
 ### Muse and OpenCode (PR 3)
 
 Mostly table rows: `stage_opener`, `stage_flags`, `factory_supported`,
@@ -341,11 +364,12 @@ Decided by the requester:
 - Antigravity is added to the factory **and** the Review overview
   (`ReviewCli::Antigravity`, `agy` headless, read-only args, its models
   list).
-- "More agents" also covers Muse, Kimi and OpenCode in the factory. Grok is
-  not added.
+- "More agents" also covers Muse, Kimi and OpenCode in the factory.
 - An Antigravity task can Run as factory, not only review.
 
 Assumptions:
+- Grok is not added to the factory. The requester picked the answer that
+  named Muse, Kimi and OpenCode, not the one that named Grok. *Assumption.*
 - Muse, OpenCode and Kimi tasks can also Run as factory, as Antigravity can:
   one predicate gates both uses. *Assumption.*
 - The default "Other agent" stays Codex (Claude Code on a Codex task).
@@ -393,13 +417,20 @@ private tmux socket):
 - **Kimi 2.7.2.** Asks "Trust this folder?" also with `--auto`. Trusting
   wrote `~/.kimi-code/workspace-trust/wd_kimi-u_a775a38fc59e` containing
   `{"root":"<real path>","trustedAt":<ms>}`, and `a775a38fc59e` is the
-  first 12 hex of sha256 of the real path. A turn typed with `send-keys -l`
+  first 12 hex of sha256 of the real path. A trust file written **by
+  hand** in that form for a fresh folder (no `projects.json` entry yet)
+  made `kimi --auto` skip the question. For a folder named `my repo.v2`
+  Kimi wrote `wd_my-repo.v2_<hash>`: the space became `-`, the dot stayed.
+  A turn typed with `send-keys -l`
   then Enter after a pause was submitted (Enter sent at once added a new
   line instead). Kimi is not logged in on this Mac ("LLM not set"), so a
   full turn was not seen. `--system-prompt` is an unknown option.
-- Probe leftovers were removed (Kimi's project and trust entries for the
-  scratch folders). agy and OpenCode kept their conversations for those
-  scratch folders.
+- Probe side effects: Kimi's project and trust entries for the scratch
+  folders were removed, but the Kimi probes looked like its first run on
+  this Mac (`config.toml`, `device_id`, `tui.toml` and `sessions/` were
+  written then) and its `projects.json` was rewritten. A Muse device
+  sign-in was started and abandoned. agy and OpenCode kept their
+  conversations for the scratch folders.
 
 ## Validation
 
@@ -418,8 +449,9 @@ PR 1:
 - [ ] `stage_flags(Antigravity, …)` returns `["--model", "m"]` for
       (`Some("m")`, `Some("high")`) and (`Some("m")`, `None`), and
       `["--effort", "high"]` for (`None`, `Some("high")`).
-- [ ] `stage_opener` returns the openers of the table, `Typed` for Kimi and
-      `None` for Grok and `Other`.
+- [ ] `stage_opener` returns `--` for Claude Code, Codex and pi, `-i` for
+      Antigravity, and `None` for every other kind (PRs 3 and 4 extend this
+      test with their kinds).
 - [ ] An Antigravity stage's resolved argv has exactly one `-i`, with and
       without a context file; its text is the launch line plus the context
       pointer when there is a file; no arg starts with the task-context
@@ -453,6 +485,11 @@ PR 2:
 - [ ] `ReviewFollowup::apply` for Antigravity sends `-i <turn>`; Claude
       Code, Codex and pi still send `-- <turn>`.
 - [ ] `chat_availability(Antigravity)` is the refusal of Behavior 12.
+- [ ] Older-build test, like `panes_state`'s "older build can read
+      panes.json": `Prefs` and a `review-tabs.json` sidecar saved with
+      Antigravity chosen and an Antigravity model parse with a copy of
+      the four-variant `ReviewCli` (and its `ReviewPreferences`); the
+      current build reads them back as Antigravity with its model.
 - [ ] `model_cli(Some("antigravity"))` is `Some(ReviewCli::Antigravity)`.
 - [ ] Manual: an overview of a small change in a scratch repo runs on
       Antigravity, produces a report, and leaves the scratch tree unchanged
@@ -478,13 +515,17 @@ PR 4:
 - [ ] A Kimi stage's argv has no `--system-prompt` and no turn; the turn
       is typed only after the pane no longer shows "Trust this folder?"
       (unit test on the screen check with captured pane text).
-- [ ] The Kimi pre-trust file name matches Kimi's for a plain folder name
-      and for one with a space and a dot (checked against a file Kimi wrote
-      itself); the ledger lists it; the sweep deletes it after the
-      worktree is gone and keeps a file the owner had already.
+- [ ] The Kimi pre-trust file name matches Kimi's for a plain folder
+      name, for `my repo.v2` (`wd_my-repo.v2_<hash>`) and for the other
+      characters checked (unit test); the ledger lists it; the sweep deletes
+      it after the worktree is gone and keeps a file the owner had already.
+- [ ] Manual, no login needed (the trust question shows before login):
+      with the app's pre-trust file in place, `kimi --auto` in a fresh
+      scratch git folder under `tmux -L` opens with no trust question.
+      Remove the file and Kimi's `projects.json` entry afterwards.
 - [ ] A Kimi tab in a task with a context file launches again (no
       `--system-prompt`).
-- [ ] Manual: once Kimi is logged in, an unattended Kimi stage in a scratch
+- [ ] Manual, needs a Kimi login: an unattended Kimi stage in a scratch
       git folder starts with no trust question, receives the typed turn and
       writes `result.json`. If Kimi can't be logged in, the PR says so.
 
