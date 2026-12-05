@@ -1317,9 +1317,12 @@ impl HarnessWorkspace {
         }
         let report = self.envs.report(&rec).clone();
         let ok = result.is_ok();
+        // Whether the record on disk was still this launch's: with a stale
+        // cache, the stop may have found it closed or replaced and done
+        // nothing, which is not news.
         let saved = self.envs.store.update(|s| {
             let Some(r) = s.get_mut(name).filter(|r| r.open && r.tab_id == key.tab_id) else {
-                return;
+                return false;
             };
             r.last_report = report;
             match result {
@@ -1331,9 +1334,12 @@ impl HarnessWorkspace {
                 }
                 Err(e) => r.last_stop_error = Some(e),
             }
+            true
         });
         if let Err(e) = saved {
             self.set_error_note(format!("environment {name}: could not save its stop: {e}"));
+        } else if matches!(saved, Ok(false)) {
+            // Another launch's now: nothing of it changes.
         } else if ok {
             self.envs.live.remove(name);
             if note {

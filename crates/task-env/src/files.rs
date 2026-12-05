@@ -142,21 +142,26 @@ impl EnvFiles {
         let stop = self.stop_script();
         let backup = self.stop_backup();
         remove_file(&backup)?;
+        // A copy, not a move: `stop.sh` is never missing while the last
+        // launch is still the one on record.
         let had_copy = stop.exists();
         if had_copy {
-            fs::rename(&stop, &backup)?;
+            fs::copy(&stop, &backup)?;
         }
         let committed = (|| {
             if staged {
                 fs::rename(self.stop_staged(), &stop)?;
+            } else {
+                remove_file(&stop)?;
             }
             self.prepare_launch(tab_id)
         })();
         if let Err(e) = committed {
             // Put the last launch's copy and report back.
-            let _ = remove_file(&stop);
             if had_copy {
                 let _ = fs::rename(&backup, &stop);
+            } else {
+                let _ = remove_file(&stop);
             }
             match &report {
                 Some(bytes) => {
@@ -170,12 +175,15 @@ impl EnvFiles {
             let _ = remove_dir(&self.stop_parts(tab_id));
             return Err(e);
         }
-        remove_file(&backup)?;
+        // Committed: what is left is tidying, which never undoes it.
+        let _ = remove_file(&backup);
         let keep = format!("stop.d.{tab_id}");
-        for entry in fs::read_dir(&self.dir)?.flatten() {
-            let name = entry.file_name().to_string_lossy().into_owned();
-            if (name == "stop.d" || name.starts_with("stop.d.")) && name != keep {
-                remove_dir(&entry.path())?;
+        if let Ok(entries) = fs::read_dir(&self.dir) {
+            for entry in entries.flatten() {
+                let name = entry.file_name().to_string_lossy().into_owned();
+                if (name == "stop.d" || name.starts_with("stop.d.")) && name != keep {
+                    let _ = remove_dir(&entry.path());
+                }
             }
         }
         Ok(())
