@@ -26,13 +26,16 @@
 #     that request's header. A value the project uses itself (a database
 #     password, a signing key, a key it checks on incoming requests) cannot
 #     be a placeholder: send it with SYNC_ALSO (it leaves the Mac in the
-#     clear) or leave it out. sbx's set-custom is experimental.
+#     clear) or leave it out. They are stored right before the sandbox is
+#     made and reach it then: a changed value, or a name added later, needs
+#     a new sandbox (Stop, then Start). sbx's set-custom is experimental.
 #   - Global sbx service secrets (sbx secret set github and the like) already
 #     reach every sandbox.
 #
-# Cloud: the SSH gateway's host key is trusted the first time this
-# environment connects and pinned after that ($HARNESS_ENV_DIR/known_hosts).
-# Your ~/.ssh/config is not touched. What the sandbox can reach is the cloud
+# Cloud: the SSH gateway's host key is checked against the one sbx writes to
+# ~/.ssh/sandboxes/known_hosts. Without that file it is trusted the first
+# time this environment connects and pinned after that. Your ~/.ssh/config
+# is not touched. What the sandbox can reach is the cloud
 # network policy's call: see sbx --cloud policy.
 #
 # Local (SBX_CLOUD=0): the VM mounts the whole worktree live at the same
@@ -45,7 +48,9 @@
 SBX_CLOUD=1
 # The command that runs the project, in the synced folder inside the sandbox.
 # Empty: docker compose up --build --remove-orphans when the worktree has a
-# compose file. Make the project listen on 0.0.0.0.
+# compose file. Make the project listen on 0.0.0.0. The sandbox is Debian
+# with docker, git and curl but no node or python: install what the project
+# needs here (it runs again on every start).
 RUN_CMD=''
 # The port the project listens on inside the sandbox. Required.
 APP_PORT=''
@@ -277,6 +282,68 @@ read_state() {
 	if [ "$MODE" = cloud ]; then ttl_read; else local_read; fi
 }
 
+# ---- Secrets: stored before create ------------------------------------------
+# sbx attaches a sandbox's secrets when it creates it: one stored later, or
+# changed later, never reaches it. So they are stored right before create.
+# Works out each secret's name and placeholder, and records them (one "name
+# host placeholder" line, no values) so stop can remove them. SEC_NEW lists
+# the ones that were not in the record yet.
+SEC_NEW=()
+prepare_secrets() {
+	[ $SEC_N -gt 0 ] || return 0
+	local rec="$STATE/sbx-secrets" i sname ph line
+	touch "$rec"
+	SEC_NEW=()
+	for ((i = 0; i < SEC_N; i++)); do
+		sname=$(printf '%s-%s' "$NAME" "${SEC_VAR[i]}" | tr '[:upper:]' '[:lower:]' |
+			sed -E 's/[^a-z0-9]+/-/g; s/^-+//; s/-+$//')
+		if [ ${#sname} -gt 63 ]; then
+			sname="${sname:0:56}-$(printf '%s' "$sname" | cksum | cut -c1-6)"
+		fi
+		ph=$(awk -v n="$sname" '$1 == n { print $3 }' "$rec" | tail -n 1)
+		[ -n "$ph" ] || ph="sbx-oo-$(rand_hex)"
+		SEC_NAME[i]=$sname
+		SEC_PH[i]=$ph
+		line="$sname ${SEC_HOST[i]} $ph"
+		if ! grep -qxF "$line" "$rec"; then
+			printf '%s\n' "$line" >>"$rec"
+			SEC_NEW+=("${SEC_VAR[i]}")
+		fi
+	done
+}
+store_secrets() {
+	[ $SEC_N -gt 0 ] || return 0
+	local i args try
+	for ((i = 0; i < SEC_N; i++)); do
+		args=(secret set-custom --sandbox "$NAME" --host "${SEC_HOST[i]}"
+			--env "${SEC_VAR[i]}" --placeholder "${SEC_PH[i]}" --value-stdin)
+		[ "$MODE" = cloud ] && args+=(--name "${SEC_NAME[i]}")
+		[ -n "${SEC_HEADER[i]}" ] && args+=(--header "${SEC_HEADER[i]}")
+		say "storing ${SEC_VAR[i]} for ${SEC_HOST[i]} in sbx's secret store"
+		for try in 1 2 3 4; do
+			printf '%s' "${SEC_VALUE[i]}" | "${SBX[@]}" "${args[@]}" >/dev/null 2>"$ERR" && break
+			if [ $try = 4 ]; then
+				drop_secrets
+				fail "could not store ${SEC_VAR[i]}: $(first_line "$ERR" "sbx secret set-custom failed")"
+			fi
+			say "storing ${SEC_VAR[i]} failed ($(first_line "$ERR" "no message")); trying again"
+			pause $((try * 2))
+		done
+	done
+}
+# Removes the stored secrets when no sandbox came of them.
+drop_secrets() {
+	local rec="$STATE/sbx-secrets" sname host ph scope
+	[ -f "$rec" ] || return 0
+	while read -r sname host ph; do
+		[ -n "$sname" ] || continue
+		scope=("$sname")
+		[ "$MODE" = cloud ] || scope=(--placeholder "$ph")
+		"${SBX[@]}" secret rm --sandbox "$NAME" "${scope[@]}" -f >/dev/null 2>&1 </dev/null
+	done <"$rec"
+	rm -f "$rec"
+}
+
 ID=''
 if [ -n "$CARRIED_ID" ]; then
 	ID=$CARRIED_ID
@@ -298,7 +365,14 @@ if [ -z "$ID" ]; then
 		report "id=$ID"
 	fi
 fi
-if [ -z "$ID" ]; then
+if [ -n "$ID" ]; then
+	prepare_secrets
+	if [ ${#SEC_NEW[@]} -gt 0 ]; then
+		say "${SEC_NEW[*]} not in sandbox $ID: secrets reach a sandbox when it is made. Stop, then Start for a new one." >&2
+	fi
+else
+	prepare_secrets
+	store_secrets
 	if [ "$MODE" = cloud ]; then
 		say "creating sandbox $NAME in Docker's cloud ($SBX_CPUS vCPU, $SBX_MEMORY, deleted $SBX_TTL after the last connection)"
 		OUT=$("${SBX[@]}" create --name "$NAME" --cpus "$SBX_CPUS" --memory "$SBX_MEMORY" \
@@ -322,11 +396,14 @@ if [ -z "$ID" ]; then
 		done
 	fi
 	if [ -z "$ID" ]; then
+		drop_secrets
 		[ $rc -ne 0 ] && fail "create failed: $(first_line "$ERR" "no message")"
 		fail "create printed no sandbox id"
 	fi
 	report "id=$ID"
 	say "sandbox $ID"
+	# A new sandbox holds nothing to delete.
+	rm -f "$STATE/sbx-sent"
 fi
 
 # ---- Ending the script -------------------------------------------------------
@@ -388,42 +465,6 @@ report_ceiling() {
 }
 report_deadline() {
 	report_expires "$(to_epoch "$(printf '%s' "$TTL_JSON" | json_field expires_at)")"
-}
-
-# ---- Secrets: stored after create, before the project runs -------------------
-store_secrets() {
-	[ $SEC_N -gt 0 ] || return 0
-	local rec="$STATE/sbx-secrets" i sname ph line args try
-	touch "$rec"
-	# One "name host placeholder" line per secret, no values, written before
-	# the first set-custom so stop can remove them.
-	for ((i = 0; i < SEC_N; i++)); do
-		sname=$(printf '%s-%s' "$NAME" "${SEC_VAR[i]}" | tr '[:upper:]' '[:lower:]' |
-			sed -E 's/[^a-z0-9]+/-/g; s/^-+//; s/-+$//')
-		if [ ${#sname} -gt 63 ]; then
-			sname="${sname:0:56}-$(printf '%s' "$sname" | cksum | cut -c1-6)"
-		fi
-		ph=$(awk -v n="$sname" '$1 == n { print $3 }' "$rec" | tail -n 1)
-		[ -n "$ph" ] || ph="sbx-oo-$(rand_hex)"
-		SEC_NAME[i]=$sname
-		SEC_PH[i]=$ph
-		line="$sname ${SEC_HOST[i]} $ph"
-		grep -qxF "$line" "$rec" || printf '%s\n' "$line" >>"$rec"
-	done
-	for ((i = 0; i < SEC_N; i++)); do
-		args=(secret set-custom --sandbox "$NAME" --host "${SEC_HOST[i]}"
-			--env "${SEC_VAR[i]}" --placeholder "${SEC_PH[i]}" --value-stdin)
-		[ "$MODE" = cloud ] && args+=(--name "${SEC_NAME[i]}")
-		[ -n "${SEC_HEADER[i]}" ] && args+=(--header "${SEC_HEADER[i]}")
-		say "storing ${SEC_VAR[i]} for ${SEC_HOST[i]} in sbx's secret store"
-		# A name may not resolve for a moment right after create: retry.
-		for try in 1 2 3 4; do
-			printf '%s' "${SEC_VALUE[i]}" | "${SBX[@]}" "${args[@]}" >/dev/null 2>"$ERR" && break
-			[ $try = 4 ] && fail "could not store ${SEC_VAR[i]}: $(first_line "$ERR" "sbx secret set-custom failed")"
-			say "storing ${SEC_VAR[i]} failed ($(first_line "$ERR" "no message")); trying again"
-			pause $((try * 2))
-		done
-	done
 }
 
 # ---- Running things inside the sandbox --------------------------------------
@@ -513,7 +554,6 @@ check_project() {
 
 # ---- Local: the VM mounts the worktree, so there is no SSH and no sync -----
 if [ "$MODE" = local ]; then
-	store_secrets
 	say "running: $RUN_CMD"
 	launch_script "$WT" | remote || fail "could not start the project in the sandbox"
 	start_follow +1
@@ -546,6 +586,7 @@ CTL_DIR=$(mktemp -d /tmp/oo-sbx.XXXXXX) || fail "mktemp failed"
 printf '%s\n' "$CTL_DIR" >"$STATE/sbx-ctl"
 STAMP=$CTL_DIR/synced
 EXCLUDES=$CTL_DIR/excludes
+MANIFEST=$STATE/sbx-sent
 SSH_HOME=$HOME/.ssh/sandboxes
 # The same block `sbx --cloud setup ssh` writes, in a file of this script's
 # own. Absolute paths: ssh reads ~ from the account, sbx from $HOME.
@@ -557,6 +598,7 @@ Host $HOST_ALIAS
     IdentityAgent "$SSH_HOME/%r/agent.sock"
     IdentityFile "$SSH_HOME/%r/%r"
     CertificateFile "$SSH_HOME/%r/%r-cert.pub"
+    GlobalKnownHostsFile "$SSH_HOME/known_hosts"
     UserKnownHostsFile "$STATE/known_hosts"
     StrictHostKeyChecking accept-new
     ProxyCommand "$SBX_BIN" --cloud ssh-connect '%r' %h %p
@@ -622,13 +664,29 @@ connect() {
 	[ "$TTL_STATE" = running ] && report_ceiling
 }
 
-# What is not sent: .git, .harness and everything git ignores, except
-# SYNC_ALSO. Excluded paths are also kept from --delete, so the sandbox's own
-# node_modules or build output survive.
+# What is sent: every file git does not ignore, and SYNC_ALSO; never .git
+# or .harness. That list is kept ($MANIFEST), and a deletion is mirrored only
+# for a file on it, so what the sandbox makes itself (node_modules, build
+# output) is never deleted, even when it does not exist on this Mac.
 PRUNE=()
 make_excludes() {
 	local p also keep
 	PRUNE=()
+	{
+		git -C "$WT" ls-files -z -co --exclude-standard 2>/dev/null
+		for also in $SYNC_ALSO; do
+			also=$(plain_path "$also")
+			if [ -d "$WT/$also" ]; then
+				(cd "$WT" && find "$also" -type f -print0)
+			elif [ -e "$WT/$also" ]; then
+				printf '%s\0' "$also"
+			fi
+		done
+	} | while IFS= read -r -d '' p; do
+		case "$p" in .git/* | .harness/*) continue ;; esac
+		# Tracked files deleted from the worktree are still listed.
+		[ -e "$WT/$p" ] || [ -L "$WT/$p" ] && printf '%s\n' "$p"
+	done | LC_ALL=C sort -u >"$MANIFEST.next"
 	{
 		echo '/.git'
 		echo '/.harness'
@@ -652,10 +710,27 @@ changed() {
 	[ -n "$(find "$WT" \( -path "$WT/.git" -o -path "$WT/.harness" ${PRUNE[@]+"${PRUNE[@]}"} \) -prune \
 		-o -newer "$STAMP" -print 2>/dev/null | head -n 1)" ]
 }
-# Sends the worktree; make_excludes first.
+# Sends the worktree, then deletes in the sandbox the files that left the
+# list since the last sync; make_excludes first.
 rsync_now() {
-	rsync -a --delete --exclude-from="$EXCLUDES" -e "ssh -F $CTL_DIR/config" \
-		"$WT/" "$HOST_ALIAS:$REMOTE_DIR/"
+	rsync -a --exclude-from="$EXCLUDES" -e "ssh -F $CTL_DIR/config" \
+		"$WT/" "$HOST_ALIAS:$REMOTE_DIR/" || return 1
+	if [ -f "$MANIFEST" ]; then
+		LC_ALL=C comm -23 "$MANIFEST" "$MANIFEST.next" >"$CTL_DIR/deleted"
+		if [ -s "$CTL_DIR/deleted" ]; then
+			{
+				printf 'cd %q || exit 1\n' "$REMOTE_DIR"
+				# shellcheck disable=SC2016 # expanded inside the sandbox
+				printf '%s\n' 'while IFS= read -r f; do' \
+					'  rm -f -- "$f"; d=${f%/*}' \
+					'  while [ "$d" != "$f" ] && rmdir -- "$d" 2>/dev/null; do f=$d; d=${d%/*}; done' \
+					"done <<'OO_SBX_LIST'"
+				cat "$CTL_DIR/deleted"
+				echo 'OO_SBX_LIST'
+			} | ssh -F "$CTL_DIR/config" "$HOST_ALIAS" 'bash -s' || return 1
+		fi
+	fi
+	mv -f "$MANIFEST.next" "$MANIFEST"
 }
 # Polls for changes and sends them. Reports stale=1 when a change has waited
 # more than STALE_AFTER seconds, and stale=0 once a sync that started after
@@ -727,13 +802,13 @@ say "preparing the sandbox"
 remote <<'EOF' || fail "could not install rsync in the sandbox"
 if ! command -v rsync >/dev/null 2>&1; then
   echo "sbx: installing rsync in the sandbox"
-  sudo apt-get install -y -qq rsync </dev/null >/dev/null 2>&1 ||
-    { sudo apt-get update -qq </dev/null >/dev/null 2>&1 &&
-      sudo apt-get install -y -qq rsync </dev/null >/dev/null; }
+  export DEBIAN_FRONTEND=noninteractive
+  sudo -E apt-get install -y -qq rsync </dev/null >/dev/null 2>&1 ||
+    { sudo -E apt-get update -qq </dev/null >/dev/null 2>&1 &&
+      sudo -E apt-get install -y -qq rsync </dev/null >/dev/null; }
 fi
 command -v rsync >/dev/null 2>&1
 EOF
-store_secrets
 
 say "sending the worktree"
 synced=0

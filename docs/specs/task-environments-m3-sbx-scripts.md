@@ -454,54 +454,83 @@ The check project (Decision 21: this repo, its `web/remote` Vite app):
 
 ## What the implementer found
 
-Checked on 2026-12-05 with `sbx` v0.55.0, read-only. Creating a cloud
-sandbox from the build session was refused by its permission policy, so
-checks 2, 3 and 5 to 9 did not run against the real service; the scripts
-use the fallbacks below and the verify stage checks them.
+Checked on 2026-12-05 with `sbx` v0.55.0. The read-only checks ran first.
+Then, with the owner's go-ahead, one throwaway cloud sandbox ran (1 vCPU,
+2 GB, `--ttl 15m --on-timeout delete`, removed by the stop script
+afterwards), with a dummy secret value. Not checked: the compose path
+(Decision 23, check 7) and whether a secret stored *before* `create`
+reaches the sandbox, which takes a second sandbox (see 5).
 
 1. **SSH and the host key.** `sbx --cloud setup ssh` (run with a scratch
    `HOME`) writes only `Include ~/.ssh/sandboxes/config` into
    `~/.ssh/config` and a `Match` block with `HostName sbx_gateway`,
    `HostKeyAlias sbx_gateway`, per-sandbox key and certificate files under
    `~/.ssh/sandboxes/%r/`, `UserKnownHostsFile ~/.ssh/sandboxes/known_hosts`
-   and `ProxyCommand sbx --cloud ssh-connect '%r' %h %p`. It writes no
-   known host key or `@cert-authority` line. So start trusts the gateway's
-   key the first time an environment connects (`StrictHostKeyChecking
-   accept-new`, `UserKnownHostsFile $HARNESS_ENV_DIR/known_hosts`) and pins
-   it after that; its header comment says so. Its config uses absolute
-   `$HOME/.ssh/sandboxes/...` paths, because ssh expands `~` from the
-   account while `sbx` uses `$HOME`.
+   and `ProxyCommand sbx --cloud ssh-connect '%r' %h %p`. Start writes the
+   same block into a config file of its own (`ssh -F`) and never touches
+   `~/.ssh/config`; that config connects without `setup ssh` (checked).
+   `ssh-connect` writes the gateway's host key to
+   `~/.ssh/sandboxes/known_hosts` when it makes a sandbox's certificate, so
+   start checks against that file (`GlobalKnownHostsFile`) and falls back to
+   trusting the key on first use, pinned in `$HARNESS_ENV_DIR/known_hosts`,
+   only when the file is missing. Absolute `$HOME/.ssh/sandboxes/...` paths,
+   because ssh expands `~` from the account while `sbx` uses `$HOME`.
 2. **Sign-in lives in the Keychain.** With a scratch `HOME`, `sbx` says
    `error: not signed in to Docker` (exit 1). Linking the scratch
    `HOME`'s `Library/Keychains` to the real one is enough for `sbx --cloud
    ls` to work. A scratch app for Validation needs that link.
-3. **JSON fields** (from the `sbx` binary's tags): `ttl --json` has
-   `expires_at`, `max_remaining_seconds` and `stopped`; `ls --json` entries
-   have `id` and `name`; `ls --json` with nothing is `[]`. `ttl` and
-   `inspect` of a missing sandbox print `sandbox '<id>' not found` (exit 1).
-   `create`'s ID is parsed as the first `sbx_...` in its output, else read
-   from `ls --json` by name.
+3. **Outputs.** `create` prints only the ID (`sbx_...`) on stdout, the rest
+   on stderr. `ttl --json` has `stopped`, `expires_at` (empty while
+   stopped), `expires_in_seconds` and `max_remaining_seconds`; the TTL
+   slides while a connection is open. `ls --json` entries have `id`, `name`
+   and `status`; empty is `[]`. Cloud `inspect --json` has `state`, not
+   `status` (local mode reads either). `ttl` of a missing sandbox prints
+   `sandbox '<id>' not found` (exit 1). `stop` then any connection wakes a
+   sandbox (about 100 s here).
 4. **Cloud `secret` commands take the sandbox's name, not its ID**:
    `secret rm --sandbox sbx_...` fails with `sandbox name cannot contain
-   underscores`. Start and stop pass `--sandbox "$HARNESS_ENV_NAME"` (the
-   name start created it with) instead of `--sandbox <id>`. A cloud secret
-   rm that finds nothing says `secret "<sandbox>:<name>": sbxcloud: not
-   found` (exit 1), counted as removed.
-5. **Placeholders.** Start passes its own `--placeholder sbx-oo-<random>`,
-   kept per secret in `sbx-secrets` (`name host placeholder`, no values) so
-   it is stable across starts, and exports `NAME=<placeholder>` for
-   `RUN_CMD` itself. That does not depend on the SSH session's
-   environment or on `secret ls --json`'s shape. Whether cloud accepts a
-   fixed placeholder, whether a secret stored after the sandbox started
-   takes effect, whether sandbox secrets go with the sandbox, and whether
-   compose containers' traffic is covered were not checked (checks 5 to 7).
+   underscores`. Start and stop pass `--sandbox "$HARNESS_ENV_NAME"`. A
+   name works before a sandbox of that name exists. A cloud secret rm that
+   finds nothing says `secret "<sandbox>:<name>": sbxcloud: not found`
+   (exit 1), counted as removed.
+5. **Secrets.** Cloud accepts a fixed `--placeholder` (start uses
+   `sbx-oo-<random>`, kept per secret in `sbx-secrets`, no values). The
+   `--env` name does not appear in an SSH or `exec` session, so start
+   exports `NAME=<placeholder>` for `RUN_CMD` itself. A secret stored on a
+   running sandbox never took effect: the proxy neither swapped the
+   placeholder nor set the header, also after a `stop` and wake. Sandbox
+   secrets outlive the sandbox (still listed after `rm`), so stop's removal
+   is needed, not only a safety net; stop's `secret rm` was checked. So
+   start stores secrets right before `create` (the spec's fallback "store
+   them before the sandbox first runs"), removes them again if `create`
+   fails, and on a reused sandbox only says that a secret added since needs
+   a new sandbox. Whether a secret stored before `create` is swapped is not
+   checked yet.
 6. **The project runs detached** in the sandbox (`setsid`, output in
    `~/.oo-env/run.log`, status in `~/.oo-env/run.status`), and the Start tab
-   follows its log. A dropped SSH connection therefore does not end it, and
-   start can end a copy a previous start left. Not checked on the real
-   service: that a detached process outlives the `exec` or SSH session
-   that started it.
-7. **Test hooks.** Besides `OO_SBX_STOP_BUDGET`, start reads `OO_SBX_POLL`,
+   follows its log. Checked: it outlives the SSH session (a Redeploy found
+   and ended the previous copy), a killed SSH connection reconnects and the
+   link answers again in about 3 s, and deleting the sandbox under a
+   running start gives `gone=1` and exit 0 within one poll.
+7. **`web/remote` in the `shell` image.** The image (Debian, arm64) has no
+   node. With the account's policy nodejs.org and the npm registry are
+   reachable, and this `RUN_CMD` worked, Vite answering on the link:
+   `RUN_CMD='set -e; A=$(uname -m); case $A in aarch64) A=arm64 ;; x86_64)
+   A=x64 ;; esac; if [ ! -x ~/.node/bin/node ]; then F=$(curl -fsSL
+   https://nodejs.org/dist/latest-v24.x/SHASUMS256.txt | grep -o
+   "node-v[0-9.]*-linux-$A.tar.gz" | head -n 1); mkdir -p ~/.node; curl
+   -fsSL "https://nodejs.org/dist/latest-v24.x/$F" | tar -xz -C ~/.node
+   --strip-components=1; fi; export PATH=~/.node/bin:$PATH
+   COREPACK_ENABLE_DOWNLOAD_PROMPT=0; cd web/remote && corepack enable &&
+   pnpm install --frozen-lockfile && pnpm dev --host 0.0.0.0 --port 5173
+   --strictPort'`, `APP_PORT=5173`.
+8. **Sync deletions.** `rsync --delete` with git's ignored paths excluded
+   would delete what the sandbox makes in an ignored folder the Mac does
+   not have (`dist/`). Start instead keeps the list of files it sent
+   (`$HARNESS_ENV_DIR/sbx-sent`) and deletes in the sandbox only files that
+   left that list. Checked on the sandbox: a new file arrives in about 3 s,
+   a deleted folder is gone in about 4 s, `dist/` and `node_modules` stay.
+9. **Test hooks.** Besides `OO_SBX_STOP_BUDGET`, start reads `OO_SBX_POLL`,
    `OO_SBX_TICK`, `OO_SBX_STALE_AFTER`, `OO_SBX_BACKOFF_MAX`,
    `OO_SBX_CONNECT_WAIT` and `OO_SBX_SYNC_TIMEOUT`, and stop reads
    `OO_SBX_STOP_RETRY` and `OO_SBX_STOP_POLL`.

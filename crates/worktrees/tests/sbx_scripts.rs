@@ -92,13 +92,16 @@ S="$OO_STUB"
 [ "$1" = --server ] && exec "$OO_REAL_RSYNC" "$@"
 printf '%s\n' "$*" >> "$S/rsync.calls"
 [ -f "$S/rsync.fail" ] && { echo "rsync: connection unexpectedly closed" >&2; exit 12; }
-src="${@: -2:1}"
-dest="${@: -1}"
-dest="$S/remote-home/${dest#*:}"
-excl=''
-for a in "$@"; do case "$a" in --exclude-from=*) excl="${a#--exclude-from=}" ;; esac; done
+# The script's own flags, without -e and with host:dest made a local path.
+flags=()
+while [ $# -gt 2 ]; do
+  case "$1" in -e) shift 2; continue ;; esac
+  flags+=("$1"); shift
+done
+src="$1"
+dest="$S/remote-home/${2#*:}"
 mkdir -p "$dest"
-[ -n "$OO_REAL_RSYNC" ] && exec "$OO_REAL_RSYNC" -a --delete --exclude-from="$excl" "$src" "$dest"
+[ -n "$OO_REAL_RSYNC" ] && exec "$OO_REAL_RSYNC" "${flags[@]}" "$src" "$dest"
 exit 0
 "#;
 
@@ -168,7 +171,7 @@ fn env(settings: &[(&str, &str)]) -> Env {
     write_exe(&bin.join("docker"), STUB_DOCKER);
     write_exe(&bin.join("setsid"), STUB_SETSID);
     git(&wt, &["init", "-q"]);
-    fs::write(wt.join(".gitignore"), "ignored.txt\nnode_modules/\n.env.local\n").unwrap();
+    fs::write(wt.join(".gitignore"), "ignored.txt\nnode_modules/\n.env.local\ndist/\n").unwrap();
     fs::write(wt.join("app.txt"), "v1\n").unwrap();
     fs::write(wt.join("ignored.txt"), "local only\n").unwrap();
     fs::create_dir_all(wt.join("node_modules/pkg")).unwrap();
@@ -627,6 +630,8 @@ fn edits_and_deletions_reach_the_sandbox_and_ignored_files_stay() {
     let env = env(&[("SYNC_ALSO", "'.env.local'")]);
     fs::write(env.wt.join(".env.local"), "LOCAL=1\n").unwrap();
     fs::write(env.wt.join("gone.txt"), "bye\n").unwrap();
+    fs::create_dir_all(env.wt.join("sub/deeper")).unwrap();
+    fs::write(env.wt.join("sub/deeper/inner.txt"), "in\n").unwrap();
     let mut child = env.spawn_start(&[]);
     running(&env, &mut child);
     let ws = |p: &str| env.remote(&format!("workspace/{p}"));
@@ -636,19 +641,26 @@ fn edits_and_deletions_reach_the_sandbox_and_ignored_files_stay() {
         && !ws("ignored.txt").exists()
         && !ws("node_modules").exists()
         && !ws(".git").exists();
-    // The sandbox's own node_modules survive syncs.
+    // What the sandbox makes itself survives syncs: in an ignored folder
+    // the Mac has (node_modules) or does not have (dist).
     fs::create_dir_all(ws("node_modules")).unwrap();
     fs::write(ws("node_modules/theirs.js"), "x\n").unwrap();
+    fs::create_dir_all(ws("dist")).unwrap();
+    fs::write(ws("dist/out.js"), "x\n").unwrap();
     std::thread::sleep(Duration::from_millis(1100));
     fs::write(env.wt.join("app.txt"), "v2\n").unwrap();
     fs::remove_file(env.wt.join("gone.txt")).unwrap();
+    fs::remove_dir_all(env.wt.join("sub")).unwrap();
     let synced = wait_for(10, || {
-        fs::read_to_string(ws("app.txt")).ok().as_deref() == Some("v2\n") && !ws("gone.txt").exists()
+        fs::read_to_string(ws("app.txt")).ok().as_deref() == Some("v2\n")
+            && !ws("gone.txt").exists()
+            && !ws("sub").exists()
     });
     end(&env, &mut child);
     assert!(first, "first sync: {:?}", fs::read_dir(env.remote("workspace")).map(|d| d.count()));
     assert!(synced, "{}", env.output());
     assert!(ws("node_modules/theirs.js").is_file());
+    assert!(ws("dist/out.js").is_file(), "a sandbox-only ignored folder survives");
     assert!(!env.report().contains("stale=1"), "{}", env.report());
 }
 
@@ -707,6 +719,51 @@ fn secrets_go_on_stdin_scoped_to_the_sandbox_and_nowhere_else() {
     // The project sees the placeholder.
     let ph = rec.lines().next().unwrap().split(' ').nth(2).unwrap();
     assert!(sets[0].contains(&format!("--placeholder {ph}")), "{}", sets[0]);
+}
+
+// sbx attaches a sandbox's secrets when it creates it (found against the
+// real service), so they are stored first.
+#[test]
+fn secrets_are_stored_before_the_sandbox_is_created() {
+    let env = env(&[("SBX_SECRETS", "'CF_API_TOKEN=api.cloudflare.com'")]);
+    let mut child = env.spawn_start(&[("CF_API_TOKEN", VALUE)]);
+    running(&env, &mut child);
+    end(&env, &mut child);
+    let calls = env.stub_file("calls");
+    let at = |what: &str| calls.lines().position(|l| l.contains(what));
+    let (set, create) = (at("set-custom"), at(" create "));
+    assert!(set.is_some() && create.is_some() && set < create, "{calls}");
+}
+
+#[test]
+fn a_reused_sandbox_is_not_sent_new_secrets_and_start_says_so() {
+    let env = env(&[
+        ("SBX_SECRETS", "'CF_API_TOKEN=api.cloudflare.com'"),
+        ("RUN_CMD", "'echo \"project-up token=$CF_API_TOKEN\"; sleep 20'"),
+    ]);
+    fs::write(&env.report, "id=sbx_kept\n").unwrap();
+    let mut child = env.spawn_start(&[("CF_API_TOKEN", VALUE)]);
+    running(&env, &mut child);
+    end(&env, &mut child);
+    assert!(!env.stub_file("calls").contains("set-custom"), "{}", env.stub_file("calls"));
+    let out = env.output();
+    assert!(out.contains("CF_API_TOKEN not in sandbox sbx_kept"), "{out}");
+    assert!(out.contains("token=sbx-oo-"), "{out}");
+    // Recorded all the same, so stop removes it if it is there.
+    let rec = fs::read_to_string(env.state.join("sbx-secrets")).unwrap();
+    assert!(rec.starts_with("oo-t-web-cf-api-token "), "{rec}");
+}
+
+#[test]
+fn a_failed_create_removes_the_secrets_it_stored() {
+    let env = env(&[("SBX_SECRETS", "'CF_API_TOKEN=api.cloudflare.com'")]);
+    env.set("create.fail", "");
+    let (code, out) = env.run(&env.start, &[("CF_API_TOKEN", VALUE)]);
+    assert_eq!(code, 1, "{out}");
+    assert!(env.report().contains("note=create failed: error: create broke"), "{}", env.report());
+    let calls = env.stub_file("calls");
+    assert!(calls.contains("secret rm --sandbox oo-t-web oo-t-web-cf-api-token -f"), "{calls}");
+    assert!(!env.state.join("sbx-secrets").exists());
 }
 
 #[test]
