@@ -93,12 +93,10 @@ pub fn materialize_harness_status_shim(state_dir: &Path) -> io::Result<PathBuf> 
     Ok(path)
 }
 
-/// Displayable invocation for Manual install: `node "<shim>"`.
+/// Displayable invocation for Manual install: `node '<shim>'`, quoted as
+/// the installed hooks quote it.
 pub fn harness_status_shim_command(state_dir: &Path) -> String {
-    format!(
-        "node {:?}",
-        harness_status_shim_path(state_dir).display().to_string()
-    )
+    crate::node_command(&harness_status_shim_path(state_dir))
 }
 
 /// Adapter for [`AgentKind::Other`] with a configured [`SignalProfile`].
@@ -204,19 +202,25 @@ impl ConfigurableRuntime {
     /// matches this custom agent. Built-in Codex only sets `HARNESS_MANAGED`, so
     /// leftover entries here never write status (or race the codex-hook shim).
     ///
-    /// Custom agent slugs from preferences use `[A-Za-z0-9_-]`.
+    /// Both the slug and the shim path are single-quoted; the slug is also
+    /// checked against [`crate::is_valid_agent_slug`] before any hook is
+    /// written.
     fn codex_hook_command(shim: &Path, agent: &str) -> String {
         format!(
-            "[ \"$HARNESS_AGENT\" = {agent} ] && node {:?}",
-            shim.display().to_string()
+            "[ \"$HARNESS_AGENT\" = {} ] && {}",
+            crate::sh_quote(agent),
+            crate::node_command(shim)
         )
     }
 
     fn install_codex_hooks(&self, shim: &Path) -> io::Result<()> {
         let agent = self.kind.as_str();
-        let marker = format!("= {agent} ] && node");
+        let marker = format!("= {} ] && node", crate::sh_quote(agent));
+        // How builds before the slug was quoted spelled it, so their entry
+        // is replaced in place rather than kept beside the new one.
+        let unquoted = format!("= {agent} ] && node");
         let command = Self::codex_hook_command(shim, agent);
-        crate::codex::install_status_hooks(&Self::codex_home(), &marker, &command)
+        crate::codex::install_status_hooks(&Self::codex_home(), &[&marker, &unquoted], &command)
     }
 
     fn install_cursor_hooks(&self, shim: &Path) -> io::Result<()> {
@@ -229,7 +233,7 @@ impl ConfigurableRuntime {
                     "Cursor config directory is unavailable",
                 )
             })?;
-        let quote = |value: &str| format!("'{}'", value.replace('\'', "'\\''"));
+        let quote = crate::sh_quote;
         let marker = format!(
             "if [ \"$HARNESS_AGENT\" = {} ]; then node ",
             quote(self.kind.as_str())
@@ -293,8 +297,18 @@ impl AgentRuntime for ConfigurableRuntime {
     }
 
     fn on_spawn(&self, worktree_root: &Path) -> io::Result<()> {
+        let install = self.profile.install.effective(self.kind.as_str());
+        // The user-level hooks name the agent in a shell command.
+        if matches!(install, HookInstall::CodexUserHooks | HookInstall::CursorUserHooks)
+            && !crate::is_valid_agent_slug(self.kind.as_str())
+        {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                format!("agent key {:?} is not a valid agent slug", self.kind.as_str()),
+            ));
+        }
         let shim = materialize_harness_status_shim(&self.state_dir)?;
-        match self.profile.install.effective(self.kind.as_str()) {
+        match install {
             HookInstall::None | HookInstall::Auto => Ok(()),
             HookInstall::ClaudeLocalSettings => self.install_claude_local(worktree_root, &shim),
             HookInstall::CodexUserHooks => self.install_codex_hooks(&shim),

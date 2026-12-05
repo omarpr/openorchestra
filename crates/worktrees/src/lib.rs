@@ -38,7 +38,10 @@ pub use hooks_move::{
     MoveReport,
     RepoHookFile, FROM_REPO_DIR,
 };
-pub use login_shell::interactive_login_command;
+pub use login_shell::{
+    fish_quote, interactive_login_command, launch_line, launch_script, posix_quote, LaunchLine,
+    LoginShell, ShellFamily, LAUNCH_ARG_PREFIX,
+};
 pub use ready_scripts::{
     env_phases_untouched, ready_pair, ready_pairs, write_ready_pair, ReadyPair,
 };

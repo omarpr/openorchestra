@@ -495,7 +495,7 @@ const MAX_INLINE_BRIEF: usize = 4096;
 /// one too long for the launch line, a pointer to its file at `path`. Claude
 /// Code, Codex and Pi have the brief in their task context as well.
 pub(crate) fn brief_turn(brief: &str, path: &Path) -> String {
-    if crate::tmux::shell_quote(brief).len() <= MAX_INLINE_BRIEF {
+    if crate::tmux::launch_quoted_len(brief) <= MAX_INLINE_BRIEF {
         return brief.to_string();
     }
     format!(
@@ -860,11 +860,14 @@ impl AgentLaunchPrep {
             // Login + interactive: an override is a line the user typed, so it
             // has to resolve the way it would in their terminal — including
             // aliases and shell functions, which only exist once `.zshrc` runs.
+            let login = worktrees::LoginShell::current();
             let launch = match &context_path {
-                Some(path) => agent_runtime::shell_command_with_task_context(&cmd, path),
+                Some(path) => {
+                    agent_runtime::shell_command_with_task_context(&cmd, path, login.family())
+                }
                 None => cmd,
             };
-            let (shell, args) = worktrees::interactive_login_command(&launch);
+            let (shell, args) = login.interactive_command(&launch);
             let mut env = runtime_env;
             if let Some(path) = &context_path {
                 env.retain(|(k, _)| k != agent_runtime::HARNESS_TASK_CONTEXT);
@@ -1518,7 +1521,7 @@ mod launch_prep_tests {
         // Each stays one argument on the pane's shell line.
         let mut command = permission_mode_command();
         command.args = pi.clone();
-        let line = crate::tmux::agent_command_line(&command);
+        let line = crate::tmux::agent_command_line(&command, worktrees::ShellFamily::Posix).script;
         assert!(line.contains(&crate::tmux::shell_quote(&pi[0])), "{line}");
     }
 

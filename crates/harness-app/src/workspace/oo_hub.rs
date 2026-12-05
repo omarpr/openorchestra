@@ -357,7 +357,7 @@ const MAX_INLINE_PROMPT: usize = 4096;
 /// The first turn a helper gets: its prompt, or for one too long to pass
 /// whole, a pointer to `file` holding it (the caller writes it).
 pub(crate) fn helper_turn(prompt: &str, file: &Path) -> (String, bool) {
-    if crate::tmux::shell_quote(prompt).len() <= MAX_INLINE_PROMPT {
+    if crate::tmux::launch_quoted_len(prompt) <= MAX_INLINE_PROMPT {
         return (prompt.to_string(), false);
     }
     (

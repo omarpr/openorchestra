@@ -27,10 +27,16 @@ jobs:
         with:
           components: clippy
       - uses: Swatinem/rust-cache@v2
+      # The launch-line quoting tests run their fish case only where fish
+      # is installed; OO_REQUIRE_FISH makes a missing fish fail them here.
+      - name: Install fish
+        run: sudo apt-get update && sudo apt-get install -y fish
       - name: Clippy
         run: cargo clippy --all-targets -- -D warnings
       - name: Test
         run: cargo test
+        env:
+          OO_REQUIRE_FISH: "1"
 
   # harness-app is its own Cargo workspace (it carries the zed dependency
   # cone), so building the repo root silently skips it — it needs its own job.

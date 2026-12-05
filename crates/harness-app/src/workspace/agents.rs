@@ -197,13 +197,7 @@ pub(crate) fn star_saves(prefs: &Prefs, kind: &AgentKind) -> Option<String> {
 /// `[A-Za-z0-9_-]`, and not already taken by a built-in kind or an existing
 /// entry (custom or a built-in override).
 pub(crate) fn valid_agent_slug(slug: &str, prefs: &Prefs) -> bool {
-    if slug.is_empty() {
-        return false;
-    }
-    if !slug
-        .chars()
-        .all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_')
-    {
+    if !agent_runtime::is_valid_agent_slug(slug) {
         return false;
     }
     if AgentKind::known().iter().any(|k| k.as_str() == slug) {

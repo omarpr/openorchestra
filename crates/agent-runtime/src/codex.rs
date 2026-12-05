@@ -123,25 +123,17 @@ impl CodexRuntime {
             .join(".codex")
     }
 
-    /// The shell command codex runs for the hook — `node "<shim>"`. Debug
-    /// formatting quotes and escapes the path, so a `$HOME` with spaces stays
-    /// one argument.
+    /// The shell command codex runs for the hook: [`crate::node_command`],
+    /// which single-quotes the shim path (so `$`, backquotes and spaces in
+    /// `$HOME` stay part of it) and, on Windows, writes `node "C:/…"`.
     fn hook_command(shim: &Path) -> String {
-        // Windows: Codex runs hook commands through cmd.exe (and a user's
-        // own setup may use PowerShell or Git Bash); `node "C:/…"` reads as
-        // one path in all three, where the Debug form's `C:\\…` relies on
-        // each shell's escaping.
-        use os_compat::Os;
-        match Os::CURRENT {
-            Os::Windows => crate::node_command(shim),
-            Os::Mac | Os::Linux => format!("node {:?}", shim.display().to_string()),
-        }
+        crate::node_command(shim)
     }
 
     fn install_hook(&self, shim: &Path) -> io::Result<()> {
         install_status_hooks(
             &self.codex_home(),
-            &shim.display().to_string(),
+            &[&shim.display().to_string()],
             &Self::hook_command(shim),
         )
     }
@@ -211,17 +203,18 @@ fn remove_stray_notify(table: &mut toml_edit::Table, marker: &str) -> bool {
 }
 
 /// Merge status hooks without changing the positions Codex uses to track trust.
-pub(crate) fn install_status_hooks(dir: &Path, marker: &str, command: &str) -> io::Result<()> {
+pub(crate) fn install_status_hooks(dir: &Path, markers: &[&str], command: &str) -> io::Result<()> {
     crate::update_agent_hooks(dir, |root| {
         for event in HOOK_EVENTS {
-            ensure_hook(root, event, marker, command);
+            ensure_hook(root, event, markers, command);
         }
         Ok(())
     })
 }
 
 /// Update our first existing command at its current index and remove duplicates.
-fn ensure_hook(root: &mut Value, event: &str, marker: &str, command: &str) {
+/// An entry is ours when its command mentions any of `markers`.
+fn ensure_hook(root: &mut Value, event: &str, markers: &[&str], command: &str) {
     let hooks = root
         .as_object_mut()
         .expect("caller verified root is an object")
@@ -248,7 +241,7 @@ fn ensure_hook(root: &mut Value, event: &str, marker: &str, command: &str) {
         handlers.retain_mut(|handler| {
             let belongs_to_us = handler["command"]
                 .as_str()
-                .is_some_and(|cmd| crate::mentions_shim(cmd, marker));
+                .is_some_and(|cmd| markers.iter().any(|m| crate::mentions_shim(cmd, m)));
             if !belongs_to_us {
                 return true;
             }

@@ -718,6 +718,16 @@ pub(crate) fn mentions(haystack: &str, marker: &str) -> bool {
         || (marker.contains('\\') && haystack.contains(&marker.replace('\\', "\\\\")))
 }
 
+/// Whether `slug` is usable as a custom agent's key: non-empty and only
+/// `[A-Za-z0-9_-]`. Hook commands and launch env carry it, so prefs loaded
+/// from disk are held to it too, not only the settings form.
+pub fn is_valid_agent_slug(slug: &str) -> bool {
+    !slug.is_empty()
+        && slug
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_')
+}
+
 /// The hook command that runs a status shim with node.
 ///
 /// The agents run hook commands through a shell, and the shim lives under
@@ -740,6 +750,12 @@ pub(crate) fn node_command(shim: &Path) -> String {
 /// quote, adds an escaped `'` and reopens it.
 fn sh_single_quoted(text: &str) -> String {
     text.replace('\'', r"'\''")
+}
+
+/// `text` as one POSIX shell word: single-quoted, for the hook commands
+/// the agents run through `sh`.
+pub(crate) fn sh_quote(text: &str) -> String {
+    format!("'{}'", sh_single_quoted(text))
 }
 
 /// [`mentions`] for a shim path (`marker`, as `display()` writes it), in

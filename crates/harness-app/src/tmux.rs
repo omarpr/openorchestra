@@ -6,7 +6,7 @@
 use std::path::Path;
 
 use agent_runtime::{AgentCommand, AgentKind};
-use worktrees::interactive_login_command;
+use worktrees::{LaunchLine, LoginShell, ShellFamily};
 
 /// The `harness_<slug>_` stem every session for a given key shares. The
 /// resource monitor keys off this to attribute a live session back to its
@@ -31,40 +31,50 @@ pub fn session_name(worktree_key: &str, tab_id: u64) -> String {
 }
 
 /// Single-quote a string for POSIX `sh`, escaping embedded single quotes.
+///
+/// For lines a POSIX shell runs (`sh <runner>`, adb's remote shell). An agent's
+/// launch line is run by the user's login shell, which may not be POSIX: it
+/// goes through [`agent_command_line`] instead.
 pub fn shell_quote(s: &str) -> String {
-    // Wrap in single quotes; a literal ' becomes '\'' (close, escaped ', reopen).
-    format!("'{}'", s.replace('\'', r"'\''"))
+    worktrees::posix_quote(s)
 }
 
-/// The script the pane's login shell runs: inline env, the quoted agent argv,
-/// then drop to a shell so quitting the agent leaves a usable shell in the same
-/// (still-persistent) session.
+/// Longest a text gets once quoted for any login shell's launch line, for
+/// the caps that decide whether a brief or a prompt rides on it whole.
+pub fn launch_quoted_len(s: &str) -> usize {
+    worktrees::posix_quote(s)
+        .len()
+        .max(worktrees::fish_quote(s).len())
+}
+
+/// The line the pane's login shell runs for `cmd` (inline env, then the
+/// agent's argv), quoted for that shell's `family`, plus the variables it
+/// reads (`HARNESS_ARG_<n>`, only for a shell whose quoting the app does
+/// not know). See [`worktrees::launch_line`].
 ///
 /// Env goes on as a command prefix (`K=v prog args`) rather than a preceding
 /// `export`, so these values win over anything the user's `.zshrc` sets for the
 /// agent process without leaking into the shell left behind afterwards.
-pub fn agent_command_line(cmd: &AgentCommand) -> String {
-    let mut parts: Vec<String> = Vec::new();
-    for (k, v) in &cmd.env {
-        parts.push(format!("{k}={}", shell_quote(v)));
-    }
-    parts.push(shell_quote(&cmd.program.to_string_lossy()));
-    for arg in &cmd.args {
-        parts.push(shell_quote(arg));
-    }
-    parts.join(" ")
+pub fn agent_command_line(cmd: &AgentCommand, family: ShellFamily) -> LaunchLine {
+    worktrees::launch_line(
+        family,
+        &cmd.program.to_string_lossy(),
+        &cmd.args,
+        &cmd.env,
+    )
 }
 
-/// [`agent_command_line`] plus the shell left behind when the agent exits. Used
-/// on the tmux path, where the session must outlive the agent to stay
-/// reattachable; the direct-spawn path respawns a shell in-process instead.
-pub fn agent_script(cmd: &AgentCommand) -> String {
-    // Run the agent, then drop to a login *interactive* shell so the session
-    // survives the agent exiting and stays reattachable. `-i` is explicit
-    // because it is what makes zsh read `.zshrc`: this shell does get a tty (so
-    // it would be interactive anyway), but leaving that implicit is what hid
-    // the missing-`.zshrc` bug everywhere else.
-    format!("{}; exec \"$SHELL\" -li", agent_command_line(cmd))
+/// [`agent_command_line`] plus the shell left behind when the agent exits
+/// (`exec "$SHELL" -li`). Used on the tmux path, where the session must
+/// outlive the agent to stay reattachable; the direct-spawn path respawns a
+/// shell in-process instead.
+pub fn agent_script(cmd: &AgentCommand, family: ShellFamily) -> LaunchLine {
+    worktrees::launch_script(
+        family,
+        &cmd.program.to_string_lossy(),
+        &cmd.args,
+        &cmd.env,
+    )
 }
 
 /// Args after `tmux` for the client the pane runs. tmux splits its argv on a
@@ -94,7 +104,23 @@ pub fn agent_script(cmd: &AgentCommand) -> String {
 /// is ignored on the `attach_only` path: the session already exists with the
 /// environment it was created with, and `set-environment` would only reach
 /// panes created later, not the shell already running.
+///
+/// The agent's line is quoted for the user's login shell (`$SHELL`); for a
+/// shell whose quoting the app does not know, its values ride in as
+/// `HARNESS_ARG_<n>` variables with the rest of `env`.
 pub fn client_args(
+    session: &str,
+    cwd: &Path,
+    command: Option<&AgentCommand>,
+    attach_only: bool,
+    env: &[(String, String)],
+) -> Vec<String> {
+    client_args_in(&LoginShell::current(), session, cwd, command, attach_only, env)
+}
+
+/// [`client_args`] for the login shell `shell`.
+pub fn client_args_in(
+    shell: &LoginShell,
     session: &str,
     cwd: &Path,
     command: Option<&AgentCommand>,
@@ -129,19 +155,23 @@ pub fn client_args(
         "-c".into(),
         cwd.to_string_lossy().into_owned(),
     ];
+    let launch = command.map(|cmd| agent_script(cmd, shell.family()));
     // Sorted so the argv is stable across runs (and testable); tmux takes one
     // -e per variable. No shell quoting here — tmux receives argv directly.
-    let mut env: Vec<_> = env.iter().collect();
+    let mut env: Vec<_> = env
+        .iter()
+        .chain(launch.iter().flat_map(|l| l.env.iter()))
+        .collect();
     env.sort_by(|a, b| a.0.cmp(&b.0));
     for (k, v) in env {
         args.push("-e".into());
         args.push(format!("{k}={v}"));
     }
-    if let Some(cmd) = command {
+    if let Some(launch) = &launch {
         // The user's own shell, login + interactive, so the agent starts with
         // the environment their terminal would have given it (see
         // `worktrees::interactive_login_command`).
-        let (program, shell_args) = interactive_login_command(&agent_script(cmd));
+        let (program, shell_args) = shell.interactive_command(&launch.script);
         args.push(program);
         args.extend(shell_args);
     }
@@ -1110,7 +1140,7 @@ mod tests {
                 continue;
             }
             let out = std::process::Command::new(shell)
-                .args(["-c", &agent_command_line(&cmd)])
+                .args(["-c", &agent_command_line(&cmd, ShellFamily::Posix).script])
                 .output()
                 .unwrap();
             assert!(out.status.success(), "{shell}");
@@ -1150,6 +1180,172 @@ mod tests {
         }
     }
 
+    /// `name` on PATH.
+    #[cfg(unix)]
+    fn on_path(name: &str) -> Option<PathBuf> {
+        std::env::split_paths(&std::env::var_os("PATH").unwrap_or_default())
+            .map(|d| d.join(name))
+            .find(|p| p.is_file())
+    }
+
+    /// A stand-in agent in `dir` that writes each argument, then the
+    /// `HARNESS_V1`/`HARNESS_V2` values, NUL-terminated, to `dir/out`; and a
+    /// stand-in `$SHELL` for the line's closing `exec`.
+    #[cfg(unix)]
+    fn stand_in_agent(dir: &Path) -> AgentCommand {
+        use std::os::unix::fs::PermissionsExt;
+        let bin = dir.join("agent's bin");
+        std::fs::create_dir_all(&bin).unwrap();
+        let program = bin.join("agent");
+        let out = dir.join("out");
+        std::fs::write(
+            &program,
+            format!(
+                "#!/bin/sh\n{{ for a in \"$@\"; do printf '%s\\0' \"$a\"; done; \
+                 printf 'env:%s\\0' \"$HARNESS_V1\" \"$HARNESS_V2\"; }} > {}\n",
+                shell_quote(&out.to_string_lossy())
+            ),
+        )
+        .unwrap();
+        std::fs::set_permissions(&program, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let after = dir.join("after");
+        std::fs::write(&after, "#!/bin/sh\nexit 0\n").unwrap();
+        std::fs::set_permissions(&after, std::fs::Permissions::from_mode(0o755)).unwrap();
+        // The positions untrusted text takes on a real launch: task context
+        // as a system prompt, the first turn after `--`, env values.
+        let text = "it's \\ \\' \"q\" $HOME `x` ; a && b\nnext line é";
+        AgentCommand {
+            program,
+            args: vec![
+                "--system-prompt".into(),
+                format!("context: {text}"),
+                "--".into(),
+                format!("brief: {text}"),
+            ],
+            env: vec![
+                ("HARNESS_V1".into(), format!("v1 {text}")),
+                ("HARNESS_V2".into(), String::new()),
+            ],
+            label: "agent".into(),
+        }
+    }
+
+    #[cfg(unix)]
+    fn read_back(dir: &Path) -> Vec<String> {
+        let raw = std::fs::read(dir.join("out")).unwrap();
+        let mut words: Vec<String> = raw
+            .split(|b| *b == 0)
+            .map(|w| String::from_utf8(w.to_vec()).unwrap())
+            .collect();
+        assert_eq!(words.pop().as_deref(), Some(""));
+        words
+    }
+
+    #[cfg(unix)]
+    fn expected_words(cmd: &AgentCommand) -> Vec<String> {
+        cmd.args
+            .iter()
+            .cloned()
+            .chain(cmd.env.iter().map(|(_, v)| format!("env:{v}")))
+            .collect()
+    }
+
+    /// The agent's launch line, as the pane's login shell runs it, hands
+    /// the agent every argument and env value intact under sh, bash, zsh,
+    /// fish (when on PATH) and a shell the app does not know.
+    #[cfg(unix)]
+    #[test]
+    fn quoted_text_stays_one_argument_under_every_login_shell() {
+        let scratch = tempfile::tempdir().unwrap();
+        // A shell named nothing the app knows: its line carries no text.
+        let unknown = scratch.path().join("oo-unknown-shell");
+        std::os::unix::fs::symlink("/bin/sh", &unknown).unwrap();
+        let mut shells: Vec<PathBuf> = vec!["/bin/sh".into(), unknown.clone()];
+        shells.extend(["bash", "zsh", "fish"].iter().filter_map(|n| on_path(n)));
+        for shell in shells {
+            let dir = tempfile::tempdir().unwrap();
+            let cmd = stand_in_agent(dir.path());
+            let login = LoginShell::new(shell.to_string_lossy());
+            let launch = agent_script(&cmd, login.family());
+            if shell == unknown {
+                assert_eq!(login.family(), ShellFamily::Unknown);
+                assert!(!launch.script.contains("it's"), "{}", launch.script);
+            }
+            let home = dir.path().join("home");
+            std::fs::create_dir_all(&home).unwrap();
+            let out = std::process::Command::new(&shell)
+                .args(["-c", &launch.script])
+                .envs(launch.env.iter().map(|(k, v)| (k, v)))
+                .env("HOME", &home)
+                .env("XDG_CONFIG_HOME", &home)
+                .env("ZDOTDIR", &home)
+                .env("SHELL", dir.path().join("after"))
+                .env_remove("BASH_ENV")
+                .env_remove("ENV")
+                .stdin(std::process::Stdio::null())
+                .output()
+                .unwrap();
+            assert!(
+                out.status.success(),
+                "{}: {}",
+                shell.display(),
+                String::from_utf8_lossy(&out.stderr)
+            );
+            assert_eq!(read_back(dir.path()), expected_words(&cmd), "{}", shell.display());
+        }
+    }
+
+    /// For a shell the app does not know, the values reach the agent
+    /// through tmux (`new-session -e`), multi-line ones included, and the
+    /// session's start command carries none of them. Private tmux socket.
+    #[cfg(unix)]
+    #[test]
+    fn launch_values_ride_tmux_env_for_an_unknown_login_shell() {
+        if on_path("tmux").is_none() {
+            eprintln!("tmux not on PATH; skipped");
+            return;
+        }
+        let dir = tempfile::tempdir().unwrap();
+        let unknown = dir.path().join("oo-unknown-shell");
+        std::os::unix::fs::symlink("/bin/sh", &unknown).unwrap();
+        let cmd = stand_in_agent(dir.path());
+        let login = LoginShell::new(unknown.to_string_lossy());
+        let args = client_args_in(&login, "oo_test_unknown", dir.path(), Some(&cmd), false, &[]);
+        let first_sep = args.iter().position(|a| a == ";").unwrap();
+        let start = args[first_sep - 1].clone();
+        for text in cmd.args.iter().chain(cmd.env.iter().map(|(_, v)| v)) {
+            assert!(text.len() < 3 || !start.contains(text.as_str()), "{start}");
+        }
+        assert!(!start.contains("it's"), "{start}");
+        assert!(args.iter().any(|a| a.starts_with("HARNESS_ARG_0=")), "{args:?}");
+        let socket = dir.path().join("tmux.sock");
+        let home = dir.path().join("home");
+        std::fs::create_dir_all(&home).unwrap();
+        let status = std::process::Command::new("tmux")
+            .args(["-f", "/dev/null", "-S"])
+            .arg(&socket)
+            .args(&args[..first_sep])
+            .env("HOME", &home)
+            .env("XDG_CONFIG_HOME", &home)
+            .env("SHELL", dir.path().join("after"))
+            .env_remove("TMUX")
+            .status()
+            .unwrap();
+        assert!(status.success());
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+        while !dir.path().join("out").exists() && std::time::Instant::now() < deadline {
+            std::thread::sleep(std::time::Duration::from_millis(50));
+        }
+        std::thread::sleep(std::time::Duration::from_millis(200));
+        let _ = std::process::Command::new("tmux")
+            .arg("-S")
+            .arg(&socket)
+            .arg("kill-server")
+            .stderr(std::process::Stdio::null())
+            .status();
+        assert_eq!(read_back(dir.path()), expected_words(&cmd));
+    }
+
     #[test]
     fn shell_quote_escapes_single_quotes_and_spaces() {
         assert_eq!(shell_quote("plain"), "'plain'");
@@ -1173,9 +1369,9 @@ mod tests {
             ],
             env: Vec::new(),
             label: "sh".into(),
-        });
+        }, ShellFamily::Posix);
         let out = std::process::Command::new("/bin/sh")
-            .args(["-c", &line])
+            .args(["-c", &line.script])
             .output()
             .unwrap();
         assert_eq!(String::from_utf8_lossy(&out.stdout), brief);
@@ -1183,7 +1379,7 @@ mod tests {
 
     #[test]
     fn agent_script_inlines_env_quotes_argv_and_execs_shell() {
-        let s = agent_script(&cmd());
+        let s = agent_script(&cmd(), ShellFamily::Posix).script;
         assert!(s.contains("HARNESS_AGENT_SCHEMA='/tmp/a b/schema'"), "{s}");
         assert!(s.contains("'/usr/bin/pi' '--mode' 'tui'"), "{s}");
         // `-li`, not `-l`: the replacement shell is only guaranteed to read
@@ -1200,7 +1396,9 @@ mod tests {
         let c = cmd();
         let a = client_args("harness_k_7", Path::new("/repo"), Some(&c), false, &[]);
         let first_sep = a.iter().position(|x| x == ";").expect("command separator");
-        let (program, args) = worktrees::interactive_login_command(&agent_script(&c));
+        let shell = LoginShell::current();
+        let (program, args) =
+            shell.interactive_command(&agent_script(&c, shell.family()).script);
         assert_eq!(
             a[first_sep - 3],
             program,

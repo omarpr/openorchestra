@@ -34,6 +34,10 @@ Unreleased is empty.
 - Closing a tab whose session had already ended could end another tab's session whose name started the same way (tab 1 and tab 12, say). Sessions are now ended by their exact name.
 - A factory stage whose agent hit a usage limit that resets more than 30 minutes away, or shows no reset, waited for hours or days. It now starts over on another installed agent, such as Claude Code instead of Codex, and says so. A short limit is still waited out, and if no other agent can take over the run waits and then parks as before.
 
+### Security
+
+- Hardened how agents are started: a task brief, a helper's request, task context and other launch text now always reach the agent as plain text whatever your login shell is, fish and shells openOrchestra doesn't know included. The status hooks for Codex and custom agents are hardened too. A custom agent with an invalid key in a hand-edited settings file is ignored. The PATH the app builds from your login shell leaves out relative folders.
+
 ## 1.10.1 - 2026-12-05
 
 ### Fixed

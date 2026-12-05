@@ -378,6 +378,23 @@ impl Prefs {
         self.diff_list_width = self.diff_list_width.clamp(160.0, 560.0);
         // A cap of 0 would queue every factory run for good.
         self.factory_max_active = self.factory_max_active.max(1);
+        // Agent keys reach hook commands and launch env, so a hand-edited
+        // key outside the slug characters is refused here, not only in the
+        // settings form. References to it go with it.
+        let refused: Vec<String> = self
+            .agents
+            .keys()
+            .filter(|key| !agent_runtime::is_valid_agent_slug(key))
+            .cloned()
+            .collect();
+        for key in &refused {
+            log::warn!("prefs: ignoring agent {key:?}: not a valid agent key");
+            self.agents.remove(key);
+        }
+        let valid = |key: &String| agent_runtime::is_valid_agent_slug(key);
+        self.agent_order.retain(valid);
+        self.default_agent = self.default_agent.take().filter(valid);
+        self.last_task_agent = self.last_task_agent.take().filter(valid);
         if std::mem::take(&mut self.env_tab) {
             self.tool_tab = ToolTab::Environment;
         }
@@ -850,5 +867,26 @@ mod sidebar_sort_prefs_tests {
         assert!(back.tasks_grouped, "absent = grouped");
         assert!(back.collapsed_task_groups.is_empty(), "absent = nothing folded");
         assert_eq!(back.sidebar_width, 300.0, "the rest of the file still loads");
+    }
+
+    #[test]
+    fn an_agent_key_outside_the_slug_characters_is_refused_on_load() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("prefs.json");
+        std::fs::write(
+            &path,
+            r#"{"agents":{
+                "my-agent":{"custom":true},
+                "has space":{"custom":true},
+                "semi;colon":{"custom":true,"command":"x"},
+                "claude-code":{"disabled":true}
+            },"default_agent":"has space","agent_order":["has space","my-agent"]}"#,
+        )
+        .unwrap();
+        let back = load_prefs(&path);
+        let keys: Vec<&str> = back.agents.keys().map(String::as_str).collect();
+        assert_eq!(keys, ["claude-code", "my-agent"]);
+        assert_eq!(back.default_agent, None);
+        assert_eq!(back.agent_order, ["my-agent"]);
     }
 }
