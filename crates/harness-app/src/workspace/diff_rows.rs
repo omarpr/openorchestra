@@ -342,6 +342,15 @@ pub(crate) fn max_diff_width(viewport_w: f32, sidebar_w: f32, sidebar_open: bool
     (viewport_w - taken - MIN_CENTER_W).max(220.0)
 }
 
+/// The width the dock is drawn at: the saved width (`saved`), but no wider than
+/// [`max_diff_width`] allows in this window. A width saved under an older,
+/// looser limit, or in a wider window, would otherwise squeeze the center
+/// until the splitter was dragged again. The saved width stays the
+/// preference, so a wider window shows it again.
+pub(crate) fn shown_diff_width(saved: f32, viewport_w: f32, sidebar_w: f32, sidebar_open: bool) -> f32 {
+    saved.min(max_diff_width(viewport_w, sidebar_w, sidebar_open))
+}
+
 /// Whether to draw the diff surface as files-left/changes-right.
 ///
 /// Decided from the location and the persisted dock width rather than measured
@@ -556,7 +565,7 @@ pub(crate) const INLINE_BODY_MAX_H: f32 = 420.0;
 mod diff_render_tests {
     use super::{
         DIFF_TWO_PANE_MIN, DiffLineKind, DiffLocation, DiffView, MAX_PANEL_W, MIN_CENTER_W, Prefs,
-        SPLIT_MIN_W, SplitRow, ToolTab, load_prefs, max_diff_width, move_task_on_disk,
+        SPLIT_MIN_W, SplitRow, ToolTab, load_prefs, max_diff_width, move_task_on_disk, shown_diff_width,
         readable_diff_lines, reorder_base, reorder_panel_origin, reordered, same_members,
         save_prefs_to, shifted, split_dock_width, split_rows, target_line_for_row, use_split,
         use_two_pane,
@@ -923,6 +932,18 @@ diff --git a/b.rs b/b.rs\nindex 3..4 100644\n--- a/b.rs\n+++ b/b.rs\n@@ -1 +1 @@
         // A window too small to satisfy everyone still yields a usable range
         // rather than an inverted one.
         assert_eq!(max_diff_width(400.0, 280.0, true), 220.0);
+    }
+
+    #[test]
+    fn a_saved_dock_wider_than_the_window_allows_is_drawn_narrower() {
+        // Saved under the old limit at 1440 px (920 px), before the rails:
+        // drawn at what this window allows now, and kept as the preference.
+        let allowed = max_diff_width(1440.0, 280.0, true);
+        assert_eq!(shown_diff_width(920.0, 1440.0, 280.0, true), allowed);
+        // A width that fits is drawn as saved.
+        assert_eq!(shown_diff_width(380.0, 1440.0, 280.0, true), 380.0);
+        // A wider window shows the saved width again.
+        assert_eq!(shown_diff_width(920.0, 2560.0, 280.0, true), 920.0);
     }
 
     #[test]

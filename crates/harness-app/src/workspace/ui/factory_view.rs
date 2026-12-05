@@ -2380,7 +2380,7 @@ impl HarnessWorkspace {
             }
             RunPaneKey::Task(_) => {
                 let panel = (self.prefs.diff_open && !self.tools_maximized)
-                    .then_some(self.prefs.diff_width + SPLITTER_W);
+                    .then_some(self.diff_width_shown(window) + SPLITTER_W);
                 task_tab_graph_width(window_w, sidebar, panel)
             }
         }

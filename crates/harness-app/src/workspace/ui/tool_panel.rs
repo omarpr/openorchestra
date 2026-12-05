@@ -19,7 +19,7 @@ impl HarnessWorkspace {
         let panel = if self.tools_maximized {
             panel.flex_1().min_w_0()
         } else {
-            panel.flex_none().w(px(self.prefs.diff_width))
+            panel.flex_none().w(px(self.diff_width_shown(window)))
         };
         panel
             .h_full()
@@ -274,7 +274,7 @@ impl HarnessWorkspace {
     /// owns.
     pub(crate) fn tools_panel_width(&self, window: &Window) -> f32 {
         if !self.tools_maximized {
-            return self.prefs.diff_width;
+            return self.diff_width_shown(window);
         }
         let viewport = f32::from(window.viewport_size().width)
             - super::rail::LEFT_RAIL_W
@@ -284,7 +284,18 @@ impl HarnessWorkspace {
         } else {
             0.0
         };
-        (viewport - sidebar).max(self.prefs.diff_width)
+        (viewport - sidebar).max(self.diff_width_shown(window))
+    }
+
+    /// The docked (not maximized) tools panel's drawn width: the saved width,
+    /// clamped to what this window leaves ([`shown_diff_width`]).
+    pub(crate) fn diff_width_shown(&self, window: &Window) -> f32 {
+        crate::workspace::diff_rows::shown_diff_width(
+            self.prefs.diff_width,
+            f32::from(window.viewport_size().width),
+            self.prefs.sidebar_width,
+            self.prefs.sidebar_open,
+        )
     }
 
     pub(crate) fn toggle_tools_maximized(&mut self, cx: &mut Context<Self>) {
