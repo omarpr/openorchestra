@@ -125,7 +125,7 @@ pub(crate) async fn serve(_s: crate::api::AppState, _uri: Uri) -> Response {
 <title>openOrchestra Remote</title></head>\
 <body style=\"font-family: system-ui, sans-serif; padding: 1.5rem\">\
 <h1>Web client not built</h1>\
-<p>Web client not built — run <code>make web</code>, then rebuild openOrchestra.</p>\
+<p>Web client not built. Run <code>make web</code>, then rebuild openOrchestra.</p>\
 </body></html>";
     with_headers(
         (StatusCode::SERVICE_UNAVAILABLE, body).into_response(),

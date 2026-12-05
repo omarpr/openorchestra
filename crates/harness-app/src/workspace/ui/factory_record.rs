@@ -1355,7 +1355,7 @@ impl HarnessWorkspace {
             });
             let recommended = q.recommended.as_ref().map(|r| {
                 let text = match &q.why {
-                    Some(why) => format!("Recommended: {r} — {why}"),
+                    Some(why) => format!("Recommended: {r}. {why}"),
                     None => format!("Recommended: {r}"),
                 };
                 div().text_xs().text_color(hx.tx2).child(text)

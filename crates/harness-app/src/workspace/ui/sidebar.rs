@@ -7,7 +7,7 @@ use crate::workspace::remote::worktree_pane_key;
 pub(crate) mod links;
 mod projects;
 
-/// The sidebar's three top-level sections, in render order.
+/// The sidebar's top-level sections, in render order.
 ///
 /// They exist as one type so every header goes through
 /// [`HarnessWorkspace::section_header`] — height, separators, disclosure and
@@ -17,7 +17,6 @@ pub(crate) enum SidebarSection {
     Stats,
     Tasks,
     Projects,
-    Archived,
     /// The Ports tool tab's two lists. Not sidebar sections, but they use the
     /// same header so collapsing looks and persists the same everywhere.
     PortsTask,
@@ -31,28 +30,15 @@ impl SidebarSection {
             Self::Stats => "STATS",
             Self::Tasks => "TASKS",
             Self::Projects => "PROJECTS",
-            Self::Archived => "ARCHIVED",
             Self::PortsTask => "THIS TASK",
             Self::PortsOther => crate::platform::CURRENT.ports_elsewhere,
         }
     }
 
-    /// What the header shows: the label, except where the label alone
-    /// would be ambiguous. ARCHIVED lists removed projects, while the
-    /// sidebar's "Archived tasks & worktrees" entry is a different list, so
-    /// its header says which. The label stays the persistence key.
-    pub(crate) fn title(self) -> &'static str {
-        match self {
-            Self::Archived => "ARCHIVED PROJECTS",
-            other => other.label(),
-        }
-    }
-
-    /// Whether the section starts collapsed. ARCHIVED does: it is a list you
-    /// reach into now and then, and open by default it grows with every
-    /// archive and eats the height PROJECTS scrolls in.
+    /// Whether the section starts collapsed: only the Ports tab's list of
+    /// the rest of the machine does.
     pub(crate) fn collapsed_by_default(self) -> bool {
-        matches!(self, Self::Archived | Self::PortsOther)
+        matches!(self, Self::PortsOther)
     }
 }
 
@@ -77,10 +63,6 @@ fn factory_entry_label(need_you: usize, line: &str) -> String {
 fn tasks_max_share(projects_collapsed: bool) -> Option<f32> {
     (!projects_collapsed).then_some(TASKS_MAX_SHARE)
 }
-
-/// Archived rows shown before the section scrolls inside itself.
-const ARCHIVED_VISIBLE_ROWS: f32 = 5.0;
-const ARCHIVED_ROW_H: f32 = 30.0;
 
 /// Every section header is this tall — the value TASKS was missing, which is
 /// why it read as cramped next to STATS and PROJECTS.
@@ -117,9 +99,9 @@ impl HarnessWorkspace {
     }
 
     /// `collapsed_sections` records the sections the user has flipped away
-    /// from their default, so for every section but ARCHIVED (default
-    /// collapsed) membership still simply means "collapsed" — existing prefs
-    /// files read exactly as before.
+    /// from their default, so for a section open by default membership simply
+    /// means "collapsed". A key no section has any more (the old ARCHIVED)
+    /// is never asked about, so it is harmless.
     pub(crate) fn section_collapsed(&self, section: SidebarSection) -> bool {
         self.prefs.collapsed_sections.contains(section.label()) != section.collapsed_by_default()
     }
@@ -183,7 +165,7 @@ impl HarnessWorkspace {
                     .text_xs()
                     .font_weight(gpui::FontWeight::SEMIBOLD)
                     .text_color(hx.tx2)
-                    .child(section.title()),
+                    .child(section.label()),
             )
             .children(action)
     }
@@ -537,69 +519,46 @@ impl HarnessWorkspace {
             .into_any_element()
     }
 
-    /// The sidebar's **Archived tasks & worktrees (N)** entry, at its foot in the Workflows
-    /// entry's row style: opens the Archived list. N counts archived tasks
-    /// and projects' plain worktrees; `None` when there are none.
-    fn render_archived_tasks_entry(
+    /// The sidebar's foot: **Archived tasks & worktrees (N)** and
+    /// **Archived projects (N)**, one row each in the Workflows entry's row
+    /// style, each opening its list in a dialog. A row whose list is empty
+    /// is left out, and the foot with it when both are.
+    fn render_archived_entries(
         &self,
         hx: &HarnessTheme,
         cx: &mut Context<Self>,
     ) -> Option<AnyElement> {
-        let n = self.archived_count();
-        if n == 0 {
+        let tasks = self.archived_count();
+        let projects = self.archived_repos.len();
+        if tasks == 0 && projects == 0 {
             return None;
         }
-        let selected = self.archived_tasks.is_some();
-        let label = archived_entry_label(n);
         Some(
             div()
                 .flex_none()
+                .flex()
+                .flex_col()
                 .border_t_1()
                 .border_color(hx.border)
                 .py_1()
-                .child(
-                    div()
-                        .id("sidebar-archived-tasks")
-                        .role(gpui::Role::Button)
-                        .aria_label(label.clone())
-                        .flex()
-                        .items_center()
-                        .gap_2()
-                        .mx_1()
-                        .px_2()
-                        .py_1()
-                        .rounded_md()
-                        .when(selected, |d| {
-                            d.bg(selected_row_bg(hx))
-                                .border_l_2()
-                                .border_color(hx.accent)
-                                .pl(px(6.0))
-                        })
-                        .cursor_pointer()
-                        .hover({
-                            let bg = row_hover_bg(hx, selected);
-                            move |d| d.bg(bg)
-                        })
-                        .on_click(
-                            cx.listener(|ws, _, window, cx| ws.open_archived_tasks(window, cx)),
-                        )
-                        .child(
-                            svg()
-                                .path("icons/archive.svg")
-                                .size(px(14.0))
-                                .flex_none()
-                                .text_color(if selected { hx.accent } else { hx.tx1 }),
-                        )
-                        .child(
-                            div()
-                                .flex_1()
-                                .min_w_0()
-                                .text_sm()
-                                .font_weight(gpui::FontWeight::SEMIBOLD)
-                                .text_color(hx.tx0)
-                                .child(label),
-                        ),
-                )
+                .when(tasks > 0, |d| {
+                    d.child(archived_entry_row(
+                        hx,
+                        "sidebar-archived-tasks",
+                        archived_entry_label(tasks),
+                        self.archived_tasks.is_some(),
+                        cx.listener(|ws, _, window, cx| ws.open_archived_tasks(window, cx)),
+                    ))
+                })
+                .when(projects > 0, |d| {
+                    d.child(archived_entry_row(
+                        hx,
+                        "sidebar-archived-projects",
+                        archived_projects_label(projects),
+                        self.archived_projects.is_some(),
+                        cx.listener(|ws, _, window, cx| ws.open_archived_projects(window, cx)),
+                    ))
+                })
                 .into_any_element(),
         )
     }
@@ -645,10 +604,7 @@ impl HarnessWorkspace {
             }
             column = column
                 .child(div().flex_1())
-                .children(self.render_archived_tasks_entry(hx, cx))
-                .when(!self.archived_repos.is_empty(), |d| {
-                    d.child(self.render_archived(hx, cx))
-                });
+                .children(self.render_archived_entries(hx, cx));
             return column;
         }
 
@@ -657,8 +613,8 @@ impl HarnessWorkspace {
         // Every section header stays put; each body scrolls inside its own
         // section. TASKS takes what it needs up to a share of the sidebar, so
         // a long task list can't push PROJECTS out of view; PROJECTS takes
-        // the rest, and being `flex_1` even when short keeps ARCHIVED at the
-        // bottom.
+        // the rest, and being `flex_1` even when short keeps the archived
+        // entries at the bottom.
         let tasks_action = self.tasks_add_button(hx, cx);
         let projects_collapsed = self.section_collapsed(SidebarSection::Projects);
         let tasks_share = tasks_max_share(projects_collapsed);
@@ -700,7 +656,7 @@ impl HarnessWorkspace {
                         .pb_2()
                         .text_xs()
                         .text_color(hx.tx2)
-                        .child("No tasks — + to start one"),
+                        .child("No tasks. Click + to start one"),
                 );
             }
             tasks_col = tasks_col.child(body);
@@ -739,10 +695,7 @@ impl HarnessWorkspace {
             .child(tasks_col)
             .child(projects)
             .children(self.render_legacy_hooks_notice(hx, cx))
-            .children(self.render_archived_tasks_entry(hx, cx))
-            .when(!self.archived_repos.is_empty(), |d| {
-                d.child(self.render_archived(hx, cx))
-            });
+            .children(self.render_archived_entries(hx, cx));
         column
     }
 
@@ -1681,9 +1634,64 @@ impl HarnessWorkspace {
 }
 
 /// The sidebar entry that opens the archived tasks and plain worktrees,
-/// named so it can't be mistaken for the ARCHIVED PROJECTS section.
+/// named so it can't be mistaken for the archived projects' entry.
 fn archived_entry_label(n: usize) -> String {
     format!("Archived tasks & worktrees ({n})")
+}
+
+/// The sidebar entry that opens the archived projects.
+fn archived_projects_label(n: usize) -> String {
+    format!("Archived projects ({n})")
+}
+
+/// One of the sidebar's archived entries: the archive icon and `label`,
+/// highlighted while its dialog is open, `on_click` opening it.
+fn archived_entry_row(
+    hx: &HarnessTheme,
+    id: &'static str,
+    label: String,
+    selected: bool,
+    on_click: impl Fn(&gpui::ClickEvent, &mut Window, &mut App) + 'static,
+) -> impl IntoElement {
+    div()
+        .id(id)
+        .role(gpui::Role::Button)
+        .aria_label(label.clone())
+        .flex()
+        .items_center()
+        .gap_2()
+        .mx_1()
+        .px_2()
+        .py_1()
+        .rounded_md()
+        .when(selected, |d| {
+            d.bg(selected_row_bg(hx))
+                .border_l_2()
+                .border_color(hx.accent)
+                .pl(px(6.0))
+        })
+        .cursor_pointer()
+        .hover({
+            let bg = row_hover_bg(hx, selected);
+            move |d| d.bg(bg)
+        })
+        .on_click(on_click)
+        .child(
+            svg()
+                .path("icons/archive.svg")
+                .size(px(14.0))
+                .flex_none()
+                .text_color(if selected { hx.accent } else { hx.tx1 }),
+        )
+        .child(
+            div()
+                .flex_1()
+                .min_w_0()
+                .text_sm()
+                .font_weight(gpui::FontWeight::SEMIBOLD)
+                .text_color(hx.tx0)
+                .child(label),
+        )
 }
 
 fn pr_menu_target(pr: Option<&forge::PrInfo>) -> Option<(u64, String)> {
@@ -1875,9 +1883,9 @@ fn restart_pill(
     cx: &mut Context<HarnessWorkspace>,
 ) -> gpui::Stateful<gpui::Div> {
     let tip_text = if fresh {
-        "Agent not running and could not continue — click to start it fresh"
+        "Agent not running and could not continue. Click to start it fresh"
     } else {
-        "Agent not running — click to restart it where it left off"
+        "Agent not running. Click to restart it where it left off"
     };
     let hover_bg = tint(hx.accent, 0.16);
     let hover_fg = hx.accent;
@@ -2148,12 +2156,9 @@ mod tests {
 
     #[test]
     fn the_two_archived_lists_are_named_apart() {
-        use super::{SidebarSection, archived_entry_label};
+        use super::{archived_entry_label, archived_projects_label};
         assert_eq!(archived_entry_label(14), "Archived tasks & worktrees (14)");
-        assert_eq!(SidebarSection::Archived.title(), "ARCHIVED PROJECTS");
-        // The label stays the saved collapse key, so nobody's choice resets.
-        assert_eq!(SidebarSection::Archived.label(), "ARCHIVED");
-        assert_eq!(SidebarSection::Projects.title(), "PROJECTS");
+        assert_eq!(archived_projects_label(3), "Archived projects (3)");
     }
 
     #[test]

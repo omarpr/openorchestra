@@ -12,7 +12,7 @@ function screenshotError(err: unknown): string {
   if (err instanceof ApiError) {
     switch (err.code) {
       case "unsupported_image":
-        return "Choose a PNG, JPEG, or WebP image";
+        return "Choose a PNG, JPEG or WebP image";
       case "unreadable_image":
         return "Couldn't read that screenshot";
       case "screenshot_storage_full":

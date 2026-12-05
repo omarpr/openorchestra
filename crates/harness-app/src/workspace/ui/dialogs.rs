@@ -58,7 +58,7 @@ pub(crate) fn removal_prompt_text(removal: &Removal) -> (String, &'static str) {
     match removal {
         Removal::Project(name) => (
             format!("Remove ‘{name}’?"),
-            "It leaves the sidebar. Its files, branches and worktrees stay on disk — add the folder again to bring it back.",
+            "It leaves the sidebar. Its files, branches and worktrees stay on disk. Add the folder again to bring it back.",
         ),
         Removal::Archived(root) => (
             format!(
@@ -67,7 +67,7 @@ pub(crate) fn removal_prompt_text(removal: &Removal) -> (String, &'static str) {
                     .map(|s| s.to_string_lossy().into_owned())
                     .unwrap_or_default()
             ),
-            "It leaves the archived list. Its files stay on disk — add the folder again to bring it back.",
+            "It leaves the archived list. Its files stay on disk. Add the folder again to bring it back.",
         ),
         Removal::HookScripts(repo) => (
             format!("Remove {repo}'s setup and teardown scripts?"),

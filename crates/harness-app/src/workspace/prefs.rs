@@ -584,20 +584,14 @@ mod collapsed_prefs_tests {
     fn section_labels_are_the_persistence_keys() {
         // section_header writes SidebarSection::label() into the prefs set, so
         // renaming a header silently orphans everyone's saved collapse state.
-        // This pins the three keys the file format depends on.
+        // This pins the keys the file format depends on.
         use crate::workspace::ui::sidebar::SidebarSection::*;
         assert_eq!(
-            [
-                Stats.label(),
-                Tasks.label(),
-                Projects.label(),
-                Archived.label()
-            ],
-            ["STATS", "TASKS", "PROJECTS", "ARCHIVED"]
+            [Stats.label(), Tasks.label(), Projects.label()],
+            ["STATS", "TASKS", "PROJECTS"]
         );
-        // Only ARCHIVED starts collapsed; for the rest a stored key still means
-        // "collapsed", so existing prefs files keep their meaning.
-        assert!(Archived.collapsed_by_default());
+        // None starts collapsed: a stored key means "collapsed", so existing
+        // prefs files keep their meaning.
         assert!(
             ![Stats, Tasks, Projects]
                 .iter()

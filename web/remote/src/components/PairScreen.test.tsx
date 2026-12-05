@@ -42,20 +42,20 @@ describe("PairScreen", () => {
   it("shows the 401 copy", async () => {
     fetchMock.mockResolvedValue(new Response(JSON.stringify({ error: "invalid" }), { status: 401 }));
     await enterCode();
-    expect(await screen.findByText("That code didn't work — check Settings → Remote on your Mac")).toBeInTheDocument();
+    expect(await screen.findByText("That code didn't work. Check Settings → Remote on your Mac")).toBeInTheDocument();
   });
 
   it("shows the 423 copy", async () => {
     fetchMock.mockResolvedValue(new Response(JSON.stringify({ error: "locked" }), { status: 423 }));
     await enterCode();
-    expect(await screen.findByText("Too many tries — make a new code on your Mac")).toBeInTheDocument();
+    expect(await screen.findByText("Too many tries. Make a new code on your Mac")).toBeInTheDocument();
   });
 
   it("says when only this device is locked out", async () => {
     fetchMock.mockResolvedValue(new Response(JSON.stringify({ error: "address_locked" }), { status: 423 }));
     await enterCode();
     expect(
-      await screen.findByText("Too many wrong codes from this device — try again in 10 minutes"),
+      await screen.findByText("Too many wrong codes from this device. Try again in 10 minutes"),
     ).toBeInTheDocument();
   });
 });

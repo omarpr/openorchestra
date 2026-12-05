@@ -3,6 +3,7 @@
 //! and the shared types/struct they render).
 
 pub(crate) mod agent_activity;
+pub(crate) mod archived_projects;
 pub(crate) mod archived_tasks;
 mod center;
 mod chrome;

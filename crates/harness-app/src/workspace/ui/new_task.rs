@@ -526,7 +526,7 @@ impl HarnessWorkspace {
             .tooltip(tip(if is_worktree {
                 "Creates a git worktree of this project on its own branch and runs the project's setup scripts. It is listed under the project, not under TASKS."
             } else {
-                "Name labels the effort. Brief is the starting prompt injected into agents. Multi-project tasks get a coordinator agent that delegates to each project's agent over A2A — project AGENTS.md is never overwritten."
+                "Name labels the effort. Brief is the starting prompt injected into agents. Multi-project tasks get a coordinator agent that delegates to each project's agent over A2A. Project AGENTS.md is never overwritten."
             }))
             .child("ⓘ")
     }

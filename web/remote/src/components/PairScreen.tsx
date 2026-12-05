@@ -7,15 +7,15 @@ import { ApiError, pair } from "@/lib/api";
 import { defaultDeviceName } from "@/lib/device";
 import { hostName } from "@/lib/host";
 
-export const MSG_BAD_CODE = "That code didn't work — check Settings → Remote on your Mac";
-export const MSG_LOCKED = "Too many tries — make a new code on your Mac";
-export const MSG_ADDRESS_LOCKED = "Too many wrong codes from this device — try again in 10 minutes";
+export const MSG_BAD_CODE = "That code didn't work. Check Settings → Remote on your Mac";
+export const MSG_LOCKED = "Too many tries. Make a new code on your Mac";
+export const MSG_ADDRESS_LOCKED = "Too many wrong codes from this device. Try again in 10 minutes";
 
 function messageFor(e: unknown): string {
   if (e instanceof ApiError) {
     if (e.status === 423) return e.code === "address_locked" ? MSG_ADDRESS_LOCKED : MSG_LOCKED;
     if (e.status === 401) return MSG_BAD_CODE;
-    if (e.status === 429) return "Too many tries — wait a minute and try again";
+    if (e.status === 429) return "Too many tries. Wait a minute and try again";
   }
   return "Couldn't reach your Mac. Check that you're on the same network.";
 }

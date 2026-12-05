@@ -500,6 +500,10 @@ impl Render for HarnessWorkspace {
         if self.close_prompt.is_some() {
             root = root.child(self.render_close_prompt(&hx, cx));
         }
+        // Under the removal prompt: its Remove… asks on top of the list.
+        if let Some(dialog) = self.render_archived_projects(&hx, cx) {
+            root = root.child(dialog);
+        }
         if let Some(removal) = self.confirm_removal.clone() {
             root = root.child(self.render_removal_prompt(&hx, removal, cx));
         }

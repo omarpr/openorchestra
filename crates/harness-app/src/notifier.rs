@@ -365,7 +365,7 @@ fn post(title: &str, body: &str) {
 
 #[cfg(not(any(target_os = "macos", target_os = "linux")))]
 fn post(title: &str, body: &str) {
-    log::info!("notification: {title} — {body}");
+    log::info!("notification: {title}: {body}");
 }
 
 /// Escape a string for embedding in an AppleScript double-quoted literal.
@@ -394,7 +394,7 @@ pub fn alert_text(
             format!("{who} is waiting on you"),
         ),
         AgentAlert::Finished => (
-            format!("{agent} finished — your turn"),
+            format!("{agent} finished. Your turn"),
             format!("{who} is ready for review"),
         ),
     }

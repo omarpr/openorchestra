@@ -428,6 +428,8 @@ impl HarnessWorkspace {
                 .unwrap_or_default();
             self.set_note(format!("restored ‘{name}’"));
         }
+        // The restored project takes the screen.
+        self.archived_projects = None;
         self.refresh(window, cx);
         let name = root
             .file_name()

@@ -375,7 +375,7 @@ impl HarnessWorkspace {
         } else {
             let n = self.review.count(&r.key);
             cx.write_to_clipboard(gpui::ClipboardItem::new_string(review));
-            self.set_note(format!("copied {n} comment(s) — paste into the agent"));
+            self.set_note(format!("copied {n} comment(s); paste into the agent"));
         }
         cx.notify();
     }

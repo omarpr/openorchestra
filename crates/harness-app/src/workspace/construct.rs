@@ -281,6 +281,7 @@ impl HarnessWorkspace {
             end_confirm: None,
             merge_dialog: None,
             archived_tasks: None,
+            archived_projects: None,
             restoring_task: None,
             hook_trust: None,
             note: String::new(),

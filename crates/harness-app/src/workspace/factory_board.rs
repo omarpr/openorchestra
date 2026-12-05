@@ -1760,7 +1760,7 @@ pub(crate) fn activity_text(a: Activity) -> String {
         Activity::Starting => "Starting…".to_string(),
         Activity::Working => "Agent working".to_string(),
         Activity::Quiet(secs) => format!("Quiet for {}", elapsed_text(secs)),
-        Activity::Overdue(secs) => format!("Quiet for {} — a nudge is due", elapsed_text(secs)),
+        Activity::Overdue(secs) => format!("Quiet for {}: a nudge is due", elapsed_text(secs)),
         Activity::Paused => "Paused".to_string(),
     }
 }
@@ -3644,7 +3644,7 @@ pub(crate) mod tests {
         assert_eq!(activity_text(Activity::Starting), "Starting…");
         assert_eq!(activity_text(Activity::Working), "Agent working");
         assert_eq!(activity_text(Activity::Quiet(12)), "Quiet for 12s");
-        assert_eq!(activity_text(Activity::Overdue(180)), "Quiet for 3m — a nudge is due");
+        assert_eq!(activity_text(Activity::Overdue(180)), "Quiet for 3m: a nudge is due");
         assert_eq!(activity_text(Activity::Paused), "Paused");
     }
 

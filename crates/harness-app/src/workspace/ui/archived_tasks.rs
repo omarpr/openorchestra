@@ -168,7 +168,7 @@ fn archived_rows_at(
 }
 
 /// A row's small button; a disabled one neither hovers nor clicks.
-fn row_button(
+pub(super) fn row_button(
     hx: &HarnessTheme,
     id: ElementId,
     label: impl Into<SharedString>,
@@ -461,7 +461,7 @@ impl HarnessWorkspace {
                     super::dialogs::dialog_button(
                         hx,
                         "archived-tasks-close",
-                        "Cancel",
+                        "Close",
                         super::dialogs::Tone::Neutral,
                     )
                     .flex_none()

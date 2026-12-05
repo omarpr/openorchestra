@@ -291,7 +291,7 @@ fn is_invisible_format(c: char) -> bool {
 /// Typed into the asked agent.
 pub fn ask_line(sender: &str, task: &str, text: &str, id: &str) -> String {
     format!(
-        "[oo] from {} ({}): {} — reply with: oo reply {} \"<answer>\"",
+        "[oo] from {} ({}): {} (reply with: oo reply {} \"<answer>\")",
         one_line(sender),
         one_line(task),
         one_line(text),

@@ -137,7 +137,7 @@ impl HarnessWorkspace {
             // so widening the dock restores the layout the user asked for.
             let vetoed = view == DiffView::Split && too_narrow;
             let tooltip = if vetoed {
-                "Too narrow to split — click to widen the panel"
+                "Too narrow to split. Click to widen the panel"
             } else {
                 match view {
                     DiffView::Unified => "One column, with +/− markers",

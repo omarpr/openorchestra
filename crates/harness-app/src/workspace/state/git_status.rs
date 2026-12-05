@@ -194,7 +194,7 @@ impl HarnessWorkspace {
             term.update(cx, |term, cx| term.type_when_ready(format!("{command}\r"), cx));
         }
         self.set_note(format!(
-            "running {command} — reopen First-time Checks… to re-check when it is done"
+            "running {command}; reopen First-time Checks… to re-check when it is done"
         ));
         cx.notify();
     }

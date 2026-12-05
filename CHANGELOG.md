@@ -12,6 +12,13 @@ Unreleased is empty.
 
 ## Unreleased
 
+### Changed
+
+- Archived projects are now an **Archived projects (N)** entry at the foot of the sidebar, under **Archived tasks & worktrees** and styled like it, instead of a collapsible ARCHIVED PROJECTS section. It opens a searchable list where each project can be restored or removed from the list (its files stay on disk).
+- The Archived tasks & worktrees and Archived projects lists close with **Close** instead of **Cancel**.
+- App text reads more plainly: em-dashes and serial commas are gone from labels, tips, notes, notifications, the phone remote and `oo`. A request typed into an agent's terminal now ends `(reply with: oo reply <id> "<answer>")`.
+- Google Antigravity is called **Antigravity** in the agent menus and Settings. Claude Code now stays first in the agent list out of the box, whatever the other agents are named.
+
 ## 1.9.0 - 2026-12-04
 
 ### Added

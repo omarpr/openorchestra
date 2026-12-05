@@ -267,7 +267,7 @@ pub(crate) fn feedback_markdown(
     }
     if let Some(base) = &news.conflict_base {
         out.push_str(&format!(
-            "\n## Merge conflict\n\nThe PR conflicts with {base}: rebase onto origin/{base}, resolve the conflicts, and push.\n"
+            "\n## Merge conflict\n\nThe PR conflicts with {base}: rebase onto origin/{base}, resolve the conflicts and push.\n"
         ));
     }
     out
@@ -816,7 +816,7 @@ mod tests {
         assert!(md.contains("…and 1 more on the PR."));
         assert!(md.contains("## CI failed on abcdef1"));
         assert!(md.contains("- build: https://ci/build"));
-        assert!(md.contains("rebase onto origin/main, resolve the conflicts, and push."));
+        assert!(md.contains("rebase onto origin/main, resolve the conflicts and push."));
         let md = feedback_markdown(&n, Some("log tail"), 2);
         assert!(md.contains("log tail") && !md.contains("- build"));
     }

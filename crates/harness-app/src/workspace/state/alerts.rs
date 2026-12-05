@@ -421,7 +421,7 @@ impl HarnessWorkspace {
             let nav = alert_nav_id(&id, &signal.kind, target.tab_id);
             let (text, bow) = match alert {
                 AgentAlert::NeedsAttention => (format!("{agent} needs your attention!"), false),
-                AgentAlert::Finished => (format!("{agent} finished — your turn"), true),
+                AgentAlert::Finished => (format!("{agent} finished. Your turn"), true),
             };
             self.conductor
                 .announce(&target, label, text, nav.clone(), bow, now);

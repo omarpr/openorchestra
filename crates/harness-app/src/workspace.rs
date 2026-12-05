@@ -1097,6 +1097,8 @@ pub struct HarnessWorkspace {
     merge_dialog: Option<MergeDialog>,
     /// The Archived list (tasks and plain worktrees), opened from the sidebar.
     archived_tasks: Option<ui::archived_tasks::ArchivedTasksDialog>,
+    /// The Archived projects list, opened from the sidebar.
+    archived_projects: Option<ui::archived_projects::ArchivedProjectsDialog>,
     /// The archived task (its id) or plain worktree (its registry id) whose
     /// restore is running off-thread. Kept here, not on the list, so
     /// closing and reopening it can't start a second.

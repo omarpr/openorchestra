@@ -13,7 +13,7 @@ use super::*;
 /// open can't reach it (not even through `oo wait`, which only the asking
 /// tab may use): it asks again whatever it still needs.
 const COORDINATOR_RESTART_NUDGE: &str = "[openOrchestra] You were restarted. Answers to asks you \
-had open before can't reach you now: check oo agents, ask again anything you still need, and \
+had open before can't reach you now: check oo agents, ask again anything you still need and \
 report to the user anything that finished.";
 
 impl HarnessWorkspace {
