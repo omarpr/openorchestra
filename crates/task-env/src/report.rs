@@ -28,7 +28,7 @@ pub struct Report {
 /// Parse a report file. Unknown keys and lines without `=` are ignored;
 /// whitespace around keys and values is trimmed; `stale` and `gone` are true
 /// only for `1`; an `expires` that is not a number is ignored. An empty
-/// value clears `url`, `id` and `note`.
+/// value clears `url`, `id`, `note` and `expires`.
 pub fn parse(text: &str) -> Report {
     let mut r = Report::default();
     for line in text.lines() {
@@ -44,7 +44,9 @@ pub fn parse(text: &str) -> Report {
             "stale" => r.stale = value == "1",
             "gone" => r.gone = value == "1",
             "expires" => {
-                if let Ok(at) = value.parse() {
+                if value.is_empty() {
+                    r.expires = None;
+                } else if let Ok(at) = value.parse() {
                     r.expires = Some(at);
                 }
             }
@@ -89,6 +91,13 @@ mod tests {
         let r = parse("url=a\nstale=1\nurl=b\nstale=0\n");
         assert_eq!(r.url.as_deref(), Some("b"));
         assert!(!r.stale);
+    }
+
+    #[test]
+    fn an_empty_expires_clears_it_and_junk_keeps_it() {
+        assert_eq!(parse("expires=1700000000\nexpires=\n").expires, None);
+        assert_eq!(parse("expires=1700000000\nexpires=soon\n").expires, Some(1_700_000_000));
+        assert_eq!(parse("expires=\nexpires=1700000001\n").expires, Some(1_700_000_001));
     }
 
     #[test]

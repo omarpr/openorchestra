@@ -76,6 +76,19 @@ pub(crate) fn removal_prompt_text(removal: &Removal) -> (String, &'static str) {
     }
 }
 
+/// The confirmation's text before a ready-made pair replaces `repo`'s own
+/// start and stop scripts.
+pub(crate) fn script_pair_prompt_text(repo: &str, pair: &worktrees::ScriptPair, drops_listed: bool) -> (&'static str, String) {
+    let mut body = format!(
+        "This replaces {repo}'s start and stop scripts with the ready-made {} pair. The current ones are kept as start.sh.prev and stop.sh.prev and no longer run.",
+        pair.label
+    );
+    if drops_listed {
+        body.push_str(" Other scripts listed for start or stop no longer run.");
+    }
+    ("Replace start and stop scripts?", body)
+}
+
 impl HarnessWorkspace {
     /// The card every dialog sits in. Clicks inside it never reach the
     /// backdrop's dismiss handler.
@@ -304,6 +317,53 @@ impl HarnessWorkspace {
                     ),
             );
         Some(self.dialog_backdrop("ready-backdrop", card, move |ws, _, cx| cancel(ws, cx), cx))
+    }
+
+    /// "Replace start and stop scripts?" before a ready-made pair replaces
+    /// scripts the user edited. Cancel is the highlighted, safe choice;
+    /// clicking outside cancels.
+    pub(crate) fn render_script_pair_prompt(
+        &self,
+        hx: &HarnessTheme,
+        confirm: ScriptPairConfirm,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let (title, body) =
+            script_pair_prompt_text(&confirm.repo, confirm.pair, confirm.drops_listed);
+        let card = self
+            .dialog_card(hx, title, cx)
+            .child(div().text_sm().text_color(hx.tx1).child(body))
+            .child(
+                div()
+                    .flex()
+                    .gap_2()
+                    .mt_1()
+                    .child(
+                        dialog_button(hx, "script-pair-cancel", "Cancel", Tone::Primary).on_click(
+                            cx.listener(|ws, _, _, cx| {
+                                ws.confirm_script_pair = None;
+                                cx.notify();
+                            }),
+                        ),
+                    )
+                    .child(
+                        dialog_button(hx, "script-pair-replace", "Replace", Tone::Plain).on_click(
+                            cx.listener(move |ws, _, window, cx| {
+                                ws.confirm_script_pair = None;
+                                ws.write_script_pair(&confirm.repo, confirm.pair, window, cx);
+                            }),
+                        ),
+                    ),
+            );
+        self.dialog_backdrop(
+            "script-pair-backdrop",
+            card,
+            |ws, _, cx| {
+                ws.confirm_script_pair = None;
+                cx.notify();
+            },
+            cx,
+        )
     }
 
     /// "Shut down <name>?" for the Device tab's Shut down: agents share these
@@ -606,6 +666,18 @@ mod tests {
             hook_trust_words(&both, "web, api").0,
             "Start the environments with scripts from web, api?"
         );
+    }
+
+    #[test]
+    fn replacing_edited_scripts_with_the_sbx_pair_says_what_is_kept() {
+        let (title, body) = script_pair_prompt_text("web", &worktrees::SBX, false);
+        assert_eq!(title, "Replace start and stop scripts?");
+        assert_eq!(
+            body,
+            "This replaces web's start and stop scripts with the ready-made sbx pair. The current ones are kept as start.sh.prev and stop.sh.prev and no longer run."
+        );
+        let (_, body) = script_pair_prompt_text("web", &worktrees::SBX, true);
+        assert!(body.ends_with(" Other scripts listed for start or stop no longer run."));
     }
 
     #[test]

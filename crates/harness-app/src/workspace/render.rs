@@ -609,6 +609,9 @@ impl Render for HarnessWorkspace {
         if let Some(dialog) = self.render_ready_confirm(&hx, cx) {
             root = root.child(dialog);
         }
+        if let Some(confirm) = self.confirm_script_pair.clone() {
+            root = root.child(self.render_script_pair_prompt(&hx, confirm, cx));
+        }
         if let Some(dialog) = self.render_merge_dialog(&hx, cx) {
             root = root.child(dialog);
         }

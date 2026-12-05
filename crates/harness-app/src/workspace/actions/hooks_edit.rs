@@ -152,6 +152,95 @@ impl HarnessWorkspace {
         cx.notify();
     }
 
+    /// The bar's **Use sbx scripts**: write `pair` as `repo`'s start and stop
+    /// scripts. It asks first when that replaces scripts the user edited
+    /// (or drops other listed ones), and writes nothing while the editor
+    /// holds unsaved edits to either.
+    pub(crate) fn use_script_pair(
+        &mut self,
+        repo: &str,
+        pair: &'static worktrees::ScriptPair,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self.note_unsaved_pair_script(repo, cx) {
+            return;
+        }
+        match worktrees::pair_needs_confirm(&self.data_dir, repo, pair) {
+            Ok(true) => {
+                let drops_listed =
+                    worktrees::pair_drops_listed_scripts(&self.data_dir, repo).unwrap_or(false);
+                self.confirm_script_pair = Some(super::super::ScriptPairConfirm {
+                    repo: repo.to_string(),
+                    pair,
+                    drops_listed,
+                });
+                cx.notify();
+            }
+            Ok(false) => self.write_script_pair(repo, pair, window, cx),
+            Err(e) => {
+                self.set_error_note(format!("{} scripts: {e}", pair.label));
+                cx.notify();
+            }
+        }
+    }
+
+    /// Write `pair` (after its confirm, if it needed one) and show the new
+    /// start script.
+    pub(crate) fn write_script_pair(
+        &mut self,
+        repo: &str,
+        pair: &'static worktrees::ScriptPair,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self.note_unsaved_pair_script(repo, cx) {
+            return;
+        }
+        match worktrees::write_script_pair(&self.data_dir, repo, pair) {
+            Ok(()) => {
+                self.open_project_hooks(repo, HookScriptPhase::Start, window, cx);
+                self.set_note(format!(
+                    "{} scripts written. Set RUN_CMD and APP_PORT at the top of start.sh",
+                    pair.label
+                ));
+            }
+            Err(e) => self.set_error_note(format!("{} scripts: {e}", pair.label)),
+        }
+        cx.notify();
+    }
+
+    /// Whether the open editor holds unsaved edits to `repo`'s start or stop
+    /// script; if so, the note says which.
+    fn note_unsaved_pair_script(&mut self, repo: &str, cx: &mut Context<Self>) -> bool {
+        let Some(ws) = self.editor_workspace() else {
+            return false;
+        };
+        let canonical = |p: std::path::PathBuf| p.canonicalize().unwrap_or(p);
+        let unsaved = {
+            let ws = ws.read(cx);
+            let project = ws.project().read(cx);
+            [HookScriptPhase::Start, HookScriptPhase::Stop]
+                .into_iter()
+                .find(|&phase| {
+                    let script = canonical(worktrees::hook_script_path(phase, &self.data_dir, repo));
+                    ws.items(cx).any(|item| {
+                        item.is_dirty(cx)
+                            && item
+                                .project_path(cx)
+                                .and_then(|path| project.absolute_path(&path, cx))
+                                .is_some_and(|abs| canonical(abs) == script)
+                    })
+                })
+        };
+        let Some(phase) = unsaved else {
+            return false;
+        };
+        self.set_note(format!("save or discard your edits to {} first", phase.file_name()));
+        cx.notify();
+        true
+    }
+
     /// Stop running any scripts for `repo` (after its confirm): its hooks
     /// file is left empty (so scripts still in its folder stay unused) and
     /// its scripts go, off the UI thread.

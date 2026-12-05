@@ -19,8 +19,10 @@ use crate::hooks::{
 pub struct ScriptPair {
     /// Stable key, for the editor's element ids.
     pub key: &'static str,
-    /// The backend's name, as the editor shows it.
+    /// Its short name, as the editor shows it ("Use sbx scripts").
     pub label: &'static str,
+    /// Where it runs the environment, for the editor's tooltip.
+    pub runs_on: &'static str,
     pub start: &'static str,
     pub stop: &'static str,
 }
@@ -41,6 +43,7 @@ impl ScriptPair {
 pub const SBX: ScriptPair = ScriptPair {
     key: "sbx",
     label: "sbx",
+    runs_on: "Docker Sandboxes",
     start: include_str!("ready_made/sbx-start.sh"),
     stop: include_str!("ready_made/sbx-stop.sh"),
 };
@@ -245,7 +248,7 @@ mod tests {
             .map(|e| e.unwrap().file_name())
             .collect();
         assert_eq!(top.len(), 2, "{top:?}");
-        assert!(fs::read_dir(&tmp.path().join("repo"))
+        assert!(fs::read_dir(tmp.path().join("repo"))
             .unwrap()
             .next()
             .is_none());

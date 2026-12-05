@@ -27,7 +27,7 @@ use agent_runtime::{AgentKind, AgentSignal, AgentState, Bus, StatusFileSource, W
 use forge::{BranchStatus, CheckStatus, ForgeUpdate, GhCli, Poller, PollerConfig};
 use worktrees::{
     Change, CreateTaskMember, CreateTaskRequest, GitWorktrees, HookEnv, HookScriptPhase,
-    HooksConfig, Manager, Registry, SystemRunner, TaskHooks, TaskStore, clear_hooks,
+    HooksConfig, Manager, Registry, ScriptPair, SystemRunner, TaskHooks, TaskStore, clear_hooks,
     create_task, ensure_hook_script, local_hooks_base, task_name_slug,
     visible_setup_shell_line, write_task_agent_context, write_task_brief,
     write_visible_setup_runner,
@@ -1343,6 +1343,9 @@ pub struct HarnessWorkspace {
     ready_menu_press: Option<gpui::Point<Pixels>>,
     /// A ready-made pair waiting on its "Replace…?" confirm.
     ready_confirm: Option<actions::hooks_edit::ReadyConfirm>,
+    /// A ready-made start and stop pair about to replace the user's own
+    /// scripts, waiting on its confirm dialog.
+    confirm_script_pair: Option<ScriptPairConfirm>,
     /// Software factory runs and their blueprint (`factory.rs`).
     factory: factory::FactoryState,
     /// The Linear sign-in and New Task's ticket picker.
@@ -1401,6 +1404,15 @@ pub(crate) enum Removal {
     /// A project's setup and teardown scripts (hooks editor's **Clear**),
     /// by project name.
     HookScripts(String),
+}
+
+/// The hooks editor's **Use sbx scripts** over scripts the user edited.
+#[derive(Debug, Clone)]
+pub(crate) struct ScriptPairConfirm {
+    pub(crate) repo: String,
+    pub(crate) pair: &'static ScriptPair,
+    /// A start or stop phase lists other scripts, which stop running.
+    pub(crate) drops_listed: bool,
 }
 
 /// How many samples the sidebar sparkline retains (≈2 min at the 2 s cadence).
