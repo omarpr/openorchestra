@@ -1573,12 +1573,19 @@ impl Run {
             _ => return Step::Park,
         };
         // An answer given in place that the agent never acted on goes to
-        // the new attempt, as it does when answered in a fresh one.
-        let answered = self
-            .current()
-            .filter(|a| a.stage == stage)
-            .and_then(|a| a.exchanges.last())
-            .map(|x| exchange_note(&x.question, &x.answer));
+        // the new attempt, as it does when answered in a fresh one. An
+        // attempt a usage limit cut short did none of its work: the fresh
+        // one is told all it was (its note, then every answer), which for
+        // an attempt that moved agents ([`Run::switch_agent`]) is what it
+        // carried over.
+        let limited = matches!(self.state, RunState::Limited { .. });
+        let answered = self.current().filter(|a| a.stage == stage).and_then(|a| {
+            if limited {
+                carried_note(bp, a)
+            } else {
+                a.exchanges.last().map(|x| exchange_note(&x.question, &x.answer))
+            }
+        });
         self.pending_note = note.map(str::to_string).or(answered);
         // A limited attempt that had moved to another agent
         // ([`Run::switch_agent`]) starts over on that agent: the one whose
@@ -4473,6 +4480,39 @@ mod tests {
         assert_eq!(switch.to, "claude-code");
         assert_eq!(run.limit_left(), vec!["codex", "codex"]);
         assert_eq!(run.limit_switch("claude-code", None, T, BOTH), None);
+        // What the switched attempt carried over (an answer given to the
+        // attempt left) reaches the attempt after it, and so does an
+        // answer given to it; a note given at the Retry replaces both.
+        let (bp, mut run) = fix_on_codex();
+        run.current_mut().unwrap().exchanges.push(Exchange {
+            question: "Which file?".into(),
+            answer: "main.rs".into(),
+            asked_at: "1".into(),
+            answered_at: "2".into(),
+        });
+        run.switch_agent(&bp, "codex", "claude-code", "3");
+        let carried = "You asked: Which file?\nThe answer: main.rs";
+        assert_eq!(run.current().unwrap().inputs["note"], carried);
+        let mut fresh = run.clone();
+        fresh.limited("claude-code", "2026-11-26T10:20:00Z", T);
+        fresh.retry(&bp, None, "4");
+        assert_eq!(fresh.current().unwrap().inputs["note"], carried);
+        let mut answered = run.clone();
+        answered.current_mut().unwrap().exchanges.push(Exchange {
+            question: "Tests too?".into(),
+            answer: "Yes".into(),
+            asked_at: "5".into(),
+            answered_at: "6".into(),
+        });
+        answered.limited("claude-code", "2026-11-26T10:20:00Z", T);
+        answered.retry(&bp, None, "7");
+        assert_eq!(
+            answered.current().unwrap().inputs["note"],
+            format!("{carried}\n\nYou asked: Tests too?\nThe answer: Yes")
+        );
+        run.limited("claude-code", "2026-11-26T10:20:00Z", T);
+        run.retry(&bp, Some("Mine"), "4");
+        assert_eq!(run.current().unwrap().inputs["note"], "Mine");
         // A limited attempt on its own agent starts over on it.
         let (bp, mut run) = fix_on_codex();
         run.limited("codex", "2026-11-26T10:20:00Z", T);
