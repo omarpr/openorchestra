@@ -50,7 +50,8 @@
 SBX_CLOUD=1
 # The command that runs the project, in the synced folder inside the sandbox.
 # Empty: docker compose up --build --remove-orphans when the worktree has a
-# compose file. Make the project listen on 0.0.0.0. The sandbox is Debian
+# compose file. It must keep running in the foreground (no -d, no &): start
+# ends when it exits. Make the project listen on 0.0.0.0. The sandbox is Debian
 # with docker, git and curl but no node or python: install what the project
 # needs here (it runs again on every start).
 RUN_CMD=''
@@ -116,13 +117,17 @@ mkdir -p "$STATE" || fail "cannot create $STATE"
 ERR=$(mktemp "${TMPDIR:-/tmp}/oo-sbx-err.XXXXXX") || fail "mktemp failed"
 trap 'rm -f "$ERR"' EXIT
 
-if [ "$SBX_CLOUD" = 1 ]; then
+case $SBX_CLOUD in
+1)
 	MODE=cloud
 	SBX=(sbx --no-input --cloud)
-else
+	;;
+0)
 	MODE=local
 	SBX=(sbx --no-input)
-fi
+	;;
+*) fail "SBX_CLOUD must be 1 (cloud) or 0 (a local VM)" ;;
+esac
 
 # ---- JSON from sbx: jq when there is one, else sed for the few fields used ---
 HAVE_JQ=0
@@ -316,7 +321,7 @@ prepare_secrets() {
 }
 store_secrets() {
 	[ $SEC_N -gt 0 ] || return 0
-	local i args try
+	local i args try msg
 	for ((i = 0; i < SEC_N; i++)); do
 		args=(secret set-custom --sandbox "$NAME" --host "${SEC_HOST[i]}"
 			--env "${SEC_VAR[i]}" --placeholder "${SEC_PH[i]}" --value-stdin)
@@ -326,8 +331,9 @@ store_secrets() {
 		for try in 1 2 3 4; do
 			printf '%s' "${SEC_VALUE[i]}" | "${SBX[@]}" "${args[@]}" >/dev/null 2>"$ERR" && break
 			if [ $try = 4 ]; then
+				msg="could not store ${SEC_VAR[i]}: $(first_line "$ERR" "sbx secret set-custom failed")"
 				drop_secrets
-				fail "could not store ${SEC_VAR[i]}: $(first_line "$ERR" "sbx secret set-custom failed")"
+				fail "$msg"
 			fi
 			say "storing ${SEC_VAR[i]} failed ($(first_line "$ERR" "no message")); trying again"
 			pause $((try * 2))
@@ -336,16 +342,34 @@ store_secrets() {
 }
 # Removes the recorded secrets from sbx's store: when no sandbox came of them,
 # when the sandbox is gone, and leftovers before a new sandbox's are stored.
+# One it cannot remove stays on record, so the next Start or Stop tries again.
 drop_secrets() {
-	local rec="$STATE/sbx-secrets" sname host ph scope
+	local rec="$STATE/sbx-secrets" err="$STATE/sbx-secrets.err" sname host ph scope try
 	[ -f "$rec" ] || return 0
+	: >"$rec.left"
 	while read -r sname host ph; do
 		[ -n "$sname" ] || continue
 		scope=("$sname")
 		[ "$MODE" = cloud ] || scope=(--placeholder "$ph")
-		"${SBX[@]}" secret rm --sandbox "$NAME" "${scope[@]}" -f >/dev/null 2>&1 </dev/null
+		for try in 1 2 3; do
+			if "${SBX[@]}" secret rm --sandbox "$NAME" "${scope[@]}" -f >/dev/null 2>"$err" </dev/null ||
+				grep -qi "not found" "$err"; then
+				break
+			fi
+			if [ $try = 3 ]; then
+				say "could not remove secret $sname ($host) from sbx's store: $(first_line "$err" "no message"). The next Start or Stop tries again." >&2
+				printf '%s %s %s\n' "$sname" "$host" "$ph" >>"$rec.left"
+			else
+				pause "$try"
+			fi
+		done
 	done <"$rec"
-	rm -f "$rec"
+	rm -f "$err"
+	if [ -s "$rec.left" ]; then
+		mv -f "$rec.left" "$rec"
+	else
+		rm -f "$rec" "$rec.left"
+	fi
 }
 
 ID=''
@@ -675,14 +699,21 @@ connect() {
 # or .harness. That list is kept ($MANIFEST), and a deletion is mirrored only
 # for a file on it, so what the sandbox makes itself (node_modules, build
 # output) is never deleted, even when it does not exist on this Mac.
+# Returns 1, with the reason in sync.err and the lists untouched, when git
+# cannot list the files: an empty list would delete everything sent before.
 PRUNE=()
+ALSO=()
+for also in $SYNC_ALSO; do ALSO+=("$(plain_path "$also")"); done
 make_excludes() {
-	local p also keep
-	PRUNE=()
+	local p q also keep listed=$CTL_DIR/listed ignored=$CTL_DIR/ignored
+	if ! git -C "$WT" ls-files -z -co --exclude-standard >"$listed" 2>"$CTL_DIR/sync.err" ||
+		! git -C "$WT" ls-files -z -o -i --exclude-standard --directory >"$ignored" 2>"$CTL_DIR/sync.err"; then
+		printf 'git could not list the files: %s\n' "$(first_line "$CTL_DIR/sync.err" "no message")" >"$CTL_DIR/sync.err"
+		return 1
+	fi
 	{
-		git -C "$WT" ls-files -z -co --exclude-standard 2>/dev/null
-		for also in $SYNC_ALSO; do
-			also=$(plain_path "$also")
+		cat "$listed"
+		for also in ${ALSO[@]+"${ALSO[@]}"}; do
 			if [ -d "$WT/$also" ]; then
 				(cd "$WT" && find "$also" -type f -print0)
 			elif [ -e "$WT/$also" ]; then
@@ -692,22 +723,27 @@ make_excludes() {
 	} | while IFS= read -r -d '' p; do
 		case "$p" in .git/* | .harness/*) continue ;; esac
 		# Tracked files deleted from the worktree are still listed.
-		[ -e "$WT/$p" ] || [ -L "$WT/$p" ] && printf '%s\n' "$p"
-	done | LC_ALL=C sort -u >"$MANIFEST.next"
+		if [ -e "$WT/$p" ] || [ -L "$WT/$p" ]; then printf '%s\n' "$p"; fi
+	done | LC_ALL=C sort -u >"$MANIFEST.next" || return 1
 	{
 		echo '/.git'
 		echo '/.harness'
-		git -C "$WT" ls-files -z -o -i --exclude-standard --directory 2>/dev/null |
-			while IFS= read -r -d '' p; do
-				keep=1
-				for also in $SYNC_ALSO; do
-					[ "$(plain_path "$p")" = "$(plain_path "$also")" ] && keep=0
-				done
-				[ $keep = 1 ] && printf '/%s\n' "$p"
+		while IFS= read -r -d '' p; do
+			q=${p#./}
+			q=${q%/}
+			keep=1
+			for also in ${ALSO[@]+"${ALSO[@]}"}; do
+				[ "$q" = "$also" ] && keep=0
 			done
-	} >"$EXCLUDES.tmp" && mv -f "$EXCLUDES.tmp" "$EXCLUDES"
+			if [ $keep = 1 ]; then printf '/%s\n' "$p"; fi
+		done <"$ignored"
+	} >"$EXCLUDES.tmp" || return 1
+	mv -f "$EXCLUDES.tmp" "$EXCLUDES" || return 1
+	# Ignored files and folders (SYNC_ALSO aside) are left out of the change
+	# check too, so a log written every second starts no sync.
+	PRUNE=()
 	while IFS= read -r p; do
-		case "$p" in */) PRUNE+=(-o -path "$WT${p%/}") ;; esac
+		PRUNE+=(-o -path "$WT${p%/}")
 	done <"$EXCLUDES"
 }
 # Whether a file changed since the last sync started. Directory times catch
@@ -754,8 +790,11 @@ sync_loop() {
 		if [ $pending = 1 ] && "${SSH[@]}" -O check "$HOST_ALIAS" >/dev/null 2>&1; then
 			started=$(now)
 			touch "$STAMP.next"
-			make_excludes
-			rsync_now >/dev/null 2>"$CTL_DIR/sync.err" &
+			if make_excludes; then
+				rsync_now >/dev/null 2>"$CTL_DIR/sync.err" &
+			else
+				false &
+			fi
 			rpid=$!
 			while kill -0 "$rpid" 2>/dev/null; do
 				if [ $stale = 0 ] && [ $(($(now) - since)) -gt "$STALE_AFTER" ]; then
@@ -821,8 +860,7 @@ say "sending the worktree"
 synced=0
 for _ in 1 2 3; do
 	touch "$STAMP.next"
-	make_excludes
-	if rsync_now 2>"$CTL_DIR/sync.err"; then
+	if make_excludes && rsync_now 2>"$CTL_DIR/sync.err"; then
 		mv -f "$STAMP.next" "$STAMP"
 		synced=1
 		break

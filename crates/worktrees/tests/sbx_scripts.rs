@@ -439,6 +439,15 @@ fn start_without_app_port_fails_before_creating_anything() {
 }
 
 #[test]
+fn start_with_an_sbx_cloud_other_than_0_or_1_fails_before_creating_anything() {
+    let env = env(&[("SBX_CLOUD", "yes")]);
+    let (code, _) = env.run(&env.start, &[]);
+    assert_eq!(code, 1);
+    assert_eq!(env.report(), "note=SBX_CLOUD must be 1 (cloud) or 0 (a local VM)\n");
+    assert!(!env.created());
+}
+
+#[test]
 fn start_without_run_cmd_or_compose_file_fails_before_creating_anything() {
     let env = env(&[("RUN_CMD", "''")]);
     let (code, _) = env.run(&env.start, &[]);
@@ -664,6 +673,34 @@ fn edits_and_deletions_reach_the_sandbox_and_ignored_files_stay() {
     assert!(!env.report().contains("stale=1"), "{}", env.report());
 }
 
+// The SYNC_ALSO path is the last ignored entry git lists: the exclude list
+// must still be written, and the other ignored files still left out.
+#[test]
+fn a_sync_also_path_listed_last_among_ignored_files_still_syncs() {
+    if real_rsync().is_none() {
+        eprintln!("no rsync here; skipped");
+        return;
+    }
+    let env = env(&[("SYNC_ALSO", "'zz.env'")]);
+    fs::write(env.wt.join(".gitignore"), "ignored.txt\nnode_modules/\nzz.env\n").unwrap();
+    fs::write(env.wt.join("zz.env"), "LOCAL=1\n").unwrap();
+    let mut child = env.spawn_start(&[]);
+    running(&env, &mut child);
+    let ws = |p: &str| env.remote(&format!("workspace/{p}"));
+    let first = ws("app.txt").is_file()
+        && ws("zz.env").is_file()
+        && !ws("ignored.txt").exists()
+        && !ws("node_modules").exists();
+    std::thread::sleep(Duration::from_millis(1100));
+    fs::write(env.wt.join("ignored.txt"), "changed, still local\n").unwrap();
+    fs::write(env.wt.join("zz.env"), "LOCAL=2\n").unwrap();
+    let synced = wait_for(10, || fs::read_to_string(ws("zz.env")).ok().as_deref() == Some("LOCAL=2\n"));
+    end(&env, &mut child);
+    assert!(first, "{}", env.output());
+    assert!(synced, "{}", env.output());
+    assert!(!ws("ignored.txt").exists(), "an ignored file stays on the Mac");
+}
+
 #[test]
 fn a_change_that_cannot_be_sent_shows_stale_until_it_is() {
     let env = env(&[]);
@@ -777,6 +814,26 @@ fn an_expired_sandbox_takes_its_secrets_out_of_the_store() {
     let calls = env.stub_file("calls");
     assert!(calls.contains("secret rm --sandbox oo-t-web oo-t-web-cf-api-token -f"), "{calls}");
     assert!(!env.state.join("sbx-secrets").exists());
+}
+
+#[test]
+fn a_secret_that_cannot_be_removed_on_expiry_stays_on_record_and_start_says_so() {
+    let env = env(&[("SBX_SECRETS", "'CF_API_TOKEN=api.cloudflare.com'")]);
+    let mut child = env.spawn_start(&[("CF_API_TOKEN", VALUE)]);
+    running(&env, &mut child);
+    env.set("secret-rm.fail", "");
+    env.set("state", "gone");
+    assert_eq!(wait_exit(&mut child, 15), Some(0), "{}", env.output());
+    assert!(env.report().ends_with("gone=1\n"), "{}", env.report());
+    let calls = env.stub_file("calls");
+    assert_eq!(calls.lines().filter(|l| l.contains("secret rm ")).count(), 3, "{calls}");
+    assert!(
+        env.output().contains("could not remove secret oo-t-web-cf-api-token (api.cloudflare.com)"),
+        "{}",
+        env.output()
+    );
+    let rec = fs::read_to_string(env.state.join("sbx-secrets")).unwrap();
+    assert!(rec.starts_with("oo-t-web-cf-api-token api.cloudflare.com sbx-oo-"), "{rec}");
 }
 
 #[test]
