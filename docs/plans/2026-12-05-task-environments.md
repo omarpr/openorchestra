@@ -541,9 +541,14 @@ Each one is its own design, plan and PR.
    - **Retry and watch.** Reconnect SSH with backoff, because the gateway
      dropped connections during the spike. An open forward does not notice
      that the sandbox has stopped or gone, so the script polls
-     `sbx --cloud ttl --json <id>`. `not
-     found` means the sandbox is gone: report `gone=1` and exit, which shows
-     Ended. Report `expires=` from `expires_at`.
+     `sbx --cloud ttl --json <id>`. `not found` means the sandbox is
+     gone: report `gone=1` and exit, which shows Ended. `"stopped":true`
+     means something else stopped it (in the spike, a `delete` TTL
+     deleted and did not stop).
+     The sandbox still exists, so do not report `gone=1`, and do not
+     reconnect, because a new connection wakes it. Report a `note=`, end
+     the SSH master and exit non-zero, so the environment shows Left
+     running with its ID and Stop deletes it. Report `expires=` from `expires_at`.
    - **Stop** runs `sbx --no-input --cloud rm --force <id>`, retrying for a
      minute or two, and treats `not found` as success too. A 0 exit from
      `rm` is not enough: it can exit 0 while the deletion is still going
