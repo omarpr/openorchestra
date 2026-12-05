@@ -89,6 +89,11 @@ pub(crate) struct FactoryState {
     /// rather than bring the card back until the next read. Cleared once a
     /// read lands with none left in flight.
     pub(crate) skills_approved: std::collections::HashSet<(String, String, String)>,
+    /// When the last read of the runs another instance drives started
+    /// ([`HarnessWorkspace::factory_refresh_unheld`]).
+    unheld_read_at: Option<Instant>,
+    /// That read has not landed yet.
+    unheld_reading: bool,
 }
 
 /// The app jobs in flight on each task's worktree, by task id: counted, as
@@ -275,6 +280,8 @@ impl FactoryState {
             awake: false,
             skill_asks: HashMap::new(),
             skills_approved: Default::default(),
+            unheld_read_at: None,
+            unheld_reading: false,
         };
         (state, warnings)
     }
@@ -446,9 +453,10 @@ fn adopt_run(
     (live, interrupted)
 }
 
-/// A new item run of the idea `parent` drives, leased here by `lease`: it
-/// shares the idea's task, worktree and workflow.
-fn item_live(parent: &LiveRun, run: Run, lease: std::fs::File) -> LiveRun {
+/// A new item run of the idea `parent`, leased here by `lease` (`None`: it
+/// is another instance's, read from disk): it shares the idea's task,
+/// worktree and workflow.
+fn item_live(parent: &LiveRun, run: Run, lease: Option<std::fs::File>) -> LiveRun {
     LiveRun {
         run,
         blueprint: parent.blueprint.clone(),
@@ -461,7 +469,7 @@ fn item_live(parent: &LiveRun, run: Run, lease: std::fs::File) -> LiveRun {
         launched_at: None,
         seen_record: false,
         reloaded: false,
-        lease: Some(lease),
+        lease,
         typing_answer: None,
         ended_at: None,
         ci_watch: None,
@@ -472,6 +480,277 @@ fn item_live(parent: &LiveRun, run: Run, lease: std::fs::File) -> LiveRun {
         resend: None,
         skills: None,
     }
+}
+
+/// How often the runs this instance shows but another instance drives are
+/// read again from disk, as often as an open board is.
+const UNHELD_REFRESH: Duration = Duration::from_secs(5);
+
+/// Whether a read of the unheld runs may start: none is in flight
+/// (`reading`), and the last one started at least [`UNHELD_REFRESH`] ago.
+fn unheld_refresh_due(reading: bool, last: Option<Instant>, now: Instant) -> bool {
+    !reading && last.is_none_or(|at| now.saturating_duration_since(at) >= UNHELD_REFRESH)
+}
+
+/// What a background read of the runs another instance drives needs: each
+/// runs folder holding one, with the ids of those runs.
+#[derive(Debug, Default)]
+struct UnheldRequest {
+    dirs: BTreeMap<PathBuf, Vec<String>>,
+}
+
+/// The [`UnheldRequest`] for `runs`: every one this instance does not hold,
+/// by its runs folder under `tasks_root`. `None` when it holds them all, so
+/// no read starts.
+fn unheld_request(runs: &HashMap<String, LiveRun>, tasks_root: &Path) -> Option<UnheldRequest> {
+    let mut req = UnheldRequest::default();
+    for live in runs.values().filter(|l| !l.held()) {
+        req.dirs
+            .entry(::factory::runs_dir(tasks_root, &live.task_slug))
+            .or_default()
+            .push(live.run.id.clone());
+    }
+    (!req.dirs.is_empty()).then_some(req)
+}
+
+/// The runs another instance drives, as read from disk.
+#[derive(Debug, Default)]
+struct UnheldRead {
+    /// Every run of each runs folder asked about.
+    dirs: BTreeMap<PathBuf, Vec<Run>>,
+    /// The runs asked about whose `run.json` is gone.
+    gone: std::collections::HashSet<String>,
+    /// The runs asked about whose lease no one holds: their holder quit.
+    free: std::collections::HashSet<String>,
+}
+
+/// Read the runs of `req` from disk, and probe their leases. Runs on a
+/// background thread.
+fn read_unheld(req: UnheldRequest) -> UnheldRead {
+    let mut read = UnheldRead::default();
+    for (dir, ids) in req.dirs {
+        let on_disk = ::factory::load_runs(&dir);
+        for id in ids {
+            // Only a missing file drops a run: `load_runs` also leaves out a
+            // run it could not read this time.
+            if !dir.join(&id).join("run.json").exists() {
+                read.gone.insert(id);
+                continue;
+            }
+            let _gate = super::factory_load::lease_gate();
+            match ::factory::run_locked_elsewhere(&dir, &id) {
+                Ok(false) => {
+                    read.free.insert(id);
+                }
+                Ok(true) => {}
+                Err(e) => log::warn!("could not probe the lease on factory run {id}: {e}"),
+            }
+        }
+        read.dirs.insert(dir, on_disk);
+    }
+    read
+}
+
+/// What landing an [`UnheldRead`] changed.
+#[derive(Debug, Default, PartialEq, Eq)]
+struct UnheldApplied {
+    /// A run was replaced, added or dropped: the UI repaints.
+    changed: bool,
+    /// The worktrees of the runs that changed, whose agent status is
+    /// counted again (a finished run's tabs no longer count).
+    cwds: Vec<PathBuf>,
+    /// Loaded runs this instance still does not hold whose lease is free,
+    /// to take over.
+    free: Vec<String>,
+}
+
+/// Land `read` on `runs`, never saving one: each run this instance does not
+/// hold becomes its copy on disk, a run whose `run.json` is gone is
+/// dropped, and the runs the holder added to a loaded chain (an idea's new
+/// items) are added, not held. A run this instance took the lease of while
+/// the read was out is left alone.
+fn apply_unheld_read(
+    runs: &mut HashMap<String, LiveRun>,
+    tasks_root: &Path,
+    read: UnheldRead,
+) -> UnheldApplied {
+    let mut out = UnheldApplied::default();
+    let touched = |out: &mut UnheldApplied, cwd: &Path| {
+        out.changed = true;
+        if !out.cwds.iter().any(|c| c == cwd) {
+            out.cwds.push(cwd.to_path_buf());
+        }
+    };
+    for (dir, on_disk) in &read.dirs {
+        let in_dir = |l: &LiveRun| !l.held() && ::factory::runs_dir(tasks_root, &l.task_slug) == *dir;
+        let ids: Vec<String> = runs.values().filter(|l| in_dir(l)).map(|l| l.run.id.clone()).collect();
+        for id in ids {
+            if read.gone.contains(&id) {
+                if let Some(live) = runs.remove(&id) {
+                    touched(&mut out, &live.cwd);
+                }
+                continue;
+            }
+            let Some(disk) = on_disk.iter().find(|r| r.id == id) else {
+                continue;
+            };
+            let live = runs.get_mut(&id).expect("listed above");
+            if live.run == *disk {
+                continue;
+            }
+            live.run = disk.clone();
+            // As the holder's save does: the tabs of a run that just ended
+            // stay muted a while.
+            live.ended_at = match (live.run.is_active(), live.ended_at) {
+                (true, _) => None,
+                (false, at) => at.or_else(|| Some(Instant::now())),
+            };
+            let cwd = live.cwd.clone();
+            touched(&mut out, &cwd);
+        }
+        // The holder split an idea or started its next item: the new runs
+        // of a chain shown here, with the same filters a load uses.
+        let added: Vec<Run> = on_disk
+            .iter()
+            .filter(|r| !runs.contains_key(&r.id) && chain_member_kept(r, on_disk))
+            .filter(|r| {
+                runs.values()
+                    .any(|l| in_dir(l) && chain_root(&l.run) == chain_root(r))
+            })
+            .cloned()
+            .collect();
+        for run in added {
+            let root = chain_root(&run).to_string();
+            let Some(parent) = runs
+                .values()
+                .filter(|l| in_dir(l) && chain_root(&l.run) == root)
+                .min_by_key(|l| l.run.parent.is_some())
+            else {
+                continue;
+            };
+            let live = item_live(parent, run, None);
+            let cwd = live.cwd.clone();
+            runs.insert(live.run.id.clone(), live);
+            touched(&mut out, &cwd);
+        }
+    }
+    out.free = read
+        .free
+        .into_iter()
+        .filter(|id| runs.get(id).is_some_and(|l| !l.held()))
+        .collect();
+    out.free.sort();
+    out
+}
+
+/// Whether a run of `task` may be taken over: the task is known, not
+/// archived, and has one repo, as for the runs a restart loads
+/// ([`resumable_runs`]).
+fn takes_over(task: Option<&worktrees::Task>) -> bool {
+    task.is_some_and(|t| !t.archived && t.members.len() == 1)
+}
+
+/// Adopt the runs of one chain read from `runs_dir` into `runs`, as a load
+/// does: `first` with the lease the caller took, each of `rest` with its
+/// own lease if it is free. The runs parked as interrupted, for the caller
+/// to tell the user about if it should.
+#[allow(clippy::too_many_arguments)]
+fn adopt_chain(
+    runs: &mut HashMap<String, LiveRun>,
+    workflows: &[Blueprint],
+    runs_dir: &Path,
+    task_slug: &str,
+    cwd: &Path,
+    worktree_id: &str,
+    first: (Run, std::fs::File),
+    rest: Vec<Run>,
+    now: &str,
+) -> Vec<String> {
+    let leased = rest.into_iter().map(|r| {
+        let lease = lease_run(runs_dir, &r.id).unwrap_or_else(|e| {
+            log::warn!("could not take the lease on factory run {}: {e}", r.id);
+            None
+        });
+        (r, lease)
+    });
+    let mut parked = Vec::new();
+    for (run, lease) in std::iter::once((first.0, Some(first.1))).chain(leased) {
+        let current = workflow_named(workflows, &run.blueprint).clone();
+        let (live, was_parked) = adopt_run(
+            runs_dir,
+            task_slug.to_string(),
+            run,
+            cwd.to_path_buf(),
+            worktree_id,
+            lease,
+            &current,
+            now,
+        );
+        if was_parked {
+            parked.push(live.run.id.clone());
+        }
+        runs.insert(live.run.id.clone(), live);
+    }
+    parked
+}
+
+/// Take over `run_id`, loaded here but driven by another instance that has
+/// let go of its lease (it quit), with the rest of its chain: each is read
+/// from disk again and adopted with its lease, exactly as a load at startup
+/// would, so a stage still running gets [`RELOAD_GRACE`] and a written
+/// result is read on the next tick. Runs of the chain this instance holds
+/// already are kept as they are. `None` when its lease could not be taken
+/// (another instance was first) or the run is no longer on disk; the
+/// loaded copy is then left alone. `Some`: the runs parked as interrupted.
+#[allow(clippy::too_many_arguments)]
+fn take_over_chain(
+    runs: &mut HashMap<String, LiveRun>,
+    workflows: &[Blueprint],
+    runs_dir: &Path,
+    task_slug: &str,
+    cwd: &Path,
+    worktree_id: &str,
+    run_id: &str,
+    now: &str,
+) -> Option<Vec<String>> {
+    let lease = match lease_run(runs_dir, run_id) {
+        Ok(Some(lease)) => lease,
+        Ok(None) => return None,
+        Err(e) => {
+            log::warn!("could not take the lease on factory run {run_id}: {e}");
+            return None;
+        }
+    };
+    // Read again now that this instance holds it: the holder may have
+    // saved after the background read.
+    let on_disk = ::factory::load_runs(runs_dir);
+    let run = on_disk
+        .iter()
+        .find(|r| r.id == run_id)
+        .filter(|r| chain_member_kept(r, &on_disk))
+        .cloned()?;
+    let root = chain_root(&run).to_string();
+    let rest: Vec<Run> = on_disk
+        .iter()
+        .filter(|r| r.id != run_id && chain_root(r) == root)
+        .filter(|r| !runs.get(&r.id).is_some_and(LiveRun::held))
+        .filter(|r| chain_member_kept(r, &on_disk))
+        .cloned()
+        .collect();
+    for id in std::iter::once(run_id).chain(rest.iter().map(|r| r.id.as_str())) {
+        runs.remove(id);
+    }
+    Some(adopt_chain(
+        runs,
+        workflows,
+        runs_dir,
+        task_slug,
+        cwd,
+        worktree_id,
+        (run, lease),
+        rest,
+        now,
+    ))
 }
 
 /// `<data_dir>/factory/repos`: where openOrchestra keeps each repo's
@@ -2438,6 +2717,17 @@ pub(crate) enum FactoryBarAction {
     /// open the Factory view on the run's stage record, where they are
     /// answered or the plan is split or built as one.
     Review,
+}
+
+/// The id of the newest of `runs` of `task_id`; for a split idea, the item
+/// it is on ([`chain_current`]).
+fn newest_run_id<'a>(runs: impl IntoIterator<Item = &'a Run>, task_id: &str) -> Option<String> {
+    let runs: Vec<&Run> = runs.into_iter().filter(|r| r.task_id == task_id).collect();
+    let newest = runs
+        .iter()
+        .copied()
+        .max_by(|a, b| a.created_at.cmp(&b.created_at).then(a.id.cmp(&b.id)))?;
+    Some(chain_current(&runs, newest).id.clone())
 }
 
 /// Whether `run` is running a stage, as the Factory view says: `Running`
@@ -5977,18 +6267,7 @@ impl HarnessWorkspace {
     /// The id of the newest run of `task_id` this session knows about.
     /// For a split idea, the item it is on ([`chain_current`]).
     pub(crate) fn factory_newest_run_id(&self, task_id: &str) -> Option<String> {
-        let runs: Vec<&Run> = self
-            .factory
-            .runs
-            .values()
-            .map(|l| &l.run)
-            .filter(|r| r.task_id == task_id)
-            .collect();
-        let newest = runs
-            .iter()
-            .copied()
-            .max_by(|a, b| a.created_at.cmp(&b.created_at).then(a.id.cmp(&b.id)))?;
-        Some(chain_current(&runs, newest).id.clone())
+        newest_run_id(self.factory.runs.values().map(|l| &l.run), task_id)
     }
 
     /// Make run `run_id` of `task_id` live in this session: already loaded,
@@ -6048,27 +6327,114 @@ impl HarnessWorkspace {
             .filter(|r| chain_member_kept(r, &on_disk))
             .cloned()
             .collect();
-        for (run, lease) in std::iter::once((run, Some(lease))).chain(rest.into_iter().map(|r| {
-            let lease = lease_run(&runs_dir, &r.id).unwrap_or_else(|e| {
-                log::warn!("could not take the lease on factory run {}: {e}", r.id);
-                None
-            });
-            (r, lease)
-        })) {
-            let current = workflow_named(&self.factory.workflows, &run.blueprint).clone();
-            let (live, _) = adopt_run(
-                &runs_dir,
-                task.slug.clone(),
-                run,
-                member.path.clone(),
-                &member.worktree_id,
-                lease,
-                &current,
-                &now,
-            );
-            self.factory.runs.insert(live.run.id.clone(), live);
-        }
+        adopt_chain(
+            &mut self.factory.runs,
+            &self.factory.workflows,
+            &runs_dir,
+            &task.slug,
+            &member.path,
+            &member.worktree_id,
+            (run, lease),
+            rest,
+            &now,
+        );
         true
+    }
+
+    /// Read the runs this instance shows but another instance drives again
+    /// from disk, off the UI thread, at most every [`UNHELD_REFRESH`] and
+    /// one read at a time, so the sidebar row, its progress and the run bar
+    /// follow the holder whether or not the Factory view is open. Nothing
+    /// starts while this instance holds every run it has loaded.
+    fn factory_refresh_unheld(&mut self, cx: &mut Context<Self>) {
+        let now = Instant::now();
+        if !unheld_refresh_due(self.factory.unheld_reading, self.factory.unheld_read_at, now) {
+            return;
+        }
+        let Some(req) = unheld_request(&self.factory.runs, &self.data_dir.join("tasks")) else {
+            return;
+        };
+        self.factory.unheld_reading = true;
+        self.factory.unheld_read_at = Some(now);
+        cx.spawn(async move |view, cx| {
+            let read = cx.background_spawn(async move { read_unheld(req) }).await;
+            let _ = view.update(cx, |ws, cx| ws.factory_unheld_read(read, cx));
+        })
+        .detach();
+    }
+
+    /// A read of the runs another instance drives landed: each shows its
+    /// copy on disk, and one whose holder let go is taken over. This
+    /// instance alerts, notes and saves nothing for what it only read.
+    fn factory_unheld_read(&mut self, read: UnheldRead, cx: &mut Context<Self>) {
+        self.factory.unheld_reading = false;
+        let tasks_root = self.data_dir.join("tasks");
+        let applied = apply_unheld_read(&mut self.factory.runs, &tasks_root, read);
+        for cwd in &applied.cwds {
+            self.refresh_agent_status(cwd);
+        }
+        for run_id in &applied.free {
+            self.factory_take_over(run_id, cx);
+        }
+        if applied.changed {
+            cx.notify();
+        }
+    }
+
+    /// Drive run `run_id`, which this instance shows while another instance
+    /// held it, now that its lease is free ([`take_over_chain`]): as a
+    /// restart would have, with each run parked as interrupted announced.
+    /// Not for a run whose task is archived or gone here, which a restart
+    /// would not load either.
+    fn factory_take_over(&mut self, run_id: &str, cx: &mut Context<Self>) {
+        let Some(task_id) = self
+            .factory
+            .runs
+            .get(run_id)
+            .filter(|l| !l.held())
+            .map(|l| l.run.task_id.clone())
+        else {
+            return;
+        };
+        let Some(task) = self
+            .task_store
+            .get(&task_id)
+            .filter(|t| takes_over(Some(t)))
+            .cloned()
+        else {
+            return;
+        };
+        // The holder may have archived or removed the task before it quit,
+        // and this window's task list is older than its: tasks.json says.
+        match worktrees::TaskStore::load(self.data_dir.join("tasks.json")) {
+            Ok(store) if takes_over(store.get(&task_id)) => {}
+            Ok(_) => return,
+            Err(e) => {
+                log::warn!("factory run {run_id}: tasks could not be read ({e}); not taken over");
+                return;
+            }
+        }
+        let member = &task.members[0];
+        let runs_dir = ::factory::runs_dir(&self.data_dir.join("tasks"), &task.slug);
+        let Some(parked) = take_over_chain(
+            &mut self.factory.runs,
+            &self.factory.workflows,
+            &runs_dir,
+            &task.slug,
+            &member.path,
+            &member.worktree_id,
+            run_id,
+            &super::now_stamp(),
+        ) else {
+            return;
+        };
+        log::info!("factory run {run_id}: its holder let go of it, so this instance drives it now");
+        for id in parked {
+            self.factory_parked(&id, cx);
+        }
+        self.refresh_agent_status(&member.path);
+        self.reload_factory_board(cx);
+        cx.notify();
     }
 
     /// Whether an action may move run `run_id` on: it is live in this
@@ -6934,7 +7300,7 @@ impl HarnessWorkspace {
         let lives: Vec<LiveRun> = items
             .into_iter()
             .zip(leases)
-            .map(|(item, lease)| item_live(parent, item, lease))
+            .map(|(item, lease)| item_live(parent, item, Some(lease)))
             .collect();
         for live in lives {
             self.factory.runs.insert(live.run.id.clone(), live);
@@ -9091,6 +9457,9 @@ impl HarnessWorkspace {
         if self.factory.runs.is_empty() {
             return;
         }
+        // Runs another instance drives: read again, or taken over once
+        // their holder lets go.
+        self.factory_refresh_unheld(cx);
         // A CI watch with no watcher (the run was reloaded while watching):
         // start one. It pushes again, a no-op when the remote is current,
         // and its push time is now, so the no-checks and timeout clocks
@@ -17820,6 +18189,213 @@ esac"#;
         let mut idea = planned_idea(&bp, n);
         let items = split_idea(&mut idea, &bp, "2", "feat/big", "origin/main").unwrap();
         (idea, items)
+    }
+
+    /// What the holder of a run does on disk while another instance shows
+    /// it: its run moves on to `stage`.
+    fn holder_moves_on(run: &mut Run, stage: &str) {
+        let mut next = run.current().unwrap().clone();
+        next.stage = stage.into();
+        next.tab_id = Some(9);
+        run.attempts.push(next);
+        run.state = RunState::Running { stage: stage.into() };
+    }
+
+    /// Read the runs `state` does not hold from disk and land the read.
+    fn refresh(state: &mut FactoryState, tasks_root: &Path) -> UnheldApplied {
+        let read = unheld_request(&state.runs, tasks_root).map(read_unheld).unwrap_or_default();
+        apply_unheld_read(&mut state.runs, tasks_root, read)
+    }
+
+    /// The modified time of every `run.json` under `dir`: what saving one
+    /// would change.
+    fn run_files(dir: &Path) -> Vec<(PathBuf, std::time::SystemTime)> {
+        let mut out: Vec<_> = std::fs::read_dir(dir)
+            .unwrap()
+            .flatten()
+            .map(|e| e.path().join("run.json"))
+            .filter_map(|p| Some((p.clone(), std::fs::metadata(&p).ok()?.modified().ok()?)))
+            .collect();
+        out.sort();
+        out
+    }
+
+    #[test]
+    fn a_run_another_instance_drives_follows_its_saves() {
+        let data = tempfile::tempdir().unwrap();
+        let tasks_root = data.path().join("tasks");
+        let runs_dir = ::factory::runs_dir(&tasks_root, "t1");
+        let bp = Blueprint::builtin();
+        let mut run = m1_run();
+        run.current_mut().unwrap().tab_id = Some(3);
+        ::factory::save_run(&runs_dir, &run).unwrap();
+        ::factory::save_blueprint_snapshot(&runs_dir, &run.id, &bp).unwrap();
+        // The other instance holds it.
+        let _theirs = ::factory::lease_run(&runs_dir, &run.id).unwrap().unwrap();
+        let (mut state, _) = FactoryState::load(data.path(), &[task("t1", 1, false)]);
+        assert!(!state.runs["run-1"].held());
+        let progress = |state: &FactoryState| {
+            let live = &state.runs["run-1"];
+            factory_board::chip_progress(&factory_board::chip_marks(&live.blueprint, &live.run)).unwrap()
+        };
+        let before = progress(&state);
+        // Nothing changed on disk: nothing to land.
+        assert_eq!(refresh(&mut state, &tasks_root), UnheldApplied::default());
+        // The holder moves the run on to the next stage and saves it.
+        let next = factory_board::chip_marks(&bp, &run)[1].0.clone();
+        holder_moves_on(&mut run, &next);
+        ::factory::save_run(&runs_dir, &run).unwrap();
+        let saved = run_files(&runs_dir);
+        let applied = refresh(&mut state, &tasks_root);
+        assert!(applied.changed);
+        assert!(applied.free.is_empty());
+        let live = &state.runs["run-1"];
+        assert_eq!(live.run, run);
+        assert!(!live.held());
+        assert!(shows_running(&live.run));
+        let after = progress(&state);
+        assert_eq!(after.at, before.at + 1);
+        assert_eq!(after.current.as_ref().map(|(s, _)| s.as_str()), Some(next.as_str()));
+        assert_eq!(
+            factory_bar_text(Some(&live.blueprint), &live.run, live.held()).map(|(t, _)| t),
+            Some(format!("Factory: {next} running (another openOrchestra instance is running it)"))
+        );
+        // Only read: no run was saved here.
+        assert_eq!(run_files(&runs_dir), saved);
+    }
+
+    #[test]
+    fn a_new_item_of_a_chain_another_instance_drives_is_shown() {
+        let data = tempfile::tempdir().unwrap();
+        let tasks_root = data.path().join("tasks");
+        let runs_dir = ::factory::runs_dir(&tasks_root, "t1");
+        let (mut idea, mut items) = split_chain(2);
+        idea.task_id = "t1".into();
+        for item in &mut items {
+            item.task_id = "t1".into();
+        }
+        ::factory::save_run(&runs_dir, &idea).unwrap();
+        ::factory::save_run(&runs_dir, &items[0]).unwrap();
+        let _leases: Vec<_> = [&idea, &items[0]]
+            .iter()
+            .map(|r| ::factory::lease_run(&runs_dir, &r.id).unwrap().unwrap())
+            .collect();
+        let (mut state, _) = FactoryState::load(data.path(), &[task("t1", 1, false)]);
+        assert_eq!(state.runs.len(), 2);
+        // The holder saves item 2; this instance had never seen it.
+        ::factory::save_run(&runs_dir, &items[1]).unwrap();
+        let _lease = ::factory::lease_run(&runs_dir, &items[1].id).unwrap().unwrap();
+        assert!(refresh(&mut state, &tasks_root).changed);
+        let added = &state.runs[&items[1].id];
+        assert!(!added.held());
+        assert_eq!(added.task_slug, "t1");
+        assert_eq!(added.member_key, state.runs[&idea.id].member_key);
+        // Once the holder starts item 2, the row is on it.
+        let mut second = items[1].clone();
+        let mut first = items[0].clone();
+        first.state = RunState::Completed;
+        second.state = RunState::Running { stage: "implement".into() };
+        ::factory::save_run(&runs_dir, &first).unwrap();
+        ::factory::save_run(&runs_dir, &second).unwrap();
+        refresh(&mut state, &tasks_root);
+        assert_eq!(
+            newest_run_id(state.runs.values().map(|l| &l.run), "t1"),
+            Some(items[1].id.clone())
+        );
+    }
+
+    #[test]
+    fn a_run_whose_file_is_gone_is_dropped() {
+        let data = tempfile::tempdir().unwrap();
+        let tasks_root = data.path().join("tasks");
+        let runs_dir = ::factory::runs_dir(&tasks_root, "t1");
+        let run = m1_run();
+        ::factory::save_run(&runs_dir, &run).unwrap();
+        let _theirs = ::factory::lease_run(&runs_dir, &run.id).unwrap().unwrap();
+        let (mut state, _) = FactoryState::load(data.path(), &[task("t1", 1, false)]);
+        assert!(state.runs.contains_key("run-1"));
+        std::fs::remove_file(runs_dir.join("run-1").join("run.json")).unwrap();
+        assert!(refresh(&mut state, &tasks_root).changed);
+        assert!(state.runs.is_empty());
+    }
+
+    #[test]
+    fn a_run_whose_holder_quit_is_taken_over_and_its_result_read() {
+        let data = tempfile::tempdir().unwrap();
+        let tasks_root = data.path().join("tasks");
+        let runs_dir = ::factory::runs_dir(&tasks_root, "t1");
+        let wt = tempfile::tempdir().unwrap();
+        let bp = Blueprint::builtin();
+        let mut run = m1_run();
+        run.current_mut().unwrap().tab_id = Some(3);
+        ::factory::save_run(&runs_dir, &run).unwrap();
+        ::factory::save_blueprint_snapshot(&runs_dir, &run.id, &bp).unwrap();
+        let mut t = task("t1", 1, false);
+        t.members[0].path = wt.path().to_path_buf();
+        let theirs = ::factory::lease_run(&runs_dir, &run.id).unwrap().unwrap();
+        let (mut state, _) = FactoryState::load(data.path(), std::slice::from_ref(&t));
+        // Held elsewhere: not free, and not taken.
+        assert!(refresh(&mut state, &tasks_root).free.is_empty());
+        let saved = run_files(&runs_dir);
+        assert_eq!(
+            take_over_chain(&mut state.runs, &state.workflows, &runs_dir, "t1", wt.path(), "", "run-1", "5"),
+            None
+        );
+        assert!(!state.runs["run-1"].held());
+        assert_eq!(run_files(&runs_dir), saved);
+        // The stage's agent wrote its result, then the holder quit.
+        let (_, result) = attempt_paths(&state.runs["run-1"]).unwrap();
+        std::fs::create_dir_all(result.parent().unwrap()).unwrap();
+        std::fs::write(&result, r#"{"status": "done", "outputs": {}}"#).unwrap();
+        drop(theirs);
+        // A process another test forks meanwhile shares the lock until it
+        // execs: the next read finds it free, as the app's would 5 s on.
+        let free = (0..100).find_map(|_| {
+            let free = refresh(&mut state, &tasks_root).free;
+            if free.is_empty() {
+                std::thread::sleep(Duration::from_millis(20));
+                return None;
+            }
+            Some(free)
+        });
+        assert_eq!(free, Some(vec!["run-1".to_string()]));
+        let parked = take_over_chain(&mut state.runs, &state.workflows, &runs_dir, "t1", wt.path(), "", "run-1", "5");
+        assert_eq!(parked, Some(Vec::new()));
+        let live = state.runs.get_mut("run-1").unwrap();
+        assert!(live.held());
+        // As after a restart: the tick takes it, and its written result is
+        // read (on the second poll, once it is seen still) and applied.
+        assert!(live.reloaded && ticks(live));
+        assert_eq!(live.probe.poll(&result), None);
+        assert!(matches!(live.probe.poll(&result), Some(Ok(_))));
+        // Another instance can no longer take it.
+        assert!(::factory::lease_run(&runs_dir, "run-1").unwrap().is_none());
+    }
+
+    #[test]
+    fn a_run_of_an_archived_task_is_never_taken_over() {
+        assert!(takes_over(Some(&task("t1", 1, false))));
+        assert!(!takes_over(Some(&task("t1", 1, true))));
+        assert!(!takes_over(Some(&task("t1", 2, false))));
+        assert!(!takes_over(None));
+    }
+
+    #[test]
+    fn unheld_runs_are_read_one_read_at_a_time_and_only_when_there_are_any() {
+        let t0 = Instant::now();
+        assert!(unheld_refresh_due(false, None, t0));
+        assert!(!unheld_refresh_due(true, None, t0));
+        assert!(!unheld_refresh_due(false, Some(t0), t0 + Duration::from_secs(4)));
+        assert!(unheld_refresh_due(false, Some(t0), t0 + UNHELD_REFRESH));
+        assert!(!unheld_refresh_due(true, Some(t0), t0 + UNHELD_REFRESH));
+        // Every run held here: no read at all.
+        let dir = tempfile::tempdir().unwrap();
+        let mine = leased(dir.path(), "t1", RunState::Running { stage: "triage".into() });
+        let mut runs = HashMap::from([(mine.run.id.clone(), mine)]);
+        assert!(unheld_request(&runs, dir.path()).is_none());
+        runs.get_mut("run-1").unwrap().lease = None;
+        let req = unheld_request(&runs, dir.path()).unwrap();
+        assert_eq!(req.dirs.values().flatten().collect::<Vec<_>>(), ["run-1"]);
     }
 
     #[test]
