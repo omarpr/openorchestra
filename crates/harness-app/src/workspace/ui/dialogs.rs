@@ -80,7 +80,7 @@ pub(crate) fn removal_prompt_text(removal: &Removal) -> (String, &'static str) {
 /// start and stop scripts.
 pub(crate) fn script_pair_prompt_text(repo: &str, pair: &worktrees::ScriptPair, drops_listed: bool) -> (&'static str, String) {
     let mut body = format!(
-        "This replaces {repo}'s start and stop scripts with the ready-made {} pair. The current ones are kept as start.sh.prev and stop.sh.prev and no longer run.",
+        "This replaces {repo}'s start and stop scripts with the ready-made {} pair. The current ones no longer run. Any you edited are kept as start.sh.prev and stop.sh.prev.",
         pair.label
     );
     if drops_listed {
@@ -674,7 +674,7 @@ mod tests {
         assert_eq!(title, "Replace start and stop scripts?");
         assert_eq!(
             body,
-            "This replaces web's start and stop scripts with the ready-made sbx pair. The current ones are kept as start.sh.prev and stop.sh.prev and no longer run."
+            "This replaces web's start and stop scripts with the ready-made sbx pair. The current ones no longer run. Any you edited are kept as start.sh.prev and stop.sh.prev."
         );
         let (_, body) = script_pair_prompt_text("web", &worktrees::SBX, true);
         assert!(body.ends_with(" Other scripts listed for start or stop no longer run."));

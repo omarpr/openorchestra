@@ -47,7 +47,8 @@ Pressing it:
 - **Either script edited, or a phase lists other scripts.** A confirmation
   opens. Title "Replace start and stop scripts?". Body: "This replaces
   <repo>'s start and stop scripts with the ready-made sbx pair. The current
-  ones are kept as start.sh.prev and stop.sh.prev and no longer run." When a
+  ones no longer run. Any you edited are kept as start.sh.prev and
+  stop.sh.prev." When a
   phase lists scripts other than the canonical one, the body adds "Other
   scripts listed for start or stop no longer run." Buttons **Cancel** and
   **Replace**.
@@ -325,8 +326,10 @@ ports on `127.0.0.1`, so there is no SSH, no `rsync` and no staleness.
 - **Two tasks of one project**: each environment has its own name, port,
   sandbox, control socket, state folder and sandbox-scoped secrets. Nothing
   is shared.
-- **A secret's value changes on the Mac**: the next Start or Redeploy stores
-  the new value (set-custom replaces by name).
+- **A secret's value changes on the Mac, or a name is added**: sbx applies
+  secrets when a sandbox is made, so a reused sandbox (Start with a carried
+  ID, Redeploy) keeps the old ones and start says so. Stop, then Start makes
+  a new sandbox with the new values (implementer finding 5).
 
 ## Approach
 
@@ -596,8 +599,9 @@ Assumptions (not decided by the requester):
     `.git`/`.harness` excluded, `SYNC_ALSO` for exceptions such as `.env`.
 15. **Secret details**: `NAME=host[:Header]` entries; value from the script's
     environment, else `$HARNESS_WORKTREE/.env`; always `--sandbox`, an
-    explicit `--name` and `--value-stdin`; checked before `create`; stored on
-    every start; recorded without values for stop.
+    explicit `--name` and `--value-stdin`; checked before `create`; stored right
+    before `create` only (a reused sandbox gets none, see implementer
+    finding 5); recorded without values for stop.
 16. **"First line"** means the first line after the shebang.
 17. **Timings**: poll `ttl` every 30 s while connected, reconnect backoff 2 s
     to 30 s, stale after 5 s, stop budget 100 s, watchdog every 2 s.
