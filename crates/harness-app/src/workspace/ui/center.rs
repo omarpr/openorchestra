@@ -342,9 +342,6 @@ impl HarnessWorkspace {
         )
     }
 
-    /// Chrome above the editor when editing a project hook script: pick
-    /// Setup, Teardown, Start or Stop without exposing TOML. On Start, the
-    /// project's Start with the task switch.
     /// The scripts bar's **Ready-made** chip (Start and Stop phases): a menu
     /// of start and stop script pairs to start from.
     fn render_ready_made(
@@ -419,6 +416,9 @@ impl HarnessWorkspace {
         col.into_any_element()
     }
 
+    /// Chrome above the editor when editing a project hook script: pick
+    /// Setup, Teardown, Start or Stop without exposing TOML. On Start, the
+    /// project's Start with the task switch.
     fn render_hooks_bar(&self, hx: &HarnessTheme, cx: &mut Context<Self>) -> impl IntoElement {
         let Some(edit) = self.hooks_edit.clone() else {
             return div();
