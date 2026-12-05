@@ -12,6 +12,8 @@ Unreleased is empty.
 
 ## Unreleased
 
+## 1.10.0 - 2026-12-05
+
 ### Added
 
 - Rail icons carry counts: tasks that need you or are working, and factory runs that need you.
