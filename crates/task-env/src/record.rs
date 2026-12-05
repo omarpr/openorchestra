@@ -77,6 +77,44 @@ pub struct EnvRecord {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Ending {
     pub pid: u32,
+    /// Which run of that process wrote it ([`instance`]): a mark left by an
+    /// app that died is not taken for this one's when the pid is reused.
+    /// Absent (0) in marks older builds wrote.
+    #[serde(default)]
+    pub instance: u64,
+}
+
+impl Ending {
+    /// A mark by this instance.
+    fn mine() -> Self {
+        Ending {
+            pid: std::process::id(),
+            instance: instance(),
+        }
+    }
+
+    /// Whether the instance that wrote it still runs: this one, or another
+    /// process that is alive. A mark with this process's pid from an
+    /// earlier run of it is not.
+    fn live(&self) -> bool {
+        if self.pid == std::process::id() {
+            self.instance == instance()
+        } else {
+            crate::pid_alive(self.pid)
+        }
+    }
+}
+
+/// This process's run: a number drawn once per process, never 0.
+fn instance() -> u64 {
+    static INSTANCE: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
+    *INSTANCE.get_or_init(|| {
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_nanos() as u64)
+            .unwrap_or(1);
+        (nanos ^ (u64::from(std::process::id()) << 32)).max(1)
+    })
 }
 
 #[derive(Debug, Default, Serialize, Deserialize)]
@@ -157,13 +195,13 @@ impl EnvStore {
     pub fn is_ending(&self, task_id: &str) -> bool {
         self.ending
             .get(task_id)
-            .is_some_and(|e| e.pid == std::process::id() || crate::pid_alive(e.pid))
+            .is_some_and(Ending::live)
     }
 
     /// Mark `task_id` as being archived or removed by this instance.
     /// Inside [`Self::update`] only.
     pub fn mark_ending(&mut self, task_id: &str) {
-        self.ending.insert(task_id.to_string(), Ending { pid: std::process::id() });
+        self.ending.insert(task_id.to_string(), Ending::mine());
     }
 
     /// `name`'s record, to change inside [`Self::update`].
@@ -241,7 +279,7 @@ impl EnvStore {
         fresh.set(disk);
         let out = change(&mut fresh);
         // Ending marks of instances that are gone (quit mid-archive) go.
-        fresh.ending.retain(|_, e| e.pid == std::process::id() || crate::pid_alive(e.pid));
+        fresh.ending.retain(|_, e| e.live());
         let disk = OnDisk {
             records: fresh.records.clone(),
             ports: fresh.ports.clone(),
@@ -473,10 +511,17 @@ mod tests {
         // An instance that quit mid-archive: its mark is ignored, then goes.
         store
             .update(|s| {
-                s.ending.insert("t2".into(), Ending { pid: u32::MAX - 1 });
+                s.ending.insert("t2".into(), Ending { pid: u32::MAX - 1, instance: 7 });
             })
             .unwrap();
         assert!(!store.is_ending("t2"));
+        // One that died, its pid now this process's: not taken for ours.
+        for instance in [0, instance().wrapping_add(1)] {
+            let stale = Ending { pid: std::process::id(), instance };
+            store.update(|s| s.ending.insert("t3".into(), stale)).unwrap();
+            assert!(!store.is_ending("t3"), "instance {instance}");
+            assert!(!EnvStore::load(tmp.path()).ending.contains_key("t3"), "and it goes");
+        }
         store.update(|s| s.ending.remove("t1")).unwrap();
         assert!(EnvStore::load(tmp.path()).ending.is_empty());
     }
