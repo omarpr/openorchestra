@@ -12,6 +12,10 @@ Unreleased is empty.
 
 ## Unreleased
 
+### Added
+
+- Rail icons carry counts: tasks that need you or are working, and factory runs that need you.
+
 ### Changed
 
 - The sidebar is an icon rail (Tasks, Factories, Projects, Archived) with a list panel beside it. Click an icon to show its list there; click it again, or «, to fold the panel. ⌘B still toggles it.

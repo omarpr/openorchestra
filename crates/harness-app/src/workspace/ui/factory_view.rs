@@ -2131,8 +2131,6 @@ impl HarnessWorkspace {
 
     /// The Factories need-you count and a one-line summary, from the board
     /// the view shows.
-    // Task 4 (the rail's badges) calls this again.
-    #[allow(dead_code)]
     pub(crate) fn factory_entry_summary(&self) -> (usize, String) {
         self.factory_summary
             .borrow_mut()

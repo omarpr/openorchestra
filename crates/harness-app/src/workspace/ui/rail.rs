@@ -77,6 +77,41 @@ pub(crate) fn opens_factory_page(section_after: RailSection, open_after: bool, p
     open_after && section_after == RailSection::Factories && !page_open
 }
 
+/// What a rail badge's colour says.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum BadgeTone {
+    NeedsYou,
+    Working,
+}
+
+/// The Tasks badge: tasks needing you outrank tasks working; none when both
+/// are zero.
+pub(crate) fn tasks_badge(working: usize, needs_you: usize) -> Option<(usize, BadgeTone)> {
+    if needs_you > 0 {
+        Some((needs_you, BadgeTone::NeedsYou))
+    } else if working > 0 {
+        Some((working, BadgeTone::Working))
+    } else {
+        None
+    }
+}
+
+/// A rail icon's tooltip and accessible name: its title with its counts.
+pub(crate) fn rail_tip(title: &str, working: usize, needs_you: usize) -> String {
+    let mut parts = Vec::new();
+    if needs_you > 0 {
+        parts.push(format!("{needs_you} needs you"));
+    }
+    if working > 0 {
+        parts.push(format!("{working} working"));
+    }
+    if parts.is_empty() {
+        title.to_string()
+    } else {
+        format!("{title} \u{b7} {}", parts.join(", "))
+    }
+}
+
 /// A rail button's size: the left rail's sections, or the tools rail's
 /// tools.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -170,19 +205,57 @@ impl RailSection {
 }
 
 impl HarnessWorkspace {
+    /// `(working, needs_you)` over the live tasks: each task counts once,
+    /// as needs-you if any of its members' or its coordinator's agents needs
+    /// you, else working if any is working.
+    fn task_activity(&self) -> (usize, usize) {
+        let (mut working, mut needs_you) = (0, 0);
+        for task in &self.data.tasks {
+            let mut looks: Vec<crate::conductor::Look> =
+                task.members.iter().map(|m| self.agent_look(&m.path)).collect();
+            if task.members.len() >= 2
+                && let Some(t) = self.task_store.get(&task.id)
+            {
+                let dir = worktrees::task_coordinator_dir(&self.data_dir.join("tasks"), &t.slug);
+                looks.push(self.agent_look(&dir));
+            }
+            if looks.iter().any(|l| l.needs_you()) {
+                needs_you += 1;
+            } else if looks.iter().any(|l| matches!(l, crate::conductor::Look::Working(_))) {
+                working += 1;
+            }
+        }
+        (working, needs_you)
+    }
+
     /// The left rail, always drawn: Tasks and Factories on top, Projects and
     /// Archived at the foot. An icon is selected while the list panel shows
     /// its section.
     pub(crate) fn render_left_rail(&self, hx: &HarnessTheme, cx: &mut Context<Self>) -> AnyElement {
+        let (working, task_need_you) = self.task_activity();
+        let (factory_need_you, _) = self.factory_entry_summary();
         let button = |section: RailSection| {
             let selected = self.prefs.sidebar_open && self.prefs.rail_section == section;
+            let (tip, badge) = match section {
+                RailSection::Tasks => (
+                    rail_tip(section.title(), working, task_need_you),
+                    tasks_badge(working, task_need_you).map(|(n, tone)| {
+                        (n, if tone == BadgeTone::NeedsYou { hx.amber } else { hx.accent })
+                    }),
+                ),
+                RailSection::Factories => (
+                    rail_tip(section.title(), 0, factory_need_you),
+                    (factory_need_you > 0).then_some((factory_need_you, hx.amber)),
+                ),
+                _ => (section.title().to_string(), None),
+            };
             rail_button(
                 hx,
                 section.rail_id(),
                 section.icon(),
-                section.title().into(),
+                tip.into(),
                 selected,
-                None,
+                badge,
                 RailButtonSize::Section,
             )
             .on_click(cx.listener(move |ws, _, window, cx| ws.pick_rail_section(section, window, cx)))
@@ -242,6 +315,19 @@ mod tests {
     fn clicking_another_section_shows_it_open() {
         assert_eq!(rail_click(RailSection::Tasks, false, RailSection::Factories), (RailSection::Factories, true));
         assert_eq!(rail_click(RailSection::Tasks, true, RailSection::Archived), (RailSection::Archived, true));
+    }
+    #[test]
+    fn needs_you_outranks_working_on_the_tasks_badge() {
+        assert_eq!(tasks_badge(2, 1), Some((1, BadgeTone::NeedsYou)));
+        assert_eq!(tasks_badge(2, 0), Some((2, BadgeTone::Working)));
+        assert_eq!(tasks_badge(0, 0), None);
+    }
+    #[test]
+    fn the_rail_name_says_its_counts() {
+        assert_eq!(rail_tip("Tasks", 0, 0), "Tasks");
+        assert_eq!(rail_tip("Tasks", 2, 0), "Tasks \u{b7} 2 working");
+        assert_eq!(rail_tip("Tasks", 0, 1), "Tasks \u{b7} 1 needs you");
+        assert_eq!(rail_tip("Tasks", 2, 1), "Tasks \u{b7} 1 needs you, 2 working");
     }
     #[test]
     fn clicking_the_shown_tool_folds_the_tools_panel() {
