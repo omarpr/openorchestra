@@ -1252,6 +1252,19 @@ impl HarnessWorkspace {
         }
     }
 
+    /// The ids of pane `pane_key`'s tabs (live, else saved).
+    fn env_tab_ids(&self, pane_key: &str) -> Vec<u64> {
+        match self.panes.get(pane_key) {
+            Some(pane) => pane.tabs.iter().map(|t| t.id).collect(),
+            None => self
+                .panes_state
+                .worktrees
+                .get(pane_key)
+                .map(|wp| wp.tabs.iter().map(|t| t.id).collect())
+                .unwrap_or_default(),
+        }
+    }
+
     /// Take tab `tab_id` out of pane `pane_key` (live or saved) without
     /// touching its session.
     fn env_remove_tab(&mut self, pane_key: &str, tab_id: u64, cx: &mut Context<Self>) {
@@ -1580,7 +1593,15 @@ impl HarnessWorkspace {
                 },
             };
             self.envs.launching.remove(&rec.name);
-            self.env_remove_tab(&rec.pane_key, rec.tab_id, cx);
+            // Every Start tab it may still have, a launch's it replaced but
+            // never saw end too: the pane teardown must leave their
+            // sessions to the stop.
+            let sessions = record_sessions(&rec);
+            for id in self.env_tab_ids(&rec.pane_key) {
+                if sessions.contains(&crate::tmux::session_name(&rec.pane_key, id)) {
+                    self.env_remove_tab(&rec.pane_key, id, cx);
+                }
+            }
             jobs.push(job);
         }
         Ok(jobs)
