@@ -40,6 +40,9 @@ const OUTPUT_LINES: usize = 40;
 const LAUNCH_GRACE: Duration = Duration::from_secs(15);
 /// How often the poll runs while anything is open or waiting.
 const POLL_EVERY: Duration = Duration::from_secs(2);
+/// How often it runs otherwise, for another instance's environments when
+/// no file event says so (the watcher could not start, or missed one).
+const IDLE_POLL_EVERY: Duration = Duration::from_secs(10);
 /// How long a stop waits for a Start still setting up its session.
 const GATE_WAIT: Duration = Duration::from_secs(60);
 
@@ -1692,8 +1695,8 @@ impl HarnessWorkspace {
     }
 
     /// One tick of the environments loop (every 500 ms): poll when files
-    /// changed, every [`POLL_EVERY`] while anything is open or waiting, and
-    /// once at launch.
+    /// changed, every [`POLL_EVERY`] while anything is open or waiting,
+    /// every [`IDLE_POLL_EVERY`] otherwise, and once at launch.
     pub(crate) fn env_tick(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         // Events that arrive while a poll runs wait in the watcher for the
         // next tick: draining them now would lose them.
@@ -1702,7 +1705,11 @@ impl HarnessWorkspace {
         }
         let changed = self.envs.watcher.as_ref().is_some_and(|w| w.changed());
         let due = self.envs.last_poll.is_none_or(|t| t.elapsed() >= POLL_EVERY);
-        if !(changed || (due && (self.env_poll_wanted() || self.envs.last_poll.is_none() || self.prefs.tool_tab == ToolTab::Environment))) {
+        let idle_due = self.envs.last_poll.is_none_or(|t| t.elapsed() >= IDLE_POLL_EVERY);
+        if !(changed
+            || idle_due
+            || (due && (self.env_poll_wanted() || self.prefs.tool_tab == ToolTab::Environment)))
+        {
             return;
         }
         self.envs.polling = true;
