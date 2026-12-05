@@ -3,7 +3,7 @@
 
 use super::*;
 
-mod hooks_edit;
+pub(crate) mod hooks_edit;
 mod tasks;
 mod window;
 

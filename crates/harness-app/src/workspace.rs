@@ -1325,6 +1325,13 @@ pub struct HarnessWorkspace {
     /// A removal waiting on the confirm dialog — so a stray click can't drop
     /// a whole project.
     confirm_removal: Option<Removal>,
+    /// The scripts editor's Ready-made menu is open.
+    ready_menu: bool,
+    /// Where the last press on the Ready-made chip was, so the open menu's
+    /// outside handler leaves that press to the chip.
+    ready_menu_press: Option<gpui::Point<Pixels>>,
+    /// A ready-made pair waiting on its "Replace…?" confirm.
+    ready_confirm: Option<actions::hooks_edit::ReadyConfirm>,
     /// Software factory runs and their blueprint (`factory.rs`).
     factory: factory::FactoryState,
     /// The Linear sign-in and New Task's ticket picker.

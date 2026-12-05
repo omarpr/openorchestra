@@ -567,6 +567,9 @@ impl Render for HarnessWorkspace {
         if let Some(removal) = self.confirm_removal.clone() {
             root = root.child(self.render_removal_prompt(&hx, removal, cx));
         }
+        if let Some(dialog) = self.render_ready_confirm(&hx, cx) {
+            root = root.child(dialog);
+        }
         if let Some(dialog) = self.render_merge_dialog(&hx, cx) {
             root = root.child(dialog);
         }
