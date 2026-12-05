@@ -83,10 +83,17 @@ stay on line 1), says what it sends where:
 - `start.sh` line 2: `# Sends a copy of this worktree (except git-ignored
   files) to a Docker Sandboxes sandbox and runs the project there: in Docker's
   cloud on your Docker account by default, or in a VM on this Mac with
-  SBX_CLOUD=0.` (wrapped over the following comment lines as needed; the
+  SBX_CLOUD=0. Values named in SBX_SECRETS go to Docker's secret store, not
+  into the sandbox.` (wrapped over the following comment lines as needed; the
   sentence starts on line 2).
-- `stop.sh` line 2: `# Sends only a delete request for this environment's
-  sandbox to Docker Sandboxes. Sends no code.`
+- `stop.sh` line 2: `# Sends only delete requests for this environment's
+  sandbox and its secrets to Docker Sandboxes. Sends no code.`
+
+The header comment that follows line 2 also says, in plain words: files in
+`SYNC_ALSO` leave the Mac as they are; `SBX_SECRETS` only covers outbound HTTP
+requests to the named hosts (see Secrets); global `sbx` service secrets (set
+with `sbx secret set github` and the like) already reach every sandbox; and
+`set-custom` is experimental in `sbx` (tested with v0.55.0).
 
 Then a short block of settings the user edits, all with defaults:
 
@@ -97,9 +104,50 @@ Then a short block of settings the user edits, all with defaults:
 | `APP_PORT` | empty | The port the project listens on inside the sandbox. Required: empty fails with `note=set APP_PORT in start.sh`. |
 | `SBX_CPUS` / `SBX_MEMORY` | `2` / `4g` | Sandbox size. 2 vCPU / 4 GB is the "small" shape, $0.14 an hour at list price. |
 | `SBX_TTL` | `30m` | Idle lifetime of a cloud sandbox (`--on-timeout delete`). |
-| `SYNC_ALSO` | empty | Space-separated git-ignored paths to send anyway, such as `.env`. |
+| `SYNC_ALSO` | empty | Space-separated git-ignored paths to send anyway, such as `.env`. Sent as they are. |
+| `SBX_SECRETS` | empty | Space-separated `NAME=host` or `NAME=host:Header` entries. Each stores the value of `NAME` in `sbx`'s secret store for this sandbox only; inside the sandbox `NAME` holds a placeholder that the `sbx` proxy swaps for the real value on requests to `host` (in `Header`, default `Authorization: Bearer <value>`). |
 
 The stop script has no settings: it reads what start recorded.
+
+### Secrets
+
+`SBX_SECRETS` uses `sbx secret set-custom`. The real value never enters the
+sandbox: the sandbox sees a placeholder, and the `sbx` proxy puts the real
+value into the named header of outbound requests to that exact host. Example:
+`SBX_SECRETS="CF_API_TOKEN=api.cloudflare.com"`.
+
+- **Where the value comes from, on the Mac**: the variable `NAME` in the
+  script's environment when set, else a `NAME=value` line in
+  `$HARNESS_WORKTREE/.env` (surrounding single or double quotes removed).
+- **Checked before anything is created**: every name must have a value, every
+  host must be a plain DNS name (no IP, no wildcard, no scheme or path: cloud
+  takes exact names only), and no name may be defined in a file listed in
+  `SYNC_ALSO`. Otherwise start fails with a note before `create`, so the
+  environment shows Failed with nothing to clean up:
+  `note=set CF_API_TOKEN in .env or the environment (SBX_SECRETS)`,
+  `note=SBX_SECRETS host must be a DNS name: <entry>`,
+  `note=CF_API_TOKEN is in SBX_SECRETS and in synced .env; remove one`.
+- **Stored after `create`, before the project runs**, on every start (so a
+  changed value takes effect on Redeploy):
+  `printf '%s' "$value" | sbx [--cloud] --no-input secret set-custom
+  --sandbox <id> --name <env-name>-<lowercased NAME> --host <host> --env NAME
+  [--header <Header>] --value-stdin`. Always `--sandbox`, so nothing is
+  stored account-wide. Always an explicit `--name`, so two names for one host
+  do not replace each other. Always `--value-stdin`: the value is never in
+  `argv`, the report file or the Start tab's output.
+- **Recorded** in `$HARNESS_ENV_DIR/sbx-secrets` (one `name host` per line,
+  no values), written before the first `set-custom`, so stop can remove them.
+- **Given to the project**: `RUN_CMD` runs with each `NAME` exported as its
+  placeholder (how the placeholder reaches the SSH session is implementer
+  check 5). With compose, `${NAME}` in the compose file then passes the
+  placeholder into the container.
+- **Limits** (header comment): only HTTP headers on requests to the named
+  host. A value the project uses itself (a database password, a signing key,
+  a key it checks on incoming requests) cannot be a placeholder; send it with
+  `SYNC_ALSO` (it leaves the Mac in the clear) or leave it out.
+- **Local mode** stores the secrets the same way (without `--cloud`), but the
+  VM mounts the whole worktree, so a `.env` there is readable inside the VM
+  anyway. Header comment says so.
 
 ### Start, cloud (`SBX_CLOUD=1`)
 
@@ -124,7 +172,8 @@ The stop script has no settings: it reads what start recorded.
    `rsync` and remote command goes through it. The link is
    `http://localhost:$HARNESS_ENV_PORT`, private to the Mac.
 4. **Prepare the sandbox**: install `rsync` with `sudo apt-get install -y
-   rsync` when missing (about 13 s on a new sandbox).
+   rsync` when missing (about 13 s on a new sandbox). Store the
+   `SBX_SECRETS` (see Secrets; their checks ran before step 2).
 5. **First sync**, then **run the project**: end any copy of the project a
    previous start left running in the sandbox, then run `RUN_CMD` in the
    synced folder over the SSH connection, with its output in the Start tab.
@@ -199,7 +248,14 @@ the note. If the sandbox idles out while the script cannot reach it, the next
    lookup fails, exit 1 without `gone=1`.
 2. Run `sbx --no-input --cloud rm --force <id>` (`--force` because the start
    script's SSH connection may be open). A "not found" counts as success.
-   Retry other failures every 5 s.
+   Retry other failures every 5 s. Then, for each line of
+   `$HARNESS_ENV_DIR/sbx-secrets`, remove that secret with
+   `sbx --no-input [--cloud] secret rm --sandbox <id> <name> -f`, always
+   scoped with `--sandbox` (never touching a global secret), and treat "not
+   found" as success. If implementer check 6 shows the sandbox's secrets go
+   with it, this step stays as a cheap safety net. A secret that cannot be
+   removed within the budget is printed in the Stop tab but does not hold back
+   `gone=1`: it is scoped to a sandbox that no longer exists.
 3. Poll `sbx --cloud ttl --json <id>` every 3 s until it says "not found". An
    exit 0 from `rm` does not prove deletion.
 4. Only then append `gone=1` and exit 0.
@@ -223,8 +279,10 @@ ports on `127.0.0.1`, so there is no SSH, no `rsync` and no staleness.
   `sbx --no-input create --name "$HARNESS_ENV_NAME" --cpus "$SBX_CPUS"
   --memory "$SBX_MEMORY" -p "127.0.0.1:$HARNESS_ENV_PORT:$APP_PORT" shell
   "$HARNESS_WORKTREE"`, and reports `id=<name>` (local commands take the name).
-- It runs `RUN_CMD` in the worktree path with `sbx exec` in the foreground,
-  after ending any copy a previous start left running.
+- It stores `SBX_SECRETS` with `--sandbox <name>`, then runs `RUN_CMD` in
+  the worktree path with `sbx exec` in the foreground, after ending any copy
+  a previous start left running. The project must listen on `0.0.0.0` inside
+  the VM for the `-p` publish to reach it (header comment says so).
 - Every 30 s it checks `sbx inspect` (local sandboxes have no TTL, so no
   `expires=`): "not found" gives `gone=1`, exit 0; stopped gives a note and
   exit 1.
@@ -250,7 +308,10 @@ ports on `127.0.0.1`, so there is no SSH, no `rsync` and no staleness.
   `note=the project exited (status N)`, and exits 1 (Left running, with the
   ID, so Stop removes the sandbox).
 - **Two tasks of one project**: each environment has its own name, port,
-  sandbox, control socket and state folder. Nothing is shared.
+  sandbox, control socket, state folder and sandbox-scoped secrets. Nothing
+  is shared.
+- **A secret's value changes on the Mac**: the next Start or Redeploy stores
+  the new value (set-custom replaces by name).
 
 ## Approach
 
@@ -326,6 +387,36 @@ done.
    `sbx --cloud ls --json` with nothing returns `[]`.
 4. **The local `sbx ls --json` / `inspect` outputs** for the local switch.
 
+Secrets (all with a dummy value such as `oo-check-<random>`, scoped to a
+throwaway sandbox, removed after; never a real secret, never unscoped):
+
+5. **`set-custom --sandbox <sbx_id> --env NAME` on a running sandbox.** Does
+   cloud `--sandbox` take the `sbx_` ID (else the name, read once from `ls
+   --json`)? Does a secret set after the sandbox started take effect (the help
+   says "when a sandbox starts")? Does `NAME` appear in an SSH session's
+   environment? Fallbacks, in order: read the placeholder from `sbx [--cloud]
+   secret ls --json --sandbox <id>` and export it for `RUN_CMD`; if secrets
+   only apply at sandbox start, store them before the sandbox first runs
+   (create with no agent start, if `sbx` allows it) or restart the sandbox
+   once after storing them on a new sandbox. Write which one held in the PR.
+6. **Are sandbox-scoped secrets deleted with the sandbox?** Check with
+   `sbx --cloud secret ls --json` after `rm`. Either way stop removes them
+   (Stop step 2); the result decides only whether that step is a safety net.
+7. **Does the proxy swap the placeholder for traffic from a compose
+   container**, not only the sandbox shell? Test with a request to a host that
+   echoes headers (one the account's cloud network policy allows). If it does
+   not, the header comment says secrets reach only processes run directly by
+   `RUN_CMD`, and the PR says so.
+8. **Secret name rules**: what characters `--name` accepts; derive
+   `<env-name>-<NAME>` to fit (lowercase, `-` for anything else).
+
+The check project (see Decisions 19):
+
+9. **Does the cloud `shell` image run Docker** (for compose) and reach Docker
+   Hub and the npm or Bun registries under the account's cloud network
+   policy? If the policy blocks them, the header comment points to
+   `sbx --cloud policy`, and the PR says what the owner must allow.
+
 ## Decisions
 
 Decided by the ticket and the spike:
@@ -340,47 +431,78 @@ Decided by the ticket and the spike:
    after create). The name is used only to find an orphan.
 5. **Stop treats only "not found" as gone**, after `rm --force`.
 
+Decided by the requester (answers to the first draft's questions):
+
+6. **The local switch is a variable** (`SBX_CLOUD=1`) at the top of
+   `start.sh`, not a second pair or an editor choice. Stop needs no switch:
+   it reads the mode start recorded.
+7. **Existing content**: when `start.sh` or `stop.sh` has the user's own
+   edits, confirm, replace, and keep `.prev` copies. Untouched scripts
+   (missing or byte-equal to the template) are replaced without asking.
+8. **Secrets use `sbx`'s secret store as well as `SYNC_ALSO`**: the
+   `SBX_SECRETS` setting stores values with `sbx secret set-custom`, scoped
+   to the sandbox, and stop removes them. `SYNC_ALSO` stays for values the
+   proxy cannot cover.
+
 Assumptions (not decided by the requester):
 
-6. The spec lives in `docs/specs/`, as the factory asks (M1's is in
+9. The spec lives in `docs/specs/`, as the factory asks (M1's is in
    `docs/superpowers/specs/`).
-7. One pull request.
-8. **Placement of the offer**: one chip on the editor bar while Start or Stop
-   is open, writing both scripts as a pair. No menu until a second pair
-   (Fly) exists, though the code is a list.
-9. **Existing content**: untouched (missing or byte-equal to the template)
-   is replaced silently; anything else asks, and keeps `.prev` copies. Other
-   scripts listed in the start or stop phase are dropped from the list.
-10. **The local switch is a variable** (`SBX_CLOUD=1`) at the top of
-    `start.sh`, not a second pair or an editor choice. Stop needs no switch:
-    it reads the mode start recorded.
-11. **Project-specific values** are variables at the top of `start.sh`:
+10. One pull request.
+11. **Placement of the offer**: one chip on the editor bar while Start or
+    Stop is open, writing both scripts as a pair. No menu until a second pair
+    (Fly) exists, though the code is a list. Other scripts listed in the
+    start or stop phase are dropped from the list on replace.
+12. **Project-specific values** are variables at the top of `start.sh`:
     `RUN_CMD` (with compose detection as the default), `APP_PORT`
-    (required), `SBX_CPUS=2`, `SBX_MEMORY=4g`, `SBX_TTL=30m`, `SYNC_ALSO`.
-12. **Sync**: a 2 s poll (no `fswatch` dependency), git-ignored files and
+    (required), `SBX_CPUS=2`, `SBX_MEMORY=4g`, `SBX_TTL=30m`, `SYNC_ALSO`,
+    `SBX_SECRETS`.
+13. **Sync**: a 2 s poll (no `fswatch` dependency), git-ignored files and
     `.git`/`.harness` excluded, `SYNC_ALSO` for exceptions such as `.env`.
-13. **Secrets**: no app support. `SYNC_ALSO=.env` (or the project's own
-    mechanism) is the way; the header comment says that a synced `.env`
-    leaves the Mac.
-14. **"First line"** means the first line after the shebang.
-15. **Timings**: poll `ttl` every 30 s while connected, reconnect backoff 2 s
+14. **Secret details**: `NAME=host[:Header]` entries; value from the script's
+    environment, else `$HARNESS_WORKTREE/.env`; always `--sandbox`, an
+    explicit `--name` and `--value-stdin`; checked before `create`; stored on
+    every start; recorded without values for stop.
+15. **A name in both `SBX_SECRETS` and a synced file is refused** (start
+    fails before `create` with a note), rather than rewriting the file to
+    hold the placeholder. It keeps line 2 true with the least code. Open
+    question 2 in the stage result; the owner may prefer the rewrite.
+16. **"First line"** means the first line after the shebang.
+17. **Timings**: poll `ttl` every 30 s while connected, reconnect backoff 2 s
     to 30 s, stale after 5 s, stop budget 100 s, watchdog every 2 s.
-16. **`RUN_CMD` exiting** ends the start script with exit 1 (Left running),
+18. **`RUN_CMD` exiting** ends the start script with exit 1 (Left running),
     so a crashed project does not leave a silent sandbox.
-17. **Gateway host key**: settled by implementer check 1; trust on first use
+19. **The real-service check project is `hoy-en-pr`** (registered in
+    openOrchestra, `/Users/omar/projects/hoy-en-pr`): its
+    `docker-compose.yml` runs Postgres, the API and a worker, so the check
+    exercises the compose default (`RUN_CMD` empty) and makes "no containers
+    on the laptop" meaningful. `APP_PORT=3000` (the API; `/health` answers).
+    It needs no `.env` to run: its only entry, `ADMIN_API_KEY`, defaults to
+    empty, and is a key the API checks on incoming requests, so it could not
+    be an `SBX_SECRETS` entry anyway. The worker expects Ollama on the Mac and
+    may log errors in the cloud; the check needs only the API. The owner
+    named no project (open question 1); the fallback is `sototorres.com`
+    (Vite, `RUN_CMD="npm ci && npm run dev -- --host 0.0.0.0 --port 5173
+    --strictPort"`, `APP_PORT=5173`, no `.env`), which does not exercise
+    compose.
+20. **Gateway host key**: settled by implementer check 1; trust on first use
     per environment is the fallback, flagged in the PR.
-18. App text: "Use sbx scripts", "Replace start and stop scripts?",
+21. App text: "Use sbx scripts", "Replace start and stop scripts?",
     "Replace", "Cancel", "sbx scripts written. Set RUN_CMD and APP_PORT at
     the top of start.sh", "save or discard your edits to start.sh first".
 
 ## Validation
 
 Real service, in an isolated scratch app (never the owner's running app), on
-a project the owner names, with `sbx` signed in to the owner's account:
+`hoy-en-pr` (Decisions 19, or the project the owner names instead) with
+`APP_PORT=3000` and `RUN_CMD` empty, with `sbx` signed in to the owner's
+account. This creates small billed sandboxes on the owner's Docker account;
+all are removed at the end:
 
-- [ ] The owner's project runs for **two tasks at once** on `sbx` cloud from
-      the ready-made pair, and `docker ps` / `sbx ls` on the Mac show no new
-      containers or local sandboxes.
+- [ ] The project runs for **two tasks at once** on `sbx` cloud from the
+      ready-made pair (`http://localhost:<port>/health` answers for each),
+      and `docker ps` / `sbx ls` on the Mac show no new containers or local
+      sandboxes.
 - [ ] **Each link opens privately**: `http://localhost:<port>` works on the
       Mac, and no public URL was created (`sbx --cloud port ls <id>` shows
       nothing published).
@@ -402,6 +524,16 @@ a project the owner names, with `sbx` signed in to the owner's account:
 - [ ] `SBX_CLOUD=0` runs the same project in a local `sbx` VM with the link on
       `localhost`, and Stop leaves `sbx ls` empty.
 - [ ] `~/.ssh/config` is unchanged by running the scripts.
+- [ ] **Secrets**, with a dummy value (`SBX_SECRETS="OO_CHECK_TOKEN=<an
+      allowed host that echoes request headers>"`, value in the worktree's
+      `.env`, `.env` not in `SYNC_ALSO`): inside the sandbox `OO_CHECK_TOKEN`
+      is a placeholder and the real value is in no file there
+      (`grep -r` of the synced folder); a request to that host shows the real
+      value in the echoed header; the Start tab's output and the report file
+      never contain the value.
+- [ ] **After archiving both tasks, `sbx --cloud secret ls --json` lists no
+      secret for either environment**, and the owner's global secrets (if
+      any) are unchanged.
 
 Editor:
 
@@ -432,6 +564,16 @@ Tests and repo rules:
       exits 0 when `ttl` says not found; start exits non-zero with a note and
       no `gone=1` when `ttl` says stopped; start fails with a note before
       creating anything when `APP_PORT` is empty.
+- [ ] Secret stub tests: start stores each `SBX_SECRETS` entry with
+      `--sandbox <id>`, an explicit `--name` and `--value-stdin` (the stub
+      records its `argv` and stdin: the value is on stdin only, and appears
+      in no `argv`, report line or output); the value is read from the
+      environment first, then `.env` (quotes removed); a missing value, a
+      wildcard or IP host, or a name also defined in a `SYNC_ALSO` file fails
+      with its note before `create` is called; `sbx-secrets` holds names and
+      hosts and no values; stop calls `secret rm --sandbox <id> <name> -f`
+      for each line and never without `--sandbox`; a failing `secret rm`
+      still lets stop report `gone=1` once the sandbox is not found.
 - [ ] `bash -n` passes on both scripts in a test; `shellcheck` is clean when
       run locally.
 - [ ] `cargo test` passes in the repo root and, separately, from
