@@ -63,11 +63,37 @@ cat > "$APP/Contents/Info.plist" <<PLIST
 </plist>
 PLIST
 
-# Ad-hoc sign the bundle. Unsigned, macOS refuses to even ask for notification
+# Sign the bundle. Unsigned, macOS refuses to even ask for notification
 # permission (UNErrorDomain error 1, "notifications not allowed"). Signing
 # rewrites the linked binary in place, which is harmless: cargo relinks on the
 # next change regardless.
-codesign --force --sign - "$APP" >/dev/null 2>&1 || echo "(codesign failed; notifications may fall back)"
+#
+# With a real identity, not ad hoc: the Keychain trusts an app by its signature,
+# and an ad-hoc one changes with every build, so the Linear sign-in asked for
+# the login password on each launch and "Always Allow" could never stick.
+# Signed by a certificate, the app stays the same app across rebuilds. Uses
+# OO_SIGN_IDENTITY when set (a name or SHA-1, as script/notarize-mac.sh takes
+# it), else the one valid Developer ID Application identity of OO_TEAM_ID;
+# with none, or more than one, it falls back to ad hoc.
+OO_TEAM_ID="${OO_TEAM_ID:-HLWNR3FFHW}"
+dev_identity() {
+  if [ -n "${OO_SIGN_IDENTITY:-}" ]; then
+    printf '%s' "$OO_SIGN_IDENTITY"
+    return
+  fi
+  local hashes
+  hashes="$(security find-identity -v -p codesigning 2>/dev/null \
+            | grep "Developer ID Application: .*($OO_TEAM_ID)\"" \
+            | sed -E 's/^[[:space:]]*[0-9]+\)[[:space:]]*([0-9A-F]{40}).*/\1/' || true)"
+  [ "$(printf '%s' "$hashes" | grep -c .)" = 1 ] && printf '%s' "$hashes"
+}
+IDENTITY="$(dev_identity || true)"
+if [ -n "$IDENTITY" ] && codesign --force --sign "$IDENTITY" "$APP" >/dev/null 2>&1; then
+  echo "(signed with ${IDENTITY:0:8}…)"
+else
+  [ -n "$IDENTITY" ] && echo "(signing with ${IDENTITY:0:8}… failed; signing ad hoc: the Keychain will ask on every rebuild)"
+  codesign --force --sign - "$APP" >/dev/null 2>&1 || echo "(codesign failed; notifications may fall back)"
+fi
 
 # Launch through LaunchServices (`open`), not exec: run as a child of the
 # terminal, the terminal is the "responsible process" and notification
