@@ -98,13 +98,21 @@ S="$OO_STUB"
 printf '%s\n' "$*" >> "$S/rsync.calls"
 [ -f "$S/rsync.fail" ] && { echo "rsync: connection unexpectedly closed" >&2; exit 12; }
 # An rsync still running from an earlier call: two would write at once.
-for h in $(cat "$S/rsync.hung" 2>/dev/null); do
+for h in $(cat "$S/rsync.hung" "$S/rsync.kid" 2>/dev/null); do
   st=$(ps -o stat= -p "$h" 2>/dev/null)
   [ -n "$st" ] && [ "${st#Z}" = "$st" ] && echo "$h" >> "$S/rsync.overlap"
 done
 [ -f "$S/rsync.hang" ] && { echo $$ >> "$S/rsync.hung"; exec sleep 60; }
 # Once: hang and ignore TERM, so only KILL ends it.
 [ -f "$S/rsync.deaf" ] && { rm -f "$S/rsync.deaf"; echo $$ >> "$S/rsync.hung"; trap '' TERM; exec sleep 63; }
+# Once: hang with a child of its own (as rsync's ssh) that ignores TERM.
+if [ -f "$S/rsync.deaf-kid" ]; then
+  rm -f "$S/rsync.deaf-kid"
+  echo $$ >> "$S/rsync.hung"
+  ( trap '' TERM; exec sleep 64 ) &
+  echo $! >> "$S/rsync.kid"
+  exec sleep 65
+fi
 # The script's own flags, without -e and with host:dest made a local path.
 flags=()
 while [ $# -gt 2 ]; do
@@ -1379,21 +1387,34 @@ fn a_timed_out_sync_ends_its_rsync_before_the_next() {
 // starts.
 #[test]
 fn a_timed_out_rsync_that_ignores_term_is_gone_before_the_retry() {
+    timed_out_rsync_is_gone_before_the_retry("rsync.deaf");
+}
+
+// The same for a process rsync started itself (its ssh): the timeout ends
+// that one too, and waits for it.
+#[test]
+fn a_timed_out_rsyncs_own_child_is_gone_before_the_retry() {
+    timed_out_rsync_is_gone_before_the_retry("rsync.deaf-kid");
+}
+
+fn timed_out_rsync_is_gone_before_the_retry(flag: &str) {
     let env = env(&[]);
     let mut child = env.spawn_start(&[("OO_SBX_SYNC_TIMEOUT", "1")]);
     running(&env, &mut child);
     let calls_before = env.stub_file("rsync.calls").lines().count();
-    env.set("rsync.deaf", "");
+    env.set(flag, "");
     std::thread::sleep(Duration::from_millis(1100));
     fs::write(env.wt.join("app.txt"), "v2\n").unwrap();
     let hung = wait_for(10, || !env.stub_file("rsync.hung").is_empty());
     // The hang, then the retry after it.
     let retried = wait_for(20, || env.stub_file("rsync.calls").lines().count() >= calls_before + 2);
     end(&env, &mut child);
-    let _ = Command::new("pkill").args(["-KILL", "-f", "sleep 63"]).output();
+    for left in ["sleep 63", "sleep 64", "sleep 65"] {
+        let _ = Command::new("pkill").args(["-KILL", "-f", left]).output();
+    }
     assert!(hung, "{}", env.output());
     assert!(retried, "{}", env.output());
-    assert_eq!(env.stub_file("rsync.overlap"), "", "a retry ran beside the killed rsync");
+    assert_eq!(env.stub_file("rsync.overlap"), "", "a retry ran beside the killed rsync or its child");
 }
 
 #[test]
