@@ -1065,6 +1065,10 @@ pub struct HarnessWorkspace {
     project_menu: Option<(String, Pixels, Pixels)>,
     /// The open reorder panel (PROJECTS or TASKS header ⇅), and where it opened.
     reorder_panel: Option<(ReorderList, Pixels, Pixels)>,
+    /// The top-bar CPU/memory chip's popover (the resource band) is open.
+    stats_popover: bool,
+    /// Focus target for that popover, so escape reaches it.
+    stats_focus: FocusHandle,
     /// Open "new tab" menu, anchored under the `+` in the tab strip.
     tab_menu: Option<Pixels>,
     /// Right-click menu on a Shell/Agent tab: the tab id and where it opened.
@@ -1097,6 +1101,8 @@ pub struct HarnessWorkspace {
     merge_dialog: Option<MergeDialog>,
     /// The Archived list (tasks and plain worktrees), opened from the sidebar.
     archived_tasks: Option<ui::archived_tasks::ArchivedTasksDialog>,
+    /// The Archived projects list, opened from the sidebar.
+    archived_projects: Option<ui::archived_projects::ArchivedProjectsDialog>,
     /// The archived task (its id) or plain worktree (its registry id) whose
     /// restore is running off-thread. Kept here, not on the list, so
     /// closing and reopening it can't start a second.
@@ -1148,7 +1154,7 @@ pub struct HarnessWorkspace {
     /// itself landed mid-flight. Set instead of dropped, and run once more when
     /// the current pass lands.
     status_rerun: bool,
-    /// The tools panel fills the center's space (⤢ in its tab strip, or a
+    /// The tools panel fills the center's space (⤢ in its header, or a
     /// double-click on its splitter). Session-only on purpose: launching into
     /// a window with the terminals hidden would read as the app having lost
     /// them. The center is not rendered meanwhile, so terminals keep their

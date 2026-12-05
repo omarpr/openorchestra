@@ -130,8 +130,8 @@ async fn page(State(s): AppState, headers: axum::http::HeaderMap) -> Response {
         let here = escape(&format!("http://{}/setup", header_str(header::HOST)));
         format!(
             r#"<div id="use-safari" class="warn">
-  <b>Open this page in Safari.</b> iPhone and iPad only install certificate profiles from Safari —
-  this browser can’t. Copy this address into Safari:
+  <b>Open this page in Safari.</b> iPhone and iPad only install certificate profiles from Safari,
+  and this browser can’t. Copy this address into Safari:
   <input readonly value="{here}" onclick="this.select()">
 </div>"#
         )
@@ -144,7 +144,7 @@ async fn page(State(s): AppState, headers: axum::http::HeaderMap) -> Response {
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
-<title>openOrchestra Remote — set up this device</title>
+<title>openOrchestra Remote: set up this device</title>
 <style>
   :root {{ color-scheme: light dark; }}
   body {{ font: 17px/1.45 -apple-system, system-ui, sans-serif; margin: 0 auto; max-width: 36rem; padding: 1.25rem; }}
@@ -172,7 +172,7 @@ match exactly. If they don't, stop: someone on this network may be interfering.<
     <li>Open the <b>Settings</b> app → <b>Profile Downloaded</b> (near the top). If it isn’t there, look in <b>General → VPN &amp; Device Management</b>. iOS discards a downloaded profile after a few minutes; download it again if it’s gone.</li>
     <li><b>Before tapping Install</b>: tap <b>More Details</b> → the certificate, and check its <b>SHA-256</b> fingerprint against your Mac. Then <b>Install</b>.</li>
     <li>Then <b>Settings → General → About → Certificate Trust Settings</b> and turn on full trust for “openOrchestra Remote CA”.</li>
-    <li><a class="btn" href="{apple}">Open openOrchestra Remote</a>, then Share → <b>Add to Home Screen</b>, and pair from the home-screen app.</li>
+    <li><a class="btn" href="{apple}">Open openOrchestra Remote</a>, then Share → <b>Add to Home Screen</b> and pair from the home-screen app.</li>
   </ol>
 </section>
 
@@ -182,7 +182,7 @@ match exactly. If they don't, stop: someone on this network may be interfering.<
     <li><a class="btn" href="/ca.crt">Download the CA certificate</a></li>
     <li>Open <b>Settings → Security → Encryption &amp; credentials → Install a certificate → CA certificate</b> and pick the downloaded file.</li>
     <li>Then <b>Encryption &amp; credentials → User credentials</b> (or <b>Trusted credentials → User</b>) → <b>openOrchestra Remote CA</b>, and check its <b>SHA-256</b> fingerprint against your Mac. If it doesn't match, remove it.</li>
-    <li><a class="btn" href="{android}">Open openOrchestra Remote</a> in Chrome, then menu → <b>Install app</b>, and pair from the installed app.</li>
+    <li><a class="btn" href="{android}">Open openOrchestra Remote</a> in Chrome, then menu → <b>Install app</b> and pair from the installed app.</li>
   </ol>
   <p>Tip: reserve this Mac’s IP address on your router. If it changes, re-add the app.</p>
 </section>

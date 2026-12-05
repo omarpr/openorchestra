@@ -845,11 +845,11 @@ impl AgentLaunchPrep {
             matches!(first, Some(FirstTurn::Review(_))) && runtime_cmd.is_none();
         if review_cli_missing {
             log::info!(
-                "{} not on PATH — the review follow-up was not opened",
+                "{} not on PATH, so the review follow-up was not opened",
                 self.kind
             );
         } else if runtime_cmd.is_none() {
-            log::info!("{} not on PATH — falling back to a plain shell", self.kind);
+            log::info!("{} not on PATH; falling back to a plain shell", self.kind);
         }
         if let (Some(cmd), Some(path)) = (runtime_cmd.as_mut(), context_path.as_ref()) {
             agent_runtime::apply_task_context(cmd, &self.kind, path);

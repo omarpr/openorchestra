@@ -60,7 +60,7 @@ impl MarkdownPreview {
                 // A deleted file is the common case here, not an error worth
                 // shouting about.
                 note: Some(if e.kind() == std::io::ErrorKind::NotFound {
-                    "file no longer exists — nothing to preview".to_string()
+                    "file no longer exists: nothing to preview".to_string()
                 } else {
                     format!("could not read file: {e}")
                 }),

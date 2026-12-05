@@ -319,7 +319,7 @@ fn wait_until(mut f: impl FnMut() -> bool) {
 fn framed_lines_are_exact_and_one_line() {
     assert_eq!(
         oo_hub::ask_line("api", "Alpha", "fix\nthe\r\nparser", "ab12cd34"),
-        "[oo] from api (Alpha): fix the parser — reply with: oo reply ab12cd34 \"<answer>\""
+        "[oo] from api (Alpha): fix the parser (reply with: oo reply ab12cd34 \"<answer>\")"
     );
     assert_eq!(
         oo_hub::reply_line("cli", "ab12cd34", "done\nall good"),
@@ -526,7 +526,7 @@ fn ask_returns_reply_within_wait_and_types_it_into_asker() {
     assert_eq!(
         r.host.lines_to("tab-a-cli"),
         [format!(
-            "[oo] from api (Alpha): is the parser done? — reply with: oo reply {id} \"<answer>\""
+            "[oo] from api (Alpha): is the parser done? (reply with: oo reply {id} \"<answer>\")"
         )]
     );
     let (s, v) = post(
@@ -612,7 +612,7 @@ fn ask_to_repo_without_agent_is_queued() {
     assert_eq!(target.tab_id, None);
     assert_eq!(
         line,
-        &format!("[oo] from api (Alpha): ping — reply with: oo reply {id} \"<answer>\"")
+        &format!("[oo] from api (Alpha): ping (reply with: oo reply {id} \"<answer>\")")
     );
     // An agent that later opens in web answers it.
     let web = r
@@ -2155,11 +2155,11 @@ fn queued_asks_flush_in_order_into_the_tab_that_opens() {
         lines,
         vec![
             format!(
-                "[oo] from api (Alpha): first line — reply with: oo reply {} \"<answer>\"",
+                "[oo] from api (Alpha): first line (reply with: oo reply {} \"<answer>\")",
                 ids[0]
             ),
             format!(
-                "[oo] from api (Alpha): second — reply with: oo reply {} \"<answer>\"",
+                "[oo] from api (Alpha): second (reply with: oo reply {} \"<answer>\")",
                 ids[1]
             ),
         ]

@@ -1,7 +1,7 @@
 //! The root `Render` impl that lays out the window, plus small shared
 //! widgets (agent pill, CI summary, tool chips).
 
-use super::ui::sidebar::SidebarSection;
+use super::ui::rail::RailSection;
 use crate::conductor::Look;
 use super::*;
 
@@ -29,6 +29,15 @@ impl Render for HarnessWorkspace {
             && self.tab_context_item(tab_id).is_none()
         {
             self.tab_context_menu = None;
+        }
+
+        // The stats popover gives way to any menu, dialog or screen that
+        // opens while it shows (⌘, Settings, ⌘N, ⌘P's finder): it would
+        // otherwise paint over Settings and the screens drawn before it.
+        // Only the flag: the one opening has the keyboard, which closing
+        // through `close_stats_popover` would pull back to the pane.
+        if self.stats_popover && self.modal_open(cx) {
+            self.stats_popover = false;
         }
 
         // Catch-all for every other way the visible tab changes (opening,
@@ -93,8 +102,11 @@ impl Render for HarnessWorkspace {
                         // healthy. min_h_0 still allows shrinking.
                         .h_full()
                         .min_h_0()
-                        // Collapsing hides the splitter too — a resize handle for
-                        // a panel that isn't there is just a dead strip of chrome.
+                        // The left rail is always there; the list panel beside
+                        // it folds. Folding hides the splitter too — a resize
+                        // handle for a panel that isn't there is just a dead
+                        // strip of chrome.
+                        .child(self.render_left_rail(&hx, cx))
                         .when(self.prefs.sidebar_open, |d| {
                             d.child(self.render_sidebar(&hx, cx)).child(self.splitter(
                                 &hx,
@@ -122,6 +134,12 @@ impl Render for HarnessWorkspace {
                                 d.child(self.splitter(&hx, Drag::DiffPanel, cx))
                             })
                             .child(self.render_tool_panel(&hx, window, cx))
+                        })
+                        // The tools rail is the row's last child, at the
+                        // window's right edge; a center page hides it with
+                        // the tools panel.
+                        .when(!self.center_covered(), |d| {
+                            d.child(self.render_tool_rail(&hx, cx))
                         }),
                 )
                 .children(self.render_zed_modal(cx))
@@ -266,9 +284,9 @@ impl Render for HarnessWorkspace {
                     cx.stop_propagation();
                     ws.open_new_task(w, cx);
                 }))
-                .on_action(cx.listener(|ws, _: &crate::ToggleSidebar, _, cx| {
+                .on_action(cx.listener(|ws, _: &crate::ToggleSidebar, w, cx| {
                     cx.stop_propagation();
-                    ws.toggle_sidebar(cx);
+                    ws.toggle_sidebar(w, cx);
                 }))
                 .on_action(cx.listener(|ws, _: &crate::ToggleTools, w, cx| {
                     cx.stop_propagation();
@@ -319,6 +337,24 @@ impl Render for HarnessWorkspace {
                     ),
             );
             root = root.child(self.render_context_menu(&hx, &menu, cx));
+        }
+
+        if self.stats_popover {
+            root = root
+                .child(
+                    div()
+                        .id("stats-popover-backdrop")
+                        .occlude()
+                        .absolute()
+                        .top(px(0.0))
+                        .left(px(0.0))
+                        .size_full()
+                        .on_mouse_down(
+                            MouseButton::Left,
+                            cx.listener(|ws, _, window, cx| ws.close_stats_popover(window, cx)),
+                        ),
+                )
+                .child(self.render_stats_popover(&hx, cx));
         }
 
         if let Some((list, x, y)) = self.reorder_panel {
@@ -500,6 +536,10 @@ impl Render for HarnessWorkspace {
         if self.close_prompt.is_some() {
             root = root.child(self.render_close_prompt(&hx, cx));
         }
+        // Under the removal prompt: its Remove… asks on top of the list.
+        if let Some(dialog) = self.render_archived_projects(&hx, cx) {
+            root = root.child(dialog);
+        }
         if let Some(removal) = self.confirm_removal.clone() {
             root = root.child(self.render_removal_prompt(&hx, removal, cx));
         }
@@ -601,7 +641,7 @@ impl HarnessWorkspace {
                 // A Review Overview tab spins while its review generates.
                 || ws.panes.values().any(|pane| pane.tabs.iter().any(overview_running))
                 || (ws.prefs.sidebar_open
-                    && !ws.section_collapsed(SidebarSection::Projects)
+                    && ws.prefs.rail_section == RailSection::Projects
                     && ws.data.repos.iter().any(|repo| {
                         !ws.prefs.collapsed.contains(&repo.name)
                             && std::iter::once(&repo.head_branch)

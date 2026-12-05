@@ -27,6 +27,7 @@ use super::factory_graph::{
 use super::factory_list::{group_color, group_label};
 use super::factory_record::{new_markdown, quiet_button, refresh_markdown};
 use super::factory_skill::SkillCardView;
+use super::rail::factory_list_in_panel;
 use super::toggled;
 use crate::workspace::factory::{run_stage, skill_store, stage_agent_named, workflow_named};
 use crate::workspace::factory_board::{
@@ -567,6 +568,16 @@ pub(super) fn graph_width(viewport: f32, sidebar: Option<f32>, list: bool, tool_
     w - 2.0 * GRAPH_PAD
 }
 
+/// The width a task's Factory tab gives its run's graph in a
+/// `window_w`-wide window ([`graph_width`] with no run list): the tab is a
+/// center tab, not a page, so both rails are there (the left one always,
+/// the tools rail whenever no page covers the center), with the sidebar and
+/// the tool panel (`tool_panel`) while they show.
+pub(super) fn task_tab_graph_width(window_w: f32, sidebar: Option<f32>, tool_panel: Option<f32>) -> f32 {
+    use super::rail::{LEFT_RAIL_W, TOOL_RAIL_W};
+    graph_width(window_w - LEFT_RAIL_W - TOOL_RAIL_W, sidebar, false, tool_panel)
+}
+
 /// After a board load, or as its Factory tab comes on screen, the run a
 /// task's pane shows, from the task's `runs` (newest first, see
 /// [`task_runs`]), the run it shows (`chosen`), the one it was asked to
@@ -1007,6 +1018,13 @@ pub(super) fn worker_label(bp: &Blueprint, stage: &str, task_kind: Option<&Agent
 
 /// The view's small buttons, in the run bar's look. A disabled one is
 /// dimmed; the caller leaves its click out.
+/// Why a factory run can't be started now, shown by the Factories list's
+/// **New run** and the empty view's **Start a factory run**: a run works in
+/// a project, so with none there is nothing to start (`None`: it can be).
+pub(super) fn start_run_blocked(has_projects: bool) -> Option<&'static str> {
+    (!has_projects).then_some("Add a project to start a factory run")
+}
+
 pub(super) fn fv_button(
     id: impl Into<gpui::SharedString>,
     label: impl Into<gpui::SharedString>,
@@ -1086,6 +1104,7 @@ impl HarnessWorkspace {
     ) {
         // The Workflows page and this view share the center.
         self.take_workflows_view();
+        self.show_center_page_section();
         let opening = self.factory_view.is_none();
         // The task Factory tab on screen goes under the view: what was typed
         // in it is kept for its run, for the view to take up if it shows it.
@@ -2127,8 +2146,8 @@ impl HarnessWorkspace {
         true
     }
 
-    /// The sidebar Factory entry's need-you count and second line, from the
-    /// board the view shows.
+    /// The Factories need-you count and a one-line summary, from the board
+    /// the view shows.
     pub(crate) fn factory_entry_summary(&self) -> (usize, String) {
         self.factory_summary
             .borrow_mut()
@@ -2285,20 +2304,24 @@ impl HarnessWorkspace {
                 .child(self.render_factory_empty(hx, cx))
                 .into_any_element();
         }
+        // The list panel shows the run list while it is open on Factories.
+        let own_list = !factory_list_in_panel(self.prefs.sidebar_open, self.prefs.rail_section);
         frame
-            .child(
-                div()
-                    .flex()
-                    .flex_col()
-                    .flex_none()
-                    .w(px(LIST_W))
-                    .h_full()
-                    .min_h_0()
-                    .bg(hx.bg1)
-                    .border_r_1()
-                    .border_color(hx.border)
-                    .child(self.render_factory_list(view, hx, cx)),
-            )
+            .when(own_list, |d| {
+                d.child(
+                    div()
+                        .flex()
+                        .flex_col()
+                        .flex_none()
+                        .w(px(LIST_W))
+                        .h_full()
+                        .min_h_0()
+                        .bg(hx.bg1)
+                        .border_r_1()
+                        .border_color(hx.border)
+                        .child(self.render_factory_list(view, hx, cx)),
+                )
+            })
             .child(
                 div()
                     .flex()
@@ -2313,6 +2336,7 @@ impl HarnessWorkspace {
     }
 
     fn render_factory_empty(&self, hx: &HarnessTheme, cx: &mut Context<Self>) -> impl IntoElement {
+        let blocked = start_run_blocked(!self.data.repos.is_empty());
         div()
             .flex()
             .flex_col()
@@ -2337,31 +2361,39 @@ impl HarnessWorkspace {
                     .px_3()
                     .py_1()
                     .rounded_md()
-                    .bg(tint(hx.accent, 0.16))
                     .text_sm()
-                    .text_color(hx.accent)
-                    .cursor_pointer()
-                    .hover(|d| d.bg(tint(hx.accent, 0.24)))
-                    .on_click(
-                        cx.listener(|ws, _, window, cx| ws.start_factory_run_from_view(window, cx)),
-                    )
+                    .when(blocked.is_none(), |d| {
+                        d.bg(tint(hx.accent, 0.16))
+                            .text_color(hx.accent)
+                            .cursor_pointer()
+                            .hover(|d| d.bg(tint(hx.accent, 0.24)))
+                            .on_click(cx.listener(|ws, _, window, cx| {
+                                ws.start_factory_run_from_view(window, cx)
+                            }))
+                    })
+                    .when(blocked.is_some(), |d| d.bg(hx.surface).text_color(hx.tx2))
                     .child("Start a factory run"),
             )
+            .children(blocked.map(|why| div().text_xs().text_color(hx.tx2).child(why)))
     }
 
     /// The width run pane `key`'s graph may take ([`graph_width`]): on the
-    /// page, the window less the sidebar and the run list (the tool panel is
-    /// hidden while the page is open); in a task's Factory tab, the tab's
-    /// width: the window less the sidebar and the tool panel while it shows.
+    /// page, the window less the left rail, the sidebar and the page's own run
+    /// list unless the sidebar shows it (the tool panel and the tools rail
+    /// are hidden while the page is open); in a task's Factory tab, the
+    /// tab's width ([`task_tab_graph_width`]).
     fn factory_graph_width(&self, key: &RunPaneKey, window: &Window) -> f32 {
-        let viewport = f32::from(window.viewport_size().width);
+        let window_w = f32::from(window.viewport_size().width);
         let sidebar = self.prefs.sidebar_open.then_some(self.prefs.sidebar_width);
         match key {
-            RunPaneKey::Page => graph_width(viewport, sidebar, true, None),
+            RunPaneKey::Page => {
+                let list = !factory_list_in_panel(self.prefs.sidebar_open, self.prefs.rail_section);
+                graph_width(window_w - super::rail::LEFT_RAIL_W, sidebar, list, None)
+            }
             RunPaneKey::Task(_) => {
                 let panel = (self.prefs.diff_open && !self.tools_maximized)
-                    .then_some(self.prefs.diff_width + SPLITTER_W);
-                graph_width(viewport, sidebar, false, panel)
+                    .then_some(self.diff_width_shown(window) + SPLITTER_W);
+                task_tab_graph_width(window_w, sidebar, panel)
             }
         }
     }
@@ -3254,6 +3286,13 @@ impl HarnessWorkspace {
 
 #[cfg(test)]
 mod tests {
+
+    #[test]
+    fn a_factory_run_needs_a_project() {
+        assert_eq!(super::start_run_blocked(true), None);
+        assert_eq!(super::start_run_blocked(false), Some("Add a project to start a factory run"));
+    }
+
     use super::*;
 
     #[test]
@@ -3878,6 +3917,21 @@ mod tests {
         assert_eq!(
             graph_width(1400.0, None, false, Some(380.0 + SPLITTER_W)),
             1400.0 - 380.0 - SPLITTER_W - 2.0 * GRAPH_PAD
+        );
+    }
+
+    #[test]
+    fn a_task_tab_graph_leaves_room_for_both_rails() {
+        use crate::workspace::ui::rail::{LEFT_RAIL_W, TOOL_RAIL_W};
+        // The sidebar open, no tool panel: the tools rail is still there.
+        assert_eq!(
+            task_tab_graph_width(1400.0, Some(260.0), None),
+            1400.0 - LEFT_RAIL_W - TOOL_RAIL_W - 260.0 - SPLITTER_W - 2.0 * GRAPH_PAD
+        );
+        // The tool panel beside the tab, the sidebar folded.
+        assert_eq!(
+            task_tab_graph_width(1400.0, None, Some(380.0 + SPLITTER_W)),
+            1400.0 - LEFT_RAIL_W - TOOL_RAIL_W - 380.0 - SPLITTER_W - 2.0 * GRAPH_PAD
         );
     }
 

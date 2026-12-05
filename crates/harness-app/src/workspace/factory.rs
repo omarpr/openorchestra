@@ -590,7 +590,7 @@ pub(crate) fn verify_left_changes(status: &str) -> Option<String> {
     match rest.len() {
         0 if first.is_empty() => return None,
         0 => {}
-        n => named.push_str(&format!(", and {n} more")),
+        n => named.push_str(&format!(" and {n} more")),
     }
     Some(format!(
         "verify left changes in the worktree ({named}); clean them up and Retry"
@@ -8245,7 +8245,7 @@ impl HarnessWorkspace {
         if let (Ok(Some(done)), Some((task, _))) = (&outcome, self.factory_task(run_id)) {
             let note = handoff_note(&task, &done.url, stopped);
             self.set_note(match done.proof.as_ref().and_then(ProofReport::note) {
-                Some(more) => format!("{note} — {more}"),
+                Some(more) => format!("{note}; {more}"),
                 None => note,
             });
         }
@@ -14166,7 +14166,7 @@ mod tests {
         // The first three are named.
         assert_eq!(
             verify_left_changes(" M a\0 M b\0 D c\0?? d\0?? e\0").as_deref(),
-            Some("verify left changes in the worktree (a, b, c, and 2 more); clean them up and Retry")
+            Some("verify left changes in the worktree (a, b, c and 2 more); clean them up and Retry")
         );
     }
 

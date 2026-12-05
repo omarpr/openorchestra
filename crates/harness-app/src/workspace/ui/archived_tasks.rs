@@ -1,4 +1,4 @@
-//! Archived tasks & worktrees: the sidebar's **Archived tasks & worktrees (N)** opens this list of the tasks
+//! Archived tasks & worktrees: the Archived panel's **Tasks & worktrees (N)** row opens this list of the tasks
 //! and projects' plain worktrees that were archived (their branches and
 //! records kept), with a search box. Each row restores its task or worktree
 //! or deletes it for good.
@@ -28,6 +28,8 @@ pub(crate) struct ArchivedTasksDialog {
     /// the list), so an older check's answer is dropped, even one from an
     /// earlier open.
     check: u64,
+    /// Tab order and focus for the rows' buttons.
+    focus: super::ModalFocus,
 }
 
 /// What a blocked Restore says under its row, and the tooltip for it (the
@@ -168,12 +170,24 @@ fn archived_rows_at(
 }
 
 /// A row's small button; a disabled one neither hovers nor clicks.
-fn row_button(
+/// A row action's element id, keyed by what the row is (`key`: a task id,
+/// a worktree id or a project's folder), not by its place in the filtered
+/// list. A filter edit while the mouse is down then can't move the release
+/// onto a different row's button.
+pub(super) fn row_action_id(action: &'static str, key: &str) -> ElementId {
+    ElementId::Name(format!("{action}:{key}").into())
+}
+
+/// A row's action button. An enabled one with `focus` is a Tab stop in its
+/// dialog (Enter or Space presses it), drawn like its hover while focused
+/// from the keyboard.
+pub(super) fn row_button(
     hx: &HarnessTheme,
     id: ElementId,
     label: impl Into<SharedString>,
     enabled: bool,
     danger: bool,
+    focus: Option<gpui::FocusHandle>,
 ) -> gpui::Stateful<gpui::Div> {
     let label = label.into();
     let (fg, hover) = if danger { (hx.tx1, hx.red) } else { (hx.tx0, hx.accent) };
@@ -197,6 +211,10 @@ fn row_button(
                 .hover(move |d| d.border_color(hover).text_color(hover))
         })
         .when(!enabled, |d| d.opacity(0.45))
+        .when_some(focus.filter(|_| enabled), |d, focus| {
+            d.track_focus(&focus)
+                .focus_visible(move |d| d.border_color(hover).text_color(hover))
+        })
         .child(label)
 }
 
@@ -242,6 +260,7 @@ impl HarnessWorkspace {
             _query_sub,
             blocks: HashMap::new(),
             check: 0,
+            focus: super::ModalFocus::new(cx),
         });
         self.check_restore_blocks(cx);
         cx.notify();
@@ -344,7 +363,7 @@ impl HarnessWorkspace {
             };
             list = list.child(div().py_2().text_sm().text_color(hx.tx2).child(empty));
         }
-        for (ix, row) in rows.into_iter().enumerate() {
+        for row in rows {
             // A project it needs gone from the sidebar blocks it before git
             // is asked anything.
             let missing = self.restore_missing_project(row.kind, &row.id);
@@ -403,7 +422,7 @@ impl HarnessWorkspace {
                             .when_some(reason, |d, reason| {
                                 let (text, full) = reason;
                                 let line = div()
-                                    .id(("archived-task-block", ix))
+                                    .id(row_action_id("archived-task-block", &row.id))
                                     .text_xs()
                                     .text_color(hx.amber)
                                     .child(text);
@@ -416,10 +435,11 @@ impl HarnessWorkspace {
                     .child(
                         row_button(
                             hx,
-                            ("archived-task-restore", ix).into(),
+                            row_action_id("archived-task-restore", &row.id),
                             if restoring { "Restoring…" } else { "Restore" },
                             can_restore,
                             false,
+                            Some(dialog.focus.control_focus(row_action_id("archived-task-restore", &row.id), cx)),
                         )
                         .when(can_restore, |d| {
                             d.on_click(cx.listener(move |ws, _, window, cx| match kind {
@@ -433,10 +453,11 @@ impl HarnessWorkspace {
                     .child(
                         row_button(
                             hx,
-                            ("archived-task-delete", ix).into(),
+                            row_action_id("archived-task-delete", &row.id),
                             if deleting { "Deleting…" } else { "Delete…" },
                             can_delete,
                             true,
+                            Some(dialog.focus.control_focus(row_action_id("archived-task-delete", &row.id), cx)),
                         )
                         .when(can_delete, |d| {
                             d.on_click(cx.listener(move |ws, _, window, cx| {
@@ -447,10 +468,11 @@ impl HarnessWorkspace {
             );
         }
 
-        let card = self
-            .dialog_card(hx, "Archived tasks & worktrees", cx)
+        let title = "Archived tasks & worktrees";
+        let card = dialog
+            .focus
+            .card(self.dialog_card(hx, title, cx).id("archived-tasks-card"), title)
             .w(px(560.0))
-            .key_context("HarnessModal")
             .on_action(cx.listener(|ws, _: &menu::Cancel, window, cx| {
                 ws.dismiss_archived_tasks(window, cx)
             }))
@@ -461,14 +483,15 @@ impl HarnessWorkspace {
                     super::dialogs::dialog_button(
                         hx,
                         "archived-tasks-close",
-                        "Cancel",
+                        "Close",
                         super::dialogs::Tone::Neutral,
                     )
                     .flex_none()
                     .px_4()
                     .on_click(cx.listener(|ws, _, window, cx| ws.close_archived_tasks(window, cx))),
                 ),
-            );
+            )
+            .child(dialog.focus.end());
         Some(self.dialog_backdrop(
             "archived-tasks-backdrop",
             card,
@@ -481,6 +504,14 @@ impl HarnessWorkspace {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_row_action_is_keyed_by_its_row_not_its_place() {
+        // The same row keeps its id wherever a filter puts it; two rows never share one.
+        assert_eq!(row_action_id("archived-task-restore", "app/spike"), row_action_id("archived-task-restore", "app/spike"));
+        assert_ne!(row_action_id("archived-task-restore", "app/spike"), row_action_id("archived-task-restore", "web/x"));
+        assert_ne!(row_action_id("archived-task-restore", "app/spike"), row_action_id("archived-task-delete", "app/spike"));
+    }
     use worktrees::TaskMember;
 
     fn task(id: &str, repos: &[&str], created: &str, archived_at: Option<&str>) -> Task {

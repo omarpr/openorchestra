@@ -169,7 +169,7 @@ impl std::fmt::Display for Compatibility {
             } => write!(
                 f,
                 "checkpoint targets schema {checkpoint}, harness ships {current}: incompatible \
-                 major version — the toolset changed in a breaking way"
+                 major version (the toolset changed in a breaking way)"
             ),
             Compatibility::Undeclared { declared } => write!(
                 f,

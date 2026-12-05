@@ -2119,7 +2119,7 @@ mod tests {
         assert_eq!(
             line,
             format!(
-                "[oo] from api (Alpha): two lines here — reply with: oo reply {id} \"<answer>\""
+                "[oo] from api (Alpha): two lines here (reply with: oo reply {id} \"<answer>\")"
             )
         );
         assert!(!line.contains('\n') && !line.contains('\r'));
@@ -2189,7 +2189,7 @@ mod tests {
             vec![(
                 "12".to_string(),
                 format!(
-                    "[oo] from api (Alpha): run the tests — reply with: oo reply {id} \"<answer>\""
+                    "[oo] from api (Alpha): run the tests (reply with: oo reply {id} \"<answer>\")"
                 )
             )]
         );

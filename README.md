@@ -26,7 +26,7 @@ in to Linear, picking a ticket and commenting on it call Linear's servers, and
 with `gh` signed in, New Task lists GitHub issues and the factory comments on
 them through it, as the app already reads pull requests and CI.
 
-![A pi agent in the Trail Notes worktree with Git changes visible in the tools panel](docs/screenshots/running-agent.png)
+![The page-updated task selected in Tasks, with its pi terminal showing commit output and Git history open on the right](docs/screenshots/running-agent.png)
 
 ## Install
 
@@ -73,7 +73,7 @@ worktrees and agents.
 
 ## Features
 
-![The Factory view: a finished run's pipeline from triage through review and verify, with the verify stage's merge-risk rating below it](docs/screenshots/factory-run.png)
+![The completed page-updated factory run with its pipeline and the verification stage’s desktop and mobile screenshots](docs/screenshots/factory-run.png)
 
 - **Software factory.** Hand openOrchestra a request and a workflow carries it
   from triage through spec, implementation and a review by a second agent to a
@@ -92,7 +92,7 @@ worktrees and agents.
   Multi-repository tasks can run a specialist in each repo and a coordinator
   that hands each repo its part with `oo`. Setup and teardown hooks can prepare
   or clean up worktrees. Archived tasks keep their branches and can be
-  restored from Archived tasks & worktrees in the sidebar.
+  restored from the Archived panel in the sidebar.
 - **Agents work together.** Every agent you open in a task or a project's
   worktree gets an `oo` command: it lists the agents there, asks one a question
   and gets the answer typed into its terminal, and can ask you to let a helper
@@ -130,9 +130,9 @@ worktrees and agents.
 
 ![A factory run paused at its self-review stage, waiting for approval, with the review's verdict and Send feedback and Approve buttons](docs/screenshots/factory-approval.png)
 
-![The embedded Zed editor with Rust syntax highlighting, Git gutter markers, and the file explorer](docs/screenshots/inside-editor.png)
+![The embedded editor showing report.py with Python syntax highlighting and the file selected in the Files rail](docs/screenshots/inside-editor.png)
 
-![The Review panel showing changed files and a diff with word-level highlights](docs/screenshots/embedded-diff.png)
+![The Review panel listing changed files and showing the two lines added to index.html](docs/screenshots/embedded-diff.png)
 
 </details>
 

@@ -16,8 +16,11 @@ impl HarnessWorkspace {
         // comes through here, and lands on it: an open Factory view closes.
         // The focus below goes to the newly selected pane; the view's drafts
         // wait on the workspace for its next opening.
-        self.take_factory_view(cx);
-        self.take_workflows_view();
+        let factory_closed = self.take_factory_view(cx);
+        let workflows_closed = self.take_workflows_view();
+        if factory_closed || workflows_closed {
+            self.rail_after_page_close(cx);
+        }
         self.selection = sel;
         self.menu = None;
         self.tab_context_menu = None;
@@ -428,6 +431,8 @@ impl HarnessWorkspace {
                 .unwrap_or_default();
             self.set_note(format!("restored ‘{name}’"));
         }
+        // The restored project takes the screen.
+        self.archived_projects = None;
         self.refresh(window, cx);
         let name = root
             .file_name()

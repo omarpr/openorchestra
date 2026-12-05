@@ -1,5 +1,5 @@
 //! The PROJECTS section: each repo's group, its main checkout and worktree
-//! rows, and the ARCHIVED list.
+//! rows. Archived projects are listed in their own dialog (`archived_projects`).
 
 use super::*;
 use crate::workspace::plain_scope::row_scope;
@@ -419,7 +419,7 @@ impl HarnessWorkspace {
             })
             // Keep the full name and branch available on hover.
             .tooltip(tip(format!(
-                "{} · {} — right-click to rename, archive or delete",
+                "{} · {}. Right-click to rename, archive or delete",
                 wt.name, wt.branch
             )))
             // Grey while it's being archived or deleted: the busy pill says
@@ -454,106 +454,6 @@ impl HarnessWorkspace {
                     )
                     .child(subtitle),
             )
-    }
-
-    /// The restorable ARCHIVED PROJECTS list at the foot of the sidebar. Each row
-    /// restores its project on click. Rendered only when something is archived.
-    /// The ARCHIVED section: collapsed by default to one header line with a
-    /// count; open, newest first, at most [`ARCHIVED_VISIBLE_ROWS`] tall before
-    /// it scrolls inside itself, so it never crowds out PROJECTS. Only the
-    /// "restore" link restores — a stray click on the row does nothing — and
-    /// "×" drops an entry from the list (files stay on disk).
-    pub(crate) fn render_archived(
-        &self,
-        hx: &HarnessTheme,
-        cx: &mut Context<Self>,
-    ) -> impl IntoElement {
-        let count = div()
-            .flex_none()
-            .text_xs()
-            .font_family(hx.font_mono)
-            .text_color(hx.tx2)
-            .child(self.archived_repos.len().to_string())
-            .into_any_element();
-        let mut section = div()
-            .flex()
-            .flex_col()
-            .flex_none()
-            .child(self.section_header(hx, SidebarSection::Archived, Some(count), cx));
-        if self.section_collapsed(SidebarSection::Archived) {
-            return section;
-        }
-
-        let mut rows = div()
-            .id("archived-scroll")
-            .flex()
-            .flex_col()
-            .max_h(px(ARCHIVED_VISIBLE_ROWS * ARCHIVED_ROW_H))
-            .overflow_y_scroll();
-        // Archiving appends, so the newest is last; show it first.
-        for (ix, root) in self.archived_repos.iter().enumerate().rev() {
-            let name = root
-                .file_name()
-                .map(|s| s.to_string_lossy().into_owned())
-                .unwrap_or_else(|| root.to_string_lossy().into_owned());
-            let restore_root = root.clone();
-            let forget_root = root.clone();
-            rows = rows.child(
-                div()
-                    .flex()
-                    .flex_none()
-                    .items_center()
-                    .gap_2()
-                    .h(px(ARCHIVED_ROW_H))
-                    .px_3()
-                    .hover(|d| d.bg(hx.surface))
-                    .child(
-                        div()
-                            .flex_1()
-                            .min_w_0()
-                            .whitespace_nowrap()
-                            .overflow_hidden()
-                            .text_ellipsis()
-                            .text_sm()
-                            .text_color(hx.tx1)
-                            .child(name),
-                    )
-                    .child(
-                        div()
-                            .id(("archived-restore", ix))
-                            .flex_none()
-                            .px_1()
-                            .rounded_md()
-                            .text_xs()
-                            .text_color(hx.tx2)
-                            .cursor_pointer()
-                            .tooltip(tip("Restore project"))
-                            .hover(|d| d.bg(hx.surface_hover).text_color(hx.tx0))
-                            .child("restore ⤴")
-                            .on_click(cx.listener(move |ws, _, window, cx| {
-                                ws.restore_repo(restore_root.clone(), window, cx);
-                            })),
-                    )
-                    .child(
-                        div()
-                            .id(("archived-forget", ix))
-                            .flex_none()
-                            .px_1()
-                            .rounded_md()
-                            .text_xs()
-                            .text_color(hx.tx2)
-                            .cursor_pointer()
-                            .tooltip(tip("Remove from this list (files stay on disk)"))
-                            .hover(|d| d.bg(hx.surface_hover).text_color(hx.red))
-                            .child("×")
-                            .on_click(cx.listener(move |ws, _, _, cx| {
-                                ws.request_removal(Removal::Archived(forget_root.clone()), cx);
-                            })),
-                    ),
-            );
-        }
-        section = section.child(rows);
-        section
     }
 
     pub(crate) fn render_main_entry(

@@ -583,7 +583,7 @@ pub fn install_menu_actions(cx: &mut gpui::App) {
         with_harness_workspace(cx, |ws, window, cx| ws.cycle_tab(false, window, cx));
     });
     cx.on_action(|_: &ToggleSidebar, cx| {
-        with_harness_workspace(cx, |ws, _, cx| ws.toggle_sidebar(cx));
+        with_harness_workspace(cx, |ws, window, cx| ws.toggle_sidebar(window, cx));
     });
     cx.on_action(|_: &ToggleTools, cx| {
         with_harness_workspace(cx, |ws, window, cx| ws.toggle_diff(window, cx));

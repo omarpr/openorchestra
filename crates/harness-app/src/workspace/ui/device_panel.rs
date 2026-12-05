@@ -39,10 +39,10 @@ const SHOT_RETRY: Duration = Duration::from_millis(500);
 /// shot is still landing.
 const SHOT_WAIT: Duration = Duration::from_millis(100);
 const REDUCED_NOTE: &str =
-    "Reduced frame rate — this Xcode's simulator display API isn't supported";
+    "Reduced frame rate: this Xcode's simulator display API isn't supported";
 /// For a fallback that may pass (no display yet while a device boots, say);
 /// the tooltip says why.
-const RETRY_NOTE: &str = "Reduced frame rate — the live view couldn't start";
+const RETRY_NOTE: &str = "Reduced frame rate: the live view couldn't start";
 
 /// How long the picture area must keep a new size before an emulator is
 /// asked for frames of it (a drag of the panel's edge is one request).

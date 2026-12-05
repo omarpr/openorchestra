@@ -128,7 +128,7 @@ impl HarnessWorkspace {
                             .child(match &c.found {
                                 Some(v) => v.clone(),
                                 None if c.severity == Severity::Required => {
-                                    "required — not found".to_string()
+                                    "required, not found".to_string()
                                 }
                                 None => "not found".to_string(),
                             }),
@@ -194,8 +194,8 @@ impl HarnessWorkspace {
                             .text_ellipsis()
                             .child(match (&a.found, &a.broken) {
                                 (Some(v), _) => format!("{} {v}", a.program),
-                                (None, Some(_)) => format!("{} — installed, but won't start", a.program),
-                                (None, None) => format!("{} — not installed", a.program),
+                                (None, Some(_)) => format!("{}: installed, but won't start", a.program),
+                                (None, None) => format!("{}: not installed", a.program),
                             }),
                     ),
             );
@@ -338,7 +338,7 @@ impl HarnessWorkspace {
                              Each asks you to sign in the first time it runs."
                         }
                         PreflightTab::Requirements if blocked => {
-                            "Install what is marked ✗, then Re-check — no restart needed."
+                            "Install what is marked ✗, then Re-check. No restart needed."
                         }
                         PreflightTab::Requirements if missing => {
                             "Everything required is here. The rest is optional; each line says what it costs."

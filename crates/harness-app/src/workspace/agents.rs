@@ -16,10 +16,9 @@ pub(crate) fn agent_display(kind: &AgentKind) -> String {
         AgentKind::OpenCode => "OpenCode".to_string(),
         AgentKind::Grok => "Grok".to_string(),
         AgentKind::Muse => "Muse Code".to_string(),
-        // Google's own name for it, which also keeps it below Claude Code
-        // and Codex in the alphabetical catalog (out of the box, the top
-        // enabled agent is the new-task default).
-        AgentKind::Antigravity => "Google Antigravity".to_string(),
+        // Google calls it Google Antigravity; the short name is what fits a
+        // menu, and nothing else here is called Antigravity.
+        AgentKind::Antigravity => "Antigravity".to_string(),
         AgentKind::Other(s) => s.clone(),
     }
 }
@@ -83,8 +82,9 @@ pub(crate) fn agent_icon(kind: &AgentKind, size: f32) -> AnyElement {
 /// reorder). The single source the settings list, the ＋ menu and the
 /// new-task default all read, so they can never drift.
 ///
-/// With no saved order: every agent, built-in and custom together, sorted
-/// alphabetically by display name (case-insensitive, ties by key). Agents the
+/// With no saved order: Claude Code, then every other agent, built-in and
+/// custom together, sorted alphabetically by display name
+/// (case-insensitive, ties by key). Agents the
 /// saved order does not name — a built-in added in a later release, a newly
 /// added custom agent — follow the ordered ones in that same base order.
 pub(crate) fn agent_catalog(prefs: &Prefs) -> Vec<AgentKind> {
@@ -97,7 +97,12 @@ pub(crate) fn agent_catalog(prefs: &Prefs) -> Vec<AgentKind> {
             base.push(AgentKind::Other(key.clone()));
         }
     }
-    base.sort_by_cached_key(|k| (agent_display(k).to_lowercase(), k.as_str().to_string()));
+    // Claude Code first, then by name: out of the box the top enabled agent
+    // is the new-task default, so which one that is must not hang on how
+    // the others happen to spell.
+    base.sort_by_cached_key(|k| {
+        (*k != AgentKind::ClaudeCode, agent_display(k).to_lowercase(), k.as_str().to_string())
+    });
     let mut out: Vec<AgentKind> = Vec::with_capacity(base.len());
     for key in &prefs.agent_order {
         if let Some(kind) = base.iter().find(|k| k.as_str() == key.as_str())
@@ -135,7 +140,7 @@ pub(crate) fn enabled_agents(prefs: &Prefs) -> Vec<AgentKind> {
 /// Default agent for a new task, first match wins: the agent starred in
 /// Settings (`prefs.default_agent`) if it exists and is enabled; else the last
 /// used agent if still enabled; else the first enabled agent in the user's
-/// order (Claude Code out of the box, the top of the alphabetical catalog).
+/// order (Claude Code out of the box, which the catalog puts first).
 pub(crate) fn default_enabled_agent(prefs: &Prefs) -> Option<AgentKind> {
     let enabled = enabled_agents(prefs);
     for key in [
@@ -306,9 +311,9 @@ mod agent_prefs_tests {
             names,
             [
                 "Claude Code",
+                "Antigravity",
                 "Codex",
                 "cursor-agent",
-                "Google Antigravity",
                 "Grok",
                 "Kimi",
                 "Muse Code",
@@ -338,8 +343,8 @@ mod agent_prefs_tests {
             names,
             [
                 "Claude Code",
+                "Antigravity",
                 "Codex",
-                "Google Antigravity",
                 "Grok",
                 "Kimi",
                 "Muse Code",
@@ -363,9 +368,9 @@ mod agent_prefs_tests {
                 "pi",
                 "kimi",
                 "claude-code",
+                "antigravity",
                 "codex",
                 "cursor-agent",
-                "antigravity",
                 "grok",
                 "muse",
                 "opencode"
@@ -435,7 +440,7 @@ mod agent_prefs_tests {
                 ..Default::default()
             },
         );
-        assert_eq!(default_enabled_agent(&prefs), Some(AgentKind::Codex));
+        assert_eq!(default_enabled_agent(&prefs), Some(AgentKind::Antigravity));
     }
 
     #[test]

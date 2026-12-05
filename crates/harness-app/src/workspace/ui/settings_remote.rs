@@ -461,7 +461,7 @@ impl HarnessWorkspace {
         // ---- Android IP notice ---------------------------------------------
         if let Some(st) = r.status.as_ref().filter(|s| !s.stale_ip_devices.is_empty()) {
             col = col.child(div().pb_1().text_xs().text_color(hx.amber).child(format!(
-                "{THIS_CAP}'s IP changed — re-add the app on: {}",
+                "{THIS_CAP}'s IP changed. Re-add the app on: {}",
                 st.stale_ip_devices.join(", ")
             )));
         }

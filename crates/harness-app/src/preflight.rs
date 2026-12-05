@@ -182,7 +182,7 @@ pub fn probe_all(
             name: "git",
             severity: Severity::Required,
             found: lookup("git", "--version"),
-            cost: "worktrees, diffs and branch status — the app has nothing to show without it",
+            cost: "worktrees, diffs and branch status; the app has nothing to show without it",
             fix: crate::platform::CURRENT.install.git,
             version_flag: "--version",
         },
@@ -200,8 +200,8 @@ pub fn probe_all(
             name: "an agent CLI",
             severity: Severity::Recommended,
             found: agent_found,
-            cost: "agent tabs fall back to a plain shell — Claude Code, Codex, OpenCode, Kimi, \
-                   Grok, Muse Code or Antigravity, any one of them is enough",
+            cost: "agent tabs fall back to a plain shell; any one of Claude Code, Codex, OpenCode, \
+                   Kimi, Grok, Muse Code or Antigravity is enough",
             fix: Fix::Advice("install any one of them from the Agents tab"),
             version_flag: "--version",
         },

@@ -1,6 +1,6 @@
 ---
 name: openorchestra-oo
-description: Work with the other agents in an openOrchestra task or worktree through the `oo` command — list its agents, ask one a question and get its reply, answer a request typed into your terminal, or ask the user to let a helper agent join. Use only when the HARNESS_OO_TOKEN environment variable is set.
+description: Work with the other agents in an openOrchestra task or worktree through the `oo` command: list its agents, ask one a question and get its reply, answer a request typed into your terminal or ask the user to let a helper agent join. Use only when the HARNESS_OO_TOKEN environment variable is set.
 ---
 
 # Working with other agents: `oo`
@@ -46,7 +46,7 @@ meanwhile; don't poll.
 
 A request for you is typed in as one line:
 
-    [oo] from <sender> (<task>): <text> — reply with: oo reply <id> "<answer>"
+    [oo] from <sender> (<task>): <text> (reply with: oo reply <id> "<answer>")
 
 Answer it with `oo reply <id> "<answer>"` once you have done what it asks (or
 to say you can't). Each request takes one answer.

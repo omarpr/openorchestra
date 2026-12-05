@@ -298,7 +298,7 @@ impl HarnessWorkspace {
                     .px_2()
                     .text_color(hx.amber)
                     .whitespace_nowrap()
-                    .child(format!("… {n} more lines — view the full diff in git"))
+                    .child(format!("… {n} more lines. View the full diff in git"))
                     .into_any_element();
             }
             BodyItem::Note(line) => {

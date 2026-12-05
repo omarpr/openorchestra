@@ -161,7 +161,7 @@ impl ReviewNotes {
         let Some(notes) = self.by_worktree.get(worktree).filter(|n| !n.is_empty()) else {
             return String::new();
         };
-        let mut out = format!("# Review — {branch}\n");
+        let mut out = format!("# Review: {branch}\n");
         let mut current_file: Option<&str> = None;
         for note in notes {
             if current_file != Some(note.file.as_str()) {
@@ -170,7 +170,7 @@ impl ReviewNotes {
             }
             // A list item per note, line number bolded so it survives being
             // skimmed in a rendered view.
-            out.push_str(&format!("- **line {}** — {}\n", note.line, note.body));
+            out.push_str(&format!("- **line {}**: {}\n", note.line, note.body));
         }
         out
     }
@@ -268,9 +268,9 @@ mod tests {
     #[test]
     fn markdown_groups_by_file_under_headings() {
         let md = notes().as_markdown("app/nav", "feat/nav");
-        assert!(md.starts_with("# Review — feat/nav"), "{md}");
+        assert!(md.starts_with("# Review: feat/nav"), "{md}");
         assert_eq!(md.matches("## `src/a.rs`").count(), 1, "{md}");
-        assert!(md.contains("- **line 4** — earlier line"));
+        assert!(md.contains("- **line 4**: earlier line"));
         // Ordering matches the plain-text review and therefore the diff.
         assert!(md.find("src/a.rs").unwrap() < md.find("src/b.rs").unwrap());
     }
@@ -323,7 +323,7 @@ mod tests {
         // save .md — a document for a human
         assert!(
             n.as_markdown("app/nav", "feat/nav")
-                .contains("- **line 12** — this leaks")
+                .contains("- **line 12**: this leaks")
         );
         // clear
         n.clear("app/nav");

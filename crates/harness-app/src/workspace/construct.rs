@@ -19,7 +19,10 @@ impl HarnessWorkspace {
         let archived_path = data_dir.join("archived.json");
         let archived_repos = load_repos(&archived_path);
         let prefs_path = data_dir.join("prefs.json");
-        let prefs = load_prefs(&prefs_path);
+        let mut prefs = load_prefs(&prefs_path);
+        // No page is open at launch: a rail left on Factories would show an
+        // empty panel, so it starts on Tasks.
+        prefs.rail_section = super::ui::rail::section_after_page_close(prefs.rail_section);
         crate::link_routing::set_routing_enabled(prefs.links_in_browser_tab);
         // Off the UI thread: it reads and writes in other tools' folders.
         crate::oo_skill::sync_in_background(prefs.teach_oo);
@@ -266,6 +269,8 @@ impl HarnessWorkspace {
             menu: None,
             project_menu: None,
             reorder_panel: None,
+            stats_popover: false,
+            stats_focus: cx.focus_handle(),
             tab_menu: None,
             tab_context_menu: None,
             diff_base_menu: None,
@@ -281,6 +286,7 @@ impl HarnessWorkspace {
             end_confirm: None,
             merge_dialog: None,
             archived_tasks: None,
+            archived_projects: None,
             restoring_task: None,
             hook_trust: None,
             note: String::new(),

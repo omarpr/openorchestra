@@ -1009,6 +1009,14 @@ impl HarnessWorkspace {
     /// the pane hides its page for it itself, in the same frame
     /// (`BrowserPane::page_visible`).
     pub(crate) fn overlay_open(&self, cx: &App) -> bool {
+        self.stats_popover || self.failure_toast_showing() || self.modal_open(cx)
+    }
+
+    /// The overlays of [`Self::overlay_open`] that take the window over: a
+    /// menu, dialog or screen, not the stats popover or a failure toast.
+    /// The stats popover closes when one opens (at the top of `render`), so
+    /// it never paints over Settings or the like.
+    pub(crate) fn modal_open(&self, cx: &App) -> bool {
         self.tab_menu.is_some()
             || self.tab_context_menu.is_some()
             || self.comment_draft.is_some()
@@ -1028,12 +1036,12 @@ impl HarnessWorkspace {
             || self.agent_activity.is_some()
             || self.factory_reader.is_some()
             || self.archived_tasks.is_some()
+            || self.archived_projects.is_some()
             // Drawn once its loss check is in (`render_end_confirm`).
             || self.end_confirm.as_ref().is_some_and(|c| c.losses.is_some())
             || self.hook_trust.is_some()
             || self.hooks_move.is_some()
             || self.device_shutdown_confirm.is_some()
-            || self.failure_toast_showing()
             || self.zed_modal_open(cx)
             || super::super::ui::app_menu_open()
     }
@@ -1184,6 +1192,14 @@ impl HarnessWorkspace {
             } else {
                 self.settings_focus.restore(window, cx);
             }
+            return;
+        }
+        // The CPU/memory popover keeps the keyboard while it is open, so its
+        // Escape still closes it when something else (a review launch
+        // finding its CLI missing, say) asks for the pane's focus. Closing it
+        // clears the flag first, so the pane gets its focus back then.
+        if self.stats_popover {
+            window.focus(&self.stats_focus, cx);
             return;
         }
         // The Factory reader covers the window, and the Factory view or the

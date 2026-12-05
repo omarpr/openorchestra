@@ -1295,7 +1295,7 @@ mod tests {
         c.announce(
             &target("/b"),
             "(b)".into(),
-            "Codex finished — your turn".into(),
+            "Codex finished. Your turn".into(),
             String::new(),
             true,
             t0,
@@ -1386,7 +1386,7 @@ mod tests {
         c.announce(
             &target("/w"),
             "(app)".into(),
-            "Codex finished — your turn".into(),
+            "Codex finished. Your turn".into(),
             String::new(),
             true,
             t0,
@@ -1430,14 +1430,14 @@ mod tests {
         c.announce(
             &target("/w"),
             "(app)".into(),
-            "Codex finished — your turn".into(),
+            "Codex finished. Your turn".into(),
             String::new(),
             true,
             t0,
         );
         let v = c.tick(t0, None, |_, _| String::new());
         assert_eq!(v.frame, scene::frame_index(Pose::Bow(0), false));
-        assert_eq!(v.lines[0].clone().text, "Codex finished — your turn");
+        assert_eq!(v.lines[0].clone().text, "Codex finished. Your turn");
         let v = c.tick(t0 + BOW_FRAME * (BOW_FRAMES as u32 + 1), None, |_, _| {
             String::new()
         });

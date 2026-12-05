@@ -71,7 +71,7 @@ impl HarnessWorkspace {
                         div()
                             .text_xs()
                             .text_color(hx.tx2)
-                            .child("The diff shows the change — edits happen in the file."),
+                            .child("The diff shows the change. Edits happen in the file."),
                     )
                     .child(
                         div()

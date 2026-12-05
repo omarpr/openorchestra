@@ -3,6 +3,7 @@
 //! and the shared types/struct they render).
 
 pub(crate) mod agent_activity;
+pub(crate) mod archived_projects;
 pub(crate) mod archived_tasks;
 mod center;
 mod chrome;
@@ -30,6 +31,7 @@ mod preflight;
 mod pr_news;
 pub(crate) mod spawn_card;
 mod project_search;
+pub(crate) mod rail;
 mod review_overview;
 mod settings;
 /// `pub(crate)` for `qr_cells` / `parse_port`, which `remote.rs` and the
