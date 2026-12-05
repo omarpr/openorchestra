@@ -193,7 +193,7 @@ Validation in `parse` (each a `BadStageKey`):
   - Default trait implementations return `Err(ForgeError::Unavailable)` so other `Forge` impls (test fakes) still compile.
 - Produces, in `factory_ci.rs`:
   - `pub(crate) enum CiDecision { Wait, Green { no_ci: bool }, Red, Stop(String) }`.
-  - `pub(crate) fn ci_decision(pushed: &str, seen: Option<&HeadChecks>, since_push: Duration) -> CiDecision`: no PR or PR closed/merged → `Stop("the PR was closed")`; `seen.head != pushed` → `Wait` (until the timeout); no checks and `since_push >= 5 min` → `Green { no_ci: true }`; any `Running` → `Wait`; all finished and every check `Skipped` → `Stop("CI skipped every check on the draft PR")`; any `Fail` → `Red`; else `Green { no_ci: false }`; `since_push >= 120 min` while still waiting → `Stop("CI still running after 120 min")`.
+  - `pub(crate) fn ci_decision(pushed: &str, seen: Option<&HeadChecks>, since_push: Duration) -> CiDecision`: no PR or PR closed/merged → `Stop("the PR was closed")` (since 2026-12-05: merged → `Merged`, which ends the run completed; closed → `Stop("the PR was closed without merging")`; no PR → `Stop("the PR was not found")`); `seen.head != pushed` → `Wait` (until the timeout); no checks and `since_push >= 5 min` → `Green { no_ci: true }`; any `Running` → `Wait`; all finished and every check `Skipped` → `Stop("CI skipped every check on the draft PR")`; any `Fail` → `Red`; else `Green { no_ci: false }`; `since_push >= 120 min` while still waiting → `Stop("CI still running after 120 min")`.
   - `pub(crate) fn actions_run_id(url: &str) -> Option<u64>` — from `https://github.com/<o>/<r>/actions/runs/<id>/…`.
   - `pub(crate) fn tail_lines(text: &str, n: usize) -> String` (n = 200).
 - [ ] **Step 1: Write the failing tests:**

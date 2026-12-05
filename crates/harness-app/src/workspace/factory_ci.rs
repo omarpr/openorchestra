@@ -1,6 +1,7 @@
 //! The CI watch's decision: given the head commit the factory pushed and what
-//! the forge reports for the PR, wait, call CI green or red, or stop the run;
-//! and the outputs and failure report a finished watch records. No gpui and
+//! the forge reports for the PR, wait, call CI green or red, end the run on a
+//! PR merged by hand, or stop the run; and the outputs and failure report a
+//! finished watch records. No gpui and
 //! no clock: the forge's answers are passed in, and the caller times the
 //! polls and the reads.
 
@@ -32,6 +33,15 @@ pub(crate) const CI_LOGS_TIMEOUT: Duration = Duration::from_secs(3 * 60);
 /// Why [`ci_decision`] stops a watch whose PR has workflow files but no checks.
 pub(crate) const CI_DID_NOT_START: &str = "CI did not start on the PR";
 
+/// Why [`ci_decision`] stops a watch whose PR was closed without merging.
+pub(crate) const PR_CLOSED: &str = "the PR was closed without merging";
+
+/// Why [`ci_decision`] stops a watch that found no PR.
+pub(crate) const PR_NOT_FOUND: &str = "the PR was not found";
+
+/// The note a watch that found its PR merged ends the run with.
+pub(crate) const PR_MERGED_NOTE: &str = "the PR was merged";
+
 /// The note a stacked item's PR is left a draft with when its CI did not run.
 pub(crate) const NO_CI_STACKED_NOTE: &str =
     "CI did not run on this stacked PR; it runs once the PR below merges";
@@ -48,6 +58,10 @@ pub(crate) enum CiDecision {
     /// leaves the PR a draft.
     NoCiStacked,
     Red,
+    /// The PR was merged (by hand, while the run watched it): there is
+    /// nothing left to watch, mark ready or push, so the run ends,
+    /// completed, whatever its checks say.
+    Merged,
     Stop(String),
 }
 
@@ -63,10 +77,12 @@ pub(crate) fn ci_decision(
     has_workflows: bool,
 ) -> CiDecision {
     let Some(seen) = seen else {
-        return CiDecision::Stop("the PR was closed".to_string());
+        return CiDecision::Stop(PR_NOT_FOUND.to_string());
     };
-    if matches!(seen.state, PrState::Closed | PrState::Merged) {
-        return CiDecision::Stop("the PR was closed".to_string());
+    match seen.state {
+        PrState::Merged => return CiDecision::Merged,
+        PrState::Closed => return CiDecision::Stop(PR_CLOSED.to_string()),
+        PrState::Open | PrState::Draft => {}
     }
     let wait = || {
         if since_push >= CI_TIMEOUT {
@@ -112,6 +128,15 @@ pub(crate) fn ci_decision(
         return CiDecision::Wait;
     }
     CiDecision::Green { no_ci: false }
+}
+
+/// Whether a read of the PR, made before the watch pushes, found it merged:
+/// then nothing is pushed (a Retry of the watch, or a round of CI fixes,
+/// after the PR was merged by hand must not push to its branch) and the run
+/// ends as [`CiDecision::Merged`]. No PR, or a failed read, is not: the push
+/// goes ahead and the watch's polls judge the PR, as before.
+pub(crate) fn pr_merged(read: &Result<Option<HeadChecks>, forge::ForgeError>) -> bool {
+    matches!(read, Ok(Some(seen)) if seen.state == PrState::Merged)
 }
 
 /// Whether the PR of a run with item number `item` is stacked, for its CI:
@@ -306,6 +331,25 @@ pub(crate) fn ci_outputs(
     outputs
 }
 
+/// The outputs of a watch that found its PR (`pr_url`) merged: outcome
+/// `merged`, the PR as `merged`, the note, the checks as last read, and the
+/// `commit` the watch pushed (`None` when it found the PR merged before
+/// pushing).
+pub(crate) fn merged_outputs(
+    pr_url: &str,
+    commit: Option<&str>,
+    checks: &[forge::CheckDetail],
+) -> BTreeMap<String, serde_json::Value> {
+    let mut outputs = ci_outputs("merged", commit.unwrap_or_default(), checks, None, false);
+    if commit.is_none() {
+        outputs.remove("commit");
+    }
+    outputs.insert("pr_url".to_string(), serde_json::json!(pr_url));
+    outputs.insert("pr".to_string(), serde_json::json!("merged"));
+    outputs.insert("note".to_string(), serde_json::json!(PR_MERGED_NOTE));
+    outputs
+}
+
 /// The outputs of a stacked PR's watch whose CI did not run: green, with
 /// `no_ci_stacked` set and the note deliver repeats.
 pub(crate) fn no_ci_stacked_outputs(commit: &str) -> BTreeMap<String, serde_json::Value> {
@@ -418,7 +462,8 @@ mod tests {
             CiDecision::Wait,
             CiDecision::Red,
             CiDecision::Green { no_ci: true },
-            CiDecision::Stop("the PR was closed".into()),
+            CiDecision::Merged,
+            CiDecision::Stop(PR_CLOSED.into()),
         ] {
             assert_eq!(stacked_decision(d.clone(), true), d);
         }
@@ -525,12 +570,70 @@ mod tests {
 
     #[test]
     fn a_closed_pr_stops_the_run() {
-        let stop = CiDecision::Stop("the PR was closed".into());
-        assert_eq!(ci_decision("abc", None, MIN, false), stop);
-        for state in [PrState::Closed, PrState::Merged] {
-            let s = seen("abc", state, &[CheckStatus::Pass]);
+        assert_eq!(
+            ci_decision("abc", None, MIN, false),
+            CiDecision::Stop(PR_NOT_FOUND.into())
+        );
+        let stop = CiDecision::Stop(PR_CLOSED.into());
+        for checks in [&[CheckStatus::Pass][..], &[CheckStatus::Running], &[]] {
+            let s = seen("abc", PrState::Closed, checks);
             assert_eq!(ci_decision("abc", Some(&s), MIN, false), stop);
         }
+        assert_eq!(PR_CLOSED, "the PR was closed without merging");
+    }
+
+    #[test]
+    fn a_merged_pr_ends_the_watch_whatever_its_checks() {
+        // Merged by hand mid-watch: CI running, failed, not started, on a
+        // head we did not push, or past the deadline. None of it matters.
+        let cases = [
+            seen("abc", PrState::Merged, &[CheckStatus::Running]),
+            seen("abc", PrState::Merged, &[CheckStatus::Fail]),
+            seen("abc", PrState::Merged, &[CheckStatus::Pass]),
+            seen("abc", PrState::Merged, &[]),
+            seen("old", PrState::Merged, &[CheckStatus::Pass]),
+        ];
+        for s in &cases {
+            assert_eq!(ci_decision("abc", Some(s), MIN, true), CiDecision::Merged);
+            assert_eq!(ci_decision("abc", Some(s), 121 * MIN, true), CiDecision::Merged);
+            assert_eq!(stacked_decision(ci_decision("abc", Some(s), MIN, true), true), CiDecision::Merged);
+        }
+        let read = ci_read(Some(Ok(Some(cases[0].clone()))), "abc", MIN, false);
+        assert_eq!(read.0, CiDecision::Merged);
+        assert_eq!(read.1, cases[0].checks);
+    }
+
+    #[test]
+    fn a_merged_pr_is_not_pushed_to() {
+        let read = |state| Ok(Some(seen("abc", state, &[])));
+        assert!(pr_merged(&read(PrState::Merged)));
+        for state in [PrState::Open, PrState::Draft, PrState::Closed] {
+            assert!(!pr_merged(&read(state)));
+        }
+        // No PR, or a read that failed: the push goes ahead, as before, and
+        // the watch's polls judge the PR.
+        assert!(!pr_merged(&Ok(None)));
+        assert!(!pr_merged(&Err(forge::ForgeError::CommandFailed {
+            message: "gh: timeout".into(),
+        })));
+    }
+
+    #[test]
+    fn a_merged_watch_records_the_pr_and_says_so() {
+        let checks = vec![check(CheckStatus::Running)];
+        let outputs = merged_outputs(PR_URL, Some("abc"), &checks);
+        assert_eq!(outputs["outcome"], serde_json::json!("merged"));
+        assert_eq!(outputs["pr_url"], serde_json::json!(PR_URL));
+        assert_eq!(outputs["pr"], serde_json::json!("merged"));
+        assert_eq!(outputs["commit"], serde_json::json!("abc"));
+        assert_eq!(outputs["note"], serde_json::json!(PR_MERGED_NOTE));
+        assert_eq!(outputs["checks"][0]["status"], serde_json::json!("running"));
+        assert!(!outputs.contains_key("failures"));
+        // Found merged before the push: no commit was pushed.
+        let outputs = merged_outputs(PR_URL, None, &[]);
+        assert!(!outputs.contains_key("commit"));
+        assert_eq!(outputs["checks"], serde_json::json!([]));
+        assert_eq!(PR_MERGED_NOTE, "the PR was merged");
     }
 
     #[test]
@@ -641,7 +744,7 @@ mod tests {
             read(Err(forge::ForgeError::Unavailable), MIN),
             CiDecision::Stop("the GitHub CLI (gh) is not installed or not signed in".into())
         );
-        assert_eq!(read(Ok(None), MIN), CiDecision::Stop("the PR was closed".into()));
+        assert_eq!(read(Ok(None), MIN), CiDecision::Stop(PR_NOT_FOUND.into()));
     }
 
     #[test]

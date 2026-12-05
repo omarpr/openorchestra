@@ -294,8 +294,15 @@ is narrow (today's rule). App stages show the app glyph, as handoff does now.
 
 - `open_pr` or `watch_ci` push fails (no remote, auth): the run fails with
   the git error, as handoff does today; Retry repeats the stage.
-- The PR is closed or merged by hand while the run is in `watch_ci`: the run
-  fails with "the PR was closed" **(my call)**.
+- The PR is merged by hand while the run is in `watch_ci` (at any poll,
+  whatever its checks say, or before the watch's push on a Retry or after a
+  round of CI fixes): the run ends there, completed, with the PR recorded as
+  merged and the note "the PR was merged". Nothing is pushed or marked ready,
+  and a split idea's next item starts. (Changed 2026-12-05: the first cut
+  failed the run with "the PR was closed", which held the next item.)
+- The PR is closed without merging while the run is in `watch_ci`: the run
+  fails with "the PR was closed without merging" ("the PR was not found"
+  when gh finds none).
 - `deliver` reached with a PR open but the last watch not green (only
   possible in a hand-written workflow): it leaves the PR a draft and finishes
   with a note saying so.

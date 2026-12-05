@@ -25,6 +25,7 @@ Unreleased is empty.
 
 ### Fixed
 
+- A factory PR merged by hand while the run watched its CI failed the run with "the PR was closed", and a split idea's next item stayed waiting on it. The run now ends there as done, the PR shown as merged, and the next item starts. A watch that finds the PR already merged, such as on a Retry, pushes nothing to it. A PR closed without merging still fails the run, now saying so.
 - Closing a tab whose session had already ended could end another tab's session whose name started the same way (tab 1 and tab 12, say). Sessions are now ended by their exact name.
 - A factory stage whose agent hit a usage limit that resets more than 30 minutes away, or shows no reset, waited for hours or days. It now starts over on another installed agent, such as Claude Code instead of Codex, and says so. A short limit is still waited out, and if no other agent can take over the run waits and then parks as before.
 
