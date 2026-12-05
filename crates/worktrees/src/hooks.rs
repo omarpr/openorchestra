@@ -281,11 +281,11 @@ pub fn hook_script_path(phase: HookScriptPhase, data_dir: &Path, repo: &str) -> 
 }
 
 /// Relative path written into generated TOML (`scripts/setup.sh`).
-fn canonical_rel(phase: HookScriptPhase) -> String {
+pub(crate) fn canonical_rel(phase: HookScriptPhase) -> String {
     format!("scripts/{}", phase.file_name())
 }
 
-fn script_template(phase: HookScriptPhase) -> String {
+pub(crate) fn script_template(phase: HookScriptPhase) -> String {
     match phase {
         HookScriptPhase::Start => return START_TEMPLATE.to_string(),
         HookScriptPhase::Stop => return STOP_TEMPLATE.to_string(),
