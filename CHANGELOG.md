@@ -27,6 +27,10 @@ Unreleased is empty.
 - App text reads more plainly: em-dashes and serial commas are gone from labels, tips, notes, notifications, the phone remote and `oo`. A request typed into an agent's terminal now ends `(reply with: oo reply <id> "<answer>")`.
 - Google Antigravity is called **Antigravity** in the agent menus and Settings. Claude Code now stays first in the agent list out of the box, whatever the other agents are named.
 
+### Security
+
+- The `rsa` library in the app moves to 0.10, fixing a timing side channel that could in theory recover a private key (GHSA-c38w-74pg-36hr). It came in through Zed's sign-in code, which openOrchestra carries but doesn't use.
+
 ## 1.9.0 - 2026-12-04
 
 ### Added

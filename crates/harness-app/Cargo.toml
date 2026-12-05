@@ -267,6 +267,12 @@ windows-capture = { git = "https://github.com/zed-industries/windows-capture.git
 tree-sitter-language = { git = "https://github.com/tree-sitter/tree-sitter", rev = "cf5d3a63f9fa069fc32b9a73dc28830e427d5ee0" }
 khronos-egl = { git = "https://github.com/zed-industries/khronos-egl", rev = "42214b36347b108fd9630ca6254b96dde59e04fe" }
 
+[patch."https://github.com/zed-industries/zed.git"]
+# GHSA-c38w-74pg-36hr (rsa < 0.10, Marvin timing attack): zed's rpc crate at
+# the pinned rev still uses rsa 0.9. vendor/zed-rpc is that crate with zed's
+# own upstream fix applied; remove this once the zed rev includes c486b4eb19.
+rpc = { path = "vendor/zed-rpc" }
+
 [profile.dev]
 # Keep target/ small (the zed cone is huge). Bump to "limited" locally if you
 # need backtraces with symbols.
