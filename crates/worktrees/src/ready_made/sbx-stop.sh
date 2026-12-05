@@ -103,6 +103,17 @@ probe() {
 	grep -qF "sandbox '$ID' not found" "$ERR" && return 0
 	return 2
 }
+# jq reads sbx's JSON; without it a sed fallback reads the few fields used.
+# OO_SBX_NO_JQ=1 is for tests.
+HAVE_JQ=0
+command -v jq >/dev/null 2>&1 && HAVE_JQ=1
+[ "${OO_SBX_NO_JQ:-0}" = 1 ] && HAVE_JQ=0
+# Whether stdin is an empty list ([], null or nothing): without jq, only
+# that proves no sandbox exists, as a shell match cannot check JSON.
+empty_list() {
+	case "$(tr -d ' \t\r\n')" in '' | null | '[]') return 0 ;; esac
+	return 1
+}
 # Whether stdin is a whole JSON list, as `ls --json` prints ([] when there
 # are none; null or nothing counts as none too): a cut-off one finds no
 # sandbox, which must not count as "none".
@@ -110,7 +121,7 @@ valid_list() {
 	local s
 	s=$(tr -d ' \t\r\n')
 	case "$s" in '' | null) return 0 ;; esac
-	if command -v jq >/dev/null 2>&1; then
+	if [ $HAVE_JQ = 1 ]; then
 		printf '%s' "$s" | jq -e 'type == "array"' >/dev/null 2>&1
 	else
 		case "$s" in \[*\]) return 0 ;; esac
@@ -118,7 +129,7 @@ valid_list() {
 	fi
 }
 id_by_name() {
-	if command -v jq >/dev/null 2>&1; then
+	if [ $HAVE_JQ = 1 ]; then
 		if [ "$MODE" = cloud ]; then
 			jq -r --arg n "$1" '.[]? | select(.name == $n) | .id // empty' 2>/dev/null | head -n 1
 		else
@@ -242,6 +253,10 @@ if [ -z "$ID" ]; then
 		exit 1
 	fi
 	ID=$(id_by_name "$NAME" <"$OUT")
+	if [ -z "$ID" ] && [ $HAVE_JQ = 0 ] && ! empty_list <"$OUT"; then
+		say "without jq, the list of sandboxes cannot prove $NAME is gone; install jq, then Stop again" >&2
+		exit 1
+	fi
 	if [ -z "$ID" ]; then
 		say "no sandbox named $NAME; nothing to remove"
 		remove_secrets

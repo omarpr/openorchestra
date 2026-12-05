@@ -499,6 +499,49 @@ fn an_empty_list_in_any_form_means_none() {
     }
 }
 
+// Without jq a shell match cannot check JSON: only an empty list proves no
+// sandbox is left; any other list without the name leaves Stop unsure.
+#[test]
+fn stop_without_jq_takes_only_an_empty_list_as_none() {
+    let no_jq = [("OO_SBX_NO_JQ", "1")];
+    for list in [r#"[{"id":"sbx_orphan1","name":}]"#, r#"[{"id":"sbx_other","name":"oo-t-api"}]"#] {
+        let unsure = env(&[]);
+        unsure.started_once();
+        unsure.set("ls.json", list);
+        let (code, out) = unsure.run(&unsure.stop, &no_jq);
+        assert_eq!(code, 1, "{list}: {out}");
+        assert!(out.contains("install jq, then Stop again"), "{out}");
+        assert!(!unsure.report().contains("gone=1"), "{list}");
+        assert!(unsure.state.join("sbx-mode").is_file());
+    }
+    let empty = env(&[]);
+    empty.started_once();
+    empty.set("ls.json", "[]");
+    let (code, out) = empty.run(&empty.stop, &no_jq);
+    assert_eq!(code, 0, "{out}");
+    assert_eq!(empty.report(), "id=\ngone=1\n");
+    // Its own name is still found without jq.
+    let named = env(&[]);
+    named.started_once();
+    named.set("ls.json", r#"[{"id":"sbx_orphan1","name":"oo-t-web","status":"running"}]"#);
+    let (code, out) = named.run(&named.stop, &no_jq);
+    assert_eq!(code, 0, "{out}");
+    assert!(named.stub_file("calls").contains("rm --force sbx_orphan1"));
+}
+
+// After a failed create, a malformed list read without jq does not prove
+// no sandbox was made: the secrets stay for Stop.
+#[test]
+fn an_unconfirmed_create_without_jq_keeps_the_secrets() {
+    let env = env(&[("SBX_SECRETS", "'CF_API_TOKEN=api.cloudflare.com'")]);
+    env.set("create.fail", "");
+    env.set("ls.json", r#"[{"id":"sbx_x","name":}]"#);
+    let (code, out) = env.run(&env.start, &[("CF_API_TOKEN", VALUE), ("OO_SBX_NO_JQ", "1")]);
+    assert_eq!(code, 1, "{out}");
+    assert!(!env.stub_file("calls").contains("secret rm"), "{}", env.stub_file("calls"));
+    assert!(env.state.join("sbx-secrets").is_file());
+}
+
 #[test]
 fn start_with_an_unreadable_list_creates_nothing() {
     let env = env(&[]);

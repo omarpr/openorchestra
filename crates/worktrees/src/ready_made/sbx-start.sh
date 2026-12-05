@@ -133,6 +133,8 @@ esac
 # ---- JSON from sbx: jq when there is one, else sed for the few fields used ---
 HAVE_JQ=0
 command -v jq >/dev/null 2>&1 && HAVE_JQ=1
+# For tests: as if there were no jq.
+[ "${OO_SBX_NO_JQ:-0}" = 1 ] && HAVE_JQ=0
 # The id (cloud) or name (local) of the sandbox named $1, from `ls --json` on stdin.
 id_by_name() {
 	if [ $HAVE_JQ = 1 ]; then
@@ -147,6 +149,12 @@ id_by_name() {
 		tr '{' '\n' | tr '}' '\n' | grep -E "\"name\": *\"$1\"" |
 			sed -nE "s/.*\"$field\": *\"([^\"]*)\".*/\1/p" | head -n 1
 	fi
+}
+# Whether stdin is an empty list ([], null or nothing): without jq, only
+# that proves no sandbox exists, as a shell match cannot check JSON.
+empty_list() {
+	case "$(tr -d ' \t\r\n')" in '' | null | '[]') return 0 ;; esac
+	return 1
 }
 # Whether stdin is a whole JSON list, as `ls --json` prints ([] when there
 # are none; null or nothing counts as none too): a cut-off one finds no
@@ -543,7 +551,9 @@ else
 			if LS=$("${SBX[@]}" ls --json 2>/dev/null) && printf '%s' "$LS" | valid_list; then
 				ID=$(printf '%s' "$LS" | id_by_name "$NAME")
 				[ -n "$ID" ] && break
-				none_made=1
+				if [ $HAVE_JQ = 1 ] || printf '%s' "$LS" | empty_list; then
+					none_made=1
+				fi
 			fi
 			sleep 2
 		done
