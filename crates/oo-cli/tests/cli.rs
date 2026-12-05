@@ -541,7 +541,12 @@ fn reads_url_from_hub_json() {
         .all(|s| !s.headers.contains_key("authorization")));
 
     // A hub.json pointing off this machine is refused before connecting.
-    write_hub_json(&dir, "http://192.0.2.1:80", std::process::id() as u64, "x");
+    write_hub_json(
+        &dir,
+        "http://192.0.2.1:80",
+        std::process::id() as u64,
+        &r.stub.nonce,
+    );
     assert_eq!(oo(&r.env, &["tasks"]).0, 5);
 
     // Nothing listening there any more (the app quit without cleaning up).
@@ -553,7 +558,7 @@ fn reads_url_from_hub_json() {
         &dir,
         &format!("http://{gone}"),
         std::process::id() as u64,
-        "x",
+        &r.stub.nonce,
     );
     assert_eq!(oo(&r.env, &["tasks"]).0, 5);
 
