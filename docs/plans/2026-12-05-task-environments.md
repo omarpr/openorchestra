@@ -161,6 +161,7 @@ a key wins. The app watches the file.
 - `stale=1`: the environment is showing older code than the worktree.
   `stale=0` clears it once the environment has caught up.
 - `expires=`: when the backend will end the environment, in epoch seconds.
+  An empty `expires=` clears it when the script no longer knows.
 - `gone=1`: the script has confirmed that nothing is left on the backend.
 
 A snapshot script cannot see edits made after it deployed, so `stale=1` alone
@@ -564,6 +565,8 @@ Each one is its own design, plan and PR.
      same `ttl --json` (the ceiling was not tested). While it is down and
      the script is retrying, `expires_at` stops moving and is the real
      end, so report that, and switch back to the ceiling on reconnect.
+     If `ttl --json` cannot be read while the master is down, report an
+     empty `expires=` so the task does not keep showing the ceiling.
    - **Stop** runs `sbx --no-input --cloud rm --force <id>`, retrying for a
      minute or two, and treats `not found` as success too. A 0 exit from
      `rm` is not enough: it can exit 0 while the deletion is still going
