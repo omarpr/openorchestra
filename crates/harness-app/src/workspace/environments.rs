@@ -99,6 +99,10 @@ pub(crate) struct EnvStopJob {
     /// The launch (tab id) the run found open and stopped, or tried to:
     /// with `any_launch`, not always `key`'s.
     stopped: Arc<OnceLock<u64>>,
+    /// An archive's stop that shares a Stop of one launch: run when that
+    /// finds its launch no longer open, so a launch put back meanwhile is
+    /// still stopped. Not shared with the clones it was made from.
+    fallback: Option<Box<EnvStopJob>>,
 }
 
 /// How a stop went: `Ok(true)` when it stopped a launch and closed its
@@ -123,13 +127,35 @@ impl EnvStopJob {
             end_session: crate::tmux::kill_session_exact,
             result: Arc::default(),
             stopped: Arc::default(),
+            fallback: None,
         }
+    }
+
+    /// This job, shared with a Stop of one launch, as an archive's or
+    /// removal's: should that Stop find its launch no longer open (a
+    /// failed Redeploy put the one before back), it then stops the launch
+    /// open as it runs. A Stop that closed the record leaves it nothing.
+    fn for_end(&self) -> Self {
+        let mut job = self.clone();
+        if !self.any_launch {
+            let mut fallback = self.clone();
+            fallback.any_launch = true;
+            fallback.result = Arc::default();
+            fallback.stopped = Arc::default();
+            job.fallback = Some(Box::new(fallback));
+        }
+        job
     }
 
     /// The launch its result is about: the one the run found open, else
     /// its own (it never got to read the record, or found nothing).
     pub(crate) fn launch(&self) -> u64 {
-        self.stopped.get().copied().unwrap_or(self.key.tab_id)
+        self.fallback
+            .as_ref()
+            .and_then(|f| f.stopped.get())
+            .or(self.stopped.get())
+            .copied()
+            .unwrap_or(self.key.tab_id)
     }
 
     /// Run the stop, or wait for the run a clone started. Blocking: run
@@ -142,8 +168,17 @@ impl EnvStopJob {
     ///
     /// A stop that succeeds closes the record before it lets go of the
     /// gate, so a stop of the same launch the other instance was waiting
-    /// to run finds it closed and runs nothing again.
+    /// to run finds it closed and runs nothing again. An end's job that
+    /// shares a Stop then runs its fallback ([`Self::for_end`]).
     pub(crate) fn run(&self) -> StopResult {
+        let result = self.run_once();
+        match &self.fallback {
+            Some(fallback) if result == Ok(false) => fallback.run(),
+            _ => result,
+        }
+    }
+
+    fn run_once(&self) -> StopResult {
         self.result
             .get_or_init(|| {
                 let Some(_hold) = self.gate.hold(GATE_WAIT) else {
@@ -1712,7 +1747,8 @@ impl HarnessWorkspace {
 
     /// The task is being archived or removed: what to stop first, marked
     /// Stopping. A stop of the same launch already in flight is shared, so
-    /// the end waits for it. Each Start tab is taken out of its pane now,
+    /// the end waits for it, then stops the launch open should that stop
+    /// have found its own gone ([`EnvStopJob::for_end`]). Each Start tab is taken out of its pane now,
     /// so the pane teardown leaves its session for the stop, which ends it
     /// after the stop script ran. Its pending auto-start goes. An archived
     /// task's records were stopped when it was archived, so removing it
@@ -1741,7 +1777,7 @@ impl HarnessWorkspace {
         let mut jobs = Vec::new();
         for rec in recs {
             let job = match self.envs.stops.get(&rec.name) {
-                Some(job) if job.key.tab_id == rec.tab_id => job.clone(),
+                Some(job) if job.key.tab_id == rec.tab_id => job.for_end(),
                 // In flight for an older launch: this one waits for it.
                 Some(_) => EnvStopJob::new(&self.data_dir, &rec, self.envs.gate(&rec.name), true),
                 None => match self.env_stop_job(&rec.name, true) {
@@ -2289,6 +2325,39 @@ mod tests {
             assert_eq!(fs::read_to_string(&runs).unwrap(), "ran\n");
             assert!(ended_here(pane).contains(&crate::tmux::session_name(pane, 3)));
             assert!(!EnvStore::load(tmp.path()).get("e").unwrap().open);
+        }
+
+        #[test]
+        fn an_archive_sharing_a_stop_still_stops_the_launch_put_back() {
+            let tmp = tempfile::tempdir().unwrap();
+            let pane = "task:k:member:w";
+            let runs = tmp.path().join("runs");
+            let stop = format!("#!/bin/sh\necho ran >> '{}'\n", runs.display());
+            let mut r = saved(tmp.path(), pane, Some(&stop));
+            // Stop was pressed for launch 9, then the archive shared it; a
+            // failed Redeploy put launch 3 back before the Stop ran.
+            let mut seen = r.clone();
+            seen.tab_id = 9;
+            let manual = job(tmp.path(), &seen, Gate::new());
+            let archive = manual.for_end();
+            r.tab_id = 3;
+            save(tmp.path(), &r);
+            assert_eq!(manual.run(), Ok(false), "the Stop is of launch 9 only");
+            assert_eq!(archive.run(), Ok(true));
+            assert_eq!(archive.launch(), 3);
+            assert_eq!(fs::read_to_string(&runs).unwrap(), "ran\n");
+            assert!(!EnvStore::load(tmp.path()).get("e").unwrap().open);
+            // A Stop that stopped its own launch leaves the archive nothing:
+            // the script runs once.
+            let tmp = tempfile::tempdir().unwrap();
+            let runs = tmp.path().join("runs");
+            let stop = format!("#!/bin/sh\necho ran >> '{}'\n", runs.display());
+            let r = saved(tmp.path(), pane, Some(&stop));
+            let manual = job(tmp.path(), &r, Gate::new());
+            let archive = manual.for_end();
+            assert_eq!(archive.run(), Ok(true));
+            assert_eq!(manual.run(), Ok(true), "one shared run");
+            assert_eq!(fs::read_to_string(&runs).unwrap(), "ran\n");
         }
 
         #[test]
