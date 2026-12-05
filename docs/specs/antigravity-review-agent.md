@@ -1,275 +1,496 @@
-# Antigravity as a factory review agent (OO-7)
+# More review agents: Antigravity, Muse, OpenCode and Kimi (OO-7)
 
 ## Problem
 
 Linear OO-7 asks to "support more agents as other agents for review,
-specially antigravity using agy". Today a factory run's review stage (an
-`agent: other` stage, picked in New Task's **Review agent** list) can only
-run on Claude Code, Codex or pi. The list hides every other installed agent
-because `factory_supported` covers only those three.
+specially antigravity using agy". Two surfaces review work today, and both
+offer only a few agents:
 
-Antigravity (`agy`) is already a full agent kind in the app: it has a
-runtime, a status hook shim, unattended args, an install entry and an icon.
-What is missing is the factory's ability to drive it. That means handing
-it a stage prompt, the stage's model and effort, and a folder it trusts
-without asking. The requester wants Antigravity first. "More agents" is
-read as making the mechanism per-agent, so others can follow (see Open
-questions).
+- **The factory's review stage.** An `agent: other` stage (the Ready PR
+  workflow's `self_review`), picked in New Task's **Review agent** list.
+  It runs only on Claude Code, Codex or pi, because `factory_supported`
+  covers only those three: the factory hands a stage its prompt as
+  `-- <prompt>`, and the other CLIs open a session differently.
+- **The Review overview's one-shot reviewer** (`ReviewCli`: Codex, Claude
+  Code, pi, Grok), picked in Settings → Review.
+
+The requester decided:
+- Antigravity (`agy`) is added to **both** surfaces.
+- "More agents" also means **Muse, Kimi and OpenCode** as factory agents.
+  Grok is not part of this change.
+- An Antigravity task can itself **Run as factory**, not only review.
+
+Each of these agents already exists in the app as a full agent kind
+(runtime, status hook or terminal-only, unattended args, install entry,
+icon). What is missing is the factory's ability to drive each one: hand it
+a stage turn, the stage's model and effort, and a folder it trusts without
+asking. For Antigravity the Review overview also needs a read-only headless
+launch.
+
+This is four pieces of work. They are planned as four pull requests (see
+Delivery).
 
 ## Behavior
 
-1. **New Task → Run as factory → Review agent.** When `agy` is installed,
-   the list reads: Other agent, Same as the task, then each installed agent
-   the factory can drive, now including **Antigravity**, in the existing
-   order of `installed`. Picking it makes every `agent: other` stage of the
-   run (the Ready PR workflow's `self_review`) run on Antigravity.
-2. **The review stage opens an Antigravity tab** titled like any stage tab.
-   It starts on the stage's instructions at once, without the user typing
-   anything:
-   - Guarded workflow: `agy --mode accept-edits -i "<stage turn>"`, plus
-     `--model`/`--effort` when the stage sets them. Antigravity shows its
-     own folder-trust prompt in a new worktree, as Claude Code does under
-     guarded. The user answers it.
-   - Unattended workflow: `agy --dangerously-skip-permissions --settings
-     '{"trustedWorkspaces":["<worktree real path>"]}' -i "<stage turn>"`,
-     plus model and effort flags. No trust prompt and no permission prompts.
-     Nothing is written to the owner's `~/.gemini/antigravity-cli/settings.json`.
-3. **The stage turn** is one `-i` argument. Its text is the factory launch
-   line ("Read and follow the openOrchestra factory instructions in
-   `<prompt.md>`."). When the task has a context file, a blank line and
-   "The task's context is in `<path>`." follow. No second `-i` is sent: the
-   task-context opener that a plain Antigravity tab gets is not added to a
-   stage launch. `HARNESS_TASK_CONTEXT` is still set in the env.
-4. **Model and effort.** agy's model ids already carry an effort tier
-   (`gemini-4-neon-high`, `claude-opus-5-5-low`: see `agy models`), and
-   agy drops **both** flags and uses its default model when `--model` and
-   `--effort` disagree. So:
-   - A stage with a `model` gets `--model <value>` only. Its `effort`, if
-     any, is not passed: the model id decides the tier.
-   - A stage with only an `effort` gets `--effort <value>`. The Ready PR
-     workflow's `self_review` sets `effort: high`, so this is the
-     common case.
-   - Values pass as written. An unknown effort (for example Codex's
-     `minimal`) or model does not stop the launch: agy prints a warning
-     in its tab and uses its default model.
-5. **The run proceeds as with any agent.** The stage ends when it writes
-   `result.json`. Idle, stall and nudge handling use Antigravity's
-   best-effort status hook. If the hook could not be installed (the repo
-   tracks `.agents/hooks.json`, or `.agents` is a symlink), the stage still
-   runs. The factory then relies on the result file and its quiet clocks,
-   with no pill. agy's hooks have no "waiting on you" event, so a guarded
-   stage sitting at a permission prompt looks quiet, not Waiting, and is
-   handled by the same quiet-clock and screen rules as any quiet agent.
-6. **An Antigravity task can itself run as factory.** "Run as factory" is
-   offered when the task's agent is Antigravity, and every stage then runs
-   on agy. The default "Other agent" for such a task stays Codex. This
-   follows from widening one predicate (see Decisions).
-7. **Workflow files and the workflow editor** accept `agent: antigravity` on
-   an agent stage. The editor's Agent picker offers **Antigravity**. Its
-   Effort picker offers `low`, `medium`, `high`, `xhigh` and `max`. Its Model
-   picker offers Default plus any value already in the file (no Antigravity
-   model catalog in this change).
-8. **Refusals.** The start refusal for a task agent the factory cannot run
-   reads: "The factory cannot run {agent} yet. Use Claude Code, Codex, pi or
-   Antigravity." The per-stage refusals stay as they are. They cover an
-   agent that isn't installed, one with a custom launch command, and one
-   that can't run unattended.
+### New Task and workflows
 
-Edge cases:
-- Antigravity not installed: it is not listed in Review agent. A workflow
-  that names it is refused with "… needs Antigravity, which isn't
-  installed".
-- Antigravity with a custom launch command (Settings → Agents): refused
-  as for any other agent ("… with a custom launch command").
-- A run whose review agent is Antigravity, reloaded by an **older build**
-  sharing `~/.openorchestra`: the older parser rejects
-  `agent: antigravity` in the run's blueprint snapshot and fails the run.
-  This is accepted; Dev and release builds share state already.
-- A relaunch of an Antigravity stage tab without a stage turn (the
-  restart path's `--continue`, see `continue_next_agent` in
-  `agent_restart.rs`) carries neither the unattended args nor the
-  `--settings` trust. agy then shows its trust prompt again in that
-  worktree, and the run waits on the user. That is the cost of writing no
-  trust to disk. The implementer must read the factory's own relaunch
-  paths (reload, stall recovery, Retry) and confirm which of them go
-  through a `FirstTurn::Stage` (and so get the args) and which do not.
-  The finding goes in the PR description; changing the restart path is not
-  in scope.
+1. **Review agent list.** New Task → Run as factory → Review agent reads:
+   Other agent, Same as the task, then each installed agent the factory can
+   drive, in the existing order of `installed`. After this change that is
+   Claude Code, Codex, pi, Antigravity, Muse, OpenCode and Kimi (when
+   installed). Grok is still not listed. Picking one makes every
+   `agent: other` stage of the run use it. The default "Other agent" is
+   unchanged: Codex, or Claude Code on a Codex task.
+2. **Run as factory** is offered when the task's own agent is any of those
+   seven. Every stage then runs on that agent.
+3. **Workflow files** accept `agent: antigravity`, `agent: muse`,
+   `agent: opencode` and `agent: kimi` on an agent stage. The workflow
+   editor's Agent picker offers Antigravity, Muse, OpenCode and Kimi. Its
+   Effort picker offers, per agent:
+   - Antigravity: `low`, `medium`, `high`, `xhigh`, `max`.
+   - Muse: `none`, `minimal`, `low`, `medium`, `high`, `xhigh`, `max`,
+     `ultra`.
+   - OpenCode and Kimi: no effort levels (they have no effort flag).
+   The Model picker offers Antigravity's model catalog (from `agy models`,
+   the same catalog Settings → Review uses). For Muse, OpenCode and Kimi it
+   offers Default plus any value already in the file.
+4. **Refusals.** The start refusal for a task agent the factory cannot run
+   reads: "The factory cannot run {agent} yet. Pick another agent for this
+   task." The per-stage refusals stay as they are (not installed, custom
+   launch command, no unattended mode). One is added for Kimi: "{stage}
+   needs Kimi, which the factory can only start in a tmux session" when the
+   app runs without tmux (see Kimi below).
+
+### How each agent's stage starts
+
+Every stage tab starts on the stage's instructions at once, without the
+user typing anything. The **stage turn** is the factory launch line ("Read
+and follow the openOrchestra factory instructions in `<prompt.md>`."). For
+an agent that takes the task context as its opening message instead of a
+system prompt (Antigravity, Muse, OpenCode and Kimi), the task context is
+**not** sent as a second opener. When the task has a context file, the
+turn gains "The task's context is in `<path>`." after a blank line (a space
+instead of the blank line for Kimi, whose turn is typed as one line).
+`HARNESS_TASK_CONTEXT` is still set in the env for every agent.
+
+| Agent | Opener | Model | Effort | Folder trust, unattended | Folder trust, guarded |
+|---|---|---|---|---|---|
+| Antigravity | `-i <turn>` | `--model m` | `--effort e`, only when no model is set | `--settings '{"trustedWorkspaces":["<real path>"]}'` per launch | agy asks; the user answers |
+| Muse | `-- <turn>` | `--model m` | `--reasoning-effort e` | `--trust-workspace` (already in its unattended args) | Muse asks; the user answers |
+| OpenCode | `--prompt <turn>` | not passed | not passed | none needed | none needed |
+| Kimi | typed in once Kimi is up | `-m m` | not passed | pre-trusted in Kimi's own trust store, taken back later | Kimi asks; the user answers, then the turn is typed |
+
+Details per agent:
+
+5. **Antigravity.**
+   - Guarded: `agy --mode accept-edits [--model m | --effort e] -i "<turn>"`.
+   - Unattended: `agy --dangerously-skip-permissions --settings
+     '{"trustedWorkspaces":["<worktree real path>"]}' [--model m | --effort
+     e] -i "<turn>"`. No trust prompt, no permission prompts, and nothing is
+     written to the owner's `~/.gemini/antigravity-cli/settings.json`.
+   - agy's model ids already carry an effort tier (`gemini-4-neon-high`),
+     and agy drops **both** flags and uses its default model when `--model`
+     and `--effort` disagree. So a stage with a `model` gets `--model`
+     only, and a stage with only an `effort` gets `--effort` (the Ready PR
+     `self_review` sets `effort: high`, so that is the common case).
+   - Unknown values do not stop the launch: agy warns in its tab and uses
+     its default model.
+6. **Muse.** `muse [unattended args] [--model m] [--reasoning-effort e] --
+   "<turn>"`. Its hooks overlay (`-c hooks=…`) stays in front, as now.
+   Under guarded, Muse shows "Do you trust this workspace?" in a new
+   worktree, and the user answers it.
+7. **OpenCode.** `opencode [--auto] --prompt "<turn>"`, through the
+   existing `opencode-remote-launch.mjs` launcher. The turn is submitted at
+   once and the TUI stays open. A stage's `model` and `effort` are ignored
+   on OpenCode: its TUI has no flag for either (`--model` is refused, and a
+   `model` key in its inline config was not honored). OpenCode showed no
+   folder-trust prompt.
+8. **Kimi.** Kimi's TUI takes no opening prompt (`-p` is non-interactive
+   only), so the stage turn is **typed in**:
+   - The tab launches `kimi [--auto] [-m m]`. Once Kimi is in the
+     foreground and has settled, the app types the turn as one line and
+     presses Enter, as it already does for `oo` helpers.
+   - Before typing, the app reads the pane. While it shows Kimi's "Trust
+     this folder?" question, it does not type. It checks again every second
+     until the question is gone or the tab closes. Under guarded the user
+     answers it. Under unattended the folder was pre-trusted (below), so
+     the question shows only if that failed, and the run then visibly waits
+     on the user instead of typing into a menu.
+   - Unattended pre-trust: before launch the app writes
+     `~/.kimi-code/workspace-trust/wd_<folder name>_<first 12 hex of
+     sha256(real path)>` containing `{"root":"<real path>","trustedAt":<ms>}`,
+     unless that file already exists. It lists the file in the pre-trust
+     ledger, and the sweep deletes it once the worktree is gone, as for
+     Claude Code and Codex.
+   - Kimi has no status hook (terminal-only), so the factory sees the
+     stage only through `result.json`, its quiet clocks and the screen
+     rules.
+   - Without tmux nothing can be typed in, so a Kimi stage is refused at
+     start (Behavior 4).
+9. **The run proceeds as with any agent.** The stage ends when it writes
+   `result.json`. Idle, stall and nudge handling use each agent's status
+   signal (best-effort hooks for Antigravity and Muse, OpenCode's TUI
+   plugin, none for Kimi). If a hook could not be installed, the stage
+   still runs on the result file and the quiet clocks. agy's hooks have no
+   "waiting on you" event, so a guarded agy stage at a permission prompt
+   looks quiet, not Waiting.
+
+### Review overview (Settings → Review)
+
+10. **Antigravity is a Review overview CLI.** Settings → Review lists
+    Antigravity after Grok. Its model list comes from `agy models`. The
+    overview runs:
+    `agy --sandbox --disable-slash-commands --settings
+    '{"permissions":{"deny":["command(*)","write_file(*)","mcp(*)","execute_url(*)","unsandboxed(*)"]}}'
+    [--model m]`, with the review prompt on **stdin** and no `--print`
+    flag. agy runs headless when stdin is not a terminal. `--print` takes
+    the prompt as its own value and can't read stdin, and a review prompt
+    is too long for argv.
+    - It can read files. It cannot write files, run shell commands, use
+      MCP tools or fetch URLs.
+    - It **can still search the web.** No permission rule or flag found so
+      far blocks agy's web search (`search_web(*)` did not match). The
+      implementer looks for a setting that does (see Approach). If none
+      exists, the Settings → Review hint for Antigravity says "Antigravity
+      may search the web while it reviews."
+11. **"Chat about this"** on an Antigravity overview opens an Antigravity
+    tab whose first turn is the report, sent as `-i "<turn>"` with the
+    review's model. The task context opener is not sent beside it.
+12. **The workflow chat** (Workflows page) refuses Antigravity like pi and
+    Grok: "Antigravity can't limit its edits to the workflow."
+
+### Edge cases
+
+- An agent that isn't installed is not listed in Review agent. A workflow
+  that names it is refused with "… needs {agent}, which isn't installed".
+- An agent with a custom launch command (Settings → Agents) is refused as
+  now ("… with a custom launch command").
+- A run whose stage agent is one of the new kinds, reloaded by an **older
+  build** that shares `~/.openorchestra`, fails: the older parser rejects
+  `agent: antigravity` (and the others) in the run's blueprint snapshot.
+  This is accepted. Dev and release builds already share state.
+- **Relaunches.** A stage tab relaunched without a stage turn (the restart
+  path's continue, see `continue_next_agent` in `agent_restart.rs`)
+  carries neither the unattended args, Antigravity's `--settings` trust nor
+  a retyped Kimi turn. agy then shows its trust prompt again, and the run
+  waits on the user. That is the cost of writing no trust to disk for agy.
+  The implementer reads the factory's own relaunch paths (reload, stall
+  recovery, Retry), confirms which go through a `FirstTurn::Stage` (and so
+  get the args, the trust and, for Kimi, a typed turn) and lists them in the
+  PR description. Changing the restart path is not in scope.
+- A worktree folder whose name holds characters Kimi rewrites in its trust
+  file name: if the pre-trust file name does not match Kimi's, Kimi asks
+  and the run waits on the user (Behavior 8). The implementer checks one
+  folder name with a space and a dot.
 
 ## Approach
 
-**`crates/factory/src/blueprint.rs`** (~line 535): add `"antigravity"` to
-the stage `agent` allow-list. This is required, not optional:
-`with_review_agent` writes the picked kind's name into the run's blueprint
-snapshot, and `load_blueprint_snapshot` re-parses it on every load. Update
-the error test that lists the allowed names, if one does.
+### Shared (PR 1)
 
-**`crates/factory/src/edit.rs`**: add `AGY_EFFORTS = ["low", "medium",
-"high", "xhigh", "max"]` and an `Some("antigravity")` arm in
-`effort_levels`. The union for `other`/`None` is unchanged, since these
-values are already in it.
+**`crates/factory/src/blueprint.rs`** (~line 535): add `"antigravity"`,
+`"muse"`, `"opencode"` and `"kimi"` to the stage `agent` allow-list. This
+is required, not optional: `with_review_agent` writes the picked kind's name
+into the run's blueprint snapshot, and `load_blueprint_snapshot` re-parses
+it on every load. Update any test that lists the allowed names.
 
-**`crates/harness-app/src/workspace/factory.rs`**:
-- `factory_supported`: add `AgentKind::Antigravity`. Rewrite its doc
-  comment: it no longer means "takes `-- <prompt>`" but "the factory can
-  hand it a stage turn" (see `first_prompt_args` below).
-- `stage_flags`: for `AgentKind::Antigravity`, `--model m` when a model
-  is set (and no `--effort`), else `--effort e` when an effort is set
-  (Behavior 4). Say why in a comment.
-- The start refusal string (~line 5631) as in Behavior 8.
-- `review_agent_options`, `refusal_with`, `factory_offered` and
-  `stage_agent` need no change beyond the predicate.
+**`crates/factory/src/edit.rs`**: add `AGY_EFFORTS` and `MUSE_EFFORTS`
+(values in Behavior 3) and arms in `effort_levels` for `antigravity`,
+`muse`, `opencode` and `kimi` (the last two return an empty list). The
+union for `other`/`None` is unchanged.
 
-**`crates/agent-runtime`** (the launch rules live with each agent):
-- `antigravity.rs`: a `pub(crate) const PROMPT_FLAG: &str = "-i"`, which
-  replaces or aliases `task_context::ANTIGRAVITY_PROMPT_FLAG` (one
-  definition).
-- `lib.rs`: `pub fn first_prompt_args(kind, prompt) -> Option<Vec<String>>`.
-  It returns `["--", prompt]` for Claude Code, Codex and pi,
-  `["-i", prompt]` for Antigravity and `None` for the rest.
+**`crates/agent-runtime`** (launch rules live with each agent):
+- `lib.rs`: `pub enum Opener { Args(Vec<String>), Typed }` and
+  `pub fn stage_opener(kind, prompt) -> Option<Opener>`:
+  `Args(["--", p])` for Claude Code, Codex, pi and Muse; `Args(["-i", p])`
+  for Antigravity; `Args(["--prompt", p])` for OpenCode; `Typed` for Kimi;
+  `None` for Grok and `Other`. Each module keeps its flag as a const
+  (`antigravity::PROMPT_FLAG = "-i"` replaces
+  `task_context::ANTIGRAVITY_PROMPT_FLAG`; `opencode::PROMPT_FLAG =
+  "--prompt"`).
 - `lib.rs`: `pub fn unattended_trust_args(kind, worktree_real_path) ->
-  Vec<String>`. It returns `["--settings", "{\"trustedWorkspaces\":[<json
-  string>]}"]` for Antigravity, built with `serde_json` so the path is
-  escaped, and is empty for every other kind. Claude and Codex keep their
-  config-file pre-trust in `factory_trust.rs`, which is not changed.
-- `apply_task_context`: unchanged for plain tabs.
+  Vec<String>`: `["--settings", "{\"trustedWorkspaces\":[<json string>]}"]`
+  for Antigravity, built with `serde_json` so the path is escaped; empty
+  for every other kind.
+- `task_context.rs`: `pub fn context_rides_opener(kind) -> bool`, true for
+  the kinds whose `apply_task_context` arm pushes the context as an opening
+  prompt (Antigravity, Muse, OpenCode, `Other`), and for Kimi (see PR 4).
 
 **`crates/harness-app/src/workspace/state.rs`**:
-- `FirstTurn::apply` takes the kind. `Stage` uses
-  `agent_runtime::first_prompt_args(kind, prompt)`. `Brief` and `Helper`
-  keep `--` exactly as now; they are only used for kinds that
-  `takes_first_prompt`, and that list is not widened here.
-- In `AgentLaunchPrep::resolve`, a `Stage` first turn on Antigravity
-  sets `HARNESS_TASK_CONTEXT` in the env but skips the context's `-i`
-  arg. The stage prompt gains the "The task's context is in `<path>`."
-  line when `context_path` is `Some`. Do this in one place, for example a
-  small helper that returns the context handling for (kind, first turn),
-  so the "one `-i`" rule is unit-testable without launching anything.
-- The unattended branch: after `unattended_launch_args`, append
-  `unattended_trust_args(&self.kind, &real_path(&self.path))`. Reuse
-  `factory_trust`'s real-path helper, or move it somewhere shared.
-  Antigravity's trust check compares real paths: `/tmp/x` showed as
-  `/private/tmp/x`.
-- Argument order for an unattended Antigravity stage: `[--dangerously-skip-permissions,
-  --settings, <json>, --model, m | --effort, e, -i, <turn>]`. agy uses Go
-  flag parsing, so every flag must come before the end of options.
+- `FirstTurn::apply` takes the kind. `Stage` uses `stage_opener`: `Args`
+  are appended after the flags; `Typed` appends only the flags and leaves
+  the turn for the typing step (PR 4). `Brief` and `Helper` keep `--`
+  exactly as now (only for `takes_first_prompt` kinds, not widened here).
+- In `AgentLaunchPrep::resolve`: when there is a first turn (Stage or
+  Review) and `context_rides_opener(kind)`, set `HARNESS_TASK_CONTEXT` in
+  the env but do not call the context's arg-adding part of
+  `apply_task_context`. For a Stage, add the "The task's context is in
+  `<path>`." line to the turn when `context_path` is `Some`. Put this in one
+  small helper returning the context handling for (kind, first turn), so
+  "one opener" is unit-testable without launching.
+- Unattended branch: after `unattended_launch_args`, append
+  `unattended_trust_args(&self.kind, &real_path(&self.path))`, reusing
+  `factory_trust::real_path`.
+- Argument order for an unattended Antigravity stage:
+  `[--dangerously-skip-permissions, --settings, <json>, --model m | --effort
+  e, -i, <turn>]`. agy uses Go flag parsing, so every flag precedes the
+  prompt.
 
-**`crates/harness-app/src/workspace/workflow_edit.rs`**:
-- `AGENT_CHOICES` gains `Some("antigravity")`, so the array grows to 6.
-- `agent_label` gains "Antigravity".
-- `model_cli` stays `None` for it. Adding a `ReviewCli::Antigravity`
-  would also put Antigravity in the Review overview, which is out of scope.
+**`crates/harness-app/src/workspace/factory.rs`**:
+- `factory_supported`: add `Antigravity` (PR 1), `Muse` and `OpenCode`
+  (PR 3), `Kimi` (PR 4). Its doc comment becomes "the factory can give it a
+  stage turn" (`stage_opener` is `Some`). Add a test that
+  `factory_supported(k) == stage_opener(k, "x").is_some()` for every known
+  kind, so the two never drift.
+- `stage_flags`: Antigravity as in Behavior 5; Muse `--model`,
+  `--reasoning-effort`; Kimi `-m` only; OpenCode none.
+- The start refusal string (~line 5631) as in Behavior 4.
+- `review_agent_options`, `factory_offered` and `stage_agent` need no change
+  beyond the predicate.
 
-**`CHANGELOG.md`**: one line under Unreleased → Added: "Antigravity can
-review a factory run: pick it as the Review agent in New Task."
+**`crates/harness-app/src/workspace/workflow_edit.rs`**: `AGENT_CHOICES`
+gains each kind in the PR that makes it supported, and `agent_label` gains
+"Antigravity", "Muse", "OpenCode" and "Kimi". `model_cli` maps
+`antigravity` to `ReviewCli::Antigravity` once PR 2 lands.
+
+### Review overview (PR 2)
+
+**`crates/harness-app/src/review_overview.rs`**:
+- `ReviewCli::Antigravity` (serde `antigravity`), in `ALL` after Grok;
+  `label` "Antigravity", `program` "agy", `agent_kind`
+  `Some(AgentKind::Antigravity)`.
+- `AGY_REVIEW_ARGS` const with the args of Behavior 10, the deny list built
+  once. `command()` arm uses them. The prompt goes on stdin as for the
+  others (not through `attach_prompt`). `--model` is appended by the
+  existing shared code.
+- `ReviewFollowup::apply` takes the kind and sends the report through
+  `stage_opener`'s args (`-i` for agy), not a fixed `--`.
+- Look for an agy setting that turns off web search: the settings schema
+  (`agy` docs, `~/.gemini/antigravity-cli/`), `SearchWebToolConfig`-like
+  keys. Add it to `--settings` if found and verified in a probe; otherwise
+  add the Settings → Review hint (Behavior 10).
+- Check where the overview runs agy (`cwd`). If it is the user's worktree,
+  confirm that the saved headless conversation does not become what a
+  later `agy --continue` in that folder resumes. If it does, run it in the
+  review's snapshot or a temp folder instead.
+
+**`crates/harness-app/src/review_overview/models.rs`**: cache file
+`review-models-antigravity.json`; `discover` runs `agy models`; `decode`
+reads each stdout line of the form `<id>\t<label>`, skips lines without a
+tab (agy prints "Fetching available models..." first) and marks no default.
+
+**`crates/harness-app/src/workspace/workflow_chat.rs`**:
+`chat_availability(Antigravity)` returns the refusal of Behavior 12.
+
+The Settings → Review UI and every other exhaustive `match` on `ReviewCli`
+gain the arm (the compiler lists them).
+
+### Muse and OpenCode (PR 3)
+
+Mostly table rows: `stage_opener`, `stage_flags`, `factory_supported`,
+`AGENT_CHOICES`. No trust work: Muse's `--trust-workspace` is already in its
+unattended args, and OpenCode asked for no trust. Confirm the order on the
+final argv: Muse's overlay first, the `--` turn last; OpenCode's launcher and
+binary first, `--prompt <turn>` after `--auto`.
+
+### Kimi (PR 4)
+
+- **Typing the turn.** Move `wait_until_agent_ready` out of `oo_hub.rs`
+  into a shared place. When a factory stage tab opens with a `Typed` opener,
+  start a named thread (not the background pool; the wait sleeps) that waits
+  until Kimi is up, then polls the pane (`tmux capture-pane`) every second
+  while it shows "Trust this folder?", then calls `tmux::send_keys` with the
+  one-line turn. `oo_agent_opened` returns early for factory tabs, so this
+  needs its own hook where the factory opens a stage tab. Log a failure; the
+  stage then looks quiet and the run's own stall handling takes over.
+- **Refusal without tmux.** `refusal_with` gains a check: a stage whose
+  opener is `Typed` needs tmux (`has_tmux`).
+- **Pre-trust.** `factory_trust.rs` gains a Kimi arm: the trust file of
+  Behavior 8 under `~/.kimi-code/workspace-trust/` (honor a Kimi home env
+  var if Kimi documents one). Write it only when absent, with a temp file
+  and rename, and list it in the ledger (`ledger_agent` gains `"kimi"`). The
+  sweep deletes a file the app wrote. `AgentHomes` gains Kimi's home.
+- **`--system-prompt` fix.** Kimi 2.7.2 rejects `--system-prompt` ("error:
+  unknown option"), which `apply_task_context` passes, so any Kimi tab in a
+  task with a context file fails to launch today. Remove the Kimi arm's
+  args (Kimi gets only `HARNESS_TASK_CONTEXT`), and remove `Kimi` from
+  `takes_system_prompt`. A Kimi stage carries the context path in its turn.
+  Giving plain Kimi tabs their context another way is a follow-up.
+
+### CHANGELOG.md
+
+One line under Unreleased → Added per PR, for example "Antigravity can run
+a factory and review its work: pick it as the Review agent in New Task."
+and "Antigravity can write Review overviews (Settings → Review)."
+
+## Delivery
+
+Four pull requests, in this order, each green on its own:
+
+1. **Shared stage launch and Antigravity in the factory.** Parser names,
+   `stage_opener`, one-opener rule, `unattended_trust_args`, Antigravity
+   flags, refusal text, editor entry.
+2. **Antigravity in the Review overview.** `ReviewCli::Antigravity`,
+   models, follow-up chat, editor model catalog.
+3. **Muse and OpenCode in the factory.**
+4. **Kimi in the factory.** Typed turn, trust wait, Kimi pre-trust, the
+   `--system-prompt` fix.
 
 ## Decisions
 
-- **Which "review" surface:** the factory's review stage (New Task's
-  Review agent picker, whose first entry is literally "Other agent").
-  *Assumption.* The Review overview's one-shot reviewer (`ReviewCli`) is
-  not changed. See Open questions.
-- **Which agents:** Antigravity only in this change. The prompt delivery is
-  made per-agent (`first_prompt_args`), so another agent is one arm plus its
-  trust and flag rules. *Assumption.* See Open questions.
-- **Antigravity as the task's own factory agent:** allowed. The factory
-  drives every stage through the same launch, and `factory_supported`
-  gates both uses. Splitting it would add a second predicate for no
-  gain. *Assumption.*
-- **Default "Other agent":** unchanged. It is Codex, or Claude Code on a
-  Codex task. *Assumption.*
-- **Workflow files may name `antigravity`:** yes. The parser must accept it
-  for run snapshots anyway, and the editor offers it for consistency.
-  *Assumption.*
-- **Trust:** per launch, through `--settings` (verified with agy 1.5.25,
-  below). There is no `factory_trust.rs` arm, no ledger and no sweep,
-  because nothing persistent is written. *Decided from evidence.*
-- **One `-i`:** the stage turn replaces the context opener. The context
-  is passed by path inside the turn and in `HARNESS_TASK_CONTEXT`.
-  *Decided from evidence* (`agy` rejects positional prompts; see below).
-- **Effort values pass through unvalidated**, as for the other agents. agy
-  tolerates unknown ones. *Decided from evidence.*
-- **A model beats an effort on Antigravity:** only `--model` is passed
-  when both are set, because agy discards a conflicting pair. *Decided
-  from evidence.*
-- **No persisted trust:** a relaunch without a stage turn meets the trust
-  prompt again (Behavior, edge cases). This is accepted over writing to the
-  owner's agy settings with a ledger and sweep. *Assumption.*
-- **No Antigravity model catalog** in the workflow editor. *Assumption.*
+Decided by the requester:
+- Antigravity is added to the factory **and** the Review overview
+  (`ReviewCli::Antigravity`, `agy` headless, read-only args, its models
+  list).
+- "More agents" also covers Muse, Kimi and OpenCode in the factory. Grok is
+  not added.
+- An Antigravity task can Run as factory, not only review.
 
-Evidence gathered for this spec (agy 1.5.24/1.5.25, macOS, in throwaway
-git folders on a private tmux socket):
-- `agy -- "prompt"` exits with `Error: unexpected argument … Prompts are
-  read only from -p/--print, -i/--prompt-interactive, or stdin`. So
-  `-i` is the only interactive opener.
-- `agy -i "Reply with the single word PINEAPPLE…"` answered PINEAPPLE
-  and stayed open.
-- A new folder shows "Do you trust the contents of this project?", also
-  with `--dangerously-skip-permissions`.
-- `--settings '{"trustedWorkspaces":["<real path>"]}'` skips that prompt.
-  The owner's `settings.json` `trustedWorkspaces` was unchanged afterwards.
-- `--model gemini-4-carbon-medium` alone and `--effort low` alone each
-  took effect (shown in the status bar). `--effort minimal` printed
-  `invalid --effort "minimal" (valid: low, medium, high, xhigh, max)` and
-  went on with the default.
-- `--model gemini-4-carbon-medium --effort low` printed `--model
-  gemini-4-carbon-medium conflicts with --effort=low. Using "Gemini 4 Neon
-  (High)" instead.` `--model no-such-model --effort low` printed
-  `--effort is not supported for model "no-such-model". Using …` and also
-  fell back to the default.
-- The guarded path (answering Yes to the trust prompt, then the `-i`
-  turn) was not run here: answering Yes would save the folder into the
-  owner's agy settings.
+Assumptions:
+- Muse, OpenCode and Kimi tasks can also Run as factory, as Antigravity can:
+  one predicate gates both uses. *Assumption.*
+- The default "Other agent" stays Codex (Claude Code on a Codex task).
+  *Assumption.*
+- Muse, OpenCode and Kimi join the factory only, not the Review overview.
+  *Assumption* (the requester's answer named Antigravity for the overview).
+- OpenCode stages ignore `model` and `effort`, with no warning.
+  *Assumption.*
+- Antigravity's review may search the web if no setting turns it off,
+  disclosed in Settings → Review. *Assumption* (see open questions).
+- The Kimi `--system-prompt` launch failure is fixed in PR 4 by dropping
+  the flag; plain Kimi tabs lose their task context until a follow-up.
+  *Assumption.*
+- Images attached to a task are not passed as flags to the new agents
+  (Muse has `--image`); stages find them by path in the brief. *Assumption.*
+- No persisted trust for agy: a relaunch without a stage turn meets the
+  trust prompt again. *Assumption.*
+
+Decided from evidence (probes on this Mac in throwaway git folders, on a
+private tmux socket):
+- **agy 1.5.25.** `agy -- "p"` is refused ("Prompts are read only from
+  -p/--print, -i/--prompt-interactive, or stdin"); `-i` opens and stays
+  open. A new folder asks for trust, also with
+  `--dangerously-skip-permissions`; `--settings
+  '{"trustedWorkspaces":[…]}'` skips it and leaves `settings.json`
+  unchanged. `--model` alone and `--effort` alone work; a conflicting pair
+  falls back to the default model; `--effort minimal` only warns.
+- **agy headless.** Piped stdin without `--print` runs one turn and exits
+  0, `--model` included. `--print ""` fails ("empty prompt"), and `--print`
+  before other flags takes the next flag as the prompt. With no rules,
+  headless agy **wrote a file and ran `touch`**. With the deny list of
+  Behavior 10 it read `a.txt` but both writes and `ls` were denied, even
+  though the owner's settings allow `command(ls)`. Web search still worked
+  with `search_web(*)` and `read_url_content(*)` denied. `--mode plan`
+  blocks writes but turns the answer into an implementation plan, so it is
+  not used.
+- **Muse 1.4.25.** With its unattended args (`--trust-workspace`) it went
+  past the trust question to a sign-in screen. Without them it asked "Do
+  you trust this workspace?". Muse is not signed in on this Mac, so the
+  `-- <turn>` opener and `--reasoning-effort` were not seen running.
+- **OpenCode 2.4.3.** `opencode --auto --prompt "Reply … PINEAPPLE."`
+  submitted the turn, answered and stayed open, with no trust question.
+  `opencode --model …` fails ("Unrecognized flag: --model").
+  `OPENCODE_CLI_CONFIG_CONTENT='{"model":…}'` did not change the model.
+- **Kimi 2.7.2.** Asks "Trust this folder?" also with `--auto`. Trusting
+  wrote `~/.kimi-code/workspace-trust/wd_kimi-u_a775a38fc59e` containing
+  `{"root":"<real path>","trustedAt":<ms>}`, and `a775a38fc59e` is the
+  first 12 hex of sha256 of the real path. A turn typed with `send-keys -l`
+  then Enter after a pause was submitted (Enter sent at once added a new
+  line instead). Kimi is not logged in on this Mac ("LLM not set"), so a
+  full turn was not seen. `--system-prompt` is an unknown option.
+- Probe leftovers were removed (Kimi's project and trust entries for the
+  scratch folders). agy and OpenCode kept their conversations for those
+  scratch folders.
 
 ## Validation
 
-- [ ] `factory_supported(&AgentKind::Antigravity)` is true. The test at
-      `factory.rs` (~10888) is updated, and OpenCode, Kimi, Grok and
-      `Other` stay false.
-- [ ] `review_agent_options` lists Antigravity when it is installed. The
-      test `review_agent_options_lead_with_other_and_same` covers it.
-- [ ] A blueprint with `agent: antigravity` parses. An unknown agent is
-      still refused. A run snapshot whose `other` stage was rewritten to
-      `antigravity` by `with_review_agent` loads again via
+PR 1:
+- [ ] `factory_supported(&AgentKind::Antigravity)` is true; the test at
+      `factory.rs` (~10888) is updated; Grok and `Other` stay false.
+- [ ] A test pins `factory_supported(k) == stage_opener(k, _).is_some()`
+      for every known kind.
+- [ ] `review_agent_options` lists Antigravity when installed
+      (`review_agent_options_lead_with_other_and_same`).
+- [ ] Blueprints with `agent: antigravity`, `muse`, `opencode` and `kimi`
+      parse; an unknown agent is still refused; a run snapshot whose `other`
+      stage was rewritten to `antigravity` loads again via
       `load_blueprint_snapshot` (test).
-- [ ] `effort_levels(Some("antigravity"))` returns the five agy levels.
-      The edit.rs effort tests are updated.
-- [ ] `stage_flags` for Antigravity returns `["--model", "m"]` for
-      (`Some("m")`, `Some("high")`) and for (`Some("m")`, `None`), and
+- [ ] `effort_levels` returns the lists of Behavior 3 (edit.rs tests).
+- [ ] `stage_flags(Antigravity, …)` returns `["--model", "m"]` for
+      (`Some("m")`, `Some("high")`) and (`Some("m")`, `None`), and
       `["--effort", "high"]` for (`None`, `Some("high")`).
-- [ ] `first_prompt_args` returns `--` for Claude Code, Codex and pi, `-i`
-      for Antigravity and `None` for the rest.
-- [ ] The resolved argv of an Antigravity stage launch has exactly one `-i`,
-      for both a task with and a task without a context file. Its text is
-      the launch line, plus the context pointer when there is a file. No arg
-      starts with the task-context header. A unit test checks the
-      argv-building helper, and the `state.rs` stage-turn tests cover the
-      existing kinds unchanged.
+- [ ] `stage_opener` returns the openers of the table, `Typed` for Kimi and
+      `None` for Grok and `Other`.
+- [ ] An Antigravity stage's resolved argv has exactly one `-i`, with and
+      without a context file; its text is the launch line plus the context
+      pointer when there is a file; no arg starts with the task-context
+      header (unit test on the helper).
 - [ ] An unattended Antigravity stage's argv starts with
       `--dangerously-skip-permissions --settings {"trustedWorkspaces":[…]}`
-      on the real path, has no `--mode accept-edits` and JSON-escapes a path
-      containing `"` or `\` (test). Guarded launches carry no `--settings`.
-- [ ] Guarded manual check: in a scratch folder the user agrees can be
-      saved as trusted in agy's settings (or with the entry removed
-      afterwards), a guarded stage argv shows the trust prompt. After
-      answering Yes, agy runs the `-i` turn without retyping.
-- [ ] The relaunch paths for a stage tab are listed in the PR description,
-      with whether each carries the stage args and trust (Behavior, edge
-      cases).
+      on the real path, has no `--mode accept-edits`, and JSON-escapes a
+      path containing `"` or `\` (test). Guarded launches carry no
+      `--settings`.
 - [ ] Claude Code, Codex and pi stage launches are byte-for-byte unchanged
       (existing tests pass).
-- [ ] The start refusal reads "Use Claude Code, Codex, pi or Antigravity."
-- [ ] The workflow editor offers Antigravity in the Agent picker, with the
-      five effort levels.
-- [ ] Manual check: the exact argv of an unattended stage is run under a
-      private tmux socket (`tmux -L <name>`) in a fresh scratch git folder.
-      agy starts with no trust prompt, reads the prompt file and writes
-      a `result.json`. If possible, also run the Ready PR workflow end to end
-      in an isolated scratch app (see the project's scratch-app notes).
-      Its review stage must run on Antigravity and the run must reach the
-      next stage. Scratch HOME hides logins, so link `~/.gemini` in, and
-      report it if agy still can't sign in there.
+- [ ] The start refusal reads "Pick another agent for this task."
+- [ ] Manual: the exact argv of an unattended Antigravity stage, run under
+      `tmux -L <name>` in a fresh scratch git folder, starts with no trust
+      prompt, reads the prompt file and writes a `result.json`. If
+      possible, the Ready PR workflow also runs end to end in an isolated
+      scratch app (scratch HOME hides logins: link `~/.gemini` in) with
+      its review stage on Antigravity, and the run reaches the next stage.
+- [ ] Guarded manual check, in a scratch folder whose trust entry is
+      removed afterwards: the trust prompt shows; after Yes, agy runs the
+      `-i` turn without retyping.
+- [ ] The relaunch paths are listed in the PR description (Edge cases).
+
+PR 2:
+- [ ] `ReviewCli::Antigravity` round-trips through `ReviewPreferences`
+      serde as `antigravity`; `ALL` has five entries.
+- [ ] The overview command for Antigravity has the args of Behavior 10,
+      no `--print`, and `--model m` when set (unit test on the args).
+- [ ] `decode(Antigravity, …)` reads `id\tlabel` lines and skips the
+      "Fetching…" line (test with the real `agy models` output shape).
+- [ ] `ReviewFollowup::apply` for Antigravity sends `-i <turn>`; Claude
+      Code, Codex and pi still send `-- <turn>`.
+- [ ] `chat_availability(Antigravity)` is the refusal of Behavior 12.
+- [ ] `model_cli(Some("antigravity"))` is `Some(ReviewCli::Antigravity)`.
+- [ ] Manual: an overview of a small change in a scratch repo runs on
+      Antigravity, produces a report, and leaves the scratch tree unchanged
+      (no new files, `git status` clean). The PR says whether web search
+      could be turned off.
+
+PR 3:
+- [ ] `factory_supported` is true for Muse and OpenCode; both are in the
+      Review agent list and the editor.
+- [ ] A Muse stage's argv ends in `-- <turn>` after its overlay and
+      flags, with no positional context; `stage_flags(Muse, …)` gives
+      `--model`, `--reasoning-effort`.
+- [ ] An OpenCode stage's argv has `--prompt <turn>` and no positional
+      context; `stage_flags(OpenCode, …)` is empty.
+- [ ] Manual (OpenCode): an unattended stage argv under `tmux -L` in a
+      scratch git folder runs the turn and writes `result.json`.
+- [ ] Manual (Muse): the same, once Muse is signed in. If it can't be
+      signed in, the PR says so and the Muse rows stay unverified.
+
+PR 4:
+- [ ] `factory_supported(Kimi)` is true; a Kimi stage is refused without
+      tmux with the text of Behavior 4.
+- [ ] A Kimi stage's argv has no `--system-prompt` and no turn; the turn
+      is typed only after the pane no longer shows "Trust this folder?"
+      (unit test on the screen check with captured pane text).
+- [ ] The Kimi pre-trust file name matches Kimi's for a plain folder name
+      and for one with a space and a dot (checked against a file Kimi wrote
+      itself); the ledger lists it; the sweep deletes it after the
+      worktree is gone and keeps a file the owner had already.
+- [ ] A Kimi tab in a task with a context file launches again (no
+      `--system-prompt`).
+- [ ] Manual: once Kimi is logged in, an unattended Kimi stage in a scratch
+      git folder starts with no trust question, receives the typed turn and
+      writes `result.json`. If Kimi can't be logged in, the PR says so.
+
+Every PR:
 - [ ] `cargo test` and `cargo clippy` pass for `factory`, `agent-runtime`
-      and `harness-app`. Build `harness-app` from its own directory. Don't
-      run `cargo fmt` on `harness-app`.
-- [ ] CHANGELOG.md has the Unreleased line.
+      and `harness-app`. `harness-app` is built from its own directory.
+      `cargo fmt` is not run on `harness-app`.
+- [ ] CHANGELOG.md has its Unreleased line.
+- [ ] App text has no em-dashes or Oxford commas.
