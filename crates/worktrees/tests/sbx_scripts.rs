@@ -867,6 +867,66 @@ fn rsync_sends_exactly_the_recorded_list() {
     assert_eq!(sent, ".gitignore\napp.txt\n");
 }
 
+// A deletion the sandbox refuses stays on the sent list, so a later sync
+// deletes the file once it can.
+#[test]
+fn a_deletion_the_sandbox_refuses_is_tried_again() {
+    if real_rsync().is_none() {
+        eprintln!("no rsync here; skipped");
+        return;
+    }
+    let env = env(&[]);
+    fs::create_dir_all(env.wt.join("locked")).unwrap();
+    fs::write(env.wt.join("locked/x.txt"), "x\n").unwrap();
+    let mut child = env.spawn_start(&[]);
+    running(&env, &mut child);
+    let ws = |p: &str| env.remote(&format!("workspace/{p}"));
+    let first = ws("locked/x.txt").is_file();
+    let mode = |m: u32| fs::set_permissions(ws("locked"), fs::Permissions::from_mode(m)).unwrap();
+    mode(0o555);
+    std::thread::sleep(Duration::from_millis(1100));
+    fs::remove_dir_all(env.wt.join("locked")).unwrap();
+    let said = wait_for(10, || env.output().contains("could not delete locked/x.txt in the sandbox"));
+    let kept = fs::read_to_string(env.state.join("sbx-sent")).unwrap_or_default();
+    mode(0o755);
+    std::thread::sleep(Duration::from_millis(1100));
+    fs::write(env.wt.join("app.txt"), "v2\n").unwrap();
+    let deleted = wait_for(10, || !ws("locked").exists());
+    end(&env, &mut child);
+    assert!(first, "{}", env.output());
+    assert!(said, "{}", env.output());
+    assert!(kept.contains("locked/x.txt"), "{kept}");
+    assert!(deleted, "{}", env.output());
+    assert!(!env.report().contains("stale=1"), "{}", env.report());
+}
+
+// A synced file that becomes a folder: its old path is no file to retry.
+#[test]
+fn a_synced_file_that_becomes_a_folder_syncs_and_is_not_retried() {
+    if real_rsync().is_none() {
+        eprintln!("no rsync here; skipped");
+        return;
+    }
+    let env = env(&[]);
+    fs::write(env.wt.join("thing"), "a file\n").unwrap();
+    let mut child = env.spawn_start(&[]);
+    running(&env, &mut child);
+    let ws = |p: &str| env.remote(&format!("workspace/{p}"));
+    let first = ws("thing").is_file();
+    std::thread::sleep(Duration::from_millis(1100));
+    fs::remove_file(env.wt.join("thing")).unwrap();
+    fs::create_dir_all(env.wt.join("thing")).unwrap();
+    fs::write(env.wt.join("thing/inner.txt"), "in\n").unwrap();
+    let synced = wait_for(10, || ws("thing/inner.txt").is_file());
+    std::thread::sleep(Duration::from_millis(500));
+    end(&env, &mut child);
+    let sent = fs::read_to_string(env.state.join("sbx-sent")).unwrap_or_default();
+    assert!(first, "{}", env.output());
+    assert!(synced, "{}", env.output());
+    assert!(!sent.lines().any(|l| l == "thing"), "{sent}");
+    assert!(!env.output().contains("could not delete"), "{}", env.output());
+}
+
 // After a branch switch, say, a synced folder can become a file of the same
 // name: the sandbox's folder must give way, not fail every sync.
 #[test]

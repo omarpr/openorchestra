@@ -789,13 +789,21 @@ rsync_now() {
 			{
 				printf 'cd %q || exit 1\n' "$REMOTE_DIR"
 				# shellcheck disable=SC2016 # expanded inside the sandbox
+				# A file that is still there (not a folder that took its
+				# place) is printed, and stays on the list to try again.
 				printf '%s\n' 'while IFS= read -r f; do' \
-					'  rm -f -- "$f"; d=${f%/*}' \
+					'  rm -f -- "$f" 2>/dev/null' \
+					'  if [ -L "$f" ] || { [ -e "$f" ] && [ ! -d "$f" ]; }; then printf "%s\n" "$f"; continue; fi' \
+					'  d=${f%/*}' \
 					'  while [ "$d" != "$f" ] && rmdir -- "$d" 2>/dev/null; do f=$d; d=${d%/*}; done' \
 					"done <<'OO_SBX_LIST'"
 				cat "$CTL_DIR/deleted"
 				echo 'OO_SBX_LIST'
-			} | ssh -F "$CTL_DIR/config" "$HOST_ALIAS" 'bash -s' || return 1
+			} | ssh -F "$CTL_DIR/config" "$HOST_ALIAS" 'bash -s' >"$CTL_DIR/undeleted" || return 1
+			if [ -s "$CTL_DIR/undeleted" ]; then
+				say "could not delete $(sed -n 1p "$CTL_DIR/undeleted") in the sandbox ($(wc -l <"$CTL_DIR/undeleted" | tr -d ' ') in all); the next sync tries again" >&2
+				LC_ALL=C sort -u "$MANIFEST.next" "$CTL_DIR/undeleted" -o "$MANIFEST.next" || return 1
+			fi
 		fi
 	fi
 	mv -f "$MANIFEST.next" "$MANIFEST"
@@ -831,6 +839,7 @@ sync_loop() {
 				sleep 1
 			done
 			if wait "$rpid"; then
+				[ -s "$CTL_DIR/sync.err" ] && cat "$CTL_DIR/sync.err" >&2
 				mv -f "$STAMP.next" "$STAMP"
 				if changed; then
 					since=$started
@@ -886,6 +895,7 @@ synced=0
 for _ in 1 2 3; do
 	touch "$STAMP.next"
 	if make_lists && rsync_now 2>"$CTL_DIR/sync.err"; then
+		[ -s "$CTL_DIR/sync.err" ] && cat "$CTL_DIR/sync.err" >&2
 		mv -f "$STAMP.next" "$STAMP"
 		synced=1
 		break
