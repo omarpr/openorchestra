@@ -159,6 +159,7 @@ a key wins. The app watches the file.
 - `id=`: the backend's own identifier, shown when something is left running.
 - `note=`: one line of text shown beside the state.
 - `stale=1`: the environment is showing older code than the worktree.
+  `stale=0` clears it once the environment has caught up.
 - `expires=`: when the backend will end the environment, in epoch seconds.
 - `gone=1`: the script has confirmed that nothing is left on the backend.
 
@@ -533,7 +534,10 @@ Each one is its own design, plan and PR.
      Ports tab's Tailscale share applies as planned.
    - **Live sync** by running `rsync -a --delete` over that connection when
      the worktree changes, about 1 s per change. Install `rsync` in the
-     sandbox at start (13 s), or use a template that has it.
+     sandbox at start (13 s), or use a template that has it. If a sync
+     fails (a gateway drop or an `rsync` error), report `stale=1` and
+     keep retrying. Report `stale=0` only after a sync that started after
+     the latest change has succeeded.
    - **Retry and watch.** Reconnect SSH with backoff, because the gateway
      dropped connections during the spike. An open forward does not notice
      that the sandbox has stopped or gone, so the script polls
