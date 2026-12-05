@@ -721,8 +721,8 @@ fn secrets_go_on_stdin_scoped_to_the_sandbox_and_nowhere_else() {
     assert!(sets[0].contains(&format!("--placeholder {ph}")), "{}", sets[0]);
 }
 
-// sbx attaches a sandbox's secrets when it creates it (found against the
-// real service), so they are stored first.
+// A secret stored on a running sandbox never reached it in a check against
+// the real service, so they are stored first.
 #[test]
 fn secrets_are_stored_before_the_sandbox_is_created() {
     let env = env(&[("SBX_SECRETS", "'CF_API_TOKEN=api.cloudflare.com'")]);
@@ -764,6 +764,34 @@ fn a_failed_create_removes_the_secrets_it_stored() {
     let calls = env.stub_file("calls");
     assert!(calls.contains("secret rm --sandbox oo-t-web oo-t-web-cf-api-token -f"), "{calls}");
     assert!(!env.state.join("sbx-secrets").exists());
+}
+
+#[test]
+fn an_expired_sandbox_takes_its_secrets_out_of_the_store() {
+    let env = env(&[("SBX_SECRETS", "'CF_API_TOKEN=api.cloudflare.com'")]);
+    let mut child = env.spawn_start(&[("CF_API_TOKEN", VALUE)]);
+    running(&env, &mut child);
+    env.set("state", "gone");
+    assert_eq!(wait_exit(&mut child, 10), Some(0), "{}", env.output());
+    assert!(env.report().ends_with("gone=1\n"), "{}", env.report());
+    let calls = env.stub_file("calls");
+    assert!(calls.contains("secret rm --sandbox oo-t-web oo-t-web-cf-api-token -f"), "{calls}");
+    assert!(!env.state.join("sbx-secrets").exists());
+}
+
+#[test]
+fn a_new_sandbox_clears_secrets_an_earlier_one_left() {
+    let env = env(&[("SBX_SECRETS", "'CF_API_TOKEN=api.cloudflare.com'")]);
+    fs::write(env.state.join("sbx-secrets"), "oo-t-web-old-key api.example.com sbx-oo-old\n").unwrap();
+    let mut child = env.spawn_start(&[("CF_API_TOKEN", VALUE)]);
+    running(&env, &mut child);
+    end(&env, &mut child);
+    let calls = env.stub_file("calls");
+    let at = |what: &str| calls.lines().position(|l| l.contains(what));
+    let (rm, set) = (at("secret rm --sandbox oo-t-web oo-t-web-old-key -f"), at("set-custom"));
+    assert!(rm.is_some() && rm < set, "{calls}");
+    let rec = fs::read_to_string(env.state.join("sbx-secrets")).unwrap();
+    assert!(!rec.contains("old-key") && rec.contains("oo-t-web-cf-api-token"), "{rec}");
 }
 
 #[test]

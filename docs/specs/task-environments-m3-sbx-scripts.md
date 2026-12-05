@@ -133,16 +133,23 @@ value into the named header of outbound requests to that exact host. Example:
   `.env` is not dropped from the sync to make room: a project that commits a
   `.env` of public values still needs it sent. "Not ignored" is
   `git check-ignore -q .env` failing in the worktree.
-- **Stored after `create`, before the project runs**, on every start (so a
-  changed value takes effect on Redeploy):
+- **Stored right before `create`**, only when a new sandbox is made (a
+  secret stored on a running sandbox never reached it, implementer finding
+  5; a changed value or a name added later needs a new sandbox, Stop then
+  Start, and start says so on a reused one). Leftovers in the record are
+  removed first, and the stored ones again if `create` fails:
   `printf '%s' "$value" | sbx [--cloud] --no-input secret set-custom
-  --sandbox <id> --name <env-name>-<lowercased NAME> --host <host> --env NAME
-  [--header <Header>] --value-stdin`. Always `--sandbox`, so nothing is
+  --sandbox <env-name> --name <env-name>-<lowercased NAME> --host <host>
+  --env NAME --placeholder <sbx-oo-random> [--header <Header>]
+  --value-stdin` (secret commands take the name, finding 4). Always `--sandbox`, so nothing is
   stored account-wide. Always an explicit `--name`, so two names for one host
   do not replace each other. Always `--value-stdin`: the value is never in
   `argv`, the report file or the Start tab's output.
-- **Recorded** in `$HARNESS_ENV_DIR/sbx-secrets` (one `name host` per line,
-  no values), written before the first `set-custom`, so stop can remove them.
+- **Recorded** in `$HARNESS_ENV_DIR/sbx-secrets` (one `name host
+  placeholder` per line, no values), written before the first `set-custom`,
+  so stop can remove them. They outlive the sandbox (finding 5), so stop
+  removes them, and start removes them itself when it finds the sandbox
+  gone (Stop does not run for Ended).
 - **Given to the project**: `RUN_CMD` runs with each `NAME` exported as its
   placeholder (how the placeholder reaches the SSH session is implementer
   check 5). With compose, `${NAME}` in the compose file then passes the
@@ -191,12 +198,13 @@ value into the named header of outbound requests to that exact host. Example:
 ### Sync
 
 - **What is sent**: the worktree minus `.git/`, `.harness/` and everything git
-  ignores, plus the paths in `SYNC_ALSO`. Deletions are mirrored, except in
-  paths that are excluded (so the sandbox's own `node_modules` or build output
-  survive a sync).
+  ignores, plus the paths in `SYNC_ALSO`. Deletions are mirrored for files
+  start sent before (it keeps their list in `$HARNESS_ENV_DIR/sbx-sent`), so
+  what the sandbox makes itself (`node_modules`, `dist/`) survives a sync
+  even when the Mac has no such folder (finding 8).
 - **When**: a poll every 2 s looks for files changed since the last sync
-  started. On a change, `rsync -a --delete` runs over the SSH connection
-  (about 1 s). An edit made while a sync runs is picked up by the next poll.
+  started. On a change, `rsync -a` runs over the SSH connection, then one
+  `rm` in the sandbox for files that left the list (a few seconds). An edit made while a sync runs is picked up by the next poll.
 - **Stale**: when a change has waited more than 5 s without a successful sync
   (sync failed, hangs on the gateway, or SSH is reconnecting), append
   `stale=1`. Append `stale=0` only after a sync that started after the latest
@@ -256,10 +264,11 @@ the note. If the sandbox idles out while the script cannot reach it, the next
    script's SSH connection may be open). A "not found" counts as success.
    Retry other failures every 5 s. Then, for each line of
    `$HARNESS_ENV_DIR/sbx-secrets`, remove that secret with
-   `sbx --no-input [--cloud] secret rm --sandbox <id> <name> -f`, always
-   scoped with `--sandbox` (never touching a global secret), and treat "not
-   found" as success. If implementer check 6 shows the sandbox's secrets go
-   with it, this step stays as a cheap safety net. A secret that cannot be
+   `sbx --no-input [--cloud] secret rm --sandbox <env-name> <name> -f`
+   (`--placeholder <ph>` in place of `<name>` locally), always scoped with
+   `--sandbox` (never touching a global secret), and treat "not found" as
+   success. Sandbox secrets do not go with the sandbox (finding 5), so this
+   step is required. A secret that cannot be
    removed within the budget is printed in the Stop tab but does not hold back
    `gone=1`: it is scoped to a sandbox that no longer exists.
 3. Poll `sbx --cloud ttl --json <id>` every 3 s until it says "not found". An
@@ -503,9 +512,11 @@ reaches the sandbox, which takes a second sandbox (see 5).
    is needed, not only a safety net; stop's `secret rm` was checked. So
    start stores secrets right before `create` (the spec's fallback "store
    them before the sandbox first runs"), removes them again if `create`
-   fails, and on a reused sandbox only says that a secret added since needs
-   a new sandbox. Whether a secret stored before `create` is swapped is not
-   checked yet.
+   fails or the sandbox is found gone, and on a reused sandbox only says
+   that a secret added since needs a new sandbox. `set-custom` with a name
+   that exists replaces it (checked). Whether a secret stored before
+   `create` is swapped is not checked yet: the Validation secrets check
+   decides it.
 6. **The project runs detached** in the sandbox (`setsid`, output in
    `~/.oo-env/run.log`, status in `~/.oo-env/run.status`), and the Start tab
    follows its log. Checked: it outlives the SSH session (a Redeploy found
@@ -592,8 +603,10 @@ Assumptions (not decided by the requester):
     to 30 s, stale after 5 s, stop budget 100 s, watchdog every 2 s.
 18. **`RUN_CMD` exiting** ends the start script with exit 1 (Left running),
     so a crashed project does not leave a silent sandbox.
-19. **Gateway host key**: settled by implementer check 1; trust on first use
-    per environment is the fallback, flagged in the PR.
+19. **Gateway host key**: checked against the key `sbx ssh-connect` writes
+    to `~/.ssh/sandboxes/known_hosts` (implementer finding 1); trust on
+    first use per environment only when that file is missing, flagged in
+    the PR.
 20. App text: "Use sbx scripts", "Replace start and stop scripts?",
     "Replace", "Cancel", "sbx scripts written. Set RUN_CMD and APP_PORT at
     the top of start.sh", "save or discard your edits to start.sh first".
@@ -714,8 +727,10 @@ Tests and repo rules:
       the worktree has a compose file, and fails with
       `note=set RUN_CMD in start.sh` before creating anything when it has
       none (the real-service check does not cover compose, Decision 23).
-- [ ] Secret stub tests: start stores each `SBX_SECRETS` entry with
-      `--sandbox <id>`, an explicit `--name` and `--value-stdin` (the stub
+- [ ] Secret stub tests: start stores each `SBX_SECRETS` entry before
+      `create`, with `--sandbox <env-name>`, an explicit `--name` and
+      `--value-stdin`, sends none to a reused sandbox, and removes them
+      when `create` fails or the sandbox is gone (the stub
       records its `argv` and stdin: the value is on stdin only, and appears
       in no `argv`, report line or output); the value is read from the
       environment first, then `.env` (quotes removed); a missing value, a
@@ -723,7 +738,7 @@ Tests and repo rules:
       name defined in a `.env` git does not ignore (not in `SYNC_ALSO`) fails
       with its note before `create` is called, while the same `.env` when
       git-ignored is read without complaint; `sbx-secrets` holds names and
-      hosts and no values; stop calls `secret rm --sandbox <id> <name> -f`
+      hosts and no values; stop calls `secret rm --sandbox <env-name> <name> -f`
       for each line and never without `--sandbox`; a failing `secret rm`
       still lets stop report `gone=1` once the sandbox is not found.
 - [ ] `bash -n` passes on both scripts in a test; `shellcheck` is clean when

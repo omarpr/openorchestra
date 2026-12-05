@@ -15,7 +15,8 @@
 #   3. sends the worktree, runs RUN_CMD in it, and sends each later edit
 #      within a few seconds, deletions included
 #   4. reports gone=1 when the sandbox is gone, so the task shows Ended
-# Its Stop pair removes the sandbox and the secrets this script stored.
+# Its Stop pair removes the sandbox and the secrets this script stored; when
+# the sandbox expires, this script removes the secrets itself.
 #
 # What leaves this Mac:
 #   - Every file git does not ignore (a .env that git does not ignore too),
@@ -27,8 +28,9 @@
 #     password, a signing key, a key it checks on incoming requests) cannot
 #     be a placeholder: send it with SYNC_ALSO (it leaves the Mac in the
 #     clear) or leave it out. They are stored right before the sandbox is
-#     made and reach it then: a changed value, or a name added later, needs
-#     a new sandbox (Stop, then Start). sbx's set-custom is experimental.
+#     made, because sbx applies them when a sandbox starts: a changed value,
+#     or a name added later, needs a new sandbox (Stop, then Start). They
+#     are removed with the sandbox. sbx's set-custom is experimental.
 #   - Global sbx service secrets (sbx secret set github and the like) already
 #     reach every sandbox.
 #
@@ -283,8 +285,9 @@ read_state() {
 }
 
 # ---- Secrets: stored before create ------------------------------------------
-# sbx attaches a sandbox's secrets when it creates it: one stored later, or
-# changed later, never reaches it. So they are stored right before create.
+# A secret stored on a running sandbox never reached it in a check against
+# the real service (sbx's help: secrets apply "when a sandbox starts"). So
+# they are stored right before create.
 # Works out each secret's name and placeholder, and records them (one "name
 # host placeholder" line, no values) so stop can remove them. SEC_NEW lists
 # the ones that were not in the record yet.
@@ -331,7 +334,8 @@ store_secrets() {
 		done
 	done
 }
-# Removes the stored secrets when no sandbox came of them.
+# Removes the recorded secrets from sbx's store: when no sandbox came of them,
+# when the sandbox is gone, and leftovers before a new sandbox's are stored.
 drop_secrets() {
 	local rec="$STATE/sbx-secrets" sname host ph scope
 	[ -f "$rec" ] || return 0
@@ -368,9 +372,10 @@ fi
 if [ -n "$ID" ]; then
 	prepare_secrets
 	if [ ${#SEC_NEW[@]} -gt 0 ]; then
-		say "${SEC_NEW[*]} not in sandbox $ID: secrets reach a sandbox when it is made. Stop, then Start for a new one." >&2
+		say "${SEC_NEW[*]} not in sandbox $ID: sbx applies secrets when a sandbox is made. Stop, then Start for a new one." >&2
 	fi
 else
+	drop_secrets
 	prepare_secrets
 	store_secrets
 	if [ "$MODE" = cloud ]; then
@@ -435,6 +440,8 @@ trap 'exit 143' TERM
 
 on_gone() {
 	say "the sandbox is gone"
+	# Its secrets outlive it in sbx's store; Stop does not run for Ended.
+	drop_secrets
 	report "gone=1"
 	exit 0
 }
