@@ -1403,7 +1403,9 @@ impl HarnessWorkspace {
         cx.spawn(async move |view, cx| {
             let key = job.key.clone();
             let result = cx.background_spawn(async move { job.run() }).await;
-            let _ = view.update(cx, |ws, cx| ws.env_stop_done(&key, result, true, cx));
+            let _ = view.update(cx, |ws, cx| {
+                ws.env_stop_done(&key, result, true, cx);
+            });
         })
         .detach();
     }
@@ -1427,14 +1429,15 @@ impl HarnessWorkspace {
     /// their own note). A Stop and the archive after it share one result,
     /// so the second call finds the record closed and changes nothing. A
     /// stop of a launch the record has since moved past changes nothing
-    /// either: not the newer launch's tab, state or record.
+    /// either: not the newer launch's tab, state or record. Returns the
+    /// error when the record could not be saved.
     pub(crate) fn env_stop_done(
         &mut self,
         key: &StopKey,
         result: StopResult,
         note: bool,
         cx: &mut Context<Self>,
-    ) {
+    ) -> Option<String> {
         let name = key.name.as_str();
         if self.envs.stops.get(name).is_some_and(|j| j.key == *key) {
             self.envs.stops.remove(name);
@@ -1442,7 +1445,7 @@ impl HarnessWorkspace {
         // The stop found its launch closed or replaced: nothing of it changes.
         if matches!(result, Ok(false)) {
             cx.notify();
-            return;
+            return None;
         }
         let ok = result.is_ok();
         // A stop that succeeded closed the record itself, which a poll may
@@ -1455,7 +1458,7 @@ impl HarnessWorkspace {
             .filter(|r| r.tab_id == key.tab_id && (r.open || ok))
         else {
             cx.notify();
-            return;
+            return None;
         };
         self.envs.launching.remove(name);
         // A stop that succeeded ended its session: only the tab is left. A
@@ -1486,8 +1489,11 @@ impl HarnessWorkspace {
             }
             true
         });
+        let mut unsaved = None;
         if let Err(e) = saved {
-            self.set_error_note(format!("environment {name}: could not save its stop: {e}"));
+            let e = format!("environment {name}: could not save its stop: {e}");
+            self.set_error_note(e.clone());
+            unsaved = Some(e);
         } else if matches!(saved, Ok(false)) {
             // Another launch's now: nothing of it changes.
         } else if ok {
@@ -1500,6 +1506,7 @@ impl HarnessWorkspace {
         }
         self.env_forget_closed();
         cx.notify();
+        unsaved
     }
 
     /// A task's archive or removal ended: other Starts of its environments

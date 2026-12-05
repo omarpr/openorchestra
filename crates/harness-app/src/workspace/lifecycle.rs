@@ -620,8 +620,12 @@ impl HarnessWorkspace {
             // counts); archived, they stay there as history.
             self.reload_factory_board(cx);
         }
+        // A stop that ran but whose record could not be closed is part of
+        // the result: the record stays open on disk, offering a Stop again.
         for (key, result) in env_results {
-            self.env_stop_done(&key, result, false, cx);
+            if let Some(e) = self.env_stop_done(&key, result, false, cx) {
+                errors.push(e);
+            }
         }
         if let Some(tid) = &plan.task_id {
             self.env_task_ended(tid);
