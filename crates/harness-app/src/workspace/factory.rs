@@ -874,6 +874,12 @@ fn unlisted_workflow_note(workflow: &str) -> String {
     format!("The factory workflow ‘{workflow}’ is not listed any more.")
 }
 
+/// What a start on a task whose agent (`agent`, as shown) the factory
+/// cannot run says.
+fn unsupported_task_agent_note(agent: &str) -> String {
+    format!("The factory cannot run {agent} yet. Pick another agent for this task.")
+}
+
 /// Whether `kind`'s launch program is found on PATH.
 pub(crate) fn agent_on_path(kind: &AgentKind) -> bool {
     agent_runtime::resolve_on_path(agent_runtime::default_invocation(kind).0).is_some()
@@ -1261,6 +1267,12 @@ pub(crate) fn stage_flags(
             model.map(|m| pair("--model", m.to_string())),
             effort.map(|e| pair("--thinking", e.to_string())),
         ),
+        // `agy`'s model ids carry their effort, and it drops both flags
+        // when they disagree: a model wins, the effort goes only alone.
+        AgentKind::Antigravity => match model {
+            Some(m) => (Some(pair("--model", m.to_string())), None),
+            None => (None, effort.map(|e| pair("--effort", e.to_string()))),
+        },
         _ => (None, None),
     };
     model.into_iter().chain(effort).flatten().collect()
@@ -1339,11 +1351,12 @@ fn refusal_with(
         })
 }
 
-/// The agent kinds whose first user turn is a positional `-- <prompt>`.
+/// The agent kinds the factory can give a stage turn
+/// ([`agent_runtime::stage_opener`] is `Some` for exactly these).
 pub(crate) fn factory_supported(kind: &AgentKind) -> bool {
     matches!(
         kind,
-        AgentKind::ClaudeCode | AgentKind::Codex | AgentKind::Pi
+        AgentKind::ClaudeCode | AgentKind::Codex | AgentKind::Pi | AgentKind::Antigravity
     )
 }
 
@@ -5633,9 +5646,7 @@ impl HarnessWorkspace {
                 task.members.len()
             ))
         } else if !factory_supported(&task.agent_kind) {
-            Some(format!(
-                "The factory cannot run {agent} yet. Use Claude Code, Codex or pi."
-            ))
+            Some(unsupported_task_agent_note(&agent))
         } else if self.has_command_override(&task.agent_kind) {
             Some(format!(
                 "The factory cannot run {agent} with a custom launch command (Settings → Agents)."
@@ -10918,14 +10929,70 @@ mod tests {
     }
 
     #[test]
-    fn only_claude_codex_and_pi_are_supported() {
+    fn the_factory_runs_the_agents_it_can_give_a_turn() {
         assert!(factory_supported(&AgentKind::ClaudeCode));
         assert!(factory_supported(&AgentKind::Codex));
         assert!(factory_supported(&AgentKind::Pi));
+        assert!(factory_supported(&AgentKind::Antigravity));
         assert!(!factory_supported(&AgentKind::OpenCode));
         assert!(!factory_supported(&AgentKind::Kimi));
+        assert!(!factory_supported(&AgentKind::Muse));
         assert!(!factory_supported(&AgentKind::Grok));
         assert!(!factory_supported(&AgentKind::Other("aider".into())));
+    }
+
+    #[test]
+    fn an_unsupported_task_agent_is_told_to_pick_another() {
+        assert_eq!(
+            unsupported_task_agent_note(&agent_display(&AgentKind::Grok)),
+            format!(
+                "The factory cannot run {} yet. Pick another agent for this task.",
+                agent_display(&AgentKind::Grok)
+            )
+        );
+    }
+
+    // The predicate and the launch rule never drift apart: a supported
+    // kind always has a stage opener, and only those have one.
+    #[test]
+    fn factory_supported_is_having_a_stage_opener() {
+        for kind in [
+            AgentKind::ClaudeCode,
+            AgentKind::Codex,
+            AgentKind::Pi,
+            AgentKind::OpenCode,
+            AgentKind::Kimi,
+            AgentKind::Grok,
+            AgentKind::Muse,
+            AgentKind::Antigravity,
+            AgentKind::Other("aider".into()),
+        ] {
+            assert_eq!(
+                factory_supported(&kind),
+                agent_runtime::stage_opener(&kind, "x").is_some(),
+                "{kind}"
+            );
+        }
+    }
+
+    // A run that picked Antigravity to review keeps that choice in its
+    // saved workflow, which every load parses again.
+    #[test]
+    fn a_run_reviewed_by_antigravity_reloads_its_workflow() {
+        let dir = tempfile::tempdir().unwrap();
+        let ready = ready_pr();
+        for (task_kind, review) in [
+            (AgentKind::ClaudeCode, "antigravity"),
+            (AgentKind::Antigravity, "same"),
+        ] {
+            let bp = with_review_agent(&ready, &task_kind, Some(review));
+            assert!(bp.stages.values().any(|s| s.agent.as_deref() == Some("antigravity")));
+            ::factory::save_blueprint_snapshot(dir.path(), "run-1", &bp).unwrap();
+            let loaded = ::factory::load_blueprint_snapshot(dir.path(), "run-1").unwrap();
+            assert_eq!(loaded, Some(bp.clone()));
+            let review_stage = bp.stages.values().find(|s| s.agent.as_deref() == Some("antigravity")).unwrap();
+            assert_eq!(stage_agent(review_stage, &task_kind), AgentKind::Antigravity);
+        }
     }
 
     #[test]
@@ -12417,7 +12484,13 @@ mod tests {
 
     #[test]
     fn review_agent_options_lead_with_other_and_same() {
-        let installed = [AgentKind::ClaudeCode, AgentKind::OpenCode, AgentKind::Codex];
+        let installed = [
+            AgentKind::ClaudeCode,
+            AgentKind::OpenCode,
+            AgentKind::Codex,
+            AgentKind::Grok,
+            AgentKind::Antigravity,
+        ];
         assert_eq!(
             review_agent_options(&installed),
             vec![
@@ -12425,8 +12498,12 @@ mod tests {
                 (Some("same".to_string()), "Same as the task".to_string()),
                 (Some("claude-code".to_string()), agent_display(&AgentKind::ClaudeCode)),
                 (Some("codex".to_string()), agent_display(&AgentKind::Codex)),
+                (Some("antigravity".to_string()), agent_display(&AgentKind::Antigravity)),
             ]
         );
+        // Not installed: not listed.
+        let options = review_agent_options(&[AgentKind::ClaudeCode]);
+        assert!(!options.iter().any(|(choice, _)| choice.as_deref() == Some("antigravity")));
     }
 
     #[test]
@@ -12856,6 +12933,12 @@ mod tests {
             assert!(flags(&kind, None, None).is_empty(), "{kind}: none set");
         }
         assert!(flags(&AgentKind::OpenCode, Some("m"), Some("high")).is_empty());
+        // Antigravity: a model alone, else the effort alone.
+        let agy = AgentKind::Antigravity;
+        assert_eq!(flags(&agy, Some("m"), Some("high")), ["--model", "m"]);
+        assert_eq!(flags(&agy, Some("m"), None), ["--model", "m"]);
+        assert_eq!(flags(&agy, None, Some("high")), ["--effort", "high"]);
+        assert!(flags(&agy, None, None).is_empty());
     }
 
     #[test]

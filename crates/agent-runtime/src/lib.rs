@@ -47,8 +47,8 @@ pub use opencode::OpenCodeRuntime;
 pub use pi::PiRuntime;
 pub use status_file::StatusFileSource;
 pub use task_context::{
-    apply_task_context, shell_command_with_task_context, takes_system_prompt, task_context_prompt,
-    HARNESS_TASK_CONTEXT,
+    apply_task_context, context_rides_opener, set_task_context_env, shell_command_with_task_context,
+    takes_system_prompt, task_context_prompt, HARNESS_TASK_CONTEXT,
 };
 
 use std::path::{Path, PathBuf};
@@ -271,6 +271,41 @@ pub fn unattended_args(kind: &AgentKind) -> Option<Vec<String>> {
     Some(args.iter().map(|s| s.to_string()).collect())
 }
 
+/// How a factory stage hands an agent its turn.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Opener {
+    /// On the launch line, after every other flag.
+    Args(Vec<String>),
+    /// Typed into the agent once it is up: its CLI takes no opening prompt
+    /// that keeps the session open.
+    Typed,
+}
+
+/// How a factory stage gives `kind` its first turn, `prompt`: `None` for a
+/// kind the factory cannot hand a turn to (and so cannot run).
+///
+/// - Claude Code, Codex and pi: `-- <prompt>`.
+/// - Antigravity: `-i <prompt>`; `agy` refuses a positional prompt.
+pub fn stage_opener(kind: &AgentKind, prompt: &str) -> Option<Opener> {
+    let args = |flag: &str| Some(Opener::Args(vec![flag.to_string(), prompt.to_string()]));
+    match kind {
+        AgentKind::ClaudeCode | AgentKind::Codex | AgentKind::Pi => args("--"),
+        AgentKind::Antigravity => args(antigravity::PROMPT_FLAG),
+        _ => None,
+    }
+}
+
+/// The args that let an unattended `kind` start in `folder` (its real path)
+/// without asking to trust it, for this launch only. Antigravity's
+/// `--settings`; empty for every other kind, whose trust is written to its
+/// own config before launch, or never asked for.
+pub fn unattended_trust_args(kind: &AgentKind, folder: &Path) -> Vec<String> {
+    match kind {
+        AgentKind::Antigravity => antigravity::trusted_folder_args(folder),
+        _ => Vec::new(),
+    }
+}
+
 /// The extra unattended args that let `kind` commit from a worktree whose
 /// own git dir is `git_dir` (`--absolute-git-dir`) and whose repo's is
 /// `common_dir` (`--git-common-dir`): only Codex needs them, since its
@@ -336,7 +371,7 @@ fn without_task_context(kind: &AgentKind, args: &[String]) -> Vec<String> {
     let mut i = 0;
     while i < args.len() {
         let flag_then_context = *kind == AgentKind::Antigravity
-            && args[i] == task_context::ANTIGRAVITY_PROMPT_FLAG
+            && args[i] == antigravity::PROMPT_FLAG
             && args.get(i + 1).is_some_and(is_context);
         if flag_then_context {
             i += 2;

@@ -10,6 +10,19 @@ use serde::{Deserialize, Serialize};
 /// The terminal route target: a run that routes here is finished.
 pub const END: &str = "end";
 
+/// The names a stage's `agent` key may take: an agent kind (as
+/// `AgentKind::as_str` names it) or `other`, the second agent.
+pub const STAGE_AGENTS: [&str; 8] = [
+    "claude-code",
+    "codex",
+    "pi",
+    "antigravity",
+    "muse",
+    "opencode",
+    "kimi",
+    "other",
+];
+
 /// The outcome a catch-up (`sync_base`) stage reports for a rebase that
 /// stopped on a conflict. Its route is the stage's one route with a `when:`
 /// (whose text only describes it for people; it is matched by this outcome,
@@ -532,7 +545,7 @@ impl Blueprint {
                 problem,
             };
             if let Some(a) = &rs.agent {
-                if !["claude-code", "codex", "pi", "other"].contains(&a.as_str()) {
+                if !STAGE_AGENTS.contains(&a.as_str()) {
                     return Err(bad(format!("unknown agent {a:?}")));
                 }
             }
@@ -1351,6 +1364,21 @@ mod tests {
         assert_eq!(a.effort.as_deref(), Some("high"));
         assert_eq!(a.max_rounds, Some(2));
         assert_eq!(a.does, None);
+    }
+
+    #[test]
+    fn every_stage_agent_name_is_read() {
+        let named = ["claude-code", "codex", "pi", "antigravity", "muse", "opencode", "kimi", "other"];
+        for agent in named {
+            let yaml = one_stage(&format!("      worker: builder\n      agent: {agent}\n      to: end\n"));
+            let bp = Blueprint::parse(&yaml, &no_files).unwrap();
+            assert_eq!(bp.stage("a").unwrap().agent.as_deref(), Some(agent));
+        }
+        // Grok is not a factory agent.
+        assert_eq!(
+            bad_key("      worker: builder\n      agent: grok\n      to: end\n"),
+            "unknown agent \"grok\""
+        );
     }
 
     fn bad_key(extra: &str) -> String {
