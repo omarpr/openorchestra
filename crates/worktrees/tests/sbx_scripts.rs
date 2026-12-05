@@ -48,6 +48,7 @@ inspect)
   *) echo "error: daemon not answering" >&2; exit 1 ;;
   esac ;;
 rm)
+  [ -f "$S/rm.deaf" ] && { trap '' TERM; exec sleep 61; }
   [ -f "$S/rm.fail" ] && { echo "error: sandbox is busy" >&2; exit 1; }
   [ -f "$S/rm.keeps" ] || echo gone > "$S/state"
   exit 0 ;;
@@ -372,6 +373,28 @@ fn stop_never_reports_gone_when_the_state_cannot_be_read() {
     env.set("rm.fail", "");
     let (code, out) = env.run(&env.stop, &[("OO_SBX_STOP_BUDGET", "3")]);
     assert_ne!(code, 0, "{out}");
+    assert!(!env.report().contains("gone=1"), "{}", env.report());
+}
+
+// A provider call that ignores TERM at the deadline is killed: Stop still
+// ends within its budget and the app's grace, without gone=1.
+#[test]
+fn stop_kills_a_call_that_ignores_term_past_its_budget() {
+    let env = env(&[]);
+    fs::write(&env.report, "id=sbx_test123\n").unwrap();
+    env.set("rm.deaf", "");
+    let started = Instant::now();
+    let mut child = env
+        .command(&env.stop, &[("OO_SBX_STOP_BUDGET", "0")])
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn()
+        .unwrap();
+    let code = wait_exit(&mut child, 20);
+    let _ = Command::new("pkill").args(["-KILL", "-f", "sleep 61"]).output();
+    assert!(code.is_some_and(|c| c != 0), "{code:?} after {:?}", started.elapsed());
+    assert!(started.elapsed() < Duration::from_secs(12), "{:?}", started.elapsed());
     assert!(!env.report().contains("gone=1"), "{}", env.report());
 }
 

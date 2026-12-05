@@ -67,15 +67,22 @@ else
 	SBX=(sbx --no-input --cloud)
 fi
 
-# Runs "$@" with its output in $OUT and $ERR, killed 5 s past the deadline
-# (the app allows 20 s more): the loops below start nothing after it.
+# Runs "$@" with its output in $OUT and $ERR, ended 5 s past the deadline
+# (TERM, then KILL 2 s later; the app allows 20 s more): the loops below
+# start nothing after it. A command ended so proves nothing.
 bounded() {
-	local p
+	local p i
 	"$@" >"$OUT" 2>"$ERR" &
 	p=$!
 	while kill -0 "$p" 2>/dev/null; do
 		if [ "$(left)" -le -5 ]; then
 			kill "$p" 2>/dev/null
+			i=0
+			while kill -0 "$p" 2>/dev/null && [ $i -lt 10 ]; do
+				sleep 0.2
+				i=$((i + 1))
+			done
+			kill -KILL "$p" 2>/dev/null
 			wait "$p" 2>/dev/null
 			echo "timed out" >>"$ERR"
 			return 124
