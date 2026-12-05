@@ -20,6 +20,10 @@ pub const REVERIFY_LAP: usize = 5;
 /// A usage limit this soon after continuing from one counts as "again".
 pub const LIMIT_AGAIN_MINUTES: i64 = 10;
 
+/// A usage limit that resets further off than this moves its stage to
+/// another agent ([`Run::limit_switch`]); a nearer one is waited out.
+pub const LIMIT_SWITCH_MINUTES: i64 = 30;
+
 /// A plan may split an idea into at most this many items.
 pub const MAX_ITEMS: usize = 12;
 
@@ -105,6 +109,19 @@ pub struct StageAttempt {
     /// it was not read (which counts as changed since).
     #[serde(default)]
     pub verified_change: Option<String>,
+    /// The agent this attempt runs on in place of its stage's own, and the
+    /// one it left: the attempt before it hit that agent's usage limit
+    /// ([`Run::switch_agent`]). `None` on the stage's own agent.
+    #[serde(default)]
+    pub switch: Option<AgentSwitch>,
+}
+
+/// A stage attempt moved off an agent at its usage limit: `from` hit the
+/// limit, `to` runs the attempt (agent kinds: `claude-code`, `codex`, …).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AgentSwitch {
+    pub from: String,
+    pub to: String,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -625,6 +642,12 @@ impl Run {
             .find_map(done_lines)
     }
 
+    /// Whether the run has used its [`MAX_ATTEMPTS`] since its last Retry:
+    /// a new attempt would fail it.
+    fn out_of_attempts(&self) -> bool {
+        self.attempts.len().saturating_sub(self.attempts_at_retry) >= MAX_ATTEMPTS
+    }
+
     fn attempts_of(&self, stage: &str) -> u32 {
         self.attempts.iter().filter(|a| a.stage == stage).count() as u32
     }
@@ -656,7 +679,7 @@ impl Run {
         let Some(stage) = bp.stage(stage_name) else {
             return self.fail(stage_name, format!("unknown stage {stage_name:?}"));
         };
-        if self.attempts.len().saturating_sub(self.attempts_at_retry) >= MAX_ATTEMPTS {
+        if self.out_of_attempts() {
             return self.fail(
                 stage_name,
                 format!("stopped after {MAX_ATTEMPTS} stage attempts"),
@@ -728,6 +751,7 @@ impl Run {
             exchanges: Vec::new(),
             review_answers: Vec::new(),
             verified_change: None,
+            switch: None,
         });
         self.state = RunState::Running {
             stage: stage_name.to_string(),
@@ -941,6 +965,100 @@ impl Run {
             return false;
         };
         (0..LIMIT_AGAIN_MINUTES * 60).contains(&(now - then))
+    }
+
+    /// The agents the running stage moved off at their usage limit since it
+    /// last began on its own agent: those its newest attempts, each one
+    /// switched ([`StageAttempt::switch`]), left. A result, the owner's Retry
+    /// or the next stage begins an attempt on the stage's own agent, which
+    /// starts this over.
+    pub fn limit_left(&self) -> Vec<&str> {
+        self.attempts
+            .iter()
+            .rev()
+            .map_while(|a| a.switch.as_ref())
+            .map(|s| s.from.as_str())
+            .collect()
+    }
+
+    /// The agent the running stage moves to now that its `agent` hit a
+    /// usage limit at `now` that resets at `until` (RFC 3339 stamps; `None`
+    /// when the agent showed no reset): the first of `others`, the agents
+    /// that could run it in the app's order, that is not `agent` and that
+    /// the stage did not already leave ([`Run::limit_left`]). `None`, to
+    /// wait the limit out, when it resets [`LIMIT_SWITCH_MINUTES`] or less
+    /// after `now`, no such agent is left, the run is not running, or it
+    /// has used its [`MAX_ATTEMPTS`] (a fresh attempt would fail it). A
+    /// reset that cannot be read counts as none shown.
+    pub fn limit_switch(
+        &self,
+        agent: &str,
+        until: Option<&str>,
+        now: &str,
+        others: &[&str],
+    ) -> Option<String> {
+        self.running_stage()?;
+        if self.out_of_attempts() {
+            return None;
+        }
+        if let (Some(until), Some(now)) = (until.and_then(rfc3339_secs), rfc3339_secs(now)) {
+            if until - now <= LIMIT_SWITCH_MINUTES * 60 {
+                return None;
+            }
+        }
+        let left = self.limit_left();
+        others
+            .iter()
+            .find(|o| **o != agent && !left.contains(o))
+            .map(|o| o.to_string())
+    }
+
+    /// Move the running stage off `from`, at its usage limit, to `to`: its
+    /// attempt is left without a result and the stage starts over in a
+    /// fresh attempt on `to` ([`StageAttempt::switch`]). Its note is the
+    /// one the attempt left began with, then the answers that attempt was
+    /// given in place. The attempt left does not count against the stage's
+    /// round cap (it is granted one more round), and the limit streak starts
+    /// over. `Park`, changing nothing, unless running with an attempt left
+    /// under [`MAX_ATTEMPTS`].
+    pub fn switch_agent(&mut self, bp: &Blueprint, from: &str, to: &str, now: &str) -> Step {
+        let Some(stage) = self.running_stage() else {
+            return Step::Park;
+        };
+        if self.out_of_attempts() {
+            return Step::Park;
+        }
+        // The note the attempt left began with, then the answers it was
+        // given in place: the fresh attempt's note.
+        let carried: Vec<String> = match self.current().filter(|a| a.stage == stage) {
+            Some(a) => a
+                .inputs
+                .get("feedback")
+                .filter(|f| *f != "(none)")
+                .or_else(|| a.inputs.get("note"))
+                .cloned()
+                .into_iter()
+                .chain(a.exchanges.iter().map(|x| exchange_note(&x.question, &x.answer)))
+                .collect(),
+            None => Vec::new(),
+        };
+        self.pending_note = (!carried.is_empty()).then(|| carried.join("\n\n"));
+        // The attempt left did no round's work: a capped stage is granted
+        // one more, so the switch costs it none.
+        if bp.stage(&stage).is_some_and(|s| s.max_rounds.is_some()) {
+            *self.extra_rounds.entry(stage.clone()).or_insert(0) += 1;
+        }
+        self.limit_streak = 0;
+        self.limit_continued_at = None;
+        self.parked_on = None;
+        let step = self.begin(bp, &stage, now);
+        if let (Step::Start { .. }, Some(cur)) = (&step, self.current_mut()) {
+            cur.switch = Some(AgentSwitch {
+                from: from.to_string(),
+                to: to.to_string(),
+            });
+        }
+        step
     }
 
     /// The running stage stopped with no result, for `cause`.
@@ -1471,6 +1589,16 @@ impl Run {
             .and_then(|a| a.exchanges.last())
             .map(|x| exchange_note(&x.question, &x.answer));
         self.pending_note = note.map(str::to_string).or(answered);
+        // A limited attempt that had moved to another agent
+        // ([`Run::switch_agent`]) starts over on that agent: the one whose
+        // limit it waited out.
+        let switch = match &self.state {
+            RunState::Limited { .. } => self
+                .current()
+                .filter(|a| a.stage == stage)
+                .and_then(|a| a.switch.clone()),
+            _ => None,
+        };
         // A Retry at the stage's cap would fail at once, so it grants one
         // more round; below the cap it grants nothing.
         if let Some(s) = bp.stage(&stage) {
@@ -1494,7 +1622,11 @@ impl Run {
         self.limit_continued_at = None;
         self.parked_on = None;
         self.skill_review = None;
-        self.begin(bp, &start, now)
+        let step = self.begin(bp, &start, now);
+        if let (Step::Start { .. }, Some(cur)) = (&step, self.current_mut()) {
+            cur.switch = switch;
+        }
+        step
     }
 
     /// Hold the run: its running stage's attempt finishes (an existing
@@ -4115,6 +4247,211 @@ mod tests {
         assert_eq!(run.limit_streak, 0);
     }
 
+    /// The agents a stage could move to, in the app's order.
+    const BOTH: &[&str] = &["claude-code", "codex"];
+
+    /// A run running fix on codex, its first attempt.
+    fn fix_on_codex() -> (Blueprint, Run) {
+        let bp = loop_bp();
+        let (run, _) = Run::start("r1", "t1", "x", &bp, BTreeMap::new(), T);
+        (bp, run)
+    }
+
+    #[test]
+    fn a_far_or_unshown_limit_switches_and_a_near_one_waits() {
+        let (_, run) = fix_on_codex();
+        let switch = |until: Option<&str>| run.limit_switch("codex", until, T, BOTH);
+        // More than 30 minutes off, or no reset shown: the other agent.
+        assert_eq!(switch(Some("2026-11-26T10:31:00Z")).as_deref(), Some("claude-code"));
+        assert_eq!(switch(Some("2026-12-01T09:00:00Z")).as_deref(), Some("claude-code"));
+        assert_eq!(switch(None).as_deref(), Some("claude-code"));
+        assert_eq!(switch(Some("soon")).as_deref(), Some("claude-code"));
+        // 30 minutes or less: waited out, as before.
+        assert_eq!(switch(Some("2026-11-26T10:30:00Z")), None);
+        assert_eq!(switch(Some("2026-11-26T10:05:00Z")), None);
+        assert_eq!(switch(Some("2026-11-26T09:00:00Z")), None);
+        // Offsets count: 05:45 at -05:00 is 10:45Z.
+        assert_eq!(
+            switch(Some("2026-11-26T05:45:00-05:00")).as_deref(),
+            Some("claude-code")
+        );
+        // Claude Code at its limit moves to Codex.
+        assert_eq!(
+            run.limit_switch("claude-code", None, T, BOTH).as_deref(),
+            Some("codex")
+        );
+    }
+
+    #[test]
+    fn no_other_agent_means_the_limit_is_waited_out() {
+        let (_, mut run) = fix_on_codex();
+        assert_eq!(run.limit_switch("codex", None, T, &["codex"]), None);
+        assert_eq!(run.limit_switch("codex", None, T, &[]), None);
+        // Only a running stage moves.
+        run.limited("codex", "2026-11-27T10:00:00Z", T);
+        assert_eq!(run.limit_switch("codex", None, T, BOTH), None);
+    }
+
+    #[test]
+    fn switch_agent_starts_the_stage_over_on_the_other_agent() {
+        let (bp, mut run) = fix_on_codex();
+        run.limit_streak = 1;
+        run.limit_continued_at = Some(T.into());
+        let cur = run.current_mut().unwrap();
+        cur.inputs.insert("note".into(), "keep it small".into());
+        cur.exchanges.push(Exchange {
+            question: "Which file?".into(),
+            answer: "main.rs".into(),
+            asked_at: "1".into(),
+            answered_at: "2".into(),
+        });
+        let old_inputs = run.attempts[0].inputs.clone();
+        // The base can change while an attempt runs: the fresh attempt
+        // reads it anew.
+        run.base = Some("main".into());
+        assert_eq!(
+            run.switch_agent(&bp, "codex", "claude-code", "3"),
+            Step::Start {
+                stage: "fix".into(),
+                attempt: 2
+            }
+        );
+        assert_eq!(run.state, RunState::Running { stage: "fix".into() });
+        assert_eq!(run.attempts.len(), 2);
+        // The attempt left keeps no result: it shows it was switched.
+        assert_eq!(run.attempts[0].result, None);
+        assert_eq!(run.attempts[0].switch, None);
+        let cur = run.current().unwrap();
+        assert_eq!(
+            cur.switch,
+            Some(AgentSwitch {
+                from: "codex".into(),
+                to: "claude-code".into()
+            })
+        );
+        assert_eq!(cur.started_at, "3");
+        // Its inputs read anew, and the answer given in place joins the
+        // note the attempt left began with.
+        for (name, text) in &old_inputs {
+            if name != "note" {
+                assert_eq!(cur.inputs.get(name), Some(text), "{name}");
+            }
+        }
+        assert_eq!(cur.inputs.get("base").map(String::as_str), Some("main"));
+        assert_eq!(run.pending_note, None);
+        assert_eq!(
+            cur.inputs["note"],
+            "keep it small\n\nYou asked: Which file?\nThe answer: main.rs"
+        );
+        assert_eq!(run.limit_streak, 0);
+        assert_eq!(run.limit_continued_at, None);
+        assert_eq!(run.limit_left(), vec!["codex"]);
+        // It survives a restart as JSON.
+        let json = serde_json::to_string(&run).unwrap();
+        assert_eq!(serde_json::from_str::<Run>(&json).unwrap(), run);
+        // Only a running stage moves.
+        let mut limited = run.clone();
+        limited.limited("claude-code", T2, T);
+        let before = limited.clone();
+        assert_eq!(limited.switch_agent(&bp, "claude-code", "codex", "4"), Step::Park);
+        assert_eq!(limited, before);
+    }
+
+    #[test]
+    fn a_switched_stage_at_its_limit_too_waits_instead_of_switching_back() {
+        let (bp, mut run) = fix_on_codex();
+        run.switch_agent(&bp, "codex", "claude-code", "3");
+        // Claude Code hits a far limit as well: Codex was left, so it waits.
+        assert_eq!(run.limit_switch("claude-code", None, T, BOTH), None);
+        // A third agent the stage has not left is still taken.
+        assert_eq!(
+            run.limit_switch("claude-code", None, T, &["claude-code", "codex", "pi"]).as_deref(),
+            Some("pi")
+        );
+        run.switch_agent(&bp, "claude-code", "pi", "4");
+        assert_eq!(run.limit_left(), vec!["claude-code", "codex"]);
+        assert_eq!(run.limit_switch("pi", None, T, &["claude-code", "codex", "pi"]), None);
+    }
+
+    #[test]
+    fn a_run_out_of_attempts_waits_instead_of_switching() {
+        let (bp, mut run) = fix_on_codex();
+        let filler = run.attempts[0].clone();
+        while run.attempts.len() < MAX_ATTEMPTS {
+            run.attempts.insert(0, filler.clone());
+        }
+        assert_eq!(run.limit_switch("codex", None, T, BOTH), None);
+        let before = run.clone();
+        assert_eq!(run.switch_agent(&bp, "codex", "claude-code", "3"), Step::Park);
+        assert_eq!(run, before);
+        // One short of the cap, it still switches.
+        run.attempts.remove(0);
+        assert_eq!(run.limit_switch("codex", None, T, BOTH).as_deref(), Some("claude-code"));
+    }
+
+    #[test]
+    fn a_switch_costs_the_stage_no_round() {
+        let (bp, mut run) = fix_on_codex();
+        run.switch_agent(&bp, "codex", "claude-code", "3");
+        assert_eq!(run.extra_rounds.get("fix"), Some(&1));
+        // At its cap of 2 rounds too.
+        let (bp, mut run) = fix_on_codex();
+        fix_to_ci(&mut run, &bp);
+        run.foreman_done(&bp, Some("red"), BTreeMap::new(), T);
+        // fix is at its cap of 2 rounds.
+        assert_eq!(
+            run.switch_agent(&bp, "codex", "claude-code", "3"),
+            Step::Start {
+                stage: "fix".into(),
+                attempt: 3
+            }
+        );
+        assert_eq!(run.extra_rounds.get("fix"), Some(&1));
+    }
+
+    #[test]
+    fn a_result_or_retry_starts_the_left_agents_over() {
+        let (bp, mut run) = fix_on_codex();
+        run.switch_agent(&bp, "codex", "claude-code", "3");
+        fix_to_ci(&mut run, &bp);
+        run.foreman_done(&bp, Some("red"), BTreeMap::new(), T);
+        // The next round of fix starts on its own agent again, and may move
+        // off it again.
+        assert_eq!(run.current().unwrap().switch, None);
+        assert!(run.limit_left().is_empty());
+        assert_eq!(
+            run.limit_switch("codex", None, T, BOTH).as_deref(),
+            Some("claude-code")
+        );
+        // A Retry of a stage that needs you starts it on its own agent.
+        let (bp, mut run) = fix_on_codex();
+        run.switch_agent(&bp, "codex", "claude-code", "3");
+        run.stalled(StallCause::NoResult, T);
+        run.retry(&bp, None, "4");
+        assert_eq!(run.current().unwrap().switch, None);
+        assert!(run.limit_left().is_empty());
+    }
+
+    #[test]
+    fn a_limited_switched_attempt_starts_over_on_its_new_agent() {
+        // The switched-to agent's limit is waited out, and its tab is gone
+        // at the reset: the fresh attempt stays on it, and the agent left
+        // stays left.
+        let (bp, mut run) = fix_on_codex();
+        run.switch_agent(&bp, "codex", "claude-code", "3");
+        run.limited("claude-code", "2026-11-26T10:20:00Z", T);
+        assert!(matches!(run.retry(&bp, None, "4"), Step::Start { .. }));
+        let switch = run.current().unwrap().switch.clone().unwrap();
+        assert_eq!(switch.to, "claude-code");
+        assert_eq!(run.limit_left(), vec!["codex", "codex"]);
+        assert_eq!(run.limit_switch("claude-code", None, T, BOTH), None);
+        // A limited attempt on its own agent starts over on it.
+        let (bp, mut run) = fix_on_codex();
+        run.limited("codex", "2026-11-26T10:20:00Z", T);
+        run.retry(&bp, None, "4");
+        assert_eq!(run.current().unwrap().switch, None);
+    }
+
     #[test]
     fn old_runs_and_workflows_load_unchanged() {
         let bp = loop_bp();
@@ -4126,6 +4463,7 @@ mod tests {
         obj.remove("held");
         for a in obj["attempts"].as_array_mut().unwrap() {
             a.as_object_mut().unwrap().remove("verified_change");
+            a.as_object_mut().unwrap().remove("switch");
         }
         let old: Run = serde_json::from_value(json).unwrap();
         assert_eq!(old, run);
@@ -4133,6 +4471,7 @@ mod tests {
         assert_eq!(old.limit_continued_at, None);
         assert_eq!(old.held, None);
         assert_eq!(old.attempts[0].verified_change, None);
+        assert_eq!(old.attempts[0].switch, None);
         // A workflow with no verify stage has nothing to hold or re-verify.
         assert_eq!(bp.verify_stage(), None);
         let (mut run, _) = Run::start("r1", "t1", "x", &bp, BTreeMap::new(), T);
@@ -4165,6 +4504,7 @@ mod tests {
                 exchanges: Vec::new(),
                 review_answers: Vec::new(),
                 verified_change: None,
+                switch: None,
             });
             run
         };
@@ -4202,6 +4542,7 @@ mod tests {
             exchanges: Vec::new(),
             review_answers: Vec::new(),
             verified_change: None,
+            switch: None,
         });
         run
     }

@@ -1228,16 +1228,68 @@ pub(crate) fn stage_agent_named(bp: &Blueprint, stage: &str, task_kind: &AgentKi
         .unwrap_or_else(|| task_kind.clone())
 }
 
+/// The agent attempt `a` of a run following `bp` on a task of `task_kind`
+/// runs on: the one it moved to off an agent at its usage limit
+/// ([`::factory::Run::switch_agent`]), else its stage's
+/// ([`stage_agent_named`]).
+pub(crate) fn attempt_agent(bp: &Blueprint, a: &::factory::StageAttempt, task_kind: &AgentKind) -> AgentKind {
+    match &a.switch {
+        Some(switch) => AgentKind::from(switch.to.as_str()),
+        None => stage_agent_named(bp, &a.stage, task_kind),
+    }
+}
+
 /// The agent (as `AgentKind::as_str` names it) queued run `run` of a task
 /// of `task_kind` launches once it leaves the queue: that of the stage it
-/// starts or resumes at ([`Run::waiting_stage`]). `None` for a foreman
-/// stage, which launches no agent.
+/// starts or resumes at ([`Run::waiting_stage`]), or of the attempt it
+/// resumes ([`attempt_agent`]). `None` for a foreman stage, which launches
+/// no agent.
 pub(crate) fn queued_agent(run: &Run, bp: &Blueprint, task_kind: &AgentKind) -> Option<String> {
     let stage = run.waiting_stage(bp);
     if bp.stage(&stage).is_some_and(|s| bp.is_foreman(s)) {
         return None;
     }
-    Some(stage_agent_named(bp, &stage, task_kind).as_str().to_string())
+    let kind = match run.current().filter(|a| a.result.is_none() && a.stage == stage) {
+        Some(a) => attempt_agent(bp, a, task_kind),
+        None => stage_agent_named(bp, &stage, task_kind),
+    };
+    Some(kind.as_str().to_string())
+}
+
+/// The agents a stage of `bp` whose agent hit a far-off usage limit could
+/// move to, in order of choice, as `AgentKind::as_str` names them
+/// ([`::factory::Run::limit_switch`] picks one): Claude Code, Codex, then
+/// Pi, each that the factory can drive, can run unattended (for an
+/// `unattended` workflow), is `installed` (and turned on in Settings), has
+/// no custom launch command (`overridden`) and is not `held`: another run
+/// waits out its limit, or is parked because it isn't signed in
+/// ([`held_agents`]).
+pub(crate) fn limit_switch_agents(
+    bp: &Blueprint,
+    installed: &dyn Fn(&AgentKind) -> bool,
+    overridden: &dyn Fn(&AgentKind) -> bool,
+    held: &std::collections::HashSet<String>,
+) -> Vec<String> {
+    let unattended = |kind: &AgentKind| agent_runtime::unattended_args(kind).is_some();
+    switch_agents_with(bp, installed, overridden, held, &unattended)
+}
+
+/// [`limit_switch_agents`], with whether a kind has an unattended mode given.
+fn switch_agents_with(
+    bp: &Blueprint,
+    installed: &dyn Fn(&AgentKind) -> bool,
+    overridden: &dyn Fn(&AgentKind) -> bool,
+    held: &std::collections::HashSet<String>,
+    has_unattended: &dyn Fn(&AgentKind) -> bool,
+) -> Vec<String> {
+    [AgentKind::ClaudeCode, AgentKind::Codex, AgentKind::Pi]
+        .into_iter()
+        .filter(factory_supported)
+        .filter(|kind| bp.permissions != ::factory::Permissions::Unattended || has_unattended(kind))
+        .filter(|kind| installed(kind) && !overridden(kind))
+        .map(|kind| kind.as_str().to_string())
+        .filter(|kind| !held.contains(kind))
+        .collect()
 }
 
 /// The launch flags that set a stage's `model` and `effort` on an agent of
@@ -1591,15 +1643,15 @@ fn finished_tab<'a>(
 }
 
 /// The title of every tab `run`'s attempts opened, by tab id:
-/// `<agent> · <stage>`, the agent the stage runs on in `bp` on a task of
-/// `task_kind`, ticked once the attempt is finished.
+/// `<agent> · <stage>`, the agent the attempt runs on in `bp` on a task of
+/// `task_kind` ([`attempt_agent`]), ticked once the attempt is finished.
 fn stage_tab_titles(run: &Run, bp: &Blueprint, task_kind: &AgentKind) -> Vec<(u64, String)> {
     run.attempts
         .iter()
         .enumerate()
         .filter_map(|(i, a)| {
             let tab = a.tab_id?;
-            let label = agent_short_name(&stage_agent_named(bp, &a.stage, task_kind));
+            let label = agent_short_name(&attempt_agent(bp, a, task_kind));
             Some((
                 tab,
                 stage_tab_title(&label, &a.stage, attempt_tab_finished(run, i)),
@@ -2051,6 +2103,16 @@ pub(crate) fn limit_or_park(
     }
     run.limited(agent.as_str(), until, now);
     None
+}
+
+/// The note shown when task `task`'s `stage` moves from agent `from`, at
+/// its usage limit, to `to` ([`Run::switch_agent`]).
+pub(crate) fn limit_switch_note(task: &str, stage: &str, from: &AgentKind, to: &AgentKind) -> String {
+    format!(
+        "‘{task}’: {stage} switched to {}. {} is at its usage limit.",
+        agent_display(to),
+        agent_display(from)
+    )
 }
 
 /// Continue limited `live`: it is running its stage again
@@ -6873,13 +6935,13 @@ impl HarnessWorkspace {
         Some((task.name.clone(), task.agent_kind.clone()))
     }
 
-    /// The agent `run_id`'s current attempt runs on (see [`stage_agent`]),
+    /// The agent `run_id`'s current attempt runs on (see [`attempt_agent`]),
     /// the one its tab was opened for.
     fn factory_stage_agent(&self, run_id: &str) -> Option<AgentKind> {
         let live = self.factory.runs.get(run_id)?;
         let (_, task_kind) = self.factory_task(run_id)?;
         Some(match live.run.current() {
-            Some(cur) => stage_agent_named(&live.blueprint, &cur.stage, &task_kind),
+            Some(cur) => attempt_agent(&live.blueprint, cur, &task_kind),
             None => task_kind,
         })
     }
@@ -6912,14 +6974,23 @@ impl HarnessWorkspace {
         let (Some(target), Some((_, task_kind))) = (target, self.factory_task(run_id)) else {
             return self.fail_factory_run(run_id, "the task's worktree is gone", window, cx);
         };
-        // The stage's own agent, model and effort.
-        let (kind, flags) = match live.blueprint.stage(stage) {
-            Some(s) => {
+        // The stage's own agent, model and effort. An attempt moved to
+        // another agent at a usage limit runs on that agent's own model and
+        // effort: the stage's are named for its own agent.
+        let switched = live
+            .run
+            .current()
+            .filter(|a| a.stage == stage)
+            .and_then(|a| a.switch.as_ref())
+            .map(|s| AgentKind::from(s.to.as_str()));
+        let (kind, flags) = match (live.blueprint.stage(stage), switched) {
+            (_, Some(kind)) => (kind, Vec::new()),
+            (Some(s), None) => {
                 let kind = stage_agent(s, &task_kind);
                 let flags = stage_flags(&kind, s.model.as_deref(), s.effort.as_deref());
                 (kind, flags)
             }
-            None => (task_kind, Vec::new()),
+            (None, None) => (task_kind, Vec::new()),
         };
         let repo_root = self.factory_repo_root(run_id);
         // The verify stage is handed its skills and a port, as an input its
@@ -9255,8 +9326,10 @@ impl HarnessWorkspace {
     }
 
     /// Run `run_id`'s agent stopped for `cause`, read from `screen`: a limit
-    /// waits it out ([`Run::limited`]); anything else parks the run with
-    /// its note, which the notification says too.
+    /// that resets far off, or shows no reset, moves the stage to another
+    /// agent ([`Run::limit_switch`]); else it is waited out
+    /// ([`Run::limited`]); anything else parks the run with its note, which
+    /// the notification says too.
     fn factory_screen_stop(
         &mut self,
         run_id: &str,
@@ -9268,6 +9341,12 @@ impl HarnessWorkspace {
         let Some(agent) = self.factory_stage_agent(run_id) else {
             return;
         };
+        if let StopCause::Limit { until } = &cause {
+            let until = until.map(|u| u.to_rfc3339_opts(chrono::SecondsFormat::Secs, true));
+            if let Some(to) = self.factory_limit_switch_to(run_id, &agent, until.as_deref()) {
+                return self.factory_limit_switch(run_id, &agent, &to, window, cx);
+            }
+        }
         let Some(live) = self.factory.runs.get_mut(run_id) else {
             return;
         };
@@ -9632,6 +9711,55 @@ impl HarnessWorkspace {
         self.save_factory_run(run_id, cx);
         cx.notify();
         self.factory_drain_queue(window, cx);
+    }
+
+    /// The agent running run `run_id`'s stage moves to now that its `agent`
+    /// hit a usage limit that resets at `until` (RFC 3339; `None` when none
+    /// was shown): one of [`limit_switch_agents`] as [`Run::limit_switch`]
+    /// picks it, or `None` to wait the limit out.
+    fn factory_limit_switch_to(&self, run_id: &str, agent: &AgentKind, until: Option<&str>) -> Option<AgentKind> {
+        let live = self.factory.runs.get(run_id)?;
+        let held = held_agents(&holding_runs(self.factory.runs.values(), self.task_store.tasks()));
+        // An agent turned off in Settings is not taken.
+        let disabled = |kind: &AgentKind| self.prefs.agents.get(kind.as_str()).is_some_and(|p| p.disabled);
+        let others = limit_switch_agents(
+            &live.blueprint,
+            &|kind| !disabled(kind) && agent_on_path(kind),
+            &|kind| self.has_command_override(kind),
+            &held,
+        );
+        let others: Vec<&str> = others.iter().map(String::as_str).collect();
+        live.run
+            .limit_switch(agent.as_str(), until, &now_rfc3339(), &others)
+            .map(|kind| AgentKind::from(kind.as_str()))
+    }
+
+    /// Run `run_id`'s stage agent `from` hit a far-off usage limit: the
+    /// stage starts over in a fresh attempt on `to` ([`Run::switch_agent`]),
+    /// its old tab closes, and a note says so.
+    fn factory_limit_switch(
+        &mut self,
+        run_id: &str,
+        from: &AgentKind,
+        to: &AgentKind,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let now = super::now_stamp();
+        let Some(live) = self.factory.runs.get_mut(run_id) else {
+            return;
+        };
+        live.limit = LimitWait::default();
+        live.idle_since = None;
+        let stage = run_stage(&live.run);
+        let before = live.run.attempts.len();
+        let step = live.run.switch_agent(&live.blueprint, from.as_str(), to.as_str(), &now);
+        self.save_factory_run(run_id, cx);
+        if let Some((task, _)) = self.factory_task(run_id) {
+            self.set_note(limit_switch_note(&task, &stage, from, to));
+        }
+        self.close_replaced_tab(run_id, before, window, cx);
+        self.apply_factory_step(run_id, step, window, cx);
     }
 
     /// Limited run `run_id`'s agent is gone (its tab closed, or its process
@@ -10750,6 +10878,106 @@ mod tests {
         run.apply_unreadable("not json", "3");
         assert_eq!(limit_or_park(&mut run, &codex, until, "2026-11-29T15:04:00Z"), None);
         assert_eq!(run.limit_streak, 1);
+    }
+
+    #[test]
+    fn a_far_limit_switches_and_a_near_one_is_waited_out() {
+        let (codex, claude) = (AgentKind::Codex, AgentKind::ClaudeCode);
+        let bp = Blueprint::builtin();
+        let others = ["claude-code", "codex"];
+        let now = "2026-11-29T10:00:00Z";
+        // Hours off, or no reset shown: the stage moves to Claude Code.
+        let mut run = m1_run();
+        let far = "2026-11-29T15:00:00Z";
+        assert_eq!(run.limit_switch("codex", Some(far), now, &others).as_deref(), Some("claude-code"));
+        assert_eq!(run.limit_switch("codex", None, now, &others).as_deref(), Some("claude-code"));
+        // 20 minutes off: waited out, as before.
+        let near = "2026-11-29T10:20:00Z";
+        assert_eq!(run.limit_switch("codex", Some(near), now, &others), None);
+        assert_eq!(limit_or_park(&mut run, &codex, near, now), None);
+        assert!(matches!(run.state, RunState::Limited { .. }));
+        // No other agent: waited out, then parked, as before.
+        let mut run = m1_run();
+        for at in ["2026-11-29T10:00:00Z", "2026-11-29T15:02:00Z"] {
+            assert_eq!(run.limit_switch("codex", None, at, &["codex"]), None);
+            assert_eq!(limit_or_park(&mut run, &codex, far, at), None);
+            run.continue_after_limit(at);
+        }
+        assert_eq!(run.limit_switch("codex", None, now, &[]), None);
+        assert_eq!(
+            limit_or_park(&mut run, &codex, far, now).as_deref(),
+            Some("Codex is still at its usage limit")
+        );
+        // Moved to Claude Code, which hits a far limit too: no switch back
+        // to Codex; Claude Code's limit is waited out, then parks.
+        let mut run = m1_run();
+        let stage = run_stage(&run);
+        run.switch_agent(&bp, "codex", "claude-code", "2");
+        assert_eq!(run_stage(&run), stage);
+        assert_eq!(run.limit_switch("claude-code", None, now, &others), None);
+        limit_or_park(&mut run, &claude, far, now);
+        run.continue_after_limit(now);
+        limit_or_park(&mut run, &claude, far, now);
+        run.continue_after_limit(now);
+        assert_eq!(
+            limit_or_park(&mut run, &claude, far, now).as_deref(),
+            Some("Claude Code is still at its usage limit")
+        );
+    }
+
+    #[test]
+    fn a_limit_switches_only_to_agents_the_factory_can_start() {
+        let all = |_: &AgentKind| true;
+        let never = |_: &AgentKind| false;
+        let none = std::collections::HashSet::new();
+        let mut bp = ready_pr();
+        assert_eq!(
+            switch_agents_with(&bp, &all, &never, &none, &all),
+            ["claude-code", "codex", "pi"]
+        );
+        // Not installed, run with a custom launch command, or held by
+        // another run (at its limit, or parked as not signed in).
+        let no_codex = |k: &AgentKind| *k != AgentKind::Codex;
+        assert_eq!(switch_agents_with(&bp, &no_codex, &never, &none, &all), ["claude-code", "pi"]);
+        let custom_claude = |k: &AgentKind| *k == AgentKind::ClaudeCode;
+        assert_eq!(switch_agents_with(&bp, &all, &custom_claude, &none, &all), ["codex", "pi"]);
+        let held: std::collections::HashSet<String> = ["codex".to_string()].into();
+        assert_eq!(switch_agents_with(&bp, &all, &never, &held, &all), ["claude-code", "pi"]);
+        // An unattended workflow takes only agents with an unattended mode.
+        let no_pi = |k: &AgentKind| *k != AgentKind::Pi;
+        assert_eq!(switch_agents_with(&bp, &all, &never, &none, &no_pi).len(), 3);
+        ::factory::edit::set_permissions(&mut bp, ::factory::Permissions::Unattended);
+        assert_eq!(switch_agents_with(&bp, &all, &never, &none, &no_pi), ["claude-code", "codex"]);
+    }
+
+    #[test]
+    fn a_switched_attempt_runs_on_the_agent_it_moved_to() {
+        let claude = AgentKind::ClaudeCode;
+        // self_review runs on the other agent: Codex, on a Claude Code task.
+        let bp = ready_pr();
+        let mut run = Run::start("r1", "t1", "x", &bp, BTreeMap::new(), "1").0;
+        let mut a = run.current().unwrap().clone();
+        a.stage = "self_review".into();
+        assert_eq!(attempt_agent(&bp, &a, &claude), AgentKind::Codex);
+        a.switch = Some(::factory::AgentSwitch {
+            from: "codex".into(),
+            to: "claude-code".into(),
+        });
+        a.tab_id = Some(7);
+        assert_eq!(attempt_agent(&bp, &a, &claude), claude);
+        // Its tab is titled for it, and a queued run resuming it launches it.
+        run.attempts = vec![a];
+        run.state = RunState::Queued { since: "2".into() };
+        assert_eq!(queued_agent(&run, &bp, &claude).as_deref(), Some("claude-code"));
+        assert_eq!(
+            stage_tab_titles(&run, &bp, &claude),
+            vec![(7, stage_tab_title("Claude", "self_review", attempt_tab_finished(&run, 0)))]
+        );
+        // The note the switch shows.
+        assert_eq!(
+            limit_switch_note("Fix login", "self_review", &AgentKind::Codex, &claude),
+            "‘Fix login’: self_review switched to Claude Code. Codex is at its usage limit."
+        );
     }
 
     #[test]

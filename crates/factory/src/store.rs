@@ -388,6 +388,7 @@ mod tests {
             exchanges: vec![],
             review_answers: vec![],
             verified_change: None,
+            switch: None,
         };
         // Written the way a hand-edited (or agent-edited) file would be:
         // into a folder of any name, whatever `id` it claims.
