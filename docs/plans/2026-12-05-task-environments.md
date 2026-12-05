@@ -544,9 +544,13 @@ Each one is its own design, plan and PR.
      keeps the marker from flashing on each save, since a sync normally
      takes about 1 s.
    - **Retry and watch.** Reconnect SSH with backoff, because the gateway
-     dropped connections during the spike. An open forward does not notice
-     that the sandbox has stopped or gone, so the script polls
-     `sbx --cloud ttl --json <id>`. `not found` means the sandbox is
+     dropped connections during the spike. Before each reconnect, read
+     `sbx --cloud ttl --json <id>`, and reconnect only if it says neither
+     `not found` nor `"stopped":true`. Those two go to the handling below,
+     because a reconnect to a stopped sandbox would wake it. An open
+     forward does not notice that the sandbox has stopped or gone, so the
+     script also polls the same command while connected. `not found`
+     means the sandbox is
      gone: report `gone=1` and exit, which shows Ended. `"stopped":true`
      means something else stopped it (in the spike, a `delete` TTL
      deleted and did not stop).
