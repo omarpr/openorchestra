@@ -267,6 +267,45 @@ impl HarnessWorkspace {
         )
     }
 
+    /// "Replace {repo}'s start and stop scripts?" before a ready-made pair
+    /// takes the place of scripts the user wrote. Cancel is the highlighted,
+    /// safe choice; clicking outside cancels.
+    pub(crate) fn render_ready_confirm(
+        &self,
+        hx: &HarnessTheme,
+        cx: &mut Context<Self>,
+    ) -> Option<AnyElement> {
+        let confirm = self.ready_confirm.clone()?;
+        let pair = worktrees::ready_pair(confirm.pair)?;
+        let (title, body) =
+            super::super::actions::hooks_edit::ready_confirm_text(&confirm.repo, pair.label);
+        let cancel = |ws: &mut Self, cx: &mut Context<Self>| {
+            ws.ready_confirm = None;
+            cx.notify();
+        };
+        let card = self
+            .dialog_card(hx, title, cx)
+            .child(div().text_sm().text_color(hx.tx1).child(body))
+            .child(
+                div()
+                    .flex()
+                    .gap_2()
+                    .mt_1()
+                    .child(
+                        dialog_button(hx, "ready-cancel", "Cancel", Tone::Primary)
+                            .on_click(cx.listener(move |ws, _, _, cx| cancel(ws, cx))),
+                    )
+                    .child(
+                        dialog_button(hx, "ready-replace", "Replace", Tone::Plain).on_click(
+                            cx.listener(move |ws, _, window, cx| {
+                                ws.choose_ready_pair(&confirm.repo, confirm.pair, true, window, cx)
+                            }),
+                        ),
+                    ),
+            );
+        Some(self.dialog_backdrop("ready-backdrop", card, move |ws, _, cx| cancel(ws, cx), cx))
+    }
+
     /// "Shut down <name>?" for the Device tab's Shut down: agents share these
     /// simulators. Cancel is the highlighted, safe choice; clicking outside
     /// cancels.

@@ -1032,6 +1032,9 @@ impl HarnessWorkspace {
             || self.start_specialists.is_some()
             || self.close_prompt.is_some()
             || self.confirm_removal.is_some()
+            // Drawn only in the scripts editor's bar.
+            || (self.ready_menu && self.hooks_edit.is_some())
+            || self.ready_confirm.is_some()
             || self.merge_dialog.is_some()
             || self.agent_activity.is_some()
             || self.factory_reader.is_some()

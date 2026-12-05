@@ -12,3 +12,7 @@ crates/factory/blueprints/** text eol=lf
 # The oo agent skill is compiled in with include_str! and written into
 # agents' skill folders; LF everywhere, as above.
 crates/harness-app/resources/openorchestra-oo/** text eol=lf
+
+# The ready-made start and stop scripts are compiled in with include_str!
+# and written out as bash scripts; a CRLF copy would not run.
+crates/worktrees/ready-scripts/** text eol=lf

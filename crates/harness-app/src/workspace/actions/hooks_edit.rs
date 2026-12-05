@@ -2,6 +2,33 @@
 
 use super::*;
 
+/// A ready-made pair waiting on its "Replace…?" confirm: the project's start
+/// or stop scripts hold something other than the blank templates.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct ReadyConfirm {
+    pub(crate) repo: String,
+    pub(crate) pair: &'static str,
+}
+
+/// The Ready-made confirm's title and text, for project `repo` and the
+/// pair's `label`.
+pub(crate) fn ready_confirm_text(repo: &str, label: &str) -> (String, String) {
+    (
+        format!("Replace {repo}'s start and stop scripts?"),
+        format!("The {label} scripts take their place. Unsaved edits in the editor are lost."),
+    )
+}
+
+/// What choosing a ready-made pair came to, off the UI thread.
+enum ReadyOutcome {
+    Written,
+    /// The project's start or stop scripts were edited: ask first.
+    Ask,
+    /// Its scripts are still in its folder: nothing is written (as in
+    /// [`super::super::ui::hooks_move::hooks_editor_target`]).
+    Legacy,
+}
+
 impl HarnessWorkspace {
     /// Leave hooks-edit mode and restore a normal project editor on Main.
     ///
@@ -12,6 +39,7 @@ impl HarnessWorkspace {
     /// scripts are still in its folder) never replaced it, so it has nothing
     /// to rebuild.
     pub(crate) fn exit_hooks_edit(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.ready_menu = false;
         let Some(edit) = self.hooks_edit.take() else {
             return;
         };
@@ -76,6 +104,7 @@ impl HarnessWorkspace {
         cx: &mut Context<Self>,
     ) {
         use super::super::ui::hooks_move::{HooksEdit, HooksOpen, hooks_editor_target};
+        self.ready_menu = false;
         let Some(repo_root) = self.repo_root_for_name(repo) else {
             self.set_note(format!("project ‘{repo}’ not found"));
             cx.notify();
@@ -159,5 +188,88 @@ impl HarnessWorkspace {
             .ok();
         })
         .detach();
+    }
+
+    /// Write ready-made `pair_id` as `repo`'s start and stop scripts, then
+    /// open its start script. Unless `replace` (its confirm said so), a
+    /// project whose start or stop scripts are not the blank templates is
+    /// asked first, and nothing is written.
+    pub(crate) fn choose_ready_pair(
+        &mut self,
+        repo: &str,
+        pair_id: &'static str,
+        replace: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.ready_menu = false;
+        self.ready_confirm = None;
+        let Some(pair) = worktrees::ready_pair(pair_id) else {
+            return;
+        };
+        let Some(repo_root) = self.repo_root_for_name(repo) else {
+            self.set_note(format!("project ‘{repo}’ not found"));
+            cx.notify();
+            return;
+        };
+        let data_dir = self.data_dir.clone();
+        let repo = repo.to_string();
+        cx.spawn_in(window, async move |this, cx| {
+            let result = cx
+                .background_spawn({
+                    let repo = repo.clone();
+                    async move {
+                        if worktrees::legacy_repo_hooks(&repo_root, &data_dir, &repo) {
+                            return Ok(ReadyOutcome::Legacy);
+                        }
+                        if !replace && !worktrees::env_phases_untouched(&data_dir, &repo)? {
+                            return Ok(ReadyOutcome::Ask);
+                        }
+                        worktrees::write_ready_pair(&data_dir, &repo, pair)
+                            .map(|()| ReadyOutcome::Written)
+                    }
+                })
+                .await;
+            this.update_in(cx, |ws, window, cx| {
+                match result {
+                    Ok(ReadyOutcome::Written) => {
+                        ws.open_project_hooks(&repo, HookScriptPhase::Start, window, cx);
+                        ws.set_note(format!(
+                            "{} scripts added for {repo}; edit the variables at the top",
+                            pair.label
+                        ));
+                    }
+                    Ok(ReadyOutcome::Ask) => {
+                        ws.ready_confirm = Some(ReadyConfirm { repo: repo.clone(), pair: pair.id });
+                    }
+                    Ok(ReadyOutcome::Legacy) => {
+                        ws.set_note(format!(
+                            "move {repo}'s scripts out of its folder first"
+                        ));
+                    }
+                    Err(e) => ws.set_error_note(format!("ready-made scripts: {e}")),
+                }
+                cx.notify();
+            })
+            .ok();
+        })
+        .detach();
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn the_ready_made_confirm_names_the_project_and_the_pair() {
+        assert_eq!(
+            ready_confirm_text("web", "Fly"),
+            (
+                "Replace web's start and stop scripts?".to_string(),
+                "The Fly scripts take their place. Unsaved edits in the editor are lost."
+                    .to_string()
+            )
+        );
     }
 }

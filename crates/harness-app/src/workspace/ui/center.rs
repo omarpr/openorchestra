@@ -342,6 +342,80 @@ impl HarnessWorkspace {
         )
     }
 
+    /// The scripts bar's **Ready-made** chip (Start and Stop phases): a menu
+    /// of start and stop script pairs to start from.
+    fn render_ready_made(
+        &self,
+        hx: &HarnessTheme,
+        repo: &str,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let open = self.ready_menu;
+        let chip = div()
+            .id("hooks-ready-made")
+            .px_1p5()
+            .py_0p5()
+            .rounded_md()
+            .text_xs()
+            .text_color(if open { hx.tx0 } else { hx.tx1 })
+            .bg(if open { hx.surface } else { hx.bg1 })
+            .border_1()
+            .border_color(hx.border)
+            .cursor_pointer()
+            .hover(|d| d.bg(hx.surface_hover))
+            .tooltip(tip("Start and stop scripts to start from"))
+            .child("Ready-made")
+            // Capture phase: before the open menu's outside handler sees
+            // this same press, so that handler leaves it to the chip.
+            .capture_any_mouse_down(cx.listener(|ws, ev: &MouseDownEvent, _, _| {
+                ws.ready_menu_press = Some(ev.position);
+            }))
+            .on_click(cx.listener(move |ws, _, _, cx| {
+                ws.ready_menu = !open;
+                cx.notify();
+            }));
+        let mut col = div().relative().flex().flex_col().child(chip);
+        if open {
+            let mut list = div()
+                .min_w(px(220.0))
+                .p(px(4.0))
+                .rounded_md()
+                .bg(hx.surface2)
+                .border_1()
+                .border_color(hx.border2)
+                .flex()
+                .flex_col()
+                .on_mouse_down_out(cx.listener(|ws, ev: &MouseDownEvent, _, cx| {
+                    if ws.ready_menu_press.take() != Some(ev.position) {
+                        ws.ready_menu = false;
+                        cx.notify();
+                    }
+                }));
+            for pair in worktrees::ready_pairs() {
+                let repo = repo.to_string();
+                let id = pair.id;
+                list = list.child(
+                    div()
+                        .id(gpui::SharedString::from(format!("hooks-ready-{id}")))
+                        .flex()
+                        .flex_col()
+                        .px_2()
+                        .py_1()
+                        .rounded_md()
+                        .cursor_pointer()
+                        .hover(|d| d.bg(hx.surface_hover))
+                        .child(div().text_xs().text_color(hx.tx0).child(pair.label))
+                        .child(div().text_xs().text_color(hx.tx2).child(pair.hint))
+                        .on_click(cx.listener(move |ws, _, window, cx| {
+                            ws.choose_ready_pair(&repo, id, false, window, cx);
+                        })),
+                );
+            }
+            col = col.child(crate::workspace::dropdown(list, crate::workspace::DropAlign::Right));
+        }
+        col.into_any_element()
+    }
+
     /// Chrome above the editor when editing a project hook script: pick
     /// Setup, Teardown, Start or Stop without exposing TOML. On Start, the
     /// project's Start with the task switch.
@@ -448,6 +522,10 @@ impl HarnessWorkspace {
                         })),
                 )
             })
+            .when(
+                !edit.legacy && matches!(phase, HookScriptPhase::Start | HookScriptPhase::Stop),
+                |d| d.child(self.render_ready_made(hx, &repo, cx)),
+            )
             .child(
                 div()
                     .id("hooks-clear")
