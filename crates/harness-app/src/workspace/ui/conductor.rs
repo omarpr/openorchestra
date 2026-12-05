@@ -490,13 +490,33 @@ impl HarnessWorkspace {
                                 .text_xs()
                                 .text_color(if line.announcement { hx.accent } else { hx.tx0 })
                                 // The same glyph as its tab and sidebar row.
-                                .children(crate::workspace::glyphs::activity_spinner(
-                                    hx,
-                                    line.look,
-                                    10.0,
-                                    self.anim_secs(),
-                                ))
-                                .child(line.text.clone()),
+                                .children(
+                                    crate::workspace::glyphs::activity_spinner(
+                                        hx,
+                                        line.look,
+                                        10.0,
+                                        self.anim_secs(),
+                                    )
+                                    .map(|s| div().flex_none().child(s)),
+                                )
+                                // A long status is cut short with an ellipsis
+                                // inside the bubble, never past its edge. The
+                                // time it has run stays whole after it.
+                                .child(
+                                    div()
+                                        .flex_1()
+                                        .min_w_0()
+                                        .flex()
+                                        .items_center()
+                                        .gap_1()
+                                        .child(div().min_w_0().truncate().child(line.text.clone()))
+                                        .children(line.elapsed.as_ref().map(|e| {
+                                            div()
+                                                .flex_none()
+                                                .whitespace_nowrap()
+                                                .child(format!("· {e}"))
+                                        })),
+                                ),
                         )
                         // Each line is its own way in: a still click goes to
                         // that agent, a drag still moves him.
