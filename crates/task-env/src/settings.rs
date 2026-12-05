@@ -25,10 +25,23 @@ impl EnvSettings {
 
     /// The settings; defaults when the file is missing or unreadable.
     pub fn load(data_dir: &Path) -> Self {
-        std::fs::read(Self::path(data_dir))
-            .ok()
-            .and_then(|b| serde_json::from_slice(&b).ok())
-            .unwrap_or_default()
+        Self::load_strict(data_dir).unwrap_or_default()
+    }
+
+    /// The settings; defaults when the file is missing, an error when it is
+    /// there but unreadable (a save must not write over it).
+    fn load_strict(data_dir: &Path) -> io::Result<Self> {
+        let path = Self::path(data_dir);
+        match std::fs::read(&path) {
+            Ok(bytes) => serde_json::from_slice(&bytes).map_err(|e| {
+                io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    format!("{} is not readable: {e}", path.display()),
+                )
+            }),
+            Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(Self::default()),
+            Err(e) => Err(e),
+        }
     }
 
     pub fn save(&self, data_dir: &Path) -> io::Result<()> {
@@ -41,7 +54,7 @@ impl EnvSettings {
     /// kept as it last saved them.
     pub fn set_saved(data_dir: &Path, repo: &str, on: bool) -> io::Result<Self> {
         let _lock = crate::lock(data_dir)?;
-        let mut fresh = Self::load(data_dir);
+        let mut fresh = Self::load_strict(data_dir)?;
         fresh.set_start_with_task(repo, on);
         fresh.save(data_dir)?;
         Ok(fresh)
@@ -97,10 +110,12 @@ mod tests {
     }
 
     #[test]
-    fn a_broken_file_is_the_defaults() {
+    fn a_broken_file_is_the_defaults_and_is_not_written_over() {
         let tmp = tempfile::tempdir().unwrap();
         std::fs::create_dir_all(env_root(tmp.path())).unwrap();
         std::fs::write(EnvSettings::path(tmp.path()), "nope").unwrap();
         assert_eq!(EnvSettings::load(tmp.path()), EnvSettings::default());
+        assert!(EnvSettings::set_saved(tmp.path(), "web", true).is_err());
+        assert_eq!(std::fs::read_to_string(EnvSettings::path(tmp.path())).unwrap(), "nope");
     }
 }

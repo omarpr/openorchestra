@@ -263,7 +263,8 @@ returning "unsupported" where a process is needed). Modules:
   is a transaction, `EnvStore::update(|store| …)`: under the lock file
   `<data_dir>/environments/.lock` (never renamed over) it re-reads the file,
   applies the change to that copy and writes it back, and the in-memory
-  store becomes the result only once the write succeeded. Start allocates
+  store becomes the result only once the write succeeded. A file that is
+  there but cannot be read is an error, never written over. Start allocates
   the name and port and writes the open record in one transaction, and runs
   nothing unless it was saved. An instance never writes its own older copy
   back, so a removed record stays removed. Fields: `name`, `task_id`, `task_slug`, `task_name`, `repo`,
@@ -316,7 +317,11 @@ returning "unsupported" where a process is needed). Modules:
   if it is not, the stop fails too. Start and stop of one environment never
   overlap: a per-environment gate is held by Start until its session exists
   and by the stop while it runs, and a Stop pressed before an archive is the
-  archive's stop too, waited for before teardown. It depends
+  archive's stop too, waited for before teardown. Each launch writes the
+  Start tab's id to the folder's `launch` file once the old exit, pid and
+  report are cleared; a poll (in either instance) reads `exit`,
+  `runner.pid` and `report` as the record's only when `launch` names its
+  tab. It depends
   on `worktrees` for `CommandRunner`, `HookEnv` and the login shell helper
   (made `pub` if needed).
 

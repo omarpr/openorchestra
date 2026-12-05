@@ -67,6 +67,40 @@ impl EnvFiles {
     pub fn stop_log(&self) -> PathBuf {
         self.dir.join("stop.log")
     }
+    /// Which launch the runner files are from: its Start tab's id.
+    pub fn launch(&self) -> PathBuf {
+        self.dir.join("launch")
+    }
+
+    /// Ready the folder for the launch of Start tab `tab_id`: the report
+    /// keeps only its `id`, the old exit status and pid go, the start log
+    /// is emptied, and `launch` names `tab_id`, written last. Until then
+    /// [`Self::is_launch`] says the files are the last launch's, so no
+    /// reader (this instance or another) takes its exit or `gone=1` for the
+    /// new one's.
+    pub fn prepare_launch(&self, tab_id: u64) -> io::Result<()> {
+        self.create()?;
+        let carried = crate::carry_over(&self.read_report());
+        fs::write(self.report(), carried)?;
+        for stale in [self.exit(), self.pid()] {
+            match fs::remove_file(&stale) {
+                Err(e) if e.kind() != io::ErrorKind::NotFound => return Err(e),
+                _ => {}
+            }
+        }
+        fs::write(self.start_log(), "")?;
+        crate::write_atomic(&self.launch(), tab_id.to_string().as_bytes())
+    }
+
+    /// Whether the runner files (`report`, `exit`, `runner.pid`) are from the
+    /// launch of Start tab `tab_id`. Read it before them. A folder with no
+    /// `launch` file at all was never launched by number and counts.
+    pub fn is_launch(&self, tab_id: u64) -> bool {
+        match fs::read_to_string(self.launch()) {
+            Ok(text) => text.trim().parse::<u64>().ok() == Some(tab_id),
+            Err(e) => e.kind() == io::ErrorKind::NotFound,
+        }
+    }
 
     /// Make the folder and `HARNESS_ENV_DIR`.
     pub fn create(&self) -> io::Result<()> {
@@ -295,6 +329,36 @@ mod tests {
         assert_eq!(tail_lines(&p, 2), "3\n4");
         assert_eq!(tail_lines(&p, 40), "1\n2\n3\n4");
         assert_eq!(tail_lines(&tmp.path().join("none"), 3), "");
+    }
+
+    #[test]
+    fn a_start_from_ended_does_not_take_the_last_launchs_files_for_its_own() {
+        let tmp = tempfile::tempdir().unwrap();
+        let files = EnvFiles::new(tmp.path(), "e");
+        // Launch 3 ran, reported gone=1 and exited.
+        files.prepare_launch(3).unwrap();
+        fs::write(files.report(), "id=vm-1\ngone=1\n").unwrap();
+        fs::write(files.exit(), "0\n").unwrap();
+        fs::write(files.pid(), "123\n").unwrap();
+        assert!(files.is_launch(3));
+        // Start again: the record now names tab 7, while the launch is
+        // still being prepared. The old files are not tab 7's.
+        assert!(!files.is_launch(7));
+        files.prepare_launch(7).unwrap();
+        assert!(files.is_launch(7));
+        assert_eq!(files.read_exit(), None);
+        assert_eq!(files.read_pid(), None);
+        let report = crate::parse(&files.read_report());
+        assert!(!report.gone, "gone=1 does not carry over");
+        assert_eq!(report.id.as_deref(), Some("vm-1"), "the id does");
+    }
+
+    #[test]
+    fn a_folder_from_before_numbered_launches_counts_as_current() {
+        let tmp = tempfile::tempdir().unwrap();
+        let files = EnvFiles::new(tmp.path(), "e");
+        files.create().unwrap();
+        assert!(files.is_launch(5));
     }
 
     #[test]

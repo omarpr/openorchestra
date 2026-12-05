@@ -332,16 +332,30 @@ pub(crate) fn prune_dead_start_tabs(
 /// What one poll asks, read on the UI thread.
 struct PollJob {
     data_dir: PathBuf,
-    records: Vec<(String, EnvFiles, String, u16)>,
+    /// name, files, Start tab session, its tab id, port
+    records: Vec<(String, EnvFiles, String, u64, u16)>,
     done_files: Vec<(String, PathBuf)>,
     repos: Vec<(String, PathBuf)>,
+}
+
+/// What one poll saw of one open record's runner files.
+struct Polled {
+    name: String,
+    /// The files are from the record's own launch (`EnvFiles::is_launch`);
+    /// else they are the last launch's, while a Start (maybe in another
+    /// instance) prepares the folder, and say nothing about this one.
+    current: bool,
+    pid_alive: bool,
+    has_pid: bool,
+    exit: Option<i32>,
+    report: Report,
+    port_answers: bool,
 }
 
 /// What one poll found, off the UI thread.
 struct PollResult {
     sessions: Option<Vec<String>>,
-    /// name → (pid alive, exit, report, port answers, has pid)
-    records: Vec<(String, bool, Option<i32>, Report, bool, bool)>,
+    records: Vec<Polled>,
     done: Vec<(String, Option<i32>)>,
     has_start: Vec<(String, bool)>,
     settings: EnvSettings,
@@ -352,13 +366,24 @@ fn run_poll(job: PollJob) -> PollResult {
     let records = job
         .records
         .into_iter()
-        .map(|(name, files, _session, port)| {
+        .map(|(name, files, _session, tab_id, port)| {
+            // Before the files: a launch writes it last.
+            let current = files.is_launch(tab_id);
             let pid = files.read_pid();
             let pid_alive = pid.is_some_and(task_env::pid_alive);
             let exit = files.read_exit();
             let report = task_env::parse(&files.read_report());
-            let answers = pid_alive && exit.is_none() && report.url.is_none() && port_answers(port);
-            (name, pid_alive, exit, report, answers, pid.is_some())
+            let answers =
+                current && pid_alive && exit.is_none() && report.url.is_none() && port_answers(port);
+            Polled {
+                name,
+                current,
+                pid_alive,
+                has_pid: pid.is_some(),
+                exit,
+                report,
+                port_answers: answers,
+            }
         })
         .collect();
     let done = job
@@ -401,6 +426,7 @@ struct LaunchJob {
     warn_busy: bool,
     old_session: Option<String>,
     old_pid: Option<u32>,
+    tab_id: u64,
     session: String,
     _hold: GateHold,
 }
@@ -436,16 +462,7 @@ fn launch(job: LaunchJob) -> Launched {
     let files = &job.files;
     let prepared = (|| -> Result<(), String> {
         let io = |e: std::io::Error| e.to_string();
-        files.create().map_err(io)?;
-        let carried = task_env::carry_over(&files.read_report());
-        std::fs::write(files.report(), carried).map_err(io)?;
-        for stale in [files.exit(), files.pid()] {
-            match std::fs::remove_file(&stale) {
-                Err(e) if e.kind() != std::io::ErrorKind::NotFound => return Err(e.to_string()),
-                _ => {}
-            }
-        }
-        std::fs::write(files.start_log(), "").map_err(io)?;
+        files.prepare_launch(job.tab_id).map_err(io)?;
         task_env::copy_stop_script(&job.stop, files).map_err(|e| format!("stop copy: {e}"))?;
         let start = task_env::copy_start_scripts(&job.start, files)
             .map_err(|e| format!("start copy: {e}"))?;
@@ -846,6 +863,7 @@ impl HarnessWorkspace {
             warn_busy: !redeploy,
             old_session,
             old_pid,
+            tab_id,
             session: session.clone(),
             _hold: hold,
         };
@@ -1353,6 +1371,7 @@ impl HarnessWorkspace {
                         r.name.clone(),
                         EnvFiles::new(&self.data_dir, &r.name),
                         crate::tmux::session_name(&r.pane_key, r.tab_id),
+                        r.tab_id,
                         r.port,
                     )
                 })
@@ -1373,7 +1392,7 @@ impl HarnessWorkspace {
         let sessions: HashMap<String, String> = job
             .records
             .iter()
-            .map(|(n, _, s, _)| (n.clone(), s.clone()))
+            .map(|(n, _, s, _, _)| (n.clone(), s.clone()))
             .collect();
         let settings_gen = self.envs.settings_gen;
         cx.spawn_in(window, async move |view, cx| {
@@ -1401,7 +1420,16 @@ impl HarnessWorkspace {
         // Report changes and records that ended, saved together below:
         // (name, tab, report, ended).
         let mut changes: Vec<(String, u64, Report, bool)> = Vec::new();
-        for (name, pid_alive, exit, report, answers, has_pid) in result.records {
+        for polled in result.records {
+            let Polled {
+                name,
+                current,
+                pid_alive,
+                has_pid,
+                exit,
+                report,
+                port_answers: answers,
+            } = polled;
             let Some(rec) = self.envs.store.get(&name).cloned() else {
                 continue;
             };
@@ -1412,6 +1440,26 @@ impl HarnessWorkspace {
                 || !rec.open
                 || self.envs.gates.get(&name).is_some_and(Gate::is_held)
             {
+                continue;
+            }
+            // A Start (maybe another instance's) still preparing the folder:
+            // the files are the last launch's, so they are never read as
+            // this one's. It shows Starting for the grace, then, with no
+            // files of its own, Left running.
+            if !current {
+                let at = *self.envs.launching.entry(name.clone()).or_insert_with(Instant::now);
+                if at.elapsed() <= LAUNCH_GRACE {
+                    self.envs.live.remove(&name);
+                } else {
+                    self.envs.launching.remove(&name);
+                    self.envs.live.insert(
+                        name.clone(),
+                        Live {
+                            report: rec.last_report.clone(),
+                            ..Live::default()
+                        },
+                    );
+                }
                 continue;
             }
             let previous = self.envs.live.get(&name).map(|l| l.runner_alive);

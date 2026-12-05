@@ -16,6 +16,10 @@ Unreleased is empty.
 
 - Task environments: a project can have start and stop scripts beside setup and teardown, in the same editor and under the same approval. Start runs the start script in an Environment tab on the task, with its own port, and the new Environment tool tab shows each environment's state and link with Start, Stop, Redeploy and Show output. Archiving or removing a task stops its environments first; one whose stop fails is listed as left running until a Retry stops it. A dot on the task's row shows the state, and a project's Start with the task switch starts its environment once a new or restored task's setup succeeds. Needs tmux.
 
+### Fixed
+
+- Closing a tab whose session had already ended could end another tab's session whose name started the same way (tab 1 and tab 12, say). Sessions are now ended by their exact name.
+
 ## 1.10.0 - 2026-12-05
 
 ### Added

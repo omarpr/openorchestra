@@ -161,9 +161,19 @@ impl EnvStore {
     /// the file, apply `change` to that copy and write it back whole. Only
     /// once the write succeeded does this store become the result; on an
     /// error it is the file's copy and the change is not made.
+    ///
+    /// A file that is there but cannot be read or parsed (a newer build's
+    /// records, a broken write) is an error, not an empty store: writing over
+    /// it would lose every open record in it.
     pub fn update<T>(&mut self, change: impl FnOnce(&mut EnvStore) -> T) -> io::Result<T> {
         let _lock = crate::lock(&self.data_dir)?;
-        let mut fresh = EnvStore::load(&self.data_dir);
+        let disk = read_strict(&self.path)?;
+        let mut fresh = EnvStore {
+            path: self.path.clone(),
+            records: disk.records,
+            ports: disk.ports,
+            data_dir: self.data_dir.clone(),
+        };
         let out = change(&mut fresh);
         let disk = OnDisk {
             records: fresh.records.clone(),
@@ -186,10 +196,22 @@ impl EnvStore {
 }
 
 fn read(path: &Path) -> OnDisk {
-    std::fs::read(path)
-        .ok()
-        .and_then(|b| serde_json::from_slice(&b).ok())
-        .unwrap_or_default()
+    read_strict(path).unwrap_or_default()
+}
+
+/// The file's contents: empty when it is missing, an error when it is there
+/// but unreadable or not a store.
+fn read_strict(path: &Path) -> io::Result<OnDisk> {
+    match std::fs::read(path) {
+        Ok(bytes) => serde_json::from_slice(&bytes).map_err(|e| {
+            io::Error::new(
+                io::ErrorKind::InvalidData,
+                format!("{} is not readable: {e}", path.display()),
+            )
+        }),
+        Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(OnDisk::default()),
+        Err(e) => Err(e),
+    }
 }
 
 #[cfg(test)]
@@ -325,6 +347,20 @@ mod tests {
         assert!(store.get("b").is_none(), "the change is rolled back");
         assert!(store.get("a").is_some());
         assert!(EnvStore::load(tmp.path()).get("b").is_none());
+    }
+
+    #[test]
+    fn a_change_never_writes_over_a_file_it_cannot_read() {
+        let tmp = tempfile::tempdir().unwrap();
+        std::fs::create_dir_all(env_root(tmp.path())).unwrap();
+        // A newer build's record, say: not one this build can parse.
+        let broken = r#"{"records":[{"name":"a","from_the_future":true}]}"#;
+        std::fs::write(EnvStore::path(tmp.path()), broken).unwrap();
+        let mut store = EnvStore::load(tmp.path());
+        let err = store.update(|s| s.upsert(sample("b", "t", "web"))).unwrap_err();
+        assert_eq!(err.kind(), io::ErrorKind::InvalidData);
+        assert_eq!(std::fs::read_to_string(EnvStore::path(tmp.path())).unwrap(), broken);
+        assert!(store.get("b").is_none());
     }
 
     #[test]
