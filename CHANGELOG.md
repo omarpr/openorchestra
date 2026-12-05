@@ -20,6 +20,7 @@ Unreleased is empty.
 
 ### Changed
 
+- The website, README and contributing guide now say when your code can leave your Mac: only through a project script you approved. Task environments, which are on the way, will add ready-made scripts that follow the same rule.
 - A factory plan that would split an idea into several pull requests now says so on its card, with the plan's reason, and offers **Build as one PR** beside **Split into N PRs**. The sidebar row and the task bar show Review for a plan instead of approving it from there. A plan of one item is built as one pull request, never split. Split ideas read "split into N PRs, one at a time" and their waiting items read "waits for K".
 
 ### Fixed

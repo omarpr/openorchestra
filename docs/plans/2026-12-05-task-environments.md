@@ -104,10 +104,13 @@ reason for the feature **(my reading)**.
   `<worktree>/.harness/`.
 - **Windows has no tmux.** `oo-session` stands in for it. Hook scripts are
   `.sh`. How they run on Windows was not checked.
-- **`docs/pitch.md:142-144` says the app is local-only by design**, with no
-  cloud or SSH workspaces, and the pitch repeats "Everything stays on your
-  Mac. No account, no cloud, no telemetry" (`pitch.md:245`, `:284`). This
-  feature sends a project's code to another machine. See Open questions.
+- **The pitch says the app is local-only by design** (`docs/pitch.md`).
+  This feature sends a copy of a project's code to another machine. The
+  owner decided on 2026-12-05 that this fits as an opt-in exception, and
+  the pitch now says so: "Your code stays on your Mac. No openOrchestra
+  account, no telemetry. The one exception is opt-in: if you give a project
+  an environment, the start script you approved for it sends a copy of the
+  code to the machine you chose." See Open questions.
 
 ## Approaches
 
@@ -613,11 +616,13 @@ Each one is its own design, plan and PR.
 
 ## Open questions
 
-- **Local-only by design.** `docs/pitch.md:142-144` rules out cloud and SSH
-  workspaces, and the pitch promises "Everything stays on your Mac". This
-  feature keeps the workspace local and sends a copy of the
-  code out, by an approved script. Whether that still fits the pitch, and
-  how the pitch should say it, is the owner's call.
+- **Local-only by design. Decided on 2026-12-05 (OO-6).** Sending code off
+  the Mac fits the pitch as an opt-in exception. The workspace and the agent
+  stay on the Mac. A copy of the code leaves only through a start script the
+  user approved for that project. Ready-made scripts still ship (milestone
+  3's `sbx` pair, the optional Fly pair). The pitch keeps "local-only by
+  design" and adds that remote environments are opt-in, per project, by
+  script. Its promise now reads as quoted under Constraints.
 - **Which built-in backend.** The owner chose a remote Docker machine for
   milestone 5 before naming `sbx` as the preferred backend. If milestone 3
   goes well, the built-in backend could be `sbx` instead. Decide after
