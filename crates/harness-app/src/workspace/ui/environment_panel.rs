@@ -328,10 +328,12 @@ impl HarnessWorkspace {
         let mut buttons = div().flex().gap_1().mt_1();
         if confirming {
             let (n1, n2) = (name.clone(), name.clone());
+            // The launch the confirmation was shown for.
+            let tab_id = rec.tab_id;
             buttons = buttons
                 .child(
                     button(hx, format!("env-dismiss-yes-{name}"), "Dismiss", true).on_click(cx.listener(
-                        move |ws, _, _, cx| ws.env_dismiss(&n1, cx),
+                        move |ws, _, _, cx| ws.env_dismiss(&n1, tab_id, cx),
                     )),
                 )
                 .child(

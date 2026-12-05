@@ -1539,21 +1539,27 @@ impl HarnessWorkspace {
     }
 
     /// Dismiss a Left running entry without running anything (after its
-    /// confirmation).
-    pub(crate) fn env_dismiss(&mut self, name: &str, cx: &mut Context<Self>) {
+    /// confirmation, shown for launch `tab_id`). A newer launch that
+    /// replaced it since (maybe the other instance's) is left open.
+    pub(crate) fn env_dismiss(&mut self, name: &str, tab_id: u64, cx: &mut Context<Self>) {
         self.envs.confirm_dismiss = None;
         if self.envs.busy(name) {
             return;
         }
         let saved = self.envs.store.update(|s| {
-            if let Some(r) = s.get_mut(name) {
-                r.open = false;
-                r.outcome = Some(Outcome::Stopped);
-                r.last_stop_error = None;
-            }
+            let Some(r) = s.get_mut(name).filter(|r| r.open && r.tab_id == tab_id) else {
+                return false;
+            };
+            r.open = false;
+            r.outcome = Some(Outcome::Stopped);
+            r.last_stop_error = None;
+            true
         });
         match saved {
-            Ok(()) => {
+            Ok(false) => {
+                self.set_note(format!("environment {name} was started again; not dismissed"));
+            }
+            Ok(true) => {
                 self.env_forget_closed();
                 self.set_note(format!("dismissed environment {name}"));
             }
