@@ -181,8 +181,9 @@ pub(crate) struct Prefs {
     /// them. Absent means expanded, which is also what a fresh install gets.
     #[serde(default)]
     pub(crate) collapsed: std::collections::BTreeSet<String>,
-    /// Sidebar sections whose body is collapsed, keyed by header label
-    /// ("STATS", "TASKS", "PROJECTS"). Set-not-map for the same reason as
+    /// Collapsible section headers whose body is folded, keyed by header
+    /// label (the Ports tab's "THIS TASK" and the platform's
+    /// `ports_elsewhere` label). Set-not-map for the same reason as
     /// [`Prefs::collapsed`]: absent means expanded, which is the default.
     #[serde(default)]
     pub(crate) collapsed_sections: std::collections::BTreeSet<String>,
@@ -570,38 +571,27 @@ mod collapsed_prefs_tests {
         let path = dir.path().join("prefs.json");
 
         let mut prefs = Prefs::default();
-        prefs.collapsed_sections.insert("STATS".to_string());
+        prefs.collapsed_sections.insert("THIS TASK".to_string());
         save_prefs_to(&path, &prefs);
 
         let back = load_prefs(&path);
-        assert!(back.collapsed_sections.contains("STATS"));
+        assert!(back.collapsed_sections.contains("THIS TASK"));
         assert!(
             !back.collapsed_sections.contains("TASKS"),
             "an untouched section stays expanded"
         );
 
         // Same set-not-map discipline as projects: expanding shrinks the file.
-        prefs.collapsed_sections.remove("STATS");
+        prefs.collapsed_sections.remove("THIS TASK");
         save_prefs_to(&path, &prefs);
         assert!(load_prefs(&path).collapsed_sections.is_empty());
     }
 
     #[test]
-    fn section_labels_are_the_persistence_keys() {
-        // section_header writes SidebarSection::label() into the prefs set, so
-        // renaming a header silently orphans everyone's saved collapse state.
-        // This pins the keys the file format depends on.
-        use crate::workspace::ui::sidebar::SidebarSection::*;
-        assert_eq!(
-            [PortsTask.label(), PortsOther.label()],
-            ["THIS TASK", crate::platform::CURRENT.ports_elsewhere]
-        );
-    }
-
-    #[test]
     fn ports_sections_share_the_sidebar_header_keys() {
-        // The Ports tab's two lists use the same collapsible header as the
-        // sidebar, so their collapse state persists the same way.
+        // The Ports tab's two lists use the collapsible header, which writes
+        // SidebarSection::label() into the prefs set, so renaming a header
+        // silently orphans everyone's saved collapse state. Pin the keys.
         use crate::workspace::ui::sidebar::SidebarSection::*;
         assert_eq!(
             [PortsTask.label(), PortsOther.label()],

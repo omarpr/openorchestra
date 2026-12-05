@@ -1,4 +1,4 @@
-//! Archived tasks & worktrees: the sidebar's **Archived tasks & worktrees (N)** opens this list of the tasks
+//! Archived tasks & worktrees: the Archived panel's **Tasks & worktrees (N)** row opens this list of the tasks
 //! and projects' plain worktrees that were archived (their branches and
 //! records kept), with a search box. Each row restores its task or worktree
 //! or deletes it for good.

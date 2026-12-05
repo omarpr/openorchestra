@@ -1,6 +1,6 @@
-//! Archived projects: the sidebar's **Archived projects (N)** opens this list
+//! Archived projects: the Archived panel's **Projects (N)** row opens this list
 //! of the projects archived out of the sidebar, with a search box, in the
-//! same dialog as Archived tasks & worktrees. Each row restores its project
+//! same dialog as the archived tasks & worktrees. Each row restores its project
 //! or removes it from the list (its files stay on disk).
 
 use super::super::*;

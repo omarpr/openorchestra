@@ -311,8 +311,8 @@ impl HarnessWorkspace {
         self.with_reorder_button(hx, ReorderList::Tasks, self.data.tasks.len(), add, cx)
     }
 
-    /// The Archived panel's rows: **Archived tasks & worktrees (N)** and
-    /// **Archived projects (N)**, each opening its list in a dialog. A row
+    /// The Archived panel's rows: **Tasks & worktrees (N)** and
+    /// **Projects (N)**, each opening its list in a dialog. A row
     /// whose list is empty is left out; `None` when both are.
     fn render_archived_entries(
         &self,
@@ -1497,18 +1497,19 @@ fn panel_empty_line(hx: &HarnessTheme, text: &'static str) -> impl IntoElement {
         .child(text)
 }
 
-/// The sidebar entry that opens the archived tasks and plain worktrees,
-/// named so it can't be mistaken for the archived projects' entry.
+/// The Archived panel's row that opens the archived tasks and plain
+/// worktrees. The panel's title already says Archived; the dialog keeps its
+/// own full title.
 fn archived_entry_label(n: usize) -> String {
-    format!("Archived tasks & worktrees ({n})")
+    format!("Tasks & worktrees ({n})")
 }
 
-/// The sidebar entry that opens the archived projects.
+/// The Archived panel's row that opens the archived projects.
 fn archived_projects_label(n: usize) -> String {
-    format!("Archived projects ({n})")
+    format!("Projects ({n})")
 }
 
-/// One of the sidebar's archived entries: the archive icon and `label`,
+/// One of the Archived panel's rows: the archive icon and `label`,
 /// highlighted while its dialog is open, `on_click` opening it.
 fn archived_entry_row(
     hx: &HarnessTheme,
@@ -2021,8 +2022,8 @@ mod tests {
     #[test]
     fn the_two_archived_lists_are_named_apart() {
         use super::{archived_entry_label, archived_projects_label};
-        assert_eq!(archived_entry_label(14), "Archived tasks & worktrees (14)");
-        assert_eq!(archived_projects_label(3), "Archived projects (3)");
+        assert_eq!(archived_entry_label(14), "Tasks & worktrees (14)");
+        assert_eq!(archived_projects_label(3), "Projects (3)");
     }
 
     #[test]
