@@ -16,3 +16,7 @@ crates/harness-app/resources/openorchestra-oo/** text eol=lf
 # The ready-made start and stop scripts are compiled in with include_str!
 # and written out as bash scripts; a CRLF copy would not run.
 crates/worktrees/ready-scripts/** text eol=lf
+
+# The ready-made task environment scripts are compiled in with include_str!
+# and written into a project's scripts folder for bash to run; LF everywhere.
+crates/worktrees/src/ready_made/** text eol=lf

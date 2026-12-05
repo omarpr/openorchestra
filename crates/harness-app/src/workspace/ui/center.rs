@@ -544,6 +544,31 @@ impl HarnessWorkspace {
                 !edit.legacy && matches!(phase, HookScriptPhase::Start | HookScriptPhase::Stop),
                 |d| d.child(self.render_ready_made(hx, &repo, cx)),
             )
+            // A ready-made start and stop pair to start from.
+            .when(
+                !edit.legacy && matches!(phase, HookScriptPhase::Start | HookScriptPhase::Stop),
+                |d| {
+                    d.children(worktrees::READY_MADE.iter().map(|pair| {
+                        let pair_repo = repo.clone();
+                        div()
+                            .id(gpui::SharedString::from(format!("hooks-use-{}", pair.key)))
+                            .px_1p5()
+                            .py_0p5()
+                            .rounded_md()
+                            .text_xs()
+                            .text_color(hx.tx1)
+                            .border_1()
+                            .border_color(hx.border)
+                            .cursor_pointer()
+                            .tooltip(tip(script_pair_tooltip(pair)))
+                            .hover(|h| h.bg(hx.surface_hover))
+                            .child(format!("Use {} scripts", pair.label))
+                            .on_click(cx.listener(move |ws, _, window, cx| {
+                                ws.use_script_pair(&pair_repo, pair, window, cx);
+                            }))
+                    }))
+                },
+            )
             .child(
                 div()
                     .id("hooks-clear")
@@ -1281,9 +1306,25 @@ fn tab_icon_slot(icon: AnyElement) -> gpui::Div {
         .child(icon)
 }
 
+/// The tooltip of the hooks editor's chip for `pair`.
+fn script_pair_tooltip(pair: &worktrees::ScriptPair) -> String {
+    format!(
+        "Replace start and stop with a ready-made pair that runs the environment on {}",
+        pair.runs_on
+    )
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_sbx_chip_says_what_it_replaces() {
+        assert_eq!(
+            script_pair_tooltip(&worktrees::SBX),
+            "Replace start and stop with a ready-made pair that runs the environment on Docker Sandboxes"
+        );
+    }
 
     #[test]
     fn factory_bar_opens_the_tab() {

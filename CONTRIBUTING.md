@@ -39,7 +39,7 @@ A change that breaks one of these will not merge:
 - **Nothing leaves the machine on its own.** No telemetry, no analytics, no
   uploading a user's code, diffs, prompts or credentials. The one way out for
   code is a copy sent by a project script the user approved: setup and
-  teardown today, start and stop for task environments next. The app may ship
+  teardown, and start and stop for task environments. The app ships
   ready-made scripts, but it never runs one the user has not approved for that
   project.
 - **The UI must not lie.** A badge, a pill or a count that can go stale is worse

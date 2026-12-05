@@ -17,6 +17,7 @@ mod git;
 mod hooks;
 mod hooks_move;
 mod login_shell;
+mod ready_made;
 mod ready_scripts;
 mod registry;
 mod runner;
@@ -39,6 +40,9 @@ pub use hooks_move::{
     RepoHookFile, FROM_REPO_DIR,
 };
 pub use login_shell::interactive_login_command;
+pub use ready_made::{
+    pair_drops_listed_scripts, pair_needs_confirm, write_script_pair, ScriptPair, READY_MADE, SBX,
+};
 pub use ready_scripts::{
     env_phases_untouched, ready_pair, ready_pairs, write_ready_pair, ReadyPair,
 };
