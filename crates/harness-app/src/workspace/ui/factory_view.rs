@@ -27,6 +27,7 @@ use super::factory_graph::{
 use super::factory_list::{group_color, group_label};
 use super::factory_record::{new_markdown, quiet_button, refresh_markdown};
 use super::factory_skill::SkillCardView;
+use super::rail::factory_list_in_panel;
 use super::toggled;
 use crate::workspace::factory::{run_stage, skill_store, stage_agent_named, workflow_named};
 use crate::workspace::factory_board::{
@@ -1086,6 +1087,7 @@ impl HarnessWorkspace {
     ) {
         // The Workflows page and this view share the center.
         self.take_workflows_view();
+        self.show_center_page_section();
         let opening = self.factory_view.is_none();
         // The task Factory tab on screen goes under the view: what was typed
         // in it is kept for its run, for the view to take up if it shows it.
@@ -2287,20 +2289,24 @@ impl HarnessWorkspace {
                 .child(self.render_factory_empty(hx, cx))
                 .into_any_element();
         }
+        // The list panel shows the run list while it is open on Factories.
+        let own_list = !factory_list_in_panel(self.prefs.sidebar_open, self.prefs.rail_section);
         frame
-            .child(
-                div()
-                    .flex()
-                    .flex_col()
-                    .flex_none()
-                    .w(px(LIST_W))
-                    .h_full()
-                    .min_h_0()
-                    .bg(hx.bg1)
-                    .border_r_1()
-                    .border_color(hx.border)
-                    .child(self.render_factory_list(view, hx, cx)),
-            )
+            .when(own_list, |d| {
+                d.child(
+                    div()
+                        .flex()
+                        .flex_col()
+                        .flex_none()
+                        .w(px(LIST_W))
+                        .h_full()
+                        .min_h_0()
+                        .bg(hx.bg1)
+                        .border_r_1()
+                        .border_color(hx.border)
+                        .child(self.render_factory_list(view, hx, cx)),
+                )
+            })
             .child(
                 div()
                     .flex()
@@ -2352,15 +2358,18 @@ impl HarnessWorkspace {
     }
 
     /// The width run pane `key`'s graph may take ([`graph_width`]): on the
-    /// page, the window less the left rail, the sidebar and the run list (the
-    /// tool panel is hidden while the page is open); in a task's Factory tab,
-    /// the tab's width: the window less the left rail, the sidebar and the
-    /// tool panel while it shows.
+    /// page, the window less the left rail, the sidebar and the page's own run
+    /// list unless the sidebar shows it (the tool panel is hidden while the
+    /// page is open); in a task's Factory tab, the tab's width: the window
+    /// less the left rail, the sidebar and the tool panel while it shows.
     fn factory_graph_width(&self, key: &RunPaneKey, window: &Window) -> f32 {
         let viewport = f32::from(window.viewport_size().width) - super::rail::LEFT_RAIL_W;
         let sidebar = self.prefs.sidebar_open.then_some(self.prefs.sidebar_width);
         match key {
-            RunPaneKey::Page => graph_width(viewport, sidebar, true, None),
+            RunPaneKey::Page => {
+                let list = !factory_list_in_panel(self.prefs.sidebar_open, self.prefs.rail_section);
+                graph_width(viewport, sidebar, list, None)
+            }
             RunPaneKey::Task(_) => {
                 let panel = (self.prefs.diff_open && !self.tools_maximized)
                     .then_some(self.prefs.diff_width + SPLITTER_W);

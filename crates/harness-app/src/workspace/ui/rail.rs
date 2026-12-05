@@ -54,6 +54,29 @@ pub(crate) fn rail_click(current: RailSection, open: bool, clicked: RailSection)
     }
 }
 
+/// The section that owns the center pages (the Factory view and the
+/// Workflows page): opening either moves the rail to it.
+pub(crate) const CENTER_PAGE_SECTION: RailSection = RailSection::Factories;
+
+/// Whether the list panel shows the Factory view's and the Workflows page's
+/// own lists, so the pages leave theirs out: while it is open on Factories.
+pub(crate) fn factory_list_in_panel(sidebar_open: bool, section: RailSection) -> bool {
+    sidebar_open && section == RailSection::Factories
+}
+
+/// Whether going from section `from` to `to` closes the center page: leaving
+/// Factories for another section does.
+pub(crate) fn leaves_center_page(from: RailSection, to: RailSection) -> bool {
+    from == RailSection::Factories && to != RailSection::Factories
+}
+
+/// Whether a rail click opens the Factory view: it leaves the panel open on
+/// Factories (`section_after`, `open_after`) and no center page is open
+/// (`page_open`). Folding the panel never opens a page.
+pub(crate) fn opens_factory_page(section_after: RailSection, open_after: bool, page_open: bool) -> bool {
+    open_after && section_after == RailSection::Factories && !page_open
+}
+
 /// A rail button's size: the left rail's sections, or the tools rail's
 /// tools.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -225,5 +248,26 @@ mod tests {
         assert_eq!(tool_click(true, ToolTab::Git, ToolTab::Git), ToolClick::Fold);
         assert_eq!(tool_click(false, ToolTab::Git, ToolTab::Git), ToolClick::Show(ToolTab::Git));
         assert_eq!(tool_click(true, ToolTab::Git, ToolTab::Ports), ToolClick::Show(ToolTab::Ports));
+    }
+    #[test]
+    fn the_panel_hosts_the_factory_lists_only_while_it_shows_factories() {
+        assert!(factory_list_in_panel(true, RailSection::Factories));
+        assert!(!factory_list_in_panel(false, RailSection::Factories));
+        assert!(!factory_list_in_panel(true, RailSection::Tasks));
+    }
+    #[test]
+    fn leaving_factories_closes_the_center_page() {
+        assert!(leaves_center_page(RailSection::Factories, RailSection::Tasks));
+        assert!(leaves_center_page(RailSection::Factories, RailSection::Projects));
+        assert!(!leaves_center_page(RailSection::Factories, RailSection::Factories));
+        assert!(!leaves_center_page(RailSection::Tasks, RailSection::Projects));
+    }
+    #[test]
+    fn only_opening_the_panel_onto_factories_opens_the_factory_page() {
+        // Folding the panel on Factories never opens a page.
+        assert!(!opens_factory_page(RailSection::Factories, false, false));
+        assert!(opens_factory_page(RailSection::Factories, true, false));
+        assert!(!opens_factory_page(RailSection::Factories, true, true));
+        assert!(!opens_factory_page(RailSection::Tasks, true, false));
     }
 }

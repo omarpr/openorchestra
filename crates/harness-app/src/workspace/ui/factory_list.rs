@@ -258,8 +258,9 @@ impl HarnessWorkspace {
 
 impl HarnessWorkspace {
     /// The run list: every run, grouped under `Needs you (n)`-style headers,
-    /// an idea's items under it.
-    pub(super) fn render_factory_list(
+    /// an idea's items under it. The Factory view draws it, or the list
+    /// panel while it shows Factories.
+    pub(crate) fn render_factory_list(
         &self,
         view: &FactoryView,
         hx: &HarnessTheme,

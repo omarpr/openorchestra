@@ -15,6 +15,7 @@ use super::factory_graph::{
 };
 use super::factory_view::fv_button;
 use super::new_task::task_input;
+use super::rail::{CENTER_PAGE_SECTION, factory_list_in_panel};
 use super::workflows_chat::{ChatState, chat_width};
 use super::workflows_panel::Panel;
 use crate::workspace::factory::{Origin, WorkflowSource, load_workflows, loaded_workflows};
@@ -411,13 +412,18 @@ impl HarnessWorkspace {
         self.close_workflows_view(window, cx);
     }
 
+    /// The rail moves to the section that owns the center pages, its panel
+    /// left open or folded as it is. Only the field changes: it is written
+    /// with the next prefs save, so opening run after run writes nothing.
+    pub(crate) fn show_center_page_section(&mut self) {
+        self.prefs.rail_section = CENTER_PAGE_SECTION;
+    }
+
     /// Open the Workflows page (closing the Factory view), listing every
     /// workflow as it is on disk now and showing the first.
-    // Its sidebar entry is gone; Task 3 (Factories in the list panel) calls
-    // it again.
-    #[allow(dead_code)]
     pub(crate) fn open_workflows_view(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.take_factory_view(cx);
+        self.show_center_page_section();
         if self.workflows_view.is_none() {
             // Watched before it is listed: a change made while listing
             // still comes as an event.
@@ -999,6 +1005,8 @@ impl HarnessWorkspace {
         let Some(view) = &self.workflows_view else {
             return div().into_any_element();
         };
+        // The list panel shows the list while it is open on Factories.
+        let own_list = !factory_list_in_panel(self.prefs.sidebar_open, self.prefs.rail_section);
         div()
             .id("workflows-view")
             .track_focus(&view.focus)
@@ -1007,19 +1015,21 @@ impl HarnessWorkspace {
             .h_full()
             .min_w_0()
             .bg(hx.bg0)
-            .child(
-                div()
-                    .flex()
-                    .flex_col()
-                    .flex_none()
-                    .w(px(LIST_W))
-                    .h_full()
-                    .min_h_0()
-                    .bg(hx.bg1)
-                    .border_r_1()
-                    .border_color(hx.border)
-                    .child(self.render_workflows_list(view, hx, cx)),
-            )
+            .when(own_list, |d| {
+                d.child(
+                    div()
+                        .flex()
+                        .flex_col()
+                        .flex_none()
+                        .w(px(LIST_W))
+                        .h_full()
+                        .min_h_0()
+                        .bg(hx.bg1)
+                        .border_r_1()
+                        .border_color(hx.border)
+                        .child(self.render_workflows_list(view, hx, cx)),
+                )
+            })
             .child(
                 div()
                     .id("workflows-main")
@@ -1035,8 +1045,9 @@ impl HarnessWorkspace {
             .into_any_element()
     }
 
-    /// The list: a `WORKFLOWS` heading over a row per entry.
-    fn render_workflows_list(
+    /// The list: a `WORKFLOWS` heading over a row per entry. The page draws
+    /// it, or the list panel while it shows Factories.
+    pub(crate) fn render_workflows_list(
         &self,
         view: &WorkflowsView,
         hx: &HarnessTheme,
@@ -1192,8 +1203,9 @@ impl HarnessWorkspace {
     }
 
     /// The width the graph may take: the window less the left rail, the
-    /// sidebar, the list, the chat column and the graph's margin (the panel
-    /// is under the graph, not beside it).
+    /// sidebar, the page's own list (unless the sidebar shows it), the chat
+    /// column and the graph's margin (the panel is under the graph, not
+    /// beside it).
     fn workflows_graph_width(&self, window: &Window) -> f32 {
         let mut w = f32::from(window.viewport_size().width) - super::rail::LEFT_RAIL_W;
         if self.prefs.sidebar_open {
@@ -1202,7 +1214,10 @@ impl HarnessWorkspace {
         if let Some(view) = self.workflows_view.as_ref() {
             w -= chat_width(view);
         }
-        w - LIST_W - 1.0 - 2.0 * GRAPH_PAD
+        if !factory_list_in_panel(self.prefs.sidebar_open, self.prefs.rail_section) {
+            w -= LIST_W + 1.0;
+        }
+        w - 2.0 * GRAPH_PAD
     }
 
     /// The chosen entry: its header and its graph with **+ Stage**, fixed at

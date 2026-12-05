@@ -2,7 +2,7 @@
 //! order, and jumping to the next agent that is waiting on you.
 
 use super::*;
-use super::ui::rail::{RailSection, rail_click};
+use super::ui::rail::{RailSection, leaves_center_page, opens_factory_page, rail_click};
 
 impl HarnessWorkspace {
     /// Make `id` the active tab of the selected worktree and focus it — what a
@@ -204,12 +204,21 @@ impl HarnessWorkspace {
     pub(crate) fn pick_rail_section(
         &mut self,
         clicked: RailSection,
-        _window: &mut Window,
+        window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        let (section, open) = rail_click(self.prefs.rail_section, self.prefs.sidebar_open, clicked);
+        let from = self.prefs.rail_section;
+        let (section, open) = rail_click(from, self.prefs.sidebar_open, clicked);
         self.prefs.rail_section = section;
         self.prefs.sidebar_open = open;
+        // The center pages belong to Factories: leaving it closes the one
+        // open, and opening the panel on it opens the Factory view if none
+        // is. Folding the panel opens nothing.
+        if leaves_center_page(from, section) {
+            self.close_center_page(window, cx);
+        } else if opens_factory_page(section, open, self.center_covered()) {
+            self.open_factory_view(None, false, window, cx);
+        }
         self.save_prefs(cx);
         cx.notify();
     }

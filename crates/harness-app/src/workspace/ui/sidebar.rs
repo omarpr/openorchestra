@@ -456,15 +456,70 @@ impl HarnessWorkspace {
         match section {
             RailSection::Tasks => column.child(self.render_tasks_list(hx, cx)),
             RailSection::Projects => self.with_projects_list(column, hx, cx),
-            RailSection::Factories => column.child(panel_empty_line(
-                hx,
-                "Factory runs and workflows will be listed here.",
-            )),
+            RailSection::Factories => column
+                .child(self.factories_switch(hx, cx))
+                .children(self.factories_list(hx, cx)),
             RailSection::Archived => match self.render_archived_entries(hx, cx) {
                 Some(rows) => column.child(rows),
                 None => column.child(panel_empty_line(hx, "Nothing archived.")),
             },
         }
+    }
+
+    /// The Factories panel's switch between its two pages, **Runs** (the
+    /// Factory view) and **Workflows** (the Workflows page): the open page's
+    /// button shows selected, and neither does while no page is open.
+    fn factories_switch(&self, hx: &HarnessTheme, cx: &mut Context<Self>) -> AnyElement {
+        let button = |id: &'static str, label: &'static str, selected: bool| {
+            div()
+                .id(id)
+                .role(gpui::Role::Button)
+                .aria_label(label)
+                .aria_selected(selected)
+                .flex()
+                .flex_none()
+                .items_center()
+                .h(px(24.0))
+                .px_2()
+                .rounded_md()
+                .text_sm()
+                .cursor_pointer()
+                .when(selected, |d| d.bg(selected_row_bg(hx)).text_color(hx.tx0))
+                .when(!selected, |d| d.text_color(hx.tx2).hover(|d| d.bg(hx.surface)))
+                .child(label)
+        };
+        div()
+            .flex()
+            .flex_none()
+            .items_center()
+            .gap_1()
+            .px_2()
+            .pb_1()
+            .child(
+                button("factories-runs", "Runs", self.factory_view.is_some()).on_click(
+                    cx.listener(|ws, _, window, cx| ws.open_factory_view(None, false, window, cx)),
+                ),
+            )
+            .child(
+                button("factories-workflows", "Workflows", self.workflows_view.is_some())
+                    .on_click(cx.listener(|ws, _, window, cx| ws.open_workflows_view(window, cx))),
+            )
+            .into_any_element()
+    }
+
+    /// The open page's own list under the Factories switch: the run list or
+    /// the workflow list. Nothing while no page is open.
+    fn factories_list(&self, hx: &HarnessTheme, cx: &mut Context<Self>) -> Option<AnyElement> {
+        let list = if let Some(view) = &self.factory_view {
+            self.render_factory_list(view, hx, cx)
+        } else if let Some(view) = &self.workflows_view {
+            self.render_workflows_list(view, hx, cx)
+        } else {
+            return None;
+        };
+        // The lists fill their column: this one takes what the header and
+        // the switch leave, so the last rows aren't cut off.
+        Some(div().flex().flex_col().flex_1().min_h_0().child(list).into_any_element())
     }
 
     /// The Tasks panel's list, scrolling inside the panel, or one muted line
