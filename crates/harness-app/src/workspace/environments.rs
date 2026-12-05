@@ -306,15 +306,6 @@ impl Envs {
         self.live.get(&rec.name).map_or(&rec.last_report, |l| &l.report)
     }
 
-    /// The Start tab sessions of open records: quitting leaves them running.
-    pub(crate) fn sessions(&self) -> std::collections::HashSet<String> {
-        self.store
-            .records
-            .iter()
-            .filter(|r| r.open)
-            .flat_map(record_sessions)
-            .collect()
-    }
 }
 
 /// `task_id` is being archived or removed: mark it ending and return its
