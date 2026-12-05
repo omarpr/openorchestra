@@ -17,6 +17,7 @@ mod git;
 mod hooks;
 mod hooks_move;
 mod login_shell;
+mod private_files;
 mod ready_scripts;
 mod registry;
 mod runner;
@@ -30,7 +31,7 @@ pub use hooks::{
     classify_hook_script, clear_hooks, committed_hooks_path, ensure_hook_script, has_home_hooks,
     format_visible_setup_runner, hook_script_path, local_hooks_base, local_hooks_path,
     local_scripts_dir, merge_hooks_replace, repo_hooks_base, repo_scripts_dir, shell_export_line,
-    visible_setup_shell_line, write_visible_setup_runner, HookEnv, HookPhase, HookScriptPhase,
+    copy_approved_scripts, visible_setup_shell_line, visible_setup_shell_line_for, write_visible_setup_runner, ApprovedScript, HookEnv, HookPhase, HookScriptPhase,
     HookTrust, HooksConfig, HooksError, HooksFile, ScriptBytes, TaskHooks,
 };
 pub use hooks_move::{
@@ -42,6 +43,7 @@ pub use login_shell::{
     fish_quote, interactive_login_command, launch_line, launch_script, posix_quote, LaunchLine,
     LoginShell, ShellFamily, LAUNCH_ARG_PREFIX,
 };
+pub use private_files::{ensure_private_dir, remove_if_present, replace_file, write_new_file};
 pub use ready_scripts::{
     env_phases_untouched, ready_pair, ready_pairs, write_ready_pair, ReadyPair,
 };
@@ -54,7 +56,7 @@ pub use tasks::{
     migrate_worktrees_to_tasks, mirror_attachments, read_task_attachments, read_task_brief,
     replace_attachments, save_attachments, task_agent_context, task_agent_context_path,
     task_agent_context_md, task_attachments_dir, task_brief_path, task_coordinator_dir,
-    task_name_slug, task_needs_agent_context, worktree_attachment_paths, worktree_attachments_dir,
+    task_name_slug, task_needs_agent_context, task_setup_exit_path, task_setup_runner_path, task_app_dir, ensure_task_app_dir, task_script_copies_dir, remove_task_app_dir, remove_legacy_task_files, worktree_attachment_paths, worktree_attachments_dir,
     write_task_agent_context, write_task_brief, read_task_linear,
     write_task_linear, read_task_github, write_task_github, GithubIssueRef, Attachment, LinearTicketRef, CreateTaskMember, CreateTaskRequest, Task, TaskError, TaskMember, TaskStore,
 };

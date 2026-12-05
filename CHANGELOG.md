@@ -21,6 +21,7 @@ Unreleased is empty.
 
 ### Changed
 
+- Setup and teardown scripts now run from a copy of the text you approved, so `$0` names that copy rather than your script file. A project's scripts can find its files through `HARNESS_REPO_ROOT` or `HARNESS_WORKTREE`. A task's own scripts still start in the task folder and get `HARNESS_MEMBER_<PROJECT>` for each project in the task.
 - The website, README and contributing guide now say when your code can leave your Mac: only through a project script you approved. Task environments, which are on the way, will add ready-made scripts that follow the same rule.
 - A factory plan that would split an idea into several pull requests now says so on its card, with the plan's reason, and offers **Build as one PR** beside **Split into N PRs**. The sidebar row and the task bar show Review for a plan instead of approving it from there. A plan of one item is built as one pull request, never split. Split ideas read "split into N PRs, one at a time" and their waiting items read "waits for K".
 
@@ -37,6 +38,7 @@ Unreleased is empty.
 ### Security
 
 - Hardened how agents are started: a task brief, a helper's request, task context and other launch text now always reach the agent as plain text whatever your login shell is, fish and shells openOrchestra doesn't know included. The status hooks for Codex and custom agents are hardened too. A custom agent with an invalid key in a hand-edited settings file is ignored. The PATH the app builds from your login shell leaves out relative folders.
+- Hardened a task's own files: the app now keeps a task's agent context, setup runner and setup status in a private folder of its own, outside the folder the task's coordinator works in, and setup and teardown run copies of exactly the scripts you approved. A script changed after you approved it asks again before it runs. `HARNESS_TASK_CONTEXT` now points to `tasks/.app/<slug>/agent-context.md` in the app's state folder; the coordinator keeps its folder and its conversations.
 
 ## 1.10.1 - 2026-12-05
 

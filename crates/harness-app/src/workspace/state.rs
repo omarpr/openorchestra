@@ -1644,6 +1644,10 @@ mod launch_prep_tests {
             .expect("installed");
         let context = context_env(&command).expect("the env names the context file").to_string();
         assert!(context.ends_with("agent-context.md"), "{context}");
+        // In the task's app-only folder, not the coordinator's.
+        let context_path = Path::new(&context);
+        assert!(context_path.starts_with(worktrees::task_app_dir(tasks_root.path(), "t")), "{context}");
+        assert!(!context_path.starts_with(worktrees::task_coordinator_dir(tasks_root.path(), "t")), "{context}");
         assert_eq!(opens(&command.args), 1, "{:?}", command.args);
         assert_eq!(
             command.args,

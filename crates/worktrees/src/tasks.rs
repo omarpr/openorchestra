@@ -612,12 +612,73 @@ pub fn migrate_worktrees_to_tasks(
     Ok(created)
 }
 
+/// The folder under the tasks root that holds each task's app-only files.
+/// No slug starts with a dot, so it is never a task's own folder.
+const APP_FILES_DIR: &str = ".app";
+
 /// Absolute path of the harness-owned task context file for a slug.
 ///
-/// Lives under `~/.openorchestra/tasks/<slug>/agent-context.md` — outside any
-/// project worktree, so it never dirties git.
+/// Lives in the task's [app folder](task_app_dir), outside any project
+/// worktree (it never dirties git) and outside the coordinator's folder.
 pub fn task_agent_context_path(tasks_root: &Path, slug: &str) -> PathBuf {
-    tasks_root.join(slug).join("agent-context.md")
+    task_app_dir(tasks_root, slug).join("agent-context.md")
+}
+
+/// Where the app keeps a task's own files: its agent context, setup runner
+/// and status, and the script copies setup and teardown run
+/// (`<tasks_root>/.app/<slug>/`). No agent starts there, and it is not
+/// inside any task's folder, so an agent working in its task folder can't
+/// change what the app writes or runs.
+pub fn task_app_dir(tasks_root: &Path, slug: &str) -> PathBuf {
+    tasks_root.join(APP_FILES_DIR).join(slug)
+}
+
+/// Create the task's [app folder](task_app_dir) (and the folder holding
+/// them all) with mode 0700, and return it. A link in either place is an
+/// error, not followed.
+pub fn ensure_task_app_dir(tasks_root: &Path, slug: &str) -> io::Result<PathBuf> {
+    crate::private_files::ensure_private_dir(&tasks_root.join(APP_FILES_DIR))?;
+    let dir = task_app_dir(tasks_root, slug);
+    crate::private_files::ensure_private_dir(&dir)?;
+    Ok(dir)
+}
+
+/// Copies of the approved scripts a task's setup and teardown run, in its
+/// [app folder](task_app_dir).
+pub fn task_script_copies_dir(tasks_root: &Path, slug: &str) -> PathBuf {
+    task_app_dir(tasks_root, slug).join("scripts")
+}
+
+/// Remove the task's [app folder](task_app_dir) (everything in it is made
+/// again when needed); one already gone is fine. The task folder is kept.
+pub fn remove_task_app_dir(tasks_root: &Path, slug: &str) -> io::Result<()> {
+    match fs::remove_dir_all(task_app_dir(tasks_root, slug)) {
+        Err(e) if e.kind() != io::ErrorKind::NotFound => Err(e),
+        _ => Ok(()),
+    }
+}
+
+/// Remove the files older builds kept in the task folder itself (its
+/// context, setup runner and setup status). They are never read, so this
+/// is best effort: one that can't be removed (a folder in its place, say)
+/// is left and blocks nothing. A link there is removed, not followed.
+pub fn remove_legacy_task_files(tasks_root: &Path, slug: &str) {
+    let folder = task_coordinator_dir(tasks_root, slug);
+    for name in ["agent-context.md", ".setup-run.sh", ".setup-exit", ".setup-exit.tmp"] {
+        let _ = crate::private_files::remove_if_present(&folder.join(name));
+    }
+}
+
+/// The script that runs a task's setup in its shell tab, in its
+/// [app folder](task_app_dir).
+pub fn task_setup_runner_path(tasks_root: &Path, slug: &str) -> PathBuf {
+    task_app_dir(tasks_root, slug).join("setup-run.sh")
+}
+
+/// Where a task's setup runner leaves its exit status, in its
+/// [app folder](task_app_dir).
+pub fn task_setup_exit_path(tasks_root: &Path, slug: &str) -> PathBuf {
+    task_app_dir(tasks_root, slug).join("setup-exit")
 }
 
 /// Absolute path of the user brief for a task slug.
@@ -651,7 +712,8 @@ pub fn write_task_linear(tasks_root: &Path, slug: &str, ticket: Option<&LinearTi
             if let Some(parent) = path.parent() {
                 fs::create_dir_all(parent)?;
             }
-            fs::write(&path, serde_json::to_vec_pretty(ticket).map_err(io::Error::other)?)
+            let bytes = serde_json::to_vec_pretty(ticket).map_err(io::Error::other)?;
+            crate::private_files::replace_file(&path, &bytes)
         }
         None => match fs::remove_file(&path) {
             Err(e) if e.kind() != io::ErrorKind::NotFound => Err(e),
@@ -689,7 +751,8 @@ pub fn write_task_github(tasks_root: &Path, slug: &str, issue: Option<&GithubIss
             if let Some(parent) = path.parent() {
                 fs::create_dir_all(parent)?;
             }
-            fs::write(&path, serde_json::to_vec_pretty(issue).map_err(io::Error::other)?)
+            let bytes = serde_json::to_vec_pretty(issue).map_err(io::Error::other)?;
+            crate::private_files::replace_file(&path, &bytes)
         }
         None => match fs::remove_file(&path) {
             Err(e) if e.kind() != io::ErrorKind::NotFound => Err(e),
@@ -758,22 +821,30 @@ pub fn save_attachments(
     if files.is_empty() {
         return Ok(Vec::new());
     }
+    // The folder sits in the task folder an agent works in: a link there
+    // is refused, and each image is a new file, never one written through
+    // a link already at its name.
+    if fs::symlink_metadata(&dir).is_ok_and(|m| !m.is_dir()) {
+        return Err(refused(&dir, "is not a plain folder"));
+    }
     fs::create_dir_all(&dir)?;
     let dir = std::path::absolute(&dir).unwrap_or(dir);
+    let taken = |path: &Path| fs::symlink_metadata(path).is_ok();
     let mut saved = Vec::with_capacity(files.len());
     for file in files {
         let name = file.name().replace(',', "-");
         let mut target = dir.join(&name);
         let mut n = 2;
-        while target.exists() {
+        while taken(&target) {
             target = dir.join(numbered_name(&name, n));
             n += 1;
         }
+        let mut out = crate::private_files::create_new(&target, 0o600)?;
         match file {
             Attachment::File(source) => {
-                fs::copy(source, &target)?;
+                io::copy(&mut fs::File::open(source)?, &mut out)?;
             }
-            Attachment::Bytes { data, .. } => fs::write(&target, data)?,
+            Attachment::Bytes { data, .. } => io::Write::write_all(&mut out, data)?,
         }
         saved.push(target);
     }
@@ -940,7 +1011,7 @@ pub fn write_task_brief(
     let path = task_brief_path(tasks_root, slug);
     let trimmed = brief.trim();
     if trimmed.is_empty() && attachments.is_empty() {
-        let _ = fs::remove_file(&path);
+        let _ = crate::private_files::remove_if_present(&path);
         return Ok(None);
     }
     if let Some(parent) = path.parent() {
@@ -952,7 +1023,9 @@ pub fn write_task_brief(
         (true, false) => section,
         (false, false) => format!("{trimmed}\n\n{section}"),
     };
-    fs::write(&path, body)?;
+    // Agents read it from the task folder, where one could have left a
+    // link: replaced, never written through.
+    crate::private_files::replace_file(&path, body.as_bytes())?;
     Ok(Some(path))
 }
 
@@ -1077,14 +1150,15 @@ fn write_context_file(task: &Task, tasks_root: &Path) -> Result<PathBuf, TaskErr
     let brief = read_task_brief(tasks_root, &task.slug);
     let coordinator = task_coordinator_dir(tasks_root, &task.slug);
     let body = task_agent_context_md(task, Some(&coordinator), brief.as_deref());
+    // What an older build left in the task folder goes; it is never read.
+    remove_legacy_task_files(tasks_root, &task.slug);
+    ensure_task_app_dir(tasks_root, &task.slug)?;
     let path = task_agent_context_path(tasks_root, &task.slug);
-    if fs::read_to_string(&path).is_ok_and(|old| old == body) {
-        return Ok(path);
+    let current = fs::symlink_metadata(&path).is_ok_and(|m| m.is_file())
+        && fs::read_to_string(&path).is_ok_and(|old| old == body);
+    if !current {
+        crate::private_files::replace_file(&path, body.as_bytes())?;
     }
-    if let Some(parent) = path.parent() {
-        fs::create_dir_all(parent)?;
-    }
-    fs::write(&path, body)?;
     Ok(path)
 }
 
@@ -1801,5 +1875,211 @@ mod tests {
         assert_eq!(path, task_agent_context_path(dir.path(), "auth"));
         let body = fs::read_to_string(&path).unwrap();
         assert!(body.contains("- api `/wt/api/"));
+    }
+}
+
+/// The app's own files for a task stay out of the folder its coordinator
+/// works in, and what the app writes in that folder replaces a link rather
+/// than writing through it.
+#[cfg(all(test, unix))]
+mod app_files_tests {
+    use super::*;
+    use std::os::unix::fs::{symlink, PermissionsExt};
+
+    fn two_member_task() -> Task {
+        let member = |repo: &str| TaskMember {
+            repo: repo.into(),
+            worktree_id: format!("{repo}/auth"),
+            path: PathBuf::from(format!("/wt/{repo}/auth")),
+            branch: "feat/auth".into(),
+        };
+        Task {
+            id: "auth".into(),
+            name: "add auth".into(),
+            slug: "auth".into(),
+            home_repo: "jam".into(),
+            members: vec![member("jam"), member("api")],
+            agent_kind: AgentKind::default(),
+            created_at: "t".into(),
+            archived: false,
+            archived_at: None,
+        }
+    }
+
+    fn mode(path: &Path) -> u32 {
+        fs::symlink_metadata(path).unwrap().permissions().mode() & 0o777
+    }
+
+    fn is_link(path: &Path) -> bool {
+        fs::symlink_metadata(path).is_ok_and(|m| m.file_type().is_symlink())
+    }
+
+    /// A file outside the tasks root that a link can point at.
+    fn outside(tmp: &Path) -> PathBuf {
+        let path = tmp.join("outside.txt");
+        fs::write(&path, "untouched").unwrap();
+        path
+    }
+
+    #[test]
+    fn the_coordinator_keeps_its_folder() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path().join("tasks");
+        // Its cwd is unchanged, so agent CLIs that resume by folder find
+        // its conversations as before.
+        assert_eq!(task_coordinator_dir(&root, "auth"), root.join("auth"));
+        assert_eq!(task_brief_path(&root, "auth"), root.join("auth").join("brief.md"));
+    }
+
+    #[test]
+    fn the_app_files_live_outside_the_coordinator_folder() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path().join("tasks");
+        let coordinator = task_coordinator_dir(&root, "auth");
+        let task = two_member_task();
+        let context = write_task_agent_context(&task, &root).unwrap().unwrap();
+        for path in [
+            context,
+            task_setup_runner_path(&root, "auth"),
+            task_setup_exit_path(&root, "auth"),
+            task_script_copies_dir(&root, "auth"),
+        ] {
+            assert!(!path.starts_with(&coordinator), "{}", path.display());
+            assert!(path.starts_with(&root), "{}", path.display());
+        }
+        // No other task's folder holds them either.
+        let app = task_app_dir(&root, "auth");
+        assert!(!app.starts_with(task_coordinator_dir(&root, "app")));
+    }
+
+    #[test]
+    fn the_app_folder_is_private() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path().join("tasks");
+        let context = write_task_agent_context(&two_member_task(), &root).unwrap().unwrap();
+        let app = task_app_dir(&root, "auth");
+        assert_eq!(mode(&app), 0o700);
+        assert_eq!(mode(app.parent().unwrap()), 0o700);
+        assert_eq!(mode(&context), 0o600);
+    }
+
+    #[test]
+    fn writing_the_context_replaces_a_link_and_drops_old_files() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path().join("tasks");
+        let target = outside(tmp.path());
+        let folder = task_coordinator_dir(&root, "auth");
+        fs::create_dir_all(&folder).unwrap();
+        // Files an older build kept in the task folder.
+        for name in ["agent-context.md", ".setup-run.sh", ".setup-exit", ".setup-exit.tmp"] {
+            symlink(&target, folder.join(name)).unwrap();
+        }
+        // And a link where the context goes now.
+        let context = task_agent_context_path(&root, "auth");
+        fs::create_dir_all(context.parent().unwrap()).unwrap();
+        symlink(&target, &context).unwrap();
+
+        let written = write_task_agent_context(&two_member_task(), &root).unwrap().unwrap();
+        assert_eq!(written, context);
+        assert_eq!(fs::read_to_string(&target).unwrap(), "untouched");
+        assert!(!is_link(&context));
+        assert!(fs::read_to_string(&context).unwrap().contains("# Task: add auth"));
+        for name in ["agent-context.md", ".setup-run.sh", ".setup-exit", ".setup-exit.tmp"] {
+            assert!(fs::symlink_metadata(folder.join(name)).is_err(), "{name} left");
+        }
+    }
+
+    #[test]
+    fn an_old_file_that_cannot_go_blocks_nothing() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path().join("tasks");
+        let folder = task_coordinator_dir(&root, "auth");
+        // A folder where an older build's file was.
+        fs::create_dir_all(folder.join("agent-context.md").join("x")).unwrap();
+        let context = write_task_agent_context(&two_member_task(), &root).unwrap().unwrap();
+        assert!(fs::read_to_string(&context).unwrap().contains("# Task: add auth"));
+    }
+
+    #[test]
+    fn the_brief_and_refs_replace_a_link_rather_than_follow_it() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path().join("tasks");
+        let target = outside(tmp.path());
+        let folder = task_coordinator_dir(&root, "auth");
+        fs::create_dir_all(&folder).unwrap();
+        for name in ["brief.md", "linear.json", "github.json"] {
+            symlink(&target, folder.join(name)).unwrap();
+        }
+        write_task_brief(&root, "auth", "ship it", &[]).unwrap();
+        let ticket = LinearTicketRef { id: "1".into(), identifier: "ENG-1".into(), url: "u".into() };
+        write_task_linear(&root, "auth", Some(&ticket)).unwrap();
+        let issue = GithubIssueRef {
+            repo: "o/r".into(),
+            number: 5,
+            url: "u".into(),
+            repo_dir: PathBuf::from("/r"),
+        };
+        write_task_github(&root, "auth", Some(&issue)).unwrap();
+        assert_eq!(fs::read_to_string(&target).unwrap(), "untouched");
+        for name in ["brief.md", "linear.json", "github.json"] {
+            let path = folder.join(name);
+            assert!(!is_link(&path), "{name} is still a link");
+            assert_eq!(mode(&path), 0o600, "{name}");
+        }
+        assert_eq!(read_task_brief(&root, "auth").as_deref(), Some("ship it"));
+        assert_eq!(read_task_linear(&root, "auth"), Some(ticket));
+        assert_eq!(read_task_github(&root, "auth"), Some(issue));
+    }
+
+    #[test]
+    fn attachments_never_write_through_a_link() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path().join("tasks");
+        let dir = task_attachments_dir(&root, "auth");
+        fs::create_dir_all(&dir).unwrap();
+        // A link to a file that is not there yet.
+        let target = tmp.path().join("made.txt");
+        symlink(&target, dir.join("shot.png")).unwrap();
+        let files = [Attachment::Bytes { name: "shot.png".into(), data: b"png".to_vec() }];
+        let saved = save_attachments(&root, "auth", &files).unwrap();
+        assert!(!target.exists(), "wrote through the link");
+        assert_eq!(saved, vec![dir.join("shot-2.png")]);
+        assert_eq!(fs::read(&saved[0]).unwrap(), b"png");
+
+        // A link in place of the folder itself is refused.
+        let elsewhere = tmp.path().join("elsewhere");
+        fs::create_dir(&elsewhere).unwrap();
+        let other = task_attachments_dir(&root, "other");
+        fs::create_dir_all(other.parent().unwrap()).unwrap();
+        symlink(&elsewhere, &other).unwrap();
+        assert!(save_attachments(&root, "other", &files).is_err());
+        assert_eq!(fs::read_dir(&elsewhere).unwrap().count(), 0);
+    }
+
+    #[test]
+    fn the_setup_status_is_read_from_the_app_folder_only() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path().join("tasks");
+        let folder = task_coordinator_dir(&root, "auth");
+        fs::create_dir_all(&folder).unwrap();
+        fs::write(folder.join(".setup-exit"), "0\n").unwrap();
+        // The status the app waits on is elsewhere and not there yet.
+        let status = task_setup_exit_path(&root, "auth");
+        assert!(!status.starts_with(&folder));
+        assert!(fs::read_to_string(&status).is_err());
+    }
+
+    #[test]
+    fn removing_the_app_folder_keeps_the_task_folder() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path().join("tasks");
+        write_task_brief(&root, "auth", "keep me", &[]).unwrap();
+        write_task_agent_context(&two_member_task(), &root).unwrap();
+        assert!(task_app_dir(&root, "auth").exists());
+        remove_task_app_dir(&root, "auth").unwrap();
+        assert!(!task_app_dir(&root, "auth").exists());
+        assert!(task_brief_path(&root, "auth").exists());
+        // Already gone is fine.
+        remove_task_app_dir(&root, "auth").unwrap();
     }
 }

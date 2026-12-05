@@ -1,7 +1,8 @@
 //! Inject harness task context into an agent launch command without writing
 //! into the project worktree.
 //!
-//! Multi-member sibling paths live under `~/.openorchestra/tasks/<slug>/`.
+//! The context file lives in the task's app-only folder under the state folder
+//! (`tasks/.app/<slug>/`), outside every folder an agent works in.
 //! Each adapter that supports a system-prompt / developer-instructions flag
 //! gets that file wired in; Cursor / OpenCode / custom agents get a positional
 //! initial prompt that inlines the same text.

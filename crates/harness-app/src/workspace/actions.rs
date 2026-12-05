@@ -4,7 +4,7 @@
 use super::*;
 
 pub(crate) mod hooks_edit;
-mod tasks;
+pub(super) mod tasks;
 mod window;
 
 impl HarnessWorkspace {

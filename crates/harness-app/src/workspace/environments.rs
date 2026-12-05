@@ -726,8 +726,12 @@ fn run_poll(job: PollJob) -> PollResult {
         .done_files
         .into_iter()
         .map(|(task_id, attempt, path)| {
-            let code = std::fs::read_to_string(&path)
-                .ok()
+            // The runner writes a plain file in the task's app-only folder;
+            // anything else there is not its status.
+            let plain = std::fs::symlink_metadata(&path).is_ok_and(|m| m.is_file());
+            let code = plain
+                .then(|| std::fs::read_to_string(&path).ok())
+                .flatten()
                 .and_then(|t| task_env::parse_setup_exit(&t));
             (task_id, attempt, code)
         })
