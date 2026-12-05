@@ -41,6 +41,7 @@ Unreleased is empty.
 ### Security
 
 - A repository can no longer make openOrchestra write, overwrite or delete files outside it through symlinks in `.claude`, `.grok`, `.agents` or `.harness`, run its own git fsmonitor when an Antigravity tab opens, or crash it with a malformed `.claude/settings.local.json`.
+- The app's WebAssembly runtime (wasmtime, which runs editor language grammars) is updated from 48.0.9 to 48.0.11 for RUSTSEC-2026-0633 to -0643 and -0646 to -0648, two of them critical.
 
 ## 1.8.1 - 2026-12-03
 
