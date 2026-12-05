@@ -16,7 +16,8 @@ GONE_WAIT_SECS="${GONE_WAIT_SECS:-30}"
 
 set -uo pipefail
 
-# The longest name Fly takes for an app.
+# Fly app names are used as DNS labels, so this assumes at most 63
+# characters (not checked against Fly; names made here are at most 55).
 MAX_APP_NAME=63
 NAME_FILE="$HARNESS_ENV_DIR/app-name"
 

@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Sends this worktree folder (uncommitted edits and untracked files included, minus what .dockerignore leaves out) to Fly.io's builder (flyctl's default: Depot, a build company Fly uses, or Fly's own builder when Depot is not available) and runs it as a private app in your Fly organization.
+# Sends this worktree folder (uncommitted edits and untracked files included, minus what .dockerignore leaves out) to Fly.io's builder (Depot, a build company Fly uses, or a builder app in your Fly organization, whichever flyctl picks) and runs it as a private app in your Fly organization.
 #
 # openOrchestra start script, ready-made for Fly.io. It runs in the
 # foreground in the task's Environment tab: the environment is running for as
@@ -46,7 +46,8 @@ FLY_POLL_SECS="${FLY_POLL_SECS:-30}"
 
 set -uo pipefail
 
-# The longest name Fly takes for an app.
+# Fly app names are used as DNS labels, so this assumes at most 63
+# characters (not checked against Fly; names made here are at most 55).
 MAX_APP_NAME=63
 NAME_FILE="$HARNESS_ENV_DIR/app-name"
 CONFIG="$HARNESS_ENV_DIR/fly.toml"

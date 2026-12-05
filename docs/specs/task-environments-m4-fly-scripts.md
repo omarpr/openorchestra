@@ -92,7 +92,7 @@ organization.
 Line 1 is the shebang. Line 2, the first line a reader sees:
 
 ```
-# Sends this worktree folder (uncommitted edits and untracked files included, minus what .dockerignore leaves out) to Fly.io's builder (flyctl's default: Depot, a build company Fly uses, or Fly's own builder when Depot is not available) and runs it as a private app in your Fly organization.
+# Sends this worktree folder (uncommitted edits and untracked files included, minus what .dockerignore leaves out) to Fly.io's builder (Depot, a build company Fly uses, or a builder app in your Fly organization, whichever flyctl picks) and runs it as a private app in your Fly organization.
 ```
 
 Then a short header: what the script needs (`fly` installed and signed in,
@@ -366,9 +366,10 @@ matter most):
    5 s; no app code. App-side detection stays unbuilt.
 7. **Builder**: flyctl's default (`--depot auto`), as the requester
    answered ("flyctl's default, named in the first line"). The first line
-   names both builders that default can use: Depot, and Fly's own builder
-   when Depot is not available. (An earlier draft of this spec pinned
-   `--depot=true`; the requester's answer replaced it.)
+   names both builders that default can pick: Depot, or a builder app in
+   the organization. The reviewed draft of this spec pinned `--depot=true`;
+   the recorded answer says flyctl's default, and the implementation follows
+   the answer.
 8. **Gone**: only flyctl's exact not-found messages count as gone, in both
    scripts.
 9. **Destroy guard**: stop destroys only a name of the start script's own
