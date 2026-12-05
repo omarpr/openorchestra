@@ -142,8 +142,7 @@ elif printf '%s' "$out" | grep -qF "Could not find App \"$APP\""; then
         printf '%s\n' "$out" >&2
         # Forget the name, so the next Start draws a new one.
         rm -f "$NAME_FILE"
-        echo "fly start: Fly refused $APP; it may refuse some words in a task name" >&2
-        fail "$(first_line "$out")"
+        fail "$(first_line "$out") (Fly refuses some words in an app name, and the task's name is in it)"
     fi
 else
     printf '%s\n' "$out" >&2
@@ -265,8 +264,11 @@ while :; do
                 report "note=$DEPLOYED_NOTE"
             fi
         elif printf '%s' "$out" | grep -qF "Could not find App \"$APP\""; then
-            # Forget the name, so the next Start draws a new one.
-            rm -f "$NAME_FILE"
+            # Forget the name, so the next Start draws a new one, unless a
+            # newer Start has saved its own since.
+            if [ "$(head -n 1 "$NAME_FILE" 2>/dev/null)" = "$APP" ]; then
+                rm -f "$NAME_FILE"
+            fi
             report "gone=1"
             report "note=the Fly app is gone"
             echo "fly start: the Fly app $APP is gone"
