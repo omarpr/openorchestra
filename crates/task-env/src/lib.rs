@@ -11,6 +11,7 @@
 //! settings, the start runner's body and running the stop copy.
 
 pub mod autostart;
+pub mod builtin;
 pub mod compose;
 pub mod files;
 pub mod gate;
@@ -26,6 +27,7 @@ pub mod stop;
 pub mod watch;
 
 pub use autostart::{autostart_decision, parse_setup_exit, AutoStart, SetupOutcome};
+pub use builtin::{machine_from_env, remote_env, start_script, stop_script, REMOTE_START, REMOTE_STOP};
 pub use compose::{compose_file, plan, ComposePlan, PlanError};
 pub use files::{
     copy_start_scripts, copy_stop_script, env_root, stage_stop_script, tail_lines, EnvFiles, Script,
