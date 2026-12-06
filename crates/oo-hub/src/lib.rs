@@ -1086,15 +1086,7 @@ impl Hub {
             // Held: it waits on that agent's prompt, then is typed.
             Delivery::Delivered | Delivery::Held => {}
             Delivery::Queued => {
-                if let Some(r) = lock(&self.requests).get_mut(&req.id) {
-                    if r.state == RequestState::Pending {
-                        r.state = RequestState::Queued;
-                        // Whichever agent opens in the folder gets it, so
-                        // the folder, not the old tab, may reply (until
-                        // `delivered` names the tab).
-                        r.tab_id = None;
-                    }
-                }
+                self.queue_for_folder(&req.id);
             }
             Delivery::Unavailable(why) => {
                 lock(&self.requests).remove(&req.id);
@@ -1410,6 +1402,23 @@ impl Hub {
         self.host.deliver(to, line)
     }
 
+    /// A pending ask the host queued for its folder (no agent runs there):
+    /// whichever agent opens in the folder gets it, so the folder, not the
+    /// old tab, may reply (until [`delivered`](Self::delivered) names the
+    /// tab). True when it moved; the caller calls `touched`.
+    fn queue_for_folder(&self, id: &str) -> bool {
+        let mut reqs = lock(&self.requests);
+        match reqs.get_mut(id) {
+            Some(r) if r.kind == RequestKind::Ask && r.state == RequestState::Pending => {
+                r.state = RequestState::Queued;
+                r.tab_id = None;
+                r.idle_since_ms = None;
+                true
+            }
+            _ => false,
+        }
+    }
+
     /// Keep `held` for `tab`, dropping the oldest past [`MAX_HELD_LINES`].
     fn hold(&self, tab: &str, held: HeldLine) {
         let mut all = lock(&self.held);
@@ -1425,7 +1434,8 @@ impl Hub {
     /// per tick: the host's view of the prompt is refreshed between ticks,
     /// and a typed line may bring up a new prompt. A tab still at its
     /// prompt keeps its lines; one that can no longer take them (closed,
-    /// its agent gone) loses the line tried.
+    /// its agent gone) loses the line tried, except an ask the host queues
+    /// for the folder, which waits there for the next agent.
     fn type_held(&self) {
         let _one = lock(&self.send_lock);
         let tabs: Vec<String> = lock(&self.held).keys().cloned().collect();
@@ -1449,6 +1459,18 @@ impl Hub {
             let done = match self.host.deliver(&next.to, &next.line) {
                 Delivery::Held => false,
                 Delivery::Delivered => true,
+                // An ask whose agent exited while it waited: it waits for
+                // the folder now, as a fresh ask there would.
+                Delivery::Queued if next.ask.is_some() => {
+                    if next
+                        .ask
+                        .as_deref()
+                        .is_some_and(|id| self.queue_for_folder(id))
+                    {
+                        self.touched();
+                    }
+                    true
+                }
                 Delivery::Queued | Delivery::Unavailable(_) => {
                     eprintln!("[oo-hub] a held line could not be typed; dropped it");
                     true
@@ -1827,9 +1849,15 @@ fn check_label(label: &str) -> Result<String, ApiError> {
             "a label is 1-{MAX_LABEL} letters, digits, spaces, '.', '_' or '-'"
         )));
     }
-    if RESERVED_LABELS
-        .iter()
-        .any(|r| r.eq_ignore_ascii_case(label))
+    // `coordinator-<n>` is how the app names the coordinator's extra
+    // agents (the label is ASCII here, so byte slicing is safe).
+    let coordinator_n = label.len() > 12
+        && label[..12].eq_ignore_ascii_case("coordinator-")
+        && label[12..].bytes().all(|b| b.is_ascii_digit());
+    if coordinator_n
+        || RESERVED_LABELS
+            .iter()
+            .any(|r| r.eq_ignore_ascii_case(label))
     {
         return Err(ApiError::bad_request(format!("{label} is a reserved name")));
     }

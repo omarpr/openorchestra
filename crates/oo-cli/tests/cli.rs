@@ -246,6 +246,14 @@ fn no_identity_is_exit_5_with_message() {
     assert!(out.is_empty());
     assert!(err.contains("no agent identity"), "{err}");
     assert!(err.contains("openOrchestra"), "{err}");
+    // It names every variable that carries the identity.
+    for var in [
+        "HARNESS_OO_DIR",
+        "HARNESS_OO_TOKEN ",
+        "HARNESS_OO_TOKEN_FILE",
+    ] {
+        assert!(err.contains(var), "{var}: {err}");
+    }
 
     // A token but no folder is no identity either.
     let half = Env {

@@ -41,7 +41,7 @@ pub const EXIT_UNAVAILABLE: i32 = 5;
 /// What `oo` says when `hub.json` is missing, stale, or answered by
 /// something that isn't the app that started this agent.
 const NOT_RUNNING: &str = "openOrchestra isn't running (or isn't the app that started this agent)";
-const NO_IDENTITY: &str = "no agent identity: oo works only in an agent that openOrchestra started in a task (HARNESS_OO_TOKEN and HARNESS_OO_DIR are not set)";
+const NO_IDENTITY: &str = "no agent identity: oo works only in an agent that openOrchestra started in a task or worktree (it needs HARNESS_OO_DIR and a token from HARNESS_OO_TOKEN or the file HARNESS_OO_TOKEN_FILE names)";
 const TYPED: &str = "the reply will be typed into your terminal";
 /// The code, and what `oo` says, when the connection broke after the whole
 /// request was sent: the hub may have acted on it.

@@ -74,12 +74,24 @@ pub struct SpawnGrant {
     pub kind: String,
 }
 
+impl SpawnGrant {
+    /// The grant with its kind lowercased: the app matches agent kinds in
+    /// any case, so a grant must too.
+    fn normal(&self) -> SpawnGrant {
+        SpawnGrant {
+            kind: self.kind.to_ascii_lowercase(),
+            ..self.clone()
+        }
+    }
+}
+
 impl Policy {
     pub fn allows(&self, grant: &SpawnGrant) -> bool {
-        self.grants.contains(grant)
+        self.grants.contains(&grant.normal())
     }
+    /// Kept with its kind lowercased (saved grants too, when loaded).
     pub fn remember(&mut self, grant: SpawnGrant) {
-        self.grants.insert(grant);
+        self.grants.insert(grant.normal());
     }
     pub fn grants(&self) -> Vec<SpawnGrant> {
         self.grants.iter().cloned().collect()
@@ -136,6 +148,21 @@ mod tests {
             decide_spawn(&agent, "b", "B", 0, 3, true),
             SpawnDecision::AskUser
         );
+    }
+
+    #[test]
+    fn grants_match_the_kind_in_any_case() {
+        let grant = |kind: &str| SpawnGrant {
+            task_id: "a".into(),
+            created_at: "1".into(),
+            kind: kind.into(),
+        };
+        let mut policy = Policy::default();
+        policy.remember(grant("Codex"));
+        assert!(policy.allows(&grant("codex")));
+        assert!(policy.allows(&grant("CODEX")));
+        assert!(!policy.allows(&grant("claude")));
+        assert_eq!(policy.grants(), vec![grant("codex")]);
     }
 
     #[test]

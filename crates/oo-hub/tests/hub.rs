@@ -40,6 +40,9 @@ struct FakeHost {
     idle: Mutex<HashSet<String>>,
     /// Tabs whose agent shows a prompt: lines to them are held.
     waiting: Mutex<HashSet<String>>,
+    /// Repo-named tabs whose agent exited: lines to them are queued for
+    /// the folder, as the app does.
+    exited: Mutex<HashSet<String>>,
     /// Answer spawn cards from inside `request_spawn` (re-entrancy check).
     auto_answer: Mutex<Option<SpawnAnswer>>,
     hub: Mutex<Option<Weak<Hub>>>,
@@ -71,6 +74,13 @@ impl HubHost for FakeHost {
             .is_some_and(|t| self.waiting.lock().unwrap().contains(t))
         {
             return Delivery::Held;
+        }
+        if to
+            .tab_id
+            .as_ref()
+            .is_some_and(|t| self.exited.lock().unwrap().contains(t))
+        {
+            return Delivery::Queued;
         }
         self.delivered
             .lock()
@@ -2632,6 +2642,49 @@ fn a_held_ask_that_expired_is_not_typed() {
 }
 
 #[test]
+fn a_held_ask_whose_agent_exits_is_queued_for_the_folder() {
+    let r = rig_with(Duration::from_millis(20));
+    r.host.waiting.lock().unwrap().insert("tab-a-cli".into());
+    let (_, v) = post(
+        &r.hub,
+        &r.a_api,
+        "/v1/ask",
+        json!({"to": "cli", "text": "q"}),
+    );
+    assert_eq!(v["state"], "pending");
+    let id = v["id"].as_str().unwrap().to_string();
+    // The agent exits while the ask waits on its prompt: the app now
+    // queues lines to that tab for the folder.
+    r.host.waiting.lock().unwrap().clear();
+    r.host.exited.lock().unwrap().insert("tab-a-cli".into());
+    r.host
+        .agents
+        .lock()
+        .unwrap()
+        .get_mut("task-a")
+        .unwrap()
+        .retain(|a| a.tab_id != "tab-a-cli");
+    r.hub.tick();
+    let (_, v) = post(&r.hub, &r.a_api, "/v1/wait", json!({"id": id}));
+    assert_eq!(v["state"], "queued", "{v}");
+    // A new agent opens in that folder: the ask is typed into it, and it
+    // may answer.
+    let cli2 = r
+        .hub
+        .mint(ident("task-a", "wt-a-cli", "tab-a-cli-2"))
+        .unwrap();
+    assert_eq!(r.hub.flush_queued("task-a", "wt-a-cli", "tab-a-cli-2"), 1);
+    assert_eq!(asked_id(&r.host, "tab-a-cli-2"), id);
+    let (s, _) = post(&r.hub, &cli2, "/v1/reply", json!({"id": id, "text": "a"}));
+    assert_eq!(s, 200);
+    let (_, v) = post(&r.hub, &r.a_api, "/v1/wait", json!({"id": id}));
+    assert_eq!(v["state"], "answered", "{v}");
+    // Typed once: later ticks don't type it again.
+    r.hub.tick();
+    assert_eq!(r.host.lines_to("tab-a-cli-2").len(), 1);
+}
+
+#[test]
 fn a_helper_that_exited_before_its_prompt_ends_its_request() {
     let r = rig_with(Duration::from_millis(100));
     let (_, v) = post(
@@ -2688,6 +2741,58 @@ fn always_allow_is_scoped_to_the_kind_and_task_creation() {
 }
 
 #[test]
+fn always_allow_matches_the_kind_in_any_case() {
+    let r = rig();
+    let spawn = |kind: &str| {
+        post(
+            &r.hub,
+            &r.a_api,
+            "/v1/spawn",
+            json!({"kind":kind,"text":"check"}),
+        )
+    };
+    let (_, req) = spawn("Codex");
+    r.hub
+        .answer_spawn(req["id"].as_str().unwrap(), SpawnAnswer::AlwaysForTask)
+        .unwrap();
+    let cards = r.host.spawn_requests.lock().unwrap().len();
+    for kind in ["codex", "CODEX"] {
+        let (s, v) = spawn(kind);
+        assert_eq!(s, 200, "{kind}: {v}");
+        assert_ne!(v["state"], "awaiting_approval", "{kind}: {v}");
+    }
+    // No new card, and both helpers opened.
+    assert_eq!(r.host.spawn_requests.lock().unwrap().len(), cards);
+    assert_eq!(r.host.opened.lock().unwrap().len(), 3);
+}
+
+#[test]
+fn a_saved_always_allow_matches_the_kind_in_any_case() {
+    let r = rig();
+    let state = json!({
+        "requests": [],
+        "grants": [{"task_id": "task-a", "created_at": "1", "kind": "Codex"}],
+    });
+    std::fs::write(
+        r.hub_dir.join("requests.json"),
+        serde_json::to_vec(&state).unwrap(),
+    )
+    .unwrap();
+    let r = restart(r);
+    assert!(r.hub.always_allowed("task-a"));
+    let (s, v) = post(
+        &r.hub,
+        &r.a_api,
+        "/v1/spawn",
+        json!({"kind": "codex", "text": "check"}),
+    );
+    assert_eq!(s, 200, "{v}");
+    assert_ne!(v["state"], "awaiting_approval", "{v}");
+    assert!(r.host.spawn_requests.lock().unwrap().is_empty());
+    assert_eq!(r.host.opened.lock().unwrap().len(), 1);
+}
+
+#[test]
 fn one_identity_leaves_capacity_for_another_agent() {
     let r = rig_cfg(|c| {
         c.max_connections = 2;
@@ -2721,6 +2826,13 @@ fn a_helper_cannot_take_the_coordinator_or_a_member_name() {
     };
     let (s, v) = spawn("Coordinator");
     assert_eq!(s, 400, "{v}");
+    // `coordinator-<n>` is how the app names the coordinator's extra agents.
+    for label in ["coordinator-2", "Coordinator-12"] {
+        let (s, v) = spawn(label);
+        assert_eq!(s, 400, "{label}: {v}");
+    }
+    let (s, v) = spawn("coordinator-2b");
+    assert_eq!(s, 200, "{v}");
     // `<repo>-<n>` is how the app names a member's extra agents.
     let (s, v) = spawn("api-2");
     assert_eq!(s, 400, "{v}");
