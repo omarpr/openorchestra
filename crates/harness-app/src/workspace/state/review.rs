@@ -553,6 +553,7 @@ impl HarnessWorkspace {
                             dels: f.file.dels,
                             untracked: f.file.untracked,
                             renamed_from: f.file.renamed_from.clone(),
+                            binary: f.file.binary,
                         });
                     }
                     // `base` stays empty here: a unified diff spans members

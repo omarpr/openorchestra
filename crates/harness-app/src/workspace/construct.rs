@@ -200,6 +200,7 @@ impl HarnessWorkspace {
             new_task_home,
             expanded: std::collections::HashSet::new(),
             diff_focus: None,
+            diff_groups: HashMap::new(),
             hooks_edit: None,
             legacy_hooks: Vec::new(),
             legacy_hooks_check: 0,

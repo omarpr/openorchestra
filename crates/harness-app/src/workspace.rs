@@ -870,6 +870,12 @@ pub struct HarnessWorkspace {
     /// field would have cost the accordion its multi-expand; keeping both means
     /// neither layout has to be reconciled when the other is in use.
     diff_focus: Option<String>,
+    /// Changed-files list headings the user collapsed or expanded, keyed by
+    /// worktree key and group id (`file_list::Group::id`), so each task keeps
+    /// its own. Groups not in the map use their default (`.harness/`
+    /// collapsed, directories expanded). In memory only: a restart starts
+    /// from the defaults.
+    diff_groups: HashMap<String, bool>,
     /// Active project-hooks editor context. Drives the Setup/Teardown chrome
     /// above the hosted editor, or the move bar for a project whose scripts
     /// are still in its folder.
@@ -1439,6 +1445,7 @@ mod actions;
 mod agents;
 mod construct;
 mod diff_rows;
+mod file_list;
 mod environments;
 pub(crate) mod glyphs;
 mod navigation;
