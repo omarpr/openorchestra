@@ -80,12 +80,36 @@ pub(crate) fn drop_images<T: 'static>(images: Vec<Arc<gpui::RenderImage>>, cx: &
     });
 }
 
-/// Decode `bytes` for display: gpui wants BGRA, the decoder gives RGBA.
+/// The largest side a decoded preview keeps. The body draws a preview at
+/// most [`IMAGE_MAX_H`] tall and one column wide, so this leaves room for a
+/// Retina display while staying far under the 16384 px a sprite-atlas tile
+/// can hold: gpui allocates a fresh atlas texture on every paint of a
+/// bigger image and never frees it.
+const IMAGE_MAX_SIDE: u32 = 2048;
+
+/// `w` × `h` shrunk to fit [`IMAGE_MAX_SIDE`] on both sides, keeping the
+/// aspect ratio and at least one pixel each way. Never scaled up.
+fn fitted_size(w: u32, h: u32) -> (u32, u32) {
+    if w <= IMAGE_MAX_SIDE && h <= IMAGE_MAX_SIDE {
+        return (w, h);
+    }
+    let scale = (IMAGE_MAX_SIDE as f64 / w as f64).min(IMAGE_MAX_SIDE as f64 / h as f64);
+    let fit = |n: u32| ((n as f64 * scale).round() as u32).clamp(1, IMAGE_MAX_SIDE);
+    (fit(w), fit(h))
+}
+
+/// Decode `bytes` for display, shrunk to fit [`IMAGE_MAX_SIDE`]: gpui wants
+/// BGRA, the decoder gives RGBA. The size returned is the image's own, for
+/// the caption, not the shrunk one.
 fn decode_image(bytes: &[u8]) -> Option<(Arc<gpui::RenderImage>, u32, u32)> {
     let mut rgba = image::load_from_memory(bytes).ok()?.into_rgba8();
     let (w, h) = rgba.dimensions();
     if w == 0 || h == 0 {
         return None;
+    }
+    let (fw, fh) = fitted_size(w, h);
+    if (fw, fh) != (w, h) {
+        rgba = image::imageops::thumbnail(&rgba, fw, fh);
     }
     for pixel in rgba.pixels_mut() {
         pixel.0.swap(0, 2);
@@ -257,8 +281,47 @@ impl HarnessWorkspace {
 
 #[cfg(test)]
 mod tests {
-    use super::{BinaryBody, BinarySide, BinarySides, human_size, is_image_path};
+    use super::{
+        BinaryBody, BinarySide, BinarySides, IMAGE_MAX_SIDE, decode_image, fitted_size, human_size,
+        is_image_path,
+    };
     use std::sync::Arc;
+
+    fn png(w: u32, h: u32) -> Vec<u8> {
+        let mut bytes = std::io::Cursor::new(Vec::new());
+        image::RgbaImage::new(w, h)
+            .write_to(&mut bytes, image::ImageFormat::Png)
+            .expect("encode png");
+        bytes.into_inner()
+    }
+
+    #[test]
+    fn a_huge_image_is_shrunk_for_the_atlas_but_keeps_its_own_size() {
+        let (image, w, h) = decode_image(&png(20_000, 1)).expect("decodes");
+        assert_eq!((w, h), (20_000, 1));
+        let drawn = image.size(0);
+        assert_eq!((drawn.width.0, drawn.height.0), (IMAGE_MAX_SIDE as i32, 1));
+
+        let (image, w, h) = decode_image(&png(64, 40_000)).expect("decodes");
+        assert_eq!((w, h), (64, 40_000));
+        let drawn = image.size(0);
+        assert!(drawn.width.0 >= 1 && drawn.height.0 == IMAGE_MAX_SIDE as i32);
+
+        // A small image is kept as it is.
+        let (image, w, h) = decode_image(&png(3, 2)).expect("decodes");
+        assert_eq!((w, h), (3, 2));
+        let drawn = image.size(0);
+        assert_eq!((drawn.width.0, drawn.height.0), (3, 2));
+    }
+
+    #[test]
+    fn fitting_keeps_the_aspect_ratio_and_never_scales_up() {
+        assert_eq!(fitted_size(100, 50), (100, 50));
+        assert_eq!(fitted_size(IMAGE_MAX_SIDE, IMAGE_MAX_SIDE), (IMAGE_MAX_SIDE, IMAGE_MAX_SIDE));
+        assert_eq!(fitted_size(4000, 3000), (2048, 1536));
+        assert_eq!(fitted_size(1280, 20_000), (131, 2048));
+        assert_eq!(fitted_size(100_000, 1), (2048, 1));
+    }
 
     fn picture() -> Arc<gpui::RenderImage> {
         let frame = image::Frame::new(image::RgbaImage::new(1, 1));
