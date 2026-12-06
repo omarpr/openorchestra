@@ -548,7 +548,10 @@ mod unix_impl {
                     format!("{} is not a plain file", self.path.join(name).display()),
                 ));
             }
-            if st.st_mode as u32 & 0o777 != 0o600 {
+            // st_mode is u16 on macOS and u32 on Linux.
+            #[allow(clippy::unnecessary_cast)]
+            let mode = st.st_mode as u32;
+            if mode & 0o777 != 0o600 {
                 fchmod(fd.as_raw_fd(), 0o600)?;
             }
             // Back to blocking writes now the type is known.
@@ -940,6 +943,8 @@ fn tighten_children(
         let Ok(st) = fstat(fd.as_raw_fd()) else {
             continue;
         };
+        // st_mode is u16 on macOS and u32 on Linux.
+        #[allow(clippy::unnecessary_cast)]
         let mode = st.st_mode as u32 & 0o7777;
         if is_dir(&st) {
             let mut git: libc::stat = unsafe { std::mem::zeroed() };
