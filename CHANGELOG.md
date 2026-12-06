@@ -12,6 +12,8 @@ Unreleased is empty.
 
 ## Unreleased
 
+## 1.11.0 - 2026-12-06
+
 ### Added
 
 - Right-click a failed run in the Factory page list to mark it done. It moves to Done at once, with no confirm. This works on an archived task's failed runs too, which before could never leave Failed, and on a run replaced by a later run: those are marked done on disk only, so no tab, worktree or queued run is touched. A run another openOrchestra instance drives, or an item of a split idea out of its turn, shows the item dimmed with the reason.
