@@ -485,7 +485,7 @@ impl HarnessWorkspace {
         let Some(r) = self.resolve() else {
             self.diff = worktrees::Diff::default();
             self.unified_diff = UnifiedDiff::default();
-            self.row_cache.borrow_mut().clear();
+            self.clear_body_caches(cx);
             // Bumped here too, not only on the path that spawns: a per-file
             // body fetch may be in flight, and clearing the cache without
             // invalidating it would let that fetch land afterwards and
@@ -553,6 +553,7 @@ impl HarnessWorkspace {
                             dels: f.file.dels,
                             untracked: f.file.untracked,
                             renamed_from: f.file.renamed_from.clone(),
+                            binary: f.file.binary,
                         });
                     }
                     // `base` stays empty here: a unified diff spans members
@@ -565,7 +566,7 @@ impl HarnessWorkspace {
                         untracked_elided: computed.untracked_elided,
                     };
                     ws.unified_diff = computed;
-                    ws.row_cache.borrow_mut().clear();
+                    ws.clear_body_caches(cx);
                     ws.diff_pending = false;
                     cx.notify();
                 });
@@ -591,7 +592,7 @@ impl HarnessWorkspace {
                 ws.diff = computed;
                 ws.unified_diff = UnifiedDiff::default();
                 // The parsed rows describe the diff that just went away.
-                ws.row_cache.borrow_mut().clear();
+                ws.clear_body_caches(cx);
                 ws.diff_pending = false;
                 cx.notify();
             });

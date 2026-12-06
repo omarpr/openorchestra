@@ -124,6 +124,10 @@ pub struct DiffFile {
     /// so the whole file reads as an addition. Both ends have to be named for
     /// git to pair them back up.
     pub renamed_from: Option<String>,
+    /// Git treats the file as binary: numstat's `-` columns for a tracked
+    /// file, a NUL byte in the first block for an untracked one. Its counts
+    /// are then zero, which the viewer must not show as "nothing changed".
+    pub binary: bool,
 }
 
 /// A worktree's diff against its merge-base.
@@ -1248,6 +1252,41 @@ impl<R: CommandRunner> GitWorktrees<R> {
             .unwrap_or_default()
     }
 
+    /// The bytes of `path` as it is at `rev`, for showing a binary file (an
+    /// image) as it was before the change. `None` when `rev` could be read
+    /// as an option, the file does not exist there, or it is larger than
+    /// [`MAX_FILE_BYTES`] (checked before reading it).
+    pub fn file_bytes_at(&self, worktree: &Path, rev: &str, path: &str) -> Option<Vec<u8>> {
+        self.file_bytes_capped(worktree, rev, path, MAX_FILE_BYTES)
+    }
+
+    fn file_bytes_capped(
+        &self,
+        worktree: &Path,
+        rev: &str,
+        path: &str,
+        cap: u64,
+    ) -> Option<Vec<u8>> {
+        if !is_safe_ref(rev) || path.is_empty() {
+            return None;
+        }
+        let object = format!("{rev}:{path}");
+        let size: u64 = self
+            .git_ro(worktree, &["cat-file", "-s", &object])
+            .ok()?
+            .stdout
+            .trim()
+            .parse()
+            .ok()?;
+        if size > cap {
+            return None;
+        }
+        let mut args: Vec<&str> = READ_ONLY_HARDENING.to_vec();
+        args.extend_from_slice(&["cat-file", "blob", &object]);
+        let out = self.runner.run_bytes(Some(worktree), &self.git, &args).ok()?;
+        out.success().then_some(out.stdout)
+    }
+
     /// Paths git can see but is not tracking, with `.gitignore` respected.
     /// Sorted, so the diff's file list does not reshuffle between refreshes.
     pub fn untracked_files(&self, worktree: &Path) -> Vec<PathBuf> {
@@ -1295,6 +1334,7 @@ impl<R: CommandRunner> GitWorktrees<R> {
             dels: 0,
             untracked: true,
             renamed_from: None,
+            binary,
         })
     }
 
@@ -1324,6 +1364,9 @@ impl<R: CommandRunner> GitWorktrees<R> {
         Ok(diff)
     }
 }
+
+/// The largest file [`GitWorktrees::file_bytes_at`] reads: 20 MB.
+pub const MAX_FILE_BYTES: u64 = 20 * 1024 * 1024;
 
 /// How many untracked files a diff will describe before it stops and reports
 /// the remainder. An un-ignored `node_modules` or build directory runs to
@@ -1373,18 +1416,19 @@ fn parse_worktree_list(stdout: &str) -> Vec<WorktreeListEntry> {
 /// Merge `--numstat` (adds/dels) with `--name-status` (change kind), keyed by
 /// path, preserving name-status order.
 fn merge_diff(numstat: &str, name_status: &str) -> Vec<DiffFile> {
-    // path -> (adds, dels)
-    let mut counts: Vec<(String, usize, usize)> = Vec::new();
+    // path -> (adds, dels, binary)
+    let mut counts: Vec<(String, usize, usize, bool)> = Vec::new();
     for line in numstat.lines() {
         let mut cols = line.split('\t');
         let adds = cols.next();
         let dels = cols.next();
         let path = cols.next();
         if let (Some(adds), Some(dels), Some(path)) = (adds, dels, path) {
-            // "-" marks a binary file; count as 0.
+            // "-" in both columns marks a binary file; its counts are 0.
+            let binary = adds == "-" && dels == "-";
             let adds = adds.parse().unwrap_or(0);
             let dels = dels.parse().unwrap_or(0);
-            counts.push((path.to_string(), adds, dels));
+            counts.push((numstat_new_path(path), adds, dels, binary));
         }
     }
 
@@ -1403,11 +1447,11 @@ fn merge_diff(numstat: &str, name_status: &str) -> Vec<DiffFile> {
             None => continue,
         };
         let renamed_from = cols.next().map(str::to_string).filter(|p| !p.is_empty());
-        let (adds, dels) = counts
+        let (adds, dels, binary) = counts
             .iter()
-            .find(|(p, _, _)| *p == path)
-            .map(|(_, a, d)| (*a, *d))
-            .unwrap_or((0, 0));
+            .find(|(p, _, _, _)| *p == path)
+            .map(|(_, a, d, b)| (*a, *d, *b))
+            .unwrap_or((0, 0, false));
         files.push(DiffFile {
             path,
             change: Change::from_name_status(status),
@@ -1417,7 +1461,128 @@ fn merge_diff(numstat: &str, name_status: &str) -> Vec<DiffFile> {
             // untracked rows are appended by `diff_including_untracked`.
             untracked: false,
             renamed_from,
+            binary,
         });
     }
     files
+}
+
+/// The post-rename path of a `--numstat` path column. A rename prints as
+/// `old => new`, or with the shared part outside braces as
+/// `dir/{old => new}/rest`; any other path is returned as it is.
+fn numstat_new_path(raw: &str) -> String {
+    if let (Some(open), Some(close)) = (raw.find('{'), raw.rfind('}')) {
+        if open < close {
+            if let Some((_, new)) = raw[open + 1..close].split_once(" => ") {
+                // `{ => b}` and `{a => }` leave a doubled slash where one side
+                // is empty.
+                let joined = format!("{}{}{}", &raw[..open], new, &raw[close + 1..]);
+                return joined.replace("//", "/");
+            }
+        }
+    }
+    match raw.split_once(" => ") {
+        Some((_, new)) => new.to_string(),
+        None => raw.to_string(),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn numstat_dashes_mark_a_tracked_file_binary() {
+        let numstat = "3\t1\tsrc/a.rs\n-\t-\tproof/shot.png\n";
+        let name_status = "M\tsrc/a.rs\nA\tproof/shot.png\n";
+        let files = merge_diff(numstat, name_status);
+        assert_eq!(files.len(), 2);
+        assert!(!files[0].binary);
+        assert_eq!((files[0].adds, files[0].dels), (3, 1));
+        assert!(files[1].binary);
+        assert_eq!((files[1].adds, files[1].dels), (0, 0));
+    }
+
+    #[test]
+    fn a_renamed_file_keeps_its_counts_and_binary_flag() {
+        let numstat = "-\t-\timg/{old.png => new.png}\n2\t0\ta.txt => b.txt\n";
+        let name_status = "R090\timg/old.png\timg/new.png\nR095\ta.txt\tb.txt\n";
+        let files = merge_diff(numstat, name_status);
+        assert_eq!(files[0].path, "img/new.png");
+        assert!(files[0].binary);
+        assert_eq!(files[0].renamed_from.as_deref(), Some("img/old.png"));
+        assert_eq!(files[1].path, "b.txt");
+        assert_eq!(files[1].adds, 2);
+        assert!(!files[1].binary);
+    }
+
+    #[test]
+    fn numstat_rename_paths_resolve_to_the_new_side() {
+        assert_eq!(numstat_new_path("plain/path.rs"), "plain/path.rs");
+        assert_eq!(numstat_new_path("a.rs => b.rs"), "b.rs");
+        assert_eq!(numstat_new_path("src/{a => b}/x.rs"), "src/b/x.rs");
+        assert_eq!(numstat_new_path("src/{ => sub}/x.rs"), "src/sub/x.rs");
+        assert_eq!(numstat_new_path("src/{sub => }/x.rs"), "src/x.rs");
+    }
+
+    fn committed_repo(bytes: &[u8]) -> tempfile::TempDir {
+        let dir = tempfile::tempdir().unwrap();
+        let git = |args: &[&str]| {
+            let ok = std::process::Command::new("git")
+                .args(["-c", "user.name=t", "-c", "user.email=t@e"])
+                .args(args)
+                .current_dir(dir.path())
+                .output()
+                .unwrap()
+                .status
+                .success();
+            assert!(ok, "git {args:?}");
+        };
+        git(&["init", "-q"]);
+        std::fs::write(dir.path().join("shot.png"), bytes).unwrap();
+        git(&["add", "."]);
+        git(&["commit", "-q", "-m", "base"]);
+        dir
+    }
+
+    #[test]
+    fn file_bytes_at_reads_a_binary_file_as_it_was() {
+        let bytes = b"\x89PNG\r\n\x1a\n\x00\xff\xfe\x80binary".to_vec();
+        let dir = committed_repo(&bytes);
+        // Changed since: the read is of the commit, not the working tree.
+        std::fs::write(dir.path().join("shot.png"), b"new").unwrap();
+        let git = GitWorktrees::new(crate::SystemRunner);
+        assert_eq!(git.file_bytes_at(dir.path(), "HEAD", "shot.png"), Some(bytes));
+        assert_eq!(git.file_bytes_at(dir.path(), "HEAD", "missing.png"), None);
+    }
+
+    #[test]
+    fn file_bytes_at_refuses_an_option_like_rev_and_a_file_over_the_cap() {
+        let dir = committed_repo(&[0u8; 64]);
+        let git = GitWorktrees::new(crate::SystemRunner);
+        assert_eq!(git.file_bytes_at(dir.path(), "--output=/tmp/x", "shot.png"), None);
+        assert_eq!(git.file_bytes_capped(dir.path(), "HEAD", "shot.png", 63), None);
+        assert_eq!(
+            git.file_bytes_capped(dir.path(), "HEAD", "shot.png", 64),
+            Some(vec![0u8; 64])
+        );
+    }
+
+    #[test]
+    fn an_untracked_file_with_a_nul_byte_is_binary() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(dir.path().join("shot.png"), b"\x89PNG\x00\x01\x02").unwrap();
+        std::fs::write(dir.path().join("notes.md"), "one\ntwo\n").unwrap();
+        let git = GitWorktrees::new(crate::SystemRunner);
+        let png = git
+            .untracked_summary(dir.path(), Path::new("shot.png"))
+            .unwrap();
+        assert!(png.binary);
+        assert_eq!(png.adds, 0);
+        let md = git
+            .untracked_summary(dir.path(), Path::new("notes.md"))
+            .unwrap();
+        assert!(!md.binary);
+        assert_eq!(md.adds, 2);
+    }
 }

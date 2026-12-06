@@ -4,7 +4,6 @@
 use super::*;
 
 impl HarnessWorkspace {
-    /// The branch line and the changed-files/±counts line above the review.
     /// The push control, shown only when this branch actually has commits the
     /// remote does not.
     ///
@@ -76,6 +75,18 @@ impl HarnessWorkspace {
         cx: &mut Context<Self>,
     ) -> impl IntoElement {
         let label = self.prefs.diff_base.label(&r.compare_ref);
+        // The branch used to get a header row of its own; the title bar shows
+        // it, so here it is one hover away, which is what a Diff tab needs.
+        let tooltip = match self.prefs.diff_base {
+            DiffBase::DefaultBranch => format!(
+                "Comparing {} with {}. Click to change",
+                r.branch, r.compare_ref
+            ),
+            DiffBase::Uncommitted => format!(
+                "Showing the changes on {} not yet committed. Click to change",
+                r.branch
+            ),
+        };
         div()
             .id("diff-base")
             .flex()
@@ -90,7 +101,7 @@ impl HarnessWorkspace {
             .font_family(hx.font_ui)
             .text_color(hx.tx1)
             .cursor_pointer()
-            .tooltip(tip("What the diff is measured against"))
+            .tooltip(tip(tooltip))
             .hover(|d| d.bg(hx.surface_hover).text_color(hx.tx0))
             .child(label)
             .child(div().text_color(hx.tx2).child("▾"))
@@ -283,6 +294,9 @@ impl HarnessWorkspace {
         body_width: f32,
         cx: &mut Context<Self>,
     ) -> impl IntoElement {
+        // One row: the branch row that used to sit above it repeated the
+        // title bar and the panel's own name, so it is gone and Overview
+        // joined the controls.
         div()
             .flex()
             .flex_col()
@@ -291,35 +305,8 @@ impl HarnessWorkspace {
                 div()
                     .flex()
                     .flex_none()
-                    .items_center()
-                    .gap_2()
-                    .h(px(34.0))
-                    .px_3()
-                    .border_b_1()
-                    .border_color(hx.border)
-                    .child(div().text_xs().font_weight(gpui::FontWeight::SEMIBOLD).text_color(hx.tx2).child(
-                        if self.prefs.diff_location == DiffLocation::Dock {
-                            "REVIEW"
-                        } else {
-                            "DIFF"
-                        },
-                    ))
-                    // `truncate()` (= overflow_hidden + whitespace_nowrap +
-                    // text_ellipsis), not bare `overflow_hidden()`: clipping
-                    // stops a box painting outside itself but does nothing about
-                    // *wrapping*, and a long branch wrapped to three lines inside
-                    // this `h(px(34.0))` row overflowed it above and below —
-                    // painting over the row beneath.
-                    .child(div().flex_1().min_w_0().text_xs().font_family(hx.font_ui).text_color(hx.tx1).truncate().child(r.branch.clone()))
-                    .child(self.review_overview_button(hx, cx)),
-            )
-            .child(
-                div()
-                    .flex()
-                    .flex_none()
-                    // Below ~400px the two groups cannot share a line: the left
-                    // wants ~207px and the right ~160px, against 196px of usable
-                    // width. Wrapping stacks them instead of letting them paint
+                    // In a narrow dock the two groups cannot share a line: the
+                    // left wants ~230px and the right (with Overview) ~220px. Wrapping stacks them instead of letting them paint
                     // over each other. `space-between` with one item on a line
                     // degenerates to `flex-start`, so both lines left-align with
                     // no override needed.
@@ -357,13 +344,13 @@ impl HarnessWorkspace {
                                         self.diff.files.iter().map(|f| f.path.as_str()),
                                     );
                                     let elided = self.diff.untracked_elided;
-                                    match (done, elided) {
+                                    // Always `d/N reviewed`, so the label does
+                                    // not change shape at the first check.
+                                    match elided {
                                         // Never imply the list is complete when
                                         // it is not.
-                                        (0, 0) => format!("Changed files  {total}"),
-                                        (0, n) => format!("Changed files  {total}  (+{n} untracked not shown)"),
-                                        (d, 0) => format!("Changed files  {d}/{total} reviewed"),
-                                        (d, n) => format!("Changed files  {d}/{total} reviewed  (+{n} untracked not shown)"),
+                                        0 => format!("Changed files  {done}/{total} reviewed"),
+                                        n => format!("Changed files  {done}/{total} reviewed  (+{n} untracked not shown)"),
                                     }
                                 },
                             )),
@@ -386,6 +373,7 @@ impl HarnessWorkspace {
                             .text_xs()
                             .font_family(hx.font_ui)
                             .children(self.render_push_control(hx, r, cx))
+                            .child(div().flex_none().child(self.review_overview_button(hx, cx)))
                             .child(self.render_diff_view_toggle(hx, body_width, cx))
                             .child(div().flex_none().text_color(hx.green).child(format!("+{adds}")))
                             .child(div().flex_none().text_color(hx.red).child(format!("−{dels}"))),

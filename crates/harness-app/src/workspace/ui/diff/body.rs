@@ -1,6 +1,7 @@
 //! One file's diff, row by row: parsing and caching rows, and drawing them
 //! unified or side by side.
 
+use super::syntax::RowSyntax;
 use super::*;
 
 impl HarnessWorkspace {
@@ -40,10 +41,22 @@ impl HarnessWorkspace {
 
         let generation = self.diff_gen;
         let key = file.to_string();
+        // Gaps to reveal as soon as the rows exist: the ones the user opened,
+        // and any holding a commented line, so a note is never hidden behind
+        // a marker after a restart or a refresh. A comment stores only a
+        // line number, not its side, so one on a removed line (an old-file
+        // number) can open an unrelated gap too: harmless, it only shows
+        // more context than asked for.
+        let gap_key = self.gap_key(file);
+        let expanded = self.expanded_gaps.get(&gap_key).cloned().unwrap_or_default();
+        let commented = self
+            .resolve()
+            .map(|r| self.review.commented_lines(&r.key, file))
+            .unwrap_or_default();
         cx.spawn(async move |view, cx| {
             // Parsed off the UI thread too: pairing changed lines and diffing
             // their words is real work on a large file.
-            let rows = cx
+            let (rows, starts) = cx
                 .background_spawn(async move {
                     let text = crate::data::compute_file_diff(
                         &GitWorktrees::new(SystemRunner),
@@ -51,12 +64,32 @@ impl HarnessWorkspace {
                         &base,
                         &record,
                     );
-                    readable_diff_lines(&text)
+                    let rows = readable_diff_lines(&text);
+                    let starts = gap_starts(&rows);
+                    let reveal = |first: u32, count: u32| {
+                        expanded.contains(&first)
+                            || commented.iter().any(|l| (first..first + count).contains(l))
+                    };
+                    let wanted = rows
+                        .iter()
+                        .any(|r| r.gap.is_some_and(|(f, n)| reveal(f, n)));
+                    let rows = match wanted
+                        .then(|| std::fs::read_to_string(worktree.join(&record.path)).ok())
+                        .flatten()
+                    {
+                        Some(text) => fill_gaps(rows, &text, reveal),
+                        None => rows,
+                    };
+                    (rows, starts)
                 })
                 .await;
             let _ = view.update(cx, |ws, cx| {
                 if ws.diff_gen != generation {
                     return;
+                }
+                // An opened gap the new diff no longer has is dropped.
+                if let Some(set) = ws.expanded_gaps.get_mut(&gap_key) {
+                    set.retain(|first| starts.contains(first));
                 }
                 let rows = std::sync::Arc::new(rows);
                 ws.row_cache.borrow_mut().insert(key, FileRows::Ready(rows));
@@ -65,6 +98,66 @@ impl HarnessWorkspace {
         })
         .detach();
         None
+    }
+
+    /// Where a file's opened gaps are kept: per worktree and file.
+    fn gap_key(&self, file: &str) -> String {
+        let wt = self.resolve().map(|r| r.key).unwrap_or_default();
+        format!("{wt}\n{file}")
+    }
+
+    /// Reveal the gap of `file` whose first hidden line is `first`: read the
+    /// worktree file off the UI thread and put the hidden lines in place of
+    /// the marker. If the file cannot be read (or is now too short) the
+    /// marker stays. Row indices shift, so a selection in the file is
+    /// cleared.
+    pub(crate) fn expand_gap(&mut self, file: &str, first: u32, cx: &mut Context<Self>) {
+        let Some((worktree, _, record)) = self.file_diff_source(file) else {
+            return;
+        };
+        let gap_key = self.gap_key(file);
+        self.expanded_gaps
+            .entry(gap_key.clone())
+            .or_default()
+            .insert(first);
+        let generation = self.diff_gen;
+        let key = file.to_string();
+        cx.spawn(async move |view, cx| {
+            let text = cx
+                .background_spawn(async move { std::fs::read_to_string(worktree.join(&record.path)).ok() })
+                .await;
+            let _ = view.update(cx, |ws, cx| {
+                if ws.diff_gen != generation {
+                    // A new diff landed; its fetch already applies the gap.
+                    return;
+                }
+                // Filled against the rows as they are now, not as they were
+                // at the click, so two quick clicks both stick.
+                let filled = ws.cached_rows(&key).and_then(|rows| {
+                    let ix = rows
+                        .iter()
+                        .position(|r| r.gap.is_some_and(|(f, _)| f == first))?;
+                    fill_gap(&rows, ix, text.as_deref()?)
+                });
+                match filled {
+                    Some(rows) => {
+                        ws.row_cache
+                            .borrow_mut()
+                            .insert(key.clone(), FileRows::Ready(std::sync::Arc::new(rows)));
+                        if ws.diff_selection.as_ref().is_some_and(|(f, _, _)| f == &key) {
+                            ws.diff_selection = None;
+                        }
+                    }
+                    None => {
+                        if let Some(set) = ws.expanded_gaps.get_mut(&gap_key) {
+                            set.remove(&first);
+                        }
+                    }
+                }
+                cx.notify();
+            });
+        })
+        .detach();
     }
 
     /// Rows for `file` only if they are already parsed.
@@ -105,6 +198,9 @@ impl HarnessWorkspace {
         cx: &mut Context<Self>,
     ) -> AnyElement {
         let _started = std::time::Instant::now();
+        if self.diff.files.iter().any(|f| f.path == file && f.binary) {
+            return self.render_binary_body(hx, file, bounded, body_width, cx);
+        }
         let wrapper = div()
             .id("diff-preview")
             .flex()
@@ -150,13 +246,6 @@ impl HarnessWorkspace {
                 .child(div().p_2().text_color(hx.tx2).child("loading diff…"))
                 .into_any_element();
         };
-        if rows.is_empty() {
-            return wrapper
-                .flex_none()
-                .child(div().p_2().text_color(hx.tx2).child("—"))
-                .into_any_element();
-        }
-
         // Flattened fresh each frame, unlike the parse: a note appears the
         // moment a comment is saved, while the diff behind it has not changed.
         // Walking the parsed rows to interleave notes is tens of microseconds —
@@ -175,8 +264,16 @@ impl HarnessWorkspace {
                 items.push(BodyItem::Note(n));
             }
         };
+        // The file is already named above its body (the header bar in
+        // two-pane, its own row in the accordion), so git's per-file header
+        // row is not drawn. It stays in the parsed rows, where
+        // `target_line_for_row` uses it as a boundary.
+        let is_header = |ix: usize| rows[ix].kind == DiffLineKind::FileHeader;
         if split {
             for sr in split_rows(&rows[..shown]) {
+                if matches!(sr, SplitRow::Full(ix) if is_header(ix)) {
+                    continue;
+                }
                 items.push(BodyItem::Split(sr));
                 if let Some(ix) = sr.anchor() {
                     push_note(&mut items, ix);
@@ -184,6 +281,9 @@ impl HarnessWorkspace {
             }
         } else {
             for ix in 0..shown {
+                if is_header(ix) {
+                    continue;
+                }
                 items.push(BodyItem::Row(ix));
                 push_note(&mut items, ix);
             }
@@ -191,12 +291,29 @@ impl HarnessWorkspace {
         if rows.len() > shown {
             items.push(BodyItem::Truncated(rows.len() - shown));
         }
+        // Nothing to draw: no rows at all, or only the header of a change
+        // with no content lines (a mode change).
+        if items.is_empty() {
+            return wrapper
+                .flex_none()
+                .child(div().p_2().text_color(hx.tx2).child("—"))
+                .into_any_element();
+        }
 
         let count = items.len();
         let items = std::sync::Arc::new(items);
         let rows_for_items = rows.clone();
         let file_owned = file.to_string();
         let theme_for_items = hx.clone();
+        // Started only once the rows are here, so highlighting never delays
+        // them; until it lands the rows draw plain.
+        let syntax = self.file_syntax(file, cx).map(|file| {
+            let app: &App = cx;
+            Arc::new(RowSyntax {
+                file,
+                theme: theme::ActiveTheme::theme(app).syntax().clone(),
+            })
+        });
 
         let list = gpui::uniform_list(
             // Unique per file: the narrow layout can have several bodies
@@ -212,6 +329,7 @@ impl HarnessWorkspace {
                             &file_owned,
                             &rows_for_items,
                             items[i],
+                            syntax.as_deref(),
                             cx,
                         )
                     })
@@ -279,6 +397,7 @@ impl HarnessWorkspace {
         file: &str,
         rows: &std::sync::Arc<Vec<DiffRow>>,
         item: BodyItem,
+        syntax: Option<&RowSyntax>,
         cx: &mut Context<Self>,
     ) -> AnyElement {
         let transparent = Rgba {
@@ -288,7 +407,7 @@ impl HarnessWorkspace {
             a: 0.0,
         };
         let ix = match item {
-            BodyItem::Split(sr) => return self.render_split_item(hx, file, rows, sr, cx),
+            BodyItem::Split(sr) => return self.render_split_item(hx, file, rows, sr, syntax, cx),
             BodyItem::Truncated(n) => {
                 // Never truncate silently — a diff that just stops looks like
                 // the change is smaller than it is.
@@ -328,10 +447,48 @@ impl HarnessWorkspace {
         };
         let r = &rows[ix];
 
-        // A hunk boundary is a thin rule plus git's section text (the enclosing
-        // function or heading). The old `@@ -a,b +c,d @@` coordinates are gone:
-        // the gutter shows the real line numbers, which is the same information
-        // without the decoding step.
+        // Hidden lines: one row saying how many, with git's section heading,
+        // and a click reveals them all.
+        if let (DiffLineKind::HunkBreak, Some((first, count))) = (r.kind, r.gap) {
+            let gap_file = file.to_string();
+            return div()
+                .id(("diffgap", ix))
+                .flex()
+                .min_w_full()
+                .items_center()
+                .gap_3()
+                .h(px(self.diff_row_h()))
+                .px_2()
+                .bg(hx.surface)
+                .text_color(hx.tx1)
+                .cursor_pointer()
+                .hover(|d| d.bg(hx.surface_hover).text_color(hx.tx0))
+                .tooltip(tip("Show the hidden lines"))
+                .on_click(cx.listener(move |ws, _, _, cx| {
+                    ws.expand_gap(&gap_file, first, cx);
+                }))
+                .child(div().flex_none().whitespace_nowrap().child(format!(
+                    "⋯ {count} line{} hidden",
+                    if count == 1 { "" } else { "s" }
+                )))
+                .when(!r.text.is_empty(), |d| {
+                    d.child(
+                        div()
+                            .flex_1()
+                            .min_w_0()
+                            .text_color(hx.tx2)
+                            .whitespace_nowrap()
+                            .child(r.text.clone()),
+                    )
+                })
+                .into_any_element();
+        }
+
+        // A hunk boundary with nothing hidden is a thin rule plus git's
+        // section text (the enclosing function or heading). The old
+        // `@@ -a,b +c,d @@` coordinates are gone: the gutter shows the real
+        // line numbers, which is the same information without the decoding
+        // step.
         if r.kind == DiffLineKind::HunkBreak {
             return div()
                 .flex()
@@ -470,9 +627,9 @@ impl HarnessWorkspace {
                 div()
                     .flex_none()
                     .pr_2()
-                    .text_color(fg)
+                    .text_color(text_color(hx, r, fg, syntax))
                     .whitespace_nowrap()
-                    .child(diff_line_text(hx, r)),
+                    .child(diff_line_text(hx, r, syntax)),
             )
             .into_any_element()
     }
@@ -491,11 +648,12 @@ impl HarnessWorkspace {
         file: &str,
         rows: &std::sync::Arc<Vec<DiffRow>>,
         sr: SplitRow,
+        syntax: Option<&RowSyntax>,
         cx: &mut Context<Self>,
     ) -> AnyElement {
         let (left, right) = match sr {
             SplitRow::Full(ix) => {
-                return self.render_body_item(hx, file, rows, BodyItem::Row(ix), cx);
+                return self.render_body_item(hx, file, rows, BodyItem::Row(ix), syntax, cx);
             }
             SplitRow::Pair { left, right } => (left, right),
         };
@@ -547,9 +705,9 @@ impl HarnessWorkspace {
                 }));
         }
 
-        row.child(self.render_split_half(hx, file, rows, left, false, selected, cx))
+        row.child(self.render_split_half(hx, file, rows, left, false, selected, syntax, cx))
             .child(div().flex_none().w(px(1.0)).h_full().bg(hx.border))
-            .child(self.render_split_half(hx, file, rows, right, true, selected, cx))
+            .child(self.render_split_half(hx, file, rows, right, true, selected, syntax, cx))
             .into_any_element()
     }
 
@@ -570,6 +728,7 @@ impl HarnessWorkspace {
         ix: Option<usize>,
         is_new: bool,
         selected: bool,
+        syntax: Option<&RowSyntax>,
         cx: &mut Context<Self>,
     ) -> AnyElement {
         let transparent = Rgba {
@@ -655,31 +814,54 @@ impl HarnessWorkspace {
                     .flex_1()
                     .min_w_0()
                     .pr_2()
-                    .text_color(fg)
+                    .text_color(text_color(hx, r, fg, syntax))
                     .whitespace_nowrap()
-                    .child(diff_line_text(hx, r)),
+                    .child(diff_line_text(hx, r, syntax)),
             )
             .into_any_element()
     }
 }
 
+/// The colour of a row's text where syntax gives it none. A highlighted
+/// added or removed line reads in the editor's text colour, as it would in
+/// the editor, rather than mixing the row's green or red with syntax colours;
+/// the row's tint and +/− marker still say what changed. Context keeps its
+/// dim colour, and an unhighlighted row its row colour.
+fn text_color(hx: &HarnessTheme, r: &DiffRow, row_fg: Rgba, syntax: Option<&RowSyntax>) -> Rgba {
+    let changed = matches!(r.kind, DiffLineKind::Added | DiffLineKind::Removed);
+    if changed && syntax.is_some_and(|s| s.covers(r)) {
+        hx.tx0
+    } else {
+        row_fg
+    }
+}
+
 /// A diff line's text, with the words that changed against its paired line
 /// on a stronger tint of the row's own colour, so an edit inside a long line
-/// is visible without comparing the two lines character by character.
-fn diff_line_text(hx: &HarnessTheme, r: &DiffRow) -> AnyElement {
-    let color = match r.kind {
-        DiffLineKind::Added => hx.green,
-        DiffLineKind::Removed => hx.red,
-        _ => return r.text.clone().into_any_element(),
+/// is visible without comparing the two lines character by character, and
+/// its syntax colours when the file has been highlighted. Syntax colours
+/// replace only the text colour; the row tint and word emphasis stay.
+fn diff_line_text(hx: &HarnessTheme, r: &DiffRow, syntax: Option<&RowSyntax>) -> AnyElement {
+    let emphasis: Vec<(std::ops::Range<usize>, gpui::HighlightStyle)> = match r.kind {
+        DiffLineKind::Added | DiffLineKind::Removed if !r.emphasis.is_empty() => {
+            let color = if r.kind == DiffLineKind::Added {
+                hx.green
+            } else {
+                hx.red
+            };
+            let style = gpui::HighlightStyle {
+                background_color: Some(tint(color, 0.38).into()),
+                ..Default::default()
+            };
+            r.emphasis.iter().map(|range| (range.clone(), style)).collect()
+        }
+        _ => Vec::new(),
     };
-    if r.emphasis.is_empty() {
+    let colours = syntax.map(|s| s.styles(r)).unwrap_or_default();
+    if emphasis.is_empty() && colours.is_empty() {
         return r.text.clone().into_any_element();
     }
-    let style = gpui::HighlightStyle {
-        background_color: Some(tint(color, 0.38).into()),
-        ..Default::default()
-    };
     gpui::StyledText::new(r.text.clone())
-        .with_highlights(r.emphasis.iter().map(|range| (range.clone(), style)))
+        .with_highlights(gpui::combine_highlights(colours, emphasis))
         .into_any_element()
 }

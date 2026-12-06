@@ -3,11 +3,32 @@
 
 use super::super::*;
 
+mod binary;
 mod body;
+mod file_header;
 mod files;
 mod header;
+mod syntax;
+
+pub(crate) use binary::BinaryBody;
+pub(crate) use syntax::SyntaxState;
 
 impl HarnessWorkspace {
+    /// Drop every cached file body (rows, binary bodies and syntax colours):
+    /// they describe the diff that just went away. Image previews are freed
+    /// from the sprite atlas too, or each refresh would leak their textures.
+    pub(crate) fn clear_body_caches(&self, cx: &mut Context<Self>) {
+        self.row_cache.borrow_mut().clear();
+        let images: Vec<_> = self
+            .binary_cache
+            .borrow_mut()
+            .drain()
+            .flat_map(|(_, body)| body.images())
+            .collect();
+        binary::drop_images(images, cx);
+        self.syntax_cache.borrow_mut().clear();
+    }
+
     /// Where one file's diff has to be fetched from: its worktree, the base the
     /// summary pinned, and the file record naming it to git.
     ///

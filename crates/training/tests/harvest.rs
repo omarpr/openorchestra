@@ -206,6 +206,7 @@ fn diff() -> Diff {
                 dels: 8,
                 untracked: false,
                 renamed_from: None,
+                binary: false,
             },
             DiffFile {
                 path: "src/new.rs".into(),
@@ -214,6 +215,7 @@ fn diff() -> Diff {
                 dels: 0,
                 untracked: false,
                 renamed_from: None,
+                binary: false,
             },
         ],
         untracked_elided: 0,
