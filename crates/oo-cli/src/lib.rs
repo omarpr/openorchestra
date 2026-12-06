@@ -73,9 +73,10 @@ impl Env {
             oo_dir: std::env::var_os("HARNESS_OO_DIR")
                 .filter(|v| !v.is_empty())
                 .map(PathBuf::from),
-            token: std::env::var("HARNESS_OO_TOKEN")
-                .ok()
-                .filter(|v| !v.is_empty()),
+            token: match std::env::var_os("HARNESS_OO_TOKEN_FILE").filter(|p| !p.is_empty()) {
+                Some(path) => std::fs::read_to_string(path).ok().filter(|t| !t.is_empty()),
+                None => std::env::var("HARNESS_OO_TOKEN").ok().filter(|v| !v.is_empty()),
+            },
         }
     }
 }

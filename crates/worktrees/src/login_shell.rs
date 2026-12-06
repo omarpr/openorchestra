@@ -218,6 +218,14 @@ pub fn launch_line(
         ShellFamily::Posix | ShellFamily::Fish => {
             let quote = |text: &str| family.quote(text).expect("a known family quotes");
             for (k, v) in env {
+                if k == "HARNESS_OO_TOKEN_FILE" {
+                    let file = quote(v);
+                    let read = match family {
+                        ShellFamily::Fish => format!("(/bin/cat {file})"),
+                        _ => format!("\"$(/bin/cat {file})\""),
+                    };
+                    words.push(format!("HARNESS_OO_TOKEN={read}"));
+                }
                 words.push(format!("{k}={}", quote(v)));
             }
             words.push(quote(program));
@@ -294,6 +302,25 @@ mod tests {
             }
         }
         out
+    }
+
+    #[test]
+    fn collaboration_credentials_are_read_inside_the_agent_launch() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("agent's identity");
+        std::fs::write(&path, "example-secret").unwrap();
+        for family in [ShellFamily::Posix, ShellFamily::Fish, ShellFamily::Unknown] {
+            let line = launch_script(family, "agent", &[], &[("HARNESS_OO_TOKEN_FILE".into(), path.display().to_string())]);
+            assert!(!line.script.contains("example-secret"));
+            assert!(line.env.iter().all(|(_, v)| !v.contains("example-secret")));
+        }
+        #[cfg(unix)]
+        {
+            let line = launch_line(ShellFamily::Posix, "/usr/bin/printenv", &["HARNESS_OO_TOKEN".into()],
+                &[("HARNESS_OO_TOKEN_FILE".into(), path.display().to_string())]);
+            let result = std::process::Command::new("sh").args(["-c", &line.script]).output().unwrap();
+            assert_eq!(result.stdout, b"example-secret\n");
+        }
     }
 
     #[test]

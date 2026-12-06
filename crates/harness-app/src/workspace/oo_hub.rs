@@ -84,7 +84,7 @@ pub(crate) type EnvPairs = Vec<(String, String)>;
 /// so `oo` still reaches the hub and is told that delivery needs tmux.
 pub(crate) fn place_oo_env(has_session: bool, env: EnvPairs) -> (EnvPairs, EnvPairs) {
     if has_session {
-        (env, Vec::new())
+        env.into_iter().partition(|(name, _)| name != "HARNESS_OO_TOKEN_FILE")
     } else {
         (Vec::new(), env)
     }
@@ -96,7 +96,7 @@ pub(crate) fn place_oo_env(has_session: bool, env: EnvPairs) -> (EnvPairs, EnvPa
 /// for a login shell that rebuilds PATH without it.
 pub(crate) fn oo_env(
     dir: &Path,
-    token: &str,
+    token_file: &Path,
     exe_dir: Option<&Path>,
     path: Option<&OsStr>,
 ) -> Vec<(String, String)> {
@@ -105,7 +105,7 @@ pub(crate) fn oo_env(
             "HARNESS_OO_DIR".to_string(),
             dir.to_string_lossy().into_owned(),
         ),
-        ("HARNESS_OO_TOKEN".to_string(), token.to_string()),
+        ("HARNESS_OO_TOKEN_FILE".to_string(), token_file.to_string_lossy().into_owned()),
     ];
     if let Some(exe_dir) = exe_dir {
         env.push((
@@ -1070,7 +1070,7 @@ impl HarnessWorkspace {
     /// could not be saved (the agent then runs without `oo`).
     pub(crate) fn oo_mint_env(&self, identity: Identity) -> Option<Vec<(String, String)>> {
         let o = self.oo.as_ref()?;
-        match o.handle.mint(identity) {
+        match o.handle.mint_file(identity) {
             Ok(token) => Some(oo_env(
                 &o.dir,
                 &token,
@@ -2486,11 +2486,12 @@ mod tests {
         let dir = Path::new("/data/oo-hub/dev");
         let exe = Path::new("/Apps/openOrchestra.app/Contents/MacOS");
         let path = std::env::join_paths(["/usr/bin", "/bin"]).unwrap();
-        let env: HashMap<String, String> = oo_env(dir, "oo_tok", Some(exe), Some(&path))
+        let env: HashMap<String, String> = oo_env(dir, Path::new("tab-file"), Some(exe), Some(&path))
             .into_iter()
             .collect();
         assert_eq!(env["HARNESS_OO_DIR"], dir.to_string_lossy());
-        assert_eq!(env["HARNESS_OO_TOKEN"], "oo_tok");
+        assert_eq!(env["HARNESS_OO_TOKEN_FILE"], "tab-file");
+        assert!(!env.contains_key("HARNESS_OO_TOKEN"));
         assert_eq!(
             PathBuf::from(&env["HARNESS_OO_BIN"]),
             exe.join(format!("oo{}", std::env::consts::EXE_SUFFIX))
@@ -2506,17 +2507,17 @@ mod tests {
         );
         // Already on PATH: moved to the front, not doubled.
         let again = std::env::join_paths([exe, Path::new("/bin")]).unwrap();
-        let env: HashMap<String, String> = oo_env(dir, "t", Some(exe), Some(&again))
+        let env: HashMap<String, String> = oo_env(dir, Path::new("tab-file"), Some(exe), Some(&again))
             .into_iter()
             .collect();
         assert_eq!(std::env::split_paths(&env["PATH"]).count(), 2);
         // With tmux the session carries it; without, the agent's command
         // line does, so `oo` still reaches the hub (which then answers that
         // delivery needs tmux).
-        let pairs = vec![("HARNESS_OO_TOKEN".to_string(), "t".to_string())];
+        let pairs = vec![("HARNESS_OO_TOKEN_FILE".to_string(), "tab-file".to_string())];
         assert_eq!(
             place_oo_env(true, pairs.clone()),
-            (pairs.clone(), Vec::new())
+            (Vec::new(), pairs.clone())
         );
         assert_eq!(place_oo_env(false, pairs.clone()), (Vec::new(), pairs));
         // The hub folder is this flavour's own.

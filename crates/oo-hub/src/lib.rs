@@ -591,6 +591,10 @@ impl Hub {
     }
 
     /// Mint (and persist) a token for an agent being launched.
+    pub fn mint_file(&self, id: Identity) -> io::Result<PathBuf> {
+        lock(&self.tokens).mint_file(id)
+    }
+
     pub fn mint(&self, id: Identity) -> io::Result<String> {
         lock(&self.tokens).mint(id)
     }

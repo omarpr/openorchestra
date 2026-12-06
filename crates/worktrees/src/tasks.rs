@@ -1055,7 +1055,7 @@ pub fn task_agent_context(task: &Task) -> String {
 /// What every agent in a task is told about `oo`. The CLI's own help
 /// (`oo --help`) is the full reference; this is enough to know it is there.
 const OO_SECTION: &str = "\n## Working with other agents: `oo`\n\
-When `HARNESS_OO_TOKEN` is set in your environment you can use the `oo` \
+When `HARNESS_OO_TOKEN_FILE` or `HARNESS_OO_TOKEN` is set in your environment you can use the `oo` \
 command (if `oo` isn't on PATH, run `\"$HARNESS_OO_BIN\"`):\n\
 - `oo agents` lists the agents in this task (a repo's name reaches that repo's agent).\n\
 - `oo tasks` lists the user's active tasks (and projects' worktrees outside any task).\n\

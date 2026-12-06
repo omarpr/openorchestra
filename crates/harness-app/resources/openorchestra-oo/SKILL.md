@@ -1,11 +1,11 @@
 ---
 name: openorchestra-oo
-description: Work with the other agents in an openOrchestra task or worktree through the `oo` command: list its agents, ask one a question and get its reply, answer a request typed into your terminal or ask the user to let a helper agent join. Use only when the HARNESS_OO_TOKEN environment variable is set.
+description: Work with the other agents in an openOrchestra task or worktree through the `oo` command: list its agents, ask one a question and get its reply, answer a request typed into your terminal or ask the user to let a helper agent join. Use only when HARNESS_OO_TOKEN_FILE or HARNESS_OO_TOKEN is set.
 ---
 
 # Working with other agents: `oo`
 
-If `HARNESS_OO_TOKEN` isn't set, `oo` isn't available here: ignore this skill.
+If neither `HARNESS_OO_TOKEN_FILE` nor `HARNESS_OO_TOKEN` is set, `oo` isn't available here: ignore this skill.
 If `oo` isn't on PATH, run `"$HARNESS_OO_BIN"` instead.
 
 openOrchestra runs one agent per repo of a task (plus a coordinator on

@@ -40,6 +40,8 @@ Unreleased is empty.
 
 ### Security
 
+- Agent collaboration credentials now launch through private per-tab files. The hub stores token hashes and keeps existing tabs connected after an upgrade.
+
 - The ready-made Fly template always excludes local secret files, Git metadata and agent state. Its proxy listens on localhost. Environment cards open only web links.
 
 - Hardened how agents are started: a task brief, a helper's request, task context and other launch text now always reach the agent as plain text whatever your login shell is, fish and shells openOrchestra doesn't know included. The status hooks for Codex and custom agents are hardened too. A custom agent with an invalid key in a hand-edited settings file is ignored. The PATH the app builds from your login shell leaves out relative folders.
