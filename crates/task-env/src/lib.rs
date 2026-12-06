@@ -11,8 +11,10 @@
 //! settings, the start runner's body and running the stop copy.
 
 pub mod autostart;
+pub mod compose;
 pub mod files;
 pub mod gate;
+pub mod machine;
 pub mod name;
 pub mod ports;
 pub mod record;
@@ -24,10 +26,12 @@ pub mod stop;
 pub mod watch;
 
 pub use autostart::{autostart_decision, parse_setup_exit, AutoStart, SetupOutcome};
+pub use compose::{compose_file, plan, ComposePlan, PlanError};
 pub use files::{
     copy_start_scripts, copy_stop_script, env_root, stage_stop_script, tail_lines, EnvFiles, Script,
 };
 pub use gate::{gate_path, Gate, GateHold};
+pub use machine::{Field, FieldError, Machine};
 pub use name::{env_name, valid_name};
 pub use ports::{release, reserve, PORT_RANGE};
 pub use record::{Ending, EnvRecord, EnvStore, Outcome};
