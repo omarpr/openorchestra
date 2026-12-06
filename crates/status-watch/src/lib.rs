@@ -19,8 +19,11 @@
 //! - unrecognized `state`    -> [`AgentState::Unknown`] (forward compatibility)
 //! - atomic rename writes    -> we watch the `.harness` *directory*, not the
 //!   file inode, so temp-file + rename (the extension's write strategy) is seen
+//! - not a regular file, or one git tracks -> read as missing: a status file
+//!   is written by the agent at run time, never part of the checkout
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
+use std::io::Read;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 
@@ -192,6 +195,10 @@ struct WatchEntry {
     /// Last status delivered on the channel; used to suppress duplicate
     /// deliveries when the OS reports several events per atomic write.
     last_emitted: HashMap<Option<u64>, AgentStatus>,
+    /// Names of the status files git tracks in this checkout. Asked once
+    /// when a status file is first found, and again on each whole-folder
+    /// refresh, rather than on every write.
+    tracked: Option<HashSet<String>>,
 }
 
 type Registry = Arc<Mutex<HashMap<PathBuf, WatchEntry>>>;
@@ -276,6 +283,7 @@ impl StatusWatcher {
         let mut entry = WatchEntry {
             worktree_root: root,
             last_emitted: HashMap::new(),
+            tracked: None,
         };
         entry.refresh_dir(&harness_dir, &self.tx);
         registry.insert(harness_dir, entry);
@@ -314,15 +322,82 @@ enum ReadOutcome {
     Malformed,
 }
 
+/// A status file is a few hundred bytes; anything past this is not one.
+const MAX_STATUS_BYTES: u64 = 256 * 1024;
+
+/// Up to one byte past [`MAX_STATUS_BYTES`] of `path`, if it is a regular
+/// file that can be read (a pipe or device is refused at once).
+fn read_bounded(path: &Path) -> Option<Vec<u8>> {
+    let file = os_compat::fs::open_regular(path).ok()?;
+    let mut bytes = Vec::new();
+    file.take(MAX_STATUS_BYTES + 1)
+        .read_to_end(&mut bytes)
+        .ok()?;
+    Some(bytes)
+}
+
 fn read_status(path: &Path) -> ReadOutcome {
-    let bytes = match std::fs::read(path) {
-        Ok(b) => b,
-        Err(_) => return ReadOutcome::Missing,
+    let Some(bytes) = read_bounded(path) else {
+        return ReadOutcome::Missing;
     };
+    if bytes.len() as u64 > MAX_STATUS_BYTES {
+        return ReadOutcome::Malformed;
+    }
     match serde_json::from_slice::<AgentStatus>(&bytes) {
         Ok(status) => ReadOutcome::Parsed(status),
         Err(_) => ReadOutcome::Malformed,
     }
+}
+
+/// The bytes of `root`'s status file for `tab_id`, for a reader outside the
+/// watcher, by the watcher's rules: `None` when it is missing, not a
+/// regular file, over [`MAX_STATUS_BYTES`] or tracked by git. Asks git each
+/// time: for occasional reads, not for every write.
+pub fn read_status_file(root: &Path, tab_id: Option<u64>) -> Option<Vec<u8>> {
+    let path = status_path(root, tab_id);
+    let bytes = read_bounded(&path).filter(|b| b.len() as u64 <= MAX_STATUS_BYTES)?;
+    let tracked = tracked_status_files(root).contains(&status_filename(tab_id));
+    (!tracked).then_some(bytes)
+}
+
+/// The device that discards what is written and reads as empty.
+#[cfg(not(windows))]
+const NULL_DEVICE: &str = "/dev/null";
+#[cfg(windows)]
+const NULL_DEVICE: &str = "NUL";
+
+/// Names of the status files in `root`'s `.harness` that git tracks there.
+/// Empty when git says none, or can't say (not a checkout, no git): only
+/// a clear answer from git sets a file aside. Read-only and without the
+/// user's or the repository's config-driven programs (fsmonitor, hooks).
+fn tracked_status_files(root: &Path) -> HashSet<String> {
+    let out = os_compat::process::command("git")
+        .current_dir(root)
+        .env("GIT_CONFIG_GLOBAL", NULL_DEVICE)
+        .env("GIT_CONFIG_NOSYSTEM", "1")
+        .args([
+            "--no-optional-locks",
+            "-c",
+            "core.fsmonitor=false",
+            "-c",
+            "core.hooksPath=/dev/null",
+            "ls-files",
+            "-z",
+            "--",
+            ".harness/",
+        ])
+        .stdin(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .output();
+    let Some(out) = out.ok().filter(|o| o.status.success()) else {
+        return HashSet::new();
+    };
+    String::from_utf8_lossy(&out.stdout)
+        .split('\0')
+        .filter_map(|p| p.strip_prefix(".harness/"))
+        .filter(|name| status_tab(Path::new(name)).is_some())
+        .map(str::to_string)
+        .collect()
 }
 
 fn handle_fs_event(registry: &Registry, tx: &Sender<StatusEvent>, event: &Event) {
@@ -354,6 +429,7 @@ fn handle_fs_event(registry: &Registry, tx: &Sender<StatusEvent>, event: &Event)
 
 impl WatchEntry {
     fn refresh_dir(&mut self, dir: &Path, tx: &Sender<StatusEvent>) {
+        self.tracked = None;
         let mut tabs: Vec<_> = self.last_emitted.keys().filter_map(|&id| id).collect();
         tabs.extend(
             std::fs::read_dir(dir)
@@ -370,8 +446,24 @@ impl WatchEntry {
         }
     }
 
+    /// Whether git tracks the status file at `path`.
+    fn is_tracked(&mut self, path: &Path) -> bool {
+        let root = &self.worktree_root;
+        let tracked = self
+            .tracked
+            .get_or_insert_with(|| tracked_status_files(root));
+        path.file_name()
+            .and_then(|n| n.to_str())
+            .is_some_and(|n| tracked.contains(n))
+    }
+
     fn refresh_file(&mut self, path: &Path, tab_id: Option<u64>, tx: &Sender<StatusEvent>) {
-        let (status, keep) = match read_status(path) {
+        let outcome = match read_status(path) {
+            ReadOutcome::Missing => ReadOutcome::Missing,
+            _ if self.is_tracked(path) => ReadOutcome::Missing,
+            outcome => outcome,
+        };
+        let (status, keep) = match outcome {
             // The tagged status.json mirrors a dedicated tab file. Publishing
             // both would count that tab twice and repeat notifications.
             // A tagged status.json is a mirror of a tab file. If an untagged

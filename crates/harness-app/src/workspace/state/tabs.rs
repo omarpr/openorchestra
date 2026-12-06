@@ -1986,10 +1986,10 @@ pub(crate) fn find_browser_tab(tabs: &[crate::panes_state::TabRecord], url: &str
     })
 }
 
-/// The status file an adopted tab already wrote. `Unknown` and a missing
-/// file stay quiet: there is nothing to replay.
+/// The status file an adopted tab already wrote. `Unknown`, a missing file
+/// and one git tracks stay quiet: there is nothing to replay.
 fn saved_tab_signal(root: &Path, tab_id: u64, fallback: AgentKind) -> Option<AgentSignal> {
-    let bytes = std::fs::read(agent_runtime::status_path(root, Some(tab_id))).ok()?;
+    let bytes = agent_runtime::read_status_file(root, Some(tab_id))?;
     #[derive(serde::Deserialize)]
     #[serde(rename_all = "camelCase")]
     struct SavedTabStatus {
@@ -2253,6 +2253,35 @@ mod tests {
         assert_eq!(pane_to_evict(&panes, "2", &pending), Some("1"));
         pending.remove(&0);
         assert_eq!(pane_to_evict(&panes, "2", &pending), Some("0"));
+    }
+
+    #[test]
+    fn a_saved_tab_status_git_tracks_is_not_replayed() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().join("repo");
+        let path = agent_runtime::status_path(&root, Some(7));
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        std::fs::write(&path, r#"{"state":"waiting","agent":"codex"}"#).unwrap();
+        let config = dir.path().join("gitconfig");
+        std::fs::write(&config, "").unwrap();
+        let git = |args: &[&str]| {
+            let ok = std::process::Command::new("git")
+                .current_dir(&root)
+                .env("GIT_CONFIG_GLOBAL", &config)
+                .env("GIT_CONFIG_NOSYSTEM", "1")
+                .env("HOME", dir.path())
+                .args(["-c", "user.name=t", "-c", "user.email=t@example.com"])
+                .args(args)
+                .status()
+                .unwrap()
+                .success();
+            assert!(ok, "git {args:?}");
+        };
+        assert!(saved_tab_signal(&root, 7, AgentKind::Codex).is_some());
+        git(&["init", "-q"]);
+        git(&["add", "-f", ".harness/status-tab-7.json"]);
+        git(&["commit", "-q", "-m", "init"]);
+        assert!(saved_tab_signal(&root, 7, AgentKind::Codex).is_none());
     }
 
     #[test]

@@ -173,6 +173,30 @@ pub mod fs {
     #[cfg(unix)]
     pub use std::os::unix::fs::{symlink, DirBuilderExt, OpenOptionsExt, PermissionsExt};
 
+    /// Open `path` (a link is followed) for reading, only if it is a
+    /// regular file. A pipe or a device is refused without waiting on it:
+    /// on Unix the open doesn't block, and the check is made on the handle
+    /// that was opened, not on the path. Callers still read through a cap.
+    pub fn open_regular(path: &std::path::Path) -> std::io::Result<std::fs::File> {
+        let mut options = std::fs::OpenOptions::new();
+        options.read(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            // Without it, opening a pipe waits for a writer. A regular
+            // file reads the same either way.
+            options.custom_flags(libc::O_NONBLOCK);
+        }
+        let file = options.open(path)?;
+        if !file.metadata()?.is_file() {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidInput,
+                format!("{} is not a regular file", path.display()),
+            ));
+        }
+        Ok(file)
+    }
+
     /// Let only this user (and SYSTEM) read or write the *file* at `path`:
     /// on Windows, what mode 0600 does on Unix, where this is a no-op (the
     /// mode does it). A Windows file otherwise inherits its folder's access,

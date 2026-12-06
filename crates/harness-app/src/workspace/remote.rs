@@ -597,6 +597,15 @@ pub(crate) fn fill_from_disk(
 }
 
 fn apply_tab_record(agent: &mut AgentInfo, state_dir: &Path) {
+    apply_tab_record_in(agent, state_dir, &|name| std::env::var_os(name));
+}
+
+/// [`apply_tab_record`], reading the environment through `env`.
+fn apply_tab_record_in(
+    agent: &mut AgentInfo,
+    state_dir: &Path,
+    env: &dyn Fn(&str) -> Option<std::ffi::OsString>,
+) {
     if !matches!(agent.agent_kind.as_deref(), Some("claude-code" | "codex")) {
         return;
     }
@@ -624,7 +633,10 @@ fn apply_tab_record(agent: &mut AgentInfo, state_dir: &Path) {
     agent.status = record.state.to_string();
     agent.status_since = Some(record.status_since.unwrap_or(record.timestamp));
     agent.tool = record.tool.map(|t| t.name);
-    agent.transcript = record.session_file;
+    let kind = AgentKind::from(record.agent.as_str());
+    agent.transcript = record
+        .session_file
+        .and_then(|file| super::state::own_transcript_in(&kind, &file, env));
 }
 
 fn rfc3339(t: SystemTime) -> String {
@@ -700,11 +712,16 @@ impl HarnessWorkspace {
         })
         .detach();
         // Seed transcripts from the registry (already in memory): sessions
-        // started before this launch.
+        // started before this launch. Checked again here: an older build
+        // saved whatever path a status file named.
         for e in self.manager.registry.active() {
-            if let Some(file) = &e.session_file {
+            if let Some(file) = e
+                .session_file
+                .as_deref()
+                .and_then(|file| super::state::own_transcript(&e.agent_kind, file))
+            {
                 self.remote
-                    .record_session(&e.path, e.agent_kind.as_str(), file);
+                    .record_session(&e.path, e.agent_kind.as_str(), &file);
             }
         }
         self.remote_refresh(cx);
@@ -1648,10 +1665,20 @@ mod tests {
                 (2, "Codex", Some("codex")),
             ],
         )];
+        let home = dir.path().join("home");
+        let env = |name: &str| (name == "HOME").then(|| home.clone().into_os_string());
+        let transcript = |rel: &str| {
+            let path = home.join(rel);
+            std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+            std::fs::write(&path, "").unwrap();
+            path.canonicalize().unwrap()
+        };
+        let claude = transcript(".claude/projects/-same/c.jsonl");
+        let codex = transcript(".codex/sessions/x.jsonl");
         let mut snap = build_snapshot(&f, &sources, &HashMap::new(), &HashMap::new());
         for (agent, (kind, state, path)) in snap.agents.iter_mut().zip([
-            ("claude-code", "idle", "/c.jsonl"),
-            ("codex", "running", "/x.jsonl"),
+            ("claude-code", "idle", &claude),
+            ("codex", "running", &codex),
         ]) {
             let data = serde_json::json!({"agent": kind, "state": state, "timestamp": "2026-11-18T12:00:00Z", "sessionFile": path});
             std::fs::write(
@@ -1661,22 +1688,32 @@ mod tests {
             .unwrap();
         }
         for agent in &mut snap.agents {
-            apply_tab_record(agent, dir.path());
+            apply_tab_record_in(agent, dir.path(), &env);
         }
         assert_eq!(
             (
                 snap.agents[0].status.as_str(),
                 snap.agents[0].transcript.as_deref()
             ),
-            ("idle", Some(Path::new("/c.jsonl")))
+            ("idle", Some(claude.as_path()))
         );
         assert_eq!(
             (
                 snap.agents[1].status.as_str(),
                 snap.agents[1].transcript.as_deref()
             ),
-            ("running", Some(Path::new("/x.jsonl")))
+            ("running", Some(codex.as_path()))
         );
+
+        // A record naming a file outside the agent's own folders keeps its
+        // state but not the transcript.
+        let outside = dir.path().join("c.jsonl");
+        std::fs::write(&outside, "").unwrap();
+        let agent = &mut snap.agents[0];
+        let data = serde_json::json!({"agent": "claude-code", "state": "running", "timestamp": "2026-11-18T12:00:00Z", "sessionFile": outside});
+        std::fs::write(tabs.join(format!("{}.json", agent.session)), data.to_string()).unwrap();
+        apply_tab_record_in(agent, dir.path(), &env);
+        assert_eq!((agent.status.as_str(), agent.transcript.as_deref()), ("running", None));
     }
 
     #[test]

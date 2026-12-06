@@ -60,17 +60,32 @@ pub struct TrustedNet {
 /// change it).
 pub type IfaceAddr = (String, Ipv4Addr, u8, Option<Ipv4Addr>);
 
+/// Whether `iface` is a tunnel, going by its name: a VPN or other
+/// point-to-point link (macOS `utun`, `ipsec`, `ppp`, `gif`, `stf`; Linux
+/// `tun`, `tap`, `wg`, `ppp`; the names VPN apps give their adapters).
+pub fn is_tunnel(iface: &str) -> bool {
+    const PREFIXES: &[&str] = &[
+        "utun", "tun", "tap", "wg", "ppp", "ipsec", "gif", "stf", "zt", "tailscale", "nordlynx",
+    ];
+    const WORDS: &[&str] = &["vpn", "tunnel", "wireguard", "tailscale", "zerotier"];
+    let name = iface.to_ascii_lowercase();
+    PREFIXES.iter().any(|p| name.starts_with(p)) || WORDS.iter().any(|w| name.contains(w))
+}
+
 /// Build [`LocalNet`]s. The primary one is the default route's interface, or,
-/// when that isn't a local network (a VPN), the first with a router. Pure.
+/// when that isn't a local network, the first with a router. A tunnel is
+/// never primary, so on a full-tunnel VPN it is the Wi-Fi or Ethernet
+/// network; tunnels stay listed. Pure.
 pub fn networks_from(addrs: &[IfaceAddr], default_iface: Option<&str>) -> Vec<LocalNet> {
     let local = |ip: &Ipv4Addr| ip.is_private() && !ip.is_loopback();
     let primary_iface = default_iface
+        .filter(|d| !is_tunnel(d))
         .filter(|d| addrs.iter().any(|(i, ip, _, _)| i == d && local(ip)))
         .map(str::to_string)
         .or_else(|| {
             addrs
                 .iter()
-                .find(|(_, ip, _, r)| local(ip) && r.is_some())
+                .find(|(i, ip, _, r)| local(ip) && r.is_some() && !is_tunnel(i))
                 .map(|(i, ..)| i.clone())
         });
     let mut out: Vec<LocalNet> = addrs
@@ -239,6 +254,25 @@ mod tests {
     #[test]
     fn a_vpn_owning_the_default_route_changes_nothing() {
         assert_eq!(networks_from(&home_addrs(), Some("utun4")), home());
+    }
+
+    #[test]
+    fn a_tunnel_is_never_the_network_add_a_device_trusts() {
+        for tunnel in ["utun4", "tun0", "tap0", "wg0", "ppp0", "ipsec0"] {
+            let mut addrs = home_addrs();
+            addrs.insert(0, (tunnel.into(), v4("10.8.0.2"), 24, Some(v4("10.8.0.1"))));
+            for default in [Some(tunnel), None] {
+                let nets = networks_from(&addrs, default);
+                let primary: Vec<&str> = nets
+                    .iter()
+                    .filter(|n| n.primary)
+                    .map(|n| n.iface.as_str())
+                    .collect();
+                assert_eq!(primary, ["en0"], "{tunnel} {default:?}");
+                // Still listed, so trusting it by hand keeps working.
+                assert!(nets.iter().any(|n| n.iface == tunnel), "{tunnel}");
+            }
+        }
     }
 
     #[test]

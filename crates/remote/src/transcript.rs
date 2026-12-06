@@ -19,6 +19,8 @@ use crate::conversation::{self, Entry, EntryKind, ToolResult, TranscriptKind};
 pub const WINDOW: usize = 200;
 /// At most this many trailing bytes of a transcript are ever read.
 pub const READ_CAP: u64 = 8 * 1024 * 1024;
+/// At most this many bytes are ever decompressed from a `.zst` transcript.
+pub const ZST_CEILING: u64 = 1024 * 1024 * 1024;
 const POLL: Duration = Duration::from_secs(1);
 /// After a file-change wake, wait this long so a burst of writes collapses
 /// into one re-read.
@@ -145,18 +147,33 @@ pub fn diff(prev: &[Entry], next: &[Entry]) -> Option<Update> {
 }
 
 /// The whole file if it is at most `cap` bytes, else its last `cap` bytes
-/// after the first newline (so the partial first line is dropped).
+/// after the first newline (so the partial first line is dropped). Only a
+/// regular file is read, and a pipe or device is refused at once. A
+/// compressed file that expands past [`ZST_CEILING`] is refused.
 pub fn read_capped(path: &Path, cap: u64) -> io::Result<String> {
-    let mut f = fs::File::open(path)?;
+    read_capped_within(path, cap, ZST_CEILING)
+}
+
+/// [`read_capped`], refusing a `.zst` file that expands past `ceiling`.
+fn read_capped_within(path: &Path, cap: u64, ceiling: u64) -> io::Result<String> {
+    let mut f = os_compat::fs::open_regular(path)?;
     if path.extension().is_some_and(|ext| ext == "zst") {
         let mut reader = zstd::stream::read::Decoder::new(f)?;
         let mut tail = std::collections::VecDeque::new();
         let mut chunk = [0; 32768];
         let mut truncated = false;
+        let mut total: u64 = 0;
         loop {
             let n = reader.read(&mut chunk)?;
             if n == 0 {
                 break;
+            }
+            total += n as u64;
+            if total > ceiling {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    format!("{} expands past {ceiling} bytes", path.display()),
+                ));
             }
             tail.extend(&chunk[..n]);
             let excess = tail.len().saturating_sub(cap as usize);
@@ -177,7 +194,7 @@ pub fn read_capped(path: &Path, cap: u64) -> io::Result<String> {
     let len = f.metadata()?.len();
     let mut buf = Vec::new();
     if len <= cap {
-        f.read_to_end(&mut buf)?;
+        f.take(cap).read_to_end(&mut buf)?;
         return Ok(String::from_utf8_lossy(&buf).into_owned());
     }
     f.seek(SeekFrom::Start(len - cap))?;
@@ -498,6 +515,65 @@ mod tests {
         assert_eq!(read_capped(&p, 9).unwrap(), "bb\ncc\n");
         assert_eq!(read_capped(&p, 100).unwrap(), "aaaa\nbb\ncc\n");
         assert_eq!(read_capped(&p, 6).unwrap(), "cc\n");
+    }
+
+    /// Runs `read` on its own thread; `None` if it hasn't returned within a
+    /// few seconds. Then opens `fifo` for writing from a detached thread, so
+    /// a reader still waiting on it gets end-of-file and the thread ends.
+    #[cfg(unix)]
+    fn within_seconds<T: Send + 'static>(
+        fifo: &Path,
+        read: impl FnOnce() -> T + Send + 'static,
+    ) -> Option<T> {
+        let (tx, rx) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            let _ = tx.send(read());
+        });
+        let got = rx.recv_timeout(Duration::from_secs(5)).ok();
+        let fifo = fifo.to_path_buf();
+        std::thread::spawn(move || {
+            let _ = fs::OpenOptions::new().write(true).open(fifo);
+        });
+        got
+    }
+
+    #[test]
+    fn a_compressed_transcript_expands_only_so_far() {
+        let d = TempDir::new().unwrap();
+        let p = d.path().join("t.jsonl.zst");
+        let text = "{}\n".repeat(32 * 1024);
+        fs::write(&p, zstd::encode_all(text.as_bytes(), 3).unwrap()).unwrap();
+        assert!(read_capped_within(&p, 100, 1024).is_err());
+        let tail = read_capped_within(&p, 100, 1024 * 1024).unwrap();
+        assert!(!tail.is_empty() && tail.len() <= 100, "{}", tail.len());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn read_capped_reads_only_regular_files() {
+        assert!(read_capped(Path::new("/dev/null"), 100).is_err());
+        let d = TempDir::new().unwrap();
+        let zst = d.path().join("t.jsonl.zst");
+        std::os::unix::fs::symlink("/dev/null", &zst).unwrap();
+        assert!(read_capped(&zst, 100).is_err());
+        assert!(read_capped(d.path(), 100).is_err());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn read_capped_returns_promptly_for_a_pipe() {
+        let d = TempDir::new().unwrap();
+        for name in ["t.jsonl", "t.jsonl.zst"] {
+            let fifo = d.path().join(name);
+            assert!(std::process::Command::new("mkfifo")
+                .arg(&fifo)
+                .status()
+                .unwrap()
+                .success());
+            let path = fifo.clone();
+            let got = within_seconds(&fifo, move || read_capped(&path, 100).is_err());
+            assert_eq!(got, Some(true), "{name}: the read must fail at once");
+        }
     }
 
     fn user(uuid: &str, parent: Option<&str>, text: &str) -> String {

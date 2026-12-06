@@ -11,6 +11,7 @@ notify = "8"
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 crossbeam-channel = "0.5"
+os-compat = { path = "../os-compat" }
 
 [dev-dependencies]
 tempfile = "3"

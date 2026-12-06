@@ -301,3 +301,135 @@ fn watching_a_missing_root_does_not_create_it() {
     assert!(!gone.exists(), "watch must not recreate a missing root");
     assert!(watcher.watched().is_empty());
 }
+
+/// `git` in `dir` with no user or system config.
+fn git(dir: &Path, args: &[&str]) {
+    let null = if cfg!(windows) { "NUL" } else { "/dev/null" };
+    let ok = std::process::Command::new("git")
+        .current_dir(dir)
+        .env("GIT_CONFIG_GLOBAL", null)
+        .env("GIT_CONFIG_NOSYSTEM", "1")
+        .env("HOME", dir)
+        .args(["-c", "user.name=t", "-c", "user.email=t@example.com"])
+        .args(args)
+        .status()
+        .unwrap()
+        .success();
+    assert!(ok, "git {args:?}");
+}
+
+#[test]
+fn status_files_git_tracks_are_ignored() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    git(root, &["init", "-q"]);
+    write_atomic(root, &status_json("waiting"));
+    git(root, &["add", "-f", ".harness/status.json"]);
+    git(root, &["commit", "-q", "-m", "init"]);
+    // Not tracked: read as usual.
+    write_atomic_file(&status_path(root, Some(3)), &status_json("running"));
+
+    let (mut watcher, rx) = StatusWatcher::new().unwrap();
+    watcher.watch(root).unwrap();
+    let legacy = expect_state(&rx, AgentState::Unknown);
+    assert_eq!(legacy.tab_id, None);
+    assert_eq!(legacy.status.session_file, None);
+    let tab = expect_state(&rx, AgentState::Running);
+    assert_eq!(tab.tab_id, Some(3));
+}
+
+/// Runs `read` on its own thread; `None` if it hasn't returned within a
+/// few seconds. Then opens `fifo` for writing from a detached thread, so a
+/// reader still waiting on it gets end-of-file and the thread ends.
+#[cfg(unix)]
+fn within_seconds<T: Send + 'static>(
+    fifo: &Path,
+    read: impl FnOnce() -> T + Send + 'static,
+) -> Option<T> {
+    let (tx, rx) = std::sync::mpsc::channel();
+    std::thread::spawn(move || {
+        let _ = tx.send(read());
+    });
+    let got = rx.recv_timeout(Duration::from_secs(5)).ok();
+    let fifo = fifo.to_path_buf();
+    std::thread::spawn(move || {
+        let _ = fs::OpenOptions::new().write(true).open(fifo);
+    });
+    got
+}
+
+#[cfg(unix)]
+#[test]
+fn a_status_path_that_is_not_a_regular_file_reads_as_missing_at_once() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path().to_path_buf();
+    fs::create_dir_all(root.join(".harness")).unwrap();
+    let fifo = status_path(&root, None);
+    assert!(std::process::Command::new("mkfifo")
+        .arg(&fifo)
+        .status()
+        .unwrap()
+        .success());
+    std::os::unix::fs::symlink("/dev/null", status_path(&root, Some(2))).unwrap();
+
+    let watched = root.clone();
+    let got = within_seconds(&fifo, move || {
+        let (mut watcher, rx) = StatusWatcher::new().unwrap();
+        watcher.watch(&watched).unwrap();
+        let first = rx.recv_timeout(RECV).ok();
+        let more = rx.recv_timeout(QUIET).ok();
+        (first.map(|e| (e.tab_id, e.status.state)), more)
+    });
+    let (first, more) = got.expect("watch must return at once");
+    assert_eq!(first, Some((None, AgentState::Unknown)));
+    assert_eq!(more, None, "nothing is read from the device");
+}
+
+#[test]
+fn an_oversized_status_file_is_not_read() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    let padding = " ".repeat(300 * 1024);
+    write_atomic(root, &format!(r#"{{"state":"waiting"{padding}}}"#));
+    let (mut watcher, rx) = StatusWatcher::new().unwrap();
+    watcher.watch(root).unwrap();
+    expect_state(&rx, AgentState::Unknown);
+}
+
+#[test]
+fn reading_one_status_file_follows_the_watchers_rules() {
+    use status_watch::read_status_file;
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    git(root, &["init", "-q"]);
+    write_atomic_file(&status_path(root, Some(1)), &status_json("waiting"));
+    git(root, &["add", "-f", ".harness/status-tab-1.json"]);
+    git(root, &["commit", "-q", "-m", "init"]);
+    write_atomic_file(&status_path(root, Some(2)), &status_json("running"));
+    write_atomic_file(&status_path(root, Some(3)), &" ".repeat(300 * 1024));
+
+    assert_eq!(read_status_file(root, Some(1)), None, "tracked");
+    assert_eq!(
+        read_status_file(root, Some(2)).as_deref(),
+        Some(status_json("running").as_bytes())
+    );
+    assert_eq!(read_status_file(root, Some(3)), None, "oversized");
+    assert_eq!(read_status_file(root, Some(4)), None, "missing");
+}
+
+#[cfg(unix)]
+#[test]
+fn reading_one_status_file_returns_promptly_for_a_pipe() {
+    use status_watch::read_status_file;
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path().to_path_buf();
+    fs::create_dir_all(root.join(".harness")).unwrap();
+    let fifo = status_path(&root, Some(5));
+    assert!(std::process::Command::new("mkfifo")
+        .arg(&fifo)
+        .status()
+        .unwrap()
+        .success());
+    let got = within_seconds(&fifo, move || read_status_file(&root, Some(5)));
+    assert_eq!(got, Some(None));
+}

@@ -55,7 +55,7 @@ use std::path::{Path, PathBuf};
 
 use serde::{Deserialize, Serialize};
 
-pub use status_watch::{status_path, AgentState, ToolCall};
+pub use status_watch::{read_status_file, status_path, AgentState, ToolCall};
 pub use worktrees::AgentKind;
 
 /// Why an agent is waiting, when it tells us (§4.5).
