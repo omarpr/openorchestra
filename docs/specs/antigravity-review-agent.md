@@ -83,7 +83,7 @@ instead of the blank line for Kimi, whose turn is typed as one line).
 Details per agent:
 
 5. **Antigravity.**
-   - Guarded: `agy --mode accept-edits [--model m | --effort e] -i "<turn>"`.
+   - Guarded: `agy --mode auto [--model m | --effort e] -i "<turn>"`.
    - Unattended: `agy --dangerously-skip-permissions --settings
      '{"trustedWorkspaces":["<worktree real path>"]}' [--model m | --effort
      e] -i "<turn>"`. No trust prompt, no permission prompts, and nothing is
@@ -458,7 +458,7 @@ PR 1:
       header (unit test on the helper).
 - [ ] An unattended Antigravity stage's argv starts with
       `--dangerously-skip-permissions --settings {"trustedWorkspaces":[…]}`
-      on the real path, has no `--mode accept-edits`, and JSON-escapes a
+      on the real path, has no `--mode`, and JSON-escapes a
       path containing `"` or `\` (test). Guarded launches carry no
       `--settings`.
 - [ ] Claude Code, Codex and pi stage launches are byte-for-byte unchanged

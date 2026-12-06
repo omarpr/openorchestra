@@ -21,6 +21,7 @@ Unreleased is empty.
 
 ### Changed
 
+- Antigravity tabs and guarded factory stages open `agy` in auto mode (`--mode auto`): it approves edits and the commands it judges safe and asks about the rest. It used to open in accept-edits mode, which asked about every command.
 - Script approval shows the text that will run and the lines that changed since the last approval. Scripts without a preview, such as one holding characters that reorder text, need an extra confirmation.
 - Setup and teardown scripts now run from a copy of the text you approved, so `$0` names that copy rather than your script file. A project's scripts can find its files through `HARNESS_REPO_ROOT` or `HARNESS_WORKTREE`. A task's own scripts still start in the task folder and get `HARNESS_MEMBER_<PROJECT>` for each project in the task.
 - The website, README and contributing guide now say when your code can leave your Mac: only through a project script you approved. Task environments, which are on the way, will add ready-made scripts that follow the same rule.

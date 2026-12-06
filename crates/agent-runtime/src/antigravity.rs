@@ -34,11 +34,11 @@ const SHIM: &str = include_str!("../shims/antigravity-status.mjs");
 const SHIM_FILENAME: &str = "antigravity-status.mjs";
 
 /// The default launch command — the one definition for this agent. The
-/// registry kind is "antigravity"; the binary is `agy`. `accept-edits` lets
-/// it edit files in the workspace and asks about the rest, like Claude
-/// Code's `auto` here; `agy`'s own `auto` mode needs its terminal sandbox.
+/// registry kind is "antigravity"; the binary is `agy`. `auto` approves
+/// edits and the commands it judges safe and asks about the rest, like
+/// Claude Code's `auto` here (it runs without `--sandbox` on `agy` 1.5.25).
 pub(crate) const PROGRAM: &str = "agy";
-pub(crate) const DEFAULT_ARGS: &[&str] = &["--mode", "accept-edits"];
+pub(crate) const DEFAULT_ARGS: &[&str] = &["--mode", "auto"];
 /// The no-prompt launch of an `unattended` run, in place of [`DEFAULT_ARGS`]:
 /// "Auto-approve all tool permission requests without prompting"
 /// (`agy --help`, 1.5.23).

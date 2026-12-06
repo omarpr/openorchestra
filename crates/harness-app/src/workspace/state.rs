@@ -1595,7 +1595,7 @@ mod launch_prep_tests {
         }
     }
 
-    /// An installed Antigravity launched as `agy --mode accept-edits`.
+    /// An installed Antigravity launched as `agy --mode auto`.
     struct InstalledAgy;
 
     impl agent_runtime::AgentRuntime for InstalledAgy {
@@ -1678,7 +1678,7 @@ mod launch_prep_tests {
             .expect("installed");
         assert_eq!(
             command.args,
-            ["--mode", "accept-edits", "--effort", "high", "-i", "Read and follow X."]
+            ["--mode", "auto", "--effort", "high", "-i", "Read and follow X."]
         );
         assert_eq!(context_env(&command), None);
         // With one: still one `-i`, its text the launch line and a pointer.
@@ -1697,7 +1697,7 @@ mod launch_prep_tests {
             command.args,
             [
                 "--mode".to_string(),
-                "accept-edits".to_string(),
+                "auto".to_string(),
                 "--effort".to_string(),
                 "high".to_string(),
                 "-i".to_string(),
@@ -1763,7 +1763,7 @@ mod launch_prep_tests {
                 "Read and follow X."
             ]
         );
-        assert!(!command.args.iter().any(|a| a == "accept-edits"), "{:?}", command.args);
+        assert!(!command.args.iter().any(|a| a == "--mode"), "{:?}", command.args);
         // Nothing is written to any agent's config for it.
         assert_eq!(std::fs::read_dir(home.path()).unwrap().count(), 0);
         // Guarded asks: no `--settings`.
@@ -1772,7 +1772,7 @@ mod launch_prep_tests {
             .command
             .expect("installed");
         assert!(!guarded.args.iter().any(|a| a == "--settings"), "{:?}", guarded.args);
-        assert_eq!(guarded.args[..2], ["--mode", "accept-edits"]);
+        assert_eq!(guarded.args[..2], ["--mode", "auto"]);
     }
 
     #[test]
