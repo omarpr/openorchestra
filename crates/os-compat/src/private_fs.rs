@@ -341,6 +341,14 @@ impl PrivateDir {
         }
     }
 
+    /// Remove `name` here and everything under it, walking through the open
+    /// folders (unix): a link anywhere in it, `name` included, is removed
+    /// itself and never followed. One already gone is fine.
+    pub fn remove_tree(&self, name: impl AsRef<OsStr>) -> io::Result<()> {
+        let name = plain_name(name.as_ref())?;
+        self.remove_tree_at(name, MAX_TREE_DEPTH)
+    }
+
     /// Replace the file `name` with `bytes`: a fresh temp file (0600) made
     /// in this folder and renamed over `name`. A link at `name` is
     /// replaced, never written through.
@@ -369,6 +377,9 @@ impl PrivateDir {
         }
     }
 }
+
+/// How deep [`PrivateDir::remove_tree`] goes before it stops.
+const MAX_TREE_DEPTH: usize = 64;
 
 #[cfg(unix)]
 mod unix_impl {
@@ -437,13 +448,33 @@ mod unix_impl {
 
     impl PrivateDir {
         pub(super) fn open_base(base: &Path) -> io::Result<Self> {
-            let fd = fs::File::open(base)?;
-            if !fd.metadata()?.is_dir() {
+            // The base is trusted and followed as given, but only ever
+            // opened as a folder: a pipe there is refused without waiting.
+            let path = if base.as_os_str().is_empty() {
+                Path::new(".")
+            } else {
+                base
+            };
+            let c = cstr(path.as_os_str())?;
+            // SAFETY: valid C string; the returned fd is owned below.
+            let fd = check(unsafe {
+                libc::open(
+                    c.as_ptr(),
+                    libc::O_RDONLY | libc::O_DIRECTORY | libc::O_NONBLOCK | CLOEXEC,
+                )
+            })
+            .map_err(|e| match e.raw_os_error() {
+                Some(libc::ENOTDIR) => not_plain_folder(base),
+                _ => e,
+            })?;
+            // SAFETY: `fd` was just opened and is owned by nothing else.
+            let fd = unsafe { OwnedFd::from_raw_fd(fd) };
+            if !is_dir(&fstat(fd.as_raw_fd())?) {
                 return Err(not_plain_folder(base));
             }
             Ok(PrivateDir {
                 path: base.to_path_buf(),
-                fd: fd.into(),
+                fd,
             })
         }
 
@@ -562,9 +593,10 @@ mod unix_impl {
         }
 
         pub(super) fn read_names(&self) -> io::Result<Vec<std::ffi::OsString>> {
-            // A copy of the open folder: closedir closes the fd it is given.
-            // SAFETY: dup of an fd we hold.
-            let fd = check(unsafe { libc::dup(self.fd.as_raw_fd()) })?;
+            // A copy of the open folder (never inherited by a child process):
+            // closedir closes the fd it is given.
+            // SAFETY: fcntl on an fd we hold.
+            let fd = check(unsafe { libc::fcntl(self.fd.as_raw_fd(), libc::F_DUPFD_CLOEXEC, 0) })?;
             // SAFETY: `fd` is a fresh directory fd; on success it is owned by
             // the stream and closed by closedir below.
             let stream = unsafe { libc::fdopendir(fd) };
@@ -579,11 +611,19 @@ mod unix_impl {
             // SAFETY: `stream` is a valid open directory stream.
             unsafe { libc::rewinddir(stream) };
             let mut names = Vec::new();
+            let mut failed = None;
             loop {
+                // readdir returns null both at the end and on an error; only
+                // errno tells them apart.
+                set_errno(0);
                 // SAFETY: `stream` is valid; the entry is read before the next
                 // call reuses it.
                 let entry = unsafe { libc::readdir(stream) };
                 if entry.is_null() {
+                    let e = io::Error::last_os_error();
+                    if e.raw_os_error().is_some_and(|n| n != 0) {
+                        failed = Some(e);
+                    }
                     break;
                 }
                 // SAFETY: d_name is a NUL-terminated name inside the entry.
@@ -595,7 +635,54 @@ mod unix_impl {
             }
             // SAFETY: closes the stream and its fd, once.
             unsafe { libc::closedir(stream) };
-            Ok(names)
+            match failed {
+                Some(e) => Err(e),
+                None => Ok(names),
+            }
+        }
+
+        pub(super) fn lstat_at(&self, name: &OsStr) -> io::Result<libc::stat> {
+            let c = cstr(name)?;
+            let mut st: libc::stat = unsafe { std::mem::zeroed() };
+            // SAFETY: valid C string, fd we hold, valid out-pointer.
+            check(unsafe {
+                libc::fstatat(
+                    self.fd.as_raw_fd(),
+                    c.as_ptr(),
+                    &mut st,
+                    libc::AT_SYMLINK_NOFOLLOW,
+                )
+            })?;
+            Ok(st)
+        }
+
+        pub(super) fn remove_tree_at(&self, name: &OsStr, depth: usize) -> io::Result<()> {
+            let st = match self.lstat_at(name) {
+                Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(()),
+                other => other?,
+            };
+            if !is_dir(&st) {
+                // A file or a link: the entry itself goes, never its target.
+                return self.remove_at(name);
+            }
+            if depth == 0 {
+                return Err(io::Error::other(format!(
+                    "{} is nested too deep to remove",
+                    self.path.join(name).display()
+                )));
+            }
+            let dir = self.open_existing_subdir(name)?;
+            for entry in dir.read_names()? {
+                dir.remove_tree_at(&entry, depth - 1)?;
+            }
+            let c = cstr(name)?;
+            // SAFETY: valid C string and an fd we hold.
+            match check(unsafe {
+                libc::unlinkat(self.fd.as_raw_fd(), c.as_ptr(), libc::AT_REMOVEDIR)
+            }) {
+                Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(()),
+                other => other.map(|_| ()),
+            }
         }
 
         pub(super) fn rename_at(&self, from: &OsStr, to: &OsStr) -> io::Result<()> {
@@ -609,6 +696,20 @@ mod unix_impl {
             let c = cstr(name)?;
             // SAFETY: valid C string and an fd we hold.
             check(unsafe { libc::unlinkat(self.fd.as_raw_fd(), c.as_ptr(), 0) }).map(|_| ())
+        }
+    }
+
+    fn set_errno(value: libc::c_int) {
+        // SAFETY: the calling thread's errno slot, written once.
+        unsafe {
+            #[cfg(any(target_os = "macos", target_os = "ios", target_os = "freebsd"))]
+            {
+                *libc::__error() = value;
+            }
+            #[cfg(any(target_os = "linux", target_os = "android"))]
+            {
+                *libc::__errno_location() = value;
+            }
         }
     }
 }
@@ -704,6 +805,25 @@ mod other_impl {
 
         pub(super) fn remove_at(&self, name: &OsStr) -> io::Result<()> {
             fs::remove_file(self.path.join(name))
+        }
+
+        pub(super) fn remove_tree_at(&self, name: &OsStr, _depth: usize) -> io::Result<()> {
+            let path = self.path.join(name);
+            let meta = match fs::symlink_metadata(&path) {
+                Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(()),
+                other => other?,
+            };
+            if meta.file_type().is_symlink() {
+                // A link (or a junction) itself goes, never its target.
+                return fs::remove_file(&path).or_else(|_| fs::remove_dir(&path));
+            }
+            if meta.is_dir() {
+                // std's remove_dir_all removes links inside without
+                // following them.
+                fs::remove_dir_all(&path)
+            } else {
+                fs::remove_file(&path)
+            }
         }
     }
 }
@@ -1350,7 +1470,10 @@ mod tests {
         let fifo = std::ffi::CString::new(folder.join("pipe.md").to_str().unwrap()).unwrap();
         // SAFETY: valid C string.
         assert_eq!(unsafe { libc::mkfifo(fifo.as_ptr(), 0o600) }, 0);
-        assert!(dir.read_capped("pipe.md", 100).is_err(), "a pipe is refused without waiting");
+        assert!(
+            dir.read_capped("pipe.md", 100).is_err(),
+            "a pipe is refused without waiting"
+        );
         assert!(dir.read_capped("../outside.txt", 100).is_err());
         assert!(dir.read_capped("missing.md", 100).unwrap_err().kind() == io::ErrorKind::NotFound);
     }
@@ -1377,6 +1500,78 @@ mod tests {
         symlink(&file, &link).unwrap();
         assert!(read_regular_capped(&link, 100).is_err());
         assert!(crate::fs::open_regular(&link).is_err());
+        let pipe = tmp.path().join("pipe.json");
+        mkfifo(&pipe);
+        assert!(
+            read_regular_capped(&pipe, 100).is_err(),
+            "a pipe is refused without waiting"
+        );
+    }
+
+    fn mkfifo(path: &Path) {
+        let c = std::ffi::CString::new(path.to_str().unwrap()).unwrap();
+        // SAFETY: valid C string.
+        assert_eq!(unsafe { libc::mkfifo(c.as_ptr(), 0o600) }, 0);
+    }
+
+    #[test]
+    fn a_pipe_as_the_base_folder_is_refused_without_waiting() {
+        let tmp = tempfile::tempdir().unwrap();
+        let pipe = tmp.path().join("task");
+        mkfifo(&pipe);
+        let err = PrivateDir::open_existing(&pipe, Path::new(".harness")).unwrap_err();
+        assert_eq!(err.kind(), io::ErrorKind::InvalidInput, "{err}");
+        let file = tmp.path().join("file");
+        fs::write(&file, "x").unwrap();
+        assert!(PrivateDir::open_existing(&file, Path::new("")).is_err());
+    }
+
+    #[test]
+    fn a_base_folder_reached_through_a_link_is_followed() {
+        let tmp = tempfile::tempdir().unwrap();
+        fs::create_dir(tmp.path().join("real")).unwrap();
+        symlink(tmp.path().join("real"), tmp.path().join("state")).unwrap();
+        let dir = PrivateDir::open(&tmp.path().join("state"), Path::new("tasks")).unwrap();
+        dir.replace("a.json", b"{}").unwrap();
+        assert!(tmp.path().join("real/tasks/a.json").is_file());
+    }
+
+    #[test]
+    fn removing_a_tree_removes_links_in_it_and_leaves_their_targets() {
+        let tmp = tempfile::tempdir().unwrap();
+        let outside = tmp.path().join("outside");
+        fs::create_dir(&outside).unwrap();
+        fs::write(outside.join("keep.txt"), "keep").unwrap();
+        let base = tmp.path().join("base");
+        fs::create_dir_all(base.join("tree/sub")).unwrap();
+        fs::write(base.join("tree/sub/a.txt"), "a").unwrap();
+        symlink(&outside, base.join("tree/sub/linked")).unwrap();
+        symlink(&outside, base.join("tree/linked")).unwrap();
+        symlink(&outside, base.join("top-link")).unwrap();
+        let dir = PrivateDir::open_existing(&base, Path::new("")).unwrap();
+        dir.remove_tree("tree").unwrap();
+        dir.remove_tree("top-link").unwrap();
+        dir.remove_tree("missing").unwrap();
+        assert!(!base.join("tree").exists());
+        assert!(fs::symlink_metadata(base.join("top-link")).is_err());
+        assert_eq!(
+            fs::read_to_string(outside.join("keep.txt")).unwrap(),
+            "keep"
+        );
+        assert!(dir.remove_tree("../outside").is_err());
+    }
+
+    #[test]
+    fn a_listing_leaves_no_folder_open_in_a_child_process() {
+        let tmp = tempfile::tempdir().unwrap();
+        let dir = PrivateDir::open(tmp.path(), Path::new("d")).unwrap();
+        // The copy closedir is handed is gone after the listing; the folder
+        // itself is opened close-on-exec.
+        use std::os::fd::AsRawFd;
+        dir.names().unwrap();
+        // SAFETY: fcntl on an fd we hold.
+        let flags = unsafe { libc::fcntl(dir.fd.as_raw_fd(), libc::F_GETFD) };
+        assert!(flags & libc::FD_CLOEXEC != 0);
     }
 
     #[test]
