@@ -49,6 +49,37 @@ pub(crate) enum BinaryBody {
     Ready(Arc<BinarySides>),
 }
 
+impl BinaryBody {
+    /// The decoded pictures this body holds, both sides, so they can be
+    /// freed from the sprite atlas when the body leaves the cache.
+    pub(crate) fn images(&self) -> Vec<Arc<gpui::RenderImage>> {
+        let BinaryBody::Ready(sides) = self else {
+            return Vec::new();
+        };
+        [sides.old.as_ref(), sides.new.as_ref()]
+            .into_iter()
+            .flatten()
+            .filter_map(|s| s.image.as_ref().map(|(image, _, _)| image.clone()))
+            .collect()
+    }
+}
+
+/// Frees `images` from every window's sprite atlas: gpui keeps a
+/// `RenderImage`'s texture there until told, so a preview that is decoded
+/// again on each diff refresh would otherwise leak one texture per refresh.
+/// Deferred: during a draw the window being drawn is not reachable from
+/// `App`, so its atlas would keep the texture.
+pub(crate) fn drop_images<T: 'static>(images: Vec<Arc<gpui::RenderImage>>, cx: &mut Context<T>) {
+    if images.is_empty() {
+        return;
+    }
+    cx.defer(move |cx| {
+        for image in images {
+            cx.drop_image(image, None);
+        }
+    });
+}
+
 /// Decode `bytes` for display: gpui wants BGRA, the decoder gives RGBA.
 fn decode_image(bytes: &[u8]) -> Option<(Arc<gpui::RenderImage>, u32, u32)> {
     let mut rgba = image::load_from_memory(bytes).ok()?.into_rgba8();
@@ -117,9 +148,16 @@ impl HarnessWorkspace {
                 if ws.diff_gen != generation {
                     return;
                 }
-                ws.binary_cache
+                // A second fetch for the same file can land after the first
+                // (the cache is emptied between them on a refresh); free the
+                // pictures of the body it replaces.
+                let replaced = ws
+                    .binary_cache
                     .borrow_mut()
                     .insert(key, BinaryBody::Ready(Arc::new(sides)));
+                if let Some(old) = replaced {
+                    drop_images(old.images(), cx);
+                }
                 cx.notify();
             });
         })
@@ -219,7 +257,40 @@ impl HarnessWorkspace {
 
 #[cfg(test)]
 mod tests {
-    use super::{human_size, is_image_path};
+    use super::{BinaryBody, BinarySide, BinarySides, human_size, is_image_path};
+    use std::sync::Arc;
+
+    fn picture() -> Arc<gpui::RenderImage> {
+        let frame = image::Frame::new(image::RgbaImage::new(1, 1));
+        Arc::new(gpui::RenderImage::new(vec![frame]))
+    }
+
+    #[test]
+    fn a_ready_body_hands_back_the_pictures_of_both_sides() {
+        let (before, after) = (picture(), picture());
+        let body = BinaryBody::Ready(Arc::new(BinarySides {
+            old: Some(BinarySide {
+                size: 4,
+                image: Some((before.clone(), 1, 1)),
+            }),
+            new: Some(BinarySide {
+                size: 4,
+                image: Some((after.clone(), 1, 1)),
+            }),
+        }));
+        let images = body.images();
+        assert_eq!(images.len(), 2);
+        assert!(Arc::ptr_eq(&images[0], &before));
+        assert!(Arc::ptr_eq(&images[1], &after));
+
+        // A side that is not a picture, and a body still loading, have none.
+        let plain = BinaryBody::Ready(Arc::new(BinarySides {
+            old: None,
+            new: Some(BinarySide { size: 4, image: None }),
+        }));
+        assert!(plain.images().is_empty());
+        assert!(BinaryBody::Loading.images().is_empty());
+    }
 
     #[test]
     fn image_extensions_are_matched_case_insensitively_and_svg_is_not_one() {
