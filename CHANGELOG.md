@@ -42,7 +42,7 @@ Unreleased is empty.
 
 ### Security
 
-- Hardened agent collaboration: one agent can no longer hold all of the `oo` hub's connections, a helper can't take the coordinator's name or a project agent's name. A task's A2A broker serves local clients only, refuses requests from web pages, shows a message only to the agent that sent it and the one it went to, and lets only that agent finish it. A message held while its agent showed a prompt now waits for the next agent in that folder if the agent exits.
+- Hardened agent collaboration: one agent can no longer hold all of the `oo` hub's connections, a helper can't take the coordinator's name or a project agent's name. A task's A2A broker serves local clients only and refuses requests from web pages. A message is shown only to the agent that sent it and the one it went to, and only the agent it went to can finish it. A message held while its agent showed a prompt now waits for the next agent in that folder if the agent exits.
 - Agent collaboration credentials now launch through private per-tab files. The hub stores token hashes and keeps existing tabs connected after an upgrade.
 - The ready-made Fly template always excludes local secret files, Git metadata and agent state. Its proxy listens on localhost. Environment cards open only web links.
 - Hardened how agents are started: a task brief, a helper's request, task context and other launch text now always reach the agent as plain text whatever your login shell is, fish and shells openOrchestra doesn't know included. The status hooks for Codex and custom agents are hardened too. A custom agent with an invalid key in a hand-edited settings file is ignored. The PATH the app builds from your login shell leaves out relative folders.

@@ -292,7 +292,7 @@ impl StatusWatcher {
             )));
         }
         // Must exist before it can be resolved or watched. The pi extension
-        // creates it too — whichever side gets there first wins. A link (or
+        // creates it too; whichever side gets there first wins. A link (or
         // a file) there is the checkout's content, not the agents' folder:
         // it is not followed.
         let harness = root.join(".harness");
