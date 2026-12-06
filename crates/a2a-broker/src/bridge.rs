@@ -228,7 +228,8 @@ impl Bridge for FileBridge {
                 }
             }
             // A blank, malformed or over-long line: skip it rather than
-            // stall the queue.
+            // stall the queue. Its bytes count against the poll's budget.
+            skipped += buf.len() as u64;
             skipped_lines += 1;
         }
     }
@@ -467,6 +468,30 @@ mod private_tests {
         append_raw(&bridge.outbox_path(), junk.as_bytes());
         append_raw(&bridge.outbox_path(), completed_line("t1", "ok").as_bytes());
         assert!(bridge.try_recv_completion().is_none(), "budget spent");
+        assert_eq!(
+            completed_id(bridge.try_recv_completion()).as_deref(),
+            Some("t1")
+        );
+    }
+
+    #[test]
+    fn large_unreadable_lines_count_against_the_per_poll_byte_budget() {
+        let tmp = tempfile::tempdir().unwrap();
+        let a2a = tmp.path().join("task").join("a2a");
+        let bridge = FileBridge::new(&a2a).unwrap();
+        // Complete lines at the cap that don't parse, and one just over it.
+        let mut line = "x".repeat(MAX_OUTBOX_LINE as usize - 1);
+        line.push('\n');
+        let lines = (MAX_SKIP_PER_POLL / MAX_OUTBOX_LINE) as usize;
+        for _ in 0..lines {
+            append_raw(&bridge.outbox_path(), line.as_bytes());
+        }
+        let mut over = "y".repeat(MAX_OUTBOX_LINE as usize);
+        over.push('\n');
+        append_raw(&bridge.outbox_path(), over.as_bytes());
+        append_raw(&bridge.outbox_path(), completed_line("t1", "ok").as_bytes());
+        assert!(bridge.try_recv_completion().is_none(), "budget spent");
+        assert!(bridge.outbox_cursor.lock().unwrap().offset <= MAX_SKIP_PER_POLL);
         assert_eq!(
             completed_id(bridge.try_recv_completion()).as_deref(),
             Some("t1")
