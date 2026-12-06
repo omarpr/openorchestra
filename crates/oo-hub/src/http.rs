@@ -285,6 +285,9 @@ fn handle_connection(
     let mut pre_auth = Some(slot);
     let mut authenticated = None;
     let result = serve_request(&mut stream, hub, &mut pre_auth, active, &mut authenticated);
+    // The answer is written: an unread body is drained (briefly) on close,
+    // without holding an unauthenticated slot.
+    drop(pre_auth);
     close_gracefully(&stream);
     result
 }
@@ -330,6 +333,8 @@ fn read_request<'a>(
     let mut auth = String::new();
     let mut host = None::<String>;
     let mut has_origin = false;
+    let mut chunked = false;
+    let mut seen_length = false;
     let mut headers = 0usize;
     loop {
         let Some(line) = read_line_capped(reader)? else {
@@ -351,11 +356,19 @@ fn read_request<'a>(
         if let Some((name, value)) = line.split_once(':') {
             let value = value.trim();
             if name.eq_ignore_ascii_case("content-length") {
-                content_length = value.parse().ok();
+                // A repeated length is ambiguous: refused as a bad one.
+                content_length = if seen_length { None } else { value.parse().ok() };
+                seen_length = true;
+            } else if name.eq_ignore_ascii_case("transfer-encoding") {
+                chunked = true;
             } else if name.eq_ignore_ascii_case("authorization") {
                 auth = value.to_string();
             } else if name.eq_ignore_ascii_case("host") {
-                host = Some(value.to_ascii_lowercase());
+                // A repeated Host names no single hub: refused below.
+                host = match host {
+                    None => Some(value.to_ascii_lowercase()),
+                    Some(_) => Some(String::new()),
+                };
             } else if name.eq_ignore_ascii_case("origin") {
                 has_origin = true;
             }
@@ -373,14 +386,12 @@ fn read_request<'a>(
         .as_deref()
         .is_some_and(|h| h == format!("127.0.0.1:{port}") || h == format!("localhost:{port}"));
     if has_origin || !host_ok {
-        return refuse_early(
-            reader,
+        return write_error(
             stream,
-            content_length,
             &ApiError::new(403, "refused", "only local clients may use the hub"),
         );
     }
-    let Some(content_length) = content_length else {
+    let Some(content_length) = content_length.filter(|_| !chunked) else {
         return write_error(stream, &ApiError::bad_request("bad Content-Length"));
     };
 
@@ -402,10 +413,8 @@ fn read_request<'a>(
         .unwrap_or("")
         .trim();
     let Some(who) = hub.resolve(token) else {
-        return refuse_early(
-            reader,
+        return write_error(
             stream,
-            Some(content_length),
             &ApiError::new(
                 401,
                 "unauthorized",
@@ -423,10 +432,8 @@ fn read_request<'a>(
     *authenticated = Some(permit);
     slot.take();
     if content_length > MAX_BODY {
-        return refuse_early(
-            reader,
+        return write_error(
             stream,
-            Some(content_length),
             &ApiError::new(413, "bad_request", "body too large"),
         );
     }
@@ -472,21 +479,6 @@ fn hello_hash(nonce: &str, challenge: &str) -> String {
     h.update(nonce.as_bytes());
     h.update(challenge.as_bytes());
     h.finalize().iter().map(|b| format!("{b:02x}")).collect()
-}
-
-/// Answer, then read and drop the unread body (bounded, nothing kept).
-/// Closing a socket with unread input makes the OS send a reset, which can
-/// destroy the response before the client reads it.
-fn refuse_early(
-    reader: &mut BufReader<DeadlineReader>,
-    stream: &mut TcpStream,
-    content_length: Option<usize>,
-    e: &ApiError,
-) -> std::io::Result<()> {
-    write_error(stream, e)?;
-    let n = content_length.unwrap_or(0).min(MAX_BODY) as u64;
-    std::io::copy(&mut reader.take(n), &mut std::io::sink())?;
-    Ok(())
 }
 
 /// The client hung up (EOF or error on a non-blocking peek). Cheap enough to

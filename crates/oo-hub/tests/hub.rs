@@ -1770,6 +1770,42 @@ fn origin_or_foreign_host_is_refused() {
 }
 
 #[test]
+fn refused_requests_with_an_unsent_body_close_promptly_and_free_their_slots() {
+    let r = rig_cfg(|c| c.request_deadline = Duration::from_secs(3));
+    let addr = r.hub.addr();
+    let refusals = [
+        (format!("Host: {addr}\r\nAuthorization: Bearer nope\r\n"), 401),
+        ("Host: evil.example\r\n".to_string(), 403),
+        (format!("Host: {addr}\r\nOrigin: http://evil.example\r\n"), 403),
+    ];
+    let mut held = Vec::new();
+    for i in 0..9 {
+        let (headers, want) = &refusals[i % refusals.len()];
+        let mut s = TcpStream::connect(addr).unwrap();
+        // A body is announced but never sent; the client keeps the socket open.
+        s.write_all(
+            format!("POST /v1/agents HTTP/1.1\r\n{headers}Content-Length: 1000\r\n\r\n").as_bytes(),
+        )
+        .unwrap();
+        s.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
+        let started = std::time::Instant::now();
+        let mut resp = String::new();
+        let _ = s.read_to_string(&mut resp);
+        assert!(
+            started.elapsed() < Duration::from_secs(2),
+            "a refusal waited for the body"
+        );
+        assert_eq!(status_of(&resp), *want, "{resp:?}");
+        assert_eq!(resp.matches("HTTP/1.1 ").count(), 1, "one answer only: {resp:?}");
+        held.push(s);
+    }
+    // The refused connections, still open on the client side, hold no slot.
+    let started = std::time::Instant::now();
+    assert_eq!(post(&r.hub, &r.a_api, "/v1/agents", json!({})).0, 200);
+    assert!(started.elapsed() < Duration::from_secs(2));
+}
+
+#[test]
 fn bad_content_length_is_400() {
     let r = rig();
     let resp = raw(
@@ -1782,6 +1818,21 @@ fn bad_content_length_is_400() {
         .as_bytes(),
     );
     assert_eq!(status_of(&resp), 400, "{resp}");
+    let addr = r.hub.addr();
+    let with = |extra: &str| {
+        status_of(&raw(
+            &addr.to_string(),
+            format!(
+                "POST /v1/agents HTTP/1.1\r\nHost: {addr}\r\nAuthorization: Bearer {}\r\n{extra}\r\n",
+                r.a_api
+            )
+            .as_bytes(),
+        ))
+    };
+    assert_eq!(with("Content-Length: 0\r\n"), 200);
+    assert_eq!(with("Content-Length: 0\r\nContent-Length: 0\r\n"), 400);
+    assert_eq!(with("Transfer-Encoding: chunked\r\n"), 400);
+    assert_eq!(with(&format!("Host: {addr}\r\nContent-Length: 0\r\n")), 403);
 }
 
 #[test]
