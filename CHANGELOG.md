@@ -14,6 +14,7 @@ Unreleased is empty.
 
 ### Fixed
 
+- The Ports icon on the tools rail shows how many ports the selected task is listening on whichever tool is open or with the tools panel folded. It used to show only while the Ports tab was open. With no recent scan it shows no count rather than an old one.
 - The Git icon on the tools rail shows a plain worktree's changed files when that worktree is selected under Projects. It showed none before.
 
 ## 1.11.0 - 2026-12-06

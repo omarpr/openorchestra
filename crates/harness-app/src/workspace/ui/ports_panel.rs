@@ -14,15 +14,17 @@ pub(crate) enum SortMenu {
 }
 
 impl HarnessWorkspace {
-    /// Whether the Ports tab is on screen, which is the only time it samples.
+    /// Whether the Ports tab is the open tool: opening it takes a sample at
+    /// once, so its rows are fresh.
     pub(crate) fn ports_visible(&self) -> bool {
         self.prefs.diff_open && self.prefs.tool_tab == ToolTab::Ports
     }
 
-    /// Whether anything on screen shows ports: the Ports tab, or a blank
-    /// browser tab, which lists the task's servers. Ports samples only then.
-    pub(crate) fn ports_wanted(&self) -> bool {
-        self.ports_visible() || self.blank_browser_shown
+    /// Whether Ports should sample: the tools rail shows its count whenever
+    /// no page covers the center, whatever tool is open or with the panel
+    /// folded; a blank browser tab lists the task's servers even under one.
+    pub(crate) fn ports_needed(&self) -> bool {
+        ports::ports_poll_wanted(self.blank_browser_shown, self.center_covered())
     }
 
     /// The tmux session prefixes whose processes count as "this task", using
@@ -223,16 +225,20 @@ impl HarnessWorkspace {
         col.into_any_element()
     }
 
-    /// Count for the tools rail's Ports badge and tooltip: ports in this task.
+    /// Count for the tools rail's Ports badge and tooltip: ports in this
+    /// task, from the current sample against the current selection, so a new
+    /// selection shows its count on the next redraw. 0 (no badge) with
+    /// nothing selected, before the first scan lands or once the newest
+    /// sample is stale: an old count would read as current. Drawn on every
+    /// render, so it counts without sorting ([`ports::task_port_count`]).
     pub(crate) fn ports_task_count(&self) -> usize {
-        // Ports samples only while its panel is visible, so a count while it
-        // isn't would be stale; don't classify and sort on every
-        // Files/Git/Review render for a number that would be wrong.
-        // An old sample's count would read as current: none until a scan lands.
-        if !self.ports_visible() || !self.ports_current() {
+        if matches!(&self.selection, Selection::Main(repo) if repo.is_empty()) || !self.ports_current() {
             return 0;
         }
-        self.ports_view().map(|v| v.task.len()).unwrap_or(0)
+        self.ports_sample
+            .as_ref()
+            .map(|sample| ports::task_port_count(sample, &self.ports_scopes()))
+            .unwrap_or(0)
     }
 
     /// Whether the shown sample is recent enough to present as current.
@@ -261,7 +267,7 @@ impl HarnessWorkspace {
 
     /// A scan ended: show its sample (`None`: it timed out; keep what's
     /// shown, the poll retries), then run the refresh queued meanwhile, if
-    /// Ports is still on screen.
+    /// its count or list is still on screen.
     pub(crate) fn finish_ports_scan(
         &mut self,
         seq: u64,
@@ -276,7 +282,7 @@ impl HarnessWorkspace {
                 cx.notify();
             }
         }
-        if self.ports_gate.finish() && self.ports_wanted() {
+        if self.ports_gate.finish() && self.ports_needed() {
             self.refresh_ports(cx);
         }
     }

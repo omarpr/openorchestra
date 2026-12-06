@@ -481,12 +481,13 @@ impl HarnessWorkspace {
     /// The tools rail at the window's right edge, drawn whenever no page
     /// covers the center. A tool's icon is selected while the tools panel
     /// is open on it; clicking it then folds the panel. Git, Review and
-    /// Ports carry their counts.
+    /// Ports carry the selection's counts and Environment its environments,
+    /// whichever tool is open.
     pub(crate) fn render_tool_rail(&self, hx: &HarnessTheme, cx: &mut Context<Self>) -> AnyElement {
         let dirty = self.selection_dirty_count();
         let comments = self.resolve().map(|r| self.review.count(&r.key)).unwrap_or(0);
-        // Ports samples only while its panel shows (`ports_task_count`), so
-        // its count is there only then.
+        // Sampled whenever this rail is drawn (`ports_needed`); none while
+        // the sample is stale or nothing is selected.
         let ports = self.ports_task_count();
         // The selected task's open environments, plus any left running from
         // removed tasks, so that list is findable from any selection.
