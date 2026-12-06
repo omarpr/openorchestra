@@ -1092,7 +1092,7 @@ impl HarnessWorkspace {
             .into_iter()
             .partition(|page| Some(page.entity_id()) == shown);
         // A blank tab lists the task's servers: Ports' task rows, from its
-        // sample, which is taken meanwhile (`ports_wanted`), starting now.
+        // sample, which is taken meanwhile (`ports_needed`), starting now.
         let blank = show.iter().any(|page| page.read(cx).is_blank());
         if blank && !self.blank_browser_shown {
             self.blank_browser_shown = true;

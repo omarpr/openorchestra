@@ -40,7 +40,7 @@ use crate::workspace::factory_load::{
 /// How often the board is re-read from disk while the view, or a task's
 /// Factory tab, is on screen, for the runs other openOrchestra instances
 /// drive (this one's own saves refresh it at once).
-const BOARD_REFRESH: Duration = Duration::from_secs(5);
+pub(crate) const BOARD_REFRESH: Duration = Duration::from_secs(5);
 
 /// The run list's width; the run's graph and record take the rest.
 pub(super) const LIST_W: f32 = 280.0;
@@ -1139,6 +1139,7 @@ impl HarnessWorkspace {
     /// lands, repainting, in [`Self::factory_board_loaded`]; a reload asked
     /// for while one is in flight is made once that one lands.
     pub(crate) fn reload_factory_board(&mut self, cx: &mut App) {
+        self.factory.board_read_at = Some(std::time::Instant::now());
         if let LoadStart::Start(generation) = self.factory_load.request() {
             self.start_factory_board_load(generation, cx);
         }
@@ -1654,7 +1655,7 @@ impl HarnessWorkspace {
 
     /// Whether the board refreshes ([`BOARD_REFRESH`]) and probes leases:
     /// while the Factory page or a task's Factory tab is on screen.
-    fn factory_refresh_wanted(&self) -> bool {
+    pub(crate) fn factory_refresh_wanted(&self) -> bool {
         self.factory_view.is_some() || self.shown_factory_task().is_some()
     }
 
@@ -1974,9 +1975,9 @@ impl HarnessWorkspace {
         true
     }
 
-    /// The Factories need-you count and a one-line summary, from the board
-    /// the view shows.
-    pub(crate) fn factory_entry_summary(&self) -> (usize, String) {
+    /// The Factories figures (needs you, running, a one-line summary), from
+    /// the board the view shows.
+    pub(crate) fn factory_entry_summary(&self) -> crate::workspace::factory_board::FactorySummary {
         self.factory_summary
             .borrow_mut()
             .get(&self.factory_board, now_secs(), local_offset_secs())
