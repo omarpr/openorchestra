@@ -2,6 +2,7 @@
 # Publish a released openOrchestra build to the Homebrew tap.
 #
 #   ./script/update-homebrew-cask.sh --check            # preflight only
+#   ./script/update-homebrew-cask.sh --verify-dmg <dmg> # signature check only
 #   ./script/update-homebrew-cask.sh <tag> [<dmg>]      # e.g. v1.0.0
 #
 # Renders packaging/homebrew/openorchestra.rb for <tag>, writes it to
@@ -13,10 +14,15 @@
 # The sha256 is taken from the asset GitHub actually serves (downloaded with
 # gh), never from a local file alone: a cask whose checksum matches a DMG that
 # was rebuilt after upload fails for every user. When <dmg> is given, it must
-# match the downloaded asset too.
+# match the downloaded asset too. Before it is hashed, the downloaded DMG must
+# carry a valid Developer ID signature from the release team, pass Gatekeeper
+# and have its notarization ticket stapled: the cask never pins an image the
+# release pipeline didn't sign.
 #
 # Env:
 #   OO_HOMEBREW_TAP   tap name (default: omarpr/tap)
+#   OO_TEAM_ID        the release team the DMG must be signed by (default: the
+#                     one script/notarize-mac.sh asserts)
 set -euo pipefail
 
 ROOT="$(cd "$(dirname "$0")/.." && pwd)"
@@ -24,18 +30,38 @@ TEMPLATE="$ROOT/packaging/homebrew/openorchestra.rb"
 TAP="${OO_HOMEBREW_TAP:-omarpr/tap}"
 CASK_NAME="openorchestra"
 SOURCE_REPO="omarpr/openorchestra"
+# Same default as script/notarize-mac.sh, which signs the release.
+OO_TEAM_ID="${OO_TEAM_ID:-HLWNR3FFHW}"
 
 say() { printf '\033[1;34m==>\033[0m %s\n' "$*"; }
 die() { printf '\033[1;31merror:\033[0m %s\n' "$*" >&2; exit 1; }
 
 usage() {
-  sed -n '2,19p' "$0" | sed 's/^# \{0,1\}//'
+  sed -n '2,25p' "$0" | sed 's/^# \{0,1\}//'
+}
+
+# Refuse a DMG that isn't the release team's signed, notarized image.
+verify_dmg() {
+  local dmg="$1" team
+  for cmd in codesign spctl xcrun; do
+    command -v "$cmd" >/dev/null 2>&1 || die "$cmd is required"
+  done
+  [ -f "$dmg" ] || die "no such file: $dmg"
+  codesign --verify --strict "$dmg" 2>/dev/null \
+    || die "$dmg has no valid code signature"
+  team="$(codesign -dv --verbose=2 "$dmg" 2>&1 | sed -n 's/^TeamIdentifier=//p')"
+  [ "$team" = "$OO_TEAM_ID" ] \
+    || die "$dmg is signed by team '${team:-none}', not the release team $OO_TEAM_ID"
+  spctl -a -t open --context context:primary-signature "$dmg" 2>/dev/null \
+    || die "Gatekeeper rejects $dmg"
+  xcrun stapler validate -q "$dmg" >/dev/null 2>&1 \
+    || die "$dmg has no stapled notarization ticket"
 }
 
 # Everything that can fail before touching the tap. Cheap, so package-mac.sh
 # runs it before a long release build rather than after it.
 preflight() {
-  for cmd in brew gh git ruby shasum; do
+  for cmd in brew gh git ruby shasum codesign spctl xcrun; do
     command -v "$cmd" >/dev/null 2>&1 || die "$cmd is required"
   done
   [ -f "$TEMPLATE" ] || die "cask template missing: $TEMPLATE"
@@ -72,6 +98,13 @@ if [ "${1:-}" = "-h" ] || [ "${1:-}" = "--help" ]; then
   exit 0
 fi
 
+if [ "${1:-}" = "--verify-dmg" ]; then
+  [ $# -eq 2 ] || { usage >&2; exit 2; }
+  verify_dmg "$2"
+  say "$2 is signed by team $OO_TEAM_ID and notarized"
+  exit 0
+fi
+
 if [ "${1:-}" = "--check" ]; then
   preflight
   say "homebrew preflight passed ($TAP)"
@@ -94,6 +127,7 @@ WORK="$(mktemp -d)"
 trap 'rm -rf "$WORK"' EXIT
 gh release download "$TAG" --repo "$SOURCE_REPO" --pattern "$ASSET" --dir "$WORK" \
   || die "release $TAG has no asset named $ASSET"
+verify_dmg "$WORK/$ASSET"
 SHA="$(shasum -a 256 "$WORK/$ASSET" | awk '{print $1}')"
 
 if [ -n "$LOCAL_DMG" ]; then

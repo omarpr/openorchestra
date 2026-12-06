@@ -22,11 +22,13 @@ jobs:
   headless:
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v5
-      - uses: dtolnay/rust-toolchain@stable
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5.1.0
+      # Pinned by commit, so the toolchain is named here, not by the ref.
+      - uses: dtolnay/rust-toolchain@39008827e6b4319a349e9a42dfc90579dd25f1ca # stable
         with:
+          toolchain: stable
           components: clippy
-      - uses: Swatinem/rust-cache@v2
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
       # The launch-line quoting tests run their fish case only where fish
       # is installed; OO_REQUIRE_FISH makes a missing fish fail them here.
       - name: Install fish
@@ -49,11 +51,13 @@ jobs:
       run:
         working-directory: crates/harness-app
     steps:
-      - uses: actions/checkout@v5
-      - uses: dtolnay/rust-toolchain@stable
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5.1.0
+      # Pinned by commit, so the toolchain is named here, not by the ref.
+      - uses: dtolnay/rust-toolchain@39008827e6b4319a349e9a42dfc90579dd25f1ca # stable
         with:
+          toolchain: stable
           components: clippy
-      - uses: Swatinem/rust-cache@v2
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         with:
           workspaces: crates/harness-app
       - name: Clippy
@@ -67,7 +71,7 @@ jobs:
   headless-windows:
     runs-on: windows-latest
     steps:
-      - uses: actions/checkout@v5
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5.1.0
       - name: Rust (GNU host)
         run: |
           rustup toolchain install stable-x86_64-pc-windows-gnu --profile minimal -c clippy
@@ -77,7 +81,7 @@ jobs:
         run: |
           rustc -vV
           gcc --version
-      - uses: Swatinem/rust-cache@v2
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         with:
           # Keep the build cached while these jobs are still red.
           cache-on-failure: true
@@ -101,13 +105,13 @@ jobs:
       # tests that build agent command lines read it.
       SHELL: C:\Program Files\Git\bin\bash.exe
     steps:
-      - uses: actions/checkout@v5
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5.1.0
       - name: Rust (GNU host)
         run: |
           rustup toolchain install stable-x86_64-pc-windows-gnu --profile minimal -c clippy
           rustup default stable-x86_64-pc-windows-gnu
           "C:\mingw64\bin" | Out-File -Append -Encoding utf8 $env:GITHUB_PATH
-      - uses: Swatinem/rust-cache@v2
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         with:
           workspaces: crates/harness-app
           cache-on-failure: true
@@ -123,8 +127,8 @@ jobs:
       run:
         working-directory: pi-ext
     steps:
-      - uses: actions/checkout@v5
-      - uses: actions/setup-node@v5
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5.1.0
+      - uses: actions/setup-node@a0853c24544627f65ddf259abe73b1d18a591444 # v5.0.0
         with:
           node-version: 22
       - run: npm ci
