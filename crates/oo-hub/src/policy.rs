@@ -1,7 +1,8 @@
 //! Spawn policy: who may spawn, how many helpers, and when the user is asked.
 //! Pure decisions; the hub supplies the facts.
 
-use std::collections::HashSet;
+use serde::{Deserialize, Serialize};
+use std::collections::BTreeSet;
 
 use crate::tokens::Identity;
 
@@ -19,7 +20,7 @@ pub enum SpawnAnswer {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum SpawnDecision {
     Refuse(String),
-    /// The user chose "Always allow for this task" earlier.
+    /// The user chose "Always allow this kind for this task" earlier.
     Allow,
     AskUser,
 }
@@ -63,27 +64,33 @@ pub fn sets_always(answer: SpawnAnswer, caller_task_id: &str, target_task_id: &s
 /// task (cleared when it is archived or deleted).
 #[derive(Debug, Default)]
 pub struct Policy {
-    always: HashSet<String>,
+    grants: BTreeSet<SpawnGrant>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
+pub struct SpawnGrant {
+    pub task_id: String,
+    pub created_at: String,
+    pub kind: String,
 }
 
 impl Policy {
-    pub fn always_allowed(&self, task_id: &str) -> bool {
-        self.always.contains(task_id)
+    pub fn allows(&self, grant: &SpawnGrant) -> bool {
+        self.grants.contains(grant)
     }
-
-    pub fn allow_always(&mut self, task_id: &str) {
-        self.always.insert(task_id.to_string());
+    pub fn remember(&mut self, grant: SpawnGrant) {
+        self.grants.insert(grant);
     }
-
-    /// Every always-allowed task, sorted (for persisting).
-    pub fn tasks(&self) -> Vec<String> {
-        let mut v: Vec<String> = self.always.iter().cloned().collect();
-        v.sort();
-        v
+    pub fn grants(&self) -> Vec<SpawnGrant> {
+        self.grants.iter().cloned().collect()
     }
-
+    pub fn has_grants(&self, task: &crate::TaskInfo) -> bool {
+        self.grants
+            .iter()
+            .any(|g| g.task_id == task.task_id && g.created_at == task.created_at)
+    }
     pub fn forget_task(&mut self, task_id: &str) {
-        self.always.remove(task_id);
+        self.grants.retain(|g| g.task_id != task_id);
     }
 }
 

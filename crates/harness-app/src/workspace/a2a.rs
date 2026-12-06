@@ -79,7 +79,9 @@ pub(crate) const RETIRED_HELPERS: [&str; 5] = [
 ];
 
 /// A broker's token check for task `task_id`: a live `oo` token of an
-/// agent in that task. A token from another task opens nothing here.
+/// agent in that task, answered with that agent's tenant (its member's
+/// worktree id, or the coordinator's). A token from another task opens
+/// nothing here.
 pub(crate) fn broker_token_check(slot: &OoTokenSlot, task_id: &str) -> TokenCheck {
     let slot = Arc::clone(slot);
     let task_id = task_id.to_string();
@@ -90,7 +92,8 @@ pub(crate) fn broker_token_check(slot: &OoTokenSlot, task_id: &str) -> TokenChec
         };
         resolver
             .and_then(|resolve| resolve(token))
-            .is_some_and(|who| who.task_id == task_id)
+            .filter(|who| who.task_id == task_id)
+            .map(|who| who.worktree_id)
     })
 }
 
@@ -457,7 +460,7 @@ mod tests {
         let mut s = std::net::TcpStream::connect(addr).unwrap();
         write!(
             s,
-            "GET /.well-known/agent-card.json HTTP/1.1\r\nAuthorization: Bearer {token}\r\n\r\n"
+            "GET /.well-known/agent-card.json HTTP/1.1\r\nHost: {addr}\r\nAuthorization: Bearer {token}\r\n\r\n"
         )
         .unwrap();
         let mut line = String::new();
@@ -541,7 +544,7 @@ mod tests {
         let slot = OoTokenSlot::default();
         let check = broker_token_check(&slot, "task-a");
         // Before the hub is up: nobody.
-        assert!(!check("tok-a"));
+        assert_eq!(check("tok-a"), None);
         let identity = |task: &str| ::oo_hub::Identity {
             task_id: task.into(),
             worktree_id: "jam/auth".into(),
@@ -554,10 +557,11 @@ mod tests {
             _ => None,
         });
         *slot.write().unwrap() = Some(resolver);
-        // The same check sees the hub once it is set.
-        assert!(check("tok-a"));
-        assert!(!check("tok-b"), "another task's token");
-        assert!(!check("oo-old"));
-        assert!(!check(""));
+        // The same check sees the hub once it is set, and names the
+        // holder's tenant: the broker binds task results to it.
+        assert_eq!(check("tok-a").as_deref(), Some("jam/auth"));
+        assert_eq!(check("tok-b"), None, "another task's token");
+        assert_eq!(check("oo-old"), None);
+        assert_eq!(check(""), None);
     }
 }

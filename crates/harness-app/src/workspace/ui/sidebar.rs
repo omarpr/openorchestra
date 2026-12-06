@@ -1573,7 +1573,16 @@ impl HarnessWorkspace {
                     }
                 }),
                 |d, task_id| {
-                    d.child(self.menu_item(
+                    let grant = self.oo_hub().filter(|h| h.always_allowed(&task_id)).map(|h| h.hub());
+                    let scope = task_id.clone();
+                    d.when_some(grant, |d, hub| d.child(self.menu_item(hx, "Stop always allowing", false,
+                        cx.listener(move |ws, _, _, cx| {
+                            cx.stop_propagation();
+                            hub.stop_always_allowing(&scope);
+                            ws.menu = None;
+                            cx.notify();
+                        }))))
+                    .child(self.menu_item(
                         hx,
                         "Agent activity",
                         false,

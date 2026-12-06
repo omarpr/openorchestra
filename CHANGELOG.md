@@ -27,6 +27,7 @@ Unreleased is empty.
 - The website, README and contributing guide now say when your code can leave your Mac: only through a project script you approved. Task environments, which are on the way, will add ready-made scripts that follow the same rule.
 - A factory plan that would split an idea into several pull requests now says so on its card, with the plan's reason, and offers **Build as one PR** beside **Split into N PRs**. The sidebar row and the task bar show Review for a plan instead of approving it from there. A plan of one item is built as one pull request, never split. Split ideas read "split into N PRs, one at a time" and their waiting items read "waits for K".
 - A message, reply or notice for an agent that is showing a permission prompt now waits until you answer the prompt, then arrives in order. Lines are typed only while the agent itself is running in its tab and always reach that exact tab. A helper whose agent exited before its first prompt gets nothing typed, and its request says "The helper exited before it got the request."
+- A helper request's card now shows the helper's name and agent kind, and **Always allow this kind for this task** covers only that agent kind in that task. A task or worktree with a standing allow has **Stop always allowing** in its menu. A task created later under the same name starts without one. Allows saved by an older build are dropped, so the next helper request in that task asks again.
 
 ### Fixed
 
@@ -39,6 +40,8 @@ Unreleased is empty.
 - A factory stage whose agent hit a usage limit that resets more than 30 minutes away, or shows no reset, waited for hours or days. It now starts over on another installed agent, such as Claude Code instead of Codex, and says so. A short limit is still waited out, and if no other agent can take over the run waits and then parks as before.
 
 ### Security
+
+- Hardened agent collaboration: one agent can no longer hold all of the `oo` hub's connections, a helper can't take the coordinator's name or a project agent's name, and a task's A2A broker serves local clients only and lets only the agent a message was sent to finish it.
 
 - Agent collaboration credentials now launch through private per-tab files. The hub stores token hashes and keeps existing tabs connected after an upgrade.
 

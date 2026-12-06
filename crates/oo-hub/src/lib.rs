@@ -82,6 +82,8 @@ pub struct TaskMember {
 /// An active task a spawn can target.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct TaskInfo {
+    #[serde(default)]
+    pub created_at: String,
     pub name: String,
     pub slug: String,
     pub task_id: String,
@@ -246,7 +248,7 @@ pub const MAX_CARDS: usize = 2;
 const MAX_KIND: usize = 24;
 const MAX_LABEL: usize = 40;
 /// Labels that would read as someone else in a delivered line.
-const RESERVED_LABELS: [&str; 3] = ["user", "you", "openorchestra"];
+const RESERVED_LABELS: [&str; 4] = ["user", "you", "openorchestra", "coordinator"];
 /// How often a waiting long-poll checks that its client is still there.
 const GONE_POLL: Duration = Duration::from_millis(250);
 const REQUESTS_FILE: &str = "requests.json";
@@ -518,7 +520,8 @@ pub struct Hub {
 #[derive(Debug, Default, Serialize, Deserialize)]
 struct StateFile {
     requests: Vec<Request>,
-    always: Vec<String>,
+    #[serde(default)]
+    grants: Vec<policy::SpawnGrant>,
 }
 
 /// A running hub: its address, and the server thread. Stops on drop.
@@ -797,9 +800,20 @@ impl Hub {
         lock(&self.tokens).resolve(token).cloned()
     }
 
-    /// Whether the user chose "Always allow for this task".
+    /// Whether the user chose "Always allow this kind for this task" for any
+    /// kind in this task (as it is now: a recreated task starts clean).
     pub fn always_allowed(&self, task_id: &str) -> bool {
-        lock(&self.policy).always_allowed(task_id)
+        self.host
+            .tasks()
+            .iter()
+            .find(|t| t.task_id == task_id)
+            .is_some_and(|t| lock(&self.policy).has_grants(t))
+    }
+
+    /// "Stop always allowing": every kind in `task_id` asks again.
+    pub fn stop_always_allowing(&self, task_id: &str) {
+        lock(&self.policy).forget_task(task_id);
+        self.persist();
     }
 
     /// Every request sent into `task_id` that the hub still keeps (open
@@ -850,8 +864,14 @@ impl Hub {
             SpawnAnswer::Deny => "denied",
             SpawnAnswer::AllowOnce => "allowed",
             SpawnAnswer::AlwaysForTask => {
-                if policy::sets_always(answer, &req.from.task_id, &req.task_id) {
-                    lock(&self.policy).allow_always(&req.task_id);
+                if policy::sets_always(answer, &req.from.task_id, &req.task_id)
+                    && !req.task_created_at.is_empty()
+                {
+                    lock(&self.policy).remember(policy::SpawnGrant {
+                        task_id: req.task_id.clone(),
+                        created_at: req.task_created_at.clone(),
+                        kind: req.agent_kind.clone().unwrap_or_default(),
+                    });
                     self.persist();
                     "always_allowed"
                 } else {
@@ -1037,6 +1057,7 @@ impl Hub {
                 from_task_name: task.name.clone(),
                 task_id: who.task_id.clone(),
                 task_name: task.name.clone(),
+                task_created_at: task.created_at.clone(),
                 worktree_id: worktree_id.clone(),
                 repo,
                 tab_id: tab_id.clone(),
@@ -1114,7 +1135,11 @@ impl Hub {
             .find(|a| a.tab_id == who.tab_id)
             .map(|a| a.name.clone())
             .unwrap_or_else(|| req.to_name.clone());
-        self.send(&target_of(&req.from), &reply_line(&sender, &req.id, &text), None);
+        self.send(
+            &target_of(&req.from),
+            &reply_line(&sender, &req.id, &text),
+            None,
+        );
         let detail = json!({
             "id": req.id, "from": sender, "to": req.from_name,
             "text": preview(&text), "outcome": "answered",
@@ -1228,10 +1253,14 @@ impl Hub {
             target_agents
                 .iter()
                 .any(|a| a.name.eq_ignore_ascii_case(label))
-                || target
-                    .members
-                    .iter()
-                    .any(|m| m.repo.eq_ignore_ascii_case(label))
+                || target.members.iter().any(|m| {
+                    m.repo.eq_ignore_ascii_case(label)
+                        || label.rsplit_once('-').is_some_and(|(repo, n)| {
+                            repo.eq_ignore_ascii_case(&m.repo)
+                                && !n.is_empty()
+                                && n.bytes().all(|b| b.is_ascii_digit())
+                        })
+                })
         };
         let task_ids = both(&who.task_id, &target.task_id);
         let decision = policy::decide_spawn(
@@ -1240,7 +1269,11 @@ impl Hub {
             &target.name,
             self.host.live_helpers(&target.task_id),
             self.config.max_helpers,
-            self.always_allowed(&target.task_id),
+            lock(&self.policy).allows(&policy::SpawnGrant {
+                task_id: target.task_id.clone(),
+                created_at: target.created_at.clone(),
+                kind: kind.clone(),
+            }),
         );
         if let SpawnDecision::Refuse(why) = &decision {
             refuse(&task_ids, why);
@@ -1261,7 +1294,7 @@ impl Hub {
                     target.name
                 ))),
                 Some(l) => Ok((2..)
-                    .map(|n| format!("{l}-{n}"))
+                    .map(|n| format!("{l} {n}"))
                     .find(|x| !taken(x))
                     .unwrap_or_default()),
                 None => Ok((1..)
@@ -1290,6 +1323,7 @@ impl Hub {
                         from_task_name: caller_task.name.clone(),
                         task_id: target.task_id.clone(),
                         task_name: target.name.clone(),
+                        task_created_at: target.created_at.clone(),
                         worktree_id: member.worktree_id.clone(),
                         repo: member.repo.clone(),
                         tab_id: None,
@@ -1581,7 +1615,7 @@ impl Hub {
             let reqs = lock(&self.requests);
             StateFile {
                 requests: reqs.values().cloned().collect(),
-                always: lock(&self.policy).tasks(),
+                grants: lock(&self.policy).grants(),
             }
         };
         let res = serde_json::to_vec(&state)
@@ -1825,8 +1859,8 @@ fn load_state(dir: &Path, now_ms: u64) -> (Requests, Policy) {
         requests.insert(r);
     }
     let mut policy = Policy::default();
-    for t in file.always {
-        policy.allow_always(&t);
+    for grant in file.grants {
+        policy.remember(grant);
     }
     (requests, policy)
 }

@@ -116,7 +116,11 @@ mod tests {
         // Nothing a folder name holds escapes the one segment.
         for odd in ["a:b\\c/..", "..", ""] {
             let d = worktree_state_dir(data, odd);
-            assert_eq!(d.parent(), Some(Path::new("/data/worktree-state")), "{odd:?}");
+            assert_eq!(
+                d.parent(),
+                Some(Path::new("/data/worktree-state")),
+                "{odd:?}"
+            );
             let name = d.file_name().unwrap().to_string_lossy().into_owned();
             assert!(
                 !name.contains(':') && !name.contains('/') && !name.contains('\\'),
@@ -141,7 +145,10 @@ mod tests {
         };
         // At the limit: kept whole.
         let at = format!("{}/x", "r".repeat(READABLE_MAX - 3));
-        assert_eq!(readable(&at), format!("{}--x", "r".repeat(READABLE_MAX - 3)));
+        assert_eq!(
+            readable(&at),
+            format!("{}--x", "r".repeat(READABLE_MAX - 3))
+        );
         // Past it: cut to the limit.
         let long = format!("{}/fix", "r".repeat(300));
         assert_eq!(readable(&long), "r".repeat(READABLE_MAX));
@@ -161,7 +168,11 @@ mod tests {
             ("a--b/c", "a/b--c"),
             ("a/b", "a\\b"),
         ] {
-            assert_ne!(worktree_state_dir(data, a), worktree_state_dir(data, b), "{a} vs {b}");
+            assert_ne!(
+                worktree_state_dir(data, a),
+                worktree_state_dir(data, b),
+                "{a} vs {b}"
+            );
         }
     }
 

@@ -65,6 +65,12 @@ impl BrokerServer {
     /// Bind and serve on a background thread. Use port `0` in `config.bind`
     /// to let the OS assign an ephemeral port.
     pub fn start(mut state: BrokerState) -> std::io::Result<BrokerHandle> {
+        if !state.config.bind.ip().is_loopback() {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidInput,
+                "the broker requires a loopback address",
+            ));
+        }
         // The per-task key is gone: endpoints take the agent's own token.
         crate::credentials::remove_legacy_key(&state.config.a2a_dir);
         let listener = TcpListener::bind(state.config.bind)?;
@@ -397,6 +403,7 @@ fn serve_request(stream: &mut TcpStream, state: Arc<BrokerState>) -> std::io::Re
         return Ok(());
     };
     let mut content_length = 0usize;
+    let mut host = None;
     let mut auth = String::new();
     let mut content_type = String::new();
     let mut header_count = 0usize;
@@ -416,6 +423,10 @@ fn serve_request(stream: &mut TcpStream, state: Arc<BrokerState>) -> std::io::Re
         if let Some((name, value)) = line.split_once(':') {
             if name.eq_ignore_ascii_case("content-length") {
                 content_length = value.trim().parse().unwrap_or(0);
+            } else if name.eq_ignore_ascii_case("host") {
+                if host.replace(value.trim().to_string()).is_some() {
+                    return write_response(stream, 400, "text/plain", b"duplicate Host");
+                }
             } else if name.eq_ignore_ascii_case("authorization") {
                 auth = value.trim().to_string();
             } else if name.eq_ignore_ascii_case("content-type") {
@@ -429,13 +440,20 @@ fn serve_request(stream: &mut TcpStream, state: Arc<BrokerState>) -> std::io::Re
         write_response(stream, 400, "text/plain", b"bad request")?;
         return Ok(());
     }
+    if !host
+        .as_deref()
+        .is_some_and(|h| broker_host_matches(state.config.bind, h))
+    {
+        return write_response(stream, 403, "text/plain", b"local clients only");
+    }
     let method = parts[0];
     let path = parts[1];
 
     // Only the bare health check is open. This used to match any path
     // *ending* in "/health", which let an unauthenticated request reach
     // routing for paths it had no business reaching.
-    if !authorized(&auth, &state.token_check) && path != "/health" {
+    let caller = authorized(&auth, &state.token_check);
+    if caller.is_none() && path != "/health" {
         // Agent card discovery requires auth too (an agent's `oo` token).
         write_response(stream, 401, "text/plain", b"unauthorized")?;
         return Ok(());
@@ -528,10 +546,10 @@ fn serve_request(stream: &mut TcpStream, state: Arc<BrokerState>) -> std::io::Re
             || req.method == "message/stream"
             || req.method == "SendStreamingMessage"
         {
-            return handle_stream(stream, &state, &req, tenant.as_deref());
+            return handle_stream(stream, &state, &req, tenant.as_deref(), caller.as_deref());
         }
 
-        let resp = dispatch_rpc(&state, &req, tenant.as_deref());
+        let resp = dispatch_rpc(&state, &req, tenant.as_deref(), caller.as_deref());
         let b = serde_json::to_vec(&resp).unwrap_or_default();
         write_response(stream, 200, "application/json", &b)?;
         return Ok(());
@@ -555,7 +573,8 @@ fn serve_request(stream: &mut TcpStream, state: Arc<BrokerState>) -> std::io::Re
                     "parts": [{ "text": text }]
                 }
             });
-            let resp = match handle_send_message(&state, &params, Some(&tenant)) {
+            let resp = match handle_send_message(&state, &params, Some(&tenant), caller.as_deref())
+            {
                 Ok(v) => JsonRpcResponse::ok(None, v),
                 Err(e) => JsonRpcResponse::err(None, -32000, e),
             };
@@ -613,6 +632,19 @@ fn serve_request(stream: &mut TcpStream, state: Arc<BrokerState>) -> std::io::Re
         if parsed.a2a_task_id.is_empty() {
             write_response(stream, 400, "text/plain", b"a2a_task_id required")?;
             return Ok(());
+        }
+        // Only the agent the task was sent to finishes it.
+        let owner = state
+            .tasks
+            .lock()
+            .ok()
+            .and_then(|t| t.get(&parsed.a2a_task_id).map(|t| t.tenant.clone()));
+        match owner {
+            None => return write_response(stream, 404, "text/plain", b"unknown task"),
+            Some(owner) if caller.as_deref() != Some(owner.as_str()) => {
+                return write_response(stream, 403, "text/plain", b"not your task");
+            }
+            Some(_) => {}
         }
         let ev = if parsed.rejected {
             BridgeEvent::Rejected {
@@ -675,15 +707,24 @@ fn percent_decode(s: &str) -> String {
     String::from_utf8_lossy(&out).into_owned()
 }
 
-/// Whether the request's bearer token passes `check`. An empty token never
-/// does: the port is reachable by every process (and every user) on the
-/// machine. The check (the `oo` hub's) compares in constant time.
-fn authorized(auth_header: &str, check: &crate::TokenCheck) -> bool {
+fn broker_host_matches(bind: SocketAddr, host: &str) -> bool {
+    host.parse::<SocketAddr>() == Ok(bind)
+        || host.eq_ignore_ascii_case(&format!("localhost:{}", bind.port()))
+}
+
+/// The tenant whose bearer token this is, if it passes `check`. An empty
+/// token never does: the port is reachable by every process (and every
+/// user) on the machine. The check (the `oo` hub's) compares in constant
+/// time.
+fn authorized(auth_header: &str, check: &crate::TokenCheck) -> Option<String> {
     let token = auth_header
         .strip_prefix("Bearer ")
         .or_else(|| auth_header.strip_prefix("bearer "))
         .unwrap_or(auth_header.trim());
-    !token.is_empty() && check(token)
+    if token.is_empty() {
+        return None;
+    }
+    check(token)
 }
 
 /// Extract tenant from `/t/<tenant>/.well-known/agent-card.json` (or `agent.json`).
@@ -712,18 +753,21 @@ fn dispatch_rpc(
     state: &BrokerState,
     req: &JsonRpcRequest,
     tenant: Option<&str>,
+    caller: Option<&str>,
 ) -> JsonRpcResponse {
     let id = req.id.clone();
     match req.method.as_str() {
-        "message/send" | "SendMessage" => match handle_send_message(state, &req.params, tenant) {
-            Ok(v) => JsonRpcResponse::ok(id, v),
-            Err(e) => JsonRpcResponse::err(id, -32000, e),
-        },
+        "message/send" | "SendMessage" => {
+            match handle_send_message(state, &req.params, tenant, caller) {
+                Ok(v) => JsonRpcResponse::ok(id, v),
+                Err(e) => JsonRpcResponse::err(id, -32000, e),
+            }
+        }
         "tasks/get" | "GetTask" => match handle_get_task(state, &req.params) {
             Ok(v) => JsonRpcResponse::ok(id, v),
             Err(e) => JsonRpcResponse::err(id, -32000, e),
         },
-        "tasks/cancel" | "CancelTask" => match handle_cancel(state, &req.params) {
+        "tasks/cancel" | "CancelTask" => match handle_cancel(state, &req.params, caller) {
             Ok(v) => JsonRpcResponse::ok(id, v),
             Err(e) => JsonRpcResponse::err(id, -32000, e),
         },
@@ -751,6 +795,7 @@ fn handle_send_message(
     state: &BrokerState,
     params: &serde_json::Value,
     tenant: Option<&str>,
+    caller: Option<&str>,
 ) -> Result<serde_json::Value, String> {
     let params: SendMessageParams =
         serde_json::from_value(params.clone()).map_err(|e| e.to_string())?;
@@ -803,10 +848,19 @@ fn handle_send_message(
         },
         history,
         artifacts: Vec::new(),
+        sender: caller.map(str::to_string),
     };
 
     {
         let mut tasks = state.tasks.lock().map_err(|e| e.to_string())?;
+        // A message naming an existing task continues it: only its sender
+        // may, and only to the same agent.
+        let refused = tasks.get(&a2a_task_id).is_some_and(|old| {
+            old.tenant != target || old.sender.is_none() || old.sender.as_deref() != caller
+        });
+        if refused {
+            return Err(format!("task {a2a_task_id} is not yours to continue"));
+        }
         tasks.insert(task.clone());
         let _ = tasks.set_state(&a2a_task_id, TaskState::Working, None, ts.clone());
     }
@@ -867,6 +921,7 @@ fn handle_get_task(
 fn handle_cancel(
     state: &BrokerState,
     params: &serde_json::Value,
+    caller: Option<&str>,
 ) -> Result<serde_json::Value, String> {
     let id = params
         .get("id")
@@ -875,6 +930,13 @@ fn handle_cancel(
         .ok_or_else(|| "id required".to_string())?;
     let ts = now_rfc3339();
     let mut tasks = state.tasks.lock().map_err(|e| e.to_string())?;
+    // Its sender or the agent it was sent to may cancel it.
+    let refused = tasks
+        .get(id)
+        .is_some_and(|t| caller.is_none_or(|c| c != t.tenant && Some(c) != t.sender.as_deref()));
+    if refused {
+        return Err(format!("task {id} is not yours to cancel"));
+    }
     let task = tasks
         .cancel(id, ts)
         .ok_or_else(|| format!("task {id} not found"))?
@@ -888,11 +950,12 @@ fn handle_stream(
     stream: &mut TcpStream,
     state: &BrokerState,
     req: &JsonRpcRequest,
-    _tenant: Option<&str>,
+    tenant: Option<&str>,
+    caller: Option<&str>,
 ) -> std::io::Result<()> {
     // For message/stream: create task then stream status updates.
     let task_val = if req.method.contains("message") || req.method.contains("Message") {
-        match handle_send_message(state, &req.params, _tenant) {
+        match handle_send_message(state, &req.params, tenant, caller) {
             Ok(v) => v,
             Err(e) => {
                 let resp = JsonRpcResponse::err(req.id.clone(), -32000, e);
@@ -1049,11 +1112,20 @@ mod tests {
         };
         BrokerState::new_with_notify(config, bridge, on_change)
             .unwrap()
-            .with_token_check(Arc::new(|t: &str| t == TEST_TOKEN))
+            .with_token_check(Arc::new(|t: &str| {
+                if t == TEST_TOKEN {
+                    Some(crate::COORDINATOR_TENANT.to_string())
+                } else {
+                    t.strip_prefix("test-key@").map(str::to_string)
+                }
+            }))
     }
 
-    /// The one token [`test_state`]'s broker takes.
+    /// The coordinator's token in [`test_state`]'s broker.
     pub(super) const TEST_TOKEN: &str = "test-key";
+    /// A member's token there: `test-key@<tenant>`.
+    pub(super) const API_TOKEN: &str = "test-key@api/auth";
+    pub(super) const JAM_TOKEN: &str = "test-key@jam/auth";
 
     #[test]
     fn send_message_enqueues_and_completes() {
@@ -1358,6 +1430,11 @@ mod tests {
     /// Send a raw request head and return the status line.
     pub(super) fn status_of(addr: SocketAddr, head: &str) -> String {
         let mut stream = TcpStream::connect(addr).unwrap();
+        let head = head.replacen(
+            " HTTP/1.1\r\n",
+            &format!(" HTTP/1.1\r\nHost: {addr}\r\n"),
+            1,
+        );
         stream.write_all(head.as_bytes()).unwrap();
         let mut status = String::new();
         BufReader::new(stream).read_line(&mut status).unwrap();
@@ -1400,7 +1477,11 @@ mod tests {
         let handle = BrokerServer::start(test_state(dir.path())).unwrap();
         let mut s = TcpStream::connect(handle.addr).unwrap();
         // One write: the padding must be there before the broker closes.
-        let mut bytes = b"GET /health HTTP/1.1\r\nContent-Length: 0\r\n\r\n".to_vec();
+        let mut bytes = format!(
+            "GET /health HTTP/1.1\r\nHost: {}\r\nContent-Length: 0\r\n\r\n",
+            handle.addr
+        )
+        .into_bytes();
         bytes.extend_from_slice(&[b'x'; 64 * 1024]);
         s.write_all(&bytes).unwrap();
         std::thread::sleep(Duration::from_millis(300));
@@ -1440,6 +1521,20 @@ mod tests {
     }
 
     #[test]
+    fn broker_requires_a_loopback_bind_and_matching_host() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut state = test_state(dir.path());
+        state.config.bind = "192.0.2.1:0".parse().unwrap();
+        assert_eq!(
+            BrokerServer::start(state).err().unwrap().kind(),
+            std::io::ErrorKind::InvalidInput
+        );
+        let addr = "127.0.0.1:8080".parse().unwrap();
+        assert!(broker_host_matches(addr, "localhost:8080"));
+        assert!(!broker_host_matches(addr, "other.example:8080"));
+    }
+
+    #[test]
     fn drop_stops_threads_and_frees_port() {
         let dir = tempfile::tempdir().unwrap();
         let handle = BrokerServer::start(test_state(dir.path())).unwrap();
@@ -1453,7 +1548,7 @@ mod tests {
 
 #[cfg(test)]
 mod coordinator_push_tests {
-    use super::tests::test_state;
+    use super::tests::{test_state, API_TOKEN, JAM_TOKEN, TEST_TOKEN};
     use super::*;
 
     fn start() -> (
@@ -1470,17 +1565,31 @@ mod coordinator_push_tests {
     }
 
     fn form(handle: &BrokerHandle, path: &str, body: &str) -> serde_json::Value {
+        form_as(handle, TEST_TOKEN, path, body)
+    }
+
+    fn form_as(handle: &BrokerHandle, token: &str, path: &str, body: &str) -> serde_json::Value {
+        let out = raw_form(handle, token, path, body);
+        let json = out.split("\r\n\r\n").nth(1).unwrap_or("").to_string();
+        serde_json::from_str(&json).unwrap_or(serde_json::Value::Null)
+    }
+
+    fn raw_form(handle: &BrokerHandle, token: &str, path: &str, body: &str) -> String {
         let mut s = TcpStream::connect(handle.addr).unwrap();
         write!(
             s,
-            "POST {path} HTTP/1.1\r\nAuthorization: Bearer test-key\r\nContent-Type: application/x-www-form-urlencoded\r\nContent-Length: {}\r\n\r\n{body}",
-            body.len()
+            "POST {path} HTTP/1.1\r\nHost: {}\r\nAuthorization: Bearer {token}\r\nContent-Type: application/x-www-form-urlencoded\r\nContent-Length: {}\r\n\r\n{body}",
+            handle.addr, body.len()
         )
         .unwrap();
         let mut out = String::new();
         s.read_to_string(&mut out).unwrap();
-        let json = out.split("\r\n\r\n").nth(1).unwrap_or("").to_string();
-        serde_json::from_str(&json).unwrap_or(serde_json::Value::Null)
+        out
+    }
+
+    /// Complete, fail or reject as the delegated specialist (api/auth).
+    fn finish(handle: &BrokerHandle, body: &str) -> serde_json::Value {
+        form_as(handle, API_TOKEN, "/v1/complete", body)
     }
 
     /// Send to api/auth; returns the delegated task id and drops the
@@ -1504,11 +1613,7 @@ mod coordinator_push_tests {
     fn completion_pushes_one_reply_to_coordinator() {
         let (dir, handle, rx) = start();
         let (id, _) = delegate(&handle, &rx);
-        form(
-            &handle,
-            "/v1/complete",
-            &format!("a2a_task_id={id}&summary=shipped"),
-        );
+        finish(&handle, &format!("a2a_task_id={id}&summary=shipped"));
         let d = coordinator_reply(&rx);
         assert_eq!(d.tenant, "@coordinator");
         assert!(d.message.reply);
@@ -1526,11 +1631,7 @@ mod coordinator_push_tests {
     fn failure_pushes_failed_reply() {
         let (_dir, handle, rx) = start();
         let (id, _) = delegate(&handle, &rx);
-        form(
-            &handle,
-            "/v1/complete",
-            &format!("a2a_task_id={id}&failed=1&error=boom"),
-        );
+        finish(&handle, &format!("a2a_task_id={id}&failed=1&error=boom"));
         assert_eq!(coordinator_reply(&rx).message.text, "failed by api: boom");
         handle.shutdown();
     }
@@ -1539,9 +1640,8 @@ mod coordinator_push_tests {
     fn rejection_pushes_rejected_reply() {
         let (_dir, handle, rx) = start();
         let (id, _) = delegate(&handle, &rx);
-        form(
+        finish(
             &handle,
-            "/v1/complete",
             &format!("a2a_task_id={id}&rejected=1&reason=not+my+repo"),
         );
         assert_eq!(
@@ -1568,9 +1668,9 @@ mod coordinator_push_tests {
         let (_dir, handle, rx) = start();
         let (id, _) = delegate(&handle, &rx);
         let body = format!("a2a_task_id={id}&summary=shipped");
-        form(&handle, "/v1/complete", &body);
+        finish(&handle, &body);
         coordinator_reply(&rx);
-        form(&handle, "/v1/complete", &body);
+        finish(&handle, &body);
         thread::sleep(Duration::from_millis(700));
         assert!(rx.try_recv().is_err(), "second complete must not push");
         handle.shutdown();
@@ -1580,8 +1680,8 @@ mod coordinator_push_tests {
         let mut s = TcpStream::connect(handle.addr).unwrap();
         write!(
             s,
-            "POST {path} HTTP/1.1\r\nAuthorization: Bearer test-key\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{body}",
-            body.len()
+            "POST {path} HTTP/1.1\r\nHost: {}\r\nAuthorization: Bearer {API_TOKEN}\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{body}",
+            handle.addr, body.len()
         )
         .unwrap();
         let mut out = String::new();
@@ -1605,18 +1705,10 @@ mod coordinator_push_tests {
     fn terminal_state_is_final() {
         let (_dir, handle, rx) = start();
         let (id, _) = delegate(&handle, &rx);
-        form(
-            &handle,
-            "/v1/complete",
-            &format!("a2a_task_id={id}&summary=shipped"),
-        );
+        finish(&handle, &format!("a2a_task_id={id}&summary=shipped"));
         coordinator_reply(&rx);
         assert_eq!(state_of(&handle, &id), TaskState::Completed);
-        form(
-            &handle,
-            "/v1/complete",
-            &format!("a2a_task_id={id}&rejected=1&reason=late"),
-        );
+        finish(&handle, &format!("a2a_task_id={id}&rejected=1&reason=late"));
         thread::sleep(Duration::from_millis(700));
         assert_eq!(
             state_of(&handle, &id),
@@ -1631,11 +1723,7 @@ mod coordinator_push_tests {
         );
         drop(tasks);
         // A repeated complete must not duplicate the summary artifact either.
-        form(
-            &handle,
-            "/v1/complete",
-            &format!("a2a_task_id={id}&summary=again"),
-        );
+        finish(&handle, &format!("a2a_task_id={id}&summary=again"));
         thread::sleep(Duration::from_millis(700));
         let tasks = handle.state.tasks.lock().unwrap();
         assert_eq!(
@@ -1692,6 +1780,75 @@ mod coordinator_push_tests {
         assert!(!d.message.reply);
         handle.shutdown();
     }
+
+    #[test]
+    fn only_the_agent_a_task_was_sent_to_can_finish_it() {
+        let (_dir, handle, rx) = start();
+        let (id, _) = delegate(&handle, &rx);
+        let body = format!("a2a_task_id={id}&summary=shipped");
+        for token in [TEST_TOKEN, JAM_TOKEN] {
+            let out = raw_form(&handle, token, "/v1/complete", &body);
+            assert!(out.starts_with("HTTP/1.1 403"), "{out}");
+        }
+        thread::sleep(Duration::from_millis(500));
+        assert_eq!(state_of(&handle, &id), TaskState::Working);
+        assert!(rx.try_recv().is_err(), "nothing pushed");
+        let unknown = raw_form(
+            &handle,
+            API_TOKEN,
+            "/v1/complete",
+            "a2a_task_id=nope&summary=x",
+        );
+        assert!(unknown.starts_with("HTTP/1.1 404"), "{unknown}");
+        finish(&handle, &body);
+        assert_eq!(
+            coordinator_reply(&rx).message.text,
+            "completed by api: shipped"
+        );
+        handle.shutdown();
+    }
+
+    fn rpc_as(
+        handle: &BrokerHandle,
+        token: &str,
+        path: &str,
+        body: &serde_json::Value,
+    ) -> serde_json::Value {
+        let body = body.to_string();
+        let mut s = TcpStream::connect(handle.addr).unwrap();
+        write!(
+            s,
+            "POST {path} HTTP/1.1\r\nHost: {}\r\nAuthorization: Bearer {token}\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{body}",
+            handle.addr, body.len()
+        )
+        .unwrap();
+        let mut out = String::new();
+        s.read_to_string(&mut out).unwrap();
+        serde_json::from_str(out.split("\r\n\r\n").nth(1).unwrap_or("")).unwrap_or_default()
+    }
+
+    #[test]
+    fn only_the_sender_or_recipient_can_cancel_or_continue_a_task() {
+        let (_dir, handle, rx) = start();
+        let (id, _) = delegate(&handle, &rx);
+        let cancel = serde_json::json!({
+            "jsonrpc": "2.0", "id": 1, "method": "tasks/cancel", "params": { "id": id }
+        });
+        let continued = serde_json::json!({
+            "jsonrpc": "2.0", "id": 2, "method": "SendMessage",
+            "params": { "message": { "message_id": "m", "task_id": id, "role": "user", "parts": [{ "text": "more" }] } }
+        });
+        let out = rpc_as(&handle, JAM_TOKEN, "/t/api%2Fauth/jsonrpc", &continued);
+        assert!(out["error"].is_object(), "{out}");
+        assert!(rpc_as(&handle, JAM_TOKEN, "/jsonrpc", &cancel)["error"].is_object());
+        assert_eq!(state_of(&handle, &id), TaskState::Working);
+        // The sender may continue it, and cancel it.
+        let out = rpc_as(&handle, TEST_TOKEN, "/t/api%2Fauth/jsonrpc", &continued);
+        assert_eq!(out["result"]["id"], id.as_str(), "{out}");
+        let out = rpc_as(&handle, TEST_TOKEN, "/jsonrpc", &cancel);
+        assert_eq!(out["result"]["status"]["state"], "canceled", "{out}");
+        handle.shutdown();
+    }
 }
 
 #[cfg(test)]
@@ -1733,12 +1890,12 @@ mod hardening_tests {
     fn the_form_helpers_send_check_and_complete() {
         let dir = tempfile::tempdir().unwrap();
         let handle = BrokerServer::start(test_state(dir.path())).unwrap();
-        let form = |path: &str, body: &str| {
+        let form_as = |token: &str, path: &str, body: &str| {
             let mut s = TcpStream::connect(handle.addr).unwrap();
             write!(
                 s,
-                "POST {path} HTTP/1.1\r\nAuthorization: Bearer test-key\r\nContent-Type: application/x-www-form-urlencoded\r\nContent-Length: {}\r\n\r\n{body}",
-                body.len()
+                "POST {path} HTTP/1.1\r\nHost: {}\r\nAuthorization: Bearer {token}\r\nContent-Type: application/x-www-form-urlencoded\r\nContent-Length: {}\r\n\r\n{body}",
+                handle.addr, body.len()
             )
             .unwrap();
             let mut out = String::new();
@@ -1746,6 +1903,7 @@ mod hardening_tests {
             let json = out.split("\r\n\r\n").nth(1).unwrap_or("").to_string();
             serde_json::from_str::<serde_json::Value>(&json).unwrap()
         };
+        let form = |path: &str, body: &str| form_as(super::tests::TEST_TOKEN, path, body);
         let sent = form("/t/api%2Fauth/send", "text=Add+a+%22login%22+endpoint");
         let id = sent["result"]["id"].as_str().unwrap().to_string();
         assert_eq!(
@@ -1753,7 +1911,11 @@ mod hardening_tests {
             "Add a \"login\" endpoint"
         );
 
-        form("/v1/complete", &format!("a2a_task_id={id}&summary=shipped"));
+        form_as(
+            super::tests::API_TOKEN,
+            "/v1/complete",
+            &format!("a2a_task_id={id}&summary=shipped"),
+        );
         thread::sleep(Duration::from_millis(500));
         let got = form("/v1/status", &format!("id={id}"));
         assert_eq!(got["result"]["status"]["state"], "completed");
@@ -1762,19 +1924,26 @@ mod hardening_tests {
 
     #[test]
     fn an_empty_token_authorizes_nobody() {
-        let anything: crate::TokenCheck = Arc::new(|_: &str| true);
-        assert!(!authorized("", &anything));
-        assert!(!authorized("Bearer ", &anything));
-        assert!(!authorized("Bearer anything", &crate::deny_all_tokens()));
+        let anything: crate::TokenCheck = Arc::new(|_: &str| Some("x".into()));
+        assert_eq!(authorized("", &anything), None);
+        assert_eq!(authorized("Bearer ", &anything), None);
+        assert_eq!(
+            authorized("Bearer anything", &crate::deny_all_tokens()),
+            None
+        );
     }
 
     #[test]
     fn the_check_sees_the_bare_token() {
-        let check: crate::TokenCheck = Arc::new(|t: &str| t == "oo-abc");
-        assert!(authorized("Bearer oo-abc", &check));
-        assert!(authorized("bearer oo-abc", &check));
-        assert!(!authorized("Bearer oo-abd", &check));
-        assert!(!authorized("Bearer oo-ab", &check));
+        let check: crate::TokenCheck =
+            Arc::new(|t: &str| (t == "oo-abc").then(|| "api/auth".into()));
+        assert_eq!(
+            authorized("Bearer oo-abc", &check).as_deref(),
+            Some("api/auth")
+        );
+        assert!(authorized("bearer oo-abc", &check).is_some());
+        assert!(authorized("Bearer oo-abd", &check).is_none());
+        assert!(authorized("Bearer oo-ab", &check).is_none());
     }
 }
 
@@ -1803,7 +1972,9 @@ mod token_auth_tests {
             r#"{"api_key":"oo-old-task-key","port":41234}"#,
         )
         .unwrap();
-        let check: crate::TokenCheck = Arc::new(|t: &str| t == "hub-token-for-auth");
+        let check: crate::TokenCheck = Arc::new(|t: &str| {
+            (t == "hub-token-for-auth").then(|| crate::COORDINATOR_TENANT.into())
+        });
         let handle = BrokerServer::start(state.with_token_check(check)).unwrap();
         assert!(card_status(&handle, "oo-old-task-key").contains(" 401 "));
         assert!(card_status(&handle, "").contains(" 401 "));

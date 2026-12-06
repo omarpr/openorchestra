@@ -1,7 +1,7 @@
 //! The approval card for an agent's helper request (`oo spawn`): a chip on
 //! the target task member's sidebar row while requests wait, and under it,
 //! one card per request saying who asks for what where, with **Allow
-//! once**, **Always allow for this task** (a helper in the caller's own
+//! once**, **Always allow this kind for this task** (a helper in the caller's own
 //! task only) and **Deny**.
 
 use super::super::*;
@@ -15,8 +15,8 @@ pub(crate) fn card_title(req: &SpawnRequest) -> String {
 /// `<kind> in <task> · <repo>: "<message>"`.
 pub(crate) fn card_body(req: &SpawnRequest) -> String {
     format!(
-        "{} in {} · {}: \"{}\"",
-        req.kind, req.task_name, req.repo, req.message
+        "{} ({}) in {} · {}: \"{}\"",
+        req.label, req.kind, req.task_name, req.repo, req.message
     )
 }
 
@@ -30,15 +30,15 @@ pub(crate) fn notification_body(req: &SpawnRequest) -> String {
     }
 }
 
-/// The card's buttons, in order. "Always allow for this task" ("…this
+/// The card's buttons, in order. "Always allow this kind for this task" ("…this
 /// worktree" in a project's plain worktree) only when the helper would join
 /// the caller's own task: a spawn into another task always asks.
 pub(crate) fn card_buttons(req: &SpawnRequest) -> Vec<(&'static str, SpawnAnswer)> {
     let mut out = vec![("Allow once", SpawnAnswer::AllowOnce)];
     if req.task_id == req.from.task_id {
         let always = match ::oo_hub::scope_noun(&req.task_id) {
-            "worktree" => "Always allow for this worktree",
-            _ => "Always allow for this task",
+            "worktree" => "Always allow this kind for this worktree",
+            _ => "Always allow this kind for this task",
         };
         out.push((always, SpawnAnswer::AlwaysForTask));
     }
@@ -292,7 +292,7 @@ mod tests {
         let own = req("task-a", "task-a");
         assert_eq!(
             labels(&own),
-            ["Allow once", "Always allow for this task", "Deny"]
+            ["Allow once", "Always allow this kind for this task", "Deny"]
         );
         assert_eq!(
             card_buttons(&own)
@@ -309,18 +309,18 @@ mod tests {
         let plain = req("worktree:app/x", "worktree:app/x");
         assert_eq!(
             labels(&plain),
-            ["Allow once", "Always allow for this worktree", "Deny"]
+            ["Allow once", "Always allow this kind for this worktree", "Deny"]
         );
         // Into another task: always asks, so no "always".
         let other = req("task-a", "task-b");
         assert_eq!(labels(&other), ["Allow once", "Deny"]);
         assert_eq!(card_title(&other), "api wants a helper");
-        assert_eq!(card_body(&other), "codex in Beta · web: \"add a test\"");
+        assert_eq!(card_body(&other), "codex helper (codex) in Beta · web: \"add a test\"");
         // The notification says where the ask came from when it is
         // another task, as the card does.
         assert_eq!(
             notification_body(&other),
-            "codex in Beta · web: \"add a test\" · asked from Alpha"
+            "codex helper (codex) in Beta · web: \"add a test\" · asked from Alpha"
         );
         assert_eq!(notification_body(&own), card_body(&own));
         assert_eq!(chip_label(1), "Helper request");

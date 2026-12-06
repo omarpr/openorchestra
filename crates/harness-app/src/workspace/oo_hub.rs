@@ -1163,6 +1163,7 @@ impl HarnessWorkspace {
                     })
                     .collect();
                 TaskInfo {
+                    created_at: t.created_at.clone(),
                     name: t.name.clone(),
                     slug: t.slug.clone(),
                     task_id: t.id.clone(),
@@ -1174,6 +1175,7 @@ impl HarnessWorkspace {
         infos.extend(self.oo_plain_worktrees().map(|e| {
             let scope = crate::workspace::plain_scope::worktree_scope_id(&e.id);
             TaskInfo {
+                created_at: e.created_at.clone(),
                 name: e.name.clone(),
                 slug: scope.clone(),
                 task_id: scope,
@@ -1883,6 +1885,7 @@ mod tests {
 
     fn alpha() -> TaskInfo {
         TaskInfo {
+            created_at: "1".into(),
             name: "Alpha".into(),
             slug: "alpha".into(),
             task_id: "task-a".into(),
@@ -2560,6 +2563,7 @@ mod tests {
         state: ::oo_hub::RequestState,
     ) -> ::oo_hub::Request {
         ::oo_hub::Request {
+            task_created_at: "1".into(),
             id: id.into(),
             kind: ::oo_hub::RequestKind::Ask,
             from: agent_id(from_task, a2a_broker::COORDINATOR_TENANT, "1"),
@@ -2659,7 +2663,7 @@ mod tests {
             let mut s = std::net::TcpStream::connect(broker.addr).unwrap();
             write!(
                 s,
-                "GET /.well-known/agent-card.json HTTP/1.1\r\nAuthorization: Bearer {token}\r\n\r\n"
+                "GET /.well-known/agent-card.json HTTP/1.1\r\nHost: {}\r\nAuthorization: Bearer {token}\r\n\r\n", broker.addr
             )
             .unwrap();
             let mut line = String::new();
@@ -2672,6 +2676,29 @@ mod tests {
         *slot.write().unwrap() = Some(r.hub.resolver());
         assert!(card(&mine).contains(" 200 "));
         assert!(card(&other).contains(" 401 "), "another task's token");
+        // The broker knows which member holds a token: a task sent to web
+        // is finished by web's agent only.
+        let web = r.hub.mint(agent_id("task-a", "wt-web", "4")).unwrap();
+        let form = |token: &str, path: &str, body: &str| {
+            use std::io::{Read, Write};
+            let mut s = std::net::TcpStream::connect(broker.addr).unwrap();
+            write!(
+                s,
+                "POST {path} HTTP/1.1\r\nHost: {}\r\nAuthorization: Bearer {token}\r\nContent-Type: application/x-www-form-urlencoded\r\nContent-Length: {}\r\n\r\n{body}",
+                broker.addr, body.len()
+            )
+            .unwrap();
+            let mut out = String::new();
+            s.read_to_string(&mut out).unwrap();
+            out
+        };
+        let sent = form(&mine, "/t/wt-web/send", "text=check");
+        let json: serde_json::Value =
+            serde_json::from_str(sent.split("\r\n\r\n").nth(1).unwrap()).unwrap();
+        let id = json["result"]["id"].as_str().unwrap().to_string();
+        let done = format!("a2a_task_id={id}&summary=ok");
+        assert!(form(&mine, "/v1/complete", &done).starts_with("HTTP/1.1 403"));
+        assert!(form(&web, "/v1/complete", &done).starts_with("HTTP/1.1 200"));
         revoke_closed_tab(&r.hub, "3");
         assert!(card(&mine).contains(" 401 "), "a closed tab's token");
         broker.shutdown();

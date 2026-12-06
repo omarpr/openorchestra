@@ -75,7 +75,9 @@ impl Env {
                 .map(PathBuf::from),
             token: match std::env::var_os("HARNESS_OO_TOKEN_FILE").filter(|p| !p.is_empty()) {
                 Some(path) => std::fs::read_to_string(path).ok().filter(|t| !t.is_empty()),
-                None => std::env::var("HARNESS_OO_TOKEN").ok().filter(|v| !v.is_empty()),
+                None => std::env::var("HARNESS_OO_TOKEN")
+                    .ok()
+                    .filter(|v| !v.is_empty()),
             },
         }
     }
@@ -922,7 +924,8 @@ How it works:
     into your terminal when it comes, and oo wait <id> also returns it. Keep
     working meanwhile.
   - spawn always needs the user's approval (unless they chose \"Always allow
-    for this task\" for your own task); a spawn into another task always asks.
+    this kind for this task\" for that kind in your own task); a spawn into
+    another task always asks.
   - Requests nobody answers expire after 30 minutes (--timeout).
 
 Options:
@@ -1011,8 +1014,9 @@ Usage: oo spawn [--json] <kind> <message> [--task <task>] [--repo <repo>]
 
 Ask the user to let a helper agent join a task. <kind> is the agent to start
 (claude, codex, ...; one the user has set up). The user sees a card in
-openOrchestra and must approve it: \"Always allow for this task\" only covers
-your own task, and a spawn into another task always asks. Once approved, the
+openOrchestra and must approve it: \"Always allow this kind for this task\"
+only covers that agent kind in your own task, and a spawn into another task
+always asks. Once approved, the
 helper opens as a new tab in the app, in that repo's folder, started with the
 user's usual command for that agent and gets <message> as its request. It
 shares the folder with the agent already working there and can edit files.

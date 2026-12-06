@@ -117,6 +117,7 @@ mod tests {
             },
             history: Vec::new(),
             artifacts: Vec::new(),
+            sender: None,
         }
     }
 

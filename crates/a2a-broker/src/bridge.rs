@@ -226,7 +226,10 @@ mod private_tests {
         bridge.enqueue("app/one", &message()).unwrap();
         FileBridge::write_completion(
             &a2a,
-            &BridgeEvent::Completed { a2a_task_id: "t1".into(), summary: "done".into() },
+            &BridgeEvent::Completed {
+                a2a_task_id: "t1".into(),
+                summary: "done".into(),
+            },
         )
         .unwrap();
         assert_eq!(mode(&a2a), 0o700);
@@ -236,7 +239,6 @@ mod private_tests {
         crate::AuditLog::open(a2a.join("audit.jsonl")).unwrap();
         assert_eq!(mode(&a2a.join("audit.jsonl")), 0o600);
     }
-
 
     #[test]
     fn bridge_writes_never_follow_a_link() {
@@ -263,7 +265,10 @@ mod private_tests {
         assert!(bridge.enqueue("app", &message()).is_err());
         assert!(FileBridge::write_completion(
             &a2a,
-            &BridgeEvent::Failed { a2a_task_id: "t".into(), error: "e".into() },
+            &BridgeEvent::Failed {
+                a2a_task_id: "t".into(),
+                error: "e".into()
+            },
         )
         .is_err());
         assert!(crate::AuditLog::open(a2a.join("audit.jsonl")).is_err());

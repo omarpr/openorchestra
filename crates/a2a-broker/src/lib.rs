@@ -57,14 +57,15 @@ pub struct MemberEndpoint {
     pub is_coordinator: bool,
 }
 
-/// Decides whether a bearer token may use a task's broker. The app passes
-/// the `oo` hub's check (a live agent token of this task); there is no
-/// per-task key any more.
-pub type TokenCheck = Arc<dyn Fn(&str) -> bool + Send + Sync>;
+/// Decides whether a bearer token may use a task's broker, and who holds
+/// it: the caller's tenant (its member's worktree id, or
+/// [`COORDINATOR_TENANT`]). The app passes the `oo` hub's check (a live
+/// agent token of this task); there is no per-task key any more.
+pub type TokenCheck = Arc<dyn Fn(&str) -> Option<String> + Send + Sync>;
 
 /// A check that refuses every token: what a broker has until it is given one.
 pub fn deny_all_tokens() -> TokenCheck {
-    Arc::new(|_: &str| false)
+    Arc::new(|_: &str| None)
 }
 
 /// Shared broker state behind the HTTP server.

@@ -1065,7 +1065,7 @@ and `oo wait <id>` also returns it: keep working meanwhile.\n\
 - `oo reply <id> \"answer\"` answers a request typed into your terminal as \
 `[oo] from <sender> (<task>): … (reply with: oo reply <id> \"<answer>\")`.\n\
 - `oo spawn <kind> \"request\"` asks the user to let a helper agent (claude, codex, …) join (`--task` for another task or worktree). \
-It needs the user's approval (unless they chose \"Always allow for this task\" for your own \
+It needs the user's approval (unless they chose \"Always allow this kind for this task\" for that kind in your own \
 task), then opens as a new tab in the app, shares the folder and its answer comes back to you.\n\
 - `oo wait <id>` waits again for an earlier ask or spawn.\n\
 Put `--` before a message that starts with `-` (`oo ask api -- \"--force is ignored\"`).\n\

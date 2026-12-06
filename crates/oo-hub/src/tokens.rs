@@ -5,9 +5,9 @@
 //! (`0600` in a `0700` folder on Unix). On Windows it sits in the user's
 //! profile, which is private by default.
 
+use sha2::{Digest, Sha256};
 use std::fs;
 use std::io;
-use sha2::{Digest, Sha256};
 use std::path::{Path, PathBuf};
 
 use serde::{Deserialize, Serialize};
@@ -75,17 +75,35 @@ impl TokenStore {
                 #[cfg(unix)]
                 restrict_file(&path);
                 #[derive(Deserialize)]
-                struct OnDisk { tokens: Vec<StoredEntry> }
+                struct OnDisk {
+                    tokens: Vec<StoredEntry>,
+                }
                 #[derive(Deserialize)]
-                struct StoredEntry { token: Option<String>, digest: Option<String>, identity: Identity }
+                struct StoredEntry {
+                    token: Option<String>,
+                    digest: Option<String>,
+                    identity: Identity,
+                }
                 match serde_json::from_str::<OnDisk>(&text) {
-                    Ok(f) => f.tokens.into_iter().filter_map(|e| {
-                        let digest = match e.token {
-                            Some(token) => { migrated = true; token_digest(&token) }
-                            None => e.digest.filter(|d| d.len() == 64 && d.bytes().all(|b| b.is_ascii_hexdigit()))?,
-                        };
-                        Some(Entry { digest, identity: e.identity })
-                    }).collect(),
+                    Ok(f) => f
+                        .tokens
+                        .into_iter()
+                        .filter_map(|e| {
+                            let digest = match e.token {
+                                Some(token) => {
+                                    migrated = true;
+                                    token_digest(&token)
+                                }
+                                None => e.digest.filter(|d| {
+                                    d.len() == 64 && d.bytes().all(|b| b.is_ascii_hexdigit())
+                                })?,
+                            };
+                            Some(Entry {
+                                digest,
+                                identity: e.identity,
+                            })
+                        })
+                        .collect(),
                     Err(e) => {
                         eprintln!("[oo-hub] {}: {e}; starting with no tokens", path.display());
                         Vec::new()
@@ -95,8 +113,13 @@ impl TokenStore {
             Err(e) if e.kind() == io::ErrorKind::NotFound => Vec::new(),
             Err(e) => return Err(e),
         };
-        let store = TokenStore { dir: dir.to_path_buf(), entries };
-        if migrated { store.save()?; }
+        let store = TokenStore {
+            dir: dir.to_path_buf(),
+            entries,
+        };
+        if migrated {
+            store.save()?;
+        }
         Ok(store)
     }
 
@@ -249,8 +272,6 @@ fn restrict_file(path: &Path) {
     let _ = fs::set_permissions(path, fs::Permissions::from_mode(0o600));
 }
 
-
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -282,14 +303,18 @@ mod tests {
     fn old_tokens_are_migrated_on_load_and_new_tokens_only_store_digests() {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join(FILE_NAME);
-        let legacy = serde_json::json!({"tokens":[{"token":"old-example","identity":id("t","old")}]});
+        let legacy =
+            serde_json::json!({"tokens":[{"token":"old-example","identity":id("t","old")}]});
         fs::write(&path, legacy.to_string()).unwrap();
         let mut store = TokenStore::load(dir.path()).unwrap();
-        assert_eq!(store.resolve("old-example"), Some(&id("t","old")));
+        assert_eq!(store.resolve("old-example"), Some(&id("t", "old")));
         assert!(!fs::read_to_string(&path).unwrap().contains("old-example"));
-        let new = store.mint(id("t","new")).unwrap();
+        let new = store.mint(id("t", "new")).unwrap();
         assert!(!fs::read_to_string(path).unwrap().contains(&new));
-        assert_eq!(TokenStore::load(dir.path()).unwrap().resolve(&new), Some(&id("t","new")));
+        assert_eq!(
+            TokenStore::load(dir.path()).unwrap().resolve(&new),
+            Some(&id("t", "new"))
+        );
     }
 
     #[test]
