@@ -173,10 +173,11 @@ pub mod fs {
     #[cfg(unix)]
     pub use std::os::unix::fs::{symlink, DirBuilderExt, OpenOptionsExt, PermissionsExt};
 
-    /// Open `path` (a link is followed) for reading, only if it is a
-    /// regular file. A pipe or a device is refused without waiting on it:
-    /// on Unix the open doesn't block, and the check is made on the handle
-    /// that was opened, not on the path. Callers still read through a cap.
+    /// Open `path` for reading, only if it is a regular file. On Unix a
+    /// link at `path` itself is not followed (links in the folders above it
+    /// are), and a pipe or a device is refused without waiting on it: the
+    /// open doesn't block, and the check is made on the handle that was
+    /// opened, not on the path. Callers still read through a cap.
     pub fn open_regular(path: &std::path::Path) -> std::io::Result<std::fs::File> {
         let mut options = std::fs::OpenOptions::new();
         options.read(true);
@@ -185,7 +186,7 @@ pub mod fs {
             use std::os::unix::fs::OpenOptionsExt;
             // Without it, opening a pipe waits for a writer. A regular
             // file reads the same either way.
-            options.custom_flags(libc::O_NONBLOCK);
+            options.custom_flags(libc::O_NONBLOCK | libc::O_NOFOLLOW);
         }
         let file = options.open(path)?;
         if !file.metadata()?.is_file() {

@@ -183,25 +183,25 @@ impl PrivateDir {
     /// missing one is made with mode 0700. `rel` must be plain names (no
     /// `..`, not absolute).
     pub fn open(base: &Path, rel: &Path) -> io::Result<Self> {
-        let mut names = Vec::new();
-        for c in rel.components() {
-            match c {
-                Component::Normal(name) => names.push(name),
-                Component::CurDir => {}
-                _ => {
-                    return Err(io::Error::new(
-                        io::ErrorKind::InvalidInput,
-                        format!("{} is not a plain relative path", rel.display()),
-                    ))
-                }
-            }
-        }
+        let names = plain_components(rel)?;
         if !base.as_os_str().is_empty() && fs::symlink_metadata(base).is_err() {
             create_private_dirs(base)?;
         }
         let mut dir = Self::open_base(base)?;
         for name in names {
             dir = dir.subdir(name)?;
+        }
+        Ok(dir)
+    }
+
+    /// Open `base` (trusted, followed as given) and each folder of `rel`
+    /// below it as [`Self::open`] does, but make nothing: a missing folder
+    /// is `NotFound`. For reading what an agent may have put there.
+    pub fn open_existing(base: &Path, rel: &Path) -> io::Result<Self> {
+        let names = plain_components(rel)?;
+        let mut dir = Self::open_base(base)?;
+        for name in names {
+            dir = dir.existing_subdir(name)?;
         }
         Ok(dir)
     }
@@ -246,6 +246,35 @@ impl PrivateDir {
     pub fn subdir(&self, name: impl AsRef<OsStr>) -> io::Result<Self> {
         let name = plain_name(name.as_ref())?;
         self.open_subdir(name)
+    }
+
+    /// Open the folder `name` inside this one without making it. A link
+    /// or a file there is an error, not followed; a missing one `NotFound`.
+    pub fn existing_subdir(&self, name: impl AsRef<OsStr>) -> io::Result<Self> {
+        let name = plain_name(name.as_ref())?;
+        self.open_existing_subdir(name)
+    }
+
+    /// Open the file `name` here for reading, only if it is a plain file:
+    /// a link is not followed, a pipe or a device is refused without
+    /// waiting on it, and a file with another name elsewhere (a hard link)
+    /// is refused too. Read through a cap ([`Self::read_capped`]).
+    pub fn open_read(&self, name: impl AsRef<OsStr>) -> io::Result<fs::File> {
+        let name = plain_name(name.as_ref())?;
+        self.open_read_at(name)
+    }
+
+    /// The bytes of the plain file `name` here ([`Self::open_read`]), at
+    /// most `cap` of them: a longer file is an `InvalidData` error.
+    pub fn read_capped(&self, name: impl AsRef<OsStr>, cap: u64) -> io::Result<Vec<u8>> {
+        let path = self.path.join(name.as_ref());
+        read_to_cap(self.open_read(name)?, cap, &path)
+    }
+
+    /// The names of the entries in this folder, read from the open folder
+    /// (unix), never `.` or `..`.
+    pub fn names(&self) -> io::Result<Vec<std::ffi::OsString>> {
+        self.read_names()
     }
 
     /// Make this folder 0700, through the open folder (unix).
@@ -502,6 +531,73 @@ mod unix_impl {
             Ok(fs::File::from(fd))
         }
 
+        pub(super) fn open_existing_subdir(&self, name: &OsStr) -> io::Result<Self> {
+            let path = self.path.join(name);
+            let fd = openat(
+                self.fd.as_raw_fd(),
+                name,
+                libc::O_RDONLY | libc::O_DIRECTORY | libc::O_NOFOLLOW,
+                0,
+            )
+            .map_err(|e| folder_error(&path, e))?;
+            Ok(PrivateDir { path, fd })
+        }
+
+        pub(super) fn open_read_at(&self, name: &OsStr) -> io::Result<fs::File> {
+            let fd = openat(
+                self.fd.as_raw_fd(),
+                name,
+                libc::O_RDONLY | libc::O_NOFOLLOW | libc::O_NONBLOCK,
+                0,
+            )
+            .map_err(|e| match e.raw_os_error() {
+                Some(libc::ELOOP) => not_plain_file(&self.path.join(name)),
+                _ => e,
+            })?;
+            let st = fstat(fd.as_raw_fd())?;
+            if !is_file(&st) || st.st_nlink > 1 {
+                return Err(not_plain_file(&self.path.join(name)));
+            }
+            Ok(fs::File::from(fd))
+        }
+
+        pub(super) fn read_names(&self) -> io::Result<Vec<std::ffi::OsString>> {
+            // A copy of the open folder: closedir closes the fd it is given.
+            // SAFETY: dup of an fd we hold.
+            let fd = check(unsafe { libc::dup(self.fd.as_raw_fd()) })?;
+            // SAFETY: `fd` is a fresh directory fd; on success it is owned by
+            // the stream and closed by closedir below.
+            let stream = unsafe { libc::fdopendir(fd) };
+            if stream.is_null() {
+                let e = io::Error::last_os_error();
+                // SAFETY: fdopendir failed, so `fd` is still ours to close.
+                unsafe { libc::close(fd) };
+                return Err(e);
+            }
+            // The stream may start where an earlier listing of the same open
+            // folder left off.
+            // SAFETY: `stream` is a valid open directory stream.
+            unsafe { libc::rewinddir(stream) };
+            let mut names = Vec::new();
+            loop {
+                // SAFETY: `stream` is valid; the entry is read before the next
+                // call reuses it.
+                let entry = unsafe { libc::readdir(stream) };
+                if entry.is_null() {
+                    break;
+                }
+                // SAFETY: d_name is a NUL-terminated name inside the entry.
+                let name = unsafe { std::ffi::CStr::from_ptr((*entry).d_name.as_ptr()) };
+                let bytes = name.to_bytes();
+                if bytes != b"." && bytes != b".." {
+                    names.push(OsStr::from_bytes(bytes).to_os_string());
+                }
+            }
+            // SAFETY: closes the stream and its fd, once.
+            unsafe { libc::closedir(stream) };
+            Ok(names)
+        }
+
         pub(super) fn rename_at(&self, from: &OsStr, to: &OsStr) -> io::Result<()> {
             let (a, b) = (cstr(from)?, cstr(to)?);
             let fd = self.fd.as_raw_fd();
@@ -578,6 +674,28 @@ mod other_impl {
                 super::restrict_best_effort(&path);
             }
             Ok(file)
+        }
+
+        pub(super) fn open_existing_subdir(&self, name: &OsStr) -> io::Result<Self> {
+            let path = self.path.join(name);
+            if !fs::symlink_metadata(&path)?.is_dir() {
+                return Err(not_plain_folder(&path));
+            }
+            Ok(PrivateDir { path })
+        }
+
+        pub(super) fn open_read_at(&self, name: &OsStr) -> io::Result<fs::File> {
+            let path = self.path.join(name);
+            if !fs::symlink_metadata(&path)?.is_file() {
+                return Err(not_plain_file(&path));
+            }
+            crate::fs::open_regular(&path)
+        }
+
+        pub(super) fn read_names(&self) -> io::Result<Vec<std::ffi::OsString>> {
+            fs::read_dir(&self.path)?
+                .map(|e| e.map(|e| e.file_name()))
+                .collect()
         }
 
         pub(super) fn rename_at(&self, from: &OsStr, to: &OsStr) -> io::Result<()> {
@@ -731,6 +849,51 @@ fn tighten_children(
             let _ = fchmod(fd.as_raw_fd(), mode & 0o700);
         }
     }
+}
+
+/// The plain names of `rel`: no `..`, not absolute.
+fn plain_components(rel: &Path) -> io::Result<Vec<&OsStr>> {
+    let mut names = Vec::new();
+    for c in rel.components() {
+        match c {
+            Component::Normal(name) => names.push(name),
+            Component::CurDir => {}
+            _ => {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidInput,
+                    format!("{} is not a plain relative path", rel.display()),
+                ))
+            }
+        }
+    }
+    Ok(names)
+}
+
+/// The bytes of `path` if it is a regular file ([`crate::fs::open_regular`]:
+/// a link at it is not followed, a pipe is refused without waiting), at
+/// most `cap` of them: a longer file is an `InvalidData` error.
+pub fn read_regular_capped(path: &Path, cap: u64) -> io::Result<Vec<u8>> {
+    read_to_cap(crate::fs::open_regular(path)?, cap, path)
+}
+
+fn read_to_cap(file: fs::File, cap: u64, path: &Path) -> io::Result<Vec<u8>> {
+    use std::io::Read;
+    let mut bytes = Vec::new();
+    file.take(cap.saturating_add(1)).read_to_end(&mut bytes)?;
+    if bytes.len() as u64 > cap {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            format!("{} is larger than {cap} bytes", path.display()),
+        ));
+    }
+    Ok(bytes)
+}
+
+fn not_plain_file(path: &Path) -> io::Error {
+    io::Error::new(
+        io::ErrorKind::InvalidInput,
+        format!("{} is not a plain file", path.display()),
+    )
 }
 
 fn plain_name(name: &OsStr) -> io::Result<&OsStr> {
@@ -1146,6 +1309,74 @@ mod tests {
         create_private_dir(&one).unwrap();
         assert_eq!(mode(&one), 0o700);
         assert!(create_private_dir(&one).is_err(), "only a new folder");
+    }
+
+    #[test]
+    fn opening_an_existing_private_dir_makes_nothing_and_refuses_a_link() {
+        let tmp = tempfile::tempdir().unwrap();
+        let base = tmp.path().join("base");
+        fs::create_dir_all(base.join("task")).unwrap();
+        let err = PrivateDir::open_existing(&base, Path::new("task/attachments")).unwrap_err();
+        assert_eq!(err.kind(), io::ErrorKind::NotFound);
+        assert!(!base.join("task").join("attachments").exists());
+        let elsewhere = tmp.path().join("elsewhere");
+        fs::create_dir(&elsewhere).unwrap();
+        symlink(&elsewhere, base.join("task").join("attachments")).unwrap();
+        let err = PrivateDir::open_existing(&base, Path::new("task/attachments")).unwrap_err();
+        assert!(err.to_string().contains("not a plain folder"), "{err}");
+        let task = PrivateDir::open_existing(&base, Path::new("task")).unwrap();
+        assert!(task.existing_subdir("attachments").is_err());
+        assert!(task.existing_subdir("missing").is_err());
+        assert!(!base.join("task").join("missing").exists());
+    }
+
+    #[test]
+    fn a_capped_read_takes_only_a_plain_file_within_the_cap() {
+        let tmp = tempfile::tempdir().unwrap();
+        let dir = PrivateDir::open(tmp.path(), Path::new("task")).unwrap();
+        let folder = tmp.path().join("task");
+        fs::write(folder.join("brief.md"), "hello").unwrap();
+        assert_eq!(dir.read_capped("brief.md", 5).unwrap(), b"hello");
+        assert_eq!(
+            dir.read_capped("brief.md", 4).unwrap_err().kind(),
+            io::ErrorKind::InvalidData
+        );
+        let outside = tmp.path().join("outside.txt");
+        fs::write(&outside, "secret").unwrap();
+        symlink(&outside, folder.join("linked.md")).unwrap();
+        assert!(dir.read_capped("linked.md", 100).is_err());
+        fs::hard_link(&outside, folder.join("hard.md")).unwrap();
+        assert!(dir.read_capped("hard.md", 100).is_err());
+        let fifo = std::ffi::CString::new(folder.join("pipe.md").to_str().unwrap()).unwrap();
+        // SAFETY: valid C string.
+        assert_eq!(unsafe { libc::mkfifo(fifo.as_ptr(), 0o600) }, 0);
+        assert!(dir.read_capped("pipe.md", 100).is_err(), "a pipe is refused without waiting");
+        assert!(dir.read_capped("../outside.txt", 100).is_err());
+        assert!(dir.read_capped("missing.md", 100).unwrap_err().kind() == io::ErrorKind::NotFound);
+    }
+
+    #[test]
+    fn a_private_dir_lists_its_entries() {
+        let tmp = tempfile::tempdir().unwrap();
+        let dir = PrivateDir::open(tmp.path(), Path::new("attachments")).unwrap();
+        fs::write(tmp.path().join("attachments").join("a.png"), "x").unwrap();
+        fs::create_dir(tmp.path().join("attachments").join("sub")).unwrap();
+        let mut names = dir.names().unwrap();
+        names.sort();
+        assert_eq!(names, vec![std::ffi::OsString::from("a.png"), "sub".into()]);
+    }
+
+    #[test]
+    fn a_capped_read_by_path_refuses_a_link_and_a_pipe() {
+        let tmp = tempfile::tempdir().unwrap();
+        let file = tmp.path().join("run.json");
+        fs::write(&file, "{}").unwrap();
+        assert_eq!(read_regular_capped(&file, 2).unwrap(), b"{}");
+        assert!(read_regular_capped(&file, 1).is_err());
+        let link = tmp.path().join("link.json");
+        symlink(&file, &link).unwrap();
+        assert!(read_regular_capped(&link, 100).is_err());
+        assert!(crate::fs::open_regular(&link).is_err());
     }
 
     #[test]
