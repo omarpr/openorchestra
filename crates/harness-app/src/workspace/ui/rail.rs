@@ -378,7 +378,7 @@ impl HarnessWorkspace {
     pub(crate) fn render_left_rail(&self, hx: &HarnessTheme, cx: &mut Context<Self>) -> AnyElement {
         let (working, task_need_you) = self.task_activity();
         let (project_working, project_need_you) = self.project_activity();
-        let (factory_need_you, _) = self.factory_entry_summary();
+        let factories = self.factory_entry_summary();
         let tone_color = |tone: BadgeTone| if tone == BadgeTone::NeedsYou { hx.amber } else { hx.accent };
         let showing = self.rail_showing();
         let button = |section: RailSection| {
@@ -393,8 +393,8 @@ impl HarnessWorkspace {
                     tasks_badge(project_working, project_need_you).map(|(n, tone)| (n, tone_color(tone))),
                 ),
                 RailSection::Factories => (
-                    rail_tip(section.title(), 0, factory_need_you),
-                    (factory_need_you > 0).then_some((factory_need_you, hx.amber)),
+                    rail_tip(section.title(), factories.running, factories.needs_you),
+                    tasks_badge(factories.running, factories.needs_you).map(|(n, tone)| (n, tone_color(tone))),
                 ),
                 _ => (section.title().to_string(), None),
             };

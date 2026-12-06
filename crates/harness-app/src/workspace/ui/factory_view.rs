@@ -1974,9 +1974,9 @@ impl HarnessWorkspace {
         true
     }
 
-    /// The Factories need-you count and a one-line summary, from the board
-    /// the view shows.
-    pub(crate) fn factory_entry_summary(&self) -> (usize, String) {
+    /// The Factories figures (needs you, running, a one-line summary), from
+    /// the board the view shows.
+    pub(crate) fn factory_entry_summary(&self) -> crate::workspace::factory_board::FactorySummary {
         self.factory_summary
             .borrow_mut()
             .get(&self.factory_board, now_secs(), local_offset_secs())

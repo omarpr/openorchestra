@@ -15,6 +15,7 @@ Unreleased is empty.
 ### Added
 
 - The Projects icon on the left rail shows how many agents in your projects' main checkouts and plain worktrees need you (amber) or else are working. A collapsed project in the Projects panel shows the same count beside its name. Task worktrees count under Tasks only.
+- The Factories icon on the left rail shows how many runs are working when none need you, in the accent color, as Tasks does.
 
 ### Fixed
 

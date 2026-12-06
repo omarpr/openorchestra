@@ -11,7 +11,7 @@ use ::factory::{Blueprint, Layout, Rerun, Run, RunState};
 
 use super::factory::{SkillAsk, ask_reusable, held_for_skill, run_skill_review, skill_ask};
 use super::factory_board::{
-    ArchivedCache, BoardEntry, EntryWorkflow, SnapshotCache, brief_files, factory_summary, load_board,
+    ArchivedCache, BoardEntry, EntryWorkflow, FactorySummary, SnapshotCache, brief_files, factory_summary, load_board,
 };
 
 /// What [`LoadGate::request`] says to do.
@@ -349,7 +349,7 @@ pub(crate) fn graph_layout(
 /// ("done today").
 #[derive(Debug, Default)]
 pub(crate) struct SummaryCache {
-    kept: Option<(SummaryKey, (usize, String))>,
+    kept: Option<(SummaryKey, FactorySummary)>,
 }
 
 /// What a kept summary holds for besides the board: the local day and the
@@ -367,7 +367,7 @@ impl SummaryCache {
         board: &[BoardEntry],
         now_secs: u64,
         offset_secs: i32,
-    ) -> (usize, String) {
+    ) -> FactorySummary {
         let key = (local_day(now_secs, offset_secs), offset_secs);
         match &self.kept {
             Some((k, value)) if *k == key => value.clone(),
@@ -598,17 +598,17 @@ mod tests {
         let mut cache = SummaryCache::default();
         let fresh = |b: &[BoardEntry], now: u64, off: i32| factory_summary(b, now, off);
         assert_eq!(cache.get(&board, noon, 0), fresh(&board, noon, 0));
-        assert_eq!(cache.get(&board, noon, 0).1, "1 done today");
+        assert_eq!(cache.get(&board, noon, 0).line, "1 done today");
         // Kept: a board read but not cleared still gives the kept value.
-        assert_eq!(cache.get(&[], noon + 60, 0).1, "1 done today");
+        assert_eq!(cache.get(&[], noon + 60, 0).line, "1 done today");
         // The next day, "done today" is worked out again.
         assert_eq!(cache.get(&board, noon + DAY, 0), fresh(&board, noon + DAY, 0));
-        assert_eq!(cache.get(&board, noon + DAY, 0).1, "");
+        assert_eq!(cache.get(&board, noon + DAY, 0).line, "");
         // Another UTC offset is another key.
         assert_eq!(cache.get(&board, noon, 3600), fresh(&board, noon, 3600));
         // The board changed.
         cache.clear();
-        assert_eq!(cache.get(&[], noon, 0), (0, String::new()));
+        assert_eq!(cache.get(&[], noon, 0), FactorySummary::default());
     }
 
     #[test]
