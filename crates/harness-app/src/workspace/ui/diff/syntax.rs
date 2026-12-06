@@ -58,6 +58,11 @@ pub(crate) struct RowSyntax {
 }
 
 impl RowSyntax {
+    /// Whether `row` has syntax colours (its line was highlighted).
+    pub(crate) fn covers(&self, row: &DiffRow) -> bool {
+        self.file.runs_for(row).is_some()
+    }
+
     /// `row`'s syntax highlights as styles, at 0.75 opacity on context rows
     /// so they stay dimmer than the changed lines.
     pub(crate) fn styles(&self, row: &DiffRow) -> Vec<(std::ops::Range<usize>, gpui::HighlightStyle)> {
@@ -127,15 +132,17 @@ fn highlight_file(
     base: &str,
     record: &worktrees::DiffFile,
 ) -> Option<FileSyntax> {
-    let new_text = (record.change != Change::Deleted)
-        .then(|| {
-            let abs = worktree.join(&record.path);
-            let len = std::fs::metadata(&abs).ok()?.len();
-            (len as usize <= MAX_HIGHLIGHT_BYTES)
-                .then(|| std::fs::read_to_string(&abs).ok())
-                .flatten()
-        })
-        .flatten();
+    let new_text = if record.change == Change::Deleted {
+        None
+    } else {
+        let abs = worktree.join(&record.path);
+        // A side over the limit leaves the whole file plain, not just that
+        // side: checked before reading, so a huge file is never loaded.
+        if std::fs::metadata(&abs).is_ok_and(|m| m.len() as usize > MAX_HIGHLIGHT_BYTES) {
+            return None;
+        }
+        std::fs::read_to_string(&abs).ok()
+    };
     let old_text = (!record.untracked && record.change != Change::Added)
         .then(|| {
             let old_path = record.renamed_from.as_deref().unwrap_or(&record.path);
@@ -156,10 +163,17 @@ fn highlight_file(
             lines: split_runs(&text, language.highlight_text(text.as_str(), 0..text.len())),
         })
     };
-    Some(FileSyntax {
+    let syntax = FileSyntax {
         old: side(old_text),
         new: side(new_text),
-    })
+    };
+    // A language the registry knows but has no highlights for (no grammar
+    // or no queries) colours nothing: keep today's plain rows for it.
+    let coloured = [&syntax.old, &syntax.new]
+        .into_iter()
+        .flatten()
+        .any(|side| side.lines.iter().any(|(_, runs)| !runs.is_empty()));
+    coloured.then_some(syntax)
 }
 
 impl HarnessWorkspace {

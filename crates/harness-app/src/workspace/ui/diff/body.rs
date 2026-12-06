@@ -624,7 +624,7 @@ impl HarnessWorkspace {
                 div()
                     .flex_none()
                     .pr_2()
-                    .text_color(fg)
+                    .text_color(text_color(hx, r, fg, syntax))
                     .whitespace_nowrap()
                     .child(diff_line_text(hx, r, syntax)),
             )
@@ -811,11 +811,25 @@ impl HarnessWorkspace {
                     .flex_1()
                     .min_w_0()
                     .pr_2()
-                    .text_color(fg)
+                    .text_color(text_color(hx, r, fg, syntax))
                     .whitespace_nowrap()
                     .child(diff_line_text(hx, r, syntax)),
             )
             .into_any_element()
+    }
+}
+
+/// The colour of a row's text where syntax gives it none. A highlighted
+/// added or removed line reads in the editor's text colour, as it would in
+/// the editor, rather than mixing the row's green or red with syntax colours;
+/// the row's tint and +/− marker still say what changed. Context keeps its
+/// dim colour, and an unhighlighted row its row colour.
+fn text_color(hx: &HarnessTheme, r: &DiffRow, row_fg: Rgba, syntax: Option<&RowSyntax>) -> Rgba {
+    let changed = matches!(r.kind, DiffLineKind::Added | DiffLineKind::Removed);
+    if changed && syntax.is_some_and(|s| s.covers(r)) {
+        hx.tx0
+    } else {
+        row_fg
     }
 }
 
