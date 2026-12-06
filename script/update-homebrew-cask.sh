@@ -47,14 +47,16 @@ verify_dmg() {
     command -v "$cmd" >/dev/null 2>&1 || die "$cmd is required"
   done
   [ -f "$dmg" ] || die "no such file: $dmg"
-  codesign --verify --strict "$dmg" 2>/dev/null \
+  codesign --verify --strict -- "$dmg" 2>/dev/null \
     || die "$dmg has no valid code signature"
-  team="$(codesign -dv --verbose=2 "$dmg" 2>&1 | sed -n 's/^TeamIdentifier=//p')"
+  team="$(codesign -dv --verbose=2 -- "$dmg" 2>&1)" \
+    || die "can't read the code signature of $dmg"
+  team="$(printf '%s\n' "$team" | sed -n 's/^TeamIdentifier=//p')"
   [ "$team" = "$OO_TEAM_ID" ] \
     || die "$dmg is signed by team '${team:-none}', not the release team $OO_TEAM_ID"
-  spctl -a -t open --context context:primary-signature "$dmg" 2>/dev/null \
+  spctl -a -t open --context context:primary-signature -- "$dmg" 2>/dev/null \
     || die "Gatekeeper rejects $dmg"
-  xcrun stapler validate -q "$dmg" >/dev/null 2>&1 \
+  xcrun stapler validate -q -- "$dmg" >/dev/null 2>&1 \
     || die "$dmg has no stapled notarization ticket"
 }
 
