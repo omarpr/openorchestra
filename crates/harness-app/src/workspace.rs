@@ -1462,6 +1462,7 @@ mod factory_link;
 mod factory_workflows;
 mod factory_skills;
 mod factory_deliver;
+mod factory_restack;
 mod linear;
 mod github_issues;
 mod workflow_chat;
