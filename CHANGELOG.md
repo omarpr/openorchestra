@@ -12,6 +12,10 @@ Unreleased is empty.
 
 ## Unreleased
 
+### Added
+
+- The Projects icon on the left rail shows how many agents in your projects' main checkouts and plain worktrees need you (amber) or else are working. A collapsed project in the Projects panel shows the same count beside its name. Task worktrees count under Tasks only.
+
 ### Fixed
 
 - The Ports icon on the tools rail shows how many ports the selected task is listening on whichever tool is open or with the tools panel folded. It used to show only while the Ports tab was open. With no recent scan it shows no count rather than an old one.

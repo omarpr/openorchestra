@@ -142,6 +142,15 @@ impl HarnessWorkspace {
         let collapsed = self.prefs.collapsed.contains(&repo.name);
         let repo_name = repo.name.clone();
         let count = repo.worktrees.len();
+        // Collapsed, its rows' agents are out of sight: the same chip a
+        // folded Tasks card shows says how many need you or are working.
+        // Counted on every render, as the rail's Projects badge is.
+        let activity = collapsed
+            .then(|| {
+                let (working, needs_you) = self.project_activity_of(repo);
+                crate::workspace::ui::rail::fold_badge_chip(hx, working, needs_you)
+            })
+            .flatten();
 
         // A small icon button in the repo header, styled like the section `+`
         // controls. Shown only while the header is hovered (or its menu is
@@ -233,7 +242,8 @@ impl HarnessWorkspace {
                                     if count == 1 { "worktree" } else { "worktrees" }
                                 )),
                         )
-                    }),
+                    })
+                    .children(activity),
             )
             // New worktree, then the ⋯ menu (setup scripts, archive, remove).
             //

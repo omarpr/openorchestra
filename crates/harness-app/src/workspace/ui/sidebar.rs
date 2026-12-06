@@ -590,25 +590,7 @@ impl HarnessWorkspace {
                 let (working, needs_you) = crate::workspace::ui::rail::activity_counts(
                     tasks.iter().map(|t| self.task_activity_of(t)),
                 );
-                let tone = crate::workspace::ui::rail::tasks_badge(working, needs_you)?.1;
-                let text = crate::workspace::ui::rail::fold_badge_text(working, needs_you)?;
-                let color = if tone == crate::workspace::ui::rail::BadgeTone::NeedsYou {
-                    hx.amber
-                } else {
-                    hx.accent
-                };
-                Some(
-                    div()
-                        .flex_none()
-                        .px_1()
-                        .rounded_sm()
-                        .border_1()
-                        .border_color(color)
-                        .text_size(px(10.0))
-                        .text_color(color)
-                        .whitespace_nowrap()
-                        .child(text),
-                )
+                crate::workspace::ui::rail::fold_badge_chip(hx, working, needs_you)
             })
             .flatten();
         let fold_key = repo.to_string();
