@@ -439,7 +439,7 @@ async fn pair_takes_json_from_its_own_origin_only() {
 async fn paired_device_names_drop_invisible_format_characters() {
     let h = Harness::start(Harness::unused_tmux());
     let code = auth::issue_code(&h.store(), SystemTime::now()).unwrap();
-    let name = "\u{FEFF}My\u{200B} Ph\u{202E}o\u{2066}n\u{2060}e\u{AD}\u{E0041}";
+    let name = "\u{FEFF}My\u{200B} Ph\u{202E}o\u{2066}n\u{2060}e\u{AD}\u{E0041}\u{2028}\u{2029}";
     let r = pair_request(&h, None, Some("application/json"), &code, name).await;
     assert_eq!(r.status(), 200);
     assert_eq!(h.store().load().devices[0].name, "My Phone");

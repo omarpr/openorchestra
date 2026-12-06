@@ -220,7 +220,9 @@ type Sig = (u64, Option<SystemTime>);
 enum Loaded {
     Unchanged,
     Missing,
-    Unreadable,
+    /// Not read; with the file's signature when it has one, so an
+    /// unchanged file is not read again on every poll.
+    Unreadable(Option<Sig>),
     Entries {
         sig: Sig,
         cwd: Option<PathBuf>,
@@ -232,14 +234,14 @@ fn load(path: &Path, kind: TranscriptKind, last: Option<Sig>, cwd: Option<PathBu
     let meta = match fs::metadata(path) {
         Ok(m) => m,
         Err(e) if e.kind() == io::ErrorKind::NotFound => return Loaded::Missing,
-        Err(_) => return Loaded::Unreadable,
+        Err(_) => return Loaded::Unreadable(None),
     };
     let sig = (meta.len(), meta.modified().ok());
     if last == Some(sig) {
         return Loaded::Unchanged;
     }
     let Ok(text) = read_capped(path, READ_CAP) else {
-        return Loaded::Unreadable;
+        return Loaded::Unreadable(Some(sig));
     };
     let cwd = cwd.or_else(|| find_cwd(&text));
     let entries = conversation::parse_entries(kind, &text, cwd.as_deref());
@@ -278,7 +280,7 @@ impl Inner {
         let (next, sig, new_cwd) = match loaded {
             Loaded::Unchanged => return,
             Loaded::Missing => (Vec::new(), None, None),
-            Loaded::Unreadable => (vec![unreadable_notice()], None, None),
+            Loaded::Unreadable(sig) => (vec![unreadable_notice()], sig, None),
             Loaded::Entries { sig, cwd, entries } => (entries, Some(sig), cwd),
         };
         let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
@@ -618,6 +620,31 @@ mod tests {
             }
             other => panic!("{other:?}"),
         }
+    }
+
+    #[tokio::test]
+    async fn an_unchanged_unreadable_file_is_not_read_again() {
+        let d = TempDir::new().unwrap();
+        let p = d.path().join("t.jsonl.zst");
+        fs::write(&p, b"not zstd at all").unwrap();
+        let tail = Transcripts::new()
+            .get(p.clone(), TranscriptKind::ClaudeCode)
+            .await;
+        tail.inner.refresh().await;
+        let (win, _rx) = tail.subscribe();
+        assert_eq!(win.len(), 1, "{win:?}");
+        let sig = tail.inner.state.lock().unwrap().sig;
+        assert!(sig.is_some(), "the unreadable file's signature is kept");
+        assert!(matches!(
+            load(&p, TranscriptKind::ClaudeCode, sig, None),
+            Loaded::Unchanged
+        ));
+        // A change is read again.
+        fs::write(&p, b"still not zstd, but longer").unwrap();
+        assert!(matches!(
+            load(&p, TranscriptKind::ClaudeCode, sig, None),
+            Loaded::Unreadable(Some(_))
+        ));
     }
 
     #[test]
