@@ -102,6 +102,10 @@ pub(crate) struct FactoryState {
     unheld_read_at: Option<Instant>,
     /// That read has not landed yet.
     unheld_reading: bool,
+    /// When the board was last asked to reload
+    /// ([`HarnessWorkspace::reload_factory_board`]), for the rail's
+    /// background read ([`board_poll_due`]).
+    pub(crate) board_read_at: Option<Instant>,
 }
 
 /// The app jobs in flight on each task's worktree, by task id: counted, as
@@ -290,6 +294,7 @@ impl FactoryState {
             skills_approved: Default::default(),
             unheld_read_at: None,
             unheld_reading: false,
+            board_read_at: None,
         };
         (state, warnings)
     }
@@ -493,6 +498,19 @@ fn item_live(parent: &LiveRun, run: Run, lease: Option<std::fs::File>) -> LiveRu
 /// How often the runs this instance shows but another instance drives are
 /// read again from disk, as often as an open board is.
 const UNHELD_REFRESH: Duration = Duration::from_secs(5);
+
+/// How often the board is read again while no Factory page or tab shows,
+/// so the left rail's Factories counts take in runs another instance
+/// starts or moves on. An open page or tab reads it every
+/// [`super::ui::factory_view::BOARD_REFRESH`] instead.
+const BOARD_POLL: Duration = Duration::from_secs(30);
+
+/// Whether the rail's background board read is due: no Factory page or tab
+/// is refreshing the board (`refreshing`), and the board was last asked to
+/// reload at least [`BOARD_POLL`] ago (`None`: never).
+fn board_poll_due(refreshing: bool, last: Option<Instant>, now: Instant) -> bool {
+    !refreshing && last.is_none_or(|at| now.saturating_duration_since(at) >= BOARD_POLL)
+}
 
 /// Whether a read of the unheld runs may start: none is in flight
 /// (`reading`), and the last one started at least [`UNHELD_REFRESH`] ago.
@@ -6574,6 +6592,11 @@ impl HarnessWorkspace {
     pub(crate) fn factory_tick(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.linear_flush(cx);
         self.factory_sync_awake();
+        // The rail's Factories counts read the board: keep it current with
+        // runs another instance starts, which no run loaded here would show.
+        if board_poll_due(self.factory_refresh_wanted(), self.factory.board_read_at, Instant::now()) {
+            self.reload_factory_board(cx);
+        }
         if self.factory.runs.is_empty() {
             return;
         }
@@ -15197,6 +15220,17 @@ esac"#;
         assert!(!unheld_refresh_due(false, Some(t0), t0 + Duration::from_secs(4)));
         assert!(unheld_refresh_due(false, Some(t0), t0 + UNHELD_REFRESH));
         assert!(!unheld_refresh_due(true, Some(t0), t0 + UNHELD_REFRESH));
+    }
+
+    #[test]
+    fn the_rail_reads_the_board_every_30_s_unless_a_page_or_tab_refreshes_it() {
+        let t0 = Instant::now();
+        assert!(board_poll_due(false, None, t0));
+        assert!(!board_poll_due(false, Some(t0), t0 + Duration::from_secs(29)));
+        assert!(board_poll_due(false, Some(t0), t0 + BOARD_POLL));
+        // An open Factory page or tab already reads it every 5 s.
+        assert!(!board_poll_due(true, Some(t0), t0 + BOARD_POLL));
+        assert!(!board_poll_due(true, None, t0));
         // Every run held here: no read at all.
         let dir = tempfile::tempdir().unwrap();
         let mine = leased(dir.path(), "t1", RunState::Running { stage: "triage".into() });

@@ -21,7 +21,7 @@ Unreleased is empty.
 
 - The Ports icon on the tools rail shows how many ports the selected task is listening on whichever tool is open or with the tools panel folded. It used to show only while the Ports tab was open. With no recent scan it shows no count rather than an old one.
 - The Git icon on the tools rail shows a plain worktree's changed files when that worktree is selected under Projects. It showed none before.
-- The Factories icon on the left rail keeps up with runs another openOrchestra instance drives, such as one that stops to ask you or fails. It used to keep its old count until the Factory page was opened.
+- The Factories icon on the left rail keeps up with runs another openOrchestra instance starts or drives, such as one that stops to ask you or fails. It used to keep its old count until the Factory page was opened. With the Factory page and tabs closed, the board is read again every 30 seconds.
 
 ## 1.11.0 - 2026-12-06
 
