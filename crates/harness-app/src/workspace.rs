@@ -1460,6 +1460,7 @@ mod factory_trust;
 mod factory_screen;
 mod factory_link;
 mod factory_workflows;
+mod factory_skills;
 mod linear;
 mod github_issues;
 mod workflow_chat;
