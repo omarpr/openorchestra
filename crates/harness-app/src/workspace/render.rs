@@ -1,6 +1,7 @@
 //! The root `Render` impl that lays out the window, plus small shared
 //! widgets (agent pill, CI summary, tool chips).
 
+use super::factory_board::RowMarkDone;
 use super::ui::rail::RailSection;
 use crate::conductor::Look;
 use super::*;
@@ -29,6 +30,18 @@ impl Render for HarnessWorkspace {
             && self.tab_context_item(tab_id).is_none()
         {
             self.tab_context_menu = None;
+        }
+        // A Factory row menu whose page closed, or whose run left the board
+        // or no longer offers it (retried elsewhere, the board reloaded).
+        if let Some(m) = &self.factory_row_menu
+            && (self.factory_view.is_none()
+                || self
+                    .factory_board
+                    .iter()
+                    .find(|e| e.run.id == m.run_id)
+                    .is_none_or(|e| self.factory_row_mark_done(e) == RowMarkDone::None))
+        {
+            self.factory_row_menu = None;
         }
 
         // The stats popover gives way to any menu, dialog or screen that
@@ -520,6 +533,32 @@ impl Render for HarnessWorkspace {
                 });
         }
 
+        if let Some(m) = self.factory_row_menu.clone() {
+            root = root
+                .child(
+                    div()
+                        .id("factory-row-menu-backdrop")
+                        .occlude()
+                        .absolute()
+                        .top(px(0.0))
+                        .left(px(0.0))
+                        .size_full()
+                        .on_mouse_down(
+                            MouseButton::Left,
+                            cx.listener(|ws, _, _, cx| {
+                                ws.factory_row_menu = None;
+                                cx.notify();
+                            }),
+                        ),
+                )
+                .child({
+                    const MENU_W: f32 = 160.0;
+                    let max_left = f32::from(window.viewport_size().width) - MENU_W - 8.0;
+                    let x = px(f32::from(m.x).min(max_left).max(8.0));
+                    self.render_factory_row_menu(&hx, &m.run_id, x, m.y, MENU_W, cx)
+                });
+        }
+
         if let Some(at) = self.diff_base_menu {
             root = root
                 .child(
@@ -569,6 +608,9 @@ impl Render for HarnessWorkspace {
         }
         if let Some(dialog) = self.render_ready_confirm(&hx, cx) {
             root = root.child(dialog);
+        }
+        if let Some(confirm) = self.confirm_script_pair.clone() {
+            root = root.child(self.render_script_pair_prompt(&hx, confirm, cx));
         }
         if let Some(dialog) = self.render_merge_dialog(&hx, cx) {
             root = root.child(dialog);

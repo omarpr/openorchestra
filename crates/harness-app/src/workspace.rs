@@ -27,7 +27,7 @@ use agent_runtime::{AgentKind, AgentSignal, AgentState, Bus, StatusFileSource, W
 use forge::{BranchStatus, CheckStatus, ForgeUpdate, GhCli, Poller, PollerConfig};
 use worktrees::{
     Change, CreateTaskMember, CreateTaskRequest, GitWorktrees, HookEnv, HookScriptPhase,
-    HooksConfig, Manager, Registry, SystemRunner, TaskHooks, TaskStore, clear_hooks,
+    HooksConfig, Manager, Registry, ScriptPair, SystemRunner, TaskHooks, TaskStore, clear_hooks,
     create_task, ensure_hook_script, local_hooks_base, task_name_slug,
     visible_setup_shell_line, write_task_agent_context, write_task_brief,
     write_visible_setup_runner,
@@ -633,6 +633,15 @@ pub(crate) struct CardMenu {
     y: Pixels,
 }
 
+/// The right-click menu on a failed run's row in the Factory page list
+/// (`ui/factory_list.rs`): the run and where it opened.
+#[derive(Clone)]
+pub(crate) struct FactoryRowMenu {
+    run_id: String,
+    x: Pixels,
+    y: Pixels,
+}
+
 /// The task member (or plain worktree: `task_id` is its scope) a row
 /// menu's **Merge pull request** would merge.
 #[derive(Clone, Debug, PartialEq)]
@@ -1084,6 +1093,8 @@ pub struct HarnessWorkspace {
     tab_menu: Option<Pixels>,
     /// Right-click menu on a Shell/Agent tab: the tab id and where it opened.
     tab_context_menu: Option<(u64, Pixels)>,
+    /// Right-click menu on a failed run's row in the Factory page list.
+    factory_row_menu: Option<FactoryRowMenu>,
     /// Open diff-base menu, anchored under its button in the diff header.
     diff_base_menu: Option<gpui::Point<Pixels>>,
     /// The window is minimized or the app hidden: no browser tab keeps its
@@ -1341,6 +1352,12 @@ pub struct HarnessWorkspace {
     ready_menu_press: Option<gpui::Point<Pixels>>,
     /// A ready-made pair waiting on its "Replace…?" confirm.
     ready_confirm: Option<actions::hooks_edit::ReadyConfirm>,
+    /// A ready-made start and stop pair about to replace the user's own
+    /// scripts, waiting on its confirm dialog.
+    confirm_script_pair: Option<ScriptPairConfirm>,
+    /// A ready-made pair's files are being checked or written, off the UI
+    /// thread: another choice waits until they are.
+    script_pair_busy: bool,
     /// Software factory runs and their blueprint (`factory.rs`).
     factory: factory::FactoryState,
     /// The Linear sign-in and New Task's ticket picker.
@@ -1400,6 +1417,15 @@ pub(crate) enum Removal {
     /// A project's setup and teardown scripts (hooks editor's **Clear**),
     /// by project name.
     HookScripts(String),
+}
+
+/// The hooks editor's **Use sbx scripts** over scripts the user edited.
+#[derive(Debug, Clone)]
+pub(crate) struct ScriptPairConfirm {
+    pub(crate) repo: String,
+    pub(crate) pair: &'static ScriptPair,
+    /// A start or stop phase lists other scripts, which stop running.
+    pub(crate) drops_listed: bool,
 }
 
 /// How many samples the sidebar sparkline retains (≈2 min at the 2 s cadence).

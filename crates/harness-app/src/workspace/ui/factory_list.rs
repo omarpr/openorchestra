@@ -9,7 +9,7 @@ use super::super::*;
 use super::factory_view::{FactoryView, RETRY_TIP, RunPane, RunPaneKey, fv_button, now_secs, start_run_blocked};
 use crate::workspace::factory::triage_answer;
 use crate::workspace::factory_board::{
-    BoardEntry, CurrentTone, Group, ListRow, RowAction, StageMark, chip_marks, display_stamp,
+    BoardEntry, CurrentTone, Group, ListRow, RowAction, RowMarkDone, StageMark, chip_marks, display_stamp,
     elapsed_text, group_header, group_of, grouped, idea_line, item_line, local_offset_secs, why_several,
     idea_items, morning_summary, pr_number, pr_url, progress_label, queue_places, queued_text, risk_high_range,
     workflow_display_name,
@@ -636,6 +636,9 @@ impl HarnessWorkspace {
             .on_click(cx.listener(move |ws, _, window, cx| {
                 ws.choose_factory_run(&RunPaneKey::Page, &choose_id, window, cx)
             }))
+            .when_some(self.factory_row_menu_opener(e, cx), |d, open| {
+                d.on_mouse_down(MouseButton::Right, open)
+            })
             .child(
                 div()
                     .flex()
@@ -693,7 +696,8 @@ impl HarnessWorkspace {
                             .child(div().flex_none().child("·")),
                     )
                     // An archived task's run is history: it says so after
-                    // its repo, and offers no action.
+                    // its repo, and offers no action but, when it failed,
+                    // Mark as done from its row's menu.
                     .children(e.archived.then(|| {
                         div()
                             .flex()
@@ -719,6 +723,92 @@ impl HarnessWorkspace {
                     .child(note)
             }))
             .into_any_element()
+    }
+
+    /// The right-click handler that opens the row menu on run `e`'s row,
+    /// when its row offers one ([`Self::factory_row_mark_done`]): only on a
+    /// failed run. It does not choose the row.
+    fn factory_row_menu_opener(
+        &self,
+        e: &BoardEntry,
+        cx: &mut Context<Self>,
+    ) -> Option<impl Fn(&MouseDownEvent, &mut Window, &mut App) + 'static> {
+        if self.factory_row_mark_done(e) == RowMarkDone::None {
+            return None;
+        }
+        let run_id = e.run.id.clone();
+        Some(cx.listener(move |ws, ev: &MouseDownEvent, _, cx| {
+            cx.stop_propagation();
+            ws.factory_row_menu = Some(FactoryRowMenu {
+                run_id: run_id.clone(),
+                x: ev.position.x,
+                y: ev.position.y,
+            });
+            cx.notify();
+        }))
+    }
+
+    /// The row menu on failed run `run_id`'s row, at `x`, `y`, `width` wide:
+    /// its one item, **Mark as done**, acts at once; refused, it is dimmed
+    /// with the reason as its tooltip.
+    pub(crate) fn render_factory_row_menu(
+        &self,
+        hx: &HarnessTheme,
+        run_id: &str,
+        x: Pixels,
+        y: Pixels,
+        width: f32,
+        cx: &mut Context<Self>,
+    ) -> impl IntoElement {
+        let offer = self
+            .factory_board
+            .iter()
+            .find(|e| e.run.id == run_id)
+            .map_or(RowMarkDone::None, |e| self.factory_row_mark_done(e));
+        let item = div()
+            .id("factory-row-menu-mark-done")
+            .px_2()
+            .py_1()
+            .rounded_md()
+            .text_sm()
+            .whitespace_nowrap()
+            .text_color(hx.tx1)
+            .child("Mark as done");
+        let item = match offer {
+            RowMarkDone::Refused(why) => item.opacity(0.5).tooltip(tip(why)),
+            _ => {
+                let run_id = run_id.to_string();
+                item.cursor_pointer()
+                    .hover(|d| d.bg(hx.surface_hover).text_color(hx.tx0))
+                    .on_click(cx.listener(move |ws, _, window, cx| {
+                        cx.stop_propagation();
+                        ws.factory_row_menu = None;
+                        ws.factory_row_mark_done_click(&run_id, window, cx);
+                        cx.notify();
+                    }))
+            }
+        };
+        // Same container and mouse-down swallow as the tab context menu:
+        // the backdrop closes on mouse-down, which would eat the item's
+        // click.
+        div()
+            .absolute()
+            .left(x)
+            .top(y)
+            .w(px(width))
+            .p(px(4.0))
+            .rounded_md()
+            .bg(hx.surface2)
+            .border_1()
+            .border_color(hx.border2)
+            .flex()
+            .flex_col()
+            .gap_1()
+            .on_mouse_down(
+                MouseButton::Left,
+                cx.listener(|_, _: &MouseDownEvent, _, cx| cx.stop_propagation()),
+            )
+            .child(item)
     }
 
     /// The **Skill to approve** badge on run `e`'s row, while its
@@ -815,6 +905,9 @@ impl HarnessWorkspace {
             .on_click(cx.listener(move |ws, _, window, cx| {
                 ws.choose_factory_run(&RunPaneKey::Page, &choose_id, window, cx)
             }))
+            .when_some(self.factory_row_menu_opener(e, cx), |d, open| {
+                d.on_mouse_down(MouseButton::Right, open)
+            })
             .child(
                 div()
                     .flex()

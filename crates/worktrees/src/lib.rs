@@ -18,6 +18,7 @@ mod hooks;
 mod hooks_move;
 mod login_shell;
 mod private_files;
+mod ready_made;
 mod ready_scripts;
 mod registry;
 mod runner;
@@ -44,6 +45,9 @@ pub use login_shell::{
     LoginShell, ShellFamily, LAUNCH_ARG_PREFIX,
 };
 pub use private_files::{ensure_private_dir, remove_if_present, replace_file, write_new_file};
+pub use ready_made::{
+    pair_drops_listed_scripts, pair_needs_confirm, write_script_pair, ScriptPair, READY_MADE, SBX,
+};
 pub use ready_scripts::{
     env_phases_untouched, ready_pair, ready_pairs, write_ready_pair, ReadyPair,
 };

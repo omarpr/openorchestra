@@ -15,7 +15,7 @@ use super::factory_ci::{
     no_ci_stacked_outputs, pr_merged, pr_stacked, stacked_decision,
 };
 use super::factory_board::{
-    AgentWatch, ItemBranch, RestackItem, RestackOnto, RestackStep, attempt_tab_finished, awaits_plan_review,
+    AgentWatch, ItemBranch, RestackItem, RestackOnto, RestackStep, RowMarkDone, attempt_tab_finished, awaits_plan_review,
     has_open_questions, plan_choice_text, restack_plan, stage_tab_title,
 };
 use super::factory_link::{GitLink, Linked};
@@ -3740,6 +3740,45 @@ pub(crate) fn mark_done_run(run: &mut Run, bp: &Blueprint, runs_dir: &Path, now:
         remove_idea_items(runs_dir, &run.id);
     }
     run.mark_done(bp, now)
+}
+
+/// What [`mark_done_on_disk`] did.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum DiskMarkDone {
+    /// The run was marked done and saved.
+    Marked,
+    /// Another openOrchestra instance holds the run's lease: nothing
+    /// changed.
+    Elsewhere,
+    /// The run is not on disk, or no longer failed: nothing changed.
+    Unchanged,
+}
+
+/// Mark failed run `run_id` (of workflow `bp`, its runs in `runs_dir`) done
+/// on disk, as history: under its lease, which is let go when done, read,
+/// marked ([`mark_done_run`]) and saved. Never loaded into the app, and
+/// nothing in a worktree is touched (an archived task's is gone).
+pub(crate) fn mark_done_on_disk(
+    runs_dir: &Path,
+    run_id: &str,
+    bp: &Blueprint,
+    now: &str,
+) -> std::io::Result<DiskMarkDone> {
+    // Not one to create a run folder for.
+    if !runs_dir.join(run_id).join("run.json").is_file() {
+        return Ok(DiskMarkDone::Unchanged);
+    }
+    let Some(_lease) = lease_run(runs_dir, run_id)? else {
+        return Ok(DiskMarkDone::Elsewhere);
+    };
+    let Some(mut run) = ::factory::load_runs(runs_dir).into_iter().find(|r| r.id == run_id) else {
+        return Ok(DiskMarkDone::Unchanged);
+    };
+    if !matches!(run.state, RunState::Failed { .. }) || mark_done_run(&mut run, bp, runs_dir, now) != Step::Finish {
+        return Ok(DiskMarkDone::Unchanged);
+    }
+    ::factory::save_run(runs_dir, &run)?;
+    Ok(DiskMarkDone::Marked)
 }
 
 /// Whether item run `run` may be marked done, its idea's items in `items`
@@ -11133,6 +11172,89 @@ impl HarnessWorkspace {
         self.factory_drain_queue(window, cx);
     }
 
+    /// The row menu's **Mark as done** on run `run_id`: what its row offers
+    /// now ([`Self::factory_row_mark_done`]) decides, so a run that left
+    /// Failed since the menu opened (retried elsewhere) is left alone.
+    pub(crate) fn factory_row_mark_done_click(
+        &mut self,
+        run_id: &str,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let offer = self
+            .factory_board
+            .iter()
+            .find(|e| e.run.id == run_id)
+            .map_or(RowMarkDone::None, |e| self.factory_row_mark_done(e));
+        // The board is read in the background: a run loaded here goes by
+        // its own state too.
+        let loaded_failed = self
+            .factory
+            .runs
+            .get(run_id)
+            .is_none_or(|l| matches!(l.run.state, RunState::Failed { .. }));
+        match offer {
+            RowMarkDone::Live if loaded_failed => self.factory_mark_done(run_id, window, cx),
+            RowMarkDone::History if loaded_failed => self.factory_mark_done_history(run_id, cx),
+            _ => cx.notify(),
+        }
+    }
+
+    /// The row menu's **Mark as done** on failed run `run_id` that is
+    /// history ([`RowMarkDone::History`]: its task is archived, or a later
+    /// run replaced it): marked done and saved, and nothing else. No tab is
+    /// closed, no rebase aborted, no chain moved on and no queued run
+    /// started, as its worktree is gone or the later run's. A run this
+    /// instance has loaded (and holds) is marked there; any other is marked
+    /// on disk under its lease ([`mark_done_on_disk`]), never loaded. The
+    /// board is read again, its archived task's entries with it.
+    pub(crate) fn factory_mark_done_history(&mut self, run_id: &str, cx: &mut Context<Self>) {
+        let Some(e) = self.factory_board.iter().find(|e| e.run.id == run_id) else {
+            return;
+        };
+        if self.factory_row_mark_done(e) != RowMarkDone::History {
+            return;
+        }
+        let slug = e.task_slug.clone();
+        let task = e.task_name.clone();
+        // A failed run never awaits a split's approval, the one thing the
+        // workflow is read for: the current one of its name stands in for
+        // a saved one that cannot be read.
+        let bp = self
+            .factory_entry_blueprint(e)
+            .unwrap_or_else(|| workflow_named(&self.factory.workflows, &e.run.blueprint))
+            .clone();
+        let runs_dir = ::factory::runs_dir(&self.data_dir.join("tasks"), &slug);
+        let now = super::now_stamp();
+        // Loaded here: never leased a second time (this instance holds it).
+        if let Some(live) = self.factory.runs.get_mut(run_id) {
+            if !live.held() || !matches!(live.run.state, RunState::Failed { .. }) {
+                return;
+            }
+            live.typing_answer = None;
+            live.idle_since = None;
+            if mark_done_run(&mut live.run, &live.blueprint, &runs_dir, &now) == Step::Finish {
+                self.save_factory_run(run_id, cx);
+            }
+            cx.notify();
+            return;
+        }
+        match mark_done_on_disk(&runs_dir, run_id, &bp, &now) {
+            Ok(DiskMarkDone::Marked | DiskMarkDone::Unchanged) => {}
+            Ok(DiskMarkDone::Elsewhere) => {
+                self.set_error_note(format!(
+                    "‘{task}’: another openOrchestra instance is running this run."
+                ));
+                cx.notify();
+                return;
+            }
+            Err(e) => log::warn!("could not mark factory run {run_id} done: {e}"),
+        }
+        self.factory_load.drop_archived(&mut self.factory_archived, &slug);
+        self.reload_factory_board(cx);
+        cx.notify();
+    }
+
     /// Stop split idea `idea` ([`Run::stop_idea`]): its current item's tab
     /// closes, that item and every queued or held one are marked "stopped
     /// by you" (kept on disk), and the idea is Failed. Retry on any run of
@@ -11582,6 +11704,71 @@ mod tests {
 
     fn m1_run() -> Run {
         Run::start("run-1", "t1", "x", &Blueprint::builtin(), BTreeMap::new(), "1").0
+    }
+
+    fn failed_run(dir: &Path) -> Run {
+        let mut run = m1_run();
+        run.state = RunState::Failed {
+            stage: "monitor_ci".into(),
+            reason: "the PR has merge conflicts".into(),
+        };
+        run.attempts.push(::factory::StageAttempt {
+            stage: "monitor_ci".into(),
+            attempt: 1,
+            started_at: "1".into(),
+            finished_at: Some("2".into()),
+            inputs: BTreeMap::new(),
+            result: Some(::factory::StageResult::Fail {
+                reason: "the PR has merge conflicts".into(),
+            }),
+            corrections: 0,
+            nudges: 0,
+            tab_id: None,
+            exchanges: Vec::new(),
+            review_answers: Vec::new(),
+            verified_change: None,
+            switch: None,
+        });
+        ::factory::save_run(dir, &run).unwrap();
+        run
+    }
+
+    #[test]
+    fn a_failed_run_is_marked_done_on_disk_keeping_its_attempt() {
+        let dir = tempfile::tempdir().unwrap();
+        let before = failed_run(dir.path());
+        let got = mark_done_on_disk(dir.path(), &before.id, &Blueprint::builtin(), "1800000000").unwrap();
+        assert_eq!(got, DiskMarkDone::Marked);
+        let after = ::factory::load_runs(dir.path()).into_iter().find(|r| r.id == before.id).unwrap();
+        assert_eq!(after.state, RunState::Completed);
+        assert!(after.marked_done_at.is_some());
+        let last = after.attempts.last().unwrap();
+        assert_eq!(last.result, before.attempts.last().unwrap().result);
+        assert_eq!(last.finished_at.as_deref(), Some("2"));
+        // Done once: a second mark changes nothing.
+        let again = mark_done_on_disk(dir.path(), &before.id, &Blueprint::builtin(), "1800000100").unwrap();
+        assert_eq!(again, DiskMarkDone::Unchanged);
+        let still = ::factory::load_runs(dir.path()).into_iter().find(|r| r.id == before.id).unwrap();
+        assert_eq!(still, after);
+    }
+
+    #[test]
+    fn a_leased_run_is_not_marked_done_on_disk() {
+        let dir = tempfile::tempdir().unwrap();
+        let before = failed_run(dir.path());
+        let _held = ::factory::lease_run(dir.path(), &before.id).unwrap().unwrap();
+        let got = mark_done_on_disk(dir.path(), &before.id, &Blueprint::builtin(), "1800000000").unwrap();
+        assert_eq!(got, DiskMarkDone::Elsewhere);
+        let after = ::factory::load_runs(dir.path()).into_iter().find(|r| r.id == before.id).unwrap();
+        assert_eq!(after, before);
+    }
+
+    #[test]
+    fn a_missing_run_is_not_created_on_disk() {
+        let dir = tempfile::tempdir().unwrap();
+        let got = mark_done_on_disk(dir.path(), "nope", &Blueprint::builtin(), "1").unwrap();
+        assert_eq!(got, DiskMarkDone::Unchanged);
+        assert!(!dir.path().join("nope").exists());
     }
 
     #[test]
