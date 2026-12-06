@@ -134,6 +134,47 @@ pub(crate) fn fold_badge_text(working: usize, needs_you: usize) -> Option<String
     }
 }
 
+/// A folded card's or collapsed project's badge: [`fold_badge_text`] in a
+/// small outline chip, amber when something needs you, else accent. `None`
+/// when all is idle.
+pub(crate) fn fold_badge_chip(hx: &HarnessTheme, working: usize, needs_you: usize) -> Option<Div> {
+    let tone = tasks_badge(working, needs_you)?.1;
+    let text = fold_badge_text(working, needs_you)?;
+    let color = if tone == BadgeTone::NeedsYou { hx.amber } else { hx.accent };
+    Some(
+        div()
+            .flex_none()
+            .px_1()
+            .rounded_sm()
+            .border_1()
+            .border_color(color)
+            .text_size(px(10.0))
+            .text_color(color)
+            .whitespace_nowrap()
+            .child(text),
+    )
+}
+
+/// One agent's part in a badge: needs you, working, or nothing.
+pub(crate) fn look_tone(look: crate::conductor::Look) -> Option<BadgeTone> {
+    if look.needs_you() {
+        Some(BadgeTone::NeedsYou)
+    } else if matches!(look, crate::conductor::Look::Working(_)) {
+        Some(BadgeTone::Working)
+    } else {
+        None
+    }
+}
+
+/// The folders whose agents a project's Projects badge counts: its main
+/// checkout and its plain worktrees, the rows the Projects list shows. A
+/// task's worktree is listed and counted under Tasks, so it is left out.
+pub(crate) fn project_checkouts(repo: &crate::data::RepoView) -> Vec<&std::path::Path> {
+    std::iter::once(repo.repo_root.as_path())
+        .chain(repo.worktrees.iter().filter(|w| w.task_id.is_none()).map(|w| w.path.as_path()))
+        .collect()
+}
+
 /// A rail icon's tooltip and accessible name: its title with its counts.
 pub(crate) fn rail_tip(title: &str, working: usize, needs_you: usize) -> String {
     let mut parts = Vec::new();
@@ -275,21 +316,37 @@ impl HarnessWorkspace {
     /// or (multi-project) its coordinator's agents needs you, else working
     /// if any is working, else `None`.
     pub(crate) fn task_activity_of(&self, task: &crate::data::TaskView) -> Option<BadgeTone> {
-        let mut looks: Vec<crate::conductor::Look> =
-            task.members.iter().map(|m| self.agent_look(&m.path)).collect();
+        let mut tones: Vec<Option<BadgeTone>> =
+            task.members.iter().map(|m| look_tone(self.agent_look(&m.path))).collect();
         if task.members.len() >= 2
             && let Some(t) = self.task_store.get(&task.id)
         {
             let dir = worktrees::task_coordinator_dir(&self.data_dir.join("tasks"), &t.slug);
-            looks.push(self.agent_look(&dir));
+            tones.push(look_tone(self.agent_look(&dir)));
         }
-        if looks.iter().any(|l| l.needs_you()) {
+        if tones.contains(&Some(BadgeTone::NeedsYou)) {
             Some(BadgeTone::NeedsYou)
-        } else if looks.iter().any(|l| matches!(l, crate::conductor::Look::Working(_))) {
+        } else if tones.contains(&Some(BadgeTone::Working)) {
             Some(BadgeTone::Working)
         } else {
             None
         }
+    }
+
+    /// `(working, needs_you)` over every project's main checkout and plain
+    /// worktrees ([`project_checkouts`]), each counted once by its agent.
+    /// Archived projects are not in `data.repos`, so they never count.
+    fn project_activity(&self) -> (usize, usize) {
+        self.data.repos.iter().fold((0, 0), |(w, n), repo| {
+            let (working, needs_you) = self.project_activity_of(repo);
+            (w + working, n + needs_you)
+        })
+    }
+
+    /// One project's `(working, needs_you)`: its main checkout and plain
+    /// worktrees, each counted once by its agent's look.
+    pub(crate) fn project_activity_of(&self, repo: &crate::data::RepoView) -> (usize, usize) {
+        activity_counts(project_checkouts(repo).into_iter().map(|p| look_tone(self.agent_look(p))))
     }
 
     /// The left rail, always drawn: Tasks and Factories on top, Projects and
@@ -320,20 +377,24 @@ impl HarnessWorkspace {
 
     pub(crate) fn render_left_rail(&self, hx: &HarnessTheme, cx: &mut Context<Self>) -> AnyElement {
         let (working, task_need_you) = self.task_activity();
-        let (factory_need_you, _) = self.factory_entry_summary();
+        let (project_working, project_need_you) = self.project_activity();
+        let factories = self.factory_entry_summary();
+        let tone_color = |tone: BadgeTone| if tone == BadgeTone::NeedsYou { hx.amber } else { hx.accent };
         let showing = self.rail_showing();
         let button = |section: RailSection| {
             let selected = self.prefs.sidebar_open && self.prefs.rail_section == section;
             let (tip, badge) = match section {
                 RailSection::Tasks => (
                     rail_tip(section.title(), working, task_need_you),
-                    tasks_badge(working, task_need_you).map(|(n, tone)| {
-                        (n, if tone == BadgeTone::NeedsYou { hx.amber } else { hx.accent })
-                    }),
+                    tasks_badge(working, task_need_you).map(|(n, tone)| (n, tone_color(tone))),
+                ),
+                RailSection::Projects => (
+                    rail_tip(section.title(), project_working, project_need_you),
+                    tasks_badge(project_working, project_need_you).map(|(n, tone)| (n, tone_color(tone))),
                 ),
                 RailSection::Factories => (
-                    rail_tip(section.title(), 0, factory_need_you),
-                    (factory_need_you > 0).then_some((factory_need_you, hx.amber)),
+                    rail_tip(section.title(), factories.running, factories.needs_you),
+                    tasks_badge(factories.running, factories.needs_you).map(|(n, tone)| (n, tone_color(tone))),
                 ),
                 _ => (section.title().to_string(), None),
             };
@@ -481,12 +542,13 @@ impl HarnessWorkspace {
     /// The tools rail at the window's right edge, drawn whenever no page
     /// covers the center. A tool's icon is selected while the tools panel
     /// is open on it; clicking it then folds the panel. Git, Review and
-    /// Ports carry their counts.
+    /// Ports carry the selection's counts and Environment its environments,
+    /// whichever tool is open.
     pub(crate) fn render_tool_rail(&self, hx: &HarnessTheme, cx: &mut Context<Self>) -> AnyElement {
         let dirty = self.selection_dirty_count();
         let comments = self.resolve().map(|r| self.review.count(&r.key)).unwrap_or(0);
-        // Ports samples only while its panel shows (`ports_task_count`), so
-        // its count is there only then.
+        // Sampled whenever this rail is drawn (`ports_needed`); none while
+        // the sample is stale or nothing is selected.
         let ports = self.ports_task_count();
         // The selected task's open environments, plus any left running from
         // removed tasks, so that list is findable from any selection.
@@ -604,6 +666,47 @@ mod tests {
         assert_eq!(rail_tip("Tasks", 0, 3), "Tasks \u{b7} 3 need you");
         assert_eq!(rail_tip("Tasks", 1, 2), "Tasks \u{b7} 2 need you, 1 working");
         assert_eq!(rail_tip("Factories", 0, 1), "Factories \u{b7} 1 needs you");
+        assert_eq!(rail_tip("Factories", 2, 0), "Factories \u{b7} 2 working");
+        assert_eq!(rail_tip("Factories", 2, 1), "Factories \u{b7} 1 needs you, 2 working");
+        assert_eq!(rail_tip("Projects", 0, 0), "Projects");
+        assert_eq!(rail_tip("Projects", 1, 0), "Projects \u{b7} 1 working");
+        assert_eq!(rail_tip("Projects", 2, 1), "Projects \u{b7} 1 needs you, 2 working");
+    }
+    #[test]
+    fn an_agent_look_gives_its_badge_tone() {
+        use crate::conductor::Look;
+        assert_eq!(look_tone(Look::Rest), None);
+        assert_eq!(look_tone(Look::Working(None)), Some(BadgeTone::Working));
+        assert_eq!(look_tone(Look::Asking), Some(BadgeTone::NeedsYou));
+    }
+    #[test]
+    fn a_project_counts_its_main_checkout_and_plain_worktrees_not_task_worktrees() {
+        use crate::data::{RepoView, WorktreeView};
+        use std::path::{Path, PathBuf};
+        let wt = |id: &str, task_id: Option<&str>| WorktreeView {
+            id: id.into(),
+            name: id.into(),
+            branch: id.into(),
+            path: PathBuf::from(format!("/wt/{id}")),
+            task_id: task_id.map(str::to_string),
+            ahead: 0,
+            behind: 0,
+            dirty: 0,
+        };
+        let repo = RepoView {
+            name: "app".into(),
+            repo_root: PathBuf::from("/repo/app"),
+            head_branch: "main".into(),
+            compare_ref: "origin/main".into(),
+            ahead: 0,
+            behind: 0,
+            dirty: 0,
+            worktrees: vec![wt("plain", None), wt("member", Some("t1")), wt("spike", None)],
+        };
+        assert_eq!(
+            project_checkouts(&repo),
+            vec![Path::new("/repo/app"), Path::new("/wt/plain"), Path::new("/wt/spike")]
+        );
     }
     #[test]
     fn clicking_the_shown_tool_folds_the_tools_panel() {

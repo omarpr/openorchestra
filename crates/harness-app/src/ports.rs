@@ -401,6 +401,23 @@ fn program_name(name: &str) -> String {
     lower.strip_suffix(".exe").map(str::to_string).unwrap_or(lower)
 }
 
+/// How many listeners belong to the selected task: the Ports tab's
+/// **THIS TASK** count, for the tools rail's badge. It is drawn on every
+/// render whatever tool is open, so it classifies without sorting.
+pub fn task_port_count(s: &PortsSample, scopes: &[Scope]) -> usize {
+    classify(s, scopes).task.len()
+}
+
+/// Whether the Ports poll should sample: whenever no page covers the center
+/// (the tools rail and its Ports count are on screen then, whatever tool is
+/// open), or a blank browser tab lists the task's servers. A page (the
+/// Factory view or the Workflows page) hides the rail and the tools panel
+/// with it, the Ports tab included, so only a blank browser tab keeps it
+/// sampling then.
+pub fn ports_poll_wanted(blank_browser: bool, center_covered: bool) -> bool {
+    blank_browser || !center_covered
+}
+
 /// Split listeners into the selected task's and everything else's.
 pub fn classify(s: &PortsSample, scopes: &[Scope]) -> PortsView {
     let path_of = |pid: u32| {
@@ -612,7 +629,7 @@ pub fn accept_scan(applied: &mut u64, seq: u64) -> bool {
 
 /// How old a sample can be and still be shown as current: a 3 s poll plus a
 /// slow scan (each command is bounded at 2 s). Older means it was kept from
-/// before the tab was hidden, or scans have been failing since.
+/// before a page covered the center, or scans have been failing since.
 const STALE_AFTER: std::time::Duration = std::time::Duration::from_secs(10);
 
 /// Whether a sample this old may be shown as current, with its count and its
@@ -1753,6 +1770,30 @@ quiet-1\tbusybox\t\t\t\t\n";
             v.task[0].cwd,
             Some(PathBuf::from("/Users/omar/projects/comic-chat/apps/web"))
         );
+    }
+
+    #[test]
+    fn task_port_count_counts_this_tasks_listeners_only() {
+        let mut s = cwd_sample(93830, "/opt/homebrew/bin/bun", "/wt/comic-chat/apps/web", 3000);
+        // A second server, in some other folder: not this task's.
+        s.listeners.push(l(77, "*", 8080));
+        s.procs.push(p(77, 1, "/usr/bin/python3"));
+        s.cwds.insert(77, PathBuf::from("/elsewhere"));
+        let scopes = [repo_scope("comic-chat", "/wt/comic-chat")];
+        assert_eq!(task_port_count(&s, &scopes), 1);
+        assert_eq!(task_port_count(&s, &scopes), classify(&s, &scopes).task.len());
+        // No scopes (nothing selected): none.
+        assert_eq!(task_port_count(&s, &[]), 0);
+    }
+
+    #[test]
+    fn ports_poll_samples_while_the_rail_or_a_blank_browser_tab_shows() {
+        // No page: the tools rail shows the count.
+        assert!(ports_poll_wanted(false, false));
+        assert!(ports_poll_wanted(true, false));
+        // A page covers the center: only a blank browser tab keeps it going.
+        assert!(!ports_poll_wanted(false, true));
+        assert!(ports_poll_wanted(true, true));
     }
 
     #[test]

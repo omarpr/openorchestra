@@ -1556,16 +1556,27 @@ fn local_time(stamp: &str, offset_secs: i32) -> Option<chrono::NaiveDateTime> {
         .map(|d| d.naive_utc())
 }
 
-/// The sidebar Factory entry's figures: how many runs need you, and its
-/// second line, such as `1 running · 4 done today` (a part that is 0 is
-/// left out; `""` when both are). "Today" is the local day of `now_secs`,
-/// as [`display_stamp`] reckons it, against the finish of a completed
-/// run's last attempt. An archived task's runs count only as done.
+/// The Factories figures: how many runs need you and how many are at work
+/// (the rail's badge), and a one-line summary such as
+/// `1 running · 4 done today`.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub(crate) struct FactorySummary {
+    pub needs_you: usize,
+    /// Runs in `RunState::Running`, not held through an idea and not on an
+    /// archived task. Waiting out a limit, queued or failed runs are not.
+    pub running: usize,
+    /// A part that is 0 is left out; `""` when both are.
+    pub line: String,
+}
+
+/// The Factories figures ([`FactorySummary`]). "Today" is the local day of
+/// `now_secs`, as [`display_stamp`] reckons it, against the finish of a
+/// completed run's last attempt. An archived task's runs count only as done.
 pub(crate) fn factory_summary(
     entries: &[BoardEntry],
     now_secs: u64,
     offset_secs: i32,
-) -> (usize, String) {
+) -> FactorySummary {
     let today = local_time(&now_secs.to_string(), offset_secs).map(|t| t.date());
     let (mut need_you, mut running, mut done_today) = (0, 0, 0);
     let runs: Vec<&Run> = entries.iter().map(|e| &e.run).collect();
@@ -1610,7 +1621,11 @@ pub(crate) fn factory_summary(
         .filter(|(n, _)| *n > 0)
         .map(|(n, what)| format!("{n} {what}"))
         .collect();
-    (need_you, parts.join(" · "))
+    FactorySummary {
+        needs_you: need_you,
+        running,
+        line: parts.join(" · "),
+    }
 }
 
 /// This machine's current UTC offset, from the C library via chrono (the
@@ -2354,6 +2369,15 @@ pub(crate) mod tests {
     use ::factory::{Blueprint, StageAttempt};
     use std::collections::BTreeMap;
 
+    /// A [`FactorySummary`] to compare against.
+    fn fsum(needs_you: usize, running: usize, line: &str) -> FactorySummary {
+        FactorySummary {
+            needs_you,
+            running,
+            line: line.into(),
+        }
+    }
+
     #[test]
     fn stage_about_falls_back_to_the_builtin_for_old_snapshots() {
         let mut bp = Blueprint::builtin();
@@ -2546,9 +2570,9 @@ pub(crate) mod tests {
         let summary = morning_summary(&built, 1_795_955_000);
         assert_eq!((summary.needs_you, summary.done), (1, 0));
         let entries: Vec<BoardEntry> = built.iter().cloned().map(|r| entry(r, true)).collect();
-        let (need_you, text) = factory_summary(&entries, 1_795_960_100, 0);
-        assert_eq!(need_you, 1);
-        assert_eq!(text, "1 done today", "item 2 only, not the idea");
+        let summary = factory_summary(&entries, 1_795_960_100, 0);
+        assert_eq!((summary.needs_you, summary.running), (1, 0));
+        assert_eq!(summary.line, "1 done today", "item 2 only, not the idea");
         // Still building on item 2: needs you once, one running.
         let building = [
             done("idea", RunState::Split { items: 2 }),
@@ -2558,7 +2582,7 @@ pub(crate) mod tests {
         let summary = morning_summary(&building, 1_795_955_000);
         assert_eq!((summary.needs_you, summary.running, summary.done), (1, 1, 0));
         let entries: Vec<BoardEntry> = building.iter().cloned().map(|r| entry(r, true)).collect();
-        assert_eq!(factory_summary(&entries, 1_795_960_100, 0), (1, "1 running".to_string()));
+        assert_eq!(factory_summary(&entries, 1_795_960_100, 0), fsum(1, 1, "1 running"));
     }
 
     #[test]
@@ -2680,7 +2704,7 @@ pub(crate) mod tests {
             until_text("2026-11-29T15:20:00Z", now, local_offset_secs())
         );
         // Not "needs you", and not running, in the sidebar's figures.
-        assert_eq!(factory_summary(&entries[..1], now, offset), (0, String::new()));
+        assert_eq!(factory_summary(&entries[..1], now, offset), fsum(0, 0, ""));
         // The task's run bar names the agent for people.
         use crate::workspace::factory::{FactoryBarAction, factory_bar_text};
         assert_eq!(
@@ -3924,7 +3948,7 @@ pub(crate) mod tests {
         entries.push(completed("x", None));
         assert_eq!(
             factory_summary(&entries, now, 0),
-            (2, "1 running · 4 done today".to_string())
+            fsum(2, 1, "1 running · 4 done today")
         );
         // Five hours west of UTC, 01:00 UTC on the 26th is still the 25th
         // locally: the run finished at 23:00 UTC on the 25th is today's, and
@@ -3932,21 +3956,21 @@ pub(crate) mod tests {
         let late = epoch(2026, 11, 26, 1, 0) as u64;
         assert_eq!(
             factory_summary(&entries, late, -5 * 3600),
-            (2, "1 running · 1 done today".to_string())
+            fsum(2, 1, "1 running · 1 done today")
         );
     }
 
     #[test]
     fn summary_leaves_out_empty_parts() {
         let now = epoch(2026, 11, 26, 15, 0) as u64;
-        assert_eq!(factory_summary(&[], now, 0), (0, String::new()));
+        assert_eq!(factory_summary(&[], now, 0), fsum(0, 0, ""));
         let entries = [entry(run("r", "1", running("spec")), true)];
-        assert_eq!(factory_summary(&entries, now, 0), (0, "1 running".to_string()));
+        assert_eq!(factory_summary(&entries, now, 0), fsum(0, 1, "1 running"));
         let mut r = run("d", "1", RunState::Completed);
         r.attempts.push(finished("handoff", Some(epoch(2026, 11, 26, 9, 0))));
         assert_eq!(
             factory_summary(&[entry(r, true)], now, 0),
-            (0, "1 done today".to_string())
+            fsum(0, 0, "1 done today")
         );
     }
 
@@ -3962,7 +3986,7 @@ pub(crate) mod tests {
             entry(run("idea-2", "1", RunState::Held { on: 1 }), true),
             entry(run("q", "2", RunState::Queued { since: "1".into() }), true),
         ];
-        assert_eq!(factory_summary(&entries, now, 0), (0, "1 running".to_string()));
+        assert_eq!(factory_summary(&entries, now, 0), fsum(0, 1, "1 running"));
     }
 
     #[test]
@@ -3985,7 +4009,7 @@ pub(crate) mod tests {
         ];
         assert_eq!(
             factory_summary(&entries, now, 0),
-            (0, "1 running · 1 done today".to_string())
+            fsum(0, 1, "1 running · 1 done today")
         );
     }
 

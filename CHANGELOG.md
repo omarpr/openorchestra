@@ -12,6 +12,11 @@ Unreleased is empty.
 
 ## Unreleased
 
+### Added
+
+- The Projects icon on the left rail shows how many agents in your projects' main checkouts and plain worktrees need you (amber) or else are working. A collapsed project in the Projects panel shows the same count beside its name. Task worktrees count under Tasks only.
+- The Factories icon on the left rail shows how many runs are working when none need you, in the accent color, as Tasks does.
+
 ### Changed
 
 - The Review panel's changed-files list groups files under one heading per folder, with only the file name on each row, so same-named files such as `prompt.md` can be told apart. openOrchestra's own `.harness/` files sit in one section at the bottom of each project, collapsed by default and still counted. Click any heading to collapse or expand it; the state lasts until the app quits. The body opens on the first file the list shows, ↑/↓ skip collapsed groups, binary files read `bin` instead of `+0 −0`, the status letter sits beside the counts and the open-in-editor icon shows on hover. Hover a row or heading for its full path.
@@ -19,6 +24,12 @@ Unreleased is empty.
 - The Review panel's diff says where lines are left out: `⋯ 12 lines hidden`, with the function or heading git names, between hunks and above the first one. Click it to show those lines from the file, in unified and split view; they take comments like any other line. A shown gap stays open while the diff refreshes, and a gap holding a comment opens on its own.
 - Opening an image in the Review panel shows the picture with its size, such as `After · 1280 × 800 · 214 KB`: Before and After side by side for a changed image (stacked when narrow), Before for a deleted one. PNG, JPEG, GIF, WebP, BMP and ICO files are shown; other binary files read `Binary file not shown · 34 KB` instead of git's one-line notice. SVG stays a text diff.
 - The Review panel's diff is syntax highlighted with the editor's colours for the languages the editor colours (Rust, TypeScript, JavaScript, JSON, CSS, Python, Markdown, Go and more). Lines show at once and take their colours a moment later; added and removed tints and the changed-word marks stay, and unchanged lines stay dimmer. Removed lines are coloured from the old file and added ones from the new, so a line inside a long string or comment reads right. Files over 20,000 lines or 1 MB stay plain.
+
+### Fixed
+
+- The Ports icon on the tools rail shows how many ports the selected task is listening on whichever tool is open or with the tools panel folded. It used to show only while the Ports tab was open. With no recent scan it shows no count rather than an old one.
+- The Git icon on the tools rail shows a plain worktree's changed files when that worktree is selected under Projects. It showed none before.
+- The Factories icon on the left rail keeps up with runs another openOrchestra instance starts or drives, such as one that stops to ask you or fails. It used to keep its old count until the Factory page was opened. With the Factory page and tabs closed, the board is read again every 30 seconds.
 
 ## 1.11.0 - 2026-12-06
 

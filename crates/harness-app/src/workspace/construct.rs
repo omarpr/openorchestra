@@ -949,10 +949,11 @@ impl HarnessWorkspace {
         })
         .detach();
 
-        // Listening ports for the Ports tool tab. Polls only while that tab is
-        // on screen, or a blank browser tab listing the task's servers is
-        // (`ports_wanted`); `set_tool_tab` takes an immediate sample when it
-        // opens, and `sync_browser_views` when a blank tab shows.
+        // Listening ports for the tools rail's Ports count and the Ports tab.
+        // Polls whenever no page covers the center (the rail shows the count
+        // then), or a blank browser tab listing the task's servers shows
+        // (`ports_needed`); `set_tool_tab` takes an immediate sample when the
+        // Ports tab opens, and `sync_browser_views` when a blank tab shows.
         // The first pass runs without waiting, so a Ports tab restored open
         // at launch fills in at once rather than after a full interval.
         cx.spawn(async move |view, cx| {
@@ -961,7 +962,7 @@ impl HarnessWorkspace {
                 if !std::mem::take(&mut first) {
                     cx.background_executor().timer(Duration::from_secs(3)).await;
                 }
-                let Ok(visible) = view.read_with(cx, |ws, _| ws.ports_wanted()) else {
+                let Ok(visible) = view.read_with(cx, |ws, _| ws.ports_needed()) else {
                     break;
                 };
                 if !visible {
