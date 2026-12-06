@@ -143,6 +143,10 @@ Each row: port, bind address (`*`, `127.0.0.1`, `::1`), process name, PID
     than copy it).
 - Sampling: on a background thread, every ~3 s, **only while the Ports tab is
   visible** (plus one immediate sample when it becomes visible).
+  *Changed by OO-9 (`docs/specs/rail-counters.md`):* the tools rail's Ports
+  icon now shows this task's count whenever the rail is drawn, so the same
+  3 s poll runs whenever no page covers the center (or a blank browser tab
+  shows), not only while the tab is visible. A stale sample shows no count.
 - Actions per row: Open in browser (`http://localhost:<port>`), Copy URL.
 - Empty state: "No servers running in this task" plus a short hint.
 
