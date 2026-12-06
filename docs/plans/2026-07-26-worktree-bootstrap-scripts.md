@@ -1,6 +1,6 @@
 # Worktree bootstrap scripts and task-centric multi-repo UX
 
-**Status:** Draft — pending design approval  
+**Status:** Built in PR #3 (worktree bootstrap scripts; see crates/worktrees/src/hooks.rs and .openorchestra/hooks.toml).  
 **Date:** 2026-07-26  
 **Branch:** `feat/worktree-bootstrap-scripts`
 

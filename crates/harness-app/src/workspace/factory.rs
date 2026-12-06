@@ -10,24 +10,32 @@ use ::factory::{
     Blueprint, ForemanJob, ResultProbe, ReviewAnswer, Run, RunState, StallCause, Step,
 };
 use super::factory_ci::{
-    CI_LOGS_TIMEOUT, CI_POLL, CI_READ_TIMEOUT, CiDecision, NO_CI_STACKED_NOTE, ci_failures_text,
-    PR_MERGED_NOTE, base_workflows, touches_workflows, ci_logs_timed_out, ci_outputs, ci_read, merged_outputs,
-    no_ci_stacked_outputs, pr_merged, pr_stacked, stacked_decision,
+    CiDecision, NO_CI_STACKED_NOTE, ci_failures_text, base_workflows, touches_workflows, ci_read,
+    pr_merged,
 };
+#[cfg(test)]
+use super::factory_ci::no_ci_stacked_outputs;
 use super::factory_board::{
-    AgentWatch, ItemBranch, RestackItem, RestackOnto, RestackStep, RowMarkDone, attempt_tab_finished, awaits_plan_review,
-    has_open_questions, plan_choice_text, restack_plan, stage_tab_title,
+    AgentWatch, attempt_tab_finished, awaits_plan_review,
+    has_open_questions, plan_choice_text, stage_tab_title,
 };
+#[cfg(test)]
+use super::factory_board::RestackItem;
 use super::factory_link::{GitLink, Linked};
+pub(crate) use super::factory_workflows::*;
+pub(crate) use super::factory_skills::*;
+pub(crate) use super::factory_deliver::*;
+pub(crate) use super::factory_restack::*;
 use super::factory_screen::{
-    LIMIT_NO_RESET_WAIT, LIMIT_READ_WAIT, LIMIT_SLACK, QUIET_AFTER, ResetScreen, ScreenRead,
+    LIMIT_READ_WAIT, LIMIT_SLACK, QUIET_AFTER, ResetScreen, ScreenRead,
     ScreenWatch, StopCause, StopKind, UNKNOWN_WAIT_PARK, UNREPORTED_READ_AFTER, WAITING_SETTLE,
-    limit_note, login_note, permission_note, prompt_line, reset_screen, screen_cause_since,
-    screen_counts, type_failed_note, unknown_note,
+    limit_note, screen_cause_since,
+    screen_counts, type_failed_note,
 };
-use super::factory_queue::{cap_full, free_slots, held_agents, limit_continues, queue_next, CapRun};
+#[cfg(test)]
+use super::factory_screen::reset_screen;
+use super::factory_queue::{cap_full, free_slots, held_agents, queue_next, CapRun};
 use forge::Forge;
-use futures::future::Either;
 use std::collections::BTreeMap;
 use std::time::Instant;
 
@@ -54,7 +62,7 @@ pub(crate) struct FactoryState {
     pub(crate) workflows: Vec<Blueprint>,
     /// Keyed by run id. Finished runs stay for the session, so the task's
     /// run bar can still show them and a failed run can be retried.
-    runs: HashMap<String, LiveRun>,
+    pub(super) runs: HashMap<String, LiveRun>,
     /// Runs [`FactoryState::load`] parked as interrupted, before the
     /// workspace could tell the user; drained once it is built.
     parked_on_load: Vec<String>,
@@ -63,14 +71,14 @@ pub(crate) struct FactoryState {
     draining: bool,
     /// Tasks whose worktree a Restack is rebasing, by id: none of their
     /// runs launches meanwhile; each waits in the queue until it is done.
-    restacking: std::collections::HashSet<String>,
+    pub(super) restacking: std::collections::HashSet<String>,
     /// Held runs whose PR a **Mark ready** is taking out of draft, by id:
     /// until it returns, none of their held actions runs again.
-    marking_ready: std::collections::HashSet<String>,
+    pub(super) marking_ready: std::collections::HashSet<String>,
     /// App jobs on a task's worktree that have not returned (a branch being
     /// prepared, a `sync_base`), whatever became of their run: Restack
     /// waits for them.
-    worktree_jobs: WorktreeJobs,
+    pub(super) worktree_jobs: WorktreeJobs,
     /// When the app started (epoch seconds): the morning summary's "since"
     /// until the Factory view has been open and closed once.
     pub(crate) started_at: u64,
@@ -123,30 +131,30 @@ impl WorktreeJobs {
     }
 }
 
-struct LiveRun {
-    run: Run,
+pub(super) struct LiveRun {
+    pub(super) run: Run,
     /// The workflow this run follows: the blueprint it started with, from
     /// its saved snapshot. Every state-machine and prompt call for the run
     /// uses it, never the app-wide blueprint.
-    blueprint: Blueprint,
+    pub(super) blueprint: Blueprint,
     /// The run's saved workflow could not be read, so `blueprint` is only a
     /// placeholder and no action may move the run on. Not persisted: it is
     /// derived again on every load.
-    blueprint_broken: bool,
-    task_slug: String,
+    pub(super) blueprint_broken: bool,
+    pub(super) task_slug: String,
     /// The task's worktree: every stage's agent runs here.
-    cwd: PathBuf,
+    pub(super) cwd: PathBuf,
     /// The pane key of that worktree's member, fixed when the run started.
-    member_key: String,
-    probe: ResultProbe,
+    pub(super) member_key: String,
+    pub(super) probe: ResultProbe,
     /// When the stage's agent was first seen idle with no result.
-    idle_since: Option<Instant>,
+    pub(super) idle_since: Option<Instant>,
     /// When the current attempt's tab opened (or the run was reloaded at
     /// startup), until its agent reports any state; `None` once it has.
     launched_at: Option<Instant>,
     /// The current attempt's tab has had an agent record of its own. Its
     /// record going away after that means the agent exited.
-    seen_record: bool,
+    pub(super) seen_record: bool,
     /// The run was reloaded at startup and the current attempt's agent has
     /// not been seen since: no record within [`RELOAD_GRACE`] means it is
     /// gone, not that it never started.
@@ -159,7 +167,7 @@ struct LiveRun {
     /// attempt's agent, until the agent is confirmed running and the line
     /// sent. Should the agent turn out gone, the answer goes to a fresh
     /// attempt instead of being lost.
-    typing_answer: Option<String>,
+    pub(super) typing_answer: Option<String>,
     /// When this instance saw the run complete or fail; `None` while it is
     /// active, and for a run that had ended before it was loaded. Not
     /// persisted.
@@ -167,20 +175,20 @@ struct LiveRun {
     /// The commit a `watch_ci` stage pushed, and when. Not persisted: after
     /// a reload the watch pushes again (a no-op when the remote is current)
     /// and its clocks start over.
-    ci_watch: Option<CiWatch>,
+    pub(super) ci_watch: Option<CiWatch>,
     /// The attempt count a CI watcher serves (see [`needs_ci_watcher`]):
     /// set when the watch starts, so it never gets a second watcher.
-    watching: Option<usize>,
+    pub(super) watching: Option<usize>,
     /// The attempt count an item's branch is being prepared for, before its
     /// stage launches ([`HarnessWorkspace::prepare_then_launch`]); cleared
     /// when the preparation returns. Not persisted.
     preparing: Option<usize>,
     /// The quiet and waiting clocks of the current attempt's agent and
     /// screen, for telling why it stopped. Not persisted.
-    watch: ScreenWatch,
+    pub(super) watch: ScreenWatch,
     /// What this session has done towards continuing a limited run. Not
     /// persisted: after a restart it starts over.
-    limit: LimitWait,
+    pub(super) limit: LimitWait,
     /// A nudge, correction or resume whose send failed, to be sent once
     /// more on the next tick. Not persisted.
     resend: Option<Resend>,
@@ -198,26 +206,26 @@ pub(crate) struct LimitWait {
     /// When this session first saw the limit due (its reset passed, or
     /// **Continue now**): the wait for a readable screen counts from here,
     /// not from the reset, which may have passed while the app was closed.
-    due_since: Option<Instant>,
+    pub(super) due_since: Option<Instant>,
     /// The user asked to continue now (**Continue now**).
-    now: bool,
+    pub(super) now: bool,
     /// Keys are being sent to its agent, or its agent is being checked.
-    busy: bool,
+    pub(super) busy: bool,
     /// A limit menu's option was typed, without Enter, and when: a menu
     /// still showing it on a later read takes an Enter.
-    picked: Option<(u32, Instant)>,
+    pub(super) picked: Option<(u32, Instant)>,
     /// Sends to its agent that could not be confirmed.
     failed_sends: u32,
 }
 
 /// What a running CI watch pushed.
-struct CiWatch {
-    pushed: String,
-    pushed_at: Instant,
+pub(super) struct CiWatch {
+    pub(super) pushed: String,
+    pub(super) pushed_at: Instant,
 }
 
 impl LiveRun {
-    fn held(&self) -> bool {
+    pub(super) fn held(&self) -> bool {
         self.lease.is_some()
     }
 }
@@ -574,7 +582,7 @@ fn may_take_over(run: &Run, seen: Option<&StageSeen>, tab_open: bool) -> bool {
 /// so this instance may write its file: only when the probe found it free.
 /// A lock that can't be probed (a link, a pipe or a hard link there) counts
 /// as held.
-fn lease_free(runs_dir: &Path, run_id: &str) -> bool {
+pub(super) fn lease_free(runs_dir: &Path, run_id: &str) -> bool {
     match ::factory::run_locked_elsewhere(runs_dir, run_id) {
         Ok(locked) => !locked,
         Err(e) => {
@@ -1121,189 +1129,6 @@ fn free_port() -> std::io::Result<u16> {
     Ok(listener.local_addr()?.port())
 }
 
-/// The workflow every run falls back to, and New Task starts on.
-pub(crate) const DEFAULT_WORKFLOW: &str = "Request to PR";
-
-/// Where a listed workflow comes from.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub(crate) enum Origin {
-    /// Shipped with the app; never written.
-    Builtin,
-    /// `<data_dir>/factory/workflows/<folder>`: the folder.
-    Folder(PathBuf),
-    /// The old single `<data_dir>/factory/blueprint.yaml`: its folder,
-    /// `factory/`.
-    Legacy(PathBuf),
-}
-
-impl Origin {
-    /// The workflow's file, for a user source.
-    fn file(&self) -> Option<PathBuf> {
-        match self {
-            Origin::Builtin => None,
-            Origin::Folder(dir) | Origin::Legacy(dir) => Some(dir.join("blueprint.yaml")),
-        }
-    }
-}
-
-/// One entry of the workflow list: where it comes from, and the workflow
-/// or why it did not load.
-#[derive(Debug, Clone)]
-pub(crate) struct WorkflowSource {
-    pub origin: Origin,
-    pub workflow: Result<Blueprint, String>,
-    /// A user workflow named like a built-in, whose entry it hides.
-    pub replaces_builtin: bool,
-    /// The workflow's name; for one that did not load, its folder name
-    /// (`blueprint.yaml` for the legacy file).
-    pub label: String,
-}
-
-/// Every workflow source: the built-ins, then each
-/// `<data_dir>/factory/workflows/*/blueprint.yaml` (by path; folders whose
-/// names start with `.` are skipped; one an interrupted save left aside is
-/// put back first, and one a finished save left goes to `deleted/`) and
-/// `<data_dir>/factory/blueprint.yaml`, loaded or not. A built-in that a
-/// user workflow of its name replaces is left out. User workflows of the
-/// same name are all listed; [`loaded_workflows`] keeps the later one.
-pub(crate) fn load_workflows(data_dir: &Path) -> Vec<WorkflowSource> {
-    let factory_dir = data_dir.join("factory");
-    let workflows_dir = factory_dir.join("workflows");
-    // Put back what an interrupted save set aside.
-    for (dir, recovered) in [
-        (
-            &workflows_dir,
-            super::workflow_store::recover_all(&workflows_dir, &super::now_stamp()),
-        ),
-        (&factory_dir, super::workflow_store::recover(&factory_dir)),
-    ] {
-        if let Err(e) = recovered {
-            log::warn!(
-                "could not recover an interrupted workflow save in {}: {e}",
-                dir.display()
-            );
-        }
-    }
-    let mut files: Vec<PathBuf> = std::fs::read_dir(&workflows_dir)
-        .into_iter()
-        .flatten()
-        .flatten()
-        // `.<folder>.oo-saving` and `.<folder>.oo-old` are a save's, not workflows.
-        .filter(|entry| !entry.file_name().to_string_lossy().starts_with('.'))
-        .map(|entry| entry.path().join("blueprint.yaml"))
-        // Not followed: a link or special file there is listed, as unreadable.
-        .filter(|path| path.symlink_metadata().is_ok())
-        .collect();
-    files.sort();
-    let mut user: Vec<WorkflowSource> = files
-        .into_iter()
-        .map(|file| {
-            let dir = file.parent().expect("a file in a folder").to_path_buf();
-            (Origin::Folder(dir), file)
-        })
-        .chain(
-            Some((
-                Origin::Legacy(factory_dir.clone()),
-                factory_dir.join("blueprint.yaml"),
-            ))
-            .filter(|(_, file)| file.symlink_metadata().is_ok()),
-        )
-        .map(|(origin, file)| {
-            let workflow = Blueprint::load(&file).map_err(|e| e.to_string());
-            let label = match (&workflow, &origin) {
-                (Ok(bp), _) => bp.name.clone(),
-                (Err(_), Origin::Folder(dir)) => dir
-                    .file_name()
-                    .map(|n| n.to_string_lossy().into_owned())
-                    .unwrap_or_default(),
-                (Err(_), _) => "blueprint.yaml".to_string(),
-            };
-            WorkflowSource {
-                origin,
-                workflow,
-                replaces_builtin: false,
-                label,
-            }
-        })
-        .collect();
-    let builtins = Blueprint::builtins();
-    for source in &mut user {
-        if let Ok(bp) = &source.workflow {
-            source.replaces_builtin = builtins.iter().any(|b| b.name == bp.name);
-        }
-    }
-    let replaced = |name: &str| {
-        user.iter()
-            .any(|s| s.replaces_builtin && s.workflow.as_ref().is_ok_and(|bp| bp.name == name))
-    };
-    let mut sources: Vec<WorkflowSource> = builtins
-        .iter()
-        .filter(|b| !replaced(&b.name))
-        .map(|b| WorkflowSource {
-            origin: Origin::Builtin,
-            workflow: Ok(b.clone()),
-            replaces_builtin: false,
-            label: b.name.clone(),
-        })
-        .collect();
-    sources.append(&mut user);
-    sources
-}
-
-/// The workflows New Task offers: the built-ins, then each user workflow
-/// of `sources` that loaded. One named like a workflow already listed takes
-/// its place.
-pub(crate) fn loaded_workflows(sources: &[WorkflowSource]) -> Vec<Blueprint> {
-    let mut workflows = Blueprint::builtins();
-    for source in sources.iter().filter(|s| s.origin != Origin::Builtin) {
-        let Ok(bp) = &source.workflow else { continue };
-        match workflows.iter_mut().find(|w| w.name == bp.name) {
-            Some(slot) => *slot = bp.clone(),
-            None => workflows.push(bp.clone()),
-        }
-    }
-    workflows
-}
-
-/// A warning per user workflow of `sources` that did not load, and per one
-/// that replaces an earlier user workflow of its name.
-pub(crate) fn workflow_warnings(sources: &[WorkflowSource]) -> Vec<String> {
-    let mut warnings = Vec::new();
-    let mut user_names: Vec<&str> = Vec::new();
-    for source in sources {
-        let Some(path) = source.origin.file() else {
-            continue;
-        };
-        match &source.workflow {
-            Err(e) => warnings.push(format!(
-                "Factory workflow {} did not load ({e}); it is left out.",
-                path.display()
-            )),
-            Ok(bp) if user_names.contains(&bp.name.as_str()) => warnings.push(format!(
-                "Factory workflow {} has the same name as another one; it replaces it.",
-                path.display()
-            )),
-            Ok(bp) => user_names.push(&bp.name),
-        }
-    }
-    warnings
-}
-
-/// The workflow named `name` in `workflows`, else Request to PR (a run from
-/// before snapshots, whose workflow is gone or was named `default`).
-pub(crate) fn workflow_named<'a>(workflows: &'a [Blueprint], name: &str) -> &'a Blueprint {
-    workflows
-        .iter()
-        .find(|w| w.name == name)
-        .or_else(|| workflows.iter().find(|w| w.name == DEFAULT_WORKFLOW))
-        .unwrap_or(&workflows[0])
-}
-
-/// What a start of a workflow that is no longer listed says.
-fn unlisted_workflow_note(workflow: &str) -> String {
-    format!("The factory workflow ‘{workflow}’ is not listed any more.")
-}
-
 /// What a start on a task whose agent (`agent`, as shown) the factory
 /// cannot run says.
 fn unsupported_task_agent_note(agent: &str) -> String {
@@ -1418,246 +1243,6 @@ fn stage_launch_agent(
         return Err(format!("the {stage} stage's agent is not one the factory can run"));
     }
     Ok((kind, flags))
-}
-
-/// What Approve skill does when the skill changed since it was shown, by
-/// what the skill is now ([`::factory::skill_to_review`]).
-#[derive(Debug, PartialEq)]
-pub(crate) enum StaleApproval {
-    /// It is approved as it is now (changed back): verify can start.
-    Retry,
-    /// It needs approving as it is now: the run is held for that.
-    Hold(::factory::SkillReview),
-    /// It could not be read: the run stays as it is.
-    Stay,
-}
-
-pub(crate) fn after_stale_approval(now: std::io::Result<Option<::factory::SkillReview>>) -> StaleApproval {
-    match now {
-        Ok(None) => StaleApproval::Retry,
-        Ok(Some(review)) => StaleApproval::Hold(review),
-        Err(_) => StaleApproval::Stay,
-    }
-}
-
-/// Whether run `run` waits for its verification skill's approval
-/// ([`Run::hold_for_skill`]): its verify stage is held, not yet started.
-pub(crate) fn held_for_skill(run: &Run) -> bool {
-    run.skill_review.is_some() && matches!(run.state, RunState::NeedsYou { .. })
-}
-
-/// Whether run `run`, following `bp`, is asked for its verification
-/// skill's approval up front: its workflow verifies, it has not reached
-/// its verify stage yet (a later verify re-run is the hold's), and it is
-/// under way (not a split idea, whose items verify, nor an item still
-/// waiting its turn, whose worktree is on another item's branch).
-pub(crate) fn early_skill_due(bp: &Blueprint, run: &Run) -> bool {
-    let Some(verify) = bp.verify_stage() else {
-        return false;
-    };
-    let waiting_item = run.item.is_some() && matches!(run.state, RunState::Queued { .. } | RunState::Held { .. });
-    // Once verify has been reached, a later verify re-run is the hold's.
-    let verify_reached = run.attempts.iter().any(|a| a.stage == verify);
-    !verify_reached
-        && run.is_active()
-        && !matches!(run.state, RunState::Split { .. })
-        && !waiting_item
-        && !held_for_skill(run)
-}
-
-/// The verification skill run `run` (on `bp`, in `worktree`) would be held
-/// for when its verify stage starts ([`::factory::skill_to_review`] for repo
-/// `key` in `store`), while it is asked up front ([`early_skill_due`]).
-pub(crate) fn early_skill_review(
-    bp: &Blueprint,
-    run: &Run,
-    worktree: &Path,
-    store: &Path,
-    key: &str,
-) -> std::io::Result<Option<::factory::SkillReview>> {
-    if !early_skill_due(bp, run) {
-        return Ok(None);
-    }
-    ::factory::skill_to_review(worktree, store, key)
-}
-
-/// The skill run `run` (on `bp`) asks the owner to approve: the one its
-/// verify stage is held for, else the one it is asked for up front
-/// ([`early_skill_review`]).
-pub(crate) fn run_skill_review(
-    bp: &Blueprint,
-    run: &Run,
-    worktree: &Path,
-    store: &Path,
-    key: &str,
-) -> std::io::Result<Option<::factory::SkillReview>> {
-    if held_for_skill(run) {
-        return Ok(run.skill_review.clone());
-    }
-    early_skill_review(bp, run, worktree, store, key)
-}
-
-/// The most of a skill's `SKILL.md` its approval card reads and shows (the
-/// kept skill stops growing at 64 KB; a repo's own can be longer).
-pub(crate) const SKILL_SHOWN_MAX: usize = 64 * 1024;
-
-/// A verification skill a run asks the owner to approve, up front or held
-/// at verify, with what its approval card shows ([`skill_ask`]). Worked out
-/// off the UI thread as the board is read, and kept, by run id, until the
-/// next read (`FactoryState::skill_asks`).
-#[derive(Debug, Clone, PartialEq)]
-pub(crate) struct SkillAsk {
-    /// The repo key the skill is approved under.
-    pub key: String,
-    /// The run's worktree, where a repo's own skill is looked for.
-    pub worktree: PathBuf,
-    pub review: ::factory::SkillReview,
-    /// The fingerprint approved for the skill's source when `diff` was
-    /// worked out ([`::factory::approved_fingerprint`]): an approval made
-    /// since, anywhere, works the diff out again ([`ask_reusable`]).
-    pub base: Option<String>,
-    /// What changed since the owner last approved this source's skill;
-    /// `None` shows the whole skill (no approval to compare with, or
-    /// nothing to show).
-    pub diff: Option<::factory::SkillDiff>,
-    /// The skill's `SKILL.md`, at most [`SKILL_SHOWN_MAX`] bytes of it.
-    pub text: String,
-    /// `text` is cut short.
-    pub cut: bool,
-    /// For a repo's own skill, the other files in its folder, which its
-    /// approval covers too (relative paths, `/`-separated, sorted).
-    pub files: Vec<String>,
-    /// Why what is shown can't be approved: it could not be read, or it is
-    /// not what `review` covers (it changed while it was read). Such an ask
-    /// is never offered for approval nor kept for the next read.
-    pub problem: Option<String>,
-}
-
-impl SkillAsk {
-    /// Whether **Approve skill** may approve `review` from this ask: what
-    /// it shows is what `review`'s fingerprint covers.
-    pub(crate) fn approvable(&self) -> bool {
-        self.problem.is_none()
-    }
-}
-
-/// What an early **Approve skill** does, given the skill the card showed
-/// (`shown`) and the run's ask now (`current`).
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) enum EarlyApproval {
-    /// Approve `shown`, exactly.
-    Approve,
-    /// The ask changed since it was drawn (another skill, or one that can't
-    /// be approved): nothing is approved; the card shows it as it is now.
-    Changed,
-    /// Nothing is asked any more (approved elsewhere, or the run moved on).
-    Gone,
-}
-
-pub(crate) fn early_approval(shown: &::factory::SkillReview, current: Option<&SkillAsk>) -> EarlyApproval {
-    match current {
-        None => EarlyApproval::Gone,
-        Some(ask) if ask.review == *shown && ask.approvable() => EarlyApproval::Approve,
-        Some(_) => EarlyApproval::Changed,
-    }
-}
-
-/// What the approval card shows of `review`'s skill for repo `key` in
-/// `store` (the run working in `worktree`), read in one pass
-/// ([`::factory::shown_skill`]): what changed since the last approval, the
-/// start of its `SKILL.md` and, for a repo's own skill, its folder's other
-/// files; `base` is the fingerprint approved for its source as it is worked
-/// out. A diff that cannot be worked out, or that shows nothing, gives way
-/// to the whole skill. A skill that can't be read, or that is not what
-/// `review` covers any more, gives an ask with a `problem` and nothing to
-/// approve; so does a `review` that is not the skill verify would use
-/// ([`::factory::verify_skill`]), whatever path it names.
-pub(crate) fn skill_ask(
-    store: &Path,
-    key: &str,
-    worktree: &Path,
-    review: ::factory::SkillReview,
-    base: Option<String>,
-) -> SkillAsk {
-    let mut ask = SkillAsk {
-        key: key.to_string(),
-        worktree: worktree.to_path_buf(),
-        review,
-        base,
-        diff: None,
-        text: String::new(),
-        cut: false,
-        files: Vec::new(),
-        problem: None,
-    };
-    // Only the skill verify would be handed here, found afresh in the
-    // worktree or the store: a review read from a run's record names a
-    // path any process could have written there.
-    match ::factory::verify_skill(worktree, store, key) {
-        Some((source, path)) if source == ask.review.source && path == ask.review.path => {}
-        Some(_) => {
-            ask.problem = Some(format!(
-                "the run names {}, which is not the verification skill its verify stage would use",
-                ask.review.path.display()
-            ));
-            return ask;
-        }
-        None => {
-            ask.problem = Some("no verification skill is there for its verify stage now".to_string());
-            return ask;
-        }
-    }
-    // Read in one pass, so what shows is what its fingerprint covers.
-    let shown = match ::factory::shown_skill(store, key, &ask.review) {
-        Ok(shown) => shown,
-        Err(e) => {
-            log::warn!("could not read the verification skill {} ({e})", ask.review.path.display());
-            ask.problem = Some(format!("could not read it ({e})"));
-            return ask;
-        }
-    };
-    if shown.fingerprint != ask.review.fingerprint {
-        ask.problem = Some("it changed while it was read; it is read again shortly".to_string());
-        return ask;
-    }
-    ask.diff = shown
-        .diff
-        .filter(|d| !(d.added.is_empty() && d.removed.is_empty() && d.changed_files.is_empty()));
-    (ask.text, ask.cut) = head_text(&shown.text, SKILL_SHOWN_MAX);
-    ask.files = shown.files;
-    ask
-}
-
-/// Whether `known`, an ask worked out by an earlier board read, still
-/// holds for `review`'s skill for repo `key` in `worktree`, with `base` the
-/// fingerprint approved for its source now: the same skill, no approval
-/// since, and it read as that skill (an ask with a problem is read again).
-pub(crate) fn ask_reusable(
-    known: &SkillAsk,
-    review: &::factory::SkillReview,
-    key: &str,
-    worktree: &Path,
-    base: Option<&str>,
-) -> bool {
-    known.approvable()
-        && known.review == *review
-        && known.key == key
-        && known.worktree == worktree
-        && known.base.as_deref() == base
-}
-
-/// The first `max` bytes of `bytes` as text (a character cut in two left
-/// out), and whether there was more.
-pub(crate) fn head_text(bytes: &[u8], max: usize) -> (String, bool) {
-    let cut = bytes.len() > max;
-    let mut head = &bytes[..bytes.len().min(max)];
-    if cut
-        && let Err(e) = std::str::from_utf8(head)
-        && e.error_len().is_none()
-    {
-        head = &head[..e.valid_up_to()];
-    }
-    (String::from_utf8_lossy(head).into_owned(), cut)
 }
 
 /// Whether `bp` has a review stage: an agent stage whose agent is `other`
@@ -2374,7 +1959,7 @@ pub(crate) struct LimitView {
     pub gone: bool,
     /// A limit menu's option typed without Enter, and how long ago.
     pub picked: Option<(u32, Duration)>,
-    /// What its screen shows ([`reset_screen`]), read after the last keys
+    /// What its screen shows ([`reset_screen`](super::factory_screen::reset_screen)), read after the last keys
     /// sent; `None` while there is no such read.
     pub screen: Option<ResetScreen>,
     /// Its agent's signal.
@@ -2386,7 +1971,7 @@ pub(crate) struct LimitView {
     /// ([`ScreenWatch::moved`]).
     pub moved: bool,
     /// A slot under the cap is free for it to continue in, in its turn
-    /// ([`limit_continues`]).
+    /// ([`limit_continues`](super::factory_queue::limit_continues)).
     pub slot_free: bool,
 }
 
@@ -2595,7 +2180,7 @@ pub(crate) fn limit_switch_note(task: &str, stage: &str, from: &AgentKind, to: &
 /// Continue limited `live`: it is running its stage again
 /// ([`Run::continue_after_limit`]), its clocks start over, and what its
 /// screen shows now is stale. `false`, changing nothing, unless limited.
-fn limit_continued(live: &mut LiveRun) -> bool {
+pub(super) fn limit_continued(live: &mut LiveRun) -> bool {
     if !matches!(live.run.state, RunState::Limited { .. }) {
         return false;
     }
@@ -2609,7 +2194,7 @@ fn limit_continued(live: &mut LiveRun) -> bool {
 
 /// Start limited `live`'s stage over in a fresh attempt, as Retry does:
 /// the attempt count before it, and the step.
-fn limit_fresh(live: &mut LiveRun, now: &str) -> (usize, Step) {
+pub(super) fn limit_fresh(live: &mut LiveRun, now: &str) -> (usize, Step) {
     live.limit = LimitWait::default();
     let before = live.run.attempts.len();
     (before, live.run.retry(&live.blueprint, None, now))
@@ -2632,7 +2217,7 @@ fn driven_runs<'a>(
 
 /// The runs whose limit or login park holds their agent's queue
 /// ([`held_agents`]): the [`driven_runs`].
-fn holding_runs<'a>(
+pub(super) fn holding_runs<'a>(
     runs: impl IntoIterator<Item = &'a LiveRun>,
     tasks: &[worktrees::Task],
 ) -> Vec<&'a Run> {
@@ -2721,7 +2306,7 @@ enum GoneAction {
 /// What typing a line to an agent came to: `Some(true)` only when it was
 /// running (`alive`) and the line was `sent`. A send that failed is no
 /// evidence either way (`None`), like an agent that could not be checked.
-fn delivered(alive: Option<bool>, sent: bool) -> Option<bool> {
+pub(super) fn delivered(alive: Option<bool>, sent: bool) -> Option<bool> {
     match alive {
         Some(true) if !sent => None,
         alive => alive,
@@ -2828,7 +2413,7 @@ fn nudge_gone_note(task: &str, stage: &str, alive: Option<bool>) -> String {
 
 /// The note for the handoff's draft PR at `url`: the user may have stopped
 /// the run while the push was in flight.
-fn handoff_note(task: &str, url: &str, stopped: bool) -> String {
+pub(super) fn handoff_note(task: &str, url: &str, stopped: bool) -> String {
     if stopped {
         format!("‘{task}’: stopped, but its draft PR had already been opened: {url}")
     } else {
@@ -2840,7 +2425,7 @@ fn handoff_note(task: &str, url: &str, stopped: bool) -> String {
 /// run another instance drives (`held` false) or an attempt with no agent
 /// tab (a foreman stage, or before its tab opens); starting until the
 /// agent reports (`seen_record`); then quiet for `idle_for`, or working.
-fn agent_watch(
+pub(super) fn agent_watch(
     held: bool,
     has_tab: bool,
     seen_record: bool,
@@ -2859,7 +2444,7 @@ fn agent_watch(
 /// Whether a running stage's agent can take Escape: it has reported
 /// (`seen_record`; Escape at a folder-trust prompt exits Claude Code) and
 /// no answer is being typed into it (Escape could wipe the answer's line).
-fn pause_ready(seen_record: bool, typing_answer: Option<&str>) -> bool {
+pub(super) fn pause_ready(seen_record: bool, typing_answer: Option<&str>) -> bool {
     seen_record && typing_answer.is_none()
 }
 
@@ -2870,7 +2455,7 @@ fn failure_alert(run: &Run) -> bool {
 }
 
 /// The running attempt's stage folder files: `(prompt_path, result_path)`.
-fn attempt_paths(live: &LiveRun) -> Option<(PathBuf, PathBuf)> {
+pub(super) fn attempt_paths(live: &LiveRun) -> Option<(PathBuf, PathBuf)> {
     let cur = live.run.current()?;
     let dir = ::factory::stage_dir(&live.cwd, &live.run.id, &cur.stage, cur.attempt);
     Some((dir.join("prompt.md"), dir.join("result.json")))
@@ -3069,305 +2654,12 @@ pub(crate) fn factory_footer(run_id: &str) -> String {
 }
 
 /// The file extensions proof may have: images and videos.
-const PROOF_EXTENSIONS: [&str; 8] = ["png", "jpg", "jpeg", "gif", "webp", "mp4", "mov", "webm"];
+pub(super) const PROOF_EXTENSIONS: [&str; 8] = ["png", "jpg", "jpeg", "gif", "webp", "mp4", "mov", "webm"];
 /// Of those, the videos, which gh gives no alt text.
-const VIDEO_EXTENSIONS: [&str; 3] = ["mp4", "mov", "webm"];
+pub(super) const VIDEO_EXTENSIONS: [&str; 3] = ["mp4", "mov", "webm"];
 /// The most characters of a proof caption, and of the merge-risk report,
 /// that go into a PR body (GitHub takes 65 536).
-const MAX_CAPTION: usize = 300;
-const MAX_RISK_REPORT: usize = 8000;
-
-/// `text` cut to `max` characters, with `…` after the cut.
-fn capped(text: &str, max: usize) -> String {
-    match text.char_indices().nth(max) {
-        Some((at, _)) => format!("{}…", &text[..at]),
-        None => text.to_string(),
-    }
-}
-
-/// Why proof was not attached when the GitHub CLI is too old to.
-pub(crate) const CANT_ATTACH: &str = "the GitHub CLI here can't attach proof; update gh";
-
-/// What the latest Done attempt of `bp`'s verify stage found; `None` when
-/// `bp` has no verify stage or it never finished.
-pub(crate) fn run_verify_outcome(run: &Run, bp: &Blueprint) -> Option<::factory::VerifyOutcome> {
-    let stage = bp.verify_stage()?;
-    run.attempts
-        .iter()
-        .rev()
-        .filter(|a| a.stage == stage)
-        .find_map(|a| match &a.result {
-            Some(::factory::StageResult::Done { outputs, .. }) => {
-                Some(::factory::verify_outcome(outputs))
-            }
-            _ => None,
-        })
-}
-
-/// One proof file that can be attached: the path the verify stage listed,
-/// its caption, and the file to upload.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub(crate) struct ProofItem {
-    pub(crate) listed: String,
-    pub(crate) caption: String,
-    pub(crate) file: forge::Attachment,
-}
-
-/// The proof files of `outcome` that can be attached, and each one that
-/// can't with why. A file is proof when its path, relative to `cwd`,
-/// resolves (links followed) inside `cwd`'s `.harness/proof/`, names a
-/// file, and has a proof extension; at most [`forge::MAX_ATTACHMENTS`],
-/// each file once.
-fn checked_proof(cwd: &Path, outcome: &::factory::VerifyOutcome) -> (Vec<ProofItem>, Vec<(String, String)>) {
-    let root = std::fs::canonicalize(cwd).ok();
-    let folder = root.as_ref().map(|r| r.join(".harness").join("proof"));
-    let mut items: Vec<ProofItem> = Vec::new();
-    let mut rejected = Vec::new();
-    for proof in &outcome.proof {
-        let listed = one_line(proof.path.trim());
-        let why = (|| {
-            let rel = Path::new(&listed);
-            if listed.is_empty() {
-                return Err("no path given");
-            }
-            if rel.is_absolute() || rel.has_root() {
-                return Err("not a path in the worktree");
-            }
-            let ext = rel
-                .extension()
-                .map(|e| e.to_string_lossy().to_ascii_lowercase())
-                .unwrap_or_default();
-            if !PROOF_EXTENSIONS.contains(&ext.as_str()) {
-                return Err("not an image or video");
-            }
-            // gh reads `<file>#<alt>`: a `#` in the path would cut it short.
-            if listed.contains('#') {
-                return Err("the path has a #");
-            }
-            let (Some(root), Some(folder)) = (&root, &folder) else {
-                return Err("the worktree is gone");
-            };
-            // This guards against an agent's mistakes, not a hostile agent: a
-            // hard link or copy into the folder, or a swap after this check,
-            // still passes.
-            // Joined onto `cwd` as given, not onto the canonical root: a
-            // canonical Windows root is a `\\?\` path, which takes neither
-            // `/` nor `..`.
-            let Ok(resolved) = std::fs::canonicalize(cwd.join(rel)) else {
-                return Err("missing");
-            };
-            if !resolved.starts_with(folder) {
-                return Err("outside .harness/proof/");
-            }
-            if !resolved.is_file() {
-                return Err("not a file");
-            }
-            // Uploaded by its path relative to the worktree, gh's working
-            // directory, with no link left in it: `./.harness/proof/…`, with
-            // `/` on every system. The body references the same file from
-            // its own folder ([`body_ref`]), so gh rewrites the reference
-            // to the upload.
-            let Ok(tail) = resolved.strip_prefix(root) else {
-                return Err("outside .harness/proof/");
-            };
-            let parts: Vec<String> = tail
-                .components()
-                .map(|c| c.as_os_str().to_string_lossy().into_owned())
-                .collect();
-            let file = format!("./{}", parts.join("/"));
-            if file.contains('#') {
-                return Err("the path has a #");
-            }
-            if file.contains(|c: char| c.is_whitespace() || "()[]<>".contains(c)) {
-                return Err("the path has a character a Markdown link can't hold");
-            }
-            let file = PathBuf::from(file);
-            if items.iter().any(|i| i.file.path == file) {
-                return Err("listed twice");
-            }
-            if items.len() >= forge::MAX_ATTACHMENTS {
-                return Err("more than 50 proof files");
-            }
-            let caption = capped(one_line(proof.caption.trim()).trim(), MAX_CAPTION);
-            let caption = if caption.is_empty() { listed.clone() } else { caption };
-            let alt = if VIDEO_EXTENSIONS.contains(&ext.as_str()) {
-                String::new()
-            } else {
-                caption.clone()
-            };
-            Ok(ProofItem {
-                listed: listed.clone(),
-                caption,
-                file: forge::Attachment { path: file, alt },
-            })
-        })();
-        match why {
-            Ok(item) => items.push(item),
-            Err(why) => rejected.push((listed, why.to_string())),
-        }
-    }
-    (items, rejected)
-}
-
-/// The proof files of `outcome` (paths relative to `cwd`) that can be
-/// attached, and a `<path>: <why>` line for each one that can't
-/// ([`checked_proof`]).
-#[cfg(test)]
-pub(crate) fn proof_files(cwd: &Path, outcome: &::factory::VerifyOutcome) -> (Vec<forge::Attachment>, Vec<String>) {
-    let (items, rejected) = checked_proof(cwd, outcome);
-    (
-        items.into_iter().map(|i| i.file).collect(),
-        rejected.into_iter().map(|(path, why)| format!("{path}: {why}")).collect(),
-    )
-}
-
-/// Where the PR body is written for gh to read (`--body-file`), relative to
-/// the worktree: under `.harness/`, so it is never the agent's change, and
-/// off gh's command line, which has a length limit on Windows (R26).
-pub(crate) const PR_BODY_FILE: &str = ".harness/pr-body.md";
-
-/// How the PR body references a proof file attached by `file`
-/// (`./.harness/proof/…`, relative to the worktree, gh's working
-/// directory): relative to the body file's folder, `.harness/`, the way gh
-/// reads a body file's paths, so `./proof/…`. Both name the same file, so
-/// gh rewrites the reference to the upload (R13).
-pub(crate) fn body_ref(file: &Path) -> String {
-    let file = file.to_string_lossy();
-    match file.strip_prefix("./.harness/") {
-        Some(rest) => format!("./{rest}"),
-        None => file.into_owned(),
-    }
-}
-
-/// An attached proof file's lines in the Proof section: its caption, and
-/// under it the image reference gh rewrites to the upload.
-fn proof_line(item: &ProofItem) -> String {
-    let alt = item
-        .caption
-        .replace('\\', "\\\\")
-        .replace('[', "\\[")
-        .replace(']', "\\]");
-    format!("- {}\n  ![{alt}]({})", item.caption, body_ref(&item.file.path))
-}
-
-/// What a run that verified puts in its PR: the verify outcome, the proof
-/// files to attach, and those it can't, with why.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub(crate) struct PrProof {
-    pub(crate) outcome: ::factory::VerifyOutcome,
-    pub(crate) items: Vec<ProofItem>,
-    pub(crate) rejected: Vec<(String, String)>,
-}
-
-impl PrProof {
-    /// `run`'s proof, its files checked in its worktree `cwd`; `None` when
-    /// it has no verify outcome ([`run_verify_outcome`]).
-    pub(crate) fn of(run: &Run, bp: &Blueprint, cwd: &Path) -> Option<Self> {
-        let outcome = run_verify_outcome(run, bp)?;
-        let (items, rejected) = checked_proof(cwd, &outcome);
-        Some(PrProof { outcome, items, rejected })
-    }
-
-    /// The same proof when nothing can be attached: every file is not
-    /// attached, `why`.
-    pub(crate) fn unattached(&self, why: &str) -> Self {
-        let mut rejected: Vec<(String, String)> = self
-            .items
-            .iter()
-            .map(|i| (i.listed.clone(), why.to_string()))
-            .collect();
-        rejected.extend(self.rejected.iter().cloned());
-        PrProof {
-            outcome: self.outcome.clone(),
-            items: Vec::new(),
-            rejected,
-        }
-    }
-
-    /// The files to upload.
-    pub(crate) fn attachments(&self) -> Vec<forge::Attachment> {
-        self.items.iter().map(|i| i.file.clone()).collect()
-    }
-
-    /// The `## Proof` section and the `## Merge risk` section (the risk
-    /// report). The Proof section leads, for an app verify found broken,
-    /// with `Verify found the change broken:` and each problem (with its fix
-    /// when one was given); then `No UI change: <reason>` for a change with
-    /// no UI, `Verify could not run the app: <reason>` for a UI change whose
-    /// app would not start, or `No proof of the UI change.` for one with
-    /// nothing to attach; then each attached file's caption with an inline
-    /// reference to it ([`body_ref`]), and a `Not attached: <path>: <why>`
-    /// line for each file left out.
-    pub(crate) fn sections(&self) -> String {
-        let mut lines = Vec::new();
-        let outcome = &self.outcome;
-        let line = |text: &str| capped(one_line(text.trim()).trim(), MAX_CAPTION);
-        if outcome.works == ::factory::Works::Broken {
-            if outcome.problems.is_empty() {
-                lines.push("Verify found the change broken.".to_string());
-            } else {
-                lines.push("Verify found the change broken:".to_string());
-            }
-            for (problem, fix) in &outcome.problems {
-                match fix.as_deref().map(line).filter(|f| !f.is_empty()) {
-                    Some(fix) => lines.push(format!("- {} (fix: {fix})", line(problem))),
-                    None => lines.push(format!("- {}", line(problem))),
-                }
-            }
-        }
-        let reason = one_line(outcome.ui_reason.trim());
-        if !outcome.ui_change {
-            lines.push(format!("No UI change: {reason}"));
-        } else if outcome.works == ::factory::Works::CouldNotRun {
-            lines.push(match reason.trim() {
-                "" => "Verify could not run the app.".to_string(),
-                reason => format!("Verify could not run the app: {reason}"),
-            });
-        } else if self.items.is_empty() {
-            lines.push("No proof of the UI change.".to_string());
-        }
-        // Each file under its caption: gh replaces the reference to the
-        // file it is given to attach with the upload.
-        for item in &self.items {
-            lines.push(proof_line(item));
-        }
-        for (path, why) in &self.rejected {
-            lines.push(format!("- Not attached: {path}: {why}"));
-        }
-        let section = |heading: &str, text: &str| match text.trim() {
-            "" => heading.to_string(),
-            text => format!("{heading}\n\n{text}"),
-        };
-        format!(
-            "{}\n\n{}",
-            section("## Proof", &lines.join("\n")),
-            section("## Merge risk", &capped(&self.outcome.risk_report, MAX_RISK_REPORT))
-        )
-    }
-
-    /// The listed paths not attached when gh reports `failed` of the files
-    /// it was sent: those left out first, then the failed uploads.
-    fn not_attached(&self, failed: &[PathBuf]) -> Vec<String> {
-        let mut paths: Vec<String> = self.rejected.iter().map(|(p, _)| p.clone()).collect();
-        paths.extend(
-            self.items
-                .iter()
-                .filter(|i| failed.contains(&i.file.path))
-                .map(|i| i.listed.clone()),
-        );
-        paths
-    }
-}
-
-/// The branch `run` works on: an item's `<task branch>-<k>`, else the
-/// task's own branch.
-pub(crate) fn run_branch(run: &Run, task_branch: &str) -> String {
-    match run.item {
-        Some(k) => ::factory::item_branch(task_branch, k),
-        None => task_branch.to_string(),
-    }
-}
-
+pub(super) const MAX_CAPTION: usize = 300;
 /// The branch item `k` is cut from: the task branch (which holds the
 /// idea's spec and plan) for item 1, else the branch of item `k - 1`.
 pub(crate) fn item_source(task_branch: &str, k: u32) -> String {
@@ -3391,15 +2683,6 @@ pub(crate) fn base_ref(item: Option<u32>, task_branch: &str, default_ref: &str) 
         Some(k) if k > 1 => ::factory::item_branch(task_branch, k - 1),
         _ => default_ref.to_string(),
     }
-}
-
-/// What `sync_base` replays an item's own commits from (its `cut`): for
-/// item 2 and up, the run's cut point `cut_from` and the branch below,
-/// `onto`. Item 1 (and a run that is not an item) replays everything its
-/// base lacks, the idea's spec and plan included (R30): `None`, as for a
-/// run with no cut point.
-pub(crate) fn sync_cut<'a>(item: Option<u32>, cut_from: Option<&'a str>, onto: &'a str) -> Option<(&'a str, &'a str)> {
-    cut_from.filter(|_| item.is_some_and(|k| k > 1)).map(|c| (c, onto))
 }
 
 /// Where a task's run reports: the Linear ticket or GitHub issue it came from.
@@ -3497,7 +2780,7 @@ pub(crate) fn stack_pr(
 
 /// The PR `run` opened or left: the `pr_url` of its latest Done attempt
 /// (of any stage) that recorded one.
-fn run_pr_url(run: &Run) -> Option<String> {
+pub(super) fn run_pr_url(run: &Run) -> Option<String> {
     run.attempts.iter().rev().find_map(|a| match &a.result {
         Some(::factory::StageResult::Done { outputs, .. }) => outputs
             .get("pr_url")
@@ -3511,7 +2794,7 @@ fn run_pr_url(run: &Run) -> Option<String> {
 
 /// The plan document an idea's plan stage committed: its latest Done
 /// `plan_path`.
-fn plan_path(idea: &Run) -> Option<String> {
+pub(super) fn plan_path(idea: &Run) -> Option<String> {
     let path = ::factory::value_text(latest_outputs_with(idea, &["plan_path"])?.get("plan_path")?);
     let path = path.trim();
     (!path.is_empty()).then(|| path.to_string())
@@ -3904,1153 +3187,18 @@ pub(crate) fn item_run_id(idea: &str, k: u32) -> String {
     format!("{idea}-item-{k:02}")
 }
 
-/// The note an item that would start on a worktree with uncommitted
-/// changes fails with.
-pub(crate) const DIRTY_TREE_NOTE: &str =
-    "the worktree has uncommitted changes; commit or discard them and Retry";
-
-/// A git error as a run's failure note: git's own message when it gave one
-/// (a refused `branch_from` puts its note there), else the error.
-fn git_note(e: &worktrees::GitError) -> String {
-    match e {
-        worktrees::GitError::Failed { stderr, .. } if !stderr.trim().is_empty() => {
-            stderr.trim().to_string()
-        }
-        other => other.to_string(),
-    }
-}
-
-/// Put the worktree at `dir` on item branch `branch` before the item's
-/// stage starts, and say where the item's own commits start: its cut
-/// point (R29), the head of `from` it sits on. Already on it: nothing to
-/// do (its own work in progress stays), and the cut point is `from`'s
-/// head while the branch holds it, else unknown (`None`, the run keeps
-/// its own). Otherwise the tree must be clean ([`DIRTY_TREE_NOTE`]), and
-/// the branch is cut from `from` (the branch below), or switched to when
-/// it already exists on top of `from`: either way `from`'s head is where
-/// it left it. `Err` is the note the item fails with; the worktree is
-/// left as it was.
-pub(crate) fn prepare_item_branch<R: worktrees::CommandRunner>(
-    git: &GitWorktrees<R>,
-    dir: &Path,
-    branch: &str,
-    from: &str,
-) -> Result<Option<String>, String> {
-    // The factory's own stage files are never the agent's changes.
-    if let Err(e) = git.exclude_locally(dir, &[".harness/"]) {
-        log::warn!("could not exclude .harness/ in {}: {e}", dir.display());
-    }
-    let from_head = git.commit_of(dir, &format!("refs/heads/{from}"));
-    let current = git.current_branch(dir).map_err(|e| git_note(&e))?;
-    if current == branch {
-        return Ok(from_head.filter(|h| git.is_ancestor(dir, h, "HEAD").unwrap_or(false)));
-    }
-    if !git.is_clean(dir).map_err(|e| git_note(&e))? {
-        return Err(DIRTY_TREE_NOTE.to_string());
-    }
-    if !git.ref_exists(dir, &format!("refs/heads/{from}")) {
-        return Err(format!(
-            "the branch \u{2018}{from}\u{2019} is gone, so \u{2018}{branch}\u{2019} cannot be cut from it"
-        ));
-    }
-    git.branch_from(dir, branch, from).map_err(|e| git_note(&e))?;
-    Ok(from_head)
-}
-
-/// The note a `sync_base` that hit conflicts fails with.
-pub(crate) fn sync_conflict_note(base: &str, files: &[String]) -> String {
-    format!(
-        "the branch conflicts with {base}: {}; resolve it and Retry",
-        files.join(", ")
-    )
-}
-
-/// The note a `sync_base` fails with when it finds a rebase already in
-/// progress in the worktree (one a conflict stage left stopped), which it
-/// aborted.
-pub(crate) const MID_REBASE_NOTE: &str =
-    "the branch was left in the middle of a rebase, so the rebase was aborted; Retry";
-
-/// What a `sync_base` job did.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub(crate) enum Synced {
-    /// The branch already had its base.
-    UpToDate,
-    /// The branch was replayed onto its base.
-    Rebased,
-    /// The branch is already on the remote (named), so it was left alone:
-    /// rebasing it would rewrite published commits that a plain push could
-    /// never replace.
-    Published(String),
-    /// The replay stopped on conflicts in these files and was left so, the
-    /// rebase in progress, for the workflow's conflict stage to resolve.
-    Conflict { files: Vec<String> },
-}
-
-impl Synced {
-    /// The outcome the job ends its stage with, the route it picks: the
-    /// conflict route for a conflict left stopped, else the plain one.
-    pub(crate) fn outcome(&self) -> Option<&'static str> {
-        matches!(self, Synced::Conflict { .. }).then_some(::factory::CONFLICT)
-    }
-
-    /// The job's outputs, with `onto` as its `base`. A conflict left
-    /// stopped names its files and the git state instead.
-    pub(crate) fn outputs(&self, onto: &str) -> BTreeMap<String, serde_json::Value> {
-        if let Synced::Conflict { files } = self {
-            return BTreeMap::from([
-                ("base".to_string(), serde_json::json!(onto)),
-                ("files".to_string(), serde_json::json!(files)),
-                ("rebase_in_progress".to_string(), serde_json::json!(true)),
-            ]);
-        }
-        let mut outputs = BTreeMap::from([
-            ("base".to_string(), serde_json::json!(onto)),
-            (
-                "rebased".to_string(),
-                serde_json::json!(*self == Synced::Rebased),
-            ),
-        ]);
-        if let Synced::Published(remote) = self {
-            outputs.insert(
-                "note".to_string(),
-                serde_json::json!(format!("the branch is already on {remote}; not rebased")),
-            );
-        }
-        outputs
-    }
-}
-
-/// A `sync_base` job: fetch `remote` through `net` (killed at its
-/// deadline, so the job always returns and Restack is never held for
-/// good), then rebase the worktree's branch onto `onto` with `git`, and
-/// say what it did with the commit of `onto` it now sits on (resolved once,
-/// after the fetch; `None` when it was left alone). `published`: the
-/// branch left alone when `<remote>/<branch>` exists after the fetch
-/// ([`Synced::Published`]): a task branch, or an item's once its run
-/// opened a PR ([`sync_published`]); an item's branch before then (`None`)
-/// is always rebased. `cut`: for an item above item 1, its run's cut point and
-/// the branch below; only the item's own commits are replayed then (R31,
-/// [`own_commits_from`]), else (no cut point, or not in the branch's
-/// history; item 1) everything `onto` lacks. A conflict is `Err` with
-/// [`sync_conflict_note`], the rebase aborted and the worktree clean;
-/// with `keep_conflict` (the run's workflow has a conflict route on the
-/// stage, [`Blueprint::conflict_route`]) it is left stopped instead, the
-/// rebase in progress, and is [`Synced::Conflict`] with no new commit to
-/// sit on. A rebase already in progress when it starts (one a conflict
-/// stage left) is aborted, and the job fails with [`MID_REBASE_NOTE`]:
-/// mid-rebase, HEAD already sits on the base, which would pass for up to
-/// date.
-#[allow(clippy::too_many_arguments)]
-pub(crate) fn sync_base<R: worktrees::CommandRunner>(
-    git: &GitWorktrees<R>,
-    net: &DeadlineRunner,
-    dir: &Path,
-    remote: &str,
-    onto: &str,
-    published: Option<&str>,
-    cut: Option<(&str, &str)>,
-    keep_conflict: bool,
-) -> Result<(Synced, Option<String>), String> {
-    if abort_left_rebase(git, dir)? {
-        return Err(MID_REBASE_NOTE.to_string());
-    }
-    // A kill before this one is not the fetch's.
-    let _ = net.timed_out();
-    if let Err(e) = GitWorktrees::new(net.clone()).fetch(dir, remote) {
-        return Err(net.timed_out_note("the fetch").unwrap_or_else(|| git_note(&e)));
-    }
-    if published.is_some_and(|b| git.ref_exists(dir, &format!("refs/remotes/{remote}/{b}"))) {
-        return Ok((Synced::Published(remote.to_string()), None));
-    }
-    let at = git
-        .commit_of(dir, onto)
-        .ok_or_else(|| format!("could not find {onto}"))?;
-    let branch = git.current_branch(dir).map_err(|e| git_note(&e))?;
-    let from = cut.and_then(|(cut_from, below)| own_commits_from(git, dir, &branch, Some(cut_from), Some(below)));
-    let outcome = match (&from, keep_conflict) {
-        (from, true) => git.rebase_onto_keep_conflict(dir, &at, from.as_deref()),
-        (Some(from), false) => git.rebase_onto_from(dir, &at, from),
-        (None, false) => git.rebase_onto(dir, &at),
-    };
-    let synced = match outcome.map_err(|e| git_note(&e))? {
-        worktrees::RebaseOutcome::UpToDate => Synced::UpToDate,
-        worktrees::RebaseOutcome::Rebased => Synced::Rebased,
-        worktrees::RebaseOutcome::Conflict { files } if keep_conflict => {
-            return Ok((Synced::Conflict { files }, None));
-        }
-        worktrees::RebaseOutcome::Conflict { files } => return Err(sync_conflict_note(onto, &files)),
-    };
-    Ok((synced, Some(at)))
-}
-
-/// The branch a `sync_base` job of `run` (whose task's branch is
-/// `task_branch`) leaves alone once it is on the remote: a task branch, and
-/// an item's own branch once its run recorded an open PR (a verify again,
-/// or a held run's Retry, goes through sync_base after the PR is open:
-/// rewriting the branch would have its plain push refused). `None`, an
-/// item's branch before its PR, always catches up.
-pub(crate) fn sync_published(run: &Run, bp: &Blueprint, task_branch: &str) -> Option<String> {
-    match run.item {
-        None => Some(task_branch.to_string()),
-        Some(_) => open_pr_url(run, bp).map(|_| run_branch(run, task_branch)),
-    }
-}
-
-/// Abort a rebase left in progress in the worktree at `dir`
-/// ([`GitWorktrees::abort_rebase`]), so it is clean again; whether there
-/// was one.
-pub(crate) fn abort_left_rebase<R: worktrees::CommandRunner>(
-    git: &GitWorktrees<R>,
-    dir: &Path,
-) -> Result<bool, String> {
-    git.abort_rebase(dir).map_err(|e| git_note(&e))
-}
-
-/// [`prepare_item_branch`], unless the worktree is in the middle of a
-/// rebase of the item's own branch `branch` (a conflict its catch-up stage
-/// left stopped for the conflict stage): then nothing runs that would
-/// refuse or disturb it, and the cut point is unknown (`None`, the run
-/// keeps its own).
-pub(crate) fn prepare_item_unless_rebasing<R: worktrees::CommandRunner>(
-    git: &GitWorktrees<R>,
-    dir: &Path,
-    branch: &str,
-    from: &str,
-) -> Result<Option<String>, String> {
-    let rebasing = git.rebase_head_name(dir).map_err(|e| git_note(&e))?;
-    if rebasing.as_deref() == Some(format!("refs/heads/{branch}").as_str()) {
-        return Ok(None);
-    }
-    prepare_item_branch(git, dir, branch, from)
-}
-
-/// Whether a `sync_base` job of `run` that ended with `outcome` left a
-/// rebase no stage will resolve: it kept a conflict, but its attempt no
-/// longer runs (`on_attempts`: the run still has the attempts it had when
-/// the job started). A Stop adds no attempt but ends the run; a Stop and
-/// Retry adds one, whose own sync_base waits for the abort
-/// ([`sync_waits_on_jobs`]).
-/// Whether a deliver stage's read, begun when `run` had `attempts`
-/// attempts, goes on to push, open or mark a PR: the same attempt still
-/// runs. Stop and Mark as done add no attempt but end the run, and then
-/// nothing more is pushed.
-pub(crate) fn deliver_goes_on(run: &Run, attempts: usize) -> bool {
-    run.attempts.len() == attempts && matches!(run.state, RunState::Running { .. })
-}
-
-pub(crate) fn kept_conflict_orphaned(run: &Run, outcome: Option<&str>, on_attempts: bool) -> bool {
-    outcome == Some(::factory::CONFLICT) && !(on_attempts && matches!(run.state, RunState::Running { .. }))
-}
-
-/// Whether `run`, failed (or stopped), may have left a rebase stopped in
-/// its worktree, for the app to abort: it failed at a catch-up stage that
-/// keeps its conflicts ([`Blueprint::conflict_route`]), or at the stage it
-/// hands them to. A run marked done by hand ([`Run::mark_done`]) counts as
-/// ending at its current attempt's stage, as a Stop there would.
-pub(crate) fn may_leave_a_rebase(bp: &Blueprint, run: &Run) -> bool {
-    let stage = match &run.state {
-        RunState::Failed { stage, .. } => stage.as_str(),
-        RunState::Completed if run.marked_done_at.is_some() => match run.current() {
-            Some(a) => a.stage.as_str(),
-            None => return false,
-        },
-        _ => return false,
-    };
-    bp.conflict_route(stage).is_some() || bp.conflict_source(stage).is_some()
-}
-
-/// Whether `run` failed (or was stopped) at a conflict stage of `bp`
-/// ([`Blueprint::conflict_source`]): one loaded so may have left its
-/// rebase, should the app have quit before aborting it.
-pub(crate) fn failed_at_conflict_stage(bp: &Blueprint, run: &Run) -> bool {
-    matches!(&run.state, RunState::Failed { stage, .. } if bp.conflict_source(stage).is_some())
-}
-
-/// Whether `run`, loaded, may have left a rebase no stage will resolve, to
-/// abort once the workspace is built: it failed at a conflict stage
-/// ([`failed_at_conflict_stage`]), or openOrchestra quit during a catch-up
-/// stage with a conflict route, which may have kept a conflict for a
-/// conflict stage that never started (parked as interrupted).
-pub(crate) fn rebase_left_on_load(bp: &Blueprint, run: &Run) -> bool {
-    let interrupted = match &run.state {
-        RunState::NeedsYou { stage, question } => {
-            run.is_stalled()
-                && bp.conflict_route(stage).is_some()
-                && *question == StallCause::Interrupted.question(stage)
-        }
-        _ => false,
-    };
-    interrupted || failed_at_conflict_stage(bp, run)
-}
-
-/// Whether queued run `run` stays in line while an app job on its task's
-/// worktree has not returned (`busy`): a catch-up stage
-/// ([`sync_waits_on_jobs`]), and any item, whose launch first puts the
-/// worktree on its branch: never while a rebase an earlier item left is
-/// being aborted (Mark as done on that item).
-pub(crate) fn queued_waits_on_jobs(run: &Run, bp: &Blueprint, busy: bool) -> bool {
-    sync_waits_on_jobs(run, bp, busy) || (busy && run.item.is_some())
-}
-
-/// Whether `run`'s next launch, its current attempt, is a `sync_base`
-/// stage of `bp` that must wait while an app job on its task's worktree
-/// has not returned (`busy`): its rebase never races one (an abort, a
-/// late job of a stopped attempt).
-pub(crate) fn sync_waits_on_jobs(run: &Run, bp: &Blueprint, busy: bool) -> bool {
-    busy && run
-        .current()
-        .is_some_and(|a| foreman_job_of(bp, &a.stage) == Some(ForemanJob::SyncBase))
-}
-
-/// Whether an item's cut point may move from `old` to `new` (R31): only
-/// forward, onto a commit `old` is under, so a late or stale save never
-/// takes the item below's old work for the item's own. An `old` that marks
-/// nothing (none, not a commit here, or not in the history of the branch
-/// checked out at `dir`, the item's) gives way to any `new`. Restack's own
-/// rebase sets the cut point outright instead: the item then sits on
-/// `new`, a new history.
-pub(crate) fn cut_moves<R: worktrees::CommandRunner>(
-    git: &GitWorktrees<R>,
-    dir: &Path,
-    old: Option<&str>,
-    new: &str,
-) -> bool {
-    let Some(old) = old.and_then(|o| git.commit_of(dir, o)) else {
-        return true;
-    };
-    if !git.is_ancestor(dir, &old, "HEAD").unwrap_or(false) {
-        return true;
-    }
-    git.is_ancestor(dir, &old, new).unwrap_or(false)
-}
-
-/// The cut point a `sync_base` that `synced` an item onto commit `at` gives
-/// the item, whose cut point was `old`: `at`, if the cut point may move
-/// there ([`cut_moves`]). After a rebase it always may: `old` is then under
-/// `at`, or no longer in the branch's history.
-pub(crate) fn synced_cut<R: worktrees::CommandRunner>(
-    git: &GitWorktrees<R>,
-    dir: &Path,
-    old: Option<&str>,
-    synced: &Synced,
-    at: Option<String>,
-) -> Option<String> {
-    match synced {
-        Synced::Rebased | Synced::UpToDate => at.filter(|at| cut_moves(git, dir, old, at)),
-        // Not on its base until the rebase finishes.
-        Synced::Published(_) | Synced::Conflict { .. } => None,
-    }
-}
-
-/// Where an item's own commits start in the branch checked out at `dir`
-/// (R29, R31): its cut point `cut_from` while that is in the branch's
-/// history, moved up to where the branch left `below` (the item below's
-/// branch, by its reflog: [`GitWorktrees::fork_point`]) when that is newer,
-/// a commit past the cut point and in the branch's history. So it only
-/// moves forward: an item moved onto a later commit of the item below (by
-/// hand, or by a Restack whose save was lost) does not replay that commit,
-/// rewritten since. `None` when there is no cut point or it is not in the
-/// branch's history. A git error leaves the cut point as it is.
-///
-/// `None` too (R33) when that fork point is the item's own: HEAD itself
-/// (nothing would be replayed), or a commit `branch`, the item's branch,
-/// was once at by its reflog. The branch below held it only by mistake (a
-/// fast-forward to the item, undone), and moving from there would drop the
-/// item's own commits.
-fn own_commits_from<R: worktrees::CommandRunner>(
-    git: &GitWorktrees<R>,
-    dir: &Path,
-    branch: &str,
-    cut_from: Option<&str>,
-    below: Option<&str>,
-) -> Option<String> {
-    let cut = git.commit_of(dir, cut_from?)?;
-    if !git.is_ancestor(dir, &cut, "HEAD").unwrap_or(false) {
-        return None;
-    }
-    let fork = below
-        .and_then(|b| git.fork_point(dir, b, "HEAD").ok().flatten())
-        .filter(|f| {
-            *f != cut
-                && git.is_ancestor(dir, &cut, f).unwrap_or(false)
-                && git.is_ancestor(dir, f, "HEAD").unwrap_or(false)
-        });
-    if let Some(f) = &fork
-        && (git.commit_of(dir, "HEAD").as_ref() == Some(f) || git.reflog_has_entry(dir, branch, f).unwrap_or(true))
-    {
-        return None;
-    }
-    Some(fork.unwrap_or(cut))
-}
-
-/// The note an action on a run gets while a Restack works its task's
-/// worktree.
-pub(crate) const RESTACKING_NOTE: &str = "Restack is rebasing this task's branches; try again once it is done";
-
-/// How long each of a Restack's network commands (its fetch, a PR read, a
-/// PR base edit) may run before it is killed, as long as a CI read is
-/// given.
-pub(crate) const RESTACK_STEP_TIMEOUT: Duration = CI_READ_TIMEOUT;
-
-/// How long a Restack's push may run before it is killed: longer, as a
-/// pre-push hook may run the tests.
-pub(crate) const RESTACK_PUSH_TIMEOUT: Duration = Duration::from_secs(300);
-
-/// How a [`DeadlineRunner`] makes the command for a program and its
-/// arguments (tests swap in their own).
-/// The config a [`DeadlineRunner::hardened`] git runs with: no hooks, no
-/// fsmonitor and no askpass, whatever the repository's config says, the
-/// same switches the app's own background git queries use.
-const GIT_JOB_HARDENING: &[(&str, &str)] = &[
-    ("core.hooksPath", "/dev/null"),
-    ("core.fsmonitor", "false"),
-    ("core.askPass", ""),
-];
-
-/// Give `cmd` (a git) [`GIT_JOB_HARDENING`] through `GIT_CONFIG_COUNT`,
-/// after any the environment already sets, so every git it starts (a
-/// rebase's own) has it too; and an empty `GIT_ASKPASS`, which git reads
-/// as no askpass at all, before `core.askPass` or `SSH_ASKPASS`.
-fn harden_git(cmd: &mut std::process::Command) {
-    // The count the command will see: its own setting (or removal), else
-    // what it inherits from this process.
-    let own = cmd
-        .get_envs()
-        .find(|(key, _)| *key == "GIT_CONFIG_COUNT")
-        .map(|(_, value)| value.map(|v| v.to_string_lossy().into_owned()));
-    let count = match own {
-        Some(value) => value,
-        None => std::env::var("GIT_CONFIG_COUNT").ok(),
-    };
-    let first: usize = count.and_then(|n| n.parse().ok()).unwrap_or(0);
-    for (i, (key, value)) in GIT_JOB_HARDENING.iter().enumerate() {
-        cmd.env(format!("GIT_CONFIG_KEY_{}", first + i), key);
-        cmd.env(format!("GIT_CONFIG_VALUE_{}", first + i), value);
-    }
-    cmd.env("GIT_CONFIG_COUNT", (first + GIT_JOB_HARDENING.len()).to_string());
-    cmd.env("GIT_ASKPASS", "");
-}
-
-/// The git subcommand in `args`, past git's own options (a read-only
-/// query's `--no-optional-locks -c core.pager=cat …` first).
-fn git_subcommand<'a>(args: &[&'a str]) -> Option<&'a str> {
-    let mut args = args.iter();
-    while let Some(arg) = args.next() {
-        match *arg {
-            // Options whose value is the next argument.
-            "-c" | "-C" => {
-                args.next();
-            }
-            a if a.starts_with('-') => {}
-            a => return Some(a),
-        }
-    }
-    None
-}
-
-type MakeCommand = std::sync::Arc<dyn Fn(&str, &[&str]) -> std::process::Command + Send + Sync>;
-
-/// Runs network commands (git and gh, prompts off) with a deadline:
-/// `limit`, or `push_limit` for a `git push`. A command still running then
-/// is killed with everything it started, and fails with an error saying so;
-/// clones share which deadline was last hit ([`Self::timed_out`]).
-/// [`Self::new`] bounds every command (Restack's network runner, which runs
-/// nothing local); [`Self::network_only`] bounds only a push, a fetch, an
-/// `ls-remote` and `gh`, and leaves local git (a rebase, a checkout and its
-/// hooks) unbounded.
-///
-/// On Unix each command runs in a process group of its own, and the whole
-/// group is killed (`SIGKILL` to the group), hooks and remote helpers with
-/// it. On Windows the tree is killed with `taskkill /T` and the command
-/// with [`std::process::Child::kill`]; a process that left the tree (a
-/// detached launcher or hook) may outlive it there.
-#[derive(Clone)]
-pub(crate) struct DeadlineRunner {
-    limit: Duration,
-    push_limit: Duration,
-    killed: std::sync::Arc<std::sync::Mutex<Option<Duration>>>,
-    make: MakeCommand,
-    /// Checked before every command when set ([`Self::linked`]).
-    link: Option<std::sync::Arc<GitLink>>,
-    /// Only network commands have a deadline; any other runs unbounded.
-    network_only: bool,
-    /// Git runs with no repo-configured program ([`Self::hardened`]).
-    hardened: bool,
-}
-
-impl DeadlineRunner {
-    /// Restack's own: [`RESTACK_STEP_TIMEOUT`], and
-    /// [`RESTACK_PUSH_TIMEOUT`] for a push.
-    pub(crate) fn new() -> Self {
-        let mut runner = Self::with_command(RESTACK_STEP_TIMEOUT, |program, args| {
-            let mut cmd = os_compat::process::command(program);
-            cmd.args(args).env("GIT_TERMINAL_PROMPT", "0");
-            cmd
-        });
-        runner.push_limit = RESTACK_PUSH_TIMEOUT;
-        runner
-    }
-
-    /// Every command, a push too, given `limit`, made with `make`.
-    fn with_command(
-        limit: Duration,
-        make: impl Fn(&str, &[&str]) -> std::process::Command + Send + Sync + 'static,
-    ) -> Self {
-        DeadlineRunner {
-            limit,
-            push_limit: limit,
-            killed: Default::default(),
-            make: std::sync::Arc::new(make),
-            link: None,
-            network_only: false,
-            hardened: false,
-        }
-    }
-
-    /// The factory jobs' own: a push gets [`RESTACK_PUSH_TIMEOUT`], a
-    /// fetch, an `ls-remote` and every `gh` call [`RESTACK_STEP_TIMEOUT`],
-    /// and every other command, local git above all, runs unbounded.
-    pub(crate) fn network_only() -> Self {
-        let mut runner = Self::new();
-        runner.network_only = true;
-        runner
-    }
-
-    /// Archived tasks' Restore's: [`Self::network_only`] (its `ls-remote`
-    /// and fetch of a branch only origin has are bounded, its `worktree add`
-    /// is not), with no askpass either, so a remote wanting credentials
-    /// fails instead of waiting on a prompt nobody sees. The user's own
-    /// hooks still run, as for a new task's `worktree add`.
-    pub(crate) fn restore() -> Self {
-        let mut runner = Self::network_only();
-        let make = runner.make.clone();
-        runner.make = std::sync::Arc::new(move |program, args| {
-            let mut cmd = make(program, args);
-            cmd.env("GIT_ASKPASS", "");
-            cmd
-        });
-        runner
-    }
-
-    /// This runner, with git's hooks, fsmonitor and askpass off when `on`
-    /// ([`GIT_JOB_HARDENING`]), for git and for the git gh runs. For an `unattended` run's jobs: a
-    /// repository's own config and hooks can be written by its agent or
-    /// arrive with the repo, and nobody watches what they run. Off, git
-    /// keeps the user's hooks (pre-push checks, git-lfs).
-    pub(crate) fn hardened(mut self, on: bool) -> Self {
-        self.hardened = on;
-        self
-    }
-
-    /// This runner, refusing every command once the worktree's git link
-    /// is not `link` ([`GitLink::check`]).
-    pub(crate) fn linked(mut self, link: std::sync::Arc<GitLink>) -> Self {
-        self.link = Some(link);
-        self
-    }
-
-    /// The deadline a command was killed at since this was last asked, if
-    /// one was; it is asked once per failure, and once before a Restack's
-    /// fetch, so an earlier kill (a forge's `gh --version` probe) never
-    /// reads as the fetch's.
-    fn timed_out(&self) -> Option<Duration> {
-        self.killed.lock().ok()?.take()
-    }
-
-    /// Why a failed `what` (`the push`) failed when a command was killed
-    /// at its deadline, else `None`.
-    fn timed_out_note(&self, what: &str) -> Option<String> {
-        self.timed_out()
-            .map(|limit| format!("{what} did not finish within {} s", limit.as_secs()))
-    }
-
-    /// The deadline of `program` with `args`: a `git push`'s, and a
-    /// `gh pr create` or `gh pr edit` that attaches files, is
-    /// `push_limit`; with [`Self::network_only`], a command that is not a
-    /// network one has none.
-    fn limit_for(&self, program: &str, args: &[&str]) -> Option<Duration> {
-        let git = program == "git";
-        let sub = if git { git_subcommand(args) } else { None };
-        if sub == Some("push") {
-            return Some(self.push_limit);
-        }
-        // A PR create or edit that uploads attachments may take as long as
-        // a push.
-        let attaching = program == "gh"
-            && args.first() == Some(&"pr")
-            && matches!(args.get(1), Some(&"create" | &"edit"))
-            && args.contains(&"--attach");
-        if attaching {
-            return Some(self.push_limit);
-        }
-        let network = program == "gh" || matches!(sub, Some("fetch" | "ls-remote"));
-        (!self.network_only || network).then_some(self.limit)
-    }
-
-    /// Run `program` with `args` in `cwd`, killed at its deadline. Its
-    /// output is read on threads of its own, so a full pipe never holds it
-    /// up; once it exits, its output is waited for a second at most, so a
-    /// helper it left behind holding the pipes open never holds Restack.
-    fn bounded(&self, cwd: Option<&Path>, program: &str, args: &[&str]) -> std::io::Result<(Option<i32>, String, String)> {
-        use std::io::Read;
-        super::factory_link::check_link(self.link.as_deref())?;
-        let limit = self.limit_for(program, args);
-        let mut cmd = (self.make)(program, args);
-        // gh runs git itself (`gh pr create` checks the worktree with `git
-        // status`), and its git inherits this environment.
-        if self.hardened && matches!(program, "git" | "gh") {
-            harden_git(&mut cmd);
-        }
-        if let Some(dir) = cwd {
-            cmd.current_dir(dir);
-        }
-        cmd.stdin(std::process::Stdio::null())
-            .stdout(std::process::Stdio::piped())
-            .stderr(std::process::Stdio::piped());
-        os_compat::process::own_process_group(&mut cmd);
-        let start = Instant::now();
-        let mut child = cmd.spawn()?;
-        let read = |pipe: Option<Box<dyn Read + Send>>| {
-            let (tx, rx) = std::sync::mpsc::channel();
-            std::thread::spawn(move || {
-                let mut text = Vec::new();
-                if let Some(mut pipe) = pipe {
-                    let _ = pipe.read_to_end(&mut text);
-                }
-                let _ = tx.send(String::from_utf8_lossy(&text).into_owned());
-            });
-            rx
-        };
-        let stdout = read(child.stdout.take().map(|p| Box::new(p) as Box<dyn Read + Send>));
-        let stderr = read(child.stderr.take().map(|p| Box::new(p) as Box<dyn Read + Send>));
-        loop {
-            if let Some(status) = child.try_wait()? {
-                let until = Instant::now() + Duration::from_secs(1);
-                let left = || until.saturating_duration_since(Instant::now());
-                let out = stdout.recv_timeout(left()).unwrap_or_default();
-                let err = stderr.recv_timeout(left()).unwrap_or_default();
-                return Ok((status.code(), out, err));
-            }
-            if limit.is_some_and(|limit| start.elapsed() >= limit) {
-                let limit = limit.unwrap_or_default();
-                os_compat::process::kill_tree(child.id());
-                let _ = child.kill();
-                let _ = child.wait();
-                if let Ok(mut killed) = self.killed.lock() {
-                    *killed = Some(limit);
-                }
-                return Err(std::io::Error::new(
-                    std::io::ErrorKind::TimedOut,
-                    format!("`{program}` did not finish within {} s and was stopped", limit.as_secs()),
-                ));
-            }
-            std::thread::sleep(Duration::from_millis(20));
-        }
-    }
-}
-
-impl worktrees::CommandRunner for DeadlineRunner {
-    fn run(&self, cwd: Option<&Path>, program: &str, args: &[&str]) -> std::io::Result<worktrees::CommandOutput> {
-        let (status, stdout, stderr) = self.bounded(cwd, program, args)?;
-        Ok(worktrees::CommandOutput { status, stdout, stderr })
-    }
-}
-
-impl forge::CommandRunner for DeadlineRunner {
-    fn run(&self, cwd: Option<&Path>, program: &str, args: &[&str]) -> std::io::Result<forge::CommandOutput> {
-        let (status, stdout, stderr) = self.bounded(cwd, program, args)?;
-        Ok(forge::CommandOutput { status, stdout, stderr })
-    }
-}
-
-/// The cut points a Restack noted (`done`), by run: `ids` are the items'
-/// numbers and run ids. Kept whether or not it stopped, as each item's is
-/// noted once it sits on its base.
-pub(crate) fn restack_cut_updates(ids: &[(u32, String)], done: &Result<Restacked, String>) -> Vec<(String, String)> {
-    let Ok(done) = done else {
-        return Vec::new();
-    };
-    done.cut
-        .iter()
-        .filter_map(|(k, cut)| {
-            let id = ids.iter().find(|(i, _)| i == k)?.1.clone();
-            Some((id, cut.clone()))
-        })
-        .collect()
-}
-
-/// The end of a Restack of task `task_id` (named `task`), which has
-/// returned, so nothing of it can still touch the worktree: it no longer
-/// holds the task's runs back, and the note it leaves, with whether it is
-/// a failure's.
-pub(crate) fn restack_ended(
-    restacking: &mut std::collections::HashSet<String>,
-    task_id: &str,
-    task: &str,
-    done: &Result<Restacked, String>,
-) -> (String, bool) {
-    restacking.remove(task_id);
-    restack_note(task, done)
-}
-
-/// What a Restack did: the items it rebased, the items it pushed (with
-/// `--force-with-lease`), the items whose PR it pointed at a new base,
-/// when it stopped early, the item it stopped at with why, and why the
-/// worktree could not go back to its branch, should that ever fail.
-#[derive(Debug, Clone, Default, PartialEq, Eq)]
-pub(crate) struct Restacked {
-    pub rebased: Vec<u32>,
-    pub pushed: Vec<u32>,
-    pub retargeted: Vec<u32>,
-    /// The PRs it pointed at a new base, in order: each one's URL and
-    /// that base.
-    pub based: Vec<(String, String)>,
-    /// Each item's new cut point (R29): the commit it now sits on, for its
-    /// run's `cut_from`, whether or not its push went through.
-    pub cut: Vec<(u32, String)>,
-    pub stopped: Option<(u32, String)>,
-    pub not_back: Option<String>,
-}
-
-/// The note Restack stops at item `k` with when its branch has commits on
-/// the remote that are not here (R15).
-pub(crate) fn remote_only_note(k: u32) -> String {
-    format!("item {k}'s branch has commits on the remote that aren't here; bring them in and Restack")
-}
-
-/// The note Restack stops at item `k` with when nothing tells its own
-/// commits from the old ones of the item below (R29, R31): its run has no
-/// cut point, or that point is not in its history; a merge is among the
-/// commits it would replay; or, just above a merged item, they start on
-/// commits its branch gained after the merge ([`restack_from`]).
-pub(crate) fn unclear_base_note(k: u32) -> String {
-    format!("item {k}'s base can't be told apart from the item below's old work; rebase it by hand and Restack")
-}
-
-/// The note Restack stops at item `k` with when its push failed, with
-/// git's `stderr`: the lease refused it (the branch changed on the remote
-/// after Restack's fetch), or it failed some other way.
-pub(crate) fn push_refused_note(k: u32, stderr: &str) -> String {
-    if stderr.contains("stale info") || stderr.contains("[rejected]") {
-        format!(
-            "item {k}'s branch changed on the remote while Restack ran; it is rebased here but not pushed: {stderr}"
-        )
-    } else {
-        format!("item {k}'s branch is rebased here but could not be pushed: {stderr}")
-    }
-}
-
-/// Restack the items of the chain on task branch `task_branch` in the
-/// worktree at `dir`: `items` are each item's number, the PR its run
-/// opened and its cut point. Local git runs through `git`; the fetch and
-/// pushes through `net`, and `forge` (which should run on `net` too), each
-/// killed at its deadline. Fetches once, first, then reads each PR's state
-/// and each branch's tip, brings each branch that is only behind its
-/// remote up to it (a fast-forward, R23), then follows [`restack_plan`].
-/// Each step switches to the item's branch and, by R15, R17, R29 and R31:
-/// - stops when its branch on the remote has commits with no equivalent
-///   here past the nearest merged PR below ([`remote_only_note`]);
-/// - rebases it onto its base's commit, replaying only its own commits
-///   (`git rebase --onto <base> <cut point>`, the cut point moved up to
-///   where it left the item below when that is newer, [`restack_from`], so
-///   neither a squash-merged PR below nor the item below's old commits are
-///   replayed again), or stops when nothing tells them apart
-///   ([`unclear_base_note`]); and notes its new cut point (`cut`): that
-///   commit, set outright after a rebase, else only moved forward;
-/// - pushes it with `--force-with-lease` when it is on the remote and
-///   differs from it (a refusal stops it, [`push_refused_note`]);
-/// - points its PR at its new base when the PR below merged.
-///
-/// The first conflict, refusal, failure or command killed at its deadline
-/// stops it at that item, nothing above rebased or pushed (a conflict's
-/// rebase aborted; a fast-forward made before the plan stays). The
-/// worktree goes back to the branch it was on, whatever happened. `Err`
-/// before anything was touched: a worktree with changes,
-/// not on a branch, with no remote to fetch, a fetch that failed, or a PR
-/// whose state could not be read.
-pub(crate) fn restack<R: worktrees::CommandRunner>(
-    git: &GitWorktrees<R>,
-    net: &DeadlineRunner,
-    forge: &impl Forge,
-    dir: &Path,
-    task_branch: &str,
-    items: &[RestackItem],
-) -> Result<Restacked, String> {
-    if let Err(e) = git.exclude_locally(dir, &[".harness/"]) {
-        log::warn!("could not exclude .harness/ in {}: {e}", dir.display());
-    }
-    let home = git.current_branch(dir).map_err(|e| git_note(&e))?;
-    if home == "HEAD" {
-        return Err("the worktree is not on a branch".to_string());
-    }
-    if !git.is_clean(dir).map_err(|e| git_note(&e))? {
-        return Err(DIRTY_TREE_NOTE.to_string());
-    }
-    let remote = git
-        .default_remote(dir)
-        .ok_or_else(|| "the repository has no remote to fetch from".to_string())?;
-    let default = git.default_branch(dir).map_err(|e| git_note(&e))?;
-    let net_git = GitWorktrees::new(net.clone());
-    // A kill before this one (say, of the forge's `gh --version` probe) is
-    // not the fetch's.
-    let _ = net.timed_out();
-    // The one fetch: every branch tip and PR state below is read after it.
-    if let Err(e) = net_git.fetch(dir, &remote) {
-        return Err(net.timed_out_note("the fetch").unwrap_or_else(|| git_note(&e)));
-    }
-    let mut prs = Vec::with_capacity(items.len());
-    // Each PR's base as read: one already on its new base is not pointed
-    // there again.
-    let mut pr_bases = std::collections::HashMap::new();
-    for RestackItem { k, pr_url, cut_from } in items {
-        // A PR not found is not merged; one that cannot be read stops it
-        // before anything moves, as a merged one taken for open would be
-        // rebased and its next left on it.
-        let (merged, merged_head) = match pr_url.as_deref().map(|url| forge.pr_head_checks(dir, url)) {
-            None | Some(Ok(None)) => (false, None),
-            Some(Ok(Some(pr))) => {
-                let merged = pr.state == forge::PrState::Merged;
-                let head = Some(pr.head.trim().to_string()).filter(|h| merged && !h.is_empty());
-                let base = pr.base.trim();
-                if !base.is_empty() {
-                    pr_bases.insert(*k, base.to_string());
-                }
-                (merged, head)
-            }
-            Some(Err(e)) => {
-                return Err(net
-                    .timed_out_note(&format!("reading the PR of item {k}"))
-                    .unwrap_or_else(|| format!("could not read the PR of item {k}: {}", forge_error_text(&e))));
-            }
-        };
-        prs.push((*k, pr_url.clone(), merged, merged_head, cut_from.clone()));
-    }
-    // Every tip before anything moves: a merged item's is where the item
-    // above looks for remote-only commits past (R17).
-    let branches: Vec<ItemBranch> = prs
-        .into_iter()
-        .map(|(k, pr_url, merged, merged_head, cut_from)| {
-            let branch = ::factory::item_branch(task_branch, k);
-            let tip = git.commit_of(dir, &format!("refs/heads/{branch}"));
-            ItemBranch {
-                k,
-                exists: tip.is_some(),
-                branch,
-                merged,
-                pr_url,
-                tip,
-                merged_head,
-                cut_from,
-            }
-        })
-        .collect();
-    // R23: a branch only behind its remote (a commit made on GitHub) is
-    // brought up to it, rewriting nothing, so the item above is moved onto
-    // the change. A diverged branch is left to R15's stop.
-    for item in branches.iter().filter(|i| i.exists) {
-        let tracking = format!("refs/remotes/{remote}/{}", item.branch);
-        if let Err(e) = git.fast_forward(dir, &item.branch, &tracking) {
-            log::warn!("could not bring {} up to {remote}: {}", item.branch, git_note(&e));
-        }
-    }
-    let mut done = Restacked::default();
-    for step in restack_plan(&branches) {
-        let net = (&net_git, net);
-        let pr_base = pr_bases.get(&step.k).map(String::as_str);
-        if let Err(note) = restack_step(git, net, forge, dir, (&remote, &default), &step, pr_base, &mut done) {
-            done.stopped = Some((step.k, note));
-            break;
-        }
-    }
-    if git.current_branch(dir).ok().as_deref() != Some(home.as_str())
-        && let Err(e) = git.switch(dir, &home)
-    {
-        done.not_back = Some(format!(
-            "could not switch back to \u{2018}{home}\u{2019}: {}",
-            git_note(&e)
-        ));
-    }
-    Ok(done)
-}
-
-/// One step of [`restack`], noted in `done` as it goes: `remote` and its
-/// `default` branch; `pr_base`, the base the item's PR had when read.
-/// `Err` is why it stopped at this item.
-#[allow(clippy::too_many_arguments)]
-fn restack_step<R: worktrees::CommandRunner>(
-    git: &GitWorktrees<R>,
-    (net_git, net): (&GitWorktrees<DeadlineRunner>, &DeadlineRunner),
-    forge: &impl Forge,
-    dir: &Path,
-    (remote, default): (&str, &str),
-    step: &RestackStep,
-    pr_base: Option<&str>,
-    done: &mut Restacked,
-) -> Result<(), String> {
-    let k = step.k;
-    let (onto, onto_ref, base) = match &step.onto {
-        RestackOnto::Branch(b) => (b.clone(), format!("refs/heads/{b}"), b.clone()),
-        RestackOnto::Default => (
-            format!("{remote}/{default}"),
-            format!("refs/remotes/{remote}/{default}"),
-            default.to_string(),
-        ),
-    };
-    // The commit it goes onto, by the base's full name (a tag named like it
-    // is not it), resolved once: the rebase, and the cut point noted after,
-    // are exactly this commit (R31).
-    let at = git
-        .commit_of(dir, &onto_ref)
-        .ok_or_else(|| format!("could not find {onto}"))?;
-    let local = format!("refs/heads/{}", step.branch);
-    let on_remote = git.commit_of(dir, &format!("refs/remotes/{remote}/{}", step.branch));
-    git.switch(dir, &step.branch).map_err(|e| git_note(&e))?;
-    // R15: commits that are only on the remote (a review's suggestion, an
-    // "Update branch", a push from elsewhere) are never pushed over. The
-    // remote's work counts as here when this branch once held it (R20: its
-    // reflog shows it, so the rewrite of it was ours), or when every commit
-    // of it has an equivalent here, past the nearest merged PR below when
-    // the remote branch still holds it (R17: that PR's own commits went in
-    // squashed, so none of them has an equivalent here).
-    if let (Some(r), Some(p)) = (&on_remote, git.commit_of(dir, &local))
-        && !git.is_ancestor(dir, r, &p).map_err(|e| git_note(&e))?
-        && !git.reflog_holds(dir, &step.branch, r).map_err(|e| git_note(&e))?
-    {
-        let limit = step
-            .merged_below
-            .iter()
-            .find(|m| git.commit_of(dir, m).is_some())
-            .filter(|m| git.is_ancestor(dir, m, r).unwrap_or(false));
-        if !git.cherry(dir, &p, r, limit.map(String::as_str)).map_err(|e| git_note(&e))?.is_empty() {
-            return Err(remote_only_note(k));
-        }
-    }
-    // Already on its base: nothing to replay, so no base to find.
-    let outcome = if git.is_ancestor(dir, &at, "HEAD").map_err(|e| git_note(&e))? {
-        worktrees::RebaseOutcome::UpToDate
-    } else {
-        match restack_from(git, dir, step, &at)?.as_deref() {
-            Some(from) => git.rebase_onto_from(dir, &at, from),
-            None => git.rebase_onto(dir, &at),
-        }
-        .map_err(|e| git_note(&e))?
-    };
-    // The item now sits on its base: everything past it is its own (R29).
-    // Noted before the push, so it is kept even if the push fails. Rebased,
-    // it is a new history, and the cut point is set outright; already
-    // there, it only moves forward (R31).
-    let cut = match outcome {
-        worktrees::RebaseOutcome::Conflict { files } => return Err(sync_conflict_note(&onto, &files)),
-        worktrees::RebaseOutcome::UpToDate => cut_moves(git, dir, step.cut_from.as_deref(), &at),
-        worktrees::RebaseOutcome::Rebased => {
-            done.rebased.push(k);
-            true
-        }
-    };
-    if cut && step.cut_from.as_ref() != Some(&at) {
-        done.cut.push((k, at));
-    }
-    // Pushed when it is on the remote and differs from it: everything the
-    // remote has that is not here has its equivalent here (checked above).
-    if let Some(r) = &on_remote
-        && git.commit_of(dir, &local).as_ref() != Some(r)
-    {
-        // Leased on `r`, the tip examined above: the remote-tracking ref may
-        // have moved since (every worktree's fetches move it), to commits
-        // this step never looked at.
-        if let Err(e) = net_git.push_force_with_lease(dir, remote, &step.branch, r) {
-            return Err(net
-                .timed_out_note("the push")
-                .unwrap_or_else(|| push_refused_note(k, &git_note(&e))));
-        }
-        done.pushed.push(k);
-    }
-    if let Some(url) = step.retarget.as_ref().filter(|_| pr_base != Some(base.as_str())) {
-        if let Err(e) = forge.edit_pr_base(dir, url, &base) {
-            return Err(net
-                .timed_out_note("the PR base edit")
-                .unwrap_or_else(|| forge_error_text(&e)));
-        }
-        done.retargeted.push(k);
-        done.based.push((url.clone(), base));
-    }
-    Ok(())
-}
-
-/// The commit above which `step`'s item has its own commits, the ones a
-/// rebase onto `at` (the commit of its base) replays (R29, R31): its run's
-/// cut point, or where it left the item below when that is newer
-/// ([`own_commits_from`]). Item 1 replays everything the default branch
-/// lacks, the idea's spec and plan included (`None`, a plain rebase, R30).
-/// `Err` (the note to stop at it with, [`unclear_base_note`]) when nothing
-/// tells the item's own work from the old work of the item below:
-/// - there is no cut point (a run from before they were kept), or it is
-///   not in the item's history;
-/// - a merge is among the commits past its cut point (GitHub's "Update
-///   branch"): a rebase flattens it, replaying with it the commits of the
-///   item below it brought in, which may have been rewritten since;
-/// - just above a merged item, those commits start past the head its PR
-///   merged at, on commits the default branch lacks: commits its branch
-///   gained after the merge, which the rebase would drop.
-fn restack_from<R: worktrees::CommandRunner>(
-    git: &GitWorktrees<R>,
-    dir: &Path,
-    step: &RestackStep,
-    at: &str,
-) -> Result<Option<String>, String> {
-    if step.k == 1 {
-        return Ok(None);
-    }
-    let unclear = || unclear_base_note(step.k);
-    let from = own_commits_from(git, dir, &step.branch, step.cut_from.as_deref(), step.below.as_deref()).ok_or_else(unclear)?;
-    // Past the cut point as recorded, which `from` is at or past.
-    let cut = step.cut_from.as_deref().unwrap_or(&from);
-    if git.has_merge_between(dir, cut, "HEAD").unwrap_or(true) {
-        return Err(unclear());
-    }
-    let late = step
-        .merged_head
-        .as_deref()
-        .and_then(|h| git.commit_of(dir, h))
-        .is_some_and(|head| {
-            head != from
-                && git.is_ancestor(dir, &head, &from).unwrap_or(true)
-                && !git.is_ancestor(dir, &from, at).unwrap_or(false)
-        });
-    if late {
-        return Err(unclear());
-    }
-    Ok(Some(from))
-}
-
-/// The note a Restack of task `task` leaves, and whether it is a failure's.
-/// Once it went through: `Restack: ` and what it did (`rebased and pushed
-/// items 2 and 3; based PR #5 on main`), or `Restack: the stack is
-/// already up to date`. Where it stopped: what it did, then the item it
-/// stopped at and why, under the task's name.
-pub(crate) fn restack_note(task: &str, done: &Result<Restacked, String>) -> (String, bool) {
-    let done = match done {
-        Ok(done) => done,
-        Err(why) => return (format!("‘{task}’: Restack did not start: {why}"), true),
-    };
-    let parts = restack_done_list(done);
-    let mut note = match (&done.stopped, parts.is_empty()) {
-        (None, true) => "Restack: the stack is already up to date".to_string(),
-        (None, false) => format!("Restack: {}", parts.join("; ")),
-        (Some((k, why)), true) => format!("‘{task}’: Restack stopped at item {k}: {why}"),
-        (Some((k, why)), false) => format!(
-            "‘{task}’: Restack {}, then stopped at item {k}: {why}",
-            parts.join("; ")
-        ),
-    };
-    if let Some(why) = &done.not_back {
-        note.push_str(&format!("; {why}"));
-    }
-    (note, done.stopped.is_some() || done.not_back.is_some())
-}
-
-/// What a Restack did, part by part: `rebased and pushed items 2 and 3`,
-/// `rebased item 1`, `pushed item 4` (a push of a branch rebased earlier,
-/// whose push failed then), `based PR #5 on main`.
-fn restack_done_list(done: &Restacked) -> Vec<String> {
-    let items = |ks: &[u32]| {
-        let s = if ks.len() == 1 { "" } else { "s" };
-        let ks: Vec<String> = ks.iter().map(u32::to_string).collect();
-        format!("item{s} {}", and_list(&ks))
-    };
-    let pushed = |k: &u32| done.pushed.contains(k);
-    let both: Vec<u32> = done.rebased.iter().copied().filter(pushed).collect();
-    let rebased_only: Vec<u32> = done.rebased.iter().copied().filter(|k| !pushed(k)).collect();
-    let pushed_only: Vec<u32> = done
-        .pushed
-        .iter()
-        .copied()
-        .filter(|k| !done.rebased.contains(k))
-        .collect();
-    let mut parts = Vec::new();
-    if !both.is_empty() {
-        parts.push(format!("rebased and pushed {}", items(&both)));
-    }
-    if !rebased_only.is_empty() {
-        parts.push(format!("rebased {}", items(&rebased_only)));
-    }
-    if !pushed_only.is_empty() {
-        parts.push(format!("pushed {}", items(&pushed_only)));
-    }
-    // The PRs pointed at a new base, by base, in order: `PR #5`, `PRs #5
-    // and #7`, or by item for a URL with no number.
-    let mut bases: Vec<&str> = Vec::new();
-    for (_, base) in &done.based {
-        if !bases.contains(&base.as_str()) {
-            bases.push(base);
-        }
-    }
-    for base in bases {
-        let prs: Vec<(Option<u64>, u32)> = done
-            .based
-            .iter()
-            .zip(&done.retargeted)
-            .filter(|((_, b), _)| b == base)
-            .map(|((url, _), k)| (super::factory_board::pr_number(url), *k))
-            .collect();
-        let named = if prs.iter().all(|(n, _)| n.is_some()) {
-            let s = if prs.len() == 1 { "" } else { "s" };
-            let ns: Vec<String> = prs.iter().filter_map(|(n, _)| n.map(|n| format!("#{n}"))).collect();
-            format!("PR{s} {}", and_list(&ns))
-        } else {
-            let s = if prs.len() == 1 { "" } else { "s" };
-            let ks: Vec<u32> = prs.iter().map(|(_, k)| *k).collect();
-            format!("the PR{s} of {}", items(&ks))
-        };
-        parts.push(format!("based {named} on {base}"));
-    }
-    parts
-}
-
-/// `a`, `a and b`, `a, b and c`.
-fn and_list(words: &[String]) -> String {
-    match words {
-        [] => String::new(),
-        [one] => one.clone(),
-        [rest @ .., last] => format!("{} and {last}", rest.join(", ")),
-    }
-}
-
-/// The ref a run that is not an item (and item 1) catches up with:
-/// `<remote>/<default branch>`, with the remote. `None` without a remote.
-pub(crate) fn default_base<R: worktrees::CommandRunner>(
-    git: &GitWorktrees<R>,
-    dir: &Path,
-) -> Option<(String, String)> {
-    let remote = git.default_remote(dir)?;
-    let default = git.default_branch(dir).ok()?;
-    let base = format!("{remote}/{default}");
-    Some((remote, base))
-}
-
-/// A forge error as the run bar and its note show it.
-pub(crate) fn forge_error_text(e: &forge::ForgeError) -> String {
-    match e {
-        forge::ForgeError::Unavailable => {
-            "the GitHub CLI (gh) is not installed or not signed in".to_string()
-        }
-        other => other.to_string(),
-    }
-}
-
 /// The link a note shows for `pr`: its URL, else its number.
-fn pr_link(pr: &forge::PrInfo) -> String {
+pub(super) fn pr_link(pr: &forge::PrInfo) -> String {
     pr.url.clone().unwrap_or_else(|| format!("#{}", pr.number))
 }
 
 /// The branch's pull request when it is still open (a draft counts).
-fn live_pr(found: Result<Option<forge::PrInfo>, forge::ForgeError>) -> Option<String> {
+pub(super) fn live_pr(found: Result<Option<forge::PrInfo>, forge::ForgeError>) -> Option<String> {
     live_pr_info(found).map(|pr| pr_link(&pr))
 }
 
 /// [`live_pr`]'s pull request itself.
-fn live_pr_info(found: Result<Option<forge::PrInfo>, forge::ForgeError>) -> Option<forge::PrInfo> {
+pub(super) fn live_pr_info(found: Result<Option<forge::PrInfo>, forge::ForgeError>) -> Option<forge::PrInfo> {
     found
         .ok()
         .flatten()
@@ -5059,21 +3207,11 @@ fn live_pr_info(found: Result<Option<forge::PrInfo>, forge::ForgeError>) -> Opti
 
 /// What a PR job asks of its runner's deadlines: [`DeadlineRunner`]'s, or
 /// none (`()`, in tests).
-trait Deadlines {
+pub(super) trait Deadlines {
     /// Forget a deadline hit before now.
     fn clear(&self);
     /// Why `what` failed when a command was killed at its deadline.
     fn note(&self, what: &str) -> Option<String>;
-}
-
-impl Deadlines for DeadlineRunner {
-    fn clear(&self) {
-        let _ = self.timed_out();
-    }
-
-    fn note(&self, what: &str) -> Option<String> {
-        self.timed_out_note(what)
-    }
 }
 
 impl Deadlines for () {
@@ -5102,396 +3240,12 @@ fn open_or_find_pr(
 /// if it could not, the note for a PR the owner opened whose body was
 /// left as it is, and whether the request's body went to the PR.
 #[derive(Debug, Clone, PartialEq, Eq)]
-struct Opened {
-    url: String,
-    failed: Vec<PathBuf>,
-    note: Option<String>,
-    kept: Option<&'static str>,
-    body_sent: bool,
-}
-
-/// The note for proof added to a PR the owner opened by hand, whose body
-/// the factory leaves as it is (R25).
-pub(crate) const KEPT_THEIR_BODY: &str = "added proof to a PR you opened; its description was left as you wrote it";
-
-/// The note for a PR the owner opened by hand when there was no proof file
-/// to add to it: nothing was changed.
-pub(crate) const FOUND_THEIR_PR: &str = "found a PR you opened; its description was left as you wrote it";
-
-/// [`open_or_find_pr`], with the PR's link and the attachments of `req`
-/// that did not reach it: a create's failed uploads, or every one when the
-/// create failed and the PR was found after. With `edit` (a run that
-/// verified), a PR already open gets `req`'s
-/// attachments ([`Forge::edit_pr_proof`]), and `req`'s body too when its
-/// own body, read first, carries any factory run's footer
-/// ([`FACTORY_FOOTER_MARK`], R25, R27). A PR the owner opened
-/// (or whose body could not be read) keeps its body: gh appends the files
-/// to it, the `kept` note saying so, and nothing is sent when there is no
-/// file. An edit that fails leaves the PR as it was and the stage goes on,
-/// every attachment not attached and the `note` saying why. `net`'s
-/// deadlines name what was killed: a create (whose note replaces its own
-/// error) or the edit.
-fn open_or_find_pr_with(
-    forge: &impl Forge,
-    cwd: &Path,
-    req: &forge::CreatePrRequest,
-    edit: bool,
-    net: &impl Deadlines,
-) -> Result<Opened, String> {
-    let all = || req.attach.iter().map(|a| a.path.clone()).collect::<Vec<_>>();
-    let opened = |url: String, failed: Vec<PathBuf>, body_sent: bool| Opened {
-        url,
-        failed,
-        note: None,
-        kept: None,
-        body_sent,
-    };
-    if let Some(pr) = live_pr_info(forge.pr_for_branch(cwd, &req.branch)) {
-        if !edit {
-            return Ok(opened(pr_link(&pr), Vec::new(), false));
-        }
-        let target = pr.url.clone().unwrap_or_else(|| pr.number.to_string());
-        net.clear();
-        let ours = forge
-            .pr_body(cwd, &target)
-            .inspect_err(|e| log::warn!("factory: could not read the PR's body, so it is left as it is: {e}"))
-            .is_ok_and(|body| body.contains(FACTORY_FOOTER_MARK));
-        // A read killed at its deadline is not the edit's.
-        net.clear();
-        if !ours && req.attach.is_empty() {
-            return Ok(Opened {
-                kept: Some(FOUND_THEIR_PR),
-                ..opened(pr_link(&pr), Vec::new(), false)
-            });
-        }
-        let body = ours.then_some(req.body.as_str());
-        return Ok(match forge.edit_pr_proof(cwd, &target, body, &req.attach) {
-            Ok(failed) => Opened {
-                kept: (!ours).then_some(KEPT_THEIR_BODY),
-                ..opened(pr_link(&pr), failed, ours)
-            },
-            Err(e) => {
-                let why = net.note("it").unwrap_or_else(|| forge_error_text(&e));
-                Opened {
-                    note: Some(format!("couldn't update the PR's proof ({why})")),
-                    ..opened(pr_link(&pr), all(), false)
-                }
-            }
-        });
-    }
-    net.clear();
-    match forge.create_pr(cwd, req) {
-        Ok(pr) => Ok(opened(pr_link(&pr), pr.attach_failed, true)),
-        Err(e) => {
-            let note = net.note("opening the PR");
-            live_pr(forge.pr_for_branch(cwd, &req.branch))
-                .map(|url| opened(url, all(), false))
-                .ok_or_else(|| note.unwrap_or_else(|| forge_error_text(&e)))
-        }
-    }
-}
-
-/// The PR body `body` (as GitHub has it now, after a partial upload
-/// rewrote the references to the files that uploaded) with each of
-/// `failed`'s files taken out of the Proof section, its caption and its
-/// image reference (which would show a broken image), and named on a
-/// `Not attached: <path>: <why>` line instead, at the end of the section.
-/// The text is otherwise kept as it is, line endings made `\n`.
-fn without_failed_uploads(body: &str, failed: &[&ProofItem], why: &str) -> String {
-    let mut lines: Vec<String> = body.lines().map(String::from).collect();
-    let mut moved = Vec::new();
-    for item in failed {
-        let reference = format!("]({})", body_ref(&item.file.path));
-        let Some(at) = lines
-            .iter()
-            .position(|l| l.trim_start().starts_with("![") && l.trim_end().ends_with(&reference))
-        else {
-            continue;
-        };
-        lines.remove(at);
-        if at > 0 && lines[at - 1] == format!("- {}", item.caption) {
-            lines.remove(at - 1);
-        }
-        moved.push(format!("- Not attached: {}: {why}", item.listed));
-    }
-    if moved.is_empty() {
-        return body.to_string();
-    }
-    // Before the blank lines that end the Proof section.
-    let risk = lines.iter().position(|l| l == "## Merge risk").unwrap_or(lines.len());
-    let mut at = risk;
-    while at > 0 && lines[at - 1].trim().is_empty() {
-        at -= 1;
-    }
-    lines.splice(at..at, moved);
-    let mut text = lines.join("\n");
-    if body.ends_with('\n') {
-        text.push('\n');
-    }
-    text
-}
-
-/// Why a proof file the PR create or edit could not upload is not attached.
-const UPLOAD_FAILED: &str = "the upload failed";
-
-/// What a PR job hands its run that verified, beside the request: its
-/// proof, and the same request with nothing attached, for a GitHub CLI
-/// that can't attach.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub(crate) struct PlanProof {
-    pub(crate) proof: PrProof,
-    pub(crate) unattached: forge::CreatePrRequest,
-}
-
-/// The PR a job opens or finds ([`PrPlan::req`]), with the proof of a run
-/// that verified.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub(crate) struct PrPlan {
-    pub(crate) req: forge::CreatePrRequest,
-    pub(crate) proof: Option<PlanProof>,
-}
-
-/// The PR job's plan: the request `build` makes with `proof`, and for a
-/// run that verified, the one it makes with nothing attached
-/// ([`CANT_ATTACH`]). `None` when there is nothing to open.
-fn pr_plan(
-    proof: Option<PrProof>,
-    build: impl Fn(Option<&PrProof>) -> Result<Option<forge::CreatePrRequest>, String>,
-) -> Result<Option<PrPlan>, String> {
-    let Some(req) = build(proof.as_ref())? else {
-        return Ok(None);
-    };
-    let proof = match proof {
-        Some(proof) => {
-            let unattached = build(Some(&proof.unattached(CANT_ATTACH)))?.unwrap_or_else(|| req.clone());
-            Some(PlanProof { proof, unattached })
-        }
-        None => None,
-    };
-    Ok(Some(PrPlan { req, proof }))
-}
-
-/// What a PR job did: the PR's link, and for a run that verified, what of
-/// its proof reached the PR.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub(crate) struct Delivered {
-    pub(crate) url: String,
-    pub(crate) proof: Option<ProofReport>,
-}
-
-/// How many proof files reached the PR, the listed paths of those that
-/// did not, whether the GitHub CLI here could not attach at all, why the
-/// proof of a PR already open (or its body after a partial upload) could
-/// not be updated, if it could not, and the note for a PR the owner opened
-/// whose body was left as it is ([`KEPT_THEIR_BODY`]).
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub(crate) struct ProofReport {
-    pub(crate) attached: usize,
-    pub(crate) not_attached: Vec<String>,
-    pub(crate) cant_attach: bool,
-    pub(crate) edit_failed: Option<String>,
-    pub(crate) kept: Option<&'static str>,
-}
-
-impl ProofReport {
-    /// What the stage's note adds: [`CANT_ATTACH`], the failed edit and
-    /// the owner's body kept.
-    pub(crate) fn note(&self) -> Option<String> {
-        let notes: Vec<&str> = [self.cant_attach.then_some(CANT_ATTACH), self.edit_failed.as_deref(), self.kept]
-            .into_iter()
-            .flatten()
-            .collect();
-        (!notes.is_empty()).then(|| notes.join("; "))
-    }
-}
-
-/// Open `req`'s PR or update the open one ([`open_or_find_pr_with`]),
-/// attaching the files of `plan`'s proof when the GitHub CLI can
-/// ([`Forge::supports_attach`], asked only when there are files): when it
-/// can't, the request with nothing attached goes instead, its body naming
-/// each file not attached ([`CANT_ATTACH`]). When some files of a body it
-/// sent did not upload, the body is edited once more without them
-/// ([`rewrite_after_partial_upload`]).
-fn deliver_pr(
-    forge: &impl Forge,
-    cwd: &Path,
-    req: &forge::CreatePrRequest,
-    plan: Option<&PlanProof>,
-    net: &impl Deadlines,
-) -> Result<Delivered, String> {
-    let (req, proof, cant_attach) = match plan {
-        Some(p) if !p.proof.items.is_empty() => {
-            let can = forge.supports_attach();
-            if let Some(note) = net.note("checking the GitHub CLI") {
-                return Err(note);
-            }
-            if can {
-                (req, Some(p.proof.clone()), false)
-            } else {
-                (&p.unattached, Some(p.proof.unattached(CANT_ATTACH)), true)
-            }
-        }
-        Some(p) => (req, Some(p.proof.clone()), false),
-        None => (req, None, false),
-    };
-    let Opened {
-        url,
-        failed,
-        mut note,
-        kept,
-        body_sent,
-    } = open_or_find_pr_with(forge, cwd, req, proof.is_some(), net)?;
-    let proof = proof.map(|p| {
-        let attached = p.items.iter().filter(|i| !failed.contains(&i.file.path)).count();
-        // Some uploads failed, and the body names them: it goes again
-        // without their references, which would show broken images, so a
-        // PR that goes ready has none.
-        if body_sent && attached > 0 && !failed.is_empty() {
-            let failed_items: Vec<&ProofItem> = p.items.iter().filter(|i| failed.contains(&i.file.path)).collect();
-            if let Err(why) = rewrite_after_partial_upload(forge, cwd, &url, &failed_items, net) {
-                note.get_or_insert(format!("couldn't take the failed uploads out of the PR's description ({why})"));
-            }
-        }
-        ProofReport {
-            attached,
-            not_attached: p.not_attached(&failed),
-            cant_attach,
-            edit_failed: note,
-            kept,
-        }
-    });
-    Ok(Delivered { url, proof })
-}
-
-/// After a partial upload to the PR at `url`: read its body as it is now
-/// and, when it still references any of `failed`, edit it once with those
-/// references taken out ([`without_failed_uploads`]), attaching nothing.
-fn rewrite_after_partial_upload(
-    forge: &impl Forge,
-    cwd: &Path,
-    url: &str,
-    failed: &[&ProofItem],
-    net: &impl Deadlines,
-) -> Result<(), String> {
-    let target = url.trim_start_matches('#');
-    net.clear();
-    let body = forge
-        .pr_body(cwd, target)
-        .map_err(|e| net.note("reading the PR").unwrap_or_else(|| forge_error_text(&e)))?;
-    let fixed = without_failed_uploads(&body, failed, UPLOAD_FAILED);
-    if fixed == body {
-        return Ok(());
-    }
-    net.clear();
-    forge
-        .edit_pr_proof(cwd, target, Some(&fixed), &[])
-        .map(|_| ())
-        .map_err(|e| net.note("the edit").unwrap_or_else(|| forge_error_text(&e)))
-}
-
-/// Push `cwd`'s branch `req.branch` to the default remote, then open its
-/// draft PR (or find the one open, and with `proof` update it), all with
-/// `runner`, whose deadlines `net` reports: a push or a `gh` call killed at
-/// its deadline fails the stage with a note naming it.
-fn push_and_open<R>(
-    runner: &R,
-    net: &DeadlineRunner,
-    cwd: &Path,
-    req: &forge::CreatePrRequest,
-    proof: Option<&PlanProof>,
-) -> Result<Delivered, String>
-where
-    R: worktrees::CommandRunner + forge::CommandRunner + Clone,
-{
-    let git = GitWorktrees::new(runner.clone());
-    let remote = git
-        .default_remote(cwd)
-        .ok_or_else(|| "the repository has no remote to push to".to_string())?;
-    let _ = net.timed_out();
-    git.push(cwd, Some((remote.as_str(), req.branch.as_str())))
-        .map_err(|e| net.timed_out_note("the push").unwrap_or_else(|| e.to_string()))?;
-    // Building the client probes `gh --version`; one that hangs there
-    // leaves every later call "unavailable", so say what hung.
-    let forge = GhCli::with_runner(runner.clone()).with_body_file(PR_BODY_FILE);
-    if let Some(note) = net.timed_out_note("checking the GitHub CLI") {
-        return Err(note);
-    }
-    // Only a create (or edit) that was itself killed is told as a deadline.
-    deliver_pr(&forge, cwd, req, proof, net)
-}
-
-/// The commit at `cwd`'s HEAD (`git rev-parse HEAD`), read with `runner`.
-fn head_commit(runner: &impl worktrees::CommandRunner, cwd: &Path) -> Result<String, String> {
-    let head = runner
-        .run(Some(cwd), "git", &["rev-parse", "HEAD"])
-        .map_err(|e| e.to_string())?;
-    let commit = head.stdout.trim().to_string();
-    if head.status != Some(0) || commit.is_empty() {
-        return Err(format!("git rev-parse HEAD failed: {}", head.stderr.trim()));
-    }
-    Ok(commit)
-}
-
-/// The change `cwd`'s branch makes on `base`: an id of
-/// `git diff <merge-base HEAD base> HEAD`, so a rebase onto a moved base
-/// that leaves the change as it was keeps its id, and any commit that
-/// changes what the branch does gives a new one. `git patch-id --stable`
-/// reads its diff from stdin, which the runner can't give, so the id is
-/// its equivalent made here: the diff with no context lines (`-U0`), binary
-/// files in full, every `index` line left out and each hunk header cut to
-/// `@@` (its line numbers move with the base), hashed with 64-bit FNV-1a,
-/// which is the same on every build and platform (the id is saved with
-/// the run). Read with `runner`.
-pub(crate) fn change_id(
-    runner: &impl worktrees::CommandRunner,
-    cwd: &Path,
-    base: &str,
-) -> Result<String, String> {
-    let git = |what: &str, args: &[&str]| -> Result<String, String> {
-        let out = runner.run(Some(cwd), "git", args).map_err(|e| e.to_string())?;
-        if out.status != Some(0) {
-            return Err(format!("git {what} failed: {}", out.stderr.trim()));
-        }
-        Ok(out.stdout)
-    };
-    if !worktrees::is_safe_ref(base) {
-        return Err(format!("refusing to compare with a base named {base:?}"));
-    }
-    let fork = git("merge-base", &["merge-base", "HEAD", base])?.trim().to_string();
-    if fork.is_empty() {
-        return Err(format!("git merge-base found nothing in common with {base}"));
-    }
-    let diff = git(
-        "diff",
-        &[
-            "-c",
-            "core.quotePath=false",
-            "diff",
-            "--no-color",
-            "--no-ext-diff",
-            "--no-textconv",
-            "--no-renames",
-            "--binary",
-            "-U0",
-            &fork,
-            "HEAD",
-            "--",
-        ],
-    )?;
-    Ok(change_hash(&diff))
-}
-
-/// [`change_id`]'s hash of `diff`.
-fn change_hash(diff: &str) -> String {
-    let hash = diff
-        .lines()
-        .filter(|l| !l.starts_with("index "))
-        .map(|l| if l.starts_with("@@") { "@@" } else { l })
-        .flat_map(|l| l.bytes().chain(std::iter::once(b'\n')))
-        .fold(0xcbf2_9ce4_8422_2325_u64, |hash, b| {
-            (hash ^ u64::from(b)).wrapping_mul(0x0000_0100_0000_01b3)
-        });
-    format!("{hash:016x}")
+pub(super) struct Opened {
+    pub(super) url: String,
+    pub(super) failed: Vec<PathBuf>,
+    pub(super) note: Option<String>,
+    pub(super) kept: Option<&'static str>,
+    pub(super) body_sent: bool,
 }
 
 /// [`change_id`] on `run_base` (an item's base branch), else on the
@@ -5513,7 +3267,7 @@ fn branch_change<R: worktrees::CommandRunner + Clone>(
 /// For a CI watch: the commit at `cwd`'s HEAD, after pushing it to
 /// `branch` on the default remote (a no-op when the remote is current).
 /// `net` reports the deadline `runner` killed the push at, if it did.
-fn push_for_watch<R: worktrees::CommandRunner + Clone>(
+pub(super) fn push_for_watch<R: worktrees::CommandRunner + Clone>(
     runner: &R,
     net: &DeadlineRunner,
     cwd: &Path,
@@ -5531,7 +3285,7 @@ fn push_for_watch<R: worktrees::CommandRunner + Clone>(
 }
 
 /// How a `watch_ci` stage's start went, off the UI thread.
-enum WatchStart {
+pub(super) enum WatchStart {
     /// The branch is pushed at `commit`; `has_workflows`, the repository's
     /// `default` branch and the git `link` guard the polls.
     Pushed {
@@ -5552,7 +3306,7 @@ enum WatchStart {
 /// pushed to; else the branch is pushed (`push`), and whether the repo has
 /// CI and its default branch are read once. A read or push the link
 /// refused fails the start with the link's note.
-fn watch_start<R>(
+pub(super) fn watch_start<R>(
     link: std::sync::Arc<GitLink>,
     runner: R,
     cwd: &Path,
@@ -5634,7 +3388,7 @@ fn after_verify_guarded<R: worktrees::CommandRunner + Clone>(
 /// at 300 s, a fetch or `gh` call at 60 s, local git unbounded), refusing
 /// everything once the link is not.
 /// `hardened` for an `unattended` run's jobs ([`DeadlineRunner::hardened`]).
-fn linked(link: &std::sync::Arc<GitLink>, hardened: bool) -> Linked<DeadlineRunner> {
+pub(super) fn linked(link: &std::sync::Arc<GitLink>, hardened: bool) -> Linked<DeadlineRunner> {
     Linked::new(DeadlineRunner::network_only().hardened(hardened), link.clone())
 }
 
@@ -5643,16 +3397,16 @@ fn linked(link: &std::sync::Arc<GitLink>, hardened: bool) -> Linked<DeadlineRunn
 /// (`git_config`) ([`expect_link`]); `hardened` for an `unattended` run's
 /// ([`linked`]); and for the run's own mark-ready, only while the PR's head
 /// on GitHub is still `green`, the commit CI passed on ([`ready_at_head`]).
-struct ReadyJob {
-    repo_root: Option<PathBuf>,
-    git_config: Option<String>,
-    hardened: bool,
-    green: Option<String>,
+pub(super) struct ReadyJob {
+    pub(super) repo_root: Option<PathBuf>,
+    pub(super) git_config: Option<String>,
+    pub(super) hardened: bool,
+    pub(super) green: Option<String>,
 }
 
 /// Off the UI thread: take PR `url` out of draft with gh in `cwd`, as `job`
 /// says. The error is the note to show.
-fn mark_pr_ready(job: ReadyJob, cwd: &Path, url: &str) -> Result<(), String> {
+pub(super) fn mark_pr_ready(job: ReadyJob, cwd: &Path, url: &str) -> Result<(), String> {
     let link = expect_link(job.repo_root.as_deref(), cwd, job.git_config)?;
     link.guard(|| {
         let runner = linked(&link, job.hardened);
@@ -5671,7 +3425,7 @@ fn mark_pr_ready(job: ReadyJob, cwd: &Path, url: &str) -> Result<(), String> {
 /// `cwd`. A stop for [`super::factory_link::CONFIG_CHANGED_NOTE`] that the
 /// app's own check made ([`super::factory_link::take_config_refusal`]) is
 /// marked so on the run ([`Run::git_config_refused`]); no text can mark it.
-fn foreman_fail(run: &mut Run, cwd: &Path, reason: &str, now: &str) -> Step {
+pub(super) fn foreman_fail(run: &mut Run, cwd: &Path, reason: &str, now: &str) -> Step {
     let step = run.foreman_failed(reason, now);
     // Only a stop this failure made: a run that was not running (stopped
     // meanwhile for another reason) is left as it is.
@@ -5727,7 +3481,7 @@ fn ready_at_head<F: Forge>(forge: &F, cwd: &Path, url: &str, green: Option<&str>
 /// the worktree may have no config of its own ([`NO_CONFIG`]).
 ///
 /// [`NO_CONFIG`]: super::factory_link::NO_CONFIG
-fn restack_link(repo_root: Option<&Path>, dir: &Path, records: &[String]) -> Result<std::sync::Arc<GitLink>, String> {
+pub(super) fn restack_link(repo_root: Option<&Path>, dir: &Path, records: &[String]) -> Result<std::sync::Arc<GitLink>, String> {
     use super::factory_link::{CONFIG_CHANGED_NOTE, NO_CONFIG, config_state};
     let link = GitLink::expect(repo_root, dir)?;
     link.check()?;
@@ -5752,7 +3506,7 @@ fn restack_link(repo_root: Option<&Path>, dir: &Path, records: &[String]) -> Res
 /// record missing from it never lets a config in.
 ///
 /// [`NO_CONFIG`]: super::factory_link::NO_CONFIG
-fn expect_link(
+pub(super) fn expect_link(
     repo_root: Option<&Path>,
     cwd: &Path,
     git_config: Option<String>,
@@ -5808,13 +3562,13 @@ type PollRead = Result<Result<Option<forge::HeadChecks>, forge::ForgeError>, Str
 
 /// One poll of a CI watch: PR `url`'s head and checks, read with gh
 /// through `runner` (which checks `link`), in `cwd`.
-fn ci_poll_read<R: forge::CommandRunner>(link: &GitLink, runner: R, cwd: &Path, url: &str) -> PollRead {
+pub(super) fn ci_poll_read<R: forge::CommandRunner>(link: &GitLink, runner: R, cwd: &Path, url: &str) -> PollRead {
     guard_read(link, || GhCli::with_runner(runner).pr_head_checks(cwd, url))
 }
 
 /// What a poll's `answer` means ([`ci_read`]; `None`: no answer in time):
 /// a read the link refused stops the run with its note.
-fn ci_poll_decision(
+pub(super) fn ci_poll_decision(
     answer: Option<PollRead>,
     pushed: &str,
     since_push: std::time::Duration,
@@ -5830,7 +3584,7 @@ fn ci_poll_decision(
 /// A red watch's `ci-failures.md` text for its `failed` checks, their logs
 /// read with gh through `runner` (which checks `link`), in `cwd`. `Err`
 /// with the note the run stops with when the link refused them.
-fn ci_poll_failures<R: forge::CommandRunner>(
+pub(super) fn ci_poll_failures<R: forge::CommandRunner>(
     link: &GitLink,
     runner: R,
     cwd: &Path,
@@ -5852,7 +3606,7 @@ type DeliverReads = (Result<String, String>, Option<Result<String, String>>, Opt
 /// (against the run's `base`), the PR's files only for an open `pr`. A read
 /// that fails is noted as such; `Err` with the note the run stops with
 /// when the link refused one.
-fn deliver_reads<R: worktrees::CommandRunner + forge::CommandRunner + Clone>(
+pub(super) fn deliver_reads<R: worktrees::CommandRunner + forge::CommandRunner + Clone>(
     link: &GitLink,
     runner: &R,
     cwd: &Path,
@@ -5949,7 +3703,7 @@ fn handoff_request(
 }
 
 /// [`handoff_request`], with a verified run's `proof` ([`pr_request_with`]).
-fn handoff_request_with(
+pub(super) fn handoff_request_with(
     run: &Run,
     member: Option<&worktrees::TaskMember>,
     proof: Option<&PrProof>,
@@ -5987,7 +3741,7 @@ pub(crate) fn triage_answer(run: &Run) -> Option<String> {
 
 /// The note a run that opened no PR ends with, for task `task`: what is
 /// missing when triage found the request unclear, else triage's answer.
-fn no_pr_note(run: &Run, task: &str) -> Option<String> {
+pub(super) fn no_pr_note(run: &Run, task: &str) -> Option<String> {
     let unclear = triage_text(run, "goal").is_some_and(|g| g.eq_ignore_ascii_case("unclear"));
     if !unclear {
         return triage_answer(run);
@@ -6044,7 +3798,7 @@ const LEFT_BROKEN: &str = "left the PR as a draft: verify found the change broke
 
 /// What an app stage records about the PR it left or opened: its `pr_url`
 /// and whether it is `ready` for review or still a `draft`.
-fn pr_outputs(url: Option<&str>, ready: bool) -> BTreeMap<String, serde_json::Value> {
+pub(super) fn pr_outputs(url: Option<&str>, ready: bool) -> BTreeMap<String, serde_json::Value> {
     let mut outputs = BTreeMap::new();
     if let Some(url) = url {
         outputs.insert("pr_url".to_string(), serde_json::json!(url));
@@ -6057,7 +3811,7 @@ fn pr_outputs(url: Option<&str>, ready: bool) -> BTreeMap<String, serde_json::Va
 /// (a draft), and for a run that verified, how many proof files were
 /// `attached` and the paths `not_attached` (with the `note` when the GitHub
 /// CLI here can't attach, or the proof of an open PR could not be updated).
-fn delivered_outputs(done: &Delivered) -> BTreeMap<String, serde_json::Value> {
+pub(super) fn delivered_outputs(done: &Delivered) -> BTreeMap<String, serde_json::Value> {
     let mut outputs = pr_outputs(Some(done.url.as_str()), false);
     if let Some(p) = &done.proof {
         outputs.insert("attached".to_string(), serde_json::json!(p.attached));
@@ -6072,7 +3826,7 @@ fn delivered_outputs(done: &Delivered) -> BTreeMap<String, serde_json::Value> {
 /// The PR an `open_pr` stage of `run` opened: the `pr_url` of its latest
 /// Done attempt. Read from the run, never looked up by branch (GitHub's
 /// search misses a new PR for a while).
-fn open_pr_url(run: &Run, bp: &Blueprint) -> Option<String> {
+pub(super) fn open_pr_url(run: &Run, bp: &Blueprint) -> Option<String> {
     run.attempts
         .iter()
         .rev()
@@ -6089,14 +3843,14 @@ fn open_pr_url(run: &Run, bp: &Blueprint) -> Option<String> {
 }
 
 /// The job of `stage` when it is a foreman stage of `bp`.
-fn foreman_job_of(bp: &Blueprint, stage: &str) -> Option<ForemanJob> {
+pub(super) fn foreman_job_of(bp: &Blueprint, stage: &str) -> Option<ForemanJob> {
     bp.stage(stage).and_then(|s| s.does)
 }
 
 /// The commit `run`'s latest `watch_ci` stage last passed CI on: the
 /// `commit` of its latest Done attempt, when that one ended green. `None`
 /// when it did not (or recorded no commit), or there was no watch.
-fn last_green_commit(run: &Run, bp: &Blueprint) -> Option<Option<String>> {
+pub(super) fn last_green_commit(run: &Run, bp: &Blueprint) -> Option<Option<String>> {
     let outputs = last_watch_outputs(run, bp)?;
     (outputs.get("outcome").and_then(|v| v.as_str()) == Some("green")).then(|| {
         outputs
@@ -6213,7 +3967,7 @@ pub(crate) fn deliver_plan(
 /// Verify `run` again from its handoff ([`::factory::Run::reverify`]), or
 /// when it can't (verify at its round cap, or too few attempts left for
 /// the lap), the reason to hold it: [`::factory::HOLD_CHANGED`].
-fn reverify_or_hold(run: &mut Run, bp: &Blueprint, now: &str) -> Result<Step, &'static str> {
+pub(super) fn reverify_or_hold(run: &mut Run, bp: &Blueprint, now: &str) -> Result<Step, &'static str> {
     run.reverify(bp, now).ok_or(::factory::HOLD_CHANGED)
 }
 
@@ -6221,7 +3975,7 @@ fn reverify_or_hold(run: &mut Run, bp: &Blueprint, now: &str) -> Result<Step, &'
 /// handoff attempt first recording the PR `url` it left a draft (as any
 /// handoff that leaves one does) and the reason as its note, so neither
 /// is lost.
-fn hold_at_handoff(run: &mut Run, url: &str, reason: &str, now: &str) -> Step {
+pub(super) fn hold_at_handoff(run: &mut Run, url: &str, reason: &str, now: &str) -> Step {
     let running = matches!(run.state, RunState::Running { .. });
     if let Some(cur) = run.current_mut().filter(|_| running)
         && cur.result.is_none()
@@ -6500,7 +4254,7 @@ pub(crate) fn skill_deleted_dir(data_dir: &Path) -> PathBuf {
 }
 
 /// Whether `run` is running a `watch_ci` stage of `bp`.
-fn watching_ci(run: &Run, bp: &Blueprint) -> bool {
+pub(super) fn watching_ci(run: &Run, bp: &Blueprint) -> bool {
     match &run.state {
         RunState::Running { stage } => foreman_job_of(bp, stage) == Some(ForemanJob::WatchCi),
         _ => false,
@@ -7005,7 +4759,7 @@ impl HarnessWorkspace {
     /// Whether an action may move run `run_id` on: it is live in this
     /// session, and its saved workflow is readable. A run with a broken one
     /// is refused with a note, since it may only follow its own workflow.
-    fn factory_actionable(&mut self, run_id: &str, cx: &mut Context<Self>) -> bool {
+    pub(super) fn factory_actionable(&mut self, run_id: &str, cx: &mut Context<Self>) -> bool {
         if !self.factory_ensure_run(run_id) {
             // Loading may have left a note on why.
             cx.notify();
@@ -7186,7 +4940,7 @@ impl HarnessWorkspace {
 
     /// The idea whose chain run `run_id` is in: an item's idea, or the run
     /// itself once it was split into items. `None` for any other run.
-    fn factory_chain_of(&self, run_id: &str) -> Option<String> {
+    pub(super) fn factory_chain_of(&self, run_id: &str) -> Option<String> {
         let run = &self.factory.runs.get(run_id)?.run;
         if let Some(parent) = &run.parent {
             return Some(parent.clone());
@@ -7377,7 +5131,7 @@ impl HarnessWorkspace {
     /// of the attempt it replaces: an agent still running there would work
     /// the worktree beside the new one. `attempts_before` is the run's
     /// attempt count before the action; nothing began, nothing closes.
-    fn close_replaced_tab(
+    pub(super) fn close_replaced_tab(
         &mut self,
         run_id: &str,
         attempts_before: usize,
@@ -7423,7 +5177,7 @@ impl HarnessWorkspace {
     /// before the UI hears of it. The Factory board is re-read with it, so
     /// the sidebar entry and an open view show the change; the caller's own
     /// notify repaints them.
-    fn save_factory_run(&mut self, run_id: &str, cx: &mut App) {
+    pub(super) fn save_factory_run(&mut self, run_id: &str, cx: &mut App) {
         let Some(live) = self.factory.runs.get_mut(run_id).filter(|l| l.held()) else {
             return;
         };
@@ -7448,7 +5202,7 @@ impl HarnessWorkspace {
     /// instead while the cap on active runs is full; Answer and Correct go
     /// to the agent already open. Then queued runs start while slots are
     /// free, as one may have just freed.
-    fn apply_factory_step(
+    pub(super) fn apply_factory_step(
         &mut self,
         run_id: &str,
         step: Step,
@@ -7484,7 +5238,7 @@ impl HarnessWorkspace {
     /// verify stage Done, whose routing waits for the app's job on it
     /// ([`Self::factory_after_verify`]), saving the run only then. Should
     /// the app quit meanwhile, the verify result is read again on reload.
-    fn factory_route_result(
+    pub(super) fn factory_route_result(
         &mut self,
         run_id: &str,
         index: usize,
@@ -7591,7 +5345,7 @@ impl HarnessWorkspace {
     /// instance drives are neither counted nor started, so the Dev and
     /// release builds, which share the run files, each enforce the cap on
     /// their own runs.
-    fn factory_queue_runs(&self) -> Vec<CapRun<'_>> {
+    pub(super) fn factory_queue_runs(&self) -> Vec<CapRun<'_>> {
         self.factory
             .runs
             .values()
@@ -7940,7 +5694,7 @@ impl HarnessWorkspace {
     }
 
     /// The item and idea of item run `run_id`: `(idea id, k)`.
-    fn factory_item_of(&self, run_id: &str) -> Option<(String, u32)> {
+    pub(super) fn factory_item_of(&self, run_id: &str) -> Option<(String, u32)> {
         let run = &self.factory.runs.get(run_id)?.run;
         Some((run.parent.clone()?, run.item?))
     }
@@ -7948,7 +5702,7 @@ impl HarnessWorkspace {
     /// Item `run_id` completed: its idea's next item is queued and the
     /// later ones held wait on it ([`::factory::chain_advance`]), or, once every item completed, the
     /// idea is too.
-    fn factory_chain_finished(&mut self, run_id: &str, cx: &mut App) {
+    pub(super) fn factory_chain_finished(&mut self, run_id: &str, cx: &mut App) {
         let Some((idea_id, k)) = self.factory_item_of(run_id) else {
             return;
         };
@@ -7998,7 +5752,7 @@ impl HarnessWorkspace {
     }
 
     /// The task name and agent kind of `run_id`'s task.
-    fn factory_task(&self, run_id: &str) -> Option<(String, AgentKind)> {
+    pub(super) fn factory_task(&self, run_id: &str) -> Option<(String, AgentKind)> {
         let live = self.factory.runs.get(run_id)?;
         let task = self.task_store.get(&live.run.task_id)?;
         Some((task.name.clone(), task.agent_kind.clone()))
@@ -8006,7 +5760,7 @@ impl HarnessWorkspace {
 
     /// The agent `run_id`'s current attempt runs on (see [`attempt_agent`]),
     /// the one its tab was opened for.
-    fn factory_stage_agent(&self, run_id: &str) -> Option<AgentKind> {
+    pub(super) fn factory_stage_agent(&self, run_id: &str) -> Option<AgentKind> {
         let live = self.factory.runs.get(run_id)?;
         let (_, task_kind) = self.factory_task(run_id)?;
         Some(match live.run.current() {
@@ -8159,7 +5913,7 @@ impl HarnessWorkspace {
     }
 
     /// Fail `run_id`'s running stage for a reason of the app's own.
-    fn fail_factory_run(
+    pub(super) fn fail_factory_run(
         &mut self,
         run_id: &str,
         reason: &str,
@@ -8255,7 +6009,7 @@ impl HarnessWorkspace {
     /// with no evidence either way, the run parks instead (or, for an
     /// answer, goes to a fresh attempt). `nudge`: `text` is a nudge, already
     /// counted on the attempt, and taken back should it not be sent.
-    fn type_into_stage(
+    pub(super) fn type_into_stage(
         &mut self,
         run_id: &str,
         text: String,
@@ -8361,7 +6115,7 @@ impl HarnessWorkspace {
 
     /// Whether run `run_id` is still on the attempt `type_into_stage` typed
     /// to: the same number of attempts, the current one in tab `tab_id`.
-    fn factory_on_attempt(&self, run_id: &str, attempt: usize, tab_id: u64) -> bool {
+    pub(super) fn factory_on_attempt(&self, run_id: &str, attempt: usize, tab_id: u64) -> bool {
         self.factory.runs.get(run_id).is_some_and(|live| {
             live.run.attempts.len() == attempt
                 && live.run.current().and_then(|a| a.tab_id) == Some(tab_id)
@@ -8454,182 +6208,7 @@ impl HarnessWorkspace {
 
     /// [`Self::factory_parked`], its notification saying `body` (why the
     /// agent stopped) in place of the usual line when given.
-    /// Hold run `run_id`'s verify stage, just started, before its agent
-    /// starts: its verification skill (`review`) waits for the owner's
-    /// approval ([`Self::factory_approve_skill`]).
-    fn factory_hold_for_skill(
-        &mut self,
-        run_id: &str,
-        review: ::factory::SkillReview,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) {
-        let Some(live) = self.factory.runs.get_mut(run_id) else {
-            return;
-        };
-        log::info!(
-            "factory run {run_id}: the {} verification skill at {} waits for approval",
-            review.source,
-            review.path.display()
-        );
-        live.run.hold_for_skill(review);
-        live.idle_since = None;
-        live.watch.parked();
-        self.factory_parked_with(run_id, None, cx);
-        cx.notify();
-        self.factory_drain_queue(window, cx);
-    }
-
-    /// **Approve skill** on run `run_id`, held for its verification skill
-    /// ([`Self::factory_hold_for_skill`]): the skill is approved for the
-    /// repo as it was shown (`shown`, the review the card drew), and the
-    /// verify stage starts again. A skill that
-    /// changed since is not approved: the run is held for it as it is now.
-    pub(crate) fn factory_approve_skill(
-        &mut self,
-        run_id: &str,
-        shown: &::factory::SkillReview,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) {
-        if !self.factory_actionable(run_id, cx) {
-            return;
-        }
-        let Some(review) = self.factory.runs.get(run_id).and_then(|l| l.run.skill_review.clone()) else {
-            return;
-        };
-        // Exactly the skill drawn: the run may be held for another since.
-        if review != *shown {
-            self.set_error_note(format!(
-                "{} changed since it was shown; read it again before approving",
-                shown.path.display()
-            ));
-            return cx.notify();
-        }
-        let Some(root) = self.factory_repo_root(run_id) else {
-            return self.set_error_note("the task's repository is not known".to_string());
-        };
-        let store = skill_store(&self.data_dir);
-        let key = ::factory::repo_key(&root);
-        // Only the skill verify would use there, never a path the run's
-        // record names alone.
-        let resolved = self
-            .factory
-            .runs
-            .get(run_id)
-            .and_then(|l| ::factory::verify_skill(&l.cwd, &store, &key));
-        if resolved.is_none_or(|(source, path)| source != review.source || path != review.path) {
-            self.set_error_note(format!(
-                "{} is not the verification skill this run's verify stage would use",
-                review.path.display()
-            ));
-            return cx.notify();
-        }
-        match ::factory::approve_skill(&store, &key, &review) {
-            Ok(true) => {
-                self.factory_skill_approved(&key, &review, cx);
-                self.factory_retry(run_id, window, cx)
-            }
-            Ok(false) => {
-                let changed = format!(
-                    "{} changed since it was shown; read it again before approving",
-                    review.path.display()
-                );
-                let Some(cwd) = self.factory.runs.get(run_id).map(|l| l.cwd.clone()) else {
-                    return;
-                };
-                let now = ::factory::skill_to_review(&cwd, &store, &::factory::repo_key(&root));
-                match after_stale_approval(now) {
-                    StaleApproval::Retry => return self.factory_retry(run_id, window, cx),
-                    StaleApproval::Hold(now) => {
-                        self.set_error_note(changed);
-                        if let Some(live) = self.factory.runs.get_mut(run_id) {
-                            live.run.skill_review = Some(now);
-                            self.save_factory_run(run_id, cx);
-                        }
-                    }
-                    StaleApproval::Stay => self.set_error_note(changed),
-                }
-                cx.notify();
-            }
-            Err(e) => self.set_error_note(format!("could not approve {}: {e}", review.path.display())),
-        }
-    }
-
-    /// **Approve skill** on the card that asks for run `run_id`'s
-    /// verification skill up front (`FactoryState::skill_asks`), before its
-    /// verify stage: the skill is approved for the repo exactly as the card
-    /// drew it (`shown`, [`early_approval`]), and that is all: the run keeps going, and its verify starts without
-    /// stopping while the skill stays as it is. Nothing of the run changes,
-    /// so this needs no hold on it. A skill that changed since it was shown
-    /// is not approved: the card asks for it as it is now.
-    pub(crate) fn factory_approve_early_skill(
-        &mut self,
-        run_id: &str,
-        shown: &::factory::SkillReview,
-        cx: &mut Context<Self>,
-    ) {
-        // Exactly the skill drawn: a board read may have replaced the ask
-        // between the frame and the click.
-        let current = self.factory.skill_asks.get(run_id);
-        match early_approval(shown, current) {
-            EarlyApproval::Approve => {}
-            EarlyApproval::Gone => return cx.notify(),
-            EarlyApproval::Changed => {
-                self.set_error_note(format!(
-                    "{} changed since it was shown; read it again before approving",
-                    shown.path.display()
-                ));
-                self.reload_factory_board(cx);
-                return cx.notify();
-            }
-        }
-        let Some(ask) = current.cloned() else {
-            return;
-        };
-        let store = skill_store(&self.data_dir);
-        match ::factory::approve_skill(&store, &ask.key, &ask.review) {
-            Ok(true) => self.factory_skill_approved(&ask.key, &ask.review, cx),
-            Ok(false) => {
-                let changed = format!(
-                    "{} changed since it was shown; read it again before approving",
-                    ask.review.path.display()
-                );
-                match after_stale_approval(::factory::skill_to_review(&ask.worktree, &store, &ask.key)) {
-                    // Approved as it is now: nothing left to ask.
-                    StaleApproval::Retry => {
-                        self.factory.skill_asks.remove(run_id);
-                    }
-                    StaleApproval::Hold(now) => {
-                        self.set_error_note(changed);
-                        let base = ::factory::approved_fingerprint(&store, &ask.key, &now.source).ok().flatten();
-                        let now = skill_ask(&store, &ask.key, &ask.worktree, now, base);
-                        self.factory.skill_asks.insert(run_id.to_string(), now);
-                    }
-                    StaleApproval::Stay => self.set_error_note(changed),
-                }
-                // The run panes show the card as it now is once the board
-                // is read again.
-                self.reload_factory_board(cx);
-            }
-            Err(e) => self.set_error_note(format!("could not approve {}: {e}", ask.review.path.display())),
-        }
-        cx.notify();
-    }
-
-    /// `review`'s skill was just approved for repo `key`: no run of the
-    /// repo asks for it any more (one approval covers the repo), not even
-    /// from a board read begun before it.
-    fn factory_skill_approved(&mut self, key: &str, review: &::factory::SkillReview, cx: &mut App) {
-        let approved = (key.to_string(), review.source.clone(), review.fingerprint.clone());
-        self.factory
-            .skill_asks
-            .retain(|_, a| (a.key.as_str(), &a.review.source, &a.review.fingerprint) != (key, &approved.1, &approved.2));
-        self.factory.skills_approved.insert(approved);
-        self.reload_factory_board(cx);
-    }
-
-    fn factory_parked_with(&mut self, run_id: &str, body: Option<&str>, cx: &mut App) {
+    pub(super) fn factory_parked_with(&mut self, run_id: &str, body: Option<&str>, cx: &mut App) {
         self.save_factory_run(run_id, cx);
         self.factory_chain_hold(run_id, cx);
         let (Some(live), Some((task, _))) =
@@ -8728,7 +6307,7 @@ impl HarnessWorkspace {
     /// (or a catch-up stage refused mid-rebase, [`may_leave_a_rebase`])
     /// leaves the worktree clean, any rebase it left aborted. A job still
     /// running there aborts its own on return.
-    fn factory_abort_left_rebase(&mut self, run_id: &str, cx: &mut Context<Self>) {
+    pub(super) fn factory_abort_left_rebase(&mut self, run_id: &str, cx: &mut Context<Self>) {
         let left = self.factory.runs.get(run_id).is_some_and(|l| {
             may_leave_a_rebase(&l.blueprint, &l.run) && !self.factory.worktree_jobs.busy(&l.run.task_id)
         });
@@ -8740,7 +6319,7 @@ impl HarnessWorkspace {
     /// Abort a rebase left in progress in `run_id`'s worktree
     /// ([`abort_left_rebase`]), off the UI thread, through the worktree's
     /// git link; Restack waits for it.
-    fn factory_abort_rebase(&mut self, run_id: &str, cx: &mut Context<Self>) {
+    pub(super) fn factory_abort_rebase(&mut self, run_id: &str, cx: &mut Context<Self>) {
         let Some(live) = self.factory.runs.get(run_id) else {
             return;
         };
@@ -8795,7 +6374,7 @@ impl HarnessWorkspace {
 
     /// A "needs your attention" notification about `run_id` whose body is
     /// `note`, pointing at its current tab.
-    fn factory_alert_note(&self, run_id: &str, note: &str) {
+    pub(super) fn factory_alert_note(&self, run_id: &str, note: &str) {
         let (Some(live), Some(kind)) = (
             self.factory.runs.get(run_id),
             self.factory_stage_agent(run_id),
@@ -8817,7 +6396,7 @@ impl HarnessWorkspace {
     }
 
     /// The task member `run_id` started on (its branch is the one pushed).
-    fn factory_member(&self, run_id: &str) -> Option<&worktrees::TaskMember> {
+    pub(super) fn factory_member(&self, run_id: &str) -> Option<&worktrees::TaskMember> {
         let live = self.factory.runs.get(run_id)?;
         let task = self.task_store.get(&live.run.task_id)?;
         member_for_key(&task.members, &live.member_key)
@@ -8837,7 +6416,7 @@ impl HarnessWorkspace {
     /// The repository root of the member `run_id` started on.
     /// Whether `run_id`'s own git jobs run [`DeadlineRunner::hardened`]:
     /// those of an `unattended` workflow's run, which nobody watches.
-    fn factory_hardened(&self, run_id: &str) -> bool {
+    pub(super) fn factory_hardened(&self, run_id: &str) -> bool {
         self.factory
             .runs
             .get(run_id)
@@ -8846,7 +6425,7 @@ impl HarnessWorkspace {
 
     /// `run_id`'s record of its worktree's own git config, which its jobs'
     /// git is checked against ([`expect_link`]).
-    fn factory_git_config(&self, run_id: &str) -> Option<String> {
+    pub(super) fn factory_git_config(&self, run_id: &str) -> Option<String> {
         self.factory.runs.get(run_id).and_then(|l| l.run.git_config.clone())
     }
 
@@ -8895,1195 +6474,13 @@ impl HarnessWorkspace {
         .detach();
     }
 
-    fn factory_repo_root(&self, run_id: &str) -> Option<PathBuf> {
+    pub(super) fn factory_repo_root(&self, run_id: &str) -> Option<PathBuf> {
         let member = self.factory_member(run_id)?;
         self.data
             .repos
             .iter()
             .find(|r| r.name == member.repo)
             .map(|r| r.repo_root.clone())
-    }
-
-    /// The draft PR `run_id` would open (see [`handoff_request`]); an item's
-    /// is based on the branch below it and says where it sits in the stack
-    /// ([`stack_pr`]). A run that verified carries its proof
-    /// ([`PrProof::of`], checked in its worktree), and the same request with
-    /// nothing attached, for a GitHub CLI that can't attach.
-    fn factory_pr_request(&self, run_id: &str) -> Result<Option<PrPlan>, String> {
-        let Some(live) = self.factory.runs.get(run_id) else {
-            return Ok(None);
-        };
-        let member = self.factory_member(run_id);
-        let proof = PrProof::of(&live.run, &live.blueprint, &live.cwd);
-        let part = self.factory_item_part(run_id);
-        let tasks_root = self.data_dir.join("tasks");
-        let issue = worktrees::read_task_github(&tasks_root, &live.task_slug);
-        let linear = worktrees::read_task_linear(&tasks_root, &live.task_slug).is_some();
-        let closes = closes_for(part.as_ref().map(|(p, _)| p), linear, issue.as_ref());
-        let build = |proof: Option<&PrProof>| -> Result<Option<forge::CreatePrRequest>, String> {
-            let req = handoff_request_with(&live.run, member, proof)?;
-            Ok(match (req, &part) {
-                (Some(req), Some((part, base))) => Some(stack_pr(req, part, base.clone())),
-                (Some(req), None) => Some(match closes {
-                    Some(issue) => with_closes(req, issue),
-                    None => req,
-                }),
-                (None, _) => None,
-            })
-        };
-        pr_plan(proof, build)
-    }
-
-    /// Where item run `run_id` sits in its stack, for its PR, and the base
-    /// its PR goes on; `None` for a run that is not an item.
-    fn factory_item_part(&self, run_id: &str) -> Option<(ItemPart, Option<String>)> {
-        let live = self.factory.runs.get(run_id)?;
-        let m = self.factory_member(run_id)?;
-        let (k, idea_id) = (live.run.item?, live.run.parent.as_deref()?);
-        let idea = self.factory.runs.get(idea_id).map(|l| &l.run);
-        let items = self.factory_chain_items(idea_id);
-        let task = self.factory_task(run_id).map(|(n, _)| n).unwrap_or_default();
-        let part = ItemPart {
-            k,
-            n: chain_size(idea, items.len()),
-            idea: idea_name(&task, live.run.idea_request.as_deref()),
-            below: items
-                .iter()
-                .find(|r| r.item == Some(k - 1))
-                .and_then(run_pr_url),
-            plan_path: idea.and_then(plan_path),
-        };
-        Some((part, item_pr_base(&m.branch, k)))
-    }
-
-    /// Whether task `task_id`'s chain is building ([`chain_building`]): the
-    /// Push button leaves its branches to the factory meanwhile.
-    pub(crate) fn factory_task_building(&self, task_id: &str) -> bool {
-        let runs: Vec<&Run> = self.factory.runs.values().map(|l| &l.run).collect();
-        chain_building(&runs, task_id)
-    }
-
-    /// The item runs of idea `idea` loaded here, in plan order (copies).
-    fn factory_chain_items(&self, idea: &str) -> Vec<Run> {
-        let mut items: Vec<Run> = self
-            .factory
-            .runs
-            .values()
-            .filter(|l| l.run.parent.as_deref() == Some(idea))
-            .map(|l| l.run.clone())
-            .collect();
-        items.sort_by_key(|r| r.item);
-        items
-    }
-
-    /// Put back `items` (from [`Self::factory_chain_items`], changed by a
-    /// chain rule) and save each one that changed and that this instance
-    /// drives.
-    fn factory_put_chain_items(&mut self, items: Vec<Run>, cx: &mut App) {
-        for item in items {
-            let id = item.id.clone();
-            let Some(live) = self.factory.runs.get_mut(&id).filter(|l| l.held()) else {
-                continue;
-            };
-            if live.run == item {
-                continue;
-            }
-            live.run = item;
-            self.save_factory_run(&id, cx);
-        }
-    }
-
-    /// A `deliver` stage (Request to PR's `handoff`): a run with nothing to
-    /// open (an answer or an unclear request) just ends, its answer shown; a
-    /// PR an `open_pr` stage opened is marked ready after a green watch, or
-    /// else left a draft; with no PR yet, the task's branch is pushed and a
-    /// draft PR opened from the implement stage's title and body.
-    /// The worktree's commit is read first, off the UI thread: a PR is
-    /// marked ready only for the commit CI passed on.
-    fn run_factory_deliver(&mut self, run_id: &str, window: &mut Window, cx: &mut Context<Self>) {
-        let Some(live) = self.factory.runs.get(run_id) else {
-            return;
-        };
-        let cwd = live.cwd.clone();
-        let attempts = live.run.attempts.len();
-        // The branch's change is read only where the hold rule can verify
-        // again: a workflow with a verify stage and a PR opened mid-run.
-        let bp = &live.blueprint;
-        let verifies = bp.verify_stage().is_some()
-            && bp.stages.values().any(|s| s.does == Some(ForemanJob::OpenPr));
-        let base = live.run.base.clone();
-        // The open PR's files are read only where it could be marked ready.
-        let pr = open_pr_url(&live.run, &live.blueprint);
-        let repo_root = self.factory_repo_root(run_id);
-        let git_config = self.factory_git_config(run_id);
-        let hardened = self.factory_hardened(run_id);
-        let run_id = run_id.to_string();
-        cx.spawn_in(window, async move |view, cx| {
-            // Outer: the worktree's git link; inner: the reads themselves.
-            let read = cx
-                .background_spawn(async move {
-                    let link = expect_link(repo_root.as_deref(), &cwd, git_config)?;
-                    let runner = linked(&link, hardened);
-                    deliver_reads(&link, &runner, &cwd, verifies, base.as_deref(), pr.as_deref())
-                })
-                .await;
-            view.update_in(cx, |ws, window, cx| {
-                // Stopped or marked done meanwhile: nothing is pushed.
-                if ws
-                    .factory
-                    .runs
-                    .get(&run_id)
-                    .is_some_and(|l| deliver_goes_on(&l.run, attempts))
-                {
-                    let (head, change, workflows) = match read {
-                        Ok(read) => read,
-                        Err(note) => return ws.fail_factory_run(&run_id, &note, window, cx),
-                    };
-                    let head = head
-                        .inspect_err(|e| log::warn!("factory deliver: {e}"))
-                        .ok();
-                    let change = change
-                        .and_then(|c| c.inspect_err(|e| log::warn!("factory deliver: {e}")).ok());
-                    ws.factory_deliver(&run_id, head.as_deref(), change.as_deref(), workflows, window, cx);
-                }
-            })
-            .ok();
-        })
-        .detach();
-    }
-
-    /// [`Self::run_factory_deliver`] once the worktree's commit `head` and,
-    /// for a workflow with a verify stage, the branch's `change` are read,
-    /// and for an open PR whether it changes CI `workflows` (`None`: not
-    /// read).
-    fn factory_deliver(
-        &mut self,
-        run_id: &str,
-        head: Option<&str>,
-        change: Option<&str>,
-        workflows: Option<bool>,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) {
-        let task = self.factory_task(run_id).map(|(name, _)| name).unwrap_or_default();
-        let Some(live) = self.factory.runs.get(run_id) else {
-            return;
-        };
-        let plan = deliver_plan(&live.run, &live.blueprint, head, change, workflows);
-        let no_pr = no_pr_note(&live.run, &task);
-        let cwd = live.cwd.clone();
-        match plan {
-            DeliverPlan::Reverify => {
-                let url = open_pr_url(&live.run, &live.blueprint).unwrap_or_default();
-                let now = super::now_stamp();
-                let Some(live) = self.factory.runs.get_mut(run_id) else {
-                    return;
-                };
-                match reverify_or_hold(&mut live.run, &live.blueprint, &now) {
-                    Ok(step) => {
-                        self.set_note(format!("‘{task}’: the branch changed after verify; verifying again."));
-                        self.save_factory_run(run_id, cx);
-                        self.apply_factory_step(run_id, step, window, cx);
-                    }
-                    Err(reason) => self.factory_hold(run_id, &url, reason, window, cx),
-                }
-            }
-            DeliverPlan::Hold { url, reason } => self.factory_hold(run_id, &url, reason, window, cx),
-            DeliverPlan::NoPr => {
-                if let Some(note) = no_pr {
-                    self.set_note(note);
-                }
-                self.finish_factory_handoff(run_id, Ok(None), window, cx);
-            }
-            DeliverPlan::OpenDraft => match self.factory_pr_request(run_id) {
-                Ok(Some(plan)) => self.push_and_open_pr(run_id, plan, window, cx),
-                other => self.finish_factory_handoff(run_id, other.map(|_| None), window, cx),
-            },
-            DeliverPlan::LeaveDraft { url, note } => {
-                self.set_note(format!("‘{task}’: {note}: {url}"));
-                let mut outputs = pr_outputs(Some(url.as_str()), false);
-                outputs.insert("note".to_string(), serde_json::json!(note));
-                self.finish_factory_job(run_id, None, Ok(outputs), window, cx);
-            }
-            DeliverPlan::MarkReady(url) => {
-                let attempts = live.run.attempts.len();
-                // Only the commit CI passed on is marked ready (`deliver_plan`
-                // gives this plan only with one).
-                let green = last_green_commit(&live.run, &live.blueprint).flatten().unwrap_or_default();
-                let repo_root = self.factory_repo_root(run_id);
-                let job = ReadyJob {
-                    repo_root: repo_root.clone(),
-                    git_config: self.factory_git_config(run_id),
-                    hardened: self.factory_hardened(run_id),
-                    green: Some(green),
-                };
-                let run_id = run_id.to_string();
-                cx.spawn_in(window, async move |view, cx| {
-                    let ready_url = url.clone();
-                    let result = cx
-                        .background_spawn(async move { mark_pr_ready(job, &cwd, &ready_url) })
-                        .await;
-                    view.update_in(cx, |ws, window, cx| {
-                        if result.is_ok()
-                            && let Some(root) = &repo_root
-                        {
-                            ws.refresh_forge_repo(root);
-                        }
-                        if !ws.factory_on_attempts(&run_id, attempts) {
-                            return;
-                        }
-                        let result = result.map(|()| {
-                            ws.set_note(format!("‘{task}’: PR marked ready for review: {url}"));
-                            ws.linear_queue(&run_id, ::linear::Event::PrReady(url.clone()));
-                            pr_outputs(Some(url.as_str()), true)
-                        });
-                        ws.finish_factory_job(&run_id, None, result, window, cx);
-                    })
-                    .ok();
-                })
-                .detach();
-            }
-        }
-    }
-
-    /// Hold `run_id` at its handoff for `reason`, its PR `url` left a
-    /// draft: the handoff attempt records the PR first ([`::factory::Run::hold`]
-    /// keeps it), the run completes held, and the owner is told as for a
-    /// run that needs them, with the reason. Being completed, its idea's
-    /// chain goes on past it, and its slot is free.
-    fn factory_hold(
-        &mut self,
-        run_id: &str,
-        url: &str,
-        reason: &'static str,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) {
-        let task = self.factory_task(run_id).map(|(name, _)| name).unwrap_or_default();
-        let now = super::now_stamp();
-        let Some(live) = self.factory.runs.get_mut(run_id) else {
-            return;
-        };
-        if hold_at_handoff(&mut live.run, url, reason, &now) != Step::Finish {
-            self.save_factory_run(run_id, cx);
-            return;
-        }
-        self.save_factory_run(run_id, cx);
-        self.factory_alert_note(run_id, reason);
-        self.factory_chain_finished(run_id, cx);
-        // After the chain's own note ("every item … is built"): the hold is
-        // the news.
-        self.set_note(format!("‘{task}’: {reason}; the PR stays a draft: {url}"));
-        cx.notify();
-        self.factory_drain_queue(window, cx);
-    }
-
-    /// A held run's **Mark ready**: off the UI thread, take its PR out of
-    /// draft with gh; then its handoff records it ready, noting it was you
-    /// ([`mark_held_ready`]), and the hold is cleared. A failure leaves the
-    /// run held, with the note why.
-    pub(crate) fn factory_mark_held_ready(&mut self, run_id: &str, window: &mut Window, cx: &mut Context<Self>) {
-        if self.factory_marking_ready(run_id) || !self.factory_actionable(run_id, cx) {
-            return;
-        }
-        let task = self.factory_task(run_id).map(|(n, _)| n).unwrap_or_default();
-        let Some(live) = self
-            .factory
-            .runs
-            .get(run_id)
-            .filter(|l| l.held() && l.run.state == RunState::Completed && l.run.held.is_some())
-        else {
-            return;
-        };
-        let Some(url) = factory_board::pr_url(Some(&live.blueprint), &live.run) else {
-            self.set_error_note(format!("‘{task}’: the run recorded no PR to mark ready"));
-            cx.notify();
-            return;
-        };
-        let cwd = live.cwd.clone();
-        let repo_root = self.factory_repo_root(run_id);
-        // The owner's own call on a held PR: no head to wait for.
-        let job = ReadyJob {
-            repo_root: repo_root.clone(),
-            git_config: self.factory_git_config(run_id),
-            hardened: self.factory_hardened(run_id),
-            green: None,
-        };
-        let run_id = run_id.to_string();
-        // Until gh returns, Mark ready, Dismiss and Retry wait (and show so).
-        self.factory.marking_ready.insert(run_id.clone());
-        cx.notify();
-        cx.spawn_in(window, async move |view, cx| {
-            let ready_url = url.clone();
-            let result = cx
-                .background_spawn(async move { mark_pr_ready(job, &cwd, &ready_url) })
-                .await;
-            view.update_in(cx, |ws, _, cx| {
-                ws.factory.marking_ready.remove(&run_id);
-                match result {
-                    Ok(()) => {
-                        if let Some(root) = &repo_root {
-                            ws.refresh_forge_repo(root);
-                        }
-                        let marked = ws
-                            .factory
-                            .runs
-                            .get_mut(&run_id)
-                            .filter(|l| l.held())
-                            .is_some_and(|l| mark_held_ready(&mut l.run, &l.blueprint));
-                        if marked {
-                            ws.save_factory_run(&run_id, cx);
-                            ws.linear_queue(&run_id, ::linear::Event::PrReady(url.clone()));
-                            ws.set_note(format!("‘{task}’: PR {MARKED_READY_NOTE}: {url}"));
-                        } else {
-                            ws.set_note(format!(
-                                "‘{task}’: the PR was marked ready, but the run had moved on and was left as it is: {url}"
-                            ));
-                        }
-                    }
-                    Err(note) => ws.set_error_note(format!("‘{task}’: could not mark the PR ready: {note}")),
-                }
-                cx.notify();
-            })
-            .ok();
-        })
-        .detach();
-    }
-
-    /// A held run's **Dismiss**: the hold is cleared and its PR stays the
-    /// draft it is.
-    pub(crate) fn factory_dismiss_held(&mut self, run_id: &str, cx: &mut Context<Self>) {
-        if self.factory_marking_ready(run_id) || !self.factory_actionable(run_id, cx) {
-            return;
-        }
-        let Some(live) = self
-            .factory
-            .runs
-            .get_mut(run_id)
-            .filter(|l| l.held() && l.run.held.is_some())
-        else {
-            return;
-        };
-        live.run.release_hold();
-        self.save_factory_run(run_id, cx);
-        cx.notify();
-    }
-
-    /// Whether a **Mark ready** of held run `run_id` has not returned yet:
-    /// its held actions wait for it.
-    pub(crate) fn factory_marking_ready(&self, run_id: &str) -> bool {
-        self.factory.marking_ready.contains(run_id)
-    }
-
-    /// The verify record's **Discard skill**: move the skill kept for repo
-    /// `key` aside ([`::factory::discard_skill`]), so the next verify run
-    /// drafts it again.
-    pub(crate) fn factory_discard_skill(&mut self, key: &str, cx: &mut Context<Self>) {
-        let deleted = skill_deleted_dir(&self.data_dir);
-        match ::factory::discard_skill(&skill_store(&self.data_dir), key, &deleted) {
-            Ok(()) => self.set_note(format!(
-                "The kept verification skill was moved to {}; the next verify run drafts it again.",
-                deleted.display()
-            )),
-            Err(e) => self.set_error_note(format!("Could not discard the verification skill: {e}")),
-        }
-        cx.notify();
-    }
-
-    /// Why held run `run`'s **Retry** waits ([`held_retry_blocked`]), over
-    /// its task's runs: those loaded here as they are now, the rest as the
-    /// board read them.
-    pub(crate) fn factory_held_retry_blocked(&self, run: &Run) -> Option<&'static str> {
-        let mut runs: Vec<&Run> = self
-            .factory
-            .runs
-            .values()
-            .map(|l| &l.run)
-            .filter(|r| r.task_id == run.task_id)
-            .collect();
-        runs.extend(
-            self.factory_board
-                .iter()
-                .filter(|e| e.task_id == run.task_id && !self.factory.runs.contains_key(&e.run.id))
-                .map(|e| &e.run),
-        );
-        held_retry_blocked(&runs, run)
-    }
-
-    /// A held run's **Retry**: the hold is cleared and its verify stage
-    /// runs again ([`::factory::Run::retry_held`]), through the queue like
-    /// any launch. Refused, with the note why, for an item while another
-    /// run of its idea builds.
-    pub(crate) fn factory_retry_held(&mut self, run_id: &str, window: &mut Window, cx: &mut Context<Self>) {
-        if self.factory_marking_ready(run_id) || !self.factory_actionable(run_id, cx) {
-            return;
-        }
-        // A run a later run replaced is not verified again (no Retry is
-        // offered for it either).
-        let offered = self
-            .factory_board
-            .iter()
-            .find(|e| e.run.id == run_id)
-            .is_some_and(factory_board::held_retry_offered);
-        if !offered {
-            return;
-        }
-        let blocked = self
-            .factory
-            .runs
-            .get(run_id)
-            .and_then(|l| self.factory_held_retry_blocked(&l.run));
-        if let Some(why) = blocked {
-            let task = self.factory_task(run_id).map(|(n, _)| n).unwrap_or_default();
-            self.set_error_note(format!("‘{task}’: {why}"));
-            cx.notify();
-            return;
-        }
-        let now = super::now_stamp();
-        let Some(live) = self.factory.runs.get_mut(run_id).filter(|l| l.held()) else {
-            return;
-        };
-        let step = live.run.retry_held(&live.blueprint, &now);
-        if step == Step::Park {
-            return;
-        }
-        self.save_factory_run(run_id, cx);
-        self.apply_factory_step(run_id, step, window, cx);
-    }
-
-    /// An `open_pr` stage: push the task's branch and open a draft PR, or
-    /// take the one already open for it.
-    fn run_factory_open_pr(&mut self, run_id: &str, window: &mut Window, cx: &mut Context<Self>) {
-        match self.factory_pr_request(run_id) {
-            Ok(Some(plan)) => self.push_and_open_pr(run_id, plan, window, cx),
-            Ok(None) => self.finish_factory_handoff(
-                run_id,
-                Err("no stage gave a PR title and body to open the PR with".to_string()),
-                window,
-                cx,
-            ),
-            Err(reason) => self.finish_factory_handoff(run_id, Err(reason), window, cx),
-        }
-    }
-
-    /// Push the task's branch and open `plan`'s draft PR (or take the one
-    /// already open, updating a verified run's proof on it), off the UI
-    /// thread; the stage ends with the PR's url and what proof reached it.
-    fn push_and_open_pr(
-        &mut self,
-        run_id: &str,
-        plan: PrPlan,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) {
-        let Some(live) = self.factory.runs.get(run_id) else {
-            return;
-        };
-        let cwd = live.cwd.clone();
-        let attempts = live.run.attempts.len();
-        let task_id = live.run.task_id.clone();
-        // The push reads the worktree's HEAD: until it returns, the worktree
-        // stays this run's, and a chain's next item (or a Restack) waits
-        // ([`queued_waits_on_jobs`]), even should the run end meanwhile.
-        self.factory.worktree_jobs.begin(&task_id);
-        let repo_root = self.factory_repo_root(run_id);
-        let git_config = self.factory_git_config(run_id);
-        let hardened = self.factory_hardened(run_id);
-        let run_id = run_id.to_string();
-        let link_root = repo_root.clone();
-        cx.spawn_in(window, async move |view, cx| {
-            let result = cx
-                .background_spawn(async move {
-                    let link = expect_link(link_root.as_deref(), &cwd, git_config)?;
-                    link.guard(|| {
-                        let runner = linked(&link, hardened);
-                        push_and_open(&runner, runner.inner(), &cwd, &plan.req, plan.proof.as_ref())
-                    })
-                })
-                .await;
-            view.update_in(cx, |ws, window, cx| {
-                // Returned, whatever became of the run.
-                ws.factory.worktree_jobs.end(&task_id);
-                cx.notify();
-                if let (true, Some(root)) = (result.is_ok(), &repo_root) {
-                    ws.refresh_forge_repo(root);
-                }
-                // Stopped and retried meanwhile: the new attempt has its own
-                // push, and this result must not end a later stage.
-                if !ws.factory_on_attempts(&run_id, attempts) {
-                    return;
-                }
-                ws.finish_factory_handoff(&run_id, result.map(Some), window, cx);
-            })
-            .ok();
-        })
-        .detach();
-    }
-
-    /// Record a PR stage's outcome: the PR's url (with what proof reached
-    /// it, for a run that verified), no outputs for a run with no PR, or
-    /// the error text.
-    fn finish_factory_handoff(
-        &mut self,
-        run_id: &str,
-        outcome: Result<Option<Delivered>, String>,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) {
-        let stopped = self
-            .factory
-            .runs
-            .get(run_id)
-            .is_some_and(|l| l.run.is_stopped());
-        if let Ok(Some(done)) = &outcome {
-            self.linear_queue(run_id, ::linear::Event::PrOpened(done.url.clone()));
-        }
-        if let (Ok(Some(done)), Some((task, _))) = (&outcome, self.factory_task(run_id)) {
-            let note = handoff_note(&task, &done.url, stopped);
-            self.set_note(match done.proof.as_ref().and_then(ProofReport::note) {
-                Some(more) => format!("{note}; {more}"),
-                None => note,
-            });
-        }
-        let result = outcome.map(|done| done.map(|d| delivered_outputs(&d)).unwrap_or_default());
-        self.finish_factory_job(run_id, None, result, window, cx);
-    }
-
-    /// End `run_id`'s running foreman stage: Done with `outcome` (the route
-    /// it picks) and these outputs, or failed for the error text.
-    fn finish_factory_job(
-        &mut self,
-        run_id: &str,
-        outcome: Option<&str>,
-        result: Result<BTreeMap<String, serde_json::Value>, String>,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) {
-        let now = super::now_stamp();
-        let Some(live) = self.factory.runs.get_mut(run_id) else {
-            return;
-        };
-        let step = match result {
-            Ok(outputs) => live.run.foreman_done(&live.blueprint, outcome, outputs, &now),
-            Err(reason) => foreman_fail(&mut live.run, &live.cwd, &reason, &now),
-        };
-        self.save_factory_run(run_id, cx);
-        self.apply_factory_step(run_id, step, window, cx);
-    }
-
-    /// A `sync_base` stage: fetch, then rebase the run's branch onto its
-    /// base ([`base_ref`]: the item below's branch, else
-    /// `<remote>/<default>`), off the UI thread. A conflict, when the run's
-    /// workflow routes one on ([`Blueprint::conflict_route`]), is left
-    /// stopped and ends the stage on that route; otherwise it fails the run
-    /// with the files, the rebase aborted.
-    fn run_factory_sync_base(&mut self, run_id: &str, window: &mut Window, cx: &mut Context<Self>) {
-        let Some(task_branch) = self.factory_member(run_id).map(|m| m.branch.clone()) else {
-            return self.fail_factory_run(run_id, "the task's worktree is gone", window, cx);
-        };
-        let Some(live) = self.factory.runs.get(run_id) else {
-            return;
-        };
-        // The run's own copy of the workflow decides, not the built-in.
-        let keep_conflict = matches!(
-            &live.run.state,
-            RunState::Running { stage } if live.blueprint.conflict_route(stage).is_some()
-        );
-        let cwd = live.cwd.clone();
-        let item = live.run.item;
-        // A task branch already pushed is not rewritten, nor an item's
-        // whose PR is open; an item's own branch otherwise catches up, an
-        // item above item 1 replaying only its own commits.
-        let published = sync_published(&live.run, &live.blueprint, &task_branch);
-        let attempts = live.run.attempts.len();
-        let task_id = live.run.task_id.clone();
-        // The cut point as the job starts: the one it replays from, and the
-        // one it may replace (R31).
-        let old_cut = live.run.cut_from.clone();
-        let read_cut = old_cut.clone();
-        self.factory.worktree_jobs.begin(&task_id);
-        let repo_root = self.factory_repo_root(run_id);
-        let git_config = self.factory_git_config(run_id);
-        let hardened = self.factory_hardened(run_id);
-        let run_id = run_id.to_string();
-        cx.spawn_in(window, async move |view, cx| {
-            let result = cx
-                .background_spawn(async move {
-                    let link = expect_link(repo_root.as_deref(), &cwd, git_config)?;
-                    link.guard(|| {
-                        let git = GitWorktrees::new(linked(&link, hardened));
-                        let (remote, default_ref) = default_base(&git, &cwd)
-                            .ok_or_else(|| "the repository has no remote to fetch from".to_string())?;
-                        let onto = base_ref(item, &task_branch, &default_ref);
-                        let cut = sync_cut(item, old_cut.as_deref(), &onto);
-                        let net = DeadlineRunner::new().hardened(hardened).linked(link.clone());
-                        let (synced, at) = sync_base(
-                            &git,
-                            &net,
-                            &cwd,
-                            &remote,
-                            &onto,
-                            published.as_deref(),
-                            cut,
-                            keep_conflict,
-                        )?;
-                        // An item now sits on its base: its new cut point (R29).
-                        let cut = item.and_then(|_| synced_cut(&git, &cwd, old_cut.as_deref(), &synced, at));
-                        Ok((synced.outputs(&onto), synced.outcome(), cut))
-                    })
-                })
-                .await;
-            view.update_in(cx, |ws, window, cx| {
-                // Returned, whatever became of the run: Restack may run.
-                ws.factory.worktree_jobs.end(&task_id);
-                cx.notify();
-                // The branch moved whatever became of the stage: its cut
-                // point is kept (R29, R31).
-                if let Ok((_, _, Some(cut))) = &result {
-                    ws.factory_keep_cut(&run_id, read_cut.as_deref(), cut, cx);
-                }
-                let outcome = result.as_ref().ok().and_then(|(_, outcome, _)| *outcome);
-                // Stopped while the job ran (its Stop skipped the cleanup,
-                // the job being busy): the conflict it left stopped is no
-                // stage's to resolve.
-                let on_attempts = ws.factory_on_attempts(&run_id, attempts);
-                if ws
-                    .factory
-                    .runs
-                    .get(&run_id)
-                    .is_some_and(|l| kept_conflict_orphaned(&l.run, outcome, on_attempts))
-                {
-                    ws.factory_abort_rebase(&run_id, cx);
-                } else if on_attempts {
-                    let result = result.map(|(outputs, _, _)| outputs);
-                    ws.finish_factory_job(&run_id, outcome, result, window, cx);
-                }
-            })
-            .ok();
-        })
-        .detach();
-    }
-
-    /// Whether a Restack is rebasing task `task_id`'s worktree.
-    pub(crate) fn factory_restacking(&self, task_id: &str) -> bool {
-        self.factory.restacking.contains(task_id)
-    }
-
-    /// Why Restack cannot run on task `task_id` (slug `task_slug`) now
-    /// ([`factory_board::restack_blocked`]): a run of it is running, here
-    /// or on the board; an app job on its worktree has not returned; or a
-    /// stalled or limited run's agent still has its tab open, and may
-    /// start again at any moment ([`restack_waits_on`]). The Restack button
-    /// and [`Self::factory_restack`] both ask this.
-    pub(crate) fn factory_restack_blocked(&self, task_id: &str, task_slug: &str) -> Option<&'static str> {
-        let runs = || self.factory.runs.values().filter(|l| l.run.task_id == task_id);
-        if runs().any(|l| matches!(l.run.state, RunState::Running { .. })) {
-            return Some(factory_board::RESTACK_BUSY_TIP);
-        }
-        // That run's Retry comes first: the owner was told to check the
-        // config, and Restack would run git in it.
-        if runs().any(|l| l.run.stopped_for_git_config()) {
-            return Some(factory_board::RESTACK_CONFIG_TIP);
-        }
-        let waiting_open = runs().any(|l| {
-            let tab = l.run.current().and_then(|a| a.tab_id);
-            restack_waits_on(&l.run, tab.is_some_and(|tab| self.factory_tab_open(&l.member_key, tab)))
-        });
-        let busy = self.factory.worktree_jobs.busy(task_id) || waiting_open;
-        factory_board::restack_blocked(&self.factory_board, task_slug, busy)
-    }
-
-    /// **Restack** on an idea of task `task_id`: rebase its items (`items`:
-    /// each one's number and the PR its run opened) onto the ones below,
-    /// in its worktree, off the UI thread ([`restack`]), and say what
-    /// happened. Refused while a run of the task is running or a Restack
-    /// already is; meanwhile none of the task's runs launches (each waits
-    /// in line), and they start once it is done.
-    pub(crate) fn factory_restack(
-        &mut self,
-        task_id: &str,
-        items: Vec<(u32, Option<String>, String)>,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) {
-        let Some(task) = self.task_store.get(task_id).cloned() else {
-            return;
-        };
-        let Some(member) = task.members.first().filter(|_| task.members.len() == 1) else {
-            return;
-        };
-        // Checked again here, not only when the button was drawn.
-        let blocked = self.factory_restack_blocked(&task.id, &task.slug);
-        if let Some(why) = blocked.or_else(|| {
-            (!self.factory.restacking.insert(task.id.clone())).then_some(factory_board::RESTACK_BUSY_TIP)
-        }) {
-            self.set_error_note(format!("‘{}’: {why}", task.name));
-            cx.notify();
-            return;
-        }
-        cx.notify();
-        let (dir, branch, task_id, name, slug) = (
-            member.path.clone(),
-            member.branch.clone(),
-            task.id.clone(),
-            task.name.clone(),
-            task.slug.clone(),
-        );
-        let repo_root = self
-            .data
-            .repos
-            .iter()
-            .find(|r| r.name == member.repo)
-            .map(|r| r.repo_root.clone());
-        // What the task's runs recorded of the worktree's own git config
-        // (the live run's, else the board's), and whether its workflow is
-        // unattended: Restack's git runs under both.
-        let (records, hardened) = self.factory_restack_guard(&task.id, &items);
-        // Each item's run, and its cut point as of now: the live run's,
-        // else the board's.
-        let ids: Vec<(u32, String)> = items.iter().map(|(k, _, id)| (*k, id.clone())).collect();
-        let items: Vec<RestackItem> = items
-            .into_iter()
-            .map(|(k, pr_url, id)| {
-                let cut_from = match self.factory.runs.get(&id) {
-                    Some(live) => live.run.cut_from.clone(),
-                    None => self
-                        .factory_board
-                        .iter()
-                        .find(|e| e.run.id == id)
-                        .and_then(|e| e.run.cut_from.clone()),
-                };
-                RestackItem { k, pr_url, cut_from }
-            })
-            .collect();
-        cx.spawn_in(window, async move |view, cx| {
-            // Each network command is killed at its deadline, so this
-            // returns, and only then are the task's runs let go: nothing of
-            // it can touch the worktree after.
-            let done = cx
-                .background_spawn(async move {
-                    let link = restack_link(repo_root.as_deref(), &dir, &records)?;
-                    link.guard(|| {
-                        let git = GitWorktrees::new(linked(&link, hardened));
-                        let net = DeadlineRunner::new().hardened(hardened).linked(link.clone());
-                        let forge = GhCli::with_runner(net.clone());
-                        restack(&git, &net, &forge, &dir, &branch, &items)
-                    })
-                })
-                .await;
-            view.update_in(cx, |ws, window, cx| {
-                let (note, failed) = restack_ended(&mut ws.factory.restacking, &task_id, &name, &done);
-                ws.set_note_as(note, failed);
-                for (id, cut) in restack_cut_updates(&ids, &done) {
-                    ws.factory_set_cut_from(&slug, &id, cut, cx);
-                }
-                ws.reload_factory_board(cx);
-                ws.factory_drain_queue(window, cx);
-                cx.notify();
-            })
-            .ok();
-        })
-        .detach();
-    }
-
-    /// For a Restack of task `task_id`'s `items` (their run ids last): the
-    /// records of the worktree's own git config its runs keep (each run's
-    /// as loaded here, else as the board read it; the idea's and the
-    /// items'), and whether any of them follows an `unattended` workflow.
-    fn factory_restack_guard(&self, task_id: &str, items: &[(u32, Option<String>, String)]) -> (Vec<String>, bool) {
-        let ids: Vec<&str> = items.iter().map(|(_, _, id)| id.as_str()).collect();
-        let parents: Vec<String> = ids
-            .iter()
-            .filter_map(|id| match self.factory.runs.get(*id) {
-                Some(live) => live.run.parent.clone(),
-                None => self.factory_board.iter().find(|e| e.run.id == *id).and_then(|e| e.run.parent.clone()),
-            })
-            .collect();
-        let wanted = |id: &str| ids.contains(&id) || parents.iter().any(|p| p == id);
-        let mut records: Vec<String> = Vec::new();
-        let mut hardened = false;
-        let mut seen: Vec<&str> = Vec::new();
-        for live in self.factory.runs.values().filter(|l| l.run.task_id == task_id && wanted(&l.run.id)) {
-            seen.push(&live.run.id);
-            records.extend(live.run.git_config.clone());
-            hardened |= live.blueprint.permissions == ::factory::Permissions::Unattended;
-        }
-        for e in self.factory_board.iter().filter(|e| e.task_id == task_id && wanted(&e.run.id)) {
-            if seen.contains(&e.run.id.as_str()) {
-                continue;
-            }
-            records.extend(e.run.git_config.clone());
-            if let factory_board::EntryWorkflow::Own(bp) = &e.workflow {
-                hardened |= bp.permissions == ::factory::Permissions::Unattended;
-            }
-        }
-        records.sort();
-        records.dedup();
-        (records, hardened)
-    }
-
-    /// Keep `cut` as loaded item run `run_id`'s cut point, saved, while
-    /// this instance drives it, and while its cut point is still `was`, the
-    /// one the job that found `cut` read (and checked `cut` against, R31):
-    /// a cut point set since is newer.
-    fn factory_keep_cut(&mut self, run_id: &str, was: Option<&str>, cut: &str, cx: &mut App) {
-        let Some(live) = self.factory.runs.get_mut(run_id).filter(|l| l.held()) else {
-            return;
-        };
-        if live.run.item.is_none()
-            || live.run.cut_from.as_deref() == Some(cut)
-            || live.run.cut_from.as_deref() != was
-        {
-            return;
-        }
-        live.run.cut_from = Some(cut.to_string());
-        self.save_factory_run(run_id, cx);
-    }
-
-    /// Set item run `run_id`'s (of task `slug`) cut point to `cut` and save
-    /// it: the loaded run while this instance drives it, else its file
-    /// (a built idea's items are not loaded), unless another instance
-    /// holds it.
-    fn factory_set_cut_from(&mut self, slug: &str, run_id: &str, cut: String, cx: &mut App) {
-        if let Some(live) = self.factory.runs.get_mut(run_id) {
-            if !live.held() {
-                log::warn!("factory run {run_id} is driven elsewhere; its cut point is not kept");
-                return;
-            }
-            if live.run.cut_from.as_deref() != Some(cut.as_str()) {
-                live.run.cut_from = Some(cut);
-                self.save_factory_run(run_id, cx);
-            }
-            return;
-        }
-        let dir = ::factory::runs_dir(&self.data_dir.join("tasks"), slug);
-        if !lease_free(&dir, run_id) {
-            log::warn!("factory run {run_id} is driven elsewhere; its cut point is not kept");
-            return;
-        }
-        let Some(mut run) = ::factory::load_runs(&dir).into_iter().find(|r| r.id == run_id) else {
-            return;
-        };
-        run.cut_from = Some(cut);
-        if let Err(e) = ::factory::save_run(&dir, &run) {
-            log::warn!("could not save factory run {run_id}: {e}");
-        }
-    }
-
-    /// A `watch_ci` stage: push the task's branch (a no-op when the remote
-    /// is current) and note the pushed commit, then poll the checks on that
-    /// commit of the PR the `open_pr` stage opened, now and every
-    /// [`CI_POLL`] (each read given [`CI_READ_TIMEOUT`]), until
-    /// [`ci_decision`] calls them green or red or stops the run. The
-    /// watcher ends as soon as the run leaves this attempt (Stop, Retry), so
-    /// a late poll never lands on a later stage.
-    fn run_factory_watch_ci(&mut self, run_id: &str, window: &mut Window, cx: &mut Context<Self>) {
-        let branch = self.factory_member(run_id).and_then(|m| {
-            let live = self.factory.runs.get(run_id)?;
-            Some(run_branch(&live.run, &m.branch))
-        });
-        let Some(live) = self.factory.runs.get_mut(run_id).filter(|l| l.held()) else {
-            return;
-        };
-        let attempt = live.run.attempts.len();
-        live.watching = Some(attempt);
-        live.ci_watch = None;
-        let pr_url = open_pr_url(&live.run, &live.blueprint);
-        let cwd = live.cwd.clone();
-        let item = live.run.item;
-        let (pr_url, branch) = match (pr_url, branch) {
-            (Some(url), Some(branch)) => (url, branch),
-            (None, _) => return self.fail_factory_run(run_id, "no PR is open to watch", window, cx),
-            (_, None) => {
-                return self.fail_factory_run(run_id, "the task's worktree is gone", window, cx);
-            }
-        };
-        let repo_root = self.factory_repo_root(run_id);
-        let git_config = self.factory_git_config(run_id);
-        let hardened = self.factory_hardened(run_id);
-        let run_id = run_id.to_string();
-        cx.spawn_in(window, async move |view, cx| {
-            let push_cwd = cwd.clone();
-            let read_url = pr_url.clone();
-            // Whether the repo has CI, and its default branch (which an
-            // item's PR is not stacked on), are read once, with the push.
-            // The link found here guards every read of the watch.
-            let start = cx
-                .background_spawn(async move {
-                    let link = match expect_link(repo_root.as_deref(), &push_cwd, git_config) {
-                        Ok(link) => link,
-                        Err(note) => return WatchStart::Failed(note),
-                    };
-                    let runner = linked(&link, hardened);
-                    let push = |r: &Linked<DeadlineRunner>| push_for_watch(r, r.inner(), &push_cwd, &branch);
-                    watch_start(link.clone(), runner.clone(), &push_cwd, &read_url, push)
-                })
-                .await;
-            let (pushed, has_workflows, default, link) = match start {
-                WatchStart::Pushed { commit, has_workflows, default, link } => {
-                    (commit, has_workflows, default, link)
-                }
-                WatchStart::Merged => {
-                    view.update_in(cx, |ws, window, cx| {
-                        ws.factory_ci_merged(&run_id, attempt, None, Vec::new(), window, cx)
-                    })
-                    .ok();
-                    return;
-                }
-                WatchStart::Failed(note) => {
-                    view.update_in(cx, |ws, window, cx| {
-                        ws.factory_ci_pushed(&run_id, attempt, Err(note), window, cx)
-                    })
-                    .ok();
-                    return;
-                }
-            };
-            let started = view
-                .update_in(cx, |ws, window, cx| {
-                    ws.factory_ci_pushed(&run_id, attempt, Ok(pushed), window, cx)
-                })
-                .unwrap_or(false);
-            if !started {
-                return;
-            }
-            // The read in flight and how long after the push it started. A
-            // read that has not answered in time counts as a failed one, and
-            // is waited on again at the next wake rather than started anew,
-            // so a hung `gh` holds one thread, not one per poll.
-            let mut reading = None;
-            // The PR's base as last read: whether it is stacked follows it.
-            let mut base: Option<String> = None;
-            while let Some((pushed, pushed_at, dir)) = view
-                .update(cx, |ws, _| ws.factory_ci_target(&run_id, attempt))
-                .ok()
-                .flatten()
-            {
-                let (read, since) = reading.take().unwrap_or_else(|| {
-                    let (cwd, pr_url, link) = (cwd.clone(), pr_url.clone(), link.clone());
-                    let read = cx.background_spawn(async move {
-                        ci_poll_read(&link, linked(&link, hardened), &cwd, &pr_url)
-                    });
-                    (read, pushed_at.elapsed())
-                });
-                let timer = cx.background_executor().timer(CI_READ_TIMEOUT);
-                // The deadline is judged on every wake, whether the read
-                // answered or not.
-                let (decision, checks) = match futures::future::select(read, timer).await {
-                    Either::Left((answer, _)) => {
-                        if let Ok(Ok(Some(seen))) = &answer {
-                            base = Some(seen.base.clone());
-                        }
-                        ci_poll_decision(Some(answer), &pushed, since, has_workflows)
-                    }
-                    Either::Right(((), read)) => {
-                        reading = Some((read, since));
-                        ci_poll_decision(None, &pushed, pushed_at.elapsed(), has_workflows)
-                    }
-                };
-                let (decision, failures) = if decision == CiDecision::Red {
-                    let (cwd, failed, link) = (cwd.clone(), checks.clone(), link.clone());
-                    let logs = cx.background_spawn(async move {
-                        ci_poll_failures(&link, linked(&link, hardened), &cwd, &failed)
-                    });
-                    let timer = cx.background_executor().timer(CI_LOGS_TIMEOUT);
-                    let text = match futures::future::select(logs, timer).await {
-                        Either::Left((text, _)) => text,
-                        Either::Right(_) => Ok(ci_failures_text(&checks, |_| Err(ci_logs_timed_out()))),
-                    };
-                    match text {
-                        Ok(text) => {
-                            let written = text.clone();
-                            cx.background_spawn(async move {
-                                let written = ::factory::write_stage_file(
-                                    &dir.join("ci-failures.md"),
-                                    written.as_bytes(),
-                                );
-                                if let Err(e) = written {
-                                    log::warn!("could not write {}: {e}", dir.display());
-                                }
-                            })
-                            .await;
-                            (decision, Some(text))
-                        }
-                        // The link refused the logs: the run stops for it,
-                        // and nothing is written.
-                        Err(note) => (CiDecision::Stop(note), None),
-                    }
-                } else {
-                    (decision, None)
-                };
-                let stacked = pr_stacked(item, base.as_deref(), default.as_deref());
-                let polled = (decision, checks, failures, stacked);
-                let waiting = view
-                    .update_in(cx, |ws, window, cx| {
-                        ws.factory_ci_polled(&run_id, attempt, polled, window, cx)
-                    })
-                    .unwrap_or(false);
-                if !waiting {
-                    break;
-                }
-                cx.background_executor().timer(CI_POLL).await;
-            }
-        })
-        .detach();
-    }
-
-    /// Whether `run_id` still has the `attempts` it had when an app job
-    /// started: a Stop and Retry meanwhile began a new attempt, which the
-    /// job's late result must not end.
-    fn factory_on_attempts(&self, run_id: &str, attempts: usize) -> bool {
-        self.factory
-            .runs
-            .get(run_id)
-            .is_some_and(|l| l.run.attempts.len() == attempts)
-    }
-
-    /// Whether `run_id` is still running the `watch_ci` attempt a watcher
-    /// started on (`attempt`: the attempt count then), here.
-    fn factory_ci_live(&self, run_id: &str, attempt: usize) -> bool {
-        self.factory.runs.get(run_id).is_some_and(|l| {
-            l.held()
-                && l.watching == Some(attempt)
-                && l.run.attempts.len() == attempt
-                && watching_ci(&l.run, &l.blueprint)
-        })
-    }
-
-    /// The watch's push came back: note the commit and keep watching, or
-    /// fail the run with git's error. `false`: stop watching.
-    fn factory_ci_pushed(
-        &mut self,
-        run_id: &str,
-        attempt: usize,
-        pushed: Result<String, String>,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) -> bool {
-        if !self.factory_ci_live(run_id, attempt) {
-            return false;
-        }
-        match pushed {
-            Ok(commit) => {
-                if let Some(live) = self.factory.runs.get_mut(run_id) {
-                    live.ci_watch = Some(CiWatch {
-                        pushed: commit,
-                        pushed_at: Instant::now(),
-                    });
-                }
-                true
-            }
-            Err(reason) => {
-                self.fail_factory_run(run_id, &reason, window, cx);
-                false
-            }
-        }
-    }
-
-    /// What the next poll of a live watch needs: the pushed commit, when it
-    /// was pushed, and the stage folder `ci-failures.md` goes in.
-    fn factory_ci_target(&self, run_id: &str, attempt: usize) -> Option<(String, Instant, PathBuf)> {
-        if !self.factory_ci_live(run_id, attempt) {
-            return None;
-        }
-        let live = self.factory.runs.get(run_id)?;
-        let watch = live.ci_watch.as_ref()?;
-        let cur = live.run.current()?;
-        let dir = ::factory::stage_dir(&live.cwd, &live.run.id, &cur.stage, cur.attempt);
-        Some((watch.pushed.clone(), watch.pushed_at, dir))
-    }
-
-    /// Act on one poll of a live watch: keep waiting (`true`), or end the
-    /// stage green or red with its outputs, or fail the run.
-    fn factory_ci_polled(
-        &mut self,
-        run_id: &str,
-        attempt: usize,
-        (decision, checks, failures, stacked): (CiDecision, Vec<forge::CheckDetail>, Option<String>, bool),
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) -> bool {
-        if !self.factory_ci_live(run_id, attempt) {
-            return false;
-        }
-        // A stacked PR ([`pr_stacked`]: based on the branch below, as gh
-        // reads it), which CI may skip.
-        let (outcome, no_ci) = match stacked_decision(decision, stacked) {
-            CiDecision::Wait => return true,
-            CiDecision::Green { no_ci } => ("green", no_ci),
-            CiDecision::NoCiStacked => {
-                let Some(watch) = self
-                    .factory
-                    .runs
-                    .get_mut(run_id)
-                    .and_then(|l| l.ci_watch.take())
-                else {
-                    return false;
-                };
-                let outputs = no_ci_stacked_outputs(&watch.pushed);
-                self.finish_factory_job(run_id, Some("green"), Ok(outputs), window, cx);
-                return false;
-            }
-            CiDecision::Red => ("red", false),
-            CiDecision::Merged => {
-                let commit = self
-                    .factory
-                    .runs
-                    .get(run_id)
-                    .and_then(|l| l.ci_watch.as_ref())
-                    .map(|w| w.pushed.clone());
-                self.factory_ci_merged(run_id, attempt, commit, checks, window, cx);
-                return false;
-            }
-            CiDecision::Stop(reason) => {
-                if let Some(live) = self.factory.runs.get_mut(run_id) {
-                    live.ci_watch = None;
-                }
-                self.fail_factory_run(run_id, &reason, window, cx);
-                return false;
-            }
-        };
-        let Some(watch) = self
-            .factory
-            .runs
-            .get_mut(run_id)
-            .and_then(|l| l.ci_watch.take())
-        else {
-            return false;
-        };
-        let outputs = ci_outputs(outcome, &watch.pushed, &checks, failures.as_deref(), no_ci);
-        self.finish_factory_job(run_id, Some(outcome), Ok(outputs), window, cx);
-        false
-    }
-
-    /// A live watch found its PR merged (by hand), at a poll or before its
-    /// push (`commit`: what it pushed, `None` then): the run ends here,
-    /// completed ([`::factory::Run::foreman_end`]), with the PR recorded as
-    /// merged and `checks` as last read. Nothing is pushed or marked ready,
-    /// and an item's next item starts.
-    fn factory_ci_merged(
-        &mut self,
-        run_id: &str,
-        attempt: usize,
-        commit: Option<String>,
-        checks: Vec<forge::CheckDetail>,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) {
-        if !self.factory_ci_live(run_id, attempt) {
-            return;
-        }
-        let task = self.factory_task(run_id).map(|(name, _)| name).unwrap_or_default();
-        let now = super::now_stamp();
-        let Some(live) = self.factory.runs.get_mut(run_id) else {
-            return;
-        };
-        live.ci_watch = None;
-        let url = open_pr_url(&live.run, &live.blueprint).unwrap_or_default();
-        let outputs = merged_outputs(&url, commit.as_deref(), &checks);
-        let step = live.run.foreman_end(outputs, &now);
-        self.save_factory_run(run_id, cx);
-        self.set_note(format!("‘{task}’: {PR_MERGED_NOTE}, so the run ends here: {url}"));
-        self.apply_factory_step(run_id, step, window, cx);
     }
 
     /// Whether tab `tab_id` under `root` is a stage tab of a factory run
@@ -10477,1016 +6874,11 @@ fn ticks(live: &LiveRun) -> bool {
 
 /// How often the screen of a running stage's tab whose pane set is not
 /// built is read again from its tmux session.
-const CAPTURE_EVERY: Duration = Duration::from_secs(2);
+pub(super) const CAPTURE_EVERY: Duration = Duration::from_secs(2);
 
 /// [`CAPTURE_EVERY`] for a run that stays parked: its screen only matters
 /// for the lines that are stale when it resumes.
-const CAPTURE_EVERY_PARKED: Duration = Duration::from_secs(30);
-
-/// Reading a stage tab's screen, and parking its run on what it shows.
-impl HarnessWorkspace {
-    /// The text on run `run_id`'s tab `tab_id` in pane set `key`, and when
-    /// it was read: from the app's own terminal when it can show it; else
-    /// the last read of its tmux session, at most `every` × 2 old (another
-    /// is started every `every`, off the UI thread, and lands for a later
-    /// tick). `None` when it cannot be read, and while the user has the tab
-    /// scrolled back.
-    fn factory_tab_screen(
-        &mut self,
-        run_id: &str,
-        key: &str,
-        tab_id: u64,
-        every: Duration,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) -> Option<(String, Instant)> {
-        if let Some(pane) = self.panes.get(key) {
-            let tab = pane.tabs.iter().find(|t| t.id == tab_id)?;
-            let TabContent::Terminal(term) = &tab.content else {
-                return None;
-            };
-            match term.read(cx).visible_text(cx) {
-                crate::terminal_pane::ScreenText::Shown(text) => {
-                    return Some((text, Instant::now()));
-                }
-                crate::terminal_pane::ScreenText::ScrolledBack => return None,
-                // No terminal yet: its tmux session may still show it.
-                crate::terminal_pane::ScreenText::NotReady => {}
-            }
-        }
-        if !self.has_tmux {
-            return None;
-        }
-        let live = self.factory.runs.get_mut(run_id)?;
-        let last = live
-            .watch
-            .captured
-            .as_ref()
-            .filter(|(t, _, at)| *t == tab_id && at.elapsed() <= every * 2);
-        let screen = last.and_then(|(_, text, at)| Some((text.clone()?, *at)));
-        let due = last.is_none_or(|(_, _, at)| at.elapsed() >= every);
-        if last.is_none() {
-            live.watch.captured = None;
-        }
-        if due && !live.watch.capturing {
-            let asked = live.watch.capture_started();
-            let attempts = live.run.attempts.len();
-            // `=name:`, the exact session (a bare name also matches a
-            // longer one it prefixes); `=name` alone is no pane target.
-            let target = format!("={}:", crate::tmux::session_name(key, tab_id));
-            let run_id = run_id.to_string();
-            cx.spawn_in(window, async move |view, cx| {
-                let text = cx
-                    .background_spawn(async move {
-                        crate::tmux::run_bounded(
-                            &["capture-pane", "-p", "-J", "-t", &target],
-                            Duration::from_secs(2),
-                        )
-                        .filter(|o| o.status.success())
-                        .map(|o| String::from_utf8_lossy(&o.stdout).into_owned())
-                    })
-                    .await;
-                let _ = view.update(cx, |ws, _| {
-                    let current = ws.factory_on_attempt(&run_id, attempts, tab_id);
-                    if let Some(live) = ws.factory.runs.get_mut(&run_id) {
-                        live.watch.capture_landed(tab_id, text, asked, current);
-                    }
-                });
-            })
-            .detach();
-        }
-        screen
-    }
-
-    /// Run `run_id`'s agent stopped for `cause`, read from `screen`: a limit
-    /// that resets far off, or shows no reset, moves the stage to another
-    /// agent ([`Run::limit_switch`]); else it is waited out
-    /// ([`Run::limited`]); anything else parks the run with its note, which
-    /// the notification says too.
-    fn factory_screen_stop(
-        &mut self,
-        run_id: &str,
-        cause: StopCause,
-        screen: Option<&str>,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) {
-        let Some(agent) = self.factory_stage_agent(run_id) else {
-            return;
-        };
-        if let StopCause::Limit { until } = &cause {
-            let until = until.map(|u| u.to_rfc3339_opts(chrono::SecondsFormat::Secs, true));
-            if let Some(to) = self.factory_limit_switch_to(run_id, &agent, until.as_deref()) {
-                return self.factory_limit_switch(run_id, &agent, &to, window, cx);
-            }
-        }
-        let Some(live) = self.factory.runs.get_mut(run_id) else {
-            return;
-        };
-        let stage = run_stage(&live.run);
-        let parked = match &cause {
-            StopCause::Login => "login",
-            StopCause::Permission { .. } => "permission",
-            StopCause::Trust => "trust",
-            StopCause::Limit { .. } | StopCause::Unknown => "unknown",
-        };
-        let note = match cause {
-            StopCause::Limit { until } => {
-                let until = until.unwrap_or_else(|| {
-                    chrono::Utc::now()
-                        + chrono::TimeDelta::from_std(LIMIT_NO_RESET_WAIT).unwrap_or_default()
-                });
-                let until = until.to_rfc3339_opts(chrono::SecondsFormat::Secs, true);
-                live.idle_since = None;
-                live.limit = LimitWait::default();
-                // What is on screen now is stale for the continue, and the
-                // record's stamp tells an agent the owner continued.
-                live.watch.parked();
-                match limit_or_park(&mut live.run, &agent, &until, &now_rfc3339()) {
-                    // The third limit in a row parks, as below.
-                    Some(note) => note,
-                    None => {
-                        self.save_factory_run(run_id, cx);
-                        return self.apply_factory_step(run_id, Step::Park, window, cx);
-                    }
-                }
-            }
-            StopCause::Login => login_note(&agent_display(&agent)),
-            StopCause::Permission { line } => permission_note(&stage, &line),
-            StopCause::Trust => {
-                let line = screen.and_then(|s| prompt_line(&agent, s, live.watch.baseline()));
-                permission_note(&stage, line.as_deref().unwrap_or("a folder-trust prompt"))
-            }
-            StopCause::Unknown => unknown_note(&stage),
-        };
-        self.factory_park_on_screen(run_id, &note, parked, &agent, window, cx);
-    }
-
-    /// Park running run `run_id` with `note`, read from its `agent`'s
-    /// screen (`cause`: what [`::factory::ParkedOn`] keeps), and say so.
-    fn factory_park_on_screen(
-        &mut self,
-        run_id: &str,
-        note: &str,
-        cause: &str,
-        agent: &AgentKind,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) {
-        let now = super::now_stamp();
-        let Some(live) = self.factory.runs.get_mut(run_id) else {
-            return;
-        };
-        let parked_on = ::factory::ParkedOn {
-            cause: cause.to_string(),
-            agent: agent.as_str().to_string(),
-        };
-        live.run.stalled_on(note, parked_on, &now);
-        if !live.run.is_stalled() {
-            return;
-        }
-        live.idle_since = None;
-        live.watch.parked();
-        self.factory_parked_with(run_id, Some(note), cx);
-        cx.notify();
-        self.factory_drain_queue(window, cx);
-    }
-}
-
-/// Waiting out a usage limit: the tick of a limited run, and its continue.
-impl HarnessWorkspace {
-    /// A tick of run `run_id`, which waits out its agent's usage limit: a
-    /// result its agent wrote meanwhile is applied, and an agent the owner
-    /// continued in its tab is taken as continued; once the limit is due
-    /// ([`limit_due`]), or the user asked to continue now, its screen is
-    /// read and the run continues as [`limit_decision`] says.
-    fn factory_tick_limited(&mut self, run_id: &str, window: &mut Window, cx: &mut Context<Self>) {
-        let kind = self.factory_stage_agent(run_id);
-        let Some(live) = self.factory.runs.get(run_id) else {
-            return;
-        };
-        let RunState::Limited { until, .. } = &live.run.state else {
-            return;
-        };
-        let until = until.clone();
-        // A Restack is rebasing the worktree: nothing wakes its agent.
-        if self.factory.restacking.contains(&live.run.task_id) {
-            return;
-        }
-        let Some((_, result_path)) = attempt_paths(live) else {
-            return;
-        };
-        let due = live.limit.now || limit_due(&until, chrono::Utc::now()).is_some();
-        let cwd = live.cwd.clone();
-        let member_key = live.member_key.clone();
-        let tab_id = live.run.current().and_then(|a| a.tab_id);
-        let tab_open = tab_id.is_some_and(|t| self.factory_tab_open(&member_key, t));
-        let (state, signal_at, reported) = match (tab_id, &kind) {
-            (Some(tab_id), Some(kind)) => {
-                let target = crate::conductor::AgentTarget::new(&cwd, Some(tab_id));
-                let reported = self.conductor.state(&target).is_some();
-                let signal_at = self
-                    .conductor
-                    .signaled_at(&self.agent_selection_target(target, kind));
-                (self.agent_tab_state(&cwd, tab_id, kind), signal_at, reported)
-            }
-            _ => (None, None, false),
-        };
-        // Its screen only matters once the limit is due.
-        let screen = match tab_id {
-            Some(tab_id) if due && tab_open => {
-                self.factory_tab_screen(run_id, &member_key, tab_id, CAPTURE_EVERY, window, cx)
-            }
-            _ => None,
-        };
-        let slot_free = self.factory_limit_slot_free(run_id);
-        let Some(live) = self.factory.runs.get_mut(run_id) else {
-            return;
-        };
-        let at = Instant::now();
-        let due_for = limit_due_for(&mut live.limit, &until, chrono::Utc::now(), at);
-        if !slot_free {
-            // Its wait for a readable screen starts once a slot is free.
-            live.limit.due_since = None;
-        }
-        // A read from before a menu option was typed says nothing of it.
-        let picked_at = live.limit.picked.map(|(_, p)| p);
-        let read = match (&kind, &screen, tab_id) {
-            (Some(kind), Some((text, read_at)), Some(tab_id))
-                if picked_at.is_none_or(|p| *read_at > p) =>
-            {
-                let counts = screen_counts(kind, text);
-                live.watch.observe(
-                    tab_id,
-                    state,
-                    signal_at,
-                    Some(ScreenRead {
-                        text,
-                        at: *read_at,
-                        counts,
-                    }),
-                    at,
-                );
-                Some(reset_screen(kind, text, chrono::Utc::now(), live.watch.baseline()))
-            }
-            _ => None,
-        };
-        // Its record changed since the limit, and it runs (or reports a
-        // state this build does not know, which only a change makes
-        // news): the owner typed to it. The stamp is seeded on the first
-        // tick after a restart.
-        let changed = live.watch.back_from_park(true, signal_at);
-        let back = limit_back(changed, tab_open, state);
-        let polled = live.probe.poll(&result_path);
-        let view = LimitView {
-            probed: polled.is_some(),
-            back,
-            busy: live.limit.busy,
-            due_for,
-            tab_open,
-            gone: live.seen_record && !reported,
-            picked: live
-                .limit
-                .picked
-                .map(|(n, p)| (n, at.saturating_duration_since(p))),
-            screen: read,
-            signal: state,
-            still_for: live.watch.still_for(),
-            moved: live.watch.moved(),
-            slot_free,
-        };
-        match limit_decision(&view) {
-            LimitDecision::Wait => {}
-            LimitDecision::Apply => {
-                let Some(polled) = polled else {
-                    return;
-                };
-                limit_continued(live);
-                let now = super::now_stamp();
-                let index = live.run.attempts.len().saturating_sub(1);
-                let step = match polled {
-                    Ok(result) => live.run.apply_result(&live.blueprint, result, &now),
-                    Err(e) => live.run.apply_unreadable(&e, &now),
-                };
-                self.factory_route_result(run_id, index, step, window, cx);
-            }
-            LimitDecision::Continue => self.factory_limit_go_on(run_id, window, cx),
-            LimitDecision::Fresh => self.factory_limit_fresh(run_id, window, cx),
-            LimitDecision::Send(send) => {
-                live.limit.busy = true;
-                self.factory_limit_send(run_id, send, window, cx);
-            }
-            LimitDecision::ParkLimit => {
-                let Some(kind) = kind else {
-                    return;
-                };
-                limit_continued(live);
-                let note = limit_note(&agent_display(&kind));
-                self.factory_park_on_screen(run_id, &note, "unknown", &kind, window, cx);
-            }
-            LimitDecision::Stopped(cause) => {
-                limit_continued(live);
-                let text = screen.as_ref().map(|(text, _)| text.as_str());
-                self.factory_screen_stop(run_id, cause, text, window, cx);
-            }
-        }
-    }
-
-    /// The limited runs whose continue is on its way (keys sent, or a menu
-    /// option typed): each takes its slot already.
-    fn factory_limit_reserved(&self) -> usize {
-        self.factory
-            .runs
-            .values()
-            .filter(|l| l.held() && !l.blueprint_broken)
-            .filter(|l| matches!(l.run.state, RunState::Limited { .. }))
-            .filter(|l| l.limit.busy || l.limit.picked.is_some())
-            .count()
-    }
-
-    /// The limited runs whose limit is due (or **Continue now**), waiting
-    /// to continue, each as `(until, id)`: none whose continue is on its
-    /// way, or whose task a Restack is rebasing.
-    fn factory_limits_due(&self) -> Vec<(&str, &str)> {
-        let now = chrono::Utc::now();
-        self.factory
-            .runs
-            .values()
-            .filter(|l| l.held() && !l.blueprint_broken && !l.limit.busy && l.limit.picked.is_none())
-            .filter(|l| !self.factory.restacking.contains(&l.run.task_id))
-            .filter_map(|l| match &l.run.state {
-                RunState::Limited { until, .. } if l.limit.now || limit_due(until, now).is_some() => {
-                    Some((until.as_str(), l.run.id.as_str()))
-                }
-                _ => None,
-            })
-            .collect()
-    }
-
-    /// Whether limited run `run_id` may continue now: its turn among the
-    /// runs whose limit is due has a free slot ([`limit_continues`]).
-    fn factory_limit_slot_free(&self, run_id: &str) -> bool {
-        let runs = self.factory_queue_runs();
-        let due = self.factory_limits_due();
-        limit_continues(&runs, self.prefs.factory_max_active, self.factory_limit_reserved(), &due)
-            .iter()
-            .any(|id| id == run_id)
-    }
-
-    /// Send `send` to limited run `run_id`'s agent, once it is seen alive
-    /// there, as `type_into_stage` does; [`Self::factory_limit_sent`] takes
-    /// it from there. Without tmux nothing confirms a send: one to an agent
-    /// seen alive is taken as sent (a menu option then gets its Enter).
-    fn factory_limit_send(
-        &mut self,
-        run_id: &str,
-        send: LimitSend,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) {
-        let Some(live) = self.factory.runs.get(run_id) else {
-            return;
-        };
-        let Some(tab_id) = live.run.current().and_then(|a| a.tab_id) else {
-            return;
-        };
-        let attempt = live.run.attempts.len();
-        let key = live.member_key.clone();
-        let cwd = live.cwd.clone();
-        let session = crate::tmux::session_name(&key, tab_id);
-        if !self.has_tmux {
-            let alive = self.direct_agent_alive(&cwd, tab_id, cx);
-            if alive {
-                match &send {
-                    LimitSend::Line(text) => crate::tmux::send_keys_async(&session, text),
-                    LimitSend::Pick(n) => crate::tmux::send_keys_async(&session, &n.to_string()),
-                    LimitSend::Enter | LimitSend::Check => {}
-                }
-            }
-            return self.factory_limit_sent(run_id, attempt, tab_id, &send, Some(alive), window, cx);
-        }
-        let run_id = run_id.to_string();
-        let target = crate::conductor::AgentTarget::new(&cwd, Some(tab_id));
-        cx.spawn_in(window, async move |view, cx| {
-            let job = send.clone();
-            let outcome = cx
-                .background_spawn(async move {
-                    let alive = super::state::tmux_agent_alive(&target, &key);
-                    let sent = alive == Some(true)
-                        && match &job {
-                            LimitSend::Line(text) => crate::tmux::send_keys(&session, text),
-                            LimitSend::Pick(n) => crate::tmux::send_key(&session, &n.to_string()),
-                            LimitSend::Enter => crate::tmux::send_key(&session, "Enter"),
-                            LimitSend::Check => true,
-                        };
-                    delivered(alive, sent)
-                })
-                .await;
-            let _ = view.update_in(cx, |ws, window, cx| {
-                ws.factory_limit_sent(&run_id, attempt, tab_id, &send, outcome, window, cx);
-            });
-        })
-        .detach();
-    }
-
-    /// Sending `send` to limited run `run_id`'s agent, on attempt `attempt`
-    /// in tab `tab_id`, came to `outcome` ([`delivered`]): the run goes on
-    /// as [`limit_outcome`] says.
-    #[allow(clippy::too_many_arguments)]
-    fn factory_limit_sent(
-        &mut self,
-        run_id: &str,
-        attempt: usize,
-        tab_id: u64,
-        send: &LimitSend,
-        outcome: Option<bool>,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) {
-        let on_attempt = self.factory_on_attempt(run_id, attempt, tab_id);
-        let kind = self.factory_stage_agent(run_id);
-        let Some(live) = self.factory.runs.get_mut(run_id) else {
-            return;
-        };
-        if !on_attempt || !matches!(live.run.state, RunState::Limited { .. }) {
-            live.limit.busy = false;
-            return;
-        }
-        match limit_outcome(&mut live.limit, send, outcome, Instant::now()) {
-            LimitOutcome::Picked(_) | LimitOutcome::Retry => cx.notify(),
-            LimitOutcome::Continue => self.factory_limit_go_on(run_id, window, cx),
-            LimitOutcome::Fresh => self.factory_limit_fresh(run_id, window, cx),
-            LimitOutcome::ParkUnread => {
-                limit_continued(live);
-                self.factory_screen_stop(run_id, StopCause::Unknown, None, window, cx);
-            }
-            LimitOutcome::ParkUntyped => {
-                let Some(kind) = kind else {
-                    return;
-                };
-                let stage = run_stage(&live.run);
-                limit_continued(live);
-                let note = type_failed_note(&stage, "its agent could not be reached");
-                self.factory_park_on_screen(run_id, &note, "unknown", &kind, window, cx);
-            }
-        }
-    }
-
-    /// Limited run `run_id` is running its stage again, with nothing more
-    /// typed ([`limit_continued`]); its agent's hold may end.
-    fn factory_limit_go_on(&mut self, run_id: &str, window: &mut Window, cx: &mut Context<Self>) {
-        let Some(live) = self.factory.runs.get_mut(run_id) else {
-            return;
-        };
-        if !limit_continued(live) {
-            return;
-        }
-        self.save_factory_run(run_id, cx);
-        cx.notify();
-        self.factory_drain_queue(window, cx);
-    }
-
-    /// The agent running run `run_id`'s stage moves to now that its `agent`
-    /// hit a usage limit that resets at `until` (RFC 3339; `None` when none
-    /// was shown): one of [`limit_switch_agents`] as [`Run::limit_switch`]
-    /// picks it, or `None` to wait the limit out.
-    fn factory_limit_switch_to(&self, run_id: &str, agent: &AgentKind, until: Option<&str>) -> Option<AgentKind> {
-        let live = self.factory.runs.get(run_id)?;
-        let held = held_agents(&holding_runs(self.factory.runs.values(), self.task_store.tasks()));
-        // An agent turned off in Settings is not taken.
-        let disabled = |kind: &AgentKind| self.prefs.agents.get(kind.as_str()).is_some_and(|p| p.disabled);
-        let others = limit_switch_agents(
-            &live.blueprint,
-            &|kind| !disabled(kind) && agent_on_path(kind),
-            &|kind| self.has_command_override(kind),
-            &held,
-        );
-        let others: Vec<&str> = others.iter().map(String::as_str).collect();
-        live.run
-            .limit_switch(agent.as_str(), until, &now_rfc3339(), &others)
-            .map(|kind| AgentKind::from(kind.as_str()))
-    }
-
-    /// Run `run_id`'s stage agent `from` hit a far-off usage limit: the
-    /// stage starts over in a fresh attempt on `to` ([`Run::switch_agent`]),
-    /// its old tab closes, and a note says so.
-    fn factory_limit_switch(
-        &mut self,
-        run_id: &str,
-        from: &AgentKind,
-        to: &AgentKind,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) {
-        let now = super::now_stamp();
-        let Some(live) = self.factory.runs.get_mut(run_id) else {
-            return;
-        };
-        live.limit = LimitWait::default();
-        live.idle_since = None;
-        let stage = run_stage(&live.run);
-        let before = live.run.attempts.len();
-        let step = live.run.switch_agent(&live.blueprint, from.as_str(), to.as_str(), &now);
-        self.save_factory_run(run_id, cx);
-        if let Some((task, _)) = self.factory_task(run_id) {
-            self.set_note(limit_switch_note(&task, &stage, from, to));
-        }
-        self.close_replaced_tab(run_id, before, window, cx);
-        self.apply_factory_step(run_id, step, window, cx);
-    }
-
-    /// Limited run `run_id`'s agent is gone (its tab closed, or its process
-    /// exited): the stage starts over in a fresh attempt ([`limit_fresh`]).
-    fn factory_limit_fresh(&mut self, run_id: &str, window: &mut Window, cx: &mut Context<Self>) {
-        let now = super::now_stamp();
-        let Some(live) = self.factory.runs.get_mut(run_id) else {
-            return;
-        };
-        let (before, step) = limit_fresh(live, &now);
-        self.save_factory_run(run_id, cx);
-        self.close_replaced_tab(run_id, before, window, cx);
-        self.apply_factory_step(run_id, step, window, cx);
-    }
-
-    /// **Continue now** on limited run `run_id`: its limit is taken as due
-    /// from now, and it continues as it would at the reset.
-    pub(crate) fn factory_continue_now(
-        &mut self,
-        run_id: &str,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) {
-        if !self.factory_actionable(run_id, cx) {
-            return;
-        }
-        let Some(live) = self
-            .factory
-            .runs
-            .get_mut(run_id)
-            .filter(|l| l.held() && matches!(l.run.state, RunState::Limited { .. }))
-        else {
-            return;
-        };
-        live.limit.now = true;
-        self.factory_tick_limited(run_id, window, cx);
-        cx.notify();
-    }
-}
-
-/// The user's controls on a running stage: Stop, Pause, Resume and Nudge,
-/// called from the Factory view's run header.
-impl HarnessWorkspace {
-    /// Stop run `run_id`: close its current attempt's tab, so its agent
-    /// stops working the worktree, and fail the run with
-    /// [`::factory::STOPPED_REASON`]. Retry starts the stage again.
-    pub(crate) fn factory_stop(
-        &mut self,
-        run_id: &str,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) {
-        if !self.factory_actionable(run_id, cx) {
-            return;
-        }
-        // Stop on any run of a split idea's chain stops the whole chain.
-        if let Some(idea) = self.factory_chain_of(run_id)
-            && self
-                .factory
-                .runs
-                .get(&idea)
-                .is_some_and(|l| matches!(l.run.state, RunState::Split { .. }))
-        {
-            return self.factory_stop_idea(&idea, window, cx);
-        }
-        let Some(live) = self
-            .factory
-            .runs
-            .get(run_id)
-            .filter(|l| l.held() && l.run.is_active())
-        else {
-            return;
-        };
-        // The handoff stage, or a stage whose tab is not open yet, has none.
-        if let Some(tab_id) = live.run.current().and_then(|a| a.tab_id) {
-            let key = live.member_key.clone();
-            self.close_tab_in(&key, tab_id, window, cx);
-        }
-        let now = super::now_stamp();
-        let tasks_root = self.data_dir.join("tasks");
-        let Some(live) = self.factory.runs.get_mut(run_id) else {
-            return;
-        };
-        live.typing_answer = None;
-        live.idle_since = None;
-        // An idea stopped on its plan's approval loses the items a split
-        // left on disk, which the stopped idea would otherwise keep.
-        let runs_dir = ::factory::runs_dir(&tasks_root, &live.task_slug);
-        let step = stop_run(&mut live.run, &live.blueprint, &runs_dir, &now);
-        self.save_factory_run(run_id, cx);
-        self.apply_factory_step(run_id, step, window, cx);
-    }
-
-    /// **Mark as done** on run `run_id`, stuck: close its current attempt's
-    /// tab, so its agent stops working the worktree, and complete the run
-    /// by hand ([`mark_done_run`]), not as a failure. Nothing is pushed, no
-    /// PR is opened or changed and no work of the run's is touched; only a
-    /// rebase it left in progress is aborted, as on Stop. An item
-    /// counts as completed: its chain goes on as after a normal completion
-    /// ([`Self::factory_chain_finished`]), so it is marked only in its turn
-    /// and, unless it is the last, once started ([`chain_allows_mark_done`]),
-    /// else a note says why. Only the run itself is marked, never its whole
-    /// chain; a split idea (its items carry the work) is not marked.
-    pub(crate) fn factory_mark_done(
-        &mut self,
-        run_id: &str,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) {
-        if !self.factory_actionable(run_id, cx) {
-            return;
-        }
-        // An idea split into items (stopped or not) is moved on by them.
-        if self.factory_chain_of(run_id).as_deref() == Some(run_id) {
-            return;
-        }
-        // An item only in its turn, and once the next item has a branch
-        // to be cut from.
-        if let Some((idea, _)) = self.factory_item_of(run_id) {
-            let items = self.factory_chain_items(&idea);
-            let allowed = self
-                .factory
-                .runs
-                .get(run_id)
-                .is_some_and(|l| chain_allows_mark_done(&l.run, &items));
-            if !allowed {
-                let task = self.factory_task(run_id).map(|(n, _)| n).unwrap_or_default();
-                self.set_error_note(format!("‘{task}’: {ITEM_MARK_DONE_NOTE}"));
-                cx.notify();
-                return;
-            }
-        }
-        let Some(live) = self.factory.runs.get(run_id).filter(|l| {
-            l.held() && !matches!(l.run.state, RunState::Completed | RunState::Split { .. })
-        }) else {
-            return;
-        };
-        if let Some(tab_id) = live.run.current().and_then(|a| a.tab_id) {
-            let key = live.member_key.clone();
-            self.close_tab_in(&key, tab_id, window, cx);
-        }
-        let now = super::now_stamp();
-        let tasks_root = self.data_dir.join("tasks");
-        let Some(live) = self.factory.runs.get_mut(run_id) else {
-            return;
-        };
-        live.typing_answer = None;
-        live.idle_since = None;
-        let runs_dir = ::factory::runs_dir(&tasks_root, &live.task_slug);
-        if mark_done_run(&mut live.run, &live.blueprint, &runs_dir, &now) != Step::Finish {
-            return;
-        }
-        // As a completion's `Step::Finish` does, without its "finished"
-        // notification: the owner just did this.
-        self.save_factory_run(run_id, cx);
-        // Marked at a conflict or catch-up stage: the rebase it may have
-        // left is aborted, as on Stop, before the chain's next item can
-        // put the worktree on its branch (it waits on the abort,
-        // [`queued_waits_on_jobs`]).
-        self.factory_abort_left_rebase(run_id, cx);
-        self.factory_chain_finished(run_id, cx);
-        // The last item of a stopped chain: the idea is done with too.
-        if let Some((idea, _)) = self.factory_item_of(run_id) {
-            let items = self.factory_chain_items(&idea);
-            if let Some(live) = self
-                .factory
-                .runs
-                .get_mut(&idea)
-                .filter(|l| l.held() && stopped_chain_done(&l.run, &items))
-            {
-                live.run.mark_done(&live.blueprint, &now);
-                self.save_factory_run(&idea, cx);
-            }
-        }
-        cx.notify();
-        // Its slot, and its chain's next item, may start.
-        self.factory_drain_queue(window, cx);
-    }
-
-    /// The row menu's **Mark as done** on run `run_id`: what its row offers
-    /// now ([`Self::factory_row_mark_done`]) decides, so a run that left
-    /// Failed since the menu opened (retried elsewhere) is left alone.
-    pub(crate) fn factory_row_mark_done_click(
-        &mut self,
-        run_id: &str,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) {
-        let offer = self
-            .factory_board
-            .iter()
-            .find(|e| e.run.id == run_id)
-            .map_or(RowMarkDone::None, |e| self.factory_row_mark_done(e));
-        // The board is read in the background: a run loaded here goes by
-        // its own state too.
-        let loaded_failed = self
-            .factory
-            .runs
-            .get(run_id)
-            .is_none_or(|l| matches!(l.run.state, RunState::Failed { .. }));
-        match offer {
-            RowMarkDone::Live if loaded_failed => self.factory_mark_done(run_id, window, cx),
-            RowMarkDone::History if loaded_failed => self.factory_mark_done_history(run_id, cx),
-            _ => cx.notify(),
-        }
-    }
-
-    /// The row menu's **Mark as done** on failed run `run_id` that is
-    /// history ([`RowMarkDone::History`]: its task is archived, or a later
-    /// run replaced it): marked done and saved, and nothing else. No tab is
-    /// closed, no rebase aborted, no chain moved on and no queued run
-    /// started, as its worktree is gone or the later run's. A run this
-    /// instance has loaded (and holds) is marked there; any other is marked
-    /// on disk under its lease ([`mark_done_on_disk`]), never loaded. The
-    /// board is read again, its archived task's entries with it.
-    pub(crate) fn factory_mark_done_history(&mut self, run_id: &str, cx: &mut Context<Self>) {
-        let Some(e) = self.factory_board.iter().find(|e| e.run.id == run_id) else {
-            return;
-        };
-        if self.factory_row_mark_done(e) != RowMarkDone::History {
-            return;
-        }
-        let slug = e.task_slug.clone();
-        let task = e.task_name.clone();
-        // A failed run never awaits a split's approval, the one thing the
-        // workflow is read for: the current one of its name stands in for
-        // a saved one that cannot be read.
-        let bp = self
-            .factory_entry_blueprint(e)
-            .unwrap_or_else(|| workflow_named(&self.factory.workflows, &e.run.blueprint))
-            .clone();
-        let runs_dir = ::factory::runs_dir(&self.data_dir.join("tasks"), &slug);
-        let now = super::now_stamp();
-        // Loaded here: never leased a second time (this instance holds it).
-        if let Some(live) = self.factory.runs.get_mut(run_id) {
-            if !live.held() || !matches!(live.run.state, RunState::Failed { .. }) {
-                return;
-            }
-            live.typing_answer = None;
-            live.idle_since = None;
-            if mark_done_run(&mut live.run, &live.blueprint, &runs_dir, &now) == Step::Finish {
-                self.save_factory_run(run_id, cx);
-            }
-            cx.notify();
-            return;
-        }
-        match mark_done_on_disk(&runs_dir, run_id, &bp, &now) {
-            Ok(DiskMarkDone::Marked | DiskMarkDone::Unchanged) => {}
-            Ok(DiskMarkDone::Elsewhere) => {
-                self.set_error_note(format!(
-                    "‘{task}’: another openOrchestra instance is running this run."
-                ));
-                cx.notify();
-                return;
-            }
-            Err(e) => log::warn!("could not mark factory run {run_id} done: {e}"),
-        }
-        self.factory_load.drop_archived(&mut self.factory_archived, &slug);
-        self.reload_factory_board(cx);
-        cx.notify();
-    }
-
-    /// Stop split idea `idea` ([`Run::stop_idea`]): its current item's tab
-    /// closes, that item and every queued or held one are marked "stopped
-    /// by you" (kept on disk), and the idea is Failed. Retry on any run of
-    /// the chain resumes it at the stopped item.
-    fn factory_stop_idea(&mut self, idea: &str, window: &mut Window, cx: &mut Context<Self>) {
-        let Some(live) = self.factory.runs.get(idea).filter(|l| l.held()) else {
-            return;
-        };
-        let bp = live.blueprint.clone();
-        let key = live.member_key.clone();
-        let mut idea_run = live.run.clone();
-        let mut items = self.factory_chain_items(idea);
-        // The tabs of the items still at work, read before the stop.
-        let tabs: Vec<u64> = items
-            .iter()
-            .filter(|r| r.is_active())
-            .filter_map(|r| r.current().and_then(|a| a.tab_id))
-            .collect();
-        let active: Vec<String> = items.iter().filter(|r| r.is_active()).map(|r| r.id.clone()).collect();
-        let now = super::now_stamp();
-        if !idea_run.stop_idea(&mut items, &bp, &now) {
-            return;
-        }
-        for tab_id in tabs {
-            self.close_tab_in(&key, tab_id, window, cx);
-        }
-        for item in &items {
-            if let Some(live) = self.factory.runs.get_mut(&item.id) {
-                live.typing_answer = None;
-                live.idle_since = None;
-            }
-        }
-        // The items first: a stopped idea whose items were not saved yet
-        // is repaired on load ([`repair_stopped_chain`]).
-        self.factory_put_chain_items(items, cx);
-        // An item stopped at its conflict stage leaves no rebase behind.
-        for id in &active {
-            self.factory_abort_left_rebase(id, cx);
-        }
-        if let Some(live) = self.factory.runs.get_mut(idea) {
-            live.run = idea_run;
-        }
-        self.save_factory_run(idea, cx);
-        cx.notify();
-        // The stopped item's slot is free.
-        self.factory_drain_queue(window, cx);
-    }
-
-    /// Pause run `run_id`'s running stage: mark it paused, so the tick
-    /// neither nudges nor parks its idle agent, and press Escape in its tab
-    /// to interrupt the agent. Should the agent not be there, or the key not
-    /// go through, the pause is undone and the tick handles the stage as
-    /// before. Needs tmux to press the key; without it nothing happens.
-    pub(crate) fn factory_pause(
-        &mut self,
-        run_id: &str,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) {
-        if !self.has_tmux || !self.factory_actionable(run_id, cx) {
-            return;
-        }
-        if !self.factory_pause_ready(run_id) {
-            return;
-        }
-        let Some(live) = self.factory.runs.get_mut(run_id).filter(|l| l.held()) else {
-            return;
-        };
-        // No tab to interrupt: a pause would never be undone.
-        let Some(tab_id) = live.run.current().and_then(|a| a.tab_id) else {
-            return;
-        };
-        if !live.run.pause() {
-            return;
-        }
-        let attempt = live.run.attempts.len();
-        let key = live.member_key.clone();
-        let target = crate::conductor::AgentTarget::new(&live.cwd, Some(tab_id));
-        let session = crate::tmux::session_name(&key, tab_id);
-        self.save_factory_run(run_id, cx);
-        cx.notify();
-        let run_id = run_id.to_string();
-        cx.spawn_in(window, async move |view, cx| {
-            let pressed = cx
-                .background_spawn(async move {
-                    super::state::tmux_agent_alive(&target, &key) == Some(true)
-                        && crate::tmux::send_key(&session, "Escape")
-                })
-                .await;
-            if pressed {
-                return;
-            }
-            let _ = view.update(cx, |ws, cx| ws.factory_unpause(&run_id, attempt, tab_id, cx));
-        })
-        .detach();
-    }
-
-    /// `factory_pause` could not interrupt the agent: undo the pause, if the
-    /// run is still paused on that attempt and tab.
-    fn factory_unpause(
-        &mut self,
-        run_id: &str,
-        attempt: usize,
-        tab_id: u64,
-        cx: &mut Context<Self>,
-    ) {
-        if !self.factory_on_attempt(run_id, attempt, tab_id) {
-            return;
-        }
-        let Some(live) = self.factory.runs.get_mut(run_id).filter(|l| l.held()) else {
-            return;
-        };
-        if !live.run.resume() {
-            return;
-        }
-        self.save_factory_run(run_id, cx);
-        cx.notify();
-    }
-
-    /// Resume run `run_id`'s paused stage: clear the pause and tell its
-    /// agent to carry on, once it is confirmed running there.
-    pub(crate) fn factory_resume(
-        &mut self,
-        run_id: &str,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) {
-        if !self.factory_actionable(run_id, cx) {
-            return;
-        }
-        let Some(live) = self.factory.runs.get_mut(run_id).filter(|l| l.held()) else {
-            return;
-        };
-        let Some((prompt_path, result_path)) = attempt_paths(live) else {
-            return;
-        };
-        if !live.run.resume() {
-            return;
-        }
-        // The wait for a result starts again from now.
-        live.idle_since = None;
-        self.save_factory_run(run_id, cx);
-        let text = resume_line(&result_path, &prompt_path);
-        self.type_into_stage(run_id, text, false, window, cx);
-        cx.notify();
-    }
-
-    /// Nudge run `run_id`'s running or stalled stage now, as the tick does
-    /// after an agent sits idle: count it, and tell the agent where its
-    /// result goes, once it is confirmed running there. A nudge that does
-    /// not reach the agent is taken back (see `factory_agent_gone`).
-    pub(crate) fn factory_nudge(
-        &mut self,
-        run_id: &str,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) {
-        if !self.factory_actionable(run_id, cx) {
-            return;
-        }
-        if !self.factory_nudge_ready(run_id) {
-            if let (Some((task, _)), Some(live)) =
-                (self.factory_task(run_id), self.factory.runs.get(run_id))
-            {
-                let stage = run_stage(&live.run);
-                self.set_note(format!(
-                    "‘{task}’: the {stage} agent isn't idle, so it was not nudged; answer in its tab."
-                ));
-            }
-            return;
-        }
-        let Some(live) = self.factory.runs.get_mut(run_id).filter(|l| l.held()) else {
-            return;
-        };
-        let Some((prompt_path, result_path)) = attempt_paths(live) else {
-            return;
-        };
-        if !live.run.nudge() {
-            return;
-        }
-        // The next wait starts after the nudge.
-        live.idle_since = None;
-        self.save_factory_run(run_id, cx);
-        let text = nudge_line(&result_path, &prompt_path);
-        self.type_into_stage(run_id, text, true, window, cx);
-        cx.notify();
-    }
-
-    /// Whether run `run_id`'s stage agent may be nudged ([`nudge_ready`]).
-    pub(crate) fn factory_nudge_ready(&self, run_id: &str) -> bool {
-        let (Some(live), Some(kind)) = (
-            self.factory.runs.get(run_id),
-            self.factory_stage_agent(run_id),
-        ) else {
-            return false;
-        };
-        let state = live
-            .run
-            .current()
-            .and_then(|a| a.tab_id)
-            .and_then(|tab_id| self.agent_tab_state(&live.cwd, tab_id, &kind));
-        nudge_ready(state, live.watch.still_for().is_some())
-    }
-
-    /// What this instance has seen of run `run_id`'s stage agent (see
-    /// [`agent_watch`]); `None` for a run it does not drive or a stage with
-    /// no agent tab.
-    pub(crate) fn factory_agent_watch(&self, run_id: &str) -> Option<AgentWatch> {
-        let live = self.factory.runs.get(run_id)?;
-        agent_watch(
-            live.held(),
-            live.run.current().is_some_and(|a| a.tab_id.is_some()),
-            live.seen_record,
-            live.idle_since.map(|at| at.elapsed()),
-        )
-    }
-
-    /// Whether run `run_id`'s stage agent can take a Pause's Escape now, for
-    /// a run this instance drives (see [`pause_ready`]).
-    pub(crate) fn factory_pause_ready(&self, run_id: &str) -> bool {
-        self.factory
-            .runs
-            .get(run_id)
-            .filter(|l| l.held())
-            .is_some_and(|l| pause_ready(l.seen_record, l.typing_answer.as_deref()))
-    }
-
-    /// Whether a stage's agent can be paused: pressing its key needs tmux.
-    pub(crate) fn factory_can_pause(&self) -> bool {
-        self.has_tmux
-    }
-}
+pub(super) const CAPTURE_EVERY_PARKED: Duration = Duration::from_secs(30);
 
 #[cfg(test)]
 mod tests {

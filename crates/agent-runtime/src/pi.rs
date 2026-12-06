@@ -11,7 +11,7 @@
 //!
 //! **It is passed with `pi -e <path>`, not copied into each worktree's
 //! `.pi/extensions/`.** §4.1 originally described the copy; `-e` is an equally
-//! supported pi mechanism (docs/spike2-notes.md §1) and is strictly better
+//! supported pi mechanism (docs/archive/spike2-notes.md §1) and is strictly better
 //! here: it keeps a `.pi/` directory out of every worktree, so the harness
 //! doesn't add untracked files to the user's repo, and it means an extension
 //! upgrade takes effect on the next spawn everywhere instead of leaving one

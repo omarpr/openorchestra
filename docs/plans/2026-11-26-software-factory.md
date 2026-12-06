@@ -1,8 +1,6 @@
 # Software factory
 
-Status: proposed on 2026-11-26. Nothing implemented yet. This is the umbrella
-plan; each milestone below gets its own design in `docs/superpowers/specs/`
-before it is built.
+Status: proposed on 2026-11-26 and built in milestones M1 to M6 (PR #32 and later). The code is in crates/factory and the factory_*.rs modules of harness-app; each milestone's design is in docs/superpowers/specs/.
 
 Source for the default workflow: Ben Holmes, "How to build a software factory
 you'll actually use" (Warp, 2026). It replaces the earlier draft

@@ -10,7 +10,7 @@
 // long enough for a status sampler to observe the transition; without it the
 // whole run finishes inside one sampling interval.
 //
-// Used by capture-lifecycle.sh. See docs/m2-pi-pin.md.
+// Used by capture-lifecycle.sh. See docs/archive/m2-pi-pin.md.
 
 import http from "node:http";
 

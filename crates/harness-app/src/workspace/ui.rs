@@ -22,6 +22,7 @@ mod factory_list;
 pub(crate) mod factory_reader;
 mod factory_record;
 mod factory_skill;
+mod factory_run_render;
 pub(crate) mod factory_view;
 pub(crate) mod hooks_move;
 /// `pub(crate)` for `method_order`, which the merge action uses.

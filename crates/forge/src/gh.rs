@@ -1139,7 +1139,7 @@ impl<R: CommandRunner> Forge for GhCli<R> {
         )?;
 
         // Parse stdout first whenever it is JSON. Verified against gh 2.95.0
-        // (docs/m1-gh-verification.md §4): with `--json`, gh exits 0 regardless
+        // (docs/archive/m1-gh-verification.md §4): with `--json`, gh exits 0 regardless
         // of check outcome — its 1-means-failing / 8-means-pending convention
         // applies to the *human* output only. So the status tells us nothing
         // about the checks, and a non-zero status here means a real error.

@@ -1,6 +1,6 @@
 # Linux and Windows support
 
-Status: proposed on 2026-11-18, deferred. Nothing implemented yet. File and
+Status: proposed on 2026-11-18. Windows 10/11 now builds from source in beta (see the README's "Windows (beta)" section). Linux is still not supported. File and
 line references are as of commit `1f5dd98`.
 
 ## Summary

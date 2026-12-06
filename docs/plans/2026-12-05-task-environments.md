@@ -1,7 +1,6 @@
 # Task environments
 
-Status: proposed on 2026-12-05. Nothing implemented yet. Milestone 2 (the
-`sbx` spike) is done; its answers are below. This is the umbrella
+Status: proposed on 2026-12-05. Milestones 1 (#41), 2 (the sbx spike, #40), 3 (#55) and 4 (#53) are built. This is the umbrella
 plan; each milestone below gets its own design in `docs/superpowers/specs/`
 before it is built.
 

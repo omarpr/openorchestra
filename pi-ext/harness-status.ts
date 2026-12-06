@@ -5,7 +5,7 @@
  *
  * Verified against @mariozechner/pi-coding-agent v0.73.1 (the `pi` CLI;
  * note: the npm package `@mariozechner/pi` is the unrelated "pods" tool).
- * The pin moved 0.70.6 -> 0.73.1 in M2; see docs/m2-pi-pin.md for the API
+ * The pin moved 0.70.6 -> 0.73.1 in M2; see docs/archive/m2-pi-pin.md for the API
  * diff that made the move safe and for the upcoming @earendil-works scope
  * rename to watch for.
  *
