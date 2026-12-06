@@ -692,6 +692,33 @@ fn remove_from_task_folder(tasks_root: &Path, slug: &str, name: &str) -> io::Res
     }
 }
 
+/// Remove `name` and everything under it from the folder `rel` below the
+/// tasks root (opened a component at a time without following a link, and
+/// never made); a missing folder is fine. A link at `name` or inside it is
+/// removed itself, never followed.
+fn remove_tree_under(tasks_root: &Path, rel: &Path, name: &str) -> io::Result<()> {
+    match PrivateDir::open_existing(tasks_root, rel) {
+        Ok(folder) => folder.remove_tree(name),
+        Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(()),
+        Err(e) => Err(e),
+    }
+}
+
+/// The folder `rel` inside task `slug`'s folder, opened from the tasks root
+/// a component at a time without following a link (the task folder
+/// included) and without making anything: a missing one is `NotFound`, and
+/// a slug that is not [one plain folder name](is_valid_task_slug) is an
+/// error. For reading or clearing what an agent may have left there.
+pub fn open_existing_in_task_folder(tasks_root: &Path, slug: &str, rel: &Path) -> io::Result<PrivateDir> {
+    PrivateDir::open_existing(tasks_root, &checked_slug(slug)?.join(rel))
+}
+
+/// [`open_existing_in_task_folder`], but a missing folder (the task folder
+/// included) is made with mode 0700. For a folder the app keeps there.
+pub fn open_in_task_folder(tasks_root: &Path, slug: &str, rel: &Path) -> io::Result<PrivateDir> {
+    PrivateDir::open(tasks_root, &checked_slug(slug)?.join(rel))
+}
+
 /// Absolute path of the harness-owned task context file for a slug.
 ///
 /// Lives in the task's [app folder](task_app_dir), outside any project
@@ -714,11 +741,19 @@ pub fn task_app_dir(tasks_root: &Path, slug: &str) -> PathBuf {
 /// error, not followed, and so is a slug that is not [one plain folder
 /// name](is_valid_task_slug).
 pub fn ensure_task_app_dir(tasks_root: &Path, slug: &str) -> io::Result<PathBuf> {
+    task_app_folder(tasks_root, slug)?;
+    Ok(task_app_dir(tasks_root, slug))
+}
+
+/// The task's [app folder](task_app_dir), opened as [`ensure_task_app_dir`]
+/// makes it: what is read and written there goes through the open folder.
+fn task_app_folder(tasks_root: &Path, slug: &str) -> io::Result<PrivateDir> {
     let slug_dir = checked_slug(slug)?;
     let all = PrivateDir::open(tasks_root, Path::new(APP_FILES_DIR))?;
     all.make_private()?;
-    all.subdir(slug_dir)?.make_private()?;
-    Ok(task_app_dir(tasks_root, slug))
+    let folder = all.subdir(slug_dir)?;
+    folder.make_private()?;
+    Ok(folder)
 }
 
 /// Copies of the approved scripts a task's setup and teardown run, in its
@@ -730,21 +765,24 @@ pub fn task_script_copies_dir(tasks_root: &Path, slug: &str) -> PathBuf {
 /// Remove the task's [app folder](task_app_dir) (everything in it is made
 /// again when needed); one already gone is fine. The task folder is kept.
 pub fn remove_task_app_dir(tasks_root: &Path, slug: &str) -> io::Result<()> {
+    // Removed from the open folder holding them all: a link there is an
+    // error, and a link at the task's own is removed, never followed.
     checked_slug(slug)?;
-    match fs::remove_dir_all(task_app_dir(tasks_root, slug)) {
-        Err(e) if e.kind() != io::ErrorKind::NotFound => Err(e),
-        _ => Ok(()),
-    }
+    remove_tree_under(tasks_root, Path::new(APP_FILES_DIR), slug)
 }
 
 /// Remove the files older builds kept in the task folder itself (its
 /// context, setup runner and setup status). They are never read, so this
 /// is best effort: one that can't be removed (a folder in its place, say)
 /// is left and blocks nothing. A link there is removed, not followed.
+/// Nothing is removed when the task folder is a link or the slug is not
+/// [one plain folder name](is_valid_task_slug).
 pub fn remove_legacy_task_files(tasks_root: &Path, slug: &str) {
-    let folder = task_coordinator_dir(tasks_root, slug);
+    let Some(folder) = existing_task_folder(tasks_root, slug) else {
+        return;
+    };
     for name in ["agent-context.md", ".setup-run.sh", ".setup-exit", ".setup-exit.tmp"] {
-        let _ = crate::private_files::remove_if_present(&folder.join(name));
+        let _ = folder.remove_file(name);
     }
 }
 
@@ -902,7 +940,13 @@ pub fn save_attachments(
     let dir = std::path::absolute(&dir).unwrap_or(dir);
     let mut saved = Vec::with_capacity(files.len());
     for file in files {
+        // A name starting with a dot is never listed (see
+        // `task_attachment_names`): kept without its leading dots.
         let name = file.name().replace(',', "-");
+        let name = match name.trim_start_matches('.') {
+            "" => "image".to_string(),
+            rest => rest.to_string(),
+        };
         let mut target = name.clone();
         let mut n = 2;
         while folder.exists(&target) {
@@ -930,11 +974,9 @@ pub fn replace_attachments(
     slug: &str,
     files: &[Attachment],
 ) -> io::Result<Vec<PathBuf>> {
-    checked_slug(slug)?;
-    match fs::remove_dir_all(task_attachments_dir(tasks_root, slug)) {
-        Err(e) if e.kind() != io::ErrorKind::NotFound => return Err(e),
-        _ => {}
-    }
+    // Cleared from the open task folder: a link at it is an error, and a
+    // link at the attachments folder or in it is removed, never followed.
+    remove_tree_under(tasks_root, checked_slug(slug)?, ATTACHMENTS_DIR)?;
     save_attachments(tasks_root, slug, files)
 }
 
@@ -950,13 +992,18 @@ pub fn read_task_attachments(tasks_root: &Path, slug: &str) -> Vec<PathBuf> {
 
 /// The task's attachments folder and the names of the attachments in it,
 /// sorted: the folder is reached without following a link (and never made
-/// by a read), and only names [`open_attachment`] opens are kept.
+/// by a read), and only names [`open_attachment`] opens are kept. A name
+/// starting with a dot is left out: its copy could take the place of the
+/// worktree copy's own `.gitignore` (under any case, on a file system that
+/// folds it).
 fn task_attachment_names(tasks_root: &Path, slug: &str) -> Option<(PrivateDir, Vec<std::ffi::OsString>)> {
     let folder = existing_task_folder(tasks_root, slug)?
         .existing_subdir(ATTACHMENTS_DIR)
         .ok()?;
     let mut names = folder.names().ok()?;
-    names.retain(|name| open_attachment(&folder, name).is_some());
+    names.retain(|name| {
+        !name.as_encoded_bytes().starts_with(b".") && open_attachment(&folder, name).is_some()
+    });
     names.sort();
     Some((folder, names))
 }
@@ -1268,12 +1315,16 @@ fn write_context_file(task: &Task, tasks_root: &Path) -> Result<PathBuf, TaskErr
     let body = task_agent_context_md(task, Some(&coordinator), brief.as_deref());
     // What an older build left in the task folder goes; it is never read.
     remove_legacy_task_files(tasks_root, &task.slug);
-    ensure_task_app_dir(tasks_root, &task.slug)?;
+    // Read and replaced through the open app folder, never by a path a
+    // link swapped in under the tasks root would redirect.
+    let folder = task_app_folder(tasks_root, &task.slug)?;
     let path = task_agent_context_path(tasks_root, &task.slug);
-    let current = fs::symlink_metadata(&path).is_ok_and(|m| m.is_file())
-        && fs::read_to_string(&path).is_ok_and(|old| old == body);
+    let name = path.file_name().unwrap_or_default();
+    let current = folder
+        .read_capped(name, body.len() as u64)
+        .is_ok_and(|old| old == body.as_bytes());
     if !current {
-        crate::private_files::replace_file(&path, body.as_bytes())?;
+        folder.replace(name, body.as_bytes())?;
     }
     Ok(path)
 }
@@ -2444,5 +2495,141 @@ mod coordinator_folder_tests {
         assert_eq!(raw["tasks"][0]["name"], "renamed");
         let again = TaskStore::load(&path).unwrap();
         assert_eq!(again.tasks().len(), 2);
+    }
+
+    /// A folder `elsewhere/<name>` holding `file`, and a link to `elsewhere`
+    /// at `at`: what a link swapped in for a folder under the tasks root
+    /// would point at.
+    fn linked_folder(tmp: &Path, at: &Path, name: &str, file: &str) -> PathBuf {
+        let elsewhere = tmp.join("elsewhere");
+        fs::create_dir_all(elsewhere.join(name)).unwrap();
+        let kept = elsewhere.join(name).join(file);
+        fs::write(&kept, b"keep").unwrap();
+        fs::create_dir_all(at.parent().unwrap()).unwrap();
+        symlink(&elsewhere, at).unwrap();
+        kept
+    }
+
+    #[test]
+    fn removing_the_app_folder_does_not_follow_a_linked_app_files_folder() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path().join("tasks");
+        let kept = linked_folder(tmp.path(), &root.join(APP_FILES_DIR), "auth", "agent-context.md");
+        let _ = remove_task_app_dir(&root, "auth");
+        assert!(kept.exists(), "removed the folder a link points at");
+    }
+
+    #[test]
+    fn removing_a_linked_app_folder_removes_only_the_link() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path().join("tasks");
+        let elsewhere = tmp.path().join("elsewhere");
+        fs::create_dir_all(&elsewhere).unwrap();
+        fs::write(elsewhere.join("agent-context.md"), b"keep").unwrap();
+        fs::create_dir_all(root.join(APP_FILES_DIR)).unwrap();
+        symlink(&elsewhere, task_app_dir(&root, "auth")).unwrap();
+        remove_task_app_dir(&root, "auth").unwrap();
+        assert!(fs::symlink_metadata(task_app_dir(&root, "auth")).is_err());
+        assert!(elsewhere.join("agent-context.md").exists());
+    }
+
+    #[test]
+    fn replacing_attachments_does_not_follow_a_linked_task_folder() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path().join("tasks");
+        let kept = linked_folder(tmp.path(), &root.join("auth"), ATTACHMENTS_DIR, "old.png");
+        let _ = replace_attachments(&root, "auth", &[]);
+        let new = [Attachment::Bytes { name: "new.png".into(), data: b"png".to_vec() }];
+        let _ = replace_attachments(&root, "auth", &new);
+        assert!(kept.exists(), "cleared the folder a link points at");
+        assert!(!kept.with_file_name("new.png").exists(), "saved through a link");
+    }
+
+    #[test]
+    fn legacy_files_are_not_removed_through_a_linked_task_folder() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path().join("tasks");
+        let elsewhere = tmp.path().join("elsewhere");
+        fs::create_dir_all(&elsewhere).unwrap();
+        fs::create_dir_all(&root).unwrap();
+        symlink(&elsewhere, root.join("auth")).unwrap();
+        let names = ["agent-context.md", ".setup-run.sh", ".setup-exit", ".setup-exit.tmp"];
+        for name in names {
+            fs::write(elsewhere.join(name), b"keep").unwrap();
+        }
+        remove_legacy_task_files(&root, "auth");
+        for name in names {
+            assert!(elsewhere.join(name).exists(), "removed {name} through a link");
+        }
+    }
+
+    #[test]
+    fn legacy_files_are_not_removed_for_a_slug_that_is_not_one_folder() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path().join("tasks");
+        fs::create_dir_all(&root).unwrap();
+        let outside = tmp.path().join("x");
+        fs::create_dir_all(&outside).unwrap();
+        fs::write(outside.join("agent-context.md"), b"keep").unwrap();
+        remove_legacy_task_files(&root, "../x");
+        assert!(outside.join("agent-context.md").exists());
+    }
+
+    #[test]
+    fn legacy_files_in_the_task_folder_are_removed() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path().join("tasks");
+        let folder = task_coordinator_dir(&root, "auth");
+        fs::create_dir_all(&folder).unwrap();
+        fs::write(folder.join(".setup-exit"), b"0").unwrap();
+        fs::write(folder.join(BRIEF_FILE), b"keep").unwrap();
+        remove_legacy_task_files(&root, "auth");
+        assert!(!folder.join(".setup-exit").exists());
+        assert!(folder.join(BRIEF_FILE).exists());
+    }
+
+    #[test]
+    fn clearing_under_a_missing_tasks_root_is_fine() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path().join("tasks");
+        remove_task_app_dir(&root, "auth").unwrap();
+        let files = [Attachment::Bytes { name: "shot.png".into(), data: b"png".to_vec() }];
+        let saved = replace_attachments(&root, "auth", &files).unwrap();
+        assert_eq!(saved, [task_attachments_dir(&root, "auth").join("shot.png")]);
+        assert_eq!(fs::read(&saved[0]).unwrap(), b"png");
+    }
+
+    #[test]
+    fn a_dotfile_in_the_attachments_is_not_listed_or_mirrored() {
+        for (i, name) in [".gitignore", ".GitIgnore"].into_iter().enumerate() {
+            let tmp = tempfile::tempdir().unwrap();
+            let root = tmp.path().join("tasks");
+            let files = [Attachment::Bytes { name: "real.png".into(), data: b"png".to_vec() }];
+            save_attachments(&root, "auth", &files).unwrap();
+            let dir = task_attachments_dir(&root, "auth");
+            fs::write(dir.join(name), b"!*\n").unwrap();
+            let wt = tmp.path().join(format!("wt{i}"));
+            fs::create_dir_all(&wt).unwrap();
+
+            assert_eq!(read_task_attachments(&root, "auth"), [dir.join("real.png")], "{name}");
+            let into = wt.join(worktree_attachments_dir());
+            let copies = mirror_attachments(&root, "auth", &wt).unwrap();
+            assert_eq!(copies, [into.join("real.png")], "{name}");
+            assert_eq!(fs::read(into.join(".gitignore")).unwrap(), b"*\n", "{name}");
+        }
+    }
+
+    #[test]
+    fn an_attachment_named_as_a_dotfile_is_saved_where_it_is_listed() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path().join("tasks");
+        let files = [
+            Attachment::Bytes { name: ".hidden.png".into(), data: b"png".to_vec() },
+            Attachment::Bytes { name: "..".into(), data: b"png".to_vec() },
+        ];
+        let saved = save_attachments(&root, "auth", &files).unwrap();
+        assert_eq!(read_task_attachments(&root, "auth").len(), 2);
+        let dir = task_attachments_dir(&root, "auth");
+        assert_eq!(saved, [dir.join("hidden.png"), dir.join("image")]);
     }
 }

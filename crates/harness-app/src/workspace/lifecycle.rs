@@ -890,11 +890,13 @@ fn clear_leftover(path: &Path) -> Result<(), String> {
 }
 
 /// Remove a task coordinator's `.harness/status.json` (never the task
-/// folder itself) and return the coordinator dir it belonged to. A link at
-/// `.harness` is not followed, and nothing is made.
+/// folder itself) and return the coordinator dir it belonged to. Both
+/// folders are opened from the tasks root without following a link at the
+/// task folder or `.harness`, nothing is made, and a slug that is not one
+/// plain folder name clears nothing.
 fn clear_coordinator_status(tasks_root: &std::path::Path, slug: &str) -> PathBuf {
     let dir = worktrees::task_coordinator_dir(tasks_root, slug);
-    let removed = os_compat::private_fs::PrivateDir::open_existing(&dir, Path::new(".harness"))
+    let removed = worktrees::open_existing_in_task_folder(tasks_root, slug, Path::new(".harness"))
         .and_then(|harness| harness.remove_file("status.json"));
     if let Err(e) = removed
         && e.kind() != std::io::ErrorKind::NotFound
@@ -937,6 +939,33 @@ mod tests {
         assert_eq!(clear_coordinator_status(&root, "ship-it"), dir);
         assert!(elsewhere.join("status.json").exists(), "a linked .harness is not followed");
         assert!(dir.join(".harness").symlink_metadata().is_ok(), "the link itself is left");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn ending_a_task_does_not_follow_a_linked_task_folder() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path().join("tasks");
+        let elsewhere = tmp.path().join("elsewhere");
+        std::fs::create_dir_all(elsewhere.join(".harness")).unwrap();
+        std::fs::write(elsewhere.join(".harness/status.json"), "{}").unwrap();
+        std::fs::create_dir_all(&root).unwrap();
+        let dir = worktrees::task_coordinator_dir(&root, "ship-it");
+        std::os::unix::fs::symlink(&elsewhere, &dir).unwrap();
+        assert_eq!(clear_coordinator_status(&root, "ship-it"), dir);
+        assert!(elsewhere.join(".harness/status.json").exists(), "a linked task folder is not followed");
+    }
+
+    #[test]
+    fn ending_a_task_clears_nothing_for_a_slug_that_is_not_one_folder() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path().join("tasks");
+        std::fs::create_dir_all(&root).unwrap();
+        let outside = tmp.path().join("x").join(".harness");
+        std::fs::create_dir_all(&outside).unwrap();
+        std::fs::write(outside.join("status.json"), "{}").unwrap();
+        clear_coordinator_status(&root, "../x");
+        assert!(outside.join("status.json").exists());
     }
 
     #[test]

@@ -53,7 +53,7 @@ pub use registry::{
 pub use runner::{CommandOutput, CommandRunner, SystemRunner};
 pub use tasks::{
     archive_task, restore_block, restore_task, worktree_restore_block, attached_images_section, create_task, delete_task, ensure_task_agent_context, ensure_task_agent_context_for,
-    migrate_worktrees_to_tasks, mirror_attachments, read_task_attachments, read_task_brief,
+    migrate_worktrees_to_tasks, mirror_attachments, open_existing_in_task_folder, open_in_task_folder, read_task_attachments, read_task_brief,
     replace_attachments, save_attachments, task_agent_context, task_agent_context_path,
     task_agent_context_md, task_attachments_dir, task_brief_path, task_coordinator_dir,
     task_name_slug, task_needs_agent_context, task_setup_exit_path, task_setup_runner_path, task_app_dir, ensure_task_app_dir, task_script_copies_dir, remove_task_app_dir, remove_legacy_task_files, worktree_attachment_paths, worktree_attachments_dir,

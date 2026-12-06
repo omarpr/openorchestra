@@ -154,13 +154,10 @@ pub(crate) fn broker_token_check(slot: &OoTokenSlot, task_id: &str) -> TokenChec
 
 /// Delete what older builds left in `a2a_dir`: the helper scripts (the
 /// broker deletes its own key file). A link is removed, never followed.
-fn retire_a2a_helpers(a2a_dir: &std::path::Path) {
+fn retire_a2a_helpers(a2a: &os_compat::private_fs::PrivateDir) {
     for name in RETIRED_HELPERS {
-        let path = a2a_dir.join(name);
-        if std::fs::symlink_metadata(&path).is_ok()
-            && let Err(e) = std::fs::remove_file(&path)
-        {
-            log::warn!("could not delete {}: {e}", path.display());
+        if let Err(e) = a2a.remove_file(name) {
+            log::warn!("could not delete {}: {e}", a2a.path().join(name).display());
         }
     }
 }
@@ -173,11 +170,13 @@ pub(crate) fn start_task_broker(
     check: TokenCheck,
     on_inbox: crossbeam_channel::Sender<InboxDelivery>,
 ) -> std::io::Result<a2a_broker::BrokerHandle> {
-    let a2a_dir = tasks_root.join(&task.slug).join("a2a");
     // Owner-only: inter-agent messages and the audit trail live here. It
-    // sits in the task folder agents work in: a link there is refused.
-    os_compat::private_fs::ensure_private_dir(&a2a_dir)?;
-    retire_a2a_helpers(&a2a_dir);
+    // sits in the task folder agents work in: opened from the tasks root,
+    // and a link at the task folder or at `a2a` is refused.
+    let a2a = worktrees::open_in_task_folder(tasks_root, &task.slug, std::path::Path::new("a2a"))?;
+    a2a.make_private()?;
+    retire_a2a_helpers(&a2a);
+    let a2a_dir = worktrees::task_coordinator_dir(tasks_root, &task.slug).join("a2a");
     // The coordinator is its own endpoint, cwd the task folder; every
     // repo, the former home included, is a specialist.
     let members: Vec<MemberEndpoint> = std::iter::once(MemberEndpoint {
@@ -684,6 +683,32 @@ mod tests {
         let mode = std::fs::metadata(&a2a_dir).unwrap().permissions().mode();
         assert_eq!(mode & 0o777, 0o700);
         handle.shutdown();
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn the_a2a_folder_is_not_reached_through_a_linked_task_folder() {
+        let tmp = tempfile::tempdir().unwrap();
+        let tasks_root = tmp.path().join("tasks");
+        let elsewhere = tmp.path().join("elsewhere");
+        std::fs::create_dir_all(elsewhere.join("a2a")).unwrap();
+        let kept = elsewhere.join("a2a").join(RETIRED_HELPERS[0]);
+        std::fs::write(&kept, "keep").unwrap();
+        std::fs::create_dir_all(&tasks_root).unwrap();
+        std::os::unix::fs::symlink(&elsewhere, tasks_root.join("auth")).unwrap();
+        let (inbox_tx, _inbox_rx) = crossbeam_channel::unbounded();
+        let slot = OoTokenSlot::default();
+        let started = start_task_broker(
+            &two_repo_task(),
+            &tasks_root,
+            broker_token_check(&slot, "task-a"),
+            inbox_tx,
+        );
+        assert!(kept.exists(), "removed a file through a linked task folder");
+        assert!(started.is_err(), "started in a folder reached through a link");
+        if let Ok(handle) = started {
+            handle.shutdown();
+        }
     }
 
     #[test]
