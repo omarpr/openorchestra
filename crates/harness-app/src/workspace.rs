@@ -1150,6 +1150,14 @@ pub struct HarnessWorkspace {
     /// Environment Starts for other tasks waiting for their approval, shown
     /// one by one once `hook_trust` is answered.
     hook_trust_waiting: Vec<HookTrustPrompt>,
+    /// The consent dialog of a built-in environment's Start (M5): open
+    /// until Send and start or Don't start.
+    env_consent: Option<environments_builtin::EnvConsentPrompt>,
+    /// Starts of other environments asked while it was open (task id,
+    /// repo), each asked afresh once it is answered.
+    env_consent_waiting: Vec<(String, String)>,
+    /// Focused while the consent dialog is open, for its Escape.
+    env_consent_focus: FocusHandle,
     /// Task environments: records, what the poll saw, pending auto-starts.
     envs: environments::Envs,
     /// Settings > Environments: the machine's form, Save, Test connection.
@@ -1464,6 +1472,7 @@ mod construct;
 mod diff_rows;
 mod file_list;
 mod environments;
+mod environments_builtin;
 mod environments_machine;
 pub(crate) mod glyphs;
 mod navigation;

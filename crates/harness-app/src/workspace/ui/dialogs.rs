@@ -614,6 +614,60 @@ impl HarnessWorkspace {
     }
 }
 
+impl HarnessWorkspace {
+    /// "Send web to build-box?": every Start of a built-in environment asks
+    /// before anything leaves this Mac. Don't start is the highlighted,
+    /// safe choice; Escape and a click outside are Don't start.
+    pub(crate) fn render_env_consent(
+        &self,
+        hx: &HarnessTheme,
+        cx: &mut Context<Self>,
+    ) -> Option<AnyElement> {
+        let prompt = self.env_consent.as_ref()?;
+        let (title, body) = super::super::environments_builtin::consent_text(prompt);
+        let mut card = self
+            .dialog_card(hx, title, cx)
+            .track_focus(&self.env_consent_focus)
+            .on_key_down(cx.listener(|ws, ev: &gpui::KeyDownEvent, window, cx| {
+                if ev.keystroke.key == "escape" && !ev.keystroke.modifiers.modified() {
+                    cx.stop_propagation();
+                    ws.env_consent_skip(window, cx);
+                }
+            }));
+        for (i, paragraph) in body.into_iter().enumerate() {
+            // The warnings (the third paragraph, when there are any) read
+            // as advice, in amber.
+            let warning = i == 2 && !prompt.plan.warnings.is_empty();
+            card = card.child(
+                div()
+                    .text_sm()
+                    .text_color(if warning { hx.amber } else { hx.tx1 })
+                    .children(paragraph.lines().map(|l| div().child(l.to_string())).collect::<Vec<_>>()),
+            );
+        }
+        let card = card.child(
+            div()
+                .flex()
+                .gap_2()
+                .mt_1()
+                .child(
+                    dialog_button(hx, "env-consent-skip", "Don't start", Tone::Primary)
+                        .on_click(cx.listener(|ws, _, window, cx| ws.env_consent_skip(window, cx))),
+                )
+                .child(
+                    dialog_button(hx, "env-consent-send", "Send and start", Tone::Plain)
+                        .on_click(cx.listener(|ws, _, window, cx| ws.env_consent_send(window, cx))),
+                ),
+        );
+        Some(self.dialog_backdrop(
+            "env-consent-backdrop",
+            card,
+            |ws, window, cx| ws.env_consent_skip(window, cx),
+            cx,
+        ))
+    }
+}
+
 /// The approval prompt's title and its two buttons, for what approving
 /// goes on to do and the projects asked about.
 pub(crate) fn hook_trust_words(then: &AfterTrust, names: &str) -> (String, &'static str, &'static str) {

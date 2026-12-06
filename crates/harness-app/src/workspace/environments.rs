@@ -406,6 +406,12 @@ pub(crate) struct Envs {
     pub notes: HashMap<String, String>,
     /// Which projects have a start script (refreshed by the poll).
     pub has_start: HashMap<String, bool>,
+    /// Which member worktrees of the selected task have a compose file at
+    /// their root (refreshed by the poll), for the built-in backend.
+    pub has_compose: HashMap<PathBuf, bool>,
+    /// The machine saved in Settings > Environments, as the poll last read
+    /// it (a Start reads it again).
+    pub machine: Option<task_env::Machine>,
     /// The Left running entry whose Dismiss is being confirmed: its name
     /// and the launch (tab id) shown when Dismiss was first clicked. A row
     /// that has since moved to another launch is no longer confirming.
@@ -446,6 +452,8 @@ impl Envs {
             output: HashMap::new(),
             notes: HashMap::new(),
             has_start: HashMap::new(),
+            has_compose: HashMap::new(),
+            machine: None,
             confirm_dismiss: None,
             polling: false,
             last_poll: None,
@@ -638,7 +646,7 @@ fn now_secs() -> u64 {
 }
 
 /// Whether nothing listens on `port` on 127.0.0.1 (a bind test).
-fn port_free(port: u16) -> bool {
+pub(crate) fn port_free(port: u16) -> bool {
     std::net::TcpListener::bind(("127.0.0.1", port)).is_ok()
 }
 
@@ -684,6 +692,8 @@ struct PollJob {
     /// task id, attempt, setup's done file
     done_files: Vec<(String, u64, PathBuf)>,
     repos: Vec<(String, PathBuf)>,
+    /// The selected task's member worktrees.
+    members: Vec<PathBuf>,
 }
 
 /// What one poll saw of one open record's runner files.
@@ -707,6 +717,8 @@ struct PollResult {
     /// task id, attempt, setup's exit status once written
     done: Vec<(String, u64, Option<i32>)>,
     has_start: Vec<(String, bool)>,
+    has_compose: Vec<(PathBuf, bool)>,
+    machine: Option<task_env::Machine>,
     settings: EnvSettings,
 }
 
@@ -760,11 +772,21 @@ fn run_poll(job: PollJob) -> PollResult {
             (repo, has)
         })
         .collect();
+    let has_compose = job
+        .members
+        .into_iter()
+        .map(|path| {
+            let has = task_env::compose_file(&path).is_some();
+            (path, has)
+        })
+        .collect();
     PollResult {
         sessions,
         records,
         done,
         has_start,
+        has_compose,
+        machine: task_env::Machine::load(&job.data_dir).ok().flatten(),
         settings: EnvSettings::load(&job.data_dir),
     }
 }
@@ -773,6 +795,9 @@ fn run_poll(job: PollJob) -> PollResult {
 /// environment's gate until it is dropped, when the launch has ended.
 struct LaunchJob {
     files: EnvFiles,
+    /// The built-in backend's compose override, written into
+    /// `HARNESS_ENV_DIR` before its start script runs.
+    compose_override: Option<String>,
     env: Vec<(String, String)>,
     worktree: PathBuf,
     start: Vec<Script>,
@@ -863,6 +888,11 @@ fn launch_runner(job: &LaunchJob) -> Launched {
     let prepared = (|| -> Result<(), String> {
         let io = |e: std::io::Error| e.to_string();
         files.create().map_err(io)?;
+        if let Some(yaml) = &job.compose_override {
+            files
+                .write_compose_override(yaml)
+                .map_err(|e| format!("compose override: {e}"))?;
+        }
         let start = task_env::copy_start_scripts(&job.start, files)
             .map_err(|e| format!("start copy: {e}"))?;
         task_env::write_runner(&job.env, &job.worktree, &start, files).map_err(io)?;
@@ -933,6 +963,23 @@ fn launch_runner(job: &LaunchJob) -> Launched {
             session_alive: alive != Some(false),
         }
     }
+}
+
+/// What [`HarnessWorkspace::env_launch`] starts.
+pub(crate) struct EnvLaunch {
+    pub task: worktrees::Task,
+    pub member: worktrees::TaskMember,
+    pub repo_root: PathBuf,
+    pub start: Vec<Script>,
+    pub stop: Vec<Script>,
+    /// Added to the record's `env` (the built-in backend's `OO_REMOTE_*`).
+    pub extra_env: Vec<(String, String)>,
+    /// The built-in backend's compose override.
+    pub compose_override: Option<String>,
+    /// The name the consent dialog showed, which the Start must use.
+    pub expect_name: Option<String>,
+    pub redeploy: bool,
+    pub auto: bool,
 }
 
 impl HarnessWorkspace {
@@ -1155,6 +1202,11 @@ impl HarnessWorkspace {
         else {
             return;
         };
+        // The built-in backend (M5) is chosen before the project's scripts
+        // are read: it asks, or continues an approved run, on its own.
+        if self.env_start_builtin_route(&task, &member, &repo_root, redeploy, auto, window, cx) {
+            return;
+        }
         let (cfg, bytes) = match HooksConfig::load_trusted_bytes(&repo_root, &self.data_dir, repo) {
             Ok(loaded) => loaded,
             Err(HooksError::Untrusted {
@@ -1207,6 +1259,43 @@ impl HarnessWorkspace {
                 return;
             }
         };
+        self.env_launch(
+            EnvLaunch {
+                task,
+                member,
+                repo_root,
+                start,
+                stop,
+                extra_env: Vec::new(),
+                compose_override: None,
+                expect_name: None,
+                redeploy,
+                auto,
+            },
+            window,
+            cx,
+        );
+    }
+
+    /// Save the record and launch the Start tab of `l`'s environment: the
+    /// part of a Start that a project's own scripts and the built-in
+    /// backend share, once the scripts to run are known (approved, or the
+    /// shipped pair after the user said Send and start).
+    pub(crate) fn env_launch(&mut self, l: EnvLaunch, window: &mut Window, cx: &mut Context<Self>) {
+        let EnvLaunch {
+            task,
+            member,
+            repo_root,
+            start,
+            stop,
+            extra_env,
+            compose_override,
+            expect_name,
+            redeploy,
+            auto,
+        } = l;
+        let task_id = task.id.as_str();
+        let repo = member.repo.as_str();
         if let Some(rec) = self.envs.store.find(task_id, repo)
             && (self.envs.busy(&rec.name) || self.envs.launching.contains_key(&rec.name))
         {
@@ -1248,6 +1337,13 @@ impl HarnessWorkspace {
                 Some(rec) => rec.name.clone(),
                 None => task_env::env_name(&task.slug, repo, &s.names()),
             };
+            // The consent dialog named the folder on the machine after this
+            // name: a Start that would use another sends nothing.
+            if expect_name.as_ref().is_some_and(|n| *n != name) {
+                return Err(format!(
+                    "environment {repo} did not start: it changed while you were asked. Start it again"
+                ));
+            }
             let hold = gate_of(gates, &data_dir, &name)
                 .try_hold()
                 .ok_or_else(|| format!("environment {name} is being started or stopped"))?;
@@ -1256,6 +1352,7 @@ impl HarnessWorkspace {
             let files = EnvFiles::new(&data_dir, &name);
             let mut env: Vec<(String, String)> = hook_env.to_map().into_iter().collect();
             env.extend(task_env::env_vars(&name, port, &files));
+            env.extend(extra_env.iter().cloned());
             env.sort();
             let rec = EnvRecord {
                 name: name.clone(),
@@ -1329,6 +1426,7 @@ impl HarnessWorkspace {
         self.envs.output.remove(&name);
         let job = LaunchJob {
             files,
+            compose_override,
             env: rec.env.clone(),
             worktree: member.path.clone(),
             start,
@@ -1972,6 +2070,11 @@ impl HarnessWorkspace {
                 .iter()
                 .map(|r| (r.name.clone(), r.repo_root.clone()))
                 .collect(),
+            members: self
+                .env_selected_task()
+                .and_then(|t| self.task_store.get(&t))
+                .map(|t| t.members.iter().map(|m| m.path.clone()).collect())
+                .unwrap_or_default(),
         };
         let sessions: HashMap<String, String> = job
             .records
@@ -1998,6 +2101,8 @@ impl HarnessWorkspace {
         cx: &mut Context<Self>,
     ) {
         self.envs.has_start = result.has_start.into_iter().collect();
+        self.envs.has_compose = result.has_compose.into_iter().collect();
+        self.envs.machine = result.machine;
         if settings_gen == self.envs.settings_gen {
             self.envs.settings = result.settings;
         }
@@ -2487,6 +2592,7 @@ mod tests {
         fn launch_job(tmp: &Path, tab_id: u64, previous: Option<EnvRecord>) -> LaunchJob {
             LaunchJob {
                 files: EnvFiles::new(tmp, "e"),
+                compose_override: None,
                 env: Vec::new(),
                 worktree: tmp.join("wt"),
                 start: Vec::new(),

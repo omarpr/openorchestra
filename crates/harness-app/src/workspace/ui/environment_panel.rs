@@ -1,9 +1,11 @@
 //! The tools panel's Environment tab: the selected task's environments, one
-//! row per member whose project has a start script, and the environments
-//! left running from removed tasks, whatever is selected.
+//! row per member whose project has a start script or runs on the machine
+//! in Settings (the built-in backend), and the environments left running
+//! from removed tasks, whatever is selected.
 
 use super::super::*;
 use crate::workspace::environments::{env_link, expires_text, no_start_line, openable_env_link};
+use crate::workspace::environments_builtin::{add_machine_line, row_machine, Backend};
 use task_env::{EnvRecord, EnvState};
 
 /// An action a row offers.
@@ -144,14 +146,42 @@ impl HarnessWorkspace {
     ) -> AnyElement {
         let mut list = div().flex().flex_col();
         let mut without: Vec<String> = Vec::new();
+        let mut need_machine: Vec<String> = Vec::new();
         for m in &task.members {
             let rec = self.envs.store.find(&task.id, &m.repo).cloned();
-            let has_start = self.envs.has_start.get(&m.repo).copied().unwrap_or(false);
-            if !has_start && rec.as_ref().is_none_or(|r| !r.open) {
-                without.push(m.repo.clone());
-                continue;
+            let open = rec.as_ref().is_some_and(|r| r.open);
+            let backend = self.env_member_backend(&task.id, m);
+            match backend {
+                Backend::None if !open => {
+                    without.push(m.repo.clone());
+                    continue;
+                }
+                Backend::NeedsMachine if !open => {
+                    need_machine.push(m.repo.clone());
+                    continue;
+                }
+                _ => {}
             }
-            list = list.child(self.render_env_row(hx, &task.id, &m.repo, rec.as_ref(), supported, cx));
+            let machine = row_machine(rec.as_ref(), backend, self.envs.machine.as_ref());
+            list = list.child(self.render_env_row(hx, &task.id, &m.repo, rec.as_ref(), machine, supported, cx));
+        }
+        if let Some(line) = add_machine_line(&need_machine) {
+            list = list.child(
+                div()
+                    .flex()
+                    .items_center()
+                    .gap_2()
+                    .px_3()
+                    .py_1()
+                    .child(div().flex_1().min_w_0().text_xs().text_color(hx.tx2).child(line))
+                    .child(
+                        button(hx, "env-add-machine".into(), "Add a machine", true).on_click(cx.listener(
+                            |ws, _, window, cx| {
+                                ws.open_settings(SettingsSection::Environments, window, cx);
+                            },
+                        )),
+                    ),
+            );
         }
         if let Some(line) = no_start_line(&without) {
             let repo = without[0].clone();
@@ -175,12 +205,14 @@ impl HarnessWorkspace {
         list.into_any_element()
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn render_env_row(
         &self,
         hx: &HarnessTheme,
         task_id: &str,
         repo: &str,
         rec: Option<&EnvRecord>,
+        machine: Option<String>,
         supported: bool,
         cx: &mut Context<Self>,
     ) -> AnyElement {
@@ -295,6 +327,9 @@ impl HarnessWorkspace {
                             .bg(super::rail::mark_color(hx, mark)),
                     )
                     .child(div().flex_none().text_xs().text_color(hx.tx1).child(state.label()))
+                    .when_some(machine, |d, m| {
+                        d.child(div().flex_none().text_xs().text_color(hx.tx2).child(format!("on {m}")))
+                    })
                     .child(
                         div()
                             .flex_1()
