@@ -1815,7 +1815,9 @@ impl HarnessWorkspace {
     }
 
     pub(crate) fn env_open(&mut self, url: &str, cx: &mut Context<Self>) {
-        cx.open_url(url);
+        if super::factory_board::link_opens(url) {
+            cx.open_url(url);
+        }
     }
 
     pub(crate) fn env_copy(&mut self, url: &str, cx: &mut Context<Self>) {

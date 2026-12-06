@@ -336,7 +336,7 @@ fn start_creates_a_missing_app_reports_it_and_deploys_privately() {
     }
     assert!(!deploy_line.contains("--depot"), "flyctl's default builder: {deploy_line}");
     assert!(deploy_line.contains(&format!("-c {}", e.env_dir.join("fly.toml").display())));
-    assert!(deploy_line.contains(&format!("--ignorefile {}", e.worktree.join(".dockerignore").display())));
+    assert!(deploy_line.contains(&format!("--ignorefile {}", e.env_dir.join("deploy.dockerignore").display())));
     let report = e.report();
     assert!(report.contains(&format!("id={app}\n")), "{report}");
     assert!(report.contains("stale=0"), "{report}");
@@ -356,6 +356,7 @@ fn start_creates_a_missing_app_reports_it_and_deploys_privately() {
     let proxy = log.lines().find(|l| l.starts_with("proxy ")).expect(&log);
     assert!(proxy.contains(&format!("41999:80 {app}.flycast -a {app}")), "{proxy}");
     assert!(proxy.contains("--watch-stdin"), "{proxy}");
+    assert!(proxy.contains("--bind-addr 127.0.0.1"));
     // The worktree is not touched.
     assert!(!e.worktree.join("fly.toml").exists());
 }
@@ -556,4 +557,26 @@ fn a_link_that_never_answers_still_gets_the_deployed_note() {
         .unwrap();
     e.wait_deployed();
     kill(&mut child);
+}
+
+#[test]
+fn deploy_appends_fixed_exclusions_with_or_without_project_rules() {
+    for project_rules in [Some("build\n!.env"), None] {
+        let e = env();
+        let path = e.worktree.join(".dockerignore");
+        match project_rules {
+            Some(rules) => fs::write(path, rules).unwrap(),
+            None => fs::remove_file(path).unwrap(),
+        }
+        e.set("deploy_fail", "");
+        let _ = e.run("start.sh");
+        let rules = fs::read_to_string(e.env_dir.join("deploy.dockerignore")).unwrap();
+        assert!(rules.starts_with(project_rules.unwrap_or("")));
+        assert!(rules.ends_with("\n**/.env*\n**/.harness\n**/.git\n**/*.pem\n**/*.key\n"));
+        assert!(e.log().contains("--ignorefile "));
+    }
+    let start = fs::read_to_string(script("start.sh")).unwrap();
+    for flag in ["core.fsmonitor=false", "core.hooksPath=/dev/null", "--no-textconv", "--no-ext-diff", "--no-filters"] {
+        assert!(start.contains(flag));
+    }
 }

@@ -210,6 +210,9 @@ impl HarnessWorkspace {
 
         let mut buttons = div().flex().flex_wrap().gap_1().mt_1();
         for &action in actions(state) {
+            if action == EnvAction::Open && !link.as_deref().is_some_and(super::super::factory_board::link_opens) {
+                continue;
+            }
             let enabled = supported || !matches!(action, EnvAction::Start | EnvAction::Redeploy);
             let id = format!("env-{}-{key}", action.label().to_lowercase().replace(' ', "-"));
             let (task_id, repo, name, link) =
