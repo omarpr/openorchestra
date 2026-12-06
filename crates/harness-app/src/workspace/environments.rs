@@ -733,12 +733,11 @@ fn run_poll(job: PollJob) -> PollResult {
         .done_files
         .into_iter()
         .map(|(task_id, attempt, path)| {
-            // The runner writes a plain file in the task's app-only folder;
-            // anything else there is not its status.
-            let plain = std::fs::symlink_metadata(&path).is_ok_and(|m| m.is_file());
-            let code = plain
-                .then(|| std::fs::read_to_string(&path).ok())
-                .flatten()
+            // The runner writes a short plain file in the task's app-only
+            // folder; anything else there is not its status.
+            let code = os_compat::private_fs::read_regular_capped(&path, 64)
+                .ok()
+                .and_then(|b| String::from_utf8(b).ok())
                 .and_then(|t| task_env::parse_setup_exit(&t));
             (task_id, attempt, code)
         })

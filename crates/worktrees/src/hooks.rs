@@ -1710,6 +1710,12 @@ impl HookTrust {
     }
 
     fn review(&self, key: &str, bytes: &ScriptBytes) -> ScriptReview {
+        // A script the dialog can't show as it runs has no preview: control
+        // characters and the direction overrides that reorder what is shown.
+        fn hides_text(c: char) -> bool {
+            (c.is_control() && !matches!(c, '\n' | '\r' | '\t'))
+                || matches!(c, '\u{61C}' | '\u{200E}' | '\u{200F}' | '\u{202A}'..='\u{202E}' | '\u{2066}'..='\u{2069}')
+        }
         let mut left = MAX_REVIEW_BYTES;
         let mut seen = std::collections::HashSet::new();
         let mut scripts = Vec::new();
@@ -1717,7 +1723,7 @@ impl HookTrust {
             if !seen.insert(path) { continue; }
             let text = bytes.as_deref().filter(|b| b.len() <= left)
                 .and_then(|b| std::str::from_utf8(b).ok())
-                .filter(|s| !s.chars().any(|c| c.is_control() && !matches!(c, '\n' | '\r' | '\t')));
+                .filter(|s| !s.chars().any(hides_text));
             let old = self.texts.get(key).and_then(|texts| texts.get(path));
             let diff = old.zip(text).map(|(old, new)| changed_lines(old, new));
             left -= text.map_or(0, str::len);
@@ -2339,6 +2345,8 @@ mod script_review_tests {
         let next = review(b"one\nthree\n");
         assert_eq!(next.scripts[0].diff.as_deref(), Some("- two\n+ three\n"));
         assert!(review(b"a\0b").scripts[0].text.is_none());
+        assert!(review("echo hi \u{202E}#\n".as_bytes()).scripts[0].text.is_none());
+        assert!(review("x=1 \u{2066}y\u{2069}\n".as_bytes()).scripts[0].text.is_none());
         assert!(review(&vec![b'a'; MAX_REVIEW_BYTES + 1]).scripts[0].text.is_none());
     }
 }

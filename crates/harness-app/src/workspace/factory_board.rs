@@ -2062,10 +2062,12 @@ fn handed_on_outputs<'a>(
 /// web page. The text is agent-written, and the system would open any other
 /// scheme (a `file:` script, an app's own scheme) as it is.
 pub(crate) fn link_opens(url: &str) -> bool {
-    url.split_once("://").is_some_and(|(scheme, rest)| {
-        !rest.is_empty()
-            && (scheme.eq_ignore_ascii_case("https") || scheme.eq_ignore_ascii_case("http"))
-    })
+    !url.chars().any(|c| c.is_whitespace() || c.is_control())
+        && url.split_once("://").is_some_and(|(scheme, rest)| {
+            let host = rest.split(['/', '?', '#']).next().unwrap_or("");
+            !host.is_empty()
+                && (scheme.eq_ignore_ascii_case("https") || scheme.eq_ignore_ascii_case("http"))
+        })
 }
 
 /// What attempt `index` returned, for the stage record, as markdown: each
@@ -4083,6 +4085,11 @@ pub(crate) mod tests {
             "mailto:a@b.c",
             "https:example.com",
             "https://",
+            "https:///etc/passwd",
+            "https://?q",
+            "https://exa mple.com",
+            "https://example.com/\n",
+            "https://example.com/\u{0}",
             "docs/x.md",
             "",
         ] {
