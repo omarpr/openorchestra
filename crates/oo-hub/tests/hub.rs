@@ -9,7 +9,7 @@ use std::time::Duration;
 
 use oo_hub::{
     AgentInfo, Clock, Delivery, Hub, HubConfig, HubHandle, HubHost, Identity, Role, SpawnAnswer,
-    SpawnRequest, Target, TaskInfo, TaskMember, TokenStore,
+    SpawnRequest, Target, TaskInfo, TaskMember, TokenStore, HELPER_EXITED,
 };
 use serde_json::{json, Value};
 
@@ -38,6 +38,8 @@ struct FakeHost {
     opened: Mutex<Vec<(SpawnRequest, String)>>,
     live: Mutex<HashMap<String, usize>>,
     idle: Mutex<HashSet<String>>,
+    /// Tabs whose agent shows a prompt: lines to them are held.
+    waiting: Mutex<HashSet<String>>,
     /// Answer spawn cards from inside `request_spawn` (re-entrancy check).
     auto_answer: Mutex<Option<SpawnAnswer>>,
     hub: Mutex<Option<Weak<Hub>>>,
@@ -63,6 +65,13 @@ impl HubHost for FakeHost {
         self.tasks.lock().unwrap().clone()
     }
     fn deliver(&self, to: &Target, line: &str) -> Delivery {
+        if to
+            .tab_id
+            .as_ref()
+            .is_some_and(|t| self.waiting.lock().unwrap().contains(t))
+        {
+            return Delivery::Held;
+        }
         self.delivered
             .lock()
             .unwrap()
@@ -2432,4 +2441,152 @@ fn audit_log_is_private_and_never_written_through_a_link() {
     assert_eq!(mode(&a2a.join("audit.jsonl")), 0o600);
     assert_eq!(mode(&a2a), 0o700);
     assert_eq!(std::fs::read_dir(&elsewhere).unwrap().count(), 0, "written through the link");
+}
+
+// ---------------------------------------------------------------- held lines
+
+#[test]
+fn lines_for_an_agent_at_a_prompt_wait_until_it_is_answered() {
+    let r = rig_with(Duration::from_millis(50));
+    r.host.waiting.lock().unwrap().insert("tab-a-cli".into());
+    let mut ids = Vec::new();
+    for text in ["first", "second"] {
+        let (s, v) = post(&r.hub, &r.a_api, "/v1/ask", json!({"to": "cli", "text": text}));
+        assert_eq!(s, 200, "{v}");
+        // Handed over: it waits on the agent, not on a folder.
+        assert_eq!(v["state"], "pending");
+        ids.push(v["id"].as_str().unwrap().to_string());
+    }
+    assert!(r.host.lines_to("tab-a-cli").is_empty());
+    // Still at the prompt: a tick types nothing.
+    r.hub.tick();
+    assert!(r.host.lines_to("tab-a-cli").is_empty());
+    // The prompt is answered: the next ticks type them, one per tick, in
+    // order.
+    r.host.waiting.lock().unwrap().clear();
+    r.hub.tick();
+    assert_eq!(r.host.lines_to("tab-a-cli").len(), 1);
+    r.hub.tick();
+    let lines = r.host.lines_to("tab-a-cli");
+    assert_eq!(lines.len(), 2, "{lines:?}");
+    assert!(lines[0].contains(": first ") && lines[0].contains(&ids[0]), "{lines:?}");
+    assert!(lines[1].contains(": second ") && lines[1].contains(&ids[1]), "{lines:?}");
+    // Typed once only.
+    r.hub.tick();
+    assert_eq!(r.host.lines_to("tab-a-cli").len(), 2);
+}
+
+#[test]
+fn a_prompt_that_comes_back_holds_the_rest() {
+    let r = rig_with(Duration::from_millis(50));
+    r.host.waiting.lock().unwrap().insert("tab-a-cli".into());
+    for text in ["first", "second"] {
+        post(&r.hub, &r.a_api, "/v1/ask", json!({"to": "cli", "text": text}));
+    }
+    r.host.waiting.lock().unwrap().clear();
+    r.hub.tick();
+    assert_eq!(r.host.lines_to("tab-a-cli").len(), 1);
+    // The first line brought up another prompt: the second waits again.
+    r.host.waiting.lock().unwrap().insert("tab-a-cli".into());
+    r.hub.tick();
+    assert_eq!(r.host.lines_to("tab-a-cli").len(), 1);
+    r.host.waiting.lock().unwrap().clear();
+    r.hub.tick();
+    let lines = r.host.lines_to("tab-a-cli");
+    assert_eq!(lines.len(), 2);
+    assert!(lines[1].contains(": second "), "{lines:?}");
+}
+
+#[test]
+fn a_reply_to_an_asker_at_a_prompt_waits_and_keeps_its_order() {
+    let r = rig_with(Duration::from_millis(50));
+    let (_, v) = post(&r.hub, &r.a_api, "/v1/ask", json!({"to": "cli", "text": "q"}));
+    let id = v["id"].as_str().unwrap().to_string();
+    r.host.waiting.lock().unwrap().insert("tab-a-api".into());
+    let (s, _) = post(&r.hub, &r.a_cli, "/v1/reply", json!({"id": id, "text": "one"}));
+    assert_eq!(s, 200);
+    assert!(r.host.lines_to("tab-a-api").is_empty());
+    // A later line to the same agent goes behind the held one, even once
+    // the prompt is gone.
+    r.host.waiting.lock().unwrap().clear();
+    let (_, v) = post(&r.hub, &r.a_cli, "/v1/ask", json!({"to": "api", "text": "two"}));
+    assert_eq!(v["state"], "pending");
+    assert!(r.host.lines_to("tab-a-api").is_empty());
+    r.hub.tick();
+    r.hub.tick();
+    let lines = r.host.lines_to("tab-a-api");
+    assert_eq!(lines.len(), 2, "{lines:?}");
+    assert_eq!(lines[0], format!("[oo] reply from cli to {id}: one"));
+    assert!(lines[1].contains(": two "), "{lines:?}");
+}
+
+#[test]
+fn held_lines_are_bounded_and_dropped_with_their_tab() {
+    let r = rig_with(Duration::from_millis(20));
+    r.host.waiting.lock().unwrap().insert("tab-a-api".into());
+    // Replies to many asks, all held for one agent at a prompt.
+    for n in 0..(oo_hub::MAX_HELD_LINES + 5) {
+        let (_, v) = post(&r.hub, &r.a_api, "/v1/ask", json!({"to": "cli", "text": format!("q{n}")}));
+        let id = v["id"].as_str().unwrap().to_string();
+        let (s, _) = post(&r.hub, &r.a_cli, "/v1/reply", json!({"id": id, "text": format!("r{n}")}));
+        assert_eq!(s, 200);
+    }
+    r.host.waiting.lock().unwrap().clear();
+    for _ in 0..(oo_hub::MAX_HELD_LINES + 5) {
+        r.hub.tick();
+    }
+    let lines = r.host.lines_to("tab-a-api");
+    assert_eq!(lines.len(), oo_hub::MAX_HELD_LINES, "the oldest go first");
+    assert!(lines[0].ends_with(": r5"), "{lines:?}");
+    // A closed tab's held lines go with it.
+    r.host.waiting.lock().unwrap().insert("tab-a-api".into());
+    let (_, v) = post(&r.hub, &r.a_api, "/v1/ask", json!({"to": "cli", "text": "late"}));
+    let id = v["id"].as_str().unwrap().to_string();
+    post(&r.hub, &r.a_cli, "/v1/reply", json!({"id": id, "text": "gone"}));
+    r.hub.revoke_tab("tab-a-api");
+    r.host.waiting.lock().unwrap().clear();
+    r.hub.tick();
+    r.hub.tick();
+    assert_eq!(r.host.lines_to("tab-a-api").len(), oo_hub::MAX_HELD_LINES);
+}
+
+#[test]
+fn a_held_ask_that_expired_is_not_typed() {
+    let r = rig_with(Duration::from_millis(20));
+    r.host.waiting.lock().unwrap().insert("tab-a-cli".into());
+    let (_, v) = post(
+        &r.hub,
+        &r.a_api,
+        "/v1/ask",
+        json!({"to": "cli", "text": "q", "timeout_min": 1}),
+    );
+    assert_eq!(v["state"], "pending");
+    r.clock.advance(Duration::from_secs(120));
+    r.host.waiting.lock().unwrap().clear();
+    r.hub.tick();
+    assert!(r.host.lines_to("tab-a-cli").is_empty());
+}
+
+#[test]
+fn a_helper_that_exited_before_its_prompt_ends_its_request() {
+    let r = rig_with(Duration::from_millis(100));
+    let (_, v) = post(&r.hub, &r.a_api, "/v1/spawn", json!({"kind": "codex", "text": "x"}));
+    let id = v["id"].as_str().unwrap().to_string();
+    r.hub.answer_spawn(&id, SpawnAnswer::AllowOnce).unwrap();
+    wait_until(|| !r.host.opened.lock().unwrap().is_empty());
+    let helper_tab = r.host.opened.lock().unwrap()[0].1.clone();
+    wait_until(|| r.hub.request(&id).is_some_and(|q| q.tab_id.is_some()));
+    assert!(r.hub.helper_exited(&helper_tab));
+    let (_, v) = post(&r.hub, &r.a_api, "/v1/wait", json!({"id": id}));
+    assert_eq!(v["state"], "denied");
+    assert_eq!(v["reason"], HELPER_EXITED);
+    assert_eq!(HELPER_EXITED, "The helper exited before it got the request.");
+    let lines = r.host.lines_to("tab-a-api");
+    assert_eq!(
+        lines.last().unwrap(),
+        &format!("[oo] spawn request {id} was denied: {HELPER_EXITED}")
+    );
+    // Once only.
+    assert!(!r.hub.helper_exited(&helper_tab));
+    assert!(!r.hub.helper_exited("no-such-tab"));
 }

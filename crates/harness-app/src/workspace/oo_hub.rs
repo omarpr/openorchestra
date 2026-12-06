@@ -194,8 +194,7 @@ const READY_SETTLE: Duration = Duration::from_millis(3500);
 
 /// A pane's foreground command is the agent, not a shell.
 pub(crate) fn foreground_is_agent(command: &str) -> bool {
-    let command = command.trim();
-    !command.is_empty() && !crate::tmux::is_shell(command)
+    crate::tmux::foreground_is_agent(command)
 }
 
 /// Wait (blocking) until `session`'s foreground is no longer a shell, then
@@ -205,24 +204,69 @@ fn wait_until_agent_ready(session: &str) -> bool {
     let deadline = std::time::Instant::now() + READY_WAIT;
     while std::time::Instant::now() < deadline {
         std::thread::sleep(Duration::from_millis(500));
-        let up = crate::tmux::run_bounded(
-            &[
-                "display-message",
-                "-p",
-                "-t",
-                session,
-                "#{pane_current_command}",
-            ],
-            Duration::from_secs(1),
-        )
-        .filter(|o| o.status.success())
-        .is_some_and(|o| foreground_is_agent(&String::from_utf8_lossy(&o.stdout)));
+        let up = crate::tmux::foreground_command(session).is_some_and(|c| foreground_is_agent(&c));
         if up {
             std::thread::sleep(READY_SETTLE);
             return true;
         }
     }
     false
+}
+
+/// What became of a helper's opening prompt.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum HelperPrompt {
+    Typed,
+    /// Its CLI never came up or has exited: nothing typed.
+    Exited,
+    /// Not typed for another reason (tmux didn't answer, its prompt was
+    /// never answered).
+    NotTyped,
+}
+
+/// Longest a helper's opening prompt waits for a prompt the helper shows
+/// (a permission dialog) to be answered.
+const HELPER_PROMPT_HOLD: Duration = Duration::from_secs(30 * 60);
+
+/// Type a helper's opening prompt: once its CLI is up (`ready`), after any
+/// prompt it shows is answered (`waiting`, asked every `poll`), and only
+/// while its CLI still leads the pane (`type_it` checks that right before
+/// typing).
+pub(crate) fn helper_prompt_outcome(
+    ready: impl FnOnce() -> bool,
+    waiting: impl Fn() -> bool,
+    poll: Duration,
+    type_it: impl FnOnce() -> crate::tmux::AgentTyping,
+) -> HelperPrompt {
+    use crate::tmux::AgentTyping as A;
+    if !ready() {
+        return HelperPrompt::Exited;
+    }
+    let deadline = std::time::Instant::now() + HELPER_PROMPT_HOLD;
+    while waiting() {
+        if std::time::Instant::now() >= deadline {
+            return HelperPrompt::NotTyped;
+        }
+        std::thread::sleep(poll);
+    }
+    match type_it() {
+        A::Sent => HelperPrompt::Typed,
+        A::NotAgent => HelperPrompt::Exited,
+        A::Unknown | A::Failed => HelperPrompt::NotTyped,
+    }
+}
+
+/// End the request of the helper in `hub_tab`, whose CLI exited before its
+/// prompt was typed. Its request may not name the tab yet (the hub learns
+/// it once the open settles): a few tries, a second apart.
+fn report_helper_exited(hub: &::oo_hub::Hub, hub_tab: &str) {
+    for _ in 0..30 {
+        if hub.helper_exited(hub_tab) {
+            return;
+        }
+        std::thread::sleep(Duration::from_secs(1));
+    }
+    log::warn!("oo: no open helper request for {hub_tab}; left as it is");
 }
 
 /// Sessions whose agent is running, from one `tmux list-panes` (the same
@@ -413,6 +457,9 @@ pub(crate) struct OoTab {
     pub repo_named: bool,
     /// Idle, or its agent is gone.
     pub idle: bool,
+    /// Its agent is running and shows a prompt (a permission dialog):
+    /// lines for it are held until the prompt is answered.
+    pub waiting: bool,
 }
 
 /// Everything the hub's threads may read, refreshed by the UI thread.
@@ -479,6 +526,7 @@ pub(crate) fn build_snapshot(
             let alive = if t.helper.is_some() { t.live } else { live(t) };
             let idle = !alive || t.state == Some(AgentState::Idle);
             let busy = alive && matches!(t.state, Some(AgentState::Running | AgentState::Waiting));
+            let waiting = alive && t.state == Some(AgentState::Waiting);
             snap.agents
                 .entry(pane.task_id.clone())
                 .or_default()
@@ -502,6 +550,7 @@ pub(crate) fn build_snapshot(
                     name,
                     repo_named,
                     idle,
+                    waiting,
                 },
             );
         };
@@ -560,19 +609,28 @@ pub(crate) enum Typed {
 /// Checks the tab's agent and types one line into it. Blocking.
 pub(crate) type Typer = Arc<dyn Fn(&OoTab, &str) -> Typed + Send + Sync>;
 
+/// What typing into a pane only while its agent leads it came to.
+pub(crate) fn typed_from(typing: crate::tmux::AgentTyping) -> Typed {
+    use crate::tmux::AgentTyping as A;
+    match typing {
+        A::Sent => Typed::Sent,
+        // A shell is in the foreground: the agent has exited.
+        A::NotAgent => Typed::NotRunning,
+        A::Unknown => Typed::NoEvidence,
+        A::Failed => Typed::Failed,
+    }
+}
+
 /// tmux (or `oo-session`): type only into an agent seen running now, never
-/// into a shell, which would run another agent's text as a command.
+/// into a shell, which would run another agent's text as a command. The
+/// pane's foreground is checked again right before the text goes in.
 fn tmux_typer() -> Typer {
     Arc::new(|tab: &OoTab, line: &str| {
         let target = crate::conductor::AgentTarget::new(&tab.root, Some(tab.tab));
         match super::state::tmux_agent_alive(&target, &tab.key) {
             Some(true) => {
                 let session = crate::tmux::session_name(&tab.key, tab.tab);
-                if crate::tmux::send_keys(&session, line) {
-                    Typed::Sent
-                } else {
-                    Typed::Failed
-                }
+                typed_from(crate::tmux::send_keys_to_agent(&session, line))
             }
             Some(false) => Typed::NotRunning,
             None => Typed::NoEvidence,
@@ -586,7 +644,9 @@ fn tmux_typer() -> Typer {
 /// name turns out gone: queued the same way. Any other agent that is gone
 /// (asked by its own `<repo>-<id>` name, a helper, the coordinator): fails
 /// at once. Never types into a tab other than the one named, since only
-/// that tab may answer.
+/// that tab may answer. An agent showing a prompt gets nothing typed: the
+/// line is held (the hub tries again on its tick), so it can't be taken
+/// as an answer to the prompt.
 pub(crate) fn deliver_to(
     has_tmux: bool,
     to: &Target,
@@ -603,6 +663,9 @@ pub(crate) fn deliver_to(
     let Some(tab) = tab.filter(|t| t.task_id == to.task_id) else {
         return Delivery::Unavailable("that agent's tab is closed".to_string());
     };
+    if tab.waiting {
+        return Delivery::Held;
+    }
     match typer(tab, line) {
         Typed::Sent => Delivery::Delivered,
         Typed::NotRunning if tab.repo_named => Delivery::Queued,
@@ -1258,6 +1321,7 @@ impl HarnessWorkspace {
         }
         o.opened.insert(hub_tab.clone(), std::time::Instant::now());
         let hub = o.handle.hub();
+        let host = o.host.clone();
         let typed_prompt = o.helper_prompts.remove(&hub_tab);
         let helper = self.oo_helpers.contains_key(&tab);
         self.oo_refresh();
@@ -1267,15 +1331,27 @@ impl HarnessWorkspace {
             // not carry it, is typed in once its CLI is up.
             if let (true, Some(prompt)) = (has_tmux, typed_prompt) {
                 let session = crate::tmux::session_name(key, tab);
-                // Its own thread: the wait sleeps up to ~33 s, which must
-                // not hold a background-pool thread other launches need.
+                // Its own thread: the wait sleeps up to ~33 s (longer while
+                // the helper shows a prompt), which must not hold a
+                // background-pool thread other launches need.
                 let typed = std::thread::Builder::new()
                     .name("oo-helper-prompt".into())
                     .spawn(move || {
-                        if !(wait_until_agent_ready(&session)
-                            && crate::tmux::send_keys(&session, &prompt))
-                        {
-                            log::warn!("oo: could not type the helper's prompt into {session}");
+                        let waiting = || host.read().tabs.get(&hub_tab).is_some_and(|t| t.waiting);
+                        match helper_prompt_outcome(
+                            || wait_until_agent_ready(&session),
+                            waiting,
+                            Duration::from_secs(1),
+                            || crate::tmux::send_keys_to_agent(&session, &prompt),
+                        ) {
+                            HelperPrompt::Typed => {}
+                            HelperPrompt::Exited => {
+                                log::info!("oo: the helper in {session} exited before its prompt");
+                                report_helper_exited(&hub, &hub_tab);
+                            }
+                            HelperPrompt::NotTyped => {
+                                log::warn!("oo: could not type the helper's prompt into {session}");
+                            }
                         }
                     });
                 if let Err(e) = typed {
@@ -2223,6 +2299,7 @@ mod tests {
             name: "web".into(),
             repo_named: member,
             idle: false,
+            waiting: false,
         };
         let to = Target {
             task_id: "task-a".into(),
@@ -2266,6 +2343,103 @@ mod tests {
             deliver_to(true, &folder, None, "x", &live),
             Delivery::Queued
         );
+    }
+
+    #[test]
+    fn a_line_for_an_agent_at_a_prompt_is_held_not_typed() {
+        let at = |waiting: bool| OoTab {
+            task_id: "task-a".into(),
+            worktree_id: "wt-web".into(),
+            key: member_key("wt-web"),
+            tab: 12,
+            root: PathBuf::from("/w/web"),
+            name: "web".into(),
+            repo_named: true,
+            idle: false,
+            waiting,
+        };
+        let to = Target {
+            task_id: "task-a".into(),
+            worktree_id: "wt-web".into(),
+            tab_id: Some("12".into()),
+        };
+        let typed = Mutex::new(Vec::new());
+        let typer = |_: &OoTab, line: &str| {
+            typed.lock().unwrap().push(line.to_string());
+            Typed::Sent
+        };
+        assert_eq!(deliver_to(true, &to, Some(&at(true)), "x", &typer), Delivery::Held);
+        assert!(typed.lock().unwrap().is_empty(), "typed at a prompt");
+        assert_eq!(deliver_to(true, &to, Some(&at(false)), "x", &typer), Delivery::Delivered);
+        assert_eq!(*typed.lock().unwrap(), ["x"]);
+    }
+
+    #[test]
+    fn only_a_live_agent_at_a_prompt_counts_as_waiting() {
+        let panes = vec![pane(
+            "wt-web",
+            "web",
+            Some(1),
+            vec![
+                tab(1, Some(AgentState::Waiting)),
+                tab(2, Some(AgentState::Running)),
+                TabFacts {
+                    live: false,
+                    ..tab(3, Some(AgentState::Waiting))
+                },
+            ],
+        )];
+        let snap = build_snapshot(true, vec![alpha()], &panes, &|_| true);
+        assert!(snap.tabs["1"].waiting);
+        assert!(!snap.tabs["2"].waiting);
+        // A stale prompt on a dead tab holds nothing forever.
+        assert!(!snap.tabs["3"].waiting);
+    }
+
+    #[test]
+    fn typing_maps_a_shell_in_the_foreground_to_not_running() {
+        use crate::tmux::AgentTyping as A;
+        assert_eq!(typed_from(A::Sent), Typed::Sent);
+        assert_eq!(typed_from(A::NotAgent), Typed::NotRunning);
+        assert_eq!(typed_from(A::Unknown), Typed::NoEvidence);
+        assert_eq!(typed_from(A::Failed), Typed::Failed);
+    }
+
+    #[test]
+    fn a_helpers_prompt_is_typed_only_into_its_running_cli() {
+        use crate::tmux::AgentTyping as A;
+        let no_wait = Duration::ZERO;
+        // Up and not at a prompt: typed.
+        let typed = Mutex::new(0);
+        let out = helper_prompt_outcome(|| true, || false, no_wait, || {
+            *typed.lock().unwrap() += 1;
+            A::Sent
+        });
+        assert_eq!(out, HelperPrompt::Typed);
+        assert_eq!(*typed.lock().unwrap(), 1);
+        // Its CLI never came up, or a shell leads its pane: nothing typed,
+        // and the request says the helper exited.
+        let out = helper_prompt_outcome(|| false, || false, no_wait, || unreachable!());
+        assert_eq!(out, HelperPrompt::Exited);
+        let out = helper_prompt_outcome(|| true, || false, no_wait, || A::NotAgent);
+        assert_eq!(out, HelperPrompt::Exited);
+        // tmux didn't answer: nothing typed, nothing claimed.
+        let out = helper_prompt_outcome(|| true, || false, no_wait, || A::Unknown);
+        assert_eq!(out, HelperPrompt::NotTyped);
+        // At a prompt: waits for it to be answered first.
+        let polls = Mutex::new(0);
+        let out = helper_prompt_outcome(
+            || true,
+            || {
+                let mut n = polls.lock().unwrap();
+                *n += 1;
+                *n < 3
+            },
+            no_wait,
+            || A::Sent,
+        );
+        assert_eq!(out, HelperPrompt::Typed);
+        assert_eq!(*polls.lock().unwrap(), 3);
     }
 
     #[test]

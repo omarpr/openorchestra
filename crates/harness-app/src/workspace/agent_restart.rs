@@ -148,22 +148,11 @@ fn nudge_when_running(session: &str) {
     use std::time::Duration;
     for _ in 0..60 {
         std::thread::sleep(Duration::from_millis(500));
-        let running = crate::tmux::run_bounded(
-            &[
-                "display-message",
-                "-p",
-                "-t",
-                session,
-                "#{pane_current_command}",
-            ],
-            Duration::from_secs(1),
-        )
-        .filter(|o| o.status.success())
-        .map(|o| String::from_utf8_lossy(&o.stdout).trim().to_string())
-        .is_some_and(|cmd| !cmd.is_empty() && !crate::tmux::is_shell(&cmd));
+        let running = crate::tmux::foreground_command(session)
+            .is_some_and(|cmd| crate::tmux::foreground_is_agent(&cmd));
         if running {
             std::thread::sleep(Duration::from_secs(4));
-            crate::tmux::send_keys_async(session, COORDINATOR_RESTART_NUDGE);
+            crate::tmux::send_keys_to_agent(session, COORDINATOR_RESTART_NUDGE);
             return;
         }
     }

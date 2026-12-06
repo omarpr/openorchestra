@@ -14,12 +14,14 @@
 //!
 //! The hub calls the host from its HTTP threads *and* from whichever thread
 //! calls [`Hub::answer_spawn`], [`Hub::tick`] or [`Hub::flush_queued`],
-//! never while holding a hub lock, with two exceptions: [`Hub::flush_queued`]
-//! holds its flush lock across [`HubHost::deliver`], and a spawn holds the
-//! spawn lock across [`HubHost::open_helper`]. Otherwise the host may call
-//! back into the hub from inside any method (an approval card answered at
-//! once is fine), but `deliver` must not call `flush_queued` and
-//! `open_helper` must not answer a spawn card. A host whose methods block
+//! never while holding a hub lock, with three exceptions: every
+//! [`HubHost::deliver`] runs under the hub's send lock (so lines held for an
+//! agent at a prompt keep their order), [`Hub::flush_queued`] also holds its
+//! flush lock across it, and a spawn holds the spawn lock across
+//! [`HubHost::open_helper`]. Otherwise the host may call back into the hub
+//! from inside any method (an approval card answered at once is fine), but
+//! `deliver` must not call into the hub at all and `open_helper` must not
+//! answer a spawn card. A host whose methods block
 //! on the UI thread must not be driven by `answer_spawn`/`tick` *from* the
 //! UI thread, or it deadlocks.
 
@@ -29,7 +31,7 @@ mod requests;
 mod scope;
 mod tokens;
 
-use std::collections::HashMap;
+use std::collections::{HashMap, VecDeque};
 use std::io;
 use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
@@ -107,6 +109,27 @@ pub enum Delivery {
     /// Couldn't be delivered (closed or dead agent, no tmux); the message
     /// says why and is shown to the asker.
     Unavailable(String),
+    /// The agent is showing a prompt (a permission dialog, say): nothing
+    /// was typed, so the line can't be taken as an answer to it. The hub
+    /// keeps the line and tries again on [`Hub::tick`].
+    Held,
+}
+
+/// Most lines held for one agent at a prompt; past it the oldest is
+/// dropped, so a prompt nobody answers can't grow the hub without bound.
+pub const MAX_HELD_LINES: usize = 32;
+
+/// What a helper's request says when the helper's CLI exited before its
+/// first prompt could be typed in.
+pub const HELPER_EXITED: &str = "The helper exited before it got the request.";
+
+/// A line for an agent at a prompt, waiting to be typed.
+#[derive(Debug, Clone)]
+struct HeldLine {
+    to: Target,
+    line: String,
+    /// The ask it carries: not typed once that ask is no longer open.
+    ask: Option<String>,
 }
 
 /// A spawn the user is asked about (and, once allowed, the helper to open).
@@ -477,6 +500,11 @@ pub struct Hub {
     persist_lock: Mutex<()>,
     /// One [`Hub::flush_queued`] at a time, so a queued ask is typed once.
     flush_lock: Mutex<()>,
+    /// Held across every [`HubHost::deliver`]: a line and the lines held
+    /// before it for the same agent are typed in order.
+    send_lock: Mutex<()>,
+    /// Lines for agents showing a prompt, by hub tab id, oldest first.
+    held: Mutex<HashMap<String, VecDeque<HeldLine>>>,
     shutting_down: AtomicBool,
     /// The hub's folder (`tokens.json`, `requests.json`, `hub.json`).
     dir: PathBuf,
@@ -533,6 +561,8 @@ impl Hub {
             spawn_lock: Mutex::new(()),
             persist_lock: Mutex::new(()),
             flush_lock: Mutex::new(()),
+            send_lock: Mutex::new(()),
+            held: Mutex::new(HashMap::new()),
             shutting_down: AtomicBool::new(false),
             dir: dir.to_path_buf(),
             nonce: format!(
@@ -568,6 +598,35 @@ impl Hub {
     /// The tab closed: its token stops working.
     pub fn revoke_tab(&self, tab_id: &str) {
         lock(&self.tokens).revoke_tab(tab_id);
+        lock(&self.held).remove(tab_id);
+    }
+
+    /// The helper in `helper_tab` exited before its first prompt was typed
+    /// in: its request ends, saying so ([`HELPER_EXITED`]), and the caller
+    /// is told. False when no open helper request has that tab (not yet
+    /// opened, or already settled).
+    pub fn helper_exited(&self, helper_tab: &str) -> bool {
+        let now = self.config.clock.now_ms();
+        let req = {
+            let mut reqs = lock(&self.requests);
+            let id = reqs
+                .values()
+                .find(|r| {
+                    r.kind == RequestKind::Spawn
+                        && r.state == RequestState::Pending
+                        && r.tab_id.as_deref() == Some(helper_tab)
+                })
+                .map(|r| r.id.clone());
+            let Some(r) = id.and_then(|id| reqs.get_mut(&id)) else {
+                return false;
+            };
+            r.reason = Some(HELPER_EXITED.to_string());
+            r.finish(RequestState::Denied, now);
+            r.clone()
+        };
+        self.touched();
+        self.announce_denied(&req);
+        true
     }
 
     /// The task was archived or deleted: its tokens stop working, its
@@ -575,6 +634,10 @@ impl Hub {
     /// (cards denied, asks and helpers expired). Askers in other tasks are
     /// told; nobody types into the archived task's tabs.
     pub fn revoke_task(&self, task_id: &str) {
+        lock(&self.held).retain(|_, q| {
+            q.retain(|h| h.to.task_id != task_id);
+            !q.is_empty()
+        });
         lock(&self.tokens).revoke_task(task_id);
         lock(&self.policy).forget_task(task_id);
         let now = self.config.clock.now_ms();
@@ -619,7 +682,7 @@ impl Hub {
                 Some(why) => denied_line(&r.id, why),
                 None => expired_line(&r.id, &r.to_name),
             };
-            self.host.deliver(&target_of(&r.from), &line);
+            self.send(&target_of(&r.from), &line, None);
             self.audit_with(
                 &tasks,
                 &r.from.task_id,
@@ -692,14 +755,16 @@ impl Hub {
                 continue;
             }
             let line = ask_line(&r.from_name, &r.task_name, &r.text, &r.id);
-            match self.host.deliver(&target, &line) {
+            // Not held here: a held queued ask would be typed again by the
+            // next flush. It stays queued for the folder instead.
+            match self.send_now(&target, &line) {
                 Delivery::Delivered => {
                     if self.delivered(&r.id, tab_id) {
                         sent += 1;
                         self.audit_request(&r, "oo.ask", "delivered", None);
                     }
                 }
-                Delivery::Queued | Delivery::Unavailable(_) => break,
+                Delivery::Queued | Delivery::Unavailable(_) | Delivery::Held => break,
             }
         }
         sent
@@ -818,6 +883,8 @@ impl Hub {
             (n, pruned)
         };
         let (notices, pruned) = notices;
+        // After the sweep, so an ask that just expired is not typed.
+        self.type_held();
         if notices.is_empty() {
             if pruned {
                 self.persist();
@@ -827,7 +894,7 @@ impl Hub {
         self.touched();
         let tasks = self.host.tasks();
         for n in notices {
-            self.host.deliver(&target_of(&n.asker), &n.line);
+            self.send(&target_of(&n.asker), &n.line, None);
             for task_id in &n.task_ids {
                 self.audit_with(
                     &tasks,
@@ -990,8 +1057,9 @@ impl Hub {
             tab_id,
         };
         let line = ask_line(&from_name, &task.name, &text, &req.id);
-        match self.host.deliver(&target, &line) {
-            Delivery::Delivered => {}
+        match self.send(&target, &line, Some(&req.id)) {
+            // Held: it waits on that agent's prompt, then is typed.
+            Delivery::Delivered | Delivery::Held => {}
             Delivery::Queued => {
                 if let Some(r) = lock(&self.requests).get_mut(&req.id) {
                     if r.state == RequestState::Pending {
@@ -1042,8 +1110,7 @@ impl Hub {
             .find(|a| a.tab_id == who.tab_id)
             .map(|a| a.name.clone())
             .unwrap_or_else(|| req.to_name.clone());
-        self.host
-            .deliver(&target_of(&req.from), &reply_line(&sender, &req.id, &text));
+        self.send(&target_of(&req.from), &reply_line(&sender, &req.id, &text), None);
         let detail = json!({
             "id": req.id, "from": sender, "to": req.from_name,
             "text": preview(&text), "outcome": "answered",
@@ -1265,6 +1332,99 @@ impl Hub {
 
     // -------------------------------------------------------------- internals
 
+    /// Type `line` into `to`, or hold it while that agent shows a prompt
+    /// (and behind any line already held for it, so lines keep their
+    /// order). `ask`: the ask the line carries, if any.
+    fn send(&self, to: &Target, line: &str, ask: Option<&str>) -> Delivery {
+        let _one = lock(&self.send_lock);
+        let Some(tab) = to.tab_id.as_deref() else {
+            return self.host.deliver(to, line);
+        };
+        let behind = lock(&self.held).get(tab).is_some_and(|q| !q.is_empty());
+        if !behind {
+            match self.host.deliver(to, line) {
+                Delivery::Held => {}
+                other => return other,
+            }
+        }
+        self.hold(
+            tab,
+            HeldLine {
+                to: to.clone(),
+                line: line.to_string(),
+                ask: ask.map(str::to_string),
+            },
+        );
+        Delivery::Held
+    }
+
+    /// Type `line` into `to` now, or not at all: `Held` (nothing kept)
+    /// while that agent shows a prompt or has lines held before it.
+    fn send_now(&self, to: &Target, line: &str) -> Delivery {
+        let _one = lock(&self.send_lock);
+        let behind = to
+            .tab_id
+            .as_deref()
+            .is_some_and(|tab| lock(&self.held).get(tab).is_some_and(|q| !q.is_empty()));
+        if behind {
+            return Delivery::Held;
+        }
+        self.host.deliver(to, line)
+    }
+
+    /// Keep `held` for `tab`, dropping the oldest past [`MAX_HELD_LINES`].
+    fn hold(&self, tab: &str, held: HeldLine) {
+        let mut all = lock(&self.held);
+        let queue = all.entry(tab.to_string()).or_default();
+        queue.push_back(held);
+        while queue.len() > MAX_HELD_LINES {
+            queue.pop_front();
+            eprintln!("[oo-hub] too many lines held for an agent at a prompt; dropped the oldest");
+        }
+    }
+
+    /// Type one held line per agent whose prompt is gone, the oldest. One
+    /// per tick: the host's view of the prompt is refreshed between ticks,
+    /// and a typed line may bring up a new prompt. A tab still at its
+    /// prompt keeps its lines; one that can no longer take them (closed,
+    /// its agent gone) loses the line tried.
+    fn type_held(&self) {
+        let _one = lock(&self.send_lock);
+        let tabs: Vec<String> = lock(&self.held).keys().cloned().collect();
+        for tab in tabs {
+            // Asks that are no longer open are skipped, not typed.
+            let next = loop {
+                let front = lock(&self.held).get(&tab).and_then(|q| q.front().cloned());
+                let Some(front) = front else { break None };
+                let open = front
+                    .ask
+                    .as_deref()
+                    .is_none_or(|id| self.request(id).is_some_and(|r| r.state.takes_reply()));
+                if open {
+                    break Some(front);
+                }
+                if let Some(q) = lock(&self.held).get_mut(&tab) {
+                    q.pop_front();
+                }
+            };
+            let Some(next) = next else { continue };
+            let done = match self.host.deliver(&next.to, &next.line) {
+                Delivery::Held => false,
+                Delivery::Delivered => true,
+                Delivery::Queued | Delivery::Unavailable(_) => {
+                    eprintln!("[oo-hub] a held line could not be typed; dropped it");
+                    true
+                }
+            };
+            if done {
+                if let Some(q) = lock(&self.held).get_mut(&tab) {
+                    q.pop_front();
+                }
+            }
+        }
+        lock(&self.held).retain(|_, q| !q.is_empty());
+    }
+
     /// Open an allowed helper (claimed: `Pending` with no tab yet).
     fn open_spawn(&self, id: &str) {
         let Some(req) = self.request(id).filter(Request::is_opening) else {
@@ -1323,7 +1483,7 @@ impl Hub {
                     &req.task_name,
                     &req.repo,
                 );
-                self.host.deliver(&target_of(&req.from), &line);
+                self.send(&target_of(&req.from), &line, None);
                 self.audit_request(&req, "oo.helper", "opened", None);
             }
             Err(e) => {
@@ -1354,8 +1514,7 @@ impl Hub {
     /// Tell the caller its spawn was denied, and audit it.
     fn announce_denied(&self, req: &Request) {
         let reason = req.reason.as_deref().unwrap_or("denied");
-        self.host
-            .deliver(&target_of(&req.from), &denied_line(&req.id, reason));
+        self.send(&target_of(&req.from), &denied_line(&req.id, reason), None);
         self.audit_request(req, "oo.spawn", "denied", Some(reason));
     }
 

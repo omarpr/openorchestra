@@ -127,23 +127,25 @@ pub fn client_args_in(
     attach_only: bool,
     env: &[(String, String)],
 ) -> Vec<String> {
+    // Exact: a bare name would also pick a session it is a prefix of.
+    let target = pane_target(session);
     if attach_only {
         return vec![
             "set-option".into(),
             "-t".into(),
-            session.into(),
+            target.clone(),
             "status".into(),
             "off".into(),
             ";".into(),
             "set-option".into(),
             "-t".into(),
-            session.into(),
+            target.clone(),
             "mouse".into(),
             "on".into(),
             ";".into(),
             "attach-session".into(),
             "-t".into(),
-            session.into(),
+            target.clone(),
         ];
     }
     let mut args = vec![
@@ -179,13 +181,13 @@ pub fn client_args_in(
         ";".into(),
         "set-option".into(),
         "-t".into(),
-        session.into(),
+        target.clone(),
         "status".into(),
         "off".into(),
         ";".into(),
         "set-option".into(),
         "-t".into(),
-        session.into(),
+        target.clone(),
         "mouse".into(),
         "on".into(),
     ]);
@@ -199,16 +201,22 @@ pub fn client_args_in(
             ";".into(),
             "set-option".into(),
             "-t".into(),
-            session.into(),
+            target.clone(),
             AGENT_OPTION.into(),
             cmd.label.clone(),
+            ";".into(),
+            "set-option".into(),
+            "-t".into(),
+            target.clone(),
+            "@oo_program".into(),
+            cmd.program.file_stem().unwrap_or_default().to_string_lossy().into_owned(),
         ]);
     }
     args.extend([
         ";".into(),
         "attach-session".into(),
         "-t".into(),
-        session.into(),
+        target.clone(),
     ]);
     args
 }
@@ -779,6 +787,8 @@ pub fn kill_session_exact(name: &str) -> Result<(), String> {
 pub fn run_bounded(args: &[&str], timeout: std::time::Duration) -> Option<std::process::Output> {
     let mut command = Command::new(program());
     utf8_client(&mut command);
+    #[cfg(test)]
+    test_server::route(&mut command, args);
     command.args(args);
     no_window(&mut command);
     let out = run_command_bounded(command, timeout);
@@ -879,36 +889,147 @@ fn with_typing_lock<T>(session: &str, f: impl FnOnce() -> T) -> T {
     f()
 }
 
+/// `name` as a pane target: the active pane of session `name` exactly. A
+/// bare name also matches any session it is a prefix of, so text for a
+/// session that is gone could land in another one.
+pub fn pane_target(name: &str) -> String {
+    format!("{}:", exact_target(name))
+}
+
+/// `send-keys` typing `text` literally into `session`'s pane. `--`: a line
+/// starting with `-` is text, not more flags (tmux and oo-session both stop
+/// parsing flags there).
+fn type_text_args(session: &str, text: &str) -> Vec<String> {
+    let target = pane_target(session);
+    ["send-keys", "-t", &target, "-l", "--", text].map(String::from).to_vec()
+}
+
+/// `send-keys` pressing one key, by its tmux name, in `session`'s pane.
+fn key_args(session: &str, key: &str) -> Vec<String> {
+    let target = pane_target(session);
+    ["send-keys", "-t", &target, key].map(String::from).to_vec()
+}
+
+/// `display-message` printing `format` for `session`'s pane.
+fn pane_format_args(session: &str, format: &str) -> Vec<String> {
+    let target = pane_target(session);
+    ["display-message", "-p", "-t", &target, format].map(String::from).to_vec()
+}
+
+/// Leave copy mode in `session`'s pane: one argv, no command string for tmux
+/// to parse again. tmux refuses it (harmlessly) when the pane is in no mode.
+fn cancel_copy_args(session: &str) -> Vec<String> {
+    let target = pane_target(session);
+    ["send-keys", "-X", "-t", &target, "cancel"].map(String::from).to_vec()
+}
+
+/// [`run_bounded`] for an owned argv.
+fn run_argv(args: &[String], timeout: std::time::Duration) -> Option<std::process::Output> {
+    let args: Vec<&str> = args.iter().map(String::as_str).collect();
+    run_bounded(&args, timeout)
+}
+
+/// Type `command`, pause, then press Enter, in `session`. The caller holds
+/// its typing lock. Enter is skipped if the text did not go through, so a
+/// half-delivered line is never submitted (and Enter alone never submits
+/// what the user was typing). `still_ok` is asked again before Enter.
+fn type_line(session: &str, command: &str, still_ok: impl Fn() -> bool) -> bool {
+    let typed = run_argv(&type_text_args(session, command), SEND_KEYS_TIMEOUT)
+        .is_some_and(|o| o.status.success());
+    if !typed {
+        log::warn!("send-keys to {session} failed or timed out; not pressing Enter");
+        return false;
+    }
+    std::thread::sleep(ENTER_AFTER_TEXT);
+    if !still_ok() {
+        log::warn!("{session} changed while a line was typed; not pressing Enter");
+        return false;
+    }
+    run_argv(&key_args(session, "Enter"), SEND_KEYS_TIMEOUT).is_some_and(|o| o.status.success())
+}
+
 /// Send a command line to a live session and press Enter. Best-effort and
 /// bounded; callers on the UI thread should still run it off-thread. Enter is
-/// skipped if the text did not go through, so a half-delivered line is never
-/// submitted (and Enter alone never submits what the user was typing). Lines
-/// to one session never interleave ([`with_typing_lock`]).
+/// skipped if the text did not go through. Lines to one session never
+/// interleave ([`with_typing_lock`]).
 pub fn send_keys(session: &str, command: &str) -> bool {
-    with_typing_lock(session, || {
-        // `--`: a line starting with `-` is text, not more flags (tmux and
-        // oo-session both stop parsing flags there).
-        let typed = run_bounded(
-            &["send-keys", "-t", session, "-l", "--", command],
-            SEND_KEYS_TIMEOUT,
-        )
-        .is_some_and(|o| o.status.success());
-        if !typed {
-            log::warn!("send-keys to {session} failed or timed out; not pressing Enter");
-            return false;
-        }
-        std::thread::sleep(ENTER_AFTER_TEXT);
-        run_bounded(&["send-keys", "-t", session, "Enter"], SEND_KEYS_TIMEOUT)
-            .is_some_and(|o| o.status.success())
-    })
+    with_typing_lock(session, || type_line(session, command, || true))
 }
 
 /// Press one key, by its tmux name (`Escape`, `Enter`), in a live session.
 /// Nothing is typed and Enter is not pressed. Best-effort and bounded;
 /// callers on the UI thread should still run it off-thread.
 pub fn send_key(session: &str, key: &str) -> bool {
-    run_bounded(&["send-keys", "-t", session, key], SEND_KEYS_TIMEOUT)
-        .is_some_and(|o| o.status.success())
+    run_argv(&key_args(session, key), SEND_KEYS_TIMEOUT).is_some_and(|o| o.status.success())
+}
+
+/// The program in the foreground of `session`'s pane (`zsh` once an agent
+/// has exited). `None` when tmux did not answer or the session is gone.
+pub fn foreground_command(session: &str) -> Option<String> {
+    run_argv(
+        &pane_format_args(session, "#{pane_current_command}"),
+        std::time::Duration::from_secs(1),
+    )
+    .filter(|o| o.status.success())
+    .map(|o| String::from_utf8_lossy(&o.stdout).trim().to_string())
+}
+
+/// A pane's foreground command is a program, not a shell (the agent's CLI
+/// once it is up; a shell when it has not started or has exited).
+pub fn foreground_is_agent(command: &str) -> bool {
+    let command = command.trim();
+    !command.is_empty() && !is_shell(command)
+}
+
+/// What [`send_keys_to_agent`] came to.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum AgentTyping {
+    Sent,
+    /// A shell (or nothing) is in the pane's foreground: nothing typed.
+    NotAgent,
+    /// tmux did not say what runs there (or the session is gone): nothing
+    /// typed.
+    Unknown,
+    /// The agent is in the foreground but the keys were not taken.
+    Failed,
+}
+
+/// [`send_keys`], but only while a program other than a shell leads the
+/// pane: checked under the session's typing lock right before the text
+/// goes in, and again before Enter. A line meant for an agent CLI is never
+/// run by the shell left behind when it exits.
+pub fn send_keys_to_agent(session: &str, line: &str) -> AgentTyping {
+    let agent_up = || {
+        let out = run_argv(&pane_format_args(session,
+            "#{pane_current_command}\t#{@oo_program}\t#{@oo_agent}\t#{pane_pid}\t#{pane_start_command}"),
+            std::time::Duration::from_secs(1))?;
+        if !out.status.success() { return None; }
+        let line = String::from_utf8_lossy(&out.stdout);
+        let mut fields = line.trim_end_matches(['\n', '\r']).splitn(5, '\t');
+        let current = fields.next()?.trim();
+        let current = current.strip_suffix(".exe").unwrap_or(current);
+        let program = fields.next()?;
+        let tag = fields.next()?;
+        let pid = fields.next()?.parse::<u32>().ok();
+        let start = fields.next()?;
+        let expected = if program.is_empty() {
+            agent_from_start_command(start).map(|(_, prog)| prog).unwrap_or(tag)
+        } else {
+            program
+        };
+        if !foreground_is_agent(current) || expected.is_empty() { return Some(false); }
+        if current == expected { return Some(true); }
+        // Interpreted agents and wrappers can have a different process name.
+        // Require the pane's original launch script to still be running.
+        Some(pid.is_some_and(|pid| process_args(&[pid]).get(&pid)
+            .is_some_and(|args| runs_launch_script(args))))
+    };
+    with_typing_lock(session, || match agent_up() {
+        None => AgentTyping::Unknown,
+        Some(false) => AgentTyping::NotAgent,
+        Some(true) if type_line(session, line, || agent_up() == Some(true)) => AgentTyping::Sent,
+        Some(true) => AgentTyping::Failed,
+    })
 }
 
 /// [`send_keys`] to a session a new tab is still creating: wait (up to 4s,
@@ -964,8 +1085,8 @@ pub fn send_keys_async(session: &str, command: &str) {
 /// Whether the session's active pane is in a tmux mode (copy mode, entered by
 /// scrolling up or drag-selecting). `false` on any error.
 pub fn pane_in_mode(session: &str) -> bool {
-    run_bounded(
-        &["display-message", "-p", "-t", session, "#{pane_in_mode}"],
+    run_argv(
+        &pane_format_args(session, "#{pane_in_mode}"),
         std::time::Duration::from_millis(500),
     )
     .is_some_and(|o| o.status.success() && String::from_utf8_lossy(&o.stdout).trim() == "1")
@@ -973,17 +1094,199 @@ pub fn pane_in_mode(session: &str) -> bool {
 
 /// Leave copy mode if the pane is in it; a no-op otherwise.
 pub fn cancel_copy_mode(session: &str) {
-    let inner = format!("send-keys -X -t {session} cancel");
-    let _ = run_bounded(
-        &["if-shell", "-F", "-t", session, "#{pane_in_mode}", &inner],
-        std::time::Duration::from_millis(500),
-    );
+    let _ = run_argv(&cancel_copy_args(session), std::time::Duration::from_millis(500));
+}
+
+#[cfg(test)]
+pub(crate) mod test_server {
+    use std::cell::RefCell;
+    use std::path::PathBuf;
+    use std::process::Command;
+
+    thread_local! {
+        static ROUTE: RefCell<Option<(PathBuf, Vec<Vec<String>>)>> = const { RefCell::new(None) };
+    }
+
+    /// Prepend this thread's private socket, if any, and record `args`.
+    pub(super) fn route(command: &mut Command, args: &[&str]) {
+        ROUTE.with(|r| {
+            if let Some((socket, log)) = r.borrow_mut().as_mut() {
+                command.arg("-S").arg(&*socket);
+                log.push(args.iter().map(|a| a.to_string()).collect());
+            }
+        });
+    }
+
+    /// A private tmux server for this thread; killed on drop.
+    #[cfg(unix)]
+    pub(crate) struct PrivateServer {
+        dir: tempfile::TempDir,
+        socket: PathBuf,
+    }
+
+    #[cfg(unix)]
+    impl PrivateServer {
+        pub(crate) fn start() -> Self {
+            let dir = tempfile::Builder::new()
+                .prefix("oo-t4-")
+                .tempdir_in("/tmp")
+                .unwrap();
+            let socket = dir.path().join("s");
+            ROUTE.with(|r| *r.borrow_mut() = Some((socket.clone(), Vec::new())));
+            PrivateServer { dir, socket }
+        }
+
+        /// Start detached session `name` running `program` (no login shell).
+        pub(crate) fn session(&self, name: &str, program: &str) {
+            let ok = Command::new("tmux")
+                .args(["-f", "/dev/null", "-S"])
+                .arg(&self.socket)
+                .args(["new-session", "-d", "-x", "80", "-y", "24", "-s", name, program])
+                .env("HOME", self.dir.path())
+                .env_remove("TMUX")
+                .status()
+                .is_ok_and(|s| s.success());
+            assert!(ok, "could not start {name} on the private server");
+        }
+
+        /// What session `name`'s pane shows.
+        pub(crate) fn screen(&self, name: &str) -> String {
+            let out = Command::new("tmux")
+                .arg("-S")
+                .arg(&self.socket)
+                .args(["capture-pane", "-p", "-t", &format!("={name}:")])
+                .output()
+                .unwrap();
+            String::from_utf8_lossy(&out.stdout).into_owned()
+        }
+
+        /// Every tmux command this thread ran through the app's wrappers.
+        pub(crate) fn commands(&self) -> Vec<Vec<String>> {
+            ROUTE.with(|r| r.borrow().as_ref().map(|(_, l)| l.clone()).unwrap_or_default())
+        }
+
+        pub(crate) fn clear_commands(&self) {
+            ROUTE.with(|r| {
+                if let Some((_, l)) = r.borrow_mut().as_mut() {
+                    l.clear();
+                }
+            });
+        }
+    }
+
+    #[cfg(unix)]
+    impl Drop for PrivateServer {
+        fn drop(&mut self) {
+            ROUTE.with(|r| *r.borrow_mut() = None);
+            let _ = Command::new("tmux")
+                .arg("-S")
+                .arg(&self.socket)
+                .arg("kill-server")
+                .stderr(std::process::Stdio::null())
+                .status();
+        }
+    }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
     use std::path::PathBuf;
+
+    /// Every `-t` value in `argv` names session `name` exactly (`=name`,
+    /// optionally followed by `:`).
+    #[cfg(unix)]
+    fn targets_exactly(argv: &[String], name: &str) -> bool {
+        let exact = [format!("={name}"), format!("={name}:")];
+        argv.windows(2)
+            .filter(|w| w[0] == "-t")
+            .all(|w| exact.contains(&w[1]))
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn every_pane_command_targets_its_session_exactly() {
+        if !has_tmux() {
+            eprintln!("tmux is not installed; skipping");
+            return;
+        }
+        let server = test_server::PrivateServer::start();
+        server.session("harness_k_12", "cat");
+        let name = "harness_k_12";
+        send_keys(name, "hello");
+        send_key(name, "Escape");
+        pane_in_mode(name);
+        cancel_copy_mode(name);
+        let _ = foreground_command(name);
+        let commands = server.commands();
+        assert!(commands.len() >= 6, "{commands:?}");
+        for argv in &commands {
+            assert!(argv.iter().any(|a| a == "-t"), "no target: {argv:?}");
+            assert!(targets_exactly(argv, name), "inexact target: {argv:?}");
+            // No tmux command is re-parsed from a string.
+            assert!(!argv.iter().any(|a| a == "if-shell"), "{argv:?}");
+        }
+        // The client's own commands too.
+        let c = cmd();
+        for a in [
+            client_args(name, Path::new("/repo"), Some(&c), false, &[]),
+            client_args(name, Path::new("/repo"), None, false, &[]),
+            client_args(name, Path::new("/repo"), None, true, &[]),
+        ] {
+            assert!(targets_exactly(&a, name), "inexact target: {a:?}");
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn typing_never_reaches_a_session_whose_name_only_starts_the_same() {
+        if !has_tmux() {
+            eprintln!("tmux is not installed; skipping");
+            return;
+        }
+        let server = test_server::PrivateServer::start();
+        // `harness_k_1` is gone; `harness_k_12` shares its prefix.
+        server.session("harness_k_12", "cat");
+        std::thread::sleep(std::time::Duration::from_millis(300));
+        assert!(!send_keys("harness_k_1", "meant-for-one"));
+        assert!(!send_key("harness_k_1", "Enter"));
+        cancel_copy_mode("harness_k_1");
+        assert!(!pane_in_mode("harness_k_1"));
+        std::thread::sleep(std::time::Duration::from_millis(300));
+        let screen = server.screen("harness_k_12");
+        assert!(!screen.contains("meant-for-one"), "{screen}");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn nothing_is_typed_when_a_shell_is_in_the_foreground() {
+        if !has_tmux() {
+            eprintln!("tmux is not installed; skipping");
+            return;
+        }
+        let server = test_server::PrivateServer::start();
+        server.session("harness_k_3", "/bin/sh");
+        server.session("harness_k_4", "cat");
+        std::thread::sleep(std::time::Duration::from_millis(500));
+        assert_eq!(send_keys_to_agent("harness_k_3", "sample text"), AgentTyping::NotAgent);
+        assert_eq!(send_keys_to_agent("harness_k_4", "sample text"), AgentTyping::NotAgent);
+        assert!(run_argv(&["set-option".into(), "-t".into(), "=harness_k_4:".into(),
+            "@oo_program".into(), "cat".into()], LIST_TIMEOUT).unwrap().status.success());
+        assert_eq!(send_keys_to_agent("harness_k_4", "to-the-agent"), AgentTyping::Sent);
+        // A session that isn't there: nothing typed (tmux answers an empty
+        // foreground for it).
+        assert_ne!(send_keys_to_agent("harness_k_9", "x"), AgentTyping::Sent);
+        std::thread::sleep(std::time::Duration::from_millis(500));
+        let shell = server.screen("harness_k_3");
+        assert!(!shell.contains("typed"), "{shell}");
+        assert!(server.screen("harness_k_4").contains("to-the-agent"));
+        // The foreground was read before any text went in.
+        server.clear_commands();
+        send_keys_to_agent("harness_k_3", "again");
+        let commands = server.commands();
+        assert_eq!(commands.len(), 1, "{commands:?}");
+        assert!(commands[0].iter().any(|a| a.contains("#{pane_current_command}")));
+    }
 
     #[test]
     fn only_a_missing_server_reads_as_no_sessions() {
@@ -1417,6 +1720,8 @@ mod tests {
     // the sub-slice `set-option -t NAME status off` must appear, and the session
     // must never be told `status on` (a change that would outlive the pane).
     fn hides_status_bar(a: &[String], session: &str) -> bool {
+        let session = pane_target(session);
+        let session = session.as_str();
         a.windows(5)
             .any(|w| w == ["set-option", "-t", session, "status", "off"])
             && !a
@@ -1427,6 +1732,8 @@ mod tests {
     // Scroll works in a tmux pane only when the session requests mouse
     // reporting; the client sets it per-session, scoped like `status off`.
     fn enables_mouse(a: &[String], session: &str) -> bool {
+        let session = pane_target(session);
+        let session = session.as_str();
         a.windows(5)
             .any(|w| w == ["set-option", "-t", session, "mouse", "on"])
     }
@@ -1448,7 +1755,7 @@ mod tests {
         assert!(a[first_sep - 1].contains("/usr/bin/pi"));
         // Ends by attaching as the pane's foreground client.
         assert_eq!(a[a.len() - 3], "attach-session");
-        assert_eq!(a[a.len() - 1], "harness_k_7");
+        assert_eq!(a[a.len() - 1], "=harness_k_7:");
         assert!(
             hides_status_bar(&a, "harness_k_7"),
             "status bar not hidden: {a:?}"
@@ -1512,19 +1819,19 @@ mod tests {
             vec![
                 "set-option",
                 "-t",
-                "harness_k_7",
+                "=harness_k_7:",
                 "status",
                 "off",
                 ";",
                 "set-option",
                 "-t",
-                "harness_k_7",
+                "=harness_k_7:",
                 "mouse",
                 "on",
                 ";",
                 "attach-session",
                 "-t",
-                "harness_k_7",
+                "=harness_k_7:",
             ]
         );
         // No new-session on restore: it would attach early and trap the pane.
