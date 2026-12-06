@@ -216,6 +216,9 @@ The work lands in two pull requests (see Decisions): **PR 1** is items 1 to
 - Comments, selection, drag-select and double-click-to-edit work on revealed
   lines as on any context line. Expanding a gap clears an active line
   selection in that file (row indices shift).
+- A gap that holds a line with a saved review comment starts expanded, so a
+  comment is never hidden behind a marker (expansions are not saved, comments
+  are). This applies after a restart, a refresh or a comment added elsewhere.
 
 ### Binary and image files (PR 1)
 
@@ -274,18 +277,21 @@ The work lands in two pull requests (see Decisions): **PR 1** is items 1 to
 
 **`workspace/diff_rows.rs`**
 
-- `DiffRow` gains `hidden: u32` (lines hidden before this row; non-zero only
-  on `HunkBreak`) and the `HunkBreak` row's `number` carries the first hidden
-  new-side line.
-- `readable_diff_lines` computes it from the hunk header: for the first hunk
+- `DiffRow` gains `gap: Option<(u32, u32)>`: on a `HunkBreak` only, the
+  first hidden new-side line and how many are hidden. The break's `number`
+  stays `None`: `push_note` and the comment code key off `number` on every
+  row, and a number on the marker would hang a note under it.
+- `readable_diff_lines` computes the count from the hunk header: for the first hunk
   of a file, `new_start − 1`; for later hunks, `new_start − (new_no at the end
   of the previous hunk)`. It now emits a `HunkBreak` before the first hunk
-  whenever `hidden > 0` (today it is skipped unless there is a section
-  heading). Deleted files (`+0,0`) and new files have `hidden == 0`.
+  whenever the count is above 0 (today it is skipped unless there is a section
+  heading). Deleted files (`+0,0`) and new files have no gap.
 - New pure `fill_gap(rows: &[DiffRow], gap_ix: usize, new_text: &str) ->
   Option<Vec<DiffRow>>`: replace the `HunkBreak` at `gap_ix` with `Context`
   rows for its hidden lines taken from the worktree file's text, numbered
-  from the break's `number`. `None` when the file is shorter than the gap.
+  from the break's `gap`. `None` when the file is shorter than the gap.
+  The worktree file is the new side for both diff bases: `file_diff` runs
+  `git diff <base> -- <path>`, base against the working tree.
   Then rerun nothing else (word emphasis is unaffected by context).
 - New pure list model, used by both rendering and ↑/↓:
 
@@ -327,7 +333,7 @@ The work lands in two pull requests (see Decisions): **PR 1** is items 1 to
 
 - Skip the `FileHeader` row when building items for a single-file body.
 - Draw `HunkBreak` as the `⋯ N lines hidden` row with its click handler.
-  Rows with `hidden == 0` (a later hunk that touches the previous one with a
+  Breaks with no gap (a later hunk that touches the previous one with a
   section heading) keep today's rule plus heading.
 - Gap expansion: `expanded_gaps: HashMap<String /*file key*/,
   BTreeSet<u32 /*first hidden line*/>>` on `HarnessWorkspace`. A click inserts
@@ -337,6 +343,8 @@ The work lands in two pull requests (see Decisions): **PR 1** is items 1 to
   as `parsed_rows` does). `parsed_rows` applies the same expansions after
   every fetch, so they survive refreshes; gaps that no longer exist are
   removed from the set. Clear `diff_selection` for that file on expansion.
+  Gaps holding a line with a saved comment (`self.review` for that file) are
+  treated as expanded without being in the set.
 - Binary body: new `render_binary_body` (in a new `ui/diff/binary.rs`). It
   fetches bytes off-thread (new side: `std::fs::read(worktree.join(rel))`;
   old side: `file_bytes_at(base, old path)`), caches them per file in a cache
@@ -394,6 +402,8 @@ The work lands in two pull requests (see Decisions): **PR 1** is items 1 to
 - **Gap expansion reveals the whole gap in one click**, read from the
   worktree file, no "20 more lines" steps and no expand-all. *Assumption*,
   for one row per marker and the least new state.
+- **A gap holding a commented line starts expanded.** *Assumption*, so a
+  saved comment is never hidden after a restart or refresh.
 - **No marker after the last hunk.** *Assumption*; knowing the count needs a
   file read before the user asks for it.
 - **The branch row is removed in the Diff tab too**, with the branch moved
@@ -420,8 +430,9 @@ The work lands in two pull requests (see Decisions): **PR 1** is items 1 to
       The base button tooltip reads `Comparing <branch> with <base>. Click to
       change`.
 - [ ] `Changed files` reads `0/N reviewed` before any file is checked.
-- [ ] With the screenshot's sandbox task: `index.html` at the top, a
-      `.claude/` group with `settings.local.json`, a collapsed
+- [ ] With a task like the screenshot's sandbox one: root files such as
+      `index.html` at the top, other folders as groups (for example a
+      `.claude/` group with `settings.local.json`), a collapsed
       `▸ .harness/  16 files  +… −0` section at the bottom. Expanding it shows
       directory groups relative to `.harness/`, and every `prompt.md` and
       `result.json` sits under a heading that names its run and stage.
