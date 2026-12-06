@@ -1464,6 +1464,7 @@ mod factory_skills;
 mod factory_deliver;
 mod factory_restack;
 mod factory_ci_watch;
+mod factory_stalls;
 mod linear;
 mod github_issues;
 mod workflow_chat;
