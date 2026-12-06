@@ -3,7 +3,7 @@
 //! left running from removed tasks, whatever is selected.
 
 use super::super::*;
-use crate::workspace::environments::{env_link, expires_text, no_start_line};
+use crate::workspace::environments::{env_link, expires_text, no_start_line, openable_env_link};
 use task_env::{EnvRecord, EnvState};
 
 /// An action a row offers.
@@ -41,6 +41,17 @@ pub(crate) fn actions(state: EnvState) -> &'static [EnvAction] {
         EnvState::Failed | EnvState::LeftRunning => &[Start, Stop, ShowOutput],
         EnvState::Ended => &[Start, ShowOutput],
     }
+}
+
+/// The actions a row in `state` whose link is `link` shows: [`actions`],
+/// with Open only for a link that opens ([`openable_env_link`]).
+pub(crate) fn row_actions(state: EnvState, link: Option<&str>) -> Vec<EnvAction> {
+    let opens = link.and_then(openable_env_link).is_some();
+    actions(state)
+        .iter()
+        .copied()
+        .filter(|&action| action != EnvAction::Open || opens)
+        .collect()
 }
 
 /// The note under a Left running entry's Dismiss: what dismissing leaves.
@@ -209,10 +220,7 @@ impl HarnessWorkspace {
         let key = format!("{task_id}-{repo}");
 
         let mut buttons = div().flex().flex_wrap().gap_1().mt_1();
-        for &action in actions(state) {
-            if action == EnvAction::Open && !link.as_deref().is_some_and(super::super::factory_board::link_opens) {
-                continue;
-            }
+        for action in row_actions(state, link.as_deref()) {
             let enabled = supported || !matches!(action, EnvAction::Start | EnvAction::Redeploy);
             let id = format!("env-{}-{key}", action.label().to_lowercase().replace(' ', "-"));
             let (task_id, repo, name, link) =
@@ -462,6 +470,18 @@ mod tests {
         assert_eq!(actions(EnvState::Failed), &[Start, Stop, ShowOutput]);
         assert_eq!(actions(EnvState::Ended), &[Start, ShowOutput]);
         assert_eq!(actions(EnvState::LeftRunning), &[Start, Stop, ShowOutput]);
+    }
+
+    #[test]
+    fn open_is_offered_only_for_a_web_link() {
+        use EnvAction::*;
+        let shown = |link| row_actions(EnvState::Running, link);
+        assert_eq!(shown(Some("http://localhost:41002")), [Open, CopyLink, Redeploy, Stop, ShowOutput]);
+        assert_eq!(shown(Some("https://x.dev")), [Open, CopyLink, Redeploy, Stop, ShowOutput]);
+        for link in [Some("file:///tmp/x.command"), Some("ssh://host"), Some("mailto:a@b.c"), Some("docs/x.md"), None] {
+            assert_eq!(shown(link), [CopyLink, Redeploy, Stop, ShowOutput], "{link:?}");
+        }
+        assert_eq!(row_actions(EnvState::Stopped, Some("https://x.dev")), [Start]);
     }
 
     #[test]

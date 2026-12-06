@@ -890,14 +890,16 @@ fn clear_leftover(path: &Path) -> Result<(), String> {
 }
 
 /// Remove a task coordinator's `.harness/status.json` (never the task
-/// folder itself) and return the coordinator dir it belonged to.
+/// folder itself) and return the coordinator dir it belonged to. A link at
+/// `.harness` is not followed, and nothing is made.
 fn clear_coordinator_status(tasks_root: &std::path::Path, slug: &str) -> PathBuf {
     let dir = worktrees::task_coordinator_dir(tasks_root, slug);
-    let status = dir.join(".harness").join("status.json");
-    if let Err(e) = std::fs::remove_file(&status)
+    let removed = os_compat::private_fs::PrivateDir::open_existing(&dir, Path::new(".harness"))
+        .and_then(|harness| harness.remove_file("status.json"));
+    if let Err(e) = removed
         && e.kind() != std::io::ErrorKind::NotFound
     {
-        log::warn!("could not clear {}: {e}", status.display());
+        log::warn!("could not clear {}: {e}", dir.join(".harness").join("status.json").display());
     }
     dir
 }
@@ -919,6 +921,22 @@ mod tests {
         assert!(dir.join("brief.md").exists(), "task folder untouched");
         // Already gone is fine.
         clear_coordinator_status(&root, "ship-it");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn ending_a_task_does_not_follow_a_linked_status_folder() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path().join("tasks");
+        let dir = worktrees::task_coordinator_dir(&root, "ship-it");
+        let elsewhere = tmp.path().join("elsewhere");
+        std::fs::create_dir_all(&elsewhere).unwrap();
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(elsewhere.join("status.json"), "{}").unwrap();
+        std::os::unix::fs::symlink(&elsewhere, dir.join(".harness")).unwrap();
+        assert_eq!(clear_coordinator_status(&root, "ship-it"), dir);
+        assert!(elsewhere.join("status.json").exists(), "a linked .harness is not followed");
+        assert!(dir.join(".harness").symlink_metadata().is_ok(), "the link itself is left");
     }
 
     #[test]

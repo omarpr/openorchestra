@@ -547,6 +547,13 @@ pub(crate) fn env_link(rec: &EnvRecord, report: &Report, state: EnvState) -> Opt
     })
 }
 
+/// The link an environment's **Open** opens: `link` only when it is a web
+/// page ([`super::factory_board::link_opens`]). A start script's report
+/// sets it, so any other link is shown and copied but never opened.
+pub(crate) fn openable_env_link(link: &str) -> Option<&str> {
+    Some(link).filter(|l| super::factory_board::link_opens(l))
+}
+
 /// "expires in 5h", "expires in 12m", "expired", for `expires` at `now`
 /// (epoch seconds).
 pub(crate) fn expires_text(expires: u64, now: u64) -> String {
@@ -1815,7 +1822,7 @@ impl HarnessWorkspace {
     }
 
     pub(crate) fn env_open(&mut self, url: &str, cx: &mut Context<Self>) {
-        if super::factory_board::link_opens(url) {
+        if let Some(url) = openable_env_link(url) {
             cx.open_url(url);
         }
     }
@@ -2138,6 +2145,29 @@ mod tests {
         );
         report.url = Some("https://x.dev".into());
         assert_eq!(env_link(&r, &report, EnvState::LeftRunning).as_deref(), Some("https://x.dev"));
+    }
+
+    #[test]
+    fn only_a_web_link_opens() {
+        for url in ["http://localhost:41002", "https://x.dev/path?q=1", "HTTPS://X.DEV"] {
+            assert_eq!(openable_env_link(url), Some(url), "{url}");
+        }
+        for url in [
+            "file:///Users/me/x.command",
+            "ssh://host/repo",
+            "mailto:a@b.c",
+            "javascript:alert(1)",
+            "vscode://file/x",
+            "localhost:41002",
+            "/preview/index.html",
+            "preview/index.html",
+            "https:x.dev",
+            "https://",
+            "http//x.dev",
+            "",
+        ] {
+            assert_eq!(openable_env_link(url), None, "{url} should not open");
+        }
     }
 
     #[test]

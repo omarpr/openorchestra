@@ -32,7 +32,8 @@ pub(crate) struct GitLink {
     worktree: PathBuf,
     common: PathBuf,
     /// The run's record of the worktree's own git config ([`config_state`]);
-    /// `None`: not recorded, so not checked.
+    /// `None`: not checked. A factory job always sets it, from the config
+    /// as it is when the job starts if its run has no record yet.
     config: Option<String>,
 }
 

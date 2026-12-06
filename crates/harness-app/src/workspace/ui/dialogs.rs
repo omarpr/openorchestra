@@ -500,7 +500,9 @@ impl HarnessWorkspace {
                         list = list.child("Changes since approval")
                             .child(div().pl_3().font_family(hx.font_mono).text_xs().child(diff.clone()));
                     }
-                } else if approval.review.previous_approval {
+                } else if script.text.is_some() && approval.review.previous_approval {
+                    // No diff for a script shown in full means no earlier
+                    // text; one that can't be shown has no diff either way.
                     list = list.child("No earlier text is available for this script.");
                 }
             }
