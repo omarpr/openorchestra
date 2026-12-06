@@ -15,6 +15,7 @@ Unreleased is empty.
 ### Changed
 
 - The Review panel's changed-files list groups files under one heading per folder, with only the file name on each row, so same-named files such as `prompt.md` can be told apart. openOrchestra's own `.harness/` files sit in one section at the bottom of each project, collapsed by default and still counted. Click any heading to collapse or expand it; the state lasts until the app quits. The body opens on the first file the list shows, ↑/↓ skip collapsed groups, binary files read `bin` instead of `+0 −0`, the status letter sits beside the counts and the open-in-editor icon shows on hover. Hover a row or heading for its full path.
+- The Review panel and a Diff tab lose the `REVIEW <branch>` row: Overview moved into the controls row, and the base button's tooltip names the branch ("Comparing feat/x with main. Click to change"). `Changed files` always reads `d/N reviewed`. The file the body shows gets a header bar that stays put while the diff scrolls, with a Viewed checkbox, its status, folder and name, its counts, the Markdown preview toggle and open in editor; the body no longer repeats the file name.
 
 ## 1.11.0 - 2026-12-06
 

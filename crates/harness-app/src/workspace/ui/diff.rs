@@ -4,6 +4,7 @@
 use super::super::*;
 
 mod body;
+mod file_header;
 mod files;
 mod header;
 

@@ -419,7 +419,7 @@ impl HarnessWorkspace {
                         .child(file.change.badge().to_string()),
                 )
                 .when(
-                    open && crate::markdown_preview::is_markdown(name),
+                    !two_pane && open && crate::markdown_preview::is_markdown(name),
                     |d| {
                         let previewing =
                             self.md_preview.as_ref().is_some_and(|(f, _)| f == &md_path);
@@ -601,7 +601,7 @@ impl HarnessWorkspace {
             .min_w_0()
             .min_h_0()
             .p_1();
-        match self.md_preview.as_ref().filter(|(f, _)| f == &file) {
+        let body = match self.md_preview.as_ref().filter(|(f, _)| f == &file) {
             Some((_, md)) => container
                 .overflow_scroll()
                 .child(div().size_full().child(md.clone()))
@@ -612,6 +612,18 @@ impl HarnessWorkspace {
                 .overflow_x_scroll()
                 .child(self.render_diff_body(hx, &file, false, body_width, cx))
                 .into_any_element(),
-        }
+        };
+        // The file's header bar sits above the body and outside it, so it
+        // does not scroll away with the rows.
+        div()
+            .flex()
+            .flex_col()
+            .flex_1()
+            .h_full()
+            .min_w_0()
+            .min_h_0()
+            .children(self.render_diff_file_header(hx, &file, cx))
+            .child(body)
+            .into_any_element()
     }
 }

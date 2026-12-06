@@ -150,13 +150,6 @@ impl HarnessWorkspace {
                 .child(div().p_2().text_color(hx.tx2).child("loading diff…"))
                 .into_any_element();
         };
-        if rows.is_empty() {
-            return wrapper
-                .flex_none()
-                .child(div().p_2().text_color(hx.tx2).child("—"))
-                .into_any_element();
-        }
-
         // Flattened fresh each frame, unlike the parse: a note appears the
         // moment a comment is saved, while the diff behind it has not changed.
         // Walking the parsed rows to interleave notes is tens of microseconds —
@@ -175,8 +168,16 @@ impl HarnessWorkspace {
                 items.push(BodyItem::Note(n));
             }
         };
+        // The file is already named above its body (the header bar in
+        // two-pane, its own row in the accordion), so git's per-file header
+        // row is not drawn. It stays in the parsed rows, where
+        // `target_line_for_row` uses it as a boundary.
+        let is_header = |ix: usize| rows[ix].kind == DiffLineKind::FileHeader;
         if split {
             for sr in split_rows(&rows[..shown]) {
+                if matches!(sr, SplitRow::Full(ix) if is_header(ix)) {
+                    continue;
+                }
                 items.push(BodyItem::Split(sr));
                 if let Some(ix) = sr.anchor() {
                     push_note(&mut items, ix);
@@ -184,12 +185,23 @@ impl HarnessWorkspace {
             }
         } else {
             for ix in 0..shown {
+                if is_header(ix) {
+                    continue;
+                }
                 items.push(BodyItem::Row(ix));
                 push_note(&mut items, ix);
             }
         }
         if rows.len() > shown {
             items.push(BodyItem::Truncated(rows.len() - shown));
+        }
+        // Nothing to draw: no rows at all, or only the header of a change
+        // with no content lines (a mode change).
+        if items.is_empty() {
+            return wrapper
+                .flex_none()
+                .child(div().p_2().text_color(hx.tx2).child("—"))
+                .into_any_element();
         }
 
         let count = items.len();
