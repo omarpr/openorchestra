@@ -556,3 +556,148 @@ fn a_checkout_that_brings_in_a_tracked_status_file_ends_unread() {
     }
     assert!(matches!(last, None | Some(AgentState::Unknown)), "{last:?}");
 }
+
+/// Removes the watch whatever `.harness` became after `watch()`: the entry
+/// is found by the root it was watched under, not by resolving `.harness`
+/// again.
+#[cfg(unix)]
+#[test]
+fn unwatch_releases_the_watch_after_harness_is_swapped_for_a_link_or_removed() {
+    let linked = tempfile::tempdir().unwrap();
+    let removed = tempfile::tempdir().unwrap();
+    let (mut watcher, rx) = StatusWatcher::new().unwrap();
+    watcher.watch(linked.path()).unwrap();
+    watcher.watch(removed.path()).unwrap();
+    expect_state(&rx, AgentState::Unknown);
+    expect_state(&rx, AgentState::Unknown);
+
+    let harness = linked.path().join(".harness");
+    fs::rename(&harness, linked.path().join("real")).unwrap();
+    std::os::unix::fs::symlink("real", &harness).unwrap();
+    fs::remove_dir(removed.path().join(".harness")).unwrap();
+
+    watcher.unwatch(linked.path()).unwrap();
+    watcher.unwatch(removed.path()).unwrap();
+    assert!(watcher.watched().is_empty());
+    // Released for real: the root can be watched again once its
+    // `.harness` is a plain folder.
+    fs::remove_file(&harness).unwrap();
+    watcher.watch(linked.path()).unwrap();
+    assert_eq!(watcher.watched(), [linked.path()]);
+}
+
+/// `git` in `dir` that may read a submodule from a local path.
+fn git_with_local_submodules(dir: &Path, args: &[&str]) {
+    let mut all = vec!["-c", "protocol.file.allow=always"];
+    all.extend_from_slice(args);
+    git(dir, &all);
+}
+
+/// A checkout whose `.harness` is a submodule holding a status file.
+fn checkout_with_a_harness_submodule() -> (tempfile::TempDir, std::path::PathBuf) {
+    let dir = tempfile::tempdir().unwrap();
+    let sub = dir.path().join("sub");
+    let root = dir.path().join("checkout");
+    fs::create_dir_all(&sub).unwrap();
+    fs::create_dir_all(&root).unwrap();
+    git(&sub, &["init", "-q"]);
+    fs::write(sub.join("status.json"), status_json("waiting")).unwrap();
+    git(&sub, &["add", "status.json"]);
+    git(&sub, &["commit", "-q", "-m", "status"]);
+    git(&root, &["init", "-q"]);
+    git_with_local_submodules(
+        &root,
+        &["submodule", "add", "-q", sub.to_str().unwrap(), ".harness"],
+    );
+    git(&root, &["commit", "-q", "-m", "submodule"]);
+    assert!(status_path(&root, None).is_file());
+    (dir, root)
+}
+
+#[test]
+fn a_harness_folder_committed_as_a_submodule_is_not_read() {
+    use status_watch::read_status_file;
+    let (_dir, root) = checkout_with_a_harness_submodule();
+    assert_eq!(read_status_file(&root, None), None);
+    let (mut watcher, rx) = StatusWatcher::new().unwrap();
+    watcher.watch(&root).unwrap();
+    let legacy = expect_state(&rx, AgentState::Unknown);
+    assert_eq!(legacy.status.session_file, None);
+}
+
+#[test]
+fn a_harness_folder_git_records_as_a_submodule_is_not_read_without_its_git_file() {
+    use status_watch::read_status_file;
+    let (_dir, root) = checkout_with_a_harness_submodule();
+    // The submodule's own `.git` gone: the superproject's record of the
+    // folder alone sets it aside.
+    fs::remove_file(root.join(".harness").join(".git")).unwrap();
+    assert_eq!(read_status_file(&root, None), None);
+    let (mut watcher, rx) = StatusWatcher::new().unwrap();
+    watcher.watch(&root).unwrap();
+    let legacy = expect_state(&rx, AgentState::Unknown);
+    assert_eq!(legacy.status.session_file, None);
+}
+
+#[test]
+fn a_harness_folder_holding_a_repository_is_not_read() {
+    use status_watch::read_status_file;
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    let harness = root.join(".harness");
+    fs::create_dir_all(&harness).unwrap();
+    git(&harness, &["init", "-q"]);
+    write_atomic(root, &status_json("waiting"));
+    assert_eq!(read_status_file(root, None), None);
+    let (mut watcher, rx) = StatusWatcher::new().unwrap();
+    watcher.watch(root).unwrap();
+    let legacy = expect_state(&rx, AgentState::Unknown);
+    assert_eq!(legacy.status.session_file, None);
+}
+
+#[test]
+fn status_files_are_not_read_when_git_fails_in_a_checkout() {
+    use status_watch::read_status_file;
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    git(root, &["init", "-q"]);
+    git(root, &["commit", "-q", "--allow-empty", "-m", "init"]);
+    write_atomic(root, &status_json("waiting"));
+    // An index git can't read: git can't say what it tracks.
+    fs::write(root.join(".git").join("index"), "not an index").unwrap();
+    assert_eq!(read_status_file(root, None), None);
+    let (mut watcher, rx) = StatusWatcher::new().unwrap();
+    watcher.watch(root).unwrap();
+    let legacy = expect_state(&rx, AgentState::Unknown);
+    assert_eq!(legacy.status.session_file, None);
+}
+
+#[test]
+fn a_linked_worktree_follows_the_same_rules() {
+    use status_watch::read_status_file;
+    let dir = tempfile::tempdir().unwrap();
+    let main = dir.path().join("main");
+    let root = dir.path().join("linked");
+    fs::create_dir_all(&main).unwrap();
+    git(&main, &["init", "-q"]);
+    write_atomic(&main, &status_json("waiting"));
+    git(&main, &["add", "-f", ".harness/status.json"]);
+    git(&main, &["commit", "-q", "-m", "init"]);
+    git(&main, &["worktree", "add", "-q", root.to_str().unwrap()]);
+    assert!(root.join(".git").is_file());
+    write_atomic_file(&status_path(&root, Some(6)), &status_json("running"));
+
+    assert_eq!(read_status_file(&root, None), None, "tracked");
+    assert!(read_status_file(&root, Some(6)).is_some(), "not tracked");
+    let (mut watcher, rx) = StatusWatcher::new().unwrap();
+    watcher.watch(&root).unwrap();
+    let legacy = expect_state(&rx, AgentState::Unknown);
+    assert_eq!(legacy.tab_id, None);
+    let tab = expect_state(&rx, AgentState::Running);
+    assert_eq!(tab.tab_id, Some(6));
+    watcher.unwatch(&root).unwrap();
+
+    // A `.git` file git can't follow: git can't say what it tracks.
+    fs::write(root.join(".git"), "gitdir: /nonexistent\n").unwrap();
+    assert_eq!(read_status_file(&root, Some(6)), None);
+}

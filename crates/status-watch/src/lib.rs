@@ -24,6 +24,10 @@
 //!   means git tracks the same file under any name the volume resolves to it
 //!   (another case on a case-insensitive volume), and the answer is asked
 //!   again whenever git's index changes
+//! - a `.harness` git records as a submodule, or one holding a repository of
+//!   its own -> nothing in it is read: its files come from a checkout
+//! - git can't say what it tracks in a checkout -> status files read as
+//!   missing, and git is asked again at the next read
 //! - a `.harness` that is a link -> not followed: never watched, never read
 
 use std::collections::HashMap;
@@ -188,18 +192,29 @@ impl From<notify::Error> for WatchError {
 /// use the result both as the path handed to notify (so the Linux/inotify
 /// backend echoes the same prefix back) and as the registry key.
 ///
-/// The root is resolved, `.harness` itself never is: a link there resolves
-/// to `<resolved root>/.harness`. Falls back to the path as given when the
-/// root cannot be resolved.
+/// The root is resolved, `.harness` itself never is: a link there (to a
+/// folder beside it too) resolves to `<resolved root>/.harness`. Its own
+/// spelling on disk is used only when the resolved path names the very
+/// folder `.harness` is, so a link swapped in meanwhile is not followed.
+/// Falls back to the path as given when the root cannot be resolved.
 fn resolve_harness_dir(root: &Path) -> PathBuf {
     let harness = root.join(".harness");
     let Ok(resolved_root) = root.canonicalize() else {
         return harness;
     };
-    match harness.canonicalize() {
-        Ok(resolved) if resolved.parent() == Some(resolved_root.as_path()) => resolved,
-        _ => resolved_root.join(".harness"),
+    let plain = std::fs::symlink_metadata(&harness).is_ok_and(|meta| meta.is_dir());
+    if plain {
+        if let Ok(resolved) = harness.canonicalize() {
+            let id = path_id(&resolved);
+            if resolved.parent() == Some(resolved_root.as_path())
+                && id.is_some()
+                && id == path_id(&harness)
+            {
+                return resolved;
+            }
+        }
     }
+    resolved_root.join(".harness")
 }
 
 struct WatchEntry {
@@ -218,7 +233,8 @@ struct WatchEntry {
     index: Option<PathBuf>,
     /// The files git tracks in `.harness`, asked when a status file is first
     /// found and again whenever the index or the folder changes, or the
-    /// whole folder is refreshed, rather than on every write.
+    /// whole folder is refreshed, rather than on every write. Only an
+    /// answer from git is kept: when git fails it is asked again.
     tracked: Option<Tracked>,
 }
 
@@ -227,8 +243,18 @@ struct WatchEntry {
 struct Tracked {
     /// The index and the `.harness` folder as they were when git was asked.
     stamp: (Option<IndexStamp>, Option<FileId>),
-    /// The tracked files in that folder, under the names git has for them.
-    paths: Vec<PathBuf>,
+    /// What git tracks in that folder.
+    files: TrackedFiles,
+}
+
+/// What git tracks in a `.harness` folder.
+#[derive(Debug, PartialEq)]
+enum TrackedFiles {
+    /// These files, under the names git has for them.
+    Files(Vec<PathBuf>),
+    /// Everything in it: git records the folder itself (a submodule), so
+    /// the files in it are not listed one by one.
+    All,
 }
 
 type Registry = Arc<Mutex<HashMap<PathBuf, WatchEntry>>>;
@@ -294,18 +320,9 @@ impl StatusWatcher {
         // Must exist before it can be resolved or watched. The pi extension
         // creates it too; whichever side gets there first wins. A link (or
         // a file) there is the checkout's content, not the agents' folder:
-        // it is not followed.
-        let harness = root.join(".harness");
-        match std::fs::symlink_metadata(&harness) {
-            Ok(meta) if !meta.is_dir() => {
-                return Err(WatchError::Io(std::io::Error::new(
-                    std::io::ErrorKind::InvalidInput,
-                    format!("{} is not a plain folder", harness.display()),
-                )))
-            }
-            Ok(_) => {}
-            Err(_) => std::fs::create_dir_all(&harness)?,
-        }
+        // it is not followed. The root itself is never made.
+        os_compat::private_fs::PrivateDir::open_existing(&root, Path::new(""))?
+            .subdir(".harness")?;
         let harness_dir = resolve_harness_dir(&root);
 
         {
@@ -345,10 +362,23 @@ impl StatusWatcher {
     pub fn unwatch(&mut self, worktree_root: impl AsRef<Path>) -> Result<(), WatchError> {
         let root = worktree_root.as_ref().to_path_buf();
         // Resolve the same way `watch` did, or we would fail to find the entry
-        // (and leak the underlying watch) for any symlinked root.
-        let harness_dir = resolve_harness_dir(&root);
-        let removed = self.registry.lock().unwrap().remove(&harness_dir);
-        let Some(removed) = removed else {
+        // (and leak the underlying watch) for any symlinked root. When
+        // `.harness` has changed since (removed, or a link now), that finds
+        // nothing: the entry watched under this root is removed instead.
+        let resolved = resolve_harness_dir(&root);
+        let removed = {
+            let mut registry = self.registry.lock().unwrap();
+            let key = if registry.contains_key(&resolved) {
+                Some(resolved)
+            } else {
+                registry
+                    .iter()
+                    .find(|(_, entry)| entry.worktree_root == root)
+                    .map(|(dir, _)| dir.clone())
+            };
+            key.and_then(|dir| registry.remove(&dir).map(|entry| (dir, entry)))
+        };
+        let Some((harness_dir, removed)) = removed else {
             return Err(WatchError::NotWatched(root));
         };
         if let Some(index_dir) = removed.index.as_deref().and_then(Path::parent) {
@@ -356,8 +386,11 @@ impl StatusWatcher {
                 let _ = self.watcher.unwatch(index_dir);
             }
         }
-        self.watcher.unwatch(&harness_dir)?;
-        Ok(())
+        match self.watcher.unwatch(&harness_dir) {
+            // The backend dropped it already: the folder is gone.
+            Err(e) if matches!(e.kind, notify::ErrorKind::WatchNotFound) => Ok(()),
+            other => Ok(other?),
+        }
     }
 
     /// Whether a watched root's index sits in `dir` (so `dir` is watched).
@@ -395,9 +428,13 @@ const MAX_STATUS_BYTES: u64 = 256 * 1024;
 /// The status file `name` in the folder `folder` of `base`, opened without
 /// following a link at the folder or the file and only if it is a plain
 /// file (a pipe or device is refused at once), with up to one byte past
-/// [`MAX_STATUS_BYTES`] of it.
+/// [`MAX_STATUS_BYTES`] of it. `None` in a folder holding a repository of
+/// its own (a submodule's checkout): its files come from that repository.
 fn open_status(base: &Path, folder: &OsStr, name: &OsStr) -> Option<(File, Vec<u8>)> {
     let dir = os_compat::private_fs::PrivateDir::open_existing(base, Path::new(folder)).ok()?;
+    if dir.exists(".git") {
+        return None;
+    }
     let file = dir.open_read(name).ok()?;
     let mut bytes = Vec::new();
     (&file)
@@ -410,8 +447,9 @@ fn open_status(base: &Path, folder: &OsStr, name: &OsStr) -> Option<(File, Vec<u
 /// The bytes of `root`'s status file for `tab_id`, for a reader outside the
 /// watcher, by the watcher's rules: `None` when it is missing, not a
 /// regular file, reached through a linked `.harness`, over
-/// [`MAX_STATUS_BYTES`] or tracked by git. Asks git each time: for
-/// occasional reads, not for every write.
+/// [`MAX_STATUS_BYTES`], tracked by git or in a checkout where git can't
+/// say what it tracks. Asks git each time: for occasional reads, not for
+/// every write.
 pub fn read_status_file(root: &Path, tab_id: Option<u64>) -> Option<Vec<u8>> {
     read_status_file_once(root, tab_id, true)
 }
@@ -423,7 +461,7 @@ fn read_status_file_once(root: &Path, tab_id: Option<u64>, again: bool) -> Optio
         return None;
     }
     let path = status_path(root, tab_id);
-    let tracked = tracked_in(root, &root.join(".harness"));
+    let tracked = tracked_in(root, &root.join(".harness"))?;
     match tracked_state(&file, &path, &tracked) {
         Some(false) => Some(bytes),
         // Read again once if it was replaced meanwhile: the new file is
@@ -440,14 +478,18 @@ const NULL_DEVICE: &str = "/dev/null";
 const NULL_DEVICE: &str = "NUL";
 
 /// `git` run in `root` on the repository found from there (no inherited
-/// `GIT_DIR` and the like), read-only, without prompting and without the
-/// user's or the repository's config-driven programs (fsmonitor, hooks).
+/// `GIT_DIR` and the like), read-only, without prompting, without fetching
+/// and without the user's or the repository's config-driven programs
+/// (fsmonitor, hooks). A checkout another user owns is read too: git's
+/// ownership check guards against running such programs, which are off
+/// here, and without it git gives no answer at all.
 fn git_command(root: &Path) -> Command {
     let mut cmd = os_compat::process::command("git");
     cmd.current_dir(root)
         .env("GIT_CONFIG_GLOBAL", NULL_DEVICE)
         .env("GIT_CONFIG_NOSYSTEM", "1")
-        .env("GIT_TERMINAL_PROMPT", "0");
+        .env("GIT_TERMINAL_PROMPT", "0")
+        .env("GIT_NO_LAZY_FETCH", "1");
     for var in [
         "GIT_DIR",
         "GIT_WORK_TREE",
@@ -465,7 +507,8 @@ fn git_command(root: &Path) -> Command {
     ] {
         cmd.env_remove(var);
     }
-    cmd.args(["--no-optional-locks", "-c", "core.fsmonitor=false", "-c"])
+    cmd.args(["--no-optional-locks", "-c", "safe.directory=*"])
+        .args(["-c", "core.fsmonitor=false", "-c"])
         .arg(format!("core.hooksPath={NULL_DEVICE}"))
         .stdin(std::process::Stdio::null())
         .stderr(std::process::Stdio::null());
@@ -491,35 +534,64 @@ fn git_path(root: &Path, raw: &[u8]) -> PathBuf {
     root.join(rel)
 }
 
-/// The files git tracks in `harness`, `root`'s `.harness` folder, under the
-/// names git has for them. These need not match the name `.harness` or a
-/// status file name letter for letter: a case-insensitive volume resolves
-/// other spellings to the same folder and file, so every file one level
-/// inside a top-level dot folder is listed and kept when its folder is
-/// `harness` itself. Empty when git says none, or can't say (not a
-/// checkout, no git): only a clear answer from git sets a file aside.
-fn tracked_in(root: &Path, harness: &Path) -> Vec<PathBuf> {
-    let Some(out) = git_output(root, &["ls-files", "-z", "--", ":(glob).*/*"]) else {
-        return Vec::new();
+/// What git tracks in `harness`, `root`'s `.harness` folder: the files,
+/// under the names git has for them, or all of it when git records the
+/// folder itself (a submodule, whose files git does not list here). These
+/// need not match the name `.harness` or a status file name letter for
+/// letter: a case-insensitive volume resolves other spellings to the same
+/// folder and file, so every top-level dot entry and every file one level
+/// inside a top-level dot folder is listed, and kept when it is `harness`
+/// or in it. No files when git can't say outside a checkout (none there,
+/// or no git); `None` when it can't say in one (`root` has `.git`), so
+/// nothing there is read until git answers.
+fn tracked_in(root: &Path, harness: &Path) -> Option<TrackedFiles> {
+    let args = [
+        "ls-files",
+        "-z",
+        "--stage",
+        "--",
+        ":(glob).*",
+        ":(glob).*/*",
+    ];
+    let Some(out) = git_output(root, &args) else {
+        return (!is_checkout(root)).then(|| TrackedFiles::Files(Vec::new()));
     };
     let Some(folder) = path_id(harness) else {
-        return Vec::new();
+        return Some(TrackedFiles::Files(Vec::new()));
     };
-    out.split(|&b| b == 0)
-        .filter(|raw| !raw.is_empty())
-        .map(|raw| git_path(root, raw))
-        .filter(|path| path.parent().and_then(path_id).as_ref() == Some(&folder))
-        .collect()
+    let mut files = Vec::new();
+    // Each entry is `<mode> <object> <stage>\t<path>`.
+    for entry in out.split(|&b| b == 0) {
+        let Some(tab) = entry.iter().position(|&b| b == b'\t') else {
+            continue;
+        };
+        let path = git_path(root, &entry[tab + 1..]);
+        if path_id(&path).as_ref() == Some(&folder) {
+            return Some(TrackedFiles::All);
+        }
+        if path.parent().and_then(path_id).as_ref() == Some(&folder) {
+            files.push(path);
+        }
+    }
+    Some(TrackedFiles::Files(files))
+}
+
+/// Whether `root` is a checkout: it has `.git` (a folder, or a file in a
+/// linked worktree).
+fn is_checkout(root: &Path) -> bool {
+    std::fs::symlink_metadata(root.join(".git")).is_ok()
 }
 
 /// Whether `file`, open at `path`, is one of `tracked`; `None` when `path`
 /// no longer names it (it was replaced after it was opened, so it can't be
 /// compared with what the tracked names point at now). When it can't be
 /// told apart from them, it counts as one.
-fn tracked_state(file: &File, path: &Path, tracked: &[PathBuf]) -> Option<bool> {
-    if tracked.is_empty() {
-        return Some(false);
-    }
+fn tracked_state(file: &File, path: &Path, tracked: &TrackedFiles) -> Option<bool> {
+    let tracked = match tracked {
+        TrackedFiles::All => return Some(true),
+        TrackedFiles::Files(paths) if paths.is_empty() => return Some(false),
+        TrackedFiles::Files(paths) => paths,
+    };
     let Some(id) = open_id(file, path) else {
         return Some(true);
     };
@@ -581,6 +653,17 @@ fn index_stamp(index: &Path) -> Option<IndexStamp> {
     Some((meta.len(), meta.modified().ok(), path_id(index)))
 }
 
+/// The names in the folder `dir`, listed without following a link at it;
+/// none when it can't be opened so.
+fn names_in(dir: &Path) -> Vec<std::ffi::OsString> {
+    let (Some(base), Some(folder)) = (dir.parent(), dir.file_name()) else {
+        return Vec::new();
+    };
+    os_compat::private_fs::PrivateDir::open_existing(base, Path::new(folder))
+        .and_then(|dir| dir.names())
+        .unwrap_or_default()
+}
+
 fn handle_fs_event(registry: &Registry, tx: &Sender<StatusEvent>, event: &Event) {
     // inotify reports our own reads as access events. Reading again in response
     // keeps its event loop busy, so only handle access events that close a write.
@@ -626,11 +709,9 @@ impl WatchEntry {
     fn reread_dir(&mut self, dir: &Path, tx: &Sender<StatusEvent>) {
         let mut tabs: Vec<_> = self.last_emitted.keys().filter_map(|&id| id).collect();
         tabs.extend(
-            std::fs::read_dir(dir)
+            names_in(dir)
                 .into_iter()
-                .flatten()
-                .flatten()
-                .filter_map(|entry| status_tab(&entry.path()).flatten()),
+                .filter_map(|name| status_tab(Path::new(&name)).flatten()),
         );
         tabs.sort_unstable();
         tabs.dedup();
@@ -643,14 +724,27 @@ impl WatchEntry {
     /// Whether git tracks `file`, the status file open at `path` in `dir`,
     /// as [`tracked_state`] answers. The stamp is taken before git is asked,
     /// so an index written while git answers is asked about again next time.
+    /// When git can't answer, the file counts as tracked and nothing is
+    /// kept, so git is asked again next time. Nor is an answer kept while
+    /// git can't name a checkout's index: no change to it would be seen.
     fn is_tracked(&mut self, dir: &Path, file: &File, path: &Path) -> Option<bool> {
+        let checkout = is_checkout(&self.worktree_root);
+        if self.index.is_none() && checkout {
+            self.index = index_path(&self.worktree_root);
+        }
         let stamp = (self.index.as_deref().and_then(index_stamp), path_id(dir));
         if self.tracked.as_ref().map(|t| &t.stamp) != Some(&stamp) {
-            let paths = tracked_in(&self.worktree_root, dir);
-            self.tracked = Some(Tracked { stamp, paths });
+            self.tracked = None;
+            let Some(files) = tracked_in(&self.worktree_root, dir) else {
+                return Some(true);
+            };
+            if self.index.is_none() && checkout {
+                return tracked_state(file, path, &files);
+            }
+            self.tracked = Some(Tracked { stamp, files });
         }
-        let tracked = self.tracked.as_ref().map_or(&[][..], |t| &t.paths[..]);
-        tracked_state(file, path, tracked)
+        let tracked = self.tracked.as_ref()?;
+        tracked_state(file, path, &tracked.files)
     }
 
     /// The status file at `path`, a file in this entry's `.harness` folder,
@@ -764,7 +858,10 @@ mod tests {
         git(root, &["add", "-f", "."]);
         git(root, &["commit", "-q", "-m", "init"]);
 
-        let mut names: Vec<_> = tracked_in(root, &harness)
+        let Some(TrackedFiles::Files(paths)) = tracked_in(root, &harness) else {
+            panic!("git lists the files");
+        };
+        let mut names: Vec<_> = paths
             .iter()
             .map(|p| p.file_name().unwrap().to_owned())
             .collect();
@@ -790,5 +887,105 @@ mod tests {
         );
         let hooks = format!("core.hooksPath={NULL_DEVICE}");
         assert!(cmd.get_args().any(|a| a == hooks.as_str()));
+    }
+
+    #[test]
+    fn git_answers_for_a_checkout_another_user_owns() {
+        let dir = tempfile::tempdir().unwrap();
+        git(dir.path(), &["init", "-q"]);
+        // Git's own switch for its ownership check, as on a checkout made
+        // by another user.
+        let ok = git_command(dir.path())
+            .env("GIT_TEST_ASSUME_DIFFERENT_OWNER", "1")
+            .args(["ls-files"])
+            .stdout(std::process::Stdio::null())
+            .status()
+            .unwrap()
+            .success();
+        assert!(ok);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_harness_link_to_a_sibling_folder_is_not_resolved() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        std::fs::create_dir(root.join("real")).unwrap();
+        std::os::unix::fs::symlink("real", root.join(".harness")).unwrap();
+        assert_eq!(
+            resolve_harness_dir(root),
+            root.canonicalize().unwrap().join(".harness")
+        );
+    }
+
+    #[test]
+    fn a_failed_git_answer_reads_as_tracked_and_is_asked_again() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        let harness = root.join(".harness");
+        git(root, &["init", "-q"]);
+        git(root, &["commit", "-q", "--allow-empty", "-m", "init"]);
+        std::fs::create_dir_all(&harness).unwrap();
+        let path = harness.join("status.json");
+        std::fs::write(&path, r#"{"state":"waiting"}"#).unwrap();
+        let mut entry = WatchEntry {
+            worktree_root: root.to_path_buf(),
+            last_emitted: HashMap::new(),
+            index: index_path(root),
+            tracked: None,
+        };
+        assert!(entry.index.is_some());
+
+        // Git fails without its index changing.
+        let head = root.join(".git").join("HEAD");
+        let saved = std::fs::read(&head).unwrap();
+        std::fs::write(&head, "not a ref").unwrap();
+        assert!(matches!(entry.read_status(&path), ReadOutcome::Missing));
+        assert!(entry.tracked.is_none(), "a failed answer is not kept");
+
+        std::fs::write(&head, saved).unwrap();
+        assert!(matches!(entry.read_status(&path), ReadOutcome::Parsed(_)));
+    }
+
+    #[test]
+    fn an_index_git_could_not_name_at_watch_is_asked_for_again() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        let harness = root.join(".harness");
+        git(root, &["init", "-q"]);
+        git(root, &["commit", "-q", "--allow-empty", "-m", "init"]);
+        std::fs::create_dir_all(&harness).unwrap();
+        let path = harness.join("status.json");
+        std::fs::write(&path, r#"{"state":"waiting"}"#).unwrap();
+
+        // Git fails while the watch starts.
+        let head = root.join(".git").join("HEAD");
+        let saved = std::fs::read(&head).unwrap();
+        std::fs::write(&head, "not a ref").unwrap();
+        let mut entry = WatchEntry {
+            worktree_root: root.to_path_buf(),
+            last_emitted: HashMap::new(),
+            index: index_path(root),
+            tracked: None,
+        };
+        assert!(entry.index.is_none());
+        std::fs::write(&head, saved).unwrap();
+        assert!(matches!(entry.read_status(&path), ReadOutcome::Parsed(_)));
+
+        // Git starts tracking it: the change to the index is seen.
+        git(root, &["add", "-f", ".harness/status.json"]);
+        assert!(matches!(entry.read_status(&path), ReadOutcome::Missing));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_linked_folder_lists_no_names() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        std::fs::create_dir(root.join("real")).unwrap();
+        std::fs::write(root.join("real").join("status-tab-9.json"), "{}").unwrap();
+        std::os::unix::fs::symlink("real", root.join(".harness")).unwrap();
+        assert!(names_in(&root.join(".harness")).is_empty());
+        assert_eq!(names_in(&root.join("real")), ["status-tab-9.json"]);
     }
 }
