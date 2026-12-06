@@ -407,14 +407,7 @@ impl HarnessWorkspace {
                 .find(|r| &r.name == name)
                 .map(|r| r.dirty)
                 .unwrap_or(0),
-            Selection::Worktree(id) => self
-                .data
-                .tasks
-                .iter()
-                .flat_map(|t| t.members.iter())
-                .find(|m| &m.worktree_id == id)
-                .map(|m| m.dirty)
-                .unwrap_or(0),
+            Selection::Worktree(id) => worktree_dirty(&self.data.tasks, &self.data.repos, id),
             Selection::Task { task_id, member_id } => {
                 let Some(task) = self.data.tasks.iter().find(|t| &t.id == task_id) else {
                     return 0;
@@ -430,5 +423,97 @@ impl HarnessWorkspace {
                 }
             }
         }
+    }
+}
+
+/// Changed files in the worktree `id`. A task's worktree keeps its live
+/// count on the task member, so that is looked up first; a plain worktree
+/// (listed under Projects) keeps its own on its row. 0 when neither knows it.
+pub(crate) fn worktree_dirty(tasks: &[crate::data::TaskView], repos: &[crate::data::RepoView], id: &str) -> usize {
+    tasks
+        .iter()
+        .flat_map(|t| t.members.iter())
+        .find(|m| m.worktree_id == id)
+        .map(|m| m.dirty)
+        .or_else(|| {
+            repos
+                .iter()
+                .flat_map(|r| r.worktrees.iter())
+                .find(|w| w.id == id)
+                .map(|w| w.dirty)
+        })
+        .unwrap_or(0)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::data::{RepoView, TaskMemberView, TaskView, WorktreeView};
+    use std::path::PathBuf;
+
+    fn worktree(id: &str, task_id: Option<&str>, dirty: usize) -> WorktreeView {
+        WorktreeView {
+            id: id.into(),
+            name: id.into(),
+            branch: id.into(),
+            path: PathBuf::from(format!("/wt/{id}")),
+            task_id: task_id.map(str::to_string),
+            ahead: 0,
+            behind: 0,
+            dirty,
+        }
+    }
+
+    fn repo(worktrees: Vec<WorktreeView>) -> RepoView {
+        RepoView {
+            name: "app".into(),
+            repo_root: PathBuf::from("/repo/app"),
+            head_branch: "main".into(),
+            compare_ref: "origin/main".into(),
+            ahead: 0,
+            behind: 0,
+            dirty: 0,
+            worktrees,
+        }
+    }
+
+    fn task(member_id: &str, dirty: usize) -> TaskView {
+        TaskView {
+            id: "t1".into(),
+            name: "t1".into(),
+            initials: "T".into(),
+            color: 0,
+            members: vec![TaskMemberView {
+                worktree_id: member_id.into(),
+                repo: "app".into(),
+                repo_root: Some(PathBuf::from("/repo/app")),
+                branch: "t1".into(),
+                path: PathBuf::from(format!("/wt/{member_id}")),
+                ahead: 0,
+                behind: 0,
+                dirty,
+                is_home: true,
+            }],
+            dirty,
+        }
+    }
+
+    #[test]
+    fn a_plain_worktree_shows_its_own_changed_files() {
+        let repos = [repo(vec![worktree("plain", None, 4)])];
+        assert_eq!(worktree_dirty(&[], &repos, "plain"), 4);
+    }
+
+    #[test]
+    fn a_task_worktree_takes_the_members_live_count_first() {
+        // The row's own count can lag the member's; the member wins.
+        let repos = [repo(vec![worktree("m1", Some("t1"), 1)])];
+        assert_eq!(worktree_dirty(&[task("m1", 7)], &repos, "m1"), 7);
+    }
+
+    #[test]
+    fn an_unknown_worktree_has_no_changed_files() {
+        let repos = [repo(vec![worktree("plain", None, 4)])];
+        assert_eq!(worktree_dirty(&[task("m1", 7)], &repos, "gone"), 0);
     }
 }

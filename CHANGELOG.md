@@ -12,6 +12,10 @@ Unreleased is empty.
 
 ## Unreleased
 
+### Fixed
+
+- The Git icon on the tools rail shows a plain worktree's changed files when that worktree is selected under Projects. It showed none before.
+
 ## 1.11.0 - 2026-12-06
 
 ### Added
