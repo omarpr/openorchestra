@@ -281,7 +281,8 @@ impl HarnessWorkspace {
                 }
             }
         }
-        let can_merge = dialog.chosen.is_some() && !merging && blocked.is_none();
+        // Only with the head read when it opened, which the merge is pinned to.
+        let can_merge = dialog.chosen.is_some() && dialog.head.is_some() && !merging && blocked.is_none();
         let red_line = |text: String| {
             div()
                 .text_sm()

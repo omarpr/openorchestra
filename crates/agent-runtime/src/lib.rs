@@ -48,7 +48,7 @@ pub use pi::PiRuntime;
 pub use status_file::StatusFileSource;
 pub use task_context::{
     apply_task_context, context_rides_opener, set_task_context_env, shell_command_with_task_context,
-    takes_system_prompt, task_context_prompt, HARNESS_TASK_CONTEXT,
+    takes_system_prompt, task_context_prompt, toml_basic_string, HARNESS_TASK_CONTEXT,
 };
 
 use std::path::{Path, PathBuf};

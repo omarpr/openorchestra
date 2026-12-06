@@ -276,6 +276,9 @@ impl HarnessWorkspace {
                         ws.factory_stage_link_refused(&key, tab_id, note, window, cx);
                         return None;
                     }
+                    if let Some(state) = &resolved.git_config {
+                        ws.factory_stage_git_config(&key, tab_id, state, cx);
+                    }
                     if resolved.review_cli_missing {
                         ws.abandon_missing_review_cli(
                             &key,

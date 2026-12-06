@@ -656,8 +656,11 @@ pub(crate) struct MergeDialog {
     /// The watcher's pending news says the PR conflicts with its base.
     conflicting: bool,
     /// The repository's allowed merge methods, once `gh` answered (or why
-    /// it could not).
+    /// it could not). Given only together with [`Self::head`].
     methods: Option<Result<forge::MergeMethods, String>>,
+    /// The PR's head commit, read when the dialog opened: the merge is
+    /// pinned to it, so a PR that changed since is not merged.
+    head: Option<String>,
     chosen: Option<forge::MergeMethod>,
     /// `gh`'s error from the last merge, shown as is.
     error: Option<String>,

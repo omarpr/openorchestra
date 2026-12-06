@@ -37,6 +37,11 @@ pub fn save_blueprint_snapshot(runs_dir: &Path, run_id: &str, bp: &Blueprint) ->
     open_run_dir(runs_dir, run_id)?.replace("blueprint.yaml", bp.to_yaml().as_bytes())
 }
 
+/// The most a run's blueprint snapshot may hold. A snapshot carries its
+/// workflow's prompts inline, so it may be larger than the workflow's own
+/// files ([`crate::MAX_WORKFLOW_BYTES`]) once written as YAML.
+pub const MAX_SNAPSHOT_BYTES: u64 = 8 * crate::MAX_WORKFLOW_BYTES;
+
 /// The run's blueprint snapshot. `Ok(None)` when there is none; any other
 /// read problem, or a snapshot that does not parse (including one that
 /// points at a `file:` prompt, since a snapshot is self-contained), is an error.
@@ -44,7 +49,7 @@ pub fn load_blueprint_snapshot(
     runs_dir: &Path,
     run_id: &str,
 ) -> Result<Option<Blueprint>, BlueprintError> {
-    let text = match fs::read_to_string(runs_dir.join(run_id).join("blueprint.yaml")) {
+    let text = match read_capped(&runs_dir.join(run_id).join("blueprint.yaml"), MAX_SNAPSHOT_BYTES) {
         Ok(text) => text,
         Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(None),
         Err(e) => return Err(BlueprintError::Yaml(e.to_string())),
@@ -55,6 +60,21 @@ pub fn load_blueprint_snapshot(
         )))
     };
     Blueprint::parse(&text, &no_files).map(Some)
+}
+
+/// The text of the file at `path`, read up to `cap` bytes: past that, or
+/// when it is not valid UTF-8, an error says so.
+fn read_capped(path: &Path, cap: u64) -> io::Result<String> {
+    use std::io::Read as _;
+    let mut bytes = Vec::new();
+    fs::File::open(path)?.take(cap + 1).read_to_end(&mut bytes)?;
+    if bytes.len() as u64 > cap {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            format!("{} is over {} MB", path.display(), cap / (1024 * 1024)),
+        ));
+    }
+    String::from_utf8(bytes).map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))
 }
 
 /// `<runs_dir>/<run_id>/<stage>-<attempt>/prompt.md`: the copy of a stage's
@@ -128,7 +148,8 @@ pub fn load_runs(runs_dir: &Path) -> Vec<Run> {
         .filter_map(|e| {
             let bytes = fs::read(e.path().join("run.json")).ok()?;
             let run = serde_json::from_slice::<Run>(&bytes).ok()?;
-            (run_problem(&run).is_none() && e.file_name() == run.id.as_str()).then_some(run)
+            let plain = run_problem(&run).is_none() && e.file_name() == run.id.as_str();
+            (plain && pr_links_problem(runs_dir, &run).is_none()).then_some(run)
         })
         .collect();
     runs.sort_by(|a, b| a.created_at.cmp(&b.created_at).then(a.id.cmp(&b.id)));
@@ -172,7 +193,61 @@ fn run_problem(run: &Run) -> Option<String> {
             return Some(format!("{what} {r:?}"));
         }
     }
+    // Per-run approval marks name stages, as the app writes them.
+    if let Some(stage) = run.approvals.keys().find(|s| !is_plain_stage_name(s)) {
+        return Some(format!("approval mark {stage:?}"));
+    }
     None
+}
+
+/// Whether `url` is a web link to a pull request: `http(s)://<host>/…/pull/<n>`,
+/// with no space or control character in it; or `#<n>`, what the app
+/// records for a PR gh gave no URL for.
+fn is_pr_link(url: &str) -> bool {
+    if let Some(n) = url.strip_prefix('#') {
+        return !n.is_empty() && n.bytes().all(|b| b.is_ascii_digit());
+    }
+    let Some((scheme, rest)) = url.split_once("://") else {
+        return false;
+    };
+    let web = scheme.eq_ignore_ascii_case("https") || scheme.eq_ignore_ascii_case("http");
+    let host = rest.split('/').next().unwrap_or_default();
+    let number = rest.trim_end_matches('/').rsplit_once("/pull/").map(|(_, n)| n);
+    web && !host.is_empty()
+        && !url.chars().any(|c| c.is_whitespace() || c.is_control())
+        && number.is_some_and(|n| !n.is_empty() && n.bytes().all(|b| b.is_ascii_digit()))
+}
+
+/// Why `run`'s record of its PR is not safe to act on: an app (foreman)
+/// stage's `pr_url` output, which the app hands to `gh` and opens, that is
+/// not a web PR link ([`is_pr_link`]). Which stages are the app's is read
+/// from the run's snapshot, only when some attempt recorded such a value
+/// (a run whose snapshot can't be read then can't be cleared). `None` when
+/// every one is a PR link, or recorded by an agent stage.
+fn pr_links_problem(runs_dir: &Path, run: &Run) -> Option<String> {
+    let suspect: Vec<&str> = run
+        .attempts
+        .iter()
+        .filter_map(|a| match &a.result {
+            Some(StageResult::Done { outputs, .. }) => {
+                let url = outputs.get("pr_url")?;
+                let link = url.as_str().is_some_and(|u| u.is_empty() || is_pr_link(u));
+                (!link).then_some(a.stage.as_str())
+            }
+            _ => None,
+        })
+        .collect();
+    if suspect.is_empty() {
+        return None;
+    }
+    let bp = match load_blueprint_snapshot(runs_dir, &run.id) {
+        Ok(Some(bp)) => bp,
+        _ => return Some("a PR link it can't check".to_string()),
+    };
+    suspect
+        .into_iter()
+        .find(|stage| bp.stage(stage).is_some_and(|s| bp.is_foreman(s)))
+        .map(|stage| format!("the PR link of stage {stage:?}"))
 }
 
 /// `<cwd>/.harness/factory/<run_id>/<stage>-<attempt>`.
@@ -315,6 +390,7 @@ mod tests {
             skill_review: None,
             linear_posted: Vec::new(),
             marked_done_at: None,
+            git_config: None,
         }
     }
 
@@ -430,6 +506,83 @@ mod tests {
     }
 
     #[test]
+    fn load_runs_drops_runs_with_an_approval_mark_that_is_not_a_stage_name() {
+        let tmp = tempfile::tempdir().unwrap();
+        let put = |run: &Run| {
+            let dir = tmp.path().join(&run.id);
+            fs::create_dir_all(&dir).unwrap();
+            fs::write(dir.join("run.json"), serde_json::to_vec(run).unwrap()).unwrap();
+        };
+        for (id, key) in [("run-1", "spec"), ("run-2", "../x"), ("run-3", "a/b"), ("run-4", ""), ("run-5", "a b")] {
+            let mut r = run(id, &format!("2026-01-0{}", &id[4..]));
+            r.approvals.insert(key.to_string(), false);
+            put(&r);
+        }
+        let ids: Vec<String> = load_runs(tmp.path()).into_iter().map(|r| r.id).collect();
+        assert_eq!(ids, ["run-1"]);
+    }
+
+    /// A built-in workflow with an `open_pr` stage, and that stage's name
+    /// and an agent stage's.
+    fn pr_workflow() -> (Blueprint, String, String) {
+        let bp = Blueprint::builtins()
+            .into_iter()
+            .find(|bp| bp.stages.values().any(|s| s.does == Some(crate::ForemanJob::OpenPr)))
+            .expect("a built-in workflow opens a PR");
+        let open = bp.stages.values().find(|s| s.does == Some(crate::ForemanJob::OpenPr)).unwrap();
+        let agent = bp.stages.values().find(|s| !bp.is_foreman(s)).unwrap();
+        let (open, agent) = (open.name.clone(), agent.name.clone());
+        (bp, open, agent)
+    }
+
+    fn done_with_pr(stage: &str, url: serde_json::Value) -> crate::run::StageAttempt {
+        crate::run::StageAttempt {
+            stage: stage.into(),
+            attempt: 1,
+            started_at: "2026-01-01".into(),
+            finished_at: None,
+            inputs: Default::default(),
+            result: Some(StageResult::Done {
+                next: None,
+                outputs: [("pr_url".to_string(), url)].into_iter().collect(),
+            }),
+            corrections: 0,
+            nudges: 0,
+            tab_id: None,
+            exchanges: vec![],
+            review_answers: vec![],
+            verified_change: None,
+            switch: None,
+        }
+    }
+
+    #[test]
+    fn load_runs_drops_runs_whose_app_stage_recorded_a_pr_link_that_is_not_a_web_pr() {
+        let tmp = tempfile::tempdir().unwrap();
+        let (bp, open, agent) = pr_workflow();
+        let put = |id: &str, stage: &str, url: serde_json::Value| {
+            let mut r = run(id, &format!("2026-01-0{}", &id[4..]));
+            r.attempts.push(done_with_pr(stage, url));
+            save_run(tmp.path(), &r).unwrap();
+            save_blueprint_snapshot(tmp.path(), id, &bp).unwrap();
+        };
+        put("run-1", &open, serde_json::json!("https://github.com/o/r/pull/7"));
+        put("run-2", &open, serde_json::json!("file:///tmp/x"));
+        put("run-3", &open, serde_json::json!("--repo=o/r"));
+        put("run-4", &open, serde_json::json!("https://github.com/o/r/pull/7 extra"));
+        put("run-5", &open, serde_json::json!(7));
+        // An agent stage's own output of that name is the agent's business.
+        put("run-6", &agent, serde_json::json!("not a link"));
+        // An enterprise host is a web PR link too, and `#<n>` is what the
+        // app records for a PR gh gave no URL for.
+        put("run-7", &open, serde_json::json!("https://git.example.com/o/r/pull/3"));
+        put("run-8", &open, serde_json::json!("#12"));
+        put("run-9", &open, serde_json::json!("#-1"));
+        let ids: Vec<String> = load_runs(tmp.path()).into_iter().map(|r| r.id).collect();
+        assert_eq!(ids, ["run-1", "run-6", "run-7", "run-8"]);
+    }
+
+    #[test]
     fn stage_dir_is_inside_dot_harness() {
         assert_eq!(
             stage_dir(Path::new("/wt"), "r1", "triage", 1),
@@ -542,6 +695,39 @@ mod tests {
             load_blueprint_snapshot(dir.path(), "run-1").unwrap(),
             Some(Blueprint::builtin())
         );
+    }
+
+    #[test]
+    fn a_snapshot_past_the_size_cap_is_refused() {
+        let dir = tempfile::tempdir().unwrap();
+        fs::create_dir_all(dir.path().join("run-1")).unwrap();
+        // A snapshot that parses, padded past the cap with a YAML comment.
+        let mut yaml = Blueprint::builtin().to_yaml();
+        yaml.push_str("\n# ");
+        yaml.push_str(&"x".repeat(MAX_SNAPSHOT_BYTES as usize));
+        yaml.push('\n');
+        fs::write(dir.path().join("run-1/blueprint.yaml"), yaml).unwrap();
+        let err = load_blueprint_snapshot(dir.path(), "run-1").unwrap_err();
+        assert!(format!("{err}").contains("MB"), "{err}");
+    }
+
+    #[test]
+    fn a_snapshot_of_a_workflow_at_its_size_limit_round_trips() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut bp = Blueprint::builtin();
+        // Every prompt at its file limit, full of characters YAML escapes,
+        // until the workflow holds its whole budget.
+        let mut budget = crate::MAX_WORKFLOW_BYTES as usize;
+        let unit = "\"q\" \\ \t\u{1}x\n";
+        let agents: Vec<String> =
+            bp.stages.values().filter(|s| !bp.is_foreman(s)).map(|s| s.name.clone()).collect();
+        for name in agents {
+            let take = budget.min(crate::MAX_WORKFLOW_FILE_BYTES as usize);
+            bp.stages.get_mut(&name).unwrap().prompt = unit.repeat(take / unit.len());
+            budget -= take;
+        }
+        save_blueprint_snapshot(dir.path(), "run-1", &bp).unwrap();
+        assert_eq!(load_blueprint_snapshot(dir.path(), "run-1").unwrap(), Some(bp));
     }
 
     #[test]

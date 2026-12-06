@@ -148,7 +148,7 @@ pub fn shell_command_with_task_context(
 }
 
 /// TOML basic string literal suitable for `codex -c key=<value>`.
-pub(crate) fn toml_basic_string(s: &str) -> String {
+pub fn toml_basic_string(s: &str) -> String {
     let mut out = String::from('"');
     for ch in s.chars() {
         match ch {

@@ -12,6 +12,13 @@ fn label_lines(news: &PrNews) -> Vec<String> {
         .unwrap_or_default()
 }
 
+/// The link the card's **Open** opens: the news's PR URL, only when it is
+/// a web page ([`crate::workspace::factory_board::link_opens`]). The URL
+/// comes from a state file, so any other is shown as nothing to open.
+fn openable_pr_link(news: &PrNews) -> Option<String> {
+    Some(news.pr_url.clone()).filter(|u| crate::workspace::factory_board::link_opens(u))
+}
+
 /// Up to `max` comments as `(@author, first line of the body)`, and how
 /// many more there are.
 fn comment_lines(news: &PrNews, max: usize) -> (Vec<(String, String)>, usize) {
@@ -169,7 +176,7 @@ impl HarnessWorkspace {
                 }))
                 .child("Dismiss")
         };
-        let pr_url = news.pr_url.clone();
+        let pr_url = openable_pr_link(news);
 
         div()
             .id("pr-news-card")
@@ -205,7 +212,7 @@ impl HarnessWorkspace {
                             .text_color(hx.tx2)
                             .child("Pull request"),
                     )
-                    .when(!pr_url.is_empty(), |d| {
+                    .when_some(pr_url, |d, pr_url| {
                         d.child(
                             div()
                                 .id("pr-news-open")
@@ -216,7 +223,9 @@ impl HarnessWorkspace {
                                 .tooltip(tip("Open the pull request"))
                                 .on_click(move |_, _, cx| {
                                     cx.stop_propagation();
-                                    cx.open_url(&pr_url);
+                                    if crate::workspace::factory_board::link_opens(&pr_url) {
+                                        cx.open_url(&pr_url);
+                                    }
                                 })
                                 .child("Open"),
                         )
@@ -310,5 +319,19 @@ mod tests {
         let (shown, more) = comment_lines(&PrNews::default(), 3);
         assert!(shown.is_empty());
         assert_eq!(more, 0);
+    }
+
+    #[test]
+    fn only_web_links_open_from_the_card() {
+        let news = |url: &str| PrNews {
+            pr_url: url.into(),
+            ..Default::default()
+        };
+        let url = "https://github.com/o/r/pull/7";
+        assert_eq!(openable_pr_link(&news(url)).as_deref(), Some(url));
+        assert!(openable_pr_link(&news("HTTP://example.com/pull/1")).is_some());
+        for url in ["file:///tmp/x", "ssh://host/x", "x-app://open", "mailto:a@b.c", "https://", "/pull/7", ""] {
+            assert_eq!(openable_pr_link(&news(url)), None, "{url} should not open");
+        }
     }
 }

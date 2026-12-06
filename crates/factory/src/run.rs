@@ -44,6 +44,9 @@ pub const HOLD_NO_PROOF: &str = "No proof of the UI change";
 pub const HOLD_COULD_NOT_RUN: &str = "The app could not run for verification";
 pub const HOLD_NOT_ATTACHED: &str = "Proof could not be attached";
 pub const HOLD_CHANGED: &str = "Changed after verification";
+/// The branch changes the repository's CI workflows (`.github/workflows/`),
+/// which decide what CI checks: only the owner takes such a PR out of draft.
+pub const HOLD_WORKFLOWS: &str = "Changes CI workflows";
 
 /// Where a run is. `Split`: an idea split into `items` item runs, waiting
 /// on them. `Queued`: waiting since `since` for a free slot to start.
@@ -203,6 +206,14 @@ pub struct Run {
     /// [`Run::mark_done`]); `None` for a run that finished on its own.
     #[serde(default)]
     pub marked_done_at: Option<String>,
+    /// What the run's worktree's own git config was when its first stage
+    /// launched (its idea's, for an item; taken again when the owner
+    /// retries a run stopped because it changed), as the app fingerprints
+    /// it. The app's git refuses to
+    /// run once it differs. Set by the app; `None` until a stage launches,
+    /// and for a run from before it was kept.
+    #[serde(default)]
+    pub git_config: Option<String>,
 }
 
 /// What a run parked from its agent's screen waits on.
@@ -446,6 +457,7 @@ impl Run {
             skill_review: None,
             linear_posted: Vec::new(),
             marked_done_at: None,
+            git_config: None,
         };
         let step = run.begin(bp, &bp.start.clone(), now);
         (run, step)
@@ -1352,6 +1364,9 @@ impl Run {
                 skill_review: None,
                 linear_posted: Vec::new(),
             marked_done_at: None,
+                // The worktree is the idea's: so is what its git config
+                // must stay.
+                git_config: self.git_config.clone(),
             })
             .collect::<Vec<_>>();
         self.paused = false;
@@ -3929,6 +3944,20 @@ mod tests {
     }
 
     #[test]
+    fn items_keep_their_idea_s_git_config_record() {
+        let (bp, mut idea) = planned(2);
+        idea.git_config = Some("sha256:abc".into());
+        assert_eq!(idea.approve(&bp, T), Step::Split);
+        let items = idea.split(&bp, T, &ids).unwrap();
+        // The worktree is shared: an item compares with what the idea saw
+        // at its first launch, not with what it finds at its own.
+        assert!(items.iter().all(|i| i.git_config.as_deref() == Some("sha256:abc")));
+        let (bp, mut idea) = planned(2);
+        idea.approve(&bp, T);
+        assert!(idea.split(&bp, T, &ids).unwrap().iter().all(|i| i.git_config.is_none()));
+    }
+
+    #[test]
     fn items_start_with_no_approvals() {
         let marks = BTreeMap::from([("build".to_string(), true), ("plan".to_string(), false)]);
         let (bp, mut idea) = planned_with("r1", 2, marks);
@@ -5260,6 +5289,7 @@ mod tests {
         assert_eq!(HOLD_COULD_NOT_RUN, "The app could not run for verification");
         assert_eq!(HOLD_NOT_ATTACHED, "Proof could not be attached");
         assert_eq!(HOLD_CHANGED, "Changed after verification");
+        assert_eq!(HOLD_WORKFLOWS, "Changes CI workflows");
     }
 
     #[test]

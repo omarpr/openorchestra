@@ -727,6 +727,19 @@ impl HarnessWorkspace {
 /// What the dialog says when `gh pr merge` failed without a word.
 const MERGE_FAILED: &str = "The merge failed";
 
+/// What the dialog says when the PR's head moved after it opened: the
+/// merge was pinned to the head read then, so nothing was merged.
+pub(crate) const PR_CHANGED: &str = "This PR changed since you opened this. Reopen it to check again.";
+
+/// A failed merge as the dialog shows it: gh's own words, or for a PR that
+/// changed since the dialog opened, [`PR_CHANGED`].
+fn merge_error_text(e: &forge::ForgeError) -> String {
+    match e {
+        forge::ForgeError::HeadMoved => PR_CHANGED.to_string(),
+        other => other.to_string(),
+    }
+}
+
 /// The PR a merge was started for, handed to its answer.
 struct MergedPr<'a> {
     task_id: &'a str,
@@ -781,26 +794,37 @@ impl HarnessWorkspace {
             draft,
             conflicting,
             methods: None,
+            head: None,
             chosen: None,
             error: None,
             done: None,
         });
         cx.notify();
         let pr_url = url.clone();
-        let methods = cx.background_spawn(async move {
+        // The methods and the PR's head, read together: no merge is offered
+        // until both are known, and the merge is pinned to that head.
+        let read = cx.background_spawn(async move {
             let repo = forge::repo_of_pr_url(&pr_url)
                 .ok_or_else(|| format!("Not a GitHub pull request: {pr_url}"))?;
-            forge::GhCli::new()
-                .merge_methods(&repo_dir, &repo)
-                .map_err(|e| e.to_string())
+            let gh = forge::GhCli::new();
+            let methods = gh.merge_methods(&repo_dir, &repo).map_err(|e| e.to_string())?;
+            let head = gh
+                .pr_head(&repo_dir, &pr_url)
+                .map_err(|e| e.to_string())?
+                .ok_or_else(|| format!("The pull request was not found: {pr_url}"))?;
+            Ok::<_, String>((methods, head))
         });
         cx.spawn(async move |view, cx| {
-            let methods = methods.await;
+            let read = read.await;
             let _ = view.update(cx, |ws, cx| {
                 // The dialog may have closed, or another opened, meanwhile.
                 let Some(dialog) = ws.merge_dialog.as_mut().filter(|d| d.url == url) else {
                     return;
                 };
+                let methods = read.map(|(methods, head)| {
+                    dialog.head = Some(head);
+                    methods
+                });
                 dialog.chosen = methods
                     .as_ref()
                     .ok()
@@ -843,7 +867,7 @@ impl HarnessWorkspace {
         {
             return;
         }
-        let Some(method) = dialog.chosen else {
+        let (Some(method), Some(head)) = (dialog.chosen, dialog.head.clone()) else {
             return;
         };
         dialog.error = None;
@@ -855,8 +879,8 @@ impl HarnessWorkspace {
         let (dir, pr_url) = (repo_dir.clone(), url.clone());
         let merged = cx.background_spawn(async move {
             forge::GhCli::new()
-                .merge_and_confirm(&dir, &pr_url, method)
-                .map_err(|e| e.to_string())
+                .merge_and_confirm(&dir, &pr_url, method, &head)
+                .map_err(|e| merge_error_text(&e))
         });
         cx.spawn(async move |view, cx| {
             let result = merged.await;
@@ -960,6 +984,17 @@ const NOT_RUNNING: &str = "The agent is not running: nothing was sent";
 mod tests {
     use super::*;
     use forge::{CheckDetail, CheckStatus, PrWatch, ReviewComment};
+
+    #[test]
+    fn a_merge_refused_for_a_moved_head_says_to_reopen() {
+        assert_eq!(
+            merge_error_text(&forge::ForgeError::HeadMoved),
+            "This PR changed since you opened this. Reopen it to check again."
+        );
+        // Any other failure is gh's own words, as before.
+        let other = forge::ForgeError::CommandFailed { message: "X Pull request is not mergeable".into() };
+        assert_eq!(merge_error_text(&other), "X Pull request is not mergeable");
+    }
 
     fn member(id: &str) -> worktrees::TaskMember {
         worktrees::TaskMember {

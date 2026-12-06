@@ -11,7 +11,7 @@ use ::factory::{
 };
 use super::factory_ci::{
     CI_LOGS_TIMEOUT, CI_POLL, CI_READ_TIMEOUT, CiDecision, NO_CI_STACKED_NOTE, ci_failures_text,
-    PR_MERGED_NOTE, ci_logs_timed_out, ci_outputs, ci_read, has_workflow_files, merged_outputs,
+    PR_MERGED_NOTE, base_workflows, touches_workflows, ci_logs_timed_out, ci_outputs, ci_read, merged_outputs,
     no_ci_stacked_outputs, pr_merged, pr_stacked, stacked_decision,
 };
 use super::factory_board::{
@@ -1719,9 +1719,10 @@ pub(crate) fn stage_flags(
             model.map(|m| pair("--model", m.to_string())),
             effort.map(|e| pair("--effort", e.to_string())),
         ),
+        // TOML strings, so a value stays one string whatever it holds.
         AgentKind::Codex => (
-            model.map(|m| pair("-c", format!("model=\"{m}\""))),
-            effort.map(|e| pair("-c", format!("model_reasoning_effort=\"{e}\""))),
+            model.map(|m| pair("-c", format!("model={}", agent_runtime::toml_basic_string(m)))),
+            effort.map(|e| pair("-c", format!("model_reasoning_effort={}", agent_runtime::toml_basic_string(e)))),
         ),
         AgentKind::Pi => (
             model.map(|m| pair("--model", m.to_string())),
@@ -5445,28 +5446,75 @@ fn linked(link: &std::sync::Arc<GitLink>, hardened: bool) -> Linked<DeadlineRunn
     Linked::new(DeadlineRunner::network_only().hardened(hardened), link.clone())
 }
 
-/// Off the UI thread: take PR `url` out of draft with gh in `cwd`, whose
-/// git link must be the one `repo_root` expects ([`linked`]'s runner). The
-/// error is the note to show.
-fn mark_pr_ready(repo_root: Option<&Path>, cwd: &Path, url: &str) -> Result<(), String> {
-    let link = expect_link(repo_root, cwd)?;
+/// How a mark-ready job runs: in a worktree whose git link must be the one
+/// `repo_root` expects, and whose own git config the run's record
+/// (`git_config`) ([`expect_link`]); `hardened` for an `unattended` run's
+/// ([`linked`]); and for the run's own mark-ready, only while the PR's head
+/// on GitHub is still `green`, the commit CI passed on ([`ready_at_head`]).
+struct ReadyJob {
+    repo_root: Option<PathBuf>,
+    git_config: Option<String>,
+    hardened: bool,
+    green: Option<String>,
+}
+
+/// Off the UI thread: take PR `url` out of draft with gh in `cwd`, as `job`
+/// says. The error is the note to show.
+fn mark_pr_ready(job: ReadyJob, cwd: &Path, url: &str) -> Result<(), String> {
+    let link = expect_link(job.repo_root.as_deref(), cwd, job.git_config)?;
     link.guard(|| {
-        let runner = linked(&link, false);
+        let runner = linked(&link, job.hardened);
         let net = runner.inner().clone();
         let _ = net.timed_out();
         let forge = GhCli::with_runner(runner);
         if let Some(note) = net.timed_out_note("checking the GitHub CLI") {
             return Err(note);
         }
-        forge
-            .mark_ready(cwd, url)
-            .map_err(|e| net.timed_out_note("marking the PR ready").unwrap_or_else(|| forge_error_text(&e)))
+        ready_at_head(&forge, cwd, url, job.green.as_deref())
+            .map_err(|e| net.timed_out_note("marking the PR ready").unwrap_or(e))
     })
 }
 
-/// [`GitLink::expect`] for a job's background thread, shared by its runners.
-fn expect_link(repo_root: Option<&Path>, cwd: &Path) -> Result<std::sync::Arc<GitLink>, String> {
-    GitLink::expect(repo_root, cwd).map(std::sync::Arc::new)
+/// Whether the owner's Retry of `run` takes its worktree's own git config
+/// as it is now: only for a run stopped because it changed
+/// ([`super::factory_link::CONFIG_CHANGED_NOTE`]), which the owner was told
+/// to check first. Its next launch then records it again. Any other Retry
+/// keeps the record, so a change is still refused.
+fn retry_takes_git_config(run: &Run) -> bool {
+    matches!(&run.state, RunState::Failed { reason, .. }
+        if reason.contains(super::factory_link::CONFIG_CHANGED_NOTE))
+}
+
+/// Why a run's own mark-ready left its PR a draft: the PR's head on GitHub
+/// is not the commit CI passed on.
+pub(crate) const READY_HEAD_MOVED: &str =
+    "the PR's head is not the commit CI passed on, so it stays a draft";
+
+/// Take PR `url` out of draft with `forge`, in `cwd`. With `green` (a run's
+/// own mark-ready), first read the PR's head from GitHub, never from the
+/// worktree: only when it is still `green` is the PR marked ready; a head
+/// that moved, no PR or a failed read marks nothing. The error is the note.
+fn ready_at_head<F: Forge>(forge: &F, cwd: &Path, url: &str, green: Option<&str>) -> Result<(), String> {
+    if let Some(green) = green {
+        match forge.pr_head_checks(cwd, url) {
+            Ok(Some(seen)) if seen.head == green => {}
+            Ok(Some(_)) => return Err(READY_HEAD_MOVED.to_string()),
+            Ok(None) => return Err(format!("the PR was not found: {url}")),
+            Err(e) => return Err(format!("could not read the PR's head ({})", forge_error_text(&e))),
+        }
+    }
+    forge.mark_ready(cwd, url).map_err(|e| forge_error_text(&e))
+}
+
+/// [`GitLink::expect`] for a job's background thread, shared by its runners,
+/// checking the worktree's own git config against the run's record
+/// `git_config` too ([`GitLink::with_config`]).
+fn expect_link(
+    repo_root: Option<&Path>,
+    cwd: &Path,
+    git_config: Option<String>,
+) -> Result<std::sync::Arc<GitLink>, String> {
+    GitLink::expect(repo_root, cwd).map(|link| std::sync::Arc::new(link.with_config(git_config)))
 }
 
 /// Runs the handoff's git and gh with git's terminal prompts off, so a push
@@ -5628,6 +5676,8 @@ const LEFT_REVIEW_FAILED: &str = "left the PR as a draft: the review did not pas
 const LEFT_NEW_COMMITS: &str = "left the PR as a draft: new commits since CI passed";
 /// The same, when the branch's commit could not be read.
 const LEFT_UNREAD_HEAD: &str = "left the PR as a draft: could not read the branch's commit";
+/// The same, when the files the PR changes could not be read from GitHub.
+const LEFT_UNREAD_FILES: &str = "left the PR as a draft: could not read the files it changes";
 /// The same, when the latest verify found the UI change broken (an agent
 /// routed past the fix loop): a broken app is not a hold.
 const LEFT_BROKEN: &str = "left the PR as a draft: verify found the change broken";
@@ -5742,7 +5792,9 @@ fn review_passed(run: &Run) -> bool {
 /// What `run`'s `deliver` stage does: nothing to open, mark the open PR
 /// ready (only after a passed review, if there was one, and a green watch
 /// on `head`, the worktree's commit now: `None` when it could not be
-/// read; then the hold rule, [`hold_plan`], with `change`, the branch's
+/// read; then held when the PR changes CI `workflows`
+/// ([`::factory::HOLD_WORKFLOWS`]; `None`, not read, leaves it a draft);
+/// then the hold rule, [`hold_plan`], with `change`, the branch's
 /// change id now: [`change_id`]), verify again, hold the run, leave it a
 /// draft, or open a draft. A stacked item CI could not run on is left a
 /// draft, or held when the hold rule (without re-verifying) says so.
@@ -5751,6 +5803,7 @@ pub(crate) fn deliver_plan(
     bp: &Blueprint,
     head: Option<&str>,
     change: Option<&str>,
+    workflows: Option<bool>,
 ) -> DeliverPlan {
     if pr_request(run, "").is_none() {
         return DeliverPlan::NoPr;
@@ -5778,7 +5831,19 @@ pub(crate) fn deliver_plan(
         (None, _) => LEFT_A_DRAFT,
         (Some(_), None) => LEFT_UNREAD_HEAD,
         (Some(Some(green)), Some(head)) if green == head => {
-            return hold_plan(run, bp, &url, change, true).unwrap_or(DeliverPlan::MarkReady(url));
+            return match workflows {
+                Some(false) => hold_plan(run, bp, &url, change, true).unwrap_or(DeliverPlan::MarkReady(url)),
+                // The branch changes what CI checks: only the owner takes it
+                // out of draft.
+                Some(true) => DeliverPlan::Hold {
+                    url,
+                    reason: ::factory::HOLD_WORKFLOWS,
+                },
+                None => DeliverPlan::LeaveDraft {
+                    url,
+                    note: LEFT_UNREAD_FILES,
+                },
+            };
         }
         (Some(_), Some(_)) => LEFT_NEW_COMMITS,
     };
@@ -6699,7 +6764,11 @@ impl HarnessWorkspace {
         let before = live.run.attempts.len();
         // A plan that could not be split is told why.
         let note = split_retry_note(&live.run, &live.blueprint);
+        let takes_config = retry_takes_git_config(&live.run);
         let step = live.run.retry(&live.blueprint, note.as_deref(), &now);
+        if step != Step::Park && takes_config {
+            live.run.git_config = None;
+        }
         self.save_factory_run(run_id, cx);
         self.close_replaced_tab(run_id, before, window, cx);
         self.apply_factory_step(run_id, step, window, cx);
@@ -6755,6 +6824,12 @@ impl HarnessWorkspace {
         let Some(target) = items.iter().find(|r| r.item == Some(k)).map(|r| r.id.clone()) else {
             return;
         };
+        // As [`Self::factory_retry`] does, judged on the item as it stopped.
+        if self.factory.runs.get(&target).is_some_and(|l| retry_takes_git_config(&l.run))
+            && let Some(item) = items.iter_mut().find(|r| r.id == target)
+        {
+            item.git_config = None;
+        }
         let before = self
             .factory
             .runs
@@ -7028,6 +7103,7 @@ impl HarnessWorkspace {
         cx: &mut Context<Self>,
     ) {
         let repo_root = self.factory_repo_root(run_id);
+        let git_config = self.factory_git_config(run_id);
         let hardened = self.factory_hardened(run_id);
         let store = skill_store(&self.data_dir);
         let Some(live) = self.factory.runs.get(run_id) else {
@@ -7055,7 +7131,7 @@ impl HarnessWorkspace {
         cx.spawn_in(window, async move |view, cx| {
             let done = cx
                 .background_spawn(async move {
-                    let link = expect_link(repo_root.as_deref(), &cwd)?;
+                    let link = expect_link(repo_root.as_deref(), &cwd, git_config)?;
                     link.check()?;
                     let runner = linked(&link, hardened);
                     Ok::<_, String>(after_verify(&runner, &cwd, base.as_deref(), save.as_ref(), works, &gotchas))
@@ -7253,12 +7329,13 @@ impl HarnessWorkspace {
         let read_cut = old_cut.clone();
         self.factory.worktree_jobs.begin(&task_id);
         let repo_root = self.factory_repo_root(run_id);
+        let git_config = self.factory_git_config(run_id);
         let hardened = self.factory_hardened(run_id);
         let run_id = run_id.to_string();
         cx.spawn_in(window, async move |view, cx| {
             let prepared = cx
                 .background_spawn(async move {
-                    let link = expect_link(repo_root.as_deref(), &cwd)?;
+                    let link = expect_link(repo_root.as_deref(), &cwd, git_config)?;
                     link.guard(|| {
                         let git = GitWorktrees::new(linked(&link, hardened));
                         // A conflict stage starts mid-rebase, as the
@@ -7357,12 +7434,13 @@ impl HarnessWorkspace {
         let cwd = live.cwd.clone();
         let attempts = live.run.attempts.len();
         let repo_root = self.factory_repo_root(run_id);
+        let git_config = self.factory_git_config(run_id);
         let hardened = self.factory_hardened(run_id);
         let run_id = run_id.to_string();
         cx.spawn_in(window, async move |view, cx| {
             let default_ref = cx
                 .background_spawn(async move {
-                    let link = expect_link(repo_root.as_deref(), &cwd)?;
+                    let link = expect_link(repo_root.as_deref(), &cwd, git_config)?;
                     link.guard(|| {
                         let git = GitWorktrees::new(linked(&link, hardened));
                         Ok(default_base(&git, &cwd)
@@ -7594,6 +7672,7 @@ impl HarnessWorkspace {
         let link = super::state::StageLink {
             repo_root,
             worktree: cwd.clone(),
+            git_config: self.factory_git_config(run_id),
         };
         let dir = ::factory::stage_dir(&cwd, run_id, stage, attempt);
         let prompt = {
@@ -8168,9 +8247,8 @@ impl HarnessWorkspace {
         let attempt = live.run.attempts.len().saturating_sub(1);
         let event = match &live.run.state {
             RunState::AwaitingApproval { stage } => Some(::linear::Event::Approval { attempt, stage: stage.clone() }),
-            RunState::NeedsYou { question, .. } if live.run.is_asking() => {
-                Some(::linear::Event::Question { attempt, text: question.clone() })
-            }
+            // Only that there is one: the question's text stays in the app.
+            RunState::NeedsYou { .. } if live.run.is_asking() => Some(::linear::Event::Question { attempt }),
             _ => None,
         };
         let note = match &live.run.state {
@@ -8275,13 +8353,14 @@ impl HarnessWorkspace {
         let cwd = live.cwd.clone();
         let task_id = live.run.task_id.clone();
         let repo_root = self.factory_repo_root(run_id);
+        let git_config = self.factory_git_config(run_id);
         let hardened = self.factory_hardened(run_id);
         self.factory.worktree_jobs.begin(&task_id);
         cx.spawn(async move |view, cx| {
             let dir = cwd.clone();
             let aborted = cx
                 .background_spawn(async move {
-                    let link = expect_link(repo_root.as_deref(), &dir)?;
+                    let link = expect_link(repo_root.as_deref(), &dir, git_config)?;
                     link.guard(|| abort_left_rebase(&GitWorktrees::new(linked(&link, hardened)), &dir))
                 })
                 .await;
@@ -8369,6 +8448,34 @@ impl HarnessWorkspace {
             .runs
             .get(run_id)
             .is_some_and(|l| l.blueprint.permissions == ::factory::Permissions::Unattended)
+    }
+
+    /// `run_id`'s record of its worktree's own git config, which its jobs'
+    /// git is checked against ([`expect_link`]).
+    fn factory_git_config(&self, run_id: &str) -> Option<String> {
+        self.factory.runs.get(run_id).and_then(|l| l.run.git_config.clone())
+    }
+
+    /// A stage tab `tab_id` of pane set `key` launched and found its
+    /// worktree's own git config `state` before its agent started: the run
+    /// whose current attempt it is keeps it, unless it already has a record
+    /// (a launch compares with that one instead).
+    pub(crate) fn factory_stage_git_config(&mut self, key: &str, tab_id: u64, state: &str, cx: &mut Context<Self>) {
+        let Some(run_id) = self
+            .factory
+            .runs
+            .values()
+            .find(|l| l.member_key == key && l.run.current().and_then(|a| a.tab_id) == Some(tab_id))
+            .map(|l| l.run.id.clone())
+        else {
+            return;
+        };
+        if let Some(live) = self.factory.runs.get_mut(&run_id)
+            && live.run.git_config.is_none()
+        {
+            live.run.git_config = Some(state.to_string());
+            self.save_factory_run(&run_id, cx);
+        }
     }
 
     fn factory_repo_root(&self, run_id: &str) -> Option<PathBuf> {
@@ -8488,19 +8595,31 @@ impl HarnessWorkspace {
         let verifies = bp.verify_stage().is_some()
             && bp.stages.values().any(|s| s.does == Some(ForemanJob::OpenPr));
         let base = live.run.base.clone();
+        // The open PR's files are read only where it could be marked ready.
+        let pr = open_pr_url(&live.run, &live.blueprint);
         let repo_root = self.factory_repo_root(run_id);
+        let git_config = self.factory_git_config(run_id);
         let hardened = self.factory_hardened(run_id);
         let run_id = run_id.to_string();
         cx.spawn_in(window, async move |view, cx| {
             // Outer: the worktree's git link; inner: the reads themselves.
             let read = cx
                 .background_spawn(async move {
-                    let link = expect_link(repo_root.as_deref(), &cwd)?;
+                    let link = expect_link(repo_root.as_deref(), &cwd, git_config)?;
                     link.check()?;
                     let runner = linked(&link, hardened);
                     let head = head_commit(&runner, &cwd);
                     let change = verifies.then(|| branch_change(&runner, &cwd, base.as_deref()));
-                    Ok::<_, String>((head, change))
+                    // What the PR changes, as GitHub has it: `None` when it
+                    // could not be read.
+                    let workflows = pr.and_then(|url| {
+                        link.guard(|| Ok(GhCli::with_runner(runner.clone()).pr_changed_files(&cwd, &url)))
+                            .ok()?
+                            .inspect_err(|e| log::warn!("factory deliver: {e}"))
+                            .ok()
+                            .map(|files| touches_workflows(&files))
+                    });
+                    Ok::<_, String>((head, change, workflows))
                 })
                 .await;
             view.update_in(cx, |ws, window, cx| {
@@ -8511,7 +8630,7 @@ impl HarnessWorkspace {
                     .get(&run_id)
                     .is_some_and(|l| deliver_goes_on(&l.run, attempts))
                 {
-                    let (head, change) = match read {
+                    let (head, change, workflows) = match read {
                         Ok(read) => read,
                         Err(note) => return ws.fail_factory_run(&run_id, &note, window, cx),
                     };
@@ -8520,7 +8639,7 @@ impl HarnessWorkspace {
                         .ok();
                     let change = change
                         .and_then(|c| c.inspect_err(|e| log::warn!("factory deliver: {e}")).ok());
-                    ws.factory_deliver(&run_id, head.as_deref(), change.as_deref(), window, cx);
+                    ws.factory_deliver(&run_id, head.as_deref(), change.as_deref(), workflows, window, cx);
                 }
             })
             .ok();
@@ -8529,12 +8648,15 @@ impl HarnessWorkspace {
     }
 
     /// [`Self::run_factory_deliver`] once the worktree's commit `head` and,
-    /// for a workflow with a verify stage, the branch's `change` are read.
+    /// for a workflow with a verify stage, the branch's `change` are read,
+    /// and for an open PR whether it changes CI `workflows` (`None`: not
+    /// read).
     fn factory_deliver(
         &mut self,
         run_id: &str,
         head: Option<&str>,
         change: Option<&str>,
+        workflows: Option<bool>,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
@@ -8542,7 +8664,7 @@ impl HarnessWorkspace {
         let Some(live) = self.factory.runs.get(run_id) else {
             return;
         };
-        let plan = deliver_plan(&live.run, &live.blueprint, head, change);
+        let plan = deliver_plan(&live.run, &live.blueprint, head, change, workflows);
         let no_pr = no_pr_note(&live.run, &task);
         let cwd = live.cwd.clone();
         match plan {
@@ -8580,13 +8702,21 @@ impl HarnessWorkspace {
             }
             DeliverPlan::MarkReady(url) => {
                 let attempts = live.run.attempts.len();
+                // Only the commit CI passed on is marked ready (`deliver_plan`
+                // gives this plan only with one).
+                let green = last_green_commit(&live.run, &live.blueprint).flatten().unwrap_or_default();
                 let repo_root = self.factory_repo_root(run_id);
+                let job = ReadyJob {
+                    repo_root: repo_root.clone(),
+                    git_config: self.factory_git_config(run_id),
+                    hardened: self.factory_hardened(run_id),
+                    green: Some(green),
+                };
                 let run_id = run_id.to_string();
-                let link_root = repo_root.clone();
                 cx.spawn_in(window, async move |view, cx| {
                     let ready_url = url.clone();
                     let result = cx
-                        .background_spawn(async move { mark_pr_ready(link_root.as_deref(), &cwd, &ready_url) })
+                        .background_spawn(async move { mark_pr_ready(job, &cwd, &ready_url) })
                         .await;
                     view.update_in(cx, |ws, window, cx| {
                         if result.is_ok()
@@ -8667,7 +8797,13 @@ impl HarnessWorkspace {
         };
         let cwd = live.cwd.clone();
         let repo_root = self.factory_repo_root(run_id);
-        let link_root = repo_root.clone();
+        // The owner's own call on a held PR: no head to wait for.
+        let job = ReadyJob {
+            repo_root: repo_root.clone(),
+            git_config: self.factory_git_config(run_id),
+            hardened: self.factory_hardened(run_id),
+            green: None,
+        };
         let run_id = run_id.to_string();
         // Until gh returns, Mark ready, Dismiss and Retry wait (and show so).
         self.factory.marking_ready.insert(run_id.clone());
@@ -8675,7 +8811,7 @@ impl HarnessWorkspace {
         cx.spawn_in(window, async move |view, cx| {
             let ready_url = url.clone();
             let result = cx
-                .background_spawn(async move { mark_pr_ready(link_root.as_deref(), &cwd, &ready_url) })
+                .background_spawn(async move { mark_pr_ready(job, &cwd, &ready_url) })
                 .await;
             view.update_in(cx, |ws, _, cx| {
                 ws.factory.marking_ready.remove(&run_id);
@@ -8846,13 +8982,14 @@ impl HarnessWorkspace {
         // ([`queued_waits_on_jobs`]), even should the run end meanwhile.
         self.factory.worktree_jobs.begin(&task_id);
         let repo_root = self.factory_repo_root(run_id);
+        let git_config = self.factory_git_config(run_id);
         let hardened = self.factory_hardened(run_id);
         let run_id = run_id.to_string();
         let link_root = repo_root.clone();
         cx.spawn_in(window, async move |view, cx| {
             let result = cx
                 .background_spawn(async move {
-                    let link = expect_link(link_root.as_deref(), &cwd)?;
+                    let link = expect_link(link_root.as_deref(), &cwd, git_config)?;
                     link.guard(|| {
                         let runner = linked(&link, hardened);
                         push_and_open(&runner, runner.inner(), &cwd, &plan.req, plan.proof.as_ref())
@@ -8961,12 +9098,13 @@ impl HarnessWorkspace {
         let read_cut = old_cut.clone();
         self.factory.worktree_jobs.begin(&task_id);
         let repo_root = self.factory_repo_root(run_id);
+        let git_config = self.factory_git_config(run_id);
         let hardened = self.factory_hardened(run_id);
         let run_id = run_id.to_string();
         cx.spawn_in(window, async move |view, cx| {
             let result = cx
                 .background_spawn(async move {
-                    let link = expect_link(repo_root.as_deref(), &cwd)?;
+                    let link = expect_link(repo_root.as_deref(), &cwd, git_config)?;
                     link.guard(|| {
                         let git = GitWorktrees::new(linked(&link, hardened));
                         let (remote, default_ref) = default_base(&git, &cwd)
@@ -9110,7 +9248,7 @@ impl HarnessWorkspace {
             // it can touch the worktree after.
             let done = cx
                 .background_spawn(async move {
-                    let link = expect_link(repo_root.as_deref(), &dir)?;
+                    let link = expect_link(repo_root.as_deref(), &dir, None)?;
                     link.guard(|| {
                         let git = GitWorktrees::new(linked(&link, false));
                         let net = DeadlineRunner::new().hardened(false).linked(link.clone());
@@ -9211,6 +9349,7 @@ impl HarnessWorkspace {
             }
         };
         let repo_root = self.factory_repo_root(run_id);
+        let git_config = self.factory_git_config(run_id);
         let hardened = self.factory_hardened(run_id);
         let run_id = run_id.to_string();
         cx.spawn_in(window, async move |view, cx| {
@@ -9221,7 +9360,7 @@ impl HarnessWorkspace {
             // The link found here guards every read of the watch.
             let start = cx
                 .background_spawn(async move {
-                    let link = match expect_link(repo_root.as_deref(), &push_cwd) {
+                    let link = match expect_link(repo_root.as_deref(), &push_cwd, git_config) {
                         Ok(link) => link,
                         Err(note) => return WatchStart::Failed(note),
                     };
@@ -9231,17 +9370,26 @@ impl HarnessWorkspace {
                     let read = link.guard(|| {
                         Ok(GhCli::with_runner(runner.clone()).pr_head_checks(&push_cwd, &read_url))
                     });
-                    if read.is_ok_and(|read| pr_merged(&read)) {
+                    if read.as_ref().is_ok_and(pr_merged) {
                         return WatchStart::Merged;
                     }
                     let commit = match link.guard(|| push_for_watch(&runner, runner.inner(), &push_cwd, &branch)) {
                         Ok(commit) => commit,
                         Err(note) => return WatchStart::Failed(note),
                     };
+                    // Whether the repo has CI: from the PR's base branch on
+                    // GitHub, never from the worktree the agent works in.
+                    let read = read.unwrap_or_else(|note| Err(forge::ForgeError::CommandFailed { message: note }));
+                    let has_workflows = base_workflows(&read, |base| {
+                        link.guard(|| {
+                            Ok(GhCli::with_runner(runner.clone()).base_has_workflows(&push_cwd, &read_url, base))
+                        })
+                        .unwrap_or_else(|note| Err(forge::ForgeError::CommandFailed { message: note }))
+                    });
                     let default = GitWorktrees::new(runner).default_branch(&push_cwd).ok();
                     WatchStart::Pushed {
                         commit,
-                        has_workflows: has_workflow_files(&push_cwd),
+                        has_workflows,
                         default,
                         link,
                     }
@@ -13745,6 +13893,98 @@ mod tests {
         assert_eq!(factory_request("Fix the header", &[]), "Fix the header");
     }
 
+    /// A forge whose PR head reads answer `head`, recording each mark-ready.
+    struct ReadyForge {
+        head: Result<Option<String>, forge::ForgeError>,
+        marked: std::sync::atomic::AtomicUsize,
+    }
+
+    impl Forge for ReadyForge {
+        fn available(&self) -> bool {
+            true
+        }
+        fn pr_for_branch(&self, _: &Path, _: &str) -> Result<Option<forge::PrInfo>, forge::ForgeError> {
+            panic!("no branch lookups")
+        }
+        fn checks_for_branch(&self, _: &Path, _: &str) -> Result<Vec<forge::CheckRun>, forge::ForgeError> {
+            panic!("no branch checks")
+        }
+        fn create_pr(&self, _: &Path, _: &forge::CreatePrRequest) -> Result<forge::PrInfo, forge::ForgeError> {
+            panic!("no PR is opened")
+        }
+        fn pr_head_checks(&self, _: &Path, _: &str) -> Result<Option<forge::HeadChecks>, forge::ForgeError> {
+            self.head.clone().map(|head| {
+                head.map(|head| forge::HeadChecks {
+                    head,
+                    base: "main".into(),
+                    state: forge::PrState::Draft,
+                    mergeable: None,
+                    checks: Vec::new(),
+                })
+            })
+        }
+        fn mark_ready(&self, _: &Path, _: &str) -> Result<(), forge::ForgeError> {
+            self.marked.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            Ok(())
+        }
+    }
+
+    #[test]
+    fn a_run_marks_its_pr_ready_only_while_github_s_head_is_the_green_commit() {
+        let forge = |head| ReadyForge { head, marked: Default::default() };
+        let marked = |f: &ReadyForge| f.marked.load(std::sync::atomic::Ordering::SeqCst);
+        let cwd = Path::new("/w");
+        let same = forge(Ok(Some("c1".into())));
+        assert_eq!(ready_at_head(&same, cwd, PR_URL, Some("c1")), Ok(()));
+        assert_eq!(marked(&same), 1);
+        for head in [
+            Ok(Some("c2".to_string())),
+            Ok(None),
+            Err(forge::ForgeError::CommandFailed { message: "HTTP 502".into() }),
+        ] {
+            let f = forge(head.clone());
+            assert!(ready_at_head(&f, cwd, PR_URL, Some("c1")).is_err(), "{head:?}");
+            assert_eq!(marked(&f), 0, "{head:?}: nothing marked ready");
+        }
+        let moved = forge(Ok(Some("c2".into())));
+        assert_eq!(ready_at_head(&moved, cwd, PR_URL, Some("c1")), Err(READY_HEAD_MOVED.to_string()));
+        // The owner's own Mark ready on a held run waits for no head.
+        let held = forge(Err(forge::ForgeError::Unavailable));
+        assert_eq!(ready_at_head(&held, cwd, PR_URL, None), Ok(()));
+        assert_eq!(marked(&held), 1);
+    }
+
+    #[test]
+    fn only_a_retry_of_a_run_stopped_for_a_changed_git_config_takes_the_new_one() {
+        let bp = Blueprint::builtin();
+        let (mut run, _) = Run::start("r1", "t1", "x", &bp, Default::default(), "2026-12-05T00:00:00Z");
+        let failed = |reason: &str| RunState::Failed { stage: "implement".into(), reason: reason.into() };
+        run.state = failed(super::super::factory_link::CONFIG_CHANGED_NOTE);
+        assert!(retry_takes_git_config(&run));
+        // Wrapped by a job's own words, still that.
+        run.state = failed(&format!("the push failed: {}", super::super::factory_link::CONFIG_CHANGED_NOTE));
+        assert!(retry_takes_git_config(&run));
+        for state in [
+            failed("the agent exited"),
+            RunState::Completed,
+            RunState::Running { stage: "implement".into() },
+            RunState::NeedsYou { stage: "implement".into(), question: "?".into() },
+        ] {
+            run.state = state.clone();
+            assert!(!retry_takes_git_config(&run), "{state:?}");
+        }
+    }
+
+    #[test]
+    fn codex_model_and_effort_go_in_as_toml_strings() {
+        // Validation keeps both to plain characters; a value that got past it
+        // still stays one quoted string.
+        assert_eq!(
+            stage_flags(&AgentKind::Codex, Some("m\"x\\"), Some("a\nb")),
+            ["-c", "model=\"m\\\"x\\\\\"", "-c", "model_reasoning_effort=\"a\\nb\""]
+        );
+    }
+
     #[test]
     fn stage_flags_per_agent() {
         let flags = |kind: &AgentKind, model, effort| stage_flags(kind, model, effort);
@@ -14500,13 +14740,13 @@ mod tests {
     fn deliver_without_an_open_pr_pushes_and_opens_a_draft() {
         // Request to PR: implement, then the handoff opens the draft.
         let run = run_at_handoff(&[IMPLEMENTED]);
-        assert_eq!(deliver_plan(&run, &Blueprint::builtin(), Some("abc"), None), DeliverPlan::OpenDraft);
+        assert_eq!(deliver_plan(&run, &Blueprint::builtin(), Some("abc"), None, Some(false)), DeliverPlan::OpenDraft);
         // An open_pr that failed left no PR behind.
         let run = run_at_handoff(&[IMPLEMENTED, ("create_pr", &[])]);
-        assert_eq!(deliver_plan(&run, &ready_pr(), Some("abc"), None), DeliverPlan::OpenDraft);
+        assert_eq!(deliver_plan(&run, &ready_pr(), Some("abc"), None, Some(false)), DeliverPlan::OpenDraft);
         // An answer-only run opens nothing.
         let run = run_at_handoff(&[("triage", &[("goal", "question"), ("answer", "Yes.")])]);
-        assert_eq!(deliver_plan(&run, &ready_pr(), Some("abc"), None), DeliverPlan::NoPr);
+        assert_eq!(deliver_plan(&run, &ready_pr(), Some("abc"), None, Some(false)), DeliverPlan::NoPr);
     }
 
     #[test]
@@ -14522,13 +14762,13 @@ mod tests {
             ("monitor_ci", &[("outcome", "green"), ("commit", "abc")]),
         ]);
         assert_eq!(
-            deliver_plan(&run, &bp, Some("abc"), None),
+            deliver_plan(&run, &bp, Some("abc"), None, Some(false)),
             DeliverPlan::MarkReady(PR_URL.into())
         );
         // No watch at all (a hand-written workflow): left a draft.
         let run = run_at_handoff(&[IMPLEMENTED, NO_UI_VERIFY, ("create_pr", &[("pr_url", PR_URL)])]);
         assert_eq!(
-            deliver_plan(&run, &bp, Some("abc"), None),
+            deliver_plan(&run, &bp, Some("abc"), None, Some(false)),
             DeliverPlan::LeaveDraft {
                 url: PR_URL.into(),
                 note: LEFT_A_DRAFT,
@@ -14552,7 +14792,7 @@ mod tests {
         };
         // An agent that routed on past a failed review: CI green, still a draft.
         assert_eq!(
-            deliver_plan(&run_with("fixes"), &bp, Some("abc"), None),
+            deliver_plan(&run_with("fixes"), &bp, Some("abc"), None, Some(false)),
             DeliverPlan::LeaveDraft {
                 url: PR_URL.into(),
                 note: "left the PR as a draft: the review did not pass",
@@ -14560,7 +14800,7 @@ mod tests {
         );
         // The latest review is the one that counts, read loosely.
         assert_eq!(
-            deliver_plan(&run_with(" Pass\n"), &bp, Some("abc"), None),
+            deliver_plan(&run_with(" Pass\n"), &bp, Some("abc"), None, Some(false)),
             DeliverPlan::MarkReady(PR_URL.into())
         );
         // Any stage that gave a verdict is a review.
@@ -14572,7 +14812,7 @@ mod tests {
             ("monitor_ci", &[("outcome", "green"), ("commit", "abc")]),
         ]);
         assert_eq!(
-            deliver_plan(&run, &bp, Some("abc"), None),
+            deliver_plan(&run, &bp, Some("abc"), None, Some(false)),
             DeliverPlan::LeaveDraft {
                 url: PR_URL.into(),
                 note: LEFT_REVIEW_FAILED,
@@ -14594,11 +14834,11 @@ mod tests {
         };
         // A commit made after the green watch: CI never ran on it.
         assert_eq!(
-            deliver_plan(&run, &ready_pr(), Some("def"), None),
+            deliver_plan(&run, &ready_pr(), Some("def"), None, Some(false)),
             left("left the PR as a draft: new commits since CI passed")
         );
         // The branch's commit could not be read: not marked ready either.
-        assert_eq!(deliver_plan(&run, &ready_pr(), None, None), left(LEFT_UNREAD_HEAD));
+        assert_eq!(deliver_plan(&run, &ready_pr(), None, None, Some(false)), left(LEFT_UNREAD_HEAD));
         // A green watch that recorded no commit proves nothing.
         let run = run_at_handoff(&[
             IMPLEMENTED,
@@ -14606,7 +14846,7 @@ mod tests {
             ("create_pr", &[("pr_url", PR_URL)]),
             ("monitor_ci", &[("outcome", "green")]),
         ]);
-        assert_eq!(deliver_plan(&run, &ready_pr(), Some("abc"), None), left(LEFT_NEW_COMMITS));
+        assert_eq!(deliver_plan(&run, &ready_pr(), Some("abc"), None, Some(false)), left(LEFT_NEW_COMMITS));
     }
 
     #[test]
@@ -14620,7 +14860,7 @@ mod tests {
             ("monitor_ci", &[("outcome", "red"), ("commit", "def")]),
         ]);
         assert_eq!(
-            deliver_plan(&run, &ready_pr(), Some("def"), None),
+            deliver_plan(&run, &ready_pr(), Some("def"), None, Some(false)),
             DeliverPlan::LeaveDraft {
                 url: PR_URL.into(),
                 note: LEFT_A_DRAFT,
@@ -14672,16 +14912,38 @@ mod tests {
     }
 
     #[test]
+    fn a_branch_that_changes_ci_workflows_is_held_not_marked_ready() {
+        let run = verified_at_handoff(UI_VERIFY, Some("c1"), "1");
+        let bp = ready_pr();
+        assert_eq!(
+            deliver_plan(&run, &bp, Some("abc"), Some("c1"), Some(true)),
+            held("Changes CI workflows")
+        );
+        // Its files could not be read: never ready on a guess.
+        assert_eq!(
+            deliver_plan(&run, &bp, Some("abc"), Some("c1"), None),
+            DeliverPlan::LeaveDraft {
+                url: PR_URL.into(),
+                note: LEFT_UNREAD_FILES,
+            }
+        );
+        assert_eq!(
+            deliver_plan(&run, &bp, Some("abc"), Some("c1"), Some(false)),
+            DeliverPlan::MarkReady(PR_URL.into())
+        );
+    }
+
+    #[test]
     fn a_verified_ui_change_with_proof_goes_ready() {
         let run = verified_at_handoff(UI_VERIFY, Some("c1"), "1");
         assert_eq!(
-            deliver_plan(&run, &ready_pr(), Some("abc"), Some("c1")),
+            deliver_plan(&run, &ready_pr(), Some("abc"), Some("c1"), Some(false)),
             DeliverPlan::MarkReady(PR_URL.into())
         );
         // A medium risk is fine too.
         let run = verified_at_handoff(&with(UI_VERIFY, "risk", Some("Medium")), Some("c1"), "1");
         assert_eq!(
-            deliver_plan(&run, &ready_pr(), Some("abc"), Some("c1")),
+            deliver_plan(&run, &ready_pr(), Some("abc"), Some("c1"), Some(false)),
             DeliverPlan::MarkReady(PR_URL.into())
         );
     }
@@ -14713,7 +14975,7 @@ mod tests {
         // The run is not verified again: its PR goes ready.
         let run = verified_at_handoff(UI_VERIFY, Some(&verified), "1");
         assert_eq!(
-            deliver_plan(&run, &ready_pr(), Some("abc"), Some(&rebased)),
+            deliver_plan(&run, &ready_pr(), Some("abc"), Some(&rebased), Some(false)),
             DeliverPlan::MarkReady(PR_URL.into())
         );
         // A commit that changes what the branch does is a new change.
@@ -14723,7 +14985,7 @@ mod tests {
         commit_file(repo, "f.txt", &text.replace("line 3", "line 3 fixed"), "a CI fix");
         let fixed = change_id(&NoPromptRunner, repo, "main").unwrap();
         assert_ne!(fixed, verified);
-        assert_eq!(deliver_plan(&run, &ready_pr(), Some("abc"), Some(&fixed)), DeliverPlan::Reverify);
+        assert_eq!(deliver_plan(&run, &ready_pr(), Some("abc"), Some(&fixed), Some(false)), DeliverPlan::Reverify);
         // A base that is not there: no id, which counts as changed.
         assert!(change_id(&NoPromptRunner, repo, "origin/nowhere").is_err());
         // An option-shaped base never reaches git.
@@ -14750,12 +15012,12 @@ mod tests {
         let bp = ready_pr();
         let mut run = verified_at_handoff(UI_VERIFY, Some("c1"), "1");
         // ci_fixes committed since verify: the change is not the one seen.
-        assert_eq!(deliver_plan(&run, &bp, Some("abc"), Some("c2")), DeliverPlan::Reverify);
+        assert_eq!(deliver_plan(&run, &bp, Some("abc"), Some("c2"), Some(false)), DeliverPlan::Reverify);
         // A change that could not be read, or never recorded, counts as
         // changed too.
-        assert_eq!(deliver_plan(&run, &bp, Some("abc"), None), DeliverPlan::Reverify);
+        assert_eq!(deliver_plan(&run, &bp, Some("abc"), None, Some(false)), DeliverPlan::Reverify);
         let unrecorded = verified_at_handoff(UI_VERIFY, None, "1");
-        assert_eq!(deliver_plan(&unrecorded, &bp, Some("abc"), Some("c1")), DeliverPlan::Reverify);
+        assert_eq!(deliver_plan(&unrecorded, &bp, Some("abc"), Some("c1"), Some(false)), DeliverPlan::Reverify);
         // The handoff ends routed to verify, and verify runs again.
         let before = run.attempts.len();
         let step = reverify_or_hold(&mut run, &bp, "9").unwrap();
@@ -14769,7 +15031,7 @@ mod tests {
         // No UI change: what landed since doesn't matter.
         let run = verified_at_handoff(&with(UI_VERIFY, "ui_change", Some("no: docs")), Some("c1"), "0");
         assert_eq!(
-            deliver_plan(&run, &bp, Some("abc"), Some("c2")),
+            deliver_plan(&run, &bp, Some("abc"), Some("c2"), Some(false)),
             DeliverPlan::MarkReady(PR_URL.into())
         );
     }
@@ -14784,7 +15046,7 @@ mod tests {
             again.attempt = n;
             run.attempts.insert(2, again);
         }
-        assert_eq!(deliver_plan(&run, &bp, Some("abc"), Some("c2")), DeliverPlan::Reverify);
+        assert_eq!(deliver_plan(&run, &bp, Some("abc"), Some("c2"), Some(false)), DeliverPlan::Reverify);
         let before = run.attempts.len();
         assert_eq!(reverify_or_hold(&mut run, &bp, "9"), Err(::factory::HOLD_CHANGED));
         assert_eq!(run.attempts.len(), before, "nothing changed");
@@ -14817,16 +15079,16 @@ mod tests {
     fn high_risk_holds() {
         let bp = ready_pr();
         let run = verified_at_handoff(&with(UI_VERIFY, "risk", Some("high")), Some("c1"), "1");
-        assert_eq!(deliver_plan(&run, &bp, Some("abc"), Some("c1")), held("Merge risk high"));
+        assert_eq!(deliver_plan(&run, &bp, Some("abc"), Some("c1"), Some(false)), held("Merge risk high"));
         // An unknown or missing risk counts as high (R5).
         for risk in [Some("unsure"), None] {
             let run = verified_at_handoff(&with(UI_VERIFY, "risk", risk), Some("c1"), "1");
-            assert_eq!(deliver_plan(&run, &bp, Some("abc"), Some("c1")), held("Merge risk high"));
+            assert_eq!(deliver_plan(&run, &bp, Some("abc"), Some("c1"), Some(false)), held("Merge risk high"));
         }
         // With no UI change as well.
         let no_ui = with(&with(UI_VERIFY, "risk", Some("high")), "ui_change", Some("no: config"));
         let run = verified_at_handoff(&no_ui, None, "0");
-        assert_eq!(deliver_plan(&run, &bp, Some("abc"), None), held("Merge risk high"));
+        assert_eq!(deliver_plan(&run, &bp, Some("abc"), None, Some(false)), held("Merge risk high"));
     }
 
     #[test]
@@ -14834,17 +15096,17 @@ mod tests {
         let bp = ready_pr();
         let run = verified_at_handoff(&with(UI_VERIFY, "works", Some("could_not_run")), Some("c1"), "1");
         assert_eq!(
-            deliver_plan(&run, &bp, Some("abc"), Some("c1")),
+            deliver_plan(&run, &bp, Some("abc"), Some("c1"), Some(false)),
             held("The app could not run for verification")
         );
         // A change with no UI needs no running app.
         let no_ui = with(&with(UI_VERIFY, "works", Some("could_not_run")), "ui_change", Some("no: a script"));
         let run = verified_at_handoff(&no_ui, None, "0");
-        assert_eq!(deliver_plan(&run, &bp, Some("abc"), None), DeliverPlan::MarkReady(PR_URL.into()));
+        assert_eq!(deliver_plan(&run, &bp, Some("abc"), None, Some(false)), DeliverPlan::MarkReady(PR_URL.into()));
         // A broken app an agent routed past is not held, nor ready.
         let run = verified_at_handoff(&with(UI_VERIFY, "works", Some("broken")), Some("c1"), "1");
         assert_eq!(
-            deliver_plan(&run, &bp, Some("abc"), Some("c1")),
+            deliver_plan(&run, &bp, Some("abc"), Some("c1"), Some(false)),
             DeliverPlan::LeaveDraft {
                 url: PR_URL.into(),
                 note: LEFT_BROKEN,
@@ -14856,27 +15118,27 @@ mod tests {
     fn no_proof_holds_a_ui_change() {
         let bp = ready_pr();
         let run = verified_at_handoff(&with(UI_VERIFY, "proof", Some("[]")), Some("c1"), "0");
-        assert_eq!(deliver_plan(&run, &bp, Some("abc"), Some("c1")), held("No proof of the UI change"));
+        assert_eq!(deliver_plan(&run, &bp, Some("abc"), Some("c1"), Some(false)), held("No proof of the UI change"));
         let run = verified_at_handoff(&with(UI_VERIFY, "proof", None), Some("c1"), "0");
-        assert_eq!(deliver_plan(&run, &bp, Some("abc"), Some("c1")), held("No proof of the UI change"));
+        assert_eq!(deliver_plan(&run, &bp, Some("abc"), Some("c1"), Some(false)), held("No proof of the UI change"));
     }
 
     #[test]
     fn unattached_proof_holds() {
         let bp = ready_pr();
         let run = verified_at_handoff(UI_VERIFY, Some("c1"), "0");
-        assert_eq!(deliver_plan(&run, &bp, Some("abc"), Some("c1")), held("Proof could not be attached"));
+        assert_eq!(deliver_plan(&run, &bp, Some("abc"), Some("c1"), Some(false)), held("Proof could not be attached"));
         // A PR stage that recorded no count attached nothing.
         let mut run = verified_at_handoff(UI_VERIFY, Some("c1"), "1");
         if let Some(::factory::StageResult::Done { outputs, .. }) = &mut run.attempts[4].result {
             outputs.remove("attached");
         }
-        assert_eq!(deliver_plan(&run, &bp, Some("abc"), Some("c1")), held("Proof could not be attached"));
+        assert_eq!(deliver_plan(&run, &bp, Some("abc"), Some("c1"), Some(false)), held("Proof could not be attached"));
         // The count as a number, as the app writes it.
         if let Some(::factory::StageResult::Done { outputs, .. }) = &mut run.attempts[4].result {
             outputs.insert("attached".into(), serde_json::json!(2));
         }
-        assert_eq!(deliver_plan(&run, &bp, Some("abc"), Some("c1")), DeliverPlan::MarkReady(PR_URL.into()));
+        assert_eq!(deliver_plan(&run, &bp, Some("abc"), Some("c1"), Some(false)), DeliverPlan::MarkReady(PR_URL.into()));
     }
 
     #[test]
@@ -14884,12 +15146,12 @@ mod tests {
         let no_ui = [("ui_change", "no: only the CLI's help text"), ("works", "works"), ("proof", "[]"), ("risk", "low")];
         let run = verified_at_handoff(&no_ui, None, "0");
         assert_eq!(
-            deliver_plan(&run, &ready_pr(), Some("abc"), None),
+            deliver_plan(&run, &ready_pr(), Some("abc"), None, Some(false)),
             DeliverPlan::MarkReady(PR_URL.into())
         );
         // The CI checks come first: a head CI did not pass on is left a draft.
         assert_eq!(
-            deliver_plan(&run, &ready_pr(), Some("def"), None),
+            deliver_plan(&run, &ready_pr(), Some("def"), None, Some(false)),
             DeliverPlan::LeaveDraft {
                 url: PR_URL.into(),
                 note: LEFT_NEW_COMMITS,
@@ -14927,20 +15189,20 @@ mod tests {
             run
         };
         let run = stacked(&with(UI_VERIFY, "risk", Some("high")));
-        assert_eq!(deliver_plan(&run, &bp, Some("abc"), Some("c1")), held("Merge risk high"));
+        assert_eq!(deliver_plan(&run, &bp, Some("abc"), Some("c1"), Some(false)), held("Merge risk high"));
         // Its PR has no CI to run again after a re-verify, so a UI change
         // that changed since verify is held for it (an unread change
         // counts as changed), not verified again; then the other reasons.
         let run = stacked(&with(UI_VERIFY, "proof", Some("[]")));
-        assert_eq!(deliver_plan(&run, &bp, Some("abc"), Some("c2")), held("Changed after verification"));
-        assert_eq!(deliver_plan(&run, &bp, Some("abc"), Some("c1")), held("No proof of the UI change"));
+        assert_eq!(deliver_plan(&run, &bp, Some("abc"), Some("c2"), Some(false)), held("Changed after verification"));
+        assert_eq!(deliver_plan(&run, &bp, Some("abc"), Some("c1"), Some(false)), held("No proof of the UI change"));
         let run = stacked(UI_VERIFY);
-        assert_eq!(deliver_plan(&run, &bp, Some("abc"), Some("c2")), held("Changed after verification"));
-        assert_eq!(deliver_plan(&run, &bp, Some("abc"), None), held("Changed after verification"));
+        assert_eq!(deliver_plan(&run, &bp, Some("abc"), Some("c2"), Some(false)), held("Changed after verification"));
+        assert_eq!(deliver_plan(&run, &bp, Some("abc"), None, Some(false)), held("Changed after verification"));
         // With no UI change, what landed since doesn't matter.
         let no_ui = stacked(&with(UI_VERIFY, "ui_change", Some("no: docs")));
         assert_eq!(
-            deliver_plan(&no_ui, &bp, Some("abc"), Some("c2")),
+            deliver_plan(&no_ui, &bp, Some("abc"), Some("c2"), Some(false)),
             DeliverPlan::LeaveDraft {
                 url: PR_URL.into(),
                 note: NO_CI_STACKED_NOTE,
@@ -14948,7 +15210,7 @@ mod tests {
         );
         // Nothing to hold it for: a draft, as CI could not run.
         assert_eq!(
-            deliver_plan(&run, &bp, Some("abc"), Some("c1")),
+            deliver_plan(&run, &bp, Some("abc"), Some("c1"), Some(false)),
             DeliverPlan::LeaveDraft {
                 url: PR_URL.into(),
                 note: NO_CI_STACKED_NOTE,
@@ -14972,15 +15234,15 @@ mod tests {
                 .map(|(k, v)| (k.to_string(), serde_json::json!(v)))
                 .collect(),
         });
-        assert_eq!(deliver_plan(&run, &bp, Some("abc"), Some("c1")), left(LEFT_A_DRAFT));
+        assert_eq!(deliver_plan(&run, &bp, Some("abc"), Some("c1"), Some(false)), left(LEFT_A_DRAFT));
         // Changed since verify too: still CI's note, not a re-verify.
-        assert_eq!(deliver_plan(&run, &bp, Some("abc"), Some("c2")), left(LEFT_A_DRAFT));
+        assert_eq!(deliver_plan(&run, &bp, Some("abc"), Some("c2"), Some(false)), left(LEFT_A_DRAFT));
         // Green on an older commit, or the head unread: CI's notes too.
         let run = verified_at_handoff(&with(UI_VERIFY, "proof", Some("[]")), Some("c1"), "0");
-        assert_eq!(deliver_plan(&run, &bp, Some("def"), Some("c2")), left(LEFT_NEW_COMMITS));
-        assert_eq!(deliver_plan(&run, &bp, None, Some("c1")), left(LEFT_UNREAD_HEAD));
+        assert_eq!(deliver_plan(&run, &bp, Some("def"), Some("c2"), Some(false)), left(LEFT_NEW_COMMITS));
+        assert_eq!(deliver_plan(&run, &bp, None, Some("c1"), Some(false)), left(LEFT_UNREAD_HEAD));
         // Green on the head: now the hold rule.
-        assert_eq!(deliver_plan(&run, &bp, Some("abc"), Some("c1")), held("No proof of the UI change"));
+        assert_eq!(deliver_plan(&run, &bp, Some("abc"), Some("c1"), Some(false)), held("No proof of the UI change"));
     }
 
     #[test]
@@ -14996,12 +15258,12 @@ mod tests {
             ("create_pr", &[("pr_url", PR_URL)]),
             ("monitor_ci", &[("outcome", "green"), ("commit", "abc")]),
         ]);
-        assert_eq!(deliver_plan(&run, &old, Some("abc"), None), DeliverPlan::MarkReady(PR_URL.into()));
+        assert_eq!(deliver_plan(&run, &old, Some("abc"), None, Some(false)), DeliverPlan::MarkReady(PR_URL.into()));
         // Even with outputs a hold would read as high risk and no proof.
         let run = verified_at_handoff(&[("risk", "high"), ("ui_change", "yes")], None, "0");
-        assert_eq!(deliver_plan(&run, &old, Some("abc"), None), DeliverPlan::MarkReady(PR_URL.into()));
+        assert_eq!(deliver_plan(&run, &old, Some("abc"), None, Some(false)), DeliverPlan::MarkReady(PR_URL.into()));
         // The same run on today's workflow is verified first.
-        assert_eq!(deliver_plan(&run, &ready_pr(), Some("abc"), None), DeliverPlan::Reverify);
+        assert_eq!(deliver_plan(&run, &ready_pr(), Some("abc"), None, Some(false)), DeliverPlan::Reverify);
     }
 
     #[test]
@@ -15011,8 +15273,8 @@ mod tests {
         assert_eq!(bp.verify_stage(), Some("verify"));
         let risky = [("ui_change", "yes"), ("works", "could_not_run"), ("proof", "[]"), ("risk", "high")];
         let run = run_at_handoff(&[IMPLEMENTED, ("verify", &risky)]);
-        assert_eq!(deliver_plan(&run, &bp, Some("abc"), None), DeliverPlan::OpenDraft);
-        assert_eq!(deliver_plan(&run, &bp, Some("abc"), Some("c9")), DeliverPlan::OpenDraft);
+        assert_eq!(deliver_plan(&run, &bp, Some("abc"), None, Some(false)), DeliverPlan::OpenDraft);
+        assert_eq!(deliver_plan(&run, &bp, Some("abc"), Some("c9"), Some(false)), DeliverPlan::OpenDraft);
     }
 
     #[test]
@@ -15848,7 +16110,7 @@ mod tests {
             ("monitor_ci", &[("outcome", "green"), ("commit", "abc")]),
         ]);
         // Green on the branch's commit: ready, as for any run ...
-        assert_eq!(deliver_plan(&run, &bp, Some("abc"), None), DeliverPlan::MarkReady(PR_URL.into()));
+        assert_eq!(deliver_plan(&run, &bp, Some("abc"), None, Some(false)), DeliverPlan::MarkReady(PR_URL.into()));
         // ... unless it was green only because CI could not run.
         let watch = run.attempts.len() - 2;
         run.attempts[watch].result = Some(::factory::StageResult::Done {
@@ -15856,7 +16118,7 @@ mod tests {
             outputs: no_ci_stacked_outputs("abc"),
         });
         assert_eq!(
-            deliver_plan(&run, &bp, Some("abc"), None),
+            deliver_plan(&run, &bp, Some("abc"), None, Some(false)),
             DeliverPlan::LeaveDraft {
                 url: PR_URL.into(),
                 note: NO_CI_STACKED_NOTE,

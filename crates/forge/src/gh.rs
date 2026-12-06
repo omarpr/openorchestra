@@ -392,18 +392,34 @@ impl<R: CommandRunner> GhCli<R> {
         })
     }
 
-    /// Merge the PR at `pr_url`. A failure carries gh's own words, which
-    /// the app shows as they are.
+    /// Merge the PR at `pr_url`, only while its head is still `head` (the
+    /// commit the user was shown): GitHub refuses the merge otherwise, and
+    /// that refusal is [`ForgeError::HeadMoved`]. A `head` that is not a
+    /// commit id merges nothing. Any other failure carries gh's own words,
+    /// which the app shows as they are.
     pub fn merge_pr(
         &self,
         repo_dir: &Path,
         pr_url: &str,
         method: MergeMethod,
+        head: &str,
     ) -> Result<(), ForgeError> {
+        if !is_commit_id(head) {
+            return Err(ForgeError::CommandFailed {
+                message: "the pull request's head commit is not known".to_string(),
+            });
+        }
         self.ensure_available()?;
-        let out = self.run_gh(repo_dir, &["pr", "merge", method.flag(), "--", pr_url])?;
+        let out = self.run_gh(
+            repo_dir,
+            &["pr", "merge", method.flag(), "--match-head-commit", head, "--", pr_url],
+        )?;
         if out.success() {
             return Ok(());
+        }
+        // Told by the head itself, not by gh's wording.
+        if matches!(self.pr_head(repo_dir, pr_url), Ok(Some(now)) if now != head) {
+            return Err(ForgeError::HeadMoved);
         }
         Err(ForgeError::CommandFailed {
             message: out.stderr.trim().to_string(),
@@ -417,14 +433,100 @@ impl<R: CommandRunner> GhCli<R> {
         repo_dir: &Path,
         pr_url: &str,
         method: MergeMethod,
+        head: &str,
     ) -> Result<MergeOutcome, ForgeError> {
-        self.merge_pr(repo_dir, pr_url, method)?;
+        self.merge_pr(repo_dir, pr_url, method, head)?;
         let state = self
             .pr_watch(repo_dir, pr_url)
             .ok()
             .flatten()
             .map(|w| w.state);
         Ok(MergeOutcome::from_state(state))
+    }
+
+    /// The head commit of the PR at `pr_url`, as GitHub has it now; `None`
+    /// when there is no such PR.
+    pub fn pr_head(&self, repo_dir: &Path, pr_url: &str) -> Result<Option<String>, ForgeError> {
+        self.ensure_available()?;
+        let out = self.run_gh(repo_dir, &["pr", "view", "--json", "headRefOid", "--", pr_url])?;
+        if !out.success() {
+            if is_no_pr_error(&out.stderr) || out.stderr.contains("Could not resolve to") {
+                return Ok(None);
+            }
+            return Err(command_failed("gh pr view", &out));
+        }
+        let view: GhHead = serde_json::from_str(&out.stdout).map_err(|e| ForgeError::Parse {
+            message: format!("gh pr view output: {e}"),
+        })?;
+        Ok(Some(view.head_ref_oid))
+    }
+
+    /// Every path the PR at `pr_url` changes, as GitHub lists them: each
+    /// file's path, and for a renamed one the path it had. A list GitHub
+    /// cut short ([`MAX_LISTED_PR_FILES`]) is an error, as is any failed
+    /// read: never a list that may miss a file.
+    pub fn pr_changed_files(&self, repo_dir: &Path, pr_url: &str) -> Result<Vec<String>, ForgeError> {
+        let (host, repo, number) = pr_api_parts(pr_url)?;
+        self.ensure_available()?;
+        let path = format!("repos/{repo}/pulls/{number}/files?per_page=100");
+        let out = self.run_gh(repo_dir, &["api", "--hostname", &host, "--paginate", &path])?;
+        if !out.success() {
+            return Err(command_failed("gh api", &out));
+        }
+        let mut files = Vec::new();
+        let mut listed = 0;
+        for page in serde_json::Deserializer::from_str(&out.stdout).into_iter::<Vec<GhPrFile>>() {
+            let page = page.map_err(|e| ForgeError::Parse {
+                message: format!("gh api output: {e}"),
+            })?;
+            for file in page {
+                listed += 1;
+                files.push(file.filename);
+                files.extend(file.previous_filename);
+            }
+        }
+        if listed >= MAX_LISTED_PR_FILES {
+            return Err(ForgeError::Parse {
+                message: format!("the pull request changes more files than GitHub lists ({MAX_LISTED_PR_FILES})"),
+            });
+        }
+        Ok(files)
+    }
+
+    /// Whether branch `base` of the repository of the PR at `pr_url` has
+    /// GitHub Actions workflow files (`.github/workflows/*.yml` or
+    /// `*.yaml`), as GitHub has the branch: never read from a local
+    /// checkout. No such folder is `false`; any other failed read is an
+    /// error.
+    pub fn base_has_workflows(&self, repo_dir: &Path, pr_url: &str, base: &str) -> Result<bool, ForgeError> {
+        let (host, repo, _) = pr_api_parts(pr_url)?;
+        if base.trim().is_empty() {
+            return Err(ForgeError::Parse {
+                message: "the pull request names no base branch".to_string(),
+            });
+        }
+        self.ensure_available()?;
+        let path = format!("repos/{repo}/contents/.github/workflows?ref={}", query_encode(base));
+        let out = self.run_gh(repo_dir, &["api", "--hostname", &host, &path])?;
+        if !out.success() {
+            if out.stderr.contains("HTTP 404") {
+                return Ok(false);
+            }
+            return Err(command_failed("gh api", &out));
+        }
+        let listing: serde_json::Value = serde_json::from_str(&out.stdout).map_err(|e| ForgeError::Parse {
+            message: format!("gh api output: {e}"),
+        })?;
+        // A file where the folder should be holds no workflows.
+        let Some(entries) = listing.as_array() else {
+            return Ok(false);
+        };
+        Ok(entries.iter().any(|e| {
+            let name = e.get("name").and_then(|n| n.as_str()).unwrap_or_default();
+            let ext = name.rsplit_once('.').map(|(_, x)| x).unwrap_or_default();
+            e.get("type").and_then(|t| t.as_str()) == Some("file")
+                && (ext.eq_ignore_ascii_case("yml") || ext.eq_ignore_ascii_case("yaml"))
+        }))
     }
 
     fn run_gh(&self, repo_dir: &Path, args: &[&str]) -> Result<CommandOutput, ForgeError> {
@@ -434,6 +536,52 @@ impl<R: CommandRunner> GhCli<R> {
                 message: format!("failed to spawn gh: {e}"),
             })
     }
+}
+
+/// The most files GitHub lists for one pull request: a PR with this many
+/// may have more.
+pub const MAX_LISTED_PR_FILES: usize = 3000;
+
+/// Whether `s` is a full commit id (40 or 64 hex digits).
+fn is_commit_id(s: &str) -> bool {
+    matches!(s.len(), 40 | 64) && s.bytes().all(|b| b.is_ascii_hexdigit())
+}
+
+/// The host, `owner/name` and number of a pull request link
+/// `http(s)://<host>/<owner>/<name>/pull/<n>`, for `gh api`.
+fn pr_api_parts(url: &str) -> Result<(String, String, u64), ForgeError> {
+    let bad = || ForgeError::Parse {
+        message: format!("not a pull request link: {url}"),
+    };
+    let (scheme, rest) = url.split_once("://").ok_or_else(bad)?;
+    if !(scheme.eq_ignore_ascii_case("https") || scheme.eq_ignore_ascii_case("http")) {
+        return Err(bad());
+    }
+    let parts: Vec<&str> = rest.trim_end_matches('/').split('/').collect();
+    let [host, owner, name, "pull", number] = parts.as_slice() else {
+        return Err(bad());
+    };
+    let plain = |s: &str| {
+        !s.is_empty()
+            && !s.starts_with(['-', '.'])
+            && s.chars().all(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.'))
+    };
+    if !plain(host) || !plain(owner) || !plain(name) {
+        return Err(bad());
+    }
+    let number = number.parse().map_err(|_| bad())?;
+    Ok((host.to_ascii_lowercase(), format!("{owner}/{name}"), number))
+}
+
+/// `s` for a URL query value: every byte but an unreserved one
+/// (`A-Z a-z 0-9 - . _ ~`) percent-encoded.
+fn query_encode(s: &str) -> String {
+    s.bytes()
+        .map(|b| match b {
+            b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'-' | b'.' | b'_' | b'~' => (b as char).to_string(),
+            _ => format!("%{b:02X}"),
+        })
+        .collect()
 }
 
 fn command_failed(what: &str, out: &CommandOutput) -> ForgeError {
@@ -534,6 +682,21 @@ struct GhCheck {
     /// `pass` | `fail` | `pending` | `skipping` | `cancel`
     #[serde(default)]
     bucket: String,
+}
+
+/// Wire shape of `gh pr view --json headRefOid`.
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct GhHead {
+    head_ref_oid: String,
+}
+
+/// One entry of `gh api repos/<o>/<r>/pulls/<n>/files`.
+#[derive(Deserialize)]
+struct GhPrFile {
+    filename: String,
+    #[serde(default)]
+    previous_filename: Option<String>,
 }
 
 /// Wire shape of `gh pr view --json headRefOid,baseRefName,state,isDraft,mergeable,statusCheckRollup`.
