@@ -39,6 +39,12 @@ pub struct DiffRow {
     /// Empty for context, pure insertions and deletions, and lines rewritten
     /// so thoroughly that marking words would only be noise.
     pub emphasis: Vec<std::ops::Range<usize>>,
+    /// On a `HunkBreak` only: the lines the diff leaves out before the next
+    /// hunk, as the first hidden new-file line and how many there are. `None`
+    /// when nothing is hidden (or on any other row). The break's `number`
+    /// stays `None`: notes and comments key off `number`, and one on a marker
+    /// would hang a note under it.
+    pub gap: Option<(u32, u32)>,
 }
 
 /// Parse a `@@ -old,n +new,n @@ section` header.
@@ -46,18 +52,49 @@ pub struct DiffRow {
 /// Returns the starting line numbers plus the trailing section text, which git
 /// fills with the enclosing function or heading. The coordinates become the
 /// gutter; the section is the only part worth showing as text.
-pub(crate) fn parse_hunk(line: &str) -> Option<(u32, u32, String)> {
+pub(crate) fn parse_hunk(line: &str) -> Option<Hunk> {
     let rest = line.strip_prefix("@@ ")?;
     let (ranges, section) = rest.split_once(" @@")?;
     let (old, new) = ranges.split_once(' ')?;
-    let start = |spec: &str| -> Option<u32> {
-        spec.trim_start_matches(['-', '+'])
-            .split(',')
-            .next()?
-            .parse()
-            .ok()
+    // `start,count`, where a missing count means 1.
+    let span = |spec: &str| -> Option<(u32, u32)> {
+        let mut parts = spec.trim_start_matches(['-', '+']).split(',');
+        let start = parts.next()?.parse().ok()?;
+        let count = match parts.next() {
+            Some(c) => c.parse().ok()?,
+            None => 1,
+        };
+        Some((start, count))
     };
-    Some((start(old)?, start(new)?, section.trim().to_string()))
+    let (old_start, _) = span(old)?;
+    let (new_start, new_count) = span(new)?;
+    Some(Hunk {
+        old_start,
+        new_start,
+        new_count,
+        section: section.trim().to_string(),
+    })
+}
+
+/// A parsed `@@ -old_start,n +new_start,new_count @@ section` header.
+#[derive(Debug, Clone, PartialEq)]
+pub(crate) struct Hunk {
+    pub old_start: u32,
+    pub new_start: u32,
+    pub new_count: u32,
+    pub section: String,
+}
+
+impl Hunk {
+    /// The first new-file line the hunk shows. A hunk with no new lines
+    /// (`+N,0`) sits *after* line N, so it shows nothing before N + 1.
+    fn first_new_line(&self) -> u32 {
+        if self.new_count == 0 {
+            self.new_start + 1
+        } else {
+            self.new_start
+        }
+    }
 }
 
 pub fn readable_diff_lines(unified: &str) -> Vec<DiffRow> {
@@ -75,11 +112,15 @@ pub fn readable_diff_lines(unified: &str) -> Vec<DiffRow> {
         number,
         text,
         emphasis: Vec::new(),
+        gap: None,
     };
 
     let mut out: Vec<DiffRow> = Vec::new();
     let (mut old_no, mut new_no) = (0u32, 0u32);
     let mut first_hunk_of_file = true;
+    // Whether the file is new or deleted (`/dev/null` on one side): it has
+    // no hidden lines to show, whatever the hunk header says.
+    let mut whole_file = false;
 
     for line in unified.lines() {
         // The `diff --git a/X b/Y` line is where a file starts. We drop the
@@ -91,6 +132,11 @@ pub fn readable_diff_lines(unified: &str) -> Vec<DiffRow> {
             let path = rest.rsplit_once(" b/").map(|(_, new)| new).unwrap_or(rest);
             out.push(row(DiffLineKind::FileHeader, None, path.to_string()));
             first_hunk_of_file = true;
+            whole_file = false;
+            continue;
+        }
+        if first_hunk_of_file && (line == "--- /dev/null" || line == "+++ /dev/null") {
+            whole_file = true;
             continue;
         }
         if NOISE.iter().any(|p| line.starts_with(p)) {
@@ -119,15 +165,25 @@ pub fn readable_diff_lines(unified: &str) -> Vec<DiffRow> {
             continue;
         }
 
-        if let Some((old, new, section)) = parse_hunk(line) {
-            old_no = old;
-            new_no = new;
-            // The first hunk right after a file header needs no separator —
-            // the header already marks the boundary — unless git gave us a
-            // section heading, which is worth showing on its own. Later hunks
-            // always get one, because the line numbers jump.
-            if !first_hunk_of_file || !section.is_empty() {
-                out.push(row(DiffLineKind::HunkBreak, None, section));
+        if let Some(hunk) = parse_hunk(line) {
+            // The lines hidden before this hunk: from the top of the file for
+            // the first one, else from where the previous hunk stopped. None
+            // after the last hunk: git does not say how many there are.
+            let first_hidden = if first_hunk_of_file { 1 } else { new_no };
+            let hidden = if whole_file {
+                0
+            } else {
+                hunk.first_new_line().saturating_sub(first_hidden)
+            };
+            old_no = hunk.old_start;
+            new_no = hunk.new_start;
+            // A break marks hidden lines, and carries git's section heading
+            // when there is one. Later hunks always get one, because the line
+            // numbers jump even when nothing between them is hidden.
+            if !first_hunk_of_file || !hunk.section.is_empty() || hidden > 0 {
+                let mut brk = row(DiffLineKind::HunkBreak, None, hunk.section);
+                brk.gap = (hidden > 0).then_some((first_hidden, hidden));
+                out.push(brk);
             }
             first_hunk_of_file = false;
             continue;
@@ -165,6 +221,62 @@ pub fn readable_diff_lines(unified: &str) -> Vec<DiffRow> {
     }
     mark_word_changes(&mut out);
     out
+}
+
+/// Reveal the gap at `gap_ix`: replace that `HunkBreak` with numbered
+/// context rows holding the hidden lines, read from `new_text` (the working
+/// file, which is the new side of every diff the panel fetches). `None` when
+/// the row is not a gap or the file is now shorter than the gap.
+pub(crate) fn fill_gap(rows: &[DiffRow], gap_ix: usize, new_text: &str) -> Option<Vec<DiffRow>> {
+    let (first, count) = rows.get(gap_ix)?.gap?;
+    if first == 0 {
+        return None;
+    }
+    let lines: Vec<&str> = new_text
+        .lines()
+        .skip(first as usize - 1)
+        .take(count as usize)
+        .collect();
+    if lines.len() < count as usize {
+        return None;
+    }
+    let mut out = Vec::with_capacity(rows.len() + lines.len());
+    out.extend_from_slice(&rows[..gap_ix]);
+    out.extend(lines.iter().enumerate().map(|(i, text)| DiffRow {
+        kind: DiffLineKind::Context,
+        number: Some(first + i as u32),
+        text: text.to_string(),
+        emphasis: Vec::new(),
+        gap: None,
+    }));
+    out.extend_from_slice(&rows[gap_ix + 1..]);
+    Some(out)
+}
+
+/// The first hidden line of every gap in `rows`, in order.
+pub(crate) fn gap_starts(rows: &[DiffRow]) -> Vec<u32> {
+    rows.iter().filter_map(|r| r.gap.map(|(first, _)| first)).collect()
+}
+
+/// Reveal every gap `reveal` picks, by its first hidden line, reading the
+/// lines from `new_text`. Gaps are filled bottom-up so earlier indices stay
+/// valid. A gap the text cannot fill is left as a marker.
+pub(crate) fn fill_gaps(
+    mut rows: Vec<DiffRow>,
+    new_text: &str,
+    reveal: impl Fn(u32, u32) -> bool,
+) -> Vec<DiffRow> {
+    let targets: Vec<usize> = rows
+        .iter()
+        .enumerate()
+        .filter_map(|(ix, r)| r.gap.filter(|(f, n)| reveal(*f, *n)).map(|_| ix))
+        .collect();
+    for ix in targets.into_iter().rev() {
+        if let Some(filled) = fill_gap(&rows, ix, new_text) {
+            rows = filled;
+        }
+    }
+    rows
 }
 
 /// Pair each change block's removed lines with its added lines, k-th with
@@ -1540,5 +1652,129 @@ diff --git a/f.rs b/f.rs
                 .filter(|r| r.kind == DiffLineKind::Context)
                 .all(|r| r.emphasis.is_empty())
         );
+    }
+}
+
+#[cfg(test)]
+mod gap_tests {
+    use super::{DiffLineKind, DiffRow, fill_gap, fill_gaps, gap_starts, readable_diff_lines};
+
+    fn gaps(diff: &str) -> Vec<(u32, u32, String)> {
+        readable_diff_lines(diff)
+            .into_iter()
+            .filter(|r| r.kind == DiffLineKind::HunkBreak)
+            .filter_map(|r| r.gap.map(|(f, n)| (f, n, r.text)))
+            .collect()
+    }
+
+    /// Lines 7..=9 and 20..=22 shown, with a change in each.
+    const TWO_HUNKS: &str = "\
+diff --git a/index.html b/index.html
+index 1111111..2222222 100644
+--- a/index.html
++++ b/index.html
+@@ -7,2 +7,3 @@
+ seven
++eight
+ nine
+@@ -19,3 +20,3 @@ <body>
+ twenty
+-old
++twenty-one
+ twenty-two
+";
+
+    #[test]
+    fn the_lines_before_the_first_hunk_and_between_hunks_are_counted() {
+        assert_eq!(
+            gaps(TWO_HUNKS),
+            vec![(1, 6, String::new()), (10, 10, "<body>".to_string())],
+        );
+        // The marker before the first hunk keeps `number` empty.
+        let rows = readable_diff_lines(TWO_HUNKS);
+        assert_eq!(rows[1].kind, DiffLineKind::HunkBreak);
+        assert_eq!(rows[1].number, None);
+    }
+
+    #[test]
+    fn a_first_hunk_at_line_one_has_no_marker() {
+        let diff = "diff --git a/x b/x\n--- a/x\n+++ b/x\n@@ -1,2 +1,2 @@\n-a\n+b\n c\n";
+        let rows = readable_diff_lines(diff);
+        assert!(!rows.iter().any(|r| r.kind == DiffLineKind::HunkBreak));
+    }
+
+    #[test]
+    fn one_hidden_line_and_adjacent_hunks() {
+        // Lines 1..=3 shown, line 4 hidden, 5..=7 shown.
+        let one = "@@ -1,3 +1,3 @@\n a\n b\n c\n@@ -5,3 +5,3 @@ fn x\n e\n-f\n+F\n g\n";
+        assert_eq!(gaps(one), vec![(4, 1, "fn x".to_string())]);
+        // Hunks that touch: a break (the heading) with nothing hidden.
+        let touching = "@@ -1,2 +1,2 @@\n a\n b\n@@ -3,2 +3,2 @@ fn y\n-c\n+C\n d\n";
+        let rows = readable_diff_lines(touching);
+        let brk: Vec<&DiffRow> = rows
+            .iter()
+            .filter(|r| r.kind == DiffLineKind::HunkBreak)
+            .collect();
+        assert_eq!(brk.len(), 1);
+        assert_eq!(brk[0].gap, None);
+        assert_eq!(brk[0].text, "fn y");
+    }
+
+    #[test]
+    fn new_and_deleted_files_have_no_gaps() {
+        let new_file = "diff --git a/n b/n\nnew file mode 100644\n--- /dev/null\n+++ b/n\n@@ -0,0 +1,2 @@\n+a\n+b\n";
+        let deleted = "diff --git a/d b/d\ndeleted file mode 100644\n--- a/d\n+++ /dev/null\n@@ -1,2 +0,0 @@\n-a\n-b\n";
+        assert!(gaps(new_file).is_empty());
+        assert!(gaps(deleted).is_empty());
+    }
+
+    #[test]
+    fn a_hunk_with_no_new_lines_counts_up_to_the_line_it_follows() {
+        // Removing lines 6..=7 with no context: the hunk sits after line 5.
+        let diff = "@@ -6,2 +5,0 @@\n-x\n-y\n";
+        assert_eq!(gaps(diff), vec![(1, 5, String::new())]);
+    }
+
+    fn file_text(lines: u32) -> String {
+        (1..=lines).map(|n| format!("line {n}\n")).collect()
+    }
+
+    #[test]
+    fn filling_a_gap_inserts_numbered_context_rows() {
+        let rows = readable_diff_lines(TWO_HUNKS);
+        let ix = rows.iter().position(|r| r.gap == Some((10, 10))).unwrap();
+        let text = file_text(30);
+        let filled = fill_gap(&rows, ix, &text).unwrap();
+        assert_eq!(filled.len(), rows.len() - 1 + 10);
+        let revealed = &filled[ix..ix + 10];
+        assert!(revealed.iter().all(|r| r.kind == DiffLineKind::Context));
+        assert_eq!(revealed[0].number, Some(10));
+        assert_eq!(revealed[0].text, "line 10");
+        assert_eq!(revealed[9].number, Some(19));
+        assert_eq!(revealed[9].text, "line 19");
+        // The next row is the hunk's own first line.
+        assert_eq!(filled[ix + 10].number, Some(20));
+    }
+
+    #[test]
+    fn a_file_shorter_than_the_gap_fills_nothing() {
+        let rows = readable_diff_lines(TWO_HUNKS);
+        let ix = rows.iter().position(|r| r.gap == Some((10, 10))).unwrap();
+        assert_eq!(fill_gap(&rows, ix, &file_text(15)), None);
+        // Not a gap at all.
+        assert_eq!(fill_gap(&rows, 0, &file_text(30)), None);
+    }
+
+    #[test]
+    fn several_gaps_fill_bottom_up() {
+        let rows = readable_diff_lines(TWO_HUNKS);
+        assert_eq!(gap_starts(&rows), vec![1, 10]);
+        let all = fill_gaps(rows, &file_text(30), |_, _| true);
+        assert!(gap_starts(&all).is_empty());
+        let numbers: Vec<u32> = all.iter().filter_map(|r| r.number).collect();
+        // 1..=6 revealed, 7..=9 the first hunk, 10..=19 revealed, then the
+        // second hunk (its removed line numbered on the old side).
+        assert_eq!(&numbers[..9], &[1, 2, 3, 4, 5, 6, 7, 8, 9]);
+        assert_eq!(&numbers[9..20], &[10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20]);
     }
 }

@@ -40,10 +40,19 @@ impl HarnessWorkspace {
 
         let generation = self.diff_gen;
         let key = file.to_string();
+        // Gaps to reveal as soon as the rows exist: the ones the user opened,
+        // and any holding a commented line, so a note is never hidden behind
+        // a marker after a restart or a refresh.
+        let gap_key = self.gap_key(file);
+        let expanded = self.expanded_gaps.get(&gap_key).cloned().unwrap_or_default();
+        let commented = self
+            .resolve()
+            .map(|r| self.review.commented_lines(&r.key, file))
+            .unwrap_or_default();
         cx.spawn(async move |view, cx| {
             // Parsed off the UI thread too: pairing changed lines and diffing
             // their words is real work on a large file.
-            let rows = cx
+            let (rows, starts) = cx
                 .background_spawn(async move {
                     let text = crate::data::compute_file_diff(
                         &GitWorktrees::new(SystemRunner),
@@ -51,12 +60,32 @@ impl HarnessWorkspace {
                         &base,
                         &record,
                     );
-                    readable_diff_lines(&text)
+                    let rows = readable_diff_lines(&text);
+                    let starts = gap_starts(&rows);
+                    let reveal = |first: u32, count: u32| {
+                        expanded.contains(&first)
+                            || commented.iter().any(|l| (first..first + count).contains(l))
+                    };
+                    let wanted = rows
+                        .iter()
+                        .any(|r| r.gap.is_some_and(|(f, n)| reveal(f, n)));
+                    let rows = match wanted
+                        .then(|| std::fs::read_to_string(worktree.join(&record.path)).ok())
+                        .flatten()
+                    {
+                        Some(text) => fill_gaps(rows, &text, reveal),
+                        None => rows,
+                    };
+                    (rows, starts)
                 })
                 .await;
             let _ = view.update(cx, |ws, cx| {
                 if ws.diff_gen != generation {
                     return;
+                }
+                // An opened gap the new diff no longer has is dropped.
+                if let Some(set) = ws.expanded_gaps.get_mut(&gap_key) {
+                    set.retain(|first| starts.contains(first));
                 }
                 let rows = std::sync::Arc::new(rows);
                 ws.row_cache.borrow_mut().insert(key, FileRows::Ready(rows));
@@ -65,6 +94,66 @@ impl HarnessWorkspace {
         })
         .detach();
         None
+    }
+
+    /// Where a file's opened gaps are kept: per worktree and file.
+    fn gap_key(&self, file: &str) -> String {
+        let wt = self.resolve().map(|r| r.key).unwrap_or_default();
+        format!("{wt}\n{file}")
+    }
+
+    /// Reveal the gap of `file` whose first hidden line is `first`: read the
+    /// worktree file off the UI thread and put the hidden lines in place of
+    /// the marker. If the file cannot be read (or is now too short) the
+    /// marker stays. Row indices shift, so a selection in the file is
+    /// cleared.
+    pub(crate) fn expand_gap(&mut self, file: &str, first: u32, cx: &mut Context<Self>) {
+        let Some((worktree, _, record)) = self.file_diff_source(file) else {
+            return;
+        };
+        let gap_key = self.gap_key(file);
+        self.expanded_gaps
+            .entry(gap_key.clone())
+            .or_default()
+            .insert(first);
+        let generation = self.diff_gen;
+        let key = file.to_string();
+        cx.spawn(async move |view, cx| {
+            let text = cx
+                .background_spawn(async move { std::fs::read_to_string(worktree.join(&record.path)).ok() })
+                .await;
+            let _ = view.update(cx, |ws, cx| {
+                if ws.diff_gen != generation {
+                    // A new diff landed; its fetch already applies the gap.
+                    return;
+                }
+                // Filled against the rows as they are now, not as they were
+                // at the click, so two quick clicks both stick.
+                let filled = ws.cached_rows(&key).and_then(|rows| {
+                    let ix = rows
+                        .iter()
+                        .position(|r| r.gap.is_some_and(|(f, _)| f == first))?;
+                    fill_gap(&rows, ix, text.as_deref()?)
+                });
+                match filled {
+                    Some(rows) => {
+                        ws.row_cache
+                            .borrow_mut()
+                            .insert(key.clone(), FileRows::Ready(std::sync::Arc::new(rows)));
+                        if ws.diff_selection.as_ref().is_some_and(|(f, _, _)| f == &key) {
+                            ws.diff_selection = None;
+                        }
+                    }
+                    None => {
+                        if let Some(set) = ws.expanded_gaps.get_mut(&gap_key) {
+                            set.remove(&first);
+                        }
+                    }
+                }
+                cx.notify();
+            });
+        })
+        .detach();
     }
 
     /// Rows for `file` only if they are already parsed.
@@ -340,10 +429,48 @@ impl HarnessWorkspace {
         };
         let r = &rows[ix];
 
-        // A hunk boundary is a thin rule plus git's section text (the enclosing
-        // function or heading). The old `@@ -a,b +c,d @@` coordinates are gone:
-        // the gutter shows the real line numbers, which is the same information
-        // without the decoding step.
+        // Hidden lines: one row saying how many, with git's section heading,
+        // and a click reveals them all.
+        if let (DiffLineKind::HunkBreak, Some((first, count))) = (r.kind, r.gap) {
+            let gap_file = file.to_string();
+            return div()
+                .id(("diffgap", ix))
+                .flex()
+                .min_w_full()
+                .items_center()
+                .gap_3()
+                .h(px(self.diff_row_h()))
+                .px_2()
+                .bg(hx.surface)
+                .text_color(hx.tx1)
+                .cursor_pointer()
+                .hover(|d| d.bg(hx.surface_hover).text_color(hx.tx0))
+                .tooltip(tip("Show the hidden lines"))
+                .on_click(cx.listener(move |ws, _, _, cx| {
+                    ws.expand_gap(&gap_file, first, cx);
+                }))
+                .child(div().flex_none().whitespace_nowrap().child(format!(
+                    "⋯ {count} line{} hidden",
+                    if count == 1 { "" } else { "s" }
+                )))
+                .when(!r.text.is_empty(), |d| {
+                    d.child(
+                        div()
+                            .flex_1()
+                            .min_w_0()
+                            .text_color(hx.tx2)
+                            .whitespace_nowrap()
+                            .child(r.text.clone()),
+                    )
+                })
+                .into_any_element();
+        }
+
+        // A hunk boundary with nothing hidden is a thin rule plus git's
+        // section text (the enclosing function or heading). The old
+        // `@@ -a,b +c,d @@` coordinates are gone: the gutter shows the real
+        // line numbers, which is the same information without the decoding
+        // step.
         if r.kind == DiffLineKind::HunkBreak {
             return div()
                 .flex()

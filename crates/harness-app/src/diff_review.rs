@@ -107,6 +107,20 @@ impl ReviewNotes {
             .find(|c| c.file == file && c.line == line)
     }
 
+    /// The lines of `file` that carry a note, ascending.
+    pub fn commented_lines(&self, worktree: &str, file: &str) -> Vec<u32> {
+        self.by_worktree
+            .get(worktree)
+            .map(|notes| {
+                notes
+                    .iter()
+                    .filter(|c| c.file == file)
+                    .map(|c| c.line)
+                    .collect()
+            })
+            .unwrap_or_default()
+    }
+
     pub fn count(&self, worktree: &str) -> usize {
         self.by_worktree.get(worktree).map_or(0, |n| n.len())
     }

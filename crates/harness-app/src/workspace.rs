@@ -876,6 +876,11 @@ pub struct HarnessWorkspace {
     /// collapsed, directories expanded). In memory only: a restart starts
     /// from the defaults.
     diff_groups: HashMap<String, bool>,
+    /// Hunk gaps the user revealed, by worktree key and file key, as the
+    /// first hidden line of each. Re-applied whenever the file's rows are
+    /// fetched again, and pruned of gaps the new diff no longer has. In
+    /// memory only; a gap holding a commented line is revealed anyway.
+    expanded_gaps: HashMap<String, std::collections::BTreeSet<u32>>,
     /// Active project-hooks editor context. Drives the Setup/Teardown chrome
     /// above the hosted editor, or the move bar for a project whose scripts
     /// are still in its folder.
