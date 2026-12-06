@@ -314,6 +314,7 @@ impl HarnessWorkspace {
             hook_trust: None,
             hook_trust_waiting: Vec::new(),
             envs,
+            machine_form: Default::default(),
             note: String::new(),
             note_at: None,
             note_failed: false,

@@ -104,7 +104,8 @@ impl Machine {
     /// Every refused field, in the order Settings shows them; empty when
     /// the machine can be saved. The host is required and only
     /// `[A-Za-z0-9._@:-]` (not starting with `-`, which ssh would read as
-    /// an option), the port is 1 to 65535, and no field has a line break.
+    /// an option), the port is 1 to 65535, no field has a line break, and
+    /// the folder is what the shipped scripts accept ([`folder_ok`]).
     pub fn validate(&self) -> Result<(), Vec<FieldError>> {
         let mut errors = Vec::new();
         let no_break = |field, value: &str, note: &str, errors: &mut Vec<FieldError>| {
@@ -143,12 +144,11 @@ impl Machine {
             "The key file cannot have a line break.",
             &mut errors,
         );
-        no_break(
-            Field::Folder,
-            &self.folder,
-            "The folder cannot have a line break.",
-            &mut errors,
-        );
+        if self.folder.contains(['\n', '\r']) {
+            errors.push(FieldError::new(Field::Folder, "The folder cannot have a line break."));
+        } else if !folder_ok(&self.folder) {
+            errors.push(FieldError::new(Field::Folder, FOLDER_NOTE));
+        }
         if errors.is_empty() {
             Ok(())
         } else {
@@ -292,6 +292,25 @@ fn ssh_config_word(word: &str) -> String {
     quoted
 }
 
+/// The Folder field's note when it has characters the scripts refuse.
+const FOLDER_NOTE: &str =
+    "The folder can only have letters, digits and . _ / - and cannot start with -";
+
+/// Whether the shipped scripts accept `folder` (they check it again): empty
+/// (the default), or `[A-Za-z0-9._/-]` not starting with `-`, after a
+/// leading `~` or `~/` that means the home on the machine.
+fn folder_ok(folder: &str) -> bool {
+    let rest = match folder {
+        "~" => return true,
+        f => f.strip_prefix("~/").unwrap_or(f),
+    };
+    rest.is_empty()
+        || (!rest.starts_with('-')
+            && rest
+                .chars()
+                .all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '_' | '/' | '-')))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -389,11 +408,15 @@ mod tests {
                 (Field::Folder, "The folder cannot have a line break."),
             ]
         );
-        let spaced = Machine {
-            folder: "my envs".into(),
-            ..machine("box")
-        };
-        assert_eq!(fields(&spaced), vec![]);
+        // The scripts' own rule: nothing a shell or rsync could misread.
+        for bad in ["my envs", "-rf", "~/-x", "a;b", "$HOME/x", "a*"] {
+            let m = Machine { folder: bad.into(), ..machine("box") };
+            assert_eq!(fields(&m), vec![Field::Folder], "{bad}");
+        }
+        for good in ["", "~", "~/envs", "/srv/oo", "envs/oo-1", "./x"] {
+            let m = Machine { folder: good.into(), ..machine("box") };
+            assert_eq!(fields(&m), vec![], "{good}");
+        }
     }
 
     #[test]

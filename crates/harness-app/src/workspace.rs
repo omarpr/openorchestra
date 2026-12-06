@@ -57,19 +57,21 @@ pub(crate) enum SettingsSection {
     Diff,
     Agents,
     Factory,
+    Environments,
     Notifications,
     Remote,
     Shortcuts,
 }
 
 impl SettingsSection {
-    pub(crate) const ALL: [SettingsSection; 9] = [
+    pub(crate) const ALL: [SettingsSection; 10] = [
         SettingsSection::General,
         SettingsSection::Appearance,
         SettingsSection::Editor,
         SettingsSection::Diff,
         SettingsSection::Agents,
         SettingsSection::Factory,
+        SettingsSection::Environments,
         SettingsSection::Notifications,
         SettingsSection::Remote,
         SettingsSection::Shortcuts,
@@ -85,6 +87,9 @@ impl SettingsSection {
             SettingsSection::Diff => "Review",
             SettingsSection::Agents => "Agents",
             SettingsSection::Factory => "Factory",
+            // The machine environments run on (task environments M5). Not
+            // Remote, which is the phone remote control.
+            SettingsSection::Environments => "Environments",
             SettingsSection::Notifications => "Notifications",
             SettingsSection::Remote => "Remote",
             SettingsSection::Shortcuts => "Shortcuts",
@@ -1147,6 +1152,8 @@ pub struct HarnessWorkspace {
     hook_trust_waiting: Vec<HookTrustPrompt>,
     /// Task environments: records, what the poll saw, pending auto-starts.
     envs: environments::Envs,
+    /// Settings > Environments: the machine's form, Save, Test connection.
+    machine_form: environments_machine::MachineForm,
     /// The latest status message ("archived ‘x’", "push failed: …"), shown
     /// as a toast until [`NOTE_TTL`] after `note_at`. Set it with `set_note`.
     note: String,
@@ -1457,6 +1464,7 @@ mod construct;
 mod diff_rows;
 mod file_list;
 mod environments;
+mod environments_machine;
 pub(crate) mod glyphs;
 mod navigation;
 mod prefs;

@@ -37,6 +37,7 @@ mod project_search;
 pub(crate) mod rail;
 mod review_overview;
 mod settings;
+mod settings_environments;
 /// `pub(crate)` for `qr_cells` / `parse_port`, which `remote.rs` and the
 /// port field's commit use.
 pub(crate) mod settings_remote;
