@@ -8,8 +8,10 @@ mod body;
 mod file_header;
 mod files;
 mod header;
+mod syntax;
 
 pub(crate) use binary::BinaryBody;
+pub(crate) use syntax::SyntaxState;
 
 impl HarnessWorkspace {
     /// Drop every cached file body (rows and binary bodies): they describe
@@ -17,6 +19,7 @@ impl HarnessWorkspace {
     pub(crate) fn clear_body_caches(&self) {
         self.row_cache.borrow_mut().clear();
         self.binary_cache.borrow_mut().clear();
+        self.syntax_cache.borrow_mut().clear();
     }
 
     /// Where one file's diff has to be fetched from: its worktree, the base the

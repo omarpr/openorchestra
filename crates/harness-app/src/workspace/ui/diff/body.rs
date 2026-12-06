@@ -1,6 +1,7 @@
 //! One file's diff, row by row: parsing and caching rows, and drawing them
 //! unified or side by side.
 
+use super::syntax::RowSyntax;
 use super::*;
 
 impl HarnessWorkspace {
@@ -301,6 +302,15 @@ impl HarnessWorkspace {
         let rows_for_items = rows.clone();
         let file_owned = file.to_string();
         let theme_for_items = hx.clone();
+        // Started only once the rows are here, so highlighting never delays
+        // them; until it lands the rows draw plain.
+        let syntax = self.file_syntax(file, cx).map(|file| {
+            let app: &App = cx;
+            Arc::new(RowSyntax {
+                file,
+                theme: theme::ActiveTheme::theme(app).syntax().clone(),
+            })
+        });
 
         let list = gpui::uniform_list(
             // Unique per file: the narrow layout can have several bodies
@@ -316,6 +326,7 @@ impl HarnessWorkspace {
                             &file_owned,
                             &rows_for_items,
                             items[i],
+                            syntax.as_deref(),
                             cx,
                         )
                     })
@@ -383,6 +394,7 @@ impl HarnessWorkspace {
         file: &str,
         rows: &std::sync::Arc<Vec<DiffRow>>,
         item: BodyItem,
+        syntax: Option<&RowSyntax>,
         cx: &mut Context<Self>,
     ) -> AnyElement {
         let transparent = Rgba {
@@ -392,7 +404,7 @@ impl HarnessWorkspace {
             a: 0.0,
         };
         let ix = match item {
-            BodyItem::Split(sr) => return self.render_split_item(hx, file, rows, sr, cx),
+            BodyItem::Split(sr) => return self.render_split_item(hx, file, rows, sr, syntax, cx),
             BodyItem::Truncated(n) => {
                 // Never truncate silently — a diff that just stops looks like
                 // the change is smaller than it is.
@@ -614,7 +626,7 @@ impl HarnessWorkspace {
                     .pr_2()
                     .text_color(fg)
                     .whitespace_nowrap()
-                    .child(diff_line_text(hx, r)),
+                    .child(diff_line_text(hx, r, syntax)),
             )
             .into_any_element()
     }
@@ -633,11 +645,12 @@ impl HarnessWorkspace {
         file: &str,
         rows: &std::sync::Arc<Vec<DiffRow>>,
         sr: SplitRow,
+        syntax: Option<&RowSyntax>,
         cx: &mut Context<Self>,
     ) -> AnyElement {
         let (left, right) = match sr {
             SplitRow::Full(ix) => {
-                return self.render_body_item(hx, file, rows, BodyItem::Row(ix), cx);
+                return self.render_body_item(hx, file, rows, BodyItem::Row(ix), syntax, cx);
             }
             SplitRow::Pair { left, right } => (left, right),
         };
@@ -689,9 +702,9 @@ impl HarnessWorkspace {
                 }));
         }
 
-        row.child(self.render_split_half(hx, file, rows, left, false, selected, cx))
+        row.child(self.render_split_half(hx, file, rows, left, false, selected, syntax, cx))
             .child(div().flex_none().w(px(1.0)).h_full().bg(hx.border))
-            .child(self.render_split_half(hx, file, rows, right, true, selected, cx))
+            .child(self.render_split_half(hx, file, rows, right, true, selected, syntax, cx))
             .into_any_element()
     }
 
@@ -712,6 +725,7 @@ impl HarnessWorkspace {
         ix: Option<usize>,
         is_new: bool,
         selected: bool,
+        syntax: Option<&RowSyntax>,
         cx: &mut Context<Self>,
     ) -> AnyElement {
         let transparent = Rgba {
@@ -799,7 +813,7 @@ impl HarnessWorkspace {
                     .pr_2()
                     .text_color(fg)
                     .whitespace_nowrap()
-                    .child(diff_line_text(hx, r)),
+                    .child(diff_line_text(hx, r, syntax)),
             )
             .into_any_element()
     }
@@ -807,21 +821,30 @@ impl HarnessWorkspace {
 
 /// A diff line's text, with the words that changed against its paired line
 /// on a stronger tint of the row's own colour, so an edit inside a long line
-/// is visible without comparing the two lines character by character.
-fn diff_line_text(hx: &HarnessTheme, r: &DiffRow) -> AnyElement {
-    let color = match r.kind {
-        DiffLineKind::Added => hx.green,
-        DiffLineKind::Removed => hx.red,
-        _ => return r.text.clone().into_any_element(),
+/// is visible without comparing the two lines character by character, and
+/// its syntax colours when the file has been highlighted. Syntax colours
+/// replace only the text colour; the row tint and word emphasis stay.
+fn diff_line_text(hx: &HarnessTheme, r: &DiffRow, syntax: Option<&RowSyntax>) -> AnyElement {
+    let emphasis: Vec<(std::ops::Range<usize>, gpui::HighlightStyle)> = match r.kind {
+        DiffLineKind::Added | DiffLineKind::Removed if !r.emphasis.is_empty() => {
+            let color = if r.kind == DiffLineKind::Added {
+                hx.green
+            } else {
+                hx.red
+            };
+            let style = gpui::HighlightStyle {
+                background_color: Some(tint(color, 0.38).into()),
+                ..Default::default()
+            };
+            r.emphasis.iter().map(|range| (range.clone(), style)).collect()
+        }
+        _ => Vec::new(),
     };
-    if r.emphasis.is_empty() {
+    let colours = syntax.map(|s| s.styles(r)).unwrap_or_default();
+    if emphasis.is_empty() && colours.is_empty() {
         return r.text.clone().into_any_element();
     }
-    let style = gpui::HighlightStyle {
-        background_color: Some(tint(color, 0.38).into()),
-        ..Default::default()
-    };
     gpui::StyledText::new(r.text.clone())
-        .with_highlights(r.emphasis.iter().map(|range| (range.clone(), style)))
+        .with_highlights(gpui::combine_highlights(colours, emphasis))
         .into_any_element()
 }

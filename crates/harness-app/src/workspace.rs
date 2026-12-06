@@ -1222,6 +1222,8 @@ pub struct HarnessWorkspace {
     /// Binary files' bodies (sizes and decoded images), like `row_cache` for
     /// text and emptied with it (`clear_body_caches`).
     binary_cache: std::cell::RefCell<HashMap<String, ui::BinaryBody>>,
+    /// Syntax colours per file for the diff body, emptied with `row_cache`.
+    syntax_cache: std::cell::RefCell<HashMap<String, ui::SyntaxState>>,
     /// Where the adapters materialize their extensions and shims.
     state_dir: PathBuf,
     prefs: Prefs,
