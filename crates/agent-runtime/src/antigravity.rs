@@ -145,7 +145,7 @@ impl AgentRuntime for AntigravityRuntime {
             return Ok(());
         }
         let ours = Self::hook_for(&shim);
-        crate::update_agent_hooks(&worktree_root.join(".agents"), |root| {
+        crate::update_agent_hooks(&worktree_root.join(".agents"), crate::HooksFileAt::Checkout, |root| {
             let map = root
                 .as_object_mut()
                 .expect("update_agent_hooks hands over an object");

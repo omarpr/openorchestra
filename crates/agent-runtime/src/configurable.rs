@@ -239,7 +239,7 @@ impl ConfigurableRuntime {
             quote(self.kind.as_str())
         );
         let command = format!("{marker}{}; fi", quote(&shim.to_string_lossy()));
-        crate::update_agent_hooks(&home, |root| {
+        crate::update_agent_hooks(&home, crate::HooksFileAt::UserConfig, |root| {
             let root = root.as_object_mut().expect("validated hooks object");
             root.entry("version").or_insert(json!(1));
             let hooks = root

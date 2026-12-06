@@ -616,6 +616,7 @@ impl HarnessWorkspace {
             .map(|w| w.repo_root.clone())
             .unwrap_or_else(|| root.clone());
         let file = pr_feedback_path(&self.data_dir, &slug, worktree_id);
+        let data_dir = self.data_dir.clone();
         let sending = format!("{task_id}/{worktree_id}");
         self.pr_news_sending.insert(sending.clone());
         cx.notify();
@@ -658,10 +659,9 @@ impl HarnessWorkspace {
             let at = file.clone();
             let written = cx
                 .background_spawn(async move {
-                    if let Some(dir) = at.parent() {
-                        std::fs::create_dir_all(dir)?;
-                    }
-                    std::fs::write(&at, markdown)
+                    // In a folder agents can write: opened without
+                    // following a link, and the file is private.
+                    os_compat::private_fs::write_private_under(&data_dir, &at, markdown.as_bytes())
                 })
                 .await;
             let result = match written {

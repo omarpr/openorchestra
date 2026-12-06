@@ -29,7 +29,6 @@
 //! field and falls back to a safe state rather than failing, since a shim that
 //! errors would make the agent look broken.
 
-use std::fs;
 use std::io;
 use std::path::{Path, PathBuf};
 
@@ -85,14 +84,7 @@ impl ClaudeCodeRuntime {
     pub fn materialize_shim(&self) -> io::Result<PathBuf> {
         crate::install_remote_tab_helper(&self.state_dir)?;
         let path = self.shim_path();
-        if fs::read_to_string(&path).is_ok_and(|existing| existing == SHIM) {
-            return Ok(path);
-        }
-        let dir = path.parent().expect("shim path always has a parent");
-        fs::create_dir_all(dir)?;
-        let tmp = dir.join(format!(".{SHIM_FILENAME}.tmp"));
-        fs::write(&tmp, SHIM)?;
-        fs::rename(&tmp, &path)?;
+        crate::install_shim(&path, SHIM)?;
         Ok(path)
     }
 

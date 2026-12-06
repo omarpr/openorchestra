@@ -99,10 +99,7 @@ impl PiRuntime {
             if fs::read_to_string(&path).is_ok_and(|existing| existing == *contents) {
                 continue; // already current — the common case
             }
-            fs::create_dir_all(&dir)?;
-            let tmp = dir.join(format!(".{name}.tmp"));
-            fs::write(&tmp, contents)?;
-            fs::rename(&tmp, &path)?;
+            crate::install_shim(&path, contents)?;
         }
         Ok(())
     }

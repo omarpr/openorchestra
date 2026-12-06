@@ -2646,9 +2646,10 @@ pub(crate) fn resume_line(result: &Path, prompt: &Path) -> String {
     )
 }
 
-/// Write the user's answer to `answer_path` exactly as they wrote it.
+/// Write the user's answer to `answer_path` exactly as they wrote it, in
+/// the stage folder without following a link ([`::factory::write_stage_file`]).
 fn write_answer(answer_path: &Path, text: &str) -> std::io::Result<()> {
-    std::fs::write(answer_path, text)
+    ::factory::write_stage_file(answer_path, text.as_bytes())
 }
 
 /// What to do when the agent a line was about to be typed to is gone.
@@ -7727,7 +7728,7 @@ impl HarnessWorkspace {
         live.probe = ResultProbe::new();
         live.idle_since = None;
         let correction_path = result_path.with_file_name("correction.md");
-        if let Err(e) = std::fs::write(&correction_path, format!("{message}\n")) {
+        if let Err(e) = ::factory::write_stage_file(&correction_path, format!("{message}\n").as_bytes()) {
             live.run
                 .foreman_failed(&format!("could not write the correction ({e})"), &now);
             return self.factory_failed(run_id, cx);
@@ -9320,8 +9321,8 @@ impl HarnessWorkspace {
                     };
                     let written = text.clone();
                     cx.background_spawn(async move {
-                        let written = std::fs::create_dir_all(&dir)
-                            .and_then(|()| std::fs::write(dir.join("ci-failures.md"), &written));
+                        let written =
+                            ::factory::write_stage_file(&dir.join("ci-failures.md"), written.as_bytes());
                         if let Err(e) = written {
                             log::warn!("could not write {}: {e}", dir.display());
                         }

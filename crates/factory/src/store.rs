@@ -7,7 +7,7 @@ use std::io::{self, Write};
 use std::path::{Path, PathBuf};
 use std::time::SystemTime;
 
-use tempfile::NamedTempFile;
+use os_compat::private_fs::PrivateDir;
 
 use crate::blueprint::{is_plain_stage_name, Blueprint, BlueprintError};
 use crate::result::{parse_result, StageResult};
@@ -18,29 +18,23 @@ pub fn runs_dir(tasks_root: &Path, task_slug: &str) -> PathBuf {
     tasks_root.join(task_slug).join("factory")
 }
 
-/// Atomically write `<runs_dir>/<run.id>/run.json`.
+/// Run `run_id`'s folder, opened (made 0700 when missing) without
+/// following a link at it or at `runs_dir`: both sit in the task's folder,
+/// where agents can write. The task folder holding `runs_dir` is trusted.
+fn open_run_dir(runs_dir: &Path, run_id: &str) -> io::Result<PrivateDir> {
+    PrivateDir::open_tail(runs_dir)?.subdir(run_id)
+}
+
+/// Atomically write `<runs_dir>/<run.id>/run.json` (mode 0600).
 pub fn save_run(runs_dir: &Path, run: &Run) -> io::Result<()> {
-    let dir = runs_dir.join(&run.id);
-    fs::create_dir_all(&dir)?;
     let json = serde_json::to_vec_pretty(run).map_err(io::Error::other)?;
-    let mut tmp = NamedTempFile::new_in(&dir)?;
-    tmp.write_all(&json)?;
-    tmp.as_file().sync_all()?;
-    tmp.persist(dir.join("run.json")).map_err(|e| e.error)?;
-    Ok(())
+    open_run_dir(runs_dir, &run.id)?.replace("run.json", &json)
 }
 
 /// Atomically write the run's own complete blueprint to
-/// `<runs_dir>/<run_id>/blueprint.yaml`.
+/// `<runs_dir>/<run_id>/blueprint.yaml` (mode 0600).
 pub fn save_blueprint_snapshot(runs_dir: &Path, run_id: &str, bp: &Blueprint) -> io::Result<()> {
-    let dir = runs_dir.join(run_id);
-    fs::create_dir_all(&dir)?;
-    let mut tmp = NamedTempFile::new_in(&dir)?;
-    tmp.write_all(bp.to_yaml().as_bytes())?;
-    tmp.as_file().sync_all()?;
-    tmp.persist(dir.join("blueprint.yaml"))
-        .map_err(|e| e.error)?;
-    Ok(())
+    open_run_dir(runs_dir, run_id)?.replace("blueprint.yaml", bp.to_yaml().as_bytes())
 }
 
 /// The run's blueprint snapshot. `Ok(None)` when there is none; any other
@@ -81,10 +75,9 @@ pub fn keep_prompt(
     prompt: &str,
 ) -> io::Result<PathBuf> {
     let path = kept_prompt_path(runs_dir, run_id, stage, attempt);
-    if let Some(parent) = path.parent() {
-        fs::create_dir_all(parent)?;
-    }
-    fs::write(&path, prompt)?;
+    open_run_dir(runs_dir, run_id)?
+        .subdir(format!("{stage}-{attempt}"))?
+        .replace("prompt.md", prompt.as_bytes())?;
     Ok(path)
 }
 
@@ -93,13 +86,7 @@ pub fn keep_prompt(
 /// open. `Ok(None)` when another holder (another app instance) has it.
 /// `run.json` itself is replaced on every save, so it cannot carry a lock.
 pub fn lease_run(runs_dir: &Path, run_id: &str) -> io::Result<Option<fs::File>> {
-    let dir = runs_dir.join(run_id);
-    fs::create_dir_all(&dir)?;
-    let file = fs::OpenOptions::new()
-        .create(true)
-        .truncate(false)
-        .write(true)
-        .open(dir.join("run.lock"))?;
+    let file = open_run_dir(runs_dir, run_id)?.open_lock("run.lock")?;
     match file.try_lock() {
         Ok(()) => Ok(Some(file)),
         Err(fs::TryLockError::WouldBlock) => Ok(None),
@@ -220,27 +207,44 @@ pub fn prepare_stage_dir(
         ));
     }
     crate::skills::no_links_in_harness(stage_cwd, &inside)?;
-    fs::create_dir_all(dir)?;
+    // Every folder from the worktree down is opened without following a
+    // link (one swapped in after the check above included), and the files
+    // are made in the open folder.
+    let rel = dir.strip_prefix(stage_cwd).map_err(io::Error::other)?;
+    let folder = PrivateDir::open(stage_cwd, rel)?;
     let prompt_path = dir.join("prompt.md");
     let result_path = dir.join("result.json");
     // Whatever is at `prompt.md` goes (a link itself, not its target), and
     // the prompt is a new file: `create_new` follows no link put back since.
-    match fs::remove_file(&prompt_path) {
-        Ok(()) => {}
-        Err(e) if e.kind() == io::ErrorKind::NotFound => {}
-        Err(e) => return Err(e),
-    }
-    fs::OpenOptions::new()
-        .write(true)
-        .create_new(true)
-        .open(&prompt_path)?
+    folder.remove_file("prompt.md")?;
+    folder
+        .create_new("prompt.md", 0o600)?
         .write_all(prompt.as_bytes())?;
-    match fs::remove_file(&result_path) {
-        Ok(()) => {}
-        Err(e) if e.kind() == io::ErrorKind::NotFound => {}
-        Err(e) => return Err(e),
-    }
+    folder.remove_file("result.json")?;
     Ok((prompt_path, result_path))
+}
+
+/// Write `bytes` to the file at `path` in a stage folder (or anywhere in a
+/// worktree's `.harness`), private: every folder from the worktree down is
+/// opened without following a link (missing ones are made 0700), and the
+/// file is replaced inside the open folder. Outside a `.harness`, the
+/// file's folder is opened that way from its parent.
+pub fn write_stage_file(path: &Path, bytes: &[u8]) -> io::Result<()> {
+    let parent = path.parent().unwrap_or(Path::new(""));
+    let harness = parent
+        .ancestors()
+        .find(|a| a.file_name().is_some_and(|n| n == ".harness"));
+    let name = path.file_name().ok_or_else(|| {
+        io::Error::new(io::ErrorKind::InvalidInput, format!("{} names no file", path.display()))
+    })?;
+    let dir = match harness.and_then(Path::parent) {
+        Some(worktree) => {
+            let rel = parent.strip_prefix(worktree).map_err(io::Error::other)?;
+            PrivateDir::open(worktree, rel)?
+        }
+        None => PrivateDir::open_tail(parent)?,
+    };
+    dir.replace(name, bytes)
 }
 
 /// Reads a result file only once it has stopped changing between polls, so a
@@ -577,5 +581,61 @@ mod tests {
         let runs = load_runs(dir.path());
         assert_eq!(runs.len(), 1);
         assert_eq!(runs[0].id, "run-1");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn run_files_are_private_and_never_written_through_a_link() {
+        use std::os::unix::fs::{symlink, PermissionsExt};
+        let mode = |p: &Path| fs::symlink_metadata(p).unwrap().permissions().mode() & 0o777;
+        let tmp = tempfile::tempdir().unwrap();
+        let runs = runs_dir(tmp.path(), "task");
+        save_run(&runs, &run("r1", "2026-01-01T00:00:00Z")).unwrap();
+        save_blueprint_snapshot(&runs, "r1", &Blueprint::builtin()).unwrap();
+        let prompt = keep_prompt(&runs, "r1", "plan", 1, "do it").unwrap();
+        let lease = lease_run(&runs, "r1").unwrap();
+        assert!(lease.is_some());
+        for file in [runs.join("r1").join("run.json"), runs.join("r1").join("blueprint.yaml"), prompt.clone(), runs.join("r1").join("run.lock")] {
+            assert_eq!(mode(&file), 0o600, "{}", file.display());
+        }
+        for dir in [runs.clone(), runs.join("r1"), prompt.parent().unwrap().to_path_buf()] {
+            assert_eq!(mode(&dir), 0o700, "{}", dir.display());
+        }
+
+        // Links in place of a run's folder, a stage folder and the lock.
+        let elsewhere = tmp.path().join("elsewhere");
+        fs::create_dir(&elsewhere).unwrap();
+        symlink(&elsewhere, runs.join("r2")).unwrap();
+        assert!(save_run(&runs, &run("r2", "2026-01-01T00:00:00Z")).is_err());
+        assert!(save_blueprint_snapshot(&runs, "r2", &Blueprint::builtin()).is_err());
+        assert!(lease_run(&runs, "r2").is_err());
+        symlink(&elsewhere, runs.join("r1").join("build-1")).unwrap();
+        assert!(keep_prompt(&runs, "r1", "build", 1, "x").is_err());
+        let outside = tmp.path().join("outside.lock");
+        fs::create_dir_all(runs.join("r3")).unwrap();
+        symlink(&outside, runs.join("r3").join("run.lock")).unwrap();
+        assert!(lease_run(&runs, "r3").is_err());
+        assert!(!outside.exists(), "a lock made through a link");
+        assert_eq!(fs::read_dir(&elsewhere).unwrap().count(), 0);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn stage_files_are_private_and_never_written_through_a_link() {
+        use std::os::unix::fs::{symlink, PermissionsExt};
+        let tmp = tempfile::tempdir().unwrap();
+        let wt = tmp.path().join("wt");
+        let dir = stage_dir(&wt, "r1", "plan", 1);
+        write_stage_file(&dir.join("answer.md"), b"yes").unwrap();
+        let mode = fs::metadata(dir.join("answer.md")).unwrap().permissions().mode() & 0o777;
+        assert_eq!(mode, 0o600);
+        let elsewhere = tmp.path().join("elsewhere");
+        fs::create_dir(&elsewhere).unwrap();
+        let other = tmp.path().join("other");
+        fs::create_dir_all(other.join(".harness")).unwrap();
+        symlink(&elsewhere, other.join(".harness").join("factory")).unwrap();
+        let linked = stage_dir(&other, "r1", "plan", 1).join("correction.md");
+        assert!(write_stage_file(&linked, b"x").is_err());
+        assert_eq!(fs::read_dir(&elsewhere).unwrap().count(), 0);
     }
 }

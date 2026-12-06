@@ -305,3 +305,57 @@ pub fn diff_base_ref<R: CommandRunner>(
     let default = git.default_branch(repo_root)?;
     Ok(format!("origin/{default}"))
 }
+
+#[cfg(all(test, unix))]
+mod private_state_tests {
+    use super::*;
+    use std::fs;
+    use std::os::unix::fs::PermissionsExt;
+    use std::path::Path;
+
+    fn mode(path: &Path) -> u32 {
+        fs::symlink_metadata(path).unwrap().permissions().mode() & 0o777
+    }
+
+    #[test]
+    fn state_files_written_under_the_data_folder_are_private() {
+        let tmp = tempfile::tempdir().unwrap();
+        let data = tmp.path().join("state");
+        let registry = Registry::new_at(data.join("registry.json"));
+        registry.save().unwrap();
+        TaskStore::new_at(data.join("tasks.json")).save().unwrap();
+        HookTrust::approve(&data, "/repo", "print").unwrap();
+        let pair = ready_pairs().first().unwrap();
+        write_ready_pair(&data, "app", pair).unwrap();
+        ensure_hook_script(HookScriptPhase::Setup, &data, "app").unwrap();
+        for file in [
+            data.join("registry.json"),
+            data.join("tasks.json"),
+            HookTrust::path(&data),
+            local_hooks_path(&data, "app"),
+        ] {
+            assert_eq!(mode(&file), 0o600, "{}", file.display());
+        }
+        for script in [HookScriptPhase::Start, HookScriptPhase::Stop, HookScriptPhase::Setup] {
+            let path = hook_script_path(script, &data, "app");
+            assert_eq!(mode(&path), 0o700, "{}", path.display());
+        }
+        for dir in [data.join("hooks"), local_hooks_base(&data, "app")] {
+            assert_eq!(mode(&dir), 0o700, "{}", dir.display());
+        }
+    }
+
+    #[test]
+    fn task_folders_made_during_a_session_are_private() {
+        let tmp = tempfile::tempdir().unwrap();
+        let tasks = tmp.path().join("state").join("tasks");
+        write_task_brief(&tasks, "one", "do it", &[]).unwrap();
+        let ticket = LinearTicketRef { id: "i".into(), identifier: "ENG-1".into(), url: "https://x".into() };
+        write_task_linear(&tasks, "two", Some(&ticket)).unwrap();
+        let issue = GithubIssueRef { repo: "o/r".into(), number: 1, url: "https://x".into(), repo_dir: "/r".into() };
+        write_task_github(&tasks, "three", Some(&issue)).unwrap();
+        for dir in [tasks.clone(), tasks.join("one"), tasks.join("two"), tasks.join("three")] {
+            assert_eq!(mode(&dir), 0o700, "{}", dir.display());
+        }
+    }
+}

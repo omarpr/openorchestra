@@ -438,7 +438,7 @@ fn install_shim(target: &Path, contents: &str) -> std::io::Result<()> {
         return Ok(());
     }
     let dir = target.parent().expect("shim path has a parent");
-    std::fs::create_dir_all(dir)?;
+    os_compat::private_fs::create_private_dirs(dir)?;
     let mut tmp = tempfile::NamedTempFile::new_in(dir)?;
     tmp.write_all(contents.as_bytes())?;
     persist_shim(tmp, target, contents)
@@ -530,21 +530,33 @@ pub(crate) fn read_checkout_settings(
     }
 }
 
+/// Where a hooks file [`update_agent_hooks`] writes sits, which decides how
+/// a link there is treated.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum HooksFileAt {
+    /// The user's own global config (`~/.codex`, `~/.cursor`): a linked
+    /// file is written through to the file it points at, keeping its mode
+    /// ([`replace_user_config`]).
+    UserConfig,
+    /// A checkout: a link there is replaced, never written through
+    /// ([`install_shim`]).
+    Checkout,
+}
+
 /// Update a user hooks file atomically, keeping concurrent launches from
 /// replacing each other's registrations.
 fn update_agent_hooks(
     dir: &Path,
+    at: HooksFileAt,
     update: impl FnOnce(&mut serde_json::Value) -> std::io::Result<()>,
 ) -> std::io::Result<()> {
     use std::fs;
     use std::io;
 
-    fs::create_dir_all(dir)?;
-    let lock = fs::OpenOptions::new()
-        .create(true)
-        .truncate(false)
-        .write(true)
-        .open(dir.join(".openorchestra-hooks.lock"))?;
+    // The folder is taken as it is (a linked config folder is the user's
+    // choice); a link at the lock's own name is refused, not followed.
+    let lock = os_compat::private_fs::PrivateDir::open(dir, Path::new(""))?
+        .open_lock(".openorchestra-hooks.lock")?;
     lock.lock()?;
     let path = dir.join("hooks.json");
     let existing = match fs::read_to_string(&path) {
@@ -571,9 +583,38 @@ fn update_agent_hooks(
     let previous = root.clone();
     update(&mut root)?;
     if root != previous {
-        install_shim(&path, &(serde_json::to_string_pretty(&root)? + "\n"))?;
+        let text = serde_json::to_string_pretty(&root)? + "\n";
+        match at {
+            HooksFileAt::UserConfig => replace_user_config(&path, &text)?,
+            HooksFileAt::Checkout => install_shim(&path, &text)?,
+        }
     }
     Ok(())
+}
+
+/// Replace a config file the user owns (`~/.codex/config.toml`, a global
+/// `hooks.json`) with `text` in one step, as the user keeps it: a linked
+/// file is written through to the file it points at (the link stays), and
+/// the file keeps its mode. The new text goes to a fresh, randomly named
+/// temp file beside the target, renamed over it.
+pub(crate) fn replace_user_config(file: &Path, text: &str) -> std::io::Result<()> {
+    use std::io::Write as _;
+
+    let target = std::fs::canonicalize(file).unwrap_or_else(|_| file.to_path_buf());
+    let dir = target.parent().ok_or_else(|| {
+        std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            format!("{} has no folder", target.display()),
+        )
+    })?;
+    std::fs::create_dir_all(dir)?;
+    let mut tmp = tempfile::NamedTempFile::new_in(dir)?;
+    tmp.write_all(text.as_bytes())?;
+    if let Ok(meta) = std::fs::metadata(&target) {
+        tmp.as_file().set_permissions(meta.permissions())?;
+    }
+    tmp.as_file().sync_all()?;
+    persist_shim(tmp, &target, text)
 }
 
 /// The default launch command for a kind, as one displayable line — e.g.

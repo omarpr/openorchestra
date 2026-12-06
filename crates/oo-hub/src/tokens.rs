@@ -63,7 +63,7 @@ impl TokenStore {
     /// sure the folder and file are private. A file that doesn't parse is
     /// treated as empty: those agents lose their identity, nothing more.
     pub fn load(dir: &Path) -> io::Result<Self> {
-        fs::create_dir_all(dir)?;
+        os_compat::private_fs::create_private_dirs(dir)?;
         restrict_dir(dir)?;
         let path = dir.join(FILE_NAME);
         let entries = match fs::read_to_string(&path) {
@@ -153,7 +153,7 @@ impl TokenStore {
 
     /// Temp file then rename, so a reader never sees a half-written file.
     fn save(&self) -> io::Result<()> {
-        fs::create_dir_all(&self.dir)?;
+        os_compat::private_fs::create_private_dirs(&self.dir)?;
         restrict_dir(&self.dir)?;
         let body = serde_json::to_vec_pretty(&TokenFile {
             tokens: self.entries.clone(),

@@ -446,7 +446,7 @@ pub(crate) fn load_prefs(path: &Path) -> Prefs {
 
 pub(crate) fn save_prefs_to(path: &Path, prefs: &Prefs) {
     if let Some(parent) = path.parent() {
-        let _ = std::fs::create_dir_all(parent);
+        let _ = os_compat::private_fs::create_private_dirs(parent);
     }
     // Older builds reject an unknown `tool_tab` and would reset every pref.
     let mut on_disk = prefs.clone();
@@ -475,7 +475,7 @@ pub(crate) fn load_repos(path: &Path) -> Vec<PathBuf> {
 
 pub(crate) fn save_repos(path: &Path, repos: &[PathBuf]) {
     if let Some(parent) = path.parent() {
-        let _ = std::fs::create_dir_all(parent);
+        let _ = os_compat::private_fs::create_private_dirs(parent);
     }
     if let Ok(json) = serde_json::to_string_pretty(repos)
         && let Err(e) = crate::state_files::write_private(path, json.as_bytes())

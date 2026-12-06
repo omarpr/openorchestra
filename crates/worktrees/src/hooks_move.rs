@@ -294,16 +294,22 @@ fn remove_empty_dirs(dir: &Path) {
     let _ = fs::remove_dir(dir);
 }
 
-/// Copy `from` to `to`, keeping its permissions (the executable bit), never
-/// writing through a symlink already at `to`.
+/// Copy `from` to `to`, keeping its owner's permissions (the executable
+/// bit) but no one else's, never writing through a symlink already at `to`.
+/// Missing folders are made 0700.
 fn copy_file(from: &Path, to: &Path) -> std::io::Result<()> {
     if let Some(parent) = to.parent() {
-        fs::create_dir_all(parent)?;
+        os_compat::private_fs::create_private_dirs(parent)?;
     }
-    if fs::symlink_metadata(to).is_ok_and(|m| m.file_type().is_symlink()) {
-        fs::remove_file(to)?;
-    }
-    fs::copy(from, to).map(|_| ())
+    let bytes = fs::read(from)?;
+    #[cfg(unix)]
+    let mode = {
+        use std::os::unix::fs::PermissionsExt;
+        fs::metadata(from)?.permissions().mode() & 0o700
+    };
+    #[cfg(not(unix))]
+    let mode = 0o600;
+    os_compat::private_fs::write_new_file(to, &bytes, mode)
 }
 
 /// Move a project's scripts from its folder (`<repo_root>/.openorchestra/`)
@@ -402,8 +408,7 @@ pub fn move_repo_hooks_home<R: CommandRunner>(
     for dir in emptied.iter().rev() {
         let _ = fs::remove_dir(base.join(dir));
     }
-    let _ = fs::create_dir_all(&home_base);
-    let _ = fs::write(&marker, files_print(&base, &left));
+    let _ = os_compat::private_fs::write_private(&marker, files_print(&base, &left).as_bytes());
     report
 }
 

@@ -30,8 +30,7 @@ mod scope;
 mod tokens;
 
 use std::collections::HashMap;
-use std::fs::OpenOptions;
-use std::io::{self, Write};
+use std::io;
 use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -1488,16 +1487,10 @@ impl Hub {
         buf.push(b'\n');
         let path = audit_path(&self.data_dir, &task.task_id, &task.slug);
         let _g = lock(&self.audit_lock);
-        let res = path
-            .parent()
-            .map_or(Ok(()), std::fs::create_dir_all)
-            .and_then(|()| {
-                OpenOptions::new()
-                    .create(true)
-                    .append(true)
-                    .open(&path)?
-                    .write_all(&buf)
-            });
+        // The task's folder (or the worktree's state folder) is one agents
+        // can write in: every folder from the data folder down is opened
+        // without following a link, and the log is private.
+        let res = os_compat::private_fs::append_private_under(&self.data_dir, &path, &buf);
         if let Err(e) = res {
             eprintln!("[oo-hub] audit {}: {e}", task.slug);
         }

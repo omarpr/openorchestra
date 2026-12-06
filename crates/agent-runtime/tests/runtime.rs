@@ -96,6 +96,13 @@ fn pi_materializes_the_embedded_extension_on_spawn() {
         written.contains("status.json"),
         "extension must be the one that writes the status file"
     );
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let mode = |p: &Path| fs::metadata(p).unwrap().permissions().mode() & 0o777;
+        assert_eq!(mode(&pi.asset_dir()), 0o700);
+        assert_eq!(mode(&pi.extension_path()), 0o600);
+    }
 }
 
 #[test]

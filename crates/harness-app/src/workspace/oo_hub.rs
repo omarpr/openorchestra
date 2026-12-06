@@ -1540,12 +1540,13 @@ impl HarnessWorkspace {
         let file = helpers_dir.join(format!("{}.md", req.id));
         let (turn, to_file) = helper_turn(&prompt, &file);
         let prompt_file = if to_file {
-            let written = file
-                .parent()
-                .map_or(Ok(()), std::fs::create_dir_all)
-                .and_then(|()| std::fs::write(&file, &prompt));
+            // In a folder agents can write: every folder from the data
+            // folder down is opened without following a link.
+            let written =
+                os_compat::private_fs::write_private_under(&self.data_dir, &file, prompt.as_bytes());
+            // A refused write leaves nothing behind, and a path through a
+            // link is not one to remove.
             if let Err(e) = written {
-                let _ = std::fs::remove_file(&file);
                 return Err(format!("could not save its request: {e}"));
             }
             Some(file)

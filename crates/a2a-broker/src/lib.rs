@@ -100,7 +100,7 @@ impl BrokerState {
         on_change: Option<crossbeam_channel::Sender<()>>,
         on_inbox: Option<crossbeam_channel::Sender<InboxDelivery>>,
     ) -> std::io::Result<Self> {
-        std::fs::create_dir_all(&config.a2a_dir)?;
+        os_compat::private_fs::PrivateDir::open_tail(&config.a2a_dir)?;
         let audit = AuditLog::open(config.a2a_dir.join("audit.jsonl"))?;
         Ok(BrokerState {
             config,

@@ -1077,7 +1077,7 @@ impl HarnessWorkspace {
             // No visible session to drive — run once and report.
             let mut errors = Vec::new();
             if let Some(task_dir) = &task_dir {
-                let _ = std::fs::create_dir_all(task_dir);
+                let _ = os_compat::private_fs::create_private_dirs(task_dir);
                 if let Err(e) =
                     task_hooks.run_setup(self.manager.git().runner(), task_dir, &member_paths)
                 {

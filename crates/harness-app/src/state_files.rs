@@ -10,68 +10,95 @@
 //! leaves a truncated `prefs.json` that silently resets every setting.
 
 use std::fs;
-use std::io::{self, Write};
-use std::path::Path;
+use std::io;
+use std::path::{Path, PathBuf};
 
-/// Restrict the state folder to this user. Called at startup, which also
-/// fixes installs whose folder was created with default permissions.
+/// Folders of the state folder the repair pass leaves alone: worktrees are
+/// the user's projects (their files keep their own modes), and language
+/// servers are downloaded programs.
+const NOT_REPAIRED: &[&str] = &["worktrees", "language-servers"];
+
+/// Whether the repair pass leaves `path` alone: a [`NOT_REPAIRED`] folder,
+/// or an environment's `state/` folder (`HARNESS_ENV_DIR`), which holds
+/// what the project's own start scripts keep.
+fn not_repaired(dir: &Path, path: &Path) -> bool {
+    if NOT_REPAIRED.iter().any(|name| path == dir.join(name)) {
+        return true;
+    }
+    path.file_name().is_some_and(|n| n == "state")
+        && path.parent().and_then(Path::parent) == Some(dir.join("environments").as_path())
+}
+
+/// How much the repair pass looks at: each folder directly in the state
+/// folder and each one in those (a task's folder, say) gets its own share,
+/// so a huge folder an agent left can't keep the others from being
+/// repaired, and the whole walk stops at an overall limit, so it always
+/// ends.
+const REPAIR_LIMITS: os_compat::private_fs::Limits = os_compat::private_fs::Limits {
+    share: 20_000,
+    total: 200_000,
+};
+
+/// Restrict the state folder itself to this user. Called at startup, which
+/// also fixes installs whose folder was created with default permissions;
+/// what is below it is repaired by [`repair_in_background`].
 pub fn secure_dir(dir: &Path) -> io::Result<()> {
     fs::create_dir_all(dir)?;
     #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt;
         fs::set_permissions(dir, fs::Permissions::from_mode(0o700))?;
-        // State files an older build wrote world-readable: tighten them now
-        // rather than waiting for each one's next save. Top level only — the
-        // subfolders hold worktrees, whose files keep their own modes.
-        for entry in fs::read_dir(dir)?.flatten() {
-            if entry.file_type().is_ok_and(|t| t.is_file()) {
-                let _ = fs::set_permissions(entry.path(), fs::Permissions::from_mode(0o600));
-            }
-        }
     }
     Ok(())
 }
 
-/// Write `bytes` to `path` readable by this user only, atomically.
-pub fn write_private(path: &Path, bytes: &[u8]) -> io::Result<()> {
-    if let Some(parent) = path.parent() {
-        fs::create_dir_all(parent)?;
+/// State an older build wrote open to others: take group and other access
+/// off what is below `dir` now rather than waiting for each file's next
+/// save. Never through a link, never into a repository, worktrees or
+/// downloaded language servers. Runs on a thread of its own, so a large
+/// state folder never holds up a launch.
+pub fn repair_in_background(dir: PathBuf) -> Option<std::thread::JoinHandle<()>> {
+    let shown = dir.display().to_string();
+    std::thread::Builder::new()
+        .name("state-repair".into())
+        .spawn(move || repair(&dir))
+        .map_err(|e| log::warn!("could not start repairing {shown}: {e}"))
+        .ok()
+}
+
+fn repair(dir: &Path) {
+    let walk = os_compat::private_fs::tighten_tree(dir, &|p: &Path| not_repaired(dir, p), REPAIR_LIMITS);
+    if walk.total_cut {
+        log::warn!(
+            "{} holds more than {} entries; only the first were made private",
+            dir.display(),
+            REPAIR_LIMITS.total
+        );
+    } else if walk.share_cut {
+        log::warn!(
+            "a folder in {} holds more than {} entries; only the first were made private",
+            dir.display(),
+            REPAIR_LIMITS.share
+        );
     }
-    let name = path
-        .file_name()
-        .map(|n| n.to_string_lossy().into_owned())
-        .unwrap_or_else(|| "state".into());
-    let tmp = path.with_file_name(format!(".{name}.{}.tmp", std::process::id()));
-    let _ = fs::remove_file(&tmp);
-    {
-        let mut f = open_private(&tmp)?;
-        f.write_all(bytes)?;
-        f.sync_all()?;
-    }
-    fs::rename(&tmp, path).inspect_err(|_| {
-        let _ = fs::remove_file(&tmp);
+}
+
+/// [`secure_dir`] on the state folder at launch: `None` when it worked,
+/// else the error note to show (the app carries on either way).
+pub fn securing_note(dir: &Path) -> Option<String> {
+    secure_dir(dir).err().map(|e| {
+        format!(
+            "Could not make {} private, so other accounts on this computer may be able to read it: {e}.",
+            dir.display()
+        )
     })
 }
 
-#[cfg(unix)]
-fn open_private(path: &Path) -> io::Result<fs::File> {
-    use std::os::unix::fs::OpenOptionsExt;
-    // create_new: never write through something already sitting at the temp
-    // path, such as a symlink planted there.
-    fs::OpenOptions::new()
-        .write(true)
-        .create_new(true)
-        .mode(0o600)
-        .open(path)
-}
-
-#[cfg(not(unix))]
-fn open_private(path: &Path) -> io::Result<fs::File> {
-    fs::OpenOptions::new()
-        .write(true)
-        .create_new(true)
-        .open(path)
+/// Write `bytes` to `path` readable by this user only, atomically; missing
+/// folders are made 0700. For the app's own folders: in a folder an agent
+/// can write, use [`os_compat::private_fs::write_private_under`].
+pub fn write_private(path: &Path, bytes: &[u8]) -> io::Result<()> {
+    os_compat::private_fs::write_private(path, bytes)
 }
 
 #[cfg(all(test, unix))]
@@ -105,5 +132,64 @@ mod tests {
             .filter(|e| e.file_name().to_string_lossy().ends_with(".tmp"))
             .collect();
         assert!(leftovers.is_empty());
+    }
+
+    #[test]
+    fn a_launch_leaves_the_apps_state_private_but_not_worktrees_or_links() {
+        use std::os::unix::fs::symlink;
+        let tmp = tempfile::tempdir().unwrap();
+        let dir = tmp.path().join(".openorchestra");
+        // What an older build left: open folders and files below the root.
+        let run = dir.join("tasks").join("t").join("factory").join("r1");
+        fs::create_dir_all(&run).unwrap();
+        fs::create_dir_all(dir.join("worktrees").join("app").join("w")).unwrap();
+        fs::create_dir_all(dir.join("language-servers").join("x")).unwrap();
+        let json = run.join("run.json");
+        let script = dir.join("hooks").join("app").join("scripts").join("setup.sh");
+        fs::create_dir_all(script.parent().unwrap()).unwrap();
+        let in_worktree = dir.join("worktrees").join("app").join("w").join("main.rs");
+        let server = dir.join("language-servers").join("x").join("bin");
+        let env_state = dir.join("environments").join("oo-t-web").join("state");
+        fs::create_dir_all(&env_state).unwrap();
+        let env_data = env_state.join("db.sqlite");
+        let env_report = dir.join("environments").join("oo-t-web").join("report");
+        let outside = tmp.path().join("outside.txt");
+        for f in [&json, &script, &in_worktree, &server, &env_data, &env_report, &outside] {
+            fs::write(f, "x").unwrap();
+            fs::set_permissions(f, fs::Permissions::from_mode(0o644)).unwrap();
+        }
+        fs::set_permissions(&script, fs::Permissions::from_mode(0o755)).unwrap();
+        symlink(&outside, run.join("link")).unwrap();
+        for d in [dir.join("tasks"), run.clone(), dir.join("worktrees").join("app")] {
+            fs::set_permissions(&d, fs::Permissions::from_mode(0o755)).unwrap();
+        }
+        // A file written now, into folders that are not there yet.
+        let notes = dir.join("review").join("app").join("notes.md");
+        secure_dir(&dir).unwrap();
+        assert_eq!(mode(&json), 0o644, "the launch itself does not walk the state folder");
+        repair_in_background(dir.clone()).expect("a repair thread").join().unwrap();
+        write_private(&notes, b"notes").unwrap();
+
+        assert_eq!(mode(&dir), 0o700);
+        assert_eq!(mode(&json), 0o600);
+        assert_eq!(mode(&notes), 0o600);
+        assert_eq!(mode(&script), 0o700, "a script stays runnable");
+        for d in [dir.join("tasks"), run.clone(), dir.join("review"), dir.join("review").join("app")] {
+            assert_eq!(mode(&d), 0o700, "{}", d.display());
+        }
+        assert_eq!(mode(&in_worktree), 0o644, "worktrees keep their own modes");
+        assert_eq!(mode(&dir.join("worktrees").join("app")), 0o755);
+        assert_eq!(mode(&server), 0o644, "downloaded servers are left alone");
+        assert_eq!(mode(&env_data), 0o644, "an environment's own state is left alone");
+        assert_eq!(mode(&env_report), 0o600);
+        assert_eq!(mode(&outside), 0o644, "a link is not followed");
+    }
+
+    #[test]
+    fn a_root_that_cannot_be_made_private_is_an_error() {
+        let tmp = tempfile::tempdir().unwrap();
+        let file = tmp.path().join("home");
+        fs::write(&file, "not a folder").unwrap();
+        assert!(secure_dir(&file.join(".openorchestra")).is_err());
     }
 }

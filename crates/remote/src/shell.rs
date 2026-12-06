@@ -152,7 +152,7 @@ fn shell_dir(state_dir: &Path) -> PathBuf {
 /// Create `dir` if needed and make it owner-only (fixing one made earlier
 /// with looser permissions).
 fn private_dir(dir: &Path) -> io::Result<()> {
-    fs::create_dir_all(dir)?;
+    os_compat::private_fs::create_private_dirs(dir)?;
     fs::set_permissions(dir, fs::Permissions::from_mode(0o700))
 }
 

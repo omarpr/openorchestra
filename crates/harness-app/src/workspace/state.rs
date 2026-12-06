@@ -279,7 +279,7 @@ impl HarnessWorkspace {
             .task_id
             .as_ref()
             .is_some_and(|tid| r.key == a2a_broker::coordinator_pane_key(tid));
-        if is_coordinator && let Err(e) = std::fs::create_dir_all(&r.path) {
+        if is_coordinator && let Err(e) = os_compat::private_fs::create_private_dirs(&r.path) {
             log::warn!("could not create coordinator dir {}: {e}", r.path.display());
         }
 

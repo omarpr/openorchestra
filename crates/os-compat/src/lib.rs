@@ -11,6 +11,8 @@
 //! answer sits side by side and each can be unit-tested on any machine.
 //! `#[cfg]` stays for code that only compiles on one OS (the modules below).
 
+pub mod private_fs;
+
 /// The operating systems the app distinguishes.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Os {

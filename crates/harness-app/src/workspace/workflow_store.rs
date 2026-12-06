@@ -152,7 +152,7 @@ pub(crate) fn recover_all(workflows_dir: &Path, stamp: &str) -> io::Result<()> {
             .map(|n| deleted.join(n))
             .find(|t| !t.exists())
             .expect("unbounded range");
-        std::fs::create_dir_all(&deleted)?;
+        os_compat::private_fs::create_private_dirs(&deleted)?;
         std::fs::rename(workflows_dir.join(&name), target)?;
     }
     Ok(())
@@ -266,15 +266,18 @@ fn write_new(
     folder: &WorkflowFolder,
     files: &[&str],
 ) -> io::Result<()> {
-    std::fs::create_dir_all(stages)?;
+    os_compat::private_fs::create_private_dirs(stages)?;
     for (file, text) in files.iter().zip(folder.prompts.values()) {
         write_synced(&stages.join(file), text.as_bytes())?;
     }
     write_synced(yaml, folder.yaml.as_bytes())
 }
 
+/// Write `bytes` to the new file `path` (mode 0600; a stale file or a link
+/// there is removed first, never written through) and flush it to disk.
 fn write_synced(path: &Path, bytes: &[u8]) -> io::Result<()> {
-    let mut file = std::fs::File::create(path)?;
+    os_compat::private_fs::remove_if_present(path)?;
+    let mut file = os_compat::private_fs::create_new(path, 0o600)?;
     file.write_all(bytes)?;
     file.sync_all()
 }
@@ -350,7 +353,7 @@ fn copy_entry(from: &Path, to: &Path) -> io::Result<()> {
         )));
     }
     if kind.is_dir() {
-        std::fs::create_dir(to)?;
+        os_compat::private_fs::create_private_dir(to)?;
         for entry in std::fs::read_dir(from)? {
             let entry = entry?;
             copy_entry(&entry.path(), &to.join(entry.file_name()))?;
@@ -560,7 +563,7 @@ fn save_legacy(dir: &Path, folder: &WorkflowFolder, files: &[&str]) -> io::Resul
     if stages.exists() {
         std::fs::rename(&stages, &stages_old)?;
     } else {
-        std::fs::create_dir(&stages_old)?;
+        os_compat::private_fs::create_private_dir(&stages_old)?;
     }
     #[cfg(test)]
     crash_point("old")?;
@@ -655,9 +658,9 @@ pub(crate) fn delete(data_dir: &Path, origin: &Origin, stamp: &str) -> io::Resul
         ));
     }
     recover(dir)?;
-    std::fs::create_dir_all(&deleted)?;
+    os_compat::private_fs::create_private_dirs(&deleted)?;
     if legacy {
-        std::fs::create_dir(&target)?;
+        os_compat::private_fs::create_private_dir(&target)?;
         std::fs::rename(dir.join(YAML), target.join(YAML))?;
         if dir.join(STAGES).exists() {
             std::fs::rename(dir.join(STAGES), target.join(STAGES))?;
@@ -733,13 +736,8 @@ fn draft_path(data_dir: &Path, folder_key: &str) -> io::Result<PathBuf> {
 /// a rename.
 pub(crate) fn save_draft(data_dir: &Path, folder_key: &str, draft: &Draft) -> io::Result<()> {
     let path = draft_path(data_dir, folder_key)?;
-    if let Some(parent) = path.parent() {
-        std::fs::create_dir_all(parent)?;
-    }
     let json = serde_json::to_vec(draft).map_err(io::Error::other)?;
-    let tmp = path.with_extension("json.tmp");
-    write_synced(&tmp, &json)?;
-    std::fs::rename(&tmp, &path)
+    crate::state_files::write_private(&path, &json)
 }
 
 /// The unsaved edits kept for `folder_key`, if any (none when unreadable,
@@ -1042,6 +1040,14 @@ mod tests {
             Blueprint::load(&moved.join("blueprint.yaml")).unwrap(),
             ready()
         );
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            for dir in [factory_dir.join("deleted"), moved] {
+                let mode = std::fs::metadata(&dir).unwrap().permissions().mode() & 0o777;
+                assert_eq!(mode, 0o700, "{}", dir.display());
+            }
+        }
     }
 
     fn draft_of(bp: Blueprint) -> Draft {

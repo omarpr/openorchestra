@@ -2405,3 +2405,31 @@ fn a_plain_worktree_is_its_own_scope() {
     let (s, _) = post(&r.hub, &r.a_api, "/v1/agents", json!({}));
     assert_eq!(s, 200);
 }
+
+#[cfg(unix)]
+#[test]
+fn audit_log_is_private_and_never_written_through_a_link() {
+    use std::os::unix::fs::{symlink, PermissionsExt};
+    let mode = |p: &std::path::Path| {
+        std::fs::symlink_metadata(p).unwrap().permissions().mode() & 0o777
+    };
+    let r = rig();
+    // Task beta's a2a folder is a link to a folder elsewhere.
+    let elsewhere = r.data_dir.join("elsewhere");
+    std::fs::create_dir_all(&elsewhere).unwrap();
+    let beta = r.data_dir.join("tasks").join("beta");
+    std::fs::create_dir_all(&beta).unwrap();
+    symlink(&elsewhere, beta.join("a2a")).unwrap();
+
+    let (s, v) = post(&r.hub, &r.a_api, "/v1/agents", json!({}));
+    assert_eq!(s, 200, "{v}");
+    let (s, v) = post(&r.hub, &r.b_svc, "/v1/agents", json!({}));
+    assert_eq!(s, 200, "{v}");
+
+    let a2a = r.data_dir.join("tasks").join("alpha").join("a2a");
+    let text = std::fs::read_to_string(a2a.join("audit.jsonl")).unwrap();
+    assert!(text.contains("\"oo.agents\""), "{text}");
+    assert_eq!(mode(&a2a.join("audit.jsonl")), 0o600);
+    assert_eq!(mode(&a2a), 0o700);
+    assert_eq!(std::fs::read_dir(&elsewhere).unwrap().count(), 0, "written through the link");
+}

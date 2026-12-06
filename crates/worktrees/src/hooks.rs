@@ -389,14 +389,9 @@ pub(crate) fn load_file(path: &Path) -> Result<Option<HooksFile>, HooksError> {
 /// Write `file` to `path` whole or not at all (temp file + rename), so a
 /// failure never leaves a half-written hooks file behind.
 pub(crate) fn write_hooks_toml(path: &Path, file: &HooksFile) -> Result<(), HooksError> {
-    if let Some(parent) = path.parent() {
-        fs::create_dir_all(parent)?;
-    }
     let text = toml::to_string_pretty(file)
         .map_err(|e| HooksError::Parse(format!("serialize {path:?}: {e}")))?;
-    let tmp = path.with_extension("toml.tmp");
-    fs::write(&tmp, text)?;
-    fs::rename(&tmp, path)?;
+    os_compat::private_fs::write_private(path, text.as_bytes())?;
     Ok(())
 }
 
@@ -496,17 +491,11 @@ pub fn ensure_hook_script(
 
     let script = hook_script_path(phase, data_dir, repo);
     if let Some(parent) = script.parent() {
-        fs::create_dir_all(parent)?;
+        os_compat::private_fs::create_private_dirs(parent)?;
     }
     if !script.is_file() {
-        fs::write(&script, script_template(phase))?;
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::PermissionsExt;
-            let mut perms = fs::metadata(&script)?.permissions();
-            perms.set_mode(0o755);
-            fs::set_permissions(&script, perms)?;
-        }
+        // Runnable by this user only; a dangling link there is replaced.
+        os_compat::private_fs::write_new_file(&script, script_template(phase).as_bytes(), 0o700)?;
     }
     if existing.as_ref() != Some(&file) {
         write_hooks_toml(&toml_path, &file)?;
@@ -831,7 +820,7 @@ pub fn write_visible_setup_runner(
     done_file: Option<&Path>,
 ) -> Result<(), HooksError> {
     if let Some(parent) = out.parent() {
-        fs::create_dir_all(parent)?;
+        os_compat::private_fs::create_private_dirs(parent)?;
     }
     let body = format_visible_setup_runner(task_setup, member_paths, members, done_file);
     // A new file every time: a stale runner, or a link in its place, is
@@ -1552,14 +1541,9 @@ impl HookTrust {
 
     fn save(&self, data_dir: &Path) -> Result<(), HooksError> {
         let path = Self::path(data_dir);
-        if let Some(parent) = path.parent() {
-            fs::create_dir_all(parent)?;
-        }
         let text = serde_json::to_string_pretty(self)
             .map_err(|e| HooksError::Parse(format!("serialize trust: {e}")))?;
-        let tmp = path.with_extension("json.tmp");
-        fs::write(&tmp, text)?;
-        fs::rename(&tmp, &path)?;
+        os_compat::private_fs::write_private(&path, text.as_bytes())?;
         Ok(())
     }
 

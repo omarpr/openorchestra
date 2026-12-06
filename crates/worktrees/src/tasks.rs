@@ -144,14 +144,9 @@ impl TaskStore {
     }
 
     pub fn save(&self) -> io::Result<()> {
-        if let Some(parent) = self.path.parent() {
-            fs::create_dir_all(parent)?;
-        }
         let json = serde_json::to_string_pretty(self)
             .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))?;
-        let tmp = self.path.with_extension("json.tmp");
-        fs::write(&tmp, json.as_bytes())?;
-        fs::rename(&tmp, &self.path)
+        os_compat::private_fs::write_private(&self.path, json.as_bytes())
     }
 
     pub fn path(&self) -> &Path {
@@ -710,7 +705,7 @@ pub fn write_task_linear(tasks_root: &Path, slug: &str, ticket: Option<&LinearTi
     match ticket {
         Some(ticket) => {
             if let Some(parent) = path.parent() {
-                fs::create_dir_all(parent)?;
+                os_compat::private_fs::create_private_dirs(parent)?;
             }
             let bytes = serde_json::to_vec_pretty(ticket).map_err(io::Error::other)?;
             crate::private_files::replace_file(&path, &bytes)
@@ -749,7 +744,7 @@ pub fn write_task_github(tasks_root: &Path, slug: &str, issue: Option<&GithubIss
     match issue {
         Some(issue) => {
             if let Some(parent) = path.parent() {
-                fs::create_dir_all(parent)?;
+                os_compat::private_fs::create_private_dirs(parent)?;
             }
             let bytes = serde_json::to_vec_pretty(issue).map_err(io::Error::other)?;
             crate::private_files::replace_file(&path, &bytes)
@@ -817,36 +812,34 @@ pub fn save_attachments(
     slug: &str,
     files: &[Attachment],
 ) -> io::Result<Vec<PathBuf>> {
-    let dir = task_attachments_dir(tasks_root, slug);
     if files.is_empty() {
         return Ok(Vec::new());
     }
-    // The folder sits in the task folder an agent works in: a link there
-    // is refused, and each image is a new file, never one written through
-    // a link already at its name.
-    if fs::symlink_metadata(&dir).is_ok_and(|m| !m.is_dir()) {
-        return Err(refused(&dir, "is not a plain folder"));
-    }
-    fs::create_dir_all(&dir)?;
+    // The folder sits in the task folder an agent works in: it is opened
+    // once, a link there (or at the task folder) refused, and each image is
+    // made new inside the open folder, never through a link at its name or
+    // in a folder swapped in afterwards.
+    let rel = Path::new(slug).join("attachments");
+    let folder = crate::private_files::PrivateDir::open(tasks_root, &rel)?;
+    let dir = task_attachments_dir(tasks_root, slug);
     let dir = std::path::absolute(&dir).unwrap_or(dir);
-    let taken = |path: &Path| fs::symlink_metadata(path).is_ok();
     let mut saved = Vec::with_capacity(files.len());
     for file in files {
         let name = file.name().replace(',', "-");
-        let mut target = dir.join(&name);
+        let mut target = name.clone();
         let mut n = 2;
-        while taken(&target) {
-            target = dir.join(numbered_name(&name, n));
+        while folder.exists(&target) {
+            target = numbered_name(&name, n);
             n += 1;
         }
-        let mut out = crate::private_files::create_new(&target, 0o600)?;
+        let mut out = folder.create_new(&target, 0o600)?;
         match file {
             Attachment::File(source) => {
                 io::copy(&mut fs::File::open(source)?, &mut out)?;
             }
             Attachment::Bytes { data, .. } => io::Write::write_all(&mut out, data)?,
         }
-        saved.push(target);
+        saved.push(dir.join(target));
     }
     Ok(saved)
 }
@@ -920,22 +913,21 @@ pub fn mirror_attachments(
     let dir = worktree.join(worktree_attachments_dir());
     // The worktree is the repo's content: a link committed at `.harness`,
     // `.harness/attachments` or a name in it would take these copies out of
-    // it, or overwrite the file it points at. Refused, not followed.
-    let link = |path: &Path| {
-        fs::symlink_metadata(path).is_ok_and(|m| m.file_type().is_symlink())
+    // it, or overwrite the file it points at. The folder is opened once
+    // without following a link, and every file is made in the open folder.
+    let folder = crate::private_files::PrivateDir::open(worktree, &worktree_attachments_dir())?;
+    let link = |name: &std::ffi::OsStr| {
+        fs::symlink_metadata(dir.join(name)).is_ok_and(|m| m.file_type().is_symlink())
     };
-    for folder in [worktree.join(".harness"), dir.clone()] {
-        if fs::symlink_metadata(&folder).is_ok_and(|m| !m.is_dir()) {
-            return Err(refused(&folder, "is not a plain folder"));
+    if link(".gitignore".as_ref()) {
+        return Err(refused(&dir.join(".gitignore"), "is a link"));
+    }
+    if !folder.exists(".gitignore") {
+        match folder.create_new(".gitignore", 0o644) {
+            Ok(mut f) => io::Write::write_all(&mut f, b"*\n")?,
+            Err(e) if e.kind() == io::ErrorKind::AlreadyExists => {}
+            Err(e) => return Err(e),
         }
-    }
-    fs::create_dir_all(&dir)?;
-    let ignore = dir.join(".gitignore");
-    if link(&ignore) {
-        return Err(refused(&ignore, "is a link"));
-    }
-    if !ignore.exists() {
-        fs::write(&ignore, "*\n")?;
     }
     let mut out = Vec::new();
     for image in &images {
@@ -943,15 +935,15 @@ pub fn mirror_attachments(
             continue;
         };
         let copy = dir.join(name);
-        if link(&copy) {
+        if link(name) {
             return Err(refused(&copy, "is a link"));
         }
-        let same = match (fs::metadata(image), fs::metadata(&copy)) {
-            (Ok(a), Ok(b)) => a.len() == b.len(),
+        let same = match (fs::metadata(image), fs::symlink_metadata(&copy)) {
+            (Ok(a), Ok(b)) => b.is_file() && a.len() == b.len(),
             _ => false,
         };
         if !same {
-            fs::copy(image, &copy)?;
+            folder.replace(name, &fs::read(image)?)?;
         }
         out.push(copy);
     }
@@ -1015,7 +1007,7 @@ pub fn write_task_brief(
         return Ok(None);
     }
     if let Some(parent) = path.parent() {
-        fs::create_dir_all(parent)?;
+        os_compat::private_fs::create_private_dirs(parent)?;
     }
     let section = attached_images_section(attachments);
     let body = match (trimmed.is_empty(), section.is_empty()) {

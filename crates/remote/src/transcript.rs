@@ -52,7 +52,7 @@ pub(crate) fn sync_log_flags(
         .iter()
         .map(|session| session_file_stem(session))
         .collect();
-    fs::create_dir_all(dir)?;
+    os_compat::private_fs::create_private_dirs(dir)?;
     fs::set_permissions(dir, fs::Permissions::from_mode(0o700))?;
     for entry in fs::read_dir(dir)? {
         let name = entry?.file_name().to_string_lossy().into_owned();

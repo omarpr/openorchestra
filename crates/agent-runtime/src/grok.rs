@@ -19,7 +19,6 @@
 //! **Licensing:** Grok is the user's own installed CLI, resolved from `$PATH`
 //! and spawned as a separate process. Nothing is bundled or linked.
 
-use std::fs;
 use std::io;
 use std::path::{Path, PathBuf};
 
@@ -136,19 +135,10 @@ impl GrokRuntime {
     }
 }
 
+/// [`crate::install_shim`] (a fresh, randomly named temp file renamed in),
+/// returning the path.
 fn install_shim(target: &Path, contents: &str) -> io::Result<PathBuf> {
-    if fs::read_to_string(target).is_ok_and(|existing| existing == contents) {
-        return Ok(target.to_path_buf());
-    }
-    let dir = target.parent().expect("shim path always has a parent");
-    fs::create_dir_all(dir)?;
-    let name = target
-        .file_name()
-        .and_then(|n| n.to_str())
-        .expect("shim file name is utf-8");
-    let tmp = dir.join(format!(".{name}.tmp"));
-    fs::write(&tmp, contents)?;
-    fs::rename(&tmp, target)?;
+    crate::install_shim(target, contents)?;
     Ok(target.to_path_buf())
 }
 

@@ -116,8 +116,9 @@ pub(crate) fn start_task_broker(
     on_inbox: crossbeam_channel::Sender<InboxDelivery>,
 ) -> std::io::Result<a2a_broker::BrokerHandle> {
     let a2a_dir = tasks_root.join(&task.slug).join("a2a");
-    // Owner-only: inter-agent messages and the audit trail live here.
-    crate::state_files::secure_dir(&a2a_dir)?;
+    // Owner-only: inter-agent messages and the audit trail live here. It
+    // sits in the task folder agents work in: a link there is refused.
+    os_compat::private_fs::ensure_private_dir(&a2a_dir)?;
     retire_a2a_helpers(&a2a_dir);
     // The coordinator is its own endpoint, cwd the task folder; every
     // repo, the former home included, is a specialist.
