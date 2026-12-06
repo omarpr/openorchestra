@@ -12,8 +12,8 @@ impl HarnessWorkspace {
     pub(crate) fn toggle_diff(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let was_visible = self.ports_visible();
         self.prefs.diff_open = !self.prefs.diff_open;
-        // Reopening onto Ports: rows from before the panel closed may be
-        // stale, so sample now rather than at the next poll.
+        // Reopening onto Ports: the rail's poll keeps a sample, but it can
+        // be a few seconds old, so sample now rather than at the next poll.
         if !was_visible && self.ports_visible() {
             self.refresh_ports(cx);
         }
