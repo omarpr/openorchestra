@@ -65,9 +65,12 @@ Every counter is drawn in `crates/harness-app/src/workspace/ui/rail.rs`:
   center, the tools rail is not drawn, as today. Sampling pauses then unless
   a blank browser tab is on screen. When the page closes, the next poll
   tick (within one 3 s interval) starts a scan, and the badge returns when
-  that scan lands: at most one interval plus the 6 s scan deadline, about
-  9 s. If the last sample is still under 10 s old when the page closes,
-  the badge shows at once from it.
+  that scan lands. On macOS and Linux a scan that succeeds lands within the
+  6 s scan deadline, so about 9 s after the page closes. A scan that fails
+  or times out leaves no badge until a later one succeeds. Windows scans
+  read the listener table in process and have no overall deadline, so no
+  fixed bound is set there. If the last sample is still under 10 s old when
+  the page closes, the badge shows at once from it.
 
 ### Projects (left rail)
 
@@ -230,8 +233,9 @@ All paths are under `crates/harness-app/src/`.
 - [ ] Ports: while the Factory view or Workflows page is open and no blank
       browser tab shows, no Ports scan runs (`ports_needed()` is false).
       After closing it, a scan starts within one interval (3 s) and the
-      badge is back when it lands, within about 9 s (one interval plus
-      the 6 s scan deadline).
+      badge is back when it lands. On macOS and Linux, with a scan that
+      succeeds, that is within about 9 s (one interval plus the 6 s scan
+      deadline). A failed scan shows no badge until one succeeds.
 - [ ] Ports: `ports_task_count` does not call `ports_view()` or
       `sort_rows`.
 - [ ] Ports tab and blank browser tab behave as before (immediate sample on
