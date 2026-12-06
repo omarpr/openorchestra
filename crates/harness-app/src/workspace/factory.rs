@@ -4696,6 +4696,9 @@ impl HarnessWorkspace {
             self.factory_take_over(run_id, cx);
         }
         if applied.changed {
+            // The rail's Factories counts read the board, not these runs, and
+            // its own refresh runs only while a Factory page or tab shows.
+            self.reload_factory_board(cx);
             cx.notify();
         }
     }
