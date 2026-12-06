@@ -12,7 +12,7 @@
  * This is deliberately a *minimal* mirror: it declares exactly the members the
  * two extensions touch, not pi's full API. Verified against the public
  * extension API of `@mariozechner/pi-coding-agent@0.73.1` (see the header of
- * harness-status.ts and docs/m2-pi-pin.md). **Re-verify on the upcoming
+ * harness-status.ts and docs/archive/m2-pi-pin.md). **Re-verify on the upcoming
  * `@mariozechner/…` → `@earendil-works/pi-coding-agent` scope rename** — that
  * is the surface most likely to shift.
  *

@@ -1,7 +1,7 @@
 //! Watches worktrees for `.harness/status-tab-<id>.json` and legacy
 //! `.harness/status.json` changes and delivers parsed [`AgentStatus`] updates.
 //!
-//! See `docs/architecture.md` §4.1/§6.2 and `docs/spike2-notes.md` for the
+//! See `docs/architecture.md` §4.1/§6.2 and `docs/archive/spike2-notes.md` for the
 //! frozen `status.json` schema:
 //!
 //! ```json

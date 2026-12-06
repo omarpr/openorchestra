@@ -32,7 +32,7 @@ fi
 
 sec "Agent — needed to run pi in worktree terminals (else the terminal is a plain shell)"
 if have node; then ok "node       $(node --version 2>/dev/null)"; else warn "node       brew install node"; fi
-# The supported pin (architecture §8 R3, docs/m2-pi-pin.md). The extension's
+# The supported pin (architecture §8 R3, docs/archive/m2-pi-pin.md). The extension's
 # state machine is re-verified against exactly this version; a drifting pi is
 # the single most likely cause of a dead agent-status pill.
 PI_PIN=0.73.1

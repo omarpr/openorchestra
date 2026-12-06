@@ -222,7 +222,7 @@ const ANTIGRAVITY_PS: AgentInstall = AgentInstall {
     ]),
 };
 /// Pinned: the version the native chat pane is tested against
-/// (docs/m2-pi-pin.md, `PI_PIN` in script/doctor.sh).
+/// (docs/archive/m2-pi-pin.md, `PI_PIN` in script/doctor.sh).
 const PI: AgentInstall = AgentInstall {
     program: "pi",
     label: "pi",

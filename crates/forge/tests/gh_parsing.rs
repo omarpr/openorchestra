@@ -6,7 +6,7 @@
 //! `fixtures/` holds hand-authored output covering every branch of the parser;
 //! `fixtures/live/` holds *verbatim* output captured from gh 2.95.0 against
 //! public repos, which is what retires the "fixture-verified only" half of R7
-//! (see docs/m1-gh-verification.md). The hand-authored shapes were confirmed
+//! (see docs/archive/m1-gh-verification.md). The hand-authored shapes were confirmed
 //! byte-for-byte compatible with the live capture during that pass.
 
 use std::collections::HashMap;
@@ -208,7 +208,7 @@ fn mixed_checks_parse_with_bucket_mapping() {
 fn passing_checks_parse_even_with_pending_exit_code_8() {
     // gh's human output exits 8 while checks are pending (and 1 when any check
     // fails). With `--json` it exits 0 either way — verified against gh 2.95.0,
-    // docs/m1-gh-verification.md §4 — but the parser must not depend on either
+    // docs/archive/m1-gh-verification.md §4 — but the parser must not depend on either
     // convention, so feed it the pessimistic case.
     let gh = GhCli::with_runner(FakeRunner::new(true).ok(CHECKS_ARGS, 8, CHECKS_PASS, ""));
     let checks = gh.checks_for_branch(repo(), "feat/nav").unwrap();
