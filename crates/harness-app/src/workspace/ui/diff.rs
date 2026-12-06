@@ -3,12 +3,22 @@
 
 use super::super::*;
 
+mod binary;
 mod body;
 mod file_header;
 mod files;
 mod header;
 
+pub(crate) use binary::BinaryBody;
+
 impl HarnessWorkspace {
+    /// Drop every cached file body (rows and binary bodies): they describe
+    /// the diff that just went away.
+    pub(crate) fn clear_body_caches(&self) {
+        self.row_cache.borrow_mut().clear();
+        self.binary_cache.borrow_mut().clear();
+    }
+
     /// Where one file's diff has to be fetched from: its worktree, the base the
     /// summary pinned, and the file record naming it to git.
     ///

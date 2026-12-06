@@ -1219,6 +1219,9 @@ pub struct HarnessWorkspace {
     /// able to say "asked for, not here yet" — without that state every frame
     /// of the wait would spawn another `git diff` for the same file.
     row_cache: std::cell::RefCell<HashMap<String, FileRows>>,
+    /// Binary files' bodies (sizes and decoded images), like `row_cache` for
+    /// text and emptied with it (`clear_body_caches`).
+    binary_cache: std::cell::RefCell<HashMap<String, ui::BinaryBody>>,
     /// Where the adapters materialize their extensions and shims.
     state_dir: PathBuf,
     prefs: Prefs,

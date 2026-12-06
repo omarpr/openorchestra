@@ -1252,6 +1252,41 @@ impl<R: CommandRunner> GitWorktrees<R> {
             .unwrap_or_default()
     }
 
+    /// The bytes of `path` as it is at `rev`, for showing a binary file (an
+    /// image) as it was before the change. `None` when `rev` could be read
+    /// as an option, the file does not exist there, or it is larger than
+    /// [`MAX_FILE_BYTES`] (checked before reading it).
+    pub fn file_bytes_at(&self, worktree: &Path, rev: &str, path: &str) -> Option<Vec<u8>> {
+        self.file_bytes_capped(worktree, rev, path, MAX_FILE_BYTES)
+    }
+
+    fn file_bytes_capped(
+        &self,
+        worktree: &Path,
+        rev: &str,
+        path: &str,
+        cap: u64,
+    ) -> Option<Vec<u8>> {
+        if !is_safe_ref(rev) || path.is_empty() {
+            return None;
+        }
+        let object = format!("{rev}:{path}");
+        let size: u64 = self
+            .git_ro(worktree, &["cat-file", "-s", &object])
+            .ok()?
+            .stdout
+            .trim()
+            .parse()
+            .ok()?;
+        if size > cap {
+            return None;
+        }
+        let mut args: Vec<&str> = READ_ONLY_HARDENING.to_vec();
+        args.extend_from_slice(&["cat-file", "blob", &object]);
+        let out = self.runner.run_bytes(Some(worktree), &self.git, &args).ok()?;
+        out.success().then_some(out.stdout)
+    }
+
     /// Paths git can see but is not tracking, with `.gitignore` respected.
     /// Sorted, so the diff's file list does not reshuffle between refreshes.
     pub fn untracked_files(&self, worktree: &Path) -> Vec<PathBuf> {
@@ -1329,6 +1364,9 @@ impl<R: CommandRunner> GitWorktrees<R> {
         Ok(diff)
     }
 }
+
+/// The largest file [`GitWorktrees::file_bytes_at`] reads: 20 MB.
+pub const MAX_FILE_BYTES: u64 = 20 * 1024 * 1024;
 
 /// How many untracked files a diff will describe before it stops and reports
 /// the remainder. An un-ignored `node_modules` or build directory runs to
@@ -1485,6 +1523,49 @@ mod tests {
         assert_eq!(numstat_new_path("src/{a => b}/x.rs"), "src/b/x.rs");
         assert_eq!(numstat_new_path("src/{ => sub}/x.rs"), "src/sub/x.rs");
         assert_eq!(numstat_new_path("src/{sub => }/x.rs"), "src/x.rs");
+    }
+
+    fn committed_repo(bytes: &[u8]) -> tempfile::TempDir {
+        let dir = tempfile::tempdir().unwrap();
+        let git = |args: &[&str]| {
+            let ok = std::process::Command::new("git")
+                .args(["-c", "user.name=t", "-c", "user.email=t@e"])
+                .args(args)
+                .current_dir(dir.path())
+                .output()
+                .unwrap()
+                .status
+                .success();
+            assert!(ok, "git {args:?}");
+        };
+        git(&["init", "-q"]);
+        std::fs::write(dir.path().join("shot.png"), bytes).unwrap();
+        git(&["add", "."]);
+        git(&["commit", "-q", "-m", "base"]);
+        dir
+    }
+
+    #[test]
+    fn file_bytes_at_reads_a_binary_file_as_it_was() {
+        let bytes = b"\x89PNG\r\n\x1a\n\x00\xff\xfe\x80binary".to_vec();
+        let dir = committed_repo(&bytes);
+        // Changed since: the read is of the commit, not the working tree.
+        std::fs::write(dir.path().join("shot.png"), b"new").unwrap();
+        let git = GitWorktrees::new(crate::SystemRunner);
+        assert_eq!(git.file_bytes_at(dir.path(), "HEAD", "shot.png"), Some(bytes));
+        assert_eq!(git.file_bytes_at(dir.path(), "HEAD", "missing.png"), None);
+    }
+
+    #[test]
+    fn file_bytes_at_refuses_an_option_like_rev_and_a_file_over_the_cap() {
+        let dir = committed_repo(&[0u8; 64]);
+        let git = GitWorktrees::new(crate::SystemRunner);
+        assert_eq!(git.file_bytes_at(dir.path(), "--output=/tmp/x", "shot.png"), None);
+        assert_eq!(git.file_bytes_capped(dir.path(), "HEAD", "shot.png", 63), None);
+        assert_eq!(
+            git.file_bytes_capped(dir.path(), "HEAD", "shot.png", 64),
+            Some(vec![0u8; 64])
+        );
     }
 
     #[test]

@@ -194,6 +194,9 @@ impl HarnessWorkspace {
         cx: &mut Context<Self>,
     ) -> AnyElement {
         let _started = std::time::Instant::now();
+        if self.diff.files.iter().any(|f| f.path == file && f.binary) {
+            return self.render_binary_body(hx, file, bounded, body_width, cx);
+        }
         let wrapper = div()
             .id("diff-preview")
             .flex()

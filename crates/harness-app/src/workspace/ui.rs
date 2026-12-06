@@ -15,6 +15,7 @@ pub(crate) mod device_panel;
 mod dialogs;
 pub(crate) mod environment_panel;
 mod diff;
+pub(crate) use diff::BinaryBody;
 mod diff_edit;
 mod factory_graph;
 mod factory_list;

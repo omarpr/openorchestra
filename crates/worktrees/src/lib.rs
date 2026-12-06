@@ -26,7 +26,7 @@ mod tasks;
 
 pub use git::{
     is_safe_ref, Change, Diff, DiffFile, GitError, GitStatus, GitWorktrees, PushState,
-    RebaseOutcome, WorktreeListEntry, MAX_UNTRACKED_FILES, READ_ONLY_HARDENING,
+    RebaseOutcome, WorktreeListEntry, MAX_FILE_BYTES, MAX_UNTRACKED_FILES, READ_ONLY_HARDENING,
 };
 pub use hooks::{
     classify_hook_script, clear_hooks, committed_hooks_path, ensure_hook_script, has_home_hooks,
@@ -54,7 +54,7 @@ pub use ready_scripts::{
 pub use registry::{
     AgentKind, Avatar, Registry, RegistryError, RepoGroup, WorktreeEntry, AVATAR_PALETTE_LEN,
 };
-pub use runner::{CommandOutput, CommandRunner, SystemRunner};
+pub use runner::{BytesOutput, CommandOutput, CommandRunner, SystemRunner};
 pub use tasks::{
     archive_task, restore_block, restore_task, worktree_restore_block, attached_images_section, create_task, delete_task, ensure_task_agent_context, ensure_task_agent_context_for,
     migrate_worktrees_to_tasks, mirror_attachments, open_existing_in_task_folder, open_in_task_folder, read_task_attachments, read_task_brief,

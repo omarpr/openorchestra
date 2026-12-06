@@ -337,6 +337,7 @@ impl HarnessWorkspace {
             pushing: false,
             push_probe_pending: false,
             row_cache: Default::default(),
+            binary_cache: Default::default(),
             state_dir: data_dir.clone(),
             prefs,
             prefs_path,
