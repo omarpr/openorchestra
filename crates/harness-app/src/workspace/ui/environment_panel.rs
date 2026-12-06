@@ -37,6 +37,7 @@ pub(crate) fn actions(state: EnvState) -> &'static [EnvAction] {
         EnvState::Stopped => &[Start],
         EnvState::Starting => &[Stop, Redeploy, ShowOutput],
         EnvState::Running => &[Open, CopyLink, Redeploy, Stop, ShowOutput],
+        EnvState::Disconnected => &[Redeploy, Stop, ShowOutput],
         EnvState::Stopping => &[ShowOutput],
         EnvState::Failed | EnvState::LeftRunning => &[Start, Stop, ShowOutput],
         EnvState::Ended => &[Start, ShowOutput],
@@ -466,6 +467,7 @@ mod tests {
         assert_eq!(actions(EnvState::Stopped), &[Start]);
         assert_eq!(actions(EnvState::Starting), &[Stop, Redeploy, ShowOutput]);
         assert_eq!(actions(EnvState::Running), &[Open, CopyLink, Redeploy, Stop, ShowOutput]);
+        assert_eq!(actions(EnvState::Disconnected), &[Redeploy, Stop, ShowOutput]);
         assert_eq!(actions(EnvState::Stopping), &[ShowOutput]);
         assert_eq!(actions(EnvState::Failed), &[Start, Stop, ShowOutput]);
         assert_eq!(actions(EnvState::Ended), &[Start, ShowOutput]);

@@ -23,11 +23,14 @@ pub struct Report {
     /// Nothing is left on the backend.
     #[serde(default)]
     pub gone: bool,
+    /// The start script lost its connection to the backend and is retrying.
+    #[serde(default)]
+    pub disconnected: bool,
 }
 
 /// Parse a report file. Unknown keys and lines without `=` are ignored;
-/// whitespace around keys and values is trimmed; `stale` and `gone` are true
-/// only for `1`; an `expires` that is not a number is ignored. An empty
+/// whitespace around keys and values is trimmed; `stale`, `gone` and
+/// `disconnected` are true only for `1`; an `expires` that is not a number is ignored. An empty
 /// value clears `url`, `id`, `note` and `expires`.
 pub fn parse(text: &str) -> Report {
     let mut r = Report::default();
@@ -43,6 +46,7 @@ pub fn parse(text: &str) -> Report {
             "note" => r.note = text,
             "stale" => r.stale = value == "1",
             "gone" => r.gone = value == "1",
+            "disconnected" => r.disconnected = value == "1",
             "expires" => {
                 if value.is_empty() {
                     r.expires = None;
@@ -72,7 +76,9 @@ mod tests {
 
     #[test]
     fn every_key_is_read() {
-        let r = parse("url=http://x\nid=abc\nnote=warming up\nstale=1\nexpires=1700000000\ngone=1\n");
+        let r = parse(
+            "url=http://x\nid=abc\nnote=warming up\nstale=1\nexpires=1700000000\ngone=1\ndisconnected=1\n",
+        );
         assert_eq!(
             r,
             Report {
@@ -82,6 +88,7 @@ mod tests {
                 stale: true,
                 expires: Some(1_700_000_000),
                 gone: true,
+                disconnected: true,
             }
         );
     }
@@ -111,8 +118,17 @@ mod tests {
     }
 
     #[test]
+    fn disconnected_is_true_only_for_1_and_the_last_value_wins() {
+        assert!(parse("disconnected=1\n").disconnected);
+        assert!(!parse("disconnected=yes\n").disconnected);
+        assert!(!parse("disconnected=1\ndisconnected=0\n").disconnected);
+        assert!(parse("disconnected=0\ndisconnected=1\n").disconnected);
+    }
+
+    #[test]
     fn carry_over_keeps_only_the_last_id() {
         assert_eq!(carry_over("id=a\nurl=x\nstale=1\nid=b\n"), "id=b\n");
+        assert_eq!(carry_over("id=a\ndisconnected=1\n"), "id=a\n", "a Redeploy drops disconnected");
         assert_eq!(carry_over("url=x\n"), "");
     }
 }

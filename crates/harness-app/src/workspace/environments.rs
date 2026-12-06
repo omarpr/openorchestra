@@ -540,8 +540,12 @@ fn gate_of(gates: &mut HashMap<String, Gate>, data_dir: &Path, name: &str) -> Ga
 }
 
 /// The link a row shows: the reported `url`, else the reserved port once it
-/// answers (only while running).
+/// answers (only while running). None while Disconnected: the tunnel is
+/// down, so the link would not open.
 pub(crate) fn env_link(rec: &EnvRecord, report: &Report, state: EnvState) -> Option<String> {
+    if state == EnvState::Disconnected {
+        return None;
+    }
     report.url.clone().or_else(|| {
         (state == EnvState::Running).then(|| format!("http://localhost:{}", rec.port))
     })
@@ -571,10 +575,15 @@ pub(crate) fn expires_text(expires: u64, now: u64) -> String {
 }
 
 /// The Environment rail icon's tooltip: how many of the selection's
-/// environments are running or failed, and how many are left running
-/// (the selection's and those from removed tasks).
-pub(crate) fn rail_tip(running: usize, failed: usize, left: usize) -> String {
-    let parts: Vec<String> = [(running, "running"), (failed, "failed"), (left, "left running")]
+/// environments are running, disconnected or failed, and how many are left
+/// running (the selection's and those from removed tasks).
+pub(crate) fn rail_tip(running: usize, disconnected: usize, failed: usize, left: usize) -> String {
+    let parts: Vec<String> = [
+        (running, "running"),
+        (disconnected, "disconnected"),
+        (failed, "failed"),
+        (left, "left running"),
+    ]
         .into_iter()
         .filter(|(n, _)| *n > 0)
         .map(|(n, what)| format!("{n} {what}"))
@@ -1001,6 +1010,7 @@ impl HarnessWorkspace {
         }
         let tip = rail_tip(
             count(EnvState::Running),
+            count(EnvState::Disconnected),
             count(EnvState::Failed),
             left + count(EnvState::LeftRunning),
         );
@@ -2144,6 +2154,7 @@ mod tests {
         );
         report.url = Some("https://x.dev".into());
         assert_eq!(env_link(&r, &report, EnvState::LeftRunning).as_deref(), Some("https://x.dev"));
+        assert_eq!(env_link(&r, &report, EnvState::Disconnected), None, "the tunnel is down");
     }
 
     #[test]
@@ -2255,12 +2266,14 @@ mod tests {
 
     #[test]
     fn the_rail_tip_counts_running_failed_and_left_running() {
-        assert_eq!(rail_tip(0, 0, 0), "Environment");
-        assert_eq!(rail_tip(2, 0, 0), "Environment \u{b7} 2 running");
-        assert_eq!(rail_tip(0, 0, 1), "Environment \u{b7} 1 left running");
-        assert_eq!(rail_tip(1, 0, 1), "Environment \u{b7} 1 running, 1 left running");
-        assert_eq!(rail_tip(0, 1, 0), "Environment \u{b7} 1 failed", "failed is not left running");
-        assert_eq!(rail_tip(1, 1, 2), "Environment \u{b7} 1 running, 1 failed, 2 left running");
+        assert_eq!(rail_tip(0, 0, 0, 0), "Environment");
+        assert_eq!(rail_tip(2, 0, 0, 0), "Environment \u{b7} 2 running");
+        assert_eq!(rail_tip(0, 0, 0, 1), "Environment \u{b7} 1 left running");
+        assert_eq!(rail_tip(1, 0, 0, 1), "Environment \u{b7} 1 running, 1 left running");
+        assert_eq!(rail_tip(0, 0, 1, 0), "Environment \u{b7} 1 failed", "failed is not left running");
+        assert_eq!(rail_tip(1, 0, 1, 2), "Environment \u{b7} 1 running, 1 failed, 2 left running");
+        assert_eq!(rail_tip(0, 1, 0, 0), "Environment \u{b7} 1 disconnected");
+        assert_eq!(rail_tip(1, 1, 0, 0), "Environment \u{b7} 1 running, 1 disconnected");
     }
 
     #[test]
