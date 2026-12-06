@@ -240,7 +240,7 @@ pub fn launch_line(
                 if k == "HARNESS_OO_TOKEN_FILE" {
                     let file = quote(v);
                     let (cat, rm) = (system_tool("cat"), system_tool("rm"));
-                    let take = format!("{cat} {file} 2>/dev/null; {rm} -f {file}");
+                    let take = format!("{cat} -- {file} 2>/dev/null; {rm} -f -- {file}");
                     let read = match family {
                         ShellFamily::Fish => format!("({take})"),
                         _ => format!("\"$({take})\""),
@@ -697,29 +697,34 @@ mod tests {
                 eprintln!("{name} not on PATH; skipped");
                 continue;
             };
-            let path = dir.path().join("agent's identity");
-            std::fs::write(&path, "example-secret").unwrap();
-            let env = [("HARNESS_OO_TOKEN_FILE".to_string(), path.display().to_string())];
-            let line = launch_line(family, "/usr/bin/env", &[], &env);
-            let out = std::process::Command::new(&shell)
-                .args(["-c", &line.script])
-                .env("HOME", dir.path())
-                .env("XDG_CONFIG_HOME", dir.path())
-                .env_remove("HARNESS_OO_TOKEN")
-                .env_remove("HARNESS_OO_TOKEN_FILE")
-                .envs(line.env.iter().map(|(k, v)| (k, v)))
-                .output()
-                .unwrap();
-            let seen = String::from_utf8_lossy(&out.stdout);
-            let var = |name: &str| seen.lines().find_map(|l| l.strip_prefix(&format!("{name}="))).map(str::to_string);
-            let what = format!("{name} {family:?}: {}", line.script);
-            if family == ShellFamily::Unknown {
-                assert!(path.exists(), "{what}");
-                assert_eq!(var("HARNESS_OO_TOKEN_FILE"), Some(path.display().to_string()), "{what}");
-            } else {
-                assert_eq!(var("HARNESS_OO_TOKEN").as_deref(), Some("example-secret"), "{what}");
-                assert!(!path.exists(), "the file outlived the launch: {what}");
-                assert_eq!(var("HARNESS_OO_TOKEN_FILE"), None, "{what}");
+            // A name that reads like an option is still taken as a file.
+            for named in [dir.path().join("agent's identity"), std::path::PathBuf::from("-identity")] {
+                let path = dir.path().join(&named);
+                std::fs::write(&path, "example-secret").unwrap();
+                let env = [("HARNESS_OO_TOKEN_FILE".to_string(), named.display().to_string())];
+                let line = launch_line(family, "/usr/bin/env", &[], &env);
+                let out = std::process::Command::new(&shell)
+                    .args(["-c", &line.script])
+                    .current_dir(dir.path())
+                    .env("HOME", dir.path())
+                    .env("XDG_CONFIG_HOME", dir.path())
+                    .env_remove("HARNESS_OO_TOKEN")
+                    .env_remove("HARNESS_OO_TOKEN_FILE")
+                    .envs(line.env.iter().map(|(k, v)| (k, v)))
+                    .output()
+                    .unwrap();
+                let seen = String::from_utf8_lossy(&out.stdout);
+                let var = |name: &str| seen.lines().find_map(|l| l.strip_prefix(&format!("{name}="))).map(str::to_string);
+                let what = format!("{name} {family:?}: {}", line.script);
+                if family == ShellFamily::Unknown {
+                    assert!(path.exists(), "{what}");
+                    assert_eq!(var("HARNESS_OO_TOKEN_FILE"), Some(named.display().to_string()), "{what}");
+                    std::fs::remove_file(&path).unwrap();
+                } else {
+                    assert_eq!(var("HARNESS_OO_TOKEN").as_deref(), Some("example-secret"), "{what}");
+                    assert!(!path.exists(), "the file outlived the launch: {what}");
+                    assert_eq!(var("HARNESS_OO_TOKEN_FILE"), None, "{what}");
+                }
             }
         }
     }

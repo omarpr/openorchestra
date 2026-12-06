@@ -93,8 +93,28 @@ pub fn token_from(var: Option<OsString>, file: Option<OsString>) -> Option<Strin
         .filter(|v| !v.is_empty())
         .or_else(|| {
             let path = file.filter(|p| !p.is_empty())?;
-            std::fs::read_to_string(path).ok().filter(|t| !t.is_empty())
+            read_token_file(Path::new(&path))
         })
+}
+
+/// A token is a short line: at most this much of the file is read.
+const MAX_TOKEN_FILE: u64 = 4096;
+
+/// The token in `path`: a plain file, read up to [`MAX_TOKEN_FILE`] bytes,
+/// without the line ending an editor may add. Anything else is no token.
+fn read_token_file(path: &Path) -> Option<String> {
+    let file = std::fs::File::open(path).ok()?;
+    if !file.metadata().ok()?.is_file() {
+        return None;
+    }
+    let mut bytes = Vec::new();
+    file.take(MAX_TOKEN_FILE + 1).read_to_end(&mut bytes).ok()?;
+    if bytes.len() as u64 > MAX_TOKEN_FILE {
+        return None;
+    }
+    let text = String::from_utf8(bytes).ok()?;
+    let token = text.trim_end_matches(['\r', '\n']);
+    (!token.is_empty()).then(|| token.to_string())
 }
 
 /// Run `oo` with `args` (including the program name, as `std::env::args_os`
@@ -1088,6 +1108,21 @@ mod tests {
         // Neither.
         assert_eq!(super::token_from(None, Some(gone.into_os_string())), None);
         assert_eq!(super::token_from(some(""), some("")), None);
+    }
+
+    #[test]
+    fn a_token_file_is_read_bounded_and_without_its_line_ending() {
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("token");
+        let read = |bytes: &[u8]| {
+            std::fs::write(&file, bytes).unwrap();
+            super::token_from(None, Some(file.clone().into_os_string()))
+        };
+        assert_eq!(read(b"abc\r\n").as_deref(), Some("abc"));
+        assert_eq!(read(b"abc\n").as_deref(), Some("abc"));
+        assert_eq!(read(b"\n"), None);
+        assert_eq!(read(&vec![b'a'; 8192]), None);
+        assert_eq!(super::token_from(None, Some(dir.path().as_os_str().to_owned())), None);
     }
 
     use super::*;
