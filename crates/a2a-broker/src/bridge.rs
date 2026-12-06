@@ -1,7 +1,6 @@
 //! Bridge from A2A SendMessage into a member agent session.
 
-use std::fs::File;
-use std::io::{self, BufRead, BufReader, Seek, SeekFrom};
+use std::io::{self, BufRead, BufReader, Read, Seek, SeekFrom};
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
 
@@ -53,11 +52,29 @@ pub trait Bridge: Send + Sync {
     fn try_recv_completion(&self) -> Option<BridgeEvent>;
 }
 
+/// Longest outbox line read, in bytes. A completion sent through the
+/// broker carries at most a 1 MiB body, which JSON escaping can grow up to
+/// six times; longer lines are refused when written and skipped when read.
+pub(crate) const MAX_OUTBOX_LINE: u64 = 8 * 1024 * 1024;
+
+/// Most bytes of over-long lines, and most unreadable lines, passed over in
+/// one poll, so one poll never scans a huge file to its end.
+const MAX_SKIP_PER_POLL: u64 = 4 * MAX_OUTBOX_LINE;
+const MAX_SKIPPED_LINES_PER_POLL: u32 = 1024;
+
+/// Where the outbox reader is.
+#[derive(Debug, Default)]
+struct OutboxCursor {
+    /// Byte offset of the first outbox byte not yet consumed.
+    offset: u64,
+    /// Inside a line over [`MAX_OUTBOX_LINE`]: drop bytes up to its newline.
+    skipping: bool,
+}
+
 /// File-based bridge: `inbox/<tenant>.jsonl` + `outbox.jsonl`.
 pub struct FileBridge {
     root: PathBuf,
-    /// Byte offset of the first outbox line not yet consumed.
-    outbox_cursor: Mutex<u64>,
+    outbox_cursor: Mutex<OutboxCursor>,
 }
 
 impl FileBridge {
@@ -76,7 +93,10 @@ impl FileBridge {
         let start = outbox.metadata().map(|m| m.len()).unwrap_or(0);
         Ok(FileBridge {
             root,
-            outbox_cursor: Mutex::new(start),
+            outbox_cursor: Mutex::new(OutboxCursor {
+                offset: start,
+                skipping: false,
+            }),
         })
     }
 
@@ -88,6 +108,22 @@ impl FileBridge {
 
     pub fn outbox_path(&self) -> PathBuf {
         self.root.join("outbox.jsonl")
+    }
+
+    /// The outbox, opened for reading only if it is a plain file in the
+    /// bridge folder: a link is not followed (nor is a link in place of the
+    /// folder), a pipe or a device is refused without waiting, and nothing
+    /// is made.
+    fn open_outbox(&self) -> io::Result<std::fs::File> {
+        let parent = self
+            .root
+            .parent()
+            .filter(|p| !p.as_os_str().is_empty())
+            .unwrap_or(Path::new("."));
+        let name = self.root.file_name().ok_or_else(|| {
+            io::Error::new(io::ErrorKind::InvalidInput, "the bridge folder has no name")
+        })?;
+        PrivateDir::open_existing(parent, Path::new(name))?.open_read("outbox.jsonl")
     }
 
     /// Specialist / harness helper: append a completion line to the outbox.
@@ -118,6 +154,14 @@ impl FileBridge {
         };
         let mut text = serde_json::to_string(&line).map_err(io::Error::other)?;
         text.push('\n');
+        if text.len() as u64 > MAX_OUTBOX_LINE {
+            // The reader would skip it: refuse it here, where the writer
+            // can be told.
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "the completion is too long",
+            ));
+        }
         PrivateDir::open_tail(a2a_dir)?.append("outbox.jsonl", text.as_bytes())
     }
 }
@@ -135,29 +179,57 @@ impl Bridge for FileBridge {
 
     fn try_recv_completion(&self) -> Option<BridgeEvent> {
         let mut cursor = self.outbox_cursor.lock().ok()?;
+        let mut skipped = 0u64;
+        let mut skipped_lines = 0u32;
         loop {
+            if skipped >= MAX_SKIP_PER_POLL || skipped_lines >= MAX_SKIPPED_LINES_PER_POLL {
+                // The rest waits for the next poll.
+                return None;
+            }
             // Read only from the cursor on: the drain loop polls this every
             // 200ms, and re-reading the whole append-only file each time made
             // every poll cost grow with the task's history.
-            let mut f = File::open(self.outbox_path()).ok()?;
+            let mut f = self.open_outbox().ok()?;
             let len = f.metadata().ok()?.len();
-            if len < *cursor {
+            if len < cursor.offset {
                 // Truncated or replaced underneath us: start over.
-                *cursor = 0;
+                *cursor = OutboxCursor::default();
             }
-            f.seek(SeekFrom::Start(*cursor)).ok()?;
-            let mut buf = Vec::new();
-            BufReader::new(f).read_until(b'\n', &mut buf).ok()?;
-            // Only a complete line counts; a half-written one waits for its
-            // newline.
-            if buf.last() != Some(&b'\n') {
+            if len == cursor.offset {
                 return None;
             }
-            *cursor += buf.len() as u64;
-            if let Some(ev) = parse_completion(&String::from_utf8_lossy(&buf)) {
-                return Some(ev);
+            f.seek(SeekFrom::Start(cursor.offset)).ok()?;
+            // Each read is capped: a line with no end must not grow the
+            // buffer for as long as the file goes on.
+            let mut buf = Vec::new();
+            BufReader::new(f.take(MAX_OUTBOX_LINE + 1))
+                .read_until(b'\n', &mut buf)
+                .ok()?;
+            if buf.is_empty() {
+                return None;
             }
-            // A blank or malformed line: skip it rather than stall the queue.
+            let complete = buf.last() == Some(&b'\n');
+            if cursor.skipping || (!complete && buf.len() as u64 > MAX_OUTBOX_LINE) {
+                // Part of a line over the cap: drop it, up to its newline.
+                cursor.offset += buf.len() as u64;
+                cursor.skipping = !complete;
+                skipped += buf.len() as u64;
+                continue;
+            }
+            // Only a complete line counts; a half-written one waits for its
+            // newline.
+            if !complete {
+                return None;
+            }
+            cursor.offset += buf.len() as u64;
+            if buf.len() as u64 <= MAX_OUTBOX_LINE {
+                if let Some(ev) = parse_completion(&String::from_utf8_lossy(&buf)) {
+                    return Some(ev);
+                }
+            }
+            // A blank, malformed or over-long line: skip it rather than
+            // stall the queue.
+            skipped_lines += 1;
         }
     }
 }
@@ -282,5 +354,138 @@ mod private_tests {
         assert!(FileBridge::new(&a2a).is_err());
         assert!(crate::AuditLog::open(a2a.join("audit.jsonl")).is_err());
         assert_eq!(fs::read_dir(&elsewhere).unwrap().count(), 0);
+    }
+
+    fn completed_line(id: &str, summary: &str) -> String {
+        let mut line = serde_json::json!({
+            "kind": "completed",
+            "a2a_task_id": id,
+            "summary": summary,
+        })
+        .to_string();
+        line.push('\n');
+        line
+    }
+
+    fn append_raw(path: &Path, bytes: &[u8]) {
+        use std::io::Write;
+        fs::OpenOptions::new()
+            .append(true)
+            .open(path)
+            .unwrap()
+            .write_all(bytes)
+            .unwrap();
+    }
+
+    fn completed_id(ev: Option<BridgeEvent>) -> Option<String> {
+        match ev {
+            Some(BridgeEvent::Completed { a2a_task_id, .. }) => Some(a2a_task_id),
+            _ => None,
+        }
+    }
+
+    #[test]
+    fn a_link_at_the_outbox_is_not_followed() {
+        let tmp = tempfile::tempdir().unwrap();
+        let outside = tmp.path().join("outside.jsonl");
+        fs::write(&outside, completed_line("t1", "elsewhere")).unwrap();
+        let a2a = tmp.path().join("task").join("a2a");
+        let bridge = FileBridge::new(&a2a).unwrap();
+        fs::remove_file(bridge.outbox_path()).unwrap();
+        symlink(&outside, bridge.outbox_path()).unwrap();
+        assert!(bridge.try_recv_completion().is_none());
+    }
+
+    #[test]
+    fn a_pipe_at_the_outbox_does_not_block_the_poll() {
+        let tmp = tempfile::tempdir().unwrap();
+        let a2a = tmp.path().join("task").join("a2a");
+        let bridge = FileBridge::new(&a2a).unwrap();
+        fs::remove_file(bridge.outbox_path()).unwrap();
+        let made = std::process::Command::new("mkfifo")
+            .arg(bridge.outbox_path())
+            .status()
+            .unwrap();
+        assert!(made.success());
+        let (tx, rx) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            let _ = tx.send(bridge.try_recv_completion().is_none());
+        });
+        assert_eq!(
+            rx.recv_timeout(std::time::Duration::from_secs(5)),
+            Ok(true),
+            "the poll returned nothing, promptly"
+        );
+    }
+
+    #[test]
+    fn outbox_lines_are_capped() {
+        let tmp = tempfile::tempdir().unwrap();
+        let a2a = tmp.path().join("task").join("a2a");
+        let bridge = FileBridge::new(&a2a).unwrap();
+        let outbox = bridge.outbox_path();
+
+        // A complete line over the cap is skipped, the next one delivered.
+        let big = "x".repeat(MAX_OUTBOX_LINE as usize + 10);
+        append_raw(&outbox, completed_line("big", &big).as_bytes());
+        append_raw(&outbox, completed_line("t1", "ok").as_bytes());
+        assert_eq!(
+            completed_id(bridge.try_recv_completion()).as_deref(),
+            Some("t1")
+        );
+        assert!(bridge.try_recv_completion().is_none());
+
+        // An over-long line with no newline yet is passed over as it grows,
+        // and what follows its newline is read.
+        append_raw(
+            &outbox,
+            br#"{"kind":"completed","a2a_task_id":"long","summary":""#,
+        );
+        append_raw(&outbox, big.as_bytes());
+        assert!(bridge.try_recv_completion().is_none());
+        let len = fs::metadata(&outbox).unwrap().len();
+        assert_eq!(
+            bridge.outbox_cursor.lock().unwrap().offset,
+            len,
+            "read past"
+        );
+        append_raw(&outbox, b"more\"}\n");
+        append_raw(&outbox, completed_line("t2", "ok").as_bytes());
+        assert_eq!(
+            completed_id(bridge.try_recv_completion()).as_deref(),
+            Some("t2")
+        );
+        assert!(bridge.try_recv_completion().is_none());
+    }
+
+    #[test]
+    fn unreadable_lines_are_passed_over_a_bounded_number_per_poll() {
+        let tmp = tempfile::tempdir().unwrap();
+        let a2a = tmp.path().join("task").join("a2a");
+        let bridge = FileBridge::new(&a2a).unwrap();
+        let junk = "x\n".repeat(MAX_SKIPPED_LINES_PER_POLL as usize + 5);
+        append_raw(&bridge.outbox_path(), junk.as_bytes());
+        append_raw(&bridge.outbox_path(), completed_line("t1", "ok").as_bytes());
+        assert!(bridge.try_recv_completion().is_none(), "budget spent");
+        assert_eq!(
+            completed_id(bridge.try_recv_completion()).as_deref(),
+            Some("t1")
+        );
+    }
+
+    #[test]
+    fn a_completion_over_the_cap_is_refused_when_written() {
+        let tmp = tempfile::tempdir().unwrap();
+        let a2a = tmp.path().join("task").join("a2a");
+        FileBridge::new(&a2a).unwrap();
+        let err = FileBridge::write_completion(
+            &a2a,
+            &BridgeEvent::Completed {
+                a2a_task_id: "t".into(),
+                summary: "x".repeat(MAX_OUTBOX_LINE as usize),
+            },
+        )
+        .unwrap_err();
+        assert_eq!(err.kind(), io::ErrorKind::InvalidInput);
     }
 }

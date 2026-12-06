@@ -102,20 +102,21 @@ impl BrokerServer {
                                 drop(stream);
                                 continue;
                             }
-                            live.fetch_add(1, Ordering::SeqCst);
+                            // Given back when the thread ends, panics or
+                            // never starts (the closure holding it is
+                            // dropped then).
+                            let slot = LiveConn::take(&live);
                             let st = Arc::clone(&state_accept);
-                            let live_conn = Arc::clone(&live);
                             let spawned =
                                 thread::Builder::new()
                                     .name("a2a-conn".into())
                                     .spawn(move || {
+                                        let _slot = slot;
                                         if let Err(e) = handle_connection(stream, st) {
                                             log_warn(&format!("a2a conn: {e}"));
                                         }
-                                        live_conn.fetch_sub(1, Ordering::SeqCst);
                                     });
                             if let Err(e) = spawned {
-                                live.fetch_sub(1, Ordering::SeqCst);
                                 log_warn(&format!("could not start a connection thread: {e}"));
                             }
                         }
@@ -142,6 +143,23 @@ impl BrokerServer {
             join: Some(join),
             drain: Some(drain),
         })
+    }
+}
+
+/// One connection's slot in the live count, given back when dropped (also
+/// when its thread panics or never starts).
+struct LiveConn(Arc<std::sync::atomic::AtomicUsize>);
+
+impl LiveConn {
+    fn take(live: &Arc<std::sync::atomic::AtomicUsize>) -> Self {
+        live.fetch_add(1, Ordering::SeqCst);
+        LiveConn(Arc::clone(live))
+    }
+}
+
+impl Drop for LiveConn {
+    fn drop(&mut self) {
+        self.0.fetch_sub(1, Ordering::SeqCst);
     }
 }
 
@@ -402,7 +420,10 @@ fn serve_request(stream: &mut TcpStream, state: Arc<BrokerState>) -> std::io::Re
         write_response(stream, 414, "text/plain", b"request line too long")?;
         return Ok(());
     };
-    let mut content_length = 0usize;
+    // `None` once a Content-Length is malformed or repeated.
+    let mut content_length = Some(0usize);
+    let mut seen_length = false;
+    let mut has_origin = false;
     let mut host = None;
     let mut auth = String::new();
     let mut content_type = String::new();
@@ -422,7 +443,14 @@ fn serve_request(stream: &mut TcpStream, state: Arc<BrokerState>) -> std::io::Re
         }
         if let Some((name, value)) = line.split_once(':') {
             if name.eq_ignore_ascii_case("content-length") {
-                content_length = value.trim().parse().unwrap_or(0);
+                content_length = if seen_length {
+                    None
+                } else {
+                    value.trim().parse().ok()
+                };
+                seen_length = true;
+            } else if name.eq_ignore_ascii_case("origin") {
+                has_origin = true;
             } else if name.eq_ignore_ascii_case("host") {
                 if host.replace(value.trim().to_string()).is_some() {
                     return write_response(stream, 400, "text/plain", b"duplicate Host");
@@ -446,19 +474,29 @@ fn serve_request(stream: &mut TcpStream, state: Arc<BrokerState>) -> std::io::Re
     {
         return write_response(stream, 403, "text/plain", b"local clients only");
     }
+    // A browser page sends an Origin; agents and their tools don't.
+    if has_origin {
+        return write_response(stream, 403, "text/plain", b"local clients only");
+    }
     let method = parts[0];
     let path = parts[1];
 
-    // Only the bare health check is open. This used to match any path
-    // *ending* in "/health", which let an unauthenticated request reach
-    // routing for paths it had no business reaching.
+    // Only `GET /health` is open, and it is answered before any body is
+    // read. Any other method or path needs a token.
+    let is_health = method == "GET" && path == "/health";
     let caller = authorized(&auth, &state.token_check);
-    if caller.is_none() && path != "/health" {
+    if caller.is_none() && !is_health {
         // Agent card discovery requires auth too (an agent's `oo` token).
         write_response(stream, 401, "text/plain", b"unauthorized")?;
         return Ok(());
     }
+    if is_health {
+        return write_response(stream, 200, "text/plain", b"ok");
+    }
 
+    let Some(content_length) = content_length else {
+        return write_response(stream, 400, "text/plain", b"bad Content-Length");
+    };
     if content_length > MAX_BODY {
         write_response(stream, 413, "text/plain", b"body too large")?;
         return Ok(());
@@ -470,11 +508,6 @@ fn serve_request(stream: &mut TcpStream, state: Arc<BrokerState>) -> std::io::Re
     // A subscription then streams for as long as the client listens; only the
     // request itself was on the clock.
     stream.set_read_timeout(None)?;
-
-    if method == "GET" && path == "/health" {
-        write_response(stream, 200, "text/plain", b"ok")?;
-        return Ok(());
-    }
 
     // Root card = coordinator
     if method == "GET"
@@ -584,7 +617,8 @@ fn serve_request(stream: &mut TcpStream, state: Arc<BrokerState>) -> std::io::Re
         }
         if path == "/v1/status" {
             let id = form_value(&body, "id").unwrap_or_default();
-            let resp = match handle_get_task(&state, &serde_json::json!({ "id": id })) {
+            let params = serde_json::json!({ "id": id });
+            let resp = match handle_get_task(&state, &params, None, caller.as_deref()) {
                 Ok(v) => JsonRpcResponse::ok(None, v),
                 Err(e) => JsonRpcResponse::err(None, -32000, e),
             };
@@ -763,7 +797,7 @@ fn dispatch_rpc(
                 Err(e) => JsonRpcResponse::err(id, -32000, e),
             }
         }
-        "tasks/get" | "GetTask" => match handle_get_task(state, &req.params) {
+        "tasks/get" | "GetTask" => match handle_get_task(state, &req.params, tenant, caller) {
             Ok(v) => JsonRpcResponse::ok(id, v),
             Err(e) => JsonRpcResponse::err(id, -32000, e),
         },
@@ -772,11 +806,14 @@ fn dispatch_rpc(
             Err(e) => JsonRpcResponse::err(id, -32000, e),
         },
         "tasks/list" | "ListTasks" => {
+            // Only the tasks the caller sent or was sent (at a member's
+            // endpoint, only those sent to that member).
             let tasks = state.tasks.lock().ok();
             let list = tasks
                 .map(|t| {
                     t.list_for_context(&state.config.oo_task_id)
                         .into_iter()
+                        .filter(|task| visible_to(task, tenant, caller))
                         .cloned()
                         .collect::<Vec<_>>()
                 })
@@ -868,7 +905,8 @@ fn handle_send_message(
     let inbox = InboxMessage {
         a2a_task_id: a2a_task_id.clone(),
         context_id: context_id.clone(),
-        from_tenant: None,
+        // Who sent it, as the token check named them.
+        from_tenant: caller.map(str::to_string),
         text: text.clone(),
         created_at: ts.clone(),
         reply: false,
@@ -891,7 +929,7 @@ fn handle_send_message(
             oo_task_id: &state.config.oo_task_id,
             tenant: Some(&target),
             a2a_task_id: Some(&a2a_task_id),
-            detail: Some(serde_json::json!({ "text": text })),
+            detail: Some(serde_json::json!({ "from": caller, "text": text })),
         });
     }
 
@@ -902,9 +940,22 @@ fn handle_send_message(
     Ok(serde_json::to_value(task).unwrap_or_default())
 }
 
+/// Whether `caller` may see `task`: only its sender and the agent it was
+/// sent to, and at a member's endpoint (`tenant`) only tasks sent to that
+/// member. Without a caller nothing is visible.
+fn visible_to(task: &Task, tenant: Option<&str>, caller: Option<&str>) -> bool {
+    let Some(caller) = caller else {
+        return false;
+    };
+    let involved = task.tenant == caller || task.sender.as_deref() == Some(caller);
+    involved && tenant.is_none_or(|t| t == task.tenant)
+}
+
 fn handle_get_task(
     state: &BrokerState,
     params: &serde_json::Value,
+    tenant: Option<&str>,
+    caller: Option<&str>,
 ) -> Result<serde_json::Value, String> {
     let id = params
         .get("id")
@@ -912,8 +963,10 @@ fn handle_get_task(
         .and_then(|v| v.as_str())
         .ok_or_else(|| "id required".to_string())?;
     let tasks = state.tasks.lock().map_err(|e| e.to_string())?;
+    // Someone else's task reads as missing.
     let task = tasks
         .get(id)
+        .filter(|task| visible_to(task, tenant, caller))
         .ok_or_else(|| format!("task {id} not found"))?;
     Ok(serde_json::to_value(task).unwrap_or_default())
 }
@@ -965,7 +1018,7 @@ fn handle_stream(
         }
     } else {
         // tasks/subscribe — params.id
-        match handle_get_task(state, &req.params) {
+        match handle_get_task(state, &req.params, tenant, caller) {
             Ok(v) => v,
             Err(e) => {
                 let resp = JsonRpcResponse::err(req.id.clone(), -32000, e);
@@ -1051,7 +1104,9 @@ fn write_response(
         200 => "OK",
         400 => "Bad Request",
         401 => "Unauthorized",
+        403 => "Forbidden",
         404 => "Not Found",
+        413 => "Payload Too Large",
         _ => "Error",
     };
     let header = format!(
@@ -2013,5 +2068,260 @@ mod token_auth_tests {
                 .unwrap();
         assert!(card_status(&handle, "test-key").contains(" 401 "));
         handle.shutdown();
+    }
+}
+
+#[cfg(test)]
+mod caller_scope_tests {
+    use super::tests::{test_state, API_TOKEN, JAM_TOKEN, TEST_TOKEN};
+    use super::*;
+
+    fn start() -> (
+        tempfile::TempDir,
+        BrokerHandle,
+        crossbeam_channel::Receiver<InboxDelivery>,
+    ) {
+        let dir = tempfile::tempdir().unwrap();
+        let mut state = test_state(dir.path());
+        let (tx, rx) = crossbeam_channel::unbounded();
+        state.on_inbox = Some(tx);
+        let handle = BrokerServer::start(state).unwrap();
+        (dir, handle, rx)
+    }
+
+    /// Send `head` (with this broker's Host added) and `body`, then read
+    /// what comes back within `wait`.
+    fn exchange(addr: SocketAddr, head: &str, body: &str, wait: Duration) -> String {
+        let mut s = TcpStream::connect(addr).unwrap();
+        let head = head.replacen(
+            " HTTP/1.1\r\n",
+            &format!(" HTTP/1.1\r\nHost: {addr}\r\n"),
+            1,
+        );
+        s.write_all(head.as_bytes()).unwrap();
+        s.write_all(body.as_bytes()).unwrap();
+        let deadline = Instant::now() + wait;
+        let mut out = Vec::new();
+        let mut buf = [0u8; 4096];
+        loop {
+            let left = deadline.saturating_duration_since(Instant::now());
+            if left.is_zero() || s.set_read_timeout(Some(left)).is_err() {
+                break;
+            }
+            match s.read(&mut buf) {
+                Ok(0) | Err(_) => break,
+                Ok(n) => out.extend_from_slice(&buf[..n]),
+            }
+        }
+        String::from_utf8_lossy(&out).into_owned()
+    }
+
+    fn post(handle: &BrokerHandle, token: &str, path: &str, ctype: &str, body: &str) -> String {
+        exchange(
+            handle.addr,
+            &format!(
+                "POST {path} HTTP/1.1\r\nAuthorization: Bearer {token}\r\nContent-Type: {ctype}\r\nContent-Length: {}\r\n\r\n",
+                body.len()
+            ),
+            body,
+            Duration::from_secs(3),
+        )
+    }
+
+    fn rpc(
+        handle: &BrokerHandle,
+        token: &str,
+        path: &str,
+        body: serde_json::Value,
+    ) -> serde_json::Value {
+        let out = post(handle, token, path, "application/json", &body.to_string());
+        serde_json::from_str(out.split("\r\n\r\n").nth(1).unwrap_or("")).unwrap_or_default()
+    }
+
+    fn status(handle: &BrokerHandle, token: &str, id: &str) -> serde_json::Value {
+        let out = post(
+            handle,
+            token,
+            "/v1/status",
+            "application/x-www-form-urlencoded",
+            &format!("id={id}"),
+        );
+        serde_json::from_str(out.split("\r\n\r\n").nth(1).unwrap_or("")).unwrap_or_default()
+    }
+
+    /// The coordinator delegates to api/auth.
+    fn delegate(handle: &BrokerHandle) -> String {
+        let out = post(
+            handle,
+            TEST_TOKEN,
+            "/t/api%2Fauth/send",
+            "application/x-www-form-urlencoded",
+            "text=do+it",
+        );
+        let v: serde_json::Value =
+            serde_json::from_str(out.split("\r\n\r\n").nth(1).unwrap()).unwrap();
+        v["result"]["id"].as_str().unwrap().to_string()
+    }
+
+    fn get(id: &str) -> serde_json::Value {
+        serde_json::json!({ "jsonrpc": "2.0", "id": 1, "method": "tasks/get", "params": { "id": id } })
+    }
+
+    #[test]
+    fn a_task_is_read_only_by_its_sender_and_recipient() {
+        let (_dir, handle, _rx) = start();
+        let id = delegate(&handle);
+
+        let out = rpc(&handle, JAM_TOKEN, "/jsonrpc", get(&id));
+        assert!(out["error"].is_object(), "{out}");
+        assert!(status(&handle, JAM_TOKEN, &id)["error"].is_object());
+
+        for token in [TEST_TOKEN, API_TOKEN] {
+            let out = rpc(&handle, token, "/jsonrpc", get(&id));
+            assert_eq!(out["result"]["id"], id.as_str(), "{out}");
+            assert_eq!(status(&handle, token, &id)["result"]["id"], id.as_str());
+        }
+        // At a member's endpoint, only that member's tasks.
+        let out = rpc(&handle, TEST_TOKEN, "/t/jam%2Fauth/jsonrpc", get(&id));
+        assert!(out["error"].is_object(), "{out}");
+        let out = rpc(&handle, TEST_TOKEN, "/t/api%2Fauth/jsonrpc", get(&id));
+        assert_eq!(out["result"]["id"], id.as_str(), "{out}");
+        handle.shutdown();
+    }
+
+    #[test]
+    fn the_task_list_holds_only_the_callers_tasks() {
+        let (_dir, handle, _rx) = start();
+        let id = delegate(&handle);
+        let list =
+            serde_json::json!({ "jsonrpc": "2.0", "id": 1, "method": "tasks/list", "params": {} });
+        let out = rpc(&handle, JAM_TOKEN, "/jsonrpc", list.clone());
+        assert_eq!(out["result"]["tasks"], serde_json::json!([]), "{out}");
+        for token in [TEST_TOKEN, API_TOKEN] {
+            let out = rpc(&handle, token, "/jsonrpc", list.clone());
+            assert_eq!(out["result"]["tasks"][0]["id"], id.as_str(), "{out}");
+            assert_eq!(out["result"]["tasks"].as_array().unwrap().len(), 1);
+        }
+        let out = rpc(&handle, TEST_TOKEN, "/t/jam%2Fauth/jsonrpc", list);
+        assert_eq!(out["result"]["tasks"], serde_json::json!([]), "{out}");
+        handle.shutdown();
+    }
+
+    #[test]
+    fn a_task_is_subscribed_to_only_by_its_sender_and_recipient() {
+        let (_dir, handle, _rx) = start();
+        let id = delegate(&handle);
+        let sub = serde_json::json!({
+            "jsonrpc": "2.0", "id": 1, "method": "tasks/subscribe", "params": { "id": id }
+        })
+        .to_string();
+        let head = |token: &str| {
+            format!(
+                "POST /jsonrpc HTTP/1.1\r\nAuthorization: Bearer {token}\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n",
+                sub.len()
+            )
+        };
+        let out = exchange(handle.addr, &head(JAM_TOKEN), &sub, Duration::from_secs(2));
+        assert!(!out.contains("text/event-stream"), "{out}");
+        assert!(out.contains("\"error\""), "{out}");
+        let out = exchange(
+            handle.addr,
+            &head(API_TOKEN),
+            &sub,
+            Duration::from_millis(500),
+        );
+        assert!(out.contains("text/event-stream"), "{out}");
+        handle.shutdown();
+    }
+
+    #[test]
+    fn a_request_with_an_origin_is_refused() {
+        let (_dir, handle, _rx) = start();
+        let wait = Duration::from_secs(3);
+        let out = exchange(
+            handle.addr,
+            "GET /health HTTP/1.1\r\nOrigin: http://example.test\r\n\r\n",
+            "",
+            wait,
+        );
+        assert!(out.starts_with("HTTP/1.1 403"), "{out}");
+        let out = exchange(
+            handle.addr,
+            &format!("GET /.well-known/agent-card.json HTTP/1.1\r\nAuthorization: Bearer {TEST_TOKEN}\r\nOrigin: null\r\n\r\n"),
+            "",
+            wait,
+        );
+        assert!(out.starts_with("HTTP/1.1 403"), "{out}");
+        handle.shutdown();
+    }
+
+    #[test]
+    fn only_get_health_skips_auth_and_its_body_is_not_read() {
+        let (_dir, handle, _rx) = start();
+        // The declared body never comes: the answer must not wait for it.
+        let out = exchange(
+            handle.addr,
+            "POST /health HTTP/1.1\r\nContent-Length: 1000\r\n\r\n",
+            "",
+            Duration::from_secs(3),
+        );
+        assert!(out.starts_with("HTTP/1.1 401"), "{out}");
+        let out = exchange(
+            handle.addr,
+            "GET /health HTTP/1.1\r\n\r\n",
+            "",
+            Duration::from_secs(3),
+        );
+        assert!(out.starts_with("HTTP/1.1 200"), "{out}");
+        handle.shutdown();
+    }
+
+    #[test]
+    fn a_malformed_content_length_is_a_bad_request() {
+        let (_dir, handle, _rx) = start();
+        for value in ["abc", "-1", "1, 2"] {
+            let out = exchange(
+                handle.addr,
+                &format!("POST /jsonrpc HTTP/1.1\r\nAuthorization: Bearer {TEST_TOKEN}\r\nContent-Length: {value}\r\n\r\n"),
+                "",
+                Duration::from_secs(3),
+            );
+            assert!(out.starts_with("HTTP/1.1 400"), "{value}: {out}");
+        }
+        handle.shutdown();
+    }
+
+    #[test]
+    fn a_message_names_its_sender_in_the_inbox_and_the_audit() {
+        let (_dir, handle, rx) = start();
+        let id = delegate(&handle);
+        let d = rx.recv_timeout(Duration::from_secs(2)).unwrap();
+        assert_eq!(
+            d.message.from_tenant.as_deref(),
+            Some(crate::COORDINATOR_TENANT)
+        );
+        let audit =
+            std::fs::read_to_string(handle.state.config.a2a_dir.join("audit.jsonl")).unwrap();
+        let sent: serde_json::Value = audit
+            .lines()
+            .map(|l| serde_json::from_str::<serde_json::Value>(l).unwrap())
+            .find(|v| v["kind"] == "message.send" && v["a2a_task_id"] == id.as_str())
+            .unwrap();
+        assert_eq!(sent["detail"]["from"], crate::COORDINATOR_TENANT, "{sent}");
+        handle.shutdown();
+    }
+
+    #[test]
+    fn a_connection_slot_is_released_when_its_thread_panics() {
+        let live = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let slot = LiveConn::take(&live);
+        assert_eq!(live.load(Ordering::SeqCst), 1);
+        let joined = thread::spawn(move || {
+            let _slot = slot;
+            panic!("connection thread panics");
+        })
+        .join();
+        assert!(joined.is_err());
+        assert_eq!(live.load(Ordering::SeqCst), 0);
     }
 }
