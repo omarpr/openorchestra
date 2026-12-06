@@ -422,7 +422,8 @@ blueprint fields are validated (S-17).
 - `crates/factory/src/store.rs` (`run_problem`, snapshot load),
   `blueprint.rs`, `workspace/factory.rs`: validate the remaining run-file
   fields named in the local record; size-cap the snapshot read; escape
-  model and effort for Codex and limit them to `[A-Za-z0-9._:-]`; use
+  model and effort for Codex and limit them to `[A-Za-z0-9._:/@\[\]-]`
+  (letters, digits and `. _ : - / [ ] @`, no leading `-`); use
   the hardened gh for mark-ready on unattended runs.
 
 **Done when**

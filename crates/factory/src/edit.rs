@@ -2,10 +2,11 @@
 //! the naming rules for saved workflows. Pure: no files, no clock.
 
 use crate::blueprint::{
-    field_line, is_field_name, is_plain_stage_name, job_routes_ok, problem_empty_key,
-    problem_max_rounds, problem_not_on_foreman, problem_second_verifier, problem_takes_one_route,
-    problem_watch_ci_routes, split_problem, sync_base_routes_problem, two_verifiers, Blueprint,
-    BlueprintError, ForemanJob, Permissions, Route, Stage, END,
+    field_line, is_field_name, is_plain_stage_name, job_routes_ok, plain_model_value,
+    problem_empty_key, problem_max_rounds, problem_not_on_foreman, problem_plain_key,
+    problem_second_verifier, problem_takes_one_route, problem_watch_ci_routes, split_problem,
+    sync_base_routes_problem, two_verifiers, Blueprint, BlueprintError, ForemanJob, Permissions,
+    Route, Stage, END,
 };
 
 const CLAUDE_EFFORTS: [&str; 5] = ["low", "medium", "high", "xhigh", "max"];
@@ -447,6 +448,8 @@ pub fn problems(bp: &Blueprint, other_names: &[&str], folder: Option<&str>) -> P
         for (k, v) in [("model", &s.model), ("effort", &s.effort)] {
             if v.as_deref().is_some_and(|v| v.trim().is_empty()) {
                 err(bad(problem_empty_key(k)));
+            } else if v.as_deref().is_some_and(|v| !plain_model_value(v)) {
+                err(bad(problem_plain_key(k)));
             }
         }
         if s.verifies && bp.is_foreman(s) {
@@ -926,6 +929,12 @@ mod tests {
                 b.stages.get_mut("build").unwrap().effort = Some("".into())
             }),
             ("build", |b| {
+                b.stages.get_mut("build").unwrap().model = Some("a b".into())
+            }),
+            ("build", |b| {
+                b.stages.get_mut("build").unwrap().effort = Some("-x".into())
+            }),
+            ("build", |b| {
                 b.stages.get_mut("build").unwrap().inputs = vec![Field {
                     name: "Goal".into(),
                     description: "what to build".into(),
@@ -947,6 +956,31 @@ mod tests {
             let loader = Blueprint::parse(&bp.to_yaml(), &no_files).unwrap_err();
             assert_eq!(p.errors[0].text, loader.to_string());
         }
+    }
+
+    #[test]
+    fn a_model_or_effort_that_is_not_plain_is_an_error_beside_others() {
+        let mut bp = sample();
+        let build = bp.stages.get_mut("build").unwrap();
+        build.max_rounds = Some(0);
+        build.model = Some("m;x".into());
+        build.effort = Some("high$".into());
+        let p = problems(&bp, &[], None);
+        let texts: Vec<&str> = p.errors.iter().map(|e| e.text.as_str()).collect();
+        assert_eq!(p.errors.len(), 3, "{texts:?}");
+        assert!(p.errors.iter().all(|e| e.stage.as_deref() == Some("build")), "{p:?}");
+        for key in ["model", "effort"] {
+            let want = BlueprintError::BadStageKey {
+                stage: "build".into(),
+                problem: problem_plain_key(key),
+            }
+            .to_string();
+            assert!(texts.contains(&want.as_str()), "{key}: {texts:?}");
+        }
+        // A plain value with every allowed character is fine.
+        let mut bp = sample();
+        bp.stages.get_mut("build").unwrap().model = Some("openai/gpt-5.1_x:y[1m]@2026".into());
+        assert!(problems(&bp, &[], None).errors.is_empty());
     }
 
     #[test]

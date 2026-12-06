@@ -49,7 +49,9 @@ pub fn load_blueprint_snapshot(
     runs_dir: &Path,
     run_id: &str,
 ) -> Result<Option<Blueprint>, BlueprintError> {
-    let text = match read_capped(&runs_dir.join(run_id).join("blueprint.yaml"), MAX_SNAPSHOT_BYTES) {
+    let read = open_existing_run_dir(runs_dir, run_id)
+        .and_then(|dir| read_capped(&dir, "blueprint.yaml", MAX_SNAPSHOT_BYTES));
+    let text = match read {
         Ok(text) => text,
         Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(None),
         Err(e) => return Err(BlueprintError::Yaml(e.to_string())),
@@ -62,18 +64,36 @@ pub fn load_blueprint_snapshot(
     Blueprint::parse(&text, &no_files).map(Some)
 }
 
-/// The text of the file at `path`, read up to `cap` bytes: past that, or
-/// when it is not valid UTF-8, an error says so.
-fn read_capped(path: &Path, cap: u64) -> io::Result<String> {
-    use std::io::Read as _;
-    let mut bytes = Vec::new();
-    fs::File::open(path)?.take(cap + 1).read_to_end(&mut bytes)?;
-    if bytes.len() as u64 > cap {
-        return Err(io::Error::new(
+/// The runs folder, opened as it is: never made, and not followed if it
+/// is a link (its parent, the task's folder, is trusted).
+fn open_existing_runs_dir(runs_dir: &Path) -> io::Result<PrivateDir> {
+    let parent = runs_dir
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .unwrap_or(Path::new("."));
+    let name = runs_dir.file_name().ok_or_else(|| {
+        io::Error::new(io::ErrorKind::InvalidInput, format!("{} names no folder", runs_dir.display()))
+    })?;
+    PrivateDir::open_existing(parent, Path::new(name))
+}
+
+/// Run `run_id`'s folder, opened to read as [`open_existing_runs_dir`] is:
+/// a missing one is `NotFound`, a link an error.
+fn open_existing_run_dir(runs_dir: &Path, run_id: &str) -> io::Result<PrivateDir> {
+    open_existing_runs_dir(runs_dir)?.existing_subdir(run_id)
+}
+
+/// The text of the plain file `name` in `dir` ([`PrivateDir::read_capped`]:
+/// a link is not followed, a pipe is refused without waiting), read up to
+/// `cap` bytes: past that, or when it is not valid UTF-8, an error says so.
+fn read_capped(dir: &PrivateDir, name: &str, cap: u64) -> io::Result<String> {
+    let bytes = dir.read_capped(name, cap).map_err(|e| match e.kind() {
+        io::ErrorKind::InvalidData => io::Error::new(
             io::ErrorKind::InvalidData,
-            format!("{} is over {} MB", path.display(), cap / (1024 * 1024)),
-        ));
-    }
+            format!("{} is over {} MB", dir.path().join(name).display(), cap / (1024 * 1024)),
+        ),
+        _ => e,
+    })?;
     String::from_utf8(bytes).map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))
 }
 
@@ -136,19 +156,28 @@ pub fn run_locked_elsewhere(runs_dir: &Path, run_id: &str) -> io::Result<bool> {
     }
 }
 
+/// The most a run's `run.json` may hold; a larger one is skipped. A run
+/// with many attempts takes a few hundred KB.
+pub const MAX_RUN_BYTES: u64 = 16 * 1024 * 1024;
+
 /// Every readable run under `runs_dir`, oldest first. Unreadable or
-/// unparsable entries are skipped, and so is a run that is not safe to
-/// act on ([`run_problem`]) or does not sit in the folder of its own id.
+/// unparsable entries are skipped (a link at the runs folder, a run's
+/// folder or its `run.json` is not followed, and a `run.json` over
+/// [`MAX_RUN_BYTES`] is not read), and so is a run that is not safe to act
+/// on ([`run_problem`]) or does not sit in the folder of its own id.
 pub fn load_runs(runs_dir: &Path) -> Vec<Run> {
-    let Ok(entries) = fs::read_dir(runs_dir) else {
+    let Ok(dir) = open_existing_runs_dir(runs_dir) else {
         return Vec::new();
     };
-    let mut runs: Vec<Run> = entries
-        .flatten()
-        .filter_map(|e| {
-            let bytes = fs::read(e.path().join("run.json")).ok()?;
+    let Ok(names) = dir.names() else {
+        return Vec::new();
+    };
+    let mut runs: Vec<Run> = names
+        .into_iter()
+        .filter_map(|name| {
+            let bytes = dir.existing_subdir(&name).ok()?.read_capped("run.json", MAX_RUN_BYTES).ok()?;
             let run = serde_json::from_slice::<Run>(&bytes).ok()?;
-            let plain = run_problem(&run).is_none() && e.file_name() == run.id.as_str();
+            let plain = run_problem(&run).is_none() && name == run.id.as_str();
             (plain && pr_links_problem(runs_dir, &run).is_none()).then_some(run)
         })
         .collect();
@@ -200,22 +229,44 @@ fn run_problem(run: &Run) -> Option<String> {
     None
 }
 
-/// Whether `url` is a web link to a pull request: `http(s)://<host>/…/pull/<n>`,
-/// with no space or control character in it; or `#<n>`, what the app
-/// records for a PR gh gave no URL for.
+/// Whether `url` is a web link to a pull request: exactly
+/// `http(s)://<host>/<owner>/<name>/pull/<number>` (a trailing `/` allowed),
+/// with a plain host (letters, digits, `.` `-` and a `:port`), a plain owner
+/// and name (letters, digits and `.` `_` `-`, not all dots) and an all-digit
+/// number; or `#<n>`, what the app records for a PR gh gave no URL for.
+/// Which repository the link names is not checked here: a run does not
+/// record its task's repository.
 fn is_pr_link(url: &str) -> bool {
+    let digits = |s: &str| !s.is_empty() && s.bytes().all(|b| b.is_ascii_digit());
     if let Some(n) = url.strip_prefix('#') {
-        return !n.is_empty() && n.bytes().all(|b| b.is_ascii_digit());
+        return digits(n);
     }
     let Some((scheme, rest)) = url.split_once("://") else {
         return false;
     };
     let web = scheme.eq_ignore_ascii_case("https") || scheme.eq_ignore_ascii_case("http");
-    let host = rest.split('/').next().unwrap_or_default();
-    let number = rest.trim_end_matches('/').rsplit_once("/pull/").map(|(_, n)| n);
-    web && !host.is_empty()
-        && !url.chars().any(|c| c.is_whitespace() || c.is_control())
-        && number.is_some_and(|n| !n.is_empty() && n.bytes().all(|b| b.is_ascii_digit()))
+    let rest = rest.strip_suffix('/').unwrap_or(rest);
+    let host_ok = |h: &str| {
+        let (name, port_ok) = match h.split_once(':') {
+            Some((name, port)) => (name, digits(port)),
+            None => (h, true),
+        };
+        port_ok
+            && !name.is_empty()
+            && name.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'.' || b == b'-')
+    };
+    let part_ok = |p: &str| {
+        !p.is_empty()
+            && !p.bytes().all(|b| b == b'.')
+            && p.bytes().all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'-'))
+    };
+    let parts: Vec<&str> = rest.split('/').collect();
+    match parts.as_slice() {
+        [host, owner, name, "pull", number] => {
+            web && host_ok(host) && part_ok(owner) && part_ok(name) && digits(number)
+        }
+        _ => false,
+    }
 }
 
 /// Why `run`'s record of its PR is not safe to act on: an app (foreman)
@@ -322,6 +373,9 @@ pub fn write_stage_file(path: &Path, bytes: &[u8]) -> io::Result<()> {
     dir.replace(name, bytes)
 }
 
+/// The most a stage's `result.json` may hold; a larger one is an error.
+pub const MAX_RESULT_BYTES: u64 = 4 * 1024 * 1024;
+
 /// Reads a result file only once it has stopped changing between polls, so a
 /// file an agent writes in several steps is not parsed half-written.
 #[derive(Debug, Default)]
@@ -337,7 +391,8 @@ impl ResultProbe {
     pub fn poll(&mut self, result_path: &Path) -> Option<Result<StageResult, String>> {
         // An empty file is no result yet: an agent creates the file before it
         // writes it, and reading it would spend the attempt's one correction.
-        let Some(meta) = fs::metadata(result_path).ok().filter(|m| m.len() > 0) else {
+        // A link at the file is not followed, for the stamp or the read.
+        let Some(meta) = fs::symlink_metadata(result_path).ok().filter(|m| m.len() > 0) else {
             self.last = None;
             return None;
         };
@@ -350,7 +405,9 @@ impl ResultProbe {
             return None;
         }
         self.last = None;
-        Some(match fs::read_to_string(result_path) {
+        let read = os_compat::private_fs::read_regular_capped(result_path, MAX_RESULT_BYTES)
+            .and_then(|b| String::from_utf8(b).map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e)));
+        Some(match read {
             Ok(text) => parse_result(&text),
             Err(e) => Err(format!("cannot read {}: {e}", result_path.display())),
         })
@@ -584,6 +641,39 @@ mod tests {
     }
 
     #[test]
+    fn a_pr_link_has_a_host_owner_name_and_pull_number() {
+        for ok in [
+            "https://github.com/o/r/pull/7",
+            "https://github.com/o/r/pull/7/",
+            "http://git.example.com:8443/team-1/my.repo_x/pull/12",
+            "#12",
+        ] {
+            assert!(is_pr_link(ok), "{ok}");
+        }
+        for bad in [
+            "https://github.com/pull/7",
+            "https://github.com/o/pull/7",
+            "https://github.com/o/r/x/pull/7",
+            "https://github.com//r/pull/7",
+            "https://github.com/o//pull/7",
+            "https://github.com/o/r/pull/7/files",
+            "https://github.com/o/r/pull/7?x=1",
+            "https://github.com/o/r/pull/7#c",
+            "https://github.com/o/r/pull/",
+            "https://github.com/o/r/pull/7a",
+            "https://github.com/o/r/issues/7",
+            "https://github.com/../r/pull/7",
+            "https://u@github.com/o/r/pull/7",
+            "https:///o/r/pull/7",
+            "ftp://github.com/o/r/pull/7",
+            "#",
+            "#1a",
+        ] {
+            assert!(!is_pr_link(bad), "{bad}");
+        }
+    }
+
+    #[test]
     fn stage_dir_is_inside_dot_harness() {
         assert_eq!(
             stage_dir(Path::new("/wt"), "r1", "triage", 1),
@@ -687,6 +777,36 @@ mod tests {
         assert!(matches!(probe.poll(&path), Some(Err(_))));
     }
 
+    #[cfg(unix)]
+    #[test]
+    fn probe_does_not_follow_a_link_at_the_result() {
+        let tmp = tempfile::tempdir().unwrap();
+        let elsewhere = tmp.path().join("elsewhere.json");
+        fs::write(&elsewhere, r#"{"status":"fail","reason":"x"}"#).unwrap();
+        let path = tmp.path().join("result.json");
+        std::os::unix::fs::symlink(&elsewhere, &path).unwrap();
+        let mut probe = ResultProbe::new();
+        let first = probe.poll(&path);
+        let second = probe.poll(&path);
+        assert!(
+            !matches!(first, Some(Ok(_))) && !matches!(second, Some(Ok(_))),
+            "a linked result is not read: {first:?} {second:?}"
+        );
+    }
+
+    #[test]
+    fn probe_refuses_an_oversized_result() {
+        let tmp = tempfile::tempdir().unwrap();
+        let path = tmp.path().join("result.json");
+        let mut text = String::from(r#"{"status":"fail","reason":""#);
+        text.push_str(&"x".repeat(MAX_RESULT_BYTES as usize));
+        text.push_str(r#""}"#);
+        fs::write(&path, text).unwrap();
+        let mut probe = ResultProbe::new();
+        assert!(probe.poll(&path).is_none());
+        assert!(matches!(probe.poll(&path), Some(Err(_))));
+    }
+
     #[test]
     fn snapshot_round_trips_and_a_missing_one_is_none() {
         let dir = tempfile::tempdir().unwrap();
@@ -729,6 +849,98 @@ mod tests {
         }
         save_blueprint_snapshot(dir.path(), "run-1", &bp).unwrap();
         assert_eq!(load_blueprint_snapshot(dir.path(), "run-1").unwrap(), Some(bp));
+    }
+
+    /// Make a FIFO at `path`.
+    #[cfg(unix)]
+    fn mkfifo(path: &Path) {
+        use std::os::unix::ffi::OsStrExt as _;
+        let c = std::ffi::CString::new(path.as_os_str().as_bytes()).unwrap();
+        // SAFETY: a valid C string.
+        assert_eq!(unsafe { libc::mkfifo(c.as_ptr(), 0o600) }, 0);
+    }
+
+    /// Run `f` on a thread and wait at most a few seconds for it, so a read
+    /// that blocks fails the test instead of hanging it.
+    #[cfg(unix)]
+    fn within_seconds<T: Send + 'static>(f: impl FnOnce() -> T + Send + 'static) -> Option<T> {
+        let (tx, rx) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            let _ = tx.send(f());
+        });
+        rx.recv_timeout(std::time::Duration::from_secs(5)).ok()
+    }
+
+    /// Open the FIFO for writing (without waiting) so a reader stuck on it
+    /// is let go once the test is over.
+    #[cfg(unix)]
+    fn release(fifo: &Path) {
+        use std::os::unix::fs::OpenOptionsExt as _;
+        let _ = fs::OpenOptions::new()
+            .write(true)
+            .custom_flags(libc::O_NONBLOCK)
+            .open(fifo);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_pipe_in_place_of_a_snapshot_or_run_file_is_refused_without_waiting() {
+        let tmp = tempfile::tempdir().unwrap();
+        let runs = tmp.path().join("factory");
+        save_run(&runs, &run("run-1", "2026-01-01")).unwrap();
+        fs::create_dir_all(runs.join("run-2")).unwrap();
+        let snapshot = runs.join("run-1").join("blueprint.yaml");
+        let run_json = runs.join("run-2").join("run.json");
+        mkfifo(&snapshot);
+        mkfifo(&run_json);
+        let dir = runs.clone();
+        let loaded = within_seconds(move || load_blueprint_snapshot(&dir, "run-1").is_err());
+        release(&snapshot);
+        assert_eq!(loaded, Some(true), "a pipe snapshot is an error, read without waiting");
+        let dir = runs.clone();
+        let ids = within_seconds(move || load_runs(&dir).into_iter().map(|r| r.id).collect::<Vec<_>>());
+        release(&run_json);
+        assert_eq!(ids, Some(vec!["run-1".to_string()]));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_link_at_a_snapshot_or_run_file_or_run_folder_is_not_followed() {
+        use std::os::unix::fs::symlink;
+        let tmp = tempfile::tempdir().unwrap();
+        let runs = tmp.path().join("factory");
+        // Real runs kept elsewhere, reachable only through links.
+        let elsewhere = tmp.path().join("elsewhere");
+        save_run(&elsewhere, &run("run-2", "2026-01-02")).unwrap();
+        save_run(&elsewhere, &run("run-3", "2026-01-03")).unwrap();
+        save_blueprint_snapshot(&elsewhere, "run-1", &Blueprint::builtin()).unwrap();
+        save_run(&runs, &run("run-1", "2026-01-01")).unwrap();
+        symlink(elsewhere.join("run-1/blueprint.yaml"), runs.join("run-1/blueprint.yaml")).unwrap();
+        fs::create_dir_all(runs.join("run-2")).unwrap();
+        symlink(elsewhere.join("run-2/run.json"), runs.join("run-2/run.json")).unwrap();
+        symlink(elsewhere.join("run-3"), runs.join("run-3")).unwrap();
+        assert!(load_blueprint_snapshot(&runs, "run-1").is_err(), "a linked snapshot is an error, not read");
+        let ids: Vec<String> = load_runs(&runs).into_iter().map(|r| r.id).collect();
+        assert_eq!(ids, ["run-1"]);
+        // A runs folder that is itself a link has no runs.
+        let linked = tmp.path().join("linked");
+        symlink(&elsewhere, &linked).unwrap();
+        assert!(load_runs(&linked).is_empty());
+        assert!(load_blueprint_snapshot(&linked, "run-1").is_err());
+    }
+
+    #[test]
+    fn an_oversized_run_file_is_skipped_and_the_others_still_load() {
+        let tmp = tempfile::tempdir().unwrap();
+        save_run(tmp.path(), &run("run-1", "2026-01-01")).unwrap();
+        save_run(tmp.path(), &run("run-3", "2026-01-03")).unwrap();
+        // A run that parses, padded past the cap with whitespace.
+        let mut json = serde_json::to_vec(&run("run-2", "2026-01-02")).unwrap();
+        json.extend(std::iter::repeat_n(b' ', MAX_RUN_BYTES as usize));
+        fs::create_dir_all(tmp.path().join("run-2")).unwrap();
+        fs::write(tmp.path().join("run-2/run.json"), json).unwrap();
+        let ids: Vec<String> = load_runs(tmp.path()).into_iter().map(|r| r.id).collect();
+        assert_eq!(ids, ["run-1", "run-3"]);
     }
 
     #[test]
