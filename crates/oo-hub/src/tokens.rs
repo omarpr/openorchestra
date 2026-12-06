@@ -120,7 +120,24 @@ impl TokenStore {
         if migrated {
             store.save()?;
         }
+        store.remove_orphaned_files();
         Ok(store)
+    }
+
+    /// Remove the per-tab credential files ([`Self::mint_file`]) of tokens
+    /// no longer listed: an app that quit or crashed before it removed
+    /// them. A live token's file stays: a launch under a login shell the
+    /// app can't quote for reads it for as long as the tab lives.
+    fn remove_orphaned_files(&self) {
+        let Ok(files) = fs::read_dir(self.dir.join("tab-tokens")) else {
+            return;
+        };
+        for file in files.flatten() {
+            let name = file.file_name();
+            if !name.to_str().is_some_and(|digest| self.has_digest(digest)) {
+                let _ = fs::remove_file(file.path());
+            }
+        }
     }
 
     /// A new random token for `id`, written to disk before it is returned.
@@ -315,6 +332,27 @@ mod tests {
             TokenStore::load(dir.path()).unwrap().resolve(&new),
             Some(&id("t", "new"))
         );
+    }
+
+    #[test]
+    fn a_tab_s_credential_file_goes_with_its_token() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut s = TokenStore::load(dir.path()).unwrap();
+        let kept = s.mint_file(id("t", "a")).unwrap();
+        let closed = s.mint_file(id("t", "b")).unwrap();
+        let relaunched = s.mint_file(id("t", "c")).unwrap();
+        s.revoke_tab("b");
+        assert!(!closed.exists(), "a closed tab's file");
+        let again = s.mint_file(id("t", "c")).unwrap();
+        assert!(!relaunched.exists(), "a relaunched tab's old file");
+        // A file left by a token no longer listed (an app that quit before
+        // removing it) goes at the next load; a live token's stays.
+        let orphan = dir.path().join("tab-tokens").join("0".repeat(64));
+        fs::write(&orphan, "x").unwrap();
+        drop(s);
+        let _s = TokenStore::load(dir.path()).unwrap();
+        assert!(!orphan.exists(), "an orphaned file");
+        assert!(kept.exists() && again.exists());
     }
 
     #[test]

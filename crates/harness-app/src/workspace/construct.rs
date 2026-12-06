@@ -269,6 +269,8 @@ impl HarnessWorkspace {
             oo_token_slot: Default::default(),
             a2a_inbox_tx,
             a2a_pending_inject: HashMap::new(),
+            a2a_held_panes: Default::default(),
+            a2a_inflight: Default::default(),
             oo: None,
             oo_spawn_requests: Vec::new(),
             oo_spawn_card: None,

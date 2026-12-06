@@ -40,6 +40,24 @@ pub(crate) struct GitLink {
 /// went or changed since its run recorded it.
 pub(crate) const CONFIG_CHANGED_NOTE: &str = "The worktree's git config changed. Check it, then Retry.";
 
+/// Worktrees whose own git config [`GitLink::check`] refused since their
+/// run last heard of it: the app's own word, which no stage can write
+/// ([`take_config_refusal`]).
+static CONFIG_REFUSED: std::sync::Mutex<Vec<PathBuf>> = std::sync::Mutex::new(Vec::new());
+
+fn config_refused() -> std::sync::MutexGuard<'static, Vec<PathBuf>> {
+    CONFIG_REFUSED.lock().unwrap_or_else(|poisoned| poisoned.into_inner())
+}
+
+/// Whether [`GitLink::check`] refused `worktree`'s own git config since
+/// this was last asked of it (it is asked once).
+pub(crate) fn take_config_refusal(worktree: &Path) -> bool {
+    let mut refused = config_refused();
+    let before = refused.len();
+    refused.retain(|w| w != worktree);
+    refused.len() != before
+}
+
 /// The most of a worktree's own git config the fingerprint reads; a larger
 /// one reads as its own state.
 const MAX_CONFIG_BYTES: u64 = 1024 * 1024;
@@ -147,7 +165,13 @@ impl GitLink {
                 if common == self.common && own.parent() == Some(self.common.join("worktrees").as_path()) =>
             {
                 match &self.config {
-                    Some(recorded) if config_state(&own) != *recorded => Err(CONFIG_CHANGED_NOTE.to_string()),
+                    Some(recorded) if config_state(&own) != *recorded => {
+                        let mut refused = config_refused();
+                        if !refused.contains(&self.worktree) {
+                            refused.push(self.worktree.clone());
+                        }
+                        Err(CONFIG_CHANGED_NOTE.to_string())
+                    }
                     _ => Ok(()),
                 }
             }

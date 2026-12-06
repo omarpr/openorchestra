@@ -602,6 +602,8 @@ impl HarnessWorkspace {
                 // Queued A2A lines for a pane that is gone would otherwise be
                 // injected into a re-created task's agent of the same key.
                 self.a2a_pending_inject.remove(&pane_key);
+                self.a2a_held_panes.remove(&pane_key);
+                self.a2a_inflight.remove(&pane_key);
                 // Legacy keys from pre multi-context builds.
                 self.teardown_sessions(&m.worktree_id);
                 self.panes.remove(&m.worktree_id);
@@ -610,6 +612,8 @@ impl HarnessWorkspace {
             self.teardown_sessions(&coordinator);
             self.panes.remove(&coordinator);
             self.a2a_pending_inject.remove(&coordinator);
+            self.a2a_held_panes.remove(&coordinator);
+            self.a2a_inflight.remove(&coordinator);
             // The coordinator's status lives in the task folder, which is
             // kept; a re-created same-slug task must not inherit its pill.
             if let Some(slug) = self.task_store.get(tid).map(|t| t.slug.clone()) {

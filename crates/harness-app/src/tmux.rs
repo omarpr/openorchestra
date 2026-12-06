@@ -981,6 +981,36 @@ pub fn foreground_is_agent(command: &str) -> bool {
     !command.is_empty() && !is_shell(command)
 }
 
+/// Whether the program `current` in the foreground of a pane whose session
+/// was started for the agent program `expected` (its `@oo_program`; empty:
+/// not an agent's session) is that agent, on `os`. A shell never is.
+/// `launch_running` says whether the pane's launch script is still running,
+/// for a CLI whose process has another name (an interpreted one, a wrapper).
+fn agent_leads_pane(
+    os: crate::platform::Os,
+    current: &str,
+    expected: &str,
+    launch_running: impl FnOnce() -> bool,
+) -> bool {
+    use crate::platform::Os;
+    let shell = is_shell(current)
+        || crate::platform::Profile::of(os).extra_shells.iter().any(|s| s.eq_ignore_ascii_case(current));
+    if current.is_empty() || shell || expected.is_empty() {
+        return false;
+    }
+    if current == expected {
+        return true;
+    }
+    match os {
+        Os::Mac | Os::Linux => launch_running(),
+        // oo-session can't show a process's arguments, and its foreground is
+        // the first program under the session's shells (`node` for an
+        // npm-installed CLI). The session was started for this agent, and a
+        // shell is never taken for it.
+        Os::Windows => true,
+    }
+}
+
 /// What [`send_keys_to_agent`] came to.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum AgentTyping {
@@ -1017,12 +1047,9 @@ pub fn send_keys_to_agent(session: &str, line: &str) -> AgentTyping {
         } else {
             program
         };
-        if !foreground_is_agent(current) || expected.is_empty() { return Some(false); }
-        if current == expected { return Some(true); }
-        // Interpreted agents and wrappers can have a different process name.
-        // Require the pane's original launch script to still be running.
-        Some(pid.is_some_and(|pid| process_args(&[pid]).get(&pid)
-            .is_some_and(|args| runs_launch_script(args))))
+        Some(agent_leads_pane(crate::platform::OS, current, expected, || {
+            pid.is_some_and(|pid| process_args(&[pid]).get(&pid).is_some_and(|args| runs_launch_script(args)))
+        }))
     };
     with_typing_lock(session, || match agent_up() {
         None => AgentTyping::Unknown,
@@ -1190,6 +1217,35 @@ pub(crate) mod test_server {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn an_agent_session_s_cli_leads_its_pane_on_every_os_and_a_shell_never_does() {
+        use crate::platform::Os;
+        for os in [Os::Mac, Os::Linux, Os::Windows] {
+            // The CLI itself, under its own name.
+            assert!(super::agent_leads_pane(os, "codex", "codex", || false), "{os:?}");
+            // A shell, an empty foreground or a session no agent was started
+            // for: never, launch script or not.
+            for shell in ["bash", "zsh", "-zsh", "sh", "fish"] {
+                assert!(!super::agent_leads_pane(os, shell, "codex", || true), "{os:?} {shell}");
+            }
+            assert!(!super::agent_leads_pane(os, "", "codex", || true), "{os:?}");
+            assert!(!super::agent_leads_pane(os, "node", "", || true), "{os:?}");
+        }
+        // An npm-installed CLI shows as `node`: on macOS and Linux its launch
+        // script must still be running (read from the process's arguments).
+        for os in [Os::Mac, Os::Linux] {
+            assert!(super::agent_leads_pane(os, "node", "codex", || true), "{os:?}");
+            assert!(!super::agent_leads_pane(os, "node", "codex", || false), "{os:?}");
+        }
+        // Windows' sessions can't show a process's arguments: there a
+        // program other than a shell in an agent's session is its CLI.
+        assert!(super::agent_leads_pane(Os::Windows, "node", "codex", || false));
+        assert!(super::agent_leads_pane(Os::Windows, "claude", "claude", || false));
+        for shell in ["cmd", "powershell", "PowerShell", "pwsh", "bash"] {
+            assert!(!super::agent_leads_pane(Os::Windows, shell, "codex", || true), "{shell}");
+        }
+    }
+
     use super::*;
     use std::path::PathBuf;
 

@@ -304,8 +304,10 @@ impl HarnessWorkspace {
                         ws.brief_pending.insert(tid.clone());
                     }
                     let mut command = resolved.command;
-                    if let Some(cmd) = command.as_mut() {
-                        cmd.env.extend(oo_command_env);
+                    match command.as_mut() {
+                        Some(cmd) => cmd.env.extend(oo_command_env),
+                        // No agent reads the `oo` credential minted for it.
+                        None => ws.oo_launch_unused(tab_id),
                     }
                     let tab = ws
                         .panes
@@ -354,6 +356,10 @@ impl HarnessWorkspace {
                 if started {
                     ws.flush_a2a_inbox_for_pane(&key, cx);
                     ws.oo_agent_opened(&key, tab_id);
+                } else {
+                    // Its launch line never ran: nothing read the `oo`
+                    // credential minted for it.
+                    ws.oo_launch_unused(tab_id);
                 }
                 // A helper's hub thread hears how its launch went.
                 ws.oo_helper_launched(&key, tab_id, started, window, cx);

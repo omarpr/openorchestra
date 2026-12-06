@@ -5476,13 +5476,30 @@ fn mark_pr_ready(job: ReadyJob, cwd: &Path, url: &str) -> Result<(), String> {
 }
 
 /// Whether the owner's Retry of `run` takes its worktree's own git config
-/// as it is now: only for a run stopped because it changed
-/// ([`super::factory_link::CONFIG_CHANGED_NOTE`]), which the owner was told
-/// to check first. Its next launch then records it again. Any other Retry
-/// keeps the record, so a change is still refused.
+/// as it is now: only for a run the app's own check stopped because it
+/// changed ([`Run::stopped_for_git_config`], [`foreman_fail`]), whose note
+/// ([`super::factory_link::CONFIG_CHANGED_NOTE`]) told the owner to check it
+/// first. Its next launch then records it again. Any other Retry keeps the
+/// record, so a change is still refused.
+/// Fail `run`'s running stage for `reason`, the app's own, in worktree
+/// `cwd`. A stop for [`super::factory_link::CONFIG_CHANGED_NOTE`] that the
+/// app's own check made ([`super::factory_link::take_config_refusal`]) is
+/// marked so on the run ([`Run::git_config_refused`]); no text can mark it.
+fn foreman_fail(run: &mut Run, cwd: &Path, reason: &str, now: &str) -> Step {
+    let step = run.foreman_failed(reason, now);
+    // Only a stop this failure made: a run that was not running (stopped
+    // meanwhile for another reason) is left as it is.
+    if step == Step::Fail
+        && reason == super::factory_link::CONFIG_CHANGED_NOTE
+        && super::factory_link::take_config_refusal(cwd)
+    {
+        run.git_config_refused();
+    }
+    step
+}
+
 fn retry_takes_git_config(run: &Run) -> bool {
-    matches!(&run.state, RunState::Failed { reason, .. }
-        if reason.contains(super::factory_link::CONFIG_CHANGED_NOTE))
+    run.stopped_for_git_config()
 }
 
 /// Why a run's own mark-ready left its PR a draft: the PR's head on GitHub
@@ -5504,6 +5521,30 @@ fn ready_at_head<F: Forge>(forge: &F, cwd: &Path, url: &str, green: Option<&str>
         }
     }
     forge.mark_ready(cwd, url).map_err(|e| forge_error_text(&e))
+}
+
+/// The link a Restack of a task's worktree `dir` runs its git under: its
+/// own git config must be what a run of the task recorded (`records`; one
+/// of them, as an item's Retry may have taken a new one), and stay so
+/// through the Restack. With no record (runs from before they were kept)
+/// only the link is checked.
+fn restack_link(repo_root: Option<&Path>, dir: &Path, records: &[String]) -> Result<std::sync::Arc<GitLink>, String> {
+    use super::factory_link::{CONFIG_CHANGED_NOTE, config_state};
+    let link = GitLink::expect(repo_root, dir)?;
+    link.check()?;
+    let config = if records.is_empty() {
+        None
+    } else {
+        let state = link
+            .own_git_dir()
+            .map(|own| config_state(&own))
+            .ok_or_else(|| format!("could not read the git folder of {}", dir.display()))?;
+        if !records.contains(&state) {
+            return Err(CONFIG_CHANGED_NOTE.to_string());
+        }
+        Some(state)
+    };
+    Ok(std::sync::Arc::new(link.with_config(config)))
 }
 
 /// [`GitLink::expect`] for a job's background thread, shared by its runners,
@@ -7776,7 +7817,7 @@ impl HarnessWorkspace {
         let Some(live) = self.factory.runs.get_mut(run_id) else {
             return;
         };
-        let step = live.run.foreman_failed(reason, &now);
+        let step = foreman_fail(&mut live.run, &live.cwd, reason, &now);
         self.save_factory_run(run_id, cx);
         self.apply_factory_step(run_id, step, window, cx);
     }
@@ -9060,7 +9101,7 @@ impl HarnessWorkspace {
         };
         let step = match result {
             Ok(outputs) => live.run.foreman_done(&live.blueprint, outcome, outputs, &now),
-            Err(reason) => live.run.foreman_failed(&reason, &now),
+            Err(reason) => foreman_fail(&mut live.run, &live.cwd, &reason, &now),
         };
         self.save_factory_run(run_id, cx);
         self.apply_factory_step(run_id, step, window, cx);
@@ -9175,6 +9216,11 @@ impl HarnessWorkspace {
         if runs().any(|l| matches!(l.run.state, RunState::Running { .. })) {
             return Some(factory_board::RESTACK_BUSY_TIP);
         }
+        // That run's Retry comes first: the owner was told to check the
+        // config, and Restack would run git in it.
+        if runs().any(|l| l.run.stopped_for_git_config()) {
+            return Some(factory_board::RESTACK_CONFIG_TIP);
+        }
         let waiting_open = runs().any(|l| {
             let tab = l.run.current().and_then(|a| a.tab_id);
             restack_waits_on(&l.run, tab.is_some_and(|tab| self.factory_tab_open(&l.member_key, tab)))
@@ -9225,6 +9271,10 @@ impl HarnessWorkspace {
             .iter()
             .find(|r| r.name == member.repo)
             .map(|r| r.repo_root.clone());
+        // What the task's runs recorded of the worktree's own git config
+        // (the live run's, else the board's), and whether its workflow is
+        // unattended: Restack's git runs under both.
+        let (records, hardened) = self.factory_restack_guard(&task.id, &items);
         // Each item's run, and its cut point as of now: the live run's,
         // else the board's.
         let ids: Vec<(u32, String)> = items.iter().map(|(k, _, id)| (*k, id.clone())).collect();
@@ -9248,10 +9298,10 @@ impl HarnessWorkspace {
             // it can touch the worktree after.
             let done = cx
                 .background_spawn(async move {
-                    let link = expect_link(repo_root.as_deref(), &dir, None)?;
+                    let link = restack_link(repo_root.as_deref(), &dir, &records)?;
                     link.guard(|| {
-                        let git = GitWorktrees::new(linked(&link, false));
-                        let net = DeadlineRunner::new().hardened(false).linked(link.clone());
+                        let git = GitWorktrees::new(linked(&link, hardened));
+                        let net = DeadlineRunner::new().hardened(hardened).linked(link.clone());
                         let forge = GhCli::with_runner(net.clone());
                         restack(&git, &net, &forge, &dir, &branch, &items)
                     })
@@ -9270,6 +9320,42 @@ impl HarnessWorkspace {
             .ok();
         })
         .detach();
+    }
+
+    /// For a Restack of task `task_id`'s `items` (their run ids last): the
+    /// records of the worktree's own git config its runs keep (each run's
+    /// as loaded here, else as the board read it; the idea's and the
+    /// items'), and whether any of them follows an `unattended` workflow.
+    fn factory_restack_guard(&self, task_id: &str, items: &[(u32, Option<String>, String)]) -> (Vec<String>, bool) {
+        let ids: Vec<&str> = items.iter().map(|(_, _, id)| id.as_str()).collect();
+        let parents: Vec<String> = ids
+            .iter()
+            .filter_map(|id| match self.factory.runs.get(*id) {
+                Some(live) => live.run.parent.clone(),
+                None => self.factory_board.iter().find(|e| e.run.id == *id).and_then(|e| e.run.parent.clone()),
+            })
+            .collect();
+        let wanted = |id: &str| ids.contains(&id) || parents.iter().any(|p| p == id);
+        let mut records: Vec<String> = Vec::new();
+        let mut hardened = false;
+        let mut seen: Vec<&str> = Vec::new();
+        for live in self.factory.runs.values().filter(|l| l.run.task_id == task_id && wanted(&l.run.id)) {
+            seen.push(&live.run.id);
+            records.extend(live.run.git_config.clone());
+            hardened |= live.blueprint.permissions == ::factory::Permissions::Unattended;
+        }
+        for e in self.factory_board.iter().filter(|e| e.task_id == task_id && wanted(&e.run.id)) {
+            if seen.contains(&e.run.id.as_str()) {
+                continue;
+            }
+            records.extend(e.run.git_config.clone());
+            if let factory_board::EntryWorkflow::Own(bp) = &e.workflow {
+                hardened |= bp.permissions == ::factory::Permissions::Unattended;
+            }
+        }
+        records.sort();
+        records.dedup();
+        (records, hardened)
     }
 
     /// Keep `cut` as loaded item run `run_id`'s cut point, saved, while
@@ -13955,17 +14041,63 @@ mod tests {
     }
 
     #[test]
-    fn only_a_retry_of_a_run_stopped_for_a_changed_git_config_takes_the_new_one() {
+    fn restack_runs_only_in_a_worktree_config_a_run_of_its_task_recorded() {
+        use super::super::factory_link::{CONFIG_CHANGED_NOTE, config_state, tests::Fixture};
+        let f = Fixture::new();
+        let own = f.link().own_git_dir().unwrap();
+        let none = config_state(&own);
+        // No record: the link alone.
+        assert!(restack_link(Some(&f.repo), &f.wt, &[]).is_ok());
+        // As recorded.
+        let link = restack_link(Some(&f.repo), &f.wt, &["sha256:other".into(), none.clone()]).unwrap();
+        assert_eq!(link.check(), Ok(()));
+        // Changed since: refused before any git runs, and a change during
+        // the Restack stops its next git.
+        std::fs::write(own.join("config.worktree"), "[user]\n\tname = x\n").unwrap();
+        assert_eq!(link.check(), Err(CONFIG_CHANGED_NOTE.to_string()));
+        assert_eq!(
+            restack_link(Some(&f.repo), &f.wt, std::slice::from_ref(&none)).err().as_deref(),
+            Some(CONFIG_CHANGED_NOTE)
+        );
+    }
+
+    #[test]
+    fn only_the_app_s_own_git_config_refusal_lets_retry_take_the_new_one() {
+        use super::super::factory_link::{CONFIG_CHANGED_NOTE, tests::Fixture};
         let bp = Blueprint::builtin();
-        let (mut run, _) = Run::start("r1", "t1", "x", &bp, Default::default(), "2026-12-05T00:00:00Z");
-        let failed = |reason: &str| RunState::Failed { stage: "implement".into(), reason: reason.into() };
-        run.state = failed(super::super::factory_link::CONFIG_CHANGED_NOTE);
+        let start = || Run::start("r1", "t1", "x", &bp, Default::default(), "2026-12-05T00:00:00Z").0;
+        let f = Fixture::new();
+        // A stage that fails in the note's words, whole or wrapped, is not
+        // stopped for its git config.
+        for reason in [CONFIG_CHANGED_NOTE.to_string(), format!("stuck: {CONFIG_CHANGED_NOTE}")] {
+            let mut run = start();
+            run.git_config = Some("none".into());
+            run.apply_result(&bp, ::factory::StageResult::Fail { reason: reason.clone() }, "1");
+            assert!(!retry_takes_git_config(&run), "{reason}");
+        }
+        // Nor is a failure of the app's in those words that its own check
+        // did not refuse.
+        let mut run = start();
+        foreman_fail(&mut run, &f.wt, CONFIG_CHANGED_NOTE, "1");
+        assert!(!retry_takes_git_config(&run));
+        // A run already stopped for another reason is not marked by a
+        // refusal that comes back after.
+        let refused = f.link().with_config(Some("sha256:recorded".into()));
+        assert_eq!(refused.check(), Err(CONFIG_CHANGED_NOTE.to_string()));
+        let mut stopped = start();
+        stopped.stop(&bp, "1");
+        assert_eq!(foreman_fail(&mut stopped, &f.wt, CONFIG_CHANGED_NOTE, "1"), Step::Park);
+        assert!(!retry_takes_git_config(&stopped));
+        // The app's own check refused the worktree: its Retry takes it.
+        assert_eq!(refused.check(), Err(CONFIG_CHANGED_NOTE.to_string()));
+        let mut run = start();
+        foreman_fail(&mut run, &f.wt, CONFIG_CHANGED_NOTE, "1");
         assert!(retry_takes_git_config(&run));
-        // Wrapped by a job's own words, still that.
-        run.state = failed(&format!("the push failed: {}", super::super::factory_link::CONFIG_CHANGED_NOTE));
-        assert!(retry_takes_git_config(&run));
+        // Once: a later failure there is judged on its own.
+        let mut again = start();
+        foreman_fail(&mut again, &f.wt, CONFIG_CHANGED_NOTE, "1");
+        assert!(!retry_takes_git_config(&again));
         for state in [
-            failed("the agent exited"),
             RunState::Completed,
             RunState::Running { stage: "implement".into() },
             RunState::NeedsYou { stage: "implement".into(), question: "?".into() },

@@ -730,6 +730,12 @@ impl HarnessHost {
     fn read(&self) -> std::sync::RwLockReadGuard<'_, OoSnapshot> {
         self.snapshot.read().unwrap_or_else(|e| e.into_inner())
     }
+
+    /// Whether the agent of hub tab `hub_tab` shows a prompt now, as the
+    /// last snapshot saw it.
+    pub(crate) fn tab_waiting(&self, hub_tab: &str) -> bool {
+        self.read().tabs.get(hub_tab).is_some_and(|t| t.waiting)
+    }
 }
 
 impl HubHost for HarnessHost {
@@ -914,6 +920,10 @@ impl HarnessWorkspace {
                     }
                     if sweep || n.is_multiple_of(2) {
                         ws.oo_refresh();
+                    }
+                    // Inbox messages held for a prompt, once it may be answered.
+                    if sweep {
+                        ws.retry_held_a2a_inbox(cx);
                     }
                     if !sweep {
                         return None;
@@ -1384,6 +1394,16 @@ impl HarnessWorkspace {
             });
         if let Err(e) = flushing {
             log::warn!("oo: could not start waiting for an agent to type its queued asks: {e}");
+        }
+    }
+
+    /// Agent tab `tab`'s launch will not run its agent (no CLI to start, or
+    /// the launch failed): the token minted for it stops working and its
+    /// file goes, rather than waiting for the tab to close.
+    pub(crate) fn oo_launch_unused(&mut self, tab: u64) {
+        let hub_tab = self.oo_hub_tab_id(tab);
+        if let Some(o) = self.oo.as_ref() {
+            revoke_closed_tab(&o.handle, &hub_tab);
         }
     }
 

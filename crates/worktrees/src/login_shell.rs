@@ -196,13 +196,16 @@ fn is_plain_word(word: &str) -> bool {
 /// For [`ShellFamily::Posix`] and [`ShellFamily::Fish`] env goes on as a
 /// command prefix (`K='v' prog args`, which fish reads since 3.1), so these
 /// values win over anything the user's rc files set, without leaking into a
-/// shell started afterwards. Every word is quoted for the family.
+/// shell started afterwards. Every word is quoted for the family. A
+/// `HARNESS_OO_TOKEN_FILE` becomes `HARNESS_OO_TOKEN`, read from that file,
+/// which the line then removes.
 ///
 /// For [`ShellFamily::Unknown`] none of that text goes on the line: each env
 /// value and argument is passed in a `HARNESS_ARG_<n>` variable
 /// ([`LaunchLine::env`]) and the line names it as `"$HARNESS_ARG_<n>"`, with
 /// env set through `env K="$HARNESS_ARG_<n>"`. The program stays on the line
-/// (single-quoted) only when it is a plain path.
+/// (single-quoted) only when it is a plain path. A `HARNESS_OO_TOKEN_FILE`
+/// is passed as it is: `oo` reads the file.
 ///
 /// An env key that is not a variable name is left out.
 pub fn launch_line(
@@ -218,13 +221,18 @@ pub fn launch_line(
         ShellFamily::Posix | ShellFamily::Fish => {
             let quote = |text: &str| family.quote(text).expect("a known family quotes");
             for (k, v) in env {
+                // The agent's `oo` credential: read into its environment and
+                // the file removed, in one step of the line, so the file
+                // lasts no longer than the launch.
                 if k == "HARNESS_OO_TOKEN_FILE" {
                     let file = quote(v);
+                    let take = format!("/bin/cat {file} 2>/dev/null; /bin/rm -f {file}");
                     let read = match family {
-                        ShellFamily::Fish => format!("(/bin/cat {file})"),
-                        _ => format!("\"$(/bin/cat {file})\""),
+                        ShellFamily::Fish => format!("({take})"),
+                        _ => format!("\"$({take})\""),
                     };
                     words.push(format!("HARNESS_OO_TOKEN={read}"));
+                    continue;
                 }
                 words.push(format!("{k}={}", quote(v)));
             }
@@ -643,6 +651,53 @@ mod tests {
         let texts = awkward_texts();
         let got = trip.run(&fish, ShellFamily::Fish, &texts);
         assert_eq!(got, RoundTrip::expected(&texts));
+    }
+
+    /// The collaboration credential reaches the agent's environment and its
+    /// file is gone once the launch line ran, under each known shell
+    /// present; under a shell the app doesn't know the file stays, named by
+    /// `HARNESS_OO_TOKEN_FILE`, for `oo` to read.
+    #[cfg(unix)]
+    #[test]
+    fn the_credential_file_is_read_into_the_agent_and_removed_by_its_launch() {
+        let dir = tempfile::tempdir().unwrap();
+        let shells = [
+            ("/bin/sh", ShellFamily::Posix),
+            ("bash", ShellFamily::Posix),
+            ("zsh", ShellFamily::Posix),
+            ("fish", ShellFamily::Fish),
+            ("/bin/sh", ShellFamily::Unknown),
+        ];
+        for (name, family) in shells {
+            let Some(shell) = find_shell(name) else {
+                eprintln!("{name} not on PATH; skipped");
+                continue;
+            };
+            let path = dir.path().join("agent's identity");
+            std::fs::write(&path, "example-secret").unwrap();
+            let env = [("HARNESS_OO_TOKEN_FILE".to_string(), path.display().to_string())];
+            let line = launch_line(family, "/usr/bin/env", &[], &env);
+            let out = std::process::Command::new(&shell)
+                .args(["-c", &line.script])
+                .env("HOME", dir.path())
+                .env("XDG_CONFIG_HOME", dir.path())
+                .env_remove("HARNESS_OO_TOKEN")
+                .env_remove("HARNESS_OO_TOKEN_FILE")
+                .envs(line.env.iter().map(|(k, v)| (k, v)))
+                .output()
+                .unwrap();
+            let seen = String::from_utf8_lossy(&out.stdout);
+            let var = |name: &str| seen.lines().find_map(|l| l.strip_prefix(&format!("{name}="))).map(str::to_string);
+            let what = format!("{name} {family:?}: {}", line.script);
+            if family == ShellFamily::Unknown {
+                assert!(path.exists(), "{what}");
+                assert_eq!(var("HARNESS_OO_TOKEN_FILE"), Some(path.display().to_string()), "{what}");
+            } else {
+                assert_eq!(var("HARNESS_OO_TOKEN").as_deref(), Some("example-secret"), "{what}");
+                assert!(!path.exists(), "the file outlived the launch: {what}");
+                assert_eq!(var("HARNESS_OO_TOKEN_FILE"), None, "{what}");
+            }
+        }
     }
 
     /// An unknown shell's line reads every value from its variable; any

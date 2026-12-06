@@ -35,6 +35,53 @@ const END: &str = "__OPENORCHESTRA_PATH_END__";
 const XDG_BEGIN: &str = "__OPENORCHESTRA_XDG_CONFIG_HOME_BEGIN__";
 const XDG_END: &str = "__OPENORCHESTRA_XDG_CONFIG_HOME_END__";
 
+/// The agents' own folder settings the probe also reports, for the app to
+/// find their transcripts where the agents, which start in that shell, keep
+/// them ([`login_shell_var`]).
+pub const AGENT_DIR_VARS: [&str; 3] = ["CLAUDE_CONFIG_DIR", "CODEX_HOME", "PI_CODING_AGENT_DIR"];
+
+/// The markers around `name`'s value in the probe's output.
+fn var_markers(name: &str) -> (String, String) {
+    (
+        format!("__OPENORCHESTRA_ENV_{name}_BEGIN__"),
+        format!("__OPENORCHESTRA_ENV_{name}_END__"),
+    )
+}
+
+/// What the login shell last reported of [`AGENT_DIR_VARS`], set ones only.
+static LOGIN_AGENT_DIRS: std::sync::RwLock<Vec<(String, OsString)>> = std::sync::RwLock::new(Vec::new());
+
+/// `name`'s value in the user's login shell, when the probe asked it (one of
+/// [`AGENT_DIR_VARS`]) and the shell set it to an absolute path. `None` when
+/// the app was started from a shell: its own environment is that shell's.
+pub fn login_shell_var(name: &str) -> Option<OsString> {
+    LOGIN_AGENT_DIRS
+        .read()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+        .iter()
+        .find(|(n, _)| n == name)
+        .map(|(_, v)| v.clone())
+}
+
+fn set_login_agent_dirs(dirs: Vec<(String, OsString)>) {
+    *LOGIN_AGENT_DIRS
+        .write()
+        .unwrap_or_else(|poisoned| poisoned.into_inner()) = dirs;
+}
+
+/// The [`AGENT_DIR_VARS`] the shell's answer `raw` sets, each to an
+/// absolute path.
+fn extract_agent_dirs(raw: &str) -> Vec<(String, OsString)> {
+    AGENT_DIR_VARS
+        .iter()
+        .filter_map(|name| {
+            let (begin, end) = var_markers(name);
+            let dir = fenced(raw, &begin, &end).filter(|d| std::path::Path::new(d).is_absolute())?;
+            Some((name.to_string(), OsString::from(dir)))
+        })
+        .collect()
+}
+
 /// How long the login shell gets before we give up and keep launchd's PATH. A
 /// profile that blocks forever must not take the app down with it.
 const PROBE_TIMEOUT: Duration = Duration::from_secs(5);
@@ -48,10 +95,15 @@ const PROBE_TIMEOUT: Duration = Duration::from_secs(5);
 /// has its own commands, after the PATH's, so nothing it does can cost the
 /// PATH; `printenv` prints nothing for an unset variable.
 fn probe_script() -> String {
-    format!(
+    let mut script = format!(
         "printf '\\n%s%s%s\\n' '{BEGIN}' \"$PATH\" '{END}'; \
          printf '%s' '{XDG_BEGIN}'; printenv XDG_CONFIG_HOME; printf '%s\\n' '{XDG_END}'"
-    )
+    );
+    for name in AGENT_DIR_VARS {
+        let (begin, end) = var_markers(name);
+        script.push_str(&format!("; printf '%s' '{begin}'; printenv {name}; printf '%s\\n' '{end}'"));
+    }
+    script
 }
 
 /// The same, for Git Bash on Windows: its PATH is POSIX-spelled
@@ -60,10 +112,17 @@ fn probe_script() -> String {
 /// gets the same treatment (`${VAR-}`, which is bash, so a `set -u` in
 /// `.bashrc` can't abort it).
 fn windows_probe_script() -> String {
-    format!(
+    let mut script = format!(
         "printf '\\n%s%s%s\\n%s%s%s\\n' '{BEGIN}' \"$(cygpath -w -p \"$PATH\")\" '{END}' \
          '{XDG_BEGIN}' \"$([ -n \"${{XDG_CONFIG_HOME-}}\" ] && cygpath -w \"${{XDG_CONFIG_HOME-}}\")\" '{XDG_END}'"
-    )
+    );
+    for name in AGENT_DIR_VARS {
+        let (begin, end) = var_markers(name);
+        script.push_str(&format!(
+            "; printf '%s%s%s\\n' '{begin}' \"$([ -n \"${{{name}-}}\" ] && cygpath -w \"${{{name}-}}\")\" '{end}'"
+        ));
+    }
+    script
 }
 
 /// Pull the PATH back out of whatever the shell printed.
@@ -216,6 +275,7 @@ pub fn hydrate_path() {
     }
     let raw = ask_login_shell(&probe_script());
     agent_runtime::set_login_shell_config_home(extract_config_home(raw.as_deref()));
+    set_login_agent_dirs(raw.as_deref().map(extract_agent_dirs).unwrap_or_default());
     let Some(from_shell) = raw.as_deref().and_then(extract) else {
         return;
     };
@@ -243,6 +303,9 @@ pub fn hydrate_path() {
 pub fn add_login_shell_dirs() -> bool {
     let raw = ask_login_shell(&windows_probe_script());
     agent_runtime::set_login_shell_config_home(extract_config_home(raw.as_deref()));
+    if let Some(raw) = raw.as_deref() {
+        set_login_agent_dirs(extract_agent_dirs(raw));
+    }
     let Some(from_shell) = raw.as_deref().and_then(extract) else {
         return false;
     };
@@ -373,6 +436,48 @@ mod tests {
         for script in [probe_script(), windows_probe_script()] {
             assert!(script.contains(&format!("'{XDG_BEGIN}'")), "{script}");
         }
+    }
+
+    #[test]
+    fn the_shells_agent_folders_come_back_when_it_sets_them() {
+        let codex = std::env::temp_dir().join("codex home");
+        let (cb, ce) = var_markers("CODEX_HOME");
+        let (pb, pe) = var_markers("PI_CODING_AGENT_DIR");
+        let (lb, le) = var_markers("CLAUDE_CONFIG_DIR");
+        let raw = format!(
+            "banner\n{BEGIN}/usr/bin{END}\n{cb}{}{ce}\n{pb}rel/pi{pe}\n{lb}{le}\n",
+            codex.display()
+        );
+        // Set and absolute: kept. Relative or unset: not a place.
+        assert_eq!(extract_agent_dirs(&raw), [("CODEX_HOME".to_string(), codex.into_os_string())]);
+        assert!(extract_agent_dirs(&format!("{BEGIN}/usr/bin{END}\n")).is_empty());
+        for script in [probe_script(), windows_probe_script()] {
+            for name in AGENT_DIR_VARS {
+                let (begin, end) = var_markers(name);
+                assert!(script.contains(&format!("'{begin}'")) && script.contains(&format!("'{end}'")), "{script}");
+                assert!(!script.contains(&format!("${name}")), "nounset-safe: {script}");
+            }
+        }
+    }
+
+    /// The probe as the app runs it reports the shell's agent folders,
+    /// and nothing for one it leaves unset.
+    #[cfg(unix)]
+    #[test]
+    fn the_probe_reports_the_shells_agent_folders() {
+        let out = std::process::Command::new("/bin/sh")
+            .args(["-u", "-c", &probe_script()])
+            .env("CODEX_HOME", "/tmp/it's codex")
+            .env_remove("CLAUDE_CONFIG_DIR")
+            .env_remove("PI_CODING_AGENT_DIR")
+            .output()
+            .unwrap();
+        let raw = String::from_utf8_lossy(&out.stdout);
+        assert_eq!(
+            extract_agent_dirs(&raw),
+            [("CODEX_HOME".to_string(), OsString::from("/tmp/it's codex"))]
+        );
+        assert!(extract(&raw).is_some());
     }
 
     #[test]

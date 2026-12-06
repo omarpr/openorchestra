@@ -1023,6 +1023,12 @@ pub struct HarnessWorkspace {
     a2a_inbox_tx: crossbeam_channel::Sender<a2a_broker::InboxDelivery>,
     /// Queued inbox messages awaiting a live Agent session (keyed by pane key).
     a2a_pending_inject: HashMap<String, Vec<a2a_broker::InboxMessage>>,
+    /// Pane keys whose queued inbox messages wait for their agent's prompt
+    /// to be answered; tried again on the `oo` hub's tick.
+    a2a_held_panes: std::collections::HashSet<String>,
+    /// Pane keys with an inbox message at the typing thread: their next
+    /// waits for it, so messages arrive in order.
+    a2a_inflight: std::collections::HashSet<String>,
     /// The `oo` hub this app hosts and its host (`oo_hub.rs`), once started.
     oo: Option<oo_hub::OoRuntime>,
     /// Helper spawns waiting for the user's answer, oldest first: the

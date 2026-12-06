@@ -214,6 +214,14 @@ pub struct Run {
     /// and for a run from before it was kept.
     #[serde(default)]
     pub git_config: Option<String>,
+    /// Set by the app, never from a stage's result: how many attempts the
+    /// run had when the app's own check stopped it because its worktree's
+    /// git config changed ([`Run::git_config_refused`]). Only the owner's
+    /// Retry of a run stopped that way takes the new config
+    /// ([`Run::stopped_for_git_config`]). `None` for a run from before it
+    /// was kept: its Retry keeps the record.
+    #[serde(default)]
+    pub git_config_refused_at: Option<usize>,
 }
 
 /// What a run parked from its agent's screen waits on.
@@ -458,6 +466,7 @@ impl Run {
             linear_posted: Vec::new(),
             marked_done_at: None,
             git_config: None,
+            git_config_refused_at: None,
         };
         let step = run.begin(bp, &bp.start.clone(), now);
         (run, step)
@@ -643,7 +652,24 @@ impl Run {
             stage: stage.to_string(),
             reason,
         };
+        self.git_config_refused_at = None;
         Step::Fail
+    }
+
+    /// The app's own check of the worktree's git config stopped this failed
+    /// run (the app calls it right after [`Run::foreman_failed`]). Nothing
+    /// a stage's result says sets it.
+    pub fn git_config_refused(&mut self) {
+        if matches!(self.state, RunState::Failed { .. }) {
+            self.git_config_refused_at = Some(self.attempts.len());
+        }
+    }
+
+    /// Whether the run is stopped because the app's own check found its
+    /// worktree's git config changed ([`Run::git_config_refused`]), at its
+    /// latest attempt.
+    pub fn stopped_for_git_config(&self) -> bool {
+        matches!(self.state, RunState::Failed { .. }) && self.git_config_refused_at == Some(self.attempts.len())
     }
 
     fn latest_done_lines(&self, stage: &str) -> Option<String> {
@@ -1367,6 +1393,7 @@ impl Run {
                 // The worktree is the idea's: so is what its git config
                 // must stay.
                 git_config: self.git_config.clone(),
+                git_config_refused_at: None,
             })
             .collect::<Vec<_>>();
         self.paused = false;
@@ -3941,6 +3968,32 @@ mod tests {
             run.apply_result(bp, StageResult::Fail { reason }, T),
             Step::Fail
         );
+    }
+
+    #[test]
+    fn only_the_app_marks_a_run_stopped_for_its_git_config() {
+        let bp = Blueprint::builtin();
+        let (mut run, _) = Run::start("r1", "t1", "x", &bp, Default::default(), T);
+        // A stage that fails quoting any text is not that.
+        run.apply_result(&bp, StageResult::Fail { reason: "The worktree's git config changed. Check it, then Retry.".into() }, T);
+        assert!(matches!(run.state, RunState::Failed { .. }));
+        assert!(!run.stopped_for_git_config());
+        // The app's own check is.
+        run.git_config_refused();
+        assert!(run.stopped_for_git_config());
+        // Survives a save.
+        let back: Run = serde_json::from_str(&serde_json::to_string(&run).unwrap()).unwrap();
+        assert!(back.stopped_for_git_config());
+        // Its Retry starts a new attempt: a later stop is judged on its own.
+        assert_ne!(run.retry(&bp, None, T), Step::Park);
+        assert!(!run.stopped_for_git_config());
+        run.foreman_failed("no", T);
+        assert!(!run.stopped_for_git_config());
+        // A run saved before the marker was kept has none.
+        let mut old = serde_json::to_value(&run).unwrap();
+        old.as_object_mut().unwrap().remove("git_config_refused_at");
+        let old: Run = serde_json::from_value(old).unwrap();
+        assert_eq!(old.git_config_refused_at, None);
     }
 
     #[test]

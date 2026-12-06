@@ -5,7 +5,9 @@
 //! `oo` talks to the hub the app runs (`oo-hub`) over plain HTTP on
 //! loopback. It finds it through two variables the app sets for each task
 //! agent: `HARNESS_OO_DIR` (the hub's folder, holding `hub.json` with
-//! `{url, pid, nonce}`) and `HARNESS_OO_TOKEN` (this agent's identity).
+//! `{url, pid, nonce}`) and `HARNESS_OO_TOKEN` (this agent's identity; under
+//! a login shell the app can't quote for, `HARNESS_OO_TOKEN_FILE` names a
+//! file holding it).
 //!
 //! Before the token leaves the process, `oo` checks it reached the app that
 //! wrote `hub.json`: the URL must be loopback, the pid must be alive, and
@@ -67,20 +69,32 @@ pub struct Env {
 }
 
 impl Env {
-    /// Read `HARNESS_OO_DIR` and `HARNESS_OO_TOKEN` (empty counts as unset).
+    /// Read `HARNESS_OO_DIR` and the token ([`token_from`]; empty counts as
+    /// unset).
     pub fn from_process() -> Self {
         Env {
             oo_dir: std::env::var_os("HARNESS_OO_DIR")
                 .filter(|v| !v.is_empty())
                 .map(PathBuf::from),
-            token: match std::env::var_os("HARNESS_OO_TOKEN_FILE").filter(|p| !p.is_empty()) {
-                Some(path) => std::fs::read_to_string(path).ok().filter(|t| !t.is_empty()),
-                None => std::env::var("HARNESS_OO_TOKEN")
-                    .ok()
-                    .filter(|v| !v.is_empty()),
-            },
+            token: token_from(
+                std::env::var_os("HARNESS_OO_TOKEN"),
+                std::env::var_os("HARNESS_OO_TOKEN_FILE"),
+            ),
         }
     }
+}
+
+/// This agent's token: `HARNESS_OO_TOKEN` (`var`), else what the file
+/// `HARNESS_OO_TOKEN_FILE` (`file`) names holds. The app's launch line reads
+/// that file into the variable and removes it; only a login shell it can't
+/// quote for leaves the file for `oo` to read. Empty counts as unset.
+pub fn token_from(var: Option<OsString>, file: Option<OsString>) -> Option<String> {
+    var.and_then(|v| v.into_string().ok())
+        .filter(|v| !v.is_empty())
+        .or_else(|| {
+            let path = file.filter(|p| !p.is_empty())?;
+            std::fs::read_to_string(path).ok().filter(|t| !t.is_empty())
+        })
 }
 
 /// Run `oo` with `args` (including the program name, as `std::env::args_os`
@@ -1057,6 +1071,25 @@ Exit codes: 0 answered (reply printed), 3 denied, 4 still waiting,
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn the_token_comes_from_the_variable_first_then_the_file() {
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("token");
+        std::fs::write(&file, "from-file").unwrap();
+        let gone = dir.path().join("removed");
+        let some = |v: &str| Some(std::ffi::OsString::from(v));
+        // The launch line read the file and removed it.
+        assert_eq!(super::token_from(some("from-var"), Some(gone.clone().into_os_string())).as_deref(), Some("from-var"));
+        assert_eq!(super::token_from(some("from-var"), Some(file.clone().into_os_string())).as_deref(), Some("from-var"));
+        assert_eq!(super::token_from(some("from-var"), None).as_deref(), Some("from-var"));
+        // Only the file: read.
+        assert_eq!(super::token_from(None, Some(file.clone().into_os_string())).as_deref(), Some("from-file"));
+        assert_eq!(super::token_from(some(""), Some(file.into_os_string())).as_deref(), Some("from-file"));
+        // Neither.
+        assert_eq!(super::token_from(None, Some(gone.into_os_string())), None);
+        assert_eq!(super::token_from(some(""), some("")), None);
+    }
+
     use super::*;
 
     #[test]

@@ -600,7 +600,8 @@ fn apply_tab_record(agent: &mut AgentInfo, state_dir: &Path) {
     apply_tab_record_in(agent, state_dir, &|name| std::env::var_os(name));
 }
 
-/// [`apply_tab_record`], reading the environment through `env`.
+/// [`apply_tab_record`], reading the environment through `env` (and the
+/// login shell's agent folders, [`crate::login_env::login_shell_var`]).
 fn apply_tab_record_in(
     agent: &mut AgentInfo,
     state_dir: &Path,
@@ -636,7 +637,7 @@ fn apply_tab_record_in(
     let kind = AgentKind::from(record.agent.as_str());
     agent.transcript = record
         .session_file
-        .and_then(|file| super::state::own_transcript_in(&kind, &file, env));
+        .and_then(|file| super::state::own_transcript_in(&kind, &file, env, &crate::login_env::login_shell_var));
 }
 
 fn rfc3339(t: SystemTime) -> String {
