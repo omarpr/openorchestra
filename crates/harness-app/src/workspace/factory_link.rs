@@ -14,9 +14,11 @@
 //! mismatch runs nothing and fails the stage with [`link_note`].
 //!
 //! The worktree's own git dir also holds config only that worktree reads
-//! (`config.worktree`). So a run records it when its first stage launches
-//! ([`config_state`]), and the checks refuse once it appeared, went or
-//! changed since: [`CONFIG_CHANGED_NOTE`]. Only the owner's Retry of a run
+//! (`config.worktree`). So a run records it when it starts, before its
+//! first stage launches ([`config_state`]), and the checks refuse once it
+//! appeared, went or changed since: [`CONFIG_CHANGED_NOTE`]. A run with no
+//! record (one from an older build, or whose record was taken out of its
+//! file) is checked against [`NO_CONFIG`]. Only the owner's Retry of a run
 //! stopped for that takes the new one.
 
 use std::path::{Path, PathBuf};
@@ -32,10 +34,14 @@ pub(crate) struct GitLink {
     worktree: PathBuf,
     common: PathBuf,
     /// The run's record of the worktree's own git config ([`config_state`]);
-    /// `None`: not checked. A factory job always sets it, from the config
-    /// as it is when the job starts if its run has no record yet.
+    /// `None`: not checked. A factory job always sets it, to [`NO_CONFIG`]
+    /// when its run has no record.
     config: Option<String>,
 }
+
+/// The state [`config_state`] reads for a worktree with no git config of
+/// its own: what a run with no record of it is checked against.
+pub(crate) const NO_CONFIG: &str = "none";
 
 /// What a stage fails with when its worktree's own git config appeared,
 /// went or changed since its run recorded it.
@@ -73,7 +79,7 @@ pub(crate) fn config_state(own_git_dir: &Path) -> String {
     let path = own_git_dir.join("config.worktree");
     let meta = match std::fs::symlink_metadata(&path) {
         Ok(meta) => meta,
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return "none".to_string(),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return NO_CONFIG.to_string(),
         Err(e) => return format!("unreadable: {}", e.kind()),
     };
     // A link reads as one (git follows it), with what it points at: either
@@ -189,12 +195,16 @@ impl GitLink {
         }
     }
 
-    /// Run `job`, which runs git in the worktree, after [`Self::check`]. A
-    /// job that fails says why the link is wrong when it now is, rather
-    /// than the error of whichever command the guard refused.
+    /// Run `job`, which runs git in the worktree, between two
+    /// [`Self::check`]s. A job that fails says why the link is wrong when it
+    /// now is, rather than the error of whichever command the guard refused;
+    /// and one that succeeds fails with the link's note when it is wrong
+    /// after it, since a job may only note a command that was refused.
     pub(crate) fn guard<T>(&self, job: impl FnOnce() -> Result<T, String>) -> Result<T, String> {
         self.check()?;
-        job().map_err(|e| self.check().err().unwrap_or(e))
+        let done = job();
+        self.check()?;
+        done
     }
 }
 

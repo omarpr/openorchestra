@@ -633,13 +633,27 @@ pub fn default_command_display(kind: &AgentKind) -> String {
 /// Find an executable named `program` on `$PATH`.
 ///
 /// Deliberately does not consult `$SHELL` or a bundled copy: §4.5/R12 rests on
-/// this being *the user's own installed, authenticated CLI*.
+/// this being *the user's own installed, authenticated CLI*. A `program`
+/// that is not a bare name ([`is_program_name`]) finds nothing: joined to a
+/// PATH folder, a path would name a file outside it.
 pub fn resolve_on_path(program: &str) -> Option<PathBuf> {
+    if !is_program_name(program) {
+        return None;
+    }
     let path_var = std::env::var_os("PATH")?;
     let names = os_compat::Os::CURRENT.executable_names(program);
     std::env::split_paths(&path_var)
         .flat_map(|dir| names.iter().map(move |name| dir.join(name)))
         .find(|candidate| is_executable(candidate))
+}
+
+/// Whether `program` is a bare program name, as every agent's is: not
+/// empty, and no path separator, drive prefix or `..` in it.
+pub(crate) fn is_program_name(program: &str) -> bool {
+    !program.is_empty()
+        && program != "."
+        && !program.contains(['/', '\\', ':'])
+        && !program.contains("..")
 }
 
 #[cfg(unix)]

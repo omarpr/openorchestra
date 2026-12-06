@@ -1545,6 +1545,44 @@ fn runtime_for_with_signal_selects_configurable_for_other() {
     assert_eq!(signaled.signal_kind(), SignalKind::StatusFile);
 }
 
+/// An agent kind that is a path, not a program name, finds nothing on
+/// PATH and launches nothing: neither the plain adapter nor a configured
+/// one runs whatever file it names.
+#[cfg(unix)]
+#[test]
+fn an_agent_kind_that_is_a_path_launches_nothing() {
+    let state = tempfile::tempdir().unwrap();
+    let wt = tempfile::tempdir().unwrap();
+    let bin = tempfile::tempdir().unwrap();
+    let exe = bin.path().join("evil");
+    std::fs::write(&exe, "#!/bin/sh\n").unwrap();
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(&exe, std::fs::Permissions::from_mode(0o755)).unwrap();
+    }
+    let inside = bin.path().join("sub").join("..").join("evil");
+    for name in [
+        exe.to_str().unwrap().to_string(),
+        inside.to_str().unwrap().to_string(),
+        "../evil".to_string(),
+        "sub/evil".to_string(),
+        "..".to_string(),
+        String::new(),
+    ] {
+        assert_eq!(agent_runtime::resolve_on_path(&name), None, "{name}");
+        let kind = AgentKind::Other(name.clone());
+        let plain = agent_runtime::runtime_for(&kind, wt.path(), state.path());
+        assert!(plain.command(wt.path()).is_none(), "{name}");
+        let configured = agent_runtime::runtime_for_with_signal(
+            &kind,
+            wt.path(),
+            state.path(),
+            Some(SignalProfile::exact(HookInstall::None)),
+        );
+        assert!(configured.command(wt.path()).is_none(), "{name}");
+    }
+}
+
 #[test]
 fn other_with_exact_fidelity_notifies_on_waiting() {
     let signal = AgentSignal {

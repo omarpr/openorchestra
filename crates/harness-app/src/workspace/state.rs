@@ -525,30 +525,28 @@ pub(crate) struct StageLink {
     pub(crate) repo_root: Option<PathBuf>,
     pub(crate) worktree: PathBuf,
     /// The run's record of the worktree's own git config
-    /// ([`super::factory_link::config_state`]); `None` when it has none yet.
+    /// ([`super::factory_link::config_state`]); `None` when it has none,
+    /// which takes none ([`super::factory_link::NO_CONFIG`]).
     pub(crate) git_config: Option<String>,
 }
 
 impl StageLink {
     /// Check the worktree's link (and its own git config against the run's
     /// record), then exclude the factory's `.harness/` files locally: the
-    /// checked common git dir, and for a run with no record yet the state
-    /// of the worktree's own git config now, before the agent starts, for
-    /// the run to keep. `Err` with the note the stage fails with when either
-    /// is wrong (nothing then runs).
-    fn prepare(&self) -> Result<(PathBuf, Option<String>), String> {
+    /// checked common git dir. `Err` with the note the stage fails with
+    /// when either is wrong (nothing then runs).
+    fn prepare(&self) -> Result<PathBuf, String> {
+        let recorded = self
+            .git_config
+            .clone()
+            .unwrap_or_else(|| super::factory_link::NO_CONFIG.to_string());
         let link = super::factory_link::GitLink::expect(self.repo_root.as_deref(), &self.worktree)?
-            .with_config(self.git_config.clone());
+            .with_config(Some(recorded));
         link.check()?;
-        // Read right after the check, before anything runs there.
-        let recorded = match &self.git_config {
-            Some(_) => None,
-            None => link.own_git_dir().map(|own| super::factory_link::config_state(&own)),
-        };
         if let Err(e) = GitWorktrees::new(SystemRunner).exclude_locally(&self.worktree, &[".harness/"]) {
             log::warn!("could not exclude .harness/ in {}: {e}", self.worktree.display());
         }
-        Ok((link.common().to_path_buf(), recorded))
+        Ok(link.common().to_path_buf())
     }
 }
 
@@ -746,20 +744,19 @@ impl AgentLaunchPrep {
         // A factory stage's git link first: nothing runs in a worktree
         // whose link was changed. Codex's writable git roots are built
         // from the common dir checked here, never from one read again.
-        let (git_common, git_config) = match &first {
+        let git_common = match &first {
             Some(FirstTurn::Stage { link: Some(link), .. }) => match link.prepare() {
-                Ok((common, recorded)) => (Some(common), recorded),
+                Ok(common) => Some(common),
                 Err(note) => {
                     return ResolvedLaunch {
                         command: None,
                         review_cli_missing: false,
                         link_refused: Some(note),
-                        git_config: None,
                         kind_label,
                     };
                 }
             },
-            _ => (None, None),
+            _ => None,
         };
         if let Err(e) = self.runtime.on_spawn(&self.path) {
             log::warn!(
@@ -898,7 +895,6 @@ impl AgentLaunchPrep {
                 })),
                 review_cli_missing: false,
                 link_refused: None,
-                git_config,
                 kind_label,
             };
         }
@@ -960,7 +956,6 @@ impl AgentLaunchPrep {
             command,
             review_cli_missing,
             link_refused: None,
-            git_config,
             kind_label,
         }
     }
@@ -974,10 +969,6 @@ pub(crate) struct ResolvedLaunch {
     /// A factory stage's worktree git link is wrong, and why: nothing was
     /// run there. The caller must not open a shell, and fails the stage.
     pub(crate) link_refused: Option<String>,
-    /// The state of a factory stage's worktree's own git config the launch
-    /// found before the agent started, for a run that had no record of it
-    /// yet: the caller keeps it with the run.
-    pub(crate) git_config: Option<String>,
     pub(crate) kind_label: String,
 }
 
@@ -1286,8 +1277,8 @@ mod launch_prep_tests {
     }
 
     #[test]
-    fn a_stage_records_the_worktree_config_once_and_refuses_a_changed_one() {
-        use crate::workspace::factory_link::{CONFIG_CHANGED_NOTE, tests::Fixture};
+    fn a_stage_launches_only_on_the_recorded_worktree_config() {
+        use crate::workspace::factory_link::{CONFIG_CHANGED_NOTE, config_state, tests::Fixture};
         let f = Fixture::new();
         let stage = |git_config: Option<&str>| FirstTurn::Stage {
             prompt: "Read and follow X.".into(),
@@ -1299,20 +1290,23 @@ mod launch_prep_tests {
                 git_config: git_config.map(String::from),
             }),
         };
-        // A run's first launch records what it found.
-        let first = claude_in(&f.wt).resolve(Some(stage(None)));
-        assert!(first.command.is_some());
-        let recorded = first.git_config.expect("recorded at the first launch");
-        // A later launch compares with it, and records nothing new.
-        let again = claude_in(&f.wt).resolve(Some(stage(Some(&recorded))));
-        assert!(again.command.is_some());
-        assert_eq!((again.link_refused, again.git_config), (None, None));
-        // Once the worktree's own config changed, nothing launches.
+        // As the run recorded it when it started.
         let own = f.repo.join(".git").join("worktrees").join("wt");
+        let recorded = config_state(&own);
+        let launched = claude_in(&f.wt).resolve(Some(stage(Some(&recorded))));
+        assert!(launched.command.is_some());
+        assert_eq!(launched.link_refused, None);
+        // A run with no record launches while the worktree has no config of
+        // its own.
+        assert!(claude_in(&f.wt).resolve(Some(stage(None))).command.is_some());
+        // Once the worktree's own config changed, nothing launches, with
+        // the record or without one.
         std::fs::write(own.join("config.worktree"), "[user]\n\tname = x\n").unwrap();
-        let refused = claude_in(&f.wt).resolve(Some(stage(Some(&recorded))));
-        assert!(refused.command.is_none());
-        assert_eq!(refused.link_refused.as_deref(), Some(CONFIG_CHANGED_NOTE));
+        for record in [Some(recorded.as_str()), None] {
+            let refused = claude_in(&f.wt).resolve(Some(stage(record)));
+            assert!(refused.command.is_none());
+            assert_eq!(refused.link_refused.as_deref(), Some(CONFIG_CHANGED_NOTE));
+        }
     }
 
     #[test]

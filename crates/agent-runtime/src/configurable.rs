@@ -318,6 +318,10 @@ impl AgentRuntime for ConfigurableRuntime {
 
     fn command(&self, _worktree_root: &Path) -> Option<AgentCommand> {
         let (program, args) = default_invocation(&self.kind);
+        // A kind that is not a bare name is never run as the path it names.
+        if !crate::is_program_name(program) {
+            return None;
+        }
         Some(AgentCommand {
             program: resolve_on_path(program).unwrap_or_else(|| PathBuf::from(program)),
             args: args.iter().map(|s| s.to_string()).collect(),

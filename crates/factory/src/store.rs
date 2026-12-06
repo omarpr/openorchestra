@@ -9,7 +9,7 @@ use std::time::SystemTime;
 
 use os_compat::private_fs::PrivateDir;
 
-use crate::blueprint::{is_plain_stage_name, Blueprint, BlueprintError};
+use crate::blueprint::{is_plain_stage_name, Blueprint, BlueprintError, STAGE_AGENTS};
 use crate::result::{parse_result, StageResult};
 use crate::run::{Run, RunState};
 
@@ -138,12 +138,13 @@ pub fn lease_run(runs_dir: &Path, run_id: &str) -> io::Result<Option<fs::File>> 
 /// the lock and letting it go at once. `false` when the run has no lock
 /// file (it was never leased). A lease this process holds through
 /// [`lease_run`] also reads as `true`, so ask only about runs it does not
-/// hold.
+/// hold. The run's folder and its lock are opened as [`load_runs`] reads
+/// them: a link at the runs folder, the run's folder or `run.lock` is not
+/// followed, and a lock that is not a plain file of its own (a pipe, which
+/// is never waited on, or a hard link) is an error.
 pub fn run_locked_elsewhere(runs_dir: &Path, run_id: &str) -> io::Result<bool> {
-    let file = match fs::OpenOptions::new()
-        .write(true)
-        .open(runs_dir.join(run_id).join("run.lock"))
-    {
+    let opened = open_existing_run_dir(runs_dir, run_id).and_then(|dir| dir.open_read("run.lock"));
+    let file = match opened {
         Ok(file) => file,
         Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(false),
         Err(e) => return Err(e),
@@ -153,6 +154,18 @@ pub fn run_locked_elsewhere(runs_dir: &Path, run_id: &str) -> io::Result<bool> {
         Ok(()) => Ok(false),
         Err(fs::TryLockError::WouldBlock) => Ok(true),
         Err(fs::TryLockError::Error(e)) => Err(e),
+    }
+}
+
+/// Whether run `run_id` has a `run.json` under `runs_dir`, looked at
+/// without following a link (one there counts as something there). `false`
+/// only when the runs folder, the run's folder or the file is missing; a
+/// link at either folder, or another problem, is an error.
+pub fn run_saved(runs_dir: &Path, run_id: &str) -> io::Result<bool> {
+    match open_existing_run_dir(runs_dir, run_id) {
+        Ok(dir) => Ok(dir.exists("run.json")),
+        Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(false),
+        Err(e) => Err(e),
     }
 }
 
@@ -226,12 +239,36 @@ fn run_problem(run: &Run) -> Option<String> {
     if let Some(stage) = run.approvals.keys().find(|s| !is_plain_stage_name(s)) {
         return Some(format!("approval mark {stage:?}"));
     }
+    // Every agent the run names, which the app may launch (an attempt's
+    // switch) or match against one: a factory agent kind, as a workflow
+    // names it, never `other`, which is no kind of its own.
+    let limited = match &run.state {
+        RunState::Limited { agent, .. } => Some(agent),
+        _ => None,
+    };
+    let agents = run
+        .attempts
+        .iter()
+        .filter_map(|a| a.switch.as_ref())
+        .flat_map(|s| [&s.from, &s.to])
+        .chain(limited)
+        .chain(run.parked_on.as_ref().map(|p| &p.agent));
+    if let Some(agent) = agents.into_iter().find(|a| !is_agent_kind(a)) {
+        return Some(format!("agent {agent:?}"));
+    }
     None
+}
+
+/// Whether `name` is an agent kind a workflow stage may name
+/// ([`STAGE_AGENTS`]), not counting `other`.
+fn is_agent_kind(name: &str) -> bool {
+    name != "other" && STAGE_AGENTS.contains(&name)
 }
 
 /// Whether `url` is a web link to a pull request: exactly
 /// `http(s)://<host>/<owner>/<name>/pull/<number>` (a trailing `/` allowed),
-/// with a plain host (letters, digits, `.` `-` and a `:port`), a plain owner
+/// with a plain host (letters, digits, `.` `-` and a `:port`, not starting
+/// with `.` or `-`), a plain owner
 /// and name (letters, digits and `.` `_` `-`, not all dots) and an all-digit
 /// number; or `#<n>`, what the app records for a PR gh gave no URL for.
 /// Which repository the link names is not checked here: a run does not
@@ -253,6 +290,7 @@ fn is_pr_link(url: &str) -> bool {
         };
         port_ok
             && !name.is_empty()
+            && !name.starts_with(['-', '.'])
             && name.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'.' || b == b'-')
     };
     let part_ok = |p: &str| {
@@ -668,9 +706,142 @@ mod tests {
             "ftp://github.com/o/r/pull/7",
             "#",
             "#1a",
+            "https://-x.example.com/o/r/pull/7",
+            "https://.example.com/o/r/pull/7",
+            "https://-/o/r/pull/7",
         ] {
             assert!(!is_pr_link(bad), "{bad}");
         }
+    }
+
+    #[test]
+    fn load_runs_drops_runs_naming_an_agent_that_is_not_a_factory_agent_kind() {
+        use crate::run::{AgentSwitch, ParkedOn, StageAttempt};
+        let tmp = tempfile::tempdir().unwrap();
+        let switched = |from: &str, to: &str| StageAttempt {
+            stage: "implement".into(),
+            attempt: 1,
+            started_at: "2026-01-01".into(),
+            finished_at: None,
+            inputs: Default::default(),
+            result: None,
+            corrections: 0,
+            nudges: 0,
+            tab_id: None,
+            exchanges: vec![],
+            review_answers: vec![],
+            verified_change: None,
+            switch: Some(AgentSwitch { from: from.into(), to: to.into() }),
+        };
+        let mut n = 0;
+        let mut put = |edit: &dyn Fn(&mut Run)| {
+            n += 1;
+            let mut r = run(&format!("run-{n}"), &format!("2026-01-{n:02}"));
+            edit(&mut r);
+            save_run(tmp.path(), &r).unwrap();
+        };
+        // Plain agent kinds: kept.
+        put(&|r| r.attempts.push(switched("codex", "claude-code")));
+        put(&|r| {
+            r.state = RunState::Limited {
+                stage: "implement".into(),
+                agent: "codex".into(),
+                until: "2026-01-02T00:00:00Z".into(),
+            }
+        });
+        // Anything else at a switch, a limit or a park: dropped.
+        for bad in ["/bin/sh", "../../x/evil", "C:\\x\\evil.exe", "aider", "other", "", "grok"] {
+            put(&|r| r.attempts.push(switched("codex", bad)));
+            put(&|r| r.attempts.push(switched(bad, "codex")));
+            put(&|r| {
+                r.state = RunState::Limited {
+                    stage: "implement".into(),
+                    agent: bad.into(),
+                    until: "2026-01-02T00:00:00Z".into(),
+                }
+            });
+            put(&|r| {
+                r.state = RunState::NeedsYou { stage: "implement".into(), question: "q".into() };
+                r.parked_on = Some(ParkedOn { cause: "login".into(), agent: bad.into() });
+            });
+        }
+        let ids: Vec<String> = load_runs(tmp.path()).into_iter().map(|r| r.id).collect();
+        assert_eq!(ids, ["run-1", "run-2"]);
+    }
+
+    /// [`run_locked_elsewhere`] on a thread: a probe that waits on a pipe
+    /// fails the test rather than hanging it.
+    #[cfg(unix)]
+    fn probe(dir: &Path, id: &str) -> io::Result<bool> {
+        let (dir, id) = (dir.to_path_buf(), id.to_string());
+        let (tx, rx) = std::sync::mpsc::channel();
+        std::thread::spawn(move || tx.send(run_locked_elsewhere(&dir, &id)).ok());
+        rx.recv_timeout(std::time::Duration::from_secs(5)).expect("the probe returned")
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_lease_probe_follows_no_link() {
+        use std::os::unix::fs::symlink;
+        let held_dir = tempfile::tempdir().unwrap();
+        let held = lease_run(held_dir.path(), "r1").unwrap().unwrap();
+        let held_lock = held_dir.path().join("r1").join("run.lock");
+        // A link at the lock file, at the run's folder or at the runs folder,
+        // to a lock another holder has: not followed.
+        let tmp = tempfile::tempdir().unwrap();
+        let runs = tmp.path().join("factory");
+        fs::create_dir_all(runs.join("r1")).unwrap();
+        symlink(&held_lock, runs.join("r1").join("run.lock")).unwrap();
+        assert!(probe(&runs, "r1").is_err(), "a link at run.lock");
+        let tmp = tempfile::tempdir().unwrap();
+        let runs = tmp.path().join("factory");
+        fs::create_dir_all(&runs).unwrap();
+        symlink(held_dir.path().join("r1"), runs.join("r1")).unwrap();
+        assert!(probe(&runs, "r1").is_err(), "a link at the run's folder");
+        let tmp = tempfile::tempdir().unwrap();
+        let runs = tmp.path().join("factory");
+        symlink(held_dir.path(), &runs).unwrap();
+        assert!(probe(&runs, "r1").is_err(), "a link at the runs folder");
+        // A second name for the held lock (a hard link): refused.
+        let tmp = tempfile::tempdir().unwrap();
+        fs::create_dir_all(tmp.path().join("r1")).unwrap();
+        fs::hard_link(&held_lock, tmp.path().join("r1").join("run.lock")).unwrap();
+        assert!(probe(tmp.path(), "r1").is_err(), "a hard link at run.lock");
+        fs::remove_file(tmp.path().join("r1").join("run.lock")).unwrap();
+        // A plain run's lease still reads as it is.
+        assert!(probe(held_dir.path(), "r1").unwrap());
+        drop(held);
+        assert!(!probe(held_dir.path(), "r1").unwrap());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_lease_probe_waits_on_no_pipe() {
+        let tmp = tempfile::tempdir().unwrap();
+        fs::create_dir_all(tmp.path().join("r1")).unwrap();
+        let fifo = std::ffi::CString::new(tmp.path().join("r1").join("run.lock").to_str().unwrap()).unwrap();
+        assert_eq!(unsafe { libc::mkfifo(fifo.as_ptr(), 0o600) }, 0);
+        assert!(probe(tmp.path(), "r1").is_err(), "a pipe at run.lock");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_saved_run_is_seen_without_following_a_link() {
+        use std::os::unix::fs::symlink;
+        let tmp = tempfile::tempdir().unwrap();
+        assert!(!run_saved(tmp.path(), "r1").unwrap(), "no runs folder");
+        save_run(tmp.path(), &run("r1", "2026-01-01")).unwrap();
+        assert!(run_saved(tmp.path(), "r1").unwrap());
+        assert!(!run_saved(tmp.path(), "r2").unwrap(), "no run folder");
+        fs::create_dir_all(tmp.path().join("r3")).unwrap();
+        assert!(!run_saved(tmp.path(), "r3").unwrap(), "no run.json");
+        // A dangling link at run.json is something there, not a gone run.
+        fs::create_dir_all(tmp.path().join("r4")).unwrap();
+        symlink(tmp.path().join("nowhere"), tmp.path().join("r4").join("run.json")).unwrap();
+        assert!(run_saved(tmp.path(), "r4").unwrap());
+        // A link at the run's folder is an error, not followed.
+        symlink(tmp.path().join("r1"), tmp.path().join("r5")).unwrap();
+        assert!(run_saved(tmp.path(), "r5").is_err());
     }
 
     #[test]
