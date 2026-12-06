@@ -1564,7 +1564,7 @@ mod tests {
         let opened = linear::Event::PrOpened("https://github.com/o/r/pull/1".into());
         assert!(take_event(&mut posted, &opened));
         assert!(!take_event(&mut posted, &opened), "not twice");
-        let question = linear::Event::Question { attempt: 2, text: "Which DB?".into() };
+        let question = linear::Event::Question { attempt: 2 };
         assert!(take_event(&mut posted, &question));
         // Kept with the run, through a save and a load.
         let bp = ::factory::Blueprint::builtin();

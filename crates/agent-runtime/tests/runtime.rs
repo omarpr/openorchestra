@@ -96,6 +96,13 @@ fn pi_materializes_the_embedded_extension_on_spawn() {
         written.contains("status.json"),
         "extension must be the one that writes the status file"
     );
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let mode = |p: &Path| fs::metadata(p).unwrap().permissions().mode() & 0o777;
+        assert_eq!(mode(&pi.asset_dir()), 0o700);
+        assert_eq!(mode(&pi.extension_path()), 0o600);
+    }
 }
 
 #[test]
@@ -310,7 +317,7 @@ fn settings_default_display_matches_what_the_spawn_actually_runs() {
     assert_eq!(agent_runtime::default_command_display(&AgentKind::Muse), "muse");
     assert_eq!(
         agent_runtime::default_command_display(&AgentKind::Antigravity),
-        "agy --mode accept-edits"
+        "agy --mode auto"
     );
     assert_eq!(
         agent_runtime::default_command_display(&AgentKind::Codex),
@@ -485,8 +492,8 @@ fn continue_args_only_for_directory_scoped_resume() {
         Some(vec!["resume".into(), "--last".into()])
     );
     assert_eq!(
-        continue_args(&AgentKind::Antigravity, &["--mode".into(), "accept-edits".into()]),
-        Some(vec!["--mode".into(), "accept-edits".into(), "--continue".into()])
+        continue_args(&AgentKind::Antigravity, &["--mode".into(), "auto".into()]),
+        Some(vec!["--mode".into(), "auto".into(), "--continue".into()])
     );
     assert_eq!(continue_args(&AgentKind::OpenCode, &[]), None);
     assert_eq!(continue_args(&AgentKind::Kimi, &[]), None);
@@ -518,11 +525,11 @@ fn continue_drops_the_task_context_opener() {
         continue_args(&AgentKind::Muse, &muse),
         Some(vec!["resume".into(), "--last".into()])
     );
-    let agy = cmd(&AgentKind::Antigravity, &["--mode", "accept-edits"]);
+    let agy = cmd(&AgentKind::Antigravity, &["--mode", "auto"]);
     assert_eq!(agy.len(), 4, "the context rides as `-i <prompt>`");
     assert_eq!(
         continue_args(&AgentKind::Antigravity, &agy),
-        Some(vec!["--mode".into(), "accept-edits".into(), "--continue".into()])
+        Some(vec!["--mode".into(), "auto".into(), "--continue".into()])
     );
     // An `-i` that is not the task context stays.
     let own = vec!["-i".to_string(), "hello".to_string()];

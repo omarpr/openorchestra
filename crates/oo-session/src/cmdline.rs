@@ -125,6 +125,60 @@ pub fn parse(words: &[String]) -> Option<Command> {
     Some(cmd)
 }
 
+/// Split a command string (an `if-shell` branch) into words the way tmux
+/// does for the cases the app can send: whitespace separates words; `'…'`
+/// is literal; `"…"` is literal except that `\` escapes the next
+/// character; `\` outside quotes escapes the next character. Nothing is
+/// expanded. `None` for an unclosed quote or a trailing `\`, so a cut-off
+/// command never runs.
+pub fn words(line: &str) -> Option<Vec<String>> {
+    let mut out = Vec::new();
+    let mut word = String::new();
+    let mut in_word = false;
+    let mut chars = line.chars();
+    while let Some(c) = chars.next() {
+        match c {
+            c if c.is_whitespace() => {
+                if in_word {
+                    out.push(std::mem::take(&mut word));
+                    in_word = false;
+                }
+            }
+            '\'' => {
+                in_word = true;
+                loop {
+                    match chars.next()? {
+                        '\'' => break,
+                        c => word.push(c),
+                    }
+                }
+            }
+            '"' => {
+                in_word = true;
+                loop {
+                    match chars.next()? {
+                        '"' => break,
+                        '\\' => word.push(chars.next()?),
+                        c => word.push(c),
+                    }
+                }
+            }
+            '\\' => {
+                in_word = true;
+                word.push(chars.next()?);
+            }
+            c => {
+                in_word = true;
+                word.push(c);
+            }
+        }
+    }
+    if in_word {
+        out.push(word);
+    }
+    Some(out)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -179,6 +233,25 @@ mod tests {
         let c = parse(&s(&["send-keys", "-X", "-t", "s", "cancel"])).unwrap();
         assert!(c.has('X'));
         assert_eq!(c.args, s(&["cancel"]));
+    }
+
+    #[test]
+    fn a_command_string_keeps_quoted_words_whole() {
+        // An exact pane target as the app passes it, and quoted arguments
+        // holding spaces, quotes and separators.
+        let w = words(r#"send-keys -X -t '=harness k_1:' cancel"#).unwrap();
+        assert_eq!(w, s(&["send-keys", "-X", "-t", "=harness k_1:", "cancel"]));
+        let w = words(r#"send-keys -t =a: -l -- "say \"hi\" $x; y" 'it''s'"#).unwrap();
+        assert_eq!(w, s(&["send-keys", "-t", "=a:", "-l", "--", r#"say "hi" $x; y"#, "its"]));
+        let w = words(r"a\ b  c").unwrap();
+        assert_eq!(w, s(&["a b", "c"]));
+        assert_eq!(words("  ").unwrap(), Vec::<String>::new());
+        // An unclosed quote runs nothing.
+        assert_eq!(words("send-keys -t 'a cancel"), None);
+        assert_eq!(words(r#"send-keys "a"#), None);
+        let cmd = parse(&words("send-keys -X -t '=a b:' cancel").unwrap()).unwrap();
+        assert_eq!(cmd.value('t'), Some("=a b:"));
+        assert_eq!(cmd.args, s(&["cancel"]));
     }
 
     #[test]

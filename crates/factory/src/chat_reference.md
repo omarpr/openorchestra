@@ -2,7 +2,7 @@
 
 A workflow is a folder: `blueprint.yaml` plus one prompt file per agent stage at `stages/<stage>.md`. Edit only those files. A built-in workflow named "Request to PR" (shown after this reference) is a worked example of everything below.
 
-<!-- covers: watch_ci_routes, takes_one_route, sync_base_plain_route, conflict_target, sync_base_routes, max_rounds, split, second_verifier, not_on_foreman, empty_key, reserved -->
+<!-- covers: watch_ci_routes, takes_one_route, sync_base_plain_route, conflict_target, sync_base_routes, max_rounds, split, second_verifier, not_on_foreman, empty_key, plain_key, reserved -->
 
 ## Shape of blueprint.yaml
 
@@ -44,7 +44,7 @@ Stage keys (no others are accepted; an unknown key is an error):
 
 ## Agent stages
 
-- `model` and `effort` are free text; if present they must not be blank. Effort levels: claude-code takes low, medium, high, xhigh, max; codex takes minimal, low, medium, high, xhigh; pi takes off, minimal, low, medium, high, xhigh, max; antigravity takes low, medium, high, xhigh, max, and ignores the effort when a model is set (its model names carry one). An effort outside the agent's levels is only a warning.
+- `model` and `effort`, if present, must not be blank and may use only letters, digits and `.` `_` `:` `-` `/` `[` `]` `@`, and must not start with `-`. Effort levels: claude-code takes low, medium, high, xhigh, max; codex takes minimal, low, medium, high, xhigh; pi takes off, minimal, low, medium, high, xhigh, max; antigravity takes low, medium, high, xhigh, max, and ignores the effort when a model is set (its model names carry one). An effort outside the agent's levels is only a warning.
 - `max_rounds: N` limits how many attempts the stage may have in one run, and N must be at least 1. Without it there is no limit.
 - `verifies: true` marks the stage that proves the change on the running app. At most one stage in the workflow may verify.
 - `split: <stage>` makes the run fan out: once this stage is approved, one item run starts at `<stage>` for each entry of this stage's `items` output. The requester can instead build the whole plan as one pull request, and a plan of one item is never split. An output named `split_reason` (optional) is shown on the approval card as why the work is several pull requests. It needs `approval: true`, an output named `items`, and `<stage>` must be an agent stage. Since you can't change `approval`, add `split` only to a stage that already has `approval: true`.
@@ -67,7 +67,7 @@ Errors block saving. Check each of these before you finish.
 - Every stage has at least one route, and a stage that has a prompt file points at `stages/<stage>.md`, which must exist.
 - A field name in `inputs` or `outputs` must follow the field-name pattern above.
 - The workflow must write to YAML and read back as the same workflow.
-- The route rules for `open_pr`, `watch_ci` and `sync_base`, the `max_rounds`, `split` and `verifies` rules, the not-allowed-on-an-app-stage keys, and the blank `model` and `effort` rule, all as described above.
+- The route rules for `open_pr`, `watch_ci` and `sync_base`, the `max_rounds`, `split` and `verifies` rules, the not-allowed-on-an-app-stage keys, and the `model` and `effort` rules, all as described above.
 
 Warnings do not block saving, but fix them when you can: a stage not reachable from the start; no path from the start to `end`; an `effort` that is not one of the stage's agent's levels.
 

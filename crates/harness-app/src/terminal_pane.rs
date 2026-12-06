@@ -231,9 +231,12 @@ impl TerminalPane {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Task<bool> {
-        // No pty-level env on any path: every agent invocation is a shell line
-        // with its env inlined as a command prefix, which both survives the trip
-        // through tmux and takes precedence over the user's rc files.
+        // No pty-level env on any path but one: every agent invocation is a
+        // shell line with its env inlined as a command prefix, which both
+        // survives the trip through tmux and takes precedence over the user's
+        // rc files. The exception is the no-tmux path under a login shell the
+        // app cannot quote for (below).
+        let mut launch_env: Vec<(String, String)> = Vec::new();
         let (shell, spawned) = match session {
             // tmux-backed: run a tmux client; the agent and its env live in the
             // tmux server.
@@ -272,12 +275,15 @@ impl TerminalPane {
             // exports included. Its own env rides along inlined in the command
             // line (as on the tmux path), where it takes precedence over
             // anything the rc files set.
+            // For a login shell whose quoting the app does not know, the
+            // line's values ride in the pty env as `HARNESS_ARG_<n>`.
             None => match agent {
                 Some(cmd) => {
                     let spawned = format!("{} ({})", cmd.label, cmd.program.display());
-                    let (program, args) = worktrees::interactive_login_command(
-                        &crate::tmux::agent_command_line(&cmd),
-                    );
+                    let login = worktrees::LoginShell::current();
+                    let launch = crate::tmux::agent_command_line(&cmd, login.family());
+                    let (program, args) = login.interactive_command(&launch.script);
+                    launch_env.extend(launch.env);
                     (
                         Shell::WithArguments {
                             program,
@@ -299,7 +305,7 @@ impl TerminalPane {
             Some(self.worktree_root.clone()),
             terminal::TerminalMode::interactive(),
             shell,
-            Default::default(),
+            launch_env.into_iter().collect(),
             SettingsCursorShape::default(),
             // Off, not On: with alternate-scroll on, spinning the wheel inside a
             // full-screen TUI (Claude Code, pi, vim) that hasn't enabled mouse

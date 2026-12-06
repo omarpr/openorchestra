@@ -9,7 +9,7 @@ use std::time::Duration;
 
 use oo_hub::{
     AgentInfo, Clock, Delivery, Hub, HubConfig, HubHandle, HubHost, Identity, Role, SpawnAnswer,
-    SpawnRequest, Target, TaskInfo, TaskMember, TokenStore,
+    SpawnRequest, Target, TaskInfo, TaskMember, TokenStore, HELPER_EXITED,
 };
 use serde_json::{json, Value};
 
@@ -38,6 +38,11 @@ struct FakeHost {
     opened: Mutex<Vec<(SpawnRequest, String)>>,
     live: Mutex<HashMap<String, usize>>,
     idle: Mutex<HashSet<String>>,
+    /// Tabs whose agent shows a prompt: lines to them are held.
+    waiting: Mutex<HashSet<String>>,
+    /// Repo-named tabs whose agent exited: lines to them are queued for
+    /// the folder, as the app does.
+    exited: Mutex<HashSet<String>>,
     /// Answer spawn cards from inside `request_spawn` (re-entrancy check).
     auto_answer: Mutex<Option<SpawnAnswer>>,
     hub: Mutex<Option<Weak<Hub>>>,
@@ -63,6 +68,20 @@ impl HubHost for FakeHost {
         self.tasks.lock().unwrap().clone()
     }
     fn deliver(&self, to: &Target, line: &str) -> Delivery {
+        if to
+            .tab_id
+            .as_ref()
+            .is_some_and(|t| self.waiting.lock().unwrap().contains(t))
+        {
+            return Delivery::Held;
+        }
+        if to
+            .tab_id
+            .as_ref()
+            .is_some_and(|t| self.exited.lock().unwrap().contains(t))
+        {
+            return Delivery::Queued;
+        }
         self.delivered
             .lock()
             .unwrap()
@@ -156,6 +175,7 @@ fn fake_host() -> Arc<FakeHost> {
     let host = FakeHost::default();
     host.tasks.lock().unwrap().extend([
         TaskInfo {
+            created_at: "1".into(),
             name: "Alpha".into(),
             slug: "alpha".into(),
             task_id: "task-a".into(),
@@ -167,6 +187,7 @@ fn fake_host() -> Arc<FakeHost> {
             ],
         },
         TaskInfo {
+            created_at: "1".into(),
             name: "Beta".into(),
             slug: "beta".into(),
             task_id: "task-b".into(),
@@ -1087,7 +1108,7 @@ fn always_allow_covers_own_task_only() {
         &r.hub,
         &r.a_cli,
         "/v1/spawn",
-        json!({"kind": "gemini", "label": "tester", "text": "write tests"}),
+        json!({"kind": "codex", "label": "tester", "text": "write tests"}),
     );
     assert_eq!(s, 200, "{v}");
     assert_eq!(v["state"], "pending");
@@ -1101,7 +1122,7 @@ fn always_allow_covers_own_task_only() {
     );
     assert_eq!(req.label, "tester");
     assert!(r.host.lines_to("tab-a-cli").contains(
-        &"[oo] tester (gemini) joined Alpha/cli and shares the folder; reply comes to this terminal"
+        &"[oo] tester (codex) joined Alpha/cli and shares the folder; reply comes to this terminal"
             .to_string()
     ));
     // The helper replies; it reaches the caller.
@@ -1749,6 +1770,42 @@ fn origin_or_foreign_host_is_refused() {
 }
 
 #[test]
+fn refused_requests_with_an_unsent_body_close_promptly_and_free_their_slots() {
+    let r = rig_cfg(|c| c.request_deadline = Duration::from_secs(3));
+    let addr = r.hub.addr();
+    let refusals = [
+        (format!("Host: {addr}\r\nAuthorization: Bearer nope\r\n"), 401),
+        ("Host: evil.example\r\n".to_string(), 403),
+        (format!("Host: {addr}\r\nOrigin: http://evil.example\r\n"), 403),
+    ];
+    let mut held = Vec::new();
+    for i in 0..9 {
+        let (headers, want) = &refusals[i % refusals.len()];
+        let mut s = TcpStream::connect(addr).unwrap();
+        // A body is announced but never sent; the client keeps the socket open.
+        s.write_all(
+            format!("POST /v1/agents HTTP/1.1\r\n{headers}Content-Length: 1000\r\n\r\n").as_bytes(),
+        )
+        .unwrap();
+        s.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
+        let started = std::time::Instant::now();
+        let mut resp = String::new();
+        let _ = s.read_to_string(&mut resp);
+        assert!(
+            started.elapsed() < Duration::from_secs(2),
+            "a refusal waited for the body"
+        );
+        assert_eq!(status_of(&resp), *want, "{resp:?}");
+        assert_eq!(resp.matches("HTTP/1.1 ").count(), 1, "one answer only: {resp:?}");
+        held.push(s);
+    }
+    // The refused connections, still open on the client side, hold no slot.
+    let started = std::time::Instant::now();
+    assert_eq!(post(&r.hub, &r.a_api, "/v1/agents", json!({})).0, 200);
+    assert!(started.elapsed() < Duration::from_secs(2));
+}
+
+#[test]
 fn bad_content_length_is_400() {
     let r = rig();
     let resp = raw(
@@ -1761,6 +1818,21 @@ fn bad_content_length_is_400() {
         .as_bytes(),
     );
     assert_eq!(status_of(&resp), 400, "{resp}");
+    let addr = r.hub.addr();
+    let with = |extra: &str| {
+        status_of(&raw(
+            &addr.to_string(),
+            format!(
+                "POST /v1/agents HTTP/1.1\r\nHost: {addr}\r\nAuthorization: Bearer {}\r\n{extra}\r\n",
+                r.a_api
+            )
+            .as_bytes(),
+        ))
+    };
+    assert_eq!(with("Content-Length: 0\r\n"), 200);
+    assert_eq!(with("Content-Length: 0\r\nContent-Length: 0\r\n"), 400);
+    assert_eq!(with("Transfer-Encoding: chunked\r\n"), 400);
+    assert_eq!(with(&format!("Host: {addr}\r\nContent-Length: 0\r\n")), 403);
 }
 
 #[test]
@@ -1808,7 +1880,7 @@ fn taken_label_in_another_task_is_suffixed_not_reported() {
         .last()
         .unwrap()
         .clone();
-    assert_eq!(card.label, "svc-2");
+    assert_eq!(card.label, "svc 2");
 }
 
 #[test]
@@ -2347,6 +2419,7 @@ fn a_plain_worktree_is_its_own_scope() {
     let r = rig();
     let scope = oo_hub::worktree_scope_id("app/fix-login");
     r.host.tasks.lock().unwrap().push(TaskInfo {
+        created_at: "1".into(),
         name: "fix login".into(),
         slug: scope.clone(),
         task_id: scope.clone(),
@@ -2384,7 +2457,14 @@ fn a_plain_worktree_is_its_own_scope() {
         json!({"kind": "codex", "task": "fix login", "text": "x"}),
     );
     assert!(s == 200 || s == 202, "{s} {v}");
-    let req = r.host.spawn_requests.lock().unwrap().last().cloned().unwrap();
+    let req = r
+        .host
+        .spawn_requests
+        .lock()
+        .unwrap()
+        .last()
+        .cloned()
+        .unwrap();
     assert_eq!(req.task_id, scope);
     assert_eq!(req.worktree_id, "app/fix-login");
 
@@ -2404,4 +2484,409 @@ fn a_plain_worktree_is_its_own_scope() {
     // Other tasks' agents are untouched.
     let (s, _) = post(&r.hub, &r.a_api, "/v1/agents", json!({}));
     assert_eq!(s, 200);
+}
+
+#[cfg(unix)]
+#[test]
+fn audit_log_is_private_and_never_written_through_a_link() {
+    use std::os::unix::fs::{symlink, PermissionsExt};
+    let mode =
+        |p: &std::path::Path| std::fs::symlink_metadata(p).unwrap().permissions().mode() & 0o777;
+    let r = rig();
+    // Task beta's a2a folder is a link to a folder elsewhere.
+    let elsewhere = r.data_dir.join("elsewhere");
+    std::fs::create_dir_all(&elsewhere).unwrap();
+    let beta = r.data_dir.join("tasks").join("beta");
+    std::fs::create_dir_all(&beta).unwrap();
+    symlink(&elsewhere, beta.join("a2a")).unwrap();
+
+    let (s, v) = post(&r.hub, &r.a_api, "/v1/agents", json!({}));
+    assert_eq!(s, 200, "{v}");
+    let (s, v) = post(&r.hub, &r.b_svc, "/v1/agents", json!({}));
+    assert_eq!(s, 200, "{v}");
+
+    let a2a = r.data_dir.join("tasks").join("alpha").join("a2a");
+    let text = std::fs::read_to_string(a2a.join("audit.jsonl")).unwrap();
+    assert!(text.contains("\"oo.agents\""), "{text}");
+    assert_eq!(mode(&a2a.join("audit.jsonl")), 0o600);
+    assert_eq!(mode(&a2a), 0o700);
+    assert_eq!(
+        std::fs::read_dir(&elsewhere).unwrap().count(),
+        0,
+        "written through the link"
+    );
+}
+
+// ---------------------------------------------------------------- held lines
+
+#[test]
+fn lines_for_an_agent_at_a_prompt_wait_until_it_is_answered() {
+    let r = rig_with(Duration::from_millis(50));
+    r.host.waiting.lock().unwrap().insert("tab-a-cli".into());
+    let mut ids = Vec::new();
+    for text in ["first", "second"] {
+        let (s, v) = post(
+            &r.hub,
+            &r.a_api,
+            "/v1/ask",
+            json!({"to": "cli", "text": text}),
+        );
+        assert_eq!(s, 200, "{v}");
+        // Handed over: it waits on the agent, not on a folder.
+        assert_eq!(v["state"], "pending");
+        ids.push(v["id"].as_str().unwrap().to_string());
+    }
+    assert!(r.host.lines_to("tab-a-cli").is_empty());
+    // Still at the prompt: a tick types nothing.
+    r.hub.tick();
+    assert!(r.host.lines_to("tab-a-cli").is_empty());
+    // The prompt is answered: the next ticks type them, one per tick, in
+    // order.
+    r.host.waiting.lock().unwrap().clear();
+    r.hub.tick();
+    assert_eq!(r.host.lines_to("tab-a-cli").len(), 1);
+    r.hub.tick();
+    let lines = r.host.lines_to("tab-a-cli");
+    assert_eq!(lines.len(), 2, "{lines:?}");
+    assert!(
+        lines[0].contains(": first ") && lines[0].contains(&ids[0]),
+        "{lines:?}"
+    );
+    assert!(
+        lines[1].contains(": second ") && lines[1].contains(&ids[1]),
+        "{lines:?}"
+    );
+    // Typed once only.
+    r.hub.tick();
+    assert_eq!(r.host.lines_to("tab-a-cli").len(), 2);
+}
+
+#[test]
+fn a_prompt_that_comes_back_holds_the_rest() {
+    let r = rig_with(Duration::from_millis(50));
+    r.host.waiting.lock().unwrap().insert("tab-a-cli".into());
+    for text in ["first", "second"] {
+        post(
+            &r.hub,
+            &r.a_api,
+            "/v1/ask",
+            json!({"to": "cli", "text": text}),
+        );
+    }
+    r.host.waiting.lock().unwrap().clear();
+    r.hub.tick();
+    assert_eq!(r.host.lines_to("tab-a-cli").len(), 1);
+    // The first line brought up another prompt: the second waits again.
+    r.host.waiting.lock().unwrap().insert("tab-a-cli".into());
+    r.hub.tick();
+    assert_eq!(r.host.lines_to("tab-a-cli").len(), 1);
+    r.host.waiting.lock().unwrap().clear();
+    r.hub.tick();
+    let lines = r.host.lines_to("tab-a-cli");
+    assert_eq!(lines.len(), 2);
+    assert!(lines[1].contains(": second "), "{lines:?}");
+}
+
+#[test]
+fn a_reply_to_an_asker_at_a_prompt_waits_and_keeps_its_order() {
+    let r = rig_with(Duration::from_millis(50));
+    let (_, v) = post(
+        &r.hub,
+        &r.a_api,
+        "/v1/ask",
+        json!({"to": "cli", "text": "q"}),
+    );
+    let id = v["id"].as_str().unwrap().to_string();
+    r.host.waiting.lock().unwrap().insert("tab-a-api".into());
+    let (s, _) = post(
+        &r.hub,
+        &r.a_cli,
+        "/v1/reply",
+        json!({"id": id, "text": "one"}),
+    );
+    assert_eq!(s, 200);
+    assert!(r.host.lines_to("tab-a-api").is_empty());
+    // A later line to the same agent goes behind the held one, even once
+    // the prompt is gone.
+    r.host.waiting.lock().unwrap().clear();
+    let (_, v) = post(
+        &r.hub,
+        &r.a_cli,
+        "/v1/ask",
+        json!({"to": "api", "text": "two"}),
+    );
+    assert_eq!(v["state"], "pending");
+    assert!(r.host.lines_to("tab-a-api").is_empty());
+    r.hub.tick();
+    r.hub.tick();
+    let lines = r.host.lines_to("tab-a-api");
+    assert_eq!(lines.len(), 2, "{lines:?}");
+    assert_eq!(lines[0], format!("[oo] reply from cli to {id}: one"));
+    assert!(lines[1].contains(": two "), "{lines:?}");
+}
+
+#[test]
+fn held_lines_are_bounded_and_dropped_with_their_tab() {
+    let r = rig_with(Duration::from_millis(20));
+    r.host.waiting.lock().unwrap().insert("tab-a-api".into());
+    // Replies to many asks, all held for one agent at a prompt.
+    for n in 0..(oo_hub::MAX_HELD_LINES + 5) {
+        let (_, v) = post(
+            &r.hub,
+            &r.a_api,
+            "/v1/ask",
+            json!({"to": "cli", "text": format!("q{n}")}),
+        );
+        let id = v["id"].as_str().unwrap().to_string();
+        let (s, _) = post(
+            &r.hub,
+            &r.a_cli,
+            "/v1/reply",
+            json!({"id": id, "text": format!("r{n}")}),
+        );
+        assert_eq!(s, 200);
+    }
+    r.host.waiting.lock().unwrap().clear();
+    for _ in 0..(oo_hub::MAX_HELD_LINES + 5) {
+        r.hub.tick();
+    }
+    let lines = r.host.lines_to("tab-a-api");
+    assert_eq!(lines.len(), oo_hub::MAX_HELD_LINES, "the oldest go first");
+    assert!(lines[0].ends_with(": r5"), "{lines:?}");
+    // A closed tab's held lines go with it.
+    r.host.waiting.lock().unwrap().insert("tab-a-api".into());
+    let (_, v) = post(
+        &r.hub,
+        &r.a_api,
+        "/v1/ask",
+        json!({"to": "cli", "text": "late"}),
+    );
+    let id = v["id"].as_str().unwrap().to_string();
+    post(
+        &r.hub,
+        &r.a_cli,
+        "/v1/reply",
+        json!({"id": id, "text": "gone"}),
+    );
+    r.hub.revoke_tab("tab-a-api");
+    r.host.waiting.lock().unwrap().clear();
+    r.hub.tick();
+    r.hub.tick();
+    assert_eq!(r.host.lines_to("tab-a-api").len(), oo_hub::MAX_HELD_LINES);
+}
+
+#[test]
+fn a_held_ask_that_expired_is_not_typed() {
+    let r = rig_with(Duration::from_millis(20));
+    r.host.waiting.lock().unwrap().insert("tab-a-cli".into());
+    let (_, v) = post(
+        &r.hub,
+        &r.a_api,
+        "/v1/ask",
+        json!({"to": "cli", "text": "q", "timeout_min": 1}),
+    );
+    assert_eq!(v["state"], "pending");
+    r.clock.advance(Duration::from_secs(120));
+    r.host.waiting.lock().unwrap().clear();
+    r.hub.tick();
+    assert!(r.host.lines_to("tab-a-cli").is_empty());
+}
+
+#[test]
+fn a_held_ask_whose_agent_exits_is_queued_for_the_folder() {
+    let r = rig_with(Duration::from_millis(20));
+    r.host.waiting.lock().unwrap().insert("tab-a-cli".into());
+    let (_, v) = post(
+        &r.hub,
+        &r.a_api,
+        "/v1/ask",
+        json!({"to": "cli", "text": "q"}),
+    );
+    assert_eq!(v["state"], "pending");
+    let id = v["id"].as_str().unwrap().to_string();
+    // The agent exits while the ask waits on its prompt: the app now
+    // queues lines to that tab for the folder.
+    r.host.waiting.lock().unwrap().clear();
+    r.host.exited.lock().unwrap().insert("tab-a-cli".into());
+    r.host
+        .agents
+        .lock()
+        .unwrap()
+        .get_mut("task-a")
+        .unwrap()
+        .retain(|a| a.tab_id != "tab-a-cli");
+    r.hub.tick();
+    let (_, v) = post(&r.hub, &r.a_api, "/v1/wait", json!({"id": id}));
+    assert_eq!(v["state"], "queued", "{v}");
+    // A new agent opens in that folder: the ask is typed into it, and it
+    // may answer.
+    let cli2 = r
+        .hub
+        .mint(ident("task-a", "wt-a-cli", "tab-a-cli-2"))
+        .unwrap();
+    assert_eq!(r.hub.flush_queued("task-a", "wt-a-cli", "tab-a-cli-2"), 1);
+    assert_eq!(asked_id(&r.host, "tab-a-cli-2"), id);
+    let (s, _) = post(&r.hub, &cli2, "/v1/reply", json!({"id": id, "text": "a"}));
+    assert_eq!(s, 200);
+    let (_, v) = post(&r.hub, &r.a_api, "/v1/wait", json!({"id": id}));
+    assert_eq!(v["state"], "answered", "{v}");
+    // Typed once: later ticks don't type it again.
+    r.hub.tick();
+    assert_eq!(r.host.lines_to("tab-a-cli-2").len(), 1);
+}
+
+#[test]
+fn a_helper_that_exited_before_its_prompt_ends_its_request() {
+    let r = rig_with(Duration::from_millis(100));
+    let (_, v) = post(
+        &r.hub,
+        &r.a_api,
+        "/v1/spawn",
+        json!({"kind": "codex", "text": "x"}),
+    );
+    let id = v["id"].as_str().unwrap().to_string();
+    r.hub.answer_spawn(&id, SpawnAnswer::AllowOnce).unwrap();
+    wait_until(|| !r.host.opened.lock().unwrap().is_empty());
+    let helper_tab = r.host.opened.lock().unwrap()[0].1.clone();
+    wait_until(|| r.hub.request(&id).is_some_and(|q| q.tab_id.is_some()));
+    assert!(r.hub.helper_exited(&helper_tab));
+    let (_, v) = post(&r.hub, &r.a_api, "/v1/wait", json!({"id": id}));
+    assert_eq!(v["state"], "denied");
+    assert_eq!(v["reason"], HELPER_EXITED);
+    assert_eq!(
+        HELPER_EXITED,
+        "The helper exited before it got the request."
+    );
+    let lines = r.host.lines_to("tab-a-api");
+    assert_eq!(
+        lines.last().unwrap(),
+        &format!("[oo] spawn request {id} was denied: {HELPER_EXITED}")
+    );
+    // Once only.
+    assert!(!r.hub.helper_exited(&helper_tab));
+    assert!(!r.hub.helper_exited("no-such-tab"));
+}
+
+#[test]
+fn always_allow_is_scoped_to_the_kind_and_task_creation() {
+    let r = rig();
+    let spawn = |kind: &str| {
+        post(
+            &r.hub,
+            &r.a_api,
+            "/v1/spawn",
+            json!({"kind":kind,"text":"check"}),
+        )
+        .1
+    };
+    let req = spawn("codex");
+    r.hub
+        .answer_spawn(req["id"].as_str().unwrap(), SpawnAnswer::AlwaysForTask)
+        .unwrap();
+    assert_eq!(spawn("claude-code")["state"], "awaiting_approval");
+    r.host.tasks.lock().unwrap()[0].created_at = "new".into();
+    assert_eq!(spawn("codex")["state"], "awaiting_approval");
+    r.host.tasks.lock().unwrap()[0].created_at = "1".into();
+    r.hub.stop_always_allowing("task-a");
+    assert!(!r.hub.always_allowed("task-a"));
+}
+
+#[test]
+fn always_allow_matches_the_kind_in_any_case() {
+    let r = rig();
+    let spawn = |kind: &str| {
+        post(
+            &r.hub,
+            &r.a_api,
+            "/v1/spawn",
+            json!({"kind":kind,"text":"check"}),
+        )
+    };
+    let (_, req) = spawn("Codex");
+    r.hub
+        .answer_spawn(req["id"].as_str().unwrap(), SpawnAnswer::AlwaysForTask)
+        .unwrap();
+    let cards = r.host.spawn_requests.lock().unwrap().len();
+    for kind in ["codex", "CODEX"] {
+        let (s, v) = spawn(kind);
+        assert_eq!(s, 200, "{kind}: {v}");
+        assert_ne!(v["state"], "awaiting_approval", "{kind}: {v}");
+    }
+    // No new card, and both helpers opened.
+    assert_eq!(r.host.spawn_requests.lock().unwrap().len(), cards);
+    assert_eq!(r.host.opened.lock().unwrap().len(), 3);
+}
+
+#[test]
+fn a_saved_always_allow_matches_the_kind_in_any_case() {
+    let r = rig();
+    let state = json!({
+        "requests": [],
+        "grants": [{"task_id": "task-a", "created_at": "1", "kind": "Codex"}],
+    });
+    std::fs::write(
+        r.hub_dir.join("requests.json"),
+        serde_json::to_vec(&state).unwrap(),
+    )
+    .unwrap();
+    let r = restart(r);
+    assert!(r.hub.always_allowed("task-a"));
+    let (s, v) = post(
+        &r.hub,
+        &r.a_api,
+        "/v1/spawn",
+        json!({"kind": "codex", "text": "check"}),
+    );
+    assert_eq!(s, 200, "{v}");
+    assert_ne!(v["state"], "awaiting_approval", "{v}");
+    assert!(r.host.spawn_requests.lock().unwrap().is_empty());
+    assert_eq!(r.host.opened.lock().unwrap().len(), 1);
+}
+
+#[test]
+fn one_identity_leaves_capacity_for_another_agent() {
+    let r = rig_cfg(|c| {
+        c.max_connections = 2;
+        c.long_poll = Duration::from_secs(5);
+    });
+    let addr = r.hub.addr().to_string();
+    let token = r.a_api.clone();
+    let handle = std::thread::spawn(move || {
+        post_addr(&addr, &token, "/v1/ask", json!({"to":"cli","text":"check"}))
+    });
+    wait_until(|| !r.host.lines_to("tab-a-cli").is_empty());
+    assert_eq!(
+        post(&r.hub, &r.a_api, "/v1/wait", json!({"id":"unknown"})).0,
+        503
+    );
+    assert_eq!(post(&r.hub, &r.a_cli, "/v1/agents", json!({})).0, 200);
+    r.hub.shutdown();
+    handle.join().unwrap();
+}
+
+#[test]
+fn a_helper_cannot_take_the_coordinator_or_a_member_name() {
+    let r = rig();
+    let spawn = |label: &str| {
+        post(
+            &r.hub,
+            &r.a_api,
+            "/v1/spawn",
+            json!({"kind": "codex", "label": label, "text": "check"}),
+        )
+    };
+    let (s, v) = spawn("Coordinator");
+    assert_eq!(s, 400, "{v}");
+    // `coordinator-<n>` is how the app names the coordinator's extra agents.
+    for label in ["coordinator-2", "Coordinator-12"] {
+        let (s, v) = spawn(label);
+        assert_eq!(s, 400, "{label}: {v}");
+    }
+    let (s, v) = spawn("coordinator-2b");
+    assert_eq!(s, 200, "{v}");
+    // `<repo>-<n>` is how the app names a member's extra agents.
+    let (s, v) = spawn("api-2");
+    assert_eq!(s, 400, "{v}");
+    let (s, v) = spawn("api-2b");
+    assert_eq!(s, 200, "{v}");
 }

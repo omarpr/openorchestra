@@ -30,7 +30,7 @@ pub use review::{
 pub use run::{
     chain_advance, chain_hold, chain_release, item_branch, outputs_lines, AgentSwitch, Exchange, ParkedOn, Run,
     RunState, StageAttempt, StallCause, Step, HOLD_CHANGED, HOLD_COULD_NOT_RUN, HOLD_NOT_ATTACHED,
-    HOLD_NO_PROOF, HOLD_RISK_HIGH, MAX_ATTEMPTS, MAX_ITEMS, REVERIFY_LAP, STOPPED_REASON, ENDED_REASON,
+    HOLD_NO_PROOF, HOLD_RISK_HIGH, HOLD_WORKFLOWS, MAX_ATTEMPTS, MAX_ITEMS, REVERIFY_LAP, STOPPED_REASON, ENDED_REASON,
     LIMIT_SWITCH_MINUTES,
 };
 pub use skills::{
@@ -39,8 +39,9 @@ pub use skills::{
     ShownSkill, SkillChange, SkillDiff, SkillReview, SkillSource,
 };
 pub use store::{
-    keep_prompt, kept_prompt_path, lease_run, load_blueprint_snapshot, load_runs,
-    prepare_stage_dir, run_locked_elsewhere, runs_dir, save_blueprint_snapshot, save_run,
+    existing_runs_dir, keep_prompt, kept_prompt_path, lease_run, load_blueprint_snapshot, load_runs,
+    prepare_stage_dir, run_locked_elsewhere, run_saved, runs_dir, save_blueprint_snapshot, save_run,
+    write_stage_file,
     stage_dir, ResultProbe,
 };
 pub use workflow_file::{

@@ -75,7 +75,7 @@ pub fn env_phases_untouched(data_dir: &Path, repo: &str) -> Result<bool, HooksEr
 }
 
 /// Write `pair` as the project's start and stop scripts: both canonical
-/// files (whole or not at all, mode 755 on unix), then the hooks file's start
+/// files (whole or not at all, mode 700 on unix), then the hooks file's start
 /// and stop lists set to just those, keeping setup and teardown. Only ever
 /// writes under `data_dir`.
 pub fn write_ready_pair(data_dir: &Path, repo: &str, pair: &ReadyPair) -> Result<(), HooksError> {
@@ -93,17 +93,12 @@ pub fn write_ready_pair(data_dir: &Path, repo: &str, pair: &ReadyPair) -> Result
 }
 
 fn write_script(path: &Path, text: &str) -> Result<(), HooksError> {
+    // Private and runnable by this user only, made whole with that mode,
+    // then renamed in.
     if let Some(parent) = path.parent() {
-        fs::create_dir_all(parent)?;
+        os_compat::private_fs::create_private_dirs(parent)?;
     }
-    let tmp = path.with_extension("sh.tmp");
-    fs::write(&tmp, text)?;
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        fs::set_permissions(&tmp, fs::Permissions::from_mode(0o755))?;
-    }
-    fs::rename(&tmp, path)?;
+    os_compat::private_fs::replace_file_with_mode(path, text.as_bytes(), 0o700)?;
     Ok(())
 }
 
@@ -188,7 +183,7 @@ mod tests {
         {
             use std::os::unix::fs::PermissionsExt;
             for p in [&start, &stop] {
-                assert_eq!(fs::metadata(p).unwrap().permissions().mode() & 0o777, 0o755);
+                assert_eq!(fs::metadata(p).unwrap().permissions().mode() & 0o777, 0o700);
             }
         }
         let file = load_file(&toml_path).unwrap().unwrap();

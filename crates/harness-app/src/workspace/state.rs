@@ -279,7 +279,7 @@ impl HarnessWorkspace {
             .task_id
             .as_ref()
             .is_some_and(|tid| r.key == a2a_broker::coordinator_pane_key(tid));
-        if is_coordinator && let Err(e) = std::fs::create_dir_all(&r.path) {
+        if is_coordinator && let Err(e) = os_compat::private_fs::create_private_dirs(&r.path) {
             log::warn!("could not create coordinator dir {}: {e}", r.path.display());
         }
 
@@ -495,7 +495,7 @@ const MAX_INLINE_BRIEF: usize = 4096;
 /// one too long for the launch line, a pointer to its file at `path`. Claude
 /// Code, Codex and Pi have the brief in their task context as well.
 pub(crate) fn brief_turn(brief: &str, path: &Path) -> String {
-    if crate::tmux::shell_quote(brief).len() <= MAX_INLINE_BRIEF {
+    if crate::tmux::launch_quoted_len(brief) <= MAX_INLINE_BRIEF {
         return brief.to_string();
     }
     format!(
@@ -524,14 +524,24 @@ pub(crate) struct StageLink {
     /// `None` when it is no longer listed.
     pub(crate) repo_root: Option<PathBuf>,
     pub(crate) worktree: PathBuf,
+    /// The run's record of the worktree's own git config
+    /// ([`super::factory_link::config_state`]); `None` when it has none,
+    /// which takes none ([`super::factory_link::NO_CONFIG`]).
+    pub(crate) git_config: Option<String>,
 }
 
 impl StageLink {
-    /// Check the worktree's link, then exclude the factory's `.harness/`
-    /// files locally: the checked common git dir, or `Err` with the note
-    /// the stage fails with when the link is wrong (nothing then runs).
+    /// Check the worktree's link (and its own git config against the run's
+    /// record), then exclude the factory's `.harness/` files locally: the
+    /// checked common git dir. `Err` with the note the stage fails with
+    /// when either is wrong (nothing then runs).
     fn prepare(&self) -> Result<PathBuf, String> {
-        let link = super::factory_link::GitLink::expect(self.repo_root.as_deref(), &self.worktree)?;
+        let recorded = self
+            .git_config
+            .clone()
+            .unwrap_or_else(|| super::factory_link::NO_CONFIG.to_string());
+        let link = super::factory_link::GitLink::expect(self.repo_root.as_deref(), &self.worktree)?
+            .with_config(Some(recorded));
         link.check()?;
         if let Err(e) = GitWorktrees::new(SystemRunner).exclude_locally(&self.worktree, &[".harness/"]) {
             log::warn!("could not exclude .harness/ in {}: {e}", self.worktree.display());
@@ -860,11 +870,14 @@ impl AgentLaunchPrep {
             // Login + interactive: an override is a line the user typed, so it
             // has to resolve the way it would in their terminal — including
             // aliases and shell functions, which only exist once `.zshrc` runs.
+            let login = worktrees::LoginShell::current();
             let launch = match &context_path {
-                Some(path) => agent_runtime::shell_command_with_task_context(&cmd, path),
+                Some(path) => {
+                    agent_runtime::shell_command_with_task_context(&cmd, path, login.family())
+                }
                 None => cmd,
             };
-            let (shell, args) = worktrees::interactive_login_command(&launch);
+            let (shell, args) = login.interactive_command(&launch);
             let mut env = runtime_env;
             if let Some(path) = &context_path {
                 env.retain(|(k, _)| k != agent_runtime::HARNESS_TASK_CONTEXT);
@@ -1233,6 +1246,7 @@ mod launch_prep_tests {
             link: Some(StageLink {
                 repo_root: Some(f.repo.clone()),
                 worktree: f.wt.clone(),
+                git_config: None,
             }),
         };
         let exclude = f.repo.join(".git").join("info").join("exclude");
@@ -1260,6 +1274,39 @@ mod launch_prep_tests {
         assert_eq!(launched.link_refused, None);
         assert!(launched.command.is_some());
         assert!(std::fs::read_to_string(&exclude).unwrap().contains(".harness/"));
+    }
+
+    #[test]
+    fn a_stage_launches_only_on_the_recorded_worktree_config() {
+        use crate::workspace::factory_link::{CONFIG_CHANGED_NOTE, config_state, tests::Fixture};
+        let f = Fixture::new();
+        let stage = |git_config: Option<&str>| FirstTurn::Stage {
+            prompt: "Read and follow X.".into(),
+            flags: Vec::new(),
+            unattended: None,
+            link: Some(StageLink {
+                repo_root: Some(f.repo.clone()),
+                worktree: f.wt.clone(),
+                git_config: git_config.map(String::from),
+            }),
+        };
+        // As the run recorded it when it started.
+        let own = f.repo.join(".git").join("worktrees").join("wt");
+        let recorded = config_state(&own);
+        let launched = claude_in(&f.wt).resolve(Some(stage(Some(&recorded))));
+        assert!(launched.command.is_some());
+        assert_eq!(launched.link_refused, None);
+        // A run with no record launches while the worktree has no config of
+        // its own.
+        assert!(claude_in(&f.wt).resolve(Some(stage(None))).command.is_some());
+        // Once the worktree's own config changed, nothing launches, with
+        // the record or without one.
+        std::fs::write(own.join("config.worktree"), "[user]\n\tname = x\n").unwrap();
+        for record in [Some(recorded.as_str()), None] {
+            let refused = claude_in(&f.wt).resolve(Some(stage(record)));
+            assert!(refused.command.is_none());
+            assert_eq!(refused.link_refused.as_deref(), Some(CONFIG_CHANGED_NOTE));
+        }
     }
 
     #[test]
@@ -1518,7 +1565,7 @@ mod launch_prep_tests {
         // Each stays one argument on the pane's shell line.
         let mut command = permission_mode_command();
         command.args = pi.clone();
-        let line = crate::tmux::agent_command_line(&command);
+        let line = crate::tmux::agent_command_line(&command, worktrees::ShellFamily::Posix).script;
         assert!(line.contains(&crate::tmux::shell_quote(&pi[0])), "{line}");
     }
 
@@ -1548,7 +1595,7 @@ mod launch_prep_tests {
         }
     }
 
-    /// An installed Antigravity launched as `agy --mode accept-edits`.
+    /// An installed Antigravity launched as `agy --mode auto`.
     struct InstalledAgy;
 
     impl agent_runtime::AgentRuntime for InstalledAgy {
@@ -1631,7 +1678,7 @@ mod launch_prep_tests {
             .expect("installed");
         assert_eq!(
             command.args,
-            ["--mode", "accept-edits", "--effort", "high", "-i", "Read and follow X."]
+            ["--mode", "auto", "--effort", "high", "-i", "Read and follow X."]
         );
         assert_eq!(context_env(&command), None);
         // With one: still one `-i`, its text the launch line and a pointer.
@@ -1641,12 +1688,16 @@ mod launch_prep_tests {
             .expect("installed");
         let context = context_env(&command).expect("the env names the context file").to_string();
         assert!(context.ends_with("agent-context.md"), "{context}");
+        // In the task's app-only folder, not the coordinator's.
+        let context_path = Path::new(&context);
+        assert!(context_path.starts_with(worktrees::task_app_dir(tasks_root.path(), "t")), "{context}");
+        assert!(!context_path.starts_with(worktrees::task_coordinator_dir(tasks_root.path(), "t")), "{context}");
         assert_eq!(opens(&command.args), 1, "{:?}", command.args);
         assert_eq!(
             command.args,
             [
                 "--mode".to_string(),
-                "accept-edits".to_string(),
+                "auto".to_string(),
                 "--effort".to_string(),
                 "high".to_string(),
                 "-i".to_string(),
@@ -1712,7 +1763,7 @@ mod launch_prep_tests {
                 "Read and follow X."
             ]
         );
-        assert!(!command.args.iter().any(|a| a == "accept-edits"), "{:?}", command.args);
+        assert!(!command.args.iter().any(|a| a == "--mode"), "{:?}", command.args);
         // Nothing is written to any agent's config for it.
         assert_eq!(std::fs::read_dir(home.path()).unwrap().count(), 0);
         // Guarded asks: no `--settings`.
@@ -1721,7 +1772,7 @@ mod launch_prep_tests {
             .command
             .expect("installed");
         assert!(!guarded.args.iter().any(|a| a == "--settings"), "{:?}", guarded.args);
-        assert_eq!(guarded.args[..2], ["--mode", "accept-edits"]);
+        assert_eq!(guarded.args[..2], ["--mode", "auto"]);
     }
 
     #[test]

@@ -280,7 +280,7 @@ pub fn load(path: &Path) -> PanesState {
 /// [`Sidecar`].
 pub fn save(path: &Path, state: &mut PanesState) {
     if let Some(parent) = path.parent() {
-        let _ = std::fs::create_dir_all(parent);
+        let _ = os_compat::private_fs::create_private_dirs(parent);
     }
     state.merge_from(load(path));
     let (worktrees, files) = split_sidecars(state);

@@ -168,8 +168,8 @@ impl AgentRuntime for OpenCodeRuntime {
             let shims = dir.join("shims");
             let plugin = shims.join("opencode-remote");
             let status = shims.join("opencode-status");
-            fs::create_dir_all(&plugin)?;
-            fs::create_dir_all(&status)?;
+            os_compat::private_fs::create_private_dirs(&plugin)?;
+            os_compat::private_fs::create_private_dirs(&status)?;
             // The status plugin writes through the hooks' shared helper.
             crate::install_remote_tab_helper(dir)?;
             for (dir, name, content) in [

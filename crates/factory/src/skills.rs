@@ -21,9 +21,8 @@
 
 use serde::{Deserialize, Serialize};
 use std::fs;
-use std::io::{self, Write};
+use std::io;
 use std::path::{Path, PathBuf};
-use tempfile::NamedTempFile;
 
 /// The verification skill's first draft, written when a repo has none.
 pub const TEMPLATE: &str = include_str!("../assets/verify-skill-template.md");
@@ -237,7 +236,8 @@ pub fn prepare_skills(worktree: &Path, store: &Path, key: &str) -> io::Result<Pr
     let merge_risk = skills.join("merge-risk").join("SKILL.md");
     write_atomic(&merge_risk, MERGE_RISK)?;
     remove_dir_if_there(&proof)?;
-    fs::create_dir_all(&proof)?;
+    let rel = proof.strip_prefix(worktree).map_err(io::Error::other)?;
+    os_compat::private_fs::PrivateDir::open(worktree, rel)?;
     Ok(PreparedSkills {
         source,
         verify,
@@ -1034,21 +1034,25 @@ pub fn discard_skill(store: &Path, key: &str, deleted_dir: &Path) -> io::Result<
         .map(|n| deleted_dir.join(n))
         .find(|t| !t.exists())
         .expect("unbounded range");
-    fs::create_dir_all(deleted_dir)?;
+    os_compat::private_fs::create_private_dirs(deleted_dir)?;
     fs::rename(&dir, target)
 }
 
-/// Write `text` to `path` through a temp file beside it, then a rename.
+/// Write `text` to `path` through a fresh temp file beside it, then a
+/// rename, private. In a worktree's `.harness` every folder from the
+/// worktree down is opened without following a link
+/// ([`crate::store::write_stage_file`]); elsewhere (the skill store) missing
+/// folders are made 0700.
 fn write_atomic(path: &Path, text: &str) -> io::Result<()> {
-    let dir = path
-        .parent()
-        .ok_or_else(|| io::Error::other(format!("{} has no folder", path.display())))?;
-    fs::create_dir_all(dir)?;
-    let mut tmp = NamedTempFile::new_in(dir)?;
-    tmp.write_all(text.as_bytes())?;
-    tmp.flush()?;
-    tmp.persist(path).map_err(|e| e.error)?;
-    Ok(())
+    let in_harness = path
+        .ancestors()
+        .skip(1)
+        .any(|a| a.file_name().is_some_and(|n| n == ".harness"));
+    if in_harness {
+        crate::store::write_stage_file(path, text.as_bytes())
+    } else {
+        os_compat::private_fs::write_private(path, text.as_bytes())
+    }
 }
 
 /// Fail when `<worktree>/.harness` is a link or not a folder, or when one

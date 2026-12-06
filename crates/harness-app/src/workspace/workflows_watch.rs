@@ -140,7 +140,7 @@ pub(crate) struct WorkflowsWatch {
 impl WorkflowsWatch {
     /// Watch `factory_dir` (made when missing) and everything under it.
     pub(crate) fn start(factory_dir: &Path) -> notify::Result<Self> {
-        std::fs::create_dir_all(factory_dir).map_err(notify::Error::io)?;
+        os_compat::private_fs::create_private_dirs(factory_dir).map_err(notify::Error::io)?;
         // Events arrive under the canonical path (macOS reports
         // `/private/var/...` for `/var/...`), so both are stripped.
         let canonical = std::fs::canonicalize(factory_dir).unwrap_or_else(|_| factory_dir.to_path_buf());

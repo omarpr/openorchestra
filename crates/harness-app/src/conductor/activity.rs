@@ -105,14 +105,15 @@ pub fn from_tail(tool: Option<&agent_runtime::ToolCall>, tail: Option<&str>) -> 
 }
 
 /// The end of a transcript, starting at a line boundary. `None` when it
-/// can't be read.
+/// can't be read or isn't a regular file. Never more than [`TAIL_BYTES`],
+/// even from a file still growing.
 pub fn read_tail(path: &Path) -> Option<String> {
-    let mut file = std::fs::File::open(path).ok()?;
+    let mut file = os_compat::fs::open_regular(path).ok()?;
     let len = file.metadata().ok()?.len();
     let start = len.saturating_sub(TAIL_BYTES);
     file.seek(SeekFrom::Start(start)).ok()?;
     let mut buf = Vec::with_capacity((len - start) as usize);
-    file.read_to_end(&mut buf).ok()?;
+    file.take(TAIL_BYTES).read_to_end(&mut buf).ok()?;
     let text = String::from_utf8_lossy(&buf);
     // A mid-file start lands inside a line; drop that partial first line.
     Some(if start > 0 {
@@ -400,6 +401,52 @@ mod tests {
         assert_eq!(activity_from_tail(&bash).unwrap().doing, Doing::RunningCode);
         let result = line(serde_json::json!({ "type": "user", "message": { "content": [] } }));
         assert_eq!(activity_from_tail(&result).unwrap().doing, Doing::Thinking);
+    }
+
+    /// Runs `read` on its own thread; `None` if it hasn't returned within a
+    /// few seconds. Then opens `fifo` for writing from a detached thread, so
+    /// a reader still waiting on it gets end-of-file and the thread ends.
+    #[cfg(unix)]
+    fn within_seconds<T: Send + 'static>(
+        fifo: &Path,
+        read: impl FnOnce() -> T + Send + 'static,
+    ) -> Option<T> {
+        let (tx, rx) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            let _ = tx.send(read());
+        });
+        let got = rx.recv_timeout(std::time::Duration::from_secs(5)).ok();
+        let fifo = fifo.to_path_buf();
+        std::thread::spawn(move || {
+            let _ = std::fs::OpenOptions::new().write(true).open(fifo);
+        });
+        got
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn transcript_tail_reads_only_regular_files() {
+        assert_eq!(read_tail(Path::new("/dev/null")), None);
+        let dir = tempfile::tempdir().unwrap();
+        assert_eq!(read_tail(dir.path()), None);
+        let file = dir.path().join("t.jsonl");
+        std::fs::write(&file, "{}\n").unwrap();
+        assert_eq!(read_tail(&file).as_deref(), Some("{}\n"));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn transcript_tail_returns_promptly_for_a_pipe() {
+        let dir = tempfile::tempdir().unwrap();
+        let fifo = dir.path().join("t.jsonl");
+        assert!(std::process::Command::new("mkfifo")
+            .arg(&fifo)
+            .status()
+            .unwrap()
+            .success());
+        let path = fifo.clone();
+        let got = within_seconds(&fifo, move || read_tail(&path));
+        assert_eq!(got, Some(None), "the read must return at once, with nothing");
     }
 
     #[test]

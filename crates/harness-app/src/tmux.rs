@@ -6,7 +6,7 @@
 use std::path::Path;
 
 use agent_runtime::{AgentCommand, AgentKind};
-use worktrees::interactive_login_command;
+use worktrees::{LaunchLine, LoginShell, ShellFamily};
 
 /// The `harness_<slug>_` stem every session for a given key shares. The
 /// resource monitor keys off this to attribute a live session back to its
@@ -31,40 +31,50 @@ pub fn session_name(worktree_key: &str, tab_id: u64) -> String {
 }
 
 /// Single-quote a string for POSIX `sh`, escaping embedded single quotes.
+///
+/// For lines a POSIX shell runs (`sh <runner>`, adb's remote shell). An agent's
+/// launch line is run by the user's login shell, which may not be POSIX: it
+/// goes through [`agent_command_line`] instead.
 pub fn shell_quote(s: &str) -> String {
-    // Wrap in single quotes; a literal ' becomes '\'' (close, escaped ', reopen).
-    format!("'{}'", s.replace('\'', r"'\''"))
+    worktrees::posix_quote(s)
 }
 
-/// The script the pane's login shell runs: inline env, the quoted agent argv,
-/// then drop to a shell so quitting the agent leaves a usable shell in the same
-/// (still-persistent) session.
+/// Longest a text gets once quoted for any login shell's launch line, for
+/// the caps that decide whether a brief or a prompt rides on it whole.
+pub fn launch_quoted_len(s: &str) -> usize {
+    worktrees::posix_quote(s)
+        .len()
+        .max(worktrees::fish_quote(s).len())
+}
+
+/// The line the pane's login shell runs for `cmd` (inline env, then the
+/// agent's argv), quoted for that shell's `family`, plus the variables it
+/// reads (`HARNESS_ARG_<n>`, only for a shell whose quoting the app does
+/// not know). See [`worktrees::launch_line`].
 ///
 /// Env goes on as a command prefix (`K=v prog args`) rather than a preceding
 /// `export`, so these values win over anything the user's `.zshrc` sets for the
 /// agent process without leaking into the shell left behind afterwards.
-pub fn agent_command_line(cmd: &AgentCommand) -> String {
-    let mut parts: Vec<String> = Vec::new();
-    for (k, v) in &cmd.env {
-        parts.push(format!("{k}={}", shell_quote(v)));
-    }
-    parts.push(shell_quote(&cmd.program.to_string_lossy()));
-    for arg in &cmd.args {
-        parts.push(shell_quote(arg));
-    }
-    parts.join(" ")
+pub fn agent_command_line(cmd: &AgentCommand, family: ShellFamily) -> LaunchLine {
+    worktrees::launch_line(
+        family,
+        &cmd.program.to_string_lossy(),
+        &cmd.args,
+        &cmd.env,
+    )
 }
 
-/// [`agent_command_line`] plus the shell left behind when the agent exits. Used
-/// on the tmux path, where the session must outlive the agent to stay
-/// reattachable; the direct-spawn path respawns a shell in-process instead.
-pub fn agent_script(cmd: &AgentCommand) -> String {
-    // Run the agent, then drop to a login *interactive* shell so the session
-    // survives the agent exiting and stays reattachable. `-i` is explicit
-    // because it is what makes zsh read `.zshrc`: this shell does get a tty (so
-    // it would be interactive anyway), but leaving that implicit is what hid
-    // the missing-`.zshrc` bug everywhere else.
-    format!("{}; exec \"$SHELL\" -li", agent_command_line(cmd))
+/// [`agent_command_line`] plus the shell left behind when the agent exits
+/// (`exec "$SHELL" -li`). Used on the tmux path, where the session must
+/// outlive the agent to stay reattachable; the direct-spawn path respawns a
+/// shell in-process instead.
+pub fn agent_script(cmd: &AgentCommand, family: ShellFamily) -> LaunchLine {
+    worktrees::launch_script(
+        family,
+        &cmd.program.to_string_lossy(),
+        &cmd.args,
+        &cmd.env,
+    )
 }
 
 /// Args after `tmux` for the client the pane runs. tmux splits its argv on a
@@ -94,6 +104,10 @@ pub fn agent_script(cmd: &AgentCommand) -> String {
 /// is ignored on the `attach_only` path: the session already exists with the
 /// environment it was created with, and `set-environment` would only reach
 /// panes created later, not the shell already running.
+///
+/// The agent's line is quoted for the user's login shell (`$SHELL`); for a
+/// shell whose quoting the app does not know, its values ride in as
+/// `HARNESS_ARG_<n>` variables with the rest of `env`.
 pub fn client_args(
     session: &str,
     cwd: &Path,
@@ -101,23 +115,37 @@ pub fn client_args(
     attach_only: bool,
     env: &[(String, String)],
 ) -> Vec<String> {
+    client_args_in(&LoginShell::current(), session, cwd, command, attach_only, env)
+}
+
+/// [`client_args`] for the login shell `shell`.
+pub fn client_args_in(
+    shell: &LoginShell,
+    session: &str,
+    cwd: &Path,
+    command: Option<&AgentCommand>,
+    attach_only: bool,
+    env: &[(String, String)],
+) -> Vec<String> {
+    // Exact: a bare name would also pick a session it is a prefix of.
+    let target = pane_target(session);
     if attach_only {
         return vec![
             "set-option".into(),
             "-t".into(),
-            session.into(),
+            target.clone(),
             "status".into(),
             "off".into(),
             ";".into(),
             "set-option".into(),
             "-t".into(),
-            session.into(),
+            target.clone(),
             "mouse".into(),
             "on".into(),
             ";".into(),
             "attach-session".into(),
             "-t".into(),
-            session.into(),
+            target.clone(),
         ];
     }
     let mut args = vec![
@@ -129,19 +157,23 @@ pub fn client_args(
         "-c".into(),
         cwd.to_string_lossy().into_owned(),
     ];
+    let launch = command.map(|cmd| agent_script(cmd, shell.family()));
     // Sorted so the argv is stable across runs (and testable); tmux takes one
     // -e per variable. No shell quoting here — tmux receives argv directly.
-    let mut env: Vec<_> = env.iter().collect();
+    let mut env: Vec<_> = env
+        .iter()
+        .chain(launch.iter().flat_map(|l| l.env.iter()))
+        .collect();
     env.sort_by(|a, b| a.0.cmp(&b.0));
     for (k, v) in env {
         args.push("-e".into());
         args.push(format!("{k}={v}"));
     }
-    if let Some(cmd) = command {
+    if let Some(launch) = &launch {
         // The user's own shell, login + interactive, so the agent starts with
         // the environment their terminal would have given it (see
         // `worktrees::interactive_login_command`).
-        let (program, shell_args) = interactive_login_command(&agent_script(cmd));
+        let (program, shell_args) = shell.interactive_command(&launch.script);
         args.push(program);
         args.extend(shell_args);
     }
@@ -149,13 +181,13 @@ pub fn client_args(
         ";".into(),
         "set-option".into(),
         "-t".into(),
-        session.into(),
+        target.clone(),
         "status".into(),
         "off".into(),
         ";".into(),
         "set-option".into(),
         "-t".into(),
-        session.into(),
+        target.clone(),
         "mouse".into(),
         "on".into(),
     ]);
@@ -169,16 +201,22 @@ pub fn client_args(
             ";".into(),
             "set-option".into(),
             "-t".into(),
-            session.into(),
+            target.clone(),
             AGENT_OPTION.into(),
             cmd.label.clone(),
+            ";".into(),
+            "set-option".into(),
+            "-t".into(),
+            target.clone(),
+            "@oo_program".into(),
+            cmd.program.file_stem().unwrap_or_default().to_string_lossy().into_owned(),
         ]);
     }
     args.extend([
         ";".into(),
         "attach-session".into(),
         "-t".into(),
-        session.into(),
+        target.clone(),
     ]);
     args
 }
@@ -749,6 +787,8 @@ pub fn kill_session_exact(name: &str) -> Result<(), String> {
 pub fn run_bounded(args: &[&str], timeout: std::time::Duration) -> Option<std::process::Output> {
     let mut command = Command::new(program());
     utf8_client(&mut command);
+    #[cfg(test)]
+    test_server::route(&mut command, args);
     command.args(args);
     no_window(&mut command);
     let out = run_command_bounded(command, timeout);
@@ -849,36 +889,174 @@ fn with_typing_lock<T>(session: &str, f: impl FnOnce() -> T) -> T {
     f()
 }
 
+/// `name` as a pane target: the active pane of session `name` exactly. A
+/// bare name also matches any session it is a prefix of, so text for a
+/// session that is gone could land in another one.
+pub fn pane_target(name: &str) -> String {
+    format!("{}:", exact_target(name))
+}
+
+/// `send-keys` typing `text` literally into `session`'s pane. `--`: a line
+/// starting with `-` is text, not more flags (tmux and oo-session both stop
+/// parsing flags there).
+fn type_text_args(session: &str, text: &str) -> Vec<String> {
+    let target = pane_target(session);
+    ["send-keys", "-t", &target, "-l", "--", text].map(String::from).to_vec()
+}
+
+/// `send-keys` pressing one key, by its tmux name, in `session`'s pane.
+fn key_args(session: &str, key: &str) -> Vec<String> {
+    let target = pane_target(session);
+    ["send-keys", "-t", &target, key].map(String::from).to_vec()
+}
+
+/// `display-message` printing `format` for `session`'s pane.
+fn pane_format_args(session: &str, format: &str) -> Vec<String> {
+    let target = pane_target(session);
+    ["display-message", "-p", "-t", &target, format].map(String::from).to_vec()
+}
+
+/// Leave copy mode in `session`'s pane: one argv, no command string for tmux
+/// to parse again. tmux refuses it (harmlessly) when the pane is in no mode.
+fn cancel_copy_args(session: &str) -> Vec<String> {
+    let target = pane_target(session);
+    ["send-keys", "-X", "-t", &target, "cancel"].map(String::from).to_vec()
+}
+
+/// [`run_bounded`] for an owned argv.
+fn run_argv(args: &[String], timeout: std::time::Duration) -> Option<std::process::Output> {
+    let args: Vec<&str> = args.iter().map(String::as_str).collect();
+    run_bounded(&args, timeout)
+}
+
+/// Type `command`, pause, then press Enter, in `session`. The caller holds
+/// its typing lock. Enter is skipped if the text did not go through, so a
+/// half-delivered line is never submitted (and Enter alone never submits
+/// what the user was typing). `still_ok` is asked again before Enter.
+fn type_line(session: &str, command: &str, still_ok: impl Fn() -> bool) -> bool {
+    let typed = run_argv(&type_text_args(session, command), SEND_KEYS_TIMEOUT)
+        .is_some_and(|o| o.status.success());
+    if !typed {
+        log::warn!("send-keys to {session} failed or timed out; not pressing Enter");
+        return false;
+    }
+    std::thread::sleep(ENTER_AFTER_TEXT);
+    if !still_ok() {
+        log::warn!("{session} changed while a line was typed; not pressing Enter");
+        return false;
+    }
+    run_argv(&key_args(session, "Enter"), SEND_KEYS_TIMEOUT).is_some_and(|o| o.status.success())
+}
+
 /// Send a command line to a live session and press Enter. Best-effort and
 /// bounded; callers on the UI thread should still run it off-thread. Enter is
-/// skipped if the text did not go through, so a half-delivered line is never
-/// submitted (and Enter alone never submits what the user was typing). Lines
-/// to one session never interleave ([`with_typing_lock`]).
+/// skipped if the text did not go through. Lines to one session never
+/// interleave ([`with_typing_lock`]).
 pub fn send_keys(session: &str, command: &str) -> bool {
-    with_typing_lock(session, || {
-        // `--`: a line starting with `-` is text, not more flags (tmux and
-        // oo-session both stop parsing flags there).
-        let typed = run_bounded(
-            &["send-keys", "-t", session, "-l", "--", command],
-            SEND_KEYS_TIMEOUT,
-        )
-        .is_some_and(|o| o.status.success());
-        if !typed {
-            log::warn!("send-keys to {session} failed or timed out; not pressing Enter");
-            return false;
-        }
-        std::thread::sleep(ENTER_AFTER_TEXT);
-        run_bounded(&["send-keys", "-t", session, "Enter"], SEND_KEYS_TIMEOUT)
-            .is_some_and(|o| o.status.success())
-    })
+    with_typing_lock(session, || type_line(session, command, || true))
 }
 
 /// Press one key, by its tmux name (`Escape`, `Enter`), in a live session.
 /// Nothing is typed and Enter is not pressed. Best-effort and bounded;
 /// callers on the UI thread should still run it off-thread.
 pub fn send_key(session: &str, key: &str) -> bool {
-    run_bounded(&["send-keys", "-t", session, key], SEND_KEYS_TIMEOUT)
-        .is_some_and(|o| o.status.success())
+    run_argv(&key_args(session, key), SEND_KEYS_TIMEOUT).is_some_and(|o| o.status.success())
+}
+
+/// The program in the foreground of `session`'s pane (`zsh` once an agent
+/// has exited). `None` when tmux did not answer or the session is gone.
+pub fn foreground_command(session: &str) -> Option<String> {
+    run_argv(
+        &pane_format_args(session, "#{pane_current_command}"),
+        std::time::Duration::from_secs(1),
+    )
+    .filter(|o| o.status.success())
+    .map(|o| String::from_utf8_lossy(&o.stdout).trim().to_string())
+}
+
+/// A pane's foreground command is a program, not a shell (the agent's CLI
+/// once it is up; a shell when it has not started or has exited).
+pub fn foreground_is_agent(command: &str) -> bool {
+    let command = command.trim();
+    !command.is_empty() && !is_shell(command)
+}
+
+/// Whether the program `current` in the foreground of a pane whose session
+/// was started for the agent program `expected` (its `@oo_program`; empty:
+/// not an agent's session) is that agent, on `os`. A shell never is.
+/// `launch_running` says whether the pane's launch script is still running,
+/// for a CLI whose process has another name (an interpreted one, a wrapper).
+fn agent_leads_pane(
+    os: crate::platform::Os,
+    current: &str,
+    expected: &str,
+    launch_running: impl FnOnce() -> bool,
+) -> bool {
+    use crate::platform::Os;
+    let shell = is_shell(current)
+        || crate::platform::Profile::of(os).extra_shells.iter().any(|s| s.eq_ignore_ascii_case(current));
+    if current.is_empty() || shell || expected.is_empty() {
+        return false;
+    }
+    if current == expected {
+        return true;
+    }
+    match os {
+        Os::Mac | Os::Linux => launch_running(),
+        // oo-session can't show a process's arguments, and its foreground is
+        // the first program under the session's shells (`node` for an
+        // npm-installed CLI). The session was started for this agent, and a
+        // shell is never taken for it.
+        Os::Windows => true,
+    }
+}
+
+/// What [`send_keys_to_agent`] came to.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum AgentTyping {
+    Sent,
+    /// A shell (or nothing) is in the pane's foreground: nothing typed.
+    NotAgent,
+    /// tmux did not say what runs there (or the session is gone): nothing
+    /// typed.
+    Unknown,
+    /// The agent is in the foreground but the keys were not taken.
+    Failed,
+}
+
+/// [`send_keys`], but only while a program other than a shell leads the
+/// pane: checked under the session's typing lock right before the text
+/// goes in, and again before Enter. A line meant for an agent CLI is never
+/// run by the shell left behind when it exits.
+pub fn send_keys_to_agent(session: &str, line: &str) -> AgentTyping {
+    let agent_up = || {
+        let out = run_argv(&pane_format_args(session,
+            "#{pane_current_command}\t#{@oo_program}\t#{@oo_agent}\t#{pane_pid}\t#{pane_start_command}"),
+            std::time::Duration::from_secs(1))?;
+        if !out.status.success() { return None; }
+        let line = String::from_utf8_lossy(&out.stdout);
+        let mut fields = line.trim_end_matches(['\n', '\r']).splitn(5, '\t');
+        let current = fields.next()?.trim();
+        let current = current.strip_suffix(".exe").unwrap_or(current);
+        let program = fields.next()?;
+        let tag = fields.next()?;
+        let pid = fields.next()?.parse::<u32>().ok();
+        let start = fields.next()?;
+        let expected = if program.is_empty() {
+            agent_from_start_command(start).map(|(_, prog)| prog).unwrap_or(tag)
+        } else {
+            program
+        };
+        Some(agent_leads_pane(crate::platform::OS, current, expected, || {
+            pid.is_some_and(|pid| process_args(&[pid]).get(&pid).is_some_and(|args| runs_launch_script(args)))
+        }))
+    };
+    with_typing_lock(session, || match agent_up() {
+        None => AgentTyping::Unknown,
+        Some(false) => AgentTyping::NotAgent,
+        Some(true) if type_line(session, line, || agent_up() == Some(true)) => AgentTyping::Sent,
+        Some(true) => AgentTyping::Failed,
+    })
 }
 
 /// [`send_keys`] to a session a new tab is still creating: wait (up to 4s,
@@ -934,8 +1112,8 @@ pub fn send_keys_async(session: &str, command: &str) {
 /// Whether the session's active pane is in a tmux mode (copy mode, entered by
 /// scrolling up or drag-selecting). `false` on any error.
 pub fn pane_in_mode(session: &str) -> bool {
-    run_bounded(
-        &["display-message", "-p", "-t", session, "#{pane_in_mode}"],
+    run_argv(
+        &pane_format_args(session, "#{pane_in_mode}"),
         std::time::Duration::from_millis(500),
     )
     .is_some_and(|o| o.status.success() && String::from_utf8_lossy(&o.stdout).trim() == "1")
@@ -943,17 +1121,228 @@ pub fn pane_in_mode(session: &str) -> bool {
 
 /// Leave copy mode if the pane is in it; a no-op otherwise.
 pub fn cancel_copy_mode(session: &str) {
-    let inner = format!("send-keys -X -t {session} cancel");
-    let _ = run_bounded(
-        &["if-shell", "-F", "-t", session, "#{pane_in_mode}", &inner],
-        std::time::Duration::from_millis(500),
-    );
+    let _ = run_argv(&cancel_copy_args(session), std::time::Duration::from_millis(500));
+}
+
+#[cfg(test)]
+pub(crate) mod test_server {
+    use std::cell::RefCell;
+    use std::path::PathBuf;
+    use std::process::Command;
+
+    thread_local! {
+        static ROUTE: RefCell<Option<(PathBuf, Vec<Vec<String>>)>> = const { RefCell::new(None) };
+    }
+
+    /// Prepend this thread's private socket, if any, and record `args`.
+    pub(super) fn route(command: &mut Command, args: &[&str]) {
+        ROUTE.with(|r| {
+            if let Some((socket, log)) = r.borrow_mut().as_mut() {
+                command.arg("-S").arg(&*socket);
+                log.push(args.iter().map(|a| a.to_string()).collect());
+            }
+        });
+    }
+
+    /// A private tmux server for this thread; killed on drop.
+    #[cfg(unix)]
+    pub(crate) struct PrivateServer {
+        dir: tempfile::TempDir,
+        socket: PathBuf,
+    }
+
+    #[cfg(unix)]
+    impl PrivateServer {
+        pub(crate) fn start() -> Self {
+            let dir = tempfile::Builder::new()
+                .prefix("oo-t4-")
+                .tempdir_in("/tmp")
+                .unwrap();
+            let socket = dir.path().join("s");
+            ROUTE.with(|r| *r.borrow_mut() = Some((socket.clone(), Vec::new())));
+            PrivateServer { dir, socket }
+        }
+
+        /// Start detached session `name` running `program` (no login shell).
+        pub(crate) fn session(&self, name: &str, program: &str) {
+            let ok = Command::new("tmux")
+                .args(["-f", "/dev/null", "-S"])
+                .arg(&self.socket)
+                .args(["new-session", "-d", "-x", "80", "-y", "24", "-s", name, program])
+                .env("HOME", self.dir.path())
+                .env_remove("TMUX")
+                .status()
+                .is_ok_and(|s| s.success());
+            assert!(ok, "could not start {name} on the private server");
+        }
+
+        /// What session `name`'s pane shows.
+        pub(crate) fn screen(&self, name: &str) -> String {
+            let out = Command::new("tmux")
+                .arg("-S")
+                .arg(&self.socket)
+                .args(["capture-pane", "-p", "-t", &format!("={name}:")])
+                .output()
+                .unwrap();
+            String::from_utf8_lossy(&out.stdout).into_owned()
+        }
+
+        /// Every tmux command this thread ran through the app's wrappers.
+        pub(crate) fn commands(&self) -> Vec<Vec<String>> {
+            ROUTE.with(|r| r.borrow().as_ref().map(|(_, l)| l.clone()).unwrap_or_default())
+        }
+
+        pub(crate) fn clear_commands(&self) {
+            ROUTE.with(|r| {
+                if let Some((_, l)) = r.borrow_mut().as_mut() {
+                    l.clear();
+                }
+            });
+        }
+    }
+
+    #[cfg(unix)]
+    impl Drop for PrivateServer {
+        fn drop(&mut self) {
+            ROUTE.with(|r| *r.borrow_mut() = None);
+            let _ = Command::new("tmux")
+                .arg("-S")
+                .arg(&self.socket)
+                .arg("kill-server")
+                .stderr(std::process::Stdio::null())
+                .status();
+        }
+    }
 }
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn an_agent_session_s_cli_leads_its_pane_on_every_os_and_a_shell_never_does() {
+        use crate::platform::Os;
+        for os in [Os::Mac, Os::Linux, Os::Windows] {
+            // The CLI itself, under its own name.
+            assert!(super::agent_leads_pane(os, "codex", "codex", || false), "{os:?}");
+            // A shell, an empty foreground or a session no agent was started
+            // for: never, launch script or not.
+            for shell in ["bash", "zsh", "-zsh", "sh", "fish"] {
+                assert!(!super::agent_leads_pane(os, shell, "codex", || true), "{os:?} {shell}");
+            }
+            assert!(!super::agent_leads_pane(os, "", "codex", || true), "{os:?}");
+            assert!(!super::agent_leads_pane(os, "node", "", || true), "{os:?}");
+        }
+        // An npm-installed CLI shows as `node`: on macOS and Linux its launch
+        // script must still be running (read from the process's arguments).
+        for os in [Os::Mac, Os::Linux] {
+            assert!(super::agent_leads_pane(os, "node", "codex", || true), "{os:?}");
+            assert!(!super::agent_leads_pane(os, "node", "codex", || false), "{os:?}");
+        }
+        // Windows' sessions can't show a process's arguments: there a
+        // program other than a shell in an agent's session is its CLI.
+        assert!(super::agent_leads_pane(Os::Windows, "node", "codex", || false));
+        assert!(super::agent_leads_pane(Os::Windows, "claude", "claude", || false));
+        for shell in ["cmd", "powershell", "PowerShell", "pwsh", "bash"] {
+            assert!(!super::agent_leads_pane(Os::Windows, shell, "codex", || true), "{shell}");
+        }
+    }
+
     use super::*;
     use std::path::PathBuf;
+
+    /// Every `-t` value in `argv` names session `name` exactly (`=name`,
+    /// optionally followed by `:`).
+    #[cfg(unix)]
+    fn targets_exactly(argv: &[String], name: &str) -> bool {
+        let exact = [format!("={name}"), format!("={name}:")];
+        argv.windows(2)
+            .filter(|w| w[0] == "-t")
+            .all(|w| exact.contains(&w[1]))
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn every_pane_command_targets_its_session_exactly() {
+        if !has_tmux() {
+            eprintln!("tmux is not installed; skipping");
+            return;
+        }
+        let server = test_server::PrivateServer::start();
+        server.session("harness_k_12", "cat");
+        let name = "harness_k_12";
+        send_keys(name, "hello");
+        send_key(name, "Escape");
+        pane_in_mode(name);
+        cancel_copy_mode(name);
+        let _ = foreground_command(name);
+        let commands = server.commands();
+        assert!(commands.len() >= 6, "{commands:?}");
+        for argv in &commands {
+            assert!(argv.iter().any(|a| a == "-t"), "no target: {argv:?}");
+            assert!(targets_exactly(argv, name), "inexact target: {argv:?}");
+            // No tmux command is re-parsed from a string.
+            assert!(!argv.iter().any(|a| a == "if-shell"), "{argv:?}");
+        }
+        // The client's own commands too.
+        let c = cmd();
+        for a in [
+            client_args(name, Path::new("/repo"), Some(&c), false, &[]),
+            client_args(name, Path::new("/repo"), None, false, &[]),
+            client_args(name, Path::new("/repo"), None, true, &[]),
+        ] {
+            assert!(targets_exactly(&a, name), "inexact target: {a:?}");
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn typing_never_reaches_a_session_whose_name_only_starts_the_same() {
+        if !has_tmux() {
+            eprintln!("tmux is not installed; skipping");
+            return;
+        }
+        let server = test_server::PrivateServer::start();
+        // `harness_k_1` is gone; `harness_k_12` shares its prefix.
+        server.session("harness_k_12", "cat");
+        std::thread::sleep(std::time::Duration::from_millis(300));
+        assert!(!send_keys("harness_k_1", "meant-for-one"));
+        assert!(!send_key("harness_k_1", "Enter"));
+        cancel_copy_mode("harness_k_1");
+        assert!(!pane_in_mode("harness_k_1"));
+        std::thread::sleep(std::time::Duration::from_millis(300));
+        let screen = server.screen("harness_k_12");
+        assert!(!screen.contains("meant-for-one"), "{screen}");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn nothing_is_typed_when_a_shell_is_in_the_foreground() {
+        if !has_tmux() {
+            eprintln!("tmux is not installed; skipping");
+            return;
+        }
+        let server = test_server::PrivateServer::start();
+        server.session("harness_k_3", "/bin/sh");
+        server.session("harness_k_4", "cat");
+        std::thread::sleep(std::time::Duration::from_millis(500));
+        assert_eq!(send_keys_to_agent("harness_k_3", "sample text"), AgentTyping::NotAgent);
+        assert_eq!(send_keys_to_agent("harness_k_4", "sample text"), AgentTyping::NotAgent);
+        assert!(run_argv(&["set-option".into(), "-t".into(), "=harness_k_4:".into(),
+            "@oo_program".into(), "cat".into()], LIST_TIMEOUT).unwrap().status.success());
+        assert_eq!(send_keys_to_agent("harness_k_4", "to-the-agent"), AgentTyping::Sent);
+        // A session that isn't there: nothing typed (tmux answers an empty
+        // foreground for it).
+        assert_ne!(send_keys_to_agent("harness_k_9", "x"), AgentTyping::Sent);
+        std::thread::sleep(std::time::Duration::from_millis(500));
+        let shell = server.screen("harness_k_3");
+        assert!(!shell.contains("typed"), "{shell}");
+        assert!(server.screen("harness_k_4").contains("to-the-agent"));
+        // The foreground was read before any text went in.
+        server.clear_commands();
+        send_keys_to_agent("harness_k_3", "again");
+        let commands = server.commands();
+        assert_eq!(commands.len(), 1, "{commands:?}");
+        assert!(commands[0].iter().any(|a| a.contains("#{pane_current_command}")));
+    }
 
     #[test]
     fn only_a_missing_server_reads_as_no_sessions() {
@@ -1110,7 +1499,7 @@ mod tests {
                 continue;
             }
             let out = std::process::Command::new(shell)
-                .args(["-c", &agent_command_line(&cmd)])
+                .args(["-c", &agent_command_line(&cmd, ShellFamily::Posix).script])
                 .output()
                 .unwrap();
             assert!(out.status.success(), "{shell}");
@@ -1150,6 +1539,172 @@ mod tests {
         }
     }
 
+    /// `name` on PATH.
+    #[cfg(unix)]
+    fn on_path(name: &str) -> Option<PathBuf> {
+        std::env::split_paths(&std::env::var_os("PATH").unwrap_or_default())
+            .map(|d| d.join(name))
+            .find(|p| p.is_file())
+    }
+
+    /// A stand-in agent in `dir` that writes each argument, then the
+    /// `HARNESS_V1`/`HARNESS_V2` values, NUL-terminated, to `dir/out`; and a
+    /// stand-in `$SHELL` for the line's closing `exec`.
+    #[cfg(unix)]
+    fn stand_in_agent(dir: &Path) -> AgentCommand {
+        use std::os::unix::fs::PermissionsExt;
+        let bin = dir.join("agent's bin");
+        std::fs::create_dir_all(&bin).unwrap();
+        let program = bin.join("agent");
+        let out = dir.join("out");
+        std::fs::write(
+            &program,
+            format!(
+                "#!/bin/sh\n{{ for a in \"$@\"; do printf '%s\\0' \"$a\"; done; \
+                 printf 'env:%s\\0' \"$HARNESS_V1\" \"$HARNESS_V2\"; }} > {}\n",
+                shell_quote(&out.to_string_lossy())
+            ),
+        )
+        .unwrap();
+        std::fs::set_permissions(&program, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let after = dir.join("after");
+        std::fs::write(&after, "#!/bin/sh\nexit 0\n").unwrap();
+        std::fs::set_permissions(&after, std::fs::Permissions::from_mode(0o755)).unwrap();
+        // The positions untrusted text takes on a real launch: task context
+        // as a system prompt, the first turn after `--`, env values.
+        let text = "it's \\ \\' \"q\" $HOME `x` ; a && b\nnext line é";
+        AgentCommand {
+            program,
+            args: vec![
+                "--system-prompt".into(),
+                format!("context: {text}"),
+                "--".into(),
+                format!("brief: {text}"),
+            ],
+            env: vec![
+                ("HARNESS_V1".into(), format!("v1 {text}")),
+                ("HARNESS_V2".into(), String::new()),
+            ],
+            label: "agent".into(),
+        }
+    }
+
+    #[cfg(unix)]
+    fn read_back(dir: &Path) -> Vec<String> {
+        let raw = std::fs::read(dir.join("out")).unwrap();
+        let mut words: Vec<String> = raw
+            .split(|b| *b == 0)
+            .map(|w| String::from_utf8(w.to_vec()).unwrap())
+            .collect();
+        assert_eq!(words.pop().as_deref(), Some(""));
+        words
+    }
+
+    #[cfg(unix)]
+    fn expected_words(cmd: &AgentCommand) -> Vec<String> {
+        cmd.args
+            .iter()
+            .cloned()
+            .chain(cmd.env.iter().map(|(_, v)| format!("env:{v}")))
+            .collect()
+    }
+
+    /// The agent's launch line, as the pane's login shell runs it, hands
+    /// the agent every argument and env value intact under sh, bash, zsh,
+    /// fish (when on PATH) and a shell the app does not know.
+    #[cfg(unix)]
+    #[test]
+    fn quoted_text_stays_one_argument_under_every_login_shell() {
+        let scratch = tempfile::tempdir().unwrap();
+        // A shell named nothing the app knows: its line carries no text.
+        let unknown = scratch.path().join("oo-unknown-shell");
+        std::os::unix::fs::symlink("/bin/sh", &unknown).unwrap();
+        let mut shells: Vec<PathBuf> = vec!["/bin/sh".into(), unknown.clone()];
+        shells.extend(["bash", "zsh", "fish"].iter().filter_map(|n| on_path(n)));
+        for shell in shells {
+            let dir = tempfile::tempdir().unwrap();
+            let cmd = stand_in_agent(dir.path());
+            let login = LoginShell::new(shell.to_string_lossy());
+            let launch = agent_script(&cmd, login.family());
+            if shell == unknown {
+                assert_eq!(login.family(), ShellFamily::Unknown);
+                assert!(!launch.script.contains("it's"), "{}", launch.script);
+            }
+            let home = dir.path().join("home");
+            std::fs::create_dir_all(&home).unwrap();
+            let out = std::process::Command::new(&shell)
+                .args(["-c", &launch.script])
+                .envs(launch.env.iter().map(|(k, v)| (k, v)))
+                .env("HOME", &home)
+                .env("XDG_CONFIG_HOME", &home)
+                .env("ZDOTDIR", &home)
+                .env("SHELL", dir.path().join("after"))
+                .env_remove("BASH_ENV")
+                .env_remove("ENV")
+                .stdin(std::process::Stdio::null())
+                .output()
+                .unwrap();
+            assert!(
+                out.status.success(),
+                "{}: {}",
+                shell.display(),
+                String::from_utf8_lossy(&out.stderr)
+            );
+            assert_eq!(read_back(dir.path()), expected_words(&cmd), "{}", shell.display());
+        }
+    }
+
+    /// For a shell the app does not know, the values reach the agent
+    /// through tmux (`new-session -e`), multi-line ones included, and the
+    /// session's start command carries none of them. Private tmux socket.
+    #[cfg(unix)]
+    #[test]
+    fn launch_values_ride_tmux_env_for_an_unknown_login_shell() {
+        if on_path("tmux").is_none() {
+            eprintln!("tmux not on PATH; skipped");
+            return;
+        }
+        let dir = tempfile::tempdir().unwrap();
+        let unknown = dir.path().join("oo-unknown-shell");
+        std::os::unix::fs::symlink("/bin/sh", &unknown).unwrap();
+        let cmd = stand_in_agent(dir.path());
+        let login = LoginShell::new(unknown.to_string_lossy());
+        let args = client_args_in(&login, "oo_test_unknown", dir.path(), Some(&cmd), false, &[]);
+        let first_sep = args.iter().position(|a| a == ";").unwrap();
+        let start = args[first_sep - 1].clone();
+        for text in cmd.args.iter().chain(cmd.env.iter().map(|(_, v)| v)) {
+            assert!(text.len() < 3 || !start.contains(text.as_str()), "{start}");
+        }
+        assert!(!start.contains("it's"), "{start}");
+        assert!(args.iter().any(|a| a.starts_with("HARNESS_ARG_0=")), "{args:?}");
+        let socket = dir.path().join("tmux.sock");
+        let home = dir.path().join("home");
+        std::fs::create_dir_all(&home).unwrap();
+        let status = std::process::Command::new("tmux")
+            .args(["-f", "/dev/null", "-S"])
+            .arg(&socket)
+            .args(&args[..first_sep])
+            .env("HOME", &home)
+            .env("XDG_CONFIG_HOME", &home)
+            .env("SHELL", dir.path().join("after"))
+            .env_remove("TMUX")
+            .status()
+            .unwrap();
+        assert!(status.success());
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+        while !dir.path().join("out").exists() && std::time::Instant::now() < deadline {
+            std::thread::sleep(std::time::Duration::from_millis(50));
+        }
+        std::thread::sleep(std::time::Duration::from_millis(200));
+        let _ = std::process::Command::new("tmux")
+            .arg("-S")
+            .arg(&socket)
+            .arg("kill-server")
+            .stderr(std::process::Stdio::null())
+            .status();
+        assert_eq!(read_back(dir.path()), expected_words(&cmd));
+    }
+
     #[test]
     fn shell_quote_escapes_single_quotes_and_spaces() {
         assert_eq!(shell_quote("plain"), "'plain'");
@@ -1173,9 +1728,9 @@ mod tests {
             ],
             env: Vec::new(),
             label: "sh".into(),
-        });
+        }, ShellFamily::Posix);
         let out = std::process::Command::new("/bin/sh")
-            .args(["-c", &line])
+            .args(["-c", &line.script])
             .output()
             .unwrap();
         assert_eq!(String::from_utf8_lossy(&out.stdout), brief);
@@ -1183,7 +1738,7 @@ mod tests {
 
     #[test]
     fn agent_script_inlines_env_quotes_argv_and_execs_shell() {
-        let s = agent_script(&cmd());
+        let s = agent_script(&cmd(), ShellFamily::Posix).script;
         assert!(s.contains("HARNESS_AGENT_SCHEMA='/tmp/a b/schema'"), "{s}");
         assert!(s.contains("'/usr/bin/pi' '--mode' 'tui'"), "{s}");
         // `-li`, not `-l`: the replacement shell is only guaranteed to read
@@ -1200,7 +1755,9 @@ mod tests {
         let c = cmd();
         let a = client_args("harness_k_7", Path::new("/repo"), Some(&c), false, &[]);
         let first_sep = a.iter().position(|x| x == ";").expect("command separator");
-        let (program, args) = worktrees::interactive_login_command(&agent_script(&c));
+        let shell = LoginShell::current();
+        let (program, args) =
+            shell.interactive_command(&agent_script(&c, shell.family()).script);
         assert_eq!(
             a[first_sep - 3],
             program,
@@ -1219,6 +1776,8 @@ mod tests {
     // the sub-slice `set-option -t NAME status off` must appear, and the session
     // must never be told `status on` (a change that would outlive the pane).
     fn hides_status_bar(a: &[String], session: &str) -> bool {
+        let session = pane_target(session);
+        let session = session.as_str();
         a.windows(5)
             .any(|w| w == ["set-option", "-t", session, "status", "off"])
             && !a
@@ -1229,6 +1788,8 @@ mod tests {
     // Scroll works in a tmux pane only when the session requests mouse
     // reporting; the client sets it per-session, scoped like `status off`.
     fn enables_mouse(a: &[String], session: &str) -> bool {
+        let session = pane_target(session);
+        let session = session.as_str();
         a.windows(5)
             .any(|w| w == ["set-option", "-t", session, "mouse", "on"])
     }
@@ -1250,7 +1811,7 @@ mod tests {
         assert!(a[first_sep - 1].contains("/usr/bin/pi"));
         // Ends by attaching as the pane's foreground client.
         assert_eq!(a[a.len() - 3], "attach-session");
-        assert_eq!(a[a.len() - 1], "harness_k_7");
+        assert_eq!(a[a.len() - 1], "=harness_k_7:");
         assert!(
             hides_status_bar(&a, "harness_k_7"),
             "status bar not hidden: {a:?}"
@@ -1314,19 +1875,19 @@ mod tests {
             vec![
                 "set-option",
                 "-t",
-                "harness_k_7",
+                "=harness_k_7:",
                 "status",
                 "off",
                 ";",
                 "set-option",
                 "-t",
-                "harness_k_7",
+                "=harness_k_7:",
                 "mouse",
                 "on",
                 ";",
                 "attach-session",
                 "-t",
-                "harness_k_7",
+                "=harness_k_7:",
             ]
         );
         // No new-session on restore: it would attach early and trap the pane.

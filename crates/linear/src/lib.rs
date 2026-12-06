@@ -8,9 +8,6 @@ use serde_json::{json, Map, Value};
 /// Linear's official MCP server (Streamable HTTP).
 pub const SERVER: &str = "https://mcp.linear.app/mcp";
 
-/// The most characters of an agent's question a comment carries.
-const MAX_QUESTION_CHARS: usize = 2_000;
-
 /// Whether the app may send a request with this URL scheme and host:
 /// `https` to `linear.app` or a subdomain of it, and nothing else.
 pub fn host_allowed(scheme: &str, host: &str) -> bool {
@@ -341,8 +338,9 @@ pub enum Event {
     /// The app marked the PR ready for review.
     PrReady(String),
     /// The run's attempt `attempt` (its index among all of the run's
-    /// attempts, whatever the stage) asked the owner a question.
-    Question { attempt: usize, text: String },
+    /// attempts, whatever the stage) asked the owner a question. Its text
+    /// stays in the app: a ticket or issue may be read by anyone.
+    Question { attempt: usize },
     /// The run's attempt `attempt`, of `stage`, waits for the owner's
     /// approval.
     Approval { attempt: usize, stage: String },
@@ -364,10 +362,7 @@ impl Event {
         match self {
             Event::PrOpened(url) => format!("openOrchestra opened a draft PR: {url}"),
             Event::PrReady(url) => format!("Ready for review: {url}"),
-            Event::Question { text, .. } => {
-                let text: String = text.chars().take(MAX_QUESTION_CHARS).collect();
-                format!("openOrchestra is waiting on a question: {text}")
-            }
+            Event::Question { .. } => "openOrchestra is waiting on a question.".to_string(),
             Event::Approval { stage, .. } => {
                 format!("openOrchestra is waiting for approval of the {stage} stage.")
             }
@@ -635,14 +630,22 @@ mod tests {
         let ready = Event::PrReady(url.clone());
         assert_eq!(ready.key(), format!("pr-ready:{url}"));
         assert_eq!(ready.comment(), format!("Ready for review: {url}"));
-        let question = Event::Question { attempt: 3, text: "Which DB?".into() };
+        let question = Event::Question { attempt: 3 };
         assert_eq!(question.key(), "question:3");
-        assert_eq!(question.comment(), "openOrchestra is waiting on a question: Which DB?");
-        let long = Event::Question { attempt: 4, text: "é".repeat(2_500) };
-        let prefix = "openOrchestra is waiting on a question: ";
-        assert_eq!(long.comment().strip_prefix(prefix).unwrap().chars().count(), 2_000);
+        assert_eq!(question.comment(), "openOrchestra is waiting on a question.");
         let approval = Event::Approval { attempt: 5, stage: "spec".into() };
         assert_eq!(approval.key(), "approval:5");
         assert_eq!(approval.comment(), "openOrchestra is waiting for approval of the spec stage.");
+    }
+
+    #[test]
+    fn the_question_comment_carries_no_stage_text() {
+        // The event holds no text to post: only the attempt it was asked on.
+        for attempt in [0, 1, 7] {
+            assert_eq!(
+                Event::Question { attempt }.comment(),
+                "openOrchestra is waiting on a question."
+            );
+        }
     }
 }

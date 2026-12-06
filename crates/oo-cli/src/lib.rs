@@ -5,7 +5,9 @@
 //! `oo` talks to the hub the app runs (`oo-hub`) over plain HTTP on
 //! loopback. It finds it through two variables the app sets for each task
 //! agent: `HARNESS_OO_DIR` (the hub's folder, holding `hub.json` with
-//! `{url, pid, nonce}`) and `HARNESS_OO_TOKEN` (this agent's identity).
+//! `{url, pid, nonce}`) and `HARNESS_OO_TOKEN` (this agent's identity; under
+//! a login shell the app can't quote for, `HARNESS_OO_TOKEN_FILE` names a
+//! file holding it).
 //!
 //! Before the token leaves the process, `oo` checks it reached the app that
 //! wrote `hub.json`: the URL must be loopback, the pid must be alive, and
@@ -39,7 +41,7 @@ pub const EXIT_UNAVAILABLE: i32 = 5;
 /// What `oo` says when `hub.json` is missing, stale, or answered by
 /// something that isn't the app that started this agent.
 const NOT_RUNNING: &str = "openOrchestra isn't running (or isn't the app that started this agent)";
-const NO_IDENTITY: &str = "no agent identity: oo works only in an agent that openOrchestra started in a task (HARNESS_OO_TOKEN and HARNESS_OO_DIR are not set)";
+const NO_IDENTITY: &str = "no agent identity: oo works only in an agent that openOrchestra started in a task or worktree (it needs HARNESS_OO_DIR and a token from HARNESS_OO_TOKEN or the file HARNESS_OO_TOKEN_FILE names)";
 const TYPED: &str = "the reply will be typed into your terminal";
 /// The code, and what `oo` says, when the connection broke after the whole
 /// request was sent: the hub may have acted on it.
@@ -67,17 +69,52 @@ pub struct Env {
 }
 
 impl Env {
-    /// Read `HARNESS_OO_DIR` and `HARNESS_OO_TOKEN` (empty counts as unset).
+    /// Read `HARNESS_OO_DIR` and the token ([`token_from`]; empty counts as
+    /// unset).
     pub fn from_process() -> Self {
         Env {
             oo_dir: std::env::var_os("HARNESS_OO_DIR")
                 .filter(|v| !v.is_empty())
                 .map(PathBuf::from),
-            token: std::env::var("HARNESS_OO_TOKEN")
-                .ok()
-                .filter(|v| !v.is_empty()),
+            token: token_from(
+                std::env::var_os("HARNESS_OO_TOKEN"),
+                std::env::var_os("HARNESS_OO_TOKEN_FILE"),
+            ),
         }
     }
+}
+
+/// This agent's token: `HARNESS_OO_TOKEN` (`var`), else what the file
+/// `HARNESS_OO_TOKEN_FILE` (`file`) names holds. The app's launch line reads
+/// that file into the variable and removes it; only a login shell it can't
+/// quote for leaves the file for `oo` to read. Empty counts as unset.
+pub fn token_from(var: Option<OsString>, file: Option<OsString>) -> Option<String> {
+    var.and_then(|v| v.into_string().ok())
+        .filter(|v| !v.is_empty())
+        .or_else(|| {
+            let path = file.filter(|p| !p.is_empty())?;
+            read_token_file(Path::new(&path))
+        })
+}
+
+/// A token is a short line: at most this much of the file is read.
+const MAX_TOKEN_FILE: u64 = 4096;
+
+/// The token in `path`: a plain file, read up to [`MAX_TOKEN_FILE`] bytes,
+/// without the line ending an editor may add. Anything else is no token.
+fn read_token_file(path: &Path) -> Option<String> {
+    let file = std::fs::File::open(path).ok()?;
+    if !file.metadata().ok()?.is_file() {
+        return None;
+    }
+    let mut bytes = Vec::new();
+    file.take(MAX_TOKEN_FILE + 1).read_to_end(&mut bytes).ok()?;
+    if bytes.len() as u64 > MAX_TOKEN_FILE {
+        return None;
+    }
+    let text = String::from_utf8(bytes).ok()?;
+    let token = text.trim_end_matches(['\r', '\n']);
+    (!token.is_empty()).then(|| token.to_string())
 }
 
 /// Run `oo` with `args` (including the program name, as `std::env::args_os`
@@ -921,7 +958,8 @@ How it works:
     into your terminal when it comes, and oo wait <id> also returns it. Keep
     working meanwhile.
   - spawn always needs the user's approval (unless they chose \"Always allow
-    for this task\" for your own task); a spawn into another task always asks.
+    this kind for this task\" for that kind in your own task); a spawn into
+    another task always asks.
   - Requests nobody answers expire after 30 minutes (--timeout).
 
 Options:
@@ -1010,8 +1048,9 @@ Usage: oo spawn [--json] <kind> <message> [--task <task>] [--repo <repo>]
 
 Ask the user to let a helper agent join a task. <kind> is the agent to start
 (claude, codex, ...; one the user has set up). The user sees a card in
-openOrchestra and must approve it: \"Always allow for this task\" only covers
-your own task, and a spawn into another task always asks. Once approved, the
+openOrchestra and must approve it: \"Always allow this kind for this task\"
+only covers that agent kind in your own task, and a spawn into another task
+always asks. Once approved, the
 helper opens as a new tab in the app, in that repo's folder, started with the
 user's usual command for that agent and gets <message> as its request. It
 shares the folder with the agent already working there and can edit files.
@@ -1052,6 +1091,40 @@ Exit codes: 0 answered (reply printed), 3 denied, 4 still waiting,
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn the_token_comes_from_the_variable_first_then_the_file() {
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("token");
+        std::fs::write(&file, "from-file").unwrap();
+        let gone = dir.path().join("removed");
+        let some = |v: &str| Some(std::ffi::OsString::from(v));
+        // The launch line read the file and removed it.
+        assert_eq!(super::token_from(some("from-var"), Some(gone.clone().into_os_string())).as_deref(), Some("from-var"));
+        assert_eq!(super::token_from(some("from-var"), Some(file.clone().into_os_string())).as_deref(), Some("from-var"));
+        assert_eq!(super::token_from(some("from-var"), None).as_deref(), Some("from-var"));
+        // Only the file: read.
+        assert_eq!(super::token_from(None, Some(file.clone().into_os_string())).as_deref(), Some("from-file"));
+        assert_eq!(super::token_from(some(""), Some(file.into_os_string())).as_deref(), Some("from-file"));
+        // Neither.
+        assert_eq!(super::token_from(None, Some(gone.into_os_string())), None);
+        assert_eq!(super::token_from(some(""), some("")), None);
+    }
+
+    #[test]
+    fn a_token_file_is_read_bounded_and_without_its_line_ending() {
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("token");
+        let read = |bytes: &[u8]| {
+            std::fs::write(&file, bytes).unwrap();
+            super::token_from(None, Some(file.clone().into_os_string()))
+        };
+        assert_eq!(read(b"abc\r\n").as_deref(), Some("abc"));
+        assert_eq!(read(b"abc\n").as_deref(), Some("abc"));
+        assert_eq!(read(b"\n"), None);
+        assert_eq!(read(&vec![b'a'; 8192]), None);
+        assert_eq!(super::token_from(None, Some(dir.path().as_os_str().to_owned())), None);
+    }
+
     use super::*;
 
     #[test]

@@ -93,6 +93,9 @@ pub enum ForgeError {
     Parse { message: String },
     /// The backend has no such operation.
     Unsupported,
+    /// The pull request's head is no longer the commit the call was pinned
+    /// to.
+    HeadMoved,
 }
 
 impl std::fmt::Display for ForgeError {
@@ -103,6 +106,7 @@ impl std::fmt::Display for ForgeError {
             ForgeError::CommandFailed { message } => write!(f, "{message}"),
             ForgeError::Parse { message } => write!(f, "forge output unparsable: {message}"),
             ForgeError::Unsupported => write!(f, "not supported by this forge backend"),
+            ForgeError::HeadMoved => write!(f, "the pull request changed since it was read"),
         }
     }
 }

@@ -14,12 +14,14 @@
 //!
 //! The hub calls the host from its HTTP threads *and* from whichever thread
 //! calls [`Hub::answer_spawn`], [`Hub::tick`] or [`Hub::flush_queued`],
-//! never while holding a hub lock, with two exceptions: [`Hub::flush_queued`]
-//! holds its flush lock across [`HubHost::deliver`], and a spawn holds the
-//! spawn lock across [`HubHost::open_helper`]. Otherwise the host may call
-//! back into the hub from inside any method (an approval card answered at
-//! once is fine), but `deliver` must not call `flush_queued` and
-//! `open_helper` must not answer a spawn card. A host whose methods block
+//! never while holding a hub lock, with three exceptions: every
+//! [`HubHost::deliver`] runs under the hub's send lock (so lines held for an
+//! agent at a prompt keep their order), [`Hub::flush_queued`] also holds its
+//! flush lock across it, and a spawn holds the spawn lock across
+//! [`HubHost::open_helper`]. Otherwise the host may call back into the hub
+//! from inside any method (an approval card answered at once is fine), but
+//! `deliver` must not call into the hub at all and `open_helper` must not
+//! answer a spawn card. A host whose methods block
 //! on the UI thread must not be driven by `answer_spawn`/`tick` *from* the
 //! UI thread, or it deadlocks.
 
@@ -29,9 +31,8 @@ mod requests;
 mod scope;
 mod tokens;
 
-use std::collections::HashMap;
-use std::fs::OpenOptions;
-use std::io::{self, Write};
+use std::collections::{HashMap, VecDeque};
+use std::io;
 use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -81,6 +82,8 @@ pub struct TaskMember {
 /// An active task a spawn can target.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct TaskInfo {
+    #[serde(default)]
+    pub created_at: String,
     pub name: String,
     pub slug: String,
     pub task_id: String,
@@ -108,6 +111,27 @@ pub enum Delivery {
     /// Couldn't be delivered (closed or dead agent, no tmux); the message
     /// says why and is shown to the asker.
     Unavailable(String),
+    /// The agent is showing a prompt (a permission dialog, say): nothing
+    /// was typed, so the line can't be taken as an answer to it. The hub
+    /// keeps the line and tries again on [`Hub::tick`].
+    Held,
+}
+
+/// Most lines held for one agent at a prompt; past it the oldest is
+/// dropped, so a prompt nobody answers can't grow the hub without bound.
+pub const MAX_HELD_LINES: usize = 32;
+
+/// What a helper's request says when the helper's CLI exited before its
+/// first prompt could be typed in.
+pub const HELPER_EXITED: &str = "The helper exited before it got the request.";
+
+/// A line for an agent at a prompt, waiting to be typed.
+#[derive(Debug, Clone)]
+struct HeldLine {
+    to: Target,
+    line: String,
+    /// The ask it carries: not typed once that ask is no longer open.
+    ask: Option<String>,
 }
 
 /// A spawn the user is asked about (and, once allowed, the helper to open).
@@ -224,7 +248,7 @@ pub const MAX_CARDS: usize = 2;
 const MAX_KIND: usize = 24;
 const MAX_LABEL: usize = 40;
 /// Labels that would read as someone else in a delivered line.
-const RESERVED_LABELS: [&str; 3] = ["user", "you", "openorchestra"];
+const RESERVED_LABELS: [&str; 4] = ["user", "you", "openorchestra", "coordinator"];
 /// How often a waiting long-poll checks that its client is still there.
 const GONE_POLL: Duration = Duration::from_millis(250);
 const REQUESTS_FILE: &str = "requests.json";
@@ -478,6 +502,11 @@ pub struct Hub {
     persist_lock: Mutex<()>,
     /// One [`Hub::flush_queued`] at a time, so a queued ask is typed once.
     flush_lock: Mutex<()>,
+    /// Held across every [`HubHost::deliver`]: a line and the lines held
+    /// before it for the same agent are typed in order.
+    send_lock: Mutex<()>,
+    /// Lines for agents showing a prompt, by hub tab id, oldest first.
+    held: Mutex<HashMap<String, VecDeque<HeldLine>>>,
     shutting_down: AtomicBool,
     /// The hub's folder (`tokens.json`, `requests.json`, `hub.json`).
     dir: PathBuf,
@@ -491,7 +520,8 @@ pub struct Hub {
 #[derive(Debug, Default, Serialize, Deserialize)]
 struct StateFile {
     requests: Vec<Request>,
-    always: Vec<String>,
+    #[serde(default)]
+    grants: Vec<policy::SpawnGrant>,
 }
 
 /// A running hub: its address, and the server thread. Stops on drop.
@@ -534,6 +564,8 @@ impl Hub {
             spawn_lock: Mutex::new(()),
             persist_lock: Mutex::new(()),
             flush_lock: Mutex::new(()),
+            send_lock: Mutex::new(()),
+            held: Mutex::new(HashMap::new()),
             shutting_down: AtomicBool::new(false),
             dir: dir.to_path_buf(),
             nonce: format!(
@@ -562,6 +594,10 @@ impl Hub {
     }
 
     /// Mint (and persist) a token for an agent being launched.
+    pub fn mint_file(&self, id: Identity) -> io::Result<PathBuf> {
+        lock(&self.tokens).mint_file(id)
+    }
+
     pub fn mint(&self, id: Identity) -> io::Result<String> {
         lock(&self.tokens).mint(id)
     }
@@ -569,6 +605,35 @@ impl Hub {
     /// The tab closed: its token stops working.
     pub fn revoke_tab(&self, tab_id: &str) {
         lock(&self.tokens).revoke_tab(tab_id);
+        lock(&self.held).remove(tab_id);
+    }
+
+    /// The helper in `helper_tab` exited before its first prompt was typed
+    /// in: its request ends, saying so ([`HELPER_EXITED`]), and the caller
+    /// is told. False when no open helper request has that tab (not yet
+    /// opened, or already settled).
+    pub fn helper_exited(&self, helper_tab: &str) -> bool {
+        let now = self.config.clock.now_ms();
+        let req = {
+            let mut reqs = lock(&self.requests);
+            let id = reqs
+                .values()
+                .find(|r| {
+                    r.kind == RequestKind::Spawn
+                        && r.state == RequestState::Pending
+                        && r.tab_id.as_deref() == Some(helper_tab)
+                })
+                .map(|r| r.id.clone());
+            let Some(r) = id.and_then(|id| reqs.get_mut(&id)) else {
+                return false;
+            };
+            r.reason = Some(HELPER_EXITED.to_string());
+            r.finish(RequestState::Denied, now);
+            r.clone()
+        };
+        self.touched();
+        self.announce_denied(&req);
+        true
     }
 
     /// The task was archived or deleted: its tokens stop working, its
@@ -576,6 +641,10 @@ impl Hub {
     /// (cards denied, asks and helpers expired). Askers in other tasks are
     /// told; nobody types into the archived task's tabs.
     pub fn revoke_task(&self, task_id: &str) {
+        lock(&self.held).retain(|_, q| {
+            q.retain(|h| h.to.task_id != task_id);
+            !q.is_empty()
+        });
         lock(&self.tokens).revoke_task(task_id);
         lock(&self.policy).forget_task(task_id);
         let now = self.config.clock.now_ms();
@@ -620,7 +689,7 @@ impl Hub {
                 Some(why) => denied_line(&r.id, why),
                 None => expired_line(&r.id, &r.to_name),
             };
-            self.host.deliver(&target_of(&r.from), &line);
+            self.send(&target_of(&r.from), &line, None);
             self.audit_with(
                 &tasks,
                 &r.from.task_id,
@@ -693,14 +762,16 @@ impl Hub {
                 continue;
             }
             let line = ask_line(&r.from_name, &r.task_name, &r.text, &r.id);
-            match self.host.deliver(&target, &line) {
+            // Not held here: a held queued ask would be typed again by the
+            // next flush. It stays queued for the folder instead.
+            match self.send_now(&target, &line) {
                 Delivery::Delivered => {
                     if self.delivered(&r.id, tab_id) {
                         sent += 1;
                         self.audit_request(&r, "oo.ask", "delivered", None);
                     }
                 }
-                Delivery::Queued | Delivery::Unavailable(_) => break,
+                Delivery::Queued | Delivery::Unavailable(_) | Delivery::Held => break,
             }
         }
         sent
@@ -729,9 +800,20 @@ impl Hub {
         lock(&self.tokens).resolve(token).cloned()
     }
 
-    /// Whether the user chose "Always allow for this task".
+    /// Whether the user chose "Always allow this kind for this task" for any
+    /// kind in this task (as it is now: a recreated task starts clean).
     pub fn always_allowed(&self, task_id: &str) -> bool {
-        lock(&self.policy).always_allowed(task_id)
+        self.host
+            .tasks()
+            .iter()
+            .find(|t| t.task_id == task_id)
+            .is_some_and(|t| lock(&self.policy).has_grants(t))
+    }
+
+    /// "Stop always allowing": every kind in `task_id` asks again.
+    pub fn stop_always_allowing(&self, task_id: &str) {
+        lock(&self.policy).forget_task(task_id);
+        self.persist();
     }
 
     /// Every request sent into `task_id` that the hub still keeps (open
@@ -782,8 +864,14 @@ impl Hub {
             SpawnAnswer::Deny => "denied",
             SpawnAnswer::AllowOnce => "allowed",
             SpawnAnswer::AlwaysForTask => {
-                if policy::sets_always(answer, &req.from.task_id, &req.task_id) {
-                    lock(&self.policy).allow_always(&req.task_id);
+                if policy::sets_always(answer, &req.from.task_id, &req.task_id)
+                    && !req.task_created_at.is_empty()
+                {
+                    lock(&self.policy).remember(policy::SpawnGrant {
+                        task_id: req.task_id.clone(),
+                        created_at: req.task_created_at.clone(),
+                        kind: req.agent_kind.clone().unwrap_or_default(),
+                    });
                     self.persist();
                     "always_allowed"
                 } else {
@@ -819,6 +907,8 @@ impl Hub {
             (n, pruned)
         };
         let (notices, pruned) = notices;
+        // After the sweep, so an ask that just expired is not typed.
+        self.type_held();
         if notices.is_empty() {
             if pruned {
                 self.persist();
@@ -828,7 +918,7 @@ impl Hub {
         self.touched();
         let tasks = self.host.tasks();
         for n in notices {
-            self.host.deliver(&target_of(&n.asker), &n.line);
+            self.send(&target_of(&n.asker), &n.line, None);
             for task_id in &n.task_ids {
                 self.audit_with(
                     &tasks,
@@ -967,6 +1057,7 @@ impl Hub {
                 from_task_name: task.name.clone(),
                 task_id: who.task_id.clone(),
                 task_name: task.name.clone(),
+                task_created_at: task.created_at.clone(),
                 worktree_id: worktree_id.clone(),
                 repo,
                 tab_id: tab_id.clone(),
@@ -991,18 +1082,11 @@ impl Hub {
             tab_id,
         };
         let line = ask_line(&from_name, &task.name, &text, &req.id);
-        match self.host.deliver(&target, &line) {
-            Delivery::Delivered => {}
+        match self.send(&target, &line, Some(&req.id)) {
+            // Held: it waits on that agent's prompt, then is typed.
+            Delivery::Delivered | Delivery::Held => {}
             Delivery::Queued => {
-                if let Some(r) = lock(&self.requests).get_mut(&req.id) {
-                    if r.state == RequestState::Pending {
-                        r.state = RequestState::Queued;
-                        // Whichever agent opens in the folder gets it, so
-                        // the folder, not the old tab, may reply (until
-                        // `delivered` names the tab).
-                        r.tab_id = None;
-                    }
-                }
+                self.queue_for_folder(&req.id);
             }
             Delivery::Unavailable(why) => {
                 lock(&self.requests).remove(&req.id);
@@ -1043,8 +1127,11 @@ impl Hub {
             .find(|a| a.tab_id == who.tab_id)
             .map(|a| a.name.clone())
             .unwrap_or_else(|| req.to_name.clone());
-        self.host
-            .deliver(&target_of(&req.from), &reply_line(&sender, &req.id, &text));
+        self.send(
+            &target_of(&req.from),
+            &reply_line(&sender, &req.id, &text),
+            None,
+        );
         let detail = json!({
             "id": req.id, "from": sender, "to": req.from_name,
             "text": preview(&text), "outcome": "answered",
@@ -1158,10 +1245,14 @@ impl Hub {
             target_agents
                 .iter()
                 .any(|a| a.name.eq_ignore_ascii_case(label))
-                || target
-                    .members
-                    .iter()
-                    .any(|m| m.repo.eq_ignore_ascii_case(label))
+                || target.members.iter().any(|m| {
+                    m.repo.eq_ignore_ascii_case(label)
+                        || label.rsplit_once('-').is_some_and(|(repo, n)| {
+                            repo.eq_ignore_ascii_case(&m.repo)
+                                && !n.is_empty()
+                                && n.bytes().all(|b| b.is_ascii_digit())
+                        })
+                })
         };
         let task_ids = both(&who.task_id, &target.task_id);
         let decision = policy::decide_spawn(
@@ -1170,7 +1261,11 @@ impl Hub {
             &target.name,
             self.host.live_helpers(&target.task_id),
             self.config.max_helpers,
-            self.always_allowed(&target.task_id),
+            lock(&self.policy).allows(&policy::SpawnGrant {
+                task_id: target.task_id.clone(),
+                created_at: target.created_at.clone(),
+                kind: kind.clone(),
+            }),
         );
         if let SpawnDecision::Refuse(why) = &decision {
             refuse(&task_ids, why);
@@ -1191,7 +1286,7 @@ impl Hub {
                     target.name
                 ))),
                 Some(l) => Ok((2..)
-                    .map(|n| format!("{l}-{n}"))
+                    .map(|n| format!("{l} {n}"))
                     .find(|x| !taken(x))
                     .unwrap_or_default()),
                 None => Ok((1..)
@@ -1220,6 +1315,7 @@ impl Hub {
                         from_task_name: caller_task.name.clone(),
                         task_id: target.task_id.clone(),
                         task_name: target.name.clone(),
+                        task_created_at: target.created_at.clone(),
                         worktree_id: member.worktree_id.clone(),
                         repo: member.repo.clone(),
                         tab_id: None,
@@ -1265,6 +1361,129 @@ impl Hub {
     }
 
     // -------------------------------------------------------------- internals
+
+    /// Type `line` into `to`, or hold it while that agent shows a prompt
+    /// (and behind any line already held for it, so lines keep their
+    /// order). `ask`: the ask the line carries, if any.
+    fn send(&self, to: &Target, line: &str, ask: Option<&str>) -> Delivery {
+        let _one = lock(&self.send_lock);
+        let Some(tab) = to.tab_id.as_deref() else {
+            return self.host.deliver(to, line);
+        };
+        let behind = lock(&self.held).get(tab).is_some_and(|q| !q.is_empty());
+        if !behind {
+            match self.host.deliver(to, line) {
+                Delivery::Held => {}
+                other => return other,
+            }
+        }
+        self.hold(
+            tab,
+            HeldLine {
+                to: to.clone(),
+                line: line.to_string(),
+                ask: ask.map(str::to_string),
+            },
+        );
+        Delivery::Held
+    }
+
+    /// Type `line` into `to` now, or not at all: `Held` (nothing kept)
+    /// while that agent shows a prompt or has lines held before it.
+    fn send_now(&self, to: &Target, line: &str) -> Delivery {
+        let _one = lock(&self.send_lock);
+        let behind = to
+            .tab_id
+            .as_deref()
+            .is_some_and(|tab| lock(&self.held).get(tab).is_some_and(|q| !q.is_empty()));
+        if behind {
+            return Delivery::Held;
+        }
+        self.host.deliver(to, line)
+    }
+
+    /// A pending ask the host queued for its folder (no agent runs there):
+    /// whichever agent opens in the folder gets it, so the folder, not the
+    /// old tab, may reply (until [`delivered`](Self::delivered) names the
+    /// tab). True when it moved; the caller calls `touched`.
+    fn queue_for_folder(&self, id: &str) -> bool {
+        let mut reqs = lock(&self.requests);
+        match reqs.get_mut(id) {
+            Some(r) if r.kind == RequestKind::Ask && r.state == RequestState::Pending => {
+                r.state = RequestState::Queued;
+                r.tab_id = None;
+                r.idle_since_ms = None;
+                true
+            }
+            _ => false,
+        }
+    }
+
+    /// Keep `held` for `tab`, dropping the oldest past [`MAX_HELD_LINES`].
+    fn hold(&self, tab: &str, held: HeldLine) {
+        let mut all = lock(&self.held);
+        let queue = all.entry(tab.to_string()).or_default();
+        queue.push_back(held);
+        while queue.len() > MAX_HELD_LINES {
+            queue.pop_front();
+            eprintln!("[oo-hub] too many lines held for an agent at a prompt; dropped the oldest");
+        }
+    }
+
+    /// Type one held line per agent whose prompt is gone, the oldest. One
+    /// per tick: the host's view of the prompt is refreshed between ticks,
+    /// and a typed line may bring up a new prompt. A tab still at its
+    /// prompt keeps its lines; one that can no longer take them (closed,
+    /// its agent gone) loses the line tried, except an ask the host queues
+    /// for the folder, which waits there for the next agent.
+    fn type_held(&self) {
+        let _one = lock(&self.send_lock);
+        let tabs: Vec<String> = lock(&self.held).keys().cloned().collect();
+        for tab in tabs {
+            // Asks that are no longer open are skipped, not typed.
+            let next = loop {
+                let front = lock(&self.held).get(&tab).and_then(|q| q.front().cloned());
+                let Some(front) = front else { break None };
+                let open = front
+                    .ask
+                    .as_deref()
+                    .is_none_or(|id| self.request(id).is_some_and(|r| r.state.takes_reply()));
+                if open {
+                    break Some(front);
+                }
+                if let Some(q) = lock(&self.held).get_mut(&tab) {
+                    q.pop_front();
+                }
+            };
+            let Some(next) = next else { continue };
+            let done = match self.host.deliver(&next.to, &next.line) {
+                Delivery::Held => false,
+                Delivery::Delivered => true,
+                // An ask whose agent exited while it waited: it waits for
+                // the folder now, as a fresh ask there would.
+                Delivery::Queued if next.ask.is_some() => {
+                    if next
+                        .ask
+                        .as_deref()
+                        .is_some_and(|id| self.queue_for_folder(id))
+                    {
+                        self.touched();
+                    }
+                    true
+                }
+                Delivery::Queued | Delivery::Unavailable(_) => {
+                    eprintln!("[oo-hub] a held line could not be typed; dropped it");
+                    true
+                }
+            };
+            if done {
+                if let Some(q) = lock(&self.held).get_mut(&tab) {
+                    q.pop_front();
+                }
+            }
+        }
+        lock(&self.held).retain(|_, q| !q.is_empty());
+    }
 
     /// Open an allowed helper (claimed: `Pending` with no tab yet).
     fn open_spawn(&self, id: &str) {
@@ -1324,7 +1543,7 @@ impl Hub {
                     &req.task_name,
                     &req.repo,
                 );
-                self.host.deliver(&target_of(&req.from), &line);
+                self.send(&target_of(&req.from), &line, None);
                 self.audit_request(&req, "oo.helper", "opened", None);
             }
             Err(e) => {
@@ -1355,8 +1574,7 @@ impl Hub {
     /// Tell the caller its spawn was denied, and audit it.
     fn announce_denied(&self, req: &Request) {
         let reason = req.reason.as_deref().unwrap_or("denied");
-        self.host
-            .deliver(&target_of(&req.from), &denied_line(&req.id, reason));
+        self.send(&target_of(&req.from), &denied_line(&req.id, reason), None);
         self.audit_request(req, "oo.spawn", "denied", Some(reason));
     }
 
@@ -1419,7 +1637,7 @@ impl Hub {
             let reqs = lock(&self.requests);
             StateFile {
                 requests: reqs.values().cloned().collect(),
-                always: lock(&self.policy).tasks(),
+                grants: lock(&self.policy).grants(),
             }
         };
         let res = serde_json::to_vec(&state)
@@ -1488,16 +1706,10 @@ impl Hub {
         buf.push(b'\n');
         let path = audit_path(&self.data_dir, &task.task_id, &task.slug);
         let _g = lock(&self.audit_lock);
-        let res = path
-            .parent()
-            .map_or(Ok(()), std::fs::create_dir_all)
-            .and_then(|()| {
-                OpenOptions::new()
-                    .create(true)
-                    .append(true)
-                    .open(&path)?
-                    .write_all(&buf)
-            });
+        // The task's folder (or the worktree's state folder) is one agents
+        // can write in: every folder from the data folder down is opened
+        // without following a link, and the log is private.
+        let res = os_compat::private_fs::append_private_under(&self.data_dir, &path, &buf);
         if let Err(e) = res {
             eprintln!("[oo-hub] audit {}: {e}", task.slug);
         }
@@ -1637,9 +1849,15 @@ fn check_label(label: &str) -> Result<String, ApiError> {
             "a label is 1-{MAX_LABEL} letters, digits, spaces, '.', '_' or '-'"
         )));
     }
-    if RESERVED_LABELS
-        .iter()
-        .any(|r| r.eq_ignore_ascii_case(label))
+    // `coordinator-<n>` is how the app names the coordinator's extra
+    // agents (the label is ASCII here, so byte slicing is safe).
+    let coordinator_n = label.len() > 12
+        && label[..12].eq_ignore_ascii_case("coordinator-")
+        && label[12..].bytes().all(|b| b.is_ascii_digit());
+    if coordinator_n
+        || RESERVED_LABELS
+            .iter()
+            .any(|r| r.eq_ignore_ascii_case(label))
     {
         return Err(ApiError::bad_request(format!("{label} is a reserved name")));
     }
@@ -1669,8 +1887,8 @@ fn load_state(dir: &Path, now_ms: u64) -> (Requests, Policy) {
         requests.insert(r);
     }
     let mut policy = Policy::default();
-    for t in file.always {
-        policy.allow_always(&t);
+    for grant in file.grants {
+        policy.remember(grant);
     }
     (requests, policy)
 }

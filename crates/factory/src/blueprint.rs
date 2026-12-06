@@ -439,6 +439,25 @@ pub(crate) fn problem_empty_key(key: &str) -> String {
     format!("\"{key}\" must not be empty")
 }
 
+/// A stage's `model` or `effort` holds a character other than a letter, a
+/// digit or `.` `_` `:` `-` `/` `[` `]` `@`, or starts with `-`: the value
+/// is passed to the agent's command line.
+pub(crate) fn problem_plain_key(key: &str) -> String {
+    format!("\"{key}\" may use only letters, digits and . _ : - / [ ] @ and must not start with -")
+}
+
+/// Whether `value` is a `model` or `effort` the app passes on: letters,
+/// digits and `.` `_` `:` `-` `/` `[` `]` `@` only (`/` for `provider/model`
+/// ids, `[1m]` for a context size, `@` for a dated model id), and no leading
+/// `-`, so it never reads as a flag. Each value still reaches the agent as
+/// one argument of its own, quoted for the login shell, or as a TOML string.
+pub(crate) fn plain_model_value(value: &str) -> bool {
+    !value.starts_with('-')
+        && value.chars().all(|c| {
+            c.is_ascii_alphanumeric() || matches!(c, '.' | '_' | ':' | '-' | '/' | '[' | ']' | '@')
+        })
+}
+
 pub(crate) fn is_plain_stage_name(name: &str) -> bool {
     name != END
         && !name.is_empty()
@@ -575,6 +594,9 @@ impl Blueprint {
             for (key, v) in [("model", &rs.model), ("effort", &rs.effort)] {
                 if v.as_deref().is_some_and(|v| v.trim().is_empty()) {
                     return Err(bad(problem_empty_key(key)));
+                }
+                if v.as_deref().is_some_and(|v| !plain_model_value(v)) {
+                    return Err(bad(problem_plain_key(key)));
                 }
             }
             if rs.max_rounds == Some(0) {
@@ -1446,6 +1468,29 @@ mod tests {
             .to_string(),
             "stage \"a\": p"
         );
+    }
+
+    #[test]
+    fn model_and_effort_take_only_plain_characters() {
+        for key in ["model", "effort"] {
+            for v in [
+                "gpt-5", "gpt-5.1", "o3_mini", "claude-opus-4:latest", "high", "X1", "x/y", "opus[1m]",
+                "claude-sonnet-4-5@20250929",
+            ] {
+                let yaml = one_stage(&format!("      worker: builder\n      {key}: \"{v}\"\n      to: end\n"));
+                assert!(Blueprint::parse(&yaml, &no_files).is_ok(), "{key}: {v}");
+            }
+            for v in [
+                "gpt 5", "a\\\"b", "-x", "--model", "-[1m]", "a,b", "a=b", "é", "a\\nb", "$x", "a'b", "m*", "a?b",
+                "{a}", "a;b", "a(b)",
+            ] {
+                assert_eq!(
+                    bad_key(&format!("      worker: builder\n      {key}: \"{v}\"\n      to: end\n")),
+                    format!("\"{key}\" may use only letters, digits and . _ : - / [ ] @ and must not start with -"),
+                    "{key}: {v}"
+                );
+            }
+        }
     }
 
     #[test]

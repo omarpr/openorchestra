@@ -20,7 +20,9 @@ use std::path::{Path, PathBuf};
 
 use serde::{Deserialize, Serialize};
 
-use crate::runner::{CommandOutput, CommandRunner};
+#[cfg(all(test, unix))]
+use crate::runner::CommandOutput;
+use crate::runner::CommandRunner;
 
 /// A phase of a project's scripts: setup and teardown run with its
 /// worktrees; start and stop run its task environments.
@@ -202,6 +204,7 @@ pub enum HooksError {
         /// The repo's root, or the task's folder for task scripts.
         repo_root: PathBuf,
         scripts: Vec<PathBuf>,
+        review: Box<ScriptReview>,
         key: String,
         print: String,
     },
@@ -375,28 +378,57 @@ static STOP_TEMPLATE: std::sync::LazyLock<String> = std::sync::LazyLock::new(|| 
 });
 
 pub(crate) fn load_file(path: &Path) -> Result<Option<HooksFile>, HooksError> {
-    match fs::read_to_string(path) {
-        Ok(text) => {
-            let file: HooksFile =
-                toml::from_str(&text).map_err(|e| HooksError::Parse(format!("{path:?}: {e}")))?;
-            Ok(Some(file))
-        }
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
-        Err(e) => Err(HooksError::Io(e)),
+    let Some(bytes) = read_hook_file(path)? else {
+        return Ok(None);
+    };
+    let text = String::from_utf8(bytes).map_err(|e| {
+        io::Error::new(io::ErrorKind::InvalidData, format!("{}: {e}", path.display()))
+    })?;
+    let file: HooksFile =
+        toml::from_str(&text).map_err(|e| HooksError::Parse(format!("{path:?}: {e}")))?;
+    Ok(Some(file))
+}
+
+/// The bytes of the hooks file or script at `path` (a link to it is
+/// followed, as it always was), or `None` when nothing is there. Anything
+/// else there that is not a regular file of at most [`MAX_SCRIPT_BYTES`]
+/// (a pipe or a device, refused without waiting on it, a folder, a larger
+/// file) is an error, so it can't be approved or run.
+fn read_hook_file(path: &Path) -> io::Result<Option<Vec<u8>>> {
+    let missing = |e: &io::Error| {
+        matches!(e.kind(), io::ErrorKind::NotFound | io::ErrorKind::NotADirectory)
+    };
+    let real = match fs::canonicalize(path) {
+        Ok(real) => real,
+        Err(e) if missing(&e) => return Ok(None),
+        Err(e) => return Err(unreadable(path, e)),
+    };
+    match os_compat::private_fs::read_regular_capped(&real, MAX_SCRIPT_BYTES) {
+        Ok(bytes) => Ok(Some(bytes)),
+        Err(e) if missing(&e) => Ok(None),
+        Err(e) => Err(unreadable(path, e)),
     }
+}
+
+/// `e` for the hooks file or script at `path`, which is there but can't be
+/// read as one.
+fn unreadable(path: &Path, e: io::Error) -> io::Error {
+    io::Error::new(
+        e.kind(),
+        format!(
+            "{} can't be read as a plain file of at most {} MiB: {e}",
+            path.display(),
+            MAX_SCRIPT_BYTES / (1024 * 1024)
+        ),
+    )
 }
 
 /// Write `file` to `path` whole or not at all (temp file + rename), so a
 /// failure never leaves a half-written hooks file behind.
 pub(crate) fn write_hooks_toml(path: &Path, file: &HooksFile) -> Result<(), HooksError> {
-    if let Some(parent) = path.parent() {
-        fs::create_dir_all(parent)?;
-    }
     let text = toml::to_string_pretty(file)
         .map_err(|e| HooksError::Parse(format!("serialize {path:?}: {e}")))?;
-    let tmp = path.with_extension("toml.tmp");
-    fs::write(&tmp, text)?;
-    fs::rename(&tmp, path)?;
+    os_compat::private_fs::write_private(path, text.as_bytes())?;
     Ok(())
 }
 
@@ -496,17 +528,11 @@ pub fn ensure_hook_script(
 
     let script = hook_script_path(phase, data_dir, repo);
     if let Some(parent) = script.parent() {
-        fs::create_dir_all(parent)?;
+        os_compat::private_fs::create_private_dirs(parent)?;
     }
     if !script.is_file() {
-        fs::write(&script, script_template(phase))?;
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::PermissionsExt;
-            let mut perms = fs::metadata(&script)?.permissions();
-            perms.set_mode(0o755);
-            fs::set_permissions(&script, perms)?;
-        }
+        // Runnable by this user only; a dangling link there is replaced.
+        os_compat::private_fs::write_new_file(&script, script_template(phase).as_bytes(), 0o700)?;
     }
     if existing.as_ref() != Some(&file) {
         write_hooks_toml(&toml_path, &file)?;
@@ -612,8 +638,9 @@ impl HooksConfig {
         } else {
             (HookTrust::key(repo_root), committed_hooks_path(repo_root))
         };
-        let (print, bytes) = fingerprint_read(&file, &cfg);
-        if HookTrust::load(data_dir).repos.get(&key) == Some(&print) {
+        let (print, bytes) = fingerprint_read(&file, &cfg)?;
+        let trust = HookTrust::load(data_dir);
+        if trust.repos.get(&key) == Some(&print) {
             return Ok((cfg, bytes));
         }
         let mut scripts: Vec<PathBuf> = cfg.all_scripts().cloned().collect();
@@ -621,6 +648,7 @@ impl HooksConfig {
         Err(HooksError::Untrusted {
             repo_root: repo_root.to_path_buf(),
             scripts,
+            review: Box::new(trust.review(&key, &bytes)),
             key,
             print,
         })
@@ -707,6 +735,50 @@ pub fn shell_export_line(env: &HookEnv) -> String {
         .join("; ")
 }
 
+/// A script as the app runs it: `copy`, a copy of the bytes approved for
+/// the script at `source` ([`copy_approved_scripts`]). Output names `source`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ApprovedScript {
+    pub source: PathBuf,
+    pub copy: PathBuf,
+}
+
+/// Copy each of `scripts` as approved (its bytes in `bytes`, as the
+/// approval check read them) into `dir`, for setup or teardown to run:
+/// an edit to a script after it was approved never runs. `dir` is made
+/// afresh (mode 0700); each copy is a new file with mode 0700. A script
+/// with no approved bytes (missing when checked) is an error.
+pub fn copy_approved_scripts(
+    dir: &Path,
+    scripts: &[PathBuf],
+    bytes: &ScriptBytes,
+) -> Result<Vec<ApprovedScript>, HooksError> {
+    match fs::remove_dir_all(dir) {
+        Err(e) if e.kind() != io::ErrorKind::NotFound => return Err(e.into()),
+        _ => {}
+    }
+    crate::private_files::ensure_private_dir(dir)?;
+    scripts
+        .iter()
+        .enumerate()
+        .map(|(i, source)| {
+            let approved = bytes.get(source).ok_or_else(|| {
+                HooksError::Io(io::Error::new(
+                    io::ErrorKind::NotFound,
+                    format!("{} is missing", source.display()),
+                ))
+            })?;
+            let name = source
+                .file_name()
+                .map(|n| n.to_string_lossy().into_owned())
+                .unwrap_or_else(|| "script".into());
+            let copy = dir.join(format!("{i}-{name}"));
+            crate::private_files::write_new_file(&copy, approved, 0o700)?;
+            Ok(ApprovedScript { source: source.clone(), copy })
+        })
+        .collect()
+}
+
 /// POSIX sh body that runs task + per-member setup scripts with brief banners.
 ///
 /// Designed to be written to disk and invoked with a single interactive
@@ -717,7 +789,7 @@ pub fn shell_export_line(env: &HookEnv) -> String {
 pub fn format_visible_setup_runner(
     task_setup: Option<&Path>,
     member_paths: &[(String, PathBuf)],
-    members: &[(HookEnv, Vec<PathBuf>)],
+    members: &[(HookEnv, Vec<ApprovedScript>)],
     done_file: Option<&Path>,
 ) -> String {
     // Leading blank line: the invoking command wraps over several terminal
@@ -751,10 +823,10 @@ pub fn format_visible_setup_runner(
         let cwd = shell_quote(&env.worktree.to_string_lossy());
         out.push_str(&format!("cd {cwd} || status=$?\n"));
         for script in scripts {
-            let script_q = shell_quote(&script.to_string_lossy());
+            let script_q = shell_quote(&script.copy.to_string_lossy());
             out.push_str(&format!(
                 "echo {}\n",
-                shell_quote(&format!("  > {}", script.display()))
+                shell_quote(&format!("  > {}", script.source.display()))
             ));
             out.push_str(&format!("{script_q} || status=$?\n"));
         }
@@ -767,34 +839,32 @@ pub fn format_visible_setup_runner(
         let done = done.to_string_lossy();
         let tmp = shell_quote(&format!("{done}.tmp"));
         let done = shell_quote(&done);
+        // Private to the user (umask only in the subshell, so the setup
+        // scripts above ran with the user's own).
         out.push_str(&format!(
-            "mkdir -p \"$(dirname {done})\" && echo \"$status\" > {tmp} && mv -f {tmp} {done}\n"
+            "(umask 077 && set -C && mkdir -p \"$(dirname {done})\" && rm -f {tmp} && echo \"$status\" > {tmp}) && mv -f {tmp} {done}\n"
         ));
     }
     out.push_str("exit \"$status\"\n");
     out
 }
 
-/// Write [`format_visible_setup_runner`] to `out` (creates parent dirs).
+/// Write [`format_visible_setup_runner`] to `out` as a new file with mode
+/// 0700 (creates parent dirs).
 pub fn write_visible_setup_runner(
     out: &Path,
     task_setup: Option<&Path>,
     member_paths: &[(String, PathBuf)],
-    members: &[(HookEnv, Vec<PathBuf>)],
+    members: &[(HookEnv, Vec<ApprovedScript>)],
     done_file: Option<&Path>,
 ) -> Result<(), HooksError> {
     if let Some(parent) = out.parent() {
-        fs::create_dir_all(parent)?;
+        os_compat::private_fs::create_private_dirs(parent)?;
     }
     let body = format_visible_setup_runner(task_setup, member_paths, members, done_file);
-    fs::write(out, body)?;
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        let mut perms = fs::metadata(out)?.permissions();
-        perms.set_mode(0o755);
-        fs::set_permissions(out, perms)?;
-    }
+    // A new file every time: a stale runner, or a link in its place, is
+    // removed, never reused or written through.
+    crate::private_files::write_new_file(out, body.as_bytes(), 0o700)?;
     Ok(())
 }
 
@@ -805,26 +875,74 @@ pub fn write_visible_setup_runner(
 /// several terminal rows and buries the setup output, and its POSIX syntax
 /// would not parse under a fish login shell.
 pub fn visible_setup_shell_line(runner: &Path) -> String {
-    format!("sh {}", shell_quote(&runner.to_string_lossy()))
+    visible_setup_shell_line_for(runner, crate::login_shell::LoginShell::current().family())
+}
+
+/// [`visible_setup_shell_line`] for a shell tab running a `family` shell.
+/// The path is quoted by that shell's rules; one whose rules aren't known
+/// gets the POSIX form.
+pub fn visible_setup_shell_line_for(runner: &Path, family: crate::login_shell::ShellFamily) -> String {
+    let path = runner.to_string_lossy();
+    // An unknown shell gets the POSIX form, not the env-var hand-off of
+    // `launch_line`: this line is typed into an open shell, and the path is
+    // the app's own (the state folder plus a slug of `[a-z0-9-]` or an
+    // escaped worktree id), so it has no quote or backslash in practice.
+    let quoted = family
+        .quote(&path)
+        .unwrap_or_else(|| crate::login_shell::posix_quote(&path));
+    format!("sh {quoted}")
 }
 
 fn shell_quote(s: &str) -> String {
     format!("'{}'", s.replace('\'', r"'\''"))
 }
 
-/// Run one shell line the way the user's terminal would.
+/// The `(program, args)` that runs `script` in `shell` the way a new
+/// terminal window would, with `env` set for it.
+///
+/// The line is [`launch_line`](crate::login_shell::launch_line)'s: each
+/// value quoted by the shell's own rules (POSIX or fish). For a shell whose
+/// rules aren't known no value goes on the line; they travel as
+/// `HARNESS_ARG_<n>` variables set by `env`, as plain arguments.
+fn login_shell_run(
+    shell: &crate::login_shell::LoginShell,
+    script: &Path,
+    env: &[(String, String)],
+) -> (String, Vec<String>) {
+    let line = crate::login_shell::launch_line(shell.family(), &script.to_string_lossy(), &[], env);
+    let (program, args) = shell.interactive_command(&line.script);
+    if line.env.is_empty() {
+        return (program, args);
+    }
+    let mut wrapped: Vec<String> = line.env.iter().map(|(k, v)| format!("{k}={v}")).collect();
+    wrapped.push(program);
+    wrapped.extend(args);
+    ("env".to_string(), wrapped)
+}
+
+/// Run `script` in `shell` ([`login_shell_run`]) from `cwd`.
 ///
 /// Hook scripts are the code most likely to reach for a tool that only exists
-/// after `.zshrc` runs — `nvm`, `bun`, `conda`, a `pyenv` shim — so they get the
+/// after `.zshrc` runs (`nvm`, `bun`, `conda`, a `pyenv` shim), so they get the
 /// same login+interactive shell as everything else rather than a bare `sh -lc`.
-fn run_in_login_shell<R: CommandRunner>(
+fn run_script_in<R: CommandRunner>(
+    shell: &crate::login_shell::LoginShell,
     runner: &R,
-    cwd: Option<&Path>,
-    cmdline: &str,
-) -> io::Result<CommandOutput> {
-    let (program, args) = crate::login_shell::interactive_login_command(cmdline);
+    cwd: &Path,
+    script: &Path,
+    env: &[(String, String)],
+) -> Result<(), HooksError> {
+    let (program, args) = login_shell_run(shell, script, env);
     let args: Vec<&str> = args.iter().map(String::as_str).collect();
-    runner.run(cwd, &program, &args)
+    let out = runner.run(Some(cwd), &program, &args)?;
+    if !out.success() {
+        return Err(HooksError::ScriptFailed {
+            script: script.to_path_buf(),
+            status: out.status,
+            stderr: out.stderr,
+        });
+    }
+    Ok(())
 }
 
 fn run_scripts<R: CommandRunner>(
@@ -832,20 +950,25 @@ fn run_scripts<R: CommandRunner>(
     scripts: &[PathBuf],
     env: &HookEnv,
 ) -> Result<(), HooksError> {
+    run_scripts_in(&crate::login_shell::LoginShell::current(), runner, scripts, env)
+}
+
+/// `env` as the variables a hook gets, in a stable order.
+fn hook_env_vars(env: &HookEnv) -> Vec<(String, String)> {
+    let mut vars: Vec<(String, String)> = env.to_map().into_iter().collect();
+    vars.sort();
+    vars
+}
+
+fn run_scripts_in<R: CommandRunner>(
+    shell: &crate::login_shell::LoginShell,
+    runner: &R,
+    scripts: &[PathBuf],
+    env: &HookEnv,
+) -> Result<(), HooksError> {
+    let vars = hook_env_vars(env);
     for script in scripts {
-        let mut exports = String::new();
-        for (k, v) in env.to_map() {
-            exports.push_str(&format!("export {k}={}; ", shell_quote(&v)));
-        }
-        let cmdline = format!("{exports}exec {}", shell_quote(&script.to_string_lossy()));
-        let out = run_in_login_shell(runner, Some(&env.worktree), &cmdline)?;
-        if !out.success() {
-            return Err(HooksError::ScriptFailed {
-                script: script.clone(),
-                status: out.status,
-                stderr: out.stderr,
-            });
-        }
+        run_script_in(shell, runner, &env.worktree, script, &vars)?;
     }
     Ok(())
 }
@@ -863,33 +986,105 @@ impl TaskHooks {
     /// agent included) can write them, so they run only once their exact
     /// content has been approved ([`HookTrust::approve`]).
     pub fn load_trusted(data_dir: &Path, task_slug: &str) -> Result<Self, HooksError> {
-        let hooks = Self::load(data_dir, task_slug);
+        Self::load_trusted_bytes(data_dir, task_slug).map(|(hooks, _)| hooks)
+    }
+
+    /// [`Self::load_trusted`], with each script's bytes exactly as the
+    /// approval check hashed them. Run those ([`Self::approved_copies`]),
+    /// not the files: the scripts sit in the task folder, and one edited
+    /// after the check would otherwise run unapproved.
+    ///
+    /// Each script is read from the task folder (opened without following a
+    /// link at it) only if it is a plain file there of at most
+    /// [`MAX_SCRIPT_BYTES`]. One that is there but isn't (a link, a pipe, a
+    /// larger file) is an error, never a script with nothing to approve.
+    pub fn load_trusted_bytes(
+        data_dir: &Path,
+        task_slug: &str,
+    ) -> Result<(Self, ScriptBytes), HooksError> {
+        let (hooks, folder) = Self::load_from(data_dir, task_slug)?;
         let scripts: Vec<PathBuf> = hooks.setup.iter().chain(&hooks.teardown).cloned().collect();
-        if scripts.is_empty() {
-            return Ok(hooks);
-        }
+        let Some(folder) = folder.filter(|_| !scripts.is_empty()) else {
+            return Ok((hooks, ScriptBytes::default()));
+        };
         let dir = data_dir.join("tasks").join(task_slug);
         let key = format!("task:{}", dir.display());
-        let print = print_of(scripts.iter().map(|s| (s.to_string_lossy().into_owned(), fs::read(s).ok())));
-        if HookTrust::load(data_dir).repos.get(&key) == Some(&print) {
-            return Ok(hooks);
+        let read = |script: &PathBuf| -> io::Result<(PathBuf, Option<Vec<u8>>)> {
+            let name = script.file_name().unwrap_or_default();
+            match folder.read_capped(name, MAX_SCRIPT_BYTES) {
+                Ok(bytes) => Ok((script.clone(), Some(bytes))),
+                Err(e) if e.kind() == io::ErrorKind::NotFound => Ok((script.clone(), None)),
+                Err(e) => Err(unreadable(script, e)),
+            }
+        };
+        let bytes = ScriptBytes(scripts.iter().map(read).collect::<io::Result<_>>()?);
+        let print = print_of(
+            bytes
+                .0
+                .iter()
+                .map(|(s, b)| (s.to_string_lossy().into_owned(), b.clone())),
+        );
+        let trust = HookTrust::load(data_dir);
+        if trust.repos.get(&key) == Some(&print) {
+            return Ok((hooks, bytes));
         }
         Err(HooksError::Untrusted {
             repo_root: dir,
             scripts,
+            review: Box::new(trust.review(&key, &bytes)),
             key,
             print,
         })
     }
 
+    /// These hooks with each script swapped for a copy of its approved
+    /// bytes in `dir` ([`copy_approved_scripts`]), to run in its place.
+    pub fn approved_copies(&self, bytes: &ScriptBytes, dir: &Path) -> Result<Self, HooksError> {
+        let scripts: Vec<PathBuf> = self.setup.iter().chain(&self.teardown).cloned().collect();
+        let mut copies = copy_approved_scripts(dir, &scripts, bytes)?.into_iter().map(|c| c.copy);
+        Ok(TaskHooks {
+            setup: self.setup.as_ref().and_then(|_| copies.next()),
+            teardown: self.teardown.as_ref().and_then(|_| copies.next()),
+        })
+    }
+
+    /// The task's scripts: anything at `setup.sh` or `teardown.sh` in its
+    /// folder counts (a link or a pipe included, so the approval check
+    /// refuses it rather than skipping it). None for a task folder that is
+    /// missing or not a plain folder, or a slug that is not one plain name.
     pub fn load(data_dir: &Path, task_slug: &str) -> Self {
-        let dir = data_dir.join("tasks").join(task_slug);
-        let setup = dir.join("setup.sh");
-        let teardown = dir.join("teardown.sh");
-        TaskHooks {
-            setup: setup.is_file().then_some(setup),
-            teardown: teardown.is_file().then_some(teardown),
+        Self::load_from(data_dir, task_slug)
+            .map(|(hooks, _)| hooks)
+            .unwrap_or_default()
+    }
+
+    /// [`Self::load`], with the task folder it looked in (`None` when it is
+    /// missing). A slug that is not one plain name, or a task folder that
+    /// is not a plain folder, is an error.
+    fn load_from(
+        data_dir: &Path,
+        task_slug: &str,
+    ) -> io::Result<(Self, Option<crate::private_files::PrivateDir>)> {
+        if !crate::tasks::is_valid_task_slug(task_slug) {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                format!("{task_slug:?} is not a task folder name"),
+            ));
         }
+        let tasks_root = data_dir.join("tasks");
+        let folder =
+            match crate::private_files::PrivateDir::open_existing(&tasks_root, Path::new(task_slug)) {
+                Ok(folder) => folder,
+                Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok((Self::default(), None)),
+                Err(e) => return Err(e),
+            };
+        let dir = tasks_root.join(task_slug);
+        let at = |name: &str| folder.exists(name).then(|| dir.join(name));
+        let hooks = TaskHooks {
+            setup: at("setup.sh"),
+            teardown: at("teardown.sh"),
+        };
+        Ok((hooks, Some(folder)))
     }
 
     pub fn setup_shell_command(&self, member_paths: &[(String, PathBuf)]) -> Option<String> {
@@ -964,16 +1159,31 @@ fn run_task_script<R: CommandRunner>(
     cwd: &Path,
     member_paths: &[(String, PathBuf)],
 ) -> Result<(), HooksError> {
-    let cmdline = task_hook_command(script, member_paths);
-    let out = run_in_login_shell(runner, Some(cwd), &cmdline)?;
-    if !out.success() {
-        return Err(HooksError::ScriptFailed {
-            script: script.to_path_buf(),
-            status: out.status,
-            stderr: out.stderr,
-        });
-    }
-    Ok(())
+    run_task_script_in(&crate::login_shell::LoginShell::current(), runner, script, cwd, member_paths)
+}
+
+/// `HARNESS_MEMBER_<REPO>` for each member, its worktree path the value.
+fn member_env_vars(member_paths: &[(String, PathBuf)]) -> Vec<(String, String)> {
+    member_paths
+        .iter()
+        .map(|(repo, path)| (member_env_key(repo), path.to_string_lossy().into_owned()))
+        .collect()
+}
+
+fn run_task_script_in<R: CommandRunner>(
+    shell: &crate::login_shell::LoginShell,
+    runner: &R,
+    script: &Path,
+    cwd: &Path,
+    member_paths: &[(String, PathBuf)],
+) -> Result<(), HooksError> {
+    run_script_in(shell, runner, cwd, script, &member_env_vars(member_paths))
+}
+
+/// A script run as it is on disk, for tests of the runner's shape.
+#[cfg(test)]
+fn itself(script: PathBuf) -> ApprovedScript {
+    ApprovedScript { source: script.clone(), copy: script }
 }
 
 #[cfg(test)]
@@ -1233,7 +1443,7 @@ mod tests {
             home_worktree: Some(tmp.path().to_path_buf()),
         };
         let runner = tmp.path().join("run.sh");
-        write_visible_setup_runner(&runner, None, &[], &[(env.clone(), vec![script])], None).unwrap();
+        write_visible_setup_runner(&runner, None, &[], &[(env.clone(), vec![itself(script)])], None).unwrap();
         let body = fs::read_to_string(&runner).unwrap();
         assert!(body.contains("=== openOrchestra setup ==="));
         assert!(body.contains("hi-from-setup") || body.contains("setup.sh"));
@@ -1289,7 +1499,7 @@ mod tests {
             home_worktree: None,
         };
         let runner = tmp.path().join("run.sh");
-        write_visible_setup_runner(&runner, None, &[], &[(env, vec![script])], None).unwrap();
+        write_visible_setup_runner(&runner, None, &[], &[(env, vec![itself(script)])], None).unwrap();
 
         let out = std::process::Command::new("sh")
             .arg(&runner)
@@ -1436,6 +1646,45 @@ mod tests {
 pub struct HookTrust {
     #[serde(default)]
     repos: std::collections::BTreeMap<String, String>,
+    #[serde(default, skip_serializing_if = "HashMap::is_empty")]
+    texts: HashMap<String, HashMap<PathBuf, String>>,
+}
+
+/// Maximum total script text kept for one approval.
+const MAX_REVIEW_BYTES: usize = 128 * 1024;
+
+/// The largest hook script (or hooks file) the app reads to approve or run.
+const MAX_SCRIPT_BYTES: u64 = 4 * 1024 * 1024;
+
+#[derive(Debug, Default, Clone)]
+pub struct ScriptReview {
+    pub scripts: Vec<ReviewedScript>,
+    pub previous_approval: bool,
+}
+
+#[derive(Debug, Clone)]
+pub struct ReviewedScript {
+    pub path: PathBuf,
+    pub text: Option<String>,
+    pub diff: Option<String>,
+}
+
+fn changed_lines(old: &str, new: &str) -> String {
+    let old: Vec<_> = old.split_inclusive('\n').collect();
+    let new: Vec<_> = new.split_inclusive('\n').collect();
+    let prefix = old.iter().zip(&new).take_while(|(a,b)| a == b).count();
+    let old = &old[prefix..];
+    let new = &new[prefix..];
+    let suffix = old.iter().rev().zip(new.iter().rev()).take_while(|(a,b)| a == b).count();
+    let mut changes = String::new();
+    for (marker, lines) in [("- ", &old[..old.len()-suffix]), ("+ ", &new[..new.len()-suffix])] {
+        for line in lines {
+            changes.push_str(marker);
+            changes.push_str(line);
+            if !line.ends_with('\n') { changes.push_str("\n\\ No newline at end of file\n"); }
+        }
+    }
+    changes
 }
 
 impl HookTrust {
@@ -1455,20 +1704,54 @@ impl HookTrust {
     /// print, so it is asked about again.
     pub fn approve(data_dir: &Path, key: &str, print: &str) -> Result<(), HooksError> {
         let mut trust = Self::load(data_dir);
+        trust.texts.remove(key);
         trust.repos.insert(key.to_string(), print.to_string());
+        trust.save(data_dir)
+    }
+
+    fn review(&self, key: &str, bytes: &ScriptBytes) -> ScriptReview {
+        // A script the dialog can't show as it runs has no preview: control
+        // characters and the direction overrides that reorder what is shown.
+        fn hides_text(c: char) -> bool {
+            (c.is_control() && !matches!(c, '\n' | '\r' | '\t'))
+                || matches!(c, '\u{61C}' | '\u{200E}' | '\u{200F}' | '\u{202A}'..='\u{202E}' | '\u{2066}'..='\u{2069}')
+        }
+        let mut left = MAX_REVIEW_BYTES;
+        let mut seen = std::collections::HashSet::new();
+        let mut scripts = Vec::new();
+        for (path, bytes) in &bytes.0 {
+            if !seen.insert(path) { continue; }
+            let text = bytes.as_deref().filter(|b| b.len() <= left)
+                .and_then(|b| std::str::from_utf8(b).ok())
+                .filter(|s| !s.chars().any(hides_text));
+            let old = self.texts.get(key).and_then(|texts| texts.get(path));
+            let diff = old.zip(text).map(|(old, new)| changed_lines(old, new));
+            left -= text.map_or(0, str::len);
+            scripts.push(ReviewedScript { path: path.clone(), text: text.map(str::to_owned), diff });
+        }
+        ScriptReview { scripts, previous_approval: self.repos.contains_key(key) }
+    }
+
+    pub fn approve_review(data_dir: &Path, key: &str, print: &str, review: &ScriptReview) -> Result<(), HooksError> {
+        let mut trust = Self::load(data_dir);
+        let mut texts = HashMap::new();
+        let mut left = MAX_REVIEW_BYTES;
+        for script in &review.scripts {
+            if let Some(text) = &script.text {
+                left = left.checked_sub(text.len()).ok_or_else(|| HooksError::Parse("script preview too large".into()))?;
+                texts.insert(script.path.clone(), text.clone());
+            }
+        }
+        trust.texts.insert(key.into(), texts);
+        trust.repos.insert(key.into(), print.into());
         trust.save(data_dir)
     }
 
     fn save(&self, data_dir: &Path) -> Result<(), HooksError> {
         let path = Self::path(data_dir);
-        if let Some(parent) = path.parent() {
-            fs::create_dir_all(parent)?;
-        }
         let text = serde_json::to_string_pretty(self)
             .map_err(|e| HooksError::Parse(format!("serialize trust: {e}")))?;
-        let tmp = path.with_extension("json.tmp");
-        fs::write(&tmp, text)?;
-        fs::rename(&tmp, &path)?;
+        os_compat::private_fs::write_private(&path, text.as_bytes())?;
         Ok(())
     }
 
@@ -1481,8 +1764,8 @@ impl HookTrust {
     }
 
     pub fn is_trusted(&self, repo_root: &Path, cfg: &HooksConfig) -> bool {
-        self.repos.get(&Self::key(repo_root))
-            == Some(&fingerprint(&committed_hooks_path(repo_root), cfg))
+        let print = fingerprint(&committed_hooks_path(repo_root), cfg);
+        print.is_ok_and(|print| self.repos.get(&Self::key(repo_root)) == Some(&print))
     }
 
     /// Approve the committed hooks exactly as they are on disk now.
@@ -1493,7 +1776,7 @@ impl HookTrust {
         let mut trust = Self::load(data_dir);
         trust.repos.insert(
             Self::key(repo_root),
-            fingerprint(&committed_hooks_path(repo_root), &cfg),
+            fingerprint(&committed_hooks_path(repo_root), &cfg)?,
         );
         trust.save(data_dir)
     }
@@ -1503,23 +1786,24 @@ impl HookTrust {
 /// made before the local layer was approved too were) and each script it
 /// names, in order (setup, teardown, start, stop). A missing script hashes as
 /// missing, so creating it later changes the print. Without start or stop
-/// scripts the parts are the ones builds before them hashed.
-fn fingerprint(file: &Path, cfg: &HooksConfig) -> String {
-    fingerprint_read(file, cfg).0
+/// scripts the parts are the ones builds before them hashed. A file that is
+/// there but can't be read ([`read_hook_file`]) is an error, never hashed.
+fn fingerprint(file: &Path, cfg: &HooksConfig) -> io::Result<String> {
+    fingerprint_read(file, cfg).map(|(print, _)| print)
 }
 
 /// [`fingerprint`], with each script's bytes as it read them.
-fn fingerprint_read(file: &Path, cfg: &HooksConfig) -> (String, ScriptBytes) {
+fn fingerprint_read(file: &Path, cfg: &HooksConfig) -> io::Result<(String, ScriptBytes)> {
     let scripts: Vec<(PathBuf, Option<Vec<u8>>)> = cfg
         .all_scripts()
-        .map(|script| (script.clone(), fs::read(script).ok()))
-        .collect();
-    let parts = std::iter::once(("hooks.toml".to_string(), fs::read(file).ok())).chain(
+        .map(|script| Ok((script.clone(), read_hook_file(script)?)))
+        .collect::<io::Result<_>>()?;
+    let parts = std::iter::once(("hooks.toml".to_string(), read_hook_file(file)?)).chain(
         scripts
             .iter()
             .map(|(script, bytes)| (script.to_string_lossy().into_owned(), bytes.clone())),
     );
-    (print_of(parts), ScriptBytes(scripts))
+    Ok((print_of(parts), ScriptBytes(scripts)))
 }
 
 /// Each script an approval check read, with its bytes (`None` when it was
@@ -1662,7 +1946,7 @@ mod trust_tests {
         fs::create_dir_all(&dir).unwrap();
         fs::write(dir.join("setup.sh"), "echo setup\n").unwrap();
         fs::write(dir.join("teardown.sh"), "echo teardown\n").unwrap();
-        let Err(HooksError::Untrusted { repo_root, scripts, key, print }) = TaskHooks::load_trusted(data, "t")
+        let Err(HooksError::Untrusted { repo_root, scripts, key, print, .. }) = TaskHooks::load_trusted(data, "t")
         else {
             panic!("task scripts ran unapproved");
         };
@@ -1843,7 +2127,7 @@ mod env_phase_tests {
     fn the_setup_runner_writes_its_done_file_only_when_asked() {
         let tmp = tempfile::tempdir().unwrap();
         let script = exec_script(tmp.path(), "#!/bin/sh\nexit 4\n");
-        let members = [(setup_env(tmp.path()), vec![script])];
+        let members = [(setup_env(tmp.path()), vec![itself(script)])];
         let done = tmp.path().join("sub").join(".setup-exit");
         let runner = tmp.path().join("run.sh");
         write_visible_setup_runner(&runner, None, &[], &members, Some(&done)).unwrap();
@@ -1857,5 +2141,606 @@ mod env_phase_tests {
         fs::remove_file(&done).unwrap();
         std::process::Command::new("sh").arg(&plain).output().unwrap();
         assert!(!done.exists());
+    }
+}
+
+/// Setup and teardown run the bytes that were approved, from copies only
+/// the app writes; the runner and its status file are new private files.
+#[cfg(all(test, unix))]
+mod approved_copy_tests {
+    use super::*;
+    use std::os::unix::fs::{symlink, PermissionsExt};
+    use std::sync::Mutex;
+
+    /// Records each command line instead of running it.
+    #[derive(Default)]
+    struct Recorder(Mutex<Vec<String>>);
+
+    impl CommandRunner for Recorder {
+        fn run(&self, _cwd: Option<&Path>, _program: &str, args: &[&str]) -> io::Result<CommandOutput> {
+            self.0.lock().unwrap().push(args.join(" "));
+            Ok(CommandOutput { status: Some(0), stdout: String::new(), stderr: String::new() })
+        }
+    }
+
+    fn mode(path: &Path) -> u32 {
+        fs::symlink_metadata(path).unwrap().permissions().mode() & 0o777
+    }
+
+    fn env(dir: &Path) -> HookEnv {
+        HookEnv {
+            repo_root: dir.to_path_buf(),
+            worktree: dir.to_path_buf(),
+            branch: "b".into(),
+            task_slug: "t".into(),
+            task_id: None,
+            home_worktree: None,
+        }
+    }
+
+    /// Task `t` with approved setup and teardown scripts.
+    fn approved_task(data: &Path) -> PathBuf {
+        let dir = data.join("tasks").join("t");
+        fs::create_dir_all(&dir).unwrap();
+        fs::write(dir.join("setup.sh"), "echo approved setup\n").unwrap();
+        fs::write(dir.join("teardown.sh"), "echo approved teardown\n").unwrap();
+        let Err(HooksError::Untrusted { key, print, .. }) = TaskHooks::load_trusted(data, "t") else {
+            panic!("expected an approval request");
+        };
+        HookTrust::approve(data, &key, &print).unwrap();
+        dir
+    }
+
+    #[test]
+    fn task_setup_and_teardown_run_the_approved_bytes_after_an_edit() {
+        let tmp = tempfile::tempdir().unwrap();
+        let data = tmp.path();
+        let dir = approved_task(data);
+        let (hooks, bytes) = TaskHooks::load_trusted_bytes(data, "t").unwrap();
+        // Edited between the check and the run.
+        fs::write(dir.join("setup.sh"), "echo edited\n").unwrap();
+        fs::write(dir.join("teardown.sh"), "echo edited\n").unwrap();
+        let copies = hooks.approved_copies(&bytes, &data.join("copies")).unwrap();
+        let setup = copies.setup.clone().unwrap();
+        let teardown = copies.teardown.clone().unwrap();
+        assert!(!setup.starts_with(&dir) && !teardown.starts_with(&dir));
+        assert_eq!(fs::read(&setup).unwrap(), b"echo approved setup\n");
+        assert_eq!(fs::read(&teardown).unwrap(), b"echo approved teardown\n");
+        assert_eq!(mode(&setup), 0o700);
+        assert_eq!(mode(data.join("copies").as_path()), 0o700);
+
+        let recorder = Recorder::default();
+        copies.run_setup(&recorder, &dir, &[]).unwrap();
+        copies.run_teardown(&recorder, &dir, &[]).unwrap();
+        let lines = recorder.0.lock().unwrap().clone();
+        assert!(lines[0].contains(&*setup.to_string_lossy()), "{lines:?}");
+        assert!(lines[1].contains(&*teardown.to_string_lossy()), "{lines:?}");
+        assert!(lines.iter().all(|l| !l.contains(&*dir.to_string_lossy())), "{lines:?}");
+
+        // And the edit asks again next time.
+        assert!(matches!(TaskHooks::load_trusted(data, "t"), Err(HooksError::Untrusted { .. })));
+    }
+
+    #[test]
+    fn project_scripts_run_from_approved_copies() {
+        let tmp = tempfile::tempdir().unwrap();
+        let repo = tmp.path().join("repo");
+        let data = tmp.path().join("data");
+        fs::create_dir_all(repo_scripts_dir(&repo)).unwrap();
+        fs::write(
+            committed_hooks_path(&repo),
+            "[setup]\nscripts = [\"scripts/setup.sh\"]\n[teardown]\nscripts = [\"scripts/down.sh\"]\n",
+        )
+        .unwrap();
+        fs::write(repo_scripts_dir(&repo).join("setup.sh"), "echo approved\n").unwrap();
+        fs::write(repo_scripts_dir(&repo).join("down.sh"), "echo approved down\n").unwrap();
+        HookTrust::trust(&data, &repo).unwrap();
+        let (cfg, bytes) = HooksConfig::load_trusted_bytes(&repo, &data, "repo").unwrap();
+        fs::write(&cfg.setup[0], "echo edited\n").unwrap();
+        let copies = copy_approved_scripts(&data.join("c"), &cfg.setup, &bytes).unwrap();
+        assert_eq!(copies[0].source, cfg.setup[0]);
+        assert_ne!(copies[0].copy, cfg.setup[0]);
+        assert_eq!(fs::read(&copies[0].copy).unwrap(), b"echo approved\n");
+        assert_eq!(mode(&copies[0].copy), 0o700);
+
+        // Teardown runs its copy, not the file.
+        let down = copy_approved_scripts(&data.join("d"), &cfg.teardown, &bytes).unwrap();
+        let run = HooksConfig { teardown: vec![down[0].copy.clone()], ..Default::default() };
+        let recorder = Recorder::default();
+        run.run_teardown(&recorder, &env(tmp.path())).unwrap();
+        let lines = recorder.0.lock().unwrap().clone();
+        assert!(lines[0].contains(&*down[0].copy.to_string_lossy()), "{lines:?}");
+
+        // A script missing when checked has nothing approved to run.
+        let missing = repo_scripts_dir(&repo).join("gone.sh");
+        let bytes = ScriptBytes(vec![(missing.clone(), None)]);
+        assert!(copy_approved_scripts(&data.join("e"), &[missing], &bytes).is_err());
+    }
+
+    #[test]
+    fn copies_replace_whatever_was_in_their_folder() {
+        let tmp = tempfile::tempdir().unwrap();
+        let dir = tmp.path().join("copies");
+        fs::create_dir_all(&dir).unwrap();
+        let outside = tmp.path().join("outside.txt");
+        fs::write(&outside, "untouched").unwrap();
+        symlink(&outside, dir.join("0-setup.sh")).unwrap();
+        let script = tmp.path().join("setup.sh");
+        let bytes = ScriptBytes(vec![(script.clone(), Some(b"echo ok\n".to_vec()))]);
+        let copies = copy_approved_scripts(&dir, &[script], &bytes).unwrap();
+        assert_eq!(fs::read_to_string(&outside).unwrap(), "untouched");
+        assert_eq!(fs::read(&copies[0].copy).unwrap(), b"echo ok\n");
+        assert!(!fs::symlink_metadata(&copies[0].copy).unwrap().file_type().is_symlink());
+    }
+
+    #[test]
+    fn the_runner_names_the_approved_script_and_runs_the_copy() {
+        let script = ApprovedScript {
+            source: PathBuf::from("/repo/scripts/setup.sh"),
+            copy: PathBuf::from("/data/copies/0-setup.sh"),
+        };
+        let body = format_visible_setup_runner(None, &[], &[(env(Path::new("/wt")), vec![script])], None);
+        assert!(body.contains("echo '  > /repo/scripts/setup.sh'"), "{body}");
+        assert!(body.contains("'/data/copies/0-setup.sh' || status=$?"), "{body}");
+        assert!(!body.contains("'/repo/scripts/setup.sh' ||"), "{body}");
+    }
+
+    #[test]
+    fn the_setup_line_quotes_the_runner_for_its_shell() {
+        let runner = Path::new("/data/it's\\here/setup-run.sh");
+        assert_eq!(
+            visible_setup_shell_line_for(runner, crate::login_shell::ShellFamily::Posix),
+            r"sh '/data/it'\''s\here/setup-run.sh'"
+        );
+        assert_eq!(
+            visible_setup_shell_line_for(runner, crate::login_shell::ShellFamily::Fish),
+            r"sh '/data/it\'s\\here/setup-run.sh'"
+        );
+        assert_eq!(
+            visible_setup_shell_line_for(runner, crate::login_shell::ShellFamily::Unknown),
+            r"sh '/data/it'\''s\here/setup-run.sh'"
+        );
+    }
+
+    #[test]
+    fn the_setup_runner_is_a_new_private_file() {
+        let tmp = tempfile::tempdir().unwrap();
+        let outside = tmp.path().join("outside.txt");
+        fs::write(&outside, "untouched").unwrap();
+        let runner = tmp.path().join("setup-run.sh");
+        symlink(&outside, &runner).unwrap();
+        write_visible_setup_runner(&runner, None, &[], &[], None).unwrap();
+        assert_eq!(fs::read_to_string(&outside).unwrap(), "untouched");
+        assert!(!fs::symlink_metadata(&runner).unwrap().file_type().is_symlink());
+        assert_eq!(mode(&runner), 0o700);
+    }
+
+    #[test]
+    fn the_setup_status_file_is_private() {
+        let tmp = tempfile::tempdir().unwrap();
+        let done = tmp.path().join("setup-exit");
+        let runner = tmp.path().join("setup-run.sh");
+        write_visible_setup_runner(&runner, None, &[], &[], Some(&done)).unwrap();
+        let out = std::process::Command::new("sh").arg(&runner).output().unwrap();
+        assert!(out.status.success());
+        assert_eq!(fs::read_to_string(&done).unwrap().trim(), "0");
+        assert_eq!(mode(&done), 0o600);
+    }
+}
+
+#[cfg(test)]
+mod script_review_tests {
+    use super::*;
+
+    #[test]
+    fn approval_uses_the_text_shown_and_retains_it_for_the_next_diff() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = PathBuf::from("setup.sh");
+        let review = |text: &[u8]| {
+            HookTrust::load(dir.path()).review("repo", &ScriptBytes(vec![(path.clone(), Some(text.to_vec()))]))
+        };
+        let first = review(b"one\ntwo\n");
+        assert_eq!(first.scripts[0].text.as_deref(), Some("one\ntwo\n"));
+        HookTrust::approve_review(dir.path(), "repo", "first", &first).unwrap();
+        let next = review(b"one\nthree\n");
+        assert_eq!(next.scripts[0].diff.as_deref(), Some("- two\n+ three\n"));
+        assert!(review(b"a\0b").scripts[0].text.is_none());
+        assert!(review("echo hi \u{202E}#\n".as_bytes()).scripts[0].text.is_none());
+        assert!(review("x=1 \u{2066}y\u{2069}\n".as_bytes()).scripts[0].text.is_none());
+        assert!(review(&vec![b'a'; MAX_REVIEW_BYTES + 1]).scripts[0].text.is_none());
+    }
+}
+
+/// Scripts and hooks files are read for approval only when they are plain
+/// files within a cap. One that is there but can't be read that way is an
+/// error: it is never shown as approvable and never runs.
+#[cfg(all(test, unix))]
+mod bounded_read_tests {
+    use super::*;
+    use std::os::unix::fs::symlink;
+    use std::sync::mpsc;
+    use std::time::Duration;
+
+    /// `f`'s answer, or a failure if it takes longer than a few seconds
+    /// (a read that waits on a pipe never answers).
+    fn within_seconds<T: Send + 'static>(f: impl FnOnce() -> T + Send + 'static) -> T {
+        let (tx, rx) = mpsc::channel();
+        std::thread::spawn(move || {
+            let _ = tx.send(f());
+        });
+        rx.recv_timeout(Duration::from_secs(5)).expect("the read waited on a pipe")
+    }
+
+    fn mkfifo(path: &Path) {
+        let made = std::process::Command::new("mkfifo").arg(path).status().unwrap();
+        assert!(made.success());
+    }
+
+    fn oversized(path: &Path) {
+        fs::File::create(path).unwrap().set_len(MAX_SCRIPT_BYTES + 1).unwrap();
+    }
+
+    /// A hooks error that is neither "nothing to approve" nor an approval
+    /// request.
+    fn refused<T: std::fmt::Debug>(result: Result<T, HooksError>) -> bool {
+        matches!(result, Err(HooksError::Io(_)))
+    }
+
+    fn task_dir(data: &Path) -> PathBuf {
+        let dir = data.join("tasks").join("t");
+        fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    fn repo_with(data_root: &Path, script: impl FnOnce(&Path)) -> (PathBuf, PathBuf) {
+        let repo = data_root.join("repo");
+        let data = data_root.join("data");
+        fs::create_dir_all(repo_scripts_dir(&repo)).unwrap();
+        fs::write(committed_hooks_path(&repo), "[setup]\nscripts = [\"scripts/setup.sh\"]\n").unwrap();
+        script(&repo_scripts_dir(&repo).join("setup.sh"));
+        (repo, data)
+    }
+
+    /// Approvals made before reads were bounded still hold: the print of
+    /// a plain script is the same SHA-256 as ever.
+    #[test]
+    fn the_print_of_a_plain_script_is_unchanged() {
+        assert_eq!(
+            print_of([
+                ("hooks.toml".to_string(), Some(b"[setup]\n".to_vec())),
+                ("/a/setup.sh".to_string(), Some(b"echo hi\n".to_vec())),
+                ("/a/gone.sh".to_string(), None),
+            ]),
+            PINNED_PRINT
+        );
+        let tmp = tempfile::tempdir().unwrap();
+        let dir = task_dir(tmp.path());
+        fs::write(dir.join("setup.sh"), "echo setup\n").unwrap();
+        let Err(HooksError::Untrusted { print, .. }) = TaskHooks::load_trusted(tmp.path(), "t") else {
+            panic!("expected an approval request");
+        };
+        let label = dir.join("setup.sh").to_string_lossy().into_owned();
+        assert_eq!(print, print_of([(label, Some(b"echo setup\n".to_vec()))]));
+
+        let (repo, data) = repo_with(tmp.path(), |s| fs::write(s, "echo repo\n").unwrap());
+        let Err(HooksError::Untrusted { print, .. }) = HooksConfig::load_trusted(&repo, &data, "repo") else {
+            panic!("expected an approval request");
+        };
+        let toml = fs::read(committed_hooks_path(&repo)).unwrap();
+        let label = repo_scripts_dir(&repo).join("setup.sh").to_string_lossy().into_owned();
+        assert_eq!(
+            print,
+            print_of([("hooks.toml".to_string(), Some(toml)), (label, Some(b"echo repo\n".to_vec()))])
+        );
+    }
+
+    /// What `print_of` gave for the parts above before reads were bounded.
+    const PINNED_PRINT: &str = "b58edaf9da66875bb53f6cbb8c42d073cdf9abd1d9113a02bd826d380f644144";
+
+    #[test]
+    fn a_pipe_at_a_task_script_is_refused_without_waiting() {
+        let tmp = tempfile::tempdir().unwrap();
+        mkfifo(&task_dir(tmp.path()).join("setup.sh"));
+        let data = tmp.path().to_path_buf();
+        assert!(refused(within_seconds(move || TaskHooks::load_trusted_bytes(&data, "t"))));
+    }
+
+    #[test]
+    fn an_oversized_task_script_is_refused() {
+        let tmp = tempfile::tempdir().unwrap();
+        oversized(&task_dir(tmp.path()).join("teardown.sh"));
+        assert!(refused(TaskHooks::load_trusted_bytes(tmp.path(), "t")));
+    }
+
+    #[test]
+    fn a_link_at_a_task_script_is_not_followed() {
+        let tmp = tempfile::tempdir().unwrap();
+        let elsewhere = tmp.path().join("elsewhere.sh");
+        fs::write(&elsewhere, "echo elsewhere\n").unwrap();
+        symlink(&elsewhere, task_dir(tmp.path()).join("setup.sh")).unwrap();
+        assert!(refused(TaskHooks::load_trusted_bytes(tmp.path(), "t")));
+    }
+
+    #[test]
+    fn a_task_with_a_bad_slug_has_no_scripts_to_run() {
+        let tmp = tempfile::tempdir().unwrap();
+        let dir = tmp.path().join("tasks").join(".app");
+        fs::create_dir_all(&dir).unwrap();
+        fs::write(dir.join("setup.sh"), "echo hi\n").unwrap();
+        assert!(TaskHooks::load(tmp.path(), ".app").setup.is_none());
+        assert!(refused(TaskHooks::load_trusted_bytes(tmp.path(), ".app")));
+    }
+
+    #[test]
+    fn a_pipe_at_a_project_script_or_hooks_file_is_refused_without_waiting() {
+        let tmp = tempfile::tempdir().unwrap();
+        let (repo, data) = repo_with(tmp.path(), mkfifo);
+        assert!(refused(within_seconds(move || HooksConfig::load_trusted_bytes(&repo, &data, "repo"))));
+
+        let tmp = tempfile::tempdir().unwrap();
+        let (repo, data) = repo_with(tmp.path(), |s| fs::write(s, "echo hi\n").unwrap());
+        fs::remove_file(committed_hooks_path(&repo)).unwrap();
+        mkfifo(&committed_hooks_path(&repo));
+        let result = within_seconds(move || HooksConfig::load_trusted_bytes(&repo, &data, "repo"));
+        assert!(refused(result));
+    }
+
+    #[test]
+    fn an_oversized_project_script_is_refused() {
+        let tmp = tempfile::tempdir().unwrap();
+        let (repo, data) = repo_with(tmp.path(), oversized);
+        assert!(refused(HooksConfig::load_trusted_bytes(&repo, &data, "repo")));
+        assert!(refused(HookTrust::trust(&data, &repo)));
+    }
+
+    /// A project script that is a link inside its folder reads as before.
+    #[test]
+    fn a_linked_project_script_inside_its_folder_still_reads() {
+        let tmp = tempfile::tempdir().unwrap();
+        let (repo, data) = repo_with(tmp.path(), |s| {
+            let real = s.with_file_name("real.sh");
+            fs::write(&real, "echo real\n").unwrap();
+            symlink(&real, s).unwrap();
+        });
+        let Err(HooksError::Untrusted { key, print, review, .. }) =
+            HooksConfig::load_trusted_bytes(&repo, &data, "repo")
+        else {
+            panic!("expected an approval request");
+        };
+        assert_eq!(review.scripts[0].text.as_deref(), Some("echo real\n"));
+        HookTrust::approve(&data, &key, &print).unwrap();
+        let (cfg, bytes) = HooksConfig::load_trusted_bytes(&repo, &data, "repo").unwrap();
+        assert_eq!(bytes.get(&cfg.setup[0]).map(Vec::as_slice), Some(&b"echo real\n"[..]));
+    }
+
+    /// A listed script that isn't there is still "missing", as before.
+    #[test]
+    fn a_missing_project_script_is_still_missing() {
+        let tmp = tempfile::tempdir().unwrap();
+        let (repo, data) = repo_with(tmp.path(), |_| {});
+        let Err(HooksError::Untrusted { review, .. }) = HooksConfig::load_trusted_bytes(&repo, &data, "repo") else {
+            panic!("expected an approval request");
+        };
+        assert_eq!(review.scripts[0].text, None);
+    }
+}
+
+/// Setup and teardown run without a visible shell (teardown, setup without
+/// tmux) go through the user's login shell: each env value reaches the
+/// script exactly as given, under that shell's own quoting rules, and a
+/// shell whose rules aren't known gets no value on its line at all.
+#[cfg(test)]
+mod login_shell_hook_tests {
+    use super::*;
+    use crate::login_shell::{fish_quote, posix_quote, LoginShell, LAUNCH_ARG_PREFIX};
+
+    fn awkward() -> Vec<String> {
+        [
+            "it's",
+            r"a\'b",
+            r"ends\",
+            r"\\",
+            "\"double\" $HOME $(echo x) `echo y`",
+            "a; b && c | d",
+            "line one\nline two",
+            "* ? [a] ~ {a,b} !x #c",
+            "",
+        ]
+        .into_iter()
+        .map(String::from)
+        .collect()
+    }
+
+    fn vars(values: &[String]) -> Vec<(String, String)> {
+        values
+            .iter()
+            .enumerate()
+            .map(|(i, v)| (format!("HARNESS_V{i}"), v.clone()))
+            .collect()
+    }
+
+    #[test]
+    fn env_values_are_quoted_for_the_login_shell() {
+        let values = awkward();
+        let env = vars(&values);
+        let script = Path::new("/data/tasks/.app/t/scripts/0-setup.sh");
+
+        let (program, args) = login_shell_run(&LoginShell::new("/bin/zsh"), script, &env);
+        assert_eq!(program, "/bin/zsh");
+        assert_eq!(args[0], "-lic");
+        for (k, v) in &env {
+            assert!(args[1].contains(&format!("{k}={}", posix_quote(v))), "{k}: {}", args[1]);
+        }
+
+        let (program, args) = login_shell_run(&LoginShell::new("/usr/bin/fish"), script, &env);
+        assert_eq!(program, "/usr/bin/fish");
+        for (k, v) in &env {
+            assert!(args[1].contains(&format!("{k}={}", fish_quote(v))), "{k}: {}", args[1]);
+        }
+        assert!(args[1].ends_with(&fish_quote(&script.to_string_lossy())), "{}", args[1]);
+
+        // A shell whose quoting isn't known: values travel as `env`
+        // arguments, never through the shell's parser.
+        let (program, args) = login_shell_run(&LoginShell::new("/usr/bin/nu"), script, &env);
+        assert_eq!(program, "env");
+        let line = args.last().unwrap();
+        for value in values.iter().filter(|v| v.len() > 1) {
+            assert!(!line.contains(value.as_str()), "{value:?} in {line}");
+        }
+        for (i, value) in values.iter().enumerate() {
+            assert!(args.contains(&format!("{LAUNCH_ARG_PREFIX}{}={value}", i)), "{args:?}");
+        }
+        assert!(args.contains(&"/usr/bin/nu".to_string()), "{args:?}");
+    }
+
+    /// Runs commands for real, with a scratch home so no rc file of the
+    /// user's is read, and keeps what they print.
+    #[cfg(unix)]
+    struct Exec {
+        home: PathBuf,
+        out: std::sync::Mutex<Vec<String>>,
+    }
+
+    #[cfg(unix)]
+    impl CommandRunner for Exec {
+        fn run(&self, cwd: Option<&Path>, program: &str, args: &[&str]) -> io::Result<CommandOutput> {
+            let mut command = std::process::Command::new(program);
+            command
+                .args(args)
+                .env("HOME", &self.home)
+                .env("ZDOTDIR", &self.home)
+                .env("XDG_CONFIG_HOME", &self.home)
+                .env_remove("BASH_ENV")
+                .env_remove("ENV")
+                .stdin(std::process::Stdio::null());
+            if let Some(cwd) = cwd {
+                command.current_dir(cwd);
+            }
+            let out = command.output()?;
+            self.out.lock().unwrap().push(String::from_utf8_lossy(&out.stdout).into_owned());
+            Ok(CommandOutput {
+                status: out.status.code(),
+                stdout: String::from_utf8_lossy(&out.stdout).into_owned(),
+                stderr: String::from_utf8_lossy(&out.stderr).into_owned(),
+            })
+        }
+    }
+
+    #[cfg(unix)]
+    fn find_shell(name: &str) -> Option<PathBuf> {
+        let path = Path::new(name);
+        if path.is_absolute() {
+            return path.is_file().then(|| path.to_path_buf());
+        }
+        std::env::split_paths(&std::env::var_os("PATH").unwrap_or_default())
+            .map(|dir| dir.join(name))
+            .find(|p| p.is_file())
+    }
+
+    /// The login shells present to try: POSIX ones, fish, and bash under a
+    /// name the app doesn't know (so its values go through `env`).
+    #[cfg(unix)]
+    fn shells(dir: &Path) -> Vec<LoginShell> {
+        let mut shells = Vec::new();
+        for name in ["/bin/sh", "bash", "zsh", "fish"] {
+            match find_shell(name) {
+                Some(path) => shells.push(LoginShell::new(path.to_string_lossy())),
+                None if name == "fish" => assert!(
+                    std::env::var_os("OO_REQUIRE_FISH").is_none(),
+                    "OO_REQUIRE_FISH is set but fish is not on PATH"
+                ),
+                None => eprintln!("{name} not installed; skipped"),
+            }
+        }
+        let bash = find_shell("bash").unwrap_or_else(|| PathBuf::from("/bin/sh"));
+        let odd = dir.join("oddshell");
+        std::os::unix::fs::symlink(bash, &odd).unwrap();
+        let odd = LoginShell::new(odd.to_string_lossy());
+        assert_eq!(odd.family(), crate::login_shell::ShellFamily::Unknown);
+        shells.push(odd);
+        shells
+    }
+
+    /// What the script prints before the values, so whatever an
+    /// interactive shell prints as it starts is told apart from them.
+    #[cfg(unix)]
+    const MARK: &str = "oo-hook-values";
+
+    /// A script (in a folder whose name needs quoting) that prints
+    /// [`MARK`], then the variables `names`, each NUL-terminated.
+    #[cfg(unix)]
+    fn printing_script(dir: &Path, names: &[&str]) -> PathBuf {
+        use std::os::unix::fs::PermissionsExt;
+        let folder = dir.join("it's a \"dir\"");
+        fs::create_dir_all(&folder).unwrap();
+        let script = folder.join("print env.sh");
+        let words: Vec<String> = names.iter().map(|n| format!("\"${n}\"")).collect();
+        fs::write(&script, format!("#!/bin/sh\nprintf '%s\\0' {MARK} {}\n", words.join(" "))).unwrap();
+        fs::set_permissions(&script, fs::Permissions::from_mode(0o755)).unwrap();
+        script
+    }
+
+    #[cfg(unix)]
+    fn printed(out: &str) -> Vec<String> {
+        // Only what follows the mark: an interactive shell may print
+        // something of its own as it starts.
+        let start = out.find(&format!("{MARK}\0")).unwrap_or_else(|| panic!("no mark in {out:?}"));
+        let mut words: Vec<String> = out[start + MARK.len() + 1..].split('\0').map(String::from).collect();
+        assert_eq!(words.pop().as_deref(), Some(""), "NUL-terminated: {out:?}");
+        words
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn task_script_env_round_trips_through_each_login_shell() {
+        let tmp = tempfile::tempdir().unwrap();
+        let home = tmp.path().join("home");
+        fs::create_dir_all(&home).unwrap();
+        let values = awkward();
+        let members: Vec<(String, PathBuf)> = values
+            .iter()
+            .enumerate()
+            .map(|(i, v)| (format!("repo{i}"), PathBuf::from(v)))
+            .collect();
+        let keys: Vec<String> = members.iter().map(|(r, _)| member_env_key(r)).collect();
+        let names: Vec<&str> = keys.iter().map(String::as_str).collect();
+        let script = printing_script(tmp.path(), &names);
+        for shell in shells(tmp.path()) {
+            let runner = Exec { home: home.clone(), out: Default::default() };
+            run_task_script_in(&shell, &runner, &script, tmp.path(), &members)
+                .unwrap_or_else(|e| panic!("{}: {e}", shell.program()));
+            let out = runner.out.lock().unwrap()[0].clone();
+            assert_eq!(printed(&out), values, "{}", shell.program());
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn project_script_env_round_trips_through_each_login_shell() {
+        let tmp = tempfile::tempdir().unwrap();
+        let home = tmp.path().join("home");
+        fs::create_dir_all(&home).unwrap();
+        let worktree = tmp.path().join("wt it's");
+        fs::create_dir_all(&worktree).unwrap();
+        let script = printing_script(tmp.path(), &["HARNESS_BRANCH", "HARNESS_TASK_SLUG", "HARNESS_WORKTREE"]);
+        let shells = shells(tmp.path());
+        for branch in awkward() {
+            let env = HookEnv {
+                repo_root: tmp.path().to_path_buf(),
+                worktree: worktree.clone(),
+                branch: branch.clone(),
+                task_slug: r"slug\'s".into(),
+                task_id: None,
+                home_worktree: None,
+            };
+            for shell in &shells {
+                let runner = Exec { home: home.clone(), out: Default::default() };
+                run_scripts_in(shell, &runner, std::slice::from_ref(&script), &env)
+                    .unwrap_or_else(|e| panic!("{}: {e}", shell.program()));
+                let out = runner.out.lock().unwrap()[0].clone();
+                let expected = [branch.clone(), r"slug\'s".into(), worktree.to_string_lossy().into_owned()];
+                assert_eq!(printed(&out), expected, "{}", shell.program());
+            }
+        }
     }
 }

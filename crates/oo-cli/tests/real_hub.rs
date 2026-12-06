@@ -36,6 +36,7 @@ impl HubHost for Host {
     }
     fn tasks(&self) -> Vec<TaskInfo> {
         vec![TaskInfo {
+            created_at: "1".into(),
             name: "Alpha".into(),
             slug: "alpha".into(),
             task_id: "task-a".into(),

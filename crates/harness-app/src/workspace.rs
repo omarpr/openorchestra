@@ -665,8 +665,11 @@ pub(crate) struct MergeDialog {
     /// The watcher's pending news says the PR conflicts with its base.
     conflicting: bool,
     /// The repository's allowed merge methods, once `gh` answered (or why
-    /// it could not).
+    /// it could not). Given only together with [`Self::head`].
     methods: Option<Result<forge::MergeMethods, String>>,
+    /// The PR's head commit, read when the dialog opened: the merge is
+    /// pinned to it, so a PR that changed since is not merged.
+    head: Option<String>,
     chosen: Option<forge::MergeMethod>,
     /// `gh`'s error from the last merge, shown as is.
     error: Option<String>,
@@ -1029,6 +1032,12 @@ pub struct HarnessWorkspace {
     a2a_inbox_tx: crossbeam_channel::Sender<a2a_broker::InboxDelivery>,
     /// Queued inbox messages awaiting a live Agent session (keyed by pane key).
     a2a_pending_inject: HashMap<String, Vec<a2a_broker::InboxMessage>>,
+    /// Pane keys whose queued inbox messages wait for their agent's prompt
+    /// to be answered; tried again on the `oo` hub's tick.
+    a2a_held_panes: std::collections::HashSet<String>,
+    /// Pane keys with an inbox message at the typing thread: their next
+    /// waits for it, so messages arrive in order.
+    a2a_inflight: std::collections::HashSet<String>,
     /// The `oo` hub this app hosts and its host (`oo_hub.rs`), once started.
     oo: Option<oo_hub::OoRuntime>,
     /// Helper spawns waiting for the user's answer, oldest first: the
@@ -1391,7 +1400,8 @@ pub(crate) struct HookApproval {
     pub name: String,
     /// The folder the scripts are shown relative to.
     pub root: PathBuf,
-    pub scripts: Vec<PathBuf>,
+    pub review: worktrees::ScriptReview,
+    pub allow_unshown: bool,
     /// What [`worktrees::HookTrust::approve`] records.
     pub key: String,
     pub print: String,

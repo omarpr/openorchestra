@@ -5,8 +5,9 @@
 //! (`0600` in a `0700` folder on Unix). On Windows it sits in the user's
 //! profile, which is private by default.
 
+use sha2::{Digest, Sha256};
 use std::fs;
-use std::io::{self, Write};
+use std::io;
 use std::path::{Path, PathBuf};
 
 use serde::{Deserialize, Serialize};
@@ -47,7 +48,7 @@ struct TokenFile {
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 struct Entry {
-    token: String,
+    digest: String,
     identity: Identity,
 }
 
@@ -63,14 +64,46 @@ impl TokenStore {
     /// sure the folder and file are private. A file that doesn't parse is
     /// treated as empty: those agents lose their identity, nothing more.
     pub fn load(dir: &Path) -> io::Result<Self> {
-        fs::create_dir_all(dir)?;
+        os_compat::private_fs::create_private_dirs(dir)?;
         restrict_dir(dir)?;
         let path = dir.join(FILE_NAME);
+        let mut migrated = false;
         let entries = match fs::read_to_string(&path) {
             Ok(text) => {
+                #[cfg(windows)]
+                os_compat::fs::restrict_to_user(&path)?;
+                #[cfg(unix)]
                 restrict_file(&path);
-                match serde_json::from_str::<TokenFile>(&text) {
-                    Ok(f) => f.tokens,
+                #[derive(Deserialize)]
+                struct OnDisk {
+                    tokens: Vec<StoredEntry>,
+                }
+                #[derive(Deserialize)]
+                struct StoredEntry {
+                    token: Option<String>,
+                    digest: Option<String>,
+                    identity: Identity,
+                }
+                match serde_json::from_str::<OnDisk>(&text) {
+                    Ok(f) => f
+                        .tokens
+                        .into_iter()
+                        .filter_map(|e| {
+                            let digest = match e.token {
+                                Some(token) => {
+                                    migrated = true;
+                                    token_digest(&token)
+                                }
+                                None => e.digest.filter(|d| {
+                                    d.len() == 64 && d.bytes().all(|b| b.is_ascii_hexdigit())
+                                })?,
+                            };
+                            Some(Entry {
+                                digest,
+                                identity: e.identity,
+                            })
+                        })
+                        .collect(),
                     Err(e) => {
                         eprintln!("[oo-hub] {}: {e}; starting with no tokens", path.display());
                         Vec::new()
@@ -80,10 +113,31 @@ impl TokenStore {
             Err(e) if e.kind() == io::ErrorKind::NotFound => Vec::new(),
             Err(e) => return Err(e),
         };
-        Ok(TokenStore {
+        let store = TokenStore {
             dir: dir.to_path_buf(),
             entries,
-        })
+        };
+        if migrated {
+            store.save()?;
+        }
+        store.remove_orphaned_files();
+        Ok(store)
+    }
+
+    /// Remove the per-tab credential files ([`Self::mint_file`]) of tokens
+    /// no longer listed: an app that quit or crashed before it removed
+    /// them. A live token's file stays: a launch under a login shell the
+    /// app can't quote for reads it for as long as the tab lives.
+    fn remove_orphaned_files(&self) {
+        let Ok(files) = fs::read_dir(self.dir.join("tab-tokens")) else {
+            return;
+        };
+        for file in files.flatten() {
+            let name = file.file_name();
+            if !name.to_str().is_some_and(|digest| self.has_digest(digest)) {
+                let _ = fs::remove_file(file.path());
+            }
+        }
     }
 
     /// A new random token for `id`, written to disk before it is returned.
@@ -93,12 +147,15 @@ impl TokenStore {
         let before = self.entries.clone();
         self.entries.retain(|e| e.identity.tab_id != id.tab_id);
         self.entries.push(Entry {
-            token: token.clone(),
+            digest: token_digest(&token),
             identity: id,
         });
         if let Err(e) = self.save() {
             self.entries = before;
             return Err(e);
+        }
+        for old in before.iter().filter(|old| !self.has_digest(&old.digest)) {
+            self.remove_file(&old.digest);
         }
         Ok(token)
     }
@@ -131,17 +188,40 @@ impl TokenStore {
         if token.is_empty() {
             return None;
         }
+        let digest = token_digest(token);
         let mut found = None;
         for e in &self.entries {
-            if constant_time_eq(e.token.as_bytes(), token.as_bytes()) && found.is_none() {
+            if constant_time_eq(e.digest.as_bytes(), digest.as_bytes()) && found.is_none() {
                 found = Some(&e.identity);
             }
         }
         found
     }
 
+    pub fn mint_file(&mut self, id: Identity) -> io::Result<PathBuf> {
+        let tab = id.tab_id.clone();
+        let token = self.mint(id)?;
+        let path = self.dir.join("tab-tokens").join(token_digest(&token));
+        if let Err(e) = write_private(&path, token.as_bytes()) {
+            self.revoke_tab(&tab);
+            return Err(e);
+        }
+        Ok(path)
+    }
+
+    fn has_digest(&self, digest: &str) -> bool {
+        self.entries.iter().any(|e| e.digest == digest)
+    }
+
+    fn remove_file(&self, digest: &str) {
+        let _ = fs::remove_file(self.dir.join("tab-tokens").join(digest));
+    }
+
     fn revoke_where(&mut self, f: impl Fn(&Identity) -> bool) {
         let before = self.entries.len();
+        for e in self.entries.iter().filter(|e| f(&e.identity)) {
+            self.remove_file(&e.digest);
+        }
         self.entries.retain(|e| !f(&e.identity));
         if self.entries.len() != before {
             if let Err(e) = self.save() {
@@ -153,7 +233,7 @@ impl TokenStore {
 
     /// Temp file then rename, so a reader never sees a half-written file.
     fn save(&self) -> io::Result<()> {
-        fs::create_dir_all(&self.dir)?;
+        os_compat::private_fs::create_private_dirs(&self.dir)?;
         restrict_dir(&self.dir)?;
         let body = serde_json::to_vec_pretty(&TokenFile {
             tokens: self.entries.clone(),
@@ -181,36 +261,14 @@ pub(crate) fn constant_time_eq(a: &[u8], b: &[u8]) -> bool {
 
 /// Write `body` to `path` readable by this user only, atomically.
 pub(crate) fn write_private(path: &Path, body: &[u8]) -> io::Result<()> {
-    let name = path
-        .file_name()
-        .map(|n| n.to_string_lossy().into_owned())
-        .unwrap_or_default();
-    let tmp = path.with_file_name(format!(".{name}.tmp"));
-    let _ = fs::remove_file(&tmp);
-    {
-        let mut f = private_file(&tmp)?;
-        f.write_all(body)?;
-        f.sync_all()?;
-    }
-    fs::rename(&tmp, path)
+    os_compat::private_fs::write_private(path, body)?;
+    #[cfg(windows)]
+    os_compat::fs::restrict_to_user(path)?;
+    Ok(())
 }
 
-#[cfg(unix)]
-fn private_file(path: &Path) -> io::Result<fs::File> {
-    use std::os::unix::fs::OpenOptionsExt;
-    fs::OpenOptions::new()
-        .write(true)
-        .create_new(true)
-        .mode(0o600)
-        .open(path)
-}
-
-#[cfg(not(unix))]
-fn private_file(path: &Path) -> io::Result<fs::File> {
-    fs::OpenOptions::new()
-        .write(true)
-        .create_new(true)
-        .open(path)
+fn token_digest(token: &str) -> String {
+    format!("{:x}", Sha256::digest(token.as_bytes()))
 }
 
 #[cfg(unix)]
@@ -230,9 +288,6 @@ fn restrict_file(path: &Path) {
     use std::os::unix::fs::PermissionsExt;
     let _ = fs::set_permissions(path, fs::Permissions::from_mode(0o600));
 }
-
-#[cfg(not(unix))]
-fn restrict_file(_path: &Path) {}
 
 #[cfg(test)]
 mod tests {
@@ -259,6 +314,45 @@ mod tests {
         assert_eq!(s.resolve(&b), Some(&id("t", "b")));
         assert_eq!(s.resolve(&a[..a.len() - 1]), None);
         assert_eq!(s.resolve(""), None);
+    }
+
+    #[test]
+    fn old_tokens_are_migrated_on_load_and_new_tokens_only_store_digests() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join(FILE_NAME);
+        let legacy =
+            serde_json::json!({"tokens":[{"token":"old-example","identity":id("t","old")}]});
+        fs::write(&path, legacy.to_string()).unwrap();
+        let mut store = TokenStore::load(dir.path()).unwrap();
+        assert_eq!(store.resolve("old-example"), Some(&id("t", "old")));
+        assert!(!fs::read_to_string(&path).unwrap().contains("old-example"));
+        let new = store.mint(id("t", "new")).unwrap();
+        assert!(!fs::read_to_string(path).unwrap().contains(&new));
+        assert_eq!(
+            TokenStore::load(dir.path()).unwrap().resolve(&new),
+            Some(&id("t", "new"))
+        );
+    }
+
+    #[test]
+    fn a_tab_s_credential_file_goes_with_its_token() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut s = TokenStore::load(dir.path()).unwrap();
+        let kept = s.mint_file(id("t", "a")).unwrap();
+        let closed = s.mint_file(id("t", "b")).unwrap();
+        let relaunched = s.mint_file(id("t", "c")).unwrap();
+        s.revoke_tab("b");
+        assert!(!closed.exists(), "a closed tab's file");
+        let again = s.mint_file(id("t", "c")).unwrap();
+        assert!(!relaunched.exists(), "a relaunched tab's old file");
+        // A file left by a token no longer listed (an app that quit before
+        // removing it) goes at the next load; a live token's stays.
+        let orphan = dir.path().join("tab-tokens").join("0".repeat(64));
+        fs::write(&orphan, "x").unwrap();
+        drop(s);
+        let _s = TokenStore::load(dir.path()).unwrap();
+        assert!(!orphan.exists(), "an orphaned file");
+        assert!(kept.exists() && again.exists());
     }
 
     #[test]

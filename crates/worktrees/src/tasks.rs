@@ -9,6 +9,7 @@ use std::path::{Path, PathBuf};
 
 use serde::{Deserialize, Serialize};
 
+use crate::private_files::PrivateDir;
 use crate::registry::{AgentKind, Registry, WorktreeEntry};
 use crate::{CommandRunner, CreateRequest, Manager, RestoreBlock, WorktreeError};
 
@@ -73,6 +74,11 @@ pub struct TaskStore {
     tasks: Vec<Task>,
     #[serde(skip)]
     path: PathBuf,
+    /// Tasks read from the file whose slug is not [one plain folder
+    /// name](is_valid_task_slug): never handed out (nothing is made or read
+    /// for them), but written back on [`Self::save`] so they aren't lost.
+    #[serde(skip)]
+    held_back: Vec<Task>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -119,6 +125,7 @@ impl TaskStore {
         TaskStore {
             tasks: Vec::new(),
             path: path.into(),
+            held_back: Vec::new(),
         }
     }
 
@@ -133,25 +140,31 @@ impl TaskStore {
                     )
                 })?;
                 store.path = path;
+                // A task whose slug isn't one plain folder name would put
+                // its files somewhere else: it is held back, not loaded.
+                let (tasks, held_back) = std::mem::take(&mut store.tasks)
+                    .into_iter()
+                    .partition(|t| is_valid_task_slug(&t.slug));
+                store.tasks = tasks;
+                store.held_back = held_back;
                 Ok(store)
             }
-            Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(TaskStore {
-                tasks: Vec::new(),
-                path,
-            }),
+            Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(TaskStore::new_at(path)),
             Err(e) => Err(e),
         }
     }
 
     pub fn save(&self) -> io::Result<()> {
-        if let Some(parent) = self.path.parent() {
-            fs::create_dir_all(parent)?;
+        #[derive(Serialize)]
+        struct Saved<'a> {
+            tasks: Vec<&'a Task>,
         }
-        let json = serde_json::to_string_pretty(self)
+        let saved = Saved {
+            tasks: self.tasks.iter().chain(&self.held_back).collect(),
+        };
+        let json = serde_json::to_string_pretty(&saved)
             .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))?;
-        let tmp = self.path.with_extension("json.tmp");
-        fs::write(&tmp, json.as_bytes())?;
-        fs::rename(&tmp, &self.path)
+        os_compat::private_fs::write_private(&self.path, json.as_bytes())
     }
 
     pub fn path(&self) -> &Path {
@@ -171,7 +184,8 @@ impl TaskStore {
     }
 
     pub fn add(&mut self, task: Task) -> Result<(), TaskError> {
-        if self.get(&task.id).is_some() {
+        checked_slug(&task.slug)?;
+        if self.get(&task.id).is_some() || self.held_back.iter().any(|t| t.id == task.id) {
             return Err(TaskError::Duplicate(task.id));
         }
         self.tasks.push(task);
@@ -571,6 +585,10 @@ pub fn migrate_worktrees_to_tasks(
         if entry.task_id.is_some() {
             continue;
         }
+        // Its task folder would not be one plain folder under the root.
+        if !is_valid_task_slug(&entry.task_slug) {
+            continue;
+        }
         // Prefer slug as task id; if collision, namespace with full worktree id.
         let mut task_id = Task::id_for(&entry.task_slug);
         if store.get(&task_id).is_some() {
@@ -612,12 +630,172 @@ pub fn migrate_worktrees_to_tasks(
     Ok(created)
 }
 
+/// The folder under the tasks root that holds each task's app-only files.
+/// No slug starts with a dot, so it is never a task's own folder.
+const APP_FILES_DIR: &str = ".app";
+
+/// The most of a task's brief the app reads.
+const MAX_BRIEF_BYTES: u64 = 4 * 1024 * 1024;
+
+/// The most of a task's `linear.json` or `github.json` the app reads.
+const MAX_REF_BYTES: u64 = 64 * 1024;
+
+/// The largest attachment the app lists or copies into a worktree.
+const MAX_ATTACHMENT_BYTES: u64 = 64 * 1024 * 1024;
+
+/// Whether `slug` names one plain folder under the tasks root: not empty,
+/// no separator of any platform, and not starting with a dot (so never
+/// `.`, `..` or the [app files folder](APP_FILES_DIR)).
+pub(crate) fn is_valid_task_slug(slug: &str) -> bool {
+    let mut parts = Path::new(slug).components();
+    !slug.is_empty()
+        && !slug.starts_with('.')
+        && !slug.contains(['/', '\\', '\0'])
+        && matches!(
+            (parts.next(), parts.next()),
+            (Some(std::path::Component::Normal(name)), None) if name == std::ffi::OsStr::new(slug)
+        )
+}
+
+/// `slug`, or an `InvalidInput` error when it is not [one plain folder
+/// name](is_valid_task_slug).
+fn checked_slug(slug: &str) -> io::Result<&Path> {
+    if is_valid_task_slug(slug) {
+        Ok(Path::new(slug))
+    } else {
+        Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            format!("{slug:?} is not a task folder name"),
+        ))
+    }
+}
+
+/// The task's folder, opened without following a link at it and without
+/// making it: `None` when it is missing, not a plain folder or the slug is
+/// not [valid](is_valid_task_slug).
+fn existing_task_folder(tasks_root: &Path, slug: &str) -> Option<PrivateDir> {
+    PrivateDir::open_existing(tasks_root, checked_slug(slug).ok()?).ok()
+}
+
+/// The task's folder, made (0700) when missing; a link at it is an error.
+fn task_folder(tasks_root: &Path, slug: &str) -> io::Result<PrivateDir> {
+    PrivateDir::open(tasks_root, checked_slug(slug)?)
+}
+
+/// Remove `name` from the task's folder when the folder is there; never
+/// what a link at it points at.
+fn remove_from_task_folder(tasks_root: &Path, slug: &str, name: &str) -> io::Result<()> {
+    match PrivateDir::open_existing(tasks_root, checked_slug(slug)?) {
+        Ok(folder) => folder.remove_file(name),
+        Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(()),
+        Err(e) => Err(e),
+    }
+}
+
+/// Remove `name` and everything under it from the folder `rel` below the
+/// tasks root (opened a component at a time without following a link, and
+/// never made); a missing folder is fine. A link at `name` or inside it is
+/// removed itself, never followed.
+fn remove_tree_under(tasks_root: &Path, rel: &Path, name: &str) -> io::Result<()> {
+    match PrivateDir::open_existing(tasks_root, rel) {
+        Ok(folder) => folder.remove_tree(name),
+        Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(()),
+        Err(e) => Err(e),
+    }
+}
+
+/// The folder `rel` inside task `slug`'s folder, opened from the tasks root
+/// a component at a time without following a link (the task folder
+/// included) and without making anything: a missing one is `NotFound`, and
+/// a slug that is not [one plain folder name](is_valid_task_slug) is an
+/// error. For reading or clearing what an agent may have left there.
+pub fn open_existing_in_task_folder(tasks_root: &Path, slug: &str, rel: &Path) -> io::Result<PrivateDir> {
+    PrivateDir::open_existing(tasks_root, &checked_slug(slug)?.join(rel))
+}
+
+/// [`open_existing_in_task_folder`], but a missing folder (the task folder
+/// included) is made with mode 0700. For a folder the app keeps there.
+pub fn open_in_task_folder(tasks_root: &Path, slug: &str, rel: &Path) -> io::Result<PrivateDir> {
+    PrivateDir::open(tasks_root, &checked_slug(slug)?.join(rel))
+}
+
 /// Absolute path of the harness-owned task context file for a slug.
 ///
-/// Lives under `~/.openorchestra/tasks/<slug>/agent-context.md` — outside any
-/// project worktree, so it never dirties git.
+/// Lives in the task's [app folder](task_app_dir), outside any project
+/// worktree (it never dirties git) and outside the coordinator's folder.
 pub fn task_agent_context_path(tasks_root: &Path, slug: &str) -> PathBuf {
-    tasks_root.join(slug).join("agent-context.md")
+    task_app_dir(tasks_root, slug).join("agent-context.md")
+}
+
+/// Where the app keeps a task's own files: its agent context, setup runner
+/// and status, and the script copies setup and teardown run
+/// (`<tasks_root>/.app/<slug>/`). No agent starts there, and it is not
+/// inside any task's folder, so an agent working in its task folder can't
+/// change what the app writes or runs.
+pub fn task_app_dir(tasks_root: &Path, slug: &str) -> PathBuf {
+    tasks_root.join(APP_FILES_DIR).join(slug)
+}
+
+/// Create the task's [app folder](task_app_dir) (and the folder holding
+/// them all) with mode 0700, and return it. A link in either place is an
+/// error, not followed, and so is a slug that is not [one plain folder
+/// name](is_valid_task_slug).
+pub fn ensure_task_app_dir(tasks_root: &Path, slug: &str) -> io::Result<PathBuf> {
+    task_app_folder(tasks_root, slug)?;
+    Ok(task_app_dir(tasks_root, slug))
+}
+
+/// The task's [app folder](task_app_dir), opened as [`ensure_task_app_dir`]
+/// makes it: what is read and written there goes through the open folder.
+fn task_app_folder(tasks_root: &Path, slug: &str) -> io::Result<PrivateDir> {
+    let slug_dir = checked_slug(slug)?;
+    let all = PrivateDir::open(tasks_root, Path::new(APP_FILES_DIR))?;
+    all.make_private()?;
+    let folder = all.subdir(slug_dir)?;
+    folder.make_private()?;
+    Ok(folder)
+}
+
+/// Copies of the approved scripts a task's setup and teardown run, in its
+/// [app folder](task_app_dir).
+pub fn task_script_copies_dir(tasks_root: &Path, slug: &str) -> PathBuf {
+    task_app_dir(tasks_root, slug).join("scripts")
+}
+
+/// Remove the task's [app folder](task_app_dir) (everything in it is made
+/// again when needed); one already gone is fine. The task folder is kept.
+pub fn remove_task_app_dir(tasks_root: &Path, slug: &str) -> io::Result<()> {
+    // Removed from the open folder holding them all: a link there is an
+    // error, and a link at the task's own is removed, never followed.
+    checked_slug(slug)?;
+    remove_tree_under(tasks_root, Path::new(APP_FILES_DIR), slug)
+}
+
+/// Remove the files older builds kept in the task folder itself (its
+/// context, setup runner and setup status). They are never read, so this
+/// is best effort: one that can't be removed (a folder in its place, say)
+/// is left and blocks nothing. A link there is removed, not followed.
+/// Nothing is removed when the task folder is a link or the slug is not
+/// [one plain folder name](is_valid_task_slug).
+pub fn remove_legacy_task_files(tasks_root: &Path, slug: &str) {
+    let Some(folder) = existing_task_folder(tasks_root, slug) else {
+        return;
+    };
+    for name in ["agent-context.md", ".setup-run.sh", ".setup-exit", ".setup-exit.tmp"] {
+        let _ = folder.remove_file(name);
+    }
+}
+
+/// The script that runs a task's setup in its shell tab, in its
+/// [app folder](task_app_dir).
+pub fn task_setup_runner_path(tasks_root: &Path, slug: &str) -> PathBuf {
+    task_app_dir(tasks_root, slug).join("setup-run.sh")
+}
+
+/// Where a task's setup runner leaves its exit status, in its
+/// [app folder](task_app_dir).
+pub fn task_setup_exit_path(tasks_root: &Path, slug: &str) -> PathBuf {
+    task_app_dir(tasks_root, slug).join("setup-exit")
 }
 
 /// Absolute path of the user brief for a task slug.
@@ -625,8 +803,10 @@ pub fn task_agent_context_path(tasks_root: &Path, slug: &str) -> PathBuf {
 /// Written at create time; folded into [`agent-context.md`](task_agent_context_path)
 /// so agents receive the goal alongside coordination / A2A details.
 pub fn task_brief_path(tasks_root: &Path, slug: &str) -> PathBuf {
-    tasks_root.join(slug).join("brief.md")
+    tasks_root.join(slug).join(BRIEF_FILE)
 }
+
+const BRIEF_FILE: &str = "brief.md";
 
 /// The Linear ticket a task was started from: enough to comment on it.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -638,31 +818,37 @@ pub struct LinearTicketRef {
     pub url: String,
 }
 
-fn task_linear_path(tasks_root: &Path, slug: &str) -> PathBuf {
-    tasks_root.join(slug).join("linear.json")
-}
+const LINEAR_FILE: &str = "linear.json";
 
 /// Keep `ticket` as task `slug`'s Linear ticket (`linear.json` beside its
 /// brief), or remove it (`None`).
 pub fn write_task_linear(tasks_root: &Path, slug: &str, ticket: Option<&LinearTicketRef>) -> io::Result<()> {
-    let path = task_linear_path(tasks_root, slug);
-    match ticket {
-        Some(ticket) => {
-            if let Some(parent) = path.parent() {
-                fs::create_dir_all(parent)?;
-            }
-            fs::write(&path, serde_json::to_vec_pretty(ticket).map_err(io::Error::other)?)
-        }
-        None => match fs::remove_file(&path) {
-            Err(e) if e.kind() != io::ErrorKind::NotFound => Err(e),
-            _ => Ok(()),
-        },
-    }
+    write_task_ref(tasks_root, slug, LINEAR_FILE, ticket)
 }
 
 /// Task `slug`'s Linear ticket, when it has one that reads.
 pub fn read_task_linear(tasks_root: &Path, slug: &str) -> Option<LinearTicketRef> {
-    serde_json::from_slice(&fs::read(task_linear_path(tasks_root, slug)).ok()?).ok()
+    read_task_ref(tasks_root, slug, LINEAR_FILE)
+}
+
+/// Keep `value` as `name` in the task's folder (opened without following a
+/// link at it; a link at `name` is replaced, never written through), or
+/// remove it (`None`).
+fn write_task_ref<T: Serialize>(tasks_root: &Path, slug: &str, name: &str, value: Option<&T>) -> io::Result<()> {
+    match value {
+        Some(value) => {
+            let bytes = serde_json::to_vec_pretty(value).map_err(io::Error::other)?;
+            task_folder(tasks_root, slug)?.replace(name, &bytes)
+        }
+        None => remove_from_task_folder(tasks_root, slug, name),
+    }
+}
+
+/// `name` in the task's folder, when it is a plain file there (a link is
+/// not followed, a pipe not waited on) that reads as a `T`.
+fn read_task_ref<T: serde::de::DeserializeOwned>(tasks_root: &Path, slug: &str, name: &str) -> Option<T> {
+    let bytes = existing_task_folder(tasks_root, slug)?.read_capped(name, MAX_REF_BYTES).ok()?;
+    serde_json::from_slice(&bytes).ok()
 }
 
 /// The GitHub issue a task was started from: enough to comment on it.
@@ -676,39 +862,27 @@ pub struct GithubIssueRef {
     pub repo_dir: PathBuf,
 }
 
-fn task_github_path(tasks_root: &Path, slug: &str) -> PathBuf {
-    tasks_root.join(slug).join("github.json")
-}
+const GITHUB_FILE: &str = "github.json";
 
 /// Keep `issue` as task `slug`'s GitHub issue (`github.json` beside its
 /// brief), or remove it (`None`).
 pub fn write_task_github(tasks_root: &Path, slug: &str, issue: Option<&GithubIssueRef>) -> io::Result<()> {
-    let path = task_github_path(tasks_root, slug);
-    match issue {
-        Some(issue) => {
-            if let Some(parent) = path.parent() {
-                fs::create_dir_all(parent)?;
-            }
-            fs::write(&path, serde_json::to_vec_pretty(issue).map_err(io::Error::other)?)
-        }
-        None => match fs::remove_file(&path) {
-            Err(e) if e.kind() != io::ErrorKind::NotFound => Err(e),
-            _ => Ok(()),
-        },
-    }
+    write_task_ref(tasks_root, slug, GITHUB_FILE, issue)
 }
 
 /// Task `slug`'s GitHub issue, when it has one that reads.
 pub fn read_task_github(tasks_root: &Path, slug: &str) -> Option<GithubIssueRef> {
-    serde_json::from_slice(&fs::read(task_github_path(tasks_root, slug)).ok()?).ok()
+    read_task_ref(tasks_root, slug, GITHUB_FILE)
 }
 
 /// Folder of the images attached to a task's brief, next to `brief.md`.
 ///
 /// Task data, never the repo or a worktree.
 pub fn task_attachments_dir(tasks_root: &Path, slug: &str) -> PathBuf {
-    tasks_root.join(slug).join("attachments")
+    tasks_root.join(slug).join(ATTACHMENTS_DIR)
 }
+
+const ATTACHMENTS_DIR: &str = "attachments";
 
 /// An image to keep with a task: a file on disk (dropped), or bytes with
 /// no file behind them (pasted).
@@ -754,28 +928,39 @@ pub fn save_attachments(
     slug: &str,
     files: &[Attachment],
 ) -> io::Result<Vec<PathBuf>> {
-    let dir = task_attachments_dir(tasks_root, slug);
     if files.is_empty() {
         return Ok(Vec::new());
     }
-    fs::create_dir_all(&dir)?;
+    // The folder sits in the task folder an agent works in: it is opened
+    // once, a link there (or at the task folder) refused, and each image is
+    // made new inside the open folder, never through a link at its name or
+    // in a folder swapped in afterwards.
+    let folder = task_folder(tasks_root, slug)?.subdir(ATTACHMENTS_DIR)?;
+    let dir = task_attachments_dir(tasks_root, slug);
     let dir = std::path::absolute(&dir).unwrap_or(dir);
     let mut saved = Vec::with_capacity(files.len());
     for file in files {
+        // A name starting with a dot is never listed (see
+        // `task_attachment_names`): kept without its leading dots.
         let name = file.name().replace(',', "-");
-        let mut target = dir.join(&name);
+        let name = match name.trim_start_matches('.') {
+            "" => "image".to_string(),
+            rest => rest.to_string(),
+        };
+        let mut target = name.clone();
         let mut n = 2;
-        while target.exists() {
-            target = dir.join(numbered_name(&name, n));
+        while folder.exists(&target) {
+            target = numbered_name(&name, n);
             n += 1;
         }
+        let mut out = folder.create_new(&target, 0o600)?;
         match file {
             Attachment::File(source) => {
-                fs::copy(source, &target)?;
+                io::copy(&mut fs::File::open(source)?, &mut out)?;
             }
-            Attachment::Bytes { data, .. } => fs::write(&target, data)?,
+            Attachment::Bytes { data, .. } => io::Write::write_all(&mut out, data)?,
         }
-        saved.push(target);
+        saved.push(dir.join(target));
     }
     Ok(saved)
 }
@@ -789,25 +974,47 @@ pub fn replace_attachments(
     slug: &str,
     files: &[Attachment],
 ) -> io::Result<Vec<PathBuf>> {
-    match fs::remove_dir_all(task_attachments_dir(tasks_root, slug)) {
-        Err(e) if e.kind() != io::ErrorKind::NotFound => return Err(e),
-        _ => {}
-    }
+    // Cleared from the open task folder: a link at it is an error, and a
+    // link at the attachments folder or in it is removed, never followed.
+    remove_tree_under(tasks_root, checked_slug(slug)?, ATTACHMENTS_DIR)?;
     save_attachments(tasks_root, slug, files)
 }
 
 /// The images kept with a task, sorted by path; empty when there are none.
+/// Only plain files in the task's own attachments folder count (see
+/// [`open_task_attachments`]).
 pub fn read_task_attachments(tasks_root: &Path, slug: &str) -> Vec<PathBuf> {
-    let Ok(entries) = fs::read_dir(task_attachments_dir(tasks_root, slug)) else {
-        return Vec::new();
-    };
-    let mut paths: Vec<PathBuf> = entries
-        .filter_map(|e| e.ok())
-        .filter(|e| e.file_type().is_ok_and(|t| t.is_file()))
-        .map(|e| e.path())
-        .collect();
-    paths.sort();
-    paths
+    let dir = task_attachments_dir(tasks_root, slug);
+    task_attachment_names(tasks_root, slug)
+        .map(|(_, names)| names.into_iter().map(|name| dir.join(name)).collect())
+        .unwrap_or_default()
+}
+
+/// The task's attachments folder and the names of the attachments in it,
+/// sorted: the folder is reached without following a link (and never made
+/// by a read), and only names [`open_attachment`] opens are kept. A name
+/// starting with a dot is left out: its copy could take the place of the
+/// worktree copy's own `.gitignore` (under any case, on a file system that
+/// folds it).
+fn task_attachment_names(tasks_root: &Path, slug: &str) -> Option<(PrivateDir, Vec<std::ffi::OsString>)> {
+    let folder = existing_task_folder(tasks_root, slug)?
+        .existing_subdir(ATTACHMENTS_DIR)
+        .ok()?;
+    let mut names = folder.names().ok()?;
+    names.retain(|name| {
+        !name.as_encoded_bytes().starts_with(b".") && open_attachment(&folder, name).is_some()
+    });
+    names.sort();
+    Some((folder, names))
+}
+
+/// The attachment `name` in `folder`, opened for reading, when it is a
+/// plain file of at most [`MAX_ATTACHMENT_BYTES`]: a link, pipe, device,
+/// folder, a file with another name elsewhere or a larger file is left out.
+fn open_attachment(folder: &PrivateDir, name: &std::ffi::OsStr) -> Option<fs::File> {
+    let file = folder.open_read(name).ok()?;
+    let len = file.metadata().ok()?.len();
+    (len <= MAX_ATTACHMENT_BYTES).then_some(file)
 }
 
 /// Where a task's images are copied inside each worktree an agent works in,
@@ -842,49 +1049,72 @@ pub fn mirror_attachments(
     slug: &str,
     worktree: &Path,
 ) -> io::Result<Vec<PathBuf>> {
-    let images = read_task_attachments(tasks_root, slug);
-    if images.is_empty() {
+    let Some((source, images)) = task_attachment_names(tasks_root, slug).filter(|(_, names)| !names.is_empty())
+    else {
         return Ok(Vec::new());
-    }
+    };
     let dir = worktree.join(worktree_attachments_dir());
     // The worktree is the repo's content: a link committed at `.harness`,
     // `.harness/attachments` or a name in it would take these copies out of
-    // it, or overwrite the file it points at. Refused, not followed.
-    let link = |path: &Path| {
-        fs::symlink_metadata(path).is_ok_and(|m| m.file_type().is_symlink())
+    // it, or overwrite the file it points at. The folder is opened once
+    // without following a link, and every file is made in the open folder.
+    let folder = crate::private_files::PrivateDir::open(worktree, &worktree_attachments_dir())?;
+    let link = |name: &std::ffi::OsStr| {
+        fs::symlink_metadata(dir.join(name)).is_ok_and(|m| m.file_type().is_symlink())
     };
-    for folder in [worktree.join(".harness"), dir.clone()] {
-        if fs::symlink_metadata(&folder).is_ok_and(|m| !m.is_dir()) {
-            return Err(refused(&folder, "is not a plain folder"));
+    if link(".gitignore".as_ref()) {
+        return Err(refused(&dir.join(".gitignore"), "is a link"));
+    }
+    if !folder.exists(".gitignore") {
+        match folder.create_new(".gitignore", 0o644) {
+            Ok(mut f) => io::Write::write_all(&mut f, b"*\n")?,
+            Err(e) if e.kind() == io::ErrorKind::AlreadyExists => {}
+            Err(e) => return Err(e),
         }
     }
-    fs::create_dir_all(&dir)?;
-    let ignore = dir.join(".gitignore");
-    if link(&ignore) {
-        return Err(refused(&ignore, "is a link"));
-    }
-    if !ignore.exists() {
-        fs::write(&ignore, "*\n")?;
-    }
     let mut out = Vec::new();
-    for image in &images {
-        let Some(name) = image.file_name() else {
+    for name in &images {
+        let name = name.as_os_str();
+        // Opened one at a time: a folder of many files never holds many open.
+        let Some(image) = open_attachment(&source, name) else {
             continue;
         };
         let copy = dir.join(name);
-        if link(&copy) {
+        if link(name) {
             return Err(refused(&copy, "is a link"));
         }
-        let same = match (fs::metadata(image), fs::metadata(&copy)) {
-            (Ok(a), Ok(b)) => a.len() == b.len(),
+        let same = match (image.metadata(), fs::symlink_metadata(&copy)) {
+            (Ok(a), Ok(b)) => b.is_file() && a.len() == b.len(),
             _ => false,
         };
         if !same {
-            fs::copy(image, &copy)?;
+            copy_capped(&folder, name, image, &copy)?;
         }
         out.push(copy);
     }
     Ok(out)
+}
+
+/// Copy `image` into `folder` as `name`, streamed: whatever is at `name` is
+/// removed (a link there is removed, never written through) and the copy
+/// made new. One that grows past [`MAX_ATTACHMENT_BYTES`] while it is
+/// copied is removed again and is an error.
+fn copy_capped(folder: &PrivateDir, name: &std::ffi::OsStr, image: fs::File, copy: &Path) -> io::Result<()> {
+    folder.remove_file(name)?;
+    let mut out = folder.create_new(name, 0o600)?;
+    let copied = io::copy(&mut io::Read::take(image, MAX_ATTACHMENT_BYTES + 1), &mut out);
+    drop(out);
+    match copied {
+        Ok(n) if n <= MAX_ATTACHMENT_BYTES => Ok(()),
+        Ok(_) => {
+            let _ = folder.remove_file(name);
+            Err(refused(copy, "is too large to copy"))
+        }
+        Err(e) => {
+            let _ = folder.remove_file(name);
+            Err(e)
+        }
+    }
 }
 
 /// The brief's `## Attached images` section, one `- <path>` line per image
@@ -940,25 +1170,31 @@ pub fn write_task_brief(
     let path = task_brief_path(tasks_root, slug);
     let trimmed = brief.trim();
     if trimmed.is_empty() && attachments.is_empty() {
-        let _ = fs::remove_file(&path);
+        checked_slug(slug)?;
+        let _ = remove_from_task_folder(tasks_root, slug, BRIEF_FILE);
         return Ok(None);
     }
-    if let Some(parent) = path.parent() {
-        fs::create_dir_all(parent)?;
-    }
+    let folder = task_folder(tasks_root, slug)?;
     let section = attached_images_section(attachments);
     let body = match (trimmed.is_empty(), section.is_empty()) {
         (_, true) => trimmed.to_string(),
         (true, false) => section,
         (false, false) => format!("{trimmed}\n\n{section}"),
     };
-    fs::write(&path, body)?;
+    // Agents read it from the task folder, where one could have left a
+    // link: replaced, never written through.
+    folder.replace(BRIEF_FILE, body.as_bytes())?;
     Ok(Some(path))
 }
 
-/// Load a previously written user brief, if any.
+/// Load a previously written user brief, if any: a plain file in the task's
+/// folder, at most [`MAX_BRIEF_BYTES`] (a link there is not followed, a
+/// pipe not waited on).
 pub fn read_task_brief(tasks_root: &Path, slug: &str) -> Option<String> {
-    fs::read_to_string(task_brief_path(tasks_root, slug))
+    let bytes = existing_task_folder(tasks_root, slug)?
+        .read_capped(BRIEF_FILE, MAX_BRIEF_BYTES)
+        .ok()?;
+    String::from_utf8(bytes)
         .ok()
         .map(|s| s.trim().to_string())
         .filter(|s| !s.is_empty())
@@ -990,7 +1226,7 @@ pub fn task_agent_context(task: &Task) -> String {
 /// What every agent in a task is told about `oo`. The CLI's own help
 /// (`oo --help`) is the full reference; this is enough to know it is there.
 const OO_SECTION: &str = "\n## Working with other agents: `oo`\n\
-When `HARNESS_OO_TOKEN` is set in your environment you can use the `oo` \
+When `HARNESS_OO_TOKEN_FILE` or `HARNESS_OO_TOKEN` is set in your environment you can use the `oo` \
 command (if `oo` isn't on PATH, run `\"$HARNESS_OO_BIN\"`):\n\
 - `oo agents` lists the agents in this task (a repo's name reaches that repo's agent).\n\
 - `oo tasks` lists the user's active tasks (and projects' worktrees outside any task).\n\
@@ -1000,7 +1236,7 @@ and `oo wait <id>` also returns it: keep working meanwhile.\n\
 - `oo reply <id> \"answer\"` answers a request typed into your terminal as \
 `[oo] from <sender> (<task>): … (reply with: oo reply <id> \"<answer>\")`.\n\
 - `oo spawn <kind> \"request\"` asks the user to let a helper agent (claude, codex, …) join (`--task` for another task or worktree). \
-It needs the user's approval (unless they chose \"Always allow for this task\" for your own \
+It needs the user's approval (unless they chose \"Always allow this kind for this task\" for that kind in your own \
 task), then opens as a new tab in the app, shares the folder and its answer comes back to you.\n\
 - `oo wait <id>` waits again for an earlier ask or spawn.\n\
 Put `--` before a message that starts with `-` (`oo ask api -- \"--force is ignored\"`).\n\
@@ -1077,14 +1313,19 @@ fn write_context_file(task: &Task, tasks_root: &Path) -> Result<PathBuf, TaskErr
     let brief = read_task_brief(tasks_root, &task.slug);
     let coordinator = task_coordinator_dir(tasks_root, &task.slug);
     let body = task_agent_context_md(task, Some(&coordinator), brief.as_deref());
+    // What an older build left in the task folder goes; it is never read.
+    remove_legacy_task_files(tasks_root, &task.slug);
+    // Read and replaced through the open app folder, never by a path a
+    // link swapped in under the tasks root would redirect.
+    let folder = task_app_folder(tasks_root, &task.slug)?;
     let path = task_agent_context_path(tasks_root, &task.slug);
-    if fs::read_to_string(&path).is_ok_and(|old| old == body) {
-        return Ok(path);
+    let name = path.file_name().unwrap_or_default();
+    let current = folder
+        .read_capped(name, body.len() as u64)
+        .is_ok_and(|old| old == body.as_bytes());
+    if !current {
+        folder.replace(name, body.as_bytes())?;
     }
-    if let Some(parent) = path.parent() {
-        fs::create_dir_all(parent)?;
-    }
-    fs::write(&path, body)?;
     Ok(path)
 }
 
@@ -1801,5 +2042,594 @@ mod tests {
         assert_eq!(path, task_agent_context_path(dir.path(), "auth"));
         let body = fs::read_to_string(&path).unwrap();
         assert!(body.contains("- api `/wt/api/"));
+    }
+}
+
+/// The app's own files for a task stay out of the folder its coordinator
+/// works in, and what the app writes in that folder replaces a link rather
+/// than writing through it.
+#[cfg(all(test, unix))]
+mod app_files_tests {
+    use super::*;
+    use std::os::unix::fs::{symlink, PermissionsExt};
+
+    fn two_member_task() -> Task {
+        let member = |repo: &str| TaskMember {
+            repo: repo.into(),
+            worktree_id: format!("{repo}/auth"),
+            path: PathBuf::from(format!("/wt/{repo}/auth")),
+            branch: "feat/auth".into(),
+        };
+        Task {
+            id: "auth".into(),
+            name: "add auth".into(),
+            slug: "auth".into(),
+            home_repo: "jam".into(),
+            members: vec![member("jam"), member("api")],
+            agent_kind: AgentKind::default(),
+            created_at: "t".into(),
+            archived: false,
+            archived_at: None,
+        }
+    }
+
+    fn mode(path: &Path) -> u32 {
+        fs::symlink_metadata(path).unwrap().permissions().mode() & 0o777
+    }
+
+    fn is_link(path: &Path) -> bool {
+        fs::symlink_metadata(path).is_ok_and(|m| m.file_type().is_symlink())
+    }
+
+    /// A file outside the tasks root that a link can point at.
+    fn outside(tmp: &Path) -> PathBuf {
+        let path = tmp.join("outside.txt");
+        fs::write(&path, "untouched").unwrap();
+        path
+    }
+
+    #[test]
+    fn the_coordinator_keeps_its_folder() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path().join("tasks");
+        // Its cwd is unchanged, so agent CLIs that resume by folder find
+        // its conversations as before.
+        assert_eq!(task_coordinator_dir(&root, "auth"), root.join("auth"));
+        assert_eq!(task_brief_path(&root, "auth"), root.join("auth").join("brief.md"));
+    }
+
+    #[test]
+    fn the_app_files_live_outside_the_coordinator_folder() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path().join("tasks");
+        let coordinator = task_coordinator_dir(&root, "auth");
+        let task = two_member_task();
+        let context = write_task_agent_context(&task, &root).unwrap().unwrap();
+        for path in [
+            context,
+            task_setup_runner_path(&root, "auth"),
+            task_setup_exit_path(&root, "auth"),
+            task_script_copies_dir(&root, "auth"),
+        ] {
+            assert!(!path.starts_with(&coordinator), "{}", path.display());
+            assert!(path.starts_with(&root), "{}", path.display());
+        }
+        // No other task's folder holds them either.
+        let app = task_app_dir(&root, "auth");
+        assert!(!app.starts_with(task_coordinator_dir(&root, "app")));
+    }
+
+    #[test]
+    fn the_app_folder_is_private() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path().join("tasks");
+        let context = write_task_agent_context(&two_member_task(), &root).unwrap().unwrap();
+        let app = task_app_dir(&root, "auth");
+        assert_eq!(mode(&app), 0o700);
+        assert_eq!(mode(app.parent().unwrap()), 0o700);
+        assert_eq!(mode(&context), 0o600);
+    }
+
+    #[test]
+    fn writing_the_context_replaces_a_link_and_drops_old_files() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path().join("tasks");
+        let target = outside(tmp.path());
+        let folder = task_coordinator_dir(&root, "auth");
+        fs::create_dir_all(&folder).unwrap();
+        // Files an older build kept in the task folder.
+        for name in ["agent-context.md", ".setup-run.sh", ".setup-exit", ".setup-exit.tmp"] {
+            symlink(&target, folder.join(name)).unwrap();
+        }
+        // And a link where the context goes now.
+        let context = task_agent_context_path(&root, "auth");
+        fs::create_dir_all(context.parent().unwrap()).unwrap();
+        symlink(&target, &context).unwrap();
+
+        let written = write_task_agent_context(&two_member_task(), &root).unwrap().unwrap();
+        assert_eq!(written, context);
+        assert_eq!(fs::read_to_string(&target).unwrap(), "untouched");
+        assert!(!is_link(&context));
+        assert!(fs::read_to_string(&context).unwrap().contains("# Task: add auth"));
+        for name in ["agent-context.md", ".setup-run.sh", ".setup-exit", ".setup-exit.tmp"] {
+            assert!(fs::symlink_metadata(folder.join(name)).is_err(), "{name} left");
+        }
+    }
+
+    #[test]
+    fn an_old_file_that_cannot_go_blocks_nothing() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path().join("tasks");
+        let folder = task_coordinator_dir(&root, "auth");
+        // A folder where an older build's file was.
+        fs::create_dir_all(folder.join("agent-context.md").join("x")).unwrap();
+        let context = write_task_agent_context(&two_member_task(), &root).unwrap().unwrap();
+        assert!(fs::read_to_string(&context).unwrap().contains("# Task: add auth"));
+    }
+
+    #[test]
+    fn the_brief_and_refs_replace_a_link_rather_than_follow_it() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path().join("tasks");
+        let target = outside(tmp.path());
+        let folder = task_coordinator_dir(&root, "auth");
+        fs::create_dir_all(&folder).unwrap();
+        for name in ["brief.md", "linear.json", "github.json"] {
+            symlink(&target, folder.join(name)).unwrap();
+        }
+        write_task_brief(&root, "auth", "ship it", &[]).unwrap();
+        let ticket = LinearTicketRef { id: "1".into(), identifier: "ENG-1".into(), url: "u".into() };
+        write_task_linear(&root, "auth", Some(&ticket)).unwrap();
+        let issue = GithubIssueRef {
+            repo: "o/r".into(),
+            number: 5,
+            url: "u".into(),
+            repo_dir: PathBuf::from("/r"),
+        };
+        write_task_github(&root, "auth", Some(&issue)).unwrap();
+        assert_eq!(fs::read_to_string(&target).unwrap(), "untouched");
+        for name in ["brief.md", "linear.json", "github.json"] {
+            let path = folder.join(name);
+            assert!(!is_link(&path), "{name} is still a link");
+            assert_eq!(mode(&path), 0o600, "{name}");
+        }
+        assert_eq!(read_task_brief(&root, "auth").as_deref(), Some("ship it"));
+        assert_eq!(read_task_linear(&root, "auth"), Some(ticket));
+        assert_eq!(read_task_github(&root, "auth"), Some(issue));
+    }
+
+    #[test]
+    fn attachments_never_write_through_a_link() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path().join("tasks");
+        let dir = task_attachments_dir(&root, "auth");
+        fs::create_dir_all(&dir).unwrap();
+        // A link to a file that is not there yet.
+        let target = tmp.path().join("made.txt");
+        symlink(&target, dir.join("shot.png")).unwrap();
+        let files = [Attachment::Bytes { name: "shot.png".into(), data: b"png".to_vec() }];
+        let saved = save_attachments(&root, "auth", &files).unwrap();
+        assert!(!target.exists(), "wrote through the link");
+        assert_eq!(saved, vec![dir.join("shot-2.png")]);
+        assert_eq!(fs::read(&saved[0]).unwrap(), b"png");
+
+        // A link in place of the folder itself is refused.
+        let elsewhere = tmp.path().join("elsewhere");
+        fs::create_dir(&elsewhere).unwrap();
+        let other = task_attachments_dir(&root, "other");
+        fs::create_dir_all(other.parent().unwrap()).unwrap();
+        symlink(&elsewhere, &other).unwrap();
+        assert!(save_attachments(&root, "other", &files).is_err());
+        assert_eq!(fs::read_dir(&elsewhere).unwrap().count(), 0);
+    }
+
+    #[test]
+    fn the_setup_status_is_read_from_the_app_folder_only() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path().join("tasks");
+        let folder = task_coordinator_dir(&root, "auth");
+        fs::create_dir_all(&folder).unwrap();
+        fs::write(folder.join(".setup-exit"), "0\n").unwrap();
+        // The status the app waits on is elsewhere and not there yet.
+        let status = task_setup_exit_path(&root, "auth");
+        assert!(!status.starts_with(&folder));
+        assert!(fs::read_to_string(&status).is_err());
+    }
+
+    #[test]
+    fn removing_the_app_folder_keeps_the_task_folder() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path().join("tasks");
+        write_task_brief(&root, "auth", "keep me", &[]).unwrap();
+        write_task_agent_context(&two_member_task(), &root).unwrap();
+        assert!(task_app_dir(&root, "auth").exists());
+        remove_task_app_dir(&root, "auth").unwrap();
+        assert!(!task_app_dir(&root, "auth").exists());
+        assert!(task_brief_path(&root, "auth").exists());
+        // Already gone is fine.
+        remove_task_app_dir(&root, "auth").unwrap();
+    }
+}
+
+/// What the app reads from a task's folder (the coordinator's own) is only
+/// plain files there, read through a cap: a link is not followed, a pipe
+/// is refused without waiting, and a slug is one plain folder name.
+#[cfg(all(test, unix))]
+mod coordinator_folder_tests {
+    use super::*;
+    use std::os::unix::fs::symlink;
+    use std::sync::mpsc;
+    use std::time::Duration;
+
+    /// `f`'s answer, or a failure if it takes longer than a few seconds
+    /// (a read that waits on a pipe never answers).
+    fn within_seconds<T: Send + 'static>(f: impl FnOnce() -> T + Send + 'static) -> T {
+        let (tx, rx) = mpsc::channel();
+        std::thread::spawn(move || {
+            let _ = tx.send(f());
+        });
+        rx.recv_timeout(Duration::from_secs(5))
+            .expect("the read waited on a pipe")
+    }
+
+    fn mkfifo(path: &Path) {
+        let made = std::process::Command::new("mkfifo").arg(path).status().unwrap();
+        assert!(made.success());
+    }
+
+    fn solo_task(slug: &str) -> Task {
+        Task {
+            id: slug.into(),
+            name: "solo".into(),
+            slug: slug.into(),
+            home_repo: "jam".into(),
+            members: vec![TaskMember {
+                repo: "jam".into(),
+                worktree_id: "jam/x".into(),
+                path: PathBuf::from("/wt/jam/x"),
+                branch: "b".into(),
+            }],
+            agent_kind: AgentKind::default(),
+            created_at: "t".into(),
+            archived: false,
+            archived_at: None,
+        }
+    }
+
+    #[test]
+    fn linked_brief_and_refs_are_not_read() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path().join("tasks");
+        let folder = task_coordinator_dir(&root, "auth");
+        fs::create_dir_all(&folder).unwrap();
+        let brief = tmp.path().join("brief-elsewhere.md");
+        fs::write(&brief, "text from elsewhere").unwrap();
+        let ticket = tmp.path().join("ticket.json");
+        fs::write(&ticket, r#"{"id":"1","identifier":"ENG-1","url":"u"}"#).unwrap();
+        let issue = tmp.path().join("issue.json");
+        fs::write(&issue, r#"{"repo":"o/r","number":5,"url":"u","repo_dir":"/r"}"#).unwrap();
+        symlink(&brief, folder.join("brief.md")).unwrap();
+        symlink(&ticket, folder.join("linear.json")).unwrap();
+        symlink(&issue, folder.join("github.json")).unwrap();
+
+        assert_eq!(read_task_brief(&root, "auth"), None);
+        assert_eq!(read_task_linear(&root, "auth"), None);
+        assert_eq!(read_task_github(&root, "auth"), None);
+        let task = solo_task("auth");
+        assert!(!task_needs_agent_context(&task, &root));
+        let context = ensure_task_agent_context_for(&task, &root, true).unwrap().unwrap();
+        assert!(!fs::read_to_string(context).unwrap().contains("text from elsewhere"));
+    }
+
+    #[test]
+    fn a_linked_attachments_folder_is_not_listed_or_copied() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path().join("tasks");
+        let elsewhere = tmp.path().join("elsewhere");
+        fs::create_dir_all(&elsewhere).unwrap();
+        fs::write(elsewhere.join("shot.png"), b"png").unwrap();
+        fs::create_dir_all(task_coordinator_dir(&root, "auth")).unwrap();
+        symlink(&elsewhere, task_attachments_dir(&root, "auth")).unwrap();
+        let wt = tmp.path().join("wt");
+        fs::create_dir_all(&wt).unwrap();
+
+        assert!(read_task_attachments(&root, "auth").is_empty());
+        assert!(mirror_attachments(&root, "auth", &wt).unwrap().is_empty());
+        assert!(!wt.join(worktree_attachments_dir()).join("shot.png").exists());
+    }
+
+    #[test]
+    fn only_plain_attachments_are_listed_and_copied() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path().join("tasks");
+        let files = [Attachment::Bytes { name: "real.png".into(), data: b"png".to_vec() }];
+        save_attachments(&root, "auth", &files).unwrap();
+        let dir = task_attachments_dir(&root, "auth");
+        let outside = tmp.path().join("outside.png");
+        fs::write(&outside, b"outside").unwrap();
+        symlink(&outside, dir.join("linked.png")).unwrap();
+        fs::hard_link(&outside, dir.join("hard.png")).unwrap();
+        mkfifo(&dir.join("pipe.png"));
+        fs::create_dir(dir.join("folder.png")).unwrap();
+        // Larger than any attachment the app copies: left out, not read.
+        let big = fs::File::create(dir.join("huge.png")).unwrap();
+        big.set_len(MAX_ATTACHMENT_BYTES + 1).unwrap();
+        drop(big);
+        let wt = tmp.path().join("wt");
+        fs::create_dir_all(&wt).unwrap();
+
+        let (root2, wt2) = (root.clone(), wt.clone());
+        let (listed, copies) = within_seconds(move || {
+            (read_task_attachments(&root2, "auth"), mirror_attachments(&root2, "auth", &wt2).unwrap())
+        });
+        assert_eq!(listed, [dir.join("real.png")]);
+        let into = wt.join(worktree_attachments_dir());
+        assert_eq!(copies, [into.join("real.png")]);
+        assert_eq!(fs::read(into.join("real.png")).unwrap(), b"png");
+        let mut names: Vec<_> = fs::read_dir(&into).unwrap().map(|e| e.unwrap().file_name()).collect();
+        names.sort();
+        assert_eq!(names, [".gitignore", "real.png"]);
+    }
+
+    #[test]
+    fn a_pipe_at_the_brief_or_refs_does_not_wait() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path().join("tasks");
+        let folder = task_coordinator_dir(&root, "auth");
+        fs::create_dir_all(&folder).unwrap();
+        for name in ["brief.md", "linear.json", "github.json"] {
+            mkfifo(&folder.join(name));
+        }
+        let root2 = root.clone();
+        let read = within_seconds(move || {
+            (
+                read_task_brief(&root2, "auth"),
+                read_task_linear(&root2, "auth"),
+                read_task_github(&root2, "auth"),
+            )
+        });
+        assert_eq!(read, (None, None, None));
+    }
+
+    #[test]
+    fn an_oversized_brief_is_not_read() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path().join("tasks");
+        let folder = task_coordinator_dir(&root, "auth");
+        fs::create_dir_all(&folder).unwrap();
+        let big = fs::File::create(folder.join("brief.md")).unwrap();
+        big.set_len(MAX_BRIEF_BYTES + 1).unwrap();
+        assert_eq!(read_task_brief(&root, "auth"), None);
+    }
+
+    #[test]
+    fn writes_never_go_through_a_linked_task_folder() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path().join("tasks");
+        fs::create_dir_all(&root).unwrap();
+        let elsewhere = tmp.path().join("elsewhere");
+        fs::create_dir_all(&elsewhere).unwrap();
+        symlink(&elsewhere, root.join("auth")).unwrap();
+
+        assert!(write_task_brief(&root, "auth", "ship it", &[]).is_err());
+        let ticket = LinearTicketRef { id: "1".into(), identifier: "ENG-1".into(), url: "u".into() };
+        assert!(write_task_linear(&root, "auth", Some(&ticket)).is_err());
+        let issue = GithubIssueRef {
+            repo: "o/r".into(),
+            number: 5,
+            url: "u".into(),
+            repo_dir: PathBuf::from("/r"),
+        };
+        assert!(write_task_github(&root, "auth", Some(&issue)).is_err());
+        assert_eq!(fs::read_dir(&elsewhere).unwrap().count(), 0);
+    }
+
+    #[test]
+    fn the_app_folder_is_not_reached_through_a_link() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path().join("tasks");
+        fs::create_dir_all(&root).unwrap();
+        let elsewhere = tmp.path().join("elsewhere");
+        fs::create_dir_all(&elsewhere).unwrap();
+        symlink(&elsewhere, root.join(APP_FILES_DIR)).unwrap();
+        assert!(ensure_task_app_dir(&root, "auth").is_err());
+        assert_eq!(fs::read_dir(&elsewhere).unwrap().count(), 0);
+    }
+
+    const BAD_SLUGS: [&str; 9] = ["", ".", "..", ".app", ".hidden", "a/b", "../x", "/abs", "a\\b"];
+
+    #[test]
+    fn a_slug_must_be_one_plain_folder_name() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path().join("tasks").join("inner");
+        fs::create_dir_all(&root).unwrap();
+        let ticket = LinearTicketRef { id: "1".into(), identifier: "ENG-1".into(), url: "u".into() };
+        let files = [Attachment::Bytes { name: "a.png".into(), data: b"png".to_vec() }];
+        for slug in BAD_SLUGS {
+            assert!(write_task_brief(&root, slug, "brief", &[]).is_err(), "{slug:?}");
+            assert!(write_task_linear(&root, slug, Some(&ticket)).is_err(), "{slug:?}");
+            assert!(write_task_linear(&root, slug, None).is_err(), "{slug:?}");
+            assert!(write_task_github(&root, slug, None).is_err(), "{slug:?}");
+            assert!(ensure_task_app_dir(&root, slug).is_err(), "{slug:?}");
+            assert!(remove_task_app_dir(&root, slug).is_err(), "{slug:?}");
+            assert!(save_attachments(&root, slug, &files).is_err(), "{slug:?}");
+            assert!(replace_attachments(&root, slug, &files).is_err(), "{slug:?}");
+            assert_eq!(read_task_brief(&root, slug), None, "{slug:?}");
+            assert!(read_task_attachments(&root, slug).is_empty(), "{slug:?}");
+            let mut store = TaskStore::new_at(tmp.path().join("tasks.json"));
+            assert!(store.add(solo_task(slug)).is_err(), "{slug:?}");
+        }
+        // Nothing was made anywhere.
+        assert_eq!(fs::read_dir(&root).unwrap().count(), 0);
+        assert_eq!(fs::read_dir(tmp.path().join("tasks")).unwrap().count(), 1);
+        for slug in ["auth", "fix-login-jam-main", "a.b", "x_1"] {
+            assert!(write_task_brief(&root, slug, "brief", &[]).is_ok(), "{slug:?}");
+        }
+    }
+
+    #[test]
+    fn a_task_with_a_bad_slug_is_held_back_and_kept_on_save() {
+        let tmp = tempfile::tempdir().unwrap();
+        let path = tmp.path().join("tasks.json");
+        let tasks: Vec<Task> = ["good", ".app", "../up", "also-good"].into_iter().map(solo_task).collect();
+        fs::write(&path, serde_json::to_string(&serde_json::json!({ "tasks": tasks })).unwrap()).unwrap();
+
+        let mut store = TaskStore::load(&path).unwrap();
+        let ids: Vec<&str> = store.tasks().iter().map(|t| t.id.as_str()).collect();
+        assert_eq!(ids, ["good", "also-good"]);
+        // A held-back id is still taken.
+        let mut same_id = solo_task("fine");
+        same_id.id = ".app".into();
+        assert_eq!(store.add(same_id), Err(TaskError::Duplicate(".app".into())));
+        store.rename("good", "renamed").unwrap();
+        store.save().unwrap();
+
+        let raw: serde_json::Value = serde_json::from_str(&fs::read_to_string(&path).unwrap()).unwrap();
+        let saved: Vec<&str> = raw["tasks"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|t| t["slug"].as_str().unwrap())
+            .collect();
+        assert_eq!(saved, ["good", "also-good", ".app", "../up"]);
+        assert_eq!(raw["tasks"][0]["name"], "renamed");
+        let again = TaskStore::load(&path).unwrap();
+        assert_eq!(again.tasks().len(), 2);
+    }
+
+    /// A folder `elsewhere/<name>` holding `file`, and a link to `elsewhere`
+    /// at `at`: what a link swapped in for a folder under the tasks root
+    /// would point at.
+    fn linked_folder(tmp: &Path, at: &Path, name: &str, file: &str) -> PathBuf {
+        let elsewhere = tmp.join("elsewhere");
+        fs::create_dir_all(elsewhere.join(name)).unwrap();
+        let kept = elsewhere.join(name).join(file);
+        fs::write(&kept, b"keep").unwrap();
+        fs::create_dir_all(at.parent().unwrap()).unwrap();
+        symlink(&elsewhere, at).unwrap();
+        kept
+    }
+
+    #[test]
+    fn removing_the_app_folder_does_not_follow_a_linked_app_files_folder() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path().join("tasks");
+        let kept = linked_folder(tmp.path(), &root.join(APP_FILES_DIR), "auth", "agent-context.md");
+        let _ = remove_task_app_dir(&root, "auth");
+        assert!(kept.exists(), "removed the folder a link points at");
+    }
+
+    #[test]
+    fn removing_a_linked_app_folder_removes_only_the_link() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path().join("tasks");
+        let elsewhere = tmp.path().join("elsewhere");
+        fs::create_dir_all(&elsewhere).unwrap();
+        fs::write(elsewhere.join("agent-context.md"), b"keep").unwrap();
+        fs::create_dir_all(root.join(APP_FILES_DIR)).unwrap();
+        symlink(&elsewhere, task_app_dir(&root, "auth")).unwrap();
+        remove_task_app_dir(&root, "auth").unwrap();
+        assert!(fs::symlink_metadata(task_app_dir(&root, "auth")).is_err());
+        assert!(elsewhere.join("agent-context.md").exists());
+    }
+
+    #[test]
+    fn replacing_attachments_does_not_follow_a_linked_task_folder() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path().join("tasks");
+        let kept = linked_folder(tmp.path(), &root.join("auth"), ATTACHMENTS_DIR, "old.png");
+        let _ = replace_attachments(&root, "auth", &[]);
+        let new = [Attachment::Bytes { name: "new.png".into(), data: b"png".to_vec() }];
+        let _ = replace_attachments(&root, "auth", &new);
+        assert!(kept.exists(), "cleared the folder a link points at");
+        assert!(!kept.with_file_name("new.png").exists(), "saved through a link");
+    }
+
+    #[test]
+    fn legacy_files_are_not_removed_through_a_linked_task_folder() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path().join("tasks");
+        let elsewhere = tmp.path().join("elsewhere");
+        fs::create_dir_all(&elsewhere).unwrap();
+        fs::create_dir_all(&root).unwrap();
+        symlink(&elsewhere, root.join("auth")).unwrap();
+        let names = ["agent-context.md", ".setup-run.sh", ".setup-exit", ".setup-exit.tmp"];
+        for name in names {
+            fs::write(elsewhere.join(name), b"keep").unwrap();
+        }
+        remove_legacy_task_files(&root, "auth");
+        for name in names {
+            assert!(elsewhere.join(name).exists(), "removed {name} through a link");
+        }
+    }
+
+    #[test]
+    fn legacy_files_are_not_removed_for_a_slug_that_is_not_one_folder() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path().join("tasks");
+        fs::create_dir_all(&root).unwrap();
+        let outside = tmp.path().join("x");
+        fs::create_dir_all(&outside).unwrap();
+        fs::write(outside.join("agent-context.md"), b"keep").unwrap();
+        remove_legacy_task_files(&root, "../x");
+        assert!(outside.join("agent-context.md").exists());
+    }
+
+    #[test]
+    fn legacy_files_in_the_task_folder_are_removed() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path().join("tasks");
+        let folder = task_coordinator_dir(&root, "auth");
+        fs::create_dir_all(&folder).unwrap();
+        fs::write(folder.join(".setup-exit"), b"0").unwrap();
+        fs::write(folder.join(BRIEF_FILE), b"keep").unwrap();
+        remove_legacy_task_files(&root, "auth");
+        assert!(!folder.join(".setup-exit").exists());
+        assert!(folder.join(BRIEF_FILE).exists());
+    }
+
+    #[test]
+    fn clearing_under_a_missing_tasks_root_is_fine() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path().join("tasks");
+        remove_task_app_dir(&root, "auth").unwrap();
+        let files = [Attachment::Bytes { name: "shot.png".into(), data: b"png".to_vec() }];
+        let saved = replace_attachments(&root, "auth", &files).unwrap();
+        assert_eq!(saved, [task_attachments_dir(&root, "auth").join("shot.png")]);
+        assert_eq!(fs::read(&saved[0]).unwrap(), b"png");
+    }
+
+    #[test]
+    fn a_dotfile_in_the_attachments_is_not_listed_or_mirrored() {
+        for (i, name) in [".gitignore", ".GitIgnore"].into_iter().enumerate() {
+            let tmp = tempfile::tempdir().unwrap();
+            let root = tmp.path().join("tasks");
+            let files = [Attachment::Bytes { name: "real.png".into(), data: b"png".to_vec() }];
+            save_attachments(&root, "auth", &files).unwrap();
+            let dir = task_attachments_dir(&root, "auth");
+            fs::write(dir.join(name), b"!*\n").unwrap();
+            let wt = tmp.path().join(format!("wt{i}"));
+            fs::create_dir_all(&wt).unwrap();
+
+            assert_eq!(read_task_attachments(&root, "auth"), [dir.join("real.png")], "{name}");
+            let into = wt.join(worktree_attachments_dir());
+            let copies = mirror_attachments(&root, "auth", &wt).unwrap();
+            assert_eq!(copies, [into.join("real.png")], "{name}");
+            assert_eq!(fs::read(into.join(".gitignore")).unwrap(), b"*\n", "{name}");
+        }
+    }
+
+    #[test]
+    fn an_attachment_named_as_a_dotfile_is_saved_where_it_is_listed() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path().join("tasks");
+        let files = [
+            Attachment::Bytes { name: ".hidden.png".into(), data: b"png".to_vec() },
+            Attachment::Bytes { name: "..".into(), data: b"png".to_vec() },
+        ];
+        let saved = save_attachments(&root, "auth", &files).unwrap();
+        assert_eq!(read_task_attachments(&root, "auth").len(), 2);
+        let dir = task_attachments_dir(&root, "auth");
+        assert_eq!(saved, [dir.join("hidden.png"), dir.join("image")]);
     }
 }

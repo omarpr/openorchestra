@@ -389,6 +389,62 @@ async fn pair_then_list_only_marked() {
     assert!(list[0].get("session").is_none(), "session must not leak");
 }
 
+/// POST `/api/pair` with this Origin and Content-Type (each optional).
+async fn pair_request(
+    h: &Harness,
+    origin: Option<&str>,
+    content_type: Option<&str>,
+    code: &str,
+    name: &str,
+) -> reqwest::Response {
+    let body = serde_json::json!({ "code": code, "device_name": name }).to_string();
+    let mut req = h.client.post(Harness::url("/api/pair")).body(body);
+    if let Some(o) = origin {
+        req = req.header("Origin", o);
+    }
+    if let Some(t) = content_type {
+        req = req.header("Content-Type", t);
+    }
+    req.send().await.unwrap()
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn pair_takes_json_from_its_own_origin_only() {
+    let h = Harness::start(Harness::unused_tmux());
+    let json = Some("application/json");
+    // More than a minute's allowance of refused requests: none of them
+    // counts against the address.
+    for _ in 0..3 {
+        for origin in ["https://elsewhere.example", "null", "http://localhost"] {
+            let r = pair_request(&h, Some(origin), json, "2222-2222", "x").await;
+            assert_eq!(r.status(), 403, "{origin}");
+        }
+        for content_type in [None, Some("text/plain"), Some("application/x-www-form-urlencoded")] {
+            let r = pair_request(&h, Some(&h.origin()), content_type, "2222-2222", "x").await;
+            assert_eq!(r.status(), 415, "{content_type:?}");
+        }
+    }
+    let code = auth::issue_code(&h.store(), SystemTime::now()).unwrap();
+    let origin = h.origin();
+    let r = pair_request(&h, Some(&origin), Some("application/json; charset=utf-8"), &code, "A")
+        .await;
+    assert_eq!(r.status(), 200);
+    // No Origin at all (not a browser) is fine too.
+    let code = auth::issue_code(&h.store(), SystemTime::now()).unwrap();
+    let r = pair_request(&h, None, json, &code, "B").await;
+    assert_eq!(r.status(), 200);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn paired_device_names_drop_invisible_format_characters() {
+    let h = Harness::start(Harness::unused_tmux());
+    let code = auth::issue_code(&h.store(), SystemTime::now()).unwrap();
+    let name = "\u{FEFF}My\u{200B} Ph\u{202E}o\u{2066}n\u{2060}e\u{AD}\u{E0041}\u{2028}\u{2029}";
+    let r = pair_request(&h, None, Some("application/json"), &code, name).await;
+    assert_eq!(r.status(), 200);
+    assert_eq!(h.store().load().devices[0].name, "My Phone");
+}
+
 #[tokio::test(flavor = "multi_thread")]
 async fn pair_rate_limited() {
     let h = Harness::start(Harness::unused_tmux());

@@ -18,13 +18,69 @@ pub(crate) type OoTokenSlot = Arc<RwLock<Option<::oo_hub::TokenResolver>>>;
 /// be running in its tab before it goes back in the queue.
 const A2A_INJECT_TRIES: u32 = 10;
 
-/// One inbox message to type: `done` hears whether it was.
+/// One inbox message to type: `done` hears how it went. `held` says
+/// whether its agent shows a prompt now.
 struct InjectJob {
     target: crate::conductor::AgentTarget,
     key: String,
     session: String,
     line: String,
-    done: futures::channel::oneshot::Sender<bool>,
+    held: Box<dyn Fn() -> bool + Send>,
+    done: futures::channel::oneshot::Sender<Injected>,
+}
+
+/// What handing an inbox message to its pane came to.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Inject {
+    /// The typing thread has it.
+    Taken,
+    /// No agent session to type into.
+    NoSession,
+    /// Its agent shows a prompt.
+    Held,
+}
+
+/// How typing one inbox message went.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Injected {
+    Typed,
+    /// Its agent showed a prompt: nothing typed; it waits for the prompt
+    /// to be answered, so it can't be taken as an answer.
+    Held,
+    /// No agent took it.
+    NotTyped,
+}
+
+/// Type one inbox message, trying `tries` times with `pause` between: never
+/// while `held` (the agent shows a prompt), only once `alive` says its agent
+/// runs, and through `type_line`, which types only while the agent, not a
+/// shell, leads the pane. A CLI still starting is waited for.
+fn inject_one(
+    tries: u32,
+    held: &dyn Fn() -> bool,
+    alive: &dyn Fn() -> Option<bool>,
+    type_line: &dyn Fn() -> crate::tmux::AgentTyping,
+    pause: &dyn Fn(),
+) -> Injected {
+    use crate::tmux::AgentTyping;
+    for attempt in 0..tries {
+        if attempt > 0 {
+            pause();
+        }
+        if held() {
+            return Injected::Held;
+        }
+        if alive() != Some(true) {
+            continue;
+        }
+        match type_line() {
+            AgentTyping::Sent => return Injected::Typed,
+            // Not up yet (a shell leads the pane), or tmux did not say.
+            AgentTyping::NotAgent | AgentTyping::Unknown => {}
+            AgentTyping::Failed => return Injected::NotTyped,
+        }
+    }
+    Injected::NotTyped
 }
 
 /// The one thread that types inbox messages, in the order they came:
@@ -32,8 +88,10 @@ struct InjectJob {
 /// interleave into one garbled line. Its own thread, not the background
 /// pool: an agent just launched (the flush after Open Agent) may take a few
 /// seconds to show up, and that wait must not hold a pool thread. A message
-/// is typed only once an agent, not a shell, runs in its tab, as the hub's
-/// typer does: a shell would run a peer's text as a command.
+/// is typed only once an agent, not a shell, leads its tab, and never while
+/// that agent shows a prompt, as the hub's typer does: a shell would run a
+/// peer's text as a command, and a prompt could take it as an answer
+/// ([`inject_one`]).
 fn inject_worker() -> Result<std::sync::mpsc::Sender<InjectJob>, String> {
     use std::sync::{Mutex, OnceLock, mpsc};
     static WORKER: OnceLock<Result<Mutex<mpsc::Sender<InjectJob>>, String>> = OnceLock::new();
@@ -43,17 +101,14 @@ fn inject_worker() -> Result<std::sync::mpsc::Sender<InjectJob>, String> {
             .name("a2a-inject".into())
             .spawn(move || {
                 for job in rx {
-                    let mut typed = false;
-                    for attempt in 0..A2A_INJECT_TRIES {
-                        if attempt > 0 {
-                            std::thread::sleep(Duration::from_secs(1));
-                        }
-                        if super::state::tmux_agent_alive(&job.target, &job.key) == Some(true) {
-                            typed = crate::tmux::send_keys(&job.session, &job.line);
-                            break;
-                        }
-                    }
-                    let _ = job.done.send(typed);
+                    let outcome = inject_one(
+                        A2A_INJECT_TRIES,
+                        &*job.held,
+                        &|| super::state::tmux_agent_alive(&job.target, &job.key),
+                        &|| crate::tmux::send_keys_to_agent(&job.session, &job.line),
+                        &|| std::thread::sleep(Duration::from_secs(1)),
+                    );
+                    let _ = job.done.send(outcome);
                 }
             })
             .map(|_| Mutex::new(tx))
@@ -79,7 +134,9 @@ pub(crate) const RETIRED_HELPERS: [&str; 5] = [
 ];
 
 /// A broker's token check for task `task_id`: a live `oo` token of an
-/// agent in that task. A token from another task opens nothing here.
+/// agent in that task, answered with that agent's tenant (its member's
+/// worktree id, or the coordinator's). A token from another task opens
+/// nothing here.
 pub(crate) fn broker_token_check(slot: &OoTokenSlot, task_id: &str) -> TokenCheck {
     let slot = Arc::clone(slot);
     let task_id = task_id.to_string();
@@ -90,19 +147,17 @@ pub(crate) fn broker_token_check(slot: &OoTokenSlot, task_id: &str) -> TokenChec
         };
         resolver
             .and_then(|resolve| resolve(token))
-            .is_some_and(|who| who.task_id == task_id)
+            .filter(|who| who.task_id == task_id)
+            .map(|who| who.worktree_id)
     })
 }
 
 /// Delete what older builds left in `a2a_dir`: the helper scripts (the
 /// broker deletes its own key file). A link is removed, never followed.
-fn retire_a2a_helpers(a2a_dir: &std::path::Path) {
+fn retire_a2a_helpers(a2a: &os_compat::private_fs::PrivateDir) {
     for name in RETIRED_HELPERS {
-        let path = a2a_dir.join(name);
-        if std::fs::symlink_metadata(&path).is_ok()
-            && let Err(e) = std::fs::remove_file(&path)
-        {
-            log::warn!("could not delete {}: {e}", path.display());
+        if let Err(e) = a2a.remove_file(name) {
+            log::warn!("could not delete {}: {e}", a2a.path().join(name).display());
         }
     }
 }
@@ -115,10 +170,13 @@ pub(crate) fn start_task_broker(
     check: TokenCheck,
     on_inbox: crossbeam_channel::Sender<InboxDelivery>,
 ) -> std::io::Result<a2a_broker::BrokerHandle> {
-    let a2a_dir = tasks_root.join(&task.slug).join("a2a");
-    // Owner-only: inter-agent messages and the audit trail live here.
-    crate::state_files::secure_dir(&a2a_dir)?;
-    retire_a2a_helpers(&a2a_dir);
+    // Owner-only: inter-agent messages and the audit trail live here. It
+    // sits in the task folder agents work in: opened from the tasks root,
+    // and a link at the task folder or at `a2a` is refused.
+    let a2a = worktrees::open_in_task_folder(tasks_root, &task.slug, std::path::Path::new("a2a"))?;
+    a2a.make_private()?;
+    retire_a2a_helpers(&a2a);
+    let a2a_dir = worktrees::task_coordinator_dir(tasks_root, &task.slug).join("a2a");
     // The coordinator is its own endpoint, cwd the task folder; every
     // repo, the former home included, is a specialist.
     let members: Vec<MemberEndpoint> = std::iter::once(MemberEndpoint {
@@ -190,88 +248,132 @@ impl HarnessWorkspace {
     }
 
     /// Deliver an A2A inbox message into the specialist's agent tmux session,
-    /// or queue it until an Agent tab is available.
+    /// or queue it until an Agent tab is available (or its prompt is
+    /// answered). Behind any already queued for that pane, so they arrive
+    /// in order.
     pub(crate) fn deliver_a2a_inbox(&mut self, delivery: InboxDelivery, cx: &mut Context<Self>) {
         let pane_key = a2a_broker::task_member_pane_key(&delivery.oo_task_id, &delivery.tenant);
-        if self.try_inject_a2a_message(&pane_key, &delivery.message, cx) {
-            return;
-        }
         self.a2a_pending_inject
-            .entry(pane_key)
+            .entry(pane_key.clone())
             .or_default()
             .push(delivery.message);
-        log::info!(
-            "a2a inbox queued for {} (no live agent session yet)",
-            delivery.tenant
-        );
+        self.flush_a2a_inbox_for_pane(&pane_key, cx);
     }
 
-    /// Flush any queued A2A inbox lines for a member pane (e.g. after Open Agent).
+    /// Hand the first queued A2A inbox line of a member pane to the typing
+    /// thread (e.g. after Open Agent), unless one of that pane's is with it
+    /// already: one at a time, so they arrive in order. The next goes once
+    /// it was typed; one that can't go now keeps its place at the front.
     pub(crate) fn flush_a2a_inbox_for_pane(&mut self, pane_key: &str, cx: &mut Context<Self>) {
-        let Some(pending) = self.a2a_pending_inject.remove(pane_key) else {
+        if self.a2a_inflight.contains(pane_key) {
+            return;
+        }
+        let Some(msg) = self.a2a_pending_inject.get(pane_key).and_then(|q| q.first()).cloned() else {
+            self.a2a_pending_inject.remove(pane_key);
             return;
         };
-        let mut still = Vec::new();
-        for msg in pending {
-            if !self.try_inject_a2a_message(pane_key, &msg, cx) {
-                still.push(msg);
+        match self.try_inject_a2a_message(pane_key, &msg, cx) {
+            Inject::Taken => {
+                self.a2a_inflight.insert(pane_key.to_string());
+                if let Some(queue) = self.a2a_pending_inject.get_mut(pane_key) {
+                    queue.remove(0);
+                    if queue.is_empty() {
+                        self.a2a_pending_inject.remove(pane_key);
+                    }
+                }
             }
-        }
-        if !still.is_empty() {
-            self.a2a_pending_inject.insert(pane_key.to_string(), still);
+            Inject::Held => log::info!("a2a inbox for {pane_key} held: its agent shows a prompt"),
+            Inject::NoSession => log::info!("a2a inbox for {pane_key} queued (no live agent session yet)"),
         }
     }
 
-    /// `false` when there is no agent session to type into (the caller
-    /// queues `msg`). Otherwise it is taken: [`inject_worker`] types it
-    /// only if an agent, not a shell, is running in that tab; if not, it
-    /// goes back in the queue for the next agent to open there.
+    /// On the `oo` hub's tick: try again the panes whose inbox messages
+    /// wait for their agent's prompt to be answered.
+    pub(crate) fn retry_held_a2a_inbox(&mut self, cx: &mut Context<Self>) {
+        let held: Vec<String> = self.a2a_held_panes.drain().collect();
+        for key in held {
+            self.flush_a2a_inbox_for_pane(&key, cx);
+        }
+    }
+
+    /// [`Inject::NoSession`] when there is no agent session to type into,
+    /// [`Inject::Held`] when its agent shows a prompt (the caller queues
+    /// `msg` either way; a held pane is tried again on the hub's tick).
+    /// Otherwise it is taken: [`inject_worker`] types it only if an agent,
+    /// not a shell, leads that tab and shows no prompt; if not, it goes back
+    /// in the queue.
     fn try_inject_a2a_message(
-        &self,
+        &mut self,
         pane_key: &str,
         msg: &InboxMessage,
         cx: &mut Context<Self>,
-    ) -> bool {
+    ) -> Inject {
         if !self.has_tmux {
-            return false;
+            return Inject::NoSession;
         }
         let Some((session, tab)) = self.agent_tmux_session_for(pane_key) else {
-            return false;
+            return Inject::NoSession;
         };
         let target = crate::conductor::AgentTarget::new(
             &self.a2a_agent_root(pane_key).unwrap_or_default(),
             Some(tab),
         );
-        let (done, rx) = futures::channel::oneshot::channel::<bool>();
+        if self.conductor.state(&target) == Some(agent_runtime::AgentState::Waiting) {
+            self.a2a_held_panes.insert(pane_key.to_string());
+            return Inject::Held;
+        }
+        // Read again by the typing thread right before it types.
+        let held: Box<dyn Fn() -> bool + Send> = match self.oo.as_ref() {
+            Some(o) => {
+                let host = o.host.clone();
+                let hub_tab = self.oo_hub_tab_id(tab);
+                Box::new(move || host.tab_waiting(&hub_tab))
+            }
+            None => Box::new(|| false),
+        };
+        let (done, rx) = futures::channel::oneshot::channel::<Injected>();
         let job = InjectJob {
             target,
             key: pane_key.to_string(),
             session,
             line: format_a2a_inject(msg),
+            held,
             done,
         };
         if let Err(e) = inject_worker().and_then(|w| w.send(job).map_err(|e| e.to_string())) {
             log::warn!("a2a: could not hand an inbox message to its typing thread: {e}");
-            return false;
+            return Inject::NoSession;
         }
         let key = pane_key.to_string();
         let msg = msg.clone();
         cx.spawn(async move |view, cx| {
-            if rx.await.unwrap_or(false) {
-                log::info!("a2a inbox message typed into {key}");
-                return;
-            }
-            let _ = view.update(cx, |ws, _| {
+            let outcome = rx.await.unwrap_or(Injected::NotTyped);
+            let _ = view.update(cx, |ws, cx| {
+                ws.a2a_inflight.remove(&key);
                 // Not for a task archived (or a pane torn down) meanwhile.
                 if ws.a2a_agent_root(&key).is_none() {
                     return;
                 }
-                log::info!("a2a inbox message for {key} kept: no agent running there to take it");
-                ws.a2a_pending_inject.entry(key).or_default().push(msg);
+                match outcome {
+                    Injected::Typed => {
+                        log::info!("a2a inbox message typed into {key}");
+                        // The next one in line, if any.
+                        return ws.flush_a2a_inbox_for_pane(&key, cx);
+                    }
+                    Injected::Held => {
+                        log::info!("a2a inbox message for {key} held: its agent shows a prompt");
+                        ws.a2a_held_panes.insert(key.clone());
+                    }
+                    Injected::NotTyped => {
+                        log::info!("a2a inbox message for {key} kept: no agent running there to take it");
+                    }
+                }
+                // Back at the front: it came before every one still queued.
+                ws.a2a_pending_inject.entry(key).or_default().insert(0, msg);
             });
         })
         .detach();
-        true
+        Inject::Taken
     }
 
     /// The agents' folder for a task pane key: the member's worktree, or
@@ -368,6 +470,54 @@ fn format_a2a_inject(msg: &InboxMessage) -> String {
 
 #[cfg(test)]
 mod tests {
+    use super::{Injected, inject_one};
+    use crate::tmux::AgentTyping;
+    use std::cell::{Cell, RefCell};
+
+    #[test]
+    fn an_inbox_message_for_an_agent_at_a_prompt_is_held_not_typed() {
+        let typed = Cell::new(0);
+        let type_line = || {
+            typed.set(typed.get() + 1);
+            AgentTyping::Sent
+        };
+        let outcome = inject_one(3, &|| true, &|| Some(true), &type_line, &|| {});
+        assert_eq!(outcome, Injected::Held);
+        assert_eq!(typed.get(), 0, "typed at a prompt");
+
+        // The prompt comes up while the message waits for its agent.
+        let checks = Cell::new(0);
+        let held = || {
+            checks.set(checks.get() + 1);
+            checks.get() > 1
+        };
+        let outcome = inject_one(3, &held, &|| (checks.get() > 1).then_some(true), &type_line, &|| {});
+        assert_eq!(outcome, Injected::Held);
+        assert_eq!(typed.get(), 0, "typed at a prompt");
+
+        // No prompt: typed once the agent runs.
+        let alive = Cell::new(0);
+        let outcome = inject_one(3, &|| false, &|| {
+            alive.set(alive.get() + 1);
+            (alive.get() > 1).then_some(true)
+        }, &type_line, &|| {});
+        assert_eq!(outcome, Injected::Typed);
+        assert_eq!(typed.get(), 1);
+    }
+
+    #[test]
+    fn an_inbox_message_is_typed_only_while_the_agent_leads_its_pane() {
+        // A shell in the foreground: nothing is typed, then the CLI is up.
+        let answers = RefCell::new(vec![AgentTyping::Sent, AgentTyping::NotAgent]);
+        let type_line = || answers.borrow_mut().pop().unwrap();
+        assert_eq!(inject_one(3, &|| false, &|| Some(true), &type_line, &|| {}), Injected::Typed);
+        // Never up: not typed, and it goes back in the queue.
+        let shell = || AgentTyping::NotAgent;
+        assert_eq!(inject_one(3, &|| false, &|| Some(true), &shell, &|| {}), Injected::NotTyped);
+        let failed = || AgentTyping::Failed;
+        assert_eq!(inject_one(3, &|| false, &|| Some(true), &failed, &|| {}), Injected::NotTyped);
+    }
+
     use super::*;
     use std::path::PathBuf;
 
@@ -456,7 +606,7 @@ mod tests {
         let mut s = std::net::TcpStream::connect(addr).unwrap();
         write!(
             s,
-            "GET /.well-known/agent-card.json HTTP/1.1\r\nAuthorization: Bearer {token}\r\n\r\n"
+            "GET /.well-known/agent-card.json HTTP/1.1\r\nHost: {addr}\r\nAuthorization: Bearer {token}\r\n\r\n"
         )
         .unwrap();
         let mut line = String::new();
@@ -535,12 +685,38 @@ mod tests {
         handle.shutdown();
     }
 
+    #[cfg(unix)]
+    #[test]
+    fn the_a2a_folder_is_not_reached_through_a_linked_task_folder() {
+        let tmp = tempfile::tempdir().unwrap();
+        let tasks_root = tmp.path().join("tasks");
+        let elsewhere = tmp.path().join("elsewhere");
+        std::fs::create_dir_all(elsewhere.join("a2a")).unwrap();
+        let kept = elsewhere.join("a2a").join(RETIRED_HELPERS[0]);
+        std::fs::write(&kept, "keep").unwrap();
+        std::fs::create_dir_all(&tasks_root).unwrap();
+        std::os::unix::fs::symlink(&elsewhere, tasks_root.join("auth")).unwrap();
+        let (inbox_tx, _inbox_rx) = crossbeam_channel::unbounded();
+        let slot = OoTokenSlot::default();
+        let started = start_task_broker(
+            &two_repo_task(),
+            &tasks_root,
+            broker_token_check(&slot, "task-a"),
+            inbox_tx,
+        );
+        assert!(kept.exists(), "removed a file through a linked task folder");
+        assert!(started.is_err(), "started in a folder reached through a link");
+        if let Ok(handle) = started {
+            handle.shutdown();
+        }
+    }
+
     #[test]
     fn a_token_opens_only_its_own_tasks_broker() {
         let slot = OoTokenSlot::default();
         let check = broker_token_check(&slot, "task-a");
         // Before the hub is up: nobody.
-        assert!(!check("tok-a"));
+        assert_eq!(check("tok-a"), None);
         let identity = |task: &str| ::oo_hub::Identity {
             task_id: task.into(),
             worktree_id: "jam/auth".into(),
@@ -553,10 +729,11 @@ mod tests {
             _ => None,
         });
         *slot.write().unwrap() = Some(resolver);
-        // The same check sees the hub once it is set.
-        assert!(check("tok-a"));
-        assert!(!check("tok-b"), "another task's token");
-        assert!(!check("oo-old"));
-        assert!(!check(""));
+        // The same check sees the hub once it is set, and names the
+        // holder's tenant: the broker binds task results to it.
+        assert_eq!(check("tok-a").as_deref(), Some("jam/auth"));
+        assert_eq!(check("tok-b"), None, "another task's token");
+        assert_eq!(check("oo-old"), None);
+        assert_eq!(check(""), None);
     }
 }

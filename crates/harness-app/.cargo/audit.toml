@@ -40,13 +40,4 @@ ignore = [
   # the user's own Library. We never open a database from a repository.
   # Accepted until zed moves to rusqlite 0.41 / libsqlite3-sys 0.39.
   "RUSTSEC-2026-0459",
-
-  # RUSTSEC-2023-0071 — rsa: Marvin attack, potential key recovery via timing
-  # sidechannels. No fixed upgrade exists. Reached via client -> rpc, i.e.
-  # zed's collab handshake. We construct `client::Client` on top of
-  # `http_client::BlockedHttpClient` (workspace_host.rs:72) precisely to keep
-  # zed's collab and telemetry paths inert, so the RSA decryption is never
-  # executed and there is no timing oracle to measure. If a real HTTP client
-  # is ever wired in, this exception must be revisited first.
-  "RUSTSEC-2023-0071",
 ]

@@ -27,7 +27,7 @@ pub struct EnvWatcher {
 impl EnvWatcher {
     /// Watch `root` (created if missing).
     pub fn new(root: &Path) -> notify::Result<Self> {
-        std::fs::create_dir_all(root).map_err(notify::Error::io)?;
+        os_compat::private_fs::create_private_dirs(root).map_err(notify::Error::io)?;
         let (tx, rx) = channel();
         let mut watcher = notify::recommended_watcher(move |res: notify::Result<Event>| {
             if res.is_ok_and(|e| !e.kind.is_access() && e.paths.iter().any(|p| counts(p))) {

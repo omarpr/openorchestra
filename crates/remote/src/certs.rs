@@ -545,11 +545,23 @@ pub fn pick_primary_ipv4(default_if: Option<&str>, addrs: &[(String, Ipv4Addr)])
             .map(|(_, a)| *a)
             .min()
     };
+    // A tunnel owning the default route (a VPN) is not where a phone on
+    // the same Wi-Fi reaches this Mac.
+    let lowest = |tunnels: bool| {
+        addrs
+            .iter()
+            .filter(|(n, _)| tunnels || !crate::network::is_tunnel(n))
+            .map(|(_, a)| *a)
+            .filter(private)
+            .min()
+    };
     default_if
+        .filter(|d| !crate::network::is_tunnel(d))
         .and_then(on)
         .or_else(|| on("en0"))
         .or_else(|| on("en1"))
-        .or_else(|| addrs.iter().map(|(_, a)| *a).filter(private).min())
+        .or_else(|| lowest(false))
+        .or_else(|| lowest(true))
         .map(IpAddr::V4)
 }
 
@@ -1041,6 +1053,21 @@ mod tests {
         // Public / link-local addresses never qualify.
         let public = vec![a("en0", "8.8.8.8"), a("en0", "169.254.3.4")];
         assert_eq!(pick_primary_ipv4(Some("en0"), &public), None);
+    }
+
+    #[test]
+    fn primary_address_skips_a_tunnel_owning_the_default_route() {
+        let a = |n: &str, ip: &str| (n.to_string(), ip.parse::<Ipv4Addr>().unwrap());
+        let addrs = vec![a("utun4", "10.8.0.2"), a("en0", "192.168.86.30")];
+        assert_eq!(
+            pick_primary_ipv4(Some("utun4"), &addrs),
+            Some(ip("192.168.86.30"))
+        );
+        let linux = vec![a("wg0", "10.6.0.3"), a("wlan0", "192.168.1.5")];
+        assert_eq!(
+            pick_primary_ipv4(Some("wg0"), &linux),
+            Some(ip("192.168.1.5"))
+        );
     }
 
     #[test]

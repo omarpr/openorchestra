@@ -547,6 +547,13 @@ pub(crate) fn env_link(rec: &EnvRecord, report: &Report, state: EnvState) -> Opt
     })
 }
 
+/// The link an environment's **Open** opens: `link` only when it is a web
+/// page ([`super::factory_board::link_opens`]). A start script's report
+/// sets it, so any other link is shown and copied but never opened.
+pub(crate) fn openable_env_link(link: &str) -> Option<&str> {
+    Some(link).filter(|l| super::factory_board::link_opens(l))
+}
+
 /// "expires in 5h", "expires in 12m", "expired", for `expires` at `now`
 /// (epoch seconds).
 pub(crate) fn expires_text(expires: u64, now: u64) -> String {
@@ -726,8 +733,11 @@ fn run_poll(job: PollJob) -> PollResult {
         .done_files
         .into_iter()
         .map(|(task_id, attempt, path)| {
-            let code = std::fs::read_to_string(&path)
+            // The runner writes a short plain file in the task's app-only
+            // folder; anything else there is not its status.
+            let code = os_compat::private_fs::read_regular_capped(&path, 64)
                 .ok()
+                .and_then(|b| String::from_utf8(b).ok())
                 .and_then(|t| task_env::parse_setup_exit(&t));
             (task_id, attempt, code)
         })
@@ -1139,14 +1149,16 @@ impl HarnessWorkspace {
             Ok(loaded) => loaded,
             Err(HooksError::Untrusted {
                 repo_root,
-                scripts,
+                review,
                 key,
                 print,
+                ..
             }) => {
                 let approval = HookApproval {
                     name: repo.to_string(),
                     root: repo_root,
-                    scripts,
+                    review: *review,
+                    allow_unshown: false,
                     key,
                     print,
                 };
@@ -1809,7 +1821,9 @@ impl HarnessWorkspace {
     }
 
     pub(crate) fn env_open(&mut self, url: &str, cx: &mut Context<Self>) {
-        cx.open_url(url);
+        if let Some(url) = openable_env_link(url) {
+            cx.open_url(url);
+        }
     }
 
     pub(crate) fn env_copy(&mut self, url: &str, cx: &mut Context<Self>) {
@@ -2133,11 +2147,35 @@ mod tests {
     }
 
     #[test]
+    fn only_a_web_link_opens() {
+        for url in ["http://localhost:41002", "https://x.dev/path?q=1", "HTTPS://X.DEV"] {
+            assert_eq!(openable_env_link(url), Some(url), "{url}");
+        }
+        for url in [
+            "file:///Users/me/x.command",
+            "ssh://host/repo",
+            "mailto:a@b.c",
+            "javascript:alert(1)",
+            "vscode://file/x",
+            "localhost:41002",
+            "/preview/index.html",
+            "preview/index.html",
+            "https:x.dev",
+            "https://",
+            "http//x.dev",
+            "",
+        ] {
+            assert_eq!(openable_env_link(url), None, "{url} should not open");
+        }
+    }
+
+    #[test]
     fn approvals_for_several_starts_share_one_prompt() {
         let approval = |name: &str| HookApproval {
             name: name.into(),
             root: PathBuf::from("/r"),
-            scripts: Vec::new(),
+            review: Default::default(),
+            allow_unshown: false,
             key: format!("local:{name}"),
             print: "p".into(),
         };

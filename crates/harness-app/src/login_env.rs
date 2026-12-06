@@ -35,6 +35,53 @@ const END: &str = "__OPENORCHESTRA_PATH_END__";
 const XDG_BEGIN: &str = "__OPENORCHESTRA_XDG_CONFIG_HOME_BEGIN__";
 const XDG_END: &str = "__OPENORCHESTRA_XDG_CONFIG_HOME_END__";
 
+/// The agents' own folder settings the probe also reports, for the app to
+/// find their transcripts where the agents, which start in that shell, keep
+/// them ([`login_shell_var`]).
+pub const AGENT_DIR_VARS: [&str; 3] = ["CLAUDE_CONFIG_DIR", "CODEX_HOME", "PI_CODING_AGENT_DIR"];
+
+/// The markers around `name`'s value in the probe's output.
+fn var_markers(name: &str) -> (String, String) {
+    (
+        format!("__OPENORCHESTRA_ENV_{name}_BEGIN__"),
+        format!("__OPENORCHESTRA_ENV_{name}_END__"),
+    )
+}
+
+/// What the login shell last reported of [`AGENT_DIR_VARS`], set ones only.
+static LOGIN_AGENT_DIRS: std::sync::RwLock<Vec<(String, OsString)>> = std::sync::RwLock::new(Vec::new());
+
+/// `name`'s value in the user's login shell, when the probe asked it (one of
+/// [`AGENT_DIR_VARS`]) and the shell set it to an absolute path. `None` when
+/// the app was started from a shell: its own environment is that shell's.
+pub fn login_shell_var(name: &str) -> Option<OsString> {
+    LOGIN_AGENT_DIRS
+        .read()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+        .iter()
+        .find(|(n, _)| n == name)
+        .map(|(_, v)| v.clone())
+}
+
+fn set_login_agent_dirs(dirs: Vec<(String, OsString)>) {
+    *LOGIN_AGENT_DIRS
+        .write()
+        .unwrap_or_else(|poisoned| poisoned.into_inner()) = dirs;
+}
+
+/// The [`AGENT_DIR_VARS`] the shell's answer `raw` sets, each to an
+/// absolute path.
+fn extract_agent_dirs(raw: &str) -> Vec<(String, OsString)> {
+    AGENT_DIR_VARS
+        .iter()
+        .filter_map(|name| {
+            let (begin, end) = var_markers(name);
+            let dir = fenced(raw, &begin, &end).filter(|d| std::path::Path::new(d).is_absolute())?;
+            Some((name.to_string(), OsString::from(dir)))
+        })
+        .collect()
+}
+
 /// How long the login shell gets before we give up and keep launchd's PATH. A
 /// profile that blocks forever must not take the app down with it.
 const PROBE_TIMEOUT: Duration = Duration::from_secs(5);
@@ -48,10 +95,15 @@ const PROBE_TIMEOUT: Duration = Duration::from_secs(5);
 /// has its own commands, after the PATH's, so nothing it does can cost the
 /// PATH; `printenv` prints nothing for an unset variable.
 fn probe_script() -> String {
-    format!(
+    let mut script = format!(
         "printf '\\n%s%s%s\\n' '{BEGIN}' \"$PATH\" '{END}'; \
          printf '%s' '{XDG_BEGIN}'; printenv XDG_CONFIG_HOME; printf '%s\\n' '{XDG_END}'"
-    )
+    );
+    for name in AGENT_DIR_VARS {
+        let (begin, end) = var_markers(name);
+        script.push_str(&format!("; printf '%s' '{begin}'; printenv {name}; printf '%s\\n' '{end}'"));
+    }
+    script
 }
 
 /// The same, for Git Bash on Windows: its PATH is POSIX-spelled
@@ -60,10 +112,17 @@ fn probe_script() -> String {
 /// gets the same treatment (`${VAR-}`, which is bash, so a `set -u` in
 /// `.bashrc` can't abort it).
 fn windows_probe_script() -> String {
-    format!(
+    let mut script = format!(
         "printf '\\n%s%s%s\\n%s%s%s\\n' '{BEGIN}' \"$(cygpath -w -p \"$PATH\")\" '{END}' \
          '{XDG_BEGIN}' \"$([ -n \"${{XDG_CONFIG_HOME-}}\" ] && cygpath -w \"${{XDG_CONFIG_HOME-}}\")\" '{XDG_END}'"
-    )
+    );
+    for name in AGENT_DIR_VARS {
+        let (begin, end) = var_markers(name);
+        script.push_str(&format!(
+            "; printf '%s%s%s\\n' '{begin}' \"$([ -n \"${{{name}-}}\" ] && cygpath -w \"${{{name}-}}\")\" '{end}'"
+        ));
+    }
+    script
 }
 
 /// Pull the PATH back out of whatever the shell printed.
@@ -107,9 +166,12 @@ fn fenced<'a>(raw: &'a str, begin: &str, end: &str) -> Option<&'a str> {
 /// in, so a Homebrew `git` shadowing `/usr/bin/git` in a terminal shadows it
 /// here too. Inherited entries the shell did not mention are kept rather than
 /// dropped — losing a directory would be a new failure of its own.
+///
+/// Relative entries (`.`, `bin`) are dropped: they would make which program
+/// a spawn finds depend on a working folder.
 fn merge(inherited: Option<&OsStr>, from_shell: &str) -> Option<OsString> {
     fn push(dirs: &mut Vec<std::path::PathBuf>, dir: std::path::PathBuf) {
-        if !dir.as_os_str().is_empty() && !dirs.contains(&dir) {
+        if dir.is_absolute() && !dirs.contains(&dir) {
             dirs.push(dir);
         }
     }
@@ -213,6 +275,7 @@ pub fn hydrate_path() {
     }
     let raw = ask_login_shell(&probe_script());
     agent_runtime::set_login_shell_config_home(extract_config_home(raw.as_deref()));
+    set_login_agent_dirs(raw.as_deref().map(extract_agent_dirs).unwrap_or_default());
     let Some(from_shell) = raw.as_deref().and_then(extract) else {
         return;
     };
@@ -240,6 +303,9 @@ pub fn hydrate_path() {
 pub fn add_login_shell_dirs() -> bool {
     let raw = ask_login_shell(&windows_probe_script());
     agent_runtime::set_login_shell_config_home(extract_config_home(raw.as_deref()));
+    if let Some(raw) = raw.as_deref() {
+        set_login_agent_dirs(extract_agent_dirs(raw));
+    }
     let Some(from_shell) = raw.as_deref().and_then(extract) else {
         return false;
     };
@@ -370,6 +436,48 @@ mod tests {
         for script in [probe_script(), windows_probe_script()] {
             assert!(script.contains(&format!("'{XDG_BEGIN}'")), "{script}");
         }
+    }
+
+    #[test]
+    fn the_shells_agent_folders_come_back_when_it_sets_them() {
+        let codex = std::env::temp_dir().join("codex home");
+        let (cb, ce) = var_markers("CODEX_HOME");
+        let (pb, pe) = var_markers("PI_CODING_AGENT_DIR");
+        let (lb, le) = var_markers("CLAUDE_CONFIG_DIR");
+        let raw = format!(
+            "banner\n{BEGIN}/usr/bin{END}\n{cb}{}{ce}\n{pb}rel/pi{pe}\n{lb}{le}\n",
+            codex.display()
+        );
+        // Set and absolute: kept. Relative or unset: not a place.
+        assert_eq!(extract_agent_dirs(&raw), [("CODEX_HOME".to_string(), codex.into_os_string())]);
+        assert!(extract_agent_dirs(&format!("{BEGIN}/usr/bin{END}\n")).is_empty());
+        for script in [probe_script(), windows_probe_script()] {
+            for name in AGENT_DIR_VARS {
+                let (begin, end) = var_markers(name);
+                assert!(script.contains(&format!("'{begin}'")) && script.contains(&format!("'{end}'")), "{script}");
+                assert!(!script.contains(&format!("${name}")), "nounset-safe: {script}");
+            }
+        }
+    }
+
+    /// The probe as the app runs it reports the shell's agent folders,
+    /// and nothing for one it leaves unset.
+    #[cfg(unix)]
+    #[test]
+    fn the_probe_reports_the_shells_agent_folders() {
+        let out = std::process::Command::new("/bin/sh")
+            .args(["-u", "-c", &probe_script()])
+            .env("CODEX_HOME", "/tmp/it's codex")
+            .env_remove("CLAUDE_CONFIG_DIR")
+            .env_remove("PI_CODING_AGENT_DIR")
+            .output()
+            .unwrap();
+        let raw = String::from_utf8_lossy(&out.stdout);
+        assert_eq!(
+            extract_agent_dirs(&raw),
+            [("CODEX_HOME".to_string(), OsString::from("/tmp/it's codex"))]
+        );
+        assert!(extract(&raw).is_some());
     }
 
     #[test]
@@ -519,5 +627,127 @@ mod tests {
         // would make tool discovery depend on the working directory.
         let merged = merge(Some(OsStr::new("/bin:")), "/opt/homebrew/bin::/usr/bin").unwrap();
         assert_eq!(merged.to_string_lossy(), "/opt/homebrew/bin:/usr/bin:/bin");
+    }
+
+    #[cfg(unix)]
+    const RELATIVE_PATH_CHILD: &str = "OO_TEST_RELATIVE_PATH_CHILD";
+    #[cfg(unix)]
+    const RELATIVE_PATH_MARKER: &str = "OO_TEST_RELATIVE_PATH_MARKER";
+    #[cfg(unix)]
+    const RELATIVE_TOOL: &str = "oo-relative-path-probe-tool";
+
+    /// Runs `program` by bare name with working folder `cwd`, and says
+    /// whether it actually ran: it leaves `marker` behind, whatever the
+    /// spawn itself reports.
+    #[cfg(unix)]
+    fn runs_from(
+        program: &str,
+        cwd: &std::path::Path,
+        path: Option<&str>,
+        marker: &std::path::Path,
+    ) -> bool {
+        let _ = std::fs::remove_file(marker);
+        let mut command = std::process::Command::new(program);
+        command.current_dir(cwd);
+        if let Some(path) = path {
+            command.env("PATH", path);
+        }
+        let _ = command.output();
+        marker.exists()
+    }
+
+    /// A folder holding `rel-bin/<program>`, an executable that leaves the
+    /// marker file `ran` in that folder; and the marker's path.
+    #[cfg(unix)]
+    fn folder_with_relative_tool(program: &str) -> (tempfile::TempDir, std::path::PathBuf) {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = tempfile::tempdir().unwrap();
+        let bin = dir.path().join("rel-bin");
+        std::fs::create_dir_all(&bin).unwrap();
+        let marker = dir.path().join("ran");
+        let tool = bin.join(program);
+        std::fs::write(
+            &tool,
+            format!("#!/bin/sh\n: > '{}'\n", marker.display()),
+        )
+        .unwrap();
+        std::fs::set_permissions(&tool, std::fs::Permissions::from_mode(0o755)).unwrap();
+        (dir, marker)
+    }
+
+    /// Child half of the test below: this process's own PATH holds the
+    /// relative entry, and it spawns the tool with the working folder the
+    /// test names.
+    #[cfg(unix)]
+    #[test]
+    fn relative_path_child() {
+        let (Some(cwd), Some(marker)) = (
+            std::env::var_os(RELATIVE_PATH_CHILD),
+            std::env::var_os(RELATIVE_PATH_MARKER),
+        ) else {
+            return;
+        };
+        let ran = runs_from(
+            RELATIVE_TOOL,
+            std::path::Path::new(&cwd),
+            None,
+            std::path::Path::new(&marker),
+        );
+        println!("relative-path-child-ran={ran}");
+    }
+
+    /// Re-runs this test binary as [`relative_path_child`] in `own_cwd`, its
+    /// PATH holding a relative entry, spawning the tool in `child_cwd`.
+    #[cfg(target_os = "macos")]
+    fn inherited_path_runs(
+        own_cwd: &std::path::Path,
+        child_cwd: &std::path::Path,
+        marker: &std::path::Path,
+    ) -> bool {
+        let out = std::process::Command::new(std::env::current_exe().unwrap())
+            .args(["--exact", "login_env::tests::relative_path_child", "--nocapture"])
+            .current_dir(own_cwd)
+            .env(RELATIVE_PATH_CHILD, child_cwd)
+            .env(RELATIVE_PATH_MARKER, marker)
+            .env("PATH", "rel-bin:/usr/bin:/bin")
+            .output()
+            .unwrap();
+        let stdout = String::from_utf8_lossy(&out.stdout);
+        assert!(stdout.contains("relative-path-child-ran="), "{stdout}");
+        stdout.contains("relative-path-child-ran=true")
+    }
+
+    /// Why relative PATH entries are dropped: a relative entry makes which
+    /// program a spawn runs depend on a working folder. Set on the command,
+    /// it is searched from the child's working folder. Inherited from this
+    /// process, it runs (macOS `posix_spawnp`) only when this process's own
+    /// working folder holds it as well; that half is asserted on macOS only.
+    #[cfg(unix)]
+    #[test]
+    fn a_relative_path_entry_is_searched_from_a_working_folder() {
+        let (dir, marker) = folder_with_relative_tool(RELATIVE_TOOL);
+        let elsewhere = tempfile::tempdir().unwrap();
+        let path = Some("rel-bin:/usr/bin:/bin");
+        assert!(runs_from(RELATIVE_TOOL, dir.path(), path, &marker));
+        assert!(!runs_from(RELATIVE_TOOL, elsewhere.path(), path, &marker));
+        #[cfg(target_os = "macos")]
+        {
+            assert!(inherited_path_runs(dir.path(), dir.path(), &marker));
+            assert!(!inherited_path_runs(elsewhere.path(), dir.path(), &marker));
+            assert!(!inherited_path_runs(dir.path(), elsewhere.path(), &marker));
+        }
+    }
+
+    #[cfg(unix)] // `:`-separated PATHs
+    #[test]
+    fn relative_entries_are_dropped_from_the_merged_path() {
+        let merged = merge(
+            Some(OsStr::new("/usr/bin:./bin:/bin")),
+            "rel/bin:/opt/homebrew/bin:.:bin:/usr/bin",
+        )
+        .unwrap();
+        assert_eq!(merged.to_string_lossy(), "/opt/homebrew/bin:/usr/bin:/bin");
+        // Only relative entries from the shell: nothing to merge.
+        assert_eq!(merge(Some(OsStr::new("/usr/bin")), "bin:."), None);
     }
 }

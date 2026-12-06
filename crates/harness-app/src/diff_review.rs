@@ -48,15 +48,11 @@ impl ReviewNotes {
     /// Atomic write, like every other persisted file here: a half-written
     /// notes file would lose a review rather than fail loudly.
     pub fn save(&self, path: &Path) {
-        if let Some(parent) = path.parent() {
-            let _ = std::fs::create_dir_all(parent);
-        }
         let Ok(json) = serde_json::to_string_pretty(self) else {
             return;
         };
-        let tmp = path.with_extension("json.tmp");
-        if std::fs::write(&tmp, json).is_ok() {
-            let _ = std::fs::rename(&tmp, path);
+        if let Err(e) = crate::state_files::write_private(path, json.as_bytes()) {
+            log::warn!("could not save {}: {e}", path.display());
         }
     }
 
@@ -394,5 +390,16 @@ mod tests {
         n.clear("app/nav");
         assert_eq!(n.count("app/nav"), 0);
         assert_eq!(n.count("app/other"), 1);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn review_notes_are_private() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = tempfile::tempdir().unwrap();
+        let path = ReviewNotes::path_in(&dir.path().join("state"));
+        ReviewNotes::default().save(&path);
+        let mode = std::fs::metadata(&path).unwrap().permissions().mode() & 0o777;
+        assert_eq!(mode, 0o600);
     }
 }

@@ -77,6 +77,8 @@ pub struct Request {
     /// Where it was sent: the target agent's task and member.
     pub task_id: String,
     pub task_name: String,
+    #[serde(default)]
+    pub task_created_at: String,
     pub worktree_id: String,
     pub repo: String,
     /// The target agent tab: the asked agent, or the helper once it opened.

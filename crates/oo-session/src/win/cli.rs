@@ -495,13 +495,18 @@ fn exec(ctx: &Ctx, cmd: &Command) -> i32 {
                 cmd.args.get(2)
             };
             match branch {
-                Some(line) => {
-                    let words: Vec<String> = line.split_whitespace().map(String::from).collect();
-                    match cmdline::parse(&words) {
+                // Quoted words stay whole, as tmux parses a command string;
+                // a cut-off one runs nothing.
+                Some(line) => match cmdline::words(line) {
+                    Some(words) => match cmdline::parse(&words) {
                         Some(inner) => exec(ctx, &inner),
                         None => 0,
+                    },
+                    None => {
+                        eprintln!("if-shell: unclosed quote in the command");
+                        1
                     }
-                }
+                },
                 None => 0,
             }
         }

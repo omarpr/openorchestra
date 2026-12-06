@@ -779,8 +779,15 @@ pub(crate) const RESTACK_BUSY_TIP: &str = "A run of this task is running; Restac
 pub(crate) const RESTACK_WORKTREE_TIP: &str =
     "The factory is still at work in this task's worktree; Restack once it is done";
 
+/// Restack's tooltip while a run of the task is stopped because its
+/// worktree's git config changed: that run's Retry comes first.
+pub(crate) const RESTACK_CONFIG_TIP: &str =
+    "A run of this task stopped because its worktree's git config changed. Check it, then Retry that run";
+
 /// Why Restack cannot run on task `task_slug`'s worktree now: a run of the
-/// task is in `Running` (an item's agent or the app working there), or
+/// task is in `Running` (an item's agent or the app working there), one is
+/// stopped because the worktree's git config changed (its Retry comes
+/// first), or
 /// `worktree_busy` (an app job on the worktree has not returned, or a
 /// stalled agent may start again at any moment). `None` when it may.
 pub(crate) fn restack_blocked(
@@ -788,11 +795,12 @@ pub(crate) fn restack_blocked(
     task_slug: &str,
     worktree_busy: bool,
 ) -> Option<&'static str> {
-    if entries
-        .iter()
-        .any(|e| e.task_slug == task_slug && matches!(e.run.state, RunState::Running { .. }))
-    {
+    let task = || entries.iter().filter(|e| e.task_slug == task_slug);
+    if task().any(|e| matches!(e.run.state, RunState::Running { .. })) {
         return Some(RESTACK_BUSY_TIP);
+    }
+    if task().any(|e| e.run.stopped_for_git_config()) {
+        return Some(RESTACK_CONFIG_TIP);
     }
     worktree_busy.then_some(RESTACK_WORKTREE_TIP)
 }
@@ -2122,10 +2130,12 @@ fn handed_on_outputs<'a>(
 /// web page. The text is agent-written, and the system would open any other
 /// scheme (a `file:` script, an app's own scheme) as it is.
 pub(crate) fn link_opens(url: &str) -> bool {
-    url.split_once("://").is_some_and(|(scheme, rest)| {
-        !rest.is_empty()
-            && (scheme.eq_ignore_ascii_case("https") || scheme.eq_ignore_ascii_case("http"))
-    })
+    !url.chars().any(|c| c.is_whitespace() || c.is_control())
+        && url.split_once("://").is_some_and(|(scheme, rest)| {
+            let host = rest.split(['/', '?', '#']).next().unwrap_or("");
+            !host.is_empty()
+                && (scheme.eq_ignore_ascii_case("https") || scheme.eq_ignore_ascii_case("http"))
+        })
 }
 
 /// What attempt `index` returned, for the stage record, as markdown: each
@@ -2393,6 +2403,8 @@ pub(crate) mod tests {
             skill_review: None,
             linear_posted: Vec::new(),
             marked_done_at: None,
+            git_config: None,
+            git_config_refused_at: None,
         }
     }
 
@@ -3201,6 +3213,20 @@ pub(crate) mod tests {
         entries[2].run.state = running("implement");
         assert_eq!(restack_blocked(&entries, "t", false), Some(RESTACK_BUSY_TIP));
         // Another task's running run is no reason.
+        assert_eq!(restack_blocked(&entries, "other", false), None);
+    }
+
+    #[test]
+    fn restack_waits_while_a_run_of_the_task_is_stopped_for_its_git_config() {
+        let failed = || RunState::Failed { stage: "implement".into(), reason: "no".into() };
+        let mut entries = vec![
+            entry(run("idea", "40", RunState::Split { items: 2 }), false),
+            entry(item_run("idea", 1, RunState::Completed), false),
+            entry(item_run("idea", 2, failed()), true),
+        ];
+        assert_eq!(restack_blocked(&entries, "t", false), None, "another failure");
+        entries[2].run.git_config_refused();
+        assert_eq!(restack_blocked(&entries, "t", false), Some(RESTACK_CONFIG_TIP));
         assert_eq!(restack_blocked(&entries, "other", false), None);
     }
 
@@ -4196,6 +4222,11 @@ pub(crate) mod tests {
             "mailto:a@b.c",
             "https:example.com",
             "https://",
+            "https:///etc/passwd",
+            "https://?q",
+            "https://exa mple.com",
+            "https://example.com/\n",
+            "https://example.com/\u{0}",
             "docs/x.md",
             "",
         ] {

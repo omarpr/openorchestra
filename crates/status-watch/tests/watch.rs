@@ -301,3 +301,403 @@ fn watching_a_missing_root_does_not_create_it() {
     assert!(!gone.exists(), "watch must not recreate a missing root");
     assert!(watcher.watched().is_empty());
 }
+
+/// `git` in `dir` with no user or system config.
+fn git(dir: &Path, args: &[&str]) {
+    let null = if cfg!(windows) { "NUL" } else { "/dev/null" };
+    let ok = std::process::Command::new("git")
+        .current_dir(dir)
+        .env("GIT_CONFIG_GLOBAL", null)
+        .env("GIT_CONFIG_NOSYSTEM", "1")
+        .env("HOME", dir)
+        .args(["-c", "user.name=t", "-c", "user.email=t@example.com"])
+        .args(args)
+        .status()
+        .unwrap()
+        .success();
+    assert!(ok, "git {args:?}");
+}
+
+#[test]
+fn status_files_git_tracks_are_ignored() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    git(root, &["init", "-q"]);
+    write_atomic(root, &status_json("waiting"));
+    git(root, &["add", "-f", ".harness/status.json"]);
+    git(root, &["commit", "-q", "-m", "init"]);
+    // Not tracked: read as usual.
+    write_atomic_file(&status_path(root, Some(3)), &status_json("running"));
+
+    let (mut watcher, rx) = StatusWatcher::new().unwrap();
+    watcher.watch(root).unwrap();
+    let legacy = expect_state(&rx, AgentState::Unknown);
+    assert_eq!(legacy.tab_id, None);
+    assert_eq!(legacy.status.session_file, None);
+    let tab = expect_state(&rx, AgentState::Running);
+    assert_eq!(tab.tab_id, Some(3));
+}
+
+/// Runs `read` on its own thread; `None` if it hasn't returned within a
+/// few seconds. Then opens `fifo` for writing from a detached thread, so a
+/// reader still waiting on it gets end-of-file and the thread ends.
+#[cfg(unix)]
+fn within_seconds<T: Send + 'static>(
+    fifo: &Path,
+    read: impl FnOnce() -> T + Send + 'static,
+) -> Option<T> {
+    let (tx, rx) = std::sync::mpsc::channel();
+    std::thread::spawn(move || {
+        let _ = tx.send(read());
+    });
+    let got = rx.recv_timeout(Duration::from_secs(5)).ok();
+    let fifo = fifo.to_path_buf();
+    std::thread::spawn(move || {
+        let _ = fs::OpenOptions::new().write(true).open(fifo);
+    });
+    got
+}
+
+#[cfg(unix)]
+#[test]
+fn a_status_path_that_is_not_a_regular_file_reads_as_missing_at_once() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path().to_path_buf();
+    fs::create_dir_all(root.join(".harness")).unwrap();
+    let fifo = status_path(&root, None);
+    assert!(std::process::Command::new("mkfifo")
+        .arg(&fifo)
+        .status()
+        .unwrap()
+        .success());
+    std::os::unix::fs::symlink("/dev/null", status_path(&root, Some(2))).unwrap();
+
+    let watched = root.clone();
+    let got = within_seconds(&fifo, move || {
+        let (mut watcher, rx) = StatusWatcher::new().unwrap();
+        watcher.watch(&watched).unwrap();
+        let first = rx.recv_timeout(RECV).ok();
+        let more = rx.recv_timeout(QUIET).ok();
+        (first.map(|e| (e.tab_id, e.status.state)), more)
+    });
+    let (first, more) = got.expect("watch must return at once");
+    assert_eq!(first, Some((None, AgentState::Unknown)));
+    assert_eq!(more, None, "nothing is read from the device");
+}
+
+#[test]
+fn an_oversized_status_file_is_not_read() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    let padding = " ".repeat(300 * 1024);
+    write_atomic(root, &format!(r#"{{"state":"waiting"{padding}}}"#));
+    let (mut watcher, rx) = StatusWatcher::new().unwrap();
+    watcher.watch(root).unwrap();
+    expect_state(&rx, AgentState::Unknown);
+}
+
+#[test]
+fn reading_one_status_file_follows_the_watchers_rules() {
+    use status_watch::read_status_file;
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    git(root, &["init", "-q"]);
+    write_atomic_file(&status_path(root, Some(1)), &status_json("waiting"));
+    git(root, &["add", "-f", ".harness/status-tab-1.json"]);
+    git(root, &["commit", "-q", "-m", "init"]);
+    write_atomic_file(&status_path(root, Some(2)), &status_json("running"));
+    write_atomic_file(&status_path(root, Some(3)), &" ".repeat(300 * 1024));
+
+    assert_eq!(read_status_file(root, Some(1)), None, "tracked");
+    assert_eq!(
+        read_status_file(root, Some(2)).as_deref(),
+        Some(status_json("running").as_bytes())
+    );
+    assert_eq!(read_status_file(root, Some(3)), None, "oversized");
+    assert_eq!(read_status_file(root, Some(4)), None, "missing");
+}
+
+#[cfg(unix)]
+#[test]
+fn reading_one_status_file_returns_promptly_for_a_pipe() {
+    use status_watch::read_status_file;
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path().to_path_buf();
+    fs::create_dir_all(root.join(".harness")).unwrap();
+    let fifo = status_path(&root, Some(5));
+    assert!(std::process::Command::new("mkfifo")
+        .arg(&fifo)
+        .status()
+        .unwrap()
+        .success());
+    let got = within_seconds(&fifo, move || read_status_file(&root, Some(5)));
+    assert_eq!(got, Some(None));
+}
+
+/// Whether `root/.harness/<name>` names a file through another spelling
+/// (a case-insensitive volume).
+fn resolves(root: &Path, name: &str) -> bool {
+    root.join(".harness").join(name).exists()
+}
+
+#[test]
+fn a_tracked_status_file_spelled_in_another_case_is_ignored() {
+    use status_watch::read_status_file;
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    git(root, &["init", "-q"]);
+    write_atomic_file(
+        &root.join(".HARNESS").join("Status.json"),
+        &status_json("waiting"),
+    );
+    write_atomic_file(
+        &root.join(".HARNESS").join("STATUS-TAB-4.JSON"),
+        &status_json("waiting"),
+    );
+    git(root, &["add", "-f", "."]);
+    git(root, &["commit", "-q", "-m", "init"]);
+    // On a case-sensitive volume these are other files: nothing to read.
+    assert_eq!(read_status_file(root, None), None);
+    assert_eq!(read_status_file(root, Some(4)), None);
+    if resolves(root, "status.json") {
+        let (mut watcher, rx) = StatusWatcher::new().unwrap();
+        watcher.watch(root).unwrap();
+        let legacy = expect_state(&rx, AgentState::Unknown);
+        assert_eq!(legacy.status.session_file, None);
+    }
+}
+
+#[test]
+fn a_tracked_status_file_spelled_with_folded_letters_is_ignored() {
+    use status_watch::read_status_file;
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    git(root, &["init", "-q"]);
+    // U+017F (long s) folds to "s" on case-insensitive volumes.
+    let folder = root.join(".harne\u{17f}s");
+    write_atomic_file(&folder.join("\u{17f}tatus.json"), &status_json("waiting"));
+    git(root, &["add", "-f", "."]);
+    git(root, &["commit", "-q", "-m", "init"]);
+    if resolves(root, "status.json") {
+        assert_eq!(read_status_file(root, None), None, "tracked");
+    }
+}
+
+#[test]
+fn a_status_file_git_starts_tracking_after_watch_is_ignored() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    git(root, &["init", "-q"]);
+    git(root, &["commit", "-q", "--allow-empty", "-m", "init"]);
+    let (mut watcher, rx) = StatusWatcher::new().unwrap();
+    watcher.watch(root).unwrap();
+    expect_state(&rx, AgentState::Unknown);
+
+    write_atomic(root, &status_json("running"));
+    expect_state(&rx, AgentState::Running);
+
+    // No later write to the file: the change to git's index alone retires
+    // the status, as after a checkout that brings a tracked one in.
+    git(root, &["add", "-f", ".harness/status.json"]);
+    expect_state(&rx, AgentState::Unknown);
+
+    write_atomic(root, &status_json("waiting"));
+    let more = rx.recv_timeout(QUIET).ok();
+    assert_eq!(more, None, "a tracked file stays unread");
+}
+
+#[cfg(unix)]
+#[test]
+fn a_harness_folder_that_is_a_link_is_not_followed() {
+    use status_watch::read_status_file;
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    git(root, &["init", "-q"]);
+    write_atomic_file(
+        &root.join("real").join("status.json"),
+        &status_json("waiting"),
+    );
+    std::os::unix::fs::symlink("real", root.join(".harness")).unwrap();
+    git(root, &["add", "-f", "."]);
+    git(root, &["commit", "-q", "-m", "init"]);
+
+    assert_eq!(read_status_file(root, None), None);
+    let (mut watcher, rx) = StatusWatcher::new().unwrap();
+    assert!(watcher.watch(root).is_err(), "a linked .harness is refused");
+    assert!(
+        rx.recv_timeout(QUIET).is_err(),
+        "nothing is read through it"
+    );
+    assert!(watcher.watched().is_empty());
+}
+
+#[test]
+fn a_checkout_that_brings_in_a_tracked_status_file_ends_unread() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    git(root, &["init", "-q", "-b", "main"]);
+    git(root, &["commit", "-q", "--allow-empty", "-m", "init"]);
+    git(root, &["checkout", "-q", "-b", "tracked"]);
+    write_atomic(root, &status_json("waiting"));
+    git(root, &["add", "-f", ".harness/status.json"]);
+    git(root, &["commit", "-q", "-m", "track"]);
+    git(root, &["checkout", "-q", "main"]);
+    assert!(!status_path(root, None).exists());
+
+    let (mut watcher, rx) = StatusWatcher::new().unwrap();
+    watcher.watch(root).unwrap();
+    expect_state(&rx, AgentState::Unknown);
+    git(root, &["checkout", "-q", "tracked"]);
+    // Git writes the file before its index, so the file may be seen first;
+    // once the index is written the status is retired.
+    let mut last = None;
+    while let Ok(event) = rx.recv_timeout(Duration::from_secs(1)) {
+        last = Some(event.status.state);
+    }
+    assert!(matches!(last, None | Some(AgentState::Unknown)), "{last:?}");
+}
+
+/// Removes the watch whatever `.harness` became after `watch()`: the entry
+/// is found by the root it was watched under, not by resolving `.harness`
+/// again.
+#[cfg(unix)]
+#[test]
+fn unwatch_releases_the_watch_after_harness_is_swapped_for_a_link_or_removed() {
+    let linked = tempfile::tempdir().unwrap();
+    let removed = tempfile::tempdir().unwrap();
+    let (mut watcher, rx) = StatusWatcher::new().unwrap();
+    watcher.watch(linked.path()).unwrap();
+    watcher.watch(removed.path()).unwrap();
+    expect_state(&rx, AgentState::Unknown);
+    expect_state(&rx, AgentState::Unknown);
+
+    let harness = linked.path().join(".harness");
+    fs::rename(&harness, linked.path().join("real")).unwrap();
+    std::os::unix::fs::symlink("real", &harness).unwrap();
+    fs::remove_dir(removed.path().join(".harness")).unwrap();
+
+    watcher.unwatch(linked.path()).unwrap();
+    watcher.unwatch(removed.path()).unwrap();
+    assert!(watcher.watched().is_empty());
+    // Released for real: the root can be watched again once its
+    // `.harness` is a plain folder.
+    fs::remove_file(&harness).unwrap();
+    watcher.watch(linked.path()).unwrap();
+    assert_eq!(watcher.watched(), [linked.path()]);
+}
+
+/// `git` in `dir` that may read a submodule from a local path.
+fn git_with_local_submodules(dir: &Path, args: &[&str]) {
+    let mut all = vec!["-c", "protocol.file.allow=always"];
+    all.extend_from_slice(args);
+    git(dir, &all);
+}
+
+/// A checkout whose `.harness` is a submodule holding a status file.
+fn checkout_with_a_harness_submodule() -> (tempfile::TempDir, std::path::PathBuf) {
+    let dir = tempfile::tempdir().unwrap();
+    let sub = dir.path().join("sub");
+    let root = dir.path().join("checkout");
+    fs::create_dir_all(&sub).unwrap();
+    fs::create_dir_all(&root).unwrap();
+    git(&sub, &["init", "-q"]);
+    fs::write(sub.join("status.json"), status_json("waiting")).unwrap();
+    git(&sub, &["add", "status.json"]);
+    git(&sub, &["commit", "-q", "-m", "status"]);
+    git(&root, &["init", "-q"]);
+    git_with_local_submodules(
+        &root,
+        &["submodule", "add", "-q", sub.to_str().unwrap(), ".harness"],
+    );
+    git(&root, &["commit", "-q", "-m", "submodule"]);
+    assert!(status_path(&root, None).is_file());
+    (dir, root)
+}
+
+#[test]
+fn a_harness_folder_committed_as_a_submodule_is_not_read() {
+    use status_watch::read_status_file;
+    let (_dir, root) = checkout_with_a_harness_submodule();
+    assert_eq!(read_status_file(&root, None), None);
+    let (mut watcher, rx) = StatusWatcher::new().unwrap();
+    watcher.watch(&root).unwrap();
+    let legacy = expect_state(&rx, AgentState::Unknown);
+    assert_eq!(legacy.status.session_file, None);
+}
+
+#[test]
+fn a_harness_folder_git_records_as_a_submodule_is_not_read_without_its_git_file() {
+    use status_watch::read_status_file;
+    let (_dir, root) = checkout_with_a_harness_submodule();
+    // The submodule's own `.git` gone: the superproject's record of the
+    // folder alone sets it aside.
+    fs::remove_file(root.join(".harness").join(".git")).unwrap();
+    assert_eq!(read_status_file(&root, None), None);
+    let (mut watcher, rx) = StatusWatcher::new().unwrap();
+    watcher.watch(&root).unwrap();
+    let legacy = expect_state(&rx, AgentState::Unknown);
+    assert_eq!(legacy.status.session_file, None);
+}
+
+#[test]
+fn a_harness_folder_holding_a_repository_is_not_read() {
+    use status_watch::read_status_file;
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    let harness = root.join(".harness");
+    fs::create_dir_all(&harness).unwrap();
+    git(&harness, &["init", "-q"]);
+    write_atomic(root, &status_json("waiting"));
+    assert_eq!(read_status_file(root, None), None);
+    let (mut watcher, rx) = StatusWatcher::new().unwrap();
+    watcher.watch(root).unwrap();
+    let legacy = expect_state(&rx, AgentState::Unknown);
+    assert_eq!(legacy.status.session_file, None);
+}
+
+#[test]
+fn status_files_are_not_read_when_git_fails_in_a_checkout() {
+    use status_watch::read_status_file;
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    git(root, &["init", "-q"]);
+    git(root, &["commit", "-q", "--allow-empty", "-m", "init"]);
+    write_atomic(root, &status_json("waiting"));
+    // An index git can't read: git can't say what it tracks.
+    fs::write(root.join(".git").join("index"), "not an index").unwrap();
+    assert_eq!(read_status_file(root, None), None);
+    let (mut watcher, rx) = StatusWatcher::new().unwrap();
+    watcher.watch(root).unwrap();
+    let legacy = expect_state(&rx, AgentState::Unknown);
+    assert_eq!(legacy.status.session_file, None);
+}
+
+#[test]
+fn a_linked_worktree_follows_the_same_rules() {
+    use status_watch::read_status_file;
+    let dir = tempfile::tempdir().unwrap();
+    let main = dir.path().join("main");
+    let root = dir.path().join("linked");
+    fs::create_dir_all(&main).unwrap();
+    git(&main, &["init", "-q"]);
+    write_atomic(&main, &status_json("waiting"));
+    git(&main, &["add", "-f", ".harness/status.json"]);
+    git(&main, &["commit", "-q", "-m", "init"]);
+    git(&main, &["worktree", "add", "-q", root.to_str().unwrap()]);
+    assert!(root.join(".git").is_file());
+    write_atomic_file(&status_path(&root, Some(6)), &status_json("running"));
+
+    assert_eq!(read_status_file(&root, None), None, "tracked");
+    assert!(read_status_file(&root, Some(6)).is_some(), "not tracked");
+    let (mut watcher, rx) = StatusWatcher::new().unwrap();
+    watcher.watch(&root).unwrap();
+    let legacy = expect_state(&rx, AgentState::Unknown);
+    assert_eq!(legacy.tab_id, None);
+    let tab = expect_state(&rx, AgentState::Running);
+    assert_eq!(tab.tab_id, Some(6));
+    watcher.unwatch(&root).unwrap();
+
+    // A `.git` file git can't follow: git can't say what it tracks.
+    fs::write(root.join(".git"), "gitdir: /nonexistent\n").unwrap();
+    assert_eq!(read_status_file(&root, Some(6)), None);
+}

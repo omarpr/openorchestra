@@ -6,7 +6,6 @@
 //! polls and the reads.
 
 use std::collections::{BTreeMap, HashMap};
-use std::path::Path;
 use std::time::Duration;
 
 use forge::{CheckStatus, HeadChecks, PrState};
@@ -170,20 +169,27 @@ pub(crate) fn stacked_decision(decision: CiDecision, stacked: bool) -> CiDecisio
     }
 }
 
-/// Whether the worktree at `cwd` has GitHub Actions workflow files
-/// (`.github/workflows/*.yml` or `*.yaml`).
-pub(crate) fn has_workflow_files(cwd: &Path) -> bool {
-    let Ok(entries) = std::fs::read_dir(cwd.join(".github").join("workflows")) else {
-        return false;
-    };
-    entries.flatten().any(|e| {
-        let path = e.path();
-        path.is_file()
-            && path
-                .extension()
-                .and_then(|x| x.to_str())
-                .is_some_and(|x| x.eq_ignore_ascii_case("yml") || x.eq_ignore_ascii_case("yaml"))
-    })
+/// Whether a PR that changes `files` (every path, and where a renamed file
+/// came from) changes the repository's GitHub Actions workflows: anything
+/// under `.github/workflows/` at the repository's root.
+pub(crate) fn touches_workflows(files: &[String]) -> bool {
+    files.iter().any(|f| f.starts_with(".github/workflows/"))
+}
+
+/// Whether the watch takes the PR's repository to have workflow files, for
+/// [`ci_decision`]: read from GitHub, on the PR's base branch as `read` (the
+/// PR read before the push) names it, with `list` ([`forge::GhCli::base_has_workflows`]).
+/// Never from the worktree, which the run's agent can change. When either
+/// read fails it does: a PR with no checks then stops the watch as CI that
+/// did not start, never passes as a repository with no CI.
+pub(crate) fn base_workflows(
+    read: &Result<Option<HeadChecks>, forge::ForgeError>,
+    list: impl FnOnce(&str) -> Result<bool, forge::ForgeError>,
+) -> bool {
+    match read {
+        Ok(Some(seen)) if !seen.base.trim().is_empty() => list(&seen.base).unwrap_or(true),
+        _ => true,
+    }
 }
 
 /// The Actions run id in `https://github.com/<o>/<r>/actions/runs/<id>/…`.
@@ -363,6 +369,7 @@ pub(crate) fn no_ci_stacked_outputs(commit: &str) -> BTreeMap<String, serde_json
 mod tests {
     use super::*;
     use forge::{CheckDetail, Forge};
+    use std::path::Path;
 
     const MIN: Duration = Duration::from_secs(60);
 
@@ -492,18 +499,45 @@ mod tests {
     }
 
     #[test]
-    fn workflow_files_are_yml_or_yaml_in_github_workflows() {
-        let dir = tempfile::tempdir().unwrap();
-        assert!(!has_workflow_files(dir.path()));
-        let workflows = dir.path().join(".github/workflows");
-        std::fs::create_dir_all(&workflows).unwrap();
-        std::fs::write(workflows.join("README.md"), "").unwrap();
-        assert!(!has_workflow_files(dir.path()));
-        std::fs::write(workflows.join("ci.yaml"), "on: push").unwrap();
-        assert!(has_workflow_files(dir.path()));
-        std::fs::remove_file(workflows.join("ci.yaml")).unwrap();
-        std::fs::write(workflows.join("ci.yml"), "on: push").unwrap();
-        assert!(has_workflow_files(dir.path()));
+    fn a_pr_changes_workflows_when_a_path_is_under_github_workflows() {
+        let files = |paths: &[&str]| paths.iter().map(|p| p.to_string()).collect::<Vec<_>>();
+        assert!(!touches_workflows(&[]));
+        assert!(!touches_workflows(&files(&["src/main.rs", ".github/CODEOWNERS", "docs/.github/workflows/x.yml"])));
+        assert!(!touches_workflows(&files(&[".github/workflows-old/ci.yml"])));
+        assert!(touches_workflows(&files(&["src/main.rs", ".github/workflows/ci.yml"])));
+        // A file moved out of the folder changes it too.
+        assert!(touches_workflows(&files(&["ci.yml", ".github/workflows/ci.yml"])));
+        assert!(touches_workflows(&files(&[".github/workflows/nested/x.yaml"])));
+    }
+
+    #[test]
+    fn has_workflows_comes_from_the_base_branch_on_github() {
+        let pr = |base: &str| -> Result<Option<HeadChecks>, forge::ForgeError> {
+            Ok(Some(HeadChecks {
+                head: "abc".into(),
+                base: base.into(),
+                state: PrState::Draft,
+                mergeable: None,
+                checks: Vec::new(),
+            }))
+        };
+        let asked = std::cell::RefCell::new(Vec::new());
+        let list = |answer: Result<bool, forge::ForgeError>| {
+            let asked = &asked;
+            move |base: &str| {
+                asked.borrow_mut().push(base.to_string());
+                answer
+            }
+        };
+        assert!(!base_workflows(&pr("main"), list(Ok(false))));
+        assert!(base_workflows(&pr("main"), list(Ok(true))));
+        assert_eq!(*asked.borrow(), ["main", "main"]);
+        // Not known: taken to have workflows.
+        let failed = || Err(forge::ForgeError::CommandFailed { message: "HTTP 502".into() });
+        assert!(base_workflows(&pr("main"), list(failed())));
+        assert!(base_workflows(&pr(""), list(Ok(false))));
+        assert!(base_workflows(&Ok(None), list(Ok(false))));
+        assert!(base_workflows(&failed().map(|_: bool| None), list(Ok(false))));
     }
 
     #[test]

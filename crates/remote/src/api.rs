@@ -201,6 +201,60 @@ struct PairReq {
     device_name: String,
 }
 
+/// Why a pairing request isn't read, if it isn't: it must be JSON, and a
+/// browser's request must come from this server's own page (`Origin`, which
+/// browsers send on every POST). A page elsewhere can't send JSON here
+/// without a preflight, which this server never grants.
+fn pair_refusal(s: &Shared, headers: &HeaderMap) -> Option<Response> {
+    if let Some(origin) = headers.get(header::ORIGIN) {
+        if !origin.to_str().is_ok_and(|o| s.origin_allowed(o)) {
+            return Some(error(StatusCode::FORBIDDEN, "bad_origin"));
+        }
+    }
+    let json = headers
+        .get(header::CONTENT_TYPE)
+        .and_then(|v| v.to_str().ok())
+        .and_then(|v| v.split(';').next())
+        .is_some_and(|m| m.trim().eq_ignore_ascii_case("application/json"));
+    if !json {
+        return Some(error(
+            StatusCode::UNSUPPORTED_MEDIA_TYPE,
+            "unsupported_media_type",
+        ));
+    }
+    None
+}
+
+/// Unicode general category Cf (format characters), plus U+180E and the
+/// Hangul fillers: invisible characters that can hide or reorder a device
+/// name where it is shown. The same set `oo_hub::one_line` drops.
+fn is_invisible_format(c: char) -> bool {
+    matches!(c,
+        '\u{AD}'
+        | '\u{600}'..='\u{605}'
+        | '\u{61C}'
+        | '\u{6DD}'
+        | '\u{70F}'
+        | '\u{890}'..='\u{891}'
+        | '\u{8E2}'
+        | '\u{180E}'
+        | '\u{200B}'..='\u{200F}'
+        | '\u{2028}'..='\u{202E}'
+        | '\u{2060}'..='\u{2064}'
+        | '\u{2066}'..='\u{206F}'
+        | '\u{3164}'
+        | '\u{FEFF}'
+        | '\u{FFA0}'
+        | '\u{FFF9}'..='\u{FFFB}'
+        | '\u{110BD}'
+        | '\u{110CD}'
+        | '\u{13430}'..='\u{1343F}'
+        | '\u{1BCA0}'..='\u{1BCA3}'
+        | '\u{1D173}'..='\u{1D17A}'
+        | '\u{E0001}'
+        | '\u{E0020}'..='\u{E007F}')
+}
+
 async fn pair(
     State(s): AppState,
     ConnectInfo(peer): ConnectInfo<SocketAddr>,
@@ -208,7 +262,13 @@ async fn pair(
     uri: Uri,
     body: Bytes,
 ) -> Response {
-    // Counted before anything else: the global lockout in `auth` relies on it.
+    // Checked first, so a refused request doesn't count toward this
+    // address's tries.
+    if let Some(refusal) = pair_refusal(&s, &headers) {
+        return refusal;
+    }
+    // Counted before anything else that reads the request: the global
+    // lockout in `auth` relies on it.
     if !s.pair_attempt_allowed(peer.ip(), Instant::now()) {
         return error(StatusCode::TOO_MANY_REQUESTS, "rate_limited");
     }
@@ -224,7 +284,7 @@ async fn pair(
     let name: String = req
         .device_name
         .chars()
-        .filter(|c| !c.is_control())
+        .filter(|c| !c.is_control() && !is_invisible_format(*c))
         .take(MAX_DEVICE_NAME)
         .collect();
     let name = match name.trim() {

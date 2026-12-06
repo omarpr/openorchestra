@@ -545,32 +545,39 @@ impl HarnessWorkspace {
     ) -> Option<AnyElement> {
         let prompt = self.hook_trust.clone()?;
         let names: Vec<String> = prompt.repos.iter().map(|a| a.name.clone()).collect();
-        let approvals: Vec<(String, String)> =
-            prompt.repos.iter().map(|a| (a.key.clone(), a.print.clone())).collect();
-
-        let mut list = div().flex().flex_col().gap_1();
-        for super::super::HookApproval { name, root, scripts, .. } in &prompt.repos {
-            list = list.child(
-                div()
-                    .text_sm()
-                    .font_family(hx.font_mono)
-                    .text_color(hx.tx0)
-                    .child(name.clone()),
-            );
-            for s in scripts {
-                let shown = s
-                    .strip_prefix(root)
-                    .unwrap_or(s)
-                    .to_string_lossy()
-                    .into_owned();
-                list = list.child(
-                    div()
-                        .pl_3()
-                        .text_xs()
-                        .font_family(hx.font_mono)
-                        .text_color(hx.tx1)
-                        .child(shown),
-                );
+        let approvals = prompt.repos.clone();
+        let mut can_run = true;
+        let mut list = div().id("trust-scripts").max_h(px(320.)).overflow_y_scroll().flex().flex_col().gap_1();
+        for (i, approval) in prompt.repos.iter().enumerate() {
+            list = list.child(div().text_sm().child(approval.name.clone()));
+            for script in &approval.review.scripts {
+                let path = script.path.strip_prefix(&approval.root).unwrap_or(&script.path);
+                list = list.child(div().font_family(hx.font_mono).text_sm().child(path.display().to_string()));
+                let text = script.text.as_deref().unwrap_or("Can't show this script. It is unreadable, too large or contains binary data.");
+                list = list.child(div().pl_3().font_family(hx.font_mono).text_xs().child(text.to_owned()));
+                if let Some(diff) = &script.diff {
+                    if !diff.is_empty() {
+                        list = list.child("Changes since approval")
+                            .child(div().pl_3().font_family(hx.font_mono).text_xs().child(diff.clone()));
+                    }
+                } else if script.text.is_some() && approval.review.previous_approval {
+                    // No diff for a script shown in full means no earlier
+                    // text; one that can't be shown has no diff either way.
+                    list = list.child("No earlier text is available for this script.");
+                }
+            }
+            if approval.review.scripts.iter().any(|s| s.text.is_none()) {
+                can_run &= approval.allow_unshown;
+                let key = approval.key.clone();
+                let print = approval.print.clone();
+                list = list.child(div().id(("allow-unshown", i)).cursor_pointer()
+                    .child(if approval.allow_unshown { "☑ Allow scripts I can't preview" } else { "☐ Allow scripts I can't preview" })
+                    .on_click(cx.listener(move |ws, _, _, cx| {
+                        if let Some(a) = ws.hook_trust.as_mut().and_then(|p| p.repos.iter_mut().find(|a| a.key == key && a.print == print)) {
+                            a.allow_unshown = !a.allow_unshown;
+                        }
+                        cx.notify();
+                    })));
             }
         }
 
@@ -592,11 +599,11 @@ impl HarnessWorkspace {
                     .child(dialog_button(hx, "trust-skip", skip, Tone::Primary).on_click(cx.listener(
                         |ws, _, _, cx| ws.decline_hooks(cx),
                     )))
-                    .child(dialog_button(hx, "trust-run", run, Tone::Plain).on_click(cx.listener(
+                    .when(can_run, |buttons| buttons.child(dialog_button(hx, "trust-run", run, Tone::Plain).on_click(cx.listener(
                         move |ws, _, window, cx| {
                             ws.trust_hooks_and_run(approvals.clone(), then.clone(), window, cx)
                         },
-                    ))),
+                    )))),
             );
         Some(self.dialog_backdrop(
             "trust-backdrop",

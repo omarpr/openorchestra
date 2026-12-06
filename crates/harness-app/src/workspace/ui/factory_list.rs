@@ -981,6 +981,8 @@ mod tests {
             skill_review: None,
             linear_posted: Vec::new(),
             marked_done_at: None,
+            git_config: None,
+            git_config_refused_at: None,
         }
     }
 

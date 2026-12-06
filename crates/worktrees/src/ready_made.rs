@@ -11,6 +11,8 @@
 use std::fs;
 use std::path::Path;
 
+use os_compat::private_fs;
+
 use crate::hooks::{
     canonical_rel, hook_script_path, load_file, local_hooks_path, script_template,
     write_hooks_toml, HookScriptPhase, HooksError,
@@ -127,7 +129,7 @@ pub fn pair_drops_listed_scripts(data_dir: &Path, repo: &str) -> Result<bool, Ho
 ///
 /// A script with the user's own edits is first copied beside it as
 /// `start.sh.prev` / `stop.sh.prev` (replacing an older copy); those are not
-/// listed, so they never run. Both scripts get mode 755, and the hooks file's
+/// listed, so they never run. Both scripts get mode 700, and the hooks file's
 /// start and stop lists become exactly the canonical scripts. Setup and
 /// teardown are left as they are.
 ///
@@ -141,23 +143,25 @@ pub fn write_script_pair(data_dir: &Path, repo: &str, pair: &ScriptPair) -> Resu
         for phase in PAIR_PHASES {
             let path = hook_script_path(phase, data_dir, repo);
             if let Some(parent) = path.parent() {
-                fs::create_dir_all(parent)?;
+                private_fs::create_private_dirs(parent)?;
             }
             let mut tmp = path.as_os_str().to_owned();
             tmp.push(".tmp");
             let tmp = std::path::PathBuf::from(tmp);
             staged.push((tmp.clone(), path.clone()));
-            fs::write(&tmp, pair.script(phase).unwrap_or_default())?;
-            #[cfg(unix)]
-            {
-                use std::os::unix::fs::PermissionsExt;
-                fs::set_permissions(&tmp, fs::Permissions::from_mode(0o755))?;
-            }
+            // Made new with its final mode (a stale file or link there is
+            // removed, never written through), runnable by this user only.
+            private_fs::write_new_file(
+                &tmp,
+                pair.script(phase).unwrap_or_default().as_bytes(),
+                0o700,
+            )?;
         }
         for phase in PAIR_PHASES {
             if current(data_dir, repo, phase, pair)? == Current::Edited {
                 let path = hook_script_path(phase, data_dir, repo);
-                fs::copy(&path, prev_path(&path))?;
+                // Replaced, so a link at the .prev path is never followed.
+                private_fs::replace_file(&prev_path(&path), &fs::read(&path)?)?;
             }
         }
         Ok(())
@@ -261,7 +265,7 @@ mod tests {
         {
             use std::os::unix::fs::PermissionsExt;
             for p in [&start, &stop] {
-                assert_eq!(fs::metadata(p).unwrap().permissions().mode() & 0o777, 0o755);
+                assert_eq!(fs::metadata(p).unwrap().permissions().mode() & 0o777, 0o700);
             }
         }
         // Nothing outside the data folder, and no .prev for untouched scripts.

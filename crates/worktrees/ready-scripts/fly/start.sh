@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Sends this worktree folder (uncommitted edits and untracked files included, minus what .dockerignore leaves out) to Fly.io's builder (Depot, a build company Fly uses, or a builder app in your Fly organization, whichever flyctl picks) and runs it as a private app in your Fly organization.
+# Sends this worktree folder (uncommitted edits and untracked files included, except local secret files, .git, .harness and entries in .dockerignore) to Fly.io's builder (Depot, a build company Fly uses, or a builder app in your Fly organization, whichever flyctl picks) and runs it as a private app in your Fly organization.
 #
 # openOrchestra start script, ready-made for Fly.io. It runs in the
 # foreground in the task's Environment tab: the environment is running for as
@@ -94,17 +94,21 @@ toml_str() {
 # A fingerprint of the worktree's code: HEAD, uncommitted edits and untracked
 # files git does not ignore. .harness/ is left out (agents write there).
 # Read-only.
+read_git() {
+    git --no-optional-locks -c core.fsmonitor=false -c core.hooksPath=/dev/null -c core.pager=cat "$@"
+}
+
 fingerprint() {
     (
         cd "$HARNESS_WORKTREE" || exit 0
-        git rev-parse HEAD 2>/dev/null || echo "no commits"
-        git diff HEAD --binary -- . ':(exclude).harness' 2>/dev/null
-        git ls-files -o --exclude-standard -z -- . ':(exclude).harness' 2>/dev/null |
+        read_git rev-parse HEAD 2>/dev/null || echo "no commits"
+        read_git diff --no-ext-diff --no-textconv --ignore-submodules=all HEAD --binary -- . ':(exclude).harness' 2>/dev/null
+        read_git ls-files -o --exclude-standard -z -- . ':(exclude).harness' 2>/dev/null |
             while IFS= read -r -d '' f; do
                 printf '%s\n' "$f"
-                git hash-object -- "$f" 2>/dev/null
+                read_git hash-object --no-filters -- "$f" 2>/dev/null
             done
-    ) 3>&- | git hash-object --stdin 3>&-
+    ) 3>&- | read_git hash-object --stdin 3>&-
 }
 
 # 1. Checks, before anything is created.
@@ -115,16 +119,21 @@ case "$INTERNAL_PORT" in '' | *[!0-9]*) fail "INTERNAL_PORT is not a number" ;; 
 case "$VM_MEMORY" in '' | *[!0-9]*) fail "VM_MEMORY is not a number of MB" ;; esac
 case "$AUTO_STOP" in stop | suspend | off) ;; *) fail "AUTO_STOP must be stop, suspend or off" ;; esac
 fly auth whoami >/dev/null 2>&1 || fail "not signed in to Fly: run fly auth login"
-IGNOREFILE="$HARNESS_WORKTREE/.dockerignore"
-if [ ! -f "$IGNOREFILE" ]; then
-    echo "fly start: no .dockerignore: the whole folder is sent"
-    report "note=no .dockerignore: the whole folder is sent"
-fi
-
-# 2. The app name, kept in HARNESS_ENV_DIR so Redeploy reuses the app. The
-# reported id is never read: one left by another start script must not
-# steer a deploy.
 mkdir -p "$HARNESS_ENV_DIR" || fail "cannot write $HARNESS_ENV_DIR"
+IGNOREFILE="$HARNESS_ENV_DIR/deploy.dockerignore"
+PROJECT_IGNORE="$HARNESS_WORKTREE/.dockerignore"
+if [ -f "$PROJECT_IGNORE" ]; then
+    cat "$PROJECT_IGNORE" >"$IGNOREFILE" || fail "cannot copy .dockerignore"
+else
+    : >"$IGNOREFILE" || fail "cannot create the deploy ignore file"
+    echo "fly start: no .dockerignore. Local secret files, .git and .harness are still excluded."
+    report "note=No .dockerignore. Local secret files, .git and .harness are still excluded."
+fi
+printf '\n%s\n' '**/.env*' >>"$IGNOREFILE" &&
+    printf '%s\n' '**/.harness' '**/.git' '**/*.pem' '**/*.key' >>"$IGNOREFILE" ||
+    fail "cannot finish the deploy ignore file"
+
+# 2. Reuse the app name saved by this environment.
 APP=""
 [ -f "$NAME_FILE" ] && APP="$(head -n 1 "$NAME_FILE")"
 if ! is_our_name "$APP"; then
@@ -173,7 +182,7 @@ report "id=$APP"
 DEPLOYED_FP="$(fingerprint)"
 set -- fly deploy "$HARNESS_WORKTREE" -c "$CONFIG" -a "$APP" \
     --dockerfile "$DOCKERFILE_PATH" --no-public-ips --flycast --ha=false --yes
-[ -f "$IGNOREFILE" ] && set -- "$@" --ignorefile "$IGNOREFILE"
+set -- "$@" --ignorefile "$IGNOREFILE"
 "$@" || fail "deploy failed (see output)"
 STALE=0
 [ "$(fingerprint)" = "$DEPLOYED_FP" ] || STALE=1
@@ -195,7 +204,7 @@ start_proxy() {
     stop_proxy
     rm -f "$FIFO"
     mkfifo "$FIFO" || return 1
-    fly proxy "$HARNESS_ENV_PORT:80" "$APP.flycast" -a "$APP" --quiet --watch-stdin <"$FIFO" &
+    fly proxy "$HARNESS_ENV_PORT:80" "$APP.flycast" -a "$APP" --bind-addr 127.0.0.1 --quiet --watch-stdin <"$FIFO" &
     PROXY_PID=$!
     exec 3>"$FIFO"
     rm -f "$FIFO"

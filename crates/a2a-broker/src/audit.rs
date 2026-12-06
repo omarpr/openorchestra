@@ -1,6 +1,6 @@
 //! Audit JSONL for A2A messages and task transitions.
 
-use std::fs::{File, OpenOptions};
+use std::fs::File;
 use std::io::{self, Write};
 use std::path::{Path, PathBuf};
 
@@ -13,12 +13,18 @@ pub struct AuditLog {
 }
 
 impl AuditLog {
+    /// Open (making it 0600) the log at `path` for appending. Its folder is
+    /// one agents can write in: it is made private and opened, with the
+    /// file, without following a link (the folder holding it is trusted).
     pub fn open(path: impl Into<PathBuf>) -> io::Result<Self> {
         let path = path.into();
-        if let Some(parent) = path.parent() {
-            std::fs::create_dir_all(parent)?;
-        }
-        let file = OpenOptions::new().create(true).append(true).open(&path)?;
+        let (Some(dir), Some(name)) = (path.parent(), path.file_name()) else {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                format!("{} names no file", path.display()),
+            ));
+        };
+        let file = os_compat::private_fs::PrivateDir::open_tail(dir)?.open_append(name)?;
         Ok(AuditLog { path, file })
     }
 

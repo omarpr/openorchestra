@@ -394,10 +394,7 @@ impl HarnessWorkspace {
             return;
         }
         let file = crate::diff_review::ReviewNotes::markdown_path_in(&self.state_dir, &r.key);
-        if let Some(dir) = file.parent() {
-            let _ = std::fs::create_dir_all(dir);
-        }
-        match std::fs::write(&file, md) {
+        match crate::state_files::write_private(&file, md.as_bytes()) {
             Ok(()) => self.set_note(format!("saved {}", file.display())),
             Err(e) => self.set_error_note(format!("could not save review: {e}")),
         }

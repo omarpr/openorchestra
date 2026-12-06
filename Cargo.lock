@@ -7,6 +7,7 @@ name = "a2a-broker"
 version = "0.1.0"
 dependencies = [
  "crossbeam-channel",
+ "os-compat",
  "serde",
  "serde_json",
  "tempfile",
@@ -413,6 +414,7 @@ name = "factory"
 version = "0.1.0"
 dependencies = [
  "libc",
+ "os-compat",
  "serde",
  "serde_json",
  "serde_yaml_ng",
@@ -1126,6 +1128,7 @@ dependencies = [
 name = "oo-hub"
 version = "0.1.0"
 dependencies = [
+ "os-compat",
  "serde",
  "serde_json",
  "sha2 0.10.9",
@@ -1182,6 +1185,8 @@ dependencies = [
 name = "os-compat"
 version = "0.1.0"
 dependencies = [
+ "libc",
+ "tempfile",
  "windows-sys 0.61.2",
 ]
 
@@ -1770,6 +1775,7 @@ version = "0.1.0"
 dependencies = [
  "crossbeam-channel",
  "notify",
+ "os-compat",
  "serde",
  "serde_json",
  "tempfile",
@@ -1839,6 +1845,7 @@ name = "task-env"
 version = "0.1.0"
 dependencies = [
  "notify",
+ "os-compat",
  "serde",
  "serde_json",
  "sha2 0.10.9",

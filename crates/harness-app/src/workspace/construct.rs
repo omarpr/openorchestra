@@ -12,8 +12,12 @@ impl HarnessWorkspace {
             .map(PathBuf::from)
             .unwrap_or_else(|| launch_hint.clone())
             .join(".openorchestra");
-        if let Err(e) = crate::state_files::secure_dir(&data_dir) {
-            log::warn!("could not restrict {}: {e}", data_dir.display());
+        // Shown (and logged) with the other startup notes once the window is
+        // up; the app carries on either way.
+        let state_note = crate::state_files::securing_note(&data_dir);
+        if state_note.is_none() {
+            // What is below it, off the launch path.
+            let _ = crate::state_files::repair_in_background(data_dir.clone());
         }
         let repos_path = data_dir.join("repos.json");
         let archived_path = data_dir.join("archived.json");
@@ -170,6 +174,7 @@ impl HarnessWorkspace {
 
         let (factory, factory_warnings) =
             super::factory::FactoryState::load(&data_dir, task_store.tasks());
+        let factory_warnings = startup_notes(state_note, factory_warnings);
 
         let mut this = Self {
             manager,
@@ -264,6 +269,8 @@ impl HarnessWorkspace {
             oo_token_slot: Default::default(),
             a2a_inbox_tx,
             a2a_pending_inject: HashMap::new(),
+            a2a_held_panes: Default::default(),
+            a2a_inflight: Default::default(),
             oo: None,
             oo_spawn_requests: Vec::new(),
             oo_spawn_card: None,
@@ -1063,10 +1070,34 @@ fn load_records(data_dir: &Path) -> (Registry, TaskStore) {
     (registry, task_store)
 }
 
+/// The error notes a launch shows, joined into one: a state folder that
+/// could not be made private comes first.
+fn startup_notes(state_note: Option<String>, factory_warnings: Vec<String>) -> Vec<String> {
+    state_note.into_iter().chain(factory_warnings).collect()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use worktrees::{Avatar, WorktreeEntry};
+
+    #[test]
+    fn a_state_folder_that_cannot_be_made_private_raises_the_error_note() {
+        let tmp = tempfile::tempdir().unwrap();
+        // HOME is a file: nothing can be made inside it.
+        let home = tmp.path().join("home");
+        std::fs::write(&home, "").unwrap();
+        let data_dir = home.join(".openorchestra");
+        let note = crate::state_files::securing_note(&data_dir).expect("an error note");
+        assert!(note.contains(&data_dir.display().to_string()), "{note}");
+        assert!(!note.contains('\u{2014}'), "{note}");
+        let shown = startup_notes(Some(note.clone()), vec!["a workflow did not load.".into()]);
+        assert_eq!(shown.first(), Some(&note), "the state note is shown first");
+        assert_eq!(shown.len(), 2);
+
+        let fine = tmp.path().join("ok").join(".openorchestra");
+        assert_eq!(crate::state_files::securing_note(&fine), None);
+    }
 
     /// A project's plain worktree is still one after a relaunch: not turned
     /// into a one-project task under TASKS.

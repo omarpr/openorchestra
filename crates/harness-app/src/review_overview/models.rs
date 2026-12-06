@@ -43,14 +43,8 @@ pub(crate) fn write_cache(
     models: &[ReviewModel],
 ) -> std::io::Result<()> {
     let path = cache_path(state_dir, cli);
-    if let Some(parent) = path.parent() {
-        std::fs::create_dir_all(parent)?;
-    }
     let bytes = serde_json::to_vec(models).map_err(std::io::Error::other)?;
-    let tmp = path.with_extension("json.tmp");
-    std::fs::write(&tmp, &bytes)?;
-    std::fs::rename(&tmp, &path)?;
-    Ok(())
+    crate::state_files::write_private(&path, &bytes)
 }
 
 pub(crate) enum ModelCatalog {

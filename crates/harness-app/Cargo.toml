@@ -214,6 +214,9 @@ serde = { version = "1", features = ["derive", "rc"] }
 # `raw_value`: factory_trust.rs rewrites an agent's own config keeping every
 # value it does not change byte for byte.
 serde_json = { version = "1", features = ["raw_value"] }
+# Fingerprints a factory worktree's own git config (factory_link.rs); the
+# version factory and task-env already use.
+sha2 = "0.10"
 # Format-preserving edit of Codex's config.toml (factory_trust.rs); the
 # version agent-runtime already uses.
 toml_edit = "0.25"

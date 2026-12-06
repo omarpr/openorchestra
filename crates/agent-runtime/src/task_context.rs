@@ -1,7 +1,8 @@
 //! Inject harness task context into an agent launch command without writing
 //! into the project worktree.
 //!
-//! Multi-member sibling paths live under `~/.openorchestra/tasks/<slug>/`.
+//! The context file lives in the task's app-only folder under the state folder
+//! (`tasks/.app/<slug>/`), outside every folder an agent works in.
 //! Each adapter that supports a system-prompt / developer-instructions flag
 //! gets that file wired in; Cursor / OpenCode / custom agents get a positional
 //! initial prompt that inlines the same text.
@@ -127,9 +128,18 @@ pub fn apply_task_context(cmd: &mut AgentCommand, kind: &AgentKind, context_path
 /// relies on the shell expanding `$(cat …)` after `HARNESS_TASK_CONTEXT` is
 /// already in the pane environment — but we embed the absolute path directly
 /// so the expansion does not depend on env timing inside `$SHELL -lc`.
-pub fn shell_command_with_task_context(base_cmd: &str, context_path: &Path) -> String {
+///
+/// The path is quoted for `family`, the login shell that runs the line; an
+/// unknown shell gets the POSIX form, as `$(…)` already assumes one.
+pub fn shell_command_with_task_context(
+    base_cmd: &str,
+    context_path: &Path,
+    family: worktrees::ShellFamily,
+) -> String {
     let path = context_path.to_string_lossy();
-    let quoted_path = shell_single_quote(&path);
+    let quoted_path = family
+        .quote(&path)
+        .unwrap_or_else(|| worktrees::posix_quote(&path));
     format!(
         r#"{base} "OpenOrchestra task context (read and follow): $(cat {quoted_path})""#,
         base = base_cmd.trim_end(),
@@ -137,12 +147,8 @@ pub fn shell_command_with_task_context(base_cmd: &str, context_path: &Path) -> S
     )
 }
 
-fn shell_single_quote(s: &str) -> String {
-    format!("'{}'", s.replace('\'', r"'\''"))
-}
-
 /// TOML basic string literal suitable for `codex -c key=<value>`.
-pub(crate) fn toml_basic_string(s: &str) -> String {
+pub fn toml_basic_string(s: &str) -> String {
     let mut out = String::from('"');
     for ch in s.chars() {
         match ch {
@@ -248,9 +254,51 @@ mod tests {
         let s = shell_command_with_task_context(
             "cursor-agent",
             Path::new("/tmp/tasks/auth/agent-context.md"),
+            worktrees::ShellFamily::Posix,
         );
         assert!(s.starts_with("cursor-agent \"OpenOrchestra task context"));
         assert!(s.contains("$(cat '/tmp/tasks/auth/agent-context.md')"));
+        let s = shell_command_with_task_context(
+            "cursor-agent",
+            Path::new("/tmp/it's/agent-context.md"),
+            worktrees::ShellFamily::Fish,
+        );
+        assert!(s.contains(r"$(cat '/tmp/it\'s/agent-context.md')"), "{s}");
+    }
+
+    /// The override line, run by the login shell it was quoted for, hands
+    /// the command the context file's text as one argument: under sh, and
+    /// under fish when it is on PATH.
+    #[cfg(unix)]
+    #[test]
+    fn shell_override_line_reads_the_context_under_sh_and_fish() {
+        let dir = tempfile::tempdir().unwrap();
+        let folder = dir.path().join("it's a \\ folder");
+        fs::create_dir_all(&folder).unwrap();
+        let path = folder.join("agent-context.md");
+        let text = "Line one $HOME `x`\nLine 'two' \"q\"";
+        fs::write(&path, format!("{text}\n")).unwrap();
+        let fish = std::env::split_paths(&std::env::var_os("PATH").unwrap_or_default())
+            .map(|d| d.join("fish"))
+            .find(|p| p.is_file());
+        let mut shells = vec![(PathBuf::from("/bin/sh"), worktrees::ShellFamily::Posix)];
+        shells.extend(fish.map(|f| (f, worktrees::ShellFamily::Fish)));
+        for (shell, family) in shells {
+            let line = shell_command_with_task_context("printf '<%s>'", &path, family);
+            let out = std::process::Command::new(&shell)
+                .args(["-c", &line])
+                .env("HOME", dir.path())
+                .env("XDG_CONFIG_HOME", dir.path())
+                .output()
+                .unwrap();
+            assert_eq!(
+                String::from_utf8_lossy(&out.stdout),
+                format!("<{TASK_CONTEXT_HEADER} {text}>"),
+                "{}: {}",
+                shell.display(),
+                String::from_utf8_lossy(&out.stderr)
+            );
+        }
     }
 
     #[test]

@@ -875,24 +875,27 @@ impl HarnessWorkspace {
         };
         let mut auto_task = r.task_id.clone().filter(|_| !auto.is_empty());
         let mut untrusted: Vec<super::HookApproval> = Vec::new();
-        // The task's folder (its setup script's cwd) and own hooks, the
-        // runner file, and each worktree's repo with its hook env.
-        let (task_dir, task_hooks, member_paths, runner_path, targets) = match r.task_id.clone() {
+        // The task's folder (its setup script's cwd) and own hooks with the
+        // bytes their approval read, the app-only folder for the runner,
+        // its status and the script copies, and each worktree's repo with
+        // its hook env.
+        let (task_dir, task_hooks, task_bytes, member_paths, files, targets) = match r.task_id.clone() {
             Some(task_id) => {
                 let Some(task) = self.task_store.get(&task_id).cloned() else {
                     return;
                 };
-                let task_hooks = match TaskHooks::load_trusted(&self.data_dir, &task.slug) {
-                    Ok(hooks) => hooks,
-                    Err(worktrees::HooksError::Untrusted { repo_root, scripts, key, print }) => {
+                let (task_hooks, task_bytes) = match TaskHooks::load_trusted_bytes(&self.data_dir, &task.slug) {
+                    Ok(loaded) => loaded,
+                    Err(worktrees::HooksError::Untrusted { repo_root, review, key, print, .. }) => {
                         untrusted.push(super::HookApproval {
                             name: format!("task {}", task.slug),
                             root: repo_root,
-                            scripts,
+                            review: *review,
+                            allow_unshown: false,
                             key,
                             print,
                         });
-                        TaskHooks::default()
+                        (TaskHooks::default(), worktrees::ScriptBytes::default())
                     }
                     Err(e) => {
                         self.set_error_note(format!("task hooks: {e}"));
@@ -918,9 +921,10 @@ impl HarnessWorkspace {
                         ))
                     })
                     .collect();
-                let task_dir = self.data_dir.join("tasks").join(&task.slug);
-                let runner_path = task_dir.join(".setup-run.sh");
-                (Some(task_dir), task_hooks, task.member_paths(), runner_path, targets)
+                let tasks_root = self.data_dir.join("tasks");
+                let task_dir = worktrees::task_coordinator_dir(&tasks_root, &task.slug);
+                let files = SetupFiles::task(&tasks_root, &task.slug);
+                (Some(task_dir), task_hooks, task_bytes, task.member_paths(), files, targets)
             }
             // A project's plain worktree: no task hooks, no task folder. Its
             // env is the one its teardown gets (lifecycle's task-less plan).
@@ -944,28 +948,26 @@ impl HarnessWorkspace {
                     task_id: None,
                     home_worktree: None,
                 };
-                // Outside the worktree (it would dirty git) and outside
-                // `tasks/` (it is no task's).
-                let runner_path = self
-                    .data_dir
-                    .join("worktree-setup")
-                    .join(format!("{}.sh", id.replace('/', "--")));
-                (None, TaskHooks::default(), Vec::new(), runner_path, vec![(entry.repo.clone(), env)])
+                let files = SetupFiles::plain(&self.data_dir, id);
+                let no_bytes = worktrees::ScriptBytes::default();
+                (None, TaskHooks::default(), no_bytes, Vec::new(), files, vec![(entry.repo.clone(), env)])
             }
         };
 
-        let mut members: Vec<(HookEnv, Vec<PathBuf>)> = Vec::new();
+        // Each member's approved setup scripts, with the bytes the approval
+        // check read: those bytes are what runs.
+        let mut members: Vec<(String, HookEnv, Vec<PathBuf>, worktrees::ScriptBytes)> = Vec::new();
         // A member whose hooks did not load: the task's setup is not known
         // whole, so no environment starts with it.
         let mut config_failed = false;
         for (repo, env) in &targets {
-            match HooksConfig::load_trusted(&env.repo_root, &self.data_dir, repo) {
-                Ok(hooks) => {
+            match HooksConfig::load_trusted_bytes(&env.repo_root, &self.data_dir, repo) {
+                Ok((hooks, bytes)) => {
                     if !hooks.setup.is_empty() {
-                        members.push((env.clone(), hooks.setup));
+                        members.push((repo.clone(), env.clone(), hooks.setup, bytes));
                     }
                 }
-                Err(worktrees::HooksError::Untrusted { repo_root, scripts, key, print }) => {
+                Err(worktrees::HooksError::Untrusted { repo_root, review, key, print, .. }) => {
                     // Only start or stop scripts and none starting with the
                     // task: nothing runs now or at archive, and Start asks
                     // for itself.
@@ -977,7 +979,8 @@ impl HarnessWorkspace {
                     untrusted.push(super::HookApproval {
                         name: repo.clone(),
                         root: repo_root,
-                        scripts,
+                        review: *review,
+                        allow_unshown: false,
                         key,
                         print,
                     });
@@ -1015,6 +1018,20 @@ impl HarnessWorkspace {
             }
             return;
         }
+        // Only the approved bytes run, from copies in a folder only the
+        // app writes: an edit to a script after its check never runs.
+        let (task_hooks, members) = match files.copy_scripts(&task_hooks, &task_bytes, &members) {
+            Ok(copies) => copies,
+            Err(e) => {
+                self.set_error_note(format!("setup didn't start: {e}"));
+                if let Some(tid) = &auto_task {
+                    let setup = task_env::SetupOutcome::ConfigError;
+                    self.env_autostart(tid, auto, setup, None, window, cx);
+                }
+                cx.notify();
+                return;
+            }
+        };
         // Prefer a plain shell tab so setup output isn't mixed into an agent.
         let pane_key = r.key.clone();
         // Opening that shell makes it the active tab; remembered so an agent
@@ -1062,17 +1079,19 @@ impl HarnessWorkspace {
             // No visible session to drive — run once and report.
             let mut errors = Vec::new();
             if let Some(task_dir) = &task_dir {
-                let _ = std::fs::create_dir_all(task_dir);
+                let _ = os_compat::private_fs::create_private_dirs(task_dir);
                 if let Err(e) =
                     task_hooks.run_setup(self.manager.git().runner(), task_dir, &member_paths)
                 {
                     errors.push(format!("task setup: {e}"));
                 }
             }
-            for (repo, env) in &targets {
-                if let Ok(hooks) = HooksConfig::load_trusted(&env.repo_root, &self.data_dir, repo)
-                    && let Err(e) = hooks.run_setup(self.manager.git().runner(), env)
-                {
+            for (repo, env, scripts) in &members {
+                let copies = HooksConfig {
+                    setup: scripts.iter().map(|s| s.copy.clone()).collect(),
+                    ..Default::default()
+                };
+                if let Err(e) = copies.run_setup(self.manager.git().runner(), env) {
                     errors.push(format!("setup {repo}: {e}"));
                 }
             }
@@ -1090,8 +1109,9 @@ impl HarnessWorkspace {
             return;
         }
 
-        // Setup's exit status, for the environments waiting on it.
-        let mut done_file = auto_task.as_ref().and(task_dir.as_ref()).map(|d| d.join(".setup-exit"));
+        // Setup's exit status, for the environments waiting on it: in the
+        // task's app-only folder, never one an agent works in.
+        let mut done_file = auto_task.as_ref().and(files.exit.clone());
         // A status left by an earlier setup must never end this one's wait:
         // one that cannot be cleared starts nothing with the task.
         if let Some(done) = &done_file
@@ -1104,11 +1124,14 @@ impl HarnessWorkspace {
             auto_task = None;
             done_file = None;
         }
+        let runner_path = files.runner.clone();
+        let runs: Vec<(HookEnv, Vec<worktrees::ApprovedScript>)> =
+            members.iter().map(|(_, env, scripts)| (env.clone(), scripts.clone())).collect();
         if let Err(e) = write_visible_setup_runner(
             &runner_path,
             task_hooks.setup.as_deref(),
             &member_paths,
-            &members,
+            &runs,
             done_file.as_deref(),
         ) {
             self.set_error_note(format!("write setup runner: {e}"));
@@ -1848,5 +1871,147 @@ mod restore_tests {
         assert!(!t.archived);
         assert_eq!(t.archived_at, None);
         assert!(mark_task_active(&mut registry, &mut store, "gone").is_err());
+    }
+}
+
+/// Where a setup run's own files go: its runner, its exit status (a task's
+/// only) and the copies of the approved scripts it runs. A task's sit in its
+/// app-only folder ([`worktrees::task_app_dir`]), a plain worktree's in
+/// `worktree-setup/`: never in a folder an agent works in, and never in a
+/// worktree (they would dirty git).
+pub(crate) struct SetupFiles {
+    /// A task's tasks root and slug; `None` for a plain worktree.
+    task: Option<(PathBuf, String)>,
+    /// The folder holding them, made private before anything is written.
+    dir: PathBuf,
+    pub(crate) runner: PathBuf,
+    pub(crate) exit: Option<PathBuf>,
+    pub(crate) copies: PathBuf,
+}
+
+/// Each member's repo, hook env and the copies of its setup scripts.
+type MemberCopies = Vec<(String, HookEnv, Vec<worktrees::ApprovedScript>)>;
+
+impl SetupFiles {
+    pub(crate) fn task(tasks_root: &Path, slug: &str) -> Self {
+        SetupFiles {
+            task: Some((tasks_root.to_path_buf(), slug.to_string())),
+            dir: worktrees::task_app_dir(tasks_root, slug),
+            runner: worktrees::task_setup_runner_path(tasks_root, slug),
+            exit: Some(worktrees::task_setup_exit_path(tasks_root, slug)),
+            copies: worktrees::task_script_copies_dir(tasks_root, slug).join("setup"),
+        }
+    }
+
+    pub(crate) fn plain(data_dir: &Path, worktree_id: &str) -> Self {
+        let dir = data_dir.join("worktree-setup");
+        let name = worktree_id.replace('/', "--");
+        SetupFiles {
+            task: None,
+            runner: dir.join(format!("{name}.sh")),
+            exit: None,
+            copies: dir.join(format!("{name}.d")),
+            dir,
+        }
+    }
+
+    /// Make the folders (mode 0700) and copy the approved bytes of the
+    /// task's setup and each member's setup scripts into them. Returns the
+    /// task's hooks and the members with their scripts swapped for the
+    /// copies.
+    pub(crate) fn copy_scripts(
+        &self,
+        task_hooks: &TaskHooks,
+        task_bytes: &worktrees::ScriptBytes,
+        members: &[(String, HookEnv, Vec<PathBuf>, worktrees::ScriptBytes)],
+    ) -> Result<(TaskHooks, MemberCopies), worktrees::HooksError> {
+        match &self.task {
+            Some((tasks_root, slug)) => {
+                worktrees::ensure_task_app_dir(tasks_root, slug)?;
+                // An older build's runner and status in the task folder go.
+                worktrees::remove_legacy_task_files(tasks_root, slug);
+            }
+            None => worktrees::ensure_private_dir(&self.dir)?,
+        }
+        if let Some(parent) = self.copies.parent() {
+            worktrees::ensure_private_dir(parent)?;
+        }
+        match std::fs::remove_dir_all(&self.copies) {
+            Err(e) if e.kind() != std::io::ErrorKind::NotFound => return Err(e.into()),
+            _ => {}
+        }
+        worktrees::ensure_private_dir(&self.copies)?;
+        let task_hooks = TaskHooks {
+            // Teardown runs from its own copy when the task ends.
+            setup: task_hooks.setup.clone(),
+            teardown: None,
+        }
+        .approved_copies(task_bytes, &self.copies.join("task"))?;
+        let members = members
+            .iter()
+            .enumerate()
+            .map(|(i, (repo, env, scripts, bytes))| {
+                let dir = self.copies.join(i.to_string());
+                let copies = worktrees::copy_approved_scripts(&dir, scripts, bytes)?;
+                Ok((repo.clone(), env.clone(), copies))
+            })
+            .collect::<Result<_, worktrees::HooksError>>()?;
+        Ok((task_hooks, members))
+    }
+}
+
+#[cfg(all(test, unix))]
+mod setup_files_tests {
+    use super::*;
+    use std::os::unix::fs::PermissionsExt;
+
+    fn mode(path: &Path) -> u32 {
+        std::fs::symlink_metadata(path).unwrap().permissions().mode() & 0o777
+    }
+
+    #[test]
+    fn a_task_setup_runs_approved_copies_kept_out_of_the_task_folder() {
+        let tmp = tempfile::tempdir().unwrap();
+        let tasks_root = tmp.path().join("tasks");
+        let folder = worktrees::task_coordinator_dir(&tasks_root, "t");
+        std::fs::create_dir_all(&folder).unwrap();
+        let setup = folder.join("setup.sh");
+        std::fs::write(&setup, "echo edited").unwrap();
+        // The approval check read other bytes than the file holds now.
+        let bytes = worktrees::ScriptBytes(vec![(setup.clone(), Some(b"echo approved".to_vec()))]);
+        let hooks = TaskHooks { setup: Some(setup.clone()), teardown: None };
+        let files = SetupFiles::task(&tasks_root, "t");
+        for path in [&files.runner, files.exit.as_ref().unwrap(), &files.copies] {
+            assert!(!path.starts_with(&folder), "{}", path.display());
+        }
+        let (copies, _) = files.copy_scripts(&hooks, &bytes, &[]).unwrap();
+        let copy = copies.setup.unwrap();
+        assert!(!copy.starts_with(&folder));
+        assert_eq!(std::fs::read(&copy).unwrap(), b"echo approved");
+        assert_eq!(mode(&copy), 0o700);
+        assert_eq!(mode(&worktrees::task_app_dir(&tasks_root, "t")), 0o700);
+    }
+
+    #[test]
+    fn a_plain_worktree_setup_keeps_its_files_in_a_private_folder() {
+        let tmp = tempfile::tempdir().unwrap();
+        let files = SetupFiles::plain(tmp.path(), "app/fix");
+        let wt = tmp.path().join("wt");
+        let script = tmp.path().join("setup.sh");
+        let bytes = worktrees::ScriptBytes(vec![(script.clone(), Some(b"echo ok".to_vec()))]);
+        let env = HookEnv {
+            repo_root: tmp.path().to_path_buf(),
+            worktree: wt,
+            branch: "b".into(),
+            task_slug: "fix".into(),
+            task_id: None,
+            home_worktree: None,
+        };
+        let members = [("app".to_string(), env, vec![script.clone()], bytes)];
+        let (_, copies) = files.copy_scripts(&TaskHooks::default(), &Default::default(), &members).unwrap();
+        assert_eq!(copies[0].2[0].source, script);
+        assert_eq!(std::fs::read(&copies[0].2[0].copy).unwrap(), b"echo ok");
+        assert_eq!(mode(&tmp.path().join("worktree-setup")), 0o700);
+        assert!(files.exit.is_none());
     }
 }

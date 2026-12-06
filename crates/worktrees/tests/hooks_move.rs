@@ -103,8 +103,10 @@ fn moving_copies_home_removes_untracked_and_leaves_tracked() {
     #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt;
-        let mode = fs::metadata(home.join("scripts/teardown.sh")).unwrap().permissions().mode();
-        assert_eq!(mode & 0o111, 0o111, "executable bit kept");
+        let mode = |p: &Path| fs::metadata(p).unwrap().permissions().mode() & 0o777;
+        assert_eq!(mode(&home.join("scripts/teardown.sh")), 0o700, "executable for the owner only");
+        assert_eq!(mode(&home.join("scripts")), 0o700);
+        assert_eq!(mode(&home), 0o700);
     }
     // Tracked copies stay; the untracked one went; the folder stays (it
     // still holds the tracked ones).

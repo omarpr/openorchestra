@@ -92,6 +92,10 @@ pub struct Task {
     pub history: Vec<Message>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub artifacts: Vec<Artifact>,
+    /// The tenant whose token sent it: with [`Task::tenant`], the only
+    /// caller that may continue or cancel it. Never sent to clients.
+    #[serde(skip)]
+    pub sender: Option<String>,
 }
 
 #[derive(Debug, Clone, Deserialize)]

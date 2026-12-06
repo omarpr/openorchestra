@@ -14,10 +14,11 @@
 //! `127.0.0.1:<port>` / `localhost:<port>`, are refused (403): browsers
 //! always send one of those, so a web page can't drive the hub.
 
+use std::collections::HashMap;
 use std::io::{BufRead, BufReader, ErrorKind, Read, Write};
 use std::net::{Ipv4Addr, Shutdown, SocketAddr, TcpListener, TcpStream};
 use std::sync::atomic::{AtomicUsize, Ordering};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
@@ -69,6 +70,47 @@ impl Drop for Slot {
     }
 }
 
+#[derive(Default)]
+struct Active {
+    total: usize,
+    by_tab: HashMap<String, usize>,
+}
+
+struct Authenticated<'a> {
+    active: &'a Mutex<Active>,
+    tab: String,
+}
+
+impl<'a> Authenticated<'a> {
+    fn acquire(active: &'a Mutex<Active>, tab: &str, max: usize) -> Option<Self> {
+        let mut counts = crate::lock(active);
+        if counts.total >= max
+            || counts.by_tab.get(tab).copied().unwrap_or(0) >= max.div_ceil(2).min(8)
+        {
+            return None;
+        }
+        counts.total += 1;
+        *counts.by_tab.entry(tab.to_owned()).or_default() += 1;
+        Some(Self {
+            active,
+            tab: tab.to_owned(),
+        })
+    }
+}
+
+impl Drop for Authenticated<'_> {
+    fn drop(&mut self) {
+        let mut counts = crate::lock(self.active);
+        counts.total -= 1;
+        if let Some(n) = counts.by_tab.get_mut(&self.tab) {
+            *n -= 1;
+            if *n == 0 {
+                counts.by_tab.remove(&self.tab);
+            }
+        }
+    }
+}
+
 /// Bind `127.0.0.1:0` and serve on a background thread.
 pub(crate) fn serve(hub: Arc<Hub>) -> std::io::Result<(SocketAddr, JoinHandle<()>)> {
     let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0))?;
@@ -76,7 +118,8 @@ pub(crate) fn serve(hub: Arc<Hub>) -> std::io::Result<(SocketAddr, JoinHandle<()
     let join = thread::Builder::new()
         .name("oo-hub".into())
         .spawn(move || {
-            let live = Arc::new(AtomicUsize::new(0));
+            let pre_auth = Arc::new(AtomicUsize::new(0));
+            let active = Arc::new(Mutex::new(Active::default()));
             let rejecting = Arc::new(AtomicUsize::new(0));
             for stream in listener.incoming() {
                 let stopping = hub.shutting_down.load(Ordering::SeqCst);
@@ -97,12 +140,15 @@ pub(crate) fn serve(hub: Arc<Hub>) -> std::io::Result<(SocketAddr, JoinHandle<()
                 // First, before anything can spawn a child process that
                 // would inherit it (see `no_inherit`).
                 no_inherit(&stream);
-                if live.load(Ordering::SeqCst) >= hub.config.max_connections {
+                if pre_auth.load(Ordering::SeqCst) >= hub.config.max_connections.clamp(1, 8)
+                    || crate::lock(&active).total >= hub.config.max_connections
+                {
                     reject_busy(stream, &rejecting);
                     continue;
                 }
-                live.fetch_add(1, Ordering::SeqCst);
-                let slot = Slot(Arc::clone(&live));
+                pre_auth.fetch_add(1, Ordering::SeqCst);
+                let slot = Slot(Arc::clone(&pre_auth));
+                let active = Arc::clone(&active);
                 let hub = Arc::clone(&hub);
                 // If the spawn fails the closure (and the slot) is dropped,
                 // closing the connection unanswered: answering 503 would take
@@ -110,8 +156,7 @@ pub(crate) fn serve(hub: Arc<Hub>) -> std::io::Result<(SocketAddr, JoinHandle<()
                 let spawned = thread::Builder::new()
                     .name("oo-hub-conn".into())
                     .spawn(move || {
-                        let _slot = slot;
-                        if let Err(e) = handle_connection(stream, &hub) {
+                        if let Err(e) = handle_connection(stream, &hub, slot, &active) {
                             if e.kind() != ErrorKind::TimedOut && e.kind() != ErrorKind::WouldBlock
                             {
                                 eprintln!("[oo-hub] conn: {e}");
@@ -231,18 +276,34 @@ fn too_slow(e: &std::io::Error) -> bool {
 
 /// Serve one request, then close gracefully whatever happened (answers,
 /// refusals, long-polls and the 408 alike).
-fn handle_connection(mut stream: TcpStream, hub: &Hub) -> std::io::Result<()> {
-    let result = serve_request(&mut stream, hub);
+fn handle_connection(
+    mut stream: TcpStream,
+    hub: &Hub,
+    slot: Slot,
+    active: &Mutex<Active>,
+) -> std::io::Result<()> {
+    let mut pre_auth = Some(slot);
+    let mut authenticated = None;
+    let result = serve_request(&mut stream, hub, &mut pre_auth, active, &mut authenticated);
+    // The answer is written: an unread body is drained (briefly) on close,
+    // without holding an unauthenticated slot.
+    drop(pre_auth);
     close_gracefully(&stream);
     result
 }
 
-fn serve_request(stream: &mut TcpStream, hub: &Hub) -> std::io::Result<()> {
+fn serve_request<'a>(
+    stream: &mut TcpStream,
+    hub: &Hub,
+    slot: &mut Option<Slot>,
+    active: &'a Mutex<Active>,
+    authenticated: &mut Option<Authenticated<'a>>,
+) -> std::io::Result<()> {
     let mut reader = BufReader::new(DeadlineReader {
         stream: stream.try_clone()?,
         deadline: Instant::now() + hub.config.request_deadline,
     });
-    match read_request(&mut reader, stream, hub) {
+    match read_request(&mut reader, stream, hub, slot, active, authenticated) {
         Err(e) if too_slow(&e) => {
             let _ = write_error(
                 stream,
@@ -254,10 +315,13 @@ fn serve_request(stream: &mut TcpStream, hub: &Hub) -> std::io::Result<()> {
     }
 }
 
-fn read_request(
+fn read_request<'a>(
     reader: &mut BufReader<DeadlineReader>,
     stream: &mut TcpStream,
     hub: &Hub,
+    slot: &mut Option<Slot>,
+    active: &'a Mutex<Active>,
+    authenticated: &mut Option<Authenticated<'a>>,
 ) -> std::io::Result<()> {
     let Some(request_line) = read_line_capped(reader)? else {
         return write_error(
@@ -269,6 +333,8 @@ fn read_request(
     let mut auth = String::new();
     let mut host = None::<String>;
     let mut has_origin = false;
+    let mut chunked = false;
+    let mut seen_length = false;
     let mut headers = 0usize;
     loop {
         let Some(line) = read_line_capped(reader)? else {
@@ -290,11 +356,19 @@ fn read_request(
         if let Some((name, value)) = line.split_once(':') {
             let value = value.trim();
             if name.eq_ignore_ascii_case("content-length") {
-                content_length = value.parse().ok();
+                // A repeated length is ambiguous: refused as a bad one.
+                content_length = if seen_length { None } else { value.parse().ok() };
+                seen_length = true;
+            } else if name.eq_ignore_ascii_case("transfer-encoding") {
+                chunked = true;
             } else if name.eq_ignore_ascii_case("authorization") {
                 auth = value.to_string();
             } else if name.eq_ignore_ascii_case("host") {
-                host = Some(value.to_ascii_lowercase());
+                // A repeated Host names no single hub: refused below.
+                host = match host {
+                    None => Some(value.to_ascii_lowercase()),
+                    Some(_) => Some(String::new()),
+                };
             } else if name.eq_ignore_ascii_case("origin") {
                 has_origin = true;
             }
@@ -312,14 +386,12 @@ fn read_request(
         .as_deref()
         .is_some_and(|h| h == format!("127.0.0.1:{port}") || h == format!("localhost:{port}"));
     if has_origin || !host_ok {
-        return refuse_early(
-            reader,
+        return write_error(
             stream,
-            content_length,
             &ApiError::new(403, "refused", "only local clients may use the hub"),
         );
     }
-    let Some(content_length) = content_length else {
+    let Some(content_length) = content_length.filter(|_| !chunked) else {
         return write_error(stream, &ApiError::bad_request("bad Content-Length"));
     };
 
@@ -341,10 +413,8 @@ fn read_request(
         .unwrap_or("")
         .trim();
     let Some(who) = hub.resolve(token) else {
-        return refuse_early(
-            reader,
+        return write_error(
             stream,
-            Some(content_length),
             &ApiError::new(
                 401,
                 "unauthorized",
@@ -352,11 +422,18 @@ fn read_request(
             ),
         );
     };
-    if content_length > MAX_BODY {
-        return refuse_early(
-            reader,
+    let Some(permit) = Authenticated::acquire(active, &who.tab_id, hub.config.max_connections)
+    else {
+        return write_error(
             stream,
-            Some(content_length),
+            &ApiError::new(503, "unavailable", "the hub is busy; try again"),
+        );
+    };
+    *authenticated = Some(permit);
+    slot.take();
+    if content_length > MAX_BODY {
+        return write_error(
+            stream,
             &ApiError::new(413, "bad_request", "body too large"),
         );
     }
@@ -402,21 +479,6 @@ fn hello_hash(nonce: &str, challenge: &str) -> String {
     h.update(nonce.as_bytes());
     h.update(challenge.as_bytes());
     h.finalize().iter().map(|b| format!("{b:02x}")).collect()
-}
-
-/// Answer, then read and drop the unread body (bounded, nothing kept).
-/// Closing a socket with unread input makes the OS send a reset, which can
-/// destroy the response before the client reads it.
-fn refuse_early(
-    reader: &mut BufReader<DeadlineReader>,
-    stream: &mut TcpStream,
-    content_length: Option<usize>,
-    e: &ApiError,
-) -> std::io::Result<()> {
-    write_error(stream, e)?;
-    let n = content_length.unwrap_or(0).min(MAX_BODY) as u64;
-    std::io::copy(&mut reader.take(n), &mut std::io::sink())?;
-    Ok(())
 }
 
 /// The client hung up (EOF or error on a non-blocking peek). Cheap enough to

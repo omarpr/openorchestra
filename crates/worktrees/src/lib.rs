@@ -17,6 +17,7 @@ mod git;
 mod hooks;
 mod hooks_move;
 mod login_shell;
+mod private_files;
 mod ready_made;
 mod ready_scripts;
 mod registry;
@@ -31,15 +32,19 @@ pub use hooks::{
     classify_hook_script, clear_hooks, committed_hooks_path, ensure_hook_script, has_home_hooks,
     format_visible_setup_runner, hook_script_path, local_hooks_base, local_hooks_path,
     local_scripts_dir, merge_hooks_replace, repo_hooks_base, repo_scripts_dir, shell_export_line,
-    visible_setup_shell_line, write_visible_setup_runner, HookEnv, HookPhase, HookScriptPhase,
-    HookTrust, HooksConfig, HooksError, HooksFile, ScriptBytes, TaskHooks,
+    copy_approved_scripts, visible_setup_shell_line, visible_setup_shell_line_for, write_visible_setup_runner, ApprovedScript, HookEnv, HookPhase, HookScriptPhase,
+    HookTrust, HooksConfig, HooksError, HooksFile, ScriptBytes, ScriptReview, TaskHooks,
 };
 pub use hooks_move::{
     legacy_repo_hooks, move_repo_hooks_home, repo_hooks_need_move, scan_repo_hooks, MoveOutcome,
     MoveReport,
     RepoHookFile, FROM_REPO_DIR,
 };
-pub use login_shell::interactive_login_command;
+pub use login_shell::{
+    fish_quote, interactive_login_command, launch_line, launch_script, posix_quote, LaunchLine,
+    LoginShell, ShellFamily, LAUNCH_ARG_PREFIX,
+};
+pub use private_files::{ensure_private_dir, remove_if_present, replace_file, write_new_file};
 pub use ready_made::{
     pair_drops_listed_scripts, pair_needs_confirm, write_script_pair, ScriptPair, READY_MADE, SBX,
 };
@@ -52,10 +57,10 @@ pub use registry::{
 pub use runner::{CommandOutput, CommandRunner, SystemRunner};
 pub use tasks::{
     archive_task, restore_block, restore_task, worktree_restore_block, attached_images_section, create_task, delete_task, ensure_task_agent_context, ensure_task_agent_context_for,
-    migrate_worktrees_to_tasks, mirror_attachments, read_task_attachments, read_task_brief,
+    migrate_worktrees_to_tasks, mirror_attachments, open_existing_in_task_folder, open_in_task_folder, read_task_attachments, read_task_brief,
     replace_attachments, save_attachments, task_agent_context, task_agent_context_path,
     task_agent_context_md, task_attachments_dir, task_brief_path, task_coordinator_dir,
-    task_name_slug, task_needs_agent_context, worktree_attachment_paths, worktree_attachments_dir,
+    task_name_slug, task_needs_agent_context, task_setup_exit_path, task_setup_runner_path, task_app_dir, ensure_task_app_dir, task_script_copies_dir, remove_task_app_dir, remove_legacy_task_files, worktree_attachment_paths, worktree_attachments_dir,
     write_task_agent_context, write_task_brief, read_task_linear,
     write_task_linear, read_task_github, write_task_github, GithubIssueRef, Attachment, LinearTicketRef, CreateTaskMember, CreateTaskRequest, Task, TaskError, TaskMember, TaskStore,
 };
@@ -303,4 +308,58 @@ pub fn diff_base_ref<R: CommandRunner>(
 ) -> Result<String, GitError> {
     let default = git.default_branch(repo_root)?;
     Ok(format!("origin/{default}"))
+}
+
+#[cfg(all(test, unix))]
+mod private_state_tests {
+    use super::*;
+    use std::fs;
+    use std::os::unix::fs::PermissionsExt;
+    use std::path::Path;
+
+    fn mode(path: &Path) -> u32 {
+        fs::symlink_metadata(path).unwrap().permissions().mode() & 0o777
+    }
+
+    #[test]
+    fn state_files_written_under_the_data_folder_are_private() {
+        let tmp = tempfile::tempdir().unwrap();
+        let data = tmp.path().join("state");
+        let registry = Registry::new_at(data.join("registry.json"));
+        registry.save().unwrap();
+        TaskStore::new_at(data.join("tasks.json")).save().unwrap();
+        HookTrust::approve(&data, "/repo", "print").unwrap();
+        let pair = ready_pairs().first().unwrap();
+        write_ready_pair(&data, "app", pair).unwrap();
+        ensure_hook_script(HookScriptPhase::Setup, &data, "app").unwrap();
+        for file in [
+            data.join("registry.json"),
+            data.join("tasks.json"),
+            HookTrust::path(&data),
+            local_hooks_path(&data, "app"),
+        ] {
+            assert_eq!(mode(&file), 0o600, "{}", file.display());
+        }
+        for script in [HookScriptPhase::Start, HookScriptPhase::Stop, HookScriptPhase::Setup] {
+            let path = hook_script_path(script, &data, "app");
+            assert_eq!(mode(&path), 0o700, "{}", path.display());
+        }
+        for dir in [data.join("hooks"), local_hooks_base(&data, "app")] {
+            assert_eq!(mode(&dir), 0o700, "{}", dir.display());
+        }
+    }
+
+    #[test]
+    fn task_folders_made_during_a_session_are_private() {
+        let tmp = tempfile::tempdir().unwrap();
+        let tasks = tmp.path().join("state").join("tasks");
+        write_task_brief(&tasks, "one", "do it", &[]).unwrap();
+        let ticket = LinearTicketRef { id: "i".into(), identifier: "ENG-1".into(), url: "https://x".into() };
+        write_task_linear(&tasks, "two", Some(&ticket)).unwrap();
+        let issue = GithubIssueRef { repo: "o/r".into(), number: 1, url: "https://x".into(), repo_dir: "/r".into() };
+        write_task_github(&tasks, "three", Some(&issue)).unwrap();
+        for dir in [tasks.clone(), tasks.join("one"), tasks.join("two"), tasks.join("three")] {
+            assert_eq!(mode(&dir), 0o700, "{}", dir.display());
+        }
+    }
 }

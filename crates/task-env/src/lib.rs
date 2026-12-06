@@ -43,16 +43,10 @@ pub(crate) fn shell_quote(s: &str) -> String {
     format!("'{}'", s.replace('\'', r"'\''"))
 }
 
-/// Write `bytes` to `path` whole or not at all (temp file plus rename).
+/// Write `bytes` to `path` whole or not at all (a fresh temp file plus
+/// rename), readable by this user only.
 pub(crate) fn write_atomic(path: &std::path::Path, bytes: &[u8]) -> std::io::Result<()> {
-    if let Some(parent) = path.parent() {
-        std::fs::create_dir_all(parent)?;
-    }
-    let mut tmp = path.as_os_str().to_owned();
-    tmp.push(format!(".{}.tmp", std::process::id()));
-    let tmp = std::path::PathBuf::from(tmp);
-    std::fs::write(&tmp, bytes)?;
-    std::fs::rename(&tmp, path)
+    os_compat::private_fs::write_private(path, bytes)
 }
 
 /// How long [`lock`] waits for another instance before giving up.
@@ -65,12 +59,7 @@ const LOCK_WAIT: std::time::Duration = std::time::Duration::from_secs(3);
 /// Waits a bounded time, since it is taken on the UI thread.
 pub(crate) fn lock(data_dir: &std::path::Path) -> std::io::Result<std::fs::File> {
     let root = files::env_root(data_dir);
-    std::fs::create_dir_all(&root)?;
-    let file = std::fs::OpenOptions::new()
-        .create(true)
-        .truncate(false)
-        .write(true)
-        .open(root.join(".lock"))?;
+    let file = os_compat::private_fs::PrivateDir::open_tail(&root)?.open_lock(".lock")?;
     let deadline = std::time::Instant::now() + LOCK_WAIT;
     loop {
         match file.try_lock() {

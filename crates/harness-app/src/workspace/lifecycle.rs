@@ -18,7 +18,7 @@
 
 use super::*;
 
-use worktrees::{HookTrust, HooksError};
+use worktrees::{CommandRunner, HookTrust, HooksError};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum EndKind {
@@ -174,10 +174,10 @@ fn teardown_hooks(
     repo_root: &Path,
     data_dir: &Path,
     repo: &str,
-) -> Result<Option<HooksConfig>, String> {
-    match HooksConfig::load_trusted(repo_root, data_dir, repo) {
-        Ok(hooks) if hooks.teardown.is_empty() => Ok(None),
-        Ok(hooks) => Ok(Some(hooks)),
+) -> Result<Option<(HooksConfig, worktrees::ScriptBytes)>, String> {
+    match HooksConfig::load_trusted_bytes(repo_root, data_dir, repo) {
+        Ok((hooks, _)) if hooks.teardown.is_empty() => Ok(None),
+        Ok(loaded) => Ok(Some(loaded)),
         // Never approved: skip their scripts, not the removal.
         Err(HooksError::Untrusted { .. }) => {
             let has_teardown = HooksConfig::load(repo_root, data_dir, repo)
@@ -190,6 +190,98 @@ fn teardown_hooks(
             }
         }
         Err(e) => Err(format!("{repo} hooks: {e}")),
+    }
+}
+
+/// Where the copies of the teardown scripts `plan` runs go, made afresh
+/// (mode 0700): the task's app-only folder, or for a plain worktree a
+/// folder beside its setup runner in `worktree-setup/`. Never a folder an
+/// agent works in.
+fn teardown_copies_dir(data_dir: &Path, plan: &EndPlan) -> std::io::Result<PathBuf> {
+    let dir = match &plan.task_slug {
+        Some(slug) => {
+            let tasks_root = data_dir.join("tasks");
+            worktrees::ensure_task_app_dir(&tasks_root, slug)?;
+            let scripts = worktrees::task_script_copies_dir(&tasks_root, slug);
+            worktrees::ensure_private_dir(&scripts)?;
+            scripts.join("teardown")
+        }
+        None => {
+            let parent = data_dir.join("worktree-setup");
+            worktrees::ensure_private_dir(&parent)?;
+            parent.join(format!("{}.teardown.d", plan.id.replace('/', "--")))
+        }
+    };
+    match std::fs::remove_dir_all(&dir) {
+        Err(e) if e.kind() != std::io::ErrorKind::NotFound => return Err(e),
+        _ => {}
+    }
+    worktrees::ensure_private_dir(&dir)?;
+    Ok(dir)
+}
+
+/// Run task `slug`'s teardown as approved: a copy of the bytes its approval
+/// check read, made in `copies`, runs in the task folder. Never approved
+/// (or changed since): the script is skipped, not the removal. Returns the
+/// errors to show.
+fn run_task_teardown<R: CommandRunner>(
+    runner: &R,
+    data_dir: &Path,
+    slug: &str,
+    copies: &Path,
+    member_paths: &[(String, PathBuf)],
+) -> Vec<String> {
+    let task_dir = worktrees::task_coordinator_dir(&data_dir.join("tasks"), slug);
+    let (hooks, bytes) = match TaskHooks::load_trusted_bytes(data_dir, slug) {
+        Ok(loaded) => loaded,
+        Err(HooksError::Untrusted { .. }) => {
+            if TaskHooks::load(data_dir, slug).teardown.is_some() {
+                return vec!["task teardown skipped (not approved)".to_string()];
+            }
+            return Vec::new();
+        }
+        Err(e) => return vec![format!("task hooks: {e}")],
+    };
+    if hooks.teardown.is_none() {
+        return Vec::new();
+    }
+    let teardown = TaskHooks { setup: None, teardown: hooks.teardown };
+    let copy = match teardown.approved_copies(&bytes, copies) {
+        Ok(copy) => copy,
+        Err(e) => return vec![format!("task teardown: {e}")],
+    };
+    match copy.run_teardown(runner, &task_dir, member_paths) {
+        Ok(()) => Vec::new(),
+        Err(e) => vec![format!("task teardown: {e}")],
+    }
+}
+
+/// Run member `m`'s approved teardown scripts from copies of their
+/// approved bytes made in `copies`.
+fn run_member_teardown<R: CommandRunner>(
+    runner: &R,
+    data_dir: &Path,
+    m: &EndingMember,
+    env: &HookEnv,
+    copies: &Path,
+) -> Result<(), String> {
+    let Some((hooks, bytes)) = teardown_hooks(&m.repo_root, data_dir, &m.repo)? else {
+        return Ok(());
+    };
+    let copies = worktrees::copy_approved_scripts(copies, &hooks.teardown, &bytes)
+        .map_err(|e| format!("{} teardown: {e}", m.repo))?;
+    let run = HooksConfig {
+        teardown: copies.into_iter().map(|c| c.copy).collect(),
+        ..Default::default()
+    };
+    run.run_teardown(runner, env).map_err(|e| format!("{} teardown: {e}", m.repo))
+}
+
+/// Remove folder `dir` and what is in it; one already gone is fine.
+fn remove_dir_if_present(dir: &Path) -> std::io::Result<()> {
+    match std::fs::remove_dir_all(dir) {
+        Err(e) if e.kind() != std::io::ErrorKind::NotFound => Err(e),
+        _ => Ok(()),
     }
 }
 
@@ -218,33 +310,27 @@ fn run_end(plan: &EndPlan, data_dir: &Path) -> EndOutcome {
         }
     }
 
+    // Teardown runs only the approved bytes, from copies in a folder only
+    // the app writes.
+    let copies = teardown_copies_dir(data_dir, plan);
+    if let Err(e) = &copies {
+        errors.push(format!("teardown skipped: {e}"));
+    }
+    let copies = copies.ok();
     // An archived task's teardown ran when it was archived: deleting it
     // later doesn't run it again.
-    if let Some(slug) = plan.task_slug.as_ref().filter(|_| !plan.task_archived) {
-        let task_dir = data_dir.join("tasks").join(slug);
-        // Never approved (or changed since): skip the script, not the removal.
-        let hooks = match TaskHooks::load_trusted(data_dir, slug) {
-            Ok(hooks) => hooks,
-            Err(HooksError::Untrusted { .. }) => {
-                if TaskHooks::load(data_dir, slug).teardown.is_some() {
-                    errors.push("task teardown skipped (not approved)".to_string());
-                }
-                TaskHooks::default()
-            }
-            Err(e) => {
-                errors.push(format!("task hooks: {e}"));
-                TaskHooks::default()
-            }
-        };
-        if let Err(e) = hooks.run_teardown(
+    if let Some(slug) = plan.task_slug.as_ref().filter(|_| !plan.task_archived)
+        && let Some(copies) = &copies
+    {
+        errors.extend(run_task_teardown(
             git.runner(),
-            &task_dir,
+            data_dir,
+            slug,
+            &copies.join("task"),
             &plan.member_paths,
-        ) {
-            errors.push(format!("task teardown: {e}"));
-        }
+        ));
     }
-    for m in &plan.members {
+    for (i, m) in plan.members.iter().enumerate() {
         // An archived member's folder is gone, and its teardown ran when it
         // was archived: nothing is left for the scripts to tear down.
         if on_disk(&m.path) == OnDisk::Gone {
@@ -258,15 +344,30 @@ fn run_end(plan: &EndPlan, data_dir: &Path) -> EndOutcome {
             task_id: m.task_id.clone(),
             home_worktree: plan.home_worktree.clone(),
         };
-        match teardown_hooks(&m.repo_root, data_dir, &m.repo) {
-            Ok(Some(hooks)) => {
-                if let Err(e) = hooks.run_teardown(git.runner(), &env) {
-                    errors.push(format!("{} teardown: {e}", m.repo));
-                }
-            }
-            Ok(None) => {}
-            Err(e) => errors.push(e),
+        let Some(copies) = &copies else { continue };
+        if let Err(e) = run_member_teardown(git.runner(), data_dir, m, &env, &copies.join(i.to_string())) {
+            errors.push(e);
         }
+    }
+    // The app's own files for it are made again when needed: a task's
+    // app-only folder goes (its task folder is kept), and a plain
+    // worktree's teardown copies.
+    let cleared = match &plan.task_slug {
+        Some(slug) => worktrees::remove_task_app_dir(&data_dir.join("tasks"), slug),
+        None => {
+            let setup = super::actions::tasks::SetupFiles::plain(data_dir, &plan.id);
+            let mut gone = vec![
+                worktrees::remove_if_present(&setup.runner),
+                remove_dir_if_present(&setup.copies),
+            ];
+            if let Some(dir) = &copies {
+                gone.push(remove_dir_if_present(dir));
+            }
+            gone.into_iter().collect()
+        }
+    };
+    if let Err(e) = cleared {
+        log::warn!("could not clear the app's files for {}: {e}", plan.title);
     }
 
     let mut done = Vec::new();
@@ -501,6 +602,8 @@ impl HarnessWorkspace {
                 // Queued A2A lines for a pane that is gone would otherwise be
                 // injected into a re-created task's agent of the same key.
                 self.a2a_pending_inject.remove(&pane_key);
+                self.a2a_held_panes.remove(&pane_key);
+                self.a2a_inflight.remove(&pane_key);
                 // Legacy keys from pre multi-context builds.
                 self.teardown_sessions(&m.worktree_id);
                 self.panes.remove(&m.worktree_id);
@@ -509,6 +612,8 @@ impl HarnessWorkspace {
             self.teardown_sessions(&coordinator);
             self.panes.remove(&coordinator);
             self.a2a_pending_inject.remove(&coordinator);
+            self.a2a_held_panes.remove(&coordinator);
+            self.a2a_inflight.remove(&coordinator);
             // The coordinator's status lives in the task folder, which is
             // kept; a re-created same-slug task must not inherit its pill.
             if let Some(slug) = self.task_store.get(tid).map(|t| t.slug.clone()) {
@@ -664,14 +769,15 @@ impl HarnessWorkspace {
     /// changed since are asked about again.
     pub(crate) fn trust_hooks_and_run(
         &mut self,
-        approvals: Vec<(String, String)>,
+        approvals: Vec<super::HookApproval>,
         then: AfterTrust,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
         self.hook_trust = None;
-        for (key, print) in &approvals {
-            if let Err(e) = HookTrust::approve(&self.data_dir, key, print) {
+        for approval in &approvals {
+            let key = &approval.key;
+            if let Err(e) = HookTrust::approve_review(&self.data_dir, key, &approval.print, &approval.review) {
                 self.set_error_note(format!("could not trust hooks ({key}): {e}"));
                 environments::next_prompt(&mut self.hook_trust, &mut self.hook_trust_waiting);
                 cx.notify();
@@ -784,14 +890,18 @@ fn clear_leftover(path: &Path) -> Result<(), String> {
 }
 
 /// Remove a task coordinator's `.harness/status.json` (never the task
-/// folder itself) and return the coordinator dir it belonged to.
+/// folder itself) and return the coordinator dir it belonged to. Both
+/// folders are opened from the tasks root without following a link at the
+/// task folder or `.harness`, nothing is made, and a slug that is not one
+/// plain folder name clears nothing.
 fn clear_coordinator_status(tasks_root: &std::path::Path, slug: &str) -> PathBuf {
     let dir = worktrees::task_coordinator_dir(tasks_root, slug);
-    let status = dir.join(".harness").join("status.json");
-    if let Err(e) = std::fs::remove_file(&status)
+    let removed = worktrees::open_existing_in_task_folder(tasks_root, slug, Path::new(".harness"))
+        .and_then(|harness| harness.remove_file("status.json"));
+    if let Err(e) = removed
         && e.kind() != std::io::ErrorKind::NotFound
     {
-        log::warn!("could not clear {}: {e}", status.display());
+        log::warn!("could not clear {}: {e}", dir.join(".harness").join("status.json").display());
     }
     dir
 }
@@ -813,6 +923,49 @@ mod tests {
         assert!(dir.join("brief.md").exists(), "task folder untouched");
         // Already gone is fine.
         clear_coordinator_status(&root, "ship-it");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn ending_a_task_does_not_follow_a_linked_status_folder() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path().join("tasks");
+        let dir = worktrees::task_coordinator_dir(&root, "ship-it");
+        let elsewhere = tmp.path().join("elsewhere");
+        std::fs::create_dir_all(&elsewhere).unwrap();
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(elsewhere.join("status.json"), "{}").unwrap();
+        std::os::unix::fs::symlink(&elsewhere, dir.join(".harness")).unwrap();
+        assert_eq!(clear_coordinator_status(&root, "ship-it"), dir);
+        assert!(elsewhere.join("status.json").exists(), "a linked .harness is not followed");
+        assert!(dir.join(".harness").symlink_metadata().is_ok(), "the link itself is left");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn ending_a_task_does_not_follow_a_linked_task_folder() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path().join("tasks");
+        let elsewhere = tmp.path().join("elsewhere");
+        std::fs::create_dir_all(elsewhere.join(".harness")).unwrap();
+        std::fs::write(elsewhere.join(".harness/status.json"), "{}").unwrap();
+        std::fs::create_dir_all(&root).unwrap();
+        let dir = worktrees::task_coordinator_dir(&root, "ship-it");
+        std::os::unix::fs::symlink(&elsewhere, &dir).unwrap();
+        assert_eq!(clear_coordinator_status(&root, "ship-it"), dir);
+        assert!(elsewhere.join(".harness/status.json").exists(), "a linked task folder is not followed");
+    }
+
+    #[test]
+    fn ending_a_task_clears_nothing_for_a_slug_that_is_not_one_folder() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path().join("tasks");
+        std::fs::create_dir_all(&root).unwrap();
+        let outside = tmp.path().join("x").join(".harness");
+        std::fs::create_dir_all(&outside).unwrap();
+        std::fs::write(outside.join("status.json"), "{}").unwrap();
+        clear_coordinator_status(&root, "../x");
+        assert!(outside.join("status.json").exists());
     }
 
     #[test]
@@ -952,10 +1105,11 @@ mod tests {
     fn trusted_teardown_scripts_load() {
         let (_tmp, repo, data) = untrusted_repo(false, true);
         HookTrust::trust(&data, &repo).unwrap();
-        let cfg = teardown_hooks(&repo, &data, "repo")
+        let (cfg, bytes) = teardown_hooks(&repo, &data, "repo")
             .unwrap()
             .expect("teardown to run");
         assert_eq!(cfg.teardown.len(), 1);
+        assert!(bytes.get(&cfg.teardown[0]).is_some(), "the approved bytes come with it");
     }
 
     /// The losses a real worktree reports: uncommitted files and commits that
@@ -1174,5 +1328,116 @@ mod tests {
         assert!(other.exists(), "only its own folder goes");
         // Already gone: fine.
         remove_worktree_state(&data, "app/x").unwrap();
+    }
+}
+
+/// Teardown runs the bytes that were approved, from copies only the app
+/// writes, however the scripts change after their check.
+#[cfg(all(test, unix))]
+mod teardown_copy_tests {
+    use super::*;
+    use std::sync::Mutex;
+    use worktrees::CommandOutput;
+
+    /// Records each command line, and the bytes of the script it runs
+    /// (the line's last quoted word), instead of running it.
+    #[derive(Default)]
+    struct Recorder(Mutex<Vec<(String, Vec<u8>)>>);
+
+    impl CommandRunner for Recorder {
+        fn run(&self, _cwd: Option<&Path>, _program: &str, args: &[&str]) -> std::io::Result<CommandOutput> {
+            let line = args.join(" ");
+            let script = line.trim_end().trim_end_matches('\'').rsplit('\'').next().unwrap_or("").to_string();
+            let bytes = std::fs::read(&script).unwrap_or_default();
+            self.0.lock().unwrap().push((line, bytes));
+            Ok(CommandOutput { status: Some(0), stdout: String::new(), stderr: String::new() })
+        }
+    }
+
+    fn plan(slug: Option<&str>, members: Vec<EndingMember>) -> EndPlan {
+        EndPlan {
+            kind: EndKind::Archive,
+            id: slug.unwrap_or("app/fix").into(),
+            task_id: slug.map(str::to_string),
+            title: "t".into(),
+            members,
+            home_worktree: None,
+            task_slug: slug.map(str::to_string),
+            member_paths: Vec::new(),
+            task_archived: false,
+            envs: Vec::new(),
+        }
+    }
+
+    #[test]
+    fn a_task_teardown_runs_the_approved_bytes_after_an_edit() {
+        let tmp = tempfile::tempdir().unwrap();
+        let data = tmp.path();
+        let folder = worktrees::task_coordinator_dir(&data.join("tasks"), "t");
+        std::fs::create_dir_all(&folder).unwrap();
+        std::fs::write(folder.join("teardown.sh"), "echo approved").unwrap();
+        let Err(HooksError::Untrusted { key, print, .. }) = TaskHooks::load_trusted(data, "t") else {
+            panic!("expected an approval request");
+        };
+        HookTrust::approve(data, &key, &print).unwrap();
+
+        let copies = teardown_copies_dir(data, &plan(Some("t"), Vec::new())).unwrap();
+        assert!(!copies.starts_with(&folder));
+        let recorder = Recorder::default();
+        assert!(run_task_teardown(&recorder, data, "t", &copies.join("task"), &[]).is_empty());
+        {
+            let runs = recorder.0.lock().unwrap();
+            assert_eq!(runs.len(), 1);
+            assert_eq!(runs[0].1, b"echo approved", "{}", runs[0].0);
+            assert!(!runs[0].0.contains(&*folder.join("teardown.sh").to_string_lossy()));
+        }
+
+        // Changed after approval: skipped and asked about again, never run.
+        std::fs::write(folder.join("teardown.sh"), "echo edited").unwrap();
+        let recorder = Recorder::default();
+        let errors = run_task_teardown(&recorder, data, "t", &copies.join("task"), &[]);
+        assert_eq!(errors, ["task teardown skipped (not approved)"]);
+        assert!(recorder.0.lock().unwrap().is_empty());
+    }
+
+    #[test]
+    fn a_member_teardown_runs_its_approved_copy() {
+        let tmp = tempfile::tempdir().unwrap();
+        let repo = tmp.path().join("repo");
+        let data = tmp.path().join("data");
+        let scripts = worktrees::repo_scripts_dir(&repo);
+        std::fs::create_dir_all(&scripts).unwrap();
+        std::fs::write(
+            worktrees::committed_hooks_path(&repo),
+            "[teardown]\nscripts = [\"scripts/down.sh\"]\n",
+        )
+        .unwrap();
+        std::fs::write(scripts.join("down.sh"), "echo approved").unwrap();
+        HookTrust::trust(&data, &repo).unwrap();
+        let member = EndingMember {
+            worktree_id: "repo/fix".into(),
+            repo: "repo".into(),
+            repo_root: repo.clone(),
+            path: tmp.path().join("wt"),
+            branch: "b".into(),
+            task_slug: "fix".into(),
+            task_id: None,
+            fallback_ref: "HEAD".into(),
+        };
+        let env = HookEnv {
+            repo_root: repo.clone(),
+            worktree: member.path.clone(),
+            branch: "b".into(),
+            task_slug: "fix".into(),
+            task_id: None,
+            home_worktree: None,
+        };
+        let copies = teardown_copies_dir(&data, &plan(None, vec![member.clone()])).unwrap();
+        assert!(copies.starts_with(data.join("worktree-setup")));
+        let recorder = Recorder::default();
+        run_member_teardown(&recorder, &data, &member, &env, &copies.join("0")).unwrap();
+        let runs = recorder.0.lock().unwrap();
+        assert_eq!(runs[0].1, b"echo approved", "{}", runs[0].0);
+        assert!(!runs[0].0.contains(&*scripts.join("down.sh").to_string_lossy()));
     }
 }

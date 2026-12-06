@@ -308,29 +308,43 @@ pub(crate) fn pr_watch_path(data_dir: &Path, slug: &str) -> PathBuf {
     }
 }
 
-/// Missing or unparsable → empty.
+/// The most of a watch file [`load`] reads.
+const MAX_WATCH_BYTES: u64 = 16 * 1024 * 1024;
+
+/// Missing, unparsable or not a plain file (a link, a pipe, larger than
+/// [`MAX_WATCH_BYTES`]) → empty. Read as [`save`] writes it: through its
+/// folder, opened without following a link (the folder holding that one is
+/// trusted), and never made by a read.
 pub(crate) fn load(path: &Path) -> HashMap<String, MemberWatch> {
-    std::fs::read(path)
+    existing_folder_of(path)
+        .and_then(|(dir, name)| dir.read_capped(name, MAX_WATCH_BYTES))
         .ok()
         .and_then(|b| serde_json::from_slice(&b).ok())
         .unwrap_or_default()
 }
 
+/// The folder holding `path`, opened from its own parent (trusted) without
+/// following a link at it and without making it, and the file's name in it.
+fn existing_folder_of(path: &Path) -> io::Result<(os_compat::private_fs::PrivateDir, &std::ffi::OsStr)> {
+    let no_name = || io::Error::new(io::ErrorKind::InvalidInput, "no file name");
+    let name = path.file_name().ok_or_else(no_name)?;
+    let dir = path.parent().ok_or_else(no_name)?;
+    let folder = dir.file_name().ok_or_else(no_name)?;
+    let base = dir.parent().filter(|p| !p.as_os_str().is_empty()).unwrap_or(Path::new("."));
+    Ok((os_compat::private_fs::PrivateDir::open_existing(base, Path::new(folder))?, name))
+}
+
 /// Temp file (a name no other save uses) in the same directory, then rename.
 pub(crate) fn save(path: &Path, map: &HashMap<String, MemberWatch>) -> io::Result<()> {
-    static TMP: AtomicU64 = AtomicU64::new(0);
-    let dir = path.parent().unwrap_or_else(|| Path::new("."));
-    std::fs::create_dir_all(dir)?;
-    let tmp = path.with_extension(format!(
-        "json.{}.{}.tmp",
-        std::process::id(),
-        TMP.fetch_add(1, Ordering::Relaxed)
-    ));
     let json = serde_json::to_vec_pretty(map).map_err(io::Error::other)?;
-    std::fs::write(&tmp, json)?;
-    std::fs::rename(&tmp, path).inspect_err(|_| {
-        let _ = std::fs::remove_file(&tmp);
-    })
+    // The task's folder (or the worktree's state folder) is one agents can
+    // write in: it is opened without following a link (the folder holding
+    // it is trusted), and the file is replaced, private, inside it.
+    let dir = path.parent().unwrap_or_else(|| Path::new("."));
+    let name = path
+        .file_name()
+        .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "no file name"))?;
+    os_compat::private_fs::PrivateDir::open_tail(dir)?.replace(name, &json)
 }
 
 /// A number for a save, taken on the UI thread when it is queued: later
@@ -369,9 +383,12 @@ pub(crate) fn remove_if_newer(path: &Path, generation: u64) -> io::Result<()> {
         return Ok(());
     }
     written.insert(path.to_path_buf(), generation);
-    match std::fs::remove_file(path) {
-        Err(e) if e.kind() != io::ErrorKind::NotFound => Err(e),
-        _ => Ok(()),
+    // Through its folder, as `load` reads it: a link at the folder is not
+    // followed, and a link at the file is removed itself.
+    match existing_folder_of(path) {
+        Ok((dir, name)) => dir.remove_file(name),
+        Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(()),
+        Err(e) => Err(e),
     }
 }
 
@@ -691,6 +708,68 @@ mod tests {
         save(&path, &map).unwrap();
         assert_eq!(load(&path).get("wt-1"), Some(&st));
         assert!(!st.pending.is_empty());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn watch_state_is_private_and_never_written_through_a_link() {
+        use std::os::unix::fs::{symlink, PermissionsExt};
+        let mode = |p: &Path| std::fs::symlink_metadata(p).unwrap().permissions().mode() & 0o777;
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("tasks").join("t").join("pr-watch.json");
+        save(&path, &HashMap::new()).unwrap();
+        assert_eq!(mode(&path), 0o600);
+        assert_eq!(mode(path.parent().unwrap()), 0o700);
+        // A link in place of the folder.
+        let elsewhere = dir.path().join("elsewhere");
+        std::fs::create_dir(&elsewhere).unwrap();
+        symlink(&elsewhere, dir.path().join("tasks").join("u")).unwrap();
+        let linked = dir.path().join("tasks").join("u").join("pr-watch.json");
+        assert!(save(&linked, &HashMap::new()).is_err());
+        assert_eq!(std::fs::read_dir(&elsewhere).unwrap().count(), 0);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn watch_state_is_not_read_or_removed_through_a_linked_task_folder() {
+        let dir = tempfile::tempdir().unwrap();
+        let elsewhere = dir.path().join("elsewhere");
+        let mut m = HashMap::new();
+        m.insert("w".to_string(), with_pending());
+        save(&elsewhere.join("pr-watch.json"), &m).unwrap();
+        std::fs::create_dir_all(dir.path().join("tasks")).unwrap();
+        std::os::unix::fs::symlink(&elsewhere, dir.path().join("tasks").join("u")).unwrap();
+        let linked = dir.path().join("tasks").join("u").join("pr-watch.json");
+        assert!(load(&linked).is_empty(), "read through a link");
+        let _ = remove_if_newer(&linked, next_generation());
+        assert!(elsewhere.join("pr-watch.json").exists(), "removed through a link");
+    }
+
+    #[test]
+    fn watch_state_under_a_missing_folder_is_empty_and_removing_it_is_fine() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("tasks").join("t").join("pr-watch.json");
+        assert!(load(&path).is_empty());
+        remove_if_newer(&path, next_generation()).unwrap();
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_pipe_as_the_watch_state_is_not_waited_on() {
+        let dir = tempfile::tempdir().unwrap();
+        let folder = dir.path().join("tasks").join("t");
+        std::fs::create_dir_all(&folder).unwrap();
+        let path = folder.join("pr-watch.json");
+        let made = std::process::Command::new("mkfifo").arg(&path).status().unwrap();
+        assert!(made.success());
+        let (tx, rx) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            let _ = tx.send(load(&path).is_empty());
+        });
+        let empty = rx
+            .recv_timeout(std::time::Duration::from_secs(5))
+            .expect("the read waited on a pipe");
+        assert!(empty);
     }
 
     #[test]

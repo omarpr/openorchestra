@@ -322,10 +322,16 @@ impl HarnessWorkspace {
 
     pub(crate) fn apply_agent(
         &mut self,
-        signal: AgentSignal,
+        mut signal: AgentSignal,
         window_active: bool,
         cx: &mut Context<Self>,
     ) {
+        // A status file names the transcript; it is kept, and later read,
+        // only when it is in that agent's own transcript folders.
+        signal.session_file = signal
+            .session_file
+            .take()
+            .and_then(|file| own_transcript(&signal.kind, &file));
         if let Some(id) = signal.tab_id {
             let tab_kind = self.agent_tab_kind(&signal.worktree_root, id);
             if !tab_owns_signal(tab_kind.as_ref(), &signal.kind) {
@@ -612,7 +618,7 @@ fn status_pid(target: &AgentTarget) -> Option<u32> {
         pid: Option<u32>,
         tab_id: Option<u64>,
     }
-    let bytes = std::fs::read(agent_runtime::status_path(&target.root, target.tab_id)).ok()?;
+    let bytes = agent_runtime::read_status_file(&target.root, target.tab_id)?;
     let probe = serde_json::from_slice::<Probe>(&bytes).ok()?;
     probe.pid.filter(|_| probe.tab_id == target.tab_id)
 }
@@ -768,6 +774,89 @@ fn tab_owns_signal(tab: Option<&AgentKind>, signal: &AgentKind) -> bool {
     tab == Some(signal)
 }
 
+/// The folders where `kind` keeps its own transcripts, from the agent's
+/// own setting (in this process's environment `env`, or the login shell's,
+/// `login`) or its default under each home folder (`HOME`, `USERPROFILE`). None for a kind whose folders aren't known here:
+/// nothing in the app reads those kinds' transcripts.
+fn transcript_roots(
+    kind: &AgentKind,
+    env: &dyn Fn(&str) -> Option<std::ffi::OsString>,
+    login: &dyn Fn(&str) -> Option<std::ffi::OsString>,
+) -> Vec<PathBuf> {
+    // Both: on Windows a `HOME` (Git Bash's, say) can differ from
+    // `USERPROFILE`, and agents differ in which one they read.
+    let homes: Vec<PathBuf> = ["HOME", "USERPROFILE"]
+        .into_iter()
+        .filter_map(|name| env(name).filter(|h| !h.is_empty()).map(PathBuf::from))
+        .collect();
+    let (setting, sub, default): (&str, &str, &[&str]) = match kind {
+        AgentKind::ClaudeCode => ("CLAUDE_CONFIG_DIR", "projects", &[".claude", "projects"]),
+        AgentKind::Codex => ("CODEX_HOME", "sessions", &[".codex", "sessions"]),
+        AgentKind::Pi => ("PI_CODING_AGENT_DIR", "sessions", &[".pi", "agent", "sessions"]),
+        _ => return Vec::new(),
+    };
+    // The app's own setting and the login shell's: the shell inherits the
+    // app's environment, but its rc files can set another, and the agents
+    // start in it.
+    let set = [env(setting), login(setting)]
+        .into_iter()
+        .flatten()
+        .filter(|dir| !dir.is_empty())
+        .map(|dir| PathBuf::from(dir).join(sub));
+    let defaults = homes
+        .into_iter()
+        .map(|h| default.iter().fold(h, |p, part| p.join(part)));
+    let mut roots: Vec<PathBuf> = Vec::new();
+    for root in set.into_iter().chain(defaults).filter(|root| root.is_absolute()) {
+        if !roots.contains(&root) {
+            roots.push(root);
+        }
+    }
+    roots
+}
+
+/// `path`, resolved, when it is a transcript in one of `kind`'s own
+/// transcript folders ([`transcript_roots`]); otherwise `None`. The path
+/// must already sit under a folder as written (no `..`) before anything on
+/// disk is looked at, and must still be inside one once links are resolved.
+pub(crate) fn own_transcript_in(
+    kind: &AgentKind,
+    path: &Path,
+    env: &dyn Fn(&str) -> Option<std::ffi::OsString>,
+    login: &dyn Fn(&str) -> Option<std::ffi::OsString>,
+) -> Option<PathBuf> {
+    use std::path::Component;
+    let plain = path.is_absolute()
+        && !path
+            .components()
+            .any(|c| matches!(c, Component::ParentDir | Component::CurDir));
+    if !plain {
+        return None;
+    }
+    let roots: Vec<PathBuf> = transcript_roots(kind, env, login)
+        .into_iter()
+        .flat_map(|root| {
+            let resolved = root.canonicalize().ok();
+            std::iter::once(root).chain(resolved)
+        })
+        .collect();
+    if !roots.iter().any(|root| path.starts_with(root)) {
+        return None;
+    }
+    let file = path.canonicalize().ok()?;
+    roots
+        .iter()
+        .any(|root| file.starts_with(root) && file != *root)
+        .then_some(file)
+}
+
+/// [`own_transcript_in`] with this process's environment and the login
+/// shell's (`login_env`: an app started from Finder lacks what the shell
+/// sets, and the agents start in that shell).
+pub(crate) fn own_transcript(kind: &AgentKind, path: &Path) -> Option<PathBuf> {
+    own_transcript_in(kind, path, &|name| std::env::var_os(name), &crate::login_env::login_shell_var)
+}
+
 /// The PR-news card a notification click opens with selection `sel`: a
 /// task member's, or a project's plain worktree's (under its scope), when
 /// `has_news(scope, worktree id)`.
@@ -828,6 +917,127 @@ mod tab_signal_tests {
         assert!(!tab_owns_signal(Some(&AgentKind::Codex), &AgentKind::Pi));
         assert!(!tab_owns_signal(Some(&AgentKind::Codex), &AgentKind::Grok));
         assert!(!tab_owns_signal(None, &AgentKind::Codex));
+    }
+}
+
+#[cfg(test)]
+mod own_transcript_tests {
+    use super::own_transcript_in;
+    use agent_runtime::AgentKind;
+    use std::ffi::OsString;
+    use std::path::{Path, PathBuf};
+
+    fn file(path: &Path) -> PathBuf {
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        std::fs::write(path, "{}\n").unwrap();
+        path.canonicalize().unwrap()
+    }
+
+    #[test]
+    fn only_a_transcript_in_the_agents_own_folders_is_accepted() {
+        let tmp = tempfile::tempdir().unwrap();
+        let home = tmp.path().join("home");
+        let env = |name: &str| (name == "HOME").then(|| OsString::from(home.as_os_str()));
+        let claude = file(&home.join(".claude/projects/-w/a.jsonl"));
+        let codex = file(&home.join(".codex/sessions/2026/01/02/rollout-1.jsonl"));
+        let pi = file(&home.join(".pi/agent/sessions/--w--/s.jsonl"));
+        let elsewhere = file(&tmp.path().join("elsewhere/a.jsonl"));
+
+        let own = |kind: &AgentKind, p: &Path| own_transcript_in(kind, p, &env, &|_| None);
+        assert_eq!(own(&AgentKind::ClaudeCode, &claude), Some(claude.clone()));
+        assert_eq!(own(&AgentKind::Codex, &codex), Some(codex.clone()));
+        assert_eq!(own(&AgentKind::Pi, &pi), Some(pi.clone()));
+
+        // Another kind's folder, a file elsewhere, a missing file, and a
+        // kind with no known folder.
+        assert_eq!(own(&AgentKind::ClaudeCode, &codex), None);
+        assert_eq!(own(&AgentKind::Codex, &claude), None);
+        assert_eq!(own(&AgentKind::ClaudeCode, &elsewhere), None);
+        assert_eq!(own(&AgentKind::ClaudeCode, &claude.with_file_name("b.jsonl")), None);
+        assert_eq!(own(&AgentKind::Grok, &claude), None);
+        assert_eq!(own(&AgentKind::Other("x".into()), &claude), None);
+
+        // A way out of the folder by `..` or by a link is still outside.
+        let dotdot = home.join(".claude/projects/../../elsewhere/a.jsonl");
+        assert_eq!(own(&AgentKind::ClaudeCode, &dotdot), None);
+        #[cfg(unix)]
+        {
+            let link = home.join(".claude/projects/-w/link.jsonl");
+            std::os::unix::fs::symlink(&elsewhere, &link).unwrap();
+            assert_eq!(own(&AgentKind::ClaudeCode, &link), None);
+        }
+        // A relative path is never one.
+        assert_eq!(own(&AgentKind::ClaudeCode, Path::new("a.jsonl")), None);
+    }
+
+    #[test]
+    fn a_configured_agent_folder_counts_as_its_own() {
+        let tmp = tempfile::tempdir().unwrap();
+        let home = tmp.path().join("home");
+        let set = tmp.path().join("set");
+        let env = |name: &str| match name {
+            "HOME" => Some(OsString::from(home.as_os_str())),
+            "CLAUDE_CONFIG_DIR" => Some(set.join("claude").into_os_string()),
+            "CODEX_HOME" => Some(set.join("codex").into_os_string()),
+            "PI_CODING_AGENT_DIR" => Some(set.join("pi").into_os_string()),
+            _ => None,
+        };
+        let claude = file(&set.join("claude/projects/-w/a.jsonl"));
+        let codex = file(&set.join("codex/sessions/r.jsonl.zst"));
+        let pi = file(&set.join("pi/sessions/s.jsonl"));
+        let default = file(&home.join(".claude/projects/-w/a.jsonl"));
+        let own = |kind: &AgentKind, p: &Path| own_transcript_in(kind, p, &env, &|_| None);
+        assert_eq!(own(&AgentKind::ClaudeCode, &claude), Some(claude.clone()));
+        assert_eq!(own(&AgentKind::Codex, &codex), Some(codex.clone()));
+        assert_eq!(own(&AgentKind::Pi, &pi), Some(pi.clone()));
+        assert_eq!(own(&AgentKind::ClaudeCode, &default), Some(default.clone()));
+        assert_eq!(own(&AgentKind::Pi, &claude), None);
+    }
+
+    #[test]
+    fn an_agent_folder_set_in_the_login_shell_counts_as_its_own() {
+        let tmp = tempfile::tempdir().unwrap();
+        let home = tmp.path().join("home");
+        let set = tmp.path().join("set");
+        let mine = tmp.path().join("mine");
+        // The app has its own Codex setting; the shell's rc files set
+        // another, and the agents start in the shell.
+        let app = |name: &str| match name {
+            "HOME" => Some(OsString::from(home.as_os_str())),
+            "CODEX_HOME" => Some(mine.clone().into_os_string()),
+            _ => None,
+        };
+        let login = |name: &str| match name {
+            "CODEX_HOME" => Some(set.join("codex").into_os_string()),
+            "CLAUDE_CONFIG_DIR" => Some(set.join("claude").into_os_string()),
+            _ => None,
+        };
+        let codex = file(&set.join("codex/sessions/r.jsonl"));
+        let claude = file(&set.join("claude/projects/-w/a.jsonl"));
+        let own_codex = file(&mine.join("sessions/o.jsonl"));
+        let own = |kind: &AgentKind, p: &Path| own_transcript_in(kind, p, &app, &login);
+        assert_eq!(own(&AgentKind::Codex, &codex), Some(codex.clone()));
+        assert_eq!(own(&AgentKind::ClaudeCode, &claude), Some(claude.clone()));
+        assert_eq!(own(&AgentKind::Codex, &own_codex), Some(own_codex.clone()));
+        assert_eq!(own(&AgentKind::Pi, &codex), None);
+    }
+
+    #[test]
+    fn the_default_folders_under_both_home_folders_count() {
+        // Windows: `HOME` (Git Bash's, say) and `USERPROFILE` can differ.
+        let tmp = tempfile::tempdir().unwrap();
+        let home = tmp.path().join("home");
+        let profile = tmp.path().join("profile");
+        let env = |name: &str| match name {
+            "HOME" => Some(OsString::from(home.as_os_str())),
+            "USERPROFILE" => Some(OsString::from(profile.as_os_str())),
+            _ => None,
+        };
+        let under_home = file(&home.join(".codex/sessions/a.jsonl"));
+        let under_profile = file(&profile.join(".codex/sessions/b.jsonl"));
+        let own = |p: &Path| own_transcript_in(&AgentKind::Codex, p, &env, &|_| None);
+        assert_eq!(own(&under_home), Some(under_home.clone()));
+        assert_eq!(own(&under_profile), Some(under_profile.clone()));
     }
 }
 

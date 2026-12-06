@@ -40,7 +40,9 @@ pub fn run_stop(
         return Err(format!("the stop copy {} could not be read: {e}", script.display()));
     }
     let cwd = if cwd.is_dir() { cwd } else { files.dir.as_path() };
-    let log = fs::File::create(files.stop_log()).map_err(|e| format!("stop log: {e}"))?;
+    let log = os_compat::private_fs::remove_if_present(&files.stop_log())
+        .and_then(|()| os_compat::private_fs::create_new(&files.stop_log(), 0o600))
+        .map_err(|e| format!("stop log: {e}"))?;
     let log2 = log.try_clone().map_err(|e| format!("stop log: {e}"))?;
     let (program, args) = launcher(&shell_quote(&script.to_string_lossy()));
     let mut cmd = Command::new(program);

@@ -44,6 +44,9 @@ pub const HOLD_NO_PROOF: &str = "No proof of the UI change";
 pub const HOLD_COULD_NOT_RUN: &str = "The app could not run for verification";
 pub const HOLD_NOT_ATTACHED: &str = "Proof could not be attached";
 pub const HOLD_CHANGED: &str = "Changed after verification";
+/// The branch changes the repository's CI workflows (`.github/workflows/`),
+/// which decide what CI checks: only the owner takes such a PR out of draft.
+pub const HOLD_WORKFLOWS: &str = "Changes CI workflows";
 
 /// Where a run is. `Split`: an idea split into `items` item runs, waiting
 /// on them. `Queued`: waiting since `since` for a free slot to start.
@@ -203,6 +206,22 @@ pub struct Run {
     /// [`Run::mark_done`]); `None` for a run that finished on its own.
     #[serde(default)]
     pub marked_done_at: Option<String>,
+    /// What the run's worktree's own git config was when its first stage
+    /// launched (its idea's, for an item; taken again when the owner
+    /// retries a run stopped because it changed), as the app fingerprints
+    /// it. The app's git refuses to
+    /// run once it differs. Set by the app; `None` until a stage launches,
+    /// and for a run from before it was kept.
+    #[serde(default)]
+    pub git_config: Option<String>,
+    /// Set by the app, never from a stage's result: how many attempts the
+    /// run had when the app's own check stopped it because its worktree's
+    /// git config changed ([`Run::git_config_refused`]). Only the owner's
+    /// Retry of a run stopped that way takes the new config
+    /// ([`Run::stopped_for_git_config`]). `None` for a run from before it
+    /// was kept: its Retry keeps the record.
+    #[serde(default)]
+    pub git_config_refused_at: Option<usize>,
 }
 
 /// What a run parked from its agent's screen waits on.
@@ -446,6 +465,8 @@ impl Run {
             skill_review: None,
             linear_posted: Vec::new(),
             marked_done_at: None,
+            git_config: None,
+            git_config_refused_at: None,
         };
         let step = run.begin(bp, &bp.start.clone(), now);
         (run, step)
@@ -631,7 +652,24 @@ impl Run {
             stage: stage.to_string(),
             reason,
         };
+        self.git_config_refused_at = None;
         Step::Fail
+    }
+
+    /// The app's own check of the worktree's git config stopped this failed
+    /// run (the app calls it right after [`Run::foreman_failed`]). Nothing
+    /// a stage's result says sets it.
+    pub fn git_config_refused(&mut self) {
+        if matches!(self.state, RunState::Failed { .. }) {
+            self.git_config_refused_at = Some(self.attempts.len());
+        }
+    }
+
+    /// Whether the run is stopped because the app's own check found its
+    /// worktree's git config changed ([`Run::git_config_refused`]), at its
+    /// latest attempt.
+    pub fn stopped_for_git_config(&self) -> bool {
+        matches!(self.state, RunState::Failed { .. }) && self.git_config_refused_at == Some(self.attempts.len())
     }
 
     fn latest_done_lines(&self, stage: &str) -> Option<String> {
@@ -1352,6 +1390,10 @@ impl Run {
                 skill_review: None,
                 linear_posted: Vec::new(),
             marked_done_at: None,
+                // The worktree is the idea's: so is what its git config
+                // must stay.
+                git_config: self.git_config.clone(),
+                git_config_refused_at: None,
             })
             .collect::<Vec<_>>();
         self.paused = false;
@@ -3929,6 +3971,46 @@ mod tests {
     }
 
     #[test]
+    fn only_the_app_marks_a_run_stopped_for_its_git_config() {
+        let bp = Blueprint::builtin();
+        let (mut run, _) = Run::start("r1", "t1", "x", &bp, Default::default(), T);
+        // A stage that fails quoting any text is not that.
+        run.apply_result(&bp, StageResult::Fail { reason: "The worktree's git config changed. Check it, then Retry.".into() }, T);
+        assert!(matches!(run.state, RunState::Failed { .. }));
+        assert!(!run.stopped_for_git_config());
+        // The app's own check is.
+        run.git_config_refused();
+        assert!(run.stopped_for_git_config());
+        // Survives a save.
+        let back: Run = serde_json::from_str(&serde_json::to_string(&run).unwrap()).unwrap();
+        assert!(back.stopped_for_git_config());
+        // Its Retry starts a new attempt: a later stop is judged on its own.
+        assert_ne!(run.retry(&bp, None, T), Step::Park);
+        assert!(!run.stopped_for_git_config());
+        run.foreman_failed("no", T);
+        assert!(!run.stopped_for_git_config());
+        // A run saved before the marker was kept has none.
+        let mut old = serde_json::to_value(&run).unwrap();
+        old.as_object_mut().unwrap().remove("git_config_refused_at");
+        let old: Run = serde_json::from_value(old).unwrap();
+        assert_eq!(old.git_config_refused_at, None);
+    }
+
+    #[test]
+    fn items_keep_their_idea_s_git_config_record() {
+        let (bp, mut idea) = planned(2);
+        idea.git_config = Some("sha256:abc".into());
+        assert_eq!(idea.approve(&bp, T), Step::Split);
+        let items = idea.split(&bp, T, &ids).unwrap();
+        // The worktree is shared: an item compares with what the idea saw
+        // at its first launch, not with what it finds at its own.
+        assert!(items.iter().all(|i| i.git_config.as_deref() == Some("sha256:abc")));
+        let (bp, mut idea) = planned(2);
+        idea.approve(&bp, T);
+        assert!(idea.split(&bp, T, &ids).unwrap().iter().all(|i| i.git_config.is_none()));
+    }
+
+    #[test]
     fn items_start_with_no_approvals() {
         let marks = BTreeMap::from([("build".to_string(), true), ("plan".to_string(), false)]);
         let (bp, mut idea) = planned_with("r1", 2, marks);
@@ -5260,6 +5342,7 @@ mod tests {
         assert_eq!(HOLD_COULD_NOT_RUN, "The app could not run for verification");
         assert_eq!(HOLD_NOT_ATTACHED, "Proof could not be attached");
         assert_eq!(HOLD_CHANGED, "Changed after verification");
+        assert_eq!(HOLD_WORKFLOWS, "Changes CI workflows");
     }
 
     #[test]

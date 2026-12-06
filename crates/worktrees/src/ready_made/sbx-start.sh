@@ -207,6 +207,12 @@ if [ "$MODE" = cloud ]; then
 	done
 fi
 
+# git for reading the worktree, ignoring settings in it that would run a
+# program (fsmonitor, hooks, a pager) or take a lock.
+read_git() {
+	git --no-optional-locks -c core.fsmonitor=false -c core.hooksPath=/dev/null -c core.pager=cat "$@"
+}
+
 # Whether file $2 defines variable $1.
 defines() { grep -Eq "^[[:space:]]*(export[[:space:]]+)?$1[[:space:]]*=" "$2" 2>/dev/null; }
 # The value of $1 in the worktree's .env, its surrounding quotes removed.
@@ -242,7 +248,7 @@ synced_definer() {
 			return 0
 		fi
 	done
-	if [ -f "$WT/.env" ] && ! git -C "$WT" check-ignore -q .env 2>/dev/null && defines "$1" "$WT/.env"; then
+	if [ -f "$WT/.env" ] && ! read_git -C "$WT" check-ignore -q .env 2>/dev/null && defines "$1" "$WT/.env"; then
 		printf '.env'
 		return 0
 	fi
@@ -862,8 +868,8 @@ find_literal() { printf '%s' "$1" | sed 's/[][*?\\]/\\&/g'; }
 WT_FIND=$(find_literal "$WT")
 make_lists() {
 	local p q also prune listed=$CTL_DIR/listed ignored=$CTL_DIR/ignored
-	if ! git -C "$WT" ls-files -z -co --exclude-standard >"$listed" 2>"$CTL_DIR/sync.err" ||
-		! git -C "$WT" ls-files -z -o -i --exclude-standard --directory >"$ignored" 2>"$CTL_DIR/sync.err"; then
+	if ! read_git -C "$WT" ls-files -z -co --exclude-standard >"$listed" 2>"$CTL_DIR/sync.err" ||
+		! read_git -C "$WT" ls-files -z -o -i --exclude-standard --directory >"$ignored" 2>"$CTL_DIR/sync.err"; then
 		printf 'git could not list the files: %s\n' "$(first_line "$CTL_DIR/sync.err" "no message")" >"$CTL_DIR/sync.err"
 		return 1
 	fi

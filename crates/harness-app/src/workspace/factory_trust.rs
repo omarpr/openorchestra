@@ -219,7 +219,7 @@ fn write_ledger(ledger: &Path, granted: &[Granted]) -> Result<(), String> {
     let dir = ledger
         .parent()
         .ok_or_else(|| format!("{} has no folder", ledger.display()))?;
-    fs::create_dir_all(dir).map_err(error)?;
+    os_compat::private_fs::create_private_dirs(dir).map_err(error)?;
     let json = serde_json::to_vec_pretty(granted).map_err(|e| e.to_string())?;
     // `NamedTempFile` is created 0600 on Unix.
     let mut tmp = tempfile::NamedTempFile::new_in(dir).map_err(error)?;

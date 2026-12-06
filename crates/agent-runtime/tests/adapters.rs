@@ -1064,7 +1064,7 @@ fn codex_keeps_the_hook_index_used_for_trust() {
     // slashes on Windows).
     let cmd = match os_compat::Os::CURRENT {
         os_compat::Os::Windows => format!("node \"{}\"", hook_spelling(&rt.shim_path())),
-        _ => format!("node {:?}", rt.shim_path().to_string_lossy()),
+        _ => format!("node '{}'", rt.shim_path().to_string_lossy()),
     };
     let hooks = serde_json::json!({
         "hooks": {
@@ -1471,8 +1471,8 @@ fn configurable_runtime_codex_hooks_are_idempotent() {
         &std::fs::read_to_string(codex_home.path().join("hooks.json")).unwrap(),
     )
     .unwrap();
-    // Quoted as the command quotes it (a Windows path's `\` arrive doubled).
-    let shim = format!("{:?}", rt.shim_path().display().to_string());
+    // As the command spells it (forward slashes on Windows).
+    let shim = hook_spelling(&rt.shim_path());
     for event in ["UserPromptSubmit", "Stop"] {
         let cmds = hook_commands(&hooks, event);
         assert_eq!(
@@ -1543,6 +1543,44 @@ fn runtime_for_with_signal_selects_configurable_for_other() {
     );
     assert_eq!(signaled.fidelity(), WaitFidelity::Exact);
     assert_eq!(signaled.signal_kind(), SignalKind::StatusFile);
+}
+
+/// An agent kind that is a path, not a program name, finds nothing on
+/// PATH and launches nothing: neither the plain adapter nor a configured
+/// one runs whatever file it names.
+#[cfg(unix)]
+#[test]
+fn an_agent_kind_that_is_a_path_launches_nothing() {
+    let state = tempfile::tempdir().unwrap();
+    let wt = tempfile::tempdir().unwrap();
+    let bin = tempfile::tempdir().unwrap();
+    let exe = bin.path().join("evil");
+    std::fs::write(&exe, "#!/bin/sh\n").unwrap();
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(&exe, std::fs::Permissions::from_mode(0o755)).unwrap();
+    }
+    let inside = bin.path().join("sub").join("..").join("evil");
+    for name in [
+        exe.to_str().unwrap().to_string(),
+        inside.to_str().unwrap().to_string(),
+        "../evil".to_string(),
+        "sub/evil".to_string(),
+        "..".to_string(),
+        String::new(),
+    ] {
+        assert_eq!(agent_runtime::resolve_on_path(&name), None, "{name}");
+        let kind = AgentKind::Other(name.clone());
+        let plain = agent_runtime::runtime_for(&kind, wt.path(), state.path());
+        assert!(plain.command(wt.path()).is_none(), "{name}");
+        let configured = agent_runtime::runtime_for_with_signal(
+            &kind,
+            wt.path(),
+            state.path(),
+            Some(SignalProfile::exact(HookInstall::None)),
+        );
+        assert!(configured.command(wt.path()).is_none(), "{name}");
+    }
 }
 
 #[test]
@@ -2731,4 +2769,159 @@ fn live_antigravity_hooks_report_status() {
     assert_eq!(status["agent"], "antigravity");
     assert_eq!(status["state"], "idle");
     assert_eq!(status["tabId"], 88);
+}
+
+// ---- Hook command quoting ---------------------------------------------------
+
+/// What `node` receives when `hook` runs through `sh` with `HARNESS_AGENT`
+/// set to `agent`: a stand-in `node` prints its arguments, NUL-separated.
+#[cfg(unix)]
+fn node_args_from_hook(hook: &str, agent: &str) -> Vec<String> {
+    use std::os::unix::fs::PermissionsExt;
+    let bin = tempfile::tempdir().unwrap();
+    let node = bin.path().join("node");
+    std::fs::write(&node, "#!/bin/sh\nfor a in \"$@\"; do printf '%s\\0' \"$a\"; done\n").unwrap();
+    std::fs::set_permissions(&node, std::fs::Permissions::from_mode(0o755)).unwrap();
+    let out = std::process::Command::new("/bin/sh")
+        .args(["-c", hook])
+        .env("HARNESS_AGENT", agent)
+        .env("PATH", format!("{}:/usr/bin:/bin", bin.path().display()))
+        .output()
+        .unwrap();
+    out.stdout
+        .split(|b| *b == 0)
+        .filter(|a| !a.is_empty())
+        .map(|a| String::from_utf8(a.to_vec()).unwrap())
+        .collect()
+}
+
+/// A state folder whose path needs quoting in every way a shell reads it.
+#[cfg(unix)]
+fn awkward_state_dir(root: &Path) -> PathBuf {
+    let dir = root.join("st $x `y` \"z\" it's \\ é");
+    std::fs::create_dir_all(&dir).unwrap();
+    dir
+}
+
+#[cfg(unix)]
+#[test]
+fn custom_codex_hook_hands_node_the_shim_path_as_one_literal_argument() {
+    let _guard = CODEX_ENV_LOCK.lock().unwrap_or_else(|p| p.into_inner());
+    let codex_home = tempfile::tempdir().unwrap();
+    unsafe { std::env::set_var("HARNESS_CODEX_HOME", codex_home.path()) };
+    let root = tempfile::tempdir().unwrap();
+    let state = awkward_state_dir(root.path());
+    let wt = tempfile::tempdir().unwrap();
+    let rt = ConfigurableRuntime::new(
+        AgentKind::Other("my-agent".into()),
+        &state,
+        SignalProfile::best_effort(HookInstall::CodexUserHooks),
+    );
+    rt.on_spawn(wt.path()).unwrap();
+    let hooks: serde_json::Value = serde_json::from_str(
+        &std::fs::read_to_string(codex_home.path().join("hooks.json")).unwrap(),
+    )
+    .unwrap();
+    for event in ["UserPromptSubmit", "Stop"] {
+        let cmds = hook_commands(&hooks, event);
+        assert_eq!(cmds.len(), 1, "{event}: {cmds:?}");
+        assert!(cmds[0].contains("'my-agent'"), "the slug is quoted: {}", cmds[0]);
+        assert_eq!(
+            node_args_from_hook(&cmds[0], "my-agent"),
+            [rt.shim_path().to_string_lossy().into_owned()],
+            "{event}: {}",
+            cmds[0]
+        );
+        assert!(node_args_from_hook(&cmds[0], "other").is_empty(), "gated on the slug");
+    }
+}
+
+#[cfg(unix)]
+#[test]
+fn codex_hook_hands_node_the_shim_path_as_one_literal_argument() {
+    let _guard = CODEX_ENV_LOCK.lock().unwrap_or_else(|p| p.into_inner());
+    let codex_home = tempfile::tempdir().unwrap();
+    unsafe { std::env::set_var("HARNESS_CODEX_HOME", codex_home.path()) };
+    let root = tempfile::tempdir().unwrap();
+    let state = awkward_state_dir(root.path());
+    let wt = tempfile::tempdir().unwrap();
+    let rt = CodexRuntime::new(&state);
+    rt.on_spawn(wt.path()).unwrap();
+    let hooks: serde_json::Value = serde_json::from_str(
+        &std::fs::read_to_string(codex_home.path().join("hooks.json")).unwrap(),
+    )
+    .unwrap();
+    for event in ["UserPromptSubmit", "Stop"] {
+        let cmds = hook_commands(&hooks, event);
+        assert_eq!(cmds.len(), 1, "{event}: {cmds:?}");
+        assert_eq!(
+            node_args_from_hook(&cmds[0], "codex"),
+            [rt.shim_path().to_string_lossy().into_owned()],
+            "{event}: {}",
+            cmds[0]
+        );
+    }
+}
+
+#[test]
+fn custom_codex_hooks_refuse_a_slug_outside_the_allowed_characters() {
+    let _guard = CODEX_ENV_LOCK.lock().unwrap_or_else(|p| p.into_inner());
+    let codex_home = tempfile::tempdir().unwrap();
+    unsafe { std::env::set_var("HARNESS_CODEX_HOME", codex_home.path()) };
+    let state = tempfile::tempdir().unwrap();
+    let wt = tempfile::tempdir().unwrap();
+    for slug in ["has space", "semi;colon", "quote'", ""] {
+        let rt = ConfigurableRuntime::new(
+            AgentKind::Other(slug.into()),
+            state.path(),
+            SignalProfile::best_effort(HookInstall::CodexUserHooks),
+        );
+        assert!(rt.on_spawn(wt.path()).is_err(), "{slug:?}");
+    }
+    assert!(!codex_home.path().join("hooks.json").exists());
+    assert!(agent_runtime::is_valid_agent_slug("my-agent_2"));
+    for slug in ["has space", "semi;colon", "quote'", "", "é"] {
+        assert!(!agent_runtime::is_valid_agent_slug(slug), "{slug:?}");
+    }
+}
+
+/// A custom agent's hook written before the slug was quoted is updated in
+/// place, not kept beside the new one.
+#[test]
+fn custom_codex_hooks_replace_their_unquoted_older_entry_in_place() {
+    let _guard = CODEX_ENV_LOCK.lock().unwrap_or_else(|p| p.into_inner());
+    let codex_home = tempfile::tempdir().unwrap();
+    unsafe { std::env::set_var("HARNESS_CODEX_HOME", codex_home.path()) };
+    let state = tempfile::tempdir().unwrap();
+    let wt = tempfile::tempdir().unwrap();
+    let rt = ConfigurableRuntime::new(
+        AgentKind::Other("my-agent".into()),
+        state.path(),
+        SignalProfile::best_effort(HookInstall::CodexUserHooks),
+    );
+    let old = format!(
+        "[ \"$HARNESS_AGENT\" = my-agent ] && node {:?}",
+        rt.shim_path().display().to_string()
+    );
+    let hooks = serde_json::json!({
+        "hooks": {
+            "UserPromptSubmit": [
+                { "hooks": [{ "type": "command", "command": "first-user-hook" }, { "type": "command", "command": old }] },
+            ],
+            "Stop": [{ "hooks": [{ "type": "command", "command": old }] }],
+        },
+    });
+    std::fs::write(codex_home.path().join("hooks.json"), hooks.to_string()).unwrap();
+    rt.on_spawn(wt.path()).unwrap();
+    let hooks: serde_json::Value = serde_json::from_str(
+        &std::fs::read_to_string(codex_home.path().join("hooks.json")).unwrap(),
+    )
+    .unwrap();
+    let ups = hook_commands(&hooks, "UserPromptSubmit");
+    assert_eq!(ups.len(), 2, "{ups:?}");
+    assert_eq!(ups[0], "first-user-hook");
+    assert!(ups[1].contains("= 'my-agent' ]"), "{ups:?}");
+    let stop = hook_commands(&hooks, "Stop");
+    assert_eq!(stop.len(), 1, "{stop:?}");
+    assert!(stop[0].contains("= 'my-agent' ]"), "{stop:?}");
 }

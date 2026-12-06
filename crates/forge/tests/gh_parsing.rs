@@ -35,7 +35,8 @@ const GARBAGE: &str = include_str!("../fixtures/garbage.txt");
 
 /// Plays back recorded outputs keyed by the joined argument list.
 struct FakeRunner {
-    responses: Mutex<HashMap<String, io::Result<CommandOutput>>>,
+    /// Each command's answers, in the order they are given.
+    responses: Mutex<HashMap<String, Vec<io::Result<CommandOutput>>>>,
     /// When true, `gh --version` succeeds (gh "installed").
     gh_present: bool,
 }
@@ -49,7 +50,12 @@ impl FakeRunner {
     }
 
     fn record(self, args: &str, out: io::Result<CommandOutput>) -> Self {
-        self.responses.lock().unwrap().insert(args.to_string(), out);
+        self.responses
+            .lock()
+            .unwrap()
+            .entry(args.to_string())
+            .or_default()
+            .push(out);
         self
     }
 
@@ -83,11 +89,11 @@ impl CommandRunner for FakeRunner {
             };
         }
         let key = args.join(" ");
-        self.responses
-            .lock()
-            .unwrap()
-            .remove(&key)
-            .unwrap_or_else(|| panic!("unexpected command: gh {key}"))
+        let mut responses = self.responses.lock().unwrap();
+        match responses.get_mut(&key) {
+            Some(answers) if !answers.is_empty() => answers.remove(0),
+            _ => panic!("unexpected command: gh {key}"),
+        }
     }
 }
 
@@ -1295,26 +1301,48 @@ fn merge_methods_parse() {
     assert!(m.squash && m.merge && m.rebase);
 }
 
+/// The head commit a merge is pinned to.
+const HEAD: &str = "9f3c2a1b7d9f3c2a1b7d9f3c2a1b7d9f3c2a1b7d";
+const MOVED: &str = "0000000000000000000000000000000000000001";
+const HEAD_ARGS: &str = "pr view --json headRefOid -- https://github.com/o/r/pull/42";
+
+fn head_json(oid: &str) -> String {
+    format!("{{\"headRefOid\":\"{oid}\"}}")
+}
+
 #[test]
-fn merge_pr_passes_flag_after_double_dash() {
+fn merge_pr_is_pinned_to_the_head_shown() {
     let gh = GhCli::with_runner(FakeRunner::new(true).ok(
-        "pr merge --squash -- https://github.com/o/r/pull/42",
+        &format!("pr merge --squash --match-head-commit {HEAD} -- https://github.com/o/r/pull/42"),
         0,
         "",
         "hint: agent noise\n",
     ));
-    gh.merge_pr(repo(), WATCH_URL, MergeMethod::Squash).unwrap();
+    gh.merge_pr(repo(), WATCH_URL, MergeMethod::Squash, HEAD).unwrap();
+}
+
+#[test]
+fn merge_pr_refuses_without_a_head_to_pin_to() {
+    // No command runs at all (the fake answers none).
+    let gh = GhCli::with_runner(FakeRunner::new(true));
+    for head in ["", "-x", "HEAD", "9f3c 2a1b"] {
+        assert!(gh.merge_pr(repo(), WATCH_URL, MergeMethod::Squash, head).is_err(), "{head}");
+    }
 }
 
 #[test]
 fn merge_pr_error_carries_stderr() {
-    let gh = GhCli::with_runner(FakeRunner::new(true).ok(
-        "pr merge --rebase -- https://github.com/o/r/pull/42",
-        1,
-        "",
-        " X Pull request is not mergeable\n",
-    ));
-    let err = gh.merge_pr(repo(), WATCH_URL, MergeMethod::Rebase).unwrap_err();
+    let gh = GhCli::with_runner(
+        FakeRunner::new(true)
+            .ok(
+                &format!("pr merge --rebase --match-head-commit {HEAD} -- https://github.com/o/r/pull/42"),
+                1,
+                "",
+                " X Pull request is not mergeable\n",
+            )
+            .ok(HEAD_ARGS, 0, &head_json(HEAD), ""),
+    );
+    let err = gh.merge_pr(repo(), WATCH_URL, MergeMethod::Rebase, HEAD).unwrap_err();
     assert_eq!(
         err,
         ForgeError::CommandFailed {
@@ -1324,8 +1352,27 @@ fn merge_pr_error_carries_stderr() {
 }
 
 #[test]
+fn a_merge_refused_because_the_head_moved_says_so() {
+    let gh = GhCli::with_runner(
+        FakeRunner::new(true)
+            .ok(
+                &format!("pr merge --squash --match-head-commit {HEAD} -- https://github.com/o/r/pull/42"),
+                1,
+                "",
+                "GraphQL: Head branch was modified.\n",
+            )
+            .ok(HEAD_ARGS, 0, &head_json(MOVED), ""),
+    );
+    assert_eq!(
+        gh.merge_pr(repo(), WATCH_URL, MergeMethod::Squash, HEAD),
+        Err(ForgeError::HeadMoved)
+    );
+}
+
+#[test]
 fn merge_and_confirm_reads_the_pr_back() {
-    let merge = "pr merge --squash -- https://github.com/o/r/pull/42";
+    let merge = format!("pr merge --squash --match-head-commit {HEAD} -- https://github.com/o/r/pull/42");
+    let merge = merge.as_str();
     let merged = PR_WATCH.replace("\"OPEN\"", "\"MERGED\"");
     let gh = GhCli::with_runner(
         FakeRunner::new(true)
@@ -1333,7 +1380,7 @@ fn merge_and_confirm_reads_the_pr_back() {
             .ok(WATCH_ARGS, 0, &merged, ""),
     );
     assert_eq!(
-        gh.merge_and_confirm(repo(), WATCH_URL, MergeMethod::Squash),
+        gh.merge_and_confirm(repo(), WATCH_URL, MergeMethod::Squash, HEAD),
         Ok(MergeOutcome::Merged)
     );
     // A merge queue took it: gh exited 0, the PR is still open.
@@ -1343,7 +1390,7 @@ fn merge_and_confirm_reads_the_pr_back() {
             .ok(WATCH_ARGS, 0, PR_WATCH, ""),
     );
     assert_eq!(
-        gh.merge_and_confirm(repo(), WATCH_URL, MergeMethod::Squash),
+        gh.merge_and_confirm(repo(), WATCH_URL, MergeMethod::Squash, HEAD),
         Ok(MergeOutcome::Queued)
     );
     // The read-back failed: nothing is assumed.
@@ -1353,14 +1400,93 @@ fn merge_and_confirm_reads_the_pr_back() {
             .ok(WATCH_ARGS, 1, "", "HTTP 502"),
     );
     assert_eq!(
-        gh.merge_and_confirm(repo(), WATCH_URL, MergeMethod::Squash),
+        gh.merge_and_confirm(repo(), WATCH_URL, MergeMethod::Squash, HEAD),
         Ok(MergeOutcome::Unconfirmed)
     );
     // The merge itself failed: gh's words, and no read-back.
-    let gh = GhCli::with_runner(FakeRunner::new(true).ok(merge, 1, "", "not mergeable\n"));
+    let gh = GhCli::with_runner(
+        FakeRunner::new(true)
+            .ok(merge, 1, "", "not mergeable\n")
+            .ok(HEAD_ARGS, 0, &head_json(HEAD), ""),
+    );
     assert!(gh
-        .merge_and_confirm(repo(), WATCH_URL, MergeMethod::Squash)
+        .merge_and_confirm(repo(), WATCH_URL, MergeMethod::Squash, HEAD)
         .is_err());
+}
+
+#[test]
+fn pr_head_reads_the_head_commit() {
+    let gh = GhCli::with_runner(FakeRunner::new(true).ok(HEAD_ARGS, 0, &head_json(HEAD), ""));
+    assert_eq!(gh.pr_head(repo(), WATCH_URL), Ok(Some(HEAD.to_string())));
+    let gh = GhCli::with_runner(FakeRunner::new(true).ok(
+        HEAD_ARGS,
+        1,
+        "",
+        "GraphQL: Could not resolve to a PullRequest with the number of 42.",
+    ));
+    assert_eq!(gh.pr_head(repo(), WATCH_URL), Ok(None));
+}
+
+const FILES_ARGS: &str =
+    "api --hostname github.com --paginate repos/o/r/pulls/42/files?per_page=100";
+
+#[test]
+fn pr_changed_files_lists_every_path_and_where_a_rename_came_from() {
+    // Two pages, back to back, as `--paginate` writes them.
+    let pages = r#"[{"filename":"src/a.rs","status":"modified"},{"filename":"ci.yml","previous_filename":".github/workflows/ci.yml","status":"renamed"}][{"filename":".github/workflows/new.yml","status":"added"}]"#;
+    let gh = GhCli::with_runner(FakeRunner::new(true).ok(FILES_ARGS, 0, pages, ""));
+    assert_eq!(
+        gh.pr_changed_files(repo(), WATCH_URL).unwrap(),
+        ["src/a.rs", "ci.yml", ".github/workflows/ci.yml", ".github/workflows/new.yml"]
+    );
+    // A failed read is an error, never an empty list.
+    let gh = GhCli::with_runner(FakeRunner::new(true).ok(FILES_ARGS, 1, "", "HTTP 502"));
+    assert!(gh.pr_changed_files(repo(), WATCH_URL).is_err());
+    // A list GitHub cut short (it lists at most 3000 files) can't be trusted.
+    let many: Vec<String> = (0..3000).map(|i| format!(r#"{{"filename":"f{i}"}}"#)).collect();
+    let gh = GhCli::with_runner(FakeRunner::new(true).ok(FILES_ARGS, 0, &format!("[{}]", many.join(",")), ""));
+    assert!(gh.pr_changed_files(repo(), WATCH_URL).is_err());
+    // Not a PR link: nothing runs.
+    let gh = GhCli::with_runner(FakeRunner::new(true));
+    assert!(gh.pr_changed_files(repo(), "o/r#42").is_err());
+}
+
+#[test]
+fn pr_changed_files_asks_an_enterprise_host() {
+    let gh = GhCli::with_runner(FakeRunner::new(true).ok(
+        "api --hostname git.example.com --paginate repos/o/r/pulls/3/files?per_page=100",
+        0,
+        r#"[{"filename":"x"}]"#,
+        "",
+    ));
+    assert_eq!(gh.pr_changed_files(repo(), "https://git.example.com/o/r/pull/3").unwrap(), ["x"]);
+}
+
+#[test]
+fn base_workflows_are_read_from_the_base_branch_on_github() {
+    let args = |base: &str| {
+        format!("api --hostname github.com repos/o/r/contents/.github/workflows?ref={base}")
+    };
+    let listing = r#"[{"name":"README.md","type":"file"},{"name":"ci.yml","type":"file"}]"#;
+    let gh = GhCli::with_runner(FakeRunner::new(true).ok(&args("main"), 0, listing, ""));
+    assert_eq!(gh.base_has_workflows(repo(), WATCH_URL, "main"), Ok(true));
+    let docs = r#"[{"name":"README.md","type":"file"},{"name":"old.yaml","type":"dir"}]"#;
+    let gh = GhCli::with_runner(FakeRunner::new(true).ok(&args("main"), 0, docs, ""));
+    assert_eq!(gh.base_has_workflows(repo(), WATCH_URL, "main"), Ok(false));
+    // No such folder on the base.
+    let gh = GhCli::with_runner(FakeRunner::new(true).ok(
+        &args("main"),
+        1,
+        r#"{"message":"Not Found","status":"404"}"#,
+        "gh: Not Found (HTTP 404)",
+    ));
+    assert_eq!(gh.base_has_workflows(repo(), WATCH_URL, "main"), Ok(false));
+    // Any other failure is an error, never "no workflows".
+    let gh = GhCli::with_runner(FakeRunner::new(true).ok(&args("main"), 1, "", "HTTP 502"));
+    assert!(gh.base_has_workflows(repo(), WATCH_URL, "main").is_err());
+    // A branch name is encoded into the query.
+    let gh = GhCli::with_runner(FakeRunner::new(true).ok(&args("rel%2F1.0%26x%3Dy%23z"), 0, listing, ""));
+    assert_eq!(gh.base_has_workflows(repo(), WATCH_URL, "rel/1.0&x=y#z"), Ok(true));
 }
 
 #[test]

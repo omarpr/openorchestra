@@ -230,14 +230,9 @@ impl Registry {
 
     /// Atomically persist the registry (write temp + rename).
     pub fn save(&self) -> io::Result<()> {
-        if let Some(parent) = self.path.parent() {
-            fs::create_dir_all(parent)?;
-        }
         let json = serde_json::to_string_pretty(self)
             .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))?;
-        let tmp = self.path.with_extension("json.tmp");
-        fs::write(&tmp, json.as_bytes())?;
-        fs::rename(&tmp, &self.path)
+        os_compat::private_fs::write_private(&self.path, json.as_bytes())
     }
 
     pub fn path(&self) -> &Path {
