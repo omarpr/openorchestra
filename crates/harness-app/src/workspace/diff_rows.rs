@@ -176,7 +176,11 @@ pub fn readable_diff_lines(unified: &str) -> Vec<DiffRow> {
                 hunk.first_new_line().saturating_sub(first_hidden)
             };
             old_no = hunk.old_start;
-            new_no = hunk.new_start;
+            // The next new-file line after this hunk's start: `new_start`
+            // itself, or one past it for a hunk with no new lines (`+N,0`
+            // names the line before the deletion), so the following gap
+            // starts after line N rather than on it.
+            new_no = hunk.first_new_line();
             // A break marks hidden lines, and carries git's section heading
             // when there is one. Later hunks always get one, because the line
             // numbers jump even when nothing between them is hidden.
@@ -1683,6 +1687,27 @@ index 1111111..2222222 100644
 +twenty-one
  twenty-two
 ";
+
+    #[test]
+    fn a_gap_after_a_pure_deletion_starts_after_the_line_it_names() {
+        // `-U0`: line 3 deleted (new side `+2,0`, after new line 2), then
+        // line 10 changed (new line 9). Hidden: 1..=2, then 3..=8.
+        let diff = "\
+diff --git a/a.txt b/a.txt
+index 1111111..2222222 100644
+--- a/a.txt
++++ b/a.txt
+@@ -3 +2,0 @@
+-three
+@@ -10 +9 @@
+-ten
++ten!
+";
+        assert_eq!(
+            gaps(diff),
+            vec![(1, 2, String::new()), (3, 6, String::new())],
+        );
+    }
 
     #[test]
     fn the_lines_before_the_first_hunk_and_between_hunks_are_counted() {

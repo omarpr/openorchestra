@@ -65,7 +65,11 @@ pub(crate) struct Group {
 /// Case-insensitive, then exact, so `README.md` and `readme.md` still have a
 /// fixed order.
 fn path_order(a: &str, b: &str) -> std::cmp::Ordering {
-    a.to_lowercase().cmp(&b.to_lowercase()).then_with(|| a.cmp(b))
+    // Lowercased char by char, so sorting a large list allocates nothing.
+    a.chars()
+        .flat_map(char::to_lowercase)
+        .cmp(b.chars().flat_map(char::to_lowercase))
+        .then_with(|| a.cmp(b))
 }
 
 /// The list's rows in order: per repo, root files first, then directory

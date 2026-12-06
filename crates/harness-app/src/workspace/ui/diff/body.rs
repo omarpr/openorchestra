@@ -43,7 +43,10 @@ impl HarnessWorkspace {
         let key = file.to_string();
         // Gaps to reveal as soon as the rows exist: the ones the user opened,
         // and any holding a commented line, so a note is never hidden behind
-        // a marker after a restart or a refresh.
+        // a marker after a restart or a refresh. A comment stores only a
+        // line number, not its side, so one on a removed line (an old-file
+        // number) can open an unrelated gap too: harmless, it only shows
+        // more context than asked for.
         let gap_key = self.gap_key(file);
         let expanded = self.expanded_gaps.get(&gap_key).cloned().unwrap_or_default();
         let commented = self
