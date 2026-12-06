@@ -613,7 +613,7 @@ thread_local! {
 /// each settled within a web-process round trip).
 const FORWARDED_CAP: usize = 8;
 
-/// Installs the key monitor (see the module docs) once per process.
+/// Installs the key monitor (see the docs in `webview.rs`) once per process.
 fn install_key_monitor() {
     if KEY_MONITOR.replace(true) {
         return;

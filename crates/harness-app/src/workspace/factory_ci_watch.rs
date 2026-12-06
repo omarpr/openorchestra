@@ -10,11 +10,11 @@ use super::factory_ci::{
     no_ci_stacked_outputs, pr_stacked, stacked_decision,
 };
 use super::factory::{
-    CiWatch, WatchStart, ci_poll_decision, ci_poll_failures, ci_poll_read, expect_link, linked,
-    open_pr_url, push_for_watch, run_branch, watch_start, watching_ci,
+    CiWatch, WatchStart, ci_poll_decision, ci_poll_failures, ci_poll_read, expect_link, linked, open_pr_url,
+    push_for_watch, watch_start, watching_ci,
 };
+use super::factory_restack::{DeadlineRunner, run_branch};
 use super::factory_link::Linked;
-use super::factory_restack::DeadlineRunner;
 use futures::future::Either;
 use std::time::Instant;
 

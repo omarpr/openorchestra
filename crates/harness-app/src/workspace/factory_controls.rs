@@ -7,8 +7,10 @@ use super::*;
 use ::factory::{RunState, Step};
 use super::factory_board::{AgentWatch, RowMarkDone};
 use super::factory::{
-    DiskMarkDone, ITEM_MARK_DONE_NOTE, agent_watch, attempt_paths, chain_allows_mark_done, mark_done_on_disk, mark_done_run, nudge_line, nudge_ready, pause_ready, resume_line, run_stage, stop_run, stopped_chain_done, workflow_named,
+    DiskMarkDone, ITEM_MARK_DONE_NOTE, agent_watch, attempt_paths, chain_allows_mark_done, mark_done_on_disk,
+    mark_done_run, nudge_line, nudge_ready, pause_ready, resume_line, run_stage, stop_run, stopped_chain_done,
 };
+use super::factory_workflows::workflow_named;
 
 /// The user's controls on a running stage: Stop, Pause, Resume and Nudge,
 /// called from the Factory view's run header.
@@ -232,7 +234,7 @@ impl HarnessWorkspace {
         cx.notify();
     }
 
-    /// Stop split idea `idea` ([`Run::stop_idea`]): its current item's tab
+    /// Stop split idea `idea` ([`Run::stop_idea`](::factory::Run::stop_idea)): its current item's tab
     /// closes, that item and every queued or held one are marked "stopped
     /// by you" (kept on disk), and the idea is Failed. Retry on any run of
     /// the chain resumes it at the stopped item.

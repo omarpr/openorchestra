@@ -41,8 +41,8 @@
 //!   a real user gesture on that page ([`user_clicked`]). WebKit reports a
 //!   script's `a.click()` as `LinkActivated` too, and the public
 //!   `WKNavigationAction` API carries no gesture flag, so the key monitor
-//!   below stamps each page's last gesture: a left mouse-down or mouse-up on
-//!   it, or Return/Space while it has the keyboard (keyboard activation of a
+//!   (in `webview_mac.rs`) stamps each page's last gesture: a left
+//!   mouse-down or mouse-up on it, or Return/Space while it has the keyboard (keyboard activation of a
 //!   focused link or button). Known limits: a script click that runs within
 //!   the window of a real gesture on the same page still counts, and so
 //!   does any `LinkActivated` navigation right after typing Space or Return

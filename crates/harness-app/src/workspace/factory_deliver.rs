@@ -8,8 +8,14 @@ use ::factory::{Blueprint, ForemanJob, Run, RunState, Step};
 use forge::Forge;
 use std::collections::BTreeMap;
 use super::factory::{
-    chain_building, chain_size, closes_for, DeadlineRunner, Deadlines, deliver_goes_on, deliver_plan, deliver_reads, delivered_outputs, DeliverPlan, expect_link, FACTORY_FOOTER_MARK, foreman_fail, forge_error_text, handoff_note, handoff_request_with, held_retry_blocked, hold_at_handoff, idea_name, item_pr_base, ItemPart, last_green_commit, linked, live_pr, live_pr_info, mark_held_ready, mark_pr_ready, MARKED_READY_NOTE, MAX_CAPTION, no_pr_note, one_line, open_pr_url, Opened, plan_path, pr_link, pr_outputs, PROOF_EXTENSIONS, ReadyJob, reverify_or_hold, run_pr_url, stack_pr, VIDEO_EXTENSIONS, with_closes,
+    chain_building, chain_size, closes_for, Deadlines, deliver_plan, deliver_reads, delivered_outputs, DeliverPlan,
+    expect_link, FACTORY_FOOTER_MARK, foreman_fail, handoff_note, handoff_request_with, held_retry_blocked,
+    hold_at_handoff, idea_name, item_pr_base, ItemPart, last_green_commit, linked, live_pr, live_pr_info,
+    mark_held_ready, mark_pr_ready, MARKED_READY_NOTE, MAX_CAPTION, no_pr_note, one_line, open_pr_url, Opened,
+    plan_path, pr_link, pr_outputs, PROOF_EXTENSIONS, ReadyJob, reverify_or_hold, run_pr_url, stack_pr,
+    VIDEO_EXTENSIONS, with_closes,
 };
+use super::factory_restack::{DeadlineRunner, deliver_goes_on, forge_error_text};
 
 const MAX_RISK_REPORT: usize = 8000;
 

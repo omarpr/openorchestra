@@ -203,7 +203,6 @@ pub(super) fn pipeline_label(bp: &Blueprint, run: &Run) -> String {
     }
 }
 
-/// Make `editor`'s text `text` without a window (its buffer's text is
 impl HarnessWorkspace {
     pub(super) fn render_factory_empty(&self, hx: &HarnessTheme, cx: &mut Context<Self>) -> impl IntoElement {
         let blocked = start_run_blocked(!self.data.repos.is_empty());

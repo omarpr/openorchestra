@@ -1959,7 +1959,7 @@ pub(crate) struct LimitView {
     pub gone: bool,
     /// A limit menu's option typed without Enter, and how long ago.
     pub picked: Option<(u32, Duration)>,
-    /// What its screen shows ([`reset_screen`]), read after the last keys
+    /// What its screen shows ([`reset_screen`](super::factory_screen::reset_screen)), read after the last keys
     /// sent; `None` while there is no such read.
     pub screen: Option<ResetScreen>,
     /// Its agent's signal.
@@ -1971,7 +1971,7 @@ pub(crate) struct LimitView {
     /// ([`ScreenWatch::moved`]).
     pub moved: bool,
     /// A slot under the cap is free for it to continue in, in its turn
-    /// ([`limit_continues`]).
+    /// ([`limit_continues`](super::factory_queue::limit_continues)).
     pub slot_free: bool,
 }
 

@@ -445,7 +445,7 @@ pub(crate) struct RunPane {
     /// The chosen run's workflow.
     pub(super) drawn: Option<DrawnWorkflow>,
     /// The chosen run's graph layout, laid out again only when its run,
-    /// workflow, attempts or reruns change (see [`graph_layout`]).
+    /// workflow, attempts or reruns change (see [`graph_layout`](crate::workspace::factory_load::graph_layout)).
     pub(super) graph_layout: std::cell::RefCell<Memo<GraphKey, ::factory::Layout>>,
     /// What to review before approving the chosen run, while it waits.
     pub(super) review: Option<ReviewView>,
@@ -779,6 +779,7 @@ pub(super) fn request_preview(request: &str) -> (String, bool) {
     (shown, longer)
 }
 
+/// Make `editor`'s text `text` without a window (its buffer's text is
 /// replaced).
 pub(super) fn set_editor_text(editor: &Entity<Editor>, text: &str, cx: &mut App) {
     if let Some(buffer) = editor.read(cx).buffer().read(cx).as_singleton() {

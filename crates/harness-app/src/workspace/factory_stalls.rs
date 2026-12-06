@@ -7,7 +7,9 @@ use super::*;
 
 use ::factory::{RunState, Step};
 use super::factory::{
-    CAPTURE_EVERY, LimitDecision, LimitOutcome, LimitSend, LimitView, LimitWait, agent_on_path, attempt_paths, delivered, holding_runs, limit_back, limit_continued, limit_decision, limit_due, limit_due_for, limit_fresh, limit_or_park, limit_outcome, limit_switch_agents, limit_switch_note, now_rfc3339, run_stage,
+    CAPTURE_EVERY, LimitDecision, LimitOutcome, LimitSend, LimitView, LimitWait, agent_on_path, attempt_paths,
+    delivered, holding_runs, limit_back, limit_continued, limit_decision, limit_due, limit_due_for, limit_fresh,
+    limit_or_park, limit_outcome, limit_switch_agents, limit_switch_note, now_rfc3339, run_stage,
 };
 use super::factory_screen::{
     LIMIT_NO_RESET_WAIT, ScreenRead, StopCause, limit_note, login_note, permission_note, prompt_line,
@@ -93,8 +95,8 @@ impl HarnessWorkspace {
 
     /// Run `run_id`'s agent stopped for `cause`, read from `screen`: a limit
     /// that resets far off, or shows no reset, moves the stage to another
-    /// agent ([`Run::limit_switch`]); else it is waited out
-    /// ([`Run::limited`]); anything else parks the run with its note, which
+    /// agent ([`Run::limit_switch`](::factory::Run::limit_switch)); else it is waited out
+    /// ([`Run::limited`](::factory::Run::limited)); anything else parks the run with its note, which
     /// the notification says too.
     pub(super) fn factory_screen_stop(
         &mut self,
@@ -481,7 +483,7 @@ impl HarnessWorkspace {
 
     /// The agent running run `run_id`'s stage moves to now that its `agent`
     /// hit a usage limit that resets at `until` (RFC 3339; `None` when none
-    /// was shown): one of [`limit_switch_agents`] as [`Run::limit_switch`]
+    /// was shown): one of [`limit_switch_agents`] as [`Run::limit_switch`](::factory::Run::limit_switch)
     /// picks it, or `None` to wait the limit out.
     fn factory_limit_switch_to(&self, run_id: &str, agent: &AgentKind, until: Option<&str>) -> Option<AgentKind> {
         let live = self.factory.runs.get(run_id)?;
@@ -501,7 +503,7 @@ impl HarnessWorkspace {
     }
 
     /// Run `run_id`'s stage agent `from` hit a far-off usage limit: the
-    /// stage starts over in a fresh attempt on `to` ([`Run::switch_agent`]),
+    /// stage starts over in a fresh attempt on `to` ([`Run::switch_agent`](::factory::Run::switch_agent)),
     /// its old tab closes, and a note says so.
     fn factory_limit_switch(
         &mut self,
