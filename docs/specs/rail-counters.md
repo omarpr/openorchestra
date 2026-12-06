@@ -63,8 +63,11 @@ Every counter is drawn in `crates/harness-app/src/workspace/ui/rail.rs`:
 - **Nothing selected** (`Selection::Main("")`): no badge.
 - While a center page (the Factory view or the Workflows page) covers the
   center, the tools rail is not drawn, as today. Sampling pauses then unless
-  a blank browser tab is on screen. When the page closes, the first tick
-  takes a sample and the badge returns within one interval.
+  a blank browser tab is on screen. When the page closes, the next poll
+  tick (within one 3 s interval) starts a scan, and the badge returns when
+  that scan lands: at most one interval plus the 6 s scan deadline, about
+  9 s. If the last sample is still under 10 s old when the page closes,
+  the badge shows at once from it.
 
 ### Projects (left rail)
 
@@ -226,7 +229,9 @@ All paths are under `crates/harness-app/src/`.
       badge and the tooltip is `Ports`.
 - [ ] Ports: while the Factory view or Workflows page is open and no blank
       browser tab shows, no Ports scan runs (`ports_needed()` is false).
-      After closing it, the badge is back within one interval.
+      After closing it, a scan starts within one interval (3 s) and the
+      badge is back when it lands, within about 9 s (one interval plus
+      the 6 s scan deadline).
 - [ ] Ports: `ports_task_count` does not call `ports_view()` or
       `sort_rows`.
 - [ ] Ports tab and blank browser tab behave as before (immediate sample on
