@@ -5,8 +5,9 @@ Spec: [`docs/specs/polish-diff-viewer.md`](../specs/polish-diff-viewer.md)
 `.harness/` collapsed into one section at the bottom and a gap marker that
 reveals the whole gap).
 
-The spec ships the work as two pull requests. PR 1 touches eight files across
-two crates, which is too much to review in one sitting, so this plan cuts it
+The spec ships the work as two pull requests. PR 1 touches about 15 files across
+three crates (`worktrees`, `training` and `harness-app`), which is too much
+to review in one sitting, so this plan cuts it
 into four items (1 to 4). Spec PR 2 is unchanged and becomes item 5. Each
 item builds on the ones before it and leaves the app working if no later
 item is ever built.
@@ -63,7 +64,8 @@ marked `bin` instead of `+0 −0`. The body opens on the first visible file, and
   collapsed heading shows its file count and `+adds −dels`. A collapsed
   heading that holds the focused file takes the open-row tint. A file row
   shows the checkbox, then the name (indented), then the status letter, then
-  the counts (or `bin` in `tx2`), with the full path as tooltip. The
+  the counts (or `bin` in `tx2`), with the full path as tooltip. The row
+  keeps its Markdown toggle as today (item 2 moves it in two-pane). The
   open-in-editor icon shows only on hover or for the open row (gpui `group`
   and `group_hover`). The accordion layout gets the same grouping, order,
   collapse and `bin` marker.
@@ -91,7 +93,7 @@ marked `bin` instead of `+0 −0`. The body opens on the first visible file, and
 - PNG rows show `bin`. Long directory paths middle-ellipsize with the full
   path in a tooltip, and file rows show their full path on hover.
 - The narrow accordion layout shows the same grouping, `bin` marker and
-  collapse.
+  collapse. The Markdown toggle still works on the open row.
 - Unit tests: `file_list_entries` (root files first, sorted groups,
   `.harness/` last and collapsed by default, relative directories inside it,
   multi-repo, collapsed groups hide files); `merge_diff` and
@@ -136,8 +138,8 @@ body that does not scroll away, and the body stops repeating the file name.
   in the rendered items only and keep it in the parsed rows, because
   `target_line_for_row` stops at `FileHeader`. The `renamed from` /
   `renamed to` rows stay.
-- The accordion list row keeps its Markdown toggle, since that layout has no
-  header bar.
+- The two-pane list row's Markdown toggle moves to the header bar. The
+  accordion list row keeps it, since that layout has no header bar.
 
 **Done when.**
 
