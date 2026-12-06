@@ -21,6 +21,8 @@ Unreleased is empty.
 
 ### Changed
 
+- Script approval shows the text that will run and the lines that changed since the last approval. Scripts without a preview need an extra confirmation.
+
 - Setup and teardown scripts now run from a copy of the text you approved, so `$0` names that copy rather than your script file. A project's scripts can find its files through `HARNESS_REPO_ROOT` or `HARNESS_WORKTREE`. A task's own scripts still start in the task folder and get `HARNESS_MEMBER_<PROJECT>` for each project in the task.
 - The website, README and contributing guide now say when your code can leave your Mac: only through a project script you approved. Task environments, which are on the way, will add ready-made scripts that follow the same rule.
 - A factory plan that would split an idea into several pull requests now says so on its card, with the plan's reason, and offers **Build as one PR** beside **Split into N PRs**. The sidebar row and the task bar show Review for a plan instead of approving it from there. A plan of one item is built as one pull request, never split. Split ideas read "split into N PRs, one at a time" and their waiting items read "waits for K".

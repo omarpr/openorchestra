@@ -202,6 +202,7 @@ pub enum HooksError {
         /// The repo's root, or the task's folder for task scripts.
         repo_root: PathBuf,
         scripts: Vec<PathBuf>,
+        review: Box<ScriptReview>,
         key: String,
         print: String,
     },
@@ -602,7 +603,8 @@ impl HooksConfig {
             (HookTrust::key(repo_root), committed_hooks_path(repo_root))
         };
         let (print, bytes) = fingerprint_read(&file, &cfg);
-        if HookTrust::load(data_dir).repos.get(&key) == Some(&print) {
+        let trust = HookTrust::load(data_dir);
+        if trust.repos.get(&key) == Some(&print) {
             return Ok((cfg, bytes));
         }
         let mut scripts: Vec<PathBuf> = cfg.all_scripts().cloned().collect();
@@ -610,6 +612,7 @@ impl HooksConfig {
         Err(HooksError::Untrusted {
             repo_root: repo_root.to_path_buf(),
             scripts,
+            review: Box::new(trust.review(&key, &bytes)),
             key,
             print,
         })
@@ -934,12 +937,14 @@ impl TaskHooks {
                 .iter()
                 .map(|(s, b)| (s.to_string_lossy().into_owned(), b.clone())),
         );
-        if HookTrust::load(data_dir).repos.get(&key) == Some(&print) {
+        let trust = HookTrust::load(data_dir);
+        if trust.repos.get(&key) == Some(&print) {
             return Ok((hooks, bytes));
         }
         Err(HooksError::Untrusted {
             repo_root: dir,
             scripts,
+            review: Box::new(trust.review(&key, &bytes)),
             key,
             print,
         })
@@ -1516,6 +1521,42 @@ mod tests {
 pub struct HookTrust {
     #[serde(default)]
     repos: std::collections::BTreeMap<String, String>,
+    #[serde(default, skip_serializing_if = "HashMap::is_empty")]
+    texts: HashMap<String, HashMap<PathBuf, String>>,
+}
+
+/// Maximum total script text kept for one approval.
+const MAX_REVIEW_BYTES: usize = 128 * 1024;
+
+#[derive(Debug, Default, Clone)]
+pub struct ScriptReview {
+    pub scripts: Vec<ReviewedScript>,
+    pub previous_approval: bool,
+}
+
+#[derive(Debug, Clone)]
+pub struct ReviewedScript {
+    pub path: PathBuf,
+    pub text: Option<String>,
+    pub diff: Option<String>,
+}
+
+fn changed_lines(old: &str, new: &str) -> String {
+    let old: Vec<_> = old.split_inclusive('\n').collect();
+    let new: Vec<_> = new.split_inclusive('\n').collect();
+    let prefix = old.iter().zip(&new).take_while(|(a,b)| a == b).count();
+    let old = &old[prefix..];
+    let new = &new[prefix..];
+    let suffix = old.iter().rev().zip(new.iter().rev()).take_while(|(a,b)| a == b).count();
+    let mut changes = String::new();
+    for (marker, lines) in [("- ", &old[..old.len()-suffix]), ("+ ", &new[..new.len()-suffix])] {
+        for line in lines {
+            changes.push_str(marker);
+            changes.push_str(line);
+            if !line.ends_with('\n') { changes.push_str("\n\\ No newline at end of file\n"); }
+        }
+    }
+    changes
 }
 
 impl HookTrust {
@@ -1535,7 +1576,40 @@ impl HookTrust {
     /// print, so it is asked about again.
     pub fn approve(data_dir: &Path, key: &str, print: &str) -> Result<(), HooksError> {
         let mut trust = Self::load(data_dir);
+        trust.texts.remove(key);
         trust.repos.insert(key.to_string(), print.to_string());
+        trust.save(data_dir)
+    }
+
+    fn review(&self, key: &str, bytes: &ScriptBytes) -> ScriptReview {
+        let mut left = MAX_REVIEW_BYTES;
+        let mut seen = std::collections::HashSet::new();
+        let mut scripts = Vec::new();
+        for (path, bytes) in &bytes.0 {
+            if !seen.insert(path) { continue; }
+            let text = bytes.as_deref().filter(|b| b.len() <= left)
+                .and_then(|b| std::str::from_utf8(b).ok())
+                .filter(|s| !s.chars().any(|c| c.is_control() && !matches!(c, '\n' | '\r' | '\t')));
+            let old = self.texts.get(key).and_then(|texts| texts.get(path));
+            let diff = old.zip(text).map(|(old, new)| changed_lines(old, new));
+            left -= text.map_or(0, str::len);
+            scripts.push(ReviewedScript { path: path.clone(), text: text.map(str::to_owned), diff });
+        }
+        ScriptReview { scripts, previous_approval: self.repos.contains_key(key) }
+    }
+
+    pub fn approve_review(data_dir: &Path, key: &str, print: &str, review: &ScriptReview) -> Result<(), HooksError> {
+        let mut trust = Self::load(data_dir);
+        let mut texts = HashMap::new();
+        let mut left = MAX_REVIEW_BYTES;
+        for script in &review.scripts {
+            if let Some(text) = &script.text {
+                left = left.checked_sub(text.len()).ok_or_else(|| HooksError::Parse("script preview too large".into()))?;
+                texts.insert(script.path.clone(), text.clone());
+            }
+        }
+        trust.texts.insert(key.into(), texts);
+        trust.repos.insert(key.into(), print.into());
         trust.save(data_dir)
     }
 
@@ -1737,7 +1811,7 @@ mod trust_tests {
         fs::create_dir_all(&dir).unwrap();
         fs::write(dir.join("setup.sh"), "echo setup\n").unwrap();
         fs::write(dir.join("teardown.sh"), "echo teardown\n").unwrap();
-        let Err(HooksError::Untrusted { repo_root, scripts, key, print }) = TaskHooks::load_trusted(data, "t")
+        let Err(HooksError::Untrusted { repo_root, scripts, key, print, .. }) = TaskHooks::load_trusted(data, "t")
         else {
             panic!("task scripts ran unapproved");
         };
@@ -2116,5 +2190,26 @@ mod approved_copy_tests {
         assert!(out.status.success());
         assert_eq!(fs::read_to_string(&done).unwrap().trim(), "0");
         assert_eq!(mode(&done), 0o600);
+    }
+}
+
+#[cfg(test)]
+mod script_review_tests {
+    use super::*;
+
+    #[test]
+    fn approval_uses_the_text_shown_and_retains_it_for_the_next_diff() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = PathBuf::from("setup.sh");
+        let review = |text: &[u8]| {
+            HookTrust::load(dir.path()).review("repo", &ScriptBytes(vec![(path.clone(), Some(text.to_vec()))]))
+        };
+        let first = review(b"one\ntwo\n");
+        assert_eq!(first.scripts[0].text.as_deref(), Some("one\ntwo\n"));
+        HookTrust::approve_review(dir.path(), "repo", "first", &first).unwrap();
+        let next = review(b"one\nthree\n");
+        assert_eq!(next.scripts[0].diff.as_deref(), Some("- two\n+ three\n"));
+        assert!(review(b"a\0b").scripts[0].text.is_none());
+        assert!(review(&vec![b'a'; MAX_REVIEW_BYTES + 1]).scripts[0].text.is_none());
     }
 }

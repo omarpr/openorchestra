@@ -765,14 +765,15 @@ impl HarnessWorkspace {
     /// changed since are asked about again.
     pub(crate) fn trust_hooks_and_run(
         &mut self,
-        approvals: Vec<(String, String)>,
+        approvals: Vec<super::HookApproval>,
         then: AfterTrust,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
         self.hook_trust = None;
-        for (key, print) in &approvals {
-            if let Err(e) = HookTrust::approve(&self.data_dir, key, print) {
+        for approval in &approvals {
+            let key = &approval.key;
+            if let Err(e) = HookTrust::approve_review(&self.data_dir, key, &approval.print, &approval.review) {
                 self.set_error_note(format!("could not trust hooks ({key}): {e}"));
                 environments::next_prompt(&mut self.hook_trust, &mut self.hook_trust_waiting);
                 cx.notify();

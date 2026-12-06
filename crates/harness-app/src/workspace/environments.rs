@@ -1143,14 +1143,16 @@ impl HarnessWorkspace {
             Ok(loaded) => loaded,
             Err(HooksError::Untrusted {
                 repo_root,
-                scripts,
+                review,
                 key,
                 print,
+                ..
             }) => {
                 let approval = HookApproval {
                     name: repo.to_string(),
                     root: repo_root,
-                    scripts,
+                    review: *review,
+                    allow_unshown: false,
                     key,
                     print,
                 };
@@ -2141,7 +2143,8 @@ mod tests {
         let approval = |name: &str| HookApproval {
             name: name.into(),
             root: PathBuf::from("/r"),
-            scripts: Vec::new(),
+            review: Default::default(),
+            allow_unshown: false,
             key: format!("local:{name}"),
             print: "p".into(),
         };

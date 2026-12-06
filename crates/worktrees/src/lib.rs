@@ -32,7 +32,7 @@ pub use hooks::{
     format_visible_setup_runner, hook_script_path, local_hooks_base, local_hooks_path,
     local_scripts_dir, merge_hooks_replace, repo_hooks_base, repo_scripts_dir, shell_export_line,
     copy_approved_scripts, visible_setup_shell_line, visible_setup_shell_line_for, write_visible_setup_runner, ApprovedScript, HookEnv, HookPhase, HookScriptPhase,
-    HookTrust, HooksConfig, HooksError, HooksFile, ScriptBytes, TaskHooks,
+    HookTrust, HooksConfig, HooksError, HooksFile, ScriptBytes, ScriptReview, TaskHooks,
 };
 pub use hooks_move::{
     legacy_repo_hooks, move_repo_hooks_home, repo_hooks_need_move, scan_repo_hooks, MoveOutcome,

@@ -886,11 +886,12 @@ impl HarnessWorkspace {
                 };
                 let (task_hooks, task_bytes) = match TaskHooks::load_trusted_bytes(&self.data_dir, &task.slug) {
                     Ok(loaded) => loaded,
-                    Err(worktrees::HooksError::Untrusted { repo_root, scripts, key, print }) => {
+                    Err(worktrees::HooksError::Untrusted { repo_root, review, key, print, .. }) => {
                         untrusted.push(super::HookApproval {
                             name: format!("task {}", task.slug),
                             root: repo_root,
-                            scripts,
+                            review: *review,
+                            allow_unshown: false,
                             key,
                             print,
                         });
@@ -966,7 +967,7 @@ impl HarnessWorkspace {
                         members.push((repo.clone(), env.clone(), hooks.setup, bytes));
                     }
                 }
-                Err(worktrees::HooksError::Untrusted { repo_root, scripts, key, print }) => {
+                Err(worktrees::HooksError::Untrusted { repo_root, review, key, print, .. }) => {
                     // Only start or stop scripts and none starting with the
                     // task: nothing runs now or at archive, and Start asks
                     // for itself.
@@ -978,7 +979,8 @@ impl HarnessWorkspace {
                     untrusted.push(super::HookApproval {
                         name: repo.clone(),
                         root: repo_root,
-                        scripts,
+                        review: *review,
+                        allow_unshown: false,
                         key,
                         print,
                     });

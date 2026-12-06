@@ -1374,7 +1374,8 @@ pub(crate) struct HookApproval {
     pub name: String,
     /// The folder the scripts are shown relative to.
     pub root: PathBuf,
-    pub scripts: Vec<PathBuf>,
+    pub review: worktrees::ScriptReview,
+    pub allow_unshown: bool,
     /// What [`worktrees::HookTrust::approve`] records.
     pub key: String,
     pub print: String,
