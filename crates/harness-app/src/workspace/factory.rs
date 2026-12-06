@@ -3623,11 +3623,22 @@ pub(crate) fn repair_stopped_chain(idea: &Run, items: &mut [Run], bp: &Blueprint
 /// Remove the files of runs `ids` from `runs_dir`: the items a split wrote
 /// before its save failed, so none is left to start without its idea.
 pub(crate) fn remove_chain_items(runs_dir: &Path, ids: &[String]) {
+    if ids.is_empty() {
+        return;
+    }
+    // Through the open runs folder: a link there, or at a run, is removed
+    // or refused, never followed.
+    let dir = match ::factory::existing_runs_dir(runs_dir) {
+        Ok(dir) => dir,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return,
+        Err(e) => {
+            log::warn!("could not open factory runs {}: {e}", runs_dir.display());
+            return;
+        }
+    };
     for id in ids {
-        match std::fs::remove_dir_all(runs_dir.join(id)) {
-            Ok(()) => {}
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
-            Err(e) => log::warn!("could not remove factory run {id}: {e}"),
+        if let Err(e) = dir.remove_tree(id) {
+            log::warn!("could not remove factory run {id}: {e}");
         }
     }
 }
@@ -3636,17 +3647,21 @@ pub(crate) fn remove_chain_items(runs_dir: &Path, ids: &[String]) {
 /// (`<idea>-item-<k>`, [`item_run_id`]), whatever their `run.json` says.
 pub(crate) fn idea_item_ids_on_disk(runs_dir: &Path, idea: &str) -> Vec<String> {
     let prefix = format!("{idea}-item-");
-    let Ok(entries) = std::fs::read_dir(runs_dir) else {
+    let Ok(dir) = ::factory::existing_runs_dir(runs_dir) else {
         return Vec::new();
     };
-    let mut ids: Vec<String> = entries
-        .flatten()
-        .filter(|e| e.file_type().is_ok_and(|t| t.is_dir()))
-        .filter_map(|e| e.file_name().into_string().ok())
+    let Ok(names) = dir.names() else {
+        return Vec::new();
+    };
+    let mut ids: Vec<String> = names
+        .into_iter()
+        .filter_map(|n| n.into_string().ok())
         .filter(|name| {
             name.strip_prefix(&prefix)
                 .is_some_and(|k| !k.is_empty() && k.bytes().all(|b| b.is_ascii_digit()))
         })
+        // Only a plain folder, never one reached through a link.
+        .filter(|name| dir.existing_subdir(name).is_ok())
         .collect();
     ids.sort();
     ids
@@ -19652,6 +19667,30 @@ esac"#;
         remove_chain_items(dir.path(), &ids);
         assert!(::factory::load_runs(dir.path()).is_empty());
         assert!(!dir.path().join("idea-item-01").exists());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn removing_an_ideas_items_follows_no_link() {
+        let dir = tempfile::tempdir().unwrap();
+        let elsewhere = tempfile::tempdir().unwrap();
+        let runs = dir.path().join("runs");
+        std::fs::create_dir(&runs).unwrap();
+        // An item folder that is a link: the link goes, its target stays.
+        std::fs::create_dir(elsewhere.path().join("kept")).unwrap();
+        std::fs::write(elsewhere.path().join("kept").join("run.json"), "{}").unwrap();
+        std::os::unix::fs::symlink(elsewhere.path().join("kept"), runs.join("idea-item-01")).unwrap();
+        assert!(idea_item_ids_on_disk(&runs, "idea").is_empty(), "a link is not an item folder");
+        remove_chain_items(&runs, &["idea-item-01".to_string()]);
+        assert!(std::fs::symlink_metadata(runs.join("idea-item-01")).is_err());
+        assert!(elsewhere.path().join("kept").join("run.json").exists());
+        // A runs folder that is a link is neither listed nor emptied.
+        std::fs::create_dir(elsewhere.path().join("idea-item-02")).unwrap();
+        let linked = dir.path().join("linked-runs");
+        std::os::unix::fs::symlink(elsewhere.path(), &linked).unwrap();
+        assert!(idea_item_ids_on_disk(&linked, "idea").is_empty());
+        remove_chain_items(&linked, &["idea-item-02".to_string()]);
+        assert!(elsewhere.path().join("idea-item-02").exists());
     }
 
     #[test]

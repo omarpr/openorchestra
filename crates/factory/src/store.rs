@@ -77,6 +77,12 @@ fn open_existing_runs_dir(runs_dir: &Path) -> io::Result<PrivateDir> {
     PrivateDir::open_existing(parent, Path::new(name))
 }
 
+/// The runs folder as [`open_existing_runs_dir`] opens it, for listing and
+/// removing run folders without following a link.
+pub fn existing_runs_dir(runs_dir: &Path) -> io::Result<PrivateDir> {
+    open_existing_runs_dir(runs_dir)
+}
+
 /// Run `run_id`'s folder, opened to read as [`open_existing_runs_dir`] is:
 /// a missing one is `NotFound`, a link an error.
 fn open_existing_run_dir(runs_dir: &Path, run_id: &str) -> io::Result<PrivateDir> {

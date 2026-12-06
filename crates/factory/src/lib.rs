@@ -39,7 +39,7 @@ pub use skills::{
     ShownSkill, SkillChange, SkillDiff, SkillReview, SkillSource,
 };
 pub use store::{
-    keep_prompt, kept_prompt_path, lease_run, load_blueprint_snapshot, load_runs,
+    existing_runs_dir, keep_prompt, kept_prompt_path, lease_run, load_blueprint_snapshot, load_runs,
     prepare_stage_dir, run_locked_elsewhere, run_saved, runs_dir, save_blueprint_snapshot, save_run,
     write_stage_file,
     stage_dir, ResultProbe,
