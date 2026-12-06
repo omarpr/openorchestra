@@ -190,6 +190,19 @@ fn is_plain_word(word: &str) -> bool {
             .all(|c| c.is_ascii_alphanumeric() || matches!(c, '/' | '.' | '_' | '-' | '+'))
 }
 
+/// `/bin/<name>` where it exists, so an alias or function of the user's by
+/// that name is not what runs; otherwise (a system without `/bin/<name>`,
+/// such as NixOS) `command <name>`, which skips aliases and functions in
+/// POSIX shells and fish alike.
+fn system_tool(name: &str) -> String {
+    let fixed = format!("/bin/{name}");
+    if std::path::Path::new(&fixed).is_file() {
+        fixed
+    } else {
+        format!("command {name}")
+    }
+}
+
 /// The line that runs `program` with `args`, `env` set for it alone, in a
 /// shell of `family`.
 ///
@@ -226,7 +239,8 @@ pub fn launch_line(
                 // lasts no longer than the launch.
                 if k == "HARNESS_OO_TOKEN_FILE" {
                     let file = quote(v);
-                    let take = format!("/bin/cat {file} 2>/dev/null; /bin/rm -f {file}");
+                    let (cat, rm) = (system_tool("cat"), system_tool("rm"));
+                    let take = format!("{cat} {file} 2>/dev/null; {rm} -f {file}");
                     let read = match family {
                         ShellFamily::Fish => format!("({take})"),
                         _ => format!("\"$({take})\""),
@@ -328,6 +342,16 @@ mod tests {
                 &[("HARNESS_OO_TOKEN_FILE".into(), path.display().to_string())]);
             let result = std::process::Command::new("sh").args(["-c", &line.script]).output().unwrap();
             assert_eq!(result.stdout, b"example-secret\n");
+        }
+    }
+
+    /// A tool not at `/bin/<name>` is still reached, by `command`.
+    #[test]
+    fn a_system_tool_missing_from_bin_falls_back_to_command() {
+        assert_eq!(system_tool("oo-no-such-tool"), "command oo-no-such-tool");
+        #[cfg(unix)]
+        if std::path::Path::new("/bin/cat").is_file() {
+            assert_eq!(system_tool("cat"), "/bin/cat");
         }
     }
 
