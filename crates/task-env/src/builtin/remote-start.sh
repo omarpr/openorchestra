@@ -416,7 +416,7 @@ make_wrappers || fail "cannot write the ssh wrapper in $CTL_DIR"
 # Runs the bash script on stdin on the machine, its output on stdout and
 # its errors in $ERR. A call that takes more than CALL_LIMIT seconds (a hung
 # Docker daemon) is ended and fails, so the main loop still sees a drop.
-# Only in_tab (up, its build, and down) has no limit.
+# Only in_tab (up and its build) has no limit.
 on_machine() {
 	local in p began rc
 	in=$(mktemp "$CTL_DIR/in.XXXXXX") || return 1
@@ -567,12 +567,14 @@ EOF
 	done <<<"$out"
 	return 0
 }
-# Takes the stack down (its volumes stay for Stop).
+# Takes the stack down (its volumes stay for Stop), its output in the tab.
+# Bounded like any on_machine call: after a check that got no answer,
+# Docker may not answer this either.
 stack_down() {
 	{
 		compose_script
-		printf '%s\n' '"${compose[@]}" down --remove-orphans'
-	} | in_tab
+		printf '%s\n' '"${compose[@]}" down --remove-orphans 2>&1'
+	} | on_machine
 }
 # Checks the ports the stack publishes. When one is off the machine's
 # 127.0.0.1, or the check cannot run, it takes the stack down, sets

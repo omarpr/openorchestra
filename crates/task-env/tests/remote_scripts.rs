@@ -146,6 +146,8 @@ compose)
     [ -f "$S/publish.extra" ] && sed "s/^/$P /" "$S/publish.extra" >> "$D/publishers"
     # up.partial: up started the stack, then failed.
     [ -f "$S/up.partial" ] && { echo "dependency failed to start: container $P-web-1 is unhealthy" >&2; exit 1; }
+    # up.hangs: the daemon stops answering once up is done.
+    [ -f "$S/up.hangs" ] && touch "$S/docker.hang"
     echo "Container $P-web-1  Started" >&2 ;;
   ps)
     [ -f "$S/ps.fail" ] && { echo "compose ps failed" >&2; exit 1; }
@@ -1989,6 +1991,27 @@ fn a_stack_that_cannot_be_taken_down_says_it_may_still_be_up() {
         env.report().ends_with(&format!(
             "note={DB_OPEN} The stack may still be up on build-box: Stop removes it.\n"
         )),
+        "{}",
+        env.report()
+    );
+}
+
+#[test]
+fn a_docker_that_stops_answering_after_up_ends_the_start_all_the_same() {
+    let env = env();
+    env.set("up.hangs", "");
+    let mut child = env.spawn_start(&[("OO_REMOTE_CALL_LIMIT", "2")]);
+    // The check gets no answer, nor does the down after it: both give up.
+    let code = wait_exit(&mut child, 20);
+    env.unset("docker.hang");
+    if code.is_none() {
+        end(&mut child);
+    }
+    assert_eq!(code, Some(1), "{}", env.output());
+    assert!(
+        env.report().ends_with(
+            "note=could not check the ports the stack publishes on build-box: no answer from build-box in 2s. The stack may still be up on build-box: Stop removes it.\n"
+        ),
         "{}",
         env.report()
     );
