@@ -1,4 +1,5 @@
 import { useCallback, useEffect, useRef, useState } from "react";
+import { numberTitles } from "@/lib/agents";
 import { type Agent, ApiError, UnauthorizedError } from "@/lib/api";
 import { closedReason, parseData, streamEvents } from "@/lib/sse";
 import { clearToken, getToken } from "@/lib/token";
@@ -82,7 +83,7 @@ export function useAgents(): AgentsState & { retry: () => void } {
             const list = parseData<Agent[]>(e.data);
             if (!list) return;
             attempt = 0;
-            const agents = sortAgents(list.map(normalizeAgent));
+            const agents = sortAgents(numberTitles(list.map(normalizeAgent)));
             setState((s) => ({ ...s, agents, connected: true, loaded: true, disabled: false, untrusted: false }));
           },
           mine.signal,

@@ -30,14 +30,18 @@ device**.
 
 ## Share and use tabs
 
-Right-click an agent or shell tab on the Mac and select **Allow remote control**.
+On your Mac, click **Remote** in a tab's title bar, or right-click the tab and
+select **Allow remote control**.
 Use **Settings → Remote → Agents on phone** to manage shared tabs in one place.
-The top bar shows whether the selected tab is available remotely.
+The top bar shows whether the selected tab is available remotely. A factory
+stage's tab keeps its stage name on the device ("Claude · spec"), and two tabs of
+one agent in the same place read "Claude" and "Claude 2".
 
 Open a shared tab on your device to see its status and interact with it.
 Conversation view becomes available when a supported agent produces a
-transcript. Claude Code, Codex, OpenCode 2.x, and pi are supported. You can
-switch to **Terminal** at any time. For writable tabs, you can attach PNG,
+transcript. Claude Code, Codex, OpenCode 2.x, pi and Grok are supported. Other
+agents (Kimi, Muse, Antigravity, Cursor and custom agents) say **Terminal only**; tap it
+to see why. You can switch to **Terminal** at any time. For writable tabs, you can attach PNG,
 JPEG, and WebP screenshots up to 8 MiB. Dictation uses on-device transcription
 on supported Macs running macOS 26 or later.
 

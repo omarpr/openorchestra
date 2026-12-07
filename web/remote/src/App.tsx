@@ -10,6 +10,7 @@ import { PairScreen } from "@/components/PairScreen";
 import { Toaster } from "@/components/ui/sonner";
 import { ViewportDebug } from "@/components/ViewportDebug";
 import { useAgents } from "@/hooks/useAgents";
+import { useAttentionBadge } from "@/hooks/useAttentionBadge";
 import { useLeaveUnshared } from "@/hooks/useLeaveUnshared";
 import { useIsTablet } from "@/hooks/useMedia";
 import { useVisualViewport } from "@/hooks/useVisualViewport";
@@ -20,6 +21,7 @@ import { getToken, subscribeToken } from "@/lib/token";
 /** Paired: the agent list and the open agent, side by side on a tablet, one at a time on a phone. */
 function Main() {
   const { agents, connected, disabled, untrusted, loaded, retry } = useAgents();
+  useAttentionBadge(agents);
   const isTablet = useIsTablet();
   const route = useRoute();
   const shell = useRef<HTMLDivElement>(null);

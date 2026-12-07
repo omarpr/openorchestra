@@ -1,29 +1,71 @@
-import { Check, Loader2, X } from "lucide-react";
+import {
+  Bot,
+  Brain,
+  Check,
+  FileText,
+  Globe,
+  ListChecks,
+  Loader2,
+  type LucideIcon,
+  Pencil,
+  Search,
+  SquareTerminal,
+  Wrench,
+  X,
+} from "lucide-react";
 import { memo, useState } from "react";
 import { type ConvEntry, isThinkingMarker } from "@/lib/conversation";
 import { MessageMarkdown } from "./MessageMarkdown";
 import type { ToolRef } from "./ToolSheet";
 
-const GLYPHS: Record<string, string> = {
-  $: "$",
-  edit: "✎",
-  write: "✎",
-  multiedit: "✎",
-  notebookedit: "✎",
-  read: "📄",
-  bash: "$",
-  grep: "🔍",
-  glob: "🔍",
-  webfetch: "🌐",
-  websearch: "🌐",
-  task: "🤖",
-  agent: "🤖",
-  todowrite: "☑",
+/** Icons by the ACP tool kind some agents report (Grok). */
+const BY_KIND: Record<string, LucideIcon | undefined> = {
+  read: FileText,
+  edit: Pencil,
+  delete: Pencil,
+  move: Pencil,
+  execute: SquareTerminal,
+  search: Search,
+  fetch: Globe,
+  think: Brain,
 };
+
+/** Icons by tool name (lowercased): Claude Code's, Codex's, Grok's and a shell's. */
+const BY_NAME: Record<string, LucideIcon | undefined> = {
+  read: FileText,
+  read_file: FileText,
+  edit: Pencil,
+  write: Pencil,
+  multiedit: Pencil,
+  notebookedit: Pencil,
+  search_replace: Pencil,
+  apply_patch: Pencil,
+  $: SquareTerminal,
+  bash: SquareTerminal,
+  run_terminal_command: SquareTerminal,
+  exec_command: SquareTerminal,
+  exec: SquareTerminal,
+  grep: Search,
+  glob: Search,
+  search: Search,
+  webfetch: Globe,
+  websearch: Globe,
+  task: Bot,
+  agent: Bot,
+  todowrite: ListChecks,
+};
+
+/** A tool's icon, and whether it is a known one (else Wrench, and the row names the tool). */
+export function toolIcon(tool: { name: string; kind?: string }): { icon: LucideIcon; known: boolean } {
+  const name = tool.name.toLowerCase().replace(/^functions\./, "");
+  const icon = (tool.kind && BY_KIND[tool.kind]) || BY_NAME[name];
+  return icon ? { icon, known: true } : { icon: Wrench, known: false };
+}
 
 const TRANSCRIPT_ROW =
   "grid min-h-11 w-full grid-cols-[0.875rem_1.25rem_minmax(0,1fr)] items-center gap-x-2 text-left text-muted-foreground";
-const GLYPH = "flex items-center justify-center leading-none text-foreground";
+const GLYPH = "flex items-center justify-center leading-none";
+const ICON = "size-3.5 text-muted-foreground";
 
 function Thinking({ e, live }: { e: ConvEntry; live: boolean }) {
   const [open, setOpen] = useState(false);
@@ -39,7 +81,7 @@ function Thinking({ e, live }: { e: ConvEntry; live: boolean }) {
               <span className="oo-thinking-dot absolute top-0 left-0 size-1.5 rounded-full bg-current" />
             </span>
           ) : (
-            "💭"
+            <Brain className={ICON} />
           )}
         </span>
         <span>{label}</span>
@@ -55,7 +97,7 @@ function Thinking({ e, live }: { e: ConvEntry; live: boolean }) {
       onClick={() => setOpen((o) => !o)}
     >
       <span aria-hidden="true" className={`${GLYPH} col-start-2`}>
-        💭
+        <Brain className={ICON} />
       </span>
       {open ? (
         <span className="whitespace-pre-wrap break-words">
@@ -73,7 +115,7 @@ function Thinking({ e, live }: { e: ConvEntry; live: boolean }) {
 
 function ToolRow({ tool: t, onTool }: { tool: NonNullable<ConvEntry["tool"]>; onTool: (tool: ToolRef) => void }) {
   const label = t.status === "ok" ? "✓" : t.status === "error" ? "✗" : "…";
-  const glyph = GLYPHS[t.name.toLowerCase()];
+  const { icon: Icon, known } = toolIcon(t);
   const summary = t.summary.trim();
   const detail = summary === t.name ? "" : summary;
   const spoken = detail ? `${t.name} ${detail}` : t.name;
@@ -88,10 +130,10 @@ function ToolRow({ tool: t, onTool }: { tool: NonNullable<ConvEntry["tool"]>; on
       {t.status === "error" && <X aria-hidden className="size-3.5 shrink-0 text-destructive" />}
       {t.status === "pending" && <Loader2 aria-hidden className="size-3.5 shrink-0 animate-spin" />}
       <span aria-hidden="true" className={GLYPH}>
-        {glyph}
+        <Icon className={ICON} />
       </span>
       <span className="flex min-w-0 items-baseline gap-2">
-        {glyph ? (
+        {known ? (
           <span className="truncate">{detail || t.name}</span>
         ) : (
           <>
