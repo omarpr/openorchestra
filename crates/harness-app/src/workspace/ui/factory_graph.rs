@@ -365,6 +365,13 @@ pub(crate) fn graph_geometry(
         let (fx, fy) = origin(&p.from);
         let (tx, ty) = origin(&p.to);
         let (fw, tw) = (w(&p.from), w(&p.to));
+        // Whether `pts` keeps out of every box but the route's own two.
+        let clear_of_boxes = |pts: &[(f32, f32)]| {
+            l.nodes.iter().enumerate().all(|(i, n)| {
+                let (x, y) = origin(&n.stage);
+                n.stage == p.from || n.stage == p.to || !cuts((x, y, widths[i], box_h), pts)
+            })
+        };
         let mut pill = None;
         let curve = match shape {
             Shape::Adjacent => {
@@ -381,7 +388,40 @@ pub(crate) fn graph_geometry(
                 let a = (fx + fw / 2.0 - shift, fy + box_h);
                 let d = (tx + tw / 2.0 + shift, ty + box_h);
                 if square {
-                    square_trip(a, d, apex)
+                    let trip = square_trip(a, d, apex);
+                    if clear_of_boxes(&trip) {
+                        return (trip, pill);
+                    }
+                    // A box under either end is in the way of its leg (a
+                    // skip between two columns that both hold a box under
+                    // their first): that leg leaves or arrives by the box's
+                    // side facing the other end, down the gap beside it.
+                    let east = tx > fx;
+                    let mut corners = Vec::new();
+                    if blocked(&p.from, false) {
+                        let mid = fy + box_h / 2.0;
+                        let (side, gap) = if east {
+                            (fx + fw, fx + box_w + col_gap / 2.0)
+                        } else {
+                            (fx, fx - col_gap / 2.0)
+                        };
+                        corners.extend([(side, mid), (gap, mid), (gap, apex)]);
+                    } else {
+                        corners.extend([a, (a.0, apex)]);
+                    }
+                    if blocked(&p.to, false) {
+                        let mid = ty + box_h / 2.0;
+                        let (side, gap) = if east {
+                            (tx, tx - col_gap / 2.0)
+                        } else {
+                            (tx + tw, tx + box_w + col_gap / 2.0)
+                        };
+                        corners.extend([(gap, apex), (gap, mid), (side, mid)]);
+                    } else {
+                        corners.extend([(d.0, apex), d]);
+                    }
+                    let sides = straight(&corners);
+                    if clear_of_boxes(&sides) { sides } else { trip }
                 } else {
                     round_trip(a, d, apex)
                 }
@@ -1720,5 +1760,22 @@ mod tests {
             rail_rows(&l),
             rows(&[("a", false), ("b", false), ("c", false), ("d", false), ("gone", false)])
         );
+    }
+
+    #[test]
+    fn a_skip_from_a_box_with_a_fix_stage_under_it_leaves_by_its_side() {
+        // f is tucked under p, and d sits over q, so p → q (a skip, shown)
+        // can go round neither over nor under the boxes straight down.
+        let bp = yaml_bp(
+            &[("a", &["p"]), ("p", &["f", "b", "q"]), ("f", &["p"]), ("b", &["d", "q"]), ("d", &["end"]), ("q", &["end"])],
+            "a",
+        );
+        let mut l = layout(&bp, &reruns_for(&bp, None));
+        ::factory::tuck_fix_stages(&mut l);
+        for width in [px(400.0), px(500.0), px(900.0), px(1260.0)] {
+            let g = run_geometry(&bp, &l, &[], width);
+            edge(&g, "p", "q");
+            assert_clear(&g, &format!("at {width:?}"));
+        }
     }
 }
