@@ -1067,6 +1067,32 @@ fn edits_and_deletions_reach_the_copy_and_ignored_files_stay() {
 }
 
 #[test]
+fn a_deletion_the_machine_refuses_shows_stale_until_it_goes() {
+    let env = env();
+    fs::create_dir_all(env.wt.join("locked")).unwrap();
+    fs::write(env.wt.join("locked/old.txt"), "old\n").unwrap();
+    let mut child = env.spawn_start(&[]);
+    running(&env, &mut child);
+    // A folder the sync no longer sends (rsync would set its mode back),
+    // whose file rm cannot delete.
+    let locked = env.copy("locked");
+    fs::set_permissions(&locked, fs::Permissions::from_mode(0o555)).unwrap();
+    std::thread::sleep(Duration::from_millis(1100));
+    fs::remove_dir_all(env.wt.join("locked")).unwrap();
+    // The copy still has the file: it is not current.
+    let stale = wait_for(10, || env.report().contains("stale=1"));
+    let still_there = env.copy("locked/old.txt").is_file();
+    fs::set_permissions(&locked, fs::Permissions::from_mode(0o755)).unwrap();
+    // The retry deletes it, with no edit needed.
+    let fresh = wait_for(10, || {
+        !env.copy("locked/old.txt").exists() && env.report().contains("stale=0")
+    });
+    end(&mut child);
+    assert!(stale && still_there, "{}\n{}", env.report(), env.output());
+    assert!(fresh, "{}\n{}", env.report(), env.output());
+}
+
+#[test]
 fn an_edit_that_cannot_be_sent_shows_stale_until_it_is() {
     let env = env();
     let mut child = env.spawn_start(&[]);

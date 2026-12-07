@@ -800,15 +800,20 @@ end_sync() {
 	done
 }
 # Polls for changes and sends them. Reports stale=1 when a change has waited
-# more than STALE_AFTER seconds, and stale=0 once a sync that started after
-# the latest change succeeds.
+# more than STALE_AFTER seconds or a deletion the machine refused is still
+# there, and stale=0 once a sync that started after the latest change
+# succeeds with every deletion done.
 sync_loop() {
 	local pending=0 since=0 stale=0 started rpid='' retry_at=''
 	trap - EXIT
 	trap '[ -n "$rpid" ] && end_sync "$rpid"; exit 0' HUP INT TERM
 	# Deletions the machine refused are tried again POLL seconds on, with no
-	# edit needed to start that sync.
-	[ -s "$CTL_DIR/undeleted" ] && retry_at=$(($(now) + POLL))
+	# edit needed to start that sync. Until then the copy is not current.
+	if [ -s "$CTL_DIR/undeleted" ]; then
+		retry_at=$(($(now) + POLL))
+		report "stale=1"
+		stale=1
+	fi
 	while kill -0 "$SCRIPT_PID" 2>/dev/null; do
 		if [ $pending = 0 ] && [ -n "$retry_at" ] && [ "$(now)" -ge "$retry_at" ]; then
 			pending=1
@@ -858,7 +863,14 @@ sync_loop() {
 					since=$started
 				else
 					pending=0
-					if [ $stale = 1 ]; then
+					# A refused deletion keeps it stale (the retry is not
+					# pending, so it waits POLL seconds, not TICK).
+					if [ -s "$CTL_DIR/undeleted" ]; then
+						if [ $stale = 0 ]; then
+							report "stale=1"
+							stale=1
+						fi
+					elif [ $stale = 1 ]; then
 						report "stale=0"
 						stale=0
 					fi
