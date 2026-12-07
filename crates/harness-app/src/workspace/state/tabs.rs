@@ -556,6 +556,77 @@ impl HarnessWorkspace {
         .detach();
     }
 
+    /// **Close finished tabs** in the `✓ N finished` chip's menu: close every
+    /// tab folded into the chip, as each one's × would. They are stage agent
+    /// tabs, and in a task member pane × asks before stopping an agent; one
+    /// question covers them all here, where a prompt per tab would stack.
+    pub(crate) fn close_folded_tabs(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(r) = self.resolve() else { return };
+        let key = r.key.clone();
+        let ids: Vec<u64> = self.folded_tabs_here().into_iter().map(|(id, _)| id).collect();
+        if ids.is_empty() {
+            return;
+        }
+        let Some((tid, _)) = a2a_broker::parse_task_member_pane_key(&key) else {
+            self.close_folded_tabs_now(&key, &ids, window, cx);
+            return;
+        };
+        let task_name = self
+            .task_store
+            .get(tid)
+            .map(|t| t.name.clone())
+            .unwrap_or_else(|| tid.to_string());
+        let (message, detail) = match ids.len() {
+            1 => (
+                format!("Close the finished stage tab of {task_name}?"),
+                "This ends its agent session. The run keeps its record of the stage.",
+            ),
+            n => (
+                format!("Close the {n} finished stage tabs of {task_name}?"),
+                "This ends their agent sessions. The run keeps its record of each stage.",
+            ),
+        };
+        let answer = window.prompt(
+            gpui::PromptLevel::Warning,
+            &message,
+            Some(detail),
+            &["Close tabs", "Cancel"],
+            cx,
+        );
+        cx.spawn_in(window, async move |ws, cx| {
+            if answer.await.ok() == Some(0) {
+                let _ = ws.update_in(cx, |ws, window, cx| {
+                    ws.close_folded_tabs_now(&key, &ids, window, cx)
+                });
+            }
+        })
+        .detach();
+    }
+
+    /// Close those of `ids` still folded in pane `key`, while it is the pane
+    /// on screen: one whose run was retried since is no longer finished, and
+    /// stays.
+    fn close_folded_tabs_now(
+        &mut self,
+        key: &str,
+        ids: &[u64],
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self.resolve().map(|r| r.key).as_deref() != Some(key) {
+            return;
+        }
+        let still: Vec<u64> = self
+            .folded_tabs_here()
+            .into_iter()
+            .map(|(id, _)| id)
+            .filter(|id| ids.contains(id))
+            .collect();
+        for id in still {
+            self.close_tab(id, window, cx);
+        }
+    }
+
     pub(crate) fn close_tab(&mut self, id: u64, window: &mut Window, cx: &mut Context<Self>) {
         self.tab_context_menu = None;
         let Some(r) = self.resolve() else { return };
@@ -1025,6 +1096,7 @@ impl HarnessWorkspace {
     pub(crate) fn modal_open(&self, cx: &App) -> bool {
         self.tab_menu.is_some()
             || self.tab_context_menu.is_some()
+            || self.folded_tabs_menu.is_some()
             || self.factory_row_menu.is_some()
             || self.comment_draft.is_some()
             || self.settings_open

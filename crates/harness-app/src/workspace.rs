@@ -1109,6 +1109,9 @@ pub struct HarnessWorkspace {
     tab_menu: Option<Pixels>,
     /// Right-click menu on a Shell/Agent tab: the tab id and where it opened.
     tab_context_menu: Option<(u64, Pixels)>,
+    /// Open menu of the strip's `✓ N finished` chip, anchored where it was
+    /// clicked.
+    folded_tabs_menu: Option<Pixels>,
     /// Right-click menu on a failed run's row in the Factory page list.
     factory_row_menu: Option<FactoryRowMenu>,
     /// Open diff-base menu, anchored under its button in the diff header.

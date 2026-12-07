@@ -1740,6 +1740,226 @@ fn stage_tab_titles(run: &Run, bp: &Blueprint, task_kind: &AgentKind) -> Vec<(u6
         .collect()
 }
 
+/// A finished stage tab folded out of its strip into the `✓ N finished`
+/// chip's menu ([`folded_stage_tabs`]).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct FoldedTab {
+    /// The stage, read from the tab's title.
+    pub(crate) stage: String,
+    /// The attempt's number, when its run has more than one attempt of the
+    /// stage.
+    pub(crate) attempt_no: Option<u32>,
+    /// How long the attempt took, when its run is known and both of its
+    /// stamps read.
+    pub(crate) took_secs: Option<u64>,
+}
+
+impl FoldedTab {
+    /// The chip menu's row label: `self_review`, or `self_review #2` when
+    /// the stage ran more than once.
+    pub(crate) fn label(&self) -> String {
+        match self.attempt_no {
+            Some(n) => format!("{} #{n}", self.stage),
+            None => self.stage.clone(),
+        }
+    }
+}
+
+/// One tab of a strip, as [`folded_stage_tabs`] reads it.
+#[derive(Debug, Clone)]
+pub(crate) struct StripTab<'a> {
+    pub(crate) id: u64,
+    pub(crate) title: &'a str,
+    /// The short name of the agent the tab's terminal runs
+    /// ([`agent_short_name`]); `None` for any other tab, a restored agent tab
+    /// whose session died (a plain shell now) included.
+    pub(crate) agent_label: Option<String>,
+    pub(crate) pinned: bool,
+}
+
+/// The stage named by a ticked stage tab title (`✓ Claude · triage` for
+/// agent label `Claude`); `None` for any other title, an unticked one
+/// included.
+fn ticked_stage<'a>(title: &'a str, label: &str) -> Option<&'a str> {
+    if !super::factory_board::is_stage_tab_title(title, label) {
+        return None;
+    }
+    title.strip_prefix("✓ ")?.strip_prefix(label)?.strip_prefix(" · ")
+}
+
+/// How long attempt `a` took, when it finished and both stamps read.
+fn attempt_took_secs(a: &::factory::StageAttempt) -> Option<u64> {
+    let end = a.finished_at.as_deref()?.trim().parse::<u64>().ok()?;
+    end.checked_sub(a.started_at.trim().parse::<u64>().ok()?)
+}
+
+/// The tabs of a strip that fold into its `✓ N finished` chip, in tab
+/// order: the stage tabs whose saved title is ticked (so it works after a
+/// restart with the run not loaded), other than the `active` one and the
+/// pinned ones. Each is enriched from the attempt of `runs` that opened it
+/// (same tab id and stage) when there is one, and left bare otherwise.
+pub(crate) fn folded_stage_tabs(
+    tabs: &[StripTab<'_>],
+    active: u64,
+    runs: &[&Run],
+) -> Vec<(u64, FoldedTab)> {
+    tabs.iter()
+        .filter(|t| !t.pinned && t.id != active)
+        .filter_map(|t| {
+            let stage = ticked_stage(t.title, t.agent_label.as_deref()?)?;
+            let found = runs.iter().find_map(|run| {
+                run.attempts
+                    .iter()
+                    .find(|a| a.tab_id == Some(t.id) && a.stage == stage)
+                    .map(|a| (*run, a))
+            });
+            let (attempt_no, took_secs) = match found {
+                Some((run, a)) => {
+                    let tries = run.attempts.iter().filter(|x| x.stage == a.stage).count();
+                    ((tries > 1).then_some(a.attempt), attempt_took_secs(a))
+                }
+                None => (None, None),
+            };
+            Some((
+                t.id,
+                FoldedTab {
+                    stage: stage.to_string(),
+                    attempt_no,
+                    took_secs,
+                },
+            ))
+        })
+        .collect()
+}
+
+#[cfg(test)]
+mod folded_tab_tests {
+    use super::*;
+    use crate::workspace::factory_board::tests::{attempt, done, run};
+
+    fn tab<'a>(id: u64, title: &'a str, agent: Option<&str>) -> StripTab<'a> {
+        StripTab {
+            id,
+            title,
+            agent_label: agent.map(str::to_string),
+            pinned: false,
+        }
+    }
+
+    fn tried(
+        stage: &str,
+        n: u32,
+        tab_id: u64,
+        started: u64,
+        finished: Option<u64>,
+    ) -> ::factory::StageAttempt {
+        let mut a = attempt(stage, &started.to_string(), done("next", &[]));
+        a.attempt = n;
+        a.tab_id = Some(tab_id);
+        a.finished_at = finished.map(|f| f.to_string());
+        a
+    }
+
+    fn stages(folded: &[(u64, FoldedTab)]) -> Vec<(u64, String)> {
+        folded.iter().map(|(id, f)| (*id, f.label())).collect()
+    }
+
+    #[test]
+    fn ticked_stage_tabs_fold_in_tab_order_but_not_the_active_one() {
+        let tabs = [
+            StripTab { pinned: true, ..tab(1, "Factory", None) },
+            tab(2, "✓ Claude · triage", Some("Claude")),
+            tab(3, "Claude", Some("Claude")),
+            tab(4, "✓ Codex · implement", Some("Codex")),
+            tab(5, "✓ Claude · self_review", Some("Claude")),
+        ];
+        let folded = folded_stage_tabs(&tabs, 5, &[]);
+        assert_eq!(
+            stages(&folded),
+            vec![(2, "triage".to_string()), (4, "implement".to_string())]
+        );
+        // Another tab active: the one shown before folds again.
+        assert_eq!(folded_stage_tabs(&tabs, 3, &[]).len(), 3);
+    }
+
+    #[test]
+    fn running_stage_tabs_and_other_tabs_never_fold() {
+        let tabs = [
+            // Unticked: the stage still runs.
+            tab(2, "Claude · implement", Some("Claude")),
+            // A shell, and an agent tab restored as a plain shell.
+            tab(3, "✓ Shell · triage", None),
+            tab(4, "✓ Claude · triage", None),
+            // A ticked title for another agent's label.
+            tab(5, "✓ Codex · triage", Some("Claude")),
+            tab(6, "✓ Claude · ", Some("Claude")),
+            StripTab { pinned: true, ..tab(7, "✓ Claude · triage", Some("Claude")) },
+            tab(8, "claude", Some("Claude")),
+        ];
+        assert!(folded_stage_tabs(&tabs, 0, &[]).is_empty());
+    }
+
+    #[test]
+    fn a_run_not_loaded_leaves_the_tab_bare() {
+        let tabs = [tab(2, "✓ Claude · self_review", Some("Claude"))];
+        let folded = folded_stage_tabs(&tabs, 0, &[]);
+        assert_eq!(
+            folded,
+            vec![(
+                2,
+                FoldedTab {
+                    stage: "self_review".into(),
+                    attempt_no: None,
+                    took_secs: None,
+                },
+            )]
+        );
+    }
+
+    #[test]
+    fn a_known_run_gives_the_time_and_a_number_only_for_a_stage_run_twice() {
+        let mut r = run("r1", "1000", RunState::Completed);
+        r.attempts = vec![
+            tried("triage", 1, 2, 1000, Some(1045)),
+            tried("self_review", 1, 3, 1100, Some(1400)),
+            tried("self_review", 2, 4, 1500, Some(1500 + 3900)),
+            // Ticked but never stamped finished: no time.
+            tried("monitor_ci", 1, 5, 6000, None),
+        ];
+        let tabs = [
+            tab(2, "✓ Claude · triage", Some("Claude")),
+            tab(3, "✓ Claude · self_review", Some("Claude")),
+            tab(4, "✓ Claude · self_review", Some("Claude")),
+            tab(5, "✓ Claude · monitor_ci", Some("Claude")),
+        ];
+        let folded = folded_stage_tabs(&tabs, 0, &[&r]);
+        assert_eq!(
+            stages(&folded),
+            vec![
+                (2, "triage".to_string()),
+                (3, "self_review #1".to_string()),
+                (4, "self_review #2".to_string()),
+                (5, "monitor_ci".to_string()),
+            ]
+        );
+        let took: Vec<Option<u64>> = folded.iter().map(|(_, f)| f.took_secs).collect();
+        assert_eq!(took, vec![Some(45), Some(300), Some(3900), None]);
+    }
+
+    #[test]
+    fn an_attempt_of_another_stage_on_the_same_tab_id_is_not_used() {
+        let mut r = run("r1", "1000", RunState::Completed);
+        r.attempts = vec![
+            tried("implement", 1, 2, 1000, Some(2000)),
+            tried("implement", 2, 9, 2000, Some(3000)),
+        ];
+        let tabs = [tab(2, "✓ Claude · triage", Some("Claude"))];
+        let folded = folded_stage_tabs(&tabs, 0, &[&r]);
+        assert_eq!(folded[0].1.attempt_no, None);
+        assert_eq!(folded[0].1.took_secs, None);
+    }
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum StallAction {
     Wait,
@@ -6524,6 +6744,50 @@ impl HarnessWorkspace {
     /// finished: it no longer holds the task's waiting pill.
     pub(crate) fn factory_finished_tab(&self, root: &Path, tab_id: Option<u64>) -> bool {
         finished_tab(self.factory.runs.values(), root, tab_id)
+    }
+
+    /// The tabs of pane set `key` (`pane`) that fold into its `✓ N finished`
+    /// chip ([`folded_stage_tabs`]), enriched from its task's runs loaded
+    /// here or on the factory board.
+    pub(super) fn pane_folded_tabs(&self, key: &str, pane: &PaneSet) -> Vec<(u64, FoldedTab)> {
+        // Most strips hold no ticked tab: skip reading the runs for them.
+        if !pane.tabs.iter().any(|t| t.title.starts_with("✓ ")) {
+            return Vec::new();
+        }
+        let rows: Vec<StripTab<'_>> = pane
+            .tabs
+            .iter()
+            .map(|t| StripTab {
+                id: t.id,
+                title: &t.title,
+                agent_label: match (&t.content, &t.agent) {
+                    (TabContent::Terminal(_), Some(kind)) => Some(agent_short_name(kind)),
+                    _ => None,
+                },
+                pinned: t.pinned(),
+            })
+            .collect();
+        let task = a2a_broker::parse_task_member_pane_key(key).map(|(task_id, _)| task_id);
+        let runs: Vec<&Run> = self
+            .factory
+            .runs
+            .values()
+            .map(|l| &l.run)
+            .chain(self.factory_board.iter().map(|e| &e.run))
+            .filter(|r| task.is_none_or(|t| r.task_id == t))
+            .collect();
+        folded_stage_tabs(&rows, pane.active, &runs)
+    }
+
+    /// [`Self::pane_folded_tabs`] of the pane set on screen.
+    pub(crate) fn folded_tabs_here(&self) -> Vec<(u64, FoldedTab)> {
+        let Some(r) = self.resolve() else {
+            return Vec::new();
+        };
+        self.panes
+            .get(&r.key)
+            .map(|p| self.pane_folded_tabs(&r.key, p))
+            .unwrap_or_default()
     }
 
     /// Title every tab `run_id`'s attempts opened for its stage, ticked once
