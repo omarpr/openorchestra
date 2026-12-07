@@ -94,6 +94,9 @@ pub(crate) struct EnvConsentPrompt {
     /// The environment's name, so its folder on the machine. The launch
     /// refuses if the Start would use another one.
     pub env_name: String,
+    /// The record as the dialog saw it ([`seen`]); the launch refuses if it
+    /// changed meanwhile.
+    pub seen: Option<Seen>,
     /// The local port the link will use.
     pub port: Option<u16>,
 }
@@ -215,14 +218,23 @@ pub(crate) fn row_machine(rec: Option<&EnvRecord>, backend: Backend, saved: Opti
         .flatten()
 }
 
+/// Which launch a record holds: open, first opened and its Start tab.
+/// Every launch rewrites it; reports arriving do not.
+pub(crate) type Seen = (bool, u64, u64);
+
+/// `rec` as [`Seen`].
+pub(crate) fn seen(rec: Option<&EnvRecord>) -> Option<Seen> {
+    rec.map(|r| (r.open, r.opened_at, r.tab_id))
+}
+
 /// What a built-in launch expects of the environment's record when the
 /// store transaction reads it: what the Start saw when it chose to ask or
 /// to continue. Another instance may have changed it since.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) enum Expect {
     /// Send and start: the name the consent dialog showed (its folder on
-    /// the machine).
-    Name(String),
+    /// the machine) and the record as it saw it.
+    Asked { name: String, seen: Option<Seen> },
     /// A Redeploy that continues an approved run without asking: the
     /// record, by this name, is still open and built-in.
     Open(String),
@@ -238,8 +250,10 @@ pub(crate) fn expect_refusal(
 ) -> Option<String> {
     match expect {
         // The consent dialog named the folder on the machine after this
-        // name: a Start that would use another sends nothing.
-        Expect::Name(n) => (n != name).then(|| {
+        // name, and the machine after the record it saw: opened or
+        // replaced meanwhile (maybe by the other instance, on another
+        // machine), the Start sends nothing.
+        Expect::Asked { name: n, seen: s } => (n != name || *s != seen(previous)).then(|| {
             format!("environment {repo} did not start: it changed while you were asked. Start it again")
         }),
         // Stopped meanwhile (maybe in the other instance): continuing would
@@ -394,6 +408,7 @@ impl HarnessWorkspace {
             machine,
             plan,
             env_name,
+            seen: seen(current.as_ref()),
             port,
         };
         self.env_ask_consent(prompt, window, cx);
@@ -475,7 +490,11 @@ impl HarnessWorkspace {
         let Some(p) = self.env_consent.take() else {
             return;
         };
-        self.env_start_builtin(&p.task_id, &p.repo, p.machine, p.plan, false, Some(Expect::Name(p.env_name)), window, cx);
+        let expect = Expect::Asked {
+            name: p.env_name,
+            seen: p.seen,
+        };
+        self.env_start_builtin(&p.task_id, &p.repo, p.machine, p.plan, false, Some(expect), window, cx);
         self.env_consent_next(window, cx);
     }
 
@@ -533,6 +552,7 @@ mod tests {
             machine: machine(),
             plan: plan(),
             env_name: "oo-fix-login-web".into(),
+            seen: None,
             port: Some(41207),
         }
     }
@@ -572,13 +592,40 @@ mod tests {
         assert_eq!(refused(None).as_deref(), Some(stopped));
         // Started again with the project's scripts.
         assert_eq!(refused(Some(&record(&[], true))).as_deref(), Some(stopped));
-        // The consent path still checks the name alone.
-        let name = Expect::Name("oo-fix-login-web".into());
-        assert_eq!(expect_refusal(&name, "web", None, "oo-fix-login-web"), None);
-        assert_eq!(
-            expect_refusal(&name, "web", None, "oo-fix-login-web-2").as_deref(),
-            Some("environment web did not start: it changed while you were asked. Start it again")
-        );
+    }
+
+    #[test]
+    fn a_start_goes_ahead_only_with_the_record_the_dialog_saw() {
+        let builtin = [(REMOTE_HOST_KEY, "build-box.local")];
+        let changed = Some("environment web did not start: it changed while you were asked. Start it again");
+        let closed = record(&builtin, false);
+        let asked = |rec: Option<&EnvRecord>| Expect::Asked {
+            name: "oo-fix-login-web".into(),
+            seen: seen(rec),
+        };
+        let refusal = |e: &Expect, rec: Option<&EnvRecord>, name: &str| expect_refusal(e, "web", rec, name);
+        // Unchanged: no record, a closed one, a Left running one.
+        assert_eq!(refusal(&asked(None), None, "oo-fix-login-web"), None);
+        assert_eq!(refusal(&asked(Some(&closed)), Some(&closed), "oo-fix-login-web"), None);
+        let left = record(&builtin, true);
+        assert_eq!(refusal(&asked(Some(&left)), Some(&left), "oo-fix-login-web"), None);
+        // Started meanwhile by the other instance (on another machine).
+        let mut other = record(&[(REMOTE_HOST_KEY, "other-box")], true);
+        other.opened_at = 99;
+        other.tab_id = 7;
+        assert_eq!(refusal(&asked(None), Some(&other), "oo-fix-login-web").as_deref(), changed);
+        assert_eq!(refusal(&asked(Some(&closed)), Some(&other), "oo-fix-login-web").as_deref(), changed);
+        // Started again there while this dialog showed it Left running.
+        let mut again = left.clone();
+        again.tab_id = 2;
+        assert_eq!(refusal(&asked(Some(&left)), Some(&again), "oo-fix-login-web").as_deref(), changed);
+        // Reports arriving change nothing that counts.
+        let mut reported = left.clone();
+        reported.updated = 5;
+        reported.last_report.note = Some("x".into());
+        assert_eq!(refusal(&asked(Some(&left)), Some(&reported), "oo-fix-login-web"), None);
+        // Another name is another folder.
+        assert_eq!(refusal(&asked(None), None, "oo-fix-login-web-2").as_deref(), changed);
     }
 
     #[test]
