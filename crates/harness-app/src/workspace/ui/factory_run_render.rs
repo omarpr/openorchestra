@@ -1374,7 +1374,7 @@ impl HarnessWorkspace {
                                 }
                             })),
                     )
-                    .child(self.render_stage_view_switch(StageView::Graph, list_fits, hx, cx)),
+                    .child(self.render_stage_view_switch(pane, StageView::Graph, list_fits, hx, cx)),
             );
         div()
             .flex()
@@ -1412,6 +1412,7 @@ impl HarnessWorkspace {
     /// choice kept.
     fn render_stage_view_switch(
         &self,
+        pane: &RunPane,
         shown: StageView,
         list_fits: bool,
         hx: &HarnessTheme,
@@ -1434,12 +1435,25 @@ impl HarnessWorkspace {
                 StageView::Graph => None,
             };
             let (hover, text) = (hx.surface_hover, hx.tx0);
+            // Both segments take focus while enabled, so focus stays on the
+            // switch when Enter picks the other one; List is skipped while
+            // the pane is too narrow for it.
+            let focus = (!disabled).then(|| {
+                pane.view_focus
+                    .borrow_mut()
+                    .entry(label)
+                    .or_insert_with(|| cx.focus_handle().tab_stop(true))
+                    .clone()
+            });
             row = row.child(
                 div()
                     .id(gpui::SharedString::from(format!("factory-stage-view-{}", label.to_lowercase())))
                     .role(gpui::Role::Button)
                     .aria_label(label)
                     .aria_toggled(toggled(selected))
+                    .when_some(focus, |d, focus| {
+                        d.track_focus(&focus).focus_visible(move |d| d.bg(hover).text_color(text))
+                    })
                     .flex()
                     .items_center()
                     .h(px(18.0))
@@ -1643,7 +1657,7 @@ impl HarnessWorkspace {
                             .child(pipeline_label(bp, &e.run)),
                     )
                     // List shows only where it fits.
-                    .child(self.render_stage_view_switch(StageView::List, true, hx, cx)),
+                    .child(self.render_stage_view_switch(pane, StageView::List, true, hx, cx)),
             )
             .child(
                 div()

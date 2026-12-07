@@ -497,6 +497,10 @@ pub(crate) struct RunPane {
     /// The rail's rows' focus, by stage, made as they are first drawn: ↑
     /// and ↓ move it from row to row. Emptied when another run is chosen.
     pub(super) rail_focus: std::cell::RefCell<HashMap<String, FocusHandle>>,
+    /// The `Graph | List` switch's segments' focus, by label, made as they
+    /// are first drawn: Tab reaches the switch and Enter or Space picks a
+    /// segment. Kept as the switch moves between the graph and the rail.
+    pub(super) view_focus: std::cell::RefCell<HashMap<&'static str, FocusHandle>>,
     /// The view the pane drew last (Graph or List, after the narrow pane
     /// fallback): drawing the other one reveals the open stage in it.
     pub(super) shown_view: std::cell::Cell<Option<StageView>>,
@@ -658,6 +662,7 @@ impl RunPane {
             stage_reveal: std::cell::Cell::new(true),
             rail_scroll: gpui::ScrollHandle::new(),
             rail_focus: std::cell::RefCell::new(HashMap::new()),
+            view_focus: std::cell::RefCell::new(HashMap::new()),
             shown_view: std::cell::Cell::new(None),
             menu_open: false,
             menu_press: None,
