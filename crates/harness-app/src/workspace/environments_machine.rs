@@ -20,6 +20,10 @@ use task_env::{Field, FieldError, Machine};
 /// How long Test connection may take, from starting ssh to its end.
 pub(crate) const TEST_TIMEOUT: Duration = Duration::from_secs(30);
 
+/// The most Test connection keeps of each of ssh's outputs. The checks
+/// print a few hundred bytes; past this the rest is read and dropped.
+const MAX_OUTPUT: usize = 256 * 1024;
+
 /// The oldest Docker Compose built-in environments work with
 /// (`--env-file` and `!reset` in overrides need 2.24.4).
 pub(crate) const MIN_COMPOSE: (u32, u32, u32) = (2, 24, 4);
@@ -482,6 +486,9 @@ pub(crate) enum Ran {
     TimedOut,
     /// Waiting for it failed here (it was stopped): why.
     WaitFailed(String),
+    /// It printed more than [`MAX_OUTPUT`] on one output: the checks are
+    /// not trusted.
+    TooMuch,
     Exited {
         code: Option<i32>,
         stdout: String,
@@ -537,6 +544,9 @@ fn run_ssh(args: &[String], input: &str, timeout: Duration) -> Ran {
                 while !(out.done() && err.done()) && Instant::now() < grace {
                     std::thread::sleep(Duration::from_millis(20));
                 }
+                if out.overflowed() || err.overflowed() {
+                    return Ran::TooMuch;
+                }
                 return Ran::Exited {
                     code: status.code(),
                     stdout: out.text(),
@@ -565,14 +575,32 @@ fn stop(child: &mut std::process::Child) {
     let _ = child.wait();
 }
 
-/// A pipe read to its end on a thread of its own.
+/// What a pipe gave: the bytes kept, whether it ended, and whether more
+/// than the limit came.
+#[derive(Default)]
+struct Taken {
+    kept: Vec<u8>,
+    ended: bool,
+    overflowed: bool,
+}
+
+/// A pipe read to its end on a thread of its own, keeping at most
+/// [`MAX_OUTPUT`] bytes (it is drained past that, so ssh never blocks on a
+/// full pipe).
 struct Collected {
-    buf: Arc<Mutex<(Vec<u8>, bool)>>,
+    buf: Arc<Mutex<Taken>>,
 }
 
 impl Collected {
     fn start(pipe: Option<Box<dyn Read + Send>>) -> Self {
-        let buf = Arc::new(Mutex::new((Vec::new(), pipe.is_none())));
+        Self::start_with(pipe, MAX_OUTPUT)
+    }
+
+    fn start_with(pipe: Option<Box<dyn Read + Send>>, limit: usize) -> Self {
+        let buf = Arc::new(Mutex::new(Taken {
+            ended: pipe.is_none(),
+            ..Taken::default()
+        }));
         if let Some(mut pipe) = pipe {
             let shared = buf.clone();
             std::thread::spawn(move || {
@@ -582,13 +610,15 @@ impl Collected {
                         Ok(0) | Err(_) => break,
                         Ok(n) => {
                             if let Ok(mut b) = shared.lock() {
-                                b.0.extend_from_slice(&chunk[..n]);
+                                let room = limit.saturating_sub(b.kept.len());
+                                b.kept.extend_from_slice(&chunk[..n.min(room)]);
+                                b.overflowed |= n > room;
                             }
                         }
                     }
                 }
                 if let Ok(mut b) = shared.lock() {
-                    b.1 = true;
+                    b.ended = true;
                 }
             });
         }
@@ -596,13 +626,17 @@ impl Collected {
     }
 
     fn done(&self) -> bool {
-        self.buf.lock().map(|b| b.1).unwrap_or(true)
+        self.buf.lock().map(|b| b.ended).unwrap_or(true)
+    }
+
+    fn overflowed(&self) -> bool {
+        self.buf.lock().map(|b| b.overflowed).unwrap_or(false)
     }
 
     fn text(&self) -> String {
         self.buf
             .lock()
-            .map(|b| String::from_utf8_lossy(&b.0).into_owned())
+            .map(|b| String::from_utf8_lossy(&b.kept).into_owned())
             .unwrap_or_default()
     }
 }
@@ -626,6 +660,11 @@ pub(crate) fn result_line(ran: &Ran, name: &str, host: &str, app_known_hosts: &P
         }
         Ran::WaitFailed(why) => {
             return TestOutcome::bad(format!("Could not wait for ssh: {}", clip(why)));
+        }
+        Ran::TooMuch => {
+            return TestOutcome::bad(format!(
+                "The checks on {name} did not finish: the machine sent more output than they print"
+            ));
         }
         Ran::Exited {
             code,
@@ -854,6 +893,28 @@ fn rsync_version(text: &str) -> Option<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn output_past_the_limit_is_drained_and_not_trusted() {
+        let big = vec![b'x'; 100_000];
+        let c = Collected::start_with(Some(Box::new(std::io::Cursor::new(big))), 1000);
+        let end = Instant::now() + Duration::from_secs(5);
+        while !c.done() && Instant::now() < end {
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        assert!(c.done(), "read to its end");
+        assert!(c.overflowed());
+        assert_eq!(c.text().len(), 1000);
+        let small = Collected::start_with(Some(Box::new(std::io::Cursor::new(b"oo-check:end\n".to_vec()))), 1000);
+        while !small.done() {
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        assert!(!small.overflowed());
+        assert_eq!(
+            result_line(&Ran::TooMuch, "box", "box.local", Path::new("/k")).line,
+            "The checks on box did not finish: the machine sent more output than they print"
+        );
+    }
 
     #[test]
     fn an_edit_drops_a_test_of_other_values_and_keeps_other_lines() {
