@@ -351,9 +351,13 @@ fn read_file(
         let entry = &mut services[i];
 
         if let Some(ports) = body.get("ports") {
-            let (tag, ports) = untag(ports);
+            let (tag, mut ports) = untag(ports);
             if matches!(tag.as_deref(), Some("reset" | "override")) {
                 entry.ports.clear();
+            }
+            // Compose ignores what follows !reset.
+            if tag.as_deref() == Some("reset") {
+                ports = &Value::Null;
             }
             match ports {
                 Value::Null => {}
@@ -367,9 +371,12 @@ fn read_file(
         }
 
         if let Some(labels) = body.get("labels") {
-            let (tag, labels) = untag(labels);
+            let (tag, mut labels) = untag(labels);
             if matches!(tag.as_deref(), Some("reset" | "override")) {
                 entry.labels.clear();
+            }
+            if tag.as_deref() == Some("reset") {
+                labels = &Value::Null;
             }
             let mut set = |k: String, v: String| {
                 entry.labels.retain(|(old, _)| *old != k);
@@ -1115,6 +1122,19 @@ mod tests {
         );
         let only = "x-base: &base\n  ports: [\"9000:90\"]\nservices:\n  web:\n    <<: [*base]\n";
         assert_eq!(link(only), ("web".to_string(), 90));
+    }
+
+    #[test]
+    fn a_reset_drops_its_payload_and_an_override_keeps_it() {
+        // As docker compose config shows: !reset leaves the attribute
+        // empty whatever follows the tag.
+        let main = "services:\n  web:\n    ports: [\"3000\"]\n  api:\n    ports: [\"5000\"]\n    labels: {openorchestra.port: \"5000\"}\n";
+        let over = "services:\n  api:\n    ports: !reset [\"4000\"]\n    labels: !reset {openorchestra.port: \"4000\"}\n";
+        let a = analyze(&[("compose.yaml", main), ("compose.override.yaml", over)]).unwrap();
+        assert_eq!((a.service.as_str(), a.target), ("web", 3000));
+        let over = "services:\n  api:\n    ports: !override [\"4000\"]\n    labels: !override {openorchestra.port: \"4000\"}\n";
+        let a = analyze(&[("compose.yaml", main), ("compose.override.yaml", over)]).unwrap();
+        assert_eq!((a.service.as_str(), a.target), ("api", 4000));
     }
 
     #[test]
