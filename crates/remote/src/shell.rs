@@ -392,6 +392,7 @@ pub fn parse_entries(text: &str) -> Vec<Entry> {
                     name: "$".into(),
                     summary: "running…".into(),
                     status: ToolStatus::Pending,
+                    kind: None,
                 }),
                 duration_ms: None,
                 at: None,
@@ -432,6 +433,7 @@ pub fn parse_entries(text: &str) -> Vec<Entry> {
                 } else {
                     ToolStatus::Error
                 },
+                kind: None,
             }),
             duration_ms: took.map(|ms| ms as u64),
             at: None,

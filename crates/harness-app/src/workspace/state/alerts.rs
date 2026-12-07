@@ -793,6 +793,7 @@ fn transcript_roots(
         AgentKind::ClaudeCode => ("CLAUDE_CONFIG_DIR", "projects", &[".claude", "projects"]),
         AgentKind::Codex => ("CODEX_HOME", "sessions", &[".codex", "sessions"]),
         AgentKind::Pi => ("PI_CODING_AGENT_DIR", "sessions", &[".pi", "agent", "sessions"]),
+        AgentKind::Grok => ("GROK_HOME", "sessions", &[".grok", "sessions"]),
         _ => return Vec::new(),
     };
     // The app's own setting and the login shell's: the shell inherits the
@@ -819,6 +820,9 @@ fn transcript_roots(
 /// transcript folders ([`transcript_roots`]); otherwise `None`. The path
 /// must already sit under a folder as written (no `..`) before anything on
 /// disk is looked at, and must still be inside one once links are resolved.
+/// Grok keeps several logs per session; only its `updates.jsonl` (the
+/// session's own record, not the model's input in `chat_history.jsonl`) is
+/// one.
 pub(crate) fn own_transcript_in(
     kind: &AgentKind,
     path: &Path,
@@ -844,6 +848,9 @@ pub(crate) fn own_transcript_in(
         return None;
     }
     let file = path.canonicalize().ok()?;
+    if *kind == AgentKind::Grok && file.file_name() != Some(std::ffi::OsStr::new("updates.jsonl")) {
+        return None;
+    }
     roots
         .iter()
         .any(|root| file.starts_with(root) && file != *root)
@@ -1020,6 +1027,44 @@ mod own_transcript_tests {
         assert_eq!(own(&AgentKind::ClaudeCode, &claude), Some(claude.clone()));
         assert_eq!(own(&AgentKind::Codex, &own_codex), Some(own_codex.clone()));
         assert_eq!(own(&AgentKind::Pi, &codex), None);
+    }
+
+    #[test]
+    fn only_grok_session_updates_in_grok_folders_count() {
+        let tmp = tempfile::tempdir().unwrap();
+        let home = tmp.path().join("home");
+        let set = tmp.path().join("grok-home");
+        let env = |name: &str| match name {
+            "HOME" => Some(OsString::from(home.as_os_str())),
+            "GROK_HOME" => Some(set.clone().into_os_string()),
+            _ => None,
+        };
+        let own = |p: &Path| own_transcript_in(&AgentKind::Grok, p, &env, &|_| None);
+        let session = |root: &Path| root.join("sessions").join("%2Fw").join("01a2-id");
+        let default = file(&session(&home.join(".grok")).join("updates.jsonl"));
+        let configured = file(&session(&set).join("updates.jsonl"));
+        assert_eq!(own(&default), Some(default.clone()));
+        assert_eq!(own(&configured), Some(configured.clone()));
+
+        // The model's input log and other files beside it are not the
+        // transcript; nor is an updates.jsonl outside Grok's folders, one
+        // reached by `..`, or a link named updates.jsonl that leads out.
+        let history = file(&session(&home.join(".grok")).join("chat_history.jsonl"));
+        assert_eq!(own(&history), None);
+        let elsewhere = file(&tmp.path().join("elsewhere/updates.jsonl"));
+        assert_eq!(own(&elsewhere), None);
+        let dotdot = home.join(".grok/sessions/../../elsewhere/updates.jsonl");
+        assert_eq!(own(&dotdot), None);
+        #[cfg(unix)]
+        {
+            let dir = session(&home.join(".grok")).with_file_name("02b3-id");
+            std::fs::create_dir_all(&dir).unwrap();
+            let link = dir.join("updates.jsonl");
+            std::os::unix::fs::symlink(&history, &link).unwrap();
+            assert_eq!(own(&link), None);
+        }
+        // Grok's folders are Grok's alone.
+        assert_eq!(own_transcript_in(&AgentKind::ClaudeCode, &default, &env, &|_| None), None);
     }
 
     #[test]

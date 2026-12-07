@@ -17,6 +17,9 @@ pub enum TranscriptKind {
     Codex,
     OpenCode,
     Pi,
+    /// An Agent Client Protocol `session/update` log, one JSON-RPC
+    /// notification per line (Grok's `updates.jsonl`).
+    Acp,
     /// A shell tab's command log (see `crate::shell`).
     Shell,
 }
@@ -28,6 +31,7 @@ impl TranscriptKind {
             "opencode" => Some(TranscriptKind::OpenCode),
             "claude-code" => Some(TranscriptKind::ClaudeCode),
             "pi" => Some(TranscriptKind::Pi),
+            "grok" => Some(TranscriptKind::Acp),
             _ => None,
         }
     }
@@ -57,6 +61,11 @@ pub struct ToolLine {
     pub name: String,
     pub summary: String,
     pub status: ToolStatus,
+    /// The tool's ACP kind (`execute`, `read`, `edit`, `search`, `fetch`,
+    /// `think`, …), for agents that report one; the phone picks the tool's
+    /// icon from it before trying the name.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub kind: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -159,6 +168,7 @@ pub fn parse_entries(kind: TranscriptKind, text: &str, cwd: Option<&Path>) -> Ve
             .filter_map(|record| serde_json::from_value(record).ok())
             .collect(),
         TranscriptKind::Pi => pi_entries(&records, cwd),
+        TranscriptKind::Acp => acp_entries(&records, cwd),
         TranscriptKind::Shell => unreachable!("handled above"),
     }
 }
@@ -418,6 +428,7 @@ fn claude_entries(records: &[Value], cwd: Option<&Path>) -> Vec<Entry> {
                                 cwd,
                             ),
                             status: status_of(&results, tid),
+                            kind: None,
                         },
                         at.clone(),
                     ))
@@ -523,6 +534,7 @@ fn codex_entries(records: &[Value], cwd: Option<&Path>) -> Vec<Entry> {
                         name: name.into(),
                         summary,
                         status: ToolStatus::Pending,
+                        kind: None,
                     },
                     at,
                 ));
@@ -634,6 +646,7 @@ fn pi_entries(records: &[Value], cwd: Option<&Path>) -> Vec<Entry> {
                             name: name.to_string(),
                             summary: tool_summary(name, &b["arguments"], cwd),
                             status: status_of(&results, tid),
+                            kind: None,
                         },
                         at.clone(),
                     ))
@@ -647,10 +660,277 @@ fn pi_entries(records: &[Value], cwd: Option<&Path>) -> Vec<Entry> {
     out
 }
 
+/// The `update` of an ACP `session/update` notification (or Grok's
+/// `_x.ai/session/update` extension).
+fn acp_update(r: &Value) -> Option<&Value> {
+    match r["method"].as_str()? {
+        "session/update" | "_x.ai/session/update" => {
+            Some(&r["params"]["update"]).filter(|u| u.is_object())
+        }
+        _ => None,
+    }
+}
+
+/// A line's `timestamp_us` as RFC 3339.
+fn acp_at(r: &Value) -> Option<String> {
+    let us = r["timestamp_us"].as_i64()?;
+    time::OffsetDateTime::from_unix_timestamp_nanos(i128::from(us) * 1000)
+        .ok()?
+        .format(&time::format_description::well_known::Rfc3339)
+        .ok()
+}
+
+/// A chunk's text: `content` is one content block (`{"type":"text",…}`).
+fn acp_text(update: &Value) -> &str {
+    update["content"]["text"].as_str().unwrap_or_default()
+}
+
+/// What a tool call and its updates say about it, by `toolCallId`.
+#[derive(Default)]
+struct AcpTool<'a> {
+    /// The ACP kind (`execute`, `read`, `edit`, …): sent on the call or on
+    /// one of its updates (Grok sends it on the first update).
+    kind: Option<&'a str>,
+    /// Whether `kind` is the standard ACP one rather than Grok's metadata.
+    standard_kind: bool,
+    /// The latest status (`pending`, `in_progress`, `completed`, `failed`).
+    status: Option<&'a str>,
+    /// The first non-empty `rawInput`, preferring the call's own.
+    input: Option<&'a Value>,
+}
+
+fn acp_tools(records: &[Value]) -> HashMap<&str, AcpTool<'_>> {
+    let mut tools: HashMap<&str, AcpTool> = HashMap::new();
+    for r in records {
+        let Some(u) = acp_update(r) else { continue };
+        if !matches!(
+            u["sessionUpdate"].as_str(),
+            Some("tool_call" | "tool_call_update")
+        ) {
+            continue;
+        }
+        let Some(id) = u["toolCallId"].as_str() else {
+            continue;
+        };
+        let t = tools.entry(id).or_default();
+        // Grok sends the standard `kind` on its first update; until then its
+        // own tool metadata stands in (it may say `write` where ACP says
+        // `edit`, so the standard one replaces it).
+        let kind = u["kind"].as_str().filter(|k| !k.is_empty());
+        if kind.is_some() && !t.standard_kind {
+            t.kind = kind;
+            t.standard_kind = true;
+        } else if t.kind.is_none() {
+            t.kind = u["_meta"]["x.ai/tool"]["kind"]
+                .as_str()
+                .filter(|k| !k.is_empty());
+        }
+        if let Some(status) = u["status"].as_str() {
+            t.status = Some(status);
+        }
+        let input = &u["rawInput"];
+        if t.input.is_none() && input.as_object().is_some_and(|o| !o.is_empty()) {
+            t.input = Some(input);
+        }
+    }
+    tools
+}
+
+/// [`tool_summary`], first trying the `rawInput` keys ACP tools use under
+/// names the existing rules don't know ("Run Command", "read_file", …).
+fn acp_summary(name: &str, kind: Option<&str>, input: &Value, cwd: Option<&Path>) -> String {
+    let s = |k: &str| input[k].as_str().filter(|v| !v.trim().is_empty());
+    // A search names what it looked for, not the folder it looked in.
+    let searched = (kind == Some("search"))
+        .then(|| {
+            s("pattern")
+                .map(|p| clip(&format!("\"{p}\"")))
+                .or_else(|| s("query").map(clip))
+        })
+        .flatten();
+    let known = if searched.is_some() {
+        searched
+    } else if let Some(c) = s("command") {
+        Some(clip(c.trim_start().lines().next().unwrap_or_default()))
+    } else if let Some(p) = s("file_path")
+        .or_else(|| s("path"))
+        .or_else(|| s("target_file"))
+    {
+        Some(clip(&rel_path(p, cwd)))
+    } else if let Some(p) = s("pattern") {
+        Some(clip(&format!("\"{p}\"")))
+    } else if let Some(q) = s("query") {
+        Some(clip(q))
+    } else {
+        s("url").map(host_of)
+    };
+    known.unwrap_or_else(|| tool_summary(name, input, cwd))
+}
+
+/// An Agent Client Protocol `session/update` log as entries: user, agent
+/// and thought chunks (consecutive ones of a kind merged), tool calls with
+/// the status of their latest update, and failed retries as notices.
+/// Everything else (plans, hooks, turn ends, Grok's memory updates) is
+/// skipped.
+fn acp_entries(records: &[Value], cwd: Option<&Path>) -> Vec<Entry> {
+    enum Item {
+        Text {
+            id: String,
+            kind: EntryKind,
+            text: String,
+            at: Option<String>,
+        },
+        Done(Entry),
+    }
+    let tools = acp_tools(records);
+    let mut items: Vec<Item> = Vec::new();
+    let mut emitted: HashSet<&str> = HashSet::new();
+    // The text item the previous line added to, when that line was a chunk:
+    // only a chunk right after it, of the same kind, continues it.
+    let mut open: Option<EntryKind> = None;
+    for (index, r) in records.iter().enumerate() {
+        let continues = open.take();
+        let Some(u) = acp_update(r) else { continue };
+        let id = || {
+            r["params"]["_meta"]["eventId"]
+                .as_str()
+                .map_or_else(|| format!("acp:{index}"), str::to_string)
+        };
+        match u["sessionUpdate"].as_str().unwrap_or_default() {
+            kind @ ("user_message_chunk" | "agent_message_chunk" | "agent_thought_chunk") => {
+                let kind = match kind {
+                    "user_message_chunk" => EntryKind::User,
+                    "agent_message_chunk" => EntryKind::Assistant,
+                    _ => EntryKind::Thinking,
+                };
+                let chunk = acp_text(u);
+                match items.last_mut() {
+                    Some(Item::Text { kind: k, text, .. })
+                        if continues == Some(kind) && *k == kind =>
+                    {
+                        text.push_str(chunk);
+                    }
+                    _ => items.push(Item::Text {
+                        id: id(),
+                        kind,
+                        text: chunk.to_string(),
+                        at: acp_at(r),
+                    }),
+                }
+                open = Some(kind);
+            }
+            "tool_call" => {
+                let Some(tid) = u["toolCallId"].as_str() else {
+                    continue;
+                };
+                // ACP lets an agent send a call again; the first one places it.
+                if !emitted.insert(tid) {
+                    continue;
+                }
+                let t = tools.get(tid);
+                let name = u["_meta"]["x.ai/tool"]["label"]
+                    .as_str()
+                    .or_else(|| u["title"].as_str())
+                    .filter(|n| !n.trim().is_empty())
+                    .unwrap_or("Tool");
+                let input = t.and_then(|t| t.input).unwrap_or(&Value::Null);
+                let kind = t.and_then(|t| t.kind);
+                let status = match t.and_then(|t| t.status) {
+                    Some("completed") => ToolStatus::Ok,
+                    Some("failed") => ToolStatus::Error,
+                    _ => ToolStatus::Pending,
+                };
+                items.push(Item::Done(tool_entry(
+                    id(),
+                    ToolLine {
+                        id: tid.to_string(),
+                        name: name.to_string(),
+                        summary: acp_summary(name, kind, input, cwd),
+                        status,
+                        kind: kind.map(str::to_string),
+                    },
+                    acp_at(r),
+                )));
+            }
+            "retry_state" if u["type"] == "failed" => {
+                let message = u["message"]
+                    .as_str()
+                    .filter(|m| !m.trim().is_empty())
+                    .unwrap_or("The request failed");
+                items.push(Item::Done(notice_entry(
+                    id(),
+                    &capped(message, THINKING_CAP),
+                    acp_at(r),
+                )));
+            }
+            _ => {}
+        }
+    }
+    items
+        .into_iter()
+        .filter_map(|item| match item {
+            Item::Done(e) => Some(e),
+            Item::Text {
+                id,
+                kind: EntryKind::Thinking,
+                text,
+                at,
+            } => (!text.trim().is_empty()).then(|| thinking_entry(id, &text, None, at)),
+            Item::Text { id, kind, text, at } => text_entry(id, kind, &text, at),
+        })
+        .collect()
+}
+
+/// An ACP tool's result: the content of its last update that finished it
+/// (`completed` or `failed`), and for an `execute` tool the command it ran.
+/// `None` while it is still pending or running.
+fn acp_tool_result(text: &str, tool_id: &str) -> Option<ToolResult> {
+    let records = parse_lines(text);
+    let t = acp_tools(&records).remove(tool_id)?;
+    let last = records
+        .iter()
+        .rev()
+        .filter_map(acp_update)
+        .filter(|u| u["sessionUpdate"] == "tool_call_update" || u["sessionUpdate"] == "tool_call")
+        .find(|u| {
+            u["toolCallId"] == tool_id
+                && matches!(u["status"].as_str(), Some("completed" | "failed"))
+        })?;
+    let input = (t.kind == Some("execute"))
+        .then(|| t.input.and_then(|i| i["command"].as_str()))
+        .flatten()
+        .map(|c| capped(c, RESULT_CAP));
+    let full = last["content"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter_map(|item| match item["type"].as_str() {
+            Some("content") => item["content"]["text"].as_str().map(str::to_string),
+            Some("text") => item["text"].as_str().map(str::to_string),
+            Some("diff") => {
+                let path = item["path"].as_str().unwrap_or_default();
+                let new = item["newText"].as_str().unwrap_or_default();
+                Some(format!("{path}\n{new}"))
+            }
+            _ => None,
+        })
+        .collect::<Vec<_>>()
+        .join("\n");
+    Some(ToolResult {
+        text: cut(&full, RESULT_CAP).to_string(),
+        is_error: last["status"] == "failed",
+        truncated: full.len() > RESULT_CAP,
+        input,
+    })
+}
+
 /// Full result text and, where available, the executed input, capped separately.
 pub fn tool_result(kind: TranscriptKind, text: &str, tool_id: &str) -> Option<ToolResult> {
     if kind == TranscriptKind::Shell {
         return crate::shell::tool_result(text, tool_id);
+    }
+    if kind == TranscriptKind::Acp {
+        return acp_tool_result(text, tool_id);
     }
     let mut input = None;
     for r in parse_lines(text) {
@@ -702,7 +982,7 @@ pub fn tool_result(kind: TranscriptKind, text: &str, tool_id: &str) -> Option<To
                     r["message"]["isError"].as_bool().unwrap_or(false),
                 )
             }
-            TranscriptKind::Shell => unreachable!("handled above"),
+            TranscriptKind::Acp | TranscriptKind::Shell => unreachable!("handled above"),
         };
         let full = result_text(&content);
         let truncated = full.len() > RESULT_CAP;
@@ -1093,8 +1373,238 @@ mod tests {
         }
     }
 
+    const GROK: &str = include_str!("../tests/fixtures/grok-updates.jsonl");
+
+    #[test]
+    fn acp_entries_from_a_grok_session() {
+        let e = parse_entries(
+            TranscriptKind::Acp,
+            GROK,
+            Some(Path::new("/home/user/project")),
+        );
+        let got: Vec<_> = e
+            .iter()
+            .map(|e| match &e.tool {
+                Some(t) => (
+                    e.kind,
+                    format!(
+                        "{} | {} | {:?} | {}",
+                        t.name,
+                        t.summary,
+                        t.status,
+                        t.kind.as_deref().unwrap_or("-")
+                    ),
+                ),
+                None => (e.kind, e.text.clone().unwrap_or_default()),
+            })
+            .collect();
+        let t = |s: &str| (EntryKind::Tool, s.to_string());
+        assert_eq!(
+            got,
+            [
+                (EntryKind::User, "fix the failing test".to_string()),
+                (
+                    EntryKind::Thinking,
+                    "The test expects the sum, so the sign is wrong.".to_string()
+                ),
+                (
+                    EntryKind::Assistant,
+                    "I will check the repository first.".to_string()
+                ),
+                t("Run Command | git status | Ok | execute"),
+                t("Read | src/math.rs | Ok | read"),
+                t("Edit | src/math.rs | Ok | edit"),
+                t("Write | inside.txt | Error | edit"),
+                (
+                    EntryKind::Assistant,
+                    "Fixed: `add` now returns the sum and the test passes.".to_string()
+                ),
+                (
+                    EntryKind::Notice,
+                    "API error (status 402 Payment Required): Grok Build usage balance exhausted"
+                        .to_string()
+                ),
+                t("Run Command | cargo test | Pending | execute"),
+            ]
+        );
+        // Ids are the events' own, times are RFC 3339, and a tool line keeps
+        // the call's id for its result.
+        assert_eq!(e[0].id, "sess-0001-2");
+        assert!(
+            e.iter()
+                .all(|e| e.at.as_deref().is_some_and(|at| at.starts_with("2026-"))),
+            "{e:?}"
+        );
+        assert_eq!(e[3].tool.as_ref().unwrap().id, "call-id0002-0");
+        let ids: HashSet<_> = e.iter().map(|e| e.id.as_str()).collect();
+        assert_eq!(ids.len(), e.len(), "ids are unique");
+    }
+
+    #[test]
+    fn acp_merges_consecutive_chunks_of_one_kind() {
+        let line = |n: usize, update: Value| {
+            json!({"timestamp_us": 1_796_000_000_000_000_i64 + n as i64, "method": "session/update",
+                "params": {"sessionId": "s", "update": update, "_meta": {"eventId": format!("e{n}")}}})
+            .to_string()
+        };
+        let chunk = |kind: &str, text: &str| json!({"sessionUpdate": kind, "content": {"type": "text", "text": text}});
+        let hook = json!({"sessionUpdate": "hook_execution", "event_name": "pre_tool_use"});
+        let log = [
+            line(1, chunk("agent_thought_chunk", "Reading ")),
+            line(2, chunk("agent_thought_chunk", "the test.")),
+            line(3, chunk("agent_message_chunk", "Hel")),
+            line(4, chunk("agent_message_chunk", "lo.")),
+            line(5, hook),
+            line(6, chunk("agent_message_chunk", "Again.")),
+            line(7, json!({"sessionUpdate": "unknown_thing"})),
+            line(8, chunk("user_message_chunk", "next")),
+        ]
+        .join("\n");
+        let e = parse_entries(TranscriptKind::Acp, &log, None);
+        let got: Vec<_> = e
+            .iter()
+            .map(|e| (e.id.as_str(), e.kind, e.text.as_deref().unwrap_or_default()))
+            .collect();
+        assert_eq!(
+            got,
+            [
+                ("e1", EntryKind::Thinking, "Reading the test."),
+                ("e3", EntryKind::Assistant, "Hello."),
+                ("e6", EntryKind::Assistant, "Again."),
+                ("e8", EntryKind::User, "next"),
+            ]
+        );
+    }
+
+    #[test]
+    fn acp_tool_name_falls_back_to_the_title_and_a_line_index_id() {
+        let log = r#"{"method":"session/update","params":{"update":{"sessionUpdate":"tool_call","toolCallId":"t1","title":"fetch","kind":"fetch","status":"pending","rawInput":{"url":"https://docs.rs/x"}}}}
+{"method":"session/update","params":{"update":{"sessionUpdate":"tool_call_update","toolCallId":"t1","status":"in_progress"}}}
+{"method":"session/update","params":{"update":{"sessionUpdate":"tool_call_update","toolCallId":"orphan","status":"completed"}}}"#;
+        let e = parse_entries(TranscriptKind::Acp, log, None);
+        assert_eq!(
+            e.len(),
+            1,
+            "an update for a call outside the window adds nothing"
+        );
+        assert_eq!(e[0].id, "acp:0");
+        let t = e[0].tool.as_ref().unwrap();
+        assert_eq!(
+            (
+                t.name.as_str(),
+                t.summary.as_str(),
+                t.status,
+                t.kind.as_deref()
+            ),
+            ("fetch", "docs.rs", ToolStatus::Pending, Some("fetch"))
+        );
+    }
+
+    #[test]
+    fn acp_kind_comes_from_grok_metadata_before_the_first_update() {
+        let log = r#"{"method":"session/update","params":{"update":{"sessionUpdate":"tool_call","toolCallId":"t1","title":"run_terminal_command","rawInput":{"command":"git status"},"_meta":{"x.ai/tool":{"kind":"execute","label":"Run Command"}}}}}"#;
+        let e = parse_entries(TranscriptKind::Acp, log, None);
+        let t = e[0].tool.as_ref().unwrap();
+        assert_eq!(t.kind.as_deref(), Some("execute"));
+        assert_eq!(t.summary, "git status");
+    }
+
+    #[test]
+    fn acp_search_is_summarized_by_its_pattern_not_its_folder() {
+        let log = r#"{"method":"session/update","params":{"update":{"sessionUpdate":"tool_call","toolCallId":"t1","title":"grep","rawInput":{"pattern":"credit","path":"/home/user/project/docs"},"_meta":{"x.ai/tool":{"kind":"search","label":"Search"}}}}}
+{"method":"session/update","params":{"update":{"sessionUpdate":"tool_call","toolCallId":"t2","title":"read_file","rawInput":{"path":"/home/user/project/docs/a.md"},"_meta":{"x.ai/tool":{"kind":"read","label":"Read"}}}}}"#;
+        let e = parse_entries(
+            TranscriptKind::Acp,
+            log,
+            Some(Path::new("/home/user/project")),
+        );
+        let summaries: Vec<_> = e
+            .iter()
+            .filter_map(|e| e.tool.as_ref())
+            .map(|t| t.summary.as_str())
+            .collect();
+        assert_eq!(summaries, ["\"credit\"", "docs/a.md"]);
+    }
+
+    #[test]
+    fn acp_tool_result_waits_for_a_finished_status() {
+        let log = r#"{"method":"session/update","params":{"update":{"sessionUpdate":"tool_call","toolCallId":"t1","kind":"execute","status":"pending","rawInput":{"command":"sleep 9"}}}}
+{"method":"session/update","params":{"update":{"sessionUpdate":"tool_call_update","toolCallId":"t1","status":"in_progress","content":[{"type":"content","content":{"type":"text","text":"half"}}]}}}"#;
+        assert!(tool_result(TranscriptKind::Acp, log, "t1").is_none());
+    }
+
+    #[test]
+    fn tool_kind_is_only_set_for_acp_and_left_out_of_other_readers_json() {
+        let cases = [
+            parse_entries(TranscriptKind::ClaudeCode, CLAUDE, None),
+            parse_entries(TranscriptKind::Pi, PI, None),
+            parse_entries(
+                TranscriptKind::Codex,
+                r#"{"type":"response_item","payload":{"type":"function_call","call_id":"c","name":"exec_command","arguments":"{}"}}"#,
+                None,
+            ),
+            parse_entries(
+                TranscriptKind::OpenCode,
+                r#"{"id":"o","kind":"tool","tool":{"id":"t","name":"bash","summary":"ls","status":"ok"}}"#,
+                None,
+            ),
+        ];
+        for entries in cases {
+            let tools: Vec<_> = entries.iter().filter_map(|e| e.tool.as_ref()).collect();
+            assert!(!tools.is_empty());
+            for t in tools {
+                assert_eq!(t.kind, None);
+                let v = serde_json::to_value(t).unwrap();
+                assert!(v.get("kind").is_none(), "{v}");
+            }
+        }
+    }
+
+    #[test]
+    fn acp_tool_results_show_the_command_and_the_output() {
+        let run = tool_result(TranscriptKind::Acp, GROK, "call-id0002-0").unwrap();
+        assert_eq!(run.input.as_deref(), Some("git status"));
+        assert_eq!(
+            run.text,
+            "On branch main\nnothing to commit, working tree clean"
+        );
+        assert!(!run.is_error && !run.truncated);
+
+        let edit = tool_result(TranscriptKind::Acp, GROK, "call-id0005-171").unwrap();
+        assert_eq!(edit.input, None, "only execute tools have a command");
+        assert_eq!(
+            edit.text,
+            "/home/user/project/src/math.rs\nfn add(a: i32, b: i32) -> i32 {\n    a + b\n}"
+        );
+
+        let failed = tool_result(TranscriptKind::Acp, GROK, "call-id0007-1").unwrap();
+        assert!(failed.is_error);
+        assert_eq!(failed.text, "Tool `write` failed: permission denied");
+
+        // Still running, and unknown.
+        assert!(tool_result(TranscriptKind::Acp, GROK, "call-id0010-1").is_none());
+        assert!(tool_result(TranscriptKind::Acp, GROK, "nope").is_none());
+
+        // Capped like the other readers.
+        let big = "y".repeat(200 * 1024);
+        let log = [
+            json!({"method":"session/update","params":{"update":{"sessionUpdate":"tool_call","toolCallId":"b","kind":"execute","rawInput":{"command":"yes"}}}}),
+            json!({"method":"session/update","params":{"update":{"sessionUpdate":"tool_call_update","toolCallId":"b","status":"completed","content":[{"type":"content","content":{"type":"text","text":big}}]}}}),
+        ]
+        .map(|v| v.to_string())
+        .join("\n");
+        let r = tool_result(TranscriptKind::Acp, &log, "b").unwrap();
+        assert_eq!(r.text.len(), 64 * 1024);
+        assert!(r.truncated);
+        assert_eq!(r.input.as_deref(), Some("yes"));
+    }
+
     #[test]
     fn unknown_kinds_unsupported() {
+        assert_eq!(
+            TranscriptKind::from_agent_kind("grok"),
+            Some(TranscriptKind::Acp)
+        );
         assert_eq!(TranscriptKind::from_agent_kind("kimi"), None);
         assert_eq!(
             TranscriptKind::from_agent_kind("codex"),

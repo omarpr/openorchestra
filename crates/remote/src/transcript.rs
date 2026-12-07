@@ -215,6 +215,34 @@ fn find_cwd(text: &str) -> Option<PathBuf> {
         .find_map(|v| v["cwd"].as_str().map(PathBuf::from))
 }
 
+/// The working directory of a Grok session, whose records carry none: Grok
+/// keeps `<root>/<percent-encoded cwd>/<session id>/updates.jsonl`, so it is
+/// the session folder's parent, decoded. `None` unless that decodes to an
+/// absolute path.
+fn acp_session_cwd(path: &Path) -> Option<PathBuf> {
+    let name = path.parent()?.parent()?.file_name()?.to_str()?;
+    let decoded = PathBuf::from(percent_decode(name)?);
+    decoded.is_absolute().then_some(decoded)
+}
+
+/// `%XX` escapes decoded; `None` for a malformed escape or invalid UTF-8.
+fn percent_decode(s: &str) -> Option<String> {
+    let bytes = s.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'%' {
+            let hex = std::str::from_utf8(bytes.get(i + 1..i + 3)?).ok()?;
+            out.push(u8::from_str_radix(hex, 16).ok()?);
+            i += 3;
+        } else {
+            out.push(bytes[i]);
+            i += 1;
+        }
+    }
+    String::from_utf8(out).ok()
+}
+
 type Sig = (u64, Option<SystemTime>);
 
 enum Loaded {
@@ -243,7 +271,10 @@ fn load(path: &Path, kind: TranscriptKind, last: Option<Sig>, cwd: Option<PathBu
     let Ok(text) = read_capped(path, READ_CAP) else {
         return Loaded::Unreadable(Some(sig));
     };
-    let cwd = cwd.or_else(|| find_cwd(&text));
+    let cwd = cwd.or_else(|| find_cwd(&text)).or_else(|| match kind {
+        TranscriptKind::Acp => acp_session_cwd(path),
+        _ => None,
+    });
     let entries = conversation::parse_entries(kind, &text, cwd.as_deref());
     Loaded::Entries { sig, cwd, entries }
 }
@@ -454,6 +485,7 @@ mod tests {
                 name: "Read".to_string(),
                 summary: String::new(),
                 status,
+                kind: None,
             }),
             duration_ms: None,
             at: None,
@@ -748,6 +780,60 @@ mod tests {
         let (win, _rx) = tail.subscribe();
         let t = win.iter().find_map(|e| e.tool.as_ref()).unwrap();
         assert!(t.summary.contains("src/a.rs") && !t.summary.contains("/repo/"));
+    }
+
+    // Unix paths: Grok's encoding of a Windows cwd is unknown.
+    #[cfg(unix)]
+    #[test]
+    fn acp_session_cwd_comes_from_the_session_folder() {
+        let p = Path::new("/h/.grok/sessions/%2Fhome%2Fuser%2Fmy%20project/01ab/updates.jsonl");
+        assert_eq!(
+            acp_session_cwd(p),
+            Some(PathBuf::from("/home/user/my project"))
+        );
+        // Not an absolute path once decoded, or a malformed escape.
+        assert_eq!(
+            acp_session_cwd(Path::new("/h/sessions/project/01ab/updates.jsonl")),
+            None
+        );
+        assert_eq!(
+            acp_session_cwd(Path::new("/h/sessions/%2Fa%2/01ab/updates.jsonl")),
+            None
+        );
+        assert_eq!(
+            acp_session_cwd(Path::new("/h/sessions/%2Fa%zz/01ab/updates.jsonl")),
+            None
+        );
+        assert_eq!(acp_session_cwd(Path::new("updates.jsonl")), None);
+    }
+
+    // Unix paths: Grok's encoding of a Windows cwd is unknown.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn acp_cwd_from_the_session_folder_relativizes_tool_paths() {
+        let d = TempDir::new().unwrap();
+        let cwd = d.path().join("work tree");
+        let encoded = cwd
+            .to_str()
+            .unwrap()
+            .replace('%', "%25")
+            .replace('/', "%2F")
+            .replace(' ', "%20");
+        let dir = d.path().join("sessions").join(encoded).join("01ab");
+        fs::create_dir_all(&dir).unwrap();
+        let p = dir.join("updates.jsonl");
+        let file = cwd.join("src/math.rs");
+        append(
+            &p,
+            &serde_json::json!({"method":"session/update","params":{"update":{
+                "sessionUpdate":"tool_call","toolCallId":"t1","title":"read_file",
+                "rawInput":{"file_path": file.to_str().unwrap()}}}})
+            .to_string(),
+        );
+        let tail = Transcripts::new().get(p, TranscriptKind::Acp).await;
+        let (win, _rx) = tail.subscribe();
+        let t = win.iter().find_map(|e| e.tool.as_ref()).unwrap();
+        assert_eq!(t.summary, "src/math.rs");
     }
 
     #[tokio::test]
