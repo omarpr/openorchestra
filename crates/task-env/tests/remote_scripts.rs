@@ -113,7 +113,10 @@ compose)
   cmd=$1
   shift
   case $cmd in
-  version) echo "Docker Compose version v2.29.1" ;;
+  version)
+    # compose.version: the version this "machine" has.
+    v=$(cat "$S/compose.version" 2>/dev/null || echo 2.29.1)
+    if has --short "$@"; then echo "$v"; else echo "Docker Compose version v$v"; fi ;;
   ls)
     [ -f "$S/ls.fail" ] && { echo "compose ls failed" >&2; exit 1; }
     for a in "$@"; do case $a in name=*) n=${a#name=^}; n=${n%\$} ;; esac; done
@@ -141,6 +144,8 @@ compose)
     echo "$P web 127.0.0.1:$(cut -d: -f2 "$D/port" 2>/dev/null || echo 32768)->3000" >> "$D/publishers"
     echo "$P db :0->5432" >> "$D/publishers"
     [ -f "$S/publish.extra" ] && sed "s/^/$P /" "$S/publish.extra" >> "$D/publishers"
+    # up.partial: up started the stack, then failed.
+    [ -f "$S/up.partial" ] && { echo "dependency failed to start: container $P-web-1 is unhealthy" >&2; exit 1; }
     echo "Container $P-web-1  Started" >&2 ;;
   ps)
     [ -f "$S/ps.fail" ] && { echo "compose ps failed" >&2; exit 1; }
@@ -371,18 +376,30 @@ impl Env {
     }
 
     /// Run a script to the end: (exit code, output).
+    /// Runs a script to its end. One still running after 60 s (a start
+    /// that got past where it should have failed) is ended and fails the
+    /// test, instead of hanging it.
     fn run_with(&self, script: &Path, extra: &[(&str, &str)], remove: &[&str]) -> (i32, String) {
-        let out = self
-            .command(script, extra, remove)
-            .stdin(Stdio::null())
-            .output()
-            .unwrap();
-        let text = format!(
-            "{}{}",
-            String::from_utf8_lossy(&out.stdout),
-            String::from_utf8_lossy(&out.stderr)
+        let path = self.root.join("run.txt");
+        let out = fs::File::create(&path).unwrap();
+        let mut child = Start(
+            self.command(script, extra, remove)
+                .stdin(Stdio::null())
+                .stdout(out.try_clone().unwrap())
+                .stderr(out)
+                .process_group(0)
+                .spawn()
+                .unwrap(),
         );
-        (out.status.code().unwrap_or(-1), text)
+        let code = wait_exit(&mut child, 60);
+        let text = fs::read_to_string(&path).unwrap_or_default();
+        match code {
+            Some(code) => (code, text),
+            None => {
+                end(&mut child);
+                panic!("{} still ran after 60 s:\n{text}", script.display());
+            }
+        }
     }
     fn run(&self, script: &Path, extra: &[(&str, &str)]) -> (i32, String) {
         self.run_with(script, extra, &[])
@@ -1275,8 +1292,8 @@ fn a_machine_without_rsync_or_compose_says_so() {
     let env = env();
     // The "machine" shares this PATH: hide docker's compose plugin.
     let body = STUB_DOCKER.replace(
-        "  version) echo \"Docker Compose version v2.29.1\" ;;",
-        "  version) echo \"docker: 'compose' is not a docker command.\" >&2; exit 1 ;;",
+        "  version)\n",
+        "  version) echo \"docker: 'compose' is not a docker command.\" >&2; exit 1 ;;\n  xversion)\n",
     );
     write_exe(&env.stub.join("bin/docker"), &body);
     let (code, out) = env.run(&env.start, &[]);
@@ -1466,7 +1483,14 @@ fn nothing_left_after_a_drop_is_ended() {
         end(&mut child);
     }
     assert_eq!(code, Some(0), "{}", env.output());
-    assert!(env.report().ends_with("id=\ngone=1\n"), "{}", env.report());
+    // Ended, without the retrying note or stale.
+    assert!(
+        env.report().ends_with(&format!(
+            "disconnected=0\nstale=0\nnote=nothing of {NAME} was left on build-box\nid=\ngone=1\n"
+        )),
+        "{}",
+        env.report()
+    );
     assert!(env.nothing_on_the_machine(), "the copy was not made again");
 }
 
@@ -1898,4 +1922,148 @@ fn a_start_dropped_while_running_is_ended_with_its_group() {
             .success()
     });
     assert!(gone, "the start's group outlived it");
+}
+
+// ---- final review fixes -------------------------------------------------------
+
+const UP_FAILED: &str =
+    "docker compose up failed on build-box: dependency failed to start: container oo-t-web-web-1 is unhealthy";
+const DB_OPEN: &str = "service db publishes port 5432 on build-box's network. openOrchestra keeps environments private: remove that port.";
+
+#[test]
+fn an_up_that_fails_still_checks_the_ports_and_takes_an_open_stack_down() {
+    let env = env();
+    env.set("up.partial", "");
+    env.set("publish.extra", "db 0.0.0.0:5432->5432\n");
+    let (code, out) = env.run(&env.start, &[]);
+    assert_eq!(code, 1, "{out}");
+    assert!(
+        env.report()
+            .ends_with(&format!("note={UP_FAILED}; {DB_OPEN}\n")),
+        "{}",
+        env.report()
+    );
+    assert!(env
+        .stub_file("docker.calls")
+        .contains("down --remove-orphans"));
+    assert!(
+        env.docker("containers").trim().is_empty(),
+        "the stack is down"
+    );
+    assert_eq!(env.forwards(), "", "no link");
+}
+
+#[test]
+fn an_up_that_fails_and_a_check_that_cannot_run_takes_the_stack_down() {
+    let env = env();
+    env.set("up.partial", "");
+    env.set("ps.fail", "");
+    let (code, out) = env.run(&env.start, &[]);
+    assert_eq!(code, 1, "{out}");
+    assert!(
+        env.report().ends_with(&format!(
+            "note={UP_FAILED}; could not check the ports the stack publishes on build-box: compose ps failed\n"
+        )),
+        "{}",
+        env.report()
+    );
+    assert!(
+        env.docker("containers").trim().is_empty(),
+        "the stack is down"
+    );
+}
+
+#[test]
+fn an_up_that_fails_with_only_private_ports_leaves_the_stack_for_stop() {
+    let env = env();
+    env.set("up.partial", "");
+    let (code, out) = env.run(&env.start, &[]);
+    assert_eq!(code, 1, "{out}");
+    assert!(
+        env.report().ends_with(&format!("note={UP_FAILED}\n")),
+        "{}",
+        env.report()
+    );
+    assert!(!env.stub_file("docker.calls").contains(" down"));
+    assert!(env.docker("containers").contains("web running"));
+}
+
+#[test]
+fn a_stack_that_cannot_be_taken_down_says_it_may_still_be_up() {
+    let env = env();
+    env.set("publish.extra", "db 0.0.0.0:5432->5432\n");
+    env.set("down.fail", "");
+    let (code, out) = env.run(&env.start, &[]);
+    assert_eq!(code, 1, "{out}");
+    assert!(
+        env.report().ends_with(&format!(
+            "note={DB_OPEN} The stack may still be up on build-box: Stop removes it.\n"
+        )),
+        "{}",
+        env.report()
+    );
+}
+
+#[test]
+fn a_compose_older_than_2_24_4_fails_before_up() {
+    for (has, shown) in [("2.20.2", "2.20.2"), ("v2.24.3-desktop.1", "2.24.3")] {
+        let env = env();
+        env.set("compose.version", has);
+        let (code, out) = env.run(&env.start, &[]);
+        assert_eq!(code, 1, "{out}");
+        assert!(
+            env.report().ends_with(&format!(
+                "note=Docker Compose {shown} is too old: 2.24.4 or later is needed\n"
+            )),
+            "{}",
+            env.report()
+        );
+        assert!(!env.stub_file("docker.calls").contains(" up "), "{has}");
+    }
+}
+
+/// A function of the start script, by name.
+fn start_function(name: &str) -> String {
+    let from = REMOTE_START
+        .find(&format!("\n{name}() {{\n"))
+        .unwrap_or_else(|| panic!("no {name}"));
+    let body = &REMOTE_START[from + 1..];
+    body[..body.find("\n}\n").unwrap() + 3].to_string()
+}
+
+// The same reading as Settings' compose_version and compose_new_enough
+// (crates/harness-app/src/workspace/environments_machine.rs).
+#[test]
+fn the_start_reads_the_compose_version_as_settings_does() {
+    let functions = start_function("compose_version") + &start_function("compose_new_enough");
+    for (text, want) in [
+        ("v2.29.1", "2.29.1 new"),
+        ("2.29.1-desktop.1", "2.29.1 new"),
+        ("2.24.4+ds1-0ubuntu1", "2.24.4 new"),
+        ("Docker Compose version v2.20.2", "2.20.2 old"),
+        ("2.24.3", "2.24.3 old"),
+        ("2.24.4", "2.24.4 new"),
+        ("2.25", "2.25.0 new"),
+        ("3", "3.0.0 new"),
+        ("1.29.2", "1.29.2 old"),
+        ("v2.024.04", "2.24.4 new"),
+        ("junk", "none"),
+        ("", "none"),
+    ] {
+        let out = Command::new("/bin/bash")
+            .arg("-c")
+            .arg(format!(
+                "{functions}\nif v=$(compose_version \"$1\"); then \
+                 if compose_new_enough \"$v\"; then echo \"$v new\"; else echo \"$v old\"; fi; \
+                 else echo none; fi"
+            ))
+            .args(["-", text])
+            .output()
+            .unwrap();
+        assert_eq!(
+            String::from_utf8_lossy(&out.stdout).trim(),
+            want,
+            "{text:?}"
+        );
+    }
 }

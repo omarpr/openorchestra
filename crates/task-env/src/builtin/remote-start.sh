@@ -574,6 +574,53 @@ stack_down() {
 		printf '%s\n' '"${compose[@]}" down --remove-orphans'
 	} | in_tab
 }
+# Checks the ports the stack publishes. When one is off the machine's
+# 127.0.0.1, or the check cannot run, it takes the stack down, sets
+# PORTS_NOTE to what was open (and whether the stack may still be up), and
+# returns 1. Used after up, whether up worked or not.
+ports_private() {
+	local why
+	check_publishers
+	case $? in
+	0) return 0 ;;
+	1) why=$PUBLISHED ;;
+	*) why="could not check the ports the stack publishes on $MNAME: $(last_line "$ERR" "no answer")" ;;
+	esac
+	stack_down || why="${why%.}. The stack may still be up on $MNAME: Stop removes it."
+	PORTS_NOTE=$why
+	return 1
+}
+
+# ---- The Docker Compose version -------------------------------------------------
+# The override's !override and !reset need Docker Compose 2.24.4 or later
+# (Settings' MIN_COMPOSE; its Test connection says the same).
+# Prints the version in $1 as a.b.c, read as Settings reads it: the first
+# word that starts with a digit after an optional v, each part's leading
+# digits, a missing part 0. Returns 1 when there is none.
+compose_version() {
+	local w v='' a b c words
+	read -r -a words <<<"$1"
+	for w in "${words[@]}"; do
+		w=${w#v}
+		case $w in [0-9]*)
+			v=$w
+			break
+			;;
+		esac
+	done
+	[ -n "$v" ] || return 1
+	IFS=. read -r a b c _ <<<"$v"
+	a=${a%%[!0-9]*}
+	b=${b%%[!0-9]*}
+	c=${c%%[!0-9]*}
+	printf '%d.%d.%d\n' "$((10#$a))" "$((10#${b:-0}))" "$((10#${c:-0}))"
+}
+# Whether version a.b.c ($1) is 2.24.4 or later.
+compose_new_enough() {
+	local a b c
+	IFS=. read -r a b c <<<"$1"
+	[ "$a" -gt 2 ] || { [ "$a" -eq 2 ] && { [ "$b" -gt 24 ] || { [ "$b" -eq 24 ] && [ "$c" -ge 4 ]; }; }; }
+}
 
 # ---- The link -------------------------------------------------------------------
 TUNNEL=''
@@ -849,6 +896,8 @@ close_master() {
 on_gone() {
 	say "nothing of $NAME is left on $MNAME"
 	report "disconnected=0"
+	report "stale=0"
+	report "note=nothing of $NAME was left on $MNAME"
 	report "id="
 	report "gone=1"
 	exit 0
@@ -942,22 +991,26 @@ connect_first
 report "id=$NAME@$HOST"
 
 say "preparing $FOLDER on $MNAME"
-{
+out=$({
 	remote_path
 	printf 'COPY=%s\nOWN=%s\n' "$(sq "$COPY")" "$(sq "$OWN")"
 	cat <<'EOF'
 cd || exit 1
 command -v rsync >/dev/null 2>&1 || exit 11
-docker compose version >/dev/null 2>&1 || exit 12
+v=$(docker compose version --short 2>/dev/null) || v=$(docker compose version 2>/dev/null) || exit 12
 mkdir -p -- "$COPY" "$OWN" || exit 13
+printf 'compose %s\n' "$v" | head -n 1
 EOF
-} | on_machine
+} | on_machine)
 case $? in
 0) ;;
 11) fail "rsync not found on $MNAME: install it there" ;;
 12) fail "docker compose not found on $MNAME" ;;
 *) fail "could not prepare $FOLDER on $MNAME: $(last_line "$ERR" "no message")" ;;
 esac
+out=$(printf '%s\n' "$out" | sed -n 's/^compose //p')
+version=$(compose_version "$out") || fail "could not read the Docker Compose version on $MNAME: ${out:-no answer}"
+compose_new_enough "$version" || fail "Docker Compose $version is too old: 2.24.4 or later is needed"
 OO_RSYNC_DIR=$OWN rsync -a -e "$CTL_DIR/rsh" "$OVERRIDE" oo-remote:./ 2>"$ERR" ||
 	fail "could not send the compose override to $MNAME: $(last_line "$ERR" "rsync failed")"
 
@@ -978,24 +1031,16 @@ done
 
 while standing_down; do pause "$TICK"; done
 say "starting the stack on $MNAME"
-{
+if ! {
 	compose_script
 	printf '%s\n' '"${compose[@]}" up -d --build --remove-orphans'
-} | in_tab || fail "docker compose up failed on $MNAME: $(last_line "$ERR" "no message")"
-
-check_publishers
-case $? in
-0) ;;
-1)
-	stack_down
-	fail "$PUBLISHED"
-	;;
-*)
-	why=$(last_line "$ERR" "no answer")
-	stack_down
-	fail "could not check the ports the stack publishes on $MNAME: $why"
-	;;
-esac
+} | in_tab; then
+	# What did start may publish a port all the same.
+	why=$(last_line "$ERR" "no message")
+	ports_private || fail "docker compose up failed on $MNAME: $why; $PORTS_NOTE"
+	fail "docker compose up failed on $MNAME: $why"
+fi
+ports_private || fail "$PORTS_NOTE"
 
 link_up
 say "the link is http://localhost:$PORT"

@@ -828,6 +828,16 @@ fn rsync_version(text: &str) -> Option<String> {
 mod tests {
     use super::*;
 
+    #[test]
+    fn the_start_script_needs_the_same_compose_as_test_connection() {
+        let floor = format!("is too old: {} or later is needed", version_text(MIN_COMPOSE));
+        assert!(
+            task_env::REMOTE_START.contains(&floor),
+            "remote-start.sh checks another Compose floor than Test connection"
+        );
+    }
+
+
     const KNOWN: &str = "/Users/me/.openorchestra/environments/known_hosts";
 
     fn exited(code: i32, stdout: &str, stderr: &str) -> Ran {

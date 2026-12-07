@@ -68,7 +68,9 @@ Connected. Docker Compose 2.29.1, rsync 3.2.7
   as is).
 - **Save** writes `<data_dir>/environments/machine.json` (see Approach). A
   host with characters outside `[A-Za-z0-9._@:-]`, a port outside 1 to
-  65535, or a folder with a newline is refused with a note under the field.
+  65535, or a folder with characters the shipped scripts refuse (anything
+  but `[A-Za-z0-9._/-]`, a leading `-`; a leading `~` or `~/` means the
+  home) is refused with a note under the field.
 - **Test connection** runs off the UI thread with the same SSH options the
   environment uses (Approach, "SSH"). It checks, in order: SSH connects (key
   or agent only, never a password prompt); `bash`, `rsync` and
@@ -145,9 +147,12 @@ volumes and the copy on build-box.
 - The user, host, port (when not 22) and folder are the ones this Start will
   use: Settings' machine for a closed record, the record's own copy for an
   open one (Failed, Left running).
-- The warning line appears for each `env_file` path in the compose files,
-  and for a root `.env`, that git ignores or that is missing ("…, which is
-  missing, so …"). It is advice; Start is still allowed.
+- The warning line appears for each `env_file` path in the compose files
+  that git ignores or that is missing ("…, which is missing, so …"), and
+  for a root `.env` that git ignores. A missing root `.env` is warned about
+  only when a compose file uses a variable, since compose reads it only to
+  fill variables (amended while building). It is advice; Start is still
+  allowed.
 - **Send and start** starts with exactly the machine, folder and compose
   analysis the dialog showed (they are captured when the dialog opens and
   handed to Start, not read again). **Don't start**, Escape or closing the
@@ -549,18 +554,18 @@ build-box.local changed. If that is expected, remove its line from
 Automated (`cargo test` at the root and, separately, in
 `crates/harness-app`; no `cargo fmt` in harness-app; clippy as CI runs it):
 
-- [ ] `task-env` `compose.rs`: every rule of "Which service the link goes
+- [x] `task-env` `compose.rs`: every rule of "Which service the link goes
       to", the port syntaxes, labels as map and list, `${VAR:-d}`, the
       override text (`!reset` on every service with ports, `!override` with
       `127.0.0.1::<target>` on the linked one), `network_mode: host`
       refused, the `.env` and `env_file` warnings.
-- [ ] `task-env` `state.rs`: Disconnected precedence (runner alive or
+- [x] `task-env` `state.rs`: Disconnected precedence (runner alive or
       launching), `disconnected=1` with a dead runner is Left running,
       Stopping wins, the mark is Amber; `report.rs` parses `disconnected`.
-- [ ] `task-env` `machine.rs`: validation, save and load under the lock, an
+- [x] `task-env` `machine.rs`: validation, save and load under the lock, an
       unreadable file is not overwritten, `ssh_args` matches the scripts'
       option list.
-- [ ] Script tests in the style of `crates/worktrees/tests/sbx_scripts.rs`
+- [x] Script tests in the style of `crates/worktrees/tests/sbx_scripts.rs`
       (stub `ssh` that runs the remote side locally with `HOME` set to a
       folder, real `rsync` when present, stub `docker` recording calls and
       holding project state), covering: first start sends the files and runs
@@ -575,12 +580,13 @@ Automated (`cargo test` at the root and, separately, in
       and brings the stack down; stop removes and checks, fails without
       `gone` when the machine is unreachable and finishes within 60 s; a
       host-key failure exits non-zero; HUP leaves the stack running.
-- [ ] App unit tests: backend choice per member (scripts win; compose plus
+- [x] App unit tests: backend choice per member (scripts win; compose plus
       machine; open built-in record stays built-in), the consent prompt is
       raised on Start and not on Redeploy, approval hands the captured
       machine to the launch (a Settings change between prompt and approval
       does not change it), the row and line texts, `rail_tip` with
-      disconnected.
+      disconnected. (The captured-machine handoff is covered through
+      `remote_env` and by reading `env_consent_send`, not by a gpui test.)
 
 In a scratch app (isolated `HOME` and tmux, per the repo's visual-check
 practice; never the user's running app), with a **real machine** (SSH host
@@ -621,8 +627,29 @@ with Docker and Compose 2.24.4+; see Open questions):
       row comes back in the same state without asking.
 - [ ] A project with start scripts and a compose file still uses its
       scripts, with no dialog other than script approval.
-- [ ] CHANGELOG line and plan-doc wording updated. App text follows the
+- [x] CHANGELOG line and plan-doc wording updated. App text follows the
       style rules (no em-dashes, no Oxford commas).
+
+## Amendments while building
+
+- **A Start brings the stack up in place.** It never ends with the
+  reconnect check's outcomes: it syncs and runs `up` on whatever is there
+  (same project, same volumes). When its first connection fails and the
+  record carries an `id` from before, it shows Disconnected and retries
+  with the same backoff; without one it fails after three tries (Failed).
+  The check of "Losing the connection" step 2 runs after a drop during a
+  run.
+- **Remote PATH.** Every command the scripts and Test connection run on the
+  machine starts with `PATH="$PATH:/usr/local/bin:/opt/homebrew/bin"`, so
+  Docker Desktop and Homebrew tools are found on a macOS Docker host.
+- **The tunnel binds `localhost:`** (`-L localhost:$HARNESS_ENV_PORT:…`), so
+  the link stays on this Mac even with `GatewayPorts yes` in the user's ssh
+  config.
+- **Start checks the Compose version** (2.24.4 or later) before `up`, with
+  Settings' wording, and a failed `up` still runs the publisher check and
+  takes the stack down when a port is open on the machine's network.
+- The root `.env` warning and the folder rule above were amended to match
+  the code.
 
 ## Open questions
 
