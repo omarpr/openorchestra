@@ -497,7 +497,18 @@ pub(crate) fn graph_geometry(
                     // Side to side, through the gap between the columns.
                     let a = if right { (fx, fy + box_h / 2.0) } else { (fx + fw, fy + box_h / 2.0) };
                     let mid = (d.0 - a.0) / 2.0;
-                    cubic(a, (a.0 + mid, a.1), (d.0 - mid, d.1), d)
+                    let curve = cubic(a, (a.0 + mid, a.1), (d.0 - mid, d.1), d);
+                    if from_row == to_row || clear_of_boxes(&curve) {
+                        curve
+                    } else {
+                        // A diagonal across the rows would cut a box on
+                        // the way: down or up the gap beside the box it
+                        // leaves instead, then along the fix stage's row,
+                        // which no box blocks.
+                        let gap = if right { fx - col_gap / 2.0 } else { fx + box_w + col_gap / 2.0 };
+                        let elbow = straight(&[a, (gap, a.1), (gap, d.1), d]);
+                        if clear_of_boxes(&elbow) { elbow } else { curve }
+                    }
                 } else {
                     // Out of the near edge of the box it comes from, a
                     // little off its middle towards the fix stage's side,
@@ -1775,6 +1786,23 @@ mod tests {
         for width in [px(400.0), px(500.0), px(900.0), px(1260.0)] {
             let g = run_geometry(&bp, &l, &[], width);
             edge(&g, "p", "q");
+            assert_clear(&g, &format!("at {width:?}"));
+        }
+    }
+
+    #[test]
+    fn a_route_into_a_fix_stage_across_rows_keeps_clear_of_boxes() {
+        // w under v blocks v → f's leg down, and c sits between v and f's
+        // column in the row above f.
+        let bp = yaml_bp(
+            &[("a", &["p", "b"]), ("p", &["f"]), ("f", &["p"]), ("b", &["c"]), ("c", &["v", "w"]), ("v", &["f"]), ("w", &["end"])],
+            "a",
+        );
+        let mut l = layout(&bp, &reruns_for(&bp, None));
+        ::factory::tuck_fix_stages(&mut l);
+        for width in [px(400.0), px(500.0), px(900.0), px(1260.0)] {
+            let g = run_geometry(&bp, &l, &[], width);
+            edge(&g, "v", "f");
             assert_clear(&g, &format!("at {width:?}"));
         }
     }
