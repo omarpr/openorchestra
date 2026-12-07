@@ -47,7 +47,8 @@ added two things:
 Final mocks (dark theme, the app's colours, the OO-5 run) are on a private
 design canvas; its link is in this stage's result, not here. Artboards:
 **Today** (before), **Final · graph view**, **Final · list view**, **Final ·
-graph states** and **Final · tabs, header, result and reply boxes**. The
+graph and list states** and **Final · tabs, header, result and reply
+boxes**. The
 text below is the reference; the canvas shows the look.
 
 ```
@@ -95,7 +96,10 @@ Applies to every run pane (a task's Factory tab and the Factories page).
   and 40 px between rows. The gap stretches to fill a wider pane, up to
   48 px, as today. Name 12 px semibold, status line 11 px, both cut with an
   ellipsis; the stage icon as today. Fill, border and colour by state as
-  today's boxes; the open stage keeps today's ring.
+  today's boxes; the open stage keeps today's ring. A box on a row below
+  the main row (a tucked or branch stage) widens to fit its name, up to
+  232 px, when the cell to its right on that row is empty
+  (`code_review_fixes` and `resolve_conflicts` in OO-5 are 140 px).
 - **Status line.** A done stage shows its time only (`8m`, `2h 15m`), not
   `Done · `; green says done. Other states keep today's words without the
   attempts part: `Running · 41m`, `Needs you`, `Needs approval`,
@@ -204,7 +208,8 @@ Applies to every run pane (a task's Factory tab and the Factories page).
   title carries the tick (`is_stage_tab_title` with the `✓ ` prefix),
   which `retitle_factory_tabs` sets and which survives a restart even when
   the run is no longer loaded. When there is at least one, a chip
-  `✓ N finished ▾` sits right after the pinned tabs.
+  `✓ N finished ▾` sits right after the pinned tabs; N counts the tabs
+  folded now, so it drops by one while a picked tab is shown.
 - The chip opens a menu like the tab menu: one row per folded tab in tab
   order, with the agent icon, the stage (`self_review #2` when the run has
   more than one attempt of it) and the attempt's duration when the run is
