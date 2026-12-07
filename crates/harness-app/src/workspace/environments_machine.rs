@@ -210,6 +210,9 @@ pub(crate) struct MachineForm {
     pub line: Option<(Tone, String)>,
     /// A test is running; the button waits.
     pub testing: bool,
+    /// The line is a test's (its result, or "Testing…"): an edit to the
+    /// fields outdates it.
+    pub tested: bool,
     /// Which test a result is for: Remove and a newer test outdate it.
     pub test_gen: u64,
     /// Remove machine was clicked: its confirmation shows.
@@ -223,6 +226,21 @@ impl MachineForm {
             .iter()
             .find(|e| e.field == field)
             .map(|e| e.message.as_str())
+    }
+
+    /// A field was edited: a test running or done was of other values, so
+    /// its result is dropped (one still running is never shown). Other
+    /// lines (Saved, Removed) stay. Returns whether anything changed.
+    pub(crate) fn fields_edited(&mut self) -> bool {
+        let running = std::mem::take(&mut self.testing);
+        if running {
+            self.test_gen += 1;
+        }
+        let shown = std::mem::take(&mut self.tested);
+        if shown {
+            self.line = None;
+        }
+        running || shown
     }
 }
 
@@ -287,10 +305,11 @@ impl HarnessWorkspace {
         .map(|(field, editor)| {
             cx.subscribe(editor, move |ws, _, event, cx| {
                 if matches!(event, editor::EditorEvent::BufferEdited) {
+                    let edited = ws.machine_form.fields_edited();
                     let notes = &mut ws.machine_form.notes;
                     let before = notes.len();
                     notes.retain(|e| e.field != field);
-                    if notes.len() != before {
+                    if edited || notes.len() != before {
                         cx.notify();
                     }
                 }
@@ -316,6 +335,7 @@ impl HarnessWorkspace {
         form.fields = None;
         form.confirm_remove = false;
         form.line = None;
+        form.tested = false;
         form.notes.clear();
         if form.testing {
             form.testing = false;
@@ -334,6 +354,7 @@ impl HarnessWorkspace {
             Err(errors) => {
                 self.machine_form.notes = errors;
                 self.machine_form.line = None;
+                self.machine_form.tested = false;
                 None
             }
         }
@@ -354,6 +375,7 @@ impl HarnessWorkspace {
         // A test still running was of the fields before this Save: its
         // result would overwrite this line with what no longer holds.
         form.testing = false;
+        form.tested = false;
         form.test_gen += 1;
         match m.save(&self.data_dir) {
             Ok(()) => {
@@ -382,6 +404,7 @@ impl HarnessWorkspace {
         };
         let form = &mut self.machine_form;
         form.testing = true;
+        form.tested = true;
         form.test_gen += 1;
         let generation = form.test_gen;
         form.line = Some((
@@ -425,6 +448,7 @@ impl HarnessWorkspace {
                 form.notes.clear();
                 // A test of the machine just removed says nothing now.
                 form.testing = false;
+                form.tested = false;
                 form.test_gen += 1;
                 form.line = Some((
                     Tone::Plain,
@@ -441,6 +465,7 @@ impl HarnessWorkspace {
                 self.envs.set_machine(None);
             }
             Err(e) => {
+                form.tested = false;
                 form.line = Some((Tone::Bad, format!("Could not remove: {e}")));
             }
         }
@@ -829,6 +854,36 @@ fn rsync_version(text: &str) -> Option<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn an_edit_drops_a_test_of_other_values_and_keeps_other_lines() {
+        // A test still running: its result will not show.
+        let mut form = MachineForm {
+            testing: true,
+            tested: true,
+            test_gen: 3,
+            line: Some((Tone::Plain, "Testing the connection to box-a…".into())),
+            ..MachineForm::default()
+        };
+        assert!(form.fields_edited());
+        assert!(!form.testing && form.line.is_none());
+        assert_eq!(form.test_gen, 4, "the running test's result is for an old draft");
+        // A result shown: gone.
+        let mut form = MachineForm {
+            tested: true,
+            line: Some((Tone::Good, "Connected to box-a".into())),
+            ..MachineForm::default()
+        };
+        assert!(form.fields_edited());
+        assert!(form.line.is_none());
+        // Saved and Removed stay (Remove empties the fields itself).
+        let mut form = MachineForm {
+            line: Some((Tone::Plain, "Removed box-a.".into())),
+            ..MachineForm::default()
+        };
+        assert!(!form.fields_edited());
+        assert_eq!(form.line, Some((Tone::Plain, "Removed box-a.".into())));
+    }
 
     #[test]
     fn the_start_script_needs_the_same_compose_as_test_connection() {
