@@ -691,6 +691,8 @@ struct AcpTool<'a> {
     /// The ACP kind (`execute`, `read`, `edit`, …): sent on the call or on
     /// one of its updates (Grok sends it on the first update).
     kind: Option<&'a str>,
+    /// Whether `kind` is the standard ACP one rather than Grok's metadata.
+    standard_kind: bool,
     /// The latest status (`pending`, `in_progress`, `completed`, `failed`).
     status: Option<&'a str>,
     /// The first non-empty `rawInput`, preferring the call's own.
@@ -711,8 +713,17 @@ fn acp_tools(records: &[Value]) -> HashMap<&str, AcpTool<'_>> {
             continue;
         };
         let t = tools.entry(id).or_default();
-        if t.kind.is_none() {
-            t.kind = u["kind"].as_str().filter(|k| !k.is_empty());
+        // Grok sends the standard `kind` on its first update; until then its
+        // own tool metadata stands in (it may say `write` where ACP says
+        // `edit`, so the standard one replaces it).
+        let kind = u["kind"].as_str().filter(|k| !k.is_empty());
+        if kind.is_some() && !t.standard_kind {
+            t.kind = kind;
+            t.standard_kind = true;
+        } else if t.kind.is_none() {
+            t.kind = u["_meta"]["x.ai/tool"]["kind"]
+                .as_str()
+                .filter(|k| !k.is_empty());
         }
         if let Some(status) = u["status"].as_str() {
             t.status = Some(status);
@@ -727,9 +738,19 @@ fn acp_tools(records: &[Value]) -> HashMap<&str, AcpTool<'_>> {
 
 /// [`tool_summary`], first trying the `rawInput` keys ACP tools use under
 /// names the existing rules don't know ("Run Command", "read_file", …).
-fn acp_summary(name: &str, input: &Value, cwd: Option<&Path>) -> String {
+fn acp_summary(name: &str, kind: Option<&str>, input: &Value, cwd: Option<&Path>) -> String {
     let s = |k: &str| input[k].as_str().filter(|v| !v.trim().is_empty());
-    let known = if let Some(c) = s("command") {
+    // A search names what it looked for, not the folder it looked in.
+    let searched = (kind == Some("search"))
+        .then(|| {
+            s("pattern")
+                .map(|p| clip(&format!("\"{p}\"")))
+                .or_else(|| s("query").map(clip))
+        })
+        .flatten();
+    let known = if searched.is_some() {
+        searched
+    } else if let Some(c) = s("command") {
         Some(clip(c.trim_start().lines().next().unwrap_or_default()))
     } else if let Some(p) = s("file_path")
         .or_else(|| s("path"))
@@ -813,6 +834,7 @@ fn acp_entries(records: &[Value], cwd: Option<&Path>) -> Vec<Entry> {
                     .filter(|n| !n.trim().is_empty())
                     .unwrap_or("Tool");
                 let input = t.and_then(|t| t.input).unwrap_or(&Value::Null);
+                let kind = t.and_then(|t| t.kind);
                 let status = match t.and_then(|t| t.status) {
                     Some("completed") => ToolStatus::Ok,
                     Some("failed") => ToolStatus::Error,
@@ -823,9 +845,9 @@ fn acp_entries(records: &[Value], cwd: Option<&Path>) -> Vec<Entry> {
                     ToolLine {
                         id: tid.to_string(),
                         name: name.to_string(),
-                        summary: acp_summary(name, input, cwd),
+                        summary: acp_summary(name, kind, input, cwd),
                         status,
-                        kind: t.and_then(|t| t.kind).map(str::to_string),
+                        kind: kind.map(str::to_string),
                     },
                     acp_at(r),
                 )));
@@ -859,8 +881,9 @@ fn acp_entries(records: &[Value], cwd: Option<&Path>) -> Vec<Entry> {
         .collect()
 }
 
-/// An ACP tool's result: the content of its last update that carries a
-/// status, and for an `execute` tool the command it ran.
+/// An ACP tool's result: the content of its last update that finished it
+/// (`completed` or `failed`), and for an `execute` tool the command it ran.
+/// `None` while it is still pending or running.
 fn acp_tool_result(text: &str, tool_id: &str) -> Option<ToolResult> {
     let records = parse_lines(text);
     let t = acp_tools(&records).remove(tool_id)?;
@@ -869,7 +892,10 @@ fn acp_tool_result(text: &str, tool_id: &str) -> Option<ToolResult> {
         .rev()
         .filter_map(acp_update)
         .filter(|u| u["sessionUpdate"] == "tool_call_update" || u["sessionUpdate"] == "tool_call")
-        .find(|u| u["toolCallId"] == tool_id && u["status"].is_string())?;
+        .find(|u| {
+            u["toolCallId"] == tool_id
+                && matches!(u["status"].as_str(), Some("completed" | "failed"))
+        })?;
     let input = (t.kind == Some("execute"))
         .then(|| t.input.and_then(|i| i["command"].as_str()))
         .flatten()
@@ -1472,6 +1498,39 @@ mod tests {
             ),
             ("fetch", "docs.rs", ToolStatus::Pending, Some("fetch"))
         );
+    }
+
+    #[test]
+    fn acp_kind_comes_from_grok_metadata_before_the_first_update() {
+        let log = r#"{"method":"session/update","params":{"update":{"sessionUpdate":"tool_call","toolCallId":"t1","title":"run_terminal_command","rawInput":{"command":"git status"},"_meta":{"x.ai/tool":{"kind":"execute","label":"Run Command"}}}}}"#;
+        let e = parse_entries(TranscriptKind::Acp, log, None);
+        let t = e[0].tool.as_ref().unwrap();
+        assert_eq!(t.kind.as_deref(), Some("execute"));
+        assert_eq!(t.summary, "git status");
+    }
+
+    #[test]
+    fn acp_search_is_summarized_by_its_pattern_not_its_folder() {
+        let log = r#"{"method":"session/update","params":{"update":{"sessionUpdate":"tool_call","toolCallId":"t1","title":"grep","rawInput":{"pattern":"credit","path":"/home/user/project/docs"},"_meta":{"x.ai/tool":{"kind":"search","label":"Search"}}}}}
+{"method":"session/update","params":{"update":{"sessionUpdate":"tool_call","toolCallId":"t2","title":"read_file","rawInput":{"path":"/home/user/project/docs/a.md"},"_meta":{"x.ai/tool":{"kind":"read","label":"Read"}}}}}"#;
+        let e = parse_entries(
+            TranscriptKind::Acp,
+            log,
+            Some(Path::new("/home/user/project")),
+        );
+        let summaries: Vec<_> = e
+            .iter()
+            .filter_map(|e| e.tool.as_ref())
+            .map(|t| t.summary.as_str())
+            .collect();
+        assert_eq!(summaries, ["\"credit\"", "docs/a.md"]);
+    }
+
+    #[test]
+    fn acp_tool_result_waits_for_a_finished_status() {
+        let log = r#"{"method":"session/update","params":{"update":{"sessionUpdate":"tool_call","toolCallId":"t1","kind":"execute","status":"pending","rawInput":{"command":"sleep 9"}}}}
+{"method":"session/update","params":{"update":{"sessionUpdate":"tool_call_update","toolCallId":"t1","status":"in_progress","content":[{"type":"content","content":{"type":"text","text":"half"}}]}}}"#;
+        assert!(tool_result(TranscriptKind::Acp, log, "t1").is_none());
     }
 
     #[test]
