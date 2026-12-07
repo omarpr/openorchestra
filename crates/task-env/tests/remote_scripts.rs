@@ -2,8 +2,9 @@
 //! `ssh`, `rsync` and `docker` on a temporary PATH. The "machine" is a
 //! folder: what the scripts run there over SSH runs locally with HOME set to
 //! it, so every remote folder in these tests is inside the test's tempdir.
-//! rsync is the real one when there is one (through the scripts' own remote
-//! shell and the stub ssh). The stub docker records its calls and keeps the
+//! rsync is the real one, which these tests need at /usr/bin/rsync or
+//! /bin/rsync (through the scripts' own remote shell and the stub ssh):
+//! every Start sends the worktree with it. The stub docker records its calls and keeps the
 //! compose project's containers, volumes, networks and published ports in
 //! files.
 //!
@@ -79,7 +80,6 @@ S="$OO_STUB"
 [ "$1" = --server ] && exec "$OO_REAL_RSYNC" "$@"
 printf '%s\n' "$*" >> "$S/rsync.calls"
 [ -f "$S/rsync.fail" ] && { echo "rsync: connection unexpectedly closed" >&2; exit 12; }
-[ -n "$OO_REAL_RSYNC" ] || exit 0
 exec "$OO_REAL_RSYNC" "$@"
 "#;
 
@@ -248,11 +248,14 @@ fn git(wt: &Path, args: &[&str]) {
     assert!(ok, "git {args:?}");
 }
 
-fn real_rsync() -> Option<String> {
+/// The real rsync: without it no Start could send its files, so every test
+/// that starts one would wait for a link that never comes.
+fn real_rsync() -> String {
     ["/usr/bin/rsync", "/bin/rsync"]
         .into_iter()
         .find(|p| Path::new(p).is_file())
-        .map(str::to_string)
+        .expect("these tests need rsync at /usr/bin/rsync or /bin/rsync")
+        .to_string()
 }
 
 fn machine() -> Machine {
@@ -355,7 +358,7 @@ impl Env {
             .env("HOME", self.root.join("home"))
             .env("TMPDIR", std::env::temp_dir())
             .env("OO_STUB", &self.stub)
-            .env("OO_REAL_RSYNC", real_rsync().unwrap_or_default())
+            .env("OO_REAL_RSYNC", real_rsync())
             .env("OO_REMOTE_TICK", "0.2")
             .env("OO_REMOTE_POLL", "1")
             .env("OO_REMOTE_STALE_AFTER", "1")
@@ -1034,10 +1037,6 @@ fn the_link_forwards_to_the_port_compose_reports() {
 
 #[test]
 fn edits_and_deletions_reach_the_copy_and_ignored_files_stay() {
-    if real_rsync().is_none() {
-        eprintln!("no rsync here; skipped");
-        return;
-    }
     let env = env();
     fs::write(env.wt.join("gone.txt"), "bye\n").unwrap();
     fs::create_dir_all(env.wt.join("sub/deeper")).unwrap();
@@ -1692,10 +1691,6 @@ const REMOTE_PATH: &str = r#"PATH="$PATH:/usr/local/bin:/opt/homebrew/bin""#;
 // Settings' Test connection uses the same line.
 #[test]
 fn every_remote_script_starts_by_extending_path() {
-    if real_rsync().is_none() {
-        eprintln!("no rsync here; skipped");
-        return;
-    }
     let env = env();
     fs::write(env.wt.join("gone.txt"), "bye\n").unwrap();
     let mut child = env.spawn_start(&[]);
@@ -1759,10 +1754,6 @@ fn a_binding_off_loopback_on_a_container_that_is_not_running_fails_the_start() {
 
 #[test]
 fn a_deleted_path_named_like_the_end_marker_runs_nothing() {
-    if real_rsync().is_none() {
-        eprintln!("no rsync here; skipped");
-        return;
-    }
     let env = env();
     fs::write(env.wt.join("OO_REMOTE_DELETED_END"), "x\n").unwrap();
     fs::write(env.wt.join("touch injected"), "x\n").unwrap();
@@ -1782,10 +1773,6 @@ fn a_deleted_path_named_like_the_end_marker_runs_nothing() {
 
 #[test]
 fn a_deletion_through_a_folder_that_became_a_symlink_is_skipped() {
-    if real_rsync().is_none() {
-        eprintln!("no rsync here; skipped");
-        return;
-    }
     let env = env();
     fs::create_dir_all(env.wt.join("a")).unwrap();
     fs::write(env.wt.join("a/b"), "sent\n").unwrap();
