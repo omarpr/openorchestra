@@ -117,9 +117,14 @@ Applies to every run pane (a task's Factory tab and the Factories page).
   route's `when` text. A feedback or retry self-loop is today's small arc
   above the box with `feedback` or `retry` beside it, not on the line. Any
   other route into a tucked stage (verify → code_review_fixes) curves into
-  that box's right side. No label sits on a line.
+  that box's right side. Any other back route (between two stages on the
+  main row, as a custom workflow may have) keeps today's lanes above or
+  below the boxes, with its label on the lane beside its start, not on
+  the line. No label sits on a line.
 - **Branches.** A second forward stage in one column (after tucking) is
-  drawn on its own row below the tucked row, as today's rows.
+  drawn on its own row below every tucked stage: tucked stages always take
+  the rows right under the main row, branch rows come after them, so a
+  fix loop never crosses a branch box.
 - **Skip routes.** Hidden unless **Show skip routes** is on, as today.
 - **Width.** No shrinking: the graph is always drawn at full size. If it
   does not fit at 16 px gaps it scrolls sideways (scroll bar and reveal of
@@ -141,14 +146,17 @@ Applies to every run pane (a task's Factory tab and the Factories page).
 - Under them the pane splits: a 264 px rail on the left (bg1, a border on
   its right), the stage record on the right with its own scroll and the
   footer (answer, feedback and run controls) under it in the right column.
-- The rail's top row: `PIPELINE · 13 OF 13` and the switch with List on.
+- The rail's top row: today's `pipeline_label` (`PIPELINE · 4 OF 5`
+  style) and the switch with List on.
   **Show skip routes** is not shown in List view. Then one 32 px row per
   stage, in layout order: main stages by column, each tucked stage right
   under its parent, indented 24 px with a `↻` before it. A branch row
   stage comes after the column it sits in, not indented.
-- A row: a 14 px state dot (green with a tick when done, accent with
-  today's breathing glow when running, amber when waiting, red when failed
-  or stopped, hollow when not reached), the name (12.5 px, cut with an
+- A row: a 14 px state dot in the colour the stage's `BoxLook` gives its
+  box, so every state a box has (paused and approval included) has a row
+  look: green with a tick when done, accent with today's breathing glow
+  when running, amber when waiting, red when failed or stopped, hollow
+  when not reached. Then the name (12.5 px, cut with an
   ellipsis), the `×N` badge, and on the right the status line (tx2 when
   done, the state's colour otherwise). Waiting rows have an amber wash.
   The open stage's row has the surface fill and a 2 px tx0 bar on its
@@ -243,9 +251,12 @@ conductor clearance.
   `EdgeKind::Back`, move S to P's column, in the first free row below P.
   Then drop empty columns, renumber, and recompute `columns` and `rows`.
   Add `pub tucked: Vec<(String, String)>` (S, P) to `Layout`, empty from
-  `layout()`. Unit tests on the Ready PR blueprint: 10 columns, the three
-  fix stages in row 1 under their parents, every other stage in row 0; an
-  unreachable stage is not tucked.
+  `layout()`. Tucked stages take the rows right under row 0; any branch
+  stage already in those rows moves down below them. Unit tests on the
+  Ready PR blueprint: 10 columns, the three fix stages in row 1 under
+  their parents, every other stage in row 0; an unreachable stage is not
+  tucked; a column holding a branch stage and a fix stage puts the fix
+  stage in row 1 and the branch in row 2.
 
 **`crates/harness-app/src/workspace/ui/factory_graph.rs`**
 
