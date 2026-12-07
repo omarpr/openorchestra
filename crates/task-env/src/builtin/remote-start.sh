@@ -10,9 +10,10 @@
 #      the sync and the link http://localhost:$HARNESS_ENV_PORT (private to
 #      this Mac);
 #   2. sends the worktree to <folder>/<env-name>/ and the override to
-#      <folder>/<env-name>.oo/, then runs the compose stack there detached,
-#      under the environment's name, with nothing published on the machine's
-#      network (the override binds the linked service to its 127.0.0.1);
+#      <folder>/<env-name>.oo/, then creates the compose stack there under
+#      the environment's name, checks that nothing of it is published on
+#      the machine's network or uses its host network (the override binds
+#      the linked service to its 127.0.0.1), and runs it detached;
 #   3. sends each later edit within a few seconds, deletions included, and
 #      follows the stack's logs in the tab;
 #   4. when the connection drops, reports disconnected=1 and keeps trying to
@@ -416,7 +417,7 @@ make_wrappers || fail "cannot write the ssh wrapper in $CTL_DIR"
 # Runs the bash script on stdin on the machine, its output on stdout and
 # its errors in $ERR. A call that takes more than CALL_LIMIT seconds (a hung
 # Docker daemon) is ended and fails, so the main loop still sees a drop.
-# Only in_tab (up and its build) has no limit.
+# Only in_tab (create with its build, and up) has no limit.
 on_machine() {
 	local in p began rc
 	in=$(mktemp "$CTL_DIR/in.XXXXXX") || return 1
@@ -521,11 +522,13 @@ start_follow() {
 	FOLLOW_PID=$!
 	disown "$FOLLOW_PID"
 }
-# The project's published ports must all be on the machine's 127.0.0.1: one
-# that is not (from a file the app did not read, such as an include:) stops
-# the stack and fails the start. ps shows what running containers publish;
-# each container's configured bindings also cover one that is restarting or
-# stopped, which publishes again when it comes back.
+# The project's published ports must all be on the machine's 127.0.0.1, and
+# no container may use the host network: one that does (from a file the app
+# did not read, such as an include:) stops the stack and fails the start.
+# ps shows what running containers publish; each container's configured
+# bindings and network also cover one that is created, restarting or
+# stopped, which publishes when it starts. Run after create (before anything
+# starts) and again after up.
 check_publishers() {
 	local out line svc pub left n url
 	local from=ps
@@ -537,7 +540,7 @@ printf '%s\n' "$out"
 echo bindings
 ids=$(docker ps -aq --filter "label=com.docker.compose.project=$NAME") || exit 3
 if [ -n "$ids" ]; then
-  docker inspect -f '{{with index .Config.Labels "com.docker.compose.service"}}{{.}}{{else}}-{{end}}{{range $p, $b := .HostConfig.PortBindings}}{{range $b}} {{.HostIp}}:{{.HostPort}}->{{$p}}{{end}}{{end}}' $ids || exit 3
+  docker inspect -f '{{with index .Config.Labels "com.docker.compose.service"}}{{.}}{{else}}-{{end}} net={{.HostConfig.NetworkMode}}{{range $p, $b := .HostConfig.PortBindings}}{{range $b}} {{.HostIp}}:{{.HostPort}}->{{$p}}{{end}}{{end}}' $ids || exit 3
 fi
 echo end
 EOF
@@ -549,6 +552,13 @@ EOF
 		svc=${line%% *}
 		[ "$svc" = "$line" ] && continue
 		for pub in ${line#* }; do
+			case $pub in
+			net=host)
+				PUBLISHED="service $svc uses the host network, which would expose it on $MNAME. openOrchestra keeps environments private: remove network_mode: host."
+				return 1
+				;;
+			net=*) continue ;;
+			esac
 			left=${pub%->*}
 			n=${left##*:}
 			url=${left%:*}
@@ -579,7 +589,7 @@ stack_down() {
 # Checks the ports the stack publishes. When one is off the machine's
 # 127.0.0.1, or the check cannot run, it takes the stack down, sets
 # PORTS_NOTE to what was open (and whether the stack may still be up), and
-# returns 1. Used after up, whether up worked or not.
+# returns 1. Used after create, and after up whether up worked or not.
 ports_private() {
 	local why
 	check_publishers
@@ -1071,10 +1081,21 @@ done
 [ $synced = 1 ] || fail "could not send the worktree: $(last_line "$CTL_DIR/sync.err" "rsync failed")"
 
 while standing_down; do pause "$TICK"; done
+# Built and created, nothing started: the ports and networks compose
+# resolved on the machine (includes, its variables) are checked before
+# anything listens.
+say "building the stack on $MNAME"
+if ! {
+	compose_script
+	printf '%s\n' '"${compose[@]}" create --build --remove-orphans'
+} | in_tab; then
+	fail "docker compose create failed on $MNAME: $(last_line "$ERR" "no message")"
+fi
+ports_private || fail "$PORTS_NOTE"
 say "starting the stack on $MNAME"
 if ! {
 	compose_script
-	printf '%s\n' '"${compose[@]}" up -d --build --remove-orphans'
+	printf '%s\n' '"${compose[@]}" up -d --remove-orphans'
 } | in_tab; then
 	# What did start may publish a port all the same.
 	why=$(last_line "$ERR" "no message")

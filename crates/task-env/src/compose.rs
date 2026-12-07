@@ -4,8 +4,8 @@
 //! and the warnings the Start dialog shows.
 //!
 //! Only the files at the worktree root are read: `include:` and `extends:`
-//! are not followed (the start script's check after `up` is the safety
-//! net for what this cannot see).
+//! are not followed (the start script's check of the created stack is the
+//! safety net for what this cannot see).
 
 use std::fmt;
 use std::path::{Component, Path, PathBuf};

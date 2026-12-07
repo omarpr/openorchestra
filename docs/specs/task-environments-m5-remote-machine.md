@@ -284,12 +284,19 @@ changed") and the row is Left running.
   its default, since compose fills it in on the machine: "web: service <s>
   takes its network_mode from a variable, which could put it on the host
   network of build-box. Write the mode out".
-- After `up`, the script lists every published port of the project. One not
-  bound to `127.0.0.1` (from a file the app did not read, such as an
-  `include:`) stops the stack and fails: "service <s> publishes port <n> on
-  build-box's network. openOrchestra keeps environments private: remove that
-  port." The row is Left running and Stop removes it.
-- The stack runs **detached** (`up -d --build --remove-orphans`), so a
+- The script first builds and creates the stack without starting it
+  (`create --build --remove-orphans`), then lists every container's
+  published ports and network as compose resolved them on the machine (so
+  `include:` files and the machine's variables count). A port not bound to
+  `127.0.0.1` fails: "service <s> publishes port <n> on build-box's
+  network. openOrchestra keeps environments private: remove that port." So
+  does a container on the host network: "service <s> uses the host
+  network, which would expose it on build-box. openOrchestra keeps
+  environments private: remove network_mode: host." The created stack is
+  taken down, the row is Left running and Stop removes it. The same check
+  runs again after `up` (amended while building: it first ran only after
+  `up`, when such a port could already listen).
+- The stack runs **detached** (`up -d --remove-orphans`), so a
   dropped connection does not stop it. The Start tab shows
   `docker compose logs -f` for the project while connected.
 - A crash of the linked service while connected ends the script with
@@ -355,7 +362,8 @@ sandbox.
   - first run: `mkdir -p` the two folders, send the override
     (`$HARNESS_ENV_DIR/compose.override.yaml`) to `<env-name>.oo/`, sync,
     then `docker compose -p "$HARNESS_ENV_NAME" -f <each compose file> -f
-    <override> up -d --build --remove-orphans`;
+    <override> create --build --remove-orphans`, the check above, then
+    `up -d --remove-orphans`;
   - reports `id=<env-name>@<host>` before the first `up`, so anything made
     from then on shows as Left running if start dies;
   - the publisher check after `up` (Go template
@@ -412,7 +420,7 @@ sandbox.
   reads it, so a variable it sets fills the port as compose would:
   `${VAR:-d}` takes `d` for an empty value, `${VAR-d}` does not, and
   `${VAR}` needs no default (amended while building).
-  `include:` and `extends:` are not followed (the after-`up` check is the
+  `include:` and `extends:` are not followed (the before-`up` check is the
   safety net). The override sets `ports: !reset []` on every service that
   has ports and `ports: !override ["127.0.0.1::<target>"]` on the linked
   one. `!reset` / `!override` are Compose 2.24.4+; checked here against
@@ -532,7 +540,8 @@ build-box.local changed. If that is expected, remove its line from
 9. **No ports on the machine's network.** All published ports are reset;
    the linked service gets an ephemeral port on the machine's `127.0.0.1`,
    reached through the SSH tunnel. The app parses the compose file to build
-   the override; an after-`up` check catches what it could not see.
+   the override; a check of the created stack before `up` catches what it
+   could not see.
 10. **Link choice**: the `openorchestra.port` label, else the only service
     with ports. No Settings field per project. (Assumption.)
 11. **What is sent** is M3's rule: files git does not ignore, minus `.git`

@@ -121,13 +121,20 @@ compose)
     [ -f "$S/ls.fail" ] && { echo "compose ls failed" >&2; exit 1; }
     for a in "$@"; do case $a in name=*) n=${a#name=^}; n=${n%\$} ;; esac; done
     awk -v p="$n" '$1 == p { print p; exit }' "$D/containers" ;;
-  up)
+  create | up)
     for f in "${files[@]}"; do [ -f "$f" ] || { echo "open $PWD/$f: no such file or directory" >&2; exit 1; }; done
-    printf '%s\n' "${files[*]}" >> "$S/up.files"
-    echo "up ids-before=$(grep -c '^id=' "$HARNESS_ENV_FILE" 2>/dev/null) cwd=${PWD#$S/remote-home/}" >> "$S/events"
-    [ -f "$S/up.fail" ] && { echo "failed to solve: process did not complete successfully" >&2; exit 1; }
+    # create makes the containers (state created) that up then starts.
+    state=running
+    if [ "$cmd" = create ]; then
+      state=created
+      [ -f "$S/create.fail" ] && { echo "failed to solve: process did not complete successfully" >&2; exit 1; }
+    else
+      printf '%s\n' "${files[*]}" >> "$S/up.files"
+      echo "up ids-before=$(grep -c '^id=' "$HARNESS_ENV_FILE" 2>/dev/null) cwd=${PWD#$S/remote-home/}" >> "$S/events"
+      [ -f "$S/up.fail" ] && { echo "failed to solve: process did not complete successfully" >&2; exit 1; }
+    fi
     drop containers "$P"
-    for s in ${OO_STUB_SERVICES:-web db}; do echo "$P $s running 0" >> "$D/containers"; done
+    for s in ${OO_STUB_SERVICES:-web db}; do echo "$P $s $state 0" >> "$D/containers"; done
     grep -qx "$P ${P}_data" "$D/volumes" || echo "$P ${P}_data" >> "$D/volumes"
     grep -qx "$P ${P}_default" "$D/networks" || echo "$P ${P}_default" >> "$D/networks"
     drop publishers "$P"
@@ -143,14 +150,23 @@ compose)
     fi
     echo "$P web 127.0.0.1:$(cut -d: -f2 "$D/port" 2>/dev/null || echo 32768)->3000" >> "$D/publishers"
     echo "$P db :0->5432" >> "$D/publishers"
-    [ -f "$S/publish.extra" ] && sed "s/^/$P /" "$S/publish.extra" >> "$D/publishers"
+    # late: publish.extra and ps.fail act only once up has run (what up
+    # starts that create did not show).
+    if [ -f "$S/publish.extra" ] && { [ "$cmd" = up ] || [ ! -f "$S/late" ]; }; then
+      sed "s/^/$P /" "$S/publish.extra" >> "$D/publishers"
+    fi
+    [ "$cmd" = create ] && exit 0
+    touch "$S/upped"
     # up.partial: up started the stack, then failed.
     [ -f "$S/up.partial" ] && { echo "dependency failed to start: container $P-web-1 is unhealthy" >&2; exit 1; }
     # up.hangs: the daemon stops answering once up is done.
     [ -f "$S/up.hangs" ] && touch "$S/docker.hang"
     echo "Container $P-web-1  Started" >&2 ;;
   ps)
-    [ -f "$S/ps.fail" ] && { echo "compose ps failed" >&2; exit 1; }
+    if [ -f "$S/ps.fail" ] && { [ ! -f "$S/late" ] || [ -f "$S/upped" ]; }; then
+      echo "compose ps failed" >&2
+      exit 1
+    fi
     awk -v p="$P" '$1 == p { print $2 }' "$D/containers" | while read -r s; do
       line=$s
       for pub in $(awk -v p="$P" -v s="$s" '$1 == p && $2 == s { print $3 }' "$D/publishers"); do line="$line $pub"; done
@@ -191,9 +207,12 @@ inspect)
   for id in "$@"; do
     line=$(awk -v want="$id" "$ID"' id == want { print; exit }' "$D/containers")
     [ -n "$line" ] || { echo "Error: No such object: $id" >&2; rc=1; continue; }
-    read -r _ s st code _ <<< "$line"
+    read -r p s st code _ <<< "$line"
+    # net.host: the services on the host network, one a line.
+    net=${p}_default
+    grep -qx "$s" "$S/net.host" 2>/dev/null && net=host
     case $fmt in
-    *PortBindings*) echo "$s$(awk -v id="$id" '$2 == id { for (i = 3; i <= NF; i++) printf " %s", $i }' "$D/bindings")" ;;
+    *PortBindings*) echo "$s net=$net$(awk -v id="$id" '$2 == id { for (i = 3; i <= NF; i++) printf " %s", $i }' "$D/bindings")" ;;
     *) echo "$st $code" ;;
     esac
   done
@@ -991,10 +1010,20 @@ fn first_start_sends_the_worktree_and_brings_the_stack_up_detached_under_its_nam
         calls.lines().any(|l| l
             == format!(
                 "compose -p {NAME} -f compose.yaml -f compose.override.yaml -f ../{NAME}.oo/compose.override.yaml \
-                 up -d --build --remove-orphans"
+                 create --build --remove-orphans"
             )),
         "{calls}"
     );
+    // Built and checked before anything starts.
+    let create = calls.find(" create --build ").unwrap();
+    let up = calls
+        .find(&format!(
+            "compose -p {NAME} -f compose.yaml -f compose.override.yaml -f ../{NAME}.oo/compose.override.yaml \
+             up -d --remove-orphans"
+        ))
+        .expect(&calls);
+    let check = calls[create..].find(" ps -a ").map(|i| create + i).unwrap();
+    assert!(create < check && check < up, "{calls}");
     // up ran in the copy, after the files and the override got there.
     assert_eq!(
         env.stub_file("events"),
@@ -1204,6 +1233,46 @@ fn a_port_published_off_the_machines_loopback_fails_the_start_and_takes_the_stac
         "its volumes stay for Stop"
     );
     assert_eq!(env.forwards(), "", "no link");
+    assert_eq!(env.up_calls(), 0, "refused before anything started");
+}
+
+#[test]
+fn a_service_on_the_host_network_fails_the_start_before_it_starts() {
+    // From a file the app did not read (an include:), so only the machine
+    // knows.
+    let env = env();
+    env.set("net.host", "db\n");
+    let (code, out) = env.run(&env.start, &[]);
+    assert_eq!(code, 1, "{out}");
+    assert!(
+        env.report().ends_with(
+            "note=service db uses the host network, which would expose it on build-box. openOrchestra keeps environments private: remove network_mode: host.\n"
+        ),
+        "{}",
+        env.report()
+    );
+    assert_eq!(env.up_calls(), 0, "nothing started");
+    assert!(
+        env.docker("containers").trim().is_empty(),
+        "the created stack is removed"
+    );
+    assert_eq!(env.forwards(), "", "no link");
+}
+
+#[test]
+fn a_create_that_fails_fails_the_start_before_up() {
+    let env = env();
+    env.set("create.fail", "");
+    let (code, out) = env.run(&env.start, &[]);
+    assert_eq!(code, 1, "{out}");
+    assert!(
+        env.report().ends_with(
+            "note=docker compose create failed on build-box: failed to solve: process did not complete successfully\n"
+        ),
+        "{}",
+        env.report()
+    );
+    assert_eq!(env.up_calls(), 0);
 }
 
 #[test]
@@ -2016,6 +2085,7 @@ const DB_OPEN: &str = "service db publishes port 5432 on build-box's network. op
 fn an_up_that_fails_still_checks_the_ports_and_takes_an_open_stack_down() {
     let env = env();
     env.set("up.partial", "");
+    env.set("late", "");
     env.set("publish.extra", "db 0.0.0.0:5432->5432\n");
     let (code, out) = env.run(&env.start, &[]);
     assert_eq!(code, 1, "{out}");
@@ -2039,6 +2109,7 @@ fn an_up_that_fails_still_checks_the_ports_and_takes_an_open_stack_down() {
 fn an_up_that_fails_and_a_check_that_cannot_run_takes_the_stack_down() {
     let env = env();
     env.set("up.partial", "");
+    env.set("late", "");
     env.set("ps.fail", "");
     let (code, out) = env.run(&env.start, &[]);
     assert_eq!(code, 1, "{out}");
