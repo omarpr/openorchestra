@@ -360,6 +360,7 @@ impl HarnessWorkspace {
                 form.load_error = None;
                 form.saved = Some(m.display_name().to_string());
                 form.line = Some((Tone::Plain, format!("Saved {}.", m.display_name())));
+                self.envs.set_machine(Some(m));
             }
             Err(e) => {
                 form.line = Some((Tone::Bad, format!("Could not save: {e}")));
@@ -437,6 +438,7 @@ impl HarnessWorkspace {
                         editor.update(cx, |e, cx| e.set_text("", window, cx));
                     }
                 }
+                self.envs.set_machine(None);
             }
             Err(e) => {
                 form.line = Some((Tone::Bad, format!("Could not remove: {e}")));
@@ -468,7 +470,7 @@ pub(crate) enum Ran {
 pub(crate) fn test_connection(m: &Machine, data_dir: &Path) -> TestOutcome {
     let known = Machine::known_hosts(data_dir);
     if let Some(dir) = known.parent()
-        && let Err(e) = std::fs::create_dir_all(dir)
+        && let Err(e) = os_compat::private_fs::create_private_dirs(dir)
     {
         return TestOutcome::bad(format!("Could not make {}: {e}", dir.display()));
     }

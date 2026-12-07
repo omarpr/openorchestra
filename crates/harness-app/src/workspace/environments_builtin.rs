@@ -175,9 +175,10 @@ pub(crate) fn consent_text(p: &EnvConsentPrompt) -> (String, Vec<String>) {
     if !p.plan.warnings.is_empty() {
         body.push(p.plan.warnings.join("\n"));
     }
+    let here = crate::platform::CURRENT.this_computer;
     let link = match p.port {
-        Some(port) => format!("The link stays on this Mac at localhost:{port}."),
-        None => "The link stays on this Mac, on localhost.".into(),
+        Some(port) => format!("The link stays on {here} at localhost:{port}."),
+        None => format!("The link stays on {here}, on localhost."),
     };
     body.push(format!(
         "{link} Stop removes the stack, its volumes and the copy on {machine}."

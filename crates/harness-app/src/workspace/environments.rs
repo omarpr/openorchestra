@@ -382,6 +382,9 @@ pub(crate) struct Envs {
     /// Bumped by each switch toggle: a poll that read the settings before
     /// it does not put the old value back on screen.
     settings_gen: u64,
+    /// Bumped by each Save or Remove in Settings > Environments: a poll
+    /// that read the machine before it does not put the old one back.
+    machine_gen: u64,
     watcher: Option<task_env::EnvWatcher>,
     pub live: HashMap<String, Live>,
     /// Stops in flight, by name (the record shows Stopping).
@@ -421,6 +424,13 @@ pub(crate) struct Envs {
 }
 
 impl Envs {
+    /// The machine Settings > Environments just saved or removed, shown
+    /// at once instead of at the next poll.
+    pub(crate) fn set_machine(&mut self, machine: Option<task_env::Machine>) {
+        self.machine = machine;
+        self.machine_gen += 1;
+    }
+
     pub(crate) fn new(data_dir: &Path) -> Self {
         let watcher = task_env::EnvWatcher::new(&task_env::env_root(data_dir))
             .map_err(|e| log::warn!("environments: no file watch ({e}); polling only"))
@@ -439,6 +449,7 @@ impl Envs {
             store,
             settings: EnvSettings::load(data_dir),
             settings_gen: 0,
+            machine_gen: 0,
             watcher,
             live: HashMap::new(),
             stops: HashMap::new(),
@@ -2081,12 +2092,12 @@ impl HarnessWorkspace {
             .iter()
             .map(|(n, _, s, _, _)| (n.clone(), s.clone()))
             .collect();
-        let settings_gen = self.envs.settings_gen;
+        let gens = (self.envs.settings_gen, self.envs.machine_gen);
         cx.spawn_in(window, async move |view, cx| {
             let result = cx.background_spawn(async move { run_poll(job) }).await;
             let _ = view.update_in(cx, |ws, window, cx| {
                 ws.envs.polling = false;
-                ws.env_apply_poll(result, sessions, settings_gen, window, cx);
+                ws.env_apply_poll(result, sessions, gens, window, cx);
             });
         })
         .detach();
@@ -2096,13 +2107,15 @@ impl HarnessWorkspace {
         &mut self,
         result: PollResult,
         sessions: HashMap<String, String>,
-        settings_gen: u64,
+        (settings_gen, machine_gen): (u64, u64),
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
         self.envs.has_start = result.has_start.into_iter().collect();
         self.envs.has_compose = result.has_compose.into_iter().collect();
-        self.envs.machine = result.machine;
+        if machine_gen == self.envs.machine_gen {
+            self.envs.machine = result.machine;
+        }
         if settings_gen == self.envs.settings_gen {
             self.envs.settings = result.settings;
         }
