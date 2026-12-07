@@ -987,8 +987,9 @@ pub(crate) struct EnvLaunch {
     pub extra_env: Vec<(String, String)>,
     /// The built-in backend's compose override.
     pub compose_override: Option<String>,
-    /// The name the consent dialog showed, which the Start must use.
-    pub expect_name: Option<String>,
+    /// What the built-in backend's Start saw of the record, which the
+    /// launch must find (see [`super::environments_builtin::Expect`]).
+    pub expect: Option<super::environments_builtin::Expect>,
     pub redeploy: bool,
     pub auto: bool,
 }
@@ -1279,7 +1280,7 @@ impl HarnessWorkspace {
                 stop,
                 extra_env: Vec::new(),
                 compose_override: None,
-                expect_name: None,
+                expect: None,
                 redeploy,
                 auto,
             },
@@ -1301,7 +1302,7 @@ impl HarnessWorkspace {
             stop,
             extra_env,
             compose_override,
-            expect_name,
+            expect,
             redeploy,
             auto,
         } = l;
@@ -1348,12 +1349,11 @@ impl HarnessWorkspace {
                 Some(rec) => rec.name.clone(),
                 None => task_env::env_name(&task.slug, repo, &s.names()),
             };
-            // The consent dialog named the folder on the machine after this
-            // name: a Start that would use another sends nothing.
-            if expect_name.as_ref().is_some_and(|n| *n != name) {
-                return Err(format!(
-                    "environment {repo} did not start: it changed while you were asked. Start it again"
-                ));
+            if let Some(why) = expect
+                .as_ref()
+                .and_then(|e| super::environments_builtin::expect_refusal(e, repo, previous.as_ref(), &name))
+            {
+                return Err(why);
             }
             let hold = gate_of(gates, &data_dir, &name)
                 .try_hold()

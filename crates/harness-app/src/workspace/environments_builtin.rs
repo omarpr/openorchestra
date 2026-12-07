@@ -215,6 +215,41 @@ pub(crate) fn row_machine(rec: Option<&EnvRecord>, backend: Backend, saved: Opti
         .flatten()
 }
 
+/// What a built-in launch expects of the environment's record when the
+/// store transaction reads it: what the Start saw when it chose to ask or
+/// to continue. Another instance may have changed it since.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum Expect {
+    /// Send and start: the name the consent dialog showed (its folder on
+    /// the machine).
+    Name(String),
+    /// A Redeploy that continues an approved run without asking: the
+    /// record, by this name, is still open and built-in.
+    Open(String),
+}
+
+/// Why a built-in launch expecting `expect` must not go ahead when the
+/// record is `previous` and the launch would use `name`, as the note.
+pub(crate) fn expect_refusal(
+    expect: &Expect,
+    repo: &str,
+    previous: Option<&EnvRecord>,
+    name: &str,
+) -> Option<String> {
+    match expect {
+        // The consent dialog named the folder on the machine after this
+        // name: a Start that would use another sends nothing.
+        Expect::Name(n) => (n != name).then(|| {
+            format!("environment {repo} did not start: it changed while you were asked. Start it again")
+        }),
+        // Stopped meanwhile (maybe in the other instance): continuing would
+        // send the project again with no one asked.
+        Expect::Open(n) => (!previous.is_some_and(|r| r.open && is_builtin(r) && r.name == *n)).then(|| {
+            format!("environment {repo} was not redeployed: it stopped meanwhile. Start it again")
+        }),
+    }
+}
+
 /// The compose plan for a built-in Start or Redeploy of `repo` in
 /// `worktree`, or the note: "<repo>: <why>", naming `machine` where it
 /// matters.
@@ -338,7 +373,9 @@ impl HarnessWorkspace {
             }
         };
         if route == BuiltinStart::Continue {
-            self.env_start_builtin(&task.id, repo, machine, plan, true, None, window, cx);
+            // Continues only the open record this saw.
+            let expect = open.map(|r| Expect::Open(r.name.clone()));
+            self.env_start_builtin(&task.id, repo, machine, plan, true, expect, window, cx);
             return true;
         }
         let env_name = match &current {
@@ -365,8 +402,8 @@ impl HarnessWorkspace {
 
     /// Start (or, with `redeploy`, restart) `repo`'s built-in environment
     /// on `task_id` with exactly `machine` and `plan`: the shipped script
-    /// pair through M1's Start path. `expect_name` is the name the consent
-    /// dialog showed.
+    /// pair through M1's Start path. `expect` is what the launch must find
+    /// of the record (see [`Expect`]).
     #[allow(clippy::too_many_arguments)]
     pub(crate) fn env_start_builtin(
         &mut self,
@@ -375,7 +412,7 @@ impl HarnessWorkspace {
         machine: Machine,
         plan: ComposePlan,
         redeploy: bool,
-        expect_name: Option<String>,
+        expect: Option<Expect>,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
@@ -406,7 +443,7 @@ impl HarnessWorkspace {
                 stop: vec![task_env::builtin::stop_script()],
                 extra_env,
                 compose_override: Some(plan.override_yaml),
-                expect_name,
+                expect,
                 redeploy,
                 auto: false,
             },
@@ -438,7 +475,7 @@ impl HarnessWorkspace {
         let Some(p) = self.env_consent.take() else {
             return;
         };
-        self.env_start_builtin(&p.task_id, &p.repo, p.machine, p.plan, false, Some(p.env_name), window, cx);
+        self.env_start_builtin(&p.task_id, &p.repo, p.machine, p.plan, false, Some(Expect::Name(p.env_name)), window, cx);
         self.env_consent_next(window, cx);
     }
 
@@ -521,6 +558,27 @@ mod tests {
             env: env.iter().map(|(k, v)| (k.to_string(), v.to_string())).collect(),
             updated: 0,
         }
+    }
+
+    #[test]
+    fn a_redeploy_continues_only_a_record_still_open_and_built_in() {
+        let builtin = [(REMOTE_HOST_KEY, "build-box.local")];
+        let expect = Expect::Open("oo-fix-login-web".into());
+        let refused = |rec: Option<&EnvRecord>| expect_refusal(&expect, "web", rec, "oo-fix-login-web");
+        assert_eq!(refused(Some(&record(&builtin, true))), None);
+        let stopped = "environment web was not redeployed: it stopped meanwhile. Start it again";
+        // Stopped in the other instance: it would send with no one asked.
+        assert_eq!(refused(Some(&record(&builtin, false))).as_deref(), Some(stopped));
+        assert_eq!(refused(None).as_deref(), Some(stopped));
+        // Started again with the project's scripts.
+        assert_eq!(refused(Some(&record(&[], true))).as_deref(), Some(stopped));
+        // The consent path still checks the name alone.
+        let name = Expect::Name("oo-fix-login-web".into());
+        assert_eq!(expect_refusal(&name, "web", None, "oo-fix-login-web"), None);
+        assert_eq!(
+            expect_refusal(&name, "web", None, "oo-fix-login-web-2").as_deref(),
+            Some("environment web did not start: it changed while you were asked. Start it again")
+        );
     }
 
     #[test]
