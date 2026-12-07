@@ -605,7 +605,8 @@ impl HarnessWorkspace {
 
     /// Close those of `ids` still folded in pane `key`, while it is the pane
     /// on screen: one whose run was retried since is no longer finished, and
-    /// stays.
+    /// stays. The tabs go at once; their tmux sessions end on a background
+    /// thread, as each kill may wait on tmux up to its timeout.
     fn close_folded_tabs_now(
         &mut self,
         key: &str,
@@ -622,12 +623,33 @@ impl HarnessWorkspace {
             .map(|(id, _)| id)
             .filter(|id| ids.contains(id))
             .collect();
+        let mut later = Vec::new();
         for id in still {
-            self.close_tab(id, window, cx);
+            self.close_tab_with(id, Some(&mut later), window, cx);
+        }
+        if !later.is_empty() {
+            cx.background_spawn(async move {
+                for ended in later {
+                    ended.finish();
+                }
+            })
+            .detach();
         }
     }
 
     pub(crate) fn close_tab(&mut self, id: u64, window: &mut Window, cx: &mut Context<Self>) {
+        self.close_tab_with(id, None, window, cx);
+    }
+
+    /// [`Self::close_tab`], ending the tab's tmux session now, or with
+    /// `later`, leaving it there for the caller to end off the UI thread.
+    fn close_tab_with(
+        &mut self,
+        id: u64,
+        later: Option<&mut Vec<EndSession>>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         self.tab_context_menu = None;
         let Some(r) = self.resolve() else { return };
         let key = r.key.clone();
@@ -684,7 +706,16 @@ impl HarnessWorkspace {
         });
         if self.has_tmux && terminal {
             // Explicit close tears the session down (only app-exit detaches).
-            crate::tmux::kill_session(&crate::tmux::session_name(&key, id));
+            let ended = EndSession {
+                session: crate::tmux::session_name(&key, id),
+                // An agent still running until its session ends may write
+                // its status again: that file goes once more after it.
+                status: was_agent.then(|| (r.path.clone(), id)),
+            };
+            match later {
+                Some(later) => later.push(ended),
+                None => crate::tmux::kill_session(&ended.session),
+            }
         }
         // A closed tab is never reachable from a phone again.
         self.remote_unmark(&key, Some(id));
@@ -1876,6 +1907,25 @@ impl HarnessWorkspace {
 /// `agents`: the one holding the longest conversation and the one A2A
 /// delivers to, not whichever tab happened to be rebuilt last. `None`
 /// leaves the pane on the last tab rebuilt.
+/// A closed tab's tmux session, left for a background thread to end
+/// ([`HarnessWorkspace::close_tab_with`]).
+struct EndSession {
+    session: String,
+    /// The worktree root and tab id of an agent tab, whose status file goes
+    /// again once its session has ended.
+    status: Option<(PathBuf, u64)>,
+}
+
+impl EndSession {
+    /// End the session, then drop the agent's status file. Blocks on tmux.
+    fn finish(self) {
+        crate::tmux::kill_session(&self.session);
+        if let Some((root, id)) = self.status {
+            agent_runtime::remove_status_file(&root, Some(id));
+        }
+    }
+}
+
 fn restored_active(
     saved: Option<u64>,
     renumbered: &[(u64, u64)],
