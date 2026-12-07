@@ -280,6 +280,10 @@ changed") and the row is Left running.
     label openorchestra.port to the one to link."
 - A service with `network_mode: host` fails Start before asking: "web:
   service <s> uses the host network, which would expose it on build-box".
+  So does a `network_mode` that uses a variable (`${MODE:-host}`), whatever
+  its default, since compose fills it in on the machine: "web: service <s>
+  takes its network_mode from a variable, which could put it on the host
+  network of build-box. Write the mode out".
 - After `up`, the script lists every published port of the project. One not
   bound to `127.0.0.1` (from a file the app did not read, such as an
   `include:`) stops the stack and fails: "service <s> publishes port <n> on

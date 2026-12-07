@@ -60,6 +60,9 @@ pub enum PlanError {
     NoComposeFile,
     /// A service uses `network_mode: host`; the note names the machine.
     HostNetwork { service: String },
+    /// A service's `network_mode` uses a variable, which compose fills in
+    /// on the machine (it could be `host`); the note names the machine.
+    VariableNetwork { service: String },
     /// Anything else, as the note.
     Invalid(String),
 }
@@ -74,6 +77,9 @@ impl PlanError {
                     "service {service} uses the host network, which would expose it on {machine}"
                 )
             }
+            PlanError::VariableNetwork { service } => format!(
+                "service {service} takes its network_mode from a variable, which could put it on the host network of {machine}. Write the mode out"
+            ),
             PlanError::Invalid(note) => note.clone(),
         }
     }
@@ -225,6 +231,16 @@ fn analyze(files: &[(&str, &str)]) -> Result<Analysis, PlanError> {
         .find(|s| s.network_mode.as_deref() == Some("host"))
     {
         return Err(PlanError::HostNetwork {
+            service: s.name.clone(),
+        });
+    }
+    // Whatever its default, the machine's environment or a sent .env can
+    // make it host.
+    if let Some(s) = services
+        .iter()
+        .find(|s| s.network_mode.as_deref().is_some_and(uses_variables))
+    {
+        return Err(PlanError::VariableNetwork {
             service: s.name.clone(),
         });
     }
@@ -977,6 +993,31 @@ mod tests {
         // Other network modes are fine.
         let text =
             "services:\n  web:\n    ports: [\"3000\"]\n  db:\n    network_mode: \"service:web\"\n";
+        assert_eq!(link(text), ("web".to_string(), 3000));
+    }
+
+    #[test]
+    fn a_network_mode_from_a_variable_is_refused() {
+        // Compose fills it in on the machine, where it can come out host.
+        for mode in ["\"${MODE:-host}\"", "\"${MODE}\"", "$MODE", "\"${MODE-bridge}\""] {
+            let text = format!(
+                "services:\n  web:\n    ports: [\"3000\"]\n  sidecar:\n    network_mode: {mode}\n"
+            );
+            let e = one(&text).unwrap_err();
+            assert_eq!(
+                e,
+                PlanError::VariableNetwork {
+                    service: "sidecar".into()
+                },
+                "{mode}"
+            );
+            assert_eq!(
+                e.message("build-box"),
+                "service sidecar takes its network_mode from a variable, which could put it on the host network of build-box. Write the mode out"
+            );
+        }
+        // $$ is a plain $, not a variable.
+        let text = "services:\n  web:\n    ports: [\"3000\"]\n  db:\n    network_mode: \"service:web$$\"\n";
         assert_eq!(link(text), ("web".to_string(), 3000));
     }
 
