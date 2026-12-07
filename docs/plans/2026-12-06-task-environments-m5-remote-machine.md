@@ -291,8 +291,9 @@ missing `OO_REMOTE_*` fails before any ssh; HUP leaves the stack running.
 `disconnected=1` with "lost the connection to <machine>; retrying",
 retries forever with backoff, and on reconnect checks the machine before
 saying anything else: running stack → Running again, stopped stack → Left
-running, nothing left → Ended, leftovers → removed then Ended. A Start on
-an environment whose stack is still there follows the same check.
+running, nothing left → Ended, leftovers → removed then Ended. A Start
+does not run this check: it brings whatever stack is there up in place
+(a stopped stack comes up again, never Left running).
 
 **Changes**
 
@@ -302,8 +303,8 @@ an environment whose stack is still there follows the same check.
     reconnect backoff 2 s doubling to 30 s, never giving up;
   - edits pile up while disconnected (`stale=1` stays) and the first sync
     after reconnecting clears it;
-  - the check, run on reconnect and at the start of a Start that finds the
-    project there: linked container running → re-open the tunnel (cancel
+  - the check, run on reconnect after a drop while running (never at a
+    Start, which brings the stack up in place): linked container running → re-open the tunnel (cancel
     and re-add when the port changed), resend, follow the logs again,
     `disconnected=0`; containers exist but the linked one is not running →
     `disconnected=0`, note "the stack stopped on <machine> while
