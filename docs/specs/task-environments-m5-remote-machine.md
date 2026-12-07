@@ -226,8 +226,10 @@ laptop asleep, the machine down):
      running, with the error), never Ended.
 3. If the start script itself dies while disconnected (tmux server killed,
    the Mac reboots), M1 applies: **Left running**. **Start** asks, then the
-   script connects (or shows Disconnected and keeps trying) and follows step
-   2.
+   script connects (or shows Disconnected and keeps trying), sends the
+   worktree and runs `up` on whatever is there: a stopped stack comes up in
+   place (same project, same volumes), a removed one is made again. Step 2's
+   check is only for a script that survives the drop.
 
 So "Start recovers it" holds for every outcome a cable pull can leave:
 Running needs nothing, Left running and Ended recover with Start.
