@@ -596,11 +596,11 @@ impl HarnessWorkspace {
         });
         // `Request`, the request, Show all; none for a run with no request.
         let request_row = (!line.is_empty()).then(|| {
-            let text = if pane.request_expanded {
+            let (text, toggle) = if pane.request_expanded {
                 let id = gpui::SharedString::from("factory-request");
                 // A long request scrolls in place, so the graph and Show
                 // less stay on screen.
-                super::factory_record::contain_scroll(div().id(id.clone()), &pane.scroll(&id))
+                let text = super::factory_record::contain_scroll(div().id(id.clone()), &pane.scroll(&id))
                     .flex_1()
                     .min_w_0()
                     .max_h(px(REQUEST_EXPANDED_MAX_H))
@@ -609,8 +609,12 @@ impl HarnessWorkspace {
                     .line_height(px(REQUEST_LINE_H))
                     .text_color(hx.tx1)
                     .child(e.run.request.trim().to_string())
-                    .into_any_element()
+                    .into_any_element();
+                (text, toggle)
             } else {
+                // The probe is as wide as the line and Show all together,
+                // so drawing Show all never changes whether the line is
+                // cut: the same width always gives the same row.
                 let probe = measure_child(
                     div().h(px(0.0)).overflow_hidden(),
                     &pane.cut_heights,
@@ -619,7 +623,7 @@ impl HarnessWorkspace {
                     cut,
                 )
                 .child(div().flex_none().child(line.clone()));
-                div()
+                let text = div()
                     .flex()
                     .flex_col()
                     .flex_1()
@@ -627,9 +631,18 @@ impl HarnessWorkspace {
                     .text_sm()
                     .line_height(px(REQUEST_LINE_H))
                     .text_color(hx.tx1)
-                    .child(div().min_w_0().truncate().child(line))
+                    .child(
+                        div()
+                            .flex()
+                            .items_start()
+                            .gap_2()
+                            .min_w_0()
+                            .child(div().flex_1().min_w_0().truncate().child(line))
+                            .children(toggle),
+                    )
                     .child(probe)
-                    .into_any_element()
+                    .into_any_element();
+                (text, None)
             };
             div()
                 .flex()
