@@ -11,7 +11,14 @@ export interface ConvEntry {
   id: string;
   kind: "user" | "assistant" | "thinking" | "tool" | "notice";
   text?: string;
-  tool?: { id: string; name: string; summary: string; status: "pending" | "ok" | "error" };
+  tool?: {
+    id: string;
+    name: string;
+    summary: string;
+    status: "pending" | "ok" | "error";
+    /** The ACP tool kind (`execute`, `read`, `edit`, …) for agents that report one. */
+    kind?: string;
+  };
   duration_ms?: number;
   at?: string;
 }

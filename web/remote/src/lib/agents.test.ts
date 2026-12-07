@@ -1,5 +1,5 @@
 import { describe, expect, it } from "vitest";
-import { agentName, closureText, isRemoteWide, isRetryable } from "./agents";
+import { agentName, canOpenConversation, closureText, isRemoteWide, isRetryable } from "./agents";
 
 describe("agents", () => {
   it("names agent kinds, and nothing for a shell", () => {
@@ -9,6 +9,15 @@ describe("agents", () => {
     expect(agentName("antigravity")).toBe("Antigravity");
     expect(agentName("weird")).toBe("weird");
     expect(agentName(null)).toBe("");
+  });
+
+  it("offers Grok's conversation before its first transcript, like Claude Code's", () => {
+    const agent = (agent_kind: string | null) =>
+      ({ agent_kind, has_conversation: false }) as Parameters<typeof canOpenConversation>[0];
+    expect(canOpenConversation(agent("grok"))).toBe(true);
+    expect(canOpenConversation(agent("claude-code"))).toBe(true);
+    expect(canOpenConversation(agent("kimi"))).toBe(false);
+    expect(canOpenConversation(agent(null))).toBe(false);
   });
 
   it("explains closures, shell-aware", () => {

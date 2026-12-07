@@ -607,7 +607,7 @@ fn apply_tab_record_in(
     state_dir: &Path,
     env: &dyn Fn(&str) -> Option<std::ffi::OsString>,
 ) {
-    if !matches!(agent.agent_kind.as_deref(), Some("claude-code" | "codex")) {
+    if !matches!(agent.agent_kind.as_deref(), Some("claude-code" | "codex" | "grok")) {
         return;
     }
     #[derive(serde::Deserialize)]
@@ -1715,6 +1715,54 @@ mod tests {
         std::fs::write(tabs.join(format!("{}.json", agent.session)), data.to_string()).unwrap();
         apply_tab_record_in(agent, dir.path(), &env);
         assert_eq!((agent.status.as_str(), agent.transcript.as_deref()), ("running", None));
+    }
+
+    #[test]
+    fn grok_tab_records_give_each_grok_tab_its_own_conversation() {
+        let dir = tempfile::tempdir().unwrap();
+        let tabs = dir.path().join("remote/tabs");
+        std::fs::create_dir_all(&tabs).unwrap();
+        let f = file(vec![mark("k", 1, "a"), mark("k", 2, "b")]);
+        let sources = [source(
+            "k",
+            "/same",
+            &[(1, "grok", Some("grok")), (2, "grok", Some("grok"))],
+        )];
+        let home = dir.path().join("home");
+        let env = |name: &str| (name == "HOME").then(|| home.clone().into_os_string());
+        let updates = |session: &str| {
+            let path = home.join(".grok/sessions/%2Fsame").join(session).join("updates.jsonl");
+            std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+            std::fs::write(&path, "").unwrap();
+            path.canonicalize().unwrap()
+        };
+        let first = updates("01a1");
+        let second = updates("01a2");
+        let record = |agent: &AgentInfo, file: Option<&Path>| {
+            let data = serde_json::json!({"agent": "grok", "state": "running", "timestamp": "2026-12-06T12:00:00Z", "sessionFile": file});
+            std::fs::write(tabs.join(format!("{}.json", agent.session)), data.to_string()).unwrap();
+        };
+        let mut snap = build_snapshot(&f, &sources, &HashMap::new(), &HashMap::new());
+        record(&snap.agents[0], Some(&first));
+        record(&snap.agents[1], Some(&second));
+        for agent in &mut snap.agents {
+            apply_tab_record_in(agent, dir.path(), &env);
+        }
+        assert_eq!(snap.agents[0].transcript.as_deref(), Some(first.as_path()));
+        assert_eq!(snap.agents[1].transcript.as_deref(), Some(second.as_path()));
+        assert_eq!(snap.agents[0].status, "running");
+
+        // A record from before the first hook names no file: no transcript
+        // yet. Nor does one naming Grok's other logs.
+        let agent = &mut snap.agents[0];
+        record(agent, None);
+        apply_tab_record_in(agent, dir.path(), &env);
+        assert_eq!((agent.status.as_str(), agent.transcript.as_deref()), ("running", None));
+        let history = first.with_file_name("chat_history.jsonl");
+        std::fs::write(&history, "").unwrap();
+        record(agent, Some(&history));
+        apply_tab_record_in(agent, dir.path(), &env);
+        assert_eq!(agent.transcript, None);
     }
 
     #[test]

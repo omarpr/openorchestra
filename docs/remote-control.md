@@ -36,7 +36,7 @@ The top bar shows whether the selected tab is available remotely.
 
 Open a shared tab on your device to see its status and interact with it.
 Conversation view becomes available when a supported agent produces a
-transcript. Claude Code, Codex, OpenCode 2.x, and pi are supported. You can
+transcript. Claude Code, Codex, OpenCode 2.x, pi and Grok are supported. You can
 switch to **Terminal** at any time. For writable tabs, you can attach PNG,
 JPEG, and WebP screenshots up to 8 MiB. Dictation uses on-device transcription
 on supported Macs running macOS 26 or later.

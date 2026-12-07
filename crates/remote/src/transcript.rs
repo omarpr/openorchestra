@@ -454,6 +454,7 @@ mod tests {
                 name: "Read".to_string(),
                 summary: String::new(),
                 status,
+                kind: None,
             }),
             duration_ms: None,
             at: None,

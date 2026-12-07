@@ -5,7 +5,7 @@ const AGENTS: Record<string, { name: string; conversationWhilePending?: boolean 
   pi: { name: "pi" },
   codex: { name: "Codex", conversationWhilePending: true },
   kimi: { name: "Kimi" },
-  grok: { name: "Grok" },
+  grok: { name: "Grok", conversationWhilePending: true },
   muse: { name: "Muse Code" },
   antigravity: { name: "Antigravity" },
   opencode: { name: "OpenCode", conversationWhilePending: true },
