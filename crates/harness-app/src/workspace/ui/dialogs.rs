@@ -634,17 +634,27 @@ impl HarnessWorkspace {
                     ws.env_consent_skip(window, cx);
                 }
             }));
+        // The text scrolls when there are many warnings, so the buttons
+        // stay on screen.
+        let mut text = div()
+            .id("env-consent-text")
+            .max_h(px(320.0))
+            .overflow_y_scroll()
+            .flex()
+            .flex_col()
+            .gap_3();
         for (i, paragraph) in body.into_iter().enumerate() {
             // The warnings (the third paragraph, when there are any) read
             // as advice, in amber.
             let warning = i == 2 && !prompt.plan.warnings.is_empty();
-            card = card.child(
+            text = text.child(
                 div()
                     .text_sm()
                     .text_color(if warning { hx.amber } else { hx.tx1 })
                     .children(paragraph.lines().map(|l| div().child(l.to_string())).collect::<Vec<_>>()),
             );
         }
+        card = card.child(text);
         let card = card.child(
             div()
                 .flex()
