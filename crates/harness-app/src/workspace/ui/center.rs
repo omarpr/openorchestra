@@ -942,7 +942,9 @@ impl HarnessWorkspace {
             .text_color(if open { hx.tx1 } else { hx.tx2 })
             .when(open, |d| d.bg(hx.surface))
             .cursor_pointer()
-            .tooltip(tip("Finished stage tabs"))
+            // No tooltip while the menu is open: it would sit over the
+            // menu's top edge (gpui drops a showing one with its builder).
+            .when(!open, |d| d.tooltip(tip("Finished stage tabs")))
             .hover(|d| d.bg(hx.surface).text_color(hx.tx1))
             .child(label)
             .child("▾")

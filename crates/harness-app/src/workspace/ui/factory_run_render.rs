@@ -469,8 +469,11 @@ impl HarnessWorkspace {
             .flex_1()
             .min_h(px(RECORD_MIN_H))
             .overflow_y_scroll()
-            // In List view the header's own rule is above it.
+            // In List view the header's own rule is above it, and the
+            // record fills its box from outside the flow (see the List arm
+            // below).
             .when(rail.is_none(), |d| d.border_t_1().border_color(hx.border))
+            .when(rail.is_some(), |d| d.absolute().inset_0())
             .child(self.render_factory_record(
                 pane,
                 key,
@@ -513,31 +516,27 @@ impl HarnessWorkspace {
             None => page.child(record).children(footer).into_any_element(),
             // The rail on the left, the record and the footer under it on
             // the right. The row's least height is the record's least and
-            // the footer's, so the block above gives way first. The record
-            // sits in a box that does not scroll: a scroll box's least
-            // height does not count toward its column's (taffy), a plain
-            // one's does.
+            // the footer's, so the block above gives way first, as in
+            // Graph view. The rail and the record are placed outside the
+            // flow (absolute, filling their boxes): taffy counts a child's
+            // whole content toward its row's least height, scroll box or
+            // not, so in the flow a tall record or rail grew the row past
+            // the pane, squeezing the header to nothing and pushing the
+            // footer off screen.
             Some(rail) => page
                 .child(
                     div()
                         .flex()
                         .flex_1()
                         .min_w_0()
-                        .child(rail)
+                        .child(div().relative().flex_none().w(px(RAIL_W)).child(rail))
                         .child(
                             div()
                                 .flex()
                                 .flex_col()
                                 .flex_1()
                                 .min_w_0()
-                                .child(
-                                    div()
-                                        .flex()
-                                        .flex_col()
-                                        .flex_1()
-                                        .min_h(px(RECORD_MIN_H))
-                                        .child(record),
-                                )
+                                .child(div().relative().flex_1().min_h(px(RECORD_MIN_H)).child(record))
                                 .children(footer),
                         ),
                 )
@@ -1597,12 +1596,13 @@ impl HarnessWorkspace {
             .collect();
         let order: Vec<String> = rows.into_iter().map(|(stage, _)| stage).collect();
         let step_key = key.clone();
+        // It fills the fixed-width box the List arm of the run pane puts
+        // it in, outside the flow (see there).
         div()
+            .absolute()
+            .inset_0()
             .flex()
             .flex_col()
-            .flex_none()
-            .w(px(RAIL_W))
-            .min_h_0()
             .bg(hx.bg1)
             .border_r_1()
             .border_color(hx.border)
