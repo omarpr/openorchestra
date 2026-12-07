@@ -164,7 +164,11 @@ impl HarnessWorkspace {
         // and once the tabs overflow they scroll while `+` stays in view.
         // The pinned Factory tab sits before the scrolling row, so it stays
         // in view however far the other tabs scroll.
+        // Finished stage tabs are not drawn: they fold into the `✓ N
+        // finished` chip right after the pinned tabs. They stay open; the
+        // active one is never folded, so it shows at its own place.
         let mut pinned = Vec::new();
+        let mut chip = None;
         let mut tabs = div()
             .id("tab-strip")
             .flex()
@@ -187,7 +191,15 @@ impl HarnessWorkspace {
                     cx,
                 )));
             }
-            for tab in scrolled {
+            let folded = self.pane_folded_tabs(&r.key, p);
+            if !folded.is_empty() {
+                chip = Some(self.render_folded_tabs_chip(hx, folded.len(), cx));
+            }
+            let drawn: Vec<&Tab> = scrolled
+                .iter()
+                .filter(|t| !folded.iter().any(|(id, _)| *id == t.id))
+                .collect();
+            for tab in &drawn {
                 tabs = tabs.child(div().flex_none().child(self.render_tab(
                     hx,
                     tab,
@@ -197,9 +209,9 @@ impl HarnessWorkspace {
             }
             // Bring a newly active tab into view (only on change). A pinned
             // tab is always in view; the others are indexed among the
-            // scrolling row's children.
+            // scrolling row's children, the drawn tabs.
             if p.active != self.tab_scrolled_to.get() {
-                if let Some(ix) = scrolled.iter().position(|t| t.id == p.active) {
+                if let Some(ix) = drawn.iter().position(|t| t.id == p.active) {
                     self.tab_scroll.scroll_to_item(ix);
                 }
                 self.tab_scrolled_to.set(p.active);
@@ -218,6 +230,7 @@ impl HarnessWorkspace {
             .border_b_1()
             .border_color(hx.border)
             .children(pinned)
+            .children(chip)
             .child(tabs)
             .child(div().flex_none().child(self.render_new_tab_button(hx, cx)));
 
@@ -903,6 +916,136 @@ impl HarnessWorkspace {
             }))
     }
 
+    /// The `✓ N finished ▾` chip after the pinned tabs: `n` finished stage
+    /// tabs folded out of the strip. It opens their menu
+    /// ([`Self::render_folded_tabs_menu`]).
+    fn render_folded_tabs_chip(
+        &self,
+        hx: &HarnessTheme,
+        n: usize,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let open = self.folded_tabs_menu.is_some();
+        let label = format!("✓ {n} finished");
+        div()
+            .id("folded-tabs")
+            .role(gpui::Role::Button)
+            .aria_label(label.clone())
+            .flex()
+            .flex_none()
+            .items_center()
+            .gap_1()
+            .h(px(26.0))
+            .px_2()
+            .rounded_md()
+            .text_xs()
+            .text_color(if open { hx.tx1 } else { hx.tx2 })
+            .when(open, |d| d.bg(hx.surface))
+            .cursor_pointer()
+            // No tooltip while the menu is open: it would sit over the
+            // menu's top edge (gpui drops a showing one with its builder).
+            .when(!open, |d| d.tooltip(tip("Finished stage tabs")))
+            .hover(|d| d.bg(hx.surface).text_color(hx.tx1))
+            .child(label)
+            .child("▾")
+            .on_click(cx.listener(|ws, ev: &gpui::ClickEvent, _, cx| {
+                // Anchored where it was clicked, like the ＋ menu.
+                ws.folded_tabs_menu = Some(ev.position().x);
+                cx.notify();
+            }))
+            .into_any_element()
+    }
+
+    /// The `✓ N finished` chip's menu, at `x` (kept inside the window): a
+    /// row per folded tab in tab order, with its agent's mark, its stage
+    /// (`self_review #2` when the run tried it more than once) and how long
+    /// the attempt took when its run is known; then **Close finished tabs**.
+    /// A row shows its tab; while active it is drawn at its own place.
+    pub(crate) fn render_folded_tabs_menu(
+        &self,
+        hx: &HarnessTheme,
+        x: Pixels,
+        window: &Window,
+        cx: &mut Context<Self>,
+    ) -> impl IntoElement {
+        const MENU_W: f32 = 240.0;
+        let max_left = f32::from(window.viewport_size().width) - MENU_W - 8.0;
+        let x = px(f32::from(x).min(max_left).max(8.0));
+        // Same container and mouse-down swallow as `render_tab_menu`.
+        let menu = div()
+            .absolute()
+            .left(x)
+            .top(self.tab_menu_top())
+            .w(px(MENU_W))
+            .p(px(4.0))
+            .rounded_md()
+            .bg(hx.surface2)
+            .border_1()
+            .border_color(hx.border2)
+            .flex()
+            .flex_col()
+            .gap_1()
+            .on_mouse_down(
+                MouseButton::Left,
+                cx.listener(|_, _: &MouseDownEvent, _, cx| cx.stop_propagation()),
+            );
+        let Some(r) = self.resolve() else {
+            return menu;
+        };
+        let Some(pane) = self.panes.get(&r.key) else {
+            return menu;
+        };
+        // The rows scroll when a long run leaves more than fit below the
+        // strip; the divider and Close finished tabs stay pinned under them.
+        const PINNED_H: f32 = 48.0;
+        let rows_max_h = (f32::from(window.viewport_size().height)
+            - f32::from(self.tab_menu_top())
+            - PINNED_H
+            - 16.0)
+            .max(64.0);
+        let mut rows = div()
+            .id("folded-tabs-list")
+            .flex()
+            .flex_col()
+            .gap_1()
+            .max_h(px(rows_max_h))
+            .overflow_y_scroll();
+        for (id, folded) in self.pane_folded_tabs(&r.key, pane) {
+            let Some(tab) = pane.tabs.iter().find(|t| t.id == id) else {
+                continue;
+            };
+            let (icon, _) = self.tab_face(hx, tab, false);
+            let took = folded
+                .took_secs
+                .map(crate::workspace::factory_board::elapsed_text)
+                .unwrap_or_default();
+            rows = rows.child(
+                menu_row(hx, format!("folded-tab-{id}"), icon, folded.label(), took).on_click(
+                    cx.listener(move |ws, _, window, cx| {
+                        cx.stop_propagation();
+                        ws.folded_tabs_menu = None;
+                        ws.activate_tab(id, window, cx);
+                    }),
+                ),
+            );
+        }
+        menu.child(rows).child(div().mx_1().my_0p5().h(px(1.0)).bg(hx.border)).child(
+            menu_row(
+                hx,
+                "folded-tabs-close".to_string(),
+                div().into_any_element(),
+                "Close finished tabs".to_string(),
+                String::new(),
+            )
+            .on_click(cx.listener(|ws, _, window, cx| {
+                cx.stop_propagation();
+                ws.folded_tabs_menu = None;
+                ws.close_folded_tabs(window, cx);
+                cx.notify();
+            })),
+        )
+    }
+
     /// The inline-comment popover, anchored beside the line it belongs to.
     ///
     /// A popover rather than a panel at the bottom: a comment is about one
@@ -1245,27 +1388,7 @@ impl HarnessWorkspace {
         kind: TabKind,
         cx: &mut Context<Self>,
     ) -> gpui::Stateful<gpui::Div> {
-        div()
-            .id(gpui::SharedString::from(id))
-            .flex()
-            .items_center()
-            .gap_2()
-            .px_2()
-            .py_1()
-            .rounded_md()
-            .text_sm()
-            .text_color(hx.tx1)
-            .cursor_pointer()
-            .hover(|d| d.bg(hx.surface_hover).text_color(hx.tx0))
-            .child(tab_icon_slot(icon))
-            .child(div().flex_1().min_w_0().truncate().child(label))
-            .child(
-                div()
-                    .flex_none()
-                    .text_xs()
-                    .text_color(hx.tx2)
-                    .child(shortcut.to_string()),
-            )
+        menu_row(hx, id, icon, label, shortcut.to_string())
             .on_click(cx.listener(move |ws, _, window, cx| {
                 cx.stop_propagation();
                 ws.tab_menu = None;
@@ -1290,6 +1413,33 @@ impl HarnessWorkspace {
             cx,
         )
     }
+}
+
+/// The look of one row of the strip's menus (＋ and `✓ N finished`): a
+/// fixed-width icon slot, the label, and `aside` (a shortcut, a duration)
+/// on the right. Each menu adds its own click.
+fn menu_row(
+    hx: &HarnessTheme,
+    id: String,
+    icon: AnyElement,
+    label: String,
+    aside: String,
+) -> gpui::Stateful<gpui::Div> {
+    div()
+        .id(gpui::SharedString::from(id))
+        .flex()
+        .items_center()
+        .gap_2()
+        .px_2()
+        .py_1()
+        .rounded_md()
+        .text_sm()
+        .text_color(hx.tx1)
+        .cursor_pointer()
+        .hover(|d| d.bg(hx.surface_hover).text_color(hx.tx0))
+        .child(tab_icon_slot(icon))
+        .child(div().flex_1().min_w_0().truncate().child(label))
+        .child(div().flex_none().text_xs().text_color(hx.tx2).child(aside))
 }
 
 /// The fixed-width slot an item's icon sits in, in the ＋ menu and on tabs.

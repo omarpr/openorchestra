@@ -31,6 +31,11 @@ impl Render for HarnessWorkspace {
         {
             self.tab_context_menu = None;
         }
+        // The `✓ N finished` chip's menu once nothing on screen folds (its
+        // tabs closed, or another worktree selected).
+        if self.folded_tabs_menu.is_some() && self.folded_tabs_here().is_empty() {
+            self.folded_tabs_menu = None;
+        }
         // A Factory row menu whose page closed, or whose run left the board
         // or no longer offers it (retried elsewhere, the board reloaded).
         if let Some(m) = &self.factory_row_menu
@@ -531,6 +536,28 @@ impl Render for HarnessWorkspace {
                     let x = px(f32::from(x).min(max_left).max(8.0));
                     self.render_tab_context_menu(&hx, tab_id, x, cx)
                 });
+        }
+
+        if let Some(x) = self.folded_tabs_menu {
+            root = root
+                .child(
+                    div()
+                        .id("folded-tabs-menu-backdrop")
+                        .occlude()
+                        .absolute()
+                        .top(px(0.0))
+                        .left(px(0.0))
+                        .size_full()
+                        .on_mouse_down(
+                            MouseButton::Left,
+                            cx.listener(|ws, _, _, cx| {
+                                ws.folded_tabs_menu = None;
+                                cx.notify();
+                            }),
+                        ),
+                )
+                // Kept inside the window by the menu itself.
+                .child(self.render_folded_tabs_menu(&hx, x, window, cx));
         }
 
         if let Some(m) = self.factory_row_menu.clone() {

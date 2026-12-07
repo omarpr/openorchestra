@@ -29,6 +29,7 @@ impl HarnessWorkspace {
         self.unfold_selected_task_card(old_task.as_deref(), cx);
         self.menu = None;
         self.tab_context_menu = None;
+        self.folded_tabs_menu = None;
         self.factory_row_menu = None;
         self.edit = None;
         if let Selection::Task { task_id, .. } = &self.selection {

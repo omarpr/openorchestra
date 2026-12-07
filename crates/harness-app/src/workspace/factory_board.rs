@@ -623,6 +623,27 @@ pub(crate) fn run_duration(run: &Run, now_secs: u64) -> Option<String> {
     Some(format!("took {}", elapsed_text(end.saturating_sub(start))))
 }
 
+/// The run header's time chip: its start (`started`, a [`display_stamp`])
+/// and its [`idea_duration`] without the words a chip has no room for:
+/// `Dec 6, 4:52pm · 12h 15m` once it is over, `Dec 6, 4:52pm · running 7h
+/// 9m` while it runs, `… · queued 6h 9m` while it waits for a slot. Just the
+/// start when there is no duration.
+pub(crate) fn time_chip(started: &str, duration: Option<&str>) -> String {
+    let Some(duration) = duration else {
+        return started.to_string();
+    };
+    let short = if let Some(took) = duration.strip_prefix("took ") {
+        took.to_string()
+    } else if let Some(running) = duration.strip_prefix("running for ") {
+        format!("running {running}")
+    } else if let Some(queued) = duration.strip_prefix("queued for ") {
+        format!("queued {queued}")
+    } else {
+        duration.to_string()
+    };
+    format!("{started} · {short}")
+}
+
 /// A workflow's name for people. Runs saved before the built-in workflow
 /// was named carry `default`, which is that workflow.
 pub(crate) fn workflow_display_name(name: &str) -> &str {
@@ -707,6 +728,10 @@ pub(crate) fn risk_word(run: &Run, bp: Option<&Blueprint>) -> Option<&'static st
 /// [`risk_word`] for a high rating, which is shown in the warning colour.
 pub(crate) const RISK_HIGH: &str = "risk high";
 
+/// [`proof_word`] for proof that reached the PR, which the run header
+/// shows in green.
+pub(crate) const PROOF_DONE: &str = "proof ✓";
+
 /// What `run`'s latest verify proved of its change: `no UI change`; for a
 /// UI change, `proof ✓` when the app worked and proof reached the PR
 /// ([`proof_reached_pr`]), else `no proof`. `None` without a workflow or a
@@ -717,7 +742,7 @@ pub(crate) fn proof_word(run: &Run, bp: Option<&Blueprint>) -> Option<&'static s
     Some(if !outcome.ui_change {
         "no UI change"
     } else if outcome.works == ::factory::Works::Works && proof_reached_pr(bp, run) {
-        "proof ✓"
+        PROOF_DONE
     } else {
         "no proof"
     })
@@ -1829,13 +1854,14 @@ pub(crate) fn stage_attempts(run: &Run, stage: &str) -> usize {
     run.attempts.iter().filter(|a| a.stage == stage).count()
 }
 
-/// A graph box's status line for `stage`: `Done · 55s`, `Done`,
-/// `Running · 5h 24m` (the current attempt's time so far, to `now_secs`),
-/// `Paused`, `Needs approval`, `Needs you`, `Failed`, `Stopped`, `Done in
-/// the idea` (an item's stage its idea ran) or `Not reached`, with ` · N attempts` after it when the run attempted the
-/// stage more than once.
-pub(crate) fn stage_status(run: &Run, stage: &str, now_secs: u64) -> String {
-    let status = match stage_mark(run, stage) {
+/// A graph box's status line for `stage`: a done stage's time (`55s`, `2h
+/// 15m`; `Done` without one), `Running · 5h 24m` (the current attempt's
+/// time so far, to `now_secs`), `Paused`, `Needs approval`, `Needs you`,
+/// `Failed`, `Stopped` or `Done in the idea` (an item's stage its idea
+/// ran). `None` for a stage not reached. How many times it ran is the box's
+/// badge, not part of the line.
+pub(crate) fn stage_status(run: &Run, stage: &str, now_secs: u64) -> Option<String> {
+    Some(match stage_mark(run, stage) {
         StageMark::Current(CurrentTone::Running) if run.paused => "Paused".to_string(),
         StageMark::Current(CurrentTone::Running) => {
             let started = run
@@ -1852,7 +1878,7 @@ pub(crate) fn stage_status(run: &Run, stage: &str, now_secs: u64) -> String {
         },
         StageMark::Current(CurrentTone::Failed) if run.is_stopped() => "Stopped".to_string(),
         StageMark::Current(CurrentTone::Failed) => "Failed".to_string(),
-        StageMark::NotReached => "Not reached".to_string(),
+        StageMark::NotReached => return None,
         StageMark::Visited if done_in_idea(run, stage) => "Done in the idea".to_string(),
         StageMark::Visited => {
             let took = run
@@ -1865,15 +1891,11 @@ pub(crate) fn stage_status(run: &Run, stage: &str, now_secs: u64) -> String {
                     end.checked_sub(a.started_at.parse::<u64>().ok()?)
                 });
             match took {
-                Some(secs) => format!("Done · {}", elapsed_text(secs)),
+                Some(secs) => elapsed_text(secs),
                 None => "Done".to_string(),
             }
         }
-    };
-    match stage_attempts(run, stage) {
-        n if n > 1 => format!("{status} · {n} attempts"),
-        _ => status,
-    }
+    })
 }
 
 /// An attempt's times for the stage record: `started 11:34pm · 5h 24m so
@@ -1920,6 +1942,17 @@ pub(crate) fn quiet_count(n: u32, what: &str) -> (String, bool) {
         1 => (format!("1 {what}"), true),
         _ => (format!("{n} {what}s"), true),
     }
+}
+
+/// An attempt's counts for its line in the stage record, each only when it
+/// is not 0: `1 correction`, `2 nudges`; none at all for an attempt no one
+/// corrected or nudged.
+pub(crate) fn attempt_counts(corrections: u32, nudges: u32) -> Vec<String> {
+    [(corrections, "correction"), (nudges, "nudge")]
+        .into_iter()
+        .filter(|(n, _)| *n > 0)
+        .map(|(n, what)| quiet_count(n, what).0)
+        .collect()
 }
 
 /// What a running stage's agent is doing.
@@ -2158,28 +2191,19 @@ pub(crate) fn link_opens(url: &str) -> bool {
 /// the failure. A split stage's plan (its stage in `bp`, the run's
 /// workflow, has a split) shows its `items` as a numbered list and its
 /// `coverage` as a table, as the approval card does, each when it reads.
+/// What Copy and the reader give; a Done result's outputs are those of
+/// [`result_fields`], in [`result_order`].
 pub(crate) fn result_markdown(bp: Option<&Blueprint>, run: &Run, index: usize) -> String {
     let Some(attempt) = run.attempts.get(index) else {
         return String::new();
     };
     let field = |name: &str, text: &str| field_markdown(name, &serde_json::json!(text));
     match &attempt.result {
-        Some(StageResult::Done { next, outputs }) => {
-            let split = bp
-                .and_then(|bp| bp.stage(&attempt.stage))
-                .is_some_and(|s| s.split.is_some());
-            let plan = split
-                .then(|| outputs.get("items").and_then(::factory::parse_items))
-                .flatten();
-            let mut fields: Vec<String> = result_order(outputs)
-                .map(|(name, v)| match (&plan, name.as_str()) {
-                    (Some(items), "items") => format!("**items**:\n{}", plan_items_markdown(items)),
-                    (Some(items), "coverage") => match coverage_rows(v, items.len()) {
-                        Some(rows) => format!("**coverage**:\n\n{}", coverage_markdown(&rows)),
-                        None => output_markdown(name, v),
-                    },
-                    _ => output_markdown(name, v),
-                })
+        Some(StageResult::Done { next, .. }) => {
+            let mut fields: Vec<String> = done_fields(bp, run, index)
+                .unwrap_or_default()
+                .into_iter()
+                .map(|f| format!("**{}**{}{}", f.name, f.sep, f.value))
                 .collect();
             if let Some(next) = next {
                 fields.push(field("next", next));
@@ -2195,6 +2219,84 @@ pub(crate) fn result_markdown(bp: Option<&Blueprint>, run: &Run, index: usize) -
         Some(StageResult::Fail { reason }) => field("failed", reason),
         None => no_result_text(run, index),
     }
+}
+
+/// The Result grid's rows for attempt `index` of `run` (`bp`: its
+/// workflow): each output's name and its value as markdown, without the
+/// name, as [`result_markdown`] formats it. In [`RESULT_LEAD`]'s order,
+/// then `summary`, then the rest by name, a watch's `failures` last. The
+/// stage it proposed (`next`) is left out: the attempt's line says where
+/// the run went. `None` for a result that is not Done or no such attempt;
+/// empty for a Done result with no outputs.
+pub(crate) fn result_fields(bp: Option<&Blueprint>, run: &Run, index: usize) -> Option<Vec<(String, String)>> {
+    let mut fields = done_fields(bp, run, index)?;
+    let rank = |name: &str| match RESULT_LEAD.iter().position(|lead| *lead == name) {
+        Some(i) => i,
+        None if name == RESULT_SUMMARY => RESULT_LEAD.len(),
+        None if name == RESULT_LAST => RESULT_LEAD.len() + 2,
+        None => RESULT_LEAD.len() + 1,
+    };
+    // Stable: names of one rank keep the map's order, by name.
+    fields.sort_by_key(|f| rank(&f.name));
+    Some(fields.into_iter().map(|f| (f.name, f.value)).collect())
+}
+
+/// The output the Result grid shows right after [`RESULT_LEAD`].
+const RESULT_SUMMARY: &str = "summary";
+
+/// One output of a Done result as [`result_markdown`] gives it: `**name**`,
+/// then `sep`, then `value`, the output's markdown without its name.
+struct DoneField {
+    name: String,
+    sep: &'static str,
+    value: String,
+}
+
+/// The outputs of attempt `index` of `run`, when its result is Done, in
+/// [`result_order`]: each output's [`output_markdown`] split into its name
+/// and its value, and a split stage's plan's `items` and `coverage` as a
+/// numbered list and a table, each when it reads.
+fn done_fields(bp: Option<&Blueprint>, run: &Run, index: usize) -> Option<Vec<DoneField>> {
+    let attempt = run.attempts.get(index)?;
+    let Some(StageResult::Done { outputs, .. }) = &attempt.result else {
+        return None;
+    };
+    let split = bp
+        .and_then(|bp| bp.stage(&attempt.stage))
+        .is_some_and(|s| s.split.is_some());
+    let plan = split
+        .then(|| outputs.get("items").and_then(::factory::parse_items))
+        .flatten();
+    let fields = result_order(outputs)
+        .map(|(name, v)| {
+            let (sep, value) = match (&plan, name.as_str()) {
+                (Some(items), "items") => (":\n", plan_items_markdown(items)),
+                (Some(items), "coverage") => match coverage_rows(v, items.len()) {
+                    Some(rows) => (":\n\n", coverage_markdown(&rows)),
+                    None => split_field(name, &output_markdown(name, v)),
+                },
+                _ => split_field(name, &output_markdown(name, v)),
+            };
+            DoneField {
+                name: name.clone(),
+                sep,
+                value,
+            }
+        })
+        .collect();
+    Some(fields)
+}
+
+/// `markdown`, one output's [`output_markdown`] (`**name**` then a
+/// separator then its value), as the separator and the value.
+fn split_field(name: &str, markdown: &str) -> (&'static str, String) {
+    let rest = markdown.strip_prefix(&format!("**{name}**")).unwrap_or(markdown);
+    for sep in [":\n\n", ":\n", ": ", "\n\n"] {
+        if let Some(value) = rest.strip_prefix(sep) {
+            return (sep, value.to_string());
+        }
+    }
+    ("", rest.to_string())
 }
 
 /// A plan's coverage rows as a markdown table, a requirement no item of
@@ -2338,9 +2440,42 @@ pub(crate) fn edge_label(bp: &Blueprint, run: Option<&Run>, e: &::factory::Edge)
     if e.kind != ::factory::EdgeKind::Back {
         return None;
     }
-    let cap = bp.stage(&e.from)?.max_rounds?;
-    let granted = run.and_then(|r| r.extra_rounds.get(&e.from)).copied().unwrap_or(0);
-    Some(format!("fixes · max {}", cap + granted))
+    Some(format!("fixes · max {}", fix_cap(bp, run, &e.from)?))
+}
+
+/// The cap on the rounds out of fix stage `stage` of `bp`: its
+/// `max_rounds`, plus any rounds a Retry granted `run`. `None` when it has
+/// no cap.
+pub(crate) fn fix_cap(bp: &Blueprint, run: Option<&Run>, stage: &str) -> Option<u32> {
+    let cap = bp.stage(stage)?.max_rounds?;
+    let granted = run.and_then(|r| r.extra_rounds.get(stage)).copied().unwrap_or(0);
+    Some(cap + granted)
+}
+
+/// The label on route `e` of a run's graph, whose fix stages are tucked
+/// under their parents (`tucked`, as `Layout::tucked`): a fix loop's route
+/// back says only its cap, `max 2`, on a pill beside it
+/// ([`fix_rounds_tip`]); any other route as [`edge_label`].
+pub(crate) fn run_edge_label(
+    bp: &Blueprint,
+    run: Option<&Run>,
+    tucked: &[(String, String)],
+    e: &::factory::Edge,
+) -> Option<String> {
+    let fix_loop = e.rerun.is_none() && tucked.iter().any(|(s, p)| *s == e.from && *p == e.to);
+    if fix_loop {
+        return fix_cap(bp, run, &e.from).map(|n| format!("max {n}"));
+    }
+    edge_label(bp, run, e)
+}
+
+/// The tooltip of a fix loop's cap pill: `Fix rounds: up to 2`, then the
+/// route's `when` on a line of its own.
+pub(crate) fn fix_rounds_tip(cap: u32, when: Option<&str>) -> String {
+    match when {
+        Some(when) => format!("Fix rounds: up to {cap}\n{when}"),
+        None => format!("Fix rounds: up to {cap}"),
+    }
 }
 
 /// A factory stage tab's title: `<label> · <stage>`, where `label` is the
@@ -4122,17 +4257,17 @@ pub(crate) mod tests {
         r.attempts.push(attempt("implement", "1", None));
         for stage in ["triage", "spec", "plan"] {
             assert_eq!(stage_mark(&r, stage), StageMark::Visited, "{stage}");
-            assert_eq!(stage_status(&r, stage, 5), "Done in the idea", "{stage}");
+            assert_eq!(stage_status(&r, stage, 5).as_deref(), Some("Done in the idea"), "{stage}");
         }
         // The item's own stages keep their marks.
         assert_eq!(stage_mark(&r, "implement"), StageMark::Current(CurrentTone::Running));
         assert_eq!(stage_mark(&r, "self_review"), StageMark::NotReached);
-        assert_eq!(stage_status(&r, "self_review", 5), "Not reached");
+        assert_eq!(stage_status(&r, "self_review", 5), None);
         // A stage it ran itself is its own, with its own time.
         let mut spec = attempt("spec", "1", done("implement", &[]));
         spec.finished_at = Some("61".into());
         r.attempts.insert(0, spec);
-        assert_eq!(stage_status(&r, "spec", 5), "Done · 1m");
+        assert_eq!(stage_status(&r, "spec", 5).as_deref(), Some("1m"));
         // A run that is not an item has nothing done elsewhere.
         r.item = None;
         assert_eq!(stage_mark(&r, "plan"), StageMark::NotReached);
@@ -4147,36 +4282,42 @@ pub(crate) mod tests {
         triage.finished_at = Some("1100".into());
         r.attempts.push(triage);
         r.attempts.push(attempt("spec", "1100", done("implement", &[])));
-        assert_eq!(stage_status(&r, "triage", NOW), "Done · 1m");
-        assert_eq!(stage_status(&r, "spec", NOW), "Needs approval");
-        assert_eq!(stage_status(&r, "implement", NOW), "Not reached");
+        assert_eq!(stage_status(&r, "triage", NOW).as_deref(), Some("1m"));
+        assert_eq!(stage_status(&r, "spec", NOW).as_deref(), Some("Needs approval"));
+        assert_eq!(stage_status(&r, "implement", NOW), None);
         r.state = RunState::NeedsYou {
             stage: "spec".into(),
             question: "q".into(),
         };
-        assert_eq!(stage_status(&r, "spec", NOW), "Needs you");
+        assert_eq!(stage_status(&r, "spec", NOW).as_deref(), Some("Needs you"));
         r.state = running("spec");
-        assert_eq!(stage_status(&r, "spec", NOW), "Running · 1h 5m");
+        assert_eq!(stage_status(&r, "spec", NOW).as_deref(), Some("Running · 1h 5m"));
         r.state = RunState::Failed {
             stage: "spec".into(),
             reason: "x".into(),
         };
-        assert_eq!(stage_status(&r, "spec", NOW), "Failed");
+        assert_eq!(stage_status(&r, "spec", NOW).as_deref(), Some("Failed"));
         r.state = RunState::Failed {
             stage: "spec".into(),
             reason: ::factory::STOPPED_REASON.into(),
         };
-        assert_eq!(stage_status(&r, "spec", NOW), "Stopped");
+        assert_eq!(stage_status(&r, "spec", NOW).as_deref(), Some("Stopped"));
         r.state = running("spec");
         r.paused = true;
-        assert_eq!(stage_status(&r, "spec", NOW), "Paused");
+        assert_eq!(stage_status(&r, "spec", NOW).as_deref(), Some("Paused"));
         r.paused = false;
         r.state = RunState::Completed;
-        assert_eq!(stage_status(&r, "spec", NOW), "Done");
+        assert_eq!(stage_status(&r, "spec", NOW).as_deref(), Some("Done"));
         assert_eq!(stage_attempts(&r, "spec"), 1);
+        // A second attempt is the box's badge, not part of its line.
         r.attempts.push(attempt("spec", "1200", None));
-        assert_eq!(stage_status(&r, "spec", NOW), "Done · 2 attempts");
+        assert_eq!(stage_status(&r, "spec", NOW).as_deref(), Some("Done"));
         assert_eq!(stage_attempts(&r, "spec"), 2);
+        // A done stage with its times shows only how long it took.
+        let mut long = attempt("plan", "1200", done("implement", &[]));
+        long.finished_at = Some((1200 + 2 * 3600 + 15 * 60).to_string());
+        r.attempts.push(long);
+        assert_eq!(stage_status(&r, "plan", NOW).as_deref(), Some("2h 15m"));
     }
 
     #[test]
@@ -4349,6 +4490,138 @@ pub(crate) mod tests {
             "**decisions**:\n- Requested: X\n- Assumption: Y\n\n**open_questions**: none"
         );
         assert_eq!(result_markdown(None, &r, 5), "done");
+    }
+
+    /// A Done result of every shape: a lead field, a summary of several
+    /// lines, a list, an object, a number, a finding, failures and `next`.
+    fn a_mixed_result() -> Run {
+        let mut r = run("r", "1", running("implement"));
+        r.attempts.push(attempt(
+            "self_review",
+            "1",
+            Some(StageResult::Done {
+                next: Some("implement".into()),
+                outputs: BTreeMap::from([
+                    ("summary".to_string(), serde_json::json!("Two things.\nBoth fixed.")),
+                    ("verdict".to_string(), serde_json::json!("changes")),
+                    ("note".to_string(), serde_json::json!("one line")),
+                    ("decisions".to_string(), serde_json::json!(["A", "B"])),
+                    ("extra".to_string(), serde_json::json!({"k": 1})),
+                    ("rounds".to_string(), serde_json::json!(2)),
+                    (
+                        "findings".to_string(),
+                        serde_json::json!([{"severity": "blocking", "file": "a.rs", "line": 3, "problem": "Bad."}]),
+                    ),
+                    ("failures".to_string(), serde_json::json!("log")),
+                    ("a_first".to_string(), serde_json::json!("")),
+                ]),
+            }),
+        ));
+        r
+    }
+
+    #[test]
+    fn result_markdown_of_a_mixed_result_is_unchanged() {
+        // Written from the output before the Result became a grid: Copy and
+        // the reader give the same text, `next` included.
+        assert_eq!(
+            result_markdown(None, &a_mixed_result(), 0),
+            "**verdict**: changes\n\n\
+             **note**: one line\n\n\
+             **a_first**: \n\n\
+             **decisions**:\n- A\n- B\n\n\
+             **extra**:\n```json\n{\n  \"k\": 1\n}\n```\n\n\
+             **findings**:\n- **blocking · a.rs:3**\n  Bad.\n\n\
+             **rounds**: 2\n\n\
+             **summary**\n\nTwo things.\nBoth fixed.\n\n\
+             **failures**: log\n\n\
+             **next**: implement"
+        );
+    }
+
+    #[test]
+    fn result_fields_lead_then_summary_then_by_name_failures_last() {
+        let fields = result_fields(None, &a_mixed_result(), 0).unwrap();
+        let names: Vec<&str> = fields.iter().map(|(n, _)| n.as_str()).collect();
+        assert_eq!(
+            names,
+            ["verdict", "note", "summary", "a_first", "decisions", "extra", "findings", "rounds", "failures"]
+        );
+        // `next` is the attempt line's to say.
+        assert!(!names.contains(&"next"));
+        // Each value without its name, as the Result's text has it.
+        let value = |name: &str| fields.iter().find(|(n, _)| n == name).unwrap().1.as_str();
+        assert_eq!(value("verdict"), "changes");
+        assert_eq!(value("summary"), "Two things.\nBoth fixed.");
+        assert_eq!(value("a_first"), "");
+        assert_eq!(value("decisions"), "- A\n- B");
+        assert_eq!(value("extra"), "```json\n{\n  \"k\": 1\n}\n```");
+        assert_eq!(value("findings"), "- **blocking · a.rs:3**\n  Bad.");
+        assert_eq!(value("rounds"), "2");
+        // A watch's outcome and commit lead.
+        let mut r = run("r", "1", running("ci_fixes"));
+        r.attempts.push(attempt(
+            "monitor_ci",
+            "1",
+            done("ci_fixes", &[("failures", "x"), ("commit", "abc"), ("summary", "s"), ("outcome", "red")]),
+        ));
+        let names: Vec<String> = result_fields(None, &r, 0).unwrap().into_iter().map(|(n, _)| n).collect();
+        assert_eq!(names, ["outcome", "commit", "summary", "failures"]);
+    }
+
+    #[test]
+    fn result_fields_only_for_a_done_result() {
+        let mut r = run("r", "1", running("spec"));
+        r.attempts.push(attempt("spec", "1", Some(StageResult::Ask { question: "Which?".into() })));
+        r.attempts.push(attempt("spec", "2", Some(StageResult::Fail { reason: "No repo".into() })));
+        r.attempts.push(attempt("spec", "3", None));
+        r.attempts.push(attempt("spec", "4", Some(StageResult::Done { next: Some("plan".into()), outputs: BTreeMap::new() })));
+        assert_eq!(result_fields(None, &r, 0), None);
+        assert_eq!(result_fields(None, &r, 1), None);
+        assert_eq!(result_fields(None, &r, 2), None);
+        assert_eq!(result_fields(None, &r, 9), None);
+        // Done with nothing but `next`: no rows (the record shows `done`'s
+        // text as before).
+        assert_eq!(result_fields(None, &r, 3), Some(Vec::new()));
+    }
+
+    #[test]
+    fn a_plans_fields_keep_its_list_and_table() {
+        let items = r#"[{"title":"Model","goal":"Add the model","done_when":"tests pass"}]"#;
+        let coverage = r#"[{"requirement":"Export","items":[1]}]"#;
+        let mut r = run("r", "1", RunState::Split { items: 1 });
+        r.attempts.push(attempt("plan", "1", done("implement", &[("items", items), ("coverage", coverage)])));
+        let bp = Blueprint::builtin();
+        let fields = result_fields(Some(&bp), &r, 0).unwrap();
+        assert_eq!(
+            fields,
+            [
+                (
+                    "coverage".to_string(),
+                    "| Requirement | Items |\n| --- | --- |\n| Export | 1 |".to_string()
+                ),
+                (
+                    "items".to_string(),
+                    "1. **Model**\n   Add the model\n   Done when: tests pass".to_string()
+                ),
+            ]
+        );
+    }
+
+    #[test]
+    fn the_time_chip_drops_the_durations_words() {
+        assert_eq!(time_chip("Dec 6, 4:52pm", Some("took 12h 15m")), "Dec 6, 4:52pm · 12h 15m");
+        assert_eq!(time_chip("4:52pm", Some("running for 7h 9m")), "4:52pm · running 7h 9m");
+        assert_eq!(time_chip("4:52pm", Some("queued for 6m")), "4:52pm · queued 6m");
+        assert_eq!(time_chip("4:52pm", None), "4:52pm");
+    }
+
+    #[test]
+    fn the_attempt_line_leaves_out_counts_of_zero() {
+        assert!(attempt_counts(0, 0).is_empty());
+        assert_eq!(attempt_counts(1, 0), ["1 correction"]);
+        assert_eq!(attempt_counts(0, 2), ["2 nudges"]);
+        assert_eq!(attempt_counts(3, 1), ["3 corrections", "1 nudge"]);
     }
 
     #[test]
@@ -4691,6 +4964,33 @@ pub(crate) mod tests {
             rerun: None,
         };
         assert_eq!(edge_label(&bp, None, &uncapped), None);
+    }
+
+    #[test]
+    fn a_run_graphs_fix_loops_say_only_their_cap() {
+        let bp = ready_pr();
+        let mut l = ::factory::layout(&bp, &::factory::reruns_for(&bp, None));
+        ::factory::tuck_fix_stages(&mut l);
+        let review = back_edge(&l, "code_review_fixes", "self_review").clone();
+        let ci = back_edge(&l, "ci_fixes", "monitor_ci").clone();
+        assert_eq!(run_edge_label(&bp, None, &l.tucked, &review).as_deref(), Some("max 2"));
+        assert_eq!(run_edge_label(&bp, None, &l.tucked, &ci).as_deref(), Some("max 3"));
+        // Extra rounds a Retry granted count, as in `edge_label`.
+        let mut r = run("r", "1", running("ci_fixes"));
+        r.extra_rounds.insert("ci_fixes".into(), 1);
+        assert_eq!(run_edge_label(&bp, Some(&r), &l.tucked, &ci).as_deref(), Some("max 4"));
+        assert_eq!(fix_cap(&bp, Some(&r), "ci_fixes"), Some(4));
+        assert_eq!(fix_cap(&bp, None, "implement"), None);
+        // Not tucked, the same route keeps the Workflows page's words.
+        assert_eq!(run_edge_label(&bp, None, &[], &review).as_deref(), Some("fixes · max 2"));
+        // Loops keep theirs.
+        let spec = back_edge(&l, "spec", "spec");
+        assert_eq!(run_edge_label(&bp, None, &l.tucked, spec).as_deref(), Some("feedback"));
+        assert_eq!(fix_rounds_tip(2, None), "Fix rounds: up to 2");
+        assert_eq!(
+            fix_rounds_tip(3, Some("The checks failed.")),
+            "Fix rounds: up to 3\nThe checks failed."
+        );
     }
 
     #[test]
