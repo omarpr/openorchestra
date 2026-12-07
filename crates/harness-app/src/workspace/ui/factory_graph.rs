@@ -76,6 +76,10 @@ pub(crate) struct GraphStyle {
     /// fit its name when the cell to its right is empty; `None` keeps every
     /// box `box_w` wide.
     pub widen_to: Option<f32>,
+    /// Whether two routes between the same two stages (each with its own
+    /// `when`) are drawn as one whose `when` reads both. Off, each is drawn
+    /// on its own, as the Workflows page always has.
+    pub merge_same_routes: bool,
 }
 
 impl GraphStyle {
@@ -89,6 +93,7 @@ impl GraphStyle {
         min_scale: 1.0,
         name_px: 12.0,
         widen_to: Some(232.0),
+        merge_same_routes: true,
     };
     /// The Workflows page's graph, at full size.
     pub(crate) const WORKFLOW: GraphStyle = GraphStyle {
@@ -100,6 +105,7 @@ impl GraphStyle {
         min_scale: 1.0,
         name_px: 13.0,
         widen_to: None,
+        merge_same_routes: false,
     };
 }
 
@@ -205,7 +211,11 @@ pub(crate) fn graph_geometry(
         // A second route between the same two stages (another `when`)
         // would take the first one's path and hide it: it is drawn as the
         // first, whose `when` reads both. One with no `when` always applies.
-        if let Some(same) = planned.iter_mut().find(|q| q.from == e.from && q.to == e.to) {
+        // The Workflows page keeps drawing each on its own.
+        let same = planned
+            .iter_mut()
+            .find(|q| style.merge_same_routes && q.from == e.from && q.to == e.to);
+        if let Some(same) = same {
             same.when = match (same.when.take(), &e.when) {
                 (Some(first), Some(next)) if first != *next => Some(format!("{first} or {next}")),
                 (Some(first), Some(_)) => Some(first),
@@ -1828,5 +1838,17 @@ mod tests {
         let back: Vec<&EdgePath> = g.edges.iter().filter(|e| e.from == "f" && e.to == "p").collect();
         assert_eq!(back.len(), 1);
         assert_eq!(back[0].when.as_deref(), Some("tests fail or lint fails"));
+    }
+
+    #[test]
+    fn the_workflows_page_draws_each_route_between_the_same_stages() {
+        let y = "blueprint:\n  start:\n    to: a\n  stages:\n    a:\n      prompt: hi\n      to: b\n    b:\n      prompt: hi\n      to: c\n    c:\n      prompt: hi\n      to:\n        - stage: a\n          when: tests fail\n        - stage: a\n          when: lint fails\n        - stage: end\n";
+        let bp = Blueprint::parse(y, &|_| Ok(String::new())).expect("test blueprint parses");
+        let l = layout(&bp, &reruns_for(&bp, None));
+        let g = graph_geometry(&l, &[], px(900.0), GraphStyle::WORKFLOW, |e| edge_label(&bp, None, e));
+        let back: Vec<&EdgePath> = g.edges.iter().filter(|e| e.from == "c" && e.to == "a").collect();
+        let whens: Vec<_> = back.iter().map(|e| e.when.as_deref()).collect();
+        assert_eq!(whens, [Some("tests fail"), Some("lint fails")]);
+        assert_ne!(back[0].points, back[1].points, "each route back takes its own lane");
     }
 }
