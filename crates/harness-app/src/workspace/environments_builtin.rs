@@ -347,7 +347,7 @@ impl HarnessWorkspace {
         };
         // The port the Start will reserve, as far as can be told now: the
         // launch reserves it again, so in a race the link can differ from
-        // the dialog's (it stays on this Mac either way).
+        // the dialog's (it stays on this computer either way).
         let mut ports = self.envs.store.ports.clone();
         let port = task_env::reserve(&mut ports, &env_name, super::environments::port_free);
         let prompt = EnvConsentPrompt {
@@ -583,7 +583,10 @@ mod tests {
         assert_eq!(body[2], "compose.yaml reads .env, which git ignores, so it is not sent.");
         assert_eq!(
             body[3],
-            "The link stays on this Mac at localhost:41207. Stop removes the stack, its volumes and the copy on build-box."
+            format!(
+                "The link stays on {} at localhost:41207. Stop removes the stack, its volumes and the copy on build-box.",
+                crate::platform::CURRENT.this_computer
+            )
         );
         let text = format!("{title}{}", body.join(""));
         assert!(!text.contains('\u{2014}'), "no em-dash");
