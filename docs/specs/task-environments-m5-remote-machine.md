@@ -638,7 +638,9 @@ with Docker and Compose 2.24.4+; see Open questions):
       its own stack.
 - [ ] Stop removes the containers, volumes, networks, built images and both
       folders (`docker compose ls -a`, `docker volume ls`, `ls <folder>` on
-      the machine show nothing of it). Stop with the Mac off the network
+      the machine show nothing of it). Before Stop, note the image the
+      environment built (`docker image ls '<name>-*'` on the machine); after
+      Stop, the same command shows it gone. Stop with the Mac off the network
       ends Left running with "could not reach <machine>"; Retry after
       reconnecting closes it.
 - [ ] Archive a task with a Running built-in environment: the stack is
