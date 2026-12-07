@@ -12,6 +12,8 @@ Unreleased is empty.
 
 ## Unreleased
 
+## 1.11.1 - 2026-12-07
+
 ### Added
 
 - The Factory view's pipeline has a List view: the `Graph | List` switch beside PIPELINE shows the stages as a list on the left with the stage record beside it, so the record gets more room. Click a stage to open it, double-click for its terminal and use ↑/↓ to move between stages. The choice is kept for every run and across restarts; a pane too narrow for the list shows the graph.
