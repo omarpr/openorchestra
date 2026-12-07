@@ -580,13 +580,14 @@ Automated (`cargo test` at the root and, separately, in
       and brings the stack down; stop removes and checks, fails without
       `gone` when the machine is unreachable and finishes within 60 s; a
       host-key failure exits non-zero; HUP leaves the stack running.
-- [x] App unit tests: backend choice per member (scripts win; compose plus
+- [ ] App unit tests: backend choice per member (scripts win; compose plus
       machine; open built-in record stays built-in), the consent prompt is
       raised on Start and not on Redeploy, approval hands the captured
       machine to the launch (a Settings change between prompt and approval
       does not change it), the row and line texts, `rail_tip` with
-      disconnected. (The captured-machine handoff is covered through
-      `remote_env` and by reading `env_consent_send`, not by a gpui test.)
+      disconnected. (All covered except the captured-machine handoff,
+      which `env_consent_send` does by passing the prompt's own machine and
+      plan; no test drives it through gpui yet.)
 
 In a scratch app (isolated `HOME` and tmux, per the repo's visual-check
 practice; never the user's running app), with a **real machine** (SSH host
