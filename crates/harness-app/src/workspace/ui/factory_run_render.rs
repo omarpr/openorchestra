@@ -434,7 +434,7 @@ impl HarnessWorkspace {
                 });
                 let content = geom.size().width + px(2.0 * GRAPH_PAD);
                 top_items = top_items
-                    .child(self.render_factory_graph(pane, key, e, bp, &geom, task_kind.as_ref(), list_fits, hx, cx))
+                    .child(self.render_factory_graph(pane, key, e, bp, &geom, px(width), task_kind.as_ref(), list_fits, hx, cx))
                     .children(
                         (content > px(width + 2.0 * GRAPH_PAD))
                             .then(|| graph_scroll_bar(&pane.graph_scroll, content, hx)),
@@ -1136,6 +1136,7 @@ impl HarnessWorkspace {
         e: &BoardEntry,
         bp: &Blueprint,
         geom: &GraphGeometry,
+        width: Pixels,
         task_kind: Option<&AgentKind>,
         list_fits: bool,
         hx: &HarnessTheme,
@@ -1146,9 +1147,12 @@ impl HarnessWorkspace {
         if pane.stage_reveal.get() {
             let open = pane.open_stage.as_deref();
             let open_box = geom.boxes.iter().find(|(stage, _)| Some(stage.as_str()) == open);
-            let pane_w = pane.graph_scroll.bounds().size.width;
+            // The pane's width this frame (`width` and the graph's margin):
+            // its bounds are the last frame's, which are stale when the
+            // graph comes back from the List view at another width.
+            let pane_w = width + px(2.0 * GRAPH_PAD);
             // Not laid out yet: the next frame tries again.
-            if pane_w > px(0.0) {
+            if pane.graph_scroll.bounds().size.width > px(0.0) {
                 pane.stage_reveal.set(false);
                 if let Some((_, b)) = open_box {
                     let offset = pane.graph_scroll.offset();
