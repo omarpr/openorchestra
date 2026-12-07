@@ -315,7 +315,7 @@ impl HarnessWorkspace {
             hook_trust_waiting: Vec::new(),
             env_consent: None,
             env_consent_waiting: Vec::new(),
-            env_consent_focus: cx.focus_handle(),
+            env_consent_focus: ui::ModalFocus::new(cx),
             envs,
             machine_form: Default::default(),
             note: String::new(),

@@ -529,9 +529,9 @@ impl HarnessWorkspace {
                 // Asked now: it no longer waits (or it would be asked twice).
                 forget_waiting(&mut self.env_consent_waiting, &prompt.task_id, &prompt.repo);
                 self.env_consent = Some(prompt);
-                window.focus(&self.env_consent_focus, cx);
+                self.env_consent_focus.focus(window, cx);
             }
-            ConsentSlot::Focus => window.focus(&self.env_consent_focus, cx),
+            ConsentSlot::Focus => self.env_consent_focus.focus(window, cx),
             ConsentSlot::Wait => self.env_consent_waiting.push((prompt.task_id, prompt.repo)),
             ConsentSlot::Waiting => {}
         }

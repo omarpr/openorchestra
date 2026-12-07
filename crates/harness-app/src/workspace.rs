@@ -1157,7 +1157,7 @@ pub struct HarnessWorkspace {
     /// repo), each asked afresh once it is answered.
     env_consent_waiting: Vec<(String, String)>,
     /// Focused while the consent dialog is open, for its Escape.
-    env_consent_focus: FocusHandle,
+    env_consent_focus: ui::ModalFocus,
     /// Task environments: records, what the poll saw, pending auto-starts.
     envs: environments::Envs,
     /// Settings > Environments: the machine's form, Save, Test connection.

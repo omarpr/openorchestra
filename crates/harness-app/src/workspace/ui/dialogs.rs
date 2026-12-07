@@ -617,7 +617,9 @@ impl HarnessWorkspace {
 impl HarnessWorkspace {
     /// "Send web to build-box?": every Start of a built-in environment asks
     /// before anything leaves this Mac. Don't start is the highlighted,
-    /// safe choice; Escape and a click outside are Don't start.
+    /// safe choice; Escape and a click outside are Don't start. It opens
+    /// with the keyboard on the card itself (so Enter sends nothing); Tab
+    /// moves between the two buttons, and Enter or Space presses one.
     pub(crate) fn render_env_consent(
         &self,
         hx: &HarnessTheme,
@@ -625,15 +627,8 @@ impl HarnessWorkspace {
     ) -> Option<AnyElement> {
         let prompt = self.env_consent.as_ref()?;
         let (title, body) = super::super::environments_builtin::consent_text(prompt);
-        let mut card = self
-            .dialog_card(hx, title, cx)
-            .track_focus(&self.env_consent_focus)
-            .on_key_down(cx.listener(|ws, ev: &gpui::KeyDownEvent, window, cx| {
-                if ev.keystroke.key == "escape" && !ev.keystroke.modifiers.modified() {
-                    cx.stop_propagation();
-                    ws.env_consent_skip(window, cx);
-                }
-            }));
+        let focus = &self.env_consent_focus;
+        let mut card = self.dialog_card(hx, title, cx).id("env-consent-card");
         // The text scrolls when there are many warnings, so the buttons
         // stay on screen.
         let mut text = div()
@@ -655,20 +650,31 @@ impl HarnessWorkspace {
             );
         }
         card = card.child(text);
-        let card = card.child(
-            div()
-                .flex()
-                .gap_2()
-                .mt_1()
-                .child(
-                    dialog_button(hx, "env-consent-skip", "Don't start", Tone::Primary)
-                        .on_click(cx.listener(|ws, _, window, cx| ws.env_consent_skip(window, cx))),
-                )
-                .child(
-                    dialog_button(hx, "env-consent-send", "Send and start", Tone::Plain)
-                        .on_click(cx.listener(|ws, _, window, cx| ws.env_consent_send(window, cx))),
-                ),
-        );
+        // A tab stop each, pressed by Enter or Space when focused.
+        let accent = hx.accent;
+        let button = |id: &'static str, label: &'static str, tone, cx: &mut Context<Self>| {
+            let control = focus.control_focus(id.into(), cx);
+            dialog_button(hx, id, label, tone)
+                .role(gpui::Role::Button)
+                .aria_label(label)
+                .tab_index(0)
+                .track_focus(&control)
+                .focus_visible(move |style| style.border_color(accent))
+        };
+        let skip = button("env-consent-skip", "Don't start", Tone::Primary, cx)
+            .on_click(cx.listener(|ws, _, window, cx| ws.env_consent_skip(window, cx)));
+        let send = button("env-consent-send", "Send and start", Tone::Plain, cx)
+            .on_click(cx.listener(|ws, _, window, cx| ws.env_consent_send(window, cx)));
+        let card = card
+            .child(div().flex().gap_2().mt_1().child(skip).child(send))
+            .child(focus.end());
+        // Escape is the modal's Cancel.
+        let card = focus
+            .card(card, "Send to a machine")
+            .on_action(cx.listener(|ws, _: &menu::Cancel, window, cx| {
+                cx.stop_propagation();
+                ws.env_consent_skip(window, cx);
+            }));
         Some(self.dialog_backdrop(
             "env-consent-backdrop",
             card,
