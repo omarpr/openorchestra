@@ -1067,6 +1067,70 @@ fn edits_and_deletions_reach_the_copy_and_ignored_files_stay() {
 }
 
 #[test]
+fn a_repository_inside_the_worktree_is_sent_by_its_own_ignore_rules() {
+    let env = env();
+    // An embedded repository (git lists it whole) and one nested in it.
+    let inner = env.wt.join("inner");
+    fs::create_dir_all(inner.join("deep/lib")).unwrap();
+    git(&inner, &["init", "-q"]);
+    fs::write(inner.join(".gitignore"), "secret.txt\nbuild/\n").unwrap();
+    fs::write(inner.join("code.txt"), "code\n").unwrap();
+    fs::write(inner.join("secret.txt"), "token\n").unwrap();
+    fs::create_dir_all(inner.join("build")).unwrap();
+    fs::write(inner.join("build/out.bin"), "out\n").unwrap();
+    git(&inner.join("deep"), &["init", "-q"]);
+    // A .git that is no repository (a moved submodule) is listed as a file.
+    fs::create_dir_all(env.wt.join("moved")).unwrap();
+    fs::write(env.wt.join("moved/.git"), "gitdir: /nonexistent/oo-test\n").unwrap();
+    fs::write(env.wt.join("moved/file.txt"), "x\n").unwrap();
+    fs::write(inner.join("deep/.gitignore"), "*.key\n").unwrap();
+    fs::write(inner.join("deep/lib/a.txt"), "a\n").unwrap();
+    fs::write(inner.join("deep/lib/id.key"), "key\n").unwrap();
+    let mut child = env.spawn_start(&[]);
+    running(&env, &mut child);
+    end(&mut child);
+    for sent in [
+        "inner/.gitignore",
+        "inner/code.txt",
+        "inner/deep/lib/a.txt",
+        "moved/file.txt",
+    ] {
+        assert!(env.copy(sent).is_file(), "{sent} not sent\n{}", env.output());
+    }
+    for kept in [
+        "inner/secret.txt",
+        "inner/build",
+        "inner/.git",
+        "inner/deep/.git",
+        "inner/deep/lib/id.key",
+        "moved/.git",
+    ] {
+        assert!(!env.copy(kept).exists(), "{kept} was sent");
+    }
+}
+
+#[test]
+fn a_repository_inside_that_git_cannot_list_sends_nothing() {
+    let env = env();
+    // Its index is not one git reads. Listing the rest without it would
+    // delete its files on the machine.
+    let broken = env.wt.join("broken");
+    fs::create_dir_all(&broken).unwrap();
+    git(&broken, &["init", "-q"]);
+    fs::write(broken.join("file.txt"), "x\n").unwrap();
+    fs::write(broken.join(".git/index"), "not an index").unwrap();
+    let (code, out) = env.run(&env.start, &[]);
+    assert_eq!(code, 1, "{out}");
+    assert!(
+        env.report()
+            .contains("note=could not send the worktree: git could not list the files: "),
+        "{}",
+        env.report()
+    );
+    assert!(!env.copy("app.txt").exists());
+}
+
+#[test]
 fn a_deletion_the_machine_refuses_shows_stale_until_it_goes() {
     let env = env();
     fs::create_dir_all(env.wt.join("locked")).unwrap();

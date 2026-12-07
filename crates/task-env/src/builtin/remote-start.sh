@@ -679,32 +679,50 @@ PRUNE=()
 # $1 as a find -path pattern that matches only itself.
 find_literal() { printf '%s' "$1" | sed 's/[][*?\\]/\\&/g'; }
 WT_FIND=$(find_literal "$WT")
-make_lists() {
-	local p q listed=$CTL_DIR/listed ignored=$CTL_DIR/ignored
-	if ! read_git -C "$WT" ls-files -z -co --exclude-standard >"$listed" 2>"$CTL_DIR/sync.err" ||
-		! read_git -C "$WT" ls-files -z -o -i --exclude-standard --directory >"$ignored" 2>"$CTL_DIR/sync.err"; then
-		printf 'git could not list the files: %s\n' "$(last_line "$CTL_DIR/sync.err" "no message")" >"$CTL_DIR/sync.err"
-		return 1
-	fi
-	while IFS= read -r -d '' p; do
+# Prints the files to send in the repository at folder $1 of the worktree
+# ("" for the worktree), NUL-separated. A folder git lists whole (a
+# submodule, a repository inside this one) is listed by its own git, with
+# its own ignore rules, so its .git and the files it ignores stay here; one
+# with no .git (a submodule not checked out) has nothing to send. Returns 1
+# when git cannot list one.
+list_repo() {
+	local base=${1:+$1/} p listed rc=0
+	listed=$(mktemp "$CTL_DIR/listed.XXXXXX") || return 1
+	read_git -C "$WT/$1" ls-files -z -co --exclude-standard >"$listed" 2>"$CTL_DIR/sync.err" || rc=1
+	while [ $rc = 0 ] && IFS= read -r -d '' p; do
 		p=${p%/}
-		case "$p" in .git | .git/* | .harness | .harness/*) continue ;; esac
+		# .git at any depth (one that is no repository is listed as a file).
+		case "$p" in .git | .git/* | */.git | */.git/* | .harness | .harness/*) continue ;; esac
+		p=$base$p
 		if [ -d "$WT/$p" ] && [ ! -L "$WT/$p" ]; then
-			# A folder git lists whole (a submodule, a repo inside this one):
-			# rsync is given its files.
-			(cd "$WT" && find "$p" \( -type f -o -type l \) -print0)
+			if [ -e "$WT/$p/.git" ]; then
+				list_repo "$p" || rc=1
+			fi
 		elif [ -e "$WT/$p" ] || [ -L "$WT/$p" ]; then
 			# Tracked files deleted from the worktree are still listed.
 			printf '%s\0' "$p"
 		fi
-	done <"$listed" | while IFS= read -r -d '' p; do
+	done <"$listed"
+	rm -f "$listed"
+	return $rc
+}
+make_lists() {
+	local p q ignored=$CTL_DIR/ignored
+	if ! read_git -C "$WT" ls-files -z -o -i --exclude-standard --directory >"$ignored" 2>"$CTL_DIR/sync.err"; then
+		printf 'git could not list the files: %s\n' "$(last_line "$CTL_DIR/sync.err" "no message")" >"$CTL_DIR/sync.err"
+		return 1
+	fi
+	if ! list_repo "" | while IFS= read -r -d '' p; do
 		# The lists are one path a line: a name with a line break in it
 		# would read as other paths, so it is not sent.
 		case "$p" in
 		*$'\n'*) printf 'remote: not sending %q: its name has a line break\n' "$p" >&2 ;;
 		*) printf '%s\n' "$p" ;;
 		esac
-	done | LC_ALL=C sort -u >"$MANIFEST.next" || return 1
+	done | LC_ALL=C sort -u >"$MANIFEST.next"; then
+		printf 'git could not list the files: %s\n' "$(last_line "$CTL_DIR/sync.err" "no message")" >"$CTL_DIR/sync.err"
+		return 1
+	fi
 	# rsync reads a line starting with # or ; as a comment: ./ keeps it a path.
 	sed 's|^|./|' "$MANIFEST.next" >"$CTL_DIR/files" || return 1
 	# Ignored files and folders are left out of the change check, so a log
