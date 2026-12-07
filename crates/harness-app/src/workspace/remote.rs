@@ -516,7 +516,7 @@ pub(crate) fn build_snapshot(
     }
     let mut agents = Vec::new();
     for src in sources {
-        for (tab_id, _, kind) in &src.tabs {
+        for (tab_id, stored_title, kind) in &src.tabs {
             let Some(mark) = file.mark_for(&src.key, *tab_id) else {
                 continue;
             };
@@ -534,7 +534,9 @@ pub(crate) fn build_snapshot(
             };
             agents.push(AgentInfo {
                 id: mark.id.clone(),
-                title: terminal_label(kind.as_deref().map(AgentKind::from).as_ref()),
+                // The desktop tab's own name: a factory stage's tab reads
+                // "Claude · spec" on the phone too.
+                title: terminal_tab_label(kind.as_deref().map(AgentKind::from).as_ref(), stored_title),
                 agent_kind: kind.clone(),
                 project: src.project.clone(),
                 worktree: src.worktree.clone(),
@@ -1639,6 +1641,24 @@ mod tests {
         assert_eq!(a.status, "waiting");
         assert_eq!(a.status_since.as_deref(), Some("2023-11-14T22:13:20Z"));
         assert_eq!(a.tool.as_deref(), Some("Bash"));
+    }
+
+    #[test]
+    fn a_factory_stage_tab_keeps_its_stage_title_and_others_their_agents_label() {
+        let f = file(vec![mark("k", 1, "a"), mark("k", 2, "b"), mark("k", 3, "c"), mark("k", 4, "d")]);
+        let sources = [source(
+            "k",
+            "/r",
+            &[
+                (1, "Claude · spec", Some("claude-code")),
+                (2, "claude --resume", Some("claude-code")),
+                (3, "✓ Codex · review", Some("codex")),
+                (4, "❯_ shell", None),
+            ],
+        )];
+        let snap = build_snapshot(&f, &sources, &HashMap::new(), &HashMap::new());
+        let titles: Vec<_> = snap.agents.iter().map(|a| a.title.as_str()).collect();
+        assert_eq!(titles, ["Claude · spec", "Claude", "✓ Codex · review", "Shell"]);
     }
 
     #[test]

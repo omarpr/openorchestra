@@ -1,4 +1,5 @@
 import { ScrollArea } from "@/components/ui/scroll-area";
+import { SHARE_HOW } from "@/lib/agents";
 import type { Agent } from "@/lib/api";
 import { groupAgents } from "@/lib/groups";
 import { AgentCard } from "./AgentCard";
@@ -8,7 +9,7 @@ export function AgentList({ agents, selectedId }: { agents: Agent[]; selectedId?
   if (agents.length === 0) {
     return (
       <EmptyState title="Nothing shared yet" compact>
-        On your Mac, click Remote at the top of a tab to share it here.
+        {SHARE_HOW}
       </EmptyState>
     );
   }

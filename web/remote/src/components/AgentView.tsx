@@ -8,13 +8,14 @@ import { ViewErrorBoundary } from "@/components/agent/ViewErrorBoundary";
 import { ConversationView, TerminalView } from "@/components/lazyViews";
 import { StatusBar } from "@/components/StatusBar";
 import type { TerminalHandle } from "@/components/TerminalView";
+import { Button } from "@/components/ui/button";
 import { useClosures } from "@/hooks/useClosures";
 import { useDevice } from "@/hooks/useDevice";
 import { useFocusWhenWaiting } from "@/hooks/useFocusWhenWaiting";
 import { useIsTablet } from "@/hooks/useMedia";
 import { useTerminalPrefs } from "@/hooks/useTerminalPrefs";
 import { useViewChoice, type View } from "@/hooks/useViewChoice";
-import { agentName, isShell } from "@/lib/agents";
+import { agentName, isShell, terminalOnlyName } from "@/lib/agents";
 import type { Agent } from "@/lib/api";
 import { keyBytes } from "@/lib/keys";
 
@@ -68,6 +69,7 @@ export function AgentView({
         fontSize={prefs.fontSize}
         onStepFont={prefs.stepFont}
         watchOnly={device !== null && readOnly}
+        terminalOnly={terminalOnlyName(agent)}
       />
 
       <ConnectionState closed={closed} connected={connected} shell={shell} onRetry={retry} />
@@ -137,11 +139,13 @@ function AgentConversation({
   if (ready) return <ConversationView {...props} activity={activity} />;
   return (
     <div className="flex h-full flex-col">
-      <div
-        role="status"
-        className="flex flex-1 items-center justify-center px-4 text-center text-sm text-muted-foreground"
-      >
-        Waiting for a transcript for this tab. You can use Terminal in the meantime.
+      <div className="flex flex-1 flex-col items-center justify-center gap-3 px-4 text-center">
+        <p role="status" className="text-sm text-muted-foreground">
+          The conversation shows up after the agent's first reply.
+        </p>
+        <Button variant="outline" size="sm" onClick={props.onOpenTerminal}>
+          Open Terminal
+        </Button>
       </div>
       {activity && <StatusBar status={activity.status} tool={activity.tool} />}
     </div>

@@ -3,6 +3,7 @@ import userEvent from "@testing-library/user-event";
 import { beforeEach, describe, expect, it, vi } from "vitest";
 import type { Agent } from "@/lib/api";
 import type { ConvEntry } from "@/lib/conversation";
+import entryRowSource from "./EntryRow.tsx?raw";
 
 const stream: {
   onEvent: ((e: { event: string; data: string }) => void) | null;
@@ -149,10 +150,10 @@ describe("ConversationView", () => {
     expect(screen.getByText("Can't read the conversation right now")).toBeInTheDocument();
   });
 
-  it("tool lines show a per-tool glyph before the summary, the name otherwise", () => {
+  it("tool lines show a per-tool icon before the summary, a wrench and the name otherwise", () => {
     render(<ConversationView id="a1" />);
-    const t = (id: string, name: string, summary: string) =>
-      ({ id, kind: "tool", tool: { id, name, summary, status: "ok" } }) as ConvEntry;
+    const t = (id: string, name: string, summary: string, kind?: string) =>
+      ({ id, kind: "tool", tool: { id, name, summary, status: "ok", kind } }) as ConvEntry;
     push([
       t("1", "Edit", "src/a.rs"),
       t("2", "Read", "src/b.rs"),
@@ -165,20 +166,42 @@ describe("ConversationView", () => {
       t("9", "mcp__x__go", "now"),
       t("10", "Mystery", ""),
       t("11", "mcp__y__z", "mcp__y__z"),
+      // Grok: by its ACP kind, whatever the label says.
+      t("12", "Run Command", "git status", "execute"),
+      t("13", "Write", "inside.txt", "edit"),
+      t("14", "Search Tools", "needle", "other"),
+      // Codex's names.
+      t("15", "exec_command", "make"),
+      t("16", "apply_patch", "src/c.rs"),
     ]);
-    const row = (name: string) => screen.getByRole("button", { name }).textContent;
-    expect(row("✓ Edit src/a.rs")).toBe("✎src/a.rs");
-    expect(row("✓ Read src/b.rs")).toBe("📄src/b.rs");
-    expect(row("✓ Bash cargo test")).toBe("$cargo test");
-    expect(row('✓ Grep "needle"')).toBe('🔍"needle"');
-    expect(row("✓ WebFetch docs.rs")).toBe("🌐docs.rs");
-    expect(row("✓ Task explore")).toBe("🤖explore");
-    expect(row("✓ TodoWrite")).toBe("☑TodoWrite");
-    expect(row("✓ bash ls")).toBe("$ls");
-    expect(row("✓ mcp__x__go now")).toBe("mcp__x__gonow");
+    const row = (name: string) => {
+      const el = screen.getByRole("button", { name });
+      const icons = [...el.querySelectorAll("svg")].map((svg) =>
+        [...svg.classList].find((c) => c.startsWith("lucide-") && c !== "lucide-check"),
+      );
+      return [icons.filter(Boolean).join(" "), el.textContent];
+    };
+    expect(row("✓ Edit src/a.rs")).toEqual(["lucide-pencil", "src/a.rs"]);
+    expect(row("✓ Read src/b.rs")).toEqual(["lucide-file-text", "src/b.rs"]);
+    expect(row("✓ Bash cargo test")).toEqual(["lucide-square-terminal", "cargo test"]);
+    expect(row('✓ Grep "needle"')).toEqual(["lucide-search", '"needle"']);
+    expect(row("✓ WebFetch docs.rs")).toEqual(["lucide-globe", "docs.rs"]);
+    expect(row("✓ Task explore")).toEqual(["lucide-bot", "explore"]);
+    expect(row("✓ TodoWrite")).toEqual(["lucide-list-checks", "TodoWrite"]);
+    expect(row("✓ bash ls")).toEqual(["lucide-square-terminal", "ls"]);
+    expect(row("✓ mcp__x__go now")).toEqual(["lucide-wrench", "mcp__x__gonow"]);
     // Blank summary, or one that is just the name: the name once, never a blank line.
-    expect(row("✓ Mystery")).toBe("Mystery");
-    expect(row("✓ mcp__y__z")).toBe("mcp__y__z");
+    expect(row("✓ Mystery")).toEqual(["lucide-wrench", "Mystery"]);
+    expect(row("✓ mcp__y__z")).toEqual(["lucide-wrench", "mcp__y__z"]);
+    expect(row("✓ Run Command git status")).toEqual(["lucide-square-terminal", "git status"]);
+    expect(row("✓ Write inside.txt")).toEqual(["lucide-pencil", "inside.txt"]);
+    expect(row("✓ Search Tools needle")).toEqual(["lucide-wrench", "Search Toolsneedle"]);
+    expect(row("✓ exec_command make")).toEqual(["lucide-square-terminal", "make"]);
+    expect(row("✓ apply_patch src/c.rs")).toEqual(["lucide-pencil", "src/c.rs"]);
+  });
+
+  it("uses no emoji in the conversation rows", () => {
+    expect(entryRowSource).not.toMatch(/\p{Extended_Pictographic}/u);
   });
 
   it("thought for under half a second reads 1 s, not 0 s", () => {
@@ -364,14 +387,23 @@ describe("AgentView conversation switch", () => {
   });
 
   it("agent header shows repo · branch · agent", () => {
-    render(<AgentView id="a1" agent={agent()} />);
+    render(<AgentView id="a1" agent={agent({ title: "Claude" })} />);
     const h = screen.getByRole("heading", { level: 2 });
     expect(h).toHaveTextContent("oo-harness · feat/x · Claude Code");
-    expect(screen.getByRole("img", { name: "claude-code" })).toBeInTheDocument();
+    expect(screen.getByRole("img", { name: "Claude Code" })).toBeInTheDocument();
+  });
+
+  it.each([
+    ["Claude · spec", "Claude · spec"],
+    ["Claude 2", "Claude 2"],
+    ["Claude", "Claude Code"],
+  ])("agent header names a tab titled %s as %s", (title, shown) => {
+    render(<AgentView id="a1" agent={agent({ title })} />);
+    expect(screen.getByRole("heading", { level: 2 })).toHaveTextContent(`oo-harness · feat/x · ${shown}`);
   });
 
   it("header falls back to worktree and the slug", () => {
-    render(<AgentView id="a1" agent={agent({ branch: null, agent_kind: "weird" })} />);
+    render(<AgentView id="a1" agent={agent({ branch: null, agent_kind: "weird", title: "weird" })} />);
     expect(screen.getByRole("heading", { level: 2 })).toHaveTextContent("oo-harness · wt-1 · weird");
   });
 
@@ -452,23 +484,53 @@ describe("AgentView conversation switch", () => {
     expect(localStorage.getItem("oo.view.a1")).toBeNull();
   });
 
-  it.each(["claude-code", "codex", "opencode"])(
+  it.each(["claude-code", "codex", "opencode", "grok"])(
     "offers Conversation for %s while its transcript is pending",
     async (kind) => {
       const { rerender } = render(<AgentView id="a1" agent={agent({ agent_kind: kind, has_conversation: false })} />);
       await userEvent.click(screen.getByRole("tab", { name: "Conversation" }));
-      expect(screen.getByText(/Waiting for a transcript/)).toBeInTheDocument();
+      expect(screen.getByText("The conversation shows up after the agent's first reply.")).toBeInTheDocument();
+      expect(screen.queryByText("Terminal only")).not.toBeInTheDocument();
       expect(stream.urls).toHaveLength(0);
       rerender(<AgentView id="a1" agent={agent({ agent_kind: kind })} />);
       expect(stream.urls).toEqual(["/api/agents/a1/conversation"]);
     },
   );
 
+  it("the waiting state's Open Terminal switches to the terminal", async () => {
+    render(<AgentView id="a1" agent={agent({ agent_kind: "grok", has_conversation: false })} />);
+    await userEvent.click(screen.getByRole("tab", { name: "Conversation" }));
+    await userEvent.click(screen.getByRole("button", { name: "Open Terminal" }));
+    expect(screen.getByRole("tab", { name: "Terminal" })).toHaveAttribute("aria-selected", "true");
+    expect(screen.queryByText(/first reply/)).not.toBeInTheDocument();
+  });
+
   it("unsupported agent: Terminal and no switch", () => {
     render(<AgentView id="a1" agent={agent({ agent_kind: "kimi", has_conversation: false })} />);
     expect(screen.queryByRole("tab")).not.toBeInTheDocument();
     expect(sockets).toHaveLength(1);
     expect(stream.urls).toHaveLength(0);
+  });
+
+  it.each([
+    ["kimi", "Kimi"],
+    ["muse", "Muse Code"],
+    ["antigravity", "Antigravity"],
+  ])("a %s tab says Terminal only and explains why", async (kind, name) => {
+    render(<AgentView id="a1" agent={agent({ agent_kind: kind, has_conversation: false })} />);
+    await userEvent.click(screen.getByRole("button", { name: "Terminal only" }));
+    expect(await screen.findByRole("dialog", { name: "Terminal only" })).toHaveTextContent(
+      `${name} doesn't share its conversation with openOrchestra yet. Everything works in the terminal.`,
+    );
+  });
+
+  it.each([
+    ["claude-code", true],
+    ["grok", false],
+    [null, false],
+  ])("a %s tab has no Terminal only mark", (kind, conv) => {
+    render(<AgentView id="a1" agent={agent({ agent_kind: kind, has_conversation: conv })} />);
+    expect(screen.queryByText("Terminal only")).not.toBeInTheDocument();
   });
 
   it("waiting focuses the reply input once per transition", async () => {

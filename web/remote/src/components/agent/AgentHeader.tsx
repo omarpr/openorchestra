@@ -3,7 +3,7 @@ import { AgentIcon } from "@/components/AgentIcon";
 import { StatusPill } from "@/components/StatusPill";
 import { Button } from "@/components/ui/button";
 import { Switch } from "@/components/ui/switch";
-import { agentName, tabTitle } from "@/lib/agents";
+import { headerName, tabTitle } from "@/lib/agents";
 import type { Agent } from "@/lib/api";
 import { navigate } from "@/lib/router";
 
@@ -54,7 +54,7 @@ export function AgentHeader({
   );
 }
 
-/** "project · branch · Claude Code", each part truncating on its own. */
+/** "project · branch · Claude Code" (or the tab's own title, such as "Claude · spec"), each part truncating on its own. */
 function Where({ agent }: { agent: Agent }) {
   const sep = <span className="shrink-0 whitespace-pre text-muted-foreground"> · </span>;
   const location = agent.branch ?? agent.worktree;
@@ -68,9 +68,7 @@ function Where({ agent }: { agent: Agent }) {
         </>
       )}
       {sep}
-      <span className="min-w-0 max-w-[35%] shrink-0 truncate whitespace-pre">
-        {agentName(agent.agent_kind) || tabTitle(agent)}
-      </span>
+      <span className="min-w-0 max-w-[35%] shrink-0 truncate whitespace-pre">{headerName(agent)}</span>
     </>
   );
 }

@@ -8,6 +8,7 @@ import kimi from "@/assets/agents/kimi.svg?url";
 import muse from "@/assets/agents/muse.svg?url";
 import opencode from "@/assets/agents/opencode.svg?url";
 import pi from "@/assets/agents/pi.svg?url";
+import { agentName } from "@/lib/agents";
 
 const ICONS: Record<string, { src: string; color: string; maskSize?: string }> = {
   "claude-code": { src: claudecode, color: "#d97757" },
@@ -48,7 +49,7 @@ export function AgentIcon({ kind, className = "" }: { kind: string | null; class
   // The source SVGs share a viewBox, but some have more padding in the artwork.
   const mask = `url("${icon.src}") center / ${icon.maskSize ?? "0.9375rem"} no-repeat`;
   return (
-    <span data-agent={kind} role="img" aria-label={kind} className={box}>
+    <span data-agent={kind} role="img" aria-label={agentName(kind)} className={box}>
       <span className="size-5" style={{ backgroundColor: icon.color, mask, WebkitMask: mask }} />
     </span>
   );
