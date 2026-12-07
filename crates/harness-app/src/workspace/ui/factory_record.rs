@@ -20,8 +20,8 @@ use crate::workspace::factory::{
 };
 use crate::workspace::factory_board::{
     Activity, BoardEntry, CoverageRow, PlanChoice, RowAction, SplitSummary, activity, activity_text, awaits_plan_review,
-    attempt_outcome, attempt_times, display_stamp, inputs_markdown, inputs_text, link_opens,
-    local_offset_secs, pr_url, quiet_count, result_markdown, result_text, stage_about,
+    attempt_counts, attempt_outcome, attempt_times, display_stamp, inputs_markdown, inputs_text, link_opens,
+    local_offset_secs, pr_url, quiet_count, result_fields, result_markdown, result_text, stage_about,
 };
 
 /// The lines a tab's panel shows at least before it scrolls, in a short
@@ -50,6 +50,17 @@ const FOOTER_TEXT_LINE_H: f32 = 20.0;
 const VALUE_BOX_CHROME_H: f32 = 10.0;
 /// The panels' text size: the record's `text_xs`.
 const RECORD_TEXT_PX: f32 = 12.0;
+/// A line of a Result grid row's value, about the record's paragraphs' own
+/// (1.3 rem); every line of the value is this tall, so the cut is exact.
+const RESULT_LINE_H: f32 = 20.0;
+/// The lines a Result grid row's value shows before it is cut, with
+/// **Show all** under it.
+const RESULT_CUT_LINES: f32 = 3.0;
+/// The width of a Result grid's column of names.
+const RESULT_LABEL_W: f32 = 76.0;
+/// The hint under the footer's answer and feedback boxes, as in the
+/// Workflows chat.
+const REPLY_HINT: &str = "Enter sends · Shift+Enter for a new line";
 /// The disabled Approve's tooltip while an answer is not the recommendation.
 const CHANGED_ANSWER_TIP: &str = "You changed an answer. Send it so the spec takes it in.";
 
@@ -253,6 +264,108 @@ pub(super) fn record_markdown(
             }
         },
     )
+}
+
+/// A Result grid row's value `markdown`: the record's look with every line
+/// [`RESULT_LINE_H`] tall and no margins between paragraphs and list items
+/// (the renderer's `height_is_multiple_of_line_height`), so a value's
+/// height is a whole number of lines and the three-line cut falls between
+/// two of them.
+fn result_value_markdown(
+    markdown: &Entity<markdown::Markdown>,
+    hx: &HarnessTheme,
+    cx: &App,
+) -> markdown::MarkdownElement {
+    let mut style = record_markdown_style(hx, cx);
+    style.base_text_style.line_height = px(RESULT_LINE_H).into();
+    style.paragraph_line_height = px(RESULT_LINE_H).into();
+    style.height_is_multiple_of_line_height = true;
+    markdown::MarkdownElement::new(markdown.clone(), style).on_url_click(|url, _, cx| {
+        if link_opens(&url) {
+            cx.open_url(&url);
+        }
+    })
+}
+
+/// A Result grid row's name for people: the output's name with its
+/// underscores as spaces and its first letter capitalised,
+/// `open_questions` as `Open questions`.
+pub(super) fn result_label(name: &str) -> String {
+    let name = name.replace('_', " ");
+    let mut chars = name.chars();
+    match chars.next() {
+        Some(first) => first.to_uppercase().chain(chars).collect(),
+        None => name,
+    }
+}
+
+/// Whether a box whose content would stand `natural` px tall whole (`None`:
+/// not laid out yet) is cut at `limit` px. Half a pixel of rounding is let
+/// through, so a box of exactly the limit is not cut.
+pub(super) fn is_cut(natural: Option<f32>, limit: f32) -> bool {
+    natural.is_some_and(|h| h > limit + 0.5)
+}
+
+/// `el`, a plain box around one child that never shrinks, keeping that
+/// child's height in `heights` under `key` each time it is laid out: the
+/// height it takes whole, cut or not. When that cuts it at `limit`
+/// ([`is_cut`]) where this frame drew it as `cut`, or the other way round
+/// (the first frame, the text arriving or the pane narrowing), one more
+/// frame is drawn to add or drop its **Show all**.
+pub(super) fn measure_child(
+    el: gpui::Div,
+    heights: &std::rc::Rc<std::cell::RefCell<HashMap<gpui::SharedString, f32>>>,
+    key: gpui::SharedString,
+    limit: f32,
+    cut: bool,
+) -> gpui::Div {
+    let heights = heights.clone();
+    el.on_children_prepainted(move |bounds, window, _| {
+        let Some(child) = bounds.first() else {
+            return;
+        };
+        let h = f32::from(child.size.height);
+        heights.borrow_mut().insert(key.clone(), h);
+        if is_cut(Some(h), limit) != cut {
+            window.request_animation_frame();
+        }
+    })
+}
+
+/// Whether an input method is composing in `editor` (it has marked text):
+/// Enter then finishes the composition and sends nothing.
+fn composing(editor: &Entity<Editor>, window: &mut Window, cx: &mut App) -> bool {
+    editor
+        .update(cx, |e, cx| gpui::EntityInputHandler::marked_text_range(e, window, cx))
+        .is_some()
+}
+
+/// Reply box `input` around `editor` (a box of several lines): Enter (the
+/// root's `menu::Confirm`, which an editor of a few lines leaves to it)
+/// calls `send`, which sends only while the box's button is enabled, and
+/// never while an input method is composing ([`composing`]); Shift+Enter
+/// starts a new line. Enter is taken either way, so it never reaches
+/// anything behind the box.
+fn reply_keys(
+    input: gpui::Stateful<gpui::Div>,
+    editor: &Entity<Editor>,
+    cx: &mut Context<HarnessWorkspace>,
+    send: impl Fn(&mut HarnessWorkspace, &mut Window, &mut Context<HarnessWorkspace>) + 'static,
+) -> gpui::Stateful<gpui::Div> {
+    let (typed, composed) = (editor.clone(), editor.clone());
+    input
+        .on_action(cx.listener(move |ws, _: &::menu::Confirm, window, cx| {
+            if !composing(&composed, window, cx) {
+                send(ws, window, cx);
+            }
+        }))
+        .on_key_down(cx.listener(move |_, ev: &gpui::KeyDownEvent, window, cx| {
+            let m = ev.keystroke.modifiers;
+            if ev.keystroke.key == "enter" && m.shift && !(m.control || m.alt || m.platform || m.function) {
+                cx.stop_propagation();
+                typed.update(cx, |e, cx| e.newline(&editor::actions::Newline, window, cx));
+            }
+        }))
 }
 
 /// Formatted text of markdown `text`, for a panel or a review value. It
@@ -1029,18 +1142,14 @@ impl HarnessWorkspace {
                     .child(format!("#{}", a.attempt)),
             )
             .child(div().text_color(hx.tx1).child(times))
-            .child(dot())
-            .child({
-                let (corrections, hot_c) = quiet_count(a.corrections, "correction");
-                let (nudges, hot_n) = quiet_count(a.nudges, "nudge");
-                let tone = |hot: bool| if hot { hx.tx1 } else { hx.tx2 };
+            // Corrections and nudges only when there were some, highlighted.
+            .children(attempt_counts(a.corrections, a.nudges).into_iter().map(|count| {
                 div()
                     .flex()
-                    .gap_1()
-                    .child(div().text_color(tone(hot_c)).child(corrections))
-                    .child(div().text_color(hx.tx2).child("·"))
-                    .child(div().text_color(tone(hot_n)).child(nudges))
-            })
+                    .gap_2()
+                    .child(dot())
+                    .child(div().text_color(hx.tx1).child(count))
+            }))
             .child(dot())
             .child(match activity_chip {
                 Some(chip) => chip.into_any_element(),
@@ -1059,6 +1168,12 @@ impl HarnessWorkspace {
             Some((part, markdown)) => {
                 let bp = self.factory_entry_blueprint(e);
                 let (content, raw) = part_content(markdown, *part, bp, run, index, hx, cx);
+                // A Done result with outputs reads as a grid of them; the
+                // reader and Copy keep the whole text.
+                let content = match result_fields(bp, run, index).filter(|f| *part == Expand::Result && !f.is_empty()) {
+                    Some(fields) => self.render_result_grid(pane, key, index, fields, hx, cx),
+                    None => content,
+                };
                 let expand = reader_opens(markdown.read(cx).source()).then(|| {
                     let title = reader_title(&a.stage, Some(a.attempt), part_label(*part));
                     let (run_id, part) = (run.id.clone(), *part);
@@ -1137,6 +1252,104 @@ impl HarnessWorkspace {
             .into_any_element()
     }
 
+    /// Attempt `index`'s Done result as a grid ([`result_fields`]): each
+    /// output's name in a narrow column, its value beside it as formatted
+    /// text. A value taller than [`RESULT_CUT_LINES`] lines is cut there,
+    /// with **Show all** (then **Show less**) under it. Whether it is taller
+    /// is the height it took whole in the last frame ([`measure_child`]),
+    /// so lists, code blocks and wrapped lines count as they are drawn.
+    fn render_result_grid(
+        &self,
+        pane: &RunPane,
+        key: &RunPaneKey,
+        index: usize,
+        fields: Vec<(String, String)>,
+        hx: &HarnessTheme,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let limit = RESULT_CUT_LINES * RESULT_LINE_H;
+        let rows = fields.into_iter().map(|(name, value)| {
+            let markdown = {
+                let mut values = pane.result_values.borrow_mut();
+                match values.get(&(index, name.clone())) {
+                    Some(markdown) => {
+                        refresh_markdown(markdown, &value, cx);
+                        markdown.clone()
+                    }
+                    None => {
+                        let markdown = new_markdown(&value, cx);
+                        values.insert((index, name.clone()), markdown.clone());
+                        markdown
+                    }
+                }
+            };
+            let field = (index, name.clone());
+            let open = pane.result_open.contains(&field);
+            let height_key = gpui::SharedString::from(format!("result-{index}-{name}"));
+            let cut = is_cut(pane.cut_heights.borrow().get(&height_key).copied(), limit);
+            let body = measure_child(
+                div()
+                    .flex()
+                    .flex_col()
+                    .min_w_0()
+                    .when(!open, |d| d.max_h(px(limit)).overflow_hidden()),
+                &pane.cut_heights,
+                height_key,
+                limit,
+                cut,
+            )
+            .child(div().flex_none().min_w_0().child(result_value_markdown(&markdown, hx, cx)));
+            // Show less while it shows whole, whatever it measures then.
+            let toggle = (cut || open).then(|| {
+                let label = if open { "Show less" } else { "Show all" };
+                let accent = hx.accent;
+                let key = key.clone();
+                div()
+                    .id(gpui::SharedString::from(format!("factory-result-{index}-{name}-toggle")))
+                    .role(gpui::Role::Button)
+                    .aria_label(format!("{label}: {}", result_label(&name)))
+                    .aria_expanded(open)
+                    .self_start()
+                    .text_xs()
+                    .text_color(hx.tx2)
+                    .cursor_pointer()
+                    .hover(move |d| d.text_color(accent))
+                    .on_click(cx.listener(move |ws, _, _, cx| {
+                        if let Some(pane) = ws.run_pane_mut(&key)
+                            && !pane.result_open.remove(&field)
+                        {
+                            pane.result_open.insert(field.clone());
+                        }
+                        cx.notify();
+                    }))
+                    .child(label)
+            });
+            div()
+                .flex()
+                .gap_2()
+                .min_w_0()
+                .child(
+                    div()
+                        .flex_none()
+                        .w(px(RESULT_LABEL_W))
+                        .text_xs()
+                        .line_height(px(RESULT_LINE_H))
+                        .text_color(hx.tx2)
+                        .child(result_label(&name)),
+                )
+                .child(
+                    div()
+                        .flex()
+                        .flex_col()
+                        .flex_1()
+                        .min_w_0()
+                        .child(body)
+                        .children(toggle),
+                )
+        });
+        div().flex().flex_col().gap_1p5().children(rows).into_any_element()
+    }
+
     /// A click on attempt `index`'s header in run pane `key`: open it when
     /// it is collapsed, collapse it when it is open, for as long as this run
     /// and stage stay chosen.
@@ -1179,11 +1392,46 @@ impl HarnessWorkspace {
         // A box not made yet (a pane made without a window) is left out
         // until the next sync makes it.
         // The editor sets the box's height ([`NOTE_MAX_LINES`]): the New
-        // Task dialog's floor would hold it taller than its text.
-        let box_for = |label: &'static str, editor: &Option<Entity<Editor>>, cx: &mut Context<Self>| {
-            editor
-                .as_ref()
-                .map(|editor| super::new_task::task_input(label, editor, true, None, hx, cx).min_h(px(0.0)))
+        // Task dialog's floor would hold it taller than its text. Enter does
+        // what the box's send button does (`answer`: Send answer, else Send
+        // feedback); Shift+Enter starts a new line.
+        let box_for = |label: &'static str, editor: &Option<Entity<Editor>>, answer: bool, cx: &mut Context<Self>| {
+            editor.as_ref().map(|editor| {
+                let input = super::new_task::task_input(label, editor, true, None, hx, cx).min_h(px(0.0));
+                let (key, run_id) = (key.clone(), run_id.clone());
+                reply_keys(input, editor, cx, move |ws, window, cx| {
+                    let enabled = ws.run_pane(&key).is_some_and(|pane| {
+                        if answer {
+                            pane.answer_sendable(cx)
+                        } else {
+                            pane.feedback_sendable(cx)
+                        }
+                    });
+                    if enabled {
+                        ws.factory_send_from_view(&key, &run_id, answer, window, cx);
+                    }
+                })
+            })
+        };
+        // The hint at the left of the buttons under a reply box.
+        let hint = || {
+            div()
+                .flex_1()
+                .whitespace_nowrap()
+                .text_xs()
+                .text_color(hx.tx2)
+                .child(REPLY_HINT)
+        };
+        // The hint (while its box is drawn) and the buttons: on a narrow
+        // pane the buttons wrap under it, still on the right.
+        let hint_row = |buttons: gpui::Div, boxed: bool| {
+            div()
+                .flex()
+                .flex_wrap()
+                .items_center()
+                .gap_2()
+                .when(boxed, |d| d.child(hint()))
+                .child(buttons.ml_auto())
         };
         // Free text (a question, a hold's reason): up to a few lines, then
         // it scrolls in place.
@@ -1201,7 +1449,7 @@ impl HarnessWorkspace {
         let buttons = div().flex().flex_wrap().justify_end().gap_2();
         let controls = match (&e.run.state, action) {
             (RunState::AwaitingApproval { .. }, RowAction::Approve | RowAction::Review) => {
-                let note = !pane.feedback_text(cx).trim().is_empty();
+                let note = pane.feedback_sendable(cx);
                 // An idea's plan: split it or build it as one. Read from the
                 // run itself, so a plan never shows a plain Approve.
                 let bp = self.factory_entry_blueprint(e);
@@ -1216,9 +1464,11 @@ impl HarnessWorkspace {
                     Some(1) => "factory-record-build-as-one",
                     _ => "factory-record-approve",
                 };
-                let answers = pane.answers.as_ref().filter(|a| a.run_id() == run_id);
-                let matched = answers.is_none_or(|a| a.matched(cx));
-                let any_answer = answers.is_some_and(|a| !a.review_answers(cx).is_empty());
+                // Send answers: shown in place of Approve while an answer is
+                // not the recommendation (`can_send`: it is enabled).
+                let send_answers = pane.send_answers_button(&run_id, cx);
+                let feedback_box = box_for("Feedback", &pane.feedback, false, cx);
+                let boxed = feedback_box.is_some();
                 let send_id = run_id.clone();
                 let send_key = key.clone();
                 let send_feedback = fv_button("factory-send-feedback", "Send feedback", false, note, hx)
@@ -1243,18 +1493,16 @@ impl HarnessWorkspace {
                         })
                 };
                 let key = key.clone();
-                let row = if matched {
-                    buttons
+                let row = match send_answers {
+                    None => buttons
                         .child(send_feedback)
                         .when(split, |d| d.child(as_one(true, cx)))
                         .child(fv_button(approve_id, approve_label, true, true, hx).on_click(
                             cx.listener(move |ws, _, window, cx| {
                                 ws.factory_approve_review_from_view(&key, &run_id, window, cx)
                             }),
-                        ))
-                } else {
-                    let can_send = any_answer || note;
-                    buttons
+                        )),
+                    Some(can_send) => buttons
                         .child(send_feedback)
                         .when(split, |d| d.child(as_one(false, cx)))
                         .child(
@@ -1268,34 +1516,32 @@ impl HarnessWorkspace {
                                         ws.factory_send_answers_from_view(&key, &run_id, window, cx)
                                     }))
                                 }),
-                        )
+                        ),
                 };
                 div()
                     .flex()
                     .flex_col()
                     .gap_1p5()
-                    .children(box_for("Feedback", &pane.feedback, cx))
-                    .child(row)
+                    .children(feedback_box)
+                    .child(hint_row(row, boxed))
             }
             (RunState::NeedsYou { question, .. }, RowAction::Answer) => {
-                let can_send = !pane.answer_text(cx).trim().is_empty();
+                let can_send = pane.answer_sendable(cx);
+                let answer_box = box_for("Answer", &pane.answer, true, cx);
+                let boxed = answer_box.is_some();
                 let key = key.clone();
+                let send = fv_button("factory-send-answer", "Send answer", true, can_send, hx).when(can_send, |d| {
+                    d.on_click(cx.listener(move |ws, _, window, cx| {
+                        ws.factory_send_from_view(&key, &run_id, true, window, cx)
+                    }))
+                });
                 div()
                     .flex()
                     .flex_col()
                     .gap_1p5()
                     .child(text_box("factory-footer-question", question.clone()))
-                    .children(box_for("Answer", &pane.answer, cx))
-                    .child(buttons.child(
-                        fv_button("factory-send-answer", "Send answer", true, can_send, hx).when(
-                            can_send,
-                            |d| {
-                                d.on_click(cx.listener(move |ws, _, window, cx| {
-                                    ws.factory_send_from_view(&key, &run_id, true, window, cx)
-                                }))
-                            },
-                        ),
-                    ))
+                    .children(answer_box)
+                    .child(hint_row(buttons.child(send), boxed))
             }
             (_, RowAction::Held) => div()
                 .flex()
@@ -1499,9 +1745,25 @@ impl HarnessWorkspace {
                 };
                 div().text_xs().text_color(hx.tx2).child(text)
             });
-            let other_box = answers.other[i]
-                .as_ref()
-                .map(|editor| super::new_task::task_input("Other…", editor, false, None, hx, cx));
+            // Enter sends the answers, as Send answers does, only while that
+            // button shows and is enabled.
+            let other_box = answers.other[i].as_ref().map(|editor| {
+                let input = super::new_task::task_input("Other…", editor, false, None, hx, cx);
+                let (key, run_id) = (key.clone(), answers.run_id().to_string());
+                let typed = editor.clone();
+                input.on_action(cx.listener(move |ws, _: &::menu::Confirm, window, cx| {
+                    if composing(&typed, window, cx) {
+                        return;
+                    }
+                    let enabled = ws
+                        .run_pane(&key)
+                        .and_then(|pane| pane.send_answers_button(&run_id, cx))
+                        .unwrap_or(false);
+                    if enabled {
+                        ws.factory_send_answers_from_view(&key, &run_id, window, cx);
+                    }
+                }))
+            });
             div()
                 .id(gpui::SharedString::from(format!("factory-question-{i}")))
                 .flex()
@@ -1746,6 +2008,7 @@ impl HarnessWorkspace {
         {
             pane.expanded.clear();
             pane.attempts_toggled.clear();
+            pane.result_open.clear();
             pane.tabs_for = Some(shown.clone());
             pane.tabs_defaulted = false;
         }
@@ -1926,6 +2189,26 @@ mod tests {
         assert!(keeps_wheel(-450.0, 20.0, 400.0));
         assert!(!keeps_wheel(30.0, 20.0, 400.0));
         assert!(keeps_wheel(30.0, -20.0, 400.0));
+    }
+
+    #[test]
+    fn a_result_rows_name_reads_as_words() {
+        assert_eq!(result_label("summary"), "Summary");
+        assert_eq!(result_label("open_questions"), "Open questions");
+        assert_eq!(result_label("pr_url"), "Pr url");
+        assert_eq!(result_label(""), "");
+    }
+
+    #[test]
+    fn a_value_is_cut_only_when_taller_than_its_lines() {
+        let limit = RESULT_CUT_LINES * RESULT_LINE_H;
+        // Not laid out yet: no Show all until the next frame measures it.
+        assert!(!is_cut(None, limit));
+        assert!(!is_cut(Some(RESULT_LINE_H), limit));
+        // Exactly three lines, give or take rounding, is not cut.
+        assert!(!is_cut(Some(limit), limit));
+        assert!(!is_cut(Some(limit + 0.4), limit));
+        assert!(is_cut(Some(4.0 * RESULT_LINE_H), limit));
     }
 
     #[test]

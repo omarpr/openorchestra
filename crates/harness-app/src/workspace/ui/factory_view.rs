@@ -13,7 +13,7 @@
 //! `factory_record`'s. The run header, its controls and menus and the graph
 //! drawing are `factory_run_render`'s.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::time::Duration;
 
 use ::factory::{
@@ -47,13 +47,6 @@ pub(super) const LIST_W: f32 = 280.0;
 
 /// The space around the graph.
 pub(super) const GRAPH_PAD: f32 = 10.0;
-
-/// The lines of a run's request its header shows until **Show full
-/// request**.
-const REQUEST_LINES: usize = 2;
-/// The characters of a run's request its header shows until **Show full
-/// request**: about two lines of one long paragraph.
-const REQUEST_CHARS: usize = 180;
 
 /// The edge and fill of a stage box in a run's graph, given whether it is
 /// the open stage: it keeps its state colour edge (the ring marks it) and
@@ -459,6 +452,19 @@ pub(crate) struct RunPane {
     /// The chosen run's whole request shows in its header, not just its
     /// start.
     pub(super) request_expanded: bool,
+    /// A Done result's grid rows' formatted values, by attempt (index into
+    /// the run's attempts) and output name, made as they are first drawn.
+    /// Emptied when another run is chosen.
+    pub(super) result_values: std::cell::RefCell<HashMap<(usize, String), Entity<markdown::Markdown>>>,
+    /// The grid rows cut at three lines that show whole (**Show all**), by
+    /// attempt and output name. Emptied when another run or stage is
+    /// chosen.
+    pub(super) result_open: HashSet<(usize, String)>,
+    /// The height a box cut to a few lines (a grid row's value, the
+    /// request's one line) would take whole, by key, as the last frame
+    /// laid it out ([`super::factory_record::measure_child`]): whether it
+    /// is cut, and gets a **Show all**. Emptied when another run is chosen.
+    pub(super) cut_heights: std::rc::Rc<std::cell::RefCell<HashMap<gpui::SharedString, f32>>>,
     /// The graph shows the routes that skip columns and that the run never
     /// took (**Show skip routes**). For as long as the pane is kept.
     pub(super) show_skip_routes: bool,
@@ -641,6 +647,9 @@ impl RunPane {
             verify: None,
             restored_answers: None,
             request_expanded: false,
+            result_values: std::cell::RefCell::new(HashMap::new()),
+            result_open: HashSet::new(),
+            cut_heights: std::rc::Rc::new(std::cell::RefCell::new(HashMap::new())),
             show_skip_routes: false,
             graph_scroll: gpui::ScrollHandle::new(),
             scrolls: std::cell::RefCell::new(HashMap::new()),
@@ -690,6 +699,30 @@ impl RunPane {
             Some(editor) => editor.read(cx).text(cx),
             None => self.box_seeds.1.clone(),
         }
+    }
+
+    /// Whether **Send feedback** is enabled, and Enter in the feedback box
+    /// sends: the box holds something besides white space.
+    pub(super) fn feedback_sendable(&self, cx: &App) -> bool {
+        has_text(&self.feedback_text(cx))
+    }
+
+    /// Whether **Send answer** is enabled, and Enter in the answer box
+    /// sends: the box holds something besides white space.
+    pub(super) fn answer_sendable(&self, cx: &App) -> bool {
+        has_text(&self.answer_text(cx))
+    }
+
+    /// **Send answers** for run `run_id`'s open questions
+    /// ([`send_answers_button`]): `None` while it is not shown, else
+    /// whether it is enabled, and Enter in an "Other…" box sends.
+    pub(super) fn send_answers_button(&self, run_id: &str, cx: &App) -> Option<bool> {
+        let answers = self.answers.as_ref().filter(|a| a.run_id() == run_id);
+        send_answers_button(
+            answers.is_none_or(|a| a.matched(cx)),
+            answers.is_some_and(|a| !a.review_answers(cx).is_empty()),
+            self.feedback_sendable(cx),
+        )
     }
 
     /// Make the feedback box's text `text` without a window.
@@ -750,6 +783,9 @@ impl RunPane {
         self.answers = None;
         self.verify = None;
         self.request_expanded = false;
+        self.result_values.borrow_mut().clear();
+        self.result_open.clear();
+        self.cut_heights.borrow_mut().clear();
         self.menu_open = false;
         self.mark_done_asking = None;
         self.scrolls.borrow_mut().clear();
@@ -774,23 +810,30 @@ impl RunPane {
     }
 }
 
-/// What a run header shows of `request` until **Show full request**: its first
-/// [`REQUEST_LINES`] lines, cut at [`REQUEST_CHARS`] characters, and
-/// whether that leaves some of it out.
-pub(super) fn request_preview(request: &str) -> (String, bool) {
-    let lines: Vec<&str> = request.trim().lines().collect();
-    let mut longer = lines.len() > REQUEST_LINES;
-    // Trimmed, so a blank line after a title does not take the second line.
-    let mut shown = lines[..lines.len().min(REQUEST_LINES)]
-        .join("\n")
-        .trim_end()
-        .to_string();
-    if let Some((cut, _)) = shown.char_indices().nth(REQUEST_CHARS) {
-        shown.truncate(cut);
-        shown = format!("{}…", shown.trim_end());
-        longer = true;
-    }
-    (shown, longer)
+/// What a run header's one line shows of `request` until **Show all**:
+/// its lines, trimmed, without the blank ones, joined by spaces; the line
+/// is cut with an ellipsis where the pane ends.
+pub(super) fn request_line(request: &str) -> String {
+    request
+        .lines()
+        .map(str::trim)
+        .filter(|l| !l.is_empty())
+        .collect::<Vec<_>>()
+        .join(" ")
+}
+
+/// Whether a reply box's `text` can be sent: it holds something besides
+/// white space.
+pub(super) fn has_text(text: &str) -> bool {
+    !text.trim().is_empty()
+}
+
+/// **Send answers** on a stage awaiting approval with open questions:
+/// shown (`Some`) only while an answer is not the recommendation
+/// (`matched` false), in place of Approve, and enabled while there is an
+/// answer (`any_answer`) or a note in the feedback box (`note`) to send.
+pub(super) fn send_answers_button(matched: bool, any_answer: bool, note: bool) -> Option<bool> {
+    (!matched).then_some(any_answer || note)
 }
 
 /// Make `editor`'s text `text` without a window (its buffer's text is
@@ -2528,32 +2571,29 @@ mod tests {
     }
 
     #[test]
-    fn a_short_request_shows_whole() {
-        assert_eq!(
-            request_preview("  Fix the login\nbutton\n"),
-            ("Fix the login\nbutton".to_string(), false)
-        );
-        assert_eq!(request_preview("a\nb"), ("a\nb".to_string(), false));
+    fn a_reply_box_sends_only_with_text() {
+        assert!(has_text("ok"));
+        assert!(has_text("  two\nlines "));
+        assert!(!has_text(""));
+        assert!(!has_text(" \n\t "));
     }
 
     #[test]
-    fn a_request_past_two_lines_shows_its_first_two() {
-        assert_eq!(request_preview("a\nb\nc"), ("a\nb".to_string(), true));
-        assert_eq!(request_preview("a\nb\nc\nd"), ("a\nb".to_string(), true));
-        assert_eq!(
-            request_preview("Title\n\nBody"),
-            ("Title".to_string(), true),
-            "no blank second line"
-        );
+    fn send_answers_shows_only_off_the_recommendation_and_needs_something_to_send() {
+        // Every answer the recommendation: Approve, no Send answers.
+        assert_eq!(send_answers_button(true, true, true), None);
+        assert_eq!(send_answers_button(true, false, false), None);
+        // Off it: shown, enabled with an answer or a note.
+        assert_eq!(send_answers_button(false, true, false), Some(true));
+        assert_eq!(send_answers_button(false, false, true), Some(true));
+        assert_eq!(send_answers_button(false, false, false), Some(false));
     }
 
     #[test]
-    fn one_long_paragraph_is_cut() {
-        let long = "word ".repeat(100);
-        let (shown, longer) = request_preview(&long);
-        assert!(longer);
-        assert!(shown.ends_with('…'));
-        assert!(shown.chars().count() <= REQUEST_CHARS + 1, "the cut and its ellipsis");
+    fn the_request_line_is_one_line() {
+        assert_eq!(request_line("  Fix the login\nbutton\n"), "Fix the login button");
+        assert_eq!(request_line("Title\n\n  Body  \n"), "Title Body");
+        assert_eq!(request_line(" \n "), "");
     }
 
     /// A run in `state` whose current attempt has a tab.

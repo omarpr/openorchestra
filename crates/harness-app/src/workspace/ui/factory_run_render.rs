@@ -10,10 +10,10 @@ use super::factory_graph::{
     repeat_pill, stage_box, stage_icon, with_loose_stages,
 };
 use super::factory_list::{group_color, group_label};
-use super::factory_record::quiet_button;
+use super::factory_record::{is_cut, measure_child, quiet_button};
 use super::factory_view::{
     GRAPH_PAD, MARK_DONE_QUESTION, RETRY_TIP, RunPane, RunPaneKey, WorkflowSource, board_entry, fv_button, graph_width,
-    now_secs, open_stage_colors, request_preview, reveal_offset, start_run_blocked, task_tab_graph_width,
+    now_secs, open_stage_colors, request_line, reveal_offset, start_run_blocked, task_tab_graph_width,
     workflow_note,
 };
 use super::rail::factory_list_in_panel;
@@ -22,7 +22,8 @@ use crate::workspace::factory::{run_stage, stage_agent_named, workflow_named};
 use crate::workspace::factory_board::{
     BoardEntry, CurrentTone, EntryWorkflow, StageMark, display_stamp, fix_cap, fix_rounds_tip, group_of,
     idea_duration, idea_items, idea_state_text, local_offset_secs, permissions_label, pr_url, progress_label,
-    run_edge_label, stage_about, stage_attempts, stage_mark, stage_status, workflow_display_name, RISK_HIGH,
+    run_edge_label, stage_about, stage_attempts, stage_mark, stage_status, time_chip, workflow_display_name,
+    PROOF_DONE, RISK_HIGH,
 };
 use crate::workspace::factory_load::graph_layout;
 
@@ -32,6 +33,10 @@ const GLOW_ALPHA: f32 = 0.35;
 /// The height a run's whole request takes in its header before it scrolls:
 /// about twelve lines.
 const REQUEST_EXPANDED_MAX_H: f32 = 240.0;
+/// A line of the run header's request while it shows on one line.
+const REQUEST_LINE_H: f32 = 20.0;
+/// The run header's chips' text size.
+const CHIP_TEXT_PX: f32 = 11.5;
 /// The least height of a run's record: on a short pane it gives way down
 /// to this, then the header and graph above it scroll.
 const RECORD_MIN_H: f32 = 120.0;
@@ -541,9 +546,10 @@ impl HarnessWorkspace {
     }
 
     /// The chosen run's header: its task name with its colour and a pill of
-    /// its state, **Open task** and the run's controls; its repo, workflow
-    /// and start; its request (the start of it until **Show full
-    /// request**); and `note` under them.
+    /// its state, **Open task** and the run's controls; chips of its repo,
+    /// workflow, start and duration, permissions and verify words; its
+    /// request on one line (whole, in place, after **Show all**); and
+    /// `note` under them.
     fn render_factory_header(
         &self,
         pane: &RunPane,
@@ -553,25 +559,28 @@ impl HarnessWorkspace {
         hx: &HarnessTheme,
         cx: &mut Context<Self>,
     ) -> impl IntoElement {
-        let (preview, longer) = request_preview(&e.run.request);
-        let request = if pane.request_expanded {
-            e.run.request.trim().to_string()
-        } else {
-            preview
-        };
-        let toggle = longer.then(|| {
-            let label = if pane.request_expanded {
-                "Show less"
-            } else {
-                "Show full request"
-            };
+        let line = request_line(&e.run.request);
+        // Cut when its one line would wrap at the pane's width, as the last
+        // frame laid it out: a probe of no height under the line holds the
+        // same text, wrapping. Until it is measured it counts as cut, so the
+        // whole request is always in reach.
+        let height_key = gpui::SharedString::from("request");
+        let cut = pane
+            .cut_heights
+            .borrow()
+            .get(&height_key)
+            .is_none_or(|h| is_cut(Some(*h), REQUEST_LINE_H));
+        let toggle = (cut || pane.request_expanded).then(|| {
+            let label = if pane.request_expanded { "Show less" } else { "Show all" };
             let accent = hx.accent;
             div()
                 .id("factory-request-toggle")
                 .role(gpui::Role::Button)
                 .aria_label(label)
                 .aria_expanded(pane.request_expanded)
+                .flex_none()
                 .text_xs()
+                .line_height(px(REQUEST_LINE_H))
                 .text_color(hx.tx2)
                 .cursor_pointer()
                 .hover(move |d| d.text_color(accent))
@@ -586,36 +595,58 @@ impl HarnessWorkspace {
                 }))
                 .child(label)
         });
-        // `REQUEST`, then the request; none for a run with no request.
-        let request_row = (!request.is_empty()).then(|| {
+        // `Request`, the request, Show all; none for a run with no request.
+        let request_row = (!line.is_empty()).then(|| {
+            let text = if pane.request_expanded {
+                let id = gpui::SharedString::from("factory-request");
+                // A long request scrolls in place, so the graph and Show
+                // less stay on screen.
+                super::factory_record::contain_scroll(div().id(id.clone()), &pane.scroll(&id))
+                    .flex_1()
+                    .min_w_0()
+                    .max_h(px(REQUEST_EXPANDED_MAX_H))
+                    .overflow_y_scroll()
+                    .text_sm()
+                    .line_height(px(REQUEST_LINE_H))
+                    .text_color(hx.tx1)
+                    .child(e.run.request.trim().to_string())
+                    .into_any_element()
+            } else {
+                let probe = measure_child(
+                    div().h(px(0.0)).overflow_hidden(),
+                    &pane.cut_heights,
+                    height_key,
+                    REQUEST_LINE_H,
+                    cut,
+                )
+                .child(div().flex_none().child(line.clone()));
+                div()
+                    .flex()
+                    .flex_col()
+                    .flex_1()
+                    .min_w_0()
+                    .text_sm()
+                    .line_height(px(REQUEST_LINE_H))
+                    .text_color(hx.tx1)
+                    .child(div().min_w_0().truncate().child(line))
+                    .child(probe)
+                    .into_any_element()
+            };
             div()
                 .flex()
-                .flex_col()
-                .gap_0p5()
+                .items_start()
+                .gap_2()
                 .min_w_0()
                 .child(
                     div()
-                        .text_xs()
+                        .flex_none()
+                        .text_size(px(11.0))
+                        .line_height(px(REQUEST_LINE_H))
                         .font_weight(gpui::FontWeight::SEMIBOLD)
                         .text_color(hx.tx2)
-                        .child("REQUEST"),
+                        .child("Request"),
                 )
-                .child({
-                    let id = gpui::SharedString::from("factory-request");
-                    div()
-                        .id(id.clone())
-                        .min_w_0()
-                        .text_sm()
-                        .text_color(hx.tx1)
-                        // A long request scrolls in place, so the graph and
-                        // Show less stay on screen.
-                        .when(pane.request_expanded, |d| {
-                            super::factory_record::contain_scroll(d, &pane.scroll(&id))
-                                .max_h(px(REQUEST_EXPANDED_MAX_H))
-                                .overflow_y_scroll()
-                        })
-                        .child(request)
-                })
+                .child(text)
                 .children(toggle)
         });
         let color = group_color(group_of(&e.run), hx);
@@ -657,50 +688,54 @@ impl HarnessWorkspace {
                     .bg(tint(color, 0.16))
                     .child(header_pill(&e.run, items.len())),
             );
-        let text = |t: String| div().flex_none().child(t);
-        // `repo · workflow · started 9:46pm · running for 7h 9m`, wrapping
-        // between its parts on a narrow pane. The task is the title.
-        let parts = [
-            Some(e.repo.clone()),
-            Some(workflow_display_name(&e.run.blueprint).to_string()),
-            Some(format!("started {started}")),
-            idea_duration(&e.run, &items, now),
-            // The level the run's own copy of the workflow was started at.
-            match &e.workflow {
-                EntryWorkflow::Own(bp) => Some(format!("{} permissions", permissions_label(bp.permissions))),
-                _ => None,
-            },
-        ];
-        let mut meta_row = div()
-            .flex()
-            .flex_wrap()
-            .items_center()
-            .gap_x_1p5()
-            .gap_y_0p5()
-            .min_w_0()
-            .text_xs()
-            .text_color(hx.tx2);
-        // Then the run's verify words (`risk low · proof ✓`), as its row
-        // shows them after its PR state; `risk high` in the warning colour.
+        // Chips, wrapping on a narrow pane: repo, workflow, `Dec 6, 4:52pm ·
+        // 12h 15m`, the level the run's own copy of the workflow was started
+        // at, then the run's verify words (`risk low`, `proof ✓`) as its row
+        // shows them after its PR state. The task is the title.
+        let chip = |id: &str, text: String, color: Rgba| {
+            div()
+                .id(gpui::SharedString::from(format!("factory-header-chip-{id}")))
+                .flex_none()
+                .px_1p5()
+                .py(px(1.0))
+                .rounded_md()
+                .bg(hx.surface)
+                .text_size(px(CHIP_TEXT_PX))
+                .text_color(color)
+                .child(text)
+        };
+        let duration = idea_duration(&e.run, &items, now);
+        let permissions = match &e.workflow {
+            EntryWorkflow::Own(bp) => Some(permissions_label(bp.permissions)),
+            _ => None,
+        };
+        // `risk high` in the warning colour, `proof ✓` in green.
         let words = e
             .verify_words
             .iter()
             .copied()
-            .filter(|_| e.run.state == RunState::Completed);
-        let parts = parts
-            .into_iter()
-            .flatten()
-            .map(|p| (p, hx.tx2))
-            .chain(words.map(|w| {
-                let color = if w == RISK_HIGH { hx.amber } else { hx.tx2 };
-                (w.to_string(), color)
-            }));
-        for (i, (part, color)) in parts.enumerate() {
-            if i > 0 {
-                meta_row = meta_row.child(text("·".to_string()));
-            }
-            meta_row = meta_row.child(text(part).text_color(color));
-        }
+            .filter(|_| e.run.state == RunState::Completed)
+            .map(|w| {
+                let color = match w {
+                    RISK_HIGH => hx.amber,
+                    PROOF_DONE => hx.green,
+                    _ => hx.tx1,
+                };
+                chip(w, w.to_string(), color)
+            });
+        let chips = div()
+            .flex()
+            .flex_wrap()
+            .items_center()
+            .gap_1()
+            .min_w_0()
+            .child(chip("repo", e.repo.clone(), hx.tx1))
+            .child(chip("workflow", workflow_display_name(&e.run.blueprint).to_string(), hx.tx1))
+            .child(chip("time", time_chip(&started, duration.as_deref()), hx.tx1))
+            .children(permissions.map(|level| {
+                chip("permissions", level.to_string(), hx.tx1).tooltip(tip(format!("{level} permissions")))
+            }))
+            .children(words);
         // An archived task has nothing left to open. While the current
         // stage's agent tab is open, Open task brings it to the front.
         let open_task = (!e.archived).then(|| {
@@ -752,7 +787,7 @@ impl HarnessWorkspace {
                             .children(self.render_factory_run_controls(pane, key, e, hx, cx)),
                     ),
             )
-            .child(meta_row)
+            .child(chips)
             .children(request_row)
             .children(note.map(|note| div().text_xs().text_color(hx.tx2).child(note)))
     }
