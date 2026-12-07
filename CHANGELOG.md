@@ -33,6 +33,10 @@ Unreleased is empty.
 - The Git icon on the tools rail shows a plain worktree's changed files when that worktree is selected under Projects. It showed none before.
 - The Factories icon on the left rail keeps up with runs another openOrchestra instance starts or drives, such as one that stops to ask you or fails. It used to keep its old count until the Factory page was opened. With the Factory page and tabs closed, the board is read again every 30 seconds.
 
+### Security
+
+- `serde_json` is updated from 1.0.154 to 1.0.157 for RUSTSEC-2026-0649 (deserializing a RawValue from a map skipped JSON validation).
+
 ## 1.11.0 - 2026-12-06
 
 ### Added
