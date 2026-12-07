@@ -377,20 +377,74 @@ impl HarnessWorkspace {
         {
             return true;
         }
-        let plan = match plan_for(repo, &member.path, &machine) {
+        // Continue is chosen only with an open record.
+        let continues = match (route, open) {
+            (BuiltinStart::Continue, Some(r)) => Some(Expect::Open(r.name.clone())),
+            _ => None,
+        };
+        // Reading the compose files and asking git which are sent is done
+        // off the UI thread; what holds is checked again when it is back.
+        let (task_id, repo, worktree) = (task.id.clone(), repo.to_string(), member.path.clone());
+        let for_plan = machine.clone();
+        let plan_repo = repo.clone();
+        cx.spawn_in(window, async move |ws, cx| {
+            let plan = cx
+                .background_executor()
+                .spawn(async move { plan_for(&plan_repo, &worktree, &for_plan) })
+                .await;
+            ws.update_in(cx, |ws, window, cx| {
+                ws.env_start_builtin_planned(&task_id, &repo, machine, continues, plan, window, cx)
+            })
+            .ok();
+        })
+        .detach();
+        true
+    }
+
+    /// The rest of [`Self::env_start_builtin_route`] once the plan is read:
+    /// a Redeploy that continues (`continues`, with what it expects of the
+    /// record) launches, a Start asks. Nothing happens for a task or member
+    /// gone meanwhile, nor for an environment being started or stopped.
+    #[allow(clippy::too_many_arguments)]
+    fn env_start_builtin_planned(
+        &mut self,
+        task_id: &str,
+        repo: &str,
+        machine: Machine,
+        continues: Option<Expect>,
+        plan: Result<ComposePlan, String>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let plan = match plan {
             Ok(plan) => plan,
             Err(e) => {
                 // Asked nothing; a Redeploy leaves the record as it was.
                 self.set_error_note(e);
                 cx.notify();
-                return true;
+                return;
             }
         };
-        if route == BuiltinStart::Continue {
-            // Continues only the open record this saw.
-            let expect = open.map(|r| Expect::Open(r.name.clone()));
-            self.env_start_builtin(&task.id, repo, machine, plan, true, expect, window, cx);
-            return true;
+        if let Some(expect) = continues {
+            // Continues only the open record the click saw.
+            self.env_start_builtin(task_id, repo, machine, plan, true, Some(expect), window, cx);
+            return;
+        }
+        if self.ending.contains_key(task_id) {
+            return;
+        }
+        let Some(task) = self.task_store.get(task_id).cloned() else {
+            return;
+        };
+        if !task.members.iter().any(|m| m.repo == repo) {
+            return;
+        }
+        let current = self.envs.store.find(task_id, repo).cloned();
+        // A Start or stop of it in flight: nothing to ask.
+        if let Some(rec) = &current
+            && (self.envs.busy(&rec.name) || self.envs.launching.contains_key(&rec.name))
+        {
+            return;
         }
         let env_name = match &current {
             Some(r) => r.name.clone(),
@@ -412,7 +466,6 @@ impl HarnessWorkspace {
             port,
         };
         self.env_ask_consent(prompt, window, cx);
-        true
     }
 
     /// Start (or, with `redeploy`, restart) `repo`'s built-in environment
