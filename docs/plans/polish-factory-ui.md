@@ -114,8 +114,9 @@ pill, boxes are 108 × 40, done boxes show only their time and repeats get a
 - An OO-5 style run in a 1280 px pane shows all 13 stages at full size, with
   no sideways scroll and no route crossing a box or a label.
 - code_review_fixes, resolve_conflicts and ci_fixes sit under self_review,
-  sync_base and monitor_ci, 140 px wide, with `max N` pills beside their
-  loops; feedback arcs carry `feedback` beside them.
+  sync_base and monitor_ci, with `max N` pills beside their loops;
+  code_review_fixes and resolve_conflicts widen to 140 px and ci_fixes stays
+  108 px; feedback arcs carry `feedback` beside them.
 - Done boxes show only their time; stages run more than once show `×N` with
   an `N attempts` tooltip; a long name or `Running · 41m` is cut with an
   ellipsis and shown whole in the tooltip.
