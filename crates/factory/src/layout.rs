@@ -46,6 +46,9 @@ pub struct Layout {
     pub edges: Vec<Edge>,
     pub columns: usize,
     pub rows: usize,
+    /// Fix stages drawn under the stage they go back to, as (stage, parent),
+    /// by [`tuck_fix_stages`]; empty from [`layout`].
+    pub tucked: Vec<(String, String)>,
 }
 
 /// Depth-first from the start: the pre-order of stages and the kind of each
@@ -189,7 +192,97 @@ pub fn layout(bp: &Blueprint, reruns: &[(String, Rerun)]) -> Layout {
         edges,
         columns,
         rows,
+        tucked: Vec::new(),
     }
+}
+
+/// Draw each fix stage of `l` under the stage it goes back to: a stage the
+/// start reaches (it has a route in that goes forward) whose every route out,
+/// self-loops aside, goes back to one stage P moves into P's column, in the
+/// rows right under P's column's first row (two under one P stack, in node
+/// order). A stage already in those rows (a branch) moves down below them,
+/// columns left empty close up, and [`Layout::tucked`] lists what moved. A
+/// stage with no route out, or one the start never reaches, stays.
+pub fn tuck_fix_stages(l: &mut Layout) {
+    let reached = |stage: &str| {
+        l.edges
+            .iter()
+            .any(|e| e.to == stage && e.kind == EdgeKind::Forward)
+    };
+    let mut tucked: Vec<(String, String)> = Vec::new();
+    for n in &l.nodes {
+        let outs: Vec<&Edge> = l
+            .edges
+            .iter()
+            .filter(|e| e.from == n.stage && e.kind != EdgeKind::SelfLoop)
+            .collect();
+        let Some(first) = outs.first() else {
+            continue;
+        };
+        let parent = &first.to;
+        let fix = outs
+            .iter()
+            .all(|e| e.kind == EdgeKind::Back && e.to == *parent);
+        let parent_known = l.nodes.iter().any(|p| p.stage == *parent);
+        if fix && parent_known && reached(&n.stage) {
+            tucked.push((n.stage.clone(), parent.clone()));
+        }
+    }
+    // A parent that is itself tucked keeps its fix stage where it was.
+    let moved: BTreeSet<String> = tucked.iter().map(|(s, _)| s.clone()).collect();
+    tucked.retain(|(_, p)| !moved.contains(p));
+    if tucked.is_empty() {
+        return;
+    }
+    let moved: BTreeSet<&str> = tucked.iter().map(|(s, _)| s.as_str()).collect();
+    let at = |stage: &str| {
+        l.nodes
+            .iter()
+            .find(|n| n.stage == stage)
+            .map(|n| (n.column, n.row))
+            .expect("tucked stages and parents have nodes")
+    };
+
+    // Each column's stages in their new order: its first stage, the fix
+    // stages of its parents (by parent row, then node order), then the rest.
+    let mut cells: BTreeMap<usize, Vec<(usize, &str)>> = BTreeMap::new();
+    for n in l.nodes.iter().filter(|n| !moved.contains(n.stage.as_str())) {
+        cells.entry(n.column).or_default().push((n.row, &n.stage));
+    }
+    let mut order: BTreeMap<usize, Vec<String>> = BTreeMap::new();
+    for (col, mut names) in cells {
+        names.sort();
+        let mut fixes: Vec<(usize, usize, &str)> = tucked
+            .iter()
+            .enumerate()
+            .filter_map(|(i, (s, p))| {
+                let (pc, pr) = at(p);
+                (pc == col).then_some((pr, i, s.as_str()))
+            })
+            .collect();
+        fixes.sort();
+        let mut out: Vec<String> = Vec::new();
+        let mut rest = names.into_iter().map(|(_, n)| n.to_string());
+        out.extend(rest.next());
+        out.extend(fixes.into_iter().map(|(_, _, s)| s.to_string()));
+        out.extend(rest);
+        order.insert(col, out);
+    }
+    let nodes: Vec<NodePos> = order
+        .values()
+        .enumerate()
+        .flat_map(|(col, names)| {
+            names.iter().enumerate().map(move |(row, n)| NodePos {
+                stage: n.clone(),
+                column: col,
+                row,
+            })
+        })
+        .collect();
+    l.columns = order.len();
+    l.rows = order.values().map(Vec::len).max().unwrap_or(0);
+    l.nodes = nodes;
+    l.tucked = tucked;
 }
 
 /// The reruns to draw for `bp`: `Feedback` on every stage whose approval is on
@@ -497,6 +590,122 @@ mod tests {
                 ("plan".to_string(), Rerun::Feedback)
             ]
         );
+    }
+
+    fn tucked(stages: &[(&str, &[&str])], start: &str) -> Layout {
+        let b = bp(stages, start);
+        let mut l = layout(&b, &reruns_for(&b, None));
+        tuck_fix_stages(&mut l);
+        l
+    }
+
+    #[test]
+    fn ready_pr_fix_stages_tuck_under_their_parents() {
+        let b = Blueprint::builtin_named("Request to Ready PR").unwrap();
+        let mut l = layout(&b, &reruns_for(&b, None));
+        tuck_fix_stages(&mut l);
+        assert_eq!(
+            col_row(&l),
+            vec![
+                ("triage", 0, 0),
+                ("spec", 1, 0),
+                ("plan", 2, 0),
+                ("implement", 3, 0),
+                ("self_review", 4, 0),
+                ("code_review_fixes", 4, 1),
+                ("verify", 5, 0),
+                ("sync_base", 6, 0),
+                ("resolve_conflicts", 6, 1),
+                ("create_pr", 7, 0),
+                ("monitor_ci", 8, 0),
+                ("ci_fixes", 8, 1),
+                ("handoff", 9, 0),
+            ]
+        );
+        assert_eq!((l.columns, l.rows), (10, 2));
+        let p = |a: &str, b: &str| (a.to_string(), b.to_string());
+        assert_eq!(
+            l.tucked,
+            vec![
+                p("code_review_fixes", "self_review"),
+                p("resolve_conflicts", "sync_base"),
+                p("ci_fixes", "monitor_ci"),
+            ]
+        );
+        // The routes are as they were.
+        assert_eq!(l.edges, layout(&b, &reruns_for(&b, None)).edges);
+    }
+
+    #[test]
+    fn an_unreachable_fixer_is_not_tucked() {
+        // c goes back to a, but nothing reaches c.
+        let l = tucked(&[("a", &["b"]), ("b", &["end"]), ("c", &["a"])], "a");
+        assert_eq!(col_row(&l), [("a", 0, 0), ("b", 1, 0), ("c", 2, 0)]);
+        assert!(l.tucked.is_empty());
+    }
+
+    #[test]
+    fn a_stage_with_no_route_out_is_not_tucked() {
+        let l = tucked(&[("a", &["b"]), ("b", &["end"])], "a");
+        assert_eq!(col_row(&l), [("a", 0, 0), ("b", 1, 0)]);
+        assert!(l.tucked.is_empty());
+    }
+
+    #[test]
+    fn a_stage_going_back_to_two_stages_is_not_tucked() {
+        let l = tucked(
+            &[("a", &["b"]), ("b", &["c"]), ("c", &["a", "b"])],
+            "a",
+        );
+        assert_eq!(col_row(&l), [("a", 0, 0), ("b", 1, 0), ("c", 2, 0)]);
+        assert!(l.tucked.is_empty());
+    }
+
+    #[test]
+    fn two_fixers_under_one_parent_stack() {
+        let l = tucked(
+            &[
+                ("a", &["b", "f1", "f2"]),
+                ("b", &["end"]),
+                ("f1", &["a", "f1"]),
+                ("f2", &["a"]),
+            ],
+            "a",
+        );
+        assert_eq!(
+            col_row(&l),
+            [("a", 0, 0), ("f1", 0, 1), ("f2", 0, 2), ("b", 1, 0)]
+        );
+        assert_eq!((l.columns, l.rows), (2, 3));
+        assert_eq!(l.tucked.len(), 2);
+    }
+
+    #[test]
+    fn a_column_left_empty_closes_up() {
+        // f sits alone in the last column until it moves under b.
+        let l = tucked(&[("a", &["b"]), ("b", &["f", "end"]), ("f", &["b"])], "a");
+        assert_eq!(col_row(&l), [("a", 0, 0), ("b", 1, 0), ("f", 1, 1)]);
+        assert_eq!((l.columns, l.rows), (2, 2));
+    }
+
+    #[test]
+    fn a_fixer_goes_above_a_branch_in_its_parents_column() {
+        // a → p, q; p → f, d; q → d; f → p. p and q share a column.
+        let l = tucked(
+            &[
+                ("a", &["p", "q"]),
+                ("p", &["f", "d"]),
+                ("q", &["d"]),
+                ("f", &["p"]),
+                ("d", &["end"]),
+            ],
+            "a",
+        );
+        assert_eq!(
+            col_row(&l),
+            [("a", 0, 0), ("p", 1, 0), ("f", 1, 1), ("q", 1, 2), ("d", 2, 0)]
+        );
+        assert_eq!((l.columns, l.rows), (3, 3));
     }
 
     #[test]

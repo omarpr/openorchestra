@@ -1829,13 +1829,14 @@ pub(crate) fn stage_attempts(run: &Run, stage: &str) -> usize {
     run.attempts.iter().filter(|a| a.stage == stage).count()
 }
 
-/// A graph box's status line for `stage`: `Done · 55s`, `Done`,
-/// `Running · 5h 24m` (the current attempt's time so far, to `now_secs`),
-/// `Paused`, `Needs approval`, `Needs you`, `Failed`, `Stopped`, `Done in
-/// the idea` (an item's stage its idea ran) or `Not reached`, with ` · N attempts` after it when the run attempted the
-/// stage more than once.
-pub(crate) fn stage_status(run: &Run, stage: &str, now_secs: u64) -> String {
-    let status = match stage_mark(run, stage) {
+/// A graph box's status line for `stage`: a done stage's time (`55s`, `2h
+/// 15m`; `Done` without one), `Running · 5h 24m` (the current attempt's
+/// time so far, to `now_secs`), `Paused`, `Needs approval`, `Needs you`,
+/// `Failed`, `Stopped` or `Done in the idea` (an item's stage its idea
+/// ran). `None` for a stage not reached. How many times it ran is the box's
+/// badge, not part of the line.
+pub(crate) fn stage_status(run: &Run, stage: &str, now_secs: u64) -> Option<String> {
+    Some(match stage_mark(run, stage) {
         StageMark::Current(CurrentTone::Running) if run.paused => "Paused".to_string(),
         StageMark::Current(CurrentTone::Running) => {
             let started = run
@@ -1852,7 +1853,7 @@ pub(crate) fn stage_status(run: &Run, stage: &str, now_secs: u64) -> String {
         },
         StageMark::Current(CurrentTone::Failed) if run.is_stopped() => "Stopped".to_string(),
         StageMark::Current(CurrentTone::Failed) => "Failed".to_string(),
-        StageMark::NotReached => "Not reached".to_string(),
+        StageMark::NotReached => return None,
         StageMark::Visited if done_in_idea(run, stage) => "Done in the idea".to_string(),
         StageMark::Visited => {
             let took = run
@@ -1865,15 +1866,11 @@ pub(crate) fn stage_status(run: &Run, stage: &str, now_secs: u64) -> String {
                     end.checked_sub(a.started_at.parse::<u64>().ok()?)
                 });
             match took {
-                Some(secs) => format!("Done · {}", elapsed_text(secs)),
+                Some(secs) => elapsed_text(secs),
                 None => "Done".to_string(),
             }
         }
-    };
-    match stage_attempts(run, stage) {
-        n if n > 1 => format!("{status} · {n} attempts"),
-        _ => status,
-    }
+    })
 }
 
 /// An attempt's times for the stage record: `started 11:34pm · 5h 24m so
@@ -2338,9 +2335,42 @@ pub(crate) fn edge_label(bp: &Blueprint, run: Option<&Run>, e: &::factory::Edge)
     if e.kind != ::factory::EdgeKind::Back {
         return None;
     }
-    let cap = bp.stage(&e.from)?.max_rounds?;
-    let granted = run.and_then(|r| r.extra_rounds.get(&e.from)).copied().unwrap_or(0);
-    Some(format!("fixes · max {}", cap + granted))
+    Some(format!("fixes · max {}", fix_cap(bp, run, &e.from)?))
+}
+
+/// The cap on the rounds out of fix stage `stage` of `bp`: its
+/// `max_rounds`, plus any rounds a Retry granted `run`. `None` when it has
+/// no cap.
+pub(crate) fn fix_cap(bp: &Blueprint, run: Option<&Run>, stage: &str) -> Option<u32> {
+    let cap = bp.stage(stage)?.max_rounds?;
+    let granted = run.and_then(|r| r.extra_rounds.get(stage)).copied().unwrap_or(0);
+    Some(cap + granted)
+}
+
+/// The label on route `e` of a run's graph, whose fix stages are tucked
+/// under their parents (`tucked`, as `Layout::tucked`): a fix loop's route
+/// back says only its cap, `max 2`, on a pill beside it
+/// ([`fix_rounds_tip`]); any other route as [`edge_label`].
+pub(crate) fn run_edge_label(
+    bp: &Blueprint,
+    run: Option<&Run>,
+    tucked: &[(String, String)],
+    e: &::factory::Edge,
+) -> Option<String> {
+    let fix_loop = e.rerun.is_none() && tucked.iter().any(|(s, p)| *s == e.from && *p == e.to);
+    if fix_loop {
+        return fix_cap(bp, run, &e.from).map(|n| format!("max {n}"));
+    }
+    edge_label(bp, run, e)
+}
+
+/// The tooltip of a fix loop's cap pill: `Fix rounds: up to 2`, then the
+/// route's `when` on a line of its own.
+pub(crate) fn fix_rounds_tip(cap: u32, when: Option<&str>) -> String {
+    match when {
+        Some(when) => format!("Fix rounds: up to {cap}\n{when}"),
+        None => format!("Fix rounds: up to {cap}"),
+    }
 }
 
 /// A factory stage tab's title: `<label> · <stage>`, where `label` is the
@@ -4122,17 +4152,17 @@ pub(crate) mod tests {
         r.attempts.push(attempt("implement", "1", None));
         for stage in ["triage", "spec", "plan"] {
             assert_eq!(stage_mark(&r, stage), StageMark::Visited, "{stage}");
-            assert_eq!(stage_status(&r, stage, 5), "Done in the idea", "{stage}");
+            assert_eq!(stage_status(&r, stage, 5).as_deref(), Some("Done in the idea"), "{stage}");
         }
         // The item's own stages keep their marks.
         assert_eq!(stage_mark(&r, "implement"), StageMark::Current(CurrentTone::Running));
         assert_eq!(stage_mark(&r, "self_review"), StageMark::NotReached);
-        assert_eq!(stage_status(&r, "self_review", 5), "Not reached");
+        assert_eq!(stage_status(&r, "self_review", 5), None);
         // A stage it ran itself is its own, with its own time.
         let mut spec = attempt("spec", "1", done("implement", &[]));
         spec.finished_at = Some("61".into());
         r.attempts.insert(0, spec);
-        assert_eq!(stage_status(&r, "spec", 5), "Done · 1m");
+        assert_eq!(stage_status(&r, "spec", 5).as_deref(), Some("1m"));
         // A run that is not an item has nothing done elsewhere.
         r.item = None;
         assert_eq!(stage_mark(&r, "plan"), StageMark::NotReached);
@@ -4147,36 +4177,42 @@ pub(crate) mod tests {
         triage.finished_at = Some("1100".into());
         r.attempts.push(triage);
         r.attempts.push(attempt("spec", "1100", done("implement", &[])));
-        assert_eq!(stage_status(&r, "triage", NOW), "Done · 1m");
-        assert_eq!(stage_status(&r, "spec", NOW), "Needs approval");
-        assert_eq!(stage_status(&r, "implement", NOW), "Not reached");
+        assert_eq!(stage_status(&r, "triage", NOW).as_deref(), Some("1m"));
+        assert_eq!(stage_status(&r, "spec", NOW).as_deref(), Some("Needs approval"));
+        assert_eq!(stage_status(&r, "implement", NOW), None);
         r.state = RunState::NeedsYou {
             stage: "spec".into(),
             question: "q".into(),
         };
-        assert_eq!(stage_status(&r, "spec", NOW), "Needs you");
+        assert_eq!(stage_status(&r, "spec", NOW).as_deref(), Some("Needs you"));
         r.state = running("spec");
-        assert_eq!(stage_status(&r, "spec", NOW), "Running · 1h 5m");
+        assert_eq!(stage_status(&r, "spec", NOW).as_deref(), Some("Running · 1h 5m"));
         r.state = RunState::Failed {
             stage: "spec".into(),
             reason: "x".into(),
         };
-        assert_eq!(stage_status(&r, "spec", NOW), "Failed");
+        assert_eq!(stage_status(&r, "spec", NOW).as_deref(), Some("Failed"));
         r.state = RunState::Failed {
             stage: "spec".into(),
             reason: ::factory::STOPPED_REASON.into(),
         };
-        assert_eq!(stage_status(&r, "spec", NOW), "Stopped");
+        assert_eq!(stage_status(&r, "spec", NOW).as_deref(), Some("Stopped"));
         r.state = running("spec");
         r.paused = true;
-        assert_eq!(stage_status(&r, "spec", NOW), "Paused");
+        assert_eq!(stage_status(&r, "spec", NOW).as_deref(), Some("Paused"));
         r.paused = false;
         r.state = RunState::Completed;
-        assert_eq!(stage_status(&r, "spec", NOW), "Done");
+        assert_eq!(stage_status(&r, "spec", NOW).as_deref(), Some("Done"));
         assert_eq!(stage_attempts(&r, "spec"), 1);
+        // A second attempt is the box's badge, not part of its line.
         r.attempts.push(attempt("spec", "1200", None));
-        assert_eq!(stage_status(&r, "spec", NOW), "Done · 2 attempts");
+        assert_eq!(stage_status(&r, "spec", NOW).as_deref(), Some("Done"));
         assert_eq!(stage_attempts(&r, "spec"), 2);
+        // A done stage with its times shows only how long it took.
+        let mut long = attempt("plan", "1200", done("implement", &[]));
+        long.finished_at = Some((1200 + 2 * 3600 + 15 * 60).to_string());
+        r.attempts.push(long);
+        assert_eq!(stage_status(&r, "plan", NOW).as_deref(), Some("2h 15m"));
     }
 
     #[test]
@@ -4691,6 +4727,33 @@ pub(crate) mod tests {
             rerun: None,
         };
         assert_eq!(edge_label(&bp, None, &uncapped), None);
+    }
+
+    #[test]
+    fn a_run_graphs_fix_loops_say_only_their_cap() {
+        let bp = ready_pr();
+        let mut l = ::factory::layout(&bp, &::factory::reruns_for(&bp, None));
+        ::factory::tuck_fix_stages(&mut l);
+        let review = back_edge(&l, "code_review_fixes", "self_review").clone();
+        let ci = back_edge(&l, "ci_fixes", "monitor_ci").clone();
+        assert_eq!(run_edge_label(&bp, None, &l.tucked, &review).as_deref(), Some("max 2"));
+        assert_eq!(run_edge_label(&bp, None, &l.tucked, &ci).as_deref(), Some("max 3"));
+        // Extra rounds a Retry granted count, as in `edge_label`.
+        let mut r = run("r", "1", running("ci_fixes"));
+        r.extra_rounds.insert("ci_fixes".into(), 1);
+        assert_eq!(run_edge_label(&bp, Some(&r), &l.tucked, &ci).as_deref(), Some("max 4"));
+        assert_eq!(fix_cap(&bp, Some(&r), "ci_fixes"), Some(4));
+        assert_eq!(fix_cap(&bp, None, "implement"), None);
+        // Not tucked, the same route keeps the Workflows page's words.
+        assert_eq!(run_edge_label(&bp, None, &[], &review).as_deref(), Some("fixes · max 2"));
+        // Loops keep theirs.
+        let spec = back_edge(&l, "spec", "spec");
+        assert_eq!(run_edge_label(&bp, None, &l.tucked, spec).as_deref(), Some("feedback"));
+        assert_eq!(fix_rounds_tip(2, None), "Fix rounds: up to 2");
+        assert_eq!(
+            fix_rounds_tip(3, Some("The checks failed.")),
+            "Fix rounds: up to 3\nThe checks failed."
+        );
     }
 
     #[test]

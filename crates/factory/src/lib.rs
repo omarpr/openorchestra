@@ -20,7 +20,7 @@ pub use blueprint::{
     Blueprint, BlueprintError, Field, ForemanJob, Permissions, Route, Stage, WorkflowFolder,
     CONFLICT, END, STAGE_AGENTS,
 };
-pub use layout::{layout, reruns_for, Edge, EdgeKind, Layout, NodePos, Rerun};
+pub use layout::{layout, reruns_for, tuck_fix_stages, Edge, EdgeKind, Layout, NodePos, Rerun};
 pub use prompt::{launch_line, render_stage_prompt};
 pub use result::{parse_result, value_text, StageResult};
 pub use review::{

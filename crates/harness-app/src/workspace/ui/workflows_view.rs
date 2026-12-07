@@ -11,7 +11,7 @@ use ::factory::{Blueprint, ForemanJob, Layout, layout, reruns_for};
 
 use super::super::*;
 use super::factory_graph::{
-    BoxLook, GraphGeometry, graph_geometry_floored, paint_edges, stage_box, stage_icon, with_loose_stages,
+    BoxLook, GraphGeometry, GraphStyle, graph_geometry, paint_edges, stage_box, stage_icon, with_loose_stages,
 };
 use super::factory_view::fv_button;
 use super::new_task::task_input;
@@ -41,10 +41,6 @@ const PANEL_MAX_W: f32 = 640.0;
 
 /// The header's name box and buttons are this tall.
 const HEADER_H: f32 = 34.0;
-
-/// The graph is drawn at full size here, never shrunk: it scrolls
-/// sideways instead (the Factory view's may shrink a little).
-const GRAPH_MIN_SCALE: f32 = 1.0;
 
 /// The graph area's height in a window `viewport_h` tall: at least 260,
 /// two fifths of a taller window.
@@ -1281,7 +1277,8 @@ impl HarnessWorkspace {
                 .into_any_element();
         };
         let width = px(self.workflows_graph_width(window));
-        let geom = graph_geometry_floored(&shown.layout, &[], width, GRAPH_MIN_SCALE, |edge| {
+        // Drawn at full size, never shrunk: it scrolls sideways instead.
+        let geom = graph_geometry(&shown.layout, &[], width, GraphStyle::WORKFLOW, |edge| {
             edge_label(bp, None, edge)
         });
         let height = graph_area_height(f32::from(window.viewport_size().height));
@@ -1538,8 +1535,9 @@ impl HarnessWorkspace {
                 thick: selected,
                 dashed: loose,
                 name_color: if loose { hx.tx2 } else { hx.tx0 },
+                name_px: GraphStyle::WORKFLOW.name_px,
                 aria: format!("{stage} stage, {line}"),
-                line: (line, hx.tx2),
+                line: Some((line, hx.tx2)),
                 icon,
                 selected,
                 hover: (!selected).then_some(hx.surface),

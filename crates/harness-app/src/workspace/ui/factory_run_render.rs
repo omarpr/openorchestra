@@ -6,8 +6,8 @@ use ::factory::{Blueprint, Run, RunState, StallCause, layout};
 
 use super::super::*;
 use super::factory_graph::{
-    BoxLook, GraphGeometry, graph_geometry, hide_untaken_skips, paint_edges, stage_box, stage_icon,
-    with_loose_stages,
+    BoxLook, GraphGeometry, GraphStyle, graph_geometry, hide_untaken_skips, paint_edges, repeat_badge, stage_box,
+    stage_icon, with_loose_stages,
 };
 use super::factory_list::{group_color, group_label};
 use super::factory_record::quiet_button;
@@ -20,9 +20,9 @@ use super::rail::factory_list_in_panel;
 use super::toggled;
 use crate::workspace::factory::{run_stage, stage_agent_named, workflow_named};
 use crate::workspace::factory_board::{
-    BoardEntry, CurrentTone, EntryWorkflow, StageMark, display_stamp, edge_label, group_of, idea_duration,
-    idea_items, idea_state_text, local_offset_secs, permissions_label, pr_url, progress_label, stage_about,
-    stage_mark, stage_status, workflow_display_name, RISK_HIGH,
+    BoardEntry, CurrentTone, EntryWorkflow, StageMark, display_stamp, fix_cap, fix_rounds_tip, group_of,
+    idea_duration, idea_items, idea_state_text, local_offset_secs, permissions_label, pr_url, progress_label,
+    run_edge_label, stage_about, stage_attempts, stage_mark, stage_status, workflow_display_name, RISK_HIGH,
 };
 use crate::workspace::factory_load::graph_layout;
 
@@ -302,18 +302,23 @@ impl HarnessWorkspace {
         };
         let note = workflow_note(source, e.run.snapshot_late);
         let task_kind = self.factory_task_kind(&e.task_id);
+        // Fix stages tucked under the stage they fix, before the skips go:
+        // a fix loop's routes stay in their column, so none is a skip.
         let mut l = graph_layout(&mut pane.graph_layout.borrow_mut(), bp, &e.run, |reruns| {
-            with_loose_stages(
+            let mut l = with_loose_stages(
                 layout(bp, reruns),
                 e.run.attempts.iter().map(|a| a.stage.as_str()),
-            )
+            );
+            ::factory::tuck_fix_stages(&mut l);
+            l
         });
         let path = e.run.path();
         if !pane.show_skip_routes {
             hide_untaken_skips(&mut l, &path);
         }
-        let geom = graph_geometry(&l, &path, px(self.factory_graph_width(key, window)), |edge| {
-            edge_label(bp, Some(&e.run), edge)
+        // Full size always: a graph wider than its pane scrolls sideways.
+        let geom = graph_geometry(&l, &path, px(self.factory_graph_width(key, window)), GraphStyle::RUN, |edge| {
+            run_edge_label(bp, Some(&e.run), &l.tucked, edge)
         });
         // The open stage's controls, while the run waits on it: pinned
         // under the record so they are on screen however long the review
@@ -1014,7 +1019,8 @@ impl HarnessWorkspace {
         .left_0()
         .size_full();
         let hover_r = px(6.0);
-        let targets = geom.edges.iter().enumerate().filter_map(|(i, edge)| {
+        // A fix loop's `when` is in its pill's tooltip instead.
+        let targets = geom.edges.iter().enumerate().filter(|(_, edge)| !edge.pill).filter_map(|(i, edge)| {
             let when = edge.when.clone()?;
             let m = edge.midpoint();
             Some(
@@ -1028,21 +1034,51 @@ impl HarnessWorkspace {
                     .tooltip(tip(when)),
             )
         });
-        let labels = geom.edges.iter().filter_map(|edge| {
+        // A loop's label beside its arc; a fix loop's cap on a pill beside
+        // its route back, with the rounds and the route's `when` in its
+        // tooltip.
+        let labels = geom.edges.iter().enumerate().filter_map(|(i, edge)| {
             let label = edge.label.clone()?;
-            let at = edge.label_origin(s);
+            let at = edge.label_at?;
+            let color = if edge.taken { hx.green } else { hx.tx2 };
+            if !edge.pill {
+                return Some(
+                    div()
+                        .absolute()
+                        .left(at.x)
+                        .top(at.y)
+                        .text_size(px(11.0 * s))
+                        .line_height(px(14.0 * s))
+                        .text_color(color)
+                        .child(label)
+                        .into_any_element(),
+                );
+            }
+            let cap = fix_cap(bp, Some(&e.run), &edge.from);
             Some(
                 div()
+                    .id(gpui::SharedString::from(format!("factory-fix-cap-{i}")))
                     .absolute()
                     .left(at.x)
                     .top(at.y)
+                    .h(px(16.0 * s))
+                    .px(px(6.0 * s))
+                    .flex()
+                    .items_center()
+                    .rounded_full()
+                    .border_1()
+                    .border_color(hx.border2)
+                    .bg(hx.surface)
                     .text_size(px(11.0 * s))
                     .line_height(px(14.0 * s))
-                    .text_color(if edge.taken { hx.green } else { hx.tx2 })
-                    .child(label),
+                    .text_color(color)
+                    .when_some(cap, |d, cap| d.tooltip(tip(fix_rounds_tip(cap, edge.when.as_deref()))))
+                    .child(label)
+                    .into_any_element(),
             )
         });
-        let boxes = geom.boxes.iter().map(|(stage, b)| {
+        let mut badges = Vec::new();
+        let boxes: Vec<_> = geom.boxes.iter().map(|(stage, b)| {
             let mark = stage_mark(&e.run, stage);
             let (edge, fill, status_color) = match mark {
                 StageMark::Current(tone) => {
@@ -1068,12 +1104,36 @@ impl HarnessWorkspace {
                 Some(kind) => format!("{stage} stage, {}", agent_display(kind)),
                 None => format!("{stage} stage"),
             };
-            // An agent stage's tooltip also says a double-click goes to its
-            // terminal.
-            let about = stage_about(bp, stage).map(|text| match &kind {
-                Some(_) => format!("{text}\nDouble-click to open its terminal."),
-                None => text,
-            });
+            // A stage run more than once wears a `×N` badge, edged in its
+            // state's colour.
+            let attempts = stage_attempts(&e.run, stage);
+            if attempts > 1 {
+                badges.push(repeat_badge(
+                    format!("factory-stage-badge-{stage}"),
+                    *b,
+                    s,
+                    attempts,
+                    edge,
+                    hx.surface,
+                    hx.tx1,
+                ));
+            }
+            // The tooltip starts with the name and status line whole (the
+            // box may cut them), and an agent stage's also says a
+            // double-click goes to its terminal.
+            let status = stage_status(&e.run, stage, now_secs());
+            let head = match &status {
+                Some(line) => format!("{stage}\n{line}"),
+                None => stage.clone(),
+            };
+            let about = match stage_about(bp, stage) {
+                Some(text) => format!("{head}\n\n{text}"),
+                None => head,
+            };
+            let about = match &kind {
+                Some(_) => format!("{about}\nDouble-click to open its terminal."),
+                None => about,
+            };
             let breathing = mark == StageMark::Current(CurrentTone::Running);
             let breath = border_breath_opacity(self.anim_secs());
             let edge = if breathing { tint(hx.accent, breath) } else { edge };
@@ -1095,7 +1155,8 @@ impl HarnessWorkspace {
                 } else {
                     hx.tx0
                 },
-                line: (stage_status(&e.run, stage, now_secs()), status_color),
+                name_px: GraphStyle::RUN.name_px,
+                line: status.map(|line| (line, status_color)),
                 icon,
                 aria,
                 selected: open,
@@ -1124,7 +1185,7 @@ impl HarnessWorkspace {
             }
             stage_box(format!("factory-stage-{stage}"), stage, *b, s, look)
                 .when(!shadows.is_empty(), |d| d.shadow(shadows))
-                .when_some(about, |d, text| d.tooltip(tip(text)))
+                .tooltip(tip(about))
                 .on_click(cx.listener(move |ws, ev: &gpui::ClickEvent, window, cx| {
                     if ev.click_count() >= 2 {
                         ws.open_factory_stage_terminal(&click_key, &click, window, cx);
@@ -1132,7 +1193,7 @@ impl HarnessWorkspace {
                         ws.open_factory_stage(&click_key, &click, cx);
                     }
                 }))
-        });
+        }).collect();
         // `PIPELINE · 4 OF 5`, and the toggle for the skip routes the run
         // did not take.
         let skips = pane.show_skip_routes;
@@ -1186,7 +1247,8 @@ impl HarnessWorkspace {
                             .child(routes)
                             .children(targets)
                             .children(labels)
-                            .children(boxes),
+                            .children(boxes)
+                            .children(badges),
                     ),
             )
             .into_any_element()
