@@ -590,7 +590,7 @@ impl HarnessWorkspace {
             gpui::PromptLevel::Warning,
             &message,
             Some(detail),
-            &["Close tabs", "Cancel"],
+            &[if ids.len() == 1 { "Close tab" } else { "Close tabs" }, "Cancel"],
             cx,
         );
         cx.spawn_in(window, async move |ws, cx| {

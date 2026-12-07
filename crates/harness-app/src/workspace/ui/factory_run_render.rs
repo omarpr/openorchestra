@@ -1534,6 +1534,9 @@ impl HarnessWorkspace {
                 let status_color = if mark == StageMark::Visited { hx.tx2 } else { status_color };
                 let click = stage.clone();
                 let click_key = key.clone();
+                // A click does not focus a tracked element in GPUI: focus the
+                // row by hand so Up and Down step from it.
+                let click_focus = focus.clone();
                 let hover = hx.surface_hover;
                 div()
                     .id(gpui::SharedString::from(format!("factory-rail-{stage}")))
@@ -1586,6 +1589,7 @@ impl HarnessWorkspace {
                             ws.open_factory_stage_terminal(&click_key, &click, window, cx);
                         } else {
                             ws.open_factory_stage(&click_key, &click, cx);
+                            window.focus(&click_focus, cx);
                         }
                     }))
                     .into_any_element()

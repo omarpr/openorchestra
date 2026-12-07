@@ -1332,6 +1332,7 @@ impl HarnessWorkspace {
                     div()
                         .flex_none()
                         .w(px(RESULT_LABEL_W))
+                        .overflow_hidden()
                         .text_xs()
                         .line_height(px(RESULT_LINE_H))
                         .text_color(hx.tx2)

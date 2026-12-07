@@ -970,7 +970,7 @@ impl HarnessWorkspace {
         let max_left = f32::from(window.viewport_size().width) - MENU_W - 8.0;
         let x = px(f32::from(x).min(max_left).max(8.0));
         // Same container and mouse-down swallow as `render_tab_menu`.
-        let mut menu = div()
+        let menu = div()
             .absolute()
             .left(x)
             .top(self.tab_menu_top())
@@ -993,6 +993,21 @@ impl HarnessWorkspace {
         let Some(pane) = self.panes.get(&r.key) else {
             return menu;
         };
+        // The rows scroll when a long run leaves more than fit below the
+        // strip; the divider and Close finished tabs stay pinned under them.
+        const PINNED_H: f32 = 48.0;
+        let rows_max_h = (f32::from(window.viewport_size().height)
+            - f32::from(self.tab_menu_top())
+            - PINNED_H
+            - 16.0)
+            .max(64.0);
+        let mut rows = div()
+            .id("folded-tabs-list")
+            .flex()
+            .flex_col()
+            .gap_1()
+            .max_h(px(rows_max_h))
+            .overflow_y_scroll();
         for (id, folded) in self.pane_folded_tabs(&r.key, pane) {
             let Some(tab) = pane.tabs.iter().find(|t| t.id == id) else {
                 continue;
@@ -1002,7 +1017,7 @@ impl HarnessWorkspace {
                 .took_secs
                 .map(crate::workspace::factory_board::elapsed_text)
                 .unwrap_or_default();
-            menu = menu.child(
+            rows = rows.child(
                 menu_row(hx, format!("folded-tab-{id}"), icon, folded.label(), took).on_click(
                     cx.listener(move |ws, _, window, cx| {
                         cx.stop_propagation();
@@ -1012,7 +1027,7 @@ impl HarnessWorkspace {
                 ),
             );
         }
-        menu.child(div().mx_1().my_0p5().h(px(1.0)).bg(hx.border)).child(
+        menu.child(rows).child(div().mx_1().my_0p5().h(px(1.0)).bg(hx.border)).child(
             menu_row(
                 hx,
                 "folded-tabs-close".to_string(),
