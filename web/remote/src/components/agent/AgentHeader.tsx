@@ -3,7 +3,7 @@ import { AgentIcon } from "@/components/AgentIcon";
 import { StatusPill } from "@/components/StatusPill";
 import { Button } from "@/components/ui/button";
 import { Switch } from "@/components/ui/switch";
-import { headerName, tabTitle } from "@/lib/agents";
+import { agentName, headerName, tabTitle } from "@/lib/agents";
 import type { Agent } from "@/lib/api";
 import { navigate } from "@/lib/router";
 
@@ -54,13 +54,21 @@ export function AgentHeader({
   );
 }
 
-/** "project · branch · Claude Code" (or the tab's own title, such as "Claude · spec"), each part truncating on its own. */
+/**
+ * "project · branch · Claude Code", each part truncating on its own. When the tab has its own title (a
+ * factory stage such as "Claude · spec", or "Claude 2"), that title is what tells tabs apart, so it keeps
+ * its room on a phone and the project and branch shrink first.
+ */
 function Where({ agent }: { agent: Agent }) {
   const sep = <span className="shrink-0 whitespace-pre text-muted-foreground"> · </span>;
   const location = agent.branch ?? agent.worktree;
+  const name = headerName(agent);
+  const ownTitle = name !== agentName(agent.agent_kind);
   return (
     <>
-      <span className="min-w-0 max-w-[35%] shrink-0 truncate whitespace-pre">{agent.project}</span>
+      <span className={`min-w-0 max-w-[35%] truncate whitespace-pre ${ownTitle ? "" : "shrink-0"}`}>
+        {agent.project}
+      </span>
       {location && (
         <>
           {sep}
@@ -68,7 +76,12 @@ function Where({ agent }: { agent: Agent }) {
         </>
       )}
       {sep}
-      <span className="min-w-0 max-w-[35%] shrink-0 truncate whitespace-pre">{headerName(agent)}</span>
+      <span
+        data-testid="header-name"
+        className={`min-w-0 shrink-0 truncate whitespace-pre ${ownTitle ? "max-w-[70%]" : "max-w-[35%]"}`}
+      >
+        {name}
+      </span>
     </>
   );
 }

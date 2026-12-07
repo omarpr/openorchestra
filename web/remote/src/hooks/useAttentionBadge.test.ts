@@ -22,6 +22,7 @@ afterEach(() => {
   delete (navigator as Nav).setAppBadge;
   delete (navigator as Nav).clearAppBadge;
   document.title = "openOrchestra";
+  for (const m of document.querySelectorAll('meta[name="oo-host"]')) m.remove();
 });
 
 describe("useAttentionBadge", () => {
@@ -36,6 +37,25 @@ describe("useAttentionBadge", () => {
     expect(document.title).toBe("(1) openOrchestra");
     unmount();
     expect(document.title).toBe("openOrchestra");
+  });
+
+  it("keeps the Mac's name the server stamped in", () => {
+    const meta = document.createElement("meta");
+    meta.name = "oo-host";
+    meta.content = "Mac";
+    document.head.append(meta);
+    document.title = "Mac · openOrchestra";
+    const { rerender, unmount } = renderHook(({ list }) => useAttentionBadge(list), {
+      initialProps: { list: [agent("a", "idle")] },
+    });
+    expect(document.title).toBe("Mac · openOrchestra");
+    rerender({ list: [agent("a", "waiting"), agent("b", "waiting")] });
+    expect(document.title).toBe("(2) Mac · openOrchestra");
+    rerender({ list: [agent("a", "idle")] });
+    expect(document.title).toBe("Mac · openOrchestra");
+    rerender({ list: [agent("a", "waiting")] });
+    unmount();
+    expect(document.title).toBe("Mac · openOrchestra");
   });
 
   it("sets and clears the app badge where the browser has it", () => {

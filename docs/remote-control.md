@@ -40,7 +40,7 @@ one agent in the same place read "Claude" and "Claude 2".
 Open a shared tab on your device to see its status and interact with it.
 Conversation view becomes available when a supported agent produces a
 transcript. Claude Code, Codex, OpenCode 2.x, pi and Grok are supported. Other
-agents (Kimi, Muse, Antigravity and custom agents) say **Terminal only**; tap it
+agents (Kimi, Muse, Antigravity, Cursor and custom agents) say **Terminal only**; tap it
 to see why. You can switch to **Terminal** at any time. For writable tabs, you can attach PNG,
 JPEG, and WebP screenshots up to 8 MiB. Dictation uses on-device transcription
 on supported Macs running macOS 26 or later.
