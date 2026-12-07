@@ -72,7 +72,7 @@ B, OO-5 finished (ci_fixes open, handoff waiting)
 ### Stage tab options
 
 - **A · Fold finished stage tabs (recommended).** After the pinned Factory
-  tab, one chip `✓ 9 finished ▾`; finished stage tabs are not drawn in the
+  tab, one chip `✓ 10 finished ▾`; finished stage tabs are not drawn in the
   strip. Its menu lists them in run order with icon, stage (`#2` when a
   stage repeats) and time, then `Close finished tabs`.
 - **B · Shorter finished tabs.** A finished stage tab shows only its icon
@@ -81,7 +81,7 @@ B, OO-5 finished (ci_fixes open, handoff waiting)
 
 ```
 Today   Factory │ Λ ✓ Antigravity · self_review │ ✦ ✓ Claude · code_review_fixes │ Λ ✓ Antigravity · se…
-A       Factory │ ✓ 9 finished ▾ │ ✦ Claude
+A       Factory │ ✓ 10 finished ▾ │ ✦ Claude
 ```
 
 ### Header options
@@ -109,8 +109,8 @@ plus the attempt-line cleanup. Three pull requests (see Decisions).
 Applies to every run pane (a task's Factory tab and the Factories page).
 The Workflows page keeps its boxes.
 
-- **Fix stages tuck under their parent.** A stage whose every route goes
-  back to one earlier stage P (code_review_fixes → self_review,
+- **Fix stages tuck under their parent.** A stage the start reaches whose
+  every route goes back to one earlier stage P (code_review_fixes → self_review,
   resolve_conflicts → sync_base, ci_fixes → monitor_ci) is drawn under P,
   not in a column of its own. Two such stages under one P stack. A column
   left empty closes up.
@@ -127,6 +127,10 @@ The Workflows page keeps its boxes.
   - open stage: a 2 px tx0 ring with a bg0 gap, whatever its state.
 - **Status line.** `stage_status` without the leading `Done · ` for a done
   stage (`18m · 2 attempts`); every other wording as today.
+- **Long labels.** A name or status line wider than the stop spacing less
+  8 px is cut with an ellipsis; the stop's tooltip then starts with the
+  full name and status. Tucked stops may use up to twice the spacing, as
+  long as no other tucked stop is in the next column.
 - **Lines.** The main line between stops is green (3 px) where the run
   went, border2 (2 px) ahead of it. A fix loop is a short down route and
   an up route side by side, with arrowheads, and a `max N` pill to their
@@ -136,8 +140,10 @@ The Workflows page keeps its boxes.
   `retry` under it. Any other route to a tucked stage (verify →
   code_review_fixes) is a curve into the side of that stop.
 - **Branches.** A workflow with two forward stages in one column (after
-  tucking) draws the second on its own line 80 px lower, joined by curves,
-  labels above its stops as on the main line.
+  tucking) draws the second on its own line below the tucked stops and
+  their labels (80 px under the lowest of them), joined by curves, labels
+  above its stops as on the main line. Its own tucked stops hang under it
+  the same way.
 - **Skip routes.** Hidden unless **Show skip routes** is on, as today. When
   on, they arc below everything in stacked lanes.
 - **Clicks and keys.** The stop with its name and status is one target:
@@ -172,13 +178,16 @@ The Workflows page keeps its boxes.
 
 ### PR 3: folded stage tabs
 
-- In a task member pane, a stage tab whose attempt is finished (the same
-  test that ticks its title today) and that is not the active tab is not
-  drawn in the strip. When there is at least one, a chip
+- In a task member pane, a stage tab whose attempt is finished and that
+  is not the active tab is not drawn in the strip. Finished means its
+  saved title carries the tick (`is_stage_tab_title` with the `✓ `
+  prefix), which `retitle_factory_tabs` sets and which survives a restart
+  even when the run is no longer loaded. When there is at least one, a chip
   `✓ N finished ▾` sits right after the pinned tabs.
 - The chip opens a menu like the tab menu: one row per folded tab in tab
   order, with the agent icon, the stage (`self_review #2` when the run has
-  more than one attempt of it) and the attempt's duration; a divider; then
+  more than one attempt of it) and the attempt's duration when the run is
+  on the factory board (left out when it is not); a divider; then
   `Close finished tabs`.
 - Picking a row activates that tab. While active it is drawn in the strip
   at its own place; once another tab is active it folds again.
@@ -203,7 +212,9 @@ conductor clearance.
 **`crates/factory/src/layout.rs`**
 
 - New `pub fn tuck_fix_stages(l: &mut Layout)`: for each node S other than
-  the start whose every edge out (ignoring self-loops) goes to the same
+  the start, reached from the start (`layout()` classes every route out of
+  an unreachable stage as Back, so those stay in their own column), whose
+  every edge out (ignoring self-loops) goes to the same
   stage P with `EdgeKind::Back`, move S to P's column, in the first free
   row below P. Then drop empty columns and renumber, and recompute
   `columns` and `rows`. Add `pub tucked: Vec<(String, String)>` (S, P)
@@ -253,9 +264,11 @@ conductor clearance.
 
 ### PR 3
 
-- `workspace/factory.rs`: `finished_stage_tabs(pane_key) -> Vec<(u64,
-  FoldedTab { stage, attempt_no, repeats, agent, took_secs })>` from the
-  live runs, using `attempt_tab_finished`.
+- `workspace/factory.rs`: `folded_stage_tabs(pane: &PaneSet) -> Vec<(u64,
+  FoldedTab { stage, attempt_no: Option<u32>, took_secs: Option<u64> })>`:
+  the tabs whose title is a ticked stage title, in tab order, enriched
+  from the factory board's attempt with the same `tab_id` when it is
+  there. The icon comes from the tab as the strip draws it today.
 - `ui/center.rs` `render_center`: split `scrolled` into drawn and folded
   (folded unless active), render the chip after the pinned tabs, and the
   menu with the existing tab-menu components (`tab_menu_row`). Keep
@@ -286,7 +299,7 @@ conductor clearance.
 - **Three PRs** (graph; header, result and attempt line; tabs).
   *Assumption.* The graph touches the factory crate and the shared graph
   file, the tabs touch the shared tab strip, and both are independent of
-  the header and result.
+  the header and result. Open question (with which areas are in scope).
 - **Text style**: no em-dashes or Oxford commas in any new app text.
 
 ## Validation
@@ -296,13 +309,16 @@ conductor clearance.
       a stop or a label.
 - [ ] code_review_fixes, resolve_conflicts and ci_fixes are drawn under
       self_review, sync_base and monitor_ci, with `max N` pills.
+- [ ] A long custom stage name or `Running · 41m · 2 attempts` is cut
+      with an ellipsis and shown whole in the tooltip.
 - [ ] Every stage state (running, paused, waiting, approval, failed,
       stopped, done, done in the idea, not reached, open) has its look.
 - [ ] A too-narrow pane scrolls the graph at full size and reveals the
       open stage.
 - [ ] Click, double-click, tooltips and Show skip routes work as before.
 - [ ] The Workflows page graph is unchanged.
-- [ ] `tuck_fix_stages` and `metro_geometry` unit tests pass; existing
+- [ ] `tuck_fix_stages` (including an unreachable stage that is not
+      tucked) and `metro_geometry` unit tests pass; existing
       `factory_graph.rs` tests still pass.
 - [ ] Header is three rows with chips; Show all and Show less work; a run
       with no request has no request row.
@@ -310,6 +326,8 @@ conductor clearance.
       values cut at three lines with working Show all; Copy and the
       reader still include everything.
 - [ ] The attempt line hides zero corrections and zero nudges.
+- [ ] After a restart with the run no longer loaded, ticked stage tabs
+      still fold.
 - [ ] A finished run's member pane shows Factory, `✓ N finished ▾` and the
       task's own tabs; picking a row shows and activates that tab; it
       folds again when another is active.
