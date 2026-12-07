@@ -514,6 +514,7 @@ impl HarnessWorkspace {
             ))
             .when(phase == HookScriptPhase::Start, |d| {
                 let on = self.envs.settings.start_with_task(&repo);
+                let has_start = self.envs.has_start.get(&repo).copied().unwrap_or(false);
                 let toggle_repo = repo.clone();
                 d.child(
                     div()
@@ -531,9 +532,7 @@ impl HarnessWorkspace {
                         .border_color(if on { hx.green } else { hx.border })
                         .cursor_pointer()
                         .hover(|d| d.bg(hx.surface_hover))
-                        .tooltip(tip(
-                            "Start this project's environment when a task is created or restored, once its setup succeeds",
-                        ))
+                        .tooltip(tip(start_with_task_tip(has_start)))
                         .child(if on { "\u{2713} Start with the task" } else { "Start with the task" })
                         .on_click(cx.listener(move |ws, _, _, cx| {
                             ws.env_toggle_start_with_task(&toggle_repo, cx);
@@ -1314,9 +1313,26 @@ fn script_pair_tooltip(pair: &worktrees::ScriptPair) -> String {
     )
 }
 
+/// The Start with the task chip's tooltip: built-in environments never
+/// start on their own, so a project without start scripts says so.
+pub(crate) fn start_with_task_tip(has_start: bool) -> &'static str {
+    if has_start {
+        "Start this project's environment when a task is created or restored, once its setup succeeds"
+    } else {
+        "Start this project's environment when a task is created or restored, once its setup succeeds. \
+         Projects without start scripts do not start with the task."
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_start_with_the_task_tip_says_projects_without_scripts_do_not_start() {
+        assert!(!start_with_task_tip(true).contains("without start scripts"));
+        assert!(start_with_task_tip(false).ends_with("Projects without start scripts do not start with the task."));
+    }
 
     #[test]
     fn the_sbx_chip_says_what_it_replaces() {

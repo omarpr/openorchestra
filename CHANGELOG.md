@@ -16,6 +16,8 @@ Unreleased is empty.
 
 - The Projects icon on the left rail shows how many agents in your projects' main checkouts and plain worktrees need you (amber) or else are working. A collapsed project in the Projects panel shows the same count beside its name. Task worktrees count under Tasks only.
 - The Factories icon on the left rail shows how many runs are working when none need you, in the accent color, as Tasks does.
+- Start scripts can report `disconnected=1` when they lose their connection to the backend: the environment shows Disconnected in amber, without its link, until they report `disconnected=0`. The Environment rail tooltip counts disconnected environments.
+- Run a task's environment on your own machine with no scripts: add it in Settings > Environments (SSH host, user, port, key file and folder; Test connection checks ssh, rsync and Docker Compose 2.24.4 or later there), and a project with a compose file gets a Start button that sends the worktree there over SSH after you confirm. Every Start asks first. The stack runs under the environment's name with no port open on the machine's network, its link is tunnelled to localhost, your edits keep being sent and a lost connection shows Disconnected until the machine answers again. Stop removes the stack, its volumes and the copy.
 - A shared Grok tab on your phone or tablet shows its conversation, like Claude Code and Codex: your messages, Grok's thinking and replies, each tool it runs (tap one for the command and its output) and a notice when a request fails, such as when the usage balance runs out. Two Grok tabs in one worktree each show their own. It fills in after Grok's first reply in a folder Grok trusts; until then the Terminal works as before.
 
 ### Changed
@@ -36,6 +38,10 @@ Unreleased is empty.
 - The Ports icon on the tools rail shows how many ports the selected task is listening on whichever tool is open or with the tools panel folded. It used to show only while the Ports tab was open. With no recent scan it shows no count rather than an old one.
 - The Git icon on the tools rail shows a plain worktree's changed files when that worktree is selected under Projects. It showed none before.
 - The Factories icon on the left rail keeps up with runs another openOrchestra instance starts or drives, such as one that stops to ask you or fails. It used to keep its old count until the Factory page was opened. With the Factory page and tabs closed, the board is read again every 30 seconds.
+
+### Security
+
+- `serde_json` is updated from 1.0.154 to 1.0.157 for RUSTSEC-2026-0649 (deserializing a RawValue from a map skipped JSON validation).
 
 ## 1.11.0 - 2026-12-06
 

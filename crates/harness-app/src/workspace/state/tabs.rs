@@ -1051,6 +1051,7 @@ impl HarnessWorkspace {
             // Drawn once its loss check is in (`render_end_confirm`).
             || self.end_confirm.as_ref().is_some_and(|c| c.losses.is_some())
             || self.hook_trust.is_some()
+            || self.env_consent.is_some()
             || self.hooks_move.is_some()
             || self.device_shutdown_confirm.is_some()
             || self.zed_modal_open(cx)

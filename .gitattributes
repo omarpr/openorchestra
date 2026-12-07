@@ -20,3 +20,7 @@ crates/worktrees/ready-scripts/** text eol=lf
 # The ready-made task environment scripts are compiled in with include_str!
 # and written into a project's scripts folder for bash to run; LF everywhere.
 crates/worktrees/src/ready_made/** text eol=lf
+
+# The built-in remote backend's scripts are compiled in with include_str! and
+# run by bash; LF everywhere, so their text (and the tests on it) match.
+crates/task-env/src/builtin/** text eol=lf

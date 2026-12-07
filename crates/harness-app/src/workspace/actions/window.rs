@@ -248,6 +248,9 @@ impl HarnessWorkspace {
         if section == SettingsSection::Diff {
             self.ensure_review_model_catalog(cx);
         }
+        if section == SettingsSection::Environments {
+            self.env_machine_open(window, cx);
+        }
         cx.notify();
     }
 
@@ -255,6 +258,7 @@ impl HarnessWorkspace {
         self.settings_open = false;
         self.leave_settings_control();
         self.remote_close_setup();
+        self.env_machine_close();
         if let Some(dialog) = &self.new_task {
             window.focus(&dialog.name.focus_handle(cx), cx);
         } else {
@@ -265,6 +269,7 @@ impl HarnessWorkspace {
 
     pub(crate) fn leave_settings_control(&mut self) {
         self.rebinding = None;
+        self.machine_form.confirm_remove = false;
         if matches!(
             self.edit_kind(),
             Some(EditKind::AgentCmd(_) | EditKind::NewAgent | EditKind::RemotePort)

@@ -108,8 +108,9 @@ reason for the feature **(my reading)**.
   owner decided on 2026-12-05 that this fits as an opt-in exception, and
   the pitch now says so: "Your code stays on your Mac. No openOrchestra
   account, no telemetry. The one exception is opt-in: if you give a project
-  an environment, the start script you approved for it sends a copy of the
-  code to the machine you chose." See Open questions.
+  an environment, the start script you approved for it, or the built-in
+  remote machine after you confirm each Start, sends a copy of the code to
+  the machine you chose." See Open questions.
 
 ## Approaches
 
@@ -614,9 +615,19 @@ Each one is its own design, plan and PR.
 5. **Built-in remote Docker machine.** A machine registered in Settings. The
    app owns sync, the compose stack per task and the tunnel, on top of the
    same record, states and actions as milestone 1. No script is needed.
+   Built as `docs/specs/task-environments-m5-remote-machine.md` (OO-5): a
+   machine in **Settings > Environments**, an app-shipped start and stop
+   pair run through milestone 1's Start path, a consent dialog on every
+   Start, and a new **Disconnected** state. The real-machine check is still
+   pending.
    *Done when* a project with a compose file gets an environment on a
-   registered machine from Start alone, and pulling the network cable shows
-   the environment as Ended and recovers on Start.
+   registered machine from Start alone, after the consent dialog. **Cable
+   test:** with the environment Running, cutting the Mac's network shows it
+   Disconnected within about 20 s, and restoring it shows Running again with
+   the same link and the stack not restarted. With the stack removed on the
+   machine meanwhile, it comes back Ended and Start brings up a new stack;
+   with the stack only stopped, it comes back Left running and Start
+   recovers it in place.
 
 ### Later, not scheduled
 
@@ -633,14 +644,16 @@ Each one is its own design, plan and PR.
 - **Local-only by design. Decided on 2026-12-05 (OO-6).** Sending code off
   the Mac fits the pitch as an opt-in exception. The workspace and the agent
   stay on the Mac. A copy of the code leaves only through a start script the
-  user approved for that project. Ready-made scripts still ship (milestone
-  3's `sbx` pair, the optional Fly pair). The pitch keeps "local-only by
-  design" and adds that remote environments are opt-in, per project, by
-  script. Its promise now reads as quoted under Constraints.
-- **Which built-in backend.** The owner chose a remote Docker machine for
-  milestone 5 before naming `sbx` as the preferred backend. If milestone 3
-  goes well, the built-in backend could be `sbx` instead. Decide after
-  milestone 3.
+  user approved for that project, or (milestone 5) through the built-in
+  remote machine after the user confirms that Start. Ready-made scripts
+  still ship (milestone 3's `sbx` pair, the optional Fly pair). The pitch
+  keeps "local-only by design" and adds that remote environments are
+  opt-in, per project, by script or by confirming each Start of the
+  built-in remote machine. Its promise now reads as quoted under
+  Constraints.
+- ~~**Which built-in backend.**~~ Answered on 2026-12-06: a remote Docker
+  machine the user registers in Settings and reaches over SSH, not a
+  built-in `sbx` (OO-5).
 - **The unconfirmed design.** Start on demand, the foreground rule, Redeploy,
   one environment per member repo and the Ports tab placement are proposals.
 - ~~**Whether SSH into a cloud sandbox carries forwarding and `rsync`.**~~

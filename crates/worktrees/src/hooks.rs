@@ -349,6 +349,8 @@ const START_TEMPLATE_TAIL: &str = r#"#
 #   stale=1   it shows older code than the worktree (stale=0 clears it)
 #   expires=  epoch seconds when the backend ends it
 #   gone=1    nothing is left on the backend
+#   disconnected=1  it lost its connection to the backend and is retrying
+#             (shown as Disconnected, without the link; disconnected=0 clears it)
 set -euo pipefail
 
 # Example: serve the worktree on the reserved port.
@@ -2006,7 +2008,7 @@ mod env_phase_tests {
         for key in ["HARNESS_ENV_NAME", "HARNESS_ENV_PORT", "HARNESS_ENV_FILE", "HARNESS_ENV_DIR"] {
             assert!(t.contains(key), "{key} missing");
         }
-        for key in ["url=", "id=", "note=", "stale=", "expires=", "gone="] {
+        for key in ["url=", "id=", "note=", "stale=", "expires=", "gone=", "disconnected="] {
             assert!(t.contains(key), "{key} missing");
         }
         assert!(t.contains("run again"), "{t}");

@@ -1097,6 +1097,10 @@ impl HarnessWorkspace {
             );
         }
 
+        if sec == S::Environments {
+            body = body.child(self.render_environments_settings(hx, cx));
+        }
+
         if sec == S::Remote {
             body = body.child(self.render_remote_settings(hx, cx));
         }
@@ -1252,7 +1256,7 @@ impl HarnessWorkspace {
                     .cursor_pointer()
                     .hover(|d| d.bg(hx.surface).text_color(hx.tx0))
                     .child(s.label())
-                    .on_click(cx.listener(move |ws, _, _, cx| {
+                    .on_click(cx.listener(move |ws, _, window, cx| {
                         cx.stop_propagation();
                         if ws.settings_section != s {
                             ws.leave_settings_control();
@@ -1261,6 +1265,9 @@ impl HarnessWorkspace {
                         ws.settings_section = s;
                         if s == S::Diff {
                             ws.ensure_review_model_catalog(cx);
+                        }
+                        if s == S::Environments {
+                            ws.env_machine_open(window, cx);
                         }
                         if s != S::Remote {
                             ws.remote_close_setup();

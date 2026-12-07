@@ -631,6 +631,9 @@ impl Render for HarnessWorkspace {
         if let Some(dialog) = self.render_hook_trust(&hx, cx) {
             root = root.child(dialog);
         }
+        if let Some(dialog) = self.render_env_consent(&hx, cx) {
+            root = root.child(dialog);
+        }
         if let Some(dialog) = self.render_hooks_move(&hx, cx) {
             root = root.child(dialog);
         }

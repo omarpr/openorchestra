@@ -614,6 +614,76 @@ impl HarnessWorkspace {
     }
 }
 
+impl HarnessWorkspace {
+    /// "Send web to build-box?": every Start of a built-in environment asks
+    /// before anything leaves this Mac. Don't start is the highlighted,
+    /// safe choice; Escape and a click outside are Don't start. It opens
+    /// with the keyboard on the card itself (so Enter sends nothing); Tab
+    /// moves between the two buttons, and Enter or Space presses one.
+    pub(crate) fn render_env_consent(
+        &self,
+        hx: &HarnessTheme,
+        cx: &mut Context<Self>,
+    ) -> Option<AnyElement> {
+        let prompt = self.env_consent.as_ref()?;
+        let (title, body) = super::super::environments_builtin::consent_text(prompt);
+        let focus = &self.env_consent_focus;
+        let mut card = self.dialog_card(hx, title, cx).id("env-consent-card");
+        // The text scrolls when there are many warnings, so the buttons
+        // stay on screen.
+        let mut text = div()
+            .id("env-consent-text")
+            .max_h(px(320.0))
+            .overflow_y_scroll()
+            .flex()
+            .flex_col()
+            .gap_3();
+        for (i, paragraph) in body.into_iter().enumerate() {
+            // The warnings (the third paragraph, when there are any) read
+            // as advice, in amber.
+            let warning = i == 2 && !prompt.plan.warnings.is_empty();
+            text = text.child(
+                div()
+                    .text_sm()
+                    .text_color(if warning { hx.amber } else { hx.tx1 })
+                    .children(paragraph.lines().map(|l| div().child(l.to_string())).collect::<Vec<_>>()),
+            );
+        }
+        card = card.child(text);
+        // A tab stop each, pressed by Enter or Space when focused.
+        let accent = hx.accent;
+        let button = |id: &'static str, label: &'static str, tone, cx: &mut Context<Self>| {
+            let control = focus.control_focus(id.into(), cx);
+            dialog_button(hx, id, label, tone)
+                .role(gpui::Role::Button)
+                .aria_label(label)
+                .tab_index(0)
+                .track_focus(&control)
+                .focus_visible(move |style| style.border_color(accent))
+        };
+        let skip = button("env-consent-skip", "Don't start", Tone::Primary, cx)
+            .on_click(cx.listener(|ws, _, window, cx| ws.env_consent_skip(window, cx)));
+        let send = button("env-consent-send", "Send and start", Tone::Plain, cx)
+            .on_click(cx.listener(|ws, _, window, cx| ws.env_consent_send(window, cx)));
+        let card = card
+            .child(div().flex().gap_2().mt_1().child(skip).child(send))
+            .child(focus.end());
+        // Escape is the modal's Cancel.
+        let card = focus
+            .card(card, "Send to a machine")
+            .on_action(cx.listener(|ws, _: &menu::Cancel, window, cx| {
+                cx.stop_propagation();
+                ws.env_consent_skip(window, cx);
+            }));
+        Some(self.dialog_backdrop(
+            "env-consent-backdrop",
+            card,
+            |ws, window, cx| ws.env_consent_skip(window, cx),
+            cx,
+        ))
+    }
+}
+
 /// The approval prompt's title and its two buttons, for what approving
 /// goes on to do and the projects asked about.
 pub(crate) fn hook_trust_words(then: &AfterTrust, names: &str) -> (String, &'static str, &'static str) {

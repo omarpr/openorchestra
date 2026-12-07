@@ -382,6 +382,9 @@ pub(crate) struct Envs {
     /// Bumped by each switch toggle: a poll that read the settings before
     /// it does not put the old value back on screen.
     settings_gen: u64,
+    /// Bumped by each Save or Remove in Settings > Environments: a poll
+    /// that read the machine before it does not put the old one back.
+    machine_gen: u64,
     watcher: Option<task_env::EnvWatcher>,
     pub live: HashMap<String, Live>,
     /// Stops in flight, by name (the record shows Stopping).
@@ -406,6 +409,12 @@ pub(crate) struct Envs {
     pub notes: HashMap<String, String>,
     /// Which projects have a start script (refreshed by the poll).
     pub has_start: HashMap<String, bool>,
+    /// Which member worktrees of the selected task have a compose file at
+    /// their root (refreshed by the poll), for the built-in backend.
+    pub has_compose: HashMap<PathBuf, bool>,
+    /// The machine saved in Settings > Environments, as the poll last read
+    /// it (a Start reads it again).
+    pub machine: Option<task_env::Machine>,
     /// The Left running entry whose Dismiss is being confirmed: its name
     /// and the launch (tab id) shown when Dismiss was first clicked. A row
     /// that has since moved to another launch is no longer confirming.
@@ -415,6 +424,13 @@ pub(crate) struct Envs {
 }
 
 impl Envs {
+    /// The machine Settings > Environments just saved or removed, shown
+    /// at once instead of at the next poll.
+    pub(crate) fn set_machine(&mut self, machine: Option<task_env::Machine>) {
+        self.machine = machine;
+        self.machine_gen += 1;
+    }
+
     pub(crate) fn new(data_dir: &Path) -> Self {
         let watcher = task_env::EnvWatcher::new(&task_env::env_root(data_dir))
             .map_err(|e| log::warn!("environments: no file watch ({e}); polling only"))
@@ -433,6 +449,7 @@ impl Envs {
             store,
             settings: EnvSettings::load(data_dir),
             settings_gen: 0,
+            machine_gen: 0,
             watcher,
             live: HashMap::new(),
             stops: HashMap::new(),
@@ -446,6 +463,8 @@ impl Envs {
             output: HashMap::new(),
             notes: HashMap::new(),
             has_start: HashMap::new(),
+            has_compose: HashMap::new(),
+            machine: None,
             confirm_dismiss: None,
             polling: false,
             last_poll: None,
@@ -540,8 +559,12 @@ fn gate_of(gates: &mut HashMap<String, Gate>, data_dir: &Path, name: &str) -> Ga
 }
 
 /// The link a row shows: the reported `url`, else the reserved port once it
-/// answers (only while running).
+/// answers (only while running). None while Disconnected: the tunnel is
+/// down, so the link would not open.
 pub(crate) fn env_link(rec: &EnvRecord, report: &Report, state: EnvState) -> Option<String> {
+    if state == EnvState::Disconnected {
+        return None;
+    }
     report.url.clone().or_else(|| {
         (state == EnvState::Running).then(|| format!("http://localhost:{}", rec.port))
     })
@@ -571,10 +594,15 @@ pub(crate) fn expires_text(expires: u64, now: u64) -> String {
 }
 
 /// The Environment rail icon's tooltip: how many of the selection's
-/// environments are running or failed, and how many are left running
-/// (the selection's and those from removed tasks).
-pub(crate) fn rail_tip(running: usize, failed: usize, left: usize) -> String {
-    let parts: Vec<String> = [(running, "running"), (failed, "failed"), (left, "left running")]
+/// environments are running, disconnected or failed, and how many are left
+/// running (the selection's and those from removed tasks).
+pub(crate) fn rail_tip(running: usize, disconnected: usize, failed: usize, left: usize) -> String {
+    let parts: Vec<String> = [
+        (running, "running"),
+        (disconnected, "disconnected"),
+        (failed, "failed"),
+        (left, "left running"),
+    ]
         .into_iter()
         .filter(|(n, _)| *n > 0)
         .map(|(n, what)| format!("{n} {what}"))
@@ -629,7 +657,7 @@ fn now_secs() -> u64 {
 }
 
 /// Whether nothing listens on `port` on 127.0.0.1 (a bind test).
-fn port_free(port: u16) -> bool {
+pub(crate) fn port_free(port: u16) -> bool {
     std::net::TcpListener::bind(("127.0.0.1", port)).is_ok()
 }
 
@@ -675,6 +703,8 @@ struct PollJob {
     /// task id, attempt, setup's done file
     done_files: Vec<(String, u64, PathBuf)>,
     repos: Vec<(String, PathBuf)>,
+    /// The selected task's member worktrees.
+    members: Vec<PathBuf>,
 }
 
 /// What one poll saw of one open record's runner files.
@@ -698,6 +728,8 @@ struct PollResult {
     /// task id, attempt, setup's exit status once written
     done: Vec<(String, u64, Option<i32>)>,
     has_start: Vec<(String, bool)>,
+    has_compose: Vec<(PathBuf, bool)>,
+    machine: Option<task_env::Machine>,
     settings: EnvSettings,
 }
 
@@ -751,11 +783,21 @@ fn run_poll(job: PollJob) -> PollResult {
             (repo, has)
         })
         .collect();
+    let has_compose = job
+        .members
+        .into_iter()
+        .map(|path| {
+            let has = task_env::compose_file(&path).is_some();
+            (path, has)
+        })
+        .collect();
     PollResult {
         sessions,
         records,
         done,
         has_start,
+        has_compose,
+        machine: task_env::Machine::load(&job.data_dir).ok().flatten(),
         settings: EnvSettings::load(&job.data_dir),
     }
 }
@@ -764,6 +806,9 @@ fn run_poll(job: PollJob) -> PollResult {
 /// environment's gate until it is dropped, when the launch has ended.
 struct LaunchJob {
     files: EnvFiles,
+    /// The built-in backend's compose override, written into
+    /// `HARNESS_ENV_DIR` before its start script runs.
+    compose_override: Option<String>,
     env: Vec<(String, String)>,
     worktree: PathBuf,
     start: Vec<Script>,
@@ -854,6 +899,11 @@ fn launch_runner(job: &LaunchJob) -> Launched {
     let prepared = (|| -> Result<(), String> {
         let io = |e: std::io::Error| e.to_string();
         files.create().map_err(io)?;
+        if let Some(yaml) = &job.compose_override {
+            files
+                .write_compose_override(yaml)
+                .map_err(|e| format!("compose override: {e}"))?;
+        }
         let start = task_env::copy_start_scripts(&job.start, files)
             .map_err(|e| format!("start copy: {e}"))?;
         task_env::write_runner(&job.env, &job.worktree, &start, files).map_err(io)?;
@@ -924,6 +974,24 @@ fn launch_runner(job: &LaunchJob) -> Launched {
             session_alive: alive != Some(false),
         }
     }
+}
+
+/// What [`HarnessWorkspace::env_launch`] starts.
+pub(crate) struct EnvLaunch {
+    pub task: worktrees::Task,
+    pub member: worktrees::TaskMember,
+    pub repo_root: PathBuf,
+    pub start: Vec<Script>,
+    pub stop: Vec<Script>,
+    /// Added to the record's `env` (the built-in backend's `OO_REMOTE_*`).
+    pub extra_env: Vec<(String, String)>,
+    /// The built-in backend's compose override.
+    pub compose_override: Option<String>,
+    /// What the built-in backend's Start saw of the record, which the
+    /// launch must find (see [`super::environments_builtin::Expect`]).
+    pub expect: Option<super::environments_builtin::Expect>,
+    pub redeploy: bool,
+    pub auto: bool,
 }
 
 impl HarnessWorkspace {
@@ -1001,6 +1069,7 @@ impl HarnessWorkspace {
         }
         let tip = rail_tip(
             count(EnvState::Running),
+            count(EnvState::Disconnected),
             count(EnvState::Failed),
             left + count(EnvState::LeftRunning),
         );
@@ -1145,6 +1214,11 @@ impl HarnessWorkspace {
         else {
             return;
         };
+        // The built-in backend (M5) is chosen before the project's scripts
+        // are read: it asks, or continues an approved run, on its own.
+        if self.env_start_builtin_route(&task, &member, &repo_root, redeploy, auto, window, cx) {
+            return;
+        }
         let (cfg, bytes) = match HooksConfig::load_trusted_bytes(&repo_root, &self.data_dir, repo) {
             Ok(loaded) => loaded,
             Err(HooksError::Untrusted {
@@ -1197,6 +1271,43 @@ impl HarnessWorkspace {
                 return;
             }
         };
+        self.env_launch(
+            EnvLaunch {
+                task,
+                member,
+                repo_root,
+                start,
+                stop,
+                extra_env: Vec::new(),
+                compose_override: None,
+                expect: None,
+                redeploy,
+                auto,
+            },
+            window,
+            cx,
+        );
+    }
+
+    /// Save the record and launch the Start tab of `l`'s environment: the
+    /// part of a Start that a project's own scripts and the built-in
+    /// backend share, once the scripts to run are known (approved, or the
+    /// shipped pair after the user said Send and start).
+    pub(crate) fn env_launch(&mut self, l: EnvLaunch, window: &mut Window, cx: &mut Context<Self>) {
+        let EnvLaunch {
+            task,
+            member,
+            repo_root,
+            start,
+            stop,
+            extra_env,
+            compose_override,
+            expect,
+            redeploy,
+            auto,
+        } = l;
+        let task_id = task.id.as_str();
+        let repo = member.repo.as_str();
         if let Some(rec) = self.envs.store.find(task_id, repo)
             && (self.envs.busy(&rec.name) || self.envs.launching.contains_key(&rec.name))
         {
@@ -1238,6 +1349,12 @@ impl HarnessWorkspace {
                 Some(rec) => rec.name.clone(),
                 None => task_env::env_name(&task.slug, repo, &s.names()),
             };
+            if let Some(why) = expect
+                .as_ref()
+                .and_then(|e| super::environments_builtin::expect_refusal(e, repo, previous.as_ref(), &name))
+            {
+                return Err(why);
+            }
             let hold = gate_of(gates, &data_dir, &name)
                 .try_hold()
                 .ok_or_else(|| format!("environment {name} is being started or stopped"))?;
@@ -1246,6 +1363,7 @@ impl HarnessWorkspace {
             let files = EnvFiles::new(&data_dir, &name);
             let mut env: Vec<(String, String)> = hook_env.to_map().into_iter().collect();
             env.extend(task_env::env_vars(&name, port, &files));
+            env.extend(extra_env.iter().cloned());
             env.sort();
             let rec = EnvRecord {
                 name: name.clone(),
@@ -1319,6 +1437,7 @@ impl HarnessWorkspace {
         self.envs.output.remove(&name);
         let job = LaunchJob {
             files,
+            compose_override,
             env: rec.env.clone(),
             worktree: member.path.clone(),
             start,
@@ -1962,18 +2081,23 @@ impl HarnessWorkspace {
                 .iter()
                 .map(|r| (r.name.clone(), r.repo_root.clone()))
                 .collect(),
+            members: self
+                .env_selected_task()
+                .and_then(|t| self.task_store.get(&t))
+                .map(|t| t.members.iter().map(|m| m.path.clone()).collect())
+                .unwrap_or_default(),
         };
         let sessions: HashMap<String, String> = job
             .records
             .iter()
             .map(|(n, _, s, _, _)| (n.clone(), s.clone()))
             .collect();
-        let settings_gen = self.envs.settings_gen;
+        let gens = (self.envs.settings_gen, self.envs.machine_gen);
         cx.spawn_in(window, async move |view, cx| {
             let result = cx.background_spawn(async move { run_poll(job) }).await;
             let _ = view.update_in(cx, |ws, window, cx| {
                 ws.envs.polling = false;
-                ws.env_apply_poll(result, sessions, settings_gen, window, cx);
+                ws.env_apply_poll(result, sessions, gens, window, cx);
             });
         })
         .detach();
@@ -1983,11 +2107,15 @@ impl HarnessWorkspace {
         &mut self,
         result: PollResult,
         sessions: HashMap<String, String>,
-        settings_gen: u64,
+        (settings_gen, machine_gen): (u64, u64),
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
         self.envs.has_start = result.has_start.into_iter().collect();
+        self.envs.has_compose = result.has_compose.into_iter().collect();
+        if machine_gen == self.envs.machine_gen {
+            self.envs.machine = result.machine;
+        }
         if settings_gen == self.envs.settings_gen {
             self.envs.settings = result.settings;
         }
@@ -2144,6 +2272,7 @@ mod tests {
         );
         report.url = Some("https://x.dev".into());
         assert_eq!(env_link(&r, &report, EnvState::LeftRunning).as_deref(), Some("https://x.dev"));
+        assert_eq!(env_link(&r, &report, EnvState::Disconnected), None, "the tunnel is down");
     }
 
     #[test]
@@ -2255,12 +2384,14 @@ mod tests {
 
     #[test]
     fn the_rail_tip_counts_running_failed_and_left_running() {
-        assert_eq!(rail_tip(0, 0, 0), "Environment");
-        assert_eq!(rail_tip(2, 0, 0), "Environment \u{b7} 2 running");
-        assert_eq!(rail_tip(0, 0, 1), "Environment \u{b7} 1 left running");
-        assert_eq!(rail_tip(1, 0, 1), "Environment \u{b7} 1 running, 1 left running");
-        assert_eq!(rail_tip(0, 1, 0), "Environment \u{b7} 1 failed", "failed is not left running");
-        assert_eq!(rail_tip(1, 1, 2), "Environment \u{b7} 1 running, 1 failed, 2 left running");
+        assert_eq!(rail_tip(0, 0, 0, 0), "Environment");
+        assert_eq!(rail_tip(2, 0, 0, 0), "Environment \u{b7} 2 running");
+        assert_eq!(rail_tip(0, 0, 0, 1), "Environment \u{b7} 1 left running");
+        assert_eq!(rail_tip(1, 0, 0, 1), "Environment \u{b7} 1 running, 1 left running");
+        assert_eq!(rail_tip(0, 0, 1, 0), "Environment \u{b7} 1 failed", "failed is not left running");
+        assert_eq!(rail_tip(1, 0, 1, 2), "Environment \u{b7} 1 running, 1 failed, 2 left running");
+        assert_eq!(rail_tip(0, 1, 0, 0), "Environment \u{b7} 1 disconnected");
+        assert_eq!(rail_tip(1, 1, 0, 0), "Environment \u{b7} 1 running, 1 disconnected");
     }
 
     #[test]
@@ -2474,6 +2605,7 @@ mod tests {
         fn launch_job(tmp: &Path, tab_id: u64, previous: Option<EnvRecord>) -> LaunchJob {
             LaunchJob {
                 files: EnvFiles::new(tmp, "e"),
+                compose_override: None,
                 env: Vec::new(),
                 worktree: tmp.join("wt"),
                 start: Vec::new(),

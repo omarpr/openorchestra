@@ -13,6 +13,8 @@ pub enum EnvState {
     Starting,
     /// Start script running, with a `url` or an answering port.
     Running,
+    /// Start script running, and its last report says `disconnected=1`.
+    Disconnected,
     /// The stop copy is running.
     Stopping,
     /// Start exited non-zero, reported no `id`; the record is open.
@@ -30,6 +32,7 @@ impl EnvState {
             EnvState::Stopped => "Stopped",
             EnvState::Starting => "Starting",
             EnvState::Running => "Running",
+            EnvState::Disconnected => "Disconnected",
             EnvState::Stopping => "Stopping",
             EnvState::Failed => "Failed",
             EnvState::Ended => "Ended",
@@ -75,7 +78,9 @@ pub fn state(i: &StateInput) -> EnvState {
         };
     }
     if i.runner_alive || i.launching {
-        return if report.url.is_some() || i.port_answers {
+        return if report.disconnected {
+            EnvState::Disconnected
+        } else if report.url.is_some() || i.port_answers {
             EnvState::Running
         } else {
             EnvState::Starting
@@ -105,7 +110,7 @@ pub enum Mark {
 pub fn mark(state: EnvState) -> Option<Mark> {
     match state {
         EnvState::Running => Some(Mark::Green),
-        EnvState::Starting | EnvState::Stopping => Some(Mark::Amber),
+        EnvState::Starting | EnvState::Stopping | EnvState::Disconnected => Some(Mark::Amber),
         EnvState::Failed | EnvState::LeftRunning => Some(Mark::Red),
         EnvState::Stopped | EnvState::Ended => None,
     }
@@ -150,6 +155,30 @@ mod tests {
         assert_eq!(state(&with_url), EnvState::Running);
         let port = StateInput { runner_alive: true, port_answers: true, ..open() };
         assert_eq!(state(&port), EnvState::Running);
+    }
+
+    #[test]
+    fn disconnected_is_a_running_start_that_reports_it() {
+        let r = report(|r| {
+            r.disconnected = true;
+            r.url = Some("http://x".into());
+        });
+        let alive = StateInput { runner_alive: true, port_answers: true, report: Some(&r), ..open() };
+        assert_eq!(state(&alive), EnvState::Disconnected, "over a url and an answering port");
+        let launching = StateInput { launching: true, report: Some(&r), ..open() };
+        assert_eq!(state(&launching), EnvState::Disconnected);
+        // The stop copy running wins.
+        let stopping = StateInput { stopping: true, runner_alive: true, report: Some(&r), ..open() };
+        assert_eq!(state(&stopping), EnvState::Stopping);
+        // With the runner dead it counts for nothing: the M1 rules apply.
+        let id = report(|r| {
+            r.disconnected = true;
+            r.id = Some("oo-x@box".into());
+        });
+        assert_eq!(state(&StateInput { exit: Some(1), report: Some(&id), ..open() }), EnvState::LeftRunning);
+        assert_eq!(state(&StateInput { report: Some(&id), ..open() }), EnvState::LeftRunning);
+        assert_eq!(mark(EnvState::Disconnected), Some(Mark::Amber));
+        assert_eq!(EnvState::Disconnected.label(), "Disconnected");
     }
 
     #[test]

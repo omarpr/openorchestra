@@ -144,6 +144,18 @@ impl EnvFiles {
         os_compat::private_fs::create_private_dirs(&self.state_dir())
     }
 
+    /// The built-in backend's compose override, in `HARNESS_ENV_DIR`: the
+    /// shipped start script sends it to the machine.
+    pub fn compose_override(&self) -> PathBuf {
+        self.state_dir().join("compose.override.yaml")
+    }
+
+    /// Write [`Self::compose_override`] whole or not at all, after
+    /// [`Self::create`].
+    pub fn write_compose_override(&self, yaml: &str) -> io::Result<()> {
+        crate::write_atomic(&self.compose_override(), yaml.as_bytes())
+    }
+
     /// Commit the launch of Start tab `tab_id`, whose stop copy was staged
     /// ([`stage_stop_script`], `staged` says whether there is one): the
     /// staged copy becomes `stop.sh` (or, with none, `stop.sh` goes), then
@@ -645,5 +657,17 @@ mod tests {
         for part in fs::read_dir(files.stop_parts(7)).unwrap() {
             assert_eq!(mode(&part.unwrap().path()), 0o700);
         }
+    }
+
+    #[test]
+    fn the_compose_override_is_written_into_the_state_folder() {
+        let tmp = tempfile::tempdir().unwrap();
+        let files = EnvFiles::new(tmp.path(), "oo-t-web");
+        files.create().unwrap();
+        files.write_compose_override("services: {}\n").unwrap();
+        assert_eq!(files.compose_override(), files.state_dir().join("compose.override.yaml"));
+        assert_eq!(fs::read_to_string(files.compose_override()).unwrap(), "services: {}\n");
+        files.write_compose_override("x: 1\n").unwrap();
+        assert_eq!(fs::read_to_string(files.compose_override()).unwrap(), "x: 1\n");
     }
 }
