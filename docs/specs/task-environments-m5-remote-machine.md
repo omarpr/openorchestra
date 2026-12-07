@@ -649,6 +649,14 @@ with Docker and Compose 2.24.4+; see Open questions):
 - **Start checks the Compose version** (2.24.4 or later) before `up`, with
   Settings' wording, and a failed `up` still runs the publisher check and
   takes the stack down when a port is open on the machine's network.
+- **Start checks the machine before making anything there.** rsync and
+  the Compose version are checked read-only before the record gets its
+  `id` and before the folders are made, so a machine that cannot run the
+  stack ends Failed with nothing on it, not Left running.
+- **Git-ignored compose files.** A compose file git ignores is not sent, so
+  the row's Start fails before asking, with a note. An override file git
+  ignores is left out of the `-f` list and the dialog warns that the stack
+  runs without it.
 - The root `.env` warning and the folder rule above were amended to match
   the code.
 

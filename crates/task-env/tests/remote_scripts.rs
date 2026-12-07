@@ -1304,6 +1304,9 @@ fn a_machine_without_rsync_or_compose_says_so() {
         "{}",
         env.report()
     );
+    // Nothing was made on the machine, so the environment ends Failed.
+    assert!(!env.report().contains("id="), "{}", env.report());
+    assert!(env.nothing_on_the_machine(), "{out}");
 }
 
 // Stop runs while start still runs in its tab: start stands down, and its
@@ -2019,6 +2022,8 @@ fn a_compose_older_than_2_24_4_fails_before_up() {
             env.report()
         );
         assert!(!env.stub_file("docker.calls").contains(" up "), "{has}");
+        assert!(!env.report().contains("id="), "{}", env.report());
+        assert!(env.nothing_on_the_machine(), "{out}");
     }
 }
 

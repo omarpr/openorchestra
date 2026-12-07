@@ -986,19 +986,16 @@ connect_first() {
 
 CARRIED_ID=$(sed -n 's/^id=//p' "$ENV_FILE" 2>/dev/null | tail -n 1 | tr -d '[:space:]')
 connect_first
-# From here on something may be made on the machine: an id makes the
-# environment Left running, not Failed, should this script end.
-report "id=$NAME@$HOST"
 
-say "preparing $FOLDER on $MNAME"
+# Read-only checks first: a machine that cannot run the stack fails with
+# nothing made on it, so the environment ends Failed, not Left running.
+say "checking $MNAME"
 out=$({
 	remote_path
-	printf 'COPY=%s\nOWN=%s\n' "$(sq "$COPY")" "$(sq "$OWN")"
 	cat <<'EOF'
 cd || exit 1
 command -v rsync >/dev/null 2>&1 || exit 11
 v=$(docker compose version --short 2>/dev/null) || v=$(docker compose version 2>/dev/null) || exit 12
-mkdir -p -- "$COPY" "$OWN" || exit 13
 printf 'compose %s\n' "$v" | head -n 1
 EOF
 } | on_machine)
@@ -1006,11 +1003,23 @@ case $? in
 0) ;;
 11) fail "rsync not found on $MNAME: install it there" ;;
 12) fail "docker compose not found on $MNAME" ;;
-*) fail "could not prepare $FOLDER on $MNAME: $(last_line "$ERR" "no message")" ;;
+*) fail "could not check $MNAME: $(last_line "$ERR" "no message")" ;;
 esac
 out=$(printf '%s\n' "$out" | sed -n 's/^compose //p')
 version=$(compose_version "$out") || fail "could not read the Docker Compose version on $MNAME: ${out:-no answer}"
 compose_new_enough "$version" || fail "Docker Compose $version is too old: 2.24.4 or later is needed"
+
+# From here on something may be made on the machine: an id makes the
+# environment Left running, not Failed, should this script end.
+report "id=$NAME@$HOST"
+
+say "preparing $FOLDER on $MNAME"
+{
+	remote_path
+	printf 'COPY=%s\nOWN=%s\n' "$(sq "$COPY")" "$(sq "$OWN")"
+	printf '%s\n' 'cd && mkdir -p -- "$COPY" "$OWN"'
+} | on_machine >/dev/null ||
+	fail "could not prepare $FOLDER on $MNAME: $(last_line "$ERR" "no message")"
 OO_RSYNC_DIR=$OWN rsync -a -e "$CTL_DIR/rsh" "$OVERRIDE" oo-remote:./ 2>"$ERR" ||
 	fail "could not send the compose override to $MNAME: $(last_line "$ERR" "rsync failed")"
 

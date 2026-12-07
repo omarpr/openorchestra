@@ -104,8 +104,25 @@ pub fn compose_file(worktree: &Path) -> Option<PathBuf> {
 /// override built and the warnings checked against the disk and git.
 pub fn plan(worktree: &Path) -> Result<ComposePlan, PlanError> {
     let main = first_file(worktree, &COMPOSE_FILES).ok_or(PlanError::NoComposeFile)?;
+    // Only files git does not ignore are sent (a git that cannot tell, as
+    // outside a repository, counts as not ignoring).
+    let ignored = |name: &str| git_ignores(worktree, Path::new(name)).unwrap_or(false);
+    if ignored(main) {
+        return Err(PlanError::Invalid(format!(
+            "git ignores {main}, so it is not sent and cannot run on the machine."
+        )));
+    }
     let mut names = vec![main];
-    names.extend(first_file(worktree, &OVERRIDE_FILES));
+    let mut skipped = Vec::new();
+    if let Some(over) = first_file(worktree, &OVERRIDE_FILES) {
+        if ignored(over) {
+            skipped.push(format!(
+                "git ignores {over}, so it is not sent and the stack runs without it."
+            ));
+        } else {
+            names.push(over);
+        }
+    }
     let mut texts = Vec::new();
     for name in &names {
         let text = std::fs::read_to_string(worktree.join(name))
@@ -118,13 +135,14 @@ pub fn plan(worktree: &Path) -> Result<ComposePlan, PlanError> {
         .zip(texts.iter().map(String::as_str))
         .collect();
     let analysis = analyze(&files)?;
-    let warnings = warnings(worktree, main, &analysis);
+    let mut notes = skipped;
+    notes.extend(warnings(worktree, main, &analysis));
     Ok(ComposePlan {
         files: names.iter().map(|n| n.to_string()).collect(),
         service: analysis.service,
         target: analysis.target,
         override_yaml: analysis.override_yaml,
-        warnings,
+        warnings: notes,
     })
 }
 
@@ -1143,6 +1161,46 @@ mod tests {
                 "compose.yaml reads config/app.env, which git ignores, so it is not sent.",
             ]
         );
+    }
+
+    #[test]
+    fn an_ignored_compose_file_is_not_planned() {
+        // The compose file itself: nothing could run, so no plan.
+        let tmp = repo(&[(".gitignore", "compose.yaml\n"), ("compose.yaml", WEB)]);
+        assert_eq!(
+            plan(tmp.path()),
+            Err(PlanError::Invalid(
+                "git ignores compose.yaml, so it is not sent and cannot run on the machine."
+                    .into()
+            ))
+        );
+        // Tracked, it is sent.
+        git(tmp.path(), &["add", "-f", "compose.yaml"]);
+        assert_eq!(plan(tmp.path()).unwrap().files, vec!["compose.yaml"]);
+    }
+
+    #[test]
+    fn an_ignored_override_file_is_left_out_with_a_warning() {
+        // Its ports would otherwise pick the link.
+        let over = "services:\n  api:\n    image: y\n    ports: [\"4000\"]\n    labels:\n      openorchestra.port: \"4000\"\n";
+        let tmp = repo(&[
+            (".gitignore", "compose.override.yaml\n"),
+            ("compose.yaml", WEB),
+            ("compose.override.yaml", over),
+        ]);
+        let p = plan(tmp.path()).unwrap();
+        assert_eq!(p.files, vec!["compose.yaml"]);
+        assert_eq!(p.service, "web");
+        assert_eq!(
+            p.warnings,
+            vec!["git ignores compose.override.yaml, so it is not sent and the stack runs without it."]
+        );
+        // Tracked, it is sent and read.
+        git(tmp.path(), &["add", "-f", "compose.override.yaml"]);
+        let p = plan(tmp.path()).unwrap();
+        assert_eq!(p.files, vec!["compose.yaml", "compose.override.yaml"]);
+        assert_eq!(p.service, "api");
+        assert_eq!(p.warnings, Vec::<String>::new());
     }
 
     #[test]
