@@ -403,7 +403,8 @@ PR 2:
 
 - [ ] Header is three rows with chips; Show all and Show less work; a run
       with no request has no request row.
-- [ ] A Done result shows labelled rows, summary first, no `next`, long
+- [ ] A Done result shows labelled rows, summary right after any lead
+      fields (`outcome`, `verdict`, `note`, `commit`), no `next`, long
       values cut at three lines with working Show all; Copy and the reader
       still include everything.
 - [ ] The attempt line hides zero corrections and zero nudges.
