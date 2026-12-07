@@ -620,7 +620,6 @@ fn warnings(worktree: &Path, main: &str, analysis: &Analysis) -> Vec<String> {
         if seen.contains(&rel) {
             continue;
         }
-        seen.push(rel.clone());
         if !worktree.join(&rel).exists() {
             // Compose reads a root .env only to fill in variables.
             let needed = if is_root_env {
@@ -628,7 +627,10 @@ fn warnings(worktree: &Path, main: &str, analysis: &Analysis) -> Vec<String> {
             } else {
                 r.required
             };
+            // One that is not needed is not seen yet: a later reference
+            // that needs the same file still warns.
             if needed {
+                seen.push(rel);
                 lines.push(format!(
                     "{} reads {}, which is missing, so it is not sent.",
                     r.from, r.path
@@ -636,6 +638,7 @@ fn warnings(worktree: &Path, main: &str, analysis: &Analysis) -> Vec<String> {
             }
             continue;
         }
+        seen.push(rel.clone());
         match git_ignores(worktree, &rel) {
             Ok(true) => lines.push(format!(
                 "{} reads {}, which git ignores, so it is not sent.",
@@ -1291,6 +1294,25 @@ mod tests {
         assert_eq!(
             plan(tmp.path()).unwrap().warnings,
             vec!["compose.yaml reads .env, which is missing, so it is not sent."]
+        );
+    }
+
+    #[test]
+    fn a_missing_file_is_warned_about_when_any_reference_needs_it() {
+        // An optional env_file .env does not hide the root .env the
+        // variable needs.
+        let compose = "services:\n  web:\n    image: app:${TAG:-latest}\n    ports: [\"3000\"]\n    env_file:\n      - path: .env\n        required: false\n";
+        let tmp = repo(&[GITIGNORE, ("compose.yaml", compose)]);
+        assert_eq!(
+            plan(tmp.path()).unwrap().warnings,
+            vec!["compose.yaml reads .env, which is missing, so it is not sent."]
+        );
+        // Nor does it hide a required reference to the same file, once.
+        let compose = "services:\n  web:\n    ports: [\"3000\"]\n    env_file:\n      - path: web.env\n        required: false\n  api:\n    env_file: [web.env, ./web.env]\n";
+        let tmp = repo(&[GITIGNORE, ("compose.yaml", compose)]);
+        assert_eq!(
+            plan(tmp.path()).unwrap().warnings,
+            vec!["compose.yaml reads web.env, which is missing, so it is not sent."]
         );
     }
 
