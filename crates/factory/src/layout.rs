@@ -49,6 +49,9 @@ pub struct Layout {
     /// Fix stages drawn under the stage they go back to, as (stage, parent),
     /// by [`tuck_fix_stages`]; empty from [`layout`].
     pub tucked: Vec<(String, String)>,
+    /// Stages with a route to `end`, which [`Layout::edges`] leaves out: such
+    /// a stage can end the run, so it is never a fix stage.
+    pub ends: BTreeSet<String>,
 }
 
 /// Depth-first from the start: the pre-order of stages and the kind of each
@@ -187,12 +190,20 @@ pub fn layout(bp: &Blueprint, reruns: &[(String, Rerun)]) -> Layout {
         });
     }
 
+    let ends = bp
+        .stages
+        .iter()
+        .filter(|(_, s)| s.to.iter().any(|r| r.stage == END))
+        .map(|(name, _)| name.clone())
+        .collect();
+
     Layout {
         nodes,
         edges,
         columns,
         rows,
         tucked: Vec::new(),
+        ends,
     }
 }
 
@@ -202,7 +213,8 @@ pub fn layout(bp: &Blueprint, reruns: &[(String, Rerun)]) -> Layout {
 /// rows right under P's column's first row (two under one P stack, in node
 /// order). A stage already in those rows (a branch) moves down below them,
 /// columns left empty close up, and [`Layout::tucked`] lists what moved. A
-/// stage with no route out, or one the start never reaches, stays.
+/// stage with no route out, one with a route to `end` ([`Layout::ends`]) or
+/// one the start never reaches, stays.
 pub fn tuck_fix_stages(l: &mut Layout) {
     let reached = |stage: &str| {
         l.edges
@@ -224,7 +236,8 @@ pub fn tuck_fix_stages(l: &mut Layout) {
             .iter()
             .all(|e| e.kind == EdgeKind::Back && e.to == *parent);
         let parent_known = l.nodes.iter().any(|p| p.stage == *parent);
-        if fix && parent_known && reached(&n.stage) {
+        let ends = l.ends.contains(&n.stage);
+        if fix && !ends && parent_known && reached(&n.stage) {
             tucked.push((n.stage.clone(), parent.clone()));
         }
     }
@@ -647,6 +660,14 @@ mod tests {
     #[test]
     fn a_stage_with_no_route_out_is_not_tucked() {
         let l = tucked(&[("a", &["b"]), ("b", &["end"])], "a");
+        assert_eq!(col_row(&l), [("a", 0, 0), ("b", 1, 0)]);
+        assert!(l.tucked.is_empty());
+    }
+
+    #[test]
+    fn a_stage_that_can_end_the_run_is_not_tucked() {
+        // b goes back to a, but can also end the run.
+        let l = tucked(&[("a", &["b"]), ("b", &["a", "end"])], "a");
         assert_eq!(col_row(&l), [("a", 0, 0), ("b", 1, 0)]);
         assert!(l.tucked.is_empty());
     }

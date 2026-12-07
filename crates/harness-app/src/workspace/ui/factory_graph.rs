@@ -1467,6 +1467,7 @@ mod tests {
             columns: nodes.iter().map(|n| n.1 + 1).max().unwrap_or(0),
             rows: nodes.iter().map(|n| n.2 + 1).max().unwrap_or(0),
             tucked: tucked.iter().map(|(s, p)| (s.to_string(), p.to_string())).collect(),
+            ends: Default::default(),
         }
     }
 
